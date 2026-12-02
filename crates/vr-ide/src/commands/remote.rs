@@ -26,14 +26,15 @@ pub const COMMANDS: &[CommandSpec] = &[
     },
 ];
 
-/// `SSH: Disconnect` (AC-R16): one question naming what ends, then the window is local and
-/// empty again.
+/// `SSH: Disconnect` (AC-R16, AC-S3): closes the active SSH place (or the window's only one),
+/// with one question naming what of it ends; LOCAL and every other place stay.
 fn disconnect(app: &mut App, _: CmdArgs) -> CmdResult {
     crate::remote::lifecycle::disconnect(app);
     Ok(())
 }
 
-/// `SSH: Retry Connection`: the Retry of the "failed" state (AC-R13).
+/// `SSH: Retry Connection`: the Retry of the "failed" state (AC-R13) on the active SSH place
+/// (or the window's only one); a place without a connection connects again.
 fn retry(app: &mut App, _: CmdArgs) -> CmdResult {
     crate::remote::lifecycle::retry(app);
     Ok(())

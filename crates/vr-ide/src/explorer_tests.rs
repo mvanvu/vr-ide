@@ -2208,37 +2208,24 @@ fn section_header_x_closes_and_enter_reconnects_its_place() {
         "Enter on the header starts a connect"
     );
     crate::remote::abort(&mut app);
-    // A click on the title reconnects too; one on the x closes the place.
+    // A click on the title reconnects too, and so does the state line under it, wherever it is
+    // clicked (it has no x).
     draw(&mut app, 80, 24);
     let a = app.explorer.area;
     let y = a.y + (header - app.explorer.top) as u16;
     let x = crate::ui::explorer::close_x(a).unwrap();
-    // The state line under it reconnects too, wherever it is clicked (it has no x).
-    for (column, row) in [(a.x + 2, y), (x, y), (x, y + 1)] {
+    let click = |app: &mut App, column: u16, row: u16| {
         app.handle_mouse(crossterm::event::MouseEvent {
             kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
             column,
             row,
             modifiers: KeyModifiers::NONE,
         });
-        crate::remote::abort(&mut app);
-    }
+        crate::remote::abort(app);
+    };
+    click(&mut app, a.x + 2, y);
+    click(&mut app, x, y + 1);
     assert!(app.explorer.rows[header + 1].status);
-    use explorer::PlaceAction::{Close, Reconnect};
-    assert_eq!(
-        explorer::place_actions()[before..],
-        [
-            (Reconnect, id),
-            (Reconnect, id),
-            (Close, id),
-            (Reconnect, id)
-        ]
-    );
-    // Until S10b a place is not closed from here: the x's notice names it.
-    let n: Vec<String> = app.notices.iter().map(|n| n.text.clone()).collect();
-    let target = crate::ai::remote::host(&app, id);
-    let later = app.tf("rleave.close_later", &[("target", &target)]);
-    assert!(n.contains(&later), "{n:?}");
     // A disconnected place takes no file command: one notice each names it, nothing is read.
     app.explorer.cursor = header;
     app.notices.clear();
@@ -2248,6 +2235,27 @@ fn section_header_x_closes_and_enter_reconnects_its_place() {
     let offline = app.tf("explorer.place_offline", &[("place", &"SSH: bob@devbox")]);
     assert_eq!(n, [offline.clone(), offline]);
     assert!(app.dialog.is_none());
+    // The x closes the place (S10b): nothing of it is open, so nothing is asked; its section
+    // goes and one notice names it.
+    let target = crate::ai::remote::host(&app, id);
+    app.notices.clear();
+    click(&mut app, x, y);
+    use explorer::PlaceAction::{Close, Reconnect};
+    assert_eq!(
+        explorer::place_actions()[before..],
+        [
+            (Reconnect, id),
+            (Reconnect, id),
+            (Reconnect, id),
+            (Close, id)
+        ]
+    );
+    assert!(app.dialog.is_none());
+    assert!(app.places.ssh(id).is_none(), "the place is closed");
+    assert!(app.explorer.section(id).is_none(), "its section is gone");
+    let n: Vec<String> = app.notices.iter().map(|n| n.text.clone()).collect();
+    let closed = app.tf("rleave.closed", &[("target", &target)]);
+    assert!(n.contains(&closed), "{n:?}");
 }
 
 #[test]

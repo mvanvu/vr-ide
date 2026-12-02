@@ -52,12 +52,14 @@ pub struct RemoteUi {
     /// The connect's login tab once the master answered: out of the panel, still running
     /// (`ControlPersist=no` ties the master to it).
     login_tab: Option<TermTab>,
-    /// The ssh link of the remote window this connect made.
-    pub link: Option<Link>,
-    /// The remote window's link after the switch: its events and its reconnect supervisor.
-    pub life: Option<lifecycle::Life>,
-    /// A close or disconnect whose Save all still waits for server saves (R29).
+    /// A quit or a place close whose Save all still waits for server saves (R29).
     pub leaving: Option<lifecycle::Leave>,
+    /// SSH places whose link needs a new login while a connect runs (plan ssh-ws §2 m3): their
+    /// login tab opens once that connect has ended, whichever way ([`lifecycle::tick`]).
+    pub(crate) pending_login: Vec<crate::places::PlaceId>,
+    /// The ends of closed places still running on their workers ([`end_place_later`]): the
+    /// window's close waits for them, so no `ssh -O exit` is cut off by the exit.
+    closing: Vec<Receiver<()>>,
 }
 
 impl Default for RemoteUi {
@@ -71,9 +73,9 @@ impl Default for RemoteUi {
             state_dir: None,
             handover: None,
             login_tab: None,
-            link: None,
-            life: None,
             leaving: None,
+            pending_login: Vec::new(),
+            closing: Vec::new(),
         }
     }
 }
@@ -165,8 +167,8 @@ pub fn start(app: &mut App, req: Request) -> bool {
 
 /// The validated target of the SSH place on `target` whose link can still serve, if the window
 /// has one. A disconnected place, or one whose link failed, closed or needs a login again, does
-/// not count: connecting the target again is allowed, so a dropped place is never a dead end
-/// (S10b adds reconnecting that place itself).
+/// not count: connecting the target again is allowed and fills that same place
+/// ([`place_of_target`]), so a dropped place is never a dead end.
 fn live_place_of(app: &App, target: &str) -> Option<String> {
     app.places
         .all()
@@ -176,7 +178,7 @@ fn live_place_of(app: &App, target: &str) -> Option<String> {
 }
 
 /// Whether a link in `state` is up or may still come back by itself (the supervisor retries).
-fn link_serves(state: &LinkState) -> bool {
+pub(crate) fn link_serves(state: &LinkState) -> bool {
     !matches!(
         state,
         LinkState::Failed(_) | LinkState::Closed | LinkState::LoginNeeded
@@ -185,6 +187,10 @@ fn link_serves(state: &LinkState) -> bool {
 
 /// One pass of the remote side, from `App::tick`: connection progress, link events.
 pub fn tick(app: &mut App, _now: Instant) {
+    // Ended closes are let go, so the list holds only the ones still running.
+    app.remote_ui
+        .closing
+        .retain(|rx| matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
     lifecycle::tick(app);
     let Some(c) = app.remote_ui.connect.as_mut() else {
         return;
@@ -460,13 +466,16 @@ pub(crate) fn reconnect(app: &mut App, id: crate::places::PlaceId) -> bool {
     start(app, req)
 }
 
-/// The SSH place on `target` that has no connection: a connect to that target fills it again
-/// instead of adding a second place (one place per target, SEC-S7).
-fn offline_place_of(app: &App, target: &str) -> Option<crate::places::PlaceId> {
+/// The SSH place already on `target`: a connect to that target fills it again instead of
+/// adding a second place (one place per target, SEC-S7). A connect starts only while that
+/// place cannot serve ([`start`]); one whose dropped link came back meanwhile (a shared user
+/// ControlPath answers the old supervisor too) is filled all the same, so the window never
+/// holds two live places on one target ([`add_place`] retires the old link).
+fn place_of_target(app: &App, target: &str) -> Option<crate::places::PlaceId> {
     app.places
         .all()
         .iter()
-        .find(|s| s.target == target && !s.is_live())
+        .find(|s| s.target == target)
         .map(|s| s.id())
 }
 
@@ -503,7 +512,7 @@ pub fn drain(app: &mut App) {
             .terminal
             .tabs
             .iter()
-            .any(|t| t.connect_login.is_some() && t.running())
+            .any(|t| t.connect_login.is_some() && t.login_of.is_none() && t.running())
     {
         login_exited(app);
         // The ended tab goes too: Enter there would start a local shell in its place, and the
@@ -539,11 +548,20 @@ fn apply_event(app: &mut App, ev: Event) {
     }
 }
 
+/// The connect's own visible login (a place's login opened again is not it).
 fn login_index(app: &App) -> Option<usize> {
     app.terminal
         .tabs
         .iter()
-        .position(|t| t.connect_login.is_some())
+        .position(|t| t.connect_login.is_some() && t.login_of.is_none())
+}
+
+/// The login tab opened again for SSH place `id`'s link, if one is in the panel.
+fn relogin_index(app: &App, id: crate::places::PlaceId) -> Option<usize> {
+    app.terminal
+        .tabs
+        .iter()
+        .position(|t| t.login_of == Some(id))
 }
 
 /// The visible login (AC-R2): ssh asks its own questions in a terminal tab that has the keys;
@@ -581,21 +599,46 @@ fn open_login(
     }
 }
 
-/// The link of the remote window needs a new login (LoginNeeded, once per reconnect cycle):
-/// the login tab of the connect opens again with the same ssh, master and options, and the
-/// user answers ssh there (AC-R13). `false`: nothing opened (no link, a login tab already
-/// shown, or ssh could not start, which one notice says).
-pub(crate) fn reopen_login(app: &mut App) -> bool {
-    if app.remote_ui.connect.is_some() || login_index(app).is_some() {
-        return false;
-    }
-    let Some(link) = app.remote_ui.link.clone() else {
-        return false;
+/// What [`reopen_login`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Reopen {
+    /// The place's login tab is open in the panel, with the keys.
+    Opened,
+    /// A connect runs (its popup or its own login has the keys): the place waits in
+    /// [`RemoteUi::pending_login`] until that connect ends.
+    Queued,
+    /// Nothing opened: a login tab of the place already runs, the place has no ssh link of its
+    /// own, or ssh could not start (which one notice says).
+    Not,
+}
+
+/// The link of SSH place `id` needs a new login (LoginNeeded, once per reconnect cycle): its
+/// login tab opens again with the same ssh, master and options as its connect, and the user
+/// answers ssh there (AC-R13). While a connect runs the login is queued behind it (plan ssh-ws
+/// §2 m3), so two logins never ask for the keys at once.
+pub(crate) fn reopen_login(app: &mut App, id: crate::places::PlaceId) -> Reopen {
+    let Some(s) = app.places.ssh(id) else {
+        return Reopen::Not;
     };
+    let Some(link) = s.live().and_then(|l| l.link.clone()) else {
+        return Reopen::Not;
+    };
+    if app.remote_ui.connect.is_some() {
+        if !app.remote_ui.pending_login.contains(&id) {
+            app.remote_ui.pending_login.push(id);
+        }
+        return Reopen::Queued;
+    }
+    match relogin_index(app, id) {
+        Some(i) if app.terminal.tabs[i].running() => return Reopen::Not,
+        // An ended one goes: Enter there would start a local shell in its place.
+        Some(i) => terminal::close_tab(app, i),
+        None => {}
+    }
     let (program, args) = app.remote_ui.backend.login(&link);
-    // The window-level link names no place (S10b moves the login per place).
-    let target = app.t("rlife.the_server").to_string();
+    let target = crate::ai::remote::host(app, id);
     let label = app.tf("rconnect.login_label", &[("target", &target)]);
+    let before = app.terminal.tabs.len();
     open_login(
         app,
         label,
@@ -605,21 +648,35 @@ pub(crate) fn reopen_login(app: &mut App) -> bool {
         link.ep.path_env.clone(),
         link.ep.env_remove.clone(),
     );
-    login_index(app).is_some()
+    if app.terminal.tabs.len() == before {
+        return Reopen::Not;
+    }
+    if let Some(tab) = app.terminal.tabs.last_mut() {
+        tab.login_of = Some(id);
+    }
+    Reopen::Opened
 }
 
-/// The master answers again: a login tab opened for the reconnect leaves the panel and keeps
-/// running out of view (`ControlPersist=no` ties the master to it), as after the connect.
-pub(crate) fn hide_login(app: &mut App) {
-    if app.remote_ui.connect.is_some() {
+/// The master of SSH place `id` answers again: the login tab opened for its reconnect leaves
+/// the panel and keeps running out of view as the place's own (`ControlPersist=no` ties the
+/// master to it), as after the connect.
+pub(crate) fn hide_login(app: &mut App, id: crate::places::PlaceId) {
+    let Some(i) = relogin_index(app, id) else {
+        return;
+    };
+    if !app.terminal.tabs[i].running() || app.places.ssh(id).is_none() {
         return;
     }
-    if let Some(i) = login_index(app)
-        && app.terminal.tabs[i].running()
-        && let Some(tab) = terminal::take_tab(app, i)
-        && let Some(old) = app.remote_ui.login_tab.replace(tab)
-    {
-        old.close_later();
+    let Some(tab) = terminal::take_tab(app, i) else {
+        return;
+    };
+    match app.places.ssh_mut(id) {
+        Some(ws) => {
+            if let Some(old) = ws.login_tab.replace(tab) {
+                old.close_later();
+            }
+        }
+        None => tab.close_later(),
     }
 }
 
@@ -755,7 +812,7 @@ fn poll_handover(app: &mut App) {
                 }
             };
             let target = h.target.clone();
-            let refill = offline_place_of(app, &target);
+            let refill = place_of_target(app, &target);
             let opened = opened.and_then(|o| match (refill, o.missing.first()) {
                 (None, Some((_, e))) => Err(e.clone()),
                 _ => Ok(o),
@@ -817,9 +874,9 @@ fn end_handover(app: &mut App, cancelled: bool) {
 /// local and gains an SSH place for the target ([`App::add_ssh`]) with these folders, the
 /// hidden login tab, the link and its reconnect supervisor, and its `SSH: <target>` tab; the
 /// folders go first in the recent remote list (AC-S1, AC-R20). No question is asked: the local
-/// workspace and its tabs are untouched. `refill`: the place on this target without a
-/// connection takes it instead ([`App::refill_ssh`]), with `missing` as its folders the server
-/// does not have.
+/// workspace and its tabs are untouched. `refill`: the place already on this target takes it
+/// instead ([`App::refill_ssh`]), with `missing` as its folders the server does not have; a
+/// link it still holds (dropped, or back by itself meanwhile) is ended first.
 fn add_place(
     app: &mut App,
     refill: Option<crate::places::PlaceId>,
@@ -829,6 +886,9 @@ fn add_place(
     let Some(h) = app.remote_ui.handover.take() else {
         return;
     };
+    if let Some(id) = refill {
+        retire_link(app, id);
+    }
     let connector = app.remote_ui.backend.connector(&h.link, h.reconnect);
     let life = lifecycle::life_of(&h.remote, h.fs.clone(), connector);
     let login_tab = app.remote_ui.login_tab.take();
@@ -897,16 +957,94 @@ fn close_now(backend: &Arc<dyn Backend>, link: Link) {
     bounded(move || backend.close(&link));
 }
 
-/// Ends the window-level link's supervisor (none since the window stays local; S10b removes
-/// it with `RemoteUi.life`): its thread is waited for, bounded by [`CLOSE_WAIT`]. Each SSH
-/// place's helper is ended by [`end_places`].
-fn end_server(app: &mut App) {
-    if let Some(mut life) = app.remote_ui.life.take()
-        && let Some(sup) = life.take_supervisor()
-    {
-        bounded(move || sup.stop());
+/// What ends with a place's connection, taken out of it on the UI thread: its supervisor, its
+/// `Remote` (the helper and every process of the place) and its ssh link.
+struct Ending {
+    supervisor: Option<vr_remote::supervisor::Supervisor>,
+    remote: Remote,
+    link: Option<Link>,
+}
+
+/// Takes the connection of a live place apart for [`end_later`].
+fn ending_of(live: crate::places::Live) -> Ending {
+    let mut live = live;
+    Ending {
+        supervisor: live.life.take().and_then(|mut l| l.take_supervisor()),
+        remote: live.remote.clone(),
+        link: live.link.take(),
     }
-    app.remote_ui.leaving = None;
+}
+
+/// Ends a place's connection on a worker (plan ssh-ws §2 Close): the supervisor stops, the
+/// helper ends every process of the place (`remote.shutdown`), then the backend closes the
+/// link, which sends `ssh -O exit` only to a master vr-ide owns (with the user's own
+/// ControlPath nothing is sent, m1). Each step is bounded by [`CLOSE_WAIT`]; the window's close
+/// waits for the worker ([`shutdown`]).
+fn end_later(app: &mut App, end: Ending) {
+    let backend = Arc::clone(&app.remote_ui.backend);
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let Ending {
+            supervisor,
+            remote,
+            link,
+        } = end;
+        if let Some(sup) = supervisor {
+            bounded(move || sup.stop());
+        }
+        bounded(move || remote.shutdown(true));
+        if let Some(link) = link {
+            close_now(&backend, link);
+        }
+        let _ = tx.send(());
+    });
+    app.remote_ui.closing.push(rx);
+}
+
+/// SSH place `ws`, already out of the window, ends: its connection on a worker
+/// ([`end_later`]) and vr-ide's own login ssh of it (hung up off the UI thread).
+pub(crate) fn end_place_later(app: &mut App, ws: crate::places::SshWorkspace) {
+    let mut ws = ws;
+    let login = ws.login_tab.take();
+    let state = std::mem::replace(
+        &mut ws.state,
+        crate::places::SshState::Disconnected { gave_up: false },
+    );
+    if let crate::places::SshState::Live(live) = state {
+        end_later(app, ending_of(*live));
+    }
+    if let Some(tab) = login {
+        tab.close_later();
+    }
+}
+
+/// SSH place `id` is about to take a new connection to its target: the link it still holds
+/// (dropped, needing a login, or back by itself) ends, with its watches, the login tab opened
+/// again for it and its old `SSH:` tab (a server PTY is never reattached after a drop, D32; the
+/// new connection opens the place's tab again), so one place never has two connections.
+fn retire_link(app: &mut App, id: crate::places::PlaceId) {
+    app.remote_ui.pending_login.retain(|p| *p != id);
+    for i in (0..app.terminal.tabs.len()).rev() {
+        let t = &app.terminal.tabs[i];
+        if t.login_of == Some(id) || t.role() == terminal::TermRole::SshMain(id) {
+            terminal::close_tab(app, i);
+        }
+    }
+    let Some(ws) = app.places.ssh_mut(id) else {
+        return;
+    };
+    let state = std::mem::replace(
+        &mut ws.state,
+        crate::places::SshState::Disconnected { gave_up: false },
+    );
+    let crate::places::SshState::Live(live) = state else {
+        return;
+    };
+    ws.watch = None;
+    ws.watch_rx = None;
+    ws.watch_failed = false;
+    crate::commands::explorer::forget_section_watches(app, id);
+    end_later(app, ending_of(*live));
 }
 
 /// The window closes with SSH places open (plan ssh-ws §2, SEC-R20, SEC-R24): each place's
@@ -935,26 +1073,31 @@ fn end_places(app: &mut App) -> Vec<Link> {
     links
 }
 
-/// `remote.disconnect` after its question (the window already emptied): the server side
-/// ends, the master closes (`ssh -O exit`, the control folder goes) and every login tab of
-/// the link closes. The caller turns the window local.
-pub(crate) fn disconnect(app: &mut App) {
-    end_server(app);
-    let backend = Arc::clone(&app.remote_ui.backend);
-    if let Some(link) = app.remote_ui.link.take() {
-        close_now(&backend, link);
+/// Waits for the ends of closed places still on their workers, each bounded (its own steps
+/// are bounded by [`CLOSE_WAIT`] each).
+fn wait_closing(app: &mut App) {
+    for rx in std::mem::take(&mut app.remote_ui.closing) {
+        let _ = rx.recv_timeout(CLOSE_WAIT * 4);
     }
-    close_login(app);
 }
 
-/// The window closes: the master of a connect in progress, of a handover or of the remote
-/// window is closed before the process goes (`-O exit`, which also removes the control folder,
-/// each bounded by [`CLOSE_WAIT`]); every login tab, shown or kept out of view, is put in the
-/// panel so the terminal shutdown hangs it up and reaps it.
+/// The ends of the places closed so far have run (tests: their spies are read after this).
+#[cfg(test)]
+pub(crate) fn wait_closed(app: &mut App) {
+    wait_closing(app);
+}
+
+/// The window closes: the master of a connect in progress, of a handover or of an SSH place is
+/// closed before the process goes (`-O exit`, which also removes the control folder, each
+/// bounded by [`CLOSE_WAIT`]); every login tab, shown or kept out of view, is put in the panel
+/// so the terminal shutdown hangs it up and reaps it. Places closed earlier finish their own
+/// ends first.
 pub fn shutdown(app: &mut App) {
-    // No reconnect may start while the master closes, and none may outlive the window.
-    end_server(app);
+    app.remote_ui.leaving = None;
+    app.remote_ui.pending_login.clear();
+    wait_closing(app);
     let backend = Arc::clone(&app.remote_ui.backend);
+    // No reconnect may start while the master closes, and none may outlive the window.
     let mut links = end_places(app);
     if let Some(mut c) = app.remote_ui.connect.take() {
         links.extend(c.take_link());
@@ -964,7 +1107,6 @@ pub fn shutdown(app: &mut App) {
     if let Some(h) = app.remote_ui.handover.take() {
         links.push(h.link);
     }
-    links.extend(app.remote_ui.link.take());
     if let Some(tab) = app.remote_ui.login_tab.take() {
         app.terminal.tabs.push(tab);
     }

@@ -933,7 +933,6 @@ err_place = "this window could not become an SSH workspace"
 
 # R29a: a remote window after the connect (status row, link notices) and the disk-change wording.
 [rlife]
-the_server = "the server"
 st_connected = "SSH: {target}"
 st_tiny = "SSH"
 st_alert_tiny = "SSH !"
@@ -979,7 +978,8 @@ disconnect = "Disconnect"
 keep_open = "Keep open"
 close = "Close"
 not_remote = "this window is not connected to an SSH host"
-close_later = "{target}: disconnecting one SSH workspace from this window arrives in a later update; it stays connected"
+closed = "{target}: SSH workspace closed; its terminals, AI sessions and helper ended"
+pick_place = "SSH: several SSH workspaces are open ({targets}); focus a file, terminal or section of the one to act on"
 retrying = "trying to reconnect to {target}"
 retry_none = "{target}: nothing can reconnect this window; disconnect and connect again"
 retry_final = "{target}: {reason}; this cannot be retried, disconnect and connect again"

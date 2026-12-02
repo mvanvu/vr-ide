@@ -39,20 +39,15 @@ fn quit(app: &mut App, _: CmdArgs) -> CmdResult {
     if !quit_unblocked(app) {
         return Ok(());
     }
-    // The window is LOCAL's; S10b counts every place's terminals and agents in this question.
+    // The terminals of every place (LOCAL's and each server's) are counted in this question.
     if !super::terminal::quit_allowed(app) {
         return Ok(());
     }
-    let unsaved: Vec<String> = app
-        .docs
-        .iter()
-        .filter(|d| d.is_modified())
-        .map(|d| {
-            d.path.as_deref().map_or_else(
-                || app.t("file.untitled").to_string(),
-                |p| app.display_path(p),
-            )
-        })
+    // Every place's unsaved files, each named in its own place: a server file by its target
+    // and its path within that place's folders, never as a path of this machine.
+    let unsaved: Vec<String> = (0..app.docs.len())
+        .filter(|&i| app.docs[i].is_modified())
+        .map(|i| crate::remote::lifecycle::doc_name(app, i, true))
         .collect();
     if unsaved.is_empty() {
         app.quit = true;

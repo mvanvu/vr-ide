@@ -871,11 +871,19 @@ pub fn sync_places(app: &mut App) {
         .all()
         .iter()
         .filter(|s| s.id() != primary)
-        .map(|s| PlaceView {
+        .map(|s| {
+            // A link whose reconnects gave up (or was closed) shows its section disconnected;
+            // Enter on the header retries it.
+            let up = s
+                .live()
+                .filter(|l| !crate::remote::lifecycle::link_given_up(&l.remote.state()));
+            (s, up)
+        })
+        .map(|(s, up)| PlaceView {
             place: s.id(),
             title: section_title(&s.target),
-            fs: s.live().map(|l| l.fs.clone()),
-            remote: s.live().map(|l| l.remote.clone()),
+            fs: up.map(|l| l.fs.clone()),
+            remote: up.map(|l| l.remote.clone()),
             roots: s.ws.named_paths(),
             missing: s.missing.clone(),
         })
