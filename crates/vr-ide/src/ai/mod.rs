@@ -16,6 +16,9 @@ mod changes_tests;
 pub mod history;
 pub mod limits;
 pub mod login;
+pub mod monitor_tab;
+#[cfg(test)]
+pub(crate) mod monitor_tab_tests;
 pub mod picker;
 #[cfg(test)]
 pub(crate) mod plugin_fixture;
@@ -367,6 +370,10 @@ pub struct AiPanel {
     pub usage_reads: u64,
     /// The read-only team board shown in place of the session (P2-11).
     pub board: Option<board_tab::BoardTab>,
+    /// The read-only Monitor view shown in place of the session (P3 M8), and the monitor store
+    /// reader it and the new-proposal notice share.
+    pub monitor: Option<monitor_tab::MonitorTab>,
+    pub(crate) mon_watch: monitor_tab::Watch,
     /// The open right-click menu of a tab (AC-12).
     pub menu: Option<tab_menu::Menu>,
     /// Each account's last report with usage windows this run, by [`limits::state_key`]: what
@@ -446,6 +453,8 @@ impl AiPanel {
             state_writes: Default::default(),
             usage_reads: 0,
             board: None,
+            monitor: None,
+            mon_watch: Default::default(),
             menu: None,
             account_usage: Default::default(),
             pending_add: None,
@@ -2428,7 +2437,7 @@ pub fn handle_key(app: &mut App, key: &KeyEvent) -> bool {
         app.run_command(&cmd, CmdArgs::None);
         return true;
     }
-    if board_tab::handle_key(app, key) {
+    if board_tab::handle_key(app, key) || monitor_tab::handle_key(app, key) {
         return true;
     }
     if app.ai.picker_active() {
@@ -2640,7 +2649,7 @@ pub fn handle_mouse(app: &mut App, ev: &MouseEvent) -> bool {
         }
         return true;
     }
-    if board_tab::handle_mouse(app, ev) {
+    if board_tab::handle_mouse(app, ev) || monitor_tab::handle_mouse(app, ev) {
         return true;
     }
     let area = app.layout.ai;

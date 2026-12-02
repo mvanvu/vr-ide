@@ -641,6 +641,13 @@ const SAFETY_LEXICON: &[&str] = &[
     "permission",
 ];
 
+/// Whether a line holds a word of the safety lexicon `validate_proposal` flags by (the Monitor
+/// view highlights the removed lines of a `safety` proposal with it).
+pub fn is_safety_line(line: &str) -> bool {
+    let lower = line.to_lowercase();
+    SAFETY_LEXICON.iter().any(|w| lower.contains(w))
+}
+
 /// Control characters (Cc) other than newline, and every format character (Cf: bidi controls,
 /// zero-width characters, the BOM, tags), which make a diff read differently from the bytes it
 /// applies or hide a `---` / `!`` from the checks (a BOM before `---`).
