@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=vr-ide
+Comment=Terminal IDE
+Exec="/usr/bin/vr-ide" --session
+TryExec=/usr/bin/vr-ide
+Icon=vr-ide
+Terminal=false
+StartupWMClass=vr-ide
+Categories=Development;IDE;

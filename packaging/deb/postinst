@@ -1,0 +1,46 @@
+#!/bin/sh
+# Runs as root under dpkg. It only adds the apt source and prints notes: per-user
+# state (settings, sessions, a menu entry from `vr-ide --install-desktop`) lives in
+# home directories and is never touched here. No network, no service.
+#
+# The apt source lets `apt update && apt upgrade` install new releases. It is
+# written here, not shipped as a conffile, so that `apt remove` takes it away
+# together with its keyring (/usr/share/keyrings/vr-ide.gpg, a package file; see
+# postrm): a source left behind without its key makes every `apt update` fail.
+# An existing file is never replaced, so a local edit ("Enabled: no") stays.
+# DPKG_ROOT is dpkg's --root/--instdir, empty on a normal install.
+set -e
+
+SOURCE_TEMPLATE="$DPKG_ROOT/usr/share/vr-ide/vr-ide.sources"
+SOURCE_DIR="$DPKG_ROOT/etc/apt/sources.list.d"
+SOURCE_FILE="$SOURCE_DIR/vr-ide.sources"
+
+case "$1" in
+configure)
+  if [ ! -e "$SOURCE_FILE" ] && [ ! -L "$SOURCE_FILE" ]; then
+    mkdir -p "$SOURCE_DIR"
+    # apt ignores *.dpkg-new silently, so a reader never sees a partial file.
+    # A leftover one is removed first: cp would write through a symlink.
+    rm -f "$SOURCE_FILE.dpkg-new"
+    cp "$SOURCE_TEMPLATE" "$SOURCE_FILE.dpkg-new"
+    chmod 0644 "$SOURCE_FILE.dpkg-new"
+    mv -f "$SOURCE_FILE.dpkg-new" "$SOURCE_FILE"
+  elif ! cmp -s "$SOURCE_TEMPLATE" "$SOURCE_FILE"; then
+    echo "vr-ide: kept your /etc/apt/sources.list.d/vr-ide.sources; the packaged"
+    echo "vr-ide: one is /usr/share/vr-ide/vr-ide.sources."
+  fi
+  if [ -z "$2" ]; then
+    echo "vr-ide: installed. Start it from the app menu or run 'vr-ide'."
+    echo "vr-ide: A user who ran 'vr-ide --install-desktop' before runs"
+    echo "vr-ide: 'vr-ide --uninstall-desktop' once, so the menu starts this one."
+  else
+    # A running vr-ide checks the remote helper in /usr/share/vr-ide against the
+    # hashes it was built with; the upgraded helper no longer matches them.
+    echo "vr-ide: upgraded. Restart vr-ide windows that are open: until then they"
+    echo "vr-ide: cannot connect to a remote (SSH) workspace."
+  fi
+  echo "vr-ide: 'sudo apt update && sudo apt upgrade' installs new releases."
+  ;;
+esac
+
+exit 0
