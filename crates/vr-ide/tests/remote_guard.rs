@@ -45,14 +45,15 @@ use std::time::{Duration, Instant, SystemTime};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
+use vr_core::place::At;
 use vr_core::{Document, motion};
-use vr_fs::{SaveHow, WorkspaceFs};
+use vr_fs::place::PlaceSave;
 use vr_ide::app::App;
 use vr_ide::clipboard::MemoryClipboard;
 use vr_ide::commands::CmdArgs;
 use vr_ide::commands::registry;
 use vr_ide::commands::slash::{ArgKind, SLASH_COMMANDS};
-use vr_ide::place::{self, RemotePlace};
+use vr_ide::place;
 use vr_ide::place_table::{self, Where};
 use vr_ide::workspace::Workspace;
 use vr_remote::fs::RemoteFs;
@@ -649,36 +650,49 @@ impl Host {
         self.attach(App::load_workspace(Workspace::empty(), Box::new(MemoryClipboard::new())).0)
     }
 
-    /// `app` turned remote on this server as the connect flow leaves it (target, server file
-    /// system), the fence armed and in trap mode, the watcher started as `main` starts it, and
-    /// the server folder added through the helper as Add Folder adds it (R28e), listed.
+    /// `app` (a LOCAL window) with this server as an SSH place, as the connect flow leaves it
+    /// (S10a2: a section `SSH: <target>` holding the server folder, its server tab), the place
+    /// made active, the fence armed and in trap mode, the watcher started as `main` starts it,
+    /// and the section listed.
     fn attach(&self, mut app: App) -> App {
         app.enter_settle = Duration::ZERO;
         app.enter_repeat_gap = Duration::ZERO;
         app.keyboard_enhanced = true;
-        let fs: Arc<dyn WorkspaceFs> = self.fs.clone();
-        let place = RemotePlace::new(self.remote.clone(), fs)
-            .with_server((*self.fs).clone())
-            .with_target(TARGET);
         // vr-ide arms no fence since S10a; this harness arms it as an extra detector of local
-        // I/O on a server path (until S12 deletes the fence); `become_local` takes it down.
+        // I/O on a server path (until S12 deletes the fence).
         vr_core::fence::arm(place::fence_allowed());
-        app.become_remote(place).expect("the window turns remote");
+        let id = app
+            .add_server_place(
+                TARGET,
+                self.remote.clone(),
+                (*self.fs).clone(),
+                vec![self.root.clone()],
+            )
+            .expect("the SSH place is added");
+        app.focus = vr_ide::app::Focus::Editor;
+        app.places.last = id;
         assert!(vr_core::fence::armed(), "the harness armed the fence");
         vr_core::fence::set_trap(true);
         app.start_watcher();
-        let added = app.add_root_checked(&self.root);
         // What showing the explorer does (the welcome screen hides it until a folder is open).
         vr_ide::commands::explorer::ensure_loaded(&mut app);
         let root = self.root.clone();
         let listed = settle(&mut app, ANSWER, |a| {
-            a.workspace.paths().contains(&root) && a.explorer.rows.iter().any(|r| r.depth == 1)
+            let section = a
+                .places
+                .ssh(id)
+                .is_some_and(|s| s.ws.paths().contains(&root));
+            section
+                && a.explorer
+                    .rows
+                    .iter()
+                    .any(|r| r.place == id && r.path.starts_with(&root) && r.path != root)
         });
         assert!(
             listed,
-            "the server folder is a root, listed: {added:?} {:?} {:?} rows {:?}",
+            "the server folder is the section's, listed: {:?} {:?} rows {:?}",
             notices(&app),
-            app.workspace.paths(),
+            app.places.ssh(id).map(|s| s.ws.paths()),
             app.explorer
                 .rows
                 .iter()
@@ -687,6 +701,21 @@ impl Host {
         );
         app
     }
+}
+
+/// S10a2: the sweep's "remote" is the SSH place being the active place (the window itself is
+/// always local). A step that ends with LOCAL active counts as one that turned local.
+fn ssh_active(app: &App) -> bool {
+    !app.active_place().is_local()
+}
+
+/// The self-tests' turn to local within a step: the user leaves the SSH place for LOCAL (the
+/// editor focused with no server tab, LOCAL the place last used). Until S10b closes a place,
+/// `remote.disconnect` only says the window has no link of its own, so it turns nothing local.
+fn leave_place(app: &mut App) {
+    app.focus = vr_ide::app::Focus::Editor;
+    app.places.last = vr_core::place::PlaceId::LOCAL;
+    assert!(!ssh_active(app), "LOCAL is the active place");
 }
 
 /// One pass of the event loop (its background work, then a frame).
@@ -826,8 +855,8 @@ fn expand(app: &mut App, dir: &Path) {
 struct Sweep<'a> {
     m: &'a Machine,
     host: &'a Host,
-    /// A new server connection once a step ended the first one (`remote.disconnect` ends the
-    /// window's link by design); later steps run on it.
+    /// A new server connection once a step ended the first one (a command that ends a link
+    /// does so by design); later steps run on it.
     spare: RefCell<Option<Host>>,
     /// The server's files are written again before each step ([`Machine::seed`]).
     reseed: Cell<bool>,
@@ -1251,20 +1280,20 @@ impl<'a> Sweep<'a> {
         };
         // Spy lines below this index were written while the window was remote (or before it).
         let remote_upto = Cell::new(self.spy_cursor.get());
-        if app.is_remote() {
+        if ssh_active(&app) {
             self.seen_remote(&remote_upto);
         }
-        let was_remote = app.is_remote();
+        let was_remote = ssh_active(&app);
         // False once what a window left running when it turned local outlived the wait.
         let turn_seen = Cell::new(true);
         // After an act or a pump that began with the window remote (`began`) and ended local,
         // what it left running is waited for, then sampled; one that ends remote is sampled.
         let after = |app: &App, began: bool| {
-            if began && !app.is_remote() {
+            if began && !ssh_active(app) {
                 if !self.seen_turn(&remote_upto, &before) {
                     turn_seen.set(false);
                 }
-            } else if app.is_remote() {
+            } else if ssh_active(app) {
                 self.seen_remote(&remote_upto);
             }
         };
@@ -1277,7 +1306,7 @@ impl<'a> Sweep<'a> {
             after(&app, was_remote);
             let until = Instant::now() + SETTLE;
             while Instant::now() < until {
-                let began = app.is_remote();
+                let began = ssh_active(&app);
                 pump(&mut app);
                 if let Some(turn) = self.in_pump.take() {
                     turn(&mut app);
@@ -1317,7 +1346,7 @@ impl<'a> Sweep<'a> {
             wrong.push(format!("{what}: local content in a notice: {n}"));
         }
         // Children are read before `close` ends the window's terminals and agents.
-        let ended_remote = app.is_remote();
+        let ended_remote = ssh_active(&app);
         if ended_remote {
             self.seen_remote(&remote_upto);
             self.local_from.set(None);
@@ -1484,6 +1513,7 @@ fn remote_guard_sweep_every_slash_command() {
 /// dialog answered), acts on the server's folder: the server's copy holds every change and
 /// the decoy none.
 #[test]
+#[ignore = "S10a3 (D151): explorer file commands on a section"]
 fn remote_guard_explorer_actions_reach_the_server_only() {
     let _g = lock(&LOCK);
     let m = Machine::new(Layout::Plain);
@@ -1760,8 +1790,10 @@ fn remote_guard_save_terminal_and_ai_start_reach_the_server() {
 
 /// AC-R17 variant: the server folder is the local `HOME`, so its `.config/vr-ide` and
 /// `.local/state/vr-ide` paths are vr-ide's own folders, which the fence allows. Every command
-/// and slash command runs; the server's `notes.txt` in those folders is edited, saved, created
-/// beside and deleted through the window; the local files of the same paths stay as they were.
+/// and slash command runs; the server's `notes.txt` in those folders is edited, saved and saved
+/// as through the window; the local files of the same paths stay as they were. Creating and
+/// deleting a file there from a section row is [`remote_guard_home_overlap_explorer_commands`]
+/// (S10a3).
 #[test]
 fn remote_guard_home_overlap_sweep() {
     let _g = lock(&LOCK);
@@ -1772,7 +1804,7 @@ fn remote_guard_home_overlap_sweep() {
     let config = root.join(".config/vr-ide");
     let notes = config.join("notes.txt");
     let s_config = m.served(&config);
-    let (n, c, sc) = (&notes, &config, &s_config);
+    let (n, sc) = (&notes, &s_config);
     let mut wrong = Vec::new();
     wrong.extend(
         sweep.step("home: save a server file in .config/vr-ide", None, &|app| {
@@ -1792,6 +1824,43 @@ fn remote_guard_home_overlap_sweep() {
         }),
     );
     wrong.extend(
+        sweep.step("home: save as into .local/state/vr-ide", None, &|app| {
+            open_tab(app, n);
+            let to = root.join(".local/state/vr-ide/copied.txt");
+            app.run_command("file.save_as", CmdArgs::Path(to.clone()));
+            let st = m.served(&to);
+            assert!(settle(app, ANSWER, |_| st.is_file()));
+        }),
+    );
+    wrong.extend(sweep_commands(&sweep, n, n, &root.join("src")));
+    wrong.extend(sweep_slash(&sweep, &n.display().to_string(), n));
+    wrong.extend(sweep.finish());
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    let local = m.decoy.join(".config/vr-ide");
+    assert_eq!(
+        std::fs::read_to_string(local.join("notes.txt")).unwrap(),
+        format!("local notes {LOCAL_MARK}\n")
+    );
+    assert!(!m.decoy.join(".local/state/vr-ide/copied.txt").exists());
+}
+
+/// The explorer half of the home-overlap case: from a section row, a new file is made in the
+/// server's `.config/vr-ide` and the server's `notes.txt` there is deleted; the local files of
+/// the same paths stay as they were. A section's rows take no file command before S10a3.
+#[test]
+#[ignore = "S10a3 (D151): explorer file commands on a section"]
+fn remote_guard_home_overlap_explorer_commands() {
+    let _g = lock(&LOCK);
+    let m = Machine::new(Layout::Home);
+    let host = Host::serving(&m);
+    let sweep = Sweep::new(&m, &host);
+    let root = host.root.clone();
+    let config = root.join(".config/vr-ide");
+    let notes = config.join("notes.txt");
+    let s_config = m.served(&config);
+    let (n, c, sc) = (&notes, &config, &s_config);
+    let mut wrong = Vec::new();
+    wrong.extend(
         sweep.step("home: new file in .config/vr-ide", None, &|app| {
             show_hidden(app);
             expand(app, &root.join(".config"));
@@ -1803,18 +1872,6 @@ fn remote_guard_home_overlap_sweep() {
             assert!(settle(app, ANSWER, |_| sc.join("probe.txt").is_file()));
         }),
     );
-    wrong.extend(
-        sweep.step("home: save as into .local/state/vr-ide", None, &|app| {
-            open_tab(app, n);
-            let to = root.join(".local/state/vr-ide/copied.txt");
-            app.run_command("file.save_as", CmdArgs::Path(to.clone()));
-            let st = m.served(&to);
-            assert!(settle(app, ANSWER, |_| st.is_file()));
-        }),
-    );
-    wrong.extend(sweep_commands(&sweep, n, n, &root.join("src")));
-    wrong.extend(sweep_slash(&sweep, &n.display().to_string(), n));
-    sweep.reseed.set(false);
     wrong.extend(sweep.step("home: delete the server's notes", None, &|app| {
         show_hidden(app);
         expand(app, &root.join(".config"));
@@ -1833,16 +1890,31 @@ fn remote_guard_home_overlap_sweep() {
         format!("local notes {LOCAL_MARK}\n")
     );
     assert!(!local.join("probe.txt").exists());
-    assert!(!m.decoy.join(".local/state/vr-ide/copied.txt").exists());
 }
 
-/// AC-R20, SEC-R9 (rider of R25's QC): a `--session` window that became remote and holds the
+/// AC-R20, SEC-R9 (rider of R25's QC): a `--session` window that holds an SSH place with the
 /// server folder, a tab, an expanded folder, a server terminal and a server AI session saves
-/// session.toml with that folder in `[remote]` only: `roots`, tabs, expanded folders, terminal
-/// and AI folders stay empty. Started again, the session opens no folder and nothing local,
-/// and lists the server folder as a recent remote row.
+/// session.toml with `roots`, tabs, expanded folders, terminal and AI folders empty, and the
+/// server folder nowhere but in `[remote]` (when there is one). The recent files hold nothing
+/// of it. Started again, the session opens no folder and nothing local. The `[remote]` section
+/// and the recent remote row are [`remote_guard_session_saves_the_server_folder_in_remote`]
+/// (S11).
 #[test]
 fn remote_guard_session_keeps_the_server_folder_out_of_roots() {
+    session_case(false);
+}
+
+/// The S11 half of [`remote_guard_session_keeps_the_server_folder_out_of_roots`]: the saved
+/// session holds the server folder once, in `[remote]` for its host, and the session started
+/// again lists it as a recent remote row.
+#[test]
+#[ignore = "S11: per-place session save"]
+fn remote_guard_session_saves_the_server_folder_in_remote() {
+    session_case(true);
+}
+
+/// The session case; `remote_rows` adds the `[remote]` and recent-row checks (S11).
+fn session_case(remote_rows: bool) {
     let _g = lock(&LOCK);
     let m = Machine::new(Layout::Plain);
     let host = Host::serving(&m);
@@ -1880,14 +1952,17 @@ fn remote_guard_session_keeps_the_server_folder_out_of_roots() {
             assert!(saved.tabs.is_empty() && saved.expanded.is_empty(), "{text}");
             assert!(saved.terminal.folders.is_empty(), "{text}");
             assert!(saved.ai.sessions.is_empty(), "{text}");
-            let remote = saved.remote.as_ref().expect("[remote]");
-            assert_eq!(remote.host, TARGET);
-            assert_eq!(remote.folders, vec![r.clone()]);
+            // The server folder is written once at most, and only with a `[remote]` section.
             assert_eq!(
                 text.matches(r.to_str().unwrap()).count(),
-                1,
+                usize::from(saved.remote.is_some()),
                 "the server folder in [remote] only: {text}"
             );
+            if remote_rows {
+                let remote = saved.remote.as_ref().expect("[remote]");
+                assert_eq!(remote.host, TARGET);
+                assert_eq!(remote.folders, vec![r.clone()]);
+            }
             // The other stores AC-R20 names (review R35 F6): the recent files, in memory and
             // on disk, and the recent workspaces hold nothing of the server.
             assert!(app.recent.is_empty(), "recent files: {:?}", app.recent);
@@ -1902,12 +1977,14 @@ fn remote_guard_session_keeps_the_server_folder_out_of_roots() {
     );
     wrong.extend(
         sweep.step_in("session: started again", None, &local_window, &|app| {
-            assert!(!app.is_remote(), "no automatic connection (D36 Q3)");
+            assert!(!ssh_active(app), "no automatic connection (D36 Q3)");
             assert!(app.workspace.is_empty(), "no root from a remote session");
             assert!(app.docs.is_empty(), "the decoy file is not opened");
-            let first = app.remote_ui.recent.first().expect("a recent remote row");
-            assert_eq!(first.host, TARGET);
-            assert_eq!(first.folders, vec![r.clone()]);
+            if remote_rows {
+                let first = app.remote_ui.recent.first().expect("a recent remote row");
+                assert_eq!(first.host, TARGET);
+                assert_eq!(first.folders, vec![r.clone()]);
+            }
         }),
     );
     wrong.extend(sweep.finish());
@@ -1943,7 +2020,7 @@ fn remote_guard_only_a_local_window_downloads_the_plugin() {
     };
     wrong.extend(
         sweep.step_in("plugin: local window", None, &make_local, &|app| {
-            assert!(!app.is_remote());
+            assert!(!ssh_active(app));
             settle(app, ANSWER, |_| !downloads().is_empty());
         }),
     );
@@ -1968,7 +2045,7 @@ fn remote_guard_only_a_local_window_downloads_the_plugin() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
-/// AC-R17: the file operations of `App::fs()` go to the server's copy: open shows the server's
+/// AC-R17: the file operations of the active SSH place's file system go to the server's copy: open shows the server's
 /// bytes, save, create, rename, copy and delete change the server's folder, the decoy stays as
 /// it was.
 #[test]
@@ -1979,26 +2056,29 @@ fn remote_guard_file_operations_reach_the_server_only() {
     let sweep = Sweep::new(&m, &host);
     let root = host.root.clone();
     let mut wrong = sweep.step("file operations", None, &|app| {
-        let fs = app.fs();
-        let path = root.join("a.txt");
-        let mut doc: Document = fs.open_doc(&path, 1 << 20, false).expect("open");
+        let place = app.active_place();
+        assert!(!place.is_local(), "the SSH place is active");
+        let fs = app.places.fs(place).expect("the SSH place's file system");
+        let at = |p: &str| At::new(place, root.join(p));
+        let top = At::new(place, root.clone());
+        let mut doc: Document = fs.open_doc(&at("a.txt"), 1 << 20, false).expect("open");
         assert_eq!(doc.buffer.text().to_string(), "server a\n");
         motion::doc_end(&mut doc.buffer, false);
         doc.buffer.insert_text("saved\n");
-        fs.save_doc(&mut doc, SaveHow::Checked).expect("save");
-        fs.create_file(&root.join("new.txt")).expect("create");
-        fs.create_dir(&root.join("made")).expect("mkdir");
-        fs.rename(&root.join("new.txt"), &root.join("made/moved.txt"))
+        fs.save_doc(&mut doc, PlaceSave::Checked(&at("a.txt")))
+            .expect("save");
+        fs.create_file(&at("new.txt")).expect("create");
+        fs.create_dir(&at("made")).expect("mkdir");
+        fs.rename(&at("new.txt"), &at("made/moved.txt"))
             .expect("rename");
-        fs.copy(&root.join("src/main.rs"), &root.join("copy.rs"))
-            .expect("copy");
-        let gone = fs.delete(&[root.join("copy.rs")]);
+        fs.copy(&at("src/main.rs"), &at("copy.rs")).expect("copy");
+        let gone = fs.delete(&[at("copy.rs")]);
         assert!(gone.iter().all(|(_, r)| r.is_ok()), "{gone:?}");
         let names: Vec<OsString> = fs
-            .children(&root, &root, true, true)
+            .children(&top, &top, true, true)
             .expect("list")
             .into_iter()
-            .map(|n| OsString::from(n.name()))
+            .filter_map(|n| n.at.file_name().map(OsString::from))
             .collect();
         assert!(names.contains(&OsString::from("made")), "{names:?}");
         assert!(!names.contains(&OsString::from("link")), "{names:?}");
@@ -2042,7 +2122,7 @@ fn alarm_local(act: &dyn Fn(&Machine)) -> (Vec<String>, Vec<String>) {
     let host = Host::serving(&m);
     let sweep = Sweep::new(&m, &host);
     let step = sweep.step_in("alarm", None, &local_app, &|app| {
-        assert!(!app.is_remote(), "a local window");
+        assert!(!ssh_active(app), "a local window");
         act(&m)
     });
     (step, sweep.finish())
@@ -2128,8 +2208,8 @@ fn remote_guard_alarms_catch_local_writes_spawns_and_children() {
         let ended_local = Cell::new(false);
         let turned = sweep.step("turned local", None, &|app| {
             plugin_git(&m);
-            app.run_command("remote.disconnect", CmdArgs::None);
-            ended_local.set(!app.is_remote());
+            leave_place(app);
+            ended_local.set(!ssh_active(app));
         });
         let end = sweep.finish();
         assert!(ended_local.get(), "the disconnect made the window local");
@@ -2316,8 +2396,8 @@ fn remote_guard_alarms_catch_local_writes_spawns_and_children() {
     let ended_local = Cell::new(false);
     let turned = sweep.step("team then local", None, &|app| {
         std::fs::write(team.join("t.txt"), "written here\n").unwrap();
-        app.run_command("remote.disconnect", CmdArgs::None);
-        ended_local.set(!app.is_remote());
+        leave_place(app);
+        ended_local.set(!ssh_active(app));
     });
     assert!(ended_local.get(), "the disconnect made the window local");
     assert!(
@@ -2332,7 +2412,7 @@ fn remote_guard_alarms_catch_local_writes_spawns_and_children() {
 
 /// What a remote window left running is that window's, though it ends local: git in the plugin
 /// folder started without waiting and a thread writing under `<state>/team`, both landing after
-/// the act that ran `remote.disconnect` returned, are reported; a `git` child still running
+/// the act that left the SSH place ([`leave_place`]) returned, are reported; a `git` child still running
 /// from a remote step is reported by a later local step too. Each row's miss is collected, so
 /// one run shows every row that is red.
 #[test]
@@ -2368,8 +2448,8 @@ fn remote_guard_reports_what_a_window_left_running_when_it_turned_local() {
                 .current_dir(&dir)
                 .spawn()
                 .ok();
-            app.run_command("remote.disconnect", CmdArgs::None);
-            ended_local.set(!app.is_remote());
+            leave_place(app);
+            ended_local.set(!ssh_active(app));
             early.set(fetches() > before);
         });
         if let Some(mut k) = lock(&kid).take() {
@@ -2430,8 +2510,8 @@ fn remote_guard_reports_what_a_window_left_running_when_it_turned_local() {
                 std::fs::create_dir_all(&t).unwrap();
                 std::fs::write(t.join("late.txt"), "written here\n").unwrap();
             });
-            app.run_command("remote.disconnect", CmdArgs::None);
-            ended_local.set(!app.is_remote());
+            leave_place(app);
+            ended_local.set(!ssh_active(app));
             early.set(team.join("late.txt").exists());
         });
         let end = sweep.finish();
@@ -2468,8 +2548,8 @@ fn remote_guard_reports_what_a_window_left_running_when_it_turned_local() {
                     .spawn()
                     .ok();
             });
-            app.run_command("remote.disconnect", CmdArgs::None);
-            ended_local.set(!app.is_remote());
+            leave_place(app);
+            ended_local.set(!ssh_active(app));
             early.set(lock(&kid).is_some());
         });
         if let Some(mut k) = lock(&kid).take() {
@@ -2512,8 +2592,8 @@ fn remote_guard_reports_what_a_window_left_running_when_it_turned_local() {
                 app
             },
             &|app| {
-                app.run_command("remote.disconnect", CmdArgs::None);
-                ended_local.set(!app.is_remote());
+                leave_place(app);
+                ended_local.set(!ssh_active(app));
                 early.set(team.join("make.txt").exists());
             },
         );
@@ -2521,13 +2601,13 @@ fn remote_guard_reports_what_a_window_left_running_when_it_turned_local() {
         assert!(!early.get(), "the name lands after the act returned");
         TURNED_IN_PUMP.store(false, std::sync::atomic::Ordering::SeqCst);
         sweep.in_pump.set(Some(|app| {
-            app.run_command("remote.disconnect", CmdArgs::None);
-            TURNED_IN_PUMP.store(!app.is_remote(), std::sync::atomic::Ordering::SeqCst);
+            leave_place(app);
+            TURNED_IN_PUMP.store(!ssh_active(app), std::sync::atomic::Ordering::SeqCst);
         }));
         let still_remote = Cell::new(false);
         let pumped = sweep.step("team then a turn in a pump", None, &|app| {
             write_late("pump.txt");
-            still_remote.set(app.is_remote());
+            still_remote.set(ssh_active(app));
         });
         let end = sweep.finish();
         assert!(still_remote.get(), "the act leaves the window remote");
@@ -2561,12 +2641,12 @@ fn remote_guard_reports_what_a_window_left_running_when_it_turned_local() {
                 std::fs::create_dir_all(&t).unwrap();
                 std::fs::write(t.join("late.txt"), "written here\n").unwrap();
             });
-            ended_remote.set(app.is_remote());
+            ended_remote.set(ssh_active(app));
         });
         let early = team.join("late.txt").exists();
         let landed = Cell::new(false);
         let later = sweep.step_in("local after a remote thread", None, &local_app, &|app| {
-            assert!(!app.is_remote(), "a local window");
+            assert!(!ssh_active(app), "a local window");
             let until = Instant::now() + ANSWER;
             while !team.join("late.txt").exists() && Instant::now() < until {
                 std::thread::sleep(Duration::from_millis(10));

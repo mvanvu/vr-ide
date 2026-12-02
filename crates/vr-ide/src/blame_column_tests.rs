@@ -244,6 +244,11 @@ fn a_file_over_the_cap_says_too_large_once() {
     app.git.options.max_file = 8;
     app.open_path(&p).unwrap();
     toggle(&mut app);
+    // The notice comes once the folder's git discovery answered, which a loaded machine delays
+    // past any fixed window: wait for it, then tick on to see that it does not come again.
+    wait(&mut app, "the too-large notice", |a| {
+        notices(a).iter().any(|n| n.contains("too large"))
+    });
     for _ in 0..20 {
         app.tick(Instant::now());
         std::thread::sleep(std::time::Duration::from_millis(5));
@@ -486,7 +491,9 @@ fn a_slow_blame_of_another_tab_never_holds_back_this_one() {
     let marks = wait_marks(&mut app);
     assert_eq!(marks.len(), 1, "{marks:?}");
     assert!(
-        t.elapsed() < std::time::Duration::from_secs(5),
+        // The other tab's blame sleeps 30 s: a wait on it would show far past this bound,
+        // which a loaded machine's slow git runs for this tab itself can pass at 5 s.
+        t.elapsed() < std::time::Duration::from_secs(20),
         "this tab waited for the other tab's blame: {:?}",
         t.elapsed()
     );

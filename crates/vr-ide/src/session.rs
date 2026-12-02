@@ -464,9 +464,7 @@ pub(crate) fn keeps(app: &App) -> bool {
 pub(crate) fn snapshot_for_reload(app: &mut App) -> Session {
     crate::ai::restore::report(app);
     let mut s = snapshot(app);
-    if !app.is_remote() {
-        s.ai = crate::ai::restore::capture(app);
-    }
+    s.ai = crate::ai::restore::capture(app);
     s
 }
 
@@ -1098,9 +1096,6 @@ pub fn flush(app: &mut App) {
 
 /// What the window has open now, as it would be saved.
 pub fn snapshot(app: &App) -> Session {
-    if app.is_remote() {
-        return remote_snapshot(app);
-    }
     let roots = app
         .workspace
         .paths()
@@ -1116,7 +1111,9 @@ pub fn snapshot(app: &App) -> Session {
         let Some(path) = doc.path.as_ref().filter(|p| utf8(p)) else {
             continue;
         };
-        if view.title.is_some() || tabs.len() == MAX_TABS {
+        // A server file's path is never kept as a local tab (SEC-R9, SEC-S1; S11 keeps an SSH
+        // place's tabs in its own section).
+        if view.title.is_some() || !view.place.is_local() || tabs.len() == MAX_TABS {
             continue;
         }
         if i == app.active {
@@ -1204,41 +1201,6 @@ pub(crate) fn kept_terminals(app: &App) -> Vec<usize> {
         .map(|(i, _)| i)
         .take(MAX_TERMINALS)
         .collect()
-}
-
-/// A remote window as saved (SEC-R9): the `[remote]` section and the panel layout; every
-/// field that holds a path is empty. A window without a validated target (tests) keeps no
-/// section either.
-fn remote_snapshot(app: &App) -> Session {
-    let p = &app.terminal;
-    let ai = app.session.as_ref().map(|k| &k.ai);
-    let remote = app.remote_target().and_then(|host| {
-        let folders: Vec<PathBuf> = (app.workspace.paths().into_iter())
-            .filter(|f| utf8(f))
-            .take(MAX_ROOTS)
-            .collect();
-        crate::ssh::remote_recent::Entry::new(host, folders.clone()).map(|_| RemoteSection {
-            host: host.to_string(),
-            folders,
-        })
-    });
-    Session {
-        terminal: TerminalLayout {
-            shown: false,
-            position: Some(p.position),
-            height_percent: Some(p.height_percent),
-            width_percent: Some(p.width_percent),
-            folders: Vec::new(),
-            active: 0,
-        },
-        ai: AiSection {
-            shown: false,
-            width: ai.and_then(|a| a.width),
-            sessions: Vec::new(),
-        },
-        remote,
-        ..Session::default()
-    }
 }
 
 /// Caps counts and clamps numbers of a session read from the file (SEC-6). Paths are checked

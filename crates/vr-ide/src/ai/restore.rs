@@ -111,11 +111,7 @@ fn held(app: &App) -> Option<&session::TeamView> {
 }
 
 /// The team view the panel shows, as the session keeps it: kind and task ID only (P2-15).
-/// A remote window keeps none.
 pub fn capture_view(app: &App) -> Option<session::TeamView> {
-    if app.is_remote() {
-        return None;
-    }
     // Still waiting for the saved team tabs: kept as it was read (AC-O9).
     if let Some(view) = held(app) {
         return Some(view.clone());
@@ -142,9 +138,6 @@ pub fn capture_view(app: &App) -> Option<session::TeamView> {
 /// Reopens the saved team view in this local window: the Board, and the Agent pane when its
 /// task is on the board; a board or task that is gone gives the Board and one notice.
 pub fn restore_view(app: &mut App, view: &session::TeamView) {
-    if app.is_remote() {
-        return;
-    }
     super::board_tab::show(app);
     let has_board = app.ai.board.as_ref().is_some_and(|t| t.board.is_some());
     let agent = view.kind == session::VIEW_AGENT;

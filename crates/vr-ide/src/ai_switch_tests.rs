@@ -141,6 +141,35 @@ impl Env {
         }
     }
 
+    /// [`Env::until_within`] that also lets the loop's clock go on, a quiet second at a time, while
+    /// the state stands still for 100 ms real time (at most twice, well inside the five seconds a
+    /// run gets to end): the limit event waits for a
+    /// quiet second of the output as a pass saw it, and a pass that saw the output late (a loaded
+    /// machine) leaves nothing else to move the clock. A stuck run still fails at the deadline.
+    fn until_ticking(&mut self, wait: Duration, what: &str, done: impl Fn(&App) -> bool) {
+        let mut moves = 0;
+        let mut moved = Instant::now();
+        let deadline = Instant::now() + wait;
+        loop {
+            pass(&mut self.app, self.t);
+            if done(&self.app) {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out: {what}; notices {:?}; log {:?}",
+                self.notices(),
+                self.log()
+            );
+            if moves < 2 && moved.elapsed() >= Duration::from_millis(100) {
+                self.step(1100);
+                moves += 1;
+                moved = Instant::now();
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     /// Session `i` printed `want`; the loop sees it and then a quiet second.
     fn settle(&mut self, i: usize, want: &str) {
         wait_for(&self.app, i, |s| s.contains(want));
@@ -268,6 +297,16 @@ impl Env {
         let name = account.unwrap_or("default");
         wait_for(&self.app, i, |s| s.contains(&format!("ACCT:{name}")))
     }
+
+    /// [`Env::switched`] for a switch whose limit event may still wait for a quiet second (see
+    /// [`Env::until_ticking`]). Not for a run that takes long to end: the clock it moves would
+    /// count against that run's own end deadline.
+    fn switched_late(&mut self, i: usize, account: Option<&str>) -> String {
+        let want = account.map(str::to_string);
+        self.until_ticking(WAIT, "switch", |app| app.ai.sessions[i].account == want);
+        let name = account.unwrap_or("default");
+        wait_for(&self.app, i, |s| s.contains(&format!("ACCT:{name}")))
+    }
 }
 
 /// Nobody holds account `name` (an exclusive hold can be taken now). Retried until [`WAIT`]: a
@@ -380,7 +419,6 @@ fn limits_skip_a_session_of_an_ssh_place() {
     let i = e.open(Some("work"), Some(ID));
     let server = e.app.places.test_add("bob@devbox");
     e.app.ai.sessions[i].tab.set_place(server);
-    assert!(!e.app.is_remote(), "the window itself stays local");
     let before = e.known();
     e.limit(i);
     e.step(1100);
@@ -423,7 +461,7 @@ fn switches_to_next_working_account_and_resumes() {
         }),
         ..Default::default()
     });
-    usage::warn_high(&mut e.app, i, usage::now_secs());
+    usage::warn_high(&mut e.app, i, usage::now_secs(), Instant::now());
     assert!(!e.app.ai.sessions[i].high_warned.none());
 
     e.limit(i);
@@ -1822,7 +1860,7 @@ fn no_session_id_switches_to_a_new_conversation() {
         let mut e = setup(&["work", "personal"]);
         let i = e.open(Some("work"), id);
         e.limit(i);
-        let text = e.switched(i, Some("personal"));
+        let text = e.switched_late(i, Some("personal"));
         assert!(!text.contains("--resume"), "{id:?}: {text}");
         assert!(!text.contains("--continue"), "{id:?}: {text}");
         if let Some(id) = id {
@@ -2083,7 +2121,7 @@ fn three_switches_in_thirty_minutes_then_notice_only() {
     }
     let i = e.open(Some("work"), Some(ID));
     e.limit(i);
-    e.switched(i, Some("a"));
+    e.switched_late(i, Some("a"));
     // The prompt is answered with the limit line at once: within a minute of the switch and
     // without a report from `a`, it does not count.
     e.settle(i, "❯");
@@ -2104,7 +2142,7 @@ fn three_switches_in_thirty_minutes_then_notice_only() {
     e.user_says(i, "go");
     e.step(61_000);
     e.limit(i);
-    e.switched(i, Some("b"));
+    e.switched_late(i, Some("b"));
     // `b` has reported: its limit right after the prompt is a new event at once: c.
     e.app.ai.sessions[i].limit_watch.works_marked = true;
     e.settle(i, "❯");
@@ -2901,6 +2939,11 @@ fn a_limit_during_the_back_off_is_kept_and_written_after() {
     .unwrap();
     rustix::fs::flock(&other, FlockOperation::LockExclusive).unwrap();
     e.limit(a);
+    // The limit event can still wait for a quiet second on a loaded machine; the lock must be
+    // held until a pass has acted on it.
+    e.until_ticking(WAIT, "the limit met the held lock", |app| {
+        app.ai.state_writes.busy_until.is_some()
+    });
     drop(other);
     assert!(e.app.ai.state_writes.busy_until.is_some());
     let limited = |e: &Env, key: &str| {
@@ -2987,6 +3030,94 @@ fn menu_choose(e: &mut Env, i: usize, account: Option<&str>) {
     let enter =
         crossterm::event::KeyEvent::new(KeyCode::Enter, crossterm::event::KeyModifiers::NONE);
     e.app.handle_key_at(enter, e.t);
+}
+
+/// R1, AC-T15: a fake run with two switches, one at a limit and one by the user. Each goes into
+/// vr-ide's run log with its time, from, to and reason (the limit one with the account's reset
+/// and last usage), and the report written once the board is all done lists both.
+#[test]
+fn both_switches_of_a_run_reach_the_run_log_and_the_report() {
+    use crate::ai::run_log::{self, Event, Reason};
+    let mut e = setup(&["work", "personal"]);
+    // vr-ide's own state folder is private (as `recovery::create_private_dir` makes it).
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&e.state, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let i = e.open(Some("work"), Some(ID));
+    e.app.ai.account_usage.insert(
+        "claude/work".into(),
+        usage::Usage {
+            five_hour: Some(usage::Window {
+                used_percentage: 97.0,
+                resets_at: Some(usage::now_secs() + 3600),
+            }),
+            ..Default::default()
+        },
+    );
+    let before = usage::now_secs();
+    e.limit(i);
+    e.switched(i, Some("personal"));
+    // The first switch is over once the new run got its continue prompt; a menu choice before
+    // that would land on a switch still under way.
+    e.until_screen(i, &format!("GOT:{PROMPT}"));
+    menu_choose(&mut e, i, Some("work"));
+    e.switched(i, Some("work"));
+    let after = usage::now_secs();
+
+    let log = run_log::read(&e.state).unwrap();
+    let switches: Vec<&Event> = log
+        .events
+        .iter()
+        .filter(|ev| matches!(ev, Event::Switch { .. }))
+        .collect();
+    assert_eq!(switches.len(), 2, "{:?}", log.events);
+    let until = e.known()["claude/work"].limited_until;
+    let Event::Switch {
+        at,
+        tool,
+        from,
+        to,
+        reason,
+        limited_until,
+        from_five_hour,
+        ..
+    } = switches[0]
+    else {
+        unreachable!()
+    };
+    assert!((before..=after).contains(at));
+    assert_eq!(
+        (tool.as_str(), from.as_deref(), to.as_deref(), *reason),
+        ("claude", Some("work"), Some("personal"), Reason::Limit)
+    );
+    assert_eq!(*limited_until, until);
+    assert_eq!(*from_five_hour, Some(97.0));
+    let Event::Switch {
+        from, to, reason, ..
+    } = switches[1]
+    else {
+        unreachable!()
+    };
+    assert_eq!(
+        (from.as_deref(), to.as_deref(), *reason),
+        (Some("personal"), Some("work"), Reason::User)
+    );
+
+    let ws = canonical(&e.d).join(".ai-dev-team/workspace");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::write(
+        ws.join("02_tasks.md"),
+        "| ID | Title | Status |\n|---|---|---|\n| T1 | the run | done |\n",
+    )
+    .unwrap();
+    e.step(10_000);
+    let report = std::fs::read_to_string(ws.join("run-report.md")).unwrap();
+    for want in [
+        "| T1 | the run | done |",
+        "| claude@work | claude@personal | usage limit (until ",
+        "| claude@personal | claude@work | chosen by the user |",
+    ] {
+        assert!(report.contains(want), "missing {want:?} in\n{report}");
+    }
 }
 
 /// AC-12: an idle tab moves to the chosen account through the switch's steps: the old run ends,
@@ -3462,7 +3593,9 @@ fn closing_a_team_tab_while_its_switch_check_waits_starts_nothing() {
     });
     crate::ai::close(&mut e.app, i);
     rustix::fs::flock(&lock, rustix::fs::FlockOperation::Unlock).unwrap();
-    e.until("the check answered", |app| app.ai.team_start.is_empty());
+    e.until_within(CHECK_WAIT, "the check answered", |app| {
+        app.ai.team_start.is_empty()
+    });
     std::thread::sleep(Duration::from_millis(200));
     assert_eq!(e.log(), ["start work", "got work limit"]);
     assert!(e.app.ai.sessions.is_empty());
@@ -3644,7 +3777,9 @@ fn closing_a_team_tab_during_its_busy_retry_starts_nothing() {
 
     crate::ai::close(&mut e.app, i);
     unlock(&lock);
-    e.until("the retry answered", |app| app.ai.team_start.is_empty());
+    e.until_within(CHECK_WAIT, "the retry answered", |app| {
+        app.ai.team_start.is_empty()
+    });
     std::thread::sleep(Duration::from_millis(200));
     e.step(0);
     assert_eq!(e.log(), ["start work", "got work limit"]);

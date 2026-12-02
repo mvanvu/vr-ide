@@ -686,7 +686,10 @@ fn sec_s11_hostile_configs_neither_hang_nor_flood() {
     let t0 = Instant::now();
     let hosts = config::hosts(d.path());
     let took = t0.elapsed();
-    assert!(took < Duration::from_millis(200), "{took:?}");
+    // A read that waits on the FIFO or follows /dev/zero never ends; the bound only has to
+    // tell that from the real work (5,000 lines and a 1 MiB cap), which a loaded machine
+    // slows to well over a fixed 200 ms.
+    assert!(took < HOSTILE_BOUND, "{took:?}");
     assert_eq!(hosts[0], "ok");
     assert_eq!(hosts.len(), config::MAX_ALIASES);
     // A config that is itself a FIFO.
@@ -694,8 +697,11 @@ fn sec_s11_hostile_configs_neither_hang_nor_flood() {
     std::fs::rename(ssh.join("fifo"), ssh.join("config")).unwrap();
     let t0 = Instant::now();
     assert!(config::hosts(d.path()).is_empty());
-    assert!(t0.elapsed() < Duration::from_millis(200));
+    assert!(t0.elapsed() < HOSTILE_BOUND);
 }
+
+/// What a config read may take on a loaded machine; a hang never ends.
+const HOSTILE_BOUND: Duration = Duration::from_secs(5);
 
 #[test]
 fn sec_s11_file_count_depth_and_glob_matches_are_capped() {

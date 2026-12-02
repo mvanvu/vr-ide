@@ -620,8 +620,12 @@ fn race_enter_on(
                 ok_count += 1;
             } else {
                 refused += 1;
+                // A writer landing inside the restore step of the protocol leaves a conflict
+                // copy (`Outcome::Kept`): the save then ends with an error notice that says where
+                // the other version is kept, not with the prompt again. Both tell the user.
+                let told_of_copy = !kept.is_empty() && notices(&app).contains("kept at");
                 assert!(
-                    asks_again(&app),
+                    asks_again(&app) || told_of_copy,
                     "a refused write asks again; dialog: {:?}; notices: {}",
                     app.dialog.as_ref().map(|d| &d.widget),
                     notices(&app)

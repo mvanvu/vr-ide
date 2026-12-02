@@ -15,7 +15,9 @@
 //!
 //! A remote window does nothing here: no thread, no file, no process (LocalOnly).
 
+pub mod cat;
 pub mod fsx;
+pub mod janitor;
 pub mod lock;
 pub mod log;
 pub mod prio;
@@ -174,12 +176,14 @@ impl Ctx {
     }
 }
 
-/// The janitor's own work inside a pass (02_plan-cleanup.md row DC2); it runs after the
-/// leftovers of earlier passes were finished.
-pub type JanitorBody = fn(&Ctx, &mut Throttle, &mut log::Log);
+/// The janitor's own work inside a pass (02_plan-cleanup.md row DC2, [`janitor::run`]); it
+/// runs after the leftovers of earlier passes were finished and says what it removed.
+pub type JanitorBody = fn(&Ctx, &mut Throttle, &mut log::Log) -> janitor::Done;
 
-/// No janitor work yet: DC2 brings `janitor::run`.
-pub fn no_janitor(_: &Ctx, _: &mut Throttle, _: &mut log::Log) {}
+/// A body that does nothing (tests).
+pub fn no_janitor(_: &Ctx, _: &mut Throttle, _: &mut log::Log) -> janitor::Done {
+    janitor::Done::default()
+}
 
 /// What one janitor pass did.
 #[derive(Debug, Clone, Default)]
@@ -194,6 +198,8 @@ pub struct PassReport {
     pub ran: bool,
     /// What happened to the leftovers of earlier passes.
     pub pending: Vec<fsx::Pending>,
+    /// What the janitor body removed.
+    pub done: janitor::Done,
     pub error: Option<String>,
 }
 
@@ -203,7 +209,7 @@ pub enum Event {
     Janitor(PassReport),
 }
 
-fn now_secs() -> i64 {
+pub(crate) fn now_secs() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs() as i64)
@@ -268,7 +274,7 @@ pub fn janitor_pass(ctx: &Ctx, body: JanitorBody) -> PassReport {
         Err(e) => log.line(now_secs(), &format!("janitor: trash list: {e}")),
     }
     if !throttle.ended() {
-        body(ctx, &mut throttle, &mut log);
+        report.done = body(ctx, &mut throttle, &mut log);
     }
     log.line(now_secs(), "janitor: pass ends");
     report
@@ -326,6 +332,8 @@ pub struct Cleanup {
     recheck_until: Option<Instant>,
     /// The last janitor report (tests, DC2 notices).
     pub(crate) last_report: Option<PassReport>,
+    /// A pass removed something: one notice to show.
+    notice: Option<janitor::Done>,
     pub(crate) clock: Arc<dyn Clock>,
     pub(crate) probes: Arc<dyn Probes>,
     pub(crate) janitor_body: JanitorBody,
@@ -352,9 +360,10 @@ impl Default for Cleanup {
             started: None,
             recheck_until: None,
             last_report: None,
+            notice: None,
             clock: Arc::new(RealClock),
             probes: Arc::new(SysProbes::new()),
-            janitor_body: no_janitor,
+            janitor_body: janitor::run,
             dog: Watchdog::new(),
         }
     }
@@ -392,6 +401,9 @@ impl Cleanup {
                 self.janitor_next = Some(now + if short { HEAVY_RECHECK } else { JANITOR_EVERY });
                 if r.ran {
                     self.full_due = Some(now + JANITOR_EVERY);
+                }
+                if r.done.removed > 0 {
+                    self.notice = Some(r.done.clone());
                 }
                 self.last_report = Some(r);
             }
@@ -446,7 +458,7 @@ impl Cleanup {
     }
 }
 
-/// The window's local roots (a remote window has none here).
+/// LOCAL's workspace roots; an SSH place's folders are never among them.
 fn local_roots(app: &App) -> Vec<PathBuf> {
     let mut v = app.workspace.paths();
     v.sort();
@@ -454,13 +466,43 @@ fn local_roots(app: &App) -> Vec<PathBuf> {
     v
 }
 
+/// One info notice for a janitor pass that removed something (02_plan-cleanup.md §3).
+fn show_notice(app: &mut App) -> bool {
+    let Some(d) = app.cleanup.notice.take() else {
+        return false;
+    };
+    let log = d
+        .log
+        .as_deref()
+        .map(|p| p.display().to_string())
+        .unwrap_or_default();
+    let items = crate::i18n::pick(
+        d.removed,
+        app.tf("cleanup.janitor_items_one", &[]),
+        app.tf("cleanup.janitor_items", &[("count", &d.removed)]),
+    );
+    // Items that held no bytes (empty leftovers) must not read as "freed 0 B".
+    let text = if d.freed > 0 {
+        let size = janitor::size_label(d.freed);
+        app.tf(
+            "cleanup.janitor_freed",
+            &[("size", &size), ("items", &items), ("log", &log)],
+        )
+    } else {
+        app.tf(
+            "cleanup.janitor_removed",
+            &[("items", &items), ("log", &log)],
+        )
+    };
+    app.info(text);
+    true
+}
+
 /// The event loop's call (`event_loop::background_pass`). No file I/O here: work goes to
 /// threads. Returns whether something on screen changed.
 pub fn tick(app: &mut App, now: Instant) -> bool {
-    // LocalOnly: a remote window never starts a pass or writes a registry entry.
-    if app.is_remote() {
-        return false;
-    }
+    // The window is LOCAL's: its janitor serves local roots only (D127, D153); an SSH place
+    // never starts a pass or gets a registry entry.
     // Tests and windows without a state folder keep nothing.
     let Some(state) = app.ai.state_dir.clone() else {
         return false;
@@ -470,6 +512,8 @@ pub fn tick(app: &mut App, now: Instant) -> bool {
     let roots = local_roots(app);
     let settings = app.settings.cleanup.clone();
     let floor = app.settings.team.disk_floor_gb.saturating_mul(GIB);
+    app.cleanup.finish(now);
+    let shown = show_notice(app);
     let c = &mut app.cleanup;
     let started = *c.started.get_or_insert(now);
     if input != c.seen_input {
@@ -478,7 +522,6 @@ pub fn tick(app: &mut App, now: Instant) -> bool {
         c.last_input = Some(now);
         c.stamp_due = true;
     }
-    c.finish(now);
     // The shared input stamp: at most once per second, off the UI thread; like the registry,
     // only a window with a local folder writes (D-DC1-2). With cleanup.team off no pass runs,
     // so nothing reads the stamp and typing touches no file.
@@ -530,15 +573,15 @@ pub fn tick(app: &mut App, now: Instant) -> bool {
     }
     // The janitor (USER-14): due, idle for 30 s, nothing running, not turned off.
     if settings.team != CleanupMode::Auto || c.worker.is_some() {
-        return false;
+        return shown;
     }
     if c.janitor_next.is_some_and(|t| now < t) {
-        return false;
+        return shown;
     }
     let quiet_since = c.last_input.unwrap_or(started);
     if now.saturating_duration_since(quiet_since) < JANITOR_IDLE {
         c.janitor_next = Some(quiet_since + JANITOR_IDLE);
-        return false;
+        return shown;
     }
     c.stop.store(false, Ordering::Relaxed);
     // A short recheck (a heavy slot was busy lately) before the next full pass is due only
@@ -558,5 +601,5 @@ pub fn tick(app: &mut App, now: Instant) -> bool {
         recheck,
     };
     c.start_janitor(ctx);
-    false
+    shown
 }

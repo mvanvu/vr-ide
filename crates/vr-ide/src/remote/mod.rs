@@ -557,7 +557,8 @@ pub(crate) fn reopen_login(app: &mut App) -> bool {
         return false;
     };
     let (program, args) = app.remote_ui.backend.login(&link);
-    let target = app.remote_target().unwrap_or_default().to_string();
+    // The window-level link names no place (S10b moves the login per place).
+    let target = app.t("rlife.the_server").to_string();
     let label = app.tf("rconnect.login_label", &[("target", &target)]);
     open_login(
         app,
@@ -583,21 +584,6 @@ pub(crate) fn hide_login(app: &mut App) {
         && let Some(old) = app.remote_ui.login_tab.replace(tab)
     {
         old.close_later();
-    }
-}
-
-/// A login tab opened for the reconnect whose ssh ended before the master answered (the user
-/// cancelled it, or the login failed): it closes. `true` when one did.
-pub(crate) fn drop_ended_login(app: &mut App) -> bool {
-    if app.remote_ui.connect.is_some() {
-        return false;
-    }
-    match login_index(app) {
-        Some(i) if !app.terminal.tabs[i].running() => {
-            terminal::close_tab(app, i);
-            true
-        }
-        _ => false,
     }
 }
 
@@ -831,10 +817,9 @@ fn close_now(backend: &Arc<dyn Backend>, link: Link) {
     bounded(move || backend.close(&link));
 }
 
-/// Ends the remote window's server side: the supervisor stops and its thread is waited for
-/// (a reconnect launch in progress is cancelled and its ssh reaped), then the helper is told to
-/// end every process of the window at once and exits (AC-R16). Each step is bounded by
-/// [`CLOSE_WAIT`].
+/// Ends the window-level link's supervisor (none since the window stays local; S10b removes
+/// it with `RemoteUi.life`): its thread is waited for, bounded by [`CLOSE_WAIT`]. Each SSH
+/// place's helper is ended by [`end_places`].
 fn end_server(app: &mut App) {
     if let Some(mut life) = app.remote_ui.life.take()
         && let Some(sup) = life.take_supervisor()
@@ -842,9 +827,6 @@ fn end_server(app: &mut App) {
         bounded(move || sup.stop());
     }
     app.remote_ui.leaving = None;
-    if let Some(remote) = app.remote().cloned() {
-        bounded(move || remote.shutdown(true));
-    }
 }
 
 /// The window closes with SSH places open (plan ssh-ws §2, SEC-R20, SEC-R24): each place's
@@ -854,14 +836,7 @@ fn end_server(app: &mut App) {
 fn end_places(app: &mut App) -> Vec<Link> {
     let mut links = Vec::new();
     let mut logins = Vec::new();
-    // The old single-place window's own link is `RemoteUi`'s ([`end_server`] ends it).
-    let window = app.places.window();
-    for id in app
-        .places
-        .ids()
-        .into_iter()
-        .filter(|id| Some(*id) != window)
-    {
+    for id in app.places.ids() {
         let Some(ws) = app.places.ssh_mut(id) else {
             continue;
         };
@@ -890,20 +865,6 @@ pub(crate) fn disconnect(app: &mut App) {
         close_now(&backend, link);
     }
     close_login(app);
-}
-
-/// The remote side of a window that just went local (`App::become_local`): made new, with the
-/// same backend and state folder; the recent remote list is read again from its file.
-pub(crate) fn reset(app: &mut App) {
-    let backend = Arc::clone(&app.remote_ui.backend);
-    let state = app.remote_ui.state_dir.clone();
-    app.remote_ui = RemoteUi {
-        backend,
-        ..RemoteUi::default()
-    };
-    if let Some(dir) = state {
-        app.remote_ui.load(&dir);
-    }
 }
 
 /// The window closes: the master of a connect in progress, of a handover or of the remote

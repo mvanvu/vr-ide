@@ -1636,11 +1636,11 @@ fn copy_relpath_of_a_server_file_uses_the_server_root() {
     assert_eq!(clip.contents().unwrap(), "m.rs");
 }
 
-/// D133, the declared B5 exception (SEC-R8): in the old remote window `/save-as` takes the
-/// typed path as the server's: `~` is the server home, `~user` is refused, and a relative path
-/// with no server folder open starts from the server home, never from this machine's.
+/// D133 (SEC-R8): `/save-as` of a document of an SSH place takes the typed path as that
+/// server's: `~` is the server home, `~user` is refused, and a relative path with no server
+/// folder open starts from the server home, never from this machine's.
 #[test]
-fn old_remote_window_save_as_takes_tilde_and_base_from_the_server_home() {
+fn ssh_place_save_as_takes_tilde_and_base_from_the_server_home() {
     let mut app = App::with_workspace(
         crate::workspace::Workspace::empty(),
         vr_config::Keymap::load(None).0,
@@ -1662,13 +1662,15 @@ fn old_remote_window_save_as_takes_tilde_and_base_from_the_server_home() {
         move |i| i.home = home,
     );
     let fs = vr_remote::fs::RemoteFs::new(remote.clone());
-    app.become_remote(crate::place::RemotePlace::new(
-        remote,
-        std::sync::Arc::new(fs),
-    ))
-    .unwrap();
-    let place = app.window_place();
+    let doc = app.active;
+    let place = app
+        .add_server_place("bob@h", remote, fs, Vec::new())
+        .expect("an SSH place");
     assert!(!place.is_local());
+    // The untitled document belongs to the SSH place.
+    app.active = doc;
+    app.views[doc].place = place;
+    app.focus = crate::app::Focus::Editor;
     assert_eq!(slash::arg_place(&app, "save-as"), place);
     let at = |app: &App, arg: &str| slash::resolve_arg_at(app, place, arg);
     assert_eq!(at(&app, "~/x").unwrap(), server_home.join("x"));

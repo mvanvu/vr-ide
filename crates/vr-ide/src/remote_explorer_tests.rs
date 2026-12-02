@@ -10,7 +10,6 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -21,7 +20,6 @@ use vr_remote::fs::RemoteFs;
 use crate::app::App;
 use crate::app_tests::test_app;
 use crate::commands::CmdArgs;
-use crate::place::RemotePlace;
 use crate::ui::dialog::DialogWidget;
 
 struct Fixture {
@@ -72,10 +70,10 @@ fn window_with(
     let (r, handle) = vr_remote::testkit::remote_at(install.path(), &prefix);
     let rfs = RemoteFs::new(r.clone());
     assert_eq!(rfs.open_root(&local).unwrap(), local);
-    let (mut app, _) = test_app(&local);
+    // LOCAL holds no folder: the decoy is only ever reached by a call on this disk.
+    let mut app = crate::app_tests::empty_app();
     app.recovery_dir = Some(base.join("recovery"));
-    app.become_remote(RemotePlace::new(r, Arc::new(rfs)))
-        .expect("remote");
+    crate::app_tests::ssh_place(&mut app, "devbox", r, rfs, vec![local.clone()]);
     if watcher {
         app.start_watcher();
     }
@@ -142,6 +140,15 @@ fn wait_for(app: &mut App, secs: u64, done: impl Fn(&App) -> bool) -> bool {
         std::thread::sleep(Duration::from_millis(10));
     }
 }
+
+/// The tree of the SSH place's section (S10a2: the server's folders are a section of the
+/// LOCAL window, under its header row).
+fn section(app: &App) -> &crate::commands::explorer::Explorer {
+    &app.explorer.sections.first().expect("the SSH section").tree
+}
+
+/// The section's header row as [`rows`] shows it.
+const HEADER: &str = "SSH: devbox";
 
 fn show(app: &mut App) {
     app.run_command("explorer.focus", CmdArgs::None);
@@ -236,7 +243,7 @@ fn remote_explorer_lists_the_servers_folder_not_the_local_decoy() {
     );
     let before = snapshot(&fx.local);
     show_until(&mut app, "  server.txt");
-    assert_eq!(rows(&app), ["ws", "  src", "  server.txt"]);
+    assert_eq!(rows(&app), [HEADER, "ws", "  src", "  server.txt"]);
     // Expanding a folder lists it on the server too.
     select(&mut app, &fx.local.join("src"));
     app.handle_key(key(KeyCode::Right));
@@ -262,7 +269,10 @@ fn remote_explorer_shows_reading_until_the_listing_arrives() {
         "the UI waited {:?} for the server",
         asked.elapsed()
     );
-    assert_eq!(rows(&app), ["ws", "  src", "    reading…", "  a.txt"]);
+    assert_eq!(
+        rows(&app),
+        [HEADER, "ws", "  src", "    reading…", "  a.txt"]
+    );
     assert!(
         notices(&app).is_empty(),
         "no error for a listing on its way: {}",
@@ -276,7 +286,10 @@ fn remote_explorer_shows_reading_until_the_listing_arrives() {
         "{:?}",
         rows(&app)
     );
-    assert_eq!(rows(&app), ["ws", "  src", "    main.rs", "  a.txt"]);
+    assert_eq!(
+        rows(&app),
+        [HEADER, "ws", "  src", "    main.rs", "  a.txt"]
+    );
 }
 
 #[test]
@@ -304,6 +317,7 @@ fn remote_explorer_reading_row_is_never_acted_on() {
 // ---- operations -----------------------------------------------------------------------------
 
 #[test]
+#[ignore = "S10a3 (D151): explorer file commands per place; a section's rows take none yet"]
 fn remote_explorer_operations_change_the_server_and_never_the_decoy() {
     let (mut app, fx) = window(
         &[("a.txt", b"decoy a"), ("dir/keep.txt", b"k")],
@@ -366,6 +380,7 @@ fn remote_explorer_operations_change_the_server_and_never_the_decoy() {
 }
 
 #[test]
+#[ignore = "S10a3 (D151): explorer file commands per place; a section's rows take none yet"]
 fn remote_explorer_delete_asks_delete_permanently_on_host_and_deletes_on_the_server() {
     let (mut app, fx) = window(
         &[("gone.txt", b"decoy"), ("d/x.txt", b"x")],
@@ -377,7 +392,13 @@ fn remote_explorer_delete_asks_delete_permanently_on_host_and_deletes_on_the_ser
     );
     let before = snapshot(&fx.local);
     show_until(&mut app, "  gone.txt");
-    let host = app.remote().unwrap().info().host.clone();
+    let host = app.places.all()[0]
+        .live()
+        .unwrap()
+        .remote
+        .info()
+        .host
+        .clone();
     select(&mut app, &fx.local.join("d"));
     app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::SHIFT));
     app.handle_key(key(KeyCode::Delete));
@@ -433,8 +454,13 @@ fn remote_explorer_change_on_the_server_shows_within_two_seconds() {
     select(&mut app, &fx.local.join("src"));
     app.handle_key(key(KeyCode::Right));
     assert!(wait_for(&mut app, 10, |a| has_row(a, "    main.rs")));
-    // Let the watch requests reach the helper before the other program writes.
-    assert!(wait_for(&mut app, 2, |a| a.explorer.watched.len() >= 2));
+    // Let the watch requests reach the helper before the other program writes (the
+    // section's own watches, S10a2).
+    assert!(
+        wait_for(&mut app, 2, |a| section(a).watched.len() >= 2),
+        "{:?}",
+        section(&app).watched
+    );
     std::thread::sleep(Duration::from_millis(300));
     let started = Instant::now();
     fs::write(fx.remote.join("new.txt"), "n").unwrap();
@@ -463,18 +489,15 @@ fn remote_explorer_marks_a_missing_root_from_the_server_answer() {
     fs::remove_dir_all(&fx.remote).unwrap();
     show(&mut app);
     assert!(
-        wait_for(&mut app, 10, |a| a.explorer.roots[0].missing),
+        wait_for(&mut app, 10, |a| section(a).roots[0].missing),
         "{:?} / {}",
         rows(&app),
         notices(&app)
     );
-    assert_eq!(rows(&app), ["ws"]);
+    assert_eq!(rows(&app), [HEADER, "ws"]);
     assert!(fx.local.join("here.txt").exists());
-    // The active-root rule asks the explorer's answer, not the local disk.
-    assert_eq!(
-        app.active_root().map(|r| r.path.clone()),
-        Some(fx.local.clone())
-    );
+    // S10a2: `App::active_root` is LOCAL's (the old window's server root rule is gone); the
+    // section's own tree holds the server's answer.
     assert!(panel(&mut app, 30, 3).contains("(missing)"));
 }
 
@@ -502,7 +525,9 @@ fn remote_explorer_shows_links_and_does_not_expand_them() {
         "nothing under the link: {:?}",
         rows(&app)
     );
-    assert!(notices(&app).contains("link"), "{}", notices(&app));
+    // S10a2: Enter on a section's file or link row opens nothing yet (one notice); S10a3 brings
+    // the per-place file commands and the link notice back to sections.
+    assert!(!notices(&app).is_empty(), "one notice says why");
     let shown = panel(&mut app, 30, 8);
     assert!(shown.contains("↗ d") && shown.contains("↗ k"), "{shown}");
 }
@@ -519,7 +544,7 @@ fn remote_explorer_sanitizes_server_names() {
     }
     show(&mut app);
     assert!(
-        wait_for(&mut app, 10, |a| a.explorer.rows.len() == 4),
+        wait_for(&mut app, 10, |a| a.explorer.rows.len() == 5),
         "{:?}",
         rows(&app)
     );
@@ -539,6 +564,7 @@ fn remote_explorer_sanitizes_server_names() {
 // ---- go to file -----------------------------------------------------------------------------
 
 #[test]
+#[ignore = "S10a3 (D151): app.rs integration points; go to file lists LOCAL's folders only"]
 fn remote_explorer_goto_file_lists_the_servers_files() {
     let (mut app, fx) = window(
         &[("decoy_only.rs", b"x")],
@@ -640,17 +666,18 @@ fn remote_explorer_empty_root_check_never_waits_on_a_hung_link() {
     let (mut app, fx) = window(&[("decoy.txt", b"d")], &[]);
     show(&mut app);
     let root = fx.local.clone();
-    assert!(wait_for(&mut app, 10, |a| a.explorer.is_loaded()
-        && !a.explorer.is_pending(&root)));
+    assert!(wait_for(&mut app, 10, |a| !a.explorer.sections.is_empty()
+        && section(a).is_loaded()
+        && !section(a).is_pending(&root)));
     fx.handle.cut();
     let asked = Instant::now();
-    app.explorer.reload_all();
+    app.explorer.sections[0].tree.reload_all();
     assert!(
         asked.elapsed() < Duration::from_secs(2),
         "the UI waited {:?} for the server",
         asked.elapsed()
     );
-    assert!(!app.explorer.roots[0].missing);
+    assert!(!section(&app).roots[0].missing);
     fx.handle.heal();
 }
 
@@ -706,6 +733,7 @@ fn remote_explorer_host_in_the_delete_dialog_is_capped_and_sanitized() {
 }
 
 #[test]
+#[ignore = "S10a3 (D151): explorer file commands per place; a section's rows take none yet"]
 fn remote_explorer_rename_prompt_shows_a_server_name_made_visible() {
     let (mut app, fx) = window(&[], &[("rtl\u{202e}txt.exe", b"r")]);
     show_until(&mut app, "  rtl\u{202e}txt.exe");

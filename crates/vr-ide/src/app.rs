@@ -170,9 +170,6 @@ pub struct App {
     pub clipboard: Box<dyn Clipboard>,
     pub fs_rx: Option<Receiver<FsEvent>>,
     pub(crate) watcher: Option<Watcher>,
-    /// A remote window's watches on the server (the explorer's folders); the local `watcher`
-    /// keeps only vr-ide's own config files then (SEC-R8).
-    pub(crate) place_watcher: Option<Box<dyn vr_fs::WatchSet>>,
     /// Where watcher events go, kept so a place watcher can join the same channel.
     fs_tx: Option<mpsc::Sender<FsEvent>>,
     /// The terminal reports keys with the kitty protocol (all chords reachable).
@@ -289,8 +286,6 @@ pub struct App {
     pub session: Option<crate::session::Keeper>,
     /// An IDE reload requested (D116): `main` starts the new vr-ide once this one has ended.
     pub reload: Option<crate::reload::Plan>,
-    /// Where the workspace lives: the local disk, or a server after the connect (SEC-R8).
-    pub place: crate::place::PlaceSlot,
     /// The places of the window (LOCAL and each SSH workspace) and the one last active.
     pub places: crate::places::Places,
     /// The remote overlays and connect state ([`crate::remote`]).
@@ -360,7 +355,6 @@ impl App {
             clipboard,
             fs_rx: None,
             watcher: None,
-            place_watcher: None,
             fs_tx: None,
             keyboard_enhanced: false,
             cell_px: (0, 0),
@@ -415,7 +409,6 @@ impl App {
             git: Default::default(),
             session: None,
             reload: None,
-            place: Default::default(),
             places: Default::default(),
             remote_ui: Default::default(),
             orch: Default::default(),
@@ -503,15 +496,13 @@ impl App {
             .chars()
             .map(|c| if c.is_control() { '?' } else { c })
             .collect();
-        // A remote window names its server by the validated target (AC-R5, SEC-R21).
-        let tag: Option<String> = crate::remote::lifecycle::title_tag(self)
-            .map(|t| t.chars().filter(|c| !c.is_control()).collect());
-        match (tag, label.is_empty()) {
+        // The window is LOCAL's: its title names LOCAL's folders only; an SSH place is named
+        // by its explorer section and its tabs, never by the title (no server text there).
+        if label.is_empty() {
             // No folder (AC-1): the name alone.
-            (None, true) => "vr-ide".to_string(),
-            (None, false) => format!("vr-ide — {label}"),
-            (Some(tag), true) => format!("vr-ide — {tag}"),
-            (Some(tag), false) => format!("vr-ide — {tag} {label}"),
+            "vr-ide".to_string()
+        } else {
+            format!("vr-ide — {label}")
         }
     }
 
@@ -525,23 +516,16 @@ impl App {
     /// starts and relative paths are taken from. `None` without a folder (see
     /// [`App::work_dir`]).
     pub fn active_root(&self) -> Option<&Root> {
-        let file = self.active_doc().and_then(|d| d.path.as_deref());
-        if self.is_remote() {
-            // Whether a server folder is gone is the explorer's last answer from the server,
-            // never a stat of this disk.
-            return self
-                .workspace
-                .active_root_by(file, |r| self.root_missing(&r.path));
-        }
+        // `App.workspace` holds LOCAL's folders: a server file's path names none of them.
+        let file = self
+            .active_doc()
+            .filter(|_| {
+                self.views
+                    .get(self.active)
+                    .is_some_and(|v| v.place.is_local())
+            })
+            .and_then(|d| d.path.as_deref());
         self.workspace.active_root(file)
-    }
-
-    /// The explorer's mark for the root `path`: its folder was not found when last read.
-    pub(crate) fn root_missing(&self, path: &Path) -> bool {
-        self.explorer
-            .roots
-            .iter()
-            .any(|r| r.path == path && r.missing)
     }
 
     /// Where something that needs a folder but not a project runs (a new terminal, a
@@ -556,7 +540,14 @@ impl App {
     /// For a feature that only works on a project folder: without a workspace folder it says
     /// once that one must be added first and gives `true`, so the caller stops (AC-3).
     pub fn needs_folder(&mut self, what: &str) -> bool {
-        let none = self.workspace.is_empty();
+        self.needs_folder_at(vr_core::place::PlaceId::LOCAL, what)
+    }
+
+    /// [`App::needs_folder`] on `place`'s folders: an SSH place's search runs on its own
+    /// folders while LOCAL holds none.
+    pub fn needs_folder_at(&mut self, place: vr_core::place::PlaceId, what: &str) -> bool {
+        let none = crate::place_jobs::workspace_of(self, place)
+            .is_none_or(crate::workspace::Workspace::is_empty);
         if none {
             self.warn(self.tf(
                 "app.needs_folder",
@@ -660,23 +651,24 @@ impl App {
                 (tx, Some(rx))
             }
         };
-        // place: local-state (a remote window watches only config files)
+        // place: local-state (the local watcher; SSH places' files have their own watches)
         match Watcher::new(tx.clone()) {
             Ok(mut w) => {
                 let own = w.own_writes();
                 let mut failed = Vec::new();
-                // A remote window's documents are server files: the place watcher has them.
-                let local_docs: &mut [Document] = if self.place.get().is_remote() {
-                    &mut []
-                } else {
-                    &mut self.docs
-                };
+                // Only LOCAL's documents: a server file is watched by its place's watches.
+                let local_docs = self
+                    .docs
+                    .iter_mut()
+                    .zip(&self.views)
+                    .filter(|(_, v)| v.place.is_local())
+                    .map(|(d, _)| d);
                 for doc in local_docs {
                     doc.set_own_writes(own.clone());
                     let Some(p) = &doc.path else {
                         continue;
                     };
-                    // place: guarded (`local_docs` is empty in a remote window, above)
+                    // place: guarded (LOCAL's documents only, above)
                     if let Err(e) = w.watch(p) {
                         failed.push(e.to_string());
                     }
@@ -690,83 +682,33 @@ impl App {
                 for e in failed {
                     self.warn(self.tf("app.watch_failed", &[("error", &e)]));
                 }
-                self.ensure_place_watcher();
             }
             Err(e) => {
                 self.warn(self.tf("app.watch_off", &[("error", &e)]));
-                // The server's watches do not need the local watcher.
-                self.ensure_place_watcher();
             }
         }
+        // The SSH places' watches do not need the local watcher.
+        self.ensure_place_watches();
     }
 
-    /// A remote window watches the explorer's folders on the server, through the same channel
-    /// as the local watcher (late listings are announced there too). Folder watches the local
-    /// watcher held before the window became remote end; it keeps the config files.
-    pub(crate) fn ensure_place_watcher(&mut self) {
-        if !self.is_remote() || self.place_watcher.is_some() {
-            return;
-        }
-        // Without a local watcher (it failed, or was never started) the server's watches get a
-        // channel of their own: late listings are announced there.
-        let tx = match &self.fs_tx {
-            Some(tx) => tx.clone(),
-            None => {
-                let (tx, rx) = mpsc::channel();
-                self.fs_tx = Some(tx.clone());
-                self.fs_rx = Some(rx);
-                tx
-            }
-        };
-        match self.fs().watcher(tx) {
-            Ok(w) => {
-                let old: Vec<PathBuf> = self.explorer.watched.drain().collect();
-                if let Some(local) = &mut self.watcher {
-                    local.unwatch_dirs(&old); // place: local-state
-                }
-                // Documents opened before the watches started (R23).
-                let mut w = w;
-                let mut failed = Vec::new();
-                for p in self.docs.iter().filter_map(|d| d.path.as_deref()) {
-                    // place: fenced (the server's watcher, from `self.fs()`)
-                    if let Err(e) = w.watch(p) {
-                        failed.push(e.to_string());
-                    }
-                }
-                self.place_watcher = Some(w);
-                for e in failed {
-                    let error = crate::ui::safe_text::sanitize(&e);
-                    self.warn(self.tf("app.watch_failed", &[("error", &error)]));
-                }
-            }
-            Err(e) => {
-                let error = crate::ui::safe_text::sanitize(&e.to_string());
-                self.warn(self.tf("app.watch_off", &[("error", &error)]));
-            }
-        }
-    }
-
-    /// The watches of the workspace folders: the server's in a remote window, else the local
-    /// watcher.
-    pub(crate) fn ws_watcher(&mut self) -> Option<&mut (dyn vr_fs::WatchSet + 'static)> {
-        self.watcher_of(self.window_place())
-    }
-
-    /// The watches of `place`: the local watcher for LOCAL, the server's for the SSH place of
-    /// the old remote window; `None` for any other place (it has no watches in this window).
+    /// The watches of `place`: the local watcher for LOCAL, the SSH place's own watches
+    /// (they take only that place's paths); `None` for a place without them (disconnected,
+    /// not started, or not in the window).
     pub(crate) fn watcher_of(
         &mut self,
         place: vr_core::place::PlaceId,
     ) -> Option<&mut (dyn vr_fs::WatchSet + 'static)> {
         if place.is_local() {
-            self.watcher
+            return self
+                .watcher
                 .as_mut()
-                .map(|w| w as &mut (dyn vr_fs::WatchSet + 'static))
-        } else if place == self.window_place() {
-            self.place_watcher.as_deref_mut()
-        } else {
-            None
+                .map(|w| w as &mut (dyn vr_fs::WatchSet + 'static));
         }
+        self.places
+            .ssh_mut(place)?
+            .watch
+            .as_mut()
+            .map(|w| w as &mut (dyn vr_fs::WatchSet + 'static))
     }
 
     /// Starts git for the workspace roots (M7-4a): each root's repo is found on a thread of
@@ -791,7 +733,8 @@ impl App {
         if !self.explorer.watching {
             return;
         }
-        self.ensure_place_watcher();
+        self.ensure_place_watches();
+        commands::explorer::sync_section_watches(self);
         let ex = &self.explorer;
         // Every root's own folder is watched (its top level is always listed), plus each
         // expanded folder.
@@ -822,11 +765,11 @@ impl App {
         // a root not found here is marked missing and named once, instead of a watch error.
         // One stat per root about to be watched, never per frame.
         let mut found_missing = Vec::new();
-        // (A remote window learns it from the server's listing instead, never this disk.)
-        if self.workspace.is_multi() && !self.is_remote() {
+        // (An SSH section learns it from the server's listing instead, never this disk.)
+        if self.workspace.is_multi() {
             new.retain(|p| {
                 let lost = roots.contains(p)
-                    // place: guarded (local window only)
+                    // place: guarded (`App.workspace` is LOCAL's folders)
                     && matches!(std::fs::metadata(p), Err(e) if e.kind() == std::io::ErrorKind::NotFound);
                 if lost {
                     found_missing.push(p.clone());
@@ -844,12 +787,12 @@ impl App {
             return;
         }
         let mut failed = Vec::new();
-        if let Some(w) = self.ws_watcher() {
+        if let Some(w) = self.watcher_of(vr_core::place::PlaceId::LOCAL) {
             for p in &gone {
                 w.unwatch_dir(p);
             }
             for p in &new {
-                // place: fenced (`ws_watcher` is the server's watcher in a remote window)
+                // place: local-state (LOCAL's watcher, LOCAL's folders)
                 if let Err(e) = w.watch_dir(p) {
                     failed.push(e.to_string());
                 }
@@ -867,11 +810,9 @@ impl App {
 
     // ---- documents ---------------------------------------------------------------------
 
+    /// LOCAL's files only: a server path never goes to a local recent list (AC-R20,
+    /// SEC-R27); an SSH place's tab is added by `place_jobs`, which never calls this.
     fn remember_recent(&mut self, path: &Path) {
-        // A server path never goes to a local recent list (AC-R20, SEC-R27).
-        if self.is_remote() {
-            return;
-        }
         self.recent.retain(|p| p != path);
         self.recent.insert(0, path.to_path_buf());
         self.recent.truncate(RECENT_MAX);
@@ -904,9 +845,6 @@ impl App {
 
     /// The file `from` is now `to`: the recent-files list follows (in memory and on disk).
     pub fn recent_file_renamed(&mut self, from: &Path, to: &Path) {
-        if self.is_remote() {
-            return;
-        }
         if self.recent.iter().any(|p| p == from) {
             self.recent.retain(|p| p != to);
             for p in &mut self.recent {
@@ -928,31 +866,28 @@ impl App {
         }
     }
 
-    /// Opens `path` (relative paths are taken from the project root) in a new tab, or
-    /// activates its tab when it is already open.
+    /// Opens the LOCAL file `path` (relative paths are taken from the project root) in a new
+    /// tab, or activates its tab when it is already open. An SSH place's file opens through
+    /// `place_jobs::open_at` with its place.
     pub fn open_path(&mut self, path: &Path) -> anyhow::Result<()> {
         let path = self.resolve(path);
+        // A tab of a server file with the same path is another file (SEC-S1).
         if let Some(i) = self
             .docs
             .iter()
-            .position(|d| d.path.as_deref() == Some(&path))
+            .zip(&self.views)
+            .position(|(d, v)| v.place.is_local() && d.path.as_deref() == Some(&path))
         {
             self.set_active(i);
             self.remember_recent(&path);
             return Ok(());
         }
-        // The server answers on a place job (R23): the tab comes when the bytes are in.
-        if self.is_remote() {
-            return match crate::place_jobs::open_remote(self, path, false) {
-                Some(Err(msg)) => Err(anyhow::Error::msg(msg)),
-                _ => Ok(()),
-            };
-        }
         // A running project replace never writes a file a tab opens on.
         let claim = commands::search::before_tab_opens(self, &path)
             .map_err(|m| anyhow::Error::new(commands::search::BeingReplaced(m)))?;
+        // place: local (LOCAL's file system)
         let doc = match self
-            .fs()
+            .local_fs()
             .open_doc(&path, self.settings.max_highlight_bytes, false)
         {
             Ok(d) => d,
@@ -971,18 +906,16 @@ impl App {
         Ok(())
     }
 
-    /// Shows the just opened `doc` of `path` in a new, active tab, watched where its file
-    /// lives (the local watcher, or the server's in a remote window).
+    /// Shows the just opened LOCAL `doc` of `path` in a new, active tab, watched by the local
+    /// watcher (an SSH place's tab comes through `place_jobs`, watched by its place).
     pub(crate) fn add_doc(&mut self, mut doc: Document, path: &Path) {
         let path = path.to_path_buf();
         doc.buffer.set_options(self.buffer_options());
-        self.ensure_place_watcher();
-        // Every document the old single-place window opens is a file of its place.
-        let place = self.window_place();
+        let place = vr_core::place::PlaceId::LOCAL;
         let mut failed = None;
         if let Some(w) = self.watcher_of(place) {
             doc.set_own_writes(w.own_writes());
-            // place: fenced (`ws_watcher` is the server's watcher in a remote window)
+            // place: local-state (LOCAL's watcher, a LOCAL file)
             if let Err(e) = w.watch(&path) {
                 failed = Some(crate::ui::safe_text::sanitize(&e.to_string()));
             }
@@ -1022,27 +955,29 @@ impl App {
         }
     }
 
-    /// After Save As: the watcher follows the document to its new path.
-    pub fn rewatch(&mut self, old: Option<&Path>, new: &Path) {
+    /// After Save As: the watches of `place` (its document's) follow the document to its new
+    /// path; another place's watches never see it (SEC-S1).
+    pub fn rewatch(&mut self, place: vr_core::place::PlaceId, old: Option<&Path>, new: &Path) {
         if old == Some(new) {
             return;
         }
         let still_open = |p: &Path| {
             self.docs
                 .iter()
-                .filter(|d| d.path.as_deref() == Some(p))
+                .zip(&self.views)
+                .filter(|(d, v)| v.place == place && d.path.as_deref() == Some(p))
                 .count()
         };
         let drop_old = old
-            .filter(|p| still_open(p) == 0 && !self.is_config_file(p))
+            .filter(|p| still_open(p) == 0 && !self.is_config_file(place, p))
             .map(Path::to_path_buf);
-        let Some(w) = self.ws_watcher() else {
+        let Some(w) = self.watcher_of(place) else {
             return;
         };
         if let Some(p) = drop_old {
             w.unwatch(&p);
         }
-        // place: fenced (`ws_watcher` is the server's watcher in a remote window)
+        // place: fenced (`watcher_of(place)`: the place's own watches take only its paths)
         if let Err(e) = w.watch(new) {
             let e = crate::ui::safe_text::sanitize(&e.to_string());
             let msg = self.tf("app.watch_failed", &[("error", &e)]);
@@ -1091,7 +1026,7 @@ impl App {
         };
         let shared = doc.path.as_deref().is_some_and(|p| same_file(self, p))
             // settings.toml and keymap.toml stay watched for the live reload (T24).
-            || doc.path.as_deref().is_some_and(|p| self.is_config_file(p));
+            || doc.path.as_deref().is_some_and(|p| self.is_config_file(place, p));
         if let (Some(p), false) = (&doc.path, shared)
             && let Some(w) = self.watcher_of(place)
         {
@@ -1447,8 +1382,8 @@ impl App {
         // The welcome screen is the only reader of the monitor: nothing is read behind a file or a panel that covers it.
         // Before the first frame nothing is known: sample as usual.
         let covered = self.layout.status.height > 0 && self.layout.editor.height == 0;
-        // A remote window samples nothing local: its root paths name server folders (AC-R17).
-        let welcome_drawn = self.docs.is_empty() && !covered && !self.is_remote();
+        // The root sampled is LOCAL's (`active_root` never names a server folder, AC-R17).
+        let welcome_drawn = self.docs.is_empty() && !covered;
         // No folder open (empty workspace): the home folder's filesystem.
         // Only while the welcome is drawn: nothing reads the figure otherwise.
         if welcome_drawn {
@@ -1545,27 +1480,12 @@ impl App {
         }
     }
 
-    /// The recovery-name prefix of this window's buffers: the SSH workspace's
-    /// ([`crate::recovery::place_prefix`]), `None` in a local window.
-    pub fn recovery_place(&self) -> Option<String> {
-        self.recovery_place_of(self.window_place())
-    }
-
     /// The recovery-name prefix of place `id`'s buffers: `None` for LOCAL (no prefix), the SSH
     /// place's [`crate::recovery::place_prefix`] otherwise. A place no longer in the window
     /// still gets a prefix of its own (its id), so its buffers never take a local file's name.
     pub fn recovery_place_of(&self, id: vr_core::place::PlaceId) -> Option<String> {
         if id.is_local() {
             return None;
-        }
-        // The old remote window's live connection answers as it always did.
-        if id == self.window_place()
-            && let Some(r) = self.remote()
-        {
-            return Some(crate::recovery::place_prefix(
-                &r.info().host,
-                &r.info().install_id,
-            ));
         }
         Some(match self.places.ssh(id) {
             Some(s) => s.recovery_prefix(),
@@ -2101,23 +2021,20 @@ impl App {
 
     /// Compares the open document at `path` with the disk: reload when unmodified, otherwise
     /// keep the buffer and mark the tab.
+    /// An event of the local watcher names a LOCAL file: a server file of the same path is
+    /// another file and is never checked here (its place's watches report it, SEC-S1).
     fn recheck(&mut self, path: &Path) {
         let Some(i) = self
             .docs
             .iter()
-            .position(|d| d.path.as_deref() == Some(path))
+            .zip(&self.views)
+            .position(|(d, v)| v.place.is_local() && d.path.as_deref() == Some(path))
         else {
             return;
         };
-        // A server file's version is asked for on a place job (R23), by the document's own
-        // place, never by what is focused.
-        if !self.views[i].place.is_local() {
-            crate::place_jobs::recheck_remote(self, path, false);
-            return;
-        }
         let doc = &mut self.docs[i];
         let before = doc.disk_state;
-        // place: guarded (a server file returned above)
+        // place: guarded (LOCAL's documents only, above)
         let state = doc.check_disk();
         self.after_disk_check(i, before, state);
     }
@@ -2153,6 +2070,7 @@ impl App {
             // re-check reloads before it gets here; this keeps any other caller safe.
             return crate::place_jobs::reload_remote(self, i);
         }
+        let place = self.views[i].place;
         let doc = &mut self.docs[i];
         let msg = match state {
             // place: guarded (a server file returned above)
@@ -2168,11 +2086,11 @@ impl App {
             },
             DiskState::ChangedOnDisk if before != state => Some((
                 NoticeLevel::Warning,
-                crate::remote::lifecycle::kept_notice(self, &name, false),
+                crate::remote::lifecycle::kept_notice(self, place, &name, false),
             )),
             DiskState::DeletedOnDisk if before != state => Some((
                 NoticeLevel::Warning,
-                crate::remote::lifecycle::kept_notice(self, &name, true),
+                crate::remote::lifecycle::kept_notice(self, place, &name, true),
             )),
             _ => None,
         };
@@ -2241,17 +2159,11 @@ impl App {
             .iter()
             .map(|r| (r.path.clone(), r.name.clone()))
             .collect();
-        // The index lists the place of the window's folders and says so.
-        let place = self.window_place();
-        if let Some(remote) = self.remote() {
-            // The server lists its own files (SEC-R8): this disk is never walked.
-            remote.file_list(roots, tx);
-        } else {
-            // Detached: the walk ends when it is done or when `index_rx` is dropped.
-            // place: guarded (a remote window took the branch above)
-            drop(vr_fs::FileIndex::build_roots(roots, tx));
-        }
-        self.index_place = place;
+        // The index lists LOCAL's folders (`App.workspace`) and says so.
+        // Detached: the walk ends when it is done or when `index_rx` is dropped.
+        // place: local (LOCAL's folders)
+        drop(vr_fs::FileIndex::build_roots(roots, tx));
+        self.index_place = vr_core::place::PlaceId::LOCAL;
         self.index_rx = Some(rx);
     }
 
@@ -2267,14 +2179,66 @@ impl App {
     pub fn drain_fs_events(&mut self) {
         let events: Vec<FsEvent> = match &self.fs_rx {
             Some(rx) => rx.try_iter().collect(),
-            None => return,
+            None => Vec::new(),
         };
+        let placed = self.drain_place_events();
+        if self.fs_rx.is_none() && placed.is_empty() {
+            return;
+        }
         for ev in events {
             self.apply_fs_event(ev);
+        }
+        for (place, ev) in placed {
+            self.apply_place_event(place, ev);
         }
         commands::explorer::flush(self);
         self.sync_explorer_watches();
         self.sync_mode();
+    }
+
+    /// Every pending event of the SSH places' own watches, each with its place.
+    fn drain_place_events(&self) -> Vec<(vr_core::place::PlaceId, FsEvent)> {
+        let mut out = Vec::new();
+        for s in self.places.all() {
+            if let Some(rx) = &s.watch_rx {
+                out.extend(rx.try_iter().map(|ev| (s.id(), ev)));
+            }
+        }
+        out
+    }
+
+    /// An event of SSH place `place`'s watches: only that place hears it (SEC-S1) — its
+    /// section re-reads the folders it touched (a late listing announced included), its git
+    /// takes it, and its open files are checked against the server, never this disk.
+    pub(crate) fn apply_place_event(&mut self, place: vr_core::place::PlaceId, ev: FsEvent) {
+        commands::explorer::on_place_event(self, place, &ev);
+        crate::git::on_fs_event_at(self, place, &ev);
+        match ev {
+            FsEvent::Modified(p) | FsEvent::Created(p) | FsEvent::Removed(p) => {
+                crate::place_jobs::recheck_at(self, place, &p, false)
+            }
+            FsEvent::Renamed(from, to) => {
+                crate::place_jobs::recheck_at(self, place, &from, false);
+                crate::place_jobs::recheck_at(self, place, &to, false);
+            }
+            FsEvent::Rescan(dir) => {
+                let paths: Vec<PathBuf> = self
+                    .docs
+                    .iter()
+                    .zip(&self.views)
+                    .filter(|(_, v)| v.place == place)
+                    .filter_map(|(d, _)| d.path.clone())
+                    .filter(|p| p.starts_with(&dir))
+                    .collect();
+                for p in paths {
+                    crate::place_jobs::recheck_at(self, place, &p, false);
+                }
+            }
+            FsEvent::Error(msg) => {
+                let error = crate::ui::safe_text::sanitize(&msg);
+                self.warn(self.tf("app.watch_error", &[("error", &error)]));
+            }
+        }
     }
 }
 

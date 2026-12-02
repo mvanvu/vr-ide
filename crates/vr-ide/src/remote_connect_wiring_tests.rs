@@ -36,8 +36,6 @@ pub(crate) struct World {
     pub(crate) app: App,
     _dir: tempfile::TempDir,
     pub(crate) srv: tempfile::TempDir,
-    /// Terminal tabs a case took out of the panel and keeps running until the world ends.
-    pub(crate) kept_tabs: Vec<crate::commands::terminal::TermTab>,
 }
 
 pub(crate) fn world(alive: bool, scripts: Vec<Script>) -> World {
@@ -55,7 +53,6 @@ pub(crate) fn world(alive: bool, scripts: Vec<Script>) -> World {
         app,
         _dir: dir,
         srv,
-        kept_tabs: Vec::new(),
     }
 }
 
@@ -155,8 +152,7 @@ fn connect_adds_section_and_ssh_tab_keeps_local() {
     run_until(&mut w.app, "the SSH place", |a| !a.places.all().is_empty());
     assert!(!remote::busy(&w.app), "the handover is over");
     // The window stays local: its folder and its open file are untouched.
-    assert!(!w.app.is_remote());
-    assert!(w.app.places.window().is_none(), "no old remote window");
+    assert_eq!(w.app.places.all().len(), 1, "one SSH section");
     assert_eq!(w.app.workspace.paths(), vec![local_root.clone()]);
     assert_eq!(w.app.docs.len(), 1, "the local file stays open");
     assert!(w.app.views[0].place.is_local());
@@ -433,7 +429,7 @@ fn remote_connect_wiring_esc_in_the_server_picker_closes_the_master() {
     assert!(w.app.folder_picker.is_none());
     assert!(w.app.remote_ui.handover.is_none());
     wait_for(|| w.fake.closes.load(Ordering::Relaxed) == 1);
-    assert!(!w.app.is_remote());
+    assert!(w.app.places.all().is_empty(), "no SSH place");
     assert_eq!(
         notices(&w.app),
         vec!["SSH bob@h: connecting cancelled; the window is unchanged".to_string()]
@@ -514,7 +510,7 @@ fn remote_connect_wiring_a_login_that_ends_leaves_the_window_unchanged() {
         vec!["SSH bob@h: login cancelled or failed; the window is unchanged".to_string()]
     );
     assert_eq!(w.app.workspace.paths(), roots);
-    assert!(!w.app.is_remote());
+    assert!(w.app.places.all().is_empty(), "no SSH place");
 }
 
 #[test]

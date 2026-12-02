@@ -57,21 +57,9 @@ fn save(app: &mut App, _: CmdArgs) -> CmdResult {
 }
 
 /// The place of document `i`'s file (its `View.place`), fixed when the tab opened. A tab
-/// without a view (never made by the app) counts as the old window's place, so it is never
-/// taken for a local file in a remote window. In the old single-place remote window a LOCAL
-/// tab without a file (`/keys`, the AI diff, an untitled buffer: `View.place` is LOCAL by
-/// default) is the window's place too, so its Save As goes to the server as before places
-/// (review_S0 B5; S10a drops this case).
+/// without a view (never made by the app) is LOCAL's (the window's own).
 pub fn doc_place(app: &App, i: usize) -> PlaceId {
-    let place = app
-        .views
-        .get(i)
-        .map_or_else(|| app.window_place(), |v| v.place);
-    let no_file = app.docs.get(i).is_some_and(|d| d.path.is_none());
-    if place.is_local() && no_file && app.is_remote() {
-        return app.window_place();
-    }
-    place
+    app.views.get(i).map_or(PlaceId::LOCAL, |v| v.place)
 }
 
 /// Whether document `i` is a file of an SSH place (saved, reloaded and checked through
@@ -81,25 +69,21 @@ fn on_server(app: &App, i: usize) -> bool {
 }
 
 /// The place a typed path names (Open File, a new untitled tab): the active document's place;
-/// without one, the old single-place remote window's place (every path typed there is the
-/// server's, review_S0 B5; S10a drops this case), else [`App::active_place`].
+/// without one, [`App::active_place`].
 pub fn typed_place(app: &App) -> PlaceId {
     let file_tab =
         app.active < app.docs.len() && app.views.get(app.active).is_some_and(|v| v.title.is_none());
     if file_tab {
         return doc_place(app, app.active);
     }
-    if app.is_remote() {
-        return app.window_place();
-    }
     app.active_place()
 }
 
-/// `path` typed for `place`, made absolute: the old window's place resolves as
-/// [`App::resolve`] does (its active root); another place against its own first folder. A
-/// relative path of a place without folders stays relative (its file system refuses it).
+/// `path` typed for `place`, made absolute: LOCAL resolves as [`App::resolve`] does (its
+/// active root); an SSH place against its own first folder. A relative path of a place
+/// without folders stays relative (its file system refuses it).
 pub fn resolve_at(app: &App, place: PlaceId, path: &Path) -> PathBuf {
-    if place == app.window_place() {
+    if place.is_local() {
         return app.resolve(path);
     }
     let base = crate::place_jobs::workspace_of(app, place)
@@ -204,13 +188,10 @@ pub fn save_doc(app: &mut App, i: usize) -> SaveOutcome {
 }
 
 /// What follows a write of a LOCAL document's file `p` (only LOCAL documents come here): the
-/// explorer hears of it while it shows this disk (the old remote window's explorer shows the
-/// server, whose file of the same path was not written), and settings.toml / keymap.toml
-/// apply when saved (T24; a LOCAL file only, never a server file of the same path).
+/// window's own tree (this disk's) hears of it, and settings.toml / keymap.toml apply when
+/// saved (T24; a LOCAL file only, never a server file of the same path).
 fn after_local_write(app: &mut App, p: &Path) {
-    if app.window_place().is_local() {
-        super::explorer::note_written(app, p);
-    }
+    super::explorer::note_written(app, p);
     app.config_file_changed(p, true);
 }
 
@@ -632,10 +613,8 @@ pub fn save_as_doc(
     for j in other_tabs_on(app, i, target).into_iter().rev() {
         app.close_doc(j);
     }
-    // `rewatch` goes to the window's watcher, which is this disk's only in a local window.
-    if app.window_place().is_local() {
-        app.rewatch(old.as_deref(), target);
-    }
+    // A LOCAL document: `rewatch` goes to LOCAL's watcher.
+    app.rewatch(PlaceId::LOCAL, old.as_deref(), target);
     hard_link_notice(app, &name, saved);
     after_local_write(app, target);
     app.dirty = true;
@@ -881,9 +860,10 @@ pub fn prompt_deleted(app: &mut App, i: usize) {
         .as_deref()
         .map(|p| app.display_path(p))
         .unwrap_or_default();
-    // A remote window's file was deleted on the server, which the question names.
-    let (title, message) =
-        crate::remote::lifecycle::deleted_wording(app, &name).unwrap_or_else(|| {
+    // A server file was deleted on its place's server, which the question names.
+    let place = app.views.get(i).map_or(PlaceId::LOCAL, |v| v.place);
+    let (title, message) = crate::remote::lifecycle::deleted_wording(app, place, &name)
+        .unwrap_or_else(|| {
             (
                 app.t("file.deleted_title").to_string(),
                 app.tf("file.deleted", &[("name", &name)]),

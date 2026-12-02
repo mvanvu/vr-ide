@@ -45,10 +45,9 @@ pub fn render_list(buf: &mut Buffer, list: Rect, app: &mut App, focused: bool, t
 }
 
 /// The tab bar's place tag ([`crate::ui::tabs::place_tag_text`]) before the file rows of an
-/// SSH place's results. None for LOCAL, and for the old single-place remote window's own
-/// place, whose rows are drawn as before (B5; from S10a every SSH place is tagged).
+/// SSH place's results; none for LOCAL.
 fn place_tag(app: &App, place: PlaceId) -> Option<String> {
-    if place == app.window_place() {
+    if place.is_local() {
         return None;
     }
     crate::ui::tabs::place_tag_text(app, place)

@@ -1136,6 +1136,10 @@ fn run(
                 None => spawn::Start::Mode(mode),
             });
             s.switch.handled = false;
+            // R1: the switch goes into vr-ide's run log, for the run report.
+            let ev = logged(app, &tool_name, &p, to.as_deref());
+            super::run_report::record(app, &ev);
+            let s = &mut app.ai.sessions[i];
             // The account names every other notice uses (`claude`, `claude@work`).
             let from = usage::account_name(&tool_name, p.from.as_deref());
             if p.manual {
@@ -1177,6 +1181,31 @@ fn run(
         }
     }
     app.dirty = true;
+}
+
+/// The run-log line of the switch `p` of a `tool` session to `to` that just started: chosen by
+/// hand (`User`) or at a limit, with the account left's last known usage and limit.
+fn logged(app: &App, tool: &str, p: &Pending, to: Option<&str>) -> super::run_log::Event {
+    let last = limits::state_key(tool, p.from.as_deref())
+        .and_then(|k| app.ai.account_usage.get(&k))
+        .map(|u| u.at(usage::now_secs()));
+    let pct = |w: Option<usage::Window>| w.map(|w| w.used_percentage);
+    super::run_log::Event::Switch {
+        at: usage::now_secs(),
+        tool: tool.to_string(),
+        from: p.from.clone(),
+        to: to.map(str::to_string),
+        reason: if p.manual {
+            super::run_log::Reason::User
+        } else {
+            super::run_log::Reason::Limit
+        },
+        team: false,
+        away: app.away.on,
+        limited_until: p.until,
+        from_five_hour: last.as_ref().and_then(|u| pct(u.five_hour)),
+        from_seven_day: last.as_ref().and_then(|u| pct(u.seven_day)),
+    }
 }
 
 /// The new run is starting: reads its screen once after each quiet second and types the

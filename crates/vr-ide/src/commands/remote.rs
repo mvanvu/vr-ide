@@ -39,31 +39,12 @@ fn retry(app: &mut App, _: CmdArgs) -> CmdResult {
     Ok(())
 }
 
-/// `SSH: Connect to Host…` (AC-R1): the command window with the host list. A remote window
-/// says it is connected already (one window, one place, D11).
+/// `SSH: Connect to Host…` (AC-R1): the command window with the host list. The window stays
+/// local and gains one SSH place per connect (a second connect to a live target is refused by
+/// the connect itself, SEC-S7).
 fn connect(app: &mut App, _: CmdArgs) -> CmdResult {
-    if let Some(text) = already(app) {
-        app.warn(text);
-        return Ok(());
-    }
     super::workspace::open_slash(app, SLASH);
     Ok(())
-}
-
-/// The notice of a connect asked for in a remote window.
-fn already(app: &App) -> Option<String> {
-    if !app.is_remote() {
-        return None;
-    }
-    let target = app
-        .remote_target()
-        .map(str::to_string)
-        .or_else(|| {
-            app.remote()
-                .map(|r| crate::ui::safe_text::sanitize(&r.info().host))
-        })
-        .unwrap_or_default();
-    Some(app.tf("rconnect.already", &[("target", &target)]))
 }
 
 /// The list rows of `/remote <typed>` as (value, label): the value is the target, or `#n` for
@@ -91,9 +72,6 @@ pub fn rows(app: &App, typed: &str, hosts: &[String]) -> Vec<(String, String)> {
 /// `/remote <target|#n>`: connects (the checks of the one target validator first; a bad
 /// target keeps the window open with the message).
 pub fn slash(app: &mut App, arg: &str) -> Result<(), String> {
-    if let Some(text) = already(app) {
-        return Err(text);
-    }
     let arg = arg.trim();
     let (target, folders) = match arg.strip_prefix('#') {
         Some(n) => {

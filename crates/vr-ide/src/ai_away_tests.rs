@@ -648,7 +648,6 @@ fn away_skips_place_not_live() {
     let t = app.settings.ai_tools[0].clone();
     start(&mut app, &d, &t);
     let server = app.places.test_add("devbox");
-    assert!(!app.is_remote(), "the window itself stays local");
     let s = &mut app.ai.sessions[0];
     s.tab.set_place(server);
     s.usage_files = None;
@@ -713,33 +712,6 @@ fn away_skips_place_not_live() {
         2,
         "nothing listed while live again"
     );
-}
-
-/// A remote window (SEC-R19): away mode lives in its memory only; the state file is neither
-/// read nor written.
-#[test]
-fn a_remote_window_keeps_away_mode_in_memory_only() {
-    let (_d, mut app) = away_app();
-    let file = state_file(&app);
-    let install = tempfile::tempdir().unwrap();
-    let (remote, _handle) = vr_remote::testkit::remote(install.path());
-    let fs: std::sync::Arc<dyn vr_fs::WorkspaceFs> =
-        std::sync::Arc::new(crate::place_tests::ServerFs(vr_fs::LocalFs::new()));
-    app.become_remote(crate::place::RemotePlace::new(remote, fs))
-        .expect("the window turns remote");
-    assert!(app.is_remote());
-    app.run_command("ai.away", CmdArgs::None);
-    assert!(app.away.on);
-    assert_eq!(away::status_text(&app).as_deref(), Some(" AWAY "));
-    pass(&mut app, Instant::now());
-    assert!(app.away.on, "no file to follow");
-    assert!(
-        !file.exists(),
-        "nothing written under the local state folder"
-    );
-    away::typed(&mut app, "tôi ở máy\r".as_bytes());
-    assert!(!app.away.on);
-    assert!(!file.exists());
 }
 
 /// Two windows on one state folder: a refusal only adds to the file's count and never writes

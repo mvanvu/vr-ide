@@ -271,7 +271,16 @@ fn migrate_waits_while_a_run_is_active() {
     assert_eq!(r.run(false), Outcome::RunActive);
     assert!(!r.root.join(NEW).exists());
     drop(held);
-    assert!(matches!(r.run(false), Outcome::Committed(_)));
+    // A flock belongs to the open file description, not to the fd: a child another test thread
+    // forked while `held` was open keeps a copy until it execs (the fd is close-on-exec), so on
+    // a loaded machine the lock can outlive the drop for a moment. Wait for it to go (a lock
+    // that never goes is the failure), then the move must go through.
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while legacy_lock_held(&r.root) && std::time::Instant::now() < end {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let got = r.run(false);
+    assert!(matches!(got, Outcome::Committed(_)), "{got:?}");
     let (warn, text) = Outcome::RunActive.notice(Lang::En).unwrap();
     assert!(warn && text.contains("active"), "{text}");
 }

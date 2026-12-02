@@ -149,6 +149,8 @@ pub const COMMANDS: &[(&str, Where)] = &[
     // orchestrator. Both are the team board's (`// place: local-only`, SEC-O13).
     ("team.import_board", TEAM_BOARD),
     ("team.answer", TEAM_BOARD),
+    // R1: the report is built from the local board and vr-ide's own run log.
+    ("team.report", TEAM_BOARD),
 ];
 
 /// Every slash command name (without the slash).

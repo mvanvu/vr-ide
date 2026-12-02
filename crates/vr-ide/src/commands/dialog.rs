@@ -70,8 +70,8 @@ pub enum DialogAction {
     Deleted(DocRef),
     /// A remote file is a link that leads out of the workspace folder (SEC-R12): Open / Cancel,
     /// Cancel first. Open reads it through the link and the answer counts for that link for the
-    /// rest of the session.
-    OpenOutside(PathBuf),
+    /// rest of the session. The file of SSH place `.0`, reopened on that place only.
+    OpenOutside(vr_core::place::PlaceId, PathBuf),
     /// [`DialogAction::ExternalChange`] of a remote file: `seen` is the server version the
     /// prompt is about (a token); Keep mine replaces only that one, a newer one asks again.
     RemoteChange {
@@ -159,22 +159,6 @@ pub fn answer(app: &mut App, dialog: Dialog, outcome: Outcome) {
     };
     if refused {
         app.ai.pending_add = None;
-        // The folder the helper opened for the question is not a root: it is closed there.
-        if let DialogAction::ReplaceNested(p) | DialogAction::ReplaceNestedUnsaved(p) = &action {
-            crate::remote::lifecycle::release_roots(app, vec![p.clone()]);
-        }
-    }
-    // `/ws open` of a server folder cancelled at a switch question: the same for its folders.
-    let switch_refused = match (&action, &outcome) {
-        (DialogAction::OpenWorkspace(ws), Outcome::Chosen(2) | Outcome::Cancelled)
-        | (DialogAction::OpenWorkspaceSessions(ws), Outcome::Cancelled) => Some(ws.paths()),
-        (DialogAction::OpenWorkspaceSessions(ws), Outcome::Chosen(b)) if *b != 0 => {
-            Some(ws.paths())
-        }
-        _ => None,
-    };
-    if let Some(paths) = switch_refused {
-        crate::remote::lifecycle::release_roots(app, paths);
     }
     match (action, outcome) {
         (_, Outcome::Pending) => {}
@@ -219,8 +203,8 @@ pub fn answer(app: &mut App, dialog: Dialog, outcome: Outcome) {
         (DialogAction::Deleted(doc), Outcome::Chosen(b)) => {
             super::file::answer_deleted(app, &doc, b)
         }
-        (DialogAction::OpenOutside(path), Outcome::Chosen(0)) => {
-            crate::place_jobs::open_remote(app, path, true);
+        (DialogAction::OpenOutside(place, path), Outcome::Chosen(0)) => {
+            crate::place_jobs::open_at(app, place, path, true);
         }
         (DialogAction::RemoteChange { doc, seen, on_save }, Outcome::Chosen(b)) => {
             crate::place_jobs::answer_change(app, &doc, seen, on_save, b)

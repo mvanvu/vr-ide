@@ -1203,12 +1203,11 @@ impl Runtime {
 
 /// The event loop's hook: one pass of the app's runtime.
 pub fn tick(app: &mut crate::app::App, now: Instant) {
-    // The runtime serves the first root of the window's own workspace: it stops only when the
-    // window itself is a server's (until S10a), never because an SSH workspace beside a local
-    // window is the active place (S8b: the local team keeps running there).
-    let remote = !app.window_place().is_local();
+    // The runtime serves the first root of the window's own (LOCAL) workspace: never stopped
+    // because an SSH workspace beside it is the active place (S8b: the local team keeps
+    // running there).
     let root = app.root().map(Path::to_path_buf);
-    if app.orch.step(remote, root.as_deref(), now) {
+    if app.orch.step(false, root.as_deref(), now) {
         app.dirty = true;
     }
     let serial = app.orch.get().map(Orchestrator::serial);

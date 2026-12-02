@@ -931,7 +931,6 @@ fn render_picker(buf: &mut Buffer, area: Rect, app: &App, theme: &Theme) {
 /// server folder (SSH place) is shortened by that server's home, never by this machine's, nor
 /// by another server's; without the server's home it is shown whole.
 fn folder_text(app: &App, place: crate::places::PlaceId, path: &std::path::Path) -> String {
-    let place = crate::commands::terminal::start_place(app, place);
     if place.is_local() {
         return crate::git::home_relative(path);
     }

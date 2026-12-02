@@ -623,10 +623,6 @@ fn close_cmd(app: &mut App, _: CmdArgs) -> CmdResult {
 /// exists; the active root when none does (the start then fails with a notice). One stat per
 /// click. Without a folder: the home folder (AC-3).
 pub(crate) fn new_tab_dir(app: &App) -> PathBuf {
-    // A server folder is not checked on this disk (SEC-R8); the server shell starts there.
-    if app.is_remote() {
-        return app.work_dir();
-    }
     local_tab_dir(app).as_path().to_path_buf()
 }
 
@@ -662,10 +658,9 @@ fn local_at(path: PathBuf) -> LocalPath {
 }
 
 /// The place a new terminal starts on: the place commands act on now ([`App::active_place`]:
-/// the active tab's, the active document's, the place last active), as [`start_place`] maps
-/// it.
+/// the active tab's, the active document's, the place last active).
 pub(crate) fn new_tab_place(app: &App) -> PlaceId {
-    start_place(app, app.active_place())
+    app.active_place()
 }
 
 /// The place a line typed by [`type_line`] with [`LineTarget::Active`] (`/run`) runs on, by
@@ -677,20 +672,8 @@ pub(crate) fn line_place(app: &App) -> PlaceId {
         .active_tab()
         .filter(|t| t.term.is_some() && t.running() && t.shell_in_foreground());
     match reused {
-        Some(tab) => start_place(app, app.tab_place(tab)),
+        Some(tab) => app.tab_place(tab),
         None => new_tab_place(app),
-    }
-}
-
-/// The place a program meant for `place` starts on. Until S10a the old remote window starts
-/// no program on this machine ([`spawn_sized`] refuses): there LOCAL, which is also the place
-/// its server folders are listed under in `App.workspace`, means the window's SSH place, as
-/// before. Every other place is its own. AI sessions start by the same rule (S8a).
-pub(crate) fn start_place(app: &App, place: PlaceId) -> PlaceId {
-    if place.is_local() {
-        app.window_place()
-    } else {
-        place
     }
 }
 
@@ -716,8 +699,6 @@ pub(crate) fn server_root(app: &App, place: PlaceId) -> Option<&crate::workspace
         .filter(|_| on_place);
     match app.places.ssh(place) {
         Some(s) if !s.ws.is_empty() => s.ws.active_root_by(file, |r| s.missing.contains(&r.path)),
-        // Until S10a the old remote window's server folders are `App.workspace`'s.
-        Some(_) if place == app.window_place() => app.active_root(),
         _ => None,
     }
 }
@@ -1061,14 +1042,10 @@ fn add_tab(app: &mut App) -> bool {
     add_server_tab(app, place, dir)
 }
 
-/// A new terminal tab whose shell starts in `cwd`, a folder of the window's place as the
-/// session restores it ([`start_place`] of LOCAL).
+/// A new local terminal tab whose shell starts in `cwd`, a LOCAL folder as the session
+/// restores it.
 pub(crate) fn add_tab_in(app: &mut App, cwd: &Path) -> bool {
-    let place = start_place(app, PlaceId::LOCAL);
-    if place.is_local() {
-        return add_local_tab(app, &local_at(cwd.to_path_buf()));
-    }
-    add_server_tab(app, place, Some(At::new(place, cwd)))
+    add_local_tab(app, &local_at(cwd.to_path_buf()))
 }
 
 /// A new local shell in `cwd`, made active. False when nothing started (one notice says why).
@@ -1188,18 +1165,12 @@ fn restart(app: &mut App) {
     let Some(tab) = app.terminal.tabs.get(i) else {
         return;
     };
-    // The tab's own place (as [`start_place`] maps it).
-    let place = start_place(app, tab.place());
+    // The tab's own place.
+    let place = tab.place();
     let output = Arc::new(AtomicBool::new(false));
     if !place.is_local() {
-        // A server tab restarts in its own start folder there (AC-R15). A tab of another
-        // place (a local tab left from before the window turned remote) holds no folder of
-        // this one, and its own is never sent: it starts where a new server tab would.
-        let dir = if tab.place() == place {
-            tab.cwd.as_ref().map(|c| At::new(place, c))
-        } else {
-            server_tab_dir(app, place)
-        };
+        // A server tab restarts in its own start folder there (AC-R15).
+        let dir = tab.cwd.as_ref().map(|c| At::new(place, c));
         match spawn_remote(app, place, &output, dir.as_ref()) {
             Ok((term, shell, dir)) => {
                 replace_term(app, i, term, shell, output);
@@ -1306,14 +1277,7 @@ pub(crate) fn spawn_sized(
     env: Vec<(OsString, OsString)>,
     (cols, rows): (u16, u16),
 ) -> Result<Terminal, TermError> {
-    // The place switch (SEC-R8): an SSH workspace starts nothing on this machine; its
-    // programs run on the server ([`spawn_remote`]).
-    if app.is_remote() {
-        return Err(TermError::Spawn {
-            shell: program.display().to_string(),
-            reason: app.t("remote_term.local_refused").into(),
-        });
-    }
+    // A program of this machine: an SSH place's programs run on the server ([`spawn_remote`]).
     spawn_here(app, output, program, args, cwd, extras, env, (cols, rows))
 }
 
@@ -1750,14 +1714,10 @@ pub fn handle_key(app: &mut App, key: &KeyEvent) -> bool {
             .is_some_and(|c| app.keymap.keys_for("file.close").contains(c));
         if key.code == K::Enter && key.modifiers.is_empty() {
             if tab.ssh.is_some() {
-                // A plain ssh tab left from before the window turned remote stays ended (AC-R19).
-                // The tab is a LOCAL program, so the place guard (active place = the tab's)
-                // lets it through: the old remote window keeps its own window-wide refusal
-                // until S10a2 removes that window (production never builds it since S10a).
+                // The tab is a LOCAL program: the place guard decides by the active place (the
+                // tab's own when it is focused).
                 let plain = crate::place_table::Where::LocalOnly("A plain SSH tab");
-                if app.is_remote() {
-                    app.warn(crate::place::not_available(app.lang(), "A plain SSH tab"));
-                } else if app.place_allows(plain) {
+                if app.place_allows(plain) {
                     super::ssh::reconnect(app, app.terminal.active);
                 }
             } else {

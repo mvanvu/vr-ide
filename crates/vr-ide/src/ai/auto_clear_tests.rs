@@ -913,7 +913,6 @@ fn auto_clear_follows_the_session_place() {
     let path = e.handoff(i);
     let server = e.app.places.test_add("bob@devbox");
     e.app.ai.sessions[i].tab.set_place(server);
-    assert!(!e.app.is_remote(), "the window itself stays local");
     std::fs::write(&path, "Resume the task").unwrap();
     for _ in 0..3 {
         e.idle();
@@ -942,10 +941,10 @@ fn auto_clear_follows_the_session_place() {
     e.finish_clear(i, "Resume the task");
 }
 
-/// In a remote window nothing is cleared and the command is refused by the place table.
+/// A session of an SSH place: nothing is cleared and the command is refused by the place
+/// table while that session is active.
 #[test]
-fn a_remote_window_is_refused() {
-    use std::sync::Arc;
+fn a_session_of_an_ssh_place_is_refused() {
     use vr_remote::fs::RemoteFs;
     use vr_term::{Grid, TermStatus};
 
@@ -953,20 +952,20 @@ fn a_remote_window_is_refused() {
     let install = tempfile::tempdir().unwrap();
     let (remote, _handle) = vr_remote::testkit::remote(install.path());
     let fs = RemoteFs::new(remote.clone());
-    let place = crate::place::RemotePlace::new(remote, Arc::new(fs.clone()))
-        .with_target("devbox")
-        .with_server(fs);
-    app.become_remote(place)
-        .expect("a local window turns remote");
+    let place = app
+        .add_server_place("devbox", remote, fs, Vec::new())
+        .expect("an SSH place");
     let grid = Grid {
         rows: 10,
         cols: 80,
         ..Grid::default()
     };
-    let tab = crate::commands::terminal::TermTab::fake(grid, "claude", TermStatus::Running);
+    let mut tab = crate::commands::terminal::TermTab::fake(grid, "claude", TermStatus::Running);
+    tab.set_place(place);
     let s = AiSession::new(tab, "claude", None, canonical(&dir), StartMode::New);
     app.ai.sessions.push(s);
     app.ai.active = 0;
+    app.focus = crate::app::Focus::Ai;
     assert!(!tick(&mut app, Instant::now()));
     app.run_command("ai.clear_context", CmdArgs::None);
     let texts: Vec<String> = app.notices.iter().map(|n| n.text.clone()).collect();

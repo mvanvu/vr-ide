@@ -39,13 +39,7 @@ fn quit(app: &mut App, _: CmdArgs) -> CmdResult {
     if !quit_unblocked(app) {
         return Ok(());
     }
-    // A remote window asks once, naming unsaved files, terminals and agents (AC-R16).
-    if app.is_remote() {
-        if crate::remote::lifecycle::ask_leave(app, crate::remote::lifecycle::Leave::Quit) {
-            app.quit = true;
-        }
-        return Ok(());
-    }
+    // The window is LOCAL's; S10b counts every place's terminals and agents in this question.
     if !super::terminal::quit_allowed(app) {
         return Ok(());
     }
@@ -83,7 +77,9 @@ fn quit(app: &mut App, _: CmdArgs) -> CmdResult {
     Ok(())
 }
 
-/// Save all: quits once every modified file is saved (stops at a failure or a prompt).
+/// Save all: quits once every modified file is saved (stops at a failure or a prompt; a
+/// pending server save keeps the window open while the other files are still saved, and the
+/// window quits by itself once the last one lands).
 /// Discard: quits once the buffers are in the recovery folder (D57), and prints where after
 /// the terminal is restored; when that write fails nothing is discarded.
 pub fn answer_quit(app: &mut App, button: usize) {
@@ -92,12 +88,24 @@ pub fn answer_quit(app: &mut App, button: usize) {
     }
     match button {
         0 => {
+            // A server save still on its way never stops the tabs after it from saving: the
+            // window stays open until it answers, then quits once nothing is left unsaved.
+            let mut all_saved = true;
             for i in 0..app.docs.len() {
-                if app.docs[i].is_modified() && save_doc(app, i) != SaveOutcome::Saved {
-                    return;
+                if !app.docs[i].is_modified() {
+                    continue;
+                }
+                match save_doc(app, i) {
+                    SaveOutcome::Saved => {}
+                    SaveOutcome::Pending => all_saved = false,
+                    SaveOutcome::Prompted | SaveOutcome::Failed => return,
                 }
             }
-            app.quit = true;
+            if all_saved {
+                app.quit = true;
+            } else {
+                app.remote_ui.leaving = Some(crate::remote::lifecycle::Leave::Quit);
+            }
         }
         1 => {
             let all: Vec<usize> = (0..app.docs.len()).collect();

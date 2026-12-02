@@ -258,7 +258,7 @@ fn a_symlinked_settings_file_opened_by_its_real_path_still_applies() {
     std::os::unix::fs::symlink(&real, cfg.join("settings.toml")).unwrap();
     app.config_dir = Some(cfg.clone());
     assert!(
-        app.is_config_file(&real),
+        app.is_config_file(vr_core::PlaceId::LOCAL, &real),
         "the real file is the config file"
     );
     app.start_watcher();

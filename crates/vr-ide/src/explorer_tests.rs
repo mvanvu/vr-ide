@@ -2224,9 +2224,11 @@ fn section_header_x_closes_and_enter_reconnects_its_place() {
             (Reconnect, id)
         ]
     );
-    // Until S10b the lifecycle acts only on the old remote window's place: this one is told so.
+    // Until S10b a place is not closed from here: the x's notice names it.
     let n: Vec<String> = app.notices.iter().map(|n| n.text.clone()).collect();
-    assert!(n.contains(&app.t("rleave.not_remote").to_string()), "{n:?}");
+    let target = crate::ai::remote::host(&app, id);
+    let later = app.tf("rleave.close_later", &[("target", &target)]);
+    assert!(n.contains(&later), "{n:?}");
     // The header is no folder: no menu, no file command acts on it.
     app.explorer.cursor = header;
     app.notices.clear();
@@ -2562,4 +2564,179 @@ fn workspace_folder_scope_takes_the_explorer_rows_place() {
     );
     cursor_to(app, ssh, &w.join("src"));
     assert_eq!(crate::commands::search::active_workspace_folder(app), None);
+}
+
+// ---- S10a2: watches, session and renames per place (SEC-S1, SEC-S2, SEC-R9) -----------------
+
+/// Runs the loop's background work until no place job is left; false after 20 s.
+fn jobs_done(app: &mut App) -> bool {
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        app.drain_fs_events();
+        app.tick(std::time::Instant::now());
+        if crate::place_jobs::pending(app) == 0 {
+            return true;
+        }
+        if std::time::Instant::now() > until {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+/// Opens `path` of `place` in a tab the way the product does ([`crate::place_jobs::open_at`]).
+fn open_tab_at(app: &mut App, place: PlaceId, path: &Path) {
+    let before = app.docs.len();
+    let r = crate::place_jobs::open_at(app, place, path.to_path_buf(), false);
+    assert!(!matches!(r, Some(Err(_))), "{r:?}");
+    assert!(jobs_done(app), "the open finished");
+    assert_eq!(app.docs.len(), before + 1, "a new tab of {place:?}");
+    assert_eq!(app.views[app.active].place, place);
+}
+
+/// The text of the tab of `place` on `path`.
+fn tab_text(app: &App, place: PlaceId, path: &Path) -> String {
+    let i = app
+        .docs
+        .iter()
+        .zip(&app.views)
+        .position(|(d, v)| v.place == place && d.path.as_deref() == Some(path))
+        .unwrap_or_else(|| panic!("no tab {path:?} of {place:?}"));
+    app.docs[i].buffer.text().to_string()
+}
+
+/// A second live SSH place `target` whose server (its own testkit helper, under `srv2`) holds
+/// the same folder path string `w` as the first one.
+fn second_place(
+    t: &mut TwoPlaces,
+    target: &str,
+) -> (
+    PlaceId,
+    PathBuf,
+    tempfile::TempDir,
+    vr_remote::testkit::ServerHandle,
+) {
+    let base = t.local.parent().unwrap().to_path_buf();
+    let prefix = base.join("srv2");
+    let server = prefix.join(t.local.strip_prefix("/").unwrap());
+    fs::create_dir_all(server.join("src")).unwrap();
+    let install = tempfile::tempdir().unwrap();
+    let (remote, handle) = vr_remote::testkit::remote_at(install.path(), &prefix);
+    let rfs = vr_remote::fs::RemoteFs::new(remote.clone());
+    assert_eq!(rfs.open_root(&t.local).unwrap(), t.local);
+    let id = t.app.places.reserve_id();
+    let live = Live {
+        remote,
+        fs: vr_fs::PlaceFs::remote(id, std::sync::Arc::new(rfs)).unwrap(),
+        server: None,
+        link: None,
+        life: None,
+    };
+    let mut ws = SshWorkspace::new(id, target, "other", [1; 16], SshState::Live(Box::new(live)));
+    ws.ws.add_checked(t.local.clone()).unwrap();
+    t.app.places.insert(ws).unwrap();
+    explorer::sync_places(&mut t.app);
+    (id, server, install, handle)
+}
+
+/// An event of place A's watches reaches only place A: its tab of `W/src/a.rs` takes the
+/// server's new text, while place B's tab of the same path string (changed on B's server
+/// too) and LOCAL's tab stay as they were until B's own watches say so.
+#[test]
+fn place_watch_event_reaches_only_its_own_place() {
+    let mut t = two_places("bob@devbox", "devbox");
+    let a = t.ssh;
+    let (b, b_server, _b_install, _b_handle) = second_place(&mut t, "ann@other");
+    let file = t.local.join("src/a.rs");
+    fs::write(t.server.join("src/a.rs"), "a old\n").unwrap();
+    fs::write(b_server.join("src/a.rs"), "b old\n").unwrap();
+    let app = &mut t.app;
+    app.open_path(&file).unwrap();
+    open_tab_at(app, a, &file);
+    open_tab_at(app, b, &file);
+    assert_eq!(tab_text(app, a, &file), "a old\n");
+    assert_eq!(tab_text(app, b, &file), "b old\n");
+    // Both servers change the file (sizes differ from the old ones).
+    fs::write(t.server.join("src/a.rs"), "a changed on server A\n").unwrap();
+    fs::write(b_server.join("src/a.rs"), "b changed on server B\n").unwrap();
+    // Only A's watches announce it, through A's own receiver.
+    let (tx, rx) = std::sync::mpsc::channel();
+    app.places.ssh_mut(a).unwrap().watch_rx = Some(rx);
+    tx.send(vr_core::FsEvent::Modified(file.clone())).unwrap();
+    app.drain_fs_events();
+    assert!(jobs_done(app), "the recheck finished");
+    assert_eq!(tab_text(app, a, &file), "a changed on server A\n");
+    assert_eq!(
+        tab_text(app, b, &file),
+        "b old\n",
+        "B never heard A's event"
+    );
+    assert_eq!(tab_text(app, PlaceId::LOCAL, &file), "src/a.rs");
+    // B's own event reloads B's tab: the check above was not B's tab ignoring every event.
+    app.apply_place_event(b, vr_core::FsEvent::Modified(file.clone()));
+    assert!(jobs_done(app), "B's recheck finished");
+    assert_eq!(tab_text(app, b, &file), "b changed on server B\n");
+    assert_eq!(tab_text(app, PlaceId::LOCAL, &file), "src/a.rs");
+}
+
+/// SEC-R9/SEC-S1: the session keeps LOCAL's tabs only; a tab of an SSH place (its path a
+/// server's) is never written as a tab of this machine, whichever tab is active.
+#[test]
+fn session_never_saves_an_ssh_tab_as_a_local_tab() {
+    let mut t = two_places("bob@devbox", "devbox");
+    let (ssh, w) = (t.ssh, t.local.clone());
+    let app = &mut t.app;
+    app.open_path(&w.join("local-only.txt")).unwrap();
+    open_tab_at(app, ssh, &w.join("server-only.txt"));
+    open_tab_at(app, ssh, &w.join("src/b.rs"));
+    let kept = crate::session::snapshot(app);
+    let paths: Vec<PathBuf> = kept.tabs.iter().map(|s| s.path.clone()).collect();
+    assert_eq!(paths, [w.join("local-only.txt")]);
+    assert_eq!(kept.active_tab, 0);
+    // The same with the LOCAL tab active.
+    let local = app
+        .views
+        .iter()
+        .position(|v| v.place == PlaceId::LOCAL)
+        .unwrap();
+    app.set_active(local);
+    let kept = crate::session::snapshot(app);
+    let paths: Vec<PathBuf> = kept.tabs.iter().map(|s| s.path.clone()).collect();
+    assert_eq!(paths, [w.join("local-only.txt")]);
+}
+
+/// SEC-S2: a rename in the window's own tree moves LOCAL's tabs only; an SSH place's tab of
+/// the same path string is another file and keeps its path, and the server's file stays.
+#[test]
+fn explorer_rename_in_the_local_tree_moves_only_local_tabs() {
+    let mut t = two_places("bob@devbox", "devbox");
+    let (ssh, w) = (t.ssh, t.local.clone());
+    fs::write(t.server.join("src/a.rs"), "server a\n").unwrap();
+    let server_before = tree_of(&t.server);
+    let app = &mut t.app;
+    let file = w.join("src/a.rs");
+    app.open_path(&file).unwrap();
+    open_tab_at(app, ssh, &file);
+    app.explorer.expand(&w.join("src")).unwrap();
+    explorer::flush(app);
+    cursor_to(app, PlaceId::LOCAL, &file);
+    app.focus = Focus::Explorer;
+    app.handle_key(key(KeyCode::F(2)));
+    assert_eq!(prompt(app).expect("the rename prompt").0, "a.rs");
+    submit(app, "c.rs");
+    assert!(jobs_done(app), "the rename finished");
+    assert!(app.dialog.is_none(), "{:?}", prompt(app));
+    assert!(w.join("src/c.rs").exists() && !file.exists());
+    let tabs: Vec<(PlaceId, PathBuf)> = app
+        .docs
+        .iter()
+        .zip(&app.views)
+        .map(|(d, v)| (v.place, d.path.clone().unwrap()))
+        .collect();
+    assert_eq!(
+        tabs,
+        [(PlaceId::LOCAL, w.join("src/c.rs")), (ssh, file.clone())]
+    );
+    assert_eq!(tab_text(app, ssh, &file), "server a\n");
+    assert_eq!(tree_of(&t.server), server_before, "the server is untouched");
 }
