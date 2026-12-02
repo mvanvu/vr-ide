@@ -569,7 +569,7 @@ mod tests {
         let (dir, mut w, rx) = setup();
         let p = dir.path().join("a.txt");
         fs::write(&p, "a").unwrap();
-        let mut doc = Document::open(&p, 1 << 20).unwrap();
+        let mut doc = Document::open_path(&p, 1 << 20).unwrap();
         // Registered once per document; every later save is suppressed by `save` itself.
         doc.set_own_writes(w.own_writes());
         w.watch(&p).unwrap();
@@ -588,7 +588,7 @@ mod tests {
         let (dir, mut w, rx) = setup();
         let p = dir.path().join("a.txt");
         fs::write(&p, "base\n").unwrap();
-        let mut doc = Document::open(&p, 1 << 20).unwrap();
+        let mut doc = Document::open_path(&p, 1 << 20).unwrap();
         doc.set_own_writes(w.own_writes());
         w.watch(&p).unwrap();
         motion::doc_end(&mut doc.buffer, false);
@@ -616,7 +616,7 @@ mod tests {
         let (dir, mut w, rx) = setup();
         let p = dir.path().join("a.txt");
         fs::write(&p, "base\n").unwrap();
-        let mut doc = Document::open(&p, 1 << 20).unwrap();
+        let mut doc = Document::open_path(&p, 1 << 20).unwrap();
         doc.set_own_writes(w.own_writes());
         w.watch(&p).unwrap();
         motion::doc_end(&mut doc.buffer, false);

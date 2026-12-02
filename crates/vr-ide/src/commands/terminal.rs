@@ -688,7 +688,7 @@ pub(crate) fn line_place(app: &App) -> PlaceId {
 /// without one. Only folders of `place` itself: never a local root or another server's
 /// (SEC-S6), and nothing is looked up on the local disk (SEC-R8).
 fn server_tab_dir(app: &App, place: PlaceId) -> Option<At> {
-    server_root(app, place).map(|r| At::new(place, r.path.clone()))
+    server_root(app, place).map(crate::workspace::Root::at)
 }
 
 /// The root of SSH place `place` a program of it starts in ([`server_tab_dir`]; an AI session
@@ -704,7 +704,11 @@ pub(crate) fn server_root(app: &App, place: PlaceId) -> Option<&crate::workspace
         .and_then(|d| d.path.as_deref())
         .filter(|_| on_place);
     match app.places.ssh(place) {
-        Some(s) if !s.ws.is_empty() => s.ws.active_root_by(file, |r| s.missing.contains(&r.path)),
+        Some(s) if !s.ws.is_empty() => s.ws.active_root_by(file, |r| {
+            // place: own-place (matched against that same place's missing folders)
+            r.on(place)
+                .is_some_and(|p| s.missing.iter().any(|m| m == p))
+        }),
         _ => None,
     }
 }

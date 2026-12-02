@@ -8,7 +8,7 @@
 
 use std::path::{Path, PathBuf};
 
-use vr_core::place::PlaceId;
+use vr_core::place::{At, PlaceId};
 use vr_core::{DiskState, DiskVersion, DocError, Document};
 
 use super::dialog::{DialogAction, DocRef, reopen_with_error};
@@ -88,7 +88,9 @@ pub fn resolve_at(app: &App, place: PlaceId, path: &Path) -> PathBuf {
     }
     let base = crate::place_jobs::workspace_of(app, place)
         .and_then(|ws| ws.primary())
-        .map(|r| r.path.clone());
+        // place: own-place (the place's first folder: the base of a path typed for that place)
+        .and_then(|r| r.on(place))
+        .map(Path::to_path_buf);
     match base {
         Some(b) if !path.is_absolute() => crate::workspace::normalize(&b.join(path)),
         _ => crate::workspace::normalize(path),
@@ -359,7 +361,7 @@ pub fn answer_save_as(app: &mut App, widget: DialogWidget, doc: DocRef, text: &s
     }
     // The version is taken before anything is shown: Replace (or the write of a new name)
     // replaces only this version and never one written later (D87).
-    let seen = match take_version(&target) {
+    let seen = match take_version(app, i, &target) {
         Ok(v) => v,
         Err(e) => return retry(app, widget, format!("{}: {e}", app.display_path(&target))),
     };
@@ -417,7 +419,7 @@ fn open_replace(
 /// The Replace prompt again with `error`, about the version on disk now; when none can be
 /// read (the file keeps changing, D78) it says so and Replace stays refused.
 fn reopen_replace(app: &mut App, i: usize, target: PathBuf, error: String) {
-    match take_version(&target) {
+    match take_version(app, i, &target) {
         Ok(seen) => open_replace(app, i, target, Some(seen), Some(error)),
         Err(e) => {
             let error = format!("{error}\n{}: {e}", app.display_path(&target));
@@ -470,14 +472,19 @@ pub(crate) fn with_errors<const N: usize>(message: String, errors: [Option<Strin
     lines.join("\n")
 }
 
-/// The version of `path` now (`DiskVersion::of_path`; the test seam can make it fail).
-fn take_version(path: &Path) -> Result<DiskVersion, DocError> {
+/// The version of `path` now, the Save As target of document `i` (`DiskVersion::of_local`;
+/// the test seam can make it fail). Only a LOCAL document's target is read on this disk; a
+/// server document's is `NotLocal` with no I/O (its Save As goes through `place_jobs`).
+fn take_version(app: &App, i: usize, path: &Path) -> Result<DiskVersion, DocError> {
     #[cfg(test)]
     if seam::version_fails() {
         return Err(keeps_changing());
     }
-    // place: guarded (callers are the local Replace prompt; answer_replace refuses a remote window)
-    DiskVersion::of_path(path)
+    let local = At::new(doc_place(app, i), path)
+        .local()
+        .ok_or(DocError::NotLocal)?;
+    // place: local (a LocalPath: the target of a LOCAL document)
+    DiskVersion::of_local(&local)
 }
 
 /// The version of document `doc`'s file now (`Document::disk_version`).
@@ -563,22 +570,23 @@ fn location(p: &Path) -> Option<PathBuf> {
 
 /// Writes document `i` to `target` and makes it the document's path. Another (unmodified)
 /// tab on `target` is closed afterwards, so one path never has two tabs. With `seen`, only
-/// that version of `target` is replaced (`Document::save_as_seen`); without, the version
-/// found when the write begins (`Document::save_as`, D89).
+/// that version of `target` is replaced (`Document::save_as_seen_local`); without, the
+/// version found when the write begins (`Document::save_as_local`, D89).
 pub fn save_as_doc(
     app: &mut App,
     i: usize,
     target: &Path,
     seen: Option<&DiskVersion>,
 ) -> Result<(), SaveAsError> {
-    if on_server(app, i) {
+    // `target` on the document's own place: a path of this disk for a LOCAL document only.
+    let Some(local) = At::new(doc_place(app, i), target).local() else {
         // A server document saves through `place_jobs` (the server's file): this local write
         // is never reached for a server path (SEC-R8), whoever calls it.
         return Err(SaveAsError::Failed(crate::place::not_available(
             app.lang(),
             "This command",
         )));
-    }
+    };
     let name = app.display_path(target);
     check_other_tabs(app, i, target).map_err(SaveAsError::Failed)?;
     if i >= app.docs.len() {
@@ -592,10 +600,10 @@ pub fn save_as_doc(
     doc.buffer.break_undo_group();
     let result = match (seen, injected_commit_error()) {
         (Some(_), Some(e)) => Err(e),
-        // place: guarded (a server document returned at the top)
-        (Some(seen), None) => doc.save_as_seen(target, seen),
-        // place: guarded (a server document returned at the top)
-        (None, _) => doc.save_as(target),
+        // place: local (a LocalPath: the target of a LOCAL document, see the top)
+        (Some(seen), None) => doc.save_as_seen_local(&local, seen),
+        // place: local (a LocalPath: the target of a LOCAL document, see the top)
+        (None, _) => doc.save_as_local(&local),
     };
     if matches!(result, Err(DocError::ChangedOnDisk)) {
         own_save(app, Some(target), false);

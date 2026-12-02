@@ -544,7 +544,7 @@ fn migrate_git_options() -> vr_git_write::Options {
 /// folder (a server folder is never migrated).
 fn local_repo(app: &App, root: &Path) -> Option<vr_core::place::LocalPath> {
     app.workspace.roots().iter().find_map(|r| {
-        let rest = root.strip_prefix(&r.path).ok()?;
+        let rest = root.strip_prefix(r.local_path()?).ok()?;
         Some(r.local()?.join(rest))
     })
 }

@@ -1845,7 +1845,7 @@ mod same_path_decoys {
         }
         ws.add_checked(w.join("src")).unwrap();
         ws.remove(keep).unwrap();
-        let roots: Vec<_> = ws.roots().iter().map(|r| r.path.clone()).collect();
+        let roots = ws.paths();
         assert!(roots.contains(&w.join("src")), "{roots:?}");
         slash(&mut f.app, "/copy-relpath");
         key(&mut f.app, KeyCode::Enter);

@@ -1384,7 +1384,9 @@ fn remote_file_local_replace_answers_return_before_any_local_call() {
     let (mut app, fx) = window(&[("a.txt", b"decoy\n")], &[("a.txt", b"one\n")]);
     open(&mut app, &fx.local.join("a.txt"));
     append(&mut app, "mine\n");
-    let seen = vr_core::DiskVersion::of_path(&fx.local.join("a.txt")).unwrap();
+    let seen =
+        vr_core::DiskVersion::of_local(&crate::workspace::test_local(fx.local.join("a.txt")))
+            .unwrap();
     let before = snapshot(&fx.local);
     let doc = crate::commands::dialog::DocRef::of(&app, 0);
     crate::commands::file::answer_replace(&mut app, &doc, fx.local.join("a.txt"), Some(&seen));
@@ -1403,7 +1405,7 @@ fn remote_file_local_replace_answers_return_before_any_local_call() {
 /// A LOCAL tab on this disk's file `p` (here the decoy), as a window with a LOCAL and an SSH
 /// place holds it, made active.
 fn local_tab(app: &mut App, p: &Path) -> usize {
-    let doc = vr_core::Document::open(p, u64::MAX).unwrap();
+    let doc = vr_core::Document::open_local(&crate::workspace::test_local(p), u64::MAX).unwrap();
     app.docs.push(doc);
     app.views.push(crate::app::View {
         follow_cursor: true,

@@ -222,7 +222,11 @@ fn account_login_runs_from_the_login_shell_path() {
 fn restore_reopens_from_the_login_shell_path() {
     bounded(|| {
         let mut e = setup(true);
-        let root = e.app.workspace.roots()[0].path.canonicalize().unwrap();
+        let root = e.app.workspace.roots()[0]
+            .local_path()
+            .unwrap()
+            .canonicalize()
+            .unwrap();
         let state = AiSection {
             shown: true,
             sessions: vec![AiSession {

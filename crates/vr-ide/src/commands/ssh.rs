@@ -343,7 +343,8 @@ fn active_base(app: &App) -> PathBuf {
     // Without a folder: the home folder, like a new terminal (AC-3).
     file.and_then(|f| app.workspace.root_of(f))
         .or_else(|| app.workspace.primary())
-        .map_or_else(|| app.work_dir(), |r| r.path.clone())
+        .and_then(|r| r.local_path())
+        .map_or_else(|| app.work_dir(), Path::to_path_buf)
 }
 
 /// The detail of the `/ssh` window (UI spec S5): for the highlighted row (or what is typed),
