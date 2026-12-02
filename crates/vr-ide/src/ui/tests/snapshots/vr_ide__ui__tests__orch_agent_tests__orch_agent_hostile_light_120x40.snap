@@ -10,7 +10,7 @@ expression: t.backend()
 "                                    │ RAM ░░░░░░░░░░░░░░░░░░░░░ —    —  │ say    clear^[[2J^[[H then <U+009B>31m red, o…"
 "  START ──────────────────────────  │ SWP ░░░░░░░░░░░░░░░░░░░░░ —    —  │ tool   Bash^[[31m {"command":"echo \u001b]0;t…"
 "   + AI session   ctrl+f12          │ DSK ░░░░░░░░░░░░░░░░░░░░░ —    —  │ result out^[[1A^[[2Kgone^@nul                 "
-"  ctrl+p  Go to file                │                                   │ event  system weird^[[5m                      "
+"  ctrl+p  Go to file                │  Disk Cleanup                     │ event  system weird^[[5m                      "
 "  f1      Command palette           │ LOAD                           —  │ event  event kind^[[2J                        "
 "  ctrl+e  Explorer                  │ UP                             —  │ result success: You've hit your 5-hour limit^…"
 "  ctrl+o  Open file                 │                                   │                                               "

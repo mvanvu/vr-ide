@@ -10,7 +10,7 @@ expression: t.backend()
 "                                    │ RAM ░░░░░░░░░░░░░░░░░░░░░ —    —  │ P2-1   Board model, markdown p… in progress   "
 "  START ──────────────────────────  │ SWP ░░░░░░░░░░░░░░░░░░░░░ —    —  │ P2-2   Board store: JSON sourc… queued        "
 "   + AI session   ctrl+f12          │ DSK ░░░░░░░░░░░░░░░░░░░░░ —    —  │ P2-3   Scheduler: ready set, c… queued        "
-"  ctrl+p  Go to file                │                                   │ P2-4   vr-git-write crate: own… fix         1 "
+"  ctrl+p  Go to file                │  Disk Cleanup                     │ P2-4   vr-git-write crate: own… fix         1 "
 "  f1      Command palette           │ LOAD                           —  │ P2-5   Heavy slots and watchdo… queued        "
 "  ctrl+e  Explorer                  │ UP                             —  │ P2-6   MCP server core and std… queued        "
 "  ctrl+o  Open file                 │                                   │ P2-0   Orchestrator wiring: `o… queued        "

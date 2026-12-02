@@ -183,12 +183,23 @@ fn list_lines(view: &View, lang: Lang, s: &Styles) -> Vec<Line> {
     out
 }
 
-/// The right half of the title row: what the pass is doing.
-fn status(view: &View, lang: Lang) -> String {
+/// Fewer cells than this for the running item's action: the progress line leaves it out (the
+/// item's row shows it) rather than show a stub of it.
+const MIN_WHAT: usize = 8;
+
+/// The right half of the title row: what the pass is doing, in at most `room` cells when it
+/// can. The run's count, the freed size and the throttle reason must stay readable at 80x24,
+/// so the running item's action is the part shortened or left out to make them fit.
+fn status(view: &View, lang: Lang, room: usize) -> String {
     let busy = match view.flow {
         Flow::Slowed | Flow::PausedBusy => i18n::t(lang, "cleanup.throttled"),
         Flow::PausedInput => i18n::t(lang, "cleanup.paused_input"),
         Flow::Running => "",
+    };
+    let busy_w = if busy.is_empty() {
+        0
+    } else {
+        width_of(" · ") + width_of(busy)
     };
     let main = match &view.phase {
         Phase::Scanning(..) if view.waiting() => i18n::t(lang, "cleanup.finishing").to_string(),
@@ -208,16 +219,37 @@ fn status(view: &View, lang: Lang) -> String {
             let (ended, total, freed, estimate) = view.progress();
             let freed = total_text(lang, freed, estimate);
             match view.current() {
-                Some((i, e)) => i18n::tf(
-                    lang,
-                    "cleanup.progress",
-                    &[
-                        ("i", &(i + 1)),
-                        ("n", &total),
-                        ("what", &short_action(lang, &e.item)),
-                        ("freed", &freed),
-                    ],
-                ),
+                Some((i, e)) => {
+                    let line = |what: &str| {
+                        i18n::tf(
+                            lang,
+                            "cleanup.progress",
+                            &[
+                                ("i", &(i + 1)),
+                                ("n", &total),
+                                ("what", &what),
+                                ("freed", &freed),
+                            ],
+                        )
+                    };
+                    let what = short_action(lang, &e.item);
+                    let avail = room
+                        .saturating_sub(busy_w)
+                        .saturating_sub(width_of(&line("")));
+                    if width_of(&what) <= avail {
+                        line(&what)
+                    } else if avail >= MIN_WHAT {
+                        // The template's own "…" marks the cut.
+                        let cut = truncate(&what, avail + 1);
+                        line(cut.strip_suffix('…').unwrap_or(&cut))
+                    } else {
+                        i18n::tf(
+                            lang,
+                            "cleanup.progress_between",
+                            &[("i", &(i + 1)), ("n", &total), ("freed", &freed)],
+                        )
+                    }
+                }
                 None => i18n::tf(
                     lang,
                     "cleanup.progress_between",
@@ -335,8 +367,8 @@ pub fn render(buf: &mut Buffer, area: Rect, app: &mut App, theme: &Theme) {
     // Title row: the name, and on the right what the pass is doing.
     let title = i18n::t(lang, "cleanup.title");
     let end = put(buf, x0, area.y, title, w, s.title);
-    let st = status(view, lang);
     let room = usize::from((x0 + w).saturating_sub(end)).saturating_sub(2);
+    let st = status(view, lang, room);
     if room > 0 && !st.is_empty() {
         let st = truncate(&st, room);
         let sx = x0 + w - width_of(&st) as u16;
