@@ -234,7 +234,9 @@ impl SshSection {
             .iter()
             .filter(|p| !e.folders.contains(p) && e.folders.iter().any(|f| p.starts_with(f)))
             // The same rules as a folder of the list (plain, absolute, nothing hidden).
-            .filter(|p| crate::ssh::remote_recent::Entry::new(&e.host, vec![(*p).clone()]).is_some())
+            .filter(|p| {
+                crate::ssh::remote_recent::Entry::new(&e.host, vec![(*p).clone()]).is_some()
+            })
             .cloned()
             .collect();
         kept.sort();

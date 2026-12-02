@@ -1140,7 +1140,10 @@ fn ssh_restored_disconnected_no_spawn() {
     assert!(app.docs.is_empty());
     assert_eq!(app.active_place(), PlaceId::LOCAL);
     assert!(
-        !app.explorer.rows.iter().any(|r| r.place == id && r.depth > 0),
+        !app.explorer
+            .rows
+            .iter()
+            .any(|r| r.place == id && r.depth > 0),
         "no row under the section's folder"
     );
     let first = app.remote_ui.recent.first().expect("a recent remote row");
@@ -1175,15 +1178,26 @@ fn ssh_enter_reconnects_reopens_folders_and_tab() {
     let [id] = restore_into(&mut w.app, state.path())[..] else {
         panic!("one SSH place");
     };
-    assert_eq!(w.fake.plans.load(Ordering::Relaxed), 0, "nothing before Enter");
+    assert_eq!(
+        w.fake.plans.load(Ordering::Relaxed),
+        0,
+        "nothing before Enter"
+    );
     assert_eq!(ssh_tabs(&w.app, id), 0);
     enter_on_header(&mut w.app, id);
     run_until(&mut w.app, "the place connected", |a| {
         a.places.ssh(id).is_some_and(|s| s.is_live())
     });
-    assert_eq!(w.app.places.all().len(), 1, "the same place, not a second one");
+    assert_eq!(
+        w.app.places.all().len(),
+        1,
+        "the same place, not a second one"
+    );
     let s = w.app.places.ssh(id).unwrap();
-    let (proj, other) = (PathBuf::from("/home/bob/proj"), PathBuf::from("/home/bob/other"));
+    let (proj, other) = (
+        PathBuf::from("/home/bob/proj"),
+        PathBuf::from("/home/bob/other"),
+    );
     assert_eq!(s.ws.paths(), [proj.clone(), other.clone()]);
     assert!(s.missing.is_empty());
     assert_eq!(ssh_tabs(&w.app, id), 1, "its SSH tab");
@@ -1191,8 +1205,11 @@ fn ssh_enter_reconnects_reopens_folders_and_tab() {
     // Its folders are read now, the expanded one among them.
     run_until(&mut w.app, "the section listed", |a| {
         let rows = &a.explorer.rows;
-        rows.iter().any(|r| r.place == id && r.path == proj.join("main.rs"))
-            && rows.iter().any(|r| r.place == id && r.path == proj.join("src"))
+        rows.iter()
+            .any(|r| r.place == id && r.path == proj.join("main.rs"))
+            && rows
+                .iter()
+                .any(|r| r.place == id && r.path == proj.join("src"))
     });
     let sec = w.app.explorer.section(id).unwrap();
     assert!(sec.live && sec.tree.expanded.contains(&proj.join("src")));
@@ -1221,12 +1238,15 @@ fn missing_server_folder_shown_missing() {
     let gone = PathBuf::from("/home/bob/gone");
     let s = w.app.places.ssh(id).unwrap();
     assert_eq!(s.ws.paths(), [PathBuf::from("/home/bob/proj")]);
-    assert_eq!(s.missing, [gone.clone()]);
+    assert_eq!(s.missing, std::slice::from_ref(&gone));
     let row = (w.app.explorer.rows.iter())
         .find(|r| r.place == id && r.path == gone)
         .expect("the missing folder's row");
     assert!(row.missing && row.depth == 0);
-    assert!(!w.srv.path().join("home/bob/gone").exists(), "never created");
+    assert!(
+        !w.srv.path().join("home/bob/gone").exists(),
+        "never created"
+    );
     assert_eq!(ssh_tabs(&w.app, id), 1);
     assert_eq!(
         session::snapshot(&w.app).ssh[0].folders,
@@ -1270,7 +1290,10 @@ fn old_remote_section_migrates() {
         ),
     );
     let mut app = launch_plain(&t.state);
-    assert!(app.workspace.is_empty(), "the old remote window had no local folder");
+    assert!(
+        app.workspace.is_empty(),
+        "the old remote window had no local folder"
+    );
     let [place] = app.places.all() else {
         panic!("one SSH place");
     };
@@ -1295,7 +1318,10 @@ fn old_remote_section_migrates() {
     let entry = |target: &str, folder: &str| SshSection {
         target: target.into(),
         folders: vec![PathBuf::from(folder)],
-        expanded: vec![PathBuf::from("/etc"), PathBuf::from(format!("{folder}/a/../b"))],
+        expanded: vec![
+            PathBuf::from("/etc"),
+            PathBuf::from(format!("{folder}/a/../b")),
+        ],
     };
     let mut ssh = vec![
         entry("-oProxyCommand=x", "/home/bob/p"),
