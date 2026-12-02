@@ -635,9 +635,25 @@ fn key_rows_paired(pen: &mut Pen, row: u16, hints: &[Hint], x: u16, p: &Palette)
     hints.len().div_ceil(2) as u16
 }
 
-fn name_line(pen: &mut Pen, row: u16, p: &Palette) {
+/// The version the welcome shows. Tests render a fixed one so a version bump leaves the
+/// snapshots alone.
+fn version() -> &'static str {
+    if cfg!(test) {
+        "0.0.0-test"
+    } else {
+        env!("CARGO_PKG_VERSION")
+    }
+}
+
+/// The header is the name plus the dim version; the version is dropped whole when it does
+/// not fit, never cut. Returns the header's width.
+fn name_line(pen: &mut Pen, row: u16, p: &Palette) -> u16 {
     let x = pen.put(0, row, "vr-ide", p.name);
-    pen.put(x, row, concat!(" v", env!("CARGO_PKG_VERSION")), p.dim);
+    let v = format!(" v{}", version());
+    if x + text_width(&v) > pen.width {
+        return x;
+    }
+    pen.put(x, row, &v, p.dim)
 }
 
 fn root_line(pen: &mut Pen, row: u16, root: &Path, p: &Palette) {
@@ -860,22 +876,17 @@ fn compact(buf: &mut Buffer, area: Rect, app: &App, p: &Palette) -> Vec<(Rect, W
         bottom: area.y + area.height,
     };
     let m = &app.monitor;
-    name_line(&mut pen, 0, p);
+    let head = name_line(&mut pen, 0, p);
     if app.workspace.is_multi() {
         // Several roots: their count instead of one branch (the list needs a wider screen).
         pen.put(
-            text_width(concat!("vr-ide v", env!("CARGO_PKG_VERSION"))) + 2,
+            head + 2,
             0,
             &app.tf("welcome.folders", &[("n", &app.workspace.len())]),
             p.dim,
         );
     } else if let Some(b) = &m.branch {
-        pen.put(
-            text_width(concat!("vr-ide v", env!("CARGO_PKG_VERSION"))) + 2,
-            0,
-            b,
-            p.ok,
-        );
+        pen.put(head + 2, 0, b, p.ok);
     }
     // The blank row under the name takes the one date line (AC-18 "date lines only"): every
     // other row is spoken for by the actions, the meters and the hints.
