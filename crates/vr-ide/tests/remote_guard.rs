@@ -2132,8 +2132,8 @@ fn has(lines: &[String], text: &str) -> bool {
     lines.iter().any(|l| l.contains(text))
 }
 
-/// The sweep's alarms go off: a fenced lower-crate call on a decoy path (on the step's thread
-/// and on a thread it started) is a recorded violation and writes nothing, a direct `std::fs`
+/// The sweep's alarms go off: a lower-crate write on a decoy path (on the step's thread and on
+/// a thread it started) shows in the decoy snapshot, a direct `std::fs`
 /// write shows in the decoy snapshot, a program started by any name of the original `PATH` is
 /// caught by the spy, a live child started by absolute path is caught in `/proc`, ssh is let
 /// through, a missing notice is reported, local content on the screen or in a notice is
@@ -2143,16 +2143,19 @@ fn has(lines: &[String], text: &str) -> bool {
 fn remote_guard_alarms_catch_local_writes_spawns_and_children() {
     let _g = lock(&LOCK);
 
-    let (fenced, _) = alarm(&|m| {
+    let (lib, _) = alarm(&|m| {
         let _ = vr_fs::ops::create_file(&m.decoy.join("x.txt"));
     });
-    assert!(has(&fenced, vr_core::fence::VIOLATION), "{fenced:?}");
+    assert!(has(&lib, "alarm: local decoy created x.txt"), "{lib:?}");
 
     let (threaded, _) = alarm(&|m| {
         let d = m.decoy.clone();
         let _ = std::thread::spawn(move || vr_fs::ops::create_file(&d.join("t.txt"))).join();
     });
-    assert!(has(&threaded, vr_core::fence::VIOLATION), "{threaded:?}");
+    assert!(
+        has(&threaded, "alarm: local decoy created t.txt"),
+        "{threaded:?}"
+    );
 
     let (raw, end) = alarm(&|m| {
         std::fs::write(m.decoy.join("a.txt"), "overwritten\n").unwrap();
@@ -2739,7 +2742,7 @@ fn remote_guard_reports_late_effects_of_a_step() {
             rx.recv().unwrap();
             std::fs::write(d.join("late.txt"), "late\n").unwrap();
             let _ = std::process::Command::new("git").arg("late").status();
-            let _ = vr_fs::ops::create_file(&d.join("late-fenced.txt"));
+            let _ = vr_fs::ops::create_file(&d.join("late-lib.txt"));
         }));
     });
     assert!(first.is_empty(), "{first:?}");
@@ -2759,13 +2762,7 @@ fn remote_guard_reports_late_effects_of_a_step() {
         "{next:?}"
     );
     assert!(
-        has(
-            &next,
-            &format!(
-                "after starts a worker: fence violation: {}",
-                vr_core::fence::VIOLATION
-            )
-        ),
+        has(&next, "after starts a worker: local decoy created late-lib.txt"),
         "{next:?}"
     );
 
@@ -2791,12 +2788,9 @@ fn remote_guard_reports_late_effects_of_a_step() {
     assert!(
         has(
             &end,
-            &format!(
-                "after the last step (a slow worker): fence violation: {}",
-                vr_core::fence::VIOLATION
-            )
+            "after the last step (a slow worker): local decoy created slow.txt"
         ),
-        "the slow worker's violation is waited for: {end:?}"
+        "the slow worker's write is waited for: {end:?}"
     );
     assert!(!has(&end, "late.txt"), "already reported: {end:?}");
 }

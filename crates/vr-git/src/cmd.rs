@@ -427,8 +427,6 @@ impl LocalRunner {
         lim: Limits,
         drivers: &[(OsString, OsString)],
     ) -> Result<Output> {
-        // The one local spawn: a remote window's path never becomes a local git's cwd (SEC-R8).
-        vr_core::fence::check(cwd)?;
         let _slot = self.acquire();
         if cancelled(&lim) {
             return Err(GitError::Superseded);
@@ -600,8 +598,8 @@ impl LocalRunner {
 
 impl GitExec for LocalRunner {
     /// Run git in `cwd`; a non-zero exit is returned in [`Output::code`], not as an error.
-    /// `args` must pass [`crate::check_args`] (refused with [`GitError::Refused`]), and `cwd` must pass
-    /// the fence (SEC-R8) before anything on disk is read.
+    /// `args` must pass [`crate::check_args`] (refused with [`GitError::Refused`]) before anything
+    /// on disk is read. The runner of the local place: a server repo runs through its own exec.
     fn run(
         &self,
         cwd: &Path,
@@ -610,7 +608,6 @@ impl GitExec for LocalRunner {
         lim: &Limits,
     ) -> Result<Output> {
         check_os_args(args)?;
-        vr_core::fence::check(cwd)?;
         let started = Instant::now();
         // Only reads run, so the driver programs are always blanked.
         let forced = self.driver_config(cwd, lim).map_err(|e| match e {

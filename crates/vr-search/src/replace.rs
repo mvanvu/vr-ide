@@ -11,7 +11,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use vr_core::fence;
 use vr_core::safe_replace::{self, Checks, Outcome, Step, exchange_files};
 
 use crate::Query;
@@ -147,10 +146,7 @@ fn plan_in_roots(
             })
         })
     });
-    let canon_roots: Vec<io::Result<PathBuf>> = roots
-        .iter()
-        .map(|r| fence::check_resolved(r).and_then(|()| fs::canonicalize(r)))
-        .collect();
+    let canon_roots: Vec<io::Result<PathBuf>> = roots.iter().map(fs::canonicalize).collect();
     files
         .iter()
         .map(|f| {
@@ -160,8 +156,7 @@ fn plan_in_roots(
                 Ok(None) => return FilePreview::failed(path, "empty search pattern"),
                 Err(e) => return FilePreview::failed(path, e.to_string()),
             };
-            // Fenced before anything of the file is resolved or read.
-            let real = fence::check_resolved(&path).and_then(|()| fs::canonicalize(&path));
+            let real = fs::canonicalize(&path);
             let owner = canon_roots.iter().find_map(|r| match (r, &real) {
                 (Ok(r), Ok(p)) if p.starts_with(r) => Some(r),
                 _ => None,
@@ -298,8 +293,7 @@ fn apply_one(p: &FilePreview, seen: &mut HashMap<PathBuf, PathBuf>) -> io::Resul
         return Ok(());
     }
     // The path as confirmed and the file it resolves to: the temp file is written beside the
-    // resolved one, so a link must not carry the write out of the allowed folders.
-    fence::check_resolved(&p.path)?;
+    // resolved one, which must still lie inside the root.
     let target = fs::canonicalize(&p.path)?;
     if !target.starts_with(&p.root) {
         return Err(io::Error::other("not a file inside the project any more"));

@@ -8,7 +8,6 @@ use std::path::{Path, PathBuf};
 
 use ignore::Match;
 use ignore::gitignore::Gitignore;
-use vr_core::fence;
 
 /// What a tree entry points to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -96,9 +95,6 @@ impl Tree {
     /// Direct children of `dir` (the root or a path below it): directories
     /// first, then case-insensitive by name. `.git` is never listed.
     pub fn children(&self, dir: &Path) -> io::Result<Vec<Node>> {
-        fence::check_resolved(dir)?;
-        // The ignore files of the root are read too.
-        fence::check_resolved(&self.root)?;
         // `..` would pass the prefix check lexically yet list a directory outside the root.
         if dir
             .components()

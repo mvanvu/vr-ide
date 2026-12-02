@@ -14,7 +14,6 @@ use grep_regex::{RegexMatcher, RegexMatcherBuilder};
 use grep_searcher::sinks::UTF8;
 use grep_searcher::{BinaryDetection, Searcher, SearcherBuilder};
 use ignore::{WalkBuilder, WalkState};
-use vr_core::fence;
 
 use crate::Query;
 use crate::find::{Matcher, line_spans, regex_source};
@@ -137,8 +136,6 @@ pub(crate) fn read_capped(path: &Path, max: u64) -> io::Result<Option<Vec<u8>>> 
 /// (O_NONBLOCK), and the opened handle is checked again in case the path was swapped in
 /// between. Mirrors vr-core's private `hash_file` guard (D89).
 pub(crate) fn open_regular(path: &Path) -> io::Result<(fs::File, u64)> {
-    // Every file vr-search reads comes through here (search, preview, replace re-check).
-    fence::check_resolved(path)?;
     if !fs::metadata(path)?.is_file() {
         return Err(not_regular());
     }
@@ -221,7 +218,7 @@ fn run_search(
     };
     let mut readable = Vec::with_capacity(roots.len());
     for root in roots {
-        match fence::check_resolved(&root).and_then(|()| fs::read_dir(&root)) {
+        match fs::read_dir(&root) {
             Ok(_) => readable.push(root),
             Err(e) => {
                 let _ = tx.send(SearchMsg::Error(format!("{}: {e}", root.display())));

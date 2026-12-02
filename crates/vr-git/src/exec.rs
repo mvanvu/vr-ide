@@ -53,10 +53,9 @@ pub struct PathProbe {
 /// Bytes of a `HEAD` file a local probe reads; a longer one reports no text.
 pub const HEAD_MAX: usize = 4096;
 
-/// [`GitExec::probe`] of one local path, behind the fence (SEC-R8): a refused path reads as
-/// missing.
+/// [`GitExec::probe`] of one local path. Only the local place's runner calls it; a server
+/// repo probes through its own exec ([`Options::exec`]).
 pub(crate) fn probe_local(p: &Path) -> Option<PathProbe> {
-    vr_core::fence::check(p).ok()?;
     let m = std::fs::metadata(p).ok()?;
     // Only a regular file is opened: a FIFO named HEAD would block the reader.
     let head = (p.file_name() == Some(OsStr::new("HEAD")) && m.is_file())
@@ -93,9 +92,8 @@ fn read_head(p: &Path) -> Option<String> {
     String::from_utf8(buf).ok()
 }
 
-/// [`GitExec::canonicalize`] of one local path, behind the fence.
+/// [`GitExec::canonicalize`] of one local path (the local place's runner only).
 pub(crate) fn canonicalize_local(p: &Path) -> Option<PathBuf> {
-    vr_core::fence::check(p).ok()?;
     p.canonicalize().ok()
 }
 

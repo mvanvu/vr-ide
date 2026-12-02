@@ -333,8 +333,6 @@ impl Terminal {
                 rows: opts.rows,
             });
         }
-        // Before anything on disk is looked at: a remote window's cwd must not touch the local disk.
-        vr_core::fence::check_resolved(&opts.cwd).map_err(TermError::Fenced)?;
         // portable-pty silently falls back to $HOME for a missing directory; refuse instead.
         if !opts.cwd.is_dir() {
             return Err(TermError::BadCwd(opts.cwd.clone()));
