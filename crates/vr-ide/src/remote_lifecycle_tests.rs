@@ -1083,21 +1083,27 @@ fn window_close_on_a_hung_link_lets_go_of_watches_and_git_off_the_ui_thread() {
     let (app, fx) = window(&[("a.txt", "a\n")]);
     let mut app = TiedApp(app);
     open(&mut app, &fx.local.join("a.txt"));
+    crate::git::start(&mut app);
+    crate::git::tick(&mut app, Instant::now());
     assert!(
         app.places.ssh(fx.place).is_some_and(|s| s.watch.is_some()),
         "the place watches its file"
     );
+    assert!(
+        crate::git::place_bound(&app, fx.place),
+        "the place's git is bound to its link"
+    );
     fx.handle.cut();
     let started = Instant::now();
     crate::remote::shutdown(&mut app);
-    let ws = app.places.ssh_mut(fx.place).expect("the place stays listed");
-    let left = ws.watch.take();
-    let watch_left = left.is_some();
-    // What the window's drop would release on the UI thread.
-    drop((left, std::mem::take(&mut ws.git)));
     let took = started.elapsed();
+    // Read, never taken here: what is still set would be released by the window's drop on the
+    // UI thread, after the link is healed.
+    let watch_left = app.places.ssh(fx.place).is_some_and(|s| s.watch.is_some());
+    let git_left = crate::git::place_bound(&app, fx.place);
     fx.handle.heal();
     assert!(!watch_left, "the place's watches went with its helper, on the worker");
+    assert!(!git_left, "the place's git went with its helper, on the worker");
     assert!(
         took < crate::remote::CLOSE_WAIT * 2,
         "the close held the UI thread for {took:?}"

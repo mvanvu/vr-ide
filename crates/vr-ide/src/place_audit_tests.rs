@@ -60,10 +60,11 @@ const PATTERNS: &[&str] = &[
     ".read_link()",
     ".try_exists()",
     // S13a (SEC-S1, B2): the save of a document's own path on this disk, and the plain path
-    // out of an `At` (vr-fs's alone; see the `own-place` marker).
+    // out of an `At` as a method or a path call (vr-fs's alone; see the `own-place` marker).
     ".save()",
     "Document::save",
     ".on(",
+    "At::on(",
 ];
 
 /// A pattern that means another, local-only call in the files beneath a prefix: `(pattern,
@@ -797,10 +798,9 @@ fn place_audit_at_on_lines_and_own_place_marks_match() {
     let mut wrong = Vec::new();
     for (rel, hits) in &found {
         for h in hits {
-            let (code, _) = code_of(&h.text, &mut Carry::Code);
-            if has(&code, ".on(") != (h.marker == "own-place") {
+            if let Some(why) = own_place_wrong(rel, h) {
                 wrong.push(format!(
-                    "    {rel}:{} [{}] marker `{}`: {}",
+                    "    {rel}:{} [{}] marker `{}` ({why}): {}",
                     h.line, h.pattern, h.marker, h.text
                 ));
             }
@@ -811,6 +811,51 @@ fn place_audit_at_on_lines_and_own_place_marks_match() {
         "an `At::on` call in vr-ide must carry `// place: own-place (why)` (the path goes back \
          to that same place only), and `own-place` only such a call:\n{}",
         wrong.join("\n")
+    );
+}
+
+/// The patterns of an `At::on` call: the method and the path call.
+const AT_ON: [&str; 2] = [".on(", "At::on("];
+
+/// What breaks the `own-place` rule on hit `h` of file `rel`, if anything: a line with an
+/// `At::on` call must carry `own-place`, and an `own-place` line may hold no audited call but
+/// that one (every pattern on the line counts, not only the first the scan kept).
+fn own_place_wrong(rel: &str, h: &Hit) -> Option<&'static str> {
+    let (code, _) = code_of(&h.text, &mut Carry::Code);
+    let all: Vec<&str> = (PATTERNS.iter().copied())
+        .filter(|p| !other_meaning(rel, p) && has(&code, p))
+        .collect();
+    let on = all.iter().any(|p| AT_ON.contains(p));
+    let own = h.marker == "own-place";
+    if on && !own {
+        Some("an `At::on` call without `own-place`")
+    } else if own && !on {
+        Some("`own-place` without an `At::on` call")
+    } else if own && all.iter().any(|p| !AT_ON.contains(p)) {
+        Some("`own-place` on a line with another audited call")
+    } else {
+        None
+    }
+}
+
+#[test]
+fn place_audit_own_place_passes_nothing_but_its_at_on_call() {
+    let one = |line: &str| {
+        let hits = scan(line);
+        assert_eq!(hits.len(), 1, "{line}");
+        own_place_wrong("x.rs", &hits[0])
+    };
+    assert_eq!(one("let p = at.on(place)?; // place: own-place (x)"), None);
+    assert_eq!(
+        one("let p = At::on(&at, place)?; // place: own-place (x)"),
+        None
+    );
+    assert!(one("let p = at.on(place)?;").is_some());
+    assert!(one("let p = At::on(&at, place)?; // place: guarded (x)").is_some());
+    assert!(one("let b = std::fs::read(p)?; // place: own-place (x)").is_some());
+    assert_eq!(
+        one("let b = std::fs::read(at.on(p)?)?; // place: own-place (x)"),
+        Some("`own-place` on a line with another audited call")
     );
 }
 
@@ -1100,6 +1145,7 @@ fn place_audit_scanner_finds_every_pattern() {
         ("let r = Document::save(&mut doc);", "Document::save"),
         ("let p = at.on(place)?;", ".on("),
         ("dir.and_then(|d| d.on(place))", ".on("),
+        ("let p = At::on(&at, place)?;", "At::on("),
     ];
     for (line, want) in samples {
         assert_eq!(patterns_of(line), vec![want], "{line}");
