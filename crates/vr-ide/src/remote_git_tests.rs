@@ -489,7 +489,7 @@ fn remote_git_worktree_git_dirs_follow_the_places_folders() {
     app.git.options = local.options();
     app.start_git();
     let runs = Arc::new(AtomicUsize::new(0));
-    let id = add_place(&mut app, &server, &wt, true, server_exec(&server, &runs));
+    let (id, fs) = live_place(&mut app, &server, &wt, server_exec(&server, &runs));
     let wt_at = At::new(id, wt.clone());
     wait(&mut app, "the worktree's branch", |a| {
         crate::git::branch_at(a, &wt_at).as_deref() == Some("wtb")
@@ -504,14 +504,13 @@ fn remote_git_worktree_git_dirs_follow_the_places_folders() {
         "the worktree's git dir is outside the place's folder"
     );
 
-    // The main repo's folder joins the place.
-    RemoteFs::new(server.remote.clone())
-        .open_root(&srv.dir)
-        .expect("the helper opens the root");
+    // The main repo's folder joins the place, opened on the place's own helper file system as
+    // Add Folder does: a watch names its path by a folder open there.
+    fs.open_root(&srv.dir).expect("the helper opens the root");
     (app.places.ssh_mut(id).unwrap().ws)
         .add_checked(srv.dir.clone())
         .unwrap();
-    wait(&mut app, "the worktree's git dir watched", |a| {
+    wait_watched(&mut app, id, &fs, "the worktree's git dir watched", |a| {
         wt_git_dir(a)
     });
     let watched = place_git(&app, id).watched_git_paths();
@@ -525,9 +524,13 @@ fn remote_git_worktree_git_dirs_follow_the_places_folders() {
         let rid = s.ws.root_of(&srv.dir).unwrap().id;
         s.ws.remove(rid).unwrap();
     }
-    wait(&mut app, "no watch through the removed folder", |a| {
-        place_git(a, id).watched_git_paths().is_empty()
-    });
+    wait_watched(
+        &mut app,
+        id,
+        &fs,
+        "no watch through the removed folder",
+        |a| place_git(a, id).watched_git_paths().is_empty(),
+    );
     let w = warnings(&app);
     assert!(
         !w.iter()
@@ -588,7 +591,7 @@ fn remote_git_watch_held_through_a_replaced_folder_moves_to_its_parent() {
     (app.places.ssh_mut(id).unwrap().ws)
         .add_checked(srv.dir.clone())
         .unwrap();
-    wait(&mut app, "the worktree's git dir watched", |a| {
+    wait_watched(&mut app, id, &fs, "the worktree's git dir watched", |a| {
         place_git(a, id).watched_git_paths().contains(&wt_git_dir)
     });
 
@@ -600,8 +603,10 @@ fn remote_git_watch_held_through_a_replaced_folder_moves_to_its_parent() {
         .replace_nested(srv.base.clone())
         .unwrap();
     fs.close_root(&srv.dir);
-    wait(
+    wait_watched(
         &mut app,
+        id,
+        &fs,
         "the git dir asked again through the parent",
         |a| {
             located.lock().unwrap().contains(&wt_git_dir)
@@ -805,26 +810,77 @@ fn add_place(
     live: bool,
     exec: impl Fn() -> Arc<dyn GitExec> + Send + Sync + 'static,
 ) -> PlaceId {
+    if live {
+        return live_place(app, server, root, exec).0;
+    }
     let id = app.places.reserve_id();
     let info = server.remote.info().clone();
-    let state = if live {
-        let fs = RemoteFs::new(server.remote.clone());
-        fs.open_root(root).expect("the helper opens the root");
-        let fs = PlaceFs::remote(id, Arc::new(fs)).expect("a server file system");
-        SshState::Live(Box::new(Live {
-            remote: server.remote.clone(),
-            fs,
-            server: None,
-            link: None,
-            life: None,
-        }))
-    } else {
-        SshState::Disconnected { gave_up: false }
-    };
+    let state = SshState::Disconnected { gave_up: false };
     let mut ws = SshWorkspace::new(id, "bob@devbox", info.host, info.install_id, state);
     ws.ws.add_checked(root.to_path_buf()).unwrap();
     ws.git.test_exec = Some(Arc::new(exec));
     app.places.insert(ws).expect("a reserved id")
+}
+
+/// A live [`add_place`] and the helper file system its place watches and reads through: a
+/// folder the test adds to the place is opened there first, as Add Folder does.
+fn live_place(
+    app: &mut App,
+    server: &Server,
+    root: &Path,
+    exec: impl Fn() -> Arc<dyn GitExec> + Send + Sync + 'static,
+) -> (PlaceId, Arc<RemoteFs>) {
+    let id = app.places.reserve_id();
+    let info = server.remote.info().clone();
+    let remote_fs = Arc::new(RemoteFs::new(server.remote.clone()));
+    remote_fs
+        .open_root(root)
+        .expect("the helper opens the root");
+    let fs = PlaceFs::remote(id, remote_fs.clone()).expect("a server file system");
+    let state = SshState::Live(Box::new(Live {
+        remote: server.remote.clone(),
+        fs,
+        server: None,
+        link: None,
+        life: None,
+    }));
+    let mut ws = SshWorkspace::new(id, "bob@devbox", info.host, info.install_id, state);
+    ws.ws.add_checked(root.to_path_buf()).unwrap();
+    ws.git.test_exec = Some(Arc::new(exec));
+    let id = app.places.insert(ws).expect("a reserved id");
+    (id, remote_fs)
+}
+
+/// [`wait`] for a condition on place `id`'s git watches; a timeout names what the place's git
+/// watches, the place's open folders, the folders open on its helper file system `fs` and the
+/// warnings given, so the reason shows in the failure itself.
+fn wait_watched(
+    app: &mut App,
+    id: PlaceId,
+    fs: &RemoteFs,
+    what: &str,
+    mut cond: impl FnMut(&App) -> bool,
+) {
+    let end = Instant::now() + Duration::from_secs(15);
+    loop {
+        app.tick(Instant::now());
+        if cond(app) {
+            return;
+        }
+        if Instant::now() >= end {
+            let watched = place_git(app, id).watched_git_paths();
+            let folders = (app.places.ssh(id))
+                .map(|s| s.ws.on(id))
+                .unwrap_or_default();
+            let helper: Vec<PathBuf> = fs.roots().into_iter().map(|r| r.path).collect();
+            panic!(
+                "timed out waiting for {what}: watched {watched:?}, the place's folders \
+                 {folders:?}, open on the helper {helper:?}, warnings {:?}",
+                warnings(app)
+            );
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 /// Opens the server file `path` of place `id` through the place's own file system in a new,
