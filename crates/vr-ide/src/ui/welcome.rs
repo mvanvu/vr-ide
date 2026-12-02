@@ -136,6 +136,11 @@ struct Palette {
     line: Style,
     ok: Style,
     warn: Style,
+    /// The card's orange (bad day values) and the hour boxes' time range: the ANSI Yellow / Red
+    /// and the dim grey of the plain themes fall under 4.5:1 there, so they get 256-colour
+    /// stand-ins; palettes that set their own colours keep them.
+    orange: Style,
+    hour_span: Style,
     crit: Style,
     button: Style,
     /// The card's hot pink (Sunday, CN, big numeral, Kiêng) as a text colour: never the header's
@@ -180,19 +185,39 @@ impl Palette {
             .bg
             .filter(|&c| Some(c) != t.info.fg)
             .or(t.error.fg);
+        let dark_ansi = t.dim.fg == Some(Color::DarkGray);
+        let pink = match pink {
+            Some(Color::Red) if dark_ansi => Some(Color::Indexed(205)),
+            other => other,
+        };
+        let orange = match t.warning.fg {
+            Some(Color::Yellow) if dark_ansi => Style::default().fg(Color::Indexed(208)),
+            _ => fg_only(t.warning),
+        };
+        let hour_span = match t.dim.fg {
+            Some(Color::DarkGray) => Style::default().fg(Color::Indexed(248)),
+            Some(Color::Gray) => Style::default().fg(Color::Indexed(240)),
+            _ => welcome_dim(t),
+        };
         Palette {
             name: fg_only(t.tab_active).add_modifier(bold),
             text: fg_only(t.text),
             dim: welcome_dim(t),
             head: fg_only(t.info).add_modifier(bold),
             own_head: fg_only(t.syntax(Capture::VariableBuiltin)).add_modifier(bold),
-            sep: fg_only(t.gutter),
+            sep: match t.gutter.fg {
+                // Index 7 is ~1.2:1 on the light page; the welcome's dim is 4.5:1.
+                Some(Color::Gray) => welcome_dim(t),
+                _ => fg_only(t.gutter),
+            },
             line: Style {
                 fg: t.selection.bg,
                 ..Style::default()
             },
             ok: fg_only(t.ok),
             warn: fg_only(t.warning),
+            orange,
+            hour_span,
             crit: fg_only(t.error),
             button: t.button_selected.add_modifier(bold),
             pink: pink.map_or(fg_only(t.error), |c| Style::default().fg(c)),
@@ -889,8 +914,24 @@ fn compact(buf: &mut Buffer, area: Rect, app: &App, p: &Palette) -> Vec<(Rect, W
         pen.put(0, row + 1, app.t("welcome.disk_na"), p.dim);
         row += 2;
     }
+    let mut hits = hits;
+    let all_hints = hints(app);
+    // The Disk Cleanup button (LOCAL only) goes under DSK only when every hint still keeps its
+    // row; the hints give way to nothing here.
+    if m.supported()
+        && app.active_place().is_local()
+        && usize::from(pen.rows().saturating_sub(row)) > all_hints.len()
+    {
+        let face = format!(" {} ", app.t("cleanup.welcome_button"));
+        let end = pen.put(0, row, &face, p.button);
+        hits.push((
+            Rect::new(pen.left, pen.top + row, end, 1),
+            WelcomeHit::DiskCleanup,
+        ));
+        row += 1;
+    }
     let free = usize::from(pen.rows().saturating_sub(row));
-    key_rows(&mut pen, row, &keep(hints(app), free), p);
+    key_rows(&mut pen, row, &keep(all_hints, free), p);
     hits
 }
 
@@ -1020,6 +1061,10 @@ fn left_column(
         }
         let room = usize::from(rows.saturating_sub(end + 1));
         let w = wcap.min(room).min(workspaces);
+        // A block that is never drawn reserves no rule and no blank row.
+        if w == 0 {
+            return (r, 0, end);
+        }
         (r, w, end + 1 + w as u16 + 1)
     };
     let cap = if full { 5 } else { 3 };
