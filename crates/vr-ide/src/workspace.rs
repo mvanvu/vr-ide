@@ -651,8 +651,9 @@ pub fn normalize(p: &Path) -> PathBuf {
 }
 
 /// Refuses `path` when it is one of `roots` (`(path, name)`, compared as given), sits in
-/// one or holds one.
-fn check_against<'a>(
+/// one or holds one. Also the rule for an SSH place's opened folders
+/// (`remote::distinct_folders`), which are server paths and never canonicalized here.
+pub(crate) fn check_against<'a>(
     path: &Path,
     roots: impl Iterator<Item = (PathBuf, &'a str)>,
 ) -> Result<(), WorkspaceError> {

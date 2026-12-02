@@ -160,7 +160,11 @@ impl App {
             // The `/ws open` code path: the open-sessions and unsaved-files questions, the
             // recent list and the index start are all its own.
             PickFor::OpenWorkspace => {
-                if let Err(e) = self.open_folder_or_workspace(path) {
+                // The Open picker lists LOCAL's folders: its pick is a path of this disk.
+                let Some(file) = At::new(PlaceId::LOCAL, path).local() else {
+                    return;
+                };
+                if let Err(e) = self.open_folder_or_workspace(file) {
                     self.error(self.tf("ws.add_failed", &[("error", &e.message(self.lang()))]));
                 }
             }
@@ -747,20 +751,17 @@ impl App {
 
     /// `/ws open <path>`: a folder becomes the only root, a `.vr-workspace` file opens its
     /// roots; anything else is refused. Checked off the UI thread like
-    /// [`App::open_workspace_from`].
-    pub fn open_folder_or_workspace(&mut self, path: PathBuf) -> Result<(), WorkspaceError> {
+    /// [`App::open_workspace_from`]. `file` is already a path of this disk: the caller decides
+    /// its place (`/ws open` by `slash::arg_place`, the Open picker lists LOCAL's folders), so
+    /// nothing here assumes one.
+    pub fn open_folder_or_workspace(&mut self, file: LocalPath) -> Result<(), WorkspaceError> {
         // LOCAL's folders only: an SSH place's Open goes through its own server picker
         // (`PickFor::OpenServerFolder`).
         // The picker does not list the accounts folder; typing its path must not open it (SEC-16).
-        if crate::commands::slash::in_accounts(self, &path) {
-            return Err(WorkspaceError::Private(path));
+        if crate::commands::slash::in_accounts(self, file.as_path()) {
+            return Err(WorkspaceError::Private(file.as_path().to_path_buf()));
         }
-        let what = self.tf("ws.job_open_file", &[("path", &path.display())]);
-        // A path of this disk whatever place is active: `/ws open` names the window's own
-        // workspace (`slash::arg_place`) and the Open picker lists LOCAL's folders.
-        let Some(file) = At::new(PlaceId::LOCAL, path).local() else {
-            return Ok(());
-        };
+        let what = self.tf("ws.job_open_file", &[("path", &file.as_path().display())]);
         let Some(done) = self.run_ws_job(what, move || {
             JobDone::Open(Workspace::from_folder_or_file(&file))
         }) else {
