@@ -833,9 +833,9 @@ fn a_child_past_the_deadline_gets_term_then_kill_and_is_reaped_within_3_s() {
     let dog = Watchdog::new();
     let dir = tempfile::tempdir().unwrap();
     let pidfile = dir.path().join("pid");
-    // Ignores SIGTERM; its waits end with this test process if the test fails before the KILL.
+    // Ignores SIGTERM; its waits end with this test process, or after `FAKE_MAX_SECS` at most.
     let script = vr_core::testutil::tie_to_test(&format!(
-        "trap '' TERM; echo $$ > '{}'; @TEST_WAIT@ & wait; @TEST_WAIT@",
+        "trap '' TERM; echo $$ > '{}'; @TEST_WAIT_MAX@ & wait; @TEST_WAIT_MAX@",
         pidfile.display()
     ));
     let mut cmd = prio::command(&os(&["sh", "-c", &script]), Duration::from_secs(60));
@@ -849,7 +849,8 @@ fn a_child_past_the_deadline_gets_term_then_kill_and_is_reaped_within_3_s() {
         "{end:?}"
     );
     // The child ignores TERM, so only the KILL after the grace can end it (lower bound); the
-    // upper bound is a hang detector well under the child's 30 s sleeps.
+    // upper bound is a hang detector far below the child's own end (the test's end, or
+    // `FAKE_MAX_SECS`).
     assert!(
         took >= prio::TERM_GRACE,
         "ended {took:?} after start, before the KILL"

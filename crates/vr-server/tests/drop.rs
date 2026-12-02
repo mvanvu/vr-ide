@@ -416,7 +416,7 @@ fn drop_helper_drop_kills_children_that_ignore_the_ladder() {
 }
 
 /// The child test of `drop_fakes_end_when_their_test_process_is_killed`: starts the fakes, says
-/// so with the helper's pid, then waits to be killed.
+/// so with the helper's pid and its temp folder, then waits to be killed.
 #[test]
 #[ignore = "run and killed by drop_fakes_end_when_their_test_process_is_killed"]
 fn drop_fakes_inner_killed_mid_test() {
@@ -431,16 +431,19 @@ fn drop_fakes_inner_killed_mid_test() {
     wait_until("the four processes", || with_marker(&m).len() == 4);
     let server = h.child.as_ref().expect("helper").id();
     let mut out = std::io::stdout();
-    writeln!(out, "VR-INNER-READY {server}").expect("ready line");
+    let tmp = h.tmp.path().display().to_string();
+    writeln!(out, "VR-INNER-READY {server} {tmp}").expect("ready line");
     out.flush().expect("flush");
     thread::sleep(WAIT);
 }
 
-/// Kills what the killed child test may still have running if this test fails part-way.
+/// Kills what the killed child test may still have running if this test fails part-way, and
+/// removes the temp folder its killed `Helper` never removed.
 struct Inner {
     child: Child,
     marker: String,
     server: Option<u32>,
+    tmp: Option<PathBuf>,
 }
 
 impl Drop for Inner {
@@ -455,6 +458,12 @@ impl Drop for Inner {
             {
                 let _ = rustix::process::kill_process(p, rustix::process::Signal::KILL);
             }
+        }
+        // Only a folder of this test run: the line it came from is the child's output.
+        if let Some(dir) = self.tmp.as_ref()
+            && dir.starts_with(env!("CARGO_TARGET_TMPDIR"))
+        {
+            let _ = fs::remove_dir_all(dir);
         }
     }
 }
@@ -479,22 +488,27 @@ fn drop_fakes_end_when_their_test_process_is_killed() {
         marker: format!("vrdrop-{}-killed", child.id()),
         child,
         server: None,
+        tmp: None,
     };
     let out = inner.child.stdout.take().expect("stdout");
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
         for line in BufReader::new(out).lines().map_while(Result::ok) {
-            if let Some(pid) = line.strip_prefix("VR-INNER-READY ") {
-                let _ = tx.send(pid.trim().parse::<u32>().ok());
+            if let Some(rest) = line.strip_prefix("VR-INNER-READY ") {
+                let (pid, tmp) = rest.split_once(' ').unwrap_or((rest, ""));
+                let _ = tx.send(pid.parse::<u32>().ok().map(|p| (p, PathBuf::from(tmp))));
                 return;
             }
         }
         let _ = tx.send(None);
     });
-    inner.server = match rx.recv_timeout(WAIT) {
-        Ok(Some(pid)) => Some(pid),
+    match rx.recv_timeout(WAIT) {
+        Ok(Some((pid, tmp))) => {
+            inner.server = Some(pid);
+            inner.tmp = Some(tmp);
+        }
         other => panic!("the child test never got ready: {other:?}"),
-    };
+    }
     let fakes = with_marker(&inner.marker);
     assert_eq!(fakes.len(), 4, "hold, escape and its two waits: {fakes:?}");
 

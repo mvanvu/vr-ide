@@ -833,9 +833,10 @@ fn sec_s4_a_helper_outside_the_group_that_keeps_the_output_open_leaves_no_thread
         let ssh = script(
             &dir,
             "ssh",
-            // The helper's wait ends with this test process, should the test fail before the kill.
+            // The helper waits until this test ends (at most `FAKE_MAX_SECS`): a probe that
+            // blocks on its output fails the bound below instead of hanging.
             &vr_core::testutil::tie_to_test(&format!(
-                "setsid sh -c 'echo $$ > {p}.tmp; mv {p}.tmp {p}; exec @TEST_WAIT@' &\n\
+                "setsid sh -c 'echo $$ > {p}.tmp; mv {p}.tmp {p}; @TEST_WAIT_MAX@' &\n\
                  while [ ! -s {p} ]; do sleep 0.01; done\n\
                  : > {s}\necho 'permitlocalcommand no'\nexit 0",
                 p = pid_file.display(),
@@ -849,10 +850,10 @@ fn sec_s4_a_helper_outside_the_group_that_keeps_the_output_open_leaves_no_thread
         let took = t0.elapsed();
         assert!(took < timeout + Duration::from_secs(30), "{took:?}");
         let leaked = threads_named("vr-ssh-probe-r");
-        // The helper is this test's own process: end it by its pid.
+        // The helper is this test's own process and leads its own group: end all of it.
         let helper = helper_pid(&pid_file);
         if let Some(pid) = helper {
-            let _ = rustix::process::kill_process(pid, rustix::process::Signal::KILL);
+            let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
         }
         if started.exists() {
             assert!(helper.is_some(), "the helper wrote no pid");

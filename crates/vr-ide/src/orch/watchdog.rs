@@ -501,7 +501,7 @@ pub(crate) mod tests {
         // The sleeper inherits the ignored SIGTERM, so only the SIGKILL to the group stops it.
         let mut sup = dog
             .spawn(
-                &mut sh(&tie_to_test("trap '' TERM; @TEST_WAIT@ & echo $!; wait")),
+                &mut sh(&tie_to_test("trap '' TERM; @TEST_WAIT_MAX@ & echo $!; wait")),
                 opts(None, 100),
             )
             .unwrap();
@@ -579,7 +579,7 @@ pub(crate) mod tests {
         let dog = Watchdog::new();
         let mut a = dog
             .spawn(
-                &mut sh(&tie_to_test("trap '' TERM; @TEST_WAIT@ & echo $!; wait")),
+                &mut sh(&tie_to_test("trap '' TERM; @TEST_WAIT_MAX@ & echo $!; wait")),
                 opts(None, 100),
             )
             .unwrap();
@@ -618,7 +618,7 @@ pub(crate) mod tests {
         let dog = Watchdog::new();
         let mut sup = dog
             .spawn(
-                &mut sh(&tie_to_test("@TEST_WAIT@ & echo $!; wait")),
+                &mut sh(&tie_to_test("@TEST_WAIT_MAX@ & echo $!; wait")),
                 opts(None, 100),
             )
             .unwrap();

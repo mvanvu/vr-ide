@@ -146,9 +146,14 @@ exec cat >"$d/i"
 "#;
 
 /// The fake agent on the host's PATH: leaves processes that escape the PTY's process group and
-/// session, then waits (SEC-R20).
-const FAKE_AGENT: &str =
-    "#!/bin/sh\nsetsid sleep 991 &\n(setsid sleep 992 &)\nprintf 'READY\\n'\nexec sleep 1000\n";
+/// session, then waits (SEC-R20). Each escapee gets a watcher inside the session (ended with it
+/// by the helper) that SIGKILLs it once this test process is gone: a killed test leaves no
+/// escapee for the rest of their sleep, and the escapees keep the names the tests look for.
+const FAKE_AGENT: &str = "#!/bin/sh\n\
+    setsid sleep 991 &\n\
+    p=$!; (@TEST_WAIT@; grep -qs sleep /proc/$p/cmdline && kill -9 $p) &\n\
+    (setsid sleep 992 & p=$!; (@TEST_WAIT@; grep -qs sleep /proc/$p/cmdline && kill -9 $p) &)\n\
+    printf 'READY\\n'\nexec sleep 1000\n";
 
 /// A fake host: `bin/ssh` is the fake ssh, `home` its `$HOME`, `state` the window's state dir,
 /// `shim` the sshd side, `rbin` an extra folder on the host's `PATH` (the fake agent).
@@ -190,7 +195,8 @@ impl Host {
         fs::write(bin.join("master"), "").expect("master");
         let scripts = root.join("scripts");
         fs::create_dir(&scripts).expect("scripts");
-        for (name, body) in [("env", SHIM), ("claude", FAKE_AGENT)] {
+        let agent = vr_core::testutil::tie_to_test(FAKE_AGENT);
+        for (name, body) in [("env", SHIM), ("claude", agent.as_str())] {
             let p = scripts.join(name);
             fs::write(&p, body).expect("script");
             set_mode(&p, 0o755);

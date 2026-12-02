@@ -544,36 +544,147 @@ pub fn sweep_offsets(iterations: usize, step: Duration) -> impl Iterator<Item = 
 //
 // A fake that ignores SIGHUP/SIGTERM (to prove a kill ladder) survives its test when the test
 // fails before the ladder ran, or when the test process itself is killed. Its waits and loops are
-// therefore tied to the test process: they end when it is gone, whoever is still alive.
+// therefore tied to the test process: they end when it is gone, whoever is still alive. The
+// bounded forms also end after `FAKE_MAX_SECS`, so a regression that blocks on the fake fails
+// its test instead of holding the run until the test binary is killed from outside.
 
-/// Shell words for a single process that blocks until this test process has exited (`tail
-/// --pid`). It keeps any signal disposition it inherits, so a fake that ignores SIGHUP/SIGTERM
-/// before running it still needs SIGKILL while the test lives.
-pub fn sh_wait_test_end() -> String {
-    let tail = ["/usr/bin/tail", "/bin/tail"]
+/// The longest a bounded fake wait or loop runs, in seconds.
+pub const FAKE_MAX_SECS: u32 = 600;
+
+/// The first of `names` under /usr/bin or /bin, else the bare name.
+fn coreutil(name: &'static str) -> String {
+    ["/usr/bin", "/bin"]
         .into_iter()
+        .map(|d| format!("{d}/{name}"))
         .find(|p| Path::new(p).exists())
-        .unwrap_or("tail");
-    format!("{tail} -f --pid={} /dev/null", std::process::id())
+        .unwrap_or_else(|| name.to_string())
 }
 
-/// A shell condition that holds while this test process lives, for a fake's endless loop
-/// (`while <cond>; do sleep 1; done`).
+/// `tail` with a working `--pid`: checked once per process (a `tail` without it exits at once,
+/// and every tied wait would end by itself, proving nothing about a kill path).
+fn tail_with_pid() -> &'static str {
+    static TAIL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    TAIL.get_or_init(|| {
+        let tail = coreutil("tail");
+        let mut probe = std::process::Command::new(&tail)
+            .arg("-f")
+            .arg(format!("--pid={}", std::process::id()))
+            .arg("/dev/null")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap_or_else(|e| panic!("{tail}: {e}"));
+        thread::sleep(Duration::from_millis(50));
+        let ended = probe.try_wait().expect("try_wait");
+        let _ = probe.kill();
+        let _ = probe.wait();
+        assert!(
+            ended.is_none(),
+            "{tail} -f --pid=<live pid> exited at once ({ended:?}): fakes need a tail with --pid"
+        );
+        tail
+    })
+}
+
+/// Shell words for a single process that blocks until process `pid` has exited (`tail --pid`).
+/// It keeps any signal disposition it inherits, so a fake that ignores SIGHUP/SIGTERM before
+/// running it still needs SIGKILL while `pid` lives.
+fn sh_wait_end_of(pid: u32) -> String {
+    format!("{} -f --pid={pid} /dev/null", tail_with_pid())
+}
+
+/// [`sh_wait_end_of`] this test process: unbounded, for fakes whose process count a test asserts.
+pub fn sh_wait_test_end() -> String {
+    sh_wait_end_of(std::process::id())
+}
+
+/// A subshell that waits until process `pid` has exited or [`FAKE_MAX_SECS`] passed, whichever
+/// comes first. It inherits ignored signals; its `sleep`s come and go, so it is for fakes whose
+/// process count is not asserted.
+fn sh_wait_max_of(pid: u32) -> String {
+    format!(
+        "( i=0; while kill -0 {pid} 2>/dev/null && [ $i -lt {FAKE_MAX_SECS} ]; do sleep 1; \
+         i=$((i+1)); done )"
+    )
+}
+
+/// A shell condition that holds while process `pid` lives and [`FAKE_MAX_SECS`] have not passed
+/// since now, for a fake's endless loop (`while <cond>; do sleep 1; done`).
+fn sh_alive_of(pid: u32) -> String {
+    let until = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock")
+        .as_secs()
+        + u64::from(FAKE_MAX_SECS);
+    let date = coreutil("date");
+    format!("{{ kill -0 {pid} 2>/dev/null && [ \"$({date} +%s)\" -lt {until} ]; }}")
+}
+
+/// [`sh_alive_of`] this test process.
 pub fn sh_test_alive() -> String {
-    format!("kill -0 {} 2>/dev/null", std::process::id())
+    sh_alive_of(std::process::id())
 }
 
-/// `script` with `@TEST_WAIT@` replaced by [`sh_wait_test_end`] and `@TEST_ALIVE@` by
-/// [`sh_test_alive`].
+/// `script` tied to this test process: `@TEST_WAIT@` → [`sh_wait_test_end`], `@TEST_WAIT_MAX@`
+/// → the bounded subshell wait, `@TEST_ALIVE@` → [`sh_test_alive`].
 pub fn tie_to_test(script: &str) -> String {
-    script
-        .replace("@TEST_WAIT@", &sh_wait_test_end())
-        .replace("@TEST_ALIVE@", &sh_test_alive())
+    tie_to_pid(script, std::process::id())
+}
+
+/// [`tie_to_test`] for another process `pid` (a test's parent, when the fake must outlive the
+/// process that starts it).
+pub fn tie_to_pid(script: &str, pid: u32) -> String {
+    let mut out = script.to_string();
+    if out.contains("@TEST_WAIT_MAX@") {
+        out = out.replace("@TEST_WAIT_MAX@", &sh_wait_max_of(pid));
+    }
+    if out.contains("@TEST_WAIT@") {
+        out = out.replace("@TEST_WAIT@", &sh_wait_end_of(pid));
+    }
+    if out.contains("@TEST_ALIVE@") {
+        out = out.replace("@TEST_ALIVE@", &sh_alive_of(pid));
+    }
+    out
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tied_fake_waits_end_with_the_process_they_watch() {
+        use std::process::Command;
+        let mut watched = Command::new("sleep").arg("30").spawn().unwrap();
+        let pid = watched.id();
+        let scripts = [
+            tie_to_pid("@TEST_WAIT@", pid),
+            tie_to_pid("@TEST_WAIT_MAX@", pid),
+            tie_to_pid("while @TEST_ALIVE@; do sleep 0.1; done", pid),
+        ];
+        let mut fakes: Vec<_> = scripts
+            .iter()
+            .map(|s| Command::new("sh").arg("-c").arg(s).spawn().unwrap())
+            .collect();
+        thread::sleep(Duration::from_millis(300));
+        for f in &mut fakes {
+            assert!(f.try_wait().unwrap().is_none(), "ended while the pid lives");
+        }
+        // Reaped, so `kill -0` no longer finds it.
+        watched.kill().unwrap();
+        watched.wait().unwrap();
+        let until = Instant::now() + Duration::from_secs(10);
+        for f in &mut fakes {
+            while f.try_wait().unwrap().is_none() {
+                if Instant::now() > until {
+                    let _ = f.kill();
+                    let _ = f.wait();
+                    panic!("a tied wait outlived the process it watches");
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+        }
+    }
 
     fn run(ok: bool) -> OpRun {
         OpRun {

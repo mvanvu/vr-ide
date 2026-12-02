@@ -579,7 +579,8 @@ fn race_enter_on(
     }
     for &mode in modes {
         let slowest = std::cell::Cell::new(Duration::ZERO);
-        let run_one = |place: Place| -> bool {
+        // (saved, a writer version began while Enter ran): the second shows the run raced Enter.
+        let run_one = |place: Place| -> (bool, bool) {
             let (d, own, mut app, _) = app_with_file("old\n");
             let path = prepare(&mut app, &own);
             if shown.is_empty() {
@@ -603,6 +604,7 @@ fn race_enter_on(
             };
             // A lead makes some writes land before Enter, while the prompt is still open.
             std::thread::sleep(lead);
+            let enter_at = std::time::Instant::now();
             let (_, run) = timed(
                 || {
                     app.handle_key(key(KeyCode::Enter));
@@ -637,44 +639,58 @@ fn race_enter_on(
                     notices(&app)
                 );
             }
-            run.ok
+            let raced = versions
+                .iter()
+                .any(|v| enter_at <= v.begun && v.begun < run.finished);
+            (run.ok, raced)
         };
-        let (mut ok_count, mut refused) = (0, 0);
+        let (mut ok_count, mut refused, mut raced) = (0, 0, 0);
         // Success needs the writer's first write to land after Enter has put our bytes in
         // place. Under load (fsyncs queued behind other tests) Enter can take longer than a
         // fixed sweep spans, so each sweep (up to 5) spans twice the slowest writer-start-to-
-        // Enter-end time seen so far, and stops once both outcomes occurred. The first sweep
-        // keeps the fine step around Enter. Every run is checked.
+        // Enter-end time seen so far, and stops once both outcomes occurred and a write began
+        // while Enter ran (the only window where one can be lost). The first sweep keeps the
+        // fine step around Enter. Every run is checked.
         let mut step = MIN_STEP;
         for i in 0..5 * STEPS {
             if i > 0 && i % STEPS == 0 {
-                if ok_count > 0 && refused > 0 {
+                if ok_count > 0 && refused > 0 && raced > 0 {
                     break;
                 }
                 step = MIN_STEP.max(slowest.get() * 2 / STEPS);
             }
-            if run_one(Place::Sweep(step * (i % STEPS))) {
+            let (ok, during) = run_one(Place::Sweep(step * (i % STEPS)));
+            if ok {
                 ok_count += 1;
             } else {
                 refused += 1;
             }
+            if during {
+                raced += 1;
+            }
         }
+        // The fixed-order runs below cannot put a write inside Enter: the sweep must have.
+        assert!(
+            raced > 0,
+            "{name} {mode:?}: no writer version began while Enter ran (ok={ok_count} \
+             refused={refused})"
+        );
         // An outcome the sweep never reached is produced with the order fixed.
         if ok_count == 0 {
             assert!(
-                run_one(Place::After),
+                run_one(Place::After).0,
                 "{name} {mode:?}: refused with no writer running"
             );
             ok_count += 1;
         }
         if refused == 0 {
             assert!(
-                !run_one(Place::Before),
+                !run_one(Place::Before).0,
                 "{name} {mode:?}: saved over a version the writer had put in place"
             );
             refused += 1;
         }
-        eprintln!("{name} {mode:?}: ok={ok_count} refused={refused}");
+        eprintln!("{name} {mode:?}: ok={ok_count} refused={refused} raced={raced}");
     }
 }
 

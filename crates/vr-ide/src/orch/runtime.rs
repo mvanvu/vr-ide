@@ -2391,7 +2391,8 @@ while IFS= read -r l; do :; done
         let o = owner(&e, Instant::now());
         let dog = Arc::clone(o.watchdog());
         // The sleeper ignores SIGTERM; it ends with this test process if the test fails first.
-        let script = vr_core::testutil::tie_to_test("trap '' TERM; @TEST_WAIT@ & echo $!; wait");
+        let script =
+            vr_core::testutil::tie_to_test("trap '' TERM; @TEST_WAIT_MAX@ & echo $!; wait");
         let argv: Vec<OsString> = ["sh", "-c", script.as_str()]
             .iter()
             .map(OsString::from)

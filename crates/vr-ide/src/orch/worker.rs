@@ -1537,7 +1537,7 @@ mv "$d/stdin.tmp.$n" "$d/stdin.$n"
 echo '{"type":"system","subtype":"init"}'
 case "$FAKE_MODE" in
   hang)
-    @TEST_WAIT@ &
+    @TEST_WAIT_MAX@ &
     echo $! > "$d/sleeper.$n"
     trap '' TERM
     while @TEST_ALIVE@; do sleep 1; done ;;
