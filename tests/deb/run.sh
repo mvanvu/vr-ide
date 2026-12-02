@@ -36,7 +36,7 @@ SCRIPTS=(postinst postrm)
 PK2_SOURCES=(packaging/get/vr-ide-install.sh)
 # Window libraries the binary dlopens (winit, softbuffer), invisible to dpkg-shlibdeps.
 WINDOW_DEPS=(libx11-6 libx11-xcb1 libxcursor1 libxi6 libxkbcommon0 libxkbcommon-x11-0 libwayland-client0)
-RECOMMENDS=(git openssh-client fonts-dejavu-core)
+RECOMMENDS=(git openssh-client fonts-dejavu-core xdg-utils)
 
 FAILS=0
 PENDING=()
@@ -348,6 +348,26 @@ done
 for s in preinst prerm config templates triggers; do
   check "control has no $s" test ! -e "$CTL/$s"
 done
+# The PATH stubs below see only tools looked up through PATH; this also catches
+# an absolute path (/usr/bin/curl) or a command in a branch the runs never take.
+# Quoted text (the messages) and comments are taken out first.
+NET_RE='(^|[^a-z-])(curl|wget|apt(-get|-key)?|gpg|gpgv|systemctl|service|invoke-rc\.d|update-rc\.d|deb-systemd-(helper|invoke)|ssh|nc)([^a-z-]|$)'
+code_of() { sed -e 's/"[^"]*"//g' -e "s/'[^']*'//g" -e 's/^[[:space:]]*#.*//' -e 's/[[:space:]]#.*//' "$1"; }
+for s in "${SCRIPTS[@]}"; do
+  no_net_words() {
+    local hits
+    hits=$(code_of "$CTL/$s" | grep -nE "$NET_RE" || true)
+    [ -z "$hits" ] || {
+      printf '      %s\n' "$hits"
+      return 1
+    }
+  }
+  check "$s names no network, service or package tool outside comments and messages" no_net_words
+done
+# The apt source is replaced on upgrade only while it equals a template this
+# package shipped, so the packaged template must be in postinst's list.
+SOURCES_SUM=$(sha256sum <"$X/usr/share/vr-ide/vr-ide.sources" | cut -d' ' -f1)
+check "postinst lists the packaged apt source's sha256 as shipped" grep -qx "$SOURCES_SUM" "$CTL/postinst"
 if command -v shellcheck >/dev/null; then
   check "shellcheck maintainer scripts" shellcheck "${SCRIPTS[@]/#/$CTL/}"
 fi
@@ -436,6 +456,39 @@ cp "$APT_SOURCE" "$TMP/edited.sources"
 check "upgrade over an edited source: postinst configure exits 0" run_script postinst configure "$DEB_VERSION"
 check "upgrade over an edited source: the edit is kept" cmp -s "$APT_SOURCE" "$TMP/edited.sources"
 check "upgrade over an edited source: postinst says so" grep -q "kept your /etc/apt/sources.list.d/vr-ide.sources" "$TMP/script.out"
+# An unedited source from an older release is replaced by the new template. The
+# list holds one sum today, so a copy of postinst gets the sum of a made-up
+# older template added to it; everything else is the packaged script.
+new_root
+STALE="$TMP/stale.sources"
+sed 's|releases/latest/download/|releases/download/v0.0.1/|' "$SOURCES_FILE" >"$STALE"
+STALE_SUM=$(sha256sum <"$STALE" | cut -d' ' -f1)
+sed "/^SHIPPED_SHA256=\"\$/a $STALE_SUM" "$CTL/postinst" >"$CTL/postinst-stale"
+stale_listed() { grep -qx "$STALE_SUM" "$CTL/postinst-stale" && ! cmp -s "$STALE" "$SOURCES_FILE"; }
+check "stale template: test copy of postinst lists the older template" stale_listed
+cp "$STALE" "$APT_SOURCE"
+check "upgrade over a stale shipped template: postinst configure exits 0" \
+  run_script postinst-stale configure "$DEB_VERSION"
+check "upgrade over a stale shipped template: replaced by the packaged one (0644, no .dpkg-new left)" \
+  source_is_packaged
+check "upgrade over a stale shipped template: postinst says so" \
+  grep -qF "updated /etc/apt/sources.list.d/vr-ide.sources" "$TMP/script.out"
+cp "$STALE" "$APT_SOURCE"
+printf 'Enabled: no\n' >>"$APT_SOURCE"
+cp "$APT_SOURCE" "$TMP/edited-stale.sources"
+check "upgrade over an edited older template: postinst configure exits 0" \
+  run_script postinst-stale configure "$DEB_VERSION"
+check "upgrade over an edited older template: the edit is kept" cmp -s "$APT_SOURCE" "$TMP/edited-stale.sources"
+rm -f "$APT_SOURCE"
+ln -s "$STALE" "$APT_SOURCE"
+stale_link_kept() {
+  run_script postinst-stale configure "$DEB_VERSION" && [ "$(readlink "$APT_SOURCE")" = "$STALE" ]
+}
+check "upgrade over a symlink to a shipped template: the symlink is left in place" stale_link_kept
+rm -f "$CTL/postinst-stale"
+new_root
+check "install again: postinst configure exits 0" run_script postinst configure
+printf 'Enabled: no\n' >>"$APT_SOURCE"
 runs_then() { # runs_then <test expression...> -- <script> <args...>: script exits 0, then test holds
   local t=()
   while [ "$1" != -- ]; do
@@ -449,10 +502,10 @@ check "remove: postrm remove deletes the source, even an edited one" runs_then !
 check "remove again: postrm remove exits 0" run_script postrm remove
 check "purge after remove: postrm purge exits 0" run_script postrm purge
 new_root
-run_script postinst configure
+check "purge: postinst configure exits 0" run_script postinst configure
 check "purge: postrm purge deletes the source" runs_then ! -e "$APT_SOURCE" -- postrm purge
 new_root
-run_script postinst configure
+check "leftover .dpkg-new: postinst configure exits 0" run_script postinst configure
 printf 'partial\n' >"$APT_SOURCE.dpkg-new"
 check "remove: postrm remove also deletes a leftover .dpkg-new" \
   runs_then ! -e "$APT_SOURCE.dpkg-new" -- postrm remove
