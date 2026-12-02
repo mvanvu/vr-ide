@@ -16,7 +16,8 @@
 //!    (`passed`), so a model that keeps asking can never loop for ever. `stop_hook_active` (the
 //!    stop follows a block) gets the same cap: the model may ask again right after a nudge.
 //!    When another run holds the state lock past [`LOCK_WAIT`] the hook fails closed: it
-//!    blocks with the nudge and counts nothing.
+//!    blocks with the nudge and counts nothing, unless the stop already follows a block
+//!    (`stop_hook_active`), which it lets through.
 //! 3. The screen fallback (in `away.rs`) types [`NUDGE_STOP`] into a session whose settings
 //!    file claude did not re-read, when it is idle at its prompt under a turn [`screen_turn`]
 //!    reads as asking. Remote sessions get only this.
@@ -79,8 +80,9 @@ pub enum Stand {
     /// Anywhere in the clause ("I am waiting for your …").
     Free,
     /// After a waiting word in the clause ([`WAITS`]: "I need your decision on …") or at the
-    /// end of the clause ("Ready, pending your approval."); elsewhere it cites a past step of
-    /// the user's ("Merged after your approval this morning.").
+    /// end of the clause ("Ready, pending your approval."); elsewhere, or after a citing word
+    /// ([`CITES`]) in a clause before the last one, it cites a past step of the user's ("Merged
+    /// after your approval this morning.", "Per your approval, I merged.").
     Wait,
     /// At the start of the clause, right after one of the first words ("để bạn quyết"), right
     /// before one of the second ("xác nhận giúp"), or in a sentence that reads as a Vietnamese
@@ -201,6 +203,21 @@ const WAITS: &[&str] = &[
     "pending", "until", "till", "before", "blocked",
 ];
 
+/// Words before a [`Stand::Wait`] phrase in a clause before the last one of its sentence that make
+/// it cite a past step of the user's ("Based on your decision, I kept …").
+const CITES: &[&str] = &[
+    "based",
+    "per",
+    "following",
+    "with",
+    "after",
+    "as",
+    "by",
+    "under",
+    "given",
+    "according",
+];
+
 /// Words before a phrase in its clause that make it a negation or a report of the past ("no
 /// need to wait for you", "I was not sure which one", "đã xác nhận", "không cần chờ bạn").
 const NOT_ASKING: &[&str] = &[
@@ -313,11 +330,16 @@ fn asking_phrase(sentence: &str) -> Option<&'static str> {
     let all = normal(sentence);
     let all: Vec<&str> = all.split_whitespace().filter(|w| *w != "?").collect();
     let question = all.last().is_some_and(|w| PARTICLES.contains(w));
-    for clause in sentence.split([',', ';', ':', '—', '–', '(', ')']) {
-        let words = normal(clause);
-        let words: Vec<&str> = words.split_whitespace().filter(|w| *w != "?").collect();
+    let clauses: Vec<String> = sentence
+        .split([',', ';', ':', '—', '–', '(', ')'])
+        .map(normal)
+        .filter(|c| c.split_whitespace().any(|w| w != "?"))
+        .collect();
+    for (n, clause) in clauses.iter().enumerate() {
+        let words: Vec<&str> = clause.split_whitespace().filter(|w| *w != "?").collect();
+        let last = n + 1 == clauses.len();
         for &(phrase, stand) in ASK_EN.iter().chain(ASK_VI) {
-            if stands(&words, phrase, stand, question) {
+            if stands(&words, phrase, stand, question, last) {
                 return Some(phrase);
             }
         }
@@ -326,8 +348,8 @@ fn asking_phrase(sentence: &str) -> Option<&'static str> {
 }
 
 /// `phrase` stands in `words` (one clause) as `stand` asks; `question`: the sentence ends with a
-/// Vietnamese question particle.
-fn stands(words: &[&str], phrase: &str, stand: Stand, question: bool) -> bool {
+/// Vietnamese question particle; `last`: the clause is the last one of the sentence.
+fn stands(words: &[&str], phrase: &str, stand: Stand, question: bool, last: bool) -> bool {
     let p = normal(phrase);
     let p: Vec<&str> = p.split_whitespace().collect();
     if p.is_empty() || words.len() < p.len() {
@@ -346,6 +368,7 @@ fn stands(words: &[&str], phrase: &str, stand: Stand, question: bool) -> bool {
             Stand::Lead => lead,
             Stand::Tail => after.is_empty(),
             Stand::Free => true,
+            Stand::Wait if !last && before.iter().any(|w| CITES.contains(w)) => false,
             Stand::Wait => after.is_empty() || before.iter().any(|w| WAITS.contains(w)),
             Stand::Ask(prev, next) => {
                 lead || question
@@ -800,9 +823,10 @@ pub fn stop_answer(input: &[u8], state: &Path, now: u64) -> Option<String> {
     let block = match shared_decide(state, &session_key(&v), turn_key(&text), now, true) {
         Ok(Some(verdict)) => matches!(verdict, Verdict::Block | Verdict::Again),
         Ok(None) => false,
-        // Another run holds the lock past [`LOCK_WAIT`]: fail closed. The turn goes on with the
-        // nudge, uncounted, so the cap is decided on the next stop.
-        Err(Busy) => true,
+        // Another run holds the lock past [`LOCK_WAIT`]: fail closed, uncounted, so the cap is
+        // decided on the next stop. A stop that already follows a block goes through, so a lock
+        // held for good costs at most one block per stop.
+        Err(Busy) => v["stop_hook_active"].as_bool() != Some(true),
     };
     block.then(|| json!({"decision": "block", "reason": NUDGE_STOP}).to_string())
 }
@@ -810,7 +834,7 @@ pub fn stop_answer(input: &[u8], state: &Path, now: u64) -> Option<String> {
 /// `vr-ide --ai-away-stop-hook <state>` (claude's Stop hook): while away, a turn that ends by
 /// asking the user gets the block JSON on stdout; anything else gets no output. Never blocks
 /// past the cap or on input it cannot read; a lock that stays busy past [`LOCK_WAIT`] blocks
-/// without counting. Always exit 0.
+/// without counting, once per stop (`stop_hook_active` lets it through). Always exit 0.
 pub fn run_stop_hook(state: &Path) -> i32 {
     let mut input = Vec::new();
     if std::io::stdin()

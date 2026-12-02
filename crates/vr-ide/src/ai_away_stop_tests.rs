@@ -70,6 +70,15 @@ fn turns_that_ask_the_user_are_found_in_english() {
             "Deploy is on hold until your decision on the region.",
             Why::Phrase("your decision"),
         ),
+        ("Ready for your approval.", Why::Phrase("your approval")),
+        (
+            "Blocked until your decision on X.",
+            Why::Phrase("your decision"),
+        ),
+        (
+            "The PR needs your approval before merge.",
+            Why::Phrase("your approval"),
+        ),
         (
             "Tell me if you want the old behaviour back.",
             Why::Phrase("tell me if"),
@@ -177,6 +186,10 @@ fn turns_that_only_report_are_let_end() {
         "Implemented as per your decision in D174.",
         "Recorded your decision in decisions.md and merged.",
         "Merged after your approval this morning.",
+        // A past decision or approval cited by a lead word in a clause before the last one.
+        "Based on your decision, I kept the old API.",
+        "Per your approval, I merged.",
+        "Following your decision, the schema stays.",
     ] {
         assert_eq!(away_stop::asks_the_user(text), None, "{text}");
     }
@@ -474,14 +487,44 @@ fn the_hook_blocks_uncounted_when_the_lock_stays_busy() {
     assert_eq!(away::read_saved(&state).unwrap().stopped, 1);
 }
 
+/// A stop that follows a block (`stop_hook_active: true`) is let through, uncounted and
+/// unrecorded, when the lock stays busy: a lock held for good costs at most one block per stop.
+#[test]
+fn the_hook_lets_a_stop_after_a_block_through_when_the_lock_stays_busy() {
+    let d = tempfile::tempdir().unwrap();
+    let state = d.path().join(away::STATE_FILE);
+    on(&state);
+    let again = stop_input_after_block("Tests pass. Should I merge?");
+    let holder = hold_lock(
+        &state,
+        away_stop::LOCK_WAIT + std::time::Duration::from_secs(2),
+    );
+    assert_eq!(away_stop::stop_answer(&again, &state, 100), None);
+    holder.join().unwrap();
+    let s = away::read_saved(&state).unwrap();
+    assert_eq!((s.stopped, s.passed), (0, 0), "not counted");
+    assert!(!d.path().join(away_stop::STOPS_FILE).exists(), "no record");
+    // With the lock free, a stop after a block still gets the cap as usual.
+    assert!(away_stop::stop_answer(&again, &state, 200).is_some());
+    assert_eq!(away::read_saved(&state).unwrap().stopped, 1);
+}
+
 // ---- the hook's answer --------------------------------------------------------------------------
 
 fn stop_input(message: &str) -> Vec<u8> {
+    stop_input_with(message, false)
+}
+
+fn stop_input_after_block(message: &str) -> Vec<u8> {
+    stop_input_with(message, true)
+}
+
+fn stop_input_with(message: &str, after_block: bool) -> Vec<u8> {
     json!({
         "session_id": "0f8e2c1a-7b3d-4e5f-9a1b-2c3d4e5f6a7b",
         "transcript_path": "/nonexistent/t.jsonl",
         "hook_event_name": "Stop",
-        "stop_hook_active": false,
+        "stop_hook_active": after_block,
         "last_assistant_message": message,
     })
     .to_string()
