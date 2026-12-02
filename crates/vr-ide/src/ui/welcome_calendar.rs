@@ -856,7 +856,7 @@ fn hour_boxes(hours: &[(String, String)], w: u16, p: &Palette) -> Vec<Vec<CalLin
         ..Style::default()
     };
     let name_style = p.text.patch(surface);
-    let span_style = p.dim.patch(surface);
+    let span_style = p.hour_span.patch(surface);
     let inner = usize::from(bw - 2);
     hours
         .chunks(usize::from(cols))
@@ -887,6 +887,16 @@ fn labelled(l: &mut CalLine, x: u16, gutter: u16, label: &str, value: (&str, Sty
     l.pad_to(x).push(label, p.dim);
     let vx = (x + gutter).max(l.left_width() + 1);
     l.pad_to(vx).push(value.0, value.1);
+}
+
+/// `cols` with the second label column moved right of the widest left value (+2 air), so every
+/// paired row keeps its second label in one column.
+fn aligned_cols<'a>(cols: Cols, lefts: impl Iterator<Item = &'a str>) -> Cols {
+    let widest = lefts.map(|v| cols.list + text_width(v)).max().unwrap_or(0);
+    Cols {
+        pair_x: cols.pair_x.max(widest + 2),
+        ..cols
+    }
 }
 
 /// The three layouts of a row of one or two label/value pairs, widest first: two columns, joined
@@ -960,7 +970,7 @@ fn good_hours(day: &Day) -> Vec<(String, String)> {
 
 /// The day's spirit in green on a good day, orange on a bad one.
 fn spirit(day: &Day, p: &Palette) -> (String, Style) {
-    let style = if day.is_hoang_dao() { p.ok } else { p.warn };
+    let style = if day.is_hoang_dao() { p.ok } else { p.orange };
     (day.spirit.label(), style)
 }
 
@@ -973,7 +983,10 @@ fn star(day: &Day, full: bool, p: &Palette) -> (String, Style) {
         day.mansion.name()
     };
     let verdict = if good { " (tốt)" } else { " (xấu)" };
-    (format!("{name}{verdict}"), if good { p.ok } else { p.warn })
+    (
+        format!("{name}{verdict}"),
+        if good { p.ok } else { p.orange },
+    )
 }
 
 /// The two-column row with the second label broken after its first word onto the next row, as
@@ -1135,7 +1148,14 @@ fn page_units(day: &Day, date: Date, w: u16, lang: Lang, p: &Palette) -> (Vec<Un
     });
     let grid_end = units.len();
     units.push(Unit::new(&[BASE], vec![rule_line(w, p)]).opener());
-    let c = PAGE_COLS;
+    // One x for the second label of every paired row (Trực, Xung tuổi, Tài thần), moved right
+    // when a long left value (`Thanh Long Hoàng Đạo`) would otherwise push its own row out.
+    let lefts = [
+        day.solar_term.name().to_string(),
+        spirit(day, p).0,
+        day.joy_god.name().to_string(),
+    ];
+    let c = aligned_cols(PAGE_COLS, lefts.iter().map(|s| s.as_str()));
     let mut push = |u: Unit| {
         if !u.lines.is_empty() {
             units.push(u);

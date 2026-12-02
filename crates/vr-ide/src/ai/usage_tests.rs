@@ -818,6 +818,17 @@ fn a_report_read_after_its_reset_reads_as_reset() {
 
 /// D26: `HH:MM` within a day, `Mon D HH:MM` beyond; ` UTC` when the zone is unknown; local
 /// time with the zone's offset at the reset instant.
+/// U-10: the date part follows the UI language; the clock part and the near form do not.
+#[test]
+fn ai_usage_reset_clock_lang_dates() {
+    use crate::i18n::Lang;
+    let utc = crate::ai::limits::Zone::fixed("UTC", 0);
+    let far = NOW + 3 * 86_400;
+    assert_eq!(reset_clock_lang(far, NOW, &utc, Lang::En), "Sep 24 14:13");
+    assert_eq!(reset_clock_lang(far, NOW, &utc, Lang::Vi), "24/9 14:13");
+    assert_eq!(reset_clock_lang(NOW + 3600, NOW, &utc, Lang::Vi), "15:13");
+}
+
 #[test]
 fn ai_usage_reset_clock_formats() {
     let utc = crate::ai::limits::Zone::fixed("UTC", 0);

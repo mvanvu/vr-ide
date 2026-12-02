@@ -445,6 +445,16 @@ pub(crate) fn roll_over(app: &mut crate::app::App, now: i64) -> bool {
 /// A reset time as local time (D26, D30): `15:00`, or `Dec 3 15:00` a day or more away; with
 /// ` UTC` when the local zone could not be read.
 pub fn reset_clock(at: i64, now: i64, zone: &super::limits::Zone) -> String {
+    reset_clock_lang(at, now, zone, crate::i18n::Lang::En)
+}
+
+/// [`reset_clock`] with the date in the UI language: `Dec 2 15:10`, vi `2/12 15:10`.
+pub fn reset_clock_lang(
+    at: i64,
+    now: i64,
+    zone: &super::limits::Zone,
+    lang: crate::i18n::Lang,
+) -> String {
     let local = at + zone.offset(at);
     let hm = local.rem_euclid(86_400);
     let mut clock = format!("{:02}:{:02}", hm / 3600, hm % 3600 / 60);
@@ -459,6 +469,9 @@ pub fn reset_clock(at: i64, now: i64, zone: &super::limits::Zone) -> String {
         .ok()
         .and_then(|m| MONTH_NAMES.get(m))
         .unwrap_or(&"");
+    if lang == crate::i18n::Lang::Vi {
+        return format!("{day}/{month} {clock}");
+    }
     format!("{name} {day} {clock}")
 }
 
