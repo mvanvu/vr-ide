@@ -24,6 +24,12 @@
 //!    once), so vr-ide restarts it on its conversation by id at its next idle point.
 //!    The state file is written under a lock from its own current values: a refusal only adds
 //!    to the count, only a toggle writes `on`.
+//! 4. Auto away (AW-2): no key, paste or mouse input for `ai_auto_away_minutes` while an AI
+//!    session runs turns away mode on by itself (`auto` in the state file, `AWAY (auto)` in the
+//!    status bar); the next input in any window turns it off. Away mode the user turned on stays.
+//! 5. The end of a turn (AW-2, `away_stop.rs`): the away settings also carry a Stop hook that
+//!    blocks a turn ending with a question to the user; sessions without it get the question
+//!    nudge on screen ([`ask_nudge`]). Both count in the state file (`stopped`, `passed`).
 //!
 //! A remote window's sessions run on the server: no settings file of theirs is reachable, so
 //! they get the PTY fallback only and one place notice says so.
@@ -38,7 +44,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 
 use crate::app::App;
-use crate::cli::AI_AWAY_HOOK_FLAG;
+use crate::cli::{AI_AWAY_HOOK_FLAG, AI_AWAY_STOP_HOOK_FLAG};
 use crate::commands::registry::{CmdArgs, CmdResult, CommandSpec};
 use crate::places::{PlaceId, SshWorkspace};
 
@@ -114,10 +120,30 @@ pub struct Away {
     pub(crate) restarts: BTreeMap<u64, Restart>,
     /// This window's toggle, not yet in the state file (its lock was busy).
     owed_toggle: Option<bool>,
-    /// Prompts this window refused that are not yet in the state file's count.
-    owed_denied: u32,
+    /// What this window counted that is not yet in the state file's counts.
+    owed: Counts,
     /// When a failed state write was last said ([`WARN_GAP`]).
     warned_at: Option<Instant>,
+    /// Ends of turn that asked the user, stopped since away mode was turned on (state file).
+    pub stopped: u32,
+    /// Ends of turn that asked the user, let through past the loop cap (state file).
+    pub passed: u32,
+    /// This away period was turned on by vr-ide itself: the next input ends it.
+    pub auto: bool,
+    /// The question-nudge notice of this away period was shown.
+    asked_noticed: bool,
+    /// The let-through notice of this away period was shown.
+    passed_noticed: bool,
+    /// The user's last input in this window (or in another one, seen by [`INPUT_MARK`]).
+    input_at: Option<Instant>,
+    /// The first tick: the idle clock's start when no input came yet.
+    idle_from: Option<Instant>,
+    /// When this window last wrote [`INPUT_MARK`].
+    marked_at: Option<Instant>,
+    /// [`INPUT_MARK`]'s mtime as last written or seen by this window.
+    mark_seen: Option<std::time::SystemTime>,
+    /// [`INPUT_MARK`] was looked at once.
+    mark_looked: bool,
 }
 
 /// A failed state write is said at most this often (it is retried every tick).
@@ -150,6 +176,11 @@ pub struct Watch {
     pub at: Option<Instant>,
     pub tries: u8,
     read_at: Option<Instant>,
+    /// A hash of the last asking turn the screen fallback handled (nudged or let through): the
+    /// same turn is not handled twice.
+    asked: Option<u64>,
+    /// When the screen fallback nudged this session lately (its loop cap).
+    nudges: [Option<Instant>; super::away_stop::STOP_CAP],
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -276,11 +307,13 @@ fn input_row(row: &str) -> bool {
 
 /// The dialog among the last rows of a claude screen, if one waits on the user: its choices
 /// include one under claude's select cursor `❯`, and it is the bottom block (no input box or
-/// input footer below its first choice; claude replaces the input box with the dialog). Wording
-/// checked against claude 2.1.332: the permission prompt's choices `Yes` / `Yes, …` / `No, and
-/// tell Claude what to do differently (esc)`, the plan prompt's `Would you like to proceed?`,
-/// and the AskUserQuestion widget's `Type something.` / `Chat about this` rows. A reply that
-/// lists numbered choices is never one: it has no cursor and the input box stands under it.
+/// input footer below its first choice; claude replaces the input box with the dialog). A
+/// permission dialog has an accepting choice (`Yes…`, `Allow…`), a declining one (`No…`,
+/// `Deny…`; Esc picks it) and its question right above the choices ([`question`]) or one of
+/// [`TITLES`] over them. Wording checked against claude 2.1.334 (each shape has a fixture in
+/// `ai_away_dialog_tests.rs`), plus the AskUserQuestion widget's `Type something.` /
+/// `Chat about this` rows. A reply that lists numbered choices is never one: it has no cursor
+/// and the input box stands under it.
 pub fn dialog(rows: &[&str]) -> Option<Dialog> {
     let rows = drawn(rows);
     let last = &rows[rows.len().saturating_sub(DIALOG_ROWS)..];
@@ -325,7 +358,46 @@ pub fn dialog(rows: &[&str]) -> Option<Dialog> {
     {
         return Some(Dialog::Question);
     }
-    (asks_above(&last[..first]) && has("Yes") && has("No")).then_some(Dialog::Permission)
+    let word = |w: &str| choices.iter().any(|c| starts_word(c, w));
+    let accepts = word("Yes") || word("Allow");
+    let declines = word("No") || word("Deny");
+    let headed = asks_above(&last[..first]) || titled_above(&last[..first]);
+    (headed && accepts && declines).then_some(Dialog::Permission)
+}
+
+/// `c` is the word `w` or starts with it followed by something other than a letter or digit:
+/// `No`, `No, keep planning`, `Deny (esc)`; never `Not now` or `None`.
+fn starts_word(c: &str, w: &str) -> bool {
+    c.strip_prefix(w)
+        .is_some_and(|rest| rest.chars().next().is_none_or(|ch| !ch.is_alphanumeric()))
+}
+
+/// Titles of claude 2.1.334 permission dialogs that put no question right above their choices:
+/// EnterPlanMode's box, ExitPlanMode's (`Exit plan mode?`, `Ready to code?`) and Claude in
+/// Chrome's `Claude in Chrome wants to <action> on <site>` (choices `Allow` / `Deny (esc)`).
+const TITLES: &[&str] = &[
+    "Enter plan mode?",
+    "Exit plan mode?",
+    "Ready to code?",
+    "Claude in Chrome wants to ",
+    "Use skill ",
+];
+
+/// Rows above the choices a dialog's title is looked for in.
+const TITLE_ROWS: usize = 16;
+
+/// One of [`TITLES`] stands within [`TITLE_ROWS`] rows above the choices, with no input row and
+/// no reply bullet (`●`) between: the title of the dialog the choices belong to.
+fn titled_above(above: &[&str]) -> bool {
+    above
+        .iter()
+        .rev()
+        .take(TITLE_ROWS)
+        .take_while(|r| !input_row(r) && !clean(r).starts_with('●'))
+        .any(|r| {
+            let t = clean(r);
+            TITLES.iter().any(|title| t.starts_with(title))
+        })
 }
 
 /// Rows a question may be wrapped over at a narrow width (a long file path).
@@ -350,13 +422,20 @@ fn asks_above(above: &[&str]) -> bool {
 /// Rows of other text allowed between two choices of one block.
 const CHOICE_GAP: usize = 3;
 
-/// A permission or plan question row.
+/// A permission or plan question row: `Do you want to …?` (a command, an edit, a new file, a
+/// fetch, a connection outside the sandbox), `Called as "…". Do you want to proceed?` (an MCP
+/// skill), `… Would you like to proceed?` (the plan), `Use skill "…"?`.
 fn question(t: &str) -> bool {
     question_start(t) && t.contains('?')
 }
 
+/// Asks to proceed, anywhere in the row.
+const PROCEED: &[&str] = &["Do you want to proceed", "Would you like to proceed"];
+
 fn question_start(t: &str) -> bool {
-    t.starts_with("Do you want to") || t.starts_with("Would you like to proceed")
+    t.starts_with("Do you want to")
+        || t.starts_with("Use skill ")
+        || PROCEED.iter().any(|p| t.contains(p))
 }
 
 /// A row that is (part of) a question, wrapped or not: never inside a choice block.
@@ -452,24 +531,23 @@ pub fn phrase(line: &str) -> Option<bool> {
     }
 }
 
-/// `settings` with away mode's keys when `hook` names the hook command, without them when
-/// `None`; other keys (statusLine, an allow list) stay. `None` back: nothing changes.
-pub fn edit_settings(settings: &Value, hook: Option<&str>) -> Option<Value> {
+/// `settings` with away mode's keys when `hooks` names the hook commands (the PreToolUse hook,
+/// the Stop hook), without them when `None`; other keys (statusLine, an allow list) stay. `None`
+/// back: nothing changes.
+pub fn edit_settings(settings: &Value, hooks: Option<(&str, &str)>) -> Option<Value> {
     let mut v = settings.clone();
     let obj = v.as_object_mut()?;
-    // Ours: a PreToolUse entry whose command runs the away hook.
-    let ours = |e: &Value| {
+    // Ours: an entry whose command runs the away hook named by `flag`.
+    let ours = |e: &Value, flag: &str| {
         e["hooks"].as_array().is_some_and(|hs| {
-            hs.iter().any(|h| {
-                h["command"]
-                    .as_str()
-                    .is_some_and(|c| c.contains(AI_AWAY_HOOK_FLAG))
-            })
+            hs.iter()
+                .any(|h| h["command"].as_str().is_some_and(|c| c.contains(flag)))
         })
     };
     let perms = obj.entry("permissions").or_insert_with(|| json!({}));
     let hooks_entry;
-    if let Some(cmd) = hook {
+    let stop_entry;
+    if let Some((cmd, stop)) = hooks {
         perms
             .as_object_mut()?
             .insert("defaultMode".into(), json!(AWAY_MODE));
@@ -477,12 +555,14 @@ pub fn edit_settings(settings: &Value, hook: Option<&str>) -> Option<Value> {
             "matcher": HOOK_MATCHER,
             "hooks": [{ "type": "command", "command": cmd }],
         }));
+        stop_entry = Some(json!({ "hooks": [{ "type": "command", "command": stop }] }));
     } else {
         let p = perms.as_object_mut()?;
         if p.get("defaultMode").and_then(Value::as_str) == Some(AWAY_MODE) {
             p.remove("defaultMode");
         }
         hooks_entry = None;
+        stop_entry = None;
     }
     if obj
         .get("permissions")
@@ -493,12 +573,16 @@ pub fn edit_settings(settings: &Value, hook: Option<&str>) -> Option<Value> {
     }
     let hooks = obj.entry("hooks").or_insert_with(|| json!({}));
     let h = hooks.as_object_mut()?;
-    let pre = h.entry("PreToolUse").or_insert_with(|| json!([]));
-    let list = pre.as_array_mut()?;
-    list.retain(|e| !ours(e));
-    list.extend(hooks_entry);
-    if list.is_empty() {
-        h.remove("PreToolUse");
+    for (event, flag, entry) in [
+        ("PreToolUse", AI_AWAY_HOOK_FLAG, hooks_entry),
+        ("Stop", AI_AWAY_STOP_HOOK_FLAG, stop_entry),
+    ] {
+        let list = h.entry(event).or_insert_with(|| json!([])).as_array_mut()?;
+        list.retain(|e| !ours(e, flag));
+        list.extend(entry);
+        if list.is_empty() {
+            h.remove(event);
+        }
     }
     if obj
         .get("hooks")
@@ -544,6 +628,21 @@ fn stamp(m: &std::fs::Metadata) -> (i64, i64, u64, u64) {
     (m.mtime(), m.mtime_nsec(), m.size(), m.ino())
 }
 
+/// What the state file holds: `{"on":bool,"denied":n,"stopped":n,"passed":n,"auto":bool}`. A
+/// file written before AW-2 (`on` and `denied` only) reads with the others zero / false.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Saved {
+    pub on: bool,
+    /// Permission prompts and questions refused.
+    pub denied: u32,
+    /// Ends of turn that asked the user and were stopped (Stop hook blocks, screen nudges).
+    pub stopped: u32,
+    /// Ends of turn that asked the user and were let through past the loop cap.
+    pub passed: u32,
+    /// Turned on by vr-ide itself (no input for `ai_auto_away_minutes`): any input ends it.
+    pub auto: bool,
+}
+
 /// What the state file holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StateRead {
@@ -556,12 +655,35 @@ pub enum StateRead {
     Unreadable,
 }
 
+/// [`StateRead`] with every field of the file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SavedRead {
+    Missing,
+    Read(Saved),
+    Unreadable,
+}
+
 /// Reads the state file without following a link.
 pub fn state_of(path: &Path) -> StateRead {
+    match saved_of(path) {
+        SavedRead::Missing => StateRead::Missing,
+        SavedRead::Read(s) => StateRead::Read(s.on, s.denied),
+        SavedRead::Unreadable => StateRead::Unreadable,
+    }
+}
+
+/// A count of the file: missing is zero, a value over `u32` is `u32::MAX`.
+fn count(v: &Value) -> u32 {
+    v.as_u64()
+        .map_or(0, |n| u32::try_from(n).unwrap_or(u32::MAX))
+}
+
+/// Reads every field of the state file without following a link.
+pub fn saved_of(path: &Path) -> SavedRead {
     match std::fs::symlink_metadata(path) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return StateRead::Missing,
-        Err(_) => return StateRead::Unreadable,
-        Ok(m) if !m.file_type().is_file() => return StateRead::Unreadable,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return SavedRead::Missing,
+        Err(_) => return SavedRead::Unreadable,
+        Ok(m) if !m.file_type().is_file() => return SavedRead::Unreadable,
         Ok(_) => {}
     }
     let parsed = (|| {
@@ -579,17 +701,27 @@ pub fn state_of(path: &Path) -> StateRead {
             return None;
         }
         let v: Value = serde_json::from_slice(&bytes).ok()?;
-        let on = v["on"].as_bool()?;
-        let denied = v["denied"]
-            .as_u64()
-            .map_or(0, |n| u32::try_from(n).unwrap_or(u32::MAX));
-        Some((on, denied))
+        Some(Saved {
+            on: v["on"].as_bool()?,
+            denied: count(&v["denied"]),
+            stopped: count(&v["stopped"]),
+            passed: count(&v["passed"]),
+            auto: v["auto"].as_bool().unwrap_or(false),
+        })
     })();
     match parsed {
-        Some((on, denied)) => StateRead::Read(on, denied),
+        Some(s) => SavedRead::Read(s),
         // Gone between the two looks: off, as a missing file.
-        None if std::fs::symlink_metadata(path).is_err() => StateRead::Missing,
-        None => StateRead::Unreadable,
+        None if std::fs::symlink_metadata(path).is_err() => SavedRead::Missing,
+        None => SavedRead::Unreadable,
+    }
+}
+
+/// The state file's fields; `None`: missing or unreadable.
+pub fn read_saved(path: &Path) -> Option<Saved> {
+    match saved_of(path) {
+        SavedRead::Read(s) => Some(s),
+        _ => None,
     }
 }
 
@@ -604,20 +736,17 @@ pub fn read_state(path: &Path) -> Option<(bool, u32)> {
 /// What a state write did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Wrote {
-    /// The file now holds (on, denied).
-    Done(bool, u32),
+    /// The file now holds this.
+    Done(Saved),
     /// Not written now: another window holds the lock, or the change does not apply to what
     /// the file holds (a count added to an unreadable file). Tried again on the next tick.
     Later,
 }
 
-/// Runs `f` on what the state file holds under `<state>/ai-away.lock` and writes what it
-/// returns. The lock is tried once, without waiting (the UI thread never blocks on another
-/// window): a busy lock, or `f` returning `None`, writes nothing ([`Wrote::Later`]).
-fn update_state(
-    path: &Path,
-    f: impl FnOnce(StateRead) -> Option<(bool, u32)>,
-) -> io::Result<Wrote> {
+/// Runs `f` under `<state>/ai-away.lock` (next to the state file `path`). The lock is tried
+/// once, without waiting (the UI thread never blocks on another window): `None` when it is
+/// busy.
+pub(crate) fn with_lock<T>(path: &Path, f: impl FnOnce() -> T) -> io::Result<Option<T>> {
     let lock_path = path.with_file_name(format!("{STATE_FILE}.lock"));
     let lock = OpenOptions::new()
         .read(true)
@@ -628,23 +757,60 @@ fn update_state(
         .custom_flags(nofollow())
         .open(&lock_path)?;
     if rustix::fs::flock(&lock, rustix::fs::FlockOperation::NonBlockingLockExclusive).is_err() {
-        return Ok(Wrote::Later);
+        return Ok(None);
     }
-    let Some((on, denied)) = f(state_of(path)) else {
-        return Ok(Wrote::Later);
-    };
-    write_state(path, on, denied)?;
-    Ok(Wrote::Done(on, denied))
+    Ok(Some(f()))
     // The lock goes with `lock`.
 }
 
-fn nofollow() -> i32 {
+/// Runs `f` on what the state file holds under its lock ([`with_lock`]) and writes what it
+/// returns. A busy lock, or `f` returning `None`, writes nothing ([`Wrote::Later`]).
+fn update_state(path: &Path, f: impl FnOnce(SavedRead) -> Option<Saved>) -> io::Result<Wrote> {
+    let done = with_lock(path, || -> io::Result<Wrote> {
+        let Some(s) = f(saved_of(path)) else {
+            return Ok(Wrote::Later);
+        };
+        write_saved(path, &s)?;
+        Ok(Wrote::Done(s))
+    })?;
+    done.unwrap_or(Ok(Wrote::Later))
+}
+
+pub(crate) fn nofollow() -> i32 {
     rustix::fs::OFlags::NOFOLLOW.bits() as i32
 }
 
-/// Writes the state through a private temp file and a rename (a link there is replaced).
+/// Writes `on` and `denied` with the other fields zero / false (a new away period).
 pub fn write_state(path: &Path, on: bool, denied: u32) -> io::Result<()> {
-    let tmp = path.with_file_name(format!("{STATE_FILE}.tmp{}", std::process::id()));
+    write_saved(
+        path,
+        &Saved {
+            on,
+            denied,
+            ..Saved::default()
+        },
+    )
+}
+
+/// Writes the state through a private temp file and a rename (a link there is replaced).
+pub fn write_saved(path: &Path, s: &Saved) -> io::Result<()> {
+    let body = json!({
+        "on": s.on,
+        "denied": s.denied,
+        "stopped": s.stopped,
+        "passed": s.passed,
+        "auto": s.auto,
+    })
+    .to_string();
+    write_private(path, body.as_bytes())
+}
+
+/// Writes `body` to `path` through a private temp file next to it and a rename.
+pub(crate) fn write_private(path: &Path, body: &[u8]) -> io::Result<()> {
+    let name = path
+        .file_name()
+        .map_or_else(|| STATE_FILE.into(), |n| n.to_string_lossy().into_owned());
+    let tmp = path.with_file_name(format!("{name}.tmp{}", std::process::id()));
     let _ = std::fs::remove_file(&tmp);
     let mut f = OpenOptions::new()
         .write(true)
@@ -652,9 +818,8 @@ pub fn write_state(path: &Path, on: bool, denied: u32) -> io::Result<()> {
         .mode(0o600)
         .custom_flags(nofollow())
         .open(&tmp)?;
-    let body = json!({ "on": on, "denied": denied }).to_string();
     let res = f
-        .write_all(body.as_bytes())
+        .write_all(body)
         .and_then(|()| f.sync_all())
         .and_then(|()| std::fs::rename(&tmp, path));
     if res.is_err() {
@@ -680,53 +845,105 @@ fn load(app: &mut App) -> bool {
     }
     app.away.loaded = true;
     app.away.seen = stamp_now;
-    let (on, denied) = match state_of(&path) {
-        StateRead::Read(on, denied) => (on, denied),
-        StateRead::Missing => (false, 0),
+    let saved = match saved_of(&path) {
+        SavedRead::Read(s) => s,
+        SavedRead::Missing => Saved::default(),
         // Not this window's to guess: it keeps what it had.
-        StateRead::Unreadable => return false,
+        SavedRead::Unreadable => return false,
     };
-    let changed = on != app.away.on;
+    let on = saved.on;
+    let mut changed = on != app.away.on;
     app.away.on = on;
-    // What this window refused and could not write yet still counts.
-    let denied = denied.saturating_add(app.away.owed_denied);
+    app.away.auto = on && saved.auto;
+    // What this window counted and could not write yet still counts.
+    let denied = saved.denied.saturating_add(app.away.owed.denied);
+    let stopped = saved.stopped.saturating_add(app.away.owed.stopped);
+    let passed = saved.passed.saturating_add(app.away.owed.passed);
+    let more_passed = passed > app.away.passed;
     app.away.denied = denied;
+    app.away.stopped = stopped;
+    app.away.passed = passed;
     if changed {
-        app.away.watches.clear();
-        app.away.noticed = false;
-        app.away.remote_noticed = false;
-        app.away.waiting.clear();
+        reset_period(app);
         if on {
             app.away.restarts.retain(|_, r| r.roots);
         } else {
             // Another window turned it off: this window's runs started away restart too.
             let restarting = plan_restarts(app);
             if restarting > 0 {
-                app.info(app.tf(
-                    "away.off_restart",
-                    &[("n", &denied), ("sessions", &restarting)],
-                ));
+                let text = off_text(app, denied, stopped, restarting);
+                app.info(text);
             }
         }
+    } else if on && more_passed {
+        changed |= note_passed(app);
     }
     changed
 }
 
-/// Writes the state file through [`update_state`]. `Some((on, denied))`: written (other windows'
+/// What this window still clears when an away period starts or ends.
+fn reset_period(app: &mut App) {
+    app.away.watches.clear();
+    app.away.noticed = false;
+    app.away.asked_noticed = false;
+    app.away.passed_noticed = false;
+    app.away.remote_noticed = false;
+    app.away.waiting.clear();
+}
+
+/// The off summary: prompts refused, questions stopped (when any), questions let through past
+/// the loop cap (when any), sessions that restart.
+fn off_text(app: &App, denied: u32, stopped: u32, restarting: usize) -> String {
+    let mut text = if restarting > 0 {
+        app.tf(
+            "away.off_restart",
+            &[("n", &denied), ("sessions", &restarting)],
+        )
+    } else {
+        app.tf("away.off", &[("n", &denied)])
+    };
+    if stopped > 0 {
+        text.push_str(&app.tf("away.stopped_tail", &[("n", &stopped)]));
+    }
+    if app.away.passed > 0 {
+        text.push_str(&app.tf("away.passed_tail", &[("n", &app.away.passed)]));
+    }
+    text
+}
+
+/// A session went on asking past the loop cap and its turn was let end: one notice per away
+/// period. True when it was said.
+fn note_passed(app: &mut App) -> bool {
+    if app.away.passed_noticed {
+        return false;
+    }
+    app.away.passed_noticed = true;
+    let text = app.tf(
+        "away.passed",
+        &[
+            ("k", &super::away_stop::STOP_CAP),
+            ("m", &(super::away_stop::STOP_WINDOW.as_secs() / 60)),
+        ],
+    );
+    app.warn(text);
+    true
+}
+
+/// Writes the state file through [`update_state`]. `Some(saved)`: written (other windows'
 /// counts included); `None`: not now (a busy lock, a count for an unreadable file) or never (a
 /// remote window, no state folder, a failed write: one notice). The caller keeps what is owed.
-fn save(app: &mut App, f: impl FnOnce(StateRead) -> Option<(bool, u32)>) -> Option<(bool, u32)> {
+fn save(app: &mut App, f: impl FnOnce(SavedRead) -> Option<Saved>) -> Option<Saved> {
     let path = state_path(app)?;
     match update_state(&path, f) {
-        Ok(Wrote::Done(on, denied)) => {
+        Ok(Wrote::Done(s)) => {
             // The file says what this window does not know yet (another window toggled): the
             // next sync reads it instead of taking it as this window's own write.
-            app.away.seen = if on == app.away.on {
+            app.away.seen = if s.on == app.away.on {
                 std::fs::symlink_metadata(&path).ok().map(|m| stamp(&m))
             } else {
                 None
             };
-            Some((on, denied))
+            Some(s)
         }
         Ok(Wrote::Later) => None,
         Err(e) => {
@@ -750,17 +967,64 @@ fn save(app: &mut App, f: impl FnOnce(StateRead) -> Option<(bool, u32)>) -> Opti
 /// kept, and an unreadable file is left alone (the count waits) — a window that missed
 /// another's toggle cannot undo it.
 pub(crate) fn add_denied(app: &mut App, n: u32) {
-    app.away.denied = app.away.denied.saturating_add(n);
-    app.away.owed_denied = app.away.owed_denied.saturating_add(n);
+    add(
+        app,
+        Counts {
+            denied: n,
+            ..Counts::default()
+        },
+    );
+}
+
+/// More refusals, stops or let-through stops counted by this window: owed to the file's counts
+/// and added there under the lock, now or on a later tick (as [`add_denied`]).
+pub(crate) fn add(app: &mut App, n: Counts) {
+    let a = &mut app.away;
+    a.denied = a.denied.saturating_add(n.denied);
+    a.stopped = a.stopped.saturating_add(n.stopped);
+    a.passed = a.passed.saturating_add(n.passed);
+    a.owed = a.owed.plus(n);
     flush(app);
 }
 
-/// Writes what this window owes the state file: its toggle first, then its refusals. Each
+/// Counts a window owes the state file.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Counts {
+    pub denied: u32,
+    pub stopped: u32,
+    pub passed: u32,
+}
+
+impl Counts {
+    fn plus(self, o: Counts) -> Counts {
+        Counts {
+            denied: self.denied.saturating_add(o.denied),
+            stopped: self.stopped.saturating_add(o.stopped),
+            passed: self.passed.saturating_add(o.passed),
+        }
+    }
+
+    fn is_zero(self) -> bool {
+        self == Counts::default()
+    }
+
+    /// `s` with these counts added.
+    fn onto(self, s: Saved) -> Saved {
+        Saved {
+            denied: s.denied.saturating_add(self.denied),
+            stopped: s.stopped.saturating_add(self.stopped),
+            passed: s.passed.saturating_add(self.passed),
+            ..s
+        }
+    }
+}
+
+/// Writes what this window owes the state file: its toggle first, then its counts. Each
 /// write tries the lock once; what could not be written waits for the next tick.
 fn flush(app: &mut App) {
     if app.ai.state_dir.is_none() {
         app.away.owed_toggle = None;
-        app.away.owed_denied = 0;
+        app.away.owed = Counts::default();
         return;
     }
     // An SSH-only window (D160) keeps what it owes: the user's toggle waits in memory and the
@@ -769,36 +1033,54 @@ fn flush(app: &mut App) {
         return;
     }
     if let Some(on) = app.away.owed_toggle {
-        let owed = app.away.owed_denied;
-        let local = app.away.denied;
-        // The summary counts every window: the file's count plus what this one still owes.
+        let owed = app.away.owed;
+        let auto = app.away.auto;
+        let local = Saved {
+            on,
+            denied: app.away.denied,
+            stopped: app.away.stopped,
+            passed: app.away.passed,
+            auto: false,
+        };
+        // The summary counts every window: the file's counts plus what this one still owes.
         let written = save(app, |cur| {
-            let denied = match cur {
-                _ if on => 0,
-                StateRead::Read(_, d) => d.saturating_add(owed),
+            Some(match cur {
+                _ if on => Saved {
+                    on,
+                    auto,
+                    ..Saved::default()
+                },
+                SavedRead::Read(s) => Saved {
+                    on,
+                    auto: false,
+                    ..owed.onto(s)
+                },
                 _ => local,
-            };
-            Some((on, denied))
+            })
         });
-        let Some((_, denied)) = written else {
+        let Some(s) = written else {
             return;
         };
         app.away.owed_toggle = None;
-        app.away.owed_denied = 0;
-        app.away.denied = denied;
+        app.away.owed = Counts::default();
+        app.away.denied = s.denied;
+        app.away.stopped = s.stopped;
+        app.away.passed = s.passed;
         return;
     }
-    let n = app.away.owed_denied;
-    if n == 0 {
+    let n = app.away.owed;
+    if n.is_zero() {
         return;
     }
     let written = save(app, |cur| match cur {
-        StateRead::Read(on, d) => Some((on, d.saturating_add(n))),
+        SavedRead::Read(s) => Some(n.onto(s)),
         _ => None,
     });
-    if let Some((_, denied)) = written {
-        app.away.owed_denied = 0;
-        app.away.denied = denied;
+    if let Some(s) = written {
+        app.away.owed = Counts::default();
+        app.away.denied = s.denied;
+        app.away.stopped = s.stopped;
+        app.away.passed = s.passed;
     }
 }
 
@@ -821,6 +1103,12 @@ fn toggle_cmd(app: &mut App, _: CmdArgs) -> CmdResult {
 /// Turns away mode on or off for this vr-ide: the state file, every session's settings, a
 /// notice (off: how many prompts were refused meanwhile).
 pub fn set(app: &mut App, on: bool) {
+    set_mode(app, on, false);
+}
+
+/// [`set`]; `auto`: vr-ide turns it on itself (no input for a while), and the next input turns
+/// it off again ([`user_input`]).
+fn set_mode(app: &mut App, on: bool, auto: bool) {
     if is_on(app) == on {
         return;
     }
@@ -828,45 +1116,138 @@ pub fn set(app: &mut App, on: bool) {
     // its own toggle, not the file. The summary is the count of every window as the file holds
     // it (when the write waits: the file read without the lock plus what this window still owes);
     // a new away period starts at zero.
+    app.away.auto = on && auto;
     app.away.owed_toggle = Some(on);
     flush(app);
-    let mut denied = app.away.denied;
+    let (mut denied, mut stopped) = (app.away.denied, app.away.stopped);
     if !on && app.away.owed_toggle.is_some() {
-        // The write waits for the lock: the file's count (read without it) plus what this
-        // window still owes is every window's, not this window's last view of it.
+        // The write waits for the lock: the file's counts (read without it) plus what this
+        // window still owes are every window's, not this window's last view of them.
         if let Some(path) = state_path(app)
-            && let StateRead::Read(_, d) = state_of(&path)
+            && let SavedRead::Read(s) = saved_of(&path)
         {
-            denied = d.saturating_add(app.away.owed_denied);
+            let s = app.away.owed.onto(s);
+            (denied, stopped) = (s.denied, s.stopped);
         }
     }
     app.away.on = on;
     if on {
         app.away.denied = 0;
-        app.away.owed_denied = 0;
+        app.away.stopped = 0;
+        app.away.passed = 0;
+        app.away.owed = Counts::default();
     }
-    app.away.watches.clear();
-    app.away.noticed = false;
-    app.away.remote_noticed = false;
-    app.away.waiting.clear();
+    reset_period(app);
     sync_settings(app);
     if on {
         // Back away before they restarted: they still hold the away settings. A restart for a
         // removed workspace root (P4-6) is still due.
         app.away.restarts.retain(|_, r| r.roots);
-        app.info(app.t("away.on"));
+        let text = if auto {
+            app.tf("away.auto_on", &[("m", &auto_minutes(app))])
+        } else {
+            app.t("away.on").to_string()
+        };
+        app.info(text);
     } else {
         let restarting = plan_restarts(app);
-        if restarting > 0 {
-            app.info(app.tf(
-                "away.off_restart",
-                &[("n", &denied), ("sessions", &restarting)],
-            ));
-        } else {
-            app.info(app.tf("away.off", &[("n", &denied)]));
-        }
+        let text = off_text(app, denied, stopped, restarting);
+        app.info(text);
     }
     app.dirty = true;
+}
+
+// ---- auto away (AW-2) ---------------------------------------------------------------------------
+
+/// The marker file other windows' input is seen by (its mtime).
+pub const INPUT_MARK: &str = "ai-away.input";
+/// This window touches [`INPUT_MARK`] at most this often while the user types.
+pub const INPUT_MARK_GAP: Duration = Duration::from_secs(30);
+
+/// Minutes without input before vr-ide turns away mode on by itself.
+fn auto_minutes(app: &App) -> u16 {
+    app.settings.ai_auto_away_minutes
+}
+
+/// The user pressed a key, pasted or used the mouse in this window at `now`: the idle clock
+/// starts over, other windows learn it through [`INPUT_MARK`], and away mode that vr-ide turned
+/// on by itself goes off (the user is back). Away mode the user turned on stays (USER-9).
+///
+/// An SSH workspace window marks too: the user typing there is at this machine. The mark is
+/// vr-ide's own empty file in the local state folder (inside the remote fence), never a path a
+/// server named, and only its mtime is used.
+pub fn user_input(app: &mut App, now: Instant) {
+    app.away.input_at = Some(now);
+    let back = app.away.on && app.away.auto;
+    // The mark goes before the state file says off: a window that reads "off" in between and
+    // found no new mark would see its own stale clock and turn auto away straight on again.
+    let due = back
+        || app
+            .away
+            .marked_at
+            .is_none_or(|t| now.saturating_duration_since(t) >= INPUT_MARK_GAP);
+    if due && let Some(dir) = app.ai.state_dir.clone() {
+        app.away.marked_at = Some(now);
+        let mark = dir.join(INPUT_MARK);
+        if touch(&mark).is_ok() {
+            app.away.mark_seen = mtime(&mark);
+        }
+    }
+    if back {
+        set_mode(app, false, false);
+    }
+}
+
+/// Sets `path`'s mtime to now (made empty and private when missing; a link is not followed).
+/// No sync: the UI thread does this, and a lost mark only means one more idle check.
+fn touch(path: &Path) -> io::Result<()> {
+    let f = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(nofollow())
+        .open(path)?;
+    f.set_modified(std::time::SystemTime::now())
+}
+
+fn mtime(p: &Path) -> Option<std::time::SystemTime> {
+    std::fs::symlink_metadata(p).ok()?.modified().ok()
+}
+
+/// Another window (local or SSH) wrote [`INPUT_MARK`] since this one last looked: the user is
+/// at the machine.
+fn input_elsewhere(app: &mut App) -> bool {
+    let Some(dir) = app.ai.state_dir.as_ref() else {
+        return false;
+    };
+    let now = mtime(&dir.join(INPUT_MARK));
+    // The first look only learns the file: an old mark says nothing about now. A mark that
+    // appears after a look that found none is new input.
+    let first = !app.away.mark_looked;
+    app.away.mark_looked = true;
+    if now.is_none() || now == app.away.mark_seen {
+        return false;
+    }
+    app.away.mark_seen = now;
+    !first
+}
+
+/// Turns away mode on by itself when the user gave this window no input for
+/// `ai_auto_away_minutes` while an AI session runs; true when it did. Off by `ai_auto_away`.
+fn auto_tick(app: &mut App, now: Instant) -> bool {
+    let since = *app.away.idle_from.get_or_insert(now);
+    if !app.settings.ai_auto_away || app.away.on {
+        return false;
+    }
+    let last = app.away.input_at.map_or(since, |t| t.max(since));
+    let idle = now.saturating_duration_since(last);
+    let limit = Duration::from_secs(u64::from(auto_minutes(app)) * 60);
+    if idle < limit || !app.ai.sessions.iter().any(|s| s.running()) {
+        return false;
+    }
+    set_mode(app, true, true);
+    true
 }
 
 /// Keys or a paste sent to an AI tab, as the bytes sent: a finished line saying the user is away
@@ -911,9 +1292,10 @@ pub fn typed(app: &mut App, bytes: &[u8]) {
 
 // ---- settings -----------------------------------------------------------------------------------
 
-/// The hook command for this vr-ide: `'<exe>' --ai-away-hook '<state>/ai-away'`; `None` when a
-/// path cannot be named in a shell command.
-fn hook_command(app: &App) -> Option<String> {
+/// The hook commands for this vr-ide: `'<exe>' --ai-away-hook '<state>/ai-away'` (PreToolUse)
+/// and `'<exe>' --ai-away-stop-hook '<state>/ai-away'` (Stop); `None` when a path cannot be
+/// named in a shell command.
+fn hook_commands(app: &App) -> Option<(String, String)> {
     let exe = match app.ai.usage_exe.clone() {
         Some(e) => e,
         None => std::env::current_exe().ok()?,
@@ -924,24 +1306,28 @@ fn hook_command(app: &App) -> Option<String> {
             .filter(|s| p.is_absolute() && !s.chars().any(|c| c.is_control() || c == '\\'))
             .map(str::to_owned)
     };
-    Some(format!(
-        "{} {AI_AWAY_HOOK_FLAG} {}",
+    let (exe, state) = (
         super::usage::shell_quote(&ok(&exe)?),
-        super::usage::shell_quote(&ok(&state)?)
+        super::usage::shell_quote(&ok(&state)?),
+    );
+    Some((
+        format!("{exe} {AI_AWAY_HOOK_FLAG} {state}"),
+        format!("{exe} {AI_AWAY_STOP_HOOK_FLAG} {state}"),
     ))
 }
 
 /// Writes the current away state into one settings file; true when it holds it now.
 fn apply(app: &App, settings: &Path, on: bool) -> bool {
-    let hook = if on {
-        match hook_command(app) {
+    let hooks = if on {
+        match hook_commands(app) {
             Some(h) => Some(h),
             None => return false,
         }
     } else {
         None
     };
-    super::usage::rewrite_settings(settings, |v| edit_settings(v, hook.as_deref())).is_ok()
+    let hooks = hooks.as_ref().map(|(p, s)| (p.as_str(), s.as_str()));
+    super::usage::rewrite_settings(settings, |v| edit_settings(v, hooks)).is_ok()
 }
 
 /// A claude settings file of a new session (`--settings <file>`): away's keys go in before the
@@ -1025,7 +1411,7 @@ fn sync_settings(app: &mut App) {
 pub fn tick(app: &mut App, now: Instant) -> bool {
     let mut dirty = false;
     // What a busy lock kept from the file goes first.
-    if app.away.owed_toggle.is_some() || app.away.owed_denied > 0 {
+    if app.away.owed_toggle.is_some() || !app.away.owed.is_zero() {
         flush(app);
     }
     // The state file is read on the first pass after a LOCAL session is there.
@@ -1038,8 +1424,22 @@ pub fn tick(app: &mut App, now: Instant) -> bool {
                 .is_none_or(|t| now.saturating_duration_since(t) >= SYNC_GAP))
     {
         app.away.synced_at = Some(now);
+        let was_on = app.away.on;
         dirty |= load(app);
+        // Another window turned away off: the user is at the machine, even when its input mark
+        // is not seen (yet), so this window's stale clock cannot turn auto away straight on.
+        let elsewhere = input_elsewhere(app);
+        if elsewhere || (was_on && !app.away.on) {
+            app.away.input_at = Some(now);
+        }
+        // Input in another window ends auto away here too: an SSH workspace window has no state
+        // file to turn it off in, only the mark.
+        if elsewhere && app.away.on && app.away.auto {
+            set_mode(app, false, false);
+            dirty = true;
+        }
     }
+    dirty |= auto_tick(app, now);
     sync_settings(app);
     if app.away.on {
         dirty |= fallback(app, now);
@@ -1276,7 +1676,36 @@ fn fallback(app: &mut App, now: Instant) -> bool {
         .iter()
         .map(|s| place_live(app, s.tab.place()))
         .collect();
+    // A session whose tool started with the away settings has the Stop hook (claude read it at
+    // its start): the hook handles its questions, the screen is not nudged on top.
+    let hooked: Vec<bool> = app
+        .ai
+        .sessions
+        .iter()
+        .map(|s| {
+            s.usage_files
+                .as_ref()
+                .is_some_and(|f| app.away.started_away.contains(&f.settings))
+        })
+        .collect();
+    // The cap of a local session it knows the claude session id of is the one the Stop hook
+    // keeps (per id, in the state folder): should claude take the hook in after all, the two
+    // still share one cap of forced turns.
+    let state = state_path(app);
+    let ids: Vec<Option<String>> = app
+        .ai
+        .sessions
+        .iter()
+        .map(|s| {
+            s.usage
+                .as_ref()
+                .and_then(|u| u.session_id.clone())
+                .filter(|_| state.is_some() && !s.tab.is_remote())
+        })
+        .collect();
     let mut refused = Vec::new();
+    let mut asked = Vec::new();
+    let mut passed = 0;
     let mut waiting = Vec::new();
     let mut remote = false;
     for (i, s) in app.ai.sessions.iter().enumerate() {
@@ -1304,6 +1733,17 @@ fn fallback(app: &mut App, now: Instant) -> bool {
         let shown = dialog(&rows).is_some();
         let before = w.step;
         let Some(send) = next(w, shown, now) else {
+            if before == Step::Idle && w.step == Step::Idle && !shown && !hooked[i] {
+                let shared = state.as_deref().zip(ids[i].as_deref());
+                match ask_nudge(w, s, &rows, now, shared) {
+                    Some(Asked::Nudged) => {
+                        let _ = s.tab.write(super::away_stop::NUDGE_STOP.as_bytes());
+                        asked.push(i);
+                    }
+                    Some(Asked::Passed) => passed += 1,
+                    None => {}
+                }
+            }
             continue;
         };
         match send {
@@ -1338,6 +1778,27 @@ fn fallback(app: &mut App, now: Instant) -> bool {
         dirty = true;
     }
     dirty |= note_waiting(app, &waiting);
+    if !asked.is_empty() || passed > 0 {
+        add(
+            app,
+            Counts {
+                stopped: asked.len() as u32,
+                passed,
+                ..Counts::default()
+            },
+        );
+        if let Some(&first) = asked.first()
+            && !app.away.asked_noticed
+        {
+            app.away.asked_noticed = true;
+            let label = app.ai.label(first);
+            app.warn(app.tf("away.asked", &[("session", &label)]));
+        }
+        if passed > 0 {
+            note_passed(app);
+        }
+        dirty = true;
+    }
     if refused.is_empty() {
         return dirty;
     }
@@ -1348,6 +1809,84 @@ fn fallback(app: &mut App, now: Instant) -> bool {
         app.warn(app.tf("away.refused", &[("session", &label)]));
     }
     true
+}
+
+/// What the screen fallback did with a turn that asks the user.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Asked {
+    /// [`super::away_stop::NUDGE_STOP`] is typed; Enter follows after [`SETTLE`].
+    Nudged,
+    /// The session was nudged [`super::away_stop::STOP_CAP`] times within
+    /// [`super::away_stop::STOP_WINDOW`]: left to stop, and counted.
+    Passed,
+}
+
+/// The screen fallback for a session idle at its prompt under a turn that asks the user (no
+/// Stop hook of its own): each asking turn once, at most [`ANSWER_GAP`] after the last step, at
+/// most [`super::away_stop::STOP_CAP`] nudges within [`super::away_stop::STOP_WINDOW`].
+/// `shared` (the state file and the claude session id): the cap is the hook's, per id
+/// ([`super::away_stop::shared_decide`]); without it, or when that record cannot be kept, this
+/// window counts on its own.
+fn ask_nudge(
+    w: &mut Watch,
+    s: &super::AiSession,
+    rows: &[&str],
+    now: Instant,
+    shared: Option<(&Path, &str)>,
+) -> Option<Asked> {
+    use super::away_stop::{
+        STOP_CAP, STOP_WINDOW, Verdict, asks_the_user, screen_turn, shared_decide, turn_key,
+    };
+    if w.at
+        .is_some_and(|t| now.saturating_duration_since(t) < ANSWER_GAP)
+    {
+        return None;
+    }
+    let text = screen_turn(rows)?;
+    asks_the_user(&text)?;
+    if !idle(s, now) {
+        return None;
+    }
+    let hash = turn_key(&text);
+    if w.asked == Some(hash) {
+        return None;
+    }
+    w.asked = Some(hash);
+    if let Some((state, id)) = shared {
+        let unix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        match shared_decide(state, id, hash, unix, false) {
+            // Another process holds the state lock: the UI thread does not wait for it; this
+            // turn is looked at again on a later tick.
+            Err(_) => {
+                w.asked = None;
+                return None;
+            }
+            Ok(Some(Verdict::Block | Verdict::Again)) => {
+                w.step = Step::Typed;
+                w.at = Some(now);
+                return Some(Asked::Nudged);
+            }
+            Ok(Some(Verdict::Pass)) => return Some(Asked::Passed),
+            // The hook let this stop through and counted it already.
+            Ok(Some(Verdict::Passed)) => return None,
+            Ok(None) => {}
+        }
+    }
+    for slot in &mut w.nudges {
+        if slot.is_some_and(|t| now.saturating_duration_since(t) >= STOP_WINDOW) {
+            *slot = None;
+        }
+    }
+    let Some(free) = w.nudges.iter().position(Option::is_none) else {
+        return Some(Asked::Passed);
+    };
+    debug_assert!(free < STOP_CAP);
+    w.nudges[free] = Some(now);
+    w.step = Step::Typed;
+    w.at = Some(now);
+    Some(Asked::Nudged)
 }
 
 /// One notice listing the sessions (index, serial) that newly wait for their SSH workspace to
@@ -1370,7 +1909,12 @@ fn note_waiting(app: &mut App, waiting: &[(usize, u64)]) -> bool {
 
 /// The status bar's mark while away.
 pub fn status_text(app: &App) -> Option<String> {
-    app.away.on.then(|| format!(" {} ", app.t("away.status")))
+    let text = if app.away.auto {
+        app.t("away.status_auto")
+    } else {
+        app.t("away.status")
+    };
+    app.away.on.then(|| format!(" {text} "))
 }
 
 // ---- the hook -----------------------------------------------------------------------------------

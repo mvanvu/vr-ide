@@ -108,7 +108,10 @@ fn typed_lines_toggle_away_and_the_state_survives_a_restart() {
         notices(&app)
     );
     let saved: Value = serde_json::from_slice(&std::fs::read(state_file(&app)).unwrap()).unwrap();
-    assert_eq!(saved, json!({"on": true, "denied": 0}));
+    assert_eq!(
+        saved,
+        json!({"on": true, "denied": 0, "stopped": 0, "passed": 0, "auto": false})
+    );
     use std::os::unix::fs::MetadataExt;
     assert_eq!(
         std::fs::metadata(state_file(&app)).unwrap().mode() & 0o777,
@@ -178,7 +181,9 @@ fn the_settings_carry_dont_ask_and_the_hook_only_while_away() {
         "permissions": {"allow": ["mcp__vr-ide-team__*"]},
     });
     let cmd = "'/x/vr-ide' --ai-away-hook '/s/ai-away'";
-    let on = away::edit_settings(&base, Some(cmd)).expect("changed");
+    let stop = "'/x/vr-ide' --ai-away-stop-hook '/s/ai-away'";
+    let hooks = Some((cmd, stop));
+    let on = away::edit_settings(&base, hooks).expect("changed");
     assert_eq!(on["permissions"]["defaultMode"], "dontAsk");
     assert_eq!(on["permissions"]["allow"], base["permissions"]["allow"]);
     assert_eq!(on["statusLine"], base["statusLine"]);
@@ -187,14 +192,26 @@ fn the_settings_carry_dont_ask_and_the_hook_only_while_away() {
         json!([{"matcher": "AskUserQuestion|ExitPlanMode",
                 "hooks": [{"type": "command", "command": cmd}]}])
     );
-    assert_eq!(away::edit_settings(&on, Some(cmd)), None, "already away");
+    // AW-2: the Stop hook, no matcher (claude runs Stop hooks at every end of turn).
+    assert_eq!(
+        on["hooks"]["Stop"],
+        json!([{"hooks": [{"type": "command", "command": stop}]}])
+    );
+    assert_eq!(away::edit_settings(&on, hooks), None, "already away");
     let off = away::edit_settings(&on, None).expect("changed");
     assert_eq!(off, base);
     assert_eq!(away::edit_settings(&base, None), None);
     // A plain session's settings (no allow list) come back to the statusLine alone.
     let plain = json!({"statusLine": base["statusLine"].clone()});
-    let back = away::edit_settings(&away::edit_settings(&plain, Some(cmd)).unwrap(), None);
+    let back = away::edit_settings(&away::edit_settings(&plain, hooks).unwrap(), None);
     assert_eq!(back, Some(plain));
+    // Another Stop hook in the file (not ours) is kept on and off.
+    let theirs = json!({"hooks": [{"type": "command", "command": "/usr/bin/true"}]});
+    let mut with_other = base.clone();
+    with_other["hooks"] = json!({"Stop": [theirs.clone()]});
+    let on = away::edit_settings(&with_other, hooks).unwrap();
+    assert_eq!(on["hooks"]["Stop"].as_array().unwrap().len(), 2);
+    assert_eq!(away::edit_settings(&on, None).unwrap(), with_other);
 }
 
 #[test]
@@ -215,6 +232,14 @@ fn new_and_running_sessions_get_the_away_settings_and_lose_them_again() {
         running["hooks"]["PreToolUse"][0]["hooks"][0]["command"],
         format!(
             "'{}' --ai-away-hook '{}'",
+            helper.display(),
+            state.display()
+        )
+    );
+    assert_eq!(
+        running["hooks"]["Stop"][0]["hooks"][0]["command"],
+        format!(
+            "'{}' --ai-away-stop-hook '{}'",
             helper.display(),
             state.display()
         )

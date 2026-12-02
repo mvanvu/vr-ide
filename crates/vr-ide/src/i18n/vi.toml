@@ -1186,6 +1186,13 @@ refused = "Treo máy: {session} hỏi quyền; vr-ide đã từ chối và bảo
 remote = "Treo máy: phiên AI trên máy chủ không nhận được cài đặt của vr-ide; chỉ các hộp hỏi trên màn hình được từ chối"
 not_saved = "Treo máy: không lưu được trạng thái ({error})"
 status = "TREO MÁY"
+# AW-2: auto away and the end-of-turn check.
+status_auto = "TREO MÁY (tự động)"
+auto_on = "Treo máy tự bật: không có thao tác trong {m} phút khi phiên AI đang chạy; bấm phím bất kỳ để tắt"
+stopped_tail = "; {n} lượt kết thúc bằng câu hỏi bạn đã được bảo làm tiếp"
+passed_tail = "; {n} câu hỏi được để qua sau giới hạn lặp"
+asked = "Treo máy: {session} kết thúc lượt bằng câu hỏi; vr-ide đã bảo nó tự quyết theo quy tắc và làm tiếp"
+passed = "Treo máy: một phiên AI vẫn hỏi sau {k} lần nhắc trong {m} phút; lượt của nó được để kết thúc (đã đếm để báo khi bạn quay lại)"
 
 # P4-2c (D118-6): an account's own ai-dev-team install (own section; keep other tasks' keys out).
 [ai]

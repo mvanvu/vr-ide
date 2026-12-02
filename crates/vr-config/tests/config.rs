@@ -991,6 +991,31 @@ fn ai_auto_clear_defaults_and_range() {
     }
 }
 
+/// AW-2: auto away mode is on by default after 10 minutes; the minutes stay in 1..=1440.
+#[test]
+fn ai_auto_away_defaults_and_range() {
+    let (s, w) = Settings::load(None);
+    assert!(w.is_empty(), "{w:?}");
+    assert!(s.ai_auto_away);
+    assert_eq!(s.ai_auto_away_minutes, 10);
+
+    let (_d, path) = write_user("ai_auto_away = false\nai_auto_away_minutes = 1440\n");
+    let (s, w) = Settings::load(Some(&path));
+    assert!(w.is_empty(), "{w:?}");
+    assert!(!s.ai_auto_away);
+    assert_eq!(s.ai_auto_away_minutes, 1440);
+
+    for bad in ["0", "1441", "-1", "\"10\""] {
+        let (_d, path) = write_user(&format!("ai_auto_away_minutes = {bad}\n"));
+        let (s, w) = Settings::load(Some(&path));
+        assert_eq!(s.ai_auto_away_minutes, 10, "{bad}");
+        assert!(
+            matches!(w.as_slice(), [ConfigWarning::InvalidValue { key, .. }] if key == "ai_auto_away_minutes"),
+            "{bad}: {w:?}"
+        );
+    }
+}
+
 /// P4-6 (D130): AI sessions may edit every open local workspace by default; off restores the
 /// prompts.
 #[test]

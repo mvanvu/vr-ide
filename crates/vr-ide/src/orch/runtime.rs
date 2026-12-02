@@ -385,6 +385,34 @@ impl Orchestrator {
         true
     }
 
+    /// The monitor view of the leader of `token` starts without a pinned run, `prompt_overrides`
+    /// being its baseline ([`Orchestrator::pin_run_with_overrides`]). False when the token is
+    /// unknown (revoked) or the tools are off.
+    pub fn start_leader_view(
+        &self,
+        token: &super::mcp::Token,
+        prompt_overrides: Option<super::tools::OverrideKeys>,
+    ) -> bool {
+        let (Some(t), Some(s)) = (&self.tools, &self.server) else {
+            return false;
+        };
+        let Some(key) = s.key_of(token) else {
+            return false;
+        };
+        t.start_leader_view(key, prompt_overrides);
+        true
+    }
+
+    /// The override baseline of the monitor view of the leader of `token` (tests only).
+    #[cfg(test)]
+    pub(crate) fn override_baseline(
+        &self,
+        token: &super::mcp::Token,
+    ) -> Option<super::tools::OverrideKeys> {
+        let key = self.server.as_ref()?.key_of(token)?;
+        self.tools.as_ref()?.override_baseline(key)
+    }
+
     /// The pinned run of the leader of `token`, while its session lasts.
     pub fn pinned_run(&self, token: &super::mcp::Token) -> Option<worker::PinnedRun> {
         let key = self.server.as_ref()?.key_of(token)?;

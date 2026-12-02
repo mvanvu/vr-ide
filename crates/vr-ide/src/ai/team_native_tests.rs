@@ -121,12 +121,18 @@ impl Env {
 
     /// Every start the fake claude logged, once there are `n`.
     fn starts(&self, n: usize) -> Vec<Logged> {
+        parse(&self.raw_log(n))
+    }
+
+    /// The log text once `n` starts completed, unparsed (a multi-line argv such as the
+    /// overrides system prompt spans several lines).
+    fn raw_log(&self, n: usize) -> String {
         let deadline = Instant::now() + WAIT;
         loop {
             let text = std::fs::read_to_string(&self.log).unwrap_or_default();
             // A start is complete once its `END` line is there (the lines are several writes).
             if text.lines().filter(|l| *l == "END").count() >= n {
-                return parse(&text);
+                return text;
             }
             assert!(
                 Instant::now() < deadline,
@@ -889,6 +895,122 @@ fn team_start_with_an_ssh_place_active_never_moves_the_legacy_folder() {
     assert_eq!(e.state_dirs(), (true, false));
 }
 
+/// The (number, proposal hash) of the overrides listed in `state` now.
+fn override_keys(state: &Path) -> crate::orch::tools::OverrideKeys {
+    crate::orch::mon_override::list(state)
+        .unwrap()
+        .kept
+        .into_iter()
+        .map(|e| (e.n, e.proposal_hash))
+        .collect()
+}
+
+/// Hands the monitor tools a store and the state dir, so a baseline taken by a later read would
+/// see the overrides appended after the prompt was built.
+fn give_monitor_state(e: &Env) {
+    let store = crate::orch::mon_store::MonitorStore::open(
+        &e.state,
+        &e.root,
+        crate::orch::store::Access::ReadOnly,
+    )
+    .unwrap();
+    let o = e.app.orch.get().unwrap();
+    o.tools()
+        .unwrap()
+        .set_monitor(Arc::new(std::sync::Mutex::new(store)), e.state.clone());
+}
+
+fn add_override(e: &Env, id: &str, text: &str) {
+    crate::orch::mon_override::tests::add(&e.state, id, text);
+}
+
+/// F4 (AC-M12): a native start hands the keys of its prompt's override listing to the leader's
+/// monitor view as its baseline; an override appended after that listing (another instance,
+/// before the pin) is not part of it, so monitor_status still lists it.
+#[test]
+fn team_start_native_leader_override_baseline_is_its_prompt_listing() {
+    let mut e = Env::new(true);
+    add_override(&e, "P-1", "Read the board twice.");
+    let in_prompt = override_keys(&e.state);
+    assert_eq!(in_prompt.len(), 1);
+    super::start(&mut e.app, "").unwrap();
+    e.settle();
+    assert!(e.raw_log(1).contains("Read the board twice."));
+    let token = e.grant(0).token().clone();
+    let o = e.app.orch.get().unwrap();
+    assert!(o.pinned_run(&token).is_some());
+    assert_eq!(o.override_baseline(&token), Some(in_prompt.clone()));
+
+    // Between the listing and the pin another instance appends P-2.
+    give_monitor_state(&e);
+    add_override(&e, "P-2", "Name the stall cause in the brief.");
+    assert_eq!(override_keys(&e.state).len(), 2);
+    let head = crate::ai::plugin_fixture::head(&e.state);
+    let snap = Path::new("/snap").join(head.as_str());
+    crate::ai::pin_workers(
+        &mut e.app,
+        &token,
+        Kind::Team { plugin_dir: &snap },
+        in_prompt.clone(),
+    );
+    let o = e.app.orch.get().unwrap();
+    assert_eq!(o.pinned_run(&token).map(|p| p.commit), Some(head));
+    assert_eq!(o.override_baseline(&token), Some(in_prompt));
+}
+
+/// F4: without a pinned run (the snapshot folder names no commit) the leader's monitor view
+/// still starts, with the prompt's keys; an empty listing stays an empty baseline, so the
+/// overrides already in the file are listed rather than taken as known.
+#[test]
+fn team_leader_view_starts_on_the_early_return_path_with_the_prompt_keys() {
+    let mut e = Env::new(true);
+    super::start(&mut e.app, "").unwrap();
+    e.settle();
+    let token = e.grant(0).token().clone();
+    add_override(&e, "P-1", "Read the board twice.");
+    give_monitor_state(&e);
+    crate::ai::pin_workers(
+        &mut e.app,
+        &token,
+        Kind::Team {
+            plugin_dir: Path::new("/snap/not-a-commit"),
+        },
+        crate::orch::tools::OverrideKeys::new(),
+    );
+    let o = e.app.orch.get().unwrap();
+    assert_eq!(
+        o.override_baseline(&token),
+        Some(crate::orch::tools::OverrideKeys::new())
+    );
+}
+
+/// F4: a listing that cannot be read at the start gives no overrides in the prompt and an empty
+/// baseline (not none), so an override approved meanwhile is shown to this leader once readable.
+#[test]
+fn team_start_with_an_unreadable_override_listing_keeps_an_empty_baseline() {
+    use crate::orch::mon_override::{MAX_BYTES, OVERRIDES_FILE, TEAM_DIR};
+    let mut e = Env::new(true);
+    add_override(&e, "P-1", "Read the board twice.");
+    // A file grown past the cap is not read at all.
+    let file = e.state.join(TEAM_DIR).join(OVERRIDES_FILE);
+    let good = std::fs::read_to_string(&file).unwrap();
+    std::fs::write(&file, format!("{good}{}", "y".repeat(MAX_BYTES))).unwrap();
+    assert!(crate::orch::mon_override::list(&e.state).is_err());
+    super::start(&mut e.app, "").unwrap();
+    e.settle();
+    assert!(!e.raw_log(1).contains("Read the board twice."));
+    std::fs::write(&file, good).unwrap();
+    assert_eq!(override_keys(&e.state).len(), 1);
+    give_monitor_state(&e);
+    let token = e.grant(0).token().clone();
+    let o = e.app.orch.get().unwrap();
+    assert!(o.pinned_run(&token).is_some());
+    assert_eq!(
+        o.override_baseline(&token),
+        Some(crate::orch::tools::OverrideKeys::new())
+    );
+}
+
 /// AC-T6 through the app in throwaway git repos (adopted from QC P4-3). Git, here and in the
 /// migration, starts from a scratch HOME, so the user's git config stays out.
 mod legacy_move {
@@ -1314,4 +1436,106 @@ mod legacy_move {
             );
         }
     }
+}
+
+fn status_new(e: &Env, token: &crate::orch::mcp::Token) -> Vec<String> {
+    let o = e.app.orch.get().unwrap();
+    let ctx = crate::orch::mcp::CallCtx {
+        role: crate::orch::mcp::Role::Leader,
+        peer_pid: 0,
+        session: o.server().unwrap().key_of(token).unwrap(),
+    };
+    let r = o.tools().unwrap().monitor_status(&ctx).unwrap();
+    r["overrides"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v["entry"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+/// QC probe: an override appended between the prompt listing and the pin is listed as NEW.
+#[test]
+fn qc_override_appended_before_pin_is_new_in_monitor_status() {
+    let mut e = Env::new(true);
+    add_override(&e, "P-1", "Read the board twice.");
+    let in_prompt = override_keys(&e.state);
+    super::start(&mut e.app, "").unwrap();
+    e.settle();
+    let token = e.grant(0).token().clone();
+    give_monitor_state(&e);
+    add_override(&e, "P-2", "Name the stall cause in the brief.");
+    let head = crate::ai::plugin_fixture::head(&e.state);
+    let snap = Path::new("/snap").join(head.as_str());
+    crate::ai::pin_workers(
+        &mut e.app,
+        &token,
+        Kind::Team { plugin_dir: &snap },
+        in_prompt,
+    );
+    let new = status_new(&e, &token);
+    assert_eq!(new.len(), 1, "{new:?}");
+}
+
+/// QC probe: the unreadable listing -> after it is readable the whole file is NEW (P-1).
+#[test]
+fn qc_unreadable_listing_lists_override_once_readable() {
+    use crate::orch::mon_override::{MAX_BYTES, OVERRIDES_FILE, TEAM_DIR};
+    let mut e = Env::new(true);
+    add_override(&e, "P-1", "Read the board twice.");
+    let file = e.state.join(TEAM_DIR).join(OVERRIDES_FILE);
+    let good = std::fs::read_to_string(&file).unwrap();
+    std::fs::write(&file, format!("{good}{}", "y".repeat(MAX_BYTES))).unwrap();
+    super::start(&mut e.app, "").unwrap();
+    e.settle();
+    std::fs::write(&file, good).unwrap();
+    give_monitor_state(&e);
+    let token = e.grant(0).token().clone();
+    assert_eq!(status_new(&e, &token).len(), 1);
+}
+
+/// QC probe: early-return path starts the view with the prompt keys (P-1 known, P-2 new).
+#[test]
+fn qc_early_return_view_has_prompt_keys_and_lists_new() {
+    let mut e = Env::new(true);
+    add_override(&e, "P-1", "Read the board twice.");
+    let keys = override_keys(&e.state);
+    super::start(&mut e.app, "").unwrap();
+    e.settle();
+    let token = e.grant(0).token().clone();
+    give_monitor_state(&e);
+    add_override(&e, "P-2", "Name the stall cause in the brief.");
+    crate::ai::pin_workers(
+        &mut e.app,
+        &token,
+        Kind::Team {
+            plugin_dir: Path::new("/snap/not-a-commit"),
+        },
+        keys.clone(),
+    );
+    assert_eq!(
+        e.app.orch.get().unwrap().override_baseline(&token),
+        Some(keys)
+    );
+    assert_eq!(status_new(&e, &token).len(), 1);
+}
+
+/// QC probe: unknown/revoked token -> false, nothing started.
+#[test]
+fn qc_start_leader_view_unknown_or_revoked_token_is_false() {
+    let mut e = Env::new(true);
+    super::start(&mut e.app, "").unwrap();
+    e.settle();
+    let token = e.grant(0).token().clone();
+    let o = e.app.orch.get().unwrap();
+    assert!(o.start_leader_view(&token, Some(Default::default())));
+    let key = o.server().unwrap().key_of(&token).unwrap();
+    o.server().unwrap().revoke(&token);
+    assert!(o.override_baseline(&token).is_none());
+    add_override(&e, "P-1", "Read the board twice.");
+    let keys = override_keys(&e.state);
+    assert_eq!(keys.len(), 1);
+    assert!(!o.start_leader_view(&token, Some(keys.clone())));
+    // The refused start left the session's view as it was: its baseline is not the new keys.
+    assert_ne!(o.tools().unwrap().override_baseline(key), Some(keys));
 }
