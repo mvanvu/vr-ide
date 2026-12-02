@@ -45,16 +45,15 @@ pub const COMMANDS: &[CommandSpec] = &[CommandSpec {
     run: open,
 }];
 
-/// Rows of default-unchecked items the confirm dialog names one by one; the rest are counted
-/// (the dialog must fit an 80x24 screen).
-pub const DIALOG_NAMED: usize = 6;
-
 /// What the window keeps for Disk Cleanup (one field of [`App`]).
 #[derive(Default)]
 pub struct CleanupUi {
     pub view: Option<View>,
     /// The low free space notice was shown in this session (02_plan-cleanup.md §3).
     pub floor_noticed: bool,
+    /// A scan stopped by Esc that still holds the run lock until its next batch ([`poll`] joins
+    /// it; a scan asked for meanwhile waits for it).
+    finishing: Option<Worker>,
     /// Test seam: what the next opened view scans with.
     #[cfg(test)]
     pub(crate) seams: Option<Seams>,
@@ -191,6 +190,8 @@ pub struct View {
     seams: Seams,
     input: Arc<AtomicU64>,
     worker: Option<Worker>,
+    /// The scan waits for the stopped one to let go of the run lock.
+    deferred: bool,
 }
 
 impl Drop for View {
@@ -217,6 +218,7 @@ impl View {
             seams,
             input: Arc::new(AtomicU64::new(input)),
             worker: None,
+            deferred: false,
         }
     }
 
@@ -261,6 +263,11 @@ impl View {
 
     pub fn busy(&self) -> bool {
         self.worker.is_some()
+    }
+
+    /// The scan waits for a stopped one to end ("finishing the last scan").
+    pub fn waiting(&self) -> bool {
+        self.deferred
     }
 
     /// Toggles item `n` (a blocked one never changes).
@@ -382,6 +389,39 @@ pub fn size_text(lang: Lang, item: &Item) -> String {
     }
 }
 
+/// A total size, "up to …" when any part of it is an estimate or unknown (the confirm dialog,
+/// the title row and the summary read the same).
+pub fn total_text(lang: Lang, bytes: u64, estimate: bool) -> String {
+    let size = engine::janitor::size_label(bytes);
+    if estimate {
+        i18n::tf(lang, "cleanup.up_to", &[("size", &size)])
+    } else {
+        size
+    }
+}
+
+/// The total of `items` as [`total_text`] shows it.
+pub fn items_size(lang: Lang, items: &[Item]) -> String {
+    let bytes = items.iter().fold(0u64, |a, i| a.saturating_add(i.bytes));
+    let estimate = items.iter().any(|i| i.up_to || size_unknown(i));
+    total_text(lang, bytes, estimate)
+}
+
+/// The age column of an item (D218): "< 1 h", "5 h" under two days, then "12 d"; None when
+/// the category does not know it.
+pub fn age_text(lang: Lang, item: &Item) -> Option<String> {
+    const HOUR: u64 = 3_600;
+    const DAY: u64 = 86_400;
+    let secs = item.age?;
+    Some(if secs < HOUR {
+        i18n::t(lang, "cleanup.age_new").to_string()
+    } else if secs < 2 * DAY {
+        i18n::tf(lang, "cleanup.age_hours", &[("n", &(secs / HOUR))])
+    } else {
+        i18n::tf(lang, "cleanup.age_days", &[("n", &(secs / DAY))])
+    })
+}
+
 /// What removes the item, as the view shows it: the exact argv, or for a project folder (D168,
 /// removed in-process) "move aside, then remove <path>"; a blocked item shows its reason.
 pub fn action_text(lang: Lang, item: &Item) -> String {
@@ -486,9 +526,7 @@ pub fn close(app: &mut App) {
 /// The pass's context: the window's input count and Stop flag, the settings and LOCAL's roots.
 fn pass_ctx(app: &App, view: &View, stop: &Arc<AtomicBool>) -> Option<Ctx> {
     let state = view.seams.state.as_ref()?;
-    let mut roots = app.workspace.paths();
-    roots.sort();
-    roots.dedup();
+    let roots = engine::local_roots(app);
     Some(Ctx {
         dir: state.join(engine::DIR),
         clock: Arc::clone(&view.seams.clock),
@@ -547,6 +585,7 @@ fn spawn(
 
 /// (Re)starts the scan: the list is read again from nothing.
 fn start_scan(app: &mut App) {
+    let finishing = app.cleanup_ui.finishing.is_some();
     let Some(view) = app.cleanup_ui.view.as_mut() else {
         return;
     };
@@ -560,7 +599,11 @@ fn start_scan(app: &mut App) {
     view.cursor = 0;
     view.scroll = 0;
     view.flow = Flow::Running;
-    spawn(app, scan_pass);
+    // A stopped scan still holds the run lock: this one starts when [`poll`] has joined it.
+    view.deferred = finishing;
+    if !finishing {
+        spawn(app, scan_pass);
+    }
     app.dirty = true;
 }
 
@@ -579,18 +622,7 @@ pub fn ask_confirm(app: &mut App) {
         app.info(app.t("cleanup.nothing_selected"));
         return;
     }
-    let mut total = 0u64;
-    let mut estimate = false;
-    for i in &items {
-        total = total.saturating_add(i.bytes);
-        estimate |= i.up_to || size_unknown(i);
-    }
-    let size = engine::janitor::size_label(total);
-    let size = if estimate {
-        i18n::tf(lang, "cleanup.up_to", &[("size", &size)])
-    } else {
-        size
-    };
+    let size = items_size(lang, &items);
     let count = i18n::pick(
         items.len(),
         i18n::t(lang, "cleanup.items_one").to_string(),
@@ -605,20 +637,13 @@ pub fn ask_confirm(app: &mut App) {
     if !extra.is_empty() {
         message.push('\n');
         message.push_str(i18n::t(lang, "cleanup.confirm_unchecked"));
-        for i in extra.iter().take(DIALOG_NAMED) {
+        // Every one of them, however many (D129, D218): the dialog scrolls a long message.
+        for i in &extra {
             message.push_str(&format!(
                 "\n• {}: {} ({})",
                 category_name(lang, i.category),
                 item_label(lang, i),
                 size_text(lang, i)
-            ));
-        }
-        if extra.len() > DIALOG_NAMED {
-            message.push('\n');
-            message.push_str(&i18n::tf(
-                lang,
-                "cleanup.confirm_more",
-                &[("count", &(extra.len() - DIALOG_NAMED))],
             ));
         }
     }
@@ -690,6 +715,22 @@ pub fn stop(app: &mut App) {
 /// into the view, shows the run's summary notice and the low free space notice. No file I/O.
 pub fn poll(app: &mut App) {
     floor_notice(app);
+    let ended = app
+        .cleanup_ui
+        .finishing
+        .as_ref()
+        .is_some_and(|w| w.handle.as_ref().is_none_or(|h| h.is_finished()));
+    if ended && let Some(mut w) = app.cleanup_ui.finishing.take() {
+        if let Some(h) = w.handle.take() {
+            let _ = h.join();
+        }
+        app.dirty = true;
+    }
+    if app.cleanup_ui.finishing.is_none()
+        && app.cleanup_ui.view.as_ref().is_some_and(|v| v.deferred)
+    {
+        start_scan(app);
+    }
     let input = app.input_count;
     let Some(view) = app.cleanup_ui.view.as_mut() else {
         return;
@@ -821,12 +862,7 @@ fn summary(lang: Lang, view: &View, log: &std::path::Path) -> (String, bool) {
         }
     }
     let (_, total, freed, estimate) = view.progress();
-    let size = engine::janitor::size_label(freed);
-    let size = if estimate {
-        i18n::tf(lang, "cleanup.up_to", &[("size", &size)])
-    } else {
-        size
-    };
+    let size = total_text(lang, freed, estimate);
     let log = log.display().to_string();
     let mut text = i18n::tf(
         lang,
@@ -874,9 +910,25 @@ fn floor_notice(app: &mut App) {
 
 // ---- keys and the mouse -----------------------------------------------------------------------
 
-/// The view's keys while it shows and the editor has the focus. Chords with ctrl or alt and
-/// the function keys go on to the keymap (the palette stays reachable); every other key stays
-/// here so nothing types into the document under the view.
+/// Command groups that act on the active document (its text, cursor, selection or search):
+/// hidden under the view, it must not change unseen.
+const DOCUMENT_COMMANDS: [&str; 4] = ["edit.", "editor.", "nav.", "find."];
+
+/// A chord under the view reaches the keymap only when it is bound to a command that leaves
+/// the document alone (the palette, the panels, quitting). Unbound chords stop too: the
+/// editor's built-in chords (word moves, word deletes) would act on the hidden document.
+fn passes_through(app: &App, key: &KeyEvent) -> bool {
+    let Some(chord) = crate::event_loop::chord_from_key(key, app.keyboard_enhanced) else {
+        return false;
+    };
+    app.keymap
+        .command_for_in(app.focus.context(), &chord)
+        .is_some_and(|cmd| !DOCUMENT_COMMANDS.iter().any(|g| cmd.starts_with(g)))
+}
+
+/// The view's keys while it shows and the editor has the focus. Every key stays here so nothing
+/// reaches the document under the view, except a chord (ctrl, alt or a function key) that
+/// [`passes_through`] to the keymap.
 pub fn handle_key(app: &mut App, key: &KeyEvent) -> bool {
     if app.focus != Focus::Editor || !shown(app) {
         return false;
@@ -886,7 +938,11 @@ pub fn handle_key(app: &mut App, key: &KeyEvent) -> bool {
         .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
         || matches!(key.code, KeyCode::F(_))
     {
-        return false;
+        if passes_through(app, key) {
+            return false;
+        }
+        app.dirty = true;
+        return true;
     }
     let Some(view) = app.cleanup_ui.view.as_mut() else {
         return false;
@@ -911,6 +967,11 @@ pub fn handle_key(app: &mut App, key: &KeyEvent) -> bool {
             let scanning = matches!(view.phase, Phase::Scanning(..));
             view.stop();
             if scanning {
+                // The stopped scan holds the run lock until its next batch: it is kept and
+                // joined by [`poll`], and a view opened meanwhile waits for it instead of
+                // reading "another cleanup is running".
+                let worker = view.worker.take();
+                app.cleanup_ui.finishing = worker;
                 app.cleanup_ui.view = None;
             }
         }
@@ -1103,11 +1164,14 @@ fn run_pass(
             }
         } else {
             let _ = tx.send(Msg::Start(i, th.flow()));
-            // The plan line: what the user confirmed, before the category's own lines.
+            // The plan line: what the user confirmed, before the category's own lines. Key,
+            // label and argv come from tools and paths: shown with control and direction
+            // characters made visible (CWE-117), never cut, so the argv stays exact.
+            let safe = crate::ui::safe_text::sanitize;
             let what = if item.argv.is_empty() {
-                format!("move aside, then remove {}", item.label)
+                format!("move aside, then remove {}", safe(&item.label))
             } else {
-                log::quote_argv(&item.argv)
+                safe(&log::quote_argv(&item.argv))
             };
             log.line(
                 engine::now_secs(),
@@ -1115,7 +1179,7 @@ fn run_pass(
                     "view: confirmed {}/{n}: {}: {} ({} bytes): {what}",
                     i + 1,
                     item.category,
-                    item.key,
+                    safe(&item.key),
                     item.bytes
                 ),
             );

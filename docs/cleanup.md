@@ -34,19 +34,38 @@ and their parents). `team` is the AI team's own janitor and is not part of this 
 
 ## The list
 
-Every row shows its size and the exact command or action that removes it. Docker rows whose size
-Docker does not report say "size unknown". A project folder that cannot be removed safely in one
-step is shown as `blocked` with what to do ("move aside, then remove <path>") and can never be
-checked. Folders a previous run moved aside and did not finish show under "Pending removal"; the
-next cleanup run removes them.
+Every row shows its age when it is known (Docker's creation time, the newest change in a project
+folder or a cache; for the dangling-images row, its youngest image), its size, and under it the
+exact command that removes it. Docker rows whose size Docker does not report say "size unknown".
+
+Project folders (`target/`, `node_modules`) are removed by vr-ide itself, with no tool command:
+the row says "move aside, then remove <path>" (the folder is renamed first, then deleted). A
+stale cargo `target/` is checked from the start (`auto`); `node_modules` starts unchecked
+(`ask`). A folder that must not be removed now (open in a vr-ide window, in use, changed within
+24 hours, not stale yet, …) is shown `blocked: <reason>` and can never be checked; the same holds
+for any other row the tool marks blocked. Folders a previous run moved aside and did not finish
+show under "Pending removal"; the next cleanup run removes them.
+
+When the list is longer than the window, the rule above it says how many items are above
+("↑ 2 more") and the rule below how many are below ("↓ 5 more"). With nothing that can be
+checked, the view has no **Clean selected…** button.
 
 ## Confirm and run
 
 **Clean selected…** (or `Enter`) opens a dialog with the number of items and their size;
-**Cancel** is the first button. Every item you checked that is not checked by default is named
-in the dialog. Only the items in the dialog are removed, one by one, each row showing its result;
-`s` stops the run after the item in progress. The run slows down while the system is busy and
-pauses while you type. One notice gives the result when it ends.
+**Cancel** is selected, so a stray `Enter` removes nothing. Every item you checked that is not
+checked by default is named in the dialog, however many there are; when the message is taller
+than the screen it scrolls (`up` / `down`, `PageUp` / `PageDown`, the wheel) and a `↑↓` line
+shows which part you see. Sizes that are estimates read "up to …" here, in the title row and in
+the result. Only the items in the dialog are removed, one by one, each row showing its result
+(`✓` removed, `✗` failed, `!` stopped or out of time). `s` (or **Stop**) ends the run at once:
+the command of the item in progress is stopped (TERM, then KILL) and the items after it are not
+run. The run slows down while the system is busy and pauses while you type. One notice gives
+the result when it ends.
+
+`Esc` during the scan stops it and closes the view. The stopped scan needs a moment to let go of
+the cleanup lock; opening the view again meanwhile shows "finishing the last scan…" and then
+scans.
 
 Only one cleanup runs at a time on this machine (the AI team's janitor or another vr-ide
 window): while another holds the lock, the view says so and removes nothing.

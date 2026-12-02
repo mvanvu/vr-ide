@@ -13,37 +13,16 @@ use crate::app::App;
 use crate::cleanup::cat::Outcome;
 use crate::cleanup::throttle::Flow;
 use crate::commands::cleanup::{
-    Entry, Hit, Mark, Phase, View, action_text, category_name, item_label, short_action, size_text,
+    Entry, Hit, Mark, Phase, View, action_text, age_text, category_name, item_label, items_size,
+    short_action, size_text, total_text,
 };
 use crate::i18n::{self, Lang};
 use crate::theme::Theme;
 use crate::ui::orch_board::truncate;
+use crate::ui::palette::keep_end;
 
 fn width_of(s: &str) -> usize {
     Span::raw(s).width()
-}
-
-/// `s` cut from the start to at most `w` cells, `…` marking the cut (paths keep their end).
-fn clip_start(s: &str, w: usize) -> String {
-    if width_of(s) <= w {
-        return s.to_string();
-    }
-    if w == 0 {
-        return String::new();
-    }
-    let mut kept: Vec<char> = Vec::new();
-    let mut used = 0;
-    for c in s.chars().rev() {
-        let cw = width_of(c.encode_utf8(&mut [0; 4]));
-        if used + cw + 1 > w {
-            break;
-        }
-        kept.push(c);
-        used += cw;
-    }
-    let mut out = String::from("…");
-    out.extend(kept.into_iter().rev());
-    out
 }
 
 /// The view's styles, from the theme.
@@ -90,6 +69,8 @@ struct Line {
     hot: bool,
     /// The left text keeps its end when cut (a path).
     path: bool,
+    /// The first line of an item or a pending path: what the "more" cues count.
+    count: bool,
 }
 
 impl Line {
@@ -100,17 +81,21 @@ impl Line {
             item: None,
             hot: false,
             path: false,
+            count: false,
         }
     }
 }
 
+/// The check column: the box, a dash for a blocked row, or after the run the result (an ended
+/// item is no longer checked).
 fn checkbox(e: &Entry) -> &'static str {
-    if !e.checkable() {
-        " - "
-    } else if e.checked {
-        "[x]"
-    } else {
-        "[ ]"
+    match &e.mark {
+        Some(Mark::Ended(Outcome::Done)) => " ✓ ",
+        Some(Mark::Ended(Outcome::Failed(_) | Outcome::Refused(_))) => " ✗ ",
+        Some(Mark::Ended(Outcome::Stopped | Outcome::NoTime)) => " ! ",
+        _ if !e.checkable() => " - ",
+        _ if e.checked => "[x]",
+        _ => "[ ]",
     }
 }
 
@@ -152,10 +137,17 @@ fn list_lines(view: &View, lang: Lang, s: &Styles) -> Vec<Line> {
                 (format!(" {} ", checkbox(e)), s.text),
                 (label, if e.checkable() { s.text } else { s.dim }),
             ]);
-            first.right = Some((size_text(lang, &e.item), s.text));
+            // Right column: the age when the category knows it (D218), then the size.
+            let size = size_text(lang, &e.item);
+            let right = match age_text(lang, &e.item) {
+                Some(age) => format!("{age} · {size}"),
+                None => size,
+            };
+            first.right = Some((right, s.text));
             first.item = Some(n);
             first.hot = hot;
             first.path = true;
+            first.count = true;
             out.push(first);
             let style = if e.item.blocked.is_some() {
                 s.warn
@@ -184,6 +176,7 @@ fn list_lines(view: &View, lang: Lang, s: &Styles) -> Vec<Line> {
         for p in &view.pending {
             let mut l = Line::new(vec![("     ".to_string(), s.dim), (p.clone(), s.dim)]);
             l.path = true;
+            l.count = true;
             out.push(l);
         }
     }
@@ -198,11 +191,13 @@ fn status(view: &View, lang: Lang) -> String {
         Flow::Running => "",
     };
     let main = match &view.phase {
+        Phase::Scanning(..) if view.waiting() => i18n::t(lang, "cleanup.finishing").to_string(),
         Phase::Scanning(i, n) => i18n::tf(lang, "cleanup.scanning", &[("i", i), ("n", n)]),
+        // Nothing can be checked (an empty list, only blocked rows): no selection to report.
+        Phase::Listed if !can_clean(view) => String::new(),
         Phase::Listed => {
             let items = view.checked();
-            let total = items.iter().fold(0u64, |a, i| a.saturating_add(i.bytes));
-            let size = crate::cleanup::janitor::size_label(total);
+            let size = items_size(lang, &items);
             i18n::tf(
                 lang,
                 "cleanup.selected",
@@ -210,8 +205,8 @@ fn status(view: &View, lang: Lang) -> String {
             )
         }
         Phase::Running => {
-            let (ended, total, freed, _) = view.progress();
-            let freed = crate::cleanup::janitor::size_label(freed);
+            let (ended, total, freed, estimate) = view.progress();
+            let freed = total_text(lang, freed, estimate);
             match view.current() {
                 Some((i, e)) => i18n::tf(
                     lang,
@@ -231,7 +226,7 @@ fn status(view: &View, lang: Lang) -> String {
             }
         }
         Phase::Done => {
-            let (_, total, freed, _) = view.progress();
+            let (_, total, freed, estimate) = view.progress();
             let removed = view
                 .run
                 .iter()
@@ -239,7 +234,7 @@ fn status(view: &View, lang: Lang) -> String {
                     view.groups[g].entries[e].mark == Some(Mark::Ended(Outcome::Done))
                 })
                 .count();
-            let freed = crate::cleanup::janitor::size_label(freed);
+            let freed = total_text(lang, freed, estimate);
             i18n::tf(
                 lang,
                 "cleanup.finished",
@@ -271,6 +266,11 @@ fn body_text(view: &View, lang: Lang) -> Option<String> {
     }
 }
 
+/// Some row can be checked: "Clean selected…" has something to act on.
+fn can_clean(view: &View) -> bool {
+    view.entries().any(Entry::checkable)
+}
+
 /// The footer's buttons in this phase.
 fn buttons(view: &View, lang: Lang) -> Vec<(String, Hit)> {
     let b = |text: &str, hit: Hit| (format!(" {text} "), hit);
@@ -278,12 +278,12 @@ fn buttons(view: &View, lang: Lang) -> Vec<(String, Hit)> {
         Phase::Scanning(..) | Phase::Running => {
             vec![b(i18n::t(lang, "cleanup.button_stop"), Hit::Stop)]
         }
-        Phase::Listed => vec![
+        Phase::Listed if can_clean(view) => vec![
             b(i18n::t(lang, "cleanup.button_clean"), Hit::Clean),
             b(i18n::t(lang, "cleanup.button_rescan"), Hit::Rescan),
             b(i18n::t(lang, "cleanup.button_close"), Hit::Close),
         ],
-        Phase::Done | Phase::Busy | Phase::Failed(_) => vec![
+        Phase::Listed | Phase::Done | Phase::Busy | Phase::Failed(_) => vec![
             b(i18n::t(lang, "cleanup.button_rescan"), Hit::Rescan),
             b(i18n::t(lang, "cleanup.button_close"), Hit::Close),
         ],
@@ -294,8 +294,10 @@ fn buttons(view: &View, lang: Lang) -> Vec<(String, Hit)> {
 fn keys_text(view: &View, lang: Lang) -> &'static str {
     match view.phase {
         Phase::Scanning(..) | Phase::Running => i18n::t(lang, "cleanup.keys_running"),
-        Phase::Listed => i18n::t(lang, "cleanup.keys_list"),
-        Phase::Done | Phase::Busy | Phase::Failed(_) => i18n::t(lang, "cleanup.keys_done"),
+        Phase::Listed if can_clean(view) => i18n::t(lang, "cleanup.keys_list"),
+        Phase::Listed | Phase::Done | Phase::Busy | Phase::Failed(_) => {
+            i18n::t(lang, "cleanup.keys_done")
+        }
     }
 }
 
@@ -363,10 +365,17 @@ pub fn render(buf: &mut Buffer, area: Rect, app: &mut App, theme: &Theme) {
         view.hits.push((Rect::new(x, foot, fw, 1), hit));
         x += fw + 1;
     }
+    // The key help beside the buttons; when it does not fit there (80 columns), on the rule
+    // above them, so it never disappears.
     let keys = keys_text(view, lang);
     let left = usize::from((x0 + w).saturating_sub(x + 1));
     if width_of(keys) <= left {
         put(buf, x0 + w - width_of(keys) as u16, foot, keys, w, s.dim);
+    } else {
+        // The left of that rule is kept for the "↓ n more" cue.
+        let shown = truncate(&format!(" {keys} "), wu.saturating_sub(14));
+        let kx = x0 + w - width_of(&shown) as u16;
+        put(buf, kx, foot - 1, &shown, w, s.dim);
     }
     // The list between the rules.
     let top = area.y + 2;
@@ -421,7 +430,7 @@ pub fn render(buf: &mut Buffer, area: Rect, app: &mut App, theme: &Theme) {
         for (k, (text, style)) in line.left.iter().enumerate() {
             let room = left_room.saturating_sub(used);
             let shown = if k + 1 == n && line.path {
-                clip_start(text, room)
+                keep_end(text, room)
             } else {
                 truncate(text, room)
             };
@@ -437,6 +446,38 @@ pub fn render(buf: &mut Buffer, area: Rect, app: &mut App, theme: &Theme) {
         }
         if let Some(n) = line.item {
             view.hits.push((Rect::new(x0, y, w, 1), Hit::Item(n)));
+        }
+    }
+    // What the window leaves out, on the rules around it: "↑ 2 more" above, "↓ 5 more" below
+    // (items and pending paths; the wheel, the arrows or PageDown bring them in).
+    let above = lines[..view.scroll].iter().filter(|l| l.count).count();
+    let below = lines
+        .iter()
+        .skip(view.scroll + rows)
+        .filter(|l| l.count)
+        .count();
+    let cues = [
+        (
+            above,
+            i18n::tf(lang, "cleanup.more_above", &[("count", &above)]),
+            area.y + 1,
+        ),
+        (
+            below,
+            i18n::tf(lang, "cleanup.more_below", &[("count", &below)]),
+            foot - 1,
+        ),
+    ];
+    for (n, text, y) in cues {
+        if n > 0 {
+            put(
+                buf,
+                x0 + 1,
+                y,
+                &format!(" {text} "),
+                w.saturating_sub(1),
+                s.warn,
+            );
         }
     }
 }

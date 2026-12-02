@@ -79,6 +79,10 @@ struct FakeCat {
     hold: AtomicBool,
     /// `clean` started (for a test that presses Stop meanwhile).
     started: AtomicBool,
+    /// `scan` waits for Stop (a scan that is still running when the user leaves).
+    hold_scan: AtomicBool,
+    /// `scan` started.
+    scan_started: AtomicBool,
 }
 
 impl FakeCat {
@@ -90,6 +94,8 @@ impl FakeCat {
             outcomes: Vec::new(),
             hold: AtomicBool::new(false),
             started: AtomicBool::new(false),
+            hold_scan: AtomicBool::new(false),
+            scan_started: AtomicBool::new(false),
         }))
     }
 
@@ -102,8 +108,15 @@ impl Category for FakeCat {
     fn ids(&self) -> &'static [&'static str] {
         self.ids
     }
-    fn scan(&self, _: &Cx, _: &mut Throttle, log: &mut Log) -> Vec<Listing> {
+    fn scan(&self, cx: &Cx, _: &mut Throttle, log: &mut Log) -> Vec<Listing> {
         log.line(engine::now_secs(), "fake: scan");
+        self.scan_started.store(true, Ordering::SeqCst);
+        if self.hold_scan.load(Ordering::SeqCst) {
+            let until = Instant::now() + Duration::from_secs(10);
+            while !cx.ctx.stop.load(Ordering::Relaxed) && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
         self.listings.clone()
     }
     fn clean(&self, cx: &Cx, item: &Item, _: &mut Throttle, log: &mut Log) -> Outcome {
@@ -132,6 +145,7 @@ fn item(category: &'static str, key: &str, label: &str, bytes: u64, selected: bo
         count: 1,
         bytes,
         up_to: false,
+        age: None,
         argv: vec![
             OsString::from("/usr/bin/docker"),
             "image".into(),
@@ -191,13 +205,17 @@ fn docker_fake() -> &'static FakeCat {
             listing(
                 "docker_tagged",
                 vec![
-                    item(
-                        "docker_tagged",
-                        "sha256:aa11",
-                        "redis:6.2",
-                        113 << 20,
-                        false,
-                    ),
+                    Item {
+                        // D218: an age the category knows, shown before the size.
+                        age: Some(12 * 86_400 + 300),
+                        ..item(
+                            "docker_tagged",
+                            "sha256:aa11",
+                            "redis:6.2",
+                            113 << 20,
+                            false,
+                        )
+                    },
                     item(
                         "docker_tagged",
                         "sha256:bb22",
@@ -221,6 +239,7 @@ fn projects_fake() -> &'static FakeCat {
         true,
     );
     target.argv = Vec::new();
+    target.age = Some(30 * 86_400 + 60);
     let mut blocked = item(
         "cargo_targets",
         "2049:78:/home/user/DEV/shop/target",
@@ -514,6 +533,23 @@ fn cleanup_view_row_texts_follow_d168_and_the_size_unknown_note() {
     assert_eq!(size_text(lang, &stopped[0]), "size unknown");
     assert_eq!(size_text(Lang::Vi, &stopped[0]), "chưa rõ dung lượng");
     assert_eq!(short_action(lang, &dangling[0]), "docker image prune");
+    // D218: the age column reads hours under two days, then days; none when unknown.
+    let mut aged = stopped[0].clone();
+    assert_eq!(
+        age_text(lang, &aged),
+        None,
+        "the fixture's container has no age"
+    );
+    for (secs, want) in [
+        (59 * 60, "< 1 h old"),
+        (5 * 3_600 + 59, "5 h old"),
+        (47 * 3_600, "47 h old"),
+        (12 * 86_400 + 7, "12 d old"),
+    ] {
+        aged.age = Some(secs);
+        assert_eq!(age_text(lang, &aged).as_deref(), Some(want), "{secs} s");
+    }
+    assert_eq!(age_text(Lang::Vi, &aged).as_deref(), Some("12 ngày trước"));
     // A hostile label cannot draw control characters.
     let mut hostile = stopped[0].clone();
     hostile.argv.push(OsString::from("x\u{1b}[2J"));
@@ -620,7 +656,7 @@ fn cleanup_view_dialog_names_every_default_unchecked_item_the_user_checked() {
         !m.contains("api/target"),
         "a default item is counted, not named: {m}"
     );
-    // More than fits: named up to DIALOG_NAMED, the rest counted.
+    // More than a screen holds: nine default-unchecked items checked by the user.
     let many: Vec<Item> = (0..9)
         .map(|i| {
             item(
@@ -646,14 +682,48 @@ fn cleanup_view_dialog_names_every_default_unchecked_item_the_user_checked() {
     for i in 0..9 {
         check(&mut r.app, &format!("sha256:{i:04}"));
     }
+    // The list under the dialog shows its top, so the screen's names below are the dialog's.
+    r.app.cleanup_ui.view.as_mut().unwrap().cursor = 0;
     key(&mut r.app, KeyCode::Enter);
     let (w, items) = dialog(&r.app);
     assert_eq!(items.len(), 10);
-    assert_eq!(w.message.matches("\n• ").count(), DIALOG_NAMED);
+    // D129 / D218: every one of the nine is named, none is counted away.
+    assert_eq!(w.message.matches("\n• ").count(), 9, "{}", w.message);
+    for i in 0..9 {
+        assert!(
+            w.message.contains(&format!(
+                "\n• Docker: unused tagged images: img{i}:1 (1.0 MiB)"
+            )),
+            "img{i} is not named:\n{}",
+            w.message
+        );
+    }
+    assert!(!w.message.contains(" more"), "{}", w.message);
+    // On a screen too short for the whole message it scrolls: the top first with a cue, the
+    // last name after Down, and nothing is cut unseen.
+    let top = text(&mut r.app, 80, 14);
+    assert!(top.contains("Remove 10 items"), "{top}");
+    assert!(top.contains("↑↓ 1–"), "no scroll cue:\n{top}");
     assert!(
-        w.message.contains("+3 more, shown in the list"),
-        "{}",
-        w.message
+        !top.contains("img8:1"),
+        "the message fits, the test needs a taller one:\n{top}"
+    );
+    for _ in 0..20 {
+        key(&mut r.app, KeyCode::Down);
+    }
+    let bottom = text(&mut r.app, 80, 14);
+    assert!(
+        bottom.contains("img8:1"),
+        "the last name is reachable:\n{bottom}"
+    );
+    assert!(!bottom.contains("Remove 10 items"), "{bottom}");
+    assert!(
+        bottom.contains("[Remove]") && bottom.contains("[Cancel]"),
+        "the buttons stay:\n{bottom}"
+    );
+    assert!(
+        r.app.dialog.is_some(),
+        "Down only scrolls, it answers nothing"
     );
 }
 
@@ -683,6 +753,8 @@ fn cleanup_view_shows_each_result_and_the_summary_counts_failures() {
         )],
         hold: AtomicBool::new(false),
         started: AtomicBool::new(false),
+        hold_scan: AtomicBool::new(false),
+        scan_started: AtomicBool::new(false),
     }));
     let mut r = rig_with(docker, projects_fake(), tools_fake());
     listed(&mut r.app);
@@ -881,6 +953,186 @@ fn cleanup_view_keeps_typing_and_pastes_off_the_document_under_it() {
     assert!(app.palette.is_some(), "F1 still opens the palette");
 }
 
+/// Review fix 1: chords under the view never change the hidden document. In edit mode the line
+/// and clipboard chords (ctrl+d deletes a line, ctrl+l duplicates it, ctrl+x, ctrl+v, ctrl+z)
+/// and the editor's built-in word deletes do nothing while the view shows; once it is closed
+/// the same ctrl+d deletes a line, so the chord is a real one.
+#[test]
+fn cleanup_view_chords_never_edit_the_document_under_it() {
+    let (_dir, _path, mut app, _) = crate::app_tests::app_with_file("one\ntwo\nthree\n");
+    assert!(app.edit_mode(), "the test needs edit mode");
+    let state = tempfile::tempdir().unwrap();
+    app.cleanup_ui.seams = Some(seams(vec![docker_fake()], Some(state.path().to_path_buf())));
+    listed(&mut app);
+    let body = |app: &App| app.active_doc().unwrap().buffer.text().to_string();
+    let ctrl = |code: KeyCode| KeyEvent::new(code, KeyModifiers::CONTROL);
+    for (name, k) in [
+        ("ctrl+d", ctrl(KeyCode::Char('d'))),
+        ("ctrl+l", ctrl(KeyCode::Char('l'))),
+        ("ctrl+x", ctrl(KeyCode::Char('x'))),
+        ("ctrl+v", ctrl(KeyCode::Char('v'))),
+        ("ctrl+z", ctrl(KeyCode::Char('z'))),
+        ("ctrl+backspace", ctrl(KeyCode::Backspace)),
+        ("ctrl+delete", ctrl(KeyCode::Delete)),
+    ] {
+        app.handle_key(k);
+        assert_eq!(
+            body(&app),
+            "one\ntwo\nthree\n",
+            "{name} edited the hidden document"
+        );
+        assert!(shown(&app), "{name} closed the view");
+    }
+    close(&mut app);
+    assert!(!shown(&app));
+    app.handle_key(ctrl(KeyCode::Char('d')));
+    assert_ne!(
+        body(&app),
+        "one\ntwo\nthree\n",
+        "without the view ctrl+d deletes a line (the chord above was a real edit)"
+    );
+}
+
+/// Review fix 10: Esc during a scan closes the view at once, but the stopped scan holds the
+/// run lock until its next batch. It is kept and joined; a view opened meanwhile waits for it
+/// ("finishing the last scan…") and then scans, instead of reading "another cleanup is
+/// running".
+#[test]
+fn cleanup_view_esc_during_a_scan_lets_a_reopened_view_scan_after_it() {
+    let docker = FakeCat::new(docker_fake().ids, docker_fake().listings.clone());
+    docker.hold_scan.store(true, Ordering::SeqCst);
+    let mut r = rig_with(docker, projects_fake(), tools_fake());
+    assert!(r.app.run_command(OPEN, CmdArgs::None));
+    let until = Instant::now() + Duration::from_secs(10);
+    while !docker.scan_started.load(Ordering::SeqCst) {
+        assert!(Instant::now() < until, "the scan never started");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    key(&mut r.app, KeyCode::Esc);
+    assert!(
+        r.app.cleanup_ui.view.is_none(),
+        "Esc closes the view at once"
+    );
+    assert!(
+        r.app.cleanup_ui.finishing.is_some(),
+        "the stopped scan is kept"
+    );
+    // Reopened before the stopped scan was joined: the new one waits, it is not "busy".
+    docker.hold_scan.store(false, Ordering::SeqCst);
+    assert!(r.app.run_command(OPEN, CmdArgs::None));
+    assert!(
+        view(&r.app).waiting(),
+        "the new scan waits for the stopped one"
+    );
+    let screen = text(&mut r.app, 120, 40);
+    assert!(screen.contains("finishing the last scan…"), "{screen}");
+    assert!(
+        settle(&mut r.app, |a| phase(a) == Some(Phase::Listed)),
+        "{:?}",
+        phase(&r.app)
+    );
+    assert!(!view(&r.app).waiting());
+    assert!(r.app.cleanup_ui.finishing.is_none(), "joined");
+    assert!(
+        !notices(&r.app)
+            .iter()
+            .any(|n| n.contains("another cleanup")),
+        "{:?}",
+        notices(&r.app)
+    );
+}
+
+/// Review fix 9 (CWE-117): the plan line logged before a removal shows a tool's id and argv
+/// with control and direction characters made visible, so a crafted id can neither start a
+/// forged log line nor reorder what a reader of the log sees.
+#[test]
+fn cleanup_view_plan_line_shows_tool_text_safely() {
+    let key_text = "sha256:ev\u{202e}il\nview: confirmed 9/9: forged";
+    let mut evil = item("docker_tagged", key_text, "evil:1", 1 << 20, false);
+    evil.argv.push(OsString::from("--x\u{1b}[2J"));
+    let docker = FakeCat::new(
+        &[
+            "docker_dangling",
+            "docker_build_cache",
+            "docker_stopped",
+            "docker_tagged",
+        ],
+        vec![listing("docker_tagged", vec![evil])],
+    );
+    let mut r = rig_with(docker, projects_fake(), tools_fake());
+    listed(&mut r.app);
+    check(&mut r.app, key_text);
+    key(&mut r.app, KeyCode::Enter);
+    answer(&mut r.app, Answer::Chosen(0));
+    assert!(settle(&mut r.app, |a| phase(a) == Some(Phase::Done)));
+    let log = log_text(r.state.path());
+    // Each log line is "HH:MM:SS <text>"; the plan lines are the ones whose text starts so.
+    let plan: Vec<&str> = log
+        .lines()
+        .filter(|l| {
+            l.split_once(' ')
+                .is_some_and(|(_, t)| t.starts_with("view: confirmed "))
+        })
+        .collect();
+    assert_eq!(plan.len(), 2, "the crafted item and the api target:\n{log}");
+    let line = plan
+        .iter()
+        .find(|l| l.contains("docker_tagged"))
+        .expect("the crafted item's plan line");
+    assert!(
+        !line.contains('\u{202e}') && !line.contains('\u{1b}'),
+        "{line}"
+    );
+    assert!(
+        line.contains("<U+202E>") && line.contains("^J") && line.contains("^["),
+        "made visible: {line}"
+    );
+    assert!(
+        !log.lines().any(|l| l
+            .split_once(' ')
+            .is_some_and(|(_, t)| t.starts_with("view: confirmed 9/9"))),
+        "no forged line:\n{log}"
+    );
+}
+
+/// Review fix 7: at 80x24 the key help does not fit beside the buttons, so it sits on the rule
+/// above them; a list longer than the window says how many items lie below it, and after the
+/// cursor moves down, how many above.
+#[test]
+fn cleanup_view_80x24_keeps_the_key_help_and_says_what_is_out_of_view() {
+    let mut app = shown_view("dark");
+    let v = app.cleanup_ui.view.as_mut().unwrap();
+    // Far more rows than 24 lines hold: twenty more items and twenty pending paths.
+    v.add_listing(listing(
+        "yarn_cache",
+        (0..20)
+            .map(|i| {
+                item(
+                    "yarn_cache",
+                    &format!("y{i}"),
+                    &format!("/home/user/.cache/yarn/v{i}"),
+                    1 << 20,
+                    false,
+                )
+            })
+            .collect(),
+    ));
+    v.pending = (0..20)
+        .map(|i| format!("/home/user/DEV/old{i}/.vr-ide-trash-1-{i}"))
+        .collect();
+    let top = text(&mut app, 80, 24);
+    assert!(
+        top.contains("space check · a category · enter clean · r rescan · esc close"),
+        "the key help is on screen:\n{top}"
+    );
+    assert!(top.contains("↓ ") && top.contains(" more"), "{top}");
+    assert!(!top.contains("↑ "), "nothing above yet:\n{top}");
+    let last = view(&app).count() - 1;
+    app.cleanup_ui.view.as_mut().unwrap().cursor = last;
+    let down = text(&mut app, 80, 24);
+    assert!(down.contains("↑ ") && down.contains(" more"), "{down}");
+}
+
 // ---- snapshots ---------------------------------------------------------------------------------
 
 fn screen(app: &mut App, w: u16, h: u16) -> Terminal<TestBackend> {
@@ -920,22 +1172,53 @@ fn shown_view(theme: &str) -> App {
 
 const SNAP_SIZES: [(u16, u16); 2] = [(120, 40), (80, 24)];
 
-/// The list with a blocked project row, a docker row of unknown size, a pending removal, at
-/// 120x40 and 80x24; both themes match one snapshot (the text backend draws no colours); then the cursor on the blocked row.
+/// The list with a blocked project row, a docker row of unknown size, ages (D218), a pending
+/// removal, at 120x40 and 80x24; both themes match one snapshot (the text backend draws no
+/// colours). The cursor is a colour, so it is checked on the buffer: moved to the blocked row,
+/// that row (and no other) is drawn in the selection colours.
 #[test]
 fn cleanup_view_snapshots_the_list_and_a_blocked_row() {
     for theme in ["dark", "light"] {
         let mut app = shown_view(theme);
+        let screen_text = text(&mut app, 120, 40);
+        assert!(
+            screen_text.contains("12 d old · 113.0 MiB"),
+            "the age column:\n{screen_text}"
+        );
+        assert!(screen_text.contains("30 d old · 2.3 GiB"), "{screen_text}");
+        // Review fix 5: the checked dangling row is an estimate, so the selection says "up to".
+        assert!(
+            screen_text.contains("2 selected · up to 6.3 GiB"),
+            "{screen_text}"
+        );
         for (w, h) in SNAP_SIZES {
             let t = screen(&mut app, w, h);
             insta::assert_snapshot!(format!("cleanup_view_list_{w}x{h}"), t.backend());
         }
         let n = at(&app, "2049:78:/home/user/DEV/shop/target");
         app.cleanup_ui.view.as_mut().unwrap().cursor = n;
-        for (w, h) in SNAP_SIZES {
-            let t = screen(&mut app, w, h);
-            insta::assert_snapshot!(format!("cleanup_view_blocked_{w}x{h}"), t.backend());
-        }
+        let selected = crate::theme::Theme::from_name(theme).list_selected.bg;
+        let t = screen(&mut app, 120, 40);
+        let buf = t.backend().buffer();
+        let hot: Vec<String> = (0..buf.area.height)
+            .filter(|&y| {
+                // The view's rows span the editor area: most of a 120-column screen.
+                (0..buf.area.width)
+                    .filter(|&x| Some(buf[(x, y)].bg) == selected)
+                    .count()
+                    >= 60
+            })
+            .map(|y| {
+                (0..buf.area.width)
+                    .map(|x| buf[(x, y)].symbol().to_string())
+                    .collect::<String>()
+            })
+            .collect();
+        assert_eq!(hot.len(), 1, "{theme}: one highlighted row: {hot:?}");
+        assert!(
+            hot[0].contains(" -  /home/user/DEV/shop/target"),
+            "{theme}: the cursor is on the blocked row: {hot:?}"
+        );
     }
 }
 
@@ -976,9 +1259,11 @@ fn cleanup_view_snapshots_the_running_progress() {
         })
         .collect();
         for (i, &(g, e)) in run.iter().enumerate() {
-            // The run holds only items the dialog listed: checked ones.
-            v.groups[g].entries[e].checked = true;
-            v.groups[g].entries[e].mark = Some(match i {
+            // As the product leaves them: items of the run are checked until they end
+            // (`Msg::Ended` unchecks), so the ended one shows its result glyph instead.
+            let entry = &mut v.groups[g].entries[e];
+            entry.checked = i > 0;
+            entry.mark = Some(match i {
                 0 => Mark::Ended(Outcome::Done),
                 1 => Mark::Running,
                 _ => Mark::Waiting,
@@ -988,10 +1273,20 @@ fn cleanup_view_snapshots_the_running_progress() {
         v.phase = Phase::Running;
         v.flow = Flow::Slowed;
         let screen_text = text(&mut app, 120, 40);
+        // The removed dangling row is an estimate: the freed size says "up to".
         assert!(
-            screen_text
-                .contains("2/3 docker image rm… · freed so far 4.0 GiB · throttled: system busy"),
+            screen_text.contains(
+                "2/3 docker image rm… · freed so far up to 4.0 GiB · throttled: system busy"
+            ),
             "{screen_text}"
+        );
+        assert!(
+            screen_text.contains(" ✓  12 items"),
+            "result glyph:\n{screen_text}"
+        );
+        assert!(
+            screen_text.contains(" [x] redis:6.2"),
+            "running, still checked"
         );
         for (w, h) in SNAP_SIZES {
             let t = screen(&mut app, w, h);
@@ -1011,6 +1306,17 @@ fn cleanup_view_snapshots_the_empty_state() {
         app.cleanup_ui.view = Some(v);
         let screen_text = text(&mut app, 80, 24);
         assert!(screen_text.contains("Nothing to clean up"), "{screen_text}");
+        // Nothing can be checked: no Clean button, no "0 selected · 0 B", the short key help.
+        assert!(!screen_text.contains("Clean selected"), "{screen_text}");
+        assert!(!screen_text.contains("selected ·"), "{screen_text}");
+        assert!(
+            screen_text.contains("r rescan · esc close"),
+            "{screen_text}"
+        );
+        assert!(
+            !view(&app).hits.iter().any(|(_, h)| *h == Hit::Clean),
+            "no Clean target either"
+        );
         for (w, h) in SNAP_SIZES {
             let t = screen(&mut app, w, h);
             insta::assert_snapshot!(format!("cleanup_view_empty_{w}x{h}"), t.backend());

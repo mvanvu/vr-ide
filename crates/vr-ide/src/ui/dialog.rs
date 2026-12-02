@@ -2,7 +2,8 @@
 //! text input). They know nothing about the app; the owner turns an [`Outcome`] into an action.
 //!
 //! Built-in keys (like the palette's, not in the keymap): Left/Right/Tab/Shift+Tab move between
-//! buttons, Enter chooses or submits, Esc cancels, the usual line-editing keys edit the input.
+//! buttons, Enter chooses or submits, Esc cancels, the usual line-editing keys edit the input;
+//! Up/Down, PageUp/PageDown and the wheel scroll a confirm message taller than the screen.
 
 use crossterm::event::{
     KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
@@ -13,6 +14,9 @@ use ratatui::text::Span;
 
 use crate::i18n::{Lang, t};
 use crate::theme::Theme;
+
+/// Rows PageUp / PageDown move a confirm message that is taller than the screen.
+const SCROLL_PAGE: usize = 5;
 
 /// What a key, click or paste did to a dialog.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -158,6 +162,9 @@ pub struct ConfirmDialog {
     pub selected: usize,
     /// A last line of the message in the secondary colour (what else the answer implies).
     pub note: Option<String>,
+    /// First message row shown when the message is taller than the screen allows (Up/Down,
+    /// PageUp/PageDown, the wheel); kept in range by the renderer.
+    pub scroll: usize,
     /// Screen areas of the buttons in the last frame (mouse hit test).
     pub button_areas: Vec<Rect>,
 }
@@ -171,6 +178,7 @@ impl ConfirmDialog {
             selected: 0,
             note: None,
             button_areas: Vec::new(),
+            scroll: 0,
         }
     }
 
@@ -188,6 +196,11 @@ impl ConfirmDialog {
             KeyCode::Left | KeyCode::BackTab | KeyCode::Tab => {
                 self.selected = (self.selected + n - 1) % n;
             }
+            // A message taller than the screen scrolls; the buttons stay where they are.
+            KeyCode::Up => self.scroll = self.scroll.saturating_sub(1),
+            KeyCode::Down => self.scroll = self.scroll.saturating_add(1),
+            KeyCode::PageUp => self.scroll = self.scroll.saturating_sub(SCROLL_PAGE),
+            KeyCode::PageDown => self.scroll = self.scroll.saturating_add(SCROLL_PAGE),
             _ => {}
         }
         Outcome::Pending
@@ -195,6 +208,17 @@ impl ConfirmDialog {
 
     /// A left click on a button (as drawn in the last frame) chooses it.
     pub fn handle_mouse(&mut self, ev: &MouseEvent) -> Outcome {
+        match ev.kind {
+            MouseEventKind::ScrollUp => {
+                self.scroll = self.scroll.saturating_sub(1);
+                return Outcome::Pending;
+            }
+            MouseEventKind::ScrollDown => {
+                self.scroll = self.scroll.saturating_add(1);
+                return Outcome::Pending;
+            }
+            _ => {}
+        }
         if ev.kind != MouseEventKind::Down(MouseButton::Left) {
             return Outcome::Pending;
         }
@@ -393,18 +417,38 @@ impl DialogWidget {
             Buttons(Vec<usize>),
         }
         let mut rows: Vec<Row> = Vec::new();
+        let max_rows = usize::from(area.height.saturating_sub(2)).max(1);
+        let mut confirm_scroll = 0usize;
         match &*self {
             DialogWidget::Confirm(d) => {
+                let mut text: Vec<Row> = Vec::new();
                 for l in wrap_text(&d.message, inner_w) {
-                    rows.push(Row::Text(l, ratatui::style::Style::default()));
+                    text.push(Row::Text(l, ratatui::style::Style::default()));
                 }
                 if let (Some(note), Some(fg)) = (&d.note, theme.note.fg) {
                     for l in wrap_text(note, inner_w) {
-                        rows.push(Row::Text(l, ratatui::style::Style::default().fg(fg)));
+                        text.push(Row::Text(l, ratatui::style::Style::default().fg(fg)));
                     }
                 }
+                let buttons = button_rows(&d.buttons, inner_w);
+                // A message taller than the screen scrolls (never cut unseen): a window of it
+                // and one cue row with the lines shown; the blank row and the buttons stay.
+                let room = max_rows.saturating_sub(1 + buttons.len());
+                let total = text.len();
+                if total > room && room >= 2 {
+                    let shown = room - 1;
+                    let top = d.scroll.min(total - shown);
+                    confirm_scroll = top;
+                    rows.extend(text.into_iter().skip(top).take(shown));
+                    rows.push(Row::Text(
+                        format!("↑↓ {}–{}/{total}", top + 1, top + shown),
+                        theme.dim,
+                    ));
+                } else {
+                    rows.extend(text);
+                }
                 rows.push(Row::Text(String::new(), ratatui::style::Style::default()));
-                for r in button_rows(&d.buttons, inner_w) {
+                for r in buttons {
                     rows.push(Row::Buttons(r));
                 }
             }
@@ -424,7 +468,6 @@ impl DialogWidget {
             }
         }
         // On a short screen the input and the buttons stay: message rows go first.
-        let max_rows = usize::from(area.height.saturating_sub(2)).max(1);
         while rows.len() > max_rows {
             match rows.iter().position(|r| matches!(r, Row::Text(..))) {
                 Some(i) => {
@@ -488,6 +531,7 @@ impl DialogWidget {
             }
         }
         if let DialogWidget::Confirm(d) = self {
+            d.scroll = confirm_scroll;
             button_areas.sort_by_key(|(b, _)| *b);
             d.button_areas = button_areas.into_iter().map(|(_, r)| r).collect();
         }

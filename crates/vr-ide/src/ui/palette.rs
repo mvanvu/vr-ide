@@ -481,7 +481,7 @@ fn cut_keeping(
 }
 
 /// `text` cut to `cells` keeping its end, starting with "…" when cut.
-fn keep_end(text: &str, cells: usize) -> String {
+pub(crate) fn keep_end(text: &str, cells: usize) -> String {
     if Span::raw(text).width() <= cells {
         return text.to_string();
     }
