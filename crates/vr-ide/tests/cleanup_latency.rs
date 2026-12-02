@@ -7,16 +7,22 @@
 //!
 //! The engine's own pieces carry the load, as a pass runs them: a worker thread lowered with
 //! `prio::lower_current_thread` walking the tree with `fsx::walk`, and a child started with
-//! `prio::command` / `prio::run` (nice 19, idle IO class). The walk is deliberately unpaced
-//! (no input pause, no PSI throttle): the worst case, where only the low priority protects
-//! the UI thread. Gate: p95 during <= 1.10 x idle p95, or p95 during <= 16 ms.
+//! `prio::command` / `prio::run` (nice 19, idle IO class). Two loaded runs, each gated:
+//! - unpaced: no input pause, no PSI throttle; the worst case, where only the low priority
+//!   protects the UI thread;
+//! - throttled: the walk is paced by the product's `cleanup::throttle::Throttle` (real clock,
+//!   real PSI probes) whose input counter the typist bumps on every key, as the window does.
+//!
+//! Gate for each: p95 during <= 1.10 x idle p95, or p95 during <= 16 ms.
 
 use std::ffi::OsString;
 use std::fs;
+use std::io;
 use std::io::Write;
-use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
@@ -27,7 +33,8 @@ use vr_config::{Keymap, Settings};
 use vr_ide::app::App;
 use vr_ide::cleanup::fsx::{self, WalkOpts};
 use vr_ide::cleanup::prio::{self, ChildEnd};
-use vr_ide::cleanup::throttle::{Gate, Pace};
+use vr_ide::cleanup::probe::{Psi, RealClock, SysProbes};
+use vr_ide::cleanup::throttle::{Flow, Gate, Pace, Throttle};
 use vr_ide::clipboard::MemoryClipboard;
 use vr_ide::event_loop::{StepState, step};
 use vr_ide::frontend::{CursorShape, Frontend};
@@ -42,15 +49,16 @@ const TREE_DIRS: usize = 200;
 const TREE_SUBDIRS: usize = 5;
 const TREE_FILES: usize = 199;
 const ABS_GATE: Duration = Duration::from_millis(16);
+const PASS_LIMIT: Duration = Duration::from_secs(300);
 
 #[derive(Default)]
 struct NullFrontend;
 
 impl Frontend for NullFrontend {
-    fn set_title(&mut self, _: &str) -> std::io::Result<()> {
+    fn set_title(&mut self, _: &str) -> io::Result<()> {
         Ok(())
     }
-    fn set_cursor_shape(&mut self, _: CursorShape) -> std::io::Result<()> {
+    fn set_cursor_shape(&mut self, _: CursorShape) -> io::Result<()> {
         Ok(())
     }
     fn set_ime_area(&mut self, _: Option<Rect>) {}
@@ -78,7 +86,7 @@ fn stats(mut v: Vec<Duration>) -> Stats {
 
 fn show(name: &str, s: &Stats) {
     println!(
-        "{name:>7}: p50 {:>8.3} ms  p95 {:>8.3} ms  max {:>8.3} ms",
+        "{name:>10}: p50 {:>8.3} ms  p95 {:>8.3} ms  max {:>8.3} ms",
         ms(s.p50),
         ms(s.p95),
         ms(s.max)
@@ -87,6 +95,17 @@ fn show(name: &str, s: &Stats) {
 
 fn ms(d: Duration) -> f64 {
     d.as_secs_f64() * 1000.0
+}
+
+fn gate(name: &str, idle: &Stats, during: &Stats) {
+    let limit = idle.p95.mul_f64(1.10);
+    assert!(
+        during.p95 <= limit || during.p95 <= ABS_GATE,
+        "{name}: p95 {:.3} ms exceeds 1.10 x idle p95 ({:.3} ms) and the {} ms floor",
+        ms(during.p95),
+        ms(limit),
+        ABS_GATE.as_millis()
+    );
 }
 
 fn make_buffer(path: &Path) {
@@ -109,23 +128,139 @@ fn make_tree(root: &Path) {
     }
 }
 
-/// Counts batches and ends the walk when `stop` is set.
-struct CountingPace {
+/// Counts batches, ends the walk when `stop` is set, then defers to the pass's own pacing.
+struct Counted {
+    /// `None`: unpaced.
+    throttle: Option<Throttle>,
     stop: Arc<AtomicBool>,
     batches: Arc<AtomicUsize>,
 }
 
-impl Pace for CountingPace {
+impl Pace for Counted {
     fn batch(&mut self) -> Gate {
         self.batches.fetch_add(1, Ordering::Relaxed);
         if self.stop.load(Ordering::Relaxed) {
-            Gate::Stop
-        } else {
-            Gate::Go
+            return Gate::Stop;
+        }
+        self.throttle.as_mut().map_or(Gate::Go, |t| t.batch())
+    }
+    fn unlinked(&mut self, n: usize) -> Gate {
+        self.throttle.as_mut().map_or(Gate::Go, |t| t.unlinked(n))
+    }
+}
+
+impl Counted {
+    fn flow(&self) -> Option<Flow> {
+        self.throttle.as_ref().map(|t| t.flow())
+    }
+}
+
+/// A throttle as a pass builds it (real clock, real PSI probes), fed by the typist's counter.
+/// A zero baseline skips the 2 s baseline read; the machine's own pressure then counts as rise.
+fn real_throttle(input: &Arc<AtomicU64>, stop: &Arc<AtomicBool>) -> Throttle {
+    Throttle::with_baseline(
+        Arc::new(RealClock),
+        Arc::new(SysProbes::new()),
+        input.clone(),
+        stop.clone(),
+        Instant::now() + PASS_LIMIT,
+        Psi {
+            io: Some(0.0),
+            cpu: Some(0.0),
+        },
+    )
+}
+
+struct LoadReport {
+    batches: usize,
+    walks: usize,
+    /// The throttle's flow when the walk ended (`None`: unpaced).
+    flow: Option<Flow>,
+    child: io::Result<ChildEnd>,
+}
+
+/// The scan worker and the busy child. Dropping it (also on a panic) sets Stop and joins both
+/// threads, so no child outlives the test.
+struct Load {
+    stop: Arc<AtomicBool>,
+    batches: Arc<AtomicUsize>,
+    walks: Arc<AtomicUsize>,
+    walker: Option<JoinHandle<Option<Flow>>>,
+    child: Option<JoinHandle<io::Result<ChildEnd>>>,
+}
+
+impl Load {
+    /// `input`: `Some` paces the walk with a real [`Throttle`] on that counter.
+    fn start(tree: PathBuf, input: Option<Arc<AtomicU64>>) -> Load {
+        let stop = Arc::new(AtomicBool::new(false));
+        let batches = Arc::new(AtomicUsize::new(0));
+        let walks = Arc::new(AtomicUsize::new(0));
+        let walker = {
+            let (stop, batches, walks) = (stop.clone(), batches.clone(), walks.clone());
+            std::thread::spawn(move || {
+                prio::lower_current_thread();
+                let mut pace = Counted {
+                    throttle: input.map(|i| real_throttle(&i, &stop)),
+                    stop: stop.clone(),
+                    batches,
+                };
+                while !stop.load(Ordering::Relaxed) {
+                    let sum = fsx::walk(&tree, &WalkOpts::default(), &mut pace).unwrap();
+                    if !sum.partial {
+                        walks.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                pace.flow()
+            })
+        };
+        let child = {
+            let stop = stop.clone();
+            std::thread::spawn(move || {
+                let argv: Vec<OsString> = ["sh", "-c", "while :; do :; done"]
+                    .iter()
+                    .map(OsString::from)
+                    .collect();
+                let mut cmd = prio::command(&argv, PASS_LIMIT);
+                let dog = Watchdog::new();
+                let deadline = Instant::now() + PASS_LIMIT;
+                prio::run(&dog, &mut cmd, deadline, &|| stop.load(Ordering::Relaxed))
+            })
+        };
+        Load {
+            stop,
+            batches,
+            walks,
+            walker: Some(walker),
+            child: Some(child),
         }
     }
-    fn unlinked(&mut self, _: usize) -> Gate {
-        Gate::Go
+
+    fn batches(&self) -> usize {
+        self.batches.load(Ordering::Relaxed)
+    }
+
+    fn finish(mut self) -> LoadReport {
+        self.stop.store(true, Ordering::Relaxed);
+        let flow = self.walker.take().unwrap().join().unwrap();
+        let child = self.child.take().unwrap().join().unwrap();
+        LoadReport {
+            batches: self.batches(),
+            walks: self.walks.load(Ordering::Relaxed),
+            flow,
+            child,
+        }
+    }
+}
+
+impl Drop for Load {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(w) = self.walker.take() {
+            let _ = w.join();
+        }
+        if let Some(c) = self.child.take() {
+            let _ = c.join();
+        }
     }
 }
 
@@ -134,6 +269,8 @@ struct Typist {
     frontend: NullFrontend,
     state: StepState,
     app: App,
+    /// Bumped on every key, as the window's input count is.
+    input: Arc<AtomicU64>,
 }
 
 impl Typist {
@@ -150,12 +287,14 @@ impl Typist {
             frontend: NullFrontend,
             state: StepState::default(),
             app,
+            input: Arc::new(AtomicU64::new(0)),
         };
         t.press('x'); // the first frame
         t
     }
 
     fn press(&mut self, c: char) -> Duration {
+        self.input.fetch_add(1, Ordering::Relaxed);
         let key = Event::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
         let t0 = Instant::now();
         step(
@@ -193,6 +332,32 @@ impl Typist {
             .map(|c| c.symbol())
             .collect()
     }
+
+    /// A loaded run: the load starts, settles for 500 ms, the keys are timed, the load ends.
+    fn loaded(&mut self, tree: &Path, throttled: bool) -> (Stats, LoadReport, usize) {
+        let load = Load::start(tree.to_path_buf(), throttled.then(|| self.input.clone()));
+        std::thread::sleep(Duration::from_millis(500));
+        let before = load.batches();
+        let during = stats(self.run());
+        let in_run = load.batches() - before;
+        (during, load.finish(), in_run)
+    }
+}
+
+fn report(name: &str, s: &Stats, r: &LoadReport, in_run: usize) {
+    show(name, s);
+    println!(
+        "{name:>10}: walk batches {} ({in_run} during the keys), full walks {}, throttle flow {:?}",
+        r.batches, r.walks, r.flow
+    );
+}
+
+fn child_ended_by_stop(name: &str, r: &LoadReport) {
+    assert!(
+        matches!(r.child, Ok(ChildEnd::Ended { by_stop: true, .. })),
+        "{name}: the busy child was not ended by Stop (leak): {:?}",
+        r.child
+    );
 }
 
 #[test]
@@ -211,74 +376,24 @@ fn typing_latency_during_a_scan_and_a_busy_child_stays_within_the_gate() {
         "the typed keys did not reach the buffer: the test does not exercise the editor"
     );
 
-    // The load: the scan worker and the CPU-busy child, both started the way a pass does.
-    let stop = Arc::new(AtomicBool::new(false));
-    let batches = Arc::new(AtomicUsize::new(0));
-    let walks = Arc::new(AtomicUsize::new(0));
-    let walker = {
-        let (stop, batches, walks, tree) = (stop.clone(), batches.clone(), walks.clone(), tree);
-        std::thread::spawn(move || {
-            prio::lower_current_thread();
-            let mut pace = CountingPace {
-                stop: stop.clone(),
-                batches,
-            };
-            while !stop.load(Ordering::Relaxed) {
-                let sum = fsx::walk(&tree, &WalkOpts::default(), &mut pace).unwrap();
-                if !sum.partial {
-                    walks.fetch_add(1, Ordering::Relaxed);
-                }
-            }
-        })
-    };
-    let end: Arc<Mutex<Option<ChildEnd>>> = Arc::new(Mutex::new(None));
-    let child = {
-        let (stop, end) = (stop.clone(), end.clone());
-        std::thread::spawn(move || {
-            let argv: Vec<OsString> = ["sh", "-c", "while :; do :; done"]
-                .iter()
-                .map(OsString::from)
-                .collect();
-            let mut cmd = prio::command(&argv, Duration::from_secs(300));
-            let dog = Watchdog::new();
-            let deadline = Instant::now() + Duration::from_secs(300);
-            let r = prio::run(&dog, &mut cmd, deadline, &|| stop.load(Ordering::Relaxed));
-            *end.lock().unwrap() = r.ok();
-        })
-    };
-    // The load is in place before the first timed key.
-    std::thread::sleep(Duration::from_millis(500));
-    let before = batches.load(Ordering::Relaxed);
-
-    let during = stats(typist.run());
-
-    let scanned = batches.load(Ordering::Relaxed) - before;
-    stop.store(true, Ordering::Relaxed);
-    walker.join().unwrap();
-    child.join().unwrap();
-    let child_end = *end.lock().unwrap();
+    let (unpaced, unpaced_report, unpaced_run) = typist.loaded(&tree, false);
+    let (throttled, throttled_report, throttled_run) = typist.loaded(&tree, true);
 
     show("idle", &idle);
-    show("during", &during);
-    println!(
-        "load: {scanned} walk batches during the run, {} full 200k walks finished",
-        walks.load(Ordering::Relaxed)
-    );
+    report("unpaced", &unpaced, &unpaced_report, unpaced_run);
+    report("throttled", &throttled, &throttled_report, throttled_run);
 
+    child_ended_by_stop("unpaced", &unpaced_report);
+    child_ended_by_stop("throttled", &throttled_report);
     assert!(
-        matches!(child_end, Some(ChildEnd::Ended { by_stop: true, .. })),
-        "the busy child was not ended by Stop (leak): {child_end:?}"
+        unpaced_run > 0,
+        "the unpaced scan made no progress while typing: no load was applied"
     );
     assert!(
-        scanned > 0,
-        "the scan made no progress while typing: no load was applied"
+        throttled_report.flow == Some(Flow::PausedInput) || throttled_run < unpaced_run,
+        "the throttle was not in the loop: flow {:?}, batches {throttled_run} vs {unpaced_run}",
+        throttled_report.flow
     );
-    let limit = idle.p95.mul_f64(1.10);
-    assert!(
-        during.p95 <= limit || during.p95 <= ABS_GATE,
-        "p95 during load {:.3} ms exceeds 1.10 x idle p95 ({:.3} ms) and the {} ms floor",
-        ms(during.p95),
-        ms(limit),
-        ABS_GATE.as_millis()
-    );
+    gate("unpaced", &idle, &unpaced);
+    gate("throttled", &idle, &throttled);
 }
