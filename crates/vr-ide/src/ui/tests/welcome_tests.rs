@@ -1971,6 +1971,23 @@ fn w1_pink(theme: &Theme) -> Option<Color> {
     }
 }
 
+/// The card's orange in `theme`: the warning colour, index 208 on the dark ANSI theme (U-7).
+fn w1_orange(theme: &Theme) -> Option<Color> {
+    match theme.warning.fg {
+        Some(Color::Yellow) if theme.dim.fg == Some(Color::DarkGray) => Some(Color::Indexed(208)),
+        other => other,
+    }
+}
+
+/// The good-hours range colour (U-7): 248 on the dark ANSI theme, 240 on the light one.
+fn w1_hour_span(theme: &Theme) -> Option<Color> {
+    match theme.dim.fg {
+        Some(Color::DarkGray) => Some(Color::Indexed(248)),
+        Some(Color::Gray) => Some(Color::Indexed(240)),
+        _ => w1_dim(theme),
+    }
+}
+
 #[test]
 fn w1_every_element_wears_the_style_of_the_image_in_every_theme() {
     use ratatui::style::Modifier;
@@ -2113,8 +2130,8 @@ fn w1_every_element_wears_the_style_of_the_image_in_every_theme() {
         assert_eq!(Some(cell("Tiết").fg), dim, "{}", tag("Tiết"));
         assert_eq!(Some(cell("Tiểu tuyết").fg), text, "{}", tag("Tiểu tuyết"));
         let warn = cell("Chu Tước Hắc Đạo").fg;
-        assert_eq!(Some(warn), theme.warning.fg, "{}", tag("spirit"));
-        assert_eq!(Some(cell("(xấu)").fg), theme.warning.fg, "{}", tag("star"));
+        assert_eq!(Some(warn), w1_orange(&theme), "{}", tag("spirit"));
+        assert_eq!(Some(cell("(xấu)").fg), w1_orange(&theme), "{}", tag("star"));
         assert_eq!(Some(cell("tuổi").fg), dim, "{}", tag("tuổi"));
         assert_eq!(cell("Chính Nam").fg, text.unwrap(), "{}", tag("Chính Nam"));
         // Good hours: a box of its own fill, the name bright, the hours muted; the half-block
@@ -2138,7 +2155,7 @@ fn w1_every_element_wears_the_style_of_the_image_in_every_theme() {
         let (hx, hy) = w1_find(buf, "23-1");
         assert_eq!(
             (buf[(hx, hy)].fg, buf[(hx, hy)].bg),
-            (dim.unwrap(), box_bg),
+            (w1_hour_span(&theme).unwrap(), box_bg),
             "{}",
             tag("hours")
         );
