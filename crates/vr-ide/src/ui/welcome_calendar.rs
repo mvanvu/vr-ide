@@ -100,7 +100,7 @@ pub(super) fn date_line(date: Date, day: Option<&Day>, w: u16) -> Option<String>
             let lunar = lunar_text(&day.lunar);
             let short = format!("{}/{}", day.lunar.day, day.lunar.month);
             vec![
-                format!("{} {solar}  ÂL {lunar}", day.weekday.name()),
+                format!("{} {solar}  ÂL {lunar}", weekday_title(day.weekday)),
                 format!("{} {solar}  ÂL {lunar}", weekday_short(day.weekday)),
                 format!("{solar}  ÂL {short}"),
                 solar,

@@ -917,10 +917,10 @@ fn the_calendar_block_shows_the_day_by_priority_at_120x40() {
         // drops parts from the bottom, 02_ui-spec-w1.md, D177).
         let mut want = vec![
             "CALENDAR".to_string(),
-            "Month 1 · 2025".to_string(),
+            "Tháng 1 · 2025".to_string(),
             "Thứ Tư".to_string(),
-            "Solar 01/01/2025".to_string(),
-            "Lunar 2/12".to_string(),
+            "Dương lịch 01/01/2025".to_string(),
+            "Âm lịch 2/12".to_string(),
             "Ngày   Canh Ngọ".to_string(),
             "Tháng  Đinh Sửu".to_string(),
             "Năm    Giáp Thìn".to_string(),
@@ -958,7 +958,7 @@ fn the_calendar_block_has_a_compact_form_at_80x24() {
         for w in [
             "CALENDAR",
             "Thứ Tư 01/01/2025",
-            "Lunar 2/12",
+            "Âm lịch 2/12",
             "Tháng Đinh Sửu",
             "Tiết Đông chí",
         ] {
@@ -1049,7 +1049,7 @@ fn the_block_follows_the_date_when_the_day_changes() {
         "{first}"
     );
     assert!(second.contains("Thứ Năm"), "{second}");
-    assert!(second.contains("Lunar 3/12"), "{second}");
+    assert!(second.contains("Âm lịch 3/12"), "{second}");
 }
 
 #[test]
@@ -1418,7 +1418,7 @@ fn five_workspaces_at_120x40_still_get_the_month_page() {
             t.backend()
         );
         let rows = lines(&mut app, 120, 40);
-        let head = if lang == Lang::Vi { "T2 " } else { "Mo " };
+        let head = "T2 ";
         // The page has priority over the recent files (D177): they leave first, four workspaces
         // are left out and the rule says so.
         let more_w = if lang == Lang::Vi {
@@ -1649,7 +1649,7 @@ fn the_page_has_priority_over_the_recent_files() {
     assert!((rule + 1..=rule + 2).contains(&hero), "{screen}");
     let head = rows
         .iter()
-        .position(|r| left(r).trim_start().starts_with("Mo"))
+        .position(|r| left(r).trim_start().starts_with("T2"))
         .unwrap();
     assert!((hero + 3..=hero + 4).contains(&head), "{screen}");
     assert!(!screen.contains("RECENT"), "{screen}");
@@ -2282,23 +2282,15 @@ fn w1_the_strip_at_80x24_follows_the_page_order_and_styles() {
         let rows = lines(&mut app, 80, 24);
         let right = right_part(&rows, 41);
         let top = right.iter().position(|r| r.contains("CALENDAR")).unwrap();
-        let lunar = if lang == Lang::Vi {
-            "Âm lịch"
-        } else {
-            "Lunar"
-        };
-        let month = if lang == Lang::Vi {
-            "Tháng 12 · 2026"
-        } else {
-            "Month 12 · 2026"
-        };
+        let lunar = "Âm lịch";
+        let month = "Tháng 12 · 2026";
         // Title and month, the one-row head, the month and year, the week (heading, solar,
         // lunar), Tiết: the page's order down to where the rows end; the rest leaves.
         let want = [
             vec!["CALENDAR".to_string(), month.to_string()],
             vec![format!("Thứ Ba 01/12/2026 · {lunar} 23/10")],
             vec!["Ngày Kỷ Dậu · Tháng Kỷ Hợi".to_string()],
-            vec![if lang == Lang::Vi { "T2" } else { "Mo" }.to_string()],
+            vec!["T2".to_string()],
             vec!["1    2    3".to_string()],
             vec!["23   24   25".to_string()],
             vec!["Tiết Tiểu tuyết · Trực Khai".to_string()],
@@ -2889,11 +2881,7 @@ fn lunar_month_boundary_in_the_two_row_grid_en_and_vi() {
         let screen = rows.join("\n");
         assert!(screen.contains("●1/11"), "{screen}");
         assert!(screen.contains("○15"), "{screen}");
-        let legend = if lang == Lang::Vi {
-            "trăng non"
-        } else {
-            "new moon"
-        };
+        let legend = "trăng non";
         assert!(screen.contains(legend), "{screen}");
     }
     set_today(TEST_TODAY);
@@ -2943,11 +2931,7 @@ fn tet_week_shows_1_1_and_the_lunar_days_around_it() {
             "{screen}"
         );
         // Hero: the lunar date of the day, 1/1; Saturday.
-        let lunar = if lang == Lang::Vi {
-            "Âm lịch 1/1"
-        } else {
-            "Lunar 1/1"
-        };
+        let lunar = "Âm lịch 1/1";
         assert!(screen.contains(lunar), "{screen}");
         assert!(screen.contains("Thứ Bảy"), "{screen}");
     }
@@ -3020,12 +3004,7 @@ fn the_narrowest_strip_is_28_wide_and_keeps_the_label_and_the_week() {
         let right = right_part(&rows, 41).join("\n");
         assert!(right.contains("CALENDAR"), "{right}");
         for d in ["T2", "T7", "CN"] {
-            if lang == Lang::Vi {
-                assert!(right.contains(d), "{right}");
-            }
-        }
-        if lang == Lang::En {
-            assert!(right.contains("Mo") && right.contains("Su"), "{right}");
+            assert!(right.contains(d), "{right}");
         }
     }
     set_today(TEST_TODAY);

@@ -4,7 +4,7 @@ expression: t.backend()
 ---
 " /home/user/DEV/vr-ide                          │ AI                            "
 " vr-ide v0.1.0                                  │ Agent 1/1                     "
-" Thứ tư 01/01/2025  ÂL 2/12/2024                │ T^[]52;c;ZXZpbA==^G running d…"
+" Thứ Tư 01/01/2025  ÂL 2/12/2024                │ T^[]52;c;ZXZpbA==^G running d…"
 "  + AI session   ctrl+f12                       │ model m^[[2J<U+202E>          "
 " CPU                                          — │ event  init claude-opus-4-1-2…"
 " RAM ░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░ —    — │ say    clear^[[2J^[[H then <U…"
