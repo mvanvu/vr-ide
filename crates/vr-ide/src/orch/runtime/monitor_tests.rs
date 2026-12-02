@@ -443,10 +443,14 @@ fn leader_views_starting_while_stages_stop_never_deadlock_the_monitor() {
     let views = {
         let (env, quit) = (Arc::clone(&env), Arc::clone(&quit));
         std::thread::spawn(move || {
-            let mut n = 1000;
+            // A few tab numbers over and over: each start inserts a fresh grant (so its baseline
+            // takes the store again) without growing the grant map; a yield per round leaves
+            // the monitor thread its turn at the desk.
+            let mut n = 0;
             while !quit.load(Ordering::SeqCst) {
-                env.start_leader_view(n, None);
-                n += 1;
+                env.start_leader_view(1000 + n, None);
+                n = (n + 1) % 8;
+                std::thread::yield_now();
             }
             let _ = done_tx.send(());
         })
