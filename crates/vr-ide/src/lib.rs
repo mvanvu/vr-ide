@@ -40,6 +40,12 @@ pub mod workspace;
 #[cfg(test)]
 mod ai_account_tests;
 #[cfg(test)]
+mod ai_away_auto_tests;
+#[cfg(test)]
+mod ai_away_dialog_tests;
+#[cfg(test)]
+mod ai_away_stop_tests;
+#[cfg(test)]
 mod ai_away_tests;
 #[cfg(test)]
 mod ai_changes_tests;

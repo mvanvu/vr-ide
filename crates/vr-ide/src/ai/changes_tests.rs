@@ -1590,8 +1590,17 @@ fn race_on_a_link(style: Writer) {
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                     Err(e) => panic!("{e}"),
                 }
-                match symlink(to, &p) {
-                    Ok(()) => break pin(&p),
+                // The link is made under another name, pinned there, and only then given
+                // its place: a pin taken at the path could find a Revert's file instead and
+                // leave the oracle blind to a link that was unlinked.
+                let _ = fs::remove_file(&side);
+                symlink(to, &side).unwrap();
+                let held = pin(&side);
+                match fs::hard_link(&side, &p) {
+                    Ok(()) => {
+                        fs::remove_file(&side).unwrap();
+                        break held;
+                    }
                     // A Revert put the file back in the gap; like `ln -sf`, once more.
                     Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
                     Err(e) => panic!("{e}"),

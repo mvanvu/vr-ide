@@ -23,6 +23,9 @@ pub(crate) fn test_app(root: &Path) -> (App, MemoryClipboard) {
     // The workspace grant (P4-6, default on) adds argv and settings keys the older tests pin
     // exactly; ai/roots_tests.rs and remote_ai_tests turn it on and test it.
     app.settings.ai_edit_all_workspaces = false;
+    // Auto away mode (AW-2, default on) would turn on in tests that tick minutes ahead with a
+    // session running; ai_away_tests turns it on and tests it.
+    app.settings.ai_auto_away = false;
     (app, clip)
 }
 

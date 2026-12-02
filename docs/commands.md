@@ -236,17 +236,38 @@ sure no AI session waits on you:
   (a state file that is there but unreadable counts as away; a missing one as off).
   The settings files of running sessions are rewritten on every toggle; claude does not reload
   its `--settings` file, so running sessions rely on the hook's state check and the next point.
-- vr-ide reads the screen of every running claude session. A permission prompt ("Do you want
-  to …?" or "Would you like to proceed?" with Yes / No choices) or a question ("Type something."
-  among the choices) is answered with Esc (claude's "No"), never with a Yes; once it is gone
+- vr-ide reads the screen of every running claude session. A permission prompt (a command, an
+  edit, a new or overwritten file, a fetch, a connection outside the sandbox, an MCP tool or
+  skill, a Skill, entering or leaving plan mode, Claude in Chrome: a `Yes…` / `Allow…` choice and
+  a `No…` / `Deny…` one under its question or title) or a question ("Type something." among the
+  choices) is answered with Esc (claude's "No"), never with a Yes; once it is gone
   vr-ide types a line telling the agent the user is away and to go on without that step and list
   it in its report, then Enter. At most one answer per session every 2 s; a prompt that stays after
-  three Esc presses is left alone. One notice per away period says it happened.
+  three Esc presses is left alone. One notice per away period says it happened. Dialogs whose Esc
+  is no refusal (the folder trust dialog, where Esc exits claude) are left alone.
+- The same settings carry a Stop hook, `vr-ide --ai-away-stop-hook <state>/ai-away`: when a turn
+  ends with a question to you, the hook tells claude not to stop: go on with the work it was
+  already given, deciding open points by the recorded rules and writing each decision down, or,
+  when that work is finished, end with a short report and no question, starting nothing new.
+  Only the reply's closing sentence counts: it ends with `?`, asks or waits with "should I / do
+  you want / let me know / reply with / bạn muốn / chờ bạn / xác nhận giúp …" where that reads
+  as a request to you (not in a negation such as "không cần chờ bạn" or a report such as "đã xác
+  nhận", "I was not sure which one"), or the reply ends with numbered options to pick (not a list
+  of what was done or picked). A session that keeps asking is let stop after 3 such blocks within
+  10 minutes (one notice; never a loop). Sessions that started before away mode (no Stop hook)
+  get the same line typed at their idle prompt, with the same cap; the cap counts per claude
+  session, so a session that both reach still gets at most 3.
 - AI sessions of an SSH workspace run on the server, where vr-ide's settings file and hook do not
   reach: they get the screen answers only, and a notice says so.
 
+Away mode also turns on by itself when vr-ide got no key, paste or mouse input for
+`ai_auto_away_minutes` (10 by default) while an AI session runs; the status bar then shows
+`AWAY (auto)` and the next input in any window (an SSH workspace window too) turns it off. `ai_auto_away = false` in
+`settings.toml` turns this off. Away mode you turned on yourself stays until you turn it off.
+
 Turning away mode off restores the settings of every session and says how many prompts were
-refused meanwhile (by every window). A session started while away keeps `dontAsk` for its run,
+refused meanwhile (by every window), how many turns that ended with a question were sent on, and
+how many were let through after the cap. A session started while away keeps `dontAsk` for its run,
 so vr-ide restarts it on its conversation (by id) at its next idle point: quiet, its input box
 empty, no dialog, no turn running, no account switch under way. The notice says how many will
 restart.
