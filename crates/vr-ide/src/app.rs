@@ -292,6 +292,8 @@ pub struct App {
     pub orch: crate::orch::runtime::Runtime,
     /// Disk cleanup engine (02_plan-cleanup.md): the team janitor and the registry entry.
     pub cleanup: crate::cleanup::Cleanup,
+    /// The Disk Cleanup view (DC6) and its once-per-session low space notice.
+    pub cleanup_ui: commands::cleanup::CleanupUi,
 }
 
 /// What the welcome screen shows of one root besides its name.
@@ -411,6 +413,7 @@ impl App {
             remote_ui: Default::default(),
             orch: Default::default(),
             cleanup: Default::default(),
+            cleanup_ui: Default::default(),
         }
     }
 
@@ -1409,6 +1412,9 @@ impl App {
             }
             self.dirty = true;
         }
+        // Disk Cleanup: the view's pass results and the low free space notice (after the
+        // monitor's sample, which that notice reads).
+        commands::cleanup::poll(self);
         // Terminal full screen (f11, SSH) draws no notice row (D325). The row shows the front notice, so a timed
         // notice at place k keeps k+1 whole TTLs: once the IDE layout is back, each one is in
         // front for at least a TTL before it goes.
@@ -1675,6 +1681,11 @@ impl App {
         if self.focus == Focus::Search && commands::search::handle_key(self, &key) {
             return;
         }
+        // The Disk Cleanup view over the editor takes its keys (ctrl/alt chords and F-keys go on
+        // to the keymap).
+        if commands::cleanup::handle_key(self, &key) {
+            return;
+        }
         // The key that leaves edit mode (Esc) does that before it dismisses a notice: the
         // user is typing, the notice can wait for the next press.
         if self.focus == Focus::Editor && self.edit_mode() {
@@ -1757,6 +1768,8 @@ impl App {
             Focus::Search => commands::search::paste(self, text),
             // Nothing in the explorer takes text.
             Focus::Explorer => {}
+            // Nothing pastes into the document under the Disk Cleanup view.
+            Focus::Editor if commands::cleanup::shown(self) => {}
             Focus::Editor => commands::edit::insert_pasted(self, text),
             Focus::Terminal => commands::terminal::paste(self, text),
             Focus::Ai => crate::ai::paste(self, text),
@@ -1852,6 +1865,10 @@ impl App {
         {
             self.focus = Focus::Editor;
         }
+        // The Disk Cleanup view covers the editor area: clicks and the wheel there are its own.
+        if inside(l.editor) && commands::cleanup::handle_mouse(self, &ev) {
+            return;
+        }
         match ev.kind {
             MouseEventKind::Down(MouseButton::Left) => {
                 if inside(l.tabs) {
@@ -1898,6 +1915,13 @@ impl App {
                         Some(WelcomeHit::RemoteConnect) => {
                             self.run_command(
                                 crate::ui::welcome::REMOTE_CONNECT_COMMAND,
+                                CmdArgs::None,
+                            );
+                        }
+                        // The same command as the palette entry, through the place guard.
+                        Some(WelcomeHit::DiskCleanup) => {
+                            self.run_command(
+                                crate::ui::welcome::DISK_CLEANUP_COMMAND,
                                 CmdArgs::None,
                             );
                         }

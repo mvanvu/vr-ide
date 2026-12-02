@@ -42,6 +42,9 @@ pub const REMOTE_CONNECT_COMMAND: &str = "remote.connect";
 /// The command the welcome screen's AI button runs (AC-9, D6): the AI picker, as `ctrl+f12`.
 pub const AI_SESSION_COMMAND: &str = "ai.new";
 
+/// The command the welcome screen's Disk Cleanup button runs (02_plan-cleanup.md §3).
+pub const DISK_CLEANUP_COMMAND: &str = crate::commands::cleanup::OPEN;
+
 /// One button of the welcome screen's action list: its face, the command whose key is shown
 /// beside it, and what a click on it reaches.
 pub struct Action {
@@ -98,6 +101,9 @@ pub enum WelcomeHit {
     AiSession,
     /// The SSH entry: `remote.connect` (AC-R1).
     RemoteConnect,
+    /// The Disk Cleanup button beside the free space (`cleanup.open`); never shown while an
+    /// SSH place is active (LocalOnly).
+    DiskCleanup,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -930,7 +936,8 @@ fn columns(
         top: area.y + 1,
         bottom,
     };
-    let end = right_column(&mut right, app, p, mode, !page);
+    let mut hits = hits;
+    let end = right_column(&mut right, app, p, mode, !page, &mut hits);
     if page {
         // The calendar took the left bottom: the accounts go under the monitor, after a blank row.
         accounts::draw(&mut right, end + 1, &accounts, app.lang(), now, zone, p);
@@ -1073,7 +1080,14 @@ fn section_rule(pen: &mut Pen, row: u16, app: &App, label: &str, hidden: usize, 
 }
 
 /// Draws the right column; returns the row after its last line.
-fn right_column(pen: &mut Pen, app: &App, p: &Palette, mode: Mode, strip: bool) -> u16 {
+fn right_column(
+    pen: &mut Pen,
+    app: &App,
+    p: &Palette,
+    mode: Mode,
+    strip: bool,
+    hits: &mut Vec<(Rect, WelcomeHit)>,
+) -> u16 {
     pen.rule(0, app.t("welcome.section_system"), p.head, p.line);
     let m = &app.monitor;
     if !m.supported() {
@@ -1128,8 +1142,23 @@ fn right_column(pen: &mut Pen, app: &App, p: &Palette, mode: Mode, strip: bool) 
         mem_w.max(text_width(&figures)),
         p,
     );
-    if d.is_some() {
-        pen.put_right(row + 3, &free_text(app.lang(), d), disk_style(d, p));
+    // The row under the disk meter: the Disk Cleanup button on the left (LOCAL only), the free
+    // space on the right when both fit.
+    let free = d.map(|_| free_text(app.lang(), d));
+    let mut free_room = pen.width;
+    if app.active_place().is_local() && row + 3 < pen.rows() {
+        let face = format!(" {} ", app.t("cleanup.welcome_button"));
+        let end = pen.put(0, row + 3, &face, p.button);
+        hits.push((
+            Rect::new(pen.left, pen.top + row + 3, end, 1),
+            WelcomeHit::DiskCleanup,
+        ));
+        free_room = pen.width.saturating_sub(end + 1);
+    }
+    if let Some(free) = free
+        && text_width(&free) <= free_room
+    {
+        pen.put_right(row + 3, &free, disk_style(d, p));
     }
     row += 4;
     let load = match r.load {

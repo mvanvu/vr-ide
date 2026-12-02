@@ -31,6 +31,7 @@ pub fn not_available(lang: crate::i18n::Lang, feature: &str) -> String {
         "The team agent view" => t(lang, "place.f_team_agent"),
         "The team monitor" => t(lang, "place.f_team_monitor"),
         "Clearing an AI session's context" => t(lang, "place.f_ai_clear"),
+        "Disk Cleanup" => t(lang, "cleanup.feature"),
         other => other,
     };
     tf(lang, "place.not_available", &[("feature", &name)])

@@ -21,7 +21,7 @@ expression: t.backend()
 "  WORKSPACES · +1 more ─────────────────────────────────  │ RAM ██████████████████████░░░░░░░░░░░░░░ 9.4/15.5 GiB  61%  "
 "  2  team                                                 │ SWP █████░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░  0.3/2.0 GiB  15%  "
 "                                                          │ DSK █████████░░░░░░░░░░░░░░░░░░░░░░░░ 120.0/465.8 GiB  26%  "
-"  CALENDAR                                Month 1 · 2025  │                                             345.8 GiB free  "
+"  CALENDAR                                Month 1 · 2025  │  Disk Cleanup                               345.8 GiB free  "
 "  ▄█       Thứ Tư                     │ Ngày   Canh Ngọ   │                                                             "
 "   █       Solar 01/01/2025           │ Tháng  Đinh Sửu   │ LOAD 1.42 1.18 0.97                               UP 3d 4h  "
 "  ▄█▄      Lunar 2/12                 │ Năm    Giáp Thìn  │                                                             "

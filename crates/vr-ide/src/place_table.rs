@@ -43,6 +43,9 @@ const TEAM_AGENT: Where = LocalOnly("The team agent view");
 const TEAM_MONITOR: Where = LocalOnly("The team monitor");
 /// HU-0: the hand-off files are on the local disk; a server session is never typed into.
 const AI_CLEAR: Where = LocalOnly("Clearing an AI session's context");
+/// DC6 (02_plan-cleanup.md §3): the Disk Cleanup view scans and cleans this machine only (its
+/// docker, tool caches and LOCAL's build output); never while an SSH place is active.
+pub const DISK_CLEANUP: Where = LocalOnly("Disk Cleanup");
 
 /// Every registered command id.
 pub const COMMANDS: &[(&str, Where)] = &[
@@ -163,6 +166,7 @@ pub const COMMANDS: &[(&str, Where)] = &[
     ("team.monitor", TEAM_MONITOR),
     ("team.monitor_destination", TEAM_MONITOR),
     ("team.monitor_toggle", TEAM_MONITOR),
+    ("cleanup.open", DISK_CLEANUP),
 ];
 
 /// Every slash command name (without the slash).

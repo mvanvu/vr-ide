@@ -40,6 +40,7 @@ const GROUPS: &[&[CommandSpec]] = &[
     super::ssh::COMMANDS,
     super::remote::COMMANDS,
     super::team::COMMANDS,
+    super::cleanup::COMMANDS,
     crate::ai::COMMANDS,
     crate::ai::review::COMMANDS,
     PENDING,

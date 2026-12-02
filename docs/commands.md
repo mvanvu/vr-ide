@@ -71,8 +71,10 @@ pipeline, a redirect, a background job or an interactive shell.
 The new vr-ide (a window started as the desktop launcher starts it, or the terminal UI in the same
 terminal) reopens the folders, files, layout, terminals and AI sessions (each on its own
 conversation), types each recorded command into its terminal (the folder it was typed in) and
-says so: "Reloaded: 2 terminals re-ran their command; 1 command not run again (…)". A remote window comes
-back as its session restore does: the workspace first in the recent remote list.
+says so: "Reloaded: 2 terminals re-ran their command; 1 command not run again (…)". Each SSH place
+comes back as session restore brings it back: a disconnected `SSH: <target>` section with its saved
+server folders, connected only when you press Enter on its header (see "Session restore" in
+[remote.md](remote.md)).
 `/reload-file` (palette: Reload File from Disk) reads the active file from disk again.
 
 `/theme` changes the theme for this session; set `theme` in `settings.toml` to keep it.
@@ -91,14 +93,14 @@ resolve in the workspace folder of the active file; the window shows `runs: ssh 
 resolved. The session starts in a terminal tab and takes the whole window once the login
 succeeded; see "SSH sessions" in the README.
 
-`/remote` (also: `ctrl+f1`, SSH: Connect to Host… in the command list) opens a folder of an SSH
-host as this window's workspace. The list shows the recent remote workspaces (`#1`, `#2`, …)
+`/remote` (also: `ctrl+f1`, SSH: Connect to Host… in the command list) adds a folder of an SSH
+host to this window as one more place, beside the local folders. The list shows the recent remote workspaces (`#1`, `#2`, …)
 and the `Host` names of `~/.ssh/config`; a typed `user@host`, `host` or `user@host:port` is
 checked first ("SSH: not a valid target"). ssh logs in in a terminal tab that asks its own
 questions; a popup then shows the helper steps (`esc` cancels), and a folder picker lists the
 server's folders, starting in its home folder (`ctrl+o` opens the folder shown, `esc` cancels;
-a recent row opens its folders directly). Open tabs close after the usual unsaved question. The
-window then works on the server until it closes; `remote.install_dir` and
+a recent row opens its folders directly). Nothing local is closed: the window gains the section
+`SSH: <target>` with that folder and a terminal tab `SSH: <host>` on the server; `remote.install_dir` and
 `remote.helper_download` in settings.toml say where the helper goes and whether it may be
 downloaded.
 
@@ -252,3 +254,21 @@ keeps the commit it started with. Pressing Enter in a team tab whose input box s
 `/ai-dev-team:update` or `/update` (and no dialog) runs this command instead (the plugin's own
 update does not apply to vr-ide's copy): vr-ide clears the input line and does not send it to
 claude. Not available in an SSH workspace.
+
+## Disk Cleanup
+
+"Disk Cleanup…" (`cleanup.open`) in the command palette, or the **Disk Cleanup** button on the row
+under the `DSK` meter of the welcome screen (the two-column layouts; the compact screen has none),
+opens the Disk Cleanup view over the editor area. It has no default key; bind one in keymap.toml
+if you want it. It works on this machine only: with an SSH workspace active the palette entry
+shows the not-available notice and the welcome screen has no button.
+
+The view scans first (docker, build output, tool caches) and removes nothing until you confirm.
+In the list: `up` / `down`, `PageUp` / `PageDown`, `Home` / `End` move, `space` checks a row,
+`a` checks or clears the whole category, `Enter` (or **Clean selected…**) asks to remove the
+checked rows, `r` scans again, `Esc` closes (during the scan it also stops the scan). While the
+removal runs, `s` (or **Stop**, or `Esc`) stops it: the command of the item in progress is ended
+and the rest are not run; the view stays to show the results. The mouse works on the rows and
+the buttons. Chords that act on the document under the view (editing, cursor moves, find) do
+nothing while it shows; the others (the command palette, the panels, quitting) keep their usual
+meaning. What each category is, the confirm and the log are in [cleanup.md](cleanup.md).

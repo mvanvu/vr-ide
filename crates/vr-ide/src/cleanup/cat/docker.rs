@@ -453,6 +453,18 @@ impl Scan<'_> {
         probe_for(self.cx, &os(self.prog, args), self.limit, self.deadline)
     }
 
+    /// Seconds from `created` to the scan's time (a clock skew reads as 0).
+    fn age_of(&self, created: i64) -> u64 {
+        u64::try_from(self.now.saturating_sub(created)).unwrap_or(0)
+    }
+
+    /// The age of a row whose JSON carries `CreatedAt`; None when it is missing or unreadable
+    /// (the age is shown, never decided on, so a bad value hides only the age).
+    fn created_age(&self, m: &Map<String, Value>) -> Option<u64> {
+        let c = field(m, "CreatedAt").ok()?;
+        parse_created(c).map(|c| self.age_of(c))
+    }
+
     fn item(&self, id: &'static str, key: &str, label: String, count: usize, bytes: u64) -> Item {
         let argv = action_argv(self.prog, id, key, self.settings.docker_age_days);
         let blocked = argv
@@ -465,6 +477,7 @@ impl Scan<'_> {
             count,
             bytes,
             up_to: matches!(id, DANGLING | BUILD_CACHE | TAGGED),
+            age: None,
             selected: blocked.is_none() && preselected(self.settings.mode(id)),
             argv: argv.unwrap_or_default(),
             blocked,
@@ -478,6 +491,8 @@ impl Scan<'_> {
         let f = failed(DANGLING);
         let age = i64::from(self.settings.docker_age_days) * 86_400;
         let (mut n, mut bytes) = (0usize, 0u64);
+        // The row's age is its youngest counted image: every image in it is at least that old.
+        let mut youngest: Option<i64> = None;
         for m in json_lines(&out).map_err(&f)? {
             let c = field(&m, "CreatedAt").map_err(&f)?;
             let created =
@@ -486,12 +501,15 @@ impl Scan<'_> {
             if self.now - created >= age {
                 n += 1;
                 bytes = bytes.saturating_add(size);
+                youngest = Some(youngest.map_or(created, |y| y.max(created)));
             }
         }
         Ok(if n == 0 {
             Vec::new()
         } else {
-            vec![self.item(DANGLING, WHOLE, String::new(), n, bytes)]
+            let mut it = self.item(DANGLING, WHOLE, String::new(), n, bytes);
+            it.age = youngest.map(|c| self.age_of(c));
+            vec![it]
         })
     }
 
@@ -544,7 +562,9 @@ impl Scan<'_> {
                 label.push_str(" (size not measured)");
                 0
             };
-            items.push(self.item(STOPPED, id, display(&label), 1, bytes));
+            let mut it = self.item(STOPPED, id, display(&label), 1, bytes);
+            it.age = self.created_age(&m);
+            items.push(it);
         }
         Ok(items)
     }
@@ -568,8 +588,8 @@ impl Scan<'_> {
             .map(|m| field(m, "Image").map(str::to_string))
             .collect::<Result<_, _>>()
             .map_err(&f)?;
-        // id → (tags, repositories, size, used)
-        type Image<'a> = (Vec<String>, BTreeSet<&'a str>, u64, bool);
+        // id → (tags, repositories, size, used, age)
+        type Image<'a> = (Vec<String>, BTreeSet<&'a str>, u64, bool, Option<u64>);
         let images = json_lines(&images).map_err(&f)?;
         let mut by_id: BTreeMap<String, Image<'_>> = BTreeMap::new();
         for m in &images {
@@ -584,18 +604,20 @@ impl Scan<'_> {
                     || (tag == "latest" && u == repo)
                     || (!id.is_empty() && u.strip_prefix("sha256:").unwrap_or(u).starts_with(&id))
             });
+            let age = self.created_age(m);
             let e = by_id
                 .entry(id)
-                .or_insert((Vec::new(), BTreeSet::new(), size, false));
+                .or_insert((Vec::new(), BTreeSet::new(), size, false, age));
             e.0.push(name);
             e.1.insert(repo);
             e.3 |= in_use;
         }
         Ok(by_id
             .into_iter()
-            .filter(|(_, (_, _, _, in_use))| !in_use)
-            .map(|(id, (tags, repos, size, _))| {
+            .filter(|(_, (_, _, _, in_use, _))| !in_use)
+            .map(|(id, (tags, repos, size, _, age))| {
                 let mut it = self.item(TAGGED, &id, display(&tags.join(", ")), 1, size);
+                it.age = age;
                 if repos.len() > 1 {
                     it.argv.clear();
                     it.selected = false;
@@ -1167,6 +1189,30 @@ exit 0
         );
     }
 
+    /// D218 (the view's age column): the dangling row's age is its youngest counted image
+    /// (2021-06-01 00:00 +0200; the image from a day ago is not counted); rows whose JSON has
+    /// no CreatedAt, and the build cache (no time per row), carry no age.
+    #[test]
+    fn rows_carry_the_age_docker_reports() {
+        let rig = Rig::new();
+        rig.fixtures();
+        let l = rig.scan();
+        let youngest = parse_created("2021-06-01 00:00:00 +0200 CEST").unwrap();
+        let want = u64::try_from(now_secs() - youngest).unwrap();
+        let age = items(&l, DANGLING)[0]
+            .age
+            .expect("the dangling row has an age");
+        assert!(
+            age.abs_diff(want) <= 600,
+            "age {age} s, want about {want} s"
+        );
+        assert!(
+            items(&l, STOPPED).iter().all(|i| i.age.is_none()),
+            "no CreatedAt in the fixture: no age"
+        );
+        assert_eq!(items(&l, BUILD_CACHE)[0].age, None);
+    }
+
     #[test]
     fn modes_decide_what_is_listed_and_what_starts_checked() {
         let mut rig = Rig::new();
@@ -1271,6 +1317,7 @@ exit 0
             up_to: true,
             argv,
             selected: true,
+            age: None,
             blocked: None,
         };
         assert_eq!(rig.clean(&it), Outcome::Done);
@@ -1937,6 +1984,7 @@ exit 0
                 up_to: true,
                 argv: action_argv(&rig.bin.join("docker"), DANGLING, WHOLE, 7).unwrap(),
                 selected: true,
+                age: None,
                 blocked: None,
             };
             assert!(matches!(rig.clean(&it), Outcome::Refused(_)), "{host}");
@@ -2250,6 +2298,7 @@ exit 0
                 up_to: true,
                 argv: action_argv(&rig.bin.join("docker"), DANGLING, WHOLE, 7).unwrap(),
                 selected: true,
+                age: None,
                 blocked: None,
             };
             assert!(matches!(rig.clean(&it), Outcome::Refused(_)));
@@ -2437,6 +2486,7 @@ exit 0
                 up_to: true,
                 argv: action_argv(&self.bin.join("docker"), TAGGED, "111111111111", 7).unwrap(),
                 selected: false,
+                age: None,
                 blocked: None,
             }
         }

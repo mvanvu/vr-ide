@@ -863,7 +863,9 @@ and known hosts apply as they do in a terminal.
   character, more than 4 KiB or 128 words, an option ssh does not know or no valid destination is
   refused (the notice never repeats what you typed) and nothing is run. An old `user@host:port`
   still works and means `-p port user@host`.
-- ssh runs in the workspace folder of the active file (else the active one), so relative paths
+- ssh runs on this machine, whichever place is active, in the local workspace folder of the active
+  local file (else the first local folder, else your home folder; a file or folder of an SSH
+  place never picks it), so relative paths
   such as `-i credentials/key`, `-F config` or `-o IdentityFile=…` resolve as in a terminal
   opened there; if that folder is gone nothing is started. ssh is found on the absolute entries
   of `PATH` only, and the session gets a `PATH` without empty or relative entries.
@@ -918,23 +920,31 @@ vr-ide. The last row (`SSH <target>`) is drawn by vr-ide and cannot be written b
 
 ### Remote workspace over SSH
 
-A vr-ide window can open a folder of a remote Linux server (x86_64 or aarch64) and work on it like
-a local one: explorer, editing, terminals, AI sessions, search and git all run on the server. It
-uses your system `ssh`, so `~/.ssh/config`, keys and known hosts apply.
+A vr-ide window can add the folders of a remote Linux server (x86_64 or aarch64) next to its
+local folders and work on them like local ones: explorer, editing, terminals, AI sessions, search
+and git all run on the server. It uses your system `ssh`, so `~/.ssh/config`, keys and known
+hosts apply.
 
 Connect with `ctrl+f1` (**SSH: Connect to Host…**), `/remote host`, or the **SSH: Connect to
 Host…** entry on the welcome screen. Pick or type a host, answer ssh's questions once in the login
-tab, then pick a folder of the server. The window title shows `[SSH: host]` and the status row
-`SSH: host`. If the connection drops, tabs keep their text and vr-ide reconnects on its own;
-terminals and AI sessions on the server end and restart with Enter.
+tab, then pick a folder of the server. The window stays local and gains a section `SSH: host` in
+the explorer (a **place**) and a terminal tab on the server; one window can hold several servers.
+The status row shows `SSH: host` while that place is the active one. Each place has its own
+connection: if one drops, its tabs keep their text and vr-ide reconnects on its own, and
+terminals and AI sessions on that server end and restart with Enter. The x of a section header
+(or **SSH: Disconnect**) closes one place; **SSH: Forget Target…** (the section's right-click menu)
+removes everything vr-ide keeps for a target and never touches `~/.ssh`. `vr-ide --session`
+brings the places back disconnected; Enter on a header reconnects.
 
 What runs where: the editor and its screen run on your machine; files, terminals, AI tools
-(`claude`, `codex`, found on the server), search and git run on the server, with the server's own
-logins. Nothing local touches server paths.
+(`claude`, `codex`, found on the server), search and git of a place run on that server, with the
+server's own logins. A path of one place never reaches another: same-named files in two places
+are separate tabs, and copying between places is refused.
 
 What is installed on the server: one static helper under `~/.vr-ide-server` (setting
-`remote.install_dir`) and nothing else. It runs only while you are connected. Delete that folder
-to remove it. The helper comes with vr-ide or is downloaded once over HTTPS and checked by sha256.
+`remote.install_dir`) and nothing else. It runs only while you are connected. Forget the target or
+delete that folder to remove it. The helper comes with vr-ide or is downloaded once over HTTPS and
+checked by sha256.
 
 Full description, settings, security notes and what is not available yet:
 [docs/remote.md](docs/remote.md).
