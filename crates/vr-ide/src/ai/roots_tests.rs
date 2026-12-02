@@ -1412,7 +1412,11 @@ fn away_mode_edits_keep_the_roots_hook() {
     let mut e = Env::new();
     e.start(0);
     let settings = e.starts(1)[0].settings.clone();
-    let on = crate::ai::away::edit_settings(&settings, Some("'x' --ai-away-hook '/s'")).unwrap();
+    let on = crate::ai::away::edit_settings(
+        &settings,
+        Some(("'x' --ai-away-hook '/s'", "'x' --ai-away-stop-hook '/s'")),
+    )
+    .unwrap();
     let off = crate::ai::away::edit_settings(&on, None).unwrap();
     for v in [&on, &off] {
         hook_file(v);

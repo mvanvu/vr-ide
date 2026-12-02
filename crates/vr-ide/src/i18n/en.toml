@@ -1135,6 +1135,13 @@ refused = "Away mode: {session} asked for permission; vr-ide refused it and told
 remote = "Away mode: AI sessions on the server get no vr-ide settings; only the prompts on their screen are refused"
 not_saved = "Away mode: the state could not be saved ({error})"
 status = "AWAY"
+# AW-2: auto away and the end-of-turn check.
+status_auto = "AWAY (auto)"
+auto_on = "Away mode on by itself: no input for {m} minutes while an AI session runs; any key turns it off"
+stopped_tail = "; {n} turns that ended with a question to you were sent on"
+passed_tail = "; {n} questions were let through after the loop cap"
+asked = "Away mode: {session} ended its turn with a question; vr-ide told it to decide by the rules and go on"
+passed = "Away mode: an AI session kept asking after {k} nudges within {m} minutes; its turn was let end (counted for your return)"
 
 # P4-2c (D118-6): an account's own ai-dev-team install (own section; keep other tasks' keys out).
 [ai]

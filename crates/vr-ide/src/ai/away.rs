@@ -24,6 +24,12 @@
 //!    once), so vr-ide restarts it on its conversation by id at its next idle point.
 //!    The state file is written under a lock from its own current values: a refusal only adds
 //!    to the count, only a toggle writes `on`.
+//! 4. Auto away (AW-2): no key, paste or mouse input for `ai_auto_away_minutes` while an AI
+//!    session runs turns away mode on by itself (`auto` in the state file, `AWAY (auto)` in the
+//!    status bar); the next input in any window turns it off. Away mode the user turned on stays.
+//! 5. The end of a turn (AW-2, `away_stop.rs`): the away settings also carry a Stop hook that
+//!    blocks a turn ending with a question to the user; sessions without it get the question
+//!    nudge on screen ([`ask_nudge`]). Both count in the state file (`stopped`, `passed`).
 //!
 //! A remote window's sessions run on the server: no settings file of theirs is reachable, so
 //! they get the PTY fallback only and one place notice says so.
@@ -301,11 +307,13 @@ fn input_row(row: &str) -> bool {
 
 /// The dialog among the last rows of a claude screen, if one waits on the user: its choices
 /// include one under claude's select cursor `❯`, and it is the bottom block (no input box or
-/// input footer below its first choice; claude replaces the input box with the dialog). Wording
-/// checked against claude 2.1.332: the permission prompt's choices `Yes` / `Yes, …` / `No, and
-/// tell Claude what to do differently (esc)`, the plan prompt's `Would you like to proceed?`,
-/// and the AskUserQuestion widget's `Type something.` / `Chat about this` rows. A reply that
-/// lists numbered choices is never one: it has no cursor and the input box stands under it.
+/// input footer below its first choice; claude replaces the input box with the dialog). A
+/// permission dialog has an accepting choice (`Yes…`, `Allow…`), a declining one (`No…`,
+/// `Deny…`; Esc picks it) and its question right above the choices ([`question`]) or one of
+/// [`TITLES`] over them. Wording checked against claude 2.1.334 (each shape has a fixture in
+/// `ai_away_dialog_tests.rs`), plus the AskUserQuestion widget's `Type something.` /
+/// `Chat about this` rows. A reply that lists numbered choices is never one: it has no cursor
+/// and the input box stands under it.
 pub fn dialog(rows: &[&str]) -> Option<Dialog> {
     let rows = drawn(rows);
     let last = &rows[rows.len().saturating_sub(DIALOG_ROWS)..];
@@ -350,7 +358,46 @@ pub fn dialog(rows: &[&str]) -> Option<Dialog> {
     {
         return Some(Dialog::Question);
     }
-    (asks_above(&last[..first]) && has("Yes") && has("No")).then_some(Dialog::Permission)
+    let word = |w: &str| choices.iter().any(|c| starts_word(c, w));
+    let accepts = word("Yes") || word("Allow");
+    let declines = word("No") || word("Deny");
+    let headed = asks_above(&last[..first]) || titled_above(&last[..first]);
+    (headed && accepts && declines).then_some(Dialog::Permission)
+}
+
+/// `c` is the word `w` or starts with it followed by something other than a letter or digit:
+/// `No`, `No, keep planning`, `Deny (esc)`; never `Not now` or `None`.
+fn starts_word(c: &str, w: &str) -> bool {
+    c.strip_prefix(w)
+        .is_some_and(|rest| rest.chars().next().is_none_or(|ch| !ch.is_alphanumeric()))
+}
+
+/// Titles of claude 2.1.334 permission dialogs that put no question right above their choices:
+/// EnterPlanMode's box, ExitPlanMode's (`Exit plan mode?`, `Ready to code?`) and Claude in
+/// Chrome's `Claude in Chrome wants to <action> on <site>` (choices `Allow` / `Deny (esc)`).
+const TITLES: &[&str] = &[
+    "Enter plan mode?",
+    "Exit plan mode?",
+    "Ready to code?",
+    "Claude in Chrome wants to ",
+    "Use skill ",
+];
+
+/// Rows above the choices a dialog's title is looked for in.
+const TITLE_ROWS: usize = 16;
+
+/// One of [`TITLES`] stands within [`TITLE_ROWS`] rows above the choices, with no input row and
+/// no reply bullet (`●`) between: the title of the dialog the choices belong to.
+fn titled_above(above: &[&str]) -> bool {
+    above
+        .iter()
+        .rev()
+        .take(TITLE_ROWS)
+        .take_while(|r| !input_row(r) && !clean(r).starts_with('●'))
+        .any(|r| {
+            let t = clean(r);
+            TITLES.iter().any(|title| t.starts_with(title))
+        })
 }
 
 /// Rows a question may be wrapped over at a narrow width (a long file path).
@@ -375,13 +422,20 @@ fn asks_above(above: &[&str]) -> bool {
 /// Rows of other text allowed between two choices of one block.
 const CHOICE_GAP: usize = 3;
 
-/// A permission or plan question row.
+/// A permission or plan question row: `Do you want to …?` (a command, an edit, a new file, a
+/// fetch, a connection outside the sandbox), `Called as "…". Do you want to proceed?` (an MCP
+/// skill), `… Would you like to proceed?` (the plan), `Use skill "…"?`.
 fn question(t: &str) -> bool {
     question_start(t) && t.contains('?')
 }
 
+/// Asks to proceed, anywhere in the row.
+const PROCEED: &[&str] = &["Do you want to proceed", "Would you like to proceed"];
+
 fn question_start(t: &str) -> bool {
-    t.starts_with("Do you want to") || t.starts_with("Would you like to proceed")
+    t.starts_with("Do you want to")
+        || t.starts_with("Use skill ")
+        || PROCEED.iter().any(|p| t.contains(p))
 }
 
 /// A row that is (part of) a question, wrapped or not: never inside a choice block.
@@ -618,7 +672,8 @@ pub fn state_of(path: &Path) -> StateRead {
 
 /// A count of the file: missing is zero, a value over `u32` is `u32::MAX`.
 fn count(v: &Value) -> u32 {
-    v.as_u64().map_or(0, |n| u32::try_from(n).unwrap_or(u32::MAX))
+    v.as_u64()
+        .map_or(0, |n| u32::try_from(n).unwrap_or(u32::MAX))
 }
 
 /// Reads every field of the state file without following a link.
@@ -834,7 +889,8 @@ fn reset_period(app: &mut App) {
     app.away.waiting.clear();
 }
 
-/// The off summary: prompts refused, questions stopped (when any), sessions that restart.
+/// The off summary: prompts refused, questions stopped (when any), questions let through past
+/// the loop cap (when any), sessions that restart.
 fn off_text(app: &App, denied: u32, stopped: u32, restarting: usize) -> String {
     let mut text = if restarting > 0 {
         app.tf(
@@ -846,6 +902,9 @@ fn off_text(app: &App, denied: u32, stopped: u32, restarting: usize) -> String {
     };
     if stopped > 0 {
         text.push_str(&app.tf("away.stopped_tail", &[("n", &stopped)]));
+    }
+    if app.away.passed > 0 {
+        text.push_str(&app.tf("away.passed_tail", &[("n", &app.away.passed)]));
     }
     text
 }
@@ -1080,7 +1139,7 @@ fn set_mode(app: &mut App, on: bool, auto: bool) {
         let text = if auto {
             app.tf("away.auto_on", &[("m", &auto_minutes(app))])
         } else {
-            app.t("away.on")
+            app.t("away.on").to_string()
         };
         app.info(text);
     } else {
@@ -1147,13 +1206,14 @@ fn input_elsewhere(app: &mut App) -> bool {
         return false;
     };
     let now = mtime(&dir.join(INPUT_MARK));
+    // The first look only learns the file: an old mark says nothing about now. A mark that
+    // appears after a look that found none is new input.
+    let first = !app.away.mark_looked;
+    app.away.mark_looked = true;
     if now.is_none() || now == app.away.mark_seen {
         return false;
     }
-    let first = app.away.mark_seen.is_none() && !app.away.mark_looked;
-    app.away.mark_looked = true;
     app.away.mark_seen = now;
-    // The first look only learns the file: an old mark says nothing about now.
     !first
 }
 
@@ -1776,12 +1836,12 @@ fn note_waiting(app: &mut App, waiting: &[(usize, u64)]) -> bool {
 
 /// The status bar's mark while away.
 pub fn status_text(app: &App) -> Option<String> {
-    let key = if app.away.auto {
-        "away.status_auto"
+    let text = if app.away.auto {
+        app.t("away.status_auto")
     } else {
-        "away.status"
+        app.t("away.status")
     };
-    app.away.on.then(|| format!(" {} ", app.t(key)))
+    app.away.on.then(|| format!(" {text} "))
 }
 
 // ---- the hook -----------------------------------------------------------------------------------

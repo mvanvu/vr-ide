@@ -101,6 +101,10 @@ const LOCAL_STATE: &[&str] = &[
     // `<state>/ai-usage/`; a remote window has no state path (memory only, SEC-R19); runtime
     // check: remote_ai_tests' strace spy sees nothing under the state folder.
     "ai/away.rs",
+    // Away Stop hook (AW-2): runs only in the `--ai-away-stop-hook` process claude starts for a
+    // local session; reads that session's transcript and `<state>/ai-away.stops` (O_NOFOLLOW,
+    // regular files only). A remote session gets the screen fallback in ai/away.rs instead.
+    "ai/away_stop.rs",
     // Local AI change capture (D8): its store under `state_dir()/ai/` and the walk of a local
     // session's folder. Started only after `spawn`'s remote branch returned (R25: a server
     // session has no capture), refused as `ai.changes` / `ai.keep` / `ai.revert` (LocalOnly);

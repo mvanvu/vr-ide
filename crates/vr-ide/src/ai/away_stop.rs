@@ -230,8 +230,9 @@ fn has_phrase(words: &str, phrase: &str, not: &[&str]) -> bool {
 fn item(line: &str) -> Option<&str> {
     let t = line.trim_start_matches(['-', '*', ' ']);
     let (head, rest) = t.split_once([')', '.'])?;
-    let numbered = (!head.is_empty() && head.len() <= 2 && head.bytes().all(|b| b.is_ascii_digit()))
-        || (head.len() == 1 && head.bytes().all(|b| b.is_ascii_alphabetic()));
+    let numbered =
+        (!head.is_empty() && head.len() <= 2 && head.bytes().all(|b| b.is_ascii_digit()))
+            || (head.len() == 1 && head.bytes().all(|b| b.is_ascii_alphabetic()));
     if numbered && rest.starts_with(' ') {
         return Some(rest.trim());
     }
@@ -259,7 +260,13 @@ fn options_at_end(lines: &[String]) -> bool {
         return false;
     }
     let near: Vec<&String> = lines[first.saturating_sub(1)..].iter().collect();
-    let words = normal(&near.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(" "));
+    let words = normal(
+        &near
+            .iter()
+            .map(|s| s.as_str())
+            .collect::<Vec<_>>()
+            .join(" "),
+    );
     OPTION_CUES.iter().any(|c| has_phrase(&words, c, &[]))
 }
 
@@ -491,9 +498,8 @@ pub fn stop_answer(input: &[u8], state: &Path, now: u64) -> Option<String> {
         });
         match done {
             Ok(Some(verdict)) => {
-                return (verdict == Some(Verdict::Block)).then(|| {
-                    json!({"decision": "block", "reason": NUDGE_STOP}).to_string()
-                });
+                return (verdict == Some(Verdict::Block))
+                    .then(|| json!({"decision": "block", "reason": NUDGE_STOP}).to_string());
             }
             Ok(None) => std::thread::sleep(LOCK_PAUSE),
             // The lock file cannot be opened: no record, so no block.

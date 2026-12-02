@@ -1,5 +1,5 @@
-//! End-to-end: the real binary as claude's PreToolUse hook in away mode (AW-1), on temp folders
-//! only. No claude runs: the hook gets the JSON claude would send on stdin.
+//! End-to-end: the real binary as claude's PreToolUse hook (AW-1) and Stop hook (AW-2) in away
+//! mode, on temp folders only. No claude runs: the hook gets the JSON claude would send on stdin.
 use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -8,8 +8,12 @@ const REASON: &str = "The user is away (away mode). Do not ask; decide yourself,
     choice, and list anything only the user can do in the return report.";
 
 fn hook(home: &Path, state: &Path, stdin: &str) -> std::process::Output {
+    run("--ai-away-hook", home, state, stdin)
+}
+
+fn run(flag: &str, home: &Path, state: &Path, stdin: &str) -> std::process::Output {
     let mut child = Command::new(env!("CARGO_BIN_EXE_vr-ide"))
-        .arg("--ai-away-hook")
+        .arg(flag)
         .arg(state)
         .env("HOME", home)
         .env("VR_IDE_STATE_DIR", home.join("state"))
@@ -116,5 +120,61 @@ fn the_hook_allows_everything_once_the_user_is_back() {
         &tmp.path().join("missing"),
         &call("AskUserQuestion"),
     );
+    assert!(out.status.success() && out.stdout.is_empty());
+}
+
+const NUDGE_STOP: &str = "The user is away (away mode). Do not ask the user and do not wait for \
+    an answer: decide by the recorded rules, write the decision to the run's decisions file, and \
+    continue with the next ready task now.";
+
+fn stop(message: &str) -> String {
+    serde_json::json!({
+        "session_id": "0f8e2c1a-7b3d-4e5f-9a1b-2c3d4e5f6a7b",
+        "transcript_path": "/nonexistent/t.jsonl",
+        "hook_event_name": "Stop",
+        "stop_hook_active": false,
+        "last_assistant_message": message,
+    })
+    .to_string()
+}
+
+/// AW-2: the Stop hook blocks a turn that ends with a question while away (claude 2.1.334's hook
+/// output: `decision: "block"` with a `reason`), lets a report end, and has no opinion once the
+/// user is back.
+#[test]
+fn the_stop_hook_blocks_a_question_while_away_only() {
+    let tmp = tempfile::tempdir().unwrap();
+    let state = tmp.path().join("ai-away");
+    std::fs::write(&state, r#"{"on":true,"denied":0}"#).unwrap();
+    let out = run(
+        "--ai-away-stop-hook",
+        tmp.path(),
+        &state,
+        &stop("Xong rồi. Bạn muốn tôi merge luôn không?"),
+    );
+    assert!(out.status.success() && out.stderr.is_empty());
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        v,
+        serde_json::json!({"decision": "block", "reason": NUDGE_STOP})
+    );
+    let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&state).unwrap()).unwrap();
+    assert_eq!(saved["stopped"], 1);
+    let out = run(
+        "--ai-away-stop-hook",
+        tmp.path(),
+        &state,
+        &stop("Merged. All tests pass."),
+    );
+    assert!(out.status.success() && out.stdout.is_empty());
+    std::fs::write(&state, r#"{"on":false,"denied":0}"#).unwrap();
+    let out = run(
+        "--ai-away-stop-hook",
+        tmp.path(),
+        &state,
+        &stop("Should I merge?"),
+    );
+    assert!(out.status.success() && out.stdout.is_empty(), "back");
+    let out = run("--ai-away-stop-hook", tmp.path(), &state, "not json");
     assert!(out.status.success() && out.stdout.is_empty());
 }
