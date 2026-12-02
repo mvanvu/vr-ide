@@ -477,6 +477,36 @@ fn orch_monitor_a_store_that_cannot_be_read_is_shown_escaped() {
     assert!(!shown.contains('\x1b'), "{shown}");
 }
 
+/// U-4: at 80x24 the marked rule line is wrapped (the whole rule and the mark are readable) and
+/// the rationale label keeps its "not checked" caveat.
+#[test]
+fn orch_monitor_narrow_detail_wraps_the_rule_and_the_rationale_label() {
+    let mut f = sample();
+    let i = at(&f, "P-1");
+    f.proposals
+        .iter_mut()
+        .find(|p| p.proposal.id == "P-1")
+        .unwrap()
+        .proposal
+        .rationale = "because".into();
+    let mut app = app_with(f, "dark");
+    app.settings.language = crate::i18n::Lang::Vi;
+    open(&mut app, i);
+    // Whole screen text with the spaces of wrapping folded, over the top and the bottom scroll.
+    let mut all = String::new();
+    for scroll in [0, usize::MAX / 2] {
+        app.ai.monitor.as_ref().unwrap().detail_scroll.set(scroll);
+        all.push_str(&text(&screen(&mut app, 80, 24)));
+    }
+    let flat = all.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(
+        flat.contains("never push to main without the user's yes"),
+        "{all}"
+    );
+    assert!(flat.contains("◀ an toàn"), "{all}");
+    assert!(flat.contains("chưa được kiểm tra"), "{all}");
+}
+
 #[test]
 fn orch_monitor_vietnamese_labels() {
     let mut app = app_with(sample(), "dark");
