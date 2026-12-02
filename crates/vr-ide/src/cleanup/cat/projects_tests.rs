@@ -1164,3 +1164,368 @@ fn the_projects_category_owns_its_ids_and_runs_through_the_view_registry() {
     assert_eq!(c.ids(), IDS);
     assert!(view_categories().iter().any(|c| c.ids() == IDS));
 }
+
+// ---- QC (DC5) -------------------------------------------------------------------------------
+
+/// An item for `p` with the dev/ino `p` has right now (what a forged or stale key looks like).
+fn forge(good: &Item, p: &Path) -> Item {
+    let st = std::fs::metadata(p).unwrap();
+    Item {
+        key: format!("{}:{}:{}", st.dev(), st.ino(), p.display()),
+        blocked: None,
+        ..good.clone()
+    }
+}
+
+#[test]
+fn a_target_that_is_a_link_to_outside_or_to_home_is_refused() {
+    let rig = Rig::new();
+    let home = rig.base.join(HOME);
+    write(&home.join("Documents/letter.txt"), "precious");
+    write(&home.join(CACHEDIR_TAG), "Signature: x\n");
+    write(&home.join("debug/deps/a.rlib"), "precious");
+    age_tree(&home, days_ago(60));
+    let outside = rig.base.join("outside");
+    write(&outside.join(CACHEDIR_TAG), "Signature: x\n");
+    write(&outside.join("debug/deps/b.rlib"), "precious");
+    age_tree(&outside, days_ago(60));
+    let g = rig.cargo("good");
+    let good = one(&rig.scan(), CARGO, &g).clone();
+    for (name, dest) in [("to-home", &home), ("to-outside", &outside)] {
+        let t = rig.cargo(name);
+        std::fs::remove_dir_all(&t).unwrap();
+        symlink(dest, &t).unwrap();
+        // Never offered.
+        let l = rig.scan();
+        assert!(
+            !listed_paths(&l, CARGO).contains(&t.to_string_lossy().into_owned()),
+            "{name}: {:?}",
+            listed_paths(&l, CARGO)
+        );
+        // A forged item (key of the link's destination, path of the link) is refused too.
+        let forged = forge(&good, dest);
+        let forged = Item {
+            key: format!(
+                "{}:{}:{}",
+                forged.key.split(':').next().unwrap(),
+                forged.key.split(':').nth(1).unwrap(),
+                t.display()
+            ),
+            ..forged
+        };
+        assert!(
+            matches!(rig.clean(&forged), Outcome::Refused(_)),
+            "{name}: {:?}",
+            rig.clean(&forged)
+        );
+        // And the destination itself named directly.
+        assert!(matches!(
+            rig.clean(&forge(&good, dest)),
+            Outcome::Refused(_)
+        ));
+        assert!(
+            std::fs::symlink_metadata(&t)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "{name}: the link is untouched"
+        );
+    }
+    assert!(home.join("Documents/letter.txt").exists() && home.join("debug/deps/a.rlib").exists());
+    assert!(outside.join("debug/deps/b.rlib").exists());
+    assert!(rig.trash().is_empty());
+}
+
+#[test]
+fn a_target_swapped_for_another_inode_between_scan_and_confirm_is_refused() {
+    let rig = Rig::new();
+    let t = rig.cargo("swap");
+    let it = one(&rig.scan(), CARGO, &t).clone();
+    assert_eq!(it.blocked, None);
+    // A complete copy with new inodes, the original removed.
+    let copy = t.with_file_name("target.copy");
+    std::fs::create_dir(&copy).unwrap();
+    for rel in tree(&t) {
+        let (from, to) = (t.join(&rel), copy.join(&rel));
+        if from.is_dir() {
+            std::fs::create_dir_all(&to).unwrap();
+        } else {
+            std::fs::copy(&from, &to).unwrap();
+        }
+    }
+    std::fs::remove_dir_all(&t).unwrap();
+    std::fs::rename(&copy, &t).unwrap();
+    age_tree(&t, days_ago(30));
+    let r = rig.clean(&it);
+    assert!(
+        matches!(&r, Outcome::Refused(w) if w.contains("changed since the scan")),
+        "{r:?}"
+    );
+    assert!(t.join(BIN).exists());
+    assert!(rig.trash().is_empty());
+    assert_eq!(
+        tree(t.parent().unwrap())
+            .iter()
+            .filter(|p| p.contains(".vr-ide-trash"))
+            .count(),
+        0
+    );
+}
+
+#[test]
+fn a_target_with_a_git_tracked_file_is_refused_at_the_scan_and_at_the_confirm() {
+    let rig = Rig::new();
+    // Tracked from the start.
+    let t = rig.cargo("tracked-first");
+    let repo = t.parent().unwrap();
+    git(
+        repo,
+        &["add", "-f", "target/debug/build/x/0a1b2c3d/out/gen.rs"],
+    );
+    git(repo, &["commit", "-q", "-m", "oops"]);
+    age_tree(&t, days_ago(30));
+    // Tracked after the scan (listed, then a file is added to the index).
+    let late = rig.cargo("tracked-late");
+    let l = rig.scan();
+    assert!(blocked_why(&l, CARGO, &t).contains("git"), "{l:?}");
+    let it = one(&l, CARGO, &late).clone();
+    assert_eq!(it.blocked, None);
+    git(late.parent().unwrap(), &["add", "-f", "target/debug/x"]);
+    let r = rig.clean(&it);
+    assert!(matches!(&r, Outcome::Refused(_)), "{r:?}");
+    assert!(late.join(BIN).exists());
+    assert!(t.join("debug/build/x/0a1b2c3d/out/gen.rs").exists());
+    // node_modules with a tracked file.
+    let nm = rig.node("webrepo", "");
+    git(
+        nm.parent().unwrap(),
+        &["add", "-f", "node_modules/left-pad/index.js"],
+    );
+    // The add touched .git/index (a node age input); put it back so git alone decides.
+    set_mtime(&nm.parent().unwrap().join(".git/index"), days_ago(40));
+    let l = rig.scan();
+    assert!(blocked_why(&l, NODE, &nm).contains("git"));
+}
+
+#[test]
+fn the_project_root_and_source_folders_are_never_offered_or_removed() {
+    let rig = Rig::new();
+    let t = rig.cargo("app");
+    let app = t.parent().unwrap().to_path_buf();
+    let nm = rig.node("web", "packages/ui");
+    let l = rig.scan();
+    for p in listed_paths(&l, CARGO) {
+        assert!(p.ends_with("/target"), "{p}");
+    }
+    for p in listed_paths(&l, NODE) {
+        assert!(p.ends_with("/node_modules"), "{p}");
+    }
+    let good = one(&l, CARGO, &t).clone();
+    let good_node = Item {
+        blocked: None,
+        ..one(&l, NODE, &nm).clone()
+    };
+    let web = rig.code.join("web");
+    for p in [
+        app.clone(),
+        app.join("src"),
+        rig.code.clone(),
+        rig.base.join(HOME),
+        web.clone(),
+        web.join("packages/ui"),
+        nm.parent().unwrap().to_path_buf(),
+    ] {
+        for base in [&good, &good_node] {
+            let forged = forge(base, &p);
+            let r = rig.clean(&forged);
+            assert!(matches!(r, Outcome::Refused(_)), "{}: {r:?}", p.display());
+        }
+        assert!(p.exists(), "{}", p.display());
+    }
+    assert!(app.join("src/main.rs").exists() && app.join("Cargo.toml").exists());
+    assert!(web.join("packages/ui/package.json").exists());
+    assert!(rig.trash().is_empty());
+}
+
+#[test]
+fn a_build_running_in_the_project_blocks_it() {
+    let rig = Rig::new();
+    let t = rig.cargo("building");
+    let app = t.parent().unwrap().to_path_buf();
+    // A cargo build holds the target's lock file open.
+    *rig.in_use.lock().unwrap() = InUse {
+        complete: true,
+        paths: vec![app.clone(), t.join("debug/.cargo-lock")],
+        comms: vec!["cargo".into()],
+        cmdlines: vec![vec!["cargo".into(), "build".into()]],
+        ..InUse::default()
+    };
+    let l = rig.scan();
+    assert_eq!(blocked_why(&l, CARGO, &t), "in use by a running process");
+    *rig.in_use.lock().unwrap() = free();
+    let it = one(&rig.scan(), CARGO, &t).clone();
+    assert_eq!(it.blocked, None);
+    *rig.in_use.lock().unwrap() = InUse {
+        complete: true,
+        paths: vec![app.clone(), t.join("debug/.cargo-lock")],
+        comms: vec!["cargo".into()],
+        ..InUse::default()
+    };
+    assert!(matches!(rig.clean(&it), Outcome::Refused(w) if w.contains("in use")));
+    assert!(t.join(BIN).exists());
+}
+
+/// A cargo process whose only trace is its cwd in the project root (nothing open in target yet).
+#[test]
+fn a_cargo_process_with_cwd_in_the_project_root_only_blocks_it() {
+    let rig = Rig::new();
+    let t = rig.cargo("starting");
+    let app = t.parent().unwrap().to_path_buf();
+    *rig.in_use.lock().unwrap() = InUse {
+        complete: true,
+        paths: vec![app.clone()],
+        comms: vec!["cargo".into()],
+        cmdlines: vec![vec!["cargo".into(), "build".into()]],
+        workdirs: vec![procscan::Workdir {
+            names: vec!["cargo".into()],
+            cwd: Some(app.clone()),
+        }],
+        ..InUse::default()
+    };
+    let l = rig.scan();
+    let why = one(&l, CARGO, &t).blocked.clone();
+    assert!(
+        why.is_some(),
+        "a cargo process in the project root is not noticed"
+    );
+}
+
+#[test]
+fn a_target_modified_within_the_quiet_window_is_kept_and_an_older_change_is_not() {
+    let rig = Rig::new();
+    let t = rig.cargo("quiet");
+    let f = t.join("debug/build/x/0a1b2c3d/out/gen.rs");
+    set_mtime(&f, SystemTime::now() - Duration::from_secs(23 * 3600));
+    let l = rig.scan();
+    assert_eq!(
+        blocked_why(&l, CARGO, &t),
+        "something in it changed within 24 h"
+    );
+    let it = Item {
+        blocked: None,
+        ..one(&l, CARGO, &t).clone()
+    };
+    assert!(matches!(rig.clean(&it), Outcome::Refused(w) if w.contains("24 h")));
+    assert!(f.exists());
+    // 25 h ago (and the dirs older still): the quiet window lets go; the age rule (the file
+    // is now the newest thing in the target) is what keeps it, not the quiet window.
+    set_mtime(&f, SystemTime::now() - Duration::from_secs(25 * 3600));
+    let l = rig.scan();
+    assert_eq!(
+        one(&l, CARGO, &t).blocked.as_deref(),
+        Some("used 1 d ago; stale after 14 d")
+    );
+    // Same for node_modules: a fresh file blocks.
+    let nm = rig.node("web", "");
+    write(&nm.join("left-pad/new.js"), "now");
+    let l = rig.scan();
+    assert_eq!(
+        blocked_why(&l, NODE, &nm),
+        "something in it changed within 24 h"
+    );
+}
+
+#[test]
+fn the_aside_move_stays_in_the_parent_and_drain_removes_only_the_aside() {
+    let rig = Rig::new();
+    let t = rig.cargo("aside");
+    let app = t.parent().unwrap().to_path_buf();
+    let sibling = app.join("keepme");
+    write(&sibling.join("a.txt"), "keep");
+    write(&rig.code.join("neighbour.txt"), "keep");
+    let exp = fsx::Expect::of(&t).unwrap();
+    // aside alone: a rename inside the parent, same device, name is the trash prefix.
+    let aside = fsx::aside(&rig.ctx.dir, &app, std::ffi::OsStr::new("target"), exp).unwrap();
+    assert_eq!(aside.parent().unwrap(), app);
+    assert!(
+        aside
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with(".vr-ide-trash-")
+    );
+    assert_eq!(std::fs::metadata(&aside).unwrap().dev(), exp.dev);
+    assert_eq!(std::fs::metadata(&aside).unwrap().ino(), exp.ino);
+    assert!(!t.exists());
+    assert_eq!(rig.trash().len(), 1);
+    // drain with the wrong inode removes nothing.
+    let mut th = rig.throttle(Instant::now() + Duration::from_secs(60));
+    let r = fsx::drain(&aside, exp.dev, exp.ino + 1, &mut th);
+    assert!(!matches!(r, fsx::Drained::Done { .. }), "{r:?}");
+    assert!(aside.join(BIN).exists());
+    // drain with the right inode removes the aside and nothing else.
+    let r = fsx::drain(&aside, exp.dev, exp.ino, &mut th);
+    assert!(matches!(r, fsx::Drained::Done { .. }), "{r:?}");
+    assert!(!aside.exists());
+    fsx::unlist(&rig.ctx.dir, &aside).unwrap();
+    assert!(rig.trash().is_empty());
+    for keep in [
+        app.join("Cargo.toml"),
+        app.join("src/main.rs"),
+        app.join(".gitignore"),
+        sibling.join("a.txt"),
+        rig.code.join("neighbour.txt"),
+    ] {
+        assert!(keep.exists(), "{}", keep.display());
+    }
+    // End to end through the category: the only change below code/ is the target going away.
+    let t2 = rig.cargo("e2e");
+    let before = tree(&rig.code);
+    let it = one(&rig.scan(), CARGO, &t2).clone();
+    assert_eq!(rig.clean(&it), Outcome::Done);
+    let after = tree(&rig.code);
+    let gone: Vec<&String> = before.iter().filter(|p| !after.contains(p)).collect();
+    assert!(gone.iter().all(|p| p.starts_with("e2e/target")), "{gone:?}");
+    assert!(
+        after.iter().all(|p| before.contains(p)),
+        "nothing new is left"
+    );
+    assert!(rig.trash().is_empty());
+}
+
+#[test]
+fn a_process_retitled_by_node_still_counts_as_the_build_tool() {
+    let rig = Rig::new();
+    let t = rig.cargo("app");
+    let app = t.parent().unwrap().to_path_buf();
+    // node sets the title of `npm install` to its own words: comm and argv[0] both read so.
+    let proc_root = rig.base.join("proc");
+    let p = proc_root.join("301");
+    std::fs::create_dir_all(p.join("fd")).unwrap();
+    symlink(&app, p.join("cwd")).unwrap();
+    symlink("/", p.join("root")).unwrap();
+    symlink("/usr/bin/node", p.join("exe")).unwrap();
+    std::fs::write(p.join("cmdline"), "npm install\0").unwrap();
+    std::fs::write(p.join("comm"), "npm install\n").unwrap();
+    std::fs::write(p.join("maps"), "").unwrap();
+    let seen = procscan::scan_in(
+        &proc_root,
+        fsx::euid(),
+        procscan::FD_CAP,
+        &procscan::Origin::default(),
+    );
+    assert!(seen.complete, "{:?}", seen.unread);
+    assert_eq!(
+        seen.workdirs,
+        [procscan::Workdir {
+            names: vec!["npm".into(), "npm".into()],
+            cwd: Some(app.clone()),
+        }]
+    );
+    assert!(seen.tool_in(&app, &BUILD_TOOLS));
+    *rig.in_use.lock().unwrap() = seen;
+    assert_eq!(
+        blocked_why(&rig.scan(), CARGO, &t),
+        "a build tool works in its project (or hides where it works)"
+    );
+}

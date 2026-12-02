@@ -332,6 +332,12 @@ pub fn plain_start(args: &[OsString], origin: &Origin) -> Result<PathBuf, &'stat
     Ok(real)
 }
 
+/// The first word of a process name: node retitles its process, so comm and argv[0] may read
+/// `npm install` while the tool is `npm`.
+fn first_word(name: &str) -> String {
+    name.split(' ').next().unwrap_or_default().to_owned()
+}
+
 /// The process ended while it was read.
 fn gone(e: &std::io::Error) -> bool {
     e.kind() == std::io::ErrorKind::NotFound || e.raw_os_error() == Some(libc::ESRCH)
@@ -402,14 +408,14 @@ fn read_process(dir: &Path, uid: u32, origin: &Origin, out: &mut InUse, fds_left
     match std::fs::read_to_string(dir.join("comm")) {
         Ok(c) => {
             let c = c.trim_end_matches('\n').to_string();
-            names.push(c.clone());
+            names.push(first_word(&c));
             out.comms.push(c);
         }
         Err(e) if gone(&e) => {}
         Err(e) => failed(out, "comm", e),
     }
     if let Some(first) = args.first().and_then(|a| Path::new(a).file_name()) {
-        names.push(first.to_string_lossy().into_owned());
+        names.push(first_word(&first.to_string_lossy()));
     }
     if let Some(cwd) = cwd {
         out.workdirs.push(Workdir { names, cwd });
