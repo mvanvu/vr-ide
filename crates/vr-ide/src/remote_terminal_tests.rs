@@ -124,6 +124,33 @@ fn new_terminal(app: &mut App) {
     app.focus = crate::app::Focus::Terminal;
 }
 
+/// The server's login shell reads `$HOME`'s profile files, and the host's may start an agent or
+/// ask for a passphrase. The variable can only be set for a child process (tests share one
+/// environment and never call `set_var`), so the test runs itself again with `HOME` an empty
+/// folder. True in the parent, after the child passed: the caller returns. False in the child.
+fn in_clean_home(test: &str) -> bool {
+    if std::env::var_os("VR_RT_CLEAN_HOME").is_some() {
+        return false;
+    }
+    let home = tempfile::tempdir().unwrap();
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            &format!("remote_terminal_tests::{test}"),
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env("VR_RT_CLEAN_HOME", "1")
+        .env("HOME", home.path())
+        .output()
+        .unwrap();
+    let text =
+        String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{text}");
+    assert!(text.contains("1 passed"), "{text}");
+    true
+}
+
 /// The last row of the terminal panel drawn at `w` cells in `lang`.
 fn banner(panel: &term::TerminalPanel, w: u16, lang: Lang) -> String {
     let area = Rect::new(0, 0, w, 4);
@@ -180,6 +207,9 @@ impl Clock for NoWait {
 
 #[test]
 fn remote_terminal_new_tab_runs_the_hosts_login_shell_in_the_workspace_folder() {
+    if in_clean_home("remote_terminal_new_tab_runs_the_hosts_login_shell_in_the_workspace_folder") {
+        return;
+    }
     let (_d, root) = project();
     let (mut app, s) = remote_app(&root);
     new_terminal(&mut app);
@@ -207,6 +237,9 @@ fn remote_terminal_new_tab_runs_the_hosts_login_shell_in_the_workspace_folder() 
 
 #[test]
 fn remote_terminal_without_a_folder_starts_in_the_servers_home() {
+    if in_clean_home("remote_terminal_without_a_folder_starts_in_the_servers_home") {
+        return;
+    }
     let (_d, root) = project();
     let (mut app, s) = remote_app(&root);
     app.workspace = crate::workspace::Workspace::empty();
@@ -223,6 +256,10 @@ fn remote_terminal_without_a_folder_starts_in_the_servers_home() {
 
 #[test]
 fn remote_terminal_start_waits_off_the_ui_thread_and_keeps_typing_for_the_shell() {
+    if in_clean_home("remote_terminal_start_waits_off_the_ui_thread_and_keeps_typing_for_the_shell")
+    {
+        return;
+    }
     let (_d, root) = project();
     let (mut app, s) = remote_app(&root);
     // The helper does not answer while the link is held: the start blocks in its thread.
