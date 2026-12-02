@@ -498,7 +498,16 @@ fn orch_monitor_narrow_detail_wraps_the_rule_and_the_rationale_label() {
         app.ai.monitor.as_ref().unwrap().detail_scroll.set(scroll);
         all.push_str(&text(&screen(&mut app, 80, 24)));
     }
-    let flat = all.split_whitespace().collect::<Vec<_>>().join(" ");
+    // Only the panel side of each row: the welcome text and the divider left of it would split a
+    // wrapped phrase.
+    let flat = all
+        .lines()
+        .map(|l| l.rsplit('│').next().unwrap_or(l))
+        .collect::<Vec<_>>()
+        .join(" ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
     assert!(
         flat.contains("never push to main without the user's yes"),
         "{all}"
