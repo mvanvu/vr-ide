@@ -1,0 +1,753 @@
+//! The Monitor view of the AI panel (P3 M8, AC-M8): the state header, the findings and the
+//! proposals as one list, and a detail pane per item. State, data and keys live in
+//! `ai::monitor_tab`; this file only draws.
+//!
+//! Every text drawn here is written by the monitor model, by agents or by hand (a finding's
+//! quote is a digest line, a rationale is model prose): it is data (SEC-M3) and goes through
+//! `ui::safe_text::sanitize` before it is measured or drawn. The diff is rendered by code from
+//! the proposal's validated edits, never from the model's prose.
+
+use ratatui::buffer::Buffer;
+use ratatui::layout::Rect;
+use ratatui::style::{Modifier, Style};
+use ratatui::text::Span;
+
+use crate::ai::monitor_tab::{self, FindingState, Item, MonitorTab};
+use crate::app::App;
+use crate::orch::mon_model::{
+    FindingClass, FindingRecord, MrPhase, Proposal, ProposalKind, ProposalRecord, ProposalState,
+};
+use crate::orch::mon_store::MonitorFile;
+use crate::orch::mon_validate::{DiffKind, DiffLine, is_safety_line};
+use crate::theme::Theme;
+use crate::ui::orch_board::truncate;
+use crate::ui::safe_text::sanitize;
+
+/// Lines of a landing's gate log shown, from its end.
+const GATE_TAIL: usize = 12;
+/// Longest a gate-log line is kept before it is drawn.
+const GATE_LINE: usize = 400;
+/// Most diff lines built for the detail (a proposal holds at most 8 edits of 4 KiB).
+const DIFF_MAX: usize = 400;
+
+fn width_of(s: &str) -> usize {
+    Span::raw(s).width()
+}
+
+/// `s` cut into pieces of at most `w` cells (an empty text is one empty piece).
+fn wrap(s: &str, w: usize) -> Vec<String> {
+    if w == 0 {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut used = 0;
+    for c in s.chars() {
+        let cw = width_of(c.encode_utf8(&mut [0; 4]));
+        if used + cw > w && !cur.is_empty() {
+            out.push(std::mem::take(&mut cur));
+            used = 0;
+        }
+        cur.push(c);
+        used += cw;
+    }
+    out.push(cur);
+    out
+}
+
+/// `MM-DD HH:MM` of a unix time in the zone vr-ide runs in.
+fn stamp(at: i64) -> String {
+    let zone = crate::ai::limits::Zone::local();
+    let local = at + zone.offset(at);
+    let (_, m, d) = crate::ai::usage::civil_from_days(local.div_euclid(86_400));
+    let hm = local.rem_euclid(86_400);
+    let mut s = format!("{m:02}-{d:02} {:02}:{:02}", hm / 3600, hm % 3600 / 60);
+    if !zone.known {
+        s.push_str(" UTC");
+    }
+    s
+}
+
+// ---------------------------------------------------------------- labels and styles
+
+fn proposal_state(app: &App, s: ProposalState) -> &'static str {
+    match s {
+        ProposalState::Waiting => app.t("orch_monitor.p_waiting"),
+        ProposalState::Approved => app.t("orch_monitor.p_approved"),
+        ProposalState::Applying => app.t("orch_monitor.p_applying"),
+        ProposalState::GateFailed => app.t("orch_monitor.p_gate_failed"),
+        ProposalState::Stale => app.t("orch_monitor.p_stale"),
+        ProposalState::Merged => app.t("orch_monitor.p_merged"),
+        ProposalState::PushFailed => app.t("orch_monitor.p_push_failed"),
+        ProposalState::Override => app.t("orch_monitor.p_override"),
+        ProposalState::Task => app.t("orch_monitor.p_task"),
+        ProposalState::Rejected => app.t("orch_monitor.p_rejected"),
+    }
+}
+
+fn proposal_style(s: ProposalState, theme: &Theme) -> Style {
+    match s {
+        ProposalState::Waiting => theme.attention,
+        ProposalState::Approved | ProposalState::Applying => Style::default().fg(theme.ai_accent()),
+        ProposalState::GateFailed | ProposalState::Stale | ProposalState::PushFailed => theme.error,
+        ProposalState::Merged | ProposalState::Override | ProposalState::Task => theme.ok,
+        ProposalState::Rejected => theme.dim,
+    }
+}
+
+fn finding_state(app: &App, s: FindingState) -> &'static str {
+    match s {
+        FindingState::Plain => "",
+        FindingState::ForYou => app.t("orch_monitor.f_you"),
+        FindingState::Done => app.t("orch_monitor.f_done"),
+        FindingState::Declined => app.t("orch_monitor.f_declined"),
+        FindingState::Open => app.t("orch_monitor.f_open"),
+        FindingState::Unacked => app.t("orch_monitor.f_unacked"),
+    }
+}
+
+fn finding_style(s: FindingState, theme: &Theme) -> Style {
+    match s {
+        FindingState::Plain | FindingState::Declined => theme.dim,
+        FindingState::ForYou => theme.attention,
+        FindingState::Done => theme.ok,
+        FindingState::Open => theme.warning,
+        FindingState::Unacked => theme.error.add_modifier(Modifier::BOLD),
+    }
+}
+
+fn class_label(app: &App, c: FindingClass) -> &'static str {
+    match c {
+        FindingClass::RunFix => app.t("orch_monitor.c_run_fix"),
+        FindingClass::Rules => app.t("orch_monitor.c_rules"),
+        FindingClass::Note => app.t("orch_monitor.c_note"),
+    }
+}
+
+fn kind_label(app: &App, k: ProposalKind) -> &'static str {
+    match k {
+        ProposalKind::Text => app.t("orch_monitor.k_text"),
+        ProposalKind::Code => app.t("orch_monitor.k_code"),
+    }
+}
+
+fn dest_label(app: &App, p: &Proposal) -> &'static str {
+    match p.destination {
+        crate::orch::mon_model::Destination::Repo => app.t("orch_monitor.dest_repo"),
+        crate::orch::mon_model::Destination::Override => app.t("orch_monitor.dest_override"),
+    }
+}
+
+/// The phase as its wire name (`gate-failed`, `push-failed`, …).
+fn phase_name(p: MrPhase) -> String {
+    serde_json::to_value(p)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_owned))
+        .unwrap_or_default()
+}
+
+// ---------------------------------------------------------------- the diff
+
+/// The unified-diff-shaped lines of a proposal, built by code from its validated edits: the
+/// removed lines (`old`), then the added ones (`new`), per edit, bounded. The monitor's prose is
+/// not in it. `safety` marks the removed lines the safety lexicon flags (only for a `safety`
+/// proposal).
+pub fn edits_diff(p: &Proposal) -> Vec<(DiffLine, bool)> {
+    let mut out: Vec<(DiffLine, bool)> = Vec::new();
+    let line = |kind, text: String, mark: bool| (DiffLine { kind, text }, mark);
+    'edits: for (i, e) in p.edits.iter().enumerate() {
+        let head = [
+            line(DiffKind::File, format!("--- a/{}", e.target), false),
+            line(DiffKind::File, format!("+++ b/{}", e.target), false),
+            line(
+                DiffKind::Hunk,
+                format!("@@ edit {} of {} @@", i + 1, p.edits.len()),
+                false,
+            ),
+        ];
+        let removed = e.old.split('\n').map(|l| {
+            let mark = p.safety && is_safety_line(l);
+            line(DiffKind::Removed, format!("-{l}"), mark)
+        });
+        let added = e
+            .new
+            .split('\n')
+            .map(|l| line(DiffKind::Added, format!("+{l}"), false));
+        for l in head.into_iter().chain(removed).chain(added) {
+            if out.len() >= DIFF_MAX {
+                out.push(line(DiffKind::Note, "diff cut".into(), false));
+                break 'edits;
+            }
+            out.push(l);
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------- detail lines
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Look {
+    Title,
+    Label,
+    Plain,
+    Dim,
+    Band,
+    Diff(DiffKind),
+    Marked,
+}
+
+/// One logical line of the detail: its look, whether a long text wraps (else it is cut), and the
+/// raw text (sanitized when drawn).
+struct DLine {
+    look: Look,
+    wrap: bool,
+    text: String,
+    /// Vr-ide's own mark after a cut line; it stays on screen when the text is cut to the width.
+    tail: String,
+}
+
+fn dl(look: Look, wrap: bool, text: impl Into<String>) -> DLine {
+    DLine {
+        look,
+        wrap,
+        text: text.into(),
+        tail: String::new(),
+    }
+}
+
+fn text_lines(out: &mut Vec<DLine>, look: Look, text: &str) {
+    for l in text.split('\n') {
+        out.push(dl(look, true, l));
+    }
+}
+
+fn finding_lines(app: &App, f: &FindingRecord) -> Vec<DLine> {
+    let x = &f.finding;
+    let mut out = vec![
+        dl(
+            Look::Title,
+            false,
+            app.tf(
+                "orch_monitor.d_finding",
+                &[
+                    ("id", &x.id),
+                    ("class", &class_label(app, x.class)),
+                    ("rule", &x.rule_ref),
+                ],
+            ),
+        ),
+        dl(
+            Look::Dim,
+            false,
+            app.tf("orch_monitor.d_by", &[("actor", &x.actor), ("at", &x.at)]),
+        ),
+    ];
+    let state = monitor_tab::finding_state(f);
+    if state != FindingState::Plain {
+        let ack = match &f.ack {
+            Some(a) if !a.reason.is_empty() => {
+                format!("{} ({})", finding_state(app, state), a.reason)
+            }
+            _ => finding_state(app, state).to_string(),
+        };
+        out.push(dl(
+            Look::Plain,
+            true,
+            format!("{}: {ack}", app.t("orch_monitor.d_ack")),
+        ));
+    }
+    out.push(dl(Look::Plain, false, ""));
+    out.push(dl(
+        Look::Label,
+        false,
+        app.tf("orch_monitor.d_evidence", &[("line", &x.line_id)]),
+    ));
+    text_lines(&mut out, Look::Dim, &x.quote);
+    out.push(dl(Look::Plain, false, ""));
+    out.push(dl(Look::Label, false, app.t("orch_monitor.d_text")));
+    text_lines(&mut out, Look::Plain, &x.text);
+    if !x.instruction.is_empty() {
+        out.push(dl(Look::Plain, false, ""));
+        out.push(dl(Look::Label, false, app.t("orch_monitor.d_instruction")));
+        text_lines(&mut out, Look::Plain, &x.instruction);
+    }
+    out
+}
+
+fn proposal_lines(app: &App, file: &MonitorFile, r: &ProposalRecord) -> Vec<DLine> {
+    let p = &r.proposal;
+    let mut out = vec![
+        dl(
+            Look::Title,
+            false,
+            app.tf(
+                "orch_monitor.d_proposal",
+                &[
+                    ("id", &p.id),
+                    ("state", &proposal_state(app, r.state)),
+                    ("kind", &kind_label(app, p.kind)),
+                ],
+            ),
+        ),
+        dl(
+            Look::Plain,
+            true,
+            app.tf("orch_monitor.d_dest", &[("dest", &dest_label(app, p))]),
+        ),
+        dl(
+            Look::Plain,
+            true,
+            app.tf(
+                "orch_monitor.d_targets",
+                &[("files", &p.targets.join(", "))],
+            ),
+        ),
+    ];
+    if !p.findings.is_empty() {
+        out.push(dl(
+            Look::Dim,
+            true,
+            app.tf("orch_monitor.d_cites", &[("ids", &p.findings.join(", "))]),
+        ));
+    }
+    if let Some(reason) = &r.reject_reason {
+        out.push(dl(
+            Look::Plain,
+            true,
+            app.tf("orch_monitor.d_reject", &[("reason", reason)]),
+        ));
+    }
+    if p.safety {
+        // Wrapped, never cut: the warning must be readable whole on a narrow panel.
+        out.push(dl(Look::Band, true, app.t("orch_monitor.band")));
+    }
+    out.push(dl(Look::Plain, false, ""));
+    out.push(dl(Look::Label, false, app.t("orch_monitor.d_diff")));
+    for (d, mark) in edits_diff(p) {
+        if mark {
+            let mut line = dl(Look::Marked, false, d.text);
+            line.tail = format!("  ◀ {}", app.t("orch_monitor.safety_flag"));
+            out.push(line);
+        } else {
+            out.push(dl(Look::Diff(d.kind), false, d.text));
+        }
+    }
+    // The evidence: the digest lines the cited findings quote.
+    for id in &p.findings {
+        let Some(f) = file.findings.iter().find(|f| f.finding.id == *id) else {
+            continue;
+        };
+        out.push(dl(Look::Plain, false, ""));
+        out.push(dl(
+            Look::Label,
+            false,
+            app.tf("orch_monitor.d_evidence", &[("line", &f.finding.line_id)]),
+        ));
+        text_lines(&mut out, Look::Dim, &f.finding.quote);
+    }
+    out.push(dl(Look::Plain, false, ""));
+    match file
+        .mrs
+        .iter()
+        .filter(|m| m.proposal == p.id)
+        .max_by_key(|m| m.n)
+    {
+        Some(m) => {
+            out.push(dl(
+                Look::Label,
+                false,
+                app.tf(
+                    "orch_monitor.d_gate",
+                    &[
+                        ("mr", &format!("MR-{}", m.n)),
+                        ("phase", &phase_name(m.phase)),
+                    ],
+                ),
+            ));
+            let lines: Vec<&str> = m.gate_log.lines().collect();
+            let from = lines.len().saturating_sub(GATE_TAIL);
+            for l in &lines[from..] {
+                let cut: String = l.chars().take(GATE_LINE).collect();
+                out.push(dl(Look::Dim, true, cut));
+            }
+        }
+        None => out.push(dl(Look::Dim, false, app.t("orch_monitor.d_no_gate"))),
+    }
+    if !p.rationale.is_empty() {
+        out.push(dl(Look::Plain, false, ""));
+        out.push(dl(Look::Label, false, app.t("orch_monitor.d_rationale")));
+        text_lines(&mut out, Look::Dim, &p.rationale);
+    }
+    out
+}
+
+fn style_of(look: Look, theme: &Theme) -> Style {
+    match look {
+        Look::Title => theme.text.add_modifier(Modifier::BOLD),
+        Look::Label => theme.dim.add_modifier(Modifier::BOLD),
+        Look::Plain => theme.text,
+        Look::Dim => theme.dim,
+        Look::Band => theme
+            .warning
+            .add_modifier(Modifier::BOLD | Modifier::REVERSED),
+        Look::Marked => theme
+            .git_deleted
+            .add_modifier(Modifier::BOLD | Modifier::REVERSED),
+        Look::Diff(DiffKind::File) => theme.dim.add_modifier(Modifier::BOLD),
+        Look::Diff(DiffKind::Hunk) => Style::default().fg(theme.ai_accent()),
+        Look::Diff(DiffKind::Added) => theme.git_added,
+        Look::Diff(DiffKind::Removed) => theme.git_deleted,
+        Look::Diff(DiffKind::Context) => theme.text,
+        Look::Diff(DiffKind::Note) => theme.dim,
+    }
+}
+
+// ---------------------------------------------------------------- drawing
+
+fn put(buf: &mut Buffer, x: u16, y: u16, text: &str, max: usize, style: Style) {
+    buf.set_stringn(x, y, text, max, style);
+}
+
+pub fn render(buf: &mut Buffer, area: Rect, app: &App, theme: &Theme) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let base = theme.text;
+    let w = usize::from(area.width);
+    for y in area.y..area.y + area.height {
+        put(buf, area.x, y, &" ".repeat(w), w, base);
+    }
+    let Some(tab) = &app.ai.monitor else {
+        return;
+    };
+    let watch = &app.ai.mon_watch;
+    let file = watch.file();
+    let last = area.y + area.height - 1;
+
+    // Header: the title and the switch, the last scan and when the next is due.
+    let state = &file.state;
+    let mut head = format!(
+        " {} · {}",
+        app.t("orch_monitor.title"),
+        if state.on {
+            app.t("orch_monitor.on")
+        } else {
+            app.t("orch_monitor.off")
+        }
+    );
+    match state.last_scan {
+        Some(at) => {
+            let s = app.tf("orch_monitor.last_scan", &[("at", &stamp(at))]);
+            head += &format!(" · {s}");
+            if state.on {
+                let due = at + crate::orch::mon_run::SCAN_EVERY;
+                let s = app.tf("orch_monitor.next_due", &[("at", &stamp(due))]);
+                head += &format!(" · {s}");
+            }
+        }
+        None => head += &format!(" · {}", app.t("orch_monitor.no_scan")),
+    }
+    put(
+        buf,
+        area.x,
+        area.y,
+        &truncate(&head, w),
+        w,
+        base.add_modifier(Modifier::BOLD),
+    );
+    let mut y = area.y + 1;
+
+    // Counts, and why the view cannot change anything when another vr-ide orchestrates.
+    if y <= last {
+        let counts = app.tf(
+            "orch_monitor.counts",
+            &[
+                ("findings", &file.findings.len()),
+                ("proposals", &file.proposals.len()),
+                ("waiting", &monitor_tab::waiting(file)),
+            ],
+        );
+        put(
+            buf,
+            area.x + 1,
+            y,
+            &truncate(&counts, w.saturating_sub(2)),
+            w,
+            theme.dim,
+        );
+        y += 1;
+        let viewer = app
+            .orch
+            .get()
+            .is_some_and(|o| o.role() == crate::orch::runtime::Role::Viewer);
+        // The reason is on its own row so a narrow panel does not cut it.
+        if viewer && y <= last {
+            put(
+                buf,
+                area.x + 1,
+                y,
+                &truncate(app.t("orch_monitor.viewer"), w.saturating_sub(2)),
+                w,
+                theme.warning,
+            );
+            y += 1;
+        }
+    }
+
+    // Footer: the keys.
+    let hint = if tab.detail {
+        app.t("orch_monitor.hint_detail")
+    } else {
+        app.t("orch_monitor.hint")
+    };
+    if last > y {
+        put(
+            buf,
+            area.x + 1,
+            last,
+            &truncate(hint, w.saturating_sub(2)),
+            w,
+            theme.dim,
+        );
+    }
+    let body_end = if last > y { last } else { last + 1 };
+    if y >= body_end {
+        return;
+    }
+    let room = usize::from(body_end - y);
+    tab.page.set(room);
+
+    if let Some(e) = watch.error() {
+        let text = app.tf("orch_monitor.unreadable", &[("error", &sanitize(e))]);
+        put(
+            buf,
+            area.x + 1,
+            y,
+            &truncate(&text, w.saturating_sub(2)),
+            w,
+            theme.error,
+        );
+        return;
+    }
+    let items = monitor_tab::items(file);
+    if items.is_empty() {
+        put(
+            buf,
+            area.x + 1,
+            y,
+            &truncate(app.t("orch_monitor.empty"), w.saturating_sub(2)),
+            w,
+            theme.dim,
+        );
+        return;
+    }
+    let selected = tab.selected.min(items.len() - 1);
+    if tab.detail {
+        draw_detail(buf, area, y, room, app, tab, file, items[selected], theme);
+    } else {
+        draw_list(buf, area, y, room, app, tab, &items, selected, theme);
+    }
+}
+
+enum Row<'a> {
+    Head(String),
+    Item(usize, Item<'a>),
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_list(
+    buf: &mut Buffer,
+    area: Rect,
+    y0: u16,
+    room: usize,
+    app: &App,
+    tab: &MonitorTab,
+    items: &[Item<'_>],
+    selected: usize,
+    theme: &Theme,
+) {
+    let w = usize::from(area.width);
+    let findings = items
+        .iter()
+        .filter(|i| matches!(i, Item::Finding(_)))
+        .count();
+    let proposals = items.len() - findings;
+    let mut rows: Vec<Row<'_>> = Vec::new();
+    if findings > 0 {
+        let title = app.t("orch_monitor.sec_findings");
+        rows.push(Row::Head(format!("{title} ({findings})")));
+    }
+    let mut sel_row = 0;
+    for (i, it) in items.iter().enumerate() {
+        if i == findings && proposals > 0 {
+            let title = app.t("orch_monitor.sec_proposals");
+            rows.push(Row::Head(format!("{title} ({proposals})")));
+        }
+        if i == selected {
+            sel_row = rows.len();
+        }
+        rows.push(Row::Item(i, *it));
+    }
+    // Keep the selected row in view; a heading above the first item stays with it.
+    let mut first = tab.scroll.get().min(rows.len().saturating_sub(1));
+    if sel_row < first {
+        first = sel_row;
+    } else if sel_row >= first + room {
+        first = sel_row + 1 - room;
+    }
+    if sel_row == first && first > 0 && matches!(rows[first - 1], Row::Head(..)) {
+        first -= 1;
+    }
+    tab.scroll.set(first);
+    for (n, row) in rows.iter().skip(first).take(room).enumerate() {
+        let y = y0 + n as u16;
+        match row {
+            Row::Head(title) => {
+                put(
+                    buf,
+                    area.x + 1,
+                    y,
+                    &truncate(title, w.saturating_sub(2)),
+                    w,
+                    theme.dim.add_modifier(Modifier::BOLD),
+                );
+            }
+            Row::Item(i, it) => {
+                let on = *i == selected;
+                draw_item(buf, area, y, app, it, on, theme);
+            }
+        }
+    }
+}
+
+/// One list row: a margin, the id, the state, then the kind and what it is about.
+fn draw_item(
+    buf: &mut Buffer,
+    area: Rect,
+    y: u16,
+    app: &App,
+    it: &Item<'_>,
+    on: bool,
+    theme: &Theme,
+) {
+    let w = usize::from(area.width);
+    let pick = |s: Style| if on { theme.list_selected } else { s };
+    if on {
+        put(buf, area.x, y, &" ".repeat(w), w, theme.list_selected);
+    }
+    let (id, state, state_style, rest) = match it {
+        Item::Finding(f) => {
+            let s = monitor_tab::finding_state(f);
+            (
+                sanitize(&f.finding.id),
+                finding_state(app, s).to_string(),
+                finding_style(s, theme),
+                format!(
+                    "{} · {} · {}",
+                    class_label(app, f.finding.class),
+                    sanitize(&f.finding.rule_ref),
+                    sanitize(&f.finding.text).replace('\n', " ")
+                ),
+            )
+        }
+        Item::Proposal(p) => {
+            let mut rest = format!(
+                "{} · {}",
+                kind_label(app, p.proposal.kind),
+                match p.proposal.destination {
+                    crate::orch::mon_model::Destination::Repo => "D1",
+                    crate::orch::mon_model::Destination::Override => "D2",
+                }
+            );
+            if p.proposal.safety {
+                rest += &format!(" · {}!", app.t("orch_monitor.safety_flag"));
+            }
+            if let Some(t) = p.proposal.targets.first() {
+                rest += &format!(" · {}", sanitize(t));
+                if p.proposal.targets.len() > 1 {
+                    rest += &format!(" +{}", p.proposal.targets.len() - 1);
+                }
+            }
+            (
+                sanitize(&p.proposal.id),
+                proposal_state(app, p.state).to_string(),
+                proposal_style(p.state, theme),
+                rest,
+            )
+        }
+    };
+    const ID_W: usize = 5;
+    const STATE_W: usize = 13;
+    let mut x = area.x + 1;
+    let end = area.x + area.width;
+    let mut cell = |text: &str, width: usize, style: Style, x: &mut u16| {
+        let room = usize::from(end.saturating_sub(*x));
+        if room == 0 {
+            return;
+        }
+        let cut = truncate(text, width.min(room));
+        put(buf, *x, y, &cut, room, style);
+        *x += (width + 1) as u16;
+    };
+    cell(
+        &id,
+        ID_W,
+        pick(theme.text.add_modifier(Modifier::BOLD)),
+        &mut x,
+    );
+    cell(&state, STATE_W, pick(state_style), &mut x);
+    let room = usize::from(end.saturating_sub(x));
+    if room > 0 {
+        put(buf, x, y, &truncate(&rest, room), room, pick(theme.text));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_detail(
+    buf: &mut Buffer,
+    area: Rect,
+    y0: u16,
+    room: usize,
+    app: &App,
+    tab: &MonitorTab,
+    file: &MonitorFile,
+    item: Item<'_>,
+    theme: &Theme,
+) {
+    let w = usize::from(area.width).saturating_sub(2);
+    let lines = match item {
+        Item::Finding(f) => finding_lines(app, f),
+        Item::Proposal(p) => proposal_lines(app, file, p),
+    };
+    // Visual lines: sanitized, then wrapped or cut to the width.
+    let mut visual: Vec<(String, Look)> = Vec::new();
+    for l in &lines {
+        let text = sanitize(&l.text);
+        if l.wrap {
+            visual.extend(wrap(&text, w).into_iter().map(|t| (t, l.look)));
+        } else {
+            let room = w.saturating_sub(l.tail.chars().count());
+            visual.push((format!("{}{}", truncate(&text, room), l.tail), l.look));
+        }
+    }
+    tab.detail_len.set(visual.len());
+    let max = visual.len().saturating_sub(room);
+    let from = tab.detail_scroll.get().min(max);
+    tab.detail_scroll.set(from);
+    for (n, (text, look)) in visual.iter().skip(from).take(room).enumerate() {
+        let y = y0 + n as u16;
+        let style = style_of(*look, theme);
+        if matches!(look, Look::Band | Look::Marked) {
+            put(
+                buf,
+                area.x,
+                y,
+                &" ".repeat(usize::from(area.width)),
+                usize::from(area.width),
+                style,
+            );
+        }
+        put(buf, area.x + 1, y, text, w, style);
+    }
+}

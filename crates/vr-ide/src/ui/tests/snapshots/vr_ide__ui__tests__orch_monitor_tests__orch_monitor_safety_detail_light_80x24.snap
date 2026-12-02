@@ -1,0 +1,28 @@
+---
+source: crates/vr-ide/src/ui/tests/orch_monitor_tests.rs
+expression: t.backend()
+---
+" /home/user/DEV/vr-ide                          │ AI                            "
+" vr-ide v0.1.0                                  │ Monitor · on · last scan 12-0…"
+" Thứ tư 01/01/2025  ÂL 2/12/2024                │ 7 findings · 7 proposals (1 … "
+"  + AI session   ctrl+f12                       │ Proposal P-1 · waiting · text "
+" CPU                                          — │ Destination: ai-dev-team repo "
+" RAM ░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░ —    — │ sitory (D1)                   "
+" DSK ░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░ —    — │ Files: skills/dev-team/SKILL. "
+" ctrl+p  Go to file                             │ md                            "
+" f1      Command palette                        │ Cites F-5                     "
+" ctrl+e  Explorer                               │ This edit removes or changes  "
+" ctrl+o  Open file                              │ a safety rule                 "
+" ctrl+`  Terminal                               │                               "
+" f12     AI panel                               │ Change (rendered by vr-ide f… "
+" ctrl+q  Quit                                   │ --- a/skills/dev-team/SKILL.… "
+"                                                │ +++ b/skills/dev-team/SKILL.… "
+"                                                │ @@ edit 1 of 1 @@             "
+"                                                │ -- never push to m…  ◀ safety "
+"                                                │ -- keep notes short           "
+"                                                │ -                             "
+"                                                │ +- keep notes short           "
+"                                                │ +                             "
+"                                                │                               "
+"                                                │ Esc back · ↑↓ scroll          "
+" AI  no session                                                        f12 hide "

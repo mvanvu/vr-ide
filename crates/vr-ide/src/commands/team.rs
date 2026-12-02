@@ -34,7 +34,39 @@ pub const COMMANDS: &[CommandSpec] = &[
         title: "Team: Run Report",
         run: report,
     },
+    CommandSpec {
+        name: "team.monitor",
+        title: "Team: Show Monitor",
+        run: monitor,
+    },
+    CommandSpec {
+        name: "team.monitor_toggle",
+        title: "Team: Monitor On/Off",
+        run: monitor_toggle,
+    },
 ];
+
+/// `Team: Show Monitor` (M8, AC-M8): the read-only Monitor view in the AI panel. Local-only like
+/// the board: the place table refuses it in a remote window, and while an SSH place is the
+/// active one the view is refused with the same notice.
+fn monitor(app: &mut App, _: CmdArgs) -> CmdResult {
+    if refused_while_ssh_active(app, "team.monitor") {
+        crate::ai::monitor_tab::close(app);
+        return Ok(());
+    }
+    crate::ai::monitor_tab::show(app);
+    Ok(())
+}
+
+/// `Team: Monitor On/Off` (M8, AC-M1, SEC-M10): flips the repo's monitor switch; the only writer
+/// of it. Local-only (AC-M14); only the orchestrating vr-ide writes.
+fn monitor_toggle(app: &mut App, _: CmdArgs) -> CmdResult {
+    if refused_while_ssh_active(app, "team.monitor_toggle") {
+        return Ok(());
+    }
+    crate::ai::monitor_tab::toggle(app);
+    Ok(())
+}
 
 /// `Team: Run Report` (R1, AC-T15): rebuilds `.ai-dev-team/workspace/run-report.md` from the
 /// board and vr-ide's own run log and opens it. Local-only: the place table refuses it in a
@@ -522,6 +554,155 @@ mod tests {
         assert!(t.app.run_command("team.answer", CmdArgs::None));
         assert!(t.app.dialog.is_none());
         assert!(notices(&t.app).contains("no question is waiting"));
+    }
+
+    /// The state folder of `team()`'s runtime, which the monitor store of these tests uses too.
+    fn state_of(t: &mut Team) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let state = t.root.parent().unwrap().join("state");
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700)).unwrap();
+        t.app.ai.mon_watch.set_state(state.clone());
+        state
+    }
+
+    fn monitor_on(state: &std::path::Path, root: &std::path::Path) -> Option<bool> {
+        use crate::orch::mon_store::MonitorStore;
+        use crate::orch::store::Access;
+        MonitorStore::open(state, root, Access::ReadOnly)
+            .ok()
+            .map(|s| s.data().state.on)
+    }
+
+    #[test]
+    fn team_monitor_toggle_flips_the_switch_in_the_orchestrating_window_and_it_persists() {
+        let mut t = team();
+        let state = state_of(&mut t);
+        started(&mut t.app, Role::Orchestrator);
+        assert_eq!(monitor_on(&state, &t.root), Some(false));
+        assert!(t.app.run_command("team.monitor_toggle", CmdArgs::None));
+        assert_eq!(
+            monitor_on(&state, &t.root),
+            Some(true),
+            "{}",
+            notices(&t.app)
+        );
+        assert!(
+            notices(&t.app).contains("Monitor on"),
+            "{}",
+            notices(&t.app)
+        );
+        // The view reads the new state at once.
+        assert!(t.app.run_command("team.monitor", CmdArgs::None));
+        assert!(screen(&mut t.app).contains("Monitor · on"));
+        assert!(t.app.run_command("team.monitor_toggle", CmdArgs::None));
+        assert_eq!(monitor_on(&state, &t.root), Some(false));
+        assert!(
+            notices(&t.app).contains("Monitor off"),
+            "{}",
+            notices(&t.app)
+        );
+        assert!(screen(&mut t.app).contains("Monitor · off"));
+        // Not under the repo: the switch lives in vr-ide's state (SEC-M10).
+        assert!(!t.root.join(".ai-dev-team").join("monitor.json").exists());
+    }
+
+    #[test]
+    fn team_monitor_toggle_is_refused_by_a_second_instance_and_writes_nothing() {
+        let mut t = team();
+        let state = state_of(&mut t);
+        let end = Instant::now() + Duration::from_secs(10);
+        let _lock = loop {
+            if let Some(l) = OrchestratorLock::try_acquire(&t.root).unwrap() {
+                break Arc::new(l);
+            }
+            assert!(Instant::now() < end, "the lock was never free");
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        started(&mut t.app, Role::Viewer);
+        assert!(t.app.run_command("team.monitor_toggle", CmdArgs::None));
+        let n = notices(&t.app);
+        assert_eq!(
+            n.matches(
+                "another vr-ide runs this repo's team; only that window switches the monitor"
+            )
+            .count(),
+            1,
+            "{n}"
+        );
+        assert_eq!(monitor_on(&state, &t.root), Some(false));
+        assert!(!state.join("team").exists(), "a viewer created the store");
+        // The view opens read-only and says why; no key in it changes anything.
+        assert!(t.app.run_command("team.monitor", CmdArgs::None));
+        assert!(screen(&mut t.app).contains("read-only: another vr-ide runs this repo's team"));
+        for c in ['a', 'r', 'd', 'x', 't'] {
+            let k = KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE);
+            assert!(crate::ai::monitor_tab::handle_key(&mut t.app, &k));
+        }
+        assert!(!state.join("team").exists());
+    }
+
+    #[test]
+    fn team_monitor_toggle_without_a_team_runtime_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, _) = test_app(dir.path());
+        let state = tempfile::tempdir().unwrap();
+        app.ai.mon_watch.set_state(state.path().to_path_buf());
+        assert!(app.run_command("team.monitor_toggle", CmdArgs::None));
+        assert!(
+            notices(&app).contains("no team runs for this folder"),
+            "{}",
+            notices(&app)
+        );
+        assert!(std::fs::read_dir(state.path()).unwrap().next().is_none());
+    }
+
+    /// Plan ssh-ws §3 (AC-M14): the Monitor is local-only; while an SSH place is the active one
+    /// both commands are refused with the table's notice, and with LOCAL active again they run.
+    #[test]
+    fn team_monitor_commands_are_refused_while_an_ssh_place_is_active() {
+        let mut t = team();
+        let state = state_of(&mut t);
+        started(&mut t.app, Role::Orchestrator);
+        let ssh = t.app.places.test_add("bob@devbox");
+        t.app.places.last = ssh;
+        let want = crate::place::not_available(t.app.lang(), "The team monitor");
+        for id in ["team.monitor", "team.monitor_toggle"] {
+            t.app.notices.clear();
+            assert!(t.app.run_command(id, CmdArgs::None));
+            assert_eq!(notices(&t.app), want, "{id}");
+        }
+        assert!(t.app.ai.monitor.is_none());
+        assert_eq!(monitor_on(&state, &t.root), Some(false));
+        t.app.places.last = crate::places::PlaceId::LOCAL;
+        assert!(t.app.run_command("team.monitor_toggle", CmdArgs::None));
+        assert_eq!(monitor_on(&state, &t.root), Some(true));
+    }
+
+    #[test]
+    fn team_monitor_notice_reaches_the_user_with_the_view_closed_once_per_proposal() {
+        use crate::ai::monitor_tab_tests::proposal;
+        use crate::orch::mon_model::ProposalState;
+        use crate::orch::mon_store::MonitorStore;
+        use crate::orch::store::Access;
+        let mut t = team();
+        let state = state_of(&mut t);
+        started(&mut t.app, Role::Orchestrator);
+        let t0 = Instant::now();
+        // The baseline read, then a proposal arrives waiting: one notice, the view not open.
+        crate::ai::monitor_tab::poll(&mut t.app, t0);
+        assert!(t.app.ai.monitor.is_none());
+        let lock = t.app.orch.get().unwrap().lock().unwrap().clone();
+        let mut owner = MonitorStore::open(&state, &t.root, Access::Owner(lock)).unwrap();
+        owner
+            .update(|f| f.proposals.push(proposal("P-1", ProposalState::Waiting)))
+            .unwrap();
+        crate::ai::monitor_tab::poll(&mut t.app, t0 + crate::ai::monitor_tab::POLL);
+        crate::ai::monitor_tab::poll(&mut t.app, t0 + crate::ai::monitor_tab::POLL * 2);
+        crate::ai::monitor_tab::poll(&mut t.app, t0 + crate::ai::monitor_tab::POLL * 3);
+        let n = notices(&t.app);
+        assert_eq!(n.matches("proposal P-1 is waiting").count(), 1, "{n}");
+        assert!(n.contains("Team: Show Monitor"), "{n}");
     }
 
     #[test]
