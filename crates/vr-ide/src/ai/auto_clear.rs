@@ -129,20 +129,17 @@ impl Book {
         Some(dir.join(format!("{}-{hex}", std::process::id())))
     }
 
-    /// Tab `serial` is clearing (tests).
-    #[cfg(test)]
+    /// Tab `serial` is clearing (its resume line is still to come).
     pub(crate) fn clearing(&self, serial: u64) -> bool {
         self.tabs.get(&serial).is_some_and(|t| t.clearing.is_some())
     }
 
-    /// The user's last input in tab `serial` (tests).
-    #[cfg(test)]
+    /// The user's last key, paste or click in tab `serial`.
     pub(crate) fn typed_at(&self, serial: u64) -> Option<Instant> {
         self.tabs.get(&serial).and_then(|t| t.typed_at)
     }
 
-    /// Tab `serial` waits for the hand-off it was asked for (tests).
-    #[cfg(test)]
+    /// Tab `serial` waits for the hand-off it was asked for.
     pub(crate) fn asked(&self, serial: u64) -> bool {
         self.tabs.get(&serial).is_some_and(|t| t.asked.is_some())
     }
@@ -638,7 +635,7 @@ fn ask(app: &mut App, i: usize, now: Instant, left: u8) -> bool {
 
 /// `text` and Enter into the session's program, as the account switch types its line. False
 /// when the program could not be written to.
-fn type_line(s: &mut AiSession, text: &str) -> bool {
+pub(crate) fn type_line(s: &mut AiSession, text: &str) -> bool {
     let mut bytes = vr_term::encode_paste(text, s.tab.grid_now().modes);
     bytes.push(b'\r');
     // What follows on the screen is the answer to this line, not the user's text.

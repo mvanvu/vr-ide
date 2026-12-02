@@ -666,6 +666,7 @@ fn short(commit: &str) -> &str {
 /// long says so once. True when something changed.
 pub fn poll(app: &mut App) -> bool {
     let mut changed = plugin_tick(app, Instant::now());
+    changed |= super::team_update::poll(app);
     let mut i = 0;
     while i < app.ai.team_start.len() {
         let p = &mut app.ai.team_start[i];

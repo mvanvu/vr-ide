@@ -140,6 +140,8 @@ pub const COMMANDS: &[(&str, Where)] = &[
     ("ai.rename", Any),
     ("ai.close", Any),
     ("ai.start_team", AI_TEAM),
+    // AW-4: downloads into the local state folder's plugin clone and snapshots.
+    ("ai.team_update", AI_TEAM),
     ("ai.clear_context", AI_CLEAR),
     // AW-1: a state flag of this vr-ide; a remote window's sessions get the screen fallback.
     ("ai.away", Any),

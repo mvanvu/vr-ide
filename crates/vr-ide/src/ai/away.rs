@@ -31,6 +31,10 @@
 //!    blocks a turn ending with a question to the user; sessions without it get the question
 //!    nudge on screen ([`ask_nudge`]). Both count in the state file (`stopped`, `passed`).
 //!
+//! 6. The ai-dev-team commands (AW-4, [`super::away_team`]): the team sessions get
+//!    `/ai-dev-team:hangs-up` at their idle prompt when away goes on and `/ai-dev-team:iam-back`
+//!    when it goes off; the user typing either command toggles away mode.
+//!
 //! A remote window's sessions run on the server: no settings file of theirs is reachable, so
 //! they get the PTY fallback only and one place notice says so.
 
@@ -144,6 +148,8 @@ pub struct Away {
     mark_seen: Option<std::time::SystemTime>,
     /// [`INPUT_MARK`] was looked at once.
     mark_looked: bool,
+    /// The ai-dev-team commands typed into team sessions (AW-4).
+    pub(crate) team: super::away_team::Book,
 }
 
 /// A failed state write is said at most this often (it is retried every tick).
@@ -1246,6 +1252,7 @@ fn auto_tick(app: &mut App, now: Instant) -> bool {
 /// Keys or a paste sent to an AI tab, as the bytes sent: a finished line saying the user is away
 /// or back toggles away mode.
 pub fn typed(app: &mut App, bytes: &[u8]) {
+    let serial = app.ai.active_session().map(|s| s.serial);
     let text = String::from_utf8_lossy(bytes);
     let mut chars = text.chars();
     let mut lines = Vec::new();
@@ -1279,8 +1286,19 @@ pub fn typed(app: &mut App, bytes: &[u8]) {
     for l in lines {
         if let Some(on) = phrase(&l) {
             set(app, on);
+        } else {
+            super::away_team::typed_line(app, serial, &l);
         }
     }
+}
+
+/// The screen fallback has nothing under way on session `serial` (no Esc, line or Enter of
+/// its own pending).
+pub(crate) fn fallback_idle(app: &App, serial: u64) -> bool {
+    app.away
+        .watches
+        .get(&serial)
+        .is_none_or(|w| w.step == Step::Idle)
 }
 
 // ---- settings -----------------------------------------------------------------------------------
@@ -1437,6 +1455,7 @@ pub fn tick(app: &mut App, now: Instant) -> bool {
     if !app.away.restarts.is_empty() {
         dirty |= restarts(app, now);
     }
+    dirty |= super::away_team::tick(app, now);
     dirty
 }
 
@@ -1455,7 +1474,7 @@ fn screen(s: &super::AiSession) -> Option<(Vec<String>, usize)> {
 /// claude's idle point, by the account switch's rules (SEC-30): quiet for a second, its idle
 /// input box on screen ([`super::switch::start_screen`]) with nothing typed in it, no dialog
 /// and no turn running.
-fn idle(s: &super::AiSession, now: Instant) -> bool {
+pub(crate) fn idle(s: &super::AiSession, now: Instant) -> bool {
     if !s.running() || !s.limit_watch.quiet(now) {
         return false;
     }
