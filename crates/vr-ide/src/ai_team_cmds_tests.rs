@@ -30,6 +30,8 @@ fn team_app() -> (tempfile::TempDir, App) {
     let (d, mut app) = ai_app();
     let state = d.path().join(".state");
     std::fs::create_dir(&state).unwrap();
+    // The production check wants 0700; the machine's umask must not decide it.
+    std::fs::set_permissions(&state, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
     app.ai.state_dir = Some(state);
     app.ai.usage_exe = Some(script(
         &d.path().join(".bin"),

@@ -686,23 +686,22 @@ fn selected(app: &App) -> Sel {
 /// holds the runtime's Owner store), else the reading keys. A code proposal offers "create
 /// task" only where a task board exists for it.
 pub fn hint(app: &App, detail: bool) -> &'static str {
-    let t = |k: &'static str| app.t(k);
     match selected(app) {
         Sel::Proposal { state, kind, .. } if OPEN.contains(&state) && can_act(app) => {
             let board = kind == ProposalKind::Code && has_task_board(app);
             match (kind, detail) {
-                (ProposalKind::Text, false) => t("orch_monitor.hint_proposal"),
-                (ProposalKind::Text, true) => t("orch_monitor.hint_detail_proposal"),
-                (ProposalKind::Code, false) if board => t("orch_monitor.hint_task"),
-                (ProposalKind::Code, true) if board => t("orch_monitor.hint_detail_task"),
-                (ProposalKind::Code, false) => t("orch_monitor.hint_code"),
-                (ProposalKind::Code, true) => t("orch_monitor.hint_detail_code"),
+                (ProposalKind::Text, false) => app.t("orch_monitor.hint_proposal"),
+                (ProposalKind::Text, true) => app.t("orch_monitor.hint_detail_proposal"),
+                (ProposalKind::Code, false) if board => app.t("orch_monitor.hint_task"),
+                (ProposalKind::Code, true) if board => app.t("orch_monitor.hint_detail_task"),
+                (ProposalKind::Code, false) => app.t("orch_monitor.hint_code"),
+                (ProposalKind::Code, true) => app.t("orch_monitor.hint_detail_code"),
             }
         }
-        Sel::Override(_) if detail => t("orch_monitor.hint_detail_override"),
-        Sel::Override(_) => t("orch_monitor.hint_override"),
-        _ if detail => t("orch_monitor.hint_detail"),
-        _ => t("orch_monitor.hint"),
+        Sel::Override(_) if detail => app.t("orch_monitor.hint_detail_override"),
+        Sel::Override(_) => app.t("orch_monitor.hint_override"),
+        _ if detail => app.t("orch_monitor.hint_detail"),
+        _ => app.t("orch_monitor.hint"),
     }
 }
 
@@ -1113,15 +1112,14 @@ fn check(act: &Act, id: &str, dest: Option<Destination>) -> Result<Checked, Stri
             let Some(pin) = &act.pin else {
                 return Err(i18n::t(lang, "orch_monitor.no_pin").to_owned());
             };
-            let base = mon_validate::d2_base(&pin.source, &pin.commit, &stored.targets).map_err(
-                |e| {
+            let base =
+                mon_validate::d2_base(&pin.source, &pin.commit, &stored.targets).map_err(|e| {
                     i18n::tf(
                         lang,
                         "orch_monitor.base_failed",
                         &[("id", &id), ("error", &e)],
                     )
-                },
-            )?;
+                })?;
             mon_validate::validate_proposal(&stored, &base, &ctx).map_err(|r| invalid(&r))?
         }
     };
@@ -1633,7 +1631,10 @@ fn pick_proposal(app: &mut App) {
 
 /// `a`: checks the selected proposal on its destination's base; the confirm dialog follows.
 fn approve_key(app: &mut App) {
-    let Sel::Proposal { id, state, kind, .. } = selected(app) else {
+    let Sel::Proposal {
+        id, state, kind, ..
+    } = selected(app)
+    else {
         return pick_proposal(app);
     };
     if !OPEN.contains(&state) {

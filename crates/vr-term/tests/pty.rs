@@ -16,8 +16,7 @@ const T: Duration = Duration::from_secs(10);
 
 /// A child that ignores SIGHUP. Its loop ends with the test process, so a test that fails
 /// before the SIGKILL, or is killed itself, leaves nothing behind.
-const IGNORES_HUP: &str =
-    "trap '' HUP; echo ignoring; while @TEST_ALIVE@; do sleep 0.1; done";
+const IGNORES_HUP: &str = "trap '' HUP; echo ignoring; while @TEST_ALIVE@; do sleep 0.1; done";
 
 #[test]
 fn sgr_colours_reach_the_cells() {

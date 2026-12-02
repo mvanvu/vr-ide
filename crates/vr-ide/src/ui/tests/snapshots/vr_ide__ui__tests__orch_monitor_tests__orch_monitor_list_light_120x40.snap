@@ -20,7 +20,7 @@ expression: t.backend()
 "                                    │                                   │ P-4   override      text · D2 · skills/dev-te…"
 "                                    │ CALENDAR          Month 1 · 2025  │ P-5   rejected      text · D1 · skills/dev-te…"
 "                                    │ Thứ Tư 01/01/2025 · Lunar 2/12    │ P-6   task          code (becomes a task) · D…"
-"                                    │ Tháng Đinh Sửu · Năm Giáp Thìn    │ P-7   stale         text · D1 · skills/dev-te…"
+"                                    │ Ngày Canh Ngọ · Tháng Đinh Sửu    │ P-7   stale         text · D1 · skills/dev-te…"
 "                                    │  Mo  Tu  We  Th  Fr  Sa  Su       │                                               "
 "                                    │           1   2   3   4   5       │                                               "
 "                                    │           2   3   4   5   6       │                                               "

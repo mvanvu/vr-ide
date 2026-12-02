@@ -363,7 +363,9 @@ struct MonStage {
 impl MonStage {
     /// Its report can no longer be taken: closed by [`Ctx::close_stages`] after the tick.
     fn close(&self) {
-        self.closes.borrow_mut().push((self.scan_id.clone(), self.stage));
+        self.closes
+            .borrow_mut()
+            .push((self.scan_id.clone(), self.stage));
     }
 }
 
@@ -787,7 +789,8 @@ fn is_word(c: char) -> bool {
 
 /// `rule` in `text` with no word character right before or after it (BASE-1 is not BASE-12).
 fn names_rule(text: &str, rule: &str) -> bool {
-    text.match_indices(rule).any(|(i, _)| word_at(text, i, rule))
+    text.match_indices(rule)
+        .any(|(i, _)| word_at(text, i, rule))
 }
 
 fn word_at(text: &str, i: usize, rule: &str) -> bool {

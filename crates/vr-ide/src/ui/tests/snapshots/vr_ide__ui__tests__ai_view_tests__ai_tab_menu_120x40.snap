@@ -20,7 +20,7 @@ expression: t.backend()
 "                                    │                                   │                                               "
 "  ACCOUNTS ───────────────────── 3  │ CALENDAR          Month 1 · 2025  │                                               "
 "  ▶ claude@work      not used yet   │ Thứ Tư 01/01/2025 · Lunar 2/12    │                                               "
-"  · claude@personal  limited        │ Tháng Đinh Sửu · Năm Giáp Thìn    │                                               "
+"  · claude@personal  limited        │ Ngày Canh Ngọ · Tháng Đinh Sửu    │                                               "
 "  · codex@team       not used yet   │  Mo  Tu  We  Th  Fr  Sa  Su       │                                               "
 "                                    │           1   2   3   4   5       │                                               "
 "                                    │           2   3   4   5   6       │                                               "
