@@ -1086,7 +1086,21 @@ mod login_tests {
             "the account's own lock was let go"
         );
         drop(window);
-        remove(state, "work").unwrap();
+        // A fork in another test thread holds a copy of the descriptor until its exec closes it,
+        // so the lock can outlive `drop` by a moment; only that refusal is waited out.
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            match remove(state, "work") {
+                Err(e) if e == "its login window is open" && std::time::Instant::now() < until => {
+                    std::thread::yield_now();
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                other => {
+                    other.unwrap();
+                    break;
+                }
+            }
+        }
         assert!(!folder.exists() && !data.exists());
     }
 

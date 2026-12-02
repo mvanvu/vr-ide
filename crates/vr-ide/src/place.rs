@@ -43,6 +43,7 @@ pub fn not_available(lang: crate::i18n::Lang, feature: &str) -> String {
         "This command" => t(lang, "place.f_command"),
         "The team board" => t(lang, "place.f_team_board"),
         "The team agent view" => t(lang, "place.f_team_agent"),
+        "The team monitor" => t(lang, "place.f_team_monitor"),
         "Clearing an AI session's context" => t(lang, "place.f_ai_clear"),
         other => other,
     };

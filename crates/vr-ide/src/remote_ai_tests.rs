@@ -623,6 +623,8 @@ struct ChildDirs {
     root: PathBuf,
     home: PathBuf,
     state: PathBuf,
+    /// The system programs without any agent tool the host has (`codex`, `gemini`).
+    sys: PathBuf,
 }
 
 fn child_dirs() -> ChildDirs {
@@ -646,6 +648,20 @@ fn child_dirs() -> ChildDirs {
     std::os::unix::fs::DirBuilderExt::mode(&mut std::fs::DirBuilder::new(), 0o700)
         .create(&state)
         .unwrap();
+    let sys = base.join("sysbin");
+    std::fs::create_dir_all(&sys).unwrap();
+    for dir in ["/usr/bin", "/bin"] {
+        let Ok(rd) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        for e in rd.flatten() {
+            let n = e.file_name();
+            if ["claude", "codex", "gemini"].iter().any(|t| n == *t) {
+                continue;
+            }
+            let _ = std::os::unix::fs::symlink(e.path(), sys.join(&n));
+        }
+    }
     crate::ai::accounts::create(&state, "claude", "work").unwrap();
     std::fs::create_dir_all(state.join("ai-login")).unwrap();
     ChildDirs {
@@ -654,6 +670,7 @@ fn child_dirs() -> ChildDirs {
         root,
         home,
         state,
+        sys,
     }
 }
 
@@ -683,7 +700,10 @@ fn run_child(name: &str, dirs: &ChildDirs, trace: Option<&Path>) -> String {
         "--test-threads=1",
     ])
     .env_clear()
-    .env("PATH", format!("{}:/usr/bin:/bin", dirs.bin.display()))
+    .env(
+        "PATH",
+        format!("{}:{}", dirs.bin.display(), dirs.sys.display()),
+    )
     .env("HOME", &dirs.home)
     .env(ENV_STATE, &dirs.state)
     .env(ENV_ROOT, &dirs.root)

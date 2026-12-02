@@ -238,6 +238,7 @@ const MARKED: &[(&str, &str, usize)] = &[
     ("ai/board_tab.rs", "guarded", 1),
     ("ai/mod.rs", "guarded", 2),
     ("ai/mod.rs", "local-state", 2),
+    ("ai/monitor_tab.rs", "guarded", 1),
     ("ai/picker.rs", "local-state", 1),
     ("ai/restore.rs", "guarded", 2),
     ("ai/review.rs", "guarded", 1),
