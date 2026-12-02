@@ -2143,19 +2143,23 @@ fn has(lines: &[String], text: &str) -> bool {
 fn remote_guard_alarms_catch_local_writes_spawns_and_children() {
     let _g = lock(&LOCK);
 
+    // The snapshot alarm names the created file by its full decoy path.
+    let created = |lines: &[String], name: &str| {
+        lines.iter().any(|l| {
+            l.starts_with("alarm: local decoy created ") && l.ends_with(&format!("/{name}"))
+        })
+    };
+
     let (lib, _) = alarm(&|m| {
         let _ = vr_fs::ops::create_file(&m.decoy.join("x.txt"));
     });
-    assert!(has(&lib, "alarm: local decoy created x.txt"), "{lib:?}");
+    assert!(created(&lib, "x.txt"), "{lib:?}");
 
     let (threaded, _) = alarm(&|m| {
         let d = m.decoy.clone();
         let _ = std::thread::spawn(move || vr_fs::ops::create_file(&d.join("t.txt"))).join();
     });
-    assert!(
-        has(&threaded, "alarm: local decoy created t.txt"),
-        "{threaded:?}"
-    );
+    assert!(created(&threaded, "t.txt"), "{threaded:?}");
 
     let (raw, end) = alarm(&|m| {
         std::fs::write(m.decoy.join("a.txt"), "overwritten\n").unwrap();
@@ -2761,8 +2765,15 @@ fn remote_guard_reports_late_effects_of_a_step() {
         ),
         "{next:?}"
     );
+    // The snapshot alarm names the created file by its full decoy path.
+    let created = |lines: &[String], at: &str, name: &str| {
+        lines.iter().any(|l| {
+            l.starts_with(&format!("{at}: local decoy created "))
+                && l.ends_with(&format!("/{name}"))
+        })
+    };
     assert!(
-        has(&next, "after starts a worker: local decoy created late-lib.txt"),
+        created(&next, "after starts a worker", "late-lib.txt"),
         "{next:?}"
     );
 
@@ -2786,10 +2797,7 @@ fn remote_guard_reports_late_effects_of_a_step() {
         "{end:?}"
     );
     assert!(
-        has(
-            &end,
-            "after the last step (a slow worker): local decoy created slow.txt"
-        ),
+        created(&end, "after the last step (a slow worker)", "slow.txt"),
         "the slow worker's write is waited for: {end:?}"
     );
     assert!(!has(&end, "late.txt"), "already reported: {end:?}");

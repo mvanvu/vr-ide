@@ -10,6 +10,7 @@ mod common;
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::fs;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
@@ -49,6 +50,25 @@ impl Server {
         }
     }
 
+    /// `bytes` with every path of the server's copy renamed to the shared folder's name.
+    fn to_shared(&self, bytes: &[u8]) -> Vec<u8> {
+        let disk = self
+            .disk
+            .canonicalize()
+            .unwrap_or_else(|_| self.disk.clone());
+        let from = disk.as_os_str().as_bytes();
+        let to = self.shared.as_os_str().as_bytes();
+        let mut out = Vec::with_capacity(bytes.len());
+        let mut rest = bytes;
+        while let Some(i) = rest.windows(from.len()).position(|w| w == from) {
+            out.extend_from_slice(&rest[..i]);
+            out.extend_from_slice(to);
+            rest = &rest[i + from.len()..];
+        }
+        out.extend_from_slice(rest);
+        out
+    }
+
     fn seen(&self) -> Vec<PathBuf> {
         self.seen.lock().unwrap().clone()
     }
@@ -63,7 +83,10 @@ impl GitExec for Server {
         lim: &Limits,
     ) -> vr_git::Result<Output> {
         let cwd = self.on_server(cwd);
-        self.runner.run(&cwd, args, stdin, lim)
+        let mut out = self.runner.run(&cwd, args, stdin, lim)?;
+        // The server answers in its own namespace: its git prints the shared folder's name.
+        out.stdout = self.to_shared(&out.stdout);
+        Ok(out)
     }
 
     fn probe(&self, paths: &[&Path]) -> Vec<Option<PathProbe>> {
@@ -214,7 +237,17 @@ fn a_server_repo_reaches_only_its_exec_never_the_local_twin() {
         .unwrap()
         .expect("the server's repo");
     assert_eq!(repo.workdir(), shared, "named in the server's namespace");
+    assert_eq!(repo.git_dir(), shared.join(".git"));
     assert_eq!(branch(&repo.head().unwrap()), Some("srv"));
+    // A folder only the server has: resolving it on the local disk would find nothing.
+    t.server.write("srv-only/b.txt", "b\n");
+    let deep = Repo::discover_with(
+        &shared.join("srv-only/b.txt"),
+        t.server_options(server.clone()),
+    )
+    .unwrap()
+    .expect("resolved by the server");
+    assert_eq!(deep.workdir(), shared);
     // The server's committed text, not the local one: one changed line against "server\n".
     let changes = repo
         .line_changes(&shared.join("a.txt"), "server\nmore\n")
@@ -246,13 +279,17 @@ fn a_server_repo_reaches_only_its_exec_never_the_local_twin() {
 
     let seen = server.seen();
     assert!(seen.contains(&shared.join("a.txt")), "{seen:?}");
-    assert!(seen.contains(&shared.join(".git/HEAD")), "the worker's stamp: {seen:?}");
+    assert!(
+        seen.contains(&shared.join(".git/HEAD")),
+        "the worker's stamp: {seen:?}"
+    );
     assert_eq!(t.local_spawns(), 0, "no local git started");
     assert_eq!(snapshot(&shared), before, "the local twin is unchanged");
 }
 
 /// Ports `local_runner_refuses_decoy_relative_and_parent_paths`: a relative, empty or `..`
 /// path of a server goes to that server's exec as it is; nothing runs or is probed locally.
+/// The server resolves the `..` path, so it names the server's repo, never the local one.
 #[test]
 fn a_server_path_relative_or_with_parent_stays_on_its_exec() {
     let t = twin();
@@ -263,13 +300,22 @@ fn a_server_path_relative_or_with_parent_stays_on_its_exec() {
     for p in [
         PathBuf::from("repo"),
         PathBuf::from(""),
-        up.clone(),
         PathBuf::from("a.txt"),
     ] {
         let r = Repo::discover_with(&p, t.server_options(server.clone()));
         assert!(matches!(r, Ok(None)), "{p:?}: {r:?}");
         assert!(server.seen().contains(&p), "{p:?} went to the server");
     }
+    let repo = Repo::discover_with(&up, t.server_options(server.clone()))
+        .unwrap()
+        .expect("the server resolves the parent path");
+    assert_eq!(repo.workdir(), shared);
+    assert_eq!(
+        branch(&repo.head().unwrap()),
+        Some("srv"),
+        "the server's repo"
+    );
+    assert!(server.seen().contains(&up), "{up:?} went to the server");
     assert_eq!(t.local_spawns(), 0, "no local git started");
     assert_eq!(snapshot(&shared), before);
 }

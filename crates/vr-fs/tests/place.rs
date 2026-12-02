@@ -869,7 +869,9 @@ mod place_fs {
         let s = At::new(PlaceId::LOCAL, &t.state);
         local.create_file(&s.join("a/b.txt")).unwrap();
         local.create_dir(&s.join("d")).unwrap();
-        local.rename(&s.join("a/b.txt"), &s.join("a/c.txt")).unwrap();
+        local
+            .rename(&s.join("a/b.txt"), &s.join("a/c.txt"))
+            .unwrap();
         local.copy(&s.join("a"), &s.join("a2")).unwrap();
         assert_eq!(
             local.move_to(&s.join("a2"), &s.join("d")).unwrap(),

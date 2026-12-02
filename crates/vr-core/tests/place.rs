@@ -202,7 +202,10 @@ fn local_io_keeps_working_beside_a_server_document() {
         &mut |_| {},
     )
     .unwrap();
-    assert!(matches!(outcome, safe_replace::Outcome::Replaced), "{outcome:?}");
+    assert!(
+        matches!(outcome, safe_replace::Outcome::Replaced),
+        "{outcome:?}"
+    );
     assert_eq!(fs::read_to_string(&target).unwrap(), "newer\n");
     // The server document is still refused afterwards.
     not_local(server.save_overwrite());

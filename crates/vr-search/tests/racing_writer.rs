@@ -205,8 +205,15 @@ mod root_containment {
         let state_before = snapshot(&fx.state);
         let results = apply_replace(&preview, std::slice::from_ref(&link));
         let e = results[0].1.as_ref().expect_err("refused");
-        assert!(e.to_string().contains("not a file inside the project"), "{e}");
-        assert_eq!(snapshot(&fx.outside), before, "the outside file is unchanged");
+        assert!(
+            e.to_string().contains("not a file inside the project"),
+            "{e}"
+        );
+        assert_eq!(
+            snapshot(&fx.outside),
+            before,
+            "the outside file is unchanged"
+        );
         assert_eq!(snapshot(&fx.state), state_before, "no temp file was left");
     }
 
