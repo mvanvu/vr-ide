@@ -257,8 +257,7 @@ fn walk_roots(roots: Vec<(PathBuf, String)>, tx: Sender<IndexMsg>) -> usize {
     let mut readable = 0;
     let mut truncated = false;
     for (root, name) in &roots {
-        if let Err(e) = vr_core::fence::check_resolved(root).and_then(|()| std::fs::read_dir(root))
-        {
+        if let Err(e) = std::fs::read_dir(root) {
             errors.push(format!("{}: {e}", root.display()));
             continue;
         }

@@ -15,7 +15,7 @@ use std::sync::mpsc::Sender;
 
 use vr_core::{
     At, Backing, DiskState, DiskVersion, DocError, Document, FsEvent, OwnWrites, PlaceId, Saved,
-    WatchError, Watcher, fence,
+    WatchError, Watcher,
 };
 
 use crate::ops::{self, BatchResult, FsOpError, SystemTrash, Trash};
@@ -89,7 +89,7 @@ impl fmt::Debug for Seen {
 }
 
 /// The workspace file system of one window. Paths are absolute, in the place's own namespace
-/// (a remote path never names a local file, see the fence in `vr_core::fence`).
+/// (a remote path never names a local file: [`PlaceFs`] hands each place only its own paths).
 pub trait WorkspaceFs: Send + Sync {
     fn kind(&self) -> PlaceKind;
     /// Opens a file as a document. `allow_outside`: the user agreed that this path may lead
@@ -247,8 +247,7 @@ impl WorkspaceFs for LocalFs {
     }
 
     fn is_dir(&self, p: &Path) -> bool {
-        // A refused path is reported as "not a folder" without a stat.
-        fence::check_resolved(p).is_ok() && p.is_dir()
+        p.is_dir()
     }
 
     fn create_file(&self, p: &Path) -> Result<(), FsOpError> {
@@ -620,8 +619,7 @@ impl PlaceWatch {
 
 #[cfg(test)]
 mod tests {
-    //! The conformance suite on `LocalFs`, plus what only the local place does. Unit tests
-    //! never arm the fence (`tests/fence.rs` does, in its own process).
+    //! The conformance suite on `LocalFs`, plus what only the local place does.
     use super::*;
     use crate::conformance::Fixture;
     use crate::ops::FakeTrash;
@@ -709,10 +707,20 @@ mod tests {
         let doc = catch_unwind(AssertUnwindSafe(|| {
             local.save_doc(&mut server_doc, PlaceSave::As(&to))
         }));
+        // A file operation too (the retired fence's `trap_mode_panics_on_a_file_operation`):
+        // a server path that names a local folder panics before anything is created there.
+        let dir = tempfile::tempdir().unwrap();
+        let made = dir.path().join("new.txt");
+        let op = catch_unwind(AssertUnwindSafe(|| {
+            local.create_file(&At::new(PlaceId(2), &made))
+        }));
         PlaceFs::set_mismatch_trap(false);
         let text = |r: Box<dyn std::any::Any + Send>| r.downcast_ref::<String>().cloned();
         let msg = text(path.unwrap_err()).unwrap_or_default();
         assert!(msg.contains("place mismatch: /srv/x of place 2"), "{msg}");
+        let msg = text(op.unwrap_err()).unwrap_or_default();
+        assert!(msg.contains("place mismatch:"), "{msg}");
+        assert!(!made.exists());
         let msg = text(doc.unwrap_err()).unwrap_or_default();
         assert!(msg.contains("place mismatch: a External document"), "{msg}");
         // Disarmed again: refusals, not panics.

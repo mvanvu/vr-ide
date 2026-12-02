@@ -61,7 +61,7 @@ impl Repo {
     }
 
     pub fn discover_with(path: &Path, opts: Options) -> Result<Option<Repo>> {
-        // Through the exec (the repo may be on another machine) and behind the fence locally.
+        // Through the exec: the repo may be on another machine.
         let is_dir = probe_with(&opts, &[path])
             .first()
             .is_some_and(|p| p.as_ref().is_some_and(|p| p.is_dir));

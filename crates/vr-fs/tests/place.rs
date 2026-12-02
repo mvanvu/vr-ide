@@ -637,4 +637,279 @@ mod place_fs {
         assert_eq!(fs.place(), PlaceId(1));
         assert_eq!(format!("{fs:?}"), "PlaceFs::Remote(1)");
     }
+
+    // ---- the retired fence's cases (S12), each as a per-place check --------------------------
+    //
+    // The old `tests/fence.rs` armed a process-wide fence and called the local entry points with
+    // paths under a local decoy folder. A server path now reaches the local disk only through
+    // `PlaceFs`, which refuses every `At` of another place before any I/O: the same decoy, named
+    // by server `At`s, must stay unchanged.
+
+    /// Paths, kinds, mtimes and contents under `root`, the root's own mtime included (an entry
+    /// created and removed again still changes it).
+    fn snapshot(root: &Path) -> Vec<(PathBuf, std::time::SystemTime, Vec<u8>)> {
+        fn walk(dir: &Path, out: &mut Vec<(PathBuf, std::time::SystemTime, Vec<u8>)>) {
+            let mut entries: Vec<PathBuf> = fs::read_dir(dir)
+                .unwrap()
+                .map(|e| e.unwrap().path())
+                .collect();
+            entries.sort();
+            for p in entries {
+                let m = fs::symlink_metadata(&p).unwrap();
+                let bytes = if m.is_file() {
+                    fs::read(&p).unwrap()
+                } else {
+                    Vec::new()
+                };
+                out.push((p.clone(), m.modified().unwrap(), bytes));
+                if m.is_dir() {
+                    walk(&p, out);
+                }
+            }
+        }
+        let m = fs::metadata(root).unwrap();
+        let mut out = vec![(root.to_path_buf(), m.modified().unwrap(), Vec::new())];
+        walk(root, &mut out);
+        out
+    }
+
+    /// `state/` (a local folder of this machine) and `project/`, the local twin of a server
+    /// folder of the same path, with `state/mine.txt`.
+    struct Twin {
+        _dir: tempfile::TempDir,
+        state: PathBuf,
+        decoy: PathBuf,
+        mine: PathBuf,
+    }
+
+    fn twin() -> Twin {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let state = root.join("state");
+        let decoy = root.join("project");
+        fs::create_dir_all(&state).unwrap();
+        fs::create_dir_all(decoy.join("sub")).unwrap();
+        fs::write(decoy.join("a.txt"), "decoy a\n").unwrap();
+        fs::write(decoy.join("sub/b.txt"), "decoy b\n").unwrap();
+        let mine = state.join("mine.txt");
+        fs::write(&mine, "mine\n").unwrap();
+        Twin {
+            _dir: dir,
+            state,
+            decoy,
+            mine,
+        }
+    }
+
+    fn local_with_trash(trash: PathBuf) -> PlaceFs {
+        PlaceFs::Local(Arc::new(LocalFs::with_trash(Box::new(FakeTrash::new(
+            trash,
+        )))))
+    }
+
+    /// Every file operation, listing, document call and watch of the local place with
+    /// `server` (an `At` of a server naming a local path) next to `own` (a local `At`): each
+    /// refused as a path of another place.
+    fn refuses_server_at(fs: &PlaceFs, server: &At, own: &At) {
+        let dir = server.parent().unwrap();
+        unsupported_op(fs.create_file(server));
+        unsupported_op(fs.create_file(&dir.join("deep/er/new.txt")));
+        unsupported_op(fs.create_dir(&dir.join("newdir")));
+        unsupported_op(fs.rename(server, &dir.join("renamed.txt")));
+        unsupported_op(fs.rename(server, own));
+        unsupported_op(fs.rename(own, &dir.join("planted.txt")));
+        unsupported_op(fs.copy(server, &dir.join("copy.txt")));
+        unsupported_op(fs.copy(server, own));
+        unsupported_op(fs.copy(own, &dir.join("planted.txt")));
+        unsupported_op(fs.move_to(server, &own.parent().unwrap()));
+        unsupported_op(fs.move_to(own, &dir));
+        for (_, r) in fs.delete(&[server.clone(), dir.clone()]) {
+            unsupported_op(r);
+        }
+        unsupported_doc(fs.open_doc(server, 1 << 20, false));
+        unsupported_doc(fs.open_doc(server, 1 << 20, true));
+        unsupported_doc(fs.seen(server));
+        let err = fs.children(&dir, &dir, true, true).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Unsupported);
+        let own_dir = own.parent().unwrap();
+        let err = fs.children(&own_dir, &dir, true, true).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Unsupported);
+        assert!(!fs.is_dir(&dir), "a refused path is not a folder");
+        let (tx, _rx) = mpsc::channel();
+        let mut w = fs.watcher(tx).unwrap();
+        assert!(matches!(
+            w.watch(server),
+            Err(WatchError::Path(_, ref e)) if e.kind() == io::ErrorKind::Unsupported
+        ));
+        assert!(matches!(
+            w.watch_dir(&dir),
+            Err(WatchError::Path(_, ref e)) if e.kind() == io::ErrorKind::Unsupported
+        ));
+    }
+
+    /// Ports `file_operations_refuse_decoy_paths`, `local_fs_refuses_decoy_paths` and the
+    /// listing half of `listing_and_index_refuse_decoy_paths` (vr-fs), and
+    /// `watcher_entry_points_refuse_decoy_paths` (vr-core).
+    #[test]
+    fn placefs_server_ats_leave_the_local_twin_unchanged() {
+        let t = twin();
+        let trash = t.state.join("trash");
+        let local = local_with_trash(trash.clone());
+        let own = At::new(PlaceId::LOCAL, &t.mine);
+        // A document of the local file and a version taken before, as an open tab holds them.
+        let a = At::new(PlaceId::LOCAL, t.decoy.join("a.txt"));
+        let mut doc = local.open_doc(&a, 1 << 20, false).unwrap();
+        doc.buffer.insert_text("typed");
+        let seen = local.seen(&a).unwrap();
+        let before = snapshot(&t.decoy);
+        for place in [PlaceId(1), PlaceId(5)] {
+            let server = At::new(place, t.decoy.join("a.txt"));
+            refuses_server_at(&local, &server, &own);
+            refuses_server_at(&local, &At::new(place, t.decoy.join("sub")), &own);
+            // The local document saved, reloaded or checked under the server's name.
+            unsupported_doc(local.save_doc(&mut doc, PlaceSave::Checked(&server)));
+            unsupported_doc(local.save_doc(&mut doc, PlaceSave::OverwriteSeen(&server, &seen)));
+            unsupported_doc(local.save_doc(&mut doc, PlaceSave::As(&server.join("../new.txt"))));
+            unsupported_doc(local.save_doc(&mut doc, PlaceSave::AsSeen(&server, &seen)));
+            unsupported_doc(local.reload_doc(&server, &mut doc));
+            unsupported_doc(local.check_doc(&server, &mut doc));
+        }
+        assert_eq!(fs::read_to_string(&t.mine).unwrap(), "mine\n");
+        assert!(!trash.exists(), "nothing was trashed");
+        assert_eq!(doc.path.as_deref(), Some(t.decoy.join("a.txt").as_path()));
+        assert_eq!(snapshot(&t.decoy), before, "the decoy is unchanged");
+    }
+
+    /// Ports `local_fs_through_a_folder_link_is_refused` and
+    /// `a_symlinked_folder_in_an_allowed_dir_cannot_lead_out` (vr-fs),
+    /// `watching_a_symlink_in_an_allowed_dir_that_leads_out_is_refused` and
+    /// `watch_dirs_refuses_a_symlink_in_an_allowed_dir_that_leads_out` (vr-core): a server
+    /// path through a local folder link follows nothing; the link itself stays a local entry
+    /// that the local place renames and trashes as a link.
+    #[test]
+    fn placefs_server_ats_through_local_links_follow_nothing() {
+        let t = twin();
+        let link = t.state.join("project-link");
+        std::os::unix::fs::symlink(&t.decoy, &link).unwrap();
+        let file_link = t.state.join("a-link.txt");
+        std::os::unix::fs::symlink(t.decoy.join("a.txt"), &file_link).unwrap();
+        let trash = t.state.join("trash");
+        let local = local_with_trash(trash);
+        let own = At::new(PlaceId::LOCAL, &t.mine);
+        let before = snapshot(&t.decoy);
+        for p in [
+            link.join("a.txt"),
+            link.join("sub/b.txt"),
+            link.join("sub"),
+            file_link.clone(),
+        ] {
+            refuses_server_at(&local, &At::new(PlaceId(2), &p), &own);
+        }
+        let server_link = At::new(PlaceId(2), &link);
+        let err = local
+            .children(&server_link, &server_link, true, true)
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Unsupported);
+        assert_eq!(snapshot(&t.decoy), before, "the decoy is unchanged");
+
+        // The link as a local entry: renamed and trashed as a link, the decoy untouched.
+        let renamed = At::new(PlaceId::LOCAL, t.state.join("renamed-link"));
+        local
+            .rename(&At::new(PlaceId::LOCAL, &link), &renamed)
+            .unwrap();
+        assert!(local.delete(std::slice::from_ref(&renamed))[0].1.is_ok());
+        assert_eq!(fs::read_to_string(&t.mine).unwrap(), "mine\n");
+        assert_eq!(snapshot(&t.decoy), before, "the decoy is unchanged");
+    }
+
+    /// Ports `relative_and_parent_paths_are_refused` (vr-fs): a relative or `..` path of a
+    /// server is still that server's; nothing lands relative to this process's cwd.
+    #[test]
+    fn placefs_server_relative_and_parent_ats_are_refused() {
+        let t = twin();
+        let local = local_with_trash(t.state.join("trash"));
+        let own = At::new(PlaceId::LOCAL, &t.mine);
+        let before = snapshot(&t.decoy);
+        let through_parent = t.state.join("../project/a.txt");
+        for p in [
+            Path::new("rel.txt"),
+            Path::new("./rel.txt"),
+            through_parent.as_path(),
+        ] {
+            let server = At::new(PlaceId(3), p);
+            unsupported_op(local.create_file(&server));
+            unsupported_op(local.create_dir(&server));
+            unsupported_op(local.rename(&server, &own));
+            unsupported_op(local.copy(&server, &own));
+            unsupported_op(local.move_to(&server, &own.parent().unwrap()));
+            for (_, r) in local.delete(std::slice::from_ref(&server)) {
+                unsupported_op(r);
+            }
+            unsupported_doc(local.open_doc(&server, 1 << 20, false));
+            assert!(!local.is_dir(&server));
+        }
+        let up = At::new(PlaceId(3), t.state.join("../project"));
+        assert_eq!(
+            local.children(&up, &up, true, true).unwrap_err().kind(),
+            io::ErrorKind::Unsupported
+        );
+        assert!(!Path::new("rel.txt").exists());
+        assert_eq!(snapshot(&t.decoy), before);
+    }
+
+    /// Ports `allowed_dirs_keep_working_while_armed` and the index half of
+    /// `listing_and_index_refuse_decoy_paths` (vr-fs): beside a server place, the local place
+    /// and the go-to-file walk (fed only LOCAL's folders by vr-ide) work as before.
+    #[test]
+    fn placefs_local_keeps_working_beside_a_server_place() {
+        let t = twin();
+        let spy = Arc::new(Spy::default());
+        let server = PlaceFs::remote(PlaceId(1), spy.clone()).unwrap();
+        let local = local_with_trash(t.state.join(".trash"));
+        let s = At::new(PlaceId::LOCAL, &t.state);
+        local.create_file(&s.join("a/b.txt")).unwrap();
+        local.create_dir(&s.join("d")).unwrap();
+        local
+            .rename(&s.join("a/b.txt"), &s.join("a/c.txt"))
+            .unwrap();
+        local.copy(&s.join("a"), &s.join("a2")).unwrap();
+        assert_eq!(
+            local.move_to(&s.join("a2"), &s.join("d")).unwrap(),
+            s.join("d/a2")
+        );
+        assert!(local.is_dir(&s.join("d")));
+        let names: Vec<At> = local
+            .children(&s, &s, false, false)
+            .unwrap()
+            .into_iter()
+            .map(|n| n.at)
+            .collect();
+        assert_eq!(names, [s.join("a"), s.join("d"), s.join("mine.txt")]);
+        let c = s.join("a/c.txt");
+        let mut doc = local.open_doc(&c, 1 << 20, false).unwrap();
+        doc.buffer.insert_text("x");
+        let seen = local.seen(&c).unwrap();
+        local
+            .save_doc(&mut doc, PlaceSave::OverwriteSeen(&c, &seen))
+            .unwrap();
+        assert_eq!(fs::read_to_string(t.state.join("a/c.txt")).unwrap(), "x");
+        assert!(local.delete(&[s.join("a")])[0].1.is_ok());
+        let (tx, _rx) = mpsc::channel();
+        let mut w = local.watcher(tx).unwrap();
+        w.watch_dir(&s).unwrap();
+        w.watch(&s.join("mine.txt")).unwrap();
+
+        let (tx, rx) = mpsc::channel();
+        vr_fs::FileIndex::build_roots(vec![(t.state.join("d"), String::new())], tx)
+            .join()
+            .unwrap();
+        let files = rx.try_iter().find_map(|m| match m {
+            vr_fs::IndexMsg::Ready(i) => Some(i.files().to_vec()),
+            _ => None,
+        });
+        assert_eq!(files, Some(vec![PathBuf::from("a2/c.txt")]));
+        assert_eq!(spy.calls(), 0, "the server place saw none of it");
+        // The server place still answers its own paths.
+        assert!(server.is_dir(&At::new(PlaceId(1), "/srv/w")));
+    }
 }
