@@ -280,6 +280,19 @@ impl std::fmt::Display for PluginNotice {
     }
 }
 
+/// What [`PluginSource::update_now`] ended with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Update {
+    /// The branch moved: the next sessions start on `new` (`old`: none before the first clone).
+    Moved { old: Option<Oid>, new: Oid },
+    /// Nothing newer: the branch stays on this commit.
+    Newest(Oid),
+    /// The remote branch was rewritten: refused, the branch stays.
+    Rewritten,
+    /// The download, the export or its checks failed (the reason).
+    Failed(String),
+}
+
 /// A verified snapshot for one launch. Keep [`Snapshot::lock`] until the `claude --plugin-dir
 /// <path>` child (or the monitor's `--add-dir <path>` one) has been spawned: cleanup cannot
 /// remove the snapshot meanwhile, and afterwards the child's cmdline protects it.
@@ -510,6 +523,44 @@ impl PluginSource {
         std::mem::take(&mut st.notices)
     }
 
+    /// A clone or fetch now, whatever `fetch_every` says (the user asked for it, AW-4): after a
+    /// download already running ends, under the same src lock, timeout, fast-forward rule and
+    /// snapshot checks as a due one. Its result is returned, never queued as a notice.
+    ///
+    /// Blocking (the network, up to the fetch timeout; local git): call it off the UI thread.
+    pub fn update_now(&self) -> Update {
+        let inner = &self.inner;
+        {
+            let mut st = inner.st.lock().unwrap_or_else(|e| e.into_inner());
+            while st.running {
+                st = inner.idle.wait(st).unwrap_or_else(|e| e.into_inner());
+            }
+            st.running = true;
+            st.last_attempt = Some(inner.cfg.clock.now());
+            st.attempts += 1;
+        }
+        let old = inner.reader().ok().and_then(|r| r.head().ok());
+        let outcome = inner.refresh();
+        let result = match &outcome {
+            Outcome::Good(_) => match inner.reader().ok().and_then(|r| r.head().ok()) {
+                Some(new) if old.as_ref() != Some(&new) => Update::Moved { old, new },
+                Some(new) => Update::Newest(new),
+                None => Update::Failed("no clone after the download".into()),
+            },
+            Outcome::Failed {
+                notice: Some(PluginNotice::Rewritten { .. }),
+                ..
+            } => Update::Rewritten,
+            Outcome::Failed {
+                notice: Some(PluginNotice::CommitRefused { commit, reason, .. }),
+                ..
+            } => Update::Failed(format!("commit {} refused: {reason}", short(commit))),
+            Outcome::Failed { error, .. } => Update::Failed(clip(error)),
+        };
+        inner.finish_with(outcome, false);
+        result
+    }
+
     /// Clone or fetch attempts started so far.
     pub fn attempts(&self) -> u64 {
         self.inner
@@ -669,19 +720,25 @@ impl Inner {
     }
 
     fn finish(&self, outcome: Outcome) {
+        self.finish_with(outcome, true);
+    }
+
+    /// Ends a download; `queue`: its notice goes to [`PluginSource::take_notices`] (a due
+    /// download; an update the user asked for says its own result).
+    fn finish_with(&self, outcome: Outcome, queue: bool) {
         let mut st = self.st.lock().unwrap_or_else(|e| e.into_inner());
         match outcome {
             Outcome::Good(n) => {
                 st.failing = None;
                 st.last_error = None;
-                if let Some(n) = n {
+                if let Some(n) = n.filter(|_| queue) {
                     st.notices.push(n);
                 }
             }
             Outcome::Failed { key, notice, error } => {
                 st.last_error = Some(clip(&error));
                 if st.failing.as_deref() != Some(key.as_str()) {
-                    if let Some(n) = notice {
+                    if let Some(n) = notice.filter(|_| queue) {
                         st.notices.push(n);
                     }
                     st.failing = Some(key);

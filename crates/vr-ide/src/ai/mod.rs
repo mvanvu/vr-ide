@@ -9,6 +9,7 @@ pub mod agent_tab;
 pub mod attention;
 pub mod auto_clear;
 pub mod away;
+pub mod away_team;
 pub mod away_stop;
 pub mod board_tab;
 pub mod changes;
@@ -37,6 +38,7 @@ pub mod switch;
 pub mod tab_menu;
 pub mod team;
 pub mod team_start;
+pub mod team_update;
 pub mod usage;
 
 use std::ffi::OsString;
@@ -108,6 +110,11 @@ pub const COMMANDS: &[CommandSpec] = &[
         name: "ai.start_team",
         title: "AI: Start Team",
         run: team_start::command,
+    },
+    CommandSpec {
+        name: team_update::COMMAND,
+        title: "AI: Update Team Plugin",
+        run: team_update::command,
     },
     CommandSpec {
         name: "ai.clear_context",
@@ -401,6 +408,8 @@ pub struct AiPanel {
     pub(crate) auto_clear: auto_clear::Book,
     /// The ai-dev-team source of this window and its timer (P4-2a).
     pub(crate) plugin: team_start::PluginSlot,
+    /// "AI: Update Team Plugin" under way (AW-4).
+    pub(crate) team_update: team_update::Updating,
     /// The run report's trigger (R1).
     pub(crate) run_report: run_report::Watch,
 }
@@ -465,6 +474,7 @@ impl AiPanel {
             remote_tools: Default::default(),
             auto_clear: Default::default(),
             plugin: Default::default(),
+            team_update: Default::default(),
             run_report: Default::default(),
         }
     }
@@ -1312,6 +1322,10 @@ fn start_run(
             let flag = OsString::from(mon_override::SYSTEM_PROMPT_FLAG);
             args.splice(0..0, [flag, OsString::from(text)]);
         }
+    }
+    if let Some(f) = &mut usage_files {
+        // AW-4: away mode types the plugin's commands only into runs that loaded it.
+        f.plugin = kind.plugin_dir().is_some();
     }
     if let Some(f) = &usage_files {
         args.splice(0..0, f.args.iter().cloned());
@@ -2605,6 +2619,10 @@ fn send_typed(app: &mut App, bytes: &[u8]) {
         let serial = s.serial;
         // HU-0: no auto-clear while the user works in the tab.
         app.ai.auto_clear.typed(serial, std::time::Instant::now());
+    }
+    // AW-4: `/ai-dev-team:update` in a plugin tab is vr-ide's update, never sent to claude.
+    if away_team::take_update(app, bytes) {
+        return;
     }
     away::typed(app, bytes);
     send(app, bytes);

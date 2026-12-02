@@ -1038,3 +1038,72 @@ fn a_commit_over_the_size_limit_is_refused_and_the_old_snapshot_kept() {
     );
     assert!(!fx.snap(&big).exists());
 }
+
+// ---- AW-4: an update the user asks for now -----------------------------------------------------
+
+/// `update_now` fetches at once, whatever `FETCH_EVERY` says: a newer commit moves the branch
+/// (the next session gets it), the same commit says so, and nothing is queued as a notice (the
+/// caller shows the one result line).
+#[test]
+fn update_now_bypasses_the_throttle_and_reports_old_and_new() {
+    let fx = Fx::new();
+    let (src, first_c) = first(&fx);
+    src.take_notices();
+    let attempts = src.attempts();
+    // No time passed: a due fetch would be throttled, the update is not.
+    assert_eq!(src.update_now(), Update::Newest(first_c.clone()));
+    assert_eq!(src.attempts(), attempts + 1);
+    let second = fx.commit("agents/qc.md", "qc\n");
+    assert_eq!(
+        src.update_now(),
+        Update::Moved {
+            old: Some(first_c.clone()),
+            new: second.clone()
+        }
+    );
+    assert_eq!(src.attempts(), attempts + 2);
+    assert!(src.take_notices().is_empty(), "no queued notice");
+    // The next session starts on the new snapshot.
+    assert_eq!(src.current_snapshot().snapshot.unwrap().commit, second);
+    assert!(fx.snap(&second).join("agents/qc.md").is_file());
+}
+
+/// The first update with no clone yet clones the configured source.
+#[test]
+fn update_now_clones_when_nothing_was_downloaded() {
+    let fx = Fx::new();
+    let src = fx.source();
+    assert_eq!(
+        src.update_now(),
+        Update::Moved {
+            old: None,
+            new: fx.head()
+        }
+    );
+}
+
+/// A rewritten remote branch is refused (fast-forward only) and the branch stays; an offline
+/// source fails with its reason. Neither leaves a queued notice.
+#[test]
+fn update_now_refuses_a_rewritten_branch_and_reports_a_failure() {
+    let fx = Fx::new();
+    let (src, first_c) = first(&fx);
+    src.take_notices();
+    fx.git(&[
+        "commit",
+        "-q",
+        "--amend",
+        "--allow-empty",
+        "-m",
+        "rewritten",
+    ]);
+    assert_eq!(src.update_now(), Update::Rewritten);
+    assert_eq!(src.current_commit(), Some(first_c.clone()));
+    std::fs::rename(&fx.origin, fx.scratch.join("gone")).unwrap();
+    match src.update_now() {
+        Update::Failed(reason) => assert!(!reason.is_empty()),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(src.current_commit(), Some(first_c));
+    assert!(src.take_notices().is_empty());
+}

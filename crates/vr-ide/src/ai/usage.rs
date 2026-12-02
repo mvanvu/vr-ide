@@ -989,6 +989,9 @@ pub struct SessionFiles {
     /// A native leader's overrides snapshot (M7b, AC-M12), the one file its settings allow it
     /// to read; removed with the session's other files.
     pub overrides: Option<crate::orch::mon_override::SnapshotFile>,
+    /// The run was started with `--plugin-dir <snapshot>` (vr-ide's ai-dev-team copy, AW-4):
+    /// the plugin's commands exist in it.
+    pub plugin: bool,
 }
 
 impl Drop for SessionFiles {
@@ -1234,6 +1237,7 @@ fn prepare_channel(
         roots: roots_file,
         grant_failed,
         overrides: None,
+        plugin: false,
     };
     rustix::fs::fchmod(&fd, Mode::RUSR | Mode::WUSR).map_err(|_| DIR_UNUSABLE)?;
     File::from(fd)

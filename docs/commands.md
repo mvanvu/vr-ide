@@ -178,7 +178,7 @@ protocol does not send are marked).
 | `/term bottom` | Terminal panel at the bottom, for this session |
 | `/run <command>` | Type the command and Enter into the terminal (opens one) |
 | `/ai [<tool> [@account]]` | Start an AI tool of ai_tools in the AI panel (none: pick one); /ai rename <name>, usage, autoswitch on/off |
-| `/team [@account]` | Start the AI team: claude with the ai-dev-team plugin, in the workspace folder; /team report: the run report |
+| `/team [@account]` | Start the AI team: claude with the ai-dev-team plugin, in the workspace folder; /team report: the run report; /team update: download the newest ai-dev-team now |
 | `/ssh [ssh args]` | Open an SSH session, args as after ssh (none: list hosts) |
 | `/remote [host\|#n]` | Open a folder of an SSH host as this window's workspace (none: list hosts) |
 | `/ws add <folder>` | Add a folder to the workspace |
@@ -271,3 +271,35 @@ how many were let through after the cap. A session started while away keeps `don
 so vr-ide restarts it on its conversation (by id) at its next idle point: quiet, its input box
 empty, no dialog, no turn running, no account switch under way. The notice says how many will
 restart.
+
+### The ai-dev-team commands
+
+The ai-dev-team plugin has two commands you type yourself: `/ai-dev-team:hangs-up` (it asks every
+open point once, then never asks again until you return) and `/ai-dev-team:iam-back` (it ends that
+and gives the return summary). vr-ide keeps them in step with away mode:
+
+- When away mode goes on (the command, a typed phrase or auto away), vr-ide types
+  `/ai-dev-team:hangs-up` and Enter into every claude session on this machine that runs with
+  vr-ide's ai-dev-team copy (`--plugin-dir`), once per away period, at the session's next idle
+  prompt: quiet, its input box empty (never over text you typed), no dialog, no turn running, and
+  nothing else of vr-ide (an account switch, a context clear, a restart, a refused prompt) under
+  way. A session that starts while away is told too.
+- When away mode goes off, vr-ide types `/ai-dev-team:iam-back` and Enter, also at the idle prompt,
+  only into the sessions that were told in that period. A hang-up still waiting when away goes off
+  is dropped, and an iam-back still waiting when away comes back is dropped, so a session gets at
+  most one hangs-up / iam-back pair per period however auto away goes on and off.
+- Typing `/ai-dev-team:hangs-up` or `/hangs-up` (`/ai-dev-team:iam-back` or `/iam-back`) as the
+  whole line of an AI tab also turns away mode on (off), like the phrases above. The line still
+  goes to claude, and vr-ide does not type the command into that tab again.
+- Sessions of an SSH workspace run on the server, which does not load vr-ide's copy: they are
+  never typed into, and one notice per away period says so.
+
+"AI: Update Team Plugin" (`ai.team_update`, also `/team update`) downloads the newest ai-dev-team
+from `team.plugin_repo` now instead of at the next five-minute check, with the same rules as that
+check (fast-forward only, time limits, one download at a time across vr-ide windows, the snapshot
+verified before use), without blocking the editor. One notice gives the result:
+`ai-dev-team: <old> → <new>`, `ai-dev-team: <commit> is the newest` or
+`ai-dev-team: update failed (…)`. The next session starts on the new snapshot; a running team run
+keeps the commit it started with. Typing `/ai-dev-team:update` as the whole line of a tab that runs
+vr-ide's copy runs this command instead (the plugin's own update does not apply to that copy):
+vr-ide clears the input line and does not send it to claude. Not available in an SSH workspace.
