@@ -1513,7 +1513,6 @@ fn remote_guard_sweep_every_slash_command() {
 /// dialog answered), acts on the server's folder: the server's copy holds every change and
 /// the decoy none.
 #[test]
-#[ignore = "S10a3 (D151): explorer file commands on a section"]
 fn remote_guard_explorer_actions_reach_the_server_only() {
     let _g = lock(&LOCK);
     let m = Machine::new(Layout::Plain);
@@ -1848,7 +1847,6 @@ fn remote_guard_home_overlap_sweep() {
 /// server's `.config/vr-ide` and the server's `notes.txt` there is deleted; the local files of
 /// the same paths stay as they were. A section's rows take no file command before S10a3.
 #[test]
-#[ignore = "S10a3 (D151): explorer file commands on a section"]
 fn remote_guard_home_overlap_explorer_commands() {
     let _g = lock(&LOCK);
     let m = Machine::new(Layout::Home);

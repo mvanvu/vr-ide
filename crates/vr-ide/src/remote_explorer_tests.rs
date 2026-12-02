@@ -317,7 +317,6 @@ fn remote_explorer_reading_row_is_never_acted_on() {
 // ---- operations -----------------------------------------------------------------------------
 
 #[test]
-#[ignore = "S10a3 (D151): explorer file commands per place; a section's rows take none yet"]
 fn remote_explorer_operations_change_the_server_and_never_the_decoy() {
     let (mut app, fx) = window(
         &[("a.txt", b"decoy a"), ("dir/keep.txt", b"k")],
@@ -380,7 +379,6 @@ fn remote_explorer_operations_change_the_server_and_never_the_decoy() {
 }
 
 #[test]
-#[ignore = "S10a3 (D151): explorer file commands per place; a section's rows take none yet"]
 fn remote_explorer_delete_asks_delete_permanently_on_host_and_deletes_on_the_server() {
     let (mut app, fx) = window(
         &[("gone.txt", b"decoy"), ("d/x.txt", b"x")],
@@ -564,7 +562,6 @@ fn remote_explorer_sanitizes_server_names() {
 // ---- go to file -----------------------------------------------------------------------------
 
 #[test]
-#[ignore = "S10a3 (D151): app.rs integration points; go to file lists LOCAL's folders only"]
 fn remote_explorer_goto_file_lists_the_servers_files() {
     let (mut app, fx) = window(
         &[("decoy_only.rs", b"x")],
@@ -733,7 +730,6 @@ fn remote_explorer_host_in_the_delete_dialog_is_capped_and_sanitized() {
 }
 
 #[test]
-#[ignore = "S10a3 (D151): explorer file commands per place; a section's rows take none yet"]
 fn remote_explorer_rename_prompt_shows_a_server_name_made_visible() {
     let (mut app, fx) = window(&[], &[("rtl\u{202e}txt.exe", b"r")]);
     show_until(&mut app, "  rtl\u{202e}txt.exe");

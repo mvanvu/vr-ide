@@ -1714,12 +1714,9 @@ pub fn handle_key(app: &mut App, key: &KeyEvent) -> bool {
             .is_some_and(|c| app.keymap.keys_for("file.close").contains(c));
         if key.code == K::Enter && key.modifiers.is_empty() {
             if tab.ssh.is_some() {
-                // The tab is a LOCAL program: the place guard decides by the active place (the
-                // tab's own when it is focused).
-                let plain = crate::place_table::Where::LocalOnly("A plain SSH tab");
-                if app.place_allows(plain) {
-                    super::ssh::reconnect(app, app.terminal.active);
-                }
+                // A plain ssh tab is a LOCAL program (`ssh` on this machine): it reconnects
+                // from every place.
+                super::ssh::reconnect(app, app.terminal.active);
             } else {
                 restart(app);
             }

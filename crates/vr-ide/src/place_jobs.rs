@@ -191,14 +191,16 @@ where
     run_on(app, PlaceId::LOCAL, Vec::new(), what, work, then)
 }
 
-/// [`run`] for an explorer operation on the server paths `keys` (files or folders, with the
-/// paths it creates): it starts only after the earlier jobs on those paths and below them were
-/// applied, and a later file job there waits for it. So a late save never recreates a file the
-/// explorer deleted or renamed meanwhile, and a save asked after the operation goes to the
-/// path the tab has by then. A queued operation's answer always comes with [`When::Late`].
-/// The paths are the window's own tree's (LOCAL's; S10a3 routes a section's by its place).
+/// [`run`] for an explorer operation of `place` on its paths `keys` (files or folders, with
+/// the paths it creates): it starts only after the earlier jobs on those paths and below them
+/// were applied, and a later file job there waits for it. So a late save never recreates a
+/// file the explorer deleted or renamed meanwhile, and a save asked after the operation goes
+/// to the path the tab has by then. A queued operation's answer always comes with
+/// [`When::Late`]. The keys are `place`'s `At`s: the same path of another place is another
+/// file and never orders this job.
 pub fn run_paths<T, R>(
     app: &mut App,
+    place: PlaceId,
     keys: Vec<PathBuf>,
     what: String,
     work: impl FnOnce() -> T + Send + 'static,
@@ -208,7 +210,6 @@ where
     T: Send + 'static,
     R: 'static,
 {
-    let place = PlaceId::LOCAL;
     let keys: Vec<At> = keys.into_iter().map(|k| At::new(place, k)).collect();
     if !blocked(app, &keys) {
         return run_on(app, place, keys, what, work, then);

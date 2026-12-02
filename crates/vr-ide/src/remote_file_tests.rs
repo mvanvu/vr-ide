@@ -678,7 +678,6 @@ fn remote_file_recovery_name_of_a_dotdot_path_stays_inside() {
 // ---- explorer operations off the UI thread (D93) -----------------------------------------------
 
 #[test]
-#[ignore = "S10a3 (D151): explorer file commands per place; a section's rows take none yet"]
 fn remote_file_explorer_operations_never_wait_on_a_hung_link() {
     let (mut app, fx) = window(&[], &[("a.txt", b"a\n")]);
     crate::commands::explorer::ensure_loaded(&mut app);
@@ -856,7 +855,6 @@ fn remote_file_late_save_as_kept_tab_takes_a_free_conflict_name() {
 }
 
 #[test]
-#[ignore = "S10a3 (D151): explorer file commands per place; a section's rows take none yet"]
 fn remote_file_late_delete_keeps_a_tab_typed_into_meanwhile() {
     let (mut app, fx) = window(&[], &[("a.txt", b"a\n")]);
     open(&mut app, &fx.local.join("a.txt"));
@@ -1007,7 +1005,6 @@ fn remote_file_server_change_under_a_modified_tab_asks_the_remote_question() {
 /// ctrl+s on a slow link, then delete in the explorer: the delete waits for the save, so the
 /// late save never recreates the deleted file.
 #[test]
-#[ignore = "S10a3 (D151): explorer file commands per place; a section's rows take none yet"]
 fn remote_file_save_then_delete_on_a_slow_link_keeps_the_delete() {
     let (mut app, fx) = window(&[], &[("a.txt", b"a\n")]);
     let a = fx.local.join("a.txt");
@@ -1032,7 +1029,6 @@ fn remote_file_save_then_delete_on_a_slow_link_keeps_the_delete() {
 
 /// A delete of the folder holding the saved file waits for the save too.
 #[test]
-#[ignore = "S10a3 (D151): explorer file commands per place; a section's rows take none yet"]
 fn remote_file_save_then_folder_delete_on_a_slow_link_keeps_the_delete() {
     let (mut app, fx) = window(&[], &[("d/a.txt", b"a\n")]);
     let d = fx.local.join("d");
@@ -1057,7 +1053,6 @@ fn remote_file_save_then_folder_delete_on_a_slow_link_keeps_the_delete() {
 
 /// ctrl+s on a slow link, then rename: only the new name is left, with the saved text.
 #[test]
-#[ignore = "S10a3 (D151): explorer file commands per place; a section's rows take none yet"]
 fn remote_file_save_then_rename_on_a_slow_link_leaves_only_the_new_name() {
     let (mut app, fx) = window(&[], &[("a.txt", b"a\n")]);
     let a = fx.local.join("a.txt");
@@ -1087,7 +1082,6 @@ fn remote_file_save_then_rename_on_a_slow_link_leaves_only_the_new_name() {
 /// Rename on a slow link, then ctrl+s: the save waits and goes to the new name, never back
 /// to the old one.
 #[test]
-#[ignore = "S10a3 (D151): explorer file commands per place; a section's rows take none yet"]
 fn remote_file_rename_then_save_on_a_slow_link_saves_the_new_name() {
     let (mut app, fx) = window(&[], &[("a.txt", b"a\n")]);
     let a = fx.local.join("a.txt");
@@ -1114,7 +1108,6 @@ fn remote_file_rename_then_save_on_a_slow_link_saves_the_new_name() {
 /// Rename, then the server's file changes, then ctrl+s: the carried version no longer matches,
 /// so the save asks and writes nothing until the answer (SEC-R14).
 #[test]
-#[ignore = "S10a3 (D151): explorer file commands per place; a section's rows take none yet"]
 fn remote_file_rename_then_a_server_change_then_save_asks() {
     let (mut app, fx) = window(&[], &[("a.txt", b"a\n")]);
     let a = fx.local.join("a.txt");
@@ -1153,7 +1146,6 @@ fn remote_file_rename_then_a_server_change_then_save_asks() {
 /// Move and copy wait for a save of the moved or copied file: the moved file and the copy hold
 /// the saved text.
 #[test]
-#[ignore = "S10a3 (D151): explorer file commands per place; a section's rows take none yet"]
 fn remote_file_save_then_move_or_copy_on_a_slow_link_carries_the_saved_text() {
     let (mut app, fx) = window(&[], &[("a.txt", b"a\n"), ("c.txt", b"c\n"), ("d/k", b"")]);
     let a = fx.local.join("a.txt");

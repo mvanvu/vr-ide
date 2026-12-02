@@ -1705,10 +1705,10 @@ fn moved_path(p: &Path, from: &Path, to: &Path) -> Option<PathBuf> {
 /// it. A preview that is not applying holds the old paths and the versions read there; it
 /// is dropped (with a notice) rather than confirmed for files that moved. A running replace
 /// keeps its preview: its worker reports a moved file as not found.
-pub fn paths_moved(app: &mut App, from: &Path, to: &Path) {
-    // The explorer moves files of the window's own folders: results of another place are
-    // other files, even on the same paths.
-    if !shown_place(app).is_local() {
+pub fn paths_moved(app: &mut App, place: PlaceId, from: &Path, to: &Path) {
+    // The explorer moved files of `place`: results of another place are other files, even on
+    // the same paths.
+    if shown_place(app) != place {
         return;
     }
     let s = &mut app.search;
