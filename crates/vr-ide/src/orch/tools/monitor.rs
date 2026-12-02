@@ -543,7 +543,7 @@ impl ToolEnv {
 
     // ------------------------------------------------------------ monitor_status
 
-    pub(super) fn monitor_status(&self, ctx: &CallCtx) -> Result<Value, String> {
+    pub(crate) fn monitor_status(&self, ctx: &CallCtx) -> Result<Value, String> {
         if ctx.role != Role::Leader {
             return Err("monitor_status is not available to this session".into());
         }

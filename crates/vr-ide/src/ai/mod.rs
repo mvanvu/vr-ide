@@ -1445,19 +1445,25 @@ fn pin_workers(
         tracing::warn!("plugin: the leader's snapshot was not pinned for its workers");
         return;
     };
-    let started = match (commit, source) {
-        (Some(commit), Some(source)) => o.pin_run_with_overrides(
-            token,
-            crate::orch::worker::PinnedRun { source, commit },
-            Some(kept),
-        ),
-        _ => {
-            tracing::warn!("plugin: the leader's snapshot was not pinned for its workers");
-            o.start_leader_view(token, Some(kept))
+    match (commit, source) {
+        (Some(commit), Some(source)) => {
+            let run = crate::orch::worker::PinnedRun { source, commit };
+            if !o.pin_run_with_overrides(token, run, Some(kept)) {
+                tracing::warn!("plugin: the leader's session ended before its snapshot was pinned");
+            }
         }
-    };
-    if !started {
-        tracing::warn!("plugin: the leader's session ended before its snapshot was pinned");
+        _ => {
+            if o.start_leader_view(token, Some(kept)) {
+                tracing::warn!(
+                    "plugin: no snapshot to pin for the leader's workers; its monitor view started"
+                );
+            } else {
+                tracing::warn!(
+                    "plugin: no snapshot to pin for the leader's workers, and its session ended \
+                     before its monitor view started"
+                );
+            }
+        }
     }
 }
 

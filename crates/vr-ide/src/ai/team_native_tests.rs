@@ -1432,3 +1432,105 @@ mod legacy_move {
         }
     }
 }
+
+fn status_new(e: &Env, token: &crate::orch::mcp::Token) -> Vec<String> {
+    let o = e.app.orch.get().unwrap();
+    let ctx = crate::orch::mcp::CallCtx {
+        role: crate::orch::mcp::Role::Leader,
+        peer_pid: 0,
+        session: o.server().unwrap().key_of(token).unwrap(),
+    };
+    let r = o.tools().unwrap().monitor_status(&ctx).unwrap();
+    r["overrides"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v["entry"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+/// QC probe: an override appended between the prompt listing and the pin is listed as NEW.
+#[test]
+fn qc_override_appended_before_pin_is_new_in_monitor_status() {
+    let mut e = Env::new(true);
+    add_override(&e, "P-1", "Read the board twice.");
+    let in_prompt = override_keys(&e.state);
+    super::start(&mut e.app, "").unwrap();
+    e.settle();
+    let token = e.grant(0).token().clone();
+    give_monitor_state(&e);
+    add_override(&e, "P-2", "Name the stall cause in the brief.");
+    let head = crate::ai::plugin_fixture::head(&e.state);
+    let snap = Path::new("/snap").join(head.as_str());
+    crate::ai::pin_workers(
+        &mut e.app,
+        &token,
+        Kind::Team { plugin_dir: &snap },
+        in_prompt,
+    );
+    let new = status_new(&e, &token);
+    assert_eq!(new.len(), 1, "{new:?}");
+}
+
+/// QC probe: the unreadable listing -> after it is readable the whole file is NEW (P-1).
+#[test]
+fn qc_unreadable_listing_lists_override_once_readable() {
+    use crate::orch::mon_override::{MAX_BYTES, OVERRIDES_FILE, TEAM_DIR};
+    let mut e = Env::new(true);
+    add_override(&e, "P-1", "Read the board twice.");
+    let file = e.state.join(TEAM_DIR).join(OVERRIDES_FILE);
+    let good = std::fs::read_to_string(&file).unwrap();
+    std::fs::write(&file, format!("{good}{}", "y".repeat(MAX_BYTES))).unwrap();
+    super::start(&mut e.app, "").unwrap();
+    e.settle();
+    std::fs::write(&file, good).unwrap();
+    give_monitor_state(&e);
+    let token = e.grant(0).token().clone();
+    assert_eq!(status_new(&e, &token).len(), 1);
+}
+
+/// QC probe: early-return path starts the view with the prompt keys (P-1 known, P-2 new).
+#[test]
+fn qc_early_return_view_has_prompt_keys_and_lists_new() {
+    let mut e = Env::new(true);
+    add_override(&e, "P-1", "Read the board twice.");
+    let keys = override_keys(&e.state);
+    super::start(&mut e.app, "").unwrap();
+    e.settle();
+    let token = e.grant(0).token().clone();
+    give_monitor_state(&e);
+    add_override(&e, "P-2", "Name the stall cause in the brief.");
+    crate::ai::pin_workers(
+        &mut e.app,
+        &token,
+        Kind::Team {
+            plugin_dir: Path::new("/snap/not-a-commit"),
+        },
+        keys.clone(),
+    );
+    assert_eq!(
+        e.app.orch.get().unwrap().override_baseline(&token),
+        Some(keys)
+    );
+    assert_eq!(status_new(&e, &token).len(), 1);
+}
+
+/// QC probe: unknown/revoked token -> false, nothing started.
+#[test]
+fn qc_start_leader_view_unknown_or_revoked_token_is_false() {
+    let mut e = Env::new(true);
+    super::start(&mut e.app, "").unwrap();
+    e.settle();
+    let token = e.grant(0).token().clone();
+    let o = e.app.orch.get().unwrap();
+    assert!(o.start_leader_view(&token, Some(Default::default())));
+    let key = o.server().unwrap().key_of(&token).unwrap();
+    o.server().unwrap().revoke(&token);
+    assert!(o.override_baseline(&token).is_none());
+    add_override(&e, "P-1", "Read the board twice.");
+    let keys = override_keys(&e.state);
+    assert_eq!(keys.len(), 1);
+    assert!(!o.start_leader_view(&token, Some(keys.clone())));
+    // The refused start left the session's view as it was: its baseline is not the new keys.
+    assert_ne!(o.tools().unwrap().override_baseline(key), Some(keys));
+}
