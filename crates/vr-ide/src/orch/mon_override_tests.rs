@@ -435,6 +435,8 @@ fn the_snapshot_keeps_only_entries_whose_hash_is_in_the_index_and_reports_the_re
     let f = for_leader(state, &run, "42.leader-3");
     assert!(f.error.is_none(), "{:?}", f.error);
     assert_eq!(f.dropped, l.dropped);
+    // The monitor_status baseline is exactly the entries of this prompt.
+    assert_eq!(f.kept, vec![(real.n, l.kept[0].proposal_hash.clone())]);
     let snap = f.snapshot.as_ref().unwrap();
     assert_eq!(snap.path(), run.join("42.leader-3-overrides.md"));
     assert_eq!(mode(snap.path()), 0o400);

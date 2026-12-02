@@ -849,6 +849,9 @@ pub struct ForLeader {
     pub dropped: Vec<Dropped>,
     /// Why the overrides could not be read or the snapshot not written.
     pub error: Option<String>,
+    /// (number, proposal hash) of each entry in `prompt`: the leader's monitor_status baseline
+    /// is this listing, not a later re-read.
+    pub kept: Vec<(u32, String)>,
 }
 
 /// The overrides for a native leader starting now, written as `<run>/<sid>-overrides.md`. A
@@ -866,6 +869,11 @@ pub fn for_leader(state: &Path, run: &Path, sid: &str) -> ForLeader {
     };
     let mut out = ForLeader {
         dropped: listing.dropped.clone(),
+        kept: listing
+            .kept
+            .iter()
+            .map(|e| (e.n, e.proposal_hash.clone()))
+            .collect(),
         ..ForLeader::default()
     };
     if listing.kept.is_empty() {
