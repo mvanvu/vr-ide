@@ -61,6 +61,15 @@ fn turns_that_ask_the_user_are_found_in_english() {
             "I need your decision on the schema before I continue.",
             Why::Phrase("your decision"),
         ),
+        // A decision or approval that closes its clause, or follows a waiting word, waits.
+        (
+            "The branch is merged into staging and ready for your approval.",
+            Why::Phrase("your approval"),
+        ),
+        (
+            "Deploy is on hold until your decision on the region.",
+            Why::Phrase("your decision"),
+        ),
         (
             "Tell me if you want the old behaviour back.",
             Why::Phrase("tell me if"),
@@ -164,6 +173,10 @@ fn turns_that_only_report_are_let_end() {
         "I am not waiting for your review; it is merged.",
         "Tôi đã hỏi bạn hôm qua.",
         "Tôi đã chọn phương án 2:\n1. Nhanh hơn\n2. Gọn hơn",
+        // A past decision or approval of the user's, cited mid-clause (review AW-2 round 3).
+        "Implemented as per your decision in D174.",
+        "Recorded your decision in decisions.md and merged.",
+        "Merged after your approval this morning.",
     ] {
         assert_eq!(away_stop::asks_the_user(text), None, "{text}");
     }
@@ -405,6 +418,60 @@ fn the_hook_and_the_screen_share_one_cap_per_session() {
         "no wait"
     );
     drop(held);
+}
+
+/// Holds the state lock of `state` on another thread for `hold`; joined by the caller.
+fn hold_lock(state: &Path, hold: std::time::Duration) -> std::thread::JoinHandle<()> {
+    let path = state.with_file_name(format!("{}.lock", away::STATE_FILE));
+    let (tx, rx) = std::sync::mpsc::channel();
+    let t = std::thread::spawn(move || {
+        let lock = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)
+            .unwrap();
+        rustix::fs::flock(&lock, rustix::fs::FlockOperation::LockExclusive).unwrap();
+        tx.send(()).unwrap();
+        std::thread::sleep(hold);
+    });
+    rx.recv().unwrap();
+    t
+}
+
+/// Two hook runs for one session contend for the state lock: one that cannot get it within
+/// [`away_stop::LOCK_WAIT`] fails closed (blocks with the nudge, counts nothing); one whose
+/// holder lets go within it decides and counts as usual.
+#[test]
+fn the_hook_blocks_uncounted_when_the_lock_stays_busy() {
+    let d = tempfile::tempdir().unwrap();
+    let state = d.path().join(away::STATE_FILE);
+    on(&state);
+    let ask = stop_input("Tests pass. Should I merge?");
+    let holder = hold_lock(
+        &state,
+        away_stop::LOCK_WAIT + std::time::Duration::from_secs(2),
+    );
+    let t = std::time::Instant::now();
+    let out = away_stop::stop_answer(&ask, &state, 100).expect("a busy lock blocks");
+    assert!(
+        t.elapsed() >= away_stop::LOCK_WAIT,
+        "it waited for the lock"
+    );
+    assert_eq!(
+        serde_json::from_str::<Value>(&out).unwrap(),
+        json!({"decision": "block", "reason": away_stop::NUDGE_STOP})
+    );
+    holder.join().unwrap();
+    let s = away::read_saved(&state).unwrap();
+    assert_eq!((s.stopped, s.passed), (0, 0), "not counted");
+    assert!(!d.path().join(away_stop::STOPS_FILE).exists(), "no record");
+    // The holder lets go after a second: the hook waits it out, then blocks and counts.
+    let holder = hold_lock(&state, std::time::Duration::from_secs(1));
+    assert!(away_stop::stop_answer(&ask, &state, 200).is_some());
+    holder.join().unwrap();
+    assert_eq!(away::read_saved(&state).unwrap().stopped, 1);
 }
 
 // ---- the hook's answer --------------------------------------------------------------------------

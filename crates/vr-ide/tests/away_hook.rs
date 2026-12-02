@@ -179,3 +179,39 @@ fn the_stop_hook_blocks_a_question_while_away_only() {
     let out = run("--ai-away-stop-hook", tmp.path(), &state, "not json");
     assert!(out.status.success() && out.stdout.is_empty());
 }
+
+/// The Stop hook process cannot get the state lock another process holds: it fails closed with
+/// the block JSON after its own wait (well under claude's hook timeout) and counts nothing.
+#[test]
+fn the_stop_hook_blocks_uncounted_while_another_process_holds_the_lock() {
+    let tmp = tempfile::tempdir().unwrap();
+    let state = tmp.path().join("ai-away");
+    std::fs::write(&state, r#"{"on":true,"denied":0}"#).unwrap();
+    let held = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(tmp.path().join("ai-away.lock"))
+        .unwrap();
+    rustix::fs::flock(&held, rustix::fs::FlockOperation::NonBlockingLockExclusive).unwrap();
+    let t = std::time::Instant::now();
+    let out = run(
+        "--ai-away-stop-hook",
+        tmp.path(),
+        &state,
+        &stop("Tests pass. Should I merge?"),
+    );
+    let took = t.elapsed();
+    drop(held);
+    assert!(out.status.success() && out.stderr.is_empty());
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).expect("a block");
+    assert_eq!(
+        v,
+        serde_json::json!({"decision": "block", "reason": NUDGE_STOP})
+    );
+    assert!(took < std::time::Duration::from_secs(30), "{took:?}");
+    let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&state).unwrap()).unwrap();
+    assert_eq!(saved["stopped"].as_u64().unwrap_or(0), 0, "not counted");
+    assert!(!tmp.path().join("ai-away.stops").exists(), "no record");
+}
