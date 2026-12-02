@@ -154,7 +154,10 @@ fn go_to_file_lists_every_root_by_name_and_opens_from_the_second() {
     );
     // The status bar / tab names show the root.
     assert_eq!(app.active_name(), "web/src/main.rs");
-    assert_eq!(app.active_root().unwrap().path, roots[1]);
+    assert_eq!(
+        app.active_root().unwrap().local_path(),
+        Some(roots[1].as_path())
+    );
     assert_eq!(app.title(), "vr-ide — api, web");
 }
 
@@ -248,7 +251,7 @@ fn add_and_remove_root_update_index_search_and_watches_live() {
     crate::app_tests::ctrl_i(&mut app);
     typ(&mut app, "x");
     let removed = app.remove_root(id).unwrap();
-    assert_eq!(removed.path, roots[1]);
+    assert_eq!(removed.local_path(), Some(roots[1].as_path()));
     assert_eq!(app.docs.len(), 1);
     wait_index(&mut app);
     assert_eq!(index_files(&app), ["one.txt"]);
@@ -396,7 +399,10 @@ fn save_workspace_round_trips_and_never_overwrites_an_unseen_version() {
     // An existing file is replaced only over the version the user was shown.
     let err = app.save_workspace(&file, None).unwrap_err();
     assert!(err.contains("exists"), "{err}");
-    let seen = vr_core::DiskVersion::of_path(&file).unwrap();
+    let local = vr_core::place::At::new(vr_core::place::PlaceId::LOCAL, &file)
+        .local()
+        .unwrap();
+    let seen = vr_core::DiskVersion::of_local(&local).unwrap();
     std::fs::write(&file, "roots = [\"someone else\"]\n").unwrap();
     let err = app.save_workspace(&file, Some(&seen)).unwrap_err();
     assert!(err.contains("changed"), "{err}");
@@ -405,7 +411,7 @@ fn save_workspace_round_trips_and_never_overwrites_an_unseen_version() {
         "roots = [\"someone else\"]\n",
         "a concurrent writer's version is never overwritten"
     );
-    let seen = vr_core::DiskVersion::of_path(&file).unwrap();
+    let seen = vr_core::DiskVersion::of_local(&local).unwrap();
     app.save_workspace(&file, Some(&seen)).unwrap();
     assert_eq!(std::fs::read_to_string(&file).unwrap(), text);
 }
@@ -496,10 +502,17 @@ fn roots_carry_the_place_of_their_workspace() {
     // The app's workspace and every loaded one are on this machine.
     let app = ws_app(&roots);
     assert_eq!(app.workspace.place(), PlaceId::LOCAL);
-    for r in app.workspace.roots() {
+    for (r, path) in app.workspace.roots().iter().zip(&roots) {
         assert_eq!(r.id.place(), PlaceId::LOCAL);
-        assert_eq!(r.at(), At::new(PlaceId::LOCAL, &r.path));
-        assert_eq!(r.local().unwrap().as_path(), r.path.as_path());
+        assert_eq!(r.at(), At::new(PlaceId::LOCAL, path));
+        assert_eq!(r.local().unwrap().as_path(), path.as_path());
+        assert_eq!(r.local_path(), Some(path.as_path()));
+        assert_eq!(r.on(PlaceId::LOCAL), Some(path.as_path()));
+        assert_eq!(
+            r.on(PlaceId(2)),
+            None,
+            "a local root is no path of a server"
+        );
     }
     let (from_paths, _) = Workspace::from_paths(&roots).unwrap();
     assert_eq!(from_paths.place(), PlaceId::LOCAL);
@@ -512,6 +525,10 @@ fn roots_carry_the_place_of_their_workspace() {
     let root = server.get(id).unwrap();
     assert_eq!(root.at(), At::new(PlaceId(2), &roots[0]));
     assert!(root.local().is_none());
+    // Its path comes out only for its own place, never as a path of this disk.
+    assert_eq!(root.local_path(), None);
+    assert_eq!(root.on(PlaceId::LOCAL), None);
+    assert_eq!(root.on(PlaceId(2)), Some(roots[0].as_path()));
     assert_ne!(id, app.workspace.roots()[0].id);
     let id2 = server.replace_nested(roots[0].join("inner")).unwrap();
     assert_eq!(id2.place(), PlaceId(2));

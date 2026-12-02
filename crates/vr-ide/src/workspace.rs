@@ -31,8 +31,10 @@ impl RootId {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Root {
     pub id: RootId,
-    /// Absolute; canonical when the folder existed when it was added. On the root's place.
-    pub path: PathBuf,
+    /// Absolute; canonical when the folder existed when it was added. On the root's place, so
+    /// never read as a bare path of any place: [`Root::at`], [`Root::local`] /
+    /// [`Root::local_path`] (this machine) or [`Root::on`] (handed back to its own place).
+    path: PathBuf,
     /// Display name (`api`, or `api (work)` when another root is also called `api`).
     pub name: String,
 }
@@ -46,6 +48,20 @@ impl Root {
     /// The folder as a local disk path; `None` for a server folder.
     pub fn local(&self) -> Option<LocalPath> {
         self.at().local()
+    }
+
+    /// [`Root::local`] without the copy: the folder on this machine's disk, `None` for a
+    /// server folder.
+    pub fn local_path(&self) -> Option<&Path> {
+        self.id.place.is_local().then_some(self.path.as_path())
+    }
+
+    /// The folder's path when the root is on `place`, `None` for a root of another place
+    /// ([`At::on`] without the copy). Only to hand the folder back to that same place (its
+    /// server, its git, its section), so each call in vr-ide is an `own-place` exception of
+    /// the place audit like `At::on`.
+    pub fn on(&self, place: PlaceId) -> Option<&Path> {
+        (self.id.place == place).then_some(self.path.as_path())
     }
 
     /// The folder is gone (deleted or unmounted since it was added); it stays listed and
@@ -246,9 +262,10 @@ impl Workspace {
 
     /// Roots of the workspace file `file` (see [`Workspace::from_paths`]).
     pub fn from_file(file: &Path) -> Result<(Workspace, Vec<WorkspaceError>), WorkspaceError> {
+        let local = At::new(PlaceId::LOCAL, file).local();
         // place: guarded (a local workspace file; open_workspace_from refuses a remote window)
         // Taken before the read: a change after it is a later version, and a save refuses it.
-        let version = DiskVersion::of_path(file).ok();
+        let version = local.and_then(|f| DiskVersion::of_local(&f).ok());
         let paths =
             vr_config::read_workspace(file).map_err(|e| WorkspaceError::File(e.to_string()))?;
         let (mut ws, refused) = Workspace::from_paths(&paths)?;
@@ -641,6 +658,13 @@ fn check_against<'a>(
 fn real(p: &Path) -> PathBuf {
     // place: guarded (local workspaces only)
     p.canonicalize().unwrap_or_else(|_| p.to_path_buf())
+}
+
+/// `p` as a path of this disk: tests that make local files and documents directly (vr-core's
+/// typed `Document::open_local` and `DiskVersion::of_local` take nothing else).
+#[cfg(test)]
+pub(crate) fn test_local(p: impl Into<PathBuf>) -> LocalPath {
+    At::new(PlaceId::LOCAL, p).local().unwrap()
 }
 
 #[cfg(test)]

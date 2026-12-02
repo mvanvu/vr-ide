@@ -1488,7 +1488,7 @@ fn ctrl_r_in_the_search_panel_is_the_project_replace() {
 /// A tab on `path` whose document is a file of `place` (another place's tab of the same
 /// path string), made active with the editor focused.
 fn place_tab(app: &mut App, place: vr_core::place::PlaceId, path: &Path) -> usize {
-    let doc = vr_core::Document::open(path, u64::MAX).unwrap();
+    let doc = vr_core::Document::open_local(&crate::workspace::test_local(path), u64::MAX).unwrap();
     app.docs.push(doc);
     app.views.push(crate::app::View {
         follow_cursor: true,

@@ -14,8 +14,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 
 use vr_core::{
-    At, Backing, DiskState, DiskVersion, DocError, Document, FsEvent, OwnWrites, PlaceId, Saved,
-    WatchError, Watcher,
+    At, Backing, DiskState, DiskVersion, DocError, Document, FsEvent, LocalPath, OwnWrites,
+    PlaceId, Saved, WatchError, Watcher,
 };
 
 use crate::ops::{self, BatchResult, FsOpError, SystemTrash, Trash};
@@ -201,6 +201,13 @@ fn local_seen(seen: &Seen) -> Result<&DiskVersion, DocError> {
     seen.as_local().ok_or(DocError::NotLocal)
 }
 
+/// `p` as a path of this disk: `LocalFs` is the LOCAL place's own file system, so a path it
+/// is handed is one of this machine (`PlaceFs::Local` checked the place; vr-ide's LOCAL
+/// explorer and jobs hand it LOCAL paths only).
+fn here(p: &Path) -> Result<LocalPath, DocError> {
+    At::new(PlaceId::LOCAL, p).local().ok_or(DocError::NotLocal)
+}
+
 impl WorkspaceFs for LocalFs {
     fn kind(&self) -> PlaceKind {
         PlaceKind::Local
@@ -212,20 +219,20 @@ impl WorkspaceFs for LocalFs {
         max_highlight: u64,
         _allow_outside: bool,
     ) -> Result<Document, DocError> {
-        Document::open(path, max_highlight)
+        Document::open_local(&here(path)?, max_highlight)
     }
 
     fn save_doc(&self, doc: &mut Document, how: SaveHow<'_>) -> Result<Saved, DocError> {
         match how {
             SaveHow::Checked => doc.save(),
             SaveHow::OverwriteSeen(seen) => doc.save_overwrite_seen(local_seen(seen)?),
-            SaveHow::As(p) => doc.save_as(p),
-            SaveHow::AsSeen(p, seen) => doc.save_as_seen(p, local_seen(seen)?),
+            SaveHow::As(p) => doc.save_as_local(&here(p)?),
+            SaveHow::AsSeen(p, seen) => doc.save_as_seen_local(&here(p)?, local_seen(seen)?),
         }
     }
 
     fn seen(&self, path: &Path) -> Result<Seen, DocError> {
-        DiskVersion::of_path(path).map(Seen::local)
+        DiskVersion::of_local(&here(path)?).map(Seen::local)
     }
 
     fn reload_doc(&self, doc: &mut Document) -> Result<(), DocError> {
@@ -674,7 +681,10 @@ mod tests {
         let p = dir.path().join("a.txt");
         fs::write(&p, "a\n").unwrap();
         let local = LocalFs::new().seen(&p).unwrap();
-        assert_eq!(local.as_local(), Some(&DiskVersion::of_path(&p).unwrap()));
+        assert_eq!(
+            local.as_local(),
+            Some(&DiskVersion::of_local(&here(&p).unwrap()).unwrap())
+        );
         assert_eq!(local.as_remote(), None);
         let remote = Seen::remote(b"secret-ish".to_vec());
         assert_eq!(remote.as_remote(), Some(b"secret-ish".as_slice()));
