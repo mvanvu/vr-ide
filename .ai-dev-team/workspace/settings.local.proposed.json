@@ -1,0 +1,35 @@
+{
+  "permissions": {
+    "additionalDirectories": [
+      "~/.local/state/vr-ide/accounts",
+      "~/.claude/projects"
+    ],
+    "allow": [
+      "Read",
+      "Edit",
+      "Write",
+      "Bash",
+      "Glob",
+      "Grep",
+      "Agent",
+      "WebFetch",
+      "WebSearch"
+    ],
+    "deny": [
+      "AskUserQuestion",
+      "Bash(git push --force*)",
+      "Bash(git push -f*)",
+      "Bash(git push * --force*)",
+      "Bash(git push * -f*)",
+      "Bash(git reset --hard*)",
+      "Bash(git clean *)",
+      "Bash(rm -rf /*)",
+      "Bash(rm -rf ~*)",
+      "Bash(sudo *)",
+      "Bash(pkill *)",
+      "Bash(killall *)",
+      "Edit(~/.local/state/vr-ide/accounts/*/.credentials.json)",
+      "Write(~/.local/state/vr-ide/accounts/*/.credentials.json)"
+    ]
+  }
+}

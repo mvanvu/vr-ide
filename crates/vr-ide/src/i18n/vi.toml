@@ -40,9 +40,11 @@ monitor_linux_only = "theo dõi: chỉ có trên Linux"
 disk_na = "ổ đĩa: không rõ"
 calendar = "LỊCH"
 cal_weekdays = "T2 T3 T4 T5 T6 T7 CN"
-cal_new = "mùng 1"
-cal_full = "rằm"
+cal_new = "trăng non"
+cal_full = "trăng tròn"
 cal_month = "Tháng {m} · {y}"
+cal_solar = "Dương lịch"
+cal_lunar = "Âm lịch"
 
 [status]
 mode_edit = "SỬA"

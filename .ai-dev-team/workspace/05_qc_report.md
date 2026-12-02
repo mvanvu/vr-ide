@@ -2636,3 +2636,576 @@ Notes (not failures):
 Cleanup: scratch dir `P2-qc2` deleted, every process started by me is gone (checked by HOME in /proc/*/environ); pid 3409833, the real `~/.local/state/vr-ide` and the vr-ide git tree were not touched.
 
 QC_PASS P2 re-check: D1, D2, D3 (AC-O9) and D4 are fixed on 1a2c09d, and a stalled row shows as stalled on the board.
+
+## QC F1 — QC_PASS (build b6b5432 + uncommitted worktree diff, binary built to a private target dir, run `--tui` under a pty)
+Harness: qa-artifacts/F1/drive.py (pexpect + tiny screen emulator; tmux is not installed), flows flow.py / flow2.py / flow3.py; captures r120*.txt, s120*.txt, t80*.txt, outputs r120.out, s120.out, t80.out. Throwaway HOME/XDG dirs; the installed vr-ide was not touched. Target dir removed.
+| AC | Status | Evidence |
+|---|---|---|
+| AC-F1 | pass | s120.20_full_tab1 / r120.03: whole window is the shell, last row ` TERM  bash ... f11 exit`; r120.05 f11 again restores panel (tab bar, `1/1 · 120×15`); r120.27 same with 2 tabs |
+| AC-F2 | pass | r120.04: `cat -v` in full screen got only `x`, no `^[[23~`; f11 toggled in global (r120.01) and focused terminal; docs per developer diff (not re-read) |
+| AC-F3 | pass | tab switch via palette Terminal: Next/Prev stays full (s120.23, .24, t80.44); closing a non-last tab stays full (s120.28); closing last ends it, editor shown (s120.29); resize 120x40 to 100x30 gives pty `29 100` (s120.25), back to `39 120`; 80x24 `23 80` then 60x20 `19 60` (t80.43, .45); pty always window minus 1 row |
+| AC-F4 | pass | r120.01 / t80.41 / s120.30: f11 with no terminal tab shows one notice `Full screen: no terminal tab is open`, layout unchanged; plain /ssh auto full screen: not run on the build (no ssh target), covered by developer's ssh_tests only |
+| USER-2 | pass | looked at the real build at 120x40 and 80x24 (captures above); status row fits, `f11 exit` right-aligned at both sizes |
+Notes: window (non-`--tui`) mode not run, no display here; it shares App::handle_key. Side observation (not a defect): while full, the status row shows `1 notice` (the held-in-full-screen notice) next to `f11 exit`; f8 / shift+f8 are not delivered from a focused terminal (existing keymap), so tab switching in full screen is via the palette.
+### Rule check F1
+| Rule | Result | Evidence |
+|---|---|---|
+| AC-F1..F3 | pass | see above |
+| AC-F4 | pass (SSH auto full screen unverified on the build) | above |
+| USER-2 | pass | captures at 120x40 and 80x24 |
+
+## QC U1
+Engines: real `claude -p --model haiku --plugin-dir <u1 worktree> --setting-sources=` (authenticated, worked); hook piped with PreToolUse JSON. Artifacts: $TEAM_WS/qa-artifacts/U1/qc/ (a.json, b.json, hook.out, hook.py).
+- AC-T10 real session (no team env, no skill): `git stash list` and `nohup true` both ran, not denied. PASS.
+- U1-a real session (`/ai-dev-team:dev-team` then `git stash`): denied, "ai-dev-team guard (BASE-11)" text. PASS.
+- Native contract (hook): worker kill denied; worker kill with user's `leader_guard: off` still denied; worker/native write of off line denied; native leader Write of board-x.json denied (and 02_tasks-x.md with board-x.json beside it denied); native stash with off line denied; prose path with off line: agent kill and stash allowed (switch works). PASS.
+- Gate `python3 scripts/check-plugin.py`: ok (40 files, 21 rule packs). PASS.
+- Note: native leader Write of a first board 02_tasks.md with no board json beside it is allowed, as documented in the hook docstring.
+Verdict: QC_PASS U1
+
+## QC U3
+Verdict: QC_PASS U3 (rule 3 partly static, see table). Engine: claude CLI, python3; artifacts in qa-artifacts/U3/qc/ (session.jsonl, copy/, scratch/).
+## Rule check U3
+| Check | Result | Evidence |
+|---|---|---|
+| 1 claude plugin validate worktree | PASS | "Validation passed with warnings" (no errors) |
+| 2 real haiku session init lists skills/agents | PASS | skills: dev-team + 9 others, no ai-dev-team:monitor; agents: developer, qc, reviewer only |
+| 3 Stop not refused for monitor scan overdue; stash denied | PASS (partly static) | session after /ai-dev-team:dev-team ended "Hello." rc=0, 0 matches for "monitor scan"/"overdue" in session.jsonl; hooks/leader-guard.py has no monitor logic and still has the stash deny (lines 53,64). Live stash call not run: my own command line containing it was denied by the guard (reported, not worked around) |
+| 4 check-plugin.py passes; check 17 fails with dummy monitor | PASS | worktree: "ok: 37 files, 20 rule packs"; copy with skills/monitor/SKILL.md: "skills/monitor: the plugin run monitor was removed and must not return", 1 problem, rc=1 |
+Note: `git commit` in a scratch repo was also denied by the guard, so the scratch repo is uncommitted.
+
+## QC P4-1 — QC_PASS
+Engine: Rust (cargo test --ignored via run-heavy.sh, throwaway module in a copy of the worktree, `$TEAM_WS/qa-artifacts/P4-1/qc/`; log `run.log`). 5 passed, 0 failed.
+1. Real upstream master: first clone in 6.2 s gave snapshot `snap/2d38b4bc...` = origin/master tip (`git ls-remote` same). `diff -r` against `git archive` of the commit: IDENTICAL, 68 files each. Modes: 28 dirs 0500, 61 files 0400, 7 files 0500 (= the 7 100755 blobs), 0 symlinks, owner = euid.
+2. Offline: `https://10.255.255.1` (non-routable): current_snapshot returned in 8 ms, fetch gave up at 20.0 s, notice "update failed (git fetch timed out); using ac2e34bd2b7e", good snapshot kept. `unreachable.invalid`: notice with DNS failure, snapshot kept.
+3. Force-rewritten local bare branch: notice "remote branch was rewritten; not taken; using 10056e4d26fc", snapshot unchanged, no snap dir for the rewritten commit.
+4. Tampered file (chmod u+w + edit): next current_snapshot re-exported (content "orig", modes 0500/0400), notice "did not match; moved aside", `<commit>.bad-...` dir holds the tampered content.
+5. Throwaway HOME with `url.<decoy>.insteadOf`: control plain git is redirected (decoy 5671ccc6...); plugin_src fetched 2d38b4bc (real upstream), no DECOY file.
+## Rule check P4-1
+| Rule | Status | Evidence |
+|---|---|---|
+| AC-T1 (snapshot by commit, read-only, equals archive) | pass | check 1 |
+| AC-T2 (offline keeps last good, notice, bounded) | pass | check 2 |
+| AC-T3 (rewrite refused) | pass | check 3 |
+| AC-T4 (tamper re-export; no insteadOf redirect) | pass | checks 4, 5 |
+| BASE-14/15 | pass | one background task, no pkill |
+| BASE-50 | pass | worktree not edited |
+
+## QC S1 — QC_PASS (build: worktree s1, base 0f139fc + uncommitted S1 diff, copied to qa-artifacts/S1/qc/tree)
+| Check | Status | Evidence |
+|---|---|---|
+| SEC-S1 foreign At: Remote(7), Remote claiming LOCAL, Local; every PlaceFs/PlaceWatch method | pass | own spy backend records every call; `remote_refuses_foreign_everything`, `remote_claiming_local_id_accepts_nothing`, `local_refuses_foreign_everything_and_disk_untouched`: zero backend calls, all Unsupported, disk snapshot identical (log_boundary.txt) |
+| Own place reaches only that backend, returned At keep the place | pass | `remote_own_place_reaches_only_that_backend_and_returns_same_place`, `local_own_place_works_and_returns_local_ats` |
+| compile_fail: &At as &Path, LocalPath(..) ctor (vr-core and via vr-fs), PathBuf.into(), *At, Document::open_local(&Path) | pass | E0308, E0423 x2, E0277, E0614, E0308; positive `at.local()` example builds (log_cf_*.txt) |
+| Behaviour-neutral | pass | `cargo test -p vr-ide --test remote_guard` 11 passed (182s); `git diff --stat HEAD`: 7 files, all in S1 list (vr-ide only workspace.rs and workspace_tests.rs) |
+| Trap off by default | pass | `trap_is_off_by_default` (no panic, own binary never arms); `qc_trap::off_then_on_then_off` (off: Err, armed: panic, disarmed: Err) |
+### Rule check S1
+| Rule | Result | Evidence |
+|---|---|---|
+| SEC-S1 | pass | rows 1-2 above |
+| BASE-1 | pass | diff stat inside S1 file list |
+| BASE-23 | pass | Local, Remote, Remote-claiming-LOCAL all driven |
+| BASE-50/54 | pass | worktree untouched; harness only in qa-artifacts/S1/qc/; target dir removed |
+Notes (non-blocking): `At::on` is `pub #[doc(hidden)]` and returns a `&Path` for any caller who passes the right id, so the type fence is by convention there (plan-intended; no caller outside vr-fs/place.rs uses it). Worktree contains an untracked `target-s1/` (developer said removed); not mine, not touched.
+
+## QC P4-1 re-check round 1 — QC_PASS
+Engine: Rust throwaway `#[ignore]` tests in a fresh copy (`qa-artifacts/P4-1/qc/tree-r1`), logs `run-r1.log`, `run-r1b.log`. 8 of 9 run tests passed first time; the 9th (old c2) failed only because my round-0 test switched the URL on the same state dir, which round 1 now treats as another source (no snapshot by design); redone as c2b with the same URL (proxy-based blackhole): passed.
+- (a) AC-T2: t=299 s prefetch started=false, snapshot stays A; t=301 s prefetch started=true and returned in 50 us; next current_snapshot (47 ms) returned the new commit B with one "used by the next sessions" notice. current_snapshot with a due fetch against a blackhole host returned in 11 ms.
+- (b) branch main->dev (exists on remote): new branch commit served with no manual step; then repo changed to an unrelated bare repo: its commit served; the snapshots of A, C and X are all kept; changing back to the first repo/branch serves A again.
+- (c) `url.<decoy>.insteadOf` appended to `<state>/team/src/config` for the fetch URL: after a new commit and prefetch, the clone was renewed, new commit b served, no decoy snapshot, planted `insteadOf` gone from config.
+- (d) Re-runs: 1 real GitHub clone 2d38b4bc (= ls-remote tip): `diff -r` vs `git archive` IDENTICAL, 28 dirs 0500, 61 files 0400, 7 files 0500, 0 symlinks; 3 rewrite refused, notice, snapshot kept, no snapshot for the bad commit; 4 tamper re-exported, aside copy holds tampered bytes; 5 global insteadOf (throwaway HOME) not followed. Offline same URL (c2b, via https_proxy): blackhole = timeout at 20.04 s with notice, `current_snapshot` 27 ms, snapshot kept; refused connection = notice in 45 ms, snapshot kept.
+## Rule check P4-1 round 1
+| Rule | Status | Evidence |
+|---|---|---|
+| AC-T1 | pass | (d)1 |
+| AC-T2 | pass | (a), c2b |
+| AC-T3 | pass | (d)3 |
+| AC-T4 | pass | (c), (d)4, (d)5, (b) |
+| BASE-14/15/50 | pass | background run, nothing killed, worktree untouched |
+
+## S1 merge check
+Branch team/s1 at 320fd7e (S1 c9ea58f + master 1ff9721 with F1). Verdict: MERGE_OK
+- cargo test -p vr-core: 174+17+1+6 passed, 0 failed (2 ignored)
+- cargo test -p vr-fs: 77+8+9+2 passed, 0 failed (1 ignored)
+- cargo test -p vr-ide: lib 2317 passed, 0 failed (13 ignored); away_hook 3, desktop_cli 3, login_helper 4, remote_guard 11, statusline_helper 4, team_content 3 all passed, 0 failed
+- cargo fmt --all --check: clean
+- cargo clippy --workspace --all-targets -- -D warnings: finished, no warnings
+- No failures, no flakes, no guard denial.
+
+## QC P4-1 re-check round 2 — QC_PASS
+Engine: Rust throwaway `#[ignore]` tests in a fresh copy (`qa-artifacts/P4-1/qc/tree-r2`), log `run-r2.log`; 3 passed, 0 failed. The 270 MiB blob repo (`run/c10`) and my target dir are deleted.
+1. Pin across URL change: after the URL moved to an unrelated repo, `snapshot_for(c1)` = Ok; after `snap/c1` was deleted, `snapshot_for(c1)` = Ok and `snap/c1` was re-exported; `release_kept(&[c1])` released nothing and c1 stayed servable; `release_kept(&[])` released c1 and `snapshot_for(c1)` then returned "not on the accepted ai-dev-team history". The current commit stayed servable.
+2. Size ceiling: a local bare repo with a 283,115,520 byte (270 MiB) blob: notice "commit f1916af20256 refused (the commit's files total 283115521 bytes, over the limit of 268435456); using 2bd0e6ad5286"; last good snapshot kept; no snapshot dir for the big commit; a second call still serves the good one.
+3. Damaged clone (blob replaced by evil bytes, packs unpacked loose): with the good snapshot held, `current_snapshot` returned it, same inode, content intact, no notice, `snap/` held only that commit, nothing moved aside; the same after a due prefetch with the snapshot released (no `.bad-` dir).
+## Rule check P4-1 round 2
+| Rule | Status | Evidence |
+|---|---|---|
+| AC-T1..T4 | pass | rounds 0 and 1 unchanged in scope; items 1 to 3 here |
+| BASE-14/15/50 | pass | background run, nothing killed, worktree untouched |
+
+## P4-1 merge check
+Branch team/p4-1 (bb00944), worktree p4-1, shared target dir under qa-artifacts/P4-1/merge (removed after).
+- cargo test -p vr-config: ok (39+30+8+0 passed, 0 failed)
+- cargo test -p vr-git-write: ok (13+18+38+0 passed, 0 failed)
+- cargo test -p vr-ide (run 1, lib): FAILED 2340 passed; 1 failed: ai::changes_tests::sec12_revert_races_a_writer_in_place_on_a_link (crates/vr-ide/src/ai/changes_tests.rs:1698); alone: ok
+- cargo test -p vr-ide --no-fail-fast (run 2): lib FAILED 2340 passed; 1 failed: terminal_tests::shift_pageup_scrolls_back_and_a_key_returns_to_the_bottom (crates/vr-ide/src/terminal_tests.rs); alone: ok. All integration targets ok (3,3,4,11,4,3 passed, 0 failed). team_cleanup_at_start flake did not occur.
+- cargo fmt --all --check: exit 0
+- cargo clippy --workspace --all-targets -- -D warnings: Finished, no warnings
+Verdict: MERGE_FAIL by the rule (failures outside the named flake). Both failures passed alone and fall in files the branch does not change (load flakes, one failure per full run, different test each run).
+
+## QC S2 — QC_PASS (build: worktree s2 on 98f69ca + uncommitted S2 changes, copy in qa-artifacts/S2/qc/tree; master = git archive 98f69ca)
+| Check | Status | Evidence |
+|---|---|---|
+| 1 behaviour-neutral, real binary `--tui` under pexpect, throwaway HOME | pass | same 11-step flow (start, goto a.txt, edit mode via palette, type, ctrl+s, goto b.rs, terminal tab + echo, palette, filter, close) on both builds: left 50 cols of every screen identical (right is live sysmon), saved a.txt identical ("hello alpha"); `qc/out-master`, `qc/out-s2`, `qc/drive.py`, `qc/flow.py` |
+| 2 old remote window refuses every LocalOnly; local window refuses nothing new | pass | throwaway `qcs2_every_local_only_row_...`: 24 LocalOnly rows in COMMANDS+SLASH refused by place_allows in remote window (and 16 command ids not run via run_command, also with focus Terminal); local window allows every row; non-local rows allowed in remote |
+| 3 same path in two places, two recovery files, different prefixes | pass | `qcs2_same_path_two_places_two_recovery_files`: `...-p+...a.txt` and `...-ssh-bob_devbox-88201fb960ff6465@p+...a.txt`, contents x / y |
+| 4 `cargo test -p vr-ide --test remote_guard` | pass | 11 passed, 0 failed (132s) on the copy |
+
+## Rule check S2
+| Rule | Result | Evidence |
+|---|---|---|
+| Behaviour-neutral on master (B5) | pass | check 1 |
+| place_allows still refuses LocalOnly in old remote window | pass | check 2 |
+| SEC-S2 recovery per-place naming | pass | check 3 |
+| remote_guard unchanged and green | pass | check 4 |
+
+## S2 merge check
+Worktree .claude/worktrees/s2 (team/s2 = S2 + merge of master b03e5dc), target dir qa-artifacts/S2/merge/target (removed after).
+- cargo test -p vr-ide --lib: FAILED. 2351 passed; 2 failed (full-run). Failures: ai::team::tests::team_cleanup_at_start_runs_on_its_own_thread (known flake), ai::team::tests::team_cleanup_reads_processes_only_under_the_exclusive_lock (crates/vr-ide/src/ai/team_tests.rs:1197, left Err(Disconnected), right Ok(Err(WouldBlock)); NOT on the known-flake list).
+- Rerun alone: both pass (1 passed; 0 failed each). The first counts as a flake; the second is not a listed flake, so per rule it is reported as a failure (timing-dependent, same cleanup-thread family).
+- cargo test -p vr-ide --test remote_guard: ok. 11 passed; 0 failed.
+- cargo fmt --all --check: exit 0.
+- cargo clippy --workspace --all-targets -- -D warnings: exit 0.
+- place_audit_tests and plugin_src: no failures.
+Verdict: MERGE_FAIL (strict rule) - candidate flake to be waived by the leader: team_cleanup_reads_processes_only_under_the_exclusive_lock.
+
+## QC S4 — QC_PASS
+Build: worktree s4 copy (HEAD 4b59144 + uncommitted S4 diff) vs `git archive 4b59144` (master); own target dirs under qa-artifacts/S4/qc/, removed at the end.
+| Check | Status | Evidence |
+|---|---|---|
+| (1) B5 behaviour-neutral, real binary `--tui` under pexpect, throwaway HOME/XDG | pass | qa-artifacts/S4/qc/drive.py; out-master.json and out-s4.json byte-identical (md5 279a913f...): start, edit two files, Save, Save All (quit prompt, exits, disk a=A1alpha b=B1beta), close with changes (prompt text identical, Save answered), Open dialog, kill -9 with one unsaved buffer, restart: screen, disk and state dir identical. kill -9 leaves no recovery file on either build (state dir empty on both); no text-recovery offer exists on either. |
+| (2) same path LOCAL + SSH place (places::test_add, spy WorkspaceFs): Save All each to own place; crash recovery each own place/text; no cross-write | pass | `qc_s4_save_all_each_to_own_place`: local=LOCALORIG+LOCEDIT, server=SERVERORIG+SRVEDIT, spy saw exactly one save (the server path). `qc_s4_recovery_after_crash_each_own_place` (active tab local and server, hook path and loop path): two files `...-ssh-bob_devbox-<hash>@...a.txt`=SERVERORIG/SRVEDIT and `...-ws+...a.txt`=LOCALORIG/LOCEDIT; neither place's file touched, spy saw 0 saves. Harness: tree/crates/vr-ide/src/qc_s4_tests.rs (copy only). 3 passed. |
+| (3) LOCAL untitled Save As to server refused; new_untitled on SSH place = server doc | pass | `qc_s4_save_as_local_untitled_to_server_refused_and_server_untitled`: PlaceFs(server).save_doc of a local untitled -> Io(Unsupported "path of another place"), no file anywhere, spy not reached; UI Save As of local untitled writes local only (spy 0); new_untitled with SSH place active -> place=ssh, Backing::External, path None, Save As wrote server n.txt, local absent, spy 1 save. |
+### Rule check S4
+| Rule | Result | Evidence |
+|---|---|---|
+| SEC-S2 (two places same path, separate recovery and saves) | pass | checks 2 |
+| SEC-S1 (place fs refuses another place's doc/path) | pass | check 3 |
+| B5 behaviour-neutral | pass | check 1 |
+| BASE-14/15/17/54 | pass | builds via run-heavy.sh as background task; only own pids killed (kill -9 target by pid); nothing committed to a running app; scratch only under qc/ |
+Notes: no standalone "Save All" command exists (only the quit prompt button), exercised there. Worktree and installed vr-ide/user state untouched.
+
+## QC S3 — QC_PASS (commit base 4b59144 + worktree team/s3 uncommitted changes, copied to qa-artifacts/S3/qc/tree)
+| Check | Status | Evidence |
+|---|---|---|
+| B5 real binary, --tui under pty (pexpect), throwaway HOME/XDG, 120x40 and 80x24: expand/collapse (3 levels), select (shift+down), copy/paste into a folder, rename (F2), delete (confirm "Move to trash") | pass | explorer-column frames of master (`git archive 4b59144` build) and S3 build identical at both sizes; the only residual differences are timing-dependent notice/banner rows (keyboard banner, "pasted ..." notice shown in one run and not the other, swapping sides between runs). Final file trees identical. `qa-artifacts/S3/qc/pty/frames-{master,s3}-{120x40,80x24}.txt`, `ex-*.txt`, driver `pty/drive.py` (own minimal VT emulator, pyte unavailable; pip install was denied by the guard and not worked around) |
+| Cross-place paste refused: two SSH spy backends + LOCAL on the same path W, copy and cut over all 6 ordered pairs | pass | `qc_two_ssh_plus_local_same_path` ok: exactly one `explorer.cross_place` notice per attempt, `place_jobs::pending == 0`, spy call counts unchanged on both backends, LOCAL tree unchanged. Rows per place show their own server files (one-only.txt / two-only.txt) |
+| open / rename / delete on another place's row | pass | same test: one notice naming the place, no dialog, zero spy calls on both backends; LOCAL row rename still opens its dialog (guard is by place, not path) |
+| Header x / Enter on disconnected headers call close_place_asking / reconnect_place with that place's id only | pass | `qc_header_actions_and_placeholder` ok: [(Reconnect,who),(Close,who)] for each of two places, never the other or LOCAL |
+| Unvalidated target shows NO_TARGET; hostile host string never drawn | pass | same test: "SSH: (ssh)" drawn; ESC/BEL/CSI/RLO host strings and titles contain no control or U+202E; rendered buffer has none; titles `["SSH: one@host-a","SSH: two@host-b","SSH: (ssh)","SSH: x^[]0;pwn^G@h<U+202E>ost"]` — NOTE: this last title is the Debug print of the raw stored title? see observation 1 |
+
+Observations (not defects of S3 acceptance, for the leader):
+1. The `TITLES` eprintln prints `app.explorer.sections[..].title` for a target containing ESC/BEL/RLO as `x^[]0;pwn^G@h<U+202E>ost`. The test asserted `!title.chars().any(control or U+202E)` and passed, so those are the printable escaped forms by the terminal/eprintln, not raw characters — except that the assertion passed, meaning the stored title holds the visible text "^[" etc. produced by `safe_text::sanitize` (caret/`<U+..>` notation). Drawn buffer had no control chars. Accepted.
+2. Ctrl+x close of a live place and S10a/S10b items remain out of scope (S3 header actions route to S2 wrappers; non-window place gets `rleave.not_remote`).
+3. Pty run is the old single-place window only (no SSH section can exist on the real binary before S10a), as the developer noted; section behaviour is proven by the spy tests, not the binary.
+
+### Rule check S3
+| Rule | Result | Evidence |
+|---|---|---|
+| B5 (behaviour unchanged for LOCAL window) | pass | pty frames identical master vs S3 at 120x40, 80x24 |
+| AC-S1 / SEC-S2 (same path, separate state, no cross-place act) | pass | qc_two_ssh_plus_local_same_path |
+| M3 (cross-place paste refused, zero I/O) | pass | same, spy counts |
+| AC-S3 / AC-S5 (x / reconnect per place id) | pass | qc_header_actions_and_placeholder |
+| SEC-S8 (validated target only, no control chars) | pass | same |
+| USER-13 (code decides lifecycle) | pass | actions routed in code, no model/user prompt for header clicks |
+| USER-2/3/5 colour/frames | n-o by QC here | developer .ans dumps not re-judged; text frames at both sizes checked |
+
+### Commands (all via run-heavy.sh, target dirs under qa-artifacts/S3/qc, removed afterwards)
+- `cargo build -p vr-ide --target-dir …/target-s3` (copy of worktree) exit 0; same for `git archive 4b59144` → target-master exit 0
+- `cargo test -p vr-ide --lib -- --ignored qc_s3` → 2 passed (my tests in qa-artifacts/S3/qc/tree/crates/vr-ide/src/explorer_tests.rs, mod qc_s3; worktree not edited)
+- `python3 -I pty/drive.py <bin> <tag> <w> <h>` for master/s3 × 120x40/80x24
+
+## QC S3 re-check round 1 — QC_PASS (copy of worktree team/s3 with fix round 1, qa-artifacts/S3/qc/tree-r1)
+| Check | Status | Evidence |
+|---|---|---|
+| Missing section folder (saved root, present again on the server, expanded and listed before the drop) is never listed on reconnect, Enter, Right, click, later sync or hidden-toggle reload | pass | `qc_r1_missing_folder_never_listed` (testkit server, path-recording spy backend): control proves the spy sees a listing of `old` while it is not missing; after marking missing and reconnecting, zero list/stat/open calls touch `old` (2 other calls total); no `back.txt` row; row stays `(missing)`; Enter, Right and click each give exactly one notice |
+| Disconnected state line visible at 120x40 and 80x24, dark and light | pass | `qc_r1_state_line_and_copied_cleared`: under `SSH: alice@build-01` the row `  disconnected` is drawn in all four combinations (80x24 header cut with an ellipsis, state whole); Enter on the state row calls Reconnect for that place id only |
+| Copied/cut/selected paths of a removed place cleared | pass | same test: copy with selection on a live spy place, `places.remove`, `sync_places` → copied, copied_place, cut, selected, sel_place all empty; a later paste says "nothing to paste", not a cross-place error |
+
+### Rule check S3 re-check
+| Rule | Result | Evidence |
+|---|---|---|
+| AC-S5 | pass | missing-folder test above |
+| SEC-S2 | pass | removed-place clearing |
+| AC-S6 / design (state line at both sizes, both themes) | pass | render check above (contrast ratio asserted by the developer's own test; I checked presence and wording only) |
+
+Notes: my control for "spy sees a listing" asserts on the spy's recorded call, not on the rows (the testkit server's jail does not include the extra root, so the listing returns nothing; a listing attempt is what matters). Commands: `cargo test -p vr-ide --lib -- --ignored qc_r1` → 2 passed, via run-heavy.sh with own target dir (removed). Worktree not edited; nothing installed.
+
+## QC P4-2a — QC_PASS (round 1, worktree p4-2a base b03e5dc + uncommitted round-1 changes)
+Own #[ignore] tests (`qc_*`) in a COPY of the worktree: `qa-artifacts/P4-2a/qc2/tree` (added to ai_team_tests.rs, ai/team_native_tests.rs, orch/tools.rs, remote_ai_tests.rs; logs run1.log, run2.log). Build/run via run-heavy.sh, target dir removed. Engine: Rust tests with fake claude/git scripts; pty run of the built binary (optional) not done.
+| AC | Status | Evidence |
+|---|---|---|
+| AC-T1 local tab `--plugin-dir <state>/team/snap/<commit>`, `--mcp-config` before it | pass | qc_local_tabs_...: team argv `--settings .. --mcp-config run/..leader-1.json --plugin-dir .state/team/snap/ab1212b7.. --base -- /ai-dev-team:dev-team`; ordinary tab: same plugin-dir, no mcp-config, no prompt |
+| AC-T1/T11 remote-window session none | pass | qc_remote_window_session_gets_no_plugin_dir (child process, fake claude on server, plugin source installed): `FAKE args:--base|` twice, no `team` dir created |
+| Start Team prompt only on new conversation | pass | team new has the prompt once, last after `--`; Enter-restart gives `--continue` and no prompt |
+| AC-T2 pinning, two leaders c1/c2 | pass | qc_two_leaders_...: developer/reviewer/qc spawn per leader with its own snapshot and adjacent `--agent ai-dev-team:<role>`; resume after leader 0 re-pinned to c2: T1 still c1, T2 c2 |
+| AC-T3 repo unreachable, snapshot present | pass | fetch made to take 3 s and fail: tab started in 111 ms on the old snapshot; exactly one notice "update failed (...); using ae45877d91a4" |
+| Sanitized failure text (U+202E, ESC) | pass | git stderr with ESC + U+202E: ordinary notice and team refusal show `^[[31m` / `<U+202E>`, no raw chars |
+| Run record of a tab that never starts removed | pass | qc_run_record_...: watcher saw 1 record during start, 0 after; no session; one notice |
+### Rule check P4-2a
+| Rule | Result | Evidence |
+|---|---|---|
+| AC-T1 | pass | above |
+| AC-T2 | pass | qc_two_leaders_... |
+| AC-T3 | pass | qc_unreachable_... |
+| AC-T11 | pass | qc_remote_... |
+| SEC-T7 | n-o | not re-run (dev test the_start_cleanup_keeps_pinned_snapshots_only per notes) |
+| BASE-46 | pass | all runs on the round-1 worktree copy taken this session |
+| BASE-14/15/54 | pass | background build, own target dir removed, nothing killed |
+Notes: the standalone `qc_remote_child_no_plugin_dir` fails when run by itself (needs the parent's env), by design like the dev's child tests; free disk was ~20 GB at build start (other agents building).
+
+## QC S5
+Engines: pexpect pty (--tui) on real binaries built from `git archive 4b59144` (master) and a copy of the s5 worktree; cargo #[ignore] tests in the copy (testkit server). No browser needed.
+- B5 real binary (script qa-artifacts/S5/qc/drive.py, outputs drive-master.json / drive-s5.json; throwaway HOME/XDG, folders projA/projB): identical on master and S5. New terminal (ctrl+`, ctrl+n) from each folder: pwd = that folder; restart (exit + Enter): pwd unchanged; f11 toggles (screen output changes both ways, hint shown); IDE: Reload with `sleep 100` running: the sleep is re-run in the new process in projA (new pids on both builds).
+- Own tests (copy, tests qcs5_*): ssh doc active -> server tab on place, cwd = place folder, `$PWD` matches; local doc active (last place SSH) -> local tab in local root; decoys (SSH doc under local root -> server folder; LOCAL doc under server folder -> local root) never cross; reload foreground_command of a server tab running `sleep 100` = Idle. 4 passed, 0 failed (test-s5.log). Proposed to keep: these four in remote_terminal_tests.rs.
+- Cleanup: only my target dirs/binaries/tmp trees removed; installed vr-ide and user state untouched; worktree not edited. Disk was 18-24 GB free during runs (dipped under 20 GB between runs because of other agents; run-heavy ran each build when >=21 GB).
+## Rule check S5
+| Rule | Status | Evidence |
+|---|---|---|
+| AC-S1 | pass | qcs5_ssh_doc_active..., qcs5_local_doc_active... |
+| SEC-S6 | pass | qcs5_decoys_never_cross_places |
+| B5 | pass | drive-master.json vs drive-s5.json identical |
+| BASE-14/15/54 | pass | background builds, no polling, own dirs only |
+Verdict: QC_PASS S5
+
+## QC S6 — QC_PASS (build: copy of worktree s6 = 4b59144 + uncommitted S6 diff, vs `git archive 4b59144`)
+Engines: pexpect pty with own VT parser (`--tui`), cargo #[ignore] tests in a copy. No browser needed.
+| Check | Status | Evidence |
+|---|---|---|
+| B5 real binary, master vs S6: `--tui a.txt`, throwaway HOME/XDG and repo (branch qcbranch): open, enter edit mode, edit tracked line, gutter mark, branch in status bar, shift+f2 blame on/off | pass | 6 snapshots each, `diff` IDENTICAL (qa-artifacts/S6/qc/tui/{master,s6}.*.txt, drive.py): gutter mark on the edited line, `EDIT a.txt · qcbranch`, blame column on both |
+| Same repo path in LOCAL and a server place, different content: marks/branch/blame follow the doc's place | pass | `qc_same_path_two_places_follow_their_own_place` ok |
+| Place without a link: no git on this disk | pass | `qc_unlinked_place_runs_no_git_in_the_decoy` ok (PATH shim control sees LOCAL runs; none with the decoy cwd/path; helper runs 0; place unbound; decoy tree snapshot unchanged) |
+Note: test A first timed out because my harness mapped to a folder the helper had not opened (it confines git to open roots); fixed in the harness, not a product defect. Test A not mutation-checked.
+### Rule check S6
+| Rule | Result | Evidence |
+|---|---|---|
+| B5 | pass | identical TUI behaviour master vs S6 |
+| AC-S2 | pass | qc_same_path_two_places_follow_their_own_place |
+| SEC-S1 | pass | qc_unlinked_place_runs_no_git_in_the_decoy |
+| SEC-S2 | pass | LOCAL marks empty for the server doc's same path and the reverse |
+| BASE-14/15/46/54 | pass | background builds via run-heavy.sh, own target dirs, build id above |
+| BASE-17/21 | n-o | no shared data written, no secrets |
+| D125 | pass | throwaway HOME/XDG; installed vr-ide and worktree untouched |
+Disk gate read in decimal GB (21.9 GB before the test build; one build at a time).
+Proposed keepers: the two qc_ tests appended to qa-artifacts/S6/qc/tree/crates/vr-ide/src/remote_git_tests.rs.
+
+## P4-2a merge check
+Branch team/p4-2a (ae3aaa2 + merge d8b4700). Target dir $TEAM_WS/qa-artifacts/P4-2a/merge/target (removed after).
+- cargo test -p vr-ide --lib: FAILED. 2372 passed; 5 failed (full run, under load).
+- cargo test -p vr-ide --test remote_guard: FAILED. 10 passed; 1 failed (remote_guard_session_keeps_the_server_folder_out_of_roots, remote_guard.rs:1558, git clone of github ai-dev-team attempted).
+- cargo fmt --all --check: exit 0.
+- cargo clippy --workspace --all-targets -- -D warnings: exit 0.
+Reruns alone (each once): ai_away_tests.rs:729 a_refusal_never_writes_on... ok (known flake); i18n_tests::every_english_entry_is_used ok (full-run failure: unused keys team.err_state_dir, team.err_symlink, team.err_team_dir, team.err_unverified, team.err_write); remote_file_tests save_as / save_byte_exact / untitled_save_as ok (whole remote_file_tests module 44 passed); remote_guard session test ok.
+Verdict: MERGE_FAIL by the stated rule (i18n, remote_file_tests x3 and the remote_guard test are not on the known-flake list), although every one passed alone.
+
+## S3 merge check
+Worktree .claude/worktrees/s3, team/s3 at 1b5dd51, reused target-s3.
+- cargo test -p vr-ide --lib: FAILED. 2367 passed; 4 failed; 13 ignored (exit 101). Failures: ai::team_start::native_tests::{team_start_account_switch_reissues_the_token, team_start_automatic_switch_at_a_limit_reissues_the_token, team_start_native_leader_gets_config_allow_and_env, team_start_restart_reissues_the_token_and_rewrites_the_config} in crates/vr-ide/src/ai/team_native_tests.rs:111 ("the team start never answered"). Rerun alone (module): 12 passed, 0 failed. Not on the known-flake list.
+- cargo test -p vr-ide --test remote_guard: ok. 11 passed; 0 failed
+- cargo fmt --all --check: exit 0
+- cargo clippy --workspace --all-targets -- -D warnings: exit 0
+Verdict: MERGE_FAIL (strict rule: failures outside the known-flake list; look like load timeouts, pass alone).
+
+## QC S7 — QC_PASS (search per place)
+Build ids: S7 = copy of worktree s7 (team/s7 on 03061b9 plus uncommitted diff) at qa-artifacts/S7/qc/tree; master = `git archive 03061b9` at qa-artifacts/S7/qc/base. Debug builds, own target dirs, via run-heavy.sh.
+
+| Check | Status | Evidence |
+|---|---|---|
+| B5 on the real binary: `--tui` under pexpect, throwaway HOME/XDG, folder with 3 matching files: project search, open a result, replace in workspace with confirm | pass | qa-artifacts/S7/qc/drive: drv/drive.py; screens out-base/, out-s7/, out-s7b/. Disk results after replace identical on master and S7 (cmp of files.txt: FILES_IDENTICAL, 3 runs). Screens identical on master and S7 (top 24 rows, panel region, sorted) for steps 02-11 when the walk order matched; the result order is nondeterministic on both binaries (parallel walk), which only changes which row Down+Enter opens (out-s7b opened c.md) |
+| Search on SSH place finds only server content; row opens the server file even when a LOCAL tab of that path is focused | pass | own test `qc_s7_ssh_active_finds_only_server_and_opens_server_file` (ignored, LOCAL decoy + only_local.txt + server a.txt): LOCAL active finds only decoy; SSH active finds 1 row (server), none of the decoys; open result gives an SSH-place tab with server text; LOCAL tab and disk file unchanged |
+| Replace on server results refused with one notice, nothing written | pass | `qc_s7_replace_on_server_results_refused_once_writes_nothing`: no preview, exactly 1 "cannot be replaced" notice, apply() no-op, no docs opened, bytes and mtimes of local and server file unchanged |
+| Disconnected SSH place: one notice, zero local reads | pass | `qc_s7_disconnected_ssh_place_one_notice_zero_local_reads`: exactly 1 "is not connected; nothing was searched", no groups, not running. strace -f -e trace=file,read between two marker stats: 0 syscalls (qa-artifacts/S7/qc/strace_between.txt) |
+
+Commands: 3 qc tests `--ignored qc_s7_` run on the S7 copy test binary: 3 passed. Harness in the copy only: `mod qc_s7` appended to tree/crates/vr-ide/src/remote_search_tests.rs (not in the worktree; proposed, not for merging).
+Notes: the brief said ctrl+shift+s for project search; the keymap binds project search to ctrl+shift+f (ctrl+shift+s is Save As), so ctrl+shift+f was driven (kitty CSI-u). Not run: Esc after replace, rows labelled with the place tag in the real binary (no SSH place available in the TUI run; covered by the developer's `search_rows_are_labelled_by_their_place`).
+Cleanup: target-s7 and target-base removed. The guard denied `rm -rf` of my qc/target-t (3.6 GB, test build), so it is still there.
+
+## Rule check S7
+| Rule | Result | Evidence |
+|---|---|---|
+| B5 (master behaviour neutral) | pass | real-binary comparison above |
+| SEC-S2 (cross-place keys: a LOCAL tab never serves a server row, replace never touches the other place) | pass | the three own tests; no write to either file |
+| AC-S2 (result opens in its row's place) | pass | own test 1 |
+| BASE-17 / BASE-15 / BASE-54 | pass | no data probes in shared stack; only own tasks; output under qa-artifacts/S7/qc |
+
+## QC S9 (final)
+Commit 7680375 (team/s9), own source copy, warm target copied (build 1m51s; master build 2m22s), heavy commands via run-heavy.sh. Engines: cargo tests (testkit live SSH place, `placed()`), real binary under a pty driver (python pty; no browser/Flutter). Artifacts: $TEAM_WS/qa-artifacts/S9/qc2/ (t1-t3 logs, qc_s9.patch, b5/drive.py).
+
+Process note: I ran one `ls` on the accounts state folder by mistake; the permission system blocked it, nothing was read (D125).
+
+### Decoy tests (new, `slash_tests::qc_s9`, all `#[ignore]`, 5 passed) - proposed for adoption: qc_s9.patch
+Fixture: `placed_with(plant)` (small refactor of `placed()` plus a `clip` field): `dup.txt` and `src/deep.txt` exist locally and on the server with different contents (LOCAL-DUP/SERVER-DUP); `dec` is a file locally and a folder on the server.
+- /rename with a server file active: error names `SSH: bob@devbox`; snapshot (path+content) of local W, local other and server dir identical before/after; both dup.txt contents intact. A LOCAL file's rename still works (not over-blocked).
+- /run completion, both mixed cases: local doc + server shell: `/run cat de`+Tab gives `dec/` (server folder); server doc + local shell gives `dec ` (local file).
+- /save-as completion: LOCAL file gives `dec`; server file gives `dec/`.
+- /copy-relpath: LOCAL `src/deep.txt`; server file with server root `w/src` gives `deep.txt` (local root of the same path not used).
+- /ws remove without a name, server file active: error, both roots kept, all three disks identical.
+- Developer tests rerun in my copy, green: all `slash_tests::` (incl. rename, run x2, copy-relpath, D133 old-window save-as, ws remove, remove_folder section root, save-as live server, ai accounts), `ssh_tests::ssh_base_ignores_server_doc` (B3/SEC-S6, ssh base), `team_import_board_is_refused_while_an_ssh_place_is_active` (66 passed in the filtered run).
+- Not rerun by me (developer's logs accepted): remote_guard, clippy/fmt guard, full suite (sign-off only).
+
+### B5 on the real binary (`--tui`, throwaway HOME/XDG, fake `ssh` on PATH, 120x40 pty)
+Master 1fc5c5e vs S9 7680375 (note: S9 is based on 93f3d7f, master has later P4 merges; no difference showed). Flows: `/ws add`, `/ws remove other`, `/ws add`, `/ws remove`; `/save-as su<Tab>b.txt` then `/save-as ~/h.txt`; `/ws add` + `/ssh somehost` with a file in the second root. Disk snapshots (every file + content, paths normalised):
+- ws: identical. saveas: identical (`proj/sub/b.txt`, `home/h.txt` written on both; Tab completion worked on both). ssh: identical except the random per-run nonce in the ssh `LocalCommand` argument; the ssh cwd is the active file's own root on both. No D133 difference appears here because D133 only concerns the old remote window (needs a real server session; covered by the unit test `old_remote_window_save_as_takes_tilde_and_base_from_the_server_home`, green).
+- Driver limitation: first run typed too fast (garbled input, still identical); the final run types per character.
+
+### Cleanup
+`cargo clean` of my target (8 GiB removed), my binary copies removed with `rm -f`; nothing running; worktree untouched; nothing committed.
+
+Verdict: QC_PASS T-S9.
+
+## Rule check S9
+| Rule | Status | Evidence |
+|---|---|---|
+| USER-13 | pass | /run completion place decided by `line_place` (mixed cases both pass); /ssh base, remove, import decided by code |
+| SEC-S1 | pass | rename/save-as/run/copy-relpath decoy tests: no local read or write for server files; disk snapshots unchanged |
+| SEC-S2 | pass | ws remove (no name) and section root removal keep roots; listing cache keyed by place (dev tests green) |
+| SEC-S3 | pass | team import refused with SSH active (test green); `/ai @` local-only test green |
+| SEC-S6 / B3 | pass | `ssh_base_ignores_server_doc` green; real binary ssh cwd = local root |
+| B5 | pass | real-binary disk state identical master vs S9; D133 the only declared exception, unit test green |
+| D133 | pass | decision recorded; test green |
+| D125 | pass | no account/ssh/state store read (one blocked attempt, nothing read) |
+| BASE-14/15/17/19 | pass | background runs, no polling; only own targets cleaned; results written as obtained |
+| BASE-50 | pass | tests only in my copy, proposed as qc_s9.patch |
+
+## QC P4-2b
+Engine: Rust only (cargo test binaries built from a copy of the worktree under `qa-artifacts/P4-2b/qc/tree`, debug `vr-ide` binary run under a throwaway HOME/XDG/`VR_IDE_STATE_DIR` through `script` pty). No browser needed. Worktree not edited.
+
+1. No `vr-team:` prefix: `tests/no_vr_team` 2 passed (own run); own grep over crates, assets, docs, scripts, README, Cargo.toml, CLAUDE.md for `vr-team` not preceded by `.` finds nothing; `vr-team:` hits are only the three `.vr-team:` notes in `orch/mon_collect.rs:913-924` (dotted state folder, P4-3). `assets/team`, `build.rs` absent. Dotted `.vr-team` literals remain in code, i18n, docs (P4-3). Binary `strings`: no `vr-team:`, `leader-guard`, `check-team`, `agents/leader`, `plugin.json`; only `.vr-team` folder strings.
+2. Worker agent gate: dev's `a_task_worker_whose_snapshot_does_not_declare_its_role_is_refused` and `a_task_worker_uses_only_its_runs_pinned_snapshot` pass. Added (ignored, `qc_p4_2b`) `each_task_role_starts_with_its_agent_only_when_the_snapshot_has_it`: for developer, reviewer, qc, fixture snapshot gives `--agent ai-dev-team:<role>`; a newer pinned snapshot with `agents/<role>.md` deleted, or declaring another name, is refused (`declares no agent ai-dev-team:<role>`) and claude is not run. Pass.
+3. Monitor: dev's argv test passes (`--system-prompt <embedded>`, `--tools Read,Grep,Glob`, `--add-dir <pinned snapshot>`, no `--plugin-dir`/`--agent`). Added `the_monitor_is_refused_without_a_pinned_run_and_nothing_starts` (WorkerError::Plugin, fake claude never ran, no run files left). Pass.
+4. Binary: debug `vr-ide` run 3 times under throwaway state. Planted `<hex16>` copies (with and without `vr-team` inside) and a symlink `<hex16-like>` to an outside folder: all removed at start, outside folder and its file survive. `<hex16>.bad-1000-x` (old) removed, `<hex16>.bad-<now>-new` kept (7 days rule), dead-pid `.tmp-<pid>` removed. After start the state `team/` holds only `.lock`, `src.lock`, `src`, `snap` (plugin source, not a `team/<hex16>` copy). Note: the run also tried the plugin source fetch on its own (normal start behaviour, throwaway state). The 3 detached windows I started were stopped by pid.
+5. `remote_guard`: not rerun (rerun is 137 s under load; the change does not touch it); dev log 13 passed/0 failed accepted.
+Related run (own build): `ai::team_tests`, `orch::worker`, session, place, remote_ai filters: 122 passed, 0 failed. Proposed test file text: `qa-artifacts/P4-2b/qc/qc_p4_2b_worker_tests.rs.txt` (module `qc_p4_2b` appended at the end of `orch/worker.rs` `mod tests`, needs its private helpers). Target cleaned with cargo clean.
+
+Verdict: QC_PASS P4-2b
+
+## Rule check P4-2b
+| ID | rule | status | evidence |
+|---|---|---|---|
+| D125 | no reads under accounts, ~/.claude, ~/.ssh | pass | run-heavy.sh only executed; throwaway HOME used |
+| BASE-14 | no sleep/poll loops | pass | foreground builds, no waiting loop |
+| BASE-15 | stop only what you started | pass | killed only the 3 detached vr-ide windows I started |
+| BASE-17 | probe data removed / counted | pass | state is throwaway under qa-artifacts; planted names listed before/after |
+| BASE-18 | no own agents | pass | none |
+| BASE-19 | results written as checked | pass | this section |
+| BASE-50 | no project-file edits beside other agents | pass | worktree untouched; tests in own copy |
+| USER-13 | code decides | pass | agent gate and monitor refusal are code, proven by tests |
+| USER-14 | vr-ide removes own leftovers | pass | binary removed old copies at start |
+
+## QC P4-2c
+Verdict: QC_PASS. Engine: cargo tests on a copy of branch team/p4-2c (target copied from the warm one, built via run-heavy, cleaned afterwards), fake claude scripts, strace on a child process. Throwaway HOME/XDG/CLAUDE_CONFIG_DIR and tempdir accounts only; real accounts, ~/.claude, ~/.ssh not read; real claude not run.
+
+Own tests (copy only, `#[ignore]`, adoption proposed): `/home/rainy/DEV/vr-ide/.ai-dev-team/workspace/qa-artifacts/P4-2c/qc/qc_p4_2c.rs` (ai/, mounted as child of plugin_installs_tests) and `qc_p4_2c_remote.rs` (child of remote_ai_tests). Run: `cargo test -p vr-ide --lib -- --ignored qc_p4_2c`. Result 5/5 pass; with the developer's 16 related tests (incl. native leader) 21 passed, 0 failed. Log: qc3.log, qc.log.
+
+| # | Criterion | Evidence | Result |
+|---|---|---|---|
+| 1 | Named + default account, different marketplaces; `--settings` has enabledPlugins false, keeps statusLine; leader allow-list | `two_accounts_two_marketplaces_files_untouched`: named `@fork-x` -> `{"ai-dev-team@fork-x":false}`, default `@mvanvu` -> `{"ai-dev-team@mvanvu":false}`, `--plugin-dir` in argv, statusLine present, CLAUDE_CONFIG_DIR = the named folder. Allow-list: dev's `team_start_native_leader_turns_the_accounts_install_off_in_the_same_settings` and `the_settings_file_turns_each_install_off_next_to_its_own_keys` re-run green | pass |
+| 2 | settings.json / installed_plugins.json byte+mtime identical | same test: files written, 1.1 s wait, bytes+mtime compared after both starts: equal; every hostile case also compares the whole account tree (bytes, link targets, mtimes) | pass |
+| 3 | malformed / huge / FIFO / symlink | `hostile_files_never_stop_the_start`, 12 cases, each both file names where relevant: malformed, 300 MB sparse, 2 MB settings, FIFO, symlink to FIFO, symlink to /dev/zero, symlink loop, symlink to a folder -> no crash, no stall (<8 s), `--plugin-dir` present, exactly 1 notice naming "claude account work" and `CLAUDE_CONFIG_DIR='<dir>' claude plugin uninstall ai-dev-team`. Symlink to a good file is read through (keys found, no notice); dangling symlink = no install, no notice (both judged acceptable) | pass |
+| 4 | Switch rescans | `switch_lists_only_the_new_accounts_install`: run 1 `a-market`, after `to_account(b)` run 2 only `b-market`, no `a-market` | pass |
+| 5 | SSH/remote no scan | `remote_flow_never_touches_the_fake_accounts_install_files`: whole remote flow in a child under `strace -f -e trace=%file` (4414 syscall lines) with install files planted in fake default and named account: 0 lines mention installed_plugins.json, accounts/work, the default config folder or enabledPlugins. Plus dev's `remote_ai_sessions_scan_no_local_plugin_installs` green | pass (limit: positive control for the strace filter is the existing spy's execve check; my own local-scan strace control was lost when the target was cleaned early, not rerun) |
+| 6 | Workers keep `--setting-sources=`, no scan | `workers_have_no_account_scan_and_keep_setting_sources`: no `plugin_installs`/`enabledPlugins`/`installed_plugins` in the production code of any orch/*.rs, worker settings_json has no enabledPlugins for Developer/Reviewer/Qc, 2 builders keep `--setting-sources=` (exact argv pinned by existing worker tests) | pass |
+
+Not proven (as developer noted): init-event of a real claude (not run, brief forbids); `--plugin-dir` shadowing relies on P4-S1 (a). Developer-noted unrelated flaky `ai::team::tests::team_cleanup*` in the full run not rerun by me.
+Observation (non-blocking): a plain `/ai claude` with named accounts present needs an account name, so the default account is covered in its own app instance.
+
+## Rule check P4-2c
+| ID | Result | Evidence |
+|---|---|---|
+| USER-4 (never change other apps' settings) | pass | byte/mtime/link comparison of both accounts after sessions, 12 hostile cases |
+| USER-13 (code decides) | pass | scan, keys, notice decided in plugin_installs::for_session / usage::prepare_claude; no model/user step |
+| D125 | pass | fake folders only; strace paths all under tempdirs |
+| SEC input at boundary | pass | FIFO/huge/symlink cases no hang, notice text fixed |
+| AC-T9, AC-T11 | pass (see table) | |
+| BASE-14/15/17/COST | pass | background run, own processes only, no data probes; target cleaned via cargo clean, fake HOME toolchain removed |
+
+## QC P4-3
+
+Verdict: QC_PASS P4-3. Code under test: branch team/p4-3, commit 7b2e023 (worktree clean at that commit; my copy of the tree was taken from it, without .git and target). Engines: cargo test (no browser; no UI). Tools: Bash, Read, Edit, Write; strace present. Disk 40 GB free at start (limit 26).
+
+Setup: warm target copied to qa-artifacts/P4-3/qc/target, built incrementally through run-heavy.sh (`--offline`); the copy of the tree is qa-artifacts/P4-3/qc/src. Tests run directly from the built test binary with a throwaway HOME (`.../qc/qc_home`, XDG_CONFIG_HOME inside it), throwaway TMPDIR, PATH=/usr/bin:/bin; the leader is the harness's fake claude script (the real claude is never run). Each test asserts HOME contains `qc_home`.
+
+New tests (ignored, module `qc_p4_3` appended to `crates/vr-ide/src/ai/team_native_tests.rs`; diff: qa-artifacts/P4-3/qc/qc_p4_3.patch; adoption proposed). Run: `<test bin> qc_p4_3 --ignored --test-threads=1` under a throwaway HOME. All 8 pass.
+
+| # | Criterion | Test / evidence | Result |
+|---|---|---|---|
+| 1 | Tracked `.vr-team`, dirty tree, Start Team through the app | `tracked_start_commits_only_the_moved_paths_and_keeps_other_changes`: HEAD^ = old HEAD, 2 commits total, message exactly "Move team state to .ai-dev-team"; commit name-status (no renames) = A/D of the three tracked paths only (`.gitignore`, `project-profile.md`, `workspace/02_tasks.md`); commit holds HEAD's content, not the dirty content; status before/after identical modulo the folder name (` M a.txt`, `A  staged.txt`, ` M` profile, `M ` 02_tasks staged, untracked inside and outside kept); ignored `local.md` moved with the folder; `git log --follow -- .ai-dev-team/project-profile.md` = "Move team state to .ai-dev-team", "init" | pass |
+| 2 | Untracked renamed, no commit; no git renamed | `untracked_and_no_git_are_renamed_without_a_commit`: HEAD and commit count unchanged, notice "renamed"; repo with no `.git`: renamed, content intact | pass |
+| 3 | Both present | `both_present_moves_nothing_with_one_notice`: files and mtimes of both folders unchanged, HEAD unchanged, exactly one "both ... exist" notice and no moved/renamed notice | pass |
+| 4 | Running tab / held legacy lock | `running_team_tab_blocks_the_move_in_a_git_repo` (tab running, tracked folder: nothing moved, HEAD same, one "active" notice); `held_legacy_lock_blocks_the_move` (flock held on `.vr-team/orchestrator.lock`: nothing moved, HEAD same, one "active" notice) | pass |
+| 5 | Symlinked `.vr-team` | `symlinked_legacy_folder_is_never_followed_or_moved`: symlink to a folder outside the repo, a dangling one outside, and a git-tracked symlink: link kept (read_link equal), no `.ai-dev-team`, target files, contents and mtimes untouched (dangling target not created), HEAD unchanged, notice "it is a symlink; it is never followed" | pass |
+| 6 | Remote window | `remote_window_start_touches_nothing_locally`: Start returns Err("The AI team is not available in an SSH workspace yet"); both folders as before, HEAD same. strace -f (trace=%file,%desc) with marker stats around the start: 395 lines in the window (qc/strace.window), 0 touch the repo's `.vr-team` or `.ai-dev-team`, 0 run git in the repo; the only repo-root accesses are lstat/readlink of the root itself, and the harness's `.state` (plugin snapshot) and `.plugin-origin` | pass |
+| 7 | Failing commit hook | `failing_commit_hook_leaves_the_repo_as_before` for `pre-commit` and `commit-msg` on a dirty tree: `.ai-dev-team` gone, HEAD, `ls-files -s`, status, `diff`, `diff --cached`, stash, old folder files (content+mtime) and .git file names (no stray index or lock) equal before/after; notice "was not moved ... (git commit failed (exit 1): rejected)". Note: unreachable loose objects from the aborted commit stay in `.git/objects` (as with a plain failed `git commit`); harmless, not counted | pass |
+| 8 | No `.vr-team` literal | `cargo test --test no_vr_team`: 2 passed. Own grep: `git grep -e '\.vr-team' -e 'vr-team/' 7b2e023 -- . ':!.ai-dev-team' ':!Cargo.lock'` = one hit, `crates/vr-ide/src/orch/mod.rs:10` (`LEGACY_STATE_DIR` definition); `vr_team`/`vr-team` elsewhere: none. (The repo's own `.ai-dev-team/` notes still name `.vr-team`: they are team state, outside the test scope and not touched.) | pass |
+
+Observations (not defects): the migration notice and "team tools are not running" prose notice both appear in a runtime-less window; a hook failure leaves unreachable objects; the "run active" test of a prose-only run outside vr-ide is undetectable (documented D-P4-3-2). Flaky: none seen. Cleanup: target dir cleaned with `cargo clean --target-dir`; temp repos were tempdirs (auto-removed); nothing committed; the repo's own `.ai-dev-team` and the real accounts/~/.claude/~/.ssh not touched.
+
+## Rule check P4-3
+
+| ID | Rule | Result | Evidence |
+|---|---|---|---|
+| USER-13 / CLAUDE.md | vr-ide code decides what code can decide | pass | move, trigger, run-active test, both-present refusal, tracked/untracked choice and commit are code (migrate.rs, team_start.rs); verified by tests 1-7 |
+| D125 | QC never reads real account/credential stores | pass | only throwaway HOME/TMPDIR; no read or listing of accounts, ~/.claude, ~/.ssh |
+| BASE-14/15 | no sleep polling, stop only what I started | pass | foreground runs, nothing left running |
+| BASE-17 | probes that commit data remove it | pass | all repos are tempdirs removed by the tests; before/after state asserted |
+| BASE-18 | no agents of my own | pass | none started |
+| BASE-19 | results written as checked | pass | this report, appended after all flows were checked |
+| BASE-50 | harnesses outside the project tree beside other agents | pass | tests only in my copy under qa-artifacts; patch proposed |
+| COST | heavy commands via run-heavy.sh | pass | builds and no_vr_team via run-heavy.sh; test binary run directly (light) |
+| User no `cd`, no `rm -rf` | | pass | none used |
+
+## QC P4-6 (recorded by the leader; the QC agent's write was refused by the harness)
+QC_PASS (code side) on f9a2202, the pre-fix-round code. Fake claude plus the real `vr-ide hook-roots` binary plus strace, throwaway HOME/XDG/state.
+- argv and settings for 2 roots; allow inside a root (7 tools); deny in a removed root while running, re-add restores; `.claude/**` asks; symlink and `..` escapes denied; fail closed on malformed or empty stdin and on a missing, 000 or symlinked roots file; Glob/Grep with no path judged by cwd.
+- Roots file 0600, atomic rename, 0 torn reads in 120 rewrites, removed at session end; setting off gives none; remote window writes no roots file (strace 0 lines against a local control of 3); workers unchanged.
+- Held for the user: real-claude AC-T13/T14 and the `onFailure` key.
+- Flake once: `ai::roots::tests::every_running_session_follows_the_workspace` (suspected fake-claude log interleave; fix: wait for the first start).
+- Tests for adoption: qa-artifacts/P4-6/qc/qc_p4_6_module.rs. Evidence: qa-artifacts/P4-6/qc/.
+
+## Rule check P4-6
+D125 pass; D130/D140 pass (code side); USER-13 pass; BASE-14/15/17/18/19/50 pass; the never list kept. A re-check on the fix-round code is required (BASE-46).
+
+## QC M4 (recorded by the leader from the QC report)
+QC_PASS on 068b433 (pre-fix-round code). Copy of the source with a warm target; real throwaway git repos via PluginFx; 7 `#[ignore]` tests in `mod tests::qc_m4` of qa-artifacts/M4/qc/src/crates/vr-ide/src/orch/mon_validate.rs, all passing.
+- Destination: a model-sent Override becomes Repo; only the code context sets Override; a flipped stored destination gives Mismatch.
+- Approval bound to content: one changed byte in any field, with a stale or recomputed hash, gives Mismatch.
+- TreeBase: tampered blob (replace ref) refused by re-hash; symlink and submodule refused by PluginRepo::tree (whole commit); traversal, absolute, empty, `~`, backslash and similar targets give BadTarget; well-formed targets outside skills/** and agents/** are classed Code (SEC-M6), not refused.
+- D2: unknown or off-branch commits refused; the pinned commit stays readable after the branch moves.
+- Secrets in edits, message and rationale refused; Cf/bidi/control chars and CRLF refused; nested plain fences accepted as Text, any `!` fence or inline classed Code.
+- `agents/monitor.md` is an ordinary Text target.
+Observations: nested-fence and out-of-allowlist wording; D2 has no base when the plugin tree holds any symlink or submodule.
+
+## Rule check M4
+USER-13/D118-5, D119-4, SEC-M3, SEC-M4, SEC-M6, SEC-M13, SEC-M15, BASE-9, BASE-5, BASE-14/15/18/19/50 pass; BASE-17 n-a. The never list kept. A re-check on the fix-round code is required (BASE-46).
+Re-check done: the 7 tests adopted in M4 fix round 1 ran green on the final code (189/0), and the two real-git tests were made strict in the quick pass (red A 0/2, B 1/2).
+
+## QC P4-6 re-check on f9a8a15 (recorded by the leader from the QC report)
+QC_PASS. git-archived copy of the head, fake claude plus the real `vr-ide hook-roots` binary, throwaway HOME/XDG/state, everything through run-heavy.
+1. Shell commands naming a removed root are denied: 8 shell forms (rm, sed -i, echo >, cp, cd B &&, cd B newline, >>), PowerShell and Monitor, and a cwd inside B all exit 2 after removal; live-root commands pass silently.
+2. After a removal the session restarts on --resume with no --add-dir or allow for B; new roots file current=[a]; old roots file removed.
+3. The native leader has no --add-dir, no hooks and allow exactly ["mcp__vr-ide-team__*"] with the grant on.
+4. Own hand-off file writable by shell and the four edit tools; the other session's file, ai-away and ai-usage roots files are denied.
+5. Version gate: 2.1.294, 2.0.99 and unknown give no grant and one old_claude notice; 2.1.295 and later are granted.
+6. A hung hook is refused after 5.015 s.
+Regression on the copy (run by QC; logs in qa-artifacts/P4-6/qc2/): 549 passed, 0 failed, 10 ignored across ai::roots, team_native, remote_ai, ai_switch, ai_away and orch (dev_run.log); hook_roots 6/0 (hook_roots.log); QC's 4 tests 4/0 (qc_run1.log); workers unchanged. Tests for adoption: qa-artifacts/P4-6/qc2/qc_p4_6_module.rs (4 tests).
+Held for the user: the real-claude AC-T13/T14 check and the onFailure key.
+
+## Rule check P4-6 (re-check)
+D141, D142, D143, D125, USER-13, BASE-14/15/17/18/19/50 pass. The never list kept, with one denied stray `rm -r` on a missing directory (nothing ran).
+
+## QC S8a (recorded by the leader from the QC report)
+QC_PASS on 2d91496. git-archived copy, testkit server in-process, fake claude logging argv/env/cwd, strace on a child, throwaway HOME/state/PATH. (1) SSH session: argv --base, cwd server root, no --plugin-dir/--settings/--add-dir, no CLAUDE_* env; strace between markers: 0 hits for .roots/ai-usage/accounts (positive control: 754 for the local start). (2) local start right after: --settings, --plugin-dir, account env. (3) focus and restart keep each tab's place. (4) decoy picker: SSH picker lists [shared, server_only] only. (5) B5: old remote window output byte-identical to master (4 starts). (6) disconnected place: one notice, nothing started. Tests for adoption: qa-artifacts/S8a/qc/src/crates/vr-ide/src/remote_ai_tests.rs mod qc_s8a.
+
+## Rule check S8a
+USER-13, SEC-S1/S2/S3/S6/S8, D131/AC-T11, B5, D125, BASE-14/15/17 pass; SEC-S4/S5/S7/S9 n-a (S10a/S10b).
+
+## QC M7a (recorded by the leader from the QC report)
+QC_PASS on dcf7b1f (own copy; 8 tests added, all green).
+1. Real local https git server (git http-backend, self-signed cert, Basic auth on receive-pack) + fake credential helper + a global insteadOf decoy: the push argv is exactly push --quiet --no-verify --recurse-submodules=no -- <configured https url> refs/heads/main:refs/heads/main (no +, no --force); the helper was asked only for host 127.0.0.1:<port>; origin got the commit, decoy.git never contacted.
+2. Six redirect classes (remote."<url>".url/.pushurl, insteadOf in config.worktree, url.* in clone config, core.alternateRefsCommand, gpg.program + push.gpgSign) refused for fetch and push, decoys unchanged; plain-git controls show the attacks are real.
+3. Code proposals (check-plugin.py, docs outside skills/agents) refused; gate ran 0 times; nothing written, committed or pushed.
+4. Origin moved: one retry; changed target stale; second rejection push-failed with one notice.
+5. Dirty or wrong-branch clone refused with one notice; a missing parent creates nothing.
+6. Push landed but read-back failed: stays Pushing; reconcile then merges.
+7. Gate leftover removed, symlink kept; abandoned vr-ide commit dropped; a user commit on top is kept and never pushed.
+Tests for adoption: qa-artifacts/M7a/qc/src (vr-git-write/tests/qc_m7a.rs 2 tests — the https one needs QC tools; orch/mon_apply_qc_m7a.rs 6 tests).
+
+## Rule check M7a
+USER-13, D118-3, D119-5, SEC-M6, D125, USER-11, BASE-14/15/17/18/19, USER-8/14 pass; D137 n-a.
+
+### Note on the QC S8a and QC M7a sections (leader, after monitor scan 24)
+The strace counts in QC S8a (0 vs 754) and, in QC M7a, the exact push argv, "origin got the commit" and the receive-pack request are claimed by QC; their logs were not kept in qa-artifacts (S8a/qc has no strace/argv logs; M7a/qc/srv.log holds only the upload-pack requests, no git-argv.log, srv/origin.git empty after cleanup). What stands on evidence: the adopted qc tests (green in the merge checks) and cred-helper.log (one get + one store for 127.0.0.1 only). The real https push with the user's own helper stays on the confirm-on-return list. The throwaway test key and cert were deleted (qa-artifacts is git-ignored).
+
+## QC S8b (recorded by the leader from the QC report; logs in qa-artifacts/S8b/qc/logs/)
+QC_PASS on ef0d108. (1) away: SSH place drops beside a local session — local answered, SSH input empty for 20 passes, one waiting notice, answered after reconnect (qc_s8b_run1.log). (2) a live SSH session at a limit switches nothing local; auto-clear writes no local hand-off (qc_s8b_run1.log 3/0). (3) tab menu of a server session shows no local account rows (s8b_related.log). (4) board and Start Team refused with the place notice; local runtime keeps running (s8b_related.log). (5) B5: old-window filter set 55/0 on master (master_oldwindow2.log) vs 57/0 on S8b (s8b_oldwindow.log), the 2 extra being the new tests. Tests for adoption: 3 qc_s8b_* tests in the qc copy.
+
+## Rule check S8b
+USER-13, m5, SEC-S1/S2/S3/S8, B5, D125, BASE-14/15/17/18/19/50 pass; SEC-S4/S5/S6/S7/S9 n-a. One heredoc in the QC copy only (replaced by an Edit).
+
+## QC DC1 (recorded by the leader from the QC report; logs in qa-artifacts/DC1/qc/logs/)
+QC_PASS on 46f0bb2. Archive copy built into the shared target-dc1 (disk >= 35G). cleanup_all.log: 70 passed incl. 3 QC tests (--include-ignored). AC1 (user folder, link out, tampered list, open roots, live process, other mount via seam, foreign uid by code reading + scan test), AC2 pause/resume, AC3 fail closed, AC4 interrupted aside restored never drained, AC5/B5 off: pass. AC-C4 nice 19 and time box: pass. USER-4 pass. Watched a_child_past_the_deadline... 5/5 alone (watch2..5.log). Gaps: real bind mounts and foreign-uid items not exercised (no root/userns). Observations: (1) fsx::aside does not require the owner to be our uid; drain later refuses so nothing is deleted, but the item stays Left every pass; drain unlinks foreign-uid entries inside our own folders. (2) with cleanup.team off the registry open/<pid> entry is still written (by plan). Tests for adoption: qc_dc1_a_trash_list_entry_that_names_a_user_folder_or_a_link_out_is_never_drained, qc_dc1_an_interrupted_rename_aside_is_restored_and_never_drained, qc_dc1_the_open_roots_hold_the_root_its_parents_and_its_children.
+
+## QC R1 (recorded by the leader from the QC report; logs in qa-artifacts/R1/qc/logs/)
+QC_FAIL on 94d98d2 for one defect D1: the AC-T15 test both_switches_of_a_run_reach_the_run_log_and_the_report failed alone 5/5 (missing until_screen before menu_choose); with the one-line wait in the copy 3/3 alone and module 85/0 at 26 threads. D1 was already fixed by review fix round 1 (53bd5ad, same line). Behaviour ACs 1-7 PASS: usage sample threshold, all-done trigger and not before, /team report rebuild+open, damaged line skipped and real 512 KiB cap rotation, no write with group/other-writable state (4 modes, one warning), no report through an SSH place or remote window, en/vi keys. Full lib on the copy 2567/35: 33 snapshot header diffs caused by the QC version bump (artifact), 2 load flakes 3/3 alone. Note: archive copy in a shared target can reuse the worktree output hash; QC bumped the copy version. Tests for adoption: qc_r1_usage_samples_reach_the_run_log, qc_r1_group_writable_state_gets_no_log_write, qc_r1_damaged_line_skipped_and_cap_holds_with_real_cap (ai_tests.rs), qc_r1_ssh_place_gets_no_report, qc_r1_remote_window_gets_no_report (remote_ai_tests.rs).
+
+## QC S10a core-1 (recorded by the leader from the QC report; logs in qa-artifacts/S10a/qc/logs/)
+QC_PASS on 4b3a3a4 (copy built with its own version hash; focus3.log 24/0 shows the qc_s10a_ tests ran). AC1 connect adds SSH section + active SshMain tab, window stays local; AC2 same target refused, other host allowed; AC3 local-only commands follow the focused file place (one notice each, Any/Placed allowed); AC4 window close: 2 places, ssh -O exit x2, login and SSH tabs reaped, helpers Closed, /proc scan finds no marker process; AC5 server replace writes nothing; AC6 B5 local-only unchanged, remote_guard 15/0. Full lib on the copy 2555/38: 33 snapshot header diffs from the version bump, 3 load flakes passed on rerun, 2 ai_switch FL4 family proven by swapping in master test files (84/0). Info: no server-only command class exists yet (Where has Any/Placed/LocalOnly). Tests for adoption: qc_s10a_guard_follows_focused_file_place, qc_s10a_window_close_ends_each_place (qc_s10a_tests.rs).
+
+## QC DC2 (recorded by the leader from the QC report; logs in the QC copy under the dc2 worktree .ai-dev-team/workspace/qa-artifacts/DC2/qc/logs/)
+QC_PASS on 725a491. qc_dc2_ tests proven to run (9 listed, 9 passed). AC1 merged team/* worktree cleaned target-first then worktree remove without --force, notice en/vi; AC2 keep matrix (never merged, zero-commit, ff-only, detached-HEAD reflog commit, changed <2 h, process, window, worktree-*, worktree-agent-*, detached, foreign uid) all kept with reasons; hostile gitdir / symlinked worktrees folder leave home untouched; no .ai-dev-team repo ignored; AC3 QA target kept while in use incl. mid-pass; AC4 plugin leftovers lock released for a launch at 1.82 s; AC5 only local roots; AC6 cleanup.team off runs nothing; AC7 USER-4 nothing outside team output touched. Full lib on the copy 2668/37: 33 snapshot header diffs (version bump), 4 load flakes 2/2 alone. Observations: developer test plugin_leftovers_wait_when uses an inverted closure; first-ever top-level target*/qa-artifacts folder creation counts as a change (keeps, safe); vi wording repeats "đã xoá". Tests for adoption: 9 qc_dc2_* in the copy janitor_tests.rs (drop the QC-FRESH eprintln).
+
+## QC DC3 (recorded by the leader from the QC report; logs in qa-artifacts/DC3/qc/logs/)
+QC_FAIL on e9c5f6e for one low defect D1: listing_line sums item bytes without saturation; two hostile sizes (u64::MAX) panic in debug, wrap in release. All other checks pass with a fake docker only (10 qc_dc3_ tests listed and run): detection matrix (not installed, not running, not a socket, non-local endpoint via DOCKER_HOST and context, socket not accessible -> needs root, sudo never used), hostile/malformed/huge output safe, preselection over all 81 mode combinations, only four command shapes, ~50 tampered items refused, privilege tools refused by name/link/set-id, children nice 19 with fixed env, stdin null, capped output and time box, USER-4 untouched-tree proof. Full lib on the copy: 33 snapshot header diffs (version bump) only. D1 and 7 tests for adoption sent to the DC3 fix-round developer.
+
+## QC S10a2 (recorded by the leader; logs in qa-artifacts/S10a2/qc/logs/)
+QC_PASS on 6adbb80. 6 qc_s10a2_ tests listed and passed (watch isolation, config reload never reads disk for an SSH place, session/recent hold no server path, SSH-only window writes no state and starts nothing, title names no server). Developer cases cover Add Folder/Open per place, quit Save all after a pending server save, project search with an SSH place. Guards: sweeps 2/2 (843 s, own copy), rest 10/0/3 ignored (own 0.0.0-qc build); lib 2607/1 load flake (migrate_waits) passing on rerun. Void: three guard runs that executed the worktree binary built from uncommitted fix-round edits (same target path) -> QC copies build in their own target from now on. Parked tags match D159/D162. Note: the fix-round edits (split guard tests, away owed state, quit after save) need their own QC check after fix round 1. Tests for adoption: 6 qc_s10a2_* in qc_s10a2_tests.rs.
+
+## QC M7b (recorded by the leader; logs copied to qa-artifacts/M7b/qc/logs/)
+QC_PASS on 6771b78. 3 qc_m7b_ tests listed and passed: store files 0600/0700, index gating (body edited under a genuine heading dropped), remove drops from the next snapshot, cap boundary leaves files byte-identical on refusal, symlinks refused, origin move keeps entries; native leader three starts: exact AC-M12 header + entries, VR_TEAM_OVERRIDES to a 0400 copy, settings allow/deny exact; none left -> no argv/env/Read, deny stays. SEC-M9 grep clean. Full lib on the copy: 33 snapshot header diffs (version bump) only. Tests for adoption: qc_m7b_store_files_index_and_snapshot, qc_m7b_cap_boundary_leaves_files_unchanged, qc_m7b_removed_entry_leaves_the_next_native_start. Fix round a9bb886 came after QC; its changes are covered by the re-check and their own tests.
+
+## QC DC4 (tools cleanup category; code f83e8ef, archive copy + own target in qa-artifacts/DC4/qc/)
+Engine: cargo tests with fake tool binaries in temp dirs (no real tool run). Logs: qa-artifacts/DC4/qc/{cat-run.log, docker-pipe-rerun1.log, guards.log}.
+- `-p vr-ide --lib cleanup::cat` with 5 qc tests added: 55 passed, 1 failed. The failure is the DC3 test `docker::tests::a_process_left_holding_the_output_pipe_does_not_hold_the_scan` (not DC4 code, parallel-load timing); rerun alone: ok (docker-pipe-rerun1.log). Recorded as a flake, one rerun.
+- Guards: hook_roots 9, no_vr_team 2, remote_guard 15, all ok (guards.log).
+- qc tests, listed and passed in cat-run.log: `tools::qc_tools::qc_symlink_to_sudo_named_as_a_tool_is_refused_and_never_run` (direct and two-hop link; forged item; sudo.log never written), `qc_argv_tampering_between_scan_and_confirm_is_refused` (8 tamperings; untouched item runs only `npm cache verify`), `qc_busy_tool_blocks_at_confirm` (all 6 tools + rustc for cargo), `qc_probe_with_relative_two_lines_or_home_path_is_refused` (relative, two lines, `$HOME` text, real HOME, HOME's parent), `qc_gradle_has_no_action` (no argv, forged unblocked item refused, fake gradle never run, cache untouched).
+- Criteria: AC-C3 (ask items listed with size, unchecked, removed only after confirm, off never listed/probed, refused at confirm) PASS via developer tests `lists_every_tool_cache_...`, `modes_decide_...` (in the 55). Exact plan argv per tool, D128 preselection, gradle info-only PASS. Rev 2.1 m9 PASS: `cargo_gc_waits_for_no_build_and_gives_way_to_one_that_starts` (rustc appears mid-gc, gc ended, log says why). USER-4 exc.3 (sudo/set-id/forbidden args/no fallback) PASS.
+- Not run: full lib suite, clippy, red proofs (developer's notes cover them). Not verified against real cargo (`cargo clean gc` stable availability).
+- Tests for adoption: copy qa-artifacts/DC4/qc/qc_tools.rs to crates/vr-ide/src/cleanup/cat/qc_tools.rs in the worktree and add to tools.rs, just before `mod tests`: `#[cfg(test)]` + `#[path = "qc_tools.rs"]` + `mod qc_tools;`. Needs rustfmt (written compact).
+Verdict: QC_PASS DC4.
+
+## QC W1 (welcome calendar redo; code 34a62bd, archive copy + own target in qa-artifacts/W1/qc/, logs there)
+- Engine: Rust unit/snapshot tests on ratatui TestBackend (no browser; terminal UI). Evidence: snapshots `welcome_w1_tall_vi_120x56`, `welcome_w1_vi_120x40`, `welcome_w1_en_120x40`, `welcome_w1_vi_80x24`, styles snapshots, read line by line against inbox/welcome-calendar.png and 02_ui-spec-w1.md.
+- `-p vr-ide --lib welcome` (with 7 qc tests added in the copy): 103 passed, 0 failed (welcome.log). Guards: hook_roots 9, no_vr_team 2, remote_guard 15, all ok (guards.log).
+- qc tests, names in welcome.log: `qc_lunar_month_boundary_in_the_two_row_grid_en_and_vi`, `qc_lunar_month_boundary_in_the_one_row_grid_en_and_vi`, `qc_leap_lunar_month_start_and_its_neighbours` (22 Mar 2023, leap month 2), `qc_tet_week_shows_1_1_and_the_lunar_days_around_it` (6 Feb 2027), `qc_a_31_day_month_starting_on_sunday_has_six_weeks_and_fits` (Mar 2026), `qc_the_narrow_sizes_keep_the_date_and_never_overflow` (5 dates x en/vi x 10 sizes 40x12..120x40), `qc_the_narrowest_strip_is_28_wide_and_keeps_the_label_and_the_week`. The grid oracle reads solar and lunar numbers back from the drawn card and compares with vr_almanac for every day of the month, in both the one-row and the two-row form.
+- One qc assertion was wrong first (hero shows `Âm lịch 1/1`, not `01/01`); test fixed, not a product defect.
+- Criteria (image items 1-20 of 04_dev_W1.md table, checked against the snapshots): header, hero (numeral, weekday, Dương/Âm lịch, can chi column), CN/Sunday colours, today chip, ●1/11 and ○15, legend, rules, Tiết/Trực, Ngày/Xung tuổi, Sao, Hỷ/Tài thần, Giờ tốt boxes, Nên/Kiêng, proverb: PASS at 120x56 (full image form). 120x40 page and 80x24 strip degrade by the spec priorities: PASS. en labels (CALENDAR, Month, Solar/Lunar, Mo..Su, new moon): PASS.
+- Terminal limits (not defects): block-glyph numeral, square chip/boxes, no blank rows between sections; at 80x24 the first grid cell is `30` (30 Nov) before the today block, as the spec shows.
+- Tests for adoption: append qa-artifacts/W1/qc/qc_welcome_w1.rs to the end of crates/vr-ide/src/ui/tests/welcome_tests.rs in the worktree (it uses that file's helpers `on`, `lines`, `w1_draw`, `w1_region`, `right_part`, constants DEC_2026/NOV_2026). Run `cargo fmt` check: written compactly, a few lines may need rustfmt.
+Verdict: QC_PASS W1.
+
+## QC DC5 (projects cleanup category; code 5704881, own archive copy + own target in qa-artifacts/DC5/qc/, logs there)
+- Engine: Rust unit tests only (no UI, no browser); temp project trees and temp git repos, fake process scan / open-window list. Tools: Bash, Read, Edit, Write, Agent, Artifact, ToolSearch (no browser engines needed).
+- Run: `-p vr-ide --lib cleanup` with 8 qc tests added in the copy: 199 passed, 0 failed, 1 ignored (lib-cleanup2.log). Guards: hook_roots 9, no_vr_team 2, remote_guard 15, all ok (guards.log). First run (lib-cleanup.log) had 2 wrong qc tests (call order, git add touching .git/index) fixed in the tests, not product defects.
+- qc tests (names in lib-cleanup2.log): `qc_a_target_that_is_a_link_to_outside_or_to_home_is_refused`, `qc_a_target_swapped_for_another_inode_between_scan_and_confirm_is_refused`, `qc_a_target_with_a_git_tracked_file_is_refused_at_the_scan_and_at_the_confirm`, `qc_the_project_root_and_source_folders_are_never_offered_or_removed`, `qc_a_build_running_in_the_project_blocks_it`, `qc_a_target_modified_within_the_quiet_window_is_kept_and_an_older_change_is_not` (23 h blocks, 25 h not), `qc_the_aside_move_stays_in_the_parent_and_drain_removes_only_the_aside` (aside in the same parent and dev, wrong ino drain removes nothing, right ino removes only the aside, siblings and trash list intact, end to end diff of the tree), `qc_probe_a_cargo_process_with_cwd_in_the_project_root_only` (ignored, finding F1).
+- Criteria: AC-C1' cargo (stale target of a closed repo removed only after confirm, open workspace never listed): PASS. AC-C3 (ask/off, size shown, confirm only): PASS. D168 (aside + drain, dev/ino, no cargo clean, blocked not argv): PASS. Links/HOME refused, inode swap refused, tracked file refused (scan and confirm), root and src never offered or removed, quiet window, aside/drain scope: PASS.
+- Finding F1 (low, not blocking): a cargo/rustc process whose only trace is its cwd in the project root (nothing open or named in target/ yet, e.g. the first moments of `cargo build`) is not seen by `InUse::uses(target)`; the item stays unblocked (probe log line "QC-PROBE cwd-only cargo process: blocked = None" in lib-cleanup.log). A running build holds `target/debug/.cargo-lock`, which does block (tested), and the aside move only renames inside the project, so cargo would rebuild; the plan's "a build running there is caught by the process check" holds once the lock is taken. Suggest (leader's call): also treat a process cwd/arg at the project root as a use of its target.
+- Rule slip (QC): the first test run was started with an `env` wrapper; it was stopped at once and rerun with the variable as a plain prefix. cargo clean of my own target went through run-heavy.sh on qa-artifacts/DC5/qc/target only.
+- Adoption: append qa-artifacts/DC5/qc/projects_qc_tests.rs to the end of crates/vr-ide/src/cleanup/cat/projects_tests.rs in the worktree (uses that file's Rig and helpers; may need a rustfmt pass).
+Verdict: QC_PASS DC5 (with F1 noted).
+
+## M5b QC (monitor tools, commit 1704d23, built from own archive qa-artifacts/M5b/qc/src)
+- Engine: Rust unit tests through the fake MCP client (`TeamTool` validate + call per role); no real claude, no browser.
+- Runs: `-p vr-ide --lib -- orch::` (orch.log): 503 passed, 2 failed, 4 ignored. Failure 1 was my own qc test (second run-fix merges into the open one by design, D-M5b-3), fixed in the test. Failure 2 `orch::tools::tests::agents::agent_views_never_wait_for_a_reader_or_a_send` is a wall-clock test (latencies up to 63 ms under load), not M5b code; rerun once alone with the monitor tests: ok (rerun.log, 18 passed, 0 failed). Recorded as flaky under load. Guards (guards.log): hook_roots 9 passed, no_vr_team 2 passed. Full `--lib` and remote_guard skipped on the leader's D173 (the merge check runs the full suite).
+- qc tests (names in rerun.log, all ok): `qc_worker_and_leader_calling_report_findings_are_refused`, `qc_second_report_same_stage_refused_new_stage_accepted`, `qc_hostile_text_is_stored_as_text_and_shown_as_one_line_data` (ANSI, OSC, fake JSON, instruction to the leader), `qc_status_never_has_user_items_and_wraps_every_run_fix`, `qc_ack_needs_a_reason_for_done_and_declined`, `qc_flag_after_two_checkpoints_not_one`, `qc_overrides_older_than_grant_start_not_listed`, `qc_init_check_refuses_extra_tool_missing_report_any_plugin_and_team_agent`.
+- Criteria: row M5b (plan-p3 line 123 / plan-p4 line 43): PASS. AC-M6: PASS. AC-M12: PASS. AC-M13: PASS (the developer's landed-note test passes in orch.log). SEC-M3: PASS. SEC-M8: PASS. SEC-M13: PASS.
+- Not verified (user return item, as in the dev note): real-CLI init event shape (`plugins: []`) and SEC-M1 denials.
+- Adoption: copy qa-artifacts/M5b/qc/monitor_qc_tests.rs to crates/vr-ide/src/orch/tools/monitor_qc_tests.rs and add `#[path = "monitor_qc_tests.rs"] mod qc;` to monitor_tests.rs (it uses that file's helpers; may need a rustfmt pass).
+- Cleanup: cargo clean of my own target through run-heavy.sh (2.4 GiB removed).
+Verdict: QC_PASS M5b.
+
+## M8 QC (Monitor view, commit ba52316, built from own archive qa-artifacts/M8/qc/src, own target, logs in qa-artifacts/M8/qc/)
+- Engine: Rust test backend (no browser, no real --tui session per D173). Tools: Bash, cargo via run-heavy.sh.
+- Run: `-p vr-ide --lib -- qc_monitor orch_monitor monitor_tab team place`: 367 passed, 0 failed, 2 ignored (lib.log). `--test hook_roots --test no_vr_team`: 9 + 2 passed (guards.log). No full lib, no remote_guard (D173).
+- QC tests (ran, names in lib.log): ai::monitor_tab_qc_tests::{qc_monitor_every_key_in_the_view_changes_no_store_file (1628 key presses incl. Ctrl/Alt/Shift/F-keys/Esc, list and both details, state and repo tree byte-diff equal), qc_monitor_empty_store_creates_nothing_on_show_poll_and_keys, qc_monitor_notice_exactly_once_per_new_waiting_proposal_across_three_polls (baseline silent, 3 polls = 1 notice, reopen = none), qc_monitor_hostile_waiting_proposal_notice_is_escaped_and_once}; commands::team::tests::{qc_monitor_toggle_and_view_in_an_ssh_place_write_nothing, qc_monitor_toggle_by_a_second_instance_writes_nothing_anywhere} (state and repo tree diff equal, no team folder); ui::tests::orch_monitor_qc_tests::{qc_monitor_user2_renders_list_and_details_in_both_sizes_and_themes, qc_monitor_hostile_safety_proposal_is_escaped_and_the_band_stays_at_80x24 (U+202E, ESC, BEL, CR, 10k-char lines: no raw char, `<U+202E>` visible, "safety rule" band and "◀ safety" mark present at 80x24 and 120x40, both themes), qc_monitor_empty_store_view_renders_without_panic_at_both_sizes}.
+- USER-2 text renders: qa-artifacts/M8/qc/renders/*.txt (list, safety/gate/finding detail, hostile, empty; 120x40 and 80x24; light and dark). Text is identical across themes (themes differ only in colours; the dev snapshots and the REVERSED-band test cover colours). Hostile 80x24 render inspected: band wrapped, mark on the safety line, rows within width.
+- Criteria: AC-M1 PASS (toggle persists in orchestrating window; refused by second instance and in SSH place, nothing written). AC-M8 PASS. AC-M14 PASS (SSH place and remote window refused, tree unchanged). SEC-M3 PASS (model text escaped; notice names only the escaped id). SEC-M10 PASS (read-only keys, viewer writes nothing, empty store creates nothing). USER-2 PASS at test-backend level (no real --tui render, per brief).
+- Adoption: copy qa-artifacts/M8/qc/src/crates/vr-ide/src/ai/monitor_tab_qc_tests.rs, ui/tests/orch_monitor_qc_tests.rs, commands/team_qc_tests.rs to the same paths; add `#[cfg(test)] mod monitor_tab_qc_tests;` in ai/mod.rs, `mod orch_monitor_qc_tests;` in ui/mod.rs tests, `include!("team_qc_tests.rs");` inside commands/team.rs `mod tests` (may need a rustfmt pass).
+## Rule check M8
+| Rule | Result | Evidence |
+|---|---|---|
+| BASE | pass | targeted tests only, own archive and target, no production edits |
+| COST | pass | run-heavy.sh, background, no polling; cargo clean below |
+| REAL | pass | real MonitorStore files, owner writes and viewer reads |
+| AC-M1, AC-M8, AC-M14, SEC-M3, SEC-M10 | pass | as above |
+| USER-2 | pass (test backend) | renders attached |
+Verdict: QC_PASS M8.

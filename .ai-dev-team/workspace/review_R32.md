@@ -1,0 +1,9 @@
+# Review R32 (docs, AC-R23)
+Verdict: APPROVE WITH 1 FIX (1 major, 0 blocker, 2 minor)
+
+Checked against branch team/r32 by grep: commands (remote.connect/disconnect/retry, workspace.add_folder), ctrl+f1 (keymap.toml:102), /remote host|#n, settings install_dir/helper_download + defaults, install path ~/.vr-ide-server, status strings (en.toml 892-905) and 15 s stall (session.rs:81), backoff 1,2,4,8,16,30,60x4 (supervisor.rs:46), helper grace 60 s / silence 30 s (limits.rs), AI on server (claude/codex only, which on absolute PATH, filter_env), uid 0 refusal, root question, not-same-server/folder dialogs, delete title, remote-recent 0600/max 20, helper lookup order (builds.rs:101), download URL + curl flags (fetch.rs:28,79), build-server.sh options/--release outputs, release steps, ssh -O exit. All match. AC-R23 items (connect, installed items/where, not-available list, one login, drop behaviour, build/download, maintainer release steps) are all present.
+
+## Findings
+1. MAJOR docs/remote.md:85 Explorer limit "more than 20,000 entries ... 'more not shown' row" is not supported by the code. 20,000 is the folder PICKER limit (crates/vr-ide/src/folder_picker.rs:33 READ_LIMIT, notice not a row); the remote explorer listing cap is ENTRIES_MAX = 100,000 (vr-remote fs_cache.rs:30) and no "more not shown" string exists in en.toml. Fix: drop the sentence or say "a folder listing is capped at 100,000 entries" only if the explorer shows a truncation notice (not found); picker: "reads at most 20,000 entries of a folder".
+2. MINOR docs/remote.md (Requirements/Helper) "a checksum tool (sha256sum, shasum or openssl)" and "folders mode 0700 / file 0500", "nothing in /tmp": not re-verified in install.rs by grep (only the install-id name seen); confirm or soften.
+3. MINOR docs/remote.md is 284 lines; Security notes "A guard test runs every command ..." is internal detail, can be cut for concision.

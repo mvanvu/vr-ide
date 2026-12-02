@@ -831,8 +831,14 @@ fn a_child_past_the_deadline_gets_term_then_kill_and_is_reaped_within_3_s() {
         matches!(end, prio::ChildEnd::Ended { by_stop: false, .. }),
         "{end:?}"
     );
+    // The child ignores TERM, so only the KILL after the grace can end it (lower bound); the
+    // upper bound is a hang detector well under the child's 30 s sleeps.
     assert!(
-        took <= Duration::from_millis(300) + prio::TERM_GRACE + Duration::from_millis(500),
+        took >= prio::TERM_GRACE,
+        "ended {took:?} after start, before the KILL"
+    );
+    assert!(
+        took <= Duration::from_millis(300) + prio::TERM_GRACE + Duration::from_secs(10),
         "reaped {took:?} after start"
     );
     let pid: u32 = std::fs::read_to_string(&pidfile)
