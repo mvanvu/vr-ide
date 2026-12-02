@@ -27,6 +27,12 @@ const RULE: &str = "\\342\\224\\200\\342\\224\\200\\342\\224\\200\\342\\224\\200
 /// The AskUserQuestion widget, as printf text.
 const WIDGET: &str = " Which approach should we take?\\n\\n \\342\\235\\257 1. Small patch\\n   \
     2. Rewrite\\n   3. Type something.\\n\\n Enter to select \\302\\267 Esc to cancel\\n";
+/// claude's idle footer.
+const SHORTCUTS: &str = "? for shortcuts";
+/// A footer row an idle claude shows while a background agent runs (not on the idle allow-list).
+const PILL: &str = "1 background task \\302\\267 \\342\\206\\223 to view";
+/// A reply drawn without claude's input box (the turn-over test cannot see its end).
+const NO_BOX: &str = "\\342\\227\\217 Done, still drawing\\n";
 /// Two claude conversation ids.
 const ID_A: &str = "0f8e2c1a-7b3d-4e5f-9a1b-2c3d4e5f6a7b";
 const ID_B: &str = "1f8e2c1a-7b3d-4e5f-9a1b-2c3d4e5f6a7b";
@@ -55,16 +61,20 @@ fn agent_text(above: &str, input: &str) -> String {
     )
 }
 
+/// The shell line that clears the screen and draws claude's input box with `footer` under it.
+fn redraw(footer: &str) -> String {
+    format!("printf '\\033[2J\\033[H\\n{RULE}\\n\\342\\235\\257 \\n{RULE}\\n  {footer}\\n'")
+}
+
 /// A claude that runs a turn for each line it gets: the line goes to `<script>.in` (with `\r`),
-/// then it draws its idle input box again, or `first` (a widget) after the first line.
-fn turn_agent(first: &str) -> String {
-    let idle = format!(
-        "printf '\\033[2J\\033[H\\n{RULE}\\n\\342\\235\\257 \\n{RULE}\\n  ? for shortcuts\\n'"
-    );
+/// then it draws its input box again with `footer` under it, or `first` (a widget, a reply
+/// without the box) after the first line. It starts at the idle box with `? for shortcuts`.
+fn turn_agent(first: &str, footer: &str) -> String {
+    let (start, after) = (redraw(SHORTCUTS), redraw(footer));
     format!(
-        "#!/bin/sh\nstty -echo\n{idle}\nn=0\nwhile IFS= read -r line; do\n\
+        "#!/bin/sh\nstty -echo\n{start}\nn=0\nwhile IFS= read -r line; do\n\
          printf '%s\\r' \"$line\" >> \"$0.in\"\nn=$((n+1))\n\
-         if [ $n -eq 1 ] && [ -n '{first}' ]; then printf '\\033[2J\\033[H{first}'; else {idle}; fi\n\
+         if [ $n -eq 1 ] && [ -n '{first}' ]; then printf '\\033[2J\\033[H{first}'; else {after}; fi\n\
          done\n"
     )
 }
@@ -466,7 +476,7 @@ fn a_new_conversation_while_away_is_told_again() {
 #[test]
 fn a_typed_hangs_up_waits_for_the_hand_off_turn() {
     let (d, mut app) = team_app();
-    let mine = start_script(&mut app, &d, "mine", &turn_agent(WIDGET), true);
+    let mine = start_script(&mut app, &d, "mine", &turn_agent(WIDGET, SHORTCUTS), true);
     focus(&mut app, 0);
     type_line(&mut app, "/hangs-up");
     assert!(!app.away.on, "pending on the hand-off turn");
@@ -489,13 +499,61 @@ fn a_typed_hangs_up_waits_for_the_hand_off_turn() {
     );
 }
 
+/// D195 amended: the hand-off turn's end is judged without the footer, so a background agent's
+/// pill under the input box after the turn does not keep away off.
+#[test]
+fn a_footer_pill_after_the_hand_off_turn_still_turns_away_on() {
+    let (d, mut app) = team_app();
+    start_script(&mut app, &d, "mine", &turn_agent("", PILL), true);
+    focus(&mut app, 0);
+    type_line(&mut app, "/hangs-up");
+    assert!(!app.away.on);
+    wait_for(&app, 0, |s| s.contains("background task"));
+    let mut clock = Instant::now();
+    drive(&mut app, &mut clock, 4);
+    assert!(app.away.on, "the turn is over though the footer shows a pill");
+}
+
+/// An open dialog keeps a typed hang-up pending, also past [`away_team::PENDING_MAX`].
+#[test]
+fn an_open_dialog_keeps_the_typed_hang_up_pending_past_the_timer() {
+    let (d, mut app) = team_app();
+    start_script(&mut app, &d, "mine", &turn_agent(WIDGET, SHORTCUTS), true);
+    focus(&mut app, 0);
+    type_line(&mut app, "/hangs-up");
+    wait_for(&app, 0, |s| s.contains("Type something."));
+    let mut clock = Instant::now();
+    drive(&mut app, &mut clock, 2);
+    clock += away_team::PENDING_MAX;
+    drive(&mut app, &mut clock, 2);
+    assert!(!app.away.on, "the question waits for the user");
+    assert!(app.away.team.pending().is_some());
+}
+
+/// A turn whose end the screen test cannot see (no input box drawn) still turns away on
+/// [`away_team::PENDING_MAX`] after the line, once there was output and no dialog is open.
+#[test]
+fn the_typed_hang_up_turns_away_on_by_the_timer() {
+    let (d, mut app) = team_app();
+    start_script(&mut app, &d, "mine", &turn_agent(NO_BOX, SHORTCUTS), true);
+    focus(&mut app, 0);
+    type_line(&mut app, "/hangs-up");
+    wait_for(&app, 0, |s| s.contains("still drawing"));
+    let mut clock = Instant::now();
+    drive(&mut app, &mut clock, 4);
+    assert!(!app.away.on, "no input box: not judged over yet");
+    clock += away_team::PENDING_MAX;
+    drive(&mut app, &mut clock, 2);
+    assert!(app.away.on, "on by the timer");
+}
+
 /// The user's own `/hangs-up` and `/ai-dev-team:iam-back` toggle away mode (the first after its
 /// turn); the line still goes to claude, and that tab is not told again by vr-ide.
 #[test]
 fn the_typed_commands_toggle_away_and_are_not_echoed() {
     let (d, mut app) = team_app();
-    let mine = start_script(&mut app, &d, "mine", &turn_agent(""), true);
-    let other = start_script(&mut app, &d, "other", &turn_agent(""), true);
+    let mine = start_script(&mut app, &d, "mine", &turn_agent("", SHORTCUTS), true);
+    let other = start_script(&mut app, &d, "other", &turn_agent("", SHORTCUTS), true);
     focus(&mut app, 0);
     type_line(&mut app, "/hangs-up");
     assert!(!app.away.on, "pending on the hand-off turn");

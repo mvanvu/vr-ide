@@ -19,9 +19,11 @@
 //!   (`/clear`, a new run) is not in hang-up mode, so while away it is told again; while back
 //!   the tab is simply forgotten (nothing to take back).
 //! - The user typing `/ai-dev-team:hangs-up` / `/hangs-up` as the whole line of an AI tab marks
-//!   that tab told and makes away mode pending on it: away goes on once that session is idle
-//!   again after the turn the line started (the plugin's one question round reaches the user,
-//!   no refusal or nudge meets it), or earlier when away goes on another way (auto away).
+//!   that tab told and makes away mode pending on it: away goes on once the turn the line
+//!   started is over (output since the line, quiet, no dialog, no turn running, the input box on
+//!   screen; the footer is not judged), or [`PENDING_MAX`] after the line once there was output
+//!   and no dialog is open, or earlier when away goes on another way (auto away). The plugin's
+//!   one question round reaches the user; no refusal or nudge meets it.
 //!   `/ai-dev-team:iam-back` / `/iam-back` turns away off at once. Either line still goes to
 //!   claude and nothing is echoed back into that tab.
 //! - Whether the plugin's hang-up mode really turns on is the model's part: its guard switches
@@ -363,9 +365,48 @@ pub(crate) fn tick(app: &mut App, now: Instant) -> bool {
     false
 }
 
-/// The typed hang-up's session printed since the line and waits at its idle prompt again:
-/// the hand-off turn is over, away goes on. A session that closed or ended drops it (auto
-/// away still covers the user leaving).
+/// The hand-off turn is over on session `s`: quiet, no dialog, no turn running, claude's input
+/// box on screen. The footer is not looked at: a background agent's or shell's pill, the
+/// auto-compact notice or a cut row stays there after the turn in a dev-team run.
+fn turn_over(s: &AiSession, now: Instant) -> bool {
+    if !s.limit_watch.quiet(now) {
+        return false;
+    }
+    let Some((rows, cols)) = screen(s) else {
+        return false;
+    };
+    let rows: Vec<&str> = rows.iter().map(String::as_str).collect();
+    super::away::dialog(&rows).is_none()
+        && !rows.iter().any(|r| r.contains("esc to interrupt"))
+        && super::switch::start_screen(&s.tool, &rows, cols) == super::switch::Shown::Ready
+}
+
+/// No dialog shows on session `s`'s screen (a scrolled-back screen is not judged).
+fn no_dialog(s: &AiSession) -> bool {
+    screen(s).is_some_and(|(rows, _)| {
+        let rows: Vec<&str> = rows.iter().map(String::as_str).collect();
+        super::away::dialog(&rows).is_none()
+    })
+}
+
+/// Session `s`'s screen rows and width, `None` while it is scrolled back.
+fn screen(s: &AiSession) -> Option<(Vec<String>, usize)> {
+    let grid = s.tab.grid_now();
+    (grid.scroll_offset == 0).then(|| {
+        (
+            (0..grid.rows).map(|r| grid.row_text(r)).collect(),
+            grid.cols,
+        )
+    })
+}
+
+/// After a typed hang-up, away goes on at the latest this long after the line, once the
+/// session printed and no dialog is open (a turn-over the screen test cannot see).
+pub const PENDING_MAX: Duration = Duration::from_secs(120);
+
+/// The typed hang-up's session printed since the line and its turn is over ([`turn_over`]),
+/// or [`PENDING_MAX`] passed with output and no dialog open: away goes on. A session that
+/// closed or ended drops it (auto away still covers the user leaving).
 fn pending_tick(app: &mut App, now: Instant) {
     let Some((serial, at)) = app.away.team.pending else {
         return;
@@ -383,7 +424,8 @@ fn pending_tick(app: &mut App, now: Instant) {
         return;
     }
     let turned = s.limit_watch.last_output().is_some_and(|t| t > at);
-    if turned && super::away::idle(s, now) {
+    let late = now.saturating_duration_since(at) >= PENDING_MAX;
+    if turned && (turn_over(s, now) || (late && no_dialog(s))) {
         app.away.team.pending = None;
         super::away::set(app, true);
     }
@@ -425,11 +467,7 @@ pub(crate) fn typed_line(app: &mut App, serial: Option<u64>, line: &str) {
 
 /// The text in claude's input box on session `s`'s screen, when no dialog shows.
 fn input_line(s: &AiSession) -> Option<String> {
-    let grid = s.tab.grid_now();
-    if grid.scroll_offset != 0 {
-        return None;
-    }
-    let rows: Vec<String> = (0..grid.rows).map(|r| grid.row_text(r)).collect();
+    let (rows, _) = screen(s)?;
     let rows: Vec<&str> = rows.iter().map(String::as_str).collect();
     if super::away::dialog(&rows).is_some() {
         return None;

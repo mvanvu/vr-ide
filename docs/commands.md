@@ -292,10 +292,12 @@ tabs started by "AI: Start Team" or `/team`); an ordinary claude tab is never ty
   is dropped, and an iam-back still waiting when away comes back is dropped, so a session gets at
   most one hangs-up / iam-back pair per period however auto away goes on and off.
 - Typing `/ai-dev-team:hangs-up` or `/hangs-up` as the whole line of an AI tab marks that tab as
-  told and turns away mode on once that session is idle again after the turn the line started, so
-  the plugin's one round of questions reaches you without vr-ide refusing anything (auto away can
-  still turn it on earlier). Typing `/ai-dev-team:iam-back` or `/iam-back` turns away mode off at
-  once. The line still goes to claude, and vr-ide does not type the command into that tab again.
+  told and turns away mode on once the turn the line started is over (claude back at its input
+  box with no dialog, whatever its footer shows; at the latest two minutes after the line once
+  there was output and no dialog is open), so the plugin's one round of questions reaches you
+  without vr-ide refusing anything (auto away can still turn it on earlier). Typing
+  `/ai-dev-team:iam-back` or `/iam-back` turns away mode off at once. The line still goes to
+  claude, and vr-ide does not type the command into that tab again.
 - Whether the plugin's own hang-up mode turns on is up to the model: the plugin switches it on only
   when the hand-off turn's final message opens with `✅`, which it writes only once nothing blocks.
   vr-ide's own away guarantees (the hook that denies questions, the screen answers, the end-of-turn
