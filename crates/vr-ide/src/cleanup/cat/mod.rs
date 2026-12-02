@@ -460,19 +460,32 @@ pub fn exec(
     deadline: Instant,
     probe: bool,
 ) -> Result<Ran, String> {
+    exec_with(cx, argv, limit, deadline, probe, !probe, &|| false)
+}
+
+/// [`exec`] keeping stderr (`stderr`) or stdout, with `halt` asked next to Stop: true ends the
+/// child as Stop does (`ChildEnd::Ended { by_stop: true, .. }`).
+fn exec_with(
+    cx: &Cx,
+    argv: &[OsString],
+    limit: Duration,
+    deadline: Instant,
+    probe: bool,
+    stderr: bool,
+    halt: &dyn Fn() -> bool,
+) -> Result<Ran, String> {
     check_argv(argv)?;
     let now = Instant::now();
     let room = child_wall(now, deadline).ok_or("no time left in the box")?;
     let wall = room.min(limit);
     let (reader, writer) = std::io::pipe().map_err(|e| e.to_string())?;
     let mut cmd = command(cx, argv, wall, probe);
-    let cap = if probe {
-        cmd.stdout(writer);
-        OUT_CAP
-    } else {
+    let cap = if probe { OUT_CAP } else { ERR_CAP };
+    if stderr {
         cmd.stderr(writer);
-        ERR_CAP
-    };
+    } else {
+        cmd.stdout(writer);
+    }
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
     std::thread::Builder::new()
         .name("vr-cleanup-out".into())
@@ -482,7 +495,7 @@ pub fn exec(
         .map_err(|e| e.to_string())?;
     let stop = &cx.ctx.stop;
     let end = prio::run(&cx.ctx.dog, &mut cmd, now + wall, &|| {
-        stop.load(Ordering::Relaxed)
+        stop.load(Ordering::Relaxed) || halt()
     });
     // The command holds the pipe's write end: dropping it lets the reader see the end.
     drop(cmd);
@@ -535,9 +548,30 @@ pub fn probe_for(
     limit: Duration,
     deadline: Instant,
 ) -> Result<Vec<u8>, ProbeErr> {
+    probe_out(cx, argv, limit, deadline, false)
+}
+
+/// [`probe_for`] for a tool that prints its answer on stderr (cargo's status lines); stdout
+/// is not kept.
+pub fn probe_stderr_for(
+    cx: &Cx,
+    argv: &[OsString],
+    limit: Duration,
+    deadline: Instant,
+) -> Result<Vec<u8>, ProbeErr> {
+    probe_out(cx, argv, limit, deadline, true)
+}
+
+fn probe_out(
+    cx: &Cx,
+    argv: &[OsString],
+    limit: Duration,
+    deadline: Instant,
+    stderr: bool,
+) -> Result<Vec<u8>, ProbeErr> {
     let what = super::log::quote_argv(argv);
     let cut = || no_room(deadline) || cx.ctx.stop.load(Ordering::Relaxed);
-    let ran = exec(cx, argv, limit, deadline, true).map_err(|e| {
+    let ran = exec_with(cx, argv, limit, deadline, true, stderr, &|| false).map_err(|e| {
         if cut() {
             ProbeErr::Cut
         } else {
@@ -562,7 +596,19 @@ pub fn probe_for(
 
 /// Runs a confirmed action for at most `limit` inside `deadline`.
 pub fn act(cx: &Cx, argv: &[OsString], limit: Duration, deadline: Instant) -> Outcome {
-    let ran = match exec(cx, argv, limit, deadline, false) {
+    act_halting(cx, argv, limit, deadline, &|| false)
+}
+
+/// [`act`] that also ends the child when `halt()` turns true (asked with Stop, every 50 ms);
+/// such an end reads `Outcome::Stopped`, and the caller that owns `halt` tells why.
+pub fn act_halting(
+    cx: &Cx,
+    argv: &[OsString],
+    limit: Duration,
+    deadline: Instant,
+    halt: &dyn Fn() -> bool,
+) -> Outcome {
+    let ran = match exec_with(cx, argv, limit, deadline, false, true, halt) {
         Ok(r) => r,
         Err(_) if cx.ctx.stop.load(Ordering::Relaxed) => return Outcome::Stopped,
         Err(_) if no_room(deadline) => return Outcome::NoTime,
