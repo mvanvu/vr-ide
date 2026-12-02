@@ -1,6 +1,5 @@
 ---
 source: crates/vr-ide/src/remote_file_tests.rs
-assertion_line: 1288
 expression: screen
 ---
 " <tmp>/ws                                                             "

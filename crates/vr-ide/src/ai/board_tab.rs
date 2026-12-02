@@ -222,6 +222,8 @@ pub fn show(app: &mut App) {
     // restore also calls this and must reopen the saved view whatever place is active.
     let repo = super::start_folder(app);
     super::reveal(app);
+    // One team view at a time: the Monitor view steps aside.
+    super::monitor_tab::close(app);
     match &mut app.ai.board {
         Some(tab) if tab.repo == repo => {
             tab.read(true);

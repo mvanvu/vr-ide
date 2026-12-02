@@ -1,0 +1,8 @@
+ACCOUNTS ─────────────────────────────────────────────── 4
+▶ claude          5h 63% →15:00   7d 41% →Dec 3 15:00     
+· claude@work     limited until 17:20                     
+· codex           signed in · usage not reported          
+· codex@team      login needed                            
+                                                          
+                                                          
+                                                          
