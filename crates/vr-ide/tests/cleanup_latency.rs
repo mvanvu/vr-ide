@@ -50,6 +50,11 @@ const TREE_SUBDIRS: usize = 5;
 const TREE_FILES: usize = 199;
 const ABS_GATE: Duration = Duration::from_millis(16);
 const PASS_LIMIT: Duration = Duration::from_secs(300);
+/// How many of the newest typed keys the last frame must show. The editor does not wrap: it
+/// scrolls sideways with the cursor, so only the end of the typed text is sure to be on screen.
+const SHOWN_TAIL: usize = 16;
+/// Frame rows a failed sanity check prints.
+const FRAME_ROWS: usize = 12;
 
 #[derive(Default)]
 struct NullFrontend;
@@ -108,11 +113,28 @@ fn gate(name: &str, idle: &Stats, during: &Stats) {
     );
 }
 
+/// Line `i` (from 0) of the file the typist opens.
+fn buffer_line(i: usize) -> String {
+    format!("line {i:05} the quick brown fox jumps over the lazy dog")
+}
+
 fn make_buffer(path: &Path) {
     let mut f = fs::File::create(path).unwrap();
     for i in 0..BUFFER_LINES {
-        writeln!(f, "line {i:05} the quick brown fox jumps over the lazy dog").unwrap();
+        writeln!(f, "{}", buffer_line(i)).unwrap();
     }
+}
+
+/// A long line cut to its two ends, so a failure message stays readable.
+fn clip(s: &str) -> String {
+    const END: usize = 60;
+    let n = s.chars().count();
+    if n <= 2 * END {
+        return s.to_string();
+    }
+    let head: String = s.chars().take(END).collect();
+    let tail: String = s.chars().skip(n - END).collect();
+    format!("{head} ... {tail} ({n} chars)")
 }
 
 /// 200_000 empty files plus 1_200 folders under `root`.
@@ -271,6 +293,8 @@ struct Typist {
     app: App,
     /// Bumped on every key, as the window's input count is.
     input: Arc<AtomicU64>,
+    /// Every key pressed so far, in order: what line 1 of the document must start with.
+    typed: String,
 }
 
 impl Typist {
@@ -291,12 +315,15 @@ impl Typist {
             state: StepState::default(),
             app,
             input: Arc::new(AtomicU64::new(0)),
+            typed: String::new(),
         };
         t.press('x'); // the first frame
+        t.assert_keys_landed("first key");
         t
     }
 
     fn press(&mut self, c: char) -> Duration {
+        self.typed.push(c);
         self.input.fetch_add(1, Ordering::Relaxed);
         let key = Event::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
         let t0 = Instant::now();
@@ -326,14 +353,75 @@ impl Typist {
         out
     }
 
-    fn screen(&self) -> String {
-        self.terminal
-            .backend()
-            .buffer()
-            .content()
-            .iter()
-            .map(|c| c.symbol())
+    /// The last frame, one string per row.
+    fn rows(&self) -> Vec<String> {
+        let buf = self.terminal.backend().buffer();
+        buf.content()
+            .chunks(usize::from(buf.area.width).max(1))
+            .map(|row| row.iter().map(|c| c.symbol()).collect())
             .collect()
+    }
+
+    /// Line 1 of the active document without its line break (`None`: no tab is open).
+    fn first_line(&self) -> Option<String> {
+        let doc = self.app.active_doc()?;
+        let line = doc.buffer.text().line(0).to_string();
+        Some(line.trim_end_matches(['\n', '\r']).to_string())
+    }
+
+    /// The sanity check of a run: every key pressed so far is in the document, in order, in
+    /// front of line 1's own text, and the last frame shows the newest ones. Without it the
+    /// run would time frames of an editor that takes no keys. A failure prints the state that
+    /// decides where a key goes and the top of the frame.
+    fn assert_keys_landed(&self, run: &str) {
+        let want = format!("{}{}", self.typed, buffer_line(0));
+        let line = self.first_line();
+        let newest = &self.typed[self.typed.len().saturating_sub(SHOWN_TAIL)..];
+        let rows = self.rows();
+        let in_document = line.as_deref() == Some(want.as_str());
+        let in_frame = rows.iter().any(|r| r.contains(newest));
+        if in_document && in_frame {
+            return;
+        }
+        let app = &self.app;
+        let found = line
+            .as_deref()
+            .map_or_else(|| "<no document>".to_string(), clip);
+        let head = app
+            .active_doc()
+            .map(|d| d.buffer.selection().primary().head);
+        let scroll = app.views.get(app.active).map(|v| (v.top, v.left));
+        let notices: Vec<&str> = app.notices.iter().map(|n| n.text.as_str()).collect();
+        let area = self.terminal.backend().buffer().area;
+        let top: Vec<String> = rows
+            .iter()
+            .take(FRAME_ROWS)
+            .enumerate()
+            .map(|(y, r)| format!("{y:>3}|{}", r.trim_end()))
+            .collect();
+        panic!(
+            "{run}: the typed keys did not reach the buffer: the test does not exercise the editor\n\
+             all keys in line 1 of the document: {in_document}; newest keys in the frame: {in_frame}\n\
+             keys typed: {}\n\
+             line 1 wanted: {}\n\
+             line 1 found:  {found}\n\
+             the frame must show: {newest:?}\n\
+             focus {:?}, edit_mode {}, dialog open {}, palette open {}, tabs {}, active tab {}\n\
+             cursor at char {head:?}, view (top, left) {scroll:?}\n\
+             notices: {notices:?}\n\
+             frame {}x{}, first {FRAME_ROWS} rows:\n{}",
+            self.typed.len(),
+            clip(&want),
+            app.focus,
+            app.edit_mode(),
+            app.dialog.is_some(),
+            app.palette.is_some(),
+            app.docs.len(),
+            app.active,
+            area.width,
+            area.height,
+            top.join("\n")
+        );
     }
 
     /// A loaded run: the load starts, settles for 500 ms, the keys are timed, the load ends.
@@ -374,13 +462,12 @@ fn typing_latency_during_a_scan_and_a_busy_child_stays_within_the_gate() {
 
     let mut typist = Typist::new(&file, dir.path());
     let idle = stats(typist.run());
-    assert!(
-        typist.screen().contains("xxxxxxxx"),
-        "the typed keys did not reach the buffer: the test does not exercise the editor"
-    );
+    typist.assert_keys_landed("idle");
 
     let (unpaced, unpaced_report, unpaced_run) = typist.loaded(&tree, false);
+    typist.assert_keys_landed("unpaced");
     let (throttled, throttled_report, throttled_run) = typist.loaded(&tree, true);
+    typist.assert_keys_landed("throttled");
 
     show("idle", &idle);
     report("unpaced", &unpaced, &unpaced_report, unpaced_run);
