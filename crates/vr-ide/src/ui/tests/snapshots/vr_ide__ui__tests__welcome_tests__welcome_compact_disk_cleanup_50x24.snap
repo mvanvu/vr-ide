@@ -1,0 +1,28 @@
+---
+source: crates/vr-ide/src/ui/tests/welcome_tests.rs
+expression: t.backend()
+---
+" /home/user/DEV/shop                              "
+"  vr-ide v0.1.0  main                             "
+"  Thứ tư 01/01/2025  ÂL 2/12/2024                 "
+"   + AI session   ctrl+f12                        "
+"  CPU ▅▃▃▄▅▄▃▄▅▃▃▃▄▂▅▅▅▃▂▅▂▃▂▅▅▃▅▄▄▅▃▅▅▂▃▂▅  37%  "
+"  RAM ███████████████░░░░░░░░░ 9.4/15.5 GiB  61%  "
+"  DSK ██████░░░░░░░░░░░░░░░░ 345.8 GiB free  26%  "
+"   Disk Cleanup                                   "
+"  ctrl+p  Go to file                              "
+"  f1      Command palette                         "
+"  ctrl+e  Explorer                                "
+"  ctrl+o  Open file                               "
+"  ctrl+`  Terminal                                "
+"  f12     AI panel                                "
+"  ctrl+q  Quit                                    "
+"                                                  "
+"                                                  "
+"                                                  "
+"                                                  "
+"                                                  "
+"                                                  "
+"                                                  "
+"                                                  "
+" /home/user/DEV/shop                              "

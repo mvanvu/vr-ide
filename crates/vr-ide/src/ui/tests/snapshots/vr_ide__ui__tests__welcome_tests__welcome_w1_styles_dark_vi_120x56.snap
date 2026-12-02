@@ -88,17 +88,17 @@ eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee
 ppp ppp pppp ppp ppp pppp                             
 a = fg Cyan bg Reset BOLD
 b = fg DarkGray bg Reset NONE
-c = fg Red bg Reset BOLD
+c = fg Indexed(205) bg Reset BOLD
 d = fg Reset bg Reset BOLD
 e = fg Indexed(239) bg Reset NONE
 f = fg Reset bg Reset NONE
-g = fg Red bg Reset NONE
-h = fg Black bg Red BOLD
+g = fg Indexed(205) bg Reset NONE
+h = fg Black bg Indexed(205) BOLD
 i = fg LightMagenta bg Reset NONE
 j = fg DarkGray bg Reset BOLD
-k = fg Yellow bg Reset NONE
+k = fg Indexed(208) bg Reset NONE
 l = fg Indexed(236) bg Reset NONE
 m = fg Reset bg Indexed(236) NONE
-n = fg DarkGray bg Indexed(236) NONE
+n = fg Indexed(248) bg Indexed(236) NONE
 o = fg Cyan bg Reset NONE
 p = fg LightMagenta bg Reset ITALIC

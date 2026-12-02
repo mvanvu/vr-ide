@@ -1481,7 +1481,8 @@ fn a_thanh_long_day_keeps_the_second_labels_in_one_column() {
     let mut app = on(welcome_app(), NOV_2026, Lang::Vi);
     let t = draw(&mut app, 120, 40);
     insta::assert_snapshot!("welcome_cal_thanh_long_vi_120x40", t.backend());
-    let rows = lines(&mut app, 120, 40);
+    // The Tài thần row is an extra one the 40-row snapshot drops; a taller screen draws it.
+    let rows = lines(&mut app, 120, 60);
     let screen = rows.join("\n");
     assert!(screen.contains("Thanh Long Hoàng Đạo"), "{screen}");
     let col = |label: &str| {
@@ -1545,7 +1546,9 @@ fn the_page_shows_whenever_the_shortest_lists_fit() {
     // 23 rows of a six-week month (the blank rows between weeks included) fit under the
     // START block from 39 rows, and a taller screen never loses the page.
     let from = first_page.expect("the page never shows");
-    assert_eq!(from, 39, "the page needs {from} rows");
+    // P5-W U-2: a block that is never drawn no longer reserves its rule and blank row, so the
+    // page fits 2 rows earlier (37).
+    assert_eq!(from, 37, "the page needs {from} rows");
     set_today(TEST_TODAY);
 }
 
@@ -1956,11 +1959,16 @@ fn w1_the_whole_card_follows_the_image_row_by_row() {
 /// The card's pink in `theme` (the welcome palette's rule): the selected button's fill unless
 /// it is the header's colour, then the error colour.
 fn w1_pink(theme: &Theme) -> Option<Color> {
-    theme
+    let pink = theme
         .button_selected
         .bg
         .filter(|c| Some(*c) != theme.info.fg)
-        .or(theme.error.fg)
+        .or(theme.error.fg);
+    // P5-W U-7: the dark ANSI theme (dim DarkGray) draws its pink as index 205, not red.
+    match pink {
+        Some(Color::Red) if theme.dim.fg == Some(Color::DarkGray) => Some(Color::Indexed(205)),
+        other => other,
+    }
 }
 
 #[test]

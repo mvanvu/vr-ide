@@ -26,7 +26,7 @@ expression: t.backend()
 "  src/ui/editor_view.rs                                   │ LOAD 1.42 1.18 0.97                               UP 3d 4h  "
 "                                                          │                                                             "
 "  TÀI KHOẢN ────────────────────────────────────────── 4  │ VR-IDE ───────────────────────────────────────────────────  "
-"  ▶ claude       5h 63% →15:00   tuần 41% →Dec 2 15:10    │ CPU ▃▅▃▂▂▃▅▃▃▄▅▄▃▄▅▃▃▃▄▂▅▅▅▃▂▅▂▃▂▅▅▃▅▄▄▅▃▅▅▂▃▂▅▂▃▅▅▅  1.2%  "
+"  ▶ claude       5h 63% →15:00   tuần 41% →2/12 15:10     │ CPU ▃▅▃▂▂▃▅▃▃▄▅▄▃▄▅▃▃▃▄▂▅▅▅▃▂▅▂▃▂▅▅▃▅▄▄▅▃▅▅▂▃▂▅▂▃▅▅▅  1.2%  "
 "  · codex@team   cần đăng nhập                            │ RSS                                       48 MiB  0.3% RAM  "
 "  · claude@work  giới hạn đến 17:20                       │                                                             "
 "  · codex        đã đăng nhập · không báo mức dùng        │ CALENDAR                                   Tháng 11 · 2026  "

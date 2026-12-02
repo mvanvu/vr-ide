@@ -5,21 +5,20 @@ expression: w1_styles(t.backend().buffer())
 CALENDAR             Tháng 12 · 2026
 aaaaaaaa             bbbbb bb b bbbb
 Thứ Ba 01/12/2026 · Âm lịch 23/10   
-ccc cc bbbbbbbbbb d bb bbbb eeeee   
+ccc cc bbbbbbbbbb b bb bbbb ddddd   
 Ngày Kỷ Dậu · Tháng Kỷ Hợi          
-bbbb ee eee d bbbbb ee eee          
+bbbb dd ddd b bbbbb dd ddd          
  T2   T3   T4   T5   T6   T7   CN   
- bb   bb   bb   bb   bb   bb   ff   
+ bb   bb   bb   bb   bb   bb   ee   
        1    2    3    4    5    6   
-     ggg    e    e    e    e    f   
+     fff    d    d    d    d    e   
       23   24   25   26   27   28   
-     ggg   bb   bb   bb   bb   bb   
+     fff   bb   bb   bb   bb   bb   
 Tiết Tiểu tuyết · Trực Khai         
-bbbb eeee eeeee d bbbb eeee         
+bbbb dddd ddddd b bbbb dddd         
 a = fg Blue bg Reset BOLD
 b = fg Indexed(243) bg Reset NONE
 c = fg Reset bg Reset BOLD
-d = fg Gray bg Reset NONE
-e = fg Reset bg Reset NONE
-f = fg Red bg Reset NONE
-g = fg White bg Red BOLD
+d = fg Reset bg Reset NONE
+e = fg Red bg Reset NONE
+f = fg White bg Red BOLD
