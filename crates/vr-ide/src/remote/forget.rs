@@ -11,7 +11,8 @@
 //! and a user's own ControlPath master (only vr-ide's own master gets `-O exit`, as on any
 //! close). vr-ide keeps no passwords. Another place, LOCAL and other windows are untouched; a
 //! place on the same server (the same helper install id) keeps that server's helper and
-//! recovery copies.
+//! recovery copies, and so does a place whose server is not known yet (it may be the same
+//! one). Who may still use the copies is decided again at the moment they are deleted.
 
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -59,6 +60,23 @@ enum Helper {
     Shared(String),
 }
 
+/// Another open place (named) that may use a server's recovery copies, so none is deleted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Holder {
+    /// It is on that server (the same helper install id).
+    Shared(String),
+    /// Its server is not known yet ([`known_server`]): it may be that server.
+    Unknown(String),
+}
+
+impl Holder {
+    fn name(self) -> String {
+        match self {
+            Holder::Shared(n) | Holder::Unknown(n) => n,
+        }
+    }
+}
+
 /// `remote.forget`: asks about the command's SSH place (the active one, else the window's only
 /// one; with none or several, one notice says why).
 pub fn forget(app: &mut App) {
@@ -101,6 +119,12 @@ pub(crate) fn ask(app: &mut App, id: PlaceId) {
     if unmatched(app, id) {
         parts.push(app.tf("rforget.ask_unmatched", &[("target", &target)]));
     }
+    if let Some(other) = unmatched_other(app, id) {
+        parts.push(app.tf(
+            "rforget.ask_unmatched_other",
+            &[("target", &target), ("other", &other)],
+        ));
+    }
     parts.push(app.t("rforget.ask_ssh").to_string());
     let title = app.tf("rforget.title", &[("target", &target)]);
     let buttons = [app.t("rforget.forget"), app.t("dialog.cancel")];
@@ -128,8 +152,10 @@ fn listed_names(app: &App, files: &[PathBuf]) -> String {
 /// Forget confirmed for SSH place `id`: (1) the place closes as on `remote.disconnect`, with
 /// the helper removed over its link when it is up ([`helper_plan`]); (2) every recent entry
 /// of its target goes, in memory and in both files; (3) the session is written without its
-/// entry; (4) the recovery copies the question listed (`files`) are deleted, and only those.
-/// A place closed meanwhile is not forgotten (nothing happens). Notices say what was done.
+/// entry; (4) of the recovery copies the question listed (`files`), those that are still
+/// copies of the place's server when they are deleted go, unless another open place may use
+/// them by then ([`delete_recovery`]). A place closed meanwhile is not forgotten (nothing
+/// happens). Notices say what was done.
 pub fn answer(app: &mut App, id: PlaceId, files: &[PathBuf]) {
     let Some(raw) = app.places.ssh(id).map(|s| s.target.clone()) else {
         return;
@@ -137,6 +163,11 @@ pub fn answer(app: &mut App, id: PlaceId, files: &[PathBuf]) {
     let target = crate::ai::remote::host(app, id);
     let helper = helper_plan(app, id);
     let copies_unmatched = unmatched(app, id);
+    let other_unmatched = unmatched_other(app, id);
+    // The place leaves the window below; what names its copies is taken now.
+    let server = (app.places.ssh(id))
+        .filter(|s| known_server(s))
+        .map(|s| (s.install_id, s.recovery_prefix()));
     let (then, removal) = match &helper {
         Helper::Remove(dir) => {
             let (tx, rx) = mpsc::channel();
@@ -182,7 +213,14 @@ pub fn answer(app: &mut App, id: PlaceId, files: &[PathBuf]) {
             app.info(text);
         }
     }
-    let (deleted, failed) = delete_recovery(app, files);
+    let (deleted, failed, kept_for) = delete_recovery(app, id, server.as_ref(), files);
+    if let Some(other) = kept_for.or(other_unmatched) {
+        let text = app.tf(
+            "rforget.recovery_kept",
+            &[("target", &target), ("other", &other)],
+        );
+        app.info(text);
+    }
     if deleted > 0 {
         let a: [(&str, &dyn std::fmt::Display); 2] = [("target", &target), ("n", &deleted)];
         let text = crate::i18n::pick(
@@ -218,10 +256,7 @@ fn helper_plan(app: &App, id: PlaceId) -> Helper {
         return Helper::Stays;
     };
     if known_server(s) {
-        let other = (app.places.all().iter())
-            .find(|o| o.id() != id && o.install_id == s.install_id && known_server(o))
-            .map(|o| o.id());
-        if let Some(o) = other {
+        if let Some(o) = shared_with(app, id, &s.install_id) {
             return Helper::Shared(crate::ai::remote::host(app, o));
         }
     }
@@ -244,18 +279,53 @@ fn known_server(s: &crate::places::SshWorkspace) -> bool {
     !(s.host.is_empty() && s.install_id == [0; 16])
 }
 
+/// An open place other than `id` on the server with helper install id `install`.
+fn shared_with(app: &App, id: PlaceId, install: &[u8; 16]) -> Option<PlaceId> {
+    (app.places.all().iter())
+        .find(|o| o.id() != id && known_server(o) && o.install_id == *install)
+        .map(|o| o.id())
+}
+
+/// The open place other than `id` that may use the recovery copies of the server with helper
+/// install id `install` (see [`Holder`]); a place on that server is named first. Works after
+/// place `id` left the window, so it is asked again right before copies are deleted.
+fn holder(app: &App, id: PlaceId, install: &[u8; 16]) -> Option<Holder> {
+    if let Some(o) = shared_with(app, id, install) {
+        return Some(Holder::Shared(crate::ai::remote::host(app, o)));
+    }
+    (app.places.all().iter())
+        .find(|o| o.id() != id && !known_server(o))
+        .map(|o| Holder::Unknown(crate::ai::remote::host(app, o.id())))
+}
+
 /// The recovery copies of SSH place `id`'s buffers in the recovery folder, oldest name first:
 /// regular files of this user whose name carries the place's prefix
 /// (`<stamp>-[<n>-]<prefix>@…`, [`crate::recovery::place_prefix`]). None while the place's
-/// server is not known yet, or while another open place has the same server.
+/// server is not known yet, or while another open place may use them ([`holder`]).
 pub(crate) fn recovery_files(app: &App, id: PlaceId) -> Vec<PathBuf> {
     let (Some(dir), Some(s)) = (app.recovery_dir.as_deref(), app.places.ssh(id)) else {
         return Vec::new();
     };
-    if !known_server(s) || matches!(helper_plan(app, id), Helper::Shared(_)) {
+    if !known_server(s) || holder(app, id, &s.install_id).is_some() {
         return Vec::new();
     }
     copies_with_prefix(dir, &s.recovery_prefix())
+}
+
+/// The other open place whose server is not known yet while SSH place `id` (server known) has
+/// recovery copies: they cannot be told apart from that place's, so they are kept, and the
+/// question says to connect to it and Forget again.
+fn unmatched_other(app: &App, id: PlaceId) -> Option<String> {
+    let (Some(dir), Some(s)) = (app.recovery_dir.as_deref(), app.places.ssh(id)) else {
+        return None;
+    };
+    if !known_server(s) {
+        return None;
+    }
+    let Some(Holder::Unknown(other)) = holder(app, id, &s.install_id) else {
+        return None;
+    };
+    (!copies_with_prefix(dir, &s.recovery_prefix()).is_empty()).then_some(other)
 }
 
 /// The files of `dir` named `<…>-<prefix>@<…>` that are regular files of this user (a link
@@ -305,18 +375,37 @@ fn copies(dir: &Path, keep: &dyn Fn(&str) -> bool) -> Vec<PathBuf> {
     out
 }
 
-/// Deletes the listed recovery copies that are still files of the recovery folder; returns how
-/// many went and the names of those that could not (one already gone counts as neither).
-fn delete_recovery(app: &App, files: &[PathBuf]) -> (usize, Vec<String>) {
-    let Some(dir) = app.recovery_dir.as_deref() else {
-        return (0, Vec::new());
+/// Deletes the copies the question listed (`files`) of forgotten place `id`, whose server
+/// (helper install id, recovery prefix) was `server`, checked again now, after the question:
+/// while another open place may use that server's copies ([`holder`]) none goes and that
+/// place is returned; else only listed names that are still this user's regular copies with
+/// that prefix in the recovery folder go. Returns how many went and the names of those that
+/// could not (one already gone, or no longer such a copy, counts as neither).
+fn delete_recovery(
+    app: &App,
+    id: PlaceId,
+    server: Option<&([u8; 16], String)>,
+    files: &[PathBuf],
+) -> (usize, Vec<String>, Option<String>) {
+    let (Some(dir), Some((install, prefix))) = (app.recovery_dir.as_deref(), server) else {
+        return (0, Vec::new(), None);
     };
+    if files.is_empty() {
+        return (0, Vec::new(), None);
+    }
+    if let Some(h) = holder(app, id, install) {
+        return (0, Vec::new(), Some(h.name()));
+    }
+    let now = copies_with_prefix(dir, prefix);
     let mut deleted = 0;
     let mut failed = Vec::new();
     for f in files {
         let name = sanitize(&f.file_name().unwrap_or_default().to_string_lossy());
         if f.parent() != Some(dir) {
             failed.push(name);
+            continue;
+        }
+        if !now.contains(f) {
             continue;
         }
         // place: local-state (a listed copy in vr-ide's own recovery folder, checked above)
@@ -326,7 +415,7 @@ fn delete_recovery(app: &App, files: &[PathBuf]) -> (usize, Vec<String>) {
             Err(_) => failed.push(name),
         }
     }
-    (deleted, failed)
+    (deleted, failed, None)
 }
 
 /// The helper removals that ended since the last tick, each told once (from `remote::tick`).

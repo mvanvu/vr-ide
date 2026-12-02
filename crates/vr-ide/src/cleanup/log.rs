@@ -1,7 +1,7 @@
 //! The cleanup log (02_plan-cleanup.md §3): `<state>/cleanup/log-YYYYMMDD.txt`, 0600, opened
 //! without following a link, one file per local day, the newest [`KEEP_DAYS`] kept. A plan line
-//! goes in before every action and a result line after it; control characters in a line are
-//! escaped so a hostile path cannot forge lines.
+//! goes in before every action and a result line after it; control, format and line/paragraph
+//! separator characters in a line are escaped so a hostile path cannot forge lines.
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
@@ -96,7 +96,14 @@ fn is_format(c: char) -> bool {
         | 0xfeff | 0xfff9..=0xfffb | 0xe0001 | 0xe0020..=0xe007f)
 }
 
-/// Control and format (direction, zero-width, BOM) characters and `\` as escapes; the rest as is.
+/// The Unicode line and paragraph separators (Zl, Zp): neither control nor format, yet some
+/// viewers break the line there, so a raw one could start a forged line.
+fn is_separator(c: char) -> bool {
+    matches!(c, '\u{2028}' | '\u{2029}')
+}
+
+/// Control, format (direction, zero-width, BOM) and line/paragraph separator characters and
+/// `\` as escapes; the rest as is.
 pub fn escape(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
@@ -104,7 +111,9 @@ pub fn escape(text: &str) -> String {
             '\\' => out.push_str("\\\\"),
             '\n' => out.push_str("\\n"),
             '\t' => out.push_str("\\t"),
-            c if c.is_control() || is_format(c) => out.push_str(&format!("\\u{{{:x}}}", c as u32)),
+            c if c.is_control() || is_format(c) || is_separator(c) => {
+                out.push_str(&format!("\\u{{{:x}}}", c as u32))
+            }
             c => out.push(c),
         }
     }

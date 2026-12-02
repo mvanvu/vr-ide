@@ -1757,8 +1757,19 @@ fn the_log_is_private_escaped_and_keeps_14_days() {
     assert_eq!(log::file_name(86_400 * 365), "log-19710101.txt");
     let mut l = log::Log::open(&s, 3600 + 61, 0).unwrap();
     l.line(3600 + 61, "rm\nfake line\t\u{1b}[2J");
+    // A folder name with a line or paragraph separator (U+2028, U+2029) cannot start a forged
+    // result line in a viewer that breaks lines there.
+    l.line(
+        3600 + 62,
+        "rm /p/a\u{2028}01:01:02 view: result \u{2029}Done",
+    );
     let text = std::fs::read_to_string(l.path()).unwrap();
-    assert_eq!(text, "01:01:01 rm\\nfake line\\t\\u{1b}[2J\n");
+    assert_eq!(
+        text,
+        "01:01:01 rm\\nfake line\\t\\u{1b}[2J\n\
+         01:01:02 rm /p/a\\u{2028}01:01:02 view: result \\u{2029}Done\n"
+    );
+    assert!(!text.contains(['\u{2028}', '\u{2029}']), "{text:?}");
     let mode = std::fs::metadata(l.path()).unwrap().permissions().mode();
     assert_eq!(mode & 0o777, 0o600);
     for d in 1..=20 {
