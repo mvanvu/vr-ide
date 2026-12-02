@@ -182,7 +182,26 @@ fn os(prog: &Path, args: &[&str]) -> Vec<OsString> {
 /// included: it has no command).
 pub fn action_argv(prog: &Path, id: &str, key: &str) -> Option<Vec<OsString>> {
     let t = tool(id)?;
-    (key == WHOLE).then(|| os(prog, t.action))
+    (key_parts(key).0 == WHOLE).then(|| os(prog, t.action))
+}
+
+/// Separates the fixed word of a tool item's key from the real folder the scan sized.
+const FOLDER_SEP: char = '\t';
+
+/// The key of a tool item: [`WHOLE`], and the real (canonical) cache folder when the tool has one.
+fn item_key(folder: Option<&Path>) -> String {
+    match folder {
+        Some(f) => format!("{WHOLE}{FOLDER_SEP}{}", f.to_string_lossy()),
+        None => WHOLE.to_string(),
+    }
+}
+
+/// The fixed word of an item's key and the folder kept in it.
+fn key_parts(key: &str) -> (&str, Option<&str>) {
+    match key.split_once(FOLDER_SEP) {
+        Some((word, folder)) => (word, Some(folder)),
+        None => (key, None),
+    }
 }
 
 /// The last check before a tool command runs: every argument plain text, none of
@@ -523,6 +542,33 @@ fn stem(a: &OsStr) -> String {
     name.strip_suffix("-cli").unwrap_or(name).to_string()
 }
 
+/// Interpreter options that take the next argument as their value.
+const VALUE_OPTIONS: [&str; 7] = [
+    "-X",
+    "-W",
+    "-r",
+    "--require",
+    "--import",
+    "--loader",
+    "--experimental-loader",
+];
+
+/// The index in `args` (the interpreter at 0) of what the interpreter runs: the module after
+/// `-m`, or the first argument that is not an option.
+fn after_options(args: &[OsString]) -> usize {
+    let mut at = 1;
+    while let Some(a) = args.get(at) {
+        if a == "-m" {
+            return at + 1;
+        }
+        let Some(opt) = a.to_str().filter(|s| s.starts_with('-') && s.len() > 1) else {
+            break;
+        };
+        at += if VALUE_OPTIONS.contains(&opt) { 2 } else { 1 };
+    }
+    at
+}
+
 /// The program names a process runs as: its comm, the first word of a process title
 /// (`npm install`), its program's file name and, under an interpreter (node, python, bun,
 /// deno), its script's or the module of `python -m`. corepack counts as the package manager it
@@ -538,12 +584,8 @@ fn names_of(p: &Proc) -> Vec<String> {
             .iter()
             .any(|i| prog.starts_with(i));
         // The argument that names what runs: the program, an interpreter's script, or the
-        // module after `-m`.
-        let at = match (interp, p.args.get(1)) {
-            (false, _) => 0,
-            (true, Some(a)) if a == "-m" => 2,
-            (true, _) => 1,
-        };
+        // module after `-m`; the interpreter's own options come first.
+        let at = if interp { after_options(&p.args) } else { 0 };
         let runs = if at == 0 {
             Some(prog.clone())
         } else {
@@ -729,7 +771,7 @@ impl Caches {
         });
         Item {
             category: t.id,
-            key: WHOLE.into(),
+            key: item_key(m.folder.as_deref()),
             label: label(t, m.folder.as_deref(), m.partial),
             count: 1,
             bytes: m.bytes,
@@ -902,10 +944,8 @@ impl Category for Caches {
                 Err(why) => return refuse(log, display(&why)),
                 Ok(None) => return refuse(log, "the cache folder is gone".into()),
                 Ok(Some(f)) => {
-                    let same = [false, true]
-                        .into_iter()
-                        .any(|partial| label(t, Some(&f), partial) == item.label);
-                    if !same {
+                    // The real path, not the label: a long path is cut in its label.
+                    if key_parts(&item.key).1 != Some(&*f.to_string_lossy()) {
                         return refuse(log, "the cache folder changed since the scan".into());
                     }
                 }
@@ -968,6 +1008,10 @@ impl Category for Caches {
         end
     }
 }
+
+#[cfg(test)]
+#[path = "qc_tools_tests.rs"]
+mod qc_tools;
 
 #[cfg(test)]
 mod tests {
@@ -1297,7 +1341,12 @@ exit 0
             );
             assert_eq!(it.selected, checked, "{id}: D128 preselection");
             assert_eq!(it.blocked, None, "{id}");
-            assert_eq!((it.key.as_str(), it.count), (WHOLE, 1), "{id}");
+            assert_eq!((key_parts(&it.key).0, it.count), (WHOLE, 1), "{id}");
+            assert_eq!(
+                key_parts(&it.key).1.is_some(),
+                id != CARGO_REGISTRY,
+                "{id}: the key keeps the folder the scan sized"
+            );
         }
         assert_eq!(one(&l, CARGO_REGISTRY).bytes, GC_BYTES);
         assert!(one(&l, CARGO_REGISTRY).up_to, "gc dry-run is an estimate");
@@ -1642,7 +1691,25 @@ exit 0
         assert_eq!(rig.clean(&go), Outcome::Refused("go is running".into()));
         assert!(rig.actions().is_empty());
         // Modules, runners and corepack: each blocks only the item of the tool it runs.
-        let cases: [(&str, &[&str], &str, &str); 6] = [
+        let cases: [(&str, &[&str], &str, &str); 9] = [
+            (
+                "python3",
+                &["/usr/bin/python3", "-I", "-m", "pip", "install", "x"],
+                PIP_CACHE,
+                "pip",
+            ),
+            (
+                "python3",
+                &["/usr/bin/python3", "-u", "-m", "pip", "install", "x"],
+                PIP_CACHE,
+                "pip",
+            ),
+            (
+                "python3",
+                &["/usr/bin/python3", "-X", "dev", "-m", "pip", "install"],
+                PIP_CACHE,
+                "pip",
+            ),
             (
                 "python3",
                 &["/usr/bin/python3", "-m", "pip", "install", "x"],
@@ -1945,6 +2012,34 @@ exit 0
         );
         assert_eq!(rig.clean(&go), Outcome::Done);
         assert_eq!(rig.actions(), ["go clean -cache"]);
+    }
+
+    #[test]
+    fn two_folders_that_share_their_first_200_chars_are_told_apart_at_confirm() {
+        let rig = Rig::new();
+        rig.fixtures();
+        let stem = "d".repeat(230);
+        let a = rig.caches.join("long").join(format!("{stem}a"));
+        let b = rig.caches.join("long").join(format!("{stem}b"));
+        Rig::fill(&a);
+        Rig::fill(&b);
+        rig.set("go", "probe.out", &format!("{}\n", a.display()));
+        let l = rig.scan();
+        let go = one(&l, GO_CACHE).clone();
+        assert!(go.label.ends_with('…'), "the label is cut: {}", go.label);
+        rig.set("go", "probe.out", &format!("{}\n", b.display()));
+        let other = one(&rig.scan(), GO_CACHE).clone();
+        assert_eq!(
+            go.label, other.label,
+            "the cut labels cannot tell them apart"
+        );
+        assert_eq!(
+            rig.clean(&go),
+            Outcome::Refused("the cache folder changed since the scan".into())
+        );
+        assert!(rig.actions().is_empty(), "{:?}", rig.actions());
+        rig.set("go", "probe.out", &format!("{}\n", a.display()));
+        assert_eq!(rig.clean(&go), Outcome::Done);
     }
 
     #[test]
