@@ -255,10 +255,10 @@ fn helper_plan(app: &App, id: PlaceId) -> Helper {
     let Some(s) = app.places.ssh(id) else {
         return Helper::Stays;
     };
-    if known_server(s) {
-        if let Some(o) = shared_with(app, id, &s.install_id) {
-            return Helper::Shared(crate::ai::remote::host(app, o));
-        }
+    if known_server(s)
+        && let Some(o) = shared_with(app, id, &s.install_id)
+    {
+        return Helper::Shared(crate::ai::remote::host(app, o));
     }
     let connected = s
         .live()
