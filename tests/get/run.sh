@@ -32,7 +32,6 @@ bad() {
   printf 'FAIL  %s\n' "$*"
   FAILS=$((FAILS + 1))
 }
-skip() { printf 'skip  %s\n' "$*"; }
 check() { # check <description> <command...>
   local what=$1
   shift
@@ -110,16 +109,11 @@ printf -- '-----BEGIN PGP PRIVATE KEY BLOCK-----\n-----BEGIN PGP PUBLIC KEY BLOC
 embed_refuses_private() { ! bash "$EMBED" "$TMP/stale.sh" "$TMP/private.asc" >/dev/null 2>&1 && embed_regenerates; }
 check "embed-key.sh refuses a key file holding a private key (script unchanged)" embed_refuses_private
 
-# The README's Install section belongs to PK3; until it names the install
-# script these checks are reported as skipped, after that they must pass.
+# The README's Install section shows these exact lines (each on its own line).
 readme_has() { grep -qxF -- "$1" "$REPO/README.md"; }
-if grep -qF 'vr-ide-install.sh' "$REPO/README.md"; then
-  check "README: install line" readme_has "wget -qO- $OFFICIAL_URL/vr-ide-install.sh | sh"
-  check "README: update command" readme_has "vr-ide-update"
-  check "README: remove command" readme_has "sudo apt remove vr-ide"
-else
-  skip "README install/update/remove lines (README has no Install section naming vr-ide-install.sh yet)"
-fi
+check "README: install line" readme_has "wget -qO- $OFFICIAL_URL/vr-ide-install.sh | sh"
+check "README: update command" readme_has "vr-ide-update"
+check "README: remove command" readme_has "sudo apt remove vr-ide"
 
 # --- throwaway keys (never the real release key) -----------------------------
 new_key() { # new_key <gnupghome>; prints the fingerprint
