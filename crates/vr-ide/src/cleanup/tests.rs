@@ -348,6 +348,7 @@ fn procscan_matches_paths_named_in_arguments_at_a_path_boundary() {
         comms: vec!["cargo".into()],
         unread: Vec::new(),
         protected: Vec::new(),
+        workdirs: Vec::new(),
     };
     assert!(seen.uses(Path::new("/a/wt")));
     assert!(!seen.uses(Path::new("/a/w")), "not inside a longer name");
