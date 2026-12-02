@@ -1198,7 +1198,6 @@ pick_proposal = "Giám sát: hãy chọn một đề xuất (đang chờ, cũ, k
 pick_text = "Giám sát: chỉ đề xuất văn bản mới có đích; đề xuất mã sẽ thành tác vụ"
 pick_override = "Giám sát: hãy chọn một ghi đè đang dùng để gỡ nó"
 dropped_note = "Giám sát: mục bị bỏ khỏi các ghi đè không được đưa cho leader nào; hãy tự sửa {file} để xóa nó"
-away_refused = "Giám sát: đang bật chế độ vắng mặt; không có gì được duyệt khi bạn vắng (hãy tắt nó bằng AI: Chế độ vắng mặt trước)"
 busy = "Giám sát: {id} đang được kiểm tra hoặc áp dụng; hãy đợi xong"
 landing_unsettled = "Giám sát: MR-{n} của một lần áp dụng trước chưa được xử lý xong; lần khởi động vr-ide kế tiếp sẽ xử lý nó, sau đó hãy duyệt lại {id}"
 checking = "Giám sát: đang kiểm tra {id} trên {dest}…"

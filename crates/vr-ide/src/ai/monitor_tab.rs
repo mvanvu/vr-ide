@@ -18,8 +18,7 @@
 //!   the destination, the files with the blob oids they were checked against, the content hash
 //!   and the safety band. Its Approve button is the only place a [`UserApproval`] is built
 //!   ([`approve_confirmed`]): bound to exactly what the dialog showed, kept in memory, moved into
-//!   the landing thread and dropped there; never stored or serialized (AC-M9, SEC-M4). Away mode
-//!   refuses the key, the dialog and its answer: nothing approves while the user is away.
+//!   the landing thread and dropped there; never stored or serialized (AC-M9, SEC-M4).
 //! - `d` (and the dialog's second button, and `team.monitor_destination`) switches a text
 //!   proposal between D1 and D2: checked again on the other base and re-hashed before approve can
 //!   run (one job at a time, so approve waits for the switch).
@@ -1162,13 +1161,9 @@ fn check(act: &Act, id: &str, dest: Option<Destination>) -> Result<Checked, Stri
 
 /// Opens the confirm dialog of a checked proposal: destination, files with their blob oids, the
 /// content hash and, when flagged, the safety band with the lines it concerns. Cancel is the
-/// button selected first. Not while away, not over another dialog, not when the view is gone.
+/// button selected first. Not over another dialog, not when the view is gone.
 fn open_confirm(app: &mut App, c: Checked) {
     let id = sanitize(&c.id);
-    if app.away.on {
-        let n = app.t("orch_monitor.away_refused");
-        return app.warn(n);
-    }
     if !shown(app) || app.dialog.is_some() {
         let n = app.tf("orch_monitor.ready", &[("id", &id)]);
         return app.info(n);
@@ -1273,7 +1268,7 @@ pub fn answer_confirm(
 /// [`UserApproval`] is built. It binds exactly the body the dialog showed (id, hash,
 /// destination, blobs, still waiting in the store); the proposal is marked `applying` in the same
 /// store write and the approval moves into the landing thread, where it ends with the landing.
-/// Refused while away, while a job runs, in a window that cannot act, and when the stored body
+/// Refused while a job runs, in a window that cannot act, and when the stored body
 /// moved on since the dialog opened (the user presses `a` again).
 pub fn approve_confirmed(
     app: &mut App,
@@ -1284,10 +1279,6 @@ pub fn approve_confirmed(
 ) {
     if app.is_remote() {
         return;
-    }
-    if app.away.on {
-        let n = app.t("orch_monitor.away_refused");
-        return app.warn(n);
     }
     if let Some((busy, _)) = app.ai.mon_watch.busy() {
         let n = app.tf("orch_monitor.busy", &[("id", &sanitize(busy))]);
@@ -1651,10 +1642,6 @@ fn approve_key(app: &mut App) {
             &[("id", &sanitize(&id)), ("state", &state_name(state))],
         );
         return app.info(n);
-    }
-    if app.away.on {
-        let n = app.t("orch_monitor.away_refused");
-        return app.warn(n);
     }
     // A code proposal with no task board here is refused before any fetch or check.
     if kind == ProposalKind::Code && can_act(app) && !has_task_board(app) {

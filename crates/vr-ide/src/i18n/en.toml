@@ -1202,7 +1202,6 @@ pick_proposal = "Monitor: select a proposal (waiting, stale, gate-failed or push
 pick_text = "Monitor: only a text proposal has a destination; a code proposal becomes a task"
 pick_override = "Monitor: select an active override to remove it"
 dropped_note = "Monitor: an entry left out of the overrides is not given to any leader; edit {file} by hand to remove it"
-away_refused = "Monitor: away mode is on; nothing is approved while you are away (turn it off with AI: Away Mode first)"
 busy = "Monitor: {id} is being checked or applied; wait until it ends"
 landing_unsettled = "Monitor: MR-{n} of an earlier landing is not settled yet; the next vr-ide start settles it, then approve {id} again"
 checking = "Monitor: checking {id} on {dest}…"
