@@ -184,8 +184,11 @@ fn e2e_drop_kill_of_the_local_ssh_leaves_no_process_of_the_window() {
     // Two that escape the shell's job control, one that leaves its session too; a watcher in
     // the session SIGKILLs that one once this test process is gone.
     let line = vr_core::testutil::tie_to_test(
-        "sleep 993 & setsid sleep 994 & \
-         p=$!; (@TEST_WAIT@; grep -qs sleep /proc/$p/cmdline && kill -9 $p) &\n",
+        // The job runs in a subshell: an interactive shell makes `setsid sleep 994 &` a group
+        // leader, so setsid forks and `$!` would be the parent that exits at once. In the
+        // subshell nothing is a leader, setsid execs, and `$!` is the sleep itself.
+        "sleep 993 & ( setsid sleep 994 & p=$!; \
+         (@TEST_WAIT@; grep -qs sleep /proc/$p/cmdline && kill -9 $p) & )\n",
     );
     type_into(&term, &line);
     w.wait_running(&[
