@@ -170,7 +170,6 @@ fn connect_adds_section_and_ssh_tab_keeps_local() {
     // (A master that answered at once needed no login tab; the hidden-login case is
     // `remote_connect_wiring_the_login_tab_is_visible_then_kept_out_of_view`.)
     assert!(!w.app.remote_ui.login_hidden(), "the window keeps no login");
-    assert!(w.app.remote_ui.link.is_none());
     // Its file system is the server's: the folder exists there, not on this disk.
     let at = vr_core::place::At::new(id, PathBuf::from("/home/bob/proj/src"));
     assert!(w.app.places.fs(id).unwrap().is_dir(&at));

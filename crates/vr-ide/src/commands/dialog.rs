@@ -141,12 +141,12 @@ pub enum DialogAction {
     ReplaceNested(std::path::PathBuf),
     /// Unsaved files that close with that replace: Save all / Discard / Cancel.
     ReplaceNestedUnsaved(std::path::PathBuf),
-    /// The one question before a remote window closes or disconnects (AC-R16): Save all /
+    /// The one question before the window quits or an SSH place closes (AC-R16): Save all /
     /// Discard / Cancel with unsaved files, else Close (Disconnect) / Cancel; Cancel first.
     RemoteLeave(crate::remote::lifecycle::Leave),
-    /// The reconnect reached another server or folder (AC-R18): Disconnect / Keep open, Keep
-    /// open first.
-    RemoteNotSame,
+    /// The reconnect of SSH place `.0` reached another server or folder (AC-R18): Disconnect
+    /// (that place) / Keep open, Keep open first.
+    RemoteNotSame(crate::places::PlaceId),
     /// The answer to the open `ask_user` question `id` (P2-17, SEC-O12): it goes to that
     /// question's session only.
     TeamAnswer { id: String },
@@ -269,8 +269,8 @@ pub fn answer(app: &mut App, dialog: Dialog, outcome: Outcome) {
         (DialogAction::RemoteLeave(leave), Outcome::Chosen(b)) => {
             crate::remote::lifecycle::answer_leave(app, leave, b)
         }
-        (DialogAction::RemoteNotSame, Outcome::Chosen(0)) => {
-            crate::remote::lifecycle::disconnect(app)
+        (DialogAction::RemoteNotSame(place), Outcome::Chosen(0)) => {
+            crate::remote::lifecycle::close_place_asking(app, place)
         }
         _ => {}
     }

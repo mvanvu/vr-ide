@@ -105,7 +105,8 @@ const FALLBACK_SHELL: &str = "/bin/sh";
 pub enum TermRole {
     /// A terminal like any other: closing it ends only its program.
     Plain,
-    /// The `SSH: <host>` tab of SSH place `id`: closing it closes that place (S10b).
+    /// The `SSH: <host>` tab of SSH place `id`: closing it closes that place
+    /// ([`crate::remote::lifecycle::close_place_asking`]).
     SshMain(PlaceId),
 }
 
@@ -139,6 +140,9 @@ pub struct TermTab {
     /// The visible ssh login of an SSH workspace connect (R28), titled with this label (built
     /// from the validated target only); the connect finds its tab by it.
     pub connect_login: Option<String>,
+    /// The SSH place whose link this login was opened again for (a reconnect that needs a new
+    /// login, AC-R13); `None` for the login of a connect and for every other tab.
+    pub(crate) login_of: Option<PlaceId>,
     /// The fixed `SSH: <target>` label of an SSH workspace's own tab (built from the validated
     /// target only, SEC-S8): the server's title never replaces it.
     main_label: Option<String>,
@@ -162,6 +166,7 @@ impl TermTab {
             role: TermRole::Plain,
             connect_login: None,
             main_label: None,
+            login_of: None,
         }
     }
 
@@ -376,6 +381,7 @@ impl TermTab {
             role: TermRole::Plain,
             connect_login: None,
             main_label: None,
+            login_of: None,
         }
     }
 
@@ -707,10 +713,19 @@ pub(crate) fn server_root(app: &App, place: PlaceId) -> Option<&crate::workspace
 /// up) at once, unless a program other than the shell holds its foreground: then "Close
 /// terminal?" asks first, Cancel selected. When the foreground cannot be told on a running
 /// terminal it asks too, naming "A program"; an exited terminal closes at once.
+///
+/// The `SSH: <host>` tab of an SSH place closes that place instead (plan ssh-ws §2 Close),
+/// running or exited: its own question names what else of the place ends.
 pub fn close_tab_asking(app: &mut App, i: usize) {
     let Some(tab) = app.terminal.tabs.get(i) else {
         return;
     };
+    if let TermRole::SshMain(place) = tab.role()
+        && app.places.ssh(place).is_some()
+    {
+        crate::remote::lifecycle::close_place_asking(app, place);
+        return;
+    }
     if !tab.running() || tab.shell_in_foreground() {
         close_tab(app, i);
         return;
@@ -1132,6 +1147,7 @@ pub(crate) fn push_tab(
         role: TermRole::Plain,
         connect_login: None,
         main_label: None,
+        login_of: None,
     });
     if !activate {
         return;
@@ -1190,10 +1206,11 @@ fn restart(app: &mut App) {
     }
 }
 
-/// Closes the active terminal (its process group is hung up); the last one hides the panel.
+/// Closes the active terminal as its tab's x does ([`close_tab_asking`]): an `SSH:` tab closes
+/// its place, running or exited.
 fn close_active(app: &mut App) {
     let i = app.terminal.active;
-    close_tab(app, i);
+    close_tab_asking(app, i);
 }
 
 /// Drops a terminal off the UI thread: vr-term's Drop waits up to a grace period for a child
@@ -1713,7 +1730,12 @@ pub fn handle_key(app: &mut App, key: &KeyEvent) -> bool {
             .as_ref()
             .is_some_and(|c| app.keymap.keys_for("file.close").contains(c));
         if key.code == K::Enter && key.modifiers.is_empty() {
-            if tab.ssh.is_some() {
+            if let Some(place) = tab.login_of {
+                // An ended login of an SSH place opens that place's login again; a local shell
+                // in its tab would pass for it.
+                close_tab(app, app.terminal.active);
+                crate::remote::reopen_login(app, place);
+            } else if tab.ssh.is_some() {
                 // A plain ssh tab is a LOCAL program (`ssh` on this machine): it reconnects
                 // from every place.
                 super::ssh::reconnect(app, app.terminal.active);

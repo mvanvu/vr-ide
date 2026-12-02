@@ -929,7 +929,6 @@ err_place = "cửa sổ này không thể trở thành không gian làm việc S
 
 # R29a: a remote window after the connect (status row, link notices) and the disk-change wording.
 [rlife]
-the_server = "máy chủ"
 st_connected = "SSH: {target}"
 st_tiny = "SSH"
 st_alert_tiny = "SSH !"
@@ -975,10 +974,10 @@ disconnect = "Ngắt kết nối"
 keep_open = "Giữ mở"
 close = "Đóng"
 not_remote = "cửa sổ này không kết nối tới máy chủ SSH nào"
-close_later = "{target}: ngắt kết nối từng không gian làm việc SSH trong cửa sổ này sẽ có ở bản cập nhật sau; kết nối vẫn được giữ"
+closed = "{target}: đã đóng không gian làm việc SSH; các terminal, phiên AI và chương trình trợ giúp của nó đã kết thúc"
+pick_place = "SSH: đang mở nhiều không gian làm việc SSH ({targets}); hãy chọn một tệp, terminal hoặc mục của không gian cần thao tác"
 retrying = "đang thử kết nối lại tới {target}"
-retry_none = "{target}: không có gì để kết nối lại cửa sổ này; hãy ngắt kết nối rồi kết nối lại"
-retry_final = "{target}: {reason}; không thể thử lại, hãy ngắt kết nối rồi kết nối lại"
+connecting_again = "{target}: kết nối không thể tự quay lại; đang kết nối lại (các tệp đang mở vẫn giữ)"
 retry_connected = "đã kết nối tới {target}"
 retry_busy = "đang kết nối lại tới {target}"
 unsaved_one = "{n} tệp chưa lưu ({files})"

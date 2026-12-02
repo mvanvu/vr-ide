@@ -71,7 +71,13 @@ pub(crate) struct Fake {
     pub(crate) install: tempfile::TempDir,
     pub(crate) handles: Mutex<Vec<vr_remote::testkit::ServerHandle>>,
     pub(crate) state: tempfile::TempDir,
+    /// Runs inside each `close`, before it is counted (a test sees what is still alive at that
+    /// moment, or holds the close as a hung `ssh -O exit` would).
+    pub(crate) on_close: Mutex<Option<CloseHook>>,
 }
+
+/// What a test runs inside the [`Fake`] backend's `close`.
+pub(crate) type CloseHook = Arc<dyn Fn() + Send + Sync>;
 
 impl Fake {
     pub(crate) fn new(alive: bool, scripts: Vec<Script>) -> Arc<Fake> {
@@ -90,6 +96,7 @@ impl Fake {
             install: tempfile::tempdir().unwrap(),
             handles: Mutex::new(Vec::new()),
             state: tempfile::tempdir().unwrap(),
+            on_close: Mutex::new(None),
         })
     }
 
@@ -210,6 +217,10 @@ impl Backend for Fake {
     }
 
     fn close(&self, _link: &Link) {
+        let hook = self.on_close.lock().unwrap().clone();
+        if let Some(hook) = hook {
+            hook();
+        }
         self.closes.fetch_add(1, Ordering::Relaxed);
     }
 }
