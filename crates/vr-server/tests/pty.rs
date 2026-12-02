@@ -591,7 +591,12 @@ fn pty_agents_and_which_use_absolute_path_entries_only() {
         "#!/bin/sh\necho WORKSPACE-CLAUDE\nsleep 5\n",
     );
     write_exec(&ws.join("codex"), "#!/bin/sh\necho WORKSPACE-CODEX\n");
-    let mut h = Helper::start(&place, ".::/usr/bin:/bin", &ws, &[]);
+    // Only `sh` is reachable through an absolute entry: a host that keeps a real `claude` or
+    // `codex` in /usr/bin would otherwise be started by the first loop.
+    let shbin = place.tmp.path().join("shbin");
+    fs::create_dir(&shbin).expect("shbin");
+    std::os::unix::fs::symlink("/bin/sh", shbin.join("sh")).expect("sh link");
+    let mut h = Helper::start(&place, &format!(".::{}", shbin.display()), &ws, &[]);
     for tool in [AgentTool::Claude, AgentTool::Codex] {
         let id = h.req(Request::PtyOpen {
             root: None,
@@ -615,7 +620,7 @@ fn pty_agents_and_which_use_absolute_path_entries_only() {
             assert_eq!(f[0], None);
             assert_eq!(f[1], None);
             let sh = f[2].clone().expect("sh found");
-            assert!(sh.starts_with(b"/usr/bin/") || sh.starts_with(b"/bin/"));
+            assert_eq!(sh, shbin.join("sh").as_os_str().as_encoded_bytes());
         }
         other => panic!("{other:?}"),
     }

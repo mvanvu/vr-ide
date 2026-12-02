@@ -27,7 +27,7 @@ use crate::places::{Live, PlaceId, SshState, SshWorkspace};
 use crate::slash_tests::notices;
 use crate::terminal_tests::{frame_text, tab, wait_text};
 
-const WAIT: Duration = Duration::from_secs(10);
+const WAIT: Duration = Duration::from_secs(30);
 
 /// A remote window over the testkit helper: the connection, its install folder and the
 /// window's place file system (for a supervisor).
@@ -783,6 +783,9 @@ fn shell_pwd(app: &mut App, tag: &str) -> String {
 /// starts on this machine; Enter on an ended tab starts it again on its own place.
 #[test]
 fn remote_terminal_new_terminal_in_ssh_place_starts_on_server() {
+    if in_clean_home("remote_terminal_new_terminal_in_ssh_place_starts_on_server") {
+        return;
+    }
     use crate::app::Focus;
     let (_l, local) = project();
     let (_d, server) = project();

@@ -64,6 +64,7 @@ pub fn is_writer_content(bytes: &[u8]) -> bool {
 /// versions (so a run is bounded) or `stop` is called.
 pub struct RacingWriter {
     stop: Arc<AtomicBool>,
+    written: Arc<std::sync::atomic::AtomicUsize>,
     handle: JoinHandle<Vec<WriterVersion>>,
 }
 
@@ -88,6 +89,8 @@ impl RacingWriter {
     ) -> RacingWriter {
         let stop = Arc::new(AtomicBool::new(false));
         let flag = stop.clone();
+        let written = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = written.clone();
         let path = path.to_path_buf();
         let handle = thread::spawn(move || {
             thread::sleep(delay);
@@ -103,14 +106,17 @@ impl RacingWriter {
                         visible,
                         saw_before,
                         replaced,
-                    }) => versions.push(WriterVersion {
-                        bytes,
-                        begun,
-                        mode,
-                        visible,
-                        saw_before,
-                        replaced,
-                    }),
+                    }) => {
+                        versions.push(WriterVersion {
+                            bytes,
+                            begun,
+                            mode,
+                            visible,
+                            saw_before,
+                            replaced,
+                        });
+                        count.store(versions.len(), Ordering::SeqCst);
+                    }
                     Err(e) if e.kind() == io::ErrorKind::NotFound => break,
                     Err(e) => panic!("racing writer failed: {e}"),
                 }
@@ -118,7 +124,23 @@ impl RacingWriter {
             }
             versions
         });
-        RacingWriter { stop, handle }
+        RacingWriter {
+            stop,
+            written,
+            handle,
+        }
+    }
+
+    /// Blocks until the writer has completed `n` versions; panics after `deadline`.
+    pub fn wait_for_versions(&self, n: usize, deadline: Duration) {
+        let until = Instant::now() + deadline;
+        while self.written.load(Ordering::SeqCst) < n {
+            assert!(
+                Instant::now() < until,
+                "the racing writer wrote fewer than {n} versions"
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
     }
 
     /// Stops the writer, waits for it and returns every version it wrote, oldest first.

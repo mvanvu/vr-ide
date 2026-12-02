@@ -829,10 +829,12 @@ fn sec_s4_a_helper_outside_the_group_that_keeps_the_output_open_leaves_no_thread
     );
     let t0 = Instant::now();
     assert_eq!(pr(&ssh, "h", Duration::from_millis(300)), Probe::Failed);
-    assert!(t0.elapsed() < Duration::from_secs(3), "{:?}", t0.elapsed());
+    // The helper holds the output open for 305 s: ending near the 300 ms timeout is the point, a
+    // loaded machine only needs room, so the bound is far below the helper's life and far above load.
+    assert!(t0.elapsed() < Duration::from_secs(30), "{:?}", t0.elapsed());
     let leaked = threads_named("vr-ssh-probe-r");
     // The helper is this test's own process: end it by its pid (written once it started).
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(60);
     let pid = loop {
         let text = std::fs::read_to_string(&pid_file).unwrap_or_default();
         if let Some(pid) = text

@@ -954,11 +954,12 @@ fn remote_lifecycle_retry_after_the_tries_ran_out_runs_one_more_cycle() {
         Box::new(Hold { free: 99 }),
     );
     fx.handle.kill();
-    settle(
-        &mut app,
-        "gave up",
-        state_is(LinkState::Failed(FailReason::GaveUp)),
-    );
+    // The supervisor's state flips before its event reaches the window, so the notice is waited
+    // for as well.
+    settle(&mut app, "gave up", |a| {
+        state_is(LinkState::Failed(FailReason::GaveUp))(a)
+            && notices(a).contains("could not reconnect after 10 tries")
+    });
     assert_eq!(launches.load(std::sync::atomic::Ordering::SeqCst), 10);
     assert!(
         notices(&app).contains(

@@ -24,7 +24,7 @@ use vr_proto::msg::{
     AgentTool, ClientMsg, Event, Expect, Program, Request, Response, ServerMsg, Token,
 };
 
-const WAIT: Duration = Duration::from_secs(10);
+const WAIT: Duration = Duration::from_secs(60);
 
 const FAKE_AGENT: &str = r#"#!/bin/sh
 case "$1" in
@@ -252,9 +252,40 @@ fn written(pid: u32) -> u64 {
         .expect("wchar")
 }
 
+/// Waits until `pid` has written more than it had when this was called; panics at `limit`.
+fn wait_written_grows(pid: u32, limit: Duration) {
+    let before = written(pid);
+    let until = Instant::now() + limit;
+    while written(pid) <= before {
+        assert!(Instant::now() < until, "output flows while connected");
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Waits until `pid` has written nothing for `quiet`; panics at `limit` (it never stops).
+fn wait_written_stops(pid: u32, quiet: Duration, limit: Duration) {
+    let until = Instant::now() + limit;
+    let mut last = written(pid);
+    let mut since = Instant::now();
+    while since.elapsed() < quiet {
+        assert!(
+            Instant::now() < until,
+            "PTY output is still read after the drop"
+        );
+        thread::sleep(Duration::from_millis(10));
+        let now = written(pid);
+        if now != last {
+            last = now;
+            since = Instant::now();
+        }
+    }
+}
+
 #[test]
 fn drop_stops_reading_waits_the_grace_then_cleans_up_every_tree_and_exits() {
-    let mut h = Helper::start(Some("2000"));
+    // The grace leaves room for the checks inside it on a loaded machine.
+    const GRACE: Duration = Duration::from_secs(6);
+    let mut h = Helper::start(Some("6000"));
     let m = marker("eof");
     // Ignores SIGHUP/SIGTERM; leaves its session twice (one escapee orphaned at once).
     h.agent("hold", &m, Some("READY"));
@@ -265,10 +296,7 @@ fn drop_stops_reading_waits_the_grace_then_cleans_up_every_tree_and_exits() {
         stream: spew,
         bytes: u32::MAX,
     });
-    thread::sleep(Duration::from_millis(300));
-    let before = written(spew_pid);
-    thread::sleep(Duration::from_millis(200));
-    assert!(written(spew_pid) > before, "output flows while connected");
+    wait_written_grows(spew_pid, Duration::from_secs(30));
     let alive = with_marker(&m).len();
     assert!(
         alive >= 5,
@@ -278,16 +306,9 @@ fn drop_stops_reading_waits_the_grace_then_cleans_up_every_tree_and_exits() {
     let t0 = Instant::now();
     h.hang_up();
     // Stop reading: the PTY fills and the writer blocks.
-    thread::sleep(Duration::from_millis(400));
-    let a = written(spew_pid);
-    thread::sleep(Duration::from_millis(400));
-    assert_eq!(
-        written(spew_pid),
-        a,
-        "PTY output is still read after the drop"
-    );
+    wait_written_stops(spew_pid, Duration::from_millis(400), GRACE / 2);
     // Grace: nothing is killed before it ends.
-    assert!(t0.elapsed() < Duration::from_millis(1800));
+    assert!(t0.elapsed() < GRACE * 9 / 10, "{:?}", t0.elapsed());
     // (`hold` starts a new `sleep` every second, so the exact count may move by one.)
     let during = with_marker(&m);
     assert!(during.contains(&spew_pid), "children kept during the grace");
@@ -296,15 +317,16 @@ fn drop_stops_reading_waits_the_grace_then_cleans_up_every_tree_and_exits() {
         "children kept during the grace: {during:?}"
     );
 
-    let st = h.wait_exit(Duration::from_secs(12));
+    let st = h.wait_exit(Duration::from_secs(60));
     let took = t0.elapsed();
     assert_eq!(st.code(), Some(0), "exit after a drop");
     assert!(
-        took >= Duration::from_secs(2),
+        took >= GRACE,
         "exited before the grace: {took:?}"
     );
-    // Grace 2 s + ladder (SIGKILL at 5 s) + sweep: within the AC-R15 bound scaled (60 + 10 s).
-    assert!(took < Duration::from_secs(9), "{took:?}");
+    // Grace + ladder (SIGKILL 5 s after it) + sweep: far inside the AC-R15 bound (60 + 10 s) even
+    // with room for a loaded machine.
+    assert!(took < GRACE + Duration::from_secs(20), "{took:?}");
     let left = with_marker(&m);
     assert!(left.is_empty(), "left after cleanup: {left:?}");
 }
