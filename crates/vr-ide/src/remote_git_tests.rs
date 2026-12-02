@@ -92,7 +92,7 @@ struct Server {
 
 /// A local window on `ws` (not started) and a connected helper with `ws`'s roots open.
 fn window(ws: Workspace) -> (App, Server) {
-    let (mut app, _) = test_app(&ws.primary().unwrap().path.clone());
+    let (mut app, _) = test_app(ws.primary().unwrap().local_path().unwrap());
     app.workspace = ws;
     app.roots_changed();
     app.git.debounce = Duration::ZERO;

@@ -88,6 +88,10 @@ keys back with the panel shown).
 | `ai.start_team` | AI: Start Team | (palette, or `/team [@account]`; claude with the ai-dev-team plugin, `--plugin-dir` on a verified snapshot and `/ai-dev-team:dev-team` as the first prompt of a new conversation) |
 | `team.board` | Team: Show Board | (palette; the read-only task board in the AI panel, local windows only; `esc` closes it) |
 | `team.agent` | Team: Show Agent | (palette; a worker's stream in the AI panel, local windows only; `esc` closes it) |
+| `team.report` | Team: Run Report | (palette; rebuilds `.ai-dev-team/workspace/run-report.md` from the board and vr-ide's run log and opens it; local windows only) |
+| `team.monitor` | Team: Show Monitor | (palette; the Monitor view in the AI panel, local windows only; `esc` closes it; see [team.md](team.md#the-team-monitor)) |
+| `team.monitor_toggle` | Team: Monitor On/Off | (palette; switches the team monitor of this folder, off by default; only the vr-ide that runs the team; local windows only) |
+| `team.monitor_destination` | Team: Monitor Proposal Destination | (palette; switches the selected text proposal between the plugin repository and a user-level override, same as `d` in the view; local windows only) |
 | `ai.team_hangs_up` | AI: Hang Up (ai-dev-team) | (palette, or `/team hangs-up`; types `/ai-dev-team:hangs-up` and Enter into the active claude tab, nothing else; see [commands.md](commands.md#the-ai-dev-team-commands)) |
 | `ai.team_iam_back` | AI: I'm Back (ai-dev-team) | (palette, or `/team iam-back`; types `/ai-dev-team:iam-back` and Enter into the active claude tab, nothing else) |
 | `team.import_board` | Team: Import Board | `ctrl+f11` (imports the markdown boards of `.ai-dev-team/workspace/` into their JSON even while rows are in progress; only the vr-ide that runs the repo's team, a second one on the repo refuses; refused in an SSH workspace; works from the Team board view too, not from a focused AI session) |

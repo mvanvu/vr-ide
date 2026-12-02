@@ -725,7 +725,10 @@ fn root_rows(pen: &mut Pen, row: u16, app: &App, cap: usize, p: &Palette) -> u16
         let name = clip_left(&r.name, name_w);
         pen.put(0, y, &name, p.text);
         let mut x = name_w + 2;
-        let info = app.root_info.iter().find(|i| i.path == r.path);
+        let info = app
+            .root_info
+            .iter()
+            .find(|i| r.local_path() == Some(i.path.as_path()));
         if info.is_some_and(|i| i.missing) {
             pen.put(x, y, app.t("welcome.missing"), p.warn);
             continue;

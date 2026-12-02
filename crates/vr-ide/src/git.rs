@@ -1892,9 +1892,11 @@ fn cut(s: &str, max: usize) -> String {
 /// window's) active root, an SSH place's first folder.
 fn root_of(app: &App, place: PlaceId) -> Option<PathBuf> {
     if place == app.git.place {
-        return Some(app.active_root()?.path.clone());
+        return Some(app.active_root()?.local_path()?.to_path_buf());
     }
-    Some(app.places.ssh(place)?.ws.primary()?.path.clone())
+    let first = app.places.ssh(place)?.ws.primary()?;
+    // place: own-place (the folder of that place's own git)
+    Some(first.on(place)?.to_path_buf())
 }
 
 /// Gutter marks to draw for the file `at`, from its own place's git only (SEC-S2): the

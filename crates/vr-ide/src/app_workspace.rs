@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, TryRecvError};
 use std::time::Duration;
 
-use vr_core::place::PlaceId;
+use vr_core::place::{At, PlaceId};
 use vr_core::{DiskVersion, Document};
 use vr_remote::fs::RemoteFs;
 
@@ -109,7 +109,7 @@ impl App {
         commands::palette::close(self);
         self.explorer.menu = None;
         let home = crate::session::home_dir().unwrap_or_else(|| PathBuf::from("/"));
-        let start = start_dir(&home, self.active_root().map(|r| r.path.as_path()));
+        let start = start_dir(&home, self.active_root().and_then(|r| r.local_path()));
         // Nothing in the AI accounts folder is listed, not even names (SEC-16).
         let state = self
             .ai
@@ -434,7 +434,7 @@ impl App {
             .workspace
             .overlapping(&new)
             .iter()
-            .map(|r| (r.name.clone(), r.path.clone()))
+            .filter_map(|r| Some((r.name.clone(), r.local_path()?.to_path_buf())))
             .collect();
         let shown = new.display();
         let message = match gone.as_slice() {
@@ -468,7 +468,8 @@ impl App {
         self.workspace
             .overlapping(new)
             .iter()
-            .map(|r| r.path.clone())
+            .filter_map(|r| r.local_path())
+            .map(Path::to_path_buf)
             .collect()
     }
 
@@ -768,10 +769,13 @@ impl App {
             .workspace
             .roots()
             .iter()
-            .map(|r| RootInfo {
-                path: r.path.clone(),
-                branch: self.git.branch_of_root(&r.path),
-                missing: r.missing(),
+            .filter_map(|r| {
+                let path = r.local_path()?;
+                Some(RootInfo {
+                    path: path.to_path_buf(),
+                    branch: self.git.branch_of_root(path),
+                    missing: r.missing(),
+                })
             })
             .collect();
     }
@@ -953,7 +957,7 @@ impl App {
     }
 
     /// Writes the roots to the workspace file `path`. `seen`: the version of the file the
-    /// user agreed to replace (take it with `DiskVersion::of_path` when asking); `None`
+    /// user agreed to replace (take it with `DiskVersion::of_local` when asking); `None`
     /// creates the file and refuses an existing one. A file changed since `seen` is never
     /// overwritten (vr-core's freshness-checked Save As does the write).
     pub fn save_workspace(
@@ -964,6 +968,9 @@ impl App {
         // LOCAL's folders to a file on this disk: the command guard refuses `/ws save` while an
         // SSH place is active, and `App.workspace` never holds a server folder.
         let shown = path.display();
+        let local = At::new(PlaceId::LOCAL, path)
+            .local()
+            .ok_or_else(|| format!("{shown}: {}", vr_core::DocError::NotLocal))?;
         if let Some(p) = self.workspace.non_utf8_root() {
             return Err(self.tf(
                 "ws.not_written",
@@ -988,7 +995,7 @@ impl App {
                 }
                 // place: guarded (a local path: LOCAL's workspace file, see the top)
                 // An absent file is a version too: one created meanwhile is refused.
-                fresh = DiskVersion::of_path(path).map_err(|e| format!("{shown}: {e}"))?;
+                fresh = DiskVersion::of_local(&local).map_err(|e| format!("{shown}: {e}"))?;
                 &fresh
             }
         };
@@ -1004,14 +1011,14 @@ impl App {
         let mut doc = Document::untitled();
         doc.buffer.insert_text(&self.workspace.to_toml(&base));
         // place: guarded (a local path: LOCAL's workspace file, see the top)
-        doc.save_as_seen(path, seen)
+        doc.save_as_seen_local(&local, seen)
             .map_err(|e| format!("{shown}: {e}"))?;
         // place: guarded (a local path: LOCAL's workspace file, see the top)
         let file = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
         // place: guarded (a local path: LOCAL's workspace file, see the top)
         // What was just written is the version the next save onto this file may replace.
         // (A write landing between the save and this read would be taken as ours.)
-        let version = DiskVersion::of_path(path).ok();
+        let version = DiskVersion::of_local(&local).ok();
         self.workspace.set_file_with_version(file, version);
         self.remember_workspace();
         self.dirty = true;

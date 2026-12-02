@@ -994,6 +994,20 @@ team-wide account switch on a usage limit, and a Board tab and Agent tab (`Team:
 `Team: Show Agent`). Without it, or in a second vr-ide on the same repo, the team works as
 before. Details: [docs/team.md](docs/team.md).
 
+The team monitor is vr-ide's own and is off until you switch it on with **Team: Monitor On/Off**
+(it needs the native team; local windows only, refused in an SSH window). While it is on, vr-ide
+watches the run, decides itself when to scan (at most 4 scans an hour, never ahead of a waiting
+review) and gives a read-only model one sanitized digest to judge. The model's findings are
+checked by code; a run-fix reaches the team leader only as marked untrusted data, and one that
+would rewrite history, delete, push, use the network or change settings is shown to you instead.
+Rule changes it proposes (to the plugin's `skills/` and `agents/` Markdown) appear in **Team: Show
+Monitor** as a diff vr-ide rendered itself. Nothing is applied until you press `a` and confirm the
+dialog: the change is then committed, checked and pushed to the plugin repository, or, if you
+choose `d` first, kept as a user-level override the next team leader gets. A proposal that
+changes code becomes a task on the board instead. `r` rejects with a reason. vr-ide has no away
+mode, so nothing answers or approves for you. Details: [The team
+monitor](docs/team.md#the-team-monitor).
+
 ## Window and terminal
 
 vr-ide opens its own window (drawn by vr-ide itself, on X11 or Wayland) when all of these hold:

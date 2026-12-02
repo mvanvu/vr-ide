@@ -1149,11 +1149,9 @@ fn q_bang_cancelled_leaves_no_discard_behind() {
     key(&mut app, KeyCode::Enter);
     key(&mut app, KeyCode::Enter); // Cancel
     assert!(app.dialog.is_none() && !app.quit);
-    // A later /q still asks about the unsaved file after Quit anyway.
+    // A later /q asks one question covering the terminal and the unsaved file (D199).
     app.run_command("app.palette", crate::commands::CmdArgs::None);
     typ(&mut app, "/q");
-    key(&mut app, KeyCode::Enter);
-    key(&mut app, KeyCode::Left);
     key(&mut app, KeyCode::Enter);
     assert!(!app.quit);
     assert!(matches!(
@@ -1847,7 +1845,7 @@ mod same_path_decoys {
         }
         ws.add_checked(w.join("src")).unwrap();
         ws.remove(keep).unwrap();
-        let roots: Vec<_> = ws.roots().iter().map(|r| r.path.clone()).collect();
+        let roots = ws.paths();
         assert!(roots.contains(&w.join("src")), "{roots:?}");
         slash(&mut f.app, "/copy-relpath");
         key(&mut f.app, KeyCode::Enter);

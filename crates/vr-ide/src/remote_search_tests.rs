@@ -383,7 +383,7 @@ fn two_places(
 
 /// A tab of this machine's file `p`, active with the editor focused.
 fn local_tab(app: &mut App, p: &Path) -> usize {
-    let doc = vr_core::Document::open(p, u64::MAX).unwrap();
+    let doc = vr_core::Document::open_local(&crate::workspace::test_local(p), u64::MAX).unwrap();
     app.docs.push(doc);
     app.views.push(crate::app::View {
         follow_cursor: true,
