@@ -389,10 +389,10 @@ fn proposal_lines(app: &App, file: &MonitorFile, r: &ProposalRecord) -> Vec<DLin
         out.push(dl(Look::Band, true, app.t("orch_monitor.band")));
     }
     out.push(dl(Look::Plain, false, ""));
-    out.push(dl(Look::Label, false, app.t("orch_monitor.d_diff")));
+    out.push(dl(Look::Label, true, app.t("orch_monitor.d_diff")));
     for (d, mark) in edits_diff(p) {
         if mark {
-            let mut line = dl(Look::Marked, false, d.text);
+            let mut line = dl(Look::Marked, true, d.text);
             line.tail = format!("  ◀ {}", app.t("orch_monitor.safety_flag"));
             out.push(line);
         } else {
@@ -442,7 +442,7 @@ fn proposal_lines(app: &App, file: &MonitorFile, r: &ProposalRecord) -> Vec<DLin
     }
     if !p.rationale.is_empty() {
         out.push(dl(Look::Plain, false, ""));
-        out.push(dl(Look::Label, false, app.t("orch_monitor.d_rationale")));
+        out.push(dl(Look::Label, true, app.t("orch_monitor.d_rationale")));
         text_lines(&mut out, Look::Dim, &p.rationale);
     }
     out
@@ -920,7 +920,17 @@ fn draw_detail(
             &mut visual
         };
         if l.wrap {
-            into.extend(wrap(&text, w).into_iter().map(|t| (t, l.look)));
+            let mut rows = wrap(&text, w);
+            if !l.tail.is_empty() {
+                // The mark stays on the last row, or on a row of its own when that is full.
+                match rows.last_mut() {
+                    Some(last) if last.chars().count() + l.tail.chars().count() <= w => {
+                        last.push_str(&l.tail);
+                    }
+                    _ => rows.push(truncate(l.tail.trim_start(), w)),
+                }
+            }
+            into.extend(rows.into_iter().map(|t| (t, l.look)));
         } else {
             let room = w.saturating_sub(l.tail.chars().count());
             into.push((format!("{}{}", truncate(&text, room), l.tail), l.look));
