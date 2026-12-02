@@ -760,6 +760,8 @@ pub fn error_text(lang: Lang, e: &ConnectError) -> String {
     match e {
         E::NoHelperBuild => t(lang, "rconnect.err_no_helper_build").into(),
         E::HelperFileMismatch => t(lang, "rconnect.err_helper_mismatch").into(),
+        E::PackageHelperMismatch => t(lang, "rconnect.err_package_helper_mismatch").into(),
+        E::ExeReplaced => t(lang, "rconnect.err_exe_replaced").into(),
         E::HelperFileChanged { path } => tf(
             lang,
             "rconnect.err_helper_changed",
