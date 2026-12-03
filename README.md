@@ -11,7 +11,7 @@ Contents: [Requirements](#requirements) · [Install](#install) · [Quick start](
 [Configuration](#configuration) ·
 [Troubleshooting](#troubleshooting) · [Recovery](#recovery) · [Safety model](#safety-model) ·
 [Terminal notes](#terminal-notes) · [Scope and roadmap](#scope-and-roadmap) ·
-[Benchmark](#benchmark)
+[Benchmark](#benchmark) · [License](#license)
 
 ## Features
 
@@ -1407,3 +1407,11 @@ With syntax highlighting (M4), a generated 200 KB Rust file opened with `vr-ide 
 23 ms (the parse runs in the background), max RSS 6 MB at the first frame and 17-18 MB after the
 colours landed. Release binary: 18.7 MiB stripped (the default), 22.5 MiB unstripped; the
 grammars account for about 14.7 MB of it.
+
+## License
+
+vr-ide is released under the [MIT License](LICENSE), Copyright (c) 2026 Mai Vu.
+
+The tree-sitter grammars for Blade, Twig and Vue are vendored under `crates/vr-syntax/vendor/` and
+compiled into the binary; each is MIT licensed (Blade: Emran Mashhadi Ramezan, Twig: gbprod
+(Gilles Roustan), Vue: Amaan Qureshi), as listed in `packaging/deb/copyright`.
