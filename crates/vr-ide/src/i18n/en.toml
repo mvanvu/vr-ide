@@ -67,6 +67,7 @@ click = "click"
 
 [palette]
 title_commands = "Command Palette"
+title_files_in = "Go to File in {folder}"
 title_files = "Go to File"
 no_commands = "No matching commands"
 indexing = "Indexing files…"

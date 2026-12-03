@@ -64,6 +64,7 @@ click = "nhấp chuột"
 
 [palette]
 title_commands = "Bảng lệnh"
+title_files_in = "Đi tới tệp trong {folder}"
 title_files = "Đi tới tệp"
 no_commands = "Không có lệnh nào khớp"
 indexing = "Đang lập chỉ mục tệp…"
