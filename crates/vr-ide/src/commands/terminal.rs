@@ -526,7 +526,13 @@ impl TerminalPanel {
             position: TerminalPosition::Bottom,
             width_percent: 40,
             width_cols: None,
-            shell: None,
+            // Unit tests never start the user's `$SHELL`: an interactive bash reads the host's
+            // `~/.bashrc`, which may start an agent per test.
+            shell: if cfg!(test) {
+                Some(PathBuf::from(FALLBACK_SHELL))
+            } else {
+                None
+            },
             env: Vec::new(),
             scrollback,
             full: false,
