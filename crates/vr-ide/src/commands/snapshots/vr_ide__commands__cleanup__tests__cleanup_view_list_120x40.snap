@@ -1,6 +1,5 @@
 ---
 source: crates/vr-ide/src/commands/cleanup_tests.rs
-assertion_line: 1196
 expression: t.backend()
 ---
 " /home/user/DEV/shop                                                                                                    "
@@ -39,7 +38,7 @@ expression: t.backend()
 "                                                                                                                        "
 "                                                                                                                        "
 "                                                                                                                        "
-"                                                                                                                        "
+" Total to free (6 items)                                                                                  up to 7.4 GiB "
 " ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────── "
-"  Clean selected…   Rescan   Close                        space check · a category · enter clean · r rescan · esc close "
+"  Clean selected…   Clean all   Rescan   Close               space check · a category · enter clean · c all · esc close "
 " /home/user/DEV/shop                                                                                                    "

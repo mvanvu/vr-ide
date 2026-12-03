@@ -173,6 +173,13 @@ pub enum DialogAction {
     /// Disk Cleanup's Remove / Cancel, Cancel first (D129): Remove runs exactly the items the
     /// dialog listed.
     CleanupRun(Vec<crate::cleanup::cat::Item>),
+    /// Disk Cleanup's Clean all with items that may hold data (D-WS2-7): Remove all runs `all`,
+    /// "Only the regenerable ones" (shown when there are some) runs `regenerable`, Cancel (last,
+    /// selected first) runs nothing.
+    CleanupRunAll {
+        all: Vec<crate::cleanup::cat::Item>,
+        regenerable: Vec<crate::cleanup::cat::Item>,
+    },
 }
 
 pub fn answer(app: &mut App, dialog: Dialog, outcome: Outcome) {
@@ -228,6 +235,14 @@ pub fn answer(app: &mut App, dialog: Dialog, outcome: Outcome) {
         }
         (DialogAction::CleanupRun(items), Outcome::Chosen(0)) => {
             super::cleanup::confirmed(app, items);
+        }
+        (DialogAction::CleanupRunAll { all, .. }, Outcome::Chosen(0)) => {
+            super::cleanup::confirmed(app, all);
+        }
+        (DialogAction::CleanupRunAll { regenerable, .. }, Outcome::Chosen(1))
+            if !regenerable.is_empty() =>
+        {
+            super::cleanup::confirmed(app, regenerable);
         }
         (DialogAction::GotoLine, Outcome::Submitted(text)) => {
             if let Err(e) = super::nav::goto(app, &text) {

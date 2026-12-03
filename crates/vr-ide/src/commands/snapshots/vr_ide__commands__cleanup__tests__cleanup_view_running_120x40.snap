@@ -1,15 +1,14 @@
 ---
 source: crates/vr-ide/src/commands/cleanup_tests.rs
-assertion_line: 1293
 expression: t.backend()
 ---
 " /home/user/DEV/shop                                                                                                    "
-" Disk Cleanup                                2/3 docker image rm… · freed so far up to 4.0 GiB · throttled: system busy "
+" Disk Cleanup                                      2/3 docker image rm… · freed so far 4.0 GiB · throttled: system busy "
 " ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────── "
 " Docker: dangling images                                                                                                "
 "   ✓  12 items                                                                                            up to 4.0 GiB "
 "      /usr/bin/docker image prune --force --filter until=168h                                                           "
-"      removed                                                                                                           "
+"      removed · freed 4.0 GiB                                                                                           "
 " Docker: stopped containers                                                                                             "
 "  [ ] web-old (nginx:1.19)                                                                                 size unknown "
 "      /usr/bin/docker container rm 3f2a9c1d0b7e                                                                         "
@@ -39,7 +38,7 @@ expression: t.backend()
 "                                                                                                                        "
 "                                                                                                                        "
 "                                                                                                                        "
-"                                                                                                                        "
+" Freed so far (measured)                                                                                        4.0 GiB "
 " ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────── "
 "  Stop                                                                                                           s stop "
 " /home/user/DEV/shop                                                                                                    "

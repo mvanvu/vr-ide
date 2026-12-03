@@ -30,7 +30,7 @@ use serde_json::{Map, Value};
 use vr_config::CleanupSettings;
 
 use super::{
-    Category, Cx, Item, Listing, Outcome, ProbeErr, Row, ToolEnv, act, display, listed,
+    Category, Cx, Item, Listing, Outcome, ProbeErr, Reading, Row, ToolEnv, act, display, listed,
     log_listings, preselected, probe_for, resolve,
 };
 use crate::cleanup::log::{Log, quote_argv};
@@ -270,6 +270,32 @@ pub fn parse_builder_du(out: &[u8]) -> Result<u64, String> {
         (Some(v), None) => v,
         _ => Err("no single Reclaimable line".into()),
     }
+}
+
+/// The `Type` of `docker system df` whose size a category's removal shrinks.
+pub fn df_type(id: &str) -> Option<&'static str> {
+    match id {
+        DANGLING | TAGGED => Some("Images"),
+        BUILD_CACHE => Some("Build Cache"),
+        STOPPED => Some("Containers"),
+        _ => None,
+    }
+}
+
+/// The `Size` of the one `docker system df --format '{{json .}}'` line of type `kind`. Docker
+/// counts a layer shared by several images once, so the difference of two readings is what a
+/// removal really freed.
+pub fn parse_system_df(out: &[u8], kind: &str) -> Result<u64, String> {
+    let mut found = None;
+    for m in json_lines(out)? {
+        if field(&m, "Type")? == kind {
+            if found.is_some() {
+                return Err(format!("system df: {kind} twice"));
+            }
+            found = Some(size_field(&m)?);
+        }
+    }
+    found.ok_or_else(|| format!("system df: no {kind} line"))
 }
 
 fn os(prog: &Path, args: &[&str]) -> Vec<OsString> {
@@ -777,6 +803,22 @@ impl Category for Docker {
         log.line(now_secs(), &format!("{}: result: {end:?}", item.category));
         end
     }
+
+    /// Docker's own report of the item's kind (`docker system df`, read-only), from the
+    /// endpoint checked again like every other docker child. A docker data root may sit in a
+    /// VM or on another disk, so free space of a local folder would not tell what went.
+    fn reading(&self, cx: &Cx, item: &Item, deadline: Instant) -> Option<Reading> {
+        let kind = df_type(item.category)?;
+        let ep = ready(cx, self.probe_limit, deadline).ok()?;
+        let env = ep.env(cx.env);
+        let pinned = Cx {
+            ctx: cx.ctx,
+            env: &env,
+        };
+        let argv = os(&ep.prog, &["system", "df", "--format", JSON]);
+        let out = probe_for(&pinned, &argv, self.probe_limit, deadline).ok()?;
+        parse_system_df(&out, kind).ok().map(Reading::Used)
+    }
 }
 
 #[cfg(test)]
@@ -817,6 +859,7 @@ case "$*" in
   "ps -a --filter status=exited --filter status=created --format {{json .}}") r=stopped_unsized ;;
   "image ls --filter dangling=false --format {{json .}}") r=tagged ;;
   "ps -a --format {{json .}}") r=all ;;
+  "system df --format {{json .}}") r=system_df ;;
   *) r=action ;;
 esac
 if [ -f "$R/$r.linger" ]; then
@@ -1776,7 +1819,87 @@ exit 0
         );
     }
 
+    /// AC-D3: the freed size of a docker item comes from docker's own `system df`, read
+    /// through the checked endpoint like every probe; it is never an action, and a failing
+    /// or malformed report reads "not measured" (None), never 0.
+    #[test]
+    fn the_reading_is_dockers_own_system_df_of_the_items_kind() {
+        let rig = Rig::new();
+        rig.fixtures();
+        rig.respond(
+            "system_df",
+            concat!(
+                r#"{"Active":"1","Reclaimable":"1.2GB (60%)","Size":"2GB","TotalCount":"3","Type":"Images"}"#,
+                "\n",
+                r#"{"Active":"0","Reclaimable":"12.5MB (100%)","Size":"12.5MB","TotalCount":"1","Type":"Containers"}"#,
+                "\n",
+                r#"{"Active":"0","Reclaimable":"0B","Size":"5GB","TotalCount":"2","Type":"Local Volumes"}"#,
+                "\n",
+                r#"{"Active":"0","Reclaimable":"1.2GB","Size":"1.2GB","TotalCount":"9","Type":"Build Cache"}"#,
+                "\n"
+            ),
+        );
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let mut it = rig.fixtures_tagged_item();
+        let read = |it: &Item| rig.docker.reading(&rig.cx(), it, deadline);
+        assert_eq!(read(&it), Some(Reading::Used(2_000_000_000)));
+        it.category = STOPPED;
+        assert_eq!(read(&it), Some(Reading::Used(12_500_000)));
+        it.category = BUILD_CACHE;
+        assert_eq!(read(&it), Some(Reading::Used(1_200_000_000)));
+        it.category = DANGLING;
+        assert_eq!(read(&it), Some(Reading::Used(2_000_000_000)));
+        // Only `system df` ran, pinned to the checked endpoint; nothing was removed.
+        let ran = rig.lines("argv.log");
+        assert!(
+            ran.iter()
+                .filter(|l| !l.starts_with("context inspect"))
+                .all(|l| l == "system df --format {{json .}}"),
+            "{ran:?}"
+        );
+        assert!(
+            !ran.iter()
+                .any(|l| l.contains("prune") || l.contains(" rm ") || l.contains("volume")),
+            "{ran:?}"
+        );
+        // A report without the kind, a malformed one or a failing docker: not measured.
+        rig.respond("system_df", r#"{"Type":"Images","Size":"lots"}"#);
+        assert_eq!(read(&it), None);
+        rig.respond("system_df", "not json\n");
+        assert_eq!(read(&it), None);
+        rig.respond("system_df", r#"{"Type":"Containers","Size":"1MB"}"#);
+        assert_eq!(read(&it), None, "no Images line");
+        it.category = "pip_cache";
+        assert_eq!(read(&it), None, "not a docker kind");
+    }
+
     // ---- parsing ------------------------------------------------------------------------
+
+    #[test]
+    fn system_df_lines_parse_strictly() {
+        let out = concat!(
+            r#"{"Type":"Images","Size":"1.5GB"}"#,
+            "\n\n",
+            r#"{"Type":"Build Cache","Size":"0B"}"#,
+            "\n"
+        );
+        assert_eq!(parse_system_df(out.as_bytes(), "Images"), Ok(1_500_000_000));
+        assert_eq!(parse_system_df(out.as_bytes(), "Build Cache"), Ok(0));
+        assert!(parse_system_df(out.as_bytes(), "Containers").is_err());
+        let twice = concat!(
+            r#"{"Type":"Images","Size":"1GB"}"#,
+            "\n",
+            r#"{"Type":"Images","Size":"2GB"}"#
+        );
+        assert!(parse_system_df(twice.as_bytes(), "Images").is_err());
+        assert!(parse_system_df(br#"{"Size":"1GB"}"#, "Images").is_err());
+        assert!(parse_system_df(b"\xff", "Images").is_err());
+        assert_eq!(df_type(TAGGED), Some("Images"));
+        assert_eq!(df_type(DANGLING), Some("Images"));
+        assert_eq!(df_type(STOPPED), Some("Containers"));
+        assert_eq!(df_type(BUILD_CACHE), Some("Build Cache"));
+        assert_eq!(df_type("npm_cache"), None);
+    }
 
     #[test]
     fn sizes_dates_ids_and_builder_totals_parse_strictly() {

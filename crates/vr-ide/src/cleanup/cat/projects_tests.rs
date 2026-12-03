@@ -405,6 +405,40 @@ fn a_listed_target_carries_its_age() {
     assert_eq!(age / 86_400, 30, "age {age} s");
 }
 
+/// AC-D3: a project item's reading is the free space where its folder is, read the same way
+/// before and after (the folder's parent survives the removal); an item of another category
+/// or with a broken key is not measured.
+#[test]
+fn the_reading_of_a_project_item_is_the_free_space_at_its_parent() {
+    let rig = Rig::new();
+    let t = rig.cargo("app");
+    let l = rig.scan();
+    let it = one(&l, CARGO, &t).clone();
+    let now = Instant::now();
+    let projects = Projects;
+    *rig.probes.free.lock().unwrap() = Some(7 << 30);
+    assert_eq!(
+        projects.reading(&rig.cx(), &it, now),
+        Some(Reading::Free(7 << 30))
+    );
+    assert_eq!(rig.clean(&it), Outcome::Done);
+    *rig.probes.free.lock().unwrap() = Some(8 << 30);
+    assert_eq!(
+        projects.reading(&rig.cx(), &it, now),
+        Some(Reading::Free(8 << 30)),
+        "read again after the folder is gone"
+    );
+    *rig.probes.free.lock().unwrap() = None;
+    assert_eq!(projects.reading(&rig.cx(), &it, now), None);
+    *rig.probes.free.lock().unwrap() = Some(1);
+    let mut other = it.clone();
+    other.category = "pip_cache";
+    assert_eq!(projects.reading(&rig.cx(), &other, now), None);
+    let mut broken = it.clone();
+    broken.key = "not-a-key".into();
+    assert_eq!(projects.reading(&rig.cx(), &broken, now), None);
+}
+
 #[test]
 fn a_stale_target_of_a_closed_repo_is_listed_checked_and_removed_only_after_confirm() {
     let rig = Rig::new();

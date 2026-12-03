@@ -266,7 +266,8 @@ shows the not-available notice and the welcome screen has no button.
 The view scans first (docker, build output, tool caches) and removes nothing until you confirm.
 In the list: `up` / `down`, `PageUp` / `PageDown`, `Home` / `End` move, `space` checks a row,
 `a` checks or clears the whole category, `Enter` (or **Clean selected…**) asks to remove the
-checked rows, `r` scans again, `Esc` closes (during the scan it also stops the scan). While the
+checked rows, `c` (or **Clean all**) removes every row that can be checked (asking once when some
+may hold data), `r` scans again, `Esc` closes (during the scan it also stops the scan). While the
 removal runs, `s` (or **Stop**, or `Esc`) stops it: the command of the item in progress is ended
 and the rest are not run; the view stays to show the results. The mouse works on the rows and
 the buttons. Chords that act on the document under the view (editing, cursor moves, find) do

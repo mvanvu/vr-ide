@@ -42,8 +42,8 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use super::{
-    Category, Cx, Item, Listing, Outcome, Row, display, exec, listed, log_listings, preselected,
-    resolve,
+    Category, Cx, Item, Listing, Outcome, Reading, Row, display, exec, listed, log_listings,
+    preselected, resolve,
 };
 use crate::cleanup::fsx::{self, Drained, Expect, WalkOpts};
 use crate::cleanup::log::{Log, escape};
@@ -117,6 +117,12 @@ impl Category for Projects {
     fn clean(&self, cx: &Cx, item: &Item, th: &mut Throttle, log: &mut Log) -> Outcome {
         let (in_use, open) = sys_probes(cx);
         clean_with(cx, item, th, log, &sys_env(cx, &in_use, &open))
+    }
+
+    /// Free space of the file system the folder is on, read at its parent (the folder itself is
+    /// gone afterwards; the move aside stays on that file system).
+    fn reading(&self, cx: &Cx, item: &Item, _: Instant) -> Option<Reading> {
+        reading_at(cx, item)
     }
 }
 
@@ -565,6 +571,15 @@ fn key(seen: &Seen, path: &Path) -> Option<String> {
 }
 
 /// The key's dev, ino and path.
+/// [`Category::reading`] of a project item: free bytes where its folder is.
+pub(crate) fn reading_at(cx: &Cx, item: &Item) -> Option<Reading> {
+    if !IDS.contains(&item.category) {
+        return None;
+    }
+    let (_, _, path) = parse_key(&item.key)?;
+    cx.ctx.probes.free_bytes(path.parent()?).map(Reading::Free)
+}
+
 fn parse_key(key: &str) -> Option<(u64, u64, PathBuf)> {
     let mut it = key.splitn(3, ':');
     let dev = it.next()?.parse().ok()?;

@@ -169,6 +169,33 @@ pub trait Category: Sync {
     fn scan(&self, cx: &Cx, th: &mut Throttle, log: &mut Log) -> Vec<Listing>;
     /// Removes one item the user confirmed, inside the throttle's box.
     fn clean(&self, cx: &Cx, item: &Item, th: &mut Throttle, log: &mut Log) -> Outcome;
+    /// A read-only reading taken right before and right after `item` is cleaned, so the run
+    /// reports what really went ([`freed`], AC-D3) rather than the scan's estimate. None: the
+    /// category cannot measure it now (the item then reads "not measured").
+    fn reading(&self, _cx: &Cx, _item: &Item, _deadline: Instant) -> Option<Reading> {
+        None
+    }
+}
+
+/// What [`Category::reading`] measured.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reading {
+    /// Free bytes of the file system that holds the item: it grows by what was freed.
+    Free(u64),
+    /// Bytes the tool itself reports for the item's kind (`docker system df`): it shrinks by
+    /// what was freed.
+    Used(u64),
+}
+
+/// The bytes freed between two readings of the same kind; None when either is missing or they
+/// are of different kinds. Something else writing meanwhile can only make it smaller: a reading
+/// that went the wrong way reads 0, never a negative or wrapped size.
+pub fn freed(before: Option<Reading>, after: Option<Reading>) -> Option<u64> {
+    match (before?, after?) {
+        (Reading::Free(b), Reading::Free(a)) => Some(a.saturating_sub(b)),
+        (Reading::Used(b), Reading::Used(a)) => Some(b.saturating_sub(a)),
+        _ => None,
+    }
 }
 
 // ---- children -------------------------------------------------------------------------------
@@ -667,6 +694,21 @@ pub fn log_listings(log: &mut Log, listings: &[Listing]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// AC-D3: freed bytes come from two readings of one kind; a reading that went the wrong
+    /// way (another writer) reads 0, a missing or mixed pair reads None.
+    #[test]
+    fn freed_is_the_difference_of_two_readings_of_one_kind() {
+        use Reading::{Free, Used};
+        assert_eq!(freed(Some(Free(100)), Some(Free(350))), Some(250));
+        assert_eq!(freed(Some(Used(900)), Some(Used(400))), Some(500));
+        assert_eq!(freed(Some(Free(500)), Some(Free(100))), Some(0));
+        assert_eq!(freed(Some(Used(100)), Some(Used(u64::MAX))), Some(0));
+        assert_eq!(freed(Some(Free(0)), Some(Free(u64::MAX))), Some(u64::MAX));
+        assert_eq!(freed(None, Some(Free(1))), None);
+        assert_eq!(freed(Some(Used(1)), None), None);
+        assert_eq!(freed(Some(Free(1)), Some(Used(1))), None);
+    }
 
     #[test]
     fn the_registry_holds_every_settings_id_once_with_its_owner() {
