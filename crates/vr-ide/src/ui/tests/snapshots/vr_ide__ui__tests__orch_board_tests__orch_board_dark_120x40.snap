@@ -4,7 +4,7 @@ expression: t.backend()
 ---
 " /home/user/DEV/vr-ide                                                  │ AI                                            "
 "                                    │                                   │ Team board · rev 0     Esc closes · ↑↓ scroll "
-"  vr-ide v0.1.0                     │ SYSTEM ─────────────────────────  │ in progress 1  fix 1  queued 18               "
+"  vr-ide v0.0.0-test                │ SYSTEM ─────────────────────────  │ in progress 1  fix 1  queued 18               "
 "  /home/user/DEV/vr-ide             │ CPU                            —  │ No pending question                           "
 "                                    │ CORE —                            │ ID     Task                     Status      R "
 "                                    │ RAM ░░░░░░░░░░░░░░░░░░░░░ —    —  │ P2-1   Board model, markdown p… in progress   "

@@ -1,0 +1,67 @@
+name: Rust setup
+description: >-
+  Installs the Rust toolchain that rust-toolchain.toml pins (minimal profile) and, on request,
+  what scripts/build-server.sh needs: the two musl targets, zig (checked against a pinned
+  sha256) and cargo-zigbuild. Run it after actions/checkout, from the repository root.
+
+inputs:
+  components:
+    description: Extra rustup components, comma separated (for example rustfmt,clippy).
+    required: false
+    default: ''
+  helper-tools:
+    description: "'true' also installs the musl targets, zig and cargo-zigbuild."
+    required: false
+    default: 'false'
+
+runs:
+  using: composite
+  steps:
+    # The version comes from rust-toolchain.toml, so CI and local builds cannot drift apart.
+    - name: Rust toolchain
+      shell: bash
+      env:
+        COMPONENTS: ${{ inputs.components }}
+      run: |
+        set -euo pipefail
+        toolchain=$(sed -n 's/^channel = "\([0-9][0-9.]*\)"$/\1/p' rust-toolchain.toml)
+        [ -n "$toolchain" ] || { echo "::error::rust-toolchain.toml pins no exact version"; exit 1; }
+        args=(--profile minimal --no-self-update)
+        [ -z "$COMPONENTS" ] || args+=(--component "$COMPONENTS")
+        rustup toolchain install "$toolchain" "${args[@]}"
+        echo "RUST_TOOLCHAIN=$toolchain" >>"$GITHUB_ENV"
+
+    # zig: community mirrors first, as ziglang.org asks of automated downloads, then
+    # ziglang.org itself. Any source will do: a file whose sha256 is not the pinned one is
+    # deleted and the next source is tried; nothing unchecked is unpacked.
+    - name: Helper build tools (musl targets, zig, cargo-zigbuild)
+      if: inputs.helper-tools == 'true'
+      shell: bash
+      env:
+        ZIG_VERSION: 0.17.1
+        # sha256 of zig-x86_64-linux-0.17.1.tar.xz (https://ziglang.org/download/index.json).
+        ZIG_SHA256: 3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a
+        CARGO_ZIGBUILD_VERSION: 0.24.1
+      run: |
+        set -euo pipefail
+        rustup target add --toolchain "$RUST_TOOLCHAIN" x86_64-unknown-linux-musl aarch64-unknown-linux-musl
+        name="zig-x86_64-linux-$ZIG_VERSION.tar.xz"
+        file="$RUNNER_TEMP/$name"
+        got=
+        for base in https://pkg.hexops.org/zig https://ziglang.freetls.fastly.net \
+          "https://ziglang.org/download/$ZIG_VERSION"; do
+          if curl -fsSL --proto '=https' --tlsv1.2 --retry 2 --max-time 300 -o "$file" "$base/$name" &&
+            echo "$ZIG_SHA256  $file" | sha256sum --strict --status -c -; then
+            got=$base
+            break
+          fi
+          echo "::warning::zig $ZIG_VERSION from $base: download failed or sha256 differs"
+          rm -f -- "$file"
+        done
+        [ -n "$got" ] || { echo "::error::no source gave zig $ZIG_VERSION with the pinned sha256"; exit 1; }
+        echo "zig $ZIG_VERSION from $got (sha256 checked)"
+        mkdir "$RUNNER_TEMP/zig"
+        tar -xJf "$file" -C "$RUNNER_TEMP/zig" --strip-components=1
+        rm -f -- "$file"
+        echo "$RUNNER_TEMP/zig" >>"$GITHUB_PATH"
+        cargo install cargo-zigbuild --locked --version "$CARGO_ZIGBUILD_VERSION"

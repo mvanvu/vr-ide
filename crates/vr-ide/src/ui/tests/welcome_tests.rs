@@ -157,6 +157,22 @@ fn welcome_snapshots() {
 }
 
 #[test]
+fn the_version_sits_beside_the_name_and_is_dropped_whole_without_room() {
+    let mut app = welcome_app();
+    for (w, h) in [(120, 40), (80, 24), (40, 12)] {
+        let rows = lines(&mut app, w, h);
+        let head = rows.iter().find(|l| l.contains("vr-ide")).expect("header");
+        assert!(head.contains("vr-ide v0.0.0-test"), "{w}x{h}: {head}");
+    }
+    let rows = lines(&mut app, 12, 8).join("\n");
+    assert!(rows.contains("vr-ide"), "{rows}");
+    assert!(
+        !rows.contains("v0."),
+        "version cut instead of dropped:\n{rows}"
+    );
+}
+
+#[test]
 fn welcome_shows_the_dashboard_parts_at_120x40() {
     let mut app = welcome_app();
     let screen = lines(&mut app, 120, 40).join("\n");

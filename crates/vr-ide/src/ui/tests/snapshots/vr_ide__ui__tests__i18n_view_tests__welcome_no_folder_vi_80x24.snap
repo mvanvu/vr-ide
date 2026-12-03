@@ -4,7 +4,7 @@ expression: t.backend()
 ---
 "                                                                                "
 "                                        │                                       "
-"  vr-ide v0.1.0                         │ HỆ THỐNG ───────────────────────────  "
+"  vr-ide v0.0.0-test                    │ HỆ THỐNG ───────────────────────────  "
 "  Chưa mở thư mục nào                   │ CPU ▃▃▄▂▅▅▅▃▂▅▂▃▂▅▅▃▅▄▄▅▃▅▅▂▃▂▅  37%  "
 "   + Không gian làm việc   shift+f1     │ CORE 0▄ 1▂ 2▅ 3▂ 4▇ 5▃ 6▃ 7▄          "
 "   + Phiên AI   ctrl+f12                │ RAM ████████░░░░░░ 9.4/15.5 GiB  61%  "

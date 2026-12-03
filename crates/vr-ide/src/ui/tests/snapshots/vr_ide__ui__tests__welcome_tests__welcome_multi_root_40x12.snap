@@ -3,7 +3,7 @@ source: crates/vr-ide/src/ui/tests/welcome_tests.rs
 expression: t.backend()
 ---
 " shop, web, docs                        "
-" vr-ide v0.1.0  3 folders               "
+" vr-ide v0.0.0-test  3 folders          "
 " Thứ Tư 01/01/2025  ÂL 2/12/2024        "
 "  + AI session   ctrl+f12               "
 " CPU ▅▃▃▃▄▂▅▅▅▃▂▅▂▃▂▅▅▃▅▄▄▅▃▅▅▂▃▂▅  37% "

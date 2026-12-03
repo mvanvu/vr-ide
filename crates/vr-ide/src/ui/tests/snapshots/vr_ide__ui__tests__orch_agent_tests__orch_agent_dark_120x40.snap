@@ -4,7 +4,7 @@ expression: t.backend()
 ---
 " /home/user/DEV/vr-ide                                                  │ AI                                            "
 "                                    │                                   │ Agent 1/1     Esc back · ←→ agent · ↑↓ scroll "
-"  vr-ide v0.1.0                     │ SYSTEM ─────────────────────────  │ state done  role developer  task P2-13        "
+"  vr-ide v0.0.0-test                │ SYSTEM ─────────────────────────  │ state done  role developer  task P2-13        "
 "  /home/user/DEV/vr-ide             │ CPU                            —  │ model claude-opus-4-1-20250805                "
 "                                    │ CORE —                            │ event  init claude-opus-4-1-20250805          "
 "                                    │ RAM ░░░░░░░░░░░░░░░░░░░░░ —    —  │ event  (thinking)                             "

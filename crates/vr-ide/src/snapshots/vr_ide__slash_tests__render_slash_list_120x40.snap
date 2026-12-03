@@ -4,7 +4,7 @@ expression: t.backend()
 ---
 " /home/user/DEV/shop                                                                                                    "
 "                        ┌ Command Palette ─────────────────────────────────────────────────────┐                        "
-"  vr-ide v0.1.0         │> /                                                                   │──────────────────────  "
+"  vr-ide v0.0.0-test    │> /                                                                   │──────────────────────  "
 "  /home/user/DEV/shop   │ /save-as [path]  Save under another name (no path: the Save As prom… │                  58 s  "
 "                        │ /reload-file  Reload the file from disk                              │                        "
 "                        │ /rename <name>  Rename the file on disk (the tab follows)            │                        "

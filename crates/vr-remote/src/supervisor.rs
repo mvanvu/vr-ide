@@ -266,6 +266,8 @@ fn judge(e: ConnectError) -> Next {
         // Lasting: nothing changes without the user.
         e @ (ConnectError::NoHelperBuild
         | ConnectError::HelperFileMismatch
+        | ConnectError::PackageHelperMismatch
+        | ConnectError::ExeReplaced
         | ConnectError::DownloadOff
         | ConnectError::DownloadMismatch
         | ConnectError::NoCurl

@@ -70,6 +70,35 @@ fn nothing_ran(h: &Host) {
     );
 }
 
+/// The `[[build]]` entries of a helper manifest in the layout scripts/build-server.sh writes
+/// (dist/server/manifest.toml, server-release.toml), as (triple, sha256, size) sorted by triple.
+fn manifest_builds(path: &Path) -> Vec<(String, [u8; 32], u64)> {
+    let text = fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    let mut out: Vec<_> = text
+        .split("[[build]]")
+        .skip(1)
+        .map(|entry| {
+            let field = |key: &str| {
+                entry
+                    .lines()
+                    .find_map(|l| l.trim().strip_prefix(key)?.trim_start().strip_prefix('='))
+                    .map(|v| v.trim().trim_matches('"').to_owned())
+                    .unwrap_or_else(|| panic!("{}: a build without {key}", path.display()))
+            };
+            let hex = field("sha256");
+            assert_eq!(hex.len(), 64, "{}: sha256 {hex}", path.display());
+            let mut sha256 = [0u8; 32];
+            for (i, byte) in sha256.iter_mut().enumerate() {
+                *byte = u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).expect("hex sha256");
+            }
+            let size = field("size").parse().expect("size");
+            (field("triple"), sha256, size)
+        })
+        .collect();
+    out.sort();
+    out
+}
+
 #[test]
 fn e2e_install_app_carries_the_dist_hashes_and_the_helper_is_static() {
     let Some(b) = need!("e2e_install_app_carries_the_dist_hashes_and_the_helper_is_static") else {
@@ -80,24 +109,54 @@ fn e2e_install_app_carries_the_dist_hashes_and_the_helper_is_static() {
         let p = common::dist_dir().join(t).join("vr-server");
         assert!(p.is_file(), "{} built", p.display());
     }
-    if manifest_origin() == "dist/server/manifest.toml" {
-        let c = compiled_builds()
-            .iter()
-            .find(|c| c.triple == b.triple)
-            .expect("local triple compiled in");
-        assert_eq!((c.sha256, c.size), (b.sha256, b.size));
-    } else {
-        // Without the dist manifest the hashes the app carries were not checked against this
-        // build: the case fails like a missing build.
-        common::cannot_run(
-            "e2e_install_app_carries_the_dist_hashes_and_the_helper_is_static",
-            &format!(
-                "compiled table comes from {}, not dist/server/manifest.toml",
-                manifest_origin()
-            ),
+    let dist_manifest = || manifest_builds(&common::dist_dir().join("manifest.toml"));
+    let dist = match manifest_origin() {
+        "dist/server/manifest.toml" => dist_manifest(),
+        // D229: master records the release manifest of the current version, and build.rs
+        // compiles a dist build that reproduces the released bytes under that origin. It says
+        // the same as the dist manifest only when it names exactly these builds.
+        "server-release.toml" => {
+            let dist = dist_manifest();
+            let release =
+                manifest_builds(&Path::new(env!("CARGO_MANIFEST_DIR")).join("server-release.toml"));
+            assert_eq!(
+                release, dist,
+                "server-release.toml names the builds of dist/server/manifest.toml"
+            );
+            dist
+        }
+        other => {
+            // Any other origin was not checked against this build: the case fails like a
+            // missing build.
+            common::cannot_run(
+                "e2e_install_app_carries_the_dist_hashes_and_the_helper_is_static",
+                &format!(
+                    "compiled table comes from {other}, not dist/server/manifest.toml or a \
+                     server-release.toml equal to it"
+                ),
+            );
+            return;
+        }
+    };
+    let mut compiled: Vec<_> = compiled_builds()
+        .iter()
+        .map(|c| (c.triple.to_owned(), c.sha256, c.size))
+        .collect();
+    compiled.sort();
+    assert_eq!(compiled, dist, "the app carries exactly the dist manifest");
+    for (triple, sha256, size) in &dist {
+        let bytes = fs::read(common::dist_dir().join(triple).join("vr-server")).expect("read");
+        assert_eq!(
+            (sha(&bytes), bytes.len() as u64),
+            (*sha256, *size),
+            "{triple}"
         );
-        return;
     }
+    let c = compiled_builds()
+        .iter()
+        .find(|c| c.triple == b.triple)
+        .expect("local triple compiled in");
+    assert_eq!((c.sha256, c.size), (b.sha256, b.size));
     let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/build-server.sh");
     let out = Command::new("bash")
         .arg(&script)

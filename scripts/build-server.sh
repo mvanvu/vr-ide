@@ -10,8 +10,9 @@
 #                                      refuse <file> unless it is a static, stripped ELF
 #   scripts/build-server.sh --release  the same build, then dist/release/vr-server-<triple>,
 #                                      dist/release/SHA256SUMS and a rewritten
-#                                      crates/vr-remote/server-release.toml; prints the publish
-#                                      steps and runs none of them
+#                                      crates/vr-remote/server-release.toml; publishes nothing
+#                                      (.github/workflows/release.yml runs it to publish a
+#                                      release: packaging/get/RELEASING.md)
 #
 # Needs zig and cargo-zigbuild: maintainers and the team only, never users (D34).
 # Test overrides: VR_SERVER_DIST (default <repo>/dist), VR_SERVER_RELEASE_MANIFEST (default
@@ -23,7 +24,6 @@ repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 dist="${VR_SERVER_DIST:-$repo/dist}"
 release_manifest="${VR_SERVER_RELEASE_MANIFEST:-$repo/crates/vr-remote/server-release.toml}"
 triples=(x86_64-unknown-linux-musl aarch64-unknown-linux-musl)
-release_url="https://github.com/mvanvu/vr-ide/releases"
 
 usage() {
   cat <<'EOF'
@@ -31,7 +31,7 @@ usage: scripts/build-server.sh [--check | --release | --check-binary <file>]
   (none)     build the helper for both musl triples into dist/server/ with its manifest
   --check    verify dist/ against its manifests (no build)
   --check-binary <file>  refuse <file> unless it is a static, stripped ELF
-  --release  build, write dist/release/ and crates/vr-remote/server-release.toml, print publish steps
+  --release  build, write dist/release/ and crates/vr-remote/server-release.toml (publishes nothing)
 EOF
 }
 
@@ -281,17 +281,10 @@ Release files for v$version (all from this one build):
   $dist/release/SHA256SUMS
   $release_manifest (rewritten)
 
-Next steps. This script runs none of them: publishing is up to you.
-  1. git add crates/vr-remote/server-release.toml
-     git commit -m "Release the remote helper for v$version"
-  2. git tag v$version && git push origin HEAD v$version
-  3. Upload the three files above to the v$version release, e.g.
-     gh release create v$version dist/release/vr-server-${triples[0]} \\
-       dist/release/vr-server-${triples[1]} dist/release/SHA256SUMS
-     ($release_url/tag/v$version)
-  4. Then build or publish the app from that commit. It carries these hashes as release hashes
-     (also when built in this checkout while dist/ still holds this build) and downloads the
-     helper of its own version from that release when none is installed beside it.
+An app built in this checkout while dist/ still holds this build carries these hashes as release
+hashes. Releases are published by .github/workflows/release.yml, which runs this same build,
+uploads the helpers and commits the manifest to master itself: see packaging/get/RELEASING.md.
+Do not commit this manifest or upload these files by hand.
 EOF
 }
 

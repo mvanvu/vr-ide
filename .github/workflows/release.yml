@@ -1,0 +1,410 @@
+name: release
+
+# On a version tag: test, build the .deb and publish a GitHub Release with
+#   vr-ide_<version>-1_amd64.deb, vr-ide-install.sh,
+#   SHA256SUMS (of those two) and SHA256SUMS.asc (detached, armored signature),
+#   a signed flat apt repository for that .deb: Packages, Packages.gz,
+#   Release, InRelease, Release.gpg (packaging/apt/build-flat-repo.sh),
+#   and the remote helpers vr-server-x86_64-unknown-linux-musl and
+#   vr-server-aarch64-unknown-linux-musl.
+# Users install with vr-ide-install.sh from the latest release (README >
+# Install); it installs only what SHA256SUMS.asc vouches for. The package's
+# apt source points at releases/latest/download/, so `apt upgrade` installs
+# what the latest release's InRelease vouches for. The helpers are the files
+# the package ships in /usr/share/vr-ide/server/; an app of this version that
+# finds none beside it downloads releases/download/v<version>/vr-server-<triple>
+# (crates/vr-remote/src/fetch.rs) and keeps it only when its SHA-256 and size
+# equal the values compiled into the app, so no checksum file is published for
+# them. After the release is out, record-manifest commits the helpers' release
+# manifest (crates/vr-remote/server-release.toml) to master, so from-source
+# builds of this version can download them too (D229).
+#
+# Needs the secret APT_GPG_PRIVATE_KEY (armored secret key whose fingerprint
+# matches packaging/apt/vr-ide.asc) and, if that key has one,
+# APT_GPG_PASSPHRASE, both in the GitHub environment apt-release: only the
+# publish job names that environment, so no other job or workflow can read
+# them, and the environment rules (v* tags, owner review) gate the publish.
+# A tag whose commit is not on master is refused before anything is built.
+# Setup and key renewal: packaging/get/RELEASING.md.
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  # The whole test workflow (lint, cargo test, remote_guard) on the tagged
+  # commit, beside the build: publish needs both.
+  test:
+    permissions:
+      contents: read
+    uses: ./.github/workflows/test.yml
+
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    # No secrets and a read-only token: everything that compiles or runs
+    # project code happens here.
+    permissions:
+      contents: read
+    env:
+      CARGO_INCREMENTAL: 0
+      CARGO_TERM_COLOR: never
+    outputs:
+      deb: ${{ steps.deb.outputs.deb }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Refuse a tag that is not on master
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          git fetch --no-tags origin +refs/heads/master:refs/remotes/origin/master
+          git merge-base --is-ancestor "$GITHUB_SHA" origin/master ||
+            { echo "::error::tag $TAG points at $GITHUB_SHA, which is not on master"; exit 1; }
+
+      # Before the long build: the .deb, the helpers' release manifest and the
+      # download URL compiled into the app all carry the workspace version.
+      - name: Check the tag against the workspace version
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          [[ $TAG =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::tag $TAG is not vMAJOR.MINOR.PATCH"; exit 1; }
+          version=$(awk '/^\[workspace\.package\]/ { p = 1; next } /^\[/ { p = 0 }
+            p && /^version = / { v = $3; gsub(/"/, "", v); print v; exit }' Cargo.toml)
+          [ "$version" = "${TAG#v}" ] ||
+            { echo "::error::Cargo.toml has version $version, tag $TAG needs ${TAG#v} (bump the workspace version)"; exit 1; }
+
+      # gpg, gpgv, wget, curl: tests/get/run.sh. apt-utils (apt-ftparchive):
+      # tests/apt/run.sh. desktop-file-utils, shellcheck: tests/deb/run.sh.
+      - name: Install tools
+        run: |
+          set -euo pipefail
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends gpg gpgv shellcheck wget curl apt-utils \
+            desktop-file-utils xz-utils
+
+      # The pinned toolchain, and zig (sha256-checked) + cargo-zigbuild + the
+      # musl targets for scripts/build-server.sh.
+      - uses: ./.github/actions/rust-setup
+        with:
+          helper-tools: 'true'
+
+      - name: Install cargo-deb
+        run: cargo install cargo-deb --locked --version 3.8.0
+
+      # --release builds the helpers into dist/server/ (packaged by cargo deb)
+      # and dist/release/vr-server-<triple> (the release assets), and rewrites
+      # crates/vr-remote/server-release.toml in this checkout only: the app
+      # built next compiles these hashes as the release hashes of this version
+      # (crates/vr-remote/build.rs), so the packaged binary, the packaged
+      # helpers and the published helpers belong together. The record-manifest
+      # job commits that file to master once the release is out (D229).
+      # A release manifest committed for this version must be what this build
+      # writes: a checkout of the tag compiles it, and its apps could never
+      # download helpers that differ from it.
+      - name: Build the remote helpers
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          manifest=crates/vr-remote/server-release.toml
+          committed=$(awk '/^version = / { v = $3; gsub(/"/, "", v); print v; exit }' "$manifest")
+          scripts/build-server.sh --release
+          if [ "$committed" = "${TAG#v}" ] && ! git diff --quiet -- "$manifest"; then
+            echo "::error::$manifest is committed for ${TAG#v} with other helper hashes than this build; leave it out of the release commit (packaging/get/RELEASING.md)"
+            exit 1
+          fi
+          mkdir -p "$RUNNER_TEMP/manifest"
+          cp -- "$manifest" "$RUNNER_TEMP/manifest/server-release.toml"
+          {
+            echo "### crates/vr-remote/server-release.toml for ${TAG#v}"
+            echo
+            echo '```toml'
+            cat -- "$manifest"
+            echo '```'
+          } >>"$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: server-release
+          path: ${{ runner.temp }}/manifest/server-release.toml
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Build the .deb
+        id: deb
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          cargo deb -p vr-ide --locked 2>&1 | tee "$RUNNER_TEMP/cargo-deb.log"
+          shopt -s nullglob
+          debs=(target/debian/vr-ide_*_amd64.deb)
+          [ "${#debs[@]}" -eq 1 ] || { echo "::error::expected one .deb, found ${#debs[@]}"; exit 1; }
+          want="vr-ide_${TAG#v}-1_amd64.deb"
+          [ "$(basename "${debs[0]}")" = "$want" ] ||
+            { echo "::error::built $(basename "${debs[0]}"), tag $TAG needs $want (bump the workspace version)"; exit 1; }
+          echo "deb=$want" >>"$GITHUB_OUTPUT"
+
+      - name: Package and install script tests
+        env:
+          DEB: target/debian/${{ steps.deb.outputs.deb }}
+        run: |
+          set -euo pipefail
+          VR_IDE_DEB_STRICT=1 bash tests/deb/run.sh "$DEB" --build-log "$RUNNER_TEMP/cargo-deb.log"
+          bash tests/get/run.sh
+          bash tests/apt/run.sh "$DEB"
+
+      - name: Collect the release files
+        env:
+          DEB: target/debian/${{ steps.deb.outputs.deb }}
+        run: |
+          set -euo pipefail
+          REL="$RUNNER_TEMP/release"
+          mkdir -p "$REL" "$RUNNER_TEMP/unpacked"
+          dpkg-deb -x "$DEB" "$RUNNER_TEMP/unpacked"
+          for t in x86_64-unknown-linux-musl aarch64-unknown-linux-musl; do
+            # The helper apps download must be the one the package ships
+            # (tests/deb/run.sh proved the packaged binary carries its hash).
+            cmp -- "dist/release/vr-server-$t" "$RUNNER_TEMP/unpacked/usr/share/vr-ide/server/$t/vr-server" ||
+              { echo "::error::dist/release/vr-server-$t is not the helper packaged in the .deb"; exit 1; }
+            cp -- "dist/release/vr-server-$t" "$REL/"
+          done
+          cp -- "$DEB" packaging/get/vr-ide-install.sh "$REL/"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release
+          path: ${{ runner.temp }}/release/
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    needs: [test, build]
+    runs-on: ubuntu-24.04
+    # Secrets come from this environment only; its rules allow v* tags and
+    # need the owner's approval.
+    environment: apt-release
+    timeout-minutes: 15
+    permissions:
+      contents: write # create the release and upload its files
+    concurrency:
+      group: publish-release
+      cancel-in-progress: false
+    steps:
+      # Only for packaging/apt/vr-ide.asc and packaging/apt/build-flat-repo.sh;
+      # gh uses GH_TOKEN, not git.
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release
+          path: ${{ runner.temp }}/release
+
+      - name: Install tools
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends gpg gpgv apt-utils
+
+      # Never add `set -x` or echo the key variables in this step.
+      - name: Write and sign SHA256SUMS and the apt repository
+        env:
+          APT_GPG_PRIVATE_KEY: ${{ secrets.APT_GPG_PRIVATE_KEY }}
+          APT_GPG_PASSPHRASE: ${{ secrets.APT_GPG_PASSPHRASE }}
+          DEB: ${{ needs.build.outputs.deb }}
+        run: |
+          set -euo pipefail
+          [ -n "$APT_GPG_PRIVATE_KEY" ] || { echo "::error::secret APT_GPG_PRIVATE_KEY is not set"; exit 1; }
+          REL="$RUNNER_TEMP/release"
+          expected=("$DEB" vr-ide-install.sh vr-server-x86_64-unknown-linux-musl vr-server-aarch64-unknown-linux-musl)
+          for f in "${expected[@]}"; do
+            [ -f "$REL/$f" ] || { echo "::error::missing release file $f; got: $(ls "$REL")"; exit 1; }
+          done
+          [ "$(find "$REL" -mindepth 1 | wc -l)" = "${#expected[@]}" ] ||
+            { echo "::error::unexpected release files: $(ls "$REL")"; exit 1; }
+          umask 077
+          GNUPGHOME=$(mktemp -d "$RUNNER_TEMP/gnupg.XXXXXX")
+          export GNUPGHOME
+          cleanup() {
+            gpgconf --kill gpg-agent || true
+            rm -rf -- "$GNUPGHOME"
+          }
+          trap cleanup EXIT
+          printf '%s\n' "$APT_GPG_PRIVATE_KEY" | gpg --batch --quiet --import
+          unset APT_GPG_PRIVATE_KEY
+          # Sign only with the key the install script and the package pin.
+          gpg --batch --yes --dearmor --output "$GNUPGHOME/pinned.gpg" packaging/apt/vr-ide.asc
+          FPR=$(gpg --batch --show-keys --with-colons "$GNUPGHOME/pinned.gpg" | awk -F: '/^fpr/ { print $10; exit }')
+          [ "$FPR" = 2C30E91F97E5A566BEFF373736C30B9165329B85 ] ||
+            { echo "::error::packaging/apt/vr-ide.asc is not the release key"; exit 1; }
+          gpg --batch --with-colons --list-secret-keys -- "$FPR" >/dev/null 2>&1 ||
+            { echo "::error::APT_GPG_PRIVATE_KEY is not the key of packaging/apt/vr-ide.asc"; exit 1; }
+          umask 022
+          # The install script wants exactly the .deb and itself in SHA256SUMS.
+          (cd "$REL" && sha256sum -- "$DEB" vr-ide-install.sh >SHA256SUMS)
+          # Loopback mode with the passphrase (empty when unset) on a pipe:
+          # never a prompt, and a wrong or missing passphrase fails.
+          printf '%s' "${APT_GPG_PASSPHRASE:-}" |
+            gpg --batch --yes --no-tty --pinentry-mode loopback --passphrase-fd 0 \
+              --local-user "$FPR!" --armor --detach-sign --output "$REL/SHA256SUMS.asc" "$REL/SHA256SUMS"
+          # What the install script checks: the signature with the pinned key
+          # alone, then the hashes.
+          PINNED="$GNUPGHOME/pinned.gpg"
+          mkdir -m 700 "$GNUPGHOME/verify"
+          GNUPGHOME="$GNUPGHOME/verify" gpgv --keyring "$PINNED" "$REL/SHA256SUMS.asc" "$REL/SHA256SUMS"
+          (cd "$REL" && sha256sum --strict -c SHA256SUMS)
+          # The flat apt repository the package's source reads (same key, same
+          # passphrase pipe); the script checks both signatures with the pinned
+          # key before writing Packages, Packages.gz, Release, InRelease and
+          # Release.gpg beside the .deb.
+          APT_GPG_KEY="$FPR" bash packaging/apt/build-flat-repo.sh "$REL/$DEB" "$REL"
+          unset APT_GPG_PASSPHRASE
+          [ "$(find "$REL" -mindepth 1 | wc -l)" = 11 ] ||
+            { echo "::error::unexpected release files: $(ls "$REL")"; exit 1; }
+
+      - name: Publish the GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          DEB: ${{ needs.build.outputs.deb }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/release"
+          files=("$DEB" vr-ide-install.sh SHA256SUMS SHA256SUMS.asc vr-server-x86_64-unknown-linux-musl vr-server-aarch64-unknown-linux-musl Packages Packages.gz Release InRelease Release.gpg)
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            # A re-run over an existing release. Assets are replaced one by one,
+            # so every file whose hash someone else already pins must stay the
+            # same bytes: the .deb (Packages, Packages.gz and the old and new
+            # InRelease then list the same hashes, and no apt client sees a
+            # mismatch at any point) and the helpers (the published .deb's
+            # binary carries their hashes). A rebuild (a full workflow re-run)
+            # differs and is refused: re-run only this job, which reuses the
+            # build artifact, or bump the version (packaging/get/RELEASING.md).
+            assets=$(gh release view "$TAG" --json assets --jq '.assets[].name')
+            mkdir -p "$RUNNER_TEMP/published"
+            for f in "$DEB" vr-server-x86_64-unknown-linux-musl vr-server-aarch64-unknown-linux-musl; do
+              if grep -qxF -- "$f" <<<"$assets"; then
+                gh release download "$TAG" --pattern "$f" --dir "$RUNNER_TEMP/published" --clobber
+                cmp -s -- "$RUNNER_TEMP/published/$f" "$f" ||
+                  { echo "::error::$TAG already publishes a different $f; re-run only the publish job, or bump the version"; exit 1; }
+              fi
+            done
+            # A draft (an earlier run stopped between creating the release and
+            # publishing it) is published below, once every file is up.
+            draft=$(gh release view "$TAG" --json isDraft --jq .isDraft)
+            # InRelease last: it never names a file that is not uploaded yet.
+            gh release upload "$TAG" "$DEB" vr-ide-install.sh SHA256SUMS SHA256SUMS.asc \
+              vr-server-x86_64-unknown-linux-musl vr-server-aarch64-unknown-linux-musl Packages Packages.gz --clobber
+            gh release upload "$TAG" Release Release.gpg --clobber
+            gh release upload "$TAG" InRelease --clobber
+            if [ "$draft" = true ]; then
+              gh release edit "$TAG" --draft=false --latest
+            fi
+          else
+            gh release create "$TAG" "${files[@]}" --verify-tag --title "vr-ide ${TAG#v}" \
+              --notes "Install: see README.md (Install). Update: sudo apt update && sudo apt upgrade, or vr-ide-update. SHA256SUMS and the apt repository (InRelease) are signed with the key in packaging/apt/vr-ide.asc. vr-server-<triple> is the remote helper of this version; vr-ide uses a downloaded copy only when its SHA-256 equals the value compiled into the app."
+          fi
+          # Users and apt read releases/latest/download/: green only when this
+          # release is published and is the latest one.
+          [ "$(gh release view "$TAG" --json isDraft --jq .isDraft)" = false ] ||
+            { echo "::error::$TAG is still a draft"; exit 1; }
+          latest=$(gh api "repos/$GH_REPO/releases/latest" --jq .tag_name)
+          [ "$latest" = "$TAG" ] ||
+            { echo "::error::$TAG is published but the latest release is $latest"; exit 1; }
+
+  # D229: the release manifest is recorded by code, not by hand. After the
+  # release is out, commit the server-release.toml this build wrote to master
+  # (GitHub contents API, only that file), so a from-source build of this
+  # version on master compiles these hashes and can download the helpers. Same
+  # environment as publish: the owner approves it, and it runs no project code.
+  record-manifest:
+    needs: [build, publish]
+    runs-on: ubuntu-24.04
+    environment: apt-release
+    timeout-minutes: 10
+    permissions:
+      contents: write # commit one file to master
+    concurrency:
+      group: record-manifest
+      cancel-in-progress: false
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: server-release
+          path: ${{ runner.temp }}/manifest
+
+      # The manifest must name this version and exactly the two helpers, each
+      # with the sha256 and size of the asset now published on the release.
+      - name: Check the manifest against the published helpers
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          M="$RUNNER_TEMP/manifest/server-release.toml"
+          version=$(awk '/^version = / { v = $3; gsub(/"/, "", v); print v; exit }' "$M")
+          [ "$version" = "${TAG#v}" ] || { echo "::error::manifest is for version '$version', not ${TAG#v}"; exit 1; }
+          entries=$(awk '
+            /^\[\[build\]\]/ { if (n) print t, h, s; n = 1; t = h = s = "-"; next }
+            n && /^triple = / { t = $3; gsub(/"/, "", t) }
+            n && /^sha256 = / { h = $3; gsub(/"/, "", h) }
+            n && /^size = / { s = $3 }
+            END { if (n) print t, h, s }' "$M")
+          [ "$(printf '%s\n' "$entries" | grep -c .)" = 2 ] ||
+            { echo "::error::manifest lists $(printf '%s\n' "$entries" | grep -c .) helpers, want 2"; exit 1; }
+          mkdir -p "$RUNNER_TEMP/published"
+          for t in x86_64-unknown-linux-musl aarch64-unknown-linux-musl; do
+            gh release download "$TAG" --pattern "vr-server-$t" --dir "$RUNNER_TEMP/published" --clobber
+            f="$RUNNER_TEMP/published/vr-server-$t"
+            got="$(sha256sum -- "$f" | cut -d' ' -f1) $(stat -c %s -- "$f")"
+            want=$(printf '%s\n' "$entries" | awk -v t="$t" '$1 == t { print $2, $3 }')
+            [ "$got" = "$want" ] ||
+              { echo "::error::published vr-server-$t is '$got', the manifest says '$want'"; exit 1; }
+            echo "ok vr-server-$t $got"
+          done
+
+      # Only forward: a manifest of a newer version on master is never
+      # replaced, and the same version is written only when it is unchanged.
+      - name: Commit server-release.toml to master
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          path=crates/vr-remote/server-release.toml
+          M="$RUNNER_TEMP/manifest/server-release.toml"
+          ver=${TAG#v}
+          sha=$(gh api "repos/$GH_REPO/contents/$path?ref=master" --jq .sha)
+          gh api "repos/$GH_REPO/contents/$path?ref=master" --jq .content | base64 -d >"$RUNNER_TEMP/master.toml"
+          on_master=$(awk '/^version = / { v = $3; gsub(/"/, "", v); print v; exit }' "$RUNNER_TEMP/master.toml")
+          if cmp -s -- "$RUNNER_TEMP/master.toml" "$M"; then
+            echo "master already records the helpers of $ver"
+            exit 0
+          fi
+          if [ "$on_master" = "$ver" ]; then
+            echo "::error::master records other helper hashes for $ver; not replacing them"
+            exit 1
+          fi
+          if [ -n "$on_master" ] && [ "$(printf '%s\n%s\n' "$on_master" "$ver" | sort -V | tail -n 1)" != "$ver" ]; then
+            echo "::error::master records the helpers of $on_master, newer than $ver; not replacing them"
+            exit 1
+          fi
+          gh api -X PUT "repos/$GH_REPO/contents/$path" \
+            -f message="Release the remote helper for v$ver" \
+            -f content="$(base64 -w0 -- "$M")" \
+            -f sha="$sha" \
+            -f branch=master \
+            --jq '"committed " + .commit.sha'

@@ -4,7 +4,7 @@ expression: t.backend()
 ---
 " /home/user/DEV/vr-ide                                                  │ 1 claude  2 claude@work ◆  3 codex  4 new x   "
 "                                    │                                   │                                               "
-"  vr-ide v0.1.0                     │ SYSTEM ─────────────────────────  │ Choose a folder                               "
+"  vr-ide v0.0.0-test                │ SYSTEM ─────────────────────────  │ Choose a folder                               "
 "  /home/user/DEV/vr-ide             │ CPU                            —  │                                               "
 "                                    │ CORE —                            │ claude@work                                   "
 "                                    │ RAM ░░░░░░░░░░░░░░░░░░░░░ —    —  │   vr-ide                /home/user/DEV/vr-ide "

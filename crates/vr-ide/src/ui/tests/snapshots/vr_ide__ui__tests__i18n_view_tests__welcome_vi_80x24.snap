@@ -4,7 +4,7 @@ expression: t.backend()
 ---
 " /home/user/DEV/shop                                                            "
 "                                        │                                       "
-"  vr-ide v0.1.0                         │ HỆ THỐNG ───────────────────────────  "
+"  vr-ide v0.0.0-test                    │ HỆ THỐNG ───────────────────────────  "
 "  /home/user/DEV/shop                   │ CPU ▃▃▄▂▅▅▅▃▂▅▂▃▂▅▅▃▅▄▄▅▃▅▅▂▃▂▅  37%  "
 "  main · 1,284 tệp                      │ CORE 0▄ 1▂ 2▅ 3▂ 4▇ 5▃ 6▃ 7▄          "
 "                                        │ RAM ████████░░░░░░ 9.4/15.5 GiB  61%  "

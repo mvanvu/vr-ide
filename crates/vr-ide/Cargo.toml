@@ -1,6 +1,8 @@
 [package]
 name = "vr-ide"
 version.workspace = true
+# Also the Debian package summary (cargo-deb reads it from here only).
+description = "Lightweight, non-modal IDE with its own window and a terminal mode"
 edition.workspace = true
 license.workspace = true
 
@@ -50,3 +52,54 @@ vr-fs = { workspace = true, features = ["test-util"] }
 vr-core = { workspace = true, features = ["test-util"] }
 insta.workspace = true
 tempfile.workspace = true
+
+# Debian package (`cargo deb -p vr-ide`, cargo-deb 3.8.0); tests/deb/run.sh checks the result.
+# Asset sources are relative to this crate. The helpers come from scripts/build-server.sh, which
+# must run before the package build: the binary carries their sha256 (crates/vr-remote/build.rs)
+# and refuses a packaged helper whose bytes differ.
+[package.metadata.deb]
+name = "vr-ide"
+revision = "1"
+# No personal address: the project page is the contact point.
+maintainer = "vr-ide project <https://github.com/mvanvu/vr-ide>"
+# A complete DEP-5 file (MIT text + the vendored grammars) used verbatim.
+license-file = "../../packaging/deb/copyright"
+section = "editors"
+priority = "optional"
+# The window loads its X11 / Wayland libraries at run time (winit, softbuffer: dlopen), so
+# dpkg-shlibdeps ($auto) cannot see them; they are listed here by the sonames the binary opens.
+depends = "$auto, libx11-6, libx11-xcb1, libxcursor1, libxi6, libxkbcommon0, libxkbcommon-x11-0, libwayland-client0"
+# Git panel, SSH / remote workspace and the agent login's browser opener (xdg-open) run these
+# programs; the window prefers DejaVu Sans Mono.
+recommends = "git, openssh-client, fonts-dejavu-core, xdg-utils"
+extended-description = """\
+A lightweight, non-modal IDE written in Rust: a tabbed editor next to a file \
+explorer, find and replace, project search, a command palette, an integrated \
+terminal, Git, SSH sessions and remote workspaces. It opens its own window on \
+X11 or Wayland and runs in the terminal otherwise (vr-ide --tui).
+.
+The package adds an apt source for the project's signed release repository, \
+so 'apt update && apt upgrade' installs new releases."""
+maintainer-scripts = "../../packaging/deb/"
+assets = [
+    ["target/release/vr-ide", "usr/bin/", "755"],
+    # Same file as the release install script: updates to the latest release.
+    ["../../packaging/get/vr-ide-install.sh", "usr/bin/vr-ide-update", "755"],
+    # Remote helpers, uploaded to the server on connect (never run here): where
+    # crates/vr-remote/src/builds.rs looks first (<exe dir>/../share/vr-ide/server/<triple>/).
+    ["../../dist/server/x86_64-unknown-linux-musl/vr-server", "usr/share/vr-ide/server/x86_64-unknown-linux-musl/vr-server", "644"],
+    ["../../dist/server/aarch64-unknown-linux-musl/vr-server", "usr/share/vr-ide/server/aarch64-unknown-linux-musl/vr-server", "644"],
+    # App menu entry: what `vr-ide --install-desktop` writes for /usr/bin/vr-ide, without the
+    # per-user marker line (tests/deb/run.sh compares them). Same file id, so a per-user entry
+    # from an earlier --install-desktop overrides it instead of adding a second one.
+    ["../../packaging/deb/vr-ide.desktop", "usr/share/applications/", "644"],
+    ["../../assets/vr-ide.svg", "usr/share/icons/hicolor/scalable/apps/", "644"],
+    # apt source and its key: postinst copies the source into /etc/apt/sources.list.d, postrm
+    # removes it; the key is used only through Signed-By. vr-ide.gpg is packaging/apt/vr-ide.asc
+    # dearmored (tests/deb/run.sh checks that they match).
+    ["../../packaging/deb/vr-ide.sources", "usr/share/vr-ide/", "644"],
+    ["../../packaging/deb/vr-ide.gpg", "usr/share/keyrings/", "644"],
+    ["../../README.md", "usr/share/doc/vr-ide/", "644"],
+    # README links docs/<name>.md; the same layout keeps those links working.
+    ["../../docs/*.md", "usr/share/doc/vr-ide/docs/", "644"],
+]

@@ -3,7 +3,7 @@ source: crates/vr-ide/src/ui/tests/ai_view_tests.rs
 expression: t.backend()
 ---
 " /home/user/DEV/vr-ide                          │ 1  2 ◆  3 new                 "
-" vr-ide v0.1.0                                  │                               "
+" vr-ide v0.0.0-test                             │                               "
 " Thứ Tư 01/01/2025  ÂL 2/12/2024                │ New session in …er/DEV/vr-ide "
 "  + AI session   ctrl+f12                       │                               "
 " CPU                                          — │ claude                        "

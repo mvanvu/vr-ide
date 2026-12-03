@@ -84,6 +84,21 @@ pub enum ConnectError {
          binary) does not match this build (packaging error): reinstall with scripts/install.sh"
     )]
     HelperFileMismatch,
+    /// [`ConnectError::HelperFileMismatch`] for a vr-ide installed as the system package
+    /// (`/usr/bin/vr-ide`), where scripts/install.sh would only add a second copy.
+    #[error(
+        "the remote helper in the vr-ide package (/usr/share/vr-ide/server) does not match this \
+         build (packaging error): reinstall the package with sudo apt install --reinstall vr-ide"
+    )]
+    PackageHelperMismatch,
+    /// A packaged helper did not match while the running binary's own file had been replaced
+    /// since start (an upgrade under an open window): the new helper belongs to the new binary,
+    /// whose hashes this process does not carry.
+    #[error(
+        "vr-ide was updated on disk after it started: restart vr-ide to connect (/reload \
+         reopens your files and terminals)"
+    )]
+    ExeReplaced,
     /// `read_verified` of a helper file found other bytes than the lookup checked.
     #[error(
         "the remote helper file {} changed after vr-ide checked it: connect again",
@@ -310,6 +325,8 @@ impl std::fmt::Debug for ConnectError {
         match self {
             Self::NoHelperBuild => f.write_str("NoHelperBuild"),
             Self::HelperFileMismatch => f.write_str("HelperFileMismatch"),
+            Self::PackageHelperMismatch => f.write_str("PackageHelperMismatch"),
+            Self::ExeReplaced => f.write_str("ExeReplaced"),
             Self::HelperFileChanged { .. } => f.write_str("HelperFileChanged"),
             Self::DownloadOff => f.write_str("DownloadOff"),
             Self::DownloadFailed { why } => f

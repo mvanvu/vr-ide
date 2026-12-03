@@ -1,0 +1,27 @@
+#!/bin/sh
+# Runs as root under dpkg. Per-user files are never deleted here: they sit in
+# users' home directories.
+#
+# The apt source written by postinst goes on remove (not only on purge): its
+# keyring is a package file that dpkg deletes on remove, and a source without
+# its key makes every `apt update` fail. DPKG_ROOT: see postinst.
+set -e
+
+SOURCE_FILE="$DPKG_ROOT/etc/apt/sources.list.d/vr-ide.sources"
+
+case "$1" in
+remove | purge)
+  rm -f "$SOURCE_FILE" "$SOURCE_FILE.dpkg-new"
+  ;;
+esac
+
+case "$1" in
+purge)
+  echo "vr-ide: per-user files in home directories are kept: settings in" >&2
+  echo "vr-ide: ~/.config/vr-ide, sessions and recovery files in ~/.local/state/vr-ide," >&2
+  echo "vr-ide: downloads in ~/.cache/vr-ide, and a menu entry that" >&2
+  echo "vr-ide: 'vr-ide --install-desktop' wrote. Delete them yourself if you want them gone." >&2
+  ;;
+esac
+
+exit 0

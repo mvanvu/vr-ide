@@ -1,0 +1,49 @@
+Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
+Upstream-Name: vr-ide
+Upstream-Contact: https://github.com/mvanvu/vr-ide
+Source: https://github.com/mvanvu/vr-ide
+
+Files: *
+Copyright: 2026 Mai Vu
+License: MIT
+Comment: The vr-ide binary and the vr-server helpers statically link Rust
+ crates from crates.io, each under its own permissive license (MIT,
+ Apache-2.0, BSD, Zlib, Unicode-3.0 and similar; Cargo.lock in the source
+ tree lists them).
+
+Files: crates/vr-syntax/vendor/blade/*
+Copyright: 2023 Emran Mashhadi Ramezan
+License: MIT
+Comment: Tree-sitter grammar for Blade, compiled into the vr-ide binary
+ (https://github.com/EmranMR/tree-sitter-blade).
+
+Files: crates/vr-syntax/vendor/twig/*
+Copyright: 2022-present gbprod (Gilles Roustan)
+License: MIT
+Comment: Tree-sitter grammar for Twig, compiled into the vr-ide binary
+ (https://github.com/gbprod/tree-sitter-twig).
+
+Files: crates/vr-syntax/vendor/vue/*
+Copyright: 2024 Amaan Qureshi
+License: MIT
+Comment: Tree-sitter grammar for Vue, compiled into the vr-ide binary
+ (https://github.com/tree-sitter-grammars/tree-sitter-vue).
+
+License: MIT
+ Permission is hereby granted, free of charge, to any person obtaining a copy
+ of this software and associated documentation files (the "Software"), to deal
+ in the Software without restriction, including without limitation the rights
+ to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+ copies of the Software, and to permit persons to whom the Software is
+ furnished to do so, subject to the following conditions:
+ .
+ The above copyright notice and this permission notice shall be included in all
+ copies or substantial portions of the Software.
+ .
+ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+ SOFTWARE.

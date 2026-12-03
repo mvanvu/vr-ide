@@ -3,7 +3,7 @@ source: crates/vr-ide/src/ui/tests/ai_view_tests.rs
 expression: t.backend()
 ---
 " /home/user/DEV/vr-ide                          │ 1  2 claude@work 95% x      + "
-" vr-ide v0.1.0                                  │> restore has to skip tabs whos"
+" vr-ide v0.0.0-test                             │> restore has to skip tabs whos"
 " Thứ Tư 01/01/2025  ÂL 2/12/2024                │  file is gone, with one notice"
 "  + AI session   ctrl+f12                       │                               "
 " CPU                                          — │● Read(src/session.rs)         "
