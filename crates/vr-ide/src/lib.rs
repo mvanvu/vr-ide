@@ -18,6 +18,7 @@ pub mod folder_picker;
 pub mod frontend;
 pub mod git;
 pub mod i18n;
+pub mod links;
 pub mod monitor;
 pub mod orch;
 pub mod place;
@@ -84,7 +85,11 @@ mod git_tests;
 #[cfg(test)]
 mod i18n_tests;
 #[cfg(test)]
+mod ime_paste_tests;
+#[cfg(test)]
 mod language_snapshot_tests;
+#[cfg(test)]
+mod links_tests;
 #[cfg(test)]
 mod mode_tests;
 #[cfg(test)]

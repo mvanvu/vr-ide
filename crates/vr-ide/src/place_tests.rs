@@ -180,7 +180,7 @@ fn place_far_caller_guards_hold_in_a_remote_window() {
     std::fs::write(root.join("a.txt"), "local\n").unwrap();
     let (mut app, _server) = remote_app(&root);
 
-    app.open_folder_picker("Add Folder", PickFor::OpenWorkspace);
+    app.open_folder_picker("Add Folder", PickFor::AddWorkspace);
     assert!(app.folder_picker.is_none());
     assert!(notices(&app).contains(&refused("Opening a local folder")));
 
@@ -307,7 +307,7 @@ fn place_add_folder_picker_uses_the_add_wording() {
             true,
         ),
         (PickFor::OpenServerFolder(ssh), false),
-        (PickFor::OpenWorkspace, false),
+        (PickFor::AddWorkspace, true),
         (PickFor::RemoteConnect, false),
     ] {
         let reader: crate::folder_picker::Reader = Arc::new(|_: &Path| Ok(Default::default()));

@@ -50,9 +50,14 @@ Cancel, Cancel is the default). Then unsaved files are asked about (Save all / D
 a copy in the recovery folder / Cancel). Nothing closes before the last answer, so Cancel at either
 step leaves the workspace, the tabs, the terminals and the sessions as they were. On the switch
 every tab, terminal and AI session closes (their programs are ended) and both panels hide; the
-window title names the new workspace. `/ws recent <n>` and a recent workspace on the welcome screen
-ask the same. Opening the folder that is already the workspace changes nothing and asks nothing.
+window title names the new workspace. `/ws recent <n>` asks the same. Opening the folder that is
+already the workspace changes nothing and asks nothing.
 The new workspace goes to the front of `/ws recent`.
+
+`/ws add <folder>` (and `shift+f1` / `Workspace: Add Workspace…`, the welcome screen's recent
+workspace rows and the AI picker's `+ Add folder…`) adds one more folder and asks nothing: no
+tab, terminal or AI session closes or moves. A folder inside a workspace folder, or one holding
+one, is refused with one message naming that folder; so is a folder already in the workspace.
 
 `/ws save` without a name saves to the workspace's own file only when that file is still the
 version the workspace was opened from or last saved to; an edit made since (by hand or by another

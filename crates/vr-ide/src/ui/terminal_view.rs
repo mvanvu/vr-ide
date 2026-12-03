@@ -28,7 +28,16 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App, theme: &Theme) {
         return;
     }
     let close = first_key(app, "file.close");
-    if let Some(pos) = render_grid(buf, grid_area, &app.terminal, &close, app.lang(), theme)
+    let cursor = render_grid(
+        buf,
+        grid_area,
+        &app.terminal,
+        &app.links,
+        &close,
+        app.lang(),
+        theme,
+    );
+    if let Some(pos) = cursor
         && focused
     {
         frame.set_cursor_position(pos);
@@ -304,20 +313,23 @@ fn render_tab_bar(buf: &mut Buffer, row: Rect, panel: &TerminalPanel, bar: &TabB
     }
 }
 
-/// Draws the active terminal; returns where its cursor is when it should be shown.
+/// Draws the active terminal, with the ctrl+hovered link of `links` underlined (AC-L5) in the
+/// panel and in full screen alike; returns where its cursor is when it should be shown.
 pub(crate) fn render_grid(
     buf: &mut Buffer,
     area: Rect,
     panel: &TerminalPanel,
+    links: &crate::links::Links,
     close_key: &str,
     lang: crate::i18n::Lang,
     theme: &Theme,
 ) -> Option<(u16, u16)> {
     let Some(tab) = panel.active_tab() else {
-        render_cells(buf, area, None, None, theme);
+        render_cells(buf, area, None, None, None, theme);
         return None;
     };
-    let cursor = render_cells(buf, area, Some(tab), panel.selection, theme);
+    let hover = Some((links, crate::links::Pane::Terminal));
+    let cursor = render_cells(buf, area, Some(tab), panel.selection, hover, theme);
     let w = usize::from(area.width);
     let status = tab.status();
     if status != TermStatus::Running {
@@ -355,12 +367,14 @@ pub(crate) fn render_grid(
 
 /// Draws `tab`'s grid (the panel background alone without a tab) with `selection` and the
 /// scrollback indicator; returns where the program's cursor is when it is shown. The terminal
-/// panel, the SSH full screen and the AI panel all draw through it.
+/// panel, the SSH full screen and the AI panel all draw through it. `hover` underlines the
+/// ctrl+hovered link of that pane, under the indicator and any banner drawn after.
 pub(crate) fn render_cells(
     buf: &mut Buffer,
     area: Rect,
     tab: Option<&term::TermTab>,
     selection: Option<term::Selection>,
+    hover: Option<(&crate::links::Links, crate::links::Pane)>,
     theme: &Theme,
 ) -> Option<(u16, u16)> {
     let depth = ColorDepth::detect();
@@ -394,6 +408,9 @@ pub(crate) fn render_cells(
             };
             buf[(x, y)].set_symbol(symbol).set_style(style);
         }
+    }
+    if let Some((links, pane)) = hover {
+        crate::links::underline(buf, area, links, pane, g, theme.popup);
     }
     if tab.scroll > 0 {
         let text = format!(" ↑ {}/{} ", tab.scroll, g.scrollback_len);

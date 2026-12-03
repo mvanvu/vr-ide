@@ -3,11 +3,12 @@
 use alacritty_terminal::event::EventListener;
 use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::index::{Column, Line};
-use alacritty_terminal::term::cell::{Cell as TermCell, Flags};
+use alacritty_terminal::term::cell::{Cell as TermCell, Flags, Hyperlink};
 use alacritty_terminal::term::{Term, TermMode};
 use alacritty_terminal::vte::ansi::{Color as TermColor, CursorShape as TermShape, NamedColor};
 
-use crate::types::{Cell, CellFlags, Color, Cursor, CursorShape, Grid, Modes};
+use crate::hyperlink::MAX_LINK_LEN;
+use crate::types::{Cell, CellFlags, Color, Cursor, CursorShape, Grid, HyperlinkRun, Modes};
 
 /// The emulator's cells copied as they are: taken under the emulator lock, converted after it is
 /// released so the reader is held up only for a plain copy.
@@ -20,11 +21,68 @@ impl Capture {
     pub(crate) fn into_grid(self, title: Option<String>) -> Grid {
         let mut grid = self.grid;
         grid.cells = self.raw.iter().map(cell).collect();
+        let cols = grid.cols.max(1);
+        grid.wrapped = self
+            .raw
+            .chunks(cols)
+            .map(|row| {
+                row.last()
+                    .is_some_and(|c| c.flags.contains(Flags::WRAPLINE))
+            })
+            .collect();
+        grid.hyperlinks = hyperlinks(&self.raw, cols);
         grid.title = title;
         grid
     }
 }
 
+/// Most URI bytes one snapshot compares and copies for cells whose link came from another
+/// OSC 8 sequence than their left neighbour's; links past it are left out. A screen of
+/// distinct long links then costs a bounded amount per frame, while a usual screen
+/// (`ls --hyperlink`: one short link per name) stays far under it.
+const HYPERLINK_BUDGET: usize = 256 * 1024;
+
+/// The OSC 8 hyperlinks of `raw` (row-major, `cols` per row) as runs of neighbouring cells of
+/// one row with the same URI. A URI over [`MAX_LINK_LEN`] is no link here. Cells written under
+/// one OSC 8 sequence share its URI's buffer, so the same link is told by that address in
+/// O(1); only a link from another sequence is compared and copied, within
+/// [`HYPERLINK_BUDGET`].
+fn hyperlinks(raw: &[TermCell], cols: usize) -> Vec<HyperlinkRun> {
+    let mut runs: Vec<HyperlinkRun> = Vec::new();
+    let mut prev: Option<Hyperlink> = None;
+    let mut budget = HYPERLINK_BUDGET;
+    for (i, c) in raw.iter().enumerate() {
+        let Some(link) = c.hyperlink() else {
+            continue;
+        };
+        let uri = link.uri();
+        if uri.len() > MAX_LINK_LEN {
+            continue;
+        }
+        let (row, col) = (i / cols, i % cols);
+        let next_to = runs.last().is_some_and(|l| l.row == row && l.end == col);
+        let same = prev.as_ref().is_some_and(|p| std::ptr::eq(p.uri(), uri));
+        if let (true, true, Some(last)) = (next_to, same, runs.last_mut()) {
+            last.end = col + 1;
+            continue;
+        }
+        if uri.len() > budget {
+            break;
+        }
+        budget -= uri.len();
+        match runs.last_mut() {
+            Some(last) if next_to && last.uri == uri => last.end = col + 1,
+            _ => runs.push(HyperlinkRun {
+                row,
+                start: col,
+                end: col + 1,
+                uri: uri.to_string(),
+            }),
+        }
+        prev = Some(link);
+    }
+    runs
+}
 pub(crate) fn capture<T: EventListener>(term: &Term<T>) -> Capture {
     let g = term.grid();
     let rows = g.screen_lines();
@@ -64,6 +122,8 @@ pub(crate) fn capture<T: EventListener>(term: &Term<T>) -> Capture {
         modes: modes(*term.mode()),
         scrollback_len: history,
         scroll_offset: offset,
+        wrapped: Vec::new(),
+        hyperlinks: Vec::new(),
     };
     Capture { raw, grid }
 }
@@ -126,5 +186,74 @@ fn color(c: TermColor) -> Color {
                 Color::Default
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn linked(uri: &Hyperlink) -> TermCell {
+        let mut c = TermCell::default();
+        c.set_hyperlink(Some(uri.clone()));
+        c
+    }
+
+    fn link(uri: &str) -> Hyperlink {
+        Hyperlink::new(None::<String>, uri.to_string())
+    }
+
+    #[test]
+    fn neighbouring_cells_of_one_link_make_one_run_per_row() {
+        let a = link("https://a.example/x");
+        let again = link("https://a.example/x");
+        let b = link("https://b.example/");
+        let raw = vec![
+            linked(&a),
+            linked(&a),
+            linked(&again),
+            linked(&b),
+            TermCell::default(),
+            linked(&a),
+            linked(&a),
+            TermCell::default(),
+        ];
+        let runs = hyperlinks(&raw, 4);
+        let got: Vec<(usize, usize, usize, &str)> = runs
+            .iter()
+            .map(|r| (r.row, r.start, r.end, r.uri.as_str()))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                (0, 0, 3, "https://a.example/x"),
+                (0, 3, 4, "https://b.example/"),
+                (1, 1, 3, "https://a.example/x"),
+            ]
+        );
+    }
+
+    /// Hostile output: an OSC 8 URI of any length reaches the emulator; over the cap it is no
+    /// link, so nothing compares or copies it on every frame.
+    #[test]
+    fn an_over_long_uri_gives_no_run() {
+        let long = link(&format!("https://e.example/{}", "a".repeat(MAX_LINK_LEN)));
+        let raw: Vec<TermCell> = (0..8).map(|_| linked(&long)).collect();
+        assert!(hyperlinks(&raw, 4).is_empty());
+        let at_cap = link(&"b".repeat(MAX_LINK_LEN));
+        assert_eq!(hyperlinks(&[linked(&at_cap)], 4).len(), 1);
+    }
+
+    /// Every cell its own long link (one OSC 8 per character): the URI bytes compared and
+    /// copied per snapshot stay within the budget.
+    #[test]
+    fn distinct_long_links_stay_within_the_budget() {
+        let raw: Vec<TermCell> = (0..400)
+            .map(|i| linked(&link(&format!("{i:04}{}", "u".repeat(MAX_LINK_LEN - 4)))))
+            .collect();
+        let runs = hyperlinks(&raw, 40);
+        let bytes: usize = runs.iter().map(|r| r.uri.len()).sum();
+        assert!(bytes <= HYPERLINK_BUDGET, "{bytes}");
+        assert!(!runs.is_empty() && runs.len() < 400, "{}", runs.len());
     }
 }

@@ -165,7 +165,8 @@ fn banner(panel: &term::TerminalPanel, w: u16, lang: Lang) -> String {
     let area = Rect::new(0, 0, w, 4);
     let mut buf = Buffer::empty(area);
     let theme = crate::theme::Theme::named("dark").unwrap();
-    crate::ui::terminal_view::render_grid(&mut buf, area, panel, "ctrl+w", lang, &theme);
+    let links = crate::links::Links::default();
+    crate::ui::terminal_view::render_grid(&mut buf, area, panel, &links, "ctrl+w", lang, &theme);
     (0..w).map(|x| buf[(x, 3)].symbol().to_string()).collect()
 }
 
