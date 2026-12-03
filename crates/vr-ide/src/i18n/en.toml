@@ -453,6 +453,7 @@ no_file = "Go to Line: no file is open"
 label = "Line (1-{lines}), optionally :column"
 title = "Go to Line"
 hint = "type a line number, e.g. 42 or 42:7"
+link_failed = "Cannot open the link: {error}"
 
 [ws]
 recent_open_failed = "workspace: {error}"

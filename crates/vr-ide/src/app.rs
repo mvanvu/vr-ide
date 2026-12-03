@@ -211,6 +211,8 @@ pub struct App {
     event_time: Option<Instant>,
     /// Last left press on a tab bar tab (index, time): the first half of a double click.
     last_tab_click: Option<(usize, Instant)>,
+    /// Ctrl+click links in terminal views: the press being swallowed, the underlined link.
+    pub(crate) links: crate::links::Links,
     /// The project tree panel (AC-1, AC-8).
     pub explorer: Explorer,
     /// Where `explorer.delete` sends paths (D9); tests swap in `vr_fs::FakeTrash`.
@@ -376,6 +378,7 @@ impl App {
             last_enter: None,
             event_time: None,
             last_tab_click: None,
+            links: crate::links::Links::default(),
             explorer,
             trash: Box::new(vr_fs::SystemTrash),
             file_index: None,
@@ -1795,6 +1798,8 @@ impl App {
         if matches!(ev.kind, MouseEventKind::Down(_)) {
             self.input_count += 1;
         }
+        // A link stays underlined only while ctrl moves over it (the views set it again).
+        self.links.hover = None;
         self.space_pending = false;
         // The first half of a tab double click lasts until the next mouse event other than a
         // release or a move: a drag, the wheel or a press anywhere but on a tab breaks it.

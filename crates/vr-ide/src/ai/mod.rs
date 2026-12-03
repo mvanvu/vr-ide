@@ -2874,6 +2874,9 @@ pub fn handle_mouse(app: &mut App, ev: &MouseEvent) -> bool {
         }
         return true;
     }
+    if crate::links::mouse(app, crate::links::Pane::Ai, ev, grid_area) {
+        return true;
+    }
     let Some(s) = app.ai.active_session_mut() else {
         return true;
     };

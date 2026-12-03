@@ -2065,6 +2065,9 @@ pub fn handle_mouse(app: &mut App, ev: &MouseEvent) -> bool {
         }
         return true;
     }
+    if crate::links::mouse(app, crate::links::Pane::Terminal, ev, grid_area) {
+        return true;
+    }
     if matches!(ev.kind, MK::Down(_)) {
         app.focus = Focus::Terminal;
     }

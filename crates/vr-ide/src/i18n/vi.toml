@@ -449,6 +449,7 @@ no_file = "Đi tới dòng: chưa mở tệp nào"
 label = "Dòng (1-{lines}), có thể kèm :cột"
 title = "Đi tới dòng"
 hint = "hãy nhập số dòng, ví dụ 42 hoặc 42:7"
+link_failed = "Không mở được liên kết: {error}"
 
 [ws]
 recent_open_failed = "không gian làm việc: {error}"

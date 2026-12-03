@@ -1,0 +1,417 @@
+//! Ctrl+click on a link in a terminal tab or an AI session (D-WS2-4). A plain click keeps its
+//! old meaning (selection, or the program's own mouse); a ctrl+left press on a link opens it and
+//! neither half of that click reaches the program.
+//!
+//! What opens, all decided here:
+//! - `http://` / `https://` URLs (in the text or as OSC 8 hyperlinks) go to the desktop opener,
+//!   exec'd directly with the URL as its one argument (no shell), detached and reaped off the
+//!   UI thread; any other scheme, a control character or a space in the URL refuses it (AC-L4);
+//! - file references (`path`, `path:line`, `path:line:col`) and `file://` OSC 8 hyperlinks open
+//!   in the editor at that line, only when the path is an existing regular file under the
+//!   session's folder (a terminal: the workspace folders and the folder it started in) on this
+//!   machine; a session on an SSH place, or a terminal running an ssh session, never opens a
+//!   path locally (AC-L3, AC-L4).
+//!
+//! With ctrl held, the link under the pointer is underlined (AC-L5).
+
+use std::ffi::OsString;
+use std::os::unix::ffi::OsStringExt;
+use std::os::unix::process::CommandExt;
+use std::path::{Component, Path, PathBuf};
+use std::process::Stdio;
+
+use crossterm::event::{KeyModifiers, MouseButton as MB, MouseEvent, MouseEventKind as MK};
+use ratatui::buffer::Buffer;
+use ratatui::layout::Rect;
+use ratatui::style::{Modifier, Style};
+use vr_term::{Grid, LinkSpan, LinkTarget};
+
+use crate::app::App;
+use crate::commands::registry::CmdArgs;
+
+/// The two kinds of terminal view a link can be clicked in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pane {
+    /// The active tab of the terminal panel.
+    Terminal,
+    /// The active AI session.
+    Ai,
+}
+
+/// Link state of the window (`App.links`).
+#[derive(Debug, Default)]
+pub struct Links {
+    /// The pane whose ctrl+press opened a link: its drags and release are swallowed too, so
+    /// no half of the click reaches the program or starts a selection.
+    pub(crate) pressed: Option<Pane>,
+    /// The link under the pointer while ctrl is held.
+    pub(crate) hover: Option<Hover>,
+}
+
+/// An underlined link: its cells and the text they held, so a screen that changed under a
+/// still pointer loses the underline instead of underlining other text.
+#[derive(Debug, Clone)]
+pub(crate) struct Hover {
+    pane: Pane,
+    cells: Vec<(LinkSpan, String)>,
+}
+
+/// What a click on a link does once it passed every check.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Open {
+    /// Hand an http(s) URL to the desktop opener.
+    Url(String),
+    /// Open a local file in the editor, at a line (and column) when given.
+    File {
+        path: PathBuf,
+        line: Option<u32>,
+        col: Option<u32>,
+    },
+}
+
+/// Longest URL handed to the opener.
+pub(crate) const MAX_URL: usize = 8192;
+
+/// The mouse hook of a terminal view, called before the view forwards the event to its
+/// program or starts a selection. `grid` is where its grid is drawn.
+/// True when the event was a link's and is used up.
+pub fn mouse(app: &mut App, pane: Pane, ev: &MouseEvent, grid: Rect) -> bool {
+    let ctrl = ev.modifiers.contains(KeyModifiers::CONTROL);
+    match ev.kind {
+        MK::Down(MB::Left) if ctrl => {
+            app.links.pressed = None;
+            let Some((open, _)) = hit(app, pane, ev, grid) else {
+                return false;
+            };
+            app.links.pressed = Some(pane);
+            app.links.hover = None;
+            run(app, open);
+            true
+        }
+        // A new press: a release vr-ide never saw ended the last one.
+        MK::Down(_) => {
+            app.links.pressed = None;
+            false
+        }
+        MK::Drag(MB::Left) | MK::Up(MB::Left) if app.links.pressed == Some(pane) => {
+            if matches!(ev.kind, MK::Up(_)) {
+                app.links.pressed = None;
+            }
+            true
+        }
+        MK::Moved if ctrl => {
+            app.links.hover = hit(app, pane, ev, grid).map(|(_, hover)| hover);
+            false
+        }
+        _ => false,
+    }
+}
+
+/// Underlines the hovered link of `pane`, drawn in `area` (the grid's cells).
+pub(crate) fn underline(buf: &mut Buffer, area: Rect, app: &App, pane: Pane) {
+    let Some(h) = app.links.hover.as_ref().filter(|h| h.pane == pane) else {
+        return;
+    };
+    let Some(grid) = grid_of(app, pane) else {
+        return;
+    };
+    if h.cells.iter().any(|(s, text)| span_text(grid, s) != *text) {
+        return;
+    }
+    let style = Style::new().add_modifier(Modifier::UNDERLINED);
+    for (s, _) in &h.cells {
+        if s.row >= usize::from(area.height) {
+            continue;
+        }
+        for c in s.start..s.end.min(usize::from(area.width)) {
+            buf[(area.x + c as u16, area.y + s.row as u16)].set_style(style);
+        }
+    }
+}
+
+/// The link under the event's cell, checked and resolved, with what to underline.
+fn hit(app: &App, pane: Pane, ev: &MouseEvent, area: Rect) -> Option<(Open, Hover)> {
+    let col = ev.column.checked_sub(area.x)?;
+    let row = ev.row.checked_sub(area.y)?;
+    let grid = grid_of(app, pane)?;
+    let found = vr_term::link_at(grid, usize::from(row), usize::from(col))?;
+    let local = local_of(app, pane);
+    let open = resolve(&found.target, local.as_ref(), host_name)?;
+    let cells = found
+        .spans
+        .into_iter()
+        .map(|s| {
+            let text = span_text(grid, &s);
+            (s, text)
+        })
+        .collect();
+    Some((open, Hover { pane, cells }))
+}
+
+fn grid_of(app: &App, pane: Pane) -> Option<&Grid> {
+    match pane {
+        Pane::Terminal => app.terminal.active_tab().map(|t| &t.grid),
+        Pane::Ai => app.ai.active_session().map(|s| &s.tab.grid),
+    }
+}
+
+fn span_text(grid: &Grid, s: &LinkSpan) -> String {
+    (s.start..s.end)
+        .filter_map(|c| grid.cell(s.row, c))
+        .map(|c| c.ch.as_str())
+        .collect()
+}
+
+/// Where a pane's relative paths start and the folders a path must be under; `None` when its
+/// program does not run on this machine, so its paths are never opened here.
+#[derive(Debug, Clone)]
+pub(crate) struct Local {
+    pub(crate) base: PathBuf,
+    pub(crate) roots: Vec<PathBuf>,
+}
+
+fn local_of(app: &App, pane: Pane) -> Option<Local> {
+    match pane {
+        Pane::Terminal => {
+            let tab = app.terminal.active_tab()?;
+            if tab.is_remote() || tab.ssh.is_some() {
+                return None;
+            }
+            let mut roots = app.workspace.local_paths();
+            roots.extend(tab.cwd.clone());
+            // The shell's folder now, as `cd` left it; the folder it started in otherwise.
+            let base = tab
+                .pid()
+                // place: local (a shell on this machine: remote and ssh tabs returned above)
+                .and_then(|pid| std::fs::read_link(format!("/proc/{pid}/cwd")).ok())
+                .or_else(|| tab.cwd.clone())
+                .or_else(|| roots.first().cloned())?;
+            Some(Local { base, roots })
+        }
+        Pane::Ai => {
+            let s = app.ai.active_session()?;
+            if !s.tab.place().is_local() || s.tab.ssh.is_some() {
+                return None;
+            }
+            Some(Local {
+                base: s.root.clone(),
+                roots: vec![s.root.clone()],
+            })
+        }
+    }
+}
+
+/// What `target` opens, or `None` when it may not: the scheme and character checks for URLs,
+/// the local-file checks for paths. `host` names this machine (asked only for a `file://`
+/// URI with a host part).
+pub(crate) fn resolve(
+    target: &LinkTarget,
+    local: Option<&Local>,
+    host: impl FnOnce() -> Option<String>,
+) -> Option<Open> {
+    match target {
+        LinkTarget::Url(url) => web_url(url).then(|| Open::Url(url.clone())),
+        LinkTarget::Hyperlink(uri) => {
+            if web_url(uri) {
+                return Some(Open::Url(uri.clone()));
+            }
+            let path = file_uri_path(uri, host)?;
+            let local = local?;
+            let path = local_file(&path, &local.base, &local.roots)?;
+            Some(Open::File {
+                path,
+                line: None,
+                col: None,
+            })
+        }
+        LinkTarget::Path { path, line, col } => {
+            let local = local?;
+            let path = local_file(Path::new(path), &local.base, &local.roots)?;
+            Some(Open::File {
+                path,
+                line: *line,
+                col: *col,
+            })
+        }
+    }
+}
+
+/// An `http://` or `https://` URL (scheme in any case) with something after the scheme, no
+/// control character or space, at most [`MAX_URL`] bytes. It starts with a letter, so the
+/// opener never reads it as an option.
+pub(crate) fn web_url(url: &str) -> bool {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return false;
+    };
+    (scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
+        && !rest.is_empty()
+        && url.len() <= MAX_URL
+        && !url.chars().any(|c| c.is_control() || c.is_whitespace())
+}
+
+/// The path of a `file://` URI on this machine: no host, `localhost` or this machine's name;
+/// percent escapes decoded, query and fragment dropped. `None` for another host, a bad escape
+/// or a NUL.
+pub(crate) fn file_uri_path(uri: &str, host: impl FnOnce() -> Option<String>) -> Option<PathBuf> {
+    let scheme = uri.get(..7)?;
+    if !scheme.eq_ignore_ascii_case("file://") {
+        return None;
+    }
+    let rest = &uri[7..];
+    let (authority, path) = rest.split_at(rest.find('/')?);
+    let here = authority.is_empty()
+        || authority.eq_ignore_ascii_case("localhost")
+        || host().is_some_and(|h| h.eq_ignore_ascii_case(authority));
+    if !here || uri.chars().any(char::is_control) {
+        return None;
+    }
+    let path = path.split(['?', '#']).next()?;
+    let bytes = percent_decode(path)?;
+    if bytes.contains(&0) {
+        return None;
+    }
+    Some(PathBuf::from(OsString::from_vec(bytes)))
+}
+
+fn percent_decode(s: &str) -> Option<Vec<u8>> {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' {
+            let hex = std::str::from_utf8(b.get(i + 1..i + 3)?).ok()?;
+            out.push(u8::from_str_radix(hex, 16).ok()?);
+            i += 3;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    Some(out)
+}
+
+/// `raw` (relative to `base` unless absolute) when it is an existing regular file whose real
+/// path is under the real path of one of `roots`. Returns the path as written, cleaned of `.`
+/// and `..`, when that names the same file, else the real path: what opens is always the file
+/// that was checked. `~` is not expanded.
+pub(crate) fn local_file(raw: &Path, base: &Path, roots: &[PathBuf]) -> Option<PathBuf> {
+    if raw.as_os_str().is_empty() || raw.starts_with("~") {
+        return None;
+    }
+    let joined = if raw.is_absolute() {
+        raw.to_path_buf()
+    } else {
+        base.join(raw)
+    };
+    // place: local (only a pane whose program runs here has a `Local`)
+    let real = std::fs::canonicalize(&joined).ok()?;
+    // place: local (the file just resolved on this disk)
+    if !std::fs::metadata(&real).ok()?.is_file() {
+        return None;
+    }
+    let inside = roots
+        .iter()
+        // place: local (the pane's folders on this disk)
+        .filter_map(|r| std::fs::canonicalize(r).ok())
+        .any(|r| real.starts_with(&r));
+    if !inside {
+        return None;
+    }
+    let clean = lexical(&joined);
+    // place: local (the same file, written as the user wrote it)
+    if std::fs::canonicalize(&clean).ok().as_ref() == Some(&real) {
+        Some(clean)
+    } else {
+        Some(real)
+    }
+}
+
+/// `p` with `.` dropped and each `..` taking off the name before it (no disk access).
+fn lexical(p: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for c in p.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// This machine's name, for `file://<host>/…` hyperlinks (`ls --hyperlink` writes them).
+fn host_name() -> Option<String> {
+    // place: local (this machine's own name)
+    let name = std::fs::read_to_string("/proc/sys/kernel/hostname").ok()?;
+    let name = name.trim();
+    (!name.is_empty()).then(|| name.to_string())
+}
+
+fn run(app: &mut App, open: Open) {
+    match open {
+        Open::Url(url) => open_url(app, &url),
+        Open::File { path, line, col } => {
+            if let Err(e) = app.open_path(&path) {
+                app.error(e.to_string());
+                return;
+            }
+            if let Some(line) = line {
+                let at = match col {
+                    Some(col) => format!("{line}:{col}"),
+                    None => line.to_string(),
+                };
+                if let Err(e) = crate::commands::nav::goto(app, &at) {
+                    app.error(e);
+                }
+            }
+            app.run_command("focus.editor", CmdArgs::None);
+        }
+    }
+}
+
+#[cfg(not(test))]
+fn open_url(app: &mut App, url: &str) {
+    if let Err(e) = spawn_opener(crate::ai::login::OPENER, url) {
+        let msg = app.tf("nav.link_failed", &[("error", &e)]);
+        app.error(msg);
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static OPENED: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Tests never start a browser: the URLs a click would hand to the opener are kept here.
+#[cfg(test)]
+fn open_url(_app: &mut App, url: &str) {
+    OPENED.with(|o| o.borrow_mut().push(url.to_string()));
+}
+
+/// The URLs handed to the opener on this thread since the last call (tests).
+#[cfg(test)]
+pub(crate) fn take_opened() -> Vec<String> {
+    OPENED.with(|o| std::mem::take(&mut *o.borrow_mut()))
+}
+
+/// Starts `program url` (the URL as one argument, no shell; `BROWSER` removed as for the old
+/// login launcher) with no terminal input or output, in a process group of its own, and reaps
+/// it on a thread of its own so the UI never waits for the opener.
+pub(crate) fn spawn_opener(
+    program: &str,
+    url: &str,
+) -> std::io::Result<std::thread::JoinHandle<()>> {
+    let mut cmd = crate::ai::login::opener_command(program, std::ffi::OsStr::new(url));
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0);
+    let mut child = cmd.spawn()?;
+    std::thread::Builder::new()
+        .name("vr-link-open".into())
+        .spawn(move || {
+            let _ = child.wait();
+        })
+}

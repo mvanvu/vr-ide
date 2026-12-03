@@ -89,6 +89,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App, theme: &Theme) {
     }
     let cursor =
         crate::ui::terminal_view::render_cells(buf, cells, Some(&s.tab), app.ai.selection, theme);
+    crate::links::underline(buf, cells, app, crate::links::Pane::Ai);
     let exited = exited_lines(app, s, grid.width);
     if !exited.is_empty() {
         let below = if reserved > 0 {

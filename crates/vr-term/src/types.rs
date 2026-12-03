@@ -103,6 +103,20 @@ pub struct Grid {
     pub scrollback_len: usize,
     /// The scroll offset actually used (the request clamped to `scrollback_len`).
     pub scroll_offset: usize,
+    /// Per row: the text goes on in the next row (the line reached the right edge and wrapped,
+    /// it was not ended). Empty when not known (a composed or hand-made grid).
+    pub wrapped: Vec<bool>,
+    /// The OSC 8 hyperlinks on the screen, as runs of cells in one row.
+    pub hyperlinks: Vec<HyperlinkRun>,
+}
+
+/// Cells `start..end` of `row` carry the OSC 8 hyperlink `uri` (as the program sent it).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct HyperlinkRun {
+    pub row: usize,
+    pub start: usize,
+    pub end: usize,
+    pub uri: String,
 }
 
 impl Grid {

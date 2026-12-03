@@ -7,7 +7,7 @@ use alacritty_terminal::term::cell::{Cell as TermCell, Flags};
 use alacritty_terminal::term::{Term, TermMode};
 use alacritty_terminal::vte::ansi::{Color as TermColor, CursorShape as TermShape, NamedColor};
 
-use crate::types::{Cell, CellFlags, Color, Cursor, CursorShape, Grid, Modes};
+use crate::types::{Cell, CellFlags, Color, Cursor, CursorShape, Grid, HyperlinkRun, Modes};
 
 /// The emulator's cells copied as they are: taken under the emulator lock, converted after it is
 /// released so the reader is held up only for a plain copy.
@@ -20,9 +20,43 @@ impl Capture {
     pub(crate) fn into_grid(self, title: Option<String>) -> Grid {
         let mut grid = self.grid;
         grid.cells = self.raw.iter().map(cell).collect();
+        let cols = grid.cols.max(1);
+        grid.wrapped = self
+            .raw
+            .chunks(cols)
+            .map(|row| {
+                row.last()
+                    .is_some_and(|c| c.flags.contains(Flags::WRAPLINE))
+            })
+            .collect();
+        grid.hyperlinks = hyperlinks(&self.raw, cols);
         grid.title = title;
         grid
     }
+}
+
+/// The OSC 8 hyperlinks of `raw` (row-major, `cols` per row) as runs of neighbouring cells of
+/// one row with the same URI.
+fn hyperlinks(raw: &[TermCell], cols: usize) -> Vec<HyperlinkRun> {
+    let mut runs: Vec<HyperlinkRun> = Vec::new();
+    for (i, c) in raw.iter().enumerate() {
+        let Some(link) = c.hyperlink() else {
+            continue;
+        };
+        let (row, col) = (i / cols, i % cols);
+        match runs.last_mut() {
+            Some(last) if last.row == row && last.end == col && last.uri == link.uri() => {
+                last.end = col + 1;
+            }
+            _ => runs.push(HyperlinkRun {
+                row,
+                start: col,
+                end: col + 1,
+                uri: link.uri().to_string(),
+            }),
+        }
+    }
+    runs
 }
 
 pub(crate) fn capture<T: EventListener>(term: &Term<T>) -> Capture {
@@ -64,6 +98,8 @@ pub(crate) fn capture<T: EventListener>(term: &Term<T>) -> Capture {
         modes: modes(*term.mode()),
         scrollback_len: history,
         scroll_offset: offset,
+        wrapped: Vec::new(),
+        hyperlinks: Vec::new(),
     };
     Capture { raw, grid }
 }

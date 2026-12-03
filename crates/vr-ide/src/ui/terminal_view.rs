@@ -28,7 +28,9 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App, theme: &Theme) {
         return;
     }
     let close = first_key(app, "file.close");
-    if let Some(pos) = render_grid(buf, grid_area, &app.terminal, &close, app.lang(), theme)
+    let cursor = render_grid(buf, grid_area, &app.terminal, &close, app.lang(), theme);
+    crate::links::underline(buf, grid_area, app, crate::links::Pane::Terminal);
+    if let Some(pos) = cursor
         && focused
     {
         frame.set_cursor_position(pos);
