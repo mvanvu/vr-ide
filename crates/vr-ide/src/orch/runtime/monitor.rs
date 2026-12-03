@@ -24,30 +24,42 @@
 //! - Monitoring off kills the stage's process group; shutdown and re-exec (the runtime's drop)
 //!   stop the thread, which kills the stage and removes its folder; the stored state resumes on
 //!   the next start (`mon_run`).
+//! - The PR lane (D-WS2-8, AC-M1..AC-M3): after each tick, while monitoring is on, the thread
+//!   takes the next accepted text proposal for the plugin repository (`mon_pr::next_auto`,
+//!   claimed `applying` in one store write) and commits it to its run's branch on a thread of
+//!   its own (`mon_pr::commit`), one at a time; the tick never waits for git, the check or gh,
+//!   and the commit's notices come back on a later tick. The run is the watched leader's
+//!   session; until a leader is known the lane takes nothing (one branch per team run). A
+//!   commit a quit or a crash cut short leaves its proposal `applying`: the next start gives it
+//!   `waiting` back.
 //!
 //! Every decision here is code (USER-13): when to scan, which run's snapshot a stage reads, the
-//! draft's targets, the identifiers, the reconcile and the stop.
+//! draft's targets, the identifiers, the reconcile, which proposal is committed and when, and
+//! the stop.
 
 use std::cell::RefCell;
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
 use crate::i18n::Lang;
 use crate::orch::board::{Board, Status};
-use crate::orch::mon_apply::{self, WorkConfig};
+use crate::orch::mon_apply::{self, PluginCheck, WorkConfig};
 use crate::orch::mon_collect::{Outcome, OutcomeItem, Sources, StreamItem, Tap};
 use crate::orch::mon_digest::TargetText;
-use crate::orch::mon_model::{Finding, Stage};
+use crate::orch::mon_model::{Destination, Finding, ProposalKind, ProposalState, Stage};
+use crate::orch::mon_override::TEAM_DIR;
+use crate::orch::mon_pr::{self, How, PrConfig, PrJob, PrNote};
 use crate::orch::mon_run::{
     Clock, MonRun, RowExtra, Spawner, StageEnd, StageRequest, StageRun, Tick,
 };
-use crate::orch::mon_store::{MonStoreError, MonitorStore};
-use crate::orch::mon_validate::{self, BaseSource, TreeBase};
+use crate::orch::mon_store::{MonStoreError, MonitorFile, MonitorStore};
+use crate::orch::mon_validate::{self, BaseSource, ProposalContext, TreeBase};
 use crate::orch::sched::{Role as SchedRole, Running};
 use crate::orch::store::{Access, OrchestratorLock};
 use crate::orch::stream::{self, Event};
@@ -76,6 +88,9 @@ pub struct MonitorSetup {
     pub workers: WorkerEnv,
     /// The D1 work clone the start reconcile settles; None: nothing to settle with.
     pub work: Option<WorkConfig>,
+    /// Where accepted text proposals are committed while monitoring is on (D-WS2-8); None: the
+    /// PR lane does not run (nothing is committed automatically).
+    pub pr: Option<PrConfig>,
     pub state: PathBuf,
     pub lang: Lang,
     pub tick: Duration,
@@ -100,6 +115,8 @@ pub struct Shared {
     /// The runtime's one Owner store handle, published once the start reconcile ended.
     store: Mutex<Option<Arc<Mutex<MonitorStore>>>>,
     running: AtomicBool,
+    /// This runtime's start: the PR run until a leader is watched ([`run_key_of`]).
+    epoch: u64,
     /// Tests: the next step panics.
     #[cfg(test)]
     pub(crate) panic_next: AtomicBool,
@@ -133,6 +150,7 @@ impl Shared {
                 streams: Tap::new(epoch),
                 outcomes: Tap::new(epoch),
             })),
+            epoch,
             ..Shared::default()
         }
     }
@@ -255,6 +273,12 @@ impl MonitorLoop {
     /// The claude session id of the leader tab (its transcript is collected).
     pub fn set_leader(&self, session: Option<String>) {
         lock(&self.shared.view).leader = session;
+    }
+
+    /// The team run proposals are committed for now: [`run_key_of`]. The Monitor view's approve
+    /// and revert use the same key as the PR lane.
+    pub fn run_key(&self) -> String {
+        run_key_of(&self.shared)
     }
 
     /// A question was asked (`ask_user` / `ask_leader`): one outcome event.
@@ -423,6 +447,19 @@ impl Ctx {
         ) {
             self.shared.notice(n);
         }
+        // A commit of an earlier instance that never ended holds no thread now.
+        match release_applying(&self.store, None) {
+            Ok(ids) => {
+                for id in ids {
+                    self.shared.notice(format!(
+                        "monitor: the commit of {id} did not finish; it waits again"
+                    ));
+                }
+            }
+            Err(e) => self.shared.notice(format!(
+                "monitor: an interrupted commit could not be given back ({e})"
+            )),
+        }
         if matches!(
             stop.try_recv(),
             Ok(()) | Err(mpsc::TryRecvError::Disconnected)
@@ -446,9 +483,12 @@ impl Ctx {
             Box::new(crate::orch::mon_run::SystemClock),
         ));
         let mut mon = MonRun::new(clock, spawner, run_dir);
+        let mut lane = PrLane::default();
         while let Err(RecvTimeoutError::Timeout) = stop.recv_timeout(self.setup.tick) {
             self.step(&mut mon, &queue, &closes);
+            self.pr_lane(&mut lane);
         }
+        self.stop_lane(&mut lane);
         mon.stop();
         self.close_stages(&closes);
         for l in queue.borrow_mut().drain(..) {
@@ -603,6 +643,246 @@ impl Ctx {
     fn identifiers(&self) -> Vec<String> {
         mon6_identifiers(&self.repo, lock(&self.shared.view).board.as_ref())
     }
+
+    /// The PR lane after a tick: a finished commit hands over its notices; with none running,
+    /// the next proposal `mon_pr::next_auto` picks is claimed and committed on a thread of its
+    /// own. Nothing runs without a PR setup or while monitoring is off (`next_auto`).
+    fn pr_lane(&self, lane: &mut PrLane) {
+        if let Some(job) = lane.job.take() {
+            match job.rx.try_recv() {
+                Ok(notes) => {
+                    let _ = job.thread.join();
+                    self.pr_notes(notes);
+                }
+                Err(TryRecvError::Empty) => lane.job = Some(job),
+                Err(TryRecvError::Disconnected) => {
+                    let _ = job.thread.join();
+                    self.release(&job.id, "stopped after an internal error");
+                }
+            }
+            return;
+        }
+        let Some(cfg) = &self.setup.pr else {
+            return;
+        };
+        // One branch per team run (D-WS2-8): before the watched leader is known (a restart,
+        // before `set_leader`) a commit could only go to a runtime run beside the leader's.
+        let Some(leader) = lock(&self.shared.view)
+            .leader
+            .clone()
+            .filter(|s| !s.is_empty())
+        else {
+            return;
+        };
+        let picked = {
+            let g = lock(&self.store);
+            let f = g.data();
+            mon_pr::next_auto(f)
+                .filter(|id| !lane.refused.contains(id))
+                .map(|id| {
+                    let scan = f
+                        .proposals
+                        .iter()
+                        .find(|p| p.proposal.id == id)
+                        .map(|p| p.scan_id.clone())
+                        .unwrap_or_default();
+                    let rules = mon_pr::rules_of(f, &scan);
+                    (id, rules)
+                })
+        };
+        let Some((id, rules)) = picked else {
+            return;
+        };
+        match mon_pr::claim_auto(&self.store, &id) {
+            Ok(true) => {}
+            Ok(false) => return,
+            Err(e) => {
+                // Asked once per proposal: a store that refuses writes is not asked every tick.
+                lane.refused.insert(id.clone());
+                self.shared
+                    .notice(format!("monitor: {id} was not taken for its commit ({e})"));
+                return;
+            }
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        let input = LaneInput {
+            cfg: cfg.clone(),
+            store: Arc::clone(&self.store),
+            run: mon_pr::run_key(Some(&leader), self.shared.epoch),
+            identifiers: self.identifiers(),
+            rules,
+            scratch: self.setup.state.join(TEAM_DIR),
+            lang: self.setup.lang,
+            cancel: Arc::clone(&cancel),
+        };
+        let (tx, rx) = mpsc::channel();
+        let job_id = id.clone();
+        let started = std::thread::Builder::new()
+            .name("vr-monitor-pr".into())
+            .spawn(move || {
+                let _ = tx.send(input.commit(&job_id));
+            });
+        match started {
+            Ok(thread) => {
+                lane.job = Some(LaneJob {
+                    id,
+                    rx,
+                    thread,
+                    cancel,
+                })
+            }
+            Err(e) => self.release(&id, &format!("did not start (no thread: {e})")),
+        }
+    }
+
+    /// Stops the lane at the thread's end: the running commit's check is killed and nothing
+    /// more is started; it is waited for up to [`STOP_WAIT`] (a git or gh call ends within its
+    /// own limit after that, and the next start gives an unfinished proposal back).
+    fn stop_lane(&self, lane: &mut PrLane) {
+        let Some(job) = lane.job.take() else {
+            return;
+        };
+        job.cancel.store(true, Ordering::SeqCst);
+        match job.rx.recv_timeout(STOP_WAIT) {
+            Ok(notes) => {
+                let _ = job.thread.join();
+                self.pr_notes(notes);
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                let _ = job.thread.join();
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+        }
+    }
+
+    fn pr_notes(&self, notes: Vec<PrNote>) {
+        for n in notes {
+            self.shared.notice(n.text);
+        }
+    }
+
+    /// `id` claimed by the lane but not committed: `waiting` again (it stays marked as taken, so
+    /// the lane does not take it again; `a` still can), with a notice.
+    fn release(&self, id: &str, why: &str) {
+        let note = match release_applying(&self.store, Some(id)) {
+            Ok(_) => format!("monitor: the commit of {id} {why}; it waits again"),
+            Err(e) => format!("monitor: the commit of {id} {why}; it was not given back ({e})"),
+        };
+        self.shared.notice(note);
+    }
+}
+
+/// The team run of the view's approve and revert (code-chosen): the watched leader's claude
+/// session, else this runtime's start (`mon_pr::run_key`). The PR lane commits only once a
+/// leader is known.
+fn run_key_of(shared: &Shared) -> String {
+    let leader = lock(&shared.view).leader.clone();
+    mon_pr::run_key(leader.as_deref(), shared.epoch)
+}
+
+/// The PR lane's state on the monitor thread.
+#[derive(Default)]
+struct PrLane {
+    /// The commit that runs now (one at a time).
+    job: Option<LaneJob>,
+    /// Proposals whose claim the store refused this runtime: not asked again every tick.
+    refused: BTreeSet<String>,
+}
+
+/// One automatic commit on its own thread.
+struct LaneJob {
+    id: String,
+    rx: Receiver<Vec<PrNote>>,
+    thread: JoinHandle<()>,
+    /// Set when the monitor thread stops: the check is killed, nothing more is started.
+    cancel: Arc<AtomicBool>,
+}
+
+/// What an automatic commit's thread owns.
+struct LaneInput {
+    cfg: PrConfig,
+    store: Arc<Mutex<MonitorStore>>,
+    run: String,
+    identifiers: Vec<String>,
+    rules: Vec<String>,
+    scratch: PathBuf,
+    lang: Lang,
+    cancel: Arc<AtomicBool>,
+}
+
+impl LaneInput {
+    fn commit(&self, id: &str) -> Vec<PrNote> {
+        let gate = PluginCheck {
+            cancel: Some(Arc::clone(&self.cancel)),
+            ..PluginCheck::default()
+        };
+        let job = PrJob {
+            cfg: &self.cfg,
+            store: &self.store,
+            run: &self.run,
+            gate: &gate,
+            scratch: &self.scratch,
+            lang: self.lang,
+            cancel: &self.cancel,
+        };
+        let ctx = ProposalContext {
+            destination: Destination::Repo,
+            identifiers: &self.identifiers,
+            rules_findings: &self.rules,
+        };
+        mon_pr::commit(&job, id, How::Auto(ctx))
+    }
+}
+
+/// Gives text proposals for the plugin repository left `applying` their `waiting` state back
+/// (`only`: that one proposal), in one store write tried again once when another writer moved
+/// the file on. A proposal an unsettled legacy landing names keeps its state (the start
+/// reconcile settles it). The ids given back.
+fn release_applying(
+    store: &Mutex<MonitorStore>,
+    only: Option<&str>,
+) -> Result<Vec<String>, MonStoreError> {
+    let mut released = Vec::new();
+    let mut edit = |f: &mut MonitorFile| {
+        released.clear();
+        let settling: Vec<String> = f
+            .mrs
+            .iter()
+            .filter(|m| m.phase.in_progress())
+            .map(|m| m.proposal.clone())
+            .collect();
+        for p in &mut f.proposals {
+            if p.state == ProposalState::Applying
+                && p.proposal.kind == ProposalKind::Text
+                && p.proposal.destination == Destination::Repo
+                && only.is_none_or(|id| id == p.proposal.id)
+                && !settling.contains(&p.proposal.id)
+            {
+                p.state = ProposalState::Waiting;
+                released.push(p.proposal.id.clone());
+            }
+        }
+    };
+    {
+        let mut g = lock(store);
+        if released_needed(g.data(), only) {
+            match g.update(&mut edit) {
+                Err(MonStoreError::Stale { .. }) => g.update(&mut edit).map(drop)?,
+                r => r.map(drop)?,
+            }
+        }
+    }
+    Ok(released)
+}
+
+/// A proposal [`release_applying`] would give back exists (nothing is written otherwise).
+fn released_needed(f: &MonitorFile, only: Option<&str>) -> bool {
+    f.proposals.iter().any(|p| {
+        p.state == ProposalState::Applying
+            && p.proposal.kind == ProposalKind::Text
+            && p.proposal.destination == Destination::Repo
+            && only.is_none_or(|id| id == p.proposal.id)
+    })
 }
 
 /// MON-6 identifiers of a watched run (code-chosen): the repo folder name and the Files paths

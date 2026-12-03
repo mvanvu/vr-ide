@@ -266,6 +266,9 @@ pub enum ProposalState {
     Override,
     Task,
     Rejected,
+    /// D-WS2-8: committed on the run's pull request branch (`PrRun`), pushed when vr-ide has
+    /// push access; review and merge happen on GitHub.
+    InPr,
 }
 
 impl ProposalState {
@@ -366,6 +369,114 @@ pub struct MrRecord {
     pub commit: Option<String>,
 }
 
+/// D-WS2-9: whether the branch of a pull request run reaches the plugin repository.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PushState {
+    /// Nothing pushed yet.
+    #[default]
+    Untried,
+    /// The last push of the branch was taken.
+    Pushed,
+    /// The push was refused once: later commits stay local (no second try, AC-M3).
+    Refused,
+}
+
+/// Where a pull request run stands (D-WS2-8, D-WS2-9).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PrRunState {
+    /// The branch takes the next commit of its run.
+    #[default]
+    Open,
+    /// The pull request was merged or closed on GitHub: the next proposal of the run starts a
+    /// new branch and pull request.
+    Closed,
+}
+
+/// One commit vr-ide made on a pull request branch.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrCommit {
+    /// The proposal it adds, or reverts when `revert_of` is set.
+    pub proposal: String,
+    pub commit: String,
+    /// This commit reverts that commit of the same branch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revert_of: Option<String>,
+    /// The commit that reverted this one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reverted_by: Option<String>,
+}
+
+/// `team-rules/<n>`: the pull request branch of one team run (D-WS2-8), a store record.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrRun {
+    pub n: u32,
+    /// The team run it belongs to (code-chosen key: the watched leader session).
+    pub run: String,
+    pub branch: String,
+    /// The branch's last commit in the work clone.
+    pub head: String,
+    #[serde(default)]
+    pub state: PrRunState,
+    #[serde(default)]
+    pub push: PushState,
+    /// The pull request vr-ide opened (GitHub only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    /// Opening the pull request failed once (the notice named the command); not tried again.
+    #[serde(default)]
+    pub pr_refused: bool,
+    #[serde(default)]
+    pub commits: Vec<PrCommit>,
+}
+
+impl PrRun {
+    /// The live (not reverted) commit of `proposal` on this branch.
+    pub fn commit_of(&self, proposal: &str) -> Option<&PrCommit> {
+        self.commits
+            .iter()
+            .rev()
+            .find(|c| c.proposal == proposal && c.revert_of.is_none() && c.reverted_by.is_none())
+    }
+}
+
+/// The pull request book of the monitor store (D-WS2-8).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct PrBook {
+    #[serde(default)]
+    pub runs: Vec<PrRun>,
+    /// Proposals the automatic commit took once: it never takes one twice (no retry loop); `a`
+    /// in the Monitor view commits one again.
+    #[serde(default)]
+    pub tried: Vec<String>,
+    /// The plugin check's log tail per proposal whose commit it refused.
+    #[serde(default)]
+    pub gate_logs: BTreeMap<String, String>,
+}
+
+impl PrBook {
+    pub fn is_empty(&self) -> bool {
+        self.runs.is_empty() && self.tried.is_empty() && self.gate_logs.is_empty()
+    }
+
+    /// The open run of `run`, if any (the newest).
+    pub fn open_run(&self, run: &str) -> Option<&PrRun> {
+        self.runs
+            .iter()
+            .rev()
+            .find(|r| r.run == run && r.state == PrRunState::Open)
+    }
+
+    /// The run and live commit that hold `proposal`, newest first.
+    pub fn holding(&self, proposal: &str) -> Option<(&PrRun, &PrCommit)> {
+        self.runs
+            .iter()
+            .rev()
+            .find_map(|r| r.commit_of(proposal).map(|c| (r, c)))
+    }
+}
+
 /// Next numbers the store hands out.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct Seq {
@@ -448,6 +559,10 @@ mod tests {
             names(serde_json::to_value(ProposalState::GateFailed).unwrap()),
             "gate-failed"
         );
+        assert_eq!(
+            names(serde_json::to_value(ProposalState::InPr).unwrap()),
+            "in-pr"
+        );
         assert_eq!(names(serde_json::to_value(Stage::Draft).unwrap()), "draft");
         assert_eq!(
             names(serde_json::to_value(Destination::Override).unwrap()),
@@ -461,7 +576,9 @@ mod tests {
         use ProposalState::*;
         assert_eq!(Approved.at_start(), Waiting);
         assert_eq!(Applying.at_start(), Waiting);
-        for s in [Waiting, GateFailed, Stale, Merged, Override, Task, Rejected] {
+        for s in [
+            Waiting, GateFailed, Stale, Merged, Override, Task, Rejected, InPr,
+        ] {
             assert_eq!(s.at_start(), s);
         }
     }

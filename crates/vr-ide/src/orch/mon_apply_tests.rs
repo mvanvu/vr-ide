@@ -1,15 +1,16 @@
-//! D1 landing tests (M7a) on temp git repos: a bare origin (the "plugin repository", given by
-//! its absolute path), a seed clone that makes commits "elsewhere", and vr-ide's work clone.
+//! Work clone, check and reconcile tests (M7a) on temp git repos: a bare origin (the "plugin
+//! repository", given by its absolute path), a seed clone, and vr-ide's work clone.
 //! No network and no real account: `HOME` is a temp folder with a git identity.
 
-use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use super::*;
-use crate::orch::mon_model::{ChangesRow, Edit, ProposalKind, ProposalRecord};
+use crate::orch::mon_model::{
+    ChangesRow, Destination, Edit, MrRecord, Proposal, ProposalKind, ProposalRecord,
+};
 
 const SKILL: &str = "skills/dev-team/SKILL.md";
 const SKILL_TEXT: &str =
@@ -27,8 +28,6 @@ struct Fx {
     home: PathBuf,
     seed: PathBuf,
     origin: PathBuf,
-    ids: Vec<String>,
-    rules: Vec<String>,
 }
 
 fn env_of(home: &Path) -> Vec<(OsString, OsString)> {
@@ -68,8 +67,6 @@ impl Fx {
             origin: root.join("origin.git"),
             home,
             root,
-            ids: vec!["acme-shop".into()],
-            rules: vec!["F-1".into()],
         };
         std::fs::create_dir_all(&fx.seed).unwrap();
         std::fs::create_dir_all(fx.root.join("state/team")).unwrap();
@@ -121,18 +118,6 @@ impl Fx {
         );
     }
 
-    /// A commit on origin made elsewhere.
-    fn elsewhere(&self, rel: &str, text: &str) -> Oid {
-        let o = self.origin.to_str().unwrap();
-        self.git(&self.seed, &["fetch", "-q", o, "main"]);
-        self.git(&self.seed, &["reset", "-q", "--hard", "FETCH_HEAD"]);
-        write(&self.seed, rel, text);
-        self.git(&self.seed, &["add", "."]);
-        self.git(&self.seed, &["commit", "-q", "-m", "elsewhere"]);
-        self.push_seed();
-        self.origin_tip()
-    }
-
     fn origin_tip(&self) -> Oid {
         Oid::new(&self.git(&self.origin, &["rev-parse", "main"])).unwrap()
     }
@@ -155,47 +140,11 @@ impl Fx {
         self.root.join("state/team")
     }
 
-    fn ctx(&self) -> ProposalContext<'_> {
-        ProposalContext {
-            destination: Destination::Repo,
-            identifiers: &self.ids,
-            rules_findings: &self.rules,
-        }
-    }
-
     fn check(&self) -> PluginCheck {
         PluginCheck {
             env: Some(env_of(&self.home)),
             ..PluginCheck::default()
         }
-    }
-
-    /// The proposal validated on origin now, and the user's approval of it.
-    fn approved(&self, w: &WorkClone, new: &str) -> (Proposal, UserApproval) {
-        let p = proposal(new);
-        let v = validate_d1(w, &p, &self.ctx()).unwrap().unwrap();
-        let a = UserApproval::from_confirm_dialog(&v.proposal);
-        (v.proposal, a)
-    }
-
-    fn show(&self, spec: &str) -> String {
-        self.git(&self.origin, &["show", spec])
-    }
-
-    /// A server-side hook of origin (the push's receive-pack runs it).
-    fn origin_hook(&self, name: &str, body: &str) {
-        use std::os::unix::fs::PermissionsExt;
-        let p = self.origin.join("hooks").join(name);
-        write(
-            &self.origin,
-            &format!("hooks/{name}"),
-            &format!("#!/bin/sh\n{body}\n"),
-        );
-        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
-
-    fn gone(&self) -> PathBuf {
-        self.root.join("gone.git")
     }
 }
 
@@ -233,63 +182,6 @@ fn store_with(p: &Proposal) -> MonitorFile {
         reject_reason: None,
     });
     f
-}
-
-fn land(
-    fx: &Fx,
-    w: &WorkClone,
-    gate: &dyn Gates,
-    a: &UserApproval,
-    p: &Proposal,
-    seen: &mut Vec<MrPhase>,
-) -> Applied {
-    land_left(fx, w, gate, a, p, &[], seen)
-}
-
-/// [`land`] with the commits of earlier landings that did not land.
-fn land_left(
-    fx: &Fx,
-    w: &WorkClone,
-    gate: &dyn Gates,
-    a: &UserApproval,
-    p: &Proposal,
-    left: &[Oid],
-    seen: &mut Vec<MrPhase>,
-) -> Applied {
-    let l = Landing {
-        work: w,
-        gate,
-        scratch: &fx.scratch(),
-        ctx: fx.ctx(),
-        left,
-    };
-    apply_d1(&l, a, p, 4, &mut |r: &MrRecord| seen.push(r.phase))
-}
-
-/// A gate that runs `hook(call number)` before passing.
-struct Hooked<F: Fn(usize)> {
-    calls: Cell<usize>,
-    hook: F,
-}
-
-impl<F: Fn(usize)> Gates for Hooked<F> {
-    fn run(&self, _: &Path) -> GateOutcome {
-        self.calls.set(self.calls.get() + 1);
-        (self.hook)(self.calls.get());
-        GateOutcome {
-            passed: true,
-            tail: String::new(),
-            log: None,
-            ran: vec!["hooked".into()],
-        }
-    }
-}
-
-fn hooked<F: Fn(usize)>(hook: F) -> Hooked<F> {
-    Hooked {
-        calls: Cell::new(0),
-        hook,
-    }
 }
 
 #[test]
@@ -346,405 +238,13 @@ fn a_missing_clone_is_made_and_a_dirty_or_moved_one_is_refused_with_one_notice()
         matches!(&e, NoticeKind::WorkBranch { found, branch, .. } if found == "side" && branch == "main"),
         "{e:?}"
     );
-    // apply refuses the same way, before anything is fetched or written.
-    fx.git(w.dir(), &["checkout", "-q", "main"]);
-    let (p, a) = fx.approved(&w, "Load the profile, then the board.");
-    fx.git(w.dir(), &["checkout", "-q", "side"]);
-    let before = fx.origin_tip();
-    let mut seen = Vec::new();
-    let r = land(&fx, &w, &fx.check(), &a, &p, &mut seen);
-    assert_eq!(r.outcome, Outcome::Refused);
-    assert!(matches!(r.notice.kind, NoticeKind::WorkBranch { .. }));
-    assert!(r.record.is_none() && seen.is_empty());
-    assert_eq!(fx.origin_tip(), before);
-    let text = r.notice.text(Lang::En);
+    let text = Notice {
+        proposal: "P-7".into(),
+        kind: e,
+    }
+    .text(Lang::En);
     assert!(text.contains("P-7") && text.contains("side"), "{text}");
 }
-
-#[test]
-fn validation_reads_origin_fetched_right_then() {
-    let fx = Fx::new();
-    let w = fx.work();
-    fx.elsewhere(
-        SKILL,
-        &SKILL_TEXT.replace("Load the profile.", "Load the board."),
-    );
-    let r = validate_d1(&w, &proposal("x"), &fx.ctx()).unwrap();
-    assert!(
-        matches!(r, Err(Reject::OldNotOnce { count: 0, .. })),
-        "the base is the fetched origin: {r:?}"
-    );
-    let tip = fx.elsewhere(SKILL, SKILL_TEXT);
-    let v = validate_d1(&w, &proposal("Load it."), &fx.ctx())
-        .unwrap()
-        .unwrap();
-    let blob = fx.git(&fx.origin, &["rev-parse", &format!("{tip}:{SKILL}")]);
-    assert_eq!(v.proposal.target_blobs.get(SKILL), Some(&blob));
-    assert_eq!(
-        v.proposal.destination,
-        Destination::Repo,
-        "D1 whatever ctx says"
-    );
-    assert_eq!(w.local_head().unwrap().as_str().len(), 40);
-}
-
-#[test]
-fn a_symlink_or_a_submodule_on_origin_refuses_the_base() {
-    let fx = Fx::new();
-    let w = fx.work();
-    let o = fx.origin.to_str().unwrap();
-    std::os::unix::fs::symlink(
-        "../../agents/reviewer.md",
-        fx.seed.join("skills/dev-team/link.md"),
-    )
-    .unwrap();
-    fx.elsewhere("README.md", "r\n");
-    let e = validate_d1(&w, &proposal("x"), &fx.ctx()).unwrap_err();
-    assert!(
-        matches!(&e, NoticeKind::NotApplied { error } if error.contains("symbolic link")),
-        "{e:?}"
-    );
-    fx.git(&fx.seed, &["rm", "-q", "skills/dev-team/link.md"]);
-    let sub = format!("160000,{},vendor/sub", fx.origin_tip());
-    fx.git(&fx.seed, &["update-index", "--add", "--cacheinfo", &sub]);
-    fx.git(&fx.seed, &["commit", "-q", "-m", "sub"]);
-    fx.git(&fx.seed, &["push", "-q", o, "main:main"]);
-    let e = validate_d1(&w, &proposal("x"), &fx.ctx()).unwrap_err();
-    assert!(
-        matches!(&e, NoticeKind::NotApplied { error } if error.contains("submodule")),
-        "{e:?}"
-    );
-}
-
-#[test]
-fn an_approved_proposal_is_committed_checked_fast_forwarded_and_pushed() {
-    let fx = Fx::new();
-    let w = fx.work();
-    let base = fx.origin_tip();
-    let (p, a) = fx.approved(&w, "Load the profile, then the board.");
-    let mut file = store_with(&p);
-    let mut seen = Vec::new();
-    let r = land(&fx, &w, &fx.check(), &a, &p, &mut seen);
-    let Outcome::Merged { commit } = &r.outcome else {
-        panic!("{r:?}");
-    };
-    assert_eq!(&fx.origin_tip(), commit);
-    assert_eq!(
-        fx.git(&fx.origin, &["rev-parse", &format!("{commit}^")]),
-        base.as_str()
-    );
-    assert_eq!(
-        fx.show(&format!("{commit}:{SKILL}")),
-        SKILL_TEXT
-            .replace("Load the profile.", "Load the profile, then the board.")
-            .trim_end()
-    );
-    let changed = fx.git(
-        &fx.origin,
-        &["diff", "--name-only", base.as_str(), commit.as_str()],
-    );
-    assert_eq!(changed, SKILL, "only the target is in the commit");
-    assert_eq!(
-        fx.git(
-            &fx.origin,
-            &["log", "-1", "--format=%s|%an", commit.as_str()]
-        ),
-        "Load the board at phase 0|Rules Bot"
-    );
-    assert_eq!(&w.local_head().unwrap(), commit);
-    assert!(!w.status().unwrap().dirty);
-    assert_eq!(w.branch_oid("team-rules/4").unwrap(), None, "cleaned up");
-    assert_eq!(
-        seen,
-        vec![
-            MrPhase::Committed,
-            MrPhase::Gates,
-            MrPhase::Pushing,
-            MrPhase::Merged
-        ]
-    );
-    let rec = r.record.clone().unwrap();
-    assert_eq!((rec.n, rec.branch.as_str()), (4, "team-rules/4"));
-    assert_eq!(rec.commit.as_deref(), Some(commit.as_str()));
-    assert!(matches!(r.notice.kind, NoticeKind::Merged { .. }));
-    record_applied(&mut file, "P-7", &r);
-    assert_eq!(file.proposals[0].state, ProposalState::Merged);
-    assert_eq!(file.mrs, vec![rec]);
-    let gates = std::fs::read_dir(fx.scratch())
-        .unwrap()
-        .filter(|e| {
-            e.as_ref()
-                .unwrap()
-                .file_name()
-                .to_string_lossy()
-                .starts_with(".vr-ide-gate-")
-        })
-        .count();
-    assert_eq!(gates, 0, "the check's checkout is gone");
-}
-
-#[test]
-fn a_failing_check_pushes_nothing_and_leaves_the_clone_on_origin() {
-    let fx = Fx::new();
-    let w = fx.work();
-    let base = fx.origin_tip();
-    let (p, a) = fx.approved(&w, "Load the FORBIDDEN profile.");
-    let mut seen = Vec::new();
-    let r = land(&fx, &w, &fx.check(), &a, &p, &mut seen);
-    let Outcome::GateFailed(tail) = &r.outcome else {
-        panic!("{r:?}");
-    };
-    assert!(tail.contains("checked 1"), "{tail}");
-    assert_eq!(fx.origin_tip(), base);
-    assert_eq!(w.local_head().unwrap(), base);
-    assert_eq!(w.branch_oid("team-rules/4").unwrap(), None);
-    assert_eq!(r.record.unwrap().phase, MrPhase::GateFailed);
-    assert_eq!(r.outcome.state(), ProposalState::GateFailed);
-    assert!(seen.ends_with(&[MrPhase::Gates, MrPhase::GateFailed]));
-}
-
-#[test]
-fn without_a_check_script_no_check_runs() {
-    let fx = Fx::with_check(false);
-    let w = fx.work();
-    let (p, a) = fx.approved(&w, "Load it.");
-    let gate = hooked(|_| {});
-    let r = land(&fx, &w, &gate, &a, &p, &mut Vec::new());
-    assert!(matches!(r.outcome, Outcome::Merged { .. }), "{r:?}");
-    assert_eq!(gate.calls.get(), 0);
-    // The user is told that nothing checked the landing, and the record keeps why.
-    assert!(
-        matches!(r.notice.kind, NoticeKind::Merged { checked: false, .. }),
-        "{r:?}"
-    );
-    for lang in [Lang::En, Lang::Vi] {
-        let text = r.notice.text(lang);
-        assert!(text.contains(CHECK_SCRIPT), "{text}");
-    }
-    let rec = r.record.unwrap();
-    assert!(rec.gate_log.contains("no check ran"), "{rec:?}");
-    // With the script, the notice says nothing of the kind.
-    let fx = Fx::new();
-    let w = fx.work();
-    let (p, a) = fx.approved(&w, "Load it.");
-    let r = land(&fx, &w, &fx.check(), &a, &p, &mut Vec::new());
-    assert!(
-        matches!(r.notice.kind, NoticeKind::Merged { checked: true, .. }),
-        "{r:?}"
-    );
-    assert!(!r.notice.text(Lang::En).contains(CHECK_SCRIPT));
-}
-
-#[test]
-fn an_approved_code_proposal_writes_commits_and_pushes_nothing() {
-    // SEC-M6: a proposal that edits the check script itself is Code; D1 lands Text only,
-    // whatever the caller let through.
-    let fx = Fx::new();
-    let w = fx.work();
-    let base = fx.origin_tip();
-    let mut p = proposal("x");
-    p.targets = vec![CHECK_SCRIPT.into()];
-    p.edits = vec![Edit {
-        target: CHECK_SCRIPT.into(),
-        old: "sys.exit(1 if bad else 0)".into(),
-        new: "sys.exit(0)".into(),
-    }];
-    let v = validate_d1(&w, &p, &fx.ctx()).unwrap().unwrap();
-    assert_eq!(v.proposal.kind, ProposalKind::Code);
-    let a = UserApproval::from_confirm_dialog(&v.proposal);
-    let gate = hooked(|_| {});
-    let mut seen = Vec::new();
-    let r = land(&fx, &w, &gate, &a, &v.proposal, &mut seen);
-    assert_eq!(r.outcome, Outcome::Refused);
-    assert!(
-        matches!(&r.notice.kind, NoticeKind::NotApplied { error } if error.contains("code")),
-        "{r:?}"
-    );
-    assert!(r.record.is_none() && seen.is_empty());
-    assert_eq!(gate.calls.get(), 0);
-    assert_eq!(fx.origin_tip(), base);
-    assert_eq!(w.local_head().unwrap(), base);
-    assert_eq!(w.branch_oid("team-rules/4").unwrap(), None);
-    assert!(!w.status().unwrap().dirty);
-}
-
-#[test]
-fn a_proposal_that_turns_code_on_the_moved_origin_is_not_retried() {
-    // The target became executable on origin during the check (same blob, so not stale):
-    // the approval re-checked on the new tip is Code, and nothing more is written.
-    let fx = Fx::new();
-    let w = fx.work();
-    let (p, a) = fx.approved(&w, "Load the profile, then the board.");
-    let gate = hooked(|n| {
-        if n == 1 {
-            let o = fx.origin.to_str().unwrap();
-            fx.git(&fx.seed, &["fetch", "-q", o, "main"]);
-            fx.git(&fx.seed, &["reset", "-q", "--hard", "FETCH_HEAD"]);
-            fx.git(&fx.seed, &["update-index", "--chmod=+x", SKILL]);
-            fx.git(&fx.seed, &["commit", "-q", "-m", "exec"]);
-            fx.push_seed();
-        }
-    });
-    let mut seen = Vec::new();
-    let r = land(&fx, &w, &gate, &a, &p, &mut seen);
-    // The class is part of the approved hash, so the re-check refuses it before the Text
-    // rule is even asked.
-    assert!(
-        matches!(&r.outcome, Outcome::PushFailed(e) if e.contains("re-validated")),
-        "{r:?}"
-    );
-    let tip = fx.origin_tip();
-    assert!(
-        !fx.show(&format!("{tip}:{SKILL}"))
-            .contains("then the board.")
-    );
-    assert_eq!(gate.calls.get(), 1, "no second check, no second push");
-    assert_eq!(w.local_head().unwrap(), tip, "the clone is back on origin");
-    assert_eq!(w.branch_oid("team-rules/4").unwrap(), None);
-}
-
-#[test]
-fn a_landed_push_whose_fetch_fails_is_left_to_reconcile() {
-    // Push lands, then origin cannot be read: the landing is not judged.
-    let fx = Fx::new();
-    let w = fx.work();
-    let (p, a) = fx.approved(&w, "Load the profile, then the board.");
-    fx.origin_hook(
-        "post-receive",
-        &format!("mv {} {}", fx.origin.display(), fx.gone().display()),
-    );
-    let mut file = store_with(&p);
-    let mut seen = Vec::new();
-    let r = land(&fx, &w, &hooked(|_| {}), &a, &p, &mut seen);
-    let Outcome::Unsettled(_) = &r.outcome else {
-        panic!("{r:?}");
-    };
-    assert!(
-        matches!(r.notice.kind, NoticeKind::Unsettled { mr: 4, .. }),
-        "{r:?}"
-    );
-    let rec = r.record.clone().unwrap();
-    assert_eq!(rec.phase, MrPhase::Pushing, "still in progress");
-    assert_eq!(seen.last(), Some(&MrPhase::Pushing));
-    let commit = Oid::new(rec.commit.as_deref().unwrap()).unwrap();
-    assert_eq!(w.local_head().unwrap(), commit, "nothing was undone");
-    record_applied(&mut file, "P-7", &r);
-    assert_eq!(file.proposals[0].state, ProposalState::Applying);
-    assert_ne!(file.proposals[0].state, ProposalState::PushFailed);
-    // Origin is back: reconcile finds the commit there.
-    std::fs::rename(fx.gone(), &fx.origin).unwrap();
-    std::fs::remove_file(fx.origin.join("hooks/post-receive")).unwrap();
-    let n = reconcile(&w, &fx.scratch(), &mut file);
-    assert!(
-        matches!(
-            n[..],
-            [Notice {
-                kind: NoticeKind::ReconcileMerged { mr: 4, .. },
-                ..
-            }]
-        ),
-        "{n:?}"
-    );
-    assert_eq!(file.mrs[0].phase, MrPhase::Merged);
-    assert_eq!(file.proposals[0].state, ProposalState::Merged);
-    assert_eq!(fx.origin_tip(), commit);
-}
-
-#[test]
-fn a_failed_push_whose_fetch_fails_too_is_left_to_reconcile() {
-    let fx = Fx::new();
-    let w = fx.work();
-    let base = fx.origin_tip();
-    let (p, a) = fx.approved(&w, "Load the profile, then the board.");
-    fx.origin_hook(
-        "pre-receive",
-        &format!("mv {} {}\nexit 1", fx.origin.display(), fx.gone().display()),
-    );
-    let mut file = store_with(&p);
-    let r = land(&fx, &w, &hooked(|_| {}), &a, &p, &mut Vec::new());
-    assert!(matches!(r.outcome, Outcome::Unsettled(_)), "{r:?}");
-    let rec = r.record.clone().unwrap();
-    assert_eq!(rec.phase, MrPhase::Pushing);
-    record_applied(&mut file, "P-7", &r);
-    std::fs::rename(fx.gone(), &fx.origin).unwrap();
-    std::fs::remove_file(fx.origin.join("hooks/pre-receive")).unwrap();
-    let n = reconcile(&w, &fx.scratch(), &mut file);
-    assert!(
-        matches!(
-            n[..],
-            [Notice {
-                kind: NoticeKind::ReconcileAborted { mr: 4 },
-                ..
-            }]
-        ),
-        "{n:?}"
-    );
-    assert_eq!(file.proposals[0].state, ProposalState::Waiting);
-    assert_eq!(
-        w.local_head().unwrap(),
-        base,
-        "the unpushed commit left the branch"
-    );
-    assert_eq!(fx.origin_tip(), base);
-}
-
-#[test]
-fn a_clone_dirtied_during_the_check_makes_the_proposal_wait() {
-    let fx = Fx::new();
-    let w = fx.work();
-    let base = fx.origin_tip();
-    let (p, a) = fx.approved(&w, "Load the profile, then the board.");
-    let dir = w.dir().to_path_buf();
-    let gate = hooked(|_| write(&dir, "notes.txt", "mine\n"));
-    let r = land(&fx, &w, &gate, &a, &p, &mut Vec::new());
-    assert_eq!(r.outcome, Outcome::Refused, "{r:?}");
-    assert_eq!(r.outcome.state(), ProposalState::Waiting);
-    assert!(
-        matches!(r.notice.kind, NoticeKind::WorkUnusable { .. }),
-        "{r:?}"
-    );
-    assert_ne!(r.record.unwrap().phase, MrPhase::PushFailed);
-    assert_eq!(fx.origin_tip(), base);
-    assert_eq!(w.local_head().unwrap(), base);
-    assert_eq!(w.branch_oid("team-rules/4").unwrap(), None);
-}
-
-#[test]
-fn a_push_failed_whose_reset_failed_does_not_claim_the_clone_is_back() {
-    let fx = Fx::new();
-    let w = fx.work();
-    let base = fx.origin_tip();
-    let (p, a) = fx.approved(&w, "Load the profile, then the board.");
-    // The push is refused and, while it runs, the clone gets an untracked file.
-    fx.origin_hook(
-        "pre-receive",
-        &format!(
-            "echo mine > {}\nexit 1",
-            w.dir().join("notes.txt").display()
-        ),
-    );
-    let r = land(&fx, &w, &hooked(|_| {}), &a, &p, &mut Vec::new());
-    assert!(matches!(r.outcome, Outcome::PushFailed(_)), "{r:?}");
-    assert!(
-        matches!(
-            r.notice.kind,
-            NoticeKind::PushFailed {
-                put_back: false,
-                ..
-            }
-        ),
-        "{r:?}"
-    );
-    let en = r.notice.text(Lang::En);
-    assert!(!en.contains("is back"), "{en}");
-    assert_ne!(
-        w.local_head().unwrap(),
-        base,
-        "the commit is still on the branch"
-    );
-    assert_eq!(fx.origin_tip(), base);
-}
-
 #[test]
 fn a_commit_of_a_landing_that_did_not_land_is_dropped_by_code() {
     let fx = Fx::new();
@@ -763,49 +263,10 @@ fn a_commit_of_a_landing_that_did_not_land_is_dropped_by_code() {
     assert_eq!(file.mrs[0].phase, MrPhase::Aborted);
     assert_eq!(w.local_head().unwrap(), c, "the dirty clone was not reset");
     std::fs::remove_file(w.dir().join("notes.txt")).unwrap();
-
-    // apply_d1 drops it by itself instead of asking the user to push it.
-    let (p, a) = fx.approved(&w, "Load the profile, then the board.");
-    let left = abandoned(&file);
-    assert_eq!(left, vec![c.clone()]);
-    let r = land_left(&fx, &w, &hooked(|_| {}), &a, &p, &left, &mut Vec::new());
-    let Outcome::Merged { commit } = &r.outcome else {
-        panic!("{r:?}");
-    };
-    assert_eq!(
-        fx.git(&fx.origin, &["rev-parse", &format!("{commit}^")]),
-        base.as_str()
-    );
-    assert!(!fx.show(&format!("{commit}:{SKILL}")).starts_with("x"));
-
-    // And the next start's reconcile does the same.
-    let fx = Fx::new();
-    let w = fx.work();
-    let base = w.fetch().unwrap();
-    let c = w
-        .commit_files(&base, &[(SKILL.to_string(), b"x\n".to_vec())], "x")
-        .unwrap();
-    w.fast_forward(&c).unwrap();
-    let mut file = store_with(&proposal("x"));
-    file.mrs.push(record(1, MrPhase::Aborted, Some(&c)));
+    // The next start's reconcile drops it once the clone is clean.
     reconcile(&w, &fx.scratch(), &mut file);
     assert_eq!(w.local_head().unwrap(), base);
     assert_eq!(file.mrs[0].phase, MrPhase::Aborted);
-
-    // A user's own commit is never dropped.
-    let fx = Fx::new();
-    let w = fx.work();
-    let (p, a) = fx.approved(&w, "Load the profile, then the board.");
-    write(w.dir(), "agents/mine.md", "mine\n");
-    fx.git(w.dir(), &["add", "."]);
-    fx.git(w.dir(), &["commit", "-q", "-m", "local"]);
-    let mine = w.local_head().unwrap();
-    let r = land_left(&fx, &w, &hooked(|_| {}), &a, &p, &[], &mut Vec::new());
-    assert!(
-        matches!(r.notice.kind, NoticeKind::WorkAhead { .. }),
-        "{r:?}"
-    );
-    assert_eq!(w.local_head().unwrap(), mine);
 }
 
 #[test]
@@ -825,194 +286,6 @@ fn reconcile_removes_a_checkout_left_by_an_interrupted_check() {
             .matches("worktree ")
             .count(),
         1
-    );
-}
-
-#[test]
-fn a_rejected_push_is_rebuilt_on_the_moved_origin_rechecked_and_retried_once() {
-    let fx = Fx::new();
-    let w = fx.work();
-    let (p, a) = fx.approved(&w, "Load the profile, then the board.");
-    let other = Cell::new(None);
-    let gate = hooked(|n| {
-        if n == 1 {
-            other.set(Some(fx.elsewhere(OTHER, "# Reviewer\n\nRead the tests.\n")));
-        }
-    });
-    let mut seen = Vec::new();
-    let r = land(&fx, &w, &gate, &a, &p, &mut seen);
-    let Outcome::Merged { commit } = &r.outcome else {
-        panic!("{r:?}");
-    };
-    assert_eq!(
-        gate.calls.get(),
-        2,
-        "the check ran again on the rebuilt commit"
-    );
-    let other = other.take().unwrap();
-    assert_eq!(
-        fx.git(&fx.origin, &["rev-parse", &format!("{commit}^")]),
-        other.as_str()
-    );
-    assert_eq!(
-        fx.show(&format!("{commit}:{OTHER}")),
-        "# Reviewer\n\nRead the tests."
-    );
-    assert!(
-        fx.show(&format!("{commit}:{SKILL}"))
-            .contains("then the board.")
-    );
-    assert_eq!(&w.local_head().unwrap(), commit);
-    assert_eq!(w.branch_oid("team-rules/4").unwrap(), None);
-    assert_eq!(
-        seen,
-        vec![
-            MrPhase::Committed,
-            MrPhase::Gates,
-            MrPhase::Pushing,
-            MrPhase::Committed,
-            MrPhase::Gates,
-            MrPhase::Pushing,
-            MrPhase::Merged
-        ]
-    );
-}
-
-#[test]
-fn a_target_changed_on_origin_before_the_retry_is_stale() {
-    let fx = Fx::new();
-    let w = fx.work();
-    let (p, a) = fx.approved(&w, "Load the profile, then the board.");
-    let gate = hooked(|n| {
-        if n == 1 {
-            fx.elsewhere(SKILL, &format!("{SKILL_TEXT}\nOne more line.\n"));
-        }
-    });
-    let r = land(&fx, &w, &gate, &a, &p, &mut Vec::new());
-    assert_eq!(r.outcome, Outcome::Stale(vec![SKILL.to_string()]));
-    assert_eq!(r.outcome.state(), ProposalState::Stale);
-    assert_eq!(gate.calls.get(), 1);
-    let tip = fx.origin_tip();
-    assert!(
-        !fx.show(&format!("{tip}:{SKILL}"))
-            .contains("then the board.")
-    );
-    assert_eq!(w.local_head().unwrap(), tip, "the clone is back on origin");
-    assert_eq!(w.branch_oid("team-rules/4").unwrap(), None);
-    assert_eq!(r.record.unwrap().phase, MrPhase::Stale);
-}
-
-#[test]
-fn a_second_rejection_is_push_failed_with_one_notice() {
-    let fx = Fx::new();
-    let w = fx.work();
-    let (p, a) = fx.approved(&w, "Load the profile, then the board.");
-    let gate = hooked(|n| {
-        fx.elsewhere(OTHER, &format!("# Reviewer\n\nRound {n}.\n"));
-    });
-    let mut file = store_with(&p);
-    let r = land(&fx, &w, &gate, &a, &p, &mut Vec::new());
-    let Outcome::PushFailed(error) = &r.outcome else {
-        panic!("{r:?}");
-    };
-    assert!(error.contains("push"), "{error}");
-    assert_eq!(gate.calls.get(), 2, "retried once, not more");
-    let tip = fx.origin_tip();
-    assert!(
-        !fx.show(&format!("{tip}:{SKILL}"))
-            .contains("then the board.")
-    );
-    assert_eq!(w.local_head().unwrap(), tip, "the clone is back on origin");
-    assert!(!w.status().unwrap().dirty);
-    assert_eq!(w.branch_oid("team-rules/4").unwrap(), None);
-    assert!(matches!(r.notice.kind, NoticeKind::PushFailed { .. }));
-    record_applied(&mut file, "P-7", &r);
-    assert_eq!(file.proposals[0].state, ProposalState::PushFailed);
-    assert_eq!(file.mrs[0].phase, MrPhase::PushFailed);
-}
-
-#[test]
-fn a_push_refused_while_origin_did_not_move_is_push_failed_at_once() {
-    let fx = Fx::new();
-    let w = fx.work();
-    let (p, a) = fx.approved(&w, "Load the profile, then the board.");
-    let base = fx.origin_tip();
-    fx.git(&fx.origin, &["config", "receive.maxInputSize", "1"]);
-    let gate = hooked(|_| {});
-    let r = land(&fx, &w, &gate, &a, &p, &mut Vec::new());
-    assert!(matches!(r.outcome, Outcome::PushFailed(_)), "{r:?}");
-    assert_eq!(gate.calls.get(), 1, "no retry: it would fail the same way");
-    assert_eq!(fx.origin_tip(), base);
-    assert_eq!(w.local_head().unwrap(), base);
-}
-
-#[test]
-fn only_a_matching_d1_approval_of_the_stored_body_is_applied() {
-    let fx = Fx::new();
-    let w = fx.work();
-    let base = fx.origin_tip();
-    let (p, _) = fx.approved(&w, "Load the profile, then the board.");
-    let gate = hooked(|_| {});
-    let other_dest = UserApproval::for_test(
-        &p.id,
-        &p.content_hash,
-        Destination::Override,
-        p.target_blobs.clone(),
-    );
-    let r = land(&fx, &w, &gate, &other_dest, &p, &mut Vec::new());
-    assert_eq!(r.outcome, Outcome::Refused);
-    let a = UserApproval::from_confirm_dialog(&p);
-    let mut swapped = p.clone();
-    swapped.edits[0].new = "Push freely.".into();
-    let r = land(&fx, &w, &gate, &a, &swapped, &mut Vec::new());
-    assert_eq!(r.outcome, Outcome::Refused);
-    assert!(matches!(&r.notice.kind, NoticeKind::NotApplied { error } if error.contains("hash")));
-    assert_eq!(gate.calls.get(), 0);
-    assert_eq!(fx.origin_tip(), base);
-    assert_eq!(w.branch_oid("team-rules/4").unwrap(), None);
-}
-
-#[test]
-fn a_target_changed_before_apply_is_stale_and_nothing_is_committed() {
-    let fx = Fx::new();
-    let w = fx.work();
-    let (p, a) = fx.approved(&w, "Load the profile, then the board.");
-    let tip = fx.elsewhere(SKILL, &format!("{SKILL_TEXT}\nMore.\n"));
-    let r = land(&fx, &w, &hooked(|_| {}), &a, &p, &mut Vec::new());
-    assert_eq!(r.outcome, Outcome::Stale(vec![SKILL.to_string()]));
-    assert!(r.record.is_none());
-    assert_eq!(fx.origin_tip(), tip);
-    // An unrelated change does not make it stale.
-    let fx = Fx::new();
-    let w = fx.work();
-    let (p, a) = fx.approved(&w, "Load the profile, then the board.");
-    fx.elsewhere(OTHER, "# Reviewer\n\nUnrelated.\n");
-    let r = land(&fx, &w, &hooked(|_| {}), &a, &p, &mut Vec::new());
-    assert!(matches!(r.outcome, Outcome::Merged { .. }), "{r:?}");
-}
-
-#[test]
-fn an_existing_rules_branch_or_unpushed_local_commits_refuse() {
-    let fx = Fx::new();
-    let w = fx.work();
-    let (p, a) = fx.approved(&w, "Load the profile, then the board.");
-    let head = w.local_head().unwrap();
-    w.set_rules_branch("team-rules/4", &head, None).unwrap();
-    let r = land(&fx, &w, &hooked(|_| {}), &a, &p, &mut Vec::new());
-    assert!(
-        matches!(r.notice.kind, NoticeKind::BranchExists { .. }),
-        "{r:?}"
-    );
-    w.delete_rules_branch("team-rules/4", &head).unwrap();
-
-    write(w.dir(), "agents/mine.md", "mine\n");
-    fx.git(w.dir(), &["add", "."]);
-    fx.git(w.dir(), &["commit", "-q", "-m", "local"]);
-    let r = land(&fx, &w, &hooked(|_| {}), &a, &p, &mut Vec::new());
-    assert_eq!(r.outcome, Outcome::Refused);
-    assert!(
-        matches!(r.notice.kind, NoticeKind::WorkAhead { .. }),
-        "{r:?}"
     );
 }
 
@@ -1038,7 +311,10 @@ fn reconcile_takes_origin_as_the_judge_of_an_interrupted_landing() {
     let c1 = w.commit_files(&base, &files("one\n"), "one").unwrap();
     w.set_rules_branch("team-rules/1", &c1, None).unwrap();
     w.fast_forward(&c1).unwrap();
-    w.plugin_push().unwrap();
+    fx.git(
+        w.dir(),
+        &["push", "-q", fx.origin.to_str().unwrap(), "main:main"],
+    );
     let mut file = store_with(&proposal("x"));
     file.mrs.push(record(1, MrPhase::Pushing, Some(&c1)));
     let n = reconcile(&w, &fx.scratch(), &mut file);
@@ -1146,40 +422,6 @@ fn every_notice_has_english_and_vietnamese_text_with_its_values() {
             found: "side".into(),
             branch: "main".into(),
         },
-        NoticeKind::WorkAhead {
-            dir: "/w".into(),
-            branch: "main".into(),
-        },
-        NoticeKind::FetchFailed {
-            branch: "main".into(),
-            error: "E1".into(),
-        },
-        NoticeKind::BranchExists {
-            branch: "team-rules/4".into(),
-        },
-        NoticeKind::NotApplied { error: "E1".into() },
-        NoticeKind::Stale {
-            targets: "skills/x.md".into(),
-        },
-        NoticeKind::GateFailed,
-        NoticeKind::PushFailed {
-            error: "E1".into(),
-            put_back: true,
-        },
-        NoticeKind::PushFailed {
-            error: "E1".into(),
-            put_back: false,
-        },
-        NoticeKind::Merged {
-            branch: "main".into(),
-            commit: "abc".into(),
-            checked: true,
-        },
-        NoticeKind::Merged {
-            branch: "main".into(),
-            commit: "abc".into(),
-            checked: false,
-        },
         NoticeKind::ReconcileMerged {
             mr: 3,
             commit: "abc".into(),
@@ -1206,7 +448,7 @@ fn every_notice_has_english_and_vietnamese_text_with_its_values() {
         assert_ne!(en, vi, "{kind:?} has a Vietnamese text");
         if matches!(
             kind,
-            NoticeKind::FetchFailed { .. } | NoticeKind::PushFailed { .. }
+            NoticeKind::WorkUnusable { .. } | NoticeKind::Unsettled { .. }
         ) {
             assert!(en.contains("E1") && vi.contains("E1"));
         }

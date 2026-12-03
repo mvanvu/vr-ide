@@ -690,3 +690,98 @@ fn orch_monitor_override_ids_stay_whole_from_ovr_10_on() {
         assert!(t.contains(id), "{id:?}:\n{t}");
     }
 }
+
+/// AC-M1 (D-WS2-8): a proposal committed to the run's pull request branch is `in PR` with its
+/// commit in the list; the header names the open run's pull request (or its branch, marked when
+/// it stays local); the detail names the pull request and the commit; a commit the plugin check
+/// refused shows the check's log tail.
+#[test]
+fn orch_monitor_a_proposal_in_pr_shows_its_pull_request_and_commit() {
+    use crate::orch::mon_model::{PrCommit, PrRun, PrRunState, PushState};
+    const URL: &str = "https://github.com/acme/ai-dev-team/pull/7";
+    const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
+    let mut f = MonitorFile::default();
+    f.state.on = true;
+    f.proposals.push(proposal("P-1", ProposalState::InPr));
+    f.pr.runs.push(PrRun {
+        n: 1,
+        run: "leader:session".into(),
+        branch: "team-rules/1".into(),
+        head: COMMIT.into(),
+        state: PrRunState::Open,
+        push: PushState::Pushed,
+        url: Some(URL.into()),
+        pr_refused: false,
+        commits: vec![PrCommit {
+            proposal: "P-1".into(),
+            commit: COMMIT.into(),
+            revert_of: None,
+            reverted_by: None,
+        }],
+    });
+    let mut app = app_with(f.clone(), "dark");
+    let shown = text(&screen(&mut app, 140, 40));
+    assert!(shown.contains("in PR"), "{shown}");
+    assert!(
+        shown.contains("· 0123456789ab"),
+        "the row names its commit: {shown}"
+    );
+    assert!(
+        shown.contains(&format!("Pull request: {URL} · commits: 1")),
+        "{shown}"
+    );
+    open(&mut app, at(&f, "P-1"));
+    let shown = text(&screen(&mut app, 140, 40));
+    assert!(
+        shown.contains(&format!("Pull request: {URL} · commit 0123456789ab")),
+        "{shown}"
+    );
+    assert!(!shown.contains("No landing yet"), "{shown}");
+
+    // A refused push: the branch, marked local.
+    let mut local = f.clone();
+    local.pr.runs[0].url = None;
+    local.pr.runs[0].push = PushState::Refused;
+    let mut app = app_with(local, "dark");
+    let shown = text(&screen(&mut app, 140, 40));
+    assert!(
+        shown.contains("Pull request: team-rules/1 (local only) · commits: 1"),
+        "{shown}"
+    );
+
+    // Pushed without a pull request (off GitHub): the branch name alone.
+    let mut branch = f.clone();
+    branch.pr.runs[0].url = None;
+    let mut app = app_with(branch, "dark");
+    let shown = text(&screen(&mut app, 140, 40));
+    assert!(
+        shown.contains("Pull request: team-rules/1 · commits: 1"),
+        "{shown}"
+    );
+
+    // A merged or closed run is not named in the header.
+    let mut closed = f.clone();
+    closed.pr.runs[0].state = PrRunState::Closed;
+    let mut app = app_with(closed, "dark");
+    let shown = text(&screen(&mut app, 140, 40));
+    assert!(!shown.contains("Pull request:"), "{shown}");
+
+    // A commit the plugin check refused: the log tail, no pull request line.
+    let mut refused = MonitorFile::default();
+    refused
+        .proposals
+        .push(proposal("P-2", ProposalState::GateFailed));
+    refused
+        .pr
+        .gate_logs
+        .insert("P-2".into(), "check 1 ok\ncheck-team: bad table\n".into());
+    let mut app = app_with(refused.clone(), "dark");
+    open(&mut app, at(&refused, "P-2"));
+    let shown = text(&screen(&mut app, 140, 40));
+    assert!(
+        shown.contains("The plugin check refused its commit"),
+        "{shown}"
+    );
+    assert!(shown.contains("check-team: bad table"), "{shown}");
+    assert!(!shown.contains("Pull request:"), "{shown}");
+}
