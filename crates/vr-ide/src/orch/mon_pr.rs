@@ -19,8 +19,10 @@
 //!   touched.
 //! - Access (D-WS2-9): the branch is pushed with the user's git credential helper
 //!   (`WorkClone::push_rules_branch`: the configured URL, a `team-rules/<n>` refspec only, no
-//!   `+`, no `--force`). A refused push is tried once per run: later commits stay on the local
-//!   branch and one notice gives the `git push` and `gh pr create` commands. The pull request is
+//!   `+`, no `--force`); refused for access while gh is signed in, it is tried once more with
+//!   `gh auth git-credential` as the only helper of that call. A refused push is tried once per
+//!   run: later commits stay on the local branch and one notice gives the `git push` and `gh pr
+//!   create` commands (a rejection by the branch's history says so instead). The pull request is
 //!   opened with `gh` run as a plain program (no shell), only for a `https://github.com/<owner>/
 //!   <repo>` plugin repository; any other URL or a local path gets the branch only.
 //! - A pull request merged or closed on GitHub during the run ([`gh_state`]) closes the run's
@@ -45,7 +47,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError, mpsc};
 use std::time::Duration;
 
-use vr_git_write::{Oid, RULES_BRANCH_PREFIX, WorkClone};
+use vr_git_write::{Oid, RULES_BRANCH_PREFIX, WorkClone, WriteError};
 
 use crate::ai::usage::shell_quote;
 use crate::i18n::{self, Lang};
@@ -89,7 +91,23 @@ impl GhRepo {
     pub fn slug(&self) -> String {
         format!("{}/{}", self.owner, self.name)
     }
+
+    /// `github.com/<owner>/<name>`: gh's `--repo` with its host, so no `GH_HOST` or gh
+    /// default host sends the call elsewhere.
+    pub fn repo_arg(&self) -> String {
+        format!("{GITHUB_HOST}/{}", self.slug())
+    }
 }
+
+/// The only host a pull request is opened on ([`github_repo`]).
+const GITHUB_HOST: &str = "github.com";
+/// gh variables that would pick another host, repository or token than the call names.
+const GH_DROP_ENV: &[&str] = &[
+    "GH_HOST",
+    "GH_REPO",
+    "GH_ENTERPRISE_TOKEN",
+    "GITHUB_ENTERPRISE_TOKEN",
+];
 
 /// The GitHub repository of `url` when it is exactly `https://github.com/<owner>/<repo>`
 /// (optional `.git` and trailing `/`); any other host, form or a local path is `None`: branch
@@ -269,16 +287,17 @@ pub fn rules_of(f: &MonitorFile, scan: &str) -> Vec<String> {
 
 // ---------------------------------------------------------------- gh
 
-/// Runs gh with `args` (no shell), `stdin` as its input, in `/`, with the environment of `cfg`
-/// minus `GIT_*`, prompts and colour off, its own process group killed at the wall limit.
-/// The output on success, else the redacted error tail.
-fn gh(cfg: &PrConfig, args: &[&str], stdin: Option<&[u8]>) -> Result<String, String> {
-    let base: Vec<(OsString, OsString)> = cfg
-        .env
+/// The environment gh starts from: `cfg`'s, else this process's.
+fn gh_base_env(cfg: &PrConfig) -> Vec<(OsString, OsString)> {
+    cfg.env
         .clone()
-        .unwrap_or_else(|| std::env::vars_os().collect());
-    let program = match &cfg.gh {
-        Some(p) => p.clone(),
+        .unwrap_or_else(|| std::env::vars_os().collect())
+}
+
+/// The gh program: `cfg.gh`, else gh in the absolute folders of `PATH`.
+fn gh_program(cfg: &PrConfig, base: &[(OsString, OsString)]) -> Result<PathBuf, String> {
+    match &cfg.gh {
+        Some(p) => Ok(p.clone()),
         None => {
             let path = base
                 .iter()
@@ -286,16 +305,27 @@ fn gh(cfg: &PrConfig, args: &[&str], stdin: Option<&[u8]>) -> Result<String, Str
                 .map(|(_, v)| v.clone())
                 .unwrap_or_default();
             mon_apply::find_program(&path, "gh")
-                .ok_or_else(|| "gh was not found in PATH".to_owned())?
+                .ok_or_else(|| "gh was not found in PATH".to_owned())
         }
-    };
+    }
+}
+
+/// Runs gh with `args` (no shell), `stdin` as its input, in `/`, with the environment of `cfg`
+/// minus `GIT_*` and [`GH_DROP_ENV`], prompts and colour off, its own process group killed at
+/// the wall limit. The output on success, else the redacted error tail.
+fn gh(cfg: &PrConfig, args: &[&str], stdin: Option<&[u8]>) -> Result<String, String> {
+    let base = gh_base_env(cfg);
+    let program = gh_program(cfg, &base)?;
     let mut cmd = Command::new(&program);
     cmd.args(args)
         .current_dir("/")
         .env_clear()
         .envs(
             base.iter()
-                .filter(|(k, _)| !k.to_string_lossy().starts_with("GIT_"))
+                .filter(|(k, _)| {
+                    let k = k.to_string_lossy();
+                    !k.starts_with("GIT_") && !GH_DROP_ENV.contains(&k.as_ref())
+                })
                 .map(|(k, v)| (k, v)),
         )
         .env("GH_PROMPT_DISABLED", "1")
@@ -367,6 +397,15 @@ pub fn gh_state(cfg: &PrConfig, run: &PrRun) -> Option<bool> {
         "MERGED" | "CLOSED" => Some(true),
         _ => None,
     }
+}
+
+/// The gh program when gh is signed in to github.com (`gh auth status`), for the one retry of a
+/// refused push with gh's credentials (D-WS2-9). `None` off GitHub, without gh, or signed out.
+fn gh_signed_in(cfg: &PrConfig) -> Option<PathBuf> {
+    cfg.github.as_ref()?;
+    let program = gh_program(cfg, &gh_base_env(cfg)).ok()?;
+    gh(cfg, &["auth", "status", "--hostname", GITHUB_HOST], None).ok()?;
+    Some(program)
 }
 
 /// The pull request address gh printed for `repo`: its last line, exactly
@@ -535,10 +574,20 @@ impl Base {
 
 /// Puts `branch` back on `head` when it holds one commit more that no record names (a commit
 /// made just before an interruption, never pushed: it is dropped and its proposal waits
-/// again); recreates it when it was removed by hand. Anything else is refused.
-fn repair_branch(work: &WorkClone, branch: &str, head: &Oid) -> Result<(), String> {
+/// again); recreates it when it was removed by hand. Anything else is refused, and so is a
+/// branch on a commit of `recorded` (the run's commits in the store): a recorded commit may be
+/// pushed and is never dropped.
+fn repair_branch(
+    work: &WorkClone,
+    branch: &str,
+    head: &Oid,
+    recorded: &[PrCommit],
+) -> Result<(), String> {
     match work.branch_oid(branch).map_err(|e| e.to_string())? {
         Some(at) if &at == head => Ok(()),
+        Some(at) if recorded.iter().any(|c| c.commit == at.as_str()) => Err(format!(
+            "{branch} is at {at}, a recorded commit of its run, not {head}; it is left as it is"
+        )),
         Some(at) => {
             if work.parent(&at).ok().flatten().as_ref() == Some(head) {
                 work.set_rules_branch(branch, head, Some(&at))
@@ -568,7 +617,7 @@ fn current(
     if let Some(r) = open {
         if gh_state(cfg, &r) != Some(true) {
             let head = Oid::new(&r.head).map_err(|e| e.to_string())?;
-            repair_branch(work, &r.branch, &head)?;
+            repair_branch(work, &r.branch, &head, &r.commits)?;
             return Ok(Base::Run(r, head));
         }
         update(store, |f| {
@@ -595,14 +644,22 @@ fn number_floor(f: &MonitorFile) -> u32 {
 }
 
 /// The number of a new run's branch from `floor` on: skips a branch of that name left in the
-/// work clone and a name equal to the plugin branch. Runs git, so the caller holds no store
-/// lock. `None` when no number in [`NUMBER_TRIES`] is free.
-fn next_number(floor: u32, work: &WorkClone, plugin_branch: &str) -> Option<u32> {
+/// work clone, one the plugin repository already has (`on_origin`: another machine, an
+/// earlier work clone, a reset store) and a name equal to the plugin branch. Runs git, so the
+/// caller holds no store lock. `None` when no number in [`NUMBER_TRIES`] is free.
+fn next_number(
+    floor: u32,
+    work: &WorkClone,
+    plugin_branch: &str,
+    on_origin: &[String],
+) -> Option<u32> {
     (0..NUMBER_TRIES)
         .map(|i| floor.saturating_add(i))
         .find(|n| {
             let name = format!("{RULES_BRANCH_PREFIX}{n}");
-            name != plugin_branch && matches!(work.branch_oid(&name), Ok(None))
+            name != plugin_branch
+                && !on_origin.contains(&name)
+                && matches!(work.branch_oid(&name), Ok(None))
         })
 }
 
@@ -730,6 +787,13 @@ pub fn commit(job: &PrJob<'_>, id: &str, how: How<'_>) -> Vec<PrNote> {
             &[("id", &id), ("targets", &targets)],
         ))]
     };
+    // AC-M3: an automatic commit stops when monitoring is switched off on the way (it stays
+    // taken: the user's approve commits it); an approved one is the user's own request.
+    let auto = matches!(how, How::Auto(_));
+    let switched_off = || {
+        back(ProposalState::Waiting);
+        vec![warn(i18n::tf(lang, "mon_pr.switched_off", &[("id", &id)]))]
+    };
     let v = match how {
         How::Auto(ctx) => {
             let ctx = ProposalContext {
@@ -780,11 +844,18 @@ pub fn commit(job: &PrJob<'_>, id: &str, how: How<'_>) -> Vec<PrNote> {
         });
         return vec![warn(i18n::tf(lang, "mon_pr.gate_failed", &[("id", &id)]))];
     }
+    if auto && !lock(job.store).data().state.on {
+        return switched_off();
+    }
     let (n, branch, old) = match &base {
         Base::Run(r, head) => (r.n, r.branch.clone(), Some(head.clone())),
         Base::New(_) => {
+            let on_origin = match work.remote_rules_branches() {
+                Ok(names) => names,
+                Err(e) => return refused(&e.to_string()),
+            };
             let floor = number_floor(lock(job.store).data());
-            let Some(n) = next_number(floor, &work, &job.cfg.work.branch) else {
+            let Some(n) = next_number(floor, &work, &job.cfg.work.branch, &on_origin) else {
                 return refused(&format!(
                     "no free {RULES_BRANCH_PREFIX}<n> branch from {floor} on"
                 ));
@@ -795,13 +866,29 @@ pub fn commit(job: &PrJob<'_>, id: &str, how: How<'_>) -> Vec<PrNote> {
     if let Err(e) = work.set_rules_branch(&branch, &commit, old.as_ref()) {
         return refused(&e.to_string());
     }
+    // Puts the branch back where it was: nothing unrecorded is ever pushed.
+    let undo_branch = || {
+        let undo = match &old {
+            Some(o) => work.set_rules_branch(&branch, o, Some(&commit)),
+            None => work.delete_rules_branch(&branch, &commit),
+        };
+        if let Err(u) = undo {
+            tracing::warn!("monitor: {branch} keeps an unrecorded commit: {u}");
+        }
+    };
     let entry = PrCommit {
         proposal: id.to_owned(),
         commit: commit.to_string(),
         revert_of: None,
         reverted_by: None,
     };
+    // Read in the same write as the record, the last step before the push.
+    let mut off = false;
     let written = update(job.store, |f| {
+        off = auto && !f.state.on;
+        if off {
+            return;
+        }
         if !f.pr.runs.iter().any(|r| r.n == n) {
             f.seq.mr = f.seq.mr.max(n);
             f.pr.runs.push(PrRun {
@@ -835,15 +922,12 @@ pub fn commit(job: &PrJob<'_>, id: &str, how: How<'_>) -> Vec<PrNote> {
         }
         set_state(f, id, ProposalState::Applying, ProposalState::InPr);
     });
+    if written.is_ok() && off {
+        undo_branch();
+        return switched_off();
+    }
     if let Err(e) = written {
-        // Not recorded: the branch goes back, so no unrecorded commit is ever pushed.
-        let undo = match &old {
-            Some(o) => work.set_rules_branch(&branch, o, Some(&commit)),
-            None => work.delete_rules_branch(&branch, &commit),
-        };
-        if let Err(u) = undo {
-            tracing::warn!("monitor: {branch} keeps an unrecorded commit: {u}");
-        }
+        undo_branch();
         back(ProposalState::Waiting);
         return vec![warn(i18n::tf(
             lang,
@@ -891,7 +975,16 @@ fn publish(job: &PrJob<'_>, work: &WorkClone, n: u32, notes: &mut Vec<PrNote>) {
     if job.cancel.load(Ordering::SeqCst) {
         return;
     }
-    let pushed = work.push_rules_branch(&run.branch);
+    let mut pushed = work.push_rules_branch(&run.branch);
+    // D-WS2-9: gh signed in counts as access. A push the user's helper could not make (not one
+    // the remote's history rejected) is tried once more with gh's credentials, for this call
+    // only.
+    if matches!(pushed, Err(WriteError::Failed { .. }))
+        && !job.cancel.load(Ordering::SeqCst)
+        && let Some(program) = gh_signed_in(job.cfg)
+    {
+        pushed = work.push_rules_branch_via_gh(&run.branch, &program);
+    }
     let state = if pushed.is_ok() {
         PushState::Pushed
     } else {
@@ -902,9 +995,20 @@ fn publish(job: &PrJob<'_>, work: &WorkClone, n: u32, notes: &mut Vec<PrNote>) {
             r.push = state;
         }
     });
-    if let Err(e) = pushed {
-        notes.push(warn(no_access(job, &run, &e.to_string())));
-        return;
+    match pushed {
+        Ok(()) => {}
+        Err(WriteError::PushRejected(e)) => {
+            notes.push(warn(i18n::tf(
+                lang,
+                "mon_pr.push_rejected",
+                &[("branch", &run.branch), ("error", &clean(&e))],
+            )));
+            return;
+        }
+        Err(e) => {
+            notes.push(warn(no_access(job, &run, &e.to_string())));
+            return;
+        }
     }
     let Some(repo) = &job.cfg.github else {
         if run.commits.len() == 1 {
@@ -945,7 +1049,7 @@ fn publish(job: &PrJob<'_>, work: &WorkClone, n: u32, notes: &mut Vec<PrNote>) {
         )));
         return;
     }
-    let slug = repo.slug();
+    let repo_arg = repo.repo_arg();
     let title = pr_title(run.n);
     let made = gh(
         job.cfg,
@@ -953,7 +1057,7 @@ fn publish(job: &PrJob<'_>, work: &WorkClone, n: u32, notes: &mut Vec<PrNote>) {
             "pr",
             "create",
             "--repo",
-            &slug,
+            &repo_arg,
             "--base",
             &job.cfg.work.branch,
             "--head",
@@ -999,7 +1103,7 @@ fn pr_command(cfg: &PrConfig, branch: &str) -> String {
     match &cfg.github {
         Some(repo) => format!(
             "gh pr create --repo {} --base {} --head {} --fill",
-            shell_quote(&repo.slug()),
+            shell_quote(&repo.repo_arg()),
             shell_quote(&cfg.work.branch),
             shell_quote(branch)
         ),
@@ -1049,6 +1153,11 @@ pub enum Then {
 /// branch touches the same files (revert that one first).
 pub fn revert(job: &PrJob<'_>, id: &str, then: &Then) -> Result<Vec<PrNote>, String> {
     let lang = job.lang;
+    // The work clone first, then the run from the store: a commit of the PR lane holds the
+    // clone until it has moved, recorded and pushed its branch, so the head and the later
+    // commits read below are the ones the revert builds on (the lane and a revert never
+    // overlap).
+    let _clone = lock(&WORK_LOCK);
     let (run, held, stored, later) = {
         let g = lock(job.store);
         let f = g.data();
@@ -1105,7 +1214,6 @@ pub fn revert(job: &PrJob<'_>, id: &str, then: &Then) -> Result<Vec<PrNote>, Str
             &[("id", &id), ("error", &clean(error))],
         )
     };
-    let _held = lock(&WORK_LOCK);
     let work = mon_apply::open_work(&job.cfg.work).map_err(|kind| {
         mon_apply::Notice {
             proposal: id.to_owned(),
@@ -1122,7 +1230,7 @@ pub fn revert(job: &PrJob<'_>, id: &str, then: &Then) -> Result<Vec<PrNote>, Str
         return Err(closed());
     }
     let head = Oid::new(&run.head).map_err(|e| failed(&e.to_string()))?;
-    repair_branch(&work, &run.branch, &head).map_err(|e| failed(&e))?;
+    repair_branch(&work, &run.branch, &head, &run.commits).map_err(|e| failed(&e))?;
     let commit = Oid::new(&held.commit).map_err(|e| failed(&e.to_string()))?;
     let parent = work
         .parent(&commit)

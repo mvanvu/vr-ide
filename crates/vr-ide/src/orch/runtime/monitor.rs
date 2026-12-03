@@ -28,9 +28,10 @@
 //!   takes the next accepted text proposal for the plugin repository (`mon_pr::next_auto`,
 //!   claimed `applying` in one store write) and commits it to its run's branch on a thread of
 //!   its own (`mon_pr::commit`), one at a time; the tick never waits for git, the check or gh,
-//!   and the commit's notices come back on a later tick. The run is [`MonitorLoop::run_key`]:
-//!   the watched leader's session, else this runtime's start. A commit a quit or a crash cut
-//!   short leaves its proposal `applying`: the next start gives it `waiting` back.
+//!   and the commit's notices come back on a later tick. The run is the watched leader's
+//!   session; until a leader is known the lane takes nothing (one branch per team run). A
+//!   commit a quit or a crash cut short leaves its proposal `applying`: the next start gives it
+//!   `waiting` back.
 //!
 //! Every decision here is code (USER-13): when to scan, which run's snapshot a stage reads, the
 //! draft's targets, the identifiers, the reconcile, which proposal is committed and when, and
@@ -664,6 +665,15 @@ impl Ctx {
         let Some(cfg) = &self.setup.pr else {
             return;
         };
+        // One branch per team run (D-WS2-8): before the watched leader is known (a restart,
+        // before `set_leader`) a commit could only go to a runtime run beside the leader's.
+        let Some(leader) = lock(&self.shared.view)
+            .leader
+            .clone()
+            .filter(|s| !s.is_empty())
+        else {
+            return;
+        };
         let picked = {
             let g = lock(&self.store);
             let f = g.data();
@@ -698,7 +708,7 @@ impl Ctx {
         let input = LaneInput {
             cfg: cfg.clone(),
             store: Arc::clone(&self.store),
-            run: self.run_key(),
+            run: mon_pr::run_key(Some(&leader), self.shared.epoch),
             identifiers: self.identifiers(),
             rules,
             scratch: self.setup.state.join(TEAM_DIR),
@@ -760,14 +770,11 @@ impl Ctx {
         };
         self.shared.notice(note);
     }
-
-    fn run_key(&self) -> String {
-        run_key_of(&self.shared)
-    }
 }
 
-/// The team run of the PR lane (code-chosen): the watched leader's claude session, else this
-/// runtime's start (`mon_pr::run_key`).
+/// The team run of the view's approve and revert (code-chosen): the watched leader's claude
+/// session, else this runtime's start (`mon_pr::run_key`). The PR lane commits only once a
+/// leader is known.
 fn run_key_of(shared: &Shared) -> String {
     let leader = lock(&shared.view).leader.clone();
     mon_pr::run_key(leader.as_deref(), shared.epoch)

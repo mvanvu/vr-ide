@@ -456,11 +456,12 @@ Where it goes (chosen by code, never by the model):
 - **Plugin repository** (the default). While the monitor is on, each accepted text proposal is
   committed, one at a time and oldest first, on the branch of the team run in vr-ide's work
   clone (`team.plugin_work`, cloned from `team.plugin_repo` when absent). The run is the watched
-  leader's claude session (until a leader is known: the monitor's start). Its branch is
-  `team-rules/<n>`, with `n` past every number used before and never a branch that already
-  exists or the plugin's branch; the first commit of a run starts from `team.plugin_branch` as
-  fetched right then, every later one from the branch's last commit. Each commit is checked with
-  the plugin's own `scripts/check-plugin.py` when it has one; a failing check commits nothing
+  leader's claude session; until a leader is known (after a restart, before the leader tab is
+  bound) nothing is committed automatically, so one team run never gets two branches. Its
+  branch is `team-rules/<n>`, with `n` past every number used before and never a branch that
+  already exists in the work clone or in the plugin repository, or the plugin's branch; the
+  first commit of a run starts from `team.plugin_branch` as fetched right then, every later one
+  from the branch's last commit. Each commit is checked with the plugin's own `scripts/check-plugin.py` when it has one; a failing check commits nothing
   (`gate-failed`, the log tail in the detail) and a target that changed makes it `stale`. The
   commit message names the proposal and, for a `safety` edit, says so. The first commit pushes
   the branch and opens one pull request into `team.plugin_branch`; each later commit of the run
@@ -472,21 +473,30 @@ Where it goes (chosen by code, never by the model):
   alone and the proposal stays `waiting` when the clone has local changes or is on another
   branch. The automatic commit takes each proposal once: one it could not commit (or one an
   interrupted commit left behind, which goes back to `waiting` at start) is committed only by
-  `a`, and `a` works only while the monitor is on (off: nothing is committed at all).
+  `a`, and `a` works only while the monitor is on (off: nothing is committed at all; a
+  commit already under way when you switch it off stops before its branch moves or is pushed,
+  and its proposal waits).
 
-  Access is decided by code. The branch is pushed with your git credential helper; the pull
-  request is opened with `gh` (the GitHub CLI, signed in with push permission to the repository),
-  only when `team.plugin_repo` is exactly `https://github.com/<owner>/<repo>`. Another `https://`
-  server or a local path gets the branch only, without a pull request. When the push is refused,
+  Access is decided by code. The branch is pushed with your git credential helper; when that
+  push is refused and `gh` is signed in to github.com, it is tried once more with `gh auth
+  git-credential` as the only credential helper for that one push (nothing is written to any
+  git config). The pull request is opened with `gh` (the GitHub CLI, signed in with push
+  permission to the repository), only when `team.plugin_repo` is exactly
+  `https://github.com/<owner>/<repo>`. Another `https://` server or a local path gets the branch
+  only, without a pull request. When the push is refused,
   the commits stay on the local branch and one notice gives the exact commands to publish it by
   hand (`git -C <work clone> push <repo> team-rules/<n>:team-rules/<n>` and
-  `gh pr create --repo <owner>/<repo> --base <branch> --head team-rules/<n> --fill`); later
-  commits of the run stay local without another try. When opening the pull request fails, one
-  notice gives the `gh pr create` command and vr-ide does not try again. Errors of git and `gh`
-  are shown with secrets redacted, and no credential goes into a notice, a commit or the pull
-  request. Before each commit or revert vr-ide asks `gh` whether the run's pull request is still
-  open: once it was merged or closed, the next proposal starts a new branch and pull request
-  (when `gh` cannot tell, the branch is kept). `r` on a proposal `in PR` adds a commit that puts
+  `gh pr create --repo github.com/<owner>/<repo> --base <branch> --head team-rules/<n> --fill`);
+  later commits of the run stay local without another try. A push refused because the plugin
+  repository's branch has commits this one lacks (not a fast-forward) says so instead, without
+  those commands: vr-ide never overwrites a branch. `gh` always gets the host in `--repo` and
+  never your `GH_HOST`, `GH_REPO` or enterprise token variables. When opening the pull
+  request fails, one notice gives the `gh pr create` command and vr-ide does not try again.
+  Errors of git and `gh` are shown with secrets redacted, and no credential goes into a notice, a
+  commit or the pull request. A revert waits until a running commit of the run is finished and builds on it; a
+  commit the store records is never dropped from a branch. Before each commit or revert vr-ide
+  asks `gh` whether the run's pull request is still open: once it was merged or closed, the next
+  proposal starts a new branch and pull request (when `gh` cannot tell, the branch is kept). `r` on a proposal `in PR` adds a commit that puts
   its files back as they were before its commit, pushed to the same branch, and rejects it; `d`
   does the same and switches it to a user-level override (below), which then waits for `a`. A
   revert is refused, with nothing changed, when the pull request was merged or closed, or when a

@@ -26,7 +26,7 @@ sys.exit(1 if bad else 0)\n";
 const TOKEN: &str = "ghp_aB3dE6gH9jK2mN5pQ8rS1tU4vW7xY0zA1b";
 /// The pull request command a notice gives for run 1 (each word shell-quoted).
 const PR_COMMAND: &str =
-    "gh pr create --repo 'acme/ai-dev-team' --base 'main' --head 'team-rules/1' --fill";
+    "gh pr create --repo 'github.com/acme/ai-dev-team' --base 'main' --head 'team-rules/1' --fill";
 
 struct Fx {
     _dir: tempfile::TempDir,
@@ -64,13 +64,22 @@ fn executable(p: &Path) {
 
 /// The fake gh: `pr create` reads the body, prints a pull request address (or fails with a
 /// token in its error while `create_fail` exists); `pr edit` reads the body; `pr view` prints
-/// `state.txt` (`OPEN` without it; `FAIL` makes it fail like a lost connection).
+/// `state.txt` (`OPEN` without it; `FAIL` makes it fail like a lost connection); `auth status`
+/// succeeds only while `signed_in` exists. Every gh variable that names a host, repository or
+/// token it gets is logged to `env.log`.
 fn fake_gh(dir: &Path) -> String {
     let d = dir.display();
     format!(
         "#!/bin/sh\n\
          printf '%s\\n' \"$*\" >> '{d}/argv.log'\n\
+         env | grep -E '^(GH_HOST|GH_REPO|GH_ENTERPRISE_TOKEN|GITHUB_ENTERPRISE_TOKEN)=' \
+           >> '{d}/env.log'\n\
          case \"$1 $2\" in\n\
+         'auth status')\n\
+           if [ -e '{d}/signed_in' ]; then exit 0; fi\n\
+           echo 'You are not logged into any GitHub hosts' >&2\n\
+           exit 1\n\
+           ;;\n\
          'pr create')\n\
            cat > '{d}/body.txt'\n\
            if [ -e '{d}/create_fail' ]; then\n\
@@ -311,20 +320,59 @@ impl Fx {
 
     /// The monitor thread's way: claim the next automatic commit, then commit it.
     fn auto(&self, id: &str) -> Vec<PrNote> {
+        self.auto_with(id, &self.cfg(), &self.check())
+    }
+
+    /// [`Fx::auto`] with another config or check.
+    fn auto_with(&self, id: &str, cfg: &PrConfig, gate: &dyn Gates) -> Vec<PrNote> {
         assert_eq!(next_auto(&self.file()).as_deref(), Some(id));
         assert!(claim_auto(&self.store, id).unwrap(), "{id} was claimed");
-        let (cfg, gate, scratch) = (self.cfg(), self.check(), self.scratch());
+        self.commit_claimed(id, cfg, gate)
+    }
+
+    /// The automatic commit of `id`, already claimed `applying`.
+    fn commit_claimed(&self, id: &str, cfg: &PrConfig, gate: &dyn Gates) -> Vec<PrNote> {
+        let scratch = self.scratch();
         let cancel = AtomicBool::new(false);
         let job = PrJob {
-            cfg: &cfg,
+            cfg,
             store: &self.store,
             run: RUN,
-            gate: &gate,
+            gate,
             scratch: &scratch,
             lang: Lang::En,
             cancel: &cancel,
         };
         commit(&job, id, How::Auto(self.ctx()))
+    }
+
+    /// The pushes origin's counting `pre-receive` hook ([`Fx::count_pushes`]) saw.
+    fn pushes(&self) -> usize {
+        std::fs::read_to_string(self.root.join("pushes.count"))
+            .unwrap_or_default()
+            .lines()
+            .count()
+    }
+
+    /// Origin counts each push, then refuses it while the count is below `accept_from` (with
+    /// a token in its error), else takes it.
+    fn count_pushes(&self, accept_from: usize) {
+        let c = self.root.join("pushes.count");
+        let c = c.display();
+        self.origin_hook(
+            "pre-receive",
+            &format!(
+                "echo push >> '{c}'\n\
+                 n=$(wc -l < '{c}' | tr -d ' ')\n\
+                 if [ \"$n\" -ge {accept_from} ]; then exit 0; fi\n\
+                 echo 'denied for token {TOKEN}' >&2\nexit 1"
+            ),
+        );
+    }
+
+    /// What the fake gh logged of the gh variables it got.
+    fn gh_env(&self) -> String {
+        std::fs::read_to_string(self.fake.join("env.log")).unwrap_or_default()
     }
 
     fn revert(&self, id: &str, then: Then) -> Result<Vec<PrNote>, String> {
@@ -462,7 +510,7 @@ fn the_first_commit_pushes_the_run_branch_and_opens_one_pull_request() {
     assert_eq!(created.len(), 1, "{:?}", fx.argv());
     assert_eq!(
         created[0],
-        "pr create --repo acme/ai-dev-team --base main --head team-rules/1 \
+        "pr create --repo github.com/acme/ai-dev-team --base main --head team-rules/1 \
          --title Team monitor rule proposals (vr-ide run 1) --body-file -"
     );
     let body = fx.body();
@@ -589,8 +637,13 @@ fn without_push_access_one_push_is_tried_and_the_commits_stay_local() {
         "the notice gives the pull request command: {text}"
     );
     assert!(
-        fx.argv().is_empty(),
+        fx.calls("pr ").is_empty(),
         "no pull request without the branch on GitHub"
+    );
+    // gh is not signed in either (D-WS2-9): asked once, no second push.
+    assert_eq!(
+        fx.calls("auth "),
+        vec!["auth status --hostname github.com".to_string()]
     );
 
     // The next proposal is committed on the local branch; no second push is tried.
@@ -615,7 +668,8 @@ fn without_push_access_one_push_is_tried_and_the_commits_stay_local() {
         Some(run.commits[0].commit.clone())
     );
     assert_eq!(fx.origin_refs().len(), 1, "only main on origin");
-    assert!(fx.argv().is_empty());
+    assert!(fx.calls("pr ").is_empty());
+    assert_eq!(fx.calls("auth ").len(), 1, "gh is not asked again");
 }
 
 #[test]
@@ -944,6 +998,13 @@ fn a_branch_moved_on_origin_is_never_overwritten() {
     fx.add(proposal("P-2", SKILL, "# Dev team", "# The dev team"));
     let notes = fx.auto("P-2");
     assert_eq!(notes.iter().filter(|n| n.warn).count(), 1, "{notes:?}");
+    // Told apart from missing access (review MPR): no "publish it with" commands, no gh retry.
+    let text = &notes.iter().find(|n| n.warn).unwrap().text;
+    assert!(
+        text.contains("rejected, not a fast-forward") && !text.contains("Publish it with"),
+        "{text}"
+    );
+    assert!(fx.calls("auth ").is_empty(), "{:?}", fx.argv());
     assert_eq!(fx.origin_oid("team-rules/1"), moved, "not forced");
     assert_eq!(fx.run(1).push, PushState::Refused);
     assert_eq!(
@@ -1000,18 +1061,28 @@ fn a_new_run_number_skips_used_branches_and_the_plugin_branch() {
     let fx = Fx::new();
     let w = fx.work();
     assert_eq!(number_floor(&fx.file()), 1);
-    assert_eq!(next_number(1, &w, "main"), Some(1));
+    assert_eq!(next_number(1, &w, "main", &[]), Some(1));
     assert_eq!(
-        next_number(1, &w, "team-rules/1"),
+        next_number(1, &w, "team-rules/1", &[]),
         Some(2),
         "never the plugin branch"
     );
     let tip = w.fetch().unwrap();
     w.set_rules_branch("team-rules/2", &tip, None).unwrap();
     assert_eq!(
-        next_number(1, &w, "team-rules/1"),
+        next_number(1, &w, "team-rules/1", &[]),
         Some(3),
         "a left branch is skipped"
+    );
+    assert_eq!(
+        next_number(
+            1,
+            &w,
+            "main",
+            &["team-rules/1".into(), "team-rules/3".into()]
+        ),
+        Some(4),
+        "a branch the plugin repository has is skipped"
     );
     let mut f = fx.file();
     f.seq.mr = 4;
@@ -1139,4 +1210,201 @@ fn the_run_is_the_leader_session_else_the_runtime() {
     assert_eq!(run_key(Some("abc"), 7), "leader:abc");
     assert_eq!(run_key(Some(""), 255), "runtime:ff");
     assert_eq!(run_key(None, 255), "runtime:ff");
+}
+
+// ---------------------------------------------------------------- review MPR, fix round 1
+
+#[test]
+fn a_revert_waits_for_a_lane_commit_that_holds_the_clone_and_builds_on_it() {
+    let fx = Fx::new();
+    fx.add(p1());
+    fx.auto("P-1");
+    let a = fx.run(1).head;
+    fx.add(p2_other());
+    assert!(claim_auto(&fx.store, "P-2").unwrap());
+    let (started_tx, started_rx) = mpsc::channel::<()>();
+    let (go_tx, go_rx) = mpsc::channel::<()>();
+    std::thread::scope(|s| {
+        // The lane's commit of P-2 holds the work clone while its check runs.
+        let lane = s.spawn(|| {
+            let check = fx.check();
+            let gate = move |cwd: &Path| {
+                let _ = started_tx.send(());
+                let _ = go_rx.recv_timeout(Duration::from_secs(60));
+                check.run(cwd)
+            };
+            fx.commit_claimed("P-2", &fx.cfg(), &gate)
+        });
+        started_rx
+            .recv_timeout(Duration::from_secs(60))
+            .expect("the lane's check started");
+        // `r` on P-1 meanwhile: the run's head is still P-1's commit in the store.
+        let revert = s.spawn(|| fx.revert("P-1", Then::Reject(None)));
+        std::thread::sleep(Duration::from_millis(300));
+        go_tx.send(()).unwrap();
+        let lane_notes = lane.join().unwrap();
+        let reverted = revert.join().unwrap();
+        assert!(lane_notes.iter().all(|n| !n.warn), "{lane_notes:?}");
+        let notes = reverted.expect("the revert ran after the lane's commit");
+        assert!(notes.iter().all(|n| !n.warn), "{notes:?}");
+    });
+    let run = fx.run(1);
+    assert_eq!(run.commits.len(), 3, "{:?}", run.commits);
+    assert_eq!(run.commits[1].proposal, "P-2");
+    let b = run.commits[1].commit.clone();
+    assert_eq!(
+        fx.git(&fx.origin, &["rev-parse", "team-rules/1^"]),
+        b,
+        "the revert sits on the lane's recorded, pushed commit"
+    );
+    assert_eq!(fx.git(&fx.origin, &["rev-parse", "team-rules/1^^"]), a);
+    assert_eq!(
+        fx.origin_oid("team-rules/1"),
+        run.head,
+        "the revert is pushed"
+    );
+    assert_eq!(run.push, PushState::Pushed);
+    assert_eq!(fx.state_of("P-2"), ProposalState::InPr);
+    assert_eq!(fx.state_of("P-1"), ProposalState::Rejected);
+    assert_eq!(
+        fx.origin_show(&format!("team-rules/1:{OTHER}")),
+        "# Reviewer\n\nCheck the diff and the tests."
+    );
+    assert_eq!(
+        fx.origin_show(&format!("team-rules/1:{SKILL}")),
+        SKILL_TEXT.trim_end()
+    );
+}
+
+#[test]
+fn a_revert_never_drops_a_commit_its_run_records() {
+    let fx = Fx::new();
+    fx.add(p1());
+    fx.auto("P-1");
+    let a = fx.run(1).head;
+    fx.add(p2_other());
+    fx.auto("P-2");
+    let b = fx.run(1).head;
+    // A run head one commit behind the branch, as a read from before the lane's commit:
+    // the commit on top is P-2's, recorded and pushed.
+    lock(&fx.store)
+        .update(|f| f.pr.runs[0].head = a.clone())
+        .unwrap();
+    let e = fx.revert("P-1", Then::Reject(None)).unwrap_err();
+    assert!(e.contains("recorded"), "{e}");
+    assert_eq!(
+        fx.work()
+            .branch_oid("team-rules/1")
+            .unwrap()
+            .map(|o| o.to_string()),
+        Some(b.clone()),
+        "the branch keeps P-2's commit"
+    );
+    assert_eq!(fx.origin_oid("team-rules/1"), b);
+    assert_eq!(fx.state_of("P-1"), ProposalState::InPr);
+}
+
+#[test]
+fn a_new_run_skips_a_branch_number_the_plugin_repository_already_has() {
+    let fx = Fx::new();
+    let o = fx.origin.to_str().unwrap();
+    // Left on origin by another machine or an earlier work clone; this store never saw it.
+    fx.git(&fx.seed, &["push", "-q", o, "main:refs/heads/team-rules/1"]);
+    let left = fx.origin_oid("team-rules/1");
+    fx.add(p1());
+    let notes = fx.auto("P-1");
+    assert!(notes.iter().all(|n| !n.warn), "{notes:?}");
+    assert!(fx.file().pr.runs.iter().all(|r| r.n != 1));
+    let run = fx.run(2);
+    assert_eq!(run.branch, "team-rules/2");
+    assert_eq!(run.push, PushState::Pushed);
+    assert_eq!(fx.origin_oid("team-rules/2"), run.head);
+    assert_eq!(fx.origin_oid("team-rules/1"), left, "never touched");
+    let created = fx.calls("pr create");
+    assert_eq!(created.len(), 1, "{:?}", fx.argv());
+    assert!(created[0].contains("--head team-rules/2"), "{}", created[0]);
+}
+
+#[test]
+fn switching_the_monitor_off_during_an_automatic_commit_commits_nothing() {
+    let fx = Fx::new();
+    fx.add(p1());
+    assert!(claim_auto(&fx.store, "P-1").unwrap());
+    let check = fx.check();
+    // The user switches monitoring off while the check runs (AC-M3).
+    let gate = |cwd: &Path| {
+        lock(&fx.store).set_on(false).unwrap();
+        check.run(cwd)
+    };
+    let notes = fx.commit_claimed("P-1", &fx.cfg(), &gate);
+    assert!(
+        notes.len() == 1 && notes[0].warn && notes[0].text.contains("switched off"),
+        "{notes:?}"
+    );
+    let f = fx.file();
+    assert_eq!(fx.state_of("P-1"), ProposalState::Waiting);
+    assert!(f.pr.runs.is_empty(), "{:?}", f.pr.runs);
+    assert!(f.pr.tried.iter().any(|t| t == "P-1"), "still taken once");
+    assert_eq!(fx.work().branch_oid("team-rules/1").unwrap(), None);
+    assert_eq!(fx.origin_refs().len(), 1, "nothing pushed");
+    assert!(fx.argv().is_empty(), "{:?}", fx.argv());
+}
+
+#[test]
+fn gh_is_never_sent_to_another_host_or_repository_by_the_environment() {
+    let fx = Fx::new();
+    let mut cfg = fx.cfg();
+    cfg.env.get_or_insert_with(Vec::new).extend([
+        ("GH_HOST".into(), "ghe.example.invalid".into()),
+        ("GH_REPO".into(), "evil/repo".into()),
+        ("GH_ENTERPRISE_TOKEN".into(), TOKEN.into()),
+        ("GITHUB_ENTERPRISE_TOKEN".into(), TOKEN.into()),
+    ]);
+    fx.add(p1());
+    let notes = fx.auto_with("P-1", &cfg, &fx.check());
+    assert!(notes.iter().all(|n| !n.warn), "{notes:?}");
+    let created = fx.calls("pr create");
+    assert_eq!(created.len(), 1, "{:?}", fx.argv());
+    assert!(
+        created[0].starts_with("pr create --repo github.com/acme/ai-dev-team --base main "),
+        "{}",
+        created[0]
+    );
+    assert_eq!(
+        fx.gh_env(),
+        "",
+        "gh got a host, repository or token variable"
+    );
+}
+
+#[test]
+fn a_push_the_helper_could_not_make_is_tried_once_more_with_gh_when_gh_is_signed_in() {
+    let fx = Fx::new();
+    std::fs::write(fx.fake.join("signed_in"), "").unwrap();
+    // The user's helper has no credentials: origin refuses the first push, takes the next.
+    fx.count_pushes(2);
+    fx.add(p1());
+    let notes = fx.auto("P-1");
+    assert!(notes.iter().all(|n| !n.warn), "{notes:?}");
+    assert_eq!(fx.pushes(), 2, "one retry, no more");
+    assert_eq!(
+        fx.calls("auth "),
+        vec!["auth status --hostname github.com".to_string()]
+    );
+    let run = fx.run(1);
+    assert_eq!(run.push, PushState::Pushed);
+    assert_eq!(fx.origin_oid("team-rules/1"), run.head);
+    assert_eq!(fx.calls("pr create").len(), 1);
+
+    // Signed in but still refused: one notice, the run keeps its commits local.
+    let fx = Fx::new();
+    std::fs::write(fx.fake.join("signed_in"), "").unwrap();
+    fx.count_pushes(1000);
+    fx.add(p1());
+    let notes = fx.auto("P-1");
+    no_secret(&notes);
+    assert_eq!(fx.pushes(), 2, "the helper's push and gh's, nothing more");
+    assert_eq!(notes.iter().filter(|n| n.warn).count(), 1, "{notes:?}");
+    assert_eq!(fx.run(1).push, PushState::Refused);
+    assert!(fx.calls("pr ").is_empty());
 }

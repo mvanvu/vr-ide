@@ -62,6 +62,12 @@ pub enum WriteError {
     NotFastForward(String),
     #[error("merge conflict: {0}")]
     Conflict(String),
+    /// The remote's branch holds commits the pushed one does not contain: the push was
+    /// rejected as not a fast-forward and nothing was forced.
+    #[error(
+        "the remote's branch has commits this one does not (rejected, not a fast-forward): {0}"
+    )]
+    PushRejected(String),
     #[error(
         "commit.gpgSign is set but signing cannot run without a prompt ({0}); unlock the key in \
          its agent or turn off commit.gpgSign for this repo"

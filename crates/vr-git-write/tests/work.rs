@@ -434,7 +434,8 @@ fn a_push_lands_on_the_configured_url_and_is_never_forced() {
         .unwrap();
     w.set_rules_branch("team-rules/1", &c2, Some(&c)).unwrap();
     let e = w.push_rules_branch("team-rules/1").unwrap_err();
-    assert!(matches!(e, WriteError::Failed { .. }), "{e}");
+    // Told apart from a credential or hook refusal (D-WS2-9 notices).
+    assert!(matches!(e, WriteError::PushRejected(_)), "{e}");
     assert_eq!(fx.rev(&fx.origin, "team-rules/1"), other, "not forced");
     // Only a team-rules/<n> name is pushed: the plugin branch or any other name is refused
     // before git runs.
@@ -454,6 +455,50 @@ fn a_push_lands_on_the_configured_url_and_is_never_forced() {
     let refs = fx.git(&fx.origin, &["for-each-ref", "--format=%(refname)"]);
     assert_eq!(refs, "refs/heads/main\nrefs/heads/team-rules/1");
     assert_eq!(fx.rev(&fx.origin, "main"), other);
+}
+
+#[test]
+fn the_remote_rules_branches_are_listed_without_changing_anything_local() {
+    let fx = Fx::new();
+    let w = fx.clone();
+    assert_eq!(w.remote_rules_branches().unwrap(), Vec::<String>::new());
+    let o = fx.origin.to_str().unwrap();
+    // Branches left on origin by another machine or an earlier work clone.
+    for r in [
+        "team-rules/1",
+        "team-rules/7",
+        "team-rules-x",
+        "feature/team-rules/3",
+    ] {
+        fx.git(
+            &fx.seed,
+            &["push", "-q", o, &format!("HEAD:refs/heads/{r}")],
+        );
+    }
+    let mut names = w.remote_rules_branches().unwrap();
+    names.sort();
+    assert_eq!(names, vec!["team-rules/1", "team-rules/7"]);
+    assert_eq!(w.branch_oid("team-rules/1").unwrap(), None, "nothing local");
+}
+
+#[test]
+fn a_push_through_gh_lands_like_the_helper_push_and_refuses_an_unplain_gh() {
+    let fx = Fx::new();
+    let w = fx.clone();
+    let c = ready_commit(&w, "via gh\n");
+    let gh = fx.scratch.join("bin/gh");
+    write(&fx.scratch, "bin/gh", "#!/bin/sh\nexit 1\n");
+    assert!(matches!(
+        w.push_rules_branch_via_gh("team-rules/1", Path::new("bin/gh")),
+        Err(WriteError::Refused(_))
+    ));
+    assert!(matches!(
+        w.push_rules_branch_via_gh("main", &gh),
+        Err(WriteError::Refused(_))
+    ));
+    assert_eq!(fx.origin_refs(), "refs/heads/main", "nothing pushed yet");
+    w.push_rules_branch_via_gh("team-rules/1", &gh).unwrap();
+    assert_eq!(fx.rev(&fx.origin, "team-rules/1"), c);
 }
 
 #[test]

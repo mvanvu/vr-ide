@@ -987,6 +987,18 @@ fn while_on_the_pr_lane_commits_an_accepted_text_proposal_to_its_run_branch() {
             f.proposals.push(repo_text("P-1", ProposalState::Waiting));
         })
         .unwrap();
+    // Review MPR: before the watched leader is known (a restart, before `set_leader`) the lane
+    // takes nothing, so one team run never gets a second, runtime-keyed branch (D-WS2-8).
+    std::thread::sleep(Duration::from_millis(400));
+    assert_eq!(state_of(&store, "P-1"), ProposalState::Waiting);
+    {
+        let f = lock_within(&store, 15).data().clone();
+        assert!(f.pr.runs.is_empty() && f.pr.tried.is_empty(), "{:?}", f.pr);
+    }
+    o.monitor
+        .as_ref()
+        .expect("a monitor runs")
+        .set_leader(Some("lead-1".into()));
     // No `a`: the monitor thread commits it by itself while monitoring is on (D-WS2-8).
     until("P-1 in PR", 60, || {
         state_of(&store, "P-1") == ProposalState::InPr
@@ -1004,7 +1016,7 @@ fn while_on_the_pr_lane_commits_an_accepted_text_proposal_to_its_run_branch() {
     assert_eq!(f.pr.runs.len(), 1, "{:?}", f.pr.runs);
     // The run is the key the view's approve and revert use too.
     let key = o.monitor_run_key().expect("a monitor runs");
-    assert!(key.starts_with("runtime:"), "no leader watched: {key}");
+    assert_eq!(key, "leader:lead-1", "the watched leader's run");
     assert_eq!(f.pr.runs[0].run, key);
     assert!(f.pr.tried.iter().any(|t| t == "P-1"), "taken once");
 }
