@@ -86,10 +86,12 @@ jobs:
       # helper to prove it opens no socket or FIFO (they fail without it).
       # desktop-file-utils: the menu entry test validates its file with it.
       # openssh-server: vr-remote's e2e_sshd starts a user-level /usr/sbin/sshd.
+      # fontconfig + fonts-*: vr-window's backend tests rasterize CJK, emoji and
+      # Vietnamese glyphs, and the bare runner has no font covering them.
       - name: Install tools
         run: |
           sudo apt-get update -q
-          sudo apt-get install -y -q --no-install-recommends strace desktop-file-utils openssh-server
+          sudo apt-get install -y -q --no-install-recommends strace desktop-file-utils openssh-server fontconfig fonts-noto-cjk fonts-noto-color-emoji fonts-dejavu-core
 
       - uses: ./.github/actions/rust-setup
         with:
