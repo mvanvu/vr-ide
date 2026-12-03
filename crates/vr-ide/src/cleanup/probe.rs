@@ -1,7 +1,8 @@
 //! What the cleanup engine reads about the machine: time, free space, load, pressure, battery
 //! and whether a heavy-command slot is held. Everything goes through [`Clock`] and [`Probes`] so
 //! the time boxes, pauses and gates are tested on fake time and fake numbers; the real
-//! implementations read `/proc` and `/sys` only (no child process, no lock taken).
+//! implementations read `/proc` and `/sys` only (no child process, no lock taken); before a
+//! free-space reading of a removal they ask that file system to commit ([`commit_fs`]).
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -44,6 +45,10 @@ pub struct Battery {
 pub trait Probes: Send + Sync {
     /// Free bytes for an unprivileged writer on the filesystem of `path`.
     fn free_bytes(&self, path: &Path) -> Option<u64>;
+    /// Lets the file system of `path` commit what deletions freed, so the next
+    /// [`Probes::free_bytes`] counts it: btrfs and ZFS give space back only at their next
+    /// commit (btrfs: about every 30 s). Bounded; nothing when it cannot.
+    fn commit_frees(&self, _path: &Path) {}
     /// One-minute load average.
     fn load1(&self) -> Option<f32>;
     /// CPUs this process may use.
@@ -89,6 +94,10 @@ impl Default for SysProbes {
 impl Probes for SysProbes {
     fn free_bytes(&self, path: &Path) -> Option<u64> {
         crate::monitor::disk_usage(path).map(|d| d.free)
+    }
+
+    fn commit_frees(&self, path: &Path) {
+        commit_fs(path, COMMIT_WAIT);
     }
 
     fn load1(&self) -> Option<f32> {
@@ -230,3 +239,44 @@ pub const HEAVY_LOCK_NAME: &str = "ai-dev-team-heavy.lock";
 
 /// How long [`Probes::psi`] readings are reused by the throttle.
 pub const PSI_EVERY: Duration = Duration::from_millis(250);
+
+/// How long a free-space reading waits for [`commit_fs`]; a slower commit goes on alone and
+/// the reading may then miss part of what was freed.
+pub const COMMIT_WAIT: Duration = Duration::from_secs(5);
+
+/// `syncfs` on the file system of the folder `path`, waited for at most `wait`. It runs on its
+/// own thread (which inherits the caller's low CPU and IO priority), so a slow or hung file
+/// system costs the caller `wait` at most; the folder is opened as a directory only, so a FIFO
+/// or device in its place never blocks the open. Returns whether the commit finished in time.
+#[cfg(target_os = "linux")]
+pub fn commit_fs(path: &Path, wait: Duration) -> bool {
+    use rustix::fs::{Mode, OFlags};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    /// A commit is in flight: one that outlived its wait is not joined by another.
+    static COMMITTING: AtomicBool = AtomicBool::new(false);
+    if COMMITTING.swap(true, Ordering::AcqRel) {
+        return false;
+    }
+    let path = path.to_path_buf();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let spawned = std::thread::Builder::new()
+        .name("cleanup-commit".into())
+        .spawn(move || {
+            let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NONBLOCK;
+            let done = rustix::fs::open(&path, flags, Mode::empty())
+                .and_then(rustix::fs::syncfs)
+                .is_ok();
+            COMMITTING.store(false, Ordering::Release);
+            let _ = tx.send(done);
+        });
+    if spawned.is_err() {
+        COMMITTING.store(false, Ordering::Release);
+        return false;
+    }
+    rx.recv_timeout(wait).unwrap_or(false)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn commit_fs(_path: &Path, _wait: Duration) -> bool {
+    false
+}

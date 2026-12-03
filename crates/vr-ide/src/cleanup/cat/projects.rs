@@ -570,16 +570,19 @@ fn key(seen: &Seen, path: &Path) -> Option<String> {
     Some(format!("{}:{}:{p}", seen.expect.dev, seen.expect.ino))
 }
 
-/// The key's dev, ino and path.
-/// [`Category::reading`] of a project item: free bytes where its folder is.
+/// [`Category::reading`] of a project item: free bytes where its folder is, read after that
+/// file system committed what was deleted (btrfs and ZFS give space back only at a commit).
 pub(crate) fn reading_at(cx: &Cx, item: &Item) -> Option<Reading> {
     if !IDS.contains(&item.category) {
         return None;
     }
     let (_, _, path) = parse_key(&item.key)?;
-    cx.ctx.probes.free_bytes(path.parent()?).map(Reading::Free)
+    let at = path.parent()?;
+    cx.ctx.probes.commit_frees(at);
+    cx.ctx.probes.free_bytes(at).map(Reading::Free)
 }
 
+/// The key's dev, ino and path.
 fn parse_key(key: &str) -> Option<(u64, u64, PathBuf)> {
     let mut it = key.splitn(3, ':');
     let dev = it.next()?.parse().ok()?;

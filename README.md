@@ -1123,10 +1123,11 @@ images, build cache, stopped containers, tagged images), Cargo `target/` folders
 - A total line under the list sums what every row that can be checked would free; while the scan
   runs, categories not measured yet read "measuring…".
 - **Clean selected…** opens a confirm dialog that names every item you checked yourself, with
-  **Cancel** selected. **Clean all** (`c`) takes every row that can be checked: when they are all
-  checked by default it runs at once; otherwise one dialog names those that may hold data, with
-  their sizes, and offers **Remove all**, **Only the regenerable ones** or **Cancel**. After a run
-  each row and the total show what was really freed (measured, not the estimate). `s` (or **Stop**) ends the run at once. The run is low priority, slows down
+  **Cancel** selected. **Clean all** (`c`) takes every row that can be checked, after one dialog
+  with their number and total size (**Remove all** / **Cancel**, Cancel selected); when some may
+  hold data it also names them with their sizes and offers **Only the regenerable ones**. After a
+  run each row and the total show what was really freed (measured, not the estimate, never more
+  than the row's size). `s` (or **Stop**) ends the run at once. The run is low priority, slows down
   while the system is busy and pauses while you type.
 - Every command is written to `~/.local/state/vr-ide/cleanup/log-YYYYMMDD.txt` before it runs,
   followed by its result.

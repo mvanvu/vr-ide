@@ -1028,7 +1028,9 @@ impl Category for Caches {
     }
 
     /// Free space where the cache is: at the parent of the folder the scan sized (a tool may
-    /// remove the folder itself), or for cargo, which names no folder, where its home is.
+    /// remove the folder itself), or for cargo, which names no folder, where its home is. Read
+    /// after that file system committed what was deleted (btrfs and ZFS give space back only
+    /// at a commit).
     fn reading(&self, cx: &Cx, item: &Item, _: Instant) -> Option<Reading> {
         let t = tool(item.category)?;
         let at = match key_parts(&item.key).1 {
@@ -1038,6 +1040,7 @@ impl Category for Caches {
                 .to_path_buf(),
             None => Self::free_path(cx, t)?,
         };
+        cx.ctx.probes.commit_frees(&at);
         cx.ctx.probes.free_bytes(&at).map(Reading::Free)
     }
 }
@@ -1438,6 +1441,17 @@ exit 0
                 "{id}"
             );
         }
+        // Review DC M2: each reading first lets that file system commit (btrfs, ZFS), at the
+        // cache folder's parent.
+        let commits = rig.probes.commits.lock().unwrap().clone();
+        assert_eq!(commits.len(), 6, "{commits:?}");
+        assert!(commits.iter().all(|p| p.is_absolute()), "{commits:?}");
+        let pip = one(&l, PIP_CACHE);
+        let pip_dir = key_parts(&pip.key).1.map(Path::new).and_then(Path::parent);
+        assert!(
+            pip_dir.is_none_or(|d| commits.iter().any(|p| p == d)),
+            "{commits:?}"
+        );
         assert_eq!(rig.tools.reading(&rig.cx(), one(&l, GRADLE), now), None);
         *rig.probes.free.lock().unwrap() = None;
         assert_eq!(rig.tools.reading(&rig.cx(), one(&l, PIP_CACHE), now), None);

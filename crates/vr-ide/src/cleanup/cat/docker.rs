@@ -817,7 +817,14 @@ impl Category for Docker {
         };
         let argv = os(&ep.prog, &["system", "df", "--format", JSON]);
         let out = probe_for(&pinned, &argv, self.probe_limit, deadline).ok()?;
-        parse_system_df(&out, kind).ok().map(Reading::Used)
+        // The endpoint goes with the size: a report from another daemon (a `docker context use`
+        // meanwhile) is never compared with this one.
+        let bytes = parse_system_df(&out, kind).ok()?;
+        Some(Reading::Used(bytes, ep.host))
+    }
+
+    fn costly_reading(&self) -> bool {
+        true
     }
 }
 
@@ -1842,13 +1849,20 @@ exit 0
         let deadline = Instant::now() + Duration::from_secs(60);
         let mut it = rig.fixtures_tagged_item();
         let read = |it: &Item| rig.docker.reading(&rig.cx(), it, deadline);
-        assert_eq!(read(&it), Some(Reading::Used(2_000_000_000)));
+        // Each report names the endpoint it came from.
+        let host = format!("unix://{}", rig.sock.display());
+        let used = |n: u64| Some(Reading::Used(n, host.clone()));
+        assert_eq!(read(&it), used(2_000_000_000));
         it.category = STOPPED;
-        assert_eq!(read(&it), Some(Reading::Used(12_500_000)));
+        assert_eq!(read(&it), used(12_500_000));
         it.category = BUILD_CACHE;
-        assert_eq!(read(&it), Some(Reading::Used(1_200_000_000)));
+        assert_eq!(read(&it), used(1_200_000_000));
         it.category = DANGLING;
-        assert_eq!(read(&it), Some(Reading::Used(2_000_000_000)));
+        assert_eq!(read(&it), used(2_000_000_000));
+        assert!(
+            rig.docker.costly_reading(),
+            "a failing report stops the run's docker readings"
+        );
         // Only `system df` ran, pinned to the checked endpoint; nothing was removed.
         let ran = rig.lines("argv.log");
         assert!(
@@ -1871,6 +1885,43 @@ exit 0
         assert_eq!(read(&it), None, "no Images line");
         it.category = "pip_cache";
         assert_eq!(read(&it), None, "not a docker kind");
+    }
+
+    /// Review DC minor: `docker context use other` between the reading before and the one
+    /// after a removal: the two reports come from two daemons, so nothing is called freed.
+    #[test]
+    fn readings_from_two_endpoints_measure_nothing() {
+        let rig = Rig::new();
+        rig.fixtures();
+        rig.respond("system_df", "{\"Type\":\"Images\",\"Size\":\"2GB\"}\n");
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let mut it = rig.fixtures_tagged_item();
+        it.bytes = 4_000_000_000;
+        let before = rig.docker.reading(&rig.cx(), &it, deadline);
+        let other = rig.sock.with_file_name("other.sock");
+        let _other = UnixListener::bind(&other).unwrap();
+        rig.respond("context", &format!("{CTX} unix://{}\n", other.display()));
+        rig.respond("system_df", "{\"Type\":\"Images\",\"Size\":\"500MB\"}\n");
+        let after = rig.docker.reading(&rig.cx(), &it, deadline);
+        assert_eq!(
+            after,
+            Some(Reading::Used(
+                500_000_000,
+                format!("unix://{}", other.display())
+            ))
+        );
+        assert!(before.is_some());
+        assert_eq!(
+            crate::cleanup::cat::freed(&it, before.as_ref(), after.as_ref()),
+            None
+        );
+        // Back on the first daemon, the same endpoint again: measured.
+        rig.respond("context", &format!("{CTX} unix://{}\n", rig.sock.display()));
+        let again = rig.docker.reading(&rig.cx(), &it, deadline);
+        assert_eq!(
+            crate::cleanup::cat::freed(&it, before.as_ref(), again.as_ref()),
+            Some(1_500_000_000)
+        );
     }
 
     // ---- parsing ------------------------------------------------------------------------

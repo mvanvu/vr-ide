@@ -173,9 +173,9 @@ pub enum DialogAction {
     /// Disk Cleanup's Remove / Cancel, Cancel first (D129): Remove runs exactly the items the
     /// dialog listed.
     CleanupRun(Vec<crate::cleanup::cat::Item>),
-    /// Disk Cleanup's Clean all with items that may hold data (D-WS2-7): Remove all runs `all`,
-    /// "Only the regenerable ones" (shown when there are some) runs `regenerable`, Cancel (last,
-    /// selected first) runs nothing.
+    /// Disk Cleanup's Clean all (D-WS2-7, D129): Remove all runs `all`, "Only the regenerable
+    /// ones" runs `regenerable` (the button is shown exactly when `regenerable` is not empty:
+    /// beside items that may hold data), Cancel (last, selected first) runs nothing.
     CleanupRunAll {
         all: Vec<crate::cleanup::cat::Item>,
         regenerable: Vec<crate::cleanup::cat::Item>,

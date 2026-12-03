@@ -10,9 +10,11 @@
 //!
 //! **Clean all** (D-WS2-7) takes every item that can be checked, whatever is checked: the
 //! regenerable ones (preselected, `auto`, D128) first, then those that may hold data (`ask`).
-//! With none of the latter it runs at once; otherwise one dialog names each of them with its
-//! size and offers all, only the regenerable ones, or nothing. Each item's freed size is
-//! measured around its removal ([`cat::Category::reading`]), never taken from the estimate.
+//! It always asks once first (D129), with the count and the total size, Cancel selected; when
+//! some may hold data the dialog also names each of them with its size and offers only the
+//! regenerable ones. Each item's freed size is measured around its removal
+//! ([`cat::Category::reading`]), never taken from the estimate, and never more than the item
+//! holds.
 //!
 //! Both passes take the per-user run lock (one cleanup pass per user across windows, SEC-C5),
 //! run at nice 19 / idle IO and do every file and process step off the UI thread; the UI
@@ -424,7 +426,7 @@ impl View {
 
 /// A docker row listed without a measured size (DC3: bytes 0) shows "size unknown".
 pub fn size_unknown(item: &Item) -> bool {
-    item.bytes == 0 && cat::owner(item.category) == Some(Owner::Docker)
+    cat::size_unknown(item)
 }
 
 /// The size column of an item: "size unknown", "up to 1.2 GiB" or "1.2 GiB".
@@ -744,10 +746,10 @@ pub fn ask_confirm(app: &mut App) {
     app.open_dialog(DialogWidget::Confirm(d), DialogAction::CleanupRun(items));
 }
 
-/// "Clean all" (D-WS2-7, AC-D2): every item that can be checked, checked or not. Only
-/// regenerable items (checked by default, D128): they run at once. Some that may hold data:
-/// one dialog names each of them with its size and offers Remove all / Only the regenerable
-/// ones / Cancel, Cancel first; nothing runs before its answer.
+/// "Clean all" (D-WS2-7, AC-D2, D129): every item that can be checked, checked or not, after
+/// one dialog with their count and total size: Remove all / Cancel, Cancel first, so a stray
+/// `c` or Enter removes nothing. When some may hold data (unchecked by default, D128) it also
+/// names each of them with its size and offers "Only the regenerable ones" between the two.
 pub fn ask_clean_all(app: &mut App) {
     let lang = app.lang();
     let Some(view) = app.cleanup_ui.view.as_ref() else {
@@ -757,12 +759,8 @@ pub fn ask_clean_all(app: &mut App) {
         return;
     }
     let (regenerable, data) = view.clean_all();
-    if data.is_empty() {
-        if regenerable.is_empty() {
-            app.info(app.t("cleanup.nothing_to_clean"));
-        } else {
-            confirmed(app, regenerable);
-        }
+    if regenerable.is_empty() && data.is_empty() {
+        app.info(app.t("cleanup.nothing_to_clean"));
         return;
     }
     let all: Vec<Item> = regenerable.iter().chain(&data).cloned().collect();
@@ -774,21 +772,30 @@ pub fn ask_clean_all(app: &mut App) {
             ("size", &items_size(lang, &all)),
         ],
     );
-    message.push('\n');
-    message.push_str(&i18n::tf(
-        lang,
-        "cleanup.all_data",
-        &[("size", &items_size(lang, &data))],
-    ));
-    // Every one of them, however many (as the selected-items dialog, D218).
-    for i in &data {
-        message.push_str(&format!(
-            "\n• {}: {} ({})",
-            category_name(lang, i.category),
-            item_label(lang, i),
-            size_text(lang, i)
+    if !data.is_empty() {
+        message.push('\n');
+        message.push_str(&i18n::tf(
+            lang,
+            "cleanup.all_data",
+            &[("size", &items_size(lang, &data))],
         ));
+        // Every one of them, however many (as the selected-items dialog, D218).
+        for i in &data {
+            message.push_str(&format!(
+                "\n• {}: {} ({})",
+                category_name(lang, i.category),
+                item_label(lang, i),
+                size_text(lang, i)
+            ));
+        }
     }
+    // "Only the regenerable ones" is a choice only beside data-holding rows; without it the
+    // dialog's action carries none, so its Cancel (second) runs nothing.
+    let regenerable = if data.is_empty() {
+        Vec::new()
+    } else {
+        regenerable
+    };
     let mut buttons = vec![i18n::t(lang, "cleanup.all_remove")];
     if !regenerable.is_empty() {
         buttons.push(i18n::t(lang, "cleanup.all_regenerable"));
@@ -1390,6 +1397,9 @@ fn run_pass(
     // when it is a tool's own report (a docker `system df` costs seconds; free space is free
     // to read again and may be another file system).
     let mut carry: Option<(&'static str, Reading)> = None;
+    // Categories whose costly reading failed in this run: not read again (each failure can
+    // cost a probe's time limit, taken from the run's box).
+    let mut unread = vec![false; cats.len()];
     for (i, item) in items.iter().enumerate() {
         let prev = carry.take();
         let mut freed = None;
@@ -1422,17 +1432,31 @@ fn run_pass(
                     item.bytes
                 ),
             );
-            match cats.iter().find(|c| c.ids().contains(&item.category)) {
-                Some(c) => {
+            match cats.iter().position(|c| c.ids().contains(&item.category)) {
+                Some(k) => {
+                    let c = cats[k];
                     // AC-D3: what went is measured around the removal, never the estimate.
                     let before = match prev {
-                        Some((id, r @ Reading::Used(_))) if id == item.category => Some(r),
-                        _ => c.reading(&cx, item, th.deadline()),
+                        Some((id, r @ Reading::Used(..))) if id == item.category => Some(r),
+                        _ => reading_of(c, &mut unread[k], &cx, item, th.deadline()),
                     };
                     let end = c.clean(&cx, item, &mut th, &mut log);
-                    let after = c.reading(&cx, item, th.deadline());
-                    freed = cat::freed(before, after);
-                    carry = after.map(|r| (item.category, r));
+                    // Only an action that ran can have freed something: a refusal (the
+                    // command changed since the scan, …) or no time reads nothing, so what
+                    // other writers freed meanwhile is never called freed.
+                    let ran = matches!(end, Outcome::Done | Outcome::Failed(_) | Outcome::Stopped);
+                    let after = if ran && before.is_some() {
+                        reading_of(c, &mut unread[k], &cx, item, th.deadline())
+                    } else {
+                        None
+                    };
+                    freed = cat::freed(item, before.as_ref(), after.as_ref());
+                    carry = match (after, ran) {
+                        (Some(r), _) => Some((item.category, r)),
+                        // Nothing ran: the reading before still holds for the next item.
+                        (None, false) => before.map(|r| (item.category, r)),
+                        (None, true) => None,
+                    };
                     end
                 }
                 None => Outcome::Refused(format!("{}: no such category", item.category)),
@@ -1450,6 +1474,25 @@ fn run_pass(
     }
     log.line(engine::now_secs(), "view: run ends");
     let _ = tx.send(Msg::RunDone(log.path().to_path_buf()));
+}
+
+/// `c`'s reading of `item`, unless `off` (its costly reading failed earlier in this run); a
+/// costly reading that fails sets `off`.
+fn reading_of(
+    c: &dyn Category,
+    off: &mut bool,
+    cx: &Cx,
+    item: &Item,
+    deadline: std::time::Instant,
+) -> Option<Reading> {
+    if *off {
+        return None;
+    }
+    let r = c.reading(cx, item, deadline);
+    if r.is_none() && c.costly_reading() {
+        *off = true;
+    }
+    r
 }
 
 #[cfg(test)]

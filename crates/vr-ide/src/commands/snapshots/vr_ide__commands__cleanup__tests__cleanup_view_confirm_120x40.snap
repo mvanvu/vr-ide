@@ -41,5 +41,5 @@ expression: t.backend()
 "                                                                                                                        "
 " Total to free (6 items)                                                                                  up to 7.4 GiB "
 " ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────── "
-"  Clean selected…   Clean all   Rescan   Close               space check · a category · enter clean · c all · esc close "
+"  Clean selected…   Clean all   Rescan   Close    space check · a category · enter clean · c all · r rescan · esc close "
 " /home/user/DEV/shop                                                                                                    "

@@ -58,6 +58,8 @@ pub(crate) struct FakeProbes {
     pub free: Mutex<Option<u64>>,
     pub heavy: Mutex<Option<bool>>,
     pub calls: Mutex<Vec<ThreadId>>,
+    /// Folders [`Probes::commit_frees`] was asked about, in order.
+    pub commits: Mutex<Vec<PathBuf>>,
 }
 
 impl Default for FakeProbes {
@@ -74,6 +76,7 @@ impl Default for FakeProbes {
             free: Mutex::new(Some(100 << 30)),
             heavy: Mutex::new(Some(false)),
             calls: Mutex::new(Vec::new()),
+            commits: Mutex::new(Vec::new()),
         }
     }
 }
@@ -94,6 +97,9 @@ impl Probes for FakeProbes {
     fn free_bytes(&self, _: &Path) -> Option<u64> {
         self.call();
         *self.free.lock().unwrap()
+    }
+    fn commit_frees(&self, path: &Path) {
+        self.commits.lock().unwrap().push(path.to_path_buf());
     }
     fn load1(&self) -> Option<f32> {
         self.call();
@@ -181,6 +187,35 @@ fn os(v: &[&str]) -> Vec<OsString> {
 }
 
 // ---- probe ----------------------------------------------------------------------------------
+
+/// Review DC M2: the commit before a free-space reading (btrfs and ZFS give space back only at
+/// a commit) finishes on a real folder, does nothing for a missing path, a file or a FIFO in
+/// the folder's place (never blocking on it), and is bounded by its wait.
+#[test]
+fn commit_fs_commits_a_folder_and_never_blocks_on_a_fifo() {
+    use std::os::unix::ffi::OsStrExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let wait = Duration::from_secs(30);
+    // Another test's commit may be in flight for a moment (one at a time).
+    let committed = (0..200).any(|_| {
+        probe::commit_fs(tmp.path(), wait) || {
+            std::thread::sleep(Duration::from_millis(10));
+            false
+        }
+    });
+    assert!(committed, "a folder is committed");
+    assert!(!probe::commit_fs(&tmp.path().join("missing"), wait));
+    let file = tmp.path().join("file");
+    std::fs::write(&file, b"x").unwrap();
+    assert!(!probe::commit_fs(&file, wait));
+    let fifo = tmp.path().join("fifo");
+    let c = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+    // SAFETY: mkfifo only reads the NUL-terminated path it is given.
+    assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+    let t = Instant::now();
+    assert!(!probe::commit_fs(&fifo, wait));
+    assert!(t.elapsed() < Duration::from_secs(10), "{:?}", t.elapsed());
+}
 
 #[test]
 fn psi_some_avg10_is_read_from_the_some_line() {

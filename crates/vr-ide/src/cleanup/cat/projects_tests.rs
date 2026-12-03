@@ -421,12 +421,22 @@ fn the_reading_of_a_project_item_is_the_free_space_at_its_parent() {
         projects.reading(&rig.cx(), &it, now),
         Some(Reading::Free(7 << 30))
     );
+    // Review DC M2: the file system is asked to commit first (btrfs, ZFS), at the parent.
+    assert_eq!(
+        *rig.probes.commits.lock().unwrap(),
+        [t.parent().unwrap().to_path_buf()]
+    );
     assert_eq!(rig.clean(&it), Outcome::Done);
     *rig.probes.free.lock().unwrap() = Some(8 << 30);
     assert_eq!(
         projects.reading(&rig.cx(), &it, now),
         Some(Reading::Free(8 << 30)),
         "read again after the folder is gone"
+    );
+    assert_eq!(
+        rig.probes.commits.lock().unwrap().len(),
+        2,
+        "a commit per reading"
     );
     *rig.probes.free.lock().unwrap() = None;
     assert_eq!(projects.reading(&rig.cx(), &it, now), None);

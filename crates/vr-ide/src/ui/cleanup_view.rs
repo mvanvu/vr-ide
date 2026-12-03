@@ -405,13 +405,16 @@ fn buttons(view: &View, lang: Lang) -> Vec<(String, Hit)> {
     }
 }
 
-/// The footer's key help in this phase.
-fn keys_text(view: &View, lang: Lang) -> &'static str {
+/// The footer's key help in this phase, and a shorter one for where it does not fit.
+fn keys_text(view: &View, lang: Lang) -> (&'static str, Option<&'static str>) {
     match view.phase {
-        Phase::Scanning(..) | Phase::Running => i18n::t(lang, "cleanup.keys_running"),
-        Phase::Listed if can_clean(view) => i18n::t(lang, "cleanup.keys_list"),
+        Phase::Scanning(..) | Phase::Running => (i18n::t(lang, "cleanup.keys_running"), None),
+        Phase::Listed if can_clean(view) => (
+            i18n::t(lang, "cleanup.keys_list"),
+            Some(i18n::t(lang, "cleanup.keys_list_short")),
+        ),
         Phase::Listed | Phase::Done | Phase::Busy | Phase::Failed(_) => {
-            i18n::t(lang, "cleanup.keys_done")
+            (i18n::t(lang, "cleanup.keys_done"), None)
         }
     }
 }
@@ -480,15 +483,20 @@ pub fn render(buf: &mut Buffer, area: Rect, app: &mut App, theme: &Theme) {
         view.hits.push((Rect::new(x, foot, fw, 1), hit));
         x += fw + 1;
     }
-    // The key help beside the buttons; when it does not fit there (80 columns), on the rule
-    // above them, so it never disappears.
-    let keys = keys_text(view, lang);
+    // The key help beside the buttons; when it does not fit there, on the rule above them, so
+    // it never disappears: in full where it fits (120 columns), else the short one (80).
+    let (keys, short) = keys_text(view, lang);
     let left = usize::from((x0 + w).saturating_sub(x + 1));
     if width_of(keys) <= left {
         put(buf, x0 + w - width_of(keys) as u16, foot, keys, w, s.dim);
     } else {
         // The left of that rule is kept for the "↓ n more" cue.
-        let shown = truncate(&format!(" {keys} "), wu.saturating_sub(14));
+        let room = wu.saturating_sub(14);
+        let keys = match short {
+            Some(short) if width_of(keys) + 2 > room => short,
+            _ => keys,
+        };
+        let shown = truncate(&format!(" {keys} "), room);
         let kx = x0 + w - width_of(&shown) as u16;
         put(buf, kx, foot - 1, &shown, w, s.dim);
     }

@@ -89,11 +89,20 @@ struct FakeCat {
     frees: u64,
     /// How often `reading` was called.
     reads: AtomicUsize,
+    /// Bytes something else frees on the same daemon or disk during each `clean`, whatever it
+    /// answers (another writer).
+    drift: u64,
+    /// [`Category::costly_reading`].
+    costly: bool,
 }
 
 impl FakeCat {
     fn new(ids: &'static [&'static str], listings: Vec<Listing>) -> &'static FakeCat {
-        Box::leak(Box::new(FakeCat {
+        Box::leak(Box::new(FakeCat::build(ids, listings)))
+    }
+
+    fn build(ids: &'static [&'static str], listings: Vec<Listing>) -> FakeCat {
+        FakeCat {
             ids,
             listings,
             cleaned: Mutex::new(Vec::new()),
@@ -105,7 +114,9 @@ impl FakeCat {
             used: Mutex::new(None),
             frees: 100,
             reads: AtomicUsize::new(0),
-        }))
+            drift: 0,
+            costly: false,
+        }
     }
 
     fn cleaned(&self) -> Vec<String> {
@@ -144,6 +155,9 @@ impl Category for FakeCat {
             .iter()
             .find(|(k, _)| *k == item.key)
             .map_or(Outcome::Done, |(_, o)| o.clone());
+        if let Some(u) = self.used.lock().unwrap().as_mut() {
+            *u = u.saturating_sub(self.drift);
+        }
         if end == Outcome::Done
             && let Some(u) = self.used.lock().unwrap().as_mut()
         {
@@ -153,7 +167,13 @@ impl Category for FakeCat {
     }
     fn reading(&self, _: &Cx, _: &Item, _: Instant) -> Option<cat::Reading> {
         self.reads.fetch_add(1, Ordering::SeqCst);
-        self.used.lock().unwrap().map(cat::Reading::Used)
+        self.used
+            .lock()
+            .unwrap()
+            .map(|u| cat::Reading::Used(u, "unix:///run/docker.sock".into()))
+    }
+    fn costly_reading(&self) -> bool {
+        self.costly
     }
 }
 
@@ -788,6 +808,8 @@ fn cleanup_view_shows_each_result_and_the_summary_counts_failures() {
         used: Mutex::new(None),
         frees: 100,
         reads: AtomicUsize::new(0),
+        drift: 0,
+        costly: false,
     }));
     let mut r = rig_with(docker, projects_fake(), tools_fake());
     listed(&mut r.app);
@@ -1286,6 +1308,8 @@ fn measured(c: &'static FakeCat, used: u64, frees: u64) -> &'static FakeCat {
         used: Mutex::new(Some(used)),
         frees,
         reads: AtomicUsize::new(0),
+        drift: 0,
+        costly: c.costly,
     }))
 }
 
@@ -1479,10 +1503,12 @@ fn cleanup_view_clean_all_runs_regenerable_first_and_asks_once_for_data_items() 
     );
 }
 
-/// AC-D2: with only regenerable items (checked by default) Clean all runs at once, no
-/// question; a blocked row is never run. The button and `c` are the same action.
+/// AC-D2, D129 (review DC M1): with only regenerable items (checked by default) Clean all
+/// still asks once, with the count and the total size, Remove all / Cancel and Cancel
+/// selected: a stray `c` and Enter remove nothing. Remove all then runs every one of them,
+/// unchecked ones too; a blocked row is never run. The button and `c` are the same action.
 #[test]
-fn cleanup_view_clean_all_with_only_regenerable_items_runs_without_a_question() {
+fn cleanup_view_clean_all_with_only_regenerable_items_asks_once_with_the_total() {
     let docker = FakeCat::new(
         &[
             "docker_dangling",
@@ -1513,6 +1539,60 @@ fn cleanup_view_clean_all_with_only_regenerable_items_runs_without_a_question() 
     check(&mut r.app, "2049:77:/home/user/DEV/api/target");
     check(&mut r.app, "all");
     assert!(view(&r.app).checked().is_empty());
+    let total = items_size(Lang::En, &view(&r.app).cleanable());
+    // A stray `c`, then a stray Enter: the dialog, then Cancel.
+    key(&mut r.app, KeyCode::Char('c'));
+    let (buttons, selected, m, all, regen) = {
+        let d = r
+            .app
+            .dialog
+            .as_ref()
+            .expect("one dialog, also with no data-holding row");
+        let DialogWidget::Confirm(w) = &d.widget else {
+            panic!("not a confirm dialog");
+        };
+        let DialogAction::CleanupRunAll { all, regenerable } = &d.action else {
+            panic!("not the Clean all dialog: {:?}", d.action);
+        };
+        (
+            w.buttons.clone(),
+            w.selected,
+            w.message.clone(),
+            all.clone(),
+            regenerable.clone(),
+        )
+    };
+    assert_eq!(buttons, ["Remove all", "Cancel"]);
+    assert_eq!(selected, 1, "Cancel selected");
+    assert_eq!(
+        m,
+        format!("Clean all: remove 3 items ({total})? This cannot be undone."),
+        "the count and the total, no data list"
+    );
+    assert!(total.starts_with("up to "), "{total}");
+    assert_eq!(
+        keys_of(&all),
+        ["dangling", "2049:77:/home/user/DEV/api/target", "all"]
+    );
+    assert!(regen.is_empty(), "no \"Only the regenerable ones\" choice");
+    key(&mut r.app, KeyCode::Enter);
+    assert!(r.app.dialog.is_none());
+    std::thread::sleep(Duration::from_millis(50));
+    poll(&mut r.app);
+    assert_eq!(
+        phase(&r.app),
+        Some(Phase::Listed),
+        "Enter on Cancel runs nothing"
+    );
+    // The second button is Cancel here: answering it runs nothing either.
+    key(&mut r.app, KeyCode::Char('c'));
+    answer(&mut r.app, Answer::Chosen(1));
+    std::thread::sleep(Duration::from_millis(50));
+    poll(&mut r.app);
+    assert_eq!(phase(&r.app), Some(Phase::Listed));
+    assert!(r.docker.cleaned().is_empty() && r.projects.cleaned().is_empty());
+    assert!(r.tools.cleaned().is_empty());
+    // The button opens the same dialog; Remove all runs every item.
     text(&mut r.app, 120, 40);
     let button = view(&r.app)
         .hits
@@ -1521,8 +1601,13 @@ fn cleanup_view_clean_all_with_only_regenerable_items_runs_without_a_question() 
         .expect("a Clean all button")
         .0;
     click(&mut r.app, button.x + 1, button.y);
-    assert!(r.app.dialog.is_none(), "no question");
-    assert_eq!(phase(&r.app), Some(Phase::Running));
+    assert!(r.app.dialog.is_some(), "the button asks too");
+    assert_eq!(
+        phase(&r.app),
+        Some(Phase::Listed),
+        "nothing before the answer"
+    );
+    answer(&mut r.app, Answer::Chosen(0));
     assert!(settle(&mut r.app, |a| phase(a) == Some(Phase::Done)));
     assert_eq!(r.docker.cleaned(), ["dangling"]);
     assert_eq!(r.projects.cleaned(), ["2049:77:/home/user/DEV/api/target"]);
@@ -1633,6 +1718,8 @@ fn cleanup_view_failures_keep_their_reason_and_freed_only_when_something_went() 
         used: Mutex::new(Some(10 * GIB)),
         frees: 100,
         reads: AtomicUsize::new(0),
+        drift: 0,
+        costly: false,
     }));
     let mut r = rig_with(failing, projects_fake(), tools_fake());
     listed(&mut r.app);
@@ -1657,6 +1744,123 @@ fn cleanup_view_failures_keep_their_reason_and_freed_only_when_something_went() 
         .find(|n| n.starts_with("Disk Cleanup: removed"))
         .unwrap();
     assert!(n.contains("(1 failed, 0 not run)"), "{n}");
+}
+
+/// AC-D3 (review DC M2): a measured size is never more than the item could free, though
+/// another writer freed space on the same daemon meanwhile; an item the category refused (the
+/// command changed since the scan) ran nothing, so it shows no freed size at all, and its
+/// reading after is not even taken.
+#[test]
+fn cleanup_view_freed_is_capped_at_the_item_and_never_shown_for_a_refusal() {
+    let mut docker = FakeCat::build(docker_fake().ids, docker_fake().listings.clone());
+    // Each removal takes three times its estimate off docker's report, and another client
+    // frees 1 GiB on the same daemon during every clean.
+    *docker.used.get_mut().unwrap() = Some(100 * GIB);
+    docker.frees = 300;
+    docker.drift = GIB;
+    docker.outcomes = vec![(
+        "sha256:aa11".into(),
+        Outcome::Refused("docker_tagged: the command changed since the scan".into()),
+    )];
+    let docker: &'static FakeCat = Box::leak(Box::new(docker));
+    let mut r = rig_with(docker, projects_fake(), tools_fake());
+    listed(&mut r.app);
+    check(&mut r.app, "sha256:aa11");
+    check(&mut r.app, "sha256:bb22");
+    key(&mut r.app, KeyCode::Enter);
+    answer(&mut r.app, Answer::Chosen(0));
+    assert!(settle(&mut r.app, |a| phase(a) == Some(Phase::Done)));
+    let v = view(&r.app);
+    let freed = |k: &str| v.entries().find(|e| e.item.key == k).unwrap().freed;
+    assert_eq!(
+        freed("dangling"),
+        Some(4 * GIB),
+        "capped at its \"up to\" size"
+    );
+    assert_eq!(
+        freed("sha256:aa11"),
+        None,
+        "refused: nothing ran, nothing freed"
+    );
+    assert_eq!(freed("sha256:bb22"), Some(176 << 20), "capped at its size");
+    // dangling before+after, aa11 before only (refused), bb22 after only (aa11's before
+    // still held: nothing ran in between).
+    assert_eq!(docker.reads.load(Ordering::SeqCst), 4);
+    let screen = text(&mut r.app, 120, 40);
+    assert!(
+        screen.contains("failed: docker_tagged: the command changed since the scan"),
+        "{screen}"
+    );
+    assert!(!screen.contains("since the scan · freed"), "{screen}");
+    assert!(screen.contains("removed · freed 4.0 GiB"), "{screen}");
+    assert!(screen.contains("removed · freed 176.0 MiB"), "{screen}");
+    let log = log_text(r.state.path());
+    let refused = log
+        .lines()
+        .find(|l| l.contains("view: result 2/4: Refused"))
+        .unwrap_or_else(|| panic!("{log}"));
+    assert!(!refused.contains("freed"), "{refused}");
+}
+
+/// Review DC minor: a costly reading (docker's `system df`) that fails is not taken again in
+/// that run, so readings that time out cannot eat the run's box; a failed reading before an
+/// item skips the one after it (nothing to compare), for any category.
+#[test]
+fn cleanup_view_a_failed_costly_reading_stops_that_categorys_readings_for_the_run() {
+    let mut docker = FakeCat::build(docker_fake().ids, docker_fake().listings.clone());
+    docker.costly = true;
+    let docker: &'static FakeCat = Box::leak(Box::new(docker));
+    let mut r = rig_with(docker, projects_fake(), tools_fake());
+    listed(&mut r.app);
+    for k in ["3f2a9c1d0b7e", "sha256:aa11", "sha256:bb22"] {
+        check(&mut r.app, k);
+    }
+    key(&mut r.app, KeyCode::Enter);
+    answer(&mut r.app, Answer::Chosen(0));
+    assert!(settle(&mut r.app, |a| phase(a) == Some(Phase::Done)));
+    assert_eq!(
+        r.docker.cleaned(),
+        ["dangling", "3f2a9c1d0b7e", "sha256:aa11", "sha256:bb22"]
+    );
+    assert_eq!(
+        docker.reads.load(Ordering::SeqCst),
+        1,
+        "one failed docker reading, then none for the four docker items"
+    );
+    assert_eq!(
+        r.projects.reads.load(Ordering::SeqCst),
+        1,
+        "a cheap reading that failed before its item is not taken after it"
+    );
+    let v = view(&r.app);
+    assert!(v.entries().all(|e| e.freed.is_none()));
+    assert_eq!(v.freed().unmeasured, 5);
+}
+
+/// Review DC minor: the key help keeps `r rescan` where it fits (120 columns, beside the
+/// buttons in English, on the rule in Vietnamese) and drops it only at 80 columns.
+#[test]
+fn cleanup_view_key_help_keeps_r_rescan_where_it_fits() {
+    let mut app = shown_view("dark");
+    let wide = text(&mut app, 120, 40);
+    assert!(
+        wide.contains("enter clean · c all · r rescan · esc close"),
+        "{wide}"
+    );
+    let narrow = text(&mut app, 80, 24);
+    assert!(
+        narrow.contains("enter clean · c all · esc close"),
+        "{narrow}"
+    );
+    assert!(!narrow.contains("r rescan"), "{narrow}");
+    app.settings.language = Lang::Vi;
+    let wide = text(&mut app, 120, 40);
+    assert!(
+        wide.contains("enter xoá · c tất cả · r quét lại · esc đóng"),
+        "{wide}"
+    );
+    let narrow = text(&mut app, 80, 24);
+    assert!(narrow.contains("c tất cả · esc đóng"), "{narrow}");
 }
 
 /// AC-D1: while the scan runs, every category it has not reported yet shows "measuring…"

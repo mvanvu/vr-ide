@@ -69,17 +69,25 @@ run. The run slows down while the system is busy and pauses while you type. One 
 the result when it ends.
 
 **Clean all** (or `c`) takes every row that can be checked, whatever is checked. Rows checked by
-default (`auto`, regenerable) run first, then the rest (`ask`, may hold data). When every row is
-checked by default, the run starts at once. Otherwise one dialog names each row that may hold
-data with its size and offers **Remove all**, **Only the regenerable ones** or **Cancel**
-(selected, so a stray `Enter` removes nothing). The per-row **Clean selected…** stays.
+default (`auto`, regenerable) run first, then the rest (`ask`, may hold data). It always asks
+once first: one dialog with the number of rows and their total size, **Remove all** or
+**Cancel** (selected, so a stray `c` and `Enter` remove nothing). When some rows may hold data,
+the dialog also names each of them with its size and offers **Only the regenerable ones**
+between the two. The per-row **Clean selected…** stays.
 
 What each item freed is measured around its removal, never taken from the estimate: the free
-space of the disk that holds a project folder or a tool cache, and Docker's own `docker system
-df` for Docker rows (read only). Each row of the run shows "removed · freed …" (or "freed size
-not measured"), a failed row its reason; the total line, the title row and the notice give the
-measured total, "at least …" when some item could not be measured. Something else writing to the
-same disk during the run can make a measured size smaller, never larger.
+space of the disk that holds a project folder or a tool cache (read after asking that file
+system to commit, since btrfs and ZFS give space back only at a commit; vr-ide waits for that at
+most 5 s), and Docker's own `docker system df` for Docker rows (read only; both readings must
+come from the same Docker endpoint). A measured size is never more than the row's own size (exact
+or "up to"), so space something else frees on the same disk or daemon meanwhile is not counted;
+only a Docker row of unknown size has no such bound. It can still be smaller than what went when
+a file system frees space later than its commit, or something else writes meanwhile. A row whose
+command did not run (refused, out of time) shows no freed size. When a `docker system df` reading
+fails, the run takes no more Docker readings, so a slow daemon cannot use up the run's time.
+Each row of the run shows "removed · freed …" (or "freed size not measured"), a failed row its
+reason; the total line, the title row and the notice give the measured total, "at least …" when
+some item could not be measured.
 
 `Esc` during the scan stops it and closes the view. The stopped scan needs a moment to let go of
 the cleanup lock; opening the view again meanwhile shows "finishing the last scan…" and then
