@@ -138,6 +138,7 @@ pub fn render_notice(buf: &mut Buffer, area: Rect, app: &App, theme: &Theme) {
 }
 
 pub fn render(buf: &mut Buffer, area: Rect, app: &App, theme: &Theme) {
+    let area = render_monitor(buf, area, app, theme);
     // The bar reflows into the width the badge leaves (its tiers drop detail as usual).
     let badge = (area.height > 0)
         .then(|| crate::ai::attention::badge(app, area.width))
@@ -151,6 +152,31 @@ pub fn render(buf: &mut Buffer, area: Rect, app: &App, theme: &Theme) {
     let left = Rect::new(area.x, area.y, area.width - total, area.height);
     render_bar(buf, left, app, theme);
     crate::ai::attention::render_badge(buf, area, theme, &parts);
+}
+
+/// D-WS2-5: the team monitor's mark at the bar's right end while the monitor is on, whatever
+/// has the focus; the rest of the bar (the attention badge included) draws into what is left.
+fn render_monitor(buf: &mut Buffer, area: Rect, app: &App, theme: &Theme) -> Rect {
+    if area.height == 0 {
+        return area;
+    }
+    let Some(text) = crate::ai::monitor_tab::indicator(app, area.width) else {
+        return area;
+    };
+    let w = (width_of(&text) as u16).min(area.width);
+    let style = theme
+        .status
+        .fg(theme.ai_accent())
+        .add_modifier(ratatui::style::Modifier::BOLD);
+    buf.set_style(area, theme.status);
+    buf.set_stringn(
+        area.x + area.width - w,
+        area.y,
+        &text,
+        usize::from(w),
+        style,
+    );
+    Rect::new(area.x, area.y, area.width - w, area.height)
 }
 
 /// The remote segment drawn at the bar's left edge: the longest text of the link state that

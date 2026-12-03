@@ -3790,3 +3790,186 @@ fn closing_a_team_tab_during_its_busy_retry_starts_nothing() {
         .expect("the team lock is free");
     crate::ai::team::seam_set_lock_wait(None);
 }
+
+// ---- AI: Start Team in the focused plain claude tab (TM, D-WS2-6, AC-T2) ----------------------
+
+impl Env {
+    /// A plain claude session on `account` (conversation `id`), shown and focused in the panel,
+    /// with the team's copy available (the state folder 0700, as vr-ide makes it).
+    fn open_plain_focused(&mut self, account: Option<&str>, id: Option<&str>) -> usize {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&self.state, std::fs::Permissions::from_mode(0o700)).unwrap();
+        crate::ai::plugin_fixture::install(&mut self.app, &self.state);
+        let i = self.open(account, id);
+        self.app.ai.visible = true;
+        self.app.ai.active = i;
+        self.app.focus = Focus::Ai;
+        i
+    }
+
+    /// The argv line of the last run in tab `i`.
+    fn last_argv(&self, i: usize) -> String {
+        let text = self.app.ai.sessions[i].tab.screen_text().replace('\n', "");
+        let line = &text[text.rfind("ARGV:").unwrap()..];
+        line[..line.find("ACCT:").unwrap_or(line.len())].to_string()
+    }
+}
+
+/// AC-T2: Start Team with a plain claude tab focused opens no tab: the same tab, account and
+/// conversation start again as a team run (`--plugin-dir`, `--resume <id>`, no first prompt in
+/// the argv), the team prompt is typed once at its input box, and the tab stays a team tab (the
+/// session file says so; a later switch keeps it one). A second Start Team meanwhile says the
+/// team is already starting.
+#[test]
+fn start_team_makes_the_focused_plain_claude_tab_the_leader_on_its_own_conversation() {
+    let mut e = setup(&["work"]);
+    let i = e.open_plain_focused(Some("work"), Some(ID));
+    let serial = e.app.ai.sessions[i].serial;
+    crate::ai::team_start::start(&mut e.app, "").unwrap();
+    assert!(e.app.ai.sessions[i].switch.promoting());
+    assert!(
+        e.app.ai.picker.is_none(),
+        "no account picker: the tab's own account"
+    );
+    assert!(
+        e.notices()
+            .iter()
+            .any(|n| n.contains("this claude session becomes the team leader")),
+        "{:?}",
+        e.notices()
+    );
+    e.app.notices.clear();
+    crate::ai::team_start::start(&mut e.app, "").unwrap();
+    assert!(
+        e.notices().iter().any(|n| n.contains("already starting")),
+        "{:?}",
+        e.notices()
+    );
+    e.until_within(CHECK_WAIT, "the team run", |app| {
+        app.ai.team_start.is_empty()
+            && app.ai.sessions[i].run.is_some()
+            && app.ai.sessions[i].tab.running()
+    });
+    wait_for(&e.app, i, |s| {
+        s.contains("ACCT:work") && s.contains("--plugin-dir")
+    });
+    let line = e.last_argv(i);
+    assert!(
+        line.contains(&format!("{}--base|--resume|{ID}|", e.team_pair())),
+        "{line}"
+    );
+    assert!(!line.contains(crate::ai::spawn::TEAM_PROMPT), "{line}");
+    assert_eq!(e.app.ai.sessions.len(), 1, "no new tab");
+    let s = &e.app.ai.sessions[i];
+    assert_eq!(s.serial, serial);
+    assert!(s.team);
+    assert_eq!(s.account.as_deref(), Some("work"));
+    assert!(s.account_lock.is_some(), "the hold stays");
+    assert_eq!(e.app.ai.label(i), "team@work");
+    assert_eq!(crate::ai::restore::capture(&e.app).sessions[i].kind, "team");
+
+    wait_for(&e.app, i, boxed);
+    e.step(0);
+    e.step(1100);
+    e.until_screen(i, &format!("GOT:{}", crate::ai::spawn::TEAM_PROMPT));
+    for _ in 0..3 {
+        e.step(1100);
+    }
+    assert_eq!(
+        e.log(),
+        [
+            "start work".to_string(),
+            "start work".into(),
+            format!("got work {}", crate::ai::spawn::TEAM_PROMPT),
+        ],
+        "the plain run ended first; the team prompt once"
+    );
+    assert!(!e.app.ai.sessions[i].switch.busy());
+}
+
+/// AC-T2: without a known conversation id the tab starts a new team conversation in place,
+/// with the prompt as its first argument; nothing is typed and the notice says so.
+#[test]
+fn start_team_in_a_plain_tab_without_an_id_starts_a_new_team_conversation_in_place() {
+    let mut e = setup(&["work"]);
+    let i = e.open_plain_focused(Some("work"), None);
+    crate::ai::team_start::start(&mut e.app, "").unwrap();
+    e.until_within(CHECK_WAIT, "the team run", |app| {
+        app.ai.team_start.is_empty() && app.ai.sessions[i].run.is_some()
+    });
+    wait_for(&e.app, i, |s| s.contains("--plugin-dir"));
+    let line = e.last_argv(i);
+    assert!(line.contains(&e.team_pair()), "{line}");
+    assert!(
+        line.ends_with(&format!("|--|{}|", crate::ai::spawn::TEAM_PROMPT)),
+        "{line}"
+    );
+    assert!(
+        !line.contains("--resume") && !line.contains("--continue"),
+        "{line}"
+    );
+    assert_eq!(e.app.ai.sessions.len(), 1);
+    assert!(e.app.ai.sessions[i].team);
+    assert!(
+        e.notices()
+            .iter()
+            .any(|n| n.contains("on a new conversation")),
+        "{:?}",
+        e.notices()
+    );
+    wait_for(&e.app, i, boxed);
+    for _ in 0..4 {
+        e.step(1100);
+    }
+    assert_eq!(e.log(), ["start work", "start work"]);
+}
+
+/// D-WS2-6: anything but a focused plain claude tab of a workspace folder keeps today's flow (a
+/// new team tab): a team tab focused, `/team @account` naming another account, the panel
+/// without the focus, a tool other than claude.
+#[test]
+fn start_team_keeps_the_new_tab_flow_when_the_focused_tab_cannot_become_the_leader() {
+    let starts_new = |app: &crate::app::App| {
+        crate::ai::team_start::starting_new(app) || app.ai.picker.as_ref().is_some_and(|p| p.team)
+    };
+    // Another account named.
+    let mut e = setup(&["work", "personal"]);
+    let i = e.open_plain_focused(Some("work"), Some(ID));
+    crate::ai::team_start::start(&mut e.app, "@personal").unwrap();
+    assert!(!e.app.ai.sessions[i].switch.busy());
+    assert!(starts_new(&e.app));
+    e.until_within(CHECK_WAIT, "the new team tab", |app| {
+        app.ai.team_start.is_empty()
+    });
+    assert_eq!(e.app.ai.sessions.len(), 2, "{:?}", e.notices());
+    assert!(!e.app.ai.sessions[i].team);
+    // The team tab is now focused: a second Start Team does not take it over either.
+    let team = e.app.ai.active;
+    assert!(e.app.ai.sessions[team].team);
+
+    // The panel without the focus.
+    let mut e = setup(&["work"]);
+    let i = e.open_plain_focused(Some("work"), Some(ID));
+    e.app.focus = Focus::Editor;
+    crate::ai::team_start::start(&mut e.app, "").unwrap();
+    assert!(!e.app.ai.sessions[i].switch.busy());
+    assert!(starts_new(&e.app));
+
+    // A tool other than claude focused.
+    let mut e = setup(&["work"]);
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&e.state, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    crate::ai::plugin_fixture::install(&mut e.app, &e.state);
+    let gemini = e.app.settings.ai_tools[1].clone();
+    let root = canonical(&e.d);
+    crate::ai::spawn_session(&mut e.app, &gemini, None, StartMode::New, &root, None).unwrap();
+    let g = e.app.ai.sessions.len() - 1;
+    e.app.ai.visible = true;
+    e.app.ai.active = g;
+    e.app.focus = Focus::Ai;
+    crate::ai::team_start::start(&mut e.app, "").unwrap();
+    assert!(!e.app.ai.sessions[g].switch.busy());
+    assert!(starts_new(&e.app));
+}

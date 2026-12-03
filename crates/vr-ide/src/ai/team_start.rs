@@ -9,6 +9,12 @@
 //! worker of the run, use that commit, never a newer one (a newer pull applies to the next run).
 //! An ordinary session takes the current snapshot each time it starts.
 //!
+//! With the AI panel focused on a plain local claude session of a workspace folder (D-WS2-6,
+//! [`in_place`]), "AI: Start Team" opens no tab: that session's run is restarted as a team run
+//! on its own account and conversation through the switch machine ([`super::switch::to_team`])
+//! and gets the first prompt typed once, since a leader's grant, environment and settings exist
+//! only from its process start.
+//!
 //! The account and the folder are chosen as for `/ai claude`, in the same picker, which then
 //! lists only claude. The snapshot is obtained off the UI thread ([`check`]): it runs local git,
 //! hashes the snapshot's files, may wait up to 2 s for a cleanup's lock and, before the very
@@ -145,6 +151,9 @@ pub(crate) enum Then {
     /// The switch of team tab `serial` starts its run on the next account
     /// ([`super::switch::ensured`]).
     Switch { serial: u64 },
+    /// "AI: Start Team" in plain claude tab `serial` (D-WS2-6): its ended run starts again as a
+    /// new team run on its own account ([`super::switch::to_team`], [`super::switch::ensured`]).
+    Promote { serial: u64 },
     /// A team tab of the session file reopens ([`super::restore::reopened`]).
     Restore(Box<Reopen>),
 }
@@ -220,6 +229,13 @@ pub fn start(app: &mut App, arg: &str) -> Result<(), String> {
         app.info(app.t("team.already"));
         return Ok(());
     }
+    // D-WS2-6: the focused plain claude session of a workspace folder becomes the leader, on
+    // its own account and conversation, instead of a new tab.
+    if let Some(i) = in_place(app, account.as_deref()) {
+        super::switch::to_team(app, i, Instant::now())?;
+        app.info(app.t("team.in_place"));
+        return Ok(());
+    }
     // With accounts, a start names one (D63): never claude's own config by omission.
     if account.is_none() && !named.is_empty() {
         open_picker(app, None, false);
@@ -232,6 +248,41 @@ pub fn start(app: &mut App, arg: &str) -> Result<(), String> {
     let root = super::start_folder(app);
     launch(app, account, root);
     Ok(())
+}
+
+/// D-WS2-6: the session "AI: Start Team" turns into the team leader in place, decided here and
+/// never asked: the AI panel has the focus (the palette over it counts) on a claude session of
+/// this machine that is not a team tab and has no switch under way, its folder is one of the
+/// workspace's local folders, no team tab of that folder runs in this window, and `account`
+/// (`/team @name`) is none or the session's own. Anything else starts a new team tab as before.
+fn in_place(app: &App, account: Option<&str>) -> Option<usize> {
+    if !super::has_focus(app) {
+        return None;
+    }
+    let i = app.ai.active;
+    let s = app.ai.active_session()?;
+    if s.tool != spawn::TEAM_TOOL || s.team || s.switch.busy() {
+        return None;
+    }
+    if !super::session_place(app, s).is_local() {
+        return None;
+    }
+    if account.is_some_and(|a| s.account.as_deref() != Some(a)) {
+        return None;
+    }
+    let root = s.root.as_path();
+    // Both canonical: a root as it was added, a session's folder as it started.
+    let in_workspace = app
+        .workspace
+        .roots()
+        .iter()
+        .any(|r| r.local_path() == Some(root));
+    let team_runs = app
+        .ai
+        .sessions
+        .iter()
+        .any(|t| t.team && t.running() && t.root == root);
+    (in_workspace && !team_runs).then_some(i)
 }
 
 /// The `claude` entry of `ai_tools`, found on `PATH` (SEC-T12). No other entry is ever used.
@@ -274,12 +325,14 @@ fn open_picker(app: &mut App, account: Option<String>, folder_step: bool) {
     super::reveal(app);
 }
 
-/// A new team tab is waiting for its check (ordinary new tabs wait side by side).
+/// A new team tab is waiting for its check (ordinary new tabs wait side by side), or a plain
+/// tab is becoming the team leader ([`super::switch::to_team`]).
 pub(crate) fn starting_new(app: &App) -> bool {
     app.ai
         .team_start
         .iter()
-        .any(|p| matches!(p.then, Then::New { team: true, .. }))
+        .any(|p| matches!(p.then, Then::New { team: true, .. } | Then::Promote { .. }))
+        || app.ai.sessions.iter().any(|s| s.switch.promoting())
 }
 
 /// A start of `tool` waits for a snapshot check before it runs: every local claude start of a
@@ -415,7 +468,9 @@ pub(crate) fn forget_run(app: &App, run: RunId) {
 /// The run of team tab `serial` already waits for a check (an Enter-restart or its switch).
 pub(crate) fn waits_for(app: &App, serial: u64) -> bool {
     app.ai.team_start.iter().any(|p| match p.then {
-        Then::Restart { serial: s } | Then::Switch { serial: s } => s == serial,
+        Then::Restart { serial: s } | Then::Switch { serial: s } | Then::Promote { serial: s } => {
+            s == serial
+        }
         _ => false,
     })
 }
@@ -442,7 +497,7 @@ pub(crate) fn launch(app: &mut App, account: Option<String>, root: PathBuf) {
 fn need_of(app: &App, then: &Then) -> Need {
     let team_need = |run: Option<RunId>| run.map_or(Need::NewRun, Need::Pinned);
     match then {
-        Then::New { team: true, .. } => Need::NewRun,
+        Then::New { team: true, .. } | Then::Promote { .. } => Need::NewRun,
         Then::New { .. } => Need::Current,
         Then::Restart { serial } | Then::Switch { serial } => {
             match app.ai.sessions.iter().find(|s| s.serial == *serial) {
@@ -474,10 +529,22 @@ pub(crate) fn check(app: &mut App, then: Then) -> Result<(), String> {
     };
     // A new team run moves the legacy state folder first (P4-3), on the same thread, so the
     // leader starts on the plugin's folder.
+    let promoted_root = match &then {
+        Then::Promote { serial } => app
+            .ai
+            .sessions
+            .iter()
+            .find(|s| s.serial == *serial)
+            .map(|s| s.root.clone()),
+        _ => None,
+    };
     let migrate = match &then {
         Then::New {
             team: true, root, ..
         } => local_repo(app, root).map(|repo| (repo, run_active(app, root))),
+        Then::Promote { .. } => promoted_root
+            .as_deref()
+            .and_then(|root| local_repo(app, root).map(|repo| (repo, run_active(app, root)))),
         _ => None,
     };
     let lang = app.lang();
@@ -691,7 +758,7 @@ pub fn poll(app: &mut App) -> bool {
 /// Goes on with `then` on the obtained snapshot. `None`: the worker ended without an answer.
 /// The spawn lock is held until the run has been spawned (or never will be), then dropped.
 fn finish(app: &mut App, got: Option<Checked>, then: Then) {
-    let new_team = matches!(then, Then::New { team: true, .. });
+    let new_team = matches!(then, Then::New { team: true, .. } | Then::Promote { .. });
     let mut fresh_run = None;
     let (checked, busy) = match got {
         Some(Ok(Got {
@@ -740,7 +807,7 @@ fn finish(app: &mut App, got: Option<Checked>, then: Then) {
             team,
         } => start_new(app, ready, &tool, account, root, mode, team),
         Then::Restart { serial } => super::restart_checked(app, serial, ready),
-        Then::Switch { serial } => {
+        Then::Switch { serial } | Then::Promote { serial } => {
             super::switch::ensured(app, serial, Instant::now(), ready, busy);
         }
         Then::Restore(job) => super::restore::reopened(app, *job, ready, busy),

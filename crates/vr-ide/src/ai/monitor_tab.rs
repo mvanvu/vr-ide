@@ -253,6 +253,12 @@ impl Watch {
         &self.file
     }
 
+    /// The last read of `repo`'s store says its monitor is on (D-WS2-5). A store of another
+    /// repo, one not read yet or one that failed to read says off.
+    pub fn shows_on(&self, repo: &Path) -> bool {
+        self.repo.as_deref() == Some(repo) && self.store.is_some() && self.file.state.on
+    }
+
     pub fn error(&self) -> Option<&str> {
         self.error.as_deref()
     }
@@ -1917,6 +1923,31 @@ pub fn toggle(app: &mut App) {
         Err(e) => failed(app, &e),
     }
     app.dirty = true;
+}
+
+/// D-WS2-5, AC-T1: the status bar's monitor mark (` Monitor ON `, or ` MON ` when the bar is
+/// narrow) while the team repo of this window has its monitor on, as the last poll or toggle
+/// read it; `None` when it is off, there is no team runtime, the window is remote, or even the
+/// short form would leave the bar under 12 cells. Read on every frame from memory only.
+pub fn indicator(app: &App, width: u16) -> Option<String> {
+    if !app.active_place().is_local() {
+        return None;
+    }
+    let repo = app.orch.get()?.repo();
+    if !app.ai.mon_watch.shows_on(repo) {
+        return None;
+    }
+    let cells = |s: &str| ratatui::text::Span::raw(s).width();
+    let full = format!(" {} ", app.t("orch_monitor.indicator"));
+    let short = format!(" {} ", app.t("orch_monitor.indicator_short"));
+    let width = usize::from(width);
+    if cells(&full) + 30 <= width {
+        Some(full)
+    } else if cells(&short) + 12 <= width {
+        Some(short)
+    } else {
+        None
+    }
 }
 
 fn failed(app: &mut App, e: &MonStoreError) {

@@ -25,6 +25,21 @@ sent only when the conversation is new: resuming or continuing a conversation do
 again. The commands are listed in [commands.md](commands.md) and [keymap.md](keymap.md); the
 command has no key binding.
 
+**In the session you are in.** When the AI panel has the focus on a plain `claude` session of this
+machine (not a team tab) in one of the workspace folders, no team tab of that folder runs in this
+window, and `/team @account` names no other account, **AI: Start Team** opens no new tab: that
+session becomes the team leader. A leader gets the team tools, its environment and its settings
+only when claude starts, so a running claude cannot become one as it runs: vr-ide ends it and starts
+the same tab again on the same account and conversation (`--resume <id>`) as a team run, then
+types `/ai-dev-team:dev-team` and Enter once its input box shows. From then on it is a team tab
+(named `team` unless you named it), kept as one across restarts, account switches and session
+restore. If vr-ide does not know the conversation id yet, a new team conversation starts in the
+same tab with the prompt, and a notice says so. If the prompt cannot be typed (a dialog or the
+login screen shows, you typed first, or the input box does not come within 30 s), a notice asks you
+to type `/ai-dev-team:dev-team` yourself; a session that does not end stays an ordinary one, with a
+notice. In every other case (no AI session, another tool, a team tab, the panel not focused)
+a new team tab opens as described above.
+
 An ordinary `/ai claude` session also gets the plugin snapshot, but no first prompt; the plugin's
 guard and hooks act only in a team leader or worker session.
 
@@ -294,7 +309,7 @@ The monitor model is asked only to judge recorded text and to write rule wording
 
 | Command | What it does |
 |---|---|
-| `Team: Monitor On/Off` (`team.monitor_toggle`) | Flips the monitor of this folder. It is off until you switch it on. The state is kept in vr-ide's own state folder (`<state_dir>/team/monitor/<repo key>/monitor.json`), never in the project, so it survives a restart and no leader, agent or project file (a `monitor:` line in `local.md` included) can change it. Switching off stops a running scan at once. Only the vr-ide that runs the team switches it; another vr-ide on the repo, or a folder without `.ai-dev-team/`, gets one notice. |
+| `Team: Monitor On/Off` (`team.monitor_toggle`) | Flips the monitor of this folder. It is off until you switch it on. The state is kept in vr-ide's own state folder (`<state_dir>/team/monitor/<repo key>/monitor.json`), never in the project, so it survives a restart and no leader, agent or project file (a `monitor:` line in `local.md` included) can change it. Switching off stops a running scan at once. Each switch says `Team monitor: ON` or `Team monitor: OFF` in a notice, and while it is on the status bar ends with `Monitor ON` (`MON` when narrow) whatever has the focus, also after a restart. Only the vr-ide that runs the team switches it; another vr-ide on the repo, or a folder without `.ai-dev-team/`, gets one notice. |
 | `Team: Show Monitor` (`team.monitor`) | Opens the Monitor view in the AI panel. |
 | `Team: Monitor Proposal Destination` (`team.monitor_destination`) | Switches the selected text proposal between the plugin repository and a user-level override (below). Same as `d` in the view. |
 
@@ -371,7 +386,7 @@ flagged `safety`.
 
 `Team: Show Monitor` takes the place of the session grid in the AI panel (the tab bar stays); it
 closes when the panel moves on. It reads the store without writing. The header shows
-`Monitor on` or `Monitor off`, the last scan and when the next is due (`scan <time> → <time>`; a
+`Monitor on` or `Monitor off` (the status bar also shows `Monitor ON` while it is on), the last scan and when the next is due (`scan <time> → <time>`; a
 "read-only" line when another vr-ide runs the team) and the counts of findings and proposals,
 with how many wait. Below are the findings, the proposals and the user-level overrides. A
 finding shows its class and its state (`for you`, `open`, `unacked!`, `done`, `declined`). A
