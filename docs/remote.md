@@ -374,20 +374,23 @@ yet" (or the feature's own note); with the local place active they work as alway
 
 ## Releasing the helper (maintainers)
 
-The team only produces the files and the steps; publishing is yours. From a clean checkout of the
-commit to release, with `zig` and `cargo-zigbuild` installed:
+The helpers are released with the app, by the release workflow
+(`.github/workflows/release.yml`); the steps, approvals and re-runs are in
+[packaging/get/RELEASING.md](../packaging/get/RELEASING.md). In short:
 
-1. `scripts/build-server.sh --release` builds both helpers and writes `dist/release/vr-server-x86_64-unknown-linux-musl`,
-   `dist/release/vr-server-aarch64-unknown-linux-musl`, `dist/release/SHA256SUMS` and rewrites the committed
-   `crates/vr-remote/server-release.toml` (version, sha256 and size per triple). It runs none of
-   the steps below.
-2. Commit the manifest: `git add crates/vr-remote/server-release.toml`, then
-   `git commit -m "Release the remote helper for v<version>"`.
-3. Tag and push: `git tag v<version> && git push origin HEAD v<version>`.
-4. Upload the three files to the `v<version>` release, for example
-   `gh release create v<version> dist/release/vr-server-* dist/release/SHA256SUMS`.
-5. Build or publish the app from that commit. It carries the release hashes and downloads the
-   helper of its own version from that release when none is installed beside it.
+1. Bump the workspace version, merge to `master`, tag that commit `v<version>` and push the tag.
+   Do not edit `crates/vr-remote/server-release.toml` by hand.
+2. The `build` job runs `scripts/build-server.sh --release`: both helpers, packaged in the .deb,
+   and this version's `server-release.toml` (version, sha256 and size per triple) in the runner's
+   checkout, so the packaged app carries exactly these hashes.
+3. The `publish` job uploads the helpers as release assets `vr-server-x86_64-unknown-linux-musl`
+   and `vr-server-aarch64-unknown-linux-musl` (no checksum file: the app keeps a downloaded
+   helper only when its size and sha256 equal the compiled values).
+4. The `record-manifest` job checks the manifest against the published assets and commits only
+   `crates/vr-remote/server-release.toml` to `master` (D229). From then on a from-source build of
+   that version carries the release hashes and downloads the helper of its own version from the
+   release when none is installed beside it.
 
 The version in the manifest must equal the workspace version; `scripts/build-server.sh --check`
-reports a mismatch.
+reports a mismatch. A local `scripts/build-server.sh` build whose helpers equal the recorded
+release compiles as the release manifest (`server-release.toml`) instead of the dev one.
