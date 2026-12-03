@@ -1055,31 +1055,28 @@ fn restore_of_a_team_tab_with_an_unsafe_copy_gives_one_notice() {
     );
 }
 
-/// Rider of the T4a review: a workspace replace that removes the team picker's folder rebuilds
-/// it as a team picker (Enter there still starts the team).
+/// W1 (D-WS2-2): a folder nested in the team picker's root is refused with no question, so the
+/// team picker keeps its folder and stays a team picker (Enter there still starts the team).
 #[test]
-fn a_rebuilt_team_picker_stays_a_team_picker() {
+fn a_refused_nested_add_leaves_the_team_picker_as_it_was() {
     let (d, mut app, state) = team_app();
     crate::ai::accounts::create(&state, "claude", "work").unwrap();
     let root = canonical(&d);
     let sub = root.join("sub");
     std::fs::create_dir(&sub).unwrap();
     app.run_command("ai.start_team", CmdArgs::None);
-    assert_eq!(
-        app.ai.picker.as_ref().expect("the team picker").folder,
-        root
-    );
-    // Its folder `sub` replaces the root (D31): the picker's folder leaves the workspace.
-    app.answer_replace_nested(sub.clone());
-    assert_eq!(app.workspace.paths(), std::slice::from_ref(&sub));
-    let p = app.ai.picker.as_ref().expect("rebuilt");
-    assert_eq!(p.folder, sub, "rebuilt for the new roots");
+    let before = app.ai.picker.clone().expect("the team picker");
+    assert_eq!(before.folder, root);
+    assert!(matches!(
+        app.add_root_checked(&sub),
+        Some(Err(crate::workspace::WorkspaceError::Nested { .. }))
+    ));
+    assert!(app.dialog.is_none(), "no question");
+    assert_eq!(app.workspace.paths(), std::slice::from_ref(&root));
+    let p = app.ai.picker.as_ref().expect("still open");
+    assert_eq!(p.folder, root);
     assert!(p.team, "still the team picker");
-    assert!(p.rows.iter().all(|r| match r {
-        crate::ai::picker::Row::Header { tool }
-        | crate::ai::picker::Row::Add { tool }
-        | crate::ai::picker::Row::Choice { tool, .. } => tool == "claude",
-    }));
+    assert_eq!(p.rows, before.rows);
 }
 
 /// Rider of the T4a review: `+ Add account…` in the team picker makes the account and opens

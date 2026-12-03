@@ -1,6 +1,6 @@
 //! Workspace operations of the app (W-1): add / remove a root, open another workspace, save
 //! the roots to a `.vr-workspace` file, the recent-workspaces list. W-2: the checks of Add
-//! Folder and the reading of a workspace to open run off the UI thread ([`WsJob`]).
+//! Folder and the readin of a workspace to open run off the UI thread ([`WsJob`]).
 
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, TryRecvError};
@@ -22,11 +22,6 @@ use crate::workspace::{Root, RootId, Workspace, WorkspaceError};
 /// A local disk answers well within it, so the result (or the error under the F1 input)
 /// comes at once; a hung mount leaves the UI responsive and the result comes later.
 pub const JOB_WAIT: Duration = Duration::from_millis(300);
-
-/// `p` lies in one of the replaced roots `gone` and not in the folder `new` replacing them.
-fn leaves_with(p: &Path, gone: &[PathBuf], new: &Path) -> bool {
-    gone.iter().any(|g| p.starts_with(g)) && !p.starts_with(new)
-}
 
 /// Opens the server folder `path` on the helper (runs on a workspace job's thread) and returns
 /// the path the server resolved; the helper's error text is made safe to show (SEC-R10).
@@ -58,6 +53,9 @@ pub enum JobDone {
     Add(Result<PathBuf, WorkspaceError>),
     /// Open Workspace / Open Recent: the workspace read, with the folders it left out.
     Open(Result<(Workspace, Vec<WorkspaceError>), WorkspaceError>),
+    /// A recent workspace row of the welcome screen: the workspace read, whose folders are
+    /// added to the open ones ([`App::add_recent_workspace`]).
+    AddAll(Result<(Workspace, Vec<WorkspaceError>), WorkspaceError>),
 }
 
 /// A file-system check running on its own thread. Only the newest is kept: a second
@@ -88,14 +86,14 @@ impl WsJob {
 
 impl App {
     /// What the welcome screen's Add workspace button and its key do (AC-2, D5): the one
-    /// entry point both reach. Opens the folder picker popup; the folder picked opens as the
-    /// workspace with the `/ws open` rules ([`App::answer_folder_picker`]).
+    /// entry point both reach. Opens the folder picker popup; the folder picked is added as
+    /// one more root with the `/ws add` rules ([`App::answer_folder_picker`], D-WS2-1).
     pub fn add_workspace_action(&mut self) {
         // The key, the palette and the welcome click share this guard (SEC-R8).
         if !self.place_allows(crate::place_table::LOCAL_FOLDER) {
             return;
         }
-        self.open_folder_picker(self.t("ws.add_workspace_title"), PickFor::OpenWorkspace);
+        self.open_folder_picker(self.t("ws.add_workspace_title"), PickFor::AddWorkspace);
     }
 
     /// Opens the folder picker popup (AC-8) in the parent of the active workspace folder,
@@ -124,7 +122,10 @@ impl App {
     /// Shows `picker` as the modal folder picker popup (the palette and the explorer menu
     /// close); `why` says what the pick does.
     pub(crate) fn show_folder_picker(&mut self, picker: FolderPicker, why: PickFor) {
-        let adds = matches!(why, PickFor::AddFolder(_) | PickFor::AiAddFolder { .. });
+        let adds = matches!(
+            why,
+            PickFor::AddWorkspace | PickFor::AddFolder(_) | PickFor::AiAddFolder { .. }
+        );
         let picker = picker.adding(adds);
         commands::palette::close(self);
         self.explorer.menu = None;
@@ -157,14 +158,16 @@ impl App {
             return;
         };
         match why {
-            // The `/ws open` code path: the open-sessions and unsaved-files questions, the
-            // recent list and the index start are all its own.
-            PickFor::OpenWorkspace => {
-                // The Open picker lists LOCAL's folders: its pick is a path of this disk.
-                let Some(file) = At::new(PlaceId::LOCAL, path).local() else {
-                    return;
+            // The `/ws add` code path (D-WS2-1): one more root, no question, nothing closed.
+            PickFor::AddWorkspace => {
+                // The picker does not list the accounts folder; typing its path must not add
+                // it (SEC-16).
+                let refused = if crate::commands::slash::in_accounts(self, &path) {
+                    Some(WorkspaceError::Private(path))
+                } else {
+                    self.add_root_checked(&path).and_then(Result::err)
                 };
-                if let Err(e) = self.open_folder_or_workspace(file) {
+                if let Some(e) = refused {
                     self.error(self.tf("ws.add_failed", &[("error", &e.message(self.lang()))]));
                 }
             }
@@ -277,6 +280,7 @@ impl App {
                 }
             }
             JobDone::Open(r) => self.finish_open(r),
+            JobDone::AddAll(r) => self.finish_add_all(r),
         };
         if let Err(e) = result {
             self.warn(self.tf("ws.error", &[("error", &e.message(self.lang()))]));
@@ -285,8 +289,7 @@ impl App {
     }
 
     /// Add Folder as the user asks for it: the checks that stat run off the UI thread.
-    /// `None` while they still run (the result comes as a notice) or while the Replace
-    /// question for a nested folder is open (D31).
+    /// `None` while they still run (the result comes as a notice).
     pub fn add_root_checked(&mut self, path: &Path) -> Option<Result<RootId, WorkspaceError>> {
         // LOCAL's folders (`App.workspace`); an SSH place's go through `add_server_root`.
         let roots = self.workspace.local_named_paths();
@@ -304,8 +307,8 @@ impl App {
             },
         )?;
         match done {
-            JobDone::Add(r) => self.finish_add(r).transpose(),
-            JobDone::Open(_) => None,
+            JobDone::Add(r) => Some(self.finish_add(r)),
+            JobDone::Open(_) | JobDone::AddAll(_) => None,
         }
     }
 
@@ -348,7 +351,7 @@ impl App {
                 }
                 self.finish_server_add(place, r, replace).transpose()
             }
-            JobDone::Open(_) => None,
+            JobDone::Open(_) | JobDone::AddAll(_) => None,
         }
     }
 
@@ -407,293 +410,24 @@ impl App {
         self.dirty = true;
     }
 
-    /// Adds the checked folder. One nested in (or holding) roots is not refused: the Replace
-    /// question opens instead (D31) and `Ok(None)` says nothing was added yet.
+    /// Adds the checked folder as one more root (D-WS2-1): nothing is replaced or closed, so
+    /// every open tab, terminal and AI session keeps its folder. A folder nested in (or
+    /// holding) a root is refused with the error naming that root (D-WS2-2), never asked
+    /// about: replacing the root would move the sessions running in it.
     fn finish_add(
         &mut self,
         checked: Result<PathBuf, WorkspaceError>,
-    ) -> Result<Option<RootId>, WorkspaceError> {
+    ) -> Result<RootId, WorkspaceError> {
         // The roots may have changed since the check ran off the UI thread, so the stored
         // ones are asked again (add_checked) before anything is added.
-        let added = checked.and_then(|canon| self.workspace.add_checked(canon));
-        let id = match added {
-            Ok(id) => id,
-            Err(WorkspaceError::Nested { path, .. } | WorkspaceError::Contains { path, .. }) => {
-                self.ask_replace_nested(path);
-                return Ok(None);
-            }
-            Err(e) => return Err(e),
-        };
+        let id = checked.and_then(|canon| self.workspace.add_checked(canon))?;
         self.roots_changed();
         self.remember_first_folder();
         if let Some(r) = self.workspace.get(id) {
             let msg = self.tf("ws.added", &[("name", &r.name)]);
             self.info(msg);
         }
-        Ok(Some(id))
-    }
-
-    /// The Replace / Cancel question for a folder nested in (or holding) roots (D31), Cancel
-    /// selected. Terminals and AI sessions that would close are named in its note.
-    fn ask_replace_nested(&mut self, new: PathBuf) {
-        let gone: Vec<(String, PathBuf)> = self
-            .workspace
-            .overlapping(&new)
-            .iter()
-            .filter_map(|r| Some((r.name.clone(), r.local_path()?.to_path_buf())))
-            .collect();
-        let shown = new.display();
-        let message = match gone.as_slice() {
-            [(root, path)] if new.starts_with(path) => {
-                self.tf("ws.nested_inside", &[("shown", &shown), ("root", &root)])
-            }
-            roots => {
-                let names: Vec<&str> = roots.iter().map(|(n, _)| n.as_str()).collect();
-                self.tf(
-                    "ws.nested_replace",
-                    &[("names", &names.join(", ")), ("shown", &shown)],
-                )
-            }
-        };
-        let mut dialog = ConfirmDialog::new(
-            self.t("ws.add_folder_title"),
-            message,
-            &[self.t("dialog.replace"), self.t("dialog.cancel")],
-        );
-        dialog.selected = 1;
-        dialog.note = self.nested_sessions_note(&new);
-        self.open_dialog(
-            DialogWidget::Confirm(dialog),
-            DialogAction::ReplaceNested(new),
-        );
-    }
-
-    /// The folders of the roots `new` replaces; what lies in one of them and not in `new`
-    /// closes with the replace.
-    fn replaced_paths(&self, new: &Path) -> Vec<PathBuf> {
-        self.workspace
-            .overlapping(new)
-            .iter()
-            .filter_map(|r| r.local_path())
-            .map(Path::to_path_buf)
-            .collect()
-    }
-
-    /// Terminal tabs and AI sessions running in a replaced root outside `new`, by index.
-    fn nested_sessions(&self, new: &Path) -> (Vec<usize>, Vec<usize>) {
-        let gone = self.replaced_paths(new);
-        let terminals = (0..self.terminal.tabs.len())
-            .filter(|&i| {
-                let t = &self.terminal.tabs[i];
-                t.ssh.is_none() && t.cwd.as_deref().is_some_and(|c| leaves_with(c, &gone, new))
-            })
-            .collect();
-        let sessions = (0..self.ai.sessions.len())
-            .filter(|&i| leaves_with(&self.ai.sessions[i].root, &gone, new))
-            .collect();
-        (terminals, sessions)
-    }
-
-    /// "Replacing closes terminal sh and AI session gemini." or `None` when nothing closes.
-    fn nested_sessions_note(&self, new: &Path) -> Option<String> {
-        let (terminals, sessions) = self.nested_sessions(new);
-        let names = |n: Vec<String>| n.join(", ");
-        let parts: Vec<String> = [
-            match terminals.len() {
-                0 => None,
-                1 => Some(
-                    self.tf(
-                        "ws.nested_terminal_one",
-                        &[(
-                            "names",
-                            &names(
-                                terminals
-                                    .iter()
-                                    .map(|&i| self.terminal.tabs[i].title())
-                                    .collect(),
-                            ),
-                        )],
-                    ),
-                ),
-                _ => Some(
-                    self.tf(
-                        "ws.nested_terminal_many",
-                        &[(
-                            "names",
-                            &names(
-                                terminals
-                                    .iter()
-                                    .map(|&i| self.terminal.tabs[i].title())
-                                    .collect(),
-                            ),
-                        )],
-                    ),
-                ),
-            },
-            match sessions.len() {
-                0 => None,
-                1 => Some(self.tf(
-                    "ws.nested_ai_one",
-                    &[(
-                        "names",
-                        &names(sessions.iter().map(|&i| self.ai.label(i)).collect()),
-                    )],
-                )),
-                _ => Some(self.tf(
-                    "ws.nested_ai_many",
-                    &[(
-                        "names",
-                        &names(sessions.iter().map(|&i| self.ai.label(i)).collect()),
-                    )],
-                )),
-            },
-        ]
-        .into_iter()
-        .flatten()
-        .collect();
-        (!parts.is_empty()).then(|| {
-            self.tf(
-                "ws.replacing_closes",
-                &[("parts", &parts.join(self.t("ws.and")))],
-            )
-        })
-    }
-
-    /// Open files in a replaced root outside `new`, by index (they close with the replace).
-    fn nested_docs(&self, new: &Path) -> Vec<usize> {
-        let gone = self.replaced_paths(new);
-        (0..self.docs.len())
-            .filter(|&i| {
-                self.docs[i]
-                    .path
-                    .as_deref()
-                    .is_some_and(|p| leaves_with(p, &gone, new))
-            })
-            .collect()
-    }
-
-    /// Replace in the D31 question: the unsaved files that would close are asked about (Save
-    /// all / Discard / Cancel, as a switch asks), then the roots are replaced.
-    pub(crate) fn answer_replace_nested(&mut self, new: PathBuf) {
-        if !self.replace_allows_switch(self.t("ws.add_folder_title")) {
-            return;
-        }
-        let unsaved: Vec<String> = self
-            .nested_docs(&new)
-            .into_iter()
-            .filter(|&i| self.docs[i].is_modified())
-            .filter_map(|i| self.docs[i].path.as_deref().map(|p| self.display_path(p)))
-            .collect();
-        if unsaved.is_empty() {
-            self.replace_nested_now(new);
-            return;
-        }
-        let message = self.tf(
-            "ws.unsaved_replace",
-            &[("n", &unsaved.len()), ("files", &unsaved.join(", "))],
-        );
-        self.open_dialog(
-            DialogWidget::Confirm(ConfirmDialog::new(
-                self.t("ws.add_folder_title"),
-                message,
-                &[
-                    self.t("quit.save_all"),
-                    self.t("dialog.discard"),
-                    self.t("dialog.cancel"),
-                ],
-            )),
-            DialogAction::ReplaceNestedUnsaved(new),
-        );
-    }
-
-    /// The unsaved-files answer of [`App::answer_replace_nested`]: Save all saves the files
-    /// that close (stops at a failure or a prompt); Discard keeps them in the recovery folder
-    /// first (nothing is discarded when that write fails).
-    pub(crate) fn answer_replace_nested_unsaved(&mut self, new: PathBuf, button: usize) {
-        if !self.replace_allows_switch("Add Folder") {
-            return;
-        }
-        let closing = self.nested_docs(&new);
-        match button {
-            0 => {
-                for i in closing {
-                    if self.docs[i].is_modified() && save_doc(self, i) != SaveOutcome::Saved {
-                        return;
-                    }
-                }
-                self.replace_nested_now(new);
-            }
-            1 => match self.keep_discarded(&closing) {
-                Ok(files) => {
-                    if self.replace_nested_now(new) && !files.is_empty() {
-                        let list: Vec<String> =
-                            files.iter().map(|f| f.display().to_string()).collect();
-                        self.info(self.tf("quit.kept", &[("files", &list.join(", "))]));
-                    }
-                }
-                Err(e) => self.error(e),
-            },
-            _ => {}
-        }
-    }
-
-    /// Closes what runs or is open in the replaced roots outside `new`, then puts `new` in
-    /// their place. Files, terminals and sessions inside `new` stay; an AI picker that would
-    /// start in a replaced root is rebuilt for the new roots.
-    fn replace_nested_now(&mut self, new: PathBuf) -> bool {
-        // The swap is tried on a copy first: when it is refused (the roots changed since the
-        // question), nothing has been closed yet.
-        let mut next = self.workspace.clone();
-        let id = match next.replace_nested(new.clone()) {
-            Ok(id) => id,
-            Err(e) => {
-                self.warn(self.tf("ws.add_folder_error", &[("error", &e)]));
-                return false;
-            }
-        };
-        let gone_paths = self.replaced_paths(&new);
-        let gone: Vec<String> = self
-            .workspace
-            .overlapping(&new)
-            .iter()
-            .map(|r| r.name.clone())
-            .collect();
-        let (terminals, sessions) = self.nested_sessions(&new);
-        for i in sessions.into_iter().rev() {
-            crate::ai::close(self, i);
-        }
-        for i in terminals.into_iter().rev() {
-            commands::terminal::close_tab(self, i);
-        }
-        for i in self.nested_docs(&new).into_iter().rev() {
-            self.close_doc(i);
-        }
-        self.workspace = next;
-        self.roots_changed();
-        self.sync_mode();
-        self.remember_workspace();
-        // Built (or rebuilt by the last session's close) while the old roots were in place.
-        // These are LOCAL's roots: an SSH place's picker names a server folder, which a LOCAL
-        // root of the same path never replaces (SEC-S2).
-        if let Some(p) = &self.ai.picker
-            && p.place.is_local()
-            && leaves_with(&p.folder, &gone_paths, &new)
-        {
-            let (place, back, team) = (p.place, p.back, p.team);
-            let folder = crate::ai::start_folder(self);
-            // A team picker stays one: Enter there still starts the team.
-            self.ai.picker = Some(crate::ai::picker::Picker::build_in(
-                self, place, folder, None, back, team,
-            ));
-        }
-        if let Some(r) = self.workspace.get(id) {
-            let msg = self.tf(
-                "ws.replaced",
-                &[("gone", &gone.join(", ")), ("name", &r.name)],
-            );
-            self.info(msg);
-        }
-        true
+        Ok(id)
     }
 
     /// Reads the workspace of a `.vr-workspace` file (`Some(file)`) or a folder list off the
@@ -720,6 +454,33 @@ impl App {
         file: Option<PathBuf>,
         roots: Vec<PathBuf>,
     ) -> Result<(), WorkspaceError> {
+        self.read_workspace(file, roots, false)
+    }
+
+    /// The welcome screen's recent workspace row (D-WS2-1): the entry's `.vr-workspace` file
+    /// or folders are read off the UI thread like [`App::open_workspace_from`], then added to
+    /// the open roots ([`App::finish_add_all`]). Nothing asks and nothing closes: terminals and
+    /// AI sessions keep the folders they run in.
+    pub fn add_recent_workspace(
+        &mut self,
+        entry: &vr_config::RecentWorkspace,
+    ) -> Result<(), WorkspaceError> {
+        // Recent workspaces are folders of this disk (SEC-R8): refused in a remote window here,
+        // not only by the caller.
+        if !self.place_allows(crate::place_table::RECENT_WORKSPACES) {
+            return Ok(());
+        }
+        self.read_workspace(entry.file.clone(), entry.roots.clone(), true)
+    }
+
+    /// Reads a workspace file or folder list of the active place off the UI thread; `add`:
+    /// its folders join the open roots, else it replaces them ([`App::open_workspace`]).
+    fn read_workspace(
+        &mut self,
+        file: Option<PathBuf>,
+        roots: Vec<PathBuf>,
+        add: bool,
+    ) -> Result<(), WorkspaceError> {
         let place = self.active_place();
         let not_local = |p: &Path| {
             WorkspaceError::File(format!("{}: {}", p.display(), vr_core::DocError::NotLocal))
@@ -731,22 +492,74 @@ impl App {
         if let Some(r) = roots.first().filter(|_| !place.is_local()) {
             return Err(not_local(r));
         }
-        let what = match &file {
-            Some(f) => self.tf("ws.job_open_file", &[("path", &f.as_path().display())]),
-            None => self.t("ws.job_open").to_string(),
+        let what = match (&file, add) {
+            (Some(f), false) => self.tf("ws.job_open_file", &[("path", &f.as_path().display())]),
+            (None, false) => self.t("ws.job_open").to_string(),
+            (Some(f), true) => self.tf("ws.job_add_folder", &[("path", &f.as_path().display())]),
+            (None, true) => {
+                let shown: Vec<String> = roots.iter().map(|r| r.display().to_string()).collect();
+                self.tf("ws.job_add_folder", &[("path", &shown.join(", "))])
+            }
         };
         let Some(done) = self.run_ws_job(what, move || {
-            JobDone::Open(match &file {
+            let read = match &file {
                 Some(f) => Workspace::from_file(f),
                 None => Workspace::from_paths(&roots),
-            })
+            };
+            if add {
+                JobDone::AddAll(read)
+            } else {
+                JobDone::Open(read)
+            }
         }) else {
             return Ok(());
         };
         match done {
             JobDone::Open(r) => self.finish_open(r),
+            JobDone::AddAll(r) => self.finish_add_all(r),
             JobDone::Add(_) => Ok(()),
         }
+    }
+
+    /// Adds the folders of a workspace read for [`App::add_recent_workspace`]. A window
+    /// without a folder takes it whole, its `.vr-workspace` file included (so `/ws save`
+    /// writes back to it); otherwise each folder is added as one more root, and one that
+    /// repeats, sits in or holds a root is refused with one notice naming that root
+    /// (D-WS2-2). Nothing is replaced or closed.
+    fn finish_add_all(
+        &mut self,
+        read: Result<(Workspace, Vec<WorkspaceError>), WorkspaceError>,
+    ) -> Result<(), WorkspaceError> {
+        let (ws, refused) = read?;
+        let lang = self.lang();
+        for e in refused {
+            self.warn(self.tf("ws.error", &[("error", &e.message(lang))]));
+        }
+        if self.workspace.is_empty() {
+            self.workspace = ws;
+            self.roots_changed();
+            self.sync_mode();
+            self.remember_workspace();
+            return Ok(());
+        }
+        let mut added = Vec::new();
+        for path in ws.local_paths() {
+            match self.workspace.add_checked(path) {
+                Ok(id) => added.push(id),
+                Err(e) => self.warn(self.tf("ws.error", &[("error", &e.message(lang))])),
+            }
+        }
+        if added.is_empty() {
+            return Ok(());
+        }
+        self.roots_changed();
+        // Names are read once every folder is in: adding one can disambiguate another's.
+        let names: Vec<String> = added
+            .iter()
+            .filter_map(|id| self.workspace.get(*id).map(|r| r.name.clone()))
+            .collect();
+        self.info(self.tf("ws.added", &[("name", &names.join(", "))]));
+        Ok(())
     }
 
     /// `/ws open <path>`: a folder becomes the only root, a `.vr-workspace` file opens its
@@ -769,7 +582,7 @@ impl App {
         };
         match done {
             JobDone::Open(r) => self.finish_open(r),
-            JobDone::Add(_) => Ok(()),
+            JobDone::Add(_) | JobDone::AddAll(_) => Ok(()),
         }
     }
 

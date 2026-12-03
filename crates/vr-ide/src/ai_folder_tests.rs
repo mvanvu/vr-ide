@@ -413,10 +413,10 @@ fn add_folder_waits_for_a_slow_check() {
     close(app);
 }
 
-/// AC-8 with D31: a folder inside a root asks Replace / Cancel; Replace adds it and starts the
-/// session there. After Cancel, a later unrelated add starts nothing.
+/// AC-8 with D-WS2-2: a folder inside a root is refused with the message naming the root; no
+/// question, no session, and no wait left behind, so a later unrelated add starts nothing.
 #[test]
-fn add_folder_inside_a_root_starts_after_replace_and_never_after_cancel() {
+fn add_folder_inside_a_root_is_refused_and_starts_nothing() {
     let (_d, base, mut app) = app_with(&["api", "web"]);
     let inner = base.join("api").join("inner");
     std::fs::create_dir(&inner).unwrap();
@@ -427,38 +427,21 @@ fn add_folder_inside_a_root_starts_after_replace_and_never_after_cancel() {
         None,
         inner.clone(),
     );
-    assert!(app.dialog.is_some(), "the Replace question");
+    assert!(app.dialog.is_none(), "no question");
     assert!(app.ai.sessions.is_empty());
-    // Replace is the first button; Cancel is selected first.
-    key(&mut app, KeyCode::Left);
-    key(&mut app, KeyCode::Enter);
-    assert!(app.dialog.is_none());
+    assert!(app.ai.pending_add.is_none(), "no wait left behind");
+    assert_eq!(app.workspace.paths(), [base.join("api"), base.join("web")]);
+    let n = notices(&app);
     assert!(
-        app.workspace.paths().contains(&inner),
-        "{:?}",
-        notices(&app)
+        n.iter()
+            .any(|t| t.contains("AI: Add Folder:") && t.contains("inside the workspace folder api")),
+        "{n:?}"
     );
-    assert_eq!(app.ai.sessions.len(), 1, "{:?}", notices(&app));
-    assert_eq!(app.ai.sessions[0].root, inner);
-
-    let (_d, base, mut app) = app_with(&["api", "web"]);
-    let inner = base.join("api").join("inner");
-    std::fs::create_dir(&inner).unwrap();
-    crate::ai::add_folder_picked(
-        &mut app,
-        vr_core::PlaceId::LOCAL,
-        "gemini".into(),
-        None,
-        inner,
-    );
-    key(&mut app, KeyCode::Esc);
-    assert!(app.dialog.is_none());
     app.add_root(&base.join("docs")).unwrap();
     assert!(
         app.ai.sessions.is_empty(),
         "an unrelated add starts nothing"
     );
-    assert!(app.ai.pending_add.is_none());
     close(app);
 }
 
@@ -578,44 +561,62 @@ fn the_folder_step_follows_removed_folders() {
     close(app);
 }
 
-/// Review finding: a cancelled Replace question drops the wait, so adding that folder later
-/// (and replacing) starts no session nobody asked for.
+/// W1 (D-WS2-3, AC-W3): with a session running on `api`, ctrl+f12 asks for the root (the
+/// local roots in workspace order, primary first) and the new session starts in the one
+/// chosen; the first keeps running on `api`. Esc in the root step starts nothing.
 #[test]
-fn a_cancelled_replace_drops_the_waiting_session() {
+fn ctrl_f12_with_two_roots_starts_the_new_session_in_the_root_chosen() {
     let (_d, base, mut app) = app_with(&["api", "web"]);
-    let inner = base.join("api").join("inner");
-    std::fs::create_dir(&inner).unwrap();
-    crate::ai::add_folder_picked(
-        &mut app,
-        vr_core::PlaceId::LOCAL,
-        "gemini".into(),
-        None,
-        inner.clone(),
-    );
-    assert!(app.dialog.is_some() && app.ai.pending_add.is_some());
+    new_session(&mut app);
+    select(&mut app, "gemini");
+    key(&mut app, KeyCode::Enter);
+    key(&mut app, KeyCode::Enter);
+    assert_eq!(app.ai.sessions.len(), 1, "{:?}", notices(&app));
+    assert_eq!(app.ai.sessions[0].root, base.join("api"));
+    let (serial, pid) = (app.ai.sessions[0].serial, app.ai.sessions[0].tab.pid());
+
+    new_session(&mut app);
+    select(&mut app, "gemini");
+    key(&mut app, KeyCode::Enter);
+    assert_eq!(step_names(&app), Some(vec!["api".into(), "web".into()]));
+    key(&mut app, KeyCode::Down);
+    key(&mut app, KeyCode::Enter);
+    assert_eq!(app.ai.sessions.len(), 2, "{:?}", notices(&app));
+    assert_eq!(cwd_of(&app, 1), base.join("web").display().to_string());
+    assert_eq!(app.ai.sessions[1].root, base.join("web"));
+    let first = &app.ai.sessions[0];
+    assert_eq!((first.serial, first.tab.pid()), (serial, pid));
+    assert_eq!(first.root, base.join("api"));
+    assert_eq!(first.tab.status(), vr_term::TermStatus::Running);
+
+    new_session(&mut app);
+    select(&mut app, "gemini");
+    key(&mut app, KeyCode::Enter);
+    assert!(step_names(&app).is_some(), "the root step");
     key(&mut app, KeyCode::Esc);
-    assert!(app.ai.pending_add.is_none(), "Esc drops the wait");
-    // The Cancel button too.
-    crate::ai::add_folder_picked(
-        &mut app,
-        vr_core::PlaceId::LOCAL,
-        "gemini".into(),
-        None,
-        inner.clone(),
+    assert!(step_names(&app).is_none(), "back to the tools");
+    key(&mut app, KeyCode::Esc);
+    assert!(app.ai.picker.is_none(), "back to the session");
+    assert_eq!(app.ai.sessions.len(), 2, "Esc starts nothing");
+    close(app);
+}
+
+/// W1 (D-WS2-3): the root of the active document is preselected in the root step.
+#[test]
+fn the_root_step_preselects_the_active_documents_root() {
+    let (_d, base, mut app) = app_with(&["api", "web"]);
+    app.open_path(&base.join("web").join("a.txt")).unwrap();
+    new_session(&mut app);
+    select(&mut app, "gemini");
+    key(&mut app, KeyCode::Enter);
+    let step = app.ai.picker.as_ref().unwrap().folders.as_ref();
+    assert_eq!(
+        step.and_then(|f| f.folder()),
+        Some(&base.join("web")),
+        "the active document's root"
     );
     key(&mut app, KeyCode::Enter);
-    assert!(app.dialog.is_none());
-    assert!(app.ai.pending_add.is_none(), "Cancel drops the wait");
-    app.run_command("app.palette", CmdArgs::None);
-    typ(&mut app, &format!("/ws add {}", inner.display()));
-    key(&mut app, KeyCode::Enter);
-    key(&mut app, KeyCode::Left);
-    key(&mut app, KeyCode::Enter);
-    assert!(
-        app.workspace.paths().contains(&inner),
-        "{:?}",
-        notices(&app)
-    );
-    assert!(app.ai.sessions.is_empty(), "no session nobody asked for");
+    assert_eq!(app.ai.sessions.len(), 1, "{:?}", notices(&app));
+    assert_eq!(app.ai.sessions[0].root, base.join("web"));
     close(app);
 }

@@ -1723,8 +1723,8 @@ pub(crate) fn add_folder(app: &mut App, tool: String, account: Option<String>) {
 }
 
 /// The folder picked from `+ Add folder…`: added with the `/ws add` rules, then a New session
-/// of `tool` starts there. While the add is still checked or the nested-folder question is
-/// open, the session waits for that folder ([`roots_changed`]); a refused folder says why.
+/// of `tool` starts there. While the add is still checked, the session waits for that folder
+/// ([`roots_changed`]); a refused folder (a nested one included, D-WS2-2) says why.
 pub(crate) fn add_folder_picked(
     app: &mut App,
     place: PlaceId,

@@ -1259,8 +1259,8 @@ fn team(app: &mut App, arg: &str) -> Result<(), String> {
     crate::ai::team_start::start(app, arg)
 }
 
-/// The W-1 checks apply: a missing folder, a file or a repeat is refused; a folder nested in
-/// (or holding) roots asks whether to replace them (D31).
+/// The W-1 checks apply: a missing folder, a file, a repeat or a folder nested in (or
+/// holding) a root is refused with one message naming that root (D-WS2-2); nothing asks.
 fn ws_add(app: &mut App, arg: &str) -> Result<(), String> {
     let path = ws_path(app, arg)?;
     // The checks run off the UI thread (W-2); a slow answer comes later as a notice.
@@ -1381,8 +1381,9 @@ fn ws_recent(app: &mut App, arg: &str) -> Result<(), String> {
     open_recent_workspace(app, &entry)
 }
 
-/// Opens a recent-list entry (`/ws recent n`, a click on the welcome screen); its file or
-/// folders are read off the UI thread.
+/// Opens a recent-list entry (`/ws recent n`) in place of the open workspace; its file or
+/// folders are read off the UI thread. The welcome screen's row adds them instead
+/// ([`App::add_recent_workspace`]).
 pub fn open_recent_workspace(
     app: &mut App,
     entry: &vr_config::RecentWorkspace,

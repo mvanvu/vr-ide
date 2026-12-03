@@ -44,8 +44,9 @@ pub const DEFAULT_TITLE: &str = "Open Folder";
 /// variant per use; add yours and its arm in `App::answer_folder_picker`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PickFor {
-    /// Welcome "Add workspace": the folder opens as the workspace (`/ws open` rules).
-    OpenWorkspace,
+    /// Welcome "Add workspace" (shift+f1): the folder is added as one more root (`/ws add`
+    /// rules, D-WS2-1); nothing is replaced or closed.
+    AddWorkspace,
     /// The AI picker's `+ Add folder…` (AC-8): the folder is added to `place` (`/ws add`
     /// rules), then a New session of `tool` on `account` starts there.
     AiAddFolder {

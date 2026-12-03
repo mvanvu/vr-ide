@@ -4,8 +4,8 @@
 //! explorer tree until it shows every root, the fallback of the active-root rule). Each
 //! root has a display name, its folder name, disambiguated with the parent folder when two
 //! roots share it. Roots are never nested: a folder inside (or around) a root is refused by
-//! `add`, or replaces those roots when the user agrees (`replace_nested`, D31); the same
-//! folder twice (also through a link) is a duplicate.
+//! `add` (D-WS2-2: the window never asks to replace a root, which would move the sessions
+//! running in it). The same folder twice (also through a link) is a duplicate.
 
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -445,7 +445,7 @@ impl Workspace {
     }
 
     /// Puts `canon` (from [`Workspace::check_folder`]) in place of the roots it sits in or
-    /// holds (D31), at the position of the first of them; the other roots keep their order.
+    /// holds, at the position of the first of them; the other roots keep their order.
     /// A repeat is still refused, and a folder that overlaps no root is simply added.
     pub fn replace_nested(&mut self, canon: PathBuf) -> Result<RootId, WorkspaceError> {
         if let Some(r) = self.roots.iter().find(|r| r.path == canon) {
