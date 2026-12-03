@@ -763,6 +763,141 @@ fn month_grid(date: Date, w: u16, lang: Lang, p: &Palette) -> Option<Grid> {
     })
 }
 
+/// Cells of a bordered column: the six of the cell's text and the border line shared with its
+/// neighbour.
+const BOX_STEP: u16 = GRID_CELL + 1;
+
+/// Cells of the bordered grid: seven columns and one more border line.
+pub(super) const BOX_WIDTH: u16 = 7 * BOX_STEP + 1;
+
+/// The box-drawing glyph of a junction by the arms that leave it (corners rounded).
+fn box_glyph(up: bool, down: bool, left: bool, right: bool) -> &'static str {
+    match (up, down, left, right) {
+        (false, true, false, true) => "╭",
+        (false, true, true, false) => "╮",
+        (true, false, false, true) => "╰",
+        (true, false, true, false) => "╯",
+        (true, true, false, true) => "├",
+        (true, true, true, false) => "┤",
+        (false, true, true, true) => "┬",
+        (true, false, true, true) => "┴",
+        (true, true, true, true) => "┼",
+        (true, true, false, false) => "│",
+        (false, false, true, true) => "─",
+        _ => " ",
+    }
+}
+
+/// The month grid as thin-bordered day cells (D-WS2-13): a rule over each week and one under
+/// the last, the vertical lines shared by neighbours so a week costs three rows (the solar day,
+/// the lunar day, one rule) instead of four; the lines are drawn only around days of the month.
+/// Lines are the theme's `line` colour, Sunday's cell has pink lines, today fills its cell. `None`
+/// when `w` is under `BOX_WIDTH`.
+fn bordered_grid(date: Date, w: u16, lang: Lang, p: &Palette) -> Option<Grid> {
+    if w < BOX_WIDTH {
+        return None;
+    }
+    let x0 = (w - BOX_WIDTH) / 2;
+    let (y, m, _) = date;
+    let first = weekday_index((y, m, 1));
+    let days = days_in_month(y, m) as usize;
+    let weeks = usize::from(weeks_in(date));
+    let mut head = CalLine::default();
+    for (i, name) in weekday_names(lang).iter().enumerate() {
+        let style = if i == 6 { p.pink } else { p.dim };
+        head.pad_to(x0 + 1 + i as u16 * BOX_STEP)
+            .push(center(name, GRID_CELL), style);
+    }
+    // Whether the cell of week `r`, column `c` is a day of the month (off the grid: no).
+    let has = |r: isize, c: isize| {
+        if r < 0 || c < 0 || r >= weeks as isize || c >= 7 {
+            return false;
+        }
+        let slot = r as usize * 7 + c as usize;
+        slot >= first && slot < first + days
+    };
+    let rule_style = |pink: bool| if pink { p.pink } else { p.line };
+    let blank = || " ".repeat(usize::from(GRID_CELL));
+    let mut rows = Vec::new();
+    for i in 0..=weeks {
+        let r = i as isize;
+        // The rule over week `i` (under the last week when `i == weeks`).
+        let mut rule = CalLine::default();
+        rule.pad_to(x0);
+        for j in 0..=7isize {
+            let (up, down) = (has(r - 1, j - 1) || has(r - 1, j), has(r, j - 1) || has(r, j));
+            let (left, right) = (has(r - 1, j - 1) || has(r, j - 1), has(r - 1, j) || has(r, j));
+            let sunday = (j == 6 || j == 7) && (has(r - 1, 6) || has(r, 6));
+            let glyph = box_glyph(up, down, left, right);
+            rule.push(glyph, rule_style(sunday));
+            if j < 7 {
+                if has(r - 1, j) || has(r, j) {
+                    rule.push("─".repeat(usize::from(GRID_CELL)), rule_style(j == 6));
+                } else {
+                    rule.push(blank(), Style::default());
+                }
+            }
+        }
+        rows.push(rule);
+        if i == weeks {
+            break;
+        }
+        let (mut solar, mut lunar) = (CalLine::default(), CalLine::default());
+        solar.pad_to(x0);
+        lunar.pad_to(x0);
+        for j in 0..=7isize {
+            let edge = has(r, j - 1) || has(r, j);
+            let style = rule_style((j == 6 || j == 7) && has(r, 6));
+            for line in [&mut solar, &mut lunar] {
+                if edge {
+                    line.push("│", style);
+                } else {
+                    line.push(" ", Style::default());
+                }
+            }
+            if j == 7 || !has(r, j) {
+                if j < 7 {
+                    solar.push(blank(), Style::default());
+                    lunar.push(blank(), Style::default());
+                }
+                continue;
+            }
+            let this = (y, m, (i * 7 + j as usize - first + 1) as u32);
+            let l = lunar_of(this);
+            let (mark, num) = l
+                .map(|l| lunar_parts(l, GRID_CELL))
+                .unwrap_or(("", String::new()));
+            let shown = text_width(mark) + text_width(&num);
+            let left = GRID_CELL.saturating_sub(shown).div_ceil(2);
+            let right = GRID_CELL.saturating_sub(shown + left);
+            let ld = l.map_or(0, |l| l.0);
+            solar.push(
+                center(&this.2.to_string(), GRID_CELL),
+                day_style(this, date, p),
+            );
+            if this == date {
+                lunar.push(center(&format!("{mark}{num}"), GRID_CELL), p.today);
+            } else {
+                lunar.push(" ".repeat(usize::from(left)), Style::default());
+                if !mark.is_empty() {
+                    lunar.push(mark, p.accent);
+                }
+                lunar.push(num, lunar_style(ld, p));
+                lunar.push(" ".repeat(usize::from(right)), Style::default());
+            }
+        }
+        rows.push(solar);
+        rows.push(lunar);
+    }
+    Some(Grid {
+        head,
+        head_gap: CalLine::default(),
+        weeks: rows,
+        tail_gap: CalLine::default(),
+        tie: None,
+    })
+}
+
 /// The lunar style: dim, bold on the new and full moon (the design lifts them).
 fn lunar_style(day: u8, p: &Palette) -> Style {
     if Moon::of_lunar_day(day) == Moon::None {
@@ -1112,8 +1247,21 @@ fn first_fit(forms: Vec<Vec<CalLine>>, w: u16) -> Vec<CalLine> {
 /// Nên; a blank row; Kiêng; three blank rows; a rule; a blank row; the proverb. Returns the
 /// parts, how many of them end with the legend (the least page) and the highest rank of the
 /// optional rows.
-fn page_units(day: &Day, date: Date, w: u16, lang: Lang, p: &Palette) -> (Vec<Unit>, usize, u8) {
-    let Some(grid) = month_grid(date, w, lang, p) else {
+/// `page_units` with the month grid as thin-bordered cells when `bordered`.
+fn page_units_in(
+    day: &Day,
+    date: Date,
+    w: u16,
+    lang: Lang,
+    bordered: bool,
+    p: &Palette,
+) -> (Vec<Unit>, usize, u8) {
+    let grid = if bordered {
+        bordered_grid(date, w, lang, p)
+    } else {
+        month_grid(date, w, lang, p)
+    };
+    let Some(grid) = grid else {
         return (Vec::new(), 0, 0);
     };
     let month = i18n::tf(lang, "welcome.cal_month", &[("m", &date.1), ("y", &date.0)]);
@@ -1267,8 +1415,21 @@ fn take_units(units: &[Unit], keep: u8, rows: usize) -> (usize, Vec<CalLine>) {
 /// blank rows, each from the bottom of the page up); when the parts alone do not fit, they leave
 /// from the bottom (the proverb first). The blank rows between weeks never leave (D183): the
 /// page shows from the title down to the legend with them, or not at all.
+#[cfg(test)]
 fn page_lines(day: &Day, date: Date, w: u16, rows: usize, lang: Lang, p: &Palette) -> Vec<CalLine> {
-    let (units, grid_end, top) = page_units(day, date, w, lang, p);
+    page_lines_in(day, date, w, rows, lang, false, p)
+}
+
+fn page_lines_in(
+    day: &Day,
+    date: Date,
+    w: u16,
+    rows: usize,
+    lang: Lang,
+    bordered: bool,
+    p: &Palette,
+) -> Vec<CalLine> {
+    let (units, grid_end, top) = page_units_in(day, date, w, lang, bordered, p);
     if units.is_empty() {
         return Vec::new();
     }
@@ -1288,9 +1449,16 @@ fn page_rows_needed(date: Date) -> u16 {
     1 + 3 + 1 + 3 * weeks_in(date) - 1 + 1
 }
 
+/// Rows the page needs at least with bordered cells: the title, the hero, the weekday heading,
+/// the grid (a rule over each week and one under the last, so three rows per week and one) and
+/// the legend.
+fn page_rows_needed_bordered(date: Date) -> u16 {
+    1 + 3 + 1 + 3 * weeks_in(date) + 1 + 1
+}
+
 /// Rows of the whole page of the design image, every row of its rhythm included, at width `w`.
 fn page_full_rows(day: &Day, date: Date, w: u16, p: &Palette) -> u16 {
-    let (units, _, top) = page_units(day, date, w, Lang::Vi, p);
+    let (units, _, top) = page_units_in(day, date, w, Lang::Vi, false, p);
     let (_, lines) = take_units(&units, top, usize::MAX);
     lines.len() as u16
 }
@@ -1321,7 +1489,10 @@ pub(super) fn left_bottom(pen: &mut Pen, row: u16, lang: Lang, p: &Palette) -> b
     if pen.width < PAGE_MIN_WIDTH || rows < page_rows_needed(date) {
         return false;
     }
-    let lines = page_lines(&day, date, pen.width, usize::from(rows), lang, p);
+    // D-WS2-13: thin-bordered day cells when the column and the rows allow them, else the
+    // plain grid (the density rule).
+    let bordered = pen.width >= BOX_WIDTH && rows >= page_rows_needed_bordered(date);
+    let lines = page_lines_in(&day, date, pen.width, usize::from(rows), lang, bordered, p);
     for (i, line) in lines.iter().enumerate() {
         cal_line(pen, row + i as u16, line);
     }
@@ -2017,5 +2188,47 @@ mod tests {
         assert!(least[19].contains("trăng non"), "{least:#?}");
         // Less than that: no page (the weeks are never pressed together).
         assert!(lines_for(19).is_empty());
+    }
+
+    #[test]
+    fn the_bordered_grid_draws_thin_cells_around_the_days_of_the_month() {
+        let p = palette();
+        let grid = bordered_grid((2026, 12, 1), 54, Lang::Vi, &p).unwrap();
+        let rows: Vec<String> = grid.weeks.iter().map(text).collect();
+        // Five weeks: a rule over each, one under the last, two text rows per week.
+        assert_eq!(rows.len(), 5 * 3 + 1, "{rows:#?}");
+        assert!(rows.iter().all(|r| r.chars().count() <= 54), "{rows:#?}");
+        // 1 Dec is a Tuesday: the first week has no Monday cell, so its rule starts at T3.
+        assert_eq!(
+            rows[0].trim_end(),
+            format!("{}╭──────┬──────┬──────┬──────┬──────┬──────╮", " ".repeat(9))
+        );
+        // The last week ends at Thursday 31 Dec.
+        assert!(rows[15].contains("╰──────┴──────┴──────┴──────╯"), "{rows:#?}");
+        // Rounded corners, no square ones.
+        assert!(rows.iter().all(|r| !r.contains(['┌', '┐', '└', '┘'])));
+        // Lines are the theme's line colour, Sunday's cell pink, today's cell filled.
+        assert_eq!(style_at(&grid.weeks[0], 9), p.line);
+        assert_eq!(style_at(&grid.weeks[0], 51), p.pink);
+        assert_eq!(style_at(&grid.weeks[1], 44), p.pink);
+        assert_eq!(style_at(&grid.weeks[1], 10), p.today);
+        assert_eq!(style_at(&grid.weeks[2], 10), p.today);
+        // The moon marks stay (9 Dec is the new moon, lunar 1/11).
+        assert!(rows.iter().any(|r| r.contains("●1/11")), "{rows:#?}");
+        // Narrower than the grid: no bordered form.
+        assert!(bordered_grid((2026, 12, 1), 49, Lang::Vi, &p).is_none());
+    }
+
+    #[test]
+    fn the_bordered_page_needs_the_rows_of_the_grid() {
+        let p = palette();
+        let date = (2026, 12, 1);
+        let day = Almanac::for_date(2026, 12, 1);
+        let need = usize::from(page_rows_needed_bordered(date));
+        assert_eq!(need, 22);
+        let lines = page_lines_in(&day, date, 54, need, Lang::Vi, true, &p);
+        assert_eq!(lines.len(), need);
+        assert!(text(&lines[need - 1]).contains("trăng non"));
+        assert!(page_lines_in(&day, date, 54, need - 1, Lang::Vi, true, &p).is_empty());
     }
 }
