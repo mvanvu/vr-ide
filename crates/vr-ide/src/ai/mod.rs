@@ -1723,8 +1723,8 @@ pub(crate) fn add_folder(app: &mut App, tool: String, account: Option<String>) {
 }
 
 /// The folder picked from `+ Add folder…`: added with the `/ws add` rules, then a New session
-/// of `tool` starts there. While the add is still checked or the nested-folder question is
-/// open, the session waits for that folder ([`roots_changed`]); a refused folder says why.
+/// of `tool` starts there. While the add is still checked, the session waits for that folder
+/// ([`roots_changed`]); a refused folder (a nested one included, D-WS2-2) says why.
 pub(crate) fn add_folder_picked(
     app: &mut App,
     place: PlaceId,
@@ -2874,6 +2874,9 @@ pub fn handle_mouse(app: &mut App, ev: &MouseEvent) -> bool {
         }
         return true;
     }
+    if crate::links::mouse(app, crate::links::Pane::Ai, ev, grid_area) {
+        return true;
+    }
     let Some(s) = app.ai.active_session_mut() else {
         return true;
     };
@@ -3034,6 +3037,12 @@ fn copy_selection(app: &mut App) {
     let (Some(sel), Some(s)) = (app.ai.selection, app.ai.active_session()) else {
         return;
     };
+    // A click (press and release on one cell) only gives the focus: it selects nothing and
+    // leaves what the user copied elsewhere on the clipboard (AC-P3).
+    if sel.anchor == sel.head {
+        app.ai.selection = None;
+        return;
+    }
     let text = term::selected_text(&s.tab.grid, sel);
     if text.is_empty() {
         app.ai.selection = None;

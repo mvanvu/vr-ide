@@ -746,6 +746,47 @@ fn team_start_automatic_switch_at_a_limit_reissues_the_token() {
     assert_eq!(e.configs(), [e.grant(0).config().to_path_buf()]);
 }
 
+/// D-WS2-6, AC-T2 (TM review M4): Start Team with a plain claude tab focused gives the team run
+/// that replaces it in the same tab a leader grant of its own, bound to that run's process (the
+/// plain run had none), with the native argv, on the same conversation. An ended plain run has
+/// no turn to wait for, so the promote starts at once.
+#[test]
+fn team_start_in_a_plain_tab_binds_a_new_leader_grant_to_its_team_run() {
+    const ID: &str = "0f8e2c1a-7b3d-4e5f-9a1b-2c3d4e5f6a7b";
+    let mut e = Env::new(true);
+    let root = e.root.clone();
+    crate::ai::start_new_in(&mut e.app, "claude", None, &root, false);
+    e.settle();
+    e.starts(1);
+    assert!(e.app.ai.sessions[0].team_grant.is_none());
+    e.app.ai.sessions[0].usage = Some(crate::ai::usage::Usage {
+        session_id: Some(ID.into()),
+        ..Default::default()
+    });
+    let old_pid = e.app.ai.sessions[0].tab.pid();
+    e.end(0);
+    e.app.ai.visible = true;
+    e.app.ai.active = 0;
+    e.app.focus = crate::app::Focus::Ai;
+    super::start(&mut e.app, "").unwrap();
+    e.settle();
+    let l = e.starts(2);
+    assert_eq!(e.app.ai.sessions.len(), 1, "no new tab");
+    let s = &e.app.ai.sessions[0];
+    assert!(s.team && s.tab.running());
+    assert_ne!(s.tab.pid(), old_pid);
+    let g = e.grant(0);
+    assert!(g.bound, "the team run's tree has the leader role");
+    assert_native(&e, &l[1], g.token(), g.config());
+    assert!(
+        l[1].argv.contains(&format!("--resume {ID}")),
+        "{}",
+        l[1].argv
+    );
+    assert!(!l[1].argv.contains(spawn::TEAM_PROMPT), "{}", l[1].argv);
+    assert_eq!(e.configs(), [g.config().to_path_buf()]);
+}
+
 /// review_P2-final M3: the runtime that issued a running native leader's grant stops (the first
 /// root changed and changed back, the window turned remote): the leader's token died with that
 /// server. Its grant is retired (config gone, token unknown to the new server), one notice

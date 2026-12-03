@@ -1,8 +1,9 @@
 //! The Disk Cleanup view (02_plan-cleanup.md §3) over the editor area: a title row with the
 //! pass's state, the list by category (checkbox, what it is, size, and under it the exact
-//! command or the reason it is blocked), and a footer with the selection, the buttons and the
-//! keys. Drawing reads only the view's state (`commands::cleanup`); nothing here touches a
-//! file or a process.
+//! command or the reason it is blocked; "measuring…" for a category the scan has not reported
+//! yet), the total line (what every item frees before a run, what was really freed during and
+//! after it, AC-D1, AC-D3), and a footer with the buttons and the keys. Drawing reads only the
+//! view's state (`commands::cleanup`); nothing here touches a file or a process.
 
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
@@ -11,10 +12,11 @@ use ratatui::text::Span;
 
 use crate::app::App;
 use crate::cleanup::cat::Outcome;
+use crate::cleanup::janitor::size_label;
 use crate::cleanup::throttle::Flow;
 use crate::commands::cleanup::{
-    Entry, Hit, Mark, Phase, View, action_text, age_text, category_name, item_label, items_size,
-    short_action, size_text, total_text,
+    Entry, Hit, Mark, Phase, View, action_text, age_text, category_name, count_text, freed_text,
+    item_label, items_size, short_action, size_text,
 };
 use crate::i18n::{self, Lang};
 use crate::theme::Theme;
@@ -99,8 +101,34 @@ fn checkbox(e: &Entry) -> &'static str {
     }
 }
 
-/// The result line of an item in the confirmed run.
-fn mark_text(lang: Lang, mark: &Mark, s: &Styles) -> (String, Style) {
+/// The result line of an item in the confirmed run, with what it really freed (AC-D3): a
+/// removed item always says it ("not measured" when it could not be), another one only when
+/// something went.
+fn mark_text(lang: Lang, e: &Entry, mark: &Mark, s: &Styles) -> (String, Style) {
+    let (text, style) = outcome_text(lang, mark, s);
+    let freed = match (mark, e.freed) {
+        (Mark::Ended(Outcome::Done), Some(b)) => Some(i18n::tf(
+            lang,
+            "cleanup.mark_freed",
+            &[("size", &size_label(b))],
+        )),
+        (Mark::Ended(Outcome::Done), None) => {
+            Some(i18n::t(lang, "cleanup.mark_freed_unknown").to_string())
+        }
+        (Mark::Ended(_), Some(b)) if b > 0 => Some(i18n::tf(
+            lang,
+            "cleanup.mark_freed",
+            &[("size", &size_label(b))],
+        )),
+        _ => None,
+    };
+    match freed {
+        Some(f) => (format!("{text} · {f}"), style),
+        None => (text, style),
+    }
+}
+
+fn outcome_text(lang: Lang, mark: &Mark, s: &Styles) -> (String, Style) {
     match mark {
         Mark::Waiting => (i18n::t(lang, "cleanup.mark_waiting").to_string(), s.dim),
         Mark::Running => (i18n::t(lang, "cleanup.mark_running").to_string(), s.head),
@@ -161,12 +189,21 @@ fn list_lines(view: &View, lang: Lang, s: &Styles) -> Vec<Line> {
             second.item = Some(n);
             out.push(second);
             if let Some(mark) = &e.mark {
-                let (text, style) = mark_text(lang, mark, s);
+                let (text, style) = mark_text(lang, e, mark, s);
                 let mut third = Line::new(vec![("     ".to_string(), s.dim), (text, style)]);
                 third.item = Some(n);
                 out.push(third);
             }
             n += 1;
+        }
+    }
+    // AC-D1: categories the scan is still measuring, in the scan's order after those it has
+    // reported.
+    if matches!(view.phase, Phase::Scanning(..)) {
+        for id in &view.measuring {
+            let mut head = Line::new(vec![(category_name(lang, id), s.head)]);
+            head.right = Some((i18n::t(lang, "cleanup.measuring").to_string(), s.dim));
+            out.push(head);
         }
     }
     if !view.pending.is_empty() {
@@ -216,8 +253,8 @@ fn status(view: &View, lang: Lang, room: usize) -> String {
             )
         }
         Phase::Running => {
-            let (ended, total, freed, estimate) = view.progress();
-            let freed = total_text(lang, freed, estimate);
+            let (ended, total) = view.progress();
+            let freed = freed_text(lang, view.freed());
             match view.current() {
                 Some((i, e)) => {
                     let line = |what: &str| {
@@ -258,15 +295,9 @@ fn status(view: &View, lang: Lang, room: usize) -> String {
             }
         }
         Phase::Done => {
-            let (_, total, freed, estimate) = view.progress();
-            let removed = view
-                .run
-                .iter()
-                .filter(|&&(g, e)| {
-                    view.groups[g].entries[e].mark == Some(Mark::Ended(Outcome::Done))
-                })
-                .count();
-            let freed = total_text(lang, freed, estimate);
+            let (_, total) = view.progress();
+            let removed = removed_count(view);
+            let freed = freed_text(lang, view.freed());
             i18n::tf(
                 lang,
                 "cleanup.finished",
@@ -282,13 +313,64 @@ fn status(view: &View, lang: Lang, room: usize) -> String {
     }
 }
 
+/// Run items that ended removed.
+fn removed_count(view: &View) -> usize {
+    view.run
+        .iter()
+        .filter(|&&(g, e)| view.groups[g].entries[e].mark == Some(Mark::Ended(Outcome::Done)))
+        .count()
+}
+
+/// The total line above the footer: before a run, what every item that can be checked frees
+/// (what Clean all takes, AC-D1), "so far" while the scan measures; during and after a run,
+/// what was really freed (AC-D3). None: no line (nothing that can be checked).
+fn total_line(view: &View, lang: Lang) -> Option<(String, String)> {
+    match &view.phase {
+        Phase::Scanning(..) => {
+            let items = view.cleanable();
+            let count = count_text(lang, items.len());
+            Some((
+                i18n::tf(lang, "cleanup.total_scanning", &[("items", &count)]),
+                items_size(lang, &items),
+            ))
+        }
+        Phase::Listed => {
+            let items = view.cleanable();
+            if items.is_empty() {
+                return None;
+            }
+            let count = count_text(lang, items.len());
+            Some((
+                i18n::tf(lang, "cleanup.total", &[("items", &count)]),
+                items_size(lang, &items),
+            ))
+        }
+        Phase::Running => Some((
+            i18n::t(lang, "cleanup.total_running").to_string(),
+            freed_text(lang, view.freed()),
+        )),
+        Phase::Done => {
+            let (_, n) = view.progress();
+            Some((
+                i18n::tf(
+                    lang,
+                    "cleanup.total_done",
+                    &[("removed", &removed_count(view)), ("n", &n)],
+                ),
+                freed_text(lang, view.freed()),
+            ))
+        }
+        Phase::Busy | Phase::Failed(_) => None,
+    }
+}
+
 /// The text shown instead of a list (busy, failed, empty, scanning with nothing yet).
 fn body_text(view: &View, lang: Lang) -> Option<String> {
     match &view.phase {
         Phase::Busy => Some(i18n::t(lang, "cleanup.busy").to_string()),
         Phase::Failed(e) if e.is_empty() => Some(i18n::t(lang, "cleanup.ended").to_string()),
         Phase::Failed(e) => Some(i18n::tf(lang, "cleanup.failed", &[("error", e)])),
-        Phase::Scanning(..) if view.groups.is_empty() => {
+        Phase::Scanning(..) if view.groups.is_empty() && view.measuring.is_empty() => {
             Some(i18n::t(lang, "cleanup.scanning_first").to_string())
         }
         Phase::Listed | Phase::Done if view.groups.is_empty() && view.pending.is_empty() => {
@@ -312,6 +394,7 @@ fn buttons(view: &View, lang: Lang) -> Vec<(String, Hit)> {
         }
         Phase::Listed if can_clean(view) => vec![
             b(i18n::t(lang, "cleanup.button_clean"), Hit::Clean),
+            b(i18n::t(lang, "cleanup.button_clean_all"), Hit::CleanAll),
             b(i18n::t(lang, "cleanup.button_rescan"), Hit::Rescan),
             b(i18n::t(lang, "cleanup.button_close"), Hit::Close),
         ],
@@ -322,13 +405,16 @@ fn buttons(view: &View, lang: Lang) -> Vec<(String, Hit)> {
     }
 }
 
-/// The footer's key help in this phase.
-fn keys_text(view: &View, lang: Lang) -> &'static str {
+/// The footer's key help in this phase, and a shorter one for where it does not fit.
+fn keys_text(view: &View, lang: Lang) -> (&'static str, Option<&'static str>) {
     match view.phase {
-        Phase::Scanning(..) | Phase::Running => i18n::t(lang, "cleanup.keys_running"),
-        Phase::Listed if can_clean(view) => i18n::t(lang, "cleanup.keys_list"),
+        Phase::Scanning(..) | Phase::Running => (i18n::t(lang, "cleanup.keys_running"), None),
+        Phase::Listed if can_clean(view) => (
+            i18n::t(lang, "cleanup.keys_list"),
+            Some(i18n::t(lang, "cleanup.keys_list_short")),
+        ),
         Phase::Listed | Phase::Done | Phase::Busy | Phase::Failed(_) => {
-            i18n::t(lang, "cleanup.keys_done")
+            (i18n::t(lang, "cleanup.keys_done"), None)
         }
     }
 }
@@ -397,21 +483,26 @@ pub fn render(buf: &mut Buffer, area: Rect, app: &mut App, theme: &Theme) {
         view.hits.push((Rect::new(x, foot, fw, 1), hit));
         x += fw + 1;
     }
-    // The key help beside the buttons; when it does not fit there (80 columns), on the rule
-    // above them, so it never disappears.
-    let keys = keys_text(view, lang);
+    // The key help beside the buttons; when it does not fit there, on the rule above them, so
+    // it never disappears: in full where it fits (120 columns), else the short one (80).
+    let (keys, short) = keys_text(view, lang);
     let left = usize::from((x0 + w).saturating_sub(x + 1));
     if width_of(keys) <= left {
         put(buf, x0 + w - width_of(keys) as u16, foot, keys, w, s.dim);
     } else {
         // The left of that rule is kept for the "↓ n more" cue.
-        let shown = truncate(&format!(" {keys} "), wu.saturating_sub(14));
+        let room = wu.saturating_sub(14);
+        let keys = match short {
+            Some(short) if width_of(keys) + 2 > room => short,
+            _ => keys,
+        };
+        let shown = truncate(&format!(" {keys} "), room);
         let kx = x0 + w - width_of(&shown) as u16;
         put(buf, kx, foot - 1, &shown, w, s.dim);
     }
     // The list between the rules.
     let top = area.y + 2;
-    let rows = usize::from(foot.saturating_sub(1).saturating_sub(top));
+    let mut rows = usize::from(foot.saturating_sub(1).saturating_sub(top));
     if rows == 0 {
         return;
     }
@@ -424,6 +515,26 @@ pub fn render(buf: &mut Buffer, area: Rect, app: &mut App, theme: &Theme) {
             put(buf, x0, top + i as u16, l, w, s.text);
         }
         return;
+    }
+    // The total line, right above the rule, its size under the size column; the list keeps
+    // at least two rows.
+    if rows >= 3
+        && let Some((left, right)) = total_line(view, lang)
+    {
+        rows -= 1;
+        let y = foot - 2;
+        let right = truncate(&right, wu);
+        let right_w = width_of(&right);
+        let left_room = wu.saturating_sub(right_w + 2);
+        put(
+            buf,
+            x0,
+            y,
+            &truncate(&left, left_room),
+            left_room as u16,
+            s.head,
+        );
+        put(buf, x0 + w - right_w as u16, y, &right, w, s.head);
     }
     let lines = list_lines(view, lang, &s);
     // Keep the cursor's lines (and its category head above the first item) in view.

@@ -654,7 +654,7 @@ fn one_file_is_singular() {
 }
 
 #[test]
-fn a_click_on_a_recent_workspace_opens_it() {
+fn a_click_on_a_recent_workspace_adds_its_folders() {
     let d = tempfile::tempdir().unwrap();
     let base = d.path().canonicalize().unwrap();
     for f in ["a", "b", "c"] {
@@ -686,7 +686,11 @@ fn a_click_on_a_recent_workspace_opens_it() {
         row: y as u16,
         modifiers: crossterm::event::KeyModifiers::NONE,
     });
-    assert_eq!(app.workspace.paths(), [base.join("b"), base.join("c")]);
+    // D-WS2-1a: the row adds its folders to the open root.
+    assert_eq!(
+        app.workspace.paths(),
+        [base.join("a"), base.join("b"), base.join("c")]
+    );
 }
 
 // ---- no folder (run 7 T1: AC-1, AC-2) ----------------------------------------------------------

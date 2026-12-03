@@ -169,6 +169,82 @@ pub trait Category: Sync {
     fn scan(&self, cx: &Cx, th: &mut Throttle, log: &mut Log) -> Vec<Listing>;
     /// Removes one item the user confirmed, inside the throttle's box.
     fn clean(&self, cx: &Cx, item: &Item, th: &mut Throttle, log: &mut Log) -> Outcome;
+    /// A read-only reading taken right before and right after `item` is cleaned (`when`), so
+    /// the run reports what really went ([`freed`], AC-D3) rather than the scan's estimate.
+    /// None: the category cannot measure it now, or Stop came (the item then reads "not
+    /// measured").
+    fn reading(
+        &self,
+        _cx: &Cx,
+        _item: &Item,
+        _deadline: Instant,
+        _when: Moment,
+    ) -> Option<Reading> {
+        None
+    }
+    /// The reading runs a tool (seconds, up to a probe's time limit when it hangs): after its
+    /// first failure a run takes no more readings of this category.
+    fn costly_reading(&self) -> bool {
+        false
+    }
+}
+
+/// When a [`Category::reading`] is taken: right before or right after the item's clean.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Moment {
+    Before,
+    After,
+}
+
+/// A free-space reading at the folder `at`. After the removal the file system is asked first
+/// to commit what was deleted (btrfs and ZFS give space back only at a commit); the reading
+/// before needs no commit, since [`freed`]'s cap bounds what an uncommitted earlier deletion
+/// could add. Stop is never held up by it: the commit ends at Stop, and a reading Stop cut
+/// measures nothing.
+pub(crate) fn free_reading(cx: &Cx, at: &Path, when: Moment) -> Option<Reading> {
+    let stopped = || cx.ctx.stop.load(Ordering::Relaxed);
+    if when == Moment::After && !stopped() {
+        cx.ctx.probes.commit_frees(at, &cx.ctx.stop);
+    }
+    if stopped() {
+        return None;
+    }
+    cx.ctx.probes.free_bytes(at).map(Reading::Free)
+}
+
+/// What [`Category::reading`] measured.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Reading {
+    /// Free bytes of the file system that holds the item: it grows by what was freed.
+    Free(u64),
+    /// Bytes the tool itself reports for the item's kind (`docker system df`), and the endpoint
+    /// that reported them: it shrinks by what was freed.
+    Used(u64, String),
+}
+
+/// What removing `item` freed, from two readings of the same kind (a tool's report: from the
+/// same endpoint); None when either is missing or they do not match. The difference is capped
+/// at what the item holds (its exact or "up to" size), since space something else freed on the
+/// same disk or daemon meanwhile is not the item's; a docker item docker could not size has no
+/// cap. A reading that went the wrong way (another writer) reads 0, never a negative or wrapped
+/// size. Space a file system gives back after the reading (past the commit the reading asks
+/// for) can still make it smaller than what went.
+pub fn freed(item: &Item, before: Option<&Reading>, after: Option<&Reading>) -> Option<u64> {
+    let delta = match (before?, after?) {
+        (Reading::Free(b), Reading::Free(a)) => a.saturating_sub(*b),
+        (Reading::Used(b, x), Reading::Used(a, y)) if x == y => b.saturating_sub(*a),
+        _ => return None,
+    };
+    Some(if size_unknown(item) {
+        delta
+    } else {
+        delta.min(item.bytes)
+    })
+}
+
+/// A docker item docker could not size (listed "size unknown", 0 bytes).
+pub fn size_unknown(item: &Item) -> bool {
+    item.bytes == 0 && owner(item.category) == Some(Owner::Docker)
 }
 
 // ---- children -------------------------------------------------------------------------------
@@ -667,6 +743,80 @@ pub fn log_listings(log: &mut Log, listings: &[Listing]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn sized(category: &'static str, bytes: u64, up_to: bool) -> Item {
+        Item {
+            category,
+            key: "k".into(),
+            label: String::new(),
+            count: 1,
+            bytes,
+            up_to,
+            age: None,
+            argv: Vec::new(),
+            selected: false,
+            blocked: None,
+        }
+    }
+
+    /// AC-D3: freed bytes come from two readings of one kind; a reading that went the wrong
+    /// way (another writer) reads 0, a missing or mixed pair reads None.
+    #[test]
+    fn freed_is_the_difference_of_two_readings_of_one_kind() {
+        use Reading::{Free, Used};
+        let it = sized("pip_cache", u64::MAX, false);
+        let f = |b: Reading, a: Reading| freed(&it, Some(&b), Some(&a));
+        let at = |n: u64| Used(n, "unix:///run/docker.sock".into());
+        assert_eq!(f(Free(100), Free(350)), Some(250));
+        assert_eq!(f(at(900), at(400)), Some(500));
+        assert_eq!(f(Free(500), Free(100)), Some(0));
+        assert_eq!(f(at(100), at(u64::MAX)), Some(0));
+        assert_eq!(f(Free(0), Free(u64::MAX)), Some(u64::MAX));
+        assert_eq!(freed(&it, None, Some(&Free(1))), None);
+        assert_eq!(freed(&it, Some(&at(1)), None), None);
+        assert_eq!(f(Free(1), at(1)), None);
+    }
+
+    /// Review DC M2: a measured size is never more than the item could free (its exact or "up
+    /// to" size), whatever else freed space on the disk or the daemon meanwhile; only a docker
+    /// item docker could not size has no cap.
+    #[test]
+    fn freed_never_exceeds_what_the_item_holds() {
+        use Reading::{Free, Used};
+        let at = |n: u64| Used(n, "unix:///run/docker.sock".into());
+        let exact = sized("cargo_targets", 5 << 30, false);
+        assert_eq!(
+            freed(&exact, Some(&Free(10 << 30)), Some(&Free(40 << 30))),
+            Some(5 << 30),
+            "another writer freed 25 GiB more on that disk"
+        );
+        assert_eq!(
+            freed(&exact, Some(&Free(10 << 30)), Some(&Free(12 << 30))),
+            Some(2 << 30)
+        );
+        let up_to = sized("docker_dangling", 300 << 20, true);
+        assert_eq!(
+            freed(&up_to, Some(&at(2 << 30)), Some(&at(0))),
+            Some(300 << 20)
+        );
+        let unknown = sized("docker_stopped", 0, false);
+        assert!(size_unknown(&unknown) && !size_unknown(&sized("pip_cache", 0, false)));
+        assert_eq!(freed(&unknown, Some(&at(50)), Some(&at(20))), Some(30));
+        // An exact 0 B item frees 0 B, however much the disk gained.
+        let empty = sized("pip_cache", 0, false);
+        assert_eq!(freed(&empty, Some(&Free(1)), Some(&Free(9))), Some(0));
+    }
+
+    /// Review DC minor: two docker reports from different endpoints (a `docker context use`
+    /// during the run) never make a difference.
+    #[test]
+    fn freed_needs_both_reports_from_one_endpoint() {
+        let it = sized("docker_tagged", 1 << 30, true);
+        let a = Reading::Used(900, "unix:///run/docker.sock".into());
+        let b = Reading::Used(100, "unix:///home/u/.docker/desktop/docker.sock".into());
+        assert_eq!(freed(&it, Some(&a), Some(&b)), None);
+        assert_eq!(freed(&it, Some(&a), Some(&a.clone())), Some(0));
+    }
 
     #[test]
     fn the_registry_holds_every_settings_id_once_with_its_owner() {

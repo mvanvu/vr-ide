@@ -37,6 +37,11 @@ and their parents). `team` is the AI team's own janitor and is not part of this 
 Every row shows its age when it is known (Docker's creation time, the newest change in a project
 folder or a cache; for the dangling-images row, its youngest image), its size, and under it the
 exact command that removes it. Docker rows whose size Docker does not report say "size unknown".
+(A stopped container's size is left out when `docker ps --size` takes longer than the probe limit.)
+
+While the scan runs, each category it has not reached yet shows "measuring…". A total line under
+the list sums what every row that can be checked would free, checked or not (blocked rows never
+count); it reads "up to …" when a part is an estimate or unknown.
 
 Project folders (`target/`, `node_modules`) are removed by vr-ide itself, with no tool command:
 the row says "move aside, then remove <path>" (the folder is renamed first, then deleted). A
@@ -48,7 +53,7 @@ show under "Pending removal"; the next cleanup run removes them.
 
 When the list is longer than the window, the rule above it says how many items are above
 ("↑ 2 more") and the rule below how many are below ("↓ 5 more"). With nothing that can be
-checked, the view has no **Clean selected…** button.
+checked, the view has no **Clean selected…** or **Clean all** button.
 
 ## Confirm and run
 
@@ -62,6 +67,29 @@ the result. Only the items in the dialog are removed, one by one, each row showi
 the command of the item in progress is stopped (TERM, then KILL) and the items after it are not
 run. The run slows down while the system is busy and pauses while you type. One notice gives
 the result when it ends.
+
+**Clean all** (or `c`) takes every row that can be checked, whatever is checked. Rows checked by
+default (`auto`, regenerable) run first, then the rest (`ask`, may hold data). It always asks
+once first: one dialog with the number of rows and their total size, **Remove all** or
+**Cancel** (selected, so a stray `c` and `Enter` remove nothing). When some rows may hold data,
+the dialog also names each of them with its size and offers **Only the regenerable ones**
+between the two. The per-row **Clean selected…** stays.
+
+What each item freed is measured around its removal, never taken from the estimate: the free
+space of the disk that holds a project folder or a tool cache (the reading after the removal is
+taken once that file system was asked to commit, since btrfs and ZFS give space back only at a
+commit; vr-ide waits for that at most 5 s, and not at all once you stop), and Docker's own
+`docker system df` for Docker rows (read only; both readings must come from the same Docker
+endpoint). A measured size is never more than the row's own size (exact or "up to"), so space
+something else frees on the same disk or daemon meanwhile is not counted;
+only a Docker row of unknown size has no such bound. It can still be smaller than what went when
+a file system frees space later than its commit, or something else writes meanwhile. A row whose
+command did not run (refused, out of time) shows no freed size. Stop and quitting never wait for
+a reading: once you stop, the running item is not measured. When a `docker system df` reading
+fails, the run takes no more Docker readings, so a slow daemon cannot use up the run's time.
+Each row of the run shows "removed · freed …" (or "freed size not measured"), a failed row its
+reason; the total line, the title row and the notice give the measured total, "at least …" when
+some item could not be measured.
 
 `Esc` during the scan stops it and closes the view. The stopped scan needs a moment to let go of
 the cleanup lock; opening the view again meanwhile shows "finishing the last scan…" and then

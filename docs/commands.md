@@ -50,9 +50,14 @@ Cancel, Cancel is the default). Then unsaved files are asked about (Save all / D
 a copy in the recovery folder / Cancel). Nothing closes before the last answer, so Cancel at either
 step leaves the workspace, the tabs, the terminals and the sessions as they were. On the switch
 every tab, terminal and AI session closes (their programs are ended) and both panels hide; the
-window title names the new workspace. `/ws recent <n>` and a recent workspace on the welcome screen
-ask the same. Opening the folder that is already the workspace changes nothing and asks nothing.
+window title names the new workspace. `/ws recent <n>` asks the same. Opening the folder that is
+already the workspace changes nothing and asks nothing.
 The new workspace goes to the front of `/ws recent`.
+
+`/ws add <folder>` (and `shift+f1` / `Workspace: Add Workspace…`, the welcome screen's recent
+workspace rows and the AI picker's `+ Add folder…`) adds one more folder and asks nothing: no
+tab, terminal or AI session closes or moves. A folder inside a workspace folder, or one holding
+one, is refused with one message naming that folder; so is a folder already in the workspace.
 
 `/ws save` without a name saves to the workspace's own file only when that file is still the
 version the workspace was opened from or last saved to; an edit made since (by hand or by another
@@ -255,6 +260,12 @@ keeps the commit it started with. Pressing Enter in a team tab whose input box s
 update does not apply to vr-ide's copy): vr-ide clears the input line and does not send it to
 claude. Not available in an SSH workspace.
 
+"AI: Start Team" (`ai.start_team`, also `/team [@account]`) starts the team: in the focused plain
+claude session when it can, which then restarts as the team leader on its own conversation, else
+in a new team tab. "Team: Monitor On/Off" (`team.monitor_toggle`) says `Team monitor: ON` or
+`Team monitor: OFF`, and the status bar shows `Monitor ON` while it is on. Details in
+[team.md](team.md).
+
 ## Disk Cleanup
 
 "Disk Cleanup…" (`cleanup.open`) in the command palette, or the **Disk Cleanup** button on the row
@@ -266,9 +277,10 @@ shows the not-available notice and the welcome screen has no button.
 The view scans first (docker, build output, tool caches) and removes nothing until you confirm.
 In the list: `up` / `down`, `PageUp` / `PageDown`, `Home` / `End` move, `space` checks a row,
 `a` checks or clears the whole category, `Enter` (or **Clean selected…**) asks to remove the
-checked rows, `r` scans again, `Esc` closes (during the scan it also stops the scan). While the
-removal runs, `s` (or **Stop**, or `Esc`) stops it: the command of the item in progress is ended
-and the rest are not run; the view stays to show the results. The mouse works on the rows and
-the buttons. Chords that act on the document under the view (editing, cursor moves, find) do
+checked rows, `c` (or **Clean all**) removes every row that can be checked (after one confirm with
+their total size, Cancel selected), `r` scans again, `Esc` closes (during the scan it also stops
+the scan). While the removal runs, `s` (or **Stop**, or `Esc`) stops it: the command of the item
+in progress is ended and the rest are not run; the view stays to show the results. The mouse
+works on the rows and the buttons. Chords that act on the document under the view (editing, cursor moves, find) do
 nothing while it shows; the others (the command palette, the panels, quitting) keep their usual
 meaning. What each category is, the confirm and the log are in [cleanup.md](cleanup.md).

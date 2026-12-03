@@ -293,10 +293,10 @@ current directory). With no folder:
   The explorer says `No folder open` / `shift+f1: add one`, the status bar says `No folder open`
   and the window title is `vr-ide`.
 - **Add workspace** opens the in-IDE folder picker (below), titled `Add Workspace`. The folder you
-  pick opens as the workspace, exactly as `/ws open <folder>` does (the palette lists it as
-  `Workspace: Add Workspace…`; `shift+f1` works with folders open too, where it asks the same
-  questions as `/ws open`, see [Workspace](#workspace-several-folders)). With nothing open there
-  is no question. A folder that cannot be opened gives the error `Add workspace: …` and changes
+  pick is added as one more workspace folder, exactly as `/ws add <folder>` does (the palette lists
+  it as `Workspace: Add Workspace…`; `shift+f1` works with folders open too). It never asks
+  anything and never closes or moves what is open: tabs, terminals and running AI sessions keep
+  their folders. A folder that cannot be added gives the error `Add workspace: …` and changes
   nothing. The first folder goes to the front of `/ws recent` like any opened workspace, and
   `/ws open`, `/ws add` and a recent workspace on the welcome screen work as well.
 - **AI session** opens the AI picker: tool, then its folder step with only `+ Add folder…`
@@ -346,21 +346,17 @@ check what you pick: the owner applies its own rules and reports what it refuses
 - `/ws add`, `/ws remove`, `/ws save`, `/ws open` and `/ws recent` (also in the palette as
   `Workspace: …`) change the folders, see [docs/commands.md](docs/commands.md).
 - `/ws open <folder>` switches the window to another folder, `/ws open <file>.vr-workspace` to
-  the folders of a workspace file (so do `/ws recent` and a recent workspace on the welcome
-  screen). Open terminals and AI sessions run in the old folders: "Switching workspace closes 2
+  the folders of a workspace file (so does `/ws recent`; a recent workspace on the welcome screen
+  adds its folders to the open ones instead, with no question, and a window without a folder
+  takes it whole, its workspace file included). Open terminals and AI sessions run in the old folders: "Switching workspace closes 2
   terminals and 1 AI session." asks first (Continue / Cancel, Cancel is the default), then unsaved
   files are asked about; Cancel at either step changes nothing. The window title follows.
-- Adding a folder that lies inside a workspace folder (or one that holds workspace folders) is not
-  refused: `/ws add` asks `<new> is inside workspace folder <root>. Replace <root> with <new>?`
-  (or `Replace a, b with <new>?` when the new folder holds several), with Replace / Cancel, Cancel
-  selected. The same question comes from `+ Add folder…` in the AI picker. Terminals and AI sessions
-  whose folder is in a replaced folder (and not in the new one) close; the question names them
-  (`Replacing closes terminal sh and AI session gemini.`). Open files in a replaced folder outside the new one close
-  too, and unsaved ones are asked about first (Save all / Discard, which keeps a recovery copy /
-  Cancel). Terminals, sessions and files inside the new folder stay. Replace puts the new folder where the first replaced one was, with the
-  notice `workspace: replaced api with sub`; Cancel changes nothing and reports no error. Adding
-  a folder that is already a workspace folder is still refused, and so is a replace while a project replace is
-  writing files.
+- Adding a folder that lies inside a workspace folder (or one that holds workspace folders) is
+  refused with one message naming that folder, for example `<new> is inside the workspace folder
+  api; nested folders are not added`; nothing is asked and nothing changes. This holds for every
+  way of adding (`shift+f1` / Add workspace, `/ws add`, a recent workspace on the welcome screen,
+  `+ Add folder…` in the AI picker). Adding a folder that is already a workspace folder is refused
+  too.
 
 ## Using vr-ide
 
@@ -668,7 +664,8 @@ the editor column. The tools are started directly (no shell), found only in the 
 #### Choosing the folder
 
 A session runs in a workspace folder. The picker asks which one when the workspace does not have
-exactly one folder, so a start is never in a folder the workspace does not hold:
+exactly one folder, so a start is never in a folder the workspace does not hold. Adding a folder
+later never moves a running session: each keeps the folder it started in.
 
 - One folder: no question; the session starts there.
 - Two or more folders: after the tool (and its account), a folder step lists the workspace folders
@@ -681,12 +678,11 @@ exactly one folder, so a start is never in a folder the workspace does not hold:
   does not have exactly one folder, and the folder you pick starts a New session at once, with no
   second step.
 - `+ Add folder…` opens the [folder picker](#folder-picker) titled `Add Folder` over the AI picker.
-  The folder is added with the `/ws add` rules (a folder inside a workspace folder asks the
-  Replace question, see [Workspace](#workspace-several-folders)), then a New session of that tool
-  and account starts in it. `esc` in the popup comes back to the folder step; a folder that is
-  refused says why (`AI: Add Folder: …`) and nothing starts; while the check is still running, or
-  the Replace question is open, the session starts once the folder is in the workspace, and
-  Cancel starts nothing.
+  The folder is added with the `/ws add` rules (a folder inside a workspace folder is refused, see
+  [Workspace](#workspace-several-folders)), then a New session of that tool and account starts in
+  it. `esc` in the popup comes back to the folder step; a folder that is refused says why
+  (`AI: Add Folder: …`) and nothing starts; while the check is still running, the session starts
+  once the folder is in the workspace.
 
 #### Tab menu
 
@@ -1120,8 +1116,14 @@ images, build cache, stopped containers, tagged images), Cargo `target/` folders
 - Every row shows its age, its size (an estimate reads "up to …") and the exact command that
   removes it; a folder that must not go now (open in a window, changed in the last 24 hours, …) is
   shown `blocked` and cannot be checked.
+- A total line under the list sums what every row that can be checked would free; while the scan
+  runs, categories not measured yet read "measuring…".
 - **Clean selected…** opens a confirm dialog that names every item you checked yourself, with
-  **Cancel** selected. `s` (or **Stop**) ends the run at once. The run is low priority, slows down
+  **Cancel** selected. **Clean all** (`c`) takes every row that can be checked, after one dialog
+  with their number and total size (**Remove all** / **Cancel**, Cancel selected); when some may
+  hold data it also names them with their sizes and offers **Only the regenerable ones**. After a
+  run each row and the total show what was really freed (measured, not the estimate, never more
+  than the row's size). `s` (or **Stop**) ends the run at once. The run is low priority, slows down
   while the system is busy and pauses while you type.
 - Every command is written to `~/.local/state/vr-ide/cleanup/log-YYYYMMDD.txt` before it runs,
   followed by its result.

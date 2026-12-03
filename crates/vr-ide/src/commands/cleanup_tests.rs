@@ -5,7 +5,7 @@
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -68,6 +68,44 @@ impl Probes for QuietProbes {
     }
 }
 
+/// A quiet machine whose commit after a removal takes `hang` (a `syncfs` behind much dirty
+/// data); Stop ends it early only when `stop_ends_it`, as the real commit's wait does.
+struct SlowCommit {
+    hang: Duration,
+    stop_ends_it: bool,
+    commits: AtomicUsize,
+    committing: AtomicBool,
+}
+
+impl Probes for SlowCommit {
+    fn free_bytes(&self, path: &Path) -> Option<u64> {
+        QuietProbes.free_bytes(path)
+    }
+    fn commit_frees(&self, _: &Path, stop: &AtomicBool) {
+        self.commits.fetch_add(1, Ordering::SeqCst);
+        self.committing.store(true, Ordering::SeqCst);
+        let until = Instant::now() + self.hang;
+        while Instant::now() < until && !(self.stop_ends_it && stop.load(Ordering::Relaxed)) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+    fn load1(&self) -> Option<f32> {
+        QuietProbes.load1()
+    }
+    fn cores(&self) -> usize {
+        QuietProbes.cores()
+    }
+    fn psi(&self) -> Psi {
+        QuietProbes.psi()
+    }
+    fn battery(&self) -> Option<Battery> {
+        QuietProbes.battery()
+    }
+    fn heavy_busy(&self) -> Option<bool> {
+        QuietProbes.heavy_busy()
+    }
+}
+
 /// A category that lists what it was given and records every clean.
 struct FakeCat {
     ids: &'static [&'static str],
@@ -83,11 +121,29 @@ struct FakeCat {
     hold_scan: AtomicBool,
     /// `scan` started.
     scan_started: AtomicBool,
+    /// What [`Category::reading`] reports (None: not measured); a Done clean takes `frees` of
+    /// the item's estimate (in percent) off it.
+    used: Mutex<Option<u64>>,
+    frees: u64,
+    /// How often `reading` was called.
+    reads: AtomicUsize,
+    /// Bytes something else frees on the same daemon or disk during each `clean`, whatever it
+    /// answers (another writer).
+    drift: u64,
+    /// [`Category::costly_reading`].
+    costly: bool,
+    /// `reading` is free space read the way projects and tool caches read it
+    /// ([`cat::free_reading`]: a commit through the probes after the removal).
+    disk: AtomicBool,
 }
 
 impl FakeCat {
     fn new(ids: &'static [&'static str], listings: Vec<Listing>) -> &'static FakeCat {
-        Box::leak(Box::new(FakeCat {
+        Box::leak(Box::new(FakeCat::build(ids, listings)))
+    }
+
+    fn build(ids: &'static [&'static str], listings: Vec<Listing>) -> FakeCat {
+        FakeCat {
             ids,
             listings,
             cleaned: Mutex::new(Vec::new()),
@@ -96,7 +152,13 @@ impl FakeCat {
             started: AtomicBool::new(false),
             hold_scan: AtomicBool::new(false),
             scan_started: AtomicBool::new(false),
-        }))
+            used: Mutex::new(None),
+            frees: 100,
+            reads: AtomicUsize::new(0),
+            drift: 0,
+            costly: false,
+            disk: AtomicBool::new(false),
+        }
     }
 
     fn cleaned(&self) -> Vec<String> {
@@ -130,10 +192,33 @@ impl Category for FakeCat {
             return Outcome::Stopped;
         }
         self.cleaned.lock().unwrap().push(item.key.clone());
-        self.outcomes
+        let end = self
+            .outcomes
             .iter()
             .find(|(k, _)| *k == item.key)
-            .map_or(Outcome::Done, |(_, o)| o.clone())
+            .map_or(Outcome::Done, |(_, o)| o.clone());
+        if let Some(u) = self.used.lock().unwrap().as_mut() {
+            *u = u.saturating_sub(self.drift);
+        }
+        if end == Outcome::Done
+            && let Some(u) = self.used.lock().unwrap().as_mut()
+        {
+            *u = u.saturating_sub(item.bytes / 100 * self.frees);
+        }
+        end
+    }
+    fn reading(&self, cx: &Cx, _: &Item, _: Instant, when: Moment) -> Option<cat::Reading> {
+        self.reads.fetch_add(1, Ordering::SeqCst);
+        if self.disk.load(Ordering::SeqCst) {
+            return cat::free_reading(cx, Path::new("/home/user/DEV"), when);
+        }
+        self.used
+            .lock()
+            .unwrap()
+            .map(|u| cat::Reading::Used(u, "unix:///run/docker.sock".into()))
+    }
+    fn costly_reading(&self) -> bool {
+        self.costly
     }
 }
 
@@ -765,6 +850,12 @@ fn cleanup_view_shows_each_result_and_the_summary_counts_failures() {
         started: AtomicBool::new(false),
         hold_scan: AtomicBool::new(false),
         scan_started: AtomicBool::new(false),
+        used: Mutex::new(None),
+        frees: 100,
+        reads: AtomicUsize::new(0),
+        drift: 0,
+        costly: false,
+        disk: AtomicBool::new(false),
     }));
     let mut r = rig_with(docker, projects_fake(), tools_fake());
     listed(&mut r.app);
@@ -922,6 +1013,126 @@ fn cleanup_view_quit_during_a_run_names_it_once_and_stops_it_with_its_log() {
         "{:?}",
         r.app.exit_messages
     );
+}
+
+/// Puts a [`SlowCommit`] in place of the rig's quiet probes (before the view opens).
+fn slow_commit(r: &mut Rig, hang: Duration, stop_ends_it: bool) -> Arc<SlowCommit> {
+    let probes = Arc::new(SlowCommit {
+        hang,
+        stop_ends_it,
+        commits: AtomicUsize::new(0),
+        committing: AtomicBool::new(false),
+    });
+    r.app.cleanup_ui.seams.as_mut().unwrap().probes = probes.clone();
+    probes
+}
+
+/// The dangling row's entry.
+fn dangling(app: &App) -> &Entry {
+    view(app)
+        .entries()
+        .find(|e| e.item.key == "dangling")
+        .unwrap()
+}
+
+/// Review DC re-check: quitting during a removal measured by free space never waits for the
+/// file system's commit, even one that would take longer than quit waits: once Stop is set no
+/// reading is taken, so the stopped item is not measured and the log gets its result and
+/// "run ends" within EXIT_WAIT.
+#[test]
+fn cleanup_view_quit_during_a_removal_never_waits_for_a_commit() {
+    let docker = docker_fake();
+    docker.hold.store(true, Ordering::SeqCst);
+    docker.disk.store(true, Ordering::SeqCst);
+    let mut r = rig_with(docker, projects_fake(), tools_fake());
+    let probes = slow_commit(&mut r, 2 * EXIT_WAIT, false);
+    listed(&mut r.app);
+    key(&mut r.app, KeyCode::Enter);
+    answer(&mut r.app, Answer::Chosen(0));
+    assert!(settle(&mut r.app, |_| docker
+        .started
+        .load(Ordering::SeqCst)));
+    let t0 = Instant::now();
+    shutdown_within(&mut r.app, EXIT_WAIT);
+    assert!(t0.elapsed() < EXIT_WAIT, "{:?}", t0.elapsed());
+    assert_eq!(
+        probes.commits.load(Ordering::SeqCst),
+        0,
+        "no commit after Stop"
+    );
+    assert_eq!(
+        docker.reads.load(Ordering::SeqCst),
+        1,
+        "only the reading before the removal"
+    );
+    let log = log_text(r.state.path());
+    for line in [
+        "view: result 1/2: Stopped\n",
+        "view: result 2/2: Stopped\n",
+        "view: run ends",
+    ] {
+        assert!(log.contains(line), "{line:?} in {log}");
+    }
+    assert!(!log.contains("(measured)"), "{log}");
+    let said = r.app.tf("quit.cleanup_stopped", &[("summary", &"")]);
+    assert!(
+        r.app
+            .exit_messages
+            .iter()
+            .any(|m| m.starts_with(said.trim_end())),
+        "{:?}",
+        r.app.exit_messages
+    );
+    let e = dangling(&r.app);
+    assert_eq!(e.mark, Some(Mark::Ended(Outcome::Stopped)));
+    assert_eq!(e.freed, None, "a stopped item is not measured");
+}
+
+/// Review DC re-check: Stop while the commit after a removal is in flight ends the commit and
+/// the run at once; the removed item reads "freed size not measured" (a reading Stop cut is
+/// never shown as a size) and the log still gets every result and "run ends".
+#[test]
+fn cleanup_view_stop_during_a_commit_ends_the_run_at_once_unmeasured() {
+    let docker = docker_fake();
+    docker.disk.store(true, Ordering::SeqCst);
+    let mut r = rig_with(docker, projects_fake(), tools_fake());
+    let probes = slow_commit(&mut r, Duration::from_secs(30), true);
+    listed(&mut r.app);
+    key(&mut r.app, KeyCode::Enter);
+    answer(&mut r.app, Answer::Chosen(0));
+    assert!(settle(&mut r.app, |_| probes
+        .committing
+        .load(Ordering::SeqCst)));
+    let t0 = Instant::now();
+    stop(&mut r.app);
+    assert!(settle(&mut r.app, |a| phase(a) == Some(Phase::Done)));
+    assert!(t0.elapsed() < EXIT_WAIT, "{:?}", t0.elapsed());
+    assert_eq!(
+        probes.commits.load(Ordering::SeqCst),
+        1,
+        "the reading after only"
+    );
+    assert!(
+        r.projects.cleaned().is_empty(),
+        "nothing started after Stop"
+    );
+    let e = dangling(&r.app);
+    assert_eq!(e.mark, Some(Mark::Ended(Outcome::Done)));
+    assert_eq!(e.freed, None);
+    let screen = text(&mut r.app, 120, 40);
+    assert!(
+        screen.contains("removed · freed size not measured"),
+        "{screen}"
+    );
+    let log = log_text(r.state.path());
+    for line in [
+        "view: result 1/2: Done\n",
+        "view: result 2/2: Stopped\n",
+        "view: run ends",
+    ] {
+        assert!(log.contains(line), "{line:?} in {log}");
+    }
+    assert!(!log.contains("(measured)"), "{log}");
 }
 
 /// C-1 (D116): a reload asks nothing, so during a confirmed run it is refused with a warning
@@ -1235,7 +1446,7 @@ fn cleanup_view_80x24_keeps_the_key_help_and_says_what_is_out_of_view() {
         .collect();
     let top = text(&mut app, 80, 24);
     assert!(
-        top.contains("space check · a category · enter clean · r rescan · esc close"),
+        top.contains("space check · a category · enter clean · c all · esc close"),
         "the key help is on screen:\n{top}"
     );
     assert!(top.contains("↓ ") && top.contains(" more"), "{top}");
@@ -1244,6 +1455,617 @@ fn cleanup_view_80x24_keeps_the_key_help_and_says_what_is_out_of_view() {
     app.cleanup_ui.view.as_mut().unwrap().cursor = last;
     let down = text(&mut app, 80, 24);
     assert!(down.contains("↑ ") && down.contains(" more"), "{down}");
+}
+
+// ---- DC (D-WS2-7, AC-D1..D4): the total, Clean all, measuring, the measured freed size --------
+
+/// A copy of `c` whose `reading` starts at `used` bytes and whose Done cleans take `frees`
+/// percent of each item's estimate off it.
+fn measured(c: &'static FakeCat, used: u64, frees: u64) -> &'static FakeCat {
+    Box::leak(Box::new(FakeCat {
+        ids: c.ids,
+        listings: c.listings.clone(),
+        cleaned: Mutex::new(Vec::new()),
+        outcomes: c.outcomes.clone(),
+        hold: AtomicBool::new(false),
+        started: AtomicBool::new(false),
+        hold_scan: AtomicBool::new(false),
+        scan_started: AtomicBool::new(false),
+        used: Mutex::new(Some(used)),
+        frees,
+        reads: AtomicUsize::new(0),
+        drift: 0,
+        costly: c.costly,
+        disk: AtomicBool::new(false),
+    }))
+}
+
+/// The keys of a confirm dialog's run, in run order.
+fn keys_of(items: &[Item]) -> Vec<&str> {
+    items.iter().map(|i| i.key.as_str()).collect()
+}
+
+/// AC-D1: the total sums every item that can be checked, checked or not, and never a blocked
+/// row; an estimate or an unknown size makes it "up to"; exact sizes add up exactly and a
+/// huge sum saturates instead of wrapping.
+#[test]
+fn cleanup_view_total_sums_every_cleanable_item_and_never_a_blocked_row() {
+    let app = shown_view("dark");
+    let v = view(&app);
+    assert_eq!(
+        keys_of(&v.cleanable()),
+        [
+            "dangling",
+            "3f2a9c1d0b7e",
+            "sha256:aa11",
+            "sha256:bb22",
+            "2049:77:/home/user/DEV/api/target",
+            "whole"
+        ],
+        "every checkable row, the blocked shop target left out"
+    );
+    assert_eq!(items_size(Lang::En, &v.cleanable()), "up to 7.4 GiB");
+    let exact = [
+        item("pip_cache", "a", "a", 512 << 20, false),
+        item("npm_cache", "b", "b", 512 << 20, true),
+    ];
+    assert_eq!(items_size(Lang::En, &exact), "1.0 GiB");
+    let huge = [
+        item("pip_cache", "a", "a", u64::MAX, false),
+        item("npm_cache", "b", "b", 1, true),
+    ];
+    assert_eq!(
+        items_size(Lang::En, &huge),
+        crate::cleanup::janitor::size_label(u64::MAX)
+    );
+    assert_eq!(count_text(Lang::En, 1), "1 item");
+    assert_eq!(count_text(Lang::En, 6), "6 items");
+    let mut app = shown_view("dark");
+    let screen = text(&mut app, 80, 24);
+    let total = screen
+        .lines()
+        .find(|l| l.contains("Total to free"))
+        .unwrap_or_else(|| panic!("no total line:\n{screen}"));
+    assert!(
+        total.contains(" Total to free (6 items)") && total.ends_with("up to 7.4 GiB "),
+        "{total}"
+    );
+    // Only blocked rows: no total line, no Clean all.
+    let (mut app, _) = test_app(Path::new(ROOT));
+    let mut v = View::new(seams(Vec::new(), None), 0);
+    v.add_listing(projects_fake().listings[0].clone());
+    v.groups[0].entries.remove(0);
+    v.phase = Phase::Listed;
+    app.cleanup_ui.view = Some(v);
+    app.focus = Focus::Editor;
+    let screen = text(&mut app, 80, 24);
+    assert!(!screen.contains("Total to free"), "{screen}");
+    assert!(!screen.contains("Clean all"), "{screen}");
+    key(&mut app, KeyCode::Char('c'));
+    assert!(app.dialog.is_none());
+    assert_eq!(phase(&app), Some(Phase::Listed), "nothing runs");
+}
+
+/// AC-D2, D128: Clean all takes every checkable item whatever is checked, regenerable ones
+/// (checked by default) first, then the data-holding ones; one dialog names each of the
+/// latter with its size, Cancel first. Cancel runs nothing; "Only the regenerable ones" runs
+/// those; Remove all runs every one in that order. The per-item clean stays.
+#[test]
+fn cleanup_view_clean_all_runs_regenerable_first_and_asks_once_for_data_items() {
+    let mut r = rig();
+    listed(&mut r.app);
+    // What is checked does not matter: uncheck a default, check nothing else.
+    check(&mut r.app, "dangling");
+    key(&mut r.app, KeyCode::Char('c'));
+    let (buttons, selected, m, items, regen) = {
+        let d = r.app.dialog.as_ref().expect("one dialog");
+        let DialogWidget::Confirm(w) = &d.widget else {
+            panic!("not a confirm dialog");
+        };
+        let DialogAction::CleanupRunAll { all, regenerable } = &d.action else {
+            panic!("not the Clean all dialog: {:?}", d.action);
+        };
+        (
+            w.buttons.clone(),
+            w.selected,
+            w.message.clone(),
+            all.clone(),
+            regenerable.clone(),
+        )
+    };
+    assert_eq!(
+        keys_of(&items),
+        [
+            "dangling",
+            "2049:77:/home/user/DEV/api/target",
+            "3f2a9c1d0b7e",
+            "sha256:aa11",
+            "sha256:bb22",
+            "whole"
+        ],
+        "regenerable first, then the data-holding ones, each in list order"
+    );
+    assert_eq!(
+        keys_of(&regen),
+        ["dangling", "2049:77:/home/user/DEV/api/target"]
+    );
+    assert_eq!(
+        buttons,
+        ["Remove all", "Only the regenerable ones", "Cancel"]
+    );
+    assert_eq!(selected, 2, "Cancel first");
+    assert!(
+        m.starts_with("Clean all: remove 6 items (up to 7.4 GiB)?"),
+        "{m}"
+    );
+    assert!(
+        m.contains("These may hold data (not checked by default, up to 1.1 GiB):"),
+        "{m}"
+    );
+    for line in [
+        "\n• Docker: stopped containers: web-old (nginx:1.19) (size unknown)",
+        "\n• Docker: unused tagged images: redis:6.2 (113.0 MiB)",
+        "\n• Docker: unused tagged images: node:18-alpine (176.0 MiB)",
+        "\n• pip cache: /home/user/.cache/pip (whole cache) (812.0 MiB)",
+    ] {
+        assert!(m.contains(line), "{line:?} in {m}");
+    }
+    assert_eq!(
+        m.matches("\n• ").count(),
+        4,
+        "only the data-holding ones: {m}"
+    );
+    // Enter on the default button cancels: nothing runs.
+    key(&mut r.app, KeyCode::Enter);
+    assert!(r.app.dialog.is_none());
+    std::thread::sleep(Duration::from_millis(50));
+    poll(&mut r.app);
+    assert_eq!(phase(&r.app), Some(Phase::Listed));
+    assert!(r.docker.cleaned().is_empty() && r.projects.cleaned().is_empty());
+    // Only the regenerable ones.
+    key(&mut r.app, KeyCode::Char('c'));
+    answer(&mut r.app, Answer::Chosen(1));
+    assert!(settle(&mut r.app, |a| phase(a) == Some(Phase::Done)));
+    assert_eq!(r.docker.cleaned(), ["dangling"]);
+    assert_eq!(r.projects.cleaned(), ["2049:77:/home/user/DEV/api/target"]);
+    assert!(r.tools.cleaned().is_empty());
+    // Remove all, after a rescan: every item, in the dialog's order.
+    key(&mut r.app, KeyCode::Char('r'));
+    assert!(settle(&mut r.app, |a| phase(a) == Some(Phase::Listed)));
+    key(&mut r.app, KeyCode::Char('c'));
+    answer(&mut r.app, Answer::Chosen(0));
+    assert!(settle(&mut r.app, |a| phase(a) == Some(Phase::Done)));
+    assert_eq!(
+        r.docker.cleaned(),
+        [
+            "dangling",
+            "dangling",
+            "3f2a9c1d0b7e",
+            "sha256:aa11",
+            "sha256:bb22"
+        ]
+    );
+    assert_eq!(r.tools.cleaned(), ["whole"]);
+    let log = log_text(r.state.path());
+    let order: Vec<usize> = [
+        "view: confirmed 1/6: docker_dangling",
+        "view: confirmed 2/6: cargo_targets",
+        "view: confirmed 3/6: docker_stopped",
+        "view: confirmed 4/6: docker_tagged: sha256:aa11",
+        "view: confirmed 5/6: docker_tagged: sha256:bb22",
+        "view: confirmed 6/6: pip_cache",
+    ]
+    .iter()
+    .map(|l| log.find(l).unwrap_or_else(|| panic!("{l:?} in {log}")))
+    .collect();
+    assert!(order.windows(2).all(|p| p[0] < p[1]), "{log}");
+    // The per-item clean stays: Enter after a rescan asks for the checked rows only.
+    key(&mut r.app, KeyCode::Char('r'));
+    assert!(settle(&mut r.app, |a| phase(a) == Some(Phase::Listed)));
+    key(&mut r.app, KeyCode::Enter);
+    let (_, items) = dialog(&r.app);
+    assert_eq!(
+        keys_of(items),
+        ["dangling", "2049:77:/home/user/DEV/api/target"]
+    );
+}
+
+/// AC-D2, D129 (review DC M1): with only regenerable items (checked by default) Clean all
+/// still asks once, with the count and the total size, Remove all / Cancel and Cancel
+/// selected: a stray `c` and Enter remove nothing. Remove all then runs every one of them,
+/// unchecked ones too; a blocked row is never run. The button and `c` are the same action.
+#[test]
+fn cleanup_view_clean_all_with_only_regenerable_items_asks_once_with_the_total() {
+    let docker = FakeCat::new(
+        &[
+            "docker_dangling",
+            "docker_build_cache",
+            "docker_stopped",
+            "docker_tagged",
+        ],
+        vec![docker_fake().listings[0].clone()],
+    );
+    let mut npm = item(
+        "npm_cache",
+        "all",
+        "/home/user/.npm/_cacache",
+        300 << 20,
+        true,
+    );
+    npm.argv = ["/usr/bin/npm", "cache", "verify"]
+        .map(OsString::from)
+        .to_vec();
+    let tools = FakeCat::new(
+        &["pip_cache", "npm_cache"],
+        vec![listing("npm_cache", vec![npm])],
+    );
+    let mut r = rig_with(docker, projects_fake(), tools);
+    listed(&mut r.app);
+    // Nothing checked: Clean all does not care.
+    check(&mut r.app, "dangling");
+    check(&mut r.app, "2049:77:/home/user/DEV/api/target");
+    check(&mut r.app, "all");
+    assert!(view(&r.app).checked().is_empty());
+    let total = items_size(Lang::En, &view(&r.app).cleanable());
+    // A stray `c`, then a stray Enter: the dialog, then Cancel.
+    key(&mut r.app, KeyCode::Char('c'));
+    let (buttons, selected, m, all, regen) = {
+        let d = r
+            .app
+            .dialog
+            .as_ref()
+            .expect("one dialog, also with no data-holding row");
+        let DialogWidget::Confirm(w) = &d.widget else {
+            panic!("not a confirm dialog");
+        };
+        let DialogAction::CleanupRunAll { all, regenerable } = &d.action else {
+            panic!("not the Clean all dialog: {:?}", d.action);
+        };
+        (
+            w.buttons.clone(),
+            w.selected,
+            w.message.clone(),
+            all.clone(),
+            regenerable.clone(),
+        )
+    };
+    assert_eq!(buttons, ["Remove all", "Cancel"]);
+    assert_eq!(selected, 1, "Cancel selected");
+    assert_eq!(
+        m,
+        format!("Clean all: remove 3 items ({total})? This cannot be undone."),
+        "the count and the total, no data list"
+    );
+    assert!(total.starts_with("up to "), "{total}");
+    assert_eq!(
+        keys_of(&all),
+        ["dangling", "2049:77:/home/user/DEV/api/target", "all"]
+    );
+    assert!(regen.is_empty(), "no \"Only the regenerable ones\" choice");
+    key(&mut r.app, KeyCode::Enter);
+    assert!(r.app.dialog.is_none());
+    std::thread::sleep(Duration::from_millis(50));
+    poll(&mut r.app);
+    assert_eq!(
+        phase(&r.app),
+        Some(Phase::Listed),
+        "Enter on Cancel runs nothing"
+    );
+    // The second button is Cancel here: answering it runs nothing either.
+    key(&mut r.app, KeyCode::Char('c'));
+    answer(&mut r.app, Answer::Chosen(1));
+    std::thread::sleep(Duration::from_millis(50));
+    poll(&mut r.app);
+    assert_eq!(phase(&r.app), Some(Phase::Listed));
+    assert!(r.docker.cleaned().is_empty() && r.projects.cleaned().is_empty());
+    assert!(r.tools.cleaned().is_empty());
+    // The button opens the same dialog; Remove all runs every item.
+    text(&mut r.app, 120, 40);
+    let button = view(&r.app)
+        .hits
+        .iter()
+        .find(|(_, h)| *h == Hit::CleanAll)
+        .expect("a Clean all button")
+        .0;
+    click(&mut r.app, button.x + 1, button.y);
+    assert!(r.app.dialog.is_some(), "the button asks too");
+    assert_eq!(
+        phase(&r.app),
+        Some(Phase::Listed),
+        "nothing before the answer"
+    );
+    answer(&mut r.app, Answer::Chosen(0));
+    assert!(settle(&mut r.app, |a| phase(a) == Some(Phase::Done)));
+    assert_eq!(r.docker.cleaned(), ["dangling"]);
+    assert_eq!(r.projects.cleaned(), ["2049:77:/home/user/DEV/api/target"]);
+    assert_eq!(r.tools.cleaned(), ["all"]);
+    let log = log_text(r.state.path());
+    assert!(
+        !log.contains("shop/target"),
+        "a blocked row never runs:\n{log}"
+    );
+}
+
+/// AC-D3: each item's freed size is measured around its removal (the category's reading
+/// before and after), not taken from the estimate; an item that cannot be measured says so,
+/// and the total reads "at least". A run of one category's items reuses the reading after
+/// the previous item as the next one's before.
+#[test]
+fn cleanup_view_reports_the_measured_freed_size_per_item_and_in_total() {
+    // Docker measures and frees half of each estimate; projects cannot measure.
+    let docker = measured(docker_fake(), 100 * GIB, 50);
+    let mut r = rig_with(docker, projects_fake(), tools_fake());
+    listed(&mut r.app);
+    check(&mut r.app, "sha256:aa11");
+    check(&mut r.app, "sha256:bb22");
+    key(&mut r.app, KeyCode::Enter);
+    answer(&mut r.app, Answer::Chosen(0));
+    assert!(settle(&mut r.app, |a| phase(a) == Some(Phase::Done)));
+    let v = view(&r.app);
+    let freed = |k: &str| v.entries().find(|e| e.item.key == k).unwrap().freed;
+    let half = |b: u64| b / 100 * 50;
+    assert_eq!(freed("dangling"), Some(half(4 * GIB)));
+    assert_eq!(freed("sha256:aa11"), Some(half(113 << 20)));
+    assert_eq!(freed("sha256:bb22"), Some(half(176 << 20)));
+    assert_eq!(freed("2049:77:/home/user/DEV/api/target"), None);
+    // dangling before+after, aa11 before+after, bb22 after only (its before is aa11's after).
+    assert_eq!(docker.reads.load(Ordering::SeqCst), 5);
+    let f = v.freed();
+    assert_eq!(
+        f,
+        Freed {
+            bytes: half(4 * GIB) + half(113 << 20) + half(176 << 20),
+            measured: 3,
+            unmeasured: 1,
+        }
+    );
+    assert_eq!(freed_text(Lang::En, f), "at least 2.1 GiB");
+    let screen = text(&mut r.app, 120, 40);
+    for want in [
+        "removed · freed 2.0 GiB",
+        "removed · freed 56.5 MiB",
+        "removed · freed 88.0 MiB",
+        "removed · freed size not measured",
+        "Freed, measured (4 of 4 removed)",
+        "at least 2.1 GiB",
+        "done: 4 of 4 removed · at least 2.1 GiB freed",
+    ] {
+        assert!(screen.contains(want), "{want:?} in\n{screen}");
+    }
+    let n = notices(&r.app)
+        .into_iter()
+        .find(|n| n.starts_with("Disk Cleanup: removed"))
+        .unwrap();
+    assert!(
+        n.contains("removed 4 of 4 items, at least 2.1 GiB freed"),
+        "{n}"
+    );
+    let log = log_text(r.state.path());
+    assert!(
+        log.contains(&format!(
+            "view: result 1/4: Done, freed {} bytes (measured)",
+            half(4 * GIB)
+        )),
+        "{log}"
+    );
+    assert!(log.contains("view: result 4/4: Done\n"), "{log}");
+    // Nothing measured at all: "not measured", never "0 B".
+    let none = Freed {
+        bytes: 0,
+        measured: 0,
+        unmeasured: 2,
+    };
+    assert_eq!(freed_text(Lang::En, none), "not measured");
+    assert_eq!(freed_text(Lang::Vi, none), "chưa đo được");
+    let all = Freed {
+        bytes: 3 << 20,
+        measured: 2,
+        unmeasured: 0,
+    };
+    assert_eq!(freed_text(Lang::En, all), "3.0 MiB");
+}
+
+/// AC-D3: a failed item keeps its reason on its row and in the summary; what it freed shows
+/// only when something went.
+#[test]
+fn cleanup_view_failures_keep_their_reason_and_freed_only_when_something_went() {
+    let base = docker_fake();
+    let failing: &'static FakeCat = Box::leak(Box::new(FakeCat {
+        ids: base.ids,
+        listings: base.listings.clone(),
+        cleaned: Mutex::new(Vec::new()),
+        outcomes: vec![(
+            "sha256:aa11".into(),
+            Outcome::Failed("exit 1: image is being used by a container".into()),
+        )],
+        hold: AtomicBool::new(false),
+        started: AtomicBool::new(false),
+        hold_scan: AtomicBool::new(false),
+        scan_started: AtomicBool::new(false),
+        used: Mutex::new(Some(10 * GIB)),
+        frees: 100,
+        reads: AtomicUsize::new(0),
+        drift: 0,
+        costly: false,
+        disk: AtomicBool::new(false),
+    }));
+    let mut r = rig_with(failing, projects_fake(), tools_fake());
+    listed(&mut r.app);
+    check(&mut r.app, "sha256:aa11");
+    key(&mut r.app, KeyCode::Enter);
+    answer(&mut r.app, Answer::Chosen(0));
+    assert!(settle(&mut r.app, |a| phase(a) == Some(Phase::Done)));
+    let screen = text(&mut r.app, 120, 40);
+    assert!(
+        screen.contains("failed: exit 1: image is being used by a container"),
+        "{screen}"
+    );
+    assert!(
+        !screen.contains("container · freed"),
+        "nothing went, no freed size:\n{screen}"
+    );
+    let v = view(&r.app);
+    let e = v.entries().find(|e| e.item.key == "sha256:aa11").unwrap();
+    assert_eq!(e.freed, Some(0), "measured: nothing went");
+    let n = notices(&r.app)
+        .into_iter()
+        .find(|n| n.starts_with("Disk Cleanup: removed"))
+        .unwrap();
+    assert!(n.contains("(1 failed, 0 not run)"), "{n}");
+}
+
+/// AC-D3 (review DC M2): a measured size is never more than the item could free, though
+/// another writer freed space on the same daemon meanwhile; an item the category refused (the
+/// command changed since the scan) ran nothing, so it shows no freed size at all, and its
+/// reading after is not even taken.
+#[test]
+fn cleanup_view_freed_is_capped_at_the_item_and_never_shown_for_a_refusal() {
+    let mut docker = FakeCat::build(docker_fake().ids, docker_fake().listings.clone());
+    // Each removal takes three times its estimate off docker's report, and another client
+    // frees 1 GiB on the same daemon during every clean.
+    *docker.used.get_mut().unwrap() = Some(100 * GIB);
+    docker.frees = 300;
+    docker.drift = GIB;
+    docker.outcomes = vec![(
+        "sha256:aa11".into(),
+        Outcome::Refused("docker_tagged: the command changed since the scan".into()),
+    )];
+    let docker: &'static FakeCat = Box::leak(Box::new(docker));
+    let mut r = rig_with(docker, projects_fake(), tools_fake());
+    listed(&mut r.app);
+    check(&mut r.app, "sha256:aa11");
+    check(&mut r.app, "sha256:bb22");
+    key(&mut r.app, KeyCode::Enter);
+    answer(&mut r.app, Answer::Chosen(0));
+    assert!(settle(&mut r.app, |a| phase(a) == Some(Phase::Done)));
+    let v = view(&r.app);
+    let freed = |k: &str| v.entries().find(|e| e.item.key == k).unwrap().freed;
+    assert_eq!(
+        freed("dangling"),
+        Some(4 * GIB),
+        "capped at its \"up to\" size"
+    );
+    assert_eq!(
+        freed("sha256:aa11"),
+        None,
+        "refused: nothing ran, nothing freed"
+    );
+    assert_eq!(freed("sha256:bb22"), Some(176 << 20), "capped at its size");
+    // dangling before+after, aa11 before only (refused), bb22 after only (aa11's before
+    // still held: nothing ran in between).
+    assert_eq!(docker.reads.load(Ordering::SeqCst), 4);
+    let screen = text(&mut r.app, 120, 40);
+    assert!(
+        screen.contains("failed: docker_tagged: the command changed since the scan"),
+        "{screen}"
+    );
+    assert!(!screen.contains("since the scan · freed"), "{screen}");
+    assert!(screen.contains("removed · freed 4.0 GiB"), "{screen}");
+    assert!(screen.contains("removed · freed 176.0 MiB"), "{screen}");
+    let log = log_text(r.state.path());
+    let refused = log
+        .lines()
+        .find(|l| l.contains("view: result 2/4: Refused"))
+        .unwrap_or_else(|| panic!("{log}"));
+    assert!(!refused.contains("freed"), "{refused}");
+}
+
+/// Review DC minor: a costly reading (docker's `system df`) that fails is not taken again in
+/// that run, so readings that time out cannot eat the run's box; a failed reading before an
+/// item skips the one after it (nothing to compare), for any category.
+#[test]
+fn cleanup_view_a_failed_costly_reading_stops_that_categorys_readings_for_the_run() {
+    let mut docker = FakeCat::build(docker_fake().ids, docker_fake().listings.clone());
+    docker.costly = true;
+    let docker: &'static FakeCat = Box::leak(Box::new(docker));
+    let mut r = rig_with(docker, projects_fake(), tools_fake());
+    listed(&mut r.app);
+    for k in ["3f2a9c1d0b7e", "sha256:aa11", "sha256:bb22"] {
+        check(&mut r.app, k);
+    }
+    key(&mut r.app, KeyCode::Enter);
+    answer(&mut r.app, Answer::Chosen(0));
+    assert!(settle(&mut r.app, |a| phase(a) == Some(Phase::Done)));
+    assert_eq!(
+        r.docker.cleaned(),
+        ["dangling", "3f2a9c1d0b7e", "sha256:aa11", "sha256:bb22"]
+    );
+    assert_eq!(
+        docker.reads.load(Ordering::SeqCst),
+        1,
+        "one failed docker reading, then none for the four docker items"
+    );
+    assert_eq!(
+        r.projects.reads.load(Ordering::SeqCst),
+        1,
+        "a cheap reading that failed before its item is not taken after it"
+    );
+    let v = view(&r.app);
+    assert!(v.entries().all(|e| e.freed.is_none()));
+    assert_eq!(v.freed().unmeasured, 5);
+}
+
+/// Review DC minor: the key help keeps `r rescan` where it fits (120 columns, beside the
+/// buttons in English, on the rule in Vietnamese) and drops it only at 80 columns.
+#[test]
+fn cleanup_view_key_help_keeps_r_rescan_where_it_fits() {
+    let mut app = shown_view("dark");
+    let wide = text(&mut app, 120, 40);
+    assert!(
+        wide.contains("enter clean · c all · r rescan · esc close"),
+        "{wide}"
+    );
+    let narrow = text(&mut app, 80, 24);
+    assert!(
+        narrow.contains("enter clean · c all · esc close"),
+        "{narrow}"
+    );
+    assert!(!narrow.contains("r rescan"), "{narrow}");
+    app.settings.language = Lang::Vi;
+    let wide = text(&mut app, 120, 40);
+    assert!(
+        wide.contains("enter xoá · c tất cả · r quét lại · esc đóng"),
+        "{wide}"
+    );
+    let narrow = text(&mut app, 80, 24);
+    assert!(narrow.contains("c tất cả · esc đóng"), "{narrow}");
+}
+
+/// AC-D1: while the scan runs, every category it has not reported yet shows "measuring…"
+/// and the total reads "so far"; input still works; once the scan ends no "measuring…" is
+/// left.
+#[test]
+fn cleanup_view_shows_measuring_for_categories_the_scan_has_not_reported() {
+    let tools = tools_fake();
+    tools.hold_scan.store(true, Ordering::SeqCst);
+    let mut r = rig_with(docker_fake(), projects_fake(), tools);
+    assert!(r.app.run_command(OPEN, CmdArgs::None));
+    assert!(settle(&mut r.app, |a| tools
+        .scan_started
+        .load(Ordering::SeqCst)
+        && view(a).groups.len() == 4));
+    assert_eq!(view(&r.app).measuring, ["pip_cache", "npm_cache"]);
+    let screen = text(&mut r.app, 120, 40);
+    let heads: Vec<&str> = screen
+        .lines()
+        .filter(|l| l.contains("measuring…") && !l.contains("Found so far"))
+        .collect();
+    assert_eq!(heads.len(), 2, "{screen}");
+    assert!(heads[0].starts_with(" pip cache "), "{heads:?}");
+    assert!(heads[1].starts_with(" npm cache "), "{heads:?}");
+    assert!(
+        screen.contains("Found so far (5 items), still measuring…"),
+        "{screen}"
+    );
+    // The UI thread never waits for the scan: keys move the cursor meanwhile.
+    key(&mut r.app, KeyCode::Down);
+    assert_eq!(view(&r.app).cursor, 1);
+    stop(&mut r.app);
+    assert!(settle(&mut r.app, |a| phase(a) == Some(Phase::Listed)));
+    assert!(view(&r.app).measuring.is_empty());
+    let screen = text(&mut r.app, 120, 40);
+    assert!(!screen.contains("measuring…"), "{screen}");
+    assert!(screen.contains("Total to free (6 items)"), "{screen}");
 }
 
 // ---- snapshots ---------------------------------------------------------------------------------
@@ -1302,6 +2124,11 @@ fn cleanup_view_snapshots_the_list_and_a_blocked_row() {
         // Review fix 5: the checked dangling row is an estimate, so the selection says "up to".
         assert!(
             screen_text.contains("2 selected · up to 6.3 GiB"),
+            "{screen_text}"
+        );
+        // AC-D1: the total line sums every row that can be checked, checked or not.
+        assert!(
+            screen_text.contains(" Total to free (6 items)"),
             "{screen_text}"
         );
         for (w, h) in SNAP_SIZES {
@@ -1381,21 +2208,30 @@ fn cleanup_view_snapshots_the_running_progress() {
                 1 => Mark::Running,
                 _ => Mark::Waiting,
             });
+            // AC-D3: the removed one freed what was measured around it.
+            entry.freed = (i == 0).then_some(4 * GIB);
         }
         v.run = run;
         v.phase = Phase::Running;
         v.flow = Flow::Slowed;
         let screen_text = text(&mut app, 120, 40);
-        // The removed dangling row is an estimate: the freed size says "up to".
+        // AC-D3: the freed size is the measured one, not the row's "up to" estimate.
         assert!(
-            screen_text.contains(
-                "2/3 docker image rm… · freed so far up to 4.0 GiB · throttled: system busy"
-            ),
+            screen_text
+                .contains("2/3 docker image rm… · freed so far 4.0 GiB · throttled: system busy"),
             "{screen_text}"
         );
         assert!(
             screen_text.contains(" ✓  12 items"),
             "result glyph:\n{screen_text}"
+        );
+        assert!(
+            screen_text.contains("removed · freed 4.0 GiB"),
+            "the measured size on the item:\n{screen_text}"
+        );
+        assert!(
+            screen_text.contains("Freed so far (measured)"),
+            "the total line:\n{screen_text}"
         );
         assert!(
             screen_text.contains(" [x] redis:6.2"),
@@ -1427,6 +2263,7 @@ fn mid_run(app: &mut App, keys: &[&str], flow: Flow) {
             1 => Mark::Running,
             _ => Mark::Waiting,
         });
+        entry.freed = (i == 0).then_some(4 * GIB);
     }
     v.run = run;
     v.phase = Phase::Running;
@@ -1439,22 +2276,23 @@ fn title_row(app: &mut App) -> String {
 }
 
 /// AC-C1' at 80x24 in both languages: with a project folder running while throttled, the
-/// count, the freed size and the throttle reason all stay on the title row; the running
-/// item's action is what gives way. A project folder's action is the short "move aside" (its
-/// row shows the path), and an action cut to fit carries one "…", not two.
+/// count, the measured freed size and the throttle reason all stay on the title row; the
+/// running item's action is what gives way (a long action is cut, and left out when too little
+/// room is left). A project folder's action is the short "move aside" (its row shows the path),
+/// and an action cut to fit carries one "…", not two.
 #[test]
 fn cleanup_view_80x24_progress_keeps_the_freed_size_and_the_throttle_reason() {
     const RUN: [&str; 2] = ["dangling", "2049:77:/home/user/DEV/api/target"];
     let cases = [
         (
             Lang::En,
-            "2/2 · freed so far up to 4.0 GiB · throttled: system busy",
-            "2/2 move aside… · freed so far up to 4.0 GiB",
+            "2/2 move aside… · freed so far 4.0 GiB · throttled: system busy",
+            "2/2 move aside… · freed so far 4.0 GiB",
         ),
         (
             Lang::Vi,
-            "2/2 · đã giải phóng tối đa 4.0 GiB · đang giảm tốc: máy bận",
-            "2/2 dời sang bên… · đã giải phóng tối đa 4.0 GiB",
+            "2/2 dời sang bên… · đã giải phóng 4.0 GiB · đang giảm tốc: máy bận",
+            "2/2 dời sang bên… · đã giải phóng 4.0 GiB",
         ),
     ];
     for (lang, throttled, running) in cases {
@@ -1497,15 +2335,81 @@ fn cleanup_view_80x24_progress_keeps_the_freed_size_and_the_throttle_reason() {
     mid_run(&mut app, &["dangling", "sha256:aa11"], Flow::Running);
     let row = title_row(&mut app);
     assert!(row.contains("2/2 docker image registry"), "{row}");
-    assert!(row.contains("… · freed so far up to 4.0 GiB "), "{row}");
+    assert!(row.contains("… · freed so far 4.0 GiB "), "{row}");
     assert!(!row.contains("……"), "one ellipsis:\n{row}");
-    // Paused while you type, the action has too little room left and is left out.
+    // Paused while you type, still cut inside the action.
     app.cleanup_ui.view.as_mut().unwrap().flow = Flow::PausedInput;
     let row = title_row(&mut app);
     assert!(
-        row.contains("2/2 · freed so far up to 4.0 GiB · paused while you type"),
+        row.contains("2/2 docker image… · freed so far 4.0 GiB · paused while you type"),
         "{row}"
     );
+    // The removed item could not be measured: the longer "not measured" leaves too little
+    // room, and the action is left out.
+    {
+        let v = app.cleanup_ui.view.as_mut().unwrap();
+        let &(g, e) = v.run.first().unwrap();
+        v.groups[g].entries[e].freed = None;
+    }
+    let row = title_row(&mut app);
+    assert!(
+        row.contains("2/2 · freed so far not measured · paused while you type"),
+        "{row}"
+    );
+}
+
+/// AC-D1, AC-D3 at 80x24: the scan still measuring four categories ("measuring…", the total
+/// "so far"), and a finished run with each item's measured freed size, one not measured, one
+/// failed with its reason, and the measured total.
+#[test]
+fn cleanup_view_snapshots_measuring_and_the_after_run_report() {
+    let (mut app, _) = test_app(Path::new(ROOT));
+    let mut v = View::new(seams(Vec::new(), None), 0);
+    for l in docker_fake().listings.clone() {
+        v.add_listing(l);
+    }
+    v.phase = Phase::Scanning(2, 3);
+    v.measuring = vec!["cargo_targets", "node_modules", "pip_cache", "npm_cache"];
+    app.cleanup_ui.view = Some(v);
+    let t = screen(&mut app, 80, 24);
+    insta::assert_snapshot!("cleanup_view_measuring_80x24", t.backend());
+
+    let mut app = shown_view("dark");
+    let v = app.cleanup_ui.view.as_mut().unwrap();
+    v.pending.clear();
+    let ends = [
+        ("dangling", Outcome::Done, Some(3_758_096_384)),
+        ("3f2a9c1d0b7e", Outcome::Done, None),
+        (
+            "sha256:aa11",
+            Outcome::Failed("exit 1: image is in use".into()),
+            Some(0),
+        ),
+    ];
+    let mut run = Vec::new();
+    for (k, outcome, freed) in ends {
+        let n = v.entries().position(|e| e.item.key == k).unwrap();
+        let (g, e) = v.position(n).unwrap();
+        let entry = &mut v.groups[g].entries[e];
+        entry.checked = false;
+        entry.mark = Some(Mark::Ended(outcome));
+        entry.freed = freed;
+        run.push((g, e));
+    }
+    v.run = run;
+    v.phase = Phase::Done;
+    let screen_text = text(&mut app, 80, 24);
+    for want in [
+        "done: 2 of 3 removed · at least 3.5 GiB freed",
+        "removed · freed 3.5 GiB",
+        "removed · freed size not measured",
+        "failed: exit 1: image is in use",
+        " Freed, measured (2 of 3 removed)",
+    ] {
+        assert!(screen_text.contains(want), "{want:?} in\n{screen_text}");
+    }
+    let t = screen(&mut app, 80, 24);
+    insta::assert_snapshot!("cleanup_view_done_80x24", t.backend());
 }
 
 /// Nothing found: the empty state.

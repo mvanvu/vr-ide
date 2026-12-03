@@ -266,7 +266,7 @@ const MARKED: &[(&str, &str, usize)] = &[
     ("app.rs", "own-place", 1),
     // S13c: `save_workspace` takes its file as a `LocalPath`; a server place's folders go back
     // to its own recent list and helper (`Workspace::on`).
-    ("app_workspace.rs", "local", 6),
+    ("app_workspace.rs", "local", 7),
     ("app_workspace.rs", "own-place", 2),
     ("commands/completion.rs", "guarded", 1),
     // S10a2: per-section watches of an SSH place (its own section's folders); S13a: the two
@@ -304,6 +304,10 @@ const MARKED: &[(&str, &str, usize)] = &[
     // S13a: marks, branch and forget asked of the place's own git (SEC-S2); S13b: the folder
     // that git shows for an SSH place; S13c: the folders of a place's own git.
     ("git.rs", "own-place", 6),
+    // L1 (D-WS2-4): a clicked path is checked on this disk only for a pane whose program runs
+    // here (a server session or an ssh tab returns before), and `/proc` gives the foreground
+    // program's folder and this machine's name.
+    ("links.rs", "local", 7),
     // local-only (SEC-O13)
     ("orch/mcp.rs", "local-state", 1),
     // local-only (SEC-O13)

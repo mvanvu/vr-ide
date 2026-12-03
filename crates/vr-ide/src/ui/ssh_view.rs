@@ -40,6 +40,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App, theme: &Theme) {
             frame.buffer_mut(),
             grid,
             &app.terminal,
+            &app.links,
             &close,
             app.lang(),
             theme,

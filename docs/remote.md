@@ -106,8 +106,8 @@ window"); connect to the next host when it is done.
 
 While an SSH place is the active one, `workspace.add_folder`, `workspace.open` and the AI
 picker's **+ Add folder…** open the same server folder picker ("Add Folder on <target>" or
-"Open Folder on <target>"). The pick is added to that server's section (with the usual
-nested-folder question on server paths) or, for open, becomes that section's only folder.
+"Open Folder on <target>"). The pick is added to that server's section (a folder nested in, or holding, one of its folders
+is refused with one notice) or, for open, becomes that section's only folder.
 `/ws remove` names a folder of the active place; a folder of another place's section is refused
 with one notice. Opening a local folder or a local workspace file is refused while an SSH place
 is active; make the local place active first.

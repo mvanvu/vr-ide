@@ -405,6 +405,82 @@ fn a_listed_target_carries_its_age() {
     assert_eq!(age / 86_400, 30, "age {age} s");
 }
 
+/// AC-D3: a project item's reading is the free space where its folder is, read the same way
+/// before and after (the folder's parent survives the removal); an item of another category
+/// or with a broken key is not measured.
+#[test]
+fn the_reading_of_a_project_item_is_the_free_space_at_its_parent() {
+    let rig = Rig::new();
+    let t = rig.cargo("app");
+    let l = rig.scan();
+    let it = one(&l, CARGO, &t).clone();
+    let now = Instant::now();
+    let projects = Projects;
+    *rig.probes.free.lock().unwrap() = Some(7 << 30);
+    assert_eq!(
+        projects.reading(&rig.cx(), &it, now, Moment::Before),
+        Some(Reading::Free(7 << 30))
+    );
+    // Review DC re-check nit: the reading before asks for no commit (the cap bounds what an
+    // uncommitted earlier deletion adds).
+    assert!(rig.probes.commits.lock().unwrap().is_empty());
+    assert_eq!(rig.clean(&it), Outcome::Done);
+    *rig.probes.free.lock().unwrap() = Some(8 << 30);
+    assert_eq!(
+        projects.reading(&rig.cx(), &it, now, Moment::After),
+        Some(Reading::Free(8 << 30)),
+        "read again after the folder is gone"
+    );
+    // Review DC M2: after the removal the file system is asked to commit first (btrfs, ZFS),
+    // at the parent: one commit per item.
+    assert_eq!(
+        *rig.probes.commits.lock().unwrap(),
+        [t.parent().unwrap().to_path_buf()]
+    );
+    *rig.probes.free.lock().unwrap() = None;
+    assert_eq!(projects.reading(&rig.cx(), &it, now, Moment::After), None);
+    *rig.probes.free.lock().unwrap() = Some(1);
+    let mut other = it.clone();
+    other.category = "pip_cache";
+    assert_eq!(
+        projects.reading(&rig.cx(), &other, now, Moment::After),
+        None
+    );
+    let mut broken = it.clone();
+    broken.key = "not-a-key".into();
+    assert_eq!(
+        projects.reading(&rig.cx(), &broken, now, Moment::After),
+        None
+    );
+}
+
+/// Review DC re-check: after Stop a reading neither commits nor reads; it measures nothing,
+/// so Stop and quit never wait for a file system.
+#[test]
+fn a_reading_after_stop_commits_and_reads_nothing() {
+    let rig = Rig::new();
+    let t = rig.cargo("app");
+    let l = rig.scan();
+    let it = one(&l, CARGO, &t).clone();
+    rig.ctx
+        .stop
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    let calls = rig.probes.calls.lock().unwrap().len();
+    for when in [Moment::Before, Moment::After] {
+        assert_eq!(
+            Projects.reading(&rig.cx(), &it, Instant::now(), when),
+            None,
+            "{when:?}"
+        );
+    }
+    assert!(rig.probes.commits.lock().unwrap().is_empty());
+    assert_eq!(
+        rig.probes.calls.lock().unwrap().len(),
+        calls,
+        "no free-space read"
+    );
+}
+
 #[test]
 fn a_stale_target_of_a_closed_repo_is_listed_checked_and_removed_only_after_confirm() {
     let rig = Rig::new();
