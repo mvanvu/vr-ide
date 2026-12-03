@@ -432,9 +432,9 @@ impl Workspace {
         Ok(self.push(canon))
     }
 
-    /// The roots `canon` sits in or holds (compared as stored, like [`Workspace::add_checked`]):
-    /// what [`Workspace::replace_nested`] would replace. Empty for a repeat or an unrelated
-    /// folder.
+    /// Test setup only (no add path replaces roots): the roots `canon` sits in or holds,
+    /// compared as stored. Empty for a repeat or an unrelated folder.
+    #[cfg(test)]
     pub fn overlapping(&self, canon: &Path) -> Vec<&Root> {
         self.roots
             .iter()
@@ -444,9 +444,10 @@ impl Workspace {
             .collect()
     }
 
-    /// Puts `canon` (from [`Workspace::check_folder`]) in place of the roots it sits in or
-    /// holds, at the position of the first of them; the other roots keep their order.
+    /// Test setup only (no add path replaces roots): puts `canon` in place of the roots it
+    /// sits in or holds, at the position of the first of them; the other roots keep their order.
     /// A repeat is still refused, and a folder that overlaps no root is simply added.
+    #[cfg(test)]
     pub fn replace_nested(&mut self, canon: PathBuf) -> Result<RootId, WorkspaceError> {
         if let Some(r) = self.roots.iter().find(|r| r.path == canon) {
             return Err(WorkspaceError::Duplicate {

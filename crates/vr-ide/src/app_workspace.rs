@@ -1,6 +1,6 @@
 //! Workspace operations of the app (W-1): add / remove a root, open another workspace, save
 //! the roots to a `.vr-workspace` file, the recent-workspaces list. W-2: the checks of Add
-//! Folder and the readin of a workspace to open run off the UI thread ([`WsJob`]).
+//! Folder and the reading of a workspace to open run off the UI thread ([`WsJob`]).
 
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, TryRecvError};
@@ -160,14 +160,7 @@ impl App {
         match why {
             // The `/ws add` code path (D-WS2-1): one more root, no question, nothing closed.
             PickFor::AddWorkspace => {
-                // The picker does not list the accounts folder; typing its path must not add
-                // it (SEC-16).
-                let refused = if crate::commands::slash::in_accounts(self, &path) {
-                    Some(WorkspaceError::Private(path))
-                } else {
-                    self.add_root_checked(&path).and_then(Result::err)
-                };
-                if let Some(e) = refused {
+                if let Some(e) = self.add_root_checked(&path).and_then(Result::err) {
                     self.error(self.tf("ws.add_failed", &[("error", &e.message(self.lang()))]));
                 }
             }
@@ -291,6 +284,11 @@ impl App {
     /// Add Folder as the user asks for it: the checks that stat run off the UI thread.
     /// `None` while they still run (the result comes as a notice).
     pub fn add_root_checked(&mut self, path: &Path) -> Option<Result<RootId, WorkspaceError>> {
+        // No add path may take the accounts folder in (SEC-16): the picker does not list it,
+        // but a typed path can name it.
+        if crate::commands::slash::in_accounts(self, path) {
+            return Some(Err(WorkspaceError::Private(path.to_path_buf())));
+        }
         // LOCAL's folders (`App.workspace`); an SSH place's go through `add_server_root`.
         let roots = self.workspace.local_named_paths();
         let target = path.to_path_buf();
@@ -501,7 +499,13 @@ impl App {
                 self.tf("ws.job_add_folder", &[("path", &shown.join(", "))])
             }
         };
+        #[cfg(test)]
+        let gate = self.ws_check_gate.take();
         let Some(done) = self.run_ws_job(what, move || {
+            #[cfg(test)]
+            if let Some(g) = gate {
+                let _ = g.recv_timeout(Duration::from_secs(20));
+            }
             let read = match &file {
                 Some(f) => Workspace::from_file(f),
                 None => Workspace::from_paths(&roots),
@@ -535,7 +539,13 @@ impl App {
         for e in refused {
             self.warn(self.tf("ws.error", &[("error", &e.message(lang))]));
         }
-        if self.workspace.is_empty() {
+        // A folder of the accounts store is never taken in (SEC-16): such an entry goes through
+        // the per-folder loop below, which refuses it, instead of being adopted whole.
+        let private = ws
+            .local_paths()
+            .iter()
+            .any(|p| crate::commands::slash::in_accounts(self, p));
+        if self.workspace.is_empty() && !private {
             self.workspace = ws;
             self.roots_changed();
             self.sync_mode();
@@ -544,6 +554,11 @@ impl App {
         }
         let mut added = Vec::new();
         for path in ws.local_paths() {
+            if crate::commands::slash::in_accounts(self, &path) {
+                let e = WorkspaceError::Private(path);
+                self.warn(self.tf("ws.error", &[("error", &e.message(lang))]));
+                continue;
+            }
             match self.workspace.add_checked(path) {
                 Ok(id) => added.push(id),
                 Err(e) => self.warn(self.tf("ws.error", &[("error", &e.message(lang))])),

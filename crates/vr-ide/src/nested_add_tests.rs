@@ -401,3 +401,86 @@ fn a_slow_add_lands_later_without_a_question() {
     assert_alive(&app);
     crate::ai::shutdown(&mut app);
 }
+
+/// A slow read of a recent entry still adds its folder when the answer comes, with no
+/// question, and the session keeps running meanwhile.
+#[test]
+fn a_slow_recent_row_add_lands_later() {
+    let (_d, _o, a, b, mut app) = session_app();
+    let before = running(&app);
+    let (tx, rx) = std::sync::mpsc::channel();
+    app.ws_check_gate = Some(rx);
+    app.ws_job_wait = Duration::from_millis(10);
+
+    add_recent_row(&mut app, std::slice::from_ref(&b));
+    assert!(app.ws_job.is_some(), "still read: {}", notices(&app));
+    assert_eq!(app.workspace.paths(), std::slice::from_ref(&a));
+    tx.send(()).unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while app.workspace.paths().len() < 2 {
+        assert!(std::time::Instant::now() < deadline, "{}", notices(&app));
+        app.drain_ws_job();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(app.dialog.is_none());
+    assert_eq!(app.workspace.paths(), [a, b]);
+    assert_eq!(running(&app), before);
+    assert_alive(&app);
+    crate::ai::shutdown(&mut app);
+}
+
+/// A recent entry whose folder is gone is refused with a notice; the roots and the session
+/// stay as they were.
+#[test]
+fn a_recent_row_whose_folder_is_gone_is_refused() {
+    let (_d, _o, a, b, mut app) = session_app();
+    let before = running(&app);
+    std::fs::remove_dir(&b).unwrap();
+
+    add_recent_row(&mut app, std::slice::from_ref(&b));
+
+    assert!(app.dialog.is_none());
+    assert_eq!(app.workspace.paths(), std::slice::from_ref(&a));
+    assert!(!notices(&app).is_empty(), "a refusal notice");
+    assert_eq!(running(&app), before);
+    assert_alive(&app);
+    crate::ai::shutdown(&mut app);
+}
+
+/// SEC-16: no add path takes a folder of the accounts store in, whatever the entry point.
+fn accounts_app() -> (tempfile::TempDir, Vec<PathBuf>, PathBuf, App) {
+    let (d, roots) = folders(&[("api", &[])]);
+    let mut app = ws_app(&roots);
+    let state = d.path().canonicalize().unwrap().join("state");
+    let private = crate::ai::accounts::accounts_dir(&state).join("acc");
+    std::fs::create_dir_all(&private).unwrap();
+    app.ai.state_dir = Some(state);
+    (d, roots, private, app)
+}
+
+#[test]
+fn typed_ws_add_refuses_the_accounts_folder() {
+    let (_d, roots, private, mut app) = accounts_app();
+    ws_add(&mut app, &private);
+    let err = crate::slash_tests::error(&app).unwrap_or_default();
+    assert!(err.contains("private"), "{err}");
+    assert_eq!(app.workspace.paths(), roots);
+}
+
+#[test]
+fn the_recent_row_refuses_the_accounts_folder() {
+    let (_d, roots, private, mut app) = accounts_app();
+    add_recent_row(&mut app, std::slice::from_ref(&private));
+    assert_eq!(app.workspace.paths(), roots, "{}", notices(&app));
+    assert!(!notices(&app).is_empty(), "a refusal notice");
+
+    // An empty window does not adopt such an entry whole either.
+    let mut empty = crate::app_tests::empty_app();
+    empty.ai.state_dir = app.ai.state_dir.clone();
+    let entry = vr_config::RecentWorkspace {
+        file: None,
+        roots: vec![private],
+    };
+    empty.add_recent_workspace(&entry).unwrap();
+    assert!(empty.workspace.is_empty(), "{}", notices(&empty));
+}
