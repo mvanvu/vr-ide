@@ -14,7 +14,7 @@ use rustix::fs::{AtFlags, FileType, FlockOperation, Mode, OFlags, RenameFlags};
 use rustix::io::Errno;
 use serde::{Deserialize, Serialize};
 
-use super::mon_model::{FindingRecord, MonitorState, MrRecord, ProposalRecord, Seq};
+use super::mon_model::{FindingRecord, MonitorState, MrRecord, PrBook, ProposalRecord, Seq};
 use super::store::Access;
 
 /// Schema of `monitor.json`; another value is set aside like a corrupt file.
@@ -121,6 +121,9 @@ pub struct MonitorFile {
     pub mrs: Vec<MrRecord>,
     #[serde(default)]
     pub seq: Seq,
+    /// D-WS2-8: the pull request branches of the team runs and what the automatic commit took.
+    #[serde(default, skip_serializing_if = "PrBook::is_empty")]
+    pub pr: PrBook,
 }
 
 impl Default for MonitorFile {
@@ -133,6 +136,7 @@ impl Default for MonitorFile {
             proposals: Vec::new(),
             mrs: Vec::new(),
             seq: Seq::default(),
+            pr: PrBook::default(),
         }
     }
 }

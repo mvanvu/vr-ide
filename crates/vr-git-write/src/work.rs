@@ -1,5 +1,6 @@
-//! The D1 work clone (M7a, D118-3, D119-5): a non-bare clone of the configured ai-dev-team
-//! repository where vr-ide commits an approved monitor proposal and pushes it.
+//! The monitor work clone (M7a, D-WS2-8): a non-bare clone of the configured ai-dev-team
+//! repository where vr-ide commits accepted monitor proposals on a `team-rules/<n>` pull request
+//! branch and pushes that branch.
 //!
 //! Every call goes through the plugin runner ([`crate::cmd::Runner::git_plugin`]): the user's
 //! global and system git config are not read, hooks are off, and the only transport is the
@@ -7,11 +8,12 @@
 //! clone). The clone's own config is checked before each fetch, checkout and push: a key that
 //! could redirect or weaken a transfer, or run a program on checkout, refuses the call.
 //!
-//! [`WorkClone::plugin_push`] is the only push of this crate and the only call that uses the
-//! user's git config at all: it adds the user's `credential.*` entries (system, then global) and
-//! nothing else, pushes `refs/heads/<branch>:refs/heads/<branch>` without `+` or `--force`, to
-//! the configured URL. Commits are built with plumbing in a private index from bytes the caller
-//! passes, so nothing is written through the work tree and no path in it is followed.
+//! [`WorkClone::push_rules_branch`] is the only push of this crate and the only call that uses
+//! the user's git config at all: it adds the user's `credential.*` entries (system, then global)
+//! and nothing else, and pushes one `team-rules/<n>` refspec without `+` or `--force` to the
+//! configured URL; nothing here pushes `<branch>`. Commits are built with plumbing in a private
+//! index from bytes the caller passes, so nothing is written through the work tree and no path
+//! in it is followed.
 
 use std::ffi::OsStr;
 use std::os::unix::fs::PermissionsExt;
@@ -667,15 +669,21 @@ impl WorkClone {
         self.moved_to(to)
     }
 
-    /// `git push <url> refs/heads/<branch>:refs/heads/<branch>`: the configured URL, that one
-    /// refspec, no `+`, no `--force`, no hooks, no submodules. The only call that uses the
-    /// user's git config, and only its `credential.*` entries ([`WorkClone::user_credentials`]).
-    /// A rejected or failed push is [`WriteError::Failed`].
-    pub fn plugin_push(&self) -> Result<()> {
+    /// `git push <url> refs/heads/team-rules/<n>:refs/heads/team-rules/<n>`: the monitor's pull
+    /// request branch `name` (only a `team-rules/<n>` name, and never one that is `<branch>`),
+    /// the configured URL, that one refspec, no `+`, no `--force`, no hooks, no submodules. The
+    /// only call that uses the user's git config, and only its `credential.*` entries
+    /// ([`WorkClone::user_credentials`]). A rejected or failed push is [`WriteError::Failed`].
+    pub fn push_rules_branch(&self, name: &str) -> Result<()> {
+        let full = rules_ref(name)?;
+        if name == self.git.branch().as_str() {
+            return Err(WriteError::Refused(format!(
+                "{name:?} is the plugin branch; it is never pushed"
+            )));
+        }
         self.refuse_foreign()?;
         let creds = self.user_credentials()?;
-        let b = self.git.branch().as_str();
-        let refspec = format!("refs/heads/{b}:refs/heads/{b}");
+        let refspec = format!("{full}:{full}");
         let out = self.git.call_with(
             self.spec(self.git.url().protocol(), None, &creds),
             &[

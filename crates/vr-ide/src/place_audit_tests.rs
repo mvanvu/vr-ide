@@ -177,6 +177,11 @@ const LOCAL_STATE: &[&str] = &[
     // snapshot in the 0700 MCP run dir (fd-based, no-follow and owner checks of their own,
     // SEC-M7); written only for a native leader, which a remote window never gets (SEC-O13).
     "orch/mon_override.rs",
+    // D-WS2-8: the monitor's pull request branch in the same work clone (git through
+    // vr-git-write) and `gh` started with `Command::new` (absolute path, cwd `/`, no shell);
+    // run only from the monitor thread or a Monitor view job of a local orchestrator, never for
+    // a remote window (AC-M14).
+    "orch/mon_pr.rs",
     // P4-3: the state-folder migration takes a `LocalPath` only (made by `At::local`), and the
     // team start refuses remote windows before it; no-follow checks of its own.
     "orch/migrate.rs",
