@@ -71,11 +71,22 @@ fn start_read(state: PathBuf) -> Option<Receiver<BTreeMap<String, LastUsage>>> {
     Some(rx)
 }
 
-/// Each pass of the loop: starts a read every [`GAP`], and applies one that answered. True when
-/// a session's shown usage changed.
+/// Whether a read of the shared state can change anything here: only a LOCAL session that
+/// reports usage takes the records ([`apply`]). A window whose sessions all run on an SSH
+/// place, or that has none, never opens the local account state (SEC-R19, D160).
+fn wants_read(app: &App) -> bool {
+    app.ai
+        .sessions
+        .iter()
+        .any(|s| usage::reports_usage(&s.tool) && super::session_place(app, s).is_local())
+}
+
+/// Each pass of the loop: starts a read every [`GAP`] while a LOCAL session can take it, and
+/// applies one that answered. True when a session's shown usage changed.
 pub(crate) fn tick(app: &mut App, now: Instant) -> bool {
-    let due =
-        app.ai.usage_sync.pending.is_none() && app.ai.usage_sync.next_read.is_none_or(|t| now >= t);
+    let due = app.ai.usage_sync.pending.is_none()
+        && app.ai.usage_sync.next_read.is_none_or(|t| now >= t)
+        && wants_read(app);
     if due && let Some(state) = app.ai.state_dir.clone() {
         app.ai.usage_sync.next_read = Some(now + GAP);
         app.ai.usage_sync.pending = start_read(state);
