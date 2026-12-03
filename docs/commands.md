@@ -260,6 +260,12 @@ keeps the commit it started with. Pressing Enter in a team tab whose input box s
 update does not apply to vr-ide's copy): vr-ide clears the input line and does not send it to
 claude. Not available in an SSH workspace.
 
+"AI: Start Team" (`ai.start_team`, also `/team [@account]`) starts the team: in the focused plain
+claude session when it can, which then restarts as the team leader on its own conversation, else
+in a new team tab. "Team: Monitor On/Off" (`team.monitor_toggle`) says `Team monitor: ON` or
+`Team monitor: OFF`, and the status bar shows `Monitor ON` while it is on. Details in
+[team.md](team.md).
+
 ## Disk Cleanup
 
 "Disk Cleanup…" (`cleanup.open`) in the command palette, or the **Disk Cleanup** button on the row

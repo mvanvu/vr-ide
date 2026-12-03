@@ -20,33 +20,46 @@ pub fn capture(app: &App) -> AiSection {
         // An SSH workspace's session runs on the server: its server folder is never kept in the
         // local session file (SEC-R9), as for remote terminals.
         .filter(|s| !s.tab.is_remote())
-        .map(|s| AiSession {
-            tool: s.tool.clone(),
-            account: s.account.clone().unwrap_or_default(),
-            folder: s.root.clone(),
-            label: s.name.clone().unwrap_or_default(),
-            // A refused id is kept: reopened, it is refused again and Enter then starts a new
-            // conversation (D88), where an empty id would reopen claude with `--continue`,
-            // which may be another tab's conversation (D89). codex with no id already starts
-            // new (D79), so its refused id is dropped.
-            session_id: s
-                .session_id()
-                .filter(|_| !(s.tool == "codex" && s.id_refused()))
-                .unwrap_or_default()
-                .to_string(),
-            // SEC-T9: the kind only; the copy is checked again on reopen.
-            kind: if s.team {
-                session::AI_KIND_TEAM.to_string()
-            } else {
-                String::new()
-            },
-            // P4-2a: the run id only; its record names the pinned commit.
-            run: s
-                .run
-                .as_ref()
-                .filter(|_| s.team)
-                .map(|r| r.as_str().to_string())
-                .unwrap_or_default(),
+        .map(|s| {
+            // A promoted tab whose team prompt is still owed (D-WS2-6, AC-T2) is kept as the
+            // ordinary session it was, same conversation and account: reopened as a team tab,
+            // nothing would type the prompt and its leader would never start.
+            let owed = s.switch.owes_prompt();
+            let team = s.team && !owed;
+            AiSession {
+                tool: s.tool.clone(),
+                account: s.account.clone().unwrap_or_default(),
+                folder: s.root.clone(),
+                // The team tab's name the promote gave goes with the team flag; a name the user
+                // gave stays.
+                label: s
+                    .name
+                    .clone()
+                    .filter(|n| !(owed && s.switch.named && n == app.t("team.tab_name")))
+                    .unwrap_or_default(),
+                // A refused id is kept: reopened, it is refused again and Enter then starts a new
+                // conversation (D88), where an empty id would reopen claude with `--continue`,
+                // which may be another tab's conversation (D89). codex with no id already starts
+                // new (D79), so its refused id is dropped.
+                session_id: s
+                    .session_id()
+                    .filter(|_| !(s.tool == "codex" && s.id_refused()))
+                    .unwrap_or_default()
+                    .to_string(),
+                // SEC-T9: the kind only; the copy is checked again on reopen.
+                kind: if team {
+                    session::AI_KIND_TEAM.to_string()
+                } else {
+                    String::new()
+                },
+                // P4-2a: the run id only; its record names the pinned commit.
+                run: s
+                    .run
+                    .as_ref()
+                    .filter(|_| team)
+                    .map(|r| r.as_str().to_string())
+                    .unwrap_or_default(),
+            }
         })
         .collect();
     // A saved team tab still waiting for its copy check, or kept after a busy one, keeps its

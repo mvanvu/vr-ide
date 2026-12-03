@@ -600,7 +600,7 @@ mod tests {
             notices(&t.app)
         );
         assert!(
-            notices(&t.app).contains("Monitor on"),
+            notices(&t.app).contains("Team monitor: ON"),
             "{}",
             notices(&t.app)
         );
@@ -610,13 +610,107 @@ mod tests {
         assert!(t.app.run_command("team.monitor_toggle", CmdArgs::None));
         assert_eq!(monitor_on(&state, &t.root), Some(false));
         assert!(
-            notices(&t.app).contains("Monitor off"),
+            notices(&t.app).contains("Team monitor: OFF"),
             "{}",
             notices(&t.app)
         );
         assert!(screen(&mut t.app).contains("Monitor off"));
         // Not under the repo: the switch lives in vr-ide's state (SEC-M10).
         assert!(!t.root.join(".ai-dev-team").join("monitor.json").exists());
+    }
+
+    /// D-WS2-5, AC-T1: each toggle says ON or OFF, the status bar's mark is there while the
+    /// monitor is on and gone when it is off, whatever has the focus; a new window state (an app
+    /// restart) shows it again after its first poll of the store that stayed on.
+    #[test]
+    fn team_monitor_toggle_says_on_and_off_and_the_status_mark_follows_it_across_a_restart() {
+        use crate::ai::monitor_tab::{indicator, poll};
+        let mut t = team();
+        let state = state_of(&mut t);
+        started(&mut t.app, Role::Orchestrator);
+        assert_eq!(indicator(&t.app, 200), None, "off until switched on");
+        assert!(!screen(&mut t.app).contains("Monitor ON"));
+        for round in 0..2 {
+            t.app.notices.clear();
+            assert!(t.app.run_command("team.monitor_toggle", CmdArgs::None));
+            assert_eq!(
+                notices(&t.app).matches("Team monitor: ON").count(),
+                1,
+                "{round}"
+            );
+            assert_eq!(indicator(&t.app, 200).as_deref(), Some(" Monitor ON "));
+            assert_eq!(indicator(&t.app, 30).as_deref(), Some(" MON "));
+            assert_eq!(indicator(&t.app, 10), None, "no room");
+            let last = screen(&mut t.app)
+                .lines()
+                .last()
+                .unwrap_or_default()
+                .to_string();
+            assert!(last.trim_end().ends_with("Monitor ON"), "{last}");
+            t.app.notices.clear();
+            assert!(t.app.run_command("team.monitor_toggle", CmdArgs::None));
+            assert_eq!(
+                notices(&t.app).matches("Team monitor: OFF").count(),
+                1,
+                "{round}"
+            );
+            assert_eq!(indicator(&t.app, 200), None);
+            assert!(!screen(&mut t.app).contains("Monitor ON"));
+        }
+        assert!(t.app.run_command("team.monitor_toggle", CmdArgs::None));
+        assert_eq!(monitor_on(&state, &t.root), Some(true));
+        // The restart: the window's reader starts empty and reads the switch at its first poll.
+        t.app.ai.mon_watch = Default::default();
+        t.app.ai.mon_watch.set_state(state.clone());
+        assert_eq!(indicator(&t.app, 200), None, "nothing read yet");
+        // The view is not shown, yet the poll asks for a redraw: the mark changed.
+        assert!(poll(&mut t.app, Instant::now()), "redraw for the mark");
+        assert_eq!(indicator(&t.app, 200).as_deref(), Some(" Monitor ON "));
+        // The panel's own status bar is replaced while it has the keys; the mark stays.
+        t.app.ai.visible = true;
+        t.app.focus = crate::app::Focus::Ai;
+        let last = screen(&mut t.app)
+            .lines()
+            .last()
+            .unwrap_or_default()
+            .to_string();
+        assert!(last.contains("Monitor ON"), "{last}");
+        // A session that needs the user wins the right end: just wider than its short form
+        // needs (17-20 cells with the default key) the badge shows and the mark gets no room;
+        // wider, both show, the badge at the end.
+        t.app.ai.visible = false;
+        t.app.focus = crate::app::Focus::Editor;
+        t.app.ai.sessions.push(crate::ai::AiSession::new(
+            crate::commands::terminal::TermTab::fake(
+                vr_term::Grid::default(),
+                "claude",
+                vr_term::TermStatus::Running,
+            ),
+            "claude",
+            None,
+            t.root.clone(),
+            crate::ai::spawn::StartMode::New,
+        ));
+        let n = t.app.ai.sessions.len() - 1;
+        t.app.ai.sessions[n].attention = Some(0);
+        let bar = |app: &App, width: u16| {
+            let area = ratatui::layout::Rect::new(0, 0, width, 1);
+            let mut buf = ratatui::buffer::Buffer::empty(area);
+            let theme = crate::theme::Theme::dark();
+            crate::ui::status_bar::render(&mut buf, area, app, &theme);
+            (0..width)
+                .map(|x| buf[(x, 0)].symbol().to_string())
+                .collect::<String>()
+        };
+        let fits = (1..=200u16)
+            .find(|w| crate::ai::attention::badge(&t.app, *w).is_some())
+            .expect("the attention badge");
+        let narrow = bar(&t.app, fits + 2);
+        assert!(narrow.contains('\u{25c6}'), "{narrow}");
+        assert!(!narrow.contains("MON"), "{narrow}");
+        let wide = bar(&t.app, 80);
+        let (mark, badge) = (wide.find("Monitor ON"), wide.find('\u{25c6}'));
+        assert!(mark.is_some() && badge.is_some() && mark < badge, "{wide}");
     }
 
     #[test]
