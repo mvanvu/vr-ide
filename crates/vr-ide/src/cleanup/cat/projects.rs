@@ -42,8 +42,8 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use super::{
-    Category, Cx, Item, Listing, Outcome, Reading, Row, display, exec, listed, log_listings,
-    preselected, resolve,
+    Category, Cx, Item, Listing, Moment, Outcome, Reading, Row, display, exec, free_reading,
+    listed, log_listings, preselected, resolve,
 };
 use crate::cleanup::fsx::{self, Drained, Expect, WalkOpts};
 use crate::cleanup::log::{Log, escape};
@@ -121,8 +121,8 @@ impl Category for Projects {
 
     /// Free space of the file system the folder is on, read at its parent (the folder itself is
     /// gone afterwards; the move aside stays on that file system).
-    fn reading(&self, cx: &Cx, item: &Item, _: Instant) -> Option<Reading> {
-        reading_at(cx, item)
+    fn reading(&self, cx: &Cx, item: &Item, _: Instant, when: Moment) -> Option<Reading> {
+        reading_at(cx, item, when)
     }
 }
 
@@ -570,16 +570,14 @@ fn key(seen: &Seen, path: &Path) -> Option<String> {
     Some(format!("{}:{}:{p}", seen.expect.dev, seen.expect.ino))
 }
 
-/// [`Category::reading`] of a project item: free bytes where its folder is, read after that
-/// file system committed what was deleted (btrfs and ZFS give space back only at a commit).
-pub(crate) fn reading_at(cx: &Cx, item: &Item) -> Option<Reading> {
+/// [`Category::reading`] of a project item: free bytes where its folder is ([`free_reading`]:
+/// after the removal, once that file system committed what was deleted).
+pub(crate) fn reading_at(cx: &Cx, item: &Item, when: Moment) -> Option<Reading> {
     if !IDS.contains(&item.category) {
         return None;
     }
     let (_, _, path) = parse_key(&item.key)?;
-    let at = path.parent()?;
-    cx.ctx.probes.commit_frees(at);
-    cx.ctx.probes.free_bytes(at).map(Reading::Free)
+    free_reading(cx, path.parent()?, when)
 }
 
 /// The key's dev, ino and path.

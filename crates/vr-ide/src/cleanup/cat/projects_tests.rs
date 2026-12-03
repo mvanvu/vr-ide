@@ -418,35 +418,67 @@ fn the_reading_of_a_project_item_is_the_free_space_at_its_parent() {
     let projects = Projects;
     *rig.probes.free.lock().unwrap() = Some(7 << 30);
     assert_eq!(
-        projects.reading(&rig.cx(), &it, now),
+        projects.reading(&rig.cx(), &it, now, Moment::Before),
         Some(Reading::Free(7 << 30))
     );
-    // Review DC M2: the file system is asked to commit first (btrfs, ZFS), at the parent.
+    // Review DC re-check nit: the reading before asks for no commit (the cap bounds what an
+    // uncommitted earlier deletion adds).
+    assert!(rig.probes.commits.lock().unwrap().is_empty());
+    assert_eq!(rig.clean(&it), Outcome::Done);
+    *rig.probes.free.lock().unwrap() = Some(8 << 30);
+    assert_eq!(
+        projects.reading(&rig.cx(), &it, now, Moment::After),
+        Some(Reading::Free(8 << 30)),
+        "read again after the folder is gone"
+    );
+    // Review DC M2: after the removal the file system is asked to commit first (btrfs, ZFS),
+    // at the parent: one commit per item.
     assert_eq!(
         *rig.probes.commits.lock().unwrap(),
         [t.parent().unwrap().to_path_buf()]
     );
-    assert_eq!(rig.clean(&it), Outcome::Done);
-    *rig.probes.free.lock().unwrap() = Some(8 << 30);
-    assert_eq!(
-        projects.reading(&rig.cx(), &it, now),
-        Some(Reading::Free(8 << 30)),
-        "read again after the folder is gone"
-    );
-    assert_eq!(
-        rig.probes.commits.lock().unwrap().len(),
-        2,
-        "a commit per reading"
-    );
     *rig.probes.free.lock().unwrap() = None;
-    assert_eq!(projects.reading(&rig.cx(), &it, now), None);
+    assert_eq!(projects.reading(&rig.cx(), &it, now, Moment::After), None);
     *rig.probes.free.lock().unwrap() = Some(1);
     let mut other = it.clone();
     other.category = "pip_cache";
-    assert_eq!(projects.reading(&rig.cx(), &other, now), None);
+    assert_eq!(
+        projects.reading(&rig.cx(), &other, now, Moment::After),
+        None
+    );
     let mut broken = it.clone();
     broken.key = "not-a-key".into();
-    assert_eq!(projects.reading(&rig.cx(), &broken, now), None);
+    assert_eq!(
+        projects.reading(&rig.cx(), &broken, now, Moment::After),
+        None
+    );
+}
+
+/// Review DC re-check: after Stop a reading neither commits nor reads; it measures nothing,
+/// so Stop and quit never wait for a file system.
+#[test]
+fn a_reading_after_stop_commits_and_reads_nothing() {
+    let rig = Rig::new();
+    let t = rig.cargo("app");
+    let l = rig.scan();
+    let it = one(&l, CARGO, &t).clone();
+    rig.ctx
+        .stop
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    let calls = rig.probes.calls.lock().unwrap().len();
+    for when in [Moment::Before, Moment::After] {
+        assert_eq!(
+            Projects.reading(&rig.cx(), &it, Instant::now(), when),
+            None,
+            "{when:?}"
+        );
+    }
+    assert!(rig.probes.commits.lock().unwrap().is_empty());
+    assert_eq!(
+        rig.probes.calls.lock().unwrap().len(),
+        calls,
+        "no free-space read"
+    );
 }
 
 #[test]

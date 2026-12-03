@@ -98,7 +98,7 @@ impl Probes for FakeProbes {
         self.call();
         *self.free.lock().unwrap()
     }
-    fn commit_frees(&self, path: &Path) {
+    fn commit_frees(&self, path: &Path, _stop: &AtomicBool) {
         self.commits.lock().unwrap().push(path.to_path_buf());
     }
     fn load1(&self) -> Option<f32> {
@@ -196,25 +196,95 @@ fn commit_fs_commits_a_folder_and_never_blocks_on_a_fifo() {
     use std::os::unix::ffi::OsStrExt;
     let tmp = tempfile::tempdir().unwrap();
     let wait = Duration::from_secs(30);
-    // Another test's commit may be in flight for a moment (one at a time).
-    let committed = (0..200).any(|_| {
-        probe::commit_fs(tmp.path(), wait) || {
-            std::thread::sleep(Duration::from_millis(10));
-            false
-        }
-    });
-    assert!(committed, "a folder is committed");
-    assert!(!probe::commit_fs(&tmp.path().join("missing"), wait));
+    let go = AtomicBool::new(false);
+    assert!(committed(tmp.path(), wait, &go), "a folder is committed");
+    assert!(!probe::commit_fs(&tmp.path().join("missing"), wait, &go));
     let file = tmp.path().join("file");
     std::fs::write(&file, b"x").unwrap();
-    assert!(!probe::commit_fs(&file, wait));
+    assert!(!probe::commit_fs(&file, wait, &go));
     let fifo = tmp.path().join("fifo");
     let c = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
     // SAFETY: mkfifo only reads the NUL-terminated path it is given.
     assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
     let t = Instant::now();
-    assert!(!probe::commit_fs(&fifo, wait));
+    assert!(!probe::commit_fs(&fifo, wait, &go));
     assert!(t.elapsed() < Duration::from_secs(10), "{:?}", t.elapsed());
+}
+
+/// `commit_fs` on `dir`, tried again while another test's commit is in flight for a moment
+/// (one at a time).
+fn committed(dir: &Path, wait: Duration, stop: &AtomicBool) -> bool {
+    (0..200).any(|_| {
+        probe::commit_fs(dir, wait, stop) || {
+            std::thread::sleep(Duration::from_millis(10));
+            false
+        }
+    })
+}
+
+/// Review DC re-check: Stop and quit never wait for a commit. With Stop already set it returns
+/// at once (a later commit without Stop still runs); Stop during a wait that would otherwise
+/// last a minute ends it within a slice; a value, the wait's end or a sender that is gone end
+/// it as before.
+#[test]
+fn commit_wait_ends_at_stop_and_a_stopped_commit_returns_at_once() {
+    let tmp = tempfile::tempdir().unwrap();
+    let wait = Duration::from_secs(30);
+    let stopped = AtomicBool::new(true);
+    let t = Instant::now();
+    assert!(!probe::commit_fs(tmp.path(), wait, &stopped));
+    assert!(t.elapsed() < Duration::from_secs(1), "{:?}", t.elapsed());
+    let go = AtomicBool::new(false);
+    assert!(
+        committed(tmp.path(), wait, &go),
+        "a commit without Stop still runs"
+    );
+
+    // A commit that never answers (the sender lives on, as a thread stuck in the kernel).
+    let (tx, rx) = std::sync::mpsc::channel::<bool>();
+    let stop = Arc::new(AtomicBool::new(false));
+    let setter = {
+        let stop = Arc::clone(&stop);
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            stop.store(true, Ordering::Relaxed);
+        })
+    };
+    let t = Instant::now();
+    assert_eq!(
+        probe::recv_unless_stopped(&rx, Duration::from_secs(60), &stop),
+        None
+    );
+    let took = t.elapsed();
+    setter.join().unwrap();
+    assert!(
+        took >= Duration::from_millis(100) && took < Duration::from_secs(1),
+        "{took:?}"
+    );
+    assert!(probe::STOP_SLICE <= Duration::from_millis(100));
+
+    let go = AtomicBool::new(false);
+    tx.send(true).unwrap();
+    assert_eq!(
+        probe::recv_unless_stopped(&rx, Duration::from_secs(60), &go),
+        Some(true)
+    );
+    let t = Instant::now();
+    assert_eq!(
+        probe::recv_unless_stopped(&rx, Duration::from_millis(120), &go),
+        None
+    );
+    assert!(
+        t.elapsed() >= Duration::from_millis(120),
+        "{:?}",
+        t.elapsed()
+    );
+    drop(tx);
+    assert_eq!(
+        probe::recv_unless_stopped(&rx, Duration::from_secs(60), &go),
+        None,
+        "a sender that is gone ends the wait"
+    );
 }
 
 #[test]

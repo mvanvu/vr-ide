@@ -37,7 +37,7 @@ use super::dialog::DialogAction;
 use super::registry::{CmdArgs, CmdResult, CommandSpec};
 use crate::app::{App, Focus, NoticeLevel};
 use crate::cleanup::cat::{
-    self, Category, Cx, Item, Listing, Outcome, Owner, Reading, Row, ToolEnv,
+    self, Category, Cx, Item, Listing, Moment, Outcome, Owner, Reading, Row, ToolEnv,
 };
 use crate::cleanup::probe::{Clock, Probes};
 use crate::cleanup::throttle::{Flow, Gate};
@@ -1438,15 +1438,18 @@ fn run_pass(
                     // AC-D3: what went is measured around the removal, never the estimate.
                     let before = match prev {
                         Some((id, r @ Reading::Used(..))) if id == item.category => Some(r),
-                        _ => reading_of(c, &mut unread[k], &cx, item, th.deadline()),
+                        _ => {
+                            reading_of(c, &mut unread[k], &cx, item, th.deadline(), Moment::Before)
+                        }
                     };
                     let end = c.clean(&cx, item, &mut th, &mut log);
                     // Only an action that ran can have freed something: a refusal (the
                     // command changed since the scan, …) or no time reads nothing, so what
-                    // other writers freed meanwhile is never called freed.
+                    // other writers freed meanwhile is never called freed. After Stop no
+                    // reading is taken (`reading_of`): a stopped item reads "not measured".
                     let ran = matches!(end, Outcome::Done | Outcome::Failed(_) | Outcome::Stopped);
                     let after = if ran && before.is_some() {
-                        reading_of(c, &mut unread[k], &cx, item, th.deadline())
+                        reading_of(c, &mut unread[k], &cx, item, th.deadline(), Moment::After)
                     } else {
                         None
                     };
@@ -1476,19 +1479,26 @@ fn run_pass(
     let _ = tx.send(Msg::RunDone(log.path().to_path_buf()));
 }
 
-/// `c`'s reading of `item`, unless `off` (its costly reading failed earlier in this run); a
-/// costly reading that fails sets `off`.
+/// `c`'s reading of `item` `when`, unless `off` (its costly reading failed earlier in this run)
+/// or Stop came: Stop and quit never wait for a reading (quit waits only [`EXIT_WAIT`] for
+/// the run's last log lines), and a reading Stop cut measures nothing. A costly reading that
+/// fails on its own sets `off`.
 fn reading_of(
     c: &dyn Category,
     off: &mut bool,
     cx: &Cx,
     item: &Item,
     deadline: std::time::Instant,
+    when: Moment,
 ) -> Option<Reading> {
-    if *off {
+    let stopped = || cx.ctx.stop.load(Ordering::Relaxed);
+    if *off || stopped() {
         return None;
     }
-    let r = c.reading(cx, item, deadline);
+    let r = c.reading(cx, item, deadline, when);
+    if stopped() {
+        return None;
+    }
     if r.is_none() && c.costly_reading() {
         *off = true;
     }

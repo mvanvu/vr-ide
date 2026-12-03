@@ -169,10 +169,17 @@ pub trait Category: Sync {
     fn scan(&self, cx: &Cx, th: &mut Throttle, log: &mut Log) -> Vec<Listing>;
     /// Removes one item the user confirmed, inside the throttle's box.
     fn clean(&self, cx: &Cx, item: &Item, th: &mut Throttle, log: &mut Log) -> Outcome;
-    /// A read-only reading taken right before and right after `item` is cleaned, so the run
-    /// reports what really went ([`freed`], AC-D3) rather than the scan's estimate. None: the
-    /// category cannot measure it now (the item then reads "not measured").
-    fn reading(&self, _cx: &Cx, _item: &Item, _deadline: Instant) -> Option<Reading> {
+    /// A read-only reading taken right before and right after `item` is cleaned (`when`), so
+    /// the run reports what really went ([`freed`], AC-D3) rather than the scan's estimate.
+    /// None: the category cannot measure it now, or Stop came (the item then reads "not
+    /// measured").
+    fn reading(
+        &self,
+        _cx: &Cx,
+        _item: &Item,
+        _deadline: Instant,
+        _when: Moment,
+    ) -> Option<Reading> {
         None
     }
     /// The reading runs a tool (seconds, up to a probe's time limit when it hangs): after its
@@ -180,6 +187,29 @@ pub trait Category: Sync {
     fn costly_reading(&self) -> bool {
         false
     }
+}
+
+/// When a [`Category::reading`] is taken: right before or right after the item's clean.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Moment {
+    Before,
+    After,
+}
+
+/// A free-space reading at the folder `at`. After the removal the file system is asked first
+/// to commit what was deleted (btrfs and ZFS give space back only at a commit); the reading
+/// before needs no commit, since [`freed`]'s cap bounds what an uncommitted earlier deletion
+/// could add. Stop is never held up by it: the commit ends at Stop, and a reading Stop cut
+/// measures nothing.
+pub(crate) fn free_reading(cx: &Cx, at: &Path, when: Moment) -> Option<Reading> {
+    let stopped = || cx.ctx.stop.load(Ordering::Relaxed);
+    if when == Moment::After && !stopped() {
+        cx.ctx.probes.commit_frees(at, &cx.ctx.stop);
+    }
+    if stopped() {
+        return None;
+    }
+    cx.ctx.probes.free_bytes(at).map(Reading::Free)
 }
 
 /// What [`Category::reading`] measured.

@@ -76,14 +76,16 @@ the dialog also names each of them with its size and offers **Only the regenerab
 between the two. The per-row **Clean selected…** stays.
 
 What each item freed is measured around its removal, never taken from the estimate: the free
-space of the disk that holds a project folder or a tool cache (read after asking that file
-system to commit, since btrfs and ZFS give space back only at a commit; vr-ide waits for that at
-most 5 s), and Docker's own `docker system df` for Docker rows (read only; both readings must
-come from the same Docker endpoint). A measured size is never more than the row's own size (exact
-or "up to"), so space something else frees on the same disk or daemon meanwhile is not counted;
+space of the disk that holds a project folder or a tool cache (the reading after the removal is
+taken once that file system was asked to commit, since btrfs and ZFS give space back only at a
+commit; vr-ide waits for that at most 5 s, and not at all once you stop), and Docker's own
+`docker system df` for Docker rows (read only; both readings must come from the same Docker
+endpoint). A measured size is never more than the row's own size (exact or "up to"), so space
+something else frees on the same disk or daemon meanwhile is not counted;
 only a Docker row of unknown size has no such bound. It can still be smaller than what went when
 a file system frees space later than its commit, or something else writes meanwhile. A row whose
-command did not run (refused, out of time) shows no freed size. When a `docker system df` reading
+command did not run (refused, out of time) shows no freed size. Stop and quitting never wait for
+a reading: once you stop, the running item is not measured. When a `docker system df` reading
 fails, the run takes no more Docker readings, so a slow daemon cannot use up the run's time.
 Each row of the run shows "removed · freed …" (or "freed size not measured"), a failed row its
 reason; the total line, the title row and the notice give the measured total, "at least …" when

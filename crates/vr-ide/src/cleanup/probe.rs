@@ -1,10 +1,12 @@
 //! What the cleanup engine reads about the machine: time, free space, load, pressure, battery
 //! and whether a heavy-command slot is held. Everything goes through [`Clock`] and [`Probes`] so
 //! the time boxes, pauses and gates are tested on fake time and fake numbers; the real
-//! implementations read `/proc` and `/sys` only (no child process, no lock taken); before a
-//! free-space reading of a removal they ask that file system to commit ([`commit_fs`]).
+//! implementations read `/proc` and `/sys` only (no child process, no lock taken); before the
+//! free-space reading after a removal they ask that file system to commit ([`commit_fs`]).
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
 /// Time as the engine sees it.
@@ -47,8 +49,9 @@ pub trait Probes: Send + Sync {
     fn free_bytes(&self, path: &Path) -> Option<u64>;
     /// Lets the file system of `path` commit what deletions freed, so the next
     /// [`Probes::free_bytes`] counts it: btrfs and ZFS give space back only at their next
-    /// commit (btrfs: about every 30 s). Bounded; nothing when it cannot.
-    fn commit_frees(&self, _path: &Path) {}
+    /// commit (btrfs: about every 30 s). Bounded, and over as soon as `stop` is set (Stop and
+    /// quit never wait for it); nothing when it cannot.
+    fn commit_frees(&self, _path: &Path, _stop: &AtomicBool) {}
     /// One-minute load average.
     fn load1(&self) -> Option<f32>;
     /// CPUs this process may use.
@@ -96,8 +99,8 @@ impl Probes for SysProbes {
         crate::monitor::disk_usage(path).map(|d| d.free)
     }
 
-    fn commit_frees(&self, path: &Path) {
-        commit_fs(path, COMMIT_WAIT);
+    fn commit_frees(&self, path: &Path, stop: &AtomicBool) {
+        commit_fs(path, COMMIT_WAIT, stop);
     }
 
     fn load1(&self) -> Option<f32> {
@@ -244,17 +247,41 @@ pub const PSI_EVERY: Duration = Duration::from_millis(250);
 /// the reading may then miss part of what was freed.
 pub const COMMIT_WAIT: Duration = Duration::from_secs(5);
 
-/// `syncfs` on the file system of the folder `path`, waited for at most `wait`. It runs on its
-/// own thread (which inherits the caller's low CPU and IO priority), so a slow or hung file
-/// system costs the caller `wait` at most; the folder is opened as a directory only, so a FIFO
-/// or device in its place never blocks the open. Returns whether the commit finished in time.
+/// How often a wait for [`commit_fs`] looks at the Stop flag: a Stop or quit during a commit
+/// is held back by this much at most, far inside quit's wait for the run.
+pub const STOP_SLICE: Duration = Duration::from_millis(50);
+
+/// The first value on `rx` within `wait`; None when the wait runs out, the sender is gone or
+/// `stop` is set (looked at every [`STOP_SLICE`]).
+pub fn recv_unless_stopped<T>(rx: &Receiver<T>, wait: Duration, stop: &AtomicBool) -> Option<T> {
+    let end = Instant::now() + wait;
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            return None;
+        }
+        let left = end.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return None;
+        }
+        match rx.recv_timeout(left.min(STOP_SLICE)) {
+            Ok(v) => return Some(v),
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => return None,
+        }
+    }
+}
+
+/// `syncfs` on the file system of the folder `path`, waited for at most `wait` and not at all
+/// once `stop` is set. It runs on its own thread (which inherits the caller's low CPU and IO
+/// priority), so a slow or hung file system costs the caller `wait` at most, and a Stop
+/// [`STOP_SLICE`]; the folder is opened as a directory only, so a FIFO or device in its place
+/// never blocks the open. Returns whether the commit finished in time.
 #[cfg(target_os = "linux")]
-pub fn commit_fs(path: &Path, wait: Duration) -> bool {
+pub fn commit_fs(path: &Path, wait: Duration, stop: &AtomicBool) -> bool {
     use rustix::fs::{Mode, OFlags};
-    use std::sync::atomic::{AtomicBool, Ordering};
     /// A commit is in flight: one that outlived its wait is not joined by another.
     static COMMITTING: AtomicBool = AtomicBool::new(false);
-    if COMMITTING.swap(true, Ordering::AcqRel) {
+    if stop.load(Ordering::Relaxed) || COMMITTING.swap(true, Ordering::AcqRel) {
         return false;
     }
     let path = path.to_path_buf();
@@ -273,10 +300,10 @@ pub fn commit_fs(path: &Path, wait: Duration) -> bool {
         COMMITTING.store(false, Ordering::Release);
         return false;
     }
-    rx.recv_timeout(wait).unwrap_or(false)
+    recv_unless_stopped(&rx, wait, stop).unwrap_or(false)
 }
 
 #[cfg(not(target_os = "linux"))]
-pub fn commit_fs(_path: &Path, _wait: Duration) -> bool {
+pub fn commit_fs(_path: &Path, _wait: Duration, _stop: &AtomicBool) -> bool {
     false
 }

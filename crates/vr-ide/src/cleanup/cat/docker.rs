@@ -30,8 +30,8 @@ use serde_json::{Map, Value};
 use vr_config::CleanupSettings;
 
 use super::{
-    Category, Cx, Item, Listing, Outcome, ProbeErr, Reading, Row, ToolEnv, act, display, listed,
-    log_listings, preselected, probe_for, resolve,
+    Category, Cx, Item, Listing, Moment, Outcome, ProbeErr, Reading, Row, ToolEnv, act, display,
+    listed, log_listings, preselected, probe_for, resolve,
 };
 use crate::cleanup::log::{Log, quote_argv};
 use crate::cleanup::throttle::{Gate, Throttle};
@@ -806,8 +806,9 @@ impl Category for Docker {
 
     /// Docker's own report of the item's kind (`docker system df`, read-only), from the
     /// endpoint checked again like every other docker child. A docker data root may sit in a
-    /// VM or on another disk, so free space of a local folder would not tell what went.
-    fn reading(&self, cx: &Cx, item: &Item, deadline: Instant) -> Option<Reading> {
+    /// VM or on another disk, so free space of a local folder would not tell what went. The
+    /// same report before and after; Stop cuts its probes.
+    fn reading(&self, cx: &Cx, item: &Item, deadline: Instant, _: Moment) -> Option<Reading> {
         let kind = df_type(item.category)?;
         let ep = ready(cx, self.probe_limit, deadline).ok()?;
         let env = ep.env(cx.env);
@@ -1848,7 +1849,7 @@ exit 0
         );
         let deadline = Instant::now() + Duration::from_secs(60);
         let mut it = rig.fixtures_tagged_item();
-        let read = |it: &Item| rig.docker.reading(&rig.cx(), it, deadline);
+        let read = |it: &Item| rig.docker.reading(&rig.cx(), it, deadline, Moment::After);
         // Each report names the endpoint it came from.
         let host = format!("unix://{}", rig.sock.display());
         let used = |n: u64| Some(Reading::Used(n, host.clone()));
@@ -1897,12 +1898,12 @@ exit 0
         let deadline = Instant::now() + Duration::from_secs(60);
         let mut it = rig.fixtures_tagged_item();
         it.bytes = 4_000_000_000;
-        let before = rig.docker.reading(&rig.cx(), &it, deadline);
+        let before = rig.docker.reading(&rig.cx(), &it, deadline, Moment::Before);
         let other = rig.sock.with_file_name("other.sock");
         let _other = UnixListener::bind(&other).unwrap();
         rig.respond("context", &format!("{CTX} unix://{}\n", other.display()));
         rig.respond("system_df", "{\"Type\":\"Images\",\"Size\":\"500MB\"}\n");
-        let after = rig.docker.reading(&rig.cx(), &it, deadline);
+        let after = rig.docker.reading(&rig.cx(), &it, deadline, Moment::After);
         assert_eq!(
             after,
             Some(Reading::Used(
@@ -1917,7 +1918,7 @@ exit 0
         );
         // Back on the first daemon, the same endpoint again: measured.
         rig.respond("context", &format!("{CTX} unix://{}\n", rig.sock.display()));
-        let again = rig.docker.reading(&rig.cx(), &it, deadline);
+        let again = rig.docker.reading(&rig.cx(), &it, deadline, Moment::After);
         assert_eq!(
             crate::cleanup::cat::freed(&it, before.as_ref(), again.as_ref()),
             Some(1_500_000_000)

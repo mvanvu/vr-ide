@@ -27,8 +27,8 @@ use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
 use super::{
-    Category, Cx, Item, Listing, Outcome, ProbeErr, Reading, Row, ToolEnv, act_halting, display,
-    listed, log_listings, preselected, probe_for, probe_stderr_for, resolve,
+    Category, Cx, Item, Listing, Moment, Outcome, ProbeErr, Reading, Row, ToolEnv, act_halting,
+    display, free_reading, listed, log_listings, preselected, probe_for, probe_stderr_for, resolve,
 };
 use crate::cleanup::fsx::{self, WalkOpts};
 use crate::cleanup::log::{Log, quote_argv};
@@ -859,8 +859,8 @@ impl Category for Tools {
         Caches::system().clean(cx, item, th, log)
     }
 
-    fn reading(&self, cx: &Cx, item: &Item, deadline: Instant) -> Option<Reading> {
-        Caches::system().reading(cx, item, deadline)
+    fn reading(&self, cx: &Cx, item: &Item, deadline: Instant, when: Moment) -> Option<Reading> {
+        Caches::system().reading(cx, item, deadline, when)
     }
 }
 
@@ -1028,10 +1028,9 @@ impl Category for Caches {
     }
 
     /// Free space where the cache is: at the parent of the folder the scan sized (a tool may
-    /// remove the folder itself), or for cargo, which names no folder, where its home is. Read
-    /// after that file system committed what was deleted (btrfs and ZFS give space back only
-    /// at a commit).
-    fn reading(&self, cx: &Cx, item: &Item, _: Instant) -> Option<Reading> {
+    /// remove the folder itself), or for cargo, which names no folder, where its home is
+    /// ([`free_reading`]: after the removal, once that file system committed what was deleted).
+    fn reading(&self, cx: &Cx, item: &Item, _: Instant, when: Moment) -> Option<Reading> {
         let t = tool(item.category)?;
         let at = match key_parts(&item.key).1 {
             Some(folder) => Path::new(folder)
@@ -1040,8 +1039,7 @@ impl Category for Caches {
                 .to_path_buf(),
             None => Self::free_path(cx, t)?,
         };
-        cx.ctx.probes.commit_frees(&at);
-        cx.ctx.probes.free_bytes(&at).map(Reading::Free)
+        free_reading(cx, &at, when)
     }
 }
 
@@ -1427,24 +1425,27 @@ exit 0
         let before = rig.lines("argv.log").len();
         let now = Instant::now();
         *rig.probes.free.lock().unwrap() = Some(5 << 30);
-        for id in [
+        let ids = [
             CARGO_REGISTRY,
             GO_CACHE,
             PIP_CACHE,
             NPM_CACHE,
             PNPM_STORE,
             YARN_CACHE,
-        ] {
-            assert_eq!(
-                rig.tools.reading(&rig.cx(), one(&l, id), now),
-                Some(Reading::Free(5 << 30)),
-                "{id}"
-            );
+        ];
+        for when in [Moment::Before, Moment::After] {
+            for id in ids {
+                assert_eq!(
+                    rig.tools.reading(&rig.cx(), one(&l, id), now, when),
+                    Some(Reading::Free(5 << 30)),
+                    "{id} {when:?}"
+                );
+            }
         }
-        // Review DC M2: each reading first lets that file system commit (btrfs, ZFS), at the
-        // cache folder's parent.
+        // Review DC M2 and re-check nit: only the reading after the removal first lets that
+        // file system commit (btrfs, ZFS), at the cache folder's parent.
         let commits = rig.probes.commits.lock().unwrap().clone();
-        assert_eq!(commits.len(), 6, "{commits:?}");
+        assert_eq!(commits.len(), ids.len(), "{commits:?}");
         assert!(commits.iter().all(|p| p.is_absolute()), "{commits:?}");
         let pip = one(&l, PIP_CACHE);
         let pip_dir = key_parts(&pip.key).1.map(Path::new).and_then(Path::parent);
@@ -1452,9 +1453,24 @@ exit 0
             pip_dir.is_none_or(|d| commits.iter().any(|p| p == d)),
             "{commits:?}"
         );
-        assert_eq!(rig.tools.reading(&rig.cx(), one(&l, GRADLE), now), None);
+        let after = Moment::After;
+        assert_eq!(
+            rig.tools.reading(&rig.cx(), one(&l, GRADLE), now, after),
+            None
+        );
+        // Review DC re-check: after Stop no commit and no reading (Stop never waits for one).
+        rig.ctx.stop.store(true, Ordering::Relaxed);
+        assert_eq!(
+            rig.tools.reading(&rig.cx(), one(&l, PIP_CACHE), now, after),
+            None
+        );
+        assert_eq!(rig.probes.commits.lock().unwrap().len(), ids.len());
+        rig.ctx.stop.store(false, Ordering::Relaxed);
         *rig.probes.free.lock().unwrap() = None;
-        assert_eq!(rig.tools.reading(&rig.cx(), one(&l, PIP_CACHE), now), None);
+        assert_eq!(
+            rig.tools.reading(&rig.cx(), one(&l, PIP_CACHE), now, after),
+            None
+        );
         assert_eq!(rig.lines("argv.log").len(), before, "no tool ran");
     }
 

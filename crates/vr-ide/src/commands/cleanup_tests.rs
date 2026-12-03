@@ -68,6 +68,44 @@ impl Probes for QuietProbes {
     }
 }
 
+/// A quiet machine whose commit after a removal takes `hang` (a `syncfs` behind much dirty
+/// data); Stop ends it early only when `stop_ends_it`, as the real commit's wait does.
+struct SlowCommit {
+    hang: Duration,
+    stop_ends_it: bool,
+    commits: AtomicUsize,
+    committing: AtomicBool,
+}
+
+impl Probes for SlowCommit {
+    fn free_bytes(&self, path: &Path) -> Option<u64> {
+        QuietProbes.free_bytes(path)
+    }
+    fn commit_frees(&self, _: &Path, stop: &AtomicBool) {
+        self.commits.fetch_add(1, Ordering::SeqCst);
+        self.committing.store(true, Ordering::SeqCst);
+        let until = Instant::now() + self.hang;
+        while Instant::now() < until && !(self.stop_ends_it && stop.load(Ordering::Relaxed)) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+    fn load1(&self) -> Option<f32> {
+        QuietProbes.load1()
+    }
+    fn cores(&self) -> usize {
+        QuietProbes.cores()
+    }
+    fn psi(&self) -> Psi {
+        QuietProbes.psi()
+    }
+    fn battery(&self) -> Option<Battery> {
+        QuietProbes.battery()
+    }
+    fn heavy_busy(&self) -> Option<bool> {
+        QuietProbes.heavy_busy()
+    }
+}
+
 /// A category that lists what it was given and records every clean.
 struct FakeCat {
     ids: &'static [&'static str],
@@ -94,6 +132,9 @@ struct FakeCat {
     drift: u64,
     /// [`Category::costly_reading`].
     costly: bool,
+    /// `reading` is free space read the way projects and tool caches read it
+    /// ([`cat::free_reading`]: a commit through the probes after the removal).
+    disk: AtomicBool,
 }
 
 impl FakeCat {
@@ -116,6 +157,7 @@ impl FakeCat {
             reads: AtomicUsize::new(0),
             drift: 0,
             costly: false,
+            disk: AtomicBool::new(false),
         }
     }
 
@@ -165,8 +207,11 @@ impl Category for FakeCat {
         }
         end
     }
-    fn reading(&self, _: &Cx, _: &Item, _: Instant) -> Option<cat::Reading> {
+    fn reading(&self, cx: &Cx, _: &Item, _: Instant, when: Moment) -> Option<cat::Reading> {
         self.reads.fetch_add(1, Ordering::SeqCst);
+        if self.disk.load(Ordering::SeqCst) {
+            return cat::free_reading(cx, Path::new("/home/user/DEV"), when);
+        }
         self.used
             .lock()
             .unwrap()
@@ -810,6 +855,7 @@ fn cleanup_view_shows_each_result_and_the_summary_counts_failures() {
         reads: AtomicUsize::new(0),
         drift: 0,
         costly: false,
+        disk: AtomicBool::new(false),
     }));
     let mut r = rig_with(docker, projects_fake(), tools_fake());
     listed(&mut r.app);
@@ -967,6 +1013,126 @@ fn cleanup_view_quit_during_a_run_names_it_once_and_stops_it_with_its_log() {
         "{:?}",
         r.app.exit_messages
     );
+}
+
+/// Puts a [`SlowCommit`] in place of the rig's quiet probes (before the view opens).
+fn slow_commit(r: &mut Rig, hang: Duration, stop_ends_it: bool) -> Arc<SlowCommit> {
+    let probes = Arc::new(SlowCommit {
+        hang,
+        stop_ends_it,
+        commits: AtomicUsize::new(0),
+        committing: AtomicBool::new(false),
+    });
+    r.app.cleanup_ui.seams.as_mut().unwrap().probes = probes.clone();
+    probes
+}
+
+/// The dangling row's entry.
+fn dangling(app: &App) -> &Entry {
+    view(app)
+        .entries()
+        .find(|e| e.item.key == "dangling")
+        .unwrap()
+}
+
+/// Review DC re-check: quitting during a removal measured by free space never waits for the
+/// file system's commit, even one that would take longer than quit waits: once Stop is set no
+/// reading is taken, so the stopped item is not measured and the log gets its result and
+/// "run ends" within EXIT_WAIT.
+#[test]
+fn cleanup_view_quit_during_a_removal_never_waits_for_a_commit() {
+    let docker = docker_fake();
+    docker.hold.store(true, Ordering::SeqCst);
+    docker.disk.store(true, Ordering::SeqCst);
+    let mut r = rig_with(docker, projects_fake(), tools_fake());
+    let probes = slow_commit(&mut r, 2 * EXIT_WAIT, false);
+    listed(&mut r.app);
+    key(&mut r.app, KeyCode::Enter);
+    answer(&mut r.app, Answer::Chosen(0));
+    assert!(settle(&mut r.app, |_| docker
+        .started
+        .load(Ordering::SeqCst)));
+    let t0 = Instant::now();
+    shutdown_within(&mut r.app, EXIT_WAIT);
+    assert!(t0.elapsed() < EXIT_WAIT, "{:?}", t0.elapsed());
+    assert_eq!(
+        probes.commits.load(Ordering::SeqCst),
+        0,
+        "no commit after Stop"
+    );
+    assert_eq!(
+        docker.reads.load(Ordering::SeqCst),
+        1,
+        "only the reading before the removal"
+    );
+    let log = log_text(r.state.path());
+    for line in [
+        "view: result 1/2: Stopped\n",
+        "view: result 2/2: Stopped\n",
+        "view: run ends",
+    ] {
+        assert!(log.contains(line), "{line:?} in {log}");
+    }
+    assert!(!log.contains("(measured)"), "{log}");
+    let said = r.app.tf("quit.cleanup_stopped", &[("summary", &"")]);
+    assert!(
+        r.app
+            .exit_messages
+            .iter()
+            .any(|m| m.starts_with(said.trim_end())),
+        "{:?}",
+        r.app.exit_messages
+    );
+    let e = dangling(&r.app);
+    assert_eq!(e.mark, Some(Mark::Ended(Outcome::Stopped)));
+    assert_eq!(e.freed, None, "a stopped item is not measured");
+}
+
+/// Review DC re-check: Stop while the commit after a removal is in flight ends the commit and
+/// the run at once; the removed item reads "freed size not measured" (a reading Stop cut is
+/// never shown as a size) and the log still gets every result and "run ends".
+#[test]
+fn cleanup_view_stop_during_a_commit_ends_the_run_at_once_unmeasured() {
+    let docker = docker_fake();
+    docker.disk.store(true, Ordering::SeqCst);
+    let mut r = rig_with(docker, projects_fake(), tools_fake());
+    let probes = slow_commit(&mut r, Duration::from_secs(30), true);
+    listed(&mut r.app);
+    key(&mut r.app, KeyCode::Enter);
+    answer(&mut r.app, Answer::Chosen(0));
+    assert!(settle(&mut r.app, |_| probes
+        .committing
+        .load(Ordering::SeqCst)));
+    let t0 = Instant::now();
+    stop(&mut r.app);
+    assert!(settle(&mut r.app, |a| phase(a) == Some(Phase::Done)));
+    assert!(t0.elapsed() < EXIT_WAIT, "{:?}", t0.elapsed());
+    assert_eq!(
+        probes.commits.load(Ordering::SeqCst),
+        1,
+        "the reading after only"
+    );
+    assert!(
+        r.projects.cleaned().is_empty(),
+        "nothing started after Stop"
+    );
+    let e = dangling(&r.app);
+    assert_eq!(e.mark, Some(Mark::Ended(Outcome::Done)));
+    assert_eq!(e.freed, None);
+    let screen = text(&mut r.app, 120, 40);
+    assert!(
+        screen.contains("removed · freed size not measured"),
+        "{screen}"
+    );
+    let log = log_text(r.state.path());
+    for line in [
+        "view: result 1/2: Done\n",
+        "view: result 2/2: Stopped\n",
+        "view: run ends",
+    ] {
+        assert!(log.contains(line), "{line:?} in {log}");
+    }
+    assert!(!log.contains("(measured)"), "{log}");
 }
 
 /// C-1 (D116): a reload asks nothing, so during a confirmed run it is refused with a warning
@@ -1310,6 +1476,7 @@ fn measured(c: &'static FakeCat, used: u64, frees: u64) -> &'static FakeCat {
         reads: AtomicUsize::new(0),
         drift: 0,
         costly: c.costly,
+        disk: AtomicBool::new(false),
     }))
 }
 
@@ -1720,6 +1887,7 @@ fn cleanup_view_failures_keep_their_reason_and_freed_only_when_something_went() 
         reads: AtomicUsize::new(0),
         drift: 0,
         costly: false,
+        disk: AtomicBool::new(false),
     }));
     let mut r = rig_with(failing, projects_fake(), tools_fake());
     listed(&mut r.app);
