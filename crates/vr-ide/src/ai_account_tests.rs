@@ -724,7 +724,7 @@ fn an_open_session_holds_its_account_for_other_windows() {
     crate::ai::answer_remove_account(&mut e.app, "alt");
     assert_eq!(
         notices(&e.app).last().unwrap(),
-        "Not removed: alt is in use by a session in another vr-ide window; close it there first"
+        "Not removed: alt is in use by another session (in this or another vr-ide window); close it first"
     );
     assert!(alt.is_dir());
     drop(other);

@@ -110,8 +110,10 @@ fn live_windows(rec: &LastUsage, now: i64) -> Option<Usage> {
 
 /// Brings the shared records into the local claude sessions: one whose own last report was
 /// read before the record of its account (another session of that account reported since), or
-/// that has no usage yet, takes the record's windows; its id and model stay its own. A session
-/// whose usage was set without a read time keeps it. True when one changed.
+/// that shows no window yet, takes the record's windows; its id and model stay its own. A
+/// session whose usage was set without a read time keeps it. The record's read time comes with
+/// it, so a reading older than [`OLD_AFTER`] is shown with that time wherever it is shown
+/// ([`usage::old_reading`], AC-U2). True when one changed.
 pub(crate) fn apply(app: &mut App, now: i64) -> bool {
     let local: Vec<bool> = app
         .ai
@@ -130,10 +132,16 @@ pub(crate) fn apply(app: &mut App, now: i64) -> bool {
         else {
             continue;
         };
-        let newer = match (&s.usage, s.usage_at) {
-            (None, _) => true,
-            (Some(_), Some(at)) => rec.as_of > at,
-            (Some(_), None) => false,
+        // A tab that shows no window yet (none read, or its run reported none so far) takes the
+        // record whatever its own time.
+        let shows = s
+            .usage
+            .as_ref()
+            .is_some_and(|u| u.five_hour.is_some() || u.seven_day.is_some());
+        let newer = match (shows, s.usage_at) {
+            (false, _) => true,
+            (true, Some(at)) => rec.as_of > at,
+            (true, None) => false,
         };
         if !newer {
             continue;

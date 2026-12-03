@@ -280,6 +280,32 @@ thread_local! {
     /// Tests: runs in [`hold`] between opening the lock file and locking it.
     static BEFORE_HOLD_LOCK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
+    /// Tests: runs in [`hold`] when the lock was busy, before it is tried again.
+    static ON_HOLD_BUSY: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// How often a busy hold is tried ([`lock_retrying`]), and the pause between tries.
+const HOLD_TRIES: u32 = 5;
+const HOLD_RETRY: std::time::Duration = std::time::Duration::from_millis(10);
+
+/// Tries the lock up to [`HOLD_TRIES`] times, [`HOLD_RETRY`] apart: another window's [`in_use`]
+/// probe holds it exclusively for a moment, and that must not read as busy.
+fn lock_retrying(fd: &OwnedFd, op: rustix::fs::FlockOperation) -> rustix::io::Result<()> {
+    let mut tries = 1;
+    loop {
+        match rustix::fs::flock(fd, op) {
+            Err(rustix::io::Errno::WOULDBLOCK) if tries < HOLD_TRIES => {
+                tries += 1;
+                #[cfg(test)]
+                if let Some(f) = ON_HOLD_BUSY.with(|h| h.borrow_mut().take()) {
+                    f();
+                }
+                std::thread::sleep(HOLD_RETRY);
+            }
+            r => return r,
+        }
+    }
 }
 
 /// Takes the hold on account `name` before its session starts. Refused while a removal has it.
@@ -292,8 +318,9 @@ pub fn hold(state: &Path, name: &str) -> Result<AccountLock, String> {
     )
 }
 
-/// The exclusive hold for changing the account's history entry (SEC-20): refused at once while
-/// a session in any window (or a removal) holds the account.
+/// The exclusive hold for changing the account's history entry (SEC-20): refused, after the
+/// short retry of [`lock_retrying`], while a session in any window (or a removal) holds the
+/// account.
 pub fn hold_exclusive(state: &Path, name: &str) -> Result<AccountLock, String> {
     take_hold(
         state,
@@ -348,7 +375,7 @@ fn take_hold(
     if let Some(f) = BEFORE_HOLD_LOCK.with(|h| h.borrow_mut().take()) {
         f();
     }
-    rustix::fs::flock(&fd, op).map_err(|_| busy.to_string())?;
+    lock_retrying(&fd, op).map_err(|_| busy.to_string())?;
     let lock = AccountLock(fd);
     // A removal between the open and the lock deleted the folder and unlinked this lock file:
     // the hold is on nothing, so the session must not start.
@@ -945,6 +972,22 @@ mod fix_tests {
         assert_eq!(hold_exclusive(state, "work").unwrap_err(), "in use");
         drop(setting_up);
         hold(state, "work").unwrap();
+    }
+
+    /// D-WS2-11: another window's `in_use` probe holds the lock exclusively for a moment; a hold
+    /// or a history set-up taken in that moment waits it out instead of reading "busy".
+    #[test]
+    fn a_hold_during_another_windows_probe_waits_it_out() {
+        let d = tempfile::tempdir().unwrap();
+        let state = d.path();
+        create(state, "claude", "work").unwrap();
+        let probe = hold_exclusive(state, "work").unwrap();
+        ON_HOLD_BUSY.with(|h| *h.borrow_mut() = Some(Box::new(move || drop(probe))));
+        let held = hold(state, "work").expect("taken once the probe let go");
+        drop(held);
+        let probe = hold_exclusive(state, "work").unwrap();
+        ON_HOLD_BUSY.with(|h| *h.borrow_mut() = Some(Box::new(move || drop(probe))));
+        hold_exclusive(state, "work").expect("taken once the probe let go");
     }
 
     /// D17: a removal that runs between `hold` opening the lock file and locking it wins: the

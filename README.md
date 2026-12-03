@@ -780,7 +780,8 @@ into `+N`; a tab at 90 % or more then shows `!` after its number (`2!`), in the 
   (and `/ai usage` says it), the tab menu and the welcome screen's accounts list show the
   newest reading of each account, and the automatic switch reads the same shared state, as it
   stands then, when it picks the next account. A reading ten minutes
-  old or more carries its time (`as of 14:05`); a window whose reset has passed reads as reset,
+  old or more carries its time wherever it is shown (`as of 14:05`; in the tab label
+  `5h 42% wk 87% @14:05`); a window whose reset has passed reads as reset,
   never as its old percent.
 - Only sessions vr-ide starts report. claude gives its usage only to a status-line command named
   in its settings, its statusLine JSON does not say which account it is, and claude documents no

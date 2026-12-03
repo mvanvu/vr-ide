@@ -13,7 +13,7 @@ use ratatui::layout::Rect;
 use ratatui::text::Span;
 
 use super::limits::{self, Zone};
-use super::{accounts, switch, usage, usage_sync};
+use super::{accounts, switch, usage};
 use crate::app::{App, Focus};
 /// Cells between an account's name and its usage.
 const GAP: usize = 3;
@@ -214,12 +214,23 @@ pub fn open(app: &mut App, i: usize, at: (u16, u16)) {
     if !reports && !remote {
         rows.push(Row::Info(format!("{tool} does not report usage")));
     } else if !remote {
-        match s.usage.as_ref().filter(|u| has_windows(u)) {
-            Some(u) => rows.extend(
-                usage::window_texts(&u.at(now), now, zone)
-                    .into_iter()
-                    .map(Row::Info),
-            ),
+        match s
+            .usage
+            .as_ref()
+            .filter(|u| has_windows(u))
+            .map(|u| u.at(now))
+        {
+            Some(u) => {
+                rows.extend(
+                    usage::window_texts(&u, now, zone)
+                        .into_iter()
+                        .map(Row::Info),
+                );
+                // A reading ten minutes old or more says when it was read (AC-U2).
+                if let Some(when) = usage::old_reading(&u, s.usage_at, now, zone) {
+                    rows.push(Row::Info(app.tf("welcome.acct_as_of", &[("when", &when)])));
+                }
+            }
             None => rows.push(Row::Info("no usage reported yet".into())),
         }
     }
@@ -284,7 +295,7 @@ pub fn open(app: &mut App, i: usize, at: (u16, u16)) {
 /// A6), the newest read of any session of the account (D-WS2-10): the tab's own report for its
 /// account unless the shared state (D92, from any window or an earlier run) holds a newer one,
 /// else that record, else the last report any tab of this run had on it; with its time once it
-/// is older than [`usage_sync::OLD_AFTER`] (AC-U2). Else its limit, else that none is known.
+/// is older than [`super::usage_sync::OLD_AFTER`] (AC-U2). Else its limit, else that none is known.
 fn account_usage(
     app: &App,
     s: &super::AiSession,
@@ -317,14 +328,7 @@ fn account_usage(
     {
         // A window that reset since reads 0 % whatever its age; only a reading still in its
         // window carries the time it was read.
-        let live = [u.five_hour, u.seven_day]
-            .into_iter()
-            .flatten()
-            .any(|w| w.resets_at.is_some());
-        if let Some(t) = at.filter(|t| live && now - t >= usage_sync::OLD_AFTER) {
-            // The date too once it is a day or more back, as the welcome's accounts block says it.
-            let from = if now - t >= 86_400 { t - 86_400 } else { now };
-            let when = usage::reset_clock(t, from, zone);
+        if let Some(when) = usage::old_reading(u, *at, now, zone) {
             text.push_str(&format!(
                 " ({})",
                 app.tf("welcome.acct_as_of", &[("when", &when)])
@@ -399,6 +403,9 @@ fn open_remove(app: &mut App, i: usize, at: (u16, u16)) {
     if all.is_empty() {
         return;
     }
+    // An exited login tab lets go of its account first, as the removal itself does: its hold
+    // would leave the account out of the list.
+    crate::commands::terminal::release_login_holds(app);
     let names: Vec<String> = all
         .into_iter()
         .filter(|n| super::account_busy(app, n).is_none())

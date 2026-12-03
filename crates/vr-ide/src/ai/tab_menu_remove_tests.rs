@@ -71,7 +71,7 @@ fn accounts_in_use_here_or_in_another_window_are_not_offered() {
     assert!(app.dialog.is_none());
     assert_eq!(
         notices(&app).last().unwrap(),
-        "Not removed: home is in use by a session in another vr-ide window; close it there first"
+        "Not removed: home is in use by another session (in this or another vr-ide window); close it first"
     );
     crate::ai::answer_remove_account(&mut app, "home");
     assert!(state.join("accounts/home").is_dir(), "nothing deleted");
@@ -117,4 +117,24 @@ fn in_use_probes_without_keeping_the_lock() {
     accounts::hold_exclusive(state, "work").unwrap();
     assert!(!accounts::in_use(state, "nope"));
     assert!(!accounts::in_use(state, "../x"));
+}
+
+/// An exited login tab still holds its account until it is let go: the remove list lets it go
+/// first, as the removal does, so the account is offered.
+#[test]
+fn an_exited_login_tab_does_not_keep_its_account_off_the_list() {
+    let d = tempfile::tempdir().unwrap();
+    let state = d.path().join(".state");
+    std::fs::create_dir(&state).unwrap();
+    let (mut app, _) = crate::app_tests::test_app(d.path());
+    app.ai.state_dir = Some(state.clone());
+    for name in ["alt", "work"] {
+        accounts::create(&state, "claude", name).unwrap();
+    }
+    app.ai.sessions = vec![session(Some("work"))];
+    let mut login = TermTab::fake(Grid::default(), "claude", TermStatus::Exited(0));
+    login.login = Some(("alt".into(), accounts::hold(&state, "alt").unwrap()));
+    app.terminal.tabs.push(login);
+    assert_eq!(remove_list(&mut app, 0), Some(vec!["alt".to_string()]));
+    assert!(app.terminal.tabs.iter().all(|t| t.login.is_none()));
 }

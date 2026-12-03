@@ -184,6 +184,11 @@ pub struct AiSession {
     /// When `usage` was read (unix seconds): its own report, or the record it took. `None`:
     /// not read here (set by hand), never replaced by a record.
     pub(crate) usage_at: Option<i64>,
+    /// What its own last valid report said, whatever `usage` shows now: a new report is
+    /// compared with this, so claude re-running its statusLine with its last-known windows
+    /// (a mode or model change, a redraw) neither brings back its older numbers over the
+    /// account's newer record nor makes them look newer ([`read_usage`]).
+    pub(crate) own_report: Option<usage::Usage>,
     /// The current run sent a valid report: its first one is acted on even when it says what
     /// `usage` already holds (a run started by id is seeded with that id).
     pub(crate) run_reported: bool,
@@ -249,6 +254,7 @@ impl AiSession {
             usage_file: None,
             usage: None,
             usage_at: None,
+            own_report: None,
             run_reported: false,
             usage_poll: Default::default(),
             usage_files: None,
@@ -1576,18 +1582,42 @@ pub(crate) fn read_usage(app: &mut App, now: std::time::Instant) -> bool {
         if let Some(u) = read {
             // The run reports: a conversation resumed by id was found.
             s.switch.unconfirmed = false;
-            // Its own read is the newest of its account until another session's record is
-            // newer ([`usage_sync::apply`]).
-            s.usage_at = Some(wall);
-            if s.usage.as_ref() != Some(&u) || !s.run_reported {
-                s.run_reported = true;
+            let first = !s.run_reported;
+            // claude rewrites the report on every statusLine run, also with no new answer from
+            // the provider: the same report again changes nothing, not even its time, so the
+            // account's newer record from another session stays or still comes.
+            if !first && s.own_report.as_ref() == Some(&u) {
+                continue;
+            }
+            let windows = |u: &usage::Usage| (u.five_hour, u.seven_day);
+            let has = u.five_hour.is_some() || u.seven_day.is_some();
+            let new_windows =
+                has && (first || s.own_report.as_ref().map(windows) != Some(windows(&u)));
+            s.run_reported = true;
+            s.own_report = Some(u.clone());
+            let shown = if new_windows {
+                // Its own read is the newest of its account until another session's record
+                // is newer ([`usage_sync::apply`]).
+                s.usage_at = Some(wall);
+                u
+            } else {
+                // Only its id or model changed, or it reports no window yet: the windows
+                // shown, perhaps the account's newer record, stay with their time.
+                let cur = s.usage.clone().unwrap_or_default();
+                usage::Usage {
+                    five_hour: cur.five_hour,
+                    seven_day: cur.seven_day,
+                    ..u
+                }
+            };
+            if s.usage.as_ref() != Some(&shown) || first {
                 // Kept past a switch or a close: the tab menu's last known usage (AC-13).
-                if (u.five_hour.is_some() || u.seven_day.is_some())
+                if (shown.five_hour.is_some() || shown.seven_day.is_some())
                     && let Some(key) = limits::state_key(&s.tool, s.account.as_deref())
                 {
-                    p.account_usage.insert(key, u.clone());
+                    p.account_usage.insert(key, shown.clone());
                 }
-                s.usage = Some(u);
+                s.usage = Some(shown);
                 reported.push(i);
             }
         }
@@ -2274,8 +2304,8 @@ fn login_tab(
 }
 
 /// Why account `name` cannot be removed now: sessions are open on it (running or not; names are
-/// unique across tools), its login runs in a terminal tab (SEC-37), or a session of another
-/// vr-ide window holds it (D-WS2-11).
+/// unique across tools), its login runs in a terminal tab (SEC-37), or another session holds it,
+/// in another vr-ide window or not on a tab of this one (D-WS2-11).
 pub(crate) fn account_busy(app: &App, name: &str) -> Option<String> {
     if let Some(at) = app
         .terminal
@@ -2311,7 +2341,8 @@ pub(crate) fn account_busy(app: &App, name: &str) -> Option<String> {
             ));
         }
     }
-    // D-WS2-11: a session of another vr-ide window holds the account (D17); refused before the
+    // D-WS2-11: another session holds the account (D17): one of another vr-ide window, or one of
+    // this window that no tab shows on it (a switch moving to it, a team); refused before the
     // question, so nothing is asked that the removal would refuse.
     app.ai
         .state_dir

@@ -65,11 +65,9 @@ fn other_window_reports(state: &std::path::Path, key: &str, five: f64, week: f64
     .unwrap();
 }
 
-/// AC-U1 (the user's report, 11:53): tab 1 runs on `work` and read its own report two minutes
-/// ago; a session on `work` in another vr-ide window reported since. The tab, `/ai usage` and
-/// the next read show the other session's numbers; the tab's own id and model stay. Before
-/// D-WS2-10 nothing read the shared record back into a tab: it kept 20 % until its own claude
-/// reported again.
+/// AC-U1: tab 1 runs on `work` and read its own report two minutes ago; a session on `work` in
+/// another vr-ide window reported since. The tab, `/ai usage` and the next read show the other
+/// session's numbers; the tab's own id and model stay.
 #[test]
 fn a_report_from_another_window_reaches_this_tab() {
     let mut e = setup(&["work"]);
@@ -216,4 +214,130 @@ fn the_sync_writes_nothing() {
     assert_eq!(std::fs::read(&file).unwrap(), before);
     assert_eq!(names(&e.state), listed);
     assert_eq!(names(&e.state.join("accounts/work")), inside);
+}
+
+/// The tab's own claude writes its statusLine report as the helper does: a new file renamed over
+/// the old one, so every run of the statusLine is a new file, also when it says the same.
+fn own_report(path: &std::path::Path, model: &str, five: f64, week: f64, now: i64) {
+    let body = format!(
+        r#"{{"session_id":"{ID}","model":{{"display_name":"{model}"}},"rate_limits":{{"five_hour":{{"used_percentage":{five},"resets_at":{}}},"seven_day":{{"used_percentage":{week},"resets_at":{}}}}}}}"#,
+        now + 3600,
+        now + 3 * 86_400
+    );
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, body).unwrap();
+    std::fs::rename(&tmp, path).unwrap();
+}
+
+/// A claude tab on `work` that read its own report (50 %) five minutes ago.
+fn tab_with_own_report(e: &mut Env, now: i64, t: Instant) -> PathBuf {
+    let path = e.state.parent().unwrap().join("report.json");
+    let mut s = session("claude", Some("work"));
+    s.usage_file = Some(path.clone());
+    e.app.ai.sessions.push(s);
+    own_report(&path, "Opus 5.5", 50.0, 20.0, now);
+    assert!(crate::ai::read_usage(&mut e.app, t));
+    assert_eq!(
+        e.app.ai.sessions[0].usage.as_ref().unwrap().five_hour,
+        window(50.0, now + 3600)
+    );
+    e.app.ai.sessions[0].usage_at = Some(now - 300);
+    path
+}
+
+/// AC-U1: claude runs its statusLine again with its last-known windows (a mode or model change,
+/// a redraw) and no new answer. That report never takes back the account's newer reading the
+/// tab shows, nor gives its old numbers a newer time; a model change updates the model only and
+/// writes nothing to the account's record (USER-7); a new answer is the newest reading again.
+#[test]
+fn the_tabs_unchanged_report_never_takes_back_a_newer_reading() {
+    let mut e = setup(&["work"]);
+    let now = usage::now_secs();
+    let t = Instant::now();
+    let path = tab_with_own_report(&mut e, now, t);
+    other_window_reports(&e.state, "claude/work", 70.0, 40.0, now - 100);
+    assert!(tick(&mut e.app, t));
+    let newer = window(70.0, now - 100 + 3600);
+    let five = |e: &Env| e.app.ai.sessions[0].usage.as_ref().unwrap().five_hour;
+    assert_eq!(five(&e), newer);
+    own_report(&path, "Opus 5.5", 50.0, 20.0, now);
+    let later = |s: u64| t + std::time::Duration::from_secs(s);
+    assert!(!crate::ai::read_usage(&mut e.app, later(5)));
+    assert_eq!(five(&e), newer, "the same report again changes nothing");
+    assert_eq!(e.app.ai.sessions[0].usage_at, Some(now - 100));
+    own_report(&path, "Sonnet 5", 50.0, 20.0, now);
+    crate::ai::read_usage(&mut e.app, later(10));
+    let u = e.app.ai.sessions[0].usage.clone().unwrap();
+    assert_eq!(u.model.as_deref(), Some("Sonnet 5"));
+    assert_eq!(u.five_hour, newer, "the windows stay");
+    assert_eq!(e.app.ai.sessions[0].usage_at, Some(now - 100));
+    let record = limits::load_state(&e.state)["claude/work"].usage.unwrap();
+    assert_eq!((record.five_hour, record.as_of), (newer, now - 100));
+    e.app.ai.usage_sync.next_read = None;
+    tick(&mut e.app, later(10));
+    assert_eq!(five(&e), newer);
+    own_report(&path, "Sonnet 5", 72.0, 41.0, now);
+    assert!(crate::ai::read_usage(&mut e.app, later(15)));
+    assert_eq!(five(&e), window(72.0, now + 3600), "a new answer");
+}
+
+/// AC-U1: the same report rewritten just before the next read of the shared state does not make
+/// the tab's older reading look newer: the account's newer record still comes.
+#[test]
+fn the_tabs_unchanged_report_never_holds_back_a_newer_reading() {
+    let mut e = setup(&["work"]);
+    let now = usage::now_secs();
+    let t = Instant::now();
+    let path = tab_with_own_report(&mut e, now, t);
+    other_window_reports(&e.state, "claude/work", 70.0, 40.0, now - 100);
+    own_report(&path, "Opus 5.5", 50.0, 20.0, now);
+    let later = t + std::time::Duration::from_secs(5);
+    assert!(!crate::ai::read_usage(&mut e.app, later));
+    assert_eq!(e.app.ai.sessions[0].usage_at, Some(now - 300));
+    assert!(tick(&mut e.app, later));
+    assert_eq!(
+        e.app.ai.sessions[0].usage.as_ref().unwrap().five_hour,
+        window(70.0, now - 100 + 3600)
+    );
+}
+
+/// AC-U2: a reading twenty minutes old, taken by a tab with no usage yet, carries the time it
+/// was read in the tab label, the tab menu's top rows and `/ai usage`; a fresh one in none.
+#[test]
+fn a_reading_ten_minutes_old_shows_its_time_everywhere() {
+    use crate::ai::tab_menu::Row;
+    let mut e = setup(&["work"]);
+    let now = usage::now_secs();
+    e.app.ai.sessions.push(session("claude", Some("work")));
+    e.app.ai.active = 0;
+    other_window_reports(&e.state, "claude/work", 40.0, 30.0, now - 1200);
+    assert!(tick(&mut e.app, Instant::now()));
+    let when = usage::reset_clock(now - 1200, now, Zone::local());
+    let label = |app: &App| crate::ui::ai_view::tab_bar(app, 200).tabs[0].label.clone();
+    assert!(
+        label(&e.app).contains(&format!("30% @{when}")),
+        "{}",
+        label(&e.app)
+    );
+    usage::show(&mut e.app, "").unwrap();
+    let said = crate::slash_tests::notices(&e.app);
+    assert!(
+        said.contains(&format!("claude@work (as of {when}): 5-hour 40% (resets ")),
+        "{said}"
+    );
+    let as_of = Row::Info(format!("as of {when}"));
+    crate::ai::tab_menu::open(&mut e.app, 0, (0, 0));
+    assert!(e.app.ai.menu.as_ref().unwrap().rows.contains(&as_of));
+    crate::ai::tab_menu::close(&mut e.app);
+    other_window_reports(&e.state, "claude/work", 45.0, 31.0, now - 5);
+    e.app.ai.usage_sync.next_read = None;
+    assert!(tick(&mut e.app, Instant::now()));
+    assert!(!label(&e.app).contains('@'), "{}", label(&e.app));
+    crate::ai::tab_menu::open(&mut e.app, 0, (0, 0));
+    let rows = &e.app.ai.menu.as_ref().unwrap().rows;
+    assert!(
+        !rows
+            .iter()
+            .any(|r| matches!(r, Row::Info(t) if t.starts_with("as of")))
+    );
 }

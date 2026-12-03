@@ -1765,12 +1765,17 @@ pub(crate) fn known(app: &App) -> BTreeMap<String, AccountState> {
 /// account's limit, unless this session is at its limit now or the limit is sticky (not one the
 /// windows show). At most one locked update per run for each. Its usage windows, when they
 /// changed, become the account's last usage (D92), kept until written like any other record.
+/// The report is the session's own ([`super::AiSession::own_report`]), not a record of another
+/// session it shows, which is that session's to write.
 pub(crate) fn on_report(app: &mut App, i: usize) {
     let Some(state) = app.ai.state_dir.clone() else {
         return;
     };
     let s = &mut app.ai.sessions[i];
-    let (Some(key), Some(u)) = (state_key(&s.tool, s.account.as_deref()), &s.usage) else {
+    let (Some(key), Some(u)) = (
+        state_key(&s.tool, s.account.as_deref()),
+        s.own_report.as_ref().or(s.usage.as_ref()),
+    ) else {
         return;
     };
     // The run works from its first report with an id, whether or not that reaches the file.

@@ -1558,8 +1558,14 @@ fn ai_usage_report_keeps_the_accounts_last_usage() {
     // A6 review: a report that moves a window by a fraction of a percent (the shown 63% stays)
     // is not written again; one that changes the shown percent is.
     let mut report = |pct: f64| {
-        let u = app.ai.sessions[0].usage.as_mut().unwrap();
-        u.five_hour.as_mut().unwrap().used_percentage = pct;
+        // A new report: the session's own, which `on_report` records.
+        let s = &mut app.ai.sessions[0];
+        for u in [s.usage.as_mut(), s.own_report.as_mut()]
+            .into_iter()
+            .flatten()
+        {
+            u.five_hour.as_mut().unwrap().used_percentage = pct;
+        }
         crate::ai::limits::on_report(&mut app, 0);
         crate::ai::limits::load_state(&state)["claude/default"]
             .usage
@@ -1607,8 +1613,14 @@ fn usage_samples_reach_the_run_log() {
     assert_eq!((tool.as_str(), account.as_deref()), ("claude", None));
     assert_eq!(*five_hour, Some(63.0));
     let report = |app: &mut App, pct: f64| {
-        let u = app.ai.sessions[0].usage.as_mut().unwrap();
-        u.five_hour.as_mut().unwrap().used_percentage = pct;
+        // A new report: the session's own, which `on_report` records.
+        let s = &mut app.ai.sessions[0];
+        for u in [s.usage.as_mut(), s.own_report.as_mut()]
+            .into_iter()
+            .flatten()
+        {
+            u.five_hour.as_mut().unwrap().used_percentage = pct;
+        }
         crate::ai::limits::on_report(app, 0);
     };
     report(&mut app, 63.4);
