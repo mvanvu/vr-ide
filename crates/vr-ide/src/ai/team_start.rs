@@ -193,6 +193,12 @@ pub(super) fn command(app: &mut App, _: CmdArgs) -> CmdResult {
 /// accounts, like the picker of `/ai`. A workspace with two folders or none asks for the folder
 /// first. Otherwise the start goes straight to the copy check.
 pub fn start(app: &mut App, arg: &str) -> Result<(), String> {
+    start_at(app, arg, Instant::now())
+}
+
+/// [`start`] at `now`, the time the event loop passes its other steps: a promote of the focused
+/// tab judges that tab's idle point on the same clock its screen reads were taken on.
+pub(crate) fn start_at(app: &mut App, arg: &str, now: Instant) -> Result<(), String> {
     // place: local-only (SEC-O13); checked first, before the picker or any plugin source.
     // The team runs on this machine only (plan ssh-ws §3): refused while an SSH workspace is
     // the active place, with the table's own notice, before any picker or check.
@@ -241,7 +247,7 @@ pub fn start(app: &mut App, arg: &str) -> Result<(), String> {
         if plugin_source(app).is_none() {
             return Err(no_source());
         }
-        super::switch::to_team(app, i, Instant::now())?;
+        super::switch::to_team(app, i, now)?;
         return Ok(());
     }
     // With accounts, a start names one (D63): never claude's own config by omission.
