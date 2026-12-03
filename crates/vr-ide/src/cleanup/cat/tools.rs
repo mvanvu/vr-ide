@@ -27,8 +27,8 @@ use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
 use super::{
-    Category, Cx, Item, Listing, Outcome, ProbeErr, Row, ToolEnv, act_halting, display, listed,
-    log_listings, preselected, probe_for, probe_stderr_for, resolve,
+    Category, Cx, Item, Listing, Moment, Outcome, ProbeErr, Reading, Row, ToolEnv, act_halting,
+    display, free_reading, listed, log_listings, preselected, probe_for, probe_stderr_for, resolve,
 };
 use crate::cleanup::fsx::{self, WalkOpts};
 use crate::cleanup::log::{Log, quote_argv};
@@ -858,6 +858,10 @@ impl Category for Tools {
     fn clean(&self, cx: &Cx, item: &Item, th: &mut Throttle, log: &mut Log) -> Outcome {
         Caches::system().clean(cx, item, th, log)
     }
+
+    fn reading(&self, cx: &Cx, item: &Item, deadline: Instant, when: Moment) -> Option<Reading> {
+        Caches::system().reading(cx, item, deadline, when)
+    }
 }
 
 impl Category for Caches {
@@ -1021,6 +1025,21 @@ impl Category for Caches {
             &format!("{}: result: {end:?}{freed}", item.category),
         );
         end
+    }
+
+    /// Free space where the cache is: at the parent of the folder the scan sized (a tool may
+    /// remove the folder itself), or for cargo, which names no folder, where its home is
+    /// ([`free_reading`]: after the removal, once that file system committed what was deleted).
+    fn reading(&self, cx: &Cx, item: &Item, _: Instant, when: Moment) -> Option<Reading> {
+        let t = tool(item.category)?;
+        let at = match key_parts(&item.key).1 {
+            Some(folder) => Path::new(folder)
+                .parent()
+                .filter(|p| p.is_absolute())?
+                .to_path_buf(),
+            None => Self::free_path(cx, t)?,
+        };
+        free_reading(cx, &at, when)
     }
 }
 
@@ -1394,6 +1413,65 @@ exit 0
         assert!(rig.actions().is_empty());
         let log = rig.log_text();
         assert!(log.contains("npm_cache: scan: 1 item(s)"), "{log}");
+    }
+
+    /// AC-D3: a tool cache's reading is free space where its cache is (cargo: its home), and
+    /// reading runs no tool; gradle (never removed) and a missing reading are not measured.
+    #[test]
+    fn the_reading_of_a_tool_cache_is_free_space_and_runs_no_tool() {
+        let rig = Rig::new();
+        rig.fixtures();
+        let l = rig.scan();
+        let before = rig.lines("argv.log").len();
+        let now = Instant::now();
+        *rig.probes.free.lock().unwrap() = Some(5 << 30);
+        let ids = [
+            CARGO_REGISTRY,
+            GO_CACHE,
+            PIP_CACHE,
+            NPM_CACHE,
+            PNPM_STORE,
+            YARN_CACHE,
+        ];
+        for when in [Moment::Before, Moment::After] {
+            for id in ids {
+                assert_eq!(
+                    rig.tools.reading(&rig.cx(), one(&l, id), now, when),
+                    Some(Reading::Free(5 << 30)),
+                    "{id} {when:?}"
+                );
+            }
+        }
+        // Review DC M2 and re-check nit: only the reading after the removal first lets that
+        // file system commit (btrfs, ZFS), at the cache folder's parent.
+        let commits = rig.probes.commits.lock().unwrap().clone();
+        assert_eq!(commits.len(), ids.len(), "{commits:?}");
+        assert!(commits.iter().all(|p| p.is_absolute()), "{commits:?}");
+        let pip = one(&l, PIP_CACHE);
+        let pip_dir = key_parts(&pip.key).1.map(Path::new).and_then(Path::parent);
+        assert!(
+            pip_dir.is_none_or(|d| commits.iter().any(|p| p == d)),
+            "{commits:?}"
+        );
+        let after = Moment::After;
+        assert_eq!(
+            rig.tools.reading(&rig.cx(), one(&l, GRADLE), now, after),
+            None
+        );
+        // Review DC re-check: after Stop no commit and no reading (Stop never waits for one).
+        rig.ctx.stop.store(true, Ordering::Relaxed);
+        assert_eq!(
+            rig.tools.reading(&rig.cx(), one(&l, PIP_CACHE), now, after),
+            None
+        );
+        assert_eq!(rig.probes.commits.lock().unwrap().len(), ids.len());
+        rig.ctx.stop.store(false, Ordering::Relaxed);
+        *rig.probes.free.lock().unwrap() = None;
+        assert_eq!(
+            rig.tools.reading(&rig.cx(), one(&l, PIP_CACHE), now, after),
+            None
+        );
+        assert_eq!(rig.lines("argv.log").len(), before, "no tool ran");
     }
 
     /// D218 (the view's age column): a walked cache carries the age of its newest change (the

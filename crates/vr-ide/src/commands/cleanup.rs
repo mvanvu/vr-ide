@@ -1,5 +1,5 @@
-//! Disk Cleanup (02_plan-cleanup.md §3, D129, AC-C1', AC-C3): the `cleanup.open` command, the
-//! view's state and the two passes it starts on worker threads.
+//! Disk Cleanup (02_plan-cleanup.md §3, D129, AC-C1', AC-C3, D-WS2-7, AC-D1..D4): the
+//! `cleanup.open` command, the view's state and the two passes it starts on worker threads.
 //!
 //! vr-ide code decides every step (USER-13): the scan lists what the categories found
 //! (`off` never, `auto` checked, `ask` unchecked, blocked rows never checkable); nothing is
@@ -7,6 +7,14 @@
 //! not checked by default; the confirmed run removes exactly the items that dialog listed,
 //! one at a time, each through its category with the command the view showed, inside the
 //! run's time box and the engine's throttle, logged before and after.
+//!
+//! **Clean all** (D-WS2-7) takes every item that can be checked, whatever is checked: the
+//! regenerable ones (preselected, `auto`, D128) first, then those that may hold data (`ask`).
+//! It always asks once first (D129), with the count and the total size, Cancel selected; when
+//! some may hold data the dialog also names each of them with its size and offers only the
+//! regenerable ones. Each item's freed size is measured around its removal
+//! ([`cat::Category::reading`]), never taken from the estimate, and never more than the item
+//! holds.
 //!
 //! Both passes take the per-user run lock (one cleanup pass per user across windows, SEC-C5),
 //! run at nice 19 / idle IO and do every file and process step off the UI thread; the UI
@@ -28,7 +36,9 @@ use ratatui::layout::Rect;
 use super::dialog::DialogAction;
 use super::registry::{CmdArgs, CmdResult, CommandSpec};
 use crate::app::{App, Focus, NoticeLevel};
-use crate::cleanup::cat::{self, Category, Cx, Item, Listing, Outcome, Owner, Row, ToolEnv};
+use crate::cleanup::cat::{
+    self, Category, Cx, Item, Listing, Moment, Outcome, Owner, Reading, Row, ToolEnv,
+};
 use crate::cleanup::probe::{Clock, Probes};
 use crate::cleanup::throttle::{Flow, Gate};
 use crate::cleanup::{self as engine, Ctx, fsx, lock, log, prio};
@@ -119,6 +129,8 @@ pub struct Entry {
     pub checked: bool,
     /// Set for the items of the confirmed run.
     pub mark: Option<Mark>,
+    /// What its removal really freed, measured around it (AC-D3); None: not measured (yet).
+    pub freed: Option<u64>,
 }
 
 impl Entry {
@@ -143,6 +155,7 @@ pub enum Hit {
     /// An item row (index in [`View::entries`] order).
     Item(usize),
     Clean,
+    CleanAll,
     Rescan,
     Stop,
     Close,
@@ -159,8 +172,19 @@ enum Msg {
     Listed(Vec<Listing>, Flow),
     ScanDone(PathBuf),
     Start(usize, Flow),
-    Ended(usize, Outcome),
+    /// Run item `.0` ended with `.1`; `.2` is what it freed, measured (None: not measured).
+    Ended(usize, Outcome, Option<u64>),
     RunDone(PathBuf),
+}
+
+/// What a run freed, measured (AC-D3).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Freed {
+    pub bytes: u64,
+    /// Run items with a measured freed size.
+    pub measured: usize,
+    /// Removed items whose freed size could not be measured.
+    pub unmeasured: usize,
 }
 
 struct Worker {
@@ -173,6 +197,8 @@ struct Worker {
 pub struct View {
     pub phase: Phase,
     pub groups: Vec<Group>,
+    /// Category ids the running scan has not reported yet (shown "measuring…", AC-D1).
+    pub measuring: Vec<&'static str>,
     /// Leftovers of earlier removals ("pending removal"), finished by the next run.
     pub pending: Vec<String>,
     /// The highlighted item (index in [`View::entries`] order).
@@ -209,6 +235,7 @@ impl View {
         View {
             phase: Phase::Scanning(0, seams.cats.len()),
             groups: Vec::new(),
+            measuring: Vec::new(),
             pending: Vec::new(),
             cursor: 0,
             scroll: 0,
@@ -255,6 +282,39 @@ impl View {
             .filter(|e| e.checked && e.checkable())
             .map(|e| e.item.clone())
             .collect()
+    }
+
+    /// Every item that can be checked, in list order: what the total line sums and Clean all
+    /// takes (a blocked row never counts, AC-D1).
+    pub fn cleanable(&self) -> Vec<Item> {
+        self.entries()
+            .filter(|e| e.checkable())
+            .map(|e| e.item.clone())
+            .collect()
+    }
+
+    /// Clean all's items (D-WS2-7, D128): the regenerable ones (checked by default) and the
+    /// ones that may hold data (unchecked by default), each in list order; the run takes the
+    /// first group first, so a Stop or the run's time box leaves the data-holding ones.
+    pub fn clean_all(&self) -> (Vec<Item>, Vec<Item>) {
+        self.cleanable().into_iter().partition(|i| i.selected)
+    }
+
+    /// What the run freed so far, measured.
+    pub fn freed(&self) -> Freed {
+        let mut f = Freed::default();
+        for &(g, e) in &self.run {
+            let entry = &self.groups[g].entries[e];
+            match entry.freed {
+                Some(b) => {
+                    f.bytes = f.bytes.saturating_add(b);
+                    f.measured += 1;
+                }
+                None if entry.mark == Some(Mark::Ended(Outcome::Done)) => f.unmeasured += 1,
+                None => {}
+            }
+        }
+        f
     }
 
     /// Items can be checked and the run started.
@@ -330,6 +390,7 @@ impl View {
                         checked: item.selected && item.blocked.is_none(),
                         item,
                         mark: None,
+                        freed: None,
                     })
                     .collect(),
                 not_measured: false,
@@ -344,23 +405,14 @@ impl View {
         self.groups.push(group);
     }
 
-    /// The run's progress: (items ended, items in the run, bytes of the removed ones, any of
-    /// them an estimate).
-    pub fn progress(&self) -> (usize, usize, u64, bool) {
-        let mut ended = 0;
-        let mut freed = 0u64;
-        let mut estimate = false;
-        for &(g, e) in &self.run {
-            let entry = &self.groups[g].entries[e];
-            if let Some(Mark::Ended(o)) = &entry.mark {
-                ended += 1;
-                if *o == Outcome::Done {
-                    freed = freed.saturating_add(entry.item.bytes);
-                    estimate |= entry.item.up_to || size_unknown(&entry.item);
-                }
-            }
-        }
-        (ended, self.run.len(), freed, estimate)
+    /// The run's progress: (items ended, items in the run).
+    pub fn progress(&self) -> (usize, usize) {
+        let ended = self
+            .run
+            .iter()
+            .filter(|&&(g, e)| matches!(self.groups[g].entries[e].mark, Some(Mark::Ended(_))))
+            .count();
+        (ended, self.run.len())
     }
 
     /// The run item now running.
@@ -374,7 +426,7 @@ impl View {
 
 /// A docker row listed without a measured size (DC3: bytes 0) shows "size unknown".
 pub fn size_unknown(item: &Item) -> bool {
-    item.bytes == 0 && cat::owner(item.category) == Some(Owner::Docker)
+    cat::size_unknown(item)
 }
 
 /// The size column of an item: "size unknown", "up to 1.2 GiB" or "1.2 GiB".
@@ -406,6 +458,28 @@ pub fn items_size(lang: Lang, items: &[Item]) -> String {
     let bytes = items.iter().fold(0u64, |a, i| a.saturating_add(i.bytes));
     let estimate = items.iter().any(|i| i.up_to || size_unknown(i));
     total_text(lang, bytes, estimate)
+}
+
+/// "1 item" / "5 items".
+pub fn count_text(lang: Lang, n: usize) -> String {
+    i18n::pick(
+        n,
+        i18n::t(lang, "cleanup.items_one").to_string(),
+        i18n::tf(lang, "cleanup.items", &[("count", &n)]),
+    )
+}
+
+/// A measured freed size (AC-D3): the size; "at least …" when some removed item could not be
+/// measured; "not measured" when none could.
+pub fn freed_text(lang: Lang, f: Freed) -> String {
+    let size = engine::janitor::size_label(f.bytes);
+    if f.unmeasured == 0 {
+        size
+    } else if f.measured == 0 {
+        i18n::t(lang, "cleanup.freed_unknown").to_string()
+    } else {
+        i18n::tf(lang, "cleanup.at_least", &[("size", &size)])
+    }
 }
 
 /// The age column of an item (D218): "< 1 h", "5 h" under two days, then "12 d"; None when
@@ -588,6 +662,7 @@ fn spawn(
 /// (Re)starts the scan: the list is read again from nothing.
 fn start_scan(app: &mut App) {
     let finishing = app.cleanup_ui.finishing.is_some();
+    let settings = app.settings.cleanup.clone();
     let Some(view) = app.cleanup_ui.view.as_mut() else {
         return;
     };
@@ -596,6 +671,14 @@ fn start_scan(app: &mut App) {
     }
     view.phase = Phase::Scanning(0, view.seams.cats.len());
     view.groups.clear();
+    // Every category the scan will look at reads "measuring…" until it has reported.
+    view.measuring = view
+        .seams
+        .cats
+        .iter()
+        .flat_map(|c| c.ids().iter().copied())
+        .filter(|id| cat::listed(settings.mode(id)))
+        .collect();
     view.pending.clear();
     view.run.clear();
     view.cursor = 0;
@@ -661,6 +744,71 @@ pub fn ask_confirm(app: &mut App) {
     d.selected = 1;
     d.note = Some(i18n::t(lang, "cleanup.confirm_note").to_string());
     app.open_dialog(DialogWidget::Confirm(d), DialogAction::CleanupRun(items));
+}
+
+/// "Clean all" (D-WS2-7, AC-D2, D129): every item that can be checked, checked or not, after
+/// one dialog with their count and total size: Remove all / Cancel, Cancel first, so a stray
+/// `c` or Enter removes nothing. When some may hold data (unchecked by default, D128) it also
+/// names each of them with its size and offers "Only the regenerable ones" between the two.
+pub fn ask_clean_all(app: &mut App) {
+    let lang = app.lang();
+    let Some(view) = app.cleanup_ui.view.as_ref() else {
+        return;
+    };
+    if !view.editable() {
+        return;
+    }
+    let (regenerable, data) = view.clean_all();
+    if regenerable.is_empty() && data.is_empty() {
+        app.info(app.t("cleanup.nothing_to_clean"));
+        return;
+    }
+    let all: Vec<Item> = regenerable.iter().chain(&data).cloned().collect();
+    let mut message = i18n::tf(
+        lang,
+        "cleanup.all_message",
+        &[
+            ("items", &count_text(lang, all.len())),
+            ("size", &items_size(lang, &all)),
+        ],
+    );
+    if !data.is_empty() {
+        message.push('\n');
+        message.push_str(&i18n::tf(
+            lang,
+            "cleanup.all_data",
+            &[("size", &items_size(lang, &data))],
+        ));
+        // Every one of them, however many (as the selected-items dialog, D218).
+        for i in &data {
+            message.push_str(&format!(
+                "\n• {}: {} ({})",
+                category_name(lang, i.category),
+                item_label(lang, i),
+                size_text(lang, i)
+            ));
+        }
+    }
+    // "Only the regenerable ones" is a choice only beside data-holding rows; without it the
+    // dialog's action carries none, so its Cancel (second) runs nothing.
+    let regenerable = if data.is_empty() {
+        Vec::new()
+    } else {
+        regenerable
+    };
+    let mut buttons = vec![i18n::t(lang, "cleanup.all_remove")];
+    if !regenerable.is_empty() {
+        buttons.push(i18n::t(lang, "cleanup.all_regenerable"));
+    }
+    buttons.push(i18n::t(lang, "cleanup.cancel"));
+    let mut d = ConfirmDialog::new(i18n::t(lang, "cleanup.confirm_title"), message, &buttons);
+    // Cancel first: a stray Enter removes nothing.
+    d.selected = buttons.len() - 1;
+    d.note = Some(i18n::t(lang, "cleanup.confirm_note").to_string());
+    app.open_dialog(
+        DialogWidget::Confirm(d),
+        DialogAction::CleanupRunAll { all, regenerable },
+    );
 }
 
 /// The confirm dialog's Remove: runs exactly the items it listed.
@@ -856,6 +1004,12 @@ fn apply(app: &mut App, m: Msg) {
 /// Moves one message into the view; returns the notice it gives, if any.
 fn apply_to(view: &mut View, lang: Lang, m: Msg) -> Option<(NoticeLevel, String)> {
     let running = view.phase == Phase::Running;
+    if matches!(
+        m,
+        Msg::Busy | Msg::Failed(_) | Msg::ScanDone(_) | Msg::RunDone(_)
+    ) {
+        view.measuring.clear();
+    }
     match m {
         Msg::Busy if running => {
             clear_run(view);
@@ -881,7 +1035,15 @@ fn apply_to(view: &mut View, lang: Lang, m: Msg) -> Option<(NoticeLevel, String)
         Msg::Scanning(i, n) => view.phase = Phase::Scanning(i, n),
         Msg::Listed(listings, flow) => {
             view.flow = flow;
+            // The category this result belongs to has reported, its hidden and empty ids too.
+            if let Phase::Scanning(i, _) = view.phase
+                && let Some(c) = i.checked_sub(1).and_then(|k| view.seams.cats.get(k))
+            {
+                let ids = c.ids();
+                view.measuring.retain(|id| !ids.contains(id));
+            }
             for l in listings {
+                view.measuring.retain(|id| *id != l.id);
                 view.add_listing(l);
             }
         }
@@ -896,10 +1058,11 @@ fn apply_to(view: &mut View, lang: Lang, m: Msg) -> Option<(NoticeLevel, String)
                 view.groups[g].entries[e].mark = Some(Mark::Running);
             }
         }
-        Msg::Ended(i, outcome) => {
+        Msg::Ended(i, outcome, freed) => {
             if let Some(&(g, e)) = view.run.get(i) {
                 let entry = &mut view.groups[g].entries[e];
                 entry.mark = Some(Mark::Ended(outcome));
+                entry.freed = freed;
                 entry.checked = false;
             }
         }
@@ -922,6 +1085,7 @@ fn apply_to(view: &mut View, lang: Lang, m: Msg) -> Option<(NoticeLevel, String)
 fn clear_run(view: &mut View) {
     for &(g, e) in &view.run {
         view.groups[g].entries[e].mark = None;
+        view.groups[g].entries[e].freed = None;
     }
     view.run.clear();
 }
@@ -936,8 +1100,8 @@ fn summary(lang: Lang, view: &View, log: &std::path::Path) -> (String, bool) {
             _ => not_run += 1,
         }
     }
-    let (_, total, freed, estimate) = view.progress();
-    let size = total_text(lang, freed, estimate);
+    let (_, total) = view.progress();
+    let size = freed_text(lang, view.freed());
     let log = log.display().to_string();
     let mut text = i18n::tf(
         lang,
@@ -1038,6 +1202,7 @@ pub fn handle_key(app: &mut App, key: &KeyEvent) -> bool {
         KeyCode::Char('r') if !view.busy() => start_scan(app),
         KeyCode::Char('s') if view.busy() => view.stop(),
         KeyCode::Enter if view.editable() => ask_confirm(app),
+        KeyCode::Char('c') if view.editable() => ask_clean_all(app),
         KeyCode::Esc if view.busy() => {
             let scanning = matches!(view.phase, Phase::Scanning(..));
             view.stop();
@@ -1085,6 +1250,7 @@ pub fn handle_mouse(app: &mut App, ev: &MouseEvent) -> bool {
                     view.toggle(n);
                 }
                 Some(Hit::Clean) => ask_confirm(app),
+                Some(Hit::CleanAll) => ask_clean_all(app),
                 Some(Hit::Rescan) => start_scan(app),
                 Some(Hit::Stop) => view.stop(),
                 Some(Hit::Close) => close(app),
@@ -1227,7 +1393,16 @@ fn run_pass(
         env: &env,
     };
     let n = items.len();
+    // The reading after the previous item: the next item of the same category starts from it
+    // when it is a tool's own report (a docker `system df` costs seconds; free space is free
+    // to read again and may be another file system).
+    let mut carry: Option<(&'static str, Reading)> = None;
+    // Categories whose costly reading failed in this run: not read again (each failure can
+    // cost a probe's time limit, taken from the run's box).
+    let mut unread = vec![false; cats.len()];
     for (i, item) in items.iter().enumerate() {
+        let prev = carry.take();
+        let mut freed = None;
         let outcome = if !cat::listed(ctx.settings.mode(item.category)) || item.blocked.is_some() {
             // Turned off since the scan, or blocked: never run (D129, D168).
             Outcome::Refused(format!("{}: not cleanable now", item.category))
@@ -1257,19 +1432,77 @@ fn run_pass(
                     item.bytes
                 ),
             );
-            match cats.iter().find(|c| c.ids().contains(&item.category)) {
-                Some(c) => c.clean(&cx, item, &mut th, &mut log),
+            match cats.iter().position(|c| c.ids().contains(&item.category)) {
+                Some(k) => {
+                    let c = cats[k];
+                    // AC-D3: what went is measured around the removal, never the estimate.
+                    let before = match prev {
+                        Some((id, r @ Reading::Used(..))) if id == item.category => Some(r),
+                        _ => {
+                            reading_of(c, &mut unread[k], &cx, item, th.deadline(), Moment::Before)
+                        }
+                    };
+                    let end = c.clean(&cx, item, &mut th, &mut log);
+                    // Only an action that ran can have freed something: a refusal (the
+                    // command changed since the scan, …) or no time reads nothing, so what
+                    // other writers freed meanwhile is never called freed. After Stop no
+                    // reading is taken (`reading_of`): a stopped item reads "not measured".
+                    let ran = matches!(end, Outcome::Done | Outcome::Failed(_) | Outcome::Stopped);
+                    let after = if ran && before.is_some() {
+                        reading_of(c, &mut unread[k], &cx, item, th.deadline(), Moment::After)
+                    } else {
+                        None
+                    };
+                    freed = cat::freed(item, before.as_ref(), after.as_ref());
+                    carry = match (after, ran) {
+                        (Some(r), _) => Some((item.category, r)),
+                        // Nothing ran: the reading before still holds for the next item.
+                        (None, false) => before.map(|r| (item.category, r)),
+                        (None, true) => None,
+                    };
+                    end
+                }
                 None => Outcome::Refused(format!("{}: no such category", item.category)),
             }
         };
+        let measured = match freed {
+            Some(b) => format!(", freed {b} bytes (measured)"),
+            None => String::new(),
+        };
         log.line(
             engine::now_secs(),
-            &format!("view: result {}/{n}: {outcome:?}", i + 1),
+            &format!("view: result {}/{n}: {outcome:?}{measured}", i + 1),
         );
-        let _ = tx.send(Msg::Ended(i, outcome));
+        let _ = tx.send(Msg::Ended(i, outcome, freed));
     }
     log.line(engine::now_secs(), "view: run ends");
     let _ = tx.send(Msg::RunDone(log.path().to_path_buf()));
+}
+
+/// `c`'s reading of `item` `when`, unless `off` (its costly reading failed earlier in this run)
+/// or Stop came: Stop and quit never wait for a reading (quit waits only [`EXIT_WAIT`] for
+/// the run's last log lines), and a reading Stop cut measures nothing. A costly reading that
+/// fails on its own sets `off`.
+fn reading_of(
+    c: &dyn Category,
+    off: &mut bool,
+    cx: &Cx,
+    item: &Item,
+    deadline: std::time::Instant,
+    when: Moment,
+) -> Option<Reading> {
+    let stopped = || cx.ctx.stop.load(Ordering::Relaxed);
+    if *off || stopped() {
+        return None;
+    }
+    let r = c.reading(cx, item, deadline, when);
+    if stopped() {
+        return None;
+    }
+    if r.is_none() && c.costly_reading() {
+        *off = true;
+    }
+    r
 }
 
 #[cfg(test)]
