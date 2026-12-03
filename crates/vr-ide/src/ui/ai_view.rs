@@ -480,6 +480,8 @@ pub fn tab_bar(app: &App, width: u16) -> TabBar {
     }
     let names = [app.t("tabs.usage_5h"), app.t("tabs.usage_week")];
     let week_mark = app.t("tabs.usage_week_mark");
+    let now = ai::usage::now_secs();
+    let zone = ai::limits::Zone::local();
     let mut items: Vec<Item> = (0..p.sessions.len())
         .map(|i| Item {
             index: i,
@@ -490,10 +492,19 @@ pub fn tab_bar(app: &App, width: u16) -> TabBar {
             mark: p.sessions[i].attention.is_some(),
             active: i == p.active && !p.picker_active(),
             usage: p.sessions[i].usage.as_ref().and_then(|u| {
+                // A reading ten minutes old or more carries the time it was read, in every
+                // form (AC-U2): ` 5h 42% wk 87% @14:05`.
+                let age = ai::usage::old_reading(&u.at(now), p.sessions[i].usage_at, now, zone)
+                    .map(|when| format!(" @{when}"))
+                    .unwrap_or_default();
+                let aged = |mut s: ai::usage::Suffix| {
+                    s.text.push_str(&age);
+                    s
+                };
                 Some([
-                    ai::usage::usage_suffix(u, names)?,
-                    ai::usage::compact_suffix(u, names)?,
-                    ai::usage::one_window_suffix(u, week_mark)?,
+                    aged(ai::usage::usage_suffix(u, names)?),
+                    aged(ai::usage::compact_suffix(u, names)?),
+                    aged(ai::usage::one_window_suffix(u, week_mark)?),
                 ])
             }),
             warns: p.sessions[i]

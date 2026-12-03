@@ -844,6 +844,8 @@ queued = "{what}: chờ lệnh trước đó trên tệp này xong"
 wait_all_limited = "mọi tài khoản {tool} đều đã chạm giới hạn — tiếp tục lúc {when} trên {account}"
 wait_none_free = "không còn tài khoản {tool} nào dùng được — tiếp tục lúc {when} trên {account}"
 wait_after_switch = "tiếp tục lúc {when} trên {account}"
+remove_all_in_use = "mọi tài khoản {tool} đang được một phiên đang mở dùng; đóng phiên đó để xóa tài khoản"
+remove_in_use_other = "Không xóa: {name} đang được một phiên khác dùng (ở cửa sổ vr-ide này hoặc cửa sổ khác); hãy đóng phiên đó trước"
 
 [auto_clear]
 done = "{who}: đã xóa ngữ cảnh và tiếp tục"

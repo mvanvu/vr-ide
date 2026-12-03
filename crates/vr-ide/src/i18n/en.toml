@@ -849,6 +849,8 @@ queued = "{what}: waits for the earlier server call on this file"
 wait_all_limited = "all {tool} accounts are limited — continuing at {when} on {account}"
 wait_none_free = "no other {tool} account is free — continuing at {when} on {account}"
 wait_after_switch = "continuing at {when} on {account}"
+remove_all_in_use = "every {tool} account is in use by an open session; close it to remove the account"
+remove_in_use_other = "Not removed: {name} is in use by another session (in this or another vr-ide window); close it first"
 
 [auto_clear]
 done = "{who}: context cleared and resumed"

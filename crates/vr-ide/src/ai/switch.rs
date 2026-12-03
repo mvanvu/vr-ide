@@ -1404,6 +1404,8 @@ fn run(
             s.mode = mode;
             // The windows and the warnings shown belong to the account left (D36).
             s.usage = None;
+            s.usage_at = None;
+            s.own_report = None;
             s.high_warned.new_account();
             s.usage_file = usage_files.as_ref().map(|f| f.report.clone());
             s.usage_files = usage_files;
