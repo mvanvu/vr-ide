@@ -454,3 +454,5 @@ Plan 02_plan-hotup.md rev 2 answers review_plan-hotup.md B1–B10/N1–N16. Each
 - D228 (06:31, away): the welcome version goes beside the existing title/header in the dim colour, adding no row; text 'v<CARGO_PKG_VERSION>'.
 - D229 (06:57, away, confirm-on-return): the release workflow records crates/vr-remote/server-release.toml on master by code (owner-approved job after publish, contents API, only after the published helpers' sha256 match), so from-source installs can download the helper (D34); toolchain pinned to 1.100.1.
 - D230 (07:27, USER): MIT license for vr-ide, holder as vr-telex's LICENSE.
+- D231 (08:18, USER 'do it all'): DC7 reopened as DC7b (new task, user asked to finish) — not a 4th fix round.
+- D232 (08:46): D222 closed — AC-C4 verified with the real busy child (DC7b); D225 closed by FLG4b.

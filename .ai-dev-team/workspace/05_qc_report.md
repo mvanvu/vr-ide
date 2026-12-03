@@ -3839,3 +3839,17 @@ Worktree /home/rainy/DEV/vr-ide/.claude/worktrees/apt, toolchain 1.100.1. Logs i
 | 6 vr-ide --lib | 3054 passed, 0 failed, 15 ignored; 0 .snap.new |
 | 6 vr-remote | all suites ok; e2e_install 9, e2e_drop 9, e2e_sshd 1 (sshd present, not skipped); 0 failed |
 | 7 clippy --workspace --all-targets -D warnings | pass |
+
+## GATE-FIN (4a7e122) — QC_PASS
+Logs: .ai-dev-team/workspace/qa-artifacts/gate-fin/
+| Step | Result |
+|---|---|
+| cargo fmt --all --check | pass |
+| scripts/build-server.sh | pass (both musl targets built, "check passed", 0 "missing Rust target" lines) |
+| remote_guard --test-threads=1 | 25/25 (715 s) |
+| remote_guard_spawn_cwd_per_place x3 | 3/3 pass (~21.6 s each) |
+| cleanup_latency --release --ignored | ok; idle p50 2.184/p95 2.869/max 4.905 ms; unpaced 1.391/1.579/1.704 ms, batches 11803 (10270 during keys), full walks 15, flow None; throttled 0.906/0.987/2.581 ms, batches 1491 (1 during keys), walks 1, flow Some(PausedInput); 0 "Unrecognized option" |
+| cleanup_latency CI form (--skip remote_guard_) | exit 0, 0 passed, 1 ignored |
+| vr-ide --lib --no-fail-fast | 3054 passed, 0 failed, 15 ignored |
+| clippy --workspace --all-targets -D warnings | exit 0 |
+Note: "both loaded runs end by Stop" is not printed; the harness sets Stop on Drop and joins workers, and the test passed (no hang).

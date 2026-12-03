@@ -182,3 +182,25 @@ exit 0   (0 warning/error lines)
 | COST-8 | fail | the code change in remote_guard.rs was made with Edit only, and there was no heredoc. But I changed two rows of this notes file (BASE-14, BASE-15) with `sed -i` instead of Edit, which breaks the brief's "Edit/Write only" line. The text is correct, and every later notes change was made with Edit |
 | COST-13 | pass | the only artifact, check1.txt, is in qa-artifacts/FLG4/; nothing written to $TEAM_TOOLS |
 | USER-20 "Rust builds never run in parallel and never per task … (amended) each task may run ONE queued compile check" | pass | one queued `cargo check --workspace --all-targets` through run-heavy.sh, exit 0 (qa-artifacts/FLG4/check1.txt); no cargo test, build or clippy |
+
+## FLG4b
+- Task: close the FL-G4 residual race (D225), reviewer finding (minor). Worktree .claude/worktrees/flg4b, branch team/flg4b.
+- Files changed: crates/vr-ide/tests/remote_guard.rs only (`wait_shells_ready`, `spawn_case`); 40+/14-.
+- Change:
+  - `spawn_case`: `make` now records the pids of `children()` into a `RefCell<HashSet<String>>` (`before`) just before `sweep.mixed_window_any()`, so the set is the children present when this window is built.
+  - `wait_shells_ready(app, m, log, before, roots, what)`: with `roots = [first, second]` (the two SSH place roots, canonicalized), the wait passes only when (1) at least `places` server login shells are up (the old count, kept), (2) for each root there is a server login shell whose pid is NOT in `before`, whose `cwd_of(pid) == root`, and whose pid is in the ready log, and (3) every server login shell still up is in the ready log (the old rule, kept). The failure message adds the roots and the `before` set.
+- Why stricter: the old condition counted any up login shells; an earlier window's server shells (not in `left_pids`, since `keep_left` drops on-server pids) could still be up and ready and fill the count before the new window's place shell existed. Now each place needs its own fresh, ready shell in its own root; the two old conditions still hold, so no case that failed before can pass now. Pid reuse of a pre-window pid only makes the wait fail (fail closed), never pass.
+- Self-review: `before` is written only in `make` (borrow_mut ends before `act` runs) and read with `borrow()` inside `act`; no other state added. No test oracle loosened: the `came` / `crossed` asserts are unchanged.
+- Commands:
+  - `rustfmt --edition 2024 crates/vr-ide/tests/remote_guard.rs` (changed file only).
+  - `$TEAM_BIN/run-heavy.sh cargo check --workspace --all-targets` (one queued check, USER-20): `Finished dev profile ... in 38.87s`, exit 0, no warnings (qa-artifacts/FLG4b/check1.txt). No cargo test (USER-20).
+- Backup of the original file: qa-artifacts/FLG4b/remote_guard.rs.orig (not restored; the change is meant to stay).
+
+### Rule compliance (FLG4b)
+| Rule | Status | Evidence |
+|---|---|---|
+| BASE-11 | pass | no stage, commit, stash, checkout, restore or reset; `git diff --stat` shows the one working-tree change |
+| BASE-24 | n-a | no merge conflict |
+| COST-8 | pass | code and notes edited with Edit only; no heredoc, no sed -i |
+| USER-20 | pass | one queued `cargo check --workspace --all-targets` through run-heavy.sh, exit 0; no cargo test |
+- Nothing left running: the only background task (the check) ended with exit 0.
