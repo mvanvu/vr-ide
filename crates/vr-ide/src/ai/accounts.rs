@@ -303,6 +303,33 @@ pub fn hold_exclusive(state: &Path, name: &str) -> Result<AccountLock, String> {
     )
 }
 
+/// Whether a session in any vr-ide window, or a removal, holds account `name` now (D17,
+/// D-WS2-11): its lock is tried exclusively without waiting and let go at once; nothing is
+/// deleted or created but the lock file beside the folder that [`hold`] makes too. A missing
+/// folder or an unusable `accounts/` is not "in use": the removal itself says why it fails.
+pub fn in_use(state: &Path, name: &str) -> bool {
+    use rustix::fs::{AtFlags, FlockOperation};
+    let Ok(name) = validate(name) else {
+        return false;
+    };
+    let Ok(dir) = open_accounts(state) else {
+        return false;
+    };
+    if rustix::fs::statat(&dir, name, AtFlags::SYMLINK_NOFOLLOW).is_err() {
+        return false;
+    }
+    let Ok(fd) = open_account_lock(&dir, name) else {
+        return false;
+    };
+    match rustix::fs::flock(&fd, FlockOperation::NonBlockingLockExclusive) {
+        Ok(()) => {
+            unlock(&fd);
+            false
+        }
+        Err(e) => e == rustix::io::Errno::WOULDBLOCK,
+    }
+}
+
 fn take_hold(
     state: &Path,
     name: &str,

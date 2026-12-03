@@ -1245,8 +1245,10 @@ fn ai_tab_menu_scrolls_to_the_selected_row_on_a_short_screen() {
 }
 
 /// D63 (A1): the menu's "Remove account…" lists the tool's named accounts; choosing one asks
-/// the remove question (SEC-17, Cancel selected), Remove deletes only that account; one with a
-/// session open on it is refused with the tabs to close first.
+/// the remove question (SEC-17, Cancel selected), Remove deletes only that account. D-WS2-11
+/// (AC-U4, AC-U5): an account a session uses is not listed, a direct remove of it is refused
+/// with the tabs to close first and deletes nothing, and with every account in use one notice
+/// says so instead of the list.
 #[test]
 fn ai_tab_menu_removes_an_account() {
     use crate::ai::tab_menu::Row;
@@ -1270,19 +1272,16 @@ fn ai_tab_menu_removes_an_account() {
         let t = draw(&mut app, w, h);
         insta::assert_snapshot!(format!("ai_tab_menu_remove_{w}x{h}"), t.backend());
         let rows = squeezed(&menu_rows(&app, &t));
-        assert_eq!(rows, ["personal", "work"], "{w}x{h}");
+        // `work` is tab 2's account: not offered (AC-U4).
+        assert_eq!(rows, ["personal"], "{w}x{h}");
         press(&mut app, KeyCode::Esc);
         assert!(app.ai.menu.is_none());
     }
-    // In use by tab 2: refused, nothing asked.
+    // In use by tab 2, asked for directly: refused, nothing asked, nothing deleted (AC-U5).
     draw(&mut app, 120, 40);
-    right_click_tab(&mut app, 1);
-    choose(&mut app, &|r| *r == Row::Remove);
-    choose(
-        &mut app,
-        &|r| matches!(r, Row::RemoveAccount(n) if n == "work"),
-    );
+    crate::ai::ask_remove_account(&mut app, "claude", "work");
     assert!(app.dialog.is_none());
+    assert!(state.path().join("accounts/work").is_dir());
     assert!(
         app.notices
             .iter()
@@ -1325,6 +1324,16 @@ fn ai_tab_menu_removes_an_account() {
     draw(&mut app, 120, 40);
     right_click_tab(&mut app, 1);
     assert!(app.ai.menu.as_ref().unwrap().rows.contains(&Row::Remove));
+    // Its only account is in use: one notice, no list (AC-U4).
+    choose(&mut app, &|r| *r == Row::Remove);
+    assert!(app.ai.menu.is_none());
+    assert!(
+        app.notices.iter().any(|n| n.text
+            == "every claude account is in use by an open session; close it to remove the account"),
+        "{:?}",
+        app.notices
+    );
+    assert!(state.path().join("accounts/work").is_dir());
 }
 
 /// A6 (user, 13:50): a window whose reset has passed never shows its stale percent, the 5-hour

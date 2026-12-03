@@ -297,6 +297,10 @@ pub fn background_pass(app: &mut App, now: Instant) {
     if crate::ai::read_usage(app, now) {
         app.dirty = true;
     }
+    // What other sessions of the same account reported, from any vr-ide window (D-WS2-10).
+    if crate::ai::usage_sync::tick(app, now) {
+        app.dirty = true;
+    }
     // A window that reached its reset reads as reset without waiting for a report (A6).
     if crate::ai::usage::roll_over(app, crate::ai::usage::now_secs()) {
         app.dirty = true;

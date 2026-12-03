@@ -40,6 +40,7 @@ pub mod team_cmds;
 pub mod team_start;
 pub mod team_update;
 pub mod usage;
+pub mod usage_sync;
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -177,8 +178,12 @@ pub struct AiSession {
     pub shared: bool,
     /// The statusLine report of a claude session (AC-3, SEC-22); `None`: none asked for.
     pub usage_file: Option<PathBuf>,
-    /// What its last valid report said.
+    /// What its last valid report said, or the account's newer record from another session of
+    /// the account ([`usage_sync`]).
     pub usage: Option<usage::Usage>,
+    /// When `usage` was read (unix seconds): its own report, or the record it took. `None`:
+    /// not read here (set by hand), never replaced by a record.
+    pub(crate) usage_at: Option<i64>,
     /// The current run sent a valid report: its first one is acted on even when it says what
     /// `usage` already holds (a run started by id is seeded with that id).
     pub(crate) run_reported: bool,
@@ -243,6 +248,7 @@ impl AiSession {
             shared: false,
             usage_file: None,
             usage: None,
+            usage_at: None,
             run_reported: false,
             usage_poll: Default::default(),
             usage_files: None,
@@ -397,6 +403,8 @@ pub struct AiPanel {
     /// Each account's last report with usage windows this run, by [`limits::state_key`]: what
     /// the tab menu shows for an account no tab is on now (AC-13).
     pub account_usage: std::collections::BTreeMap<String, usage::Usage>,
+    /// The shared per-account usage read back off the UI thread (D-WS2-10, AC-U1).
+    pub(crate) usage_sync: usage_sync::UsageSync,
     /// A session waiting for its folder from `+ Add folder…` while the add is still checked
     /// off the UI thread or the nested-folder question is open (AC-8); started by
     /// [`roots_changed`] once that folder is a root.
@@ -481,6 +489,7 @@ impl AiPanel {
             mon_watch: Default::default(),
             menu: None,
             account_usage: Default::default(),
+            usage_sync: Default::default(),
             pending_add: None,
             team_start: Vec::new(),
             restore_kept: Vec::new(),
@@ -1554,6 +1563,7 @@ fn usage_files(
 pub(crate) fn read_usage(app: &mut App, now: std::time::Instant) -> bool {
     let p = &mut app.ai;
     let mut reported = Vec::new();
+    let wall = usage::now_secs();
     for (i, s) in p.sessions.iter_mut().enumerate() {
         let Some(path) = &s.usage_file else {
             continue;
@@ -1566,6 +1576,9 @@ pub(crate) fn read_usage(app: &mut App, now: std::time::Instant) -> bool {
         if let Some(u) = read {
             // The run reports: a conversation resumed by id was found.
             s.switch.unconfirmed = false;
+            // Its own read is the newest of its account until another session's record is
+            // newer ([`usage_sync::apply`]).
+            s.usage_at = Some(wall);
             if s.usage.as_ref() != Some(&u) || !s.run_reported {
                 s.run_reported = true;
                 // Kept past a switch or a close: the tab menu's last known usage (AC-13).
@@ -2261,8 +2274,9 @@ fn login_tab(
 }
 
 /// Why account `name` cannot be removed now: sessions are open on it (running or not; names are
-/// unique across tools), or its login runs in a terminal tab (SEC-37).
-fn account_busy(app: &App, name: &str) -> Option<String> {
+/// unique across tools), its login runs in a terminal tab (SEC-37), or a session of another
+/// vr-ide window holds it (D-WS2-11).
+pub(crate) fn account_busy(app: &App, name: &str) -> Option<String> {
     if let Some(at) = app
         .terminal
         .tabs
@@ -2283,16 +2297,27 @@ fn account_busy(app: &App, name: &str) -> Option<String> {
         .map(|(i, _)| (i + 1).to_string())
         .collect();
     match tabs.as_slice() {
-        [] => None,
-        [one] => Some(format!(
-            "Not removed: close the session on {name} first, tab {one}"
-        )),
-        _ => Some(format!(
-            "Not removed: close the {} sessions on {name} first, tabs {}",
-            tabs.len(),
-            tabs.join(", ")
-        )),
+        [] => {}
+        [one] => {
+            return Some(format!(
+                "Not removed: close the session on {name} first, tab {one}"
+            ));
+        }
+        _ => {
+            return Some(format!(
+                "Not removed: close the {} sessions on {name} first, tabs {}",
+                tabs.len(),
+                tabs.join(", ")
+            ));
+        }
     }
+    // D-WS2-11: a session of another vr-ide window holds the account (D17); refused before the
+    // question, so nothing is asked that the removal would refuse.
+    app.ai
+        .state_dir
+        .as_deref()
+        .filter(|state| accounts::in_use(state, name))
+        .map(|_| app.tf("ai_switch.remove_in_use_other", &[("name", &name)]))
 }
 
 /// Delete on a picker row: a named account asks first ([`ask_remove_account`]); the tool's own

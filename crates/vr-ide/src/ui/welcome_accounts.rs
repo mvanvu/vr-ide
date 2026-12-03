@@ -14,8 +14,8 @@ use crate::i18n::{self, Lang};
 
 /// Rows of accounts the block draws at most (the rule is one more).
 const MAX_ROWS: u16 = 7;
-/// Usage older than this shows "as of HH:MM" (seconds).
-const OLD_AFTER: i64 = 600;
+/// Usage older than this shows "as of HH:MM" (seconds), as the tab menu does (AC-U2).
+const OLD_AFTER: i64 = crate::ai::usage_sync::OLD_AFTER;
 /// Cells of the marker column (`▶ `, `· `).
 const MARKER: u16 = 2;
 

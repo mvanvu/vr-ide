@@ -717,13 +717,14 @@ fn an_open_session_holds_its_account_for_other_windows() {
     crate::ai::close(&mut e.app, 0);
     accounts::remove(&e.state, "work").unwrap();
     assert!(!work.exists());
-    // The answer path names it when another window holds it.
+    // The answer path names it when another window holds it (D-WS2-11: before the removal is
+    // tried, so nothing is touched).
     let alt = accounts::create(&e.state, "claude", "alt").unwrap();
     let other = accounts::hold(&e.state, "alt").unwrap();
     crate::ai::answer_remove_account(&mut e.app, "alt");
     assert_eq!(
         notices(&e.app).last().unwrap(),
-        "Not removed: alt, in use in another window"
+        "Not removed: alt is in use by a session in another vr-ide window; close it there first"
     );
     assert!(alt.is_dir());
     drop(other);

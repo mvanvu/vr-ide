@@ -13,7 +13,7 @@ use ratatui::layout::Rect;
 use ratatui::text::Span;
 
 use super::limits::{self, Zone};
-use super::{accounts, switch, usage};
+use super::{accounts, switch, usage, usage_sync};
 use crate::app::{App, Focus};
 /// Cells between an account's name and its usage.
 const GAP: usize = 3;
@@ -281,9 +281,10 @@ pub fn open(app: &mut App, i: usize, at: (u16, u16)) {
 }
 
 /// An account's last known usage as it stands now (a window past its reset reads as reset,
-/// A6): the tab's own report for its account, else the last report any tab of this run had on
-/// it, else the last one kept in the shared state (D92, from any window or an earlier run),
-/// else its limit, else that none is known.
+/// A6), the newest read of any session of the account (D-WS2-10): the tab's own report for its
+/// account unless the shared state (D92, from any window or an earlier run) holds a newer one,
+/// else that record, else the last report any tab of this run had on it; with its time once it
+/// is older than [`usage_sync::OLD_AFTER`] (AC-U2). Else its limit, else that none is known.
 fn account_usage(
     app: &App,
     s: &super::AiSession,
@@ -293,22 +294,42 @@ fn account_usage(
     zone: &Zone,
 ) -> String {
     let key = limits::state_key(&s.tool, Some(name));
+    let record = key.as_ref().and_then(|k| known.get(k)?.usage);
     let own = s
         .usage
         .as_ref()
-        .filter(|u| s.account.as_deref() == Some(name) && has_windows(u));
-    let kept = || {
-        key.as_ref()
-            .and_then(|k| known.get(k)?.usage)
-            .map(|l| l.usage())
-    };
-    let last = own
-        .or_else(|| key.as_ref().and_then(|k| app.ai.account_usage.get(k)))
-        .cloned()
-        .or_else(kept)
-        .map(|u| u.at(now));
+        .filter(|u| s.account.as_deref() == Some(name) && has_windows(u))
+        .map(|u| (u.clone(), s.usage_at));
+    let from_record = record.map(|l| (l.usage(), Some(l.as_of)));
+    let last = match (own, from_record) {
+        (Some(o), Some(r)) if r.1 > o.1 && o.1.is_some() => Some(r),
+        (Some(o), _) => Some(o),
+        (None, Some(r)) => Some(r),
+        (None, None) => key
+            .as_ref()
+            .and_then(|k| app.ai.account_usage.get(k))
+            .map(|u| (u.clone(), None)),
+    }
+    .map(|(u, at)| (u.at(now), at));
     let names = [app.t("tabs.usage_5h"), app.t("tabs.usage_week")];
-    if let Some(text) = last.as_ref().and_then(|u| short_usage(u, names)) {
+    if let Some((u, at)) = &last
+        && let Some(mut text) = short_usage(u, names)
+    {
+        // A window that reset since reads 0 % whatever its age; only a reading still in its
+        // window carries the time it was read.
+        let live = [u.five_hour, u.seven_day]
+            .into_iter()
+            .flatten()
+            .any(|w| w.resets_at.is_some());
+        if let Some(t) = at.filter(|t| live && now - t >= usage_sync::OLD_AFTER) {
+            // The date too once it is a day or more back, as the welcome's accounts block says it.
+            let from = if now - t >= 86_400 { t - 86_400 } else { now };
+            let when = usage::reset_clock(t, from, zone);
+            text.push_str(&format!(
+                " ({})",
+                app.tf("welcome.acct_as_of", &[("when", &when)])
+            ));
+        }
         return text;
     }
     match key.and_then(|k| known.get(&k).copied()) {
@@ -364,18 +385,31 @@ fn choose(app: &mut App, i: usize) {
 pub const REMOVE_TITLE: &str = "Remove account";
 
 /// The menu of session `i` becomes the list of its tool's named accounts to remove, in the
-/// picker's order, where the menu was.
+/// picker's order, where the menu was. An account a session uses, in this window or another
+/// (D17), or whose login runs in a terminal tab, is left out (D-WS2-11, AC-U4): removing it
+/// would be refused. With every account left out, one notice says so and no list opens.
 fn open_remove(app: &mut App, i: usize, at: (u16, u16)) {
-    let s = &app.ai.sessions[i];
-    let names = app
+    let tool = app.ai.sessions[i].tool.clone();
+    let all = app
         .ai
         .state_dir
         .as_deref()
-        .map(|state| accounts::for_tool(state, &s.tool))
+        .map(|state| accounts::for_tool(state, &tool))
         .unwrap_or_default();
-    if names.is_empty() {
+    if all.is_empty() {
         return;
     }
+    let names: Vec<String> = all
+        .into_iter()
+        .filter(|n| super::account_busy(app, n).is_none())
+        .collect();
+    if names.is_empty() {
+        let text = app.tf("ai_switch.remove_all_in_use", &[("tool", &tool)]);
+        app.warn(text);
+        app.dirty = true;
+        return;
+    }
+    let s = &app.ai.sessions[i];
     let mut menu = Menu {
         serial: s.serial,
         title: REMOVE_TITLE.to_string(),
@@ -470,3 +504,7 @@ pub fn handle_mouse(app: &mut App, ev: &MouseEvent) -> bool {
     }
     true
 }
+
+#[cfg(test)]
+#[path = "tab_menu_remove_tests.rs"]
+mod remove_tests;
