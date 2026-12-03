@@ -10,14 +10,15 @@
 //! - file references (`path`, `path:line`, `path:line:col`) and `file://` OSC 8 hyperlinks open
 //!   in the editor at that line, only when the path is an existing regular file under the
 //!   session's folder (a terminal: the workspace folders and the folder it started in) on this
-//!   machine; relative paths start in the folder of the program holding the terminal (the shell,
-//!   or the program it runs); a session on an SSH place, a terminal running an ssh session, or a
+//!   machine; relative paths start in the folder of the foreground program of the terminal (the
+//!   shell, or the program it runs); a session on an SSH place, a terminal running an ssh session, or a
 //!   terminal whose foreground program is a remote login (`ssh`, `mosh`, ...) never opens a path
 //!   locally (AC-L3, AC-L4).
 //!
 //! With ctrl held, the link under the pointer is underlined (AC-L5), and an OSC 8 link whose
-//! target is not its visible text shows the target in the status row, so a link drawn as one
-//! address never opens another one unseen.
+//! target is not its visible text shows the target over the grid's edge row (the scheme and host
+//! whole, only the path shortened), so a link drawn as one address never opens another one
+//! unseen.
 
 use std::ffi::OsString;
 use std::os::unix::ffi::OsStringExt;
@@ -59,7 +60,7 @@ pub struct Links {
 pub(crate) struct Hover {
     pane: Pane,
     cells: Vec<(LinkSpan, String)>,
-    /// The OSC 8 target when it is not the text drawn: shown in the status row.
+    /// The OSC 8 target when it is not the text drawn: drawn inside the grid by `underline`, scheme and host whole.
     target: Option<String>,
 }
 
@@ -177,8 +178,73 @@ pub(crate) fn underline(
     let bottom = area.height - 1;
     let on_bottom = h.cells.iter().any(|(s, _)| s.row == usize::from(bottom));
     let y = area.y + if on_bottom { 0 } else { bottom };
-    let text = format!(" → {} ", crate::ui::safe_text::sanitize(target));
+    let shown = fit_target(
+        &crate::ui::safe_text::sanitize(target),
+        usize::from(area.width),
+    );
+    let text = format!(" → {shown} ");
     buf.set_stringn(area.x, y, &text, usize::from(area.width), label);
+}
+
+/// `target` cut to what fits a row of `width` cells beside the " → " marker: the scheme and host
+/// (the part a lookalike spoofs) stay whole and only the path is shortened with an ellipsis; when
+/// even those do not fit, the right-most part of the host is kept (it holds the registrable
+/// domain) behind a leading ellipsis.
+pub(crate) fn fit_target(target: &str, width: usize) -> String {
+    use ratatui::text::Span;
+    let cells = |s: &str| Span::raw(s).width();
+    let avail = width.saturating_sub(4);
+    if cells(target) <= avail {
+        return target.to_string();
+    }
+    let (scheme, rest) = target
+        .split_once("://")
+        .map_or(("", target), |(s, r)| (s, r));
+    let head = if scheme.is_empty() {
+        0
+    } else {
+        scheme.len() + 3
+    };
+    let auth_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let host_end = head + auth_end;
+    if cells(&target[..host_end]) <= avail {
+        let room = avail - cells(&target[..host_end]);
+        let path = &target[host_end..];
+        let cut = if cells(path) <= room {
+            path.to_string()
+        } else if room == 0 {
+            String::new()
+        } else {
+            format!("{}…", take_cells(path, room - 1, false))
+        };
+        return format!("{}{cut}", &target[..host_end]);
+    }
+    let host = &target[head..host_end];
+    format!("…{}", take_cells(host, avail.saturating_sub(1), true))
+}
+
+/// The longest start (or end, when `from_end`) of `s` within `max` cells.
+fn take_cells(s: &str, max: usize, from_end: bool) -> String {
+    use ratatui::text::Span;
+    let mut used = 0;
+    let mut kept: Vec<char> = Vec::new();
+    let chars: Box<dyn Iterator<Item = char>> = if from_end {
+        Box::new(s.chars().rev())
+    } else {
+        Box::new(s.chars())
+    };
+    for c in chars {
+        let w = Span::raw(c.to_string()).width();
+        if used + w > max {
+            break;
+        }
+        used += w;
+        kept.push(c);
+    }
+    if from_end {
+        kept.reverse();
+    }
+    kept.into_iter().collect()
 }
 
 /// The link under the event's cell, checked and resolved, with what to underline.

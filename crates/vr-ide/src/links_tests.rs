@@ -823,3 +823,31 @@ fn ai_one_cell_click_keeps_the_clipboard_and_a_drag_copies() {
     mouse(&mut app, UP, end, NONE);
     assert_eq!(clip.contents().as_deref(), Some("? for"));
 }
+
+/// CWE-451: a long lookalike host never pushes the real domain past the edge; only the path
+/// is shortened, and a host wider than the row keeps its right-most part.
+#[test]
+fn a_hovered_target_keeps_its_scheme_and_host_whole_and_cuts_only_the_path() {
+    let long = "https://accounts.google.com.verify.secure.login.evil-lookalike.example/a/very/long/path?x=1";
+    let shown = links::fit_target(long, 70);
+    assert!(
+        shown.starts_with("https://accounts.google.com.verify.secure.login.evil-lookalike.example"),
+        "{shown}"
+    );
+    assert!(
+        shown.ends_with('…') && shown.chars().count() <= 66,
+        "{shown}"
+    );
+
+    let narrow = links::fit_target(long, 30);
+    assert!(narrow.starts_with('…'), "{narrow}");
+    assert!(narrow.ends_with("lookalike.example"), "{narrow}");
+    assert!(
+        !narrow.contains('/'),
+        "no path in a host-only cut: {narrow}"
+    );
+    assert!(narrow.chars().count() <= 26, "{narrow}");
+
+    let short = "https://a.example/p";
+    assert_eq!(links::fit_target(short, 40), short);
+}

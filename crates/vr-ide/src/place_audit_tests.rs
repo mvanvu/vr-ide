@@ -305,8 +305,8 @@ const MARKED: &[(&str, &str, usize)] = &[
     // that git shows for an SSH place; S13c: the folders of a place's own git.
     ("git.rs", "own-place", 6),
     // L1 (D-WS2-4): a clicked path is checked on this disk only for a pane whose program runs
-    // here (a server session or an ssh tab returns before), and `/proc` gives the shell's
-    // folder and this machine's name.
+    // here (a server session or an ssh tab returns before), and `/proc` gives the foreground
+    // program's folder and this machine's name.
     ("links.rs", "local", 7),
     // local-only (SEC-O13)
     ("orch/mcp.rs", "local-state", 1),
