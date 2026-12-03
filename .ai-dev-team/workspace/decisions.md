@@ -453,3 +453,4 @@ Plan 02_plan-hotup.md rev 2 answers review_plan-hotup.md B1–B10/N1–N16. Each
 - D227 (06:29, away, confirm-on-return): vr-ide's apt repository reuses the vr-telex release signing key (same owner; no new key custody); owner GitHub steps (environment, secret, tag ruleset, first release) held for the user.
 - D228 (06:31, away): the welcome version goes beside the existing title/header in the dim colour, adding no row; text 'v<CARGO_PKG_VERSION>'.
 - D229 (06:57, away, confirm-on-return): the release workflow records crates/vr-remote/server-release.toml on master by code (owner-approved job after publish, contents API, only after the published helpers' sha256 match), so from-source installs can download the helper (D34); toolchain pinned to 1.100.1.
+- D230 (07:27, USER): MIT license for vr-ide, holder as vr-telex's LICENSE.
