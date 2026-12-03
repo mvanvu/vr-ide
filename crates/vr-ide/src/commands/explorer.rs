@@ -97,6 +97,11 @@ pub const COMMANDS: &[CommandSpec] = &[
         run: replace_folder,
     },
     CommandSpec {
+        name: "explorer.goto_file",
+        title: "Explorer: Go to File in Folder",
+        run: goto_file_in_folder,
+    },
+    CommandSpec {
         name: "explorer.toggle_ignored",
         title: "Explorer: Toggle Ignored Files",
         run: toggle_ignored,
@@ -3505,19 +3510,36 @@ fn toggle_ignored(app: &mut App, _: CmdArgs) -> CmdResult {
 /// listed on a live server place (its helper confines the search).
 pub fn folder_under_cursor(app: &App) -> Option<PathBuf> {
     let row = app.explorer.current()?;
-    // A header is no folder; a folder of another place is searched only in that place, even
-    // when a path of the same name is LOCAL's.
+    // A header is no folder.
     if row.kind != NodeKind::Dir || row.missing || row.header {
         return None;
     }
-    if !row.place.is_local() {
-        let live = app.explorer.section(row.place).is_some_and(|s| s.live);
+    scoped_folder(app, row.place, &row.path)
+}
+
+/// The scope of the explorer's folder keys: the folder under the cursor, a file's own folder.
+fn scope_folder_under_cursor(app: &App) -> Option<PathBuf> {
+    let row = app.explorer.current()?;
+    if row.missing || row.header || row.reading {
+        return None;
+    }
+    if row.kind == NodeKind::Dir {
+        return scoped_folder(app, row.place, &row.path);
+    }
+    scoped_folder(app, row.place, row.path.parent()?)
+}
+
+/// `path` as a folder of `place` that a search may be limited to: a folder of another place is
+/// searched only in that place, even when a path of the same name is LOCAL's.
+fn scoped_folder(app: &App, place: PlaceId, path: &Path) -> Option<PathBuf> {
+    if !place.is_local() {
+        let live = app.explorer.section(place).is_some_and(|s| s.live);
         // No local canonicalize: the server path as listed.
-        return (live && super::search::in_workspace_at(app, row.place, &row.path))
-            .then(|| row.path.clone());
+        return (live && super::search::in_workspace_at(app, place, path))
+            .then(|| path.to_path_buf());
     }
     // place: guarded (a server row returned above)
-    let canon = row.path.canonicalize().ok()?;
+    let canon = path.canonicalize().ok()?;
     // A child of an expanded link can resolve outside the workspace.
     super::search::in_workspace(app, &canon).then_some(canon)
 }
@@ -3527,7 +3549,7 @@ fn folder_search(app: &mut App, replace: bool) -> CmdResult {
     let Some(place) = cursor_usable(app) else {
         return Ok(());
     };
-    match folder_under_cursor(app) {
+    match scope_folder_under_cursor(app) {
         Some(f) => super::search::open_folder_at(app, place, &f, replace),
         None => app.info(app.t("explorer.select_folder")),
     }
@@ -3542,6 +3564,19 @@ fn search_folder(app: &mut App, _: CmdArgs) -> CmdResult {
 /// Replace in Folder (D328): as [`search_folder`], with the replace row.
 fn replace_folder(app: &mut App, _: CmdArgs) -> CmdResult {
     folder_search(app, true)
+}
+
+/// Go to File limited to the files under the folder under the cursor (D-WS2-12): `space space`.
+fn goto_file_in_folder(app: &mut App, _: CmdArgs) -> CmdResult {
+    ensure_loaded(app);
+    if cursor_usable(app).is_none() {
+        return Ok(());
+    }
+    match scope_folder_under_cursor(app) {
+        Some(f) => super::palette::open_files_in(app, f),
+        None => app.info(app.t("explorer.select_folder")),
+    }
+    Ok(())
 }
 
 /// Shows or hides dotfiles (`.git` is never listed).

@@ -75,6 +75,8 @@ pub struct Palette {
     /// The `ssh` list: the input text put there from a listed session or recent line, with the
     /// folder that line runs in; forgotten at the first edit (SEC-4, SEC-5).
     pub ssh_listed: Option<(String, std::path::PathBuf)>,
+    /// Files mode: list only the files under this folder (the explorer's Go to File in Folder).
+    pub files_folder: Option<std::path::PathBuf>,
 }
 
 /// Registered only so a `[terminal]` key can run them (D291, D330).
@@ -113,6 +115,7 @@ pub fn open(app: &mut App) {
         completion: None,
         moved: false,
         ssh_listed: None,
+        files_folder: None,
     });
     app.modal_since = Some(app.now());
     app.focus = Focus::Palette;
@@ -448,13 +451,32 @@ pub fn open_files(app: &mut App) {
     refilter(app);
 }
 
+/// Go to File limited to the files under `folder` (an absolute folder of the active place).
+pub fn open_files_in(app: &mut App, folder: std::path::PathBuf) {
+    app.start_index();
+    open(app);
+    if let Some(p) = &mut app.palette {
+        p.mode = PaletteMode::Files;
+        p.files_folder = Some(folder);
+    }
+    refilter(app);
+}
+
 /// Go-to-file rows: file name (with its matched chars) and the folder, dimmed.
 fn file_items(app: &App, query: &str) -> Vec<PaletteItem> {
     let Some(index) = &app.file_index else {
         return Vec::new();
     };
+    let prefix = match app.palette.as_ref().and_then(|p| p.files_folder.as_deref()) {
+        Some(f) => match index.shown_prefix(f) {
+            Some(x) => Some(x),
+            // A folder of no indexed root lists nothing.
+            None => return Vec::new(),
+        },
+        None => None,
+    };
     index
-        .query(query, FILE_LIMIT)
+        .query_in(query, FILE_LIMIT, prefix.as_deref())
         .into_iter()
         .map(|(rel, _, hits)| {
             let text = rel.to_string_lossy().into_owned();

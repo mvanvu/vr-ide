@@ -778,6 +778,8 @@ pub(crate) const KEYSET_V2: &[(&str, &str, &str)] = &[
     ("explorer", "ctrl+c", "explorer.copy"),
     ("explorer", "ctrl+x", "explorer.cut"),
     ("explorer", "ctrl+v", "explorer.paste"),
+    ("explorer", "ctrl+shift+s", "explorer.search_folder"),
+    ("explorer", "ctrl+shift+r", "explorer.replace_folder"),
 ];
 
 /// Keys the spec removed (T21; ctrl+f2 by the user's later changes; f3 / shift+f3,
