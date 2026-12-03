@@ -550,8 +550,11 @@ pub fn poll(app: &mut App, now: Instant) -> bool {
         return finished;
     }
     w.polled = Some(now);
+    // The status bar's mark follows the switch whether or not the view is shown (D-WS2-5).
+    let was_on = app.ai.mon_watch.shows_on(&repo);
     let changed = refresh(app, &repo);
-    finished || (changed && app.ai.visible && app.ai.monitor.is_some())
+    let mark = app.ai.mon_watch.shows_on(&repo) != was_on;
+    finished || mark || (changed && app.ai.visible && app.ai.monitor.is_some())
 }
 
 /// What a key in the view asks for (run once the view's borrow ends).

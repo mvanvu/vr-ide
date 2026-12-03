@@ -232,8 +232,12 @@ pub fn start(app: &mut App, arg: &str) -> Result<(), String> {
     // D-WS2-6: the focused plain claude session of a workspace folder becomes the leader, on
     // its own account and conversation, instead of a new tab.
     if let Some(i) = in_place(app, account.as_deref()) {
+        // What can be checked now is checked before the user's run is touched (AC-T2): the
+        // team's copy needs this window's plugin source.
+        if plugin_source(app).is_none() {
+            return Err(no_source());
+        }
         super::switch::to_team(app, i, Instant::now())?;
-        app.info(app.t("team.in_place"));
         return Ok(());
     }
     // With accounts, a start names one (D63): never claude's own config by omission.
@@ -512,6 +516,13 @@ fn need_of(app: &App, then: &Then) -> Need {
     }
 }
 
+/// The notice when this window has no plugin source ([`plugin_source`]): nothing starts.
+fn no_source() -> String {
+    "AI: ai-dev-team is not available here (settings team.plugin_repo, team.plugin_branch); \
+     nothing was started"
+        .into()
+}
+
 /// Obtains the snapshot for `then` on a thread of its own; [`poll`] goes on with the answer.
 /// Err: the notice text (nothing waits).
 pub(crate) fn check(app: &mut App, then: Then) -> Result<(), String> {
@@ -521,11 +532,7 @@ pub(crate) fn check(app: &mut App, then: Then) -> Result<(), String> {
     let need = need_of(app, &then);
     let team = need != Need::Current;
     let Some(src) = plugin_source(app) else {
-        return Err(
-            "AI: ai-dev-team is not available here (settings team.plugin_repo, \
-             team.plugin_branch); nothing was started"
-                .into(),
-        );
+        return Err(no_source());
     };
     // A new team run moves the legacy state folder first (P4-3), on the same thread, so the
     // leader starts on the plugin's folder.

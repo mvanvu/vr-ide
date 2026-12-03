@@ -99,6 +99,10 @@ pub(crate) struct State {
     /// Every account was limited at the last limit event: the session goes on by itself at
     /// the earliest known reset (D90). Kept in memory only: an app restart forgets it.
     wait: Option<Wait>,
+    /// A promoted tab's run met a limit before its team prompt was typed (D-WS2-6): the run
+    /// that goes on after the limit (the next account's, or this one's after its reset) gets
+    /// [`spawn::TEAM_PROMPT`] in place of the continue prompt. Memory only.
+    owed: bool,
 }
 
 /// A session waiting for the earliest known reset of its accounts (D90).
@@ -160,12 +164,25 @@ impl State {
         self.times.push(at);
     }
 
-    /// The old run is being ended (its limit event is the one being handled).
+    /// A promote waits for its run's idle point before it hangs the run up.
+    #[cfg(test)]
+    pub(crate) fn waits_for_idle(&self) -> bool {
+        matches!(
+            self.pending,
+            Some(Pending {
+                phase: Phase::Idle { .. },
+                ..
+            })
+        )
+    }
+
+    /// The old run is being ended (its limit event is the one being handled), or a promote
+    /// waits to end it: a limit then ends the turn, so the promote goes on at once ([`advance`]).
     fn ending(&self) -> bool {
         matches!(
             self.pending,
             Some(Pending {
-                phase: Phase::Ending { .. } | Phase::Ensuring { .. },
+                phase: Phase::Idle { .. } | Phase::Ending { .. } | Phase::Ensuring { .. },
                 ..
             })
         )
@@ -194,8 +211,14 @@ struct Pending {
     /// "AI: Start Team" in this plain claude tab (D-WS2-6): the same account and conversation
     /// start again as a team run, and the new run gets [`spawn::TEAM_PROMPT`] once instead of
     /// the continue prompt. A team leader's `--mcp-config`, environment and settings are given
-    /// only when its process starts, so the run cannot become one in place.
+    /// only when its process starts, so the run cannot become one in place. Such a promote
+    /// stays on the session's account: no other one is tried, and a failure leaves the tab the
+    /// plain session it was ([`promote_failed`]).
     team: bool,
+    /// The new run is given [`spawn::TEAM_PROMPT`] at its idle input box in place of the
+    /// continue prompt: the run of a promote, or the run that took over from a promoted run
+    /// that met a limit before it got the prompt ([`State::owed`]).
+    owed: bool,
     /// Accounts already used or refused for this limit event, the first one included.
     tried: Vec<Option<String>>,
     /// Why each account passed over for this event was not taken, for the notice when none is
@@ -256,6 +279,10 @@ impl Skip {
 }
 
 enum Phase {
+    /// A promote ([`to_team`]) waits for the run's idle point
+    /// ([`super::claude_screen::idle`]), as a planned restart does ([`super::restart`]), so a
+    /// turn under way is never cut short; `read_at`: when its screen was last read.
+    Idle { read_at: Option<Instant> },
     /// The old run was hung up; `to` (held by `lock`) starts once it has exited.
     Ending {
         to: Option<String>,
@@ -482,16 +509,14 @@ pub(crate) fn tick(app: &mut App, now: Instant) -> bool {
         } else if !s.switch.handled && !s.switch.ending() {
             // The new run hit a limit of its own while its start was watched: that start is
             // over, and the event is acted on now rather than used up.
-            let promoted = s.switch.pending.take().is_some_and(|p| p.team);
-            if promoted {
-                // The team prompt was not typed: the user is told rather than left with a team
-                // tab whose leader never started.
-                type_team_prompt(app);
+            // A team prompt not typed yet goes on to the run that takes over (USER-7).
+            if let Some(p) = s.switch.pending.take() {
+                s.switch.owed |= p.owed;
             }
-            let s = &mut app.ai.sessions[i];
             s.switch.handled = true;
             s.switch.typed = false;
             on_limit(app, i, now);
+            owed_left(app, i);
             changed = true;
             continue;
         }
@@ -607,6 +632,7 @@ fn move_on(app: &mut App, i: usize, now: Instant, secs: i64) {
     };
     let s = &mut app.ai.sessions[i];
     s.tab.hang_up();
+    let owed = std::mem::take(&mut s.switch.owed);
     s.switch.pending = Some(Pending {
         from,
         until,
@@ -615,6 +641,7 @@ fn move_on(app: &mut App, i: usize, now: Instant, secs: i64) {
         manual: false,
         here: false,
         team: false,
+        owed,
         tried,
         skipped,
         phase: Phase::Ending {
@@ -766,6 +793,11 @@ fn wait_over(app: &mut App, i: usize, now: Instant) -> bool {
         || s.tab.pid() != w.pid
     {
         s.switch.wait = None;
+        // The wait was what would have given the team prompt: the user is told to type it.
+        if std::mem::take(&mut s.switch.owed) {
+            type_team_prompt(app);
+            return true;
+        }
         return false;
     }
     let margin = i64::try_from(RESET_MARGIN.as_secs()).unwrap_or(0);
@@ -792,6 +824,7 @@ fn wait_over(app: &mut App, i: usize, now: Instant) -> bool {
         let _ = s.tab.write(b"\x1b");
     }
     let who = usage::account_name(&s.tool, s.account.as_deref());
+    let owed = std::mem::take(&mut s.switch.owed);
     s.switch.pending = Some(Pending {
         from: s.account.clone(),
         until: None,
@@ -800,6 +833,7 @@ fn wait_over(app: &mut App, i: usize, now: Instant) -> bool {
         manual: false,
         here: true,
         team: false,
+        owed,
         tried: Vec::new(),
         skipped: Vec::new(),
         phase: Phase::Starting {
@@ -945,6 +979,7 @@ pub fn to_account(app: &mut App, i: usize, to: Option<String>, now: Instant) -> 
         manual: true,
         here: false,
         team: false,
+        owed: false,
         tried: vec![from, to.clone()],
         skipped: Vec::new(),
         phase: Phase::Ending {
@@ -967,7 +1002,10 @@ pub fn to_account(app: &mut App, i: usize, to: Option<String>, now: Instant) -> 
 /// team's copy is checked as for a new team run, and the same conversation is resumed by id as
 /// a team run in the same tab, which then gets [`spawn::TEAM_PROMPT`] typed once at its idle
 /// input box. Without a usable id a new team conversation starts with the prompt as its first
-/// argument (nothing is typed). The tab becomes a team tab only once the old run has ended.
+/// argument (nothing is typed). The run is hung up only at its idle point (a turn under way is
+/// never cut short; a limit ends the turn too). The tab becomes a team tab only once the team
+/// run is in it; a promote that fails before leaves the plain session it was, started again
+/// on its conversation ([`promote_failed`]).
 pub(crate) fn to_team(app: &mut App, i: usize, now: Instant) -> Result<(), String> {
     let s = app.ai.sessions.get(i).ok_or("the session is gone")?;
     if s.switch.busy() {
@@ -980,12 +1018,8 @@ pub(crate) fn to_team(app: &mut App, i: usize, now: Instant) -> Result<(), Strin
         .filter(|_| spawn::resume_words(&s.tool).is_some())
         .map(str::to_string);
     let from = s.account.clone();
+    let idle = !s.running() || s.limit_seen || super::claude_screen::idle(s, now);
     let s = &mut app.ai.sessions[i];
-    if s.running() {
-        s.tab.hang_up();
-    }
-    // Only keys from now on keep the team prompt from being typed.
-    s.switch.typed = false;
     s.switch.pending = Some(Pending {
         from: from.clone(),
         until: None,
@@ -994,19 +1028,94 @@ pub(crate) fn to_team(app: &mut App, i: usize, now: Instant) -> Result<(), Strin
         manual: false,
         here: false,
         team: true,
-        tried: vec![from.clone()],
+        owed: false,
+        tried: vec![from],
         skipped: Vec::new(),
-        // No target hold: the session keeps the one it has on its own account.
-        phase: Phase::Ending {
-            to: from,
-            lock: None,
-            since: now,
-            killed: None,
-        },
+        phase: Phase::Idle { read_at: Some(now) },
     });
+    let note = if idle {
+        hang_up_promoted(app, i, now);
+        "team.in_place"
+    } else {
+        "team.in_place_wait"
+    };
+    // Before anything the start itself says, which may fail at once.
+    app.info(app.t(note));
     advance(app, i, now);
     app.dirty = true;
     Ok(())
+}
+
+/// The promote of session `i` waits for its run's idle point: once it is there (or the run
+/// met a limit, which ends its turn, or has exited) the run is hung up and the promote goes on
+/// as a switch on the session's own account does. True once the run has been hung up.
+fn idle_point(app: &mut App, i: usize, now: Instant) -> bool {
+    let s = &mut app.ai.sessions[i];
+    let Some(Pending {
+        phase: Phase::Idle { read_at },
+        ..
+    }) = &mut s.switch.pending
+    else {
+        return true;
+    };
+    let due = read_at.is_none_or(|t| now.saturating_duration_since(t) >= super::restart::READ_GAP);
+    if s.tab.running() && !s.limit_seen {
+        if !due {
+            return false;
+        }
+        *read_at = Some(now);
+        if !super::claude_screen::idle(s, now) {
+            return false;
+        }
+    }
+    hang_up_promoted(app, i, now);
+    true
+}
+
+/// The promote of session `i` ends the plain run now: hung up (killed after [`END_WAIT`]); the
+/// team run starts once it has exited. No target hold: the session keeps its own.
+fn hang_up_promoted(app: &mut App, i: usize, now: Instant) {
+    let s = &mut app.ai.sessions[i];
+    let Some(p) = &mut s.switch.pending else {
+        return;
+    };
+    p.phase = Phase::Ending {
+        to: p.from.clone(),
+        lock: None,
+        since: now,
+        killed: None,
+    };
+    // Only keys from now on keep the team prompt from being typed.
+    s.switch.typed = false;
+    if s.tab.running() {
+        s.tab.hang_up();
+    }
+}
+
+/// The promote of tab `i` failed once its plain run had ended (the copy check or the start):
+/// the tab stays the plain session it was (no team flag, no pinned run, its own hold kept),
+/// `text` says why, and its own run starts again on its conversation as Enter starts it, so no
+/// team tab is left without its leader prompt (AC-T2) and the user's session goes on.
+fn promote_failed(app: &mut App, i: usize, text: String) {
+    let s = &mut app.ai.sessions[i];
+    s.switch.pending = None;
+    s.team = false;
+    s.run = None;
+    let who = app.ai.label(i);
+    app.error(text);
+    app.info(app.tf("team.in_place_back", &[("who", &who)]));
+    super::restart::start_again(app, i);
+    app.dirty = true;
+}
+
+/// After a limit event of session `i`: a team prompt still owed that no switch or wait took on
+/// (auto-switch off, no account left) is the user's to type, and the notice says so.
+fn owed_left(app: &mut App, i: usize) {
+    let s = &mut app.ai.sessions[i];
+    if s.switch.owed && s.switch.pending.is_none() && s.switch.wait.is_none() {
+        s.switch.owed = false;
+        type_team_prompt(app);
+    }
 }
 
 /// The notice when the team prompt could not be typed into a promoted tab: the user types it.
@@ -1029,6 +1138,9 @@ fn none_left(app: &mut App, tool: &str, skipped: &[(Option<String>, Skip)]) {
 
 /// Moves the switch of session `i` on; true when something changed on screen.
 fn advance(app: &mut App, i: usize, now: Instant) -> bool {
+    if !idle_point(app, i, now) {
+        return false;
+    }
     let s = &mut app.ai.sessions[i];
     let Some(p) = &mut s.switch.pending else {
         return false;
@@ -1071,12 +1183,9 @@ fn start(app: &mut App, i: usize, now: Instant) {
     let Phase::Ending { to, lock, .. } = p.take_phase() else {
         return;
     };
-    if p.team {
-        // The plain run has ended: from here on the tab is a team tab, also should the start
-        // fail (Enter then starts it again as one).
-        s.team = true;
-    }
-    let (team, serial, tool) = (s.team, s.serial, s.tool.clone());
+    // A promote's run starts as a team run; the tab is marked a team tab only once it runs
+    // ([`promoted`]).
+    let (team, serial, tool) = (s.team || p.team, s.serial, s.tool.clone());
     if !super::team_start::needs_check(app, &tool, team) {
         run(app, i, now, p, to, lock, spawn::Kind::Ordinary);
         return;
@@ -1132,7 +1241,7 @@ pub(crate) fn ensured(
     };
     match ready {
         Ok(ready) => {
-            let team = s.team;
+            let team = s.team || p.team;
             if team && let Some(r) = ready.run {
                 s.run = Some(r.clone());
             }
@@ -1150,13 +1259,21 @@ pub(crate) fn ensured(
                 ensured(app, serial, now, Err(e), false);
             }
         }
+        Err(e) if p.team => {
+            // A promote holds no target: the session's own hold stays for its run.
+            drop(lock);
+            let text = if busy {
+                app.t("team.promote_busy").to_string()
+            } else {
+                app.tf("team.start_failed", &[("error", &e)])
+            };
+            promote_failed(app, i, text);
+        }
         Err(e) => {
             s.account_lock = None;
             drop(lock);
             let target = usage::account_name(&s.tool, to.as_deref());
-            let text = if p.team && !busy {
-                app.tf("team.start_failed", &[("error", &e)])
-            } else if busy {
+            let text = if busy {
                 app.tf("team.switch_busy", &[("target", &target)])
             } else {
                 format!("AI: switch to {target} failed: {e}")
@@ -1201,6 +1318,14 @@ fn run(
     let s = &mut app.ai.sessions[i];
     let target = usage::account_name(&tool_name, to.as_deref());
     match started {
+        Err(e) if p.team => {
+            // A promote holds no target: the session's own hold stays for its run.
+            drop(lock);
+            let old = s.team_grant.take();
+            super::team_start::retire(app, old);
+            let text = app.tf("team.start_failed", &[("error", &e)]);
+            promote_failed(app, i, text);
+        }
         Err(e) => {
             // Both holds go: the old run has ended, the new one never ran. No further attempt.
             s.account_lock = None;
@@ -1208,11 +1333,7 @@ fn run(
             // P2-9: the ended run's leader token goes too.
             let old = s.team_grant.take();
             super::team_start::retire(app, old);
-            if p.team {
-                app.error(app.tf("team.start_failed", &[("error", &e)]));
-            } else {
-                app.error(format!("AI: switch to {target} failed: {e}"));
-            }
+            app.error(format!("AI: switch to {target} failed: {e}"));
         }
         Ok(((t, program, output, usage_files, grant), mode)) => {
             // The run it replaces has exited, so nothing of it is left to end.
@@ -1306,6 +1427,8 @@ fn promoted(
 ) {
     let tab_name = app.t("team.tab_name").to_string();
     let s = &mut app.ai.sessions[i];
+    // The team run is in the tab: from here on it is a team tab (restart, switch, restore).
+    s.team = true;
     s.mode = mode;
     s.usage_file = usage_files.as_ref().map(|f| f.report.clone());
     s.usage_files = usage_files;
@@ -1334,6 +1457,7 @@ fn promoted(
         return;
     }
     let s = &mut app.ai.sessions[i];
+    p.owed = true;
     p.phase = Phase::Starting {
         pid: s.tab.pid(),
         since: now,
@@ -1368,29 +1492,34 @@ fn logged(app: &App, tool: &str, p: &Pending, to: Option<&str>) -> super::run_lo
 }
 
 /// The new run is starting: reads its screen once after each quiet second and types the
-/// continue prompt, moves on from a login screen, or gives up with a notice.
+/// continue prompt (the team prompt when it is owed, [`Pending::owed`]), moves on from a login
+/// screen, or gives up with a notice.
 fn watch(app: &mut App, i: usize, now: Instant) -> bool {
     let s = &mut app.ai.sessions[i];
     let Some(p) = &mut s.switch.pending else {
         return false;
     };
-    let team = p.team;
+    let (team, owed) = (p.team, p.owed);
     let Phase::Starting { pid, since, read } = &mut p.phase else {
         return false;
     };
-    // Exited, or another run took the tab: nothing is typed, nothing is started.
+    // Exited, or another run took the tab: nothing is typed, nothing is started. A team prompt
+    // owed to it is the user's to type then.
     if !s.tab.running() || s.tab.pid() != *pid {
         s.switch.pending = None;
-        return false;
+        if owed {
+            type_team_prompt(app);
+        }
+        return owed;
     }
     let who = usage::account_name(&s.tool, s.account.as_deref());
     if now.saturating_duration_since(*since) >= PROMPT_WAIT {
         let typed = s.switch.typed;
         s.switch.pending = None;
-        // A promoted tab is always told: its leader starts only on the team prompt.
-        let tell = !typed || team;
+        // A run owed the team prompt is always told: its leader starts only on that prompt.
+        let tell = !typed || owed;
         if tell {
-            not_typed(app, team, &who);
+            not_typed(app, owed, &who);
         }
         return tell;
     }
@@ -1411,8 +1540,8 @@ fn watch(app: &mut App, i: usize, now: Instant) -> bool {
     let rows: Vec<&str> = rows.iter().map(String::as_str).collect();
     match start_screen(&s.tool, &rows, grid.cols) {
         Shown::Busy => false,
-        // The account of a promoted tab was chosen by the user and just ran: no other one is
-        // tried; the user signs in and types the team prompt.
+        // The account of a promote was chosen by the user and just ran: no other one is tried;
+        // the user signs in and types the team prompt.
         Shown::Login | Shown::Dialog if team => {
             s.switch.pending = None;
             type_team_prompt(app);
@@ -1425,38 +1554,36 @@ fn watch(app: &mut App, i: usize, now: Instant) -> bool {
         Shown::Dialog => {
             let typed = s.switch.typed;
             s.switch.pending = None;
-            if !typed {
-                app.warn(waiting(&who));
+            let tell = !typed || owed;
+            if tell {
+                not_typed(app, owed, &who);
             }
-            !typed
-        }
-        Shown::Ready if team => {
-            let typed = s.switch.typed;
-            s.switch.pending = None;
-            // Whatever the user typed first goes before the team prompt would: not typed.
-            if typed {
-                type_team_prompt(app);
-                return true;
-            }
-            let mut bytes = vr_term::encode_paste(spawn::TEAM_PROMPT, grid.modes);
-            bytes.push(b'\r');
-            s.limit_watch.typed_input(&bytes);
-            if s.tab.write(&bytes).is_err() {
-                type_team_prompt(app);
-            }
-            true
+            tell
         }
         Shown::Ready => {
             let typed = s.switch.typed;
-            // A new conversation has nothing to continue: nothing is typed into it. The live run
-            // after a wait for its reset goes on with its own conversation.
+            // A new conversation has nothing to continue: nothing is typed into it (a team
+            // tab's got the team prompt as its first argument). The live run after a wait for
+            // its reset goes on with its own conversation.
             let here = p.here;
             let fresh = p.id.is_none() && !here;
             s.switch.pending = None;
-            if typed || fresh {
+            if fresh {
                 return false;
             }
-            let text = app.settings.ai_auto_switch_prompt.clone();
+            if typed {
+                // Whatever the user typed first goes before the prompt would: not typed. The
+                // team prompt is named, since the leader starts only on it.
+                if owed {
+                    type_team_prompt(app);
+                }
+                return owed;
+            }
+            let text = if owed {
+                spawn::TEAM_PROMPT.to_string()
+            } else {
+                app.settings.ai_auto_switch_prompt.clone()
+            };
             let fits = (1..=200).contains(&text.chars().count());
             if !fits || text.chars().any(char::is_control) {
                 app.warn(waiting(&who));
@@ -1478,7 +1605,7 @@ fn watch(app: &mut App, i: usize, now: Instant) -> bool {
                 s.switch.continued = true;
             }
             if s.tab.write(&bytes).is_err() {
-                app.warn(waiting(&who));
+                not_typed(app, owed, &who);
             }
             true
         }
@@ -1489,10 +1616,10 @@ fn waiting(who: &str) -> String {
     format!("{who} is waiting: type to continue")
 }
 
-/// Nothing was typed into the new run of a switch: a promoted tab names the team prompt, any
+/// Nothing was typed into the new run of a switch: a run owed the team prompt names it, any
 /// other says to type to continue.
-fn not_typed(app: &mut App, team: bool, who: &str) {
-    if team {
+fn not_typed(app: &mut App, owed: bool, who: &str) {
+    if owed {
         type_team_prompt(app);
     } else {
         app.warn(waiting(who));
@@ -1518,6 +1645,9 @@ fn next_after_login(app: &mut App, i: usize, now: Instant) {
     };
     if !room(s, now) {
         turn_off(app, i);
+        if p.owed {
+            type_team_prompt(app);
+        }
         return;
     }
     app.warn(format!("{who} is not logged in; trying the next account"));
@@ -1531,6 +1661,10 @@ fn next_after_login(app: &mut App, i: usize, now: Instant) {
         usage::now_secs(),
     ) else {
         none_left(app, &tool, &p.skipped);
+        // The user signs in here and types the team prompt the run is owed.
+        if p.owed {
+            type_team_prompt(app);
+        }
         return;
     };
     let s = &mut app.ai.sessions[i];

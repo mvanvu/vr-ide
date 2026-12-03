@@ -1041,6 +1041,9 @@ in_place_done = "Nhóm AI: {who} giờ là trưởng nhóm; /ai-dev-team:dev-tea
 in_place_new = "Nhóm AI: {who} là trưởng nhóm trên một cuộc hội thoại mới (không biết id cuộc hội thoại của nó)"
 in_place_type = "Nhóm AI: /ai-dev-team:dev-team chưa được gõ vào tab nhóm; hãy gõ nó ở đó để bắt đầu trưởng nhóm"
 in_place_not_ended = "AI: Khởi động nhóm: {who} không kết thúc; nó vẫn là phiên thường"
+in_place_wait = "AI: Khởi động nhóm: phiên claude này trở thành trưởng nhóm khi lượt hiện tại xong; sau đó nó khởi động lại trên cùng cuộc hội thoại"
+in_place_back = "AI: {who} tiếp tục là phiên thường trên cuộc hội thoại của nó"
+promote_busy = "AI: Khởi động nhóm thất bại: một vr-ide khác vẫn đang xóa các bản chụp plugin cũ sau lần thử thứ hai"
 # P4-3: chuyển thư mục trạng thái cũ của nhóm khi Khởi động nhóm.
 migrate_committed = "Nhóm AI: đã chuyển thư mục trạng thái của nhóm {old}/ sang {new}/ (commit {commit})"
 migrate_staged = "Nhóm AI: đã chuyển thư mục trạng thái của nhóm {old}/ sang {new}/; thư mục này chưa từng được commit nên việc chuyển chỉ được stage, chưa commit"

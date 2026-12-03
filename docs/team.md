@@ -29,15 +29,20 @@ command has no key binding.
 machine (not a team tab) in one of the workspace folders, no team tab of that folder runs in this
 window, and `/team @account` names no other account, **AI: Start Team** opens no new tab: that
 session becomes the team leader. A leader gets the team tools, its environment and its settings
-only when claude starts, so a running claude cannot become one as it runs: vr-ide ends it and starts
+only when claude starts, so a running claude cannot become one as it runs: vr-ide waits until claude
+is idle (a turn under way is never cut short; a usage limit ends the turn too), ends it and starts
 the same tab again on the same account and conversation (`--resume <id>`) as a team run, then
-types `/ai-dev-team:dev-team` and Enter once its input box shows. From then on it is a team tab
+types `/ai-dev-team:dev-team` and Enter once its input box shows. If a usage limit shows before the
+prompt is typed, the account switch gives the prompt to the next account's run (or to this one
+after its reset) in place of the continue prompt. From then on it is a team tab
 (named `team` unless you named it), kept as one across restarts, account switches and session
 restore. If vr-ide does not know the conversation id yet, a new team conversation starts in the
 same tab with the prompt, and a notice says so. If the prompt cannot be typed (a dialog or the
 login screen shows, you typed first, or the input box does not come within 30 s), a notice asks you
 to type `/ai-dev-team:dev-team` yourself; a session that does not end stays an ordinary one, with a
-notice. In every other case (no AI session, another tool, a team tab, the panel not focused)
+notice. Nothing is touched when this window has no plugin source; if the team's copy check or the
+team run's start fails after the session ended, the tab stays an ordinary session and starts again on
+its conversation, with a notice. In every other case (no AI session, another tool, a team tab, the panel not focused)
 a new team tab opens as described above.
 
 An ordinary `/ai claude` session also gets the plugin snapshot, but no first prompt; the plugin's
