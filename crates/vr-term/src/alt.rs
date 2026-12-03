@@ -175,6 +175,9 @@ fn fit(content: &Grid, main: Grid) -> Grid {
     cells.resize_with(main.rows * cols, blank);
     Grid {
         cells,
+        // `main`'s wraps and links belong to rows this view no longer shows.
+        wrapped: Vec::new(),
+        hyperlinks: Vec::new(),
         cursor: Cursor {
             visible: false,
             ..main.cursor
