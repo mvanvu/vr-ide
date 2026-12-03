@@ -1,9 +1,16 @@
 //! AC-C4 latency gate: typing stays as fast while the cleanup engine scans a 200k-entry tree
 //! and a CPU-busy child (a stand-in for `cargo clean`) runs below it as when nothing runs.
 //!
-//! Slow and machine-dependent, so it is `#[ignore]`; run it in release through the heavy
-//! wrapper:
+//! Slow and machine-dependent, so it runs only when asked for with `--ignored`; run it in release
+//! through the heavy wrapper:
 //! `cargo test --release -p vr-ide --test cleanup_latency -- --ignored --nocapture`
+//!
+//! No libtest harness (`harness = false` in Cargo.toml): `prio::command` puts the supervision
+//! shim in front of the child by re-executing the current executable as `orch-shim --parent
+//! <pid> ...`, which vr-ide's own `main` dispatches. Here the current executable is this test
+//! binary, and libtest would reject those arguments (the child would exit 101 and never load the
+//! CPU), so [`main`] dispatches the shim the same way vr-ide does and otherwise acts as a harness
+//! for this one ignored test.
 //!
 //! The engine's own pieces carry the load, as a pass runs them: a worker thread lowered with
 //! `prio::lower_current_thread` walking the tree with `fsx::walk`, and a child started with
@@ -451,8 +458,106 @@ fn child_ended_by_stop(name: &str, r: &LoadReport) {
     );
 }
 
-#[test]
-#[ignore = "latency gate: run in release through the heavy wrapper (see the module docs)"]
+const TEST_NAME: &str = "typing_latency_during_a_scan_and_a_busy_child_stays_within_the_gate";
+const IGNORE_REASON: &str =
+    "latency gate: run in release through the heavy wrapper (see the module docs)";
+
+/// What cargo asked of this one-test binary, read as libtest reads it.
+#[derive(Debug, Default)]
+struct HarnessArgs {
+    /// `--ignored` / `--include-ignored`: the gate runs.
+    run_ignored: bool,
+    list: bool,
+    exact: bool,
+    filters: Vec<String>,
+    skips: Vec<String>,
+}
+
+impl HarnessArgs {
+    /// libtest options that take a value as the next argument.
+    const WITH_VALUE: &[&str] = &[
+        "--test-threads",
+        "--skip",
+        "--format",
+        "--color",
+        "--logfile",
+        "--shuffle-seed",
+        "-Z",
+    ];
+
+    fn parse(args: &[OsString]) -> HarnessArgs {
+        let mut h = HarnessArgs::default();
+        let mut it = args.iter().map(|a| a.to_string_lossy().into_owned());
+        while let Some(a) = it.next() {
+            match a.as_str() {
+                "--ignored" | "--include-ignored" => h.run_ignored = true,
+                "--list" => h.list = true,
+                "--exact" => h.exact = true,
+                "--skip" => h.skips.extend(it.next()),
+                _ if a.starts_with("--skip=") => h.skips.push(a["--skip=".len()..].to_string()),
+                _ if Self::WITH_VALUE.contains(&a.as_str()) => {
+                    it.next();
+                }
+                // Every other flag (--nocapture, --quiet, --test-threads=N, ...) changes nothing
+                // for a single sequential test.
+                _ if a.starts_with('-') => {}
+                _ => h.filters.push(a),
+            }
+        }
+        h
+    }
+
+    /// The test passes the name filters and no `--skip` matches it.
+    fn selects(&self, name: &str) -> bool {
+        let hit = |f: &String| {
+            if self.exact {
+                f == name
+            } else {
+                name.contains(f.as_str())
+            }
+        };
+        (self.filters.is_empty() || self.filters.iter().any(hit))
+            && !self.skips.iter().any(|s| name.contains(s.as_str()))
+    }
+}
+
+fn main() {
+    let args: Vec<OsString> = std::env::args_os().skip(1).collect();
+    // The child's supervision shim, re-executed from this binary by `prio::command`.
+    if let Some(rest) = vr_ide::cli::orch_shim(&args) {
+        std::process::exit(vr_ide::orch::shim::main(rest));
+    }
+    let h = HarnessArgs::parse(&args);
+    let selected = h.selects(TEST_NAME);
+    if h.list {
+        if selected {
+            println!("{TEST_NAME}: test");
+        }
+        return;
+    }
+    if !selected {
+        println!(
+            "\nrunning 0 tests\n\n\
+             test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out\n"
+        );
+        return;
+    }
+    if !h.run_ignored {
+        println!(
+            "\nrunning 1 test\ntest {TEST_NAME} ... ignored, {IGNORE_REASON}\n\n\
+             test result: ok. 0 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out\n"
+        );
+        return;
+    }
+    println!("\nrunning 1 test");
+    // A failed gate panics: the process exits 101 with the message, as a libtest failure does.
+    typing_latency_during_a_scan_and_a_busy_child_stays_within_the_gate();
+    println!(
+        "test {TEST_NAME} ... ok\n\n\
+         test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n"
+    );
+}
+
 fn typing_latency_during_a_scan_and_a_busy_child_stays_within_the_gate() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("big.txt");
