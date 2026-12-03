@@ -2289,6 +2289,12 @@ fn copy_selection(app: &mut App) {
     let (Some(sel), Some(tab)) = (app.terminal.selection, app.terminal.active_tab()) else {
         return;
     };
+    // A click (press and release on one cell) only gives the focus: it selects nothing and
+    // leaves what the user copied elsewhere on the clipboard (AC-P3).
+    if sel.anchor == sel.head {
+        app.terminal.selection = None;
+        return;
+    }
     let text = selected_text(&tab.grid, sel);
     if text.is_empty() {
         app.terminal.selection = None;

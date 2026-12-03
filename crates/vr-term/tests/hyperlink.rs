@@ -52,3 +52,19 @@ fn a_url_wrapped_at_the_edge_is_found_whole_from_any_row() {
         );
     }
 }
+
+/// Hostile output through the real emulator: an OSC 8 URI over `MAX_LINK_LEN` leaves its text
+/// on the screen and no hyperlink run in the snapshot.
+#[test]
+fn an_over_long_osc8_uri_reaches_the_snapshot_as_no_link() {
+    let script = format!(
+        "printf 'go \\033]8;;https://e.example/%s\\033\\\\here\\033]8;;\\033\\\\ now' \
+         \"$(head -c {} /dev/zero | tr '\\0' a)\"; sleep 30",
+        vr_term::MAX_LINK_LEN
+    );
+    let (term, wake) = spawn(&script);
+    let g = wait_for(&term, &wake, T, |g| g.row_text(0).contains("now"));
+    assert_eq!(g.row_text(0), "go here now");
+    assert!(g.hyperlinks.is_empty(), "{:?}", g.hyperlinks.len());
+    assert_eq!(link_at(&g, 0, 4), None);
+}

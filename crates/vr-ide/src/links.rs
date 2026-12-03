@@ -5,14 +5,19 @@
 //! What opens, all decided here:
 //! - `http://` / `https://` URLs (in the text or as OSC 8 hyperlinks) go to the desktop opener,
 //!   exec'd directly with the URL as its one argument (no shell), detached and reaped off the
-//!   UI thread; any other scheme, a control character or a space in the URL refuses it (AC-L4);
+//!   UI thread; any other scheme, a control character, an invisible format character (bidi
+//!   override, zero-width) or a space in the URL refuses it (AC-L4);
 //! - file references (`path`, `path:line`, `path:line:col`) and `file://` OSC 8 hyperlinks open
 //!   in the editor at that line, only when the path is an existing regular file under the
 //!   session's folder (a terminal: the workspace folders and the folder it started in) on this
-//!   machine; a session on an SSH place, or a terminal running an ssh session, never opens a
-//!   path locally (AC-L3, AC-L4).
+//!   machine; relative paths start in the folder of the program holding the terminal (the shell,
+//!   or the program it runs); a session on an SSH place, a terminal running an ssh session, or a
+//!   terminal whose foreground program is a remote login (`ssh`, `mosh`, ...) never opens a path
+//!   locally (AC-L3, AC-L4).
 //!
-//! With ctrl held, the link under the pointer is underlined (AC-L5).
+//! With ctrl held, the link under the pointer is underlined (AC-L5), and an OSC 8 link whose
+//! target is not its visible text shows the target in the status row, so a link drawn as one
+//! address never opens another one unseen.
 
 use std::ffi::OsString;
 use std::os::unix::ffi::OsStringExt;
@@ -54,6 +59,17 @@ pub struct Links {
 pub(crate) struct Hover {
     pane: Pane,
     cells: Vec<(LinkSpan, String)>,
+    /// The OSC 8 target when it is not the text drawn: shown in the status row.
+    target: Option<String>,
+}
+
+impl Hover {
+    /// The hovered cells still hold the text they held.
+    fn holds(&self, grid: &Grid) -> bool {
+        self.cells
+            .iter()
+            .all(|(s, text)| span_text(grid, s) == *text)
+    }
 }
 
 /// What a click on a link does once it passed every check.
@@ -69,8 +85,22 @@ pub(crate) enum Open {
     },
 }
 
-/// Longest URL handed to the opener.
-pub(crate) const MAX_URL: usize = 8192;
+/// Longest URL handed to the opener (the snapshot keeps no longer OSC 8 URI either).
+pub(crate) const MAX_URL: usize = vr_term::MAX_LINK_LEN;
+
+/// Foreground programs whose output names files on another machine or in a container: their
+/// paths are never opened on this disk.
+const REMOTE_PROGRAMS: &[&str] = &[
+    "ssh",
+    "mosh",
+    "mosh-client",
+    "autossh",
+    "sshpass",
+    "telnet",
+    "docker",
+    "podman",
+    "kubectl",
+];
 
 /// The mouse hook of a terminal view, called before the view forwards the event to its
 /// program or starts a selection. `grid` is where its grid is drawn.
@@ -107,17 +137,28 @@ pub fn mouse(app: &mut App, pane: Pane, ev: &MouseEvent, grid: Rect) -> bool {
     }
 }
 
-/// Underlines the hovered link of `pane`, drawn in `area` (the grid's cells).
-pub(crate) fn underline(buf: &mut Buffer, area: Rect, app: &App, pane: Pane) {
-    let Some(h) = app.links.hover.as_ref().filter(|h| h.pane == pane) else {
+/// Underlines the hovered link of `pane`, whose `grid` is drawn in `area` (the grid's cells),
+/// and when it is an OSC 8 link whose target is not its text, draws " → <target>" in `label`
+/// style over the grid's bottom row (its top row when the link is on the bottom one), as VTE
+/// does: the click never opens an address the user did not see. Inside the grid, not in a
+/// status row: an SSH session's status row shows only what vr-ide validated (SEC-S12).
+/// Called by the grid renderer before anything is drawn over the cells (the exited banner,
+/// the scrollback indicator), so every view of a terminal shows it.
+pub(crate) fn underline(
+    buf: &mut Buffer,
+    area: Rect,
+    links: &Links,
+    pane: Pane,
+    grid: &Grid,
+    label: Style,
+) {
+    let Some(h) = links
+        .hover
+        .as_ref()
+        .filter(|h| h.pane == pane && h.holds(grid))
+    else {
         return;
     };
-    let Some(grid) = grid_of(app, pane) else {
-        return;
-    };
-    if h.cells.iter().any(|(s, text)| span_text(grid, s) != *text) {
-        return;
-    }
     let style = Style::new().add_modifier(Modifier::UNDERLINED);
     for (s, _) in &h.cells {
         if s.row >= usize::from(area.height) {
@@ -127,6 +168,17 @@ pub(crate) fn underline(buf: &mut Buffer, area: Rect, app: &App, pane: Pane) {
             buf[(area.x + c as u16, area.y + s.row as u16)].set_style(style);
         }
     }
+    let Some(target) = &h.target else {
+        return;
+    };
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let bottom = area.height - 1;
+    let on_bottom = h.cells.iter().any(|(s, _)| s.row == usize::from(bottom));
+    let y = area.y + if on_bottom { 0 } else { bottom };
+    let text = format!(" → {} ", crate::ui::safe_text::sanitize(target));
+    buf.set_stringn(area.x, y, &text, usize::from(area.width), label);
 }
 
 /// The link under the event's cell, checked and resolved, with what to underline.
@@ -137,7 +189,7 @@ fn hit(app: &App, pane: Pane, ev: &MouseEvent, area: Rect) -> Option<(Open, Hove
     let found = vr_term::link_at(grid, usize::from(row), usize::from(col))?;
     let local = local_of(app, pane);
     let open = resolve(&found.target, local.as_ref(), host_name)?;
-    let cells = found
+    let cells: Vec<(LinkSpan, String)> = found
         .spans
         .into_iter()
         .map(|s| {
@@ -145,7 +197,21 @@ fn hit(app: &App, pane: Pane, ev: &MouseEvent, area: Rect) -> Option<(Open, Hove
             (s, text)
         })
         .collect();
-    Some((open, Hover { pane, cells }))
+    let target = match &found.target {
+        LinkTarget::Hyperlink(uri) => {
+            let text: String = cells.iter().map(|(_, t)| t.as_str()).collect();
+            (text.trim() != uri).then(|| uri.clone())
+        }
+        LinkTarget::Url(_) | LinkTarget::Path { .. } => None,
+    };
+    Some((
+        open,
+        Hover {
+            pane,
+            cells,
+            target,
+        },
+    ))
 }
 
 fn grid_of(app: &App, pane: Pane) -> Option<&Grid> {
@@ -179,13 +245,26 @@ fn local_of(app: &App, pane: Pane) -> Option<Local> {
             }
             let mut roots = app.workspace.local_paths();
             roots.extend(tab.cwd.clone());
-            // The shell's folder now, as `cd` left it; the folder it started in otherwise.
-            let base = tab
-                .pid()
-                // place: local (a shell on this machine: remote and ssh tabs returned above)
-                .and_then(|pid| std::fs::read_link(format!("/proc/{pid}/cwd")).ok())
-                .or_else(|| tab.cwd.clone())
-                .or_else(|| roots.first().cloned())?;
+            let base = match tab.pid() {
+                // Another program holds the terminal (`make -C sub`, a typed `ssh host`): its
+                // paths are relative to its own folder, and a remote login's are not on this
+                // disk. When that program or its folder cannot be told, no path opens.
+                Some(_) if tab.running() && !tab.shell_in_foreground() => {
+                    let pgid = tab.foreground_pgid()?;
+                    let name = tab.foreground_name()?;
+                    if REMOTE_PROGRAMS.contains(&name.as_str()) {
+                        return None;
+                    }
+                    // place: local (a program here: remote and ssh tabs returned above)
+                    std::fs::read_link(format!("/proc/{pgid}/cwd")).ok()?
+                }
+                // The shell's folder now, as `cd` left it; the folder it started in otherwise.
+                pid => pid
+                    // place: local (a shell on this machine: remote and ssh tabs returned above)
+                    .and_then(|pid| std::fs::read_link(format!("/proc/{pid}/cwd")).ok())
+                    .or_else(|| tab.cwd.clone())
+                    .or_else(|| roots.first().cloned())?,
+            };
             Some(Local { base, roots })
         }
         Pane::Ai => {
@@ -237,8 +316,8 @@ pub(crate) fn resolve(
 }
 
 /// An `http://` or `https://` URL (scheme in any case) with something after the scheme, no
-/// control character or space, at most [`MAX_URL`] bytes. It starts with a letter, so the
-/// opener never reads it as an option.
+/// control character, invisible format character or space, at most [`MAX_URL`] bytes. It
+/// starts with a letter, so the opener never reads it as an option.
 pub(crate) fn web_url(url: &str) -> bool {
     let Some((scheme, rest)) = url.split_once("://") else {
         return false;
@@ -246,12 +325,42 @@ pub(crate) fn web_url(url: &str) -> bool {
     (scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
         && !rest.is_empty()
         && url.len() <= MAX_URL
-        && !url.chars().any(|c| c.is_control() || c.is_whitespace())
+        && !url
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || is_format(c))
+}
+
+/// Unicode format characters (general category Cf): bidi overrides and isolates, zero-width
+/// joiners and spaces, the BOM, tag characters. They draw as nothing or reorder the text
+/// around them, so a link holding one is not what it looks like.
+fn is_format(c: char) -> bool {
+    matches!(c,
+        '\u{ad}'
+        | '\u{600}'..='\u{605}'
+        | '\u{61c}'
+        | '\u{6dd}'
+        | '\u{70f}'
+        | '\u{890}'..='\u{891}'
+        | '\u{8e2}'
+        | '\u{180e}'
+        | '\u{200b}'..='\u{200f}'
+        | '\u{202a}'..='\u{202e}'
+        | '\u{2060}'..='\u{2064}'
+        | '\u{2066}'..='\u{206f}'
+        | '\u{feff}'
+        | '\u{fff9}'..='\u{fffb}'
+        | '\u{110bd}'
+        | '\u{110cd}'
+        | '\u{13430}'..='\u{1343f}'
+        | '\u{1bca0}'..='\u{1bca3}'
+        | '\u{1d173}'..='\u{1d17a}'
+        | '\u{e0001}'
+        | '\u{e0020}'..='\u{e007f}')
 }
 
 /// The path of a `file://` URI on this machine: no host, `localhost` or this machine's name;
-/// percent escapes decoded, query and fragment dropped. `None` for another host, a bad escape
-/// or a NUL.
+/// percent escapes decoded, query and fragment dropped. `None` for another host, a bad escape,
+/// a NUL, a control or a format character.
 pub(crate) fn file_uri_path(uri: &str, host: impl FnOnce() -> Option<String>) -> Option<PathBuf> {
     let scheme = uri.get(..7)?;
     if !scheme.eq_ignore_ascii_case("file://") {
@@ -262,7 +371,7 @@ pub(crate) fn file_uri_path(uri: &str, host: impl FnOnce() -> Option<String>) ->
     let here = authority.is_empty()
         || authority.eq_ignore_ascii_case("localhost")
         || host().is_some_and(|h| h.eq_ignore_ascii_case(authority));
-    if !here || uri.chars().any(char::is_control) {
+    if !here || uri.chars().any(|c| c.is_control() || is_format(c)) {
         return None;
     }
     let path = path.split(['?', '#']).next()?;
@@ -273,13 +382,19 @@ pub(crate) fn file_uri_path(uri: &str, host: impl FnOnce() -> Option<String>) ->
     Some(PathBuf::from(OsString::from_vec(bytes)))
 }
 
+/// `%XX` escapes decoded; `None` unless both `X` are hex digits (`from_str_radix` alone would
+/// take a sign: `%+1`).
 fn percent_decode(s: &str) -> Option<Vec<u8>> {
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
     while i < b.len() {
         if b[i] == b'%' {
-            let hex = std::str::from_utf8(b.get(i + 1..i + 3)?).ok()?;
+            let hex = b.get(i + 1..i + 3)?;
+            if !hex.iter().all(u8::is_ascii_hexdigit) {
+                return None;
+            }
+            let hex = std::str::from_utf8(hex).ok()?;
             out.push(u8::from_str_radix(hex, 16).ok()?);
             i += 3;
         } else {

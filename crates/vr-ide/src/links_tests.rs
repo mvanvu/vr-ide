@@ -17,6 +17,7 @@ use crate::ai::AiSession;
 use crate::ai::spawn::StartMode;
 use crate::app::{App, Focus};
 use crate::app_tests::test_app;
+use crate::clipboard::{Clipboard, MemoryClipboard};
 use crate::commands::terminal::TermTab;
 use crate::links::{self, Local, Open};
 use crate::terminal_tests::{ctrl_backtick, tab, term_app, typ, wait_text};
@@ -546,4 +547,279 @@ fn ctrl_hover_underline_in_a_session_goes_when_the_screen_changes() {
             .modifier
             .contains(Modifier::UNDERLINED)
     );
+}
+
+// ---- Fix round 1 -------------------------------------------------------------------------------
+
+fn underlined(t: &Terminal<TestBackend>, p: (u16, u16)) -> bool {
+    t.backend().buffer()[p]
+        .modifier
+        .contains(Modifier::UNDERLINED)
+}
+
+fn on_screen(t: &Terminal<TestBackend>, needle: &str) -> bool {
+    let buf = t.backend().buffer();
+    (0..buf.area.height).any(|y| {
+        (0..buf.area.width)
+            .map(|x| buf[(x, y)].symbol())
+            .collect::<String>()
+            .contains(needle)
+    })
+}
+
+/// AC-L5: a tab in full screen (f11) draws through the full-screen view; ctrl+hover
+/// underlines there too.
+#[test]
+fn ctrl_hover_underlines_in_full_screen_too() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = term_fake_app(
+        dir.path(),
+        grid(80, 9, &["xyzzy https://example.com/full now"]),
+    );
+    app.terminal.full = true;
+    let t = draw(&mut app, 80, 24);
+    assert!(crate::commands::terminal::full_screen(&app));
+    let at = find(&t, "example.com");
+    mouse(&mut app, MouseEventKind::Moved, at, CTRL);
+    let t = draw(&mut app, 80, 24);
+    assert!(underlined(&t, at), "full screen shows the underline");
+}
+
+/// AC-L5: the exited banner on the last row is drawn over the grid, underline included: a
+/// hovered link on that row leaves the banner text plain.
+#[test]
+fn the_exited_banner_is_never_underlined() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = term_fake_app(dir.path(), grid(80, 9, &[]));
+    draw(&mut app, 80, 24);
+    let area = app.layout.terminal;
+    let rows = usize::from(area.height - 1);
+    let mut lines = vec![""; rows];
+    let link = "https://example.com/under/the/banner/that/is/long/enough/xx";
+    lines[rows - 1] = link;
+    app.terminal.tabs[0] = TermTab::fake(grid(80, rows, &lines), "sh", TermStatus::Exited(0));
+    app.terminal.tabs[0].cwd = Some(dir.path().to_path_buf());
+    draw(&mut app, 80, 24);
+    let y = area.y + area.height - 1;
+    mouse(&mut app, MouseEventKind::Moved, (area.x + 10, y), CTRL);
+    assert!(
+        app.links.hover.is_some(),
+        "the link under the banner row was hit"
+    );
+    let t = draw(&mut app, 80, 24);
+    for x in area.x..area.x + area.width {
+        assert!(!underlined(&t, (x, y)), "banner cell {x} underlined");
+    }
+}
+
+/// CWE-451: an OSC 8 link drawn as one address shows its real target while ctrl hovers it;
+/// a link whose text is its target, and a plain URL, show nothing extra.
+#[test]
+fn ctrl_hover_on_an_osc8_link_shows_a_target_that_differs_from_its_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let text = "https://github.com/login";
+    let mut g = grid(
+        100,
+        30,
+        &[text, "https://same.example/", "plain https://x.example/p"],
+    );
+    g.hyperlinks = vec![
+        HyperlinkRun {
+            row: 0,
+            start: 0,
+            end: text.len(),
+            uri: "https://evil.example/steal".into(),
+        },
+        HyperlinkRun {
+            row: 1,
+            start: 0,
+            end: 21,
+            uri: "https://same.example/".into(),
+        },
+    ];
+    let mut app = ai_app(dir.path(), g);
+    let t = draw(&mut app, 120, 40);
+    let at = find(&t, "github.com");
+    mouse(&mut app, MouseEventKind::Moved, at, CTRL);
+    let t = draw(&mut app, 120, 40);
+    assert!(underlined(&t, at));
+    assert!(on_screen(&t, "→ https://evil.example/steal"));
+
+    mouse(
+        &mut app,
+        MouseEventKind::Moved,
+        find(&t, "same.example"),
+        CTRL,
+    );
+    let t = draw(&mut app, 120, 40);
+    assert!(!on_screen(&t, "→"), "text and target agree");
+    mouse(&mut app, MouseEventKind::Moved, find(&t, "x.example"), CTRL);
+    let t = draw(&mut app, 120, 40);
+    assert!(!on_screen(&t, "→"), "a plain URL is its own target");
+    mouse(
+        &mut app,
+        MouseEventKind::Moved,
+        find(&t, "github.com"),
+        NONE,
+    );
+    let t = draw(&mut app, 120, 40);
+    assert!(!on_screen(&t, "→ https://evil"), "gone without ctrl");
+}
+
+/// CWE-451: bidi overrides, zero-width and other invisible format characters refuse a link;
+/// a percent escape needs two hex digits (no sign).
+#[test]
+fn invisible_format_characters_and_signed_escapes_refuse_a_link() {
+    for bad in [
+        "https://github.com\u{202e}nigol/",
+        "https://exa\u{200b}mple.com/",
+        "https://e.com/\u{2066}x\u{2069}",
+        "https://e.com/\u{feff}",
+        "https://e.com/\u{ad}",
+        "https://e.com/\u{e0041}",
+    ] {
+        assert!(!links::web_url(bad), "{bad:?}");
+    }
+    assert!(links::web_url("https://e.com/caf\u{e9}"), "plain non-ASCII");
+    let host = || None;
+    assert_eq!(links::file_uri_path("file:///tmp/a\u{202e}b", host), None);
+    assert_eq!(links::file_uri_path("file:///tmp/a%+1", host), None);
+    assert_eq!(links::file_uri_path("file:///tmp/a%-1", host), None);
+    assert_eq!(
+        links::file_uri_path("file:///tmp/a%41%6a", host),
+        Some(PathBuf::from("/tmp/aAj"))
+    );
+}
+
+/// Starts the real shell of `term_app`, types `line` and waits until the program the line
+/// runs holds the terminal (its `comm` is `program`) and printed `marker` on a row of its own;
+/// returns the screen cell of that row's first character.
+fn run_in_foreground(app: &mut App, line: &str, program: &str, marker: &str) -> (u16, u16) {
+    app.keyboard_enhanced = true;
+    draw(app, 80, 24);
+    ctrl_backtick(app);
+    draw(app, 80, 24);
+    wait_text(app, "$");
+    typ(app, line);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let row = loop {
+        let g = tab(app).grid_now();
+        let row = (0..g.rows).find(|&r| g.row_text(r) == marker);
+        if let (Some(row), Some(program_now)) = (row, tab(app).foreground_name())
+            && program_now == program
+        {
+            break row;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{program} never held the terminal"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    draw(app, 80, 24);
+    let area = app.layout.terminal;
+    (area.x + 1, area.y + 1 + row as u16)
+}
+
+/// USER-13: a relative path printed by a program running in another folder than the shell
+/// (`make -C sub`) opens from that program's folder.
+#[test]
+fn a_path_opens_from_the_folder_of_the_program_holding_the_terminal() {
+    let (d, mut app, _) = term_app();
+    std::fs::create_dir(d.path().join("sub")).unwrap();
+    std::fs::write(d.path().join("x.rs"), "top 1\ntop 2\n").unwrap();
+    std::fs::write(d.path().join("sub/x.rs"), "sub 1\nsub 2\n").unwrap();
+    let at = run_in_foreground(
+        &mut app,
+        "(cd sub && echo x.rs:2 && exec cat)\n",
+        "cat",
+        "x.rs:2",
+    );
+    click(&mut app, at, CTRL);
+    let (path, line, _) = active_path_and_pos(&app);
+    assert_eq!(
+        path.canonicalize().unwrap(),
+        d.path().join("sub/x.rs").canonicalize().unwrap()
+    );
+    assert_eq!(line, 1);
+}
+
+/// USER-13 / AC-L4: a hand-typed remote login in a local tab: its paths name files on the far
+/// side, so none opens here.
+#[test]
+fn a_path_printed_under_a_typed_ssh_never_opens_locally() {
+    let (d, mut app, _) = term_app();
+    std::fs::write(d.path().join("x.rs"), "local 1\nlocal 2\n").unwrap();
+    std::fs::create_dir(d.path().join("bin")).unwrap();
+    std::os::unix::fs::symlink("/bin/cat", d.path().join("bin/ssh")).unwrap();
+    let at = run_in_foreground(&mut app, "echo x.rs:2; ./bin/ssh\n", "ssh", "x.rs:2");
+    let docs = app.docs.len();
+    click(&mut app, at, CTRL);
+    assert_eq!(app.docs.len(), docs, "a remote path opened locally");
+}
+
+/// The clipboard holds "copied elsewhere" from now on; returns a handle to read it.
+fn clipboard_from_elsewhere(app: &mut App) -> MemoryClipboard {
+    let mut clip = MemoryClipboard::new();
+    clip.set("copied elsewhere").unwrap();
+    app.clipboard = Box::new(clip.clone());
+    clip
+}
+
+/// AC-P3: a click (press and release on one cell) in a terminal tab only gives the focus: no
+/// selection, the clipboard unchanged; a ctrl+click on a link neither; a drag still copies.
+#[test]
+fn terminal_one_cell_click_keeps_the_clipboard_and_a_drag_copies() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = term_fake_app(
+        dir.path(),
+        grid(80, 9, &["? for shortcuts", "see https://example.com/c"]),
+    );
+    let clip = clipboard_from_elsewhere(&mut app);
+    let t = draw(&mut app, 80, 24);
+    let at = find(&t, "? for");
+    links::take_opened();
+
+    click(&mut app, at, NONE);
+    assert_eq!(clip.contents().as_deref(), Some("copied elsewhere"));
+    assert!(app.terminal.selection.is_none());
+
+    click(&mut app, find(&t, "example.com"), CTRL);
+    assert_eq!(links::take_opened(), vec!["https://example.com/c"]);
+    assert_eq!(clip.contents().as_deref(), Some("copied elsewhere"));
+    assert!(app.terminal.selection.is_none());
+
+    mouse(&mut app, DOWN, at, NONE);
+    let end = (at.0 + 4, at.1);
+    mouse(&mut app, MouseEventKind::Drag(MouseButton::Left), end, NONE);
+    mouse(&mut app, UP, end, NONE);
+    assert_eq!(clip.contents().as_deref(), Some("? for"));
+}
+
+/// AC-P3 in an AI session (Claude Code's "? for shortcuts" row).
+#[test]
+fn ai_one_cell_click_keeps_the_clipboard_and_a_drag_copies() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = ai_app(
+        dir.path(),
+        grid(100, 30, &["? for shortcuts", "see https://example.com/c"]),
+    );
+    let clip = clipboard_from_elsewhere(&mut app);
+    let t = draw(&mut app, 120, 40);
+    let at = find(&t, "? for");
+    links::take_opened();
+
+    click(&mut app, at, NONE);
+    assert_eq!(clip.contents().as_deref(), Some("copied elsewhere"));
+    assert!(app.ai.selection.is_none());
+
+    click(&mut app, find(&t, "example.com"), CTRL);
+    assert_eq!(links::take_opened(), vec!["https://example.com/c"]);
+    assert_eq!(clip.contents().as_deref(), Some("copied elsewhere"));
+
+    mouse(&mut app, DOWN, at, NONE);
+    let end = (at.0 + 4, at.1);
+    mouse(&mut app, MouseEventKind::Drag(MouseButton::Left), end, NONE);
+    mouse(&mut app, UP, end, NONE);
+    assert_eq!(clip.contents().as_deref(), Some("? for"));
 }

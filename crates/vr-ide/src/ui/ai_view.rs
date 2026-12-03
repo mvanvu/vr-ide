@@ -87,9 +87,14 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App, theme: &Theme) {
     if let Some(bar) = bar {
         crate::ui::scrollbar::render(buf, bar, s.tab.grid.scrollback_len, s.tab.scroll, theme);
     }
-    let cursor =
-        crate::ui::terminal_view::render_cells(buf, cells, Some(&s.tab), app.ai.selection, theme);
-    crate::links::underline(buf, cells, app, crate::links::Pane::Ai);
+    let cursor = crate::ui::terminal_view::render_cells(
+        buf,
+        cells,
+        Some(&s.tab),
+        app.ai.selection,
+        Some((&app.links, crate::links::Pane::Ai)),
+        theme,
+    );
     let exited = exited_lines(app, s, grid.width);
     if !exited.is_empty() {
         let below = if reserved > 0 {

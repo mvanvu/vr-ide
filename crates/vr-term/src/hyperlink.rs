@@ -40,6 +40,11 @@ pub struct LinkHit {
 /// Most rows one logical line is joined from; a longer wrapped line is cut there.
 const MAX_JOINED_ROWS: usize = 64;
 
+/// Longest link vr-ide handles, in bytes: an OSC 8 URI over it is not kept in the snapshot,
+/// and the UI hands no longer URL to an opener. The emulator puts no limit on OSC 8, and the
+/// snapshot is taken on every frame.
+pub const MAX_LINK_LEN: usize = 8192;
+
 /// The link at cell (`row`, `col`) of `grid`: an OSC 8 hyperlink first, else a URL or a file
 /// reference in the text of the line the cell is on, rows the line wrapped over included.
 pub fn link_at(grid: &Grid, row: usize, col: usize) -> Option<LinkHit> {
@@ -98,6 +103,14 @@ pub fn link_at(grid: &Grid, row: usize, col: usize) -> Option<LinkHit> {
     let (range, target) = scan(&chars)
         .into_iter()
         .find(|(r, _)| r.contains(&clicked))?;
+    // The line goes on in a row that was not joined (below the screen while scrolled back, or
+    // past the cap): a link that may run on into it would open cut short, so it opens nothing.
+    // The same for a link at the very start of a line that began above the rows joined.
+    let runs_on = wraps(last) && !chars[range.end..].iter().any(|c| c.is_whitespace());
+    let ran_in = first > 0 && wraps(first - 1) && range.start == 0;
+    if runs_on || ran_in {
+        return None;
+    }
     let mut spans: Vec<LinkSpan> = Vec::new();
     for &(r, c) in &at[range] {
         let end = c + if grid.cell(r, c).is_some_and(|x| x.flags.wide) {
@@ -123,12 +136,20 @@ pub fn find_links(text: &str) -> Vec<(Range<usize>, LinkTarget)> {
     scan(&chars)
 }
 
+/// One pass over the text: the URLs come in order and do not overlap, so one cursor walks
+/// them along with the text (the scan stays linear on hostile output).
 fn scan(chars: &[char]) -> Vec<(Range<usize>, LinkTarget)> {
-    let mut found = urls(chars);
+    let urls = urls(chars);
+    let mut found = Vec::new();
+    let mut next = 0;
     let mut i = 0;
     while i < chars.len() {
-        if let Some((r, _)) = found.iter().find(|(r, _)| r.contains(&i)) {
-            i = r.end;
+        while next < urls.len() && urls[next].0.end <= i {
+            next += 1;
+        }
+        let url_start = urls.get(next).map_or(chars.len(), |(r, _)| r.start);
+        if url_start <= i {
+            i = urls[next].0.end;
             continue;
         }
         if !is_path_char(chars[i]) {
@@ -136,14 +157,14 @@ fn scan(chars: &[char]) -> Vec<(Range<usize>, LinkTarget)> {
             continue;
         }
         let start = i;
-        while i < chars.len() && is_path_char(chars[i]) && !found.iter().any(|(r, _)| r.start == i)
-        {
+        while i < url_start && is_path_char(chars[i]) {
             i += 1;
         }
         if let Some((len, target)) = path_ref(&chars[start..i]) {
             found.push((start..start + len, target));
         }
     }
+    found.extend(urls);
     found.sort_by_key(|(r, _)| r.start);
     found
 }
@@ -191,23 +212,26 @@ fn is_url_char(c: char) -> bool {
 }
 
 /// `end` moved back over punctuation that ends the sentence rather than the URL: `.,;:!?'"`,
-/// and a `)` or `]` without its opening one inside the URL.
+/// and a `)` or `]` without its opening one inside the URL. The brackets are counted once and
+/// the counts follow the cut, so a URL followed by thousands of `)` costs one pass.
 fn trim_end(chars: &[char], start: usize, mut end: usize) -> usize {
+    let count = |c: char| chars[start..end].iter().filter(|&&x| x == c).count();
+    let (open_paren, open_bracket) = (count('('), count('['));
+    let (mut close_paren, mut close_bracket) = (count(')'), count(']'));
     while end > start {
-        let last = chars[end - 1];
-        let unbalanced = |open: char, close: char| {
-            let part = &chars[start..end];
-            part.iter().filter(|&&c| c == close).count()
-                > part.iter().filter(|&&c| c == open).count()
-        };
-        let cut = match last {
+        let cut = match chars[end - 1] {
             '.' | ',' | ';' | ':' | '!' | '?' | '\'' | '"' => true,
-            ')' => unbalanced('(', ')'),
-            ']' => unbalanced('[', ']'),
+            ')' => close_paren > open_paren,
+            ']' => close_bracket > open_bracket,
             _ => false,
         };
         if !cut {
             break;
+        }
+        match chars[end - 1] {
+            ')' => close_paren -= 1,
+            ']' => close_bracket -= 1,
+            _ => {}
         }
         end -= 1;
     }
@@ -485,5 +509,62 @@ mod tests {
             link_at(&g, 0, 13).map(|h| h.target),
             Some(url("https://x.io"))
         );
+    }
+
+    /// AC-L2: scrolled back, the bottom row wraps into a row that is not on the screen; the
+    /// URL there would open cut short, so it opens nothing.
+    #[test]
+    fn a_link_running_on_below_the_screen_opens_nothing() {
+        let g = grid(10, &["ok x", "see https:", "//example."], &[1, 2]);
+        assert_eq!(link_at(&g, 2, 3), None);
+        assert_eq!(link_at(&g, 1, 6), None);
+        // A space after the link on the rows joined: it ended there and opens.
+        let g = grid(12, &["https://a.io", " and more te"], &[0, 1]);
+        assert_eq!(
+            link_at(&g, 0, 3).map(|h| h.target),
+            Some(url("https://a.io"))
+        );
+        // Trailing punctuation does not make the end certain: the next row may go on.
+        let g = grid(10, &["https://a.", "io/x.yy/z."], &[0, 1]);
+        assert_eq!(link_at(&g, 0, 3), None);
+    }
+
+    /// AC-L2: a line longer than the rows joined is cut at the cap; a link touching either cut
+    /// edge opens nothing instead of a part of itself.
+    #[test]
+    fn a_link_cut_by_the_joined_rows_cap_opens_nothing() {
+        let rows = 70;
+        let text = format!("see https://{}", "a".repeat(4 * rows - 12));
+        let lines: Vec<String> = text
+            .chars()
+            .collect::<Vec<_>>()
+            .chunks(4)
+            .map(|c| c.iter().collect())
+            .collect();
+        let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+        let wrapped: Vec<usize> = (0..rows - 1).collect();
+        let g = grid(4, &lines, &wrapped);
+        assert_eq!(link_at(&g, 1, 0), None, "runs on past row 64");
+
+        let mut lines = vec!["zzzz".to_string(); 66];
+        lines.extend(["/x.r", "s ok", "    ", "    "].map(String::from));
+        let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+        let g = grid(4, &lines, &(0..=66).collect::<Vec<_>>());
+        assert_eq!(link_at(&g, 67, 0), None, "began above the rows joined");
+    }
+
+    /// Hostile text: a URL followed by tens of thousands of `)`, and thousands of URLs with
+    /// paths between them, scan in one pass (quadratic work would take minutes here).
+    #[test]
+    fn hostile_text_scans_in_linear_time() {
+        let parens = format!("https://a{}", ")".repeat(60_000));
+        let many = "x.rs https://a.io/b ".repeat(10_000);
+        let started = std::time::Instant::now();
+        assert_eq!(targets(&parens), vec![url("https://a")]);
+        let found = find_links(&many);
+        assert_eq!(found.len(), 20_000);
+        assert_eq!(found[1].1, url("https://a.io/b"));
+        let took = started.elapsed();
+        assert!(took < std::time::Duration::from_secs(3), "{took:?}");
     }
 }
