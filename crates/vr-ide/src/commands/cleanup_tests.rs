@@ -2048,7 +2048,7 @@ fn cleanup_view_shows_measuring_for_categories_the_scan_has_not_reported() {
     let screen = text(&mut r.app, 120, 40);
     let heads: Vec<&str> = screen
         .lines()
-        .filter(|l| l.contains("measuring…"))
+        .filter(|l| l.contains("measuring…") && !l.contains("Found so far"))
         .collect();
     assert_eq!(heads.len(), 2, "{screen}");
     assert!(heads[0].starts_with(" pip cache "), "{heads:?}");
