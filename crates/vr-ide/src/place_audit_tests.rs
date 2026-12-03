@@ -271,7 +271,7 @@ const MARKED: &[(&str, &str, usize)] = &[
     ("app.rs", "own-place", 1),
     // S13c: `save_workspace` takes its file as a `LocalPath`; a server place's folders go back
     // to its own recent list and helper (`Workspace::on`).
-    ("app_workspace.rs", "local", 6),
+    ("app_workspace.rs", "local", 7),
     ("app_workspace.rs", "own-place", 2),
     ("commands/completion.rs", "guarded", 1),
     // S10a2: per-section watches of an SSH place (its own section's folders); S13a: the two

@@ -335,7 +335,8 @@ pub(crate) fn render_grid(
     if status != TermStatus::Running {
         let y = area.y + area.height - 1;
         let row = Rect::new(area.x, y, area.width, 1);
-        buf.set_style(row, theme.popup);
+        // The banner covers a hovered link on this row: its underline goes with it.
+        buf.set_style(row, theme.popup.remove_modifier(Modifier::UNDERLINED));
         // Both actions stay visible: the wording shortens before anything is cut.
         let code = match status {
             TermStatus::Exited(code) => code,

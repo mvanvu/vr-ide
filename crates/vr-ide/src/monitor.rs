@@ -285,8 +285,28 @@ pub struct Monitor {
 
 impl Default for Monitor {
     fn default() -> Self {
-        Monitor::new(Box::new(ProcFs), cfg!(target_os = "linux"))
+        let m = Monitor::new(Box::new(ProcFs), cfg!(target_os = "linux"));
+        // A test window never reads the build host's free space: what it shows and says (the
+        // low free space notice of Disk Cleanup) must not depend on the machine's disks.
+        #[cfg(test)]
+        let m = {
+            let mut m = m;
+            m.set_disk_probe(roomy_disk);
+            m
+        };
+        m
     }
+}
+
+/// The disk reader of a test window: a roomy filesystem, far above any free-space floor.
+#[cfg(test)]
+pub fn roomy_disk(_path: &Path) -> Option<DiskUsage> {
+    const TIB: u64 = 1 << 40;
+    Some(DiskUsage {
+        total: 4 * TIB,
+        used: TIB,
+        free: 3 * TIB,
+    })
 }
 
 impl Monitor {
@@ -683,6 +703,19 @@ cpu1 100 0 50 400 50 0 0 0 0 0\n";
         let d = disk_usage(Path::new("/")).expect("statvfs of /");
         assert!(d.total > 0 && d.used <= d.total && d.free <= d.total);
         assert_eq!(disk_usage(Path::new("/definitely/not/here")), None);
+    }
+
+    /// A test window's monitor (the one `App::new` builds) reads the roomy test disk, never the
+    /// host's: a path no filesystem holds still gets that reading.
+    #[test]
+    fn a_test_windows_monitor_never_reads_the_host_disk() {
+        let mut m = Monitor::default();
+        m.set_disk_path(Path::new("/definitely/not/here"));
+        if m.tick(Instant::now(), true) {
+            assert_eq!(m.reading.disk, roomy_disk(Path::new("/")));
+        }
+        let floor = 20u64 << 30;
+        assert!(roomy_disk(Path::new("/")).is_some_and(|d| d.free > 100 * floor));
     }
 
     #[test]

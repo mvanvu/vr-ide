@@ -1,0 +1,28 @@
+---
+source: crates/vr-ide/src/commands/cleanup_tests.rs
+expression: t.backend()
+---
+" /home/user/DEV/shop                                                            "
+" Disk Cleanup                     done: 2 of 3 removed · at least 3.5 GiB freed "
+" ────────────────────────────────────────────────────────────────────────────── "
+" Docker: dangling images                                                        "
+"   ✓  12 items                                                    up to 4.0 GiB "
+"      /usr/bin/docker image prune --force --filter until=168h                   "
+"      removed · freed 3.5 GiB                                                   "
+" Docker: stopped containers                                                     "
+"   ✓  web-old (nginx:1.19)                                         size unknown "
+"      /usr/bin/docker container rm 3f2a9c1d0b7e                                 "
+"      removed · freed size not measured                                         "
+" Docker: unused tagged images                                                   "
+"   ✗  redis:6.2                                            12 d old · 113.0 MiB "
+"      /usr/bin/docker image rm sha256:aa11                                      "
+"      failed: exit 1: image is in use                                           "
+"  [ ] node:18-alpine                                                  176.0 MiB "
+"      /usr/bin/docker image rm sha256:bb22                                      "
+" Cargo build output (target/)                                                   "
+"  [x] /home/user/DEV/api/target                              30 d old · 2.3 GiB "
+"      move aside, then remove /home/user/DEV/api/target                         "
+" Freed, measured (2 of 3 removed)                              at least 3.5 GiB "
+" ─ ↓ 2 more ─────────────────────────────────────────────────────────────────── "
+"  Rescan   Close                                           r rescan · esc close "
+" /home/user/DEV/shop                                                            "

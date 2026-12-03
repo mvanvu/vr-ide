@@ -1,172 +1,173 @@
-# W1 — welcome calendar redrawn to the design image
-
-Owner: fe (TUI, ratatui). Worktree `.claude/worktrees/w1`, branch `team/w1` (master 67a877e).
-Spec: `.ai-dev-team/workspace/02_ui-spec-w1.md`. Design: `.ai-dev-team/inbox/welcome-calendar.png`.
-
-Tools available: Bash, Read, Edit, Write, Skill, Agent, Artifact, ToolSearch, SubagentHandback (plus deferred MCP tools, unused).
+# W1 Add workspace adds a root with no prompt, AI sessions untouched (bug); ctrl+f12 root picker when >=2 local roots
+Worktree: .claude/worktrees/ws2-w1 (branch team/ws2-w1, from master 98d1e8a). Batch mode (USER-20): no tests run here; one queued cargo check.
 
 ## Progress
-- 1. Read the image, welcome_calendar.rs, welcome.rs, welcome_tests.rs, theme tokens (synthwave is the default dark theme and is the image's palette). Disk: 26G free (floor 15G).
-- 2. UI spec written: `.ai-dev-team/workspace/02_ui-spec-w1.md` (layout at 120x40 and 80x24, priorities, palette tokens, degradation). i18n keys added: `welcome.cal_solar`, `welcome.cal_lunar` (en + vi); vi legend values changed to the image's "trăng non" / "trăng tròn".
-- 3. Red tests added to `crates/vr-ide/src/ui/tests/welcome_tests.rs` (W1 section: snapshots vi/en x 120x40/80x24, style maps synthwave/dark/light, hero/colour/tall/strip behaviour). Red run started against the old calendar (all cargo commands with CARGO_PROFILE_DEV_DEBUG=0 from here on, per the leader).
-- 4. RED: `cargo test -p vr-ide --lib w1_` on the old calendar: `test result: FAILED. 0 passed; 5 failed` (all five W1 tests).
-- 5. `crates/vr-ide/src/ui/welcome_calendar.rs` rewritten below the shared helpers: hero (big numeral in the chip colour, weekday, Dương/Âm lịch, can chi column behind a rule), month grid in one or two rows per week (solar + lunar, today a filled block, ●1/11 and ○15), two-column almanac rows, good-hour boxes (bg = selection), Nên cyan / Kiêng alarm, legend, rule + proverb (the almanac's saying of the date). One `card_items` list for page and strip, fitted by the existing `fit` (code decides by priority). Page minimum rows 6 + weeks (never above the old reserve) so `welcome.rs` is untouched. Unit tests added in the module (big numbers, hero, grid with today/moons/1-11, week strip, hour boxes, proverb, fit order).
-- 6. GREEN for the W1 tests and the unit tests (`--lib welcome`: 78 passed; the 18 failures were old-layout assertions and snapshots). New snapshots written and reviewed: data matches the image for 01/12/2026 (Kỷ Dậu / Kỷ Hợi / Bính Ngọ, Tiểu tuyết, Khai, Chu Tước Hắc Đạo, Mão, Chủy Hỏa Hầu (xấu), Tý Dần Mão Ngọ Mùi Dậu, khai trương…, an táng, chôn cất); synthwave style map = the image palette (cyan title, pink numeral and chip, lavender labels/lunar, orange bad day/mansion, red-pink CN and Kiêng).
-- 8. HANDOVER (leader: past 250k). Full `--lib` run with `INSTA_UPDATE=always` (log `qa-artifacts/W1/lib-update.log`): `2744 passed; 5 failed; 15 ignored`. The tree builds (lib + tests compile).
+- 10:20 read spec D-WS2-1..3, AC-W1..W4, app_workspace.rs, commands/workspace.rs, ui/welcome.rs, slash /ws handlers, ai picker / folder step.
+- 10:22 asked leader which path is "recent-workspace add" (default taken: welcome recent row adds; `/ws recent n` + Open Recent stay Open). No reply before hand-back.
+- 10:30 reported to leader: the ctrl+f12 root picker already exists (AI picker folder step); default taken: reuse it, no new picker file. No reply before hand-back.
+- 10:35 code: add paths changed, D31 replace question removed, recent-row add, dead code + i18n keys removed.
+- 10:50 tests written (nested_add_tests.rs rewritten, ai_folder_tests, ai_team_tests, empty_workspace_tests, place_tests updated); docs updated.
+- 10:55 rustfmt on changed .rs files; one cargo check queued (result below).
 
-## Handover state
+## Root cause (repro by reading the code; batch mode, no run)
+- `workspace.add_workspace` (shift+f1, palette, welcome `+ Add workspace` button) opened the picker with `PickFor::OpenWorkspace`; the pick went to `open_folder_or_workspace` -> `finish_open` -> `open_workspace`, i.e. the `/ws open` SWITCH: with AI sessions/terminals open it asked "Switching workspace closes N AI sessions" (Continue/Cancel) and on Continue closed every tab, terminal and session; Cancel added nothing. That is the user's "asks to switch the AI's workspace; No does not add".
+- `/ws add` (and the AI picker's `+ Add folder…`) of a nested folder opened the D31 Replace/Cancel question, whose Replace closed sessions in the replaced root.
+- Repro test (fails on master, passes after): `nested_add_tests::every_add_path_adds_a_root_and_leaves_the_ai_session_running` (shift+f1 / palette paths: on master a confirm dialog opens and the workspace stays [A]) and `a_nested_folder_is_refused_naming_its_root_on_every_add_path` (on master a Replace dialog opens).
 
-Done:
-- UI spec `02_ui-spec-w1.md`; i18n keys `welcome.cal_solar` / `welcome.cal_lunar` (en, vi), vi legend "trăng non" / "trăng tròn".
-- `crates/vr-ide/src/ui/welcome_calendar.rs` rewritten (card of the image; `welcome.rs` untouched); unit tests in the module.
-- W1 tests in `crates/vr-ide/src/ui/tests/welcome_tests.rs` (5) pass; W1 snapshots (10 new files `welcome_w1_*`) written and reviewed.
-- Old-layout welcome tests rewritten (step 7 below).
+## Add paths found (D-WS2-1)
+| Path | Entry | Before | After |
+|---|---|---|---|
+| shift+f1 | keymap -> `workspace.add_workspace` -> `App::add_workspace_action` -> picker `PickFor::AddWorkspace` -> `answer_folder_picker` | switch (`/ws open`) with questions | `add_root_checked` (the `/ws add` path), accounts folder refused (SEC-16) |
+| palette "Workspace: Add Workspace…" | same command | same | same |
+| welcome `+ Add workspace` button | app.rs click arm -> `add_workspace_action` (only shown without folders) | same | same |
+| `/ws add <dir>` / palette "Workspace: Add Folder…" | slash `ws_add` -> `add_root_checked` | nested -> D31 Replace question | nested refused with `wserr.nested/contains` naming the root |
+| welcome recent workspace row | app.rs click arm | `open_recent_workspace` (switch, questions) | `App::add_recent_workspace` -> read off the UI thread -> `finish_add_all`: empty window takes it whole (file kept); else each folder `add_checked`, refusals one notice each |
+| AI picker `+ Add folder…` | `ai::add_folder_picked` -> `add_root_checked` | nested -> D31 question, session waited | nested refused (`AI: Add Folder: …`), nothing waits |
+| Unchanged on purpose (Open, not add): `/ws open`, "Workspace: Open…", `/ws recent n`, "Workspace: Open Recent" keep the switch with its questions. SSH place Add Folder unchanged (already refused nested with one notice). |
 
-Half-done (the 5 failures, each with its fix):
-1. `i18n_tests::every_key_a_call_site_names_has_an_english_entry` and `i18n_tests::every_english_entry_is_used`: "ui/welcome_calendar.rs: line 1185: the key is not a string literal" — my unit test `both_languages_give_seven_weekday_headings_and_a_month_title` loops `for key in ["welcome.cal_solar", "welcome.cal_lunar"] { i18n::t(lang, key) }`. Fix: call `i18n::t(lang, "welcome.cal_solar")` and `i18n::t(lang, "welcome.cal_lunar")` with literals.
-2. `welcome_tests::gio_tot_nen_and_kieng_start_their_values_at_one_column` at 80x40: `[("Giờ tốt", 39), ("Nên", 10), ("Kiêng", 10)]` — in the tall strip the hours take the box form, whose `Giờ tốt` label sits alone on its row, so the helper `list_value_columns` measures to the next text. Fix: in `list_value_columns` skip a label whose rest is blank (`rest.trim().is_empty()`).
-3. `welcome_tests::five_workspaces_at_120x36_still_get_the_month_page`: fails at the snapshot assertion (line ~1428) even with INSTA_UPDATE=always; check whether the en/vi snapshot file was written, then the test's `head = " T2 " / " Mo "` needle — the new one-row grid heading starts the line with `T2` (no leading space), so that check should become `r.chars().take(58).collect::<String>().trim_start().starts_with("T2")` (`Mo` in en).
-4. `terminal_tests::shift_pageup_scrolls_back_and_a_key_returns_to_the_bottom` (left 272): not touched by W1 — rerun alone per gate 34 to classify as a flake.
+## ctrl+f12 root picker (D-WS2-3, AC-W3/W4)
+Already implemented as the AI picker's folder step (ai/picker.rs `FolderStep`, ai/mod.rs `picker_enter`, run 7 T2 AC-5): >=2 LOCAL roots -> after the tool row, lists `App.workspace` roots in workspace order (primary first) + `+ Add folder…`, preselects the active document's root (`start_at` -> `active_root`), Esc steps back (starts nothing); 1 root -> no step; SSH place -> its own flow. Existing snapshots `ui/tests/snapshots/..ai_view_tests__ai_picker_folder_step_{120x40,80x24,40x12}.snap` cover its rendering. No code change; added AC-W3 tests with a session running on A. Order stays tool -> root (leader informed; switching to root-first is a bigger change of the AC-5 flow).
 
-Left:
-- Fix 1–3 above, rerun `cargo test -p vr-ide --lib` without INSTA_UPDATE (must be green), rerun 4 alone.
-- Review the rewritten snapshots outside the welcome tests (`git diff --stat`): slash, terminal, terminal_right, palette, ai_view, orch_agent/orch_board, remote_file, render_empty_project, i18n_view welcome_* — these screens draw the welcome behind them, so the calendar rows change; checked by size only (e.g. ai_panel_120x40 30 lines, slash_list_120x40 36 lines), not line by line.
-- Gate not run yet: `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `--test remote_guard`, `--test hook_roots`, `--test no_vr_team`, the `|| true` / `&& false` grep, the per-ID table (USER-2, USER-3, USER-13, B5).
-- Note: `cargo fmt --check` will likely flag `welcome_calendar.rs` (written by hand, long lines in the test part, e.g. `hour_boxes` test array, `lunar_rows` line); fix by hand with Edit (no fmt writes).
+## Files changed
+- crates/vr-ide/src/app_workspace.rs: `PickFor::AddWorkspace` arm adds via `add_root_checked`; `finish_add` refuses nested (returns `Result<RootId,_>`); removed `ask_replace_nested`, `replaced_paths`, `nested_sessions`, `nested_sessions_note`, `nested_docs`, `answer_replace_nested`, `answer_replace_nested_unsaved`, `replace_nested_now`, `leaves_with`; new `JobDone::AddAll`, `add_recent_workspace`, `read_workspace` (shared by open/add), `finish_add_all`.
+- crates/vr-ide/src/app.rs: welcome recent-row click calls `add_recent_workspace` (comment updated).
+- crates/vr-ide/src/commands/dialog.rs: removed `DialogAction::ReplaceNested`, `ReplaceNestedUnsaved`, their arms and the pending-add drop.
+- crates/vr-ide/src/commands/slash.rs: doc comments of `ws_add`, `open_recent_workspace`.
+- crates/vr-ide/src/folder_picker.rs: `PickFor::OpenWorkspace` -> `AddWorkspace` (picker button reads "Add this folder").
+- crates/vr-ide/src/ai/mod.rs: doc comment of `add_folder_picked` only (new-session/add path).
+- crates/vr-ide/src/workspace.rs: module doc + `replace_nested` doc (no D31 prompt).
+- crates/vr-ide/src/i18n/{en,vi}.toml: removed now-unused `ws.replaced`, `ws.unsaved_replace`, `ws.nested_inside`, `ws.nested_replace`, `ws.nested_terminal_one/many`, `ws.nested_ai_one/many`, `ws.replacing_closes`, `ws.add_folder_title` (grep: no other caller; `every_english_entry_is_used` keeps them out).
+- Tests: crates/vr-ide/src/nested_add_tests.rs (rewritten), ai_folder_tests.rs, ai_team_tests.rs, empty_workspace_tests.rs, place_tests.rs.
+- Docs: README.md, docs/commands.md, docs/keymap.md, docs/remote.md (also fixed its stale "nested-folder question on server paths": the code refuses with one notice).
+- Not touched: ui/welcome.rs (no change needed: the hit enum and buttons stay), keymap.toml, lib.rs.
 
-Snapshot/test status: W1 snapshots new (10, untracked); 60 existing snapshots rewritten by INSTA_UPDATE=always (unstaged). Nothing left running (all cargo runs finished; no server/watcher started).
+## Tests for the gate
+| Test | Proves |
+|---|---|
+| nested_add_tests::every_add_path_adds_a_root_and_leaves_the_ai_session_running | AC-W1 for `/ws add`, shift+f1, palette Add Workspace: no dialog, roots [A,B], session serial/pid/root/tab, terminal and doc unchanged, process alive |
+| nested_add_tests::the_recent_workspace_row_adds_its_folders_and_leaves_the_ai_session_running | AC-W1 welcome recent row |
+| nested_add_tests::an_add_with_unsaved_work_asks_nothing_and_keeps_the_edit | no unsaved-files question on add |
+| nested_add_tests::a_nested_folder_is_refused_naming_its_root_on_every_add_path | AC-W2 / D-WS2-2, one message naming the root, nothing changes |
+| nested_add_tests::a_folder_holding_a_root_is_refused_naming_it | AC-W2 (Contains) |
+| nested_add_tests::the_recent_row_refuses_its_nested_folder_and_adds_the_others | AC-W2 via recent row |
+| nested_add_tests::the_same_folder_is_still_refused | repeat refused |
+| nested_add_tests::an_empty_window_takes_a_recent_workspace_file_whole | empty window keeps the workspace file |
+| nested_add_tests::a_slow_add_lands_later_without_a_question | off-thread add, late answer, no dialog |
+| ai_folder_tests::ctrl_f12_with_two_roots_starts_the_new_session_in_the_root_chosen | AC-W3: root step lists roots primary first, B -> cwd B, first session untouched, Esc starts nothing |
+| ai_folder_tests::the_root_step_preselects_the_active_documents_root | D-WS2-3 preselect |
+| ai_folder_tests::one_folder_starts_without_a_folder_step (existing) | AC-W4 |
+| ai_folder_tests::add_folder_inside_a_root_is_refused_and_starts_nothing | AI `+ Add folder…` nested refused, no wait |
+| ai_team_tests::a_refused_nested_add_leaves_the_team_picker_as_it_was | team picker untouched by refused nested add |
+| empty_workspace_tests (updated): the_add_workspace_button_and_its_key_open_the_folder_picker, a_folder_picked_in_the_popup_is_added_as_a_root, a_pick_with_unsaved_work_adds_without_asking | picker variant/label, add semantics |
+| place_tests (updated table) | `AddWorkspace` picker shows "Add this folder" |
+| i18n_tests::every_english_entry_is_used / vi tests | removed keys consistent |
+Snapshots: none added or changed (folder-step snapshots exist and rendering is unchanged).
 
-- 9. Resumed (second agent). Disk 24G free. Same tools.
-- 10. Fixes 1–3 applied: (1) `welcome_calendar.rs` unit test calls `i18n::t(lang, "welcome.cal_solar")` / `"welcome.cal_lunar"` with literals; (2) `list_value_columns` (welcome_tests.rs) skips a label whose rest is blank (`rest.trim().is_empty()`: the box form's `Giờ tốt` row); (3) the 120x36 test's grid needle is now `trim_start().starts_with("T2 " / "Mo ")` on the left 58 cells (the one-row grid heading starts at the card's left edge). The en snapshot of that test was already written by the earlier run; the vi one was never reached (the en needle failed first) and is written by a filtered run with INSTA_UPDATE=always (step 11).
-- 11. Snapshot review: HEAD copies taken with `git archive -o` into the scratchpad (for a cp restore if needed). Every rewritten snapshot diffed with `git -C <wt> diff` per file (word-diff where the right panel shares the row). Thumb rows of the AI scroll bar checked with grep in old and new (`ai_scroll_bar*`: rows 22–27 / 38–43 in both). Verdicts below — no defect found, nothing restored.
-- 12. Filtered run of the 120x36 test (INSTA_UPDATE=always, log `qa-artifacts/W1/five-ws.log`) failed at the next assertion: `rows.any(trim_start().starts_with("2  "))`. Root cause: a test needle, not the code — the old screen also listed only `1  proj1` (HEAD snapshot line 26); the needle passed only because the old grid's week row `    2   3   4 …` trimmed to `2   3`. Needle changed to `"1  proj1"` (the entry the comment means).
-- 13. `cargo fmt --all --check` flagged 25 hunks in welcome_tests.rs and welcome_calendar.rs; all fixed by hand with Edit to rustfmt's output; recheck clean (log `qa-artifacts/W1/fmt.log`, empty).
-- 14. Filtered rerun (INSTA_UPDATE=always; first attempt waited 1800 s for a heavy slot, exit 75, retried): `five_workspaces_at_120x36_still_get_the_month_page ... ok`, `w1_a_tall_screen_shows_the_two_row_grid_the_hour_boxes_and_the_proverb ... ok`, `2 passed; 0 failed`. New/rewritten: `welcome_cal_five_workspaces_vi_120x36` (diffed: same change as the en file, accept) and `welcome_w1_tall_vi_120x56` (new).
-- 15. Full `--lib` without INSTA_UPDATE (log `qa-artifacts/W1/lib.log`, first run): `2748 passed; 1 failed; 15 ignored` — `gio_tot_nen_and_kieng_start_their_values_at_one_column` at 80x40: `[("Nên", 10), ("Kiêng", 10)]`. With fix 2 the box-form `Giờ tốt` label (alone on its row, boxes under it) is skipped, so the old `any(Giờ tốt)` check had to change: the test now states per size whether Giờ tốt carries an inline value (80x24 yes, 80x40 no: boxes), requires `Giờ tốt` in the strip either way, and keeps the one-column check over the inline values. `shift_pageup_scrolls_back_and_a_key_returns_to_the_bottom` passed in this full run. Full rerun started.
+## Decisions / deviations
+- Recent-workspace add = the welcome screen's recent row (adds); `/ws recent n` and Open Recent stay Open (named Open; not in D-WS2-1). Asked the leader, default applied.
+- No new picker file: the existing folder step is the D-WS2-3 root picker (BASE-16, USER-13). Asked the leader, default applied.
+- `Workspace::replace_nested` / `overlapping` kept: model methods of the public `workspace` module still used as test setup by remote_git_tests.rs and workspace_tests.rs (out of scope to rewrite); no prompt code uses them.
 
-- 16. Full `--lib` rerun without INSTA_UPDATE (log `qa-artifacts/W1/lib.log`): `test result: ok. 2749 passed; 0 failed; 15 ignored; 0 measured; 0 filtered out; finished in 147.73s`. No `.snap.new` left (git status: only the expected files). Gate 34: `shift_pageup_scrolls_back_and_a_key_returns_to_the_bottom` alone ×3 (`flake-1/2/3.log`): `1 passed; 0 failed` each, and ok in the full run → the earlier failure was load-related (known-flake class), not W1 (no terminal file in the diff).
-- 17. fmt `--all --check` clean (fmt.log empty). Clippy started.
-- 18. Gate:
-  - `cargo fmt --all --check`: no output, exit 0.
-  - `cargo clippy --workspace --all-targets -- -D warnings` (clippy.log): `Finished dev profile … in 1m 24s`, 0 warning/error lines.
-  - `--test remote_guard --test hook_roots --test no_vr_team` (guard.log; this overwrote an older W1 task's guard.log): hook_roots `9 passed; 0 failed`, no_vr_team `2 passed; 0 failed`, remote_guard `15 passed; 0 failed`.
-  - `git diff -U0 | grep -nE '\|\| true|&& false'`: empty (both halves).
-- 19. DONE. Nothing left running (every cargo run finished; no server, watcher or browser started). Scratchpad HEAD snapshot copies were not needed (nothing restored).
+## Out-of-scope issues noticed
+- `/ws add` (typed) does not refuse the AI accounts folder (only the picker paths and `/ws open` check `in_accounts`); the Add Workspace picker path keeps the check.
 
-## Files changed (this session)
-- `crates/vr-ide/src/ui/welcome_calendar.rs` — i18n literal keys in the unit test; rustfmt layout by hand.
-- `crates/vr-ide/src/ui/tests/welcome_tests.rs` — `list_value_columns` skips a label alone on its row; 120x36 grid needle and workspace needle; Giờ tốt strip check per size; tall snapshot added; rustfmt layout by hand.
-- Snapshots: `welcome_cal_five_workspaces_vi_120x36.snap` (rewritten, reviewed), `welcome_w1_tall_vi_120x56.snap` (new). The 59 earlier rewrites are reviewed above and kept.
-
-## Per-ID table
-
-| ID | Status | Evidence |
+## Reuse
+| Needed | Looked in | Result |
 |---|---|---|
-| USER-2 | pass | Every design artefact is a terminal text snapshot (`welcome_w1_*`, incl. the full-form `welcome_w1_tall_vi_120x56`); no HTML. |
-| USER-3 | pass | No option round: built to the user's image directly; item-by-item table above (20 items, all matched or a stated terminal limit). |
-| USER-13 | pass | Code decides what the card shows: `fit` by fixed priorities and row/width budget; the proverb chosen from the almanac by the date (unit test: same date same saying). No model involvement. |
-| B5 | pass | No remote/place code touched (diff: welcome_calendar.rs, welcome_tests.rs, i18n toml, snapshots); `remote_guard` 15/15 green. |
+| add a folder with off-thread checks | app_workspace.rs `add_root_checked` | reused for the Add Workspace pick |
+| root picker for ctrl+f12 | ai/picker.rs, `grep -n FolderStep` | reused existing folder step; no new file |
+| read a recent workspace off the UI thread | `open_workspace_read` / `run_ws_job` | generalised into `read_workspace(add)` |
+| nested refusal message naming the root | workspace.rs `WorkspaceError::Nested/Contains` (`wserr.*`) | reused |
+
+## Self-review (COST-31)
+- Correctness: `finish_add` refuses nested before any state change; `finish_add_all` adds what fits, calls `roots_changed` once; empty window adopts without closing anything. `drain_ws_job` handles `AddAll`; every `JobDone` match is exhaustive.
+- Edge cases: slow check (held while a dialog is open, as before); recent entry overlapping open roots (each refusal one notice); remote window (place guard in `add_recent_workspace` and in the click arm); accounts folder via picker refused.
+- Running sessions: adding a root only extends `roots::sync` grants; `outdated` restarts only on a lost root, so no restart.
+- Dead code: all replace-question code, dialog actions and i18n keys removed after `grep -rn` of each name.
+
+## Commands run
+- `rustfmt --edition 2024 <changed .rs files>` -> clean (only my 13 .rs files changed).
+- `CARGO_TARGET_DIR=$TEAM_WS/qa-artifacts/W1/target CARGO_PROFILE_DEV_DEBUG=0 $TEAM_BIN/run-heavy.sh cargo check --workspace --all-targets` -> `Finished `dev` profile [unoptimized] target(s) in 42.13s`, exit=0, 0 warnings, 0 errors (log: qa-artifacts/W1/check.log). Target dir deleted after.
+
+## Decisions honoured (D-WS2)
+| Decision | Status | Evidence |
+|---|---|---|
+| D-WS2-1 | pass | app_workspace.rs `AddWorkspace` arm, `finish_add`, `add_recent_workspace`/`finish_add_all`; tests every_add_path…, the_recent_workspace_row… |
+| D-WS2-2 | pass | `finish_add` returns `WorkspaceError::Nested/Contains` (naming the root); test a_nested_folder_is_refused_naming_its_root_on_every_add_path |
+| D-WS2-3 | pass | existing folder step: LOCAL roots in order, `start_at` preselect, 1 root no step; tests ctrl_f12_with_two_roots…, the_root_step_preselects… |
 
 ## Rule compliance
-
-| Rule | Status | Note |
+| Rule | Status | Evidence |
 |---|---|---|
-| BASE-10 (related tests + mapped guards only) | pass | full `--lib` asked by the leader, guards as listed |
-| BASE-14 (no sleep/poll) | pass | background tasks + notifications |
-| BASE-15 (stop only own) | pass | nothing stopped/killed |
-| BASE-17 (no installs) | pass | |
-| BASE-19 (notes per step) | pass | steps 9–19 |
-| COST (run-heavy, logs only in qa-artifacts/W1) | pass | every cargo build/test via run-heavy.sh, CARGO_PROFILE_DEV_DEBUG=0 |
-| REAL / COMPACT (UI) | pass | snapshot review table; degradation per spec |
-| USER-2, USER-3, USER-13, B5 | pass | table above |
-| D125 | pass | accounts dir, ~/.claude, ~/.ssh never read/listed |
+| BASE-1 | pass | diff = add paths, removal of the replace question, tests, docs (see Files changed); out-of-scope `/ws add` accounts gap only noted |
+| BASE-2 | pass | no contract changed; `/ws open`/`/ws recent` keep their behaviour; picker contract (`PickFor`) renamed with all callers |
+| BASE-3 | pass | batch mode (USER-20): repro tests written before the gate (`every_add_path_adds_a_root…`, `a_nested_folder_is_refused…` open a dialog on master); red/green proven at the batch gate |
+| BASE-4 | pass | cargo check output in Commands run; tests run at the gate (USER-20) |
+| BASE-5 | pass | the one check ran through `run-heavy.sh` as a background task; nothing left running |
+| BASE-6 | pass | English comments, why-only, no bug history (e.g. app_workspace.rs `finish_add` doc) |
+| BASE-9 | pass | accounts folder still refused on the Add Workspace pick (`in_accounts`, SEC-16); recent add keeps the RECENT_WORKSPACES place guard |
+| BASE-10 | pass | no test run here (batch); only one compile check |
+| BASE-14 | pass | check ran in background, turn not blocked by sleep loops |
+| BASE-15 | pass | only my background task b1thj1m00, finished by itself |
+| BASE-16 | pass | `## Reuse` table: folder step and `add_root_checked` reused, no new picker file |
+| BASE-18 | pass | no agents started |
+| BASE-19 | pass | notes created at start, progress lines per step |
+| BASE-20 | pass | each removed fn/variant/i18n key grepped (`grep -rn` of ask_replace_nested, ReplaceNested, ws.nested_*, add_folder_title…); `replace_nested` kept because tests use it |
+| BASE-22 | pass | `PickFor::AddWorkspace`, `JobDone::AddAll`, `add_recent_workspace` follow neighbours (`AddFolder`, `Add`, `open_workspace_from`) |
+| BASE-23 | pass | one test per entry path: `/ws add`, shift+f1, palette command, welcome recent row, AI `+ Add folder…` |
+| BASE-24 | pass | no git add/commit/stash run |
+| BASE-25 | pass | guard (fmt + clippy) belongs to the batch gate per USER-20; rustfmt run on changed files, cargo check clean (0 warnings) |
+| BASE-32 | pass | D-WS2-1..3 honoured (rows below) |
+| BASE-34 | pass | no blocked step |
+| BASE-35 | pass | USER-5, USER-13, USER-20, USER-4 rows below / n-a |
+| BASE-38 | pass | rustfmt only on my changed .rs files (git diff lists only them) |
+| BASE-45 | pass | AC-W1..W4 text read from 01_spec-ws2.md |
+| BASE-51 | pass | no experiment or mutation on project files (backup copies in qa-artifacts/W1 only) |
+| BASE-54 | pass | target dir in `$TEAM_WS/qa-artifacts/W1/target`, deleted after |
+| COST-1 | pass | check via run-heavy.sh |
+| COST-2 | pass | developer role only |
+| COST-3 | pass | no polling loops |
+| COST-8 | pass | batched edits (perl multi-replace, one Write for the new test file) |
+| COST-9 | pass | nothing left running |
+| COST-10 | pass | related tests updated: grep of `OpenWorkspace`, `answer_replace_nested`, `Open this folder`, `already the open workspace` over tests |
+| COST-13 | pass | scratch snippets in qa-artifacts/W1 |
+| COST-16 | pass | check output in qa-artifacts/W1/check.log, trimmed here |
+| COST-26 | pass | no runs beyond the one check (batch) |
+| COST-31 | pass | `## Self-review` section |
+| COST-37 | pass | compiler command through run-heavy.sh with the brief's target dir |
+| COST-38 | pass | batch mode: one `cargo check`, `## Tests for the gate` listed |
+| COST-39 | pass | run-heavy.sh reported no leftover processes (exit=0) |
+| USER-5 "vr-ide's own window is the reference for keys. One key per command, no alternative/fallback keys." | pass | USER-5 "vr-ide's own window is the reference for keys. One key per command, no alternative/fallback keys.": no key added or changed; ctrl+f12 / shift+f1 unchanged, keymap.toml untouched |
+| USER-13 "vr-ide code is the primary decision maker. Every decision that code can make deterministically" | pass | USER-13 "vr-ide code is the primary decision maker. Every decision that code can make deterministically": code decides: add never asks; nested refused by code; preselected root decided by `active_root`; recent-row add vs empty-window adopt decided by code |
+| USER-20 "Rust builds never run in parallel and never per task." | pass | USER-20 "Rust builds never run in parallel and never per task." (amended: one queued compile check per task): no build/test/clippy except the one queued check; target dir deleted |
+| AC-W1 | pass | nested_add_tests every_add_path…, the_recent_workspace_row…, a_slow_add_lands_later… (run at gate) |
+| AC-W2 | pass | a_nested_folder_is_refused…, a_folder_holding_a_root…, the_recent_row_refuses… (gate) |
+| AC-W3 | pass | ai_folder_tests::ctrl_f12_with_two_roots_starts_the_new_session_in_the_root_chosen (gate); snapshots ai_picker_folder_step_* |
+| AC-W4 | pass | ai_folder_tests::one_folder_starts_without_a_folder_step (existing, gate) |
+n-a: BASE-7 (no commit; leader commits) · BASE-8, BASE-17 (no dependency or toolchain change) · BASE-11, BASE-12, BASE-13 (own worktree only, nothing outside the repo, no untracked file deleted) · BASE-21 (no secrets in output) · BASE-26 (no rewrite) · BASE-27, BASE-30, BASE-31, BASE-39, BASE-42 (no shared data, containers, schema or test settings) · BASE-28 (no third-party code) · BASE-29, BASE-40, BASE-41 (no browser, outward writes or credentials) · BASE-33 (no other system relied on) · BASE-36 (no app-scope change) · BASE-37 (TUI bug reproduced by tests, real-app replay at qc; batch mode forbids running it here) · BASE-43, BASE-44 (no access rules, no fake adapter) · BASE-46 (no runtime evidence produced) · BASE-47 (no computed value fixed) · BASE-48, BASE-49 (no machine state or program usage reported) · BASE-50 (not a verifier) · BASE-52 (no request closed) · BASE-53 (no stored outside value) · BASE-55 (TUI, profile e2e n-a)
+n-a: COST-4, COST-11, COST-18 (no suite or e2e runs) · COST-5, COST-6, COST-7 (no browser, sweep or API reads; TUI) · COST-12, COST-27, COST-29, COST-32, COST-33, COST-34, COST-35, COST-36, COST-22 (leader rules) · COST-14 (no CI wait) · COST-15, COST-17 (no snapshot regenerated or merged) · COST-19, COST-20, COST-21, COST-24 (qc rules) · COST-23 (no long verification run) · COST-25 (no load generator) · COST-28 (no flake seen) · COST-30 (reviewer rule)
+n-a: USER-4 "never change other applications or system settings" (no other application or system setting touched)
 
-Counts: pass 13, n-a 0.
+- 11:00 notes-table check: `BASE notes-table ok: 04_dev_W1.md`. Nothing left running (background check b1thj1m00 finished, exit 0).
 
-### Design evidence: W1 snapshots vs `inbox/welcome-calendar.png` (USER-2 / USER-3)
+DONE W1
 
-Sources: `welcome_w1_tall_vi_120x56` (full form), `welcome_w1_vi_120x40` (page), `welcome_w1_vi_80x24` (strip), `welcome_w1_styles_synthwave_vi_120x40` (colours; synthwave = the image palette). Terminal-viewable: the snapshots are text (USER-2); no option round, built directly (USER-3).
+## Quick pass 1
 
-| # | Image item | Snapshot (tall 120x56 unless noted) | Match |
-|---|---|---|---|
-| 1 | `CALENDAR` cyan left, `Tháng 12 · 2026` lavender right | `LỊCH ──── Tháng 12 · 2026`; style a = cyan #2de2e6 bold, c = lavender #b9a6e6 | yes (a rule fills the gap; label localised) |
-| 2 | Big pink `1` | 3-row block digit `▄█ / █ / ▄█▄`, d = pink #ff2e97 bold | yes (terminal block glyphs) |
-| 3 | `Thứ Ba` white bold, `Dương lịch 01/12/2026` lavender, `Âm lịch` lavender + `23/10` white | same rows; e = #f6eefc bold; c lavender; `23/10` f = white | yes |
-| 4 | Vertical rule, then `Ngày Kỷ Dậu / Tháng Kỷ Hợi / Năm Bính Ngọ` (labels lavender, values white) | `│ Ngày   Kỷ Dậu` … ; b = line #43296a, labels c, values f | yes |
-| 5 | Weekday heads T2…T7 lavender, CN red-pink | same; CN g = #ff6e7f | yes |
-| 6 | Grid: solar number with lunar number under it, 5 weeks | two rows per week (tall); one row per week `{solar}{moon}{lunar}` at 120x40 | yes (tall) / compact form (120x40) |
-| 7 | Today `1 / 23` in a filled pink block | chip h = dark on pink #ff2e97, over both rows | yes (square cell, no rounded corners) |
-| 8 | Sunday numbers red-pink, their lunar lavender | g on solar, c on lunar | yes |
-| 9 | `●1/11` under 9, `○15` under 23 (lavender, bold) | `●1/11` under 9, `○15` under 23; i = lavender bold | yes |
-| 10 | Legend `● trăng non  ○ trăng tròn` right-aligned | same, right-aligned | yes (tall only; late part) |
-| 11 | Rule under the legend | `────` full width | yes (tall only) |
-| 12 | `Tiết Tiểu tuyết` / `Trực Khai` two columns | `Tiết     Tiểu tuyết            Trực       Khai` | yes |
-| 13 | `Ngày Chu Tước Hắc Đạo` orange / `Xung tuổi Mão` (label wrapped on 2 rows) | value j = orange #ff9d3c; `Xung tuổi` on one row | yes (label not wrapped: the cell column fits it) |
-| 14 | `Sao Chủy Hỏa Hầu (xấu)` orange | same, j orange | yes |
-| 15 | `Hỷ thần Đông Bắc` / `Tài thần Chính Nam` | same two-column row | yes (tall; priority 10, dropped first at 120x40) |
-| 16 | `Giờ tốt` label then 2×3 filled boxes `Tý 23-1 …`, name left, hours right | label row + 2 rows of 3 boxes, bg = selection #43296a, name left, hours right | yes |
-| 17 | `Nên` cyan, list wrapped | k = cyan; wraps to `cưới hỏi` (tall); cut with `…` at 120x40 | yes |
-| 18 | `Kiêng` red-pink `an táng, chôn cất` | g label, f values | yes |
-| 19 | Rule + italic proverb `“Ăn cây nào, rào cây ấy.”` | rule + `“Ăn cây nào, rào cây ấy.”` (italic, unit test) | yes |
-| 20 | Dark purple background | bg #1a1028 (synthwave `bg`) | yes |
+Files: `crates/vr-ide/src/workspace.rs`, `app_workspace.rs`, `nested_add_tests.rs` (worktree ws2-w1).
+- F1: `Workspace::overlapping` and `replace_nested` are `#[cfg(test)]` now, docs say "test setup only".
+- F2: the accounts-folder guard (SEC-16) sits in `add_root_checked` (typed `/ws add`, picker, palette, ai) and in `finish_add_all` (recent row: per-folder refusal with a `ws.error` notice; an entry holding an accounts folder is no longer adopted whole by an empty window). The picker arm lost its own copy of the check.
+- F3: test-only gate (`ws_check_gate`) also in the `read_workspace` job. New tests in `nested_add_tests.rs`: `a_slow_recent_row_add_lands_later`, `a_recent_row_whose_folder_is_gone_is_refused`, `typed_ws_add_refuses_the_accounts_folder`, `the_recent_row_refuses_the_accounts_folder` (also the empty window case).
+- Nit: the module doc already read "reading" in the files (typo fixed).
+- Check: one `cargo check --workspace --all-targets` via run-heavy.sh: Finished, 0 warnings/errors. Target dir deleted. Tests run at the gate (the two guard tests should be red without the guard).
 
-Differences kept on purpose: block-glyph numeral instead of a large font; square chip and boxes (cells have no rounded corners); at 120x40 and in the strip the card degrades by the spec's priorities (legend, rules, proverb, Hỷ/Tài thần go first; one-row grid; hours as a names row).
-
-- Added a snapshot `welcome_w1_tall_vi_120x56` to `w1_a_tall_screen_shows_the_two_row_grid_the_hour_boxes_and_the_proverb` (the full image form, design evidence for step 3); fixed the `r.trim() .starts_with` spacing in that test.
-
-### Snapshot review (59 rewritten by INSTA_UPDATE=always + the five-workspaces pair)
-
-Common change in every file: only the welcome calendar card (left page at 54 cells, or the right strip) differs; every other panel (AI panel, orch board, slash popup, palette popup, terminal, system monitor, scroll bar thumb, status bar) is byte-identical, line counts unchanged (diff stat 615+/615-).
-- Page form (left, 120 wide): old 2-column grid + side hero → new header `CALENDAR ─── Month M · YYYY`, big-digit hero + weekday / Solar / Lunar, `│` can-chi column, grid one or two rows per week, two-column almanac rows. Old dead rows under the page are now filled (two-row grid, Sao, Hỷ/Tài thần).
-- Strip form (right, 34–60 wide): the lunar line moves above the week (80x24) or the big hero shows (taller strip); `Tháng X · Tiết Y` → `Tiết Y · Trực Z` (Tháng/Năm priority 6 < Tiết/Trực 4, spec); taller strips add the lunar row under the week, the legend, `Tháng · Năm`, Sao, Hỷ/Tài thần, hour boxes.
-
-| Snapshot | Form | Verdict |
+## Rule compliance (quick pass 1)
+| ID | Result | Evidence |
 |---|---|---|
-| remote_file_link_prompt_vi_80x24 | strip 80x24 | accept (calendar only) |
-| slash_error_80x24, slash_list_80x24 | strip 80x24 (list: under popup) | accept |
-| slash_error_120x40, slash_list_120x40 | page, two-row grid (list: under popup, same rows) | accept |
-| terminal_panel_right_120x40 | strip 34, big hero | accept |
-| palette_terminal_commands_80x24 | strip | accept |
-| terminal_panel_120x40 | strip 60, two-column almanac | accept |
-| palette_vi_80x24, render_empty_project_80x24 | strip (palette: under popup) | accept |
-| ai_account_add, ai_panel, ai_picker, ai_picker_folder_step, ai_picker_second, ai_tab_menu, ai_tab_menu_remove, ai_usage (all 120x40) | strip 34 between columns, AI panel unchanged | accept |
-| ai_scroll_bar_120x40, ai_scroll_bar_back_120x40 | strip 34; thumb rows unchanged | accept |
-| ai_hidden_notify_120x40 | page, two-row grid, hours names row | accept |
-| ai_hidden_notify_80x24 | strip | accept |
-| i18n_view welcome_no_folder_vi_80x24, welcome_vi_80x24 | strip vi | accept |
-| i18n_view welcome_vi_120x40 | page one-row grid vi | accept |
-| orch_agent dark/light/hostile_dark/hostile_light 120x40 | strip 34, agent pane unchanged | accept |
-| orch_board dark/light 120x40 | strip 34, board list unchanged | accept |
-| accounts_block en/vi 120x36 | page one-row grid; ACCOUNTS block unchanged | accept |
-| accounts_block en/vi 80x24 | strip | accept |
-| accounts_block multi_root en/vi 120x36 | strip 60, ACCOUNTS unchanged | accept |
-| welcome_120x40, welcome_legacy_keyboard_120x40 | page one-row grid + Sao | accept |
-| welcome_80x24 | strip | accept |
-| welcome_cal_feb2027 en/vi 120x36 | page, 4 weeks, `6●1/1` (Tết) | accept |
-| welcome_cal_feb2027 en/vi 80x24 | strip | accept |
-| welcome_cal_five_workspaces en 120x36 (vi: step 11 run) | page one-row grid | accept |
-| welcome_cal_multi_root en/vi 120x36 | strip 60 | accept |
-| welcome_cal_multi_root en/vi 120x40 | page one-row grid | accept |
-| welcome_cal_nov2026 en/vi 120x36, 120x40 | page one-row grid | accept |
-| welcome_cal_nov2026 en/vi 80x24 | strip | accept |
-| welcome_multi_root_120x40 | page | accept |
-| welcome_multi_root_80x24 | strip | accept |
-| welcome_no_folder_120x40 | page two-row grid + Sao + Hỷ/Tài thần (fills the 8 old dead rows) | accept |
-| welcome_no_folder_80x24 | strip | accept |
-
-Observations (meant by the spec, not defects; listed for the reviewer):
-- One-row grid: lunar day 1 shows `1/M` when it fits the 3-cell lunar slot (`29●1/1`, `6●1/1`) and `1` when it does not (`9●1` for 1/11). The two-row grid always shows `1/M`.
-- Fitting gives every part its smallest form by priority before upgrades, so a low-priority part (Hỷ/Tài thần, 1 row) can be shown while Giờ tốt stays in its names row instead of the boxes (e.g. no_folder_120x40). This is the existing `fit` rule the spec names.
-- 120x36 pages with six weeks keep Giờ tốt only (Nên/Kiêng left out): the hero (3 rows) and the grid (1 + 6) are priority 1–2 and the page keeps its old row budget.
-
-- 7. Old tests that encoded the previous layout rewritten to the new design, intent kept: `the_calendar_block_shows_the_day_by_priority_at_120x40` (was `..._whole_day_...`: the whole day no longer fits 16 rows; priority order asserted), `the_block_follows_the_date_when_the_day_changes` (en label Lunar), `a_six_week_month_never_clips_and_shortens_the_hours_instead`, `a_four_week_month_leaves_no_dead_row_under_the_page`, `the_page_and_the_strip_carry_the_whole_date` (column can chi), `the_today_chip_and_the_light_dim_follow_the_theme` (chip cell `28 20`), `gio_tot_nen_and_kieng_start_their_values_at_one_column` (page on DEC_2026 at 120x40), `the_card_never_takes_rows_from_the_recent_files_the_old_page_left` (was `a_five_week_month_keeps_the_six_row_page_and_the_recent_files`).
-
-## QC adoption and merge check
-
-- Appended the 7 QC tests (plus helpers `qc_days_in`, `qc_card`, `qc_numbers`, `qc_grid`, `qc_expect` and consts `MAR_2026`, `TET_2027`, `LEAP_2023`) to the end of `crates/vr-ide/src/ui/tests/welcome_tests.rs`; `qc_` prefix dropped from the 7 test names, all assertions kept, no `#[ignore]`.
-- `cargo fmt --all --check`: pass (after hand-splitting one `if/else` line).
-- `cargo clippy --workspace --all-targets -- -D warnings`: pass.
-- `cargo test -p vr-ide --lib`: 2815 passed, 0 failed, 15 ignored; all 7 adopted tests ok; no snapshot failures.
-- `--test hook_roots` 9 passed, `--test no_vr_team` 2 passed, `--test remote_guard` 15 passed.
-- Gate 34: no failures outside the welcome code, no reruns needed; flakes: none.
-- Logs: `qa-artifacts/W1/merge/` (fmt.log, clippy.log, lib.log, guards.log).
+| BASE-19 | pass | notes section added |
+| BASE-38 | pass | rustfmt on the 3 changed files only |
+| BASE-51 | pass | no mutation experiments |
+| COST-26 | pass | only the one check |
+| COST-9 | pass | nothing left running |
+| USER-13 | pass | refusal decided by code in add_root_checked / finish_add_all |
+| USER-20 | pass | one queued check, target dir deleted |

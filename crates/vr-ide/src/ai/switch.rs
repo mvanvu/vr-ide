@@ -1059,12 +1059,12 @@ pub(crate) fn to_team(app: &mut App, i: usize, now: Instant) -> Result<(), Strin
     });
     let note = if idle {
         hang_up_promoted(app, i, now);
-        "team.in_place"
+        app.t("team.in_place")
     } else {
-        "team.in_place_wait"
+        app.t("team.in_place_wait")
     };
     // Before anything the start itself says, which may fail at once.
-    app.info(app.t(note));
+    app.info(note);
     advance(app, i, now);
     app.dirty = true;
     Ok(())

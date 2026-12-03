@@ -42,8 +42,8 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use super::{
-    Category, Cx, Item, Listing, Outcome, Row, display, exec, listed, log_listings, preselected,
-    resolve,
+    Category, Cx, Item, Listing, Moment, Outcome, Reading, Row, display, exec, free_reading,
+    listed, log_listings, preselected, resolve,
 };
 use crate::cleanup::fsx::{self, Drained, Expect, WalkOpts};
 use crate::cleanup::log::{Log, escape};
@@ -117,6 +117,12 @@ impl Category for Projects {
     fn clean(&self, cx: &Cx, item: &Item, th: &mut Throttle, log: &mut Log) -> Outcome {
         let (in_use, open) = sys_probes(cx);
         clean_with(cx, item, th, log, &sys_env(cx, &in_use, &open))
+    }
+
+    /// Free space of the file system the folder is on, read at its parent (the folder itself is
+    /// gone afterwards; the move aside stays on that file system).
+    fn reading(&self, cx: &Cx, item: &Item, _: Instant, when: Moment) -> Option<Reading> {
+        reading_at(cx, item, when)
     }
 }
 
@@ -562,6 +568,16 @@ pub(crate) fn check(
 fn key(seen: &Seen, path: &Path) -> Option<String> {
     let p = path.to_str()?;
     Some(format!("{}:{}:{p}", seen.expect.dev, seen.expect.ino))
+}
+
+/// [`Category::reading`] of a project item: free bytes where its folder is ([`free_reading`]:
+/// after the removal, once that file system committed what was deleted).
+pub(crate) fn reading_at(cx: &Cx, item: &Item, when: Moment) -> Option<Reading> {
+    if !IDS.contains(&item.category) {
+        return None;
+    }
+    let (_, _, path) = parse_key(&item.key)?;
+    free_reading(cx, path.parent()?, when)
 }
 
 /// The key's dev, ino and path.

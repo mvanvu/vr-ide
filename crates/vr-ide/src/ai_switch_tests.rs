@@ -3817,6 +3817,35 @@ impl Env {
         self.step(1100);
     }
 
+    /// "AI: Start Team" on the loop's clock, the one [`Env::idle_now`] made the tab idle on.
+    fn start_team(&mut self) {
+        crate::ai::team_start::start_at(&mut self.app, "", self.t).unwrap();
+    }
+
+    /// The user types `line` into session `i` and its run answers with a limit line (with
+    /// `then_box`, the input box drawn again under it), then a quiet second. Typed through
+    /// vr-ide, the line counts as sent: a run resumed by id shows its conversation's tail, and
+    /// only a limit after a line sent is this run's own (`Watch::resumed`).
+    fn user_limit(&mut self, i: usize, line: &str, then_box: bool) {
+        let before = self.app.ai.sessions[i]
+            .tab
+            .screen_text()
+            .matches("hit your")
+            .count();
+        self.app.ai.visible = true;
+        self.app.ai.active = i;
+        self.app.focus = Focus::Ai;
+        for c in line.chars() {
+            press(&mut self.app, KeyCode::Char(c));
+        }
+        press(&mut self.app, KeyCode::Enter);
+        wait_for(&self.app, i, |s| {
+            s.matches("hit your").count() > before && (!then_box || boxed(s))
+        });
+        self.step(0);
+        self.step(1100);
+    }
+
     /// The promote of tab `i` started its team run.
     fn team_runs(&mut self, i: usize) {
         self.until_within(CHECK_WAIT, "the team run", |app| {
@@ -3847,7 +3876,7 @@ fn start_team_makes_the_focused_plain_claude_tab_the_leader_on_its_own_conversat
     let i = e.open_plain_focused(Some("work"), Some(ID));
     e.idle_now(i);
     let serial = e.app.ai.sessions[i].serial;
-    crate::ai::team_start::start(&mut e.app, "").unwrap();
+    e.start_team();
     assert!(e.app.ai.sessions[i].switch.promoting());
     assert!(
         e.app.ai.picker.is_none(),
@@ -3861,7 +3890,7 @@ fn start_team_makes_the_focused_plain_claude_tab_the_leader_on_its_own_conversat
         e.notices()
     );
     e.app.notices.clear();
-    crate::ai::team_start::start(&mut e.app, "").unwrap();
+    e.start_team();
     assert!(
         e.notices().iter().any(|n| n.contains("already starting")),
         "{:?}",
@@ -4218,17 +4247,18 @@ fn start_team_types_no_prompt_under_a_dialog_and_says_so() {
     assert!(e.app.ai.sessions[i].team);
 }
 
-/// USER-7, USER-13: the promoted run meets a usage limit before its team prompt was typed. The
-/// switch to the next account carries the prompt: that account's team run (still `--plugin-dir`,
-/// same conversation) gets `/ai-dev-team:dev-team` typed once, never the continue prompt.
+/// USER-7, USER-13: the promoted run meets a usage limit before its team prompt was typed (the
+/// user typed a line into it first, which the account answered with its limit). The switch to
+/// the next account carries the prompt: that account's team run (still `--plugin-dir`, same
+/// conversation) gets `/ai-dev-team:dev-team` typed once, never the continue prompt.
 #[test]
 fn a_limit_before_the_team_prompt_gives_it_to_the_next_accounts_team_run() {
     let mut e = setup(&["work", "personal"]);
     let i = e.open_plain_focused(Some("work"), Some(ID));
     e.idle_now(i);
-    crate::ai::team_start::start(&mut e.app, "").unwrap();
+    e.start_team();
     e.team_runs(i);
-    e.limit(i);
+    e.user_limit(i, "limit", false);
     let text = e.switched(i, Some("personal")).replace('\n', "");
     let line = &text[text.rfind("ARGV:").unwrap()..];
     assert!(
@@ -4279,10 +4309,18 @@ fn start_team_keeps_the_new_tab_flow_while_a_team_tab_of_the_folder_runs() {
 
 /// The notice of a Start Team held back by the promote of tab `i` waiting for its idle point
 /// (`waiting`), or of that promote given up after `IDLE_WAIT`.
-fn idle_notice(e: &Env, i: usize, key: &'static str) -> String {
+fn idle_notice(e: &Env, i: usize, gave_up: bool) -> String {
     let who = e.app.ai.label(i);
     let minutes = switch::IDLE_WAIT.as_secs() / 60;
-    e.app.tf(key, &[("who", &who), ("minutes", &minutes)])
+    let args = [
+        ("who", &who as &dyn std::fmt::Display),
+        ("minutes", &minutes),
+    ];
+    if gave_up {
+        e.app.tf("team.in_place_gave_up", &args)
+    } else {
+        e.app.tf("team.in_place_waiting", &args)
+    }
 }
 
 /// USER-13, AC-T2: a draft left in the input box keeps claude from its idle point. Start Team
@@ -4310,7 +4348,7 @@ fn start_team_gives_up_after_the_idle_wait_when_a_draft_stays_in_the_input_box()
 
     e.app.notices.clear();
     crate::ai::team_start::start(&mut e.app, "").unwrap();
-    let waiting = idle_notice(&e, i, "team.in_place_waiting");
+    let waiting = idle_notice(&e, i, false);
     assert_eq!(e.notices(), [waiting]);
     assert!(e.app.ai.sessions[i].switch.waits_for_idle());
 
@@ -4324,7 +4362,7 @@ fn start_team_gives_up_after_the_idle_wait_when_a_draft_stays_in_the_input_box()
     assert!(!s.switch.busy() && !s.team && s.running());
     assert_eq!(s.tab.pid(), pid, "nothing hung up");
     assert!(s.account_lock.is_some());
-    let gave_up = idle_notice(&e, i, "team.in_place_gave_up");
+    let gave_up = idle_notice(&e, i, true);
     assert_eq!(
         count(&e.notices().join("\n"), &gave_up),
         1,
@@ -4370,7 +4408,7 @@ fn a_promote_waiting_for_idle_does_not_block_a_team_of_another_folder() {
         e.app.ai.team_start.is_empty(),
         "no second leader of the folder"
     );
-    let waiting = idle_notice(&e, i, "team.in_place_waiting");
+    let waiting = idle_notice(&e, i, false);
     assert_eq!(e.notices(), [waiting]);
 
     let other = e.d.path().join("other");
@@ -4402,15 +4440,16 @@ fn a_promote_waiting_for_idle_does_not_block_a_team_of_another_folder() {
 /// AC-T2 (no silent half-mode across a restart of vr-ide): until its team prompt is typed, a
 /// promoted tab is saved as the ordinary claude session it was (same conversation and account,
 /// unnamed, no run): while its team run waits for its input box, and while every account is
-/// limited and it waits for its own reset. At the reset the prompt is typed, and from then on the
-/// session file keeps it as a team tab.
+/// limited (a line the user typed into the team run met the limit) and it waits for its own
+/// reset. At the reset the prompt is typed, and from then on the session file keeps it as a team
+/// tab.
 #[test]
 fn a_tab_that_still_owes_its_team_prompt_is_saved_as_the_plain_session_it_was() {
     let mut e = setup(&["work", "personal"]);
     seed_limit(&e, "personal", usage::now_secs() + 3600, false);
     let i = e.open_plain_focused(Some("work"), Some(ID));
     e.idle_now(i);
-    crate::ai::team_start::start(&mut e.app, "").unwrap();
+    e.start_team();
     e.team_runs(i);
     let plain = |e: &Env| {
         let saved = crate::ai::restore::capture(&e.app).sessions[i].clone();
@@ -4424,7 +4463,16 @@ fn a_tab_that_still_owes_its_team_prompt_is_saved_as_the_plain_session_it_was() 
     assert!(e.app.ai.sessions[i].switch.owes_prompt());
     plain(&e);
 
-    limit_until(&mut e, i, Some(usage::now_secs() + 120));
+    e.app.ai.sessions[i].usage = Some(usage::Usage {
+        session_id: Some(ID.into()),
+        five_hour: Some(usage::Window {
+            used_percentage: 100.0,
+            resets_at: Some(usage::now_secs() + 120),
+        }),
+        ..Default::default()
+    });
+    e.user_limit(i, "bare", true);
+    assert!(e.app.ai.sessions[i].limit_seen);
     assert!(e.app.ai.sessions[i].switch.waiting(), "{:?}", e.notices());
     assert!(e.app.ai.sessions[i].switch.owes_prompt());
     plain(&e);
