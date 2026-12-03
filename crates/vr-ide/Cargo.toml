@@ -53,6 +53,12 @@ vr-core = { workspace = true, features = ["test-util"] }
 insta.workspace = true
 tempfile.workspace = true
 
+# The AC-C4 latency gate has its own main: the cleanup child's supervision shim re-executes the
+# current executable with `orch-shim ...`, which libtest would reject (see the test's docs).
+[[test]]
+name = "cleanup_latency"
+harness = false
+
 # Debian package (`cargo deb -p vr-ide`, cargo-deb 3.8.0); tests/deb/run.sh checks the result.
 # Asset sources are relative to this crate. The helpers come from scripts/build-server.sh, which
 # must run before the package build: the binary carries their sha256 (crates/vr-remote/build.rs)
