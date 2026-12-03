@@ -4309,10 +4309,18 @@ fn start_team_keeps_the_new_tab_flow_while_a_team_tab_of_the_folder_runs() {
 
 /// The notice of a Start Team held back by the promote of tab `i` waiting for its idle point
 /// (`waiting`), or of that promote given up after `IDLE_WAIT`.
-fn idle_notice(e: &Env, i: usize, key: &'static str) -> String {
+fn idle_notice(e: &Env, i: usize, gave_up: bool) -> String {
     let who = e.app.ai.label(i);
     let minutes = switch::IDLE_WAIT.as_secs() / 60;
-    e.app.tf(key, &[("who", &who), ("minutes", &minutes)])
+    let args = [
+        ("who", &who as &dyn std::fmt::Display),
+        ("minutes", &minutes),
+    ];
+    if gave_up {
+        e.app.tf("team.in_place_gave_up", &args)
+    } else {
+        e.app.tf("team.in_place_waiting", &args)
+    }
 }
 
 /// USER-13, AC-T2: a draft left in the input box keeps claude from its idle point. Start Team
@@ -4340,7 +4348,7 @@ fn start_team_gives_up_after_the_idle_wait_when_a_draft_stays_in_the_input_box()
 
     e.app.notices.clear();
     crate::ai::team_start::start(&mut e.app, "").unwrap();
-    let waiting = idle_notice(&e, i, "team.in_place_waiting");
+    let waiting = idle_notice(&e, i, false);
     assert_eq!(e.notices(), [waiting]);
     assert!(e.app.ai.sessions[i].switch.waits_for_idle());
 
@@ -4354,7 +4362,7 @@ fn start_team_gives_up_after_the_idle_wait_when_a_draft_stays_in_the_input_box()
     assert!(!s.switch.busy() && !s.team && s.running());
     assert_eq!(s.tab.pid(), pid, "nothing hung up");
     assert!(s.account_lock.is_some());
-    let gave_up = idle_notice(&e, i, "team.in_place_gave_up");
+    let gave_up = idle_notice(&e, i, true);
     assert_eq!(
         count(&e.notices().join("\n"), &gave_up),
         1,
@@ -4400,7 +4408,7 @@ fn a_promote_waiting_for_idle_does_not_block_a_team_of_another_folder() {
         e.app.ai.team_start.is_empty(),
         "no second leader of the folder"
     );
-    let waiting = idle_notice(&e, i, "team.in_place_waiting");
+    let waiting = idle_notice(&e, i, false);
     assert_eq!(e.notices(), [waiting]);
 
     let other = e.d.path().join("other");

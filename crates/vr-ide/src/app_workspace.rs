@@ -561,6 +561,7 @@ impl App {
             }
             // A folder that is gone is not worth a root in a live window: refused like the
             // other add paths (a window without a folder keeps it, to hold its file whole).
+            // place: local (a folder picked on this disk)
             if !path.is_dir() {
                 let e = WorkspaceError::NotFound(path);
                 self.warn(self.tf("ws.error", &[("error", &e.message(lang))]));

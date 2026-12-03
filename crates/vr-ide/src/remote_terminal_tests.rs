@@ -291,6 +291,9 @@ fn remote_terminal_start_waits_off_the_ui_thread_and_keeps_typing_for_the_shell(
 
 #[test]
 fn remote_terminal_typing_paste_resize_and_colours_reach_the_server_shell() {
+    if in_clean_home("remote_terminal_typing_paste_resize_and_colours_reach_the_server_shell") {
+        return;
+    }
     let (_d, root) = project();
     let (mut app, _s) = remote_app(&root);
     new_terminal(&mut app);
@@ -351,6 +354,9 @@ fn remote_terminal_run_types_the_line_into_a_server_shell() {
 
 #[test]
 fn remote_terminal_close_ends_the_program_on_the_server() {
+    if in_clean_home("remote_terminal_close_ends_the_program_on_the_server") {
+        return;
+    }
     let (_d, root) = project();
     let (mut app, _s) = remote_app(&root);
     new_terminal(&mut app);
@@ -367,6 +373,9 @@ fn remote_terminal_close_ends_the_program_on_the_server() {
 
 #[test]
 fn remote_terminal_close_question_names_no_local_process_for_a_server_pid() {
+    if in_clean_home("remote_terminal_close_question_names_no_local_process_for_a_server_pid") {
+        return;
+    }
     let (_d, root) = project();
     let (mut app, _s) = remote_app(&root);
     new_terminal(&mut app);
@@ -390,6 +399,9 @@ fn remote_terminal_close_question_names_no_local_process_for_a_server_pid() {
 
 #[test]
 fn remote_terminal_quit_question_counts_remote_terminals() {
+    if in_clean_home("remote_terminal_quit_question_counts_remote_terminals") {
+        return;
+    }
     let (_d, root) = project();
     let (mut app, _s) = remote_app(&root);
     new_terminal(&mut app);
@@ -430,6 +442,9 @@ fn remote_terminal_quit_question_counts_only_running_remote_tabs_as_remote() {
 
 #[test]
 fn remote_terminal_a_tab_closed_while_starting_leaves_no_shell_on_the_server() {
+    if in_clean_home("remote_terminal_a_tab_closed_while_starting_leaves_no_shell_on_the_server") {
+        return;
+    }
     let (_d, root) = project();
     let (mut app, s) = remote_app(&root);
     // The start waits on the held link; the tab closes before the server answers.
@@ -455,6 +470,11 @@ fn remote_terminal_a_tab_closed_while_starting_leaves_no_shell_on_the_server() {
 #[test]
 fn remote_terminal_drop_shows_connection_lost_enter_says_not_connected_and_restarts_after_reconnect()
  {
+    if in_clean_home(
+        "remote_terminal_drop_shows_connection_lost_enter_says_not_connected_and_restarts_after_reconnect",
+    ) {
+        return;
+    }
     let (_d, root) = project();
     let sub = root.join("sub");
     std::fs::create_dir(&sub).unwrap();
@@ -582,6 +602,9 @@ fn remote_terminal_while_disconnected_no_tab_is_started() {
 
 #[test]
 fn remote_terminal_session_snapshot_keeps_no_server_folder() {
+    if in_clean_home("remote_terminal_session_snapshot_keeps_no_server_folder") {
+        return;
+    }
     let (_d, root) = project();
     let (mut app, _s) = remote_app(&root);
     new_terminal(&mut app);
@@ -597,6 +620,9 @@ fn remote_terminal_session_snapshot_keeps_no_server_folder() {
 
 #[test]
 fn remote_terminal_paste_over_the_cap_is_refused_and_the_program_lives() {
+    if in_clean_home("remote_terminal_paste_over_the_cap_is_refused_and_the_program_lives") {
+        return;
+    }
     let (_d, root) = project();
     let (mut app, _s) = remote_app(&root);
     new_terminal(&mut app);
@@ -618,6 +644,9 @@ fn remote_terminal_paste_over_the_cap_is_refused_and_the_program_lives() {
 
 #[test]
 fn remote_terminal_output_reaches_neither_the_clipboard_nor_the_window_title() {
+    if in_clean_home("remote_terminal_output_reaches_neither_the_clipboard_nor_the_window_title") {
+        return;
+    }
     use crate::clipboard::Clipboard;
     let (_d, root) = project();
     let (mut app, mut s) = remote_app(&root);
