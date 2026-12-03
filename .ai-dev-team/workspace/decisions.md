@@ -456,3 +456,6 @@ Plan 02_plan-hotup.md rev 2 answers review_plan-hotup.md B1–B10/N1–N16. Each
 - D230 (07:27, USER): MIT license for vr-ide, holder as vr-telex's LICENSE.
 - D231 (08:18, USER 'do it all'): DC7 reopened as DC7b (new task, user asked to finish) — not a 4th fix round.
 - D232 (08:46): D222 closed — AC-C4 verified with the real busy child (DC7b); D225 closed by FLG4b.
+- 2026-12-03 11:52 WS2 (away): unsettled legacy MR no longer blocks a monitor approve; PR commits never move the checked-out branch (MPR-b). confirm-on-return: no.
+- 2026-12-03 11:54 WS2 (away): D-WS2-10 reading for the usage-sync request — official sources only, shared per-account report from vr-ide-owned account dirs, stale shown as stale. confirm-on-return: no.
+- 2026-12-03 11:54 WS2 (away): D-WS2-11 — remove-account list hides in-use accounts; direct remove of one is refused. confirm-on-return: no.

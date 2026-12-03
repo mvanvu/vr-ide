@@ -3853,3 +3853,59 @@ Logs: .ai-dev-team/workspace/qa-artifacts/gate-fin/
 | vr-ide --lib --no-fail-fast | 3054 passed, 0 failed, 15 ignored |
 | clippy --workspace --all-targets -D warnings | exit 0 |
 Note: "both loaded runs end by Stop" is not printed; the harness sets Stop on Drop and joins workers, and the test passed (no hang).
+
+## GATE-WS2
+Tree: ws2-int @ 4adadc7. Logs: qa-artifacts/GATE-WS2/{fmt,clippy,term,window,ide,ide_rerun}.log (target dir deleted).
+1. cargo fmt --all --check: rc 0.
+2. clippy --workspace --all-targets -D warnings (run-heavy): rc 0, merged tree compiles, 0 warnings.
+3. cargo test -p vr-term: all suites ok (46,10,13,3,1,1,3,1,6,2,22 passed; 0 failed).
+4. cargo test -p vr-window: 87 passed, 0 failed.
+5. cargo test -p vr-ide --lib -j 4: 3104 passed, 17 failed, 15 ignored (baseline 3054/0). No .snap.new files, no snapshot mismatch via insta; git status clean. Rerun of the 17 failing tests once: 1 passed (ime_paste_tests::a_paste_after_a_composed_word_reaches_the_terminal_once = flaky), 16 failed again.
+6. vr-git-write: no diff vs 98d1e8a, not run.
+run-heavy reported a leak: 62 `ssh-agent -s` processes left by the tests, stopped by run-heavy (COST-39).
+
+### Failures (both runs; crate vr-ide)
+Cause A - host /tmp free-space warning leaks into tests ("Free disk space is low: 15.x GiB left (floor 20 GiB)", /tmp is a 16G tmpfs) - touches TM (status_bar/notices) + DC (disk-free floor notice): 
+- ai_switch_tests::a_replayed_limit_line_after_the_resume_list_is_no_event (ai_switch_tests.rs:2341, notices was the disk warning)
+- ai_switch_tests::a_limit_before_the_team_prompt_gives_it_to_the_next_accounts_team_run (:124 timed out, notices include disk warning)
+- ai_team_tests::a_saved_team_tab_whose_check_stays_busy_is_kept_for_the_next_start (:1401 extra disk notice)
+- ai_team_tests::restore_of_a_team_tab_with_an_unsafe_copy_gives_one_notice (:1044 left 2 right 1)
+- ai_team_tests::start_team_while_cleanup_holds_the_lock_gives_one_busy_notice (:406 extra disk notice)
+Probably the same cause (limit_seen / notice sequence shifted): 
+- ai_switch_tests::a_tab_that_still_owes_its_team_prompt_is_saved_as_the_plain_session_it_was (:784 assertion failed: sessions[i].limit_seen) - TM ai/switch
+- ai_switch_tests::start_team_makes_the_focused_plain_claude_tab_the_leader_on_its_own_conversation (:3865 notices ["AI: Start Team: claude@work becomes the team leader once it is idle (it waits up to 2 minutes); nothing else was started"]) - TM ai/switch, team_start
+- ai_tests::usage_warning_expires_and_returns_only_for_a_new_window (ai_tests.rs:1939 "the warning expired: [claude used 90% of its 5-hour limit (resets 05:35)]") - TM status_bar/monitor
+Cause B - i18n: i18n_tests::every_english_entry_is_used and every_key_a_call_site_names_has_an_english_entry: "ai/switch.rs: line 1067: the key is not a string literal" - TM ai/switch.rs:1067 (a non-literal i18n key).
+Cause C - L1 links:
+- links_tests::a_hovered_target_keeps_its_scheme_and_host_whole_and_cuts_only_the_path (links_tests.rs:833, shown text "…accounts.google.com.verify.secure.login.evil-lookalike.example")
+- links_tests::the_exited_banner_is_never_underlined (:611 "banner cell 0 underlined")
+- links_tests::a_path_printed_under_a_typed_ssh_never_opens_locally (:713 "ssh never held the terminal")
+Cause D - W1 workspace add / recent list (extra entry in opened list):
+- nested_add_tests::a_recent_row_whose_folder_is_gone_is_refused (nested_add_tests.rs:443 left ["/tmp/.tmps7sHSh","/tmp/.tmpUdIqGs/b"] right ["/tmp/.tmps7sHSh"])
+- ui::tests::welcome_tests::a_click_on_a_recent_workspace_opens_it (welcome_tests.rs:689 left [a,b,c] right [b,c])
+Cause E - DC:
+- commands::cleanup::tests::cleanup_view_shows_measuring_for_categories_the_scan_has_not_reported (cleanup_tests.rs:2053 left 3 right 2: a frame has one more row/line than the hand-written expectation; "pip cache"/"npm cache" measuring… rows). Hand-written snapshot, not accepted.
+Flaky (passed on rerun): ime_paste_tests::a_paste_after_a_composed_word_reaches_the_terminal_once (P1 vr-window ime / terminal_tests.rs:127 "waiting for cat; screen: ca$ t").
+
+QC_FAIL GATE-WS2: 16 failures
+
+## GATE-WS2 rerun
+Tree ws2-int @ d428c35. vr-term/vr-window: no file changes since 4adadc7, not rerun. Logs: qa-artifacts/GATE-WS2/r2_*.log (target dir deleted).
+- fmt --check: rc 0. clippy --workspace --all-targets -D warnings: rc 0.
+- cargo test -p vr-ide --lib -j 4: 3119 passed, 3 failed, 15 ignored (round 1: 3104/17). The 13 other round-1 failures (disk notice, links, nested_add/welcome, cleanup_view, ime in full run) now pass. No .snap.new, git status clean.
+- Leak: run-heavy stopped 68 `ssh-agent -s` processes (COST-39), same as round 1 (62).
+Failures:
+1. i18n_tests::every_english_entry_is_used and 2. i18n_tests::every_key_a_call_site_names_has_an_english_entry - i18n_tests.rs:168 "ai_switch_tests.rs: line 4315: the key is not a string literal". Cause: the GF fix (literal keys) moved the problem to test helper `idle_notice(e, i, key: &'static str)` which calls `e.app.tf(key, ...)` at ai_switch_tests.rs:4315 (TM test file, GF for i18n keys).
+3. place_audit_tests::place_audit_every_audited_line_is_marked - place_audit_tests.rs:789 "local disk or process calls without a marker": app_workspace.rs:564 `if !path.is_dir() {` (W1, commit cc84d7d "Refuse a gone folder from a recent row") needs a `// place:` marker (or PlaceFs/LocalPath) and a MARKED count entry.
+ime_paste_tests run alone (cargo test -p vr-ide --lib ime_paste_tests): 1 passed, 1 FAILED - ime_paste_tests::a_paste_after_a_composed_word_reaches_the_terminal_once, terminal_tests.rs:127 "waiting for usedán tiếng Việt; screen: `use$ dán tiếng Việt` / `usedán tiếng Việt`" (P1: pasted text echoed by the shell/cat lands as 'usedán tiếng Việt' - the wait pattern did not match the screen). Flake repeats (it passed in the round-1 rerun, failed here in an isolated run), so it is not stable; P1 ime/terminal test.
+
+QC_FAIL GATE-WS2: 4 failures (3 deterministic: i18n x2 at ai_switch_tests.rs:4315, place_audit at app_workspace.rs:564; 1 flaky: ime paste)
+
+## GATE-WS2 rerun 3
+Tree ws2-int @ b079921. Logs: qa-artifacts/GATE-WS2/r3_*.log (target dir deleted).
+- fmt --check: rc 0. clippy --workspace --all-targets -D warnings: rc 0.
+- cargo test -p vr-ide --lib -j 4: 3122 passed, 0 failed, 15 ignored. No .snap.new, git status clean.
+- ime_paste_tests x3 (isolated runs): 2 passed / 0 failed each time (3/3 green).
+- Leak: run-heavy still reports "stopped 54 process(es) the command left running: 54 ssh-agent -s" after the full lib run (COST-39). Down from 68/62 but not zero: some other tests still spawn ssh-agent without cleanup. The 3 ime runs reported no leak. (The lib run also waited once for the heavy slot, held by another process.)
+
+QC_PASS GATE-WS2 (all tests green; one open item: 54 leaked ssh-agent processes)
