@@ -223,6 +223,22 @@ build() {
   need zig "install zig at user level (https://ziglang.org/download/, e.g. into ~/.local)"
   need cargo-zigbuild "cargo install --locked cargo-zigbuild"
 
+  # rust-toolchain.toml pins the channel, so the musl targets must be installed for that
+  # toolchain; say so up front instead of surfacing cargo's raw "target may not be installed".
+  if command -v rustup >/dev/null 2>&1 && [ -f "$repo/rust-toolchain.toml" ]; then
+    local channel installed missing=()
+    channel="$(sed -n 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$repo/rust-toolchain.toml" | head -n 1)"
+    if [ -n "$channel" ]; then
+      installed="$(rustup target list --installed --toolchain "$channel" 2>/dev/null)" || installed=""
+      for t in "${triples[@]}"; do
+        grep -qx -- "$t" <<<"$installed" || missing+=("$t")
+      done
+      if [ "${#missing[@]}" -gt 0 ]; then
+        die "missing Rust target(s) for toolchain $channel; run: rustup target add --toolchain $channel ${missing[*]}"
+      fi
+    fi
+  fi
+
   local targets=()
   for t in "${triples[@]}"; do
     targets+=(--target "$t")
