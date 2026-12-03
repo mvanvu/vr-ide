@@ -3809,3 +3809,33 @@ QC_FAIL: 1 (w1_every_element_wears_the_style_of_the_image_in_every_theme: dark s
 - snapshots: 94 .snap.new collected in qa-artifacts/gateU5/snap-new/ (changed lines in all.diff), removed from tree. Every changed line is expected: Mo..Su -> T2..CN, "new moon/full moon" -> "trăng non/trăng tròn", "Month m" -> "Tháng m", Solar/Lunar -> Dương lịch/Âm lịch, "Thứ tư/bảy" -> "Thứ Tư/Bảy" in compact line. No other change.
 - clippy: `--workspace --all-targets -D warnings` clean.
 - worktree `git status --short` empty.
+
+## GATE-APT (d5b6623)
+| Step | Result |
+|---|---|
+| 1 cargo fmt --check | pass |
+| 2 build-server.sh | pass (x86_64 musl 4176312 B, aarch64 musl 3716400 B, static+stripped) |
+| 3 cargo deb | pass: vr-ide_0.1.0-1_amd64.deb, 10353992 B |
+| 4 tests/deb (STRICT) | PASS, 0 skips |
+| 5a tests/get | PASS (1 skip: README Install section absent) |
+| 5b tests/apt | FAIL 1 (62 ok, 1 skip release.yml): "apt-get -s upgrade upgrades vr-ide 0.0.1~test-1 -> 0.1.0-1"; reproduced on rerun |
+| 6 shellcheck | clean |
+| 7 vr-ide lib | 3054 passed, 0 failed, 15 ignored; vr-remote lib 81 passed, 0 failed |
+| 7 snapshots | 110 .snap.new, body diffs are only v0.1.0 -> v0.0.0-test; none other. Saved in gate-apt/snap-new/, tree clean |
+| 8 clippy -D warnings | pass |
+
+tests/apt failure cause: `apt-get -s upgrade` reports vr-ide "kept back" (0 upgraded). `apt-get -s install vr-ide` plans the upgrade fine. The real .deb has Recommends (git, openssh-client, fonts-dejavu-core, xdg-utils) that the harness's fake dpkg status does not mark installed, so plain `upgrade` holds the package back because it would pull new packages. Test-harness gap (tests/apt/run.sh lines ~405-412 only seed Depends), not shown to be a packaging defect; on a real host with Recommends installed the upgrade proceeds, otherwise `apt upgrade` keeps it back.
+Logs: qa-artifacts/gate-apt/. git status --short: nothing tracked changed.
+
+## GATE-APT2 (8156bee) - QC_PASS
+Worktree /home/rainy/DEV/vr-ide/.claude/worktrees/apt, toolchain 1.100.1. Logs in qa-artifacts/gate-apt2/.
+| Step | Result |
+|---|---|
+| 1 cargo fmt --all --check | pass |
+| 2 scripts/build-server.sh | pass (x86_64 + aarch64 musl, static, stripped) |
+| 3 cargo deb -p vr-ide --locked | pass, vr-ide_0.1.0-1_amd64.deb |
+| 4 tests/deb (STRICT=1, build log), tests/get, tests/apt | PASS / PASS / PASS, no skips (release.yml checks active) |
+| 5 shellcheck (packaging/**/*.sh, post*, tests/*/run.sh, build-server.sh) | clean; YAML parse of 2 workflows + rust-setup action ok (pyyaml present) |
+| 6 vr-ide --lib | 3054 passed, 0 failed, 15 ignored; 0 .snap.new |
+| 6 vr-remote | all suites ok; e2e_install 9, e2e_drop 9, e2e_sshd 1 (sshd present, not skipped); 0 failed |
+| 7 clippy --workspace --all-targets -D warnings | pass |
