@@ -2196,28 +2196,48 @@ fn mark_shells_ready(m: &Machine) -> PathBuf {
     log
 }
 
-/// Waits up to [`ANSWER`] until each SSH place of `app` has its server login shell running and
-/// every such shell has finished its startup files ([`mark_shells_ready`]): what they start
-/// meanwhile (a profile script's `locale`, in their own place's folder) is the window's, never
-/// taken for what the step starts. A shell that does not get there fails the step.
-fn wait_shells_ready(app: &mut App, m: &Machine, log: &Path, what: &str) {
-    let places = app.places.all().len();
-    let shells = || -> Vec<String> {
+/// Waits up to [`ANSWER`] until each of the SSH place `roots` (resolved) has a server login
+/// shell of this window running in it, and every server login shell still up has finished its
+/// startup files ([`mark_shells_ready`]): what they start meanwhile (a profile script's
+/// `locale`, in their own place's folder) is the window's, never taken for what the step
+/// starts. A shell of this window is a child not in `before` (the children just before the
+/// window was made): an earlier window's server shells are not swept ([`Sweep::keep_left`]
+/// keeps only off-server pids) and may still be up and ready, so they never stand in for a
+/// place's own. A place whose shell does not get there fails the step.
+fn wait_shells_ready(
+    app: &mut App,
+    m: &Machine,
+    log: &Path,
+    before: &HashSet<String>,
+    roots: &[&PathBuf],
+    what: &str,
+) {
+    let shells = || -> Vec<(String, PathBuf)> {
         (children().into_iter())
-            .filter(|(pid, argv)| {
-                argv.starts_with('-') && !exited(pid) && m.on_server(&cwd_of(pid))
+            .filter(|(pid, argv)| argv.starts_with('-') && !exited(pid))
+            .map(|(pid, _)| {
+                let cwd = cwd_of(&pid);
+                (pid, cwd)
             })
-            .map(|(pid, _)| pid)
+            .filter(|(_, cwd)| m.on_server(cwd))
             .collect()
     };
+    let places = app.places.all().len();
     let ready = || std::fs::read_to_string(log).unwrap_or_default();
     let done = settle(app, ANSWER, |_| {
         let (up, r) = (shells(), ready());
-        up.len() >= places && up.iter().all(|p| r.lines().any(|l| l == p))
+        let is_ready = |p: &str| r.lines().any(|l| l == p);
+        up.len() >= places
+            && roots.iter().all(|root| {
+                up.iter()
+                    .any(|(p, cwd)| !before.contains(p) && cwd == *root && is_ready(p))
+            })
+            && up.iter().all(|(p, _)| is_ready(p))
     });
     assert!(
         done,
-        "{what}: the window's server shells finished starting: shells {:?}, ready {:?}",
+        "{what}: the window's server shells finished starting in {roots:?}: shells {:?} \
+         (before {before:?}), ready {:?}",
         shells(),
         ready()
     );
@@ -2238,7 +2258,13 @@ fn spawn_case(
     let real = |p: PathBuf| p.canonicalize().unwrap_or(p);
     let first = real(m.served(&m.decoy));
     let second = real(x.other.clone());
-    let make = || sweep.mixed_window_any();
+    // The children just before the window is made: a server shell among them is an earlier
+    // window's, never this window's place shell.
+    let before: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
+    let make = || {
+        *before.borrow_mut() = children().into_iter().map(|(pid, _)| pid).collect();
+        sweep.mixed_window_any()
+    };
     let ready = mark_shells_ready(m);
     sweep.step_in(what, None, &make, &|app| {
         let place = setup(app);
@@ -2252,7 +2278,7 @@ fn spawn_case(
         };
         let folders = [&x.local_real, &first, &second, &m.real];
         let others: Vec<&PathBuf> = folders.into_iter().filter(|f| **f != want).collect();
-        wait_shells_ready(app, m, &ready, what);
+        wait_shells_ready(app, m, &ready, &before.borrow(), &[&first, &second], what);
         let from = m.spawned().len();
         let pids: HashSet<String> = children().into_iter().map(|(pid, _)| pid).collect();
         start(app);
