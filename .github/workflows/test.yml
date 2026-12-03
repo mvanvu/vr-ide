@@ -53,7 +53,10 @@ jobs:
         run: |
           sudo apt-get update -q
           sudo apt-get install -y -q --no-install-recommends gpg gpgv shellcheck wget curl apt-utils
-          rustup toolchain install stable --profile minimal --component rustfmt,clippy --no-self-update
+
+      - uses: ./.github/actions/rust-setup
+        with:
+          components: rustfmt,clippy
 
       - name: Format and lint
         run: |
@@ -82,11 +85,29 @@ jobs:
       # strace: vr-server's conn tests and vr-ide's remote AI tests trace the
       # helper to prove it opens no socket or FIFO (they fail without it).
       # desktop-file-utils: the menu entry test validates its file with it.
+      # openssh-server: vr-remote's e2e_sshd starts a user-level /usr/sbin/sshd.
       - name: Install tools
         run: |
           sudo apt-get update -q
-          sudo apt-get install -y -q --no-install-recommends strace desktop-file-utils
-          rustup toolchain install stable --profile minimal --no-self-update
+          sudo apt-get install -y -q --no-install-recommends strace desktop-file-utils openssh-server
+
+      - uses: ./.github/actions/rust-setup
+        with:
+          helper-tools: 'true'
+
+      # The end-to-end tests (vr-remote e2e_*, vr-git, vr-ide remote AI) run the
+      # real static helper from dist/server and fail without it, by design:
+      # VR_REMOTE_E2E_SKIP is never set here.
+      - name: Build the remote helper
+        run: scripts/build-server.sh
+
+      # Most tests set their own git identity in a private HOME; the runner gets
+      # one as well, as every developer machine has, for any test that inherits
+      # the real HOME.
+      - name: Git identity
+        run: |
+          git config --global user.name "vr-ide CI"
+          git config --global user.email "ci@vr-ide.invalid"
 
       # Every remote_guard case is named remote_guard_*; no other test is.
       - name: Unit and integration tests (without the remote_guard sweep)
@@ -102,8 +123,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install tools
-        run: rustup toolchain install stable --profile minimal --no-self-update
+      - uses: ./.github/actions/rust-setup
 
       - name: Same-path guard sweep (remote_guard)
         run: cargo test -p vr-ide --test remote_guard --locked

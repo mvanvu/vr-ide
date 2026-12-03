@@ -159,8 +159,13 @@ stay; delete them yourself if you want them gone.
 
 Needs Rust and git ([Requirements](#requirements)). With
 [zig](https://ziglang.org/download/) and `cargo-zigbuild` (`cargo install --locked cargo-zigbuild`)
-on your `PATH`, `scripts/install.sh` also builds the remote helper for SSH workspaces; without
-them it installs the app alone (see [Remote workspace over SSH](#remote-workspace-over-ssh)):
+on your `PATH`, `scripts/install.sh` also builds the remote helper for SSH workspaces. Without
+them it installs the app alone, and the app downloads the helper of its own version from that
+version's GitHub release on the first SSH connect, checked against the SHA-256 built into it. That
+works for a released version: each release records its helpers' hashes on `master`
+(`crates/vr-remote/server-release.toml`), so a checkout of `master` taken after a release and
+before the next version bump has them, while the release tag itself and an unreleased version do
+not (see [Remote workspace over SSH](#remote-workspace-over-ssh)):
 
 ```
 git clone https://github.com/mvanvu/vr-ide.git

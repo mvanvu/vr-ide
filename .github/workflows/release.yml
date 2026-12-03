@@ -15,7 +15,9 @@ name: release
 # finds none beside it downloads releases/download/v<version>/vr-server-<triple>
 # (crates/vr-remote/src/fetch.rs) and keeps it only when its SHA-256 and size
 # equal the values compiled into the app, so no checksum file is published for
-# them.
+# them. After the release is out, record-manifest commits the helpers' release
+# manifest (crates/vr-remote/server-release.toml) to master, so from-source
+# builds of this version can download them too (D229).
 #
 # Needs the secret APT_GPG_PRIVATE_KEY (armored secret key whose fingerprint
 # matches packaging/apt/vr-ide.asc) and, if that key has one,
@@ -50,9 +52,6 @@ jobs:
     env:
       CARGO_INCREMENTAL: 0
       CARGO_TERM_COLOR: never
-      ZIG_VERSION: 0.17.1
-      # sha256 of zig-x86_64-linux-0.17.1.tar.xz (https://ziglang.org/download/index.json).
-      ZIG_SHA256: 3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a
     outputs:
       deb: ${{ steps.deb.outputs.deb }}
     steps:
@@ -85,33 +84,29 @@ jobs:
 
       # gpg, gpgv, wget, curl: tests/get/run.sh. apt-utils (apt-ftparchive):
       # tests/apt/run.sh. desktop-file-utils, shellcheck: tests/deb/run.sh.
-      # zig + cargo-zigbuild + the musl targets: scripts/build-server.sh.
-      # zig is checked against its pinned sha256 before it is unpacked.
       - name: Install tools
         run: |
           set -euo pipefail
           sudo apt-get update -q
           sudo apt-get install -y -q --no-install-recommends gpg gpgv shellcheck wget curl apt-utils \
             desktop-file-utils xz-utils
-          rustup toolchain install stable --profile minimal --no-self-update
-          rustup target add --toolchain stable x86_64-unknown-linux-musl aarch64-unknown-linux-musl
-          curl -fsSL --proto '=https' --tlsv1.2 -o "$RUNNER_TEMP/zig.tar.xz" \
-            "https://ziglang.org/download/$ZIG_VERSION/zig-x86_64-linux-$ZIG_VERSION.tar.xz"
-          echo "$ZIG_SHA256  $RUNNER_TEMP/zig.tar.xz" | sha256sum --strict -c -
-          mkdir "$RUNNER_TEMP/zig"
-          tar -xJf "$RUNNER_TEMP/zig.tar.xz" -C "$RUNNER_TEMP/zig" --strip-components=1
-          rm -f -- "$RUNNER_TEMP/zig.tar.xz"
-          echo "$RUNNER_TEMP/zig" >>"$GITHUB_PATH"
-          cargo install cargo-zigbuild --locked --version 0.24.1
-          cargo install cargo-deb --locked --version 3.8.0
+
+      # The pinned toolchain, and zig (sha256-checked) + cargo-zigbuild + the
+      # musl targets for scripts/build-server.sh.
+      - uses: ./.github/actions/rust-setup
+        with:
+          helper-tools: 'true'
+
+      - name: Install cargo-deb
+        run: cargo install cargo-deb --locked --version 3.8.0
 
       # --release builds the helpers into dist/server/ (packaged by cargo deb)
       # and dist/release/vr-server-<triple> (the release assets), and rewrites
       # crates/vr-remote/server-release.toml in this checkout only: the app
       # built next compiles these hashes as the release hashes of this version
       # (crates/vr-remote/build.rs), so the packaged binary, the packaged
-      # helpers and the published helpers belong together. The script prints
-      # maintainer publish steps at the end; this workflow does those itself.
+      # helpers and the published helpers belong together. The record-manifest
+      # job commits that file to master once the release is out (D229).
       # A release manifest committed for this version must be what this build
       # writes: a checkout of the tag compiles it, and its apps could never
       # download helpers that differ from it.
@@ -127,6 +122,22 @@ jobs:
             echo "::error::$manifest is committed for ${TAG#v} with other helper hashes than this build; leave it out of the release commit (packaging/get/RELEASING.md)"
             exit 1
           fi
+          mkdir -p "$RUNNER_TEMP/manifest"
+          cp -- "$manifest" "$RUNNER_TEMP/manifest/server-release.toml"
+          {
+            echo "### crates/vr-remote/server-release.toml for ${TAG#v}"
+            echo
+            echo '```toml'
+            cat -- "$manifest"
+            echo '```'
+          } >>"$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: server-release
+          path: ${{ runner.temp }}/manifest/server-release.toml
+          if-no-files-found: error
+          retention-days: 7
 
       - name: Build the .deb
         id: deb
@@ -289,12 +300,111 @@ jobs:
                   { echo "::error::$TAG already publishes a different $f; re-run only the publish job, or bump the version"; exit 1; }
               fi
             done
+            # A draft (an earlier run stopped between creating the release and
+            # publishing it) is published below, once every file is up.
+            draft=$(gh release view "$TAG" --json isDraft --jq .isDraft)
             # InRelease last: it never names a file that is not uploaded yet.
             gh release upload "$TAG" "$DEB" vr-ide-install.sh SHA256SUMS SHA256SUMS.asc \
               vr-server-x86_64-unknown-linux-musl vr-server-aarch64-unknown-linux-musl Packages Packages.gz --clobber
             gh release upload "$TAG" Release Release.gpg --clobber
             gh release upload "$TAG" InRelease --clobber
+            if [ "$draft" = true ]; then
+              gh release edit "$TAG" --draft=false --latest
+            fi
           else
             gh release create "$TAG" "${files[@]}" --verify-tag --title "vr-ide ${TAG#v}" \
               --notes "Install: see README.md (Install). Update: sudo apt update && sudo apt upgrade, or vr-ide-update. SHA256SUMS and the apt repository (InRelease) are signed with the key in packaging/apt/vr-ide.asc. vr-server-<triple> is the remote helper of this version; vr-ide uses a downloaded copy only when its SHA-256 equals the value compiled into the app."
           fi
+          # Users and apt read releases/latest/download/: green only when this
+          # release is published and is the latest one.
+          [ "$(gh release view "$TAG" --json isDraft --jq .isDraft)" = false ] ||
+            { echo "::error::$TAG is still a draft"; exit 1; }
+          latest=$(gh api "repos/$GH_REPO/releases/latest" --jq .tag_name)
+          [ "$latest" = "$TAG" ] ||
+            { echo "::error::$TAG is published but the latest release is $latest"; exit 1; }
+
+  # D229: the release manifest is recorded by code, not by hand. After the
+  # release is out, commit the server-release.toml this build wrote to master
+  # (GitHub contents API, only that file), so a from-source build of this
+  # version on master compiles these hashes and can download the helpers. Same
+  # environment as publish: the owner approves it, and it runs no project code.
+  record-manifest:
+    needs: [build, publish]
+    runs-on: ubuntu-24.04
+    environment: apt-release
+    timeout-minutes: 10
+    permissions:
+      contents: write # commit one file to master
+    concurrency:
+      group: record-manifest
+      cancel-in-progress: false
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: server-release
+          path: ${{ runner.temp }}/manifest
+
+      # The manifest must name this version and exactly the two helpers, each
+      # with the sha256 and size of the asset now published on the release.
+      - name: Check the manifest against the published helpers
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          M="$RUNNER_TEMP/manifest/server-release.toml"
+          version=$(awk '/^version = / { v = $3; gsub(/"/, "", v); print v; exit }' "$M")
+          [ "$version" = "${TAG#v}" ] || { echo "::error::manifest is for version '$version', not ${TAG#v}"; exit 1; }
+          entries=$(awk '
+            /^\[\[build\]\]/ { if (n) print t, h, s; n = 1; t = h = s = "-"; next }
+            n && /^triple = / { t = $3; gsub(/"/, "", t) }
+            n && /^sha256 = / { h = $3; gsub(/"/, "", h) }
+            n && /^size = / { s = $3 }
+            END { if (n) print t, h, s }' "$M")
+          [ "$(printf '%s\n' "$entries" | grep -c .)" = 2 ] ||
+            { echo "::error::manifest lists $(printf '%s\n' "$entries" | grep -c .) helpers, want 2"; exit 1; }
+          mkdir -p "$RUNNER_TEMP/published"
+          for t in x86_64-unknown-linux-musl aarch64-unknown-linux-musl; do
+            gh release download "$TAG" --pattern "vr-server-$t" --dir "$RUNNER_TEMP/published" --clobber
+            f="$RUNNER_TEMP/published/vr-server-$t"
+            got="$(sha256sum -- "$f" | cut -d' ' -f1) $(stat -c %s -- "$f")"
+            want=$(printf '%s\n' "$entries" | awk -v t="$t" '$1 == t { print $2, $3 }')
+            [ "$got" = "$want" ] ||
+              { echo "::error::published vr-server-$t is '$got', the manifest says '$want'"; exit 1; }
+            echo "ok vr-server-$t $got"
+          done
+
+      # Only forward: a manifest of a newer version on master is never
+      # replaced, and the same version is written only when it is unchanged.
+      - name: Commit server-release.toml to master
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          path=crates/vr-remote/server-release.toml
+          M="$RUNNER_TEMP/manifest/server-release.toml"
+          ver=${TAG#v}
+          sha=$(gh api "repos/$GH_REPO/contents/$path?ref=master" --jq .sha)
+          gh api "repos/$GH_REPO/contents/$path?ref=master" --jq .content | base64 -d >"$RUNNER_TEMP/master.toml"
+          on_master=$(awk '/^version = / { v = $3; gsub(/"/, "", v); print v; exit }' "$RUNNER_TEMP/master.toml")
+          if cmp -s -- "$RUNNER_TEMP/master.toml" "$M"; then
+            echo "master already records the helpers of $ver"
+            exit 0
+          fi
+          if [ "$on_master" = "$ver" ]; then
+            echo "::error::master records other helper hashes for $ver; not replacing them"
+            exit 1
+          fi
+          if [ -n "$on_master" ] && [ "$(printf '%s\n%s\n' "$on_master" "$ver" | sort -V | tail -n 1)" != "$ver" ]; then
+            echo "::error::master records the helpers of $on_master, newer than $ver; not replacing them"
+            exit 1
+          fi
+          gh api -X PUT "repos/$GH_REPO/contents/$path" \
+            -f message="Release the remote helper for v$ver" \
+            -f content="$(base64 -w0 -- "$M")" \
+            -f sha="$sha" \
+            -f branch=master \
+            --jq '"committed " + .commit.sha'

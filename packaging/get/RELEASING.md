@@ -29,37 +29,49 @@ eleven files.
 ## Publishing a release
 
 1. Bump `[workspace.package] version` in `Cargo.toml` and refresh `Cargo.lock`
-   (`cargo update --workspace --offline` or any build), merge to `master`. Do not commit a
-   `crates/vr-remote/server-release.toml` written for the new version by a local
-   `scripts/build-server.sh --release`: the release job builds the helpers itself, and refuses a
-   committed manifest for its version whose hashes differ from its own build (a checkout of the
-   tag would compile hashes that no published helper has).
+   (`cargo update --workspace --offline` or any build), merge to `master`. Leave
+   `crates/vr-remote/server-release.toml` alone: the release workflow builds the helpers, writes
+   that manifest and commits it to `master` itself once the release is published (D229). A
+   manifest committed by hand for the new version is refused when its hashes differ from the
+   release build (a checkout would compile hashes that no published helper has).
 2. Tag that `master` commit `v<version>` and push the tag.
-3. `.github/workflows/release.yml` runs three things:
+3. `.github/workflows/release.yml` runs four things:
    - `test`: the whole `.github/workflows/test.yml` on the tagged commit (rustfmt, clippy,
      shellcheck, `cargo test --workspace`, the `remote_guard` sweep, `tests/get/run.sh`,
      `tests/apt/run.sh`).
    - `build`, beside it: refuses a tag that is not on `master` or whose version is not the
-     workspace version, installs zig (sha256-pinned), cargo-zigbuild and cargo-deb 3.8.0, runs
-     `scripts/build-server.sh --release` (the helpers, and this version's release manifest in the
-     runner's checkout only), then `cargo deb -p vr-ide --locked`, so the packaged binary carries
-     the hashes of exactly these helpers; the .deb's name must match the tag. Then
-     `tests/deb/run.sh` (with `VR_IDE_DEB_STRICT=1` and cargo-deb's log), `tests/get/run.sh` and
-     `tests/apt/run.sh` on the real .deb, and a check that the helpers to publish are the ones
-     inside the .deb.
+     workspace version, installs the Rust toolchain `rust-toolchain.toml` pins, zig
+     (sha256-pinned; community mirrors first, then ziglang.org), cargo-zigbuild and cargo-deb
+     3.8.0, runs `scripts/build-server.sh --release` (the helpers, and this version's release
+     manifest in the runner's checkout; the manifest is kept as the build artifact
+     `server-release` and shown in the job summary), then `cargo deb -p vr-ide --locked`, so the
+     packaged binary carries the hashes of exactly these helpers; the .deb's name must match the
+     tag. Then `tests/deb/run.sh` (with `VR_IDE_DEB_STRICT=1` and cargo-deb's log),
+     `tests/get/run.sh` and `tests/apt/run.sh` on the real .deb, and a check that the helpers to
+     publish are the ones inside the .deb.
    - `publish`, after both: waits for the owner's approval (environment `apt-release`), writes
      `SHA256SUMS`, signs it with the release key (only the pinned fingerprint is accepted) in a
      temp GnuPG home removed on exit, checks the signature with gpgv against
      `packaging/apt/vr-ide.asc`, builds and signs the apt repository with the same key
      (`packaging/apt/build-flat-repo.sh`, which checks both signatures with the pinned key), and
-     uploads the eleven files to the GitHub Release (created as the latest release).
+     uploads the eleven files to the GitHub Release (created as the latest release). It ends
+     green only when the release is published (not a draft) and is the latest release.
+   - `record-manifest`, after `publish`: waits for the owner's approval (same environment),
+     checks that the manifest names this version and the SHA-256 and size of both published
+     `vr-server-<triple>` assets, then commits only `crates/vr-remote/server-release.toml` to
+     `master` through the GitHub contents API ("Release the remote helper for v<version>"). It
+     never replaces a manifest of a newer version, nor other hashes for the same version; a
+     re-run when `master` already has this file changes nothing. From then on a from-source
+     build of this version on `master` downloads the helpers from the release.
 4. If the `publish` job fails, re-run only that job ("Re-run failed jobs"): it reuses the build
    job's files, so the files it replaces on the release keep the same hashes and apt clients never
-   see an `InRelease` that does not match. A full re-run rebuilds the .deb and the helpers, and
-   the `publish` job refuses to replace a published .deb or helper with different bytes; for a
-   new build, bump the version and tag again. If the release was never published (still a draft,
-   or no `InRelease` among its assets), delete it with `gh release delete <tag>` (the tag stays)
-   and run the workflow again instead.
+   see an `InRelease` that does not match. A release left as a draft by an earlier run is
+   published (and made the latest) once all files are up; the job fails if the release is still a
+   draft or not the latest at the end. A full re-run rebuilds the .deb and the helpers, and the
+   `publish` job refuses to replace a published .deb or helper with different bytes; for a new
+   build, bump the version and tag again. Only a draft that holds such different files (nothing
+   of it was ever public) may be deleted with `gh release delete <tag>` (the tag stays) before
+   running the whole workflow again. If `record-manifest` fails, re-run only that job.
 
 Local tests: `bash tests/get/run.sh` (throwaway keys, local HTTP server, stubbed sudo and apt; no
 network, no root), `bash tests/apt/run.sh [deb]` (throwaway key, a local server that redirects
@@ -149,10 +161,16 @@ route.
 
    (`actor_id` 5 is the Admin role.)
 
-4. Check: push a test tag on a commit that is not on `master` (for example
+4. If `master` is protected (a branch ruleset or protection that requires pull requests or
+   blocks direct pushes), let the `record-manifest` job through: add the GitHub Actions app as a
+   bypass actor of that rule (its commit is owner-approved through `apt-release`). Otherwise the
+   job fails after the release is out; the manifest it wanted to commit is in the run's summary.
+
+5. Check: push a test tag on a commit that is not on `master` (for example
    `git tag v0.0.0-gate <branch commit> && git push origin v0.0.0-gate`): the `build` job fails at
    "Refuse a tag that is not on master" and nothing is published. Delete the tag afterwards
    (`git push origin :refs/tags/v0.0.0-gate`).
 
-5. Publish the first release (Publishing a release, above) and approve its `publish` job. From
+6. Publish the first release (Publishing a release, above) and approve its `publish` and
+   `record-manifest` jobs. From
    then on the README's install command works.
