@@ -85,6 +85,8 @@ mod git_tests;
 #[cfg(test)]
 mod i18n_tests;
 #[cfg(test)]
+mod ime_paste_tests;
+#[cfg(test)]
 mod language_snapshot_tests;
 #[cfg(test)]
 mod links_tests;

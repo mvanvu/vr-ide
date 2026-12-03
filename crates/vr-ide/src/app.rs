@@ -1898,8 +1898,8 @@ impl App {
                         }
                     }
                 } else if self.docs.is_empty() && inside(l.editor) {
-                    // The welcome screen: a recent workspace row opens it (W-2); the Add
-                    // workspace button runs its command (AC-2).
+                    // The welcome screen: a recent workspace row adds its folders (D-WS2-1); the
+                    // Add workspace button runs its command (AC-2).
                     use crate::ui::welcome::WelcomeHit;
                     let hit = self
                         .welcome_hits
@@ -1934,10 +1934,12 @@ impl App {
                         // `/ws recent`, with its notice.
                         Some(WelcomeHit::Recent(_))
                             if !self.place_allows(crate::place_table::RECENT_WORKSPACES) => {}
+                        // Added to the open folders, never switched to (D-WS2-1).
                         Some(WelcomeHit::Recent(i)) => {
                             if let Some(entry) = self.recent_workspaces.entries.get(i).cloned()
-                                && let Err(e) = commands::slash::open_recent_workspace(self, &entry)
+                                && let Err(e) = self.add_recent_workspace(&entry)
                             {
+                                let e = e.message(self.lang());
                                 self.warn(self.tf("ws.recent_open_failed", &[("error", &e)]));
                             }
                         }
