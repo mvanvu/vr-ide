@@ -136,11 +136,6 @@ pub enum DialogAction {
     /// Terminals and AI sessions are open before the roots are replaced: Continue (closes
     /// them with the switch) / Cancel, Cancel first. Asked before [`DialogAction::OpenWorkspace`].
     OpenWorkspaceSessions(Box<crate::workspace::Workspace>),
-    /// Add Folder of a folder nested in (or holding) roots (D31): Replace / Cancel, Cancel
-    /// first. The folder, links resolved.
-    ReplaceNested(std::path::PathBuf),
-    /// Unsaved files that close with that replace: Save all / Discard / Cancel.
-    ReplaceNestedUnsaved(std::path::PathBuf),
     /// The one question before the window quits or an SSH place closes (AC-R16): Save all /
     /// Discard / Cancel with unsaved files, else Close (Disconnect) / Cancel; Cancel first.
     RemoteLeave(crate::remote::lifecycle::Leave),
@@ -184,20 +179,6 @@ pub enum DialogAction {
 
 pub fn answer(app: &mut App, dialog: Dialog, outcome: Outcome) {
     let Dialog { widget, action } = dialog;
-    // The nested-folder question answered with no replace: a session waiting for that folder
-    // (AI `+ Add folder…`) is not started by a later add.
-    let refused = match (&action, &outcome) {
-        (DialogAction::ReplaceNested(_), Outcome::Chosen(b)) => *b != 0,
-        (DialogAction::ReplaceNestedUnsaved(_), Outcome::Chosen(b)) => *b == 2,
-        (
-            DialogAction::ReplaceNested(_) | DialogAction::ReplaceNestedUnsaved(_),
-            Outcome::Cancelled,
-        ) => true,
-        _ => false,
-    };
-    if refused {
-        app.ai.pending_add = None;
-    }
     match (action, outcome) {
         (_, Outcome::Pending) => {}
         // Every answer, Esc included, gives the replace row its edit mode back.
@@ -318,10 +299,6 @@ pub fn answer(app: &mut App, dialog: Dialog, outcome: Outcome) {
         (DialogAction::OpenWorkspace(ws), Outcome::Chosen(b)) => app.answer_open_workspace(*ws, b),
         (DialogAction::OpenWorkspaceSessions(ws), Outcome::Chosen(0)) => {
             app.open_workspace_closing_sessions(*ws)
-        }
-        (DialogAction::ReplaceNested(new), Outcome::Chosen(0)) => app.answer_replace_nested(new),
-        (DialogAction::ReplaceNestedUnsaved(new), Outcome::Chosen(b)) => {
-            app.answer_replace_nested_unsaved(new, b)
         }
         (DialogAction::RemoteLeave(leave), Outcome::Chosen(b)) => {
             crate::remote::lifecycle::answer_leave(app, leave, b)

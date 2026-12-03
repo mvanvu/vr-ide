@@ -56,12 +56,37 @@ pub struct ImeInput {
     enabled: bool,
     preedit: Option<PreeditText>,
     cancel_requested: bool,
-    /// When and what the last commit was; the same text as a preedit right after it is a stale re-send.
-    committed: Option<(Instant, String)>,
+    /// The last commit; a preedit right after it that repeats it is a stale re-send.
+    committed: Option<Committed>,
+    /// The preedit an empty preedit just hid. winit clears the preedit right before the commit
+    /// of the same `done`, so at a commit this is the text the commit replaces.
+    cleared: Option<String>,
 }
 
-/// How long after a commit the same text as a preedit counts as the compositor re-sending the old one
-/// (mutter does it in the same `done` as the commit, 0.03 to 10 ms later). A real next
+/// A commit, kept while the compositor can still send the old preedit again.
+#[derive(Debug, Clone)]
+struct Committed {
+    at: Instant,
+    text: String,
+    /// The preedit shown until the commit. It differs from `text` when the input method
+    /// commits something else than it showed (vr-telex commits the keys typed for a word that
+    /// is no Vietnamese syllable: "úe" shown, "use" committed).
+    replaced: Option<String>,
+}
+
+impl Committed {
+    /// Whether `preedit`, arriving at `now`, is the compositor sending the old preedit again.
+    /// mutter keeps its own copy of the preedit until the input method's next preedit update
+    /// is handled and sends that copy with every `done`, the one of the commit included, so
+    /// the copy is the text shown before the commit, not always the text committed.
+    fn resent(&self, preedit: &str, now: Instant) -> bool {
+        now.saturating_duration_since(self.at) <= STALE_PREEDIT_WINDOW
+            && (self.text == preedit || self.replaced.as_deref() == Some(preedit))
+    }
+}
+
+/// How long after a commit a preedit that repeats it counts as the compositor re-sending the
+/// old one (mutter does it in the same `done` as the commit, 0.03 to 10 ms later). A real next
 /// composition needs a key press from a person, far longer than this.
 const STALE_PREEDIT_WINDOW: Duration = Duration::from_millis(20);
 
@@ -98,6 +123,7 @@ impl ImeInput {
     /// while the IME no longer composes). `true` when there was one: the window resets the IME
     /// as for Esc, so it does not commit the dropped text later.
     pub fn focus_lost(&mut self) -> bool {
+        self.cleared = None;
         self.preedit.take().is_some()
     }
 
@@ -115,16 +141,18 @@ impl ImeInput {
                 Vec::new()
             }
             Ime::Preedit(text, _) if text.is_empty() => {
-                self.preedit = None;
+                self.cleared = self.preedit.take().map(|p| p.text);
                 Vec::new()
             }
             Ime::Preedit(text, cursor) => {
-                let stale = self.committed.as_ref().is_some_and(|(t, done)| {
-                    done == text && now.saturating_duration_since(*t) <= STALE_PREEDIT_WINDOW
-                });
+                let stale = self
+                    .committed
+                    .as_ref()
+                    .is_some_and(|done| done.resent(text, now));
                 if stale {
                     return Vec::new();
                 }
+                self.cleared = None;
                 self.preedit = Some(PreeditText {
                     text: text.clone(),
                     cursor: *cursor,
@@ -132,8 +160,13 @@ impl ImeInput {
                 Vec::new()
             }
             Ime::Commit(text) => {
-                self.preedit = None;
-                self.committed = Some((now, text.clone()));
+                // A platform that commits without clearing first still shows the preedit here.
+                let shown = self.preedit.take().map(|p| p.text);
+                self.committed = Some(Committed {
+                    at: now,
+                    text: text.clone(),
+                    replaced: self.cleared.take().or(shown),
+                });
                 // Presses only: the app ignores releases, and an embedded terminal writes the
                 // bytes of each press.
                 text_events(text, KeyEventKind::Press, KeyEventState::NONE)
@@ -142,6 +175,7 @@ impl ImeInput {
                 self.enabled = false;
                 self.preedit = None;
                 self.committed = None;
+                self.cleared = None;
                 Vec::new()
             }
         }
@@ -152,6 +186,7 @@ impl ImeInput {
     /// translated key events.
     pub fn key(&mut self, input: &KeyInput, mods: ModifiersState) -> Vec<KeyEvent> {
         self.committed = None;
+        self.cleared = None;
         if self.preedit.is_some() {
             if input.state == ElementState::Pressed && input.logical == Key::Named(NamedKey::Escape)
             {

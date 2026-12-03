@@ -35,7 +35,8 @@ const PROMPT: &str = "Continue where you left off.";
 /// and the answer (`limit`: a limit line of its own). On `esc` the limit dialog stays until one key is
 /// read (logged as `key`, in hex), then the input box shows. Accounts in `again` answer the
 /// continue prompt with a cleared screen: `AGAIN:<n>`, the request, a limit line with no reset and
-/// the input box (the run is limited again). On `relogin` the login screen shows mid-run.
+/// the input box (the run is limited again). On `relogin` the login screen shows mid-run; on `draft`
+/// an input box with text left in it (a draft).
 const AGENT: &str = r#"#!/bin/sh
 dir=${0%/*}
 case $CLAUDE_CONFIG_DIR in */.state/accounts/*) acct=${CLAUDE_CONFIG_DIR##*/};; *) acct=default;; esac
@@ -83,6 +84,7 @@ while read cmd; do
     agents) printf "  \342\216\277  Error: API Error: 429 You've hit your 5-hour limit \302\267 resets 3pm\n"
       printf "\342\217\272 Both review agents failed.\n"; rule; printf "\342\235\257 \n"; rule;;
     relogin) printf ' Select login method:\n';;
+    draft) rule; printf '\342\235\257 half a message\n'; rule;;
     Continue*) printf 'GOT:%s\n' "$cmd"; if has limited; then limit; fi
       if has again; then again=$((${again:-0}+1))
         printf "\033[H\033[2JAGAIN:%s\n\342\235\257 %s\n  \342\216\277  You've hit your 5-hour limit\n\342\224\200\342\224\200\342\224\200\342\224\200\342\224\200\342\224\200\342\224\200\342\224\200\n\342\235\257 \n\342\224\200\342\224\200\342\224\200\342\224\200\342\224\200\342\224\200\342\224\200\342\224\200\n" "$again" "$cmd"; fi;;
@@ -3789,4 +3791,664 @@ fn closing_a_team_tab_during_its_busy_retry_starts_nothing() {
     rustix::fs::flock(&lock, rustix::fs::FlockOperation::NonBlockingLockExclusive)
         .expect("the team lock is free");
     crate::ai::team::seam_set_lock_wait(None);
+}
+
+// ---- AI: Start Team in the focused plain claude tab (TM, D-WS2-6, AC-T2) ----------------------
+
+impl Env {
+    /// A plain claude session on `account` (conversation `id`), shown and focused in the panel,
+    /// with the team's copy available (the state folder 0700, as vr-ide makes it).
+    fn open_plain_focused(&mut self, account: Option<&str>, id: Option<&str>) -> usize {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&self.state, std::fs::Permissions::from_mode(0o700)).unwrap();
+        crate::ai::plugin_fixture::install(&mut self.app, &self.state);
+        let i = self.open(account, id);
+        self.app.ai.visible = true;
+        self.app.ai.active = i;
+        self.app.focus = Focus::Ai;
+        i
+    }
+
+    /// Session `i` sits at its idle input box for a quiet second (on the loop's clock): no turn
+    /// runs, so a promote ends it at once.
+    fn idle_now(&mut self, i: usize) {
+        wait_for(&self.app, i, boxed);
+        self.step(0);
+        self.step(1100);
+    }
+
+    /// The promote of tab `i` started its team run.
+    fn team_runs(&mut self, i: usize) {
+        self.until_within(CHECK_WAIT, "the team run", |app| {
+            app.ai.team_start.is_empty()
+                && app.ai.sessions[i].team
+                && app.ai.sessions[i].tab.running()
+        });
+        wait_for(&self.app, i, |s| s.contains("--plugin-dir"));
+    }
+
+    /// The argv line of the last run in tab `i`.
+    fn last_argv(&self, i: usize) -> String {
+        let text = self.app.ai.sessions[i].tab.screen_text().replace('\n', "");
+        let line = &text[text.rfind("ARGV:").unwrap()..];
+        line[..line.find("ACCT:").unwrap_or(line.len())].to_string()
+    }
+}
+
+/// AC-T2: Start Team with a plain claude tab focused opens no tab: the same tab, account and
+/// conversation start again as a team run (`--plugin-dir`, `--resume <id>`, no first prompt in
+/// the argv), the team prompt is typed once at its input box, and the tab stays a team tab (the
+/// session file says so; a later switch keeps it one: see
+/// `a_limit_before_the_team_prompt_gives_it_to_the_next_accounts_team_run`). A second Start Team
+/// meanwhile says the team is already starting.
+#[test]
+fn start_team_makes_the_focused_plain_claude_tab_the_leader_on_its_own_conversation() {
+    let mut e = setup(&["work"]);
+    let i = e.open_plain_focused(Some("work"), Some(ID));
+    e.idle_now(i);
+    let serial = e.app.ai.sessions[i].serial;
+    crate::ai::team_start::start(&mut e.app, "").unwrap();
+    assert!(e.app.ai.sessions[i].switch.promoting());
+    assert!(
+        e.app.ai.picker.is_none(),
+        "no account picker: the tab's own account"
+    );
+    assert!(
+        e.notices()
+            .iter()
+            .any(|n| n.contains("this claude session becomes the team leader")),
+        "{:?}",
+        e.notices()
+    );
+    e.app.notices.clear();
+    crate::ai::team_start::start(&mut e.app, "").unwrap();
+    assert!(
+        e.notices().iter().any(|n| n.contains("already starting")),
+        "{:?}",
+        e.notices()
+    );
+    e.until_within(CHECK_WAIT, "the team run", |app| {
+        app.ai.team_start.is_empty()
+            && app.ai.sessions[i].run.is_some()
+            && app.ai.sessions[i].tab.running()
+    });
+    wait_for(&e.app, i, |s| {
+        s.contains("ACCT:work") && s.contains("--plugin-dir")
+    });
+    let line = e.last_argv(i);
+    assert!(
+        line.contains(&format!("{}--base|--resume|{ID}|", e.team_pair())),
+        "{line}"
+    );
+    assert!(!line.contains(crate::ai::spawn::TEAM_PROMPT), "{line}");
+    assert_eq!(e.app.ai.sessions.len(), 1, "no new tab");
+    let s = &e.app.ai.sessions[i];
+    assert_eq!(s.serial, serial);
+    assert!(s.team);
+    assert_eq!(s.account.as_deref(), Some("work"));
+    assert!(s.account_lock.is_some(), "the hold stays");
+    assert_eq!(e.app.ai.label(i), "team@work");
+    // Not a team tab in the session file before its prompt (see
+    // `a_tab_that_still_owes_its_team_prompt_is_saved_as_the_plain_session_it_was`).
+    assert_ne!(crate::ai::restore::capture(&e.app).sessions[i].kind, "team");
+
+    wait_for(&e.app, i, boxed);
+    e.step(0);
+    e.step(1100);
+    e.until_screen(i, &format!("GOT:{}", crate::ai::spawn::TEAM_PROMPT));
+    for _ in 0..3 {
+        e.step(1100);
+    }
+    assert_eq!(crate::ai::restore::capture(&e.app).sessions[i].kind, "team");
+    assert_eq!(
+        e.log(),
+        [
+            "start work".to_string(),
+            "start work".into(),
+            format!("got work {}", crate::ai::spawn::TEAM_PROMPT),
+        ],
+        "the plain run ended first; the team prompt once"
+    );
+    assert!(!e.app.ai.sessions[i].switch.busy());
+}
+
+/// AC-T2: without a known conversation id the tab starts a new team conversation in place,
+/// with the prompt as its first argument; nothing is typed and the notice says so.
+#[test]
+fn start_team_in_a_plain_tab_without_an_id_starts_a_new_team_conversation_in_place() {
+    let mut e = setup(&["work"]);
+    let i = e.open_plain_focused(Some("work"), None);
+    e.idle_now(i);
+    crate::ai::team_start::start(&mut e.app, "").unwrap();
+    e.until_within(CHECK_WAIT, "the team run", |app| {
+        app.ai.team_start.is_empty() && app.ai.sessions[i].run.is_some()
+    });
+    wait_for(&e.app, i, |s| s.contains("--plugin-dir"));
+    let line = e.last_argv(i);
+    assert!(line.contains(&e.team_pair()), "{line}");
+    assert!(
+        line.ends_with(&format!("|--|{}|", crate::ai::spawn::TEAM_PROMPT)),
+        "{line}"
+    );
+    assert!(
+        !line.contains("--resume") && !line.contains("--continue"),
+        "{line}"
+    );
+    assert_eq!(e.app.ai.sessions.len(), 1);
+    assert!(e.app.ai.sessions[i].team);
+    assert!(
+        e.notices()
+            .iter()
+            .any(|n| n.contains("on a new conversation")),
+        "{:?}",
+        e.notices()
+    );
+    wait_for(&e.app, i, boxed);
+    for _ in 0..4 {
+        e.step(1100);
+    }
+    assert_eq!(e.log(), ["start work", "start work"]);
+}
+
+/// D-WS2-6: anything but a focused plain claude tab of a workspace folder keeps today's flow (a
+/// new team tab): a team tab focused, `/team @account` naming another account, the panel
+/// without the focus, a tool other than claude.
+#[test]
+fn start_team_keeps_the_new_tab_flow_when_the_focused_tab_cannot_become_the_leader() {
+    let starts_new = |app: &crate::app::App| {
+        crate::ai::team_start::starting_new(app) || app.ai.picker.as_ref().is_some_and(|p| p.team)
+    };
+    // Another account named.
+    let mut e = setup(&["work", "personal"]);
+    let i = e.open_plain_focused(Some("work"), Some(ID));
+    crate::ai::team_start::start(&mut e.app, "@personal").unwrap();
+    assert!(!e.app.ai.sessions[i].switch.busy());
+    assert!(starts_new(&e.app));
+    e.until_within(CHECK_WAIT, "the new team tab", |app| {
+        app.ai.team_start.is_empty()
+    });
+    assert_eq!(e.app.ai.sessions.len(), 2, "{:?}", e.notices());
+    assert!(!e.app.ai.sessions[i].team);
+    // The team tab is now focused: a second Start Team does not take it over either.
+    let team = e.app.ai.active;
+    assert!(e.app.ai.sessions[team].team);
+
+    // The panel without the focus.
+    let mut e = setup(&["work"]);
+    let i = e.open_plain_focused(Some("work"), Some(ID));
+    e.app.focus = Focus::Editor;
+    crate::ai::team_start::start(&mut e.app, "").unwrap();
+    assert!(!e.app.ai.sessions[i].switch.busy());
+    assert!(starts_new(&e.app));
+
+    // A tool other than claude focused.
+    let mut e = setup(&["work"]);
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&e.state, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    crate::ai::plugin_fixture::install(&mut e.app, &e.state);
+    let gemini = e.app.settings.ai_tools[1].clone();
+    let root = canonical(&e.d);
+    crate::ai::spawn_session(&mut e.app, &gemini, None, StartMode::New, &root, None).unwrap();
+    let g = e.app.ai.sessions.len() - 1;
+    e.app.ai.visible = true;
+    e.app.ai.active = g;
+    e.app.focus = Focus::Ai;
+    crate::ai::team_start::start(&mut e.app, "").unwrap();
+    assert!(!e.app.ai.sessions[g].switch.busy());
+    assert!(starts_new(&e.app));
+}
+
+/// D-WS2-6, USER-13: Start Team never cuts a turn short. While the plain run still prints (its
+/// output not quiet for a second) it is not hung up and nothing new starts; once it sits quiet at
+/// its idle input box it is hung up and the team run follows.
+#[test]
+fn start_team_waits_for_the_idle_point_before_it_ends_the_plain_run() {
+    let mut e = setup(&["work"]);
+    let i = e.open_plain_focused(Some("work"), Some(ID));
+    wait_for(&e.app, i, boxed);
+    // The pass sees the output: on the loop's clock claude printed just now.
+    e.step(0);
+    let pid = e.app.ai.sessions[i].tab.pid();
+    crate::ai::switch::to_team(&mut e.app, i, e.t).unwrap();
+    assert!(e.app.ai.sessions[i].switch.waits_for_idle());
+    assert!(e.app.ai.sessions[i].switch.promoting());
+    let wait = e.app.t("team.in_place_wait").to_string();
+    assert_eq!(
+        count(&e.notices().join("\n"), &wait),
+        1,
+        "{:?}",
+        e.notices()
+    );
+    for _ in 0..3 {
+        e.step(300);
+        assert!(
+            e.app.ai.sessions[i].switch.waits_for_idle(),
+            "not quiet yet"
+        );
+    }
+    std::thread::sleep(Duration::from_millis(200));
+    e.step(0);
+    assert_eq!(e.app.ai.sessions[i].tab.pid(), pid, "not hung up");
+    assert!(e.app.ai.sessions[i].running());
+    assert_eq!(e.log(), ["start work"]);
+    e.step(300);
+    assert!(!e.app.ai.sessions[i].switch.waits_for_idle(), "hung up");
+    e.team_runs(i);
+    assert_ne!(e.app.ai.sessions[i].tab.pid(), pid);
+    assert_eq!(e.log(), ["start work", "start work"]);
+}
+
+/// AC-T2: what can fail before the start is checked before the user's run is touched: with no
+/// plugin source Start Team says so and the plain session runs on as it was.
+#[test]
+fn start_team_without_a_plugin_source_leaves_the_plain_session_untouched() {
+    let mut e = setup(&["work"]);
+    let i = e.open_plain_focused(Some("work"), Some(ID));
+    e.app.ai.plugin.source = None;
+    e.idle_now(i);
+    let pid = e.app.ai.sessions[i].tab.pid();
+    let err = crate::ai::team_start::start(&mut e.app, "").unwrap_err();
+    assert!(err.contains("ai-dev-team is not available here"), "{err}");
+    assert!(
+        !e.notices()
+            .iter()
+            .any(|n| n.contains("becomes the team leader")),
+        "{:?}",
+        e.notices()
+    );
+    for _ in 0..3 {
+        e.step(1100);
+    }
+    std::thread::sleep(Duration::from_millis(200));
+    e.step(0);
+    let s = &e.app.ai.sessions[i];
+    assert!(!s.switch.busy() && !s.team && s.running());
+    assert_eq!(s.tab.pid(), pid);
+    assert_eq!(e.log(), ["start work"]);
+}
+
+/// AC-T2 (no silent half-mode): the team's copy check fails after the plain run ended (the last
+/// busy answer). The tab stays an ordinary session (no team flag, no pinned run, its hold kept),
+/// the notice is Start Team's own, and its run starts again on its conversation as an ordinary
+/// one: never a team tab whose leader did not get its prompt.
+#[test]
+fn a_failed_team_check_leaves_an_ordinary_session_that_goes_on_on_its_conversation() {
+    let mut e = setup(&["work"]);
+    let i = e.open_plain_focused(Some("work"), Some(ID));
+    // The first clone is there (and with it the team lock file), as for a team tab.
+    let src = e.app.ai.plugin.source.clone().expect("the fixture source");
+    drop(src.wait_first(Duration::from_secs(20)));
+    e.idle_now(i);
+    let lock = e.team_cleanup(Duration::from_millis(50));
+    crate::ai::team_start::start(&mut e.app, "").unwrap();
+    e.until_within(CHECK_WAIT, "the promote's copy check", |app| {
+        !app.ai.team_start.is_empty()
+    });
+    assert_eq!(e.app.ai.sessions[i].switch.ensure_tries(), Some(0));
+    crate::ai::team_start::finish_first(&mut e.app);
+    assert_eq!(e.app.ai.sessions[i].switch.ensure_tries(), Some(1));
+    // The ordinary restart's check waits long enough for the cleanup to end.
+    crate::ai::team::seam_set_lock_wait(Some(Duration::from_secs(10)));
+    e.app.notices.clear();
+    crate::ai::team_start::finish_first(&mut e.app);
+
+    let busy = e.app.t("team.promote_busy").to_string();
+    let notices = e.notices().join("\n");
+    assert_eq!(count(&notices, &busy), 1, "{notices}");
+    assert!(!notices.contains("AI: switch to"), "{notices}");
+    assert!(
+        notices.contains("goes on as an ordinary session"),
+        "{notices}"
+    );
+    let s = &e.app.ai.sessions[i];
+    assert!(!s.team && s.run.is_none() && !s.switch.busy());
+    assert!(s.account_lock.is_some(), "the session's own hold stays");
+    assert_ne!(crate::ai::restore::capture(&e.app).sessions[i].kind, "team");
+
+    unlock(&lock);
+    e.until_within(CHECK_WAIT, "the plain run again", |app| {
+        app.ai.team_start.is_empty() && app.ai.sessions[i].tab.running()
+    });
+    wait_for(&e.app, i, |s| s.contains("--resume"));
+    let line = e.last_argv(i);
+    assert!(line.contains(&format!("--resume|{ID}|")), "{line}");
+    assert!(!line.contains(crate::ai::spawn::TEAM_PROMPT), "{line}");
+    assert!(!e.app.ai.sessions[i].team);
+    for _ in 0..3 {
+        e.step(1100);
+    }
+    assert_eq!(e.log(), ["start work", "start work"], "nothing typed");
+    crate::ai::team::seam_set_lock_wait(None);
+}
+
+/// AC-T2: a plain run still there two seconds after the kill is not replaced: the promote is
+/// given up with its own notice and the tab stays the ordinary session it was.
+#[test]
+fn a_plain_run_that_outlives_the_kill_stays_an_ordinary_session() {
+    use crate::commands::terminal::TermTab;
+    use vr_term::{Grid, TermStatus};
+    let mut e = setup(&["work"]);
+    e.flag("deaf", "work");
+    let i = e.open_plain_focused(Some("work"), Some(ID));
+    e.idle_now(i);
+    crate::ai::switch::to_team(&mut e.app, i, e.t).unwrap();
+    assert!(e.app.ai.sessions[i].switch.promoting());
+    assert!(
+        !e.app.ai.sessions[i].switch.waits_for_idle(),
+        "hung up at once"
+    );
+    let fake = TermTab::fake(Grid::default(), "claude", TermStatus::Running);
+    let real = std::mem::replace(&mut e.app.ai.sessions[i].tab, fake);
+    e.step(5000);
+    e.step(1900);
+    assert!(e.app.ai.sessions[i].switch.busy(), "two seconds not over");
+    e.step(100);
+    let s = &e.app.ai.sessions[i];
+    assert!(!s.switch.busy() && !s.team && s.run.is_none());
+    assert!(s.account_lock.is_some());
+    let gone = e
+        .app
+        .tf("team.in_place_not_ended", &[("who", &"claude@work")]);
+    assert_eq!(
+        count(&e.notices().join("\n"), &gone),
+        1,
+        "{:?}",
+        e.notices()
+    );
+    e.step(60_000);
+    assert!(e.app.ai.team_start.is_empty(), "no copy check, no start");
+    assert_eq!(e.log(), ["start work"]);
+    real.force_kill();
+}
+
+/// AC-T2: the user typed into the team run before its input box was read: the team prompt is
+/// not typed after it, and one notice asks the user to type it.
+#[test]
+fn start_team_types_no_prompt_after_the_user_typed_and_says_so() {
+    let mut e = setup(&["work"]);
+    let i = e.open_plain_focused(Some("work"), Some(ID));
+    e.idle_now(i);
+    crate::ai::team_start::start(&mut e.app, "").unwrap();
+    e.team_runs(i);
+    press(&mut e.app, KeyCode::Char('x'));
+    assert!(e.app.ai.sessions[i].switch.typed);
+    for _ in 0..3 {
+        e.step(1100);
+    }
+    e.step(30_000);
+    let want = e.app.t("team.in_place_type").to_string();
+    assert_eq!(
+        count(&e.notices().join("\n"), &want),
+        1,
+        "{:?}",
+        e.notices()
+    );
+    let prompt = crate::ai::spawn::TEAM_PROMPT;
+    assert!(!e.log().iter().any(|l| l.contains(prompt)), "{:?}", e.log());
+    assert!(!e.app.ai.sessions[i].switch.busy());
+    assert!(e.app.ai.sessions[i].team);
+}
+
+/// AC-T2: the team run starts under a dialog (the folder trust question): nothing is typed into
+/// it, no other account is tried, and one notice asks the user to type the team prompt.
+#[test]
+fn start_team_types_no_prompt_under_a_dialog_and_says_so() {
+    let mut e = setup(&["work", "personal"]);
+    let i = e.open_plain_focused(Some("work"), Some(ID));
+    e.idle_now(i);
+    // Only the run started from now on shows the dialog.
+    e.dialog("work", TRUST);
+    crate::ai::team_start::start(&mut e.app, "").unwrap();
+    e.team_runs(i);
+    wait_for(&e.app, i, |s| boxed(s) && s.contains("Quick safety"));
+    e.settle(i, "Quick safety");
+    e.step(1100);
+    e.step(30_000);
+    let want = e.app.t("team.in_place_type").to_string();
+    assert_eq!(
+        count(&e.notices().join("\n"), &want),
+        1,
+        "{:?}",
+        e.notices()
+    );
+    assert_eq!(e.log(), ["start work", "start work"], "nothing typed");
+    assert_eq!(e.account(i), Some("work"), "no other account tried");
+    assert!(e.app.ai.sessions[i].team);
+}
+
+/// USER-7, USER-13: the promoted run meets a usage limit before its team prompt was typed. The
+/// switch to the next account carries the prompt: that account's team run (still `--plugin-dir`,
+/// same conversation) gets `/ai-dev-team:dev-team` typed once, never the continue prompt.
+#[test]
+fn a_limit_before_the_team_prompt_gives_it_to_the_next_accounts_team_run() {
+    let mut e = setup(&["work", "personal"]);
+    let i = e.open_plain_focused(Some("work"), Some(ID));
+    e.idle_now(i);
+    crate::ai::team_start::start(&mut e.app, "").unwrap();
+    e.team_runs(i);
+    e.limit(i);
+    let text = e.switched(i, Some("personal")).replace('\n', "");
+    let line = &text[text.rfind("ARGV:").unwrap()..];
+    assert!(
+        line.contains(&format!("{}--base|--resume|{ID}|", e.team_pair())),
+        "{line}"
+    );
+    assert!(e.app.ai.sessions[i].team, "still a team tab");
+    let prompt = crate::ai::spawn::TEAM_PROMPT;
+    e.until_screen(i, &format!("GOT:{prompt}"));
+    for _ in 0..3 {
+        e.step(1100);
+    }
+    assert_eq!(
+        e.log(),
+        [
+            "start work".to_string(),
+            "start work".into(),
+            "got work limit".into(),
+            "start personal".into(),
+            format!("got personal {prompt}"),
+        ],
+        "the team prompt once, on the account that took over"
+    );
+    assert!(!e.notices().iter().any(|n| n.contains("was not typed")));
+    assert!(!e.app.ai.sessions[i].switch.busy());
+}
+
+/// D-WS2-6 ("if there is no team yet"): with a team tab of the same folder running, Start Team
+/// in a focused plain claude tab keeps today's flow (the account picker of a new team tab) and
+/// leaves the plain tab alone.
+#[test]
+fn start_team_keeps_the_new_tab_flow_while_a_team_tab_of_the_folder_runs() {
+    let mut e = setup(&["work"]);
+    let team = e.open_team(Some("work"), Some(ID2));
+    let i = e.open(Some("work"), Some(ID));
+    e.app.ai.visible = true;
+    e.app.ai.active = i;
+    e.app.focus = Focus::Ai;
+    crate::ai::team_start::start(&mut e.app, "").unwrap();
+    let s = &e.app.ai.sessions[i];
+    assert!(!s.switch.busy() && !s.team && s.running());
+    assert!(
+        e.app.ai.picker.as_ref().is_some_and(|p| p.team),
+        "the new team tab's picker"
+    );
+    assert!(e.app.ai.sessions[team].team);
+}
+
+/// The notice of a Start Team held back by the promote of tab `i` waiting for its idle point
+/// (`waiting`), or of that promote given up after `IDLE_WAIT`.
+fn idle_notice(e: &Env, i: usize, key: &'static str) -> String {
+    let who = e.app.ai.label(i);
+    let minutes = switch::IDLE_WAIT.as_secs() / 60;
+    e.app.tf(key, &[("who", &who), ("minutes", &minutes)])
+}
+
+/// USER-13, AC-T2: a draft left in the input box keeps claude from its idle point. Start Team
+/// waits for one at most `IDLE_WAIT`, then gives up with one notice: nothing was hung up, typed
+/// or started, the tab stays the plain session it was, and Start Team works again. While it
+/// waits, Start Team again on that tab says it is waiting, not that the team is starting.
+#[test]
+fn start_team_gives_up_after_the_idle_wait_when_a_draft_stays_in_the_input_box() {
+    let mut e = setup(&["work"]);
+    let i = e.open_plain_focused(Some("work"), Some(ID));
+    say(&e.app, i, "draft");
+    e.settle(i, "half a message");
+    let pid = e.app.ai.sessions[i].tab.pid();
+    crate::ai::switch::to_team(&mut e.app, i, e.t).unwrap();
+    assert!(e.app.ai.sessions[i].switch.waits_for_idle());
+    assert!(
+        !crate::ai::team_start::starting_new(&e.app),
+        "a wait for the idle point holds back only its own folder"
+    );
+    e.step(60_000);
+    assert!(
+        e.app.ai.sessions[i].switch.waits_for_idle(),
+        "the draft is still there"
+    );
+
+    e.app.notices.clear();
+    crate::ai::team_start::start(&mut e.app, "").unwrap();
+    let waiting = idle_notice(&e, i, "team.in_place_waiting");
+    assert_eq!(e.notices(), [waiting]);
+    assert!(e.app.ai.sessions[i].switch.waits_for_idle());
+
+    e.step(59_000);
+    assert!(
+        e.app.ai.sessions[i].switch.waits_for_idle(),
+        "not two minutes yet"
+    );
+    e.step(1_000);
+    let s = &e.app.ai.sessions[i];
+    assert!(!s.switch.busy() && !s.team && s.running());
+    assert_eq!(s.tab.pid(), pid, "nothing hung up");
+    assert!(s.account_lock.is_some());
+    let gave_up = idle_notice(&e, i, "team.in_place_gave_up");
+    assert_eq!(
+        count(&e.notices().join("\n"), &gave_up),
+        1,
+        "{:?}",
+        e.notices()
+    );
+    e.step(60_000);
+    assert!(e.app.ai.team_start.is_empty(), "no copy check");
+    assert_eq!(
+        e.log(),
+        ["start work", "got work draft"],
+        "nothing typed, nothing started"
+    );
+    assert_ne!(crate::ai::restore::capture(&e.app).sessions[i].kind, "team");
+
+    // Start Team is usable again: the tab, still not idle, waits again.
+    e.app.notices.clear();
+    crate::ai::team_start::start(&mut e.app, "").unwrap();
+    assert!(
+        e.app.ai.sessions[i].switch.waits_for_idle(),
+        "{:?}",
+        e.notices()
+    );
+    assert!(!e.notices().iter().any(|n| n.contains("already starting")));
+}
+
+/// D-WS2-6: a promote waiting for its tab's idle point holds back a team of its own folder only:
+/// a new team tab for that folder says it is waiting and starts nothing, one for another folder
+/// starts as usual while the plain tab goes on waiting.
+#[test]
+fn a_promote_waiting_for_idle_does_not_block_a_team_of_another_folder() {
+    let mut e = setup(&["work"]);
+    let i = e.open_plain_focused(Some("work"), Some(ID));
+    say(&e.app, i, "draft");
+    e.settle(i, "half a message");
+    crate::ai::switch::to_team(&mut e.app, i, e.t).unwrap();
+    assert!(e.app.ai.sessions[i].switch.waits_for_idle());
+
+    let root = e.app.ai.sessions[i].root.clone();
+    e.app.notices.clear();
+    crate::ai::team_start::launch(&mut e.app, Some("work".into()), root);
+    assert!(
+        e.app.ai.team_start.is_empty(),
+        "no second leader of the folder"
+    );
+    let waiting = idle_notice(&e, i, "team.in_place_waiting");
+    assert_eq!(e.notices(), [waiting]);
+
+    let other = e.d.path().join("other");
+    std::fs::create_dir(&other).unwrap();
+    let other = other.canonicalize().unwrap();
+    crate::ai::team_start::launch(&mut e.app, Some("work".into()), other.clone());
+    assert!(
+        crate::ai::team_start::starting_new(&e.app),
+        "the other folder's team starts: {:?}",
+        e.notices()
+    );
+    e.until_within(CHECK_WAIT, "the other folder's team tab", |app| {
+        app.ai.team_start.is_empty()
+    });
+    let team = e.app.ai.sessions.iter().position(|s| s.team);
+    assert!(
+        team.is_some_and(|t| e.app.ai.sessions[t].root == other),
+        "{:?}",
+        e.notices()
+    );
+    assert_eq!(e.app.ai.sessions.len(), 2);
+    assert!(
+        e.app.ai.sessions[i].switch.waits_for_idle(),
+        "the plain tab still waits"
+    );
+    assert!(!e.app.ai.sessions[i].team);
+}
+
+/// AC-T2 (no silent half-mode across a restart of vr-ide): until its team prompt is typed, a
+/// promoted tab is saved as the ordinary claude session it was (same conversation and account,
+/// unnamed, no run): while its team run waits for its input box, and while every account is
+/// limited and it waits for its own reset. At the reset the prompt is typed, and from then on the
+/// session file keeps it as a team tab.
+#[test]
+fn a_tab_that_still_owes_its_team_prompt_is_saved_as_the_plain_session_it_was() {
+    let mut e = setup(&["work", "personal"]);
+    seed_limit(&e, "personal", usage::now_secs() + 3600, false);
+    let i = e.open_plain_focused(Some("work"), Some(ID));
+    e.idle_now(i);
+    crate::ai::team_start::start(&mut e.app, "").unwrap();
+    e.team_runs(i);
+    let plain = |e: &Env| {
+        let saved = crate::ai::restore::capture(&e.app).sessions[i].clone();
+        assert_eq!(saved.kind, "", "{saved:?}");
+        assert_eq!(saved.label, "", "{saved:?}");
+        assert_eq!(saved.run, "", "{saved:?}");
+        assert_eq!(saved.session_id, ID, "{saved:?}");
+        assert_eq!(saved.account, "work", "{saved:?}");
+    };
+    assert!(e.app.ai.sessions[i].team);
+    assert!(e.app.ai.sessions[i].switch.owes_prompt());
+    plain(&e);
+
+    limit_until(&mut e, i, Some(usage::now_secs() + 120));
+    assert!(e.app.ai.sessions[i].switch.waiting(), "{:?}", e.notices());
+    assert!(e.app.ai.sessions[i].switch.owes_prompt());
+    plain(&e);
+
+    e.step(160_000);
+    let prompt = crate::ai::spawn::TEAM_PROMPT;
+    e.until_screen(i, &format!("GOT:{prompt}"));
+    for _ in 0..3 {
+        e.step(1100);
+    }
+    assert!(!e.app.ai.sessions[i].switch.owes_prompt());
+    let saved = crate::ai::restore::capture(&e.app).sessions[i].clone();
+    assert_eq!(saved.kind, "team", "{saved:?}");
+    assert_eq!(saved.label, "team", "{saved:?}");
+    assert!(!saved.run.is_empty(), "{saved:?}");
+    assert_eq!(saved.session_id, ID, "{saved:?}");
+    assert_eq!(
+        e.log(),
+        [
+            "start work".to_string(),
+            "start work".into(),
+            "got work bare".into(),
+            format!("got work {prompt}"),
+        ],
+        "the team prompt once, at the reset, into the live team run"
+    );
 }

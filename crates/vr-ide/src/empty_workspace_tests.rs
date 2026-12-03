@@ -1,6 +1,6 @@
 //! A workspace without a folder (run 7 T1, D1, AC-1..AC-4): the empty `--session` start. Every
 //! command, slash command, explorer key and click is safe without a root; the welcome screen's
-//! Add workspace button opens a workspace; features that need a folder say so once.
+//! Add workspace button adds a workspace folder; features that need a folder say so once.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -242,17 +242,17 @@ fn the_add_workspace_button_and_its_key_open_the_folder_picker() {
             .unwrap_or_else(|| panic!("{w}x{h}: no button"));
         click(&mut app, r.x + r.width - 1, r.y);
         let (p, why) = app.folder_picker.as_ref().expect("the picker is open");
-        assert_eq!((p.title(), why), ("Add Workspace", &PickFor::OpenWorkspace));
+        assert_eq!((p.title(), why), ("Add Workspace", &PickFor::AddWorkspace));
         assert!(app.palette.is_none(), "{w}x{h}: no command line");
         let s = screen(&mut app, w, h);
         assert!(
-            s.contains("Add Workspace") && s.contains("Open this folder"),
+            s.contains("Add Workspace") && s.contains("Add this folder"),
             "{w}x{h}:\n{s}"
         );
         key(&mut app, KeyCode::Esc);
         assert!(app.folder_picker.is_none(), "{w}x{h}");
         assert!(app.workspace.is_empty());
-        assert!(!screen(&mut app, w, h).contains("Open this folder"));
+        assert!(!screen(&mut app, w, h).contains("Add this folder"));
         // Outside the button: nothing.
         let mut app = empty_app();
         draw(&mut app, w, h);
@@ -278,10 +278,10 @@ fn the_add_workspace_button_and_its_key_open_the_folder_picker() {
     assert!(app.folder_picker.is_none());
 }
 
-/// AC-2 / AC-8: the picked folder becomes the workspace through the `/ws open` code path, by
-/// ctrl+o and by the Open button.
+/// AC-2 / AC-8, D-WS2-1: the picked folder is added as a root through the `/ws add` code path,
+/// by ctrl+o and by the Add button.
 #[test]
-fn a_folder_picked_in_the_popup_opens_as_the_workspace() {
+fn a_folder_picked_in_the_popup_is_added_as_a_root() {
     let d = tempfile::tempdir().unwrap();
     let base = d.path().canonicalize().unwrap();
     let api = folder(&base, "api");
@@ -313,8 +313,8 @@ fn a_folder_picked_in_the_popup_opens_as_the_workspace() {
             notices(&app)
         );
         assert_eq!(app.explorer.roots.len(), 1);
-        // With a folder, the picker starts in its parent; the same folder again gives the
-        // `/ws open` notice.
+        // With a folder, the picker starts in its parent; the same folder again is refused
+        // as a repeat.
         press(&mut app, KeyCode::F(1), KeyModifiers::SHIFT);
         assert_eq!(app.folder_picker.as_ref().unwrap().0.dir(), base);
         app.handle_paste(&api.display().to_string());
@@ -322,7 +322,7 @@ fn a_folder_picked_in_the_popup_opens_as_the_workspace() {
         assert!(
             notices(&app)
                 .iter()
-                .any(|n| n.contains("already the open workspace")),
+                .any(|n| n.contains("already in the workspace")),
             "{:?}",
             notices(&app)
         );
@@ -330,7 +330,7 @@ fn a_folder_picked_in_the_popup_opens_as_the_workspace() {
     }
 }
 
-/// A pick that `/ws open` refuses is reported, and the workspace stays as it was.
+/// A pick that `/ws add` refuses is reported, and the workspace stays as it was.
 #[test]
 fn a_refused_pick_is_reported_and_changes_nothing() {
     let d = tempfile::tempdir().unwrap();
@@ -346,7 +346,7 @@ fn a_refused_pick_is_reported_and_changes_nothing() {
     assert!(n.iter().any(|t| t.starts_with("Add workspace:")), "{n:?}");
 }
 
-/// The AI accounts folder (and anything under it) is never opened as a workspace, even when
+/// The AI accounts folder (and anything under it) is never added as a workspace, even when
 /// its path is typed and picked: the picker refuses to list it, the pick is refused too.
 #[test]
 fn a_pick_at_or_under_the_accounts_folder_is_refused() {
@@ -367,9 +367,9 @@ fn a_pick_at_or_under_the_accounts_folder_is_refused() {
     }
 }
 
-/// Unsaved work: the pick asks first, as `/ws open` does.
+/// Unsaved work (D-WS2-1): the pick adds a root and asks nothing; the edit stays.
 #[test]
-fn a_pick_with_unsaved_work_asks_first() {
+fn a_pick_with_unsaved_work_adds_without_asking() {
     let (_d, _p, mut app, _) = crate::app_tests::app_with_file("a\n");
     typ(&mut app, "x");
     let other = tempfile::tempdir().unwrap();
@@ -378,7 +378,9 @@ fn a_pick_with_unsaved_work_asks_first() {
     app.handle_paste(&other.path().display().to_string());
     press(&mut app, KeyCode::Char('o'), KeyModifiers::CONTROL);
     assert!(app.folder_picker.is_none());
-    assert!(app.dialog.is_some(), "{:?}", notices(&app));
+    assert!(app.dialog.is_none(), "{:?}", notices(&app));
+    assert_eq!(app.workspace.len(), 2, "{:?}", notices(&app));
+    assert!(app.docs[0].is_modified(), "the edit stays");
     close(app);
 }
 
@@ -432,7 +434,7 @@ fn the_background_pass_picks_up_a_slow_folder() {
         reader,
         Duration::from_millis(10),
     );
-    app.folder_picker = Some((p, PickFor::OpenWorkspace));
+    app.folder_picker = Some((p, PickFor::AddWorkspace));
     assert!(screen(&mut app, 80, 24).contains("reading…"));
     tx.send(()).unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);

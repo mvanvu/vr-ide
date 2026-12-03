@@ -273,3 +273,141 @@ fn a_different_preedit_in_the_commit_batch_is_kept() {
     assert!(ime.is_composing(), "keys stay with the IME");
     assert!(ime.key(&ch("a", Code::KeyA), NONE).is_empty());
 }
+
+// ---- a key that ends a vr-telex word (AC-P1, AC-P2) ----------------------------------------
+//
+// vr-telex (GNOME Shell's IBus client, preedit editing) answers the key that ends a word with
+// `CommitText`, then a hidden preedit, then "not handled", so the key itself follows. mutter
+// forwards the commit at once but keeps its own copy of the preedit until the hide is handled,
+// and sends that copy again with every text-input `done`.
+
+/// One `done` of mutter that commits `text`, as winit reports it: the preedit cleared, the
+/// commit, then mutter's copy of the preedit. `after` is that copy: the word shown before
+/// while the input method's hide is still on its way, empty once it was handled.
+fn commit_done(ime: &mut ImeInput, text: &str, after: &str, at: Instant) -> Vec<KeyEvent> {
+    let mut sent = ime.ime_at(&Ime::Preedit(String::new(), None), at);
+    sent.extend(ime.ime_at(&Ime::Commit(text.to_owned()), at));
+    let trailing = if after.is_empty() {
+        Ime::Preedit(String::new(), None)
+    } else {
+        preedit(after)
+    };
+    sent.extend(ime.ime_at(&trailing, at));
+    sent
+}
+
+/// When the input method's hide of the old preedit is handled by mutter.
+#[derive(Debug, Clone, Copy)]
+enum Hide {
+    /// Before the `done` of the commit: that `done` carries an empty preedit.
+    WithCommit,
+    /// After that `done` and before the key: a second `done` clears the preedit sent again.
+    BeforeKey,
+    /// After the key.
+    AfterKey,
+}
+
+const HIDES: [Hide; 3] = [Hide::WithCommit, Hide::BeforeKey, Hide::AfterKey];
+
+/// (shown while composing, committed): a Vietnamese word is committed as shown; a word that is
+/// no Vietnamese syllable is committed as the keys typed (vr-telex `Composer::finish`).
+const WORDS: [(&str, &str); 2] = [("việt", "việt"), ("úe", "use")];
+
+/// A word vr-telex was composing, ended by `key`: the input state and everything the app gets.
+fn word_ended_by(
+    shown: &str,
+    committed: &str,
+    hide: Hide,
+    key: &KeyInput,
+    mods: ModifiersState,
+) -> (ImeInput, Vec<KeyEvent>) {
+    let mut ime = ImeInput::new();
+    let t0 = Instant::now();
+    ime.ime_at(&Ime::Enabled, t0);
+    assert!(ime.ime_at(&preedit(shown), t0).is_empty());
+    let at = t0 + Duration::from_millis(300);
+    let clear = Ime::Preedit(String::new(), None);
+    let mut sent = match hide {
+        Hide::WithCommit => commit_done(&mut ime, committed, "", at),
+        Hide::BeforeKey | Hide::AfterKey => commit_done(&mut ime, committed, shown, at),
+    };
+    if matches!(hide, Hide::BeforeKey) {
+        sent.extend(ime.ime_at(&clear, at + Duration::from_millis(1)));
+    }
+    sent.extend(ime.key(key, mods));
+    if matches!(hide, Hide::AfterKey) {
+        sent.extend(ime.ime_at(&clear, at + Duration::from_millis(2)));
+    }
+    (ime, sent)
+}
+
+#[test]
+fn a_paste_chord_that_ends_a_telex_word_goes_out_once_after_the_word() {
+    let ctrl_shift = ModifiersState::CONTROL | ModifiersState::SHIFT;
+    let paste = (
+        KeyCode::Char('V'),
+        KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+        KeyEventKind::Press,
+    );
+    for (shown, committed) in WORDS {
+        for hide in HIDES {
+            let (ime, sent) =
+                word_ended_by(shown, committed, hide, &ch("V", Code::KeyV), ctrl_shift);
+            let mut want = presses(committed);
+            want.push(paste);
+            assert_eq!(codes(&sent), want, "{shown} -> {committed}, hide {hide:?}");
+            assert!(!ime.is_composing(), "{shown} -> {committed}, hide {hide:?}");
+        }
+    }
+}
+
+#[test]
+fn a_space_that_ends_a_telex_word_is_typed_once_after_the_word() {
+    for (shown, committed) in WORDS {
+        for hide in HIDES {
+            let (mut ime, sent) =
+                word_ended_by(shown, committed, hide, &ch(" ", Code::Space), NONE);
+            let mut want = presses(committed);
+            want.push((KeyCode::Char(' '), KeyModifiers::NONE, KeyEventKind::Press));
+            assert_eq!(codes(&sent), want, "{shown} -> {committed}, hide {hide:?}");
+            // The next word composes as before.
+            let next = Instant::now() + Duration::from_secs(1);
+            assert!(ime.ime_at(&preedit("t"), next).is_empty());
+            assert_eq!(ime.preedit().map(|p| p.text.as_str()), Some("t"));
+        }
+    }
+}
+
+#[test]
+fn the_replaced_preedit_shown_again_later_is_a_new_composition() {
+    let t0 = Instant::now();
+    // After the window.
+    let mut ime = ImeInput::new();
+    ime.ime_at(&preedit("úe"), t0);
+    commit_done(&mut ime, "use", "", t0);
+    ime.ime_at(&preedit("úe"), t0 + Duration::from_millis(200));
+    assert_eq!(ime.preedit().map(|p| p.text.as_str()), Some("úe"));
+
+    // After a key.
+    let mut ime = ImeInput::new();
+    ime.ime_at(&preedit("úe"), t0);
+    commit_done(&mut ime, "use", "úe", t0);
+    assert!(
+        !ime.is_composing(),
+        "the copy sent with the commit is stale"
+    );
+    ime.key(&ch(" ", Code::Space), NONE);
+    ime.ime_at(&preedit("úe"), t0 + Duration::from_millis(1));
+    assert!(ime.is_composing(), "a key since the commit ends the guard");
+}
+
+#[test]
+fn a_preedit_the_ime_dropped_earlier_is_not_what_a_later_commit_replaced() {
+    let mut ime = ImeInput::new();
+    let t0 = Instant::now();
+    ime.ime_at(&preedit("ab"), t0);
+    // The IME dropped "ab" itself; the `done` of an unrelated commit then shows "ab" again.
+    ime.ime_at(&Ime::Preedit(String::new(), None), t0);
+    assert_eq!(codes(&commit_done(&mut ime, "x", "ab", t0)), presses("x"));
+    assert_eq!(ime.preedit().map(|p| p.text.as_str()), Some("ab"));
+}

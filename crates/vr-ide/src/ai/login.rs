@@ -52,7 +52,7 @@ pub fn is_helper_browser(value: &OsStr) -> bool {
 }
 
 /// The system opener, as claude would have used it without vr-ide.
-const OPENER: &str = if cfg!(target_os = "macos") {
+pub(crate) const OPENER: &str = if cfg!(target_os = "macos") {
     "open"
 } else {
     "xdg-open"
