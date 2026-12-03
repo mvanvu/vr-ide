@@ -1192,14 +1192,15 @@ review) and gives a read-only model one sanitized digest to judge. The model's f
 checked by code; a run-fix reaches the team leader only as marked untrusted data, and one that
 would rewrite history, delete, push, use the network or change settings is shown to you instead.
 Rule changes it proposes (to the plugin's `skills/` and `agents/` Markdown) appear in **Team: Show
-Monitor** as a diff vr-ide rendered itself. Nothing is applied until you press `a` and confirm the
-dialog: the change is then committed, checked and pushed to the plugin repository, or, if you
-choose `d` first, kept as a user-level override the next team leader gets. A proposal that
-changes code becomes a task on the board instead. `r` rejects with a reason. vr-ide has no away
-mode, so nothing answers or approves for you; hang-up mode belongs to the plugin, and **AI: Hang
-Up (ai-dev-team)** and **AI: I'm Back (ai-dev-team)** (palette, or `/team hangs-up` and `/team
-iam-back`) only type the plugin's command into the active claude tab on this machine (nothing is
-typed over a draft or a dialog). Details: [The team
+Monitor** as a diff vr-ide rendered itself. While the monitor is on, each accepted text change is
+committed, checked and pushed to one pull request per team run on the plugin repository (never
+to its branch), where you review and merge it; `r` there reverts it on the pull request, and `d`
+keeps it as a user-level override the next team leader gets instead. A proposal that changes
+code becomes a task on the board. `r` on a waiting proposal rejects it with a reason. vr-ide has
+no away mode, so nothing answers or approves for you; hang-up mode belongs to the plugin, and
+**AI: Hang Up (ai-dev-team)** and **AI: I'm Back (ai-dev-team)** (palette, or `/team hangs-up`
+and `/team iam-back`) only type the plugin's command into the active claude tab on this machine
+(nothing is typed over a draft or a dialog). Details: [The team
 monitor](docs/team.md#the-team-monitor).
 
 ## Window and terminal

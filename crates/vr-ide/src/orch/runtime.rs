@@ -663,9 +663,11 @@ impl Orchestrator {
             return false;
         };
         let state = workers.state_dir.clone();
+        let work = super::mon_apply::WorkConfig::new(&state, team);
         self.start_monitor_with(MonitorSetup {
             workers,
-            work: Some(super::mon_apply::WorkConfig::new(&state, team)),
+            pr: Some(super::mon_pr::PrConfig::new(work.clone())),
+            work: Some(work),
             state,
             lang,
             tick: MON_TICK,
@@ -710,6 +712,12 @@ impl Orchestrator {
             Some(m) => m.identifiers(&self.repo),
             None => mon6_identifiers(&self.repo, None),
         }
+    }
+
+    /// The team run the monitor commits proposals for now (the PR lane's key, D-WS2-8): the
+    /// watched leader's session, else the monitor's start. None without a monitor.
+    pub fn monitor_run_key(&self) -> Option<String> {
+        self.monitor.as_ref().map(monitor::MonitorLoop::run_key)
     }
 
     /// A monitor stage runs now.

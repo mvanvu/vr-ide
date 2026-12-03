@@ -25,6 +25,7 @@ pub mod mon_detect;
 pub mod mon_digest;
 pub mod mon_model;
 pub mod mon_override;
+pub mod mon_pr;
 pub mod mon_run;
 pub mod mon_store;
 pub mod mon_task;

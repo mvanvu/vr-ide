@@ -107,7 +107,7 @@ pub(crate) struct PluginCall<'a> {
     /// A private index file (`GIT_INDEX_FILE`, absolute) instead of the repository's own.
     pub index: Option<&'a Path>,
     /// Config added after [`PLUGIN_CONFIG`] for this call only: the work clone's commit
-    /// identity, and for `plugin_push` alone the user's `credential.*` entries.
+    /// identity, and for `push_rules_branch` alone the user's `credential.*` entries.
     pub extra: &'a [(String, String)],
 }
 

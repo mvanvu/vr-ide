@@ -1,7 +1,8 @@
 //! The Monitor view of the AI panel (P3 M8/M9, AC-M8, AC-M12): the state header, the findings,
-//! the proposals and the user-level overrides as one list, and a detail pane per item. State,
-//! data, keys and the confirm dialog live in `ai::monitor_tab`; this file only draws (the footer
-//! names the action keys only where they can act).
+//! the proposals and the user-level overrides as one list, and a detail pane per item; a proposal
+//! committed to the run's pull request branch shows that branch or pull request and its commit
+//! (D-WS2-8, AC-M1). State, data, keys and the confirm dialog live in `ai::monitor_tab`; this
+//! file only draws (the footer names the action keys only where they can act).
 //!
 //! Every text drawn here is written by the monitor model, by agents or by hand (a finding's
 //! quote is a digest line, a rationale is model prose): it is data (SEC-M3) and goes through
@@ -16,9 +17,11 @@ use ratatui::text::Span;
 use crate::ai::monitor_tab::{self, FindingState, Item, JobKind, MonitorTab};
 use crate::app::App;
 use crate::orch::mon_model::{
-    FindingClass, FindingRecord, MrPhase, Proposal, ProposalKind, ProposalRecord, ProposalState,
+    FindingClass, FindingRecord, MrPhase, PrRun, PrRunState, Proposal, ProposalKind,
+    ProposalRecord, ProposalState, PushState,
 };
 use crate::orch::mon_override::{Dropped, Entry};
+use crate::orch::mon_pr::short;
 use crate::orch::mon_store::MonitorFile;
 use crate::orch::mon_validate::{DiffKind, DiffLine, is_safety_line};
 use crate::theme::Theme;
@@ -148,6 +151,7 @@ fn proposal_state(app: &App, s: ProposalState) -> &'static str {
         ProposalState::Override => app.t("orch_monitor.p_override"),
         ProposalState::Task => app.t("orch_monitor.p_task"),
         ProposalState::Rejected => app.t("orch_monitor.p_rejected"),
+        ProposalState::InPr => app.t("orch_monitor.p_in_pr"),
     }
 }
 
@@ -156,7 +160,10 @@ fn proposal_style(s: ProposalState, theme: &Theme) -> Style {
         ProposalState::Waiting => theme.attention,
         ProposalState::Approved | ProposalState::Applying => Style::default().fg(theme.ai_accent()),
         ProposalState::GateFailed | ProposalState::Stale | ProposalState::PushFailed => theme.error,
-        ProposalState::Merged | ProposalState::Override | ProposalState::Task => theme.ok,
+        ProposalState::Merged
+        | ProposalState::Override
+        | ProposalState::Task
+        | ProposalState::InPr => theme.ok,
         ProposalState::Rejected => theme.dim,
     }
 }
@@ -413,6 +420,29 @@ fn proposal_lines(app: &App, file: &MonitorFile, r: &ProposalRecord) -> Vec<DLin
         text_lines(&mut out, Look::Dim, &f.finding.quote);
     }
     out.push(dl(Look::Plain, false, ""));
+    // D-WS2-8 (AC-M1): the pull request branch and commit that hold the proposal now.
+    let held = file.pr.holding(&p.id);
+    if let Some((run, c)) = held {
+        out.push(dl(
+            Look::Label,
+            true,
+            app.tf(
+                "orch_monitor.d_pr",
+                &[
+                    ("where", &pr_where(app, run)),
+                    ("commit", &short(&c.commit)),
+                ],
+            ),
+        ));
+    }
+    let gate_tail = |out: &mut Vec<DLine>, log: &str| {
+        let lines: Vec<&str> = log.lines().collect();
+        let from = lines.len().saturating_sub(GATE_TAIL);
+        for l in &lines[from..] {
+            let cut: String = l.chars().take(GATE_LINE).collect();
+            out.push(dl(Look::Dim, true, cut));
+        }
+    };
     match file
         .mrs
         .iter()
@@ -431,14 +461,19 @@ fn proposal_lines(app: &App, file: &MonitorFile, r: &ProposalRecord) -> Vec<DLin
                     ],
                 ),
             ));
-            let lines: Vec<&str> = m.gate_log.lines().collect();
-            let from = lines.len().saturating_sub(GATE_TAIL);
-            for l in &lines[from..] {
-                let cut: String = l.chars().take(GATE_LINE).collect();
-                out.push(dl(Look::Dim, true, cut));
-            }
+            gate_tail(&mut out, &m.gate_log);
         }
-        None => out.push(dl(Look::Dim, false, app.t("orch_monitor.d_no_gate"))),
+        None => match file.pr.gate_logs.get(&p.id) {
+            // The plugin check refused its commit to the pull request branch.
+            Some(log) => {
+                out.push(dl(Look::Label, false, app.t("orch_monitor.d_gate_pr")));
+                gate_tail(&mut out, log);
+            }
+            None if held.is_none() => {
+                out.push(dl(Look::Dim, false, app.t("orch_monitor.d_no_gate")))
+            }
+            None => {}
+        },
     }
     if !p.rationale.is_empty() {
         out.push(dl(Look::Plain, false, ""));
@@ -446,6 +481,35 @@ fn proposal_lines(app: &App, file: &MonitorFile, r: &ProposalRecord) -> Vec<DLin
         text_lines(&mut out, Look::Dim, &p.rationale);
     }
     out
+}
+
+/// Where a pull request run's commits are (AC-M1): its pull request's address, else its branch
+/// (pushed without a pull request, or kept local when the push was refused or not tried yet).
+fn pr_where(app: &App, run: &PrRun) -> String {
+    match (&run.url, run.push) {
+        (Some(url), _) => sanitize(url),
+        (None, PushState::Pushed) => run.branch.clone(),
+        (None, PushState::Refused | PushState::Untried) => {
+            app.tf("orch_monitor.pr_local", &[("branch", &run.branch)])
+        }
+    }
+}
+
+/// The run the header names: this runtime's run when it has an open branch, else the newest
+/// open run of the store (a viewer window has no runtime run of its own).
+fn header_run<'a>(app: &App, file: &'a MonitorFile) -> Option<&'a PrRun> {
+    let mine = app
+        .orch
+        .get()
+        .and_then(|o| o.monitor_run_key())
+        .and_then(|k| file.pr.open_run(&k));
+    mine.or_else(|| {
+        file.pr
+            .runs
+            .iter()
+            .rev()
+            .find(|r| r.state == PrRunState::Open)
+    })
 }
 
 fn override_lines(app: &App, e: &Entry) -> Vec<DLine> {
@@ -594,6 +658,22 @@ pub fn render(buf: &mut Buffer, area: Rect, app: &App, theme: &Theme) {
             theme.dim,
         );
         y += 1;
+        // D-WS2-8 (AC-M1): the pull request (or branch) the run's proposals are committed to.
+        if let Some(run) = header_run(app, file)
+            && y <= last
+        {
+            let n: [(&str, &dyn std::fmt::Display); 2] =
+                [("where", &pr_where(app, run)), ("n", &run.commits.len())];
+            put(
+                buf,
+                area.x + 1,
+                y,
+                &truncate(&app.tf("orch_monitor.pr_header", &n), w.saturating_sub(2)),
+                w,
+                theme.dim,
+            );
+            y += 1;
+        }
         let viewer = app
             .orch
             .get()
@@ -617,6 +697,7 @@ pub fn render(buf: &mut Buffer, area: Rect, app: &App, theme: &Theme) {
                 JobKind::Check => app.tf("orch_monitor.busy_check", &[("id", &id)]),
                 JobKind::Switch => app.tf("orch_monitor.busy_switch", &[("id", &id)]),
                 JobKind::Apply => app.tf("orch_monitor.busy_apply", &[("id", &id)]),
+                JobKind::Revert => app.tf("orch_monitor.busy_revert", &[("id", &id)]),
             }
         });
         let unread = watch.overrides_error().map(|e| {
@@ -839,6 +920,12 @@ fn draw_item(
                 if p.proposal.targets.len() > 1 {
                     rest += &format!(" +{}", p.proposal.targets.len() - 1);
                 }
+            }
+            // AC-M1: a proposal `in PR` names its commit on the run's branch.
+            if p.state == ProposalState::InPr
+                && let Some((_, c)) = app.ai.mon_watch.file().pr.holding(&p.proposal.id)
+            {
+                rest += &format!(" · {}", short(&c.commit));
             }
             (
                 item_id(it),

@@ -31,8 +31,8 @@ fn a_paste_after_a_composed_word_reaches_the_terminal_once() {
     app.keyboard_enhanced = true;
     draw(&mut app, 80, 24);
     ctrl_backtick(&mut app);
-    typ(&mut app, "cat\n");
-    wait_text(&app, "cat");
+    typ(&mut app, "echo R$((1+1))DY; cat\n");
+    wait_text(&app, "R2DY");
     clip.clone().set(CLIP).unwrap();
     word_paste_enter(&mut app, "use");
     // The tty echoes the line and `cat` prints it back.

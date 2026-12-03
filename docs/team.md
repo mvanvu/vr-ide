@@ -86,7 +86,8 @@ from the `[team]` settings:
   (for work on the plugin). Default `https://github.com/mvanvu/ai-dev-team`.
 - `team.plugin_branch`: the branch followed. Default `master`.
 - `team.plugin_work`: where vr-ide keeps its working clone of the plugin repository for the
-  monitor's approved rule changes (see [The team monitor](#the-team-monitor)). Empty (the
+  monitor's rule changes and their pull request branches (see
+  [The team monitor](#the-team-monitor)). Empty (the
   default) means `<state_dir>/team/work`; otherwise an absolute path. It is a user-level setting
   only; a project file cannot choose it.
 
@@ -308,10 +309,12 @@ it is shown.
 
 ## The team monitor
 
-The monitor watches a team run and turns what it sees into rule improvements that only you can
-approve. It is vr-ide's own: its prompt ships with vr-ide, not with the plugin, and it needs the
-native team (a local window whose first folder has `.ai-dev-team/`, Linux only, the vr-ide that
-holds the orchestrator lock). Everything that code can decide is decided by vr-ide: when a scan
+The monitor watches a team run and turns what it sees into rule improvements. While it is on,
+each accepted rule text goes to one pull request per team run on the plugin repository, where
+you review and merge it; nothing reaches the plugin's branch without that merge. It is
+vr-ide's own: its prompt ships with vr-ide, not with the plugin, and it needs the native team
+(a local window whose first folder has `.ai-dev-team/`, Linux only, the vr-ide that holds the
+orchestrator lock). Everything that code can decide is decided by vr-ide: when a scan
 starts, which of the model's answers are kept, where a change goes and what reaches the leader.
 The monitor model is asked only to judge recorded text and to write rule wording.
 
@@ -397,19 +400,22 @@ flagged `safety`.
 `Team: Show Monitor` takes the place of the session grid in the AI panel (the tab bar stays); it
 closes when the panel moves on. It reads the store without writing. The header shows
 `Monitor on` or `Monitor off` (the status bar also shows `Monitor ON` while it is on), the last scan and when the next is due (`scan <time> → <time>`; a
-"read-only" line when another vr-ide runs the team) and the counts of findings and proposals,
-with how many wait. Below are the findings, the proposals and the user-level overrides. A
+"read-only" line when another vr-ide runs the team), the counts of findings and proposals,
+with how many wait, and the run's pull request (`Pull request: <address> · commits: <n>`; the
+branch name instead when no pull request was opened, marked `(local only)` while its commits
+were not pushed). Below are the findings, the proposals and the user-level overrides. A
 finding shows its class and its state (`for you`, `open`, `unacked!`, `done`, `declined`). A
 proposal shows its state:
 
 | State | Meaning |
 |---|---|
-| `waiting` | Waits for you. |
-| `approved`, `applying` | Being landed. |
+| `waiting` | Not committed: waits for the monitor's commit (while it is on) or for you. |
+| `approved`, `applying` | Being committed. |
+| `in PR` | Committed to the run's pull request branch; the list names the commit, the detail the pull request (or branch) and the commit. Review and merge happen on GitHub. |
 | `stale` | The target changed since it was checked; it needs a new approval. |
-| `gate-failed` | The plugin's own check failed; nothing was pushed. The log tail is in the detail. |
-| `push-failed` | Committed and checked, but the push failed. |
-| `merged` | Landed in the plugin repository. |
+| `gate-failed` | The plugin's own check failed; nothing was committed or pushed. The log tail is in the detail. |
+| `push-failed` | Left by an older vr-ide that pushed to the plugin's branch: committed and checked, but the push failed. |
+| `merged` | Left by an older vr-ide: landed in the plugin's branch. |
 | `override` | Added as a user-level override. |
 | `task` | A code proposal that became a task. |
 | `rejected` | You rejected it. |
@@ -417,20 +423,26 @@ proposal shows its state:
 Keys: `up`/`down`, `pageup`/`pagedown`, `home`/`end` select; `enter` opens the detail pane and
 `esc` goes back, `esc` again closes the view. On a proposal that can still be decided (`waiting`,
 `stale`, `gate-failed`, `push-failed`): `a` approves, `r` rejects, `d` switches the destination
-(text proposals only). On an override: `x` removes it. The bottom line shows the keys that apply.
+(text proposals only). On a text proposal `in PR`: `r` reverts it on its branch and rejects it,
+`d` reverts it there and switches it to a user-level override (below). On an override: `x`
+removes it. The bottom line shows the keys that apply.
 The mouse selects and opens rows too. The detail pane shows the quoted evidence lines, the
 monitor's note (written by the model, not checked), the destination and files, the **diff
-vr-ide rendered itself from the validated edits** (not the model's prose) and, once a landing
-started, its phase and the gate log tail. A `safety` proposal has a band "This edit removes or
-changes a safety rule" and its lines are marked. One notice says when a new proposal waits.
+vr-ide rendered itself from the validated edits** (not the model's prose), the pull request (or
+branch) and commit that hold it, and the log tail of a plugin check that refused its commit. A
+`safety` proposal has a band "This edit removes or changes a safety rule" and its lines are
+marked. One notice says when a new proposal waits.
 All text is cleaned of control characters before it is shown. The view comes back after a restart
 (only its kind is saved); everything in it is read from the store.
 
 ### Approving
 
-Nothing applies a proposal except your key press in the view followed by the confirm dialog. After
-`a`, vr-ide first checks the proposal again on its destination (the plugin repository's branch is
-fetched now) and stores a hash of what it checked. The dialog then repeats the destination, the
+A text proposal for the plugin repository needs no key press while the monitor is on: vr-ide
+commits it to the run's pull request as soon as its own validation accepted it (below), and you
+review and merge it on GitHub. Everything else waits for your key press in the view followed by
+the confirm dialog. After `a`, vr-ide first checks the proposal again on its destination (for
+the plugin repository: the run's branch, or the plugin's branch fetched now when the run has no
+branch yet) and stores a hash of what it checked. The dialog then repeats the destination, the
 files with the versions they were checked against, the content hash and the safety lines when
 flagged. Its **Approve** button is the only place an approval is created: it exists in memory
 only, is bound to exactly what the dialog showed, and is never stored. A leader call, an
@@ -441,16 +453,56 @@ back to `waiting`.
 
 Where it goes (chosen by code, never by the model):
 
-- **Plugin repository** (the default). The text proposal is committed on a `team-rules/<n>`
-  branch of vr-ide's work clone (`team.plugin_work`, cloned from `team.plugin_repo` when absent),
-  checked with the plugin's own `scripts/check-plugin.py` when the commit has one, fast-forwarded
-  into `team.plugin_branch` and pushed with your git credential helper, never forced. If the
-  remote moved, vr-ide re-validates on the new tip, checks again and retries the push once. The
-  work clone is left alone and the proposal stays `waiting` when it has local changes, is on
-  another branch or has commits the remote lacks. A failing check leaves the branch as it was
-  (`gate-failed`). The new rule reaches the team runs that start after vr-ide fetched the push;
-  a run that is going keeps its snapshot, and the leader is told in its next `monitor_status`
-  (`landed: <id> <rule> - apply it by hand in this run`) so it can apply the rule by hand.
+- **Plugin repository** (the default). While the monitor is on, each accepted text proposal is
+  committed, one at a time and oldest first, on the branch of the team run in vr-ide's work
+  clone (`team.plugin_work`, cloned from `team.plugin_repo` when absent). The run is the watched
+  leader's claude session; until a leader is known (after a restart, before the leader tab is
+  bound) nothing is committed automatically, so one team run never gets two branches. Its
+  branch is `team-rules/<n>`, with `n` past every number used before and never a branch that
+  already exists in the work clone or in the plugin repository, or the plugin's branch; the
+  first commit of a run starts from `team.plugin_branch` as fetched right then, every later one
+  from the branch's last commit. Each commit is checked with the plugin's own `scripts/check-plugin.py` when it has one; a failing check commits nothing
+  (`gate-failed`, the log tail in the detail) and a target that changed makes it `stale`. The
+  commit message names the proposal and, for a `safety` edit, says so. The first commit pushes
+  the branch and opens one pull request into `team.plugin_branch`; each later commit of the run
+  is pushed to the same branch and the pull request's body is updated. vr-ide writes the title
+  (`Team monitor rule proposals (vr-ide run <n>)`) and the body from a fixed template: per commit
+  its proposal, files and line counts, a **Safety** line for a safety edit, and the model's
+  summary only as an indented quote. Pushes are never forced, only the run's `team-rules/<n>`
+  branch is ever pushed, and nothing is pushed to `team.plugin_branch`. The work clone is left
+  alone and the proposal stays `waiting` when the clone has local changes or is on another
+  branch. The automatic commit takes each proposal once: one it could not commit (or one an
+  interrupted commit left behind, which goes back to `waiting` at start) is committed only by
+  `a`, and `a` works only while the monitor is on (off: nothing is committed at all; a
+  commit already under way when you switch it off stops before its branch moves or is pushed,
+  and its proposal waits).
+
+  Access is decided by code. The branch is pushed with your git credential helper; when that
+  push is refused and `gh` is signed in to github.com, it is tried once more with `gh auth
+  git-credential` as the only credential helper for that one push (nothing is written to any
+  git config). The pull request is opened with `gh` (the GitHub CLI, signed in with push
+  permission to the repository), only when `team.plugin_repo` is exactly
+  `https://github.com/<owner>/<repo>`. Another `https://` server or a local path gets the branch
+  only, without a pull request. When the push is refused,
+  the commits stay on the local branch and one notice gives the exact commands to publish it by
+  hand (`git -C <work clone> push <repo> team-rules/<n>:team-rules/<n>` and
+  `gh pr create --repo github.com/<owner>/<repo> --base <branch> --head team-rules/<n> --fill`);
+  later commits of the run stay local without another try. A push refused because the plugin
+  repository's branch has commits this one lacks (not a fast-forward) says so instead, without
+  those commands: vr-ide never overwrites a branch. `gh` always gets the host in `--repo` and
+  never your `GH_HOST`, `GH_REPO` or enterprise token variables. When opening the pull
+  request fails, one notice gives the `gh pr create` command and vr-ide does not try again.
+  Errors of git and `gh` are shown with secrets redacted, and no credential goes into a notice, a
+  commit or the pull request. A revert waits until a running commit of the run is finished and builds on it; a
+  commit the store records is never dropped from a branch. Before each commit or revert vr-ide
+  asks `gh` whether the run's pull request is still open: once it was merged or closed, the next
+  proposal starts a new branch and pull request (when `gh` cannot tell, the branch is kept). `r` on a proposal `in PR` adds a commit that puts
+  its files back as they were before its commit, pushed to the same branch, and rejects it; `d`
+  does the same and switches it to a user-level override (below), which then waits for `a`. A
+  revert is refused, with nothing changed, when the pull request was merged or closed, or when a
+  later commit of the run changes the same files (revert that one first). The new rule reaches
+  the team runs that start after the pull request was merged and vr-ide fetched the plugin's
+  branch; a run that is going keeps its snapshot.
 - **User-level override** (press `d` or the dialog's second button first). vr-ide appends
   `OVR-<n>` to `<state_dir>/team/overrides.md`, with its hash in `overrides.idx`, and writes a
   file in `<state_dir>/team/proposals/` for porting the rule to the plugin by hand. The next team
@@ -471,9 +523,11 @@ Where it goes (chosen by code, never by the model):
   such board exists, the proposal stays visible with its change in the detail and you can only
   reject it.
 
-A landing interrupted by a restart is settled by the orchestrating vr-ide at its start, before
-any approve is possible: if the remote has the commit it is `merged`, otherwise its branch is
-removed and the proposal waits for a new approval.
+A landing left by an older vr-ide (which pushed to the plugin's branch) and interrupted by a
+restart is settled by the orchestrating vr-ide at its start, before any approve is possible: if
+the remote has the commit it is `merged`, otherwise its branch is removed and the proposal waits
+for a new approval. A commit to a pull request branch cut short by a restart leaves the branch
+as its last recorded commit, and its proposal goes back to `waiting`.
 
 ### Safety
 
@@ -509,8 +563,10 @@ change: it keeps its snapshot. A new commit on the plugin's branch reaches the n
 vr-ide fetched it.
 
 The monitor is part of vr-ide (its prompt ships with vr-ide). Its rule proposals target the
-plugin's `skills/` and `agents/` Markdown files and are applied only after you approve them, in
-the Monitor view: see [The team monitor](#the-team-monitor).
+plugin's `skills/` and `agents/` Markdown files. While the monitor is on, the accepted ones are
+committed to one pull request per team run, and they reach the plugin's branch only when you
+merge that pull request on GitHub; the Monitor view shows them and reverts them: see
+[The team monitor](#the-team-monitor).
 
 ## An installed copy of the plugin
 

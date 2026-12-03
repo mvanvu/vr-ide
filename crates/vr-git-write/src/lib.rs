@@ -3,8 +3,9 @@
 //! The only API that changes a repo: a fixed set of verbs, each building its own argv from
 //! validated values. There is no way to pass git options, `-c` config or environment from a
 //! caller, and nothing here resets a project repo or adds everything. The one push is
-//! [`WorkClone::plugin_push`] (D118-3): the ai-dev-team work clone's branch to the configured
-//! plugin URL, never forced; it and the clone's `reset --keep` touch only that clone. Hooks
+//! [`WorkClone::push_rules_branch`] (D-WS2-8): a `team-rules/<n>` pull request branch of the
+//! ai-dev-team work clone to the configured plugin URL, never forced; it and the clone's
+//! `reset --keep` touch only that clone. Hooks
 //! run as configured, except for the state folder move ([`GitWriter::move_dir`], D138), whose commit renames blobs HEAD
 //! already has and is built with plumbing that runs none. vr-git stays the read-only side and
 //! does not depend on this crate.
@@ -61,6 +62,12 @@ pub enum WriteError {
     NotFastForward(String),
     #[error("merge conflict: {0}")]
     Conflict(String),
+    /// The remote's branch holds commits the pushed one does not contain: the push was
+    /// rejected as not a fast-forward and nothing was forced.
+    #[error(
+        "the remote's branch has commits this one does not (rejected, not a fast-forward): {0}"
+    )]
+    PushRejected(String),
     #[error(
         "commit.gpgSign is set but signing cannot run without a prompt ({0}); unlock the key in \
          its agent or turn off commit.gpgSign for this repo"
