@@ -4,7 +4,7 @@ expression: t.backend()
 ---
 " /home/user/DEV/shop                                                                                                    "
 "                                   │                                   │ 1 sh x  2 htop [0] x  +            ctrl+` hide "
-"  vr-ide v0.1.0                    │ SYSTEM ─────────────────────────  │$ ls --color                                    "
+"  vr-ide v0.0.0-test               │ SYSTEM ─────────────────────────  │$ ls --color                                    "
 "  /home/user/DEV/shop              │ CPU                            —  │docs  src  README.md  run.sh                    "
 "                                   │ CORE —                            │$ echo 'xin chào 世界'                          " Hidden by multi-width symbols: [(90, " "), (92, " ")]
 "                                   │ RAM ░░░░░░░░░░░░░░░░░░░░░ —    —  │xin chào 世界                                   " Hidden by multi-width symbols: [(82, " "), (84, " ")]

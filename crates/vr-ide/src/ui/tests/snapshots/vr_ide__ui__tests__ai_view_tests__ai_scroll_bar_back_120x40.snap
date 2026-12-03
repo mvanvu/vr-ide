@@ -4,7 +4,7 @@ expression: t.backend()
 ---
 " /home/user/DEV/vr-ide                                                  │ 1 claude x                                  + "
 "                                    │                                   │> restore has to skip tabs whose    ↑ 100/200 │"
-"  vr-ide v0.1.0                     │ SYSTEM ─────────────────────────  │  file is gone, with one notice               │"
+"  vr-ide v0.0.0-test                │ SYSTEM ─────────────────────────  │  file is gone, with one notice               │"
 "  /home/user/DEV/vr-ide             │ CPU                            —  │                                              │"
 "                                    │ CORE —                            │● Read(src/session.rs)                        │"
 "                                    │ RAM ░░░░░░░░░░░░░░░░░░░░░ —    —  │  └ 64 lines                                  │"

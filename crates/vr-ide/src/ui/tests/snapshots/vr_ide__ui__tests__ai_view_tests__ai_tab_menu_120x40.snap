@@ -4,7 +4,7 @@ expression: t.backend()
 ---
 " /home/user/DEV/vr-ide                                                  │ 1 claude  2 claude@work 63/41% x  3 codex   + "
 "                                    │                                   │> restore has┌ claude@work ─────────────────┐  "
-"  vr-ide v0.1.0                     │ SYSTEM ─────────────────────────  │  file is gon│ 5-hour 63%                   │  "
+"  vr-ide v0.0.0-test                │ SYSTEM ─────────────────────────  │  file is gon│ 5-hour 63%                   │  "
 "  /home/user/DEV/vr-ide             │ CPU                            —  │             │ weekly 41%                   │  "
 "                                    │ CORE —                            │● Read(src/se│──────────────────────────────│  "
 "                                    │ RAM ░░░░░░░░░░░░░░░░░░░░░ —    —  │  └ 64 lines │   personal           limited │  "

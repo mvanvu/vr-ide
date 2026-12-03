@@ -3,7 +3,7 @@ source: crates/vr-ide/src/ui/tests/orch_board_tests.rs
 expression: t.backend()
 ---
 " /home/user/DEV/vr-ide                          │ AI                            "
-" vr-ide v0.1.0                                  │ Team board · rev 0            "
+" vr-ide v0.0.0-test                             │ Team board · rev 0            "
 " Thứ Tư 01/01/2025  ÂL 2/12/2024                │ in progress 1  fix 1          "
 "  + AI session   ctrl+f12                       │ No pending question           "
 " CPU                                          — │ ID     Task     Status      R "

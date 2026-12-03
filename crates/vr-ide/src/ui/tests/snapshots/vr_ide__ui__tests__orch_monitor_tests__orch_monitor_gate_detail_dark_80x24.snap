@@ -3,7 +3,7 @@ source: crates/vr-ide/src/ui/tests/orch_monitor_tests.rs
 expression: "screen(&mut app, 80, 24).backend()"
 ---
 " /home/user/DEV/vr-ide                          │ AI                            "
-" vr-ide v0.1.0                                  │ Monitor on scan 10:04 → 10:34 "
+" vr-ide v0.0.0-test                             │ Monitor on scan 10:04 → 10:34 "
 " Thứ Tư 01/01/2025  ÂL 2/12/2024                │ 1 waiting · 7P · 7F           "
 "  + AI session   ctrl+f12                       │ Proposal P-2 · gate-failed ·… "
 " CPU                                          — │ Destination: ai-dev-team      "

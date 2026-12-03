@@ -4,7 +4,7 @@ expression: t.backend()
 ---
 "                                                                                                                        "
 "                                                          │                                                             "
-"  vr-ide v0.1.0                                           │ SYSTEM ───────────────────────────────────────────────────  "
+"  vr-ide v0.0.0-test                                      │ SYSTEM ───────────────────────────────────────────────────  "
 "  No folder open                                          │ CPU 37%                                               58 s  "
 "   + Add workspace         shift+f1                       │                                                             "
 "   + AI session            ctrl+f12                       │                                                             "

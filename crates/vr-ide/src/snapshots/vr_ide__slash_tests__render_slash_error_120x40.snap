@@ -4,7 +4,7 @@ expression: t.backend()
 ---
 " /home/user/DEV/shop                                                                                                    "
 "                        ┌ Command Palette ─────────────────────────────────────────────────────┐                        "
-"  vr-ide v0.1.0         │> /theme pink                                                         │──────────────────────  "
+"  vr-ide v0.0.0-test    │> /theme pink                                                         │──────────────────────  "
 "  /home/user/DEV/shop   │ /theme: pink is not one of synthwave, dracula, dark, light           │                  58 s  "
 "                        │ /theme synthwave|dracula|dark|light  Switch the colour theme for th… │                        "
 "                        │ ──────────────────────────────────────────────────────────────────── │                        "

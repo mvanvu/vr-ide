@@ -109,18 +109,19 @@ OTHER_KEYRING="$TMP/other.gpg"
 GNUPGHOME=$OTHER_KEYS gpg --batch --export "$OTHER_FPR" >"$OTHER_KEYRING"
 
 # --- stand-in packages ------------------------------------------------------
-fake_deb() { # fake_deb <version> <package> <out-file>
+fake_deb() { # fake_deb <version> <package> <out-file> [<Depends> <Recommends>]
   local root="$TMP/pkgroot-$1-$2"
   mkdir -p "$root/DEBIAN" "$root/usr/share/doc/$2"
   printf 'Package: %s\nVersion: %s\nArchitecture: amd64\nMaintainer: test <https://example.invalid>\nDescription: apt repository test stand-in\n' \
     "$2" "$1" >"$root/DEBIAN/control"
+  [ -z "${4:-}" ] || printf 'Depends: %s\n' "$4" >>"$root/DEBIAN/control"
+  [ -z "${5:-}" ] || printf 'Recommends: %s\n' "$5" >>"$root/DEBIAN/control"
   printf '%s %s\n' "$2" "$1" >"$root/usr/share/doc/$2/VERSION"
   dpkg-deb --root-owner-group -Zgzip -b "$root" "$3" >/dev/null
 }
 mkdir -p "$TMP/debs" "$TMP/bad"
 OLD_VER=0.0.1~test-1
 OLD_DEB="$TMP/debs/${PKG}_${OLD_VER}_amd64.deb"
-fake_deb "$OLD_VER" "$PKG" "$OLD_DEB"
 if [ "$#" -ge 1 ]; then
   NEW_DEB=$(cd "$(dirname "$1")" && pwd -P)/$(basename "$1")
   [ -f "$NEW_DEB" ] || die "$1: no such file"
@@ -132,6 +133,10 @@ else
   fake_deb "$NEW_VER" "$PKG" "$NEW_DEB"
 fi
 NEW_NAME=$(basename "$NEW_DEB")
+# The previous release is built with the newest .deb's Depends and Recommends:
+# an installed old version already has its recommends, so apt only has to
+# upgrade it, as in real use.
+fake_deb "$OLD_VER" "$PKG" "$OLD_DEB" "$(dpkg-deb -f "$NEW_DEB" Depends)" "$(dpkg-deb -f "$NEW_DEB" Recommends)"
 
 # --- the build script -------------------------------------------------------
 # Two GitHub Releases: rel-old holds the old version, rel-new the newest. As
@@ -400,13 +405,21 @@ check "  ... then the tagged release URL redirected" \
 check "  ... and the asset was served" served "GET /release-assets/rel-old/InRelease 200"
 check "apt-cache policy: candidate is the latest release's version ($OLD_VER)" candidate_is "$OLD_VER"
 
-# The older version is installed (dpkg status of the throwaway root) together
-# with whatever the newest version depends on, so apt can plan the upgrade.
+# The older version is installed (dpkg status of the throwaway root) as a real
+# install of it would be: with the same Depends and Recommends as the newest
+# .deb, and every one of those packages installed too. apt only pulls
+# recommends that are new; without them installed, `upgrade` would keep vr-ide
+# back and the check would not reflect real use.
+field_pkgs() { # field_pkgs <Field>: package names of a dependency field of the new .deb
+  dpkg-deb -f "$NEW_DEB" "$1" | tr ',' '\n' | sed -E 's/\|.*//; s/\(.*//; s/:any//; s/^ +//; s/ +$//' |
+    { grep . || true; } | sort -u
+}
+OLD_DEPENDS=$(dpkg-deb -f "$NEW_DEB" Depends)
+OLD_RECOMMENDS=$(dpkg-deb -f "$NEW_DEB" Recommends)
 {
-  printf 'Package: %s\nStatus: install ok installed\nPriority: optional\nSection: utils\nArchitecture: amd64\nVersion: %s\nMaintainer: test\nDescription: stand-in\n\n' \
-    "$PKG" "$OLD_VER"
-  dpkg-deb -f "$NEW_DEB" Depends | tr ',' '\n' | sed -E 's/\|.*//; s/\(.*//; s/:any//; s/^ +//; s/ +$//' |
-    { grep . || true; } | sort -u | while IFS= read -r dep; do
+  printf 'Package: %s\nStatus: install ok installed\nPriority: optional\nSection: utils\nArchitecture: amd64\nVersion: %s\nMaintainer: test\nDepends: %s\nRecommends: %s\nDescription: stand-in\n\n' \
+    "$PKG" "$OLD_VER" "$OLD_DEPENDS" "$OLD_RECOMMENDS"
+  { field_pkgs Depends; field_pkgs Recommends; } | sort -u | while IFS= read -r dep; do
     printf 'Package: %s\nStatus: install ok installed\nPriority: optional\nArchitecture: amd64\nMulti-Arch: same\nVersion: 999:0\nMaintainer: test\nDescription: stand-in dependency\n\n' "$dep"
   done
 } >"$APTROOT/var/lib/dpkg/status"

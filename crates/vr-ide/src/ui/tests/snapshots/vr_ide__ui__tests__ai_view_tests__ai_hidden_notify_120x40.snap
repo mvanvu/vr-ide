@@ -4,7 +4,7 @@ expression: t.backend()
 ---
 " /home/user/DEV/vr-ide                                                                                                  "
 "                                                          │                                                             "
-"  vr-ide v0.1.0                                           │ SYSTEM ───────────────────────────────────────────────────  "
+"  vr-ide v0.0.0-test                                      │ SYSTEM ───────────────────────────────────────────────────  "
 "  /home/user/DEV/vr-ide                                   │ CPU —                                                 58 s  "
 "                                                          │                                                             "
 "                                                          │                                                             "
