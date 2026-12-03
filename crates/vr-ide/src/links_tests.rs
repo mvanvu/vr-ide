@@ -751,7 +751,12 @@ fn a_path_printed_under_a_typed_ssh_never_opens_locally() {
     let (d, mut app, _) = term_app();
     std::fs::write(d.path().join("x.rs"), "local 1\nlocal 2\n").unwrap();
     std::fs::create_dir(d.path().join("bin")).unwrap();
-    std::os::unix::fs::symlink("/bin/cat", d.path().join("bin/ssh")).unwrap();
+    // A script, not a symlink to a system tool: a multicall coreutils refuses to run under
+    // the name `ssh`. The kernel names the process after the script (`comm` = ssh) and it
+    // waits on the terminal like a remote login does.
+    let ssh = d.path().join("bin/ssh");
+    std::fs::write(&ssh, "#!/bin/sh\nread line\n").unwrap();
+    std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
     let at = run_in_foreground(&mut app, "echo x.rs:2; ./bin/ssh\n", "ssh", "x.rs:2");
     let docs = app.docs.len();
     click(&mut app, at, CTRL);
@@ -829,13 +834,15 @@ fn ai_one_cell_click_keeps_the_clipboard_and_a_drag_copies() {
 #[test]
 fn a_hovered_target_keeps_its_scheme_and_host_whole_and_cuts_only_the_path() {
     let long = "https://accounts.google.com.verify.secure.login.evil-lookalike.example/a/very/long/path?x=1";
-    let shown = links::fit_target(long, 70);
+    // The scheme and host take 70 cells; a row of 80 leaves 76 for the target.
+    let shown = links::fit_target(long, 80);
     assert!(
-        shown.starts_with("https://accounts.google.com.verify.secure.login.evil-lookalike.example"),
+        shown
+            .starts_with("https://accounts.google.com.verify.secure.login.evil-lookalike.example/"),
         "{shown}"
     );
     assert!(
-        shown.ends_with('…') && shown.chars().count() <= 66,
+        shown.ends_with('…') && shown.chars().count() <= 76,
         "{shown}"
     );
 
