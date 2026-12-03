@@ -32,11 +32,16 @@ session becomes the team leader. A leader gets the team tools, its environment a
 only when claude starts, so a running claude cannot become one as it runs: vr-ide waits until claude
 is idle (a turn under way is never cut short; a usage limit ends the turn too), ends it and starts
 the same tab again on the same account and conversation (`--resume <id>`) as a team run, then
-types `/ai-dev-team:dev-team` and Enter once its input box shows. If a usage limit shows before the
+types `/ai-dev-team:dev-team` and Enter once its input box shows. If claude is not idle within 2
+minutes (a draft left in its input box, a background task), vr-ide gives up, leaves the session
+as it is and says so: run **AI: Start Team** again once it is idle. While it waits, **AI: Start
+Team** again for that folder says it is waiting; a team for another folder starts as usual. If a
+usage limit shows before the
 prompt is typed, the account switch gives the prompt to the next account's run (or to this one
 after its reset) in place of the continue prompt. From then on it is a team tab
 (named `team` unless you named it), kept as one across restarts, account switches and session
-restore. If vr-ide does not know the conversation id yet, a new team conversation starts in the
+restore; if vr-ide quits before the prompt was typed, the session comes back as the ordinary
+session it was (same conversation and account), ready for **AI: Start Team** again. If vr-ide does not know the conversation id yet, a new team conversation starts in the
 same tab with the prompt, and a notice says so. If the prompt cannot be typed (a dialog or the
 login screen shows, you typed first, or the input box does not come within 30 s), a notice asks you
 to type `/ai-dev-team:dev-team` yourself; a session that does not end stays an ordinary one, with a

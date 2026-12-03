@@ -1049,6 +1049,8 @@ in_place_not_ended = "AI: Start Team: {who} did not end; it stays an ordinary se
 in_place_wait = "AI: Start Team: this claude session becomes the team leader once its current turn is over; it then restarts on the same conversation"
 in_place_back = "AI: {who} goes on as an ordinary session on its conversation"
 promote_busy = "AI: Start Team failed: another vr-ide was still removing old plugin snapshots after a second try"
+in_place_gave_up = "AI: Start Team: {who} did not become idle within {minutes} minutes (a draft in its input box, or a task still running?); it stays an ordinary session. Start Team again once it is idle"
+in_place_waiting = "AI: Start Team: {who} becomes the team leader once it is idle (it waits up to {minutes} minutes); nothing else was started"
 # P4-3: the move of the legacy team state folder on Start Team (own block; keep other tasks' keys out).
 migrate_committed = "AI team: the team state folder {old}/ moved to {new}/ (commit {commit})"
 migrate_staged = "AI team: the team state folder {old}/ moved to {new}/; it was never committed, so the move is staged, not committed"

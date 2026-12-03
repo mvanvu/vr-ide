@@ -63,6 +63,11 @@ pub const OFF_MARK: &str = " ⊘";
 /// How long after a known reset a session waiting for it goes on (D90): claude shows the reset
 /// rounded to the minute.
 pub const RESET_MARGIN: Duration = Duration::from_secs(30);
+/// How long "AI: Start Team" waits for a plain claude tab's idle point ([`to_team`]) before it
+/// gives up and leaves the session as it is: the idle point is an allow-list
+/// ([`super::claude_screen::idle`]), so a draft in the input box or a footer row it does not
+/// know would otherwise keep the promote waiting without end.
+pub const IDLE_WAIT: Duration = Duration::from_secs(120);
 
 #[cfg(test)]
 thread_local! {
@@ -103,6 +108,9 @@ pub(crate) struct State {
     /// that goes on after the limit (the next account's, or this one's after its reset) gets
     /// [`spawn::TEAM_PROMPT`] in place of the continue prompt. Memory only.
     owed: bool,
+    /// The promote gave the tab the team tab's name (the user had not named it): while the
+    /// team prompt is still owed, the session file keeps the tab unnamed ([`State::owes_prompt`]).
+    pub(crate) named: bool,
 }
 
 /// A session waiting for the earliest known reset of its accounts (D90).
@@ -164,8 +172,8 @@ impl State {
         self.times.push(at);
     }
 
-    /// A promote waits for its run's idle point before it hangs the run up.
-    #[cfg(test)]
+    /// A promote waits for its run's idle point before it hangs the run up (at most
+    /// [`IDLE_WAIT`]).
     pub(crate) fn waits_for_idle(&self) -> bool {
         matches!(
             self.pending,
@@ -174,6 +182,14 @@ impl State {
                 ..
             })
         )
+    }
+
+    /// The team run of a promote ([`to_team`]) has not had its team prompt yet: the run that
+    /// is watched for its input box is owed it, or the one that goes on after a limit is. Its
+    /// leader has not started, so the session file keeps the tab as the ordinary session it was
+    /// (AC-T2): reopened as a team tab, nothing would type the prompt.
+    pub(crate) fn owes_prompt(&self) -> bool {
+        self.owed || self.pending.as_ref().is_some_and(|p| p.owed)
     }
 
     /// The old run is being ended (its limit event is the one being handled), or a promote
@@ -281,8 +297,12 @@ impl Skip {
 enum Phase {
     /// A promote ([`to_team`]) waits for the run's idle point
     /// ([`super::claude_screen::idle`]), as a planned restart does ([`super::restart`]), so a
-    /// turn under way is never cut short; `read_at`: when its screen was last read.
-    Idle { read_at: Option<Instant> },
+    /// turn under way is never cut short; `read_at`: when its screen was last read; `since`:
+    /// when the wait began (it ends after [`IDLE_WAIT`]).
+    Idle {
+        read_at: Option<Instant>,
+        since: Instant,
+    },
     /// The old run was hung up; `to` (held by `lock`) starts once it has exited.
     Ending {
         to: Option<String>,
@@ -1003,7 +1023,8 @@ pub fn to_account(app: &mut App, i: usize, to: Option<String>, now: Instant) -> 
 /// a team run in the same tab, which then gets [`spawn::TEAM_PROMPT`] typed once at its idle
 /// input box. Without a usable id a new team conversation starts with the prompt as its first
 /// argument (nothing is typed). The run is hung up only at its idle point (a turn under way is
-/// never cut short; a limit ends the turn too). The tab becomes a team tab only once the team
+/// never cut short; a limit ends the turn too); without one within [`IDLE_WAIT`] the promote is
+/// dropped with a notice and the session is left as it is. The tab becomes a team tab only once the team
 /// run is in it; a promote that fails before leaves the plain session it was, started again
 /// on its conversation ([`promote_failed`]).
 pub(crate) fn to_team(app: &mut App, i: usize, now: Instant) -> Result<(), String> {
@@ -1031,7 +1052,10 @@ pub(crate) fn to_team(app: &mut App, i: usize, now: Instant) -> Result<(), Strin
         owed: false,
         tried: vec![from],
         skipped: Vec::new(),
-        phase: Phase::Idle { read_at: Some(now) },
+        phase: Phase::Idle {
+            read_at: Some(now),
+            since: now,
+        },
     });
     let note = if idle {
         hang_up_promoted(app, i, now);
@@ -1046,30 +1070,55 @@ pub(crate) fn to_team(app: &mut App, i: usize, now: Instant) -> Result<(), Strin
     Ok(())
 }
 
+/// Where the wait of a promote for its run's idle point stands ([`idle_point`]).
+enum IdleWait {
+    /// No wait (any other phase), or the run has just been hung up: the switch goes on.
+    Over,
+    /// Still waiting.
+    Waiting,
+    /// [`IDLE_WAIT`] went by without an idle point: the promote was dropped with a notice.
+    GaveUp,
+}
+
 /// The promote of session `i` waits for its run's idle point: once it is there (or the run
 /// met a limit, which ends its turn, or has exited) the run is hung up and the promote goes on
-/// as a switch on the session's own account does. True once the run has been hung up.
-fn idle_point(app: &mut App, i: usize, now: Instant) -> bool {
+/// as a switch on the session's own account does. After [`IDLE_WAIT`] without one the promote
+/// is dropped: nothing was touched, the session runs on as the plain session it is, and the
+/// notice says to start the team again once it is idle (USER-13: the wait never depends on the
+/// user noticing it).
+fn idle_point(app: &mut App, i: usize, now: Instant) -> IdleWait {
     let s = &mut app.ai.sessions[i];
     let Some(Pending {
-        phase: Phase::Idle { read_at },
+        phase: Phase::Idle { read_at, since },
         ..
     }) = &mut s.switch.pending
     else {
-        return true;
+        return IdleWait::Over;
     };
-    let due = read_at.is_none_or(|t| now.saturating_duration_since(t) >= super::restart::READ_GAP);
     if s.tab.running() && !s.limit_seen {
-        if !due {
-            return false;
+        let due =
+            read_at.is_none_or(|t| now.saturating_duration_since(t) >= super::restart::READ_GAP);
+        let over = now.saturating_duration_since(*since) >= IDLE_WAIT;
+        if due {
+            *read_at = Some(now);
         }
-        *read_at = Some(now);
-        if !super::claude_screen::idle(s, now) {
-            return false;
+        if !(due && super::claude_screen::idle(s, now)) {
+            if !over {
+                return IdleWait::Waiting;
+            }
+            s.switch.pending = None;
+            let who = app.ai.label(i);
+            let minutes = IDLE_WAIT.as_secs() / 60;
+            let text = app.tf(
+                "team.in_place_gave_up",
+                &[("who", &who), ("minutes", &minutes)],
+            );
+            app.warn(text);
+            return IdleWait::GaveUp;
         }
     }
     hang_up_promoted(app, i, now);
-    true
+    IdleWait::Over
 }
 
 /// The promote of session `i` ends the plain run now: hung up (killed after [`END_WAIT`]); the
@@ -1138,8 +1187,10 @@ fn none_left(app: &mut App, tool: &str, skipped: &[(Option<String>, Skip)]) {
 
 /// Moves the switch of session `i` on; true when something changed on screen.
 fn advance(app: &mut App, i: usize, now: Instant) -> bool {
-    if !idle_point(app, i, now) {
-        return false;
+    match idle_point(app, i, now) {
+        IdleWait::Waiting => return false,
+        IdleWait::GaveUp => return true,
+        IdleWait::Over => {}
     }
     let s = &mut app.ai.sessions[i];
     let Some(p) = &mut s.switch.pending else {
@@ -1447,6 +1498,7 @@ fn promoted(
     }
     if s.name.is_none() {
         s.name = Some(tab_name);
+        s.switch.named = true;
     }
     s.switch.handled = false;
     let who = app.ai.label(i);

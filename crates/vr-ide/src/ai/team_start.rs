@@ -229,6 +229,10 @@ pub fn start(app: &mut App, arg: &str) -> Result<(), String> {
         app.info(app.t("team.already"));
         return Ok(());
     }
+    if let Some(who) = waits_here(app) {
+        app.info(waiting_text(app, &who));
+        return Ok(());
+    }
     // D-WS2-6: the focused plain claude session of a workspace folder becomes the leader, on
     // its own account and conversation, instead of a new tab.
     if let Some(i) = in_place(app, account.as_deref()) {
@@ -289,6 +293,41 @@ fn in_place(app: &App, account: Option<&str>) -> Option<usize> {
     (in_workspace && !team_runs).then_some(i)
 }
 
+/// The label of a tab of folder `root` whose promote waits for its idle point
+/// ([`super::switch::to_team`], at most [`super::switch::IDLE_WAIT`]).
+fn promote_waits(app: &App, root: &Path) -> Option<String> {
+    let i = app
+        .ai
+        .sessions
+        .iter()
+        .position(|s| s.root == root && s.switch.waits_for_idle())?;
+    Some(app.ai.label(i))
+}
+
+/// A second Start Team from a focused plain claude tab whose folder already has a promote
+/// waiting for its idle point (that tab itself or another one of the folder): the label of the
+/// waiting tab. Such a start waits with it and says so; a start for another folder goes on.
+fn waits_here(app: &App) -> Option<String> {
+    if !super::has_focus(app) {
+        return None;
+    }
+    let s = app.ai.active_session()?;
+    if s.tool != spawn::TEAM_TOOL || s.team {
+        return None;
+    }
+    promote_waits(app, &s.root)
+}
+
+/// The notice for a Start Team held back by the promote of tab `who` waiting for its idle
+/// point.
+fn waiting_text(app: &App, who: &str) -> String {
+    let minutes = super::switch::IDLE_WAIT.as_secs() / 60;
+    app.tf(
+        "team.in_place_waiting",
+        &[("who", &who), ("minutes", &minutes)],
+    )
+}
+
 /// The `claude` entry of `ai_tools`, found on `PATH` (SEC-T12). No other entry is ever used.
 pub(crate) fn team_tool(app: &App) -> Result<AiTool, String> {
     let Some(tool) = app
@@ -330,13 +369,19 @@ fn open_picker(app: &mut App, account: Option<String>, folder_step: bool) {
 }
 
 /// A new team tab is waiting for its check (ordinary new tabs wait side by side), or a plain
-/// tab is becoming the team leader ([`super::switch::to_team`]).
+/// tab is becoming the team leader ([`super::switch::to_team`]). A promote still waiting for
+/// its tab's idle point holds back only a team of its own folder ([`promote_waits`]): that wait
+/// can last up to [`super::switch::IDLE_WAIT`], the steps after it only seconds.
 pub(crate) fn starting_new(app: &App) -> bool {
     app.ai
         .team_start
         .iter()
         .any(|p| matches!(p.then, Then::New { team: true, .. } | Then::Promote { .. }))
-        || app.ai.sessions.iter().any(|s| s.switch.promoting())
+        || app
+            .ai
+            .sessions
+            .iter()
+            .any(|s| s.switch.promoting() && !s.switch.waits_for_idle())
 }
 
 /// A start of `tool` waits for a snapshot check before it runs: every local claude start of a
@@ -483,6 +528,11 @@ pub(crate) fn waits_for(app: &App, serial: u64) -> bool {
 pub(crate) fn launch(app: &mut App, account: Option<String>, root: PathBuf) {
     if starting_new(app) {
         app.info(app.t("team.already"));
+        return;
+    }
+    // A plain tab of this folder becomes its leader once idle: no second leader next to it.
+    if let Some(who) = promote_waits(app, &root) {
+        app.info(waiting_text(app, &who));
         return;
     }
     let then = Then::New {
