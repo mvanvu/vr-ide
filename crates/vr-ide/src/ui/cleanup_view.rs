@@ -316,8 +316,11 @@ fn status(view: &View, lang: Lang, room: usize) -> String {
         }
         Phase::Busy | Phase::Failed(_) => String::new(),
     };
-    if busy.is_empty() || main.is_empty() {
-        format!("{main}{busy}")
+    // The reason goes before any of the main text is cut: the freed size must stay whole.
+    if main.is_empty() {
+        busy.to_string()
+    } else if busy.is_empty() || width_of(&main) + busy_w > room {
+        main
     } else {
         format!("{main} · {busy}")
     }
@@ -453,8 +456,8 @@ pub fn render(buf: &mut Buffer, area: Rect, app: &mut App, theme: &Theme) {
     let mut st = status(view, lang, room);
     // While running, the freed size is the only total there is: when it does not fit beside the
     // name, the name gives way and the status takes the row.
-    if matches!(view.phase, Phase::Running) && width_of(&st) > beside {
-        room = wu.saturating_sub(1);
+    if matches!(view.phase, Phase::Running | Phase::Done) && width_of(&st) > beside {
+        room = wu;
         st = status(view, lang, room);
     } else {
         put(buf, x0, area.y, title, w, s.title);

@@ -2555,38 +2555,72 @@ fn cleanup_view_clean_all_confirm_fits_narrow_widths() {
     }
 }
 
-/// The freed size of a finished run is the first thing the title says, so a narrow width cuts
-/// the count, not the size.
+/// The freed size on the title row is never cut, in any flow (running, throttled, paused,
+/// done), at any width from 30 to 120, in both languages, with counters up to 99/99, sizes up
+/// to 999.9 GiB and with or without an unmeasured item.
 #[test]
-fn cleanup_view_done_title_keeps_the_freed_size_at_50_columns() {
-    let mut app = shown_view("dark");
-    mid_run(&mut app, &["dangling", "sha256:aa11"], Flow::Running);
-    app.cleanup_ui.view.as_mut().unwrap().phase = Phase::Done;
-    let row = text(&mut app, 50, 24).lines().nth(1).unwrap().to_string();
-    assert!(row.contains("4.0 GiB freed"), "{row}");
-}
-
-/// While running, the freed-so-far size is whole at 40, 50 and 80 columns, in both languages,
-/// also with an unmeasured item ("at least ...") and two-digit counters.
-#[test]
-fn cleanup_view_running_keeps_the_freed_size_whole_at_narrow_widths() {
-    for (lang, want) in [
-        (Lang::En, "at least 4.0 GiB"),
-        (Lang::Vi, "ít nhất 4.0 GiB"),
-    ] {
-        for w in [40u16, 50, 80] {
-            let mut app = shown_view("dark");
-            app.settings.language = lang;
-            mid_run(&mut app, &["dangling", "sha256:aa11"], Flow::Running);
-            let v = app.cleanup_ui.view.as_mut().unwrap();
-            // One removed item is not measured, so the total is "at least".
-            let &(g, e) = v.run.first().unwrap();
-            v.groups[g].entries[e].freed = Some(4 * GIB);
-            let &(g, e) = v.run.last().unwrap();
-            v.groups[g].entries[e].mark = Some(Mark::Ended(Outcome::Done));
-            v.groups[g].entries[e].freed = None;
-            let row = text(&mut app, w, 24).lines().nth(1).unwrap().to_string();
-            assert!(row.contains(want), "{lang:?} {w}:\n{row}");
+fn cleanup_view_title_row_never_cuts_the_freed_size() {
+    use crate::commands::cleanup::freed_text;
+    for lang in [Lang::En, Lang::Vi] {
+        for w in [30u16, 33, 36, 40, 45, 50, 60, 80, 120] {
+            for (before, total) in [(0usize, 2usize), (97, 99)] {
+                for gib in [4u64, 999] {
+                    for unmeasured in [false, true] {
+                        for done in [false, true] {
+                            for flow in [Flow::Running, Flow::Slowed, Flow::PausedInput] {
+                                if done && flow != Flow::Running {
+                                    continue;
+                                }
+                                let mut app = shown_view("dark");
+                                app.settings.language = lang;
+                                mid_run(
+                                    &mut app,
+                                    &[
+                                        "dangling",
+                                        "sha256:aa11",
+                                        "2049:77:/home/user/DEV/api/target",
+                                    ],
+                                    flow,
+                                );
+                                let v = app.cleanup_ui.view.as_mut().unwrap();
+                                let a = v.run[0];
+                                let r = v.run[1];
+                                v.groups[a.0].entries[a.1].freed =
+                                    Some(gib * GIB / (before.max(1) as u64));
+                                // `before` removed items, the running one, then the waiting.
+                                let mut run = vec![a; before];
+                                if unmeasured {
+                                    let (g, e) = r;
+                                    v.groups[g].entries[e].freed = None;
+                                }
+                                if before == 0 {
+                                    run = vec![a];
+                                }
+                                run.push(r);
+                                let waiting = v.run[2];
+                                v.groups[waiting.0].entries[waiting.1].mark = Some(Mark::Waiting);
+                                while run.len() < total {
+                                    run.push(waiting);
+                                }
+                                v.run = run;
+                                if done {
+                                    let (g, e) = r;
+                                    v.groups[g].entries[e].mark = Some(Mark::Ended(Outcome::Done));
+                                    v.groups[waiting.0].entries[waiting.1].mark =
+                                        Some(Mark::Ended(Outcome::Done));
+                                    v.phase = Phase::Done;
+                                }
+                                let want = freed_text(lang, v.freed());
+                                let row = text(&mut app, w, 24).lines().nth(1).unwrap().to_string();
+                                assert!(
+                                    row.contains(&want),
+                                    "{lang:?} w={w} n={total} gib={gib} unmeasured={unmeasured} done={done} {flow:?}: {want:?} not whole in\n{row}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 }
