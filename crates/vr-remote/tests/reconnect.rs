@@ -140,6 +140,8 @@ struct Served {
     at_hello: u64,
     server: Option<JoinHandle<End>>,
     streams: Vec<UnixStream>,
+    // Kept for the helper's login shells.
+    _home: tempfile::TempDir,
 }
 
 impl Served {
@@ -246,8 +248,10 @@ fn serve(dir: &Path, hold: Option<Arc<Hold>>) -> (Session, HostInfo, Served) {
         n: read.clone(),
         hold: hold.clone(),
     };
+    let home = tempfile::tempdir().expect("shell home");
     let opts = ServeOptions {
         install_dir: Some(dir.to_path_buf()),
+        shell_home: Some(home.path().to_path_buf()),
         grace: Duration::from_millis(100),
         ..ServeOptions::default()
     };
@@ -267,6 +271,7 @@ fn serve(dir: &Path, hold: Option<Arc<Hold>>) -> (Session, HostInfo, Served) {
             at_hello,
             server: Some(server),
             streams,
+            _home: home,
         },
     )
 }

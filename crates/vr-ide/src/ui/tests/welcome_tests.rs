@@ -1227,7 +1227,7 @@ fn the_grid_starts_on_monday_ends_on_sunday_and_has_no_inner_divider() {
         .expect("the bordered grid has vertical lines");
     for &x in &bars {
         assert!(
-            (x - first) % 7 == 0 && x - first <= 49,
+            (x - first).is_multiple_of(7) && x - first <= 49,
             "{}",
             rows.join("\n")
         );
