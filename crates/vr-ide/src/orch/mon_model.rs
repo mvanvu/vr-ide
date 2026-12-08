@@ -412,7 +412,7 @@ pub struct PrCommit {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PrRun {
     pub n: u32,
-    /// The team run it belongs to (code-chosen key: the watched leader session).
+    /// The team run it belongs to (code-chosen key: `mon_pr::run_key`, the leader tab's run id).
     pub run: String,
     pub branch: String,
     /// The branch's last commit in the work clone.

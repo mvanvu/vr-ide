@@ -11,7 +11,7 @@ use crate::orch::mon_apply::PluginCheck;
 use crate::orch::mon_model::{ChangesRow, Edit, ProposalRecord};
 use crate::orch::store::{Access, OrchestratorLock};
 
-const RUN: &str = "leader:test";
+const RUN: &str = "team:00c0ffee00c0ffee";
 const SKILL: &str = "skills/dev-team/SKILL.md";
 const SKILL_TEXT: &str =
     "# Dev team\n\nNever push to a remote.\n\n## Phase 0\n\nLoad the profile.\n";
@@ -577,7 +577,7 @@ fn the_base_of_an_open_run_is_its_branch_head_not_origin() {
         "Load the profile and the board.",
         "Load the profile, the board and the plan.",
     );
-    let v = validate_for_pr(&fx.cfg(), &fx.store, RUN, &p, &fx.ctx())
+    let v = validate_for_pr(&fx.cfg(), &fx.store, RUN, &p, &fx.ctx(), Lang::En)
         .unwrap()
         .unwrap();
     let head = fx.run(1).head;
@@ -806,7 +806,7 @@ fn a_target_changed_on_origin_makes_the_proposal_stale() {
 #[test]
 fn an_approved_proposal_is_committed_only_as_the_dialog_showed_it() {
     let fx = Fx::new();
-    let v = validate_for_pr(&fx.cfg(), &fx.store, RUN, &p1(), &fx.ctx())
+    let v = validate_for_pr(&fx.cfg(), &fx.store, RUN, &p1(), &fx.ctx(), Lang::En)
         .unwrap()
         .unwrap();
     let approval = UserApproval::from_confirm_dialog(&v.proposal);
@@ -1099,7 +1099,7 @@ fn validation_reads_origin_fetched_right_then() {
         SKILL,
         &SKILL_TEXT.replace("Load the profile.", "Load the board."),
     );
-    let r = validate_for_pr(&fx.cfg(), &fx.store, RUN, &p1(), &fx.ctx()).unwrap();
+    let r = validate_for_pr(&fx.cfg(), &fx.store, RUN, &p1(), &fx.ctx(), Lang::En).unwrap();
     assert!(
         matches!(r, Err(Reject::OldNotOnce { count: 0, .. })),
         "the base is the fetched origin: {r:?}"
@@ -1107,7 +1107,7 @@ fn validation_reads_origin_fetched_right_then() {
     let tip = fx.elsewhere(SKILL, SKILL_TEXT);
     let mut p = p1();
     p.destination = Destination::Override;
-    let v = validate_for_pr(&fx.cfg(), &fx.store, RUN, &p, &fx.ctx())
+    let v = validate_for_pr(&fx.cfg(), &fx.store, RUN, &p, &fx.ctx(), Lang::En)
         .unwrap()
         .unwrap();
     let blob = fx.git(&fx.origin, &["rev-parse", &format!("{tip}:{SKILL}")]);
@@ -1130,14 +1130,14 @@ fn a_symlink_or_a_submodule_on_origin_refuses_the_base() {
     )
     .unwrap();
     fx.elsewhere("README.md", "r\n");
-    let e = validate_for_pr(&fx.cfg(), &fx.store, RUN, &p1(), &fx.ctx()).unwrap_err();
+    let e = validate_for_pr(&fx.cfg(), &fx.store, RUN, &p1(), &fx.ctx(), Lang::En).unwrap_err();
     assert!(e.contains("symbolic link"), "{e}");
     fx.git(&fx.seed, &["rm", "-q", "skills/dev-team/link.md"]);
     let sub = format!("160000,{},vendor/sub", fx.origin_tip());
     fx.git(&fx.seed, &["update-index", "--add", "--cacheinfo", &sub]);
     fx.git(&fx.seed, &["commit", "-q", "-m", "sub"]);
     fx.git(&fx.seed, &["push", "-q", o, "main:main"]);
-    let e = validate_for_pr(&fx.cfg(), &fx.store, RUN, &p1(), &fx.ctx()).unwrap_err();
+    let e = validate_for_pr(&fx.cfg(), &fx.store, RUN, &p1(), &fx.ctx(), Lang::En).unwrap_err();
     assert!(e.contains("submodule"), "{e}");
     assert!(fx.file().pr.runs.is_empty());
 }
@@ -1206,10 +1206,147 @@ fn the_pull_request_address_is_taken_only_for_its_own_repository() {
 }
 
 #[test]
-fn the_run_is_the_leader_session_else_the_runtime() {
-    assert_eq!(run_key(Some("abc"), 7), "leader:abc");
-    assert_eq!(run_key(Some(""), 255), "runtime:ff");
-    assert_eq!(run_key(None, 255), "runtime:ff");
+fn the_run_is_the_leader_tabs_team_run_else_none() {
+    assert_eq!(run_key(Some("00c0ffee00c0ffee")), RUN);
+    assert_eq!(run_key(Some("")), NO_RUN);
+    assert_eq!(run_key(None), NO_RUN);
+}
+
+#[test]
+fn without_a_known_team_run_an_approve_commits_nothing_and_the_proposal_waits() {
+    let fx = Fx::new();
+    fx.add(p1());
+    // The check before the confirm dialog: refused in the user's language, no branch looked
+    // up or opened.
+    let e = validate_for_pr(&fx.cfg(), &fx.store, NO_RUN, &p1(), &fx.ctx(), Lang::Vi)
+        .expect_err("no run, no base");
+    assert_eq!(e, i18n::tf(Lang::Vi, "mon_pr.no_run", &[("id", &"P-1")]));
+    assert!(e.starts_with("Giám sát: ") && e.contains("P-1"), "{e}");
+    // The leader tab went away between the check and Approve: the commit is refused too.
+    lock(&fx.store)
+        .update(|f| set_state(f, "P-1", ProposalState::Waiting, ProposalState::Applying))
+        .unwrap();
+    let (cfg, gate, scratch) = (fx.cfg(), fx.check(), fx.scratch());
+    let cancel = AtomicBool::new(false);
+    let job = PrJob {
+        cfg: &cfg,
+        store: &fx.store,
+        run: NO_RUN,
+        gate: &gate,
+        scratch: &scratch,
+        lang: Lang::En,
+        cancel: &cancel,
+    };
+    let notes = commit(&job, "P-1", How::Auto(fx.ctx()));
+    let en = i18n::tf(Lang::En, "mon_pr.no_run", &[("id", &"P-1")]);
+    assert!(en.contains("leader tab") && en != e, "{en}");
+    assert!(notes.iter().any(|n| n.warn && n.text == en), "{notes:?}");
+    assert_eq!(fx.state_of("P-1"), ProposalState::Waiting, "it waits");
+    let f = fx.file();
+    assert!(
+        f.pr.runs.is_empty(),
+        "no branch of its own: {:?}",
+        f.pr.runs
+    );
+    assert!(
+        !f.pr.tried.iter().any(|t| t == "P-1"),
+        "the lane still takes it"
+    );
+    // Once the leader tab's run is known the lane commits it on that run's branch.
+    fx.auto("P-1");
+    assert_eq!(fx.state_of("P-1"), ProposalState::InPr);
+    assert_eq!(fx.run(1).run, RUN);
+    assert_eq!(fx.calls("pr create").len(), 1, "{:?}", fx.argv());
+}
+
+/// [`adopt_legacy`] until it takes the run: a commit of another test may hold the work
+/// clone's lock for a while (then it waits for a later call).
+fn adopt_within(fx: &Fx, session: &str, run: &str) -> bool {
+    let end = std::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        if adopt_legacy(&fx.store, session, run).unwrap() {
+            return true;
+        }
+        if std::time::Instant::now() > end {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn pr_run(n: u32, run: &str, state: PrRunState) -> PrRun {
+    PrRun {
+        n,
+        run: run.into(),
+        branch: format!("team-rules/{n}"),
+        head: "0".repeat(40),
+        state,
+        push: PushState::default(),
+        url: None,
+        pr_refused: false,
+        commits: Vec::new(),
+    }
+}
+
+#[test]
+fn an_open_run_stored_under_the_leaders_session_goes_on_under_its_team_run() {
+    let fx = Fx::new();
+    fx.add(p1());
+    fx.auto("P-1");
+    // As a store written while runs were named by the leader's claude session holds it.
+    lock(&fx.store)
+        .update(|f| f.pr.runs[0].run = "leader:sess-1".into())
+        .unwrap();
+    // Another session's run is not this team run's.
+    assert!(!adopt_legacy(&fx.store, "sess-2", RUN).unwrap());
+    assert_eq!(fx.run(1).run, "leader:sess-1");
+    assert!(
+        adopt_within(&fx, "sess-1", RUN),
+        "the session's open run is taken over"
+    );
+    assert_eq!(fx.run(1).run, RUN);
+    assert!(
+        !adopt_legacy(&fx.store, "sess-1", RUN).unwrap(),
+        "taken once"
+    );
+    // The run's next proposal is one more commit on the same branch and pull request (AC-M2).
+    let first = fx.run(1).head;
+    fx.add(p2_other());
+    let notes = fx.auto("P-2");
+    assert!(notes.iter().all(|n| !n.warn), "{notes:?}");
+    assert_eq!(fx.file().pr.runs.len(), 1, "still one run");
+    assert_eq!(fx.run(1).commits.len(), 2);
+    assert_eq!(
+        fx.git(&fx.origin, &["rev-parse", "team-rules/1^"]),
+        first,
+        "one more commit on the same branch"
+    );
+    assert_eq!(fx.calls("pr create").len(), 1, "{:?}", fx.argv());
+}
+
+#[test]
+fn a_closed_or_already_replaced_legacy_run_is_not_taken_over() {
+    let fx = Fx::new();
+    let set = |runs: Vec<PrRun>| {
+        lock(&fx.store)
+            .update(|f| f.pr.runs = runs.clone())
+            .unwrap();
+    };
+    // Merged or closed on GitHub: the run's next proposal starts a new branch.
+    set(vec![pr_run(1, "leader:sess-1", PrRunState::Closed)]);
+    assert!(!adopt_legacy(&fx.store, "sess-1", RUN).unwrap());
+    // The team run has its own open branch already: the legacy one stays as it is.
+    set(vec![
+        pr_run(1, "leader:sess-1", PrRunState::Open),
+        pr_run(2, RUN, PrRunState::Open),
+    ]);
+    assert!(!adopt_legacy(&fx.store, "sess-1", RUN).unwrap());
+    assert_eq!(fx.run(1).run, "leader:sess-1");
+    // No session or no run: nothing to match.
+    set(vec![pr_run(1, "leader:", PrRunState::Open)]);
+    assert!(!adopt_legacy(&fx.store, "", RUN).unwrap());
+    assert!(!adopt_legacy(&fx.store, "sess-1", "").unwrap());
+    assert_eq!(fx.run(1).run, "leader:");
 }
 
 // ---------------------------------------------------------------- review MPR, fix round 1

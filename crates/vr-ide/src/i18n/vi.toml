@@ -1319,12 +1319,13 @@ pr_failed = "Giám sát: đã đẩy {branch} nhưng không mở được pull r
 no_access = "Giám sát: không đẩy được {branch} ({error}); các commit vẫn ở máy này và vr-ide không đẩy lại. Hãy đẩy bằng: {push} rồi: {pr}"
 no_access_branch = "Giám sát: không đẩy được {branch} ({error}); các commit vẫn ở máy này và vr-ide không đẩy lại. Hãy đẩy bằng: {push}"
 push_rejected = "Giám sát: không đẩy được {branch}: {branch} trong kho plugin có các commit mà nhánh này không có (bị từ chối, không phải fast-forward) và vr-ide không bao giờ ghi đè một nhánh; các commit vẫn ở máy này và vr-ide không đẩy lại ({error})"
-switched_off = "Giám sát: chưa commit đề xuất {id} vì giám sát đã bị tắt; nó vẫn chờ (hãy duyệt nó trong màn hình Giám sát để commit)"
+switched_off = "Giám sát: chưa commit đề xuất {id} vì giám sát đã bị tắt; nó vẫn chờ (hãy duyệt nó trong màn hình Monitor để commit)"
 not_in_pr = "Giám sát: đề xuất {id} chưa được commit vào nhánh pull request nào"
 revert_closed = "Giám sát: pull request của {branch} đã được gộp hoặc đóng; không thể hoàn tác đề xuất {id} ở đó"
 revert_later = "Giám sát: không thể hoàn tác đề xuất {id} khi một commit sau đổi cùng tệp ({later}); hãy hoàn tác commit đó trước"
 revert_failed = "Giám sát: chưa hoàn tác được đề xuất {id} ({error})"
 reverted = "Giám sát: đã hoàn tác đề xuất {id} trên {branch} ({commit})"
+no_run = "Giám sát: đề xuất {id} chưa được commit: không có tab trưởng nhóm nào đang mở nên chưa biết nhánh pull request của lượt chạy nhóm; nó vẫn chờ và sẽ được commit khi tab trưởng nhóm mở lại"
 
 # P4-6: the workspace grant of local claude sessions (D137: this task's own block).
 [ai_roots]

@@ -36,6 +36,13 @@ pub fn render(frame: &mut Frame, app: &mut App) {
 
 /// `render` with an explicit theme (previews draw every theme from the same state).
 pub fn render_with(frame: &mut Frame, app: &mut App, theme: &Theme) {
+    crate::links::frame_start(&app.links);
+    draw_frame(frame, app, theme);
+    // Last, over the finished frame: a link's target counts as seen only if nothing covered it.
+    crate::links::frame_end(frame.buffer_mut(), &app.links);
+}
+
+fn draw_frame(frame: &mut Frame, app: &mut App, theme: &Theme) {
     let area = frame.area();
     // Before the layout: a "highlighting is off" notice needs its row in this frame.
     app.sync_syntax();

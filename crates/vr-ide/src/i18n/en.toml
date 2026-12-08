@@ -1333,6 +1333,7 @@ revert_closed = "Monitor: the pull request of {branch} was merged or closed; pro
 revert_later = "Monitor: proposal {id} cannot be reverted while a later commit changes the same files ({later}); revert that one first"
 revert_failed = "Monitor: proposal {id} was not reverted ({error})"
 reverted = "Monitor: proposal {id} reverted on {branch} ({commit})"
+no_run = "Monitor: proposal {id} was not committed: no team leader tab is open, so its team run's pull request branch is not known; it stays waiting and is committed once the leader tab is back"
 
 # P4-6: the workspace grant of local claude sessions (D137: this task's own block).
 [ai_roots]

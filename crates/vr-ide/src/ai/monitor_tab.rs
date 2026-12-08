@@ -1149,7 +1149,7 @@ fn check(act: &Act, id: &str, dest: Option<Destination>) -> Result<Checked, Stri
     let v = match dest {
         // The base the commit lands on: the run's branch head, or origin fetched now.
         Destination::Repo => {
-            match mon_pr::validate_for_pr(&act.pr, &act.store, &act.run, &stored, &ctx)? {
+            match mon_pr::validate_for_pr(&act.pr, &act.store, &act.run, &stored, &ctx, lang)? {
                 Err(r) => return Err(invalid(&r)),
                 Ok(v) => v,
             }

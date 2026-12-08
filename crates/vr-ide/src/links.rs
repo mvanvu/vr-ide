@@ -13,13 +13,17 @@
 //!   machine; relative paths start in the folder of the foreground program of the terminal (the
 //!   shell, or the program it runs); a session on an SSH place, a terminal running an ssh session, or a
 //!   terminal whose foreground program is a remote login (`ssh`, `mosh`, ...) never opens a path
-//!   locally (AC-L3, AC-L4).
+//!   locally (AC-L3, AC-L4); nothing inside the AI accounts folder is looked at, underlined or
+//!   opened, whatever folder the pane has (SEC-16).
 //!
 //! With ctrl held, the link under the pointer is underlined (AC-L5), and an OSC 8 link whose
 //! target is not its visible text shows the target over the grid's edge row (the scheme and host
-//! whole, only the path shortened), so a link drawn as one address never opens another one
-//! unseen.
+//! whole, only the path shortened). Such a link opens only when a frame already showed that
+//! target: a ctrl+click on it otherwise shows the target and opens nothing, and the next one
+//! opens it. A ctrl press alone gives no pointer event in `--tui` (and the window sends one only
+//! when it learns of the press), so a link drawn as one address never opens another one unseen.
 
+use std::cell::{Cell, RefCell};
 use std::ffi::OsString;
 use std::os::unix::ffi::OsStringExt;
 use std::os::unix::process::CommandExt;
@@ -28,7 +32,7 @@ use std::process::Stdio;
 
 use crossterm::event::{KeyModifiers, MouseButton as MB, MouseEvent, MouseEventKind as MK};
 use ratatui::buffer::Buffer;
-use ratatui::layout::Rect;
+use ratatui::layout::{Position, Rect};
 use ratatui::style::{Modifier, Style};
 use vr_term::{Grid, LinkSpan, LinkTarget};
 
@@ -52,6 +56,54 @@ pub struct Links {
     pub(crate) pressed: Option<Pane>,
     /// The link under the pointer while ctrl is held.
     pub(crate) hover: Option<Hover>,
+    /// `hover` as it was before the mouse event being handled (`App::route_mouse` moves it
+    /// here): what the last frame showed, which a ctrl+press compares its link with.
+    pub(crate) before: Option<Hover>,
+    /// Where each pane's grid cells were drawn in the last frame (`None`: not drawn): a
+    /// modifier-only pointer update finds its pane here.
+    term_grid: Cell<Option<Rect>>,
+    ai_grid: Cell<Option<Rect>>,
+}
+
+impl Links {
+    /// Where `pane`'s grid cells were drawn in the last frame.
+    pub(crate) fn grid_rect(&self, pane: Pane) -> Option<Rect> {
+        self.grid_cell(pane).get()
+    }
+
+    fn grid_cell(&self, pane: Pane) -> &Cell<Option<Rect>> {
+        match pane {
+            Pane::Terminal => &self.term_grid,
+            Pane::Ai => &self.ai_grid,
+        }
+    }
+}
+
+/// The " → <target>" line as `underline` wrote it: checked against the finished frame.
+#[derive(Debug, Clone)]
+struct TargetLine {
+    x: u16,
+    y: u16,
+    width: u16,
+    text: String,
+}
+
+impl TargetLine {
+    /// Every cell the line wrote still holds its symbol in `buf`.
+    fn shown_in(&self, buf: &Buffer) -> bool {
+        let mut want = Buffer::empty(Rect::new(self.x, self.y, self.width, 1));
+        let (end, _) = want.set_stringn(
+            self.x,
+            self.y,
+            &self.text,
+            usize::from(self.width),
+            Style::default(),
+        );
+        (self.x..end).all(|x| {
+            let at = Position::new(x, self.y);
+            matches!((buf.cell(at), want.cell(at)), (Some(a), Some(b)) if a.symbol() == b.symbol())
+        })
+    }
 }
 
 /// An underlined link: its cells and the text they held, so a screen that changed under a
@@ -62,6 +114,11 @@ pub(crate) struct Hover {
     cells: Vec<(LinkSpan, String)>,
     /// The OSC 8 target when it is not the text drawn: drawn inside the grid by `underline`, scheme and host whole.
     target: Option<String>,
+    /// The last finished frame showed `target` whole, scheme and host included, with nothing
+    /// drawn over it (set by `frame_end`; the renderer reads `&Links`).
+    drawn: Cell<bool>,
+    /// Where `underline` wrote `target` in the frame being drawn, checked at its end.
+    line: RefCell<Option<TargetLine>>,
 }
 
 impl Hover {
@@ -70,6 +127,11 @@ impl Hover {
         self.cells
             .iter()
             .all(|(s, text)| span_text(grid, s) == *text)
+    }
+
+    /// The same link: the same pane, cells, text and target.
+    fn same(&self, other: &Hover) -> bool {
+        self.pane == other.pane && self.cells == other.cells && self.target == other.target
     }
 }
 
@@ -111,10 +173,18 @@ pub fn mouse(app: &mut App, pane: Pane, ev: &MouseEvent, grid: Rect) -> bool {
     match ev.kind {
         MK::Down(MB::Left) if ctrl => {
             app.links.pressed = None;
-            let Some((open, _)) = hit(app, pane, ev, grid) else {
+            let shown = app.links.before.take();
+            let Some((open, hover)) = hit(app, pane, ev, grid) else {
                 return false;
             };
             app.links.pressed = Some(pane);
+            // A target that differs from the text opens only after a frame showed it for
+            // this very link: this press shows it (and is used up), the next one opens it.
+            let seen = shown.is_some_and(|s| s.drawn.get() && s.same(&hover));
+            if hover.target.is_some() && !seen {
+                app.links.hover = Some(hover);
+                return true;
+            }
             app.links.hover = None;
             run(app, open);
             true
@@ -125,6 +195,8 @@ pub fn mouse(app: &mut App, pane: Pane, ev: &MouseEvent, grid: Rect) -> bool {
             false
         }
         MK::Drag(MB::Left) | MK::Up(MB::Left) if app.links.pressed == Some(pane) => {
+            // A target the press put on screen stays there for the next click.
+            app.links.hover = app.links.before.take();
             if matches!(ev.kind, MK::Up(_)) {
                 app.links.pressed = None;
             }
@@ -144,7 +216,8 @@ pub fn mouse(app: &mut App, pane: Pane, ev: &MouseEvent, grid: Rect) -> bool {
 /// does: the click never opens an address the user did not see. Inside the grid, not in a
 /// status row: an SSH session's status row shows only what vr-ide validated (SEC-S12).
 /// Called by the grid renderer before anything is drawn over the cells (the exited banner,
-/// the scrollback indicator), so every view of a terminal shows it.
+/// the scrollback indicator), so every view of a terminal shows it; whether the target stayed
+/// visible is decided by [`frame_end`] once the whole frame is drawn.
 pub(crate) fn underline(
     buf: &mut Buffer,
     area: Rect,
@@ -153,13 +226,13 @@ pub(crate) fn underline(
     grid: &Grid,
     label: Style,
 ) {
-    let Some(h) = links
-        .hover
-        .as_ref()
-        .filter(|h| h.pane == pane && h.holds(grid))
-    else {
+    links.grid_cell(pane).set(Some(area));
+    let Some(h) = links.hover.as_ref().filter(|h| h.pane == pane) else {
         return;
     };
+    if !h.holds(grid) {
+        return;
+    }
     let style = Style::new().add_modifier(Modifier::UNDERLINED);
     for (s, _) in &h.cells {
         if s.row >= usize::from(area.height) {
@@ -178,12 +251,73 @@ pub(crate) fn underline(
     let bottom = area.height - 1;
     let on_bottom = h.cells.iter().any(|(s, _)| s.row == usize::from(bottom));
     let y = area.y + if on_bottom { 0 } else { bottom };
-    let shown = fit_target(
-        &crate::ui::safe_text::sanitize(target),
-        usize::from(area.width),
-    );
-    let text = format!(" → {shown} ");
+    let (text, whole) = target_line(target, area.width);
     buf.set_stringn(area.x, y, &text, usize::from(area.width), label);
+    // A target whose scheme or host had to be cut was not shown: it can never count as seen.
+    if whole {
+        *h.line.borrow_mut() = Some(TargetLine {
+            x: area.x,
+            y,
+            width: area.width,
+            text,
+        });
+    }
+}
+
+/// Before a frame is drawn: no pane grid and no target line is known yet.
+pub(crate) fn frame_start(links: &Links) {
+    links.term_grid.set(None);
+    links.ai_grid.set(None);
+    if let Some(h) = &links.hover {
+        h.line.borrow_mut().take();
+    }
+}
+
+/// After every part of a frame is drawn (the exited banner and lines, the scrollback
+/// indicator, menus and dialogs): the hovered target counts as seen only when every cell of
+/// its line still holds what `underline` wrote there.
+pub(crate) fn frame_end(buf: &Buffer, links: &Links) {
+    if let Some(h) = &links.hover {
+        let line = h.line.borrow_mut().take();
+        h.drawn.set(line.is_some_and(|l| l.shown_in(buf)));
+    }
+}
+
+/// Marks a `Moved` that only tells of a modifier change under a still pointer (the window
+/// sends it, `vr_window::input::MODIFIERS_ONLY`): only the link hover follows it, no menu,
+/// dialog or program sees it. No real mouse event has hyper and meta together: the window
+/// maps shift, ctrl, alt and super, and terminal mouse reports carry shift, alt and ctrl.
+pub(crate) const MODIFIERS_ONLY: KeyModifiers = KeyModifiers::HYPER.union(KeyModifiers::META);
+
+#[cfg(feature = "window")]
+const _: () = assert!(MODIFIERS_ONLY.bits() == vr_window::input::MODIFIERS_ONLY.bits());
+
+/// A modifier-only pointer update (see [`MODIFIERS_ONLY`]).
+pub(crate) fn modifiers_only(ev: &MouseEvent) -> bool {
+    ev.kind == MK::Moved && ev.modifiers.contains(MODIFIERS_ONLY)
+}
+
+/// A modifier-only pointer update: with ctrl now held, the link under the pointer in the
+/// terminal or AI grid drawn there is hovered again; otherwise (and under a modal popup or a
+/// menu) nothing is. `App::route_mouse` already moved the old hover away and stops after this.
+pub(crate) fn follow_modifiers(app: &mut App, ev: &MouseEvent) {
+    let covered = app.dialog.is_some()
+        || app.folder_picker.is_some()
+        || app.palette.is_some()
+        || app.explorer.menu.is_some()
+        || app.ai.menu.is_some();
+    if covered || !ev.modifiers.contains(KeyModifiers::CONTROL) {
+        return;
+    }
+    let at = Position::new(ev.column, ev.row);
+    for pane in [Pane::Terminal, Pane::Ai] {
+        if let Some(r) = app.links.grid_rect(pane)
+            && r.contains(at)
+        {
+            app.links.hover = hit(app, pane, ev, r).map(|(_, h)| h);
+            return;
+        }
+    }
 }
 
 /// `target` cut to what fits a row of `width` cells beside the " → " marker: the scheme and host
@@ -197,16 +331,8 @@ pub(crate) fn fit_target(target: &str, width: usize) -> String {
     if cells(target) <= avail {
         return target.to_string();
     }
-    let (scheme, rest) = target
-        .split_once("://")
-        .map_or(("", target), |(s, r)| (s, r));
-    let head = if scheme.is_empty() {
-        0
-    } else {
-        scheme.len() + 3
-    };
-    let auth_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    let host_end = head + auth_end;
+    let head = head_len(target);
+    let host_end = host_end(target);
     if cells(&target[..host_end]) <= avail {
         let room = avail - cells(&target[..host_end]);
         let path = &target[host_end..];
@@ -221,6 +347,35 @@ pub(crate) fn fit_target(target: &str, width: usize) -> String {
     }
     let host = &target[head..host_end];
     format!("…{}", take_cells(host, avail.saturating_sub(1), true))
+}
+
+/// Bytes of `target`'s `scheme://` (0 without one).
+fn head_len(target: &str) -> usize {
+    target.find("://").map_or(0, |i| i + 3)
+}
+
+/// Bytes of `target`'s scheme and host (up to its path, query or fragment).
+fn host_end(target: &str) -> usize {
+    let head = head_len(target);
+    let rest = &target[head..];
+    head + rest.find(['/', '?', '#']).unwrap_or(rest.len())
+}
+
+/// The " → <target>" text `underline` draws in a row of `width` cells, or `None` when that row
+/// cannot hold the target's scheme and host whole (such a target is never counted as seen).
+#[cfg(test)]
+pub(crate) fn target_text(target: &str, width: u16) -> Option<String> {
+    let (text, whole) = target_line(target, width);
+    whole.then_some(text)
+}
+
+/// The " → <target>" text for a row of `width` cells (the target cleaned of what the screen
+/// must not show), and whether it holds the scheme and host whole.
+fn target_line(target: &str, width: u16) -> (String, bool) {
+    let target = crate::ui::safe_text::sanitize(target);
+    let shown = fit_target(&target, usize::from(width));
+    let whole = shown.starts_with(&target[..host_end(&target)]);
+    (format!(" → {shown} "), whole)
 }
 
 /// The longest start (or end, when `from_end`) of `s` within `max` cells.
@@ -276,6 +431,8 @@ fn hit(app: &App, pane: Pane, ev: &MouseEvent, area: Rect) -> Option<(Open, Hove
             pane,
             cells,
             target,
+            drawn: Cell::new(false),
+            line: RefCell::new(None),
         },
     ))
 }
@@ -300,6 +457,25 @@ fn span_text(grid: &Grid, s: &LinkSpan) -> String {
 pub(crate) struct Local {
     pub(crate) base: PathBuf,
     pub(crate) roots: Vec<PathBuf>,
+    /// The AI accounts folder as written and as resolved: no path under it is looked at, even
+    /// under a root that holds it (`$HOME`) (SEC-16).
+    pub(crate) accounts: Vec<PathBuf>,
+}
+
+/// The accounts folder of the window's state folder (the one `slash::in_accounts` guards), as
+/// written and, when it exists, as resolved.
+fn accounts_of(app: &App) -> Vec<PathBuf> {
+    let state = app
+        .ai
+        .state_dir
+        .clone()
+        .unwrap_or_else(vr_config::state_dir);
+    let dir = lexical(&crate::ai::accounts::accounts_dir(&state));
+    // place: local-state (vr-ide's own accounts folder, resolved, never entered)
+    let real = dir.canonicalize().ok();
+    let mut out = vec![dir];
+    out.extend(real);
+    out
 }
 
 fn local_of(app: &App, pane: Pane) -> Option<Local> {
@@ -331,7 +507,11 @@ fn local_of(app: &App, pane: Pane) -> Option<Local> {
                     .or_else(|| tab.cwd.clone())
                     .or_else(|| roots.first().cloned())?,
             };
-            Some(Local { base, roots })
+            Some(Local {
+                base,
+                roots,
+                accounts: accounts_of(app),
+            })
         }
         Pane::Ai => {
             let s = app.ai.active_session()?;
@@ -341,6 +521,7 @@ fn local_of(app: &App, pane: Pane) -> Option<Local> {
             Some(Local {
                 base: s.root.clone(),
                 roots: vec![s.root.clone()],
+                accounts: accounts_of(app),
             })
         }
     }
@@ -361,8 +542,7 @@ pub(crate) fn resolve(
                 return Some(Open::Url(uri.clone()));
             }
             let path = file_uri_path(uri, host)?;
-            let local = local?;
-            let path = local_file(&path, &local.base, &local.roots)?;
+            let path = local_file(&path, local?)?;
             Some(Open::File {
                 path,
                 line: None,
@@ -370,8 +550,7 @@ pub(crate) fn resolve(
             })
         }
         LinkTarget::Path { path, line, col } => {
-            let local = local?;
-            let path = local_file(Path::new(path), &local.base, &local.roots)?;
+            let path = local_file(Path::new(path), local?)?;
             Some(Open::File {
                 path,
                 line: *line,
@@ -471,26 +650,37 @@ fn percent_decode(s: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// `raw` (relative to `base` unless absolute) when it is an existing regular file whose real
-/// path is under the real path of one of `roots`. Returns the path as written, cleaned of `.`
-/// and `..`, when that names the same file, else the real path: what opens is always the file
-/// that was checked. `~` is not expanded.
-pub(crate) fn local_file(raw: &Path, base: &Path, roots: &[PathBuf]) -> Option<PathBuf> {
+/// `raw` (relative to `local.base` unless absolute) when it is an existing regular file whose
+/// real path is under the real path of one of `local.roots` and not in the accounts folder.
+/// Returns the path as written, cleaned of `.` and `..`, when that names the same file, else
+/// the real path: what opens is always the file that was checked. `~` is not expanded.
+pub(crate) fn local_file(raw: &Path, local: &Local) -> Option<PathBuf> {
     if raw.as_os_str().is_empty() || raw.starts_with("~") {
         return None;
     }
     let joined = if raw.is_absolute() {
         raw.to_path_buf()
     } else {
-        base.join(raw)
+        local.base.join(raw)
     };
+    let private = |p: &Path| local.accounts.iter().any(|a| p.starts_with(a));
+    // A path written into the accounts folder is refused before the disk is asked anything.
+    let clean = lexical(&joined);
+    if private(&clean) {
+        return None;
+    }
     // place: local (only a pane whose program runs here has a `Local`)
     let real = std::fs::canonicalize(&joined).ok()?;
+    // A link or `..` that leads into it: refused before the file itself is looked at.
+    if private(&real) {
+        return None;
+    }
     // place: local (the file just resolved on this disk)
     if !std::fs::metadata(&real).ok()?.is_file() {
         return None;
     }
-    let inside = roots
+    let inside = local
+        .roots
         .iter()
         // place: local (the pane's folders on this disk)
         .filter_map(|r| std::fs::canonicalize(r).ok())
@@ -498,7 +688,6 @@ pub(crate) fn local_file(raw: &Path, base: &Path, roots: &[PathBuf]) -> Option<P
     if !inside {
         return None;
     }
-    let clean = lexical(&joined);
     // place: local (the same file, written as the user wrote it)
     if std::fs::canonicalize(&clean).ok().as_ref() == Some(&real) {
         Some(clean)
@@ -534,6 +723,11 @@ fn run(app: &mut App, open: Open) {
     match open {
         Open::Url(url) => open_url(app, &url),
         Open::File { path, line, col } => {
+            // The W1 guard as well: `resolve` already refused it, this keeps any later caller
+            // of `run` from opening an account's files (SEC-16).
+            if crate::commands::slash::in_accounts(app, &path) {
+                return;
+            }
             if let Err(e) = app.open_path(&path) {
                 app.error(e.to_string());
                 return;
