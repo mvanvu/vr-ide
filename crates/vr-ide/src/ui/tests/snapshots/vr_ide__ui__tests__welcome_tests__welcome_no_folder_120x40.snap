@@ -1,5 +1,6 @@
 ---
 source: crates/vr-ide/src/ui/tests/welcome_tests.rs
+assertion_line: 726
 expression: t.backend()
 ---
 "                                                                                                                        "
@@ -16,7 +17,7 @@ expression: t.backend()
 "  ctrl+`  Terminal     f12     AI panel                   │ C0 ████████░░░░░░░░░░░░  42%  C1 ████░░░░░░░░░░░░░░░░  18%  "
 "  ctrl+q  Quit                                            │ C2 █████████████░░░░░░░  63%  C3 ██░░░░░░░░░░░░░░░░░░   9%  "
 "                                                          │ C4 ██████████████████░░  88%  C5 ██████░░░░░░░░░░░░░░  31%  "
-"  CALENDAR                                Tháng 1 · 2025  │ C6 ████░░░░░░░░░░░░░░░░  22%  C7 ███████░░░░░░░░░░░░░  37%  "
+"  CALENDAR                            ‹ Tháng 1 · 2025 ›  │ C6 ████░░░░░░░░░░░░░░░░  22%  C7 ███████░░░░░░░░░░░░░  37%  "
 "  ▄█       Thứ Tư                     │ Ngày   Canh Ngọ   │                                                             "
 "   █       Dương lịch 01/01/2025      │ Tháng  Đinh Sửu   │ RAM ██████████████████████░░░░░░░░░░░░░░ 9.4/15.5 GiB  61%  "
 "  ▄█▄      Âm lịch 2/12               │ Năm    Giáp Thìn  │ SWP █████░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░  0.3/2.0 GiB  15%  "

@@ -1,5 +1,6 @@
 ---
 source: crates/vr-ide/src/ui/tests/welcome_tests.rs
+assertion_line: 596
 expression: t.backend()
 ---
 " shop, web, docs                                                                "
@@ -18,7 +19,7 @@ expression: t.backend()
 "  ctrl+e  Explorer                      │ CPU                             1.2%  "
 "  ctrl+o  Open file                     │ RSS                           48 MiB  "
 "  ctrl+`  Terminal                      │                                       "
-"  f12     AI panel                      │ CALENDAR              Tháng 1 · 2025  "
+"  f12     AI panel                      │ CALENDAR          ‹ Tháng 1 · 2025 ›  "
 "  ctrl+q  Quit                          │ Thứ Tư 01/01/2025 · Âm lịch 2/12      "
 "                                        │ Ngày Canh Ngọ · Tháng Đinh Sửu        "
 "  WORKSPACES ─────────────────────────  │  T2   T3   T4   T5   T6   T7   CN     "

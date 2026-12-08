@@ -1,5 +1,6 @@
 ---
 source: crates/vr-ide/src/ui/tests/i18n_view_tests.rs
+assertion_line: 210
 expression: t.backend()
 ---
 " /home/user/DEV/shop                                                                                                    "
@@ -15,7 +16,7 @@ expression: t.backend()
 "  ctrl+`  Dòng lệnh     f12     Khung AI                  │                                                             "
 "  ctrl+q  Thoát                                           │ C0 ████████░░░░░░░░░░░░  42%  C1 ████░░░░░░░░░░░░░░░░  18%  "
 "                                                          │ C2 █████████████░░░░░░░  63%  C3 ██░░░░░░░░░░░░░░░░░░   9%  "
-"  CALENDAR                                Tháng 1 · 2025  │ C4 ██████████████████░░  88%  C5 ██████░░░░░░░░░░░░░░  31%  "
+"  CALENDAR                            ‹ Tháng 1 · 2025 ›  │ C4 ██████████████████░░  88%  C5 ██████░░░░░░░░░░░░░░  31%  "
 "  ▄█       Thứ Tư                     │ Ngày   Canh Ngọ   │ C6 ████░░░░░░░░░░░░░░░░  22%  C7 ███████░░░░░░░░░░░░░  37%  "
 "   █       Dương lịch 01/01/2025      │ Tháng  Đinh Sửu   │                                                             "
 "  ▄█▄      Âm lịch 2/12               │ Năm    Giáp Thìn  │ RAM ██████████████████████░░░░░░░░░░░░░░ 9.4/15.5 GiB  61%  "

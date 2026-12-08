@@ -1,5 +1,6 @@
 ---
 source: crates/vr-ide/src/ui/tests/welcome_tests.rs
+assertion_line: 1163
 expression: t.backend()
 ---
 " /home/user/DEV/shop                                                                                                    "
@@ -29,7 +30,7 @@ expression: t.backend()
 "                                                          │ CPU ▃▅▃▂▂▃▅▃▃▄▅▄▃▄▅▃▃▃▄▂▅▅▅▃▂▅▂▃▂▅▅▃▅▄▄▅▃▅▅▂▃▂▅▂▃▅▅▅  1.2%  "
 "                                                          │ RSS                                    48 MiB  0.3% of RAM  "
 "                                                          │                                                             "
-"                                                          │ CALENDAR                                   Tháng 11 · 2026  "
+"                                                          │ CALENDAR                               ‹ Tháng 11 · 2026 ›  "
 "                                                          │ Thứ Bảy 28/11/2026 · Âm lịch 20/10 · Ngày Bính Ngọ          "
 "                                                          │ Tháng Kỷ Hợi · Năm Bính Ngọ                                 "
 "                                                          │  T2   T3   T4   T5   T6   T7   CN                           "

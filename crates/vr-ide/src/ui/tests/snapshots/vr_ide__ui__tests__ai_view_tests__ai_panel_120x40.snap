@@ -1,5 +1,6 @@
 ---
 source: crates/vr-ide/src/ui/tests/ai_view_tests.rs
+assertion_line: 123
 expression: t.backend()
 ---
 " /home/user/DEV/vr-ide                                                  │ 1 claude x  2 claude@work ◆  3 codex shop   + "
@@ -18,7 +19,7 @@ expression: t.backend()
 "  f12     AI panel                  │ CPU                            —  │                                               "
 "  ctrl+q  Quit                      │ RSS                            —  │                                               "
 "                                    │                                   │                                               "
-"                                    │ CALENDAR          Tháng 1 · 2025  │                                               "
+"                                    │ CALENDAR      ‹ Tháng 1 · 2025 ›  │                                               "
 "                                    │ Thứ Tư 01/01/2025 · Âm lịch 2/12  │                                               "
 "                                    │ Ngày Canh Ngọ · Tháng Đinh Sửu    │                                               "
 "                                    │  T2  T3  T4  T5  T6  T7  CN       │                                               "

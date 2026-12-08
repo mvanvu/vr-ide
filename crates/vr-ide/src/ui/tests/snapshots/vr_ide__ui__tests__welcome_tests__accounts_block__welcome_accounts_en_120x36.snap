@@ -1,5 +1,6 @@
 ---
 source: crates/vr-ide/src/ui/tests/welcome_tests.rs
+assertion_line: 2611
 expression: t.backend()
 ---
 " /home/user/DEV/shop                                                                                                    "
@@ -29,7 +30,7 @@ expression: t.backend()
 "  ▶ claude       5h 63% →15:00   wk 41% →Dec 2 15:10      │ CPU ▃▅▃▂▂▃▅▃▃▄▅▄▃▄▅▃▃▃▄▂▅▅▅▃▂▅▂▃▂▅▅▃▅▄▄▅▃▅▅▂▃▂▅▂▃▅▅▅  1.2%  "
 "  · codex@team   login needed                             │ RSS                                    48 MiB  0.3% of RAM  "
 "  · claude@work  limited until 17:20                      │                                                             "
-"  · codex        signed in · usage not reported           │ CALENDAR                                   Tháng 11 · 2026  "
+"  · codex        signed in · usage not reported           │ CALENDAR                               ‹ Tháng 11 · 2026 ›  "
 "                                                          │ Thứ Bảy 28/11/2026 · Âm lịch 20/10 · Ngày Bính Ngọ          "
 "                                                          │ Tháng Kỷ Hợi · Năm Bính Ngọ                                 "
 "                                                          │  T2   T3   T4   T5   T6   T7   CN                           "

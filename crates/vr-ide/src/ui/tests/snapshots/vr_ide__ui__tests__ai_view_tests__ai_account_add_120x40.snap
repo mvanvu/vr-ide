@@ -1,5 +1,6 @@
 ---
 source: crates/vr-ide/src/ui/tests/ai_view_tests.rs
+assertion_line: 123
 expression: t.backend()
 ---
 " /home/user/DEV/vr-ide                                                  │ 1 claude  2 claude@work ◆  3 new x            "
@@ -18,7 +19,7 @@ expression: t.backend()
 "  f12     AI panel                  │ CPU                            —  │ Not on PATH: aider, cursor-agent              "
 "  ctrl+q  Quit                      │ RSS                            —  │ (ai_tools in settings)                        "
 "                                    │                                   │                                               "
-"  ACCOUNTS ───────────────────── 2  │ CALENDAR          Tháng 1 · 2025  │                                               "
+"  ACCOUNTS ───────────────────── 2  │ CALENDAR      ‹ Tháng 1 · 2025 ›  │                                               "
 "  · claude@old-team  not used yet   │ Thứ Tư 01/01/2025 · Âm lịch 2/12  │                                               "
 "  · claude@work      not used yet   │ Ngày Canh Ngọ · Tháng Đinh Sửu    │                                               "
 "                                    │  T2  T3  T4  T5  T6  T7  CN       │                                               "
