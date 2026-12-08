@@ -1463,17 +1463,38 @@ fn page_rows_needed_bordered(date: Date) -> u16 {
     1 + 3 + 1 + 3 * weeks_in(date) + 1 + 1
 }
 
-/// Whether the page draws thin-bordered day cells (D-WS2-13): the column fits the grid and the
-/// rows hold it; otherwise the plain grid (the density rule).
-fn use_bordered(width: u16, rows: u16, date: Date) -> bool {
-    width >= BOX_WIDTH && rows >= page_rows_needed_bordered(date)
+/// Content rows of a page (everything but its grid): the rows with ink, the grid's own rows
+/// (`grid_ink`) taken off. Blank rows are spacing, not content.
+fn content_rows(lines: &[CalLine], grid_ink: usize) -> usize {
+    let ink = lines
+        .iter()
+        .filter(|l| {
+            l.left
+                .iter()
+                .any(|(s, _)| s.chars().any(|c| !" ▄▀".contains(c)))
+        })
+        .count();
+    ink.saturating_sub(grid_ink)
 }
 
-/// Rows of the whole page of the design image, every row of its rhythm included, at width `w`;
-/// the bordered grid (two rows taller) counts when the page would be bordered.
+/// Whether the page draws thin-bordered day cells (D-WS2-13, density rule): the column fits the
+/// grid, the rows hold it, and in those rows the page still shows every content row (facts,
+/// legend, notices) the plain grid shows; decoration never pushes content out.
+fn use_bordered(width: u16, rows: u16, day: &Day, date: Date, lang: Lang, p: &Palette) -> bool {
+    if width < BOX_WIDTH || rows < page_rows_needed_bordered(date) {
+        return false;
+    }
+    let weeks = usize::from(weeks_in(date));
+    let plain = page_lines_in(day, date, width, usize::from(rows), lang, false, p);
+    let bordered = page_lines_in(day, date, width, usize::from(rows), lang, true, p);
+    content_rows(&bordered, 3 * weeks + 1) >= content_rows(&plain, 2 * weeks)
+}
+
+/// Rows of the whole page of the design image, every row of its rhythm included, at width `w`,
+/// in the plain grid: the rows from which the page shows all (the bordered form takes over
+/// only when it shows as much).
 fn page_full_rows(day: &Day, date: Date, w: u16, p: &Palette) -> u16 {
-    let bordered = use_bordered(w, u16::MAX, date);
-    let (units, _, top) = page_units_in(day, date, w, Lang::Vi, bordered, p);
+    let (units, _, top) = page_units_in(day, date, w, Lang::Vi, false, p);
     let (_, lines) = take_units(&units, top, usize::MAX);
     lines.len() as u16
 }
@@ -1504,7 +1525,7 @@ pub(super) fn left_bottom(pen: &mut Pen, row: u16, lang: Lang, p: &Palette) -> b
     if pen.width < PAGE_MIN_WIDTH || rows < page_rows_needed(date) {
         return false;
     }
-    let bordered = use_bordered(pen.width, rows, date);
+    let bordered = use_bordered(pen.width, rows, &day, date, lang, p);
     let lines = page_lines_in(&day, date, pen.width, usize::from(rows), lang, bordered, p);
     for (i, line) in lines.iter().enumerate() {
         cal_line(pen, row + i as u16, line);
@@ -2142,8 +2163,9 @@ mod tests {
                 .count()
         };
         let has = |l: &[String], needle: &str| l.iter().any(|r| r.contains(needle));
-        // The whole image: 57 rows plain, 59 with the bordered grid the page picks at 54 columns.
-        assert_eq!(page_full_rows(&day, date, 54, &p), 59);
+        // The whole image: 57 rows plain (the bordered grid, two rows more, takes over only when it
+        // shows as much), 59 with the bordered grid.
+        assert_eq!(page_full_rows(&day, date, 54, &p), 57);
         assert_eq!(
             page_lines_in(&day, date, 54, 59, Lang::Vi, true, &p).len(),
             59
@@ -2249,12 +2271,57 @@ mod tests {
             assert_eq!(weeks_in(date), weeks, "{date:?}");
             let edge = 3 * weeks + 7;
             assert_eq!(page_rows_needed_bordered(date), edge);
-            assert!(!use_bordered(54, edge - 1, date), "{date:?}");
-            assert!(use_bordered(54, edge, date), "{date:?}");
-            assert!(!use_bordered(BOX_WIDTH - 1, edge + 10, date), "{date:?}");
-            assert!(use_bordered(BOX_WIDTH, edge, date), "{date:?}");
+            let day = almanac_day(date).unwrap();
+            let p = palette();
+            let b = |w, rows| use_bordered(w, rows, &day, date, Lang::Vi, &p);
+            assert!(!b(54, edge - 1), "{date:?}");
+            assert!(!b(BOX_WIDTH - 1, 90), "{date:?}");
         }
         assert_eq!(page_rows_needed_bordered((2026, 8, 1)), 25);
+    }
+
+    #[test]
+    fn the_bordered_page_never_drops_a_content_row_the_plain_page_shows() {
+        let p = palette();
+        let ink = |lines: &[CalLine], needle: &str| lines.iter().any(|l| text(l).contains(needle));
+        for date in [(2026, 12, 1), (2026, 11, 1), (2027, 2, 1)] {
+            let day = almanac_day(date).expect("almanac date");
+            let mut bordered_rows = 0;
+            let mut plain_with_more = 0;
+            for rows in 18..=70u16 {
+                let n = usize::from(rows);
+                let plain = page_lines_in(&day, date, 54, n, Lang::Vi, false, &p);
+                if use_bordered(54, rows, &day, date, Lang::Vi, &p) {
+                    bordered_rows += 1;
+                    let b = page_lines_in(&day, date, 54, n, Lang::Vi, true, &p);
+                    for needle in [
+                        "Hỷ thần",
+                        "Tài thần",
+                        "Sao",
+                        "Tiết",
+                        "Trực",
+                        "Xung tuổi",
+                        "trăng",
+                    ] {
+                        assert_eq!(
+                            ink(&b, needle),
+                            ink(&plain, needle),
+                            "{date:?} {rows} {needle}"
+                        );
+                    }
+                    assert!(
+                        content_rows(&b, 3 * usize::from(weeks_in(date)) + 1)
+                            >= content_rows(&plain, 2 * usize::from(weeks_in(date)))
+                    );
+                } else if rows >= page_rows_needed_bordered(date) {
+                    plain_with_more += 1;
+                }
+            }
+            // Tall pages are bordered; the rows where the grid would cost content stay plain.
+            assert!(bordered_rows > 0, "{date:?}");
+            assert!(plain_with_more > 0, "{date:?}");
+            assert!(use_bordered(54, 70, &day, date, Lang::Vi, &p), "{date:?}");
+        }
     }
 
     #[test]
