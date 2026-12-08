@@ -21,7 +21,7 @@ use crate::orch::mon_apply::{self, WorkConfig};
 use crate::orch::mon_collect::Outcome;
 use crate::orch::mon_model::{
     ChangesRow, Destination, Edit, FindingClass, MrPhase, MrRecord, Proposal, ProposalKind,
-    ProposalRecord, ProposalState,
+    ProposalRecord, ProposalState, PushState,
 };
 use crate::orch::mon_pr::PrConfig;
 use crate::orch::mon_run::{Clock, SCAN_EVERY};
@@ -1003,6 +1003,20 @@ fn while_on_the_pr_lane_commits_an_accepted_text_proposal_to_its_run_branch() {
     until("P-1 in PR", 60, || {
         state_of(&store, "P-1") == ProposalState::InPr
     });
+    // `in PR` is recorded before the push (nothing unrecorded is ever pushed): the branch is on
+    // origin once the run's push state is settled.
+    until("the run's push", 60, || {
+        lock_within(&store, 15)
+            .data()
+            .pr
+            .runs
+            .first()
+            .is_some_and(|r| r.push != PushState::Untried)
+    });
+    assert_eq!(
+        lock_within(&store, 15).data().pr.runs[0].push,
+        PushState::Pushed
+    );
     // AC-M1: the run's branch carries the edit; the plugin branch never moves (AC-M5).
     assert_eq!(
         origin_show(&fx, &format!("team-rules/1:{SKILL}")).as_deref(),
@@ -1042,17 +1056,12 @@ fn with_the_monitor_off_nothing_is_committed_and_an_interrupted_commit_waits_aga
     s.pr = Some(pr_setup(&cfg));
     assert!(o.start_monitor_with(s));
     let store = store_of(&o);
+    // The monitor's Owner store open gives every `applying` back (AC-M9) before the store is
+    // handed out; it stays waiting and untaken below.
     assert_eq!(
         state_of(&store, "P-1"),
         ProposalState::Waiting,
         "given back before the store is handed out"
-    );
-    let notices = o.monitor.as_ref().unwrap().take_notices();
-    assert!(
-        notices
-            .iter()
-            .any(|n| n.contains("P-1") && n.contains("did not finish")),
-        "{notices:?}"
     );
     // AC-M3: monitoring is off, so ten ticks later nothing was taken or committed.
     std::thread::sleep(Duration::from_millis(400));

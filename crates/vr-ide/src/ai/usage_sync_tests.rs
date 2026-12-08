@@ -315,7 +315,7 @@ fn a_reading_ten_minutes_old_shows_its_time_everywhere() {
     let when = usage::reset_clock(now - 1200, now, Zone::local());
     let label = |app: &App| crate::ui::ai_view::tab_bar(app, 200).tabs[0].label.clone();
     assert!(
-        label(&e.app).contains(&format!("30% @{when}")),
+        label(&e.app).contains(&format!("30% ({when})")),
         "{}",
         label(&e.app)
     );
@@ -332,7 +332,9 @@ fn a_reading_ten_minutes_old_shows_its_time_everywhere() {
     other_window_reports(&e.state, "claude/work", 45.0, 31.0, now - 5);
     e.app.ai.usage_sync.next_read = None;
     assert!(tick(&mut e.app, Instant::now()));
-    assert!(!label(&e.app).contains('@'), "{}", label(&e.app));
+    // The account keeps its `@` (`claude@work`); only the time in parentheses goes.
+    assert!(label(&e.app).contains("claude@work"), "{}", label(&e.app));
+    assert!(!label(&e.app).contains('('), "{}", label(&e.app));
     crate::ai::tab_menu::open(&mut e.app, 0, (0, 0));
     let rows = &e.app.ai.menu.as_ref().unwrap().rows;
     assert!(
@@ -340,4 +342,35 @@ fn a_reading_ten_minutes_old_shows_its_time_everywhere() {
             .iter()
             .any(|r| matches!(r, Row::Info(t) if t.starts_with("as of")))
     );
+}
+
+/// SEC-R19, D160: a window whose claude runs on an SSH place never opens the local account
+/// state: no read starts, so nothing reaches the server session. A LOCAL session added beside
+/// it reads the state on the next pass and takes the account's record as before.
+#[test]
+fn a_window_with_only_ssh_sessions_reads_no_local_state() {
+    let mut e = setup(&["work"]);
+    let now = usage::now_secs();
+    other_window_reports(&e.state, "claude/work", 40.0, 30.0, now - 60);
+    let server = e.app.places.test_add("bob@devbox");
+    e.app.ai.sessions.push(session("claude", Some("work")));
+    e.app.ai.sessions[0].tab.set_place(server);
+    let t = Instant::now();
+    assert!(!tick(&mut e.app, t));
+    assert!(!tick(&mut e.app, t + GAP));
+    assert!(e.app.ai.usage_sync.pending.is_none(), "no read started");
+    assert!(e.app.ai.usage_sync.next_read.is_none(), "no read started");
+    assert!(e.app.ai.usage_sync.shared.is_empty());
+    assert_eq!(e.app.ai.sessions[0].usage, None);
+    e.app.ai.sessions.push(session("claude", Some("work")));
+    assert!(tick(&mut e.app, t + GAP));
+    assert_eq!(
+        e.app.ai.sessions[1]
+            .usage
+            .as_ref()
+            .and_then(|u| u.five_hour),
+        window(40.0, now - 60 + 3600),
+        "the LOCAL session takes the record"
+    );
+    assert_eq!(e.app.ai.sessions[0].usage, None, "the server session never");
 }

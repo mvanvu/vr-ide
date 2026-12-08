@@ -775,13 +775,15 @@ into `+N`; a tab at 90 % or more then shows `!` after its number (`2!`), in the 
   limited for an hour, unless claude reports it under 100 % before then.
 - Usage is per account, whichever session reported it. Each report is kept with the time it was
   read in vr-ide's account state, shared by every vr-ide window; each window reads it back every
-  10 seconds, off the UI thread. A tab whose own last report is older than its account's newest
-  reading, from another tab or another vr-ide window on the same account, shows that reading
+  10 seconds, off the UI thread, while it has a local session (a window whose sessions all run
+  on SSH workspaces never opens this machine's account state). A tab whose own last report is
+  older than its account's newest reading, from another tab or another vr-ide window on the
+  same account, shows that reading
   (and `/ai usage` says it), the tab menu and the welcome screen's accounts list show the
   newest reading of each account, and the automatic switch reads the same shared state, as it
   stands then, when it picks the next account. A reading ten minutes
   old or more carries its time wherever it is shown (`as of 14:05`; in the tab label
-  `5h 42% wk 87% @14:05`); a window whose reset has passed reads as reset,
+  `5h 42% wk 87% (14:05)`); a window whose reset has passed reads as reset,
   never as its old percent.
 - Only sessions vr-ide starts report. claude gives its usage only to a status-line command named
   in its settings, its statusLine JSON does not say which account it is, and claude documents no
