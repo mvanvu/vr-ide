@@ -443,6 +443,7 @@ impl<H: WindowHandler> ApplicationHandler for Runner<'_, H> {
                     live.events.push(Event::Mouse(m));
                 }
             }
+            WindowEvent::CursorLeft { .. } => live.mouse.left(),
             WindowEvent::MouseInput { state, button, .. } => {
                 if let Some(m) = live.mouse.button(button, state, live.mods) {
                     live.events.push(Event::Mouse(m));

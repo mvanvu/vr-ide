@@ -1,6 +1,6 @@
 //! Pointer events in physical pixels → crossterm mouse events on the cell grid.
 
-use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use winit::event::{ElementState, MouseButton as WinitButton, MouseScrollDelta};
 use winit::keyboard::ModifiersState;
 
@@ -9,6 +9,12 @@ use crate::GridLayout;
 
 /// Most wheel steps sent for one winit event; a bogus delta must not flood the app.
 const MAX_STEPS: u32 = 100;
+
+/// Set (hyper and meta together) on the `Moved` of [`MouseInput::modifiers_changed`]: a modifier
+/// change under a still pointer, not a motion. No real pointer event carries them ([`modifiers`]
+/// maps shift, ctrl, alt and super), so the app tells it apart and lets only its link hover
+/// follow it (vr-ide `links::MODIFIERS_ONLY`, checked equal at compile time).
+pub const MODIFIERS_ONLY: KeyModifiers = KeyModifiers::HYPER.union(KeyModifiers::META);
 
 /// The cell under a pixel (physical px, may lie outside the window while dragging), clamped to
 /// the grid: padding and anything beyond the edges map to the nearest edge cell.
@@ -37,6 +43,9 @@ pub struct MouseInput {
     held: Vec<MouseButton>,
     /// Wheel motion not yet sent, in lines (x, y).
     wheel: (f64, f64),
+    /// The pointer left the window (`CursorLeft`) and has not moved over it since. `cell` is
+    /// kept: a release after a drag out of the window still lands on its last cell.
+    outside: bool,
 }
 
 impl MouseInput {
@@ -59,6 +68,7 @@ impl MouseInput {
         y: f64,
         mods: ModifiersState,
     ) -> Option<MouseEvent> {
+        self.outside = false;
         let cell = cell_at_clamped(layout, x, y);
         if self.cell == Some(cell) {
             return None;
@@ -96,19 +106,27 @@ impl MouseInput {
         Some(event(kind, self.cell?, mods))
     }
 
-    /// `ModifiersChanged`: a `Moved` at the pointer's cell when ctrl went down or up with no
-    /// button held, so what ctrl shows under a still pointer (a link's underline and target)
-    /// follows the key and not only the next motion.
+    /// `ModifiersChanged`: a `Moved` marked [`MODIFIERS_ONLY`] at the pointer's cell when ctrl
+    /// went down or up with the pointer over the window and no button held, so what ctrl shows
+    /// under a still pointer (a link's underline and target) follows the key and not only the
+    /// next motion.
     #[must_use]
     pub fn modifiers_changed(
         &self,
         old: ModifiersState,
         new: ModifiersState,
     ) -> Option<MouseEvent> {
-        if old.control_key() == new.control_key() || !self.held.is_empty() {
+        if old.control_key() == new.control_key() || !self.held.is_empty() || self.outside {
             return None;
         }
-        Some(event(MouseEventKind::Moved, self.cell?, new))
+        let mut ev = event(MouseEventKind::Moved, self.cell?, new);
+        ev.modifiers |= MODIFIERS_ONLY;
+        Some(ev)
+    }
+
+    /// `CursorLeft`: no modifier change is reported until the pointer is over the window again.
+    pub fn left(&mut self) {
+        self.outside = true;
     }
 
     /// The window lost focus: buttons released elsewhere never reach it, so none count as held.

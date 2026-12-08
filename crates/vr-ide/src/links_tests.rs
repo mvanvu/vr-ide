@@ -9,7 +9,9 @@ use std::time::{Duration, Instant};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
-use ratatui::style::Modifier;
+use ratatui::buffer::Buffer;
+use ratatui::layout::Rect;
+use ratatui::style::{Modifier, Style};
 use vr_core::place::PlaceId;
 use vr_term::{Cell, Grid, HyperlinkRun, LinkTarget, TermStatus};
 
@@ -1063,4 +1065,171 @@ fn ctrl_hover_and_click_never_reach_an_accounts_file() {
     assert!(app.links.hover.is_none());
     click(&mut app, at, CTRL);
     assert_eq!(app.docs.len(), docs);
+}
+
+// ---- FX-L1 fix round 1 ---------------------------------------------------------------------------
+
+/// CWE-451: a script prints a disguised link and exits. The target line lands on the grid's
+/// bottom row, which the exited banner covers, so it is never seen and never opens.
+#[test]
+fn a_disguised_target_under_the_exited_banner_never_opens() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = term_fake_app(dir.path(), grid(80, 9, &[]));
+    draw(&mut app, 80, 24);
+    let area = app.layout.terminal;
+    let rows = usize::from(area.height - 1);
+    let g = disguised(
+        80,
+        rows,
+        "https://github.com/login",
+        "https://evil.example/x",
+    );
+    app.terminal.tabs[0] = TermTab::fake(g, "sh", TermStatus::Exited(0));
+    app.terminal.tabs[0].cwd = Some(dir.path().to_path_buf());
+    let t = draw(&mut app, 80, 24);
+    let at = find(&t, "github.com");
+    links::take_opened();
+    for _ in 0..3 {
+        click(&mut app, at, CTRL);
+        let t = draw(&mut app, 80, 24);
+        assert!(
+            !on_screen(&t, "evil.example"),
+            "the banner covers the target"
+        );
+    }
+    assert!(
+        links::take_opened().is_empty(),
+        "opened a target never seen"
+    );
+}
+
+/// CWE-451 in an AI session: whatever is drawn over the target line after it was written (an
+/// exited session's line when no row is left for it, the scrollback indicator), or a row too
+/// narrow for its scheme and host, leaves it unseen; the same frame uncovered lets it open.
+#[test]
+fn a_disguised_target_painted_over_or_cut_never_counts_as_seen() {
+    let dir = tempfile::tempdir().unwrap();
+    let evil = "https://evil.example/s";
+    let mut app = ai_app(
+        dir.path(),
+        disguised(100, 30, "https://github.com/login", evil),
+    );
+    let t = draw(&mut app, 120, 40);
+    let at = find(&t, "github.com");
+    links::take_opened();
+    click(&mut app, at, CTRL);
+    assert!(links::take_opened().is_empty());
+    let area = app
+        .links
+        .grid_rect(links::Pane::Ai)
+        .expect("the session grid was drawn");
+
+    // One frame: the target line written by `underline`, then `cover` drawn over the frame.
+    let frame = |app: &App, area: Rect, cover: bool| {
+        let mut buf = Buffer::empty(Rect::new(0, 0, 120, 40));
+        let g = &app.ai.sessions[0].tab.grid;
+        links::frame_start(&app.links);
+        links::underline(
+            &mut buf,
+            area,
+            &app.links,
+            links::Pane::Ai,
+            g,
+            Style::default(),
+        );
+        if cover {
+            let y = area.y + area.height - 1;
+            buf.set_stringn(area.x, y, "claude exited", 40, Style::default());
+        }
+        links::frame_end(&buf, &app.links);
+    };
+    frame(&app, area, true);
+    click(&mut app, at, CTRL);
+    assert!(
+        links::take_opened().is_empty(),
+        "the target line was covered"
+    );
+    frame(&app, Rect { width: 3, ..area }, false);
+    click(&mut app, at, CTRL);
+    assert!(links::take_opened().is_empty(), "no room for the host");
+    frame(&app, area, false);
+    click(&mut app, at, CTRL);
+    assert_eq!(links::take_opened(), vec![evil]);
+}
+
+/// CWE-451: the target line counts only with its scheme and host whole.
+#[test]
+fn a_target_whose_host_does_not_fit_is_never_counted_as_shown() {
+    let long = "https://accounts.google.com.verify.secure.login.evil-lookalike.example/a";
+    assert_eq!(links::target_text(long, 3), None);
+    assert_eq!(links::target_text(long, 30), None, "host cut");
+    let text = links::target_text(long, 80).unwrap();
+    assert!(
+        text.starts_with(
+            " → https://accounts.google.com.verify.secure.login.evil-lookalike.example/"
+        )
+    );
+    assert_eq!(links::target_text("https://e.example/p", 2), None);
+    assert_eq!(
+        links::target_text("https://e.example/a/long/path", 24).as_deref(),
+        Some(" → https://e.example/a… ")
+    );
+}
+
+/// A ctrl change under a still pointer (the window marks it modifier-only) refreshes the link
+/// hover only: an open menu keeps the row chosen from the keyboard, and a program that asked
+/// for every motion gets no report.
+#[test]
+fn a_ctrl_change_moves_no_menu_row_and_reaches_no_program() {
+    let dir = project();
+    let mut g = grid(100, 30, &["see https://example.com/m"]);
+    g.modes.mouse_reporting = true;
+    g.modes.mouse_motion = true;
+    g.modes.sgr_mouse = true;
+    let mut app = ai_app(dir.path(), g);
+    let t = draw(&mut app, 120, 40);
+    let at = find(&t, "example.com");
+    let only = |m: KeyModifiers| m | links::MODIFIERS_ONLY;
+
+    mouse(&mut app, MouseEventKind::Moved, at, only(CTRL));
+    assert!(app.links.hover.is_some(), "ctrl down: the link is hovered");
+    assert!(
+        !app.ai.sessions[0].switch.typed,
+        "a modifier change reached the program"
+    );
+    mouse(&mut app, MouseEventKind::Moved, at, only(NONE));
+    assert!(app.links.hover.is_none(), "ctrl up: hover gone");
+    assert!(!app.ai.sessions[0].switch.typed);
+    mouse(&mut app, MouseEventKind::Moved, at, NONE);
+    assert!(
+        app.ai.sessions[0].switch.typed,
+        "a real motion is the program's"
+    );
+
+    use crate::commands::explorer_menu::{Item, Menu};
+    let item = |command| Item {
+        label: "item",
+        command,
+        key: String::new(),
+        enabled: true,
+    };
+    app.explorer.menu = Some(Menu {
+        items: vec![item("explorer.rename"), item("explorer.delete")],
+        selected: 0,
+        at: (10, 10),
+        area: Rect::new(10, 10, 20, 4),
+    });
+    let on_delete = (12, 12);
+    mouse(&mut app, MouseEventKind::Moved, on_delete, only(CTRL));
+    assert_eq!(
+        app.explorer.menu.as_ref().unwrap().selected,
+        0,
+        "a ctrl press moved the menu's row"
+    );
+    mouse(&mut app, MouseEventKind::Moved, on_delete, NONE);
+    assert_eq!(
+        app.explorer.menu.as_ref().unwrap().selected,
+        1,
+        "a real move does"
+    );
 }
