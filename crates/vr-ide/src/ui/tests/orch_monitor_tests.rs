@@ -728,9 +728,12 @@ fn orch_monitor_a_proposal_in_pr_shows_its_pull_request_and_commit() {
         "the row names its commit: {shown}"
     );
     assert!(
-        shown.contains(&format!("Pull request: {URL} · commits: 1")),
+        shown.contains(&format!("Pull request #7 · commits: 1 · {URL}")),
         "{shown}"
     );
+    // At 120x40 the header still names the number and the count.
+    let mid = text(&screen(&mut app, 120, 40));
+    assert!(mid.contains("Pull request #7 · commits: 1"), "{mid}");
     // A narrow panel cuts the target path, never the commit before it.
     let narrow = text(&screen(&mut app, 140, 40));
     assert!(
@@ -752,7 +755,7 @@ fn orch_monitor_a_proposal_in_pr_shows_its_pull_request_and_commit() {
     let mut app = app_with(local, "dark");
     let shown = text(&screen(&mut app, 240, 40));
     assert!(
-        shown.contains("Pull request: team-rules/1 (local only) · commits: 1"),
+        shown.contains("Branch: team-rules/1 (local only) · commits: 1"),
         "{shown}"
     );
 
@@ -762,7 +765,7 @@ fn orch_monitor_a_proposal_in_pr_shows_its_pull_request_and_commit() {
     let mut app = app_with(branch, "dark");
     let shown = text(&screen(&mut app, 240, 40));
     assert!(
-        shown.contains("Pull request: team-rules/1 · commits: 1"),
+        shown.contains("Branch: team-rules/1 · commits: 1"),
         "{shown}"
     );
 
