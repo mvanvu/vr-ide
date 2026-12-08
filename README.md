@@ -258,11 +258,11 @@ vr-ide --session    # reopen the last session; the first time (or with none save
   only; the compact layout draws it when it has a spare row). The screen also lists the recent
   files and workspaces, the AI accounts with their usage, and a calendar card: the solar date, the
   Vietnamese lunar date with its can chi, Hoàng Đạo and the good hours, a month grid and almanac
-  notes, in Vietnamese in every UI language. Where the column is at least 50 cells wide and the
-  bordered form shows as much of the card as the plain one (a five-week month from about 120x40, a
-six-week month in a taller window), each day is a
+  notes, in Vietnamese in every UI language. Whenever the bordered grid fits (from a
+  110x33 window for a four-week month, 110x36 for five weeks and 110x39 for six), each day is a
   thin-bordered cell with the solar day above the lunar day, Sundays with a pink border and today
-  filled; smaller windows keep the plain grid. A narrow
+  filled, and almanac notes that no longer fit leave from the bottom; smaller windows keep the
+  plain grid. A narrow
   window shows a week strip instead of the grid, and what does not fit is left out from the
   bottom.
 - The **project root** is the folder the explorer shows and the one project search, "Go to File" and
