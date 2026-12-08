@@ -40,6 +40,12 @@ ssh_fullscreen = true
 # Git (M7): a dim "author, 3 days ago • subject" after the cursor line once the cursor rests
 # (uncommitted lines: "You, uncommitted").
 git_inline_blame = false
+# The most recently installed vr-ide runs: when the package (/usr/bin/vr-ide) or a source install
+# (~/.cargo/bin/vr-ide, or $CARGO_HOME/bin) was installed after the running one, vr-ide starts
+# that one instead, IDE: Reload restarts into it, and a running vr-ide says once that a newer one
+# was installed. A build run from a target folder is never switched. false: each binary runs
+# itself.
+prefer_newest_install = true
 
 # AI panel width in percent of the screen right of the explorer, 10..=90 (at least 30 columns;
 # the editor keeps 30). ctrl+f8 / ctrl+f9 in the focused panel and dragging its separator change

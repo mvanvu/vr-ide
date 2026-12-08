@@ -76,6 +76,18 @@ fn main() -> Result<()> {
             std::process::exit(2);
         }
     }
+    // The most recently installed vr-ide runs (D-WS2-25): a package or source install newer
+    // than this binary takes over with the same argv, before anything is opened or locked.
+    let prefer = vr_config::Settings::load(Some(&vr_config::config_dir().join("settings.toml")))
+        .0
+        .prefer_newest_install;
+    if let Some(target) = vr_ide::newest::start_target(prefer) {
+        let e = vr_ide::newest::exec(&target, &argv0, &args);
+        eprintln!(
+            "vr-ide: cannot start the newer install {}: {e}",
+            target.display()
+        );
+    }
     // The editor starts here: remember the binary's own file, so a remote connect after an
     // upgrade replaced it says "restart" instead of blaming the newer packaged helper (PK4).
     vr_remote::builds::note_exe_at_start();

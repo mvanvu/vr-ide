@@ -21,14 +21,21 @@
 #  2. cargo install --locked --path crates/vr-ide --root <root>, so the app carries the hashes
 #     of exactly these helpers;
 #  3. copies the helpers to <root>/share/vr-ide/server/<triple>/vr-server, where the app looks
-#     for them first.
+#     for them first;
+#  4. points the app menu at the new binary when another one shadows it: when the vr-ide.desktop
+#     entry the menu uses (the user's in $XDG_DATA_HOME/applications, else the first one in
+#     $XDG_DATA_DIRS, e.g. /usr/share/applications from the .deb) starts a different vr-ide, the
+#     new binary's own --install-desktop writes the user entry, which wins over the system one.
+#     It then names every running vr-ide of this user that is not the new build: those must be
+#     quit and started again (IDE: Reload restarts the same old binary).
 #
-# Usage: scripts/install.sh [--root <dir>] [--build-helpers | --without-helpers]
+# Usage: scripts/install.sh [--root <dir>] [--build-helpers | --without-helpers] [--no-desktop]
 #   --root <dir>        install prefix (default: $CARGO_INSTALL_ROOT, else $CARGO_HOME, else ~/.cargo)
 #   --build-helpers     build the helpers with scripts/build-server.sh (needs zig, cargo-zigbuild
 #                       and the musl targets: maintainers)
 #   --without-helpers   install the app alone; it then downloads the helper on the first SSH
 #                       connect (released versions only)
+#   --no-desktop        leave the app menu entry as it is (step 4)
 set -euo pipefail
 export LC_ALL=C
 
@@ -39,10 +46,11 @@ release_base=https://github.com/mvanvu/vr-ide/releases/download
 
 usage() {
   cat <<'EOF'
-usage: scripts/install.sh [--root <dir>] [--build-helpers | --without-helpers]
+usage: scripts/install.sh [--root <dir>] [--build-helpers | --without-helpers] [--no-desktop]
   --root <dir>       install prefix (default: $CARGO_INSTALL_ROOT, else $CARGO_HOME, else ~/.cargo)
   --build-helpers    build the remote helpers locally (needs zig and cargo-zigbuild: maintainers)
   --without-helpers  install the app alone (no remote helpers beside it)
+  --no-desktop       leave the app menu entry as it is, even when it starts another vr-ide
 EOF
 }
 
@@ -53,6 +61,7 @@ die() {
 
 root="${CARGO_INSTALL_ROOT:-${CARGO_HOME:-$HOME/.cargo}}"
 want=auto
+desktop=1
 while [ $# -gt 0 ]; do
   case "$1" in
     --root)
@@ -69,6 +78,10 @@ while [ $# -gt 0 ]; do
         exit 2
       fi
       want="${1#--}"
+      shift
+      ;;
+    --no-desktop)
+      desktop=0
       shift
       ;;
     -h | --help)
@@ -445,3 +458,122 @@ if [ -z "$staged" ]; then
 fi
 
 echo "install: vr-ide installed to $root/bin/vr-ide"
+
+# ---- step 4: the app menu and running instances must reach the new binary ----
+
+new="$root/bin/vr-ide"
+
+# The program an Exec value starts: the first token named vr-ide (the GNOME Terminal form wraps
+# it), without its quotes; a bare name is looked up on PATH as the launcher does. Prints nothing
+# when the value starts no vr-ide. Escapes are not undone: a path with a quote, backslash or %
+# compares unequal, which only makes the user entry be written again.
+exec_program() { # exec_program <Exec value>
+  local rest="$1" tok
+  while :; do
+    rest="${rest#"${rest%%[! ]*}"}"
+    [ -n "$rest" ] || return 0
+    if [ "${rest:0:1}" = '"' ]; then
+      rest="${rest:1}"
+      tok="${rest%%\"*}"
+      rest="${rest#"$tok"}"
+      rest="${rest#\"}"
+    else
+      tok="${rest%% *}"
+      rest="${rest#"$tok"}"
+    fi
+    if [ "${tok##*/}" = vr-ide ]; then
+      case "$tok" in
+        /*) printf '%s\n' "$tok" ;;
+        *) type -P -- "$tok" || true ;;
+      esac
+      return 0
+    fi
+  done
+}
+
+# The vr-ide.desktop the app menu uses, by XDG precedence: the user's, else the first system one.
+menu_entry() {
+  local d dirs=()
+  if [ -f "$data_home/applications/vr-ide.desktop" ]; then
+    printf '%s\n' "$data_home/applications/vr-ide.desktop"
+    return 0
+  fi
+  IFS=: read -r -a dirs <<<"${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
+  for d in ${dirs[@]+"${dirs[@]}"}; do
+    case "$d" in /*) ;; *) continue ;; esac
+    if [ -f "$d/applications/vr-ide.desktop" ]; then
+      printf '%s\n' "$d/applications/vr-ide.desktop"
+      return 0
+    fi
+  done
+}
+
+data_home="${XDG_DATA_HOME:-}"
+case "$data_home" in /*) ;; *) data_home="$HOME/.local/share" ;; esac
+
+menu_new=0
+if [ ! -x "$new" ]; then
+  echo "install: warning: $new is missing after the build; the app menu was not checked" >&2
+elif [ "$desktop" = 0 ]; then
+  echo "install: --no-desktop: the app menu entry was left as it is"
+else
+  entry="$(menu_entry)"
+  if [ -z "$entry" ]; then
+    echo "install: no app menu entry for vr-ide; run '$new --install-desktop' to add one"
+  else
+    line="$(grep -m 1 '^Exec=' -- "$entry" || true)"
+    prog="$(exec_program "${line#Exec=}")"
+    if [ -n "$prog" ] && [ "$prog" -ef "$new" ]; then
+      menu_new=1
+      echo "install: the app menu entry $entry already starts $new"
+    else
+      echo "install: the app menu entry $entry starts ${prog:-another program}, not $new:" \
+        "writing your own entry with '$new --install-desktop'"
+      if out="$("$new" --install-desktop 2>&1)"; then
+        menu_new=1
+        printf '%s\n' "$out" | sed 's/^/install:   /'
+      else
+        printf '%s\n' "$out" | sed 's/^/install:   /' >&2
+        echo "install: warning: the app menu still starts ${prog:-another program}; fix the" \
+          "entry named above, then run '$new --install-desktop'" >&2
+      fi
+    fi
+  fi
+fi
+if [ -x "$new" ]; then
+  term="$(type -P vr-ide || true)"
+  if [ -n "$term" ] && ! [ "$term" -ef "$new" ]; then
+    echo "install: note: 'vr-ide' typed in a terminal runs $term, which comes before" \
+      "$(dirname -- "$new") on your PATH; run $new or put its folder first" >&2
+  fi
+fi
+
+# A running vr-ide of another binary (a packaged one, or this path before cargo replaced it)
+# keeps running the old code until it is started again. Only this user's processes are read.
+# VR_INSTALL_PROC stands in for /proc in tests.
+proc="${VR_INSTALL_PROC:-/proc}"
+if [ -x "$new" ]; then
+  if [ "$menu_new" = 1 ]; then
+    how="start it again from the app menu"
+  else
+    how="start $new"
+  fi
+  for d in "$proc"/[0-9]*; do
+    [ -O "$d" ] || continue
+    [ "$(cat -- "$d/comm" 2>/dev/null)" = vr-ide ] || continue
+    exe="$(readlink -- "$d/exe" 2>/dev/null)" || continue
+    case "$exe" in
+      *" (deleted)")
+        # The build this install replaced: its reload starts the file at its path again.
+        if [ "${exe% (deleted)}" -ef "$new" ]; then
+          echo "install: vr-ide (pid ${d##*/}) still runs the build this install replaced:" \
+            "run IDE: Reload in it, or quit it and $how"
+          continue
+        fi
+        ;;
+      *) ! [ "$exe" -ef "$new" ] || continue ;;
+    esac
+    echo "install: vr-ide is running from $exe (pid ${d##*/}), not the new build: quit it and" \
+      "$how (IDE: Reload there restarts $exe)"
+  done
+fi
