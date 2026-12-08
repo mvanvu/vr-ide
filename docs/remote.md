@@ -296,7 +296,8 @@ be yours, not a link and not writable by group or others, or nothing is run.
 In this order, using the first file whose size and sha256 match the values built into the app:
 
 1. `<prefix>/share/vr-ide/server/<triple>/vr-server` next to the installed app
-   (`scripts/install.sh` puts it there), or `server/<triple>/` beside the executable;
+   (the package and `scripts/install.sh` put it there), or `server/<triple>/` beside the
+   executable;
 2. in a debug build, `dist/server/<triple>/vr-server` of the source tree;
 3. the download cache `$XDG_CACHE_HOME/vr-ide/server/…` (default `~/.cache`);
 4. a download (release builds only, and only when `remote.helper_download` is on).
@@ -310,8 +311,16 @@ need zig.
 `dist/server/<triple>/vr-server` and writes `dist/server/manifest.toml` (sha256 and size); the
 app built afterwards carries those hashes. It needs `zig` and `cargo-zigbuild`. `--check` verifies
 `dist/` against the manifests without building, `--check-binary <file>` refuses a file that is not
-a static, stripped ELF. `scripts/install.sh` runs the build when zig is there, and otherwise
-installs the app alone.
+a static, stripped ELF. `scripts/install.sh` does not build by default: it installs the prebuilt
+release helpers of its version (read out of the release `.deb`, checked against the release's
+`SHA256SUMS`, else the release files `vr-server-<triple>`), each kept only when its size and
+sha256 equal the pins in
+`crates/vr-remote/server-release.toml`, and builds only with `--build-helpers`, or, with zig and
+`cargo-zigbuild` on `PATH` (maintainers), when the version has no published helpers or when
+`git diff v<version>` over vr-server and the workspace crates it uses (derived from the
+`Cargo.toml` files, their `tests/`, `benches/` and `examples/` excluded), `Cargo.lock`,
+`Cargo.toml` and `rust-toolchain.toml` shows changes (or cannot be run).
+Without zig in that case it warns that the release helper may be older than the app.
 
 ### Downloading it
 

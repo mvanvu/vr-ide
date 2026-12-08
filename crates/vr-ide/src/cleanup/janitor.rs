@@ -334,7 +334,8 @@ pub fn size_label(bytes: u64) -> String {
     }
     let mut v = bytes as f64 / 1024.0;
     let mut u = 0;
-    while v >= 1024.0 && u + 1 < UNITS.len() {
+    // Moves up at the rounded 1000 so the label never grows past "999.9 GiB" (9 cells).
+    while (v * 10.0).round() / 10.0 >= 1000.0 && u + 1 < UNITS.len() {
         v /= 1024.0;
         u += 1;
     }

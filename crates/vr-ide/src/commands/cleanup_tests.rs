@@ -2560,14 +2560,20 @@ fn cleanup_view_clean_all_confirm_fits_narrow_widths() {
 
 /// The freed size on the title row is never cut, in any flow (running, throttled, paused,
 /// done), at any width from 30 to 120, in both languages, with counters up to 99/99, sizes up
-/// to 999.9 GiB and with or without an unmeasured item.
+/// to 999.9 GiB, the 1000-1023.9 GiB band and TiB, and with or without an unmeasured item.
 #[test]
 fn cleanup_view_title_row_never_cuts_the_freed_size() {
     use crate::commands::cleanup::freed_text;
     for lang in [Lang::En, Lang::Vi] {
         for w in [30u16, 33, 36, 40, 45, 50, 60, 80, 120] {
             for (before, total) in [(0usize, 2usize), (97, 99)] {
-                for gib in [4u64, 999] {
+                for gib in [
+                    4 * GIB,
+                    999 * GIB,
+                    1000 * GIB,
+                    1023 * GIB + GIB * 9 / 10,
+                    5 * 1024 * GIB,
+                ] {
                     for unmeasured in [false, true] {
                         for done in [false, true] {
                             for flow in [Flow::Running, Flow::Slowed, Flow::PausedInput] {
@@ -2590,7 +2596,7 @@ fn cleanup_view_title_row_never_cuts_the_freed_size() {
                                 let r = v.run[1];
                                 let waiting = v.run[2];
                                 v.groups[a.0].entries[a.1].freed =
-                                    Some(gib * GIB / (before.max(1) as u64));
+                                    Some(gib / (before.max(1) as u64));
                                 // `before` measured removed items (at least one), one removed
                                 // item that could not be measured, the running one, then the
                                 // waiting.
@@ -2634,7 +2640,7 @@ fn cleanup_view_title_row_never_cuts_the_freed_size() {
                                     unmeasured,
                                     "{want}"
                                 );
-                                if gib == 999 {
+                                if gib == 999 * GIB {
                                     assert!(want.contains("999."), "≥ 100 GiB: {want}");
                                 }
                                 let row = text(&mut app, w, 24).lines().nth(1).unwrap().to_string();
@@ -2648,5 +2654,69 @@ fn cleanup_view_title_row_never_cuts_the_freed_size() {
                 }
             }
         }
+    }
+}
+
+/// The Listed count on the title row gives way in a fixed order (with the word, without it, the
+/// name leaves the row, the size alone) and the size is never cut, at 20 to 120 columns, in both
+/// languages, from a few MiB to the TiB band.
+#[test]
+fn cleanup_view_listed_title_row_never_cuts_the_size() {
+    use crate::commands::cleanup::items_size;
+    for lang in [Lang::En, Lang::Vi] {
+        for bytes in [3u64 << 20, 4 * GIB, 999 * GIB, 1000 * GIB, 5 * 1024 * GIB] {
+            for w in 20u16..=120 {
+                let mut app = shown_view("dark");
+                app.settings.language = lang;
+                let v = app.cleanup_ui.view.as_mut().unwrap();
+                let (g, e) = v.position(0).unwrap();
+                let entry = &mut v.groups[g].entries[e];
+                entry.checked = true;
+                entry.item.bytes = bytes;
+                entry.item.up_to = true;
+                let want = items_size(lang, &v.checked());
+                let row = text(&mut app, w, 24).lines().nth(1).unwrap().to_string();
+                assert!(
+                    row.contains(&want),
+                    "{lang:?} w={w} bytes={bytes}: {want:?} not whole in\n{row}"
+                );
+            }
+        }
+    }
+}
+
+/// Done between about 52 and 66 columns: the whole sentence (with the count) shows once the name
+/// leaves the row, in both languages.
+#[test]
+fn cleanup_view_done_shows_the_whole_sentence_when_the_name_yields() {
+    for lang in [Lang::En, Lang::Vi] {
+        let mut shown = false;
+        for w in 40u16..=120 {
+            let mut app = shown_view("dark");
+            app.settings.language = lang;
+            mid_run(&mut app, &["dangling", "sha256:aa11"], Flow::Running);
+            let v = app.cleanup_ui.view.as_mut().unwrap();
+            let r = v.run[1];
+            let entry = &mut v.groups[r.0].entries[r.1];
+            entry.mark = Some(Mark::Ended(Outcome::Done));
+            entry.freed = Some(GIB);
+            v.phase = Phase::Done;
+            let freed = crate::commands::cleanup::freed_text(lang, v.freed());
+            let full = crate::i18n::tf(
+                lang,
+                "cleanup.finished",
+                &[("removed", &2), ("n", &2), ("freed", &freed)],
+            );
+            let wu = usize::from(w) - 2;
+            if full.chars().count() <= wu {
+                let row = text(&mut app, w, 24).lines().nth(1).unwrap().to_string();
+                assert!(
+                    row.contains(&full),
+                    "{lang:?} w={w}: {full:?} not in\n{row}"
+                );
+                shown = true;
+            }
+        }
+        assert!(shown);
     }
 }

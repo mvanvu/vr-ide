@@ -364,21 +364,25 @@ fn cut_before_end(b: &common::Built, check_temp: bool) {
     let helper = w.h.helper_pid();
     let up = w.h.ssh_pid();
 
-    // `up` is the host side of the channel's upstream (the fake ssh became the relay's `cat`).
-    // The helper stops reading; the save's first bytes reach the relay, the rest waits.
+    // `up` is the host side of the channel's upstream (the fake ssh became the relay's `cat`);
+    // its stdout is the FIFO to the helper. The helper stops reading; the save's first bytes
+    // reach that FIFO, the rest waits.
     common::signal(helper, Signal::STOP);
-    let r0 = common::read_bytes(up);
+    let q0 = common::queued_out(up);
     let place = w.place.clone();
     let saver = thread::spawn(move || place.save_doc(&mut doc, SaveHow::Checked));
-    // The relay can take in only what fits in the 64 KiB pipe to the stopped helper (less any
-    // bytes the helper had not read yet), plus one pending read; it was seen stopping 132 bytes
-    // past 64 KiB. Half the pipe means the save's `Write` and its first Data are past the relay.
+    // Counted where they wait, not by the relay's reads: a `cat` that splices (uutils) moves
+    // bytes without `read`, so its `rchar` never grows. The relay holds at most its stdin pipe,
+    // its own buffer or splice pipe (up to 1 MiB) and the FIFO (64 KiB, or 1 MiB once the cat
+    // enlarges it): far less than the 6 MiB. 32 KiB queued means the save's `Write` and its
+    // first Data are past the relay.
     assert!(
-        common::wait_for(T, || common::read_bytes(up) >= r0 + 32 * 1024),
-        "the save's first bytes left the client"
+        common::wait_for(T, || common::queued_out(up) >= q0 + 32 * 1024),
+        "the save's first bytes left the client: {} bytes queued to the helper, {q0} before",
+        common::queued_out(up)
     );
-    // The relay stops too, so the helper gets only what is already in the pipe to it: far less
-    // than the 6 MiB, never the `End`. It starts the write; the temp file proves it did.
+    // The relay stops too, so the helper gets only what is already in the FIFO: far less than
+    // the 6 MiB, never the `End`. It starts the write; the temp file proves it did.
     common::signal(up, Signal::STOP);
     common::signal(helper, Signal::CONT);
     assert!(

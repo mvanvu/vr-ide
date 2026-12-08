@@ -133,10 +133,12 @@ fn new_terminal(app: &mut App) {
     app.focus = crate::app::Focus::Terminal;
 }
 
-/// The server's login shell reads `$HOME`'s profile files, and the host's may start an agent or
-/// ask for a passphrase. The variable can only be set for a child process (tests share one
-/// environment and never call `set_var`), so the test runs itself again with `HOME` an empty
-/// folder. True in the parent, after the child passed: the caller returns. False in the child.
+/// A testkit server's shells already have an empty home of their own, so only a test that also
+/// starts a LOCAL terminal needs this: that shell reads the process's `$HOME` profile files, and
+/// the host's may start an agent or ask for a passphrase. The variable can only be set for a
+/// child process (tests share one environment and never call `set_var`), so the test runs
+/// itself again with `HOME` an empty folder. True in the parent, after the child passed: the
+/// caller returns. False in the child.
 fn in_clean_home(test: &str) -> bool {
     if std::env::var_os("VR_RT_CLEAN_HOME").is_some() {
         return false;
@@ -217,9 +219,6 @@ impl Clock for NoWait {
 
 #[test]
 fn remote_terminal_new_tab_runs_the_hosts_login_shell_in_the_workspace_folder() {
-    if in_clean_home("remote_terminal_new_tab_runs_the_hosts_login_shell_in_the_workspace_folder") {
-        return;
-    }
     let (_d, root) = project();
     let (mut app, s) = remote_app(&root);
     new_terminal(&mut app);
@@ -247,9 +246,6 @@ fn remote_terminal_new_tab_runs_the_hosts_login_shell_in_the_workspace_folder() 
 
 #[test]
 fn remote_terminal_without_a_folder_starts_in_the_servers_home() {
-    if in_clean_home("remote_terminal_without_a_folder_starts_in_the_servers_home") {
-        return;
-    }
     let (_d, root) = project();
     let (mut app, s) = remote_app(&root);
     // The SSH place holds no folder (S10a2: the folders are the place's, not the window's).
@@ -304,10 +300,6 @@ fn remote_terminal_server_shell_starts_in_a_home_of_its_test_server() {
 
 #[test]
 fn remote_terminal_start_waits_off_the_ui_thread_and_keeps_typing_for_the_shell() {
-    if in_clean_home("remote_terminal_start_waits_off_the_ui_thread_and_keeps_typing_for_the_shell")
-    {
-        return;
-    }
     let (_d, root) = project();
     let (mut app, s) = remote_app(&root);
     // The helper does not answer while the link is held: the start blocks in its thread.
@@ -327,9 +319,6 @@ fn remote_terminal_start_waits_off_the_ui_thread_and_keeps_typing_for_the_shell(
 
 #[test]
 fn remote_terminal_typing_paste_resize_and_colours_reach_the_server_shell() {
-    if in_clean_home("remote_terminal_typing_paste_resize_and_colours_reach_the_server_shell") {
-        return;
-    }
     let (_d, root) = project();
     let (mut app, _s) = remote_app(&root);
     new_terminal(&mut app);
@@ -376,9 +365,6 @@ fn remote_terminal_typing_paste_resize_and_colours_reach_the_server_shell() {
 
 #[test]
 fn remote_terminal_run_types_the_line_into_a_server_shell() {
-    if in_clean_home("remote_terminal_run_types_the_line_into_a_server_shell") {
-        return;
-    }
     let (_d, root) = project();
     let (mut app, _s) = remote_app(&root);
     term::type_line(&mut app, "echo run-$((2+3))", LineTarget::Active).unwrap();
@@ -393,9 +379,6 @@ fn remote_terminal_run_types_the_line_into_a_server_shell() {
 
 #[test]
 fn remote_terminal_close_ends_the_program_on_the_server() {
-    if in_clean_home("remote_terminal_close_ends_the_program_on_the_server") {
-        return;
-    }
     let (_d, root) = project();
     let (mut app, _s) = remote_app(&root);
     new_terminal(&mut app);
@@ -412,9 +395,6 @@ fn remote_terminal_close_ends_the_program_on_the_server() {
 
 #[test]
 fn remote_terminal_close_question_names_no_local_process_for_a_server_pid() {
-    if in_clean_home("remote_terminal_close_question_names_no_local_process_for_a_server_pid") {
-        return;
-    }
     let (_d, root) = project();
     let (mut app, _s) = remote_app(&root);
     new_terminal(&mut app);
@@ -438,9 +418,6 @@ fn remote_terminal_close_question_names_no_local_process_for_a_server_pid() {
 
 #[test]
 fn remote_terminal_quit_question_counts_remote_terminals() {
-    if in_clean_home("remote_terminal_quit_question_counts_remote_terminals") {
-        return;
-    }
     let (_d, root) = project();
     let (mut app, _s) = remote_app(&root);
     new_terminal(&mut app);
@@ -481,9 +458,6 @@ fn remote_terminal_quit_question_counts_only_running_remote_tabs_as_remote() {
 
 #[test]
 fn remote_terminal_a_tab_closed_while_starting_leaves_no_shell_on_the_server() {
-    if in_clean_home("remote_terminal_a_tab_closed_while_starting_leaves_no_shell_on_the_server") {
-        return;
-    }
     let (_d, root) = project();
     let (mut app, s) = remote_app(&root);
     // The start waits on the held link; the tab closes before the server answers.
@@ -509,11 +483,6 @@ fn remote_terminal_a_tab_closed_while_starting_leaves_no_shell_on_the_server() {
 #[test]
 fn remote_terminal_drop_shows_connection_lost_enter_says_not_connected_and_restarts_after_reconnect()
  {
-    if in_clean_home(
-        "remote_terminal_drop_shows_connection_lost_enter_says_not_connected_and_restarts_after_reconnect",
-    ) {
-        return;
-    }
     let (_d, root) = project();
     let sub = root.join("sub");
     std::fs::create_dir(&sub).unwrap();
@@ -604,9 +573,6 @@ fn remote_terminal_lost_tab_label_is_translated() {
 
 #[test]
 fn remote_terminal_a_start_the_server_refuses_shows_why_in_the_tab() {
-    if in_clean_home("remote_terminal_a_start_the_server_refuses_shows_why_in_the_tab") {
-        return;
-    }
     let (_d, root) = project();
     let (mut app, _s) = remote_app(&root);
     let gone = root.join("gone");
@@ -644,9 +610,6 @@ fn remote_terminal_while_disconnected_no_tab_is_started() {
 
 #[test]
 fn remote_terminal_session_snapshot_keeps_no_server_folder() {
-    if in_clean_home("remote_terminal_session_snapshot_keeps_no_server_folder") {
-        return;
-    }
     let (_d, root) = project();
     let (mut app, _s) = remote_app(&root);
     new_terminal(&mut app);
@@ -662,9 +625,6 @@ fn remote_terminal_session_snapshot_keeps_no_server_folder() {
 
 #[test]
 fn remote_terminal_paste_over_the_cap_is_refused_and_the_program_lives() {
-    if in_clean_home("remote_terminal_paste_over_the_cap_is_refused_and_the_program_lives") {
-        return;
-    }
     let (_d, root) = project();
     let (mut app, _s) = remote_app(&root);
     new_terminal(&mut app);
@@ -686,9 +646,6 @@ fn remote_terminal_paste_over_the_cap_is_refused_and_the_program_lives() {
 
 #[test]
 fn remote_terminal_output_reaches_neither_the_clipboard_nor_the_window_title() {
-    if in_clean_home("remote_terminal_output_reaches_neither_the_clipboard_nor_the_window_title") {
-        return;
-    }
     use crate::clipboard::Clipboard;
     let (_d, root) = project();
     let (mut app, mut s) = remote_app(&root);
@@ -879,9 +836,6 @@ fn open_doc_in_place(app: &mut App, path: &Path, place: PlaceId) {
 /// place's folder, whatever place was last active.
 #[test]
 fn remote_terminal_ssh_doc_active_starts_on_server_in_place_folder() {
-    if in_clean_home("remote_terminal_ssh_doc_active_starts_on_server_in_place_folder") {
-        return;
-    }
     use crate::app::Focus;
     let (_l, local) = project();
     let (_d, server) = project();
@@ -953,9 +907,6 @@ fn remote_terminal_decoys_never_cross_places() {
 /// A server tab of an SSH place running a program is never recorded for a reload.
 #[test]
 fn remote_terminal_reload_never_records_a_server_tab_command() {
-    if in_clean_home("remote_terminal_reload_never_records_a_server_tab_command") {
-        return;
-    }
     use crate::app::Focus;
     let (_l, local) = project();
     let (_d, server) = project();
