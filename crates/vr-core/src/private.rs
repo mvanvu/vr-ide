@@ -7,36 +7,56 @@
 use std::path::{Component, Path, PathBuf};
 use std::sync::RwLock;
 
-static PROTECTED: RwLock<Vec<PathBuf>> = RwLock::new(Vec::new());
+/// A protected folder as it was given (lexically cleaned) and in canonical form. Both are fixed
+/// when the folder is added, so no later check stats the folder: a walk this process makes for
+/// another place (the in-process test server) never touches this machine's state.
+struct Folder {
+    written: PathBuf,
+    real: Option<PathBuf>,
+}
+
+static PROTECTED: RwLock<Vec<Folder>> = RwLock::new(Vec::new());
 
 /// Adds `dir` to the list for the rest of the process; adding it again changes nothing. The
-/// folder need not exist yet: each check resolves it again.
+/// folder need not exist yet: its missing tail is taken as written, which is the canonical form
+/// it has once it is made as a plain folder.
 pub fn protect(dir: &Path) {
-    let known = |list: &Vec<PathBuf>| list.iter().any(|d| d == dir);
+    let written = clean(dir);
+    let known = |list: &Vec<Folder>| list.iter().any(|d| d.written == written);
     if known(&PROTECTED.read().unwrap_or_else(|e| e.into_inner())) {
         return;
     }
+    let real = real(&written);
     let mut list = PROTECTED.write().unwrap_or_else(|e| e.into_inner());
     if !known(&list) {
-        list.push(dir.to_path_buf());
+        list.push(Folder { written, real });
     }
 }
 
-/// The protected folders in canonical form (those that resolve).
+/// The protected folders in canonical form (those that resolved when added).
 fn protected() -> Vec<PathBuf> {
     let list = PROTECTED.read().unwrap_or_else(|e| e.into_inner());
-    list.iter().filter_map(|d| real(d.as_path())).collect()
+    list.iter().filter_map(|d| d.real.clone()).collect()
 }
 
 /// `path` is a protected folder or lies inside one, compared in canonical form: links are
 /// resolved, and the part of `path` that does not exist yet is taken as written, so a new
 /// file in a protected folder is caught as well.
 pub fn is_private(path: &Path) -> bool {
-    let list = protected();
+    let list = PROTECTED.read().unwrap_or_else(|e| e.into_inner());
     if list.is_empty() {
         return false;
     }
-    real(path).is_some_and(|p| list.iter().any(|d| p.starts_with(d)))
+    let inside = |p: &Path| {
+        list.iter()
+            .any(|d| p.starts_with(&d.written) || d.real.as_ref().is_some_and(|r| p.starts_with(r)))
+    };
+    // A path spelled inside a folder is refused without a stat inside it.
+    let lexical = clean(path);
+    if lexical.is_absolute() && inside(&lexical) {
+        return true;
+    }
+    real(path).is_some_and(|p| inside(&p))
 }
 
 /// What a walk or listing of `root` leaves out. A walk that does not follow links spells
@@ -105,6 +125,23 @@ fn real(path: &Path) -> Option<PathBuf> {
     }
 }
 
+/// `path` with `.` dropped and `..` taking one name off, without asking the file system.
+fn clean(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for c in path.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    out.push(c);
+                }
+            }
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -149,6 +186,19 @@ mod tests {
     }
 
     #[test]
+    fn private_covers_a_folder_made_after_it_was_protected() {
+        let d = tempfile::tempdir().unwrap();
+        let accounts = d.path().join("later/state/./accounts");
+        protect(&accounts);
+        fs::create_dir_all(accounts.join("work")).unwrap();
+        fs::write(accounts.join("work/.credentials.json"), "{}").unwrap();
+        assert!(is_private(&accounts.join("work/.credentials.json")));
+        assert!(is_private(&d.path().join("later/state/accounts")));
+        assert!(Skip::under(d.path()).hides(&d.path().join("later/state/accounts")));
+        assert!(!is_private(&d.path().join("later/state")));
+    }
+
+    #[test]
     fn protect_keeps_one_entry_per_folder() {
         let d = tempfile::tempdir().unwrap();
         let dir = d.path().join("accounts");
@@ -158,7 +208,7 @@ mod tests {
             .read()
             .unwrap()
             .iter()
-            .filter(|p| **p == dir)
+            .filter(|p| p.written == dir)
             .count();
         assert_eq!(n, 1);
     }
