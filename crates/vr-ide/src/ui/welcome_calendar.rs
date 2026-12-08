@@ -791,7 +791,7 @@ fn box_glyph(up: bool, down: bool, left: bool, right: bool) -> &'static str {
 /// The month grid as thin-bordered day cells (D-WS2-13): a rule over each week and one under
 /// the last, the vertical lines shared by neighbours so a week costs three rows (the solar day,
 /// the lunar day, one rule) instead of four; the lines are drawn only around days of the month.
-/// Lines are the theme's `line` colour, Sunday's cell has pink lines, today fills its cell. `None`
+/// Lines are the theme's separator tone (`sep`, 3:1 on the page), Sunday's cell has pink lines, today fills its cell. `None`
 /// when `w` is under `BOX_WIDTH`.
 fn bordered_grid(date: Date, w: u16, lang: Lang, p: &Palette) -> Option<Grid> {
     if w < BOX_WIDTH {
@@ -816,7 +816,7 @@ fn bordered_grid(date: Date, w: u16, lang: Lang, p: &Palette) -> Option<Grid> {
         let slot = r as usize * 7 + c as usize;
         slot >= first && slot < first + days
     };
-    let rule_style = |pink: bool| if pink { p.pink } else { p.line };
+    let rule_style = |pink: bool| if pink { p.pink } else { p.sep };
     let blank = || " ".repeat(usize::from(GRID_CELL));
     let mut rows = Vec::new();
     for i in 0..=weeks {
@@ -2231,7 +2231,7 @@ mod tests {
         // Rounded corners, no square ones.
         assert!(rows.iter().all(|r| !r.contains(['┌', '┐', '└', '┘'])));
         // Lines are the theme's line colour, Sunday's cell pink, today's cell filled.
-        assert_eq!(style_at(&grid.weeks[0], 9), p.line);
+        assert_eq!(style_at(&grid.weeks[0], 9), p.sep);
         assert_eq!(style_at(&grid.weeks[0], 51), p.pink);
         assert_eq!(style_at(&grid.weeks[1], 44), p.pink);
         assert_eq!(style_at(&grid.weeks[1], 10), p.today);
