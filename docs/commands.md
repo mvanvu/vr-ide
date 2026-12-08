@@ -299,4 +299,6 @@ square and the picked day gets a filled square in the accent colour. The same in
 "Calendar: Today" (`calendar.today`). They have no default key; bind them in keymap.toml if you
 want. The choice lasts for the session only (it is not saved); when the date changes while today's
 month is shown, the card moves on to the new today. The calendar covers January 1800 to December
-2199 (the almanac's range): at its ends the arrows are greyed and the commands say so.
+2199 (the almanac's range): at its ends the arrows are greyed and the commands say so. With a file
+open, or a window too small for the card, the commands only say that the calendar is on the welcome
+screen; the month picker closes when the welcome screen goes.

@@ -2127,7 +2127,7 @@ fn w1_every_element_wears_the_style_of_the_image_in_every_theme() {
         let bold = |c: &ratatui::buffer::Cell| c.modifier.contains(Modifier::BOLD);
         let tag = |s: &str| format!("{name}: {s}");
 
-        // Header: CALENDAR in the info colour, bold; the month muted, not bold.
+        // Header: CALENDAR in the info colour, bold.
         let c = cell("CALENDAR");
         assert_eq!(
             (Some(c.fg), bold(&c)),
@@ -2136,8 +2136,9 @@ fn w1_every_element_wears_the_style_of_the_image_in_every_theme() {
             tag("title")
         );
         let head = c.fg;
+        // The month opens the month picker: drawn as a control, in the heading's style.
         let c = cell("Tháng 12 · 2026");
-        assert_eq!((Some(c.fg), bold(&c)), (dim, false), "{}", tag("month"));
+        assert_eq!((c.fg, bold(&c)), (head, true), "{}", tag("month"));
         // Hero: the numeral in pink, bold; the weekday bright and bold; both dates muted, the
         // lunar value bright; the bar in the rule colour; the can chi labels muted, values bright.
         let (x, y) = w1_find(buf, "Thứ Ba");
@@ -3496,7 +3497,9 @@ mod calendar_nav {
     #[test]
     fn esc_or_a_click_off_the_card_closes_the_picker_and_does_nothing_else() {
         let mut app = on(welcome_app(), DEC_2026, Lang::Vi);
+        lines(&mut app, 120, 40);
         app.run_command("calendar.choose_month", CmdArgs::None);
+        lines(&mut app, 120, 40);
         assert!(app.cal_view.picker_open());
         app.handle_key(crossterm::event::KeyEvent::new(
             crossterm::event::KeyCode::Esc,
@@ -3527,6 +3530,7 @@ mod calendar_nav {
     #[test]
     fn the_calendar_commands_step_choose_and_return_and_stop_at_the_range() {
         let mut app = on(welcome_app(), DEC_2026, Lang::En);
+        lines(&mut app, 120, 40);
         app.run_command("calendar.next_month", CmdArgs::None);
         assert_eq!(app.cal_view.day(DEC_2026), (2027, 1, 1));
         app.run_command("calendar.prev_month", CmdArgs::None);
@@ -3587,6 +3591,116 @@ mod calendar_nav {
                 "{screen}"
             );
         }
+        set_today(TEST_TODAY);
+    }
+
+    fn esc(app: &mut App) {
+        app.handle_key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Esc,
+            crossterm::event::KeyModifiers::NONE,
+        ));
+    }
+
+    const HIDDEN: &str = "The calendar is on the welcome screen";
+
+    fn hidden_notices(app: &App) -> usize {
+        app.notices.iter().filter(|n| n.text == HIDDEN).count()
+    }
+
+    /// Review FT-CALNAV #1: with no card on screen (40x12) the commands say where the
+    /// calendar is and change nothing; a picker open but not drawn never takes the next click
+    /// or Esc: Add workspace still opens its folder picker, Esc still dismisses the notice.
+    #[test]
+    fn a_picker_not_on_screen_never_takes_a_click_or_esc() {
+        let mut app = on(empty_welcome_app(), DEC_2026, Lang::En);
+        lines(&mut app, 40, 12);
+        assert!(
+            !app.welcome_hits
+                .iter()
+                .any(|(_, h)| matches!(h, WelcomeHit::Cal(_))),
+            "no calendar card at 40x12"
+        );
+        for name in [
+            "calendar.prev_month",
+            "calendar.next_month",
+            "calendar.choose_month",
+            "calendar.today",
+        ] {
+            let before = hidden_notices(&app);
+            app.run_command(name, CmdArgs::None);
+            assert_eq!(app.cal_view, CalView::default(), "{name}");
+            assert_eq!(hidden_notices(&app), before + 1, "{name}: one notice");
+        }
+        // A picker open in the session's state though the frame has no room for it (the screen
+        // shrank since it opened): the click on Add workspace runs its command.
+        app.cal_view.open_picker(DEC_2026);
+        let add = app
+            .welcome_hits
+            .iter()
+            .find(|(_, h)| *h == WelcomeHit::AddWorkspace)
+            .map(|(r, _)| *r)
+            .expect("Add workspace at 40x12");
+        click_at(&mut app, add.x + 1, add.y);
+        assert!(app.folder_picker.is_some(), "Add workspace ran");
+        assert!(!app.cal_view.picker_open());
+        app.folder_picker = None;
+        lines(&mut app, 40, 12);
+        // The same for Esc: it dismisses the notice in front.
+        app.cal_view.open_picker(DEC_2026);
+        let notices = app.notices.len();
+        assert!(notices > 0);
+        esc(&mut app);
+        assert!(!app.cal_view.picker_open());
+        assert_eq!(app.notices.len(), notices - 1, "Esc dismissed a notice");
+        // The next frame closes a picker it could not draw.
+        app.cal_view.open_picker(DEC_2026);
+        lines(&mut app, 40, 12);
+        assert!(!app.cal_view.picker_open());
+        set_today(TEST_TODAY);
+    }
+
+    /// Review FT-CALNAV #1: leaving the welcome screen closes the picker, and while a file
+    /// is open the commands only say where the calendar is.
+    #[test]
+    fn a_file_open_closes_the_picker_and_the_commands_leave_the_hidden_calendar_alone() {
+        let mut app = on(welcome_app(), DEC_2026, Lang::En);
+        lines(&mut app, 120, 40);
+        app.run_command("calendar.choose_month", CmdArgs::None);
+        lines(&mut app, 120, 40);
+        assert!(
+            target(&app, CalHit::Picker).is_some(),
+            "the picker is drawn"
+        );
+        crate::commands::file::new_untitled(&mut app).expect("an untitled tab");
+        lines(&mut app, 120, 40);
+        assert!(!app.cal_view.picker_open(), "the file closed the picker");
+        for name in [
+            "calendar.prev_month",
+            "calendar.next_month",
+            "calendar.choose_month",
+            "calendar.today",
+        ] {
+            let before = hidden_notices(&app);
+            app.run_command(name, CmdArgs::None);
+            assert_eq!(app.cal_view, CalView::default(), "{name}");
+            assert_eq!(hidden_notices(&app), before + 1, "{name}: one notice");
+        }
+        set_today(TEST_TODAY);
+    }
+
+    /// The Vietnamese notice, from the same literal key.
+    #[test]
+    fn the_hidden_calendar_notice_is_translated() {
+        let mut app = on(empty_welcome_app(), DEC_2026, Lang::Vi);
+        lines(&mut app, 40, 12);
+        app.run_command("calendar.today", CmdArgs::None);
+        assert!(
+            app.notices
+                .iter()
+                .any(|n| n.text == "Lịch nằm ở màn hình chào mừng"),
+            "{:?}",
+            app.notices.iter().map(|n| &n.text).collect::<Vec<_>>()
+        );
         set_today(TEST_TODAY);
     }
 }

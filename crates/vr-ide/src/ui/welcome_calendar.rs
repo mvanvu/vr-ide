@@ -1510,7 +1510,8 @@ fn title_line(shown: Shown, w: u16, lang: Lang, p: &Palette) -> CalLine {
                 &mut line,
             );
         }
-        line.push_hit(month.clone(), p.dim, CalHit::Label);
+        // The heading style, like the arrows: the label is a control (it opens the picker).
+        line.push_hit(month.clone(), p.head, CalHit::Label);
         if arrows {
             arrow(
                 " ›",
@@ -3135,7 +3136,7 @@ mod tests {
                 ]
             );
             assert_eq!(style_at(&t, 35), p.head);
-            assert_eq!(style_at(&t, 40), p.dim, "the label keeps the month's style");
+            assert_eq!(style_at(&t, 40), p.head, "the label reads as a control");
         }
         let vi = title_line(away((2026, 11, 10)), 54, Lang::Vi, &p);
         assert!(

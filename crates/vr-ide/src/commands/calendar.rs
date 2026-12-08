@@ -5,7 +5,7 @@
 
 use super::registry::{CmdArgs, CmdResult, CommandSpec};
 use crate::app::App;
-use crate::ui::welcome::{CalHit, calendar_today};
+use crate::ui::welcome::{CalHit, WelcomeHit, calendar_today};
 
 pub const PREV_MONTH: &str = "calendar.prev_month";
 pub const NEXT_MONTH: &str = "calendar.next_month";
@@ -35,9 +35,43 @@ pub const COMMANDS: &[CommandSpec] = &[
     },
 ];
 
+/// The last drawn welcome screen holds a target of the card for which `want` is true. The
+/// targets are those of the last frame, so they count only while the welcome screen is up.
+fn drawn(app: &App, want: impl Fn(CalHit) -> bool) -> bool {
+    app.docs.is_empty()
+        && app
+            .welcome_hits
+            .iter()
+            .any(|(_, h)| matches!(h, WelcomeHit::Cal(c) if want(*c)))
+}
+
+/// The calendar card is on screen.
+fn card_drawn(app: &App) -> bool {
+    drawn(app, |_| true)
+}
+
+/// The month picker is on screen, not only open in the session's state.
+fn picker_drawn(app: &App) -> bool {
+    drawn(app, |c| c == CalHit::Picker)
+}
+
+/// A calendar command with no card on screen would change what nobody sees: it says where
+/// the calendar is and changes nothing. True when the card is drawn and the command may act.
+fn card_or_notice(app: &mut App) -> bool {
+    if card_drawn(app) {
+        return true;
+    }
+    let text = app.t("welcome.cal_hidden");
+    app.info(text);
+    false
+}
+
 /// Moves the shown month by `n`; at the end of the almanac's range it stays and says how far
 /// the calendar goes.
 fn step(app: &mut App, n: i64) -> CmdResult {
+    if !card_or_notice(app) {
+        return Ok(());
+    }
     if !app.cal_view.step_month(n, calendar_today()) {
         let ((fy, fm), (ly, lm)) = crate::ui::welcome::calendar_range();
         let text = app.tf(
@@ -62,24 +96,31 @@ fn next_month(app: &mut App, _: CmdArgs) -> CmdResult {
 
 /// Opens the month picker on the shown month's year (the card shows it in place of the grid).
 fn choose_month(app: &mut App, _: CmdArgs) -> CmdResult {
-    app.cal_view.open_picker(calendar_today());
+    if card_or_notice(app) {
+        app.cal_view.open_picker(calendar_today());
+    }
     Ok(())
 }
 
 fn today(app: &mut App, _: CmdArgs) -> CmdResult {
-    app.cal_view.go_today();
+    if card_or_notice(app) {
+        app.cal_view.go_today();
+    }
     Ok(())
 }
 
 /// A click on the welcome screen while the month picker is open and not on the calendar card
 /// (or on nothing): the picker closes and the click does nothing else. True when it was taken.
-pub fn click_outside(app: &mut App, hit: Option<crate::ui::welcome::WelcomeHit>) -> bool {
-    if !app.cal_view.picker_open() || matches!(hit, Some(crate::ui::welcome::WelcomeHit::Cal(_))) {
+/// A picker open but not drawn closes without taking the click: the user cannot see what the
+/// click would dismiss.
+pub fn click_outside(app: &mut App, hit: Option<WelcomeHit>) -> bool {
+    if !app.cal_view.picker_open() || matches!(hit, Some(WelcomeHit::Cal(_))) {
         return false;
     }
+    let shown = picker_drawn(app);
     app.cal_view.close_picker();
     app.dirty = true;
-    true
+    shown
 }
 
 /// A click on the calendar card: the title row's arrows, label and today control run their
@@ -118,12 +159,23 @@ pub fn click(app: &mut App, hit: CalHit) {
     app.dirty = true;
 }
 
-/// Esc on the welcome screen with the month picker open closes it. True when it was taken.
+/// Esc on the welcome screen with the month picker open closes it. True when it was taken; a
+/// picker open but not drawn closes and leaves Esc to its usual work.
 pub fn escape(app: &mut App) -> bool {
     if !app.cal_view.picker_open() {
         return false;
     }
+    let shown = picker_drawn(app);
     app.cal_view.close_picker();
     app.dirty = true;
-    true
+    shown
+}
+
+/// After a frame (the welcome screen drawn with its targets, or a file open in its place): a
+/// month picker that is open but not on screen closes, so the session never keeps a picker
+/// nobody sees.
+pub fn sync_picker(app: &mut App) {
+    if app.cal_view.picker_open() && !picker_drawn(app) {
+        app.cal_view.close_picker();
+    }
 }
