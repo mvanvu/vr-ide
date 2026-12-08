@@ -639,15 +639,15 @@ pub fn cmdline(n: i32) -> String {
         .unwrap_or_default()
 }
 
-/// `rchar` of `/proc/<pid>/io`: bytes the process has read so far.
-pub fn read_bytes(n: i32) -> u64 {
-    fs::read_to_string(format!("/proc/{n}/io"))
-        .ok()
-        .and_then(|s| {
-            s.lines()
-                .find_map(|l| l.strip_prefix("rchar: ").map(|v| v.trim().parse().ok()))
-                .flatten()
-        })
+/// Bytes waiting unread in the pipe or FIFO on the stdout of process `n` (0 when it cannot be
+/// opened). Opened without blocking and only to ask, so it adds no reader for longer than that.
+pub fn queued_out(n: i32) -> u64 {
+    use std::os::unix::fs::OpenOptionsExt;
+    fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32)
+        .open(format!("/proc/{n}/fd/1"))
+        .and_then(|f| rustix::io::ioctl_fionread(&f).map_err(std::io::Error::from))
         .unwrap_or(0)
 }
 
