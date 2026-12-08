@@ -243,15 +243,7 @@ fn status(view: &View, lang: Lang, room: usize) -> String {
         Phase::Scanning(i, n) => i18n::tf(lang, "cleanup.scanning", &[("i", i), ("n", n)]),
         // Nothing can be checked (an empty list, only blocked rows): no selection to report.
         Phase::Listed if !can_clean(view) => String::new(),
-        Phase::Listed => {
-            let items = view.checked();
-            let size = items_size(lang, &items);
-            i18n::tf(
-                lang,
-                "cleanup.selected",
-                &[("count", &items.len()), ("size", &size)],
-            )
-        }
+        Phase::Listed => listed_text(view, lang, room),
         Phase::Running => {
             let (ended, total) = view.progress();
             let freed = freed_text(lang, view.freed());
@@ -305,21 +297,10 @@ fn status(view: &View, lang: Lang, room: usize) -> String {
             }
         }
         Phase::Done => {
-            let (_, total) = view.progress();
-            let removed = removed_count(view);
-            let freed = freed_text(lang, view.freed());
-            let full = i18n::tf(
-                lang,
-                "cleanup.finished",
-                &[("removed", &removed), ("n", &total), ("freed", &freed)],
-            );
+            let (full, min) = finished_texts(view, lang);
             // Too wide: the size alone, since the cut falls at the end and the item rows already
             // show what was removed.
-            if width_of(&full) <= room {
-                full
-            } else {
-                i18n::tf(lang, "cleanup.finished_min", &[("freed", &freed)])
-            }
+            if width_of(&full) <= room { full } else { min }
         }
         Phase::Busy | Phase::Failed(_) => String::new(),
     };
@@ -331,6 +312,47 @@ fn status(view: &View, lang: Lang, room: usize) -> String {
     } else {
         format!("{main} · {busy}")
     }
+}
+
+/// The Done sentence in full and its size-only form.
+fn finished_texts(view: &View, lang: Lang) -> (String, String) {
+    let (_, total) = view.progress();
+    let removed = removed_count(view);
+    let freed = freed_text(lang, view.freed());
+    (
+        i18n::tf(
+            lang,
+            "cleanup.finished",
+            &[("removed", &removed), ("n", &total), ("freed", &freed)],
+        ),
+        i18n::tf(lang, "cleanup.finished_min", &[("freed", &freed)]),
+    )
+}
+
+/// The Listed forms, widest first: count and size with the word, count and size, the size.
+fn listed_forms(view: &View, lang: Lang) -> [String; 3] {
+    let items = view.checked();
+    let size = items_size(lang, &items);
+    let n = items.len();
+    [
+        i18n::tf(lang, "cleanup.selected", &[("count", &n), ("size", &size)]),
+        i18n::tf(
+            lang,
+            "cleanup.selected_min",
+            &[("count", &n), ("size", &size)],
+        ),
+        size,
+    ]
+}
+
+/// The first Listed form that fits `room`; the size alone when none does, so the size is the
+/// last thing given up.
+fn listed_text(view: &View, lang: Lang, room: usize) -> String {
+    let [full, short, size] = listed_forms(view, lang);
+    [full, short]
+        .into_iter()
+        .find(|f| width_of(f) <= room)
+        .unwrap_or(size)
 }
 
 /// Run items that ended removed.
@@ -463,7 +485,22 @@ pub fn render(buf: &mut Buffer, area: Rect, app: &mut App, theme: &Theme) {
     let mut st = status(view, lang, room);
     // While running, the freed size is the only total there is: when it does not fit beside the
     // name, the name gives way and the status takes the row.
-    if matches!(view.phase, Phase::Running | Phase::Done) && width_of(&st) > beside {
+    // Done also takes the row when its whole sentence fits only without the name, and Listed
+    // when even the count without the word does not fit beside it: the name gives way before
+    // the words do.
+    let yields = match view.phase {
+        Phase::Running => width_of(&st) > beside,
+        Phase::Done => {
+            let (full, _) = finished_texts(view, lang);
+            width_of(&st) > beside || (width_of(&full) > beside && width_of(&full) <= wu)
+        }
+        Phase::Listed if can_clean(view) => {
+            let [_, short, _] = listed_forms(view, lang);
+            width_of(&short) > beside
+        }
+        _ => false,
+    };
+    if yields {
         room = wu;
         st = status(view, lang, room);
     } else {
