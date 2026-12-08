@@ -162,15 +162,24 @@ impl PrConfig {
 }
 
 /// The team run proposals are committed for (code-chosen, USER-13): the watched leader tab's
-/// team run id (`ai::run_record::RunId`), else this runtime's start (one run until a leader tab
-/// is known). The run id, not the leader's claude session, names the run: `/clear`, an account
-/// switch, a restart or a reopened tab gives the leader a new session but keeps its run.
-pub fn run_key(team_run: Option<&str>, runtime: u64) -> String {
+/// team run id (`ai::run_record::RunId`), else [`NO_RUN`]. The run id, not the leader's claude
+/// session, names the run: `/clear`, an account switch, a restart or a reopened tab gives the
+/// leader a new session but keeps its run.
+pub fn run_key(team_run: Option<&str>) -> String {
     match team_run {
         Some(r) if !r.is_empty() => format!("team:{r}"),
-        _ => format!("runtime:{runtime:x}"),
+        _ => NO_RUN.to_owned(),
     }
 }
+
+/// The key while no leader tab's team run is known (the tab closed, or restarting): nothing is
+/// committed under it ([`current`] refuses), so a commit never opens a branch beside its run's
+/// or lands on another run's; the proposal waits until the run is known again.
+pub const NO_RUN: &str = "";
+
+/// Why a commit under [`NO_RUN`] was refused (inside `mon_pr.not_committed`).
+const NO_RUN_TEXT: &str = "no team leader tab is open, so its run's branch is not known; \
+                           it waits until the leader tab is back";
 
 /// The key a run was stored under when runs were named by the leader's claude session.
 fn legacy_key(session: &str) -> String {
@@ -657,13 +666,17 @@ fn repair_branch(
 
 /// The base of the next commit of `run`: its open branch (when GitHub does not say the pull
 /// request was merged or closed; one that was is closed in the store here), else
-/// `origin/<branch>` fetched now.
+/// `origin/<branch>` fetched now. Refused under [`NO_RUN`]: the run's open branch cannot be
+/// found, and a new one would be a second branch and pull request of the same team run.
 fn current(
     cfg: &PrConfig,
     store: &Mutex<MonitorStore>,
     run: &str,
     work: &WorkClone,
 ) -> Result<Base, String> {
+    if run == NO_RUN {
+        return Err(NO_RUN_TEXT.to_owned());
+    }
     let open = lock(store).data().pr.open_run(run).cloned();
     if let Some(r) = open {
         if gh_state(cfg, &r) != Some(true) {

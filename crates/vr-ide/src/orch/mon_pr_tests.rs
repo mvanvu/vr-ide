@@ -1206,10 +1206,58 @@ fn the_pull_request_address_is_taken_only_for_its_own_repository() {
 }
 
 #[test]
-fn the_run_is_the_leader_tabs_team_run_else_the_runtime() {
-    assert_eq!(run_key(Some("00c0ffee00c0ffee"), 7), RUN);
-    assert_eq!(run_key(Some(""), 255), "runtime:ff");
-    assert_eq!(run_key(None, 255), "runtime:ff");
+fn the_run_is_the_leader_tabs_team_run_else_none() {
+    assert_eq!(run_key(Some("00c0ffee00c0ffee")), RUN);
+    assert_eq!(run_key(Some("")), NO_RUN);
+    assert_eq!(run_key(None), NO_RUN);
+}
+
+#[test]
+fn without_a_known_team_run_an_approve_commits_nothing_and_the_proposal_waits() {
+    let fx = Fx::new();
+    fx.add(p1());
+    // The check before the confirm dialog: refused, no branch looked up or opened.
+    let e = validate_for_pr(&fx.cfg(), &fx.store, NO_RUN, &p1(), &fx.ctx())
+        .expect_err("no run, no base");
+    assert!(e.contains("leader tab"), "{e}");
+    // The leader tab went away between the check and Approve: the commit is refused too.
+    lock(&fx.store)
+        .update(|f| set_state(f, "P-1", ProposalState::Waiting, ProposalState::Applying))
+        .unwrap();
+    let (cfg, gate, scratch) = (fx.cfg(), fx.check(), fx.scratch());
+    let cancel = AtomicBool::new(false);
+    let job = PrJob {
+        cfg: &cfg,
+        store: &fx.store,
+        run: NO_RUN,
+        gate: &gate,
+        scratch: &scratch,
+        lang: Lang::En,
+        cancel: &cancel,
+    };
+    let notes = commit(&job, "P-1", How::Auto(fx.ctx()));
+    assert!(
+        notes
+            .iter()
+            .any(|n| n.warn && n.text.contains("leader tab")),
+        "{notes:?}"
+    );
+    assert_eq!(fx.state_of("P-1"), ProposalState::Waiting, "it waits");
+    let f = fx.file();
+    assert!(
+        f.pr.runs.is_empty(),
+        "no branch of its own: {:?}",
+        f.pr.runs
+    );
+    assert!(
+        !f.pr.tried.iter().any(|t| t == "P-1"),
+        "the lane still takes it"
+    );
+    // Once the leader tab's run is known the lane commits it on that run's branch.
+    fx.auto("P-1");
+    assert_eq!(fx.state_of("P-1"), ProposalState::InPr);
+    assert_eq!(fx.run(1).run, RUN);
+    assert_eq!(fx.calls("pr create").len(), 1, "{:?}", fx.argv());
 }
 
 /// [`adopt_legacy`] until it takes the run: a commit of another test may hold the work

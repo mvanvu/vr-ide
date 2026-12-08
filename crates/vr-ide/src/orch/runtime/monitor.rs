@@ -116,8 +116,6 @@ pub struct Shared {
     /// The runtime's one Owner store handle, published once the start reconcile ended.
     store: Mutex<Option<Arc<Mutex<MonitorStore>>>>,
     running: AtomicBool,
-    /// This runtime's start: the PR run until a leader tab's run is known ([`run_key_of`]).
-    epoch: u64,
     /// Tests: the next step panics.
     #[cfg(test)]
     pub(crate) panic_next: AtomicBool,
@@ -154,7 +152,6 @@ impl Shared {
                 streams: Tap::new(epoch),
                 outcomes: Tap::new(epoch),
             })),
-            epoch,
             ..Shared::default()
         }
     }
@@ -670,7 +667,7 @@ impl Ctx {
         let Some(team_run) = team_run.filter(|r| !r.is_empty()) else {
             return;
         };
-        let run = mon_pr::run_key(Some(&team_run), self.shared.epoch);
+        let run = mon_pr::run_key(Some(&team_run));
         if let Some(s) = session.filter(|s| !lane.legacy_refused.contains(s))
             && let Err(e) = mon_pr::adopt_legacy(&self.store, &s, &run)
         {
@@ -779,11 +776,11 @@ impl Ctx {
 }
 
 /// The team run of the view's approve and revert (code-chosen): the watched leader tab's team
-/// run id, else this runtime's start (`mon_pr::run_key`). The PR lane commits only once a
-/// leader tab's run is known.
+/// run id, else `mon_pr::NO_RUN`, under which nothing is committed (the D1 approve is refused
+/// and the proposal waits). The PR lane commits only once a leader tab's run is known.
 fn run_key_of(shared: &Shared) -> String {
     let run = lock(&shared.view).run.clone();
-    mon_pr::run_key(run.as_deref(), shared.epoch)
+    mon_pr::run_key(run.as_deref())
 }
 
 /// The PR lane's state on the monitor thread.

@@ -995,6 +995,11 @@ fn while_on_the_pr_lane_commits_an_accepted_text_proposal_to_its_run_branch() {
         let f = lock_within(&store, 15).data().clone();
         assert!(f.pr.runs.is_empty() && f.pr.tried.is_empty(), "{:?}", f.pr);
     }
+    // The view's approve has no run either (`mon_pr::NO_RUN`: its commit is refused).
+    assert_eq!(
+        o.monitor_run_key().as_deref(),
+        Some(crate::orch::mon_pr::NO_RUN)
+    );
     o.monitor
         .as_ref()
         .expect("a monitor runs")
