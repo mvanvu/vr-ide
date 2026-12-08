@@ -134,7 +134,11 @@ impl Tree {
                 continue;
             }
             let path = entry.path();
-            if skip.hides(&path) {
+            #[cfg(unix)]
+            let ino = Some(std::os::unix::fs::DirEntryExt::ino(&entry));
+            #[cfg(not(unix))]
+            let ino = None;
+            if skip.hides_entry(&path, ino) {
                 continue;
             }
             let Ok(file_type) = entry.file_type() else {
