@@ -825,8 +825,14 @@ fn bordered_grid(date: Date, w: u16, lang: Lang, p: &Palette) -> Option<Grid> {
         let mut rule = CalLine::default();
         rule.pad_to(x0);
         for j in 0..=7isize {
-            let (up, down) = (has(r - 1, j - 1) || has(r - 1, j), has(r, j - 1) || has(r, j));
-            let (left, right) = (has(r - 1, j - 1) || has(r, j - 1), has(r - 1, j) || has(r, j));
+            let (up, down) = (
+                has(r - 1, j - 1) || has(r - 1, j),
+                has(r, j - 1) || has(r, j),
+            );
+            let (left, right) = (
+                has(r - 1, j - 1) || has(r, j - 1),
+                has(r - 1, j) || has(r, j),
+            );
             let sunday = (j == 6 || j == 7) && (has(r - 1, 6) || has(r, 6));
             let glyph = box_glyph(up, down, left, right);
             rule.push(glyph, rule_style(sunday));
@@ -1239,6 +1245,8 @@ fn first_fit(forms: Vec<Vec<CalLine>>, w: u16) -> Vec<CalLine> {
         .unwrap_or_default()
 }
 
+/// `page_units` with the month grid as thin-bordered cells when `bordered`.
+///
 /// The parts of the page of the design image, top to bottom, at width `w`, with the image's
 /// rhythm measured on it (one row is 29.5 px): the title; two blank rows; the hero (the numeral
 /// four rows high); two blank rows; the weekday heading; a blank row; the weeks with a blank row
@@ -1247,7 +1255,6 @@ fn first_fit(forms: Vec<Vec<CalLine>>, w: u16) -> Vec<CalLine> {
 /// Nên; a blank row; Kiêng; three blank rows; a rule; a blank row; the proverb. Returns the
 /// parts, how many of them end with the legend (the least page) and the highest rank of the
 /// optional rows.
-/// `page_units` with the month grid as thin-bordered cells when `bordered`.
 fn page_units_in(
     day: &Day,
     date: Date,
@@ -1456,9 +1463,17 @@ fn page_rows_needed_bordered(date: Date) -> u16 {
     1 + 3 + 1 + 3 * weeks_in(date) + 1 + 1
 }
 
-/// Rows of the whole page of the design image, every row of its rhythm included, at width `w`.
+/// Whether the page draws thin-bordered day cells (D-WS2-13): the column fits the grid and the
+/// rows hold it; otherwise the plain grid (the density rule).
+fn use_bordered(width: u16, rows: u16, date: Date) -> bool {
+    width >= BOX_WIDTH && rows >= page_rows_needed_bordered(date)
+}
+
+/// Rows of the whole page of the design image, every row of its rhythm included, at width `w`;
+/// the bordered grid (two rows taller) counts when the page would be bordered.
 fn page_full_rows(day: &Day, date: Date, w: u16, p: &Palette) -> u16 {
-    let (units, _, top) = page_units_in(day, date, w, Lang::Vi, false, p);
+    let bordered = use_bordered(w, u16::MAX, date);
+    let (units, _, top) = page_units_in(day, date, w, Lang::Vi, bordered, p);
     let (_, lines) = take_units(&units, top, usize::MAX);
     lines.len() as u16
 }
@@ -1489,9 +1504,7 @@ pub(super) fn left_bottom(pen: &mut Pen, row: u16, lang: Lang, p: &Palette) -> b
     if pen.width < PAGE_MIN_WIDTH || rows < page_rows_needed(date) {
         return false;
     }
-    // D-WS2-13: thin-bordered day cells when the column and the rows allow them, else the
-    // plain grid (the density rule).
-    let bordered = pen.width >= BOX_WIDTH && rows >= page_rows_needed_bordered(date);
+    let bordered = use_bordered(pen.width, rows, date);
     let lines = page_lines_in(&day, date, pen.width, usize::from(rows), lang, bordered, p);
     for (i, line) in lines.iter().enumerate() {
         cal_line(pen, row + i as u16, line);
@@ -2129,8 +2142,12 @@ mod tests {
                 .count()
         };
         let has = |l: &[String], needle: &str| l.iter().any(|r| r.contains(needle));
-        // The whole image: 57 rows.
-        assert_eq!(page_full_rows(&day, date, 54, &p), 57);
+        // The whole image: 57 rows plain, 59 with the bordered grid the page picks at 54 columns.
+        assert_eq!(page_full_rows(&day, date, 54, &p), 59);
+        assert_eq!(
+            page_lines_in(&day, date, 54, 59, Lang::Vi, true, &p).len(),
+            59
+        );
         let all = lines_for(57);
         assert_eq!(all.len(), 57);
         // Every part, no optional row: 37 rows, the only blank rows the four between weeks.
@@ -2201,10 +2218,16 @@ mod tests {
         // 1 Dec is a Tuesday: the first week has no Monday cell, so its rule starts at T3.
         assert_eq!(
             rows[0].trim_end(),
-            format!("{}╭──────┬──────┬──────┬──────┬──────┬──────╮", " ".repeat(9))
+            format!(
+                "{}╭──────┬──────┬──────┬──────┬──────┬──────╮",
+                " ".repeat(9)
+            )
         );
         // The last week ends at Thursday 31 Dec.
-        assert!(rows[15].contains("╰──────┴──────┴──────┴──────╯"), "{rows:#?}");
+        assert!(
+            rows[15].contains("╰──────┴──────┴──────┴──────╯"),
+            "{rows:#?}"
+        );
         // Rounded corners, no square ones.
         assert!(rows.iter().all(|r| !r.contains(['┌', '┐', '└', '┘'])));
         // Lines are the theme's line colour, Sunday's cell pink, today's cell filled.
@@ -2217,6 +2240,21 @@ mod tests {
         assert!(rows.iter().any(|r| r.contains("●1/11")), "{rows:#?}");
         // Narrower than the grid: no bordered form.
         assert!(bordered_grid((2026, 12, 1), 49, Lang::Vi, &p).is_none());
+    }
+
+    #[test]
+    fn the_page_is_bordered_from_three_rows_per_week_plus_seven() {
+        // A five-week month (2026-12) and a six-week one (2026-08).
+        for (date, weeks) in [((2026, 12, 1), 5u16), ((2026, 8, 1), 6)] {
+            assert_eq!(weeks_in(date), weeks, "{date:?}");
+            let edge = 3 * weeks + 7;
+            assert_eq!(page_rows_needed_bordered(date), edge);
+            assert!(!use_bordered(54, edge - 1, date), "{date:?}");
+            assert!(use_bordered(54, edge, date), "{date:?}");
+            assert!(!use_bordered(BOX_WIDTH - 1, edge + 10, date), "{date:?}");
+            assert!(use_bordered(BOX_WIDTH, edge, date), "{date:?}");
+        }
+        assert_eq!(page_rows_needed_bordered((2026, 8, 1)), 25);
     }
 
     #[test]
