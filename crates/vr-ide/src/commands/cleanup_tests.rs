@@ -1829,12 +1829,12 @@ fn cleanup_view_reports_the_measured_freed_size_per_item_and_in_total() {
         "removed · freed 56.5 MiB",
         "removed · freed 88.0 MiB",
         "removed · freed size not measured",
-        "Freed, measured (4 of 4 removed)",
-        "at least 2.1 GiB",
-        "done: 4 of 4 removed · at least 2.1 GiB freed",
+        "at least 2.1 GiB freed · done: 4 of 4 removed",
     ] {
         assert!(screen.contains(want), "{want:?} in\n{screen}");
     }
+    // The freed total is said once, on the title row.
+    assert!(!screen.contains("Freed, measured"), "{screen}");
     let n = notices(&r.app)
         .into_iter()
         .find(|n| n.starts_with("Disk Cleanup: removed"))
@@ -2585,32 +2585,55 @@ fn cleanup_view_title_row_never_cuts_the_freed_size() {
                                 let v = app.cleanup_ui.view.as_mut().unwrap();
                                 let a = v.run[0];
                                 let r = v.run[1];
+                                let waiting = v.run[2];
                                 v.groups[a.0].entries[a.1].freed =
                                     Some(gib * GIB / (before.max(1) as u64));
-                                // `before` removed items, the running one, then the waiting.
-                                let mut run = vec![a; before];
+                                // `before` measured removed items (at least one), one removed
+                                // item that could not be measured, the running one, then the
+                                // waiting.
+                                let mut run = vec![a; before.max(1)];
                                 if unmeasured {
-                                    let (g, e) = r;
-                                    v.groups[g].entries[e].freed = None;
-                                }
-                                if before == 0 {
-                                    run = vec![a];
+                                    let n = v
+                                        .entries()
+                                        .position(|e| e.item.key == "3f2a9c1d0b7e")
+                                        .unwrap();
+                                    let (g, e) = v.position(n).unwrap();
+                                    let entry = &mut v.groups[g].entries[e];
+                                    entry.checked = false;
+                                    entry.mark = Some(Mark::Ended(Outcome::Done));
+                                    entry.freed = None;
+                                    run.push((g, e));
                                 }
                                 run.push(r);
-                                let waiting = v.run[2];
                                 v.groups[waiting.0].entries[waiting.1].mark = Some(Mark::Waiting);
                                 while run.len() < total {
                                     run.push(waiting);
                                 }
                                 v.run = run;
                                 if done {
-                                    let (g, e) = r;
-                                    v.groups[g].entries[e].mark = Some(Mark::Ended(Outcome::Done));
-                                    v.groups[waiting.0].entries[waiting.1].mark =
-                                        Some(Mark::Ended(Outcome::Done));
+                                    // Both measured: only the item above can make it "at least".
+                                    for (g, e, bytes) in
+                                        [(r.0, r.1, GIB / 2), (waiting.0, waiting.1, 1 << 20)]
+                                    {
+                                        let entry = &mut v.groups[g].entries[e];
+                                        entry.mark = Some(Mark::Ended(Outcome::Done));
+                                        entry.freed = Some(bytes);
+                                    }
                                     v.phase = Phase::Done;
                                 }
                                 let want = freed_text(lang, v.freed());
+                                assert_eq!(
+                                    want.starts_with(if lang == Lang::En {
+                                        "at least"
+                                    } else {
+                                        "ít nhất"
+                                    }),
+                                    unmeasured,
+                                    "{want}"
+                                );
+                                if gib == 999 {
+                                    assert!(want.contains("999."), "≥ 100 GiB: {want}");
+                                }
                                 let row = text(&mut app, w, 24).lines().nth(1).unwrap().to_string();
                                 assert!(
                                     row.contains(&want),

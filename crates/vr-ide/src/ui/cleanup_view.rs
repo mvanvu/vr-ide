@@ -308,11 +308,18 @@ fn status(view: &View, lang: Lang, room: usize) -> String {
             let (_, total) = view.progress();
             let removed = removed_count(view);
             let freed = freed_text(lang, view.freed());
-            i18n::tf(
+            let full = i18n::tf(
                 lang,
                 "cleanup.finished",
                 &[("removed", &removed), ("n", &total), ("freed", &freed)],
-            )
+            );
+            // Too wide: the size alone, since the cut falls at the end and the item rows already
+            // show what was removed.
+            if width_of(&full) <= room {
+                full
+            } else {
+                i18n::tf(lang, "cleanup.finished_min", &[("freed", &freed)])
+            }
         }
         Phase::Busy | Phase::Failed(_) => String::new(),
     };
