@@ -426,17 +426,23 @@ fn proposal_lines(app: &App, file: &MonitorFile, r: &ProposalRecord) -> Vec<DLin
         out.push(dl(
             Look::Label,
             true,
-            app.tf(
-                if run.url.is_some() {
-                    "orch_monitor.d_pr"
-                } else {
-                    "orch_monitor.d_branch"
-                },
-                &[
-                    ("where", &pr_where(app, run)),
-                    ("commit", &short(&c.commit)),
-                ],
-            ),
+            if run.url.is_some() {
+                app.tf(
+                    "orch_monitor.d_pr",
+                    &[
+                        ("where", &pr_where(app, run)),
+                        ("commit", &short(&c.commit)),
+                    ],
+                )
+            } else {
+                app.tf(
+                    "orch_monitor.d_branch",
+                    &[
+                        ("where", &pr_where(app, run)),
+                        ("commit", &short(&c.commit)),
+                    ],
+                )
+            },
         ));
     }
     let gate_tail = |out: &mut Vec<DLine>, log: &str| {
