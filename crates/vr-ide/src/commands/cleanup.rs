@@ -780,7 +780,7 @@ pub fn ask_clean_all(app: &mut App) {
         "cleanup.all_message",
         &[
             ("items", &count_text(lang, all.len())),
-            ("size", &items_size(lang, &all)),
+            ("size", &items_total_size(lang, &all)),
         ],
     );
     if !data.is_empty() {

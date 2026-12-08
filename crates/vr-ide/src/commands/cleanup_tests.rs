@@ -1595,7 +1595,7 @@ fn cleanup_view_clean_all_runs_regenerable_first_and_asks_once_for_data_items() 
     );
     assert_eq!(selected, 2, "Cancel first");
     assert!(
-        m.starts_with("Clean all: remove 6 items (up to 7.4 GiB)?"),
+        m.starts_with("Clean all: remove 6 items (7.4 GiB + unknown)?"),
         "{m}"
     );
     assert!(
@@ -1706,7 +1706,7 @@ fn cleanup_view_clean_all_with_only_regenerable_items_asks_once_with_the_total()
     check(&mut r.app, "2049:77:/home/user/DEV/api/target");
     check(&mut r.app, "all");
     assert!(view(&r.app).checked().is_empty());
-    let total = items_size(Lang::En, &view(&r.app).cleanable());
+    let total = items_total_size(Lang::En, &view(&r.app).cleanable());
     // A stray `c`, then a stray Enter: the dialog, then Cancel.
     key(&mut r.app, KeyCode::Char('c'));
     let (buttons, selected, m, all, regen) = {
@@ -1736,7 +1736,10 @@ fn cleanup_view_clean_all_with_only_regenerable_items_asks_once_with_the_total()
         format!("Clean all: remove 3 items ({total})? This cannot be undone."),
         "the count and the total, no data list"
     );
-    assert!(total.starts_with("up to "), "{total}");
+    assert!(
+        total.starts_with("up to ") || total.ends_with("+ unknown"),
+        "{total}"
+    );
     assert_eq!(
         keys_of(&all),
         ["dangling", "2049:77:/home/user/DEV/api/target", "all"]
@@ -2405,7 +2408,7 @@ fn cleanup_view_snapshots_measuring_and_the_after_run_report() {
     v.phase = Phase::Done;
     let screen_text = text(&mut app, 80, 24);
     for want in [
-        "done: 2 of 3 removed · at least 3.5 GiB freed",
+        "at least 3.5 GiB freed · done: 2 of 3 removed",
         "removed · freed 3.5 GiB",
         "removed · freed size not measured",
         "failed: exit 1: image is in use",
@@ -2546,6 +2549,19 @@ fn cleanup_view_clean_all_confirm_fits_narrow_widths() {
         key(&mut app, KeyCode::Char('c'));
         assert!(app.dialog.is_some());
         let screen = text(&mut app, w, 24);
-        assert!(screen.contains("Cancel"), "{w}:\n{screen}");
+        for b in ["Remove all", "Only the regenerable ones", "Cancel"] {
+            assert!(screen.contains(b), "{w} {b}:\n{screen}");
+        }
     }
+}
+
+/// The freed size of a finished run is the first thing the title says, so a narrow width cuts
+/// the count, not the size.
+#[test]
+fn cleanup_view_done_title_keeps_the_freed_size_at_50_columns() {
+    let mut app = shown_view("dark");
+    mid_run(&mut app, &["dangling", "sha256:aa11"], Flow::Running);
+    app.cleanup_ui.view.as_mut().unwrap().phase = Phase::Done;
+    let row = text(&mut app, 50, 24).lines().nth(1).unwrap().to_string();
+    assert!(row.contains("4.0 GiB freed"), "{row}");
 }

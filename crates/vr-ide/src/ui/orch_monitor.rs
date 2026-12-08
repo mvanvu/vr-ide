@@ -427,7 +427,11 @@ fn proposal_lines(app: &App, file: &MonitorFile, r: &ProposalRecord) -> Vec<DLin
             Look::Label,
             true,
             app.tf(
-                "orch_monitor.d_pr",
+                if run.url.is_some() {
+                    "orch_monitor.d_pr"
+                } else {
+                    "orch_monitor.d_branch"
+                },
                 &[
                     ("where", &pr_where(app, run)),
                     ("commit", &short(&c.commit)),
