@@ -32,21 +32,31 @@ Contents: [Requirements](#requirements) · [Install](#install) · [Quick start](
   itself, or ask when the tab has edits); one quit question; atomic saves with a check against the
   disk version; recovery of unsaved text ([Explorer](#explorer), [External changes](#external-changes),
   [Quit guard](#quit-guard), [Recovery](#recovery), [Safety model](#safety-model)).
-- **Terminal panel** (``ctrl+` ``): several tabs, every key reaches the shell ([Terminal](#terminal)).
+- **Terminal panel** (``ctrl+` ``): several tabs, every key reaches the shell; `ctrl+click` opens a
+  URL, an OSC 8 link or `path:line` ([Terminal](#terminal), [Links](#links-in-terminal-and-ai-tabs)).
 - **AI panel** (`f12`): claude, codex, gemini, aider, cursor-agent; several sessions with a folder
-  each; several accounts, usage, switching account at a limit, auto-clear of context, agent
-  notifications; the plugin's hang-up and back shortcuts ([AI panel](#ai-panel), [Dev team](#dev-team)).
+  each, with a root picker when the window holds several folders (`ctrl+f12`); several accounts,
+  their usage kept current from every vr-ide session and window (with an `as of` time when a
+  reading is old), `Remove account…` that skips accounts in use, switching
+  account at a limit, auto-clear of context, agent notifications; `ctrl+click` on links; the
+  plugin's hang-up and back shortcuts ([AI panel](#ai-panel), [Dev team](#dev-team)).
 - **SSH places:** one window with LOCAL and several servers, each with its own link; files,
   explorer, search, terminal and AI follow the active place; copy between places is refused; local-only
   features are locked in an SSH place; recent servers; Forget SSH Target ([SSH sessions](#ssh-sessions),
   [Remote workspace over SSH](#remote-workspace-over-ssh)).
 - **Git:** gutter marks, branch with `↑n ↓n`, inline blame and a blame column, also in SSH places
   ([Git](#git)).
-- **Welcome screen:** the Vietnamese solar/lunar almanac card, CPU, RAM and disk meters, recent
-  files, AI accounts ([Quick start](#quick-start)).
-- **Disk Cleanup** ([Disk Cleanup](#disk-cleanup)).
-- **Dev team** (the ai-dev-team plugin): `/team`, the board and agent views, the team monitor
+- **Welcome screen:** the Vietnamese solar/lunar almanac card with a bordered month grid, CPU, RAM
+  and disk meters, recent files and workspaces, AI accounts; adding a workspace never asks and
+  never closes running sessions ([Quick start](#quick-start),
+  [Starting without a folder](#starting-without-a-folder)).
+- **Disk Cleanup:** sizes before, **Clean all** with one confirm and its total, freed size after
+  ([Disk Cleanup](#disk-cleanup)).
+- **Dev team** (the ai-dev-team plugin): `/team`, also in a plain claude tab; the board and agent
+  views; the team monitor with an ON/OFF notice and one pull request per team run
   ([Dev team](#dev-team)).
+- **Safety:** the AI accounts folder is kept out of open, Go to File, search, the explorer and
+  links ([Safety model](#safety-model)).
 - **Not yet:** LSP ([Scope and roadmap](#scope-and-roadmap)).
 
 ## Requirements
@@ -248,7 +258,11 @@ vr-ide --session    # reopen the last session; the first time (or with none save
   only; the compact layout draws it when it has a spare row). The screen also lists the recent
   files and workspaces, the AI accounts with their usage, and a calendar card: the solar date, the
   Vietnamese lunar date with its can chi, Hoàng Đạo and the good hours, a month grid and almanac
-  notes, in Vietnamese in every UI language. A narrow
+  notes, in Vietnamese in every UI language. Where the column is at least 50 cells wide and the
+  bordered form shows as much of the card as the plain one (a five-week month from about 120x40, a
+six-week month in a taller window), each day is a
+  thin-bordered cell with the solar day above the lunar day, Sundays with a pink border and today
+  filled; smaller windows keep the plain grid. A narrow
   window shows a week strip instead of the grid, and what does not fit is left out from the
   bottom.
 - The **project root** is the folder the explorer shows and the one project search, "Go to File" and
@@ -502,6 +516,14 @@ not overwritten.
 | Delete (asks first, moves to the system trash) | `delete` |
 | Copy / cut / paste | `ctrl+c` / `ctrl+x` / `ctrl+v` |
 | Show / hide hidden files, ignored files | `ctrl+h` / `ctrl+f6` |
+| Search / replace in the folder under the cursor (a file row: its folder) | `ctrl+shift+s` / `ctrl+shift+r` |
+| Go to File limited to that folder (`Explorer: Go to File in Folder`) | `space` `space` |
+
+In the explorer `ctrl+shift+s` and `ctrl+shift+r` win over the global keys (Save As, Replace in
+Workspace Folder) only while the explorer has the keys; the find box opens in Project scope with
+the folder as its scope, as the right-click menu's Search in Folder and Replace in Folder do. The
+second `space` runs Go to File listing only the files under that folder; one `space` alone does
+nothing. In `--tui` without the kitty keyboard protocol the palette (`F1`) runs the first two.
 
 `Explorer: Reveal Active File` expands the tree down to the file in the active tab.
 `Explorer: Toggle` (show or hide, focus stays where it is) and `Explorer: Move` (asks for the
@@ -605,8 +627,11 @@ asking (see [Workspace](#workspace-several-folders)).
   `scrollback`); a key sent to the program or a paste returns to the bottom, while new output
   leaves a scrolled view where it is (the `↑` indicator shows you are scrolled back). Programs that
   use the mouse get it; hold `shift` to select text anyway.
-- Dragging the mouse selects and copies to the clipboard; `ctrl+shift+v` pastes (bracketed when the
-  program asked for it), as does your terminal's own paste.
+- Dragging the mouse selects and copies to the clipboard; a click on one cell only gives the focus
+  (it selects nothing and leaves the clipboard as it was). `ctrl+shift+v` pastes (bracketed when
+  the program asked for it), as does your terminal's own paste; in the window it also works while
+  an input method such as vr-telex is on, including right after a word typed in Vietnamese mode.
+- `ctrl+click` on a link opens it ([Links](#links-in-terminal-and-ai-tabs)).
 - Colours: the terminal panel and the AI panel follow the theme. In `synthwave` and `dracula` they
   take the editor's own background, text and selection colours; in `dark` and `light`, which leave
   the editor on the colours of your terminal (the window's own palette in the window), the panels
@@ -622,6 +647,29 @@ asking (see [Workspace](#workspace-several-folders)).
   `terminal_pass_nul = true`: NUL then goes to the program, a click on the editor leaves the terminal, ``ctrl+` ``
   from the editor shows or hides the panel, and `shift+f12` from the editor hides it. The tab bar's
   hint shows the way out that works in your setup.
+
+#### Links in terminal and AI tabs
+
+`ctrl+click` opens the link under the pointer, in a terminal tab and in an AI session alike. A
+plain click keeps its meaning (focus or selection, or the program's own mouse), and neither half
+of a `ctrl+click` on a link reaches the program, also when the program asked for the mouse.
+
+| What you click | What happens |
+|---|---|
+| An `http` / `https` URL in the text (also wrapped over rows; a trailing `.,;:!?'"` is left out, and a trailing `)` or `]` when the URL has no opener for it) | opens in the browser through `xdg-open`, run directly with the URL as one argument (no shell) |
+| An OSC 8 hyperlink (`http`, `https`, `file`) | the same for a web link; a `file://` link opens like a path |
+| `path`, `path:line` or `path:line:col` | opens in the editor at that line, when it is an existing file under a workspace folder or the folder the session started in (a relative path starts in the folder of the program holding the terminal) |
+
+- With `ctrl` held, the link under the pointer is underlined. An OSC 8 link whose target differs
+  from its text shows ` → <target>` on the grid's bottom row (top row when the link is on the
+  bottom one), and it opens only once that target has been shown: the first `ctrl+click` shows
+  it, the next one opens it.
+- Other schemes do nothing, and neither does a link with a control or invisible character (bidi
+  override, zero-width) in it.
+- A session on an SSH place, or a terminal running `ssh`, `mosh`, `docker` or `kubectl`, opens
+  URLs only, never a path on this machine.
+- Nothing under the AI accounts folder is looked at, underlined or opened
+  ([Safety model](#safety-model)).
 
 ### AI panel
 
@@ -1171,7 +1219,12 @@ with your terminal's own paste shortcut (bracketed paste is supported).
 vr-ide includes a dev team: Claude Code agents (leader, developer, reviewer, QC, monitor) that
 plan, build, review and test a feature in your project. Start it with **AI: Start Team** in the
 command palette, or with `/team` (`/team @account` to pick the account). It needs the `claude`
-tool. The team is the ai-dev-team Claude Code plugin: nothing is installed by you, vr-ide pulls it
+tool. With the AI panel focused on a plain local claude session (not a team, no team tab running
+in its folder, and `/team` naming no other account), Start Team makes no new tab: that session
+becomes the team leader. vr-ide ends the run, waits for the session to be idle, restarts the same
+tab on the same account and conversation (`--resume`) as a team run and types
+`/ai-dev-team:dev-team` into it once its input box shows; a notice asks you to type it yourself if
+it cannot be typed. Otherwise a new team tab opens as before. The team is the ai-dev-team Claude Code plugin: nothing is installed by you, vr-ide pulls it
 from its repository (settings `team.plugin_repo` and `team.plugin_branch`), checks it and gives each
 local `claude` session a read-only snapshot of it; a team run keeps the snapshot it started with,
 and a newer commit applies to the next run. Offline, sessions keep the last snapshot; before the
@@ -1188,7 +1241,9 @@ team-wide account switch on a usage limit, and a Board tab and Agent tab (`Team:
 before. Details: [docs/team.md](docs/team.md).
 
 The team monitor is vr-ide's own and is off until you switch it on with **Team: Monitor On/Off**
-(it needs the native team; local windows only, refused in an SSH window). While it is on, vr-ide
+(it needs the native team; local windows only, refused in an SSH window). Each switch shows a
+notice, `Team monitor: ON (it scans while the team works)` or `Team monitor: OFF`, and while it is on the right end of the status
+bar shows `Monitor ON` (`MON` in a narrow bar). While it is on, vr-ide
 watches the run, decides itself when to scan (at most 4 scans an hour, never ahead of a waiting
 review) and gives a read-only model one sanitized digest to judge. The model's findings are
 checked by code; a run-fix reaches the team leader only as marked untrusted data, and one that
@@ -1196,7 +1251,8 @@ would rewrite history, delete, push, use the network or change settings is shown
 Rule changes it proposes (to the plugin's `skills/` and `agents/` Markdown) appear in **Team: Show
 Monitor** as a diff vr-ide rendered itself. While the monitor is on, each accepted text change is
 committed, checked and pushed to one pull request per team run on the plugin repository (never
-to its branch), where you review and merge it; `r` there reverts it on the pull request, and `d`
+to its branch, never forced; without push access the commits stay local with the `git push` /
+`gh pr create` commands to run, see [docs/team.md](docs/team.md)), where you review and merge it; `r` there reverts it on the pull request, and `d`
 keeps it as a user-level override the next team leader gets instead. A proposal that changes
 code becomes a task on the board. `r` on a waiting proposal rejects it with a reason. vr-ide has
 no away mode, so nothing answers or approves for you; hang-up mode belongs to the plugin, and
@@ -1379,6 +1435,16 @@ are never written into your project.
   the error names where. A save simply refused because the file changed earlier leaves no copy.
 - Deleting in the explorer asks first and moves the item to the system trash.
 - Explorer copy, move and rename never overwrite an existing item.
+- The AI accounts folder (`~/.local/state/vr-ide/accounts/`, holding each account's login) is kept
+  out of reach of the editor, even when a workspace folder contains vr-ide's state folder: it is
+  not opened (by path, Go to File, a search result, the explorer, a link or session restore), not
+  listed by the explorer or path completion, not walked by Go to File or project search, and not
+  shown as a folder in the picker (`private folder: not listed`). The check is by path (links are
+  resolved); a bind mount of the folder at another path is not recognised. Remote places are not
+  affected.
+- Links in terminals and AI sessions open only `http`, `https` and files under the workspace; a
+  program cannot make a link open an address other than the one shown (see
+  [Links](#links-in-terminal-and-ai-tabs)).
 
 ## Terminal notes
 
@@ -1401,7 +1467,8 @@ Built now:
   palette, go to file, find and replace in the file and across the project, keymap and settings.
 - Syntax highlighting with tree-sitter ([Syntax highlighting](#syntax-highlighting)).
 - The terminal panel ([Terminal](#terminal)) and the AI panel with accounts, usage and
-  notifications ([AI panel](#ai-panel)).
+  notifications ([AI panel](#ai-panel)); links that open on `ctrl+click`
+  ([Links](#links-in-terminal-and-ai-tabs)).
 - Git: gutter, branch, inline blame and the blame column ([Git](#git)).
 - SSH places: a remote workspace next to the local folders ([Remote workspace over SSH](#remote-workspace-over-ssh)).
 - [Disk Cleanup](#disk-cleanup).
