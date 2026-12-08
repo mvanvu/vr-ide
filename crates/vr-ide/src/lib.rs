@@ -27,6 +27,7 @@ pub mod place_table;
 pub mod places;
 mod recent_files;
 pub mod recovery;
+pub mod newest;
 pub mod reload;
 pub mod remote;
 pub mod session;
@@ -100,6 +101,8 @@ mod place_audit_tests;
 mod place_tests;
 #[cfg(test)]
 mod private_guard_tests;
+#[cfg(test)]
+mod newest_tests;
 #[cfg(test)]
 mod reload_tests;
 #[cfg(test)]

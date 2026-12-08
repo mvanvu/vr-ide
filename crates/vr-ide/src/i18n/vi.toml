@@ -1288,6 +1288,7 @@ write_failed = "Không khởi động lại được: không ghi được {file}
 no_state = "Không khởi động lại được: vr-ide không có thư mục trạng thái; vr-ide vẫn chạy tiếp"
 replace_running = "Không khởi động lại được khi việc thay thế trong dự án đang ghi tệp"
 cleanup_running = "Không khởi động lại được khi Dọn ổ đĩa đang xoá tệp; nhấn s trong khung của nó để dừng trước"
+newer_installed = "Đã cài một bản vr-ide mới hơn ({path}): IDE: Khởi động lại (/reload) để dùng bản đó, phiên làm việc được giữ nguyên"
 
 # P4-2c (D118-6): an account's own ai-dev-team install (own section; keep other tasks' keys out).
 [ai]

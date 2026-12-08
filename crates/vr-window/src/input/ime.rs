@@ -69,7 +69,7 @@ struct Committed {
     at: Instant,
     text: String,
     /// The preedit shown until the commit. It differs from `text` when the input method
-    /// commits something else than it showed (vr-telex commits the keys typed for a word that
+    /// commits something else than it showed (project-a commits the keys typed for a word that
     /// is no Vietnamese syllable: "úe" shown, "use" committed).
     replaced: Option<String>,
 }

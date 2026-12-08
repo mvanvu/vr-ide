@@ -111,10 +111,10 @@ like GitHub, apt-get in a throwaway apt root) and, on a built package,
 
 ## Signing key
 
-- vr-ide signs with the vr-telex release key (decision D227: one owner, one key in custody).
+- vr-ide signs with the project-a release key (decision D227: one owner, one key in custody).
   Fingerprint `2C30E91F97E5A566BEFF373736C30B9165329B85` (RSA 4096, sign + certify, no subkeys),
-  expires 2029-11-26. Public key: `packaging/apt/vr-ide.asc` (a copy of vr-telex's
-  `packaging/apt/vr-telex.asc`; its user id names the vr-telex apt repository); the same key is
+  expires 2029-11-26. Public key: `packaging/apt/vr-ide.asc` (a copy of project-a's
+  `packaging/apt/project-a.asc`; its user id names the project-a apt repository); the same key is
   embedded in `packaging/get/vr-ide-install.sh` (`tests/get/run.sh` fails when the two differ)
   and packaged as `packaging/deb/vr-ide.gpg` (`tests/deb/run.sh` checks it).
 - The secret key lives only in a dedicated GnuPG home outside the repository (below `$KEYHOME`)
@@ -123,7 +123,7 @@ like GitHub, apt-get in a throwaway apt root) and, on a built package,
 
 ### Renewing before it expires
 
-Do this a few months before the expiry date, together with vr-telex (same key: renew it once,
+Do this a few months before the expiry date, together with project-a (same key: renew it once,
 then do steps 2-5 in both repositories). The fingerprint does not change.
 
 1. Extend the expiry (here by 3 years):
@@ -145,7 +145,7 @@ then do steps 2-5 in both repositories). The fingerprint does not change.
 A new key (new fingerprint) is the same steps with the new key; installed copies of
 `vr-ide-update` only trust the old key, so publish one last release signed with the old key whose
 script embeds the new key, before switching the secret. Moving vr-ide to a key of its own is the
-same procedure; vr-telex is not affected.
+same procedure; project-a is not affected.
 
 ## Release gate (one-time setup by the owner)
 

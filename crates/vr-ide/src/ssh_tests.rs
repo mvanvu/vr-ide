@@ -1399,27 +1399,27 @@ fn ac_6_sec_4_relative_paths_resolve_in_the_workspace_folder_of_the_active_file(
     let b = f.path("rootb");
     for root in [f.path("project"), b.clone()] {
         std::fs::create_dir_all(root.join("credentials")).unwrap();
-        std::fs::write(root.join("credentials/id_fixecom"), "key").unwrap();
+        std::fs::write(root.join("credentials/id_example"), "key").unwrap();
     }
     std::fs::write(b.join("main.rs"), "fn main() {}\n").unwrap();
     f.app.add_root(&b).unwrap();
     f.app.open_path(&b.join("main.rs")).unwrap();
-    connect(&mut f.app, "-i credentials/id_fixecom root@app.fixecom.vn");
+    connect(&mut f.app, "-i credentials/id_example root@app.example.vn");
     assert!(f.app.palette.is_none(), "{:?}", error(&f.app));
     let screen = wait(&mut f.app, "the session", |_, s| s.contains("remote$"));
     assert_eq!(
         f.argv(),
-        "[-o][ControlMaster=no][-i][credentials/id_fixecom][root@app.fixecom.vn]"
+        "[-o][ControlMaster=no][-i][credentials/id_example][root@app.example.vn]"
     );
     assert_eq!(f.ran_in("cwd"), canonical(&b));
-    assert!(screen.contains(" 1 ssh root@app.fixecom.vn x "), "{screen}");
+    assert!(screen.contains(" 1 ssh root@app.example.vn x "), "{screen}");
     // A clean exit records the line with the folder it ran in.
     typ(&mut f.app, "exit\n");
     wait(&mut f.app, "the exit", |a, _| a.ssh.recent.len() == 1);
     assert_eq!(
         f.recent_file(),
         format!(
-            "{}\t-i credentials/id_fixecom root@app.fixecom.vn\n",
+            "{}\t-i credentials/id_example root@app.example.vn\n",
             canonical(&b)
         )
     );
@@ -1620,7 +1620,7 @@ fn ui_s5_the_window_shows_what_runs_and_cuts_long_rows_in_the_middle() {
     f.app.ssh.recent = vec![Entry::new(long, Some(PathBuf::from(f.project()))).unwrap()];
     slash(
         &mut f.app,
-        "/ssh -i credentials/id_fixecom root@app.fixecom.vn",
+        "/ssh -i credentials/id_example root@app.example.vn",
     );
     let screen = pump(&mut f.app);
     let runs = screen
@@ -1633,7 +1633,7 @@ fn ui_s5_the_window_shows_what_runs_and_cuts_long_rows_in_the_middle() {
         "{screen}"
     );
     assert!(
-        screen.contains("id_fixecom root@app.fixecom.vn"),
+        screen.contains("id_example root@app.example.vn"),
         "{screen}"
     );
     key(&mut f.app, KeyCode::Esc);
@@ -1784,14 +1784,14 @@ fn sec_5_recent_lines_with_a_bundled_i_or_a_config_file_only_fill_the_input() {
 #[test]
 fn ui_s5_a_long_command_keeps_its_destination_and_the_box_keeps_its_height() {
     let mut f = fx("");
-    let root = f.path("a-folder-with-a-long-name/and-another-long-one/fixecom");
+    let root = f.path("a-folder-with-a-long-name/and-another-long-one/example");
     std::fs::create_dir_all(&root).unwrap();
     std::fs::write(root.join("main.rs"), "fn main() {}\n").unwrap();
     f.app.add_root(&root).unwrap();
     f.app.open_path(&root.join("main.rs")).unwrap();
     // The reviewer's line without `-F` (a line with `-F` shows the config-file hint instead).
-    let long = "-i credentials/id_fixecom -o IdentityFile=config/second_key -o \
-                UserKnownHostsFile=config/known_hosts root@app.fixecom.vn";
+    let long = "-i credentials/id_example -o IdentityFile=config/second_key -o \
+                UserKnownHostsFile=config/known_hosts root@app.example.vn";
     let base = Some(PathBuf::from(canonical(&root)));
     f.app.ssh.recent = vec![
         Entry::new("web1", base.clone()).unwrap(),
@@ -1815,14 +1815,14 @@ fn ui_s5_a_long_command_keeps_its_destination_and_the_box_keeps_its_height() {
         .unwrap_or_else(|| panic!("{screen}"));
     let detail: Vec<&str> = rows[runs..runs + 3].to_vec();
     assert!(
-        detail.iter().any(|l| l.contains("root@app.fixecom.vn")),
+        detail.iter().any(|l| l.contains("root@app.example.vn")),
         "the destination stays: {screen}"
     );
     assert!(
         detail.iter().any(|l| l.contains('…')),
         "the cut is marked: {screen}"
     );
-    assert!(!rows[runs + 3].contains("fixecom"), "{screen}");
+    assert!(!rows[runs + 3].contains("example"), "{screen}");
 }
 
 /// The detail rows under the list's separator in `screen`.

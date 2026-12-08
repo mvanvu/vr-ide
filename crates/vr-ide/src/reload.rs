@@ -149,9 +149,14 @@ pub fn probe(exe: &Path, wait: Duration) -> Result<(), String> {
     Ok(())
 }
 
-/// "IDE: Reload": [`request_with`] the installed binary.
+/// "IDE: Reload": [`request_with`] the installed binary, or the newest install of vr-ide when
+/// one was installed after it (D-WS2-25, [`crate::newest::reload_target`]).
 pub fn request(app: &mut App) {
-    request_with(app, installed_exe());
+    let prefer = app.settings.prefer_newest_install;
+    request_with(
+        app,
+        installed_exe().map(|p| crate::newest::reload_target(prefer, p)),
+    );
 }
 
 /// Checks, keeps and records everything (see the module docs), then quits; on any failure an

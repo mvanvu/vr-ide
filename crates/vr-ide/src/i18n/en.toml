@@ -1296,6 +1296,7 @@ write_failed = "Cannot reload: {file} could not be written ({error}); vr-ide kee
 no_state = "Cannot reload: vr-ide has no state folder; vr-ide keeps running"
 replace_running = "Cannot reload while a project replace writes files"
 cleanup_running = "Cannot reload while Disk Cleanup removes files; press s in its view to stop it first"
+newer_installed = "A newer vr-ide was installed ({path}): IDE: Reload (/reload) applies it and keeps your session"
 
 # P4-2c (D118-6): an account's own ai-dev-team install (own section; keep other tasks' keys out).
 [ai]

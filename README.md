@@ -108,7 +108,7 @@ and run `sh vr-ide-install.sh`.
 The script downloads the latest release's `SHA256SUMS`, its signature `SHA256SUMS.asc` and the
 `.deb` into a private temp folder, checks the signature against the release key built into the
 script (fingerprint `2C30E91F97E5A566BEFF373736C30B9165329B85`, also in this repository at
-`packaging/apt/vr-ide.asc`; vr-ide and vr-telex share this key) and the `.deb`'s SHA-256, and
+`packaging/apt/vr-ide.asc`; vr-ide and project-a share this key) and the `.deb`'s SHA-256, and
 stops before `sudo` if any check fails. Then it runs `sudo apt install -y` on the `.deb` (sudo
 asks for your password) and removes the temp folder. It refuses to run as root.
 
@@ -242,6 +242,13 @@ git pull
 scripts/install.sh
 ```
 
+After the build the script checks the app menu. When the `vr-ide.desktop` entry the menu uses
+starts another vr-ide (typically `/usr/bin/vr-ide` of the `.deb`, from
+`/usr/share/applications`), it runs the new binary's `--install-desktop`, so your own entry in
+`~/.local/share/applications` starts the new build; that entry wins over the system one. It prints
+what it did, and names every vr-ide you have running from another binary: quit it and start it
+again from the menu. `--no-desktop` leaves the menu entry as it is.
+
 Uninstall:
 
 ```
@@ -251,6 +258,20 @@ rm -rf ~/.cargo/share/vr-ide  # the helpers (<dir>/share/vr-ide with --root)
 
 This removes only the program. Your settings and keymap (`~/.config/vr-ide`) and the recovery files
 (`~/.local/state/vr-ide`) stay; delete them yourself if you want them gone.
+
+### Which vr-ide runs
+
+With the package and a source install on one machine, the one installed last runs. At start,
+vr-ide compares its own file with `/usr/bin/vr-ide` and `~/.cargo/bin/vr-ide` (`$CARGO_HOME/bin`
+when set) and, when another of them was installed later (by the file's change time, which dpkg and
+`cargo install` both set at install), starts that one instead with the same arguments. IDE: Reload
+restarts into the newest install, and a running vr-ide shows once "A newer vr-ide was installed"
+when one appears, so a reload applies it with your session kept. Only a file owned by root or by
+you that no one else can write counts, and every folder above it must be the same (a sticky folder
+such as `/tmp` is fine; group write is fine for your own private group, as umask 0002 gives); it
+never moves to an install older than the running one; a build run from a `target` folder or an
+install under another `--root` is never switched. `prefer_newest_install = false` in
+`settings.toml` turns this off.
 
 ## Quick start
 
@@ -660,7 +681,7 @@ asking (see [Workspace](#workspace-several-folders)).
 - Dragging the mouse selects and copies to the clipboard; a click on one cell only gives the focus
   (it selects nothing and leaves the clipboard as it was). `ctrl+shift+v` pastes (bracketed when
   the program asked for it), as does your terminal's own paste; in the window it also works while
-  an input method such as vr-telex is on, including right after a word typed in Vietnamese mode.
+  an input method such as project-a is on, including right after a word typed in Vietnamese mode.
 - `ctrl+click` on a link opens it ([Links](#links-in-terminal-and-ai-tabs)).
 - Colours: the terminal panel and the AI panel follow the theme. In `synthwave` and `dracula` they
   take the editor's own background, text and selection colours; in `dark` and `light`, which leave
@@ -1088,7 +1109,7 @@ and known hosts apply as they do in a terminal.
 - Open the command window (`F1`) and type `ssh` and a space (or `/ssh `, or pick SSH: Connect to
   Host). The list shows the open sessions first, then recently used lines, then the `Host` names
   of `~/.ssh/config` and the files it includes (patterns such as `*` are left out). Type what you
-  would type after `ssh ` in a terminal: `/ssh -i credentials/id_fixecom root@app.fixecom.vn`,
+  would type after `ssh ` in a terminal: `/ssh -i credentials/id_example root@app.example.vn`,
   `/ssh -p 2222 user@host`, `/ssh -J jump host`. The first row is what you typed; under the list
   the window shows `runs: ssh …`, the exact command with relative paths shown resolved. Enter
   starts the highlighted row.
@@ -1334,7 +1355,7 @@ vr-ide --tui <dir>  # --tui goes with any of the forms in Quick start
 
 | File | Purpose |
 |---|---|
-| `~/.config/vr-ide/settings.toml` | Tab width, spaces vs tabs, theme (`synthwave` by default, `dracula` also paints its own colours; `dark` and `light` share a neutral terminal palette; the terminal and AI panels use the theme's own background, text and selection colours), hidden/ignored files in the explorer, highlight size limit, terminal scrollback (`scrollback`), panel height, position and width (`terminal_height_percent`, `terminal_position`, `terminal_width_percent`) and whether NUL reaches terminal programs in a terminal without the kitty protocol (`terminal_pass_nul`, off), whether a logged-in SSH session takes the whole window (`ssh_fullscreen`, on), and the inline git blame of the cursor line (`git_inline_blame`, off), the interface language (`language`, `"en"` or `"vi"`; `/lang en` or `/lang vi` switches it at once and writes it here), and, for the window only, the font (`font_family`, `font_size`, `line_height`, see below). Built-in values: `crates/vr-config/defaults/settings.toml` |
+| `~/.config/vr-ide/settings.toml` | Tab width, spaces vs tabs, theme (`synthwave` by default, `dracula` also paints its own colours; `dark` and `light` share a neutral terminal palette; the terminal and AI panels use the theme's own background, text and selection colours), hidden/ignored files in the explorer, highlight size limit, terminal scrollback (`scrollback`), panel height, position and width (`terminal_height_percent`, `terminal_position`, `terminal_width_percent`) and whether NUL reaches terminal programs in a terminal without the kitty protocol (`terminal_pass_nul`, off), whether a logged-in SSH session takes the whole window (`ssh_fullscreen`, on), and the inline git blame of the cursor line (`git_inline_blame`, off), whether the most recently installed vr-ide runs (`prefer_newest_install`, on; see [Which vr-ide runs](#which-vr-ide-runs)), the interface language (`language`, `"en"` or `"vi"`; `/lang en` or `/lang vi` switches it at once and writes it here), and, for the window only, the font (`font_family`, `font_size`, `line_height`, see below). Built-in values: `crates/vr-config/defaults/settings.toml` |
 | `~/.config/vr-ide/keymap.toml` | Key overrides on top of the defaults; see [docs/keymap.md](docs/keymap.md) |
 | `~/.config/vr-ide/languages.toml` | File patterns → language for syntax highlighting; see [Syntax highlighting](#syntax-highlighting). Built-in table: `crates/vr-config/defaults/languages.toml` |
 
