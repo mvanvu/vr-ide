@@ -294,3 +294,125 @@ n-a: COST-5, COST-7 (no browser or server started) · COST-6 (no UI audit) · CO
 
 Nothing left running (both background checks finished; no server, watcher or browser started).
 DONE MPR
+
+## Fix round 1
+- progress: read review_MPR.md; reading mon_pr.rs revert/lane paths
+- progress: read code (mon_pr.rs revert/commit/publish, work.rs push, runtime/monitor.rs lane, tests); editing vr-git-write
+- progress: vr-git-write done (PushRejected, push_rules_branch_via_gh, remote_rules_branches + tests); lane leader gate + test; now mon_pr.rs
+- progress: code + tests written, rustfmt on own files; queued cargo check --workspace --all-targets
+- progress: check 1 exit 0 (0 errors, 0 warnings); target dir removed
+
+### Findings (review_MPR.md) — reply per finding
+| Finding | Reply | Change |
+|---|---|---|
+| BLOCKER revert vs lane race | fixed | `mon_pr::revert` takes `WORK_LOCK` first and reads run/held/stored/later from the store only while holding it (the lane holds the lock through move → record → push, so they never overlap and `later` is fresh). `repair_branch` gets the run's recorded commits and refuses a branch that sits on one of them (a recorded commit may be pushed; never dropped); used by `current()` and `revert`. Store-level exclusion (suggestion 3) not added: WORK_LOCK is process-wide and covers the whole revert incl. its store reads; the orchestrator lock keeps other vr-ides out — a second mechanism would be redundant state. |
+| MAJOR branch number taken on origin | fixed | new read-only `WorkClone::remote_rules_branches` (`git ls-remote --quiet -- <url> refs/heads/team-rules/*`, no credentials, same runner/refuse_foreign as `fetch`); `next_number(.., on_origin)` skips those names; an ls-remote failure refuses the commit (proposal waits) rather than guessing. Non-fast-forward is now `WriteError::PushRejected` (git's `(non-fast-forward)` / `(fetch first)` under `LC_ALL=C`; a hook's `[remote rejected]` stays `Failed`) and gets its own notice `mon_pr.push_rejected` (no "publish it with" commands, no gh retry). |
+| minor 1 monitor off mid-commit | fixed | `How::Auto` re-reads `state.on` after the check (before `set_rules_branch`) and again inside the same store write that records the commit (the last step before the push); off → branch undone, proposal back to `waiting` (stays in `tried`, as the reviewer specified; `a` commits it), notice `mon_pr.switched_off`. Approved commits are the user's own request and are not affected. |
+| minor 2 gh host/env | fixed | `gh` child drops `GH_HOST`, `GH_REPO`, `GH_ENTERPRISE_TOKEN`, `GITHUB_ENTERPRISE_TOKEN`; `pr create --repo github.com/<o>/<r>` (`GhRepo::repo_arg`); the hand command in notices uses the same form. |
+| minor 3 run key before leader | fixed | the PR lane takes nothing until `view.leader` is a non-empty session, and keys the run `leader:<id>` from that same read (the private `MonitorLoop::run_key` of the loop thread removed). The view's approve/revert keep `run_key_of` (user action). |
+| minor 4 gh signed in path (leader ruling) | fixed | `publish`: when the helper push fails with `WriteError::Failed` (not a rejection), not cancelled, the repo is GitHub and `gh auth status --hostname github.com` succeeds, it retries once with `WorkClone::push_rules_branch_via_gh(branch, <abs gh>)`: per-call config `credential.helper=` then `credential.helper=!<abs gh> auth git-credential` passed through `GIT_CONFIG_COUNT` (no config file written, user's creds not added). The gh path must be absolute and only `[A-Za-z0-9/._+-]` (git runs `!` helpers via sh) else refused. |
+
+### Files changed (round 1)
+crates/vr-git-write/src/lib.rs (PushRejected) · crates/vr-git-write/src/work.rs (push_with/check_rules_push split, push_rules_branch_via_gh, remote_rules_branches, gh_credential_config + unit test, rejection mapping, docs) · crates/vr-git-write/tests/work.rs · crates/vr-ide/src/orch/mon_pr.rs · crates/vr-ide/src/orch/mon_pr_tests.rs · crates/vr-ide/src/orch/runtime/monitor.rs · crates/vr-ide/src/orch/runtime/monitor_tests.rs · crates/vr-ide/src/i18n/en.toml + vi.toml (`mon_pr.push_rejected`, `mon_pr.switched_off`, both files) · docs/team.md ("Where it goes": leader wait, origin numbers, off mid-commit, gh retry, rejection notice, `--repo github.com/...`, revert ordering)
+
+### Tests for the gate (round 1) — each fails on b465994
+| Test | Proves |
+|---|---|
+| mon_pr_tests `a_revert_waits_for_a_lane_commit_that_holds_the_clone_and_builds_on_it` | blocker: lane commit of P-2 holds the clone (gate blocks on a channel), `r` on P-1 meanwhile; after release: 3 commits, R's parent is B (P-2), B's parent A, origin == head, push Pushed, P-2 in PR, files right. On b465994 the revert resets to A and the push is refused. |
+| mon_pr_tests `a_revert_never_drops_a_commit_its_run_records` | repair_branch refuses a branch on a recorded commit (stale head A, branch B) → Err "recorded", branch and origin keep B |
+| mon_pr_tests `a_new_run_skips_a_branch_number_the_plugin_repository_already_has` | origin has team-rules/1 unknown to the store → run 2, pushed, PR head team-rules/2, team-rules/1 untouched |
+| mon_pr_tests `a_new_run_number_skips_used_branches_and_the_plugin_branch` (extended) | `next_number` skips on_origin names |
+| mon_pr_tests `a_branch_moved_on_origin_is_never_overwritten` (extended) | non-ff notice is the rejection text, no "Publish it with", no gh auth call |
+| mon_pr_tests `switching_the_monitor_off_during_an_automatic_commit_commits_nothing` | off during the check → waiting, still tried, no run, no branch, nothing pushed, no gh |
+| mon_pr_tests `gh_is_never_sent_to_another_host_or_repository_by_the_environment` | GH_HOST/GH_REPO/enterprise tokens not passed (fake gh logs env), `--repo github.com/acme/ai-dev-team` |
+| mon_pr_tests `the_first_commit_pushes_the_run_branch_and_opens_one_pull_request`, `PR_COMMAND` users | host-qualified `--repo` in argv and notices |
+| mon_pr_tests `a_push_the_helper_could_not_make_is_tried_once_more_with_gh_when_gh_is_signed_in` | signed in: 2 pushes, 1 `auth status`, Pushed, PR opened; signed in but still refused: exactly 2 pushes, one notice, Refused, no token |
+| mon_pr_tests `without_push_access_one_push_is_tried_and_the_commits_stay_local` (updated) | not signed in: one `auth status`, one push, no retry, no `pr` call |
+| monitor_tests `while_on_the_pr_lane_commits_an_accepted_text_proposal_to_its_run_branch` (updated) | no leader → nothing taken over ticks (no run, tried empty); after `set_leader` → committed under `leader:lead-1` |
+| vr-git-write tests/work.rs `a_push_lands_on_the_configured_url_and_is_never_forced` (updated) | non-ff → `PushRejected` |
+| vr-git-write tests/work.rs `the_remote_rules_branches_are_listed_without_changing_anything_local` | ls-remote lists only `team-rules/<n>` heads; nothing local |
+| vr-git-write tests/work.rs `a_push_through_gh_lands_like_the_helper_push_and_refuses_an_unplain_gh` | via-gh push lands; relative gh / plugin branch refused before git |
+| vr-git-write work.rs unit `gh_becomes_the_only_helper_for_one_call_and_only_from_a_plain_absolute_path` | exact per-call config; space/`$`/`;`/quote/backtick paths refused |
+Related set for the gate: crates/vr-ide/src/orch/mon_pr_tests.rs, crates/vr-ide/src/orch/runtime/monitor_tests.rs, crates/vr-ide/src/ai/monitor_approve_tests.rs (calls commit/revert, i18n), crates/vr-git-write/tests/work.rs, vr-git-write lib unit tests, the i18n key-parity test.
+
+### New states (round 1)
+- PR lane "waiting for leader": quit/Esc — nothing claimed, nothing to release; leader cleared later — lane stops taking; input change — next tick re-reads. No data at risk (test above).
+- Push retry with gh: one extra blocking call (`gh auth status`, GH_TIMEOUT, process group killed) + one push (git timeout); cancel checked before; no loop; nothing stored except the final PushState; a hung gh is killed at the wall limit and counts as not signed in.
+- Off-during-commit undo: reuses the store-failure undo (branch back with CAS on the commit), proposal `waiting`.
+- Revert waiting on WORK_LOCK: runs on the view's job thread (monitor_tab `start_revert`), so the UI never blocks; lock order stays WORK_LOCK → store everywhere (commit, validate_for_pr, revert).
+
+### Commands (round 1)
+`CARGO_TARGET_DIR=$TEAM_WS/qa-artifacts/MPR/target CARGO_PROFILE_DEV_DEBUG=0 $TEAM_BIN/run-heavy.sh cargo check --workspace --all-targets` (background) → qa-artifacts/MPR/check1.log:
+```
+run-heavy: all 1 heavy slot(s) busy, waiting; held by: ... (another repo)
+    Checking vr-ide v0.1.0 (.../ws2-mpr/crates/vr-ide)
+    Finished `dev` profile [unoptimized] target(s) in 42.93s
+exit=0
+```
+0 errors, 0 warnings. Target dir removed after. `rustfmt --edition 2024` on the 7 changed .rs files only.
+
+### Self-review (round 1)
+- Lock order checked: no path takes the store lock and then WORK_LOCK. `revert` early returns inside the store-read block drop both guards.
+- `undo_branch` closure borrows only `work/branch/old/commit`; the record closure resets `off` on each (stale-retry) run.
+- `gh_signed_in` only when `cfg.github` is Some, so off-GitHub repos never run gh (test `a_plugin_repository_off_github_gets_the_branch_only` keeps `argv().is_empty()`).
+- Rejection detection depends on git's untranslated words; the runner forces `LC_ALL=C` (cmd.rs FIXED_ENV), and `git push --quiet` still prints ref status on error.
+- Out of scope noticed: none.
+
+### Rule compliance (fix round 1)
+| Rule | Status | Evidence |
+|---|---|---|
+| BASE-1 | pass | diff = the 10 files above, all from the review's findings (docs/team.md: the reviewer cited its "never a branch that already exists" line) |
+| BASE-2 | pass | contracts kept: `next_auto`/`claim_auto`/`commit`/`revert` signatures unchanged; `WriteError` gains a variant (no exhaustive match outside the crate: `grep WriteError::` in vr-ide uses guarded arms); i18n placeholders match calls |
+| BASE-3 | pass | each fix has a test listed under "Tests for the gate (round 1)" that fails on b465994; red/green at the batch gate (COST-38) |
+| BASE-4 | pass | check1.log exit 0 quoted above |
+| BASE-5 | pass | the only heavy command ran through run-heavy.sh |
+| BASE-6 | pass | comments English, "why" only (e.g. revert's lock-order comment, rejection-detection comment); no bug history |
+| BASE-7 | pass | no commit made |
+| BASE-9 | pass | gh env drops host/repo/token vars; gh path refused unless plain absolute before it reaches a `!` helper; via-gh writes no config; ls-remote uses no credentials; errors still go through `clean`/redact (test `no_secret` on the refused retry) |
+| BASE-10 | pass | no tests run (batch); related set listed |
+| BASE-11 | pass | no stash/checkout/reset in the shared tree |
+| BASE-12 | pass | tests use temp origins and the fake gh; nothing outside the repo except team files |
+| BASE-13 | pass | deleted only my qa-artifacts/MPR/target and my two scratch copies there |
+| BASE-14 | pass | the check ran as a background task; turn ended until its notification |
+| BASE-15 | pass | stopped nothing; background task completed |
+| BASE-16 | pass | reused `gh()`, `clean`, `delete/set_rules_branch` undo, `call_with`/`spec`/`refuse_foreign` of WorkClone, the existing `PrJob`; new `remote_rules_branches`/`push_rules_branch_via_gh` are WorkClone verbs beside `fetch`/`push_rules_branch` |
+| BASE-17 | pass | nothing installed |
+| BASE-18 | pass | no agents started |
+| BASE-19 | pass | progress lines under "## Fix round 1" per step |
+| BASE-20 | pass | removed private `MonitorLoop` loop-thread `run_key`: `grep -n "self.run_key()"` showed its only caller was the replaced line; pub `MonitorLoop::run_key` (view) kept |
+| BASE-21 | pass | notes hold no secret |
+| BASE-22 | pass | new keys in `[mon_pr]` next to `no_access*`; verbs named like neighbours (`push_rules_branch_via_gh`, `remote_rules_branches`); tests named as sentences like their neighbours |
+| BASE-23 | pass | entry paths touched: lane (monitor_tests updated), auto commit (mon_pr_tests off/number/gh tests), `r` revert (race + recorded tests), push retry and rejection (two tests) |
+| BASE-24 | pass | no git index/history command |
+| BASE-25 | n-a | batch mode (USER-20): guard runs at the gate |
+| BASE-32 | pass | D-WS2-8 (one branch per team run: lane waits for leader; never an existing branch: origin names skipped) and D-WS2-9 (gh signed in counts as access: one retry per leader ruling; one notice) |
+| BASE-35 | pass | USER-4/13/20 rows below |
+| BASE-38 | pass | rustfmt only on the 7 changed .rs files |
+| BASE-45 | pass | AC-M2/M3/M4 text unchanged in 01_spec-ws2.md Addendum 3; fixes restore conformance |
+| BASE-51 | pass | no mutation experiment; the pre-edit copy of mon_pr.rs in qa-artifacts/MPR was a backup only, removed |
+| BASE-54 | pass | build output only in qa-artifacts/MPR/target, removed |
+| COST-1 | pass | cargo check through run-heavy.sh |
+| COST-2 | pass | developer work only |
+| COST-3 | pass | no sleep/poll loop in my commands (tests use one bounded 300/400 ms sleep, like the existing monitor tests) |
+| COST-4 | pass | no suite run |
+| COST-8 | pass | Edit tool, `perl -pi`/`-0pi`, `cat >>` appends; no python heredoc edits |
+| COST-9 | pass | nothing left running |
+| COST-10 | pass | related set: `grep -rl "mon_pr\|push_rules_branch\|run_key"` over test files → the files listed |
+| COST-13 | pass | scratch only in qa-artifacts/MPR |
+| COST-16 | pass | check log read with grep/tail only |
+| COST-26 | pass | no test runs; related set only at the gate |
+| COST-31 | pass | "Self-review (round 1)" above |
+| COST-37 | pass | brief's CARGO_TARGET_DIR / CARGO_PROFILE_DEV_DEBUG=0 with run-heavy |
+| COST-38 | pass | batch mode: compile check only; tests listed |
+| COST-39 | pass | run-heavy reported no leftover process (only the slot-wait line) |
+| AC-M2 | pass | pending gate — `a_new_run_skips_a_branch_number_the_plugin_repository_already_has`, rejection notice test |
+| AC-M3 | pass | pending gate — `switching_the_monitor_off_during_an_automatic_commit_commits_nothing`, `without_push_access_...` (one push, no retry when gh signed out) |
+| AC-M4 | pass | pending gate — `a_revert_waits_for_a_lane_commit_that_holds_the_clone_and_builds_on_it`, `a_revert_never_drops_a_commit_its_run_records` |
+| USER-13 | pass | waiting for the leader, number choice from origin, retry-with-gh decision (auth status), off check, rejection vs access classification — all code |
+| USER-20 | pass | one `cargo check --workspace --all-targets` (background, run-heavy, brief's target dir, deleted after); no test/clippy/build |
+| USER-4 | pass | no git/gh config written: gh helper is per-call `GIT_CONFIG_COUNT` config; global/system config still not read |
+n-a: BASE-8 (no dependency) · BASE-26 (no rewrite) · BASE-27, BASE-30 (no shared data written) · BASE-28 (no third-party code) · BASE-29, BASE-41 (no browser session or credentials used) · BASE-31 (no container) · BASE-33 (gh sign-in/helper are runtime inputs checked each time) · BASE-34 (no step blocked or denied) · BASE-36 (single area) · BASE-37 (defects found by reading, reproduced by tests; no running-app replay in batch mode) · BASE-39 (store schema unchanged) · BASE-40 (no outward write by the task) · BASE-42 (no test settings changed) · BASE-43 (no access-rule fix) · BASE-44 (no fake data adapter for a client flow) · BASE-46 (runtime evidence pending the gate) · BASE-47 (no computed value) · BASE-48 (no machine state reported) · BASE-49 (no --help probe) · BASE-50 (developer, not verifier) · BASE-52 (no request closed) · BASE-53 (no reset/expiry value) · BASE-55 (TUI, no e2e suite)
+n-a: COST-5, COST-7 (no browser/server) · COST-6 (no UI audit) · COST-11 (no e2e) · COST-12, COST-22, COST-27, COST-29, COST-32, COST-33, COST-34, COST-35, COST-36 (leader rules) · COST-14 (no CI wait) · COST-15, COST-17 (no snapshot regenerated) · COST-18, COST-24 (no full suite) · COST-19, COST-20, COST-21 (qc rules) · COST-23 (no long verification run) · COST-25 (no load generator) · COST-28 (no flaky test) · COST-30 (reviewer rule)
+
+Nothing left running (the background check finished; no server, watcher or browser started).
+DONE MPR

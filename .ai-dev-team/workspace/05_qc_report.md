@@ -3909,3 +3909,135 @@ Tree ws2-int @ b079921. Logs: qa-artifacts/GATE-WS2/r3_*.log (target dir deleted
 - Leak: run-heavy still reports "stopped 54 process(es) the command left running: 54 ssh-agent -s" after the full lib run (COST-39). Down from 68/62 but not zero: some other tests still spawn ssh-agent without cleanup. The 3 ime runs reported no leak. (The lib run also waited once for the heavy slot, held by another process.)
 
 QC_PASS GATE-WS2 (all tests green; one open item: 54 leaked ssh-agent processes)
+
+## GATE-WS2B
+Tree: .claude/worktrees/ws2b-int, team/ws2b at d1caaf9. Logs: $TEAM_WS/qa-artifacts/GATE-WS2B/*.log (target dir deleted).
+| # | Command | Result |
+|---|---|---|
+| 1 | cargo fmt --all --check | exit 0, clean |
+| 2 | run-heavy cargo clippy --workspace --all-targets -D warnings | exit 0, 0 warnings/errors |
+| 3 | run-heavy cargo test -p vr-git-write | pass: 15+15+18+19+38 passed, 0 failed |
+| 4 | run-heavy cargo test -p vr-ide --lib -j 4 | FAIL: 3141 passed, 6 failed, 15 ignored (baseline 3122/0). Leftover: 52 `ssh-agent -s` stopped by run-heavy |
+| 4b | rerun of the 6 failing tests once | 0 passed, 6 failed again (deterministic, not flaky) |
+| 5 | run-heavy cargo test -p vr-ide --test remote_guard | pass: 25 passed, 0 failed (644s). No leftover report |
+Snapshot mismatches: none (no ai_tab_menu_remove or other snapshot test failed). ETXTBSY: not seen.
+
+### Failures (vr-ide lib)
+1. ai::usage_sync::tests::a_reading_ten_minutes_old_shows_its_time_everywhere (usage_sync_tests.rs:335): `!label.contains('@')` failed, label " 1 claude@work 5h 45% wk 31% x ". Touches AU (ai/usage_sync).
+2. orch::runtime::monitor_tests::while_on_the_pr_lane_commits_an_accepted_text_proposal_to_its_run_branch (monitor_tests.rs:1007): left None, right Some("# Dev team, dated\n"). Touches MPR (orch/runtime/monitor).
+3. orch::runtime::monitor_tests::with_the_monitor_off_nothing_is_committed_and_an_interrupted_commit_waits_again (monitor_tests.rs:1051): panic with message `[]`. Touches MPR.
+4. ui::tests::orch_monitor_tests::orch_monitor_a_proposal_in_pr_shows_its_pull_request_and_commit (orch_monitor_tests.rs:725): "the row names its commit", screen shows "P-1 in PR text · D1 · skills/dev-team/SKILL…" with no commit. Touches MPR (ui/orch_monitor).
+5. remote_ai_tests::qc_s8a::remote_ai_qc_s8a_places_flow (remote_ai_tests.rs:1681): "unexpected state subfolders in the SSH window: {"ai-account-state"}". Touches AU (ai account state; a new state dir read in a remote window).
+6. remote_ai_tests::remote_ai_server_session_reads_no_local_account_state (remote_ai_tests.rs:736): "local account state touched in a remote window: open(<state>/ai-account-state, O_RDONLY...)". Touches AU (same cause as 5).
+Likely cross-task interactions on the merged tree: 5/6 AU opens ai-account-state in a remote window; 1 AU usage label shows the account after a sibling window report; 2-4 MPR monitor commit never reaches InPr/commit (possibly interaction with AU/SSHA changes or a missing fake-gh/test env). Not root-caused per COST-21.
+
+### SSHA goal
+ssh-agent leftover count: 52 after the lib run (goal 0 not met). remote_guard and other runs reported none.
+
+## GATE-WS2B rerun 2
+Tree: .claude/worktrees/ws2b-int, team/ws2b at e078eca. Logs: $TEAM_WS/qa-artifacts/GATE-WS2B/*.log (target dir deleted).
+| # | Command | Result |
+|---|---|---|
+| 1 | cargo fmt --all --check | FAIL: diffs in crates/vr-fs/src/file_index.rs (1) and crates/vr-ide/src/explorer_menu_tests.rs (3 hunks, EK keymap asserts) |
+| 2 | run-heavy cargo clippy --workspace --all-targets -D warnings | exit 0 |
+| 3 | run-heavy cargo test -p vr-config | pass: 45+32+8 passed, 0 failed |
+| 4 | run-heavy cargo test -p vr-git-write | pass: 15+15+18+19+38 passed, 0 failed |
+| 5 | run-heavy cargo test -p vr-ide --lib -j 4 | FAIL: 3135 passed, 23 failed, 15 ignored. Leftover ssh-agent -s: 48 stopped by run-heavy (goal 0 NOT met) |
+| 5b | rerun of the 23 failing tests once | 0 passed, 23 failed (deterministic) |
+| 6 | CAL snapshot regen (INSTA_UPDATE=always, 12 insta-only tests) | 11 pass after regen, 1 still fails (w1_the_whole_card_follows_the_image_row_by_row, welcome_tests.rs:1882) |
+| 7 | remote_guard | not run (steps 1-5 failed) |
+MPR/AU failures of the previous run (6) are gone; GF6/GF7 hold. SSHA/GF8 leak persists (48).
+
+### Failures (vr-ide lib), non-snapshot logic assertions (not regenerated; all touch CAL, except 1)
+1. explorer_menu_tests::space_space_in_the_explorer_lists_only_the_files_under_the_folder (explorer_menu_tests.rs:990): "other/c.txt is outside src". EK (space-space file list).
+2. welcome_tests::a_31_day_month_starting_on_sunday_has_six_weeks_and_fits (welcome_tests.rs:2836:37): "╭──────╮" is not a number. CAL.
+3. welcome_tests::lunar_month_boundary_in_the_one_row_grid_en_and_vi (2836). CAL.
+4. welcome_tests::lunar_month_boundary_in_the_two_row_grid_en_and_vi (2836). CAL.
+5. welcome_tests::leap_lunar_month_start_and_its_neighbours (2836). CAL.
+6. welcome_tests::tet_week_shows_1_1_and_the_lunar_days_around_it (2836). CAL.
+7. welcome_tests::the_grid_starts_on_monday_ends_on_sunday_and_has_no_inner_divider (1214). CAL.
+8. welcome_tests::the_page_has_priority_over_the_recent_files (1690). CAL.
+9. welcome_tests::w1_every_element_wears_the_style_of_the_image_in_every_theme (2077). CAL.
+10. welcome_tests::w1_the_card_at_120x40_keeps_the_week_gaps_and_drops_from_the_bottom (2248). CAL.
+11. welcome_tests::welcome_colours_meet_contrast_in_every_painted_theme (416:25): TrueColor 120x40 "╭" at 18,18 Rgb(67,41,106) on bg is 1.54 (new border colour fails contrast). CAL.
+12. welcome_tests::w1_the_whole_card_follows_the_image_row_by_row (1882:32): "▄" not in row 10 (after snapshot regen). CAL.
+(The 12 insta-only tests failed on CAL-only snapshot differences; 11 pass after regen.)
+
+### Regenerated .snap files (all 120x*; none at 80x24 or 40x12 changed; leader commits)
+  - crates/vr-ide/src/snapshots/vr_ide__slash_tests__render_slash_error_120x40.snap
+  - crates/vr-ide/src/snapshots/vr_ide__slash_tests__render_slash_list_120x40.snap
+  - crates/vr-ide/src/ui/tests/snapshots/vr_ide__ui__tests__ai_view_tests__ai_hidden_notify_120x40.snap
+  - crates/vr-ide/src/ui/tests/snapshots/vr_ide__ui__tests__i18n_view_tests__welcome_vi_120x40.snap
+  - crates/vr-ide/src/ui/tests/snapshots/vr_ide__ui__tests__welcome_tests__welcome_120x40.snap
+  - crates/vr-ide/src/ui/tests/snapshots/vr_ide__ui__tests__welcome_tests__welcome_cal_feb2027_en_120x36.snap
+  - crates/vr-ide/src/ui/tests/snapshots/vr_ide__ui__tests__welcome_tests__welcome_cal_feb2027_vi_120x36.snap
+  - crates/vr-ide/src/ui/tests/snapshots/vr_ide__ui__tests__welcome_tests__welcome_cal_nov2026_en_120x40.snap
+  - crates/vr-ide/src/ui/tests/snapshots/vr_ide__ui__tests__welcome_tests__welcome_cal_nov2026_vi_120x40.snap
+  - crates/vr-ide/src/ui/tests/snapshots/vr_ide__ui__tests__welcome_tests__welcome_cal_thanh_long_vi_120x40.snap
+  - crates/vr-ide/src/ui/tests/snapshots/vr_ide__ui__tests__welcome_tests__welcome_legacy_keyboard_120x40.snap
+  - crates/vr-ide/src/ui/tests/snapshots/vr_ide__ui__tests__welcome_tests__welcome_no_folder_120x40.snap
+  - crates/vr-ide/src/ui/tests/snapshots/vr_ide__ui__tests__welcome_tests__welcome_ssh_active_120x40.snap
+  - crates/vr-ide/src/ui/tests/snapshots/vr_ide__ui__tests__welcome_tests__welcome_w1_en_120x40.snap
+  - crates/vr-ide/src/ui/tests/snapshots/vr_ide__ui__tests__welcome_tests__welcome_w1_en_120x56.snap
+  - crates/vr-ide/src/ui/tests/snapshots/vr_ide__ui__tests__welcome_tests__welcome_w1_styles_dark_vi_120x40.snap
+  - crates/vr-ide/src/ui/tests/snapshots/vr_ide__ui__tests__welcome_tests__welcome_w1_styles_dark_vi_120x56.snap
+  - crates/vr-ide/src/ui/tests/snapshots/vr_ide__ui__tests__welcome_tests__welcome_w1_styles_light_vi_120x40.snap
+  - crates/vr-ide/src/ui/tests/snapshots/vr_ide__ui__tests__welcome_tests__welcome_w1_styles_light_vi_120x56.snap
+  - crates/vr-ide/src/ui/tests/snapshots/vr_ide__ui__tests__welcome_tests__welcome_w1_styles_synthwave_vi_120x40.snap
+  - crates/vr-ide/src/ui/tests/snapshots/vr_ide__ui__tests__welcome_tests__welcome_w1_styles_synthwave_vi_120x56.snap
+  - crates/vr-ide/src/ui/tests/snapshots/vr_ide__ui__tests__welcome_tests__welcome_w1_vi_120x40.snap
+  - crates/vr-ide/src/ui/tests/snapshots/vr_ide__ui__tests__welcome_tests__welcome_w1_vi_120x56.snap
+  - crates/vr-ide/src/ui/tests/snapshots/vr_ide__ui__tests__welcome_tests__welcome_w1_whole_vi_120x71.snap
+
+AC-C1: new 120x40 snapshots show bordered cells (╭ ┬ ┼ ┤ │ lines, solar over lunar, e.g. welcome_cal_nov2026_en_120x40, welcome_w1_whole_vi_120x71). 80x24/40x12 snapshots unchanged (0 changed files). But the tests above still assert the old layout/contrast, so AC-C1 is not green.
+
+## Rule check GATE-WS2B
+| Rule | Result |
+|---|---|
+| USER-20 | PASS: one cargo at a time via run-heavy, sequential |
+| COST-21 | PASS: failures rerun once (deterministic), no root-causing |
+| SSHA/GF8 goal 0 leftover | FAIL: 48 ssh-agent -s leftovers after lib run |
+| AC-C1 | PARTIAL: snapshots bordered and 80x24/40x12 unchanged; CAL logic tests and contrast check fail |
+
+## GATE-WS2B rerun 3
+Tree: .claude/worktrees/ws2b-int, team/ws2b at b707493. Logs: $TEAM_WS/qa-artifacts/GATE-WS2B/r3*.log (target dir deleted).
+| # | Command | Result |
+|---|---|---|
+| 1 | cargo fmt --all --check | exit 0 |
+| 2 | run-heavy cargo clippy --workspace --all-targets -D warnings | FAIL: crates/vr-ide/src/ui/tests/welcome_tests.rs:1230 clippy::manual_is_multiple_of (`(x - first) % 7 == 0`) - touches GF9 (welcome tests) |
+| 3 | run-heavy cargo test -p vr-server | FAIL: pty.rs:661 pty_agents_and_which_use_absolute_path_entries_only: Which(claude, codex) found /usr/bin/codex, expected None; rerun once: same (deterministic; host has /usr/bin/codex on the helper PATH) - touches GF11 (testkit shell / PATH). Other 6 test binaries pass (75+30+8+19+31+18, 16 of 17 pty) |
+| 4 | run-heavy cargo test -p vr-remote --features testkit | FAIL as-is: e2e_drop 9 failed, no built helper dist/server/x86_64-unknown-linux-musl/vr-server (environment). Rerun with VR_REMOTE_E2E_SKIP=1 --no-fail-fast: all pass (81+9+9+1+21+57+17+30+24+19+18+50+6; e2e cases skipped, not proven) |
+| 5 | run-heavy cargo test -p vr-config / vr-git-write | pass: 45+32+8 / 15+15+18+19+38, 0 failed |
+| 6 | run-heavy cargo test -p vr-ide --lib -j 4 | 3158 passed, 1 failed, 15 ignored: w1_card_snapshots_at_120x56_120x40_and_80x24 (welcome_tests.rs:1833, snapshot welcome_w1_styles_synthwave_vi_120x56). Rerun: same. Diff only border-style letters of calendar rows. Regenerated (INSTA_UPDATE=always): passes after. |
+| 7 | remote_guard | not run (clippy and vr-server pty failed) |
+Leftover ssh-agent -s: run-heavy reported none for the lib run, vr-server, vr-remote and others (goal 0 met in output). A pgrep afterwards shows 2 `ssh-agent -s` (pids 45012, 48715, parent 4607, ~38 min old, started outside this gate's commands, not stopped by me). remote_guard not run, so its count is unknown.
+Regenerated .snap in step 6 (this rerun): crates/vr-ide/src/ui/tests/snapshots/vr_ide__ui__tests__welcome_tests__welcome_w1_styles_synthwave_vi_120x56.snap. The 24 earlier uncommitted welcome snaps passed unchanged (their border colour change did not alter them). No 80x24 / 40x12 snap changed.
+AC-C1: welcome_120x40.snap shows bordered day cells (╭──┬──╮ / │ / ├──┼──┤); 80x24 and 40x12 unchanged: confirmed.
+
+## Rule check GATE-WS2B
+| Rule | Result |
+|---|---|
+| USER-20 | held: every cargo command through run-heavy, sequential |
+| COST-21 | held: failing tests rerun once (pty, snapshot); no root-causing beyond the panic |
+| GF11 goal (0 ssh-agent) | run-heavy reported no leftovers after lib/server/remote runs; 2 old `ssh-agent -s` of another parent remain; remote_guard unverified |
+| AC-C1 | pass |
+
+## GATE-WS2B rerun 4
+Tree: .claude/worktrees/ws2b-int, team/ws2b at 4c4c059. Logs: $TEAM_WS/qa-artifacts/GATE-WS2B/r4_*.log (target dir deleted).
+| # | Command | Result |
+|---|---|---|
+| 1 | cargo fmt --all --check | exit 0 |
+| 2 | run-heavy cargo clippy --workspace --all-targets -D warnings | exit 0 |
+| 3 | run-heavy cargo test -p vr-server | pass: 75+0+30+8(1 ignored)+19+31+18+17+5+15+13, 0 failed (pty 17/17) |
+| 4 | run-heavy cargo test -p vr-remote --features testkit, VR_REMOTE_E2E_SKIP=1 --no-fail-fast | pass: 81+9+9+1+21+57+17+30+24+19+18+50+6, 0 failed (e2e_drop/e2e_install ran with e2e skipped: env-red, musl helper not built; not proven) |
+| 5 | run-heavy cargo test -p vr-ide --lib -j 4 welcome_tests | pass: 91 passed, 0 failed (full lib not run) |
+| 6 | run-heavy cargo test -p vr-ide --test remote_guard | pass: 25 passed, 0 failed (654 s) |
+Leftover ssh-agent -s: run-heavy reported no leftovers for any command. pgrep after the gate shows only pids 45012 and 48715 (parent 4607, started before the gate, not by it).
+
+## Rule check GATE-WS2B
+| Rule | Result |
+|---|---|
+| USER-20 | held: every cargo command through run-heavy, sequential |
+| COST-21 | held: no failing test this run |
+| GF11 goal (0 ssh-agent) | met for all commands incl. remote_guard (run-heavy report); 2 pre-existing agents are not from the gate |
+| AC-C1 | pass: welcome_tests 91/91 on committed snapshots, no regeneration needed |

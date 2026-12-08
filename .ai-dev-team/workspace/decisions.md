@@ -459,3 +459,7 @@ Plan 02_plan-hotup.md rev 2 answers review_plan-hotup.md B1–B10/N1–N16. Each
 - 2026-12-03 11:52 WS2 (away): unsettled legacy MR no longer blocks a monitor approve; PR commits never move the checked-out branch (MPR-b). confirm-on-return: no.
 - 2026-12-03 11:54 WS2 (away): D-WS2-10 reading for the usage-sync request — official sources only, shared per-account report from vr-ide-owned account dirs, stale shown as stale. confirm-on-return: no.
 - 2026-12-03 11:54 WS2 (away): D-WS2-11 — remove-account list hides in-use accounts; direct remove of one is refused. confirm-on-return: no.
+- 2026-12-03 12:12 WS2 (away): MPR push also retries once with 'gh auth git-credential' as credential helper for that call when the user's own helper is refused (D-WS2-9 'gh signed in' path). confirm-on-return: no.
+- 2026-12-03 13:47 WS2 (away): D-WS2-12 — explorer ctrl+shift+s/r and space space act on the selected folder. confirm-on-return: no.
+- 2026-12-03 13:54 WS2 (away): D-WS2-13 — bordered day cells where they fit; current grid kept at sizes where borders would not fit (density rule). confirm-on-return: no.
+- 2026-12-08 09:19 WS2 (user, hand-off): D-WS2-14 — usage of claude sessions outside vr-ide stays as built (shown once a vr-ide session on the account reports; 'as of HH:MM' after 10 min); no ~/.claude statusLine, no write to account settings, no undocumented endpoint.
