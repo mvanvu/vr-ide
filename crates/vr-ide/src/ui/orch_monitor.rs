@@ -915,17 +915,18 @@ fn draw_item(
             if p.proposal.safety {
                 rest += &format!(" · {}!", app.t("orch_monitor.safety_flag"));
             }
+            // AC-M1: a proposal `in PR` names its commit on the run's branch. It goes before the
+            // target path, whose length has no bound, so a narrow panel cuts the path first.
+            if p.state == ProposalState::InPr
+                && let Some((_, c)) = app.ai.mon_watch.file().pr.holding(&p.proposal.id)
+            {
+                rest += &format!(" · {}", short(&c.commit));
+            }
             if let Some(t) = p.proposal.targets.first() {
                 rest += &format!(" · {}", row_text(t));
                 if p.proposal.targets.len() > 1 {
                     rest += &format!(" +{}", p.proposal.targets.len() - 1);
                 }
-            }
-            // AC-M1: a proposal `in PR` names its commit on the run's branch.
-            if p.state == ProposalState::InPr
-                && let Some((_, c)) = app.ai.mon_watch.file().pr.holding(&p.proposal.id)
-            {
-                rest += &format!(" · {}", short(&c.commit));
             }
             (
                 item_id(it),

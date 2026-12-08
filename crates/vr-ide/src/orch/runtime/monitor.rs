@@ -30,8 +30,8 @@
 //!   its own (`mon_pr::commit`), one at a time; the tick never waits for git, the check or gh,
 //!   and the commit's notices come back on a later tick. The run is the watched leader's
 //!   session; until a leader is known the lane takes nothing (one branch per team run). A
-//!   commit a quit or a crash cut short leaves its proposal `applying`: the next start gives it
-//!   `waiting` back.
+//!   commit a quit or a crash cut short leaves its proposal `applying`: the next start's Owner
+//!   store open gives it `waiting` back (AC-M9).
 //!
 //! Every decision here is code (USER-13): when to scan, which run's snapshot a stage reads, the
 //! draft's targets, the identifiers, the reconcile, which proposal is committed and when, and
@@ -447,19 +447,8 @@ impl Ctx {
         ) {
             self.shared.notice(n);
         }
-        // A commit of an earlier instance that never ended holds no thread now.
-        match release_applying(&self.store, None) {
-            Ok(ids) => {
-                for id in ids {
-                    self.shared.notice(format!(
-                        "monitor: the commit of {id} did not finish; it waits again"
-                    ));
-                }
-            }
-            Err(e) => self.shared.notice(format!(
-                "monitor: an interrupted commit could not be given back ({e})"
-            )),
-        }
+        // A commit of an earlier instance that never ended needs no release here: the Owner
+        // store open already gave every `applying` back `waiting` (AC-M9).
         if matches!(
             stop.try_recv(),
             Ok(()) | Err(mpsc::TryRecvError::Disconnected)

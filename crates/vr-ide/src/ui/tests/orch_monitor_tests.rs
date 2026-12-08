@@ -719,8 +719,9 @@ fn orch_monitor_a_proposal_in_pr_shows_its_pull_request_and_commit() {
             reverted_by: None,
         }],
     });
+    // The panel is 40% of the screen: 240 columns give it room for the whole address.
     let mut app = app_with(f.clone(), "dark");
-    let shown = text(&screen(&mut app, 140, 40));
+    let shown = text(&screen(&mut app, 240, 40));
     assert!(shown.contains("in PR"), "{shown}");
     assert!(
         shown.contains("· 0123456789ab"),
@@ -730,8 +731,14 @@ fn orch_monitor_a_proposal_in_pr_shows_its_pull_request_and_commit() {
         shown.contains(&format!("Pull request: {URL} · commits: 1")),
         "{shown}"
     );
+    // A narrow panel cuts the target path, never the commit before it.
+    let narrow = text(&screen(&mut app, 140, 40));
+    assert!(
+        narrow.contains("text · D1 · 0123456789ab · "),
+        "the narrow row names its commit: {narrow}"
+    );
     open(&mut app, at(&f, "P-1"));
-    let shown = text(&screen(&mut app, 140, 40));
+    let shown = text(&screen(&mut app, 240, 40));
     assert!(
         shown.contains(&format!("Pull request: {URL} · commit 0123456789ab")),
         "{shown}"
@@ -743,7 +750,7 @@ fn orch_monitor_a_proposal_in_pr_shows_its_pull_request_and_commit() {
     local.pr.runs[0].url = None;
     local.pr.runs[0].push = PushState::Refused;
     let mut app = app_with(local, "dark");
-    let shown = text(&screen(&mut app, 140, 40));
+    let shown = text(&screen(&mut app, 240, 40));
     assert!(
         shown.contains("Pull request: team-rules/1 (local only) · commits: 1"),
         "{shown}"
@@ -753,7 +760,7 @@ fn orch_monitor_a_proposal_in_pr_shows_its_pull_request_and_commit() {
     let mut branch = f.clone();
     branch.pr.runs[0].url = None;
     let mut app = app_with(branch, "dark");
-    let shown = text(&screen(&mut app, 140, 40));
+    let shown = text(&screen(&mut app, 240, 40));
     assert!(
         shown.contains("Pull request: team-rules/1 · commits: 1"),
         "{shown}"
@@ -763,7 +770,7 @@ fn orch_monitor_a_proposal_in_pr_shows_its_pull_request_and_commit() {
     let mut closed = f.clone();
     closed.pr.runs[0].state = PrRunState::Closed;
     let mut app = app_with(closed, "dark");
-    let shown = text(&screen(&mut app, 140, 40));
+    let shown = text(&screen(&mut app, 240, 40));
     assert!(!shown.contains("Pull request:"), "{shown}");
 
     // A commit the plugin check refused: the log tail, no pull request line.
@@ -777,7 +784,7 @@ fn orch_monitor_a_proposal_in_pr_shows_its_pull_request_and_commit() {
         .insert("P-2".into(), "check 1 ok\ncheck-team: bad table\n".into());
     let mut app = app_with(refused.clone(), "dark");
     open(&mut app, at(&refused, "P-2"));
-    let shown = text(&screen(&mut app, 140, 40));
+    let shown = text(&screen(&mut app, 240, 40));
     assert!(
         shown.contains("The plugin check refused its commit"),
         "{shown}"
