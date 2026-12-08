@@ -289,6 +289,8 @@ pub struct App {
     pub session: Option<crate::session::Keeper>,
     /// An IDE reload requested (D116): `main` starts the new vr-ide once this one has ended.
     pub reload: Option<crate::reload::Plan>,
+    /// The look for a newer vr-ide install (D-WS2-25); on only in a real start.
+    pub newer_install: crate::newest::Watch,
     /// The places of the window (LOCAL and each SSH workspace) and the one last active.
     pub places: crate::places::Places,
     /// The remote overlays and connect state ([`crate::remote`]).
@@ -416,6 +418,7 @@ impl App {
             git: Default::default(),
             session: None,
             reload: None,
+            newer_install: Default::default(),
             places: Default::default(),
             remote_ui: Default::default(),
             orch: Default::default(),
@@ -453,6 +456,7 @@ impl App {
         warnings.extend(app.load_languages(Some(&dir.join(vr_config::LANGUAGES_FILE))));
         let state = vr_config::state_dir();
         app.recovery_dir = Some(state.join("recovery"));
+        app.newer_install.enabled = true;
         // AI changes (D8): earlier versions live under the state folder; stores left by a
         // vr-ide that is gone are removed, off the UI thread.
         let ai_store = state.join("ai");
@@ -1393,6 +1397,7 @@ impl App {
         crate::remote::drain(self);
         crate::place_jobs::drain(self);
         crate::git::tick(self, now);
+        crate::newest::tick(self, now);
         commands::find::poll(self, now);
         // The welcome screen is the only reader of the monitor: nothing is read behind a file or a panel that covers it.
         // Before the first frame nothing is known: sample as usual.

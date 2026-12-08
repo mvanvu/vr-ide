@@ -106,6 +106,9 @@ pub struct Settings {
     pub ssh_fullscreen: bool,
     /// Inline blame of the cursor line (M7-4a).
     pub git_inline_blame: bool,
+    /// The most recently installed vr-ide runs: the start, IDE: Reload and a notice follow a
+    /// newer package or source install (D-WS2-25).
+    pub prefer_newest_install: bool,
     /// Width of the AI panel in percent of the screen right of the explorer, 10..=90 (D7).
     pub ai_width_percent: u16,
     /// Switch a rate-limited AI session to another logged-in account and resume it.
