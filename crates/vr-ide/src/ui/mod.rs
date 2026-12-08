@@ -42,7 +42,16 @@ pub fn render_with(frame: &mut Frame, app: &mut App, theme: &Theme) {
     crate::links::frame_end(frame.buffer_mut(), &app.links);
 }
 
+/// One frame. The welcome screen's click targets are only those this frame drew, so a frame
+/// without the welcome screen (a file open, the full-screen terminal, Disk Cleanup over it, no
+/// room for the editor) leaves none; then the calendar's month picker closes if it was not drawn.
 fn draw_frame(frame: &mut Frame, app: &mut App, theme: &Theme) {
+    app.welcome_hits.clear();
+    draw_layers(frame, app, theme);
+    crate::commands::calendar::sync_picker(app);
+}
+
+fn draw_layers(frame: &mut Frame, app: &mut App, theme: &Theme) {
     let area = frame.area();
     // Before the layout: a "highlighting is off" notice needs its row in this frame.
     app.sync_syntax();
@@ -110,6 +119,8 @@ fn draw_frame(frame: &mut Frame, app: &mut App, theme: &Theme) {
     editor_view::render(frame, layout.editor, app, theme);
     // Disk Cleanup covers the editor area while it is open and LOCAL is active (LocalOnly).
     if crate::commands::cleanup::shown(app) {
+        // A welcome screen under it is covered: none of its targets can be clicked.
+        app.welcome_hits.clear();
         cleanup_view::render(frame.buffer_mut(), layout.editor, app, theme);
     }
     terminal_view::render(frame, layout.terminal, app, theme);

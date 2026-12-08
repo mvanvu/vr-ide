@@ -45,25 +45,26 @@ fn drawn(app: &App, want: impl Fn(CalHit) -> bool) -> bool {
             .any(|(_, h)| matches!(h, WelcomeHit::Cal(c) if want(*c)))
 }
 
-/// The calendar card is on screen.
-fn card_drawn(app: &App) -> bool {
-    drawn(app, |_| true)
-}
-
 /// The month picker is on screen, not only open in the session's state.
 fn picker_drawn(app: &App) -> bool {
     drawn(app, |c| c == CalHit::Picker)
 }
 
-/// A calendar command with no card on screen would change what nobody sees: it says where
-/// the calendar is and changes nothing. True when the card is drawn and the command may act.
-fn card_or_notice(app: &mut App) -> bool {
-    if card_drawn(app) {
+/// A calendar command whose part of the card is not on screen would change what nobody sees:
+/// it says where the calendar is and changes nothing. True when a target `want` accepts was
+/// drawn and the command may act.
+fn drawn_or_notice(app: &mut App, want: impl Fn(CalHit) -> bool) -> bool {
+    if drawn(app, want) {
         return true;
     }
     let text = app.t("welcome.cal_hidden");
     app.info(text);
     false
+}
+
+/// [`drawn_or_notice`] for the card as a whole.
+fn card_or_notice(app: &mut App) -> bool {
+    drawn_or_notice(app, |_| true)
 }
 
 /// Moves the shown month by `n`; at the end of the almanac's range it stays and says how far
@@ -95,8 +96,10 @@ fn next_month(app: &mut App, _: CmdArgs) -> CmdResult {
 }
 
 /// Opens the month picker on the shown month's year (the card shows it in place of the grid).
+/// The card draws the month label as a control only where the picker fits, so without that
+/// label the picker could not be drawn and the command only gives the notice.
 fn choose_month(app: &mut App, _: CmdArgs) -> CmdResult {
-    if card_or_notice(app) {
+    if drawn_or_notice(app, |c| c == CalHit::Label) {
         app.cal_view.open_picker(calendar_today());
     }
     Ok(())

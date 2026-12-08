@@ -1469,8 +1469,9 @@ fn broken_pair(
 /// edge the today control (only away from today's month), then `‹ month · year ›`. `‹` and `›`
 /// step the month (greyed and not clickable at the ends of the almanac's range), the label
 /// opens the month picker. The first form that fits `w`: all of it, without the today control,
-/// without the arrows, the title alone.
-fn title_line(shown: Shown, w: u16, lang: Lang, p: &Palette) -> CalLine {
+/// without the arrows, the title alone. Without `picker` (no room for the picker under it) the
+/// label is plain text, not a control.
+fn title_line(shown: Shown, w: u16, picker: bool, lang: Lang, p: &Palette) -> CalLine {
     let title = i18n::t(lang, "welcome.calendar");
     let month = i18n::tf(
         lang,
@@ -1510,8 +1511,12 @@ fn title_line(shown: Shown, w: u16, lang: Lang, p: &Palette) -> CalLine {
                 &mut line,
             );
         }
-        // The heading style, like the arrows: the label is a control (it opens the picker).
-        line.push_hit(month.clone(), p.head, CalHit::Label);
+        if picker {
+            // The heading style, like the arrows: the label is a control (it opens the picker).
+            line.push_hit(month.clone(), p.head, CalHit::Label);
+        } else {
+            line.push(month.clone(), p.dim);
+        }
         if arrows {
             arrow(
                 " ›",
@@ -1726,7 +1731,7 @@ fn page_units_in(
     if let Some(year) = shown.picker {
         grid = picker_grid(grid, shown, year, w, lang, p);
     }
-    let mut units = vec![Unit::new(&[], vec![title_line(shown, w, lang, p)])];
+    let mut units = vec![Unit::new(&[], vec![title_line(shown, w, true, lang, p)])];
     if let Some(short) = hero(day, date, w, true, false, lang, p) {
         let mut u = Unit::new(&[BASE, EXTRA], short);
         u.rich = hero(day, date, w, true, true, lang, p).map(|tall| (EXTRA, tall));
@@ -2043,6 +2048,23 @@ pub(super) fn left_bottom(
 /// the good hours (the label with the first row of boxes, then each further row), Nên, Kiêng
 /// and the proverb under a rule. Parts that fit no layout of `w` are left out. With the month
 /// picker open, the picker (year row, three rows of months) takes the week's place.
+/// The strip's month picker of `year`: the year row over three rows of months, no blank rows.
+fn strip_picker(shown: Shown, year: i32, w: u16, lang: Lang, p: &Palette) -> Vec<CalLine> {
+    let (head, months) = picker_rows(shown, year, w, lang, false, p);
+    let mut part = vec![head];
+    part.extend(months);
+    part
+}
+
+/// The strip has room for the month picker: its rows under the one-row head (the smallest the
+/// strip draws) within the `rows` under the title, every row within `w`. Where it has not,
+/// the title's month label is no control, so a click never opens a picker nobody would see.
+fn strip_picker_fits(shown: Shown, w: u16, rows: usize, lang: Lang, p: &Palette) -> bool {
+    let year = shown.picker.unwrap_or(shown.day.0);
+    let part = strip_picker(shown, year, w, lang, p);
+    1 + part.len() <= rows && part.iter().all(|l| l.width() <= w)
+}
+
 fn strip_parts(
     day: &Day,
     shown: Shown,
@@ -2107,16 +2129,20 @@ fn strip_parts(
         })
         .collect();
     let c = STRIP_COLS;
-    let mut rest: Vec<Vec<CalLine>> = vec![first_fit(forms, w)];
+    // The open picker takes the week's place and moves up first under the head, so it is drawn
+    // whenever the head and its own rows fit (`strip_picker_fits`), the date forms leaving
+    // before it.
+    let mut rest: Vec<Vec<CalLine>> = Vec::new();
     if let Some(year) = shown.picker {
-        let (head, months) = picker_rows(shown, year, w, lang, false, p);
-        let mut part = vec![head];
-        part.extend(months);
-        rest.push(part);
-    } else if cell > 0 {
-        rest.push(week_rows(shown, cell, lang, p));
-        if week_has_moon(date) {
-            rest.push(vec![legend(w, lang, p)]);
+        rest.push(strip_picker(shown, year, w, lang, p));
+        rest.push(first_fit(forms, w));
+    } else {
+        rest.push(first_fit(forms, w));
+        if cell > 0 {
+            rest.push(week_rows(shown, cell, lang, p));
+            if week_has_moon(date) {
+                rest.push(vec![legend(w, lang, p)]);
+            }
         }
     }
     rest.push(first_fit(
@@ -2247,7 +2273,13 @@ pub(super) fn strip(
         }
         lines.extend(part.iter().cloned());
     }
-    draw_line(pen, rule, &title_line(shown, pen.width, lang, p), hits);
+    let picker = strip_picker_fits(shown, pen.width, rows, lang, p);
+    draw_line(
+        pen,
+        rule,
+        &title_line(shown, pen.width, picker, lang, p),
+        hits,
+    );
     for (i, line) in lines.iter().enumerate() {
         draw_line(pen, rule + 1 + i as u16, line, hits);
     }
@@ -3083,6 +3115,58 @@ mod tests {
         assert_eq!(CalView::default().day((2030, 5, 5)), (2030, 5, 5));
     }
 
+    /// The strip of a 40-column right part `h` rows high from row 0: its click targets.
+    fn strip_hits(shown: Shown, h: u16) -> Vec<CalHit> {
+        let p = palette();
+        let mut buf = ratatui::buffer::Buffer::empty(Rect::new(0, 0, 40, h));
+        let mut pen = Pen {
+            buf: &mut buf,
+            left: 0,
+            width: 40,
+            top: 0,
+            bottom: h,
+        };
+        let mut hits = Vec::new();
+        strip(&mut pen, 0, shown, Lang::Vi, &p, &mut hits);
+        hits.into_iter()
+            .filter_map(|(_, h)| match h {
+                WelcomeHit::Cal(c) => Some(c),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Review FT-CALNAV re-check: the strip's month label is a control exactly where the
+    /// picker can be drawn under the title; at every height that shows the week the picker
+    /// fits (it takes the week's place, first under the head), and opened it is drawn.
+    #[test]
+    fn the_strip_label_is_a_control_only_where_its_picker_is_drawn() {
+        let mut plain_label = 0;
+        for h in 3..=30u16 {
+            let closed = strip_hits(Shown::of(TODAY), h);
+            if !closed.contains(&CalHit::PrevMonth) {
+                continue;
+            }
+            let label = closed.contains(&CalHit::Label);
+            let week = closed.iter().any(|c| matches!(c, CalHit::Day(_)));
+            assert!(!week || label, "h {h}: the week fits, the picker must too");
+            let open = strip_hits(
+                Shown {
+                    picker: Some(2026),
+                    ..Shown::of(TODAY)
+                },
+                h,
+            );
+            let drawn = open.contains(&CalHit::Month(12)) && open.contains(&CalHit::Month(1));
+            assert_eq!(label, drawn, "h {h}: label control iff the picker is drawn");
+            plain_label += usize::from(!label);
+        }
+        assert!(
+            plain_label > 0,
+            "some height shows the title without the control"
+        );
+    }
+
     #[test]
     fn the_picker_opens_on_the_shown_year_steps_years_in_range_and_picks_a_month() {
         let mut v = CalView::default();
@@ -3121,7 +3205,7 @@ mod tests {
     fn the_title_row_has_the_arrows_around_the_month_and_the_today_control_away_from_it() {
         let p = palette();
         for lang in [Lang::Vi, Lang::En] {
-            let t = title_line(Shown::of(TODAY), 54, lang, &p);
+            let t = title_line(Shown::of(TODAY), 54, true, lang, &p);
             assert_eq!(t.width(), 54);
             let s = text(&t);
             assert!(s.starts_with("CALENDAR "), "{s}");
@@ -3138,7 +3222,7 @@ mod tests {
             assert_eq!(style_at(&t, 35), p.head);
             assert_eq!(style_at(&t, 40), p.head, "the label reads as a control");
         }
-        let vi = title_line(away((2026, 11, 10)), 54, Lang::Vi, &p);
+        let vi = title_line(away((2026, 11, 10)), 54, true, Lang::Vi, &p);
         assert!(
             text(&vi).ends_with("Hôm nay  ‹ Tháng 11 · 2026 ›"),
             "{}",
@@ -3146,7 +3230,7 @@ mod tests {
         );
         assert_eq!(hits(&vi)[0], (26, 7, CalHit::Today));
         assert_eq!(style_at(&vi, 26), p.accent);
-        let en = title_line(away((2027, 1, 8)), 54, Lang::En, &p);
+        let en = title_line(away((2027, 1, 8)), 54, true, Lang::En, &p);
         assert!(
             text(&en).ends_with("Today  ‹ Tháng 1 · 2027 ›"),
             "{}",
@@ -3154,34 +3238,34 @@ mod tests {
         );
         assert_eq!(hits(&en)[0], (29, 5, CalHit::Today));
         // A picked day of today's month: no today control (the month is today's).
-        let same = title_line(away((2026, 12, 20)), 54, Lang::En, &p);
+        let same = title_line(away((2026, 12, 20)), 54, true, Lang::En, &p);
         assert!(!text(&same).contains("Today"));
     }
 
     #[test]
     fn the_title_row_greys_an_arrow_at_the_range_end_and_narrows_by_dropping_parts() {
         let p = palette();
-        let first = title_line(Shown::of((1800, 1, 1)), 54, Lang::Vi, &p);
+        let first = title_line(Shown::of((1800, 1, 1)), 54, true, Lang::Vi, &p);
         assert!(text(&first).ends_with("‹ Tháng 1 · 1800 ›"));
         assert_eq!(style_at(&first, 36), p.sep);
         assert!(hits(&first).iter().all(|h| h.2 != CalHit::PrevMonth));
         assert!(hits(&first).iter().any(|h| h.2 == CalHit::NextMonth));
-        let last = title_line(Shown::of((2199, 12, 31)), 54, Lang::Vi, &p);
+        let last = title_line(Shown::of((2199, 12, 31)), 54, true, Lang::Vi, &p);
         assert_eq!(style_at(&last, 52), p.sep);
         assert!(hits(&last).iter().all(|h| h.2 != CalHit::NextMonth));
         // Away from today's month in a narrow column: the today control leaves first, then the
         // arrows, then the month.
         let shown = away((2026, 11, 10));
         let full = 8 + 2 + 7 + 2 + 19;
-        assert!(text(&title_line(shown, full, Lang::Vi, &p)).contains("Hôm nay"));
-        let t = title_line(shown, full - 1, Lang::Vi, &p);
+        assert!(text(&title_line(shown, full, true, Lang::Vi, &p)).contains("Hôm nay"));
+        let t = title_line(shown, full - 1, true, Lang::Vi, &p);
         assert!(!text(&t).contains("Hôm nay") && text(&t).ends_with("‹ Tháng 11 · 2026 ›"));
-        let t = title_line(shown, 8 + 2 + 19 - 1, Lang::Vi, &p);
+        let t = title_line(shown, 8 + 2 + 19 - 1, true, Lang::Vi, &p);
         assert!(text(&t).ends_with(" Tháng 11 · 2026") && !text(&t).contains('‹'));
-        let t = title_line(shown, 8 + 2 + 15, Lang::Vi, &p);
+        let t = title_line(shown, 8 + 2 + 15, true, Lang::Vi, &p);
         assert_eq!(text(&t), "CALENDAR  Tháng 11 · 2026");
         assert_eq!(hits(&t), vec![(10, 15, CalHit::Label)]);
-        let t = title_line(shown, 8 + 2 + 15 - 1, Lang::Vi, &p);
+        let t = title_line(shown, 8 + 2 + 15 - 1, true, Lang::Vi, &p);
         assert_eq!(text(&t), "CALENDAR");
         assert!(hits(&t).is_empty());
     }
@@ -3191,7 +3275,7 @@ mod tests {
         let p = palette();
         let day = Almanac::for_date(2026, 12, 8);
         for lang in [Lang::Vi, Lang::En] {
-            let want = text(&title_line(Shown::of(TODAY), 54, lang, &p));
+            let want = text(&title_line(Shown::of(TODAY), 54, true, lang, &p));
             // 22 rows: the smallest bordered page of a five-week month; 20: the plain one.
             for (rows, bordered) in [(40, true), (22, true), (21, false), (20, false)] {
                 let (b, lines) = pick_page(54, rows, &day, Shown::of(TODAY), lang, &p);

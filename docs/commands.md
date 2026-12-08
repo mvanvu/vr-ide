@@ -301,4 +301,5 @@ want. The choice lasts for the session only (it is not saved); when the date cha
 month is shown, the card moves on to the new today. The calendar covers January 1800 to December
 2199 (the almanac's range): at its ends the arrows are greyed and the commands say so. With a file
 open, or a window too small for the card, the commands only say that the calendar is on the welcome
-screen; the month picker closes when the welcome screen goes.
+screen; the month picker closes when the welcome screen goes. Where the card has no room for the
+picker under its title, the month and year are plain text and "Choose Month…" says the same.

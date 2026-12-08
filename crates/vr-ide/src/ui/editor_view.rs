@@ -244,10 +244,8 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App, theme: &Theme) {
     }
     if app.docs.is_empty() {
         app.welcome_hits = super::welcome::render(frame.buffer_mut(), area, app, theme);
-        crate::commands::calendar::sync_picker(app);
         return;
     }
-    crate::commands::calendar::sync_picker(app);
     crate::git::sync_annotations(app);
     let active = app.active;
     let doc = &app.docs[active];

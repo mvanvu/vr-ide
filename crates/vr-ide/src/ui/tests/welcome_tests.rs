@@ -3703,4 +3703,75 @@ mod calendar_nav {
         );
         set_today(TEST_TODAY);
     }
+
+    /// Review FT-CALNAV re-check #1: in the 80-column week strip at every height, the month
+    /// label is a control only where a click on it shows a drawn picker; where it is plain
+    /// text, "Choose Month…" says where the calendar is and changes nothing.
+    #[test]
+    fn the_strip_label_opens_a_drawn_picker_or_is_no_control() {
+        let mut controls = 0;
+        for h in 12..=24u16 {
+            let mut app = on(welcome_app(), DEC_2026, Lang::En);
+            lines(&mut app, 80, h);
+            if target(&app, CalHit::PrevMonth).is_none() {
+                continue;
+            }
+            if target(&app, CalHit::Label).is_some() {
+                controls += 1;
+                click(&mut app, CalHit::Label);
+                lines(&mut app, 80, h);
+                assert!(app.cal_view.picker_open(), "80x{h}: kept open");
+                assert!(target(&app, CalHit::Month(1)).is_some(), "80x{h}: drawn");
+            } else {
+                assert!(
+                    targets(&app, CalHit::Day(DEC_2026)).is_empty(),
+                    "80x{h}: the week shows, so the picker would fit"
+                );
+                let before = hidden_notices(&app);
+                app.run_command("calendar.choose_month", CmdArgs::None);
+                assert!(!app.cal_view.picker_open(), "80x{h}");
+                assert_eq!(hidden_notices(&app), before + 1, "80x{h}");
+            }
+        }
+        assert!(controls > 0, "80x24 at least has the control");
+        set_today(TEST_TODAY);
+    }
+
+    /// Review FT-CALNAV re-check #2: the full-screen terminal draws no welcome screen, so no
+    /// welcome target is left from an earlier frame: the commands only give the notice, and an
+    /// open picker closes.
+    #[test]
+    fn the_full_screen_terminal_leaves_the_calendar_commands_a_notice_only() {
+        let mut app = on(welcome_app(), DEC_2026, Lang::En);
+        lines(&mut app, 120, 40);
+        app.run_command("calendar.choose_month", CmdArgs::None);
+        lines(&mut app, 120, 40);
+        assert!(app.cal_view.picker_open());
+        app.terminal
+            .tabs
+            .push(crate::commands::terminal::TermTab::fake(
+                vr_term::Grid::default(),
+                "sh",
+                vr_term::TermStatus::Running,
+            ));
+        app.terminal.visible = true;
+        app.focus = crate::app::Focus::Terminal;
+        app.terminal.full = true;
+        lines(&mut app, 120, 40);
+        assert!(crate::commands::terminal::full_screen(&app));
+        assert!(app.welcome_hits.is_empty(), "{:?}", app.welcome_hits);
+        assert!(!app.cal_view.picker_open(), "the picker is not drawn");
+        for name in [
+            "calendar.prev_month",
+            "calendar.next_month",
+            "calendar.choose_month",
+            "calendar.today",
+        ] {
+            let before = hidden_notices(&app);
+            app.run_command(name, CmdArgs::None);
+            assert_eq!(app.cal_view, CalView::default(), "{name}");
+            assert_eq!(hidden_notices(&app), before + 1, "{name}: one notice");
+        }
+        set_today(TEST_TODAY);
+    }
 }
