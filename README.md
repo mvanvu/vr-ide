@@ -1440,8 +1440,9 @@ are never written into your project.
   not opened (by path, Go to File, a search result, the explorer, a link or session restore), not
   listed by the explorer or path completion, not walked by Go to File or project search, and not
   shown as a folder in the picker (`private folder: not listed`). The check is by path (links are
-  resolved); a bind mount of the folder at another path is not recognised. Remote places are not
-  affected.
+  resolved) and by the folder's identity on disk, so the folder reached through a second mount
+  of a folder above it (a bind mount of the home folder, for example) is refused as well. Remote
+  places are not affected.
 - Links in terminals and AI sessions open only `http`, `https` and files under the workspace; a
   program cannot make a link open an address other than the one shown (see
   [Links](#links-in-terminal-and-ai-tabs)).
