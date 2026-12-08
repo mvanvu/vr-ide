@@ -2194,6 +2194,34 @@ mod tests {
     }
 
     #[test]
+    fn the_plain_page_of_a_thanh_long_day_keeps_the_second_labels_in_one_column() {
+        // P5-W U-6 on the plain page, where the gods keep their own row (the bordered page folds
+        // them onto the Sao row).
+        let p = palette();
+        let date = (2026, 11, 28);
+        let day = Almanac::for_date(2026, 11, 28);
+        let rows = usize::from(page_full_rows(&day, date, 54, &p));
+        let lines: Vec<String> = page_lines(&day, date, 54, rows, Lang::Vi, &p)
+            .iter()
+            .map(text)
+            .collect();
+        assert!(
+            lines.iter().any(|r| r.contains("Thanh Long Hoàng Đạo")),
+            "{lines:#?}"
+        );
+        let col = |label: &str| {
+            let r = lines
+                .iter()
+                .find(|r| r.contains(label))
+                .unwrap_or_else(|| panic!("no {label} row: {lines:#?}"));
+            r[..r.find(label).unwrap()].chars().count()
+        };
+        // The whole page breaks `Xung tuổi` over two rows: its first word marks the column.
+        assert_eq!(col("Trực"), col("Xung"), "{lines:#?}");
+        assert_eq!(col("Trực"), col("Tài thần"), "{lines:#?}");
+    }
+
+    #[test]
     fn the_page_keeps_the_week_gaps_and_drops_its_rhythm_then_parts_from_the_bottom() {
         let p = palette();
         let date = (2026, 12, 1);
@@ -2210,12 +2238,21 @@ mod tests {
                 .count()
         };
         let has = |l: &[String], needle: &str| l.iter().any(|r| r.contains(needle));
-        // The whole image: 57 rows plain (the bordered grid, two rows more, takes over only when it
-        // shows as much), 59 with the bordered grid.
+        // The whole image: 57 rows plain (the bordered grid takes over only when it shows as
+        // much).
         assert_eq!(page_full_rows(&day, date, 54, &p), 57);
-        // The bordered form is two rows taller (one less when the gods fold onto the Sao row).
-        let bordered_full = page_lines_in(&day, date, 54, 59, Lang::Vi, true, &p).len();
-        assert!((58..=59).contains(&bordered_full), "{bordered_full}");
+        // The bordered grid is two rows taller; on this day the gods fold onto the Sao row, which
+        // frees their row and the blank row above it, so the whole bordered page is 57 rows too.
+        let bordered = page_lines_in(&day, date, 54, 59, Lang::Vi, true, &p);
+        assert_eq!(bordered.len(), 57);
+        assert!(
+            bordered
+                .iter()
+                .map(text)
+                .any(|r| r.starts_with("Sao ") && r.contains("Hỷ thần") && r.contains("Tài thần")),
+            "{:#?}",
+            bordered.iter().map(text).collect::<Vec<_>>()
+        );
         let all = lines_for(57);
         assert_eq!(all.len(), 57);
         // Every part, no optional row: 37 rows, the only blank rows the four between weeks.
