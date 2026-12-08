@@ -140,6 +140,11 @@ impl Fx {
     fn show(&self, repo: &Path, spec: &str) -> String {
         self.git(repo, &["show", spec])
     }
+
+    /// The ref names origin holds, one per line.
+    fn origin_refs(&self) -> String {
+        self.git(&self.origin, &["for-each-ref", "--format=%(refname)"])
+    }
 }
 
 #[test]
@@ -398,17 +403,28 @@ fn a_push_lands_on_the_configured_url_and_is_never_forced() {
             "mine",
         )
         .unwrap();
-    w.fast_forward(&c).unwrap();
-    w.plugin_push().unwrap();
-    assert_eq!(fx.rev(&fx.origin, "main"), c);
+    w.set_rules_branch("team-rules/1", &c, None).unwrap();
+    w.push_rules_branch("team-rules/1").unwrap();
+    assert_eq!(fx.rev(&fx.origin, "team-rules/1"), c);
+    assert_eq!(
+        fx.rev(&fx.origin, "main"),
+        base,
+        "the plugin branch is never pushed"
+    );
     assert_eq!(
         fx.git(&decoy, &["for-each-ref"]),
         "",
         "pushed to the remote name"
     );
 
-    // Origin moves elsewhere; a commit on the old tip is rejected and origin keeps its tip.
+    // The branch moves elsewhere on origin; a commit on the old head is rejected and origin
+    // keeps its head (never forced).
     let other = fx.advance_origin("README.md", "elsewhere\n");
+    let o = fx.origin.to_str().unwrap();
+    fx.git(
+        &fx.seed,
+        &["push", "-q", "-f", o, "HEAD:refs/heads/team-rules/1"],
+    );
     let c2 = w
         .commit_files(
             &c,
@@ -416,14 +432,73 @@ fn a_push_lands_on_the_configured_url_and_is_never_forced() {
             "again",
         )
         .unwrap();
-    w.fast_forward(&c2).unwrap();
-    let e = w.plugin_push().unwrap_err();
-    assert!(matches!(e, WriteError::Failed { .. }), "{e}");
-    assert_eq!(fx.rev(&fx.origin, "main"), other, "not forced");
-    // Only main is pushed: a rules branch stays local.
-    w.set_rules_branch("team-rules/1", &c2, None).unwrap();
+    w.set_rules_branch("team-rules/1", &c2, Some(&c)).unwrap();
+    let e = w.push_rules_branch("team-rules/1").unwrap_err();
+    // Told apart from a credential or hook refusal (D-WS2-9 notices).
+    assert!(matches!(e, WriteError::PushRejected(_)), "{e}");
+    assert_eq!(fx.rev(&fx.origin, "team-rules/1"), other, "not forced");
+    // Only a team-rules/<n> name is pushed: the plugin branch or any other name is refused
+    // before git runs.
+    for bad in [
+        "main",
+        "team-rules/x",
+        "refs/heads/main",
+        "team-rules/1:main",
+    ] {
+        assert!(
+            matches!(w.push_rules_branch(bad), Err(WriteError::Refused(_))),
+            "{bad}"
+        );
+    }
+    // Only the named branch is pushed: another rules branch stays local.
+    w.set_rules_branch("team-rules/2", &c2, None).unwrap();
     let refs = fx.git(&fx.origin, &["for-each-ref", "--format=%(refname)"]);
-    assert_eq!(refs, "refs/heads/main");
+    assert_eq!(refs, "refs/heads/main\nrefs/heads/team-rules/1");
+    assert_eq!(fx.rev(&fx.origin, "main"), other);
+}
+
+#[test]
+fn the_remote_rules_branches_are_listed_without_changing_anything_local() {
+    let fx = Fx::new();
+    let w = fx.clone();
+    assert_eq!(w.remote_rules_branches().unwrap(), Vec::<String>::new());
+    let o = fx.origin.to_str().unwrap();
+    // Branches left on origin by another machine or an earlier work clone.
+    for r in [
+        "team-rules/1",
+        "team-rules/7",
+        "team-rules-x",
+        "feature/team-rules/3",
+    ] {
+        fx.git(
+            &fx.seed,
+            &["push", "-q", o, &format!("HEAD:refs/heads/{r}")],
+        );
+    }
+    let mut names = w.remote_rules_branches().unwrap();
+    names.sort();
+    assert_eq!(names, vec!["team-rules/1", "team-rules/7"]);
+    assert_eq!(w.branch_oid("team-rules/1").unwrap(), None, "nothing local");
+}
+
+#[test]
+fn a_push_through_gh_lands_like_the_helper_push_and_refuses_an_unplain_gh() {
+    let fx = Fx::new();
+    let w = fx.clone();
+    let c = ready_commit(&w, "via gh\n");
+    let gh = fx.scratch.join("bin/gh");
+    write(&fx.scratch, "bin/gh", "#!/bin/sh\nexit 1\n");
+    assert!(matches!(
+        w.push_rules_branch_via_gh("team-rules/1", Path::new("bin/gh")),
+        Err(WriteError::Refused(_))
+    ));
+    assert!(matches!(
+        w.push_rules_branch_via_gh("main", &gh),
+        Err(WriteError::Refused(_))
+    ));
+    assert_eq!(fx.origin_refs(), "refs/heads/main", "nothing pushed yet");
+    w.push_rules_branch_via_gh("team-rules/1", &gh).unwrap();
+    assert_eq!(fx.rev(&fx.origin, "team-rules/1"), c);
 }
 
 #[test]
@@ -466,15 +541,15 @@ fn the_users_insteadof_is_ignored_and_only_credential_entries_are_taken() {
             "mine",
         )
         .unwrap();
-    w.fast_forward(&c).unwrap();
-    w.plugin_push().unwrap();
-    assert_eq!(fx.rev(&fx.origin, "main"), c);
+    w.set_rules_branch("team-rules/1", &c, None).unwrap();
+    w.push_rules_branch("team-rules/1").unwrap();
+    assert_eq!(fx.rev(&fx.origin, "team-rules/1"), c);
     let decoy_refs = fx.git(&decoy, &["for-each-ref"]);
     assert_eq!(
         decoy_refs, "",
         "the global insteadOf did not redirect the push"
     );
-    assert_eq!(w.fetch().unwrap(), c);
+    assert_eq!(w.fetch().unwrap(), base);
 }
 
 #[test]
@@ -505,7 +580,10 @@ fn a_redirect_or_program_key_in_the_clones_config_refuses_fetch_checkout_and_pus
         );
         assert!(matches!(w.fetch(), Err(WriteError::Refused(_))), "{key}");
         assert!(
-            matches!(w.plugin_push(), Err(WriteError::Refused(_))),
+            matches!(
+                w.push_rules_branch("team-rules/1"),
+                Err(WriteError::Refused(_))
+            ),
             "{key}"
         );
         let dir = fx.scratch.join("gate");
@@ -521,7 +599,7 @@ fn a_redirect_or_program_key_in_the_clones_config_refuses_fetch_checkout_and_pus
     assert_eq!(fx.rev(&fx.origin, "main"), base);
 }
 
-/// A commit on the clone's main, fast-forwarded, ready to push.
+/// A commit on origin's main held by the rules branch `team-rules/1`, ready to push.
 fn ready_commit(w: &WorkClone, text: &str) -> Oid {
     let base = w.fetch().unwrap();
     let c = w
@@ -531,7 +609,7 @@ fn ready_commit(w: &WorkClone, text: &str) -> Oid {
             "mine",
         )
         .unwrap();
-    w.fast_forward(&c).unwrap();
+    w.set_rules_branch("team-rules/1", &c, None).unwrap();
     c
 }
 
@@ -553,7 +631,10 @@ fn a_remote_named_by_the_url_cannot_redirect_the_fetch_or_the_push() {
         assert_eq!(found.as_deref(), Some(key.to_ascii_lowercase().as_str()));
         assert!(matches!(w.fetch(), Err(WriteError::Refused(_))), "{key}");
         assert!(
-            matches!(w.plugin_push(), Err(WriteError::Refused(_))),
+            matches!(
+                w.push_rules_branch("team-rules/1"),
+                Err(WriteError::Refused(_))
+            ),
             "{key}"
         );
         fx.git(w.dir(), &["config", "--unset", &key]);
@@ -571,9 +652,9 @@ fn a_remote_named_by_the_url_cannot_redirect_the_fetch_or_the_push() {
         "",
         "the decoy stays empty"
     );
-    assert_ne!(fx.rev(&fx.origin, "main"), c, "nothing was pushed");
-    w.plugin_push().unwrap();
-    assert_eq!(fx.rev(&fx.origin, "main"), c);
+    assert_eq!(fx.origin_refs(), "refs/heads/main", "nothing was pushed");
+    w.push_rules_branch("team-rules/1").unwrap();
+    assert_eq!(fx.rev(&fx.origin, "team-rules/1"), c);
     assert_eq!(
         fx.git(&decoy, &["for-each-ref"]),
         "",
@@ -600,7 +681,10 @@ fn an_insteadof_in_the_worktree_config_is_refused() {
         Some(key.to_ascii_lowercase().as_str())
     );
     assert!(matches!(w.fetch(), Err(WriteError::Refused(_))));
-    assert!(matches!(w.plugin_push(), Err(WriteError::Refused(_))));
+    assert!(matches!(
+        w.push_rules_branch("team-rules/1"),
+        Err(WriteError::Refused(_))
+    ));
     let dir = fx.scratch.join("gate");
     assert!(matches!(
         w.checkout_into(&dir, &c),
@@ -611,7 +695,7 @@ fn an_insteadof_in_the_worktree_config_is_refused() {
         "",
         "the decoy stays empty"
     );
-    assert_ne!(fx.rev(&fx.origin, "main"), c, "nothing was pushed");
+    assert_eq!(fx.origin_refs(), "refs/heads/main", "nothing was pushed");
 }
 
 #[test]
@@ -758,7 +842,7 @@ fn commit(w: &WorkClone, base: &Oid, text: &str) -> Oid {
             "commit",
         )
         .unwrap();
-    w.fast_forward(&c).unwrap();
+    w.set_rules_branch("team-rules/1", &c, None).unwrap();
     c
 }
 
@@ -942,7 +1026,10 @@ fn every_redirect_attempt_is_refused_and_the_decoys_stay_empty() {
             a.name
         );
         assert!(
-            matches!(w.plugin_push(), Err(WriteError::Refused(_))),
+            matches!(
+                w.push_rules_branch("team-rules/1"),
+                Err(WriteError::Refused(_))
+            ),
             "push {}",
             a.name
         );
@@ -979,7 +1066,10 @@ fn every_redirect_attempt_is_refused_and_the_decoys_stay_empty() {
         assert_eq!(w.foreign_config().unwrap(), None, "reset after {}", a.name);
     }
     // After all refusals the push itself still works, to the configured URL only.
-    w.plugin_push().unwrap();
-    assert_eq!(git(&home, &origin, &["rev-parse", "main"]), c.as_str());
+    w.push_rules_branch("team-rules/1").unwrap();
+    assert_eq!(
+        git(&home, &origin, &["rev-parse", "team-rules/1"]),
+        c.as_str()
+    );
     assert_eq!(refs(&home, &decoy), decoy_before);
 }

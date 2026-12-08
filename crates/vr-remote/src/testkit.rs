@@ -3,12 +3,19 @@
 //! The real `vr_server::serve` runs on a thread behind a relay that can hold the link (`cut`),
 //! release it (`heal`) or end it for good (`kill`), so drop handling is exercised with the real
 //! server on the other side and without a process or a socket path.
+//!
+//! The server's programs are this machine's and inherit the test process's environment. Its
+//! login shells get an empty home of the server's own, so no test runs the profile files of the
+//! account the tests run as; [`remote_at_in_process_home`] is the one way around it.
 
+use std::ffi::OsString;
 use std::io::{Read, Write};
 use std::net::Shutdown;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::ffi::OsStringExt;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -64,10 +71,48 @@ impl Gate {
     }
 }
 
+/// The home of an in-process server's login shells: an empty folder made for that server and
+/// removed with its handle. A login shell runs the profile files of its home; in the home of the
+/// account the tests run as, those may start an agent or a daemon per shell that no test ends.
+struct ShellHome(PathBuf);
+
+impl ShellHome {
+    fn new() -> ShellHome {
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        loop {
+            let n = NEXT.fetch_add(1, Ordering::Relaxed);
+            let name = format!("vr-testkit-home-{}-{n}", std::process::id());
+            let path = std::env::temp_dir().join(name);
+            match std::fs::DirBuilder::new().mode(0o700).create(&path) {
+                Ok(()) => return ShellHome(path),
+                // A folder an ended process with this id did not get to remove: never reused.
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => panic!("the shell home {}: {e}", path.display()),
+            }
+        }
+    }
+}
+
+impl Drop for ShellHome {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// The home of the account the process runs as, from the user database.
+fn account_home() -> Option<PathBuf> {
+    let uid = rustix::process::getuid().as_raw();
+    let passwd = std::fs::read("/etc/passwd").ok()?;
+    let entry = vr_server::hello::parse_passwd(&passwd, uid)?;
+    Some(PathBuf::from(OsString::from_vec(entry.home)))
+}
+
 /// Control of the in-process server and its link.
 pub struct ServerHandle {
     gate: Arc<Gate>,
     server: Option<JoinHandle<End>>,
+    /// Kept for the server's shells; `None` when they have the process's own home.
+    _shell_home: Option<ShellHome>,
 }
 
 impl ServerHandle {
@@ -128,6 +173,26 @@ pub fn remote_at(server_dir: &Path, path_prefix: &Path) -> (Remote, ServerHandle
     remote_with(server_dir, Some(path_prefix), session_options())
 }
 
+/// Like [`remote_at`], but the server's login shells keep the test process's own `HOME` instead
+/// of an empty one: for a harness that gave the whole process a home of its own and reads what
+/// the shells do with it (its profile files, its history). Refused while `HOME` is unset or the
+/// account's own home, where a shell would run the user's profile files.
+pub fn remote_at_in_process_home(server_dir: &Path, path_prefix: &Path) -> (Remote, ServerHandle) {
+    let real = |p: PathBuf| p.canonicalize().unwrap_or(p);
+    let own = std::env::var_os("HOME").map(PathBuf::from).map(real);
+    assert!(
+        own.is_some() && own != account_home().map(real),
+        "shells in the process's HOME need a HOME that is not the account's own: {own:?}"
+    );
+    start(
+        server_dir,
+        Some(path_prefix),
+        session_options(),
+        |_| {},
+        None,
+    )
+}
+
 pub fn remote_with(
     dir: &Path,
     path_prefix: Option<&Path>,
@@ -143,6 +208,18 @@ pub fn remote_with_info(
     path_prefix: Option<&Path>,
     opts: SessionOptions,
     edit: impl FnOnce(&mut crate::remote::HostInfo),
+) -> (Remote, ServerHandle) {
+    start(dir, path_prefix, opts, edit, Some(ShellHome::new()))
+}
+
+/// Starts the in-process server and connects to it; `shell_home` is the home of its login
+/// shells (`None`: the process's own).
+fn start(
+    dir: &Path,
+    path_prefix: Option<&Path>,
+    opts: SessionOptions,
+    edit: impl FnOnce(&mut crate::remote::HostInfo),
+    shell_home: Option<ShellHome>,
 ) -> (Remote, ServerHandle) {
     // The server refuses an install dir others can write; a test umask may have made it so.
     std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
@@ -171,6 +248,7 @@ pub fn remote_with_info(
         ..ServeOptions::default()
     };
     serve_opts.fs_prefix = path_prefix.map(Path::to_path_buf);
+    serve_opts.shell_home = shell_home.as_ref().map(|h| h.0.clone());
     let (sr, sw) = (server_side.try_clone().expect("clone"), server_side);
     let server = thread::spawn(move || vr_server::serve(sr, sw, serve_opts));
 
@@ -183,6 +261,7 @@ pub fn remote_with_info(
         ServerHandle {
             gate,
             server: Some(server),
+            _shell_home: shell_home,
         },
     )
 }

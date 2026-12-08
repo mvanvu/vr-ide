@@ -2,6 +2,7 @@
 //! fake claude (never a real one): a temp repo, run and state folders, a local plugin origin,
 //! and a fake clock for the cadence.
 
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -14,10 +15,15 @@ use serde_json::{Value, json};
 
 use super::monitor::{MonitorSetup, reconcile_at_start};
 use super::{Orchestrator, Paths, Role, ServerSessions};
+use crate::ai::monitor_tab_tests::finding;
 use crate::orch::mcp::{self, Token};
 use crate::orch::mon_apply::{self, WorkConfig};
 use crate::orch::mon_collect::Outcome;
-use crate::orch::mon_model::{FindingClass, MrPhase, MrRecord};
+use crate::orch::mon_model::{
+    ChangesRow, Destination, Edit, FindingClass, MrPhase, MrRecord, Proposal, ProposalKind,
+    ProposalRecord, ProposalState, PushState,
+};
+use crate::orch::mon_pr::PrConfig;
 use crate::orch::mon_run::{Clock, SCAN_EVERY};
 use crate::orch::mon_store::MonitorStore;
 use crate::orch::store::{Access, OrchestratorLock};
@@ -220,6 +226,7 @@ fn setup(
     MonitorSetup {
         workers: workers(o, fx, mode),
         work,
+        pr: None,
         state: fx.paths.state_dir.clone(),
         lang: crate::i18n::Lang::En,
         tick: Duration::from_millis(40),
@@ -640,6 +647,7 @@ fn a_viewer_runs_no_monitor_and_spawns_nothing() {
             ..worker_env_without_server(&fx)
         },
         work: None,
+        pr: None,
         state: fx.paths.state_dir.clone(),
         lang: crate::i18n::Lang::En,
         tick: Duration::from_millis(40),
@@ -871,6 +879,7 @@ fn a_viewer_start_leaves_an_interrupted_landing_and_its_branch_untouched() {
     let setup = MonitorSetup {
         workers: worker_env_without_server(&fx),
         work: Some(cfg.clone()),
+        pr: None,
         state: fx.paths.state_dir.clone(),
         lang: crate::i18n::Lang::En,
         tick: Duration::from_millis(40),
@@ -887,6 +896,180 @@ fn a_viewer_start_leaves_an_interrupted_landing_and_its_branch_untouched() {
     std::thread::sleep(Duration::from_millis(300));
     assert_eq!(phase_on_disk(&fx), MrPhase::Committed);
     assert!(rules_branch(&cfg), "the viewer removed nothing");
+}
+
+// ---------------------------------------------------------------- the PR lane (D-WS2-8)
+
+/// A text proposal for the plugin repository on [`SKILL`] (rules finding F-1 of scan S-1).
+fn repo_text(id: &str, state: ProposalState) -> ProposalRecord {
+    ProposalRecord {
+        proposal: Proposal {
+            id: id.into(),
+            findings: vec!["F-1".into()],
+            kind: ProposalKind::Text,
+            destination: Destination::Repo,
+            targets: vec![SKILL.into()],
+            edits: vec![Edit {
+                target: SKILL.into(),
+                old: "# Dev team".into(),
+                new: "# Dev team, dated".into(),
+            }],
+            changes_row: ChangesRow {
+                change: "Date the skill title".into(),
+                target: "dev-team/SKILL.md".into(),
+                reason: "F-1".into(),
+            },
+            commit_message: "Date the skill title".into(),
+            rationale: "The skill title was undated.".into(),
+            content_hash: String::new(),
+            target_blobs: BTreeMap::new(),
+            safety: false,
+        },
+        scan_id: "S-1".into(),
+        state,
+        reject_reason: None,
+    }
+}
+
+/// The PR setup of [`work_fixture`]'s clone: a local-path plugin repository, so the branch is
+/// pushed and no pull request is asked for (gh is never run).
+fn pr_setup(cfg: &WorkConfig) -> PrConfig {
+    PrConfig {
+        work: cfg.clone(),
+        github: None,
+        gh: None,
+        env: None,
+        timeout: Duration::from_secs(30),
+    }
+}
+
+/// `spec` (`<ref>:<path>`) in [`work_fixture`]'s bare origin; None when it is not there.
+fn origin_show(fx: &Fx, spec: &str) -> Option<String> {
+    let out = std::process::Command::new("git")
+        .arg("--git-dir")
+        .arg(fx.root.join("origin.git"))
+        .args(["show", spec])
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", fx.root.join("githome"))
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .output()
+        .unwrap();
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+fn state_of(store: &Arc<Mutex<MonitorStore>>, id: &str) -> ProposalState {
+    lock_within(store, 15)
+        .data()
+        .proposals
+        .iter()
+        .find(|p| p.proposal.id == id)
+        .unwrap_or_else(|| panic!("no proposal {id}"))
+        .state
+}
+
+#[test]
+fn while_on_the_pr_lane_commits_an_accepted_text_proposal_to_its_run_branch() {
+    let fx = fx();
+    let cfg = work_fixture(&fx);
+    let mut o = owner(&fx);
+    let clock = FakeClock::at(T0);
+    let mut s = setup(&o, &fx, "hang", &clock, Some(cfg.clone()));
+    s.pr = Some(pr_setup(&cfg));
+    assert!(o.start_monitor_with(s));
+    let store = store_of(&o);
+    lock_within(&store, 15)
+        .update(|f| {
+            f.state.on = true;
+            f.findings.push(finding("F-1", FindingClass::Rules));
+            f.proposals.push(repo_text("P-1", ProposalState::Waiting));
+        })
+        .unwrap();
+    // Review MPR: before the watched leader is known (a restart, before `set_leader`) the lane
+    // takes nothing, so one team run never gets a second, runtime-keyed branch (D-WS2-8).
+    std::thread::sleep(Duration::from_millis(400));
+    assert_eq!(state_of(&store, "P-1"), ProposalState::Waiting);
+    {
+        let f = lock_within(&store, 15).data().clone();
+        assert!(f.pr.runs.is_empty() && f.pr.tried.is_empty(), "{:?}", f.pr);
+    }
+    o.monitor
+        .as_ref()
+        .expect("a monitor runs")
+        .set_leader(Some("lead-1".into()));
+    // No `a`: the monitor thread commits it by itself while monitoring is on (D-WS2-8).
+    until("P-1 in PR", 60, || {
+        state_of(&store, "P-1") == ProposalState::InPr
+    });
+    // `in PR` is recorded before the push (nothing unrecorded is ever pushed): the branch is on
+    // origin once the run's push state is settled.
+    until("the run's push", 60, || {
+        lock_within(&store, 15)
+            .data()
+            .pr
+            .runs
+            .first()
+            .is_some_and(|r| r.push != PushState::Untried)
+    });
+    assert_eq!(
+        lock_within(&store, 15).data().pr.runs[0].push,
+        PushState::Pushed
+    );
+    // AC-M1: the run's branch carries the edit; the plugin branch never moves (AC-M5).
+    assert_eq!(
+        origin_show(&fx, &format!("team-rules/1:{SKILL}")).as_deref(),
+        Some("# Dev team, dated\n")
+    );
+    assert_eq!(
+        origin_show(&fx, &format!("main:{SKILL}")).as_deref(),
+        Some("# Dev team\n")
+    );
+    let f = lock_within(&store, 15).data().clone();
+    assert_eq!(f.pr.runs.len(), 1, "{:?}", f.pr.runs);
+    // The run is the key the view's approve and revert use too.
+    let key = o.monitor_run_key().expect("a monitor runs");
+    assert_eq!(key, "leader:lead-1", "the watched leader's run");
+    assert_eq!(f.pr.runs[0].run, key);
+    assert!(f.pr.tried.iter().any(|t| t == "P-1"), "taken once");
+}
+
+#[test]
+fn with_the_monitor_off_nothing_is_committed_and_an_interrupted_commit_waits_again() {
+    let fx = fx();
+    let cfg = work_fixture(&fx);
+    // An earlier instance quit during a commit: P-1 stayed `applying`; P-2 waits.
+    {
+        let lock = acquired(&fx.repo);
+        let mut s = MonitorStore::open(&fx.paths.state_dir, &fx.repo, Access::Owner(lock)).unwrap();
+        s.update(|f| {
+            f.findings.push(finding("F-1", FindingClass::Rules));
+            f.proposals.push(repo_text("P-1", ProposalState::Applying));
+            f.proposals.push(repo_text("P-2", ProposalState::Waiting));
+        })
+        .unwrap();
+    }
+    let mut o = owner(&fx);
+    let clock = FakeClock::at(T0);
+    let mut s = setup(&o, &fx, "hang", &clock, Some(cfg.clone()));
+    s.pr = Some(pr_setup(&cfg));
+    assert!(o.start_monitor_with(s));
+    let store = store_of(&o);
+    // The monitor's Owner store open gives every `applying` back (AC-M9) before the store is
+    // handed out; it stays waiting and untaken below.
+    assert_eq!(
+        state_of(&store, "P-1"),
+        ProposalState::Waiting,
+        "given back before the store is handed out"
+    );
+    // AC-M3: monitoring is off, so ten ticks later nothing was taken or committed.
+    std::thread::sleep(Duration::from_millis(400));
+    assert_eq!(state_of(&store, "P-1"), ProposalState::Waiting);
+    assert_eq!(state_of(&store, "P-2"), ProposalState::Waiting);
+    let f = lock_within(&store, 15).data().clone();
+    assert!(f.pr.runs.is_empty() && f.pr.tried.is_empty(), "{:?}", f.pr);
+    assert!(origin_show(&fx, &format!("team-rules/1:{SKILL}")).is_none());
 }
 
 #[test]

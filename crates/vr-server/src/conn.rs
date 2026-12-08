@@ -49,6 +49,12 @@ pub struct ServeOptions {
     /// Testkit only: absolute server paths resolve beneath this directory.
     #[cfg(feature = "testkit")]
     pub fs_prefix: Option<PathBuf>,
+    /// Testkit only: the home of the login shells the helper starts, in place of its own `HOME`.
+    /// An in-process helper has the test process's environment, and a login shell reads the
+    /// profile files of the home it is given: with the account's own home, whatever those start
+    /// (an agent, a daemon) outlives the test.
+    #[cfg(feature = "testkit")]
+    pub shell_home: Option<PathBuf>,
 }
 
 impl Default for ServeOptions {
@@ -62,6 +68,8 @@ impl Default for ServeOptions {
             write_wait: WRITE_WAIT,
             #[cfg(feature = "testkit")]
             fs_prefix: None,
+            #[cfg(feature = "testkit")]
+            shell_home: None,
         }
     }
 }
@@ -671,10 +679,10 @@ where
     log.event("start", 0, 0);
 
     #[cfg(feature = "testkit")]
-    let fs_prefix = opts.fs_prefix.clone();
+    let (fs_prefix, shell_home) = (opts.fs_prefix.clone(), opts.shell_home.clone());
     #[cfg(not(feature = "testkit"))]
-    let fs_prefix = None;
-    let ctx = Arc::new(Ctx::new(out.clone(), log.clone(), fs_prefix));
+    let (fs_prefix, shell_home) = (None, None);
+    let ctx = Arc::new(Ctx::new(out.clone(), log.clone(), fs_prefix).with_shell_home(shell_home));
     let mut conn = Conn {
         ctx: Arc::clone(&ctx),
         out: out.clone(),

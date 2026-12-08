@@ -858,3 +858,169 @@ fn narrow_boxes_keep_a_folder_marker_and_labels_cut_by_cell_width() {
         "{label}"
     );
 }
+
+// ---- EK (D-WS2-12, AC-E1): the explorer's own keys for the folder scope ----------------------
+
+fn put_cursor(app: &mut App, name: &str) {
+    app.explorer.cursor = app
+        .explorer
+        .rows
+        .iter()
+        .position(|r| r.name() == name)
+        .unwrap_or_else(|| panic!("no row {name}"));
+    app.focus = Focus::Explorer;
+}
+
+fn ctrl_shift(app: &mut App, c: char) {
+    app.keyboard_enhanced = true;
+    app.handle_key(KeyEvent::new(
+        KeyCode::Char(c.to_ascii_uppercase()),
+        KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+    ));
+}
+
+fn wait_files(app: &mut App) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while app.index_rx.is_some() {
+        assert!(std::time::Instant::now() < deadline, "index never finished");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        app.drain_index();
+    }
+    crate::commands::palette::refresh_keeping_selection(app);
+}
+
+fn listed_files(app: &App) -> Vec<String> {
+    let mut v: Vec<String> = app
+        .palette
+        .as_ref()
+        .unwrap()
+        .items
+        .iter()
+        .map(|i| i.path.as_ref().unwrap().to_string_lossy().into_owned())
+        .collect();
+    v.sort();
+    v
+}
+
+#[test]
+fn explorer_keys_resolve_to_the_folder_commands_and_the_editor_keeps_save_as() {
+    let (_d, app) = needle_project();
+    use vr_config::Context;
+    let chord = |s: &str| s.parse::<vr_config::KeyChord>().unwrap();
+    for (k, cmd) in [
+        ("ctrl+shift+s", "explorer.search_folder"),
+        ("ctrl+shift+r", "explorer.replace_folder"),
+    ] {
+        assert_eq!(
+            app.keymap.command_for_in(Context::Explorer, &chord(k)),
+            Some(cmd)
+        );
+    }
+    assert_eq!(
+        app.keymap
+            .command_for_in(Context::Editor, &chord("ctrl+shift+s")),
+        Some("file.save_as")
+    );
+    assert_eq!(
+        app.keymap
+            .command_for_in(Context::Editor, &chord("ctrl+shift+r")),
+        Some("search.replace_workspace_folder")
+    );
+    // ctrl+shift+f stays the workspace search in the explorer too.
+    assert_eq!(
+        app.keymap
+            .command_for_in(Context::Explorer, &chord("ctrl+shift+f")),
+        Some("search.workspace_folder")
+    );
+}
+
+#[test]
+fn ctrl_shift_s_in_the_explorer_searches_the_folder_under_the_cursor() {
+    let (d, mut app) = needle_project();
+    put_cursor(&mut app, "src");
+    ctrl_shift(&mut app, 's');
+    assert!(app.find.open);
+    assert_eq!(app.focus, Focus::Search);
+    assert!(!app.search.replace_mode);
+    assert_eq!(
+        app.search.folder.as_deref(),
+        Some(d.path().canonicalize().unwrap().join("src").as_path())
+    );
+    type_text(&mut app, "needle");
+    key(&mut app, KeyCode::Enter);
+    wait_search(&mut app);
+    assert_eq!(found(&app), ["src/a.txt", "src/sub/b.txt"]);
+}
+
+#[test]
+fn ctrl_shift_s_on_a_file_row_searches_its_folder() {
+    let (d, mut app) = needle_project();
+    // Expand src so a file row of it exists.
+    put_cursor(&mut app, "src");
+    key(&mut app, KeyCode::Right);
+    draw(&mut app, 100, 30);
+    put_cursor(&mut app, "a.txt");
+    ctrl_shift(&mut app, 's');
+    assert_eq!(
+        app.search.folder.as_deref(),
+        Some(d.path().canonicalize().unwrap().join("src").as_path())
+    );
+}
+
+#[test]
+fn ctrl_shift_r_in_the_explorer_replaces_in_the_folder_under_the_cursor() {
+    let (d, mut app) = needle_project();
+    put_cursor(&mut app, "src");
+    ctrl_shift(&mut app, 'r');
+    assert!(app.find.open);
+    assert!(app.search.replace_mode);
+    assert_eq!(app.focus, Focus::Search);
+    assert_eq!(
+        app.search.folder.as_deref(),
+        Some(d.path().canonicalize().unwrap().join("src").as_path())
+    );
+}
+
+#[test]
+fn space_space_in_the_explorer_lists_only_the_files_under_the_folder() {
+    let (_d, mut app) = needle_project();
+    put_cursor(&mut app, "src");
+    key(&mut app, KeyCode::Char(' '));
+    assert!(app.palette.is_none(), "one space does nothing");
+    key(&mut app, KeyCode::Char(' '));
+    assert!(app.palette.is_some());
+    wait_files(&mut app);
+    assert_eq!(listed_files(&app), ["src/a.txt", "src/sub/b.txt"]);
+    // Typing filters inside the folder only.
+    type_text(&mut app, "other");
+    assert!(listed_files(&app).is_empty(), "other/c.txt is outside src");
+}
+
+#[test]
+fn space_space_on_a_file_row_uses_its_folder_and_ctrl_p_stays_unscoped() {
+    let (_d, mut app) = needle_project();
+    put_cursor(&mut app, "src");
+    key(&mut app, KeyCode::Right);
+    draw(&mut app, 100, 30);
+    put_cursor(&mut app, "a.txt");
+    key(&mut app, KeyCode::Char(' '));
+    key(&mut app, KeyCode::Char(' '));
+    wait_files(&mut app);
+    assert_eq!(listed_files(&app), ["src/a.txt", "src/sub/b.txt"]);
+    key(&mut app, KeyCode::Esc);
+    app.keyboard_enhanced = true;
+    put_cursor(&mut app, "src");
+    app.handle_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL));
+    wait_files(&mut app);
+    assert_eq!(listed_files(&app).len(), 4);
+}
+
+#[test]
+fn a_space_then_another_key_is_not_a_pair() {
+    let (_d, mut app) = needle_project();
+    put_cursor(&mut app, "src");
+    key(&mut app, KeyCode::Char(' '));
+    key(&mut app, KeyCode::Down);
+    key(&mut app, KeyCode::Char(' '));
+    assert!(app.palette.is_none());
+}

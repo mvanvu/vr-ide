@@ -30,6 +30,7 @@ pub struct Ctx {
     out: Out,
     log: Log,
     fs_prefix: Option<std::path::PathBuf>,
+    shell_home: Option<std::path::PathBuf>,
     pub fs_read: fs_read::State,
     pub fs_write: fs_write::State,
     pub watch: watch::State,
@@ -45,6 +46,7 @@ impl Ctx {
             out,
             log,
             fs_prefix,
+            shell_home: None,
             fs_read: fs_read::State::default(),
             fs_write: fs_write::State::default(),
             watch: watch::State::default(),
@@ -63,6 +65,18 @@ impl Ctx {
     /// directory. Always `None` in a release build.
     pub fn fs_prefix(&self) -> Option<&Path> {
         self.fs_prefix.as_deref()
+    }
+
+    /// This context with `home` as the home of its login shells (`ServeOptions.shell_home`).
+    pub(crate) fn with_shell_home(mut self, home: Option<std::path::PathBuf>) -> Ctx {
+        self.shell_home = home;
+        self
+    }
+
+    /// Testkit only (`ServeOptions.shell_home`): the home a login shell starts with. Always
+    /// `None` in a release build: the shell then has the helper's own `HOME`.
+    pub fn shell_home(&self) -> Option<&Path> {
+        self.shell_home.as_deref()
     }
 
     /// Whether the connection still accepts frames (false after a drop or shutdown).

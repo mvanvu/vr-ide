@@ -1,38 +1,22 @@
-//! Monitor D1 landing (P4 M7a; D118-3, D119-4/5/6; AC-M9, AC-M10): an approved text proposal
-//! committed in the ai-dev-team work clone, checked with the plugin's own check, fast-forwarded
-//! and pushed to `team.plugin_repo`. Every step is chosen and checked by code (USER-13); the
-//! model wrote only the edits, which [`check_approval`] binds to the user's yes.
+//! The monitor's ai-dev-team work clone and the plugin's check (P4 M7a; D-WS2-8, D-WS2-9): what
+//! `mon_pr` commits accepted text proposals with. Every step is chosen and checked by code
+//! (USER-13); the model wrote only the edits.
 //!
 //! - Work clone: `team.plugin_work` (a user-level vr-ide setting, never local.md: a project file
 //!   must not choose where vr-ide pushes) or `<state>/team/work`, cloned from `team.plugin_repo`
-//!   when absent. Refused with one notice, the proposal left waiting, when its tree is dirty, it
-//!   is not on `team.plugin_branch`, or that branch holds commits origin does not have.
-//! - Base: `origin/<branch>`, fetched from the configured URL right before validation
-//!   ([`validate_d1`]) and again right before apply ([`apply_d1`]); [`TreeBase::load`] reads it
-//!   both times through the clone's [`TreeReader`], which refuses a tree holding a symlink or a
-//!   submodule.
-//! - Apply: the validated post texts are committed on `team-rules/<n>` (plumbing, nothing is
-//!   written through the work tree), `scripts/check-plugin.py` runs on a checkout of that commit
-//!   when the commit has one, the local branch is fast-forwarded and pushed
-//!   ([`WorkClone::plugin_push`]: the configured URL, refspec `<branch>:<branch>`, never forced,
-//!   the user's credential helper). No URL, remote or branch comes from the proposal.
-//! - Only a Text proposal with no code reason lands, checked after each [`check_approval`]
-//!   (SEC-M6): a Code proposal is refused before anything is written, whatever the caller let
-//!   through.
-//! - After the push origin is fetched; if it contains the commit, the landing is merged. When
-//!   that fetch fails, whether the push landed is unknown: nothing is undone, the record stays
-//!   `pushing` and [`reconcile`] judges it. Otherwise the local branch goes back to
-//!   `origin/<branch>`. When origin moved, the approval is checked again on the new tip (a
-//!   changed target → `stale`), `team-rules/<n>` is rebuilt on it, the check reruns and the
-//!   push is tried once more. A second failure, or a failure while origin did not move (a
-//!   retry would fail the same way), is `push-failed` with one notice.
-//! - A clone the user changed during the check is not fast-forwarded: nothing is pushed and
-//!   the proposal waits ([`NoticeKind::WorkUnusable`]).
-//! - [`reconcile`] (orchestrator start): an interrupted landing is `merged` when origin contains
-//!   its commit; otherwise its branch is removed and the proposal waits again. A commit of a
-//!   landing that did not land, left on the work clone's branch, is dropped by code (here and
-//!   in [`apply_d1`] through [`Landing::left`]), never handed to the user to push. A checkout
-//!   an interrupted check left behind is removed.
+//!   when absent. Refused with one notice, the proposal left waiting, when its tree is dirty or it
+//!   is not on `team.plugin_branch` ([`open_work`]). Its base reader ([`TreeReader`]) refuses a
+//!   tree holding a symlink or a submodule.
+//! - The check: `scripts/check-plugin.py` runs on a checkout of each commit when the commit has
+//!   one ([`run_gate`], [`PluginCheck`]). Only a Text proposal with no code reason is committed
+//!   ([`not_text`], SEC-M6).
+//! - Nothing here pushes: `mon_pr` pushes only its `team-rules/<n>` pull request branch, never
+//!   `team.plugin_branch`.
+//! - [`reconcile`] (orchestrator start) settles the MR records an earlier vr-ide (whose approve
+//!   pushed to `team.plugin_branch`) left in progress: `merged` when origin contains the commit,
+//!   else its branch is removed and the proposal waits again; such a commit left on the work
+//!   clone's branch is dropped by code, never handed to the user to push. A checkout an
+//!   interrupted check left behind is removed.
 //!
 //! Every call here runs git or the check: blocking, off the UI thread.
 
@@ -45,24 +29,17 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
-use vr_git_write::{
-    MainBranch, Oid, Options, PluginUrl, RULES_BRANCH_PREFIX, TreeEntry, WorkClone,
-};
+use vr_git_write::{MainBranch, Oid, Options, PluginUrl, TreeEntry, WorkClone};
 
 use crate::i18n::{self, Lang};
 use crate::orch::merge::{GateOutcome, Gates, MAX_TAIL, tail_of};
-use crate::orch::mon_model::{
-    Destination, MrPhase, MrRecord, Proposal, ProposalKind, ProposalState,
-};
+use crate::orch::mon_model::{MrPhase, ProposalKind, ProposalState};
 use crate::orch::mon_store::MonitorFile;
-use crate::orch::mon_validate::{
-    ApprovalError, ProposalContext, Reject, TreeBase, TreeReader, UserApproval, Validated,
-    check_approval, validate_proposal,
-};
+use crate::orch::mon_validate::{TreeReader, Validated};
 
 /// The work clone under the state dir when `team.plugin_work` is empty.
 pub const WORK_DIR: &str = "team/work";
-/// The plugin's own check, run on the commit before it is pushed.
+/// The plugin's own check, run on each commit before its branch moves.
 pub const CHECK_SCRIPT: &str = "scripts/check-plugin.py";
 /// Wall limit of the check.
 pub const CHECK_TIMEOUT: Duration = Duration::from_secs(600);
@@ -170,34 +147,6 @@ impl TreeReader for WorkClone {
     }
 }
 
-/// Fetches `origin/<branch>` and reads `targets` from it.
-fn fetch_base(work: &WorkClone, targets: &[String]) -> Result<(Oid, TreeBase), NoticeKind> {
-    let tip = work.fetch().map_err(|e| NoticeKind::FetchFailed {
-        branch: work.branch().as_str().to_owned(),
-        error: e.to_string(),
-    })?;
-    let base = TreeBase::load(work, &tip, targets).map_err(|e| NoticeKind::NotApplied {
-        error: e.to_string(),
-    })?;
-    Ok((tip, base))
-}
-
-/// Validation of a proposal for D1: `origin/<branch>` fetched right now and read with
-/// [`TreeBase::load`]; the destination is D1 whatever `ctx` says. `Err` is a notice (the
-/// proposal is not judged), `Ok(Err)` the validation's refusal.
-pub fn validate_d1(
-    work: &WorkClone,
-    proposal: &Proposal,
-    ctx: &ProposalContext<'_>,
-) -> Result<Result<Validated, Reject>, NoticeKind> {
-    let (_, base) = fetch_base(work, &proposal.targets)?;
-    let ctx = ProposalContext {
-        destination: Destination::Repo,
-        ..*ctx
-    };
-    Ok(validate_proposal(proposal, &base, &ctx))
-}
-
 // ---------------------------------------------------------------- the plugin's check
 
 /// The default gate: `python3 scripts/check-plugin.py` in the checkout, a scrubbed
@@ -237,7 +186,7 @@ impl Gates for PluginCheck {
             .clone()
             .unwrap_or_else(|| std::env::vars_os().collect());
         let get = |k: &str| base.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone());
-        let Some(python) = get("PATH").and_then(|p| find_python(&p)) else {
+        let Some(python) = get("PATH").and_then(|p| find_program(&p, "python3")) else {
             return failed("python3 was not found in PATH; the check could not run".into());
         };
         let mut cmd = Command::new(python);
@@ -305,14 +254,16 @@ impl Gates for PluginCheck {
     }
 }
 
-fn find_python(path: &std::ffi::OsStr) -> Option<PathBuf> {
+/// The first executable regular file `name` in an absolute folder of `path` (a `PATH` value):
+/// relative entries are skipped, so the working folder never supplies the program.
+pub(crate) fn find_program(path: &std::ffi::OsStr, name: &str) -> Option<PathBuf> {
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::PermissionsExt;
     path.as_bytes()
         .split(|&b| b == b':')
         .map(|d| PathBuf::from(std::ffi::OsStr::from_bytes(d)))
         .filter(|d| d.is_absolute())
-        .map(|d| d.join("python3"))
+        .map(|d| d.join(name))
         .find(|f| {
             f.metadata()
                 .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
@@ -320,7 +271,7 @@ fn find_python(path: &std::ffi::OsStr) -> Option<PathBuf> {
 }
 
 /// Reads a pipe to its end on a thread (at most [`CHECK_OUTPUT_MAX`] bytes kept).
-fn drain(pipe: Option<impl Read + Send + 'static>) -> mpsc::Receiver<Vec<u8>> {
+pub(crate) fn drain(pipe: Option<impl Read + Send + 'static>) -> mpsc::Receiver<Vec<u8>> {
     let (tx, rx) = mpsc::channel();
     if let Some(mut pipe) = pipe {
         std::thread::spawn(move || {
@@ -340,63 +291,16 @@ fn drain(pipe: Option<impl Read + Send + 'static>) -> mpsc::Receiver<Vec<u8>> {
 }
 
 /// What a drained pipe gave, or nothing when a process the check left running holds it open.
-fn collect(rx: mpsc::Receiver<Vec<u8>>) -> Vec<u8> {
+pub(crate) fn collect(rx: mpsc::Receiver<Vec<u8>>) -> Vec<u8> {
     rx.recv_timeout(Duration::from_secs(2)).unwrap_or_default()
 }
 
-// ---------------------------------------------------------------- apply
+// ---------------------------------------------------------------- the commit
 
-/// One D1 landing's inputs.
-pub struct Landing<'a> {
-    /// From [`open_work`].
-    pub work: &'a WorkClone,
-    /// The plugin's check ([`PluginCheck`] in production).
-    pub gate: &'a dyn Gates,
-    /// Absolute folder for the check's temporary checkout (`<state>/team`).
-    pub scratch: &'a Path,
-    pub ctx: ProposalContext<'a>,
-    /// Commits of earlier landings that did not land ([`abandoned`] of the store): one left
-    /// on the work clone's branch is dropped by code, never handed to the user to push.
-    pub left: &'a [Oid],
-}
-
-/// How a landing ended.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Outcome {
-    /// `origin/<branch>` contains the commit.
-    Merged { commit: Oid },
-    /// These targets changed on origin since the approval.
-    Stale(Vec<String>),
-    /// The plugin's check failed; nothing was pushed.
-    GateFailed(String),
-    /// The push failed twice (or in a way a retry cannot fix).
-    PushFailed(String),
-    /// The push ran but origin could not be read back, so whether it landed is unknown: the
-    /// record stays `pushing` and [`reconcile`] judges it from origin.
-    Unsettled(String),
-    /// Nothing was written; the proposal stays waiting.
-    Refused,
-}
-
-impl Outcome {
-    /// The proposal's state after this outcome.
-    pub fn state(&self) -> ProposalState {
-        match self {
-            Outcome::Merged { .. } => ProposalState::Merged,
-            Outcome::Stale(_) => ProposalState::Stale,
-            Outcome::GateFailed(_) => ProposalState::GateFailed,
-            Outcome::PushFailed(_) => ProposalState::PushFailed,
-            // Back to waiting at the next start, where reconcile settles it.
-            Outcome::Unsettled(_) => ProposalState::Applying,
-            Outcome::Refused => ProposalState::Waiting,
-        }
-    }
-}
-
-/// Why `v` may not land through D1, if so: only a Text proposal with no code reason does
-/// (SEC-M6: a proposal cannot change the check that gates it, D118-3), whatever the caller
-/// let through.
-fn not_text(v: &Validated) -> Option<String> {
+/// Why `v` may not be committed in the plugin repository, if so: only a Text proposal with no
+/// code reason is (SEC-M6: a proposal cannot change the check that gates it, D118-3), whatever
+/// the caller let through.
+pub(crate) fn not_text(v: &Validated) -> Option<String> {
     if v.proposal.kind == ProposalKind::Text && v.code_reasons.is_empty() {
         return None;
     }
@@ -405,297 +309,6 @@ fn not_text(v: &Validated) -> Option<String> {
          repository",
         v.code_reasons.len()
     ))
-}
-
-/// A landing's result: the outcome, its one notice and the MR record (none when nothing was
-/// committed).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Applied {
-    pub outcome: Outcome,
-    pub notice: Notice,
-    pub record: Option<MrRecord>,
-}
-
-/// Lands `stored` (approved by `approval`) as MR-`n`. `progress` sees the record at each phase
-/// so the caller can persist it before the next step (an interrupted landing is settled by
-/// [`reconcile`]).
-pub fn apply_d1(
-    l: &Landing<'_>,
-    approval: &UserApproval,
-    stored: &Proposal,
-    n: u32,
-    progress: &mut dyn FnMut(&MrRecord),
-) -> Applied {
-    let id = stored.id.clone();
-    let refused = |kind: NoticeKind| Applied {
-        outcome: Outcome::Refused,
-        notice: Notice {
-            proposal: id.clone(),
-            kind,
-        },
-        record: None,
-    };
-    if approval.destination() != Destination::Repo {
-        return refused(NoticeKind::NotApplied {
-            error: "the approval is for a user-level override, not the work clone".into(),
-        });
-    }
-    if let Err(kind) = check_ready(l.work) {
-        return refused(kind);
-    }
-    let branch = format!("{RULES_BRANCH_PREFIX}{n}");
-    match l.work.branch_oid(&branch) {
-        Ok(None) => {}
-        Ok(Some(_)) => return refused(NoticeKind::BranchExists { branch }),
-        Err(e) => {
-            return refused(NoticeKind::NotApplied {
-                error: e.to_string(),
-            });
-        }
-    }
-    let (mut tip, base) = match fetch_base(l.work, &stored.targets) {
-        Ok(b) => b,
-        Err(kind) => return refused(kind),
-    };
-    let behind = match l.work.local_head() {
-        Ok(local) => {
-            matches!(l.work.contains(&tip, &local), Ok(true))
-                || drop_left(l.work, &local, &tip, l.left)
-        }
-        Err(_) => false,
-    };
-    if !behind {
-        return refused(NoticeKind::WorkAhead {
-            dir: l.work.dir().display().to_string(),
-            branch: l.work.branch().as_str().to_owned(),
-        });
-    }
-    let mut v = match check_approval(approval, stored, &base, &l.ctx) {
-        Ok(v) => v,
-        Err(ApprovalError::Stale(targets)) => {
-            return Applied {
-                notice: Notice {
-                    proposal: id.clone(),
-                    kind: NoticeKind::Stale {
-                        targets: targets.join(", "),
-                    },
-                },
-                outcome: Outcome::Stale(targets),
-                record: None,
-            };
-        }
-        Err(e) => {
-            return refused(NoticeKind::NotApplied {
-                error: e.to_string(),
-            });
-        }
-    };
-    if let Some(error) = not_text(&v) {
-        return refused(NoticeKind::NotApplied { error });
-    }
-
-    let mut rec = MrRecord {
-        n,
-        proposal: id.clone(),
-        branch,
-        phase: MrPhase::Branch,
-        gate_log: String::new(),
-        commit: None,
-    };
-    let mut commit = match build(l.work, &tip, &v, &rec.branch, None) {
-        Ok(c) => c,
-        Err(e) => {
-            return refused(NoticeKind::NotApplied {
-                error: e.to_string(),
-            });
-        }
-    };
-    rec.phase = MrPhase::Committed;
-    rec.commit = Some(commit.to_string());
-    progress(&rec);
-    let mut tries = 0;
-    loop {
-        tries += 1;
-        rec.phase = MrPhase::Gates;
-        progress(&rec);
-        let gate = match run_gate(l, &commit) {
-            Ok(g) => g,
-            Err(e) => {
-                return end(
-                    l.work,
-                    rec,
-                    &commit,
-                    MrPhase::Failed,
-                    Outcome::Refused,
-                    NoticeKind::NotApplied {
-                        error: e.to_string(),
-                    },
-                    progress,
-                );
-            }
-        };
-        if !gate.passed {
-            rec.gate_log = gate.tail.clone();
-            return end(
-                l.work,
-                rec,
-                &commit,
-                MrPhase::GateFailed,
-                Outcome::GateFailed(gate.tail),
-                NoticeKind::GateFailed,
-                progress,
-            );
-        }
-        // Without the script nothing checked the commit: the record and the notice say so.
-        let checked = !gate.ran.is_empty();
-        if !checked {
-            rec.gate_log = gate.tail.clone();
-        }
-        if let Err(e) = l.work.fast_forward(&commit) {
-            // The user changed the clone during the check (dirt, another branch): nothing
-            // was pushed, so the proposal waits for a clean clone again.
-            return end(
-                l.work,
-                rec,
-                &commit,
-                MrPhase::Failed,
-                Outcome::Refused,
-                NoticeKind::WorkUnusable {
-                    dir: l.work.dir().display().to_string(),
-                    error: e.to_string(),
-                },
-                progress,
-            );
-        }
-        rec.phase = MrPhase::Pushing;
-        progress(&rec);
-        let pushed = l.work.plugin_push();
-        let after = match l.work.fetch() {
-            Ok(t) => t,
-            Err(e) => {
-                // Whether the push landed is unknown: nothing is undone or judged here, the
-                // record stays `pushing` and reconcile asks origin.
-                let error = match pushed {
-                    Ok(()) => format!("pushed, but origin could not be read back: {e}"),
-                    Err(p) => format!("{p}; origin could not be read back either: {e}"),
-                };
-                rec.gate_log = error.clone();
-                progress(&rec);
-                return Applied {
-                    notice: Notice {
-                        proposal: rec.proposal.clone(),
-                        kind: NoticeKind::Unsettled {
-                            mr: rec.n,
-                            error: error.clone(),
-                        },
-                    },
-                    outcome: Outcome::Unsettled(error),
-                    record: Some(rec),
-                };
-            }
-        };
-        // A push reported as failed may still have landed (a dropped connection after the
-        // server took it): origin decides.
-        if matches!(l.work.contains(&after, &commit), Ok(true)) {
-            let done = commit.clone();
-            return end(
-                l.work,
-                rec,
-                &commit,
-                MrPhase::Merged,
-                Outcome::Merged {
-                    commit: done.clone(),
-                },
-                NoticeKind::Merged {
-                    branch: l.work.branch().as_str().to_owned(),
-                    commit: done.to_string(),
-                    checked,
-                },
-                progress,
-            );
-        }
-        let error = match pushed {
-            Ok(()) => "origin does not hold the pushed commit".to_owned(),
-            Err(e) => e.to_string(),
-        };
-        // The local branch never keeps a commit origin refused.
-        let reset = l.work.reset_branch(&commit, &after);
-        let moved = after != tip;
-        if tries >= 2 || !moved || reset.is_err() {
-            let (error, put_back) = match reset {
-                Ok(()) => (error, true),
-                Err(r) => (
-                    format!("{error}; the work clone's branch was not put back: {r}"),
-                    false,
-                ),
-            };
-            return push_failed(l.work, rec, &commit, error, put_back, progress);
-        }
-        // Origin moved: rebuild on its tip, after the approval holds there too.
-        tip = after;
-        let base = match TreeBase::load(l.work, &tip, &stored.targets) {
-            Ok(b) => b,
-            Err(e) => return push_failed(l.work, rec, &commit, e.to_string(), true, progress),
-        };
-        v = match check_approval(approval, stored, &base, &l.ctx) {
-            Ok(v) => v,
-            Err(ApprovalError::Stale(targets)) => {
-                let kind = NoticeKind::Stale {
-                    targets: targets.join(", "),
-                };
-                return end(
-                    l.work,
-                    rec,
-                    &commit,
-                    MrPhase::Stale,
-                    Outcome::Stale(targets),
-                    kind,
-                    progress,
-                );
-            }
-            Err(e) => return push_failed(l.work, rec, &commit, e.to_string(), true, progress),
-        };
-        if let Some(error) = not_text(&v) {
-            return end(
-                l.work,
-                rec,
-                &commit,
-                MrPhase::Failed,
-                Outcome::Refused,
-                NoticeKind::NotApplied { error },
-                progress,
-            );
-        }
-        match build(l.work, &tip, &v, &rec.branch, Some(&commit)) {
-            Ok(c) => commit = c,
-            Err(e) => return push_failed(l.work, rec, &commit, e.to_string(), true, progress),
-        }
-        rec.phase = MrPhase::Committed;
-        rec.commit = Some(commit.to_string());
-        progress(&rec);
-    }
-}
-
-/// Ends a landing as `push-failed` with `error` (kept in the record and the one notice);
-/// `put_back`: the work clone's branch is on origin again.
-fn push_failed(
-    work: &WorkClone,
-    mut rec: MrRecord,
-    commit: &Oid,
-    error: String,
-    put_back: bool,
-    progress: &mut dyn FnMut(&MrRecord),
-) -> Applied {
-    rec.gate_log = error.clone();
-    end(
-        work,
-        rec,
-        commit,
-        MrPhase::PushFailed,
-        Outcome::PushFailed(error.clone()),
-        NoticeKind::PushFailed { error, put_back },
-        progress,
-    )
 }
 
 /// Drops `local` from the work clone's branch (back to `tip`) when it is the commit of a
@@ -722,7 +335,7 @@ fn drop_left(work: &WorkClone, local: &Oid, tip: &Oid, left: &[Oid]) -> bool {
 }
 
 /// Commits of the store's MR records that ended without landing (not merged, not in
-/// progress): [`Landing::left`].
+/// progress): one left on the work clone's branch is dropped by [`reconcile`].
 pub fn abandoned(file: &MonitorFile) -> Vec<Oid> {
     file.mrs
         .iter()
@@ -731,31 +344,17 @@ pub fn abandoned(file: &MonitorFile) -> Vec<Oid> {
         .collect()
 }
 
-/// Commits the validated post texts on `tip` and points `team-rules/<n>` at the commit
-/// (created, or moved from `old`).
-fn build(
-    work: &WorkClone,
-    tip: &Oid,
-    v: &Validated,
-    branch: &str,
-    old: Option<&Oid>,
-) -> Result<Oid, vr_git_write::WriteError> {
-    let files: Vec<(String, Vec<u8>)> = v
-        .files
-        .iter()
-        .map(|(t, f)| (t.clone(), f.post.clone().into_bytes()))
-        .collect();
-    let commit = work.commit_files(tip, &files, &v.proposal.commit_message)?;
-    work.set_rules_branch(branch, &commit, old)?;
-    Ok(commit)
-}
-
 /// The plugin's check on a checkout of `commit`; passes without running anything when the
 /// commit has no `scripts/check-plugin.py` (a regular file).
-fn run_gate(l: &Landing<'_>, commit: &Oid) -> Result<GateOutcome, vr_git_write::WriteError> {
-    l.work.with_checkout(l.scratch, commit, |tree| {
+pub(crate) fn run_gate(
+    work: &WorkClone,
+    gate: &dyn Gates,
+    scratch: &Path,
+    commit: &Oid,
+) -> Result<GateOutcome, vr_git_write::WriteError> {
+    work.with_checkout(scratch, commit, |tree| {
         match std::fs::symlink_metadata(tree.join(CHECK_SCRIPT)) {
-            Ok(m) if m.is_file() => l.gate.run(tree),
+            Ok(m) if m.is_file() => gate.run(tree),
             _ => GateOutcome {
                 passed: true,
                 tail: format!("{CHECK_SCRIPT} is not in the commit; no check ran"),
@@ -764,50 +363,6 @@ fn run_gate(l: &Landing<'_>, commit: &Oid) -> Result<GateOutcome, vr_git_write::
             },
         }
     })
-}
-
-/// Ends a landing: `team-rules/<n>` is removed (the commit stays reachable from origin when
-/// merged), the record gets its last phase and is reported.
-#[allow(clippy::too_many_arguments)]
-fn end(
-    work: &WorkClone,
-    mut rec: MrRecord,
-    commit: &Oid,
-    phase: MrPhase,
-    outcome: Outcome,
-    kind: NoticeKind,
-    progress: &mut dyn FnMut(&MrRecord),
-) -> Applied {
-    if let Err(e) = work.delete_rules_branch(&rec.branch, commit) {
-        tracing::warn!("monitor: {} was not removed: {e}", rec.branch);
-    }
-    rec.phase = phase;
-    progress(&rec);
-    Applied {
-        notice: Notice {
-            proposal: rec.proposal.clone(),
-            kind,
-        },
-        outcome,
-        record: Some(rec),
-    }
-}
-
-/// Writes a landing's result into the store data: the proposal's state and the MR record
-/// (replaced by number, else added).
-pub fn record_applied(file: &mut MonitorFile, proposal: &str, applied: &Applied) {
-    set_state(file, proposal, applied.outcome.state());
-    if let Some(rec) = &applied.record {
-        upsert(file, rec);
-    }
-}
-
-/// Adds or replaces MR record `rec.n`.
-pub fn upsert(file: &mut MonitorFile, rec: &MrRecord) {
-    match file.mrs.iter_mut().find(|m| m.n == rec.n) {
-        Some(m) => *m = rec.clone(),
-        None => file.mrs.push(rec.clone()),
-    }
 }
 
 fn set_state(file: &mut MonitorFile, proposal: &str, state: ProposalState) {
@@ -904,8 +459,8 @@ pub fn reconcile(work: &WorkClone, scratch: &Path, file: &mut MonitorFile) -> Ve
 
 // ---------------------------------------------------------------- notices
 
-/// One notice about a proposal's D1 landing (D137: the text is in en.toml / vi.toml,
-/// `[mon_apply]`).
+/// One notice about the work clone or a settled landing (D137: the text is in en.toml /
+/// vi.toml, `[mon_apply]`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Notice {
     pub proposal: String,
@@ -925,35 +480,6 @@ pub enum NoticeKind {
         dir: String,
         found: String,
         branch: String,
-    },
-    WorkAhead {
-        dir: String,
-        branch: String,
-    },
-    FetchFailed {
-        branch: String,
-        error: String,
-    },
-    BranchExists {
-        branch: String,
-    },
-    NotApplied {
-        error: String,
-    },
-    Stale {
-        targets: String,
-    },
-    GateFailed,
-    PushFailed {
-        error: String,
-        /// The work clone's branch is back on origin (else it still holds the commit).
-        put_back: bool,
-    },
-    Merged {
-        branch: String,
-        commit: String,
-        /// The plugin's check ran (else the commit had no check script).
-        checked: bool,
     },
     ReconcileMerged {
         mr: u32,
@@ -988,69 +514,6 @@ impl Notice {
                     ("dir", dir),
                     ("found", found),
                     ("branch", branch),
-                ],
-            ),
-            NoticeKind::WorkAhead { dir, branch } => i18n::tf(
-                lang,
-                "mon_apply.work_ahead",
-                &[("id", id), ("dir", dir), ("branch", branch)],
-            ),
-            NoticeKind::FetchFailed { branch, error } => i18n::tf(
-                lang,
-                "mon_apply.fetch_failed",
-                &[("id", id), ("branch", branch), ("error", error)],
-            ),
-            NoticeKind::BranchExists { branch } => i18n::tf(
-                lang,
-                "mon_apply.branch_exists",
-                &[("id", id), ("branch", branch)],
-            ),
-            NoticeKind::NotApplied { error } => i18n::tf(
-                lang,
-                "mon_apply.not_applied",
-                &[("id", id), ("error", error)],
-            ),
-            NoticeKind::Stale { targets } => {
-                i18n::tf(lang, "mon_apply.stale", &[("id", id), ("targets", targets)])
-            }
-            NoticeKind::GateFailed => i18n::tf(lang, "mon_apply.gate_failed", &[("id", id)]),
-            NoticeKind::PushFailed {
-                error,
-                put_back: true,
-            } => i18n::tf(
-                lang,
-                "mon_apply.push_failed",
-                &[("id", id), ("error", error)],
-            ),
-            NoticeKind::PushFailed {
-                error,
-                put_back: false,
-            } => i18n::tf(
-                lang,
-                "mon_apply.push_failed_kept",
-                &[("id", id), ("error", error)],
-            ),
-            NoticeKind::Merged {
-                branch,
-                commit,
-                checked: true,
-            } => i18n::tf(
-                lang,
-                "mon_apply.merged",
-                &[("id", id), ("branch", branch), ("commit", commit)],
-            ),
-            NoticeKind::Merged {
-                branch,
-                commit,
-                checked: false,
-            } => i18n::tf(
-                lang,
-                "mon_apply.merged_unchecked",
-                &[
-                    ("id", id),
-                    ("branch", branch),
-                    ("commit", commit),
-                    ("script", &CHECK_SCRIPT),
                 ],
             ),
             NoticeKind::ReconcileMerged { mr, commit } => i18n::tf(

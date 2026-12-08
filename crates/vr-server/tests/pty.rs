@@ -653,7 +653,7 @@ fn pty_agents_and_which_use_absolute_path_entries_only() {
     }
     h.shutdown();
 
-    let mut h = Helper::start(&place, &path_with_bin(&place), &ws, &[]);
+    let mut h = Helper::start(&place, &place.bin().display().to_string(), &ws, &[]);
     let id = h.req(Request::Which {
         names: vec!["claude".into(), "codex".into()],
     });

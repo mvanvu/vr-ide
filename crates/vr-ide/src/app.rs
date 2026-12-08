@@ -237,6 +237,9 @@ pub struct App {
     editor_seen: Option<usize>,
     /// Read mode got a `space` and waits for the second key (`space space`, D29).
     pub(crate) space_pending: bool,
+    /// The explorer got a `space` and waits for the second one (`space space` = Go to File in
+    /// the folder, D-WS2-12).
+    pub(crate) explorer_space_pending: bool,
     /// Keys, pastes and mouse presses handled so far: tells whether the user did anything
     /// between two moments (an SSH session whose probe answers late takes the keys only if not).
     pub(crate) input_count: u64,
@@ -390,6 +393,7 @@ impl App {
             search: Default::default(),
             editor_seen: None,
             space_pending: false,
+            explorer_space_pending: false,
             input_count: 0,
             syntax: crate::syntax::Syntax::new(crate::syntax::builtin_registry()),
             monitor: Default::default(),
@@ -1624,6 +1628,9 @@ impl App {
         if self.focus != Focus::Editor || self.edit_mode() || self.dialog.is_some() {
             self.space_pending = false;
         }
+        if self.focus != Focus::Explorer || self.dialog.is_some() || self.explorer.menu.is_some() {
+            self.explorer_space_pending = false;
+        }
         let enter_ignored = key.code == KeyCode::Enter && self.enter_is_not_deliberate(&key, now);
         if key.code == KeyCode::Enter {
             self.last_enter = Some(now);
@@ -1712,6 +1719,17 @@ impl App {
         if self.focus == Focus::Explorer {
             let bound = chord_from_key(&key, self.keyboard_enhanced)
                 .is_some_and(|c| self.keymap.command_for_in(Context::Explorer, &c).is_some());
+            // `space space` is built in like the reading editor's (a keymap binding has one key);
+            // one space alone does nothing, as before.
+            let pending = std::mem::take(&mut self.explorer_space_pending);
+            if !bound && key.code == KeyCode::Char(' ') && key.modifiers.is_empty() {
+                if pending {
+                    self.run_command("explorer.goto_file", CmdArgs::None);
+                } else {
+                    self.explorer_space_pending = true;
+                }
+                return;
+            }
             if !bound && commands::explorer::handle_builtin_key(self, &key) {
                 return;
             }
@@ -1754,6 +1772,7 @@ impl App {
         self.dirty = true;
         // A paste is not the second key of a read-mode `space` sequence.
         self.space_pending = false;
+        self.explorer_space_pending = false;
         if crate::remote::handle_paste(self, text) {
             return;
         }
@@ -1801,6 +1820,7 @@ impl App {
         // A link stays underlined only while ctrl moves over it (the views set it again).
         self.links.hover = None;
         self.space_pending = false;
+        self.explorer_space_pending = false;
         // The first half of a tab double click lasts until the next mouse event other than a
         // release or a move: a drag, the wheel or a press anywhere but on a tab breaks it.
         let tab_click = match ev.kind {

@@ -1,5 +1,6 @@
-//! The D1 work clone (M7a, D118-3, D119-5): a non-bare clone of the configured ai-dev-team
-//! repository where vr-ide commits an approved monitor proposal and pushes it.
+//! The monitor work clone (M7a, D-WS2-8): a non-bare clone of the configured ai-dev-team
+//! repository where vr-ide commits accepted monitor proposals on a `team-rules/<n>` pull request
+//! branch and pushes that branch.
 //!
 //! Every call goes through the plugin runner ([`crate::cmd::Runner::git_plugin`]): the user's
 //! global and system git config are not read, hooks are off, and the only transport is the
@@ -7,11 +8,13 @@
 //! clone). The clone's own config is checked before each fetch, checkout and push: a key that
 //! could redirect or weaken a transfer, or run a program on checkout, refuses the call.
 //!
-//! [`WorkClone::plugin_push`] is the only push of this crate and the only call that uses the
-//! user's git config at all: it adds the user's `credential.*` entries (system, then global) and
-//! nothing else, pushes `refs/heads/<branch>:refs/heads/<branch>` without `+` or `--force`, to
-//! the configured URL. Commits are built with plumbing in a private index from bytes the caller
-//! passes, so nothing is written through the work tree and no path in it is followed.
+//! [`WorkClone::push_rules_branch`] is the only push of this crate and the only call that uses
+//! the user's git config at all: it adds the user's `credential.*` entries (system, then global)
+//! and nothing else (its `_via_gh` form uses `gh auth git-credential` alone instead, for that
+//! call only), and pushes one `team-rules/<n>` refspec without `+` or `--force` to the
+//! configured URL; nothing here pushes `<branch>`. Commits are built with plumbing in a private
+//! index from bytes the caller passes, so nothing is written through the work tree and no path
+//! in it is followed.
 
 use std::ffi::OsStr;
 use std::os::unix::fs::PermissionsExt;
@@ -667,17 +670,71 @@ impl WorkClone {
         self.moved_to(to)
     }
 
-    /// `git push <url> refs/heads/<branch>:refs/heads/<branch>`: the configured URL, that one
-    /// refspec, no `+`, no `--force`, no hooks, no submodules. The only call that uses the
-    /// user's git config, and only its `credential.*` entries ([`WorkClone::user_credentials`]).
-    /// A rejected or failed push is [`WriteError::Failed`].
-    pub fn plugin_push(&self) -> Result<()> {
-        self.refuse_foreign()?;
+    /// `git push <url> refs/heads/team-rules/<n>:refs/heads/team-rules/<n>`: the monitor's pull
+    /// request branch `name` (only a `team-rules/<n>` name, and never one that is `<branch>`),
+    /// the configured URL, that one refspec, no `+`, no `--force`, no hooks, no submodules. The
+    /// only call that uses the user's git config, and only its `credential.*` entries
+    /// ([`WorkClone::user_credentials`]). A push the remote refused because
+    /// its branch has other commits is [`WriteError::PushRejected`]; any other failed push
+    /// (credentials, a hook, the network) is [`WriteError::Failed`].
+    pub fn push_rules_branch(&self, name: &str) -> Result<()> {
+        self.check_rules_push(name)?;
         let creds = self.user_credentials()?;
-        let b = self.git.branch().as_str();
-        let refspec = format!("refs/heads/{b}:refs/heads/{b}");
+        self.push_with(name, &creds)
+    }
+
+    /// [`WorkClone::push_rules_branch`] with gh's credentials instead of the user's helper:
+    /// for this one call the helper list is reset and `gh auth git-credential` is the only
+    /// helper (D-WS2-9: gh signed in counts as access). Nothing is written to any config. `gh`
+    /// must be an absolute path of plain characters, since git runs a helper through `sh`.
+    pub fn push_rules_branch_via_gh(&self, name: &str, gh: &Path) -> Result<()> {
+        self.check_rules_push(name)?;
+        let creds = gh_credential_config(gh)?;
+        self.push_with(name, &creds)
+    }
+
+    /// The `team-rules/<n>` branch names the configured URL has now (`git ls-remote`, no
+    /// credentials, like [`WorkClone::fetch`]). Nothing local changes.
+    pub fn remote_rules_branches(&self) -> Result<Vec<String>> {
+        self.refuse_foreign()?;
+        let pattern = format!("refs/heads/{RULES_BRANCH_PREFIX}*");
         let out = self.git.call_with(
-            self.spec(self.git.url().protocol(), None, &creds),
+            self.spec(self.git.url().protocol(), None, &[]),
+            &[
+                os("ls-remote"),
+                os("--quiet"),
+                os("--"),
+                os(self.git.url().as_str()),
+                os(&pattern),
+            ],
+            None,
+            self.git.deadline_now(),
+        )?;
+        let out = ok(out, "ls-remote")?;
+        Ok(String::from_utf8_lossy(&out)
+            .lines()
+            .filter_map(|l| l.split_once('\t'))
+            .filter_map(|(_, r)| r.trim().strip_prefix("refs/heads/"))
+            .filter(|n| n.starts_with(RULES_BRANCH_PREFIX))
+            .map(str::to_owned)
+            .collect())
+    }
+
+    fn check_rules_push(&self, name: &str) -> Result<()> {
+        rules_ref(name)?;
+        if name == self.git.branch().as_str() {
+            return Err(WriteError::Refused(format!(
+                "{name:?} is the plugin branch; it is never pushed"
+            )));
+        }
+        self.refuse_foreign()
+    }
+
+    fn push_with(&self, name: &str, creds: &[(String, String)]) -> Result<()> {
+        let full = rules_ref(name)?;
+        let refspec = format!("{full}:{full}");
+        let out = self.git.call_with(
+            self.spec(self.git.url().protocol(), None, creds),
             &[
                 os("push"),
                 os("--quiet"),
@@ -690,6 +747,13 @@ impl WorkClone {
             None,
             self.git.deadline_now(),
         )?;
+        // LC_ALL=C: git's own words for a rejection by the remote's history, never a hook's
+        // or the server's refusal (those read `[remote rejected]`).
+        if out.code != 0
+            && (out.stderr.contains("(non-fast-forward)") || out.stderr.contains("(fetch first)"))
+        {
+            return Err(WriteError::PushRejected(out.stderr));
+        }
         ok(out, "push").map(drop)
     }
 
@@ -789,6 +853,29 @@ impl WorkClone {
     }
 }
 
+/// The per-call config that makes `gh auth git-credential` the only credential helper: the
+/// list reset, then gh. `gh` is absolute and of plain path characters only, so the `sh` that
+/// runs a `!` helper sees no quote, space, variable or separator.
+fn gh_credential_config(gh: &Path) -> Result<Vec<(String, String)>> {
+    let text = gh.to_str().unwrap_or("");
+    let plain = gh.is_absolute()
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'_' | b'-' | b'+'));
+    if !plain {
+        return Err(WriteError::Refused(format!(
+            "{gh:?} is not a plain absolute path; gh is not used as the credential helper"
+        )));
+    }
+    Ok(vec![
+        ("credential.helper".to_owned(), String::new()),
+        (
+            "credential.helper".to_owned(),
+            format!("!{text} auth git-credential"),
+        ),
+    ])
+}
+
 /// `refs/heads/team-rules/<n>` for `name` = `team-rules/<n>` (n: 1 to 9 digits).
 fn rules_ref(name: &str) -> Result<String> {
     let n = name.strip_prefix(RULES_BRANCH_PREFIX).unwrap_or("");
@@ -818,6 +905,37 @@ mod tests {
             "team/rules-1",
         ] {
             assert!(rules_ref(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn gh_becomes_the_only_helper_for_one_call_and_only_from_a_plain_absolute_path() {
+        assert_eq!(
+            gh_credential_config(Path::new("/usr/bin/gh")).unwrap(),
+            vec![
+                ("credential.helper".to_owned(), String::new()),
+                (
+                    "credential.helper".to_owned(),
+                    "!/usr/bin/gh auth git-credential".to_owned()
+                ),
+            ]
+        );
+        for bad in [
+            "gh",
+            "bin/gh",
+            "/opt/my tools/gh",
+            "/opt/$HOME/gh",
+            "/opt/gh;rm -rf x",
+            "/opt/'gh'",
+            "/opt/`id`/gh",
+        ] {
+            assert!(
+                matches!(
+                    gh_credential_config(Path::new(bad)),
+                    Err(WriteError::Refused(_))
+                ),
+                "{bad}"
+            );
         }
     }
 }

@@ -526,7 +526,13 @@ impl TerminalPanel {
             position: TerminalPosition::Bottom,
             width_percent: 40,
             width_cols: None,
-            shell: None,
+            // Unit tests never start the user's `$SHELL`: an interactive bash reads the host's
+            // `~/.bashrc`, which may start an agent per test.
+            shell: if cfg!(test) {
+                Some(PathBuf::from(FALLBACK_SHELL))
+            } else {
+                None
+            },
             env: Vec::new(),
             scrollback,
             full: false,
@@ -1335,7 +1341,14 @@ fn spawn_here(
     let mut child = child_env(&p.env, crate::theme::ColorDepth::detect());
     child.extend(env);
     // SEC-38: every terminal child (shell, ssh, `/run`, agent) passes here.
-    let extras = without_stray_vars(app.ai.state_dir.as_deref(), std::env::vars_os(), extras);
+    let mut extras = without_stray_vars(app.ai.state_dir.as_deref(), std::env::vars_os(), extras);
+    if cfg!(test) {
+        // Unit tests' programs run no start-up file the host's environment names (their default
+        // shell reads none from `HOME`); an entry of the test's own `terminal.env` still applies.
+        extras
+            .env_remove
+            .extend(["ENV", "BASH_ENV"].map(OsString::from));
+    }
     let notify = notify_for(app, output);
     // place: guarded (place switch above; the link login runs in the state folder)
     Terminal::spawn_with(

@@ -234,6 +234,17 @@ pub fn child_env(
     env.into_iter().collect()
 }
 
+/// Variables that name a start-up file a shell reads from outside its home.
+const STARTUP_FILE_VARS: [&str; 3] = ["ENV", "BASH_ENV", "ZDOTDIR"];
+
+/// `env` for a login shell that reads the start-up files of `home` and of no other folder:
+/// `HOME` is `home`, and the variables that point a shell at files elsewhere are dropped.
+fn in_home(mut env: Vec<(OsString, OsString)>, home: &Path) -> Vec<(OsString, OsString)> {
+    env.retain(|(k, _)| k != "HOME" && !STARTUP_FILE_VARS.iter().any(|v| k == *v));
+    env.push((OsString::from("HOME"), home.as_os_str().to_os_string()));
+    env
+}
+
 fn errno_rpc(e: Errno) -> RpcError {
     match e {
         // Leaving the base (openat2) or a link on the way (the fallback walk).
@@ -353,6 +364,11 @@ fn launch(
     };
     let cwd = dir_beneath(base, rel)?;
     let env = child_env(std::env::vars_os(), client_env, agent);
+    // Only a shell reads profile files; an agent keeps the helper's home.
+    let env = match ctx.shell_home() {
+        Some(home) if !agent => in_home(env, home),
+        _ => env,
+    };
     Ok(Launch {
         program,
         arg0,
@@ -1002,6 +1018,35 @@ mod tests {
         }
         let agent = child_env(own(&[("PATH", ".:/usr/bin::bin:/bin")]), &[], true);
         assert_eq!(get(&agent, "PATH"), Some(OsStr::new("/usr/bin:/bin")));
+    }
+
+    #[test]
+    fn pty_shell_home_replaces_home_and_drops_start_up_file_variables() {
+        let env = child_env(
+            own(&[
+                ("PATH", "/usr/bin:/bin"),
+                ("HOME", "/home/me"),
+                ("ENV", "/home/me/.shrc"),
+                ("BASH_ENV", "/home/me/.bashrc"),
+                ("ZDOTDIR", "/home/me/.zsh"),
+                ("LANG", "C"),
+            ]),
+            &[],
+            false,
+        );
+        let env = in_home(env, Path::new("/tmp/empty-home"));
+        assert_eq!(get(&env, "HOME"), Some(OsStr::new("/tmp/empty-home")));
+        assert_eq!(
+            env.iter().filter(|(k, _)| k == "HOME").count(),
+            1,
+            "one HOME: {env:?}"
+        );
+        for gone in STARTUP_FILE_VARS {
+            assert_eq!(get(&env, gone), None, "{gone}");
+        }
+        assert_eq!(get(&env, "PATH"), Some(OsStr::new("/usr/bin:/bin")));
+        assert_eq!(get(&env, "LANG"), Some(OsStr::new("C")));
+        assert_eq!(get(&env, "TERM"), Some(OsStr::new(TERM)));
     }
 
     #[test]

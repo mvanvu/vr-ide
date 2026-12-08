@@ -13,24 +13,29 @@
 //! Owner store handle of the orchestrating runtime (`Orchestrator::monitor_store`, published only
 //! after the start reconcile), so a viewer window or a window without a team writes nothing:
 //! - `a` approves the selected proposal. Code first checks it again on its destination's base
-//!   (D1: `origin/<branch>` of the ai-dev-team work clone, fetched now; D2: the run's pinned
-//!   snapshot commit) and stores the re-hashed body; only then the confirm dialog opens, showing
-//!   the destination, the files with the blob oids they were checked against, the content hash
-//!   and the safety band. Its Approve button is the only place a [`UserApproval`] is built
-//!   ([`approve_confirmed`]): bound to exactly what the dialog showed, kept in memory, moved into
-//!   the landing thread and dropped there; never stored or serialized (AC-M9, SEC-M4).
+//!   (D1: the head of the run's pull request branch `team-rules/<n>`, or `origin/<branch>` of the
+//!   ai-dev-team work clone fetched now for a new run, `mon_pr::validate_for_pr`; D2: the run's
+//!   pinned snapshot commit) and stores the re-hashed body; only then the confirm dialog opens,
+//!   showing the destination, the files with the blob oids they were checked against, the
+//!   content hash and the safety band. Its Approve button is the only place a [`UserApproval`]
+//!   is built ([`approve_confirmed`]): bound to exactly what the dialog showed, kept in memory,
+//!   moved into the job thread and dropped there; never stored or serialized (AC-M9, SEC-M4).
+//!   A D1 approve commits to the run's pull request branch (`mon_pr::commit`, D-WS2-8) and is
+//!   refused while monitoring is off (AC-M3); with monitoring on the monitor thread commits
+//!   accepted text proposals by itself, so `a` is only needed for one it did not take.
 //! - `d` (and the dialog's second button, and `team.monitor_destination`) switches a text
 //!   proposal between D1 and D2: checked again on the other base and re-hashed before approve can
-//!   run (one job at a time, so approve waits for the switch).
-//! - `r` rejects with an optional reason the next draft digest lists.
+//!   run (one job at a time, so approve waits for the switch). On a proposal `in PR` it first
+//!   adds a revert commit to its pull request branch, then switches it to D2 (`mon_pr::revert`).
+//! - `r` rejects with an optional reason the next draft digest lists; on a proposal `in PR` the
+//!   reject is a revert commit on its pull request branch (AC-M4).
 //! - `x` removes an override entry (the next leader start no longer gets it).
 //!
-//! Git, the plugin's check and the push run on a thread of their own ([`Job`]); the UI tick takes
-//! its result ([`poll`]) and quitting stops and joins it ([`shutdown`]). A D1 landing is refused
-//! while an earlier one is not settled: only the runtime's start reconcile settles landings.
-//! Every decision (which base, which states may be approved, the MR number, the board of a code
-//! task, the MON-6 identifiers, shared with the scan) is made here in code, never asked of a
-//! model (USER-13).
+//! Git, the plugin's check, the push and gh run on a thread of their own ([`Job`]); the UI tick
+//! takes its result ([`poll`]) and quitting stops and joins it ([`shutdown`]). Every decision
+//! (which base, which states may be approved or reverted, the run, the board of a code task, the
+//! MON-6 identifiers, shared with the scan) is made here in code, never asked of a model
+//! (USER-13).
 //!
 //! The notice (AC-M8): [`poll`] reads the store at most once per [`POLL`] while the view is shown
 //! or a team runtime exists for the window, and says once per proposal id when a proposal that
@@ -52,10 +57,11 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKi
 use crate::app::{App, Focus};
 use crate::commands::dialog::DialogAction;
 use crate::i18n::{self, Lang};
-use crate::orch::mon_apply::{self, Landing, PluginCheck, WorkConfig};
+use crate::orch::mon_apply::{PluginCheck, WorkConfig};
 use crate::orch::mon_model::{AckOutcome, Destination, Finding, FindingClass, FindingRecord};
 use crate::orch::mon_model::{ProposalKind, ProposalRecord, ProposalState};
 use crate::orch::mon_override::{self, D2Apply, Dropped, Entry, Listing, OverrideError};
+use crate::orch::mon_pr::{self, How, PrConfig, PrJob, PrNote, Then};
 use crate::orch::mon_store::{self, MonStoreError, MonitorFile, MonitorStore};
 use crate::orch::mon_validate::{self, ApprovalError, ProposalContext, SafetyLine, UserApproval};
 use crate::orch::runtime::{Orchestrator, Role};
@@ -205,6 +211,10 @@ pub struct Watch {
 pub(crate) struct Hooks {
     pub store: Arc<Mutex<MonitorStore>>,
     pub work: WorkConfig,
+    /// Where a D1 approve commits (the runtime's: `PrConfig::new(work)`).
+    pub pr: PrConfig,
+    /// The team run's key (the runtime's: `Orchestrator::monitor_run_key`).
+    pub run: String,
     pub pin: Option<PinnedRun>,
     pub task_board: Option<(String, Arc<OrchestratorLock>)>,
     /// The leader view's board the monitor's scan reads (its Files paths are MON-6
@@ -217,6 +227,7 @@ impl fmt::Debug for Hooks {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Hooks")
             .field("work", &self.work)
+            .field("run", &self.run)
             .field("pin", &self.pin.as_ref().map(|p| p.commit.as_str()))
             .finish_non_exhaustive()
     }
@@ -696,6 +707,18 @@ fn selected(app: &App) -> Sel {
 /// task" only where a task board exists for it.
 pub fn hint(app: &App, detail: bool) -> &'static str {
     match selected(app) {
+        // Committed to its pull request branch: `r` and `d` revert it there.
+        Sel::Proposal {
+            state: ProposalState::InPr,
+            kind: ProposalKind::Text,
+            ..
+        } if can_act(app) => {
+            if detail {
+                app.t("orch_monitor.hint_detail_in_pr")
+            } else {
+                app.t("orch_monitor.hint_in_pr")
+            }
+        }
         Sel::Proposal { state, kind, .. } if OPEN.contains(&state) && can_act(app) => {
             let board = kind == ProposalKind::Code && has_task_board(app);
             match (kind, detail) {
@@ -770,8 +793,11 @@ pub enum JobKind {
     Check,
     /// Checks it on the other destination's base and stores it so; no dialog after.
     Switch,
-    /// Lands it (D1), adds the override (D2) or the task (code).
+    /// Commits it to the run's pull request branch (D1), adds the override (D2) or the task
+    /// (code).
     Apply,
+    /// Adds the revert commit of a proposal `in PR` to its branch (`r`, `d`).
+    Revert,
 }
 
 /// The one check or landing of a window, on a thread of its own. Its thread is joined at quit
@@ -817,6 +843,16 @@ fn warn(text: String) -> Note {
     Note { warn: true, text }
 }
 
+fn notes_of(notes: Vec<PrNote>) -> Vec<Note> {
+    notes
+        .into_iter()
+        .map(|n| Note {
+            warn: n.warn,
+            text: n.text,
+        })
+        .collect()
+}
+
 /// A proposal checked again and stored with its new hash: what the confirm dialog shows.
 #[derive(Debug, Clone)]
 struct Checked {
@@ -835,6 +871,10 @@ struct Act {
     state: PathBuf,
     repo: PathBuf,
     work: WorkConfig,
+    /// Where a D1 approve commits and a revert goes (the run's pull request branch).
+    pr: PrConfig,
+    /// The team run the monitor commits for now (`Orchestrator::monitor_run_key`).
+    run: String,
     pin: Option<PinnedRun>,
     identifiers: Vec<String>,
     lang: Lang,
@@ -859,6 +899,8 @@ fn act(app: &App) -> Result<Act, String> {
             state,
             repo: tab.repo.clone(),
             work: h.work.clone(),
+            pr: h.pr.clone(),
+            run: h.run.clone(),
             pin: h.pin.clone(),
             identifiers: crate::orch::runtime::mon6_identifiers(&tab.repo, h.board.as_ref()),
             lang,
@@ -874,7 +916,7 @@ fn act(app: &App) -> Result<Act, String> {
     if !o.serves(&tab.repo) {
         return Err(app.t("orch_monitor.act_other").into());
     }
-    let Some(store) = o.monitor_store() else {
+    let (Some(store), Some(run)) = (o.monitor_store(), o.monitor_run_key()) else {
         return Err(app.t("orch_monitor.act_starting").into());
     };
     let work = WorkConfig::new(&state, &app.settings.team);
@@ -883,6 +925,9 @@ fn act(app: &App) -> Result<Act, String> {
         store,
         state,
         repo: o.repo().to_path_buf(),
+        // The settings the runtime's PR lane got (`Orchestrator::start_monitor`).
+        pr: PrConfig::new(work.clone()),
+        run,
         pin: o.tools().and_then(|t| t.latest_pinned_run()),
         // The scan's own set (the leader view's board): what the scan accepted is judged alike.
         identifiers: o.monitor_identifiers(),
@@ -1101,20 +1146,12 @@ fn check(act: &Act, id: &str, dest: Option<Destination>) -> Result<Checked, Stri
             ],
         )
     };
-    let notice = |kind| {
-        mon_apply::Notice {
-            proposal: id.to_owned(),
-            kind,
-        }
-        .text(lang)
-    };
     let v = match dest {
+        // The base the commit lands on: the run's branch head, or origin fetched now.
         Destination::Repo => {
-            let work = mon_apply::open_work(&act.work).map_err(notice)?;
-            match mon_apply::validate_d1(&work, &stored, &ctx) {
-                Err(kind) => return Err(notice(kind)),
-                Ok(Err(r)) => return Err(invalid(&r)),
-                Ok(Ok(v)) => v,
+            match mon_pr::validate_for_pr(&act.pr, &act.store, &act.run, &stored, &ctx)? {
+                Err(r) => return Err(invalid(&r)),
+                Ok(v) => v,
             }
         }
         Destination::Override => {
@@ -1274,9 +1311,10 @@ pub fn answer_confirm(
 /// The confirm dialog's Approve (the user's keypress and yes, AC-M9): the only place a
 /// [`UserApproval`] is built. It binds exactly the body the dialog showed (id, hash,
 /// destination, blobs, still waiting in the store); the proposal is marked `applying` in the same
-/// store write and the approval moves into the landing thread, where it ends with the landing.
-/// Refused while a job runs, in a window that cannot act, and when the stored body
-/// moved on since the dialog opened (the user presses `a` again).
+/// store write and the approval moves into the job thread, where it ends with the job.
+/// Refused while a job runs, in a window that cannot act, when the stored body moved on since
+/// the dialog opened (the user presses `a` again), and for D1 while monitoring is off (AC-M3) or
+/// another text proposal is being committed (one commit on the work clone at a time).
 pub fn approve_confirmed(
     app: &mut App,
     id: &str,
@@ -1299,21 +1337,11 @@ pub fn approve_confirmed(
     let has_board = act.task_board.is_some();
     let mut approval: Option<UserApproval> = None;
     let mut why: Option<String> = None;
-    let mut mr = 0;
     let written = update(&act.store, |f| {
         approval = None;
         why = None;
-        let next_mr = f
-            .mrs
-            .iter()
-            .map(|m| m.n)
-            .max()
-            .unwrap_or(0)
-            .max(f.seq.mr)
-            .saturating_add(1);
-        // One D1 landing at a time on the work clone, and none while an earlier one is not
-        // settled: only the next start's reconcile settles it (AC-M9), never a landing.
-        let unsettled = f.mrs.iter().find(|m| m.phase.in_progress()).map(|m| m.n);
+        let on = f.state.on;
+        // One D1 commit at a time on the work clone (the monitor thread's or this window's).
         let landing = f
             .proposals
             .iter()
@@ -1348,12 +1376,9 @@ pub fn approve_confirmed(
             return;
         }
         if p.kind == ProposalKind::Text && destination == Destination::Repo {
-            if let Some(n) = unsettled {
-                why = Some(i18n::tf(
-                    lang,
-                    "orch_monitor.landing_unsettled",
-                    &[("id", &id), ("n", &n)],
-                ));
+            // AC-M3: with monitoring off nothing is committed to the plugin repository.
+            if !on {
+                why = Some(i18n::tf(lang, "orch_monitor.pr_off", &[("id", &id)]));
                 return;
             }
             if let Some(other) = &landing {
@@ -1363,10 +1388,6 @@ pub fn approve_confirmed(
         }
         approval = Some(UserApproval::from_confirm_dialog(p));
         r.state = ProposalState::Applying;
-        if p.kind == ProposalKind::Text && destination == Destination::Repo {
-            f.seq.mr = next_mr;
-            mr = next_mr;
-        }
     });
     if let Err(e) = written {
         let n = app.tf(
@@ -1385,7 +1406,7 @@ pub fn approve_confirmed(
     let job_id = id.to_owned();
     let job_act = act.clone();
     if !spawn_job(app, id, JobKind::Apply, move |cancel| {
-        Done::Applied(apply(&job_act, approval, &job_id, mr, cancel))
+        Done::Applied(apply(&job_act, approval, &job_id, cancel))
     }) {
         // The approval died with the closure; the proposal waits again.
         let _ = update(&act.store, |f| {
@@ -1416,13 +1437,7 @@ fn now_unix() -> i64 {
 /// The landing (job thread), by class and approved destination. The approval is checked again
 /// against the stored body and the current base by each path (`check_approval`), so nothing the
 /// store holds is trusted on its own (SEC-M4, SEC-M12).
-fn apply(
-    act: &Act,
-    approval: UserApproval,
-    id: &str,
-    mr: u32,
-    cancel: Arc<AtomicBool>,
-) -> Vec<Note> {
+fn apply(act: &Act, approval: UserApproval, id: &str, cancel: Arc<AtomicBool>) -> Vec<Note> {
     let lang = act.lang;
     let (stored, rules, findings) = {
         let g = lock(&act.store);
@@ -1488,8 +1503,23 @@ fn apply(
                 }
             }
         }
+        // D-WS2-8: one more commit on the run's pull request branch, never the plugin branch.
         (ProposalKind::Text, Destination::Repo) => {
-            apply_d1(act, &approval, &stored, ctx, mr, cancel)
+            let gate = PluginCheck {
+                cancel: Some(Arc::clone(&cancel)),
+                ..PluginCheck::default()
+            };
+            let scratch = act.state.join(mon_override::TEAM_DIR);
+            let job = PrJob {
+                cfg: &act.pr,
+                store: &act.store,
+                run: &act.run,
+                gate: &gate,
+                scratch: &scratch,
+                lang,
+                cancel: &cancel,
+            };
+            notes_of(mon_pr::commit(&job, id, How::Approved(&approval, ctx)))
         }
         (ProposalKind::Text, Destination::Override) => {
             let Some(pin) = &act.pin else {
@@ -1569,66 +1599,63 @@ fn apply(
     }
 }
 
-/// D1 (job thread): MR-`mr` lands through `mon_apply::apply_d1`; each phase is stored before
-/// the next step. Commits of earlier landings that ended without landing are dropped through
-/// `Landing::left`; nothing else is settled here (`reconcile` runs once, at the runtime's start:
-/// it fetches and removes `.vr-ide-gate-*` checkouts, which must not happen while another
-/// vr-ide's gate may use the shared scratch folder). `cancel` stops the plugin's check at quit.
-fn apply_d1(
-    act: &Act,
-    approval: &UserApproval,
-    stored: &crate::orch::mon_model::Proposal,
-    ctx: ProposalContext<'_>,
-    mr: u32,
-    cancel: Arc<AtomicBool>,
-) -> Vec<Note> {
+/// `r` / `d` on a proposal `in PR` (job thread): its revert commit on the run's pull request
+/// branch, checked and pushed like any commit (`mon_pr::revert`, AC-M4); after `d` the
+/// proposal, waiting again, is checked on the user-level override's base and stored so, as the
+/// switch does. `cancel` stops the plugin's check at quit.
+fn revert(act: &Act, id: &str, then: &Then, cancel: Arc<AtomicBool>) -> Vec<Note> {
     let lang = act.lang;
-    let id = stored.id.as_str();
-    let mut out: Vec<Note> = Vec::new();
-    let work = match mon_apply::open_work(&act.work) {
-        Ok(w) => w,
-        Err(kind) => {
-            let _ = update(&act.store, |f| {
-                set_state(f, id, ProposalState::Applying, ProposalState::Waiting)
-            });
-            out.push(warn(
-                mon_apply::Notice {
-                    proposal: id.to_owned(),
-                    kind,
-                }
-                .text(lang),
-            ));
-            return out;
-        }
-    };
-    let left = mon_apply::abandoned(lock(&act.store).data());
     let gate = PluginCheck {
-        cancel: Some(cancel),
+        cancel: Some(Arc::clone(&cancel)),
         ..PluginCheck::default()
     };
     let scratch = act.state.join(mon_override::TEAM_DIR);
-    let landing = Landing {
-        work: &work,
+    let job = PrJob {
+        cfg: &act.pr,
+        store: &act.store,
+        run: &act.run,
         gate: &gate,
         scratch: &scratch,
-        ctx,
-        left: &left,
+        lang,
+        cancel: &cancel,
     };
-    let mut stored_phase = |rec: &crate::orch::mon_model::MrRecord| {
-        let _ = update(&act.store, |f| mon_apply::upsert(f, rec));
+    let mut out = match mon_pr::revert(&job, id, then) {
+        Ok(notes) => notes_of(notes),
+        Err(e) => return vec![warn(e)],
     };
-    let applied = mon_apply::apply_d1(&landing, approval, stored, mr, &mut stored_phase);
-    if let Err(e) = update(&act.store, |f| mon_apply::record_applied(f, id, &applied)) {
-        out.push(warn(i18n::tf(
-            lang,
-            "orch_monitor.store_failed",
-            &[("error", &e.to_string())],
-        )));
+    if *then == Then::Unpublish {
+        match check(act, id, Some(Destination::Override)) {
+            Ok(c) => out.push(info(i18n::tf(
+                lang,
+                "orch_monitor.switched",
+                &[
+                    ("id", &id),
+                    ("dest", &dest_label(lang, c.destination)),
+                    ("hash", &short(&c.hash)),
+                ],
+            ))),
+            Err(e) => out.push(warn(e)),
+        }
     }
-    let merged = matches!(applied.outcome, mon_apply::Outcome::Merged { .. });
-    let text = applied.notice.text(lang);
-    out.push(if merged { info(text) } else { warn(text) });
     out
+}
+
+/// Starts the revert of `id` (`in PR`) as the window's job. Refused while any job runs: a
+/// revert uses the work clone a check or a commit may be using.
+fn start_revert(app: &mut App, id: &str, then: Then) {
+    let act = match act(app) {
+        Ok(a) => a,
+        Err(e) => return app.warn(e),
+    };
+    if let Some((busy, _)) = app.ai.mon_watch.busy() {
+        let n = app.tf("orch_monitor.busy", &[("id", &sanitize(busy))]);
+        return app.warn(n);
+    }
+    let job_id = id.to_owned();
+    spawn_job(app, id, JobKind::Revert, move |cancel| {
+        Done::Applied(revert(&act, &job_id, &then, cancel))
+    });
+    refresh_now(app);
 }
 
 // ---------------------------------------------------------------- the keys
@@ -1641,7 +1668,10 @@ fn pick_proposal(app: &mut App) {
 /// `a`: checks the selected proposal on its destination's base; the confirm dialog follows.
 fn approve_key(app: &mut App) {
     let Sel::Proposal {
-        id, state, kind, ..
+        id,
+        state,
+        kind,
+        destination,
     } = selected(app)
     else {
         return pick_proposal(app);
@@ -1662,6 +1692,16 @@ fn approve_key(app: &mut App) {
         );
         return app.warn(n);
     }
+    // AC-M3: no commit to the plugin repository while monitoring is off (as the view last read
+    // it; the Approve checks the store again).
+    if kind == ProposalKind::Text
+        && destination == Destination::Repo
+        && can_act(app)
+        && !app.ai.mon_watch.file().state.on
+    {
+        let n = app.tf("orch_monitor.pr_off", &[("id", &sanitize(&id))]);
+        return app.warn(n);
+    }
     start_check(app, &id, None, JobKind::Check);
 }
 
@@ -1676,6 +1716,8 @@ fn work_dir(app: &App) -> PathBuf {
 
 /// `d` and `team.monitor_destination`: the selected text proposal checked on the other
 /// destination's base and stored so (AC-M12: re-validated and re-hashed before approve runs).
+/// A proposal `in PR` is first reverted on its pull request branch, then switched to the
+/// user-level override (D-WS2-8).
 fn destination_key(app: &mut App) {
     let Sel::Proposal {
         id,
@@ -1689,6 +1731,9 @@ fn destination_key(app: &mut App) {
     if kind != ProposalKind::Text {
         let n = app.t("orch_monitor.pick_text");
         return app.info(n);
+    }
+    if state == ProposalState::InPr {
+        return start_revert(app, &id, Then::Unpublish);
     }
     if !OPEN.contains(&state) {
         let n = app.tf(
@@ -1712,12 +1757,12 @@ pub fn destination(app: &mut App) {
     destination_key(app);
 }
 
-/// `r`: asks for the optional reason of a reject.
+/// `r`: asks for the optional reason of a reject (of a proposal `in PR` too: its revert).
 fn reject_key(app: &mut App) {
     let Sel::Proposal { id, state, .. } = selected(app) else {
         return pick_proposal(app);
     };
-    if !OPEN.contains(&state) {
+    if !OPEN.contains(&state) && state != ProposalState::InPr {
         let n = app.tf(
             "orch_monitor.not_open",
             &[("id", &sanitize(&id)), ("state", &state_name(state))],
@@ -1737,6 +1782,7 @@ fn reject_key(app: &mut App) {
 
 /// The reject prompt was submitted (an empty text is no reason): the proposal is `rejected` with
 /// the reason, which the next draft digest lists (`mon_run`). Not for the proposal a job works on.
+/// A proposal `in PR` is rejected by its revert commit (AC-M4), a job of its own.
 pub fn reject_confirmed(app: &mut App, id: &str, text: &str) {
     if !app.active_place().is_local() {
         return;
@@ -1745,11 +1791,20 @@ pub fn reject_confirmed(app: &mut App, id: &str, text: &str) {
         Ok(a) => a,
         Err(e) => return app.warn(e),
     };
+    let reason: String = text.trim().chars().take(REASON_MAX).collect();
+    let in_pr = lock(&act.store)
+        .data()
+        .proposals
+        .iter()
+        .any(|p| p.proposal.id == id && p.state == ProposalState::InPr);
+    if in_pr {
+        let reason = (!reason.is_empty()).then_some(reason);
+        return start_revert(app, id, Then::Reject(reason));
+    }
     if app.ai.mon_watch.busy().is_some_and(|(p, _)| p == id) {
         let n = app.tf("orch_monitor.busy", &[("id", &sanitize(id))]);
         return app.warn(n);
     }
-    let reason: String = text.trim().chars().take(REASON_MAX).collect();
     let mut found = None;
     let written = update(&act.store, |f| {
         found = None;

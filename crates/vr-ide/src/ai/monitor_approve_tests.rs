@@ -1,10 +1,13 @@
 //! M9: the Monitor view's writers (AC-M9..AC-M12, SEC-M4, USER-2, USER-5): approve through the
 //! confirm dialog only, the stale path and its re-approval, the destination switch re-hashing
 //! before approve, the reject reason reaching the next draft digest, the override entry and its
-//! removal, and `UserApproval` built only by the dialog's Approve.
+//! removal, and `UserApproval` built only by the dialog's Approve; a D1 approve commits to the
+//! run's pull request branch (D-WS2-8), refused while monitoring is off, and `r` / `d` on a
+//! proposal `in PR` revert it there (AC-M3, AC-M4).
 //! Temp git repos on the local file transport only: a bare origin (the ai-dev-team repository of
-//! D1), a seed clone that commits "elsewhere", the plugin fixture's pinned run (D2), and `HOME`
-//! a temp folder with a git identity. Every job thread ends inside its test ([`settle`]).
+//! D1, a local path: the branch is pushed, no pull request), a seed clone that commits
+//! "elsewhere", the plugin fixture's pinned run (D2), and `HOME` a temp folder with a git
+//! identity. Every job thread ends inside its test ([`settle`]).
 
 use std::ffi::OsString;
 use std::os::unix::fs::PermissionsExt;
@@ -20,9 +23,12 @@ use crate::ai::monitor_tab_tests::{Fx, finding, fx};
 use crate::app::NoticeLevel;
 use crate::orch::board::Board;
 use crate::orch::mon_digest::{self, Digest, Rejection};
-use crate::orch::mon_model::{ChangesRow, Edit, MrPhase, MrRecord, Proposal, Stage};
+use crate::orch::mon_model::{ChangesRow, Edit, MrPhase, MrRecord, PrRun, Proposal, Stage};
 use crate::orch::mon_validate::{BaseFile, Reject, git_blob_oid};
 use crate::orch::runtime::{Paths, Runtime, mon6_identifiers};
+
+/// The team run the view's approve and revert commit for.
+const RUN: &str = "leader:test";
 
 /// A code proposal's task board: the feature and the orchestrator lock of its team.
 type TaskBoard = (String, Arc<OrchestratorLock>);
@@ -136,7 +142,7 @@ fn world_with(pin: bool, check: Option<&str>) -> World {
     git_in(&home, &seed, &["init", "-q", "-b", "main"]);
     put(&seed, SKILL, D1_TEXT);
     if let Some(script) = check {
-        put(&seed, mon_apply::CHECK_SCRIPT, script);
+        put(&seed, crate::orch::mon_apply::CHECK_SCRIPT, script);
     }
     git_in(&home, &seed, &["add", "."]);
     git_in(&home, &seed, &["commit", "-q", "-m", "first"]);
@@ -193,6 +199,15 @@ impl World {
         app.ai.mon_watch.set_hooks(Hooks {
             store: Arc::clone(&self.store),
             work: self.work.clone(),
+            // A local-path origin: the run's branch is pushed, no pull request (gh never runs).
+            pr: PrConfig {
+                work: self.work.clone(),
+                github: None,
+                gh: None,
+                env: Some(env_of(&self.home)),
+                timeout: Duration::from_secs(30),
+            },
+            run: RUN.into(),
             pin: self.pin.clone(),
             task_board,
             board,
@@ -225,6 +240,25 @@ impl World {
     fn on_origin(&self) -> String {
         let spec = format!("main:{SKILL}");
         git_in(&self.home, &self.origin, &["show", &spec])
+    }
+
+    /// `SKILL` on origin's branch `branch`; None when origin has no such branch.
+    fn on_branch(&self, branch: &str) -> Option<String> {
+        let out = Command::new("git")
+            .current_dir(&self.origin)
+            .env_clear()
+            .envs(env_of(&self.home))
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args(["show", &format!("{branch}:{SKILL}")])
+            .output()
+            .unwrap();
+        out.status
+            .success()
+            .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+    }
+
+    fn runs(&self) -> Vec<PrRun> {
+        lock(&self.store).data().pr.runs.clone()
     }
 
     /// A commit on origin made elsewhere, changing `SKILL` to `text`.
@@ -352,7 +386,7 @@ fn checked(app: &mut App) {
 // ---------------------------------------------------------------- approve (AC-M9, AC-M10)
 
 #[test]
-fn monitor_approve_lands_a_text_proposal_on_the_work_clone_origin_end_to_end() {
+fn monitor_approve_commits_a_text_proposal_to_the_run_branch_end_to_end() {
     let w = world(false);
     let mut app = w.app();
     assert_eq!(
@@ -390,7 +424,10 @@ fn monitor_approve_lands_a_text_proposal_on_the_work_clone_origin_end_to_end() {
         "{}",
         d.message
     );
-    assert!(w.mrs().is_empty(), "nothing lands before the dialog's yes");
+    assert!(
+        w.runs().is_empty() && w.on_branch("team-rules/1").is_none(),
+        "nothing is committed before the dialog's yes"
+    );
 
     let label = app.t("orch_monitor.btn_approve");
     choose(&mut app, label);
@@ -398,27 +435,32 @@ fn monitor_approve_lands_a_text_proposal_on_the_work_clone_origin_end_to_end() {
         app.ai.mon_watch.busy().map(|(_, k)| k),
         Some(JobKind::Apply)
     );
-    // Marked `applying` in the write that took the yes (the thread may have landed it already).
+    // Marked `applying` in the write that took the yes (the thread may have committed it).
     let state = w.rec("P-1").state;
     assert!(
-        matches!(state, ProposalState::Applying | ProposalState::Merged),
+        matches!(state, ProposalState::Applying | ProposalState::InPr),
         "{state:?}"
     );
     settle(&mut app);
-    assert_eq!(w.rec("P-1").state, ProposalState::Merged);
+    assert_eq!(w.rec("P-1").state, ProposalState::InPr);
+    // D-WS2-8: the run's branch carries the commit; the plugin branch never moves (AC-M5).
     assert_eq!(
-        w.on_origin(),
-        "dev-team skill, dated\n\nKeep the board current."
+        w.on_branch("team-rules/1").as_deref(),
+        Some("dev-team skill, dated\n\nKeep the board current.")
     );
-    let mrs = w.mrs();
-    assert_eq!(mrs.len(), 1, "{mrs:?}");
-    assert_eq!((mrs[0].n, mrs[0].proposal.as_str()), (1, "P-1"));
-    assert_eq!(mrs[0].phase, MrPhase::Merged);
-    // The view reads the result; a merged proposal has nothing more to approve.
+    assert_eq!(w.on_origin(), D1_TEXT.trim_end());
+    assert!(w.mrs().is_empty(), "no MR number is allocated any more");
+    let runs = w.runs();
+    assert_eq!(runs.len(), 1, "{runs:?}");
+    assert_eq!((runs[0].n, runs[0].run.as_str()), (1, RUN));
+    assert_eq!(runs[0].commits.len(), 1);
+    assert_eq!(runs[0].commits[0].proposal, "P-1");
+    // The view reads the result: `in PR` offers the revert keys, not approve.
     assert_eq!(
         app.ai.mon_watch.file().proposals[0].state,
-        ProposalState::Merged
+        ProposalState::InPr
     );
+    assert_eq!(hint(&app, false), app.t("orch_monitor.hint_in_pr"));
     key(&mut app, 'a');
     assert!(app.ai.mon_watch.busy().is_none() && app.dialog.is_none());
 }
@@ -436,6 +478,7 @@ fn monitor_approve_a_target_moved_after_the_dialog_goes_stale_and_approves_again
     settle(&mut app);
     assert_eq!(w.rec("P-1").state, ProposalState::Stale);
     assert_eq!(w.on_origin(), moved.trim_end());
+    assert!(w.on_branch("team-rules/1").is_none(), "nothing committed");
 
     // `a` again: checked on the new base, a new dialog with the new blob, a new yes.
     select(&mut app, "P-1");
@@ -452,11 +495,12 @@ fn monitor_approve_a_target_moved_after_the_dialog_goes_stale_and_approves_again
     let label = app.t("orch_monitor.btn_approve");
     choose(&mut app, label);
     settle(&mut app);
-    assert_eq!(w.rec("P-1").state, ProposalState::Merged);
+    assert_eq!(w.rec("P-1").state, ProposalState::InPr);
     assert_eq!(
-        w.on_origin(),
-        "dev-team skill, dated\n\nKeep the board current and short."
+        w.on_branch("team-rules/1").as_deref(),
+        Some("dev-team skill, dated\n\nKeep the board current and short.")
     );
+    assert_eq!(w.on_origin(), moved.trim_end(), "main is not moved");
 }
 
 // ---------------------------------------------------------------- destination (AC-M12)
@@ -676,8 +720,9 @@ fn monitor_approve_nothing_approves_without_the_dialogs_yes() {
     choose(&mut app, label);
     assert_eq!(w.rec("P-1").state, ProposalState::Waiting);
     assert!(app.ai.mon_watch.busy().is_none());
-    assert!(w.mrs().is_empty());
+    assert!(w.mrs().is_empty() && w.runs().is_empty());
     assert_eq!(w.on_origin(), untouched);
+    assert!(w.on_branch("team-rules/1").is_none());
 }
 
 #[test]
@@ -868,9 +913,9 @@ fn warned(app: &App, text: &str) -> bool {
 }
 
 #[test]
-fn monitor_approve_a_landing_leaves_another_checkouts_gate_folder_alone() {
+fn monitor_approve_a_commit_leaves_another_checkouts_gate_folder_alone() {
     let w = world(false);
-    // A landing that ended without landing: its commit is only dropped through `Landing::left`.
+    // An earlier landing that ended without landing keeps its record and its number.
     let left = "ab".repeat(20);
     w.edit(|f| f.mrs.push(earlier_mr(MrPhase::GateFailed, Some(left))));
     let mut app = w.app();
@@ -882,40 +927,36 @@ fn monitor_approve_a_landing_leaves_another_checkouts_gate_folder_alone() {
     let label = app.t("orch_monitor.btn_approve");
     choose(&mut app, label);
     settle(&mut app);
-    assert_eq!(w.rec("P-1").state, ProposalState::Merged);
+    assert_eq!(w.rec("P-1").state, ProposalState::InPr);
     assert!(
         other.join("running.txt").is_file(),
-        "a landing never removes another checkout's gate folder"
+        "a commit never removes another checkout's gate folder"
     );
     let mrs = w.mrs();
-    assert_eq!(mrs.len(), 2, "{mrs:?}");
+    assert_eq!(mrs.len(), 1, "{mrs:?}");
     assert_eq!(
         mrs[0].phase,
         MrPhase::GateFailed,
         "the earlier record stays as it was"
     );
-    assert_eq!((mrs[1].n, mrs[1].phase), (2, MrPhase::Merged));
+    // The run's number is past every MR number: its branch never reuses team-rules/1.
+    assert_eq!(w.runs()[0].n, 2);
+    assert!(w.on_branch("team-rules/2").is_some());
+    assert!(w.on_branch("team-rules/1").is_none());
 }
 
 #[test]
-fn monitor_approve_an_unsettled_landing_refuses_the_approve_with_a_notice() {
+fn monitor_approve_an_unsettled_legacy_landing_does_not_hold_the_commit_back() {
     let w = world(false);
     w.edit(|f| f.mrs.push(earlier_mr(MrPhase::Pushing, None)));
     let mut app = w.app();
     checked(&mut app);
-    app.notices.clear();
     let label = app.t("orch_monitor.btn_approve");
     choose(&mut app, label);
-    let expected = app.tf(
-        "orch_monitor.landing_unsettled",
-        &[("id", &"P-1"), ("n", &1)],
-    );
-    assert!(warned(&app, &expected), "{:?}", app.notices);
-    assert!(
-        app.ai.mon_watch.busy().is_none(),
-        "nothing lands or settles here"
-    );
-    assert_eq!(w.rec("P-1").state, ProposalState::Waiting);
+    settle(&mut app);
+    // A commit never touches the work clone's checked-out branch a legacy landing used.
+    assert_eq!(w.rec("P-1").state, ProposalState::InPr);
+    assert!(w.on_branch("team-rules/2").is_some());
     let mrs = w.mrs();
     assert_eq!(mrs.len(), 1, "{mrs:?}");
     assert_eq!(
@@ -924,6 +965,137 @@ fn monitor_approve_an_unsettled_landing_refuses_the_approve_with_a_notice() {
         "only the next start settles it"
     );
     assert_eq!(w.on_origin(), D1_TEXT.trim_end());
+}
+
+#[test]
+fn monitor_approve_is_refused_while_the_monitor_is_off() {
+    let w = world(false);
+    w.edit(|f| f.state.on = false);
+    let mut app = w.app();
+    app.notices.clear();
+    // `a` is refused before any fetch or check (AC-M3).
+    key(&mut app, 'a');
+    let expected = app.tf("orch_monitor.pr_off", &[("id", &"P-1")]);
+    assert!(warned(&app, &expected), "{:?}", app.notices);
+    assert!(app.ai.mon_watch.busy().is_none() && app.dialog.is_none());
+    assert_eq!(
+        w.rec("P-1").proposal.content_hash,
+        "",
+        "nothing was checked"
+    );
+
+    // Turned off after the dialog opened: its Approve is refused by the store's state.
+    w.edit(|f| f.state.on = true);
+    let mut app = w.app();
+    checked(&mut app);
+    w.edit(|f| f.state.on = false);
+    app.notices.clear();
+    let label = app.t("orch_monitor.btn_approve");
+    choose(&mut app, label);
+    assert!(warned(&app, &expected), "{:?}", app.notices);
+    assert!(app.ai.mon_watch.busy().is_none());
+    assert_eq!(w.rec("P-1").state, ProposalState::Waiting);
+    assert!(w.runs().is_empty() && w.on_branch("team-rules/1").is_none());
+    assert_eq!(w.on_origin(), D1_TEXT.trim_end());
+}
+
+/// `a`, the dialog's Approve, and the commit: P-1 is `in PR` on `team-rules/1`.
+fn committed(w: &World, app: &mut App) {
+    checked(app);
+    let label = app.t("orch_monitor.btn_approve");
+    choose(app, label);
+    settle(app);
+    assert_eq!(w.rec("P-1").state, ProposalState::InPr);
+    select(app, "P-1");
+}
+
+#[test]
+fn monitor_approve_r_on_a_proposal_in_pr_pushes_its_revert_and_rejects_it() {
+    let w = world(false);
+    let mut app = w.app();
+    committed(&w, &mut app);
+    assert_eq!(hint(&app, false), app.t("orch_monitor.hint_in_pr"));
+    app.ai.monitor.as_mut().unwrap().detail = true;
+    assert_eq!(hint(&app, true), app.t("orch_monitor.hint_detail_in_pr"));
+    app.ai.monitor.as_mut().unwrap().detail = false;
+    key(&mut app, 'r');
+    for c in "too broad".chars() {
+        press(&mut app, KeyCode::Char(c));
+    }
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(
+        app.ai.mon_watch.busy().map(|(p, k)| (p.to_owned(), k)),
+        Some(("P-1".to_owned(), JobKind::Revert))
+    );
+    settle(&mut app);
+    // AC-M4: a revert commit on the same branch puts the file back; main never moved.
+    let r = w.rec("P-1");
+    assert_eq!(r.state, ProposalState::Rejected);
+    assert_eq!(r.reject_reason.as_deref(), Some("too broad"));
+    assert_eq!(
+        w.on_branch("team-rules/1").as_deref(),
+        Some(D1_TEXT.trim_end())
+    );
+    assert_eq!(w.on_origin(), D1_TEXT.trim_end());
+    let runs = w.runs();
+    assert_eq!(runs.len(), 1, "no second branch: {runs:?}");
+    let commits = &runs[0].commits;
+    assert_eq!(commits.len(), 2, "{commits:?}");
+    assert_eq!(
+        commits[1].revert_of.as_deref(),
+        Some(commits[0].commit.as_str())
+    );
+    assert_eq!(
+        commits[0].reverted_by.as_deref(),
+        Some(commits[1].commit.as_str())
+    );
+    // Decided: nothing more to revert or approve.
+    select(&mut app, "P-1");
+    key(&mut app, 'r');
+    key(&mut app, 'a');
+    assert!(app.dialog.is_none() && app.ai.mon_watch.busy().is_none());
+}
+
+#[test]
+fn monitor_approve_d_on_a_proposal_in_pr_reverts_it_and_switches_it_to_the_override() {
+    let w = world(true);
+    let mut app = w.app();
+    committed(&w, &mut app);
+    key(&mut app, 'd');
+    assert_eq!(
+        app.ai.mon_watch.busy().map(|(_, k)| k),
+        Some(JobKind::Revert)
+    );
+    settle(&mut app);
+    assert_eq!(
+        w.on_branch("team-rules/1").as_deref(),
+        Some(D1_TEXT.trim_end()),
+        "reverted on its branch"
+    );
+    // Then checked on the pinned snapshot and stored as a user-level override proposal, waiting
+    // for the user; the automatic commit never takes it again.
+    let r = w.rec("P-1");
+    assert_eq!(r.state, ProposalState::Waiting);
+    assert_eq!(r.proposal.destination, Destination::Override);
+    assert_eq!(
+        r.proposal.content_hash,
+        mon_validate::content_hash(&r.proposal)
+    );
+    assert_eq!(
+        r.proposal.target_blobs[SKILL],
+        git_blob_oid(D2_TEXT.as_bytes())
+    );
+    let file = lock(&w.store).data().clone();
+    assert!(file.pr.tried.iter().any(|t| t == "P-1"));
+    assert_eq!(mon_pr::next_auto(&file), None);
+    // The override lands as before.
+    select(&mut app, "P-1");
+    checked(&mut app);
+    let label = app.t("orch_monitor.btn_approve");
+    choose(&mut app, label);
+    settle(&mut app);
+    assert_eq!(w.rec("P-1").state, ProposalState::Override);
+    assert_eq!(mon_override::list(&w.fx.state).unwrap().kept.len(), 1);
 }
 
 const BOARD: &str =
@@ -998,25 +1170,31 @@ fn monitor_approve_quit_stops_the_check_and_joins_the_landing() {
     checked(&mut app);
     let label = app.t("orch_monitor.btn_approve");
     choose(&mut app, label);
+    let gates = || -> Vec<String> {
+        std::fs::read_dir(w.fx.state.join("team"))
+            .into_iter()
+            .flatten()
+            .filter_map(|e| e.ok()?.file_name().into_string().ok())
+            .filter(|n| n.starts_with(".vr-ide-gate-"))
+            .collect()
+    };
+    // The check runs in its own checkout of the commit.
     let deadline = Instant::now() + Duration::from_secs(60);
-    while !w.mrs().iter().any(|m| m.phase == MrPhase::Gates) {
-        assert!(Instant::now() < deadline, "no check started: {:?}", w.mrs());
+    while gates().is_empty() {
+        assert!(Instant::now() < deadline, "no check started");
         std::thread::sleep(Duration::from_millis(20));
     }
     let t0 = Instant::now();
     crate::ai::shutdown(&mut app);
     assert!(t0.elapsed() < QUIT_WAIT, "quit waited {:?}", t0.elapsed());
     assert!(app.ai.mon_watch.job.is_none(), "the job thread was joined");
-    // The check's process group was killed: the landing failed its gate and pushed nothing,
-    // and the gate's checkout was removed.
+    // The check's process group was killed: the commit failed its gate, no branch was made or
+    // pushed, and the gate's checkout was removed.
     assert_eq!(w.rec("P-1").state, ProposalState::GateFailed);
     assert_eq!(w.on_origin(), D1_TEXT.trim_end());
-    let gates: Vec<String> = std::fs::read_dir(w.fx.state.join("team"))
-        .unwrap()
-        .filter_map(|e| e.ok()?.file_name().into_string().ok())
-        .filter(|n| n.starts_with(".vr-ide-gate-"))
-        .collect();
-    assert!(gates.is_empty(), "{gates:?}");
+    assert!(w.on_branch("team-rules/1").is_none());
+    assert!(w.runs().is_empty());
+    assert!(gates().is_empty(), "{:?}", gates());
 }
 
 #[test]

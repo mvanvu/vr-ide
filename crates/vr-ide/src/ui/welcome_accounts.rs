@@ -14,8 +14,8 @@ use crate::i18n::{self, Lang};
 
 /// Rows of accounts the block draws at most (the rule is one more).
 const MAX_ROWS: u16 = 7;
-/// Usage older than this shows "as of HH:MM" (seconds).
-const OLD_AFTER: i64 = 600;
+/// Usage older than this shows "as of HH:MM" (seconds), as the tab menu does (AC-U2).
+const OLD_AFTER: i64 = crate::ai::usage_sync::OLD_AFTER;
 /// Cells of the marker column (`▶ `, `· `).
 const MARKER: u16 = 2;
 
@@ -163,15 +163,6 @@ fn width_of(cell: &[Seg]) -> u16 {
     cell.iter().map(|(s, _)| text_width(s)).sum()
 }
 
-/// `15:00` / `Dec 3 15:00`; the date form for a time a day or more back.
-fn clock(at: i64, now: i64, zone: &Zone) -> String {
-    if now - at >= 86_400 {
-        usage::reset_clock(at, at - 86_400, zone)
-    } else {
-        usage::reset_clock(at, now, zone)
-    }
-}
-
 /// One window as `5h 63% →15:00`, or `5h 0% reset` once its reset has passed (BASE-53).
 fn window(
     name: &str,
@@ -281,7 +272,7 @@ fn candidates(r: &Row, lang: Lang, now: i64, zone: &Zone, p: &Palette) -> Vec<Ve
         i18n::tf(
             lang,
             "welcome.acct_as_of",
-            &[("when", &clock(last.as_of, now, zone))],
+            &[("when", &usage::read_clock(last.as_of, now, zone))],
         )
     });
     let join = |ws: &[(&str, Window)], resets: bool, gap: &str, tail: bool| {

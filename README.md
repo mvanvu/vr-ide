@@ -693,11 +693,13 @@ one. From top to bottom:
   first report; `codex does not report usage` for a tool that reports none). The box's title is
   the tab's account, e.g. `claude@work`.
 - For claude and codex, the tool's named accounts, never the tool's own config, with `●` on the
-  tab's current one and, for claude, each account's last known usage (`5h 63% · wk 41%`, else
-  `limited until 15:00`, `limited` or `no usage yet`). Choosing another account switches the tab
-  at once, busy or not, by the rules under [Accounts](#accounts) (Switch). `Remove account…`
-  turns the menu into the list of accounts to remove; choosing one asks the remove question
-  described there.
+  tab's current one and, for claude, each account's last known usage, the newest any session of
+  the account reported in any vr-ide window (`5h 63% · wk 41%`, with `(as of 14:05)` once that
+  reading is ten minutes old; else `limited until 15:00`, `limited` or `no usage yet`). Choosing
+  another account switches the tab at once, busy or not, by the rules under [Accounts](#accounts)
+  (Switch). `Remove account…` turns the menu into the list of accounts to remove, leaving out
+  every account a session uses in this or another vr-ide window (when that is all of them, one
+  notice says so instead); choosing one asks the remove question described there.
 - `Rename…` (the same as AI: Rename Session…) and `Close` (asks first while the agent is running:
   "is running; closing the session ends it.", Close / Cancel, Cancel being the default).
 
@@ -733,8 +735,9 @@ config is not reopened (one notice names those tabs and the accounts to pick).
   the old one stays on claude@work`. Without a known id a restart (Enter on an exited tab, a
   reopened tab) of a tool that has accounts also starts a new conversation, never `--continue`.
 - Remove: `del` on the account in the picker, or `Remove account…` in a tab's right-click menu
-  (then the account). It asks first, and is refused while a session on it is open or its login
-  terminal tab still runs. The folder is deleted for good (not to the trash): the tool's login and settings, and
+  (then the account; an account a session uses is not listed there). It asks first, and is
+  refused, before anything is asked or deleted, while a session on it is open in this or another
+  vr-ide window or its login terminal tab still runs. The folder is deleted for good (not to the trash): the tool's login and settings, and
   the web sign-in data an earlier vr-ide version kept for the account under
   `~/.local/state/vr-ide/ai-login/`. Conversation history is shared and stays: only the account's link to it
   is removed (history that could not be shared, see below, lies in the folder and goes with it;
@@ -770,6 +773,26 @@ into `+N`; a tab at 90 % or more then shows `!` after its number (`2!`), in the 
 - When the tool shows its limit message, one notice says so, with the reset time when shown.
   When no reset time is known (none on screen, none in a report at 100 %), the account counts as
   limited for an hour, unless claude reports it under 100 % before then.
+- Usage is per account, whichever session reported it. Each report is kept with the time it was
+  read in vr-ide's account state, shared by every vr-ide window; each window reads it back every
+  10 seconds, off the UI thread, while it has a local session (a window whose sessions all run
+  on SSH workspaces never opens this machine's account state). A tab whose own last report is
+  older than its account's newest reading, from another tab or another vr-ide window on the
+  same account, shows that reading
+  (and `/ai usage` says it), the tab menu and the welcome screen's accounts list show the
+  newest reading of each account, and the automatic switch reads the same shared state, as it
+  stands then, when it picks the next account. A reading ten minutes
+  old or more carries its time wherever it is shown (`as of 14:05`; in the tab label
+  `5h 42% wk 87% (14:05)`); a window whose reset has passed reads as reset,
+  never as its old percent.
+- Only sessions vr-ide starts report. claude gives its usage only to a status-line command named
+  in its settings, its statusLine JSON does not say which account it is, and claude documents no
+  command or file that holds the 5-hour and weekly use. A plain `claude` in another terminal
+  (on `~/.claude`, or on an account folder with `CLAUDE_CONFIG_DIR`) would need a status line in
+  a settings file vr-ide does not change (your `~/.claude/settings.json`, or the one claude keeps
+  in the account folder). Its use shows once a vr-ide session on that account reports again;
+  until then the account shows its last reading with its time. vr-ide asks claude and the
+  provider nothing for this: no request, no prompt, no usage spent.
 
 Other tools (codex, gemini, ...) show no usage; `/ai usage` there says `codex does not report
 usage`.
@@ -1171,14 +1194,15 @@ review) and gives a read-only model one sanitized digest to judge. The model's f
 checked by code; a run-fix reaches the team leader only as marked untrusted data, and one that
 would rewrite history, delete, push, use the network or change settings is shown to you instead.
 Rule changes it proposes (to the plugin's `skills/` and `agents/` Markdown) appear in **Team: Show
-Monitor** as a diff vr-ide rendered itself. Nothing is applied until you press `a` and confirm the
-dialog: the change is then committed, checked and pushed to the plugin repository, or, if you
-choose `d` first, kept as a user-level override the next team leader gets. A proposal that
-changes code becomes a task on the board instead. `r` rejects with a reason. vr-ide has no away
-mode, so nothing answers or approves for you; hang-up mode belongs to the plugin, and **AI: Hang
-Up (ai-dev-team)** and **AI: I'm Back (ai-dev-team)** (palette, or `/team hangs-up` and `/team
-iam-back`) only type the plugin's command into the active claude tab on this machine (nothing is
-typed over a draft or a dialog). Details: [The team
+Monitor** as a diff vr-ide rendered itself. While the monitor is on, each accepted text change is
+committed, checked and pushed to one pull request per team run on the plugin repository (never
+to its branch), where you review and merge it; `r` there reverts it on the pull request, and `d`
+keeps it as a user-level override the next team leader gets instead. A proposal that changes
+code becomes a task on the board. `r` on a waiting proposal rejects it with a reason. vr-ide has
+no away mode, so nothing answers or approves for you; hang-up mode belongs to the plugin, and
+**AI: Hang Up (ai-dev-team)** and **AI: I'm Back (ai-dev-team)** (palette, or `/team hangs-up`
+and `/team iam-back`) only type the plugin's command into the active claude tab on this machine
+(nothing is typed over a draft or a dialog). Details: [The team
 monitor](docs/team.md#the-team-monitor).
 
 ## Window and terminal

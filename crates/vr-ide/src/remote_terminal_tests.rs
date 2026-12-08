@@ -266,6 +266,42 @@ fn remote_terminal_without_a_folder_starts_in_the_servers_home() {
     wait_text(&app, &format!("R24home:{home}:2"));
 }
 
+/// The value variable `name` had when process `pid` was started.
+fn started_with(pid: u32, name: &str) -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    let environ = std::fs::read(format!("/proc/{pid}/environ")).ok()?;
+    let prefix = format!("{name}=");
+    environ
+        .split(|b| *b == 0)
+        .find_map(|kv| kv.strip_prefix(prefix.as_bytes()))
+        .map(|v| PathBuf::from(std::ffi::OsStr::from_bytes(v)))
+}
+
+/// A server shell of a test starts in a home of its test server and with no variable naming a
+/// start-up file elsewhere, whatever home the test process has: no test runs the profile files
+/// of the account the tests run as. Not run through [`in_clean_home`], on purpose.
+#[test]
+fn remote_terminal_server_shell_starts_in_a_home_of_its_test_server() {
+    let (_d, root) = project();
+    let (mut app, _s) = remote_app(&root);
+    new_terminal(&mut app);
+    line(&mut app, "echo up-$((1+8))");
+    wait_text(&app, "up-9");
+    let pid = tab(&app)
+        .pid()
+        .expect("the server reported the shell's pid");
+    let home = started_with(pid, "HOME").expect("the shell has a HOME");
+    assert_ne!(
+        Some(&home),
+        std::env::var_os("HOME").map(PathBuf::from).as_ref(),
+        "the shell does not start in the test process's home"
+    );
+    assert!(home.is_dir(), "{}", home.display());
+    for name in ["ENV", "BASH_ENV", "ZDOTDIR"] {
+        assert_eq!(started_with(pid, name), None, "{name}");
+    }
+}
+
 #[test]
 fn remote_terminal_start_waits_off_the_ui_thread_and_keeps_typing_for_the_shell() {
     if in_clean_home("remote_terminal_start_waits_off_the_ui_thread_and_keeps_typing_for_the_shell")
@@ -340,6 +376,9 @@ fn remote_terminal_typing_paste_resize_and_colours_reach_the_server_shell() {
 
 #[test]
 fn remote_terminal_run_types_the_line_into_a_server_shell() {
+    if in_clean_home("remote_terminal_run_types_the_line_into_a_server_shell") {
+        return;
+    }
     let (_d, root) = project();
     let (mut app, _s) = remote_app(&root);
     term::type_line(&mut app, "echo run-$((2+3))", LineTarget::Active).unwrap();
@@ -565,6 +604,9 @@ fn remote_terminal_lost_tab_label_is_translated() {
 
 #[test]
 fn remote_terminal_a_start_the_server_refuses_shows_why_in_the_tab() {
+    if in_clean_home("remote_terminal_a_start_the_server_refuses_shows_why_in_the_tab") {
+        return;
+    }
     let (_d, root) = project();
     let (mut app, _s) = remote_app(&root);
     let gone = root.join("gone");
@@ -786,6 +828,9 @@ fn remote_terminal_new_terminal_in_ssh_place_starts_on_server() {
 /// machine) never picks that server folder; a local terminal never starts in a server folder.
 #[test]
 fn remote_terminal_spawn_cwd_per_place() {
+    if in_clean_home("remote_terminal_spawn_cwd_per_place") {
+        return;
+    }
     use crate::app::Focus;
     let (_l, local) = project();
     let (_d, server) = project();
@@ -834,6 +879,9 @@ fn open_doc_in_place(app: &mut App, path: &Path, place: PlaceId) {
 /// place's folder, whatever place was last active.
 #[test]
 fn remote_terminal_ssh_doc_active_starts_on_server_in_place_folder() {
+    if in_clean_home("remote_terminal_ssh_doc_active_starts_on_server_in_place_folder") {
+        return;
+    }
     use crate::app::Focus;
     let (_l, local) = project();
     let (_d, server) = project();
@@ -879,6 +927,9 @@ fn remote_terminal_local_doc_active_starts_locally_even_if_last_was_ssh() {
 /// in the local root.
 #[test]
 fn remote_terminal_decoys_never_cross_places() {
+    if in_clean_home("remote_terminal_decoys_never_cross_places") {
+        return;
+    }
     use crate::app::Focus;
     let (_l, local) = project();
     let (_d, server) = project();
@@ -902,6 +953,9 @@ fn remote_terminal_decoys_never_cross_places() {
 /// A server tab of an SSH place running a program is never recorded for a reload.
 #[test]
 fn remote_terminal_reload_never_records_a_server_tab_command() {
+    if in_clean_home("remote_terminal_reload_never_records_a_server_tab_command") {
+        return;
+    }
     use crate::app::Focus;
     let (_l, local) = project();
     let (_d, server) = project();

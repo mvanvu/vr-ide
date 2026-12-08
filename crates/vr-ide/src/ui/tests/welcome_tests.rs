@@ -1206,18 +1206,38 @@ fn the_grid_starts_on_monday_ends_on_sunday_and_has_no_inner_divider() {
         head.find("T2").unwrap() < head.find("CN").unwrap(),
         "{head}"
     );
-    // The page sits beside the grid with air between them, not a rule: no `│` inside the block
-    // left of the screen's own column divider.
+    // The grid is drawn as bordered cells, but no divider stands beside it: every `│` left of the
+    // screen's own column divider sits on a border column of the grid (a step of 7 from its
+    // first corner).
     let head_row = rows.iter().position(|r| r == head).unwrap();
-    for r in &rows[head_row..head_row + 7] {
-        let left: String = r.chars().take(58).collect();
-        assert!(!left.contains('│'), "{}", rows.join("\n"));
+    let bars: Vec<usize> = rows[head_row..head_row + 20]
+        .iter()
+        .flat_map(|r| {
+            r.chars()
+                .take(58)
+                .enumerate()
+                .filter(|&(_, c)| c == '│')
+                .map(|(x, _)| x)
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    let first = *bars
+        .iter()
+        .min()
+        .expect("the bordered grid has vertical lines");
+    for &x in &bars {
+        assert!(
+            (x - first).is_multiple_of(7) && x - first <= 49,
+            "{}",
+            rows.join("\n")
+        );
     }
     // Six weeks of two rows each, the last one holding the 30th (the blank rows between weeks,
     // with or without the today block's edge, are skipped).
-    let weeks: Vec<&String> = rows[head_row + 1..]
+    let weeks: Vec<String> = rows[head_row + 1..]
         .iter()
-        .filter(|r| !w1_blank(&r.chars().take(57).collect::<String>()))
+        .map(|r| box_free(&r.chars().take(57).collect::<String>()))
+        .filter(|r| !w1_blank(r))
         .take(12)
         .collect();
     assert!(
@@ -1682,7 +1702,7 @@ fn the_page_has_priority_over_the_recent_files() {
         .unwrap();
     let weeks: Vec<String> = rows[head + 1..]
         .iter()
-        .map(left)
+        .map(|r| box_free(&left(r)))
         .filter(|r| !w1_blank(r))
         .take(12)
         .collect();
@@ -1832,7 +1852,17 @@ fn w1_whole_card(lang: Lang) -> Vec<String> {
 
 /// A row of the card with no text: blank, or only the today block's half-block edge.
 fn w1_blank(row: &str) -> bool {
-    row.chars().all(|c| " ▄▀".contains(c))
+    row.chars().all(|c| " ▄▀".contains(c) || BOX.contains(c))
+}
+
+/// The line glyphs of the bordered month grid.
+const BOX: &str = "│─╭╮╰╯├┤┬┴┼";
+
+/// `row` with the bordered grid's line glyphs as spaces: the text of its cells.
+fn box_free(row: &str) -> String {
+    row.chars()
+        .map(|c| if BOX.contains(c) { ' ' } else { c })
+        .collect()
 }
 
 /// Rows of the card down to its last non-blank row.
@@ -1911,68 +1941,69 @@ fn w1_the_whole_card_follows_the_image_row_by_row() {
         assert!(side.trim_start().starts_with(label), "{screen}");
         assert!(side.trim_end().ends_with(value.as_str()), "{screen}");
     }
-    // 7-8: blank; 9: the weekday heading; 10: blank with the today block's top edge.
+    // 7-8: blank; 9: the weekday heading; 10: blank; 11-26: the bordered grid (D-WS2-13), a rule
+    // over each week and one under the last, so a week costs three rows.
     assert!(blank(7) && blank(8), "{screen}");
     assert!(rows[9].trim_start().starts_with("T2") && rows[9].trim_end().ends_with("CN"));
-    assert_eq!((rows[10].trim(), col(10, "▄")), ("▄▄▄▄▄▄", 8), "{screen}");
-    // 11-24: five weeks of (solar, lunar), a blank row between two (13: the block's bottom edge).
+    assert!(blank(10), "{screen}");
+    assert!(rows[11].trim_start().starts_with('╭'), "{screen}");
+    // Five weeks of (solar, lunar) with a rule row after each.
     for (week, first) in [(0, "1"), (1, "7"), (2, "14"), (3, "21"), (4, "28")] {
-        let solar = 11 + week * 3;
+        let solar = 12 + week * 3;
         assert!(
-            rows[solar].split_whitespace().next() == Some(first),
+            box_free(&rows[solar]).split_whitespace().next() == Some(first),
             "week {week}:\n{screen}"
         );
         assert!(!blank(solar + 1), "week {week}:\n{screen}");
-        if week < 4 {
-            assert!(w1_blank(&rows[solar + 2]), "week {week}:\n{screen}");
-        }
+        assert!(w1_blank(&rows[solar + 2]), "week {week}:\n{screen}");
     }
-    assert_eq!((rows[13].trim(), col(13, "▀")), ("▀▀▀▀▀▀", 8), "{screen}");
-    // 25: blank; 26: the legend at the right edge; 27: blank; 28: the rule; 29: blank.
+    assert!(rows[26].trim_start().starts_with('╰'), "{screen}");
+    // 27: blank; 28: the legend at the right edge; 29: blank; 30: the rule; 31: blank.
     assert!(
-        blank(25) && rows[26].trim_end().ends_with("trăng tròn"),
+        blank(27) && rows[28].trim_end().ends_with("trăng tròn"),
         "{screen}"
     );
-    assert!(blank(27) && rows[28].chars().all(|c| c == '─') && blank(29));
-    // 30-37: the facts, a blank row between two, `Xung tuổi` on two rows (32-33).
-    assert!(rows[30].starts_with("Tiết") && blank(31), "{screen}");
-    assert!(rows[32].starts_with("Ngày") && rows[32].contains("Chu Tước Hắc Đạo"));
-    assert_eq!((col(32, "Xung"), col(32, "Mão")), (29, 39), "{screen}");
-    assert!(!rows[32].contains("tuổi"), "{screen}");
-    assert_eq!((rows[33].trim(), col(33, "tuổi")), ("tuổi", 29), "{screen}");
+    assert!(blank(29) && rows[30].chars().all(|c| c == '─') && blank(31));
+    // 32-39: the facts, a blank row between two, `Xung tuổi` on two rows (34-35).
+    assert!(rows[32].starts_with("Tiết") && blank(33), "{screen}");
+    assert!(rows[34].starts_with("Ngày") && rows[34].contains("Chu Tước Hắc Đạo"));
+    assert_eq!((col(34, "Xung"), col(34, "Mão")), (29, 39), "{screen}");
+    assert!(!rows[34].contains("tuổi"), "{screen}");
+    assert_eq!((rows[35].trim(), col(35, "tuổi")), ("tuổi", 29), "{screen}");
     assert!(
-        blank(34) && rows[35].starts_with("Sao") && blank(36),
+        blank(36) && rows[37].starts_with("Sao") && blank(38),
         "{screen}"
     );
-    assert!(rows[37].starts_with("Hỷ thần") && blank(38), "{screen}");
-    // 39-45: Giờ tốt and two rows of boxes, each `▗▄…▖` / text / `▝▀…▘`.
-    assert_eq!(rows[39].trim(), "Giờ tốt", "{screen}");
-    for (top, name) in [(40, "Tý"), (43, "Ngọ")] {
+    assert!(rows[39].starts_with("Hỷ thần") && blank(40), "{screen}");
+    // 41-47: Giờ tốt and two rows of boxes, each `▗▄…▖` / text / `▝▀…▘`.
+    assert_eq!(rows[41].trim(), "Giờ tốt", "{screen}");
+    for (top, name) in [(42, "Tý"), (45, "Ngọ")] {
         assert!(rows[top].starts_with('▗'), "{screen}");
         assert!(rows[top + 1].trim_start().starts_with(name), "{screen}");
         assert!(rows[top + 2].starts_with('▝'), "{screen}");
     }
-    // 46: blank; 47-48: Nên (wrapped); 49: blank; 50: Kiêng; 51-53: blank; 54: the rule;
-    // 55: blank; 56: the proverb.
-    assert!(blank(46) && rows[47].starts_with("Nên"), "{screen}");
-    assert!(rows[48].trim_start().starts_with("cưới hỏi"), "{screen}");
-    assert!(blank(49) && rows[50].starts_with("Kiêng"), "{screen}");
-    assert!(blank(51) && blank(52) && blank(53), "{screen}");
+    // 48: blank; 49-50: Nên (wrapped); 51: blank; 52: Kiêng; 53: blank (the two further blank
+    // rows of the image leave: the bordered grid is two rows taller and the card keeps 57 rows);
+    // 54: the rule; 55: blank; 56: the proverb.
+    assert!(blank(48) && rows[49].starts_with("Nên"), "{screen}");
+    assert!(rows[50].trim_start().starts_with("cưới hỏi"), "{screen}");
+    assert!(blank(51) && rows[52].starts_with("Kiêng"), "{screen}");
+    assert!(blank(53), "{screen}");
     assert!(rows[54].chars().all(|c| c == '─') && blank(55), "{screen}");
     assert!(rows[56].starts_with('“'), "{screen}");
     // The values of the facts, Nên and Kiêng start at the image's value column; the second
     // column of the facts: label at 29, value at 39.
     for (i, needle) in [
-        (30, "Tiểu tuyết"),
-        (32, "Chu Tước"),
-        (35, "Chủy"),
-        (37, "Đông Bắc"),
-        (47, "khai trương"),
-        (50, "an táng"),
+        (32, "Tiểu tuyết"),
+        (34, "Chu Tước"),
+        (37, "Chủy"),
+        (39, "Đông Bắc"),
+        (49, "khai trương"),
+        (52, "an táng"),
     ] {
         assert_eq!(col(i, needle), PAGE_VALUE_X, "{needle}:\n{screen}");
     }
-    assert_eq!((col(30, "Trực"), col(30, "Khai")), (29, 39));
+    assert_eq!((col(32, "Trực"), col(32, "Khai")), (29, 39));
     set_today(TEST_TODAY);
 }
 
@@ -2071,24 +2102,30 @@ fn w1_every_element_wears_the_style_of_the_image_in_every_theme() {
         let (x, y) = w1_find(buf, "T7");
         let (cn_x, _) = w1_find(buf, "CN");
         // Wednesday 2 Dec: bright over muted 24; Sunday 6 Dec: pink; 28 muted under it. The
-        // weeks start two rows under the heading (the blank row between).
+        // bordered grid puts a blank row and a rule between the heading and the first week.
+        let sep = if theme.gutter.fg == Some(Color::Gray) {
+            w1_dim(&theme)
+        } else {
+            theme.gutter.fg
+        };
+        assert_eq!(Some(cell("╭").fg), sep, "{}", tag("border"));
         let two = (x - 30..x)
-            .find(|&i| buf[(i, y + 2)].symbol() == "2")
+            .find(|&i| buf[(i, y + 3)].symbol() == "2")
             .unwrap();
-        assert_eq!(Some(buf[(two, y + 2)].fg), text, "{}", tag("solar 2"));
+        assert_eq!(Some(buf[(two, y + 3)].fg), text, "{}", tag("solar 2"));
         // A one-digit day sits on the right cell of a two-digit lunar day centred in one column.
         assert_eq!(
-            (buf[(two - 1, y + 3)].symbol(), buf[(two, y + 3)].symbol()),
+            (buf[(two - 1, y + 4)].symbol(), buf[(two, y + 4)].symbol()),
             ("2", "4")
         );
-        assert_eq!(Some(buf[(two, y + 3)].fg), dim, "{}", tag("lunar 24"));
+        assert_eq!(Some(buf[(two, y + 4)].fg), dim, "{}", tag("lunar 24"));
         let six = (cn_x - 2..cn_x + 4)
-            .find(|&i| buf[(i, y + 2)].symbol() == "6")
+            .find(|&i| buf[(i, y + 3)].symbol() == "6")
             .unwrap();
-        assert_eq!(Some(buf[(six, y + 2)].fg), pink, "{}", tag("Sunday 6"));
-        assert_eq!(Some(buf[(six, y + 3)].fg), dim, "{}", tag("lunar 28"));
-        // Today: a pink block six cells wide over both rows, the button's bold text on it, its
-        // edges (`▄` above, `▀` under) in pink in the blank rows around it.
+        assert_eq!(Some(buf[(six, y + 3)].fg), pink, "{}", tag("Sunday 6"));
+        assert_eq!(Some(buf[(six, y + 4)].fg), dim, "{}", tag("lunar 28"));
+        // Today: a pink block six cells wide over both rows, the button's bold text on it, the
+        // rules above and under it in the separator tone.
         let (tx, ty) = (0..buf.area.height)
             .flat_map(|y| (0..58u16).map(move |x| (x, y)))
             .find(|&(x, y)| {
@@ -2109,13 +2146,13 @@ fn w1_every_element_wears_the_style_of_the_image_in_every_theme() {
             let (up, down) = (&buf[(tx - 3 + dx, ty - 1)], &buf[(tx - 3 + dx, ty + 2)]);
             assert_eq!(
                 (up.symbol(), Some(up.fg)),
-                ("▄", pink),
+                ("─", sep),
                 "{}",
                 tag("top edge")
             );
             assert_eq!(
                 (down.symbol(), Some(down.fg)),
-                ("▀", pink),
+                ("─", sep),
                 "{}",
                 tag("bottom edge")
             );
@@ -2139,7 +2176,7 @@ fn w1_every_element_wears_the_style_of_the_image_in_every_theme() {
         let (lx, ly) = w1_find(buf, "trăng non");
         assert_eq!(Some(buf[(lx - 2, ly)].fg), accent, "{}", tag("legend ●"));
         assert_eq!(Some(buf[(lx, ly)].fg), dim, "{}", tag("legend text"));
-        let (rx, ry) = w1_find(buf, "─");
+        let (rx, ry) = w1_find(buf, &"─".repeat(20));
         assert_eq!(
             Some(buf[(rx, ry)].fg),
             theme.selection.bg,
@@ -2242,36 +2279,34 @@ fn w1_the_card_at_120x40_keeps_the_week_gaps_and_drops_from_the_bottom() {
         "{all}"
     );
     assert_eq!(rows.len(), 26, "{screen}");
-    // Every part down to Hỷ thần, in the image's order; the blank rows between weeks kept; of
-    // the rest of the rhythm only the row under the title fits; Giờ tốt and below leave.
+    // The bordered grid (D-WS2-13) fits at 120x40: every part down to Sao, in the image's order,
+    // the rule rows between weeks kept; the optional blank rows of the rhythm (under the title,
+    // under the heading, over the legend) leave first and Hỷ thần and below from the bottom.
     assert!(rows[0].starts_with("CALENDAR") && rows[0].trim_end().ends_with("Tháng 12 · 2026"));
-    assert!(
-        rows[1].trim().is_empty() && rows[2].contains("Thứ Ba"),
-        "{screen}"
-    );
-    assert!(rows[3].contains("Dương lịch 01/12/2026") && rows[4].contains("Âm lịch 23/10"));
-    assert!(rows[5].trim_start().starts_with("T2"), "{screen}");
+    assert!(rows[1].contains("Thứ Ba"), "{screen}");
+    assert!(rows[2].contains("Dương lịch 01/12/2026") && rows[3].contains("Âm lịch 23/10"));
+    assert!(rows[4].trim_start().starts_with("T2"), "{screen}");
+    // A rule over each week and one under the last: rows 5, 8, 11, 14, 17 and 20.
     for week in 0..5 {
         let solar = 6 + week * 3;
         assert!(
             !w1_blank(&rows[solar]) && !w1_blank(&rows[solar + 1]),
             "{screen}"
         );
-        if week < 4 {
-            assert!(w1_blank(&rows[solar + 2]), "week {week}:\n{screen}");
-        }
+        assert!(w1_blank(&rows[solar + 2]), "week {week}:\n{screen}");
+        assert!(rows[solar + 2].contains('─'), "week {week}:\n{screen}");
     }
-    // The heading's blank row leaves, so the today block draws neither edge: both or none.
-    assert!(rows[8].trim().is_empty(), "{screen}");
-    let grid = rows[5..21].join("\n");
+    assert!(rows[5].contains('╭') && rows[20].contains('╰'), "{screen}");
+    // The cells carry the lines, not the today block's half-block edges.
+    let grid = rows[4..21].join("\n");
     assert!(!grid.contains('▀') && !grid.contains('▄'), "{screen}");
-    assert!(rows[20].trim_end().ends_with("trăng tròn"), "{screen}");
-    assert!(rows[21].starts_with('─'), "{screen}");
-    let facts: Vec<&str> = rows[22..26]
+    assert!(rows[21].trim_end().ends_with("trăng tròn"), "{screen}");
+    assert!(rows[22].starts_with('─'), "{screen}");
+    let facts: Vec<&str> = rows[23..26]
         .iter()
         .map(|r| r.split_whitespace().next().unwrap_or(""))
         .collect();
-    assert_eq!(facts, ["Tiết", "Ngày", "Sao", "Hỷ"], "{screen}");
+    assert_eq!(facts, ["Tiết", "Ngày", "Sao"], "{screen}");
     assert!(
         !screen.contains("Giờ tốt") && !screen.contains("Nên"),
         "{screen}"
@@ -2826,16 +2861,21 @@ fn qc_card(app: &mut App, w: u16, h: u16) -> Vec<String> {
 
 /// Numbers of a grid row: the moon glyphs and the `/month` of a lunar day 1 are dropped.
 fn qc_numbers(row: &str, screen: &str) -> Vec<u32> {
-    row.replace(['●', '○'], " ")
-        .split_whitespace()
-        .map(|t| {
-            t.split('/')
-                .next()
-                .unwrap()
-                .parse::<u32>()
-                .unwrap_or_else(|_| panic!("{t:?} in {row:?} is not a number:\n{screen}"))
-        })
-        .collect()
+    row.replace(
+        [
+            '●', '○', '│', '─', '╭', '╮', '╰', '╯', '├', '┤', '┬', '┴', '┼',
+        ],
+        " ",
+    )
+    .split_whitespace()
+    .map(|t| {
+        t.split('/')
+            .next()
+            .unwrap()
+            .parse::<u32>()
+            .unwrap_or_else(|_| panic!("{t:?} in {row:?} is not a number:\n{screen}"))
+    })
+    .collect()
 }
 
 /// (solar days, lunar days) read back from the card's grid.
@@ -2848,8 +2888,8 @@ fn qc_grid(rows: &[String], days: u32, _two_row: bool) -> (Vec<u32>, Vec<u32>) {
     let (mut sol, mut lun) = (Vec::new(), Vec::new());
     let mut i = head + 1;
     while (sol.len() as u32) < days {
-        // A blank row separates two weeks.
-        if w1_blank(&rows[i]) {
+        // A blank row, or a rule of the bordered grid, separates two weeks.
+        if rows[i].chars().all(|c| " ▄▀│─╭╮╰╯├┤┬┴┼".contains(c)) {
             i += 1;
             continue;
         }

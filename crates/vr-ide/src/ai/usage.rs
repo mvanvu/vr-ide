@@ -448,6 +448,31 @@ pub fn reset_clock(at: i64, now: i64, zone: &super::limits::Zone) -> String {
     reset_clock_lang(at, now, zone, crate::i18n::Lang::En)
 }
 
+/// When a reading was read, as it is shown with it (AC-U2): `15:00`, or `Dec 3 15:00` once it is
+/// a day or more back.
+pub fn read_clock(at: i64, now: i64, zone: &super::limits::Zone) -> String {
+    let from = if now - at >= 86_400 { at - 86_400 } else { now };
+    reset_clock(at, from, zone)
+}
+
+/// The read time to show with a reading read at `at` (AC-U2, [`read_clock`]): once it is
+/// [`super::usage_sync::OLD_AFTER`] old while one of its windows still runs (`u` as it stands at
+/// `now`: a window past its reset reads as reset, whatever its age). `None` for a fresh reading,
+/// or one whose read time is not known (set by hand).
+pub fn old_reading(
+    u: &Usage,
+    at: Option<i64>,
+    now: i64,
+    zone: &super::limits::Zone,
+) -> Option<String> {
+    let live = [u.five_hour, u.seven_day]
+        .into_iter()
+        .flatten()
+        .any(|w| w.resets_at.is_some());
+    at.filter(|t| live && now - t >= super::usage_sync::OLD_AFTER)
+        .map(|t| read_clock(t, now, zone))
+}
+
 /// [`reset_clock`] with the date in the UI language: `Dec 2 15:10`, vi `2/12 15:10`.
 pub fn reset_clock_lang(
     at: i64,
@@ -527,7 +552,17 @@ pub fn show(app: &mut crate::app::App, rest: &str) -> Result<(), String> {
         .filter(|u| u.five_hour.is_some() || u.seven_day.is_some())
         .ok_or_else(|| format!("/ai usage: no usage reported yet for {who}"))?;
     let now = now_secs();
-    let text = usage_text(&who, &u.at(now), now, super::limits::Zone::local());
+    let zone = super::limits::Zone::local();
+    let u = u.at(now);
+    // A reading ten minutes old or more says when it was read (AC-U2).
+    let who = match old_reading(&u, s.usage_at, now, zone) {
+        Some(when) => format!(
+            "{who} ({})",
+            app.tf("welcome.acct_as_of", &[("when", &when)])
+        ),
+        None => who,
+    };
+    let text = usage_text(&who, &u, now, zone);
     app.info(text);
     Ok(())
 }
