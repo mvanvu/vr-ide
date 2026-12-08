@@ -23,9 +23,28 @@ pub(super) mod accounts;
 #[path = "welcome_calendar.rs"]
 mod calendar;
 
-pub use calendar::{Date, local_date};
+pub use calendar::{CalHit, CalView, Date, Shown, local_date};
 #[cfg(test)]
 pub use calendar::{TEST_TODAY, set_today};
+
+/// The local date the calendar card counts from (a fixed date in unit tests, `set_today`).
+pub fn calendar_today() -> Date {
+    calendar::today()
+}
+
+/// The first and the last month (year, month) the calendar card can show: the almanac's range.
+pub fn calendar_range() -> ((i32, u32), (i32, u32)) {
+    calendar::month_range()
+}
+
+/// What the calendar card shows now: the session's view (`App::cal_view`) on today's date.
+fn calendar_shown(app: &App) -> Shown {
+    Shown {
+        // Only the window (it knows its cell size) draws the meet colour of the grid's lines.
+        meet: app.cell_px != (0, 0),
+        ..app.cal_view.shown(calendar::today())
+    }
+}
 
 const BLOCKS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
 /// Rows of the CPU history graph in the full layout.
@@ -104,6 +123,8 @@ pub enum WelcomeHit {
     /// The Disk Cleanup button beside the free space (`cleanup.open`); never shown while an
     /// SSH place is active (LocalOnly).
     DiskCleanup,
+    /// A target of the calendar card or strip (D-WS2-24).
+    Cal(CalHit),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -150,6 +171,9 @@ struct Palette {
     today: Style,
     /// The card's purple accent (moon marks, legend marks, the proverb).
     accent: Style,
+    /// The picked day of the calendar (D-WS2-24) when it is not today: the accent filling its
+    /// cell, the today block's text colour on it, so it is filled like today in another tone.
+    picked: Style,
     /// Fill of the card's hour boxes: the popup surface, a step above the screen.
     surface: Style,
 }
@@ -228,6 +252,12 @@ impl Palette {
             }
             .add_modifier(bold),
             accent: fg_only(t.syntax(Capture::VariableBuiltin)),
+            picked: Style {
+                fg: t.button_selected.fg,
+                bg: t.syntax(Capture::VariableBuiltin).fg,
+                ..Style::default()
+            }
+            .add_modifier(bold),
             surface: Style {
                 bg: t.popup.bg,
                 ..Style::default()
@@ -972,10 +1002,11 @@ fn columns(
         top: area.y + 1,
         bottom,
     };
-    let (hits, left_end) = left_column(&mut left, app, p, mode);
+    let (mut hits, left_end) = left_column(&mut left, app, p, mode);
     // The month grid and the day's page go under the left column's last block when that has the
     // rows (D91); else a week strip goes under the monitor on the right.
-    let page = calendar::left_bottom(&mut left, left_end, app.lang(), p);
+    let shown = calendar_shown(app);
+    let page = calendar::left_bottom(&mut left, left_end, shown, app.lang(), p, &mut hits);
     let (accounts, now) = accounts::rows(app);
     let zone = crate::ai::limits::Zone::local();
     if !page {
@@ -991,7 +1022,6 @@ fn columns(
         top: area.y + 1,
         bottom,
     };
-    let mut hits = hits;
     let end = right_column(&mut right, app, p, mode, !page, &mut hits);
     if page {
         // The calendar took the left bottom: the accounts go under the monitor, after a blank row.
@@ -1044,7 +1074,7 @@ fn left_column(
     // D183: when the whole card does not fit under the START block, its hints go two to a row
     // (every key stays, the AI button keeps its row) so the card shows as far down as it can;
     // not when the card cannot show under them either (the strip goes right instead).
-    let (least, whole) = calendar::page_reserve(pen.width, p);
+    let (least, whole) = calendar::page_reserve(pen.width, calendar_shown(app), p);
     let rows = pen.rows();
     let paired =
         (least > 0 && rows < start + n + 1 + whole && rows >= start + n.div_ceil(2) + 1 + least)
@@ -1153,7 +1183,7 @@ fn right_column(
         pen.put(0, 1, app.t("welcome.monitor_linux_only"), p.dim);
         pen.put(0, 2, app.t("welcome.disk_na"), p.dim);
         if strip {
-            calendar::strip(pen, 3, app.lang(), p);
+            calendar::strip(pen, 3, calendar_shown(app), app.lang(), p, hits);
         }
         return 3;
     }
@@ -1278,7 +1308,7 @@ fn right_column(
         pen.put_right(row + 1, &rss, p.text);
     }
     if strip {
-        calendar::strip(pen, row + 2, app.lang(), p);
+        calendar::strip(pen, row + 2, calendar_shown(app), app.lang(), p, hits);
     }
     row + 2
 }

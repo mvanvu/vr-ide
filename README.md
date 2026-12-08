@@ -290,7 +290,9 @@ vr-ide --session    # reopen the last session; the first time (or with none save
   110x33 window for a four-week month, 110x36 for five weeks and 110x39 for six), each day is a
   thin-bordered cell with the solar day above the lunar day, Sundays with a pink border and today
   filled, and almanac notes that no longer fit leave from the bottom; smaller windows keep the
-  plain grid. A narrow
+  plain grid. `‹` and `›` on the card's title row (or the "Calendar:" palette commands) show
+  another month, a click on the month opens a month/year picker and a click on a day shows its
+  almanac ([details](docs/commands.md#calendar)). A narrow
   window shows a week strip instead of the grid, and what does not fit is left out from the
   bottom.
 - The **project root** is the folder the explorer shows and the one project search, "Go to File" and

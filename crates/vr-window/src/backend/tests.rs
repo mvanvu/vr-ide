@@ -982,3 +982,74 @@ fn a_forced_wide_cell_draws_the_two_cell_glyph() {
         "{letter}: the forced-wide cell uses the two-cell glyph"
     );
 }
+
+/// A box line cell carrying a meet colour (its underline colour, not underlined) fills the
+/// parts facing cells of that background, so a filled square reaches its border lines; the
+/// line glyph stays on top and the far side keeps the cell's own background. The fill follows
+/// a neighbour painted after the line.
+#[test]
+fn a_meeting_box_line_fills_toward_the_filled_cell_beside_it() {
+    let red = Color::Rgb(255, 0, 0);
+    let line = |s: &str, meet: Color| {
+        let mut c = cell(s, Color::Rgb(0, 255, 0), Color::Reset);
+        c.underline_color = meet;
+        c
+    };
+    let square = [["╭", "─", "╮"], ["│", " ", "│"], ["╰", "─", "╯"]];
+    for meet in [red, Color::Reset] {
+        let mut b = backend(300, 200);
+        let mut cells = Vec::new();
+        for (r, row) in square.iter().enumerate() {
+            for (c, s) in row.iter().enumerate() {
+                let cell = if (r, c) == (1, 1) {
+                    cell(" ", Color::Reset, red)
+                } else {
+                    line(s, meet)
+                };
+                cells.push((c as u16, r as u16, cell));
+            }
+        }
+        b.draw(cells.iter().map(|(c, r, cell)| (*c, *r, cell)))
+            .unwrap();
+        let px = |col: u16, row: u16, fx: f32, fy: f32| {
+            let rect = b.layout().cell_rect(col, row, 1);
+            let x = rect.x + ((rect.width - 1) as f32 * fx) as u32;
+            let y = rect.y + ((rect.height - 1) as f32 * fy) as u32;
+            b.canvas().pixel(x, y)
+        };
+        let met = meet == red;
+        let want = |toward: bool| if toward && met { RED } else { BG };
+        // Left and right lines: the side toward the square, never the far side.
+        assert_eq!(px(0, 1, 1.0, 0.5), want(true), "{meet:?}");
+        assert_eq!(px(0, 1, 0.0, 0.5), BG);
+        assert_eq!(px(2, 1, 0.0, 0.5), want(true));
+        assert_eq!(px(2, 1, 1.0, 0.5), BG);
+        // Top and bottom lines.
+        assert_eq!(px(1, 0, 0.0, 1.0), want(true));
+        assert_eq!(px(1, 0, 0.0, 0.0), BG);
+        assert_eq!(px(1, 2, 0.0, 0.0), want(true));
+        assert_eq!(px(1, 2, 0.0, 1.0), BG);
+        // Corners: only the quarter toward the square.
+        assert_eq!(px(0, 0, 1.0, 1.0), want(true));
+        assert_eq!(px(0, 0, 0.0, 0.0), BG);
+        assert_eq!(px(0, 0, 1.0, 0.0), BG);
+        assert_eq!(px(2, 2, 0.0, 0.0), want(true));
+        assert_eq!(px(2, 2, 1.0, 1.0), BG);
+        // The line glyph is still drawn.
+        let rect = b.layout().cell_rect(0, 1, 1);
+        assert!(
+            (rect.x..rect.right())
+                .any(|x| b.canvas().pixel(x, rect.y + rect.height / 2) == 0x00_ff00),
+            "{meet:?}"
+        );
+    }
+    // An underlined line cell is an underline, not a meeting line.
+    let mut c = cell("│", Color::Rgb(0, 255, 0), Color::Reset);
+    c.underline_color = red;
+    c.modifier = Modifier::UNDERLINED;
+    let mut b = backend(300, 200);
+    b.draw([(1u16, 0u16, &cell(" ", Color::Reset, red)), (0, 0, &c)].into_iter())
+        .unwrap();
+    let rect = b.layout().cell_rect(0, 0, 1);
+    assert_eq!(b.canvas().pixel(rect.right() - 1, rect.y + 1), BG);
+}

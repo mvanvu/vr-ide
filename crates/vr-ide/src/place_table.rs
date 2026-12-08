@@ -168,6 +168,11 @@ pub const COMMANDS: &[(&str, Where)] = &[
     ("team.monitor_destination", TEAM_MONITOR),
     ("team.monitor_toggle", TEAM_MONITOR),
     ("cleanup.open", DISK_CLEANUP),
+    // D-WS2-24: the welcome calendar card's view, held in memory; no workspace path.
+    ("calendar.prev_month", Any),
+    ("calendar.next_month", Any),
+    ("calendar.choose_month", Any),
+    ("calendar.today", Any),
 ];
 
 /// Every slash command name (without the slash).

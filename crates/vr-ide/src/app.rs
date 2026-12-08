@@ -271,6 +271,9 @@ pub struct App {
     /// What a click on the welcome screen reaches (a recent workspace row, the Add workspace
     /// button), from the last frame.
     pub welcome_hits: Vec<(ratatui::layout::Rect, crate::ui::welcome::WelcomeHit)>,
+    /// The welcome calendar card's shown month, picked day and month picker (D-WS2-24); this
+    /// session only, never saved.
+    pub cal_view: crate::ui::welcome::CalView,
     /// Add Folder / Open Workspace checks running off the UI thread (W-2).
     pub(crate) ws_job: Option<crate::app_workspace::WsJob>,
     /// How long the UI thread waits for such a check before it goes on and the result comes
@@ -408,6 +411,7 @@ impl App {
             root_info: Vec::new(),
             root_files: Default::default(),
             welcome_hits: Vec::new(),
+            cal_view: Default::default(),
             ws_job: None,
             ws_job_wait: crate::app_workspace::JOB_WAIT,
             place_jobs: Default::default(),
@@ -1702,6 +1706,15 @@ impl App {
         if commands::cleanup::handle_key(self, &key) {
             return;
         }
+        // Esc closes the welcome calendar's month picker before it dismisses a notice.
+        if key.code == KeyCode::Esc
+            && key.modifiers.is_empty()
+            && self.focus == Focus::Editor
+            && self.docs.is_empty()
+            && commands::calendar::escape(self)
+        {
+            return;
+        }
         // The key that leaves edit mode (Esc) does that before it dismisses a notice: the
         // user is typing, the notice can wait for the next press.
         if self.focus == Focus::Editor && self.edit_mode() {
@@ -1945,7 +1958,12 @@ impl App {
                                 && ev.row < r.y + r.height
                         })
                         .map(|(_, h)| *h);
+                    // The open month picker closes on a click off the calendar card (D-WS2-24).
+                    if commands::calendar::click_outside(self, hit) {
+                        return;
+                    }
                     match hit {
+                        Some(WelcomeHit::Cal(h)) => commands::calendar::click(self, h),
                         Some(WelcomeHit::AddWorkspace) => self.add_workspace_action(),
                         // The same command as its key, so the no-tool notice matches (AC-9).
                         Some(WelcomeHit::AiSession) => {

@@ -1983,7 +1983,7 @@ fn w1_the_whole_card_follows_the_image_row_by_row() {
     };
     // Row by row, as measured on the image (one row is 29.5 px from the header's centre).
     // 0: header; 1-2: blank.
-    assert!(rows[0].starts_with("CALENDAR") && rows[0].trim_end().ends_with("Tháng 12 · 2026"));
+    assert!(rows[0].starts_with("CALENDAR") && rows[0].trim_end().ends_with("‹ Tháng 12 · 2026 ›"));
     assert!(blank(1) && blank(2), "{screen}");
     // 3-6: the hero, the numeral four rows high, the weekday on its top row, the dates on its
     // two lowest; the bar along all four rows with the can chi beside the text.
@@ -2350,7 +2350,7 @@ fn w1_the_card_at_120x40_keeps_the_week_gaps_and_drops_from_the_bottom() {
     // The bordered grid (D-WS2-13) fits at 120x40: every part down to Sao, in the image's order,
     // the rule rows between weeks kept; the optional blank rows of the rhythm (under the title,
     // under the heading, over the legend) leave first and Hỷ thần and below from the bottom.
-    assert!(rows[0].starts_with("CALENDAR") && rows[0].trim_end().ends_with("Tháng 12 · 2026"));
+    assert!(rows[0].starts_with("CALENDAR") && rows[0].trim_end().ends_with("‹ Tháng 12 · 2026 ›"));
     assert!(rows[1].contains("Thứ Ba"), "{screen}");
     assert!(rows[2].contains("Dương lịch 01/12/2026") && rows[3].contains("Âm lịch 23/10"));
     assert!(rows[4].trim_start().starts_with("T2"), "{screen}");
@@ -3234,4 +3234,359 @@ fn welcome_ssh_active_has_no_disk_cleanup_button() {
         }
     }
     assert!(app.cleanup_ui.view.is_none());
+}
+
+// ---- D-WS2-24: choosing the month and the day on the calendar card ----------------------------
+
+mod calendar_nav {
+    use ratatui::layout::Rect;
+
+    use super::*;
+    use crate::commands::CmdArgs;
+    use crate::ui::welcome::{CalHit, CalView, WelcomeHit};
+
+    fn target(app: &App, hit: CalHit) -> Option<Rect> {
+        app.welcome_hits
+            .iter()
+            .find(|(_, h)| *h == WelcomeHit::Cal(hit))
+            .map(|(r, _)| *r)
+    }
+
+    fn targets(app: &App, hit: CalHit) -> Vec<Rect> {
+        app.welcome_hits
+            .iter()
+            .filter(|(_, h)| *h == WelcomeHit::Cal(hit))
+            .map(|(r, _)| *r)
+            .collect()
+    }
+
+    fn press(app: &mut App, x: u16, y: u16) {
+        use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+        for kind in [
+            MouseEventKind::Down(MouseButton::Left),
+            MouseEventKind::Up(MouseButton::Left),
+        ] {
+            app.handle_mouse(MouseEvent {
+                kind,
+                column: x,
+                row: y,
+                modifiers: KeyModifiers::NONE,
+            });
+        }
+    }
+
+    fn click(app: &mut App, hit: CalHit) {
+        let r = target(app, hit).unwrap_or_else(|| panic!("{hit:?} has no target"));
+        press(app, r.x, r.y);
+    }
+
+    fn today_word(lang: Lang) -> &'static str {
+        match lang {
+            Lang::Vi => "Hôm nay",
+            Lang::En => "Today",
+        }
+    }
+
+    fn boxed(rows: &[String]) -> bool {
+        rows.iter()
+            .any(|r| r.chars().take(58).any(|c| c == '╭' || c == '┼'))
+    }
+
+    /// The title row's arrows, label and today control at 120x40 and at the smallest windows of
+    /// a five-week month: bordered (110x36) and plain (110x35).
+    #[test]
+    fn the_title_row_steps_the_month_and_returns_to_today_by_mouse() {
+        for (w, h) in [(120u16, 40u16), (110, 36), (110, 35)] {
+            for lang in [Lang::Vi, Lang::En] {
+                let mut app = on(welcome_app(), DEC_2026, lang);
+                let rows = lines(&mut app, w, h);
+                assert_eq!(boxed(&rows), h >= 36, "{w}x{h}:\n{}", rows.join("\n"));
+                let y = rows.iter().position(|r| r.contains("CALENDAR")).unwrap();
+                assert!(
+                    rows[y].contains("CALENDAR") && rows[y].contains("‹ Tháng 12 · 2026 ›"),
+                    "{w}x{h} {}",
+                    rows[y]
+                );
+                assert!(!rows[y].contains(today_word(lang)));
+                assert!(target(&app, CalHit::Today).is_none());
+                let row: Vec<char> = rows[y].chars().collect();
+                for (hit, glyph) in [(CalHit::PrevMonth, '‹'), (CalHit::NextMonth, '›')] {
+                    let r = target(&app, hit).unwrap();
+                    assert_eq!(usize::from(r.y), y);
+                    assert_eq!(r.width, 2);
+                    assert!(row[usize::from(r.x)..usize::from(r.x + 2)].contains(&glyph));
+                }
+                let label = target(&app, CalHit::Label).unwrap();
+                let shown: String = row[usize::from(label.x)..usize::from(label.x + label.width)]
+                    .iter()
+                    .collect();
+                assert_eq!(shown, "Tháng 12 · 2026");
+
+                click(&mut app, CalHit::NextMonth);
+                assert_eq!(app.cal_view.day(DEC_2026), (2027, 1, 1));
+                let rows = lines(&mut app, w, h);
+                let screen = rows.join("\n");
+                let want = format!("{}  ‹ Tháng 1 · 2027 ›", today_word(lang));
+                assert!(screen.contains(&want), "{w}x{h}:\n{screen}");
+                assert!(screen.contains("Dương lịch 01/01/2027"), "{screen}");
+                click(&mut app, CalHit::Today);
+                assert_eq!(app.cal_view, CalView::default());
+                lines(&mut app, w, h);
+                click(&mut app, CalHit::PrevMonth);
+                assert_eq!(app.cal_view.day(DEC_2026), (2026, 11, 1));
+            }
+        }
+        set_today(TEST_TODAY);
+    }
+
+    #[test]
+    fn a_click_on_a_day_shows_its_almanac_and_marks_it_while_today_keeps_its_block() {
+        for (w, h) in [(120u16, 40u16), (110, 35)] {
+            let mut app = on(welcome_app(), DEC_2026, Lang::Vi);
+            lines(&mut app, w, h);
+            // Both rows of the day's cell reach it.
+            let cell = targets(&app, CalHit::Day((2026, 12, 15)));
+            assert_eq!(cell.len(), 2, "{w}x{h}");
+            assert_eq!(cell[1].y, cell[0].y + 1);
+            press(&mut app, cell[1].x + 2, cell[1].y);
+            assert_eq!(app.cal_view.day(DEC_2026), (2026, 12, 15));
+            let t = draw(&mut app, w, h);
+            let buf = t.backend().buffer();
+            let screen = format!("{}", t.backend());
+            assert!(screen.contains("Dương lịch 15/12/2026"), "{screen}");
+            assert!(
+                !screen.contains("Hôm nay"),
+                "today's month: no today control"
+            );
+            // The picked square is filled on both rows, in a tone other than today's and the
+            // page's; nothing else on the card has that fill.
+            let picked = targets(&app, CalHit::Day((2026, 12, 15)));
+            let fill = buf[(picked[0].x, picked[0].y)].bg;
+            for r in &picked {
+                for dx in 0..r.width {
+                    assert_eq!(buf[(r.x + dx, r.y)].bg, fill, "{w}x{h}");
+                }
+            }
+            let filled = (0..buf.area.height)
+                .flat_map(|y| (0..58).map(move |x| (x, y)))
+                .filter(|&(x, y)| buf[(x, y)].bg == fill)
+                .count();
+            assert_eq!(filled, 12, "{w}x{h}: six cells on two rows");
+            // Today (1 December) keeps its block: its cell is filled, another day's is not.
+            let today = targets(&app, CalHit::Day(DEC_2026));
+            let other = targets(&app, CalHit::Day((2026, 12, 2)))[0];
+            for r in &today {
+                for dx in 0..r.width {
+                    let c = buf[(r.x + dx, r.y)].bg;
+                    assert_ne!(c, buf[(other.x + dx, other.y)].bg, "{w}x{h}: today's block");
+                    assert_ne!(c, fill, "{w}x{h}: today looks picked");
+                }
+            }
+        }
+        set_today(TEST_TODAY);
+    }
+
+    /// RGB of a colour as the window draws it: the 256-colour table, and for the 16 ANSI
+    /// colours the xterm values; `Reset` is the page (`page`).
+    fn rgb(c: Color, page: (u8, u8, u8)) -> (u8, u8, u8) {
+        match c {
+            Color::Reset => page,
+            Color::Black => (0, 0, 0),
+            Color::Red => (205, 0, 0),
+            Color::Green => (0, 205, 0),
+            Color::Yellow => (205, 205, 0),
+            Color::Blue => (0, 0, 238),
+            Color::Magenta => (205, 0, 205),
+            Color::Cyan => (0, 205, 205),
+            Color::Gray => (229, 229, 229),
+            Color::DarkGray => (127, 127, 127),
+            Color::LightRed => (255, 0, 0),
+            Color::LightGreen => (0, 255, 0),
+            Color::LightYellow => (255, 255, 0),
+            Color::LightBlue => (92, 92, 255),
+            Color::LightMagenta => (255, 0, 255),
+            Color::LightCyan => (0, 255, 255),
+            Color::White => (255, 255, 255),
+            other => to_rgb(other).unwrap_or(page),
+        }
+    }
+
+    /// The picked square in each of the four themes: its text reads on its fill and the fill
+    /// stands out from the page (3:1 at least, like the grid's lines), and today's block is
+    /// another colour.
+    #[test]
+    fn the_picked_square_meets_contrast_in_all_four_themes() {
+        let themes = [
+            ("dark", Theme::dark(), (0, 0, 0)),
+            ("light", Theme::light(), (255, 255, 255)),
+            (
+                "synthwave",
+                Theme::synthwave_with(ColorDepth::TrueColor),
+                (0, 0, 0),
+            ),
+            (
+                "dracula",
+                Theme::dracula_with(ColorDepth::TrueColor),
+                (0, 0, 0),
+            ),
+        ];
+        for (name, theme, page) in themes {
+            let page = theme.text.bg.map_or(page, |c| rgb(c, page));
+            let mut app = on(welcome_app(), DEC_2026, Lang::Vi);
+            lines(&mut app, 120, 40);
+            assert!(app.cal_view.select((2026, 12, 15), DEC_2026));
+            let t = w1_draw(&mut app, &theme, 120, 40);
+            let buf = t.backend().buffer();
+            let picked = targets(&app, CalHit::Day((2026, 12, 15)));
+            assert_eq!(picked.len(), 2, "{name}");
+            let today = targets(&app, CalHit::Day(DEC_2026))[0];
+            for r in &picked {
+                for dx in 0..r.width {
+                    let c = &buf[(r.x + dx, r.y)];
+                    let fill = rgb(c.bg, page);
+                    assert!(contrast(fill, page) >= 3.0, "{name}: fill on page");
+                    if !c.symbol().trim().is_empty() {
+                        let ratio = contrast(rgb(c.fg, page), fill);
+                        assert!(ratio >= 3.0, "{name}: text {ratio:.2}");
+                    }
+                    assert_ne!(c.bg, buf[(today.x + dx, today.y)].bg, "{name}: like today");
+                }
+            }
+        }
+        set_today(TEST_TODAY);
+    }
+
+    #[test]
+    fn the_label_opens_the_month_picker_in_place_of_the_grid() {
+        for (w, h) in [(120u16, 40u16), (110, 35)] {
+            let mut app = on(welcome_app(), DEC_2026, Lang::Vi);
+            let before = lines(&mut app, w, h);
+            click(&mut app, CalHit::Label);
+            assert_eq!(app.cal_view.shown(DEC_2026).picker, Some(2026));
+            let rows = lines(&mut app, w, h);
+            let screen = rows.join("\n");
+            assert!(rows.iter().any(|r| r.contains("‹  2026  ›")), "{screen}");
+            assert!(screen.contains("T1") && screen.contains("T12"), "{screen}");
+            assert!(!boxed(&rows), "{screen}");
+            // Nothing under the picker moved.
+            let last = rows.len() - 2;
+            assert_eq!(rows[last], before[last], "{w}x{h}");
+            // The year's arrows step the year; a blank cell of the picker keeps it open.
+            click(&mut app, CalHit::NextYear);
+            lines(&mut app, w, h);
+            assert_eq!(app.cal_view.shown(DEC_2026).picker, Some(2027));
+            let r = target(&app, CalHit::Picker).unwrap();
+            press(&mut app, r.x, r.y);
+            assert!(app.cal_view.picker_open());
+            lines(&mut app, w, h);
+            click(&mut app, CalHit::Month(3));
+            assert!(!app.cal_view.picker_open());
+            assert_eq!(app.cal_view.day(DEC_2026), (2027, 3, 1));
+            let screen = lines(&mut app, w, h).join("\n");
+            assert!(screen.contains("‹ Tháng 3 · 2027 ›"), "{screen}");
+            // The label again closes an open picker.
+            click(&mut app, CalHit::Label);
+            lines(&mut app, w, h);
+            click(&mut app, CalHit::Label);
+            assert!(!app.cal_view.picker_open());
+        }
+        set_today(TEST_TODAY);
+    }
+
+    #[test]
+    fn esc_or_a_click_off_the_card_closes_the_picker_and_does_nothing_else() {
+        let mut app = on(welcome_app(), DEC_2026, Lang::Vi);
+        app.run_command("calendar.choose_month", CmdArgs::None);
+        assert!(app.cal_view.picker_open());
+        app.handle_key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Esc,
+            crossterm::event::KeyModifiers::NONE,
+        ));
+        assert!(!app.cal_view.picker_open());
+        app.run_command("calendar.choose_month", CmdArgs::None);
+        lines(&mut app, 120, 40);
+        // The AI button is off the card: the click only closes the picker.
+        let ai = app
+            .welcome_hits
+            .iter()
+            .find(|(_, h)| *h == WelcomeHit::AiSession)
+            .map(|(r, _)| *r)
+            .unwrap();
+        let ran = app.ran.len();
+        press(&mut app, ai.x, ai.y);
+        assert!(!app.cal_view.picker_open());
+        assert_eq!(app.ran.len(), ran, "{:?}", app.ran);
+        // Nothing under the pointer: closes too.
+        app.run_command("calendar.choose_month", CmdArgs::None);
+        lines(&mut app, 120, 40);
+        press(&mut app, 100, 30);
+        assert!(!app.cal_view.picker_open());
+        set_today(TEST_TODAY);
+    }
+
+    #[test]
+    fn the_calendar_commands_step_choose_and_return_and_stop_at_the_range() {
+        let mut app = on(welcome_app(), DEC_2026, Lang::En);
+        app.run_command("calendar.next_month", CmdArgs::None);
+        assert_eq!(app.cal_view.day(DEC_2026), (2027, 1, 1));
+        app.run_command("calendar.prev_month", CmdArgs::None);
+        app.run_command("calendar.prev_month", CmdArgs::None);
+        assert_eq!(app.cal_view.day(DEC_2026), (2026, 11, 1));
+        app.run_command("calendar.choose_month", CmdArgs::None);
+        assert_eq!(app.cal_view.shown(DEC_2026).picker, Some(2026));
+        app.run_command("calendar.today", CmdArgs::None);
+        assert_eq!(app.cal_view, CalView::default());
+        assert!(app.cal_view.select((2199, 12, 1), DEC_2026));
+        app.run_command("calendar.next_month", CmdArgs::None);
+        assert_eq!(app.cal_view.day(DEC_2026), (2199, 12, 1));
+        assert!(
+            app.notices
+                .iter()
+                .any(|n| n.text == "The calendar covers 1/1800 to 12/2199"),
+            "{:?}",
+            app.notices.iter().map(|n| &n.text).collect::<Vec<_>>()
+        );
+        // No default key: the keymap leaves them to keymap.toml.
+        for name in [
+            "calendar.prev_month",
+            "calendar.next_month",
+            "calendar.choose_month",
+            "calendar.today",
+        ] {
+            assert_eq!(app.display_key(name), None, "{name}");
+        }
+        set_today(TEST_TODAY);
+    }
+
+    /// The narrow week strip (80x24): the same title row, ‹ › change the month and the strip
+    /// shows the picked day's week; a click on a day of the week picks it.
+    #[test]
+    fn the_week_strip_steps_the_month_and_picks_a_day() {
+        for lang in [Lang::Vi, Lang::En] {
+            let mut app = on(welcome_app(), DEC_2026, lang);
+            let rows = right_part(&lines(&mut app, 80, 24), 41);
+            assert!(
+                rows.iter()
+                    .any(|r| r.contains("CALENDAR") && r.contains("‹ Tháng 12 · 2026 ›")),
+                "{}",
+                rows.join("\n")
+            );
+            click(&mut app, CalHit::Day((2026, 12, 3)));
+            assert_eq!(app.cal_view.day(DEC_2026), (2026, 12, 3));
+            lines(&mut app, 80, 24);
+            click(&mut app, CalHit::NextMonth);
+            assert_eq!(app.cal_view.day(DEC_2026), (2027, 1, 3));
+            let rows = right_part(&lines(&mut app, 80, 24), 41);
+            let screen = rows.join("\n");
+            assert!(screen.contains("03/01/2027"), "{screen}");
+            assert!(target(&app, CalHit::Day((2027, 1, 3))).is_some());
+            // English has room for the today control at 80 columns; Vietnamese drops it first.
+            assert_eq!(
+                screen.contains("Today  ‹ Tháng 1 · 2027 ›"),
+                lang == Lang::En,
+                "{screen}"
+            );
+        }
+        set_today(TEST_TODAY);
+    }
 }
