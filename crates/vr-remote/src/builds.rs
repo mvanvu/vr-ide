@@ -1542,22 +1542,63 @@ mod tests {
             fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
         }
 
-        /// A git that answers for the helper sources against tag v0.1.0: `same`, `changed`,
-        /// `notag`, or `testsonly` (only the crates' tests/ differ: a diff that excludes both
-        /// tests/ folders is clean, any other diff is not); with `zig`, fake zig and
-        /// cargo-zigbuild, and a build-server.sh that logs and writes "built <triple>" helpers
-        /// into dist/server.
+        /// A workspace whose vr-server uses vr-proto and vr-fs (workspace deps, `.workspace` and
+        /// table forms), vr-fs uses vr-core, vr-core reaches vr-proto by a relative path, and
+        /// vr-ide is not used by the helper. A git that answers for the helper sources against
+        /// tag v0.1.0: `same`, `changed`, `notag`, `testsonly` (only the crates' tests/ differ:
+        /// clean when both tests/ folders are excluded), `fsonly` (only crates/vr-fs/src
+        /// differs: dirty when crates/vr-fs is in the pathspec), `lockonly` (only Cargo.lock
+        /// differs). With `zig`, fake zig and cargo-zigbuild, and a build-server.sh that logs and
+        /// writes "built <triple>" helpers into dist/server.
         fn maintainer(&self, git: &str, zig: bool) {
-            let bin = self.root().join("fakebin");
-            let body = format!(
-                "#!/bin/sh\nmode={git}\ncase \"$*\" in\n  *\"rev-parse --git-dir\"*) exit 0 ;;\n  \
-                 *\"rev-parse -q --verify refs/tags/v0.1.0\"*) [ \"$mode\" != notag ]; exit $? ;;\n  \
-                 *\"diff --quiet v0.1.0 -- crates/vr-server crates/vr-proto\"*)\n    \
-                 [ \"$mode\" != changed ] || exit 1\n    [ \"$mode\" = testsonly ] || exit 0\n    \
-                 case \"$*\" in\n      *\":(exclude)crates/vr-server/tests\"*\
-                 \":(exclude)crates/vr-proto/tests\"*) exit 0 ;;\n    esac\n    exit 1 ;;\n\
-                 esac\nexit 2\n"
+            let root = self.root();
+            let mut ws = fs::read_to_string(root.join("Cargo.toml")).unwrap();
+            ws.push_str(
+                "\n[workspace.dependencies]\nvr-core = { path = \"crates/vr-core\" }\n\
+                 vr-fs = { path = \"crates/vr-fs\" }\nvr-proto = { path = \"crates/vr-proto\" }\n\
+                 vr-ide = { path = \"crates/vr-ide\" }\ntoml = \"0.8\"\n",
             );
+            fs::write(root.join("Cargo.toml"), ws).unwrap();
+            for (krate, manifest) in [
+                (
+                    "vr-server",
+                    "[package]\nname = \"vr-server\"\n\n[[bin]]\npath = \"src/main.rs\"\n\n\
+                     [dependencies]\nvr-proto.workspace = true\nvr-fs = { workspace = true }\n\
+                     toml.workspace = true\n\n[dev-dependencies]\n\
+                     vr-core = { workspace = true, features = [\"test-util\"] }\n",
+                ),
+                ("vr-fs", "[dependencies]\nvr-core.workspace = true\n"),
+                (
+                    "vr-core",
+                    "[dependencies]\nproto = { path = \"../vr-proto\" }\n",
+                ),
+                ("vr-proto", "[package]\nname = \"vr-proto\"\n"),
+                ("vr-ide", "[dependencies]\nvr-server.workspace = true\n"),
+            ] {
+                fs::create_dir_all(root.join("crates").join(krate)).unwrap();
+                fs::write(root.join("crates").join(krate).join("Cargo.toml"), manifest).unwrap();
+            }
+            let bin = root.join("fakebin");
+            let body = r#"#!/bin/sh
+mode=MODE
+case "$*" in
+  *"rev-parse --git-dir"*) exit 0 ;;
+  *"rev-parse -q --verify refs/tags/v0.1.0"*) [ "$mode" != notag ]; exit $? ;;
+  *"diff --quiet v0.1.0 -- "*)
+    printf 'diff:%s\n' "$*" >>"$LOG"
+    case "$mode" in
+      same) exit 0 ;;
+      changed) exit 1 ;;
+      testsonly)
+        case "$*" in *":(exclude)crates/vr-server/tests"*":(exclude)crates/vr-proto/tests"*) exit 0 ;; esac
+        exit 1 ;;
+      fsonly) case "$*" in *" crates/vr-fs "*) exit 1 ;; esac; exit 0 ;;
+      lockonly) case "$*" in *" Cargo.lock "*) exit 1 ;; esac; exit 0 ;;
+    esac ;;
+esac
+exit 2
+"#
+            .replace("MODE", git);
             self.put_exec(&bin.join("git"), &body);
             if zig {
                 self.put_exec(&bin.join("zig"), "#!/bin/sh\nexit 0\n");
@@ -1886,13 +1927,22 @@ mod tests {
 
     #[test]
     fn install_builds_the_helpers_when_their_sources_changed_since_the_tag() {
+        // `nomanifest`: a used crate's Cargo.toml is missing, so the crate set cannot be derived.
         for (git, says) in [
             ("changed", "changed since v0.1.0"),
+            ("fsonly", "changed since v0.1.0"),
+            ("lockonly", "changed since v0.1.0"),
             ("notag", "may have changed since"),
+            ("nomanifest", "may have changed since"),
         ] {
             let r = FakeRepo::new(None, Some("0.1.0"));
             r.serve_deb_both();
-            r.maintainer(git, true);
+            if git == "nomanifest" {
+                r.maintainer("same", true);
+                fs::remove_file(r.root().join("crates/vr-fs/Cargo.toml")).unwrap();
+            } else {
+                r.maintainer(git, true);
+            }
             let (ok, text, log) = r.install();
             assert!(ok, "{git}: {text}");
             assert!(text.contains(says), "{git}: {text}");
@@ -1923,6 +1973,39 @@ mod tests {
             assert!(log.contains(&url(DEB)), "{git}: {log}");
             assert!(!text.contains("warning"), "{git}: {text}");
             assert_eq!(fs::read(r.share(X86)).unwrap(), X86_BODY);
+        }
+    }
+
+    #[test]
+    fn helper_drift_diffs_the_crates_derived_from_the_manifests() {
+        let r = FakeRepo::new(None, Some("0.1.0"));
+        r.serve_deb_both();
+        r.maintainer("same", true);
+        let (ok, text, log) = r.install();
+        assert!(ok, "{text}");
+        let diff = log
+            .lines()
+            .find(|l| l.starts_with("diff:"))
+            .unwrap_or_else(|| panic!("no git diff ran: {log}"));
+        // vr-server, then what it uses (transitively, any dependency kind), in walk order.
+        assert!(
+            diff.contains(
+                "-- Cargo.lock Cargo.toml rust-toolchain.toml crates/vr-server crates/vr-proto \
+                 crates/vr-fs crates/vr-core :(exclude)crates/vr-server/tests"
+            ),
+            "{diff}"
+        );
+        assert!(
+            !diff.contains("crates/vr-ide"),
+            "not used by the helper: {diff}"
+        );
+        for c in ["vr-server", "vr-proto", "vr-fs", "vr-core"] {
+            for d in ["tests", "benches", "examples"] {
+                assert!(
+                    diff.contains(&format!(":(exclude)crates/{c}/{d}")),
+                    "{diff}"
+                );
+            }
         }
     }
 

@@ -204,10 +204,11 @@ Options:
   prebuilt ones. It needs [zig](https://ziglang.org/download/), `cargo-zigbuild`
   (`cargo install --locked cargo-zigbuild`) and the two musl targets, so it is meant for
   maintainers. With zig and `cargo-zigbuild` on your `PATH` the script also builds them by itself
-  when this version has no published helpers, or when the helper's sources (`crates/vr-server`,
-  `crates/vr-proto` without their `tests/`, `benches/` and `examples/`; working tree
-  included) differ from the release tag `v<version>` or that
-  cannot be told (no git checkout, no tag). Without zig in that last case it installs the release
+  when this version has no published helpers, or when the helper's sources differ from the release
+  tag `v<version>` or that cannot be told (no git checkout, no tag, a `Cargo.toml` it cannot
+  read). The sources are vr-server and the workspace crates it uses (found from the `Cargo.toml`
+  files, without their `tests/`, `benches/` and `examples/`), `Cargo.lock`, `Cargo.toml` and
+  `rust-toolchain.toml`, working tree included. Without zig in that last case it installs the release
   helpers with a warning that they may be older than the app. When the version has no published
   helpers, a `dist/` that already passes `scripts/build-server.sh --check` is used as is.
 - `--without-helpers` installs the app alone. On the first SSH connect the app then tries to

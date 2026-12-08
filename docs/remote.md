@@ -317,8 +317,9 @@ release helpers of its version (read out of the release `.deb`, checked against 
 sha256 equal the pins in
 `crates/vr-remote/server-release.toml`, and builds only with `--build-helpers`, or, with zig and
 `cargo-zigbuild` on `PATH` (maintainers), when the version has no published helpers or when
-`git diff v<version> -- crates/vr-server crates/vr-proto` (their `tests/`, `benches/` and
-`examples/` excluded) shows changes (or cannot be run).
+`git diff v<version>` over vr-server and the workspace crates it uses (derived from the
+`Cargo.toml` files, their `tests/`, `benches/` and `examples/` excluded), `Cargo.lock`,
+`Cargo.toml` and `rust-toolchain.toml` shows changes (or cannot be run).
 Without zig in that case it warns that the release helper may be older than the app.
 
 ### Downloading it

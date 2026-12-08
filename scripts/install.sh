@@ -283,24 +283,71 @@ have_zig() {
   command -v zig >/dev/null 2>&1 && command -v cargo-zigbuild >/dev/null 2>&1
 }
 
+# Prints the repo-relative folder of vr-server and of every workspace crate it depends on,
+# transitively (dependencies of every kind, so the set errs on the large side), read from the
+# Cargo.toml files: `name.workspace = true` / `name = { workspace = true, … }` through the
+# workspace's `name = { path = "…" }` entries, and a crate's own `name = { path = "…" }`. Fails
+# when a manifest is missing or uses a form this parse does not read ([dependencies.name] tables).
+helper_crates() {
+  local -A ws=() seen=()
+  local line c m abs path root_real queue=(crates/vr-server)
+  local re_name='^([A-Za-z0-9_-]+)'
+  local re_path='[[:space:]]*=[[:space:]]*\{.*path[[:space:]]*=[[:space:]]*"([^"]+)"'
+  local re_ws='(\.workspace[[:space:]]*=[[:space:]]*true|[[:space:]]*=[[:space:]]*\{.*workspace[[:space:]]*=[[:space:]]*true)'
+  root_real="$(cd "$repo" && pwd -P)" || return 1
+  while IFS= read -r line; do
+    if [[ $line =~ $re_name$re_path ]]; then
+      ws[${BASH_REMATCH[1]}]=${BASH_REMATCH[2]}
+    fi
+  done <"$repo/Cargo.toml"
+  while [ "${#queue[@]}" -gt 0 ]; do
+    c=${queue[0]}
+    queue=("${queue[@]:1}")
+    [ -z "${seen[$c]:-}" ] || continue
+    seen[$c]=1
+    m="$repo/$c/Cargo.toml"
+    [ -f "$m" ] || return 1
+    if grep -qE '^\[([^]]*\.)?(dev-|build-)?dependencies\.' "$m"; then
+      return 1
+    fi
+    echo "$c"
+    while IFS= read -r line; do
+      path=""
+      if [[ $line =~ $re_name$re_ws ]]; then
+        path=${ws[${BASH_REMATCH[1]}]:-}
+      elif [[ $line =~ $re_name$re_path ]]; then
+        abs="$(cd "$repo/$c/${BASH_REMATCH[2]}" 2>/dev/null && pwd -P)" || return 1
+        case "$abs" in
+          "$root_real"/*) path=${abs#"$root_real"/} ;;
+          *) return 1 ;;
+        esac
+      fi
+      [ -z "$path" ] || queue+=("$path")
+    done <"$m"
+  done
+}
+
 # Whether the helper's sources in this checkout (working tree included) still equal the release
-# tag v$version: prints "same", "changed", or "may have changed" when that cannot be told (no git,
-# not a git checkout, no such tag).
+# tag v$version: vr-server and the workspace crates it uses, Cargo.lock, Cargo.toml and
+# rust-toolchain.toml. Prints "same", "changed", or "may have changed" when that cannot be told
+# (no git, not a git checkout, no such tag, crates not derivable).
 helper_drift() {
+  local crates rc=0 c spec=(Cargo.lock Cargo.toml rust-toolchain.toml) excludes=()
   if ! command -v git >/dev/null 2>&1 ||
     ! git -C "$repo" rev-parse --git-dir >/dev/null 2>&1 ||
-    ! git -C "$repo" rev-parse -q --verify "refs/tags/v$version^{commit}" >/dev/null 2>&1; then
+    ! git -C "$repo" rev-parse -q --verify "refs/tags/v$version^{commit}" >/dev/null 2>&1 ||
+    ! crates="$(helper_crates)" || [ -z "$crates" ]; then
     echo "may have changed"
     return 0
   fi
   # Integration tests, benches and examples are not part of the helper binary (D-WS2-22); src/
   # counts in full, since code cannot tell test-only cfg reliably.
-  local rc=0 c excludes=()
-  for c in vr-server vr-proto; do
-    excludes+=(":(exclude)crates/$c/tests" ":(exclude)crates/$c/benches" ":(exclude)crates/$c/examples")
-  done
-  git -C "$repo" diff --quiet "v$version" -- crates/vr-server crates/vr-proto "${excludes[@]}" \
-    >/dev/null 2>&1 || rc=$?
+  while IFS= read -r c; do
+    spec+=("$c")
+    excludes+=(":(exclude)$c/tests" ":(exclude)$c/benches" ":(exclude)$c/examples")
+  done <<<"$crates"
+  git -C "$repo" diff --quiet "v$version" -- "${spec[@]}" "${excludes[@]}" >/dev/null 2>&1 ||
+    rc=$?
   case "$rc" in
     0) echo same ;;
     1) echo changed ;;
@@ -324,13 +371,13 @@ case "$want" in
     drift=same
     [ "$release_version" != "$version" ] || drift="$(helper_drift)"
     if [ "$release_version" = "$version" ] && [ "$drift" != same ] && have_zig; then
-      echo "install: the helper sources (crates/vr-server, crates/vr-proto) $drift since v$version:" \
+      echo "install: the helper sources (vr-server and the workspace crates it uses) $drift since v$version:" \
         "building the helpers (zig and cargo-zigbuild found) instead of using the release ones."
       "$repo/scripts/build-server.sh"
       mode=dist
     elif [ "$release_version" = "$version" ]; then
       if [ "$drift" != same ]; then
-        echo "install: warning: the helper sources (crates/vr-server, crates/vr-proto) $drift since" \
+        echo "install: warning: the helper sources (vr-server and the workspace crates it uses) $drift since" \
           "v$version, so the release helper may be older than this app. Installing it anyway;" \
           "to build matching helpers run scripts/install.sh --build-helpers (needs zig and" \
           "cargo-zigbuild)." >&2
