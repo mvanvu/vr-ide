@@ -622,6 +622,12 @@ fn welcome_lists_each_root_and_the_recent_workspaces() {
         "{screen}"
     );
     assert!(!screen.contains("1  shop"), "{screen}");
+    // The row adds its folders to this window; the cue says so, in both languages.
+    assert!(screen.contains("2  team  + add"), "{screen}");
+    let mut vi = multi_root_app();
+    vi.settings.language = vr_config::UiLanguage::Vi;
+    let screen = lines(&mut vi, 120, 100).join("\n");
+    assert!(screen.contains("2  team  + thêm"), "{screen}");
     // One root: no PROJECT list, the dashboard as before (snapshots above).
     let mut one = welcome_app();
     let screen = lines(&mut one, 120, 40).join("\n");
@@ -1195,63 +1201,68 @@ fn calendar_snapshots_multi_root_page_form() {
 
 #[test]
 fn the_grid_starts_on_monday_ends_on_sunday_and_has_no_inner_divider() {
-    // A six-week month's page needs 23 rows with the blank rows between weeks: 120x40.
+    // At 120x40 a six-week month keeps the plain grid: the bordered one, two rows taller, would
+    // push the facts out (D-WS2-13 density rule). A tall screen holds the bordered grid whole.
     let mut app = on(welcome_app(), NOV_2026, Lang::Vi);
-    let rows = lines(&mut app, 120, 40);
-    let head = rows
-        .iter()
-        .find(|r| r.contains("T2") && r.contains("CN"))
-        .unwrap_or_else(|| panic!("no weekday heading:\n{}", rows.join("\n")));
-    assert!(
-        head.find("T2").unwrap() < head.find("CN").unwrap(),
-        "{head}"
-    );
-    // The grid is drawn as bordered cells, but no divider stands beside it: every `│` left of the
-    // screen's own column divider sits on a border column of the grid (a step of 7 from its
-    // first corner).
-    let head_row = rows.iter().position(|r| r == head).unwrap();
-    let bars: Vec<usize> = rows[head_row..head_row + 20]
-        .iter()
-        .flat_map(|r| {
-            r.chars()
-                .take(58)
-                .enumerate()
-                .filter(|&(_, c)| c == '│')
-                .map(|(x, _)| x)
-                .collect::<Vec<_>>()
-        })
-        .collect();
-    let first = *bars
-        .iter()
-        .min()
-        .expect("the bordered grid has vertical lines");
-    for &x in &bars {
+    for (h, bordered) in [(40, false), (74, true)] {
+        let rows = lines(&mut app, 120, h);
+        let screen = rows.join("\n");
+        let head = rows
+            .iter()
+            .find(|r| r.contains("T2") && r.contains("CN"))
+            .unwrap_or_else(|| panic!("no weekday heading:\n{screen}"));
         assert!(
-            (x - first).is_multiple_of(7) && x - first <= 49,
-            "{}",
-            rows.join("\n")
+            head.find("T2").unwrap() < head.find("CN").unwrap(),
+            "{head}"
+        );
+        assert!(
+            screen.contains("Tiết"),
+            "the facts left the page:\n{screen}"
+        );
+        // No divider stands beside the grid: every `│` left of the screen's own column divider
+        // sits on a border column of the bordered grid (a step of 7 from its first corner).
+        let head_row = rows.iter().position(|r| r == head).unwrap();
+        let bars: Vec<usize> = rows[head_row..head_row + 20]
+            .iter()
+            .flat_map(|r| {
+                r.chars()
+                    .take(58)
+                    .enumerate()
+                    .filter(|&(_, c)| c == '│')
+                    .map(|(x, _)| x)
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        if bordered {
+            let first = *bars
+                .iter()
+                .min()
+                .unwrap_or_else(|| panic!("the bordered grid has vertical lines:\n{screen}"));
+            for &x in &bars {
+                assert!((x - first).is_multiple_of(7) && x - first <= 49, "{screen}");
+            }
+        } else {
+            assert!(bars.is_empty(), "the plain grid has no lines:\n{screen}");
+        }
+        // Six weeks of two rows each, the last one holding the 30th (the blank and rule rows
+        // between weeks, with or without the today block's edge, are skipped).
+        let weeks: Vec<String> = rows[head_row + 1..]
+            .iter()
+            .map(|r| box_free(&r.chars().take(57).collect::<String>()))
+            .filter(|r| !w1_blank(r))
+            .take(12)
+            .collect();
+        assert!(
+            weeks[8].chars().take(57).collect::<String>().contains("29")
+                && weeks[10].chars().take(57).collect::<String>().trim() == "30",
+            "{screen}"
+        );
+        // 1 Nov 2026 is a Sunday: the last column of the first week.
+        assert!(
+            weeks[0].chars().take(57).collect::<String>().trim() == "1",
+            "{screen}"
         );
     }
-    // Six weeks of two rows each, the last one holding the 30th (the blank rows between weeks,
-    // with or without the today block's edge, are skipped).
-    let weeks: Vec<String> = rows[head_row + 1..]
-        .iter()
-        .map(|r| box_free(&r.chars().take(57).collect::<String>()))
-        .filter(|r| !w1_blank(r))
-        .take(12)
-        .collect();
-    assert!(
-        weeks[8].chars().take(57).collect::<String>().contains("29")
-            && weeks[10].chars().take(57).collect::<String>().trim() == "30",
-        "{}",
-        rows.join("\n")
-    );
-    // 1 Nov 2026 is a Sunday: the last column of the first week.
-    assert!(
-        weeks[0].chars().take(57).collect::<String>().trim() == "1",
-        "{}",
-        rows.join("\n")
-    );
     set_today(TEST_TODAY);
 }
 
@@ -1521,10 +1532,17 @@ fn a_thanh_long_day_keeps_the_second_labels_in_one_column() {
     let mut app = on(welcome_app(), NOV_2026, Lang::Vi);
     let t = draw(&mut app, 120, 40);
     insta::assert_snapshot!("welcome_cal_thanh_long_vi_120x40", t.backend());
-    // The Tài thần row is an extra one the 40-row snapshot drops; a taller screen draws it.
+    // The gods are an extra row the 40-row snapshot drops; a taller screen draws them, folded
+    // onto the Sao row of the bordered page (D-WS2-15), so Tài thần runs after its value there.
     let rows = lines(&mut app, 120, 60);
     let screen = rows.join("\n");
     assert!(screen.contains("Thanh Long Hoàng Đạo"), "{screen}");
+    assert!(
+        rows.iter().any(|r| r.trim_start().starts_with("Sao ")
+            && r.contains(" · Hỷ thần ")
+            && r.contains(" · Tài thần ")),
+        "{screen}"
+    );
     let col = |label: &str| {
         let r = rows
             .iter()
@@ -1534,7 +1552,6 @@ fn a_thanh_long_day_keeps_the_second_labels_in_one_column() {
         left.find(label).map(|b| left[..b].chars().count())
     };
     assert_eq!(col("Trực"), col("Xung tuổi"), "{screen}");
-    assert_eq!(col("Trực"), col("Tài thần"), "{screen}");
     set_today(TEST_TODAY);
 }
 
@@ -1970,36 +1987,36 @@ fn w1_the_whole_card_follows_the_image_row_by_row() {
     assert_eq!((col(34, "Xung"), col(34, "Mão")), (29, 39), "{screen}");
     assert!(!rows[34].contains("tuổi"), "{screen}");
     assert_eq!((rows[35].trim(), col(35, "tuổi")), ("tuổi", 29), "{screen}");
-    assert!(
-        blank(36) && rows[37].starts_with("Sao") && blank(38),
+    // 37: the gods folded onto the Sao row (D-WS2-15), so the bordered grid costs no fact.
+    assert!(blank(36) && blank(38), "{screen}");
+    assert_eq!(
+        rows[37].trim_end(),
+        "Sao Chủy (xấu) · Hỷ thần Đông Bắc · Tài thần Chính Nam",
         "{screen}"
     );
-    assert!(rows[39].starts_with("Hỷ thần") && blank(40), "{screen}");
-    // 41-47: Giờ tốt and two rows of boxes, each `▗▄…▖` / text / `▝▀…▘`.
-    assert_eq!(rows[41].trim(), "Giờ tốt", "{screen}");
-    for (top, name) in [(42, "Tý"), (45, "Ngọ")] {
+    // 39-45: Giờ tốt and two rows of boxes, each `▗▄…▖` / text / `▝▀…▘`.
+    assert_eq!(rows[39].trim(), "Giờ tốt", "{screen}");
+    for (top, name) in [(40, "Tý"), (43, "Ngọ")] {
         assert!(rows[top].starts_with('▗'), "{screen}");
         assert!(rows[top + 1].trim_start().starts_with(name), "{screen}");
         assert!(rows[top + 2].starts_with('▝'), "{screen}");
     }
-    // 48: blank; 49-50: Nên (wrapped); 51: blank; 52: Kiêng; 53: blank (the two further blank
-    // rows of the image leave: the bordered grid is two rows taller and the card keeps 57 rows);
-    // 54: the rule; 55: blank; 56: the proverb.
-    assert!(blank(48) && rows[49].starts_with("Nên"), "{screen}");
-    assert!(rows[50].trim_start().starts_with("cưới hỏi"), "{screen}");
-    assert!(blank(51) && rows[52].starts_with("Kiêng"), "{screen}");
-    assert!(blank(53), "{screen}");
+    // 46: blank; 47-48: Nên (wrapped); 49: blank; 50: Kiêng; 51-53: the image's three blank
+    // rows; 54: the rule; 55: blank; 56: the proverb.
+    assert!(blank(46) && rows[47].starts_with("Nên"), "{screen}");
+    assert!(rows[48].trim_start().starts_with("cưới hỏi"), "{screen}");
+    assert!(blank(49) && rows[50].starts_with("Kiêng"), "{screen}");
+    assert!(blank(51) && blank(52) && blank(53), "{screen}");
     assert!(rows[54].chars().all(|c| c == '─') && blank(55), "{screen}");
     assert!(rows[56].starts_with('“'), "{screen}");
-    // The values of the facts, Nên and Kiêng start at the image's value column; the second
-    // column of the facts: label at 29, value at 39.
+    // The values of the facts, Nên and Kiêng start at the image's value column (the folded Sao
+    // row runs its values after their labels); the second column of the facts: label at 29,
+    // value at 39.
     for (i, needle) in [
         (32, "Tiểu tuyết"),
         (34, "Chu Tước"),
-        (37, "Chủy"),
-        (39, "Đông Bắc"),
-        (49, "khai trương"),
-        (52, "an táng"),
+        (47, "khai trương"),
+        (50, "an táng"),
     ] {
         assert_eq!(col(i, needle), PAGE_VALUE_X, "{needle}:\n{screen}");
     }

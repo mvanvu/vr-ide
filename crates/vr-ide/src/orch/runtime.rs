@@ -727,10 +727,11 @@ impl Orchestrator {
             .is_some_and(monitor::MonitorLoop::running)
     }
 
-    /// The claude session id of this repo's team leader tab: the transcript the monitor reads.
-    pub fn set_monitor_leader(&self, session: Option<String>) {
+    /// This repo's team leader tab: its claude session id (the transcript the monitor reads)
+    /// and its team run id (the run the monitor's pull request belongs to).
+    pub fn set_monitor_leader(&self, session: Option<String>, run: Option<String>) {
         if let Some(m) = &self.monitor {
-            m.set_leader(session);
+            m.set_leader(session, run);
         }
     }
 
@@ -1393,14 +1394,23 @@ pub fn tick(app: &mut crate::app::App, now: Instant) {
         app.dirty = true;
     }
     if let Some(o) = app.orch.get() {
-        // The transcript the monitor reads: this repo's team leader tab, by its claude session id.
-        let leader = app
+        // This repo's team leader tab: the monitor reads its transcript by its claude session id
+        // (new after `/clear`, an account switch or a restart) and commits its proposals for its
+        // team run id (kept through all of those), both from the same tab.
+        let (session, run) = app
             .ai
             .sessions
             .iter()
             .filter(|s| s.team && s.team_grant.is_some() && o.serves(&s.root))
-            .find_map(|s| s.usage.as_ref().and_then(|u| u.session_id.clone()));
-        o.set_monitor_leader(leader);
+            .map(|s| {
+                (
+                    s.usage.as_ref().and_then(|u| u.session_id.clone()),
+                    s.run.as_ref().map(|r| r.as_str().to_owned()),
+                )
+            })
+            .find(|(session, run)| session.is_some() || run.is_some())
+            .unwrap_or_default();
+        o.set_monitor_leader(session, run);
     }
     let serial = app.orch.get().map(Orchestrator::serial);
     if app.orch.serial_seen.is_some() && serial != app.orch.serial_seen {

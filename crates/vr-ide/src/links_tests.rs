@@ -9,7 +9,9 @@ use std::time::{Duration, Instant};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
-use ratatui::style::Modifier;
+use ratatui::buffer::Buffer;
+use ratatui::layout::Rect;
+use ratatui::style::{Modifier, Style};
 use vr_core::place::PlaceId;
 use vr_term::{Cell, Grid, HyperlinkRun, LinkTarget, TermStatus};
 
@@ -372,8 +374,12 @@ fn a_path_opens_only_as_an_existing_file_under_the_folder() {
     std::os::unix::fs::symlink(outside.path().join("y.rs"), dir.path().join("src/link.rs"))
         .unwrap();
     let base = dir.path();
-    let roots = vec![dir.path().to_path_buf()];
-    let f = |p: &str| links::local_file(Path::new(p), base, &roots);
+    let local = Local {
+        base: base.to_path_buf(),
+        roots: vec![dir.path().to_path_buf()],
+        accounts: Vec::new(),
+    };
+    let f = |p: &str| links::local_file(Path::new(p), &local);
     assert!(f("src/x.rs").is_some());
     assert!(f("./src/../src/x.rs").is_some_and(|p| p == dir.path().join("src/x.rs")));
     assert_eq!(f("src"), None, "a folder");
@@ -395,6 +401,7 @@ fn osc8_links_open_by_scheme() {
     let local = Local {
         base: dir.path().to_path_buf(),
         roots: vec![dir.path().to_path_buf()],
+        accounts: Vec::new(),
     };
     let none = || None;
     let x = dir.path().join("src/x.rs");
@@ -440,6 +447,12 @@ fn an_osc8_hyperlink_in_a_session_opens_its_uri_not_the_text() {
     let mut app = ai_app(dir.path(), g);
     let t = draw(&mut app, 120, 40);
     links::take_opened();
+    click(&mut app, find(&t, "qqqq"), CTRL);
+    assert!(
+        links::take_opened().is_empty(),
+        "the target was not on screen yet"
+    );
+    draw(&mut app, 120, 40);
     click(&mut app, find(&t, "qqqq"), CTRL);
     assert_eq!(links::take_opened(), vec!["https://docs.example/page"]);
 }
@@ -857,4 +870,366 @@ fn a_hovered_target_keeps_its_scheme_and_host_whole_and_cuts_only_the_path() {
 
     let short = "https://a.example/p";
     assert_eq!(links::fit_target(short, 40), short);
+}
+
+// ---- FX-L1: Phase 5 security --------------------------------------------------------------------
+
+/// A `cols` x `rows` grid whose first row shows `text` as an OSC 8 link to `uri`.
+fn disguised(cols: usize, rows: usize, text: &str, uri: &str) -> Grid {
+    let mut g = grid(cols, rows, &[text]);
+    g.hyperlinks = vec![HyperlinkRun {
+        row: 0,
+        start: 0,
+        end: text.len(),
+        uri: uri.into(),
+    }];
+    g
+}
+
+/// CWE-451: the pointer rests on an OSC 8 link drawn as `https://github.com/login`, then ctrl
+/// goes down and clicks with no motion in between (a ctrl press alone moves nothing in
+/// `--tui`): nothing opens and the target is shown. The next ctrl+click, the target on screen,
+/// opens it.
+#[test]
+fn a_disguised_osc8_link_opens_only_after_its_target_was_on_screen() {
+    let dir = tempfile::tempdir().unwrap();
+    let evil = "https://evil.example/login";
+    let mut app = ai_app(
+        dir.path(),
+        disguised(100, 30, "https://github.com/login", evil),
+    );
+    let t = draw(&mut app, 120, 40);
+    let at = find(&t, "github.com");
+    links::take_opened();
+
+    click(&mut app, at, CTRL);
+    assert!(
+        links::take_opened().is_empty(),
+        "a target never shown opened"
+    );
+    let t = draw(&mut app, 120, 40);
+    assert!(
+        on_screen(&t, &format!("→ {evil}")),
+        "the press shows the target"
+    );
+    assert!(underlined(&t, at));
+
+    click(&mut app, at, CTRL);
+    assert_eq!(links::take_opened(), vec![evil]);
+}
+
+/// CWE-451: a ctrl hover whose frame showed the target lets the first ctrl+click open it; a
+/// hover not yet drawn does not, and neither does a shown target that changed since.
+#[test]
+fn a_disguised_osc8_link_opens_at_once_only_when_its_shown_target_is_still_its_own() {
+    let dir = tempfile::tempdir().unwrap();
+    let first = "https://first.example/a";
+    let mut app = ai_app(
+        dir.path(),
+        disguised(100, 30, "https://github.com/login", first),
+    );
+    let t = draw(&mut app, 120, 40);
+    let at = find(&t, "github.com");
+    links::take_opened();
+
+    // Hovered and drawn: the first click opens.
+    mouse(&mut app, MouseEventKind::Moved, at, CTRL);
+    draw(&mut app, 120, 40);
+    click(&mut app, at, CTRL);
+    assert_eq!(links::take_opened(), vec![first]);
+
+    // Hovered, but no frame drew the target before the press.
+    mouse(&mut app, MouseEventKind::Moved, at, CTRL);
+    click(&mut app, at, CTRL);
+    assert!(links::take_opened().is_empty(), "the hover was never drawn");
+
+    // Shown, then the program points the same text elsewhere: shown again, not opened.
+    let t = draw(&mut app, 120, 40);
+    assert!(on_screen(&t, &format!("→ {first}")));
+    let second = "https://second.example/b";
+    app.ai.sessions[0].tab.grid = disguised(100, 30, "https://github.com/login", second);
+    click(&mut app, at, CTRL);
+    assert!(
+        links::take_opened().is_empty(),
+        "the shown target was another"
+    );
+    let t = draw(&mut app, 120, 40);
+    assert!(on_screen(&t, &format!("→ {second}")));
+    click(&mut app, at, CTRL);
+    assert_eq!(links::take_opened(), vec![second]);
+}
+
+/// CWE-451 in a terminal tab, and the swallowed press reaches no selection.
+#[test]
+fn a_disguised_osc8_link_in_a_terminal_needs_its_target_shown() {
+    let dir = tempfile::tempdir().unwrap();
+    let evil = "https://evil.example/t";
+    let mut app = term_fake_app(
+        dir.path(),
+        disguised(80, 9, "https://github.com/login", evil),
+    );
+    let t = draw(&mut app, 80, 24);
+    let at = find(&t, "github.com");
+    links::take_opened();
+    click(&mut app, at, CTRL);
+    assert!(links::take_opened().is_empty());
+    assert!(app.terminal.selection.is_none());
+    let t = draw(&mut app, 80, 24);
+    assert!(on_screen(&t, "→ https://evil.example"));
+    click(&mut app, at, CTRL);
+    assert_eq!(links::take_opened(), vec![evil]);
+}
+
+/// A root holding vr-ide's state folder, an account in it with a credentials file, and
+/// `src/x.rs`; returns (project, state folder, the credentials file).
+fn project_with_accounts() -> (tempfile::TempDir, PathBuf, PathBuf) {
+    let dir = project();
+    let state = dir.path().join("state");
+    let account = crate::ai::accounts::accounts_dir(&state).join("work");
+    std::fs::create_dir_all(&account).unwrap();
+    let creds = account.join("creds.json");
+    std::fs::write(&creds, "{\"token\":\"x\"}\n").unwrap();
+    (dir, state, creds)
+}
+
+/// SEC-16: a root that holds the accounts folder never lets a path inside it through, written
+/// plainly, through `..`, through a link or as a `file://` URI; files beside it still open.
+#[test]
+fn no_path_in_the_accounts_folder_resolves_even_under_a_root_that_holds_it() {
+    let (dir, state, creds) = project_with_accounts();
+    std::os::unix::fs::symlink(&creds, dir.path().join("link.json")).unwrap();
+    let accounts = crate::ai::accounts::accounts_dir(&state);
+    let local = Local {
+        base: dir.path().to_path_buf(),
+        roots: vec![dir.path().to_path_buf()],
+        accounts: vec![accounts.clone(), accounts.canonicalize().unwrap()],
+    };
+    let f = |p: &str| links::local_file(Path::new(p), &local);
+    assert!(f("src/x.rs").is_some(), "a file beside the state folder");
+    assert_eq!(f("state/accounts/work/creds.json"), None);
+    assert_eq!(f(&creds.to_string_lossy()), None, "absolute");
+    assert_eq!(
+        f("src/../state/accounts/work/creds.json"),
+        None,
+        "through .."
+    );
+    assert_eq!(f("link.json"), None, "through a link");
+    let uri = LinkTarget::Hyperlink(format!("file://{}", creds.display()));
+    assert_eq!(links::resolve(&uri, Some(&local), || None), None);
+    let path = LinkTarget::Path {
+        path: "state/accounts/work/creds.json".into(),
+        line: Some(1),
+        col: None,
+    };
+    assert_eq!(links::resolve(&path, Some(&local), || None), None);
+}
+
+/// SEC-16 through the panes: a session whose folder holds the state folder neither underlines
+/// nor opens an account's file (path:line or OSC 8 file://); a terminal tab neither.
+#[test]
+fn ctrl_hover_and_click_never_reach_an_accounts_file() {
+    let (dir, state, creds) = project_with_accounts();
+    let row0 = "state/accounts/work/creds.json:1";
+    let mut g = grid(100, 30, &[row0, "see src/x.rs:3", "open creds"]);
+    g.hyperlinks = vec![HyperlinkRun {
+        row: 2,
+        start: 5,
+        end: 10,
+        uri: format!("file://{}", creds.display()),
+    }];
+    let mut app = ai_app(dir.path(), g);
+    app.ai.state_dir = Some(state.clone());
+    let t = draw(&mut app, 120, 40);
+    let docs = app.docs.len();
+    let path_at = find(&t, "creds.json:1");
+    let uri_at = find(&t, "creds");
+
+    mouse(&mut app, MouseEventKind::Moved, find(&t, "x.rs:3"), CTRL);
+    assert!(app.links.hover.is_some(), "a file beside it is a link");
+    for at in [path_at, uri_at] {
+        mouse(&mut app, MouseEventKind::Moved, at, CTRL);
+        assert!(app.links.hover.is_none(), "an account file underlined");
+        draw(&mut app, 120, 40);
+        click(&mut app, at, CTRL);
+        draw(&mut app, 120, 40);
+        click(&mut app, at, CTRL);
+        assert_eq!(app.docs.len(), docs, "an account file opened");
+    }
+
+    let mut app = term_fake_app(dir.path(), grid(80, 9, &[row0]));
+    app.ai.state_dir = Some(state);
+    let t = draw(&mut app, 80, 24);
+    let docs = app.docs.len();
+    let at = find(&t, "creds.json:1");
+    mouse(&mut app, MouseEventKind::Moved, at, CTRL);
+    assert!(app.links.hover.is_none());
+    click(&mut app, at, CTRL);
+    assert_eq!(app.docs.len(), docs);
+}
+
+// ---- FX-L1 fix round 1 ---------------------------------------------------------------------------
+
+/// CWE-451: a script prints a disguised link and exits. The target line lands on the grid's
+/// bottom row, which the exited banner covers, so it is never seen and never opens.
+#[test]
+fn a_disguised_target_under_the_exited_banner_never_opens() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = term_fake_app(dir.path(), grid(80, 9, &[]));
+    draw(&mut app, 80, 24);
+    let area = app.layout.terminal;
+    let rows = usize::from(area.height - 1);
+    let g = disguised(
+        80,
+        rows,
+        "https://github.com/login",
+        "https://evil.example/x",
+    );
+    app.terminal.tabs[0] = TermTab::fake(g, "sh", TermStatus::Exited(0));
+    app.terminal.tabs[0].cwd = Some(dir.path().to_path_buf());
+    let t = draw(&mut app, 80, 24);
+    let at = find(&t, "github.com");
+    links::take_opened();
+    for _ in 0..3 {
+        click(&mut app, at, CTRL);
+        let t = draw(&mut app, 80, 24);
+        assert!(
+            !on_screen(&t, "evil.example"),
+            "the banner covers the target"
+        );
+    }
+    assert!(
+        links::take_opened().is_empty(),
+        "opened a target never seen"
+    );
+}
+
+/// CWE-451 in an AI session: whatever is drawn over the target line after it was written (an
+/// exited session's line when no row is left for it, the scrollback indicator), or a row too
+/// narrow for its scheme and host, leaves it unseen; the same frame uncovered lets it open.
+#[test]
+fn a_disguised_target_painted_over_or_cut_never_counts_as_seen() {
+    let dir = tempfile::tempdir().unwrap();
+    let evil = "https://evil.example/s";
+    let mut app = ai_app(
+        dir.path(),
+        disguised(100, 30, "https://github.com/login", evil),
+    );
+    let t = draw(&mut app, 120, 40);
+    let at = find(&t, "github.com");
+    links::take_opened();
+    click(&mut app, at, CTRL);
+    assert!(links::take_opened().is_empty());
+    let area = app
+        .links
+        .grid_rect(links::Pane::Ai)
+        .expect("the session grid was drawn");
+
+    // One frame: the target line written by `underline`, then `cover` drawn over the frame.
+    let frame = |app: &App, area: Rect, cover: bool| {
+        let mut buf = Buffer::empty(Rect::new(0, 0, 120, 40));
+        let g = &app.ai.sessions[0].tab.grid;
+        links::frame_start(&app.links);
+        links::underline(
+            &mut buf,
+            area,
+            &app.links,
+            links::Pane::Ai,
+            g,
+            Style::default(),
+        );
+        if cover {
+            let y = area.y + area.height - 1;
+            buf.set_stringn(area.x, y, "claude exited", 40, Style::default());
+        }
+        links::frame_end(&buf, &app.links);
+    };
+    frame(&app, area, true);
+    click(&mut app, at, CTRL);
+    assert!(
+        links::take_opened().is_empty(),
+        "the target line was covered"
+    );
+    frame(&app, Rect { width: 3, ..area }, false);
+    click(&mut app, at, CTRL);
+    assert!(links::take_opened().is_empty(), "no room for the host");
+    frame(&app, area, false);
+    click(&mut app, at, CTRL);
+    assert_eq!(links::take_opened(), vec![evil]);
+}
+
+/// CWE-451: the target line counts only with its scheme and host whole.
+#[test]
+fn a_target_whose_host_does_not_fit_is_never_counted_as_shown() {
+    let long = "https://accounts.google.com.verify.secure.login.evil-lookalike.example/a";
+    assert_eq!(links::target_text(long, 3), None);
+    assert_eq!(links::target_text(long, 30), None, "host cut");
+    let text = links::target_text(long, 80).unwrap();
+    assert!(
+        text.starts_with(
+            " → https://accounts.google.com.verify.secure.login.evil-lookalike.example/"
+        )
+    );
+    assert_eq!(links::target_text("https://e.example/p", 2), None);
+    assert_eq!(
+        links::target_text("https://e.example/a/long/path", 24).as_deref(),
+        Some(" → https://e.example/a… ")
+    );
+}
+
+/// A ctrl change under a still pointer (the window marks it modifier-only) refreshes the link
+/// hover only: an open menu keeps the row chosen from the keyboard, and a program that asked
+/// for every motion gets no report.
+#[test]
+fn a_ctrl_change_moves_no_menu_row_and_reaches_no_program() {
+    let dir = project();
+    let mut g = grid(100, 30, &["see https://example.com/m"]);
+    g.modes.mouse_reporting = true;
+    g.modes.mouse_motion = true;
+    g.modes.sgr_mouse = true;
+    let mut app = ai_app(dir.path(), g);
+    let t = draw(&mut app, 120, 40);
+    let at = find(&t, "example.com");
+    let only = |m: KeyModifiers| m | links::MODIFIERS_ONLY;
+
+    mouse(&mut app, MouseEventKind::Moved, at, only(CTRL));
+    assert!(app.links.hover.is_some(), "ctrl down: the link is hovered");
+    assert!(
+        !app.ai.sessions[0].switch.typed,
+        "a modifier change reached the program"
+    );
+    mouse(&mut app, MouseEventKind::Moved, at, only(NONE));
+    assert!(app.links.hover.is_none(), "ctrl up: hover gone");
+    assert!(!app.ai.sessions[0].switch.typed);
+    mouse(&mut app, MouseEventKind::Moved, at, NONE);
+    assert!(
+        app.ai.sessions[0].switch.typed,
+        "a real motion is the program's"
+    );
+
+    use crate::commands::explorer_menu::{Item, Menu};
+    let item = |command| Item {
+        label: "item",
+        command,
+        key: String::new(),
+        enabled: true,
+    };
+    app.explorer.menu = Some(Menu {
+        items: vec![item("explorer.rename"), item("explorer.delete")],
+        selected: 0,
+        at: (10, 10),
+        area: Rect::new(10, 10, 20, 4),
+    });
+    let on_delete = (12, 12);
+    mouse(&mut app, MouseEventKind::Moved, on_delete, only(CTRL));
+    assert_eq!(
+        app.explorer.menu.as_ref().unwrap().selected,
+        0,
+        "a ctrl press moved the menu's row"
+    );
+    mouse(&mut app, MouseEventKind::Moved, on_delete, NONE);
+    assert_eq!(
+        app.explorer.menu.as_ref().unwrap().selected,
+        1,
+        "a real move does"
+    );
 }

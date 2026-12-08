@@ -3,7 +3,7 @@ source: crates/vr-ide/src/commands/cleanup_tests.rs
 expression: t.backend()
 ---
 " /home/user/DEV/shop                                                            "
-" Disk Cleanup                     done: 2 of 3 removed · at least 3.5 GiB freed "
+" Disk Cleanup                     at least 3.5 GiB freed · done: 2 of 3 removed "
 " ────────────────────────────────────────────────────────────────────────────── "
 " Docker: dangling images                                                        "
 "   ✓  12 items                                                    up to 4.0 GiB "
@@ -22,7 +22,7 @@ expression: t.backend()
 " Cargo build output (target/)                                                   "
 "  [x] /home/user/DEV/api/target                              30 d old · 2.3 GiB "
 "      move aside, then remove /home/user/DEV/api/target                         "
-" Freed, measured (2 of 3 removed)                              at least 3.5 GiB "
-" ─ ↓ 2 more ─────────────────────────────────────────────────────────────────── "
+"   -  /home/user/DEV/shop/target                                        1.0 GiB "
+" ─ ↓ 1 more ─────────────────────────────────────────────────────────────────── "
 "  Rescan   Close                                           r rescan · esc close "
 " /home/user/DEV/shop                                                            "

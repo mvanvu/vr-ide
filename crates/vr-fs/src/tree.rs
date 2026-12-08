@@ -112,6 +112,11 @@ impl Tree {
             )
         })?;
         let depth = rel.components().count();
+        // Nothing in an AI account folder is listed, not even names (SEC-16).
+        let skip = vr_core::private::Skip::under(dir);
+        if skip.whole() {
+            return Ok(Vec::new());
+        }
         let rules = IgnoreRules::for_dir(&self.root, dir);
 
         let mut nodes = Vec::new();
@@ -129,9 +134,16 @@ impl Tree {
                 continue;
             }
             let path = entry.path();
+            if skip.hides(&path) {
+                continue;
+            }
             let Ok(file_type) = entry.file_type() else {
                 continue;
             };
+            // A link into that folder is not shown either: its target is not even looked at.
+            if file_type.is_symlink() && vr_core::private::is_private(&path) {
+                continue;
+            }
             let kind = if file_type.is_symlink() {
                 NodeKind::Symlink(resolve_symlink(&path, dir))
             } else if file_type.is_dir() {
@@ -454,5 +466,30 @@ mod tests {
         // Expanding the safe link lists the target's entries.
         let side = tree.children(&root.join("lib/side")).unwrap();
         assert_eq!(names(&side), ["b.rs"]);
+    }
+
+    #[test]
+    fn tree_never_lists_the_ai_accounts_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let state = root.join(".local/state/vr-ide");
+        let accounts = state.join("accounts");
+        touch(&accounts.join("work/.credentials.json"));
+        touch(&state.join("recent.toml"));
+        vr_core::private::protect(&accounts);
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&accounts, root.join("acc")).unwrap();
+            std::os::unix::fs::symlink(accounts.join("work/.credentials.json"), root.join("c"))
+                .unwrap();
+        }
+        let tree = Tree::new(root, true, true);
+        assert_eq!(names(&tree.children(&state).unwrap()), ["recent.toml"]);
+        assert!(tree.children(&accounts).unwrap().is_empty());
+        assert!(tree.children(&accounts.join("work")).unwrap().is_empty());
+        let top = names(&tree.children(root).unwrap());
+        assert_eq!(top, [".local"], "links into the folder are not shown");
+        #[cfg(unix)]
+        assert!(tree.children(&root.join("acc")).unwrap().is_empty());
     }
 }

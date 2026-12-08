@@ -103,6 +103,13 @@ pub fn accounts_dir(state: &Path) -> PathBuf {
     state.join(ACCOUNTS_DIR)
 }
 
+/// Puts `<state>/accounts` in the process-wide list of folders that no walk, listing or file
+/// open of this machine enters (SEC-16, `vr_core::private`). The editor calls it at start,
+/// before anything is listed.
+pub fn protect(state: &Path) {
+    vr_core::private::protect(&accounts_dir(state));
+}
+
 /// `<state>/accounts/<name>` for a valid name; the only way an account path is made.
 pub fn path_of(state: &Path, name: &str) -> Result<PathBuf, NameError> {
     validate(name).map(|n| accounts_dir(state).join(n))

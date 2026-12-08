@@ -880,6 +880,12 @@ impl App {
     /// `place_jobs::open_at` with its place.
     pub fn open_path(&mut self, path: &Path) -> anyhow::Result<()> {
         let path = self.resolve(path);
+        // Nothing in an AI account folder opens, whoever asks: Go to File, search, explorer,
+        // a typed path, the command line, a restored session (SEC-16).
+        if commands::slash::in_accounts(self, &path) {
+            let e = crate::workspace::WorkspaceError::Private(path);
+            anyhow::bail!("{}", e.message(self.lang()));
+        }
         // A tab of a server file with the same path is another file (SEC-S1).
         if let Some(i) = self
             .docs
@@ -1817,8 +1823,16 @@ impl App {
         if matches!(ev.kind, MouseEventKind::Down(_)) {
             self.input_count += 1;
         }
-        // A link stays underlined only while ctrl moves over it (the views set it again).
-        self.links.hover = None;
+        // A link stays underlined only while ctrl moves over it (the views set it again); the
+        // link hook compares a ctrl+press with what the last frame showed.
+        self.links.before = self.links.hover.take();
+        // A ctrl change under a still pointer: only the link hover follows it (no menu row,
+        // selection or program motion report).
+        if crate::links::modifiers_only(&ev) {
+            crate::links::follow_modifiers(self, &ev);
+            self.dirty = true;
+            return;
+        }
         self.space_pending = false;
         self.explorer_space_pending = false;
         // The first half of a tab double click lasts until the next mouse event other than a

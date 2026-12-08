@@ -1187,6 +1187,8 @@ struct Unit {
     /// (row of `lines`, unit, blank row of that unit): the row shows blank unless that blank
     /// row shows too (the today block's two edges).
     tie: Option<(usize, usize, usize)>,
+    /// How many parts of the plain page the unit stands for (a folded row stands for two).
+    weight: usize,
 }
 
 impl Unit {
@@ -1197,6 +1199,7 @@ impl Unit {
             rich: None,
             opener: false,
             tie: None,
+            weight: 1,
         }
     }
 
@@ -1288,6 +1291,7 @@ fn page_units_in(
         gaps: vec![(BASE, grid.head_gap)],
         lines: grid.weeks,
         rich: None,
+        weight: 1,
         opener: false,
         tie: grid.tie.map(|(row, edge)| match edge {
             Edge::Head => (row, weeks_unit, 0),
@@ -1300,6 +1304,7 @@ fn page_units_in(
         rich: None,
         opener: false,
         tie: None,
+        weight: 1,
     });
     let grid_end = units.len();
     units.push(Unit::new(&[BASE], vec![rule_line(w, p)]).opener());
@@ -1335,15 +1340,43 @@ fn page_units_in(
         .map(|f| (EXTRA, f));
     push(u);
     let (star, star_style) = star(day, true, p);
-    let star = pair_forms(("Sao", &star, star_style), None, c, p);
-    push(Unit::new(&[EXTRA], first_fit(star, w)));
-    let gods = pair_forms(
-        ("Hỷ thần", day.joy_god.name(), p.text),
-        Some(("Tài thần", day.wealth_god.name(), p.text)),
-        c,
-        p,
-    );
-    push(Unit::new(&[EXTRA], first_fit(gods, w)));
+    // The bordered page folds the gods onto the Sao row when the three fit one row, so its taller
+    // grid costs no fact; the star's short name and a tighter separator are the fallbacks.
+    let folded = bordered
+        .then(|| {
+            let (short, _) = self::star(day, false, p);
+            let (full, _) = self::star(day, true, p);
+            [(full, " · "), (short.clone(), " · "), (short, "  ")]
+                .into_iter()
+                .map(|(name, sep)| {
+                    let mut l = CalLine::of(&[("Sao ", p.dim), (&name, star_style)]);
+                    l.push(sep, p.sep)
+                        .push("Hỷ thần ", p.dim)
+                        .push(day.joy_god.name(), p.text)
+                        .push(sep, p.sep)
+                        .push("Tài thần ", p.dim)
+                        .push(day.wealth_god.name(), p.text);
+                    vec![l]
+                })
+                .collect::<Vec<_>>()
+        })
+        .map(|forms| first_fit(forms, w))
+        .filter(|f| !f.is_empty());
+    if let Some(row) = folded {
+        let mut u = Unit::new(&[EXTRA], row);
+        u.weight = 2;
+        push(u);
+    } else {
+        let star = pair_forms(("Sao", &star, star_style), None, c, p);
+        push(Unit::new(&[EXTRA], first_fit(star, w)));
+        let gods = pair_forms(
+            ("Hỷ thần", day.joy_god.name(), p.text),
+            Some(("Tài thần", day.wealth_god.name(), p.text)),
+            c,
+            p,
+        );
+        push(Unit::new(&[EXTRA], first_fit(gods, w)));
+    }
     let pairs = good_hours(day);
     let label = ("Giờ tốt", p.dim);
     let boxes = hour_boxes(&pairs, w, p);
@@ -1427,6 +1460,7 @@ fn page_lines(day: &Day, date: Date, w: u16, rows: usize, lang: Lang, p: &Palett
     page_lines_in(day, date, w, rows, lang, false, p)
 }
 
+#[cfg(test)]
 fn page_lines_in(
     day: &Day,
     date: Date,
@@ -1436,9 +1470,23 @@ fn page_lines_in(
     bordered: bool,
     p: &Palette,
 ) -> Vec<CalLine> {
+    page_best_in(day, date, w, rows, lang, bordered, p).1
+}
+
+/// `page_lines_in` with the number of page sections it shows (a folded row counts for the two
+/// rows it holds).
+fn page_best_in(
+    day: &Day,
+    date: Date,
+    w: u16,
+    rows: usize,
+    lang: Lang,
+    bordered: bool,
+    p: &Palette,
+) -> (usize, Vec<CalLine>) {
     let (units, grid_end, top) = page_units_in(day, date, w, lang, bordered, p);
     if units.is_empty() {
-        return Vec::new();
+        return (0, Vec::new());
     }
     let mut best: Option<(usize, Vec<CalLine>)> = None;
     for keep in (0..=top).rev() {
@@ -1447,7 +1495,10 @@ fn page_lines_in(
             best = Some((n, lines));
         }
     }
-    best.map(|(_, lines)| lines).unwrap_or_default()
+    let Some((n, lines)) = best else {
+        return (0, Vec::new());
+    };
+    (units[..n].iter().map(|u| u.weight).sum(), lines)
 }
 
 /// Rows the page needs at least: the title, the hero, the weekday heading, two rows per week
@@ -1463,17 +1514,35 @@ fn page_rows_needed_bordered(date: Date) -> u16 {
     1 + 3 + 1 + 3 * weeks_in(date) + 1 + 1
 }
 
-/// Whether the page draws thin-bordered day cells (D-WS2-13): the column fits the grid and the
-/// rows hold it; otherwise the plain grid (the density rule).
-fn use_bordered(width: u16, rows: u16, date: Date) -> bool {
-    width >= BOX_WIDTH && rows >= page_rows_needed_bordered(date)
+/// The page in `rows` rows and whether it is bordered (D-WS2-13, density rule): thin-bordered
+/// day cells when the column fits the grid, the rows hold it, and the page then shows every
+/// section the plain grid shows (facts, hours, notices, legend); else the plain grid.
+fn pick_page(
+    width: u16,
+    rows: u16,
+    day: &Day,
+    date: Date,
+    lang: Lang,
+    p: &Palette,
+) -> (bool, Vec<CalLine>) {
+    let n = usize::from(rows);
+    let (plain_n, plain) = page_best_in(day, date, width, n, lang, false, p);
+    if width < BOX_WIDTH || rows < page_rows_needed_bordered(date) {
+        return (false, plain);
+    }
+    let (bordered_n, bordered) = page_best_in(day, date, width, n, lang, true, p);
+    if bordered_n >= plain_n && !bordered.is_empty() {
+        (true, bordered)
+    } else {
+        (false, plain)
+    }
 }
 
-/// Rows of the whole page of the design image, every row of its rhythm included, at width `w`;
-/// the bordered grid (two rows taller) counts when the page would be bordered.
+/// Rows of the whole page of the design image, every row of its rhythm included, at width `w`,
+/// in the plain grid: the rows from which the page shows all (the bordered form takes over
+/// only when it shows as much).
 fn page_full_rows(day: &Day, date: Date, w: u16, p: &Palette) -> u16 {
-    let bordered = use_bordered(w, u16::MAX, date);
-    let (units, _, top) = page_units_in(day, date, w, Lang::Vi, bordered, p);
+    let (units, _, top) = page_units_in(day, date, w, Lang::Vi, false, p);
     let (_, lines) = take_units(&units, top, usize::MAX);
     lines.len() as u16
 }
@@ -1504,8 +1573,7 @@ pub(super) fn left_bottom(pen: &mut Pen, row: u16, lang: Lang, p: &Palette) -> b
     if pen.width < PAGE_MIN_WIDTH || rows < page_rows_needed(date) {
         return false;
     }
-    let bordered = use_bordered(pen.width, rows, date);
-    let lines = page_lines_in(&day, date, pen.width, usize::from(rows), lang, bordered, p);
+    let (_, lines) = pick_page(pen.width, rows, &day, date, lang, p);
     for (i, line) in lines.iter().enumerate() {
         cal_line(pen, row + i as u16, line);
     }
@@ -2126,6 +2194,34 @@ mod tests {
     }
 
     #[test]
+    fn the_plain_page_of_a_thanh_long_day_keeps_the_second_labels_in_one_column() {
+        // P5-W U-6 on the plain page, where the gods keep their own row (the bordered page folds
+        // them onto the Sao row).
+        let p = palette();
+        let date = (2026, 11, 28);
+        let day = Almanac::for_date(2026, 11, 28);
+        let rows = usize::from(page_full_rows(&day, date, 54, &p));
+        let lines: Vec<String> = page_lines(&day, date, 54, rows, Lang::Vi, &p)
+            .iter()
+            .map(text)
+            .collect();
+        assert!(
+            lines.iter().any(|r| r.contains("Thanh Long Hoàng Đạo")),
+            "{lines:#?}"
+        );
+        let col = |label: &str| {
+            let r = lines
+                .iter()
+                .find(|r| r.contains(label))
+                .unwrap_or_else(|| panic!("no {label} row: {lines:#?}"));
+            r[..r.find(label).unwrap()].chars().count()
+        };
+        // The whole page breaks `Xung tuổi` over two rows: its first word marks the column.
+        assert_eq!(col("Trực"), col("Xung"), "{lines:#?}");
+        assert_eq!(col("Trực"), col("Tài thần"), "{lines:#?}");
+    }
+
+    #[test]
     fn the_page_keeps_the_week_gaps_and_drops_its_rhythm_then_parts_from_the_bottom() {
         let p = palette();
         let date = (2026, 12, 1);
@@ -2142,11 +2238,20 @@ mod tests {
                 .count()
         };
         let has = |l: &[String], needle: &str| l.iter().any(|r| r.contains(needle));
-        // The whole image: 57 rows plain, 59 with the bordered grid the page picks at 54 columns.
-        assert_eq!(page_full_rows(&day, date, 54, &p), 59);
-        assert_eq!(
-            page_lines_in(&day, date, 54, 59, Lang::Vi, true, &p).len(),
-            59
+        // The whole image: 57 rows plain (the bordered grid takes over only when it shows as
+        // much).
+        assert_eq!(page_full_rows(&day, date, 54, &p), 57);
+        // The bordered grid is two rows taller; on this day the gods fold onto the Sao row, which
+        // frees their row and the blank row above it, so the whole bordered page is 57 rows too.
+        let bordered = page_lines_in(&day, date, 54, 59, Lang::Vi, true, &p);
+        assert_eq!(bordered.len(), 57);
+        assert!(
+            bordered
+                .iter()
+                .map(text)
+                .any(|r| r.starts_with("Sao ") && r.contains("Hỷ thần") && r.contains("Tài thần")),
+            "{:#?}",
+            bordered.iter().map(text).collect::<Vec<_>>()
         );
         let all = lines_for(57);
         assert_eq!(all.len(), 57);
@@ -2249,12 +2354,74 @@ mod tests {
             assert_eq!(weeks_in(date), weeks, "{date:?}");
             let edge = 3 * weeks + 7;
             assert_eq!(page_rows_needed_bordered(date), edge);
-            assert!(!use_bordered(54, edge - 1, date), "{date:?}");
-            assert!(use_bordered(54, edge, date), "{date:?}");
-            assert!(!use_bordered(BOX_WIDTH - 1, edge + 10, date), "{date:?}");
-            assert!(use_bordered(BOX_WIDTH, edge, date), "{date:?}");
+            let day = almanac_day(date).unwrap();
+            let p = palette();
+            let b = |w, rows| pick_page(w, rows, &day, date, Lang::Vi, &p).0;
+            assert!(!b(54, edge - 1), "{date:?}");
+            assert!(!b(BOX_WIDTH - 1, 90), "{date:?}");
         }
         assert_eq!(page_rows_needed_bordered((2026, 8, 1)), 25);
+    }
+
+    #[test]
+    fn the_bordered_page_never_drops_a_section_the_plain_page_shows() {
+        let p = palette();
+        let shows =
+            |lines: &[CalLine], needle: &str| lines.iter().any(|l| text(l).contains(needle));
+        // Each section of the page by a text only it shows.
+        let sections = [
+            "trăng non",
+            "Tiết",
+            "Trực",
+            "Xung",
+            "Sao",
+            "Hỷ thần",
+            "Tài thần",
+            "Giờ tốt",
+            "Nên",
+            "Kiêng",
+            "“",
+        ];
+        for date in [(2026, 12, 1), (2026, 11, 1), (2027, 2, 1)] {
+            let day = almanac_day(date).expect("almanac date");
+            let mut bordered_rows = 0;
+            let mut plain_with_more = 0;
+            for rows in 18..=70u16 {
+                let plain = page_lines_in(&day, date, 54, usize::from(rows), Lang::Vi, false, &p);
+                let (bordered, lines) = pick_page(54, rows, &day, date, Lang::Vi, &p);
+                if bordered {
+                    bordered_rows += 1;
+                    for needle in sections {
+                        assert!(
+                            !shows(&plain, needle) || shows(&lines, needle),
+                            "{date:?} {rows} lost {needle}"
+                        );
+                    }
+                } else if rows >= page_rows_needed_bordered(date) {
+                    plain_with_more += 1;
+                }
+            }
+            // Tall pages are bordered; the rows where the grid would cost a section stay plain.
+            assert!(bordered_rows > 0, "{date:?}");
+            assert!(plain_with_more > 0, "{date:?}");
+            assert!(pick_page(54, 70, &day, date, Lang::Vi, &p).0, "{date:?}");
+        }
+    }
+
+    #[test]
+    fn december_2026_at_forty_rows_is_bordered_with_the_gods_folded_onto_sao() {
+        // 120x40: the page gets 26 rows of the 54-column left column.
+        let p = palette();
+        let date = (2026, 12, 1);
+        let day = almanac_day(date).expect("almanac date");
+        let (bordered, lines) = pick_page(54, 26, &day, date, Lang::Vi, &p);
+        assert!(bordered);
+        let sao = lines
+            .iter()
+            .map(text)
+            .find(|r| r.contains("Sao"))
+            .expect("Sao row");
+        assert!(sao.contains("Hỷ thần") && sao.contains("Tài thần"), "{sao}");
     }
 
     #[test]

@@ -493,10 +493,10 @@ pub fn tab_bar(app: &App, width: u16) -> TabBar {
             active: i == p.active && !p.picker_active(),
             usage: p.sessions[i].usage.as_ref().and_then(|u| {
                 // A reading ten minutes old or more carries the time it was read, in every
-                // form (AC-U2): ` 5h 42% wk 87% (14:05)`, in parentheses because
+                // form (AC-U2): ` 5h 42% wk 87% (as of 14:05)`, in parentheses because
                 // `@` already joins tool and account (`claude@work`) in the same label.
                 let age = ai::usage::old_reading(&u.at(now), p.sessions[i].usage_at, now, zone)
-                    .map(|when| format!(" ({when})"))
+                    .map(|when| app.tf("tabs.usage_as_of", &[("when", &when)]))
                     .unwrap_or_default();
                 let aged = |mut s: ai::usage::Suffix| {
                     s.text.push_str(&age);

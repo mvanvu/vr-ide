@@ -290,7 +290,7 @@ const MARKED: &[(&str, &str, usize)] = &[
     // S13b: the active workspace folder of a place scopes that place's search; S13c: the
     // lexical scope check against a server place's own folders and the roots its search walks.
     ("commands/search.rs", "own-place", 3),
-    ("commands/slash.rs", "guarded", 7),
+    ("commands/slash.rs", "guarded", 5),
     ("commands/slash.rs", "local-state", 3),
     // S13b: a place's folder as the base, rename root and relative path of its own files.
     ("commands/slash.rs", "own-place", 3),
@@ -313,6 +313,9 @@ const MARKED: &[(&str, &str, usize)] = &[
     // here (a server session or an ssh tab returns before), and `/proc` gives the foreground
     // program's folder and this machine's name.
     ("links.rs", "local", 7),
+    // FX-L1 (SEC-16): the accounts folder resolved once, so no clicked path inside it is
+    // looked at.
+    ("links.rs", "local-state", 1),
     // local-only (SEC-O13)
     ("orch/mcp.rs", "local-state", 1),
     // local-only (SEC-O13)
