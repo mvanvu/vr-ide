@@ -679,7 +679,9 @@ impl Host {
     /// A server installed in `server_dir` whose file system root is `prefix`, serving the
     /// decoy's path (the mixed window's second server has a root of its own).
     fn serving_at(m: &Machine, server_dir: &Path, prefix: &Path) -> Host {
-        let (remote, handle) = testkit::remote_at(server_dir, prefix);
+        // The server's shells keep the machine's own HOME ([`Machine::new`] set it for the whole
+        // process): its `.profile` marks them ready and its `HISTFILE` takes their history.
+        let (remote, handle) = testkit::remote_at_in_process_home(server_dir, prefix);
         let fs = Arc::new(RemoteFs::new(remote.clone()));
         let root = fs.open_root(&m.decoy).expect("the server opens the folder");
         assert_eq!(

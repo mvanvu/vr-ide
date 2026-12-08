@@ -266,6 +266,42 @@ fn remote_terminal_without_a_folder_starts_in_the_servers_home() {
     wait_text(&app, &format!("R24home:{home}:2"));
 }
 
+/// The value variable `name` had when process `pid` was started.
+fn started_with(pid: u32, name: &str) -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    let environ = std::fs::read(format!("/proc/{pid}/environ")).ok()?;
+    let prefix = format!("{name}=");
+    environ
+        .split(|b| *b == 0)
+        .find_map(|kv| kv.strip_prefix(prefix.as_bytes()))
+        .map(|v| PathBuf::from(std::ffi::OsStr::from_bytes(v)))
+}
+
+/// A server shell of a test starts in a home of its test server and with no variable naming a
+/// start-up file elsewhere, whatever home the test process has: no test runs the profile files
+/// of the account the tests run as. Not run through [`in_clean_home`], on purpose.
+#[test]
+fn remote_terminal_server_shell_starts_in_a_home_of_its_test_server() {
+    let (_d, root) = project();
+    let (mut app, _s) = remote_app(&root);
+    new_terminal(&mut app);
+    line(&mut app, "echo up-$((1+8))");
+    wait_text(&app, "up-9");
+    let pid = tab(&app)
+        .pid()
+        .expect("the server reported the shell's pid");
+    let home = started_with(pid, "HOME").expect("the shell has a HOME");
+    assert_ne!(
+        Some(&home),
+        std::env::var_os("HOME").map(PathBuf::from).as_ref(),
+        "the shell does not start in the test process's home"
+    );
+    assert!(home.is_dir(), "{}", home.display());
+    for name in ["ENV", "BASH_ENV", "ZDOTDIR"] {
+        assert_eq!(started_with(pid, name), None, "{name}");
+    }
+}
+
 #[test]
 fn remote_terminal_start_waits_off_the_ui_thread_and_keeps_typing_for_the_shell() {
     if in_clean_home("remote_terminal_start_waits_off_the_ui_thread_and_keeps_typing_for_the_shell")

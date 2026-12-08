@@ -180,6 +180,17 @@ mod pty {
         (dir, r, h)
     }
 
+    /// The value variable `name` had when process `pid` was started.
+    fn started_with(pid: u32, name: &str) -> Option<PathBuf> {
+        use std::os::unix::ffi::OsStrExt;
+        let environ = std::fs::read(format!("/proc/{pid}/environ")).ok()?;
+        let prefix = format!("{name}=");
+        environ
+            .split(|b| *b == 0)
+            .find_map(|kv| kv.strip_prefix(prefix.as_bytes()))
+            .map(|v| PathBuf::from(std::ffi::OsStr::from_bytes(v)))
+    }
+
     // ------------------------------------------------------------ scripted fake helper
 
     struct Fake {
@@ -958,6 +969,30 @@ mod pty {
         type_in(&mut l, "exit 7\n");
         assert_eq!(l.control.wait(T), Some(TermStatus::Exited(7)));
         assert!(l.out.until_eof(T));
+    }
+
+    /// A login shell of the testkit server never starts in the test process's home, whose
+    /// profile files it would run: it gets an empty home of its server, gone with the handle.
+    #[test]
+    fn a_testkit_shell_starts_in_a_home_of_its_server_that_the_handle_removes() {
+        let (_d, remote, h) = fixture();
+        let mut l = split(remote.spawn_pty(req(Program::Shell)).unwrap());
+        let pid = l.control.pid().unwrap();
+        let home = started_with(pid, "HOME").expect("the shell has a HOME");
+        assert_ne!(
+            Some(&home),
+            std::env::var_os("HOME").map(PathBuf::from).as_ref(),
+            "the shell does not start in the test process's home"
+        );
+        assert!(home.is_dir(), "{}", home.display());
+        for name in ["ENV", "BASH_ENV", "ZDOTDIR"] {
+            assert_eq!(started_with(pid, name), None, "{name}");
+        }
+        // Past its start-up files: nothing is written to the home while the handle removes it.
+        type_in(&mut l, "echo up-$((1+8))\n");
+        l.out.until("up-9", T);
+        drop(h);
+        assert!(!home.exists(), "{} is left behind", home.display());
     }
 
     #[test]
