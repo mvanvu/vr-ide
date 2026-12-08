@@ -2,23 +2,23 @@
 source: crates/vr-ide/src/ui/tests/welcome_tests.rs
 expression: w1_styles(t.backend().buffer())
 ---
-CALENDAR             Tháng 12 · 2026
-aaaaaaaa             bbbbb bb b bbbb
+CALENDAR         ‹ Tháng 12 · 2026 ›
+aaaaaaaa         a aaaaa aa a aaaa a
 Thứ Ba 01/12/2026 · Âm lịch 23/10   
-ccc cc bbbbbbbbbb b bb bbbb ddddd   
+bbb bb cccccccccc c cc cccc ddddd   
 Ngày Kỷ Dậu · Tháng Kỷ Hợi          
-bbbb dd ddd b bbbbb dd ddd          
+cccc dd ddd c ccccc dd ddd          
  T2   T3   T4   T5   T6   T7   CN   
- bb   bb   bb   bb   bb   bb   ee   
+ cc   cc   cc   cc   cc   cc   ee   
        1    2    3    4    5    6   
      fff    d    d    d    d    e   
       23   24   25   26   27   28   
-     fff   bb   bb   bb   bb   bb   
+     fff   cc   cc   cc   cc   cc   
 Tiết Tiểu tuyết · Trực Khai         
-bbbb dddd ddddd b bbbb dddd         
+cccc dddd ddddd c cccc dddd         
 a = fg Blue bg Reset BOLD
-b = fg Indexed(243) bg Reset NONE
-c = fg Reset bg Reset BOLD
+b = fg Reset bg Reset BOLD
+c = fg Indexed(243) bg Reset NONE
 d = fg Reset bg Reset NONE
 e = fg Red bg Reset NONE
 f = fg White bg Red BOLD
