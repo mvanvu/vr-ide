@@ -998,7 +998,7 @@ fn while_on_the_pr_lane_commits_an_accepted_text_proposal_to_its_run_branch() {
     o.monitor
         .as_ref()
         .expect("a monitor runs")
-        .set_leader(Some("lead-1".into()));
+        .set_leader(Some("lead-1".into()), Some(TEAM_RUN.into()));
     // No `a`: the monitor thread commits it by itself while monitoring is on (D-WS2-8).
     until("P-1 in PR", 60, || {
         state_of(&store, "P-1") == ProposalState::InPr
@@ -1030,9 +1030,94 @@ fn while_on_the_pr_lane_commits_an_accepted_text_proposal_to_its_run_branch() {
     assert_eq!(f.pr.runs.len(), 1, "{:?}", f.pr.runs);
     // The run is the key the view's approve and revert use too.
     let key = o.monitor_run_key().expect("a monitor runs");
-    assert_eq!(key, "leader:lead-1", "the watched leader's run");
+    assert_eq!(key, format!("team:{TEAM_RUN}"), "the leader tab's team run");
     assert_eq!(f.pr.runs[0].run, key);
     assert!(f.pr.tried.iter().any(|t| t == "P-1"), "taken once");
+}
+
+/// The leader tab's team run id in these tests (the form of `ai::run_record::RunId`).
+const TEAM_RUN: &str = "00c0ffee00c0ffee";
+
+/// P-2: an edit on top of P-1's, so it validates only on a base that holds P-1.
+fn repo_text_on_p1() -> ProposalRecord {
+    let mut r = repo_text("P-2", ProposalState::Waiting);
+    r.proposal.edits = vec![Edit {
+        target: SKILL.into(),
+        old: "# Dev team, dated".into(),
+        new: "# Dev team, dated and kept".into(),
+    }];
+    r.proposal.changes_row.change = "Keep the dated skill title".into();
+    r.proposal.commit_message = "Keep the dated skill title".into();
+    r
+}
+
+#[test]
+fn a_new_leader_session_of_the_same_team_run_commits_onto_the_same_branch() {
+    let fx = fx();
+    let cfg = work_fixture(&fx);
+    let mut o = owner(&fx);
+    let clock = FakeClock::at(T0);
+    let mut s = setup(&o, &fx, "hang", &clock, Some(cfg.clone()));
+    s.pr = Some(pr_setup(&cfg));
+    assert!(o.start_monitor_with(s));
+    let store = store_of(&o);
+    lock_within(&store, 15)
+        .update(|f| {
+            f.state.on = true;
+            f.findings.push(finding("F-1", FindingClass::Rules));
+            f.proposals.push(repo_text("P-1", ProposalState::Waiting));
+        })
+        .unwrap();
+    let monitor = o.monitor.as_ref().expect("a monitor runs");
+    monitor.set_leader(Some("lead-1".into()), Some(TEAM_RUN.into()));
+    until("P-1 in PR", 60, || {
+        state_of(&store, "P-1") == ProposalState::InPr
+    });
+    until("P-1 on origin", 60, || {
+        origin_show(&fx, &format!("team-rules/1:{SKILL}")).as_deref() == Some("# Dev team, dated\n")
+    });
+    // `/clear` (auto-clear types it into team leaders), an account switch, a restart or a
+    // promote in place: the leader's claude session is new, its tab's team run is the same.
+    monitor.set_leader(Some("lead-2".into()), Some(TEAM_RUN.into()));
+    lock_within(&store, 15)
+        .update(|f| f.proposals.push(repo_text_on_p1()))
+        .unwrap();
+    until("P-2 taken and settled", 60, || {
+        let f = lock_within(&store, 15).data().clone();
+        f.pr.tried.iter().any(|t| t == "P-2")
+            && !matches!(
+                state_of(&store, "P-2"),
+                ProposalState::Waiting | ProposalState::Applying
+            )
+    });
+    let f = lock_within(&store, 15).data().clone();
+    // AC-M2 / D-WS2-8: P-2 is one more commit of the same run, on a base that holds P-1.
+    assert_eq!(state_of(&store, "P-2"), ProposalState::InPr, "{:?}", f.pr);
+    assert_eq!(
+        f.pr.runs.len(),
+        1,
+        "one branch per team run: {:?}",
+        f.pr.runs
+    );
+    let run = &f.pr.runs[0];
+    assert_eq!(run.run, format!("team:{TEAM_RUN}"));
+    assert_eq!(run.branch, "team-rules/1");
+    let committed: Vec<&str> = run.commits.iter().map(|c| c.proposal.as_str()).collect();
+    assert_eq!(committed, ["P-1", "P-2"]);
+    until("P-2 on origin", 60, || {
+        origin_show(&fx, &format!("team-rules/1:{SKILL}")).as_deref()
+            == Some("# Dev team, dated and kept\n")
+    });
+    assert_eq!(
+        origin_show(&fx, &format!("team-rules/1^:{SKILL}")).as_deref(),
+        Some("# Dev team, dated\n"),
+        "P-2's parent is P-1's commit"
+    );
+    assert!(origin_show(&fx, &format!("team-rules/2:{SKILL}")).is_none());
+    assert_eq!(
+        o.monitor_run_key().as_deref(),
+        Some(format!("team:{TEAM_RUN}").as_str())
+    );
 }
 
 #[test]

@@ -8,7 +8,7 @@
 //! pushed to `team.plugin_branch`: review and merge happen on GitHub. Every step is chosen and
 //! checked by code (USER-13):
 //!
-//! - Which run: [`run_key`] (the watched leader's claude session). Which proposal, when: the
+//! - Which run: [`run_key`] (the watched leader tab's team run id). Which proposal, when: the
 //!   monitor thread takes the oldest waiting text proposal for the repository it has not taken
 //!   before, one at a time, only while the monitor is on ([`next_auto`], [`claim_auto`]); the
 //!   confirm dialog's Approve commits one through the same [`commit`] with the user's approval.
@@ -44,7 +44,7 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, MutexGuard, PoisonError, mpsc};
+use std::sync::{Mutex, MutexGuard, PoisonError, TryLockError, mpsc};
 use std::time::Duration;
 
 use vr_git_write::{Oid, RULES_BRANCH_PREFIX, WorkClone, WriteError};
@@ -161,13 +161,64 @@ impl PrConfig {
     }
 }
 
-/// The team run proposals are committed for (code-chosen): the watched leader's claude
-/// session, else this runtime's start (one run until a leader is known).
-pub fn run_key(leader: Option<&str>, runtime: u64) -> String {
-    match leader {
-        Some(s) if !s.is_empty() => format!("leader:{s}"),
+/// The team run proposals are committed for (code-chosen, USER-13): the watched leader tab's
+/// team run id (`ai::run_record::RunId`), else this runtime's start (one run until a leader tab
+/// is known). The run id, not the leader's claude session, names the run: `/clear`, an account
+/// switch, a restart or a reopened tab gives the leader a new session but keeps its run.
+pub fn run_key(team_run: Option<&str>, runtime: u64) -> String {
+    match team_run {
+        Some(r) if !r.is_empty() => format!("team:{r}"),
         _ => format!("runtime:{runtime:x}"),
     }
+}
+
+/// The key a run was stored under when runs were named by the leader's claude session.
+fn legacy_key(session: &str) -> String {
+    format!("leader:{session}")
+}
+
+/// Gives `run` the open run a store written before runs were named by the team run id keeps
+/// under the watched leader's session (`leader:<session>`), when `run` has no open run of its
+/// own: the branch and pull request of a run in flight across the upgrade take its later
+/// commits. Only the current session's newest open run is taken; true when one was. While a
+/// commit or revert holds the work clone it waits for a later call (false).
+pub fn adopt_legacy(
+    store: &Mutex<MonitorStore>,
+    session: &str,
+    run: &str,
+) -> Result<bool, MonStoreError> {
+    if session.is_empty() || run.is_empty() {
+        return Ok(false);
+    }
+    let legacy = legacy_key(session);
+    let wanted = |f: &MonitorFile| f.pr.open_run(run).is_none() && f.pr.open_run(&legacy).is_some();
+    if !wanted(lock(store).data()) {
+        return Ok(false);
+    }
+    // An approve or revert reads the run's branch under the clone's lock: the key never moves
+    // between its look-up and its record.
+    let _held = match WORK_LOCK.try_lock() {
+        Ok(g) => g,
+        Err(TryLockError::Poisoned(p)) => p.into_inner(),
+        Err(TryLockError::WouldBlock) => return Ok(false),
+    };
+    let mut took = false;
+    update(store, |f| {
+        took = false;
+        if f.pr.open_run(run).is_some() {
+            return;
+        }
+        if let Some(r) =
+            f.pr.runs
+                .iter_mut()
+                .rev()
+                .find(|r| r.run == legacy && r.state == PrRunState::Open)
+        {
+            r.run = run.to_owned();
+            took = true;
+        }
+    })?;
+    Ok(took)
 }
 
 // ---------------------------------------------------------------- notes

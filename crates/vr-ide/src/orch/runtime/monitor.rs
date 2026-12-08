@@ -28,10 +28,11 @@
 //!   takes the next accepted text proposal for the plugin repository (`mon_pr::next_auto`,
 //!   claimed `applying` in one store write) and commits it to its run's branch on a thread of
 //!   its own (`mon_pr::commit`), one at a time; the tick never waits for git, the check or gh,
-//!   and the commit's notices come back on a later tick. The run is the watched leader's
-//!   session; until a leader is known the lane takes nothing (one branch per team run). A
-//!   commit a quit or a crash cut short leaves its proposal `applying`: the next start's Owner
-//!   store open gives it `waiting` back (AC-M9).
+//!   and the commit's notices come back on a later tick. The run is the watched leader tab's
+//!   team run id, never its claude session (`/clear` gives the leader a new one); until a leader
+//!   tab is known the lane takes nothing (one branch per team run). A commit a quit or a crash
+//!   cut short leaves its proposal `applying`: the next start's Owner store open gives it
+//!   `waiting` back (AC-M9).
 //!
 //! Every decision here is code (USER-13): when to scan, which run's snapshot a stage reads, the
 //! draft's targets, the identifiers, the reconcile, which proposal is committed and when, and
@@ -115,7 +116,7 @@ pub struct Shared {
     /// The runtime's one Owner store handle, published once the start reconcile ended.
     store: Mutex<Option<Arc<Mutex<MonitorStore>>>>,
     running: AtomicBool,
-    /// This runtime's start: the PR run until a leader is watched ([`run_key_of`]).
+    /// This runtime's start: the PR run until a leader tab's run is known ([`run_key_of`]).
     epoch: u64,
     /// Tests: the next step panics.
     #[cfg(test)]
@@ -133,7 +134,10 @@ struct Taps {
 struct View {
     board: Option<Board>,
     feature: Option<String>,
+    /// The leader tab's claude session id: the transcript collected.
     leader: Option<String>,
+    /// The leader tab's team run id: the PR run its proposals are committed for.
+    run: Option<String>,
 }
 
 fn now_unix() -> i64 {
@@ -270,9 +274,12 @@ impl MonitorLoop {
         mon6_identifiers(repo, lock(&self.shared.view).board.as_ref())
     }
 
-    /// The claude session id of the leader tab (its transcript is collected).
-    pub fn set_leader(&self, session: Option<String>) {
-        lock(&self.shared.view).leader = session;
+    /// The leader tab: its claude session id (its transcript is collected) and its team run id
+    /// (the run its proposals are committed for; it outlives the session).
+    pub fn set_leader(&self, session: Option<String>, run: Option<String>) {
+        let mut v = lock(&self.shared.view);
+        v.leader = session;
+        v.run = run;
     }
 
     /// The team run proposals are committed for now: [`run_key_of`]. The Monitor view's approve
@@ -654,15 +661,25 @@ impl Ctx {
         let Some(cfg) = &self.setup.pr else {
             return;
         };
-        // One branch per team run (D-WS2-8): before the watched leader is known (a restart,
+        // One branch per team run (D-WS2-8): before the leader tab's run is known (a restart,
         // before `set_leader`) a commit could only go to a runtime run beside the leader's.
-        let Some(leader) = lock(&self.shared.view)
-            .leader
-            .clone()
-            .filter(|s| !s.is_empty())
-        else {
+        let (session, team_run) = {
+            let v = lock(&self.shared.view);
+            (v.leader.clone(), v.run.clone())
+        };
+        let Some(team_run) = team_run.filter(|r| !r.is_empty()) else {
             return;
         };
+        let run = mon_pr::run_key(Some(&team_run), self.shared.epoch);
+        if let Some(s) = session.filter(|s| !lane.legacy_refused.contains(s))
+            && let Err(e) = mon_pr::adopt_legacy(&self.store, &s, &run)
+        {
+            // Told once per session: a store that refuses writes is not asked every tick.
+            self.shared.notice(format!(
+                "monitor: the open branch of the leader's earlier session was not taken over ({e})"
+            ));
+            lane.legacy_refused.insert(s);
+        }
         let picked = {
             let g = lock(&self.store);
             let f = g.data();
@@ -697,7 +714,7 @@ impl Ctx {
         let input = LaneInput {
             cfg: cfg.clone(),
             store: Arc::clone(&self.store),
-            run: mon_pr::run_key(Some(&leader), self.shared.epoch),
+            run,
             identifiers: self.identifiers(),
             rules,
             scratch: self.setup.state.join(TEAM_DIR),
@@ -761,12 +778,12 @@ impl Ctx {
     }
 }
 
-/// The team run of the view's approve and revert (code-chosen): the watched leader's claude
-/// session, else this runtime's start (`mon_pr::run_key`). The PR lane commits only once a
-/// leader is known.
+/// The team run of the view's approve and revert (code-chosen): the watched leader tab's team
+/// run id, else this runtime's start (`mon_pr::run_key`). The PR lane commits only once a
+/// leader tab's run is known.
 fn run_key_of(shared: &Shared) -> String {
-    let leader = lock(&shared.view).leader.clone();
-    mon_pr::run_key(leader.as_deref(), shared.epoch)
+    let run = lock(&shared.view).run.clone();
+    mon_pr::run_key(run.as_deref(), shared.epoch)
 }
 
 /// The PR lane's state on the monitor thread.
@@ -776,6 +793,8 @@ struct PrLane {
     job: Option<LaneJob>,
     /// Proposals whose claim the store refused this runtime: not asked again every tick.
     refused: BTreeSet<String>,
+    /// Leader sessions whose legacy run the store refused to hand over: not asked again.
+    legacy_refused: BTreeSet<String>,
 }
 
 /// One automatic commit on its own thread.
