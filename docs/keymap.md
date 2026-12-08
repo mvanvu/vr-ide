@@ -135,8 +135,9 @@ under 60 columns wide the panel is shown at the bottom.
 | `explorer.copy` | Explorer: Copy | `ctrl+c` |
 | `explorer.cut` | Explorer: Cut | `ctrl+x` |
 | `explorer.paste` | Explorer: Paste | `ctrl+v` |
-| `explorer.search_folder` | Explorer: Search in Folder | (unbound; the right-click menu of a folder or root row) the find box in Project scope limited to the folder under the cursor |
-| `explorer.replace_folder` | Explorer: Replace in Folder | (unbound; same menu) as above with the replace row |
+| `explorer.search_folder` | Explorer: Search in Folder | `ctrl+shift+s` while the explorer has the keys (global: Save As), also the right-click menu of a folder or root row: the find box in Project scope limited to the folder under the cursor, a file row's own folder |
+| `explorer.replace_folder` | Explorer: Replace in Folder | `ctrl+shift+r` while the explorer has the keys (global: Replace in Workspace Folder), same menu: as above with the replace row |
+| `explorer.goto_file` | Explorer: Go to File in Folder | `space` `space` while the explorer has the keys (built in like the reading editor's, not a keymap binding; a single `space` does nothing): Go to File listing only the files under the folder under the cursor, a file row's own folder; in `--tui` without the kitty protocol use f1 (the palette lists all three) |
 
 ### `[ai]`
 

@@ -130,8 +130,18 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App, theme: &Theme) {
         .title(format!(
             " {} ",
             match p.mode {
-                PaletteMode::Commands => i18n::t(lang, "palette.title_commands"),
-                PaletteMode::Files => i18n::t(lang, "palette.title_files"),
+                PaletteMode::Commands => i18n::t(lang, "palette.title_commands").to_string(),
+                PaletteMode::Files => match &p.files_folder {
+                    Some(f) => {
+                        let name = f.file_name().map_or_else(
+                            || f.to_string_lossy().into_owned(),
+                            |n| n.to_string_lossy().into_owned(),
+                        );
+                        let name = crate::ui::safe_text::sanitize(&name);
+                        i18n::tf(lang, "palette.title_files_in", &[("folder", &name)])
+                    }
+                    None => i18n::t(lang, "palette.title_files").to_string(),
+                },
             }
         ))
         .style(theme.popup)

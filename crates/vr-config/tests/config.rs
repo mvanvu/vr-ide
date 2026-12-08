@@ -90,6 +90,8 @@ const KEYSET_V2: &[(&str, &str, &str)] = &[
     ("explorer", "delete", "explorer.delete"),
     ("explorer", "ctrl+c", "explorer.copy"),
     ("explorer", "ctrl+x", "explorer.cut"),
+    ("explorer", "ctrl+shift+s", "explorer.search_folder"),
+    ("explorer", "ctrl+shift+r", "explorer.replace_folder"),
     ("explorer", "ctrl+v", "explorer.paste"),
 ];
 
@@ -143,6 +145,9 @@ const KNOWN: &[&str] = &[
     "explorer.move",
     "explorer.delete",
     "explorer.toggle_ignored",
+    "explorer.search_folder",
+    "explorer.replace_folder",
+    "explorer.goto_file",
     "explorer.toggle_hidden",
     "file.goto",
     "find.open",

@@ -98,6 +98,7 @@ pub const COMMANDS: &[(&str, Where)] = &[
     ("explorer.toggle_hidden", Placed),
     ("explorer.toggle_ignored", Placed),
     ("explorer.search_folder", Placed),
+    ("explorer.goto_file", Placed),
     ("explorer.replace_folder", LocalOnly("Replace in folder")),
     ("find.open", Any),
     ("find.next", Any),
