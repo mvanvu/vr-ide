@@ -226,3 +226,4 @@
 | GF18 | GATE-WS2G failures: fmt, clippy, 6 pending title snapshots, completion prefix after scrub, newest trust + place markers, dracula picked contrast, bordered/strip colours, vr-window meet fill, builds release-helper test | be | — | ws2g-int | gate-fix | BASE, COST, USER-20, USER-21 | targeted tests; gate rerun | done (master 2e31b56) | 0 |
 - 14:49 GATE-WS2G QC_FAIL on 503e708 (13 lib, 1 vr-window, 1 vr-remote, fmt, clippy; e2e incl. sshd pass; private-term grep 0). 61 title-only snapshots committed 8f869d2. GF18 (opus) fixes on ws2g-int.
 - 15:20 GATE-WS2G rerun 1 QC_PASS on 9263825 (+ w1 style snapshots d30e621; one flaky pty test passed on rerun). Merged team/ws2g → master 2e31b56.
+- 15:20 pushed master 276914b; worktrees ws2g-int, ws2-calnav, ws2-scrub removed. Run complete; final report sent.
