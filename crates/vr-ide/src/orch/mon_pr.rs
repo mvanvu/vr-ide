@@ -173,13 +173,15 @@ pub fn run_key(team_run: Option<&str>) -> String {
 }
 
 /// The key while no leader tab's team run is known (the tab closed, or restarting): nothing is
-/// committed under it ([`current`] refuses), so a commit never opens a branch beside its run's
-/// or lands on another run's; the proposal waits until the run is known again.
+/// committed under it ([`validate_for_pr`] and [`commit`] refuse it before any git call), so a
+/// commit never opens a branch beside its run's or lands on another run's; the proposal waits
+/// until the run is known again.
 pub const NO_RUN: &str = "";
 
-/// Why a commit under [`NO_RUN`] was refused (inside `mon_pr.not_committed`).
-const NO_RUN_TEXT: &str = "no team leader tab is open, so its run's branch is not known; \
-                           it waits until the leader tab is back";
+/// The notice of a commit of `id` refused under [`NO_RUN`].
+fn no_run(lang: Lang, id: &str) -> String {
+    i18n::tf(lang, "mon_pr.no_run", &[("id", &id)])
+}
 
 /// The key a run was stored under when runs were named by the leader's claude session.
 fn legacy_key(session: &str) -> String {
@@ -666,17 +668,13 @@ fn repair_branch(
 
 /// The base of the next commit of `run`: its open branch (when GitHub does not say the pull
 /// request was merged or closed; one that was is closed in the store here), else
-/// `origin/<branch>` fetched now. Refused under [`NO_RUN`]: the run's open branch cannot be
-/// found, and a new one would be a second branch and pull request of the same team run.
+/// `origin/<branch>` fetched now.
 fn current(
     cfg: &PrConfig,
     store: &Mutex<MonitorStore>,
     run: &str,
     work: &WorkClone,
 ) -> Result<Base, String> {
-    if run == NO_RUN {
-        return Err(NO_RUN_TEXT.to_owned());
-    }
     let open = lock(store).data().pr.open_run(run).cloned();
     if let Some(r) = open {
         if gh_state(cfg, &r) != Some(true) {
@@ -734,21 +732,26 @@ fn load(work: &WorkClone, at: &Oid, targets: &[String]) -> Result<TreeBase, Stri
 
 /// The base the next commit of `run` lands on, read for `proposal`'s targets, and the
 /// validation of `proposal` on it with destination D1: the check before the confirm dialog,
-/// so the dialog's blobs are the ones the commit replaces.
+/// so the dialog's blobs are the ones the commit replaces. Refused under [`NO_RUN`]: the run's
+/// branch is not known, and a new one would be a second branch of the same team run.
 pub fn validate_for_pr(
     cfg: &PrConfig,
     store: &Mutex<MonitorStore>,
     run: &str,
     proposal: &Proposal,
     ctx: &ProposalContext<'_>,
+    lang: Lang,
 ) -> Result<Result<Validated, Reject>, String> {
+    if run == NO_RUN {
+        return Err(no_run(lang, &proposal.id));
+    }
     let _held = lock(&WORK_LOCK);
     let work = mon_apply::open_work(&cfg.work).map_err(|kind| {
         mon_apply::Notice {
             proposal: proposal.id.clone(),
             kind,
         }
-        .text(Lang::En)
+        .text(lang)
     })?;
     let base = current(cfg, store, run, &work)?;
     let tree = load(&work, base.commit(), &proposal.targets)?;
@@ -813,6 +816,10 @@ pub fn commit(job: &PrJob<'_>, id: &str, how: How<'_>) -> Vec<PrNote> {
     let back = |to: ProposalState| {
         let _ = update(job.store, |f| set_state(f, id, ProposalState::Applying, to));
     };
+    if job.run == NO_RUN {
+        back(ProposalState::Waiting);
+        return vec![warn(no_run(lang, id))];
+    }
     let refused = |error: &str| {
         back(ProposalState::Waiting);
         vec![warn(i18n::tf(

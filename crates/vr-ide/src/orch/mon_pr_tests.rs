@@ -577,7 +577,7 @@ fn the_base_of_an_open_run_is_its_branch_head_not_origin() {
         "Load the profile and the board.",
         "Load the profile, the board and the plan.",
     );
-    let v = validate_for_pr(&fx.cfg(), &fx.store, RUN, &p, &fx.ctx())
+    let v = validate_for_pr(&fx.cfg(), &fx.store, RUN, &p, &fx.ctx(), Lang::En)
         .unwrap()
         .unwrap();
     let head = fx.run(1).head;
@@ -806,7 +806,7 @@ fn a_target_changed_on_origin_makes_the_proposal_stale() {
 #[test]
 fn an_approved_proposal_is_committed_only_as_the_dialog_showed_it() {
     let fx = Fx::new();
-    let v = validate_for_pr(&fx.cfg(), &fx.store, RUN, &p1(), &fx.ctx())
+    let v = validate_for_pr(&fx.cfg(), &fx.store, RUN, &p1(), &fx.ctx(), Lang::En)
         .unwrap()
         .unwrap();
     let approval = UserApproval::from_confirm_dialog(&v.proposal);
@@ -1099,7 +1099,7 @@ fn validation_reads_origin_fetched_right_then() {
         SKILL,
         &SKILL_TEXT.replace("Load the profile.", "Load the board."),
     );
-    let r = validate_for_pr(&fx.cfg(), &fx.store, RUN, &p1(), &fx.ctx()).unwrap();
+    let r = validate_for_pr(&fx.cfg(), &fx.store, RUN, &p1(), &fx.ctx(), Lang::En).unwrap();
     assert!(
         matches!(r, Err(Reject::OldNotOnce { count: 0, .. })),
         "the base is the fetched origin: {r:?}"
@@ -1107,7 +1107,7 @@ fn validation_reads_origin_fetched_right_then() {
     let tip = fx.elsewhere(SKILL, SKILL_TEXT);
     let mut p = p1();
     p.destination = Destination::Override;
-    let v = validate_for_pr(&fx.cfg(), &fx.store, RUN, &p, &fx.ctx())
+    let v = validate_for_pr(&fx.cfg(), &fx.store, RUN, &p, &fx.ctx(), Lang::En)
         .unwrap()
         .unwrap();
     let blob = fx.git(&fx.origin, &["rev-parse", &format!("{tip}:{SKILL}")]);
@@ -1130,14 +1130,14 @@ fn a_symlink_or_a_submodule_on_origin_refuses_the_base() {
     )
     .unwrap();
     fx.elsewhere("README.md", "r\n");
-    let e = validate_for_pr(&fx.cfg(), &fx.store, RUN, &p1(), &fx.ctx()).unwrap_err();
+    let e = validate_for_pr(&fx.cfg(), &fx.store, RUN, &p1(), &fx.ctx(), Lang::En).unwrap_err();
     assert!(e.contains("symbolic link"), "{e}");
     fx.git(&fx.seed, &["rm", "-q", "skills/dev-team/link.md"]);
     let sub = format!("160000,{},vendor/sub", fx.origin_tip());
     fx.git(&fx.seed, &["update-index", "--add", "--cacheinfo", &sub]);
     fx.git(&fx.seed, &["commit", "-q", "-m", "sub"]);
     fx.git(&fx.seed, &["push", "-q", o, "main:main"]);
-    let e = validate_for_pr(&fx.cfg(), &fx.store, RUN, &p1(), &fx.ctx()).unwrap_err();
+    let e = validate_for_pr(&fx.cfg(), &fx.store, RUN, &p1(), &fx.ctx(), Lang::En).unwrap_err();
     assert!(e.contains("submodule"), "{e}");
     assert!(fx.file().pr.runs.is_empty());
 }
@@ -1216,10 +1216,12 @@ fn the_run_is_the_leader_tabs_team_run_else_none() {
 fn without_a_known_team_run_an_approve_commits_nothing_and_the_proposal_waits() {
     let fx = Fx::new();
     fx.add(p1());
-    // The check before the confirm dialog: refused, no branch looked up or opened.
-    let e = validate_for_pr(&fx.cfg(), &fx.store, NO_RUN, &p1(), &fx.ctx())
+    // The check before the confirm dialog: refused in the user's language, no branch looked
+    // up or opened.
+    let e = validate_for_pr(&fx.cfg(), &fx.store, NO_RUN, &p1(), &fx.ctx(), Lang::Vi)
         .expect_err("no run, no base");
-    assert!(e.contains("leader tab"), "{e}");
+    assert_eq!(e, i18n::tf(Lang::Vi, "mon_pr.no_run", &[("id", &"P-1")]));
+    assert!(e.starts_with("Giám sát: ") && e.contains("P-1"), "{e}");
     // The leader tab went away between the check and Approve: the commit is refused too.
     lock(&fx.store)
         .update(|f| set_state(f, "P-1", ProposalState::Waiting, ProposalState::Applying))
@@ -1236,12 +1238,9 @@ fn without_a_known_team_run_an_approve_commits_nothing_and_the_proposal_waits() 
         cancel: &cancel,
     };
     let notes = commit(&job, "P-1", How::Auto(fx.ctx()));
-    assert!(
-        notes
-            .iter()
-            .any(|n| n.warn && n.text.contains("leader tab")),
-        "{notes:?}"
-    );
+    let en = i18n::tf(Lang::En, "mon_pr.no_run", &[("id", &"P-1")]);
+    assert!(en.contains("leader tab") && en != e, "{en}");
+    assert!(notes.iter().any(|n| n.warn && n.text == en), "{notes:?}");
     assert_eq!(fx.state_of("P-1"), ProposalState::Waiting, "it waits");
     let f = fx.file();
     assert!(
