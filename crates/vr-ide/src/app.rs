@@ -1817,8 +1817,9 @@ impl App {
         if matches!(ev.kind, MouseEventKind::Down(_)) {
             self.input_count += 1;
         }
-        // A link stays underlined only while ctrl moves over it (the views set it again).
-        self.links.hover = None;
+        // A link stays underlined only while ctrl moves over it (the views set it again); the
+        // link hook compares a ctrl+press with what the last frame showed.
+        self.links.before = self.links.hover.take();
         self.space_pending = false;
         self.explorer_space_pending = false;
         // The first half of a tab double click lasts until the next mouse event other than a

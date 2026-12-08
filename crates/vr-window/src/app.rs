@@ -411,7 +411,12 @@ impl<H: WindowHandler> ApplicationHandler for Runner<'_, H> {
                     Event::FocusLost
                 });
             }
-            WindowEvent::ModifiersChanged(m) => live.mods = m.state(),
+            WindowEvent::ModifiersChanged(m) => {
+                let old = std::mem::replace(&mut live.mods, m.state());
+                if let Some(ev) = live.mouse.modifiers_changed(old, live.mods) {
+                    live.events.push(Event::Mouse(ev));
+                }
+            }
             // Keys the window was given while focused elsewhere (X11 sends them on focus).
             WindowEvent::KeyboardInput {
                 is_synthetic: true, ..

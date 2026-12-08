@@ -313,6 +313,9 @@ const MARKED: &[(&str, &str, usize)] = &[
     // here (a server session or an ssh tab returns before), and `/proc` gives the foreground
     // program's folder and this machine's name.
     ("links.rs", "local", 7),
+    // FX-L1 (SEC-16): the accounts folder resolved once, so no clicked path inside it is
+    // looked at.
+    ("links.rs", "local-state", 1),
     // local-only (SEC-O13)
     ("orch/mcp.rs", "local-state", 1),
     // local-only (SEC-O13)

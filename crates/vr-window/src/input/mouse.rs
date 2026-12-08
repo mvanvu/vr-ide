@@ -96,6 +96,21 @@ impl MouseInput {
         Some(event(kind, self.cell?, mods))
     }
 
+    /// `ModifiersChanged`: a `Moved` at the pointer's cell when ctrl went down or up with no
+    /// button held, so what ctrl shows under a still pointer (a link's underline and target)
+    /// follows the key and not only the next motion.
+    #[must_use]
+    pub fn modifiers_changed(
+        &self,
+        old: ModifiersState,
+        new: ModifiersState,
+    ) -> Option<MouseEvent> {
+        if old.control_key() == new.control_key() || !self.held.is_empty() {
+            return None;
+        }
+        Some(event(MouseEventKind::Moved, self.cell?, new))
+    }
+
     /// The window lost focus: buttons released elsewhere never reach it, so none count as held.
     pub fn focus_lost(&mut self) {
         self.held.clear();

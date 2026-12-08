@@ -372,8 +372,12 @@ fn a_path_opens_only_as_an_existing_file_under_the_folder() {
     std::os::unix::fs::symlink(outside.path().join("y.rs"), dir.path().join("src/link.rs"))
         .unwrap();
     let base = dir.path();
-    let roots = vec![dir.path().to_path_buf()];
-    let f = |p: &str| links::local_file(Path::new(p), base, &roots);
+    let local = Local {
+        base: base.to_path_buf(),
+        roots: vec![dir.path().to_path_buf()],
+        accounts: Vec::new(),
+    };
+    let f = |p: &str| links::local_file(Path::new(p), &local);
     assert!(f("src/x.rs").is_some());
     assert!(f("./src/../src/x.rs").is_some_and(|p| p == dir.path().join("src/x.rs")));
     assert_eq!(f("src"), None, "a folder");
@@ -395,6 +399,7 @@ fn osc8_links_open_by_scheme() {
     let local = Local {
         base: dir.path().to_path_buf(),
         roots: vec![dir.path().to_path_buf()],
+        accounts: Vec::new(),
     };
     let none = || None;
     let x = dir.path().join("src/x.rs");
@@ -440,6 +445,12 @@ fn an_osc8_hyperlink_in_a_session_opens_its_uri_not_the_text() {
     let mut app = ai_app(dir.path(), g);
     let t = draw(&mut app, 120, 40);
     links::take_opened();
+    click(&mut app, find(&t, "qqqq"), CTRL);
+    assert!(
+        links::take_opened().is_empty(),
+        "the target was not on screen yet"
+    );
+    draw(&mut app, 120, 40);
     click(&mut app, find(&t, "qqqq"), CTRL);
     assert_eq!(links::take_opened(), vec!["https://docs.example/page"]);
 }
@@ -857,4 +868,199 @@ fn a_hovered_target_keeps_its_scheme_and_host_whole_and_cuts_only_the_path() {
 
     let short = "https://a.example/p";
     assert_eq!(links::fit_target(short, 40), short);
+}
+
+// ---- FX-L1: Phase 5 security --------------------------------------------------------------------
+
+/// A `cols` x `rows` grid whose first row shows `text` as an OSC 8 link to `uri`.
+fn disguised(cols: usize, rows: usize, text: &str, uri: &str) -> Grid {
+    let mut g = grid(cols, rows, &[text]);
+    g.hyperlinks = vec![HyperlinkRun {
+        row: 0,
+        start: 0,
+        end: text.len(),
+        uri: uri.into(),
+    }];
+    g
+}
+
+/// CWE-451: the pointer rests on an OSC 8 link drawn as `https://github.com/login`, then ctrl
+/// goes down and clicks with no motion in between (a ctrl press alone moves nothing in
+/// `--tui`): nothing opens and the target is shown. The next ctrl+click, the target on screen,
+/// opens it.
+#[test]
+fn a_disguised_osc8_link_opens_only_after_its_target_was_on_screen() {
+    let dir = tempfile::tempdir().unwrap();
+    let evil = "https://evil.example/login";
+    let mut app = ai_app(
+        dir.path(),
+        disguised(100, 30, "https://github.com/login", evil),
+    );
+    let t = draw(&mut app, 120, 40);
+    let at = find(&t, "github.com");
+    links::take_opened();
+
+    click(&mut app, at, CTRL);
+    assert!(
+        links::take_opened().is_empty(),
+        "a target never shown opened"
+    );
+    let t = draw(&mut app, 120, 40);
+    assert!(
+        on_screen(&t, &format!("→ {evil}")),
+        "the press shows the target"
+    );
+    assert!(underlined(&t, at));
+
+    click(&mut app, at, CTRL);
+    assert_eq!(links::take_opened(), vec![evil]);
+}
+
+/// CWE-451: a ctrl hover whose frame showed the target lets the first ctrl+click open it; a
+/// hover not yet drawn does not, and neither does a shown target that changed since.
+#[test]
+fn a_disguised_osc8_link_opens_at_once_only_when_its_shown_target_is_still_its_own() {
+    let dir = tempfile::tempdir().unwrap();
+    let first = "https://first.example/a";
+    let mut app = ai_app(
+        dir.path(),
+        disguised(100, 30, "https://github.com/login", first),
+    );
+    let t = draw(&mut app, 120, 40);
+    let at = find(&t, "github.com");
+    links::take_opened();
+
+    // Hovered and drawn: the first click opens.
+    mouse(&mut app, MouseEventKind::Moved, at, CTRL);
+    draw(&mut app, 120, 40);
+    click(&mut app, at, CTRL);
+    assert_eq!(links::take_opened(), vec![first]);
+
+    // Hovered, but no frame drew the target before the press.
+    mouse(&mut app, MouseEventKind::Moved, at, CTRL);
+    click(&mut app, at, CTRL);
+    assert!(links::take_opened().is_empty(), "the hover was never drawn");
+
+    // Shown, then the program points the same text elsewhere: shown again, not opened.
+    let t = draw(&mut app, 120, 40);
+    assert!(on_screen(&t, &format!("→ {first}")));
+    let second = "https://second.example/b";
+    app.ai.sessions[0].tab.grid = disguised(100, 30, "https://github.com/login", second);
+    click(&mut app, at, CTRL);
+    assert!(
+        links::take_opened().is_empty(),
+        "the shown target was another"
+    );
+    let t = draw(&mut app, 120, 40);
+    assert!(on_screen(&t, &format!("→ {second}")));
+    click(&mut app, at, CTRL);
+    assert_eq!(links::take_opened(), vec![second]);
+}
+
+/// CWE-451 in a terminal tab, and the swallowed press reaches no selection.
+#[test]
+fn a_disguised_osc8_link_in_a_terminal_needs_its_target_shown() {
+    let dir = tempfile::tempdir().unwrap();
+    let evil = "https://evil.example/t";
+    let mut app = term_fake_app(
+        dir.path(),
+        disguised(80, 9, "https://github.com/login", evil),
+    );
+    let t = draw(&mut app, 80, 24);
+    let at = find(&t, "github.com");
+    links::take_opened();
+    click(&mut app, at, CTRL);
+    assert!(links::take_opened().is_empty());
+    assert!(app.terminal.selection.is_none());
+    let t = draw(&mut app, 80, 24);
+    assert!(on_screen(&t, "→ https://evil.example"));
+    click(&mut app, at, CTRL);
+    assert_eq!(links::take_opened(), vec![evil]);
+}
+
+/// A root holding vr-ide's state folder, an account in it with a credentials file, and
+/// `src/x.rs`; returns (project, state folder, the credentials file).
+fn project_with_accounts() -> (tempfile::TempDir, PathBuf, PathBuf) {
+    let dir = project();
+    let state = dir.path().join("state");
+    let account = crate::ai::accounts::accounts_dir(&state).join("work");
+    std::fs::create_dir_all(&account).unwrap();
+    let creds = account.join("creds.json");
+    std::fs::write(&creds, "{\"token\":\"x\"}\n").unwrap();
+    (dir, state, creds)
+}
+
+/// SEC-16: a root that holds the accounts folder never lets a path inside it through, written
+/// plainly, through `..`, through a link or as a `file://` URI; files beside it still open.
+#[test]
+fn no_path_in_the_accounts_folder_resolves_even_under_a_root_that_holds_it() {
+    let (dir, state, creds) = project_with_accounts();
+    std::os::unix::fs::symlink(&creds, dir.path().join("link.json")).unwrap();
+    let accounts = crate::ai::accounts::accounts_dir(&state);
+    let local = Local {
+        base: dir.path().to_path_buf(),
+        roots: vec![dir.path().to_path_buf()],
+        accounts: vec![accounts.clone(), accounts.canonicalize().unwrap()],
+    };
+    let f = |p: &str| links::local_file(Path::new(p), &local);
+    assert!(f("src/x.rs").is_some(), "a file beside the state folder");
+    assert_eq!(f("state/accounts/work/creds.json"), None);
+    assert_eq!(f(&creds.to_string_lossy()), None, "absolute");
+    assert_eq!(
+        f("src/../state/accounts/work/creds.json"),
+        None,
+        "through .."
+    );
+    assert_eq!(f("link.json"), None, "through a link");
+    let uri = LinkTarget::Hyperlink(format!("file://{}", creds.display()));
+    assert_eq!(links::resolve(&uri, Some(&local), || None), None);
+    let path = LinkTarget::Path {
+        path: "state/accounts/work/creds.json".into(),
+        line: Some(1),
+        col: None,
+    };
+    assert_eq!(links::resolve(&path, Some(&local), || None), None);
+}
+
+/// SEC-16 through the panes: a session whose folder holds the state folder neither underlines
+/// nor opens an account's file (path:line or OSC 8 file://); a terminal tab neither.
+#[test]
+fn ctrl_hover_and_click_never_reach_an_accounts_file() {
+    let (dir, state, creds) = project_with_accounts();
+    let row0 = "state/accounts/work/creds.json:1";
+    let mut g = grid(100, 30, &[row0, "see src/x.rs:3", "open creds"]);
+    g.hyperlinks = vec![HyperlinkRun {
+        row: 2,
+        start: 5,
+        end: 10,
+        uri: format!("file://{}", creds.display()),
+    }];
+    let mut app = ai_app(dir.path(), g);
+    app.ai.state_dir = Some(state.clone());
+    let t = draw(&mut app, 120, 40);
+    let docs = app.docs.len();
+    let path_at = find(&t, "creds.json:1");
+    let uri_at = find(&t, "creds");
+
+    mouse(&mut app, MouseEventKind::Moved, find(&t, "x.rs:3"), CTRL);
+    assert!(app.links.hover.is_some(), "a file beside it is a link");
+    for at in [path_at, uri_at] {
+        mouse(&mut app, MouseEventKind::Moved, at, CTRL);
+        assert!(app.links.hover.is_none(), "an account file underlined");
+        draw(&mut app, 120, 40);
+        click(&mut app, at, CTRL);
+        draw(&mut app, 120, 40);
+        click(&mut app, at, CTRL);
+        assert_eq!(app.docs.len(), docs, "an account file opened");
+    }
+
+    let mut app = term_fake_app(dir.path(), grid(80, 9, &[row0]));
+    app.ai.state_dir = Some(state);
+    let t = draw(&mut app, 80, 24);
+    let docs = app.docs.len();
+    let at = find(&t, "creds.json:1");
+    mouse(&mut app, MouseEventKind::Moved, at, CTRL);
+    assert!(app.links.hover.is_none());
+    click(&mut app, at, CTRL);
+    assert_eq!(app.docs.len(), docs);
 }

@@ -13,12 +13,15 @@
 //!   machine; relative paths start in the folder of the foreground program of the terminal (the
 //!   shell, or the program it runs); a session on an SSH place, a terminal running an ssh session, or a
 //!   terminal whose foreground program is a remote login (`ssh`, `mosh`, ...) never opens a path
-//!   locally (AC-L3, AC-L4).
+//!   locally (AC-L3, AC-L4); nothing inside the AI accounts folder is looked at, underlined or
+//!   opened, whatever folder the pane has (SEC-16).
 //!
 //! With ctrl held, the link under the pointer is underlined (AC-L5), and an OSC 8 link whose
 //! target is not its visible text shows the target over the grid's edge row (the scheme and host
-//! whole, only the path shortened), so a link drawn as one address never opens another one
-//! unseen.
+//! whole, only the path shortened). Such a link opens only when a frame already showed that
+//! target: a ctrl+click on it otherwise shows the target and opens nothing, and the next one
+//! opens it. A ctrl press alone gives no pointer event in `--tui` (and the window sends one only
+//! when it learns of the press), so a link drawn as one address never opens another one unseen.
 
 use std::ffi::OsString;
 use std::os::unix::ffi::OsStringExt;
@@ -52,6 +55,9 @@ pub struct Links {
     pub(crate) pressed: Option<Pane>,
     /// The link under the pointer while ctrl is held.
     pub(crate) hover: Option<Hover>,
+    /// `hover` as it was before the mouse event being handled (`App::route_mouse` moves it
+    /// here): what the last frame showed, which a ctrl+press compares its link with.
+    pub(crate) before: Option<Hover>,
 }
 
 /// An underlined link: its cells and the text they held, so a screen that changed under a
@@ -62,6 +68,8 @@ pub(crate) struct Hover {
     cells: Vec<(LinkSpan, String)>,
     /// The OSC 8 target when it is not the text drawn: drawn inside the grid by `underline`, scheme and host whole.
     target: Option<String>,
+    /// `underline` drew `target` on the last frame (set by the renderer, which reads `&Links`).
+    drawn: std::cell::Cell<bool>,
 }
 
 impl Hover {
@@ -70,6 +78,11 @@ impl Hover {
         self.cells
             .iter()
             .all(|(s, text)| span_text(grid, s) == *text)
+    }
+
+    /// The same link: the same pane, cells, text and target.
+    fn same(&self, other: &Hover) -> bool {
+        self.pane == other.pane && self.cells == other.cells && self.target == other.target
     }
 }
 
@@ -111,10 +124,18 @@ pub fn mouse(app: &mut App, pane: Pane, ev: &MouseEvent, grid: Rect) -> bool {
     match ev.kind {
         MK::Down(MB::Left) if ctrl => {
             app.links.pressed = None;
-            let Some((open, _)) = hit(app, pane, ev, grid) else {
+            let shown = app.links.before.take();
+            let Some((open, hover)) = hit(app, pane, ev, grid) else {
                 return false;
             };
             app.links.pressed = Some(pane);
+            // A target that differs from the text opens only after a frame showed it for
+            // this very link: this press shows it (and is used up), the next one opens it.
+            let seen = shown.is_some_and(|s| s.drawn.get() && s.same(&hover));
+            if hover.target.is_some() && !seen {
+                app.links.hover = Some(hover);
+                return true;
+            }
             app.links.hover = None;
             run(app, open);
             true
@@ -125,6 +146,8 @@ pub fn mouse(app: &mut App, pane: Pane, ev: &MouseEvent, grid: Rect) -> bool {
             false
         }
         MK::Drag(MB::Left) | MK::Up(MB::Left) if app.links.pressed == Some(pane) => {
+            // A target the press put on screen stays there for the next click.
+            app.links.hover = app.links.before.take();
             if matches!(ev.kind, MK::Up(_)) {
                 app.links.pressed = None;
             }
@@ -153,13 +176,13 @@ pub(crate) fn underline(
     grid: &Grid,
     label: Style,
 ) {
-    let Some(h) = links
-        .hover
-        .as_ref()
-        .filter(|h| h.pane == pane && h.holds(grid))
-    else {
+    let Some(h) = links.hover.as_ref().filter(|h| h.pane == pane) else {
         return;
     };
+    h.drawn.set(false);
+    if !h.holds(grid) {
+        return;
+    }
     let style = Style::new().add_modifier(Modifier::UNDERLINED);
     for (s, _) in &h.cells {
         if s.row >= usize::from(area.height) {
@@ -184,6 +207,7 @@ pub(crate) fn underline(
     );
     let text = format!(" → {shown} ");
     buf.set_stringn(area.x, y, &text, usize::from(area.width), label);
+    h.drawn.set(true);
 }
 
 /// `target` cut to what fits a row of `width` cells beside the " → " marker: the scheme and host
@@ -276,6 +300,7 @@ fn hit(app: &App, pane: Pane, ev: &MouseEvent, area: Rect) -> Option<(Open, Hove
             pane,
             cells,
             target,
+            drawn: std::cell::Cell::new(false),
         },
     ))
 }
@@ -300,6 +325,25 @@ fn span_text(grid: &Grid, s: &LinkSpan) -> String {
 pub(crate) struct Local {
     pub(crate) base: PathBuf,
     pub(crate) roots: Vec<PathBuf>,
+    /// The AI accounts folder as written and as resolved: no path under it is looked at, even
+    /// under a root that holds it (`$HOME`) (SEC-16).
+    pub(crate) accounts: Vec<PathBuf>,
+}
+
+/// The accounts folder of the window's state folder (the one `slash::in_accounts` guards), as
+/// written and, when it exists, as resolved.
+fn accounts_of(app: &App) -> Vec<PathBuf> {
+    let state = app
+        .ai
+        .state_dir
+        .clone()
+        .unwrap_or_else(vr_config::state_dir);
+    let dir = lexical(&crate::ai::accounts::accounts_dir(&state));
+    // place: local-state (vr-ide's own accounts folder, resolved, never entered)
+    let real = dir.canonicalize().ok();
+    let mut out = vec![dir];
+    out.extend(real);
+    out
 }
 
 fn local_of(app: &App, pane: Pane) -> Option<Local> {
@@ -331,7 +375,11 @@ fn local_of(app: &App, pane: Pane) -> Option<Local> {
                     .or_else(|| tab.cwd.clone())
                     .or_else(|| roots.first().cloned())?,
             };
-            Some(Local { base, roots })
+            Some(Local {
+                base,
+                roots,
+                accounts: accounts_of(app),
+            })
         }
         Pane::Ai => {
             let s = app.ai.active_session()?;
@@ -341,6 +389,7 @@ fn local_of(app: &App, pane: Pane) -> Option<Local> {
             Some(Local {
                 base: s.root.clone(),
                 roots: vec![s.root.clone()],
+                accounts: accounts_of(app),
             })
         }
     }
@@ -361,8 +410,7 @@ pub(crate) fn resolve(
                 return Some(Open::Url(uri.clone()));
             }
             let path = file_uri_path(uri, host)?;
-            let local = local?;
-            let path = local_file(&path, &local.base, &local.roots)?;
+            let path = local_file(&path, local?)?;
             Some(Open::File {
                 path,
                 line: None,
@@ -370,8 +418,7 @@ pub(crate) fn resolve(
             })
         }
         LinkTarget::Path { path, line, col } => {
-            let local = local?;
-            let path = local_file(Path::new(path), &local.base, &local.roots)?;
+            let path = local_file(Path::new(path), local?)?;
             Some(Open::File {
                 path,
                 line: *line,
@@ -471,26 +518,37 @@ fn percent_decode(s: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// `raw` (relative to `base` unless absolute) when it is an existing regular file whose real
-/// path is under the real path of one of `roots`. Returns the path as written, cleaned of `.`
-/// and `..`, when that names the same file, else the real path: what opens is always the file
-/// that was checked. `~` is not expanded.
-pub(crate) fn local_file(raw: &Path, base: &Path, roots: &[PathBuf]) -> Option<PathBuf> {
+/// `raw` (relative to `local.base` unless absolute) when it is an existing regular file whose
+/// real path is under the real path of one of `local.roots` and not in the accounts folder.
+/// Returns the path as written, cleaned of `.` and `..`, when that names the same file, else
+/// the real path: what opens is always the file that was checked. `~` is not expanded.
+pub(crate) fn local_file(raw: &Path, local: &Local) -> Option<PathBuf> {
     if raw.as_os_str().is_empty() || raw.starts_with("~") {
         return None;
     }
     let joined = if raw.is_absolute() {
         raw.to_path_buf()
     } else {
-        base.join(raw)
+        local.base.join(raw)
     };
+    let private = |p: &Path| local.accounts.iter().any(|a| p.starts_with(a));
+    // A path written into the accounts folder is refused before the disk is asked anything.
+    let clean = lexical(&joined);
+    if private(&clean) {
+        return None;
+    }
     // place: local (only a pane whose program runs here has a `Local`)
     let real = std::fs::canonicalize(&joined).ok()?;
+    // A link or `..` that leads into it: refused before the file itself is looked at.
+    if private(&real) {
+        return None;
+    }
     // place: local (the file just resolved on this disk)
     if !std::fs::metadata(&real).ok()?.is_file() {
         return None;
     }
-    let inside = roots
+    let inside = local
+        .roots
         .iter()
         // place: local (the pane's folders on this disk)
         .filter_map(|r| std::fs::canonicalize(r).ok())
@@ -498,7 +556,6 @@ pub(crate) fn local_file(raw: &Path, base: &Path, roots: &[PathBuf]) -> Option<P
     if !inside {
         return None;
     }
-    let clean = lexical(&joined);
     // place: local (the same file, written as the user wrote it)
     if std::fs::canonicalize(&clean).ok().as_ref() == Some(&real) {
         Some(clean)
@@ -534,6 +591,11 @@ fn run(app: &mut App, open: Open) {
     match open {
         Open::Url(url) => open_url(app, &url),
         Open::File { path, line, col } => {
+            // The W1 guard as well: `resolve` already refused it, this keeps any later caller
+            // of `run` from opening an account's files (SEC-16).
+            if crate::commands::slash::in_accounts(app, &path) {
+                return;
+            }
             if let Err(e) = app.open_path(&path) {
                 app.error(e.to_string());
                 return;
