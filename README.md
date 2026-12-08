@@ -123,7 +123,11 @@ The package installs `/usr/bin/vr-ide`, `/usr/bin/vr-ide-update`, the remote hel
 `/usr/share/vr-ide/server/` (uploaded to a server when you open an
 [SSH workspace](#remote-workspace-over-ssh)), an app-menu entry and icon, this README under
 `/usr/share/doc/vr-ide/`, the release key as `/usr/share/keyrings/vr-ide.gpg` and the apt source
-`/etc/apt/sources.list.d/vr-ide.sources` (see Update). It starts no service. Start vr-ide from the
+`/etc/apt/sources.list.d/vr-ide.sources` (see Update). It starts no service. Everything vr-ide
+itself needs is in the package (the helpers for x86_64 and aarch64 servers, the syntax grammars
+compiled into the binary); apt adds only the window libraries a desktop already has and, as
+recommended packages, `git`, `openssh-client`, `fonts-dejavu-core` and `xdg-utils`
+(`packaging/get/RELEASING.md` lists them). Start vr-ide from the
 app menu or with `vr-ide`. If you ran `vr-ide --install-desktop` before, run
 `vr-ide --uninstall-desktop` once so the menu starts the packaged vr-ide; if you installed it from
 source before, run `cargo uninstall vr-ide` so the `vr-ide` in `~/.cargo/bin` does not come first
@@ -167,15 +171,21 @@ stay; delete them yourself if you want them gone.
 
 ### From source
 
-Needs Rust and git ([Requirements](#requirements)). With
-[zig](https://ziglang.org/download/) and `cargo-zigbuild` (`cargo install --locked cargo-zigbuild`)
-on your `PATH`, `scripts/install.sh` also builds the remote helper for SSH workspaces. Without
-them it installs the app alone, and the app downloads the helper of its own version from that
-version's GitHub release on the first SSH connect, checked against the SHA-256 built into it. That
-works for a released version: each release records its helpers' hashes on `master`
-(`crates/vr-remote/server-release.toml`), so a checkout of `master` taken after a release and
-before the next version bump has them, while the release tag itself and an unreleased version do
-not (see [Remote workspace over SSH](#remote-workspace-over-ssh)):
+Needs Rust and git ([Requirements](#requirements)), `curl` or `wget`, `dpkg-deb` or `ar`
+(binutils), and `tar` with `xz` (all present on Ubuntu with Rust installed). You do not need zig,
+`cargo-zigbuild` or any musl target. `scripts/install.sh` installs the app together with the
+remote helpers for SSH workspaces (`vr-server` for x86_64 and aarch64 servers): the prebuilt
+helpers of this version's GitHub release, fetched over HTTPS before the build and kept only when
+their size and SHA-256 equal the values pinned in `crates/vr-remote/server-release.toml`. It
+downloads the release's `.deb` (checked against the release's `SHA256SUMS`) and reads the helpers
+out of it with `dpkg-deb` (or `ar` and `tar`), without installing the package; a helper the `.deb`
+does not carry is downloaded as the release file `vr-server-<triple>`, and one the release carries
+nowhere is skipped with a warning. A failed download or a mismatch stops the script before
+anything is installed, with the reason.
+Each release records its helpers' pins on `master`, so a checkout of `master` taken after a
+release and before the next version bump has them; the release tag itself and an unreleased
+version do not, and the script then stops and names the choices (see
+[Remote workspace over SSH](#remote-workspace-over-ssh)):
 
 ```
 git clone https://github.com/mvanvu/vr-ide.git
@@ -187,6 +197,24 @@ It never uses `sudo`. The binary is installed to `~/.cargo/bin/vr-ide` (or `$CAR
 it is on your `PATH` when `cargo` is, and the helpers to `~/.cargo/share/vr-ide/server/`. To install
 somewhere else, add `--root <dir>`: the binary lands in `<dir>/bin/vr-ide` and you add that `bin`
 folder to your `PATH`. `cargo install --path crates/vr-ide` installs the app alone.
+
+Options:
+
+- `--build-helpers` builds the helpers here with `scripts/build-server.sh` instead of using the
+  prebuilt ones. It needs [zig](https://ziglang.org/download/), `cargo-zigbuild`
+  (`cargo install --locked cargo-zigbuild`) and the two musl targets, so it is meant for
+  maintainers. With zig and `cargo-zigbuild` on your `PATH` the script also builds them by itself
+  when this version has no published helpers, or when the helper's sources differ from the release
+  tag `v<version>` or that cannot be told (no git checkout, no tag, a `Cargo.toml` it cannot
+  read). The sources are vr-server and the workspace crates it uses (found from the `Cargo.toml`
+  files, without their `tests/`, `benches/` and `examples/`), `Cargo.lock`, `Cargo.toml` and
+  `rust-toolchain.toml`, working tree included. Without zig in that last case it installs the release
+  helpers with a warning that they may be older than the app. When the version has no published
+  helpers, a `dist/` that already passes `scripts/build-server.sh --check` is used as is.
+- `--without-helpers` installs the app alone. On the first SSH connect the app then tries to
+  download the release file `vr-server-<triple>` of its version (setting
+  `remote.helper_download`); a release without those files (v0.1.0 has the helpers only in its
+  `.deb`) and an unreleased version leave SSH workspaces unable to connect.
 
 Build without installing:
 

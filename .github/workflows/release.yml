@@ -17,7 +17,8 @@ name: release
 # equal the values compiled into the app, so no checksum file is published for
 # them. After the release is out, record-manifest commits the helpers' release
 # manifest (crates/vr-remote/server-release.toml) to master, so from-source
-# builds of this version can download them too (D229).
+# builds of this version can download them too (D229): scripts/install.sh
+# installs these assets beside the app it builds, checked against those pins.
 #
 # Needs the secret APT_GPG_PRIVATE_KEY (armored secret key whose fingerprint
 # matches packaging/apt/vr-ide.asc) and, if that key has one,
