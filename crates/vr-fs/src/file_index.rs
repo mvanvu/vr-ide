@@ -132,6 +132,27 @@ impl FileIndex {
     /// in the query makes it case-sensitive. An empty query lists files in
     /// path order with score 0.
     pub fn query(&self, q: &str, limit: usize) -> Vec<(PathBuf, u32, Vec<u32>)> {
+        self.query_in(q, limit, None)
+    }
+
+    /// The path as listed of `folder` (an absolute folder of one of the roots), `None` when it is
+    /// under none of them. A root itself is the empty prefix.
+    pub fn shown_prefix(&self, folder: &Path) -> Option<PathBuf> {
+        if self.roots.len() > 1 {
+            return self.roots.iter().find_map(|(root, name)| {
+                folder.strip_prefix(root).ok().map(|rest| Path::new(name).join(rest))
+            });
+        }
+        folder.strip_prefix(&self.root).ok().map(Path::to_path_buf)
+    }
+
+    /// [`query`](Self::query) over the files under `prefix` only (a [`shown_prefix`](Self::shown_prefix)).
+    pub fn query_in(
+        &self,
+        q: &str,
+        limit: usize,
+        prefix: Option<&Path>,
+    ) -> Vec<(PathBuf, u32, Vec<u32>)> {
         // nucleo folds diacritics in the haystack only, so fold the needle the same way (and
         // drop the combining marks of decomposed input).
         let needle: String = q
@@ -146,6 +167,7 @@ impl FileIndex {
             return self
                 .files
                 .iter()
+                .filter(|p| prefix.is_none_or(|x| p.starts_with(x)))
                 .take(limit)
                 .map(|p| (p.clone(), 0, Vec::new()))
                 .collect();
@@ -164,6 +186,9 @@ impl FileIndex {
         let mut fold_buf = String::new();
         let mut hits: Vec<(usize, u32, Vec<u32>)> = Vec::new();
         for (i, path) in self.files.iter().enumerate() {
+            if prefix.is_some_and(|x| !path.starts_with(x)) {
+                continue;
+            }
             let raw = path.to_string_lossy();
             // An ASCII path folds to itself, so only the others need the shared buffer.
             let text: &str = if raw.is_ascii() {
@@ -371,6 +396,29 @@ fn vietnamese_base(c: char) -> Option<char> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn query_in_lists_only_files_under_the_folder() {
+        let idx = FileIndex::from_paths(
+            "/w",
+            ["src/a.rs", "src/sub/b.rs", "srcx/c.rs", "top.rs"]
+                .map(PathBuf::from)
+                .to_vec(),
+        );
+        let prefix = idx.shown_prefix(Path::new("/w/src")).unwrap();
+        let names = |q: &str| -> Vec<String> {
+            idx.query_in(q, 50, Some(&prefix))
+                .into_iter()
+                .map(|(p, _, _)| p.to_string_lossy().into_owned())
+                .collect()
+        };
+        assert_eq!(names(""), ["src/a.rs", "src/sub/b.rs"]);
+        assert_eq!(names("rs"), ["src/a.rs", "src/sub/b.rs"]);
+        assert!(names("c.rs").is_empty());
+        assert_eq!(idx.shown_prefix(Path::new("/w")), Some(PathBuf::new()));
+        assert_eq!(idx.shown_prefix(Path::new("/elsewhere")), None);
+        assert_eq!(idx.query_in("", 50, None).len(), 4);
+    }
     use std::fs;
     use std::sync::mpsc;
     use std::time::Duration;

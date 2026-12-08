@@ -25,6 +25,8 @@
 #   - read (normal) mode in the editor: space then space opens Go to File, space then another
 #     key only shows a hint; tab moves the focus to the next part (editor, explorer, terminal;
 #     ctrl+f reaches the find box). Edit mode is ctrl+i (see [editor]);
+#   - the explorer: space then space opens Go to File limited to the folder under the cursor
+#     (explorer.goto_file; f1 reaches it without the keys);
 #   - edit mode: tab indents (shift+tab outdents, below), escape goes back to read mode.
 # Unknown command names are reported in a startup notice; the rest of the file still applies.
 #
@@ -146,6 +148,11 @@
 "ctrl+c" = "explorer.copy"
 "ctrl+x" = "explorer.cut"
 "ctrl+v" = "explorer.paste"
+# Search / replace / Go to File limited to the folder under the cursor (a file: its folder); these
+# two keys win over the global ones only while the explorer has the keys. `space` then `space`
+# is Go to File in that folder (built in like the editor's, not a binding; one space does nothing).
+"ctrl+shift+s" = "explorer.search_folder"
+"ctrl+shift+r" = "explorer.replace_folder"
 
 [palette]
 # Up/down/enter/escape in the palette are built in.
