@@ -9,9 +9,10 @@
 //!
 //! Only an installed vr-ide takes part: the running binary must be at one of the known install
 //! locations ([`locations`]); a build run from a target folder (`cargo run`, tests) is never
-//! redirected. A candidate counts only when it is trusted ([`trusted`]): a regular executable
-//! file owned by root or this user that no one else may write, in a folder owned by root or this
-//! user that no one else may write.
+//! redirected. A candidate counts only when it is trusted ([`trusted`], [`Trust`]): a regular
+//! executable file owned by root or this user that no one else may write, every folder above it
+//! likewise (a sticky folder such as `/tmp` is fine), group write only for the user's private
+//! group. The start execs the checked file through its descriptor, not its path again.
 //!
 //! Three places use it: the start ([`start_target`]: `main` execs the newer install once, with
 //! the same argv, guarded by [`GUARD_ENV`]), "IDE: Reload" ([`reload_target`]: the reload starts
@@ -98,23 +99,124 @@ pub fn is_install_location(
         .any(|p| p == installed || p.canonicalize().is_ok_and(|c| c == installed))
 }
 
-fn safe_owner(m: &std::fs::Metadata, uid: u32) -> bool {
-    (m.uid() == 0 || m.uid() == uid) && m.mode() & 0o022 == 0
+/// Who may have written a file or folder for vr-ide to run what it holds: root or `uid`, and
+/// nobody else — group write counts as the user's own only for the user's private group
+/// (Ubuntu's umask 0002 makes `~/.cargo/bin/vr-ide` 775 in group `<user>`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Trust {
+    pub uid: u32,
+    /// The user's private group, when it is one ([`private_group`]).
+    pub private_gid: Option<u32>,
 }
 
-/// `path` resolved to its file when it is a trusted vr-ide install (see the module docs), with
-/// its [`Stamp`]; `None` for a missing, non-executable or untrusted one.
-pub fn trusted(path: &Path, uid: u32) -> Option<(PathBuf, Stamp)> {
+impl Trust {
+    /// This process's user, its private group read from `/etc/group` and `/etc/passwd`.
+    pub fn current() -> Trust {
+        let uid = rustix::process::getuid().as_raw();
+        let gid = rustix::process::getgid().as_raw();
+        let read = |p: &str| std::fs::read_to_string(p).unwrap_or_default();
+        let private = private_group(&read("/etc/group"), &read("/etc/passwd"), uid, gid);
+        Trust {
+            uid,
+            private_gid: private.then_some(gid),
+        }
+    }
+
+    /// Whether an inode with this owner, group and mode can only have been changed by root or
+    /// the user. Write by others is refused, except on a sticky folder (`/tmp`): there nobody
+    /// may rename or remove what another user owns.
+    pub fn allows(&self, owner: u32, gid: u32, mode: u32, dir: bool) -> bool {
+        if owner != 0 && owner != self.uid {
+            return false;
+        }
+        let sticky = dir && mode & 0o1000 != 0;
+        if mode & 0o002 != 0 && !sticky {
+            return false;
+        }
+        mode & 0o020 == 0 || sticky || self.private_gid == Some(gid)
+    }
+}
+
+/// Whether `gid` is the private group of user `uid` (pure; the texts of `/etc/group` and
+/// `/etc/passwd`): the group is named like the user, lists no members, and no other user has
+/// it as primary group. A user or group not in the files (LDAP, …) is not one: group write
+/// then stays refused.
+pub fn private_group(group: &str, passwd: &str, uid: u32, gid: u32) -> bool {
+    let fields = |l: &str| l.split(':').map(str::to_string).collect::<Vec<_>>();
+    let users: Vec<Vec<String>> = passwd
+        .lines()
+        .map(fields)
+        .filter(|f| f.len() >= 4)
+        .collect();
+    let Some(user) = users.iter().find(|f| f[2] == uid.to_string()) else {
+        return false;
+    };
+    if users
+        .iter()
+        .any(|f| f[2] != uid.to_string() && f[3] == gid.to_string())
+    {
+        return false;
+    }
+    let mut groups = group
+        .lines()
+        .map(fields)
+        .filter(|f| f.len() >= 4 && f[2] == gid.to_string());
+    match (groups.next(), groups.next()) {
+        (Some(g), None) => g[0] == user[0] && g[3].trim().is_empty(),
+        _ => false,
+    }
+}
+
+/// A trusted install: its resolved path, its [`Stamp`] and an `O_PATH` descriptor of the very
+/// file that was checked, which [`exec`] runs (no second path lookup).
+#[derive(Debug)]
+pub struct Found {
+    pub path: PathBuf,
+    pub stamp: Stamp,
+    fd: rustix::fd::OwnedFd,
+}
+
+/// `path` when it is a trusted vr-ide install (see the module docs): every folder from `/` down
+/// to it passes [`Trust::allows`], so no one else can swap a part of the path, then the file is
+/// opened `O_PATH` and checked on that descriptor (a regular file someone may execute, a trusted
+/// owner and mode). `None` for a missing, non-executable or untrusted one.
+pub fn trusted(path: &Path, trust: &Trust) -> Option<Found> {
+    use rustix::fs::{FileType, Mode, OFlags};
     let real = path.canonicalize().ok()?;
-    let m = std::fs::metadata(&real).ok()?;
-    if !m.is_file() || m.mode() & 0o111 == 0 || !safe_owner(&m, uid) {
+    for dir in real.ancestors().skip(1) {
+        let m = std::fs::symlink_metadata(dir).ok()?;
+        if !m.is_dir() || !trust.allows(m.uid(), m.gid(), m.mode(), true) {
+            return None;
+        }
+    }
+    let fd = rustix::fs::open(
+        &real,
+        OFlags::PATH | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+        Mode::empty(),
+    )
+    .ok()?;
+    let st = rustix::fs::fstat(&fd).ok()?;
+    let mode = st.st_mode as u32;
+    if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile
+        || mode & 0o111 == 0
+        || !trust.allows(st.st_uid, st.st_gid, mode, false)
+    {
         return None;
     }
-    let dir = std::fs::metadata(real.parent()?).ok()?;
-    if !dir.is_dir() || !safe_owner(&dir, uid) {
-        return None;
-    }
-    Some((real, Stamp::of(&m)))
+    let stamp = Stamp {
+        dev: st.st_dev as u64,
+        ino: st.st_ino as u64,
+        ctime: (st.st_ctime as i64, st.st_ctime_nsec as i64),
+    };
+    Some(Found {
+        path: real,
+        stamp,
+        fd,
+    })
+}
+
+fn pairs(found: &[Found]) -> Vec<(PathBuf, Stamp)> {
+    found.iter().map(|f| (f.path.clone(), f.stamp)).collect()
 }
 
 /// The candidate installed last: the latest ctime, the first in order on a tie.
@@ -151,15 +253,15 @@ pub fn start_choice(
 }
 
 /// The trusted candidates of the running binary's installed path, in priority order.
-fn candidates(installed: &Path) -> Vec<(PathBuf, Stamp)> {
-    let uid = rustix::process::getuid().as_raw();
+fn candidates(installed: &Path) -> Vec<Found> {
+    let trust = Trust::current();
     locations(
         installed,
         std::env::var_os("CARGO_HOME").as_deref(),
         std::env::var_os("HOME").as_deref(),
     )
     .iter()
-    .filter_map(|p| trusted(p, uid))
+    .filter_map(|p| trusted(p, &trust))
     .collect()
 }
 
@@ -179,57 +281,102 @@ fn running_stamp() -> Option<Stamp> {
 }
 
 /// The start: the newer install `main` execs instead of going on, if any.
-pub fn start_target(prefer: bool) -> Option<PathBuf> {
+pub fn start_target(prefer: bool) -> Option<Found> {
     if !prefer {
         return None;
     }
     let installed = crate::reload::installed_exe().ok()?;
-    start_choice(
+    let found = candidates(&installed);
+    let path = start_choice(
         prefer,
         std::env::var_os(GUARD_ENV).as_deref(),
         std::process::id(),
         installed_location(&installed),
         running_stamp(),
-        &candidates(&installed),
-    )
+        &pairs(&found),
+    )?;
+    found.into_iter().find(|f| f.path == path)
 }
 
-/// Replaces this process with `target`, the same argv and [`GUARD_ENV`] set to this pid. Returns
-/// only when the exec failed.
-pub fn exec(target: &Path, argv0: &OsStr, args: &[OsString]) -> std::io::Error {
-    use std::os::unix::process::CommandExt;
-    std::process::Command::new(target)
-        .arg0(argv0)
-        .args(args)
-        .env(GUARD_ENV, std::process::id().to_string())
-        .exec()
+/// Replaces this process with the checked file of `target` (`execveat` on its `O_PATH`
+/// descriptor, so the file run is the file checked), the same argv, and the environment with
+/// [`GUARD_ENV`] set to this pid. Returns only when the exec failed.
+pub fn exec(target: &Found, argv0: &OsStr, args: &[OsString]) -> std::io::Error {
+    use std::ffi::CString;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::ffi::OsStrExt;
+    let c = |b: &[u8]| CString::new(b).map_err(|_| std::io::ErrorKind::InvalidInput);
+    let argv: Result<Vec<CString>, _> = std::iter::once(argv0)
+        .chain(args.iter().map(OsString::as_os_str))
+        .map(|a| c(a.as_bytes()))
+        .collect();
+    let guard = format!("{GUARD_ENV}={}", std::process::id());
+    let env: Result<Vec<CString>, _> = std::env::vars_os()
+        .filter(|(k, _)| k != GUARD_ENV)
+        .map(|(k, v)| {
+            let mut kv = k.as_bytes().to_vec();
+            kv.push(b'=');
+            kv.extend_from_slice(v.as_bytes());
+            c(kv.as_slice())
+        })
+        .chain([c(guard.as_bytes())])
+        .collect();
+    let (argv, env) = match (argv, env) {
+        (Ok(a), Ok(e)) => (a, e),
+        (Err(k), _) | (_, Err(k)) => return k.into(),
+    };
+    let ptrs = |v: &[CString]| {
+        v.iter()
+            .map(|s| s.as_ptr())
+            .chain([std::ptr::null()])
+            .collect::<Vec<*const libc::c_char>>()
+    };
+    let (argv_p, env_p) = (ptrs(&argv), ptrs(&env));
+    // SAFETY: every pointer is a NUL-terminated string owned by `argv`/`env`, both lists end in
+    // a null pointer and outlive the call; the fd is open. On success the call never returns.
+    unsafe {
+        libc::syscall(
+            libc::SYS_execveat,
+            target.fd.as_raw_fd(),
+            c"".as_ptr(),
+            argv_p.as_ptr(),
+            env_p.as_ptr(),
+            libc::AT_EMPTY_PATH,
+        );
+    }
+    std::io::Error::last_os_error()
 }
 
-/// The binary "IDE: Reload" starts: the newest trusted install when the running binary is an
-/// installed one and `prefer` is on; else `installed` (the running binary's path).
+/// The binary "IDE: Reload" starts: a trusted install made strictly after the file at the
+/// running binary's path (or after the running file itself when that path is gone) when the
+/// running binary is an installed one and `prefer` is on; else `installed` (the running
+/// binary's path), so a reload never moves to an older install.
 pub fn reload_target(prefer: bool, installed: PathBuf) -> PathBuf {
     if !prefer || !installed_location(&installed) {
         return installed;
     }
-    let cands = candidates(&installed);
-    reload_choice(prefer, true, installed, &cands)
+    let base = std::fs::metadata(&installed)
+        .ok()
+        .map(|m| Stamp::of(&m))
+        .or_else(running_stamp);
+    let found = candidates(&installed);
+    reload_choice(prefer, true, installed, base, &pairs(&found))
 }
 
-/// [`reload_target`] without the file system: the latest of `cands` (the installed path first,
-/// so it wins a tie), else `installed`.
+/// [`reload_target`] without the file system: the latest of `cands` when it is another file
+/// installed strictly after `base` (the installed path's file), else `installed`.
 pub fn reload_choice(
     prefer: bool,
     installed_location: bool,
     installed: PathBuf,
+    base: Option<Stamp>,
     cands: &[(PathBuf, Stamp)],
 ) -> PathBuf {
     if !prefer || !installed_location {
         return installed;
     }
-    match pick(cands) {
-        Some((p, _)) => p.clone(),
-        None => installed,
-    }
+    base.and_then(|b| newer_than(&b, cands))
+        .unwrap_or(installed)
 }
 
 /// How often a running vr-ide looks for a newer install (three `stat`s).
@@ -268,7 +415,7 @@ pub fn newer_installed() -> Option<PathBuf> {
     if !installed_location(&installed) {
         return None;
     }
-    newer_than(&running_stamp()?, &candidates(&installed))
+    newer_than(&running_stamp()?, &pairs(&candidates(&installed)))
 }
 
 /// From [`crate::app::App::tick`]: the notice "a newer vr-ide was installed".

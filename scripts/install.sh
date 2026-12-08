@@ -573,7 +573,9 @@ if [ -x "$new" ]; then
         ;;
       *) ! [ "$exe" -ef "$new" ] || continue ;;
     esac
+    # A vr-ide with D-WS2-25 reloads into the newest install; an older one (0.1.0) restarts
+    # its own file, so quitting and starting again is the advice that works for both.
     echo "install: vr-ide is running from $exe (pid ${d##*/}), not the new build: quit it and" \
-      "$how (IDE: Reload there restarts $exe)"
+      "$how (in an older vr-ide, IDE: Reload restarts $exe itself)"
   done
 fi

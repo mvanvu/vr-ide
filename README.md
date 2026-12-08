@@ -266,8 +266,10 @@ vr-ide compares its own file with `/usr/bin/vr-ide` and `~/.cargo/bin/vr-ide` (`
 when set) and, when another of them was installed later (by the file's change time, which dpkg and
 `cargo install` both set at install), starts that one instead with the same arguments. IDE: Reload
 restarts into the newest install, and a running vr-ide shows once "A newer vr-ide was installed"
-when one appears, so a reload applies it with your session kept. Only files owned by root or by
-you that no one else can write, in such folders, count; a build run from a `target` folder or an
+when one appears, so a reload applies it with your session kept. Only a file owned by root or by
+you that no one else can write counts, and every folder above it must be the same (a sticky folder
+such as `/tmp` is fine; group write is fine for your own private group, as umask 0002 gives); it
+never moves to an install older than the running one; a build run from a `target` folder or an
 install under another `--root` is never switched. `prefer_newest_install = false` in
 `settings.toml` turns this off.
 

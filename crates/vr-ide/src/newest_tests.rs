@@ -4,11 +4,11 @@
 
 use std::ffi::OsStr;
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use crate::newest::{self, Stamp, Watch};
+use crate::newest::{self, Stamp, Trust, Watch};
 
 fn st(ino: u64, secs: i64) -> Stamp {
     Stamp {
@@ -98,32 +98,40 @@ fn the_start_execs_once_and_only_from_an_installed_binary() {
 }
 
 #[test]
-fn the_reload_starts_the_newest_install() {
+fn the_reload_starts_only_a_strictly_newer_install() {
     let installed = PathBuf::from(CARGO);
-    let cands = [c(CARGO, 1, 100), c(PKG, 2, 200)];
+    let base = Some(st(1, 100));
+    let choose = |base, cands: &[(PathBuf, Stamp)]| {
+        newest::reload_choice(true, true, installed.clone(), base, cands)
+    };
+    // The package was installed after the running path's file: it is started.
     assert_eq!(
-        newest::reload_choice(true, true, installed.clone(), &cands),
+        choose(base, &[c(CARGO, 1, 100), c(PKG, 2, 200)]),
         PathBuf::from(PKG)
     );
-    let cands = [c(CARGO, 1, 300), c(PKG, 2, 200)];
+    // The installed path is the newest: itself.
     assert_eq!(
-        newest::reload_choice(true, true, installed.clone(), &cands),
+        choose(Some(st(1, 300)), &[c(CARGO, 1, 300), c(PKG, 2, 200)]),
         installed
     );
+    // The installed path is not a candidate (untrusted, or gone for a moment while cargo
+    // renames the new file in) and the other install is older: stay, never move back.
+    assert_eq!(choose(Some(st(1, 300)), &[c(PKG, 2, 200)]), installed);
+    // The same install time: stay.
+    assert_eq!(choose(Some(st(1, 200)), &[c(PKG, 2, 200)]), installed);
+    // Nothing to compare with: stay.
+    assert_eq!(choose(None, &[c(PKG, 2, 200)]), installed);
     // Off, not an install, or nothing trusted: the running binary's path, as before.
     let cands = [c(CARGO, 1, 100), c(PKG, 2, 200)];
     assert_eq!(
-        newest::reload_choice(false, true, installed.clone(), &cands),
+        newest::reload_choice(false, true, installed.clone(), base, &cands),
         installed
     );
     assert_eq!(
-        newest::reload_choice(true, false, installed.clone(), &cands),
+        newest::reload_choice(true, false, installed.clone(), base, &cands),
         installed
     );
-    assert_eq!(
-        newest::reload_choice(true, true, installed.clone(), &[]),
-        installed
-    );
+    assert_eq!(choose(base, &[]), installed);
 }
 
 #[test]
@@ -181,34 +189,112 @@ fn exe(dir: &Path, name: &str, mode: u32) -> PathBuf {
 #[test]
 fn only_trusted_executable_files_are_candidates() {
     let uid = rustix::process::getuid().as_raw();
+    let strict = Trust {
+        uid,
+        private_gid: None,
+    };
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().join("bin");
     fs::create_dir(&dir).unwrap();
     fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
     let good = exe(&dir, "vr-ide", 0o755);
-    let (real, stamp) = newest::trusted(&good, uid).expect("trusted");
-    assert_eq!(real, good.canonicalize().unwrap());
-    assert_eq!(stamp, Stamp::of(&fs::metadata(&good).unwrap()));
+    let f = newest::trusted(&good, &strict).expect("trusted");
+    assert_eq!(f.path, good.canonicalize().unwrap());
+    assert_eq!(f.stamp, Stamp::of(&fs::metadata(&good).unwrap()));
     // A symlink counts as the file it names.
     let link = dir.join("link");
     std::os::unix::fs::symlink(&good, &link).unwrap();
-    assert_eq!(newest::trusted(&link, uid).unwrap().0, real);
+    assert_eq!(newest::trusted(&link, &strict).unwrap().path, f.path);
     // Missing, not executable, writable by others, a folder.
-    assert!(newest::trusted(&dir.join("missing"), uid).is_none());
-    assert!(newest::trusted(&exe(&dir, "plain", 0o644), uid).is_none());
-    assert!(newest::trusted(&exe(&dir, "gw", 0o775), uid).is_none());
-    assert!(newest::trusted(&exe(&dir, "ww", 0o757), uid).is_none());
-    assert!(newest::trusted(&dir, uid).is_none());
+    assert!(newest::trusted(&dir.join("missing"), &strict).is_none());
+    assert!(newest::trusted(&exe(&dir, "plain", 0o644), &strict).is_none());
+    assert!(newest::trusted(&exe(&dir, "ww", 0o757), &strict).is_none());
+    assert!(newest::trusted(&dir, &strict).is_none());
     // Owned by neither root nor the user asking.
     if uid != 0 {
-        assert!(newest::trusted(&good, uid + 1).is_none());
+        let other = Trust {
+            uid: uid + 1,
+            private_gid: None,
+        };
+        assert!(newest::trusted(&good, &other).is_none());
     }
-    // A folder others may write is untrusted, whatever the file.
+    // Group write (umask 0002): accepted only when the file's group is the user's private
+    // group, refused for a shared group.
+    let gw = exe(&dir, "gw", 0o775);
+    let gid = fs::metadata(&gw).unwrap().gid();
+    let private = Trust {
+        uid,
+        private_gid: Some(gid),
+    };
+    assert!(newest::trusted(&gw, &private).is_some());
+    assert!(newest::trusted(&gw, &strict).is_none(), "a shared group");
+    let other_group = Trust {
+        uid,
+        private_gid: Some(gid.wrapping_add(1)),
+    };
+    assert!(newest::trusted(&gw, &other_group).is_none());
+    // Other write is refused even in the private group.
+    assert!(newest::trusted(&exe(&dir, "ow", 0o777), &private).is_none());
+    // Any folder above the file counts, not only its own: a folder others may write (without
+    // the sticky bit) anywhere up the path is untrusted, whatever the file.
     let open = tmp.path().join("open");
-    fs::create_dir(&open).unwrap();
-    let inside = exe(&open, "vr-ide", 0o755);
+    let deep = open.join("cargo/bin");
+    fs::create_dir_all(&deep).unwrap();
+    let inside = exe(&deep, "vr-ide", 0o755);
     fs::set_permissions(&open, fs::Permissions::from_mode(0o777)).unwrap();
-    assert!(newest::trusted(&inside, uid).is_none());
+    assert!(newest::trusted(&inside, &strict).is_none());
+    // With the sticky bit (as /tmp) nobody may swap what the user owns: trusted.
+    fs::set_permissions(&open, fs::Permissions::from_mode(0o1777)).unwrap();
+    assert!(newest::trusted(&inside, &strict).is_some());
+    // A group-writable folder above: only for the private group.
+    fs::set_permissions(&open, fs::Permissions::from_mode(0o775)).unwrap();
+    assert!(newest::trusted(&inside, &strict).is_none());
+    assert!(newest::trusted(&inside, &private).is_some());
+}
+
+#[test]
+fn the_private_group_is_named_like_the_user_and_has_no_one_else() {
+    let passwd = "root:x:0:0:root:/root:/bin/bash\nvu:x:1000:1000::/home/vu:/bin/bash\n\
+                  ann:x:1001:100::/home/ann:/bin/sh\n";
+    let group = "root:x:0:\nusers:x:100:vu,ann\nvu:x:1000:\nshared:x:1002:\n";
+    assert!(newest::private_group(group, passwd, 1000, 1000));
+    // A group with members, or one named otherwise, is shared.
+    assert!(!newest::private_group(group, passwd, 1000, 100));
+    assert!(!newest::private_group(group, passwd, 1000, 1002));
+    // Listed members make it shared.
+    let listed = "vu:x:1000:ann\n";
+    assert!(!newest::private_group(listed, passwd, 1000, 1000));
+    // Another user whose primary group it is makes it shared.
+    let also = format!("{passwd}bob:x:1003:1000::/home/bob:/bin/sh\n");
+    assert!(!newest::private_group(group, &also, 1000, 1000));
+    // A user or group missing from the files (LDAP), or a gid listed twice: not private.
+    assert!(!newest::private_group(group, passwd, 4242, 1000));
+    assert!(!newest::private_group("", passwd, 1000, 1000));
+    assert!(!newest::private_group(
+        "vu:x:1000:\nvu2:x:1000:\n",
+        passwd,
+        1000,
+        1000
+    ));
+}
+
+#[test]
+fn trust_allows_root_or_the_user_and_sticky_folders() {
+    let t = Trust {
+        uid: 1000,
+        private_gid: Some(1000),
+    };
+    assert!(t.allows(0, 0, 0o755, false));
+    assert!(t.allows(1000, 1000, 0o775, false));
+    assert!(!t.allows(1000, 100, 0o775, false));
+    assert!(!t.allows(1000, 1000, 0o757, false));
+    assert!(!t.allows(1001, 1000, 0o755, false));
+    assert!(t.allows(0, 0, 0o1777, true));
+    assert!(
+        !t.allows(0, 0, 0o1777, false),
+        "sticky counts for folders only"
+    );
+    assert!(!t.allows(0, 0, 0o777, true));
 }
 
 #[test]

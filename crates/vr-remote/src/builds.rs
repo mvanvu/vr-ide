@@ -2193,7 +2193,10 @@ exit 2
         assert!(!text.contains("(pid 103)"), "not vr-ide: {text}");
         assert!(text.contains("start it again from the app menu"), "{text}");
         assert!(
-            text.contains(&format!("IDE: Reload there restarts {}", pkg.display())),
+            text.contains(&format!(
+                "in an older vr-ide, IDE: Reload restarts {} itself",
+                pkg.display()
+            )),
             "{text}"
         );
 

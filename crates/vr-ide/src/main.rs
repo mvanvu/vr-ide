@@ -85,7 +85,7 @@ fn main() -> Result<()> {
         let e = vr_ide::newest::exec(&target, &argv0, &args);
         eprintln!(
             "vr-ide: cannot start the newer install {}: {e}",
-            target.display()
+            target.path.display()
         );
     }
     // The editor starts here: remember the binary's own file, so a remote connect after an
