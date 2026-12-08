@@ -1,25 +1,48 @@
 #!/usr/bin/env bash
-# Installs vr-ide for the current user from this checkout. Never uses sudo and never installs
-# system packages: when something is missing it prints the command for you to run.
+# Installs vr-ide for the current user from this checkout, with the remote helpers it uploads to
+# SSH servers. Never uses sudo and never installs system packages: when something is missing it
+# prints the command for you to run.
 #
-#  1. builds the remote helper with scripts/build-server.sh when zig and cargo-zigbuild are
-#     present (so the app built next carries the helper's sha256);
-#  2. cargo install --locked --path crates/vr-ide --root <root>;
+#  1. gets the remote helpers (vr-server for x86_64 and aarch64), before the long app build:
+#     - by default the prebuilt helpers of this version's GitHub release, pinned by
+#       crates/vr-remote/server-release.toml (sha256 + size). A copy in dist/server/ that
+#       matches the pins is used as is. Otherwise the release's .deb (named in its
+#       SHA256SUMS, and checked against it) is downloaded over HTTPS into a private temp
+#       folder and each helper is read out of it (dpkg-deb, or ar + tar: nothing is
+#       installed); a helper the .deb does not carry is taken from the release asset
+#       vr-server-<triple>. Each helper is kept only when its size and sha256 equal the pins;
+#       any mismatch or failed download stops the script before anything is installed. A
+#       triple the release carries nowhere is skipped with a warning. No zig, cargo-zigbuild
+#       or musl target is needed (D34: those are for maintainers only);
+#     - with --build-helpers, or when this version has no published helpers and zig and
+#       cargo-zigbuild are on PATH (a maintainer), scripts/build-server.sh builds them;
+#     - when this version has no published helpers, a dist/ that passes
+#       scripts/build-server.sh --check is used as is;
+#  2. cargo install --locked --path crates/vr-ide --root <root>, so the app carries the hashes
+#     of exactly these helpers;
 #  3. copies the helpers to <root>/share/vr-ide/server/<triple>/vr-server, where the app looks
-#     for them. Without zig the app alone is installed and downloads the helper of its own
-#     version on first connect (when this checkout carries a release manifest for it).
+#     for them first.
 #
-# Usage: scripts/install.sh [--root <dir>]
+# Usage: scripts/install.sh [--root <dir>] [--build-helpers | --without-helpers]
 #   --root <dir>        install prefix (default: $CARGO_INSTALL_ROOT, else $CARGO_HOME, else ~/.cargo)
+#   --build-helpers     build the helpers with scripts/build-server.sh (needs zig, cargo-zigbuild
+#                       and the musl targets: maintainers)
+#   --without-helpers   install the app alone; it then downloads the helper on the first SSH
+#                       connect (released versions only)
 set -euo pipefail
 export LC_ALL=C
 
 repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 triples=(x86_64-unknown-linux-musl aarch64-unknown-linux-musl)
+# The same base the app downloads from (crates/vr-remote/src/fetch.rs RELEASE_BASE).
+release_base=https://github.com/mvanvu/vr-ide/releases/download
 
 usage() {
   cat <<'EOF'
-usage: scripts/install.sh [--root <dir>]
+usage: scripts/install.sh [--root <dir>] [--build-helpers | --without-helpers]
+  --root <dir>       install prefix (default: $CARGO_INSTALL_ROOT, else $CARGO_HOME, else ~/.cargo)
+  --build-helpers    build the remote helpers locally (needs zig and cargo-zigbuild: maintainers)
+  --without-helpers  install the app alone (no remote helpers beside it)
 EOF
 }
 
@@ -29,6 +52,7 @@ die() {
 }
 
 root="${CARGO_INSTALL_ROOT:-${CARGO_HOME:-$HOME/.cargo}}"
+want=auto
 while [ $# -gt 0 ]; do
   case "$1" in
     --root)
@@ -38,6 +62,14 @@ while [ $# -gt 0 ]; do
       }
       root="$2"
       shift 2
+      ;;
+    --build-helpers | --without-helpers)
+      if [ "$want" != auto ] && [ "$want" != "${1#--}" ]; then
+        usage >&2
+        exit 2
+      fi
+      want="${1#--}"
+      shift
       ;;
     -h | --help)
       usage
@@ -65,59 +97,262 @@ unset VR_SERVER_MANIFEST VR_SERVER_IGNORE_DIST VR_SERVER_DIST VR_SERVER_RELEASE_
 command -v cargo >/dev/null 2>&1 ||
   die "cargo not found: install Rust with rustup (https://rustup.rs), open a new terminal, run this again"
 
-# The installed app must be able to get a helper: either it carries the hashes of the helpers
-# copied beside it (dist/), or the release hashes of its version (VR_SERVER_IGNORE_DIST=1 makes
-# crates/vr-remote/build.rs skip dist/). Dev hashes without their files would never download.
-helpers=0
-if command -v zig >/dev/null 2>&1 && command -v cargo-zigbuild >/dev/null 2>&1; then
-  "$repo/scripts/build-server.sh"
-  helpers=1
-elif [ -f "$repo/dist/server/manifest.toml" ] &&
-  "$repo/scripts/build-server.sh" --check >/dev/null 2>&1; then
-  echo "install: zig or cargo-zigbuild not found: using the helpers already in dist/" \
-    "(they pass scripts/build-server.sh --check)."
-  helpers=1
-else
-  echo "install: zig or cargo-zigbuild not found and dist/ holds no matching helpers:" \
-    "installing the app without a local helper (dist/ ignored)."
-  export VR_SERVER_IGNORE_DIST=1
-fi
+sha256_of() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum -- "$1" | cut -d' ' -f1
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 -- "$1" | cut -d' ' -f1
+  else
+    die "neither sha256sum nor shasum found: cannot check the helpers"
+  fi
+}
+
+size_of() {
+  wc -c <"$1" | tr -d ' '
+}
+
+# Empty unless <file> is a regular file of exactly <size> bytes with sha256 <sha>; otherwise
+# prints why.
+mismatch() { # mismatch <file> <sha> <size>
+  if [ ! -f "$1" ]; then
+    echo "missing"
+  elif [ "$(size_of "$1")" != "$3" ]; then
+    echo "size $(size_of "$1"), pinned $3"
+  elif [ "$(sha256_of "$1")" != "$2" ]; then
+    echo "sha256 $(sha256_of "$1"), pinned $2"
+  fi
+}
+
+version="$(awk '/^\[workspace\.package\]/ { p = 1; next } /^\[/ { p = 0 }
+  p && /^version = / { v = $3; gsub(/"/, "", v); print v; exit }' "$repo/Cargo.toml")"
+[ -n "$version" ] || die "no [workspace.package] version in $repo/Cargo.toml"
+pins_file="$repo/crates/vr-remote/server-release.toml"
+release_version=""
+[ -f "$pins_file" ] &&
+  release_version="$(awk '/^version = / { v = $3; gsub(/"/, "", v); print v; exit }' "$pins_file")"
+
+# "<triple> <sha256> <size>" per [[build]] of server-release.toml, each checked: both triples
+# exactly once, 64 lowercase hex digits, a positive size. Any doubt fails closed.
+declare -A pin_sha=() pin_size=()
+read_pins() {
+  local entries t entry count h s
+  entries="$(awk '
+    /^\[\[build\]\]/ { if (n) print t, h, s; n = 1; t = h = s = "-"; next }
+    n && /^triple = / { t = $3; gsub(/"/, "", t) }
+    n && /^sha256 = / { h = $3; gsub(/"/, "", h) }
+    n && /^size = / { s = $3 }
+    END { if (n) print t, h, s }
+  ' "$pins_file")"
+  for t in "${triples[@]}"; do
+    entry="$(printf '%s\n' "$entries" | awk -v t="$t" '$1 == t')"
+    count="$(printf '%s' "$entry" | grep -c . || true)"
+    [ "$count" = 1 ] || die "$pins_file lists $t $count times (want 1); not installing"
+    read -r _ h s <<<"$entry"
+    [[ $h =~ ^[0-9a-f]{64}$ ]] || die "$pins_file: $t has no valid sha256; not installing"
+    [[ $s =~ ^[1-9][0-9]*$ ]] || die "$pins_file: $t has no valid size; not installing"
+    pin_sha[$t]=$h
+    pin_size[$t]=$s
+  done
+}
+
+# HTTPS only (also for redirects). curl also gets TLS 1.2+, a size cap and a time limit;
+# --disable must stay first so ~/.curlrc cannot loosen the checks. $4 = quiet: no error text
+# (a missing optional asset is not an error worth printing).
+download() { # download <url> <dest> <max bytes> [quiet]
+  local show=(--show-error)
+  [ "${4:-}" != quiet ] || show=()
+  if command -v curl >/dev/null 2>&1; then
+    curl --disable --proto =https --proto-redir =https --tlsv1.2 --fail --silent "${show[@]}" \
+      --location --max-redirs 5 --max-filesize "$3" --max-time 300 --output "$2" --url "$1"
+  elif command -v wget >/dev/null 2>&1; then
+    # No size cap in wget: the size and sha256 checks after the download reject the file.
+    wget --no-config -q --https-only --max-redirect=5 --tries=2 --timeout=60 -O "$2" -- "$1"
+  else
+    die "needs curl or wget to download the remote helpers (or run with --build-helpers or --without-helpers)"
+  fi
+}
+
+fail_download() { # fail_download <url>
+  die "download of $1 failed (network down, or the release is not published?); nothing was installed." \
+    "Retry, or run with --without-helpers to install the app alone"
+}
+
+# The release's .deb carries both helpers (/usr/share/vr-ide/server/<triple>/vr-server). Sets
+# $deb to the downloaded file, checked against the release's SHA256SUMS, or to "" when
+# SHA256SUMS names no vr-ide .deb of this version. Only read here, never installed.
+deb=""
+get_release_deb() {
+  local sums="$tmp/SHA256SUMS" names name want url
+  url="$release_base/v$version/SHA256SUMS"
+  echo "install: downloading $url"
+  download "$url" "$sums" 65536 || fail_download "$url"
+  names="$(awk -v p="vr-ide_${version}-" 'NF == 2 && $1 ~ /^[0-9a-f]+$/ && length($1) == 64 &&
+    index($2, p) == 1 && $2 ~ /_amd64\.deb$/ && $2 !~ /\// { print $2 }' "$sums")"
+  case "$names" in
+    "")
+      echo "install: the v$version release lists no .deb; looking for separate helper files"
+      return 0
+      ;;
+    *$'\n'*) die "the v$version SHA256SUMS lists more than one vr-ide .deb; nothing was installed" ;;
+  esac
+  name=$names
+  want="$(awk -v n="$name" 'NF == 2 && $2 == n { print $1; exit }' "$sums")"
+  url="$release_base/v$version/$name"
+  echo "install: downloading $url (the helpers are read out of it)"
+  download "$url" "$tmp/$name" 268435456 || fail_download "$url"
+  if [ "$(sha256_of "$tmp/$name")" != "$want" ]; then
+    die "the sha256 of $name does not match the release's SHA256SUMS; nothing was installed"
+  fi
+  deb="$tmp/$name"
+}
+
+# Writes the helper of <triple> from the .deb to <dest> through tar's stdout, so tar creates no
+# file or link of the archive's choosing. Fails when the .deb does not carry it.
+deb_helper() { # deb_helper <deb> <triple> <dest>
+  local member="./usr/share/vr-ide/server/$2/vr-server" data flag=()
+  if command -v dpkg-deb >/dev/null 2>&1; then
+    dpkg-deb --fsys-tarfile "$1" 2>/dev/null | tar -xO -f - -- "$member" >"$3" 2>/dev/null
+  elif command -v ar >/dev/null 2>&1; then
+    data="$(ar t "$1" 2>/dev/null | grep -m 1 '^data\.tar')" || return 1
+    case "$data" in
+      data.tar) ;;
+      data.tar.xz) flag=(-J) ;;
+      data.tar.gz) flag=(-z) ;;
+      data.tar.zst) flag=(--zstd) ;;
+      *) return 1 ;;
+    esac
+    ar p "$1" "$data" | tar -x "${flag[@]}" -O -f - -- "$member" >"$3" 2>/dev/null
+  else
+    die "needs dpkg-deb or ar (binutils) to read the helpers out of the release .deb"
+  fi
+}
+
+# Fills $staged/<triple>/vr-server with the release helpers of this version, each proven against
+# its pin, and lists the triples in $staged_triples. A dist/ copy that already matches is used
+# without a download.
+tmp=""
+cleanup() { [ -z "$tmp" ] || rm -rf -- "$tmp"; }
+trap cleanup EXIT
+staged_triples=()
+fetch_prebuilt() {
+  local t file why url deb_tried=0
+  read_pins
+  tmp="$(mktemp -d "${TMPDIR:-/tmp}/vr-ide-helpers.XXXXXX")" || die "cannot create a temp folder"
+  for t in "${triples[@]}"; do
+    mkdir -p -- "$tmp/$t"
+    file="$tmp/$t/vr-server"
+    if [ -z "$(mismatch "$repo/dist/server/$t/vr-server" "${pin_sha[$t]}" "${pin_size[$t]}")" ]; then
+      cp -f -- "$repo/dist/server/$t/vr-server" "$file"
+      echo "install: helper $t: dist/server/$t/vr-server matches the v$version release"
+    else
+      if [ "$deb_tried" = 0 ]; then
+        deb_tried=1
+        get_release_deb
+      fi
+      url="$release_base/v$version/vr-server-$t"
+      if [ -n "$deb" ] && deb_helper "$deb" "$t" "$file"; then
+        echo "install: helper $t read from $(basename -- "$deb")"
+      elif download "$url" "$file" "${pin_size[$t]}" quiet; then
+        echo "install: helper $t downloaded from $url"
+      else
+        rm -f -- "$file"
+        echo "install: warning: the v$version release carries no helper for $t (not in its .deb," \
+          "no $url): SSH workspaces on $t servers will not connect" >&2
+        continue
+      fi
+    fi
+    why="$(mismatch "$file" "${pin_sha[$t]}" "${pin_size[$t]}")"
+    if [ -n "$why" ]; then
+      rm -f -- "$file"
+      die "helper $t does not match crates/vr-remote/server-release.toml ($why); refusing it, nothing was installed"
+    fi
+    echo "install: helper $t verified (sha256 ${pin_sha[$t]}, ${pin_size[$t]} bytes)"
+    staged_triples+=("$t")
+  done
+  [ "${#staged_triples[@]}" -gt 0 ] ||
+    die "the v$version release carries no remote helper at all; nothing was installed." \
+      "Run with --without-helpers to install the app alone"
+  staged="$tmp"
+}
+
+
+have_zig() {
+  command -v zig >/dev/null 2>&1 && command -v cargo-zigbuild >/dev/null 2>&1
+}
+
+# mode: prebuilt (release helpers, release hashes), dist (dist/ helpers and their hashes),
+# none (app alone).
+staged=""
+mode=none
+case "$want" in
+  build-helpers)
+    have_zig || die "--build-helpers needs zig and cargo-zigbuild on PATH (maintainers):" \
+      "cargo install --locked cargo-zigbuild; zig from https://ziglang.org/download/ into ~/.local"
+    "$repo/scripts/build-server.sh"
+    mode=dist
+    ;;
+  without-helpers) ;;
+  auto)
+    if [ "$release_version" = "$version" ]; then
+      fetch_prebuilt
+      mode=prebuilt
+    elif [ -f "$repo/dist/server/manifest.toml" ] &&
+      "$repo/scripts/build-server.sh" --check >/dev/null 2>&1; then
+      echo "install: no published helpers for v$version: using the helpers already in dist/" \
+        "(they pass scripts/build-server.sh --check)."
+      mode=dist
+    elif have_zig; then
+      echo "install: no published helpers for v$version: building them (zig and cargo-zigbuild found)."
+      "$repo/scripts/build-server.sh"
+      mode=dist
+    else
+      cat >&2 <<EOF
+install: v$version has no published remote helpers (crates/vr-remote/server-release.toml records
+"${release_version:-none}"), so there is nothing prebuilt to install with it. Nothing was installed.
+Choose one:
+  - install the latest release package instead (README > Install > From the latest release);
+  - scripts/install.sh --build-helpers   (maintainers: needs zig and cargo-zigbuild)
+  - scripts/install.sh --without-helpers (the app alone; SSH workspaces cannot connect)
+EOF
+      exit 1
+    fi
+    ;;
+esac
+
+case "$mode" in
+  dist)
+    staged="$repo/dist/server"
+    staged_triples=("${triples[@]}")
+    ;;
+  # The app must carry the release hashes of the helpers installed beside it, never the dev
+  # hashes of a dist/ left in this checkout (VR_SERVER_IGNORE_DIST: crates/vr-remote/build.rs).
+  *) export VR_SERVER_IGNORE_DIST=1 ;;
+esac
 
 cargo install --locked --path "$repo/crates/vr-ide" --root "$root"
 
 share="$root/share/vr-ide/server"
-if [ "$helpers" = 1 ]; then
-  for t in "${triples[@]}"; do
+for t in "${triples[@]}"; do
+  if [ -n "$staged" ] && [[ " ${staged_triples[*]} " == *" $t "* ]]; then
     mkdir -p -- "$share/$t"
-    cp -f -- "$repo/dist/server/$t/vr-server" "$share/$t/vr-server.tmp.$$"
+    cp -f -- "$staged/$t/vr-server" "$share/$t/vr-server.tmp.$$"
     chmod 0644 -- "$share/$t/vr-server.tmp.$$"
     mv -f -- "$share/$t/vr-server.tmp.$$" "$share/$t/vr-server"
     echo "install: helper $t -> $share/$t/vr-server"
-  done
-else
-  # A helper left by an earlier install would not match this app and would block every connect.
-  for t in "${triples[@]}"; do
-    if [ -f "$share/$t/vr-server" ]; then
-      rm -f -- "$share/$t/vr-server"
-      rmdir -- "$share/$t" 2>/dev/null || true
-      echo "install: removed the old helper $share/$t/vr-server"
-    fi
-  done
-  version="$(awk '/^\[workspace\.package\]/ { p = 1; next } /^\[/ { p = 0 }
-    p && /^version = / { v = $3; gsub(/"/, "", v); print v; exit }' "$repo/Cargo.toml")"
-  release_version="$(awk '/^version = / { v = $3; gsub(/"/, "", v); print v; exit }' \
-    "$repo/crates/vr-remote/server-release.toml")"
-  if [ -n "$version" ] && [ "$release_version" = "$version" ]; then
-    echo "install: the app downloads the remote helper for v$version on first connect" \
-      "(setting remote.helper_download)."
+  elif [ -f "$share/$t/vr-server" ]; then
+    # A helper left by an earlier install would not match this app and would block every connect.
+    rm -f -- "$share/$t/vr-server"
+    rmdir -- "$share/$t" 2>/dev/null || true
+    echo "install: removed the old helper $share/$t/vr-server"
+  fi
+done
+if [ -z "$staged" ]; then
+  if [ "$release_version" = "$version" ]; then
+    echo "install: no helper installed: on the first SSH connect the app tries to download" \
+      "vr-server-<triple> of the v$version release (setting remote.helper_download)."
   else
-    cat <<EOF
-install: this checkout has no published helper for v$version, so remote connections need a local
-build of it. Install the tools at user level, then run scripts/install.sh again:
-
-  cargo install --locked cargo-zigbuild
-  # zig: unpack a release from https://ziglang.org/download/ into ~/.local and put zig on PATH
-EOF
+    echo "install: no helper installed and v$version has no published one: SSH workspaces" \
+      "cannot connect until you install again with --build-helpers."
   fi
 fi
 

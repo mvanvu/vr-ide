@@ -1392,13 +1392,30 @@ mod tests {
 
     // ---- scripts/install.sh without zig, in a throwaway copy of the repo layout ----
 
+    const X86_BODY: &[u8] = b"x86 helper";
+    const ARM_BODY: &[u8] = b"arm helper!";
+
+    /// The `[[build]]` pins of [`X86_BODY`] and [`ARM_BODY`] for `version`.
+    fn pins(version: &str) -> String {
+        let mut text = format!("version = \"{version}\"\n");
+        for (t, body) in [(X86, X86_BODY), (ARM, ARM_BODY)] {
+            text.push_str(&format!(
+                "\n[[build]]\ntriple = \"{t}\"\nsha256 = \"{}\"\nsize = {}\n",
+                hex(&sha(body)),
+                body.len()
+            ));
+        }
+        text
+    }
+
     struct FakeRepo {
         dir: tempfile::TempDir,
     }
 
     impl FakeRepo {
         /// `dist`: None = no dist/, Some(true) = matching dist/, Some(false) = tampered dist/.
-        fn new(dist: Option<bool>, release_version: Option<&str>) -> Self {
+        /// `release`: the version server-release.toml pins the test helpers for (None = no pins).
+        fn new(dist: Option<bool>, release: Option<&str>) -> Self {
             let dir = tempfile::tempdir().unwrap();
             let root = dir.path();
             let scripts = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts");
@@ -1412,8 +1429,11 @@ mod tests {
             )
             .unwrap();
             fs::create_dir_all(root.join("crates/vr-remote")).unwrap();
-            let release = release_version.map_or(String::new(), |v| format!("version = \"{v}\"\n"));
-            fs::write(root.join("crates/vr-remote/server-release.toml"), release).unwrap();
+            fs::write(
+                root.join("crates/vr-remote/server-release.toml"),
+                release.map_or(String::new(), pins),
+            )
+            .unwrap();
             if let Some(matching) = dist {
                 let d = dist_with_both();
                 copy_tree(&d.dist.join("server"), &root.join("dist/server"));
@@ -1429,11 +1449,26 @@ mod tests {
             fs::create_dir_all(&bin).unwrap();
             let cargo = "#!/bin/sh\nprintf 'args:%s\\nignore:%s\\nmanifest:%s\\n' \"$*\" \
                          \"${VR_SERVER_IGNORE_DIST:-}\" \"${VR_SERVER_MANIFEST:-}\" >>\"$LOG\"\n";
-            for (name, body) in [("cargo", cargo), ("pkg-config", "#!/bin/sh\nexit 0\n")] {
+            // Serves $SERVE/<asset> for the v0.1.0 release URL only; anything else is a 404.
+            let curl = "#!/bin/sh\nout=; url=\nwhile [ $# -gt 0 ]; do\n  case \"$1\" in\n    \
+                        --output) out=$2; shift ;;\n    --url) url=$2; shift ;;\n  esac\n  \
+                        shift\ndone\nprintf 'curl:%s\\n' \"$url\" >>\"$LOG\"\ncase \"$url\" in\n  \
+                        https://github.com/mvanvu/vr-ide/releases/download/v0.1.0/*) ;;\n  \
+                        *) exit 22 ;;\nesac\nf=\"$SERVE/${url##*/}\"\n[ -f \"$f\" ] || exit 22\n\
+                        cat \"$f\" >\"$out\"\n";
+            // The fake .deb is the data tar itself (FakeRepo::serve_deb).
+            let dpkg_deb = "#!/bin/sh\n[ \"$1\" = --fsys-tarfile ] || exit 2\nexec cat -- \"$2\"\n";
+            for (name, body) in [
+                ("cargo", cargo),
+                ("curl", curl),
+                ("dpkg-deb", dpkg_deb),
+                ("pkg-config", "#!/bin/sh\nexit 0\n"),
+            ] {
                 fs::write(bin.join(name), body).unwrap();
                 use std::os::unix::fs::PermissionsExt;
                 fs::set_permissions(bin.join(name), fs::Permissions::from_mode(0o755)).unwrap();
             }
+            fs::create_dir_all(root.join("serve")).unwrap();
             // An earlier install's helper that the new app may not match.
             let share = root.join("prefix/share/vr-ide/server").join(X86);
             fs::create_dir_all(&share).unwrap();
@@ -1445,12 +1480,69 @@ mod tests {
             self.dir.path()
         }
 
+        /// Publishes `body` as the release asset vr-server-<t> the fake curl serves.
+        fn serve(&self, t: &str, body: &[u8]) {
+            fs::write(
+                self.root().join("serve").join(format!("vr-server-{t}")),
+                body,
+            )
+            .unwrap();
+        }
+
+        fn serve_both(&self) {
+            self.serve(X86, X86_BODY);
+            self.serve(ARM, ARM_BODY);
+        }
+
+        /// Publishes SHA256SUMS and, when `helpers` is Some, a .deb carrying those helpers at
+        /// ./usr/share/vr-ide/server/<triple>/vr-server (a plain tar the fake dpkg-deb passes
+        /// through). `sums_ok: false` lists another sha256 for the .deb.
+        fn serve_deb(&self, helpers: Option<&[(&str, &[u8])]>, sums_ok: bool) {
+            let serve = self.root().join("serve");
+            let mut sums = format!("{}  vr-ide-install.sh\n", "1".repeat(64));
+            if let Some(helpers) = helpers {
+                let stage = self.root().join("deb-stage");
+                fs::create_dir_all(stage.join("usr/share/doc")).unwrap();
+                for (t, body) in helpers {
+                    let dir = stage.join("usr/share/vr-ide/server").join(t);
+                    fs::create_dir_all(&dir).unwrap();
+                    fs::write(dir.join("vr-server"), body).unwrap();
+                }
+                let deb = serve.join(DEB);
+                let st = Command::new("tar")
+                    .arg("-cf")
+                    .arg(&deb)
+                    .arg("-C")
+                    .arg(&stage)
+                    .arg("./usr")
+                    .status()
+                    .unwrap();
+                assert!(st.success());
+                let hash = if sums_ok {
+                    hex(&sha(&fs::read(&deb).unwrap()))
+                } else {
+                    "0".repeat(64)
+                };
+                sums.push_str(&format!("{hash}  {DEB}\n"));
+            }
+            fs::write(serve.join("SHA256SUMS"), sums).unwrap();
+        }
+
+        fn serve_deb_both(&self) {
+            self.serve_deb(Some(&[(X86, X86_BODY), (ARM, ARM_BODY)]), true);
+        }
+
         fn install(&self) -> (bool, String, String) {
+            self.install_with(&[])
+        }
+
+        fn install_with(&self, args: &[&str]) -> (bool, String, String) {
             let root = self.root();
             let out = Command::new("/bin/bash")
                 .arg(root.join("scripts/install.sh"))
                 .arg("--root")
                 .arg(root.join("prefix"))
+                .args(args)
                 .env_clear()
                 .env("HOME", root)
                 .env(
@@ -1458,6 +1550,8 @@ mod tests {
                     format!("{}:/usr/bin:/bin", root.join("fakebin").display()),
                 )
                 .env("LOG", root.join("cargo.log"))
+                .env("SERVE", root.join("serve"))
+                .env("TMPDIR", root)
                 .env("VR_SERVER_MANIFEST", "/elsewhere/manifest.toml")
                 .env("VR_SERVER_DIST", "/elsewhere/dist")
                 .output()
@@ -1477,6 +1571,23 @@ mod tests {
                 .join(t)
                 .join("vr-server")
         }
+
+        /// Nothing installed: no cargo run, the earlier helper untouched, no temp folder left.
+        fn assert_untouched(&self, log: &str) {
+            assert!(!log.contains("args:"), "cargo must not run: {log}");
+            assert_eq!(fs::read(self.share(X86)).unwrap(), b"old helper");
+            assert!(!self.share(ARM).exists());
+            let left: Vec<_> = fs::read_dir(self.root())
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .filter(|e| {
+                    e.file_name()
+                        .to_string_lossy()
+                        .starts_with("vr-ide-helpers.")
+                })
+                .collect();
+            assert!(left.is_empty(), "temp folder left behind");
+        }
     }
 
     fn copy_tree(from: &Path, to: &Path) {
@@ -1491,6 +1602,17 @@ mod tests {
         }
     }
 
+    const DEB: &str = "vr-ide_0.1.0-1_amd64.deb";
+    const REL: &str = "curl:https://github.com/mvanvu/vr-ide/releases/download/v0.1.0/";
+
+    fn url(asset: &str) -> String {
+        format!("{REL}{asset}")
+    }
+
+    fn asset_url(t: &str) -> String {
+        url(&format!("vr-server-{t}"))
+    }
+
     #[test]
     fn install_without_zig_uses_a_matching_dist() {
         let r = FakeRepo::new(Some(true), None);
@@ -1502,6 +1624,7 @@ mod tests {
             log.contains("manifest:\n"),
             "VR_SERVER_MANIFEST must be unset: {log}"
         );
+        assert!(!log.contains("curl:"), "{log}");
         for t in [X86, ARM] {
             let want = fs::read(r.root().join("dist/server").join(t).join("vr-server")).unwrap();
             assert_eq!(fs::read(r.share(t)).unwrap(), want, "{t}");
@@ -1510,23 +1633,218 @@ mod tests {
     }
 
     #[test]
-    fn install_without_zig_ignores_a_stale_dist_and_says_a_download_follows() {
-        let r = FakeRepo::new(Some(false), Some("0.1.0"));
+    fn install_without_zig_takes_the_pinned_helpers_out_of_the_release_deb() {
+        // The published v0.1.0 release has the helpers only inside its .deb.
+        let r = FakeRepo::new(None, Some("0.1.0"));
+        r.serve_deb_both();
         let (ok, text, log) = r.install();
         assert!(ok, "{text}");
+        assert!(log.contains(&url("SHA256SUMS")), "{log}");
+        assert!(log.contains(&url(DEB)), "{log}");
+        assert!(!log.contains(&asset_url(X86)), "{log}");
+        assert!(!log.contains(&asset_url(ARM)), "{log}");
+        // Fetched before the app build, which compiles the release hashes (dist/ ignored).
+        assert!(log.find(&url(DEB)) < log.find("args:install"), "{log}");
         assert!(log.contains("ignore:1\n"), "{log}");
         assert!(log.contains("manifest:\n"), "{log}");
-        assert!(!r.share(X86).exists(), "stale helper must go");
-        assert!(text.contains("download"), "{text}");
+        assert_eq!(fs::read(r.share(X86)).unwrap(), X86_BODY);
+        assert_eq!(fs::read(r.share(ARM)).unwrap(), ARM_BODY);
+        assert!(
+            text.contains("read from vr-ide_0.1.0-1_amd64.deb"),
+            "{text}"
+        );
+        assert!(text.contains("verified"), "{text}");
+        assert!(!r.root().join("dist").exists(), "nothing was built");
     }
 
     #[test]
-    fn install_without_zig_or_dist_or_release_says_no_helper() {
-        let r = FakeRepo::new(None, None);
+    fn install_falls_back_to_separate_helper_assets_without_a_deb() {
+        let r = FakeRepo::new(None, Some("0.1.0"));
+        r.serve_deb(None, true);
+        r.serve_both();
         let (ok, text, log) = r.install();
         assert!(ok, "{text}");
+        assert!(!log.contains(&url(DEB)), "{log}");
+        assert!(
+            log.contains(&asset_url(X86)) && log.contains(&asset_url(ARM)),
+            "{log}"
+        );
+        assert_eq!(fs::read(r.share(X86)).unwrap(), X86_BODY);
+        assert_eq!(fs::read(r.share(ARM)).unwrap(), ARM_BODY);
+    }
+
+    #[test]
+    fn install_takes_a_helper_the_deb_lacks_from_its_asset() {
+        let r = FakeRepo::new(None, Some("0.1.0"));
+        r.serve_deb(Some(&[(X86, X86_BODY)]), true);
+        r.serve(ARM, ARM_BODY);
+        let (ok, text, log) = r.install();
+        assert!(ok, "{text}");
+        assert!(!log.contains(&asset_url(X86)), "{log}");
+        assert!(log.contains(&asset_url(ARM)), "{log}");
+        assert_eq!(fs::read(r.share(X86)).unwrap(), X86_BODY);
+        assert_eq!(fs::read(r.share(ARM)).unwrap(), ARM_BODY);
+    }
+
+    #[test]
+    fn install_skips_with_a_warning_a_triple_the_release_carries_nowhere() {
+        // Never blocks the x86_64 helper because aarch64 is missing.
+        let r = FakeRepo::new(None, Some("0.1.0"));
+        r.serve_deb(Some(&[(X86, X86_BODY)]), true);
+        let (ok, text, log) = r.install();
+        assert!(ok, "{text}");
+        assert!(
+            text.contains("warning") && text.contains("no helper for aarch64-unknown-linux-musl"),
+            "{text}"
+        );
+        assert!(log.contains("args:install"), "{log}");
+        assert_eq!(fs::read(r.share(X86)).unwrap(), X86_BODY);
+        assert!(!r.share(ARM).exists());
+    }
+
+    #[test]
+    fn install_stops_when_the_release_carries_no_helper_at_all() {
+        let r = FakeRepo::new(None, Some("0.1.0"));
+        r.serve_deb(Some(&[]), true);
+        let (ok, text, log) = r.install();
+        assert!(!ok, "{text}");
+        assert!(text.contains("carries no remote helper at all"), "{text}");
+        r.assert_untouched(&log);
+    }
+
+    #[test]
+    fn install_reuses_dist_helpers_that_match_the_pins_and_fetches_the_rest() {
+        let r = FakeRepo::new(Some(false), Some("0.1.0"));
+        r.serve_deb_both();
+        let (ok, text, log) = r.install();
+        assert!(ok, "{text}");
+        // The tampered x86 copy in dist/ is not used; the matching arm copy is.
+        assert!(log.contains(&url(DEB)), "{log}");
+        assert!(
+            text.contains("dist/server/aarch64-unknown-linux-musl/vr-server matches"),
+            "{text}"
+        );
         assert!(log.contains("ignore:1\n"), "{log}");
-        assert!(!r.share(X86).exists());
-        assert!(text.contains("no published helper"), "{text}");
+        assert_eq!(fs::read(r.share(X86)).unwrap(), X86_BODY);
+        assert_eq!(fs::read(r.share(ARM)).unwrap(), ARM_BODY);
+    }
+
+    #[test]
+    fn install_refuses_a_helper_whose_checksum_differs() {
+        // Same size, other bytes: only the sha256 catches it. Inside the .deb and as an asset.
+        let r = FakeRepo::new(None, Some("0.1.0"));
+        r.serve_deb(Some(&[(X86, b"x86 helpeR"), (ARM, ARM_BODY)]), true);
+        let (ok, text, log) = r.install();
+        assert!(!ok, "{text}");
+        assert!(
+            text.contains("does not match") && text.contains("sha256"),
+            "{text}"
+        );
+        r.assert_untouched(&log);
+
+        let r = FakeRepo::new(None, Some("0.1.0"));
+        r.serve_deb(None, true);
+        r.serve_both();
+        r.serve(X86, b"x86 helpeR");
+        let (ok, text, log) = r.install();
+        assert!(!ok, "{text}");
+        assert!(
+            text.contains("does not match") && text.contains("sha256"),
+            "{text}"
+        );
+        r.assert_untouched(&log);
+    }
+
+    #[test]
+    fn install_refuses_a_helper_of_another_size() {
+        let r = FakeRepo::new(None, Some("0.1.0"));
+        r.serve_deb(Some(&[(X86, X86_BODY), (ARM, b"arm helper!!")]), true);
+        let (ok, text, log) = r.install();
+        assert!(!ok, "{text}");
+        assert!(
+            text.contains("does not match") && text.contains("size"),
+            "{text}"
+        );
+        r.assert_untouched(&log);
+    }
+
+    #[test]
+    fn install_refuses_a_deb_that_does_not_match_sha256sums() {
+        let r = FakeRepo::new(None, Some("0.1.0"));
+        r.serve_deb(Some(&[(X86, X86_BODY), (ARM, ARM_BODY)]), false);
+        let (ok, text, log) = r.install();
+        assert!(!ok, "{text}");
+        assert!(
+            text.contains("does not match the release's SHA256SUMS"),
+            "{text}"
+        );
+        r.assert_untouched(&log);
+    }
+
+    #[test]
+    fn install_stops_when_a_download_fails() {
+        let r = FakeRepo::new(None, Some("0.1.0"));
+        let (ok, text, log) = r.install();
+        assert!(!ok, "{text}");
+        assert!(text.contains("download of"), "{text}");
+        assert!(text.contains("nothing was installed"), "{text}");
+        r.assert_untouched(&log);
+    }
+
+    #[test]
+    fn install_refuses_incomplete_pins() {
+        let r = FakeRepo::new(None, Some("0.1.0"));
+        r.serve_both();
+        // The version matches but the aarch64 pin is gone.
+        let full = pins("0.1.0");
+        let cut = &full[..full.rfind("[[build]]").unwrap()];
+        fs::write(r.root().join("crates/vr-remote/server-release.toml"), cut).unwrap();
+        let (ok, text, log) = r.install();
+        assert!(!ok, "{text}");
+        assert!(
+            text.contains("aarch64-unknown-linux-musl 0 times"),
+            "{text}"
+        );
+        assert!(!log.contains("curl:"), "{log}");
+        r.assert_untouched(&log);
+    }
+
+    #[test]
+    fn install_without_published_helpers_stops_and_names_the_choices() {
+        // Pins of an older version never stand in for this one.
+        let r = FakeRepo::new(None, Some("0.0.9"));
+        r.serve_both();
+        let (ok, text, log) = r.install();
+        assert!(!ok, "{text}");
+        assert!(text.contains("no published remote helpers"), "{text}");
+        assert!(
+            text.contains("--build-helpers") && text.contains("--without-helpers"),
+            "{text}"
+        );
+        assert!(!log.contains("curl:"), "{log}");
+        r.assert_untouched(&log);
+    }
+
+    #[test]
+    fn install_without_helpers_installs_the_app_alone() {
+        let r = FakeRepo::new(None, None);
+        let (ok, text, log) = r.install_with(&["--without-helpers"]);
+        assert!(ok, "{text}");
+        assert!(log.contains("ignore:1\n"), "{log}");
+        assert!(!log.contains("curl:"), "{log}");
+        assert!(!r.share(X86).exists(), "stale helper must go");
+        assert!(text.contains("no published one"), "{text}");
+    }
+
+    #[test]
+    fn install_build_helpers_needs_zig_and_says_so() {
+        let r = FakeRepo::new(None, Some("0.1.0"));
+        let (ok, text, log) = r.install_with(&["--build-helpers"]);
+        assert!(!ok, "{text}");
+        assert!(text.contains("needs zig and cargo-zigbuild"), "{text}");
+        r.assert_untouched(&log);
+        let (ok, text, _) = r.install_with(&["--build-helpers", "--without-helpers"]);
+        assert!(!ok, "{text}");
+        assert!(text.contains("usage:"), "{text}");
     }
 }
