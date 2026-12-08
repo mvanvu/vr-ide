@@ -315,7 +315,7 @@ fn a_reading_ten_minutes_old_shows_its_time_everywhere() {
     let when = usage::reset_clock(now - 1200, now, Zone::local());
     let label = |app: &App| crate::ui::ai_view::tab_bar(app, 200).tabs[0].label.clone();
     assert!(
-        label(&e.app).contains(&format!("30% ({when})")),
+        label(&e.app).contains(&format!("30% (as of {when})")),
         "{}",
         label(&e.app)
     );

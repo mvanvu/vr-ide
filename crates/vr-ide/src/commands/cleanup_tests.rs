@@ -1527,7 +1527,7 @@ fn cleanup_view_total_sums_every_cleanable_item_and_never_a_blocked_row() {
         .find(|l| l.contains("Total to free"))
         .unwrap_or_else(|| panic!("no total line:\n{screen}"));
     assert!(
-        total.contains(" Total to free (6 items)") && total.ends_with("up to 7.4 GiB "),
+        total.contains(" Total to free (6 items)") && total.ends_with("7.4 GiB + unknown "),
         "{total}"
     );
     // Only blocked rows: no total line, no Clean all.
@@ -1595,7 +1595,7 @@ fn cleanup_view_clean_all_runs_regenerable_first_and_asks_once_for_data_items() 
     );
     assert_eq!(selected, 2, "Cancel first");
     assert!(
-        m.starts_with("Clean all: remove 6 items (up to 7.4 GiB)?"),
+        m.starts_with("Clean all: remove 6 items (7.4 GiB + unknown)?"),
         "{m}"
     );
     assert!(
@@ -1706,7 +1706,7 @@ fn cleanup_view_clean_all_with_only_regenerable_items_asks_once_with_the_total()
     check(&mut r.app, "2049:77:/home/user/DEV/api/target");
     check(&mut r.app, "all");
     assert!(view(&r.app).checked().is_empty());
-    let total = items_size(Lang::En, &view(&r.app).cleanable());
+    let total = items_total_size(Lang::En, &view(&r.app).cleanable());
     // A stray `c`, then a stray Enter: the dialog, then Cancel.
     key(&mut r.app, KeyCode::Char('c'));
     let (buttons, selected, m, all, regen) = {
@@ -1736,7 +1736,10 @@ fn cleanup_view_clean_all_with_only_regenerable_items_asks_once_with_the_total()
         format!("Clean all: remove 3 items ({total})? This cannot be undone."),
         "the count and the total, no data list"
     );
-    assert!(total.starts_with("up to "), "{total}");
+    assert!(
+        total.starts_with("up to ") || total.ends_with("+ unknown"),
+        "{total}"
+    );
     assert_eq!(
         keys_of(&all),
         ["dangling", "2049:77:/home/user/DEV/api/target", "all"]
@@ -1826,12 +1829,12 @@ fn cleanup_view_reports_the_measured_freed_size_per_item_and_in_total() {
         "removed · freed 56.5 MiB",
         "removed · freed 88.0 MiB",
         "removed · freed size not measured",
-        "Freed, measured (4 of 4 removed)",
-        "at least 2.1 GiB",
-        "done: 4 of 4 removed · at least 2.1 GiB freed",
+        "at least 2.1 GiB freed · done: 4 of 4 removed",
     ] {
         assert!(screen.contains(want), "{want:?} in\n{screen}");
     }
+    // The freed total is said once, on the title row.
+    assert!(!screen.contains("Freed, measured"), "{screen}");
     let n = notices(&r.app)
         .into_iter()
         .find(|n| n.starts_with("Disk Cleanup: removed"))
@@ -2230,8 +2233,13 @@ fn cleanup_view_snapshots_the_running_progress() {
             "the measured size on the item:\n{screen_text}"
         );
         assert!(
-            screen_text.contains("Freed so far (measured)"),
-            "the total line:\n{screen_text}"
+            !screen_text.contains("Freed so far (measured)"),
+            "the freed size is in the title only:\n{screen_text}"
+        );
+        assert_eq!(
+            screen_text.matches("4.0 GiB").count(),
+            2,
+            "title and item row:\n{screen_text}"
         );
         assert!(
             screen_text.contains(" [x] redis:6.2"),
@@ -2400,14 +2408,14 @@ fn cleanup_view_snapshots_measuring_and_the_after_run_report() {
     v.phase = Phase::Done;
     let screen_text = text(&mut app, 80, 24);
     for want in [
-        "done: 2 of 3 removed · at least 3.5 GiB freed",
+        "at least 3.5 GiB freed · done: 2 of 3 removed",
         "removed · freed 3.5 GiB",
         "removed · freed size not measured",
         "failed: exit 1: image is in use",
-        " Freed, measured (2 of 3 removed)",
     ] {
         assert!(screen_text.contains(want), "{want:?} in\n{screen_text}");
     }
+    assert!(!screen_text.contains("Freed, measured"), "{screen_text}");
     let t = screen(&mut app, 80, 24);
     insta::assert_snapshot!("cleanup_view_done_80x24", t.backend());
 }
@@ -2506,4 +2514,136 @@ fn cleanup_view_low_space_notice_shows_once_per_session() {
         n[0].starts_with("Free disk space is low: 10.0 GiB left (floor 20 GiB)"),
         "{n:?}"
     );
+}
+
+/// Close and its `esc` hint stay reachable at narrow widths, in both languages, with the
+/// lower-priority buttons dropped first; the total line says its minimum.
+#[test]
+fn cleanup_view_footer_keeps_close_and_esc_at_narrow_widths() {
+    for (lang, close, esc) in [
+        (Lang::En, "Close", "esc close"),
+        (Lang::Vi, "Đóng", "esc đóng"),
+    ] {
+        for w in [40u16, 50, 80] {
+            let mut app = shown_view("dark");
+            app.settings.language = match lang {
+                Lang::En => vr_config::UiLanguage::En,
+                Lang::Vi => vr_config::UiLanguage::Vi,
+            };
+            let screen = text(&mut app, w, 24);
+            assert!(screen.contains(close), "{lang:?} {w}:\n{screen}");
+            assert!(screen.contains(esc), "{lang:?} {w}:\n{screen}");
+        }
+    }
+    let mut app = shown_view("dark");
+    let screen = text(&mut app, 120, 40);
+    assert!(screen.contains("7.4 GiB + unknown"), "{screen}");
+    assert!(!screen.contains("up to 7.4 GiB"), "{screen}");
+}
+
+/// The Clean all confirm at 40 and 50 columns still names its buttons.
+#[test]
+fn cleanup_view_clean_all_confirm_fits_narrow_widths() {
+    for w in [40u16, 50] {
+        let mut app = shown_view("dark");
+        key(&mut app, KeyCode::Char('c'));
+        assert!(app.dialog.is_some());
+        let screen = text(&mut app, w, 24);
+        for b in ["Remove all", "Only the regenerable ones", "Cancel"] {
+            assert!(screen.contains(b), "{w} {b}:\n{screen}");
+        }
+    }
+}
+
+/// The freed size on the title row is never cut, in any flow (running, throttled, paused,
+/// done), at any width from 30 to 120, in both languages, with counters up to 99/99, sizes up
+/// to 999.9 GiB and with or without an unmeasured item.
+#[test]
+fn cleanup_view_title_row_never_cuts_the_freed_size() {
+    use crate::commands::cleanup::freed_text;
+    for lang in [Lang::En, Lang::Vi] {
+        for w in [30u16, 33, 36, 40, 45, 50, 60, 80, 120] {
+            for (before, total) in [(0usize, 2usize), (97, 99)] {
+                for gib in [4u64, 999] {
+                    for unmeasured in [false, true] {
+                        for done in [false, true] {
+                            for flow in [Flow::Running, Flow::Slowed, Flow::PausedInput] {
+                                if done && flow != Flow::Running {
+                                    continue;
+                                }
+                                let mut app = shown_view("dark");
+                                app.settings.language = lang;
+                                mid_run(
+                                    &mut app,
+                                    &[
+                                        "dangling",
+                                        "sha256:aa11",
+                                        "2049:77:/home/user/DEV/api/target",
+                                    ],
+                                    flow,
+                                );
+                                let v = app.cleanup_ui.view.as_mut().unwrap();
+                                let a = v.run[0];
+                                let r = v.run[1];
+                                let waiting = v.run[2];
+                                v.groups[a.0].entries[a.1].freed =
+                                    Some(gib * GIB / (before.max(1) as u64));
+                                // `before` measured removed items (at least one), one removed
+                                // item that could not be measured, the running one, then the
+                                // waiting.
+                                let mut run = vec![a; before.max(1)];
+                                if unmeasured {
+                                    let n = v
+                                        .entries()
+                                        .position(|e| e.item.key == "3f2a9c1d0b7e")
+                                        .unwrap();
+                                    let (g, e) = v.position(n).unwrap();
+                                    let entry = &mut v.groups[g].entries[e];
+                                    entry.checked = false;
+                                    entry.mark = Some(Mark::Ended(Outcome::Done));
+                                    entry.freed = None;
+                                    run.push((g, e));
+                                }
+                                run.push(r);
+                                v.groups[waiting.0].entries[waiting.1].mark = Some(Mark::Waiting);
+                                while run.len() < total {
+                                    run.push(waiting);
+                                }
+                                v.run = run;
+                                if done {
+                                    // Both measured: only the item above can make it "at least".
+                                    for (g, e, bytes) in
+                                        [(r.0, r.1, GIB / 2), (waiting.0, waiting.1, 1 << 20)]
+                                    {
+                                        let entry = &mut v.groups[g].entries[e];
+                                        entry.mark = Some(Mark::Ended(Outcome::Done));
+                                        entry.freed = Some(bytes);
+                                    }
+                                    v.phase = Phase::Done;
+                                }
+                                let want = freed_text(lang, v.freed());
+                                assert_eq!(
+                                    want.starts_with(if lang == Lang::En {
+                                        "at least"
+                                    } else {
+                                        "ít nhất"
+                                    }),
+                                    unmeasured,
+                                    "{want}"
+                                );
+                                if gib == 999 {
+                                    assert!(want.contains("999."), "≥ 100 GiB: {want}");
+                                }
+                                let row = text(&mut app, w, 24).lines().nth(1).unwrap().to_string();
+                                assert!(
+                                    row.contains(&want),
+                                    "{lang:?} w={w} n={total} gib={gib} unmeasured={unmeasured} done={done} {flow:?}: {want:?} not whole in\n{row}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }

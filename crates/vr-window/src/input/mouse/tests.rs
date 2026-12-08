@@ -232,3 +232,51 @@ fn bogus_wheel_deltas_are_bounded() {
         1
     );
 }
+
+/// FX-L1: ctrl going down or up under a still pointer sends a `Moved` at its cell with the new
+/// modifiers and the modifier-only mark (only the link hover follows it); other modifiers, a
+/// held button, a pointer out of the window or never seen send nothing.
+#[test]
+fn a_ctrl_change_under_a_still_pointer_moves_at_its_cell() {
+    let l = layout();
+    let ctrl = ModifiersState::CONTROL;
+    let mut m = MouseInput::new();
+    assert_eq!(m.modifiers_changed(NONE, ctrl), None, "no position yet");
+
+    m.moved(&l, 20.0, 30.0, NONE).unwrap();
+    let ev = m.modifiers_changed(NONE, ctrl).unwrap();
+    assert_eq!((ev.kind, ev.column, ev.row), (MouseEventKind::Moved, 1, 1));
+    assert_eq!(ev.modifiers, KeyModifiers::CONTROL | MODIFIERS_ONLY);
+    let up = m.modifiers_changed(ctrl, NONE).unwrap();
+    assert_eq!(up.modifiers, MODIFIERS_ONLY);
+    // A real motion or press never carries the mark.
+    assert!(
+        !m.moved(&l, 40.0, 30.0, ModifiersState::all())
+            .unwrap()
+            .modifiers
+            .intersects(MODIFIERS_ONLY)
+    );
+
+    // Out of the window: nothing until the pointer is back over it (same cell as before).
+    m.left();
+    assert_eq!(m.modifiers_changed(NONE, ctrl), None, "pointer outside");
+    assert_eq!(m.moved(&l, 45.0, 35.0, NONE), None, "same cell");
+    assert!(
+        m.modifiers_changed(NONE, ctrl).is_some(),
+        "back over the window"
+    );
+    assert_eq!(
+        m.modifiers_changed(NONE, ModifiersState::SHIFT),
+        None,
+        "ctrl unchanged"
+    );
+    assert_eq!(
+        m.modifiers_changed(ctrl, ctrl | ModifiersState::SHIFT),
+        None,
+        "ctrl still held"
+    );
+
+    m.button(WinitButton::Left, ElementState::Pressed, NONE)
+        .unwrap();
+    assert_eq!(m.modifiers_changed(NONE, ctrl), None, "a button is held");
+}

@@ -8,4 +8,4 @@ pub mod mouse;
 
 pub use ime::{ImeInput, PreeditText};
 pub use key::{KeyInput, key_events, modifiers, translate_key};
-pub use mouse::{MouseInput, cell_at_clamped};
+pub use mouse::{MODIFIERS_ONLY, MouseInput, cell_at_clamped};

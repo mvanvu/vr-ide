@@ -622,6 +622,12 @@ fn welcome_lists_each_root_and_the_recent_workspaces() {
         "{screen}"
     );
     assert!(!screen.contains("1  shop"), "{screen}");
+    // The row adds its folders to this window; the cue says so, in both languages.
+    assert!(screen.contains("2  team  + add"), "{screen}");
+    let mut vi = multi_root_app();
+    vi.settings.language = vr_config::UiLanguage::Vi;
+    let screen = lines(&mut vi, 120, 100).join("\n");
+    assert!(screen.contains("2  team  + thêm"), "{screen}");
     // One root: no PROJECT list, the dashboard as before (snapshots above).
     let mut one = welcome_app();
     let screen = lines(&mut one, 120, 40).join("\n");
