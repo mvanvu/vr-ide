@@ -1399,6 +1399,7 @@ scanning_first = "Đang quét docker, kết quả build và bộ đệm công c�
 selected = "đã chọn {count} · {size}"
 progress = "{i}/{n} {what}… · đã giải phóng {freed}"
 progress_between = "{i}/{n} · đã giải phóng {freed}"
+progress_min = "{freed} · {i}/{n}"
 finished = "giải phóng {freed} · xong: đã xoá {removed}/{n}"
 busy = "Đang có lượt dọn khác chạy (bộ dọn của nhóm hoặc cửa sổ vr-ide khác). Lát nữa nhấn r để quét lại."
 empty = "Không có gì để dọn: đã kiểm tra docker, kết quả build và bộ đệm công cụ."

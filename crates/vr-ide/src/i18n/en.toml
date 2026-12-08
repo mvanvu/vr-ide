@@ -1407,6 +1407,7 @@ scanning_first = "Scanning docker, build output and tool caches… Nothing is re
 selected = "{count} selected · {size}"
 progress = "{i}/{n} {what}… · freed so far {freed}"
 progress_between = "{i}/{n} · freed so far {freed}"
+progress_min = "{freed} · {i}/{n}"
 finished = "{freed} freed · done: {removed} of {n} removed"
 busy = "Another cleanup is running (the team janitor or another vr-ide window). Press r to scan again in a moment."
 empty = "Nothing to clean up: docker, build output and tool caches were checked."

@@ -255,6 +255,24 @@ fn status(view: &View, lang: Lang, room: usize) -> String {
         Phase::Running => {
             let (ended, total) = view.progress();
             let freed = freed_text(lang, view.freed());
+            // Without the action: the full words where they fit, else only the figures, so the
+            // freed size is never the part that is cut.
+            let between = |i: usize| {
+                let full = i18n::tf(
+                    lang,
+                    "cleanup.progress_between",
+                    &[("i", &i), ("n", &total), ("freed", &freed)],
+                );
+                if width_of(&full) <= room {
+                    full
+                } else {
+                    i18n::tf(
+                        lang,
+                        "cleanup.progress_min",
+                        &[("i", &i), ("n", &total), ("freed", &freed)],
+                    )
+                }
+            };
             match view.current() {
                 Some((i, e)) => {
                     let line = |what: &str| {
@@ -280,18 +298,10 @@ fn status(view: &View, lang: Lang, room: usize) -> String {
                         let cut = truncate(&what, avail + 1);
                         line(cut.strip_suffix('…').unwrap_or(&cut))
                     } else {
-                        i18n::tf(
-                            lang,
-                            "cleanup.progress_between",
-                            &[("i", &(i + 1)), ("n", &total), ("freed", &freed)],
-                        )
+                        between(i + 1)
                     }
                 }
-                None => i18n::tf(
-                    lang,
-                    "cleanup.progress_between",
-                    &[("i", &ended), ("n", &total), ("freed", &freed)],
-                ),
+                None => between(ended),
             }
         }
         Phase::Done => {
@@ -438,9 +448,17 @@ pub fn render(buf: &mut Buffer, area: Rect, app: &mut App, theme: &Theme) {
     let wu = usize::from(w);
     // Title row: the name, and on the right what the pass is doing.
     let title = i18n::t(lang, "cleanup.title");
-    let end = put(buf, x0, area.y, title, w, s.title);
-    let room = usize::from((x0 + w).saturating_sub(end)).saturating_sub(2);
-    let st = status(view, lang, room);
+    let beside = wu.saturating_sub(width_of(title)).saturating_sub(2);
+    let mut room = beside;
+    let mut st = status(view, lang, room);
+    // While running, the freed size is the only total there is: when it does not fit beside the
+    // name, the name gives way and the status takes the row.
+    if matches!(view.phase, Phase::Running) && width_of(&st) > beside {
+        room = wu.saturating_sub(1);
+        st = status(view, lang, room);
+    } else {
+        put(buf, x0, area.y, title, w, s.title);
+    }
     if room > 0 && !st.is_empty() {
         let st = truncate(&st, room);
         let sx = x0 + w - width_of(&st) as u16;

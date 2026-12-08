@@ -2565,3 +2565,28 @@ fn cleanup_view_done_title_keeps_the_freed_size_at_50_columns() {
     let row = text(&mut app, 50, 24).lines().nth(1).unwrap().to_string();
     assert!(row.contains("4.0 GiB freed"), "{row}");
 }
+
+/// While running, the freed-so-far size is whole at 40, 50 and 80 columns, in both languages,
+/// also with an unmeasured item ("at least ...") and two-digit counters.
+#[test]
+fn cleanup_view_running_keeps_the_freed_size_whole_at_narrow_widths() {
+    for (lang, want) in [
+        (Lang::En, "at least 4.0 GiB"),
+        (Lang::Vi, "ít nhất 4.0 GiB"),
+    ] {
+        for w in [40u16, 50, 80] {
+            let mut app = shown_view("dark");
+            app.settings.language = lang;
+            mid_run(&mut app, &["dangling", "sha256:aa11"], Flow::Running);
+            let v = app.cleanup_ui.view.as_mut().unwrap();
+            // One removed item is not measured, so the total is "at least".
+            let &(g, e) = v.run.first().unwrap();
+            v.groups[g].entries[e].freed = Some(4 * GIB);
+            let &(g, e) = v.run.last().unwrap();
+            v.groups[g].entries[e].mark = Some(Mark::Ended(Outcome::Done));
+            v.groups[g].entries[e].freed = None;
+            let row = text(&mut app, w, 24).lines().nth(1).unwrap().to_string();
+            assert!(row.contains(want), "{lang:?} {w}:\n{row}");
+        }
+    }
+}
