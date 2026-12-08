@@ -756,15 +756,9 @@ pub(crate) fn in_accounts(app: &App, dir: &Path) -> bool {
         .state_dir
         .clone()
         .unwrap_or_else(vr_config::state_dir);
-    let (Ok(accounts), Ok(dir)) = (
-        // place: guarded (a LOCAL path, see above)
-        crate::ai::accounts::accounts_dir(&state).canonicalize(),
-        // place: guarded (a LOCAL path, see above)
-        dir.canonicalize(),
-    ) else {
-        return false;
-    };
-    dir.starts_with(accounts)
+    // The app's own store is always in the shared list the walks and listings consult.
+    crate::ai::accounts::protect(&state);
+    vr_core::private::is_private(dir)
 }
 
 /// The one way path completion reads a folder `base` of `place`: this disk for LOCAL (never

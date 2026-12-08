@@ -60,15 +60,17 @@ pub enum SearchMsg {
 /// The walk used by project search and replace: the same policy as vr-fs (D15) — `.gitignore`
 /// honoured with or without a git repository, `.git/info/exclude` and global excludes, hidden
 /// files included, `.git` skipped, links not followed. Configured here identically because
-/// vr-fs does not export its builder.
+/// vr-fs does not export its builder. An AI account folder below `root` is never entered
+/// (SEC-16).
 pub(crate) fn walk_builder(root: &Path) -> WalkBuilder {
+    let skip = vr_core::private::Skip::under(root);
     let mut b = WalkBuilder::new(root);
     b.hidden(false)
         .parents(false)
         .ignore(false)
         .require_git(false)
         .follow_links(false)
-        .filter_entry(|e| e.file_name() != ".git");
+        .filter_entry(move |e| e.file_name() != ".git" && !skip.hides(e.path()));
     b
 }
 
@@ -218,6 +220,14 @@ fn run_search(
     };
     let mut readable = Vec::with_capacity(roots.len());
     for root in roots {
+        // A root in an AI account folder is not even opened (SEC-16).
+        if vr_core::private::Skip::under(&root).whole() {
+            let _ = tx.send(SearchMsg::Error(format!(
+                "{}: private folder",
+                root.display()
+            )));
+            continue;
+        }
         match fs::read_dir(&root) {
             Ok(_) => readable.push(root),
             Err(e) => {
@@ -306,7 +316,8 @@ fn visit(
         return WalkState::Continue;
     };
     if ft.is_symlink() {
-        if !path.is_file() {
+        // A link into an AI account folder is never read (SEC-16).
+        if vr_core::private::is_private(path) || !path.is_file() {
             return WalkState::Continue;
         }
         // The target inside the project (any of its roots) is listed under its own name
@@ -624,6 +635,40 @@ mod tests {
             .collect();
         v.dedup();
         v
+    }
+
+    #[test]
+    fn search_never_reads_the_ai_accounts_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let accounts = root.join(".local/state/vr-ide/accounts");
+        write(&accounts, "work/.credentials.json", "needle token\n");
+        write(root, ".local/state/vr-ide/recent.toml", "needle\n");
+        write(root, "src/main.rs", "needle\n");
+        vr_core::private::protect(&accounts);
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(accounts.join("work/.credentials.json"), root.join("c"))
+            .unwrap();
+        let mut found: Vec<PathBuf> = matches_of(&run(root, &q("needle")))
+            .into_iter()
+            .map(|m| m.path)
+            .collect();
+        found.sort();
+        assert_eq!(
+            found,
+            [
+                root.join(".local/state/vr-ide/recent.toml"),
+                root.join("src/main.rs")
+            ]
+        );
+        // A root inside the folder is refused, not walked.
+        let msgs = run(&accounts.join("work"), &q("needle"));
+        assert!(matches_of(&msgs).is_empty());
+        assert!(
+            msgs.iter()
+                .any(|m| matches!(m, SearchMsg::Error(e) if e.contains("private folder"))),
+            "{msgs:?}"
+        );
     }
 
     #[test]

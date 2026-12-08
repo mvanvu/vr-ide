@@ -290,7 +290,7 @@ const MARKED: &[(&str, &str, usize)] = &[
     // S13b: the active workspace folder of a place scopes that place's search; S13c: the
     // lexical scope check against a server place's own folders and the roots its search walks.
     ("commands/search.rs", "own-place", 3),
-    ("commands/slash.rs", "guarded", 7),
+    ("commands/slash.rs", "guarded", 5),
     ("commands/slash.rs", "local-state", 3),
     // S13b: a place's folder as the base, rename root and relative path of its own files.
     ("commands/slash.rs", "own-place", 3),

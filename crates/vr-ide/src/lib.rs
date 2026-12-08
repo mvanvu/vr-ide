@@ -99,6 +99,8 @@ mod place_audit_tests;
 #[cfg(test)]
 mod place_tests;
 #[cfg(test)]
+mod private_guard_tests;
+#[cfg(test)]
 mod reload_tests;
 #[cfg(test)]
 mod remote_ai_tests;
