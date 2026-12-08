@@ -108,7 +108,7 @@ and run `sh vr-ide-install.sh`.
 The script downloads the latest release's `SHA256SUMS`, its signature `SHA256SUMS.asc` and the
 `.deb` into a private temp folder, checks the signature against the release key built into the
 script (fingerprint `2C30E91F97E5A566BEFF373736C30B9165329B85`, also in this repository at
-`packaging/apt/vr-ide.asc`; vr-ide and vr-telex share this key) and the `.deb`'s SHA-256, and
+`packaging/apt/vr-ide.asc`; vr-ide and project-a share this key) and the `.deb`'s SHA-256, and
 stops before `sudo` if any check fails. Then it runs `sudo apt install -y` on the `.deb` (sudo
 asks for your password) and removes the temp folder. It refuses to run as root.
 
@@ -658,7 +658,7 @@ asking (see [Workspace](#workspace-several-folders)).
 - Dragging the mouse selects and copies to the clipboard; a click on one cell only gives the focus
   (it selects nothing and leaves the clipboard as it was). `ctrl+shift+v` pastes (bracketed when
   the program asked for it), as does your terminal's own paste; in the window it also works while
-  an input method such as vr-telex is on, including right after a word typed in Vietnamese mode.
+  an input method such as project-a is on, including right after a word typed in Vietnamese mode.
 - `ctrl+click` on a link opens it ([Links](#links-in-terminal-and-ai-tabs)).
 - Colours: the terminal panel and the AI panel follow the theme. In `synthwave` and `dracula` they
   take the editor's own background, text and selection colours; in `dark` and `light`, which leave
@@ -1086,7 +1086,7 @@ and known hosts apply as they do in a terminal.
 - Open the command window (`F1`) and type `ssh` and a space (or `/ssh `, or pick SSH: Connect to
   Host). The list shows the open sessions first, then recently used lines, then the `Host` names
   of `~/.ssh/config` and the files it includes (patterns such as `*` are left out). Type what you
-  would type after `ssh ` in a terminal: `/ssh -i credentials/id_fixecom root@app.fixecom.vn`,
+  would type after `ssh ` in a terminal: `/ssh -i credentials/id_example root@app.example.vn`,
   `/ssh -p 2222 user@host`, `/ssh -J jump host`. The first row is what you typed; under the list
   the window shows `runs: ssh …`, the exact command with relative paths shown resolved. Enter
   starts the highlighted row.

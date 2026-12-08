@@ -1585,7 +1585,7 @@ fn busy_lock_keeps_only_the_newest_usage_record() {
 fn a_record_whose_reset_passed_while_closed_reads_as_reset() {
     let d = state_dir();
     let now = crate::ai::usage::now_secs();
-    let all = vec!["mvanvu".to_string(), "vufixecom".to_string()];
+    let all = vec!["mvanvu".to_string(), "workacct1".to_string()];
     for (window, sticky, reset) in [("five_hour", false, now - 60), ("seven_day", true, now - 1)] {
         let text = serde_json::json!({
             "claude/mvanvu": {
@@ -1594,7 +1594,7 @@ fn a_record_whose_reset_passed_while_closed_reads_as_reset() {
                 "sticky": sticky,
                 "usage": {window: {"used_percentage": 100, "resets_at": reset}, "as_of": reset - 7200},
             },
-            "claude/vufixecom": {"works": true, "limited_until": now + 5400},
+            "claude/workacct1": {"works": true, "limited_until": now + 5400},
         });
         std::fs::write(d.path().join(STATE_FILE), text.to_string()).unwrap();
         for map in [load_state(d.path()), Writes::default().load(d.path())] {
@@ -1617,10 +1617,10 @@ fn a_record_whose_reset_passed_while_closed_reads_as_reset() {
                 },
                 "{window}: reads as reset"
             );
-            let tried = [Some("vufixecom".to_string())];
+            let tried = [Some("workacct1".to_string())];
             assert_eq!(
                 crate::ai::switch::next_account(
-                    Some("vufixecom"),
+                    Some("workacct1"),
                     &all,
                     &map,
                     "claude",

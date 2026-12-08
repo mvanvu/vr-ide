@@ -96,8 +96,8 @@ fn sec_2_destination_and_label() {
         ("-J jump host", "host"),
         ("ssh://u@h:2", "u@h:2"),
         (
-            "-i credentials/id_fixecom root@app.fixecom.vn",
-            "root@app.fixecom.vn",
+            "-i credentials/id_example root@app.example.vn",
+            "root@app.example.vn",
         ),
         ("-- h -v", "h"),
         ("h -- -v", "h"),
@@ -218,20 +218,20 @@ fn local_command_words_are_named() {
 
 #[test]
 fn the_shown_command_resolves_relative_path_values_only() {
-    let base = Path::new("/home/user/DEV/fixecom");
+    let base = Path::new("/home/user/DEV/example");
     let shown = |s: &str| shown_command(line(s).words(), base);
     assert_eq!(
-        shown("-i credentials/id_fixecom root@app.fixecom.vn"),
-        "ssh -i /home/user/DEV/fixecom/credentials/id_fixecom root@app.fixecom.vn"
+        shown("-i credentials/id_example root@app.example.vn"),
+        "ssh -i /home/user/DEV/example/credentials/id_example root@app.example.vn"
     );
     assert_eq!(
         shown("-icredentials/k -F cfg -o IdentityFile=k2 -E log -S s h"),
-        "ssh -i/home/user/DEV/fixecom/credentials/k -F /home/user/DEV/fixecom/cfg -o \
-         IdentityFile=/home/user/DEV/fixecom/k2 -E /home/user/DEV/fixecom/log -S \
-         /home/user/DEV/fixecom/s h"
+        "ssh -i/home/user/DEV/example/credentials/k -F /home/user/DEV/example/cfg -o \
+         IdentityFile=/home/user/DEV/example/k2 -E /home/user/DEV/example/log -S \
+         /home/user/DEV/example/s h"
     );
     assert_eq!(shown("-i /abs/k -p 22 h"), "ssh -i /abs/k -p 22 h");
-    assert_eq!(shown("-i 'a b' h"), "ssh -i '/home/user/DEV/fixecom/a b' h");
+    assert_eq!(shown("-i 'a b' h"), "ssh -i '/home/user/DEV/example/a b' h");
     // The remote command is shown as typed, not as paths.
     assert_eq!(shown("h cat -i x"), "ssh h cat -i x");
     assert_eq!(shown("-i ~/k h"), "ssh -i /home/u/k h");
@@ -244,13 +244,13 @@ fn the_shown_command_resolves_relative_path_values_only() {
 
 #[test]
 fn the_command_wraps_at_spaces_and_after_slashes() {
-    let text = "runs: ssh -i /home/user/DEV/fixecom/credentials/id_fixecom root@app.fixecom.vn";
+    let text = "runs: ssh -i /home/user/DEV/example/credentials/id_example root@app.example.vn";
     let lines = wrap_command(text, 52, 6);
     assert_eq!(
         lines,
         [
-            "runs: ssh -i /home/user/DEV/fixecom/credentials/",
-            "      id_fixecom root@app.fixecom.vn"
+            "runs: ssh -i /home/user/DEV/example/credentials/",
+            "      id_example root@app.example.vn"
         ]
     );
     assert_eq!(wrap_command("runs: ssh h", 52, 6), ["runs: ssh h"]);
