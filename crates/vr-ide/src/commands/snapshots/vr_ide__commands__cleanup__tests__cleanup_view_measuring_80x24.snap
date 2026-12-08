@@ -22,7 +22,7 @@ expression: t.backend()
 " npm cache                                                           measuring… "
 "                                                                                "
 "                                                                                "
-" Found so far (4 items), still measuring…                         up to 4.3 GiB "
+" Found so far (4 items), still measuring…                     4.3 GiB + unknown "
 " ────────────────────────────────────────────────────────────────────────────── "
 "  Stop                                                                   s stop "
 " /home/user/DEV/shop                                                            "

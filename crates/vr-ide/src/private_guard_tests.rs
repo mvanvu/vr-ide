@@ -74,7 +74,10 @@ fn private_guard_explorer_with_hidden_files_shown_never_lists_the_folder() {
     let (d, mut app, accounts) = home();
     app.explorer.visible = true;
     explorer::ensure_loaded(&mut app);
-    app.run_command("explorer.toggle_hidden", crate::commands::CmdArgs::None);
+    // Hidden files are shown by default; the toggle runs only when a setting turned them off.
+    if !app.explorer.tree.show_hidden() {
+        app.run_command("explorer.toggle_hidden", crate::commands::CmdArgs::None);
+    }
     assert!(app.explorer.tree.show_hidden());
     let state = d.path().join(".local/state/vr-ide");
     for dir in [

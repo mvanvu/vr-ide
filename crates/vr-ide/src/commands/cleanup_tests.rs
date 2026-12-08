@@ -2236,10 +2236,13 @@ fn cleanup_view_snapshots_the_running_progress() {
             !screen_text.contains("Freed so far (measured)"),
             "the freed size is in the title only:\n{screen_text}"
         );
+        // The fixture's removed item also has a 4.0 GiB estimate ("up to"), so count the
+        // freed forms: once in the title, once on the item's result line.
         assert_eq!(
-            screen_text.matches("4.0 GiB").count(),
+            screen_text.matches("freed so far 4.0 GiB").count()
+                + screen_text.matches("freed 4.0 GiB").count(),
             2,
-            "title and item row:\n{screen_text}"
+            "title and item result line:\n{screen_text}"
         );
         assert!(
             screen_text.contains(" [x] redis:6.2"),

@@ -22,7 +22,7 @@ expression: t.backend()
 "   -  /home/user/DEV/shop/target                                        1.0 GiB "
 "      blocked: open in a vr-ide window                                          "
 " pip cache                                                                      "
-" Total to free (6 items)                                          up to 7.4 GiB "
+" Total to free (6 items)                                      7.4 GiB + unknown "
 " ─ ↓ 2 more ─────── space check · a category · enter clean · c all · esc close  "
 "  Clean selected…   Clean all   Rescan   Close                                  "
 " /home/user/DEV/shop                                                            "
