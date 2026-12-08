@@ -475,3 +475,21 @@ Plan 02_plan-hotup.md rev 2 answers review_plan-hotup.md B1–B10/N1–N16. Each
 - User asked: when done, update README and report a summary of all features.
 - Reading taken (Recommended): README.md (+ docs/*.md where needed) updated in English for every WS2 feature, verified against code; it rides the same merge + `git push origin master` already approved for this run; the summary of ALL features is written in Vietnamese in the 🏁 final report (no artifact, per the user's global rule), drafted in $TEAM_WS/07_features_vi.md.
 - confirm-on-return: no.
+
+## D-WS2-19 (12:00) — dependencies bundled with every install
+- User: every dependency package must ship with the official installation; scope confirmed: the official package and the source install (scripts/install.sh).
+- Plan: FU-PKG audits runtime dependencies, bundles them in the package, and makes install.sh use checksum-pinned prebuilt helpers instead of requiring zig/cargo-zigbuild/musl (D34 kept: those tools stay maintainer-only).
+
+## D-WS2-20 (away, 12:05) — calendar borders win over the density rule
+- USER 12:04 after running install.sh (binary 11:51 from master 344dfcd): "the new IDE's calendar still has no borders". Cause: D-WS2-13/15 (taken while away) keep the plain grid unless the bordered page shows as much as the plain one, which is false at common window sizes.
+- Taken (Recommended reading of the user's words): the grid is bordered whenever the column is ≥ 50 cells and the bordered grid fits; almanac content that no longer fits leaves from the bottom. Plain grid only when the bordered grid cannot fit. Folded into FU-CAL.
+- confirm-on-return: yes (reverses D-WS2-13/15; some almanac rows drop at smaller windows).
+
+## D-WS2-21 (away, 12:11) — source install of an unreleased version without helpers
+- FU-PKG: scripts/install.sh installs checksum-pinned prebuilt helpers by default (no zig). When the checkout's version has no published helpers and no verified dist/, it stops and lists the choices (`--without-helpers`, `--build-helpers`) instead of silently installing the app without them.
+- Taken (Recommended, matches "every dependency bundled"): stop with choices. confirm-on-return: yes (behaviour change for unreleased versions).
+- Leader found the v0.1.0 release has no separate vr-server assets → FU-PKG fix round 1: take the helpers from the published .deb, verified by SHA256SUMS and the pins.
+
+## D-WS2-22 (away, 12:21) — what counts as a helper change for install.sh
+- install.sh compares crates/vr-server and crates/vr-proto with the release tag: changed → build the helpers locally when zig is present, otherwise warn that the release helper may be older.
+- Taken: changes under those crates' tests/ (and benches/examples) do not count; src/ changes always count (code cannot tell testkit-only cfg reliably). Today's master therefore builds/warns until the next release. confirm-on-return: no.

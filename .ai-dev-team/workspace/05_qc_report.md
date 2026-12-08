@@ -4109,3 +4109,40 @@ GF16 snapshot diffs (120x40, 80x24 cleanup_view_running): the duplicate "Freed s
 | USER-20 | ok, one heavy command at a time |
 | USER-4 / SEC-16 | ok, nothing touched or read |
 | Snapshots | only intended diffs |
+
+## GATE-WS2FU
+Commit 04d3db2 (team/ws2fu, worktree .claude/worktrees/ws2fu-int, base 344dfcd). Result: QC_FAIL (vr-remote e2e).
+
+| # | command | result |
+|---|---|---|
+| 1 | cargo fmt --all --check; bash -n scripts/install.sh | pass / pass |
+| 2 | clippy --workspace --all-targets -D warnings | pass, 0 warnings |
+| 3 | test -p vr-core / vr-fs / vr-search | pass: core 182+6+1+6, fs 80+13+2, search 46+5; 0 failed |
+| 4 | test -p vr-remote --features testkit --no-fail-fast | FAIL: lib 97 pass (builds install_/build_server_ ok); e2e_install 9 pass; other targets pass (21, 57, 17, 30, 24, 19, 18, 50, 6); e2e_drop 7 pass, 2 FAIL; e2e_sshd 1 FAIL |
+| 5 | test -p vr-ide --lib | first run 3177 pass / 10 fail (all snapshot diffs); after accepting snapshots in 2 rounds: 3187 pass, 0 fail, 15 ignored |
+| 6 | test -p vr-ide --test remote_guard | pass, 25 passed (661 s) |
+
+Failures (step 4):
+- e2e_drop_cut_before_end_keeps_the_old_file and e2e_drop_cut_before_end_leaves_no_temp: panic at crates/vr-remote/tests/e2e_drop.rs:376 "the save's first bytes left the client" (wait_for read_bytes(up) >= r0 + 32 KiB timed out). Reproduced on a rerun of that file alone (same 2 fail, 7 pass), so not flaky.
+- e2e_sshd_login_install_kill_of_the_master_and_relogin: /usr/sbin/sshd not found (D33), tests/common/mod.rs:81. Environment: no sshd on the host; VR_REMOTE_E2E_SKIP not set as instructed.
+
+Leftover ssh-agent: 0 new. Processes present at the end: 45012, 48715 (excluded) plus 1947673, 2050895, 2051006, 2054534, 2054712, 2146101, all started 11:48-12:16, before this gate began (about 12:25), so not from it.
+
+Snapshots accepted (diff checked: right column unchanged on every one; assertion_line stripped; no .snap.new left):
+- Aligned folded Sao row only (1 row): slash_tests render_slash_list_120x40, render_slash_error_120x40; i18n welcome_vi_120x40; welcome_120x40; welcome_legacy_keyboard_120x40; welcome_ssh_active_120x40.
+- D-WS2-20 bordered grid, bottom fact rows dropped: ai_hidden_notify_120x40; welcome_no_folder_120x40; welcome_cal_feb2027_en_120x36; welcome_cal_feb2027_vi_120x36; welcome_cal_nov2026_en_120x40; welcome_cal_nov2026_vi_120x40; welcome_cal_thanh_long_vi_120x40. (Nov 2026 also gets a blank spacer row under the CALENDAR title and loses the Tiết/Ngày/Sao rows; left column only.)
+
+## Rule check GATE-WS2FU
+| Rule | Result |
+|---|---|
+| USER-20 | pass: every cargo command via run-heavy.sh, one at a time |
+| USER-4 | pass: no extra scope |
+| SEC-16 | pass: no secrets handled, no new ssh-agent |
+| BASE-14/15 | pass: no polling, nothing stopped |
+| Snapshots | pass: only intended FU-CAL/FU-DC diffs accepted |
+| vr-remote e2e | FAIL: e2e_drop x2 (e2e_drop.rs:376), e2e_sshd (no sshd) |
+
+## GATE-WS2FU close-out (leader, 12:57)
+- GF17 a31d7a4 (test-only: crates/vr-remote/tests/common/mod.rs, e2e_drop.rs): e2e_drop 9/9 twice via run-heavy, clippy -p vr-remote --test e2e_drop -D warnings clean, rustfmt --check clean (04_dev_GF17.md). Nothing else changed since the gate run.
+- Result on a31d7a4: all gate commands pass except e2e_sshd_login_install_kill_of_the_master_and_relogin — env-red (no /usr/sbin/sshd on this host; needs sudo apt install openssh-server → held for user).
+- Verdict: QC_PASS with one env-red test.
