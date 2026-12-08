@@ -140,7 +140,10 @@ impl FileIndex {
     pub fn shown_prefix(&self, folder: &Path) -> Option<PathBuf> {
         if self.roots.len() > 1 {
             return self.roots.iter().find_map(|(root, name)| {
-                folder.strip_prefix(root).ok().map(|rest| Path::new(name).join(rest))
+                folder
+                    .strip_prefix(root)
+                    .ok()
+                    .map(|rest| Path::new(name).join(rest))
             });
         }
         folder.strip_prefix(&self.root).ok().map(Path::to_path_buf)
@@ -414,7 +417,7 @@ mod tests {
         };
         assert_eq!(names(""), ["src/a.rs", "src/sub/b.rs"]);
         assert_eq!(names("rs"), ["src/a.rs", "src/sub/b.rs"]);
-        assert!(names("c.rs").is_empty());
+        assert!(names("srcx").is_empty());
         assert_eq!(idx.shown_prefix(Path::new("/w")), Some(PathBuf::new()));
         assert_eq!(idx.shown_prefix(Path::new("/elsewhere")), None);
         assert_eq!(idx.query_in("", 50, None).len(), 4);

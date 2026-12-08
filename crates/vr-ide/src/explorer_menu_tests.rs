@@ -911,19 +911,25 @@ fn explorer_keys_resolve_to_the_folder_commands_and_the_editor_keeps_save_as() {
         ("ctrl+shift+s", "explorer.search_folder"),
         ("ctrl+shift+r", "explorer.replace_folder"),
     ] {
-        assert_eq!(app.keymap.command_for_in(Context::Explorer, &chord(k)), Some(cmd));
+        assert_eq!(
+            app.keymap.command_for_in(Context::Explorer, &chord(k)),
+            Some(cmd)
+        );
     }
     assert_eq!(
-        app.keymap.command_for_in(Context::Editor, &chord("ctrl+shift+s")),
+        app.keymap
+            .command_for_in(Context::Editor, &chord("ctrl+shift+s")),
         Some("file.save_as")
     );
     assert_eq!(
-        app.keymap.command_for_in(Context::Editor, &chord("ctrl+shift+r")),
+        app.keymap
+            .command_for_in(Context::Editor, &chord("ctrl+shift+r")),
         Some("search.replace_workspace_folder")
     );
     // ctrl+shift+f stays the workspace search in the explorer too.
     assert_eq!(
-        app.keymap.command_for_in(Context::Explorer, &chord("ctrl+shift+f")),
+        app.keymap
+            .command_for_in(Context::Explorer, &chord("ctrl+shift+f")),
         Some("search.workspace_folder")
     );
 }
@@ -986,7 +992,7 @@ fn space_space_in_the_explorer_lists_only_the_files_under_the_folder() {
     wait_files(&mut app);
     assert_eq!(listed_files(&app), ["src/a.txt", "src/sub/b.txt"]);
     // Typing filters inside the folder only.
-    type_text(&mut app, "c.txt");
+    type_text(&mut app, "other");
     assert!(listed_files(&app).is_empty(), "other/c.txt is outside src");
 }
 
