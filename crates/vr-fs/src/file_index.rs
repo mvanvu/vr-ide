@@ -285,6 +285,12 @@ fn walk_roots(roots: Vec<(PathBuf, String)>, tx: Sender<IndexMsg>) -> usize {
     let mut readable = 0;
     let mut truncated = false;
     for (root, name) in &roots {
+        // A root in an AI account folder is not even opened (SEC-16).
+        let skip = vr_core::private::Skip::under(root);
+        if skip.whole() {
+            errors.push(format!("{}: private folder", root.display()));
+            continue;
+        }
         if let Err(e) = std::fs::read_dir(root) {
             errors.push(format!("{}: {e}", root.display()));
             continue;
@@ -292,7 +298,7 @@ fn walk_roots(roots: Vec<(PathBuf, String)>, tx: Sender<IndexMsg>) -> usize {
         readable += 1;
         let prefix = several.then(|| Path::new(name));
         let start = files.len();
-        let walked = walk_one(root, prefix, &tx, &mut files, &mut visited);
+        let walked = walk_one(root, &skip, prefix, &tx, &mut files, &mut visited);
         files[start..].sort();
         match walked {
             Walked::Done => {}
@@ -326,6 +332,7 @@ fn walk_roots(roots: Vec<(PathBuf, String)>, tx: Sender<IndexMsg>) -> usize {
 /// Adds the files under `root` to `files` (relative, behind `prefix` when given).
 fn walk_one(
     root: &Path,
+    skip: &vr_core::private::Skip,
     prefix: Option<&Path>,
     tx: &Sender<IndexMsg>,
     files: &mut Vec<PathBuf>,
@@ -334,14 +341,15 @@ fn walk_one(
     // Same ignore policy as the tree: gitignore rules (with or without a
     // repo), `.git/info/exclude`, global excludes; dotfiles stay findable.
     // `parents(false)`: a root's rules never come from the folders above it, nor from
-    // another root.
+    // another root. An AI account folder below the root is never entered (SEC-16).
+    let skip = skip.clone();
     let walker = ignore::WalkBuilder::new(root)
         .hidden(false)
         .parents(false)
         .ignore(false)
         .require_git(false)
         .follow_links(false)
-        .filter_entry(|e| e.file_name() != ".git")
+        .filter_entry(move |e| e.file_name() != ".git" && !skip.hides(e.path()))
         .build();
 
     for entry in walker {
@@ -358,7 +366,11 @@ fn walk_one(
         let Some(ft) = entry.file_type() else {
             continue;
         };
-        let is_file = ft.is_file() || (ft.is_symlink() && entry.path().is_file());
+        // A link into an AI account folder is not followed, not even to see what it is.
+        let is_file = ft.is_file()
+            || (ft.is_symlink()
+                && !vr_core::private::is_private(entry.path())
+                && entry.path().is_file());
         if !is_file {
             continue;
         }
@@ -724,6 +736,45 @@ mod tests {
         assert_eq!(names(&some), ["web/keep.log", "web/src/main.rs"]);
         let err = build_roots_sync(&[(&gone, "gone")]).unwrap_err();
         assert!(err.contains("gone"), "{err}");
+    }
+
+    /// A root holding vr-ide's state folder: `.local/state/vr-ide/accounts/work/.credentials.json`
+    /// (the accounts folder protected), `.local/state/vr-ide/recent.toml` and `src/main.rs`.
+    fn root_with_state() -> (tempfile::TempDir, PathBuf) {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = tmp.path().join(".local/state/vr-ide");
+        let accounts = state.join("accounts");
+        touch(&accounts.join("work/.credentials.json"));
+        touch(&state.join("recent.toml"));
+        touch(&tmp.path().join("src/main.rs"));
+        vr_core::private::protect(&accounts);
+        (tmp, accounts)
+    }
+
+    #[test]
+    fn file_index_never_lists_the_ai_accounts_folder() {
+        let (tmp, accounts) = root_with_state();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(
+            accounts.join("work/.credentials.json"),
+            tmp.path().join("creds"),
+        )
+        .unwrap();
+        let index = build_sync(tmp.path());
+        let files: Vec<String> = index
+            .files()
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(files, [".local/state/vr-ide/recent.toml", "src/main.rs"]);
+        // Several roots: the same, and a root inside the folder is not walked at all.
+        let some = build_roots_sync(&[(tmp.path(), "home"), (&accounts.join("work"), "acc")]);
+        assert_eq!(
+            names(&some.unwrap()),
+            ["home/.local/state/vr-ide/recent.toml", "home/src/main.rs"]
+        );
+        let err = build_roots_sync(&[(&accounts.join("work"), "acc")]).unwrap_err();
+        assert!(err.contains("private folder"), "{err}");
     }
 
     #[test]

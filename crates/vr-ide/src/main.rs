@@ -79,6 +79,8 @@ fn main() -> Result<()> {
     // The editor starts here: remember the binary's own file, so a remote connect after an
     // upgrade replaced it says "restart" instead of blaming the newer packaged helper (PK4).
     vr_remote::builds::note_exe_at_start();
+    // Before anything is listed, walked or opened: the AI account folders never are (SEC-16).
+    vr_ide::ai::accounts::protect(&vr_config::state_dir());
     // The window process a launcher started (D95): it reports to the launcher until it shows.
     let detached = detach::take_child_flag(&mut args);
     if detached {

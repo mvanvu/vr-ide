@@ -880,6 +880,12 @@ impl App {
     /// `place_jobs::open_at` with its place.
     pub fn open_path(&mut self, path: &Path) -> anyhow::Result<()> {
         let path = self.resolve(path);
+        // Nothing in an AI account folder opens, whoever asks: Go to File, search, explorer,
+        // a typed path, the command line, a restored session (SEC-16).
+        if commands::slash::in_accounts(self, &path) {
+            let e = crate::workspace::WorkspaceError::Private(path);
+            anyhow::bail!("{}", e.message(self.lang()));
+        }
         // A tab of a server file with the same path is another file (SEC-S1).
         if let Some(i) = self
             .docs
