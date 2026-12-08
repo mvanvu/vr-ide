@@ -1,0 +1,20 @@
+[
+  {
+    "severity": "minor",
+    "title": "L1: ctrl+click opens a disguised OSC 8 target that was never shown (CWE-451)",
+    "file": "crates/vr-ide/src/links.rs",
+    "line": 112,
+    "evidence": "mouse(): `MK::Down(MB::Left) if ctrl` calls hit() and run(app, open) at once. The ' -> <target>' line for an OSC 8 link whose URI is not its text is drawn only from `app.links.hover`, which is set only by `MK::Moved if ctrl` (links.rs:133-135). Nothing sets hover when only the modifier changes: vr-window/src/app.rs:414 stores `ModifiersChanged` without sending a pointer event, and in --tui a ctrl press alone sends no mouse event. The module doc (links.rs:18-21) and underline() (links.rs:143-145) say 'the click never opens an address the user did not see'.",
+    "failure_scenario": "A program in a terminal tab or an AI session prints the OSC 8 link `ESC]8;;https://evil.example/login ESC\\ https://github.com/login ESC]8;; ESC\\`. The user rests the pointer on the text, then holds ctrl and clicks without moving the mouse, which is the usual way to ctrl+click. No Moved event arrives with ctrl held, so hover stays None and the target line is never drawn. The Down event opens https://evil.example/login in the browser while the screen showed only github.com.",
+    "fix_suggestion": "Open an OSC 8 link whose target differs from its text only when that same target is shown on screen at the time of the press. For example, on ctrl+Down, if `app.links.hover` does not hold this link with its target, set hover from hit(), set `app.links.pressed = Some(pane)` so the click is consumed, open nothing, and let a second ctrl+click open it. Links whose text is their URL keep opening on the first click. Also refresh hover on a modifier change: winit `ModifiersChanged` can produce a synthetic Moved at the last pointer cell. Add a test that a ctrl+Down with no earlier ctrl+Moved on a disguised OSC 8 link opens nothing and shows the target."
+  },
+  {
+    "severity": "minor",
+    "title": "L1: ctrl+click/hover resolves and opens files inside the AI accounts folder (SEC-16)",
+    "file": "crates/vr-ide/src/links.rs",
+    "line": 478,
+    "evidence": "local_file() canonicalizes and stats the clicked path (links.rs:488-490), checks only that the result lies under one of the pane's roots (links.rs:493-497), and run() then calls app.open_path(). No `commands::slash::in_accounts` check is made on this path, although W1 (app_workspace.rs:289, 547, 557, 597), path completion and the folder picker all refuse the accounts folder. The roots of a pane are the workspace's local roots plus the tab's cwd (links.rs:312-313), or the session's root (links.rs:341-344). W1 refuses only a root inside `<state>/accounts`, not a root that contains it, so a root such as `$HOME` holds `~/.local/state/vr-ide/accounts/<name>/`. On hover (`MK::Moved if ctrl`), resolve() already runs canonicalize and metadata on the path.",
+    "failure_scenario": "The window has `$HOME` as a root. An AI session, for example one steered by a prompt injection in a file it read, or any program in a terminal tab prints `/home/u/.local/state/vr-ide/accounts/work/.credentials.json:1`. A ctrl+hover stats a file inside an account folder. A ctrl+click opens the account's OAuth credentials in an editor tab: the token is on screen and the path goes into the open tabs and recent files. SEC-16 says vr-ide never opens anything inside an account folder.",
+    "fix_suggestion": "In links::local_file (or resolve), after canonicalize, refuse a real path under the canonical `accounts_dir(state)`. Do this by passing the canonical accounts folder in `Local` (built in local_of from `app.ai.state_dir` or `vr_config::state_dir()`) and returning None when `real.starts_with(accounts)`. Ideally also check the joined path before canonicalize, so that hover does not stat inside the folder. Add a links test with a root that contains the state dir: ctrl+click on a file under accounts/<name> opens nothing."
+  }
+]

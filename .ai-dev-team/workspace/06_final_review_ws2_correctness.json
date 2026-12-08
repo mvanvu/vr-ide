@@ -1,0 +1,11 @@
+[
+  {
+    "severity": "major",
+    "title": "MPR PR lane keys the team run on the leader's claude session id, which auto-clear (HU-0) changes mid-run: a second branch and PR open for the same team run",
+    "file": "crates/vr-ide/src/orch/mon_pr.rs",
+    "line": 166,
+    "evidence": "run_key(leader, ..) = format!(\"leader:{s}\") (mon_pr.rs:166-170); the lane passes run_key(Some(&leader), epoch) (orch/runtime/monitor.rs:700); leader comes from the team tab's s.usage.session_id (orch/runtime.rs:1394-1403), which read_usage refreshes from every statusLine report (ai/mod.rs:1606-1611 keep ..u, session id included); current() looks up the open branch only by that key, pr.open_run(run) (mon_pr.rs:616, mon_model.rs:464-468), and without one fetches origin and starts Base::New. ai/auto_clear.rs:675 types /clear into team leaders as well (TEAM_RESUME, 'team leaders use the same path'), and claude starts a new conversation with a new session id on /clear.",
+    "failure_scenario": "Monitor on, team run R: proposal P1 accepted -> branch team-rules/7 pushed, PR #A opened (key leader:<id1>). Later the leader's context fills, vr-ide auto-clears it (/clear + TEAM_RESUME); its statusLine now reports id2, tick() sets the monitor leader to id2. Proposal P2 of the same run is accepted -> open_run(\"leader:<id2>\") is None -> a new branch team-rules/8 from origin and a second PR #B. AC-M2 / D-WS2-8 (one branch and one PR per team run, later proposals as commits on the same branch) is broken, PR #A is left open with no further commits, and P2's base no longer contains P1. The same happens for a promoted tab (D-WS2-6) started as a new conversation and for any leader restart without a resumable id.",
+    "fix_suggestion": "Key the PR lane and the view's approve/revert on the team run itself, not on claude's conversation: publish the leader tab's s.run (RunId, kept across /clear, account switches and restore) beside the session id in tick() (orch/runtime.rs:1396-1403), e.g. set_monitor_leader(session, run), and make run_key use the RunId (fall back to the session id only for a leader with no run). Add a test: two accepted proposals with the leader's session id changed between them commit to one branch and open one PR."
+  }
+]

@@ -463,3 +463,15 @@ Plan 02_plan-hotup.md rev 2 answers review_plan-hotup.md B1–B10/N1–N16. Each
 - 2026-12-03 13:47 WS2 (away): D-WS2-12 — explorer ctrl+shift+s/r and space space act on the selected folder. confirm-on-return: no.
 - 2026-12-03 13:54 WS2 (away): D-WS2-13 — bordered day cells where they fit; current grid kept at sizes where borders would not fit (density rule). confirm-on-return: no.
 - 2026-12-08 09:19 WS2 (user, hand-off): D-WS2-14 — usage of claude sessions outside vr-ide stays as built (shown once a vr-ide session on the account reports; 'as of HH:MM' after 10 min); no ~/.claude statusLine, no write to account settings, no undocumented endpoint.
+- 2026-12-08 10:13 WS2 (away): D-WS2-15 — UI trade-off on the bordered calendar at 120x40 (reviewer options: a keep plain for most months, b borders drop Hỷ thần/Tài thần, c keep borders and fold Hỷ thần/Tài thần onto the Sao row when it fits). Taken: (c) — the user asked for bordered cells (reference picture) and density forbids losing content; c satisfies both. confirm-on-return: no.
+- 2026-12-08 10:20 WS2 (away): D-WS2-16 — accounts folder kept out of every way to open or list files (open_path guard; Go to File index, project search and explorer skip <state>/accounts) as a SEC-16 fix in this run, not a follow-up: it is a leak of OAuth tokens. confirm-on-return: no.
+
+## D-WS2-17 (away, 10:35) — FX-SEC16 bind-mount minor goes to follow-ups
+- Reviewer APPROVED FX-SEC16 with 1 minor (a second mount of home, e.g. toolbox `/run/host/home/u`, is not matched by the realpath-only guard; fix: also match by (st_dev, st_ino)) and 1 nit (is_private lstats inside the folder, allowed by SEC-19).
+- Options: (a, Recommended) merge now, list the minor as a follow-up task in the report — needs an unusual setup the user does not have, and another fix round would delay the gate; (b) fix round now.
+- Taken: (a). confirm-on-return: no (nothing narrowed, easily added later).
+
+## D-WS2-18 (away, 10:52) — README update and feature report
+- User asked: when done, update README and report a summary of all features.
+- Reading taken (Recommended): README.md (+ docs/*.md where needed) updated in English for every WS2 feature, verified against code; it rides the same merge + `git push origin master` already approved for this run; the summary of ALL features is written in Vietnamese in the 🏁 final report (no artifact, per the user's global rule), drafted in $TEAM_WS/07_features_vi.md.
+- confirm-on-return: no.

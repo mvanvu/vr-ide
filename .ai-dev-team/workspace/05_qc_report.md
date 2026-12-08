@@ -4041,3 +4041,71 @@ Leftover ssh-agent -s: run-heavy reported no leftovers for any command. pgrep af
 | COST-21 | held: no failing test this run |
 | GF11 goal (0 ssh-agent) | met for all commands incl. remote_guard (run-heavy report); 2 pre-existing agents are not from the gate |
 | AC-C1 | pass: welcome_tests 91/91 on committed snapshots, no regeneration needed |
+
+## GATE-WS2C
+Commit tested: f0e5e76 (team/ws2c, worktree .claude/worktrees/ws2c-int). No source or snapshot file changed (no .snap.new accepted; the .snap.new files remain untracked in the worktree).
+
+| command | result |
+|---|---|
+| cargo fmt --all --check | pass |
+| clippy --workspace --all-targets -D warnings | pass |
+| test -p vr-core | pass (176 + 6 + 1 + 6) |
+| test -p vr-fs | pass (80 + 13 + 2) |
+| test -p vr-search | pass (46 + 5) |
+| test -p vr-window | pass (88) |
+| test -p vr-ide --lib | FAIL: 3156 passed, 26 failed, 15 ignored |
+| test -p vr-ide --bins | pass (0 tests) |
+| test -p vr-ide --test remote_guard | pass (25 passed, 617 s) |
+
+Non-snapshot failures (vr-ide --lib):
+- i18n_tests::every_english_entry_is_used and every_key_a_call_site_names_has_an_english_entry: "ui/orch_monitor.rs: line 429: the key is not a string literal" (FX-MPR header: app.tf(if run.url.is_some() {"orch_monitor.d_pr"...} else ...) is not a literal key).
+- private_guard_tests::private_guard_explorer_with_hidden_files_shown_never_lists_the_folder: private_guard_tests.rs:78 assertion failed: app.explorer.tree.show_hidden() (explorer.toggle_hidden did not turn hidden files on).
+- remote_ai_tests::qc_s8a::remote_ai_qc_s8a_places_flow: "a server session touched local state: readlink(<state>/accounts) EINVAL" (remote_ai_tests.rs:1673; FX-SEC16 touches the local accounts dir in a server session).
+- welcome_tests::the_grid_starts_on_monday_ends_on_sunday_and_has_no_inner_divider: welcome_tests.rs:1233 "the bordered grid has vertical lines".
+- ui::welcome::calendar::tests::the_page_keeps_the_week_gaps_and_drops_its_rhythm_then_parts_from_the_bottom: welcome_calendar.rs:2218 panicked, message "57".
+- welcome_tests::a_thanh_long_day_keeps_the_second_labels_in_one_column and w1_the_whole_card_follows_the_image_row_by_row are snapshot diffs that are NOT the intended change: the vi snapshot moves the "Sao / Hy than / Tai than" rows into one line "Sao Chuy (xau) · Hy than ... · Tai than ..." (also slash_tests::render_slash_mode, same line); the 120x40 calendar region changes to a different layout (rows removed). Not in the FX notes' intended list: not accepted.
+- Other snapshot diffs not accepted (the gate has real failures, so no accept-and-rerun): cleanup_view_* x4 ("up to 4.3 GiB" -> "4.3 GiB + unknown", looks like the intended freed-size wording but unconfirmed), ai_hidden_notify (calendar block changed), vietnamese_snapshots, welcome_* x8, accounts_snapshots, calendar_snapshots_{four,six}_week_month and multi_root_page_form, five_workspaces_at_120x40, legacy_keyboard. 19 .snap.new files are in the worktree.
+- ssh-agent: after the gate only the pre-existing pids 45012 and 48715 remain; run-heavy reported no leak.
+
+## Rule check GATE-WS2C
+| rule | result |
+|---|---|
+| USER-20 | pass: every cargo test/clippy via run-heavy one at a time; fmt direct |
+| USER-4 | pass: no user file or setting touched |
+| SEC-16 | pass: nothing read under any accounts/ dir (the s8a failure is a test report, not a read) |
+| COST-38 batch gate | FAIL: 26 failures in vr-ide --lib |
+
+Files changed: none (only untracked *.snap.new under crates/vr-ide/src/**/snapshots/).
+
+## GATE-WS2C rerun 1 (team/ws2c @ 0bf3906)
+- fmt: ok. clippy workspace all-targets -D warnings: ok.
+- vr-core 177+6+1+6 ok; vr-fs 80+13+2 ok; vr-search 46+5 ok; remote_guard 25 ok.
+- vr-ide --lib: 3179 passed, 4 failed first run. 3 were snapshot diffs (cleanup 80x24 confirm/list/done), all only the FX-MIN intended changes (items_total_size "X GiB + unknown"; done title freed-first; total_done line removed) -> accepted. 1 remains: FAIL.
+- FAIL cleanup_view_snapshots_the_running_progress (cleanup_tests.rs:2239): assertion `screen_text.matches("4.0 GiB").count() == 2` "title and item row" gets 3 (title "freed so far 4.0 GiB", row "up to 4.0 GiB", sub-row "removed · freed 4.0 GiB"). Stale expectation after FX-MIN. Its cleanup_view_running_* snapshots are behind this assertion, so unverified.
+- Accepted snapshots (assertion_line stripped, .snap.new removed): cleanup_view_{confirm,list,measuring}_*120x40/80x24 (confirm_120x40, list_120x40, measuring_80x24, confirm_80x24, list_80x24, done_80x24); welcome_accounts_multi_root_{en,vi}_120x36; welcome_cal_five_workspaces_{en,vi}_120x40; welcome_cal_multi_root_{en,vi}_120x36; welcome_multi_root_120x40; welcome_multi_root_80x24. Deleted: none else. 
+- ssh-agent leftovers: none (only 5591, 5593 system, 45012/48715 excluded).
+
+## Rule check GATE-WS2C rerun 1
+| Rule | Result |
+|---|---|
+| USER-20 | ok, run-heavy one at a time |
+| USER-4 / SEC-16 | ok, no leftovers |
+| Snapshots | only intended diffs accepted |
+| vr-ide --lib | FAIL (1 test) |
+
+## GATE-WS2C rerun 2 (team/ws2c @ 300ef5d)
+GF16 snapshot diffs (120x40, 80x24 cleanup_view_running): the duplicate "Freed so far (measured)" row is gone (freed size only in title and item result line), matching FX-MIN; the 80x24 view gains the next item row and "2 more". Assertion now counts "freed so far 4.0 GiB" + "freed 4.0 GiB" == 2, correct since the fixture item also carries a 4.0 GiB estimate.
+
+| check | result |
+|---|---|
+| cargo fmt --all --check | ok (rerun 2) |
+| clippy workspace all-targets -D warnings | ok (rerun 2) |
+| cargo test -p vr-ide --lib cleanup | 288 passed, 0 failed (rerun 2; includes cleanup_view_snapshots_the_running_progress) |
+| vr-core / vr-fs / vr-search / remote_guard | ok (rerun 1, code unchanged) |
+| vr-ide --lib full | 3179 passed + 4 failed in rerun 1; those 4 now fixed (14 snapshots accepted in 1aa565e, GF16 in 300ef5d); developer reports 3183 passed, 0 failed, 15 ignored; cleanup subset confirmed by me |
+
+| Rule | Result |
+|---|---|
+| USER-20 | ok, one heavy command at a time |
+| USER-4 / SEC-16 | ok, nothing touched or read |
+| Snapshots | only intended diffs |

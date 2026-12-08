@@ -1,0 +1,83 @@
+[
+  {
+    "severity": "major",
+    "title": "CAL: bordered grid takes the rows of the almanac facts at 120x40 (decoration replaces content, against D-WS2-13's density rule)",
+    "file": "crates/vr-ide/src/ui/welcome_calendar.rs",
+    "line": 1468,
+    "evidence": "use_bordered() picks the bordered grid when rows >= page_rows_needed_bordered(date) (title+hero+head+grid+legend only); the bordered grid is 2 rows taller than the plain one, and the optional rows below the legend are what take_units drops. Snapshots in the range: welcome_120x40 / welcome_w1_en_120x40 / welcome_no_folder_120x40 / slash_*_120x40 lose the 'Hỷ thần / Tài thần' row; ai_hidden_notify_120x40 also loses 'Sao'; welcome_cal_feb2027_en_120x36 loses 'Sao' and 'Hỷ thần'; welcome_cal_nov2026_en_120x40 (6-week month) loses the whole facts block (Tiết/Trực/Ngày/Xung that the plain grid showed) and gains an empty row under the CALENDAR title. The same month at the same 120x40 still draws the plain grid when the WORKSPACES list is shown (welcome_cal_five_workspaces_en_120x40), so the look flips with content, not size.",
+    "failure_scenario": "User at the default 120x40 window in a month of 6 weeks (e.g. Nov 2026, Aug 2026) opens the welcome screen: the borders appear but Tiết, Trực, Ngày (Hoàng/Hắc Đạo), Xung tuổi, Sao and Hỷ thần are gone; in 5-week months Hỷ thần/Tài thần disappear. D-WS2-13 says 'no decoration that costs space; borders only where they fit', yet here borders fit only by evicting information.",
+    "fix_suggestion": "Make use_bordered compare the two forms: build page_lines_in for plain and bordered at the given rows and choose bordered only when it keeps every content part the plain page keeps (same facts rows, only blank rhythm rows may go); else the plain grid. Re-accept the 120x40 / 120x36 snapshots and add a test that a 6-week month at 120x40 keeps 'Tiết' and 'Ngày'."
+  },
+  {
+    "severity": "minor",
+    "title": "DC: total line says 'up to X' while it includes items of unknown size",
+    "file": "crates/vr-ide/src/ui/cleanup_view.rs",
+    "line": 327,
+    "evidence": "total_line -> items_size(): estimate = any(up_to || size_unknown) -> total_text(..., estimate) renders 'up to {size}'. cleanup_view_list_80x24/120x40: 'Total to free (6 items)  up to 7.4 GiB' while 'web-old (nginx:1.19)  size unknown' is one of the 6 items.",
+    "failure_scenario": "User reads 'Total to free … up to 7.4 GiB' as an upper bound before Clean all (AC-D1); the unknown-size item can free more, so the bound is false. The post-run line correctly says 'at least', so before/after use opposite wording for the same uncertainty.",
+    "fix_suggestion": "When any counted item is size_unknown, show 'at least {known} + {n} unknown' (or 'at least {size}'); keep 'up to' only when every unknown part is an up_to estimate. Same for the Clean all dialog's {size}."
+  },
+  {
+    "severity": "minor",
+    "title": "DC: during and after a run the total line repeats the title row's freed size (a list row lost at 80x24)",
+    "file": "crates/vr-ide/src/ui/cleanup_view.rs",
+    "line": 521,
+    "evidence": "cleanup_view_running_80x24: title 'freed so far 4.0 GiB' and total line 'Freed so far (measured)  4.0 GiB'; cleanup_view_done_80x24: title 'done: 2 of 3 removed · at least 3.5 GiB freed' and total 'Freed, measured (2 of 3 removed)  at least 3.5 GiB'. Both screens show '↓ 2/3 more'.",
+    "failure_scenario": "At 80x24 the same number is shown twice while one more result row (e.g. a failure reason, AC-D3) is pushed below the fold.",
+    "fix_suggestion": "Show the freed total in one place: keep the total line and drop the freed part from status() in Running/Done (or omit the total line in those phases)."
+  },
+  {
+    "severity": "minor",
+    "title": "DC: the new 'Clean all' button pushes 'Close' off the footer at narrow widths; no snapshot below 80 columns or of the Clean all dialog",
+    "file": "crates/vr-ide/src/ui/cleanup_view.rs",
+    "line": 477,
+    "evidence": "Buttons are laid out left to right and the loop breaks at the first that does not fit. Faces: ' Clean selected… '(17) ' Clean all '(11) ' Rescan '(8) ' Close '(7) + gaps = 46 cells; vi ' Xoá mục đã chọn… ' ' Xoá tất cả ' ' Quét lại ' ' Đóng ' = 49. The short key line on the rule is cut to wu-14 cells, so 'esc đóng' at its end is also cut. Disk Cleanup is reachable from the compact welcome (welcome_compact_disk_cleanup_50x24). Only 80x24/120x40 cleanup snapshots exist; the Clean all confirm ('Remove all / Only the regenerable ones / Cancel') has none.",
+    "failure_scenario": "vi at 50 columns (or en at 40): the footer shows Clean selected / Clean all / Rescan but no Close and no 'esc' hint, so the only visible actions are destructive ones.",
+    "fix_suggestion": "Drop buttons from the least important (Rescan, then Clean all) instead of from the right, or keep Close always; add 40x12 snapshots of the list and a snapshot of the Clean all confirm at 80x24 and 120x40, en and vi."
+  },
+  {
+    "severity": "minor",
+    "title": "AU: tab label shows the reading age as a bare '(14:05)', other screens say 'as of 14:05'",
+    "file": "crates/vr-ide/src/ui/ai_view.rs",
+    "line": 499,
+    "evidence": "tab_bar: format!(\" ({when})\") -> ' 5h 42% wk 87% (14:05)'; tab menu, account picker and /ai usage use welcome.acct_as_of -> '(as of 14:05)' / vi '(lúc 14:05)'; the welcome accounts block shows reset times as '→15:00'.",
+    "failure_scenario": "A user sees 'claude@work 63/41% (14:05)' in the tab bar and reads 14:05 as the reset time (the other time shown next to usage), not as 'stale since 14:05' — the opposite of what AC-U2 wants to warn about.",
+    "fix_suggestion": "Use the same key in the widest form (' (as of 14:05)' / vi ' (lúc 14:05)'), and a distinct marker in the compact forms (e.g. '~14:05' or a dim style) documented in docs; keep one word for the same thing across tab bar, menu and welcome."
+  },
+  {
+    "severity": "minor",
+    "title": "MPR: 'Pull request:' labels a branch that has no pull request; header cuts the PR number at normal widths",
+    "file": "crates/vr-ide/src/ui/orch_monitor.rs",
+    "line": 488,
+    "evidence": "pr_where returns the branch for a pushed-without-PR or local run, and pr_header/d_pr always start with 'Pull request:' -> 'Pull request: team-rules/1 (local only) · commits: 1' (orch_monitor_tests asserts this text). The header is truncate()d to the panel width; the test needs 240 columns to see the whole URL, so at 120x40 (panel ~48 cols) 'https://github.com/acme/ai-dev-team/pull/7 · commits: 1' loses '/pull/7' and the count.",
+    "failure_scenario": "Off-GitHub or without push access, the Monitor view tells the user a pull request exists; on GitHub at 120x40 the header never shows which PR (its number) or how many commits it holds.",
+    "fix_suggestion": "Label by kind: 'Pull request #7 · 1 commit' (number parsed from the URL, URL in the detail) vs 'Branch: team-rules/1 (local only) · 1 commit'; put the count before the long part so truncation cuts the URL tail, not the count."
+  },
+  {
+    "severity": "minor",
+    "title": "EK (vi): 'Explorer: Go to File in Folder' is named with the Open File words",
+    "file": "crates/vr-ide/src/i18n/vi.toml",
+    "line": 125,
+    "evidence": "vi \"explorer.goto_file\" = \"Cây thư mục: Mở tệp trong thư mục\"; elsewhere 'Mở tệp' is file.open (ctrl+o, welcome hint_open) and Go to File is 'Đi tới tệp' (file.goto, palette.title_files, and this command's own palette title title_files_in = 'Đi tới tệp trong {folder}').",
+    "failure_scenario": "A vi user searching the palette for 'Đi tới tệp' does not find the explorer command, and 'Mở tệp trong thư mục' reads as an Open File dialog; the title of the list it opens uses different words.",
+    "fix_suggestion": "\"explorer.goto_file\" = \"Cây thư mục: Đi tới tệp trong thư mục\"."
+  },
+  {
+    "severity": "minor",
+    "title": "MPR (vi): new Monitor notices start with English 'Monitor:' while the same feature's vi notices say 'Giám sát:'",
+    "file": "crates/vr-ide/src/i18n/vi.toml",
+    "line": 1307,
+    "evidence": "vi [mon_pr] block (gone, not_committed, committed, pushed, opened, no_access, revert_*, switched_off …) all start 'Monitor:'; vi orch_monitor.pick_proposal / busy / pr_off added in the same range start 'Giám sát:', and the toggle notice is 'Giám sát nhóm: BẬT'.",
+    "failure_scenario": "A vi user toggling the monitor sees 'Giám sát nhóm: BẬT', then 'Monitor: đã commit đề xuất P-1 …' and 'Giám sát: P-1 đang được kiểm tra…' for the same feature — two names for one thing in one language.",
+    "fix_suggestion": "Replace the 'Monitor:' prefix with 'Giám sát:' in every vi [mon_pr] string (and 'màn hình Monitor' with 'màn hình Giám sát' in switched_off)."
+  },
+  {
+    "severity": "minor",
+    "title": "W1: the welcome WORKSPACES row now adds folders, but nothing on the row says so while 'Open Recent' on the same list still opens",
+    "file": "crates/vr-ide/src/app_workspace.rs",
+    "line": 462,
+    "evidence": "D-WS2-1a: the welcome recent row runs add_recent_workspace (adds its roots), while '/ws recent' ('Open a recent workspace') and 'Workspace: Open Recent' still open/switch. The welcome row renders as '1  proj1' under 'WORKSPACES · +4 more' with no verb or '+' marker (welcome_cal_five_workspaces_en_120x40), unlike '+ AI session' / '+ Add workspace' on the same page.",
+    "failure_scenario": "User clicks a recent workspace on the welcome page expecting to switch to it (as the palette does) and ends with a multi-root window mixing both projects; nothing on screen told them the row adds.",
+    "fix_suggestion": "Mark the row as an add action ('+ proj1', or the heading 'WORKSPACES · click adds' / vi equivalent) so the welcome row and the palette's Open Recent read as two different actions."
+  }
+]
