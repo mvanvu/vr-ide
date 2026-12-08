@@ -41,6 +41,7 @@ pub struct Stamp {
 }
 
 impl Stamp {
+    // place: local-state (metadata already read of a vr-ide binary on this machine; no call)
     pub fn of(m: &std::fs::Metadata) -> Stamp {
         Stamp {
             dev: m.dev(),
@@ -96,6 +97,7 @@ pub fn is_install_location(
 ) -> bool {
     install_paths(cargo_home, home)
         .iter()
+        // place: local-state (vr-ide's own install locations on this machine)
         .any(|p| p == installed || p.canonicalize().is_ok_and(|c| c == installed))
 }
 
@@ -114,6 +116,7 @@ impl Trust {
     pub fn current() -> Trust {
         let uid = rustix::process::getuid().as_raw();
         let gid = rustix::process::getgid().as_raw();
+        // place: local-state (this machine's user and group files, never a server path)
         let read = |p: &str| std::fs::read_to_string(p).unwrap_or_default();
         let private = private_group(&read("/etc/group"), &read("/etc/passwd"), uid, gid);
         Trust {
@@ -181,20 +184,28 @@ pub struct Found {
 /// opened `O_PATH` and checked on that descriptor (a regular file someone may execute, a trusted
 /// owner and mode). `None` for a missing, non-executable or untrusted one.
 pub fn trusted(path: &Path, trust: &Trust) -> Option<Found> {
+    // Every disk call here is on vr-ide's own install candidates ([`locations`]), on this
+    // machine, never a server path.
+    // place: local-state (types and flags only)
     use rustix::fs::{FileType, Mode, OFlags};
+    // place: local-state (an install candidate, resolved)
     let real = path.canonicalize().ok()?;
     for dir in real.ancestors().skip(1) {
+        // place: local-state (a folder above an install candidate)
         let m = std::fs::symlink_metadata(dir).ok()?;
+        // place: local-state (the metadata just read)
         if !m.is_dir() || !trust.allows(m.uid(), m.gid(), m.mode(), true) {
             return None;
         }
     }
+    // place: local-state (the install candidate, opened O_PATH to check and exec it)
     let fd = rustix::fs::open(
         &real,
         OFlags::PATH | OFlags::CLOEXEC | OFlags::NOFOLLOW,
         Mode::empty(),
     )
     .ok()?;
+    // place: local-state (the descriptor just opened)
     let st = rustix::fs::fstat(&fd).ok()?;
     let mode = st.st_mode as u32;
     if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile
@@ -275,6 +286,7 @@ fn installed_location(installed: &Path) -> bool {
 
 /// The running binary's own file, also when an install replaced it.
 fn running_stamp() -> Option<Stamp> {
+    // place: local-state (this process's own binary)
     std::fs::metadata("/proc/self/exe")
         .ok()
         .map(|m| Stamp::of(&m))
@@ -355,6 +367,7 @@ pub fn reload_target(prefer: bool, installed: PathBuf) -> PathBuf {
     if !prefer || !installed_location(&installed) {
         return installed;
     }
+    // place: local-state (the running vr-ide's own installed path)
     let base = std::fs::metadata(&installed)
         .ok()
         .map(|m| Stamp::of(&m))

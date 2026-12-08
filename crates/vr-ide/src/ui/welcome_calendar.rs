@@ -2062,7 +2062,7 @@ fn strip_picker(shown: Shown, year: i32, w: u16, lang: Lang, p: &Palette) -> Vec
 fn strip_picker_fits(shown: Shown, w: u16, rows: usize, lang: Lang, p: &Palette) -> bool {
     let year = shown.picker.unwrap_or(shown.day.0);
     let part = strip_picker(shown, year, w, lang, p);
-    1 + part.len() <= rows && part.iter().all(|l| l.width() <= w)
+    part.len() < rows && part.iter().all(|l| l.width() <= w)
 }
 
 fn strip_parts(
@@ -2836,10 +2836,12 @@ mod tests {
         );
         // Rounded corners, no square ones.
         assert!(rows.iter().all(|r| !r.contains(['┌', '┐', '└', '┘'])));
-        // Lines are the theme's line colour, Sunday's cell pink, today's cell filled.
+        // Lines are the theme's line colour, Sunday's own lines pink, today's cell filled. The
+        // line Sunday shares with a Saturday of the month keeps the line colour.
         assert_eq!(style_at(&grid.weeks[0], 9), p.sep);
         assert_eq!(style_at(&grid.weeks[0], 51), p.pink);
-        assert_eq!(style_at(&grid.weeks[1], 44), p.pink);
+        assert_eq!(style_at(&grid.weeks[1], 44), p.sep);
+        assert_eq!(style_at(&grid.weeks[1], 51), p.pink);
         assert_eq!(style_at(&grid.weeks[1], 10), p.today);
         assert_eq!(style_at(&grid.weeks[2], 10), p.today);
         // The moon marks stay (9 Dec is the new moon, lunar 1/11).

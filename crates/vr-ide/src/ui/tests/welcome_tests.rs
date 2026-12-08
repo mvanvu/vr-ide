@@ -2443,8 +2443,10 @@ fn w1_the_strip_at_80x24_follows_the_page_order_and_styles() {
             (Some(c.fg), c.modifier.contains(Modifier::BOLD)),
             (theme.info.fg, true)
         );
+        // At 80x24 the month picker fits under the strip, so the label is a control in the
+        // heading style (D-WS2-24); it is dim text only where no picker fits.
         let (mx, my) = w1_find(buf, month);
-        assert_eq!(buf[(mx, my)].fg, w1_dim(&theme).unwrap());
+        assert_eq!(Some(buf[(mx, my)].fg), theme.info.fg);
         let (x, y) = w1_find(buf, "Thứ Ba");
         assert!(buf[(x, y)].modifier.contains(Modifier::BOLD));
         let pink = w1_pink(&theme).unwrap();

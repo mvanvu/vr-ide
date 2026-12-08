@@ -1,5 +1,6 @@
 ---
 source: crates/vr-ide/src/ui/tests/welcome_tests.rs
+assertion_line: 1163
 expression: t.backend()
 ---
 " /home/user/DEV/shop                                                            "
@@ -18,7 +19,7 @@ expression: t.backend()
 "  f12     Khung AI                      │ CPU                             1.2%  "
 "  ctrl+q  Thoát                         │ RSS                           48 MiB  "
 "                                        │                                       "
-"  GẦN ĐÂY · +2 mục khác ──────────────  │ CALENDAR             Tháng 11 · 2026  "
+"  GẦN ĐÂY · +2 mục khác ──────────────  │ CALENDAR         ‹ Tháng 11 · 2026 ›  "
 "  src/main.rs                           │ Thứ Bảy 28/11/2026 · Âm lịch 20/10    "
 "  src/app.rs                            │ Ngày Bính Ngọ · Tháng Kỷ Hợi          "
 "  Cargo.toml                            │  T2   T3   T4   T5   T6   T7   CN     "

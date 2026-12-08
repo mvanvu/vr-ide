@@ -1035,12 +1035,16 @@ fn a_meeting_box_line_fills_toward_the_filled_cell_beside_it() {
         assert_eq!(px(0, 0, 1.0, 0.0), BG);
         assert_eq!(px(2, 2, 0.0, 0.0), want(true));
         assert_eq!(px(2, 2, 1.0, 1.0), BG);
-        // The line glyph is still drawn.
+        // The line glyph is still drawn over the fill. A thin stroke between two pixel columns
+        // is anti-aliased, so no pixel need be pure green: a mostly green one is the glyph
+        // (neither the background nor the red fill has much green).
         let rect = b.layout().cell_rect(0, 1, 1);
+        let row: Vec<Rgb> = (rect.x..rect.right())
+            .map(|x| b.canvas().pixel(x, rect.y + rect.height / 2))
+            .collect();
         assert!(
-            (rect.x..rect.right())
-                .any(|x| b.canvas().pixel(x, rect.y + rect.height / 2) == 0x00_ff00),
-            "{meet:?}"
+            row.iter().any(|&p| (p >> 8) & 0xff >= 0x80),
+            "{meet:?} {row:06x?}"
         );
     }
     // An underlined line cell is an underline, not a meeting line.

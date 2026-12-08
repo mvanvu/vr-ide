@@ -316,6 +316,9 @@ const MARKED: &[(&str, &str, usize)] = &[
     // FX-L1 (SEC-16): the accounts folder resolved once, so no clicked path inside it is
     // looked at.
     ("links.rs", "local-state", 1),
+    // D-WS2-25: vr-ide's own install candidates (the running binary's path, the cargo and the
+    // package location), their folders and `/proc/self/exe`; never a server path.
+    ("newest.rs", "local-state", 11),
     // local-only (SEC-O13)
     ("orch/mcp.rs", "local-state", 1),
     // local-only (SEC-O13)

@@ -172,7 +172,8 @@ struct Palette {
     /// The card's purple accent (moon marks, legend marks, the proverb).
     accent: Style,
     /// The picked day of the calendar (D-WS2-24) when it is not today: the accent filling its
-    /// cell, the today block's text colour on it, so it is filled like today in another tone.
+    /// cell ([`picked_fill`]), the today block's text colour on it, so it is filled like today in
+    /// another tone.
     picked: Style,
     /// Fill of the card's hour boxes: the popup surface, a step above the screen.
     surface: Style,
@@ -189,6 +190,16 @@ fn welcome_dim(t: &Theme) -> Style {
         },
         _ => fg_only(t.dim),
     }
+}
+
+/// The picked day's fill: the accent, unless the theme's accent is also its today pink (dracula
+/// fills the selected button, and so today, with its purple accent); then the header's colour,
+/// so the picked square never looks like today.
+fn picked_fill(t: &Theme, today: Option<Color>) -> Option<Color> {
+    [t.syntax(Capture::VariableBuiltin).fg, t.info.fg, t.error.fg]
+        .into_iter()
+        .flatten()
+        .find(|&c| Some(c) != today)
 }
 
 fn fg_only(s: Style) -> Style {
@@ -254,7 +265,7 @@ impl Palette {
             accent: fg_only(t.syntax(Capture::VariableBuiltin)),
             picked: Style {
                 fg: t.button_selected.fg,
-                bg: t.syntax(Capture::VariableBuiltin).fg,
+                bg: picked_fill(t, pink),
                 ..Style::default()
             }
             .add_modifier(bold),

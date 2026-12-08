@@ -20,6 +20,7 @@ pub mod git;
 pub mod i18n;
 pub mod links;
 pub mod monitor;
+pub mod newest;
 pub mod orch;
 pub mod place;
 pub mod place_jobs;
@@ -27,7 +28,6 @@ pub mod place_table;
 pub mod places;
 mod recent_files;
 pub mod recovery;
-pub mod newest;
 pub mod reload;
 pub mod remote;
 pub mod session;
@@ -96,13 +96,13 @@ mod mode_tests;
 #[cfg(test)]
 mod nested_add_tests;
 #[cfg(test)]
+mod newest_tests;
+#[cfg(test)]
 mod place_audit_tests;
 #[cfg(test)]
 mod place_tests;
 #[cfg(test)]
 mod private_guard_tests;
-#[cfg(test)]
-mod newest_tests;
 #[cfg(test)]
 mod reload_tests;
 #[cfg(test)]

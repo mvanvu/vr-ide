@@ -135,7 +135,7 @@ fn ws_add_folders_common_list_take() {
     let mut f = Fx::new("vr-ide");
     let roots_before = f.app.workspace.roots().len();
     let app = &mut f.app;
-    slash(app, "/ws add ../fix");
+    slash(app, "/ws add ../ex");
     key(app, KeyCode::Tab);
     assert_eq!(input(app), "/ws add ../example");
     assert_eq!(phase(app), Some(Phase::Common));
@@ -499,7 +499,7 @@ fn renders_common_part_and_lists() {
         let mut f = Fx::new("vr-ide");
         let tmp = f.dir.path().to_path_buf();
         let app = &mut f.app;
-        slash(app, "/ws add ../fix");
+        slash(app, "/ws add ../ex");
         key(app, KeyCode::Tab);
         let t = draw(app, w, h);
         let area = app.palette.as_ref().unwrap().area;

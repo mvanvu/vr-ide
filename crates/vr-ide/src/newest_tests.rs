@@ -194,6 +194,9 @@ fn only_trusted_executable_files_are_candidates() {
         private_gid: None,
     };
     let tmp = tempfile::tempdir().unwrap();
+    // The temp folder's mode follows the umask (0775 under 0002); every folder above a candidate
+    // is checked, so pin it to one only its owner may write.
+    fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o755)).unwrap();
     let dir = tmp.path().join("bin");
     fs::create_dir(&dir).unwrap();
     fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
@@ -240,6 +243,9 @@ fn only_trusted_executable_files_are_candidates() {
     let open = tmp.path().join("open");
     let deep = open.join("cargo/bin");
     fs::create_dir_all(&deep).unwrap();
+    for d in [open.join("cargo"), deep.clone()] {
+        fs::set_permissions(&d, fs::Permissions::from_mode(0o755)).unwrap();
+    }
     let inside = exe(&deep, "vr-ide", 0o755);
     fs::set_permissions(&open, fs::Permissions::from_mode(0o777)).unwrap();
     assert!(newest::trusted(&inside, &strict).is_none());

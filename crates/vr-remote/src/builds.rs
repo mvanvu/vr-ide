@@ -2018,6 +2018,8 @@ exit 2
         // Changes only under the crates' tests/ folders do not count (D-WS2-22).
         for git in ["same", "testsonly"] {
             let r = FakeRepo::new(None, Some("0.1.0"));
+            // cargo installs a binary, as a real one does: without it the menu step warns.
+            r.with_app();
             r.serve_deb_both();
             r.maintainer(git, true);
             let (ok, text, log) = r.install();
