@@ -848,6 +848,9 @@ fn workspace_rows(
         let x = text_width(&num) + 2;
         let label = recent_workspace_label(e);
         let end = pen.put(x, y, &label, p.text);
+        // The row adds the folders to this window (D-WS2-1a); "Open Recent" opens or switches.
+        let cue = format!("  {}", app.t("welcome.recent_add"));
+        let end = pen.put(end, y, &cue, p.dim);
         hits.push((
             Rect::new(pen.left, pen.top + y, end.max(x), 1),
             WelcomeHit::Recent(i),

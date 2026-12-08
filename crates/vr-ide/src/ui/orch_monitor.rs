@@ -495,6 +495,13 @@ fn pr_where(app: &App, run: &PrRun) -> String {
     }
 }
 
+/// The pull request number at the end of a `.../pull/7` address.
+fn pr_number(url: &str) -> Option<String> {
+    let (head, num) = url.trim_end_matches('/').rsplit_once('/')?;
+    (head.ends_with("/pull") && !num.is_empty() && num.bytes().all(|b| b.is_ascii_digit()))
+        .then(|| num.to_string())
+}
+
 /// The run the header names: this runtime's run when it has an open branch, else the newest
 /// open run of the store (a viewer window has no runtime run of its own).
 fn header_run<'a>(app: &App, file: &'a MonitorFile) -> Option<&'a PrRun> {
@@ -662,13 +669,28 @@ pub fn render(buf: &mut Buffer, area: Rect, app: &App, theme: &Theme) {
         if let Some(run) = header_run(app, file)
             && y <= last
         {
-            let n: [(&str, &dyn std::fmt::Display); 2] =
-                [("where", &pr_where(app, run)), ("n", &run.commits.len())];
+            let place = pr_where(app, run);
+            let count = run.commits.len();
+            let head = match (&run.url, run.url.as_deref().and_then(pr_number)) {
+                (Some(_), Some(num)) => app.tf(
+                    "orch_monitor.pr_header_num",
+                    &[("num", &num), ("n", &count), ("where", &place)],
+                ),
+                (Some(_), None) => app.tf(
+                    "orch_monitor.pr_header",
+                    &[("where", &place), ("n", &count)],
+                ),
+                // No pull request: it is a branch, not one.
+                (None, _) => app.tf(
+                    "orch_monitor.pr_header_branch",
+                    &[("where", &place), ("n", &count)],
+                ),
+            };
             put(
                 buf,
                 area.x + 1,
                 y,
-                &truncate(&app.tf("orch_monitor.pr_header", &n), w.saturating_sub(2)),
+                &truncate(&head, w.saturating_sub(2)),
                 w,
                 theme.dim,
             );

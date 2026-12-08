@@ -460,6 +460,17 @@ pub fn items_size(lang: Lang, items: &[Item]) -> String {
     total_text(lang, bytes, estimate)
 }
 
+/// The total line's size: like [`items_size`], but an item without a size makes the sum a
+/// minimum ("7.4 GiB + unknown"), which "up to" would misstate.
+pub fn items_total_size(lang: Lang, items: &[Item]) -> String {
+    if items.iter().any(size_unknown) {
+        let bytes = items.iter().fold(0u64, |a, i| a.saturating_add(i.bytes));
+        let size = engine::janitor::size_label(bytes);
+        return i18n::tf(lang, "cleanup.plus_unknown", &[("size", &size)]);
+    }
+    items_size(lang, items)
+}
+
 /// "1 item" / "5 items".
 pub fn count_text(lang: Lang, n: usize) -> String {
     i18n::pick(

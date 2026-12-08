@@ -1527,7 +1527,7 @@ fn cleanup_view_total_sums_every_cleanable_item_and_never_a_blocked_row() {
         .find(|l| l.contains("Total to free"))
         .unwrap_or_else(|| panic!("no total line:\n{screen}"));
     assert!(
-        total.contains(" Total to free (6 items)") && total.ends_with("up to 7.4 GiB "),
+        total.contains(" Total to free (6 items)") && total.ends_with("7.4 GiB + unknown "),
         "{total}"
     );
     // Only blocked rows: no total line, no Clean all.
@@ -2230,8 +2230,13 @@ fn cleanup_view_snapshots_the_running_progress() {
             "the measured size on the item:\n{screen_text}"
         );
         assert!(
-            screen_text.contains("Freed so far (measured)"),
-            "the total line:\n{screen_text}"
+            !screen_text.contains("Freed so far (measured)"),
+            "the freed size is in the title only:\n{screen_text}"
+        );
+        assert_eq!(
+            screen_text.matches("4.0 GiB").count(),
+            2,
+            "title and item row:\n{screen_text}"
         );
         assert!(
             screen_text.contains(" [x] redis:6.2"),
@@ -2404,10 +2409,10 @@ fn cleanup_view_snapshots_measuring_and_the_after_run_report() {
         "removed · freed 3.5 GiB",
         "removed · freed size not measured",
         "failed: exit 1: image is in use",
-        " Freed, measured (2 of 3 removed)",
     ] {
         assert!(screen_text.contains(want), "{want:?} in\n{screen_text}");
     }
+    assert!(!screen_text.contains("Freed, measured"), "{screen_text}");
     let t = screen(&mut app, 80, 24);
     insta::assert_snapshot!("cleanup_view_done_80x24", t.backend());
 }
@@ -2506,4 +2511,41 @@ fn cleanup_view_low_space_notice_shows_once_per_session() {
         n[0].starts_with("Free disk space is low: 10.0 GiB left (floor 20 GiB)"),
         "{n:?}"
     );
+}
+
+/// Close and its `esc` hint stay reachable at narrow widths, in both languages, with the
+/// lower-priority buttons dropped first; the total line says its minimum.
+#[test]
+fn cleanup_view_footer_keeps_close_and_esc_at_narrow_widths() {
+    for (lang, close, esc) in [
+        (Lang::En, "Close", "esc close"),
+        (Lang::Vi, "Đóng", "esc đóng"),
+    ] {
+        for w in [40u16, 50, 80] {
+            let mut app = shown_view("dark");
+            app.settings.language = match lang {
+                Lang::En => vr_config::UiLanguage::En,
+                Lang::Vi => vr_config::UiLanguage::Vi,
+            };
+            let screen = text(&mut app, w, 24);
+            assert!(screen.contains(close), "{lang:?} {w}:\n{screen}");
+            assert!(screen.contains(esc), "{lang:?} {w}:\n{screen}");
+        }
+    }
+    let mut app = shown_view("dark");
+    let screen = text(&mut app, 120, 40);
+    assert!(screen.contains("7.4 GiB + unknown"), "{screen}");
+    assert!(!screen.contains("up to 7.4 GiB"), "{screen}");
+}
+
+/// The Clean all confirm at 40 and 50 columns still names its buttons.
+#[test]
+fn cleanup_view_clean_all_confirm_fits_narrow_widths() {
+    for w in [40u16, 50] {
+        let mut app = shown_view("dark");
+        key(&mut app, KeyCode::Char('c'));
+        assert!(app.dialog.is_some());
+        let screen = text(&mut app, w, 24);
+        assert!(screen.contains("Cancel"), "{w}:\n{screen}");
+    }
 }

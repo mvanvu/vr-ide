@@ -16,7 +16,7 @@ use crate::cleanup::janitor::size_label;
 use crate::cleanup::throttle::Flow;
 use crate::commands::cleanup::{
     Entry, Hit, Mark, Phase, View, action_text, age_text, category_name, count_text, freed_text,
-    item_label, items_size, short_action, size_text,
+    item_label, items_size, items_total_size, short_action, size_text,
 };
 use crate::i18n::{self, Lang};
 use crate::theme::Theme;
@@ -331,7 +331,7 @@ fn total_line(view: &View, lang: Lang) -> Option<(String, String)> {
             let count = count_text(lang, items.len());
             Some((
                 i18n::tf(lang, "cleanup.total_scanning", &[("items", &count)]),
-                items_size(lang, &items),
+                items_total_size(lang, &items),
             ))
         }
         Phase::Listed => {
@@ -342,25 +342,11 @@ fn total_line(view: &View, lang: Lang) -> Option<(String, String)> {
             let count = count_text(lang, items.len());
             Some((
                 i18n::tf(lang, "cleanup.total", &[("items", &count)]),
-                items_size(lang, &items),
+                items_total_size(lang, &items),
             ))
         }
-        Phase::Running => Some((
-            i18n::t(lang, "cleanup.total_running").to_string(),
-            freed_text(lang, view.freed()),
-        )),
-        Phase::Done => {
-            let (_, n) = view.progress();
-            Some((
-                i18n::tf(
-                    lang,
-                    "cleanup.total_done",
-                    &[("removed", &removed_count(view)), ("n", &n)],
-                ),
-                freed_text(lang, view.freed()),
-            ))
-        }
-        Phase::Busy | Phase::Failed(_) => None,
+        // The freed size is already in the title row; repeating it would cost a list row.
+        Phase::Running | Phase::Done | Phase::Busy | Phase::Failed(_) => None,
     }
 }
 
@@ -472,9 +458,18 @@ pub fn render(buf: &mut Buffer, area: Rect, app: &mut App, theme: &Theme) {
     put(buf, x0, area.y + 1, &rule, w, s.rule);
     let foot = area.y + area.height - 1;
     put(buf, x0, foot - 1, &rule, w, s.rule);
-    // Footer: the buttons, then the keys when they fit.
+    // Footer: the buttons, then the keys when they fit. Where they do not all fit, the lower
+    // priority ones go first (Rescan, Clean all, Clean selected): Close always stays.
+    let mut btns = buttons(view, lang);
+    let used = |b: &[(String, Hit)]| b.iter().map(|(f, _)| width_of(f) + 1).sum::<usize>();
+    for drop in [Hit::Rescan, Hit::CleanAll, Hit::Clean] {
+        if used(&btns) <= wu + 1 {
+            break;
+        }
+        btns.retain(|(_, h)| *h != drop);
+    }
     let mut x = x0;
-    for (face, hit) in buttons(view, lang) {
+    for (face, hit) in btns {
         let fw = width_of(&face) as u16;
         if x + fw > x0 + w {
             break;
@@ -496,7 +491,8 @@ pub fn render(buf: &mut Buffer, area: Rect, app: &mut App, theme: &Theme) {
             Some(short) if width_of(keys) + 2 > room => short,
             _ => keys,
         };
-        let shown = truncate(&format!(" {keys} "), room);
+        // Cut from the front: the closing hint (esc) is the one that must stay.
+        let shown = keep_end(&format!(" {keys} "), room);
         let kx = x0 + w - width_of(&shown) as u16;
         put(buf, kx, foot - 1, &shown, w, s.dim);
     }
