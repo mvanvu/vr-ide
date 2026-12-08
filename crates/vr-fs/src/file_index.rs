@@ -329,6 +329,19 @@ fn walk_roots(roots: Vec<(PathBuf, String)>, tx: Sender<IndexMsg>) -> usize {
     visited
 }
 
+/// The inode the walk read with the entry's name (no stat), for the private-folder check.
+fn ino(e: &ignore::DirEntry) -> Option<u64> {
+    #[cfg(unix)]
+    {
+        e.ino()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = e;
+        None
+    }
+}
+
 /// Adds the files under `root` to `files` (relative, behind `prefix` when given).
 fn walk_one(
     root: &Path,
@@ -349,7 +362,7 @@ fn walk_one(
         .ignore(false)
         .require_git(false)
         .follow_links(false)
-        .filter_entry(move |e| e.file_name() != ".git" && !skip.hides(e.path()))
+        .filter_entry(move |e| e.file_name() != ".git" && !skip.hides_entry(e.path(), ino(e)))
         .build();
 
     for entry in walker {

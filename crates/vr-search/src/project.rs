@@ -70,8 +70,21 @@ pub(crate) fn walk_builder(root: &Path) -> WalkBuilder {
         .ignore(false)
         .require_git(false)
         .follow_links(false)
-        .filter_entry(move |e| e.file_name() != ".git" && !skip.hides(e.path()));
+        .filter_entry(move |e| e.file_name() != ".git" && !skip.hides_entry(e.path(), ino(e)));
     b
+}
+
+/// The inode the walk read with the entry's name (no stat), for the private-folder check.
+fn ino(e: &ignore::DirEntry) -> Option<u64> {
+    #[cfg(unix)]
+    {
+        e.ino()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = e;
+        None
+    }
 }
 
 /// Searches every non-ignored text file under `root` on background threads and streams the

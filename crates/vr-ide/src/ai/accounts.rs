@@ -505,6 +505,8 @@ pub fn create(state: &Path, tool: &str, name: &str) -> Result<PathBuf, String> {
     }
     crate::recovery::create_private_dir(&dir).map_err(|e| format!("cannot create folder ({e})"))?;
     secure(&dir)?;
+    // Its identity is taken now, so another mount of it is refused too (SEC-16).
+    vr_core::private::made(&dir);
     if std::fs::symlink_metadata(&path).is_ok() {
         secure(&path)?;
     }

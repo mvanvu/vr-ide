@@ -1351,6 +1351,14 @@ fn size_labels_are_short() {
     assert_eq!(size_label(1536), "1.5 KiB");
     assert_eq!(size_label(5 << 20), "5.0 MiB");
     assert_eq!(size_label(3 << 30), "3.0 GiB");
+    assert_eq!(size_label(999 << 30), "999.0 GiB");
+    assert_eq!(size_label(1000 << 30), "1.0 TiB");
+    assert_eq!(size_label((1 << 40) + (1 << 39)), "1.5 TiB");
+    assert_eq!(
+        size_label((1 << 30) * 1023 + (1 << 30) * 99 / 100),
+        "1.0 TiB"
+    );
+    assert_eq!(size_label(1000 << 20), "1.0 GiB");
 }
 
 // ---- in the event loop ----------------------------------------------------------------------

@@ -108,7 +108,7 @@ Nguồn: README.md sau khi cập nhật WS2. "(mới)" đánh dấu phần WS2 t
 - Lưu file nguyên tử, không bao giờ ghi đè bản của người khác khi file đổi trên đĩa; muốn ghi đè phải chọn rõ.
 - Xóa trong explorer đi vào thùng rác; copy, di chuyển, đổi tên không ghi đè mục có sẵn.
 - Khôi phục văn bản chưa lưu sau khi crash hoặc khi chọn Discard (`~/.local/state/vr-ide/recovery`).
-- Thư mục tài khoản AI (đăng nhập) bị chặn khỏi mở file, Go to File, tìm kiếm, explorer và liên kết, kể cả khi workspace chứa thư mục trạng thái của vr-ide (mới).
+- Thư mục tài khoản AI (đăng nhập) bị chặn khỏi mở file, Go to File, tìm kiếm, explorer và liên kết, kể cả khi workspace chứa thư mục trạng thái của vr-ide hoặc khi thư mục được bind mount sang đường dẫn khác (mới).
 - Liên kết chỉ mở http, https và file trong workspace; ký tự điều khiển/ký tự vô hình bị từ chối; URL chạy bằng `xdg-open` không qua shell (mới).
 - Cài đặt từ release kiểm tra chữ ký và SHA-256 trước khi dùng `sudo`.
-- Hạn chế đã biết: kiểm tra thư mục tài khoản theo đường dẫn, bind mount sang chỗ khác không nhận ra; LSP chưa có.
+- Hạn chế đã biết: LSP chưa có.
