@@ -8,7 +8,7 @@
 //! pushed to `team.plugin_branch`: review and merge happen on GitHub. Every step is chosen and
 //! checked by code (USER-13):
 //!
-//! - Which run: [`run_key`] (the watched leader's claude session). Which proposal, when: the
+//! - Which run: [`run_key`] (the watched leader tab's team run id). Which proposal, when: the
 //!   monitor thread takes the oldest waiting text proposal for the repository it has not taken
 //!   before, one at a time, only while the monitor is on ([`next_auto`], [`claim_auto`]); the
 //!   confirm dialog's Approve commits one through the same [`commit`] with the user's approval.
@@ -44,7 +44,7 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, MutexGuard, PoisonError, mpsc};
+use std::sync::{Mutex, MutexGuard, PoisonError, TryLockError, mpsc};
 use std::time::Duration;
 
 use vr_git_write::{Oid, RULES_BRANCH_PREFIX, WorkClone, WriteError};
@@ -161,13 +161,75 @@ impl PrConfig {
     }
 }
 
-/// The team run proposals are committed for (code-chosen): the watched leader's claude
-/// session, else this runtime's start (one run until a leader is known).
-pub fn run_key(leader: Option<&str>, runtime: u64) -> String {
-    match leader {
-        Some(s) if !s.is_empty() => format!("leader:{s}"),
-        _ => format!("runtime:{runtime:x}"),
+/// The team run proposals are committed for (code-chosen, USER-13): the watched leader tab's
+/// team run id (`ai::run_record::RunId`), else [`NO_RUN`]. The run id, not the leader's claude
+/// session, names the run: `/clear`, an account switch, a restart or a reopened tab gives the
+/// leader a new session but keeps its run.
+pub fn run_key(team_run: Option<&str>) -> String {
+    match team_run {
+        Some(r) if !r.is_empty() => format!("team:{r}"),
+        _ => NO_RUN.to_owned(),
     }
+}
+
+/// The key while no leader tab's team run is known (the tab closed, or restarting): nothing is
+/// committed under it ([`validate_for_pr`] and [`commit`] refuse it before any git call), so a
+/// commit never opens a branch beside its run's or lands on another run's; the proposal waits
+/// until the run is known again.
+pub const NO_RUN: &str = "";
+
+/// The notice of a commit of `id` refused under [`NO_RUN`].
+fn no_run(lang: Lang, id: &str) -> String {
+    i18n::tf(lang, "mon_pr.no_run", &[("id", &id)])
+}
+
+/// The key a run was stored under when runs were named by the leader's claude session.
+fn legacy_key(session: &str) -> String {
+    format!("leader:{session}")
+}
+
+/// Gives `run` the open run a store written before runs were named by the team run id keeps
+/// under the watched leader's session (`leader:<session>`), when `run` has no open run of its
+/// own: the branch and pull request of a run in flight across the upgrade take its later
+/// commits. Only the current session's newest open run is taken; true when one was. While a
+/// commit or revert holds the work clone it waits for a later call (false).
+pub fn adopt_legacy(
+    store: &Mutex<MonitorStore>,
+    session: &str,
+    run: &str,
+) -> Result<bool, MonStoreError> {
+    if session.is_empty() || run.is_empty() {
+        return Ok(false);
+    }
+    let legacy = legacy_key(session);
+    let wanted = |f: &MonitorFile| f.pr.open_run(run).is_none() && f.pr.open_run(&legacy).is_some();
+    if !wanted(lock(store).data()) {
+        return Ok(false);
+    }
+    // An approve or revert reads the run's branch under the clone's lock: the key never moves
+    // between its look-up and its record.
+    let _held = match WORK_LOCK.try_lock() {
+        Ok(g) => g,
+        Err(TryLockError::Poisoned(p)) => p.into_inner(),
+        Err(TryLockError::WouldBlock) => return Ok(false),
+    };
+    let mut took = false;
+    update(store, |f| {
+        took = false;
+        if f.pr.open_run(run).is_some() {
+            return;
+        }
+        if let Some(r) =
+            f.pr.runs
+                .iter_mut()
+                .rev()
+                .find(|r| r.run == legacy && r.state == PrRunState::Open)
+        {
+            r.run = run.to_owned();
+            took = true;
+        }
+    })?;
+    Ok(took)
 }
 
 // ---------------------------------------------------------------- notes
@@ -670,21 +732,26 @@ fn load(work: &WorkClone, at: &Oid, targets: &[String]) -> Result<TreeBase, Stri
 
 /// The base the next commit of `run` lands on, read for `proposal`'s targets, and the
 /// validation of `proposal` on it with destination D1: the check before the confirm dialog,
-/// so the dialog's blobs are the ones the commit replaces.
+/// so the dialog's blobs are the ones the commit replaces. Refused under [`NO_RUN`]: the run's
+/// branch is not known, and a new one would be a second branch of the same team run.
 pub fn validate_for_pr(
     cfg: &PrConfig,
     store: &Mutex<MonitorStore>,
     run: &str,
     proposal: &Proposal,
     ctx: &ProposalContext<'_>,
+    lang: Lang,
 ) -> Result<Result<Validated, Reject>, String> {
+    if run == NO_RUN {
+        return Err(no_run(lang, &proposal.id));
+    }
     let _held = lock(&WORK_LOCK);
     let work = mon_apply::open_work(&cfg.work).map_err(|kind| {
         mon_apply::Notice {
             proposal: proposal.id.clone(),
             kind,
         }
-        .text(Lang::En)
+        .text(lang)
     })?;
     let base = current(cfg, store, run, &work)?;
     let tree = load(&work, base.commit(), &proposal.targets)?;
@@ -749,6 +816,10 @@ pub fn commit(job: &PrJob<'_>, id: &str, how: How<'_>) -> Vec<PrNote> {
     let back = |to: ProposalState| {
         let _ = update(job.store, |f| set_state(f, id, ProposalState::Applying, to));
     };
+    if job.run == NO_RUN {
+        back(ProposalState::Waiting);
+        return vec![warn(no_run(lang, id))];
+    }
     let refused = |error: &str| {
         back(ProposalState::Waiting);
         vec![warn(i18n::tf(

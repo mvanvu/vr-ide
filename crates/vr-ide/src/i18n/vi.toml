@@ -1320,6 +1320,7 @@ revert_closed = "Monitor: pull request của {branch} đã được gộp hoặc
 revert_later = "Monitor: không thể hoàn tác đề xuất {id} khi một commit sau đổi cùng tệp ({later}); hãy hoàn tác commit đó trước"
 revert_failed = "Monitor: chưa hoàn tác được đề xuất {id} ({error})"
 reverted = "Monitor: đã hoàn tác đề xuất {id} trên {branch} ({commit})"
+no_run = "Giám sát: đề xuất {id} chưa được commit: không có tab trưởng nhóm nào đang mở nên chưa biết nhánh pull request của lượt chạy nhóm; nó vẫn chờ và sẽ được commit khi tab trưởng nhóm mở lại"
 
 # P4-6: the workspace grant of local claude sessions (D137: this task's own block).
 [ai_roots]
