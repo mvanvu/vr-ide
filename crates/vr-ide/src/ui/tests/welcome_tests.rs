@@ -1201,10 +1201,11 @@ fn calendar_snapshots_multi_root_page_form() {
 
 #[test]
 fn the_grid_starts_on_monday_ends_on_sunday_and_has_no_inner_divider() {
-    // At 120x40 a six-week month keeps the plain grid: the bordered one, two rows taller, would
-    // push the facts out (D-WS2-13 density rule). A tall screen holds the bordered grid whole.
+    // D-WS2-20: the grid is bordered whenever its rows fit the card, the facts leaving from the
+    // bottom (a six-week month at 120x40 keeps title, hero, grid and legend); one row short of
+    // the bordered grid (120x38) the plain grid shows. A tall screen holds the bordered page whole.
     let mut app = on(welcome_app(), NOV_2026, Lang::Vi);
-    for (h, bordered) in [(40, false), (74, true)] {
+    for (h, bordered) in [(38, false), (40, true), (74, true)] {
         let rows = lines(&mut app, 120, h);
         let screen = rows.join("\n");
         let head = rows
@@ -1215,10 +1216,12 @@ fn the_grid_starts_on_monday_ends_on_sunday_and_has_no_inner_divider() {
             head.find("T2").unwrap() < head.find("CN").unwrap(),
             "{head}"
         );
-        assert!(
-            screen.contains("Tiết"),
-            "the facts left the page:\n{screen}"
-        );
+        if h == 74 {
+            assert!(
+                screen.contains("Tiết"),
+                "the facts left the page:\n{screen}"
+            );
+        }
         // No divider stands beside the grid: every `│` left of the screen's own column divider
         // sits on a border column of the bordered grid (a step of 7 from its first corner).
         let head_row = rows.iter().position(|r| r == head).unwrap();
@@ -1262,6 +1265,54 @@ fn the_grid_starts_on_monday_ends_on_sunday_and_has_no_inner_divider() {
             weeks[0].chars().take(57).collect::<String>().trim() == "1",
             "{screen}"
         );
+    }
+    set_today(TEST_TODAY);
+}
+
+/// D-WS2-20 over every month shape and the window sizes from 100x30 to 160x50: when the card
+/// shows in the left column, its grid is bordered iff the column fits the bordered grid
+/// (`BOX_WIDTH`) and the card's rows (from its title to the status bar) hold the bordered grid
+/// down to its legend (three rows per week and seven); a column under the page's width shows
+/// no card, and the strip on the right has no box lines.
+#[test]
+fn the_grid_is_bordered_whenever_the_column_and_the_rows_fit_it() {
+    let box_width = 50;
+    for (date, weeks) in [(FEB_2027, 4u16), (DEC_2026, 5), (NOV_2026, 6)] {
+        let mut app = on(welcome_app(), date, Lang::Vi);
+        for w in [100u16, 104, 108, 109, 110, 120, 140, 160] {
+            let divider = if w >= 110 { 58 } else { w / 2 };
+            let column = divider - 4;
+            for h in 30..=50u16 {
+                let rows = lines(&mut app, w, h);
+                let left: Vec<String> = rows
+                    .iter()
+                    .map(|r| r.chars().take(usize::from(divider)).collect())
+                    .collect();
+                let boxed = left.iter().any(|r| r.contains('╭') || r.contains('┼'));
+                let Some(title) = left.iter().position(|r| r.contains("CALENDAR")) else {
+                    assert!(!boxed, "{date:?} {w}x{h}:\n{}", rows.join("\n"));
+                    continue;
+                };
+                let card = h - 1 - title as u16;
+                let want = column >= box_width && card >= 3 * weeks + 7;
+                assert_eq!(boxed, want, "{date:?} {w}x{h}:\n{}", rows.join("\n"));
+            }
+        }
+        // The smallest windows with borders: the card starts on row 13 (START hints paired, no
+        // recent files), so a 4-, 5- and 6-week month need 19, 22 and 25 rows of it.
+        let boxed = |app: &mut App, w, h| {
+            lines(app, w, h)
+                .iter()
+                .any(|r| r.chars().take(58).any(|c| c == '╭' || c == '┼'))
+        };
+        let least = 14 + 3 * weeks + 7;
+        assert!(boxed(&mut app, 110, least), "{date:?} 110x{least}");
+        assert!(
+            !boxed(&mut app, 110, least - 1),
+            "{date:?} 110x{}",
+            least - 1
+        );
+        assert!(!boxed(&mut app, 109, 50), "{date:?} 109x50");
     }
     set_today(TEST_TODAY);
 }
