@@ -155,17 +155,20 @@ read_pins() {
   done
 }
 
-# HTTPS only (also for redirects). curl also gets TLS 1.2+, a size cap and a time limit;
-# --disable must stay first so ~/.curlrc cannot loosen the checks. $4 = quiet: no error text
+# curl: HTTPS only, also for every redirect, TLS 1.2+, a size cap and a time limit; --disable
+# must stay first so ~/.curlrc cannot loosen the checks. wget cannot refuse a redirect to plain
+# http (its --https-only covers recursive downloads only) and has no size cap: with wget the guard
+# is the size + sha256 pin check every helper passes before it is used. $4 = quiet: no error text
 # (a missing optional asset is not an error worth printing).
 download() { # download <url> <dest> <max bytes> [quiet]
   local show=(--show-error)
   [ "${4:-}" != quiet ] || show=()
   if command -v curl >/dev/null 2>&1; then
-    curl --disable --proto =https --proto-redir =https --tlsv1.2 --fail --silent "${show[@]}" \
-      --location --max-redirs 5 --max-filesize "$3" --max-time 300 --output "$2" --url "$1"
+    # ${a[@]+...}: an empty array is "unbound" under set -u before bash 4.4.
+    curl --disable --proto =https --proto-redir =https --tlsv1.2 --fail --silent \
+      ${show[@]+"${show[@]}"} --location --max-redirs 5 --max-filesize "$3" --max-time 300 \
+      --output "$2" --url "$1"
   elif command -v wget >/dev/null 2>&1; then
-    # No size cap in wget: the size and sha256 checks after the download reject the file.
     wget --no-config -q --https-only --max-redirect=5 --tries=2 --timeout=60 -O "$2" -- "$1"
   else
     die "needs curl or wget to download the remote helpers (or run with --build-helpers or --without-helpers)"
@@ -221,7 +224,7 @@ deb_helper() { # deb_helper <deb> <triple> <dest>
       data.tar.zst) flag=(--zstd) ;;
       *) return 1 ;;
     esac
-    ar p "$1" "$data" | tar -x "${flag[@]}" -O -f - -- "$member" >"$3" 2>/dev/null
+    ar p "$1" "$data" | tar -x ${flag[@]+"${flag[@]}"} -O -f - -- "$member" >"$3" 2>/dev/null
   else
     die "needs dpkg-deb or ar (binutils) to read the helpers out of the release .deb"
   fi
@@ -280,6 +283,31 @@ have_zig() {
   command -v zig >/dev/null 2>&1 && command -v cargo-zigbuild >/dev/null 2>&1
 }
 
+# Whether the helper's sources in this checkout (working tree included) still equal the release
+# tag v$version: prints "same", "changed", or "may have changed" when that cannot be told (no git,
+# not a git checkout, no such tag).
+helper_drift() {
+  if ! command -v git >/dev/null 2>&1 ||
+    ! git -C "$repo" rev-parse --git-dir >/dev/null 2>&1 ||
+    ! git -C "$repo" rev-parse -q --verify "refs/tags/v$version^{commit}" >/dev/null 2>&1; then
+    echo "may have changed"
+    return 0
+  fi
+  # Integration tests, benches and examples are not part of the helper binary (D-WS2-22); src/
+  # counts in full, since code cannot tell test-only cfg reliably.
+  local rc=0 c excludes=()
+  for c in vr-server vr-proto; do
+    excludes+=(":(exclude)crates/$c/tests" ":(exclude)crates/$c/benches" ":(exclude)crates/$c/examples")
+  done
+  git -C "$repo" diff --quiet "v$version" -- crates/vr-server crates/vr-proto "${excludes[@]}" \
+    >/dev/null 2>&1 || rc=$?
+  case "$rc" in
+    0) echo same ;;
+    1) echo changed ;;
+    *) echo "may have changed" ;;
+  esac
+}
+
 # mode: prebuilt (release helpers, release hashes), dist (dist/ helpers and their hashes),
 # none (app alone).
 staged=""
@@ -293,7 +321,20 @@ case "$want" in
     ;;
   without-helpers) ;;
   auto)
-    if [ "$release_version" = "$version" ]; then
+    drift=same
+    [ "$release_version" != "$version" ] || drift="$(helper_drift)"
+    if [ "$release_version" = "$version" ] && [ "$drift" != same ] && have_zig; then
+      echo "install: the helper sources (crates/vr-server, crates/vr-proto) $drift since v$version:" \
+        "building the helpers (zig and cargo-zigbuild found) instead of using the release ones."
+      "$repo/scripts/build-server.sh"
+      mode=dist
+    elif [ "$release_version" = "$version" ]; then
+      if [ "$drift" != same ]; then
+        echo "install: warning: the helper sources (crates/vr-server, crates/vr-proto) $drift since" \
+          "v$version, so the release helper may be older than this app. Installing it anyway;" \
+          "to build matching helpers run scripts/install.sh --build-helpers (needs zig and" \
+          "cargo-zigbuild)." >&2
+      fi
       fetch_prebuilt
       mode=prebuilt
     elif [ -f "$repo/dist/server/manifest.toml" ] &&

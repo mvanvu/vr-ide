@@ -315,8 +315,11 @@ a static, stripped ELF. `scripts/install.sh` does not build by default: it insta
 release helpers of its version (read out of the release `.deb`, checked against the release's
 `SHA256SUMS`, else the release files `vr-server-<triple>`), each kept only when its size and
 sha256 equal the pins in
-`crates/vr-remote/server-release.toml`, and builds only with `--build-helpers` or when the
-version has no published helpers and zig and `cargo-zigbuild` are on `PATH` (maintainers).
+`crates/vr-remote/server-release.toml`, and builds only with `--build-helpers`, or, with zig and
+`cargo-zigbuild` on `PATH` (maintainers), when the version has no published helpers or when
+`git diff v<version> -- crates/vr-server crates/vr-proto` (their `tests/`, `benches/` and
+`examples/` excluded) shows changes (or cannot be run).
+Without zig in that case it warns that the release helper may be older than the app.
 
 ### Downloading it
 

@@ -171,7 +171,8 @@ stay; delete them yourself if you want them gone.
 
 ### From source
 
-Needs Rust and git ([Requirements](#requirements)), and `curl` or `wget`. You do not need zig,
+Needs Rust and git ([Requirements](#requirements)), `curl` or `wget`, `dpkg-deb` or `ar`
+(binutils), and `tar` with `xz` (all present on Ubuntu with Rust installed). You do not need zig,
 `cargo-zigbuild` or any musl target. `scripts/install.sh` installs the app together with the
 remote helpers for SSH workspaces (`vr-server` for x86_64 and aarch64 servers): the prebuilt
 helpers of this version's GitHub release, fetched over HTTPS before the build and kept only when
@@ -202,9 +203,13 @@ Options:
 - `--build-helpers` builds the helpers here with `scripts/build-server.sh` instead of using the
   prebuilt ones. It needs [zig](https://ziglang.org/download/), `cargo-zigbuild`
   (`cargo install --locked cargo-zigbuild`) and the two musl targets, so it is meant for
-  maintainers. The script also builds them by itself when this version has no published helpers
-  and zig and `cargo-zigbuild` are on your `PATH`; a `dist/` that already passes
-  `scripts/build-server.sh --check` is used as is.
+  maintainers. With zig and `cargo-zigbuild` on your `PATH` the script also builds them by itself
+  when this version has no published helpers, or when the helper's sources (`crates/vr-server`,
+  `crates/vr-proto` without their `tests/`, `benches/` and `examples/`; working tree
+  included) differ from the release tag `v<version>` or that
+  cannot be told (no git checkout, no tag). Without zig in that last case it installs the release
+  helpers with a warning that they may be older than the app. When the version has no published
+  helpers, a `dist/` that already passes `scripts/build-server.sh --check` is used as is.
 - `--without-helpers` installs the app alone. On the first SSH connect the app then tries to
   download the release file `vr-server-<triple>` of its version (setting
   `remote.helper_download`); a release without those files (v0.1.0 has the helpers only in its

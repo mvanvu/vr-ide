@@ -1536,6 +1536,42 @@ mod tests {
             self.install_with(&[])
         }
 
+        fn put_exec(&self, path: &Path, body: &str) {
+            use std::os::unix::fs::PermissionsExt;
+            fs::write(path, body).unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        /// A git that answers for the helper sources against tag v0.1.0: `same`, `changed`,
+        /// `notag`, or `testsonly` (only the crates' tests/ differ: a diff that excludes both
+        /// tests/ folders is clean, any other diff is not); with `zig`, fake zig and
+        /// cargo-zigbuild, and a build-server.sh that logs and writes "built <triple>" helpers
+        /// into dist/server.
+        fn maintainer(&self, git: &str, zig: bool) {
+            let bin = self.root().join("fakebin");
+            let body = format!(
+                "#!/bin/sh\nmode={git}\ncase \"$*\" in\n  *\"rev-parse --git-dir\"*) exit 0 ;;\n  \
+                 *\"rev-parse -q --verify refs/tags/v0.1.0\"*) [ \"$mode\" != notag ]; exit $? ;;\n  \
+                 *\"diff --quiet v0.1.0 -- crates/vr-server crates/vr-proto\"*)\n    \
+                 [ \"$mode\" != changed ] || exit 1\n    [ \"$mode\" = testsonly ] || exit 0\n    \
+                 case \"$*\" in\n      *\":(exclude)crates/vr-server/tests\"*\
+                 \":(exclude)crates/vr-proto/tests\"*) exit 0 ;;\n    esac\n    exit 1 ;;\n\
+                 esac\nexit 2\n"
+            );
+            self.put_exec(&bin.join("git"), &body);
+            if zig {
+                self.put_exec(&bin.join("zig"), "#!/bin/sh\nexit 0\n");
+                self.put_exec(&bin.join("cargo-zigbuild"), "#!/bin/sh\nexit 0\n");
+                self.put_exec(
+                    &self.root().join("scripts/build-server.sh"),
+                    "#!/bin/sh\nprintf 'build-server:%s\\n' \"$*\" >>\"$LOG\"\n\
+                     d=\"$(dirname \"$0\")/../dist/server\"\n\
+                     for t in x86_64-unknown-linux-musl aarch64-unknown-linux-musl; do\n  \
+                     mkdir -p \"$d/$t\"\n  printf 'built %s' \"$t\" >\"$d/$t/vr-server\"\ndone\n",
+                );
+            }
+        }
+
         fn install_with(&self, args: &[&str]) -> (bool, String, String) {
             let root = self.root();
             let out = Command::new("/bin/bash")
@@ -1846,5 +1882,66 @@ mod tests {
         let (ok, text, _) = r.install_with(&["--build-helpers", "--without-helpers"]);
         assert!(!ok, "{text}");
         assert!(text.contains("usage:"), "{text}");
+    }
+
+    #[test]
+    fn install_builds_the_helpers_when_their_sources_changed_since_the_tag() {
+        for (git, says) in [
+            ("changed", "changed since v0.1.0"),
+            ("notag", "may have changed since"),
+        ] {
+            let r = FakeRepo::new(None, Some("0.1.0"));
+            r.serve_deb_both();
+            r.maintainer(git, true);
+            let (ok, text, log) = r.install();
+            assert!(ok, "{git}: {text}");
+            assert!(text.contains(says), "{git}: {text}");
+            assert!(log.contains("build-server:\n"), "{git}: {log}");
+            assert!(
+                !log.contains("curl:"),
+                "{git}: release helpers not used: {log}"
+            );
+            // Dev hashes of the local build, not the release ones.
+            assert!(log.contains("ignore:\n"), "{git}: {log}");
+            assert_eq!(
+                fs::read(r.share(X86)).unwrap(),
+                b"built x86_64-unknown-linux-musl"
+            );
+        }
+    }
+
+    #[test]
+    fn install_uses_the_release_helpers_when_their_sources_match_the_tag() {
+        // Changes only under the crates' tests/ folders do not count (D-WS2-22).
+        for git in ["same", "testsonly"] {
+            let r = FakeRepo::new(None, Some("0.1.0"));
+            r.serve_deb_both();
+            r.maintainer(git, true);
+            let (ok, text, log) = r.install();
+            assert!(ok, "{git}: {text}");
+            assert!(!log.contains("build-server:"), "{git}: {log}");
+            assert!(log.contains(&url(DEB)), "{git}: {log}");
+            assert!(!text.contains("warning"), "{git}: {text}");
+            assert_eq!(fs::read(r.share(X86)).unwrap(), X86_BODY);
+        }
+    }
+
+    #[test]
+    fn install_without_zig_warns_when_the_helper_sources_changed() {
+        let r = FakeRepo::new(None, Some("0.1.0"));
+        r.serve_deb_both();
+        r.maintainer("changed", false);
+        let (ok, text, log) = r.install();
+        assert!(ok, "{text}");
+        assert!(
+            text.contains("warning")
+                && text.contains("may be older than this app")
+                && text.contains("--build-helpers"),
+            "{text}"
+        );
+        assert!(log.contains(&url(DEB)), "{log}");
+        assert!(log.contains("ignore:1\n"), "{log}");
+        assert_eq!(fs::read(r.share(X86)).unwrap(), X86_BODY);
+        assert_eq!(fs::read(r.share(ARM)).unwrap(), ARM_BODY);
     }
 }
