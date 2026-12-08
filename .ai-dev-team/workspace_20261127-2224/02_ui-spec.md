@@ -29,7 +29,7 @@ Everything else has one design.
 | T2 Another claude session on account `work` | editor, panel hidden or shown | 3: `ctrl+f12` (picker) · `↓` · `enter` | 3 |
 | T3 Answer a session that needs you while the panel is hidden | anywhere | 1: `f12` (shows the panel on the marked session, focused) | 1 |
 | T4 Review AI changes and revert one file | editor | 6: `f6` · `↓` · `enter` (diff) · `shift+f5` · `←` (Revert; Cancel is the default) · `enter` | 6 (list in the side column) |
-| T5 Connect `/ssh -i credentials/id_fixecom root@app.fixecom.vn` | editor | 6: `f1` · type `/ssh -i cr` · `tab` (→ `credentials/id_fixecom`) · type ` ro` · `tab` (→ `root@app.fixecom.vn`) · `enter` | – |
+| T5 Connect `/ssh -i credentials/id_example root@host.example` | editor | 6: `f1` · type `/ssh -i cr` · `tab` (→ `credentials/id_example`) · type ` ro` · `tab` (→ `root@host.example`) · `enter` | – |
 | T6 Add an account and sign in | editor | 7: `ctrl+f12` · `↓`×2 to `+ Add account…` · `enter` · type the name · `enter` (session starts on it) · type `/login` + `enter` in the tab | 7 |
 
 Option B of L1 changes no step count (it trades the agent's height for a visible terminal); option B
@@ -46,8 +46,8 @@ of L2 changes none either (it trades the explorer for a wider, all-sessions list
 - Content set used in every mockup: workspace roots `vr-ide` (open) and `shop`; file
   `crates/vr-ide/src/session.rs`; sessions `1 claude` (default account, vr-ide), `2 claude@work`
   (vr-ide, needs attention), `3 codex` (shop); changes of `claude`: `M session.rs +12 -3`,
-  `A session_tests.rs +88`, `D docs/old-session.md -40`; ssh key `credentials/id_fixecom` in
-  `~/DEV/fixecom`, host `root@app.fixecom.vn`; home shown as `/home/user`.
+  `A session_tests.rs +88`, `D docs/old-session.md -40`; ssh key `credentials/id_example` in
+  `~/DEV/example`, host `root@host.example`; home shown as `/home/user`.
 
 ## Layout (all screens)
 
@@ -215,7 +215,7 @@ of L2 changes none either (it trades the explorer for a wider, all-sessions list
   Detail line: `tab next  shift+tab previous  enter take  esc back to <prefix>`.
 - Sources: after `/` the command names; `/ws add` folders; `/ws open` folders and `.vr-workspace`
   files; `/ws save` paths; `/ssh -i|-F|-o IdentityFile=` files relative to the active file's workspace
-  folder (detail `files in ~/DEV/fixecom (workspace folder of the active file)`); `/ssh` host position
+  folder (detail `files in ~/DEV/example (workspace folder of the active file)`); `/ssh` host position
   `~/.ssh/config` hosts + recent targets; `/run` file arguments; `/ai` tool names and `@account`.
   Dotfiles only when the typed part starts with `.`.
 - `/ssh` argument line: under the candidates the detail shows `runs: ssh <args with resolved paths>`,

@@ -83,7 +83,7 @@
 - 16:07 verdict gate T5 QC re-check ✓ QC_PASS (restore, refused tab notice, D15 exited, console no restore). T5 committed on run4-T5, master (T2) merged in clean; related tests running before merge to master.
 - 16:09 merged T5 branch: related 148 + 2 pass. T5 done, merged f4b7347. Next: master into run4-T7 (leader) and run4-T8 / run4-T6 (developers resolve conflicts).
 - 16:12 T3 committed on run4-T3; master merged into T3 (conflicts terminal.rs, docs/commands.md → T3 dev + quick pass 2 minors), T7 (clean → dev verifies), T8 (wip committed; conflict ai/restore.rs → T8 dev). Stray untracked file in .worktrees/T3 (shell accident name) left untouched, not staged.
-- 15:51 account: 2 → 3 vufixecom@fixecom.vn (user asked; agents hit the weekly limit at 15:36 with account 1's reset time)
+- 15:51 account: 2 → 3 work1@example.com (user asked; agents hit the weekly limit at 15:36 with account 1's reset time)
 - 15:53 T7 after master merge: guard ✓, vr-term green, vr-ide related 95 + 1 known flake (ssh sec_s12, passes alone; T3's fix not merged yet). T7 done, merged 5994263.
 - 15:56 T8 merge DONE (restore.rs resolved on T5's AiSection + account check; ai/session 121 pass, guard ✓); merge committed. Review opus ∥ QC sonnet.
 - 16:00 verdict gate T8 review ✓ CHANGES_REQUESTED (major: picker footer cut at 80x24; minors: ready accepts unrecorded folder for any tool; index RMW no lock + read error = empty; low: busy check only this instance → D17 implement locks; TOCTOU in remove; index perms). Round 1 after T8 QC.

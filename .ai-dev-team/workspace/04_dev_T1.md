@@ -42,7 +42,7 @@ Signature change made the compiler list every caller; each now well-defined: app
 - `$TEAM_BIN/run-heavy.sh cargo test -p vr-ide -p vr-config -j 4` (guard map for crates/vr-ide/**, crates/vr-config/**) — log `qa-artifacts/T1/test.log`:
   vr-config: `17 passed`, `29 passed`, `8 passed`; vr-ide: `1177 passed; 3 failed; 7 ignored`
   failures: `workspace_ui_tests::workspace_palette_commands_open_their_slash_command` (mine: asserted no default key for workspace commands) -> fixed, rerun green;
-  `not mine: ai_tests::claude_gets_browser_env`, `ai_tests::an_unusable_vr_ide_path_gives_no_browser_and_one_notice` — `left: "unset" right: "…/vr-ide-login.claude.fixecom_1"`: this agent runs inside a vr-ide claude session with `BROWSER` set; `env -u BROWSER cargo test … those two` -> `2 passed`. Environment, not code.
+  `not mine: ai_tests::claude_gets_browser_env`, `ai_tests::an_unusable_vr_ide_path_gives_no_browser_and_one_notice` — `left: "unset" right: "…/vr-ide-login.claude.example_1"`: this agent runs inside a vr-ide claude session with `BROWSER` set; `env -u BROWSER cargo test … those two` -> `2 passed`. Environment, not code.
 - final related run: `cargo test -p vr-ide --lib -- empty_workspace_tests:: workspace_ui_tests:: session_tests:: ui::tests::welcome_tests:: workspace::tests:: cli::` -> `test result: ok. 115 passed; 0 failed`; `cargo test -p vr-config` -> `17 passed`, `29 passed`, `8 passed`
 - guard, exactly as the profile writes it: `$TEAM_BIN/run-heavy.sh bash -c 'cargo fmt --all --check && cargo clippy --workspace --all-targets -- -D warnings'`
   ```

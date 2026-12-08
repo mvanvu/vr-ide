@@ -107,7 +107,7 @@ Spec: 01_spec-team.md. Review: review_plan-team.md. Claude Code 2.1.332. IDs con
   4. SEC-T17 drift check is empty or ported.
   5. Whether uninstall deletes an in-use cache dir is known: tested on a scratch `CLAUDE_CONFIG_DIR` or read from the Claude docs. If it does or it is unknown, the uninstall is the session's last action.
   6. The exact command per config (`CLAUDE_CONFIG_DIR=<dir> claude plugin uninstall ai-dev-team@mvanvu`) and the rollback (`claude plugin install ai-dev-team@mvanvu` per config) are written first.
-  Configs: `accounts/mvanvu`, `accounts/vufixecom` (D101); `~/.claude` also has the plugin enabled — included only by a logged decision. The source repo /home/rainy/DEV/ai-dev-team is kept. After removal, AC-T1 is re-run in a new team session from vr-ide.
+  Configs: `accounts/mvanvu`, `accounts/work1` (D101); `~/.claude` also has the plugin enabled — included only by a logged decision. The source repo /home/rainy/DEV/ai-dev-team is kept. After removal, AC-T1 is re-run in a new team session from vr-ide.
   Stops: this session's hooks and scripts vanishing mid-run (every tool call blocked); the user returning to no working team; an unrecoverable removal.
   Proof: board notes carry items 1–6 with output; QC checks `installed_plugins.json` of each removed config no longer lists the plugin and the re-run AC-T1 evidence.
 

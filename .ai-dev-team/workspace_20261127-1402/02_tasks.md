@@ -401,7 +401,7 @@ Rule packs: only `TOOL` (T1) applies besides `BASE`/`COST`. Web/mobile packs (SW
 - 11:16 user: palette cuts descriptions with no way to read them → D322, FR-28 (sonnet, light + snapshots) in worktree; FR-25 may add a palette source (ssh) — merge route: snapshots regenerated, never hand-merged.
 - 11:21 verdict gate FR-28 ✓ → CHANGES_REQUESTED (2 major: cut titles never shown; command id shown + box resizes while arrowing). D323. Fix round 1.
 - 11:25 FR-28 done, merged ce972e7.
-- account: vu_mai@fastboy.net → mvanvu@fixecom.vn (7d 98%, 11:25)
+- account: user@example.com → mvanvu@example.com (7d 98%, 11:25)
 - 11:32 FR-27 DONE (gate ✓: 37 pass / 30 n-a; walk 10/10 release). D324 shift+f2. Review opus (vr-git read path) ∥ QC sonnet.
 - 11:34 FR-25 DONE (gate ✓: BASE 32/16, COST 11/9; walk 38/38 fake ssh; SEC-S5 sshd step not run — no sshd). wip committed, master (FR-26/28) merged clean. Review opus (security) ∥ QC sonnet.
 - 11:38 verdict gate FR-27 review ✓ → CHANGES_REQUESTED (2 major: FileBlame blocks the single git worker up to 30 s; lone CR shifts labels; 3 minor). D326. Fix round waits for FR-27 QC (worktree build in use).

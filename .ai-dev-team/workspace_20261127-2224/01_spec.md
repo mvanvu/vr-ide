@@ -13,7 +13,7 @@ the command in GNOME Terminal; default workspace is the user's ~/." Then: "AI co
 console for Claude Code / Cursor … an extension dedicated to AI coding instead of working in a plain
 terminal." Picks: AI panel, see what the AI changed, notify when the agent needs me; panel on the
 right, full height. "Fix the ssh tool so it runs like in a terminal, e.g.
-`ssh -i credentials/id_fixecom root@app.fixecom.vn`, and support Tab auto-complete in tools where
+`ssh -i credentials/id_example root@host.example`, and support Tab auto-complete in tools where
 text is typed freely." "Draw the mockups first; I approve, then the build starts and I leave the
 machine." Commit + reinstall + push at the end.
 
@@ -33,7 +33,7 @@ machine." Commit + reinstall + push at the end.
   present, else `Terminal=true`), titled vr-ide, `--session`. It is vr-ide's own entry — no other
   application's settings change (USER-4).
 - D5 (user) `/ssh` takes an ssh argument line as typed after `ssh ` in a terminal
-  (`-i credentials/id_fixecom root@app.fixecom.vn`, `-p 2222 user@host`, `-J jump host`). Relative
+  (`-i credentials/id_example root@host.example`, `-p 2222 user@host`, `-J jump host`). Relative
   paths resolve like in a terminal opened in the active file's workspace folder. Split shell-like
   (quotes, backslash), never run through a shell. The recent list keeps the argument line.
   Everything FR-25 gave (session tab, full screen after login, status row) keeps working.
@@ -71,7 +71,7 @@ machine." Commit + reinstall + push at the end.
   gives one notice and an empty session (opens `~/`), never a crash.
 - AC-5 `vr-ide --install-desktop` creates the entry + icon; it shows in GNOME's app grid and opens
   vr-ide in a terminal window; `--uninstall-desktop` removes only those files.
-- AC-6 `/ssh -i credentials/id_fixecom root@app.fixecom.vn` starts the same ssh command a terminal
+- AC-6 `/ssh -i credentials/id_example root@host.example` starts the same ssh command a terminal
   would (path resolved against the active file's workspace folder); quoting works; recent keeps it.
 - AC-7 Tab completion per D6 in the palette, at 80x24 and 120x40.
 - AC-8 AI panel per D7: open, several agents, hide/show without stopping them, resize width,

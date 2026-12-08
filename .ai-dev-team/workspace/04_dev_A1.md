@@ -51,7 +51,7 @@ Base copies of every file before my edits: qa-artifacts/A1/*.base (switch.rs, mo
 7. Red proof by mutation (BASE-51, copy to qa-artifacts/A1 first): e.g. put `std::iter::once(None)` back in order_after; make choose() call the old dialog path; restore via cp + cmp.
 8. Repro after (above), guard `cargo fmt --all --check && cargo clippy --workspace --all-targets -- -D warnings` via run-heavy (rustfmt only changed files, BASE-38).
 9. AC changes to list in notes: AC-12 "restarts that tab on it with its continue arguments" -> resumes by id when possible, else New + one-line notice (D65), no busy question (D14 superseded by D65), no default row (D63); AC-13 unchanged except account rows are named accounts only. AC-9 (login window) superseded by D64.
-10. Notes: `## Reuse`, `## Rule compliance` (D63, D64, D65, AC-12, AC-13, every BASE and COST once), BASE-20 removal list (above), out-of-scope: leftover `<state>/ai-login/claude-default` web data not cleaned (only per-account removal deletes it); credentials possibly of the old account in fastboy/fixecom_* folders (user should run /status in each; re-login after signing out of claude.ai in the browser).
+10. Notes: `## Reuse`, `## Rule compliance` (D63, D64, D65, AC-12, AC-13, every BASE and COST once), BASE-20 removal list (above), out-of-scope: leftover `<state>/ai-login/claude-default` web data not cleaned (only per-account removal deletes it); credentials possibly of the old account in example/example_* folders (user should run /status in each; re-login after signing out of claude.ai in the browser).
 
 ## Continue (opus, 2nd developer)
 - read common.md, notes, D63–D65; worktree at 42510ce (wip 561a79e + master merge)

@@ -83,8 +83,8 @@ guard exit: 0
 | BASE-34 / DESIGN-23 | n-a | no network use |
 
 ## Quick pass 1
-1. fixed: 40x12 tag. ui/palette.rs keeps the typed text plus the cursor readable: `tab: list (N)` when it fits, else `tab (N)` (`Completion::short_tag`), else no tag (the list counter `i/N` always stays). Snapshot palette_tab_prefix_40x12: `> /ws add ../fixecom      tab (2)`. `renders_common_part_and_lists` asserts `> /ws add ../fixecom` plus the tag at every size.
-2. fixed: the `~` form. The test home is the temp folder (`app.ssh.home`). `tilde()` now takes the home vr-ide uses for ssh (`app.ssh.home`), not `$HOME`, so tests set no process env. palette_ssh_path_120x40 shows `files in ~/DEV/fixecom (workspace folder of the active file)` on one line, as in the mockup; the test asserts that text.
+1. fixed: 40x12 tag. ui/palette.rs keeps the typed text plus the cursor readable: `tab: list (N)` when it fits, else `tab (N)` (`Completion::short_tag`), else no tag (the list counter `i/N` always stays). Snapshot palette_tab_prefix_40x12: `> /ws add ../example      tab (2)`. `renders_common_part_and_lists` asserts `> /ws add ../example` plus the tag at every size.
+2. fixed: the `~` form. The test home is the temp folder (`app.ssh.home`). `tilde()` now takes the home vr-ide uses for ssh (`app.ssh.home`), not `$HOME`, so tests set no process env. palette_ssh_path_120x40 shows `files in ~/DEV/example (workspace folder of the active file)` on one line, as in the mockup; the test asserts that text.
 3. fixed: `/ws add <folder>` (slash.rs usage hint, docs/commands.md table, slash_tests parse error `/ws add needs <folder>`, completion test). No other snapshot carried `<dir>`.
 4. fixed: one completed `/ssh` destination keeps a trailing space and gets a new `Phase::Done`: there is no tag and no list, the `runs: ssh …` line shows under the rows, Enter acts as usual and the next edit drops the line. The arrow-highlight shortcut no longer applies to `/ssh`: the slash rows' fills have no space and would skip the line, which is the cause of the QC case. Test `a_completed_destination_gets_a_space_and_shows_what_runs` (`/ssh git` → `/ssh git.example.com ` + `runs: ssh git.example.com`) was red before the fix, green now.
 - `ssh_slot_at_end` not switched (still the local stand-in, for the merge).
@@ -92,7 +92,7 @@ guard exit: 0
 ```
 $ cargo test -p vr-ide completion_tests        (before fix)
 test completion_tests::a_completed_destination_gets_a_space_and_shows_what_runs ... FAILED
-test completion_tests::renders_ssh_path_and_host_lists ... FAILED   (files in ~/DEV/fixecom missing)
+test completion_tests::renders_ssh_path_and_host_lists ... FAILED   (files in ~/DEV/example missing)
 $ INSTA_UPDATE=always cargo test -p vr-ide completion_tests      (once, code final)
 test result: ok. 18 passed; 0 failed
 $ cargo test -p vr-ide -- slash palette ssh completion workspace mode_tests terminal_tests::render_palette
@@ -118,7 +118,7 @@ Interface switch:
 - `/ssh` where nothing completes (option being typed, remote command) or a row highlighted with the arrows: Tab puts the highlighted listed line in the input (T3's behaviour, with `remember_listed`).
 - Done phase removed: a completed destination now shows T3's own `runs:` detail for the typed line (the window's normal detail); test `a_completed_destination_gets_a_space_and_shows_what_runs` still passes.
 - `/ai`: `ai_tool_names` reads `settings.ai_tools[].name` (typed field); `tool_names_from_toml` + its test removed; tests: `ai_completes_tool_names` (names of the default ai_tools, in order), `ai_completes_the_names_of_the_ai_tools_setting` (`cursor-agent` added). `@account` left for T8.
-- completion_tests fixture: recent = `Entry::new("-i credentials/id_fixecom root@app.fixecom.vn", None)`; classifier test adds `-i` → Other.
+- completion_tests fixture: recent = `Entry::new("-i credentials/id_example root@host.example", None)`; classifier test adds `-i` → Other.
 
 Commands:
 ```

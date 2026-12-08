@@ -31,7 +31,7 @@ Harness notes: first F1 slash right after startup was sometimes dropped (harness
 ## QC T3 — /ssh argument line (D5) — QC_PASS
 Tested tree: worktree .worktrees/T3, HEAD 0470b1be5b39f4d8a6811b109ccdf03067ee308b + uncommitted diff (sha1 of `git diff HEAD` 0f4580b0..., plus untracked ssh/args.rs, args_tests.rs). Real binary `cargo build --release -p vr-ide`, driven in a pty, fake ssh shim recording argv/cwd/PATH, temp HOME/state, symlinked workspace launch.
 Engine: pty + vt screen model (terminal app, no browser). Script: qa-artifacts/T3/t3_walk.py; result qa-artifacts/T3/t3_walk_result.txt (39/39 PASS in the final run).
-- AC-6 PASS: `-i credentials/id_fixecom root@app.fixecom.vn` argv = `-o ControlMaster=no -o PermitLocalCommand=yes -o LocalCommand=... ` + exactly the user words; cwd = canonical root (launched via symlink); -G probe user words only; `-p 2222 user@host`, `-J jump host` (label host), quoted arg with space, backslash escape each one argv word.
+- AC-6 PASS: `-i credentials/id_example root@host.example` argv = `-o ControlMaster=no -o PermitLocalCommand=yes -o LocalCommand=... ` + exactly the user words; cwd = canonical root (launched via symlink); -G probe user words only; `-p 2222 user@host`, `-J jump host` (label host), quoted arg with space, backslash escape each one argv word.
 - SEC-1 PASS: unclosed ' / " / trailing backslash / >4 KiB -> fixed notice, nothing spawned. Pasted control char (BEL) is turned into a space by paste sanitising, so it never reaches argv (control-char refusal itself covered by unit tests).
 - SEC-2 PASS: `-o Foo=bar host -v` -> status row/tab `host`; `-- -evil`, `-evil`, `-- -oProxyCommand=x` refused, nothing spawned.
 - SEC-3 PASS: `-M`, `-S`, `-o LocalCommand=`, `-o ControlMaster=` -> prefix dropped, argv = user words. Note: `-o ProxyCommand=` keeps the prefix, which matches the threat model SEC-3 word list (the brief's wording differs).
@@ -183,7 +183,7 @@ Verdict: QC_PASS T5 re-check. Temp dirs removed, my processes ended.
 Tree: .worktrees/T3 HEAD 0470b1be + uncommitted diff (sha1 ee3d23b0...); release binary rebuilt. Scripts: qa-artifacts/T3/t3_r2.py (9/9) and t3_walk.py full rerun (39/39); results t3_r2_result.txt, t3_walk_result.txt.
 - (1) PASS: line run with root A active -> cwd A; same line typed by hand with b.txt (root B) active -> cwd B; recent row picked (stored folder A, B active) shows `in <A>` and runs in A.
 - (2) PASS: recent `-vI /x.so h1` and `-F cfg h2` only fill the input with the hint (nothing spawned); `-F none h3` runs at once.
-- (3) PASS: at 80x24 the long line's `runs:` area wraps and cuts with `…` while keeping `root@app.fixecom.vn`.
+- (3) PASS: at 80x24 the long line's `runs:` area wraps and cuts with `…` while keeping `root@host.example`.
 - (4) PASS: full regression walk 39/39.
 Temp dirs removed, no processes left.
 

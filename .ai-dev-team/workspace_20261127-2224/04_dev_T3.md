@@ -75,7 +75,7 @@ Tools available: Bash, Read, Edit, Write, Skill, ToolSearch (deferred: TaskStop,
 ## Rule compliance
 | Rule | Status | Evidence |
 |---|---|---|
-| AC-6 | pass | ssh_tests::ac_6_sec_4_relative_paths_resolve_in_the_workspace_folder_of_the_active_file (argv `[-o][ControlMaster=no][-i][credentials/id_fixecom][root@app.fixecom.vn]`, cwd = root B, recent keeps line+folder), ac_6_sec_1_quotes_backslashes_ports_and_jump_hosts_reach_ssh_as_typed, ac_6_sec_3_full_screen_status_row_and_probe_with_the_user_s_words (status row `SSH  user@host`, full screen), FR-25 tests ac_s1..ac_s6 green (plain `/ssh web1`, ~/.ssh/config hosts, recent) |
+| AC-6 | pass | ssh_tests::ac_6_sec_4_relative_paths_resolve_in_the_workspace_folder_of_the_active_file (argv `[-o][ControlMaster=no][-i][credentials/id_example][root@host.example]`, cwd = root B, recent keeps line+folder), ac_6_sec_1_quotes_backslashes_ports_and_jump_hosts_reach_ssh_as_typed, ac_6_sec_3_full_screen_status_row_and_probe_with_the_user_s_words (status row `SSH  user@host`, full screen), FR-25 tests ac_s1..ac_s6 green (plain `/ssh web1`, ~/.ssh/config hosts, recent) |
 | SEC-1 | pass | args_tests::sec_1_split_table / sec_1_refusals_have_fixed_notices_that_do_not_echo / sec_1_the_module_names_no_shell; ssh::tests::sec_s2_the_ssh_code_names_no_shell... now covers ssh/args.rs; sec_s9 log scan covers ssh/args.rs (no tracing of the line); argv appends nothing after user words (sec_3_argv_keeps_the_user_s_words...) |
 | SEC-2 | pass | args_tests::sec_2_destination_and_label (`-p bank evil`→evil, `-vp 22 h`, `h -p 2222`, `-oPort=1 h ls -la`, `-J jump host`, `ssh://u@h:2`), sec_2_refused_destinations (`-oProxyCommand=x`, `-- -oProxyCommand=x`, `h‮x`), ssh_tests refused list: shim log empty |
 | SEC-3 | pass | ssh::tests::sec_3_argv_keeps_the_user_s_words_and_drops_the_prefix_for_their_own_options; args_tests::sec_3_words_that_keep_vr_ide_s_prefix_out; ssh_tests::sec_3_the_user_s_own_local_command_or_sharing_words_keep_the_prefix_out (no -G run); ac_6_sec_3 (-G sees -F/-o); hanging -G killed at timeout: sec_s4_a_hanging_probe_is_killed_and_the_tab_opens_plain + ssh::tests::sec_s4_a_hanging_probe_is_killed_with_its_group_at_the_timeout |
@@ -130,11 +130,11 @@ Old test updated: sec_5_a_recent_line_runs_in_the_folder_it_ran_in now picks the
 ### Screen (80x24, long root, second row highlighted)
 ```
     │ web1  recent                                                         │
-    │ -i credentials/id_fixecom -o IdentityFi… root@app.fixecom.vn  recent │
+    │ -i credentials/id_example -o IdentityFi… root@host.example  recent │
     │ ──────────────────────────────────────────────────────────────────── │
     │ runs: ssh -i /tmp/.tmp4f28pv/a-folder-with-a-long-name/              │
-    │       and-another-long-one/fixecom/credentials/id_fixecom -o         │
-    │      …root@app.fixecom.vn                                            │
+    │       and-another-long-one/example/credentials/id_example -o         │
+    │      …root@host.example                                            │
     └──────────────────────────────────────────────────────────────────────┘
 ```
 

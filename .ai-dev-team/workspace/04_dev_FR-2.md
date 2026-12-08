@@ -10,8 +10,8 @@ Production (`ai::history::stray_vars`, SEC-38) drops an inherited `BROWSER` that
 - Pre-edit copy: $TEAM_WS/qa-artifacts/FR-2/ai_tests.rs.orig (from HEAD).
 
 ## Runs (`cargo test -p vr-ide --lib ai_tests::`)
-Red before (caller BROWSER=.../ai-login/bin/vr-ide-login.claude.fixecom_1): 2 failed, 45 passed
- (`left: "unset"`, `right: ".../vr-ide-login.claude.fixecom_1"`). `BROWSER=/tmp/x` alone was already green before.
+Red before (caller BROWSER=.../ai-login/bin/vr-ide-login.claude.example_1): 2 failed, 45 passed
+ (`left: "unset"`, `right: ".../vr-ide-login.claude.example_1"`). `BROWSER=/tmp/x` alone was already green before.
 Green after: BROWSER=/tmp/x -> 47 passed; BROWSER=launcher path -> 47 passed; BROWSER=/a/vr-ide-login.claude.w:/usr/bin/x -> 47 passed; `env -u BROWSER` -> 47 passed.
 
 ## Guard

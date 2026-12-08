@@ -1596,7 +1596,7 @@ QC_PASS R22
 Engine: cargo test (no browser). Scripts and logs: $TEAM_WS/qa-artifacts/R30/qc/ (run.sh, run1-4.log, load.log, check.log, skip1/2.log, before/after snapshots).
 - `VR_REMOTE_E2E_REQUIRE=1 cargo test -p vr-remote e2e_` via run-heavy (2 slots): runs 1-3 exit 0 (e2e_drop 6+1 ignored, e2e_install 9, e2e_sshd 1 each); run 4 with a concurrent heavy run (session+pty+search, all green) exit 0. No known load flake showed up.
 - Processes after: ps for vr-server / sshd / r30 empty. No r30 file in /tmp; worktree git status unchanged.
-- ~/.ssh: listing and mtimes identical before and after. ~/.local/state/vr-ide: only accounts/vufixecom (the running Claude session's own .claude.json, backups, policy-limits) and ai-usage report changed; no vr-ide app files (recent*.toml, session*, recovery, ssh-recent) touched; not caused by tests.
+- ~/.ssh: listing and mtimes identical before and after. ~/.local/state/vr-ide: only accounts/work1 (the running Claude session's own .claude.json, backups, policy-limits) and ai-usage report changed; no vr-ide app files (recent*.toml, session*, recovery, ssh-recent) touched; not caused by tests.
 - No-build: own `git archive` copy without dist, own target dir. Without REQUIRE: every e2e prints `SKIP <test>: no built helper at ...`, exit 0. With REQUIRE=1: 15 e2e tests FAILED with the SKIP message plus "(VR_REMOTE_E2E_REQUIRE=1)", exit 101 (the 1 ignored stays ignored).
 - `scripts/build-server.sh --check`: both triples ok, "check passed", exit 0.
 - Open: R30-F1 (ignored test, helper temp left after a cut before End) is a developer-reported product finding, not an R30 test defect.
@@ -2371,12 +2371,12 @@ QC_PASS
 
 ## T6 (team P1) QC
 
-Build under test: installed `~/.cargo/bin/vr-ide` from master 1e260a8. Engines: python pty driver (`--tui`, throwaway HOME/XDG/VR_IDE_STATE_DIR, fake claude on PATH that logs argv), real claude CLI (non-interactive), `claude plugin validate`. Scratch: `<scratchpad>/T6-qc/`; artifacts: `$TEAM_WS/qa-artifacts/T6-team/` (argv-team.log, argv-ai.log, part-a-*.txt, real-*.jsonl, unsafe-state-screen.raw). Real turns used: 6 (3 per account at most, 4 prompts: mvanvu 1,2 + one no-run-root rerun, vufixecom 1,2).
+Build under test: installed `~/.cargo/bin/vr-ide` from master 1e260a8. Engines: python pty driver (`--tui`, throwaway HOME/XDG/VR_IDE_STATE_DIR, fake claude on PATH that logs argv), real claude CLI (non-interactive), `claude plugin validate`. Scratch: `<scratchpad>/T6-qc/`; artifacts: `$TEAM_WS/qa-artifacts/T6-team/` (argv-team.log, argv-ai.log, part-a-*.txt, real-*.jsonl, unsafe-state-screen.raw). Real turns used: 6 (3 per account at most, 4 prompts: mvanvu 1,2 + one no-run-root rerun, work1 1,2).
 
 | ID | Result | Evidence |
 |---|---|---|
 | AC-T1 | PASS | Part A: `/team` in the pty spawned `claude --settings <usage.json> --plugin-dir <state>/team/c82695e5351dbaa8/vr-team -- /vr-team:dev-team` (argv-team.log), tab labelled "team". Part B (mvanvu): init lists plugin `vr-team@inline` with the copy path, agents `vr-team:developer/monitor/qc/reviewer`, 11 `vr-team:*` skills (incl. `vr-team:dev-team`); the model answered with exactly those names. Hook: `pkill -f vr-team-qc-nonexistent` denied with "vr-team guard (BASE-15)" (real-mvanvu-2.jsonl). Agent spawn by name not exercised (cost limit); presence of the agents in init proves they load. |
-| AC-T2 | PASS | Same on `vufixecom` with no per-account install: init has `vr-team@inline`, `vr-team:*` agents; skill list answer matches; guard denial "vr-team guard (BASE-15)" (real-vufixecom-1/2.jsonl). |
+| AC-T2 | PASS | Same on `work1` with no per-account install: init has `vr-team@inline`, `vr-team:*` agents; skill list answer matches; guard denial "vr-team guard (BASE-15)" (real-work1-1/2.jsonl). |
 | AC-T3 | NOT RUN here | Switch/restore/Enter-restart needs a limit event or restored sessions; covered by T4b tests (reviewed). Out of T6's listed Part A/B scope. |
 | AC-T4 | PARTIAL PASS | Live: copy modes below, owner = user, 0 symlinks, `diff -r` copy vs `assets/team/vr-team` IDENTICAL. Live refusal: state dir 0775 -> notice "AI: Start Team: the state folder is not safe for the team (... is writable by group or others); nothing was started", no `team/` created, no spawn (unsafe-state-screen.raw). After chmod 700 it started. Tamper/missing/extra-file move-aside and symlink cases are covered by the T3 unit tests, not re-run live. |
 | AC-T5 | PASS | From the copy: `references/run-heavy.sh --status` -> `slot 1/1: free`, rc 0; `rule-checks.sh guard-line <notes>` runs and reports (BASE-25 rule output, not a usage/launch error). `claude plugin validate <copy>` -> "Validation passed" (warnings only: README and icon missing, directory-profile cosmetics). |
@@ -2390,7 +2390,7 @@ Build under test: installed `~/.cargo/bin/vr-ide` from master 1e260a8. Engines: 
 | SEC-T10 | PASS | Ordinary session has neither the flag nor the prompt. |
 | SEC-T11 | PASS | New `/team` conversation: prompt `/vr-team:dev-team` once, after `--`, last. (Resume/continue omission covered by unit tests.) |
 | SEC-T12 | PASS (limited) | Only the `claude` fake got the flag; other tools covered by unit tests. |
-| SEC-T13 | PASS | Scripts/validate run from the copy; no plugins/cache or plugin-src reference. With the old plugin still installed (mvanvu, vufixecom), init lists both `vr-team` and `ai-dev-team` agents/hooks, but the denial text seen was only "vr-team guard" (no "ai-dev-team guard" line), so proofs are attributable to vr-team. Doubling goes away at T7. |
+| SEC-T13 | PASS | Scripts/validate run from the copy; no plugins/cache or plugin-src reference. With the old plugin still installed (mvanvu, work1), init lists both `vr-team` and `ai-dev-team` agents/hooks, but the denial text seen was only "vr-team guard" (no "ai-dev-team guard" line), so proofs are attributable to vr-team. Doubling goes away at T7. |
 | SEC-T17 | PASS | Part C: `git -C /home/rainy/DEV/ai-dev-team log f2cfc0f..HEAD` is empty; HEAD is f2cfc0f (= `assets/team/IMPORT`). Nothing to port. |
 
 Copy modes (part-a-modes.txt): team dir 700, hash dir 500, 25 dirs 500, files 400, six scripts 500, copy persists across a second vr-ide start (in-use/current copy not cleaned), no leftover fake-claude processes after my runs.
@@ -2573,7 +2573,7 @@ Verdict: QC_PASS R25
 
 Build under test: installed `~/.cargo/bin/vr-ide` from master ba84597 (code = d362cb4). Engines: python pty driver on `--tui` with a small terminal emulator (`qa-artifacts/P2-team/tui-driver.py`, `ui-client.py`), throwaway HOME/XDG/VR_IDE_STATE_DIR, XDG_RUNTIME_DIR=/tmp/p2q-run (the scratch state path made the socket path exceed 108 bytes), two throwaway named accounts `a`/`b`, a python fake claude on PATH (`fake-claude.py`: logs argv/env, acts as leader over the real `vr-ide mcp-bridge`, as worker emitting stream-json, or execs the real claude), and the real claude CLI. Scratch repo under `<scratchpad>/P2-qc/` (deleted). Artifacts: `$TEAM_WS/qa-artifacts/P2-team/`. The tools were driven from inside the fake leader (the bridge only accepts the leader token from the leader's process tree), by files in a cmds/ dir.
 
-Real turns used: 3 of 6 (one prompt each): (1) mvanvu real headless worker R1; (2) vufixecom real leader with vr-ide's leader `--mcp-config`; (3) vufixecom real headless worker R2 with the raw stream captured. Account dirs were passed only as CLAUDE_CONFIG_DIR; no file there was edited by me. Cost about $0.18 + $0.005 + $0.002.
+Real turns used: 3 of 6 (one prompt each): (1) mvanvu real headless worker R1; (2) work1 real leader with vr-ide's leader `--mcp-config`; (3) work1 real headless worker R2 with the raw stream captured. Account dirs were passed only as CLAUDE_CONFIG_DIR; no file there was edited by me. Cost about $0.18 + $0.005 + $0.002.
 
 | ID | Result | Evidence |
 |---|---|---|
@@ -2592,15 +2592,15 @@ Real turns used: 3 of 6 (one prompt each): (1) mvanvu real headless worker R1; (
 | SEC-O1/O2 (git) | PASS | Only named files committed; gate failure leaves master; merge via integration worktree and ff-only (AC-O4). |
 | SEC-O3 (peer) | PASS | The leader token from my shell (outside the leader's tree) with `vr-ide mcp-bridge --socket <sock>`: the connection is closed at initialize (BrokenPipe, nothing served). |
 | SEC-O6 (text) | PASS | ESC removed from a worker/leader question before drawing (AC-O8). |
-| SEC-O9 (worker argv/settings) | PASS (note N1) | Fake log as in AC-O6. Real claude with the exact vr-ide worker argv (mvanvu R1, vufixecom R2): starts, init `mcp_servers vr-ide-team connected`, tools = exactly the 4 worker MCP tools (`report_done`, `run_heavy`, `heavy_status`, `ask_leader`) among 31 tools, agents `vr-team:developer/monitor/qc/reviewer`, plugin `vr-team`, permissionMode `acceptEdits`, cwd the worktree; the model called `report_done` once and the row moved to `review` through the bridge (`real-worker-vufixecom.jsonl`, `04` row R1/R2 in review). |
+| SEC-O9 (worker argv/settings) | PASS (note N1) | Fake log as in AC-O6. Real claude with the exact vr-ide worker argv (mvanvu R1, work1 R2): starts, init `mcp_servers vr-ide-team connected`, tools = exactly the 4 worker MCP tools (`report_done`, `run_heavy`, `heavy_status`, `ask_leader`) among 31 tools, agents `vr-team:developer/monitor/qc/reviewer`, plugin `vr-team`, permissionMode `acceptEdits`, cwd the worktree; the model called `report_done` once and the row moved to `review` through the bridge (`real-worker-work1.jsonl`, `04` row R1/R2 in review). |
 | SEC-O10 (accounts) | PASS | Resume on the next account with one hold; the leader untouched (AC-O7). |
 | SEC-O11 (board CAS) | PASS | Hand edit, unparseable edit and re-import behaviour (AC-O2); revision conflict refused with "board moved to revision N". |
 | SEC-O12 (ask answer) | PASS | Answer goes only to the asking session (`ask-2`), one line cleared after. |
 | SEC-O13 (remote) | PARTIAL | Unit evidence only (AC-O11). |
-| Real (b) leader config | PASS | Real claude (vufixecom) given vr-ide's leader `--settings`/`--mcp-config`/`--plugin-dir`, run as a child of the leader process: init lists the 16 `mcp__vr-ide-team__*` leader tools, `vr-ide-team` connected, `vr-team:*` agents; it called `next_ready {"board":"p2b"}` with no permission prompt and got `{"ready":[],"running":["X1"],...}` from vr-ide (`real-leader-vufixecom.jsonl`). |
+| Real (b) leader config | PASS | Real claude (work1) given vr-ide's leader `--settings`/`--mcp-config`/`--plugin-dir`, run as a child of the leader process: init lists the 16 `mcp__vr-ide-team__*` leader tools, `vr-ide-team` connected, `vr-team:*` agents; it called `next_ready {"board":"p2b"}` with no permission prompt and got `{"ready":[],"running":["X1"],...}` from vr-ide (`real-leader-work1.jsonl`). |
 
 Notes (not failures):
-- N1: the real worker's init (vufixecom) still lists `cc-plugin-*` plugins and 31 skills although `--setting-sources=` is empty; the user-level `mobile-design-system` plugin seen in the leader run is gone, so the user settings are excluded, but plugins from another source (managed/enterprise) still load. docs/team.md says "Nothing from your own settings, hooks or plugins is loaded into a worker"; it holds for user settings only.
+- N1: the real worker's init (work1) still lists `cc-plugin-*` plugins and 31 skills although `--setting-sources=` is empty; the user-level `mobile-design-system` plugin seen in the leader run is gone, so the user settings are excluded, but plugins from another source (managed/enterprise) still load. docs/team.md says "Nothing from your own settings, hooks or plugins is loaded into a worker"; it holds for user settings only.
 - N2: with named accounts the workers start on claude's own config (code comment "The team starts on claude's own config"), not on the leader's account; `docs/team.md` says nothing of that. A user with only named accounts runs workers on `~/.claude` until a limit.
 - N3: worker `AI_DEV_TEAM_WORKER` is set through the settings `env`, not the process env.
 - N4: a socket path above 108 bytes (long VR_IDE_STATE_DIR without XDG_RUNTIME_DIR) disables the tools with a clear notice "socket path too long".
@@ -4146,3 +4146,46 @@ Snapshots accepted (diff checked: right column unchanged on every one; assertion
 - GF17 a31d7a4 (test-only: crates/vr-remote/tests/common/mod.rs, e2e_drop.rs): e2e_drop 9/9 twice via run-heavy, clippy -p vr-remote --test e2e_drop -D warnings clean, rustfmt --check clean (04_dev_GF17.md). Nothing else changed since the gate run.
 - Result on a31d7a4: all gate commands pass except e2e_sshd_login_install_kill_of_the_master_and_relogin — env-red (no /usr/sbin/sshd on this host; needs sudo apt install openssh-server → held for user).
 - Verdict: QC_PASS with one env-red test.
+
+## GATE-WS2G (integration branch team/ws2g, worktree .claude/worktrees/ws2g-int, commit 503e708) - QC_FAIL
+
+Every command ran on 503e708 (no commits made). Snapshot .snap.new files were accepted by renaming (title-row nav glyphs only; no other change), which leaves ~61 modified .snap files uncommitted in the worktree.
+
+| # | Command | Result |
+|---|---|---|
+| 1 | cargo fmt --all --check | FAIL: 4 hunks in crates/vr-ide/src/lib.rs, `mod newest_tests;` is out of rustfmt order (belongs before place_audit_tests) |
+| 2 | cargo clippy --workspace --all-targets -- -D warnings | FAIL: clippy::int_plus_one at crates/vr-ide/src/ui/welcome_calendar.rs:2065 (`1 + part.len() <= rows` -> `part.len() < rows`) |
+| 3 | cargo test -p vr-ide --lib | FAIL: 3211 passed, 13 failed (after accepting 61 title-only snapshots in 3 rounds; 6 more .snap.new still pending, also title-only, and the snapshot tests stop at their first mismatch, so a 4th round is needed) |
+| 4 | cargo test -p vr-ide --no-fail-fast (non-lib targets) | PASS: cleanup_latency, desktop_cli, hook_roots, login_helper, no_vr_team, remote_guard (25 passed), statusline_helper |
+| 5 | vr-config / vr-core | PASS (86 / 188 tests). vr-window FAIL: backend::tests::a_meeting_box_line_fills_toward_the_filled_cell_beside_it (backend/tests.rs:1040, a corner pixel came back Rgb(255,0,0)); 88 passed |
+| 6 | scripts/build-server.sh; cargo test -p vr-remote | build OK (both musl targets). Tests: lib 101 passed, 1 FAIL builds::tests::install_uses_the_release_helpers_when_their_sources_match_the_tag (builds.rs:2027, `same:` assertion); all integration targets pass, e2e_sshd 1 passed (no env-red) |
+| 7 | remote_guard (crates/vr-ide/tests/remote_guard.rs) | PASS 25/25 |
+| 8 | private-term git grep | 0 matches |
+
+Snapshot diffs (all of the 34 + 27 + others were checked line by line; the only differences were the calendar title row, 34/34 in round 1, none else in later rounds). Two representative diffs:
+- welcome_120x40: `CALENDAR                                Tháng 1 · 2025  │` -> `CALENDAR                            ‹ Tháng 1 · 2025 ›  │`
+- terminal_panel_right_120x40: `│ CALENDAR          Tháng 1 · 2025  │` -> `│ CALENDAR      ‹ Tháng 1 · 2025 ›  │`
+(render_slash_list_80x24 shows the same title row clipped by the popup: `│25  ` -> `│ ›  `.)
+
+Failures and root-cause reading (product code untouched):
+1. completion_tests::renders_common_part_and_lists and ws_add_folders_common_list_take: the test types `/ws add ../fix` and expects `../example`; the fixture has `example`, no `fix*`, so the typed text from the FU-SCRUB placeholder rewrite is no longer a prefix of the fixture folder (actual result `../fix`). Fix the typed text to `../ex` or the fixture.
+2. newest_tests::only_trusted_executable_files_are_candidates (newest_tests.rs:201 `trusted` is None): also fails with TMPDIR on a home dir, so it is not /tmp; the trust check rejects a 0755 exe in a 0755 dir owned by the user under the strict Trust{uid, private_gid: None}. Probable bug in newest::trusted (the c7d2767 private-group change) or the test setup.
+3. place_audit_tests::place_audit_every_audited_line_is_marked: newest.rs (lines 44, 99, 117, 184-198, 278, 358 ...) has local fs/canonicalize calls without a `// place: ...` marker.
+4. the_picked_square_meets_contrast_in_all_four_themes (welcome_tests.rs:3453): in dracula the picked day's bg equals today's bg (Rgb 189,147,249); the picked square needs a different fill than today.
+5. calendar::tests::the_bordered_grid_draws_thin_cells... (welcome_calendar.rs:2842): border fg is Rgb(128,104,176), the test expects Rgb(255,46,151); a style change in FT-CALNAV or a stale test.
+6. w1_the_strip_at_80x24_follows_the_page_order_and_styles (welcome_tests.rs:2447): Rgb(45,226,230) vs expected Rgb(185,166,230), a strip label colour changed.
+7. vr-window a_meeting_box_line_fills_toward_the_filled_cell: the meet colour change from FT-CALNAV; the fill quadrant logic and the test disagree at backend/tests.rs:1040.
+8. vr-remote install_uses_the_release_helpers_when_their_sources_match_the_tag: assertion `same` fails at builds.rs:2027 (FU-INST/FU-PKG helper path); output shows helpers installed from the .deb, so the compared text/hash differs.
+9. The remaining vr-ide --lib failures (vietnamese_snapshots, accounts_snapshots, calendar_snapshots x3, w1_card_snapshots) are pending title-only snapshot rounds, not defects.
+
+target/ was 12 GB and is removed.
+
+## GATE-WS2G rerun 1 (worktree .claude/worktrees/ws2g-int, commit 9263825) - QC_PASS
+
+- Step 0: pending .snap.new for welcome_w1_styles_synthwave_vi_120x56 diffed: title row (heading style, ‹ ›), column 44 Sat|Sun line pink -> line colour, rest is style-letter renumbering. Accepted (D-WS2-28) with INSTA_UPDATE=always on `cargo test -p vr-ide --lib w1_card_snapshots_at_120x56` (cargo-insta not installed). The test asserts all 9 w1_styles snapshots in one test, so 8 sibling snapshots (dark/light/synthwave 120x40, 80x24, dark/light 120x56) were rewritten too: same title-row change and letter renumbering (80x24 diff checked in full). Changed .snap files: welcome_w1_styles_{dark,light,synthwave}_vi_{120x40,120x56,80x24}.snap (9, uncommitted). The .snap.new was removed.
+- cargo fmt --check: pass.
+- cargo clippy --workspace --all-targets -- -D warnings: pass.
+- cargo test -p vr-ide (lib + integration): pass, lib 3224 passed / 0 failed / 15 ignored; integration binaries all ok (25, 9, 4, 4, 3, 2 passed).
+- cargo test -p vr-config -p vr-core -p vr-window -p vr-remote: pass. First combined run: vr-remote tests/pty.rs repeated_large_pastes_into_a_server_program_that_reads_nothing_wait_and_it_lives failed once (/proc/pid assertion, flaky under load), passed on 2 single reruns and in the full --no-fail-fast rerun of vr-window + vr-remote (rc=0, 16 ok binaries). Recorded as flaky. vr-config 45+33+8, vr-core 182+6 passed.
+- Private-term grep on tracked files outside .ai-dev-team: 0 matches.
+- target/ was 14G; removed.

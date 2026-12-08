@@ -13,7 +13,7 @@ The user runs the dev team from vr-ide without installing the `ai-dev-team` Clau
 3. A command "AI: Start Team" (palette, `/team`) opens a Claude session tab on the chosen account in the current workspace with `--plugin-dir <state>/team/<content hash>/vr-team` and a first prompt `/vr-team:dev-team` passed as the last argv word, only when a new conversation starts; the team kind (never a path) is kept through account switch, restore, Enter-restart and fallback-to-new, and a fresh restart or a fallback to a new conversation passes the first prompt again; ordinary AI sessions are unchanged.
 4. A build-time test checks the embedded tree (port of `scripts/check-plugin.py`: frontmatter, names, prefixes, rule IDs, no reference to the old plugin name or cache path).
 5. Docs: README section and `docs/team.md` (how to start the team, where the files live, how rule changes will flow in P3).
-6. Task T7 after QC: the `ai-dev-team` plugin is uninstalled from ~/.claude, mvanvu and vufixecom (D101, D103), with preconditions and rollback; the source repo `/home/rainy/DEV/ai-dev-team` is kept.
+6. Task T7 after QC: the `ai-dev-team` plugin is uninstalled from ~/.claude, mvanvu and work1 (D101, D103), with preconditions and rollback; the source repo `/home/rainy/DEV/ai-dev-team` is kept.
 
 ## Out of scope (P2, P3)
 Native board, scheduler, worktrees, merges, gates, watchdog, team-wide account switch, board and agent panels (P2); native monitor with approve-in-panel rule changes (P3). Codex as team member (P2 at the earliest).

@@ -13,7 +13,7 @@ Change: key the dir by the embedded content hash (`<state>/team/<sha256-16>/vr-t
 Change: decision + spec line saying P1 keeps `.ai-dev-team/` as the project state dir. It also keeps the `AI_DEV_TEAM_*` env names, the heavy-lock path and `TEAM_TOOLS`. Rewrite only the plugin name, the `ai-dev-team:` namespace prefix (skill and agent names, `/ai-dev-team:dev-team` in guard regexes and messages), the plugin-cache path, and `plugin-src.sh`/marketplace/update logic. Also rename guard denial texts to `vr-team guard` so QC can tell the two guards apart. Narrow T1/T2/AC-T6 greps to exactly these patterns.
 
 **B3 — Plugin removal (D101) is folded into the QC task, with no preconditions or sequencing.** Facts:
-- (a) The plugin is enabled in **three** configs, not two: `~/.claude`, `accounts/mvanvu` and `accounts/vufixecom`.
+- (a) The plugin is enabled in **three** configs, not two: `~/.claude`, `accounts/mvanvu` and `accounts/work1`.
 - (b) This leader session and its agents run the guard hook and `TEAM_BIN` from `accounts/mvanvu/plugins/cache/mvanvu/ai-dev-team/1.0.46/`. If uninstall deletes that dir, `python3 -I -S <missing file>` exits with code 2. Exit 2 in a PreToolUse hook is a block, so every Edit/Write/Bash/Agent call of the session is denied. The leader can then neither write board notes nor re-run AC-T1. The `.in_use/<pid>` marker suggests deletion is deferred while the session lives, but this is unverified.
 - (c) Unless the installed `vr-ide` (what the user starts on return) is rebuilt with P1 through `scripts/install.sh`, removal leaves the user with no team at all.
 
@@ -66,7 +66,7 @@ Change:
 **M5 — Drift from the live source during P1.** This run's monitor and fixes keep landing in /home/rainy/DEV/ai-dev-team after the T1 import. Change: record the import commit (`assets/team/IMPORTED_FROM`). T6 must show `git log <base>..HEAD` in the source is empty or ported, and T7 removes nothing until it is. Alternatively, turn off monitor landing for this run after T1.
 
 **M6 — Verify columns are not feasible as written.**
-- No "vr-ide test account" exists; only mvanvu and vufixecom are logged in.
+- No "vr-ide test account" exists; only mvanvu and work1 are logged in.
 - Until T7, the old plugin is loaded beside vr-team, so proofs must rely on vr-team-only names and messages (B2).
 - Change T6: real claude on a scratch repo with the two existing accounts for AC-T1/T2. A fake claude logging argv for AC-T3/T7. AC-T1 re-run after removal in a new session (T7).
 - T2: check-plugin.py §7–11 are the guard's behaviour tests (they run leader-guard.py), and a Rust port of only the structural checks loses them. Keep the adapted checker as `assets/team/check.py` (not embedded) and have `team_content.rs` call it, plus Rust checks for the manifest, modes and hash. T2 becomes M.
