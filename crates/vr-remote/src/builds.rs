@@ -1448,7 +1448,10 @@ mod tests {
             let bin = root.join("fakebin");
             fs::create_dir_all(&bin).unwrap();
             let cargo = "#!/bin/sh\nprintf 'args:%s\\nignore:%s\\nmanifest:%s\\n' \"$*\" \
-                         \"${VR_SERVER_IGNORE_DIST:-}\" \"${VR_SERVER_MANIFEST:-}\" >>\"$LOG\"\n";
+                         \"${VR_SERVER_IGNORE_DIST:-}\" \"${VR_SERVER_MANIFEST:-}\" >>\"$LOG\"\n\
+                         [ -f \"$APP\" ] || exit 0\nr=\nwhile [ $# -gt 0 ]; do\n  \
+                         [ \"$1\" != --root ] || r=$2\n  shift\ndone\nmkdir -p \"$r/bin\"\n\
+                         cp \"$APP\" \"$r/bin/vr-ide\"\nchmod 755 \"$r/bin/vr-ide\"\n";
             // Serves $SERVE/<asset> for the v0.1.0 release URL only; anything else is a 404.
             let curl = "#!/bin/sh\nout=; url=\nwhile [ $# -gt 0 ]; do\n  case \"$1\" in\n    \
                         --output) out=$2; shift ;;\n    --url) url=$2; shift ;;\n  esac\n  \
@@ -1629,6 +1632,9 @@ exit 2
                 .env("LOG", root.join("cargo.log"))
                 .env("SERVE", root.join("serve"))
                 .env("TMPDIR", root)
+                .env("APP", root.join("fakeapp"))
+                .env("XDG_DATA_DIRS", root.join("sysdata"))
+                .env("VR_INSTALL_PROC", root.join("proc"))
                 .env("VR_SERVER_MANIFEST", "/elsewhere/manifest.toml")
                 .env("VR_SERVER_DIST", "/elsewhere/dist")
                 .output()
@@ -1640,6 +1646,53 @@ exit 2
             );
             let log = fs::read_to_string(root.join("cargo.log")).unwrap_or_default();
             (out.status.success(), text, log)
+        }
+
+        /// Makes the fake cargo install a vr-ide whose `--install-desktop` logs and writes the
+        /// user entry with `Exec="<its own path>" --session`, as desktop.rs does.
+        fn with_app(&self) {
+            self.put_exec(
+                &self.root().join("fakeapp"),
+                "#!/bin/sh\n[ \"$1\" = --install-desktop ] || exit 2\n\
+                 printf 'install-desktop:%s\\n' \"$0\" >>\"$LOG\"\n\
+                 d=\"${XDG_DATA_HOME:-$HOME/.local/share}/applications\"\nmkdir -p \"$d\"\n\
+                 printf '[Desktop Entry]\\nExec=\"%s\" --session\\nX-VrIde-Generated=true\\n' \
+                 \"$0\" >\"$d/vr-ide.desktop\"\necho \"wrote $d/vr-ide.desktop\"\n",
+            );
+        }
+
+        /// A packaged vr-ide and its system menu entry, as the .deb installs them.
+        fn packaged(&self) -> PathBuf {
+            let bin = self.root().join("sys/bin");
+            fs::create_dir_all(&bin).unwrap();
+            self.put_exec(&bin.join("vr-ide"), "#!/bin/sh\nexit 0\n");
+            let apps = self.root().join("sysdata/applications");
+            fs::create_dir_all(&apps).unwrap();
+            fs::write(
+                apps.join("vr-ide.desktop"),
+                format!(
+                    "[Desktop Entry]\nExec=\"{}\" --session\nTryExec={0}\n",
+                    bin.join("vr-ide").display()
+                ),
+            )
+            .unwrap();
+            bin.join("vr-ide")
+        }
+
+        /// A process `pid` named `comm` whose /proc exe link reads `exe`.
+        fn running(&self, pid: u32, comm: &str, exe: &str) {
+            let d = self.root().join("proc").join(pid.to_string());
+            fs::create_dir_all(&d).unwrap();
+            fs::write(d.join("comm"), format!("{comm}\n")).unwrap();
+            std::os::unix::fs::symlink(exe, d.join("exe")).unwrap();
+        }
+
+        fn new_bin(&self) -> PathBuf {
+            self.root().join("prefix/bin/vr-ide")
+        }
+
+        fn user_entry(&self) -> PathBuf {
+            self.root().join(".local/share/applications/vr-ide.desktop")
         }
 
         fn share(&self, t: &str) -> PathBuf {
@@ -1965,6 +2018,8 @@ exit 2
         // Changes only under the crates' tests/ folders do not count (D-WS2-22).
         for git in ["same", "testsonly"] {
             let r = FakeRepo::new(None, Some("0.1.0"));
+            // cargo installs a binary, as a real one does: without it the menu step warns.
+            r.with_app();
             r.serve_deb_both();
             r.maintainer(git, true);
             let (ok, text, log) = r.install();
@@ -2026,5 +2081,130 @@ exit 2
         assert!(log.contains("ignore:1\n"), "{log}");
         assert_eq!(fs::read(r.share(X86)).unwrap(), X86_BODY);
         assert_eq!(fs::read(r.share(ARM)).unwrap(), ARM_BODY);
+    }
+
+    // ---- step 4: the app menu follows the new binary ----
+
+    #[test]
+    fn install_points_a_packaged_menu_entry_at_the_new_binary() {
+        let r = FakeRepo::new(None, None);
+        r.with_app();
+        let pkg = r.packaged();
+        let (ok, text, log) = r.install_with(&["--without-helpers"]);
+        assert!(ok, "{text}");
+        let new = r.new_bin();
+        assert!(
+            log.contains(&format!("install-desktop:{}\n", new.display())),
+            "the new binary writes its own entry: {log}"
+        );
+        let entry = fs::read_to_string(r.user_entry()).unwrap();
+        assert!(
+            entry.contains(&format!("Exec=\"{}\" --session", new.display())),
+            "{entry}"
+        );
+        assert!(
+            text.contains(&format!("starts {}, not {}", pkg.display(), new.display())),
+            "{text}"
+        );
+        assert!(
+            text.contains("wrote "),
+            "the app's own output is shown: {text}"
+        );
+        // The system entry is only read.
+        assert!(
+            fs::read_to_string(r.root().join("sysdata/applications/vr-ide.desktop"))
+                .unwrap()
+                .contains(&pkg.display().to_string())
+        );
+
+        // A second install finds the user entry already right and writes nothing.
+        let (ok, text, log) = r.install_with(&["--without-helpers"]);
+        assert!(ok, "{text}");
+        assert_eq!(log.matches("install-desktop:").count(), 1, "{log}");
+        assert!(text.contains("already starts"), "{text}");
+    }
+
+    #[test]
+    fn install_rewrites_a_user_entry_in_the_gnome_terminal_form_of_another_binary() {
+        let r = FakeRepo::new(None, None);
+        r.with_app();
+        let pkg = r.packaged();
+        let apps = r.root().join(".local/share/applications");
+        fs::create_dir_all(&apps).unwrap();
+        fs::write(
+            apps.join("vr-ide.desktop"),
+            format!(
+                "[Desktop Entry]\nExec=gnome-terminal --title=vr-ide -- \"{}\" --session\n",
+                pkg.display()
+            ),
+        )
+        .unwrap();
+        let (ok, text, log) = r.install_with(&["--without-helpers"]);
+        assert!(ok, "{text}");
+        assert!(log.contains("install-desktop:"), "{log}");
+        assert!(
+            text.contains(&format!("starts {}", pkg.display())),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn install_without_a_menu_entry_adds_none() {
+        let r = FakeRepo::new(None, None);
+        r.with_app();
+        let (ok, text, log) = r.install_with(&["--without-helpers"]);
+        assert!(ok, "{text}");
+        assert!(!log.contains("install-desktop:"), "{log}");
+        assert!(!r.user_entry().exists());
+        assert!(text.contains("no app menu entry"), "{text}");
+    }
+
+    #[test]
+    fn install_no_desktop_leaves_the_menu_alone() {
+        let r = FakeRepo::new(None, None);
+        r.with_app();
+        r.packaged();
+        let (ok, text, log) = r.install_with(&["--without-helpers", "--no-desktop"]);
+        assert!(ok, "{text}");
+        assert!(!log.contains("install-desktop:"), "{log}");
+        assert!(!r.user_entry().exists());
+        assert!(text.contains("--no-desktop"), "{text}");
+    }
+
+    #[test]
+    fn install_names_running_instances_of_another_binary() {
+        let r = FakeRepo::new(None, None);
+        r.with_app();
+        let pkg = r.packaged();
+        let new = r.new_bin();
+        r.running(100, "vr-ide", &pkg.display().to_string());
+        r.running(101, "vr-ide", &format!("{} (deleted)", new.display()));
+        r.running(102, "vr-ide", &new.display().to_string());
+        r.running(103, "bash", &pkg.display().to_string());
+        let (ok, text, _) = r.install_with(&["--without-helpers"]);
+        assert!(ok, "{text}");
+        assert!(
+            text.contains(&format!("running from {} (pid 100)", pkg.display())),
+            "{text}"
+        );
+        assert!(
+            text.contains("(pid 101) still runs the build this install replaced: run IDE: Reload"),
+            "a reload of the replaced build starts the new file: {text}"
+        );
+        assert!(!text.contains("(pid 102)"), "already the new build: {text}");
+        assert!(!text.contains("(pid 103)"), "not vr-ide: {text}");
+        assert!(text.contains("start it again from the app menu"), "{text}");
+        assert!(
+            text.contains(&format!(
+                "in an older vr-ide, IDE: Reload restarts {} itself",
+                pkg.display()
+            )),
+            "{text}"
+        );
+
+        // With the menu left alone the message names the new binary instead.
+        let (ok, text, _) = r.install_with(&["--without-helpers", "--no-desktop"]);
+        assert!(ok, "{text}");
+        assert!(text.contains(&format!("start {}", new.display())), "{text}");
     }
 }

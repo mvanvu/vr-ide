@@ -117,7 +117,7 @@ impl Completion {
     }
 }
 
-/// The last name of a path candidate (`fixecom/`), else the label.
+/// The last name of a path candidate (`example/`), else the label.
 fn short_label(c: &Cand) -> String {
     match c.kind {
         CandKind::Other => c.label.clone(),

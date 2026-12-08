@@ -1,5 +1,6 @@
 ---
 source: crates/vr-ide/src/ui/tests/ai_view_tests.rs
+assertion_line: 961
 expression: t.backend()
 ---
 " /home/user/DEV/vr-ide                                                  │ 1 claude  2 claude@work 63/41% x  3 codex   + "
@@ -18,7 +19,7 @@ expression: t.backend()
 "  f12     AI panel                  │ CPU                            —  │                                               "
 "  ctrl+q  Quit                      │ RSS                            —  │                                               "
 "                                    │                                   │                                               "
-"  ACCOUNTS ───────────────────── 3  │ CALENDAR          Tháng 1 · 2025  │                                               "
+"  ACCOUNTS ───────────────────── 3  │ CALENDAR      ‹ Tháng 1 · 2025 ›  │                                               "
 "  ▶ claude@work      not used yet   │ Thứ Tư 01/01/2025 · Âm lịch 2/12  │                                               "
 "  · claude@personal  limited        │ Ngày Canh Ngọ · Tháng Đinh Sửu    │                                               "
 "  · codex@team       not used yet   │  T2  T3  T4  T5  T6  T7  CN       │                                               "

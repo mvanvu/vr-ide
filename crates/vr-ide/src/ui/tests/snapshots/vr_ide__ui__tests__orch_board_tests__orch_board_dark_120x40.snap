@@ -1,5 +1,6 @@
 ---
 source: crates/vr-ide/src/ui/tests/orch_board_tests.rs
+assertion_line: 59
 expression: t.backend()
 ---
 " /home/user/DEV/vr-ide                                                  │ AI                                            "
@@ -18,7 +19,7 @@ expression: t.backend()
 "  f12     AI panel                  │ CPU                            —  │ P2-8a  Task git lifecycle: sta… queued        "
 "  ctrl+q  Quit                      │ RSS                            —  │ P2-8b  Verdict and merge gates… queued        "
 "                                    │                                   │ P2-9   Launch wiring: leader g… queued        "
-"                                    │ CALENDAR          Tháng 1 · 2025  │ P2-10  Skill, rule and guard t… queued        "
+"                                    │ CALENDAR      ‹ Tháng 1 · 2025 ›  │ P2-10  Skill, rule and guard t… queued        "
 "                                    │ Thứ Tư 01/01/2025 · Âm lịch 2/12  │ P2-11  Board tab, read-only + … queued        "
 "                                    │ Ngày Canh Ngọ · Tháng Đinh Sửu    │ P2-12a Worker supervisor and a… queued        "
 "                                    │  T2  T3  T4  T5  T6  T7  CN       │ P2-12b Stream-json parser and … queued        "

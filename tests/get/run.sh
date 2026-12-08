@@ -74,7 +74,7 @@ cleanup() {
 trap cleanup EXIT
 
 # --- the embedded key -------------------------------------------------------
-# packaging/apt/vr-ide.asc is the vr-telex release key (D227), also packaged
+# packaging/apt/vr-ide.asc is the project-a release key (D227), also packaged
 # as /usr/share/keyrings/vr-ide.gpg: the script must embed exactly that file.
 embedded_key() { sed -n '/^-----BEGIN PGP PUBLIC KEY BLOCK-----$/,/^-----END PGP PUBLIC KEY BLOCK-----$/p' "$SCRIPT"; }
 check "packaging/apt/vr-ide.asc exists" test -f "$PINNED_ASC"

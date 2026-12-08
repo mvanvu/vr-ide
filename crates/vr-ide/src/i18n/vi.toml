@@ -46,6 +46,10 @@ cal_full = "trăng tròn"
 cal_month = "Tháng {m} · {y}"
 cal_solar = "Dương lịch"
 cal_lunar = "Âm lịch"
+cal_months = "T1 T2 T3 T4 T5 T6 T7 T8 T9 T10 T11 T12"
+cal_today = "Hôm nay"
+cal_hidden = "Lịch nằm ở màn hình chào mừng"
+cal_range = "Lịch chỉ có từ tháng {first} đến tháng {last}"
 
 [status]
 mode_edit = "SỬA"
@@ -103,6 +107,10 @@ already = "Ngôn ngữ giao diện đã là {name}"
 "app.palette" = "Bảng lệnh"
 "app.quit" = "Thoát"
 "cleanup.open" = "Dọn ổ đĩa…"
+"calendar.prev_month" = "Lịch: Tháng trước"
+"calendar.next_month" = "Lịch: Tháng sau"
+"calendar.choose_month" = "Lịch: Chọn tháng…"
+"calendar.today" = "Lịch: Hôm nay"
 "edit.copy" = "Sao chép"
 "edit.cut" = "Cắt"
 "edit.delete_line" = "Xóa dòng"
@@ -1280,6 +1288,7 @@ write_failed = "Không khởi động lại được: không ghi được {file}
 no_state = "Không khởi động lại được: vr-ide không có thư mục trạng thái; vr-ide vẫn chạy tiếp"
 replace_running = "Không khởi động lại được khi việc thay thế trong dự án đang ghi tệp"
 cleanup_running = "Không khởi động lại được khi Dọn ổ đĩa đang xoá tệp; nhấn s trong khung của nó để dừng trước"
+newer_installed = "Đã cài một bản vr-ide mới hơn ({path}): IDE: Khởi động lại (/reload) để dùng bản đó, phiên làm việc được giữ nguyên"
 
 # P4-2c (D118-6): an account's own ai-dev-team install (own section; keep other tasks' keys out).
 [ai]

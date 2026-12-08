@@ -234,9 +234,9 @@ check "refuses a package that is not $PKG (nothing written)" \
 cp "$OLD_DEB" "$TMP/bad/${PKG}_9.9.9-1_amd64.deb"
 check "refuses a file name that does not match the version (nothing written)" \
   refused "$TMP/r-name.log" 'does not match Version' "${GOOD_ENV[@]}" -- "$TMP/bad/${PKG}_9.9.9-1_amd64.deb"
-cp "$OLD_DEB" "$TMP/bad/vr-telex_${OLD_VER}_amd64.deb"
+cp "$OLD_DEB" "$TMP/bad/project-a_${OLD_VER}_amd64.deb"
 check "refuses a file name of another package (nothing written)" \
-  refused "$TMP/r-badname.log" "file name must be ${PKG}_" "${GOOD_ENV[@]}" -- "$TMP/bad/vr-telex_${OLD_VER}_amd64.deb"
+  refused "$TMP/r-badname.log" "file name must be ${PKG}_" "${GOOD_ENV[@]}" -- "$TMP/bad/project-a_${OLD_VER}_amd64.deb"
 check "refuses a missing .deb (nothing written)" \
   refused "$TMP/r-missing.log" 'no such file' "${GOOD_ENV[@]}" -- "$TMP/bad/${PKG}_1.0.0-1_amd64.deb"
 check "refuses without APT_GPG_KEY (nothing written)" \

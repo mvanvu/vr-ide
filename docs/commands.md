@@ -284,3 +284,22 @@ in progress is ended and the rest are not run; the view stays to show the result
 works on the rows and the buttons. Chords that act on the document under the view (editing, cursor moves, find) do
 nothing while it shows; the others (the command palette, the panels, quitting) keep their usual
 meaning. What each category is, the confirm and the log are in [cleanup.md](cleanup.md).
+
+## Calendar
+
+The calendar card of the welcome screen shows today's month by default. Its title row reads
+`‹ Tháng 12 · 2026 ›`: a click on `‹` or `›` shows the previous or the next month, a click on the
+month and year opens a month picker in place of the grid (`‹ 2026 ›` changes the year, a click on a
+month shows it; `Esc` or a click elsewhere on the welcome screen closes it). Away from today's
+month a **Today** (**Hôm nay**) control in the title row goes back. A click on a day of the grid
+(or of the narrow week strip) shows that day's lunar date and almanac notes; today keeps its pink
+square and the picked day gets a filled square in the accent colour. The same in the palette:
+"Calendar: Previous Month" (`calendar.prev_month`), "Calendar: Next Month"
+(`calendar.next_month`), "Calendar: Choose Month…" (`calendar.choose_month`, opens the picker) and
+"Calendar: Today" (`calendar.today`). They have no default key; bind them in keymap.toml if you
+want. The choice lasts for the session only (it is not saved); when the date changes while today's
+month is shown, the card moves on to the new today. The calendar covers January 1800 to December
+2199 (the almanac's range): at its ends the arrows are greyed and the commands say so. With a file
+open, or a window too small for the card, the commands only say that the calendar is on the welcome
+screen; the month picker closes when the welcome screen goes. Where the card has no room for the
+picker under its title, the month and year are plain text and "Choose Month…" says the same.

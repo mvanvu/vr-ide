@@ -1,5 +1,6 @@
 ---
 source: crates/vr-ide/src/ui/tests/orch_monitor_tests.rs
+assertion_line: 72
 expression: t.backend()
 ---
 " /home/user/DEV/vr-ide                                                  │ AI                                            "
@@ -18,7 +19,7 @@ expression: t.backend()
 "  f12     AI panel                  │ CPU                            —  │ P-2   gate-failed   text · D1 · skills/dev-te…"
 "  ctrl+q  Quit                      │ RSS                            —  │ P-3   merged        text · D1 · skills/dev-te…"
 "                                    │                                   │ P-4   override      text · D2 · skills/dev-te…"
-"                                    │ CALENDAR          Tháng 1 · 2025  │ P-5   rejected      text · D1 · skills/dev-te…"
+"                                    │ CALENDAR      ‹ Tháng 1 · 2025 ›  │ P-5   rejected      text · D1 · skills/dev-te…"
 "                                    │ Thứ Tư 01/01/2025 · Âm lịch 2/12  │ P-6   task          code (becomes a task) · D…"
 "                                    │ Ngày Canh Ngọ · Tháng Đinh Sửu    │ P-7   stale         text · D1 · skills/dev-te…"
 "                                    │  T2  T3  T4  T5  T6  T7  CN       │                                               "

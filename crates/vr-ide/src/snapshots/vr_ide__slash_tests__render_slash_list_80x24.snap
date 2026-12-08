@@ -1,5 +1,6 @@
 ---
 source: crates/vr-ide/src/slash_tests.rs
+assertion_line: 1088
 expression: t.backend()
 ---
 " /home/user/DEV/shop                                                            "
@@ -18,7 +19,7 @@ expression: t.backend()
 "  f1│ /trim  Drop trailing spaces (selection or file)                      │ —  "
 "  ct│ /indent 2|4|tab  Re-indent; set the file's indent unit               │ —  "
 "    │ ──────────────────────────────────────────────────────────────────── │    "
-"    │ /save-as [path]  Save under another name (no path: the Save As       │25  "
+"    │ /save-as [path]  Save under another name (no path: the Save As       │ ›  "
 "    │ prompt)                                                              │    "
 "    │                                                                      │    "
 "    └──────────────────────────────────────────────────────────────────────┘    "

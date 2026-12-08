@@ -460,6 +460,7 @@ impl PixelBackend {
             self.paint(col + 1, row, &cover, None);
         }
         self.paint(col, row, cell, None);
+        self.repaint_meeting_neighbours(col, row, width);
         if self
             .overlay_cells
             .iter()
@@ -492,6 +493,11 @@ impl PixelBackend {
             (fg, bg) = (bg, cursor_color);
         }
         self.canvas.fill_rect(rect, bg);
+        if cursor.is_none()
+            && let Some(meet) = meet_color(cell)
+        {
+            self.fill_toward(col, row, rect, meet);
+        }
         let symbol = cell.symbol();
         if !modifier.contains(Modifier::HIDDEN) && !symbol.is_empty() && symbol != " " {
             let style = GlyphStyle {
@@ -546,6 +552,75 @@ impl PixelBackend {
         self.damage(row, rect);
     }
 
+    /// The parts of a meeting line cell (`meet_color`) that face a neighbour whose background is
+    /// `meet`, painted in it: the half toward a side neighbour, the quarter toward a diagonal
+    /// one. The line glyph is drawn over them, so a filled area reaches the line's middle.
+    fn fill_toward(&mut self, col: u16, row: u16, rect: PixelRect, meet: ratatui::style::Color) {
+        let faces = |dc: i32, dr: i32| {
+            let (c, r) = (i32::from(col) + dc, i32::from(row) + dr);
+            if c < 0
+                || r < 0
+                || c >= i32::from(self.layout.cols)
+                || r >= i32::from(self.layout.rows)
+            {
+                return false;
+            }
+            let (c, r) = self.lead_cell(c as u16, r as u16);
+            self.slot(c, r).cell.bg == meet
+        };
+        let (hw, hh) = (rect.width / 2, rect.height / 2);
+        let (left, top) = (rect.x, rect.y);
+        let (mid_x, mid_y) = (rect.x + hw, rect.y + hh);
+        let (rw, bh) = (rect.width - hw, rect.height - hh);
+        let parts = [
+            ((-1, 0), PixelRect::new(left, top, hw, rect.height)),
+            ((1, 0), PixelRect::new(mid_x, top, rw, rect.height)),
+            ((0, -1), PixelRect::new(left, top, rect.width, hh)),
+            ((0, 1), PixelRect::new(left, mid_y, rect.width, bh)),
+            ((-1, -1), PixelRect::new(left, top, hw, hh)),
+            ((1, -1), PixelRect::new(mid_x, top, rw, hh)),
+            ((-1, 1), PixelRect::new(left, mid_y, hw, bh)),
+            ((1, 1), PixelRect::new(mid_x, mid_y, rw, bh)),
+        ];
+        let facing: Vec<bool> = parts.iter().map(|&((dc, dr), _)| faces(dc, dr)).collect();
+        let rgb = self.palette.bg(meet);
+        for ((_, part), on) in parts.into_iter().zip(facing) {
+            if on {
+                self.canvas.fill_rect(part, rgb);
+            }
+        }
+    }
+
+    /// Repaints the meeting line cells around a cell just painted: what they fill depends on
+    /// their neighbours' backgrounds.
+    fn repaint_meeting_neighbours(&mut self, col: u16, row: u16, width: u16) {
+        for dr in -1..=1i32 {
+            for dc in -1..=i32::from(width) {
+                if dr == 0 && (0..i32::from(width)).contains(&dc) {
+                    continue;
+                }
+                let (c, r) = (i32::from(col) + dc, i32::from(row) + dr);
+                if c < 0
+                    || r < 0
+                    || c >= i32::from(self.layout.cols)
+                    || r >= i32::from(self.layout.rows)
+                {
+                    continue;
+                }
+                let (c, r) = (c as u16, r as u16);
+                let slot = self.slot(c, r);
+                if slot.covered || meet_color(&slot.cell).is_none() {
+                    continue;
+                }
+                let cell = slot.cell.clone();
+                self.paint(c, r, &cell, None);
+                if self.overlay_cells.contains(&(c, r)) {
+                    self.overlay_damaged = true;
+                }
+            }
+        }
+    }
+
     /// The pixels between the last whole cell and the padding (a window size that is not a
     /// multiple of the cell) take the background of the last column's and last row's cells, so
     /// a status bar or a panel reaches the window's edge instead of leaving a strip.
@@ -598,6 +673,21 @@ impl Palette {
             self.fg(color)
         }
     }
+}
+
+/// The meet colour of a box-drawing line cell: its underline colour when it is not underlined.
+/// A cell says with it that a filled area (cells with that background) lies beside the line,
+/// and the parts of the cell facing that area take its colour (`PixelBackend::fill_toward`),
+/// so the fill reaches the line instead of stopping half a cell short of it. A terminal draws
+/// no underline without the modifier, so there the hint shows nothing.
+fn meet_color(cell: &Cell) -> Option<ratatui::style::Color> {
+    let mut chars = cell.symbol().chars();
+    let c = chars.next()?;
+    let line = chars.next().is_none() && ('\u{2500}'..='\u{257F}').contains(&c);
+    (line
+        && cell.underline_color != ratatui::style::Color::Reset
+        && !cell.modifier.contains(Modifier::UNDERLINED))
+    .then_some(cell.underline_color)
 }
 
 /// Cells a symbol occupies, as ratatui counts them (1 or 2); shared with the welcome calendar,

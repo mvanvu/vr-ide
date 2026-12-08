@@ -1,5 +1,6 @@
 ---
 source: crates/vr-ide/src/ui/tests/welcome_tests.rs
+assertion_line: 1193
 expression: t.backend()
 ---
 " shop, web, docs                                                                                                        "
@@ -18,7 +19,7 @@ expression: t.backend()
 "  ctrl+`  Dòng lệnh     f12     Khung AI                  │ C4 ██████████████████░░  88%  C5 ██████░░░░░░░░░░░░░░  31%  "
 "  ctrl+q  Thoát                                           │ C6 ████░░░░░░░░░░░░░░░░  22%  C7 ███████░░░░░░░░░░░░░  37%  "
 "                                                          │                                                             "
-"  CALENDAR                               Tháng 11 · 2026  │ RAM ██████████████████████░░░░░░░░░░░░░░ 9.4/15.5 GiB  61%  "
+"  CALENDAR                           ‹ Tháng 11 · 2026 ›  │ RAM ██████████████████████░░░░░░░░░░░░░░ 9.4/15.5 GiB  61%  "
 "  ▀▀█ █▀█   Thứ Bảy                    │ Ngày   Bính Ngọ  │ SWP █████░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░  0.3/2.0 GiB  15%  "
 "  ▄▀▀ █▀█   Dương lịch 28/11/2026      │ Tháng  Kỷ Hợi    │ DSK █████████░░░░░░░░░░░░░░░░░░░░░░░░ 120.0/465.8 GiB  26%  "
 "  ▀▀▀ ▀▀▀   Âm lịch 20/10              │ Năm    Bính Ngọ  │  Dọn ổ đĩa                             còn trống 345.8 GiB  "

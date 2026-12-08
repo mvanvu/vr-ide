@@ -856,6 +856,17 @@ fn ssh_fullscreen_defaults_to_on_and_is_settable() {
     assert!(!s.ssh_fullscreen);
 }
 
+/// D-WS2-25: the newest install runs unless the user turns it off.
+#[test]
+fn prefer_newest_install_defaults_to_on_and_is_settable() {
+    assert!(Settings::load(None).0.prefer_newest_install);
+    let (_d, path) = write_user("prefer_newest_install = false\n");
+    let (s, w) = Settings::load(Some(&path));
+    assert!(w.is_empty(), "{w:?}");
+    assert!(!s.prefer_newest_install);
+    assert!(Settings::names().contains(&"prefer_newest_install".to_string()));
+}
+
 /// A focused AI session (ui-spec "Key plumbing"): its own table, no global fallback, so every
 /// other key reaches the agent; f5 / shift+f5 and ctrl letters are not taken.
 #[test]

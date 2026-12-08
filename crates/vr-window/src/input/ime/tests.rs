@@ -274,9 +274,9 @@ fn a_different_preedit_in_the_commit_batch_is_kept() {
     assert!(ime.key(&ch("a", Code::KeyA), NONE).is_empty());
 }
 
-// ---- a key that ends a vr-telex word (AC-P1, AC-P2) ----------------------------------------
+// ---- a key that ends a project-a word (AC-P1, AC-P2) ----------------------------------------
 //
-// vr-telex (GNOME Shell's IBus client, preedit editing) answers the key that ends a word with
+// project-a (GNOME Shell's IBus client, preedit editing) answers the key that ends a word with
 // `CommitText`, then a hidden preedit, then "not handled", so the key itself follows. mutter
 // forwards the commit at once but keeps its own copy of the preedit until the hide is handled,
 // and sends that copy again with every text-input `done`.
@@ -310,10 +310,10 @@ enum Hide {
 const HIDES: [Hide; 3] = [Hide::WithCommit, Hide::BeforeKey, Hide::AfterKey];
 
 /// (shown while composing, committed): a Vietnamese word is committed as shown; a word that is
-/// no Vietnamese syllable is committed as the keys typed (vr-telex `Composer::finish`).
+/// no Vietnamese syllable is committed as the keys typed (project-a `Composer::finish`).
 const WORDS: [(&str, &str); 2] = [("việt", "việt"), ("úe", "use")];
 
-/// A word vr-telex was composing, ended by `key`: the input state and everything the app gets.
+/// A word project-a was composing, ended by `key`: the input state and everything the app gets.
 fn word_ended_by(
     shown: &str,
     committed: &str,

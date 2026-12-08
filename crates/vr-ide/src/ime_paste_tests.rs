@@ -12,7 +12,7 @@ use crate::terminal_tests::{ctrl_backtick, draw, term_app, typ, wait_screen, wai
 const CLIP: &str = "dán tiếng Việt";
 
 /// What the window hands the app when ctrl+shift+v ends a word the input method was composing:
-/// one press per committed character, then the chord (vr-window pins this for vr-telex's event
+/// one press per committed character, then the chord (vr-window pins this for project-a's event
 /// order in `input/ime/tests.rs`). Enter ends the line so the program prints it back.
 fn word_paste_enter(app: &mut App, word: &str) {
     for c in word.chars() {
