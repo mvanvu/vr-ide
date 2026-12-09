@@ -1319,10 +1319,12 @@ The AI dev team is the ai-dev-team Claude Code plugin: install it in claude and 
 agent or monitor views, plugin download or hang-up shortcuts; its claude sessions are ordinary
 sessions, which load the plugins your Claude account has installed.
 
-The first start of a vr-ide without the team feature removes, once, the team data that earlier
-versions kept in vr-ide's state folder: `~/.local/state/vr-ide/team` (the plugin copies, run
-records, monitor data) and `~/.local/state/vr-ide/ai-run-log`. Nothing else is touched (never an
-AI account, never anything outside the state folder), no link is followed, and one notice lists
+A vr-ide without the team feature removes, at start, the team data that earlier versions kept
+in vr-ide's state folder: `~/.local/state/vr-ide/team` (the plugin copies, run records, monitor
+data) and `~/.local/state/vr-ide/ai-run-log`. It does so only while nothing uses them: while an
+older vr-ide window still runs a claude session from those plugin copies, or holds their lock,
+they stay and a later start removes them, without a notice. Nothing else is touched (never an
+AI account, never anything outside the state folder), no link is followed, and a notice lists
 what was removed. If something cannot be removed, a notice says why and the next start tries
 again. Disk Cleanup still removes what the plugin's team leaves in your projects
 ([Disk Cleanup](#disk-cleanup)).

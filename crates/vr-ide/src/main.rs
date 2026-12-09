@@ -167,9 +167,9 @@ fn main() -> Result<()> {
         vr_ide::theme::ColorDepth::use_true_color();
     }
     recovery::install_panic_hook(vr_config::state_dir().join("recovery"), restore_if_entered);
-    // D-WS2-47: the ai-dev-team data of older versions goes once, before any session starts;
-    // its notice is shown once the app is up.
-    let team_data = vr_ide::team_data::run(&vr_config::state_dir());
+    // D-WS2-47: the ai-dev-team data of older versions goes when nothing uses it, on its own
+    // thread (it reads /proc); its notice is shown once the app is up and it has answered.
+    let team_data = vr_ide::team_data::start(vr_config::state_dir());
     // A5: a launch without a terminal (the desktop icon) has the session's PATH; the login
     // shell's is read meanwhile, for the agents. A terminal launch, the window process it
     // detached included (W1 detaches only from a terminal), keeps the terminal's PATH.
@@ -210,7 +210,7 @@ fn main() -> Result<()> {
     for n in notices {
         app.warn(n.message(app.lang()));
     }
-    vr_ide::team_data::notify(&mut app, &vr_config::state_dir(), &team_data);
+    app.team_data = team_data;
     app.start_watcher();
     if let Some(restore) = restore {
         session::restore(&mut app, restore);

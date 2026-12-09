@@ -1,6 +1,6 @@
 ---
 source: crates/vr-ide/src/slash_tests.rs
-assertion_line: 1088
+assertion_line: 1083
 expression: t.backend()
 ---
 " /home/user/DEV/shop                                                            "
@@ -21,8 +21,8 @@ expression: t.backend()
 "    │ ──────────────────────────────────────────────────────────────────── │    "
 "    │ /save-as [path]  Save under another name (no path: the Save As       │ ›  "
 "    │ prompt)                                                              │    "
-"    │                                                                      │    "
 "    └──────────────────────────────────────────────────────────────────────┘    "
+"                                        │  T2   T3   T4   T5   T6   T7   CN     "
 "                                        │             1    2    3    4    5     "
 "                                        │             2    3    4    5    6     "
 "                                        │ Tiết Đông chí · Trực Phá              "

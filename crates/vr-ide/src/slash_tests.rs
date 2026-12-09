@@ -96,8 +96,6 @@ fn registry_has_the_phase_1_commands_once() {
         "keymap",
         "keys",
         "ssh",
-        // T4a.
-        "team",
         // R28d.
         "remote",
         // RL-1 (D116): `/reload` restarts the IDE; the file reload is `/reload-file`.
@@ -178,10 +176,7 @@ fn slash_lists_matching_commands_with_arguments_and_descriptions() {
     assert_eq!(p.items[0].detail, SLASH_COMMANDS[0].description);
     assert!(p.items.iter().all(|i| i.keys.is_empty()));
     typ(&mut app, "te");
-    assert_eq!(
-        titles(&app),
-        ["/term right", "/term bottom", "/team [@account]"]
-    );
+    assert_eq!(titles(&app), ["/term right", "/term bottom"]);
     typ(&mut app, "rm b");
     assert_eq!(titles(&app), ["/term bottom"]);
 }
@@ -1495,26 +1490,6 @@ fn ai_account_completion_is_local_only() {
     slash(&mut app, "/ai claude @w");
     key(&mut app, KeyCode::Tab);
     assert_eq!(input(&app), "/ai claude @work");
-}
-
-/// `/team` completes its own words (board, monitor, monitor on/off, report, update, hangs-up,
-/// iam-back), so the views the palette does not list can be found.
-#[test]
-fn team_completion_lists_its_words() {
-    let d = tempfile::tempdir().unwrap();
-    let (mut app, _) = test_app(d.path());
-    slash(&mut app, "/team bo");
-    key(&mut app, KeyCode::Tab);
-    assert_eq!(input(&app), "/team board");
-    key(&mut app, KeyCode::Esc);
-    slash(&mut app, "/team monitor o");
-    key(&mut app, KeyCode::Tab);
-    let shown = input(&app);
-    assert!(shown.starts_with("/team monitor o"), "{shown}");
-    key(&mut app, KeyCode::Esc);
-    slash(&mut app, "/team mon");
-    key(&mut app, KeyCode::Tab);
-    assert_eq!(input(&app), "/team monitor");
 }
 
 // ---- S9 fix round 1 (review_S9.md findings 1-4) ------------------------------------------------

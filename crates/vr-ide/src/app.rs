@@ -294,6 +294,8 @@ pub struct App {
     pub reload: Option<crate::reload::Plan>,
     /// The look for a newer vr-ide install (D-WS2-25); on only in a real start.
     pub newer_install: crate::newest::Watch,
+    /// The start's removal of older versions' team data (D-WS2-47), until it answers.
+    pub team_data: Option<crate::team_data::Pending>,
     /// The places of the window (LOCAL and each SSH workspace) and the one last active.
     pub places: crate::places::Places,
     /// The remote overlays and connect state ([`crate::remote`]).
@@ -421,6 +423,7 @@ impl App {
             session: None,
             reload: None,
             newer_install: Default::default(),
+            team_data: None,
             places: Default::default(),
             remote_ui: Default::default(),
             cleanup: Default::default(),

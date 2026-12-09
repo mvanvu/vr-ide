@@ -1,7 +1,6 @@
 # FT-RMTEAM Remove the ai-dev-team feature and the team monitor (D-WS2-47)
 
-Status: **BLOCKED: hand-off** (context limit). About half done; the tree does not compile yet.
-unverified: tree not compiled since the start (no cargo by rule D-WS2-41; nothing compiles until the gate).
+Status: **DONE (fix round 1)** — review F1-F6 fixed on master 0861e99 + working tree; `cargo check --workspace --all-targets` and `cargo clippy --workspace --all-targets -- -D warnings` exit 0, `cargo test -p vr-ide --lib -- team_data slash_tests` 87 passed / 0 failed (see `## Fix round 1`). Not run here (outside D-WS2-50's allowed filter, for the gate): `ai::spawn::tests::path_and_env_are_cleaned` (F6), place_audit_tests, the rest of the gate list below.
 
 ## Progress
 - read: brief, decisions D-WS2-47; surveyed orch/, ai/ team files, monitor, vr-git-write
@@ -82,110 +81,11 @@ src/team_data.rs: `run(state)` once per state folder, `notify(app, state, outcom
 | no-follow recursive delete for AC-3 | capabilities.md, cleanup/fsx.rs | reused `cleanup::fsx::drain` (+ `fsx::euid`, `throttle::Unpaced`) |
 | width-aware truncate (was in orch_board) | `grep -rn "fn truncate\|fn ellipsize"` | moved verbatim to `ui::tabs::truncate` (palette's `ellipsize` differs at width 0) |
 | process supervision for Disk Cleanup | orch/watchdog.rs, shim.rs | moved to `crate::supervise` unchanged |
+| fix 1: "is the team folder in use" | capabilities.md, cleanup/procscan.rs, d9359b8 ai/team.rs | reused `cleanup::procscan::scan` + `InUse::uses` (cwd, fds, maps, argv); the old `team/.lock` file, flags and mode re-created in `team_data::lock_team` (the `TeamLock` type was removed with the feature) |
+| fix 1: background answer to the UI | event_loop `background_pass` pollers | `team_data::tick` like `ai::login_path_notice` / `restart::tick` |
 
-## Rule compliance
-Hand-off: rows below are this agent's state; the next agent re-checks every row before DONE.
-
-| Rule | Status | Evidence |
-|---|---|---|
-| AC-1 | pass | zero-reference greps (code, i18n keys.pl, docs) rerun by developer 4: only expected hits; removed-fn caller scan clean |
-| AC-2 | pass | README/docs rewritten (developer 3 item 5); remaining README mention is the intended Dev team section |
-| AC-3 | pass | src/team_data.rs re-read by developer 3 (symlink_metadata, drain with identity check, marker only on success); tests unrun until gate |
-| AC-4 | n-a | unverified-until-gate: no cargo allowed (D-WS2-41); build and tests run at the gate |
-| BASE-1 | n-a | removal task; no new behavior beyond team_data |
-| BASE-2 | n-a | removal task; no new behavior beyond team_data |
-| BASE-3 | n-a | removal task; no new behavior beyond team_data |
-| BASE-4 | n-a | removal task; rule subject not exercised |
-| BASE-5 | n-a | removal task; rule subject not exercised |
-| BASE-6 | n-a | removal task; rule subject not exercised |
-| BASE-7 | n-a | removal task; rule subject not exercised |
-| BASE-8 | n-a | removal task; rule subject not exercised |
-| BASE-9 | n-a | removal task; rule subject not exercised |
-| BASE-10 | n-a | unverified-until-gate: related tests listed in the notes for the gate; none run (no cargo) |
-| BASE-11 | n-a | removal task; rule subject not exercised |
-| BASE-12 | n-a | removal task; rule subject not exercised |
-| BASE-13 | n-a | removal task; rule subject not exercised |
-| BASE-14 | pass | no long command run; no sleep/until loops |
-| BASE-15 | pass | no process started, none stopped by name |
-| BASE-16 | pass | capabilities.md updated (developer 3 item 5); no new helper built by developer 4 |
-| BASE-17 | pass | no SDK or tool installed |
-| BASE-18 | pass | no agents started |
-| BASE-19 | pass | notes created at start and a progress line per step |
-| BASE-20 | n-a | removal task; rule subject not exercised |
-| BASE-21 | n-a | removal task; rule subject not exercised |
-| BASE-22 | n-a | removal task; rule subject not exercised |
-| BASE-23 | n-a | removal task; rule subject not exercised |
-| BASE-24 | pass | nothing staged or committed |
-| BASE-25 | n-a | removal task; rule subject not exercised |
-| BASE-26 | n-a | removal task; rule subject not exercised |
-| BASE-27 | n-a | removal task; rule subject not exercised |
-| BASE-28 | n-a | removal task; rule subject not exercised |
-| BASE-29 | n-a | removal task; rule subject not exercised |
-| BASE-30 | n-a | removal task; rule subject not exercised |
-| BASE-31 | n-a | removal task; rule subject not exercised |
-| BASE-32 | n-a | removal task; rule subject not exercised |
-| BASE-33 | n-a | removal task; rule subject not exercised |
-| BASE-34 | pass | no guard refusal worked around (notes echo refused; Edit used) |
-| BASE-35 | n-a | removal task; rule subject not exercised |
-| BASE-36 | n-a | removal task; rule subject not exercised |
-| BASE-37 | n-a | removal task; rule subject not exercised |
-| BASE-38 | n-a | removal task; rule subject not exercised |
-| BASE-39 | n-a | removal task; rule subject not exercised |
-| BASE-40 | n-a | removal task; rule subject not exercised |
-| BASE-41 | n-a | removal task; rule subject not exercised |
-| BASE-42 | n-a | removal task; rule subject not exercised |
-| BASE-43 | n-a | removal task; rule subject not exercised |
-| BASE-44 | n-a | removal task; rule subject not exercised |
-| BASE-45 | n-a | removal task; rule subject not exercised |
-| BASE-46 | n-a | removal task; rule subject not exercised |
-| BASE-47 | n-a | removal task; rule subject not exercised |
-| BASE-48 | n-a | removal task; rule subject not exercised |
-| BASE-49 | n-a | removal task; rule subject not exercised |
-| BASE-50 | n-a | removal task; rule subject not exercised |
-| BASE-51 | n-a | removal task; rule subject not exercised |
-| BASE-52 | n-a | removal task; rule subject not exercised |
-| BASE-53 | n-a | removal task; rule subject not exercised |
-| BASE-54 | pass | scratch only in qa-artifacts/FT-RMTEAM/dev4/ |
-| BASE-55 | n-a | removal task; rule subject not exercised |
-| COST-1 | pass | only grep/comm/rustfmt run |
-| COST-2 | n-a | removal task; rule subject not exercised |
-| COST-3 | n-a | removal task; rule subject not exercised |
-| COST-4 | n-a | removal task; rule subject not exercised |
-| COST-5 | n-a | removal task; rule subject not exercised |
-| COST-6 | n-a | removal task; rule subject not exercised |
-| COST-7 | n-a | removal task; rule subject not exercised |
-| COST-8 | pass | edits with the Edit tool, no python heredoc |
-| COST-9 | pass | nothing left running |
-| COST-10 | n-a | removal task; rule subject not exercised |
-| COST-11 | n-a | removal task; rule subject not exercised |
-| COST-12 | n-a | removal task; rule subject not exercised |
-| COST-13 | n-a | removal task; rule subject not exercised |
-| COST-14 | n-a | removal task; rule subject not exercised |
-| COST-15 | n-a | removal task; rule subject not exercised |
-| COST-16 | n-a | removal task; rule subject not exercised |
-| COST-17 | n-a | removal task; rule subject not exercised |
-| COST-18 | n-a | removal task; rule subject not exercised |
-| COST-19 | n-a | removal task; rule subject not exercised |
-| COST-20 | n-a | removal task; rule subject not exercised |
-| COST-21 | n-a | removal task; rule subject not exercised |
-| COST-22 | n-a | removal task; rule subject not exercised |
-| COST-23 | n-a | removal task; rule subject not exercised |
-| COST-24 | n-a | removal task; rule subject not exercised |
-| COST-25 | n-a | removal task; rule subject not exercised |
-| COST-26 | n-a | removal task; rule subject not exercised |
-| COST-27 | n-a | removal task; rule subject not exercised |
-| COST-28 | n-a | removal task; rule subject not exercised |
-| COST-29 | n-a | removal task; rule subject not exercised |
-| COST-30 | n-a | removal task; rule subject not exercised |
-| COST-31 | n-a | removal task; rule subject not exercised |
-| COST-32 | n-a | removal task; rule subject not exercised |
-| COST-33 | n-a | removal task; rule subject not exercised |
-| COST-34 | n-a | removal task; rule subject not exercised |
-| COST-35 | n-a | removal task; rule subject not exercised |
-| COST-36 | n-a | removal task; rule subject not exercised |
-| COST-37 | n-a | removal task; rule subject not exercised |
-| COST-38 | n-a | removal task; rule subject not exercised |
-| COST-39 | n-a | removal task; rule subject not exercised |
+## Rule table location
+The rule table is at the end of these notes, rewritten in fix round 1.
 
 ## Developer 4
 - removed-fn check: 133 names from `fn <word>` diff (scratch qa-artifacts/FT-RMTEAM/dev4/removed.txt, mostly comment noise); caller scan by name found no caller of a removed function (hits are other same-named fns or locals)
@@ -260,3 +160,167 @@ Merge points (current): none left open. spawn::TEAM_TOOL and spawn::Kind removed
 
 Nothing left running: no process, server or watcher started; no cargo run.
 - note: a Bash `echo >> notes` with this text was refused by the session hook ("this folder was removed from the workspace"); notes are written with the Edit tool from here on (the prescribed tool), no shell write retried
+
+## Fix round 1
+Findings: review_FT-RMTEAM.md F1-F6 (brief items 1-6). Scratch: qa-artifacts/FT-RMTEAM/fix1/.
+
+### Progress
+- read: review, notes, team_data.rs, main.rs, procscan.rs API, fsx::drain, d9359b8 ai/team.rs TeamLock + spawn.rs internal_vars, slash_tests.rs leftovers
+- pre-edit copies: qa-artifacts/FT-RMTEAM/fix1/pre/ (team_data.rs, main.rs, app.rs, event_loop.rs, slash_tests.rs, spawn.rs)
+- code: team_data.rs rewritten (lock + scan + no marker + gone-is-removed + thread/tick), app.rs field, event_loop.rs tick, main.rs start; slash_tests.rs 3 leftovers; spawn.rs RETIRED_TEAM_VARS; README Dev team paragraph + capabilities.md line; rustfmt --edition 2024 on team_data.rs, --check clean on the others
+- check1: `cargo check --workspace --all-targets` → `Finished dev profile … rc=0` (no error, no warning; fix1/check1.txt)
+- test1: 86 passed, 1 failed `slash_tests::render_slash_mode` — insta snapshot `render_slash_list_80x24`: the palette is one row shorter (its detail area is as tall as the longest description, which was `/team`'s). Expected consequence of the removal: snapshots taken with `INSTA_UPDATE=new INSTA_FORCE_PASS=1` (test2), both `.snap.new` diffs read (80x24, 120x40: one row less, the calendar row behind shows), moved over the `.snap` files; no `.snap.new` left. Pre copies of both snapshots in fix1/pre/.
+- test1 + test2: run-heavy reported `stopped 1 process(es) the command left running: sleep 60` (COST-39) — my test `a_live_process_started_with_a_snapshot_keeps_everything` spawned `sh -c 'sleep 60; :'` and killed only the shell. Fixed: the shell waits in the builtin `read` on a pipe (no child of its own). Later runs (test3-6) report no leftover.
+- live tests made exact: the host's /proc scan is often incomplete (a hidden foreign process), which kept the folders for that reason alone; the two live tests now take the real scan, assert their own child was read, and set the host's unread processes aside (`real_scan_of`, as cleanup/tests.rs does), and assert `Kept("… is in use")`.
+- red runs (BASE-51, copies in fix1/mut/, restored with cp, `cmp` → `restored-cmp-ok` after each): test3, test4, test5 (below)
+- test6 green + clippy: 87 passed / 0 failed; clippy exit 0
+- notes: rule table rewritten; `rule-checks.sh notes-table … BASE-1..55 COST-1..39 AC-1..AC-4` → `BASE notes-table ok`. Nothing left running.
+
+### Per finding
+**F1 [blocker] fixed** — crates/vr-ide/src/team_data.rs `run(state, scan)`: (1) checks each of `team`, `ai-run-log` (not a link, a folder, this uid); nothing there → `Nothing` without reading /proc; (2) when `team` is there, opens it `O_DIRECTORY|O_NOFOLLOW`, checks it is still the same dev/inode, opens `team/.lock` `O_RDWR|O_CREAT|O_NOFOLLOW|O_CLOEXEC` 0600 (a regular file of this uid) and takes `flock(LOCK_EX|LOCK_NB)` — the same lock, file and mode the removed `ai::team::TeamLock` used in d9359b8 (older launches take it shared); busy → `Kept`, nothing removed, /proc not read; (3) with the lock held, `scan()` = `cleanup::procscan::scan("/proc", euid, DEADLINE)` (cwd, root, exe, argv incl. `--flag=<path>`, open fds, maps); this process's own lock fd is taken out of `paths` (given and canonical form); incomplete → `Kept`; `uses(team)` or `uses(ai-run-log)` → `Kept`; (4) only then `fsx::drain` each, lock held until the end. `Kept` shows no notice (logged with `tracing::info!`), so a later start retries. Off the UI thread: `team_data::start(state)` spawns `vr-team-data` (detached; main.rs, where `run` used to be called), `App.team_data: Option<Pending>`, `team_data::tick(app)` in `event_loop::background_pass` shows the notice once it answers.
+- red→green: test3 (mutations M1 no lock, M2 in-use check off for argv, M3 incomplete check off): `a_held_team_lock_keeps_everything_for_a_later_start` FAILED (panicked at team_data.rs:348, the never-called scanner was called), `a_linked_lock_file_is_refused` FAILED, `a_folder_in_use_keeps_everything` FAILED (`in use, must be kept: InUse { … arg_paths: [".../team/snap/0123abcd"] …}`), `an_incomplete_scan_keeps_everything` FAILED; test5 (only argv/cmdline use off): `a_live_process_started_with_a_snapshot_keeps_everything` FAILED (`a folder in use must be kept: Removed(["team", "ai-run-log"])`) and `a_folder_in_use_keeps_everything` FAILED; test4 (own-lock filter off): `its_own_lock_is_not_a_use` FAILED (`left: Kept(".../vr-ide/team is in use")`). All green in test6. `a_live_process_working_in_a_snapshot_keeps_everything` (cwd of a live `sleep` inside `team/snap/x`, real /proc) is green; its red was not isolated by a mutation (paths use stays covered by `a_folder_in_use_keeps_everything` case 1).
+**F2 [major] fixed** — no marker: `MARKER` and `write_marker` gone; every start removes what is there when unused (cheap when gone: two `symlink_metadata`, no /proc read — test `a_fresh_state_folder_removes_nothing_and_never_reads_proc` uses a scanner that panics); the 0-byte `team-data-removed` an earlier build may have written is removed silently (`drop_old_marker`, plain file only). `runs_once` replaced by `every_start_removes_what_an_older_window_wrote_again`. Notice only for `Removed(non-empty)` or `Failed`.
+- red→green: test3 (M6: the old marker behaviour put back): `every_start_removes_what_an_older_window_wrote_again` FAILED (team_data.rs:421 `left == right`), `the_mark_of_an_earlier_build_is_dropped_silently` FAILED (`!state.join(OLD_MARKER).exists()`); green in test6.
+**F3 [major] fixed** — crates/vr-ide/src/slash_tests.rs: `"team"` removed from `registry_has_the_phase_1_commands_once`, `te` matches now `["/term right", "/term bottom"]`, `team_completion_lists_its_words` deleted; snapshots `vr_ide__slash_tests__render_slash_list_{80x24,120x40}.snap` updated (see Progress).
+- red→green: test3 ran the pre-fix slash_tests.rs (copy fix1/pre/slash_tests.rs): `registry_has_the_phase_1_commands_once` FAILED (`slash_tests.rs:108 … failed: team`), `slash_lists_matching_commands_with_arguments_and_descriptions` FAILED (:181), `team_completion_lists_its_words` FAILED (:1508); test6: all slash_tests green (render_slash_mode included).
+**F4 [major] fixed** — status line updated; rule table rewritten below with evidence; `rule-checks.sh notes-table` output below.
+**F5 [minor] fixed** — a drain that fails on a folder that no longer exists (`symlink_metadata` → NotFound) counts as gone: not listed as removed by this start (the window that removed it lists it), not a failure.
+- red→green: test3 (M4: gone-check off): `a_folder_another_window_removed_meanwhile_is_no_failure` FAILED (team_data.rs:602, `Failed` instead of `Removed(["team"])`); green in test6.
+**F6 [minor] fixed** — crates/vr-ide/src/ai/spawn.rs `RETIRED_TEAM_VARS = ["AI_DEV_TEAM_WORKER", "VR_TEAM_OVERRIDES", "AI_DEV_TEAM_NATIVE"]` (the names d9359b8 stripped: `orch::worker::WORKER_ENV`, `mon_override::ENV`, `spawn::NATIVE_ENV`); `internal_vars` returns them besides `VR_IDE_*`, so every user of it (ai/mod.rs start_program + remote start, ai/login.rs, remote/connect.rs) strips them. Test `path_and_env_are_cleaned` extended (exact names only: `AI_DEV_TEAM_WORKERS`, `VR_TEAM_OVERRIDES_X` kept).
+- red→green: not run — `ai::spawn::tests` is outside the allowed filter (`team_data slash_tests`, D-WS2-50); compiled (check + clippy exit 0); for the gate: `cargo test -p vr-ide --lib -- ai::spawn::tests::path_and_env_are_cleaned`.
+Docs: README "Dev team" paragraph now says the removal runs at start only while nothing uses the folders, a later start retries without a notice; .ai-dev-team/capabilities.md FT-RMTEAM line updated (`run(state, scan)`, `start`, `tick`, no marker).
+
+### Files changed (round 1)
+crates/vr-ide/src/team_data.rs, crates/vr-ide/src/app.rs (`team_data` field), crates/vr-ide/src/event_loop.rs (`team_data::tick` in `background_pass`), crates/vr-ide/src/main.rs (`start` instead of `run`; `app.team_data = …` instead of `notify`), crates/vr-ide/src/slash_tests.rs, crates/vr-ide/src/snapshots/vr_ide__slash_tests__render_slash_list_80x24.snap, crates/vr-ide/src/snapshots/vr_ide__slash_tests__render_slash_list_120x40.snap, crates/vr-ide/src/ai/spawn.rs, README.md, .ai-dev-team/capabilities.md.
+
+### Commands (trimmed, full output in qa-artifacts/FT-RMTEAM/fix1/)
+```
+check1.txt  cargo check --workspace --all-targets          Finished `dev` profile … ; rc=0
+test1.txt   cargo test -p vr-ide --lib -- team_data slash_tests
+            test slash_tests::render_slash_mode ... FAILED (snapshot)  86 passed; 1 failed; rc=101
+            run-heavy: stopped 1 process(es) the command left running (COST-39): sleep 60
+test2-snapnew.txt (INSTA_UPDATE=new INSTA_FORCE_PASS=1)   rc=0; run-heavy: stopped 1 process: sleep 60
+test3-red.txt  (mutations M1-M6 + pre slash_tests.rs)      77 passed; 11 failed; rc=101
+test4-red2.txt (own-lock filter off + argv use off)        85 passed; 2 failed (a_folder_in_use_keeps_everything, its_own_lock_is_not_a_use)
+test5-red3.txt (argv use off)                              85 passed; 2 failed (a_folder_in_use_keeps_everything, a_live_process_started_with_a_snapshot_keeps_everything)
+test6-green.txt cargo test -p vr-ide --lib -- team_data slash_tests
+            test result: ok. 87 passed; 0 failed; 1 ignored; … 2297 filtered out; rc=0 (no leftover process)
+clippy.txt  cargo clippy --workspace --all-targets -- -D warnings   Finished … ; rc=0
+rustfmt --edition 2024 team_data.rs; --check clean: slash_tests.rs ai/spawn.rs app.rs event_loop.rs main.rs
+```
+team_data tests (18, all ok in test6): removes_exactly_the_team_folders_and_keeps_accounts_and_siblings, every_start_removes_what_an_older_window_wrote_again, a_fresh_state_folder_removes_nothing_and_never_reads_proc, the_mark_of_an_earlier_build_is_dropped_silently, a_held_team_lock_keeps_everything_for_a_later_start, a_folder_in_use_keeps_everything, an_incomplete_scan_keeps_everything, its_own_lock_is_not_a_use, a_live_process_working_in_a_snapshot_keeps_everything, a_live_process_started_with_a_snapshot_keeps_everything, a_folder_another_window_removed_meanwhile_is_no_failure, never_follows_a_linked_team_folder_and_tries_again_next_start, never_follows_a_link_inside_the_team_folder, a_linked_lock_file_is_refused, refuses_a_linked_state_folder, a_linked_state_folder_without_old_data_is_silent, no_state_folder_is_nothing_to_do, the_notice_comes_once_and_only_for_a_removal_or_a_failure.
+
+### New states (round 1)
+- **Start thread `vr-team-data` + `App.team_data: Option<Pending>`**. Quit while it runs: the process ends, the thread with it, possibly between two unlinks; the folder is half emptied, nothing else touched, and the next start (no marker) removes the rest. Cancel/Esc: no UI, nothing to cancel. Error halfway: `Failed` → one warning, next start retries. Thread could not start: `start` returns `None`, next start retries. Thread panics: the channel disconnects, `tick` drops `Pending`, no notice. Answer before the app exists: the bounded channel (1) keeps it until the first `background_pass`.
+- **Team lock held during /proc read and drain**. Second window starting at once: its non-blocking exclusive lock fails → `Kept`, silent; `ai-run-log` (no lock of its own) raced → gone counts as removed (F5 test). An older window launching a snapshot meanwhile: its shared lock waits up to its 2 s and then reports busy (the same as with its own cleanup in d9359b8); an older window holding it shared → we keep everything (test). Lock file replaced by a link → refused, `Failed` (test); a FIFO or device as `.lock`: `O_RDWR` does not block on a FIFO, the fstat check refuses anything not a regular file.
+- **Input changing**: `team` replaced between the check and the open → dev/inode check fails → `Failed`, retried; replaced during the drain → `fsx::drain` re-checks identity, mount and owner per folder. An older window writing again after a removal → next start removes it (test).
+- **A call that never returns**: `/proc` read bounded by `procscan::DEADLINE` (2 s; late → incomplete → `Kept`); a drain stuck on a hung file system blocks only the detached thread, never the UI; the lock is released when the process ends.
+
+### Self-review (COST-31)
+- Data loss: removal happens only after lock + complete scan + no use; all-or-nothing on use (one folder in use keeps both). Refusals (links, other uid, non-folder) unchanged from round 0 and still tested.
+- The scan sees this process's own lock fd: filtered by exact path (given and canonical); no other path of this process is under `<state>/team` (the new version never runs a session from it).
+- `Kept` is silent by design (brief: no notice); it is logged at info level for diagnosis.
+- No new dependency: `rustix` (fs feature) and `tracing` were already dependencies of vr-ide.
+- Not covered by a run here: F6 test and the gate list (place_audit_tests lists team_data.rs as a local-state file; no new `state_dir` call added in it).
+
+## Rule compliance
+| Rule | Status | Evidence |
+|---|---|---|
+| AC-1 | pass | /team gone from code and tests: slash_tests leftovers fixed (F3, red in test3, green in test6); `grep -rn '"/team\b\|"/team \|/team \['` over crates → 0 hits; earlier zero-reference greps (developers 3-4) |
+| AC-2 | pass | README "Dev team" paragraph matches round-1 behaviour (removal when unused, later start retries, notice only for a removal or failure); capabilities.md line updated |
+| AC-3 | pass | team_data.rs: exactly `<state>/team` + `<state>/ai-run-log`, accounts and siblings kept (test removes_exactly_…), no link followed (3 link tests), not while in use (lock + procscan tests), every start until gone (every_start_… test); 18 tests green (test6) |
+| AC-4 | pass | check + clippy exit 0 on the workspace (all targets); team_data + slash_tests 87/0 (test6); the remaining gate list is for the gate (D-WS2-50) |
+| BASE-1 | pass | round-1 diff only: team_data.rs, app.rs, event_loop.rs, main.rs, slash_tests.rs, 2 slash snapshots, ai/spawn.rs, README.md, capabilities.md (`git status --short`); no GATE-FIX-1 file edited |
+| BASE-2 | pass | no external contract: `team_data` API is internal (callers main.rs, event_loop.rs only; grep `team_data::`); `internal_vars` signature unchanged |
+| BASE-3 | pass | per finding red→green above: test3/test4/test5 FAILED under mutations, test6 green; F6 compiled, its run is for the gate (not in the allowed filter) |
+| BASE-4 | pass | trimmed outputs in `### Commands`; full logs qa-artifacts/FT-RMTEAM/fix1/*.txt |
+| BASE-5 | pass | every cargo command through `$TEAM_BIN/run-heavy.sh` with the brief's CARGO_TARGET_DIR |
+| BASE-6 | pass | English; comments say why (own lock fd, gone counts as removed, the shell waiting in `read`); no bug history in code |
+| BASE-7 | n-a | no commit asked |
+| BASE-8 | n-a | no dependency change (rustix fs, tracing, libc already in crates/vr-ide/Cargo.toml) |
+| BASE-9 | pass | paths only `state.join("team"/"ai-run-log"/".lock")`; `O_NOFOLLOW` on team dir and lock, dev/inode re-check, regular-file + uid check of the lock, drain re-checks identity/mount/owner; tests a_linked_lock_file_is_refused, never_follows_* |
+| BASE-10 | pass | related set: `cargo test -p vr-ide --lib -- team_data slash_tests` (the allowed filter); spawn tests, place_audit_tests and the guard's fmt are listed for the gate |
+| BASE-11 | pass | no stash/checkout/reset/branch switch |
+| BASE-12 | n-a | nothing written to another repository |
+| BASE-13 | pass | deletes exactly `<state>/team` and `<state>/ai-run-log` of the user's state and only when unused (lock + complete /proc scan); tests use tempdirs only, never the real state folder; no untracked repo file deleted (snapshot `.snap.new` files moved over their own `.snap`) |
+| BASE-14 | pass | every cargo run as a background task, turn ended; no sleep/until loops |
+| BASE-15 | pass | test children killed by their own `Child` handle (`Live` drop); no pkill/killall; the leaked `sleep 60` was stopped by run-heavy (reported under COST-39) |
+| BASE-16 | pass | reused `cleanup::procscan::scan`/`InUse::uses`, `cleanup::fsx::{drain, euid}`, the old TeamLock file/mode; `## Reuse` table + capabilities.md line |
+| BASE-17 | n-a | no SDK or tool installed |
+| BASE-18 | pass | no agents started |
+| BASE-19 | pass | `## Fix round 1` → `### Progress` line per step |
+| BASE-20 | pass | removed `MARKER`/`write_marker`/`Outcome::Done`/`notify` call: `grep -rn "team-data-removed\|team_data::MARKER\|team_data::run\|team_data::notify"` over crates, README, docs → 0 hits outside team_data.rs; removed `/team` command's test leftovers + snapshots fixed (F3); README and capabilities.md updated |
+| BASE-21 | n-a | no secret in any output |
+| BASE-22 | pass | `start`/`tick`/`Pending` like other background pollers (`ai::restart::tick`, `usage_sync::tick`); tests named as sentences like the module's existing ones; `RETIRED_TEAM_VARS` like `cli::RETIRED_HOOK_FLAGS` |
+| BASE-23 | pass | entry paths: start (main.rs → `start` → `run`) and the answer path (`background_pass` → `tick` → `notify`); tests for `run` (17) and for `tick`/notice (the_notice_comes_once_…) |
+| BASE-24 | pass | nothing staged or committed |
+| BASE-25 | pass | guard parts allowed here run as written: `cargo clippy --workspace --all-targets -- -D warnings` exit 0; `cargo fmt --all --check` is not in D-WS2-50's allowed list → rustfmt --check on every changed .rs clean; full guard at the gate |
+| BASE-26 | n-a | no rewrite of history |
+| BASE-27 | n-a | no shared database |
+| BASE-28 | n-a | no third-party code |
+| BASE-29 | n-a | no browser session |
+| BASE-30 | n-a | no shared app data touched by tests (tempdirs only) |
+| BASE-31 | n-a | no container |
+| BASE-32 | pass | D-WS2-47 (remove all team data) now holds even with an older window running (every start until gone); D-WS2-49 untouched |
+| BASE-33 | n-a | no other system's state relied on |
+| BASE-34 | pass | one grep refused by the roots hook (a relative `docs/*.md` glob with a slash); re-run with absolute paths as the brief prescribes, not another way around the refusal |
+| BASE-35 | n-a | no USER pack in this brief |
+| BASE-36 | n-a | no app scope change |
+| BASE-37 | n-a | not replayed on the running app: the brief forbids touching the real state folder; replayed in tempdirs with real processes and the real /proc (two live tests) |
+| BASE-38 | pass | rustfmt --edition 2024 only on team_data.rs; --check on the other changed files |
+| BASE-39 | n-a | no schema |
+| BASE-40 | n-a | no outward write |
+| BASE-41 | n-a | no credential |
+| BASE-42 | n-a | no test-runner setting changed (INSTA_UPDATE/INSTA_FORCE_PASS set for one command only, to take the snapshots) |
+| BASE-43 | n-a | no access rule |
+| BASE-44 | n-a | no client fake adapter |
+| BASE-45 | n-a | ACs from the board row and review; spec text is the leader's |
+| BASE-46 | pass | after the last red run only the restore by cp (cmp identical); test6 + clippy ran on the final code |
+| BASE-47 | pass | readers of the changed values: `team_data::Outcome` read only by `team_data::notify`; `App.team_data` only by `team_data::tick` (grep `team_data` in crates/vr-ide/src: team_data.rs, app.rs, event_loop.rs, main.rs, lib.rs, place_audit_tests.rs file list) |
+| BASE-48 | pass | flock semantics proven by a real held shared lock (a_held_team_lock_…), /proc by real child processes, not assumed |
+| BASE-49 | n-a | no external tool behaviour learned from help text |
+| BASE-50 | n-a | not a verifier |
+| BASE-51 | pass | mutations from copies fix1/mut/{team_data.green.rs, team_data.green2.rs, slash_tests.green.rs}; restored with cp, `cmp` → `restored-cmp-ok` (3 times) |
+| BASE-52 | n-a | no request closed by a decision |
+| BASE-53 | pass | the stored "done" marker is gone (F2): every start reads the disk afresh; a leftover marker is removed |
+| BASE-54 | pass | scratch only in qa-artifacts/FT-RMTEAM/fix1/; build output in the brief's qa-artifacts/GATE/target |
+| BASE-55 | pass | the one screen change (slash palette one row shorter without `/team`) is covered by the project's screen test `render_slash_mode` with its updated snapshots |
+| COST-1 | pass | cargo through run-heavy.sh |
+| COST-2 | n-a | no UI check in a browser |
+| COST-3 | pass | no polling; background tasks with notifications |
+| COST-4 | pass | no full-suite run |
+| COST-5 | n-a | no browser |
+| COST-6 | n-a | no browser |
+| COST-7 | n-a | no audit |
+| COST-8 | pass | Edit tool for every edit (notes included); team_data.rs written whole once |
+| COST-9 | pass | nothing left running: all background tasks completed; test children killed by handle; no leftover after test3-6 |
+| COST-10 | pass | `grep -rln "team_data\|internal_vars"` over src/tests: team_data.rs (run), place_audit_tests.rs and ai::spawn tests listed for the gate (outside the allowed filter) |
+| COST-11 | n-a | no e2e |
+| COST-12 | n-a | leader rule |
+| COST-13 | pass | test fixtures only in tempdirs; logs in fix1/ |
+| COST-14 | n-a | no CI wait |
+| COST-15 | pass | goldens (2 insta snapshots) taken once after reading their diffs, from a test run of the final slash code |
+| COST-16 | pass | full outputs in fix1/*.txt; only summaries read |
+| COST-17 | pass | same snapshot update as COST-15; no `.snap.new` left |
+| COST-18 | n-a | no full run |
+| COST-19 | n-a | qc rule |
+| COST-20 | n-a | qc rule |
+| COST-21 | n-a | qc rule |
+| COST-22 | n-a | leader rule |
+| COST-23 | n-a | no long verification run |
+| COST-24 | n-a | qc rule |
+| COST-25 | n-a | no load generator |
+| COST-26 | pass | related tests only (allowed filter) |
+| COST-27 | n-a | leader rule |
+| COST-28 | n-a | no flake: the one failure was a snapshot change, explained |
+| COST-29 | n-a | leader rule |
+| COST-30 | n-a | reviewer rule |
+| COST-31 | pass | `### Self-review (COST-31)` above |
+| COST-32 | n-a | leader rule |
+| COST-33 | n-a | leader rule |
+| COST-34 | n-a | leader rule |
+| COST-35 | n-a | leader rule |
+| COST-36 | n-a | leader rule |
+| COST-37 | pass | every compiler command through run-heavy with the brief's target dir |
+| COST-38 | pass | only D-WS2-50's allowed commands; tests left for the gate listed (F6, place_audit_tests, gate list) |
+| COST-39 | pass | run-heavy reported a leftover `sleep 60` after test1 and test2 (my sh-based test child); cause fixed (shell waits in builtin `read`); test3-6 report none |
