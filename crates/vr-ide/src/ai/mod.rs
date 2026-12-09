@@ -2543,7 +2543,7 @@ pub fn shutdown(app: &mut App) {
 
 /// Keys while the panel has the focus: the `[ai]` table runs its commands; in the picker the
 /// arrows, Enter and Esc work it; every other key goes to the session's program. Built in:
-/// shift+pageup / pagedown scroll back, ctrl+shift+v pastes; on an exited session Enter starts
+/// shift+pageup / pagedown scroll back, ctrl+shift+c copies the selection, ctrl+shift+v pastes; on an exited session Enter starts
 /// it again and the close-file keys close it. False when the panel does not have the focus.
 pub fn handle_key(app: &mut App, key: &KeyEvent) -> bool {
     if app.dialog.is_some() {
@@ -2589,6 +2589,10 @@ pub fn handle_key(app: &mut App, key: &KeyEvent) -> bool {
         return true;
     }
     if review::handle_key(app, key) {
+        return true;
+    }
+    if chord.as_ref() == Some(&term::copy_chord()) {
+        copy_chord_selection(app);
         return true;
     }
     app.ai.selection = None;
@@ -3087,6 +3091,19 @@ fn forward_mouse(app: &mut App, ev: &MouseEvent, col: u16, row: u16) {
         app.ai.auto_clear.typed(serial, std::time::Instant::now());
     }
     send(app, &bytes);
+}
+
+/// Copies the selection for ctrl+shift+c; the key never reaches the agent.
+fn copy_chord_selection(app: &mut App) {
+    let text = match (app.ai.selection, app.ai.active_session()) {
+        (Some(sel), Some(s)) if sel.anchor != sel.head => term::selected_text(&s.tab.grid, sel),
+        _ => String::new(),
+    };
+    if text.is_empty() {
+        app.info(app.t("terminal.nothing_to_copy"));
+    } else if let Err(e) = app.clipboard.set(&text) {
+        app.error(format!("AI: copy failed: {e}"));
+    }
 }
 
 fn copy_selection(app: &mut App) {

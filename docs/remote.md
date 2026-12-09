@@ -95,8 +95,11 @@ Steps:
    `esc` cancels. A recent-workspace row skips the picker and opens its folders.
 5. **The server is added.** The window gains the section `SSH: <target>` with the folder you
    picked, a terminal tab `SSH: <host>` on the server in that folder (it becomes the active
-   tab), and a row in the recent remote list. Nothing local is closed and no question about
-   local files or terminals is asked. Connecting as root asks once more ("Connect as root?").
+   tab), and a row in the recent remote list. The explorer shows that section at once: it opens
+   if it was hidden and scrolls to the section, below however many local rows there are, with
+   the cursor on its header (the keys stay with the new tab). Nothing local is closed and no
+   question about local files or terminals is asked. Connecting as root asks once more
+   ("Connect as root?").
 
 If your ssh config forwards the agent to the server, vr-ide says so in one notice. Only one
 connection can be set up per window at a time ("a connection is already being set up in this
