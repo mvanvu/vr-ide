@@ -15,13 +15,13 @@ expression: t.backend()
 "            │ A program is running; closing the terminal ends it. │             "
 "            │                                                     │             "
 "            │ [Close] [Cancel]                                    │             "
-" 1 sh x  +  └─────────────────────────────────────────────────────┘ ctrl+` hide "
+"────────────└─────────────────────────────────────────────────────┘─────────────"
+" 1 sh x  +                                                          ctrl+` hide "
 "$ ls --color                                                                    "
 "docs  src  README.md  run.sh                                                    "
 "$ echo 'xin chào 世界'                                                          " Hidden by multi-width symbols: [(18, " "), (20, " ")]
 "xin chào 世界                                                                   " Hidden by multi-width symbols: [(10, " "), (12, " ")]
 "$                                                                               "
-"                                                                                "
 "                                                                                "
 "                                                                                "
 "                                                                                "

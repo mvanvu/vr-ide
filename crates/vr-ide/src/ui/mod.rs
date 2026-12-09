@@ -125,6 +125,7 @@ fn draw_layers(frame: &mut Frame, app: &mut App, theme: &Theme) {
     }
     terminal_view::render(frame, layout.terminal, app, theme);
     terminal_view::render_separator(frame.buffer_mut(), layout.terminal_sep, app, theme);
+    terminal_view::render_top_divider(frame.buffer_mut(), layout.terminal_top, app, theme);
     ai_view::render(frame, layout.ai, app, theme);
     ai_view::render_separator(frame.buffer_mut(), app, theme);
     status_bar::render_notice(frame.buffer_mut(), layout.notice, app, theme);

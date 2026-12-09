@@ -60,6 +60,22 @@ pub fn render_separator(buf: &mut Buffer, area: Rect, app: &App, theme: &Theme) 
     }
 }
 
+/// The divider above a panel at the bottom: the right panel's separator turned on its side,
+/// in the same colour (focus while the terminal has the keys, dim otherwise).
+pub fn render_top_divider(buf: &mut Buffer, area: Rect, app: &App, theme: &Theme) {
+    if area.height == 0 || !app.terminal.visible {
+        return;
+    }
+    let style = if term::has_keys(app) {
+        theme.focus
+    } else {
+        theme.dim
+    };
+    for x in area.x..area.x + area.width {
+        buf.set_string(x, area.y, "─", style);
+    }
+}
+
 /// The key shown for `cmd` (hints never hard-code keys, USER-1; D261).
 fn first_key(app: &App, cmd: &str) -> String {
     app.key_hint(cmd)

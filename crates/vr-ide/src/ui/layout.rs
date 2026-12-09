@@ -20,6 +20,9 @@ pub struct AppLayout {
     /// The one-column separator left of a panel on the right (its drag handle); empty while
     /// the panel is at the bottom or hidden.
     pub terminal_sep: Rect,
+    /// The one-row divider above a panel at the bottom (its drag handle); empty while the panel
+    /// is on the right, hidden, or fills the whole editor area.
+    pub terminal_top: Rect,
     /// The AI panel (D7): a column right of the editor from the top row to the notices, its tab
     /// bar row then the session. Empty while hidden.
     pub ai: Rect,
@@ -79,6 +82,7 @@ pub fn compute(area: Rect, notice_rows: u16, side: Side) -> AppLayout {
         editor,
         terminal: Rect::default(),
         terminal_sep: Rect::default(),
+        terminal_top: Rect::default(),
         ai: Rect::default(),
         ai_sep: Rect::default(),
         notice,
@@ -134,7 +138,11 @@ pub fn place_terminal(layout: &mut AppLayout, screen_height: u16, percent: u16) 
     if ed.height >= TERMINAL_MIN_ROWS + EDITOR_MIN_ROWS {
         rows = rows.min(ed.height - EDITOR_MIN_ROWS);
     }
-    layout.terminal = Rect::new(ed.x, ed.y + ed.height - rows, ed.width, rows);
+    let top = ed.y + ed.height - rows;
+    // The divider is one of the panel's rows, unless the panel fills the whole area.
+    let divider = u16::from(rows >= 2 && rows < ed.height);
+    layout.terminal_top = Rect::new(ed.x, top, ed.width, divider);
+    layout.terminal = Rect::new(ed.x, top + divider, ed.width, rows - divider);
     layout.editor.height -= rows;
 }
 
