@@ -1,8 +1,7 @@
 //! What a claude session's screen shows, read from its terminal grid: a dialog that waits on the
 //! user ([`dialog`]), the text in claude's input box ([`input_text`], [`input_empty`]) and
 //! claude's idle point ([`idle`]: quiet, the idle input box empty, no dialog, no turn running,
-//! an idle footer). The planned restart ([`super::restart`]) waits for the idle point; the
-//! ai-dev-team shortcuts ([`super::team_cmds`]) never type over a draft or into a dialog.
+//! an idle footer). The planned restart ([`super::restart`]) waits for the idle point.
 
 use std::time::Instant;
 

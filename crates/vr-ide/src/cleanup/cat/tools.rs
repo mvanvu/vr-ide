@@ -1059,7 +1059,7 @@ mod tests {
     use crate::cleanup::probe::{Psi, RealClock};
     use crate::cleanup::tests::FakeProbes;
     use crate::cleanup::{Ctx, SCAN_BOX};
-    use crate::orch::watchdog::Watchdog;
+    use crate::supervise::watchdog::Watchdog;
 
     /// One fake for every tool (named by the file it runs as): records the tool and its
     /// arguments, cwd, env and stdin, then answers from `<rec>/<tool>.<probe|action>.{out,err,

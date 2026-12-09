@@ -3,14 +3,13 @@
 //! into its own prompt.
 //!
 //! - **Hand-off channel.** Every local claude run gets `VR_IDE_HANDOFF=<state>/ai/handoff/<id>`
-//!   ([`spawn::HANDOFF_ENV`]): a file name in a 0700 folder of this user, new for every run. The
-//!   session writes its resume line there at a clean stop point (no agents running, its work
-//!   committed); team leaders use the same path.
+//!   ([`super::spawn::HANDOFF_ENV`]): a file name in a 0700 folder of this user, new for every
+//!   run. The session writes its resume line there at a clean stop point (no agents running, its
+//!   work committed).
 //! - **Trigger.** The file is there, the session printed nothing for [`IDLE`] and shows claude's
 //!   idle input box (the same screen read as the account switch, [`switch::start_screen`]), the
-//!   user typed, pasted or clicked nothing in it for [`IDLE`], a team leader has no native
-//!   workers running (a leader whose team another vr-ide runs is refused: its workers are not
-//!   known here), and the tab was not cleared in the last [`EVERY`].
+//!   user typed, pasted or clicked nothing in it for [`IDLE`], and the tab was not cleared in
+//!   the last [`EVERY`].
 //! - **Context fill.** When claude's own indicator ("Context left until auto-compact: 9%",
 //!   "Context low (9% remaining)") is at or under `ai_auto_clear_context_left`, nothing is
 //!   cleared blindly: one line asks the session to write its hand-off; the clear follows once the
@@ -30,10 +29,9 @@ use std::time::{Duration, Instant};
 
 use rustix::fs::{FileType, Mode, OFlags};
 
-use super::{AiSession, limits, spawn, switch, usage};
+use super::{AiSession, limits, switch, usage};
 use crate::app::App;
 use crate::commands::registry::{CmdArgs, CmdResult};
-use crate::orch::runtime::Role;
 
 /// No output and no user input in the tab for this long counts as idle.
 pub const IDLE: Duration = Duration::from_secs(20);
@@ -52,9 +50,6 @@ pub const DIR: &str = "handoff";
 
 /// Typed after `/clear` when the hand-off is empty.
 pub const DEFAULT_RESUME: &str = "Continue the work from where you left off.";
-/// The same for a team leader.
-pub const TEAM_RESUME: &str =
-    "Read .ai-dev-team/workspace/02_tasks.md and continue the run from its hand-off line.";
 /// Typed into a session whose context is nearly full.
 pub const ASK_PROMPT: &str = "vr-ide: your context is nearly full. At the next clean stop point \
      (no agents running, work committed), write a one-line resume prompt to the file named by \
@@ -235,7 +230,7 @@ pub(crate) fn take_handoff(path: &Path) -> Result<String, Refusal> {
 
 /// The resume line typed after `/clear`: `text` on one line, control and direction-changing
 /// characters dropped, spaces collapsed; empty: the default line.
-pub(crate) fn resume_line(text: &str, team: bool) -> String {
+pub(crate) fn resume_line(text: &str) -> String {
     let cleaned: String = text
         .chars()
         .map(|c| {
@@ -249,8 +244,6 @@ pub(crate) fn resume_line(text: &str, team: bool) -> String {
     let line = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
     if !line.is_empty() {
         line
-    } else if team {
-        TEAM_RESUME.to_string()
     } else {
         DEFAULT_RESUME.to_string()
     }
@@ -296,16 +289,6 @@ fn indicator(row: &str) -> Option<u8> {
     None
 }
 
-/// Native workers of a team leader.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Workers {
-    /// None running (or not a team leader).
-    None,
-    Running,
-    /// Another vr-ide runs this team: its workers are not known here.
-    Unknown,
-}
-
 /// What the trigger looks at for one tab.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Facts {
@@ -326,7 +309,6 @@ pub(crate) struct Facts {
     pub empty: bool,
     /// No user input in the tab for [`IDLE`].
     pub untouched: bool,
-    pub workers: Workers,
     /// Not cleared in the last [`EVERY`].
     pub rate_ok: bool,
 }
@@ -344,8 +326,6 @@ pub(crate) enum Block {
     NotReady,
     /// The input box holds a draft the user has not sent.
     Draft,
-    Workers,
-    Viewer,
     Rate,
 }
 
@@ -387,11 +367,6 @@ pub(crate) fn blocked(f: &Facts, by: Trigger) -> Option<Block> {
     }
     if !f.empty {
         return Some(Block::Draft);
-    }
-    match f.workers {
-        Workers::Running => return Some(Block::Workers),
-        Workers::Unknown => return Some(Block::Viewer),
-        Workers::None => {}
     }
     if auto && !f.rate_ok {
         return Some(Block::Rate);
@@ -440,24 +415,6 @@ pub(crate) fn input_empty(rows: &[&str]) -> bool {
             .all(|row| limits::strip(row).1.trim().is_empty())
 }
 
-fn workers(app: &App, s: &AiSession) -> Workers {
-    if !s.team {
-        return Workers::None;
-    }
-    match app.orch.get() {
-        Some(o) if o.serves(&s.root) => {
-            if o.role() == Role::Viewer {
-                return Workers::Unknown;
-            }
-            match o.tools() {
-                Some(t) if !t.live_agents().is_empty() => Workers::Running,
-                _ => Workers::None,
-            }
-        }
-        _ => Workers::None,
-    }
-}
-
 /// The facts of session `i` at `now`, and its screen rows when they were read (only once the
 /// cheap conditions hold).
 fn look(app: &App, i: usize, now: Instant) -> (Facts, Option<Vec<String>>) {
@@ -469,14 +426,13 @@ fn look(app: &App, i: usize, now: Instant) -> (Facts, Option<Vec<String>>) {
         // The session's own place (S8b): a session of an SSH workspace beside a local window
         // runs on its server and is never cleared from here.
         local: super::session_place(app, s).is_local(),
-        claude: s.tool == spawn::TEAM_TOOL,
+        claude: s.tool == "claude",
         running: s.running(),
         busy: tab.is_some_and(|t| t.clearing.is_some()) || s.switch.busy(),
         idle: w.quiet(now) && since(now, w.last_output(), IDLE),
         ready: false,
         empty: false,
         untouched: since(now, tab.and_then(|t| t.typed_at), IDLE),
-        workers: Workers::None,
         rate_ok: since(now, tab.and_then(|t| t.cleared), EVERY),
     };
     if !(f.local && f.claude && f.running && !f.busy) {
@@ -488,7 +444,6 @@ fn look(app: &App, i: usize, now: Instant) -> (Facts, Option<Vec<String>>) {
         f.empty = input_empty(&r);
         rows
     });
-    f.workers = workers(app, s);
     (f, rows)
 }
 
@@ -642,7 +597,6 @@ pub(crate) fn type_line(s: &mut AiSession, text: &str) -> bool {
 /// Reads and removes the hand-off file, then types `/clear`.
 fn take_and_clear(app: &mut App, i: usize, now: Instant, path: &Path) -> bool {
     let who = who(&app.ai.sessions[i]);
-    let team = app.ai.sessions[i].team;
     let serial = app.ai.sessions[i].serial;
     let text = take_handoff(path);
     if matches!(text, Err(Refusal::NotOwnFile | Refusal::TooBig)) {
@@ -662,7 +616,7 @@ fn take_and_clear(app: &mut App, i: usize, now: Instant, path: &Path) -> bool {
             return true;
         }
     };
-    start_clear(app, i, now, resume_line(&text, team))
+    start_clear(app, i, now, resume_line(&text))
 }
 
 /// Types `/clear` into session `i`; the resume `line` follows once its input box is back.
@@ -751,7 +705,7 @@ fn resume(app: &mut App, i: usize, now: Instant) -> bool {
 
 /// "AI: Clear Context Now" (`ai.clear_context`): clears the active claude session at once with
 /// its hand-off line, else the default line; the setting, idle time and the rate limit do not
-/// apply, claude's idle input box and (for a team leader) no running workers do.
+/// apply, claude's idle input box does.
 pub fn command(app: &mut App, _: CmdArgs) -> CmdResult {
     // place: local-only — the place table refuses `ai.clear_context` while an SSH place is
     // active, and a session of an SSH place is refused below (`Block::Remote`).
@@ -771,8 +725,6 @@ pub fn command(app: &mut App, _: CmdArgs) -> CmdResult {
         Some(Block::NotClaude) => Some(app.tf("auto_clear.cmd_not_claude", args)),
         Some(Block::Exited) => Some(app.tf("auto_clear.cmd_exited", args)),
         Some(Block::Busy) => Some(app.tf("auto_clear.cmd_busy", args)),
-        Some(Block::Workers) => Some(app.tf("auto_clear.cmd_workers", args)),
-        Some(Block::Viewer) => Some(app.tf("auto_clear.cmd_viewer", args)),
         Some(Block::Draft) => Some(app.tf("auto_clear.cmd_draft", args)),
         Some(_) => Some(app.tf("auto_clear.cmd_not_ready", args)),
     };
@@ -780,7 +732,6 @@ pub fn command(app: &mut App, _: CmdArgs) -> CmdResult {
         app.info(note);
         return Ok(());
     }
-    let team = app.ai.sessions[i].team;
     let path = app.ai.sessions[i]
         .tab
         .pid()
@@ -803,7 +754,7 @@ pub fn command(app: &mut App, _: CmdArgs) -> CmdResult {
         },
         _ => String::new(),
     };
-    start_clear(app, i, now, resume_line(&text, team));
+    start_clear(app, i, now, resume_line(&text));
     app.dirty = true;
     Ok(())
 }

@@ -100,20 +100,6 @@ language = "en"
 install_dir = "~/.vr-ide-server"
 helper_download = true
 
-# The ai-dev-team plugin every local Claude session loads (vr-ide keeps a clone and read-only
-# snapshots of it under its state folder).
-#   plugin_repo    https:// address (no credentials) or an absolute local path for plugin work
-#   plugin_branch  the branch followed, fast-forward only
-#   plugin_work    vr-ide's working clone for approved monitor proposals; "" = <state>/team/work,
-#                  else an absolute path
-#   disk_floor_gb  free GiB below which vr-ide cleans the team's own build output even while the
-#                  machine is busy or on battery
-[team]
-plugin_repo = "https://github.com/mvanvu/ai-dev-team"
-plugin_branch = "master"
-plugin_work = ""
-disk_floor_gb = 20
-
 # Disk cleanup. "auto" = preselected in the Disk Cleanup view, "ask" = listed unchecked, "off" =
 # never shown. Nothing outside the AI team's own build output is removed without your confirm
 # in that view; team (the team's merged worktrees and their build output) takes "auto" or "off"
@@ -123,6 +109,8 @@ disk_floor_gb = 20
 #   docker_age_days        dangling images and build cache older than this are offered
 #   target_age_days        a cargo target/ not built for this long is offered
 #   node_modules_age_days  a node_modules untouched for this long is offered
+#   disk_floor_gb          free GiB below which vr-ide cleans the team's own build output even
+#                          while the machine is busy or on battery
 [cleanup]
 team = "auto"
 docker_dangling = "auto"
@@ -142,6 +130,7 @@ code_roots = []
 docker_age_days = 7
 target_age_days = 14
 node_modules_age_days = 30
+disk_floor_gb = 20
 
 # AI agent CLIs of the AI panel (f12, ctrl+f12, /ai <tool>); only the ones found on PATH are
 # offered. A user file that sets ai_tools replaces this whole list.

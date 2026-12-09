@@ -298,8 +298,6 @@ pub struct App {
     pub places: crate::places::Places,
     /// The remote overlays and connect state ([`crate::remote`]).
     pub remote_ui: crate::remote::RemoteUi,
-    /// The team orchestrator (P2-0): started by the event loop tick, stopped on drop.
-    pub orch: crate::orch::runtime::Runtime,
     /// Disk cleanup engine (02_plan-cleanup.md): the team janitor and the registry entry.
     pub cleanup: crate::cleanup::Cleanup,
     /// The Disk Cleanup view (DC6) and its once-per-session low space notice.
@@ -425,7 +423,6 @@ impl App {
             newer_install: Default::default(),
             places: Default::default(),
             remote_ui: Default::default(),
-            orch: Default::default(),
             cleanup: Default::default(),
             cleanup_ui: Default::default(),
         }

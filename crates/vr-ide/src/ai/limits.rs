@@ -1791,16 +1791,7 @@ pub(crate) fn on_report(app: &mut App, i: usize) {
     let last = last.filter(|_| s.limit_watch.usage_recorded != windows);
     if let Some(last) = last {
         s.limit_watch.usage_recorded = windows;
-        // R1: the changed windows go into vr-ide's run log too, for the run report.
-        let sample = super::run_log::Event::Usage {
-            at: last.as_of,
-            tool: s.tool.clone(),
-            account: s.account.clone(),
-            five_hour: last.five_hour.map(|w| w.used_percentage),
-            seven_day: last.seven_day.map(|w| w.used_percentage),
-        };
         app.ai.state_writes.keep(&key, Record::Usage(last));
-        super::run_report::record(app, &sample);
     }
     if !works && !clear && last.is_none() {
         return;

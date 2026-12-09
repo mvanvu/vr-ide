@@ -59,7 +59,7 @@ pub trait Probes: Send + Sync {
     /// Pressure stall numbers; cpu falls back to the load per core when PSI is missing.
     fn psi(&self) -> Psi;
     fn battery(&self) -> Option<Battery>;
-    /// Whether a heavy-command slot (run-heavy.sh, `orch/heavy.rs`) is held now; None when
+    /// Whether a heavy-command slot (the ai-dev-team plugin's run-heavy.sh) is held now; None when
     /// /proc/locks cannot be read.
     fn heavy_busy(&self) -> Option<bool>;
 }
@@ -213,7 +213,7 @@ pub fn lock_line_matches(locks: &str, major: u32, minor: u32, ino: u64) -> bool 
 /// Highest slot number looked at: slots above it never exist in practice.
 pub const MAX_HEAVY_SLOTS: usize = 64;
 
-/// The slot lock files run-heavy.sh and `orch/heavy.rs` use: `AI_DEV_TEAM_LOCK`, else
+/// The slot lock files the plugin's run-heavy.sh uses: `AI_DEV_TEAM_LOCK`, else
 /// `$TMPDIR` (or /tmp) + `ai-dev-team-heavy.lock`, and `<lock>.N` above slot 1. Every possible
 /// slot is listed (the configured count needs `nproc` or git); a file that does not exist is a
 /// free slot.
@@ -237,7 +237,7 @@ pub fn heavy_lock_paths(env: impl Fn(&str) -> Option<String>) -> Vec<PathBuf> {
         .collect()
 }
 
-/// run-heavy.sh's lock file name (orch/heavy.rs `LOCK_NAME`; a test keeps them equal).
+/// run-heavy.sh's lock file name (a test keeps it equal).
 pub const HEAVY_LOCK_NAME: &str = "ai-dev-team-heavy.lock";
 
 /// How long [`Probes::psi`] readings are reused by the throttle.

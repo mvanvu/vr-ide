@@ -140,8 +140,8 @@ fn place_table_ai_account_words_are_local_only() {
     assert!(!local("usagex"));
 }
 
-/// R31 (review R25 note): every refused feature is named in Vietnamese too ("The team board"
-/// was shown in English in a vi window).
+/// R31 (review R25 note): every refused feature is named in Vietnamese too, never shown in
+/// English in a vi window.
 #[test]
 fn place_every_local_only_feature_is_translated() {
     let mut features: Vec<&str> = place_table::COMMANDS
@@ -160,7 +160,7 @@ fn place_every_local_only_feature_is_translated() {
         .collect();
     features.sort_unstable();
     features.dedup();
-    assert!(features.contains(&"The team board"), "{features:?}");
+    assert!(features.contains(&"Opening a local folder"), "{features:?}");
     for f in features {
         let vi = place::not_available(crate::i18n::Lang::Vi, f);
         assert!(!vi.contains(f), "{f}: no vi name ({vi})");
@@ -241,13 +241,6 @@ fn place_far_caller_guards_hold_in_a_remote_window() {
         "{}",
         notices(&app)
     );
-
-    // S10a2: the board is LOCAL's store and the window is LOCAL's; its far callers are LOCAL
-    // flows (a LOCAL session's restore, a LOCAL team agent's tab). With the SSH place active
-    // the command itself is refused by the place table (SEC-O13).
-    app.run_command("team.board", crate::commands::CmdArgs::None);
-    assert!(app.ai.board.is_none());
-    assert!(notices(&app).contains(&refused("The team board")));
 }
 
 /// S13c (S13b review m1): `/ws save` and the read of a recent workspace make their
@@ -588,108 +581,6 @@ fn place_remote_replace_open_refuses_the_project_replace() {
     );
 }
 
-/// P2-11 (SEC-O13): `team.board` reads the local store, so a remote window refuses it with the
-/// one notice and opens no view.
-#[test]
-fn place_remote_window_refuses_the_team_board() {
-    let dir = tempfile::tempdir().unwrap();
-    let (mut app, _server) = remote_app(dir.path());
-    assert!(app.run_command("team.board", CmdArgs::None));
-    assert!(!app.ran.iter().any(|n| n == "team.board"));
-    assert!(app.ai.board.is_none());
-    assert_eq!(
-        notices(&app).matches(&refused("The team board")).count(),
-        1,
-        "{}",
-        notices(&app)
-    );
-}
-
-/// M8 (AC-M14, SEC-M10): the Monitor view reads and the switch writes the local monitor store, so
-/// a remote window refuses both commands with the one notice, opens no view and touches no state
-/// folder; the direct entry points return first too.
-#[test]
-fn team_monitor_remote_window_refuses_view_and_toggle() {
-    for id in ["team.monitor", "team.monitor_toggle"] {
-        let dir = tempfile::tempdir().unwrap();
-        let state = tempfile::tempdir().unwrap();
-        let (mut app, _server) = remote_app(dir.path());
-        app.ai.mon_watch.set_state(state.path().to_path_buf());
-        assert!(app.run_command(id, CmdArgs::None));
-        assert!(!app.ran.iter().any(|n| n == id), "{id}");
-        assert!(app.ai.monitor.is_none(), "{id}");
-        assert_eq!(
-            notices(&app).matches(&refused("The team monitor")).count(),
-            1,
-            "{id}: {}",
-            notices(&app)
-        );
-        // The direct callers (restore, a stale view) return first as well.
-        crate::ai::monitor_tab::show(&mut app);
-        crate::ai::monitor_tab::toggle(&mut app);
-        assert!(app.ai.monitor.is_none(), "{id}");
-        assert!(
-            std::fs::read_dir(state.path()).unwrap().next().is_none(),
-            "{id}: the state folder was touched"
-        );
-    }
-    // A view left over from before the window turned remote closes at the next tick.
-    let dir = tempfile::tempdir().unwrap();
-    let (mut app, _server) = remote_app(dir.path());
-    app.ai.monitor = Some(crate::ai::monitor_tab::MonitorTab::new(
-        dir.path().to_path_buf(),
-    ));
-    assert!(crate::ai::monitor_tab::poll(
-        &mut app,
-        std::time::Instant::now()
-    ));
-    assert!(app.ai.monitor.is_none());
-}
-
-/// P2-17 (SEC-O13): `team.import_board` writes the local board store and `team.answer` reaches
-/// the local orchestrator's questions: a remote window refuses each with the one notice, and its
-/// key does the same.
-#[test]
-fn place_remote_window_refuses_team_import_board_and_team_answer() {
-    for id in ["team.import_board", "team.answer"] {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(dir.path().join(".ai-dev-team/workspace")).unwrap();
-        std::fs::write(
-            dir.path().join(".ai-dev-team/workspace/02_tasks.md"),
-            "# Tasks\n",
-        )
-        .unwrap();
-        let (mut app, _server) = remote_app(dir.path());
-        assert!(app.run_command(id, CmdArgs::None));
-        assert!(!app.ran.iter().any(|n| n == id), "{id}");
-        assert!(app.dialog.is_none(), "{id}");
-        assert_eq!(
-            notices(&app).matches(&refused("The team board")).count(),
-            1,
-            "{id}: {}",
-            notices(&app)
-        );
-        assert!(
-            !dir.path()
-                .join(".ai-dev-team/workspace/board-main.json")
-                .exists()
-        );
-    }
-    let dir = tempfile::tempdir().unwrap();
-    let (mut app, _server) = remote_app(dir.path());
-    app.handle_key(crossterm::event::KeyEvent::new(
-        KeyCode::F(11),
-        crossterm::event::KeyModifiers::CONTROL,
-    ));
-    assert!(!app.ran.iter().any(|n| n == "team.import_board"));
-    assert_eq!(
-        notices(&app).matches(&refused("The team board")).count(),
-        1,
-        "{}",
-        notices(&app)
-    );
-}
-
 // ---- S2: the places of the window -----------------------------------------------------------
 
 use crate::app::Focus;
@@ -769,9 +660,6 @@ fn place_allows_follows_the_active_place() {
     assert_eq!(app.active_place(), id);
     assert!(!app.place_allows(place_table::LOCAL_FOLDER));
     assert!(notices(&app).contains(&refused("Opening a local folder")));
-    assert!(app.run_command("team.agent", CmdArgs::None));
-    assert!(app.ai.board.is_none());
-    assert!(notices(&app).contains(&refused("The team agent view")));
     app.notices.clear();
     app.terminal.active = 1;
     assert_eq!(app.active_place(), PlaceId::LOCAL);
@@ -1022,24 +910,6 @@ impl Server {
         let live = app.places.ssh(id).and_then(|s| s.live());
         live.expect("a live place").remote.info().host.clone()
     }
-}
-
-/// P2-13 (SEC-O13): `team.agent` reads local runs only, so a remote window refuses it too.
-#[test]
-fn place_remote_window_refuses_the_team_agent_view() {
-    let dir = tempfile::tempdir().unwrap();
-    let (mut app, _server) = remote_app(dir.path());
-    assert!(app.run_command("team.agent", CmdArgs::None));
-    assert!(!app.ran.iter().any(|n| n == "team.agent"));
-    assert!(app.ai.board.is_none());
-    assert_eq!(
-        notices(&app)
-            .matches(&refused("The team agent view"))
-            .count(),
-        1,
-        "{}",
-        notices(&app)
-    );
 }
 
 /// AC-S1: the guard follows the focused file's place, both ways; no server-only rule exists.

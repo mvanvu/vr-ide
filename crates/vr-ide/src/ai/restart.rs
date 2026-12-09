@@ -127,19 +127,8 @@ pub fn tick(app: &mut App, now: Instant) -> bool {
     dirty
 }
 
-/// Starts session `i`'s tool again in its tab on its conversation (the run has exited): a local
-/// claude tab after its snapshot check, as Enter does.
+/// Starts session `i`'s tool again in its tab on its conversation (the run has exited), as
+/// Enter does.
 pub(crate) fn start_again(app: &mut App, i: usize) {
-    let s = &app.ai.sessions[i];
-    let (team, serial, tool) = (s.team, s.serial, s.tool.clone());
-    if !super::team_start::needs_check(app, &tool, team) {
-        super::restart_in(app, i, super::spawn::Kind::Ordinary);
-        return;
-    }
-    if super::team_start::waits_for(app, serial) {
-        return;
-    }
-    if let Err(e) = super::team_start::check(app, super::team_start::Then::Restart { serial }) {
-        app.error(e);
-    }
+    super::restart_in(app, i);
 }

@@ -18,7 +18,7 @@ use super::{
     decide, for_session, glob_match, grantable, outside_text, own_folders, parse, read_roots,
     render,
 };
-use crate::ai::spawn::{Kind, StartMode};
+use crate::ai::spawn::StartMode;
 use crate::ai_tests::{WAIT, ai_app, pass, script, tool};
 use crate::app::App;
 
@@ -1707,7 +1707,7 @@ fn a_restart_gets_the_roots_open_now() {
     let c = e.add("c");
     e.app.ai.sessions[0].tab.hang_up();
     crate::ai_tests::wait_exit(&e.app, 0);
-    crate::ai::restart_in(&mut e.app, 0, Kind::Ordinary);
+    crate::ai::restart_in(&mut e.app, 0);
     let second = &e.starts(2)[1];
     assert_eq!(
         second.argv[..4],

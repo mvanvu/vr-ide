@@ -373,8 +373,8 @@ While an SSH place is the active one these say "<feature> is not available in an
 yet" (or the feature's own note); with the local place active they work as always:
 
 - replace in files and replace in a folder;
-- AI changes review, AI accounts, usage, limits and switching, and AI session history; the AI
-  team (`/team`), its board, agent view and monitor; clearing an AI session's context;
+- AI changes review, AI accounts, usage, limits and switching, and AI session history; clearing
+  an AI session's context;
 - opening local folders, local workspace files, local recent files or recent workspaces, saving a
   workspace file;
 - editing `settings.toml` and `keymap.toml`, and the key table;

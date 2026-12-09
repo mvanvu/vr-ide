@@ -38,8 +38,8 @@ Contents: [Requirements](#requirements) · [Install](#install) · [Quick start](
   each, with a root picker when the window holds several folders (`ctrl+f12`); several accounts,
   their usage kept current from every vr-ide session and window (with an `as of` time when a
   reading is old), `Remove account…` that skips accounts in use, switching
-  account at a limit, auto-clear of context, agent notifications; `ctrl+click` on links; the
-  plugin's hang-up and back shortcuts ([AI panel](#ai-panel), [Dev team](#dev-team)).
+  account at a limit, auto-clear of context, agent notifications; `ctrl+click` on links
+  ([AI panel](#ai-panel)).
 - **SSH places:** one window with LOCAL and several servers, each with its own link; files,
   explorer, search, terminal and AI follow the active place; copy between places is refused; local-only
   features are locked in an SSH place; recent servers; Forget SSH Target ([SSH sessions](#ssh-sessions),
@@ -52,9 +52,6 @@ Contents: [Requirements](#requirements) · [Install](#install) · [Quick start](
   [Starting without a folder](#starting-without-a-folder)).
 - **Disk Cleanup:** sizes before, **Clean all** with one confirm and its total, freed size after
   ([Disk Cleanup](#disk-cleanup)).
-- **Dev team** (the ai-dev-team plugin): `/team`, also in a plain claude tab; the board and agent
-  views; the team monitor with an ON/OFF notice and one pull request per team run
-  ([Dev team](#dev-team)).
 - **Safety:** the AI accounts folder is kept out of open, Go to File, search, the explorer and
   links ([Safety model](#safety-model)).
 - **Not yet:** LSP ([Scope and roadmap](#scope-and-roadmap)).
@@ -957,16 +954,13 @@ vr-ide, once the session is idle:
    user or a file over 1 KiB is removed and not used, with a notice);
 2. types `/clear` and Enter;
 3. waits for claude's input box (up to 30 seconds), then types the resume line (one line, control
-   characters dropped; an empty file gives `Continue the work from where you left off.`, for a
-   team leader `Read .ai-dev-team/workspace/02_tasks.md and continue the run from its hand-off line.`)
-   and Enter;
+   characters dropped; an empty file gives `Continue the work from where you left off.`) and Enter;
 4. shows one notice: `claude@work: context cleared and resumed`.
 
 Idle means: no output for 20 seconds, claude's idle input box on screen (not a trust, login or
 permission question, not scrolled back), you typed, pasted or clicked nothing in that tab for 20
-seconds, no account switch under way, and for a team leader no native workers running (a team run
-by another vr-ide is left alone). A tab is cleared at most once in 10 minutes. Typing into the tab
-after `/clear` leaves the resume line to you.
+seconds, and no account switch under way. A tab is cleared at most once in 10 minutes. Typing
+into the tab after `/clear` leaves the resume line to you.
 
 Context fill: when claude's own indicator (`Context left until auto-compact: 9%`, `Context low
 (9% remaining)`) shows `ai_auto_clear_context_left` percent or less (15 by default, 0 never asks)
@@ -976,8 +970,7 @@ there. No hand-off within 15 minutes: one notice, nothing else.
 
 - `ai_auto_clear = false` in `settings.toml` turns the automatic clear off; "AI: Clear Context
   Now" (`shift+f6`, also from a focused AI session) still clears the active claude session at once
-  with its hand-off line (or the default line), when claude is at its input box and no team
-  workers run.
+  with its hand-off line (or the default line), when claude is at its input box.
 - Local windows only: an SSH workspace's sessions run on the server, get no `VR_IDE_HANDOFF` and
   are never cleared from here; the command is refused there.
 - Hand-off files of ended runs are removed when the run ends, and those of ended vr-ide
@@ -997,8 +990,8 @@ command (Bash, PowerShell, Monitor):
   (unless it lies in their start folder); nothing else changes and no session is restarted.
 - Reads are never refused, anywhere.
 - Writes into vr-ide's config folder are refused, also when it lies in a writable folder.
-- Edits under a `.claude/` folder always ask (the team's `.claude/worktrees/<name>/` folders
-  count as ordinary folders).
+- Edits under a `.claude/` folder always ask (`.claude/worktrees/<name>/` folders, where agents
+  keep their worktrees, count as ordinary folders).
 - A path is checked as written, with `..` folded and with every link followed; a writable folder
   is taken as it was when vr-ide first saw it, so replacing it with a link later gains nothing.
 - For a shell command the hook works out what it writes, and only for the programs it knows:
@@ -1056,7 +1049,6 @@ command (Bash, PowerShell, Monitor):
   `versions/` folder, sessions start without it and vr-ide says so once.
 - If the hook cannot read its input (or, for a write or a shell command, the folder list),
   panics, or has not answered within 5 seconds, it refuses the call.
-- The native team leader never gets it: its allow list holds only the team tools.
 - `ai_edit_all_workspaces = false` in `settings.toml` turns all of this off for new sessions.
 - SSH workspace sessions are never changed.
 
@@ -1069,7 +1061,8 @@ from codex's files). This replaces your own `notify` setting from `~/.codex/conf
 sessions vr-ide starts. What follows from it:
 
 - The id is known only once codex finished its first answer in that run; a limit before that
-  gives the limit notice and `codex@work: session id not known; not switching accounts`.
+  still switches to the next account, with a new conversation there: the switch notice ends
+  `; new conversation, the old one stays on codex@work`.
 - A turn whose text is larger than 128 KiB (a big paste) reports no id: Linux does not let codex
   pass that much to vr-ide in one argument. Any smaller turn before or after it does.
 - Enter on an exited codex tab resumes its conversation by id even when you quit before codex
@@ -1321,50 +1314,19 @@ with your terminal's own paste shortcut (bracketed paste is supported).
 
 ## Dev team
 
-vr-ide includes a dev team: Claude Code agents (leader, developer, reviewer, QC, monitor) that
-plan, build, review and test a feature in your project. Start it with `/team` (`/team @account` to pick the account;
-the command palette does not list the Team commands; `/team board` opens the board, `/team monitor` the Monitor view). It needs the `claude`
-tool. With the AI panel focused on a plain local claude session (not a team, no team tab running
-in its folder, and `/team` naming no other account), Start Team makes no new tab: that session
-becomes the team leader. vr-ide ends the run, waits for the session to be idle, restarts the same
-tab on the same account and conversation (`--resume`) as a team run and types
-`/ai-dev-team:dev-team` into it once its input box shows; a notice asks you to type it yourself if
-it cannot be typed. Otherwise a new team tab opens as before. The team is the ai-dev-team Claude Code plugin: nothing is installed by you, vr-ide pulls it
-from its repository (settings `team.plugin_repo` and `team.plugin_branch`), checks it and gives each
-local `claude` session a read-only snapshot of it; a team run keeps the snapshot it started with,
-and a newer commit applies to the next run. Offline, sessions keep the last snapshot; before the
-first download an ordinary session starts without the plugin and the team does not start. A copy
-of the plugin installed in your Claude account is turned off in the sessions vr-ide starts (vr-ide's
-copy wins; the account's files are never changed). Sessions on an SSH server get no plugin. The
-team works on every vr-ide AI account. Local windows only; the native part is Linux only. The
-team's project state lives in `.ai-dev-team/`; a folder from an earlier vr-ide version is moved
-there once when the team starts. In a project with a `.ai-dev-team/` folder vr-ide also runs
-the team natively: the task board (JSON, rendered to markdown), scheduling, task worktrees and
-gated fast-forward merges, heavy-command slots shared with `run-heavy.sh`, headless workers, a
-team-wide account switch on a usage limit, and a Board tab and Agent tab (`Team: Show Board`,
-`Team: Show Agent`). Without it, or in a second vr-ide on the same repo, the team works as
-before. Details: [docs/team.md](docs/team.md).
+The AI dev team is the ai-dev-team Claude Code plugin: install it in claude and run it there
+(`/ai-dev-team:dev-team`). vr-ide has no team feature of its own: no `/team` commands, board,
+agent or monitor views, plugin download or hang-up shortcuts; its claude sessions are ordinary
+sessions, which load the plugins your Claude account has installed.
 
-The team monitor is vr-ide's own and is off until you switch it on with `/team monitor on` (`/team monitor off` switches it off)
-(it needs the native team; local windows only, refused in an SSH window). Each switch shows a
-notice, `Team monitor: ON (it scans while the team works)` or `Team monitor: OFF`, and while it is on the right end of the status
-bar shows `Monitor ON` (`MON` in a narrow bar). While it is on, vr-ide
-watches the run, decides itself when to scan (at most 4 scans an hour, never ahead of a waiting
-review) and gives a read-only model one sanitized digest to judge. The model's findings are
-checked by code; a run-fix reaches the team leader only as marked untrusted data, and one that
-would rewrite history, delete, push, use the network or change settings is shown to you instead.
-Rule changes it proposes (to the plugin's `skills/` and `agents/` Markdown) appear in **Team: Show
-Monitor** as a diff vr-ide rendered itself. While the monitor is on, each accepted text change is
-committed, checked and pushed to one pull request per team run on the plugin repository (never
-to its branch, never forced; without push access the commits stay local with the `git push` /
-`gh pr create` commands to run, see [docs/team.md](docs/team.md)), where you review and merge it; `r` there reverts it on the pull request, and `d`
-keeps it as a user-level override the next team leader gets instead. A proposal that changes
-code becomes a task on the board. `r` on a waiting proposal rejects it with a reason. vr-ide has
-no away mode, so nothing answers or approves for you; hang-up mode belongs to the plugin, and
-`/team hangs-up`
-and `/team iam-back` only type the plugin's command into the active claude tab on this machine
-(nothing is typed over a draft or a dialog). Details: [The team
-monitor](docs/team.md#the-team-monitor).
+The first start of a vr-ide without the team feature removes, once, the team data that earlier
+versions kept in vr-ide's state folder: `~/.local/state/vr-ide/team` (the plugin copies, run
+records, monitor data) and `~/.local/state/vr-ide/ai-run-log`. Nothing else is touched (never an
+AI account, never anything outside the state folder), no link is followed, and one notice lists
+what was removed. If something cannot be removed, a notice says why and the next start tries
+again. Disk Cleanup still removes what the plugin's team leaves in your projects
+([Disk Cleanup](#disk-cleanup)).
+
 
 ## Window and terminal
 
@@ -1578,7 +1540,6 @@ Built now:
 - Git: gutter, branch, inline blame and the blame column ([Git](#git)).
 - SSH places: a remote workspace next to the local folders ([Remote workspace over SSH](#remote-workspace-over-ssh)).
 - [Disk Cleanup](#disk-cleanup).
-- The dev team and its monitor ([Dev team](#dev-team)).
 
 Not yet:
 

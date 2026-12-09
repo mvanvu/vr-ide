@@ -15,7 +15,7 @@ use crate::cleanup::cat::{ToolEnv, view_categories};
 use crate::cleanup::probe::{Psi, RealClock};
 use crate::cleanup::tests::FakeProbes;
 use crate::cleanup::{Ctx, DIR, SCAN_BOX};
-use crate::orch::watchdog::Watchdog;
+use crate::supervise::watchdog::Watchdog;
 
 // ---- fixtures -------------------------------------------------------------------------------
 

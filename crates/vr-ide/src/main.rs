@@ -47,13 +47,9 @@ fn main() -> Result<()> {
     if let Some((report, payload)) = cli::ai_codex_notify(&args) {
         std::process::exit(vr_ide::ai::usage::run_codex_notify(&report, &payload));
     }
-    // The supervision shim vr-ide puts in front of heavy and worker children (SEC-O8).
+    // The supervision shim vr-ide puts in front of the children it supervises (SEC-O8).
     if let Some(rest) = cli::orch_shim(&args) {
-        std::process::exit(vr_ide::orch::shim::main(rest));
-    }
-    // The team MCP bridge claude runs as its `vr-ide-team` server: stdio relayed to the socket.
-    if let Some(socket) = cli::mcp_bridge(&args) {
-        std::process::exit(vr_ide::orch::mcp::bridge_main(&socket));
+        std::process::exit(vr_ide::supervise::shim::main(rest));
     }
     match cli::desktop_action(&args) {
         Ok(Some(action)) => {
@@ -171,9 +167,9 @@ fn main() -> Result<()> {
         vr_ide::theme::ColorDepth::use_true_color();
     }
     recovery::install_panic_hook(vr_config::state_dir().join("recovery"), restore_if_entered);
-    // SEC-T7: old team copies go only at start, on a detached thread (start never waits on
-    // its /proc scan); a copy named in a running process's `--plugin-dir` stays.
-    drop(vr_ide::ai::team::cleanup_at_start(&vr_config::state_dir()));
+    // D-WS2-47: the ai-dev-team data of older versions goes once, before any session starts;
+    // its notice is shown once the app is up.
+    let team_data = vr_ide::team_data::run(&vr_config::state_dir());
     // A5: a launch without a terminal (the desktop icon) has the session's PATH; the login
     // shell's is read meanwhile, for the agents. A terminal launch, the window process it
     // detached included (W1 detaches only from a terminal), keeps the terminal's PATH.
@@ -214,6 +210,7 @@ fn main() -> Result<()> {
     for n in notices {
         app.warn(n.message(app.lang()));
     }
+    vr_ide::team_data::notify(&mut app, &vr_config::state_dir(), &team_data);
     app.start_watcher();
     if let Some(restore) = restore {
         session::restore(&mut app, restore);

@@ -5,8 +5,9 @@
 //! ever go to the group of a pid this watchdog spawned and still tracks: there is no API that takes
 //! a raw pid or a process name. A tracked child stays a zombie (it is observed with `WNOWAIT`)
 //! until it has been untracked, so its group id cannot be reused by another process while a signal
-//! may still be sent to it. PDEATHSIG reaches the leader only, so heavy and worker commands are
-//! built with [`Watchdog::command`], which puts the supervision shim ([`super::shim`]) in front.
+//! may still be sent to it. PDEATHSIG reaches the leader only, so commands with children of
+//! their own are built with [`Watchdog::command`], which puts the supervision shim
+//! ([`super::shim`]) in front.
 
 use std::collections::HashMap;
 use std::ffi::OsString;
@@ -682,7 +683,7 @@ pub(crate) mod tests {
             .args([
                 "--ignored",
                 "--exact",
-                "orch::watchdog::tests::helper_parent",
+                "supervise::watchdog::tests::helper_parent",
                 "--nocapture",
                 "--test-threads=1",
             ])

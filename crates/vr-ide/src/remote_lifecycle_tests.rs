@@ -1229,7 +1229,6 @@ fn closing_a_place_ends_its_ai_sessions_picker_and_pending_add_only() {
             tool: "claude".into(),
             account: None,
             picked: PathBuf::from("/home/bob/other"),
-            team: false,
             place,
         }
     }

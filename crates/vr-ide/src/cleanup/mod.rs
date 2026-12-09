@@ -39,7 +39,7 @@ use std::time::{Duration, Instant};
 use vr_config::{CleanupMode, CleanupSettings};
 
 use crate::app::App;
-use crate::orch::watchdog::Watchdog;
+use crate::supervise::watchdog::Watchdog;
 use probe::{Clock, Probes, RealClock, SysProbes};
 use throttle::Throttle;
 
@@ -140,7 +140,7 @@ pub struct Ctx {
     /// When the UI thread last saw input before the pass started.
     pub last_input: Option<Instant>,
     pub settings: CleanupSettings,
-    /// `team.disk_floor_gb` in bytes.
+    /// `cleanup.disk_floor_gb` in bytes.
     pub floor: u64,
     /// This window's local roots (other windows' come from the registry).
     pub roots: Vec<PathBuf>,
@@ -511,7 +511,7 @@ pub fn tick(app: &mut App, now: Instant) -> bool {
     let input = app.input_count;
     let roots = local_roots(app);
     let settings = app.settings.cleanup.clone();
-    let floor = app.settings.team.disk_floor_gb.saturating_mul(GIB);
+    let floor = app.settings.cleanup.disk_floor_gb.saturating_mul(GIB);
     app.cleanup.finish(now);
     let shown = show_notice(app);
     let c = &mut app.cleanup;

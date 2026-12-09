@@ -43,7 +43,7 @@ use crate::cleanup::probe::{Clock, Probes};
 use crate::cleanup::throttle::{Flow, Gate};
 use crate::cleanup::{self as engine, Ctx, fsx, lock, log, prio};
 use crate::i18n::{self, Lang};
-use crate::orch::watchdog::Watchdog;
+use crate::supervise::watchdog::Watchdog;
 use crate::ui::dialog::{ConfirmDialog, DialogWidget};
 
 /// The command id (palette "Disk Cleanup…", the welcome button; no default key, USER-5).
@@ -622,7 +622,7 @@ fn pass_ctx(app: &App, view: &View, stop: &Arc<AtomicBool>) -> Option<Ctx> {
         stop: Arc::clone(stop),
         last_input: None,
         settings: app.settings.cleanup.clone(),
-        floor: app.settings.team.disk_floor_gb.saturating_mul(1 << 30),
+        floor: app.settings.cleanup.disk_floor_gb.saturating_mul(1 << 30),
         roots,
         dog: Watchdog::new(),
         recheck: false,
@@ -1135,7 +1135,7 @@ fn summary(lang: Lang, view: &View, log: &std::path::Path) -> (String, bool) {
 }
 
 /// One info notice per session when LOCAL's free space (the welcome monitor's reading) is
-/// below `team.disk_floor_gb` (02_plan-cleanup.md §3). Windows without a state folder (tests)
+/// below `cleanup.disk_floor_gb` (02_plan-cleanup.md §3). Windows without a state folder (tests)
 /// keep quiet, like the engine.
 fn floor_notice(app: &mut App) {
     if app.cleanup_ui.floor_noticed || app.ai.state_dir.is_none() || !app.active_place().is_local()
@@ -1145,7 +1145,7 @@ fn floor_notice(app: &mut App) {
     let Some(free) = app.monitor.reading.disk.as_ref().map(|d| d.free) else {
         return;
     };
-    let floor_gb = app.settings.team.disk_floor_gb;
+    let floor_gb = app.settings.cleanup.disk_floor_gb;
     if free >= floor_gb.saturating_mul(1 << 30) {
         return;
     }

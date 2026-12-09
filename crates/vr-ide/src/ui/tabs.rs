@@ -54,10 +54,30 @@ fn place_tags(app: &App) -> Vec<Option<String>> {
 /// (SEC-S8) made visible and cut to [`TAG_WIDTH`] cells with `…`; `None` for LOCAL.
 pub(crate) fn place_tag_text(app: &App, place: vr_core::place::PlaceId) -> Option<String> {
     let shown = crate::commands::search::place_target(app, place)?;
-    Some(format!(
-        "{}:",
-        crate::ui::orch_board::truncate(&shown, TAG_WIDTH - 1)
-    ))
+    Some(format!("{}:", truncate(&shown, TAG_WIDTH - 1)))
+}
+
+/// `s` cut to at most `w` cells, `…` marking a cut.
+pub fn truncate(s: &str, w: usize) -> String {
+    let width_of = |s: &str| Span::raw(s).width();
+    if width_of(s) <= w {
+        return s.to_string();
+    }
+    if w == 0 {
+        return String::new();
+    }
+    let mut out = String::new();
+    let mut used = 0;
+    for c in s.chars() {
+        let cw = width_of(&*c.encode_utf8(&mut [0; 4]));
+        if used + cw + 1 > w {
+            break;
+        }
+        out.push(c);
+        used += cw;
+    }
+    out.push('…');
+    out
 }
 
 /// The pieces of tab `i`'s label with their styles; `tag` from [`place_tags`].

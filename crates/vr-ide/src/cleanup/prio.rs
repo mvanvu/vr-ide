@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::sync::mpsc::RecvTimeoutError;
 use std::time::{Duration, Instant};
 
-use crate::orch::watchdog::{Exit, Shimmed, SpawnOpts, Watchdog};
+use crate::supervise::watchdog::{Exit, Shimmed, SpawnOpts, Watchdog};
 
 /// SIGTERM → SIGKILL for a cleanup child (02_plan-cleanup.md §1, time limits).
 pub const TERM_GRACE: Duration = Duration::from_secs(3);

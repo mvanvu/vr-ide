@@ -11,7 +11,6 @@ use super::*;
 use crate::ai::spawn::StartMode;
 use crate::ai_tests::{WAIT, ai_app, canonical, pass, press, script, tool, wait_for};
 use crate::app::Focus;
-use crate::orch::runtime::{Paths, Runtime};
 
 /// A claude for auto-clear: writes `$VR_IDE_HANDOFF` to `handoff_env`, shows its idle input box,
 /// logs every line it is sent (and, on `/clear`, whether the hand-off file was still there),
@@ -204,7 +203,6 @@ fn facts() -> Facts {
         ready: true,
         empty: true,
         untouched: true,
-        workers: Workers::None,
         rate_ok: true,
     }
 }
@@ -227,8 +225,6 @@ fn every_false_condition_blocks() {
         (|f| f.untouched = false, Block::Typing, false),
         (|f| f.ready = false, Block::NotReady, true),
         (|f| f.empty = false, Block::Draft, true),
-        (|f| f.workers = Workers::Running, Block::Workers, true),
-        (|f| f.workers = Workers::Unknown, Block::Viewer, true),
         (|f| f.rate_ok = false, Block::Rate, false),
     ];
     for (set, want, also_now) in cases {
@@ -245,21 +241,19 @@ fn every_false_condition_blocks() {
 }
 
 /// The resume line: one line, control and direction-changing characters dropped, spaces
-/// collapsed; empty: the default line (the team one for a leader).
+/// collapsed; empty: the default line.
 #[test]
 fn the_resume_line_is_one_clean_line() {
     assert_eq!(
-        resume_line("  Read the plan\nthen\tgo on\r\n", false),
+        resume_line("  Read the plan\nthen\tgo on\r\n"),
         "Read the plan then go on"
     );
     assert_eq!(
-        resume_line("a\u{1b}[2Jb\u{7}c\u{202e}d\u{0}e", false),
+        resume_line("a\u{1b}[2Jb\u{7}c\u{202e}d\u{0}e"),
         "a [2Jb c d e"
     );
-    assert_eq!(resume_line("", false), DEFAULT_RESUME);
-    assert_eq!(resume_line(" \n\t\u{1b}", false), DEFAULT_RESUME);
-    assert_eq!(resume_line("", true), TEAM_RESUME);
-    assert_eq!(resume_line("go", true), "go");
+    assert_eq!(resume_line(""), DEFAULT_RESUME);
+    assert_eq!(resume_line(" \n\t\u{1b}"), DEFAULT_RESUME);
 }
 
 fn rows(text: &str) -> Vec<&str> {
@@ -664,110 +658,6 @@ fn the_command_needs_the_input_box() {
         e.notices()
     );
     assert_eq!(e.logged(1), ["got busy"]);
-}
-
-/// A team leader whose team another vr-ide runs is not cleared from here: its workers are not
-/// known.
-#[test]
-fn a_viewer_leader_is_refused() {
-    let mut e = Env::new();
-    std::fs::create_dir(e.d.path().join(".ai-dev-team")).unwrap();
-    let _other = crate::orch::store::OrchestratorLock::try_acquire(e.d.path())
-        .unwrap()
-        .expect("the other vr-ide's lock");
-    e.app.orch = Runtime::for_test(Paths {
-        run_dir: e.d.path().join("run"),
-        log_dir: e.d.path().join("logs"),
-        state_dir: e.d.path().join("orch-state"),
-    });
-    let i = e.open();
-    e.app.ai.sessions[i].team = true;
-    assert_eq!(workers(&e.app, &e.app.ai.sessions[i]), Workers::Unknown);
-    let path = e.handoff(i);
-    std::fs::write(&path, "go").unwrap();
-    e.idle();
-    assert!(path.exists(), "the hand-off waits");
-    wait_for(&e.app, i, |s| s.contains('\u{276f}'));
-    e.app.run_command("ai.clear_context", CmdArgs::None);
-    assert!(
-        e.notices()
-            .iter()
-            .any(|n| n.contains("another vr-ide runs this team")),
-        "{:?}",
-        e.notices()
-    );
-    assert!(e.log().is_empty());
-    // An ordinary session in the same repo is not a leader: its workers are none.
-    e.app.ai.sessions[i].team = false;
-    assert_eq!(workers(&e.app, &e.app.ai.sessions[i]), Workers::None);
-}
-
-/// The orchestrating vr-ide with no worker running lets its leader be cleared.
-#[test]
-fn an_orchestrator_leader_without_workers_is_cleared() {
-    let mut e = Env::new();
-    std::fs::create_dir(e.d.path().join(".ai-dev-team")).unwrap();
-    e.app.orch = Runtime::for_test(Paths {
-        run_dir: e.d.path().join("run"),
-        log_dir: e.d.path().join("logs"),
-        state_dir: e.d.path().join("orch-state"),
-    });
-    let i = e.open();
-    e.app.ai.sessions[i].team = true;
-    assert_eq!(workers(&e.app, &e.app.ai.sessions[i]), Workers::None);
-    e.idle();
-    std::fs::write(e.handoff(i), "").unwrap();
-    e.step(1_100);
-    e.finish_clear(i, TEAM_RESUME);
-}
-
-/// A native worker running for the leader's team (in the orchestrator's own book, read through
-/// `live_agents`) keeps the hand-off waiting and refuses the command; once it ended the leader
-/// is cleared.
-#[test]
-fn a_leader_with_a_running_worker_waits() {
-    let mut e = Env::new();
-    std::fs::create_dir(e.d.path().join(".ai-dev-team")).unwrap();
-    e.app.orch = Runtime::for_test(Paths {
-        run_dir: e.d.path().join("run"),
-        log_dir: e.d.path().join("logs"),
-        state_dir: e.d.path().join("orch-state"),
-    });
-    let i = e.open();
-    let serial = e.app.ai.sessions[i].serial;
-    e.app.ai.sessions[i].team = true;
-    let tools = e
-        .app
-        .orch
-        .get()
-        .and_then(|o| o.tools().cloned())
-        .expect("the orchestrator's tools");
-    tools.add_live_for_test("T1");
-    assert_eq!(workers(&e.app, &e.app.ai.sessions[i]), Workers::Running);
-    // An ordinary session in the same repo is not held by the team's workers.
-    e.app.ai.sessions[i].team = false;
-    assert_eq!(workers(&e.app, &e.app.ai.sessions[i]), Workers::None);
-    e.app.ai.sessions[i].team = true;
-
-    let path = e.handoff(i);
-    std::fs::write(&path, "go on").unwrap();
-    e.idle();
-    e.idle();
-    assert!(!e.app.ai.auto_clear.clearing(serial));
-    assert!(path.exists(), "the hand-off waits for the workers");
-    e.app.run_command("ai.clear_context", CmdArgs::None);
-    assert!(
-        e.notices()
-            .iter()
-            .any(|n| n.contains("the team still has workers running")),
-        "{:?}",
-        e.notices()
-    );
-    assert!(e.log().is_empty(), "nothing typed");
-
-    tools.clear_live_for_test();
-    e.step(1_100);
-    e.finish_clear(i, "go on");
 }
 
 /// claude's input box: empty, or holding a draft the user has not sent (one or more rows).

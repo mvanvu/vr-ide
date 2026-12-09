@@ -295,8 +295,7 @@ impl Session {
             state: Some(state.clone()),
             config: None,
         };
-        let files =
-            usage::prepare_claude_granted(&state, Path::new(BIN), &[], &[], Some(&grant)).unwrap();
+        let files = usage::prepare_claude_granted(&state, Path::new(BIN), Some(&grant)).unwrap();
         let settings = serde_json::from_slice(&std::fs::read(&files.settings).unwrap()).unwrap();
         Session {
             _tmp: tmp,
@@ -640,7 +639,7 @@ fn no_grant_gives_none_of_it() {
         .mode(0o700)
         .create(&state)
         .unwrap();
-    let files = usage::prepare_claude_granted(&state, Path::new(BIN), &[], &[], None).unwrap();
+    let files = usage::prepare_claude_granted(&state, Path::new(BIN), None).unwrap();
     assert!(files.roots.is_none() && !files.grant_failed);
     assert_eq!(files.args.len(), 2, "--settings <file> only");
     let v: Value = serde_json::from_slice(&std::fs::read(&files.settings).unwrap()).unwrap();
@@ -674,8 +673,7 @@ fn granted(
         state: Some(state.to_path_buf()),
         config: config.map(Path::to_path_buf),
     };
-    let files =
-        usage::prepare_claude_granted(state, Path::new(BIN), &[], &[], Some(&grant)).unwrap();
+    let files = usage::prepare_claude_granted(state, Path::new(BIN), Some(&grant)).unwrap();
     let settings: Value = serde_json::from_slice(&std::fs::read(&files.settings).unwrap()).unwrap();
     let pre = settings["hooks"]["PreToolUse"].as_array().unwrap();
     let ours = pre.iter().find(|e| e["matcher"] == MATCHER).unwrap();

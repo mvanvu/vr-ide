@@ -991,12 +991,6 @@ pub struct SessionFiles {
     /// A grant was asked for and its roots file could not be made: the session starts
     /// without it.
     pub grant_failed: bool,
-    /// A native leader's overrides snapshot (M7b, AC-M12), the one file its settings allow it
-    /// to read; removed with the session's other files.
-    pub overrides: Option<crate::orch::mon_override::SnapshotFile>,
-    /// The run is a team run ("AI: Start Team", `--plugin-dir <snapshot>`): a typed
-    /// `/ai-dev-team:update` in it is vr-ide's own update (AW-4).
-    pub team_run: bool,
 }
 
 impl Drop for SessionFiles {
@@ -1028,127 +1022,33 @@ enum Channel {
 /// in it naming `exe` as the statusLine helper. `exe` must be an absolute, existing regular
 /// file, not one replaced since start (` (deleted)`).
 pub fn prepare(state: &Path, exe: &Path) -> Result<SessionFiles, &'static str> {
-    prepare_claude(state, exe, &[], &[])
+    prepare_claude_granted(state, exe, None)
 }
 
-/// [`prepare`] for a claude session, the one settings file vr-ide writes for it:
-/// - a team leader with the native tools (P2-9, SEC-O9) also allows exactly `allow`
-///   (`permissions.allow`), written by code, never from settings;
-/// - `plugins_off` (D118-6, AC-T9): the account's own ai-dev-team installs
-///   (`ai-dev-team@<marketplace>`), each written `false` in `enabledPlugins` so only vr-ide's
-///   `--plugin-dir` copy loads. A key of another shape is left out: one invalid value makes
-///   claude ignore the whole file (P4-S1 (b)).
-pub fn prepare_claude(
-    state: &Path,
-    exe: &Path,
-    allow: &[&str],
-    plugins_off: &[String],
-) -> Result<SessionFiles, &'static str> {
-    prepare_claude_granted(state, exe, allow, plugins_off, None)
-}
-
-/// [`prepare_claude`] with the workspace grant (P4-6) when `roots` is given: a roots file
-/// holding it next to the settings file, `Read`/`Edit` allows for its roots
-/// ([`super::roots::allow_rules`]) and the PreToolUse hook `'<exe>' hook-roots '<roots file>'`
-/// in the same settings file. A roots file that cannot be made leaves all three out
-/// (`grant_failed`).
+/// [`prepare`] for a claude session, the one settings file vr-ide writes for it, with the
+/// workspace grant (P4-6) when `roots` is given: a roots file holding it next to the settings
+/// file, `Read`/`Edit` allows for its roots ([`super::roots::allow_rules`]) in
+/// `permissions.allow` and the PreToolUse hook `'<exe>' hook-roots '<roots file>'` in the same
+/// settings file. A roots file that cannot be made leaves all three out (`grant_failed`).
 pub fn prepare_claude_granted(
     state: &Path,
     exe: &Path,
-    allow: &[&str],
-    plugins_off: &[String],
     roots: Option<&super::roots::Grant>,
 ) -> Result<SessionFiles, &'static str> {
-    prepare_channel(
-        state,
-        exe,
-        Channel::StatusLine,
-        allow,
-        &[],
-        plugins_off,
-        roots,
-    )
-}
-
-/// A path as a claude permission rule pattern names it: absolute, UTF-8, no control, glob,
-/// escape, brace or parenthesis characters (it would widen or break the rule); written `/<path>`
-/// (`//abs`, as [`super::roots::allow_rules`] does). `#` and `!` stay allowed: a gitignore-style
-/// pattern gives them a meaning only at its start, and this one always starts with `//`.
-fn rule_path(p: &Path) -> Option<String> {
-    let text = p.to_str()?;
-    let usable = p.is_absolute()
-        && text != "/"
-        && !text
-            .chars()
-            .any(|c| c.is_control() || "*?[]\\{}()".contains(c));
-    usable.then(|| format!("/{}", text.trim_end_matches('/')))
-}
-
-/// [`prepare_claude`] for a native team leader (P2-9 SEC-O9, M7b AC-M12 SEC-M7): its settings
-/// allow exactly the team server's tools plus `Read(<snapshot>)` when it has an overrides
-/// snapshot, and deny `Edit` and `Write` under `<state>/team/**`, where vr-ide keeps the
-/// overrides, their index and the team state; no workspace grant (D142). The snapshot goes with
-/// the returned files. A state or snapshot path a rule cannot name refuses the whole file (the
-/// leader then starts on the prose path), never a settings file without the deny.
-pub fn prepare_leader(
-    state: &Path,
-    exe: &Path,
-    plugins_off: &[String],
-    overrides: Option<crate::orch::mon_override::SnapshotFile>,
-) -> Result<SessionFiles, &'static str> {
-    let team = rule_path(&state.join(crate::orch::mon_override::TEAM_DIR))
-        .ok_or("state folder path unusable")?;
-    let read = match &overrides {
-        Some(s) => Some(format!(
-            "Read({})",
-            rule_path(s.path()).ok_or("run folder path unusable")?
-        )),
-        None => None,
-    };
-    let mut allow = vec![super::spawn::TEAM_ALLOW];
-    allow.extend(read.as_deref());
-    let deny = [format!("Edit({team}/**)"), format!("Write({team}/**)")];
-    let mut files = prepare_channel(
-        state,
-        exe,
-        Channel::StatusLine,
-        &allow,
-        &deny,
-        plugins_off,
-        None,
-    )?;
-    files.overrides = overrides;
-    Ok(files)
+    prepare_channel(state, exe, Channel::StatusLine, roots)
 }
 
 /// SEC-32: the files of a codex session and `-c notify=["<exe>","--ai-codex-notify","<report>"]`,
 /// the TOML array written by the serializer; the paths follow the rules of [`prepare`]. This
 /// replaces the user's own `notify` setting for that run.
 pub fn prepare_codex(state: &Path, exe: &Path) -> Result<SessionFiles, &'static str> {
-    prepare_channel(state, exe, Channel::Notify, &[], &[], &[], None)
-}
-
-/// `enabledPlugins` with `false` for each of `keys` that is `ai-dev-team@<marketplace>`.
-fn plugins_off_value(keys: &[String]) -> Option<Value> {
-    let prefix = format!("{}@", super::spawn::PLUGIN_NAME);
-    let off: Map<String, Value> = keys
-        .iter()
-        .filter(|k| {
-            k.strip_prefix(&prefix)
-                .is_some_and(super::plugin_installs::usable_marketplace)
-        })
-        .map(|k| (k.clone(), Value::Bool(false)))
-        .collect();
-    (!off.is_empty()).then_some(Value::Object(off))
+    prepare_channel(state, exe, Channel::Notify, None)
 }
 
 fn prepare_channel(
     state: &Path,
     exe: &Path,
     channel: Channel,
-    allow: &[&str],
-    deny: &[String],
-    plugins_off: &[String],
     roots: Option<&super::roots::Grant>,
 ) -> Result<SessionFiles, &'static str> {
     let exe_text = command_path(exe)?;
@@ -1203,19 +1103,13 @@ fn prepare_channel(
                 shell_quote(report_text)
             );
             let mut body = json!({ "statusLine": { "type": "command", "command": command } });
-            let mut allow: Vec<String> = allow.iter().map(|s| s.to_string()).collect();
+            let mut allow: Vec<String> = Vec::new();
             if let (Some(f), Some(hook)) = (&roots_file, &hook) {
                 allow.extend(super::roots::allow_rules(&f.start));
                 body["hooks"] = json!({ "PreToolUse": [super::roots::hook_entry(hook)] });
             }
             if !allow.is_empty() {
                 body["permissions"] = json!({ "allow": allow });
-            }
-            if !deny.is_empty() {
-                body["permissions"]["deny"] = json!(deny);
-            }
-            if let Some(off) = plugins_off_value(plugins_off) {
-                body["enabledPlugins"] = off;
             }
             let args = vec![OsString::from("--settings"), settings.clone().into()];
             (body, args)
@@ -1241,8 +1135,6 @@ fn prepare_channel(
         args,
         roots: roots_file,
         grant_failed,
-        overrides: None,
-        team_run: false,
     };
     rustix::fs::fchmod(&fd, Mode::RUSR | Mode::WUSR).map_err(|_| DIR_UNUSABLE)?;
     File::from(fd)
@@ -1372,7 +1264,3 @@ impl Poll {
 #[cfg(test)]
 #[path = "usage_tests.rs"]
 mod tests;
-
-#[cfg(test)]
-#[path = "usage_leader_tests.rs"]
-mod leader_tests;

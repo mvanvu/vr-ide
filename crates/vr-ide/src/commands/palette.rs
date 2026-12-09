@@ -80,23 +80,9 @@ pub struct Palette {
 }
 
 /// Registered only so a `[terminal]` key can run them (D291, D330).
-/// The Team commands are aliases of the ai-dev-team plugin: their keys, `/team ...`, the Team
-/// views and menus run them, the palette does not list them.
 const PALETTE_HIDDEN: &[&str] = &[
     "terminal.new",
     "terminal.close",
-    "team.board",
-    "team.agent",
-    "team.import_board",
-    "team.answer",
-    "team.report",
-    "team.monitor",
-    "team.monitor_toggle",
-    "team.monitor_destination",
-    "ai.start_team",
-    "ai.team_update",
-    "ai.team_hangs_up",
-    "ai.team_iam_back",
     // The SSH commands run from `ctrl+f1`, `/remote`, `/ssh`, the welcome screen and the
     // explorer's SSH sections (header x, Enter, the section menu), not from the palette.
     "remote.connect",

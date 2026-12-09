@@ -45,7 +45,7 @@ use vr_ide::cleanup::throttle::{Flow, Gate, Pace, Throttle};
 use vr_ide::clipboard::MemoryClipboard;
 use vr_ide::event_loop::{StepState, step};
 use vr_ide::frontend::{CursorShape, Frontend};
-use vr_ide::orch::watchdog::Watchdog;
+use vr_ide::supervise::watchdog::Watchdog;
 
 const KEYS: usize = 500;
 const WARMUP: usize = 50;
@@ -525,7 +525,7 @@ fn main() {
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     // The child's supervision shim, re-executed from this binary by `prio::command`.
     if let Some(rest) = vr_ide::cli::orch_shim(&args) {
-        std::process::exit(vr_ide::orch::shim::main(rest));
+        std::process::exit(vr_ide::supervise::shim::main(rest));
     }
     let h = HarnessArgs::parse(&args);
     let selected = h.selects(TEST_NAME);

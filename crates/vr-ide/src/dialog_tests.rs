@@ -1270,12 +1270,12 @@ fn palette_key_column_shows_the_one_key() {
     }
 }
 
-/// The Team commands (aliases of the ai-dev-team plugin) and the SSH commands (ctrl+f1,
-/// `/remote`, `/ssh`, the SSH sections) are neither listed nor found by the palette. They
-/// stay registered for their keys, `/team ...` and the Team views.
+/// The SSH commands (ctrl+f1, `/remote`, `/ssh`, the SSH sections) are neither listed nor found
+/// by the palette; they stay registered for their keys. The team commands are gone
+/// (D-WS2-47): not registered, not listed.
 #[test]
-fn palette_hides_every_team_and_ssh_command_but_they_stay_registered() {
-    const TEAM: &[&str] = &[
+fn palette_hides_every_ssh_command_but_they_stay_registered() {
+    for id in [
         "team.board",
         "team.agent",
         "team.import_board",
@@ -1288,6 +1288,10 @@ fn palette_hides_every_team_and_ssh_command_but_they_stay_registered() {
         "ai.team_update",
         "ai.team_hangs_up",
         "ai.team_iam_back",
+    ] {
+        assert!(crate::commands::find(id).is_none(), "{id} still registered");
+    }
+    const SSH: &[&str] = &[
         "remote.connect",
         "remote.disconnect",
         "remote.retry",
@@ -1307,27 +1311,23 @@ fn palette_hides_every_team_and_ssh_command_but_they_stay_registered() {
     };
     let all = listed(&app);
     assert!(all.iter().any(|n| n == "file.save"));
-    for id in TEAM {
+    for id in SSH {
         assert!(crate::commands::find(id).is_some(), "{id} stays registered");
         assert!(!all.iter().any(|n| n == id), "{id} listed");
         app.palette.as_mut().unwrap().input.set(id);
         crate::commands::palette::refilter(&mut app);
         assert!(!listed(&app).iter().any(|n| n == id), "{id} found by name");
     }
-    for q in [
-        "Team:",
-        "Start Team",
-        "Hang Up",
-        "I'm Back",
-        "SSH:",
-        "Connect to Host",
-        "Forget Target",
-    ] {
+    for q in ["Team:", "SSH:", "Connect to Host", "Forget Target"] {
         app.palette.as_mut().unwrap().input.set(q);
         crate::commands::palette::refilter(&mut app);
         let found = listed(&app);
         assert!(
-            !found.iter().any(|n| TEAM.contains(&n.as_str())),
+            !found.iter().any(|n| SSH.contains(&n.as_str())),
+            "{q}: {found:?}"
+        );
+        assert!(
+            !found.iter().any(|n| n.starts_with("team.")),
             "{q}: {found:?}"
         );
     }

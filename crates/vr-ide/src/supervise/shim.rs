@@ -1,4 +1,5 @@
-//! Supervision shim for heavy and worker children (SEC-O8, review_P2-5 F1).
+//! Supervision shim for the commands vr-ide runs below the watchdog (SEC-O8): Disk Cleanup's
+//! git and tool runs.
 //!
 //! `PR_SET_PDEATHSIG` reaches only the process it is set on, so when vr-ide is SIGKILLed (or
 //! OOM-killed) the grandchildren of a supervised command (rustc under cargo, a test binary, a
@@ -298,8 +299,8 @@ pub fn run(a: &ShimArgs) -> i32 {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::orch::watchdog::tests::{gone_within, proc_stat};
-    use crate::orch::watchdog::{SpawnOpts, Watchdog};
+    use crate::supervise::watchdog::tests::{gone_within, proc_stat};
+    use crate::supervise::watchdog::{SpawnOpts, Watchdog};
     use std::os::fd::{BorrowedFd, FromRawFd, OwnedFd};
     use std::process::Stdio;
     use vr_core::testutil::tie_to_test;
@@ -315,7 +316,7 @@ pub(crate) mod tests {
         let argv = args.to_args();
         cmd.args([
             "--exact",
-            "orch::shim::tests::shim_entry",
+            "supervise::shim::tests::shim_entry",
             "--ignored",
             "--quiet",
             "--test-threads=1",
@@ -347,7 +348,7 @@ pub(crate) mod tests {
 
     /// The shim half of the test re-exec (see [`wrap_test_entry`]).
     #[test]
-    #[ignore = "re-executed shim of the orch tests"]
+    #[ignore = "re-executed shim of the supervise tests"]
     fn shim_entry() {
         let Some(count) = std::env::var_os(TEST_ARGV_ENV) else {
             return;
@@ -372,7 +373,7 @@ pub(crate) mod tests {
         argv: &[&str],
         wall: Option<u64>,
         grace: u64,
-    ) -> (Arc<Watchdog>, crate::orch::watchdog::Supervised) {
+    ) -> (Arc<Watchdog>, crate::supervise::watchdog::Supervised) {
         let dog = Watchdog::new();
         let mut cmd = Watchdog::command(
             &os(argv),
@@ -384,7 +385,7 @@ pub(crate) mod tests {
         (dog, sup)
     }
 
-    fn first_line(sup: &mut crate::orch::watchdog::Supervised) -> String {
+    fn first_line(sup: &mut crate::supervise::watchdog::Supervised) -> String {
         use std::io::BufRead;
         let out = sup.child_mut().stdout.take().unwrap();
         let mut line = String::new();
@@ -617,7 +618,7 @@ pub(crate) mod tests {
             .args([
                 "--ignored",
                 "--exact",
-                "orch::shim::tests::shim_helper_parent",
+                "supervise::shim::tests::shim_helper_parent",
                 "--test-threads=1",
             ])
             .env(HELPER_ENV, dir.path())

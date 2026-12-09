@@ -34,11 +34,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App, theme: &Theme) {
     }
     let below_bar = Rect::new(area.x, area.y + 1, area.width, area.height - 1);
     // L2-A: the open changes list takes the top of the session's area.
-    crate::ai::board_tab::sync(app);
-    crate::ai::monitor_tab::sync(app);
-    let board = crate::ai::board_tab::shown(app);
-    let monitor = crate::ai::monitor_tab::shown(app);
-    let list_rows = if app.ai.picker_active() || board || monitor {
+    let list_rows = if app.ai.picker_active() {
         0
     } else {
         crate::ui::ai_changes::render_list(frame.buffer_mut(), below_bar, app, theme)
@@ -57,14 +53,6 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App, theme: &Theme) {
     let buf = frame.buffer_mut();
     render_tab_bar(buf, Rect { height: 1, ..area }, &app.ai, &bar, theme);
     if grid.height == 0 {
-        return;
-    }
-    if board {
-        crate::ui::orch_board::render(buf, grid, app, theme);
-        return;
-    }
-    if monitor {
-        crate::ui::orch_monitor::render(buf, grid, app, theme);
         return;
     }
     if app.ai.picker_active() {
@@ -722,19 +710,7 @@ fn render_picker(buf: &mut Buffer, area: Rect, app: &App, theme: &Theme) {
     let empty = app.ai.sessions.is_empty();
     // The folder is asked after the tool (AC-5) when the workspace has several or none, so
     // the title names none before that step.
-    let (lead, folder) = if pk.team {
-        // The team picker says what Enter starts (T4a): only claude is listed.
-        if pk.folders.is_some() {
-            (app.t("team.picker_folder"), String::new())
-        } else if picker::asks_folder_in(app, pk.place) {
-            (app.t("team.picker_title"), String::new())
-        } else {
-            (
-                app.t("team.picker_in"),
-                folder_text(app, pk.place, &pk.folder),
-            )
-        }
-    } else if pk.folders.is_some() && pk.second.is_none() {
+    let (lead, folder) = if pk.folders.is_some() && pk.second.is_none() {
         ("Choose a folder", String::new())
     } else if picker::asks_folder_in(app, pk.place) && pk.second.is_none() {
         let lead = if empty && pk.back.is_none() {

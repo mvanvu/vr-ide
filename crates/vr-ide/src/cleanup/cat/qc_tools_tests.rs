@@ -12,7 +12,7 @@ use super::*;
 use crate::cleanup::probe::{Psi, RealClock};
 use crate::cleanup::tests::FakeProbes;
 use crate::cleanup::{Ctx, SCAN_BOX};
-use crate::orch::watchdog::Watchdog;
+use crate::supervise::watchdog::Watchdog;
 
 const FAKE: &str = r#"#!/bin/sh
 R='@REC@'

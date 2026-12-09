@@ -12,9 +12,8 @@
 //!    allows (claude's docs: Read rules cover Glob and Grep, Edit rules every tool that edits
 //!    files) and a PreToolUse hook, `vr-ide hook-roots <roots file>`. No permission mode is set
 //!    (D141): claude's own mode applies, so shell commands keep their prompts. Not granted:
-//!    the native team leader (D142, SEC-O9), a claude older than [`MIN_CLAUDE`] (its hook
-//!    failures do not block, one notice), and a root that is `$HOME`, holds vr-ide's state or
-//!    config folder, or has a line break (D143).
+//!    a claude older than [`MIN_CLAUDE`] (its hook failures do not block, one notice), and a
+//!    root that is `$HOME`, holds vr-ide's state or config folder, or has a line break (D143).
 //! 2. The roots file `<state>/ai-usage/<stem>.roots` (0600, next to the settings file, gone
 //!    with it): the folders the session may write (its start folder: the working folder vr-ide
 //!    gave the process, never one it later changes to; the window's current roots; vr-ide's
@@ -245,7 +244,7 @@ pub fn local_roots(app: &App) -> Vec<PathBuf> {
 /// tool is not claude. Only a local session's start asks (`ai::start_program` refuses another
 /// place first).
 pub fn for_session(app: &App, tool: &AiTool, start_dir: &Path) -> Option<Grant> {
-    if !app.settings.ai_edit_all_workspaces || tool.name != super::spawn::TEAM_TOOL {
+    if !app.settings.ai_edit_all_workspaces || tool.name != "claude" {
         return None;
     }
     // place: guarded (local window only): `--add-dir` of a folder that is gone fails claude.

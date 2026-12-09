@@ -30,7 +30,12 @@ Each category has a mode in the `[cleanup]` table of settings.toml:
 | `yarn_cache` | The Yarn cache | ask |
 
 `code_roots` names the folders the project walk starts from (empty: the recent workspace folders
-and their parents). `team` is the AI team's own janitor and is not part of this view.
+and their parents). `team` is the AI team's own janitor and is not part of this view: in a
+repository that holds `.ai-dev-team/` (the ai-dev-team plugin's project folder) it removes by
+itself (a) the `target*` folders of the plugin's merged task worktrees under
+`.claude/worktrees/`, (b) the `target*` folders under `.ai-dev-team/workspace/qa-artifacts/`
+older than 2 hours, and (c) a merged worktree once nothing else is left in it
+(`git worktree remove`, never forced). `team = "off"` turns it off.
 
 ## The list
 
@@ -105,5 +110,7 @@ before it runs, followed by its result. Old logs are pruned.
 
 ## Low free space
 
-When the free space of the disk shown on the welcome screen drops below `team.disk_floor_gb`,
-vr-ide shows one notice per session that points to Disk Cleanup… (this machine only).
+When the free space of the disk shown on the welcome screen drops below `cleanup.disk_floor_gb`
+(20 GiB by default; an older `team.disk_floor_gb` is carried over), vr-ide shows one notice per
+session that points to Disk Cleanup… (this machine only), and the janitor also runs while the
+machine is busy or on battery and takes (b) at any age.

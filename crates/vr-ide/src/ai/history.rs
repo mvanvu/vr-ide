@@ -2,9 +2,8 @@
 //!
 //! Every named account's history entry (`projects` for claude, `sessions` for codex) becomes a
 //! symlink to the default account's history folder, so `/resume` and a switch between accounts
-//! see one history; logins stay per account. Besides the read-only plugin scan of
-//! `ai::plugin_installs`, this is the only code that looks inside an account folder, and only at
-//! that one entry: absent → linked; already linked there → kept; a real
+//! see one history; logins stay per account. This is the only code that looks inside an account
+//! folder, and only at that one entry: absent → linked; already linked there → kept; a real
 //! folder → its content is moved into the shared folder (once, under the account's exclusive
 //! lock, fd-based, never replacing a file) and the emptied folder becomes the link; anything else
 //! (a link elsewhere, a file, a clash, a link inside) leaves everything as found and the account

@@ -99,9 +99,6 @@ pub struct Session {
     /// (every local path field is then emptied, as that window had none), never written.
     #[serde(skip_serializing)]
     pub remote: Option<RemoteSection>,
-    /// The team Board or Agent view the AI panel showed (P2-15, AC-O9): kind and task ID only.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub view: Option<TeamView>,
     /// Only in the one-shot file an IDE reload hands to the vr-ide it starts (D116, RL-1);
     /// never written to, nor read from, the session file itself.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -161,45 +158,6 @@ pub const RELOAD_DIR: &str = "reload";
 /// The reload file of the vr-ide with pid `pid`, relative to the state folder.
 pub fn reload_file_name(pid: u32) -> PathBuf {
     Path::new(RELOAD_DIR).join(format!("{pid}.toml"))
-}
-
-/// [`TeamView::kind`] of the Board view.
-pub const VIEW_BOARD: &str = "board";
-/// [`TeamView::kind`] of the Board view with the Agent pane open.
-pub const VIEW_AGENT: &str = "agent";
-/// [`TeamView::kind`] of the Monitor view; its data is read again from the monitor store.
-pub const VIEW_MONITOR: &str = "monitor";
-/// Longest task ID kept.
-const MAX_TASK_ID: usize = 64;
-
-/// `[view]`: which team view was open and, for the Agent pane, its task ID. Never a path, a
-/// token, a handle or any board data; the board is read again on restore, in a local window only.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct TeamView {
-    pub kind: String,
-    #[serde(skip_serializing_if = "String::is_empty")]
-    pub task: String,
-}
-
-impl TeamView {
-    fn valid_task(t: &str) -> bool {
-        t.len() <= MAX_TASK_ID
-            && t.chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
-    }
-
-    /// The view as the file may keep it: a known kind, a plain task ID (agent only).
-    fn sanitized(self) -> Option<TeamView> {
-        match self.kind.as_str() {
-            VIEW_BOARD | VIEW_MONITOR => Some(TeamView {
-                kind: self.kind,
-                task: String::new(),
-            }),
-            VIEW_AGENT if Self::valid_task(&self.task) => Some(self),
-            _ => None,
-        }
-    }
 }
 
 /// `[remote]` of an older file: the validated ssh target and the server folders of the old
@@ -354,20 +312,7 @@ pub struct AiSession {
     /// id that is anything else is dropped on load (SEC-24).
     #[serde(skip_serializing_if = "String::is_empty")]
     pub session_id: String,
-    /// What the tab was started as (SEC-T9): `"team"` for "AI: Start Team", empty for an
-    /// ordinary session. Only the kind is kept, never a path, flag or prompt: the team's copy is
-    /// checked again on reopen. Any other value is cleared on load (ordinary).
-    #[serde(skip_serializing_if = "String::is_empty")]
-    pub kind: String,
-    /// The team run of a team tab (P4-2a): the id of its run record under `<state>/team/runs`,
-    /// which holds the ai-dev-team commit the run pinned. An id, never a path or commit; any
-    /// value that is not a run id, or on an ordinary tab, is cleared on load.
-    #[serde(skip_serializing_if = "String::is_empty")]
-    pub run: String,
 }
-
-/// [`AiSession::kind`] of a team tab.
-pub const AI_KIND_TEAM: &str = "team";
 
 /// The home folder (`$HOME` when absolute): where a terminal starts without a workspace folder.
 pub fn home_dir() -> Option<PathBuf> {
@@ -608,8 +553,6 @@ fn restore_session(
         // it ran ended with it.
         if keeper.saves() || reloaded {
             keeper.restored_ai = Some(s.ai.clone());
-            // Never in a remote window: its sanitized session has no view.
-            keeper.restored_view = s.view.clone();
         } else if !s.ai.sessions.is_empty() {
             let why = if other_window {
                 app.t("session.ai_elsewhere")
@@ -672,11 +615,6 @@ fn keeper_saves(app: &App) -> bool {
 /// The AI section read at start, once, in the window that saves (see the module docs).
 pub fn take_restored_ai(app: &mut App) -> Option<AiSection> {
     app.session.as_mut()?.restored_ai.take()
-}
-
-/// The team view read at start, once, in the window that saves.
-pub fn take_restored_view(app: &mut App) -> Option<TeamView> {
-    app.session.as_mut()?.restored_view.take()
 }
 
 /// The AI panel's current state; the next save writes it.
@@ -1028,8 +966,6 @@ pub struct Keeper {
     checked: Option<Instant>,
     ai: AiSection,
     restored_ai: Option<AiSection>,
-    /// The team view read at start, handed out once with the AI section.
-    restored_view: Option<TeamView>,
     /// The active file tab and its edit mode while no dialog was open: the quit question takes
     /// the keys (read mode) before the quit save, which keeps the mode the user had.
     edit_seen: Option<(PathBuf, bool)>,
@@ -1079,7 +1015,6 @@ impl Keeper {
             checked: None,
             ai: AiSection::default(),
             restored_ai: None,
-            restored_view: None,
             edit_seen: None,
             error,
             reported: None,
@@ -1347,7 +1282,6 @@ pub fn snapshot(app: &App) -> Session {
             .unwrap_or_default(),
         ssh: ssh_sections(app),
         remote: None,
-        view: crate::ai::restore::capture_view(app),
         reload: None,
     }
 }
@@ -1413,7 +1347,6 @@ pub fn sanitize(mut s: Session) -> Session {
         s.terminal.active = 0;
         s.terminal.shown = false;
         s.ai.sessions.clear();
-        s.view = None;
         s.ssh.insert(
             0,
             SshSection {
@@ -1456,7 +1389,6 @@ pub fn sanitize(mut s: Session) -> Session {
     t.folders.truncate(MAX_TERMINALS);
     t.active = t.active.min(t.folders.len().saturating_sub(1));
     s.ai = sanitize_ai(s.ai);
-    s.view = s.view.take().and_then(TeamView::sanitized);
     let folders = s.terminal.folders.len();
     if let Some(r) = &mut s.reload {
         // One command per local terminal, only those safe to type (a remote window has none).
@@ -1483,13 +1415,6 @@ fn sanitize_ai(mut ai: AiSection) -> AiSection {
     for a in &mut ai.sessions {
         if !crate::ai::usage::valid_session_id(&a.session_id) {
             a.session_id.clear();
-        }
-        // SEC-T9: an unknown kind is an ordinary session.
-        if a.kind != AI_KIND_TEAM {
-            a.kind.clear();
-        }
-        if a.kind.is_empty() || crate::ai::run_record::RunId::new(&a.run).is_none() {
-            a.run.clear();
         }
     }
     ai.width = ai.width.map(|v| v.clamp(10, 90));
