@@ -233,6 +233,20 @@ keeps no passwords; the question says so. Another SSH place on the same server (
 keeps that server's helper and recovery copies, and other places and windows are untouched.
 Connecting again later is a new connect: a typed target or a `Host` of `~/.ssh/config`.
 
+### A saved target without a section
+
+`/remote forget [host]`, typed in the command window, reaches a target that has no section in
+the window, for example one you connected to with `/remote` or `/ssh` earlier. With no word the list shows every target that
+`remote-recent` and `ssh-recent` save, once (`ssh://bob@H`, `-l bob h` and `bob@h` are one
+target), and says how many entries of each list it has. Enter asks one question with **Cancel**
+selected that names those entries; **Forget** removes exactly them, in memory and in both files
+(each rewritten atomically, only when it held one). Nothing else changes: `~/.ssh`, recovery copies
+and the helper on a server stay. A typed target goes through the same target check as `/remote`
+("SSH: not a valid target"); one with nothing saved says so. A target that has an open section in
+the window gets the full question above instead. The lists of another vr-ide window are its own
+and are read again from the files when it next records a target. A host literally named `forget`
+stays reachable as a recent row (`/remote #n`).
+
 ## Session restore
 
 `vr-ide --session` brings back each SSH place of the window as a **disconnected** section

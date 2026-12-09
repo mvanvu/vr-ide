@@ -975,3 +975,297 @@ fn forget_recent_entries_match_the_target_however_written() {
     assert!(recent::remove_target(&none, &t).unwrap().is_empty());
     assert!(!none.exists());
 }
+
+// ---- `/remote forget`: a saved target without a section (FT-FORGET) -------------------------
+
+/// A window with no place whose recent lists are files of `state`: `remote-recent` holds
+/// `workspaces` (target, server folder) and `ssh-recent` holds `lines`, each in the given order
+/// (most recent first).
+fn saved_window(state: &Path, workspaces: &[(&str, &str)], lines: &[&str]) -> App {
+    let (mut app, _) = crate::app_tests::test_app(state);
+    let remote = state.join(remote_recent::FILE);
+    for (host, folder) in workspaces.iter().rev() {
+        let e = remote_recent::Entry::new(host, vec![PathBuf::from(folder)]).unwrap();
+        remote_recent::record(&remote, &e).unwrap();
+    }
+    app.remote_ui.load_recent(state);
+    app.ssh.recent_file = Some(state.join(recent::FILE));
+    for line in lines.iter().rev() {
+        crate::commands::ssh::record(&mut app, line, state.to_path_buf());
+    }
+    assert_eq!(app.remote_ui.recent.len(), workspaces.len());
+    assert_eq!(app.ssh.recent.len(), lines.len());
+    app
+}
+
+/// The recent lists in memory and in their files, which agree (BASE-53).
+fn lists(app: &App, state: &Path) -> (Vec<String>, Vec<String>) {
+    let disk_remote: Vec<String> = remote_recent::load(&state.join(remote_recent::FILE))
+        .into_iter()
+        .map(|e| e.host)
+        .collect();
+    let disk_lines: Vec<String> = recent::load(&state.join(recent::FILE))
+        .into_iter()
+        .map(|e| e.text)
+        .collect();
+    assert_eq!(
+        recent_hosts(app),
+        disk_remote,
+        "remote-recent: memory = file"
+    );
+    assert_eq!(ssh_lines(app), disk_lines, "ssh-recent: memory = file");
+    (disk_remote, disk_lines)
+}
+
+fn values(rows: &[(String, String)]) -> Vec<&str> {
+    rows.iter().map(|(v, _)| v.as_str()).collect()
+}
+
+/// `/remote forget` lists every saved target once, however a list wrote it (`-l bob h`,
+/// `-p 22 bob@h`), remote-recent first, and each row says where it is saved; typing filters,
+/// and a typed form of a saved target (`ssh://alice@H`) finds it.
+#[test]
+fn remote_forget_lists_each_saved_target_once_with_where_it_is_saved() {
+    let d = tempfile::tempdir().unwrap();
+    let app = saved_window(
+        d.path(),
+        &[("bob@h", "/srv/p"), ("alice@h", "/srv/a")],
+        &["-l bob h", "-p 22 bob@h uptime", "devbox", "bob@h:2222"],
+    );
+    let rows = crate::commands::remote::forget_rows(&app, "");
+    assert_eq!(values(&rows), ["bob@h", "alice@h", "devbox", "bob@h:2222"]);
+    let ws = |n: usize| app.tf("rforget.row_remote", &[("n", &n)]);
+    let ssh = |n: usize| app.tf("rforget.row_ssh", &[("n", &n)]);
+    assert_eq!(rows[0].1, format!("bob@h  {} · {}", ws(1), ssh(2)));
+    assert_eq!(rows[1].1, format!("alice@h  {}", ws(1)));
+    assert_eq!(rows[2].1, format!("devbox  {}", ssh(1)));
+    assert_eq!(rows[3].1, format!("bob@h:2222  {}", ssh(1)));
+    let rows = crate::commands::remote::forget_rows(&app, "DEV");
+    assert_eq!(values(&rows), ["devbox"]);
+    let rows = crate::commands::remote::forget_rows(&app, "ssh://alice@H");
+    assert_eq!(values(&rows), ["alice@h"]);
+    // The slash list shows the same rows.
+    let titles: Vec<String> = crate::commands::slash::rows(&app, "/remote forget ")
+        .into_iter()
+        .map(|r| r.title)
+        .collect();
+    assert_eq!(titles[0], format!("bob@h  {} · {}", ws(1), ssh(2)));
+}
+
+/// The destination a recent line is listed under is exactly what [`Line::reaches`] matches,
+/// so forgetting a row takes every line it counted.
+#[test]
+fn remote_forget_line_destination_agrees_with_reaches() {
+    use crate::ssh::args::Line;
+    for (line, dest) in [
+        ("-l bob h", Some("bob@h")),
+        ("-p 22 bob@h uptime", Some("bob@h:22")),
+        ("bob@h -l alice", Some("bob@h")),
+        ("-l alice bob@h", Some("alice@h")),
+        ("-p 2222 bob@h", Some("bob@h:2222")),
+        ("-p 2200 bob@::1", Some("bob@[::1]:2200")),
+        ("-p 0 bob@h", None),
+    ] {
+        let l = Line::parse(line, None).unwrap();
+        let got = l.destination();
+        assert_eq!(got.as_ref().map(|t| t.as_str()), dest, "{line}");
+        if let Some(t) = got {
+            assert!(l.reaches(&t), "{line} reaches its own destination");
+        }
+    }
+}
+
+/// `/remote forget bob@h`: one question, Cancel selected, naming only bob@h's rows and that
+/// `~/.ssh` is not touched; Cancel changes nothing; Forget takes exactly those rows out of
+/// both lists, in memory and in the files, and leaves `~/.ssh` byte-identical.
+#[test]
+fn remote_forget_asks_then_drops_only_the_targets_recent_entries() {
+    let d = tempfile::tempdir().unwrap();
+    let state = d.path().join("state");
+    fs::create_dir_all(&state).unwrap();
+    let home = d.path().join("home");
+    let dot = home.join(".ssh");
+    fs::create_dir_all(&dot).unwrap();
+    fs::write(dot.join("config"), "Host devbox\n  HostName 192.0.2.10\n").unwrap();
+    fs::write(dot.join("known_hosts"), "h ssh-ed25519 AAAA\n").unwrap();
+    let mut app = saved_window(
+        &state,
+        &[("bob@h", "/srv/p"), ("alice@h", "/srv/a")],
+        &["-l bob h", "-p 22 bob@h uptime", "devbox", "bob@h:2222"],
+    );
+    app.ssh.home = Some(home.clone());
+    let before = tree(&dot);
+    let (remote0, lines0) = lists(&app, &state);
+    let bob_lines: Vec<String> = lines0[..2].to_vec();
+
+    crate::slash_tests::slash(&mut app, "/remote forget bob@h");
+    crate::slash_tests::key(&mut app, KeyCode::Enter);
+    let (title, msg, buttons, selected) = confirm(&app);
+    assert_eq!(title, app.tf("rforget.title", &[("target", &"bob@h")]));
+    assert!(msg.contains("bob@h /srv/p"), "{msg}");
+    for l in &bob_lines {
+        assert!(msg.contains(l.as_str()), "{l} named: {msg}");
+    }
+    for other in ["/srv/a", "devbox", "2222"] {
+        assert!(!msg.contains(other), "{other} not named: {msg}");
+    }
+    assert!(msg.contains(app.t("rforget.ask_ssh")), "{msg}");
+    assert_eq!(buttons.len(), 2);
+    assert_eq!(selected, 1, "Cancel selected");
+    answer(&mut app, 1);
+    assert_eq!(
+        lists(&app, &state),
+        (remote0, lines0),
+        "Cancel changes nothing"
+    );
+
+    crate::slash_tests::slash(&mut app, "/remote forget ssh://bob@H");
+    crate::slash_tests::key(&mut app, KeyCode::Enter);
+    answer(&mut app, 0);
+    let (remote, lines) = lists(&app, &state);
+    assert_eq!(remote, ["alice@h"]);
+    assert_eq!(
+        lines,
+        ["devbox", "-p 2222 bob@h"],
+        "bob@h:2222 is recorded as -p 2222 bob@h"
+    );
+    let done = app.tf("rforget.saved_done", &[("target", &"bob@h")]);
+    assert!(notices(&app).contains(&done), "{}", notices(&app));
+    assert_eq!(tree(&dot), before, "~/.ssh is untouched");
+}
+
+/// A target only in remote-recent and one only in ssh-recent are each forgotten from their
+/// list; `/remote forget` with no word takes the highlighted saved target, a typed part the
+/// first row it filters to.
+#[test]
+fn remote_forget_a_target_saved_in_one_list_only() {
+    let d = tempfile::tempdir().unwrap();
+    let mut app = saved_window(d.path(), &[("alice@h", "/srv/a")], &["devbox"]);
+    crate::slash_tests::slash(&mut app, "/remote forget ");
+    crate::slash_tests::key(&mut app, KeyCode::Enter);
+    let (title, ..) = confirm(&app);
+    assert_eq!(title, app.tf("rforget.title", &[("target", &"alice@h")]));
+    answer(&mut app, 0);
+    assert_eq!(
+        lists(&app, d.path()),
+        (Vec::<String>::new(), vec!["devbox".to_string()])
+    );
+    crate::slash_tests::slash(&mut app, "/remote forget dev");
+    crate::slash_tests::key(&mut app, KeyCode::Enter);
+    let (title, msg, ..) = confirm(&app);
+    assert_eq!(title, app.tf("rforget.title", &[("target", &"devbox")]));
+    assert!(msg.contains("devbox"), "{msg}");
+    answer(&mut app, 0);
+    assert_eq!(lists(&app, d.path()), (Vec::new(), Vec::new()));
+}
+
+/// A bad target is refused by the one target validator, a valid one with nothing saved says
+/// so, and an empty list says nothing is saved; no question opens and nothing is written.
+#[test]
+fn remote_forget_refuses_a_bad_target_and_nothing_saved() {
+    let d = tempfile::tempdir().unwrap();
+    let mut app = saved_window(d.path(), &[("alice@h", "/srv/a")], &[]);
+    crate::slash_tests::slash(&mut app, "/remote forget x;y");
+    crate::slash_tests::key(&mut app, KeyCode::Enter);
+    assert_eq!(
+        crate::slash_tests::error(&app).as_deref(),
+        Some(app.t("ssh.err_not_valid"))
+    );
+    assert!(app.dialog.is_none());
+    crate::slash_tests::key(&mut app, KeyCode::Esc);
+    crate::slash_tests::slash(&mut app, "/remote forget host.example");
+    crate::slash_tests::key(&mut app, KeyCode::Enter);
+    let none = app.tf("rforget.nothing_saved", &[("target", &"host.example")]);
+    assert_eq!(crate::slash_tests::error(&app), Some(none));
+    assert!(app.dialog.is_none());
+    crate::slash_tests::key(&mut app, KeyCode::Esc);
+    assert_eq!(lists(&app, d.path()).0, ["alice@h"]);
+    let e = tempfile::tempdir().unwrap();
+    let mut empty = saved_window(e.path(), &[], &[]);
+    crate::slash_tests::slash(&mut empty, "/remote forget ");
+    crate::slash_tests::key(&mut empty, KeyCode::Enter);
+    assert_eq!(
+        crate::slash_tests::error(&empty).as_deref(),
+        Some(empty.t("rforget.none_saved"))
+    );
+}
+
+/// `/remote fo` lists the `forget` word; Enter on it puts `/remote forget ` in the input and
+/// never connects to what was typed.
+#[test]
+fn remote_forget_word_completes_from_the_remote_list() {
+    let d = tempfile::tempdir().unwrap();
+    let app = saved_window(d.path(), &[], &[]);
+    let rows = crate::commands::slash::rows(&app, "/remote fo");
+    let at = rows
+        .iter()
+        .position(|r| r.fill == "/remote forget ")
+        .expect("the forget word is listed");
+    assert!(rows[at].title.starts_with("forget  "), "{rows:?}");
+    match crate::commands::slash::submit(app.lang(), "/remote fo", &rows, at) {
+        crate::commands::slash::Submit::Fill(f) => assert_eq!(f, "/remote forget "),
+        other => panic!("{other:?}"),
+    }
+    assert!(
+        crate::commands::slash::rows(&app, "/remote x")
+            .iter()
+            .all(|r| r.fill != "/remote forget "),
+        "only a start of the word lists it"
+    );
+}
+
+/// A target with an open SSH place gets the full Forget question, from the list and when the
+/// place opened while the saved-target question was up.
+#[test]
+fn remote_forget_a_target_with_an_open_place_gets_the_full_question() {
+    let mut w = Tied(world(true, vec![Script::Ok, Script::Ok]));
+    let id = connect_place(&mut w, "bob@h");
+    let rows = crate::commands::remote::forget_rows(&w.app, "bob");
+    assert_eq!(values(&rows), ["bob@h"]);
+    assert!(rows[0].1.contains(w.app.t("rforget.row_open")), "{rows:?}");
+    crate::commands::remote::forget_slash(&mut w.app, "ssh://bob@H").unwrap();
+    assert_eq!(forget_asked(&w.app), Some(id));
+    answer(&mut w.app, 1);
+    assert!(w.app.places.ssh(id).is_some(), "Cancel keeps the place");
+
+    // A saved target, asked about before its place opens, answered after.
+    let file = w.fake.state.path().join(recent::FILE);
+    w.app.ssh.recent_file = Some(file);
+    let srv = w.srv.path().to_path_buf();
+    crate::commands::ssh::record(&mut w.app, "carol@h", srv);
+    crate::commands::remote::forget_slash(&mut w.app, "carol@h").unwrap();
+    let asked = w.app.dialog.take().expect("the saved-target question");
+    assert!(matches!(
+        &asked.action,
+        DialogAction::RemoteForgetSaved { target } if target == "carol@h"
+    ));
+    let carol = connect_place(&mut w, "carol@h");
+    crate::commands::dialog::answer(&mut w.app, asked, Outcome::Chosen(0));
+    assert_eq!(
+        forget_asked(&w.app),
+        Some(carol),
+        "the full question instead"
+    );
+    assert_eq!(ssh_lines(&w.app), ["carol@h"], "nothing went yet");
+}
+
+/// A recent file that cannot be rewritten: the notice says so (the window's list no longer
+/// offers the target, as with the full forget).
+#[test]
+fn remote_forget_says_when_a_recent_file_cannot_be_rewritten() {
+    use std::os::unix::fs::PermissionsExt;
+    if rustix::process::getuid().as_raw() == 0 {
+        return;
+    }
+    let d = tempfile::tempdir().unwrap();
+    let state = d.path().join("state");
+    fs::create_dir_all(&state).unwrap();
+    let mut app = saved_window(&state, &[("alice@h", "/srv/a")], &[]);
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o500)).unwrap();
+    crate::commands::remote::forget_slash(&mut app, "alice@h").unwrap();
+    answer(&mut app, 0);
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+    let failed = app.tf("rforget.recent_failed", &[("target", &"alice@h")]);
+    assert!(notices(&app).contains(&failed), "{}", notices(&app));
+    assert!(recent_hosts(&app).is_empty());
+}

@@ -62,10 +62,24 @@ fn connect(app: &mut App, _: CmdArgs) -> CmdResult {
     Ok(())
 }
 
+/// What `/remote forget` is typed as after `/remote `: Tab and the list complete it.
+pub const FORGET_WORD: &str = "forget";
+
+/// What `/remote forget` with no word puts in the command window.
+pub const FORGET_SLASH: &str = "/remote forget ";
+
 /// The list rows of `/remote <typed>` as (value, label): the value is the target, or `#n` for
 /// the n-th recent remote workspace (`#` is outside the target charset, so no host is taken
-/// for a row number); an info row has an empty value.
+/// for a row number); an info row has an empty value. A typed start of `forget` also lists
+/// `/remote forget` last (its value names that command).
 pub fn rows(app: &App, typed: &str, hosts: &[String]) -> Vec<(String, String)> {
+    let typed_word = typed.trim_start();
+    let word = (!typed_word.is_empty() && FORGET_WORD.starts_with(typed_word)).then(|| {
+        let about = (super::slash::lookup("/remote forget"))
+            .map(|(c, _)| c.describe(app.lang()))
+            .unwrap_or_default();
+        (format!("{FORGET_WORD} "), format!("{FORGET_WORD}  {about}"))
+    });
     crate::remote::host_rows(app, hosts, typed)
         .into_iter()
         .map(|r| {
@@ -81,6 +95,7 @@ pub fn rows(app: &App, typed: &str, hosts: &[String]) -> Vec<(String, String)> {
             };
             (value, label)
         })
+        .chain(word)
         .collect()
 }
 
@@ -106,4 +121,14 @@ pub fn slash(app: &mut App, arg: &str) -> Result<(), String> {
     let req = crate::remote::request_for(app, &target, folders);
     crate::remote::start(app, req);
     Ok(())
+}
+
+/// The list rows of `/remote forget <typed>` ([`crate::remote::forget::rows`]).
+pub fn forget_rows(app: &App, typed: &str) -> Vec<(String, String)> {
+    crate::remote::forget::rows(app, typed)
+}
+
+/// `/remote forget <target>` ([`crate::remote::forget::slash`]): asks before anything goes.
+pub fn forget_slash(app: &mut App, arg: &str) -> Result<(), String> {
+    crate::remote::forget::slash(app, arg)
 }

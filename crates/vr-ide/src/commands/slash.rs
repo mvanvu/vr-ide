@@ -42,6 +42,9 @@ pub enum ArgKind {
     /// Optional: an ssh target to open as an SSH workspace, or `#n` for a recent remote
     /// workspace; the list shows those and the hosts of the ssh config (R28, AC-R1).
     Remote,
+    /// Optional: a saved ssh target to forget; the list shows every target the recent lists
+    /// save, once (FT-FORGET).
+    RemoteForget,
 }
 
 impl ArgKind {
@@ -67,6 +70,7 @@ impl ArgKind {
                 | ArgKind::Language
                 | ArgKind::Ssh
                 | ArgKind::Remote
+                | ArgKind::RemoteForget
         )
     }
 }
@@ -275,6 +279,13 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
         ArgKind::Remote,
         "Open a folder of an SSH host as this window's workspace (none: list hosts)",
         remote,
+    ),
+    cmd(
+        "remote forget",
+        "[host]",
+        ArgKind::RemoteForget,
+        "Forget a saved SSH target: its recent entries, after a question (none: list them); ~/.ssh is not touched",
+        remote_forget,
     ),
     cmd(
         "ws add",
@@ -502,15 +513,24 @@ pub fn submit(lang: crate::i18n::Lang, input: &str, rows: &[Row], selected: usiz
     // A listed choice with nothing typed yet ("/ws recent "): the highlighted value. The ssh
     // list always runs its highlighted row: what was typed is its first row when it is a target.
     if let Some((c, typed)) = in_argument(input)
-        && (typed.is_empty() || matches!(c.arg, ArgKind::Ssh | ArgKind::Remote))
+        && (typed.is_empty()
+            || matches!(
+                c.arg,
+                ArgKind::Ssh | ArgKind::Remote | ArgKind::RemoteForget
+            ))
         && c.arg.picks_from_list()
         && let Some(row) = rows.get(selected)
-        && let Ok((c, arg)) = parse(lang, &row.fill)
-        && !arg.is_empty()
+        && let Ok((listed, arg)) = parse(lang, &row.fill)
     {
+        // A listed word naming another command (`/remote forget`) goes in the input: Enter on
+        // it never runs what was typed as the first command's argument.
+        if listed.name != c.name {
+            return Submit::Fill(row.fill.clone());
+        }
         // A listed ssh line that makes ssh run a local program is put in the input to be
         // read first; Enter on it then runs it (SEC-5).
-        if c.arg == ArgKind::Ssh
+        if !arg.is_empty()
+            && c.arg == ArgKind::Ssh
             && arg != typed.trim()
             && crate::ssh::args::split(&arg, None)
                 .ok()
@@ -519,7 +539,9 @@ pub fn submit(lang: crate::i18n::Lang, input: &str, rows: &[Row], selected: usiz
         {
             return Submit::Fill(row.fill.clone());
         }
-        return Submit::Run(c, arg);
+        if !arg.is_empty() {
+            return Submit::Run(listed, arg);
+        }
     }
     let err = match parse(lang, input) {
         Ok((c, arg)) => return Submit::Run(c, arg),
@@ -604,6 +626,7 @@ fn candidates(app: &App, c: &SlashCommand, arg: &str) -> Vec<(String, String)> {
             let held = app.palette.as_ref().and_then(|p| p.ssh_hosts.as_deref());
             super::remote::rows(app, arg, held.unwrap_or_default())
         }
+        ArgKind::RemoteForget => super::remote::forget_rows(app, arg),
     }
 }
 
@@ -1180,6 +1203,16 @@ fn remote(app: &mut App, arg: &str) -> Result<(), String> {
         return Ok(());
     }
     super::remote::slash(app, arg)
+}
+
+/// `/remote forget [host]`: no word shows the saved targets (none saved: the message).
+fn remote_forget(app: &mut App, arg: &str) -> Result<(), String> {
+    if arg.is_empty() && !super::remote::forget_rows(app, "").is_empty() {
+        palette::open(app);
+        set_input(app, super::remote::FORGET_SLASH);
+        return Ok(());
+    }
+    super::remote::forget_slash(app, arg)
 }
 
 fn term_right(app: &mut App, _: &str) -> Result<(), String> {

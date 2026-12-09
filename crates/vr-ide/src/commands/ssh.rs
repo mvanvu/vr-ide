@@ -650,6 +650,11 @@ pub(crate) fn record(app: &mut App, text: &str, base: PathBuf) {
     }
 }
 
+/// The window's recent `/ssh` lines, most recent first: what `/remote forget` lists and names.
+pub(crate) fn recent_lines(app: &App) -> &[ssh::recent::Entry] {
+    &app.ssh.recent
+}
+
 /// Takes every recent line that runs ssh to `target` out of the list and its file (Forget SSH
 /// target, AC-S7). `false`: the file could not be rewritten (the lines are gone from this
 /// window's list all the same).

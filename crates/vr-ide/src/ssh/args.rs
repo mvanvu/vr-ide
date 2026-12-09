@@ -413,10 +413,36 @@ impl Line {
         &self.target
     }
 
-    /// Whether this line's ssh goes to `t` ([`Target::same_place`]). The first value wins, as
-    /// in OpenSSH: a `-l` / `-p` before the destination word beats the destination's own user /
-    /// port, which beats one after it; with none, port 22.
+    /// Whether this line's ssh goes to `t` ([`Target::same_place`] with [`Line::effective`]).
     pub fn reaches(&self, t: &Target) -> bool {
+        self.effective().is_some_and(|d| d.same_place(t))
+    }
+
+    /// Where this line's ssh goes, written `[user@]host[:port]` and checked by the one target
+    /// validator: what `/remote forget` lists for a recent line, so forgetting the row takes
+    /// exactly the lines that [`Line::reaches`] it. `None` when ssh would refuse the port or the
+    /// user is outside the target charset (no typed target can name it then).
+    pub fn destination(&self) -> Option<Target> {
+        let d = self.effective()?;
+        let user = d
+            .user
+            .as_deref()
+            .map(|u| format!("{u}@"))
+            .unwrap_or_default();
+        let host = if d.v6 {
+            format!("[{}]", d.host)
+        } else {
+            d.host.clone()
+        };
+        let port = d.port.map(|p| format!(":{p}")).unwrap_or_default();
+        Target::parse(&format!("{user}{host}{port}"))
+    }
+
+    /// The destination this line's ssh goes to, its text still the destination word's. The
+    /// first value wins, as in OpenSSH: a `-l` / `-p` before the destination word beats the
+    /// destination's own user / port, which beats one after it; with none, port 22. `None`:
+    /// ssh refuses the port.
+    fn effective(&self) -> Option<Target> {
         let (head, tail) = self.opts.split_at(self.before.min(self.opts.len()));
         let first = |opts: &[Opt], letter: char| {
             (opts.iter().find(|o| o.letter == letter)).and_then(|o| o.value.clone())
@@ -433,16 +459,15 @@ impl Line {
             Some(p) => match p.parse::<u16>() {
                 Ok(p) => Some(p),
                 // ssh refuses the line: it reaches nothing.
-                Err(_) => return false,
+                Err(_) => return None,
             },
             None => self.target.port,
         };
-        let dest = Target {
+        Some(Target {
             user,
             port,
             ..self.target.clone()
-        };
-        dest.same_place(t)
+        })
     }
 
     /// The user's own words set what vr-ide's prefix would set, or make the session share a

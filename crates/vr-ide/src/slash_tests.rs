@@ -100,6 +100,8 @@ fn registry_has_the_phase_1_commands_once() {
         "team",
         // R28d.
         "remote",
+        // FT-FORGET.
+        "remote forget",
         // RL-1 (D116): `/reload` restarts the IDE; the file reload is `/reload-file`.
         "reload-file",
     ];

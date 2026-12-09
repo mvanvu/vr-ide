@@ -1190,7 +1190,8 @@ The status row shows `SSH: host` while that place is the active one. Each place 
 connection: if one drops, its tabs keep their text and vr-ide reconnects on its own, and
 terminals and AI sessions on that server end and restart with Enter. The x of a section header
 (or **SSH: Disconnect**) closes one place; **SSH: Forget Target…** (the section's right-click menu)
-removes everything vr-ide keeps for a target and never touches `~/.ssh`; recovery copies that
+removes everything vr-ide keeps for a target and never touches `~/.ssh` (`/remote forget host` does the
+same for a target with no section: only its recent entries go, after one question); recovery copies that
 another place on the same server may still use are kept and the question says so. `vr-ide --session`
 brings the places back disconnected; Enter on a header reconnects.
 

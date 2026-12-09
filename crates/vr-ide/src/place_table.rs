@@ -198,6 +198,9 @@ pub const SLASH: &[(&str, Where)] = &[
     ("team", AI_TEAM),
     ("ssh", PLAIN_SSH),
     ("remote", Any),
+    // FT-FORGET: rewrites only vr-ide's own recent lists in the local state folder (an open
+    // place of the target gets the `remote.forget` question); no workspace path is touched.
+    ("remote forget", Any),
     ("ws add", Placed),
     ("ws remove", Placed),
     ("ws save", WORKSPACE_FILE),

@@ -115,6 +115,12 @@ the section, its session entry, its recent entries, the recovery copies the ques
 when connected, the helper vr-ide installed on the server. `~/.ssh` is never touched; see
 "Forget an SSH target" in docs/remote.md.
 
+`/remote forget [host]` forgets a saved target that has no section: with no word it lists every
+target the recent lists save (`remote-recent`, `ssh-recent`), once, and says where each is saved;
+after one question (Cancel selected) that names its rows, only those rows go. A target with an
+open section gets the SSH: Forget Target… question instead. `~/.ssh` is never touched. A host
+literally named `forget` stays reachable as a recent row (`/remote #n`).
+
 Git (read only): in a folder that is a git repository (or inside one) the gutter marks the lines
 of the active file that differ from the git index, unsaved changes included: a bar for added and
 changed lines, a low or high bar where lines were removed. The status bar shows the branch (or
@@ -194,6 +200,7 @@ protocol does not send are marked).
 | `/team [@account]` | Start the AI team: claude with the ai-dev-team plugin, in the workspace folder; /team board, /team monitor, /team monitor on/off: the Team views and the monitor switch; /team report: the run report; /team update: download the newest ai-dev-team now; /team hangs-up, /team iam-back: type the plugin's command into the active claude tab |
 | `/ssh [ssh args]` | Open an SSH session, args as after ssh (none: list hosts) |
 | `/remote [host\|#n]` | Open a folder of an SSH host as this window's workspace (none: list hosts) |
+| `/remote forget [host]` | Forget a saved SSH target: its recent entries, after a question (none: list them); ~/.ssh is not touched |
 | `/ws add <folder>` | Add a folder to the workspace |
 | `/ws remove [root]` | Remove a workspace folder (default: the active file's) |
 | `/ws save [file]` | Save the workspace folders to a .vr-workspace file |
