@@ -951,6 +951,7 @@ err_root_refused = "the remote account is root: confirm to start the remote help
 err_elevated = "the remote helper refused to start with raised privileges"
 err_worker = "the folder check stopped unexpectedly"
 err_place = "this window could not become an SSH workspace"
+err_no_folder = "no folder was opened"
 
 # R29a: a remote window after the connect (status row, link notices) and the disk-change wording.
 [rlife]
