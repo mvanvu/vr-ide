@@ -14,8 +14,9 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 
 use super::{
-    BROKEN, Decision, MATCHER, OWN, PROTECTED, Roots, allow_rules, answer, claude_version, decide,
-    for_session, grantable, outside_text, own_folders, parse, read_roots, render,
+    BROKEN, Decision, MATCHER, OWN, PROTECTED, Roots, allow_rules, answer, braces, claude_version,
+    decide, for_session, glob_match, grantable, outside_text, own_folders, parse, read_roots,
+    render,
 };
 use crate::ai::spawn::{Kind, StartMode};
 use crate::ai_tests::{WAIT, ai_app, pass, script, tool};
@@ -189,17 +190,33 @@ fn the_roots_file_reads_back_what_was_written() {
     // A path with a line break is never written (it was never granted either).
     let odd = roots(&[Path::new("/w/a"), Path::new("/w/x\ny")]);
     assert_eq!(parse(&render(&odd)), Some(roots(&[Path::new("/w/a")])));
-    // A file an older vr-ide wrote: its start folder (`@`) is writable; its taken-back roots
-    // (`-`) and the parts of its own folders sessions could write (`%`) mean nothing now.
-    let old = "vr-ide-roots 1\n+/w/a\n-/w/old\n=/s\n%/s/accounts\n@/w/x\nend\n";
+    // A file an older vr-ide wrote: its start folder (`@`) is writable and its taken-back roots
+    // (`-`) mean nothing now; the parts of its own folders its sessions could write (`%`, the
+    // auto-clear hand-off file) stay writable, so the own folder holding them is no longer
+    // refused as a whole, while one holding none (the config folder) still is.
+    let old =
+        "vr-ide-roots 1\n+/w/a\n-/w/old\n=/s\n=/c\n%/s/ai/handoff/1-ab\n%/s/accounts\n@/w/x\nend\n";
+    let r = parse(old.as_bytes()).unwrap();
     assert_eq!(
-        parse(old.as_bytes()),
-        Some(Roots {
-            writable: vec![PathBuf::from("/w/a"), PathBuf::from("/w/x")],
+        r,
+        Roots {
+            writable: vec![
+                PathBuf::from("/w/a"),
+                PathBuf::from("/w/x"),
+                PathBuf::from("/s/ai/handoff/1-ab"),
+                PathBuf::from("/s/accounts"),
+            ],
             state: vec![],
-            own: vec![PathBuf::from("/s")],
-        })
+            own: vec![PathBuf::from("/c")],
+        }
     );
+    let write = |p: &str| {
+        let input = call("Write", json!({ "file_path": p, "content": "x" }), None);
+        decide(&input, Some(&r))
+    };
+    assert_eq!(write("/s/ai/handoff/1-ab"), Decision::Silent);
+    assert_eq!(write("/s/ai/handoff/2-cd"), Decision::Outside(None));
+    assert_eq!(write("/c/settings.toml"), Decision::Deny(OWN));
 }
 
 #[test]
@@ -681,6 +698,126 @@ fn a_shell_write_inside_the_writable_folders_is_left_to_claude() {
         "Get-Content f.txt > $null".to_string(),
     ] {
         check_shell(&r, &cmd, &a, &Decision::Silent);
+    }
+}
+
+/// Braces expand and globs match one path component the way bash does; a character class the
+/// hook does not spell out matches anything (it errs towards matching).
+#[test]
+fn braces_and_globs_expand_as_bash_does() {
+    let exp = |w: &str| {
+        let mut out = Vec::new();
+        assert!(braces(w, &mut out), "{w}");
+        out
+    };
+    assert_eq!(exp("a{b,c}d"), ["abd", "acd"]);
+    assert_eq!(exp("{/x,}"), ["/x", ""]);
+    assert_eq!(exp("a{b,{c,d}}"), ["ab", "ac", "ad"]);
+    assert_eq!(exp("{a{b,c}}"), ["{ab}", "{ac}"]);
+    assert_eq!(exp("x{1..3}.md"), ["x*.md"]);
+    assert_eq!(exp("{a..e}"), ["*"]);
+    for same in ["${HOME}/x", "{abc}", "\\{a,b}", "{a,b", "x}"] {
+        assert_eq!(exp(same), [same]);
+    }
+    let many = "{a,b}".repeat(15);
+    assert!(!braces(&many, &mut Vec::new()), "2^15 words");
+
+    for (pat, name, dotglob, hit) in [
+        (".clau*", ".claude", false, true),
+        ("*", ".claude", false, false),
+        ("?claude", ".claude", false, false),
+        ("[.]claude", ".claude", false, false),
+        ("*", ".claude", true, true),
+        (".*", ".claude", false, true),
+        ("\\.c*", ".claude", false, true),
+        ("vr-id?", "vr-ide", false, true),
+        ("vr-id[a-f]", "vr-ide", false, true),
+        ("vr-id[!e]", "vr-ide", false, false),
+        ("vr-id[^a-d]", "vr-ide", false, true),
+        ("[[:alpha:]]r-ide", "vr-ide", false, true),
+        ("[]x]", "]", false, true),
+        ("*.md", "x.rs", false, false),
+        ("a*b*c", "axxbyyc", false, true),
+        ("a*b*c", "axxbyy", false, false),
+        ("\\*", "*", false, true),
+        ("[", "[", false, true),
+        ("**", "", false, true),
+    ] {
+        assert_eq!(
+            glob_match(pat.as_bytes(), name.as_bytes(), dotglob),
+            hit,
+            "{pat} {name} {dotglob}"
+        );
+    }
+}
+
+/// Finding 1 (FU-HOOKGAPS), 2 and 3: a glob or brace word is judged by every path it can
+/// expand to; a hard link counts its source as written; a script handed to a shell as a
+/// here-string or after `-c --` is read; the programs added to the table are seen.
+#[test]
+fn every_path_a_shell_word_can_expand_to_is_judged() {
+    let (_t, a, b, _, state, r) = three();
+    dir(&a.join(".claude"));
+    let config = dir(&a.join(".config/vr-ide"));
+    let rc = with_state(r.clone(), &state, Some(&config));
+    let (bs, cs) = (b.display(), config.display());
+    let ask = Decision::Ask(PROTECTED);
+    for cmd in [
+        "echo '{}' > .clau*/settings.json",
+        "rm -rf .cl*",
+        "rm -rf .c*",
+        "touch {.claude,y}/f",
+        "rm -rf */.claude",
+        "shopt -s dotglob; rm -rf *",
+        "ln .claude/settings.json s",
+    ] {
+        check_shell(&r, cmd, &a, &ask);
+    }
+    for cmd in [
+        format!("rm {{{cs}/settings.toml,}}"),
+        format!("echo x > {}/.config/vr-id?/settings.toml", a.display()),
+        "echo x > .config/vr-id[a-z]/settings.toml".to_string(),
+        "rm -rf .config/*/settings.toml".to_string(),
+        "rm -rf .config/{vr-ide,x}".to_string(),
+        "rm -rf .c*".to_string(),
+        "rm -rf .*".to_string(),
+        "shopt -s dotglob; rm -rf *".to_string(),
+        format!("ln {cs}/settings.toml s"),
+        format!("ln -f {cs}/settings.toml s"),
+    ] {
+        check_shell(&rc, &cmd, &a, &Decision::Deny(OWN));
+    }
+    for cmd in [
+        format!("cp f.txt {{{bs}/g,}}"),
+        format!("rm {{{bs}/f.txt,}}"),
+        format!("rm {{x,{bs}/f.txt}}"),
+        format!("ln {bs}/f.txt s"),
+        format!("link {bs}/f.txt s"),
+        format!("bash <<< 'rm {bs}/f.txt'"),
+        format!("sh <<<\"echo x > {bs}/f\""),
+        format!("bash -c -- 'rm {bs}/f.txt'"),
+        format!("gzip {bs}/f.txt"),
+        format!("xz -d {bs}/f.txt.xz"),
+        format!("git rm {bs}/f.txt"),
+        format!("git -C {bs} checkout ."),
+        format!("cd {bs} && git pull"),
+        format!("patch -d {bs} -p1 < x.diff"),
+        format!("patch {bs}/f.txt < x.diff"),
+    ] {
+        check_shell(&r, &cmd, &a, &outside(&state));
+    }
+    for cmd in [
+        "rm -rf *".to_string(),
+        "rm -rf .config2*".to_string(),
+        "touch x{1..3}.txt {a,b}/f".to_string(),
+        "rm build/*".to_string(),
+        format!("ln -s {cs}/settings.toml s"),
+        format!("cat <<< 'rm {bs}/f.txt'"),
+        "git checkout -- f.txt".to_string(),
+        "patch -p1 < x.diff".to_string(),
+        "gzip f.txt".to_string(),
+    ] {
+        check_shell(&rc, &cmd, &a, &Decision::Silent);
     }
 }
 

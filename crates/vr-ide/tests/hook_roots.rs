@@ -781,35 +781,81 @@ fn a_run_may_not_write_a_root_it_was_not_given() {
     );
 }
 
-/// A glob is judged by the folder it can match in: one in a writable folder gets no answer,
-/// also when it names folders below; one whose folder lies outside is refused for a write and
-/// not for a read.
+/// A glob or brace word is judged by every path it can expand to (finding 1, FU-HOOKGAPS):
+/// one in a writable folder gets no answer; one whose folder lies outside, that braces make
+/// absolute, or that can match vr-ide's config folder is refused; one that can match a
+/// `.claude` folder asks. A hard link to the config folder and a script handed to a shell as a
+/// here-string or after `-c --` are refused too (findings 2, 3).
 #[test]
-fn a_glob_is_judged_by_the_folder_it_can_match_in() {
+fn a_glob_is_judged_by_every_path_it_can_match() {
     let tmp = tempfile::tempdir().unwrap();
     let base = tmp.path().canonicalize().unwrap();
     let (x, y) = (base.join("x"), base.join("y"));
-    for d in [&x.join(".worktrees/a"), &y.join("b"), &x.join("docs")] {
+    let config = x.join(".config/vr-ide");
+    for d in [
+        &x.join(".worktrees/a"),
+        &y.join("b"),
+        &x.join("docs"),
+        &x.join(".claude"),
+        &config,
+    ] {
         std::fs::create_dir_all(d).unwrap();
     }
     let roots = base.join("s.roots");
-    std::fs::write(&roots, format!("vr-ide-roots 1\n+{}\nend\n", x.display())).unwrap();
+    std::fs::write(
+        &roots,
+        format!(
+            "vr-ide-roots 1\n+{}\n={}\nend\n",
+            x.display(),
+            config.display()
+        ),
+    )
+    .unwrap();
     let bash = |cmd: &str| {
         json!({ "tool_name": "Bash", "tool_input": { "command": cmd }, "cwd": x }).to_string()
     };
+    let (xs, ys, cs) = (x.display(), y.display(), config.display());
     for cmd in [
         "rm -rf .worktrees/*".to_string(),
         "rm docs/*.md".to_string(),
-        format!("rm -rf {}/.worktrees/*", x.display()),
-        format!("ls {}/*", y.display()),
+        "rm -rf *".to_string(),
+        "touch docs/x{1..3}.md".to_string(),
+        format!("rm -rf {xs}/.worktrees/*"),
+        format!("ls {ys}/*"),
+        format!("ln -s {cs}/settings.toml s"),
     ] {
         let out = hook(&base, &roots, &bash(&cmd));
         assert_eq!(out.status.code(), Some(0), "{cmd}: {out:?}");
-        assert!(out.stderr.is_empty(), "{cmd}: {out:?}");
+        assert!(
+            out.stdout.is_empty() && out.stderr.is_empty(),
+            "{cmd}: {out:?}"
+        );
     }
     for cmd in [
-        format!("rm -rf {}/*", y.display()),
-        format!("rm -rf {}/{{a,../y}}", x.display()),
+        "echo '{}' > .clau*/settings.json",
+        "rm -rf .cl*",
+        "touch {.claude,docs}/settings.json",
+        "ln .claude/settings.json s",
+    ] {
+        let out = hook(&base, &roots, &bash(cmd));
+        assert_eq!(out.status.code(), Some(0), "{cmd}: {out:?}");
+        let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(
+            v["hookSpecificOutput"]["permissionDecision"], "ask",
+            "{cmd}"
+        );
+    }
+    for cmd in [
+        format!("rm -rf {ys}/*"),
+        format!("rm -rf {xs}/{{a,../y}}"),
+        format!("cp f {{{ys}/b/f,}}"),
+        format!("rm {{{cs}/settings.toml,}}"),
+        "echo x > .config/vr-id?/settings.toml".to_string(),
+        "rm -rf .config/*".to_string(),
+        "rm -rf .c*".to_string(),
+        format!("ln {cs}/settings.toml s"),
+        format!("bash <<< 'rm -rf {ys}/b'"),
+        format!("bash -c -- 'rm -rf {ys}/b'"),
     ] {
         let out = hook(&base, &roots, &bash(&cmd));
         assert_eq!(out.status.code(), Some(2), "{cmd}: {out:?}");

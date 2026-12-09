@@ -150,8 +150,53 @@ Watch points (written without a compiler): closure calls with `&String` made exp
 | roots file I/O, atomic rewrite, broken-file restart | roots.rs `render`/`parse`/`read_roots`, `usage::rewrite_roots`, `restart::plan_roots_restart` | reused; format extended in place |
 | App and real-binary harnesses | roots_tests `Env`/`hook_file`/`hook`; hook_roots `Session`/`call`/`silent`/`denied`/`asked`/`bounded` | reused; new helpers `check_tools`, `check_shell`, `Env::expected` |
 
+## Round 2 fixes
+Review $TEAM_WS/review_BUG-ROOTCWD.md `## Round 2` on 9f1ca36; FU-HOOKGAPS folded into finding 1. No cargo (D-WS2-41); `rustfmt --edition 2024` on roots.rs, roots_tests.rs, tests/hook_roots.rs only; copies before editing in qa-artifacts/BUG-ROOTCWD/*.r2fix-base.
+
+Per finding:
+1. [major] fixed (crates/vr-ide/src/ai/roots.rs):
+   - `shell` brace-expands every write word first (`braces`, bash rules: nested groups, `$`/`\` before `{` skipped; a sequence `{1..9}` becomes `*`), capped at `SHELL_PATHS_MAX` (past it: `Deny(BROKEN)`). Then `~`/`$HOME`, then the absolute/relative split, so `{/cfg/x,}` is `/cfg/x`.
+   - `glob_folder` is replaced by `glob_split` (fixed folder + `Pattern::{Plain, Any, Parts}`) and `Sets::glob_write`. The fixed folder is judged as before. Then `Deny(OWN)` when a config-folder form lies below it and the pattern's components match its components (the folder, a path in it, or a glob that names a folder holding it, such as `rm -rf .c*`). `Ask(PROTECTED)` when a component can match `.claude`. A pattern that climbs (`..` after a glob) is `/` and matches anything.
+   - `glob_match` / `one` / `class` follow bash for one component (`*`, `?`, `[…]`, `!`/`^`, ranges, `\`). A leading `.` is matched only by a literal `.`, unless the command mentions `dotglob` or `GLOBIGNORE`. Named classes (`[[:alpha:]]`) match anything (errs towards matching). The matching is linear (one star backtrack point), so it cannot hang.
+   - Accepted false refusal: a glob that names a folder holding the config folder is refused even for a copy into it (`cp f ~/.c*`). Not changed: a plain (non-glob) write to a folder holding the config folder (`rm -rf ~/.config`) still passes, as before. It is not in the finding, and refusing it would also refuse `cp f ~/`. Written down as a remaining limit.
+2. [low] fixed: `ln` / `link` without `-s` / `--symbolic` count every source as written (`writes_of`, COPIES_TO arm).
+3. [low] fixed: new `Redir::Str` for `<<<`; `read_command` reads here-strings as scripts when a shell reads stdin; a shell's `-c --` skips the `--`. A pipe into a shell (`echo … | sh`) is named as not seen in the module doc item 4 and README.
+4. [low] fixed (`parse`): `%` lines of an older vr-ide's file are writable again, and an own folder holding a `%` part is dropped from `own` (the rest of it is then outside, still refused). An old session can again write its own auto-clear hand-off file; its config folder stays refused.
+5. [minor] fixed. Module doc item 4 now says "for the programs the hook knows only" and points at `CHANGES_ARGS` / `COPIES_TO`. README lists every program and names what is not seen (any other program, `zip`, `split`, `awk -i inplace`, `7z`, files named inside a patch, a pipe into a shell). Table extended:
+   - `gzip`, `gunzip`, `bzip2`, `bunzip2`, `xz`, `unxz`, `zstd`, `rename` (CHANGES_ARGS, 44 entries);
+   - `git rm` / `mv` (paths + working folder) and the working folder for `checkout`, `switch`, `restore`, `reset`, `apply`, `am`, `stash`, `clean`, `pull`, `merge`, `rebase`, `cherry-pick`, `revert`, `commit`;
+   - `patch` (working folder, `-d` / `-o` / `-r`, the files given).
+
+   README also says the state folder holds each session's own folder-list and settings files, so all of this is a guard rail.
+6. [minor, capabilities lines of FU-AUTOSW / BUG-ACCSW / BUG-MONIDLE in 9f1ca36] not mine to drop (other tasks' lines; BASE-1): left for the leader. This round only extends the workspace-grant line (`braces`, `glob_match`, `Sets::glob_write`, here-string, hard links).
+
+Tests added or changed (to run at the gate):
+- roots_tests `braces_and_globs_expand_as_bash_does` (new): brace expansion incl. nested, absolute alternatives, sequences, literals, cap; 19 glob/name cases incl. the dot rule and dotglob.
+- roots_tests `every_path_a_shell_word_can_expand_to_is_judged` (new, every shell tool):
+  - ask: `.clau*`, `.cl*`, `.c*`, `{.claude,y}`, `*/.claude`, dotglob `*`, hard link of a `.claude` file;
+  - Deny(OWN): `{<cfg>/settings.toml,}`, `vr-id?`, `vr-id[a-z]`, `.config/*/…`, `.config/{vr-ide,x}`, `.c*`, `.*`, dotglob `*`, `ln` / `ln -f` of a config file;
+  - Outside: braces made absolute, hard link and `link`, `bash <<<`, `sh <<<"…"`, `bash -c --`, `gzip`, `xz -d`, `git rm`, `git -C … checkout`, `cd … && git pull`, `patch -d`, `patch <file>`;
+  - Silent: `rm -rf *`, `.config2*`, sequences, `ln -s`, `cat <<<`, `git checkout -- f`, `patch -p1`, `gzip f.txt`.
+- roots_tests `the_roots_file_reads_back_what_was_written` (changed): an old file with `%` parts parses to them writable and the state `=` dropped, the config `=` kept; Write to the hand-off file Silent, to another hand-off Outside, to the config Deny(OWN).
+- hook_roots `a_glob_is_judged_by_every_path_it_can_match` (replaces `a_glob_is_judged_by_the_folder_it_can_match_in`): through the real binary, with a config folder inside the start folder:
+  - silent: `*`, sequences, `ln -s`;
+  - ask: `.clau*`, `.cl*`, `{.claude,docs}`, hard link of a `.claude` file;
+  - exit 2: braces made absolute, `vr-id?`, `.config/*`, `.c*`, hard link of a config file, `bash <<<`, `bash -c --`.
+
+Red proof at the gate (mutate the final roots.rs from a copy, run, cp back, cmp; BASE-51):
+- M6: `glob_write` returns `Some(d)` right after `self.write` → red: `every_path_a_shell_word_can_expand_to_is_judged` (ask and Deny rows), hook_roots `a_glob_is_judged_by_every_path_it_can_match`.
+- M7: in `shell`, `words = vec![w.clone()]` instead of `braces` → red: the brace rows of both tests and `braces_and_globs_expand_as_bash_does` is unaffected (unit).
+- M8: drop the hard-link `w.extend(all…)` → red: the `ln` rows.
+- M9: drop `else if *r == Redir::Str` → red: the `<<<` rows.
+- M10: `b'%' => {}` in `parse` → red: `the_roots_file_reads_back_what_was_written`.
+- On 9f1ca36 itself the new tests do not compile (`braces`, `glob_match` do not exist), so the mutations are the red proof.
+
+Gate commands: unchanged (items 1–5 under "Tests for the gate" above). roots_tests now has 29 tests; hook_roots has 11.
+
+Re-read for types: `glob_write` (match guard before move, closures `fits` / `reaches` take slices, `*n` deref), `braces` / `group` / `sequence` (byte indices only at ASCII `{` `,` `}`), `glob_match` / `one` / `class` (indices bounded by `get`), `Redir::Str` (no exhaustive match on `Redir` elsewhere), `writes_of` (`&String == &str`, `cluster(&String)` coercion), the test imports (`braces`, `glob_match`).
+
 ## Rule compliance
-unverified: tree not compiled since the round-2 rewrite (D-WS2-41: build only at the batch gate); every `pass` naming a test means "written, to run at the gate".
+unverified: tree not compiled since the round-2 fixes (D-WS2-41: build only at the batch gate); every `pass` naming a test means "written, to run at the gate".
 
 | Rule | Status | Evidence |
 |---|---|---|
@@ -165,7 +210,7 @@ unverified: tree not compiled since the round-2 rewrite (D-WS2-41: build only at
 | BASE-11 | pass | no checkout/restore/stash/reset; files rebuilt only from my own copies in qa-artifacts |
 | BASE-16 | pass | roots.rs changed in place; take-back code (`revoked`, `granted`, `outdated`, exempt parts, `state_of_file`, old word/piece checks, Glob/Grep path parsing) removed; `## Reuse (round 2)` |
 | BASE-19 | pass | Round 2 progress lines |
-| BASE-20 | pass | module doc, settings.rs doc, defaults/settings.toml, README, restart.rs docs, i18n texts, capabilities line; docs/ has no grant text |
+| BASE-20 | pass | module doc, settings.rs doc, defaults/settings.toml, README, restart.rs docs, i18n texts, capabilities line; docs/ has no grant text; round-2 fixes: module doc item 4 and README name the closed program table, braces/globs, here-strings, hard links, the pipe-into-shell limit and the state-folder consequence |
 | BASE-22 | pass | test names in the files' sentence style; helpers beside `each_tool` / `sh` |
 | BASE-23 | pass | every entry path: Read/Glob/Grep/Edit/Write/MultiEdit/NotebookEdit (`check_tools`), Bash/PowerShell/Monitor (`check_shell`), real binary through the settings' hook command |
 | BASE-24 | pass | nothing staged or committed |
@@ -174,7 +219,7 @@ unverified: tree not compiled since the round-2 rewrite (D-WS2-41: build only at
 | BASE-34 | pass | the installed hook's refusal of a notes heredoc was not worked around in the shell; notes written with the Edit tool |
 | BASE-38 | pass | `rustfmt --edition 2024` on the six changed .rs files only |
 | BASE-43 | pass | applies to every local claude session (start/restart/switch go through `start_run` → `for_session`, plus `sync`) |
-| BASE-51 | pass | originals copied to qa-artifacts/BUG-ROOTCWD/*.r2base before rewriting; mutation protocol written for the gate |
+| BASE-51 | pass | originals copied to qa-artifacts/BUG-ROOTCWD/*.r2base before rewriting; mutation protocol written for the gate; round-2 fixes: copies *.r2fix-base |
 | BASE-54 | pass | scratch only in qa-artifacts/BUG-ROOTCWD |
 | COST-1 | pass | no heavy command run here |
 | COST-3 | pass | no sleep/pgrep polling |
@@ -188,8 +233,8 @@ unverified: tree not compiled since the round-2 rewrite (D-WS2-41: build only at
 | COST-37 | pass | gate commands use CARGO_TARGET_DIR=qa-artifacts/BUG-ROOTCWD/target |
 | AC-1 | pass | no taken-back state in roots file, sync, hook, restart, docs; `a_root_leaving_the_workspace_stays_readable_and_is_no_longer_writable`, `every_running_session_follows_the_workspace`, hook_roots `the_real_hook_follows_a_running_session` (reason without "removed") |
 | AC-2 | pass | `a_session_writes_its_start_folder_and_every_listed_root_and_nothing_else`, `a_write_lands_only_in_the_writable_folders_and_the_state_folder`, `a_shell_write_inside_the_writable_folders_is_left_to_claude`, hook_roots `the_real_hook_lets_a_session_write_its_start_folder_whatever_the_workspace_lists` |
-| AC-3 | pass | outside place = state folder (D-WS2-37 rev / 38), message names it (`outside_text`, `the_answer_is_what_claude_reads`); `a_shell_write_outside_the_writable_folders_is_refused`, `reads_are_never_refused`, hook_roots `the_hook_refuses_a_write_outside_and_leaves_the_rest_to_claude`, `the_real_hook_guards_shell_writes`, `a_glob_is_judged_by_the_folder_it_can_match_in`; shell-write limits documented (module doc item 4, README) |
-| AC-4 | pass | `.claude` ask: `dot_claude_in_a_writable_folder_asks_before_an_edit`, start-folder and real-binary cases; config refused: `vr_ides_config_folder_is_never_written_and_its_state_folder_is`, hook_roots `the_hook_lets_a_session_write_the_state_folder_but_not_the_config_folder` (state part replaced by D-WS2-38) |
+| AC-3 | pass | outside place = state folder (D-WS2-37 rev / 38), message names it (`outside_text`, `the_answer_is_what_claude_reads`); `a_shell_write_outside_the_writable_folders_is_refused`, `reads_are_never_refused`, hook_roots `the_hook_refuses_a_write_outside_and_leaves_the_rest_to_claude`, `the_real_hook_guards_shell_writes`, `a_glob_is_judged_by_every_path_it_can_match`, `every_path_a_shell_word_can_expand_to_is_judged` (braces made absolute, here-string, `-c --`, new programs), `braces_and_globs_expand_as_bash_does`; shell-write limits documented (module doc item 4, README) |
+| AC-4 | pass | `.claude` ask: `dot_claude_in_a_writable_folder_asks_before_an_edit`, start-folder and real-binary cases; config refused: `vr_ides_config_folder_is_never_written_and_its_state_folder_is`, hook_roots `the_hook_lets_a_session_write_the_state_folder_but_not_the_config_folder` (state part replaced by D-WS2-38); globs/braces/hard links reaching config or `.claude`: `every_path_a_shell_word_can_expand_to_is_judged`, hook_roots `a_glob_is_judged_by_every_path_it_can_match` |
 | AC-5 | pass | real-binary tests in tests/hook_roots.rs for AC-1..AC-4 plus decision-level tests in roots_tests.rs (run at the gate) |
 | USER-4 "no writes to the user's config outside vr-ide's own state" | pass | tests use temp folders and synthetic HOMEs only |
 | USER-13 "decisions are made in code" | pass | shell writes from a code table (`writes_of`); start folder from `start_run`; restarts decided by `sync` |

@@ -35,21 +35,26 @@
 //!    and never resolved again: a folder swapped for a link later does not carry the link's
 //!    target along. Input or a roots file the hook cannot read, a panic, or no answer within
 //!    [`WATCHDOG`] refuses the call.
-//! 4. What a shell command writes, as far as the hook can tell ([`writes_of`]): the command is
-//!    split into simple commands, and a write is the target of an output redirection (`>`,
-//!    `>>`, `>|`, `&>`, `<>`, `>&file`; `/dev/null`, `/dev/stdout`, `/dev/stderr`, `/dev/tty`
-//!    and `/dev/fd/<n>` are no files), every argument of a command that changes the paths it
-//!    is given (`rm`, `mv`, `mkdir`, `touch`, `tee`, `chmod`, …), the destination of a copy or
-//!    link (`cp`, `ln`, `install`, `rsync`, `scp`), the output of `dd`, `curl`, `wget`, `sort`,
-//!    `unzip`, `tar`, `mktemp`, `git clone` / `init` / `worktree add`, the files of `sed -i` and
-//!    `perl -i`, the start folders of a `find` that deletes or runs such a command, and the
-//!    same inside `sh -c '…'`, `eval '…'` and a here-document fed to a shell. A glob stands for
-//!    its fixed folder; relative paths are read from the working folder and from every folder
-//!    the command changes to. Not seen: a program that writes where its own code or settings
-//!    say (a build, `git commit`, `npm install`, a script file, an interpreter's `-c` code),
-//!    paths from variables other than `$HOME` / `$PWD`, from `xargs` or from command output,
-//!    and a link inside a writable folder that a glob matches. claude's own permission rules
-//!    still apply to every shell command.
+//! 4. What a shell command writes, for the programs the hook knows only ([`writes_of`]): the
+//!    command is split into simple commands, and a write is the target of an output
+//!    redirection (`>`, `>>`, `>|`, `&>`, `<>`, `>&file`; `/dev/null`, `/dev/stdout`,
+//!    `/dev/stderr`, `/dev/tty` and `/dev/fd/<n>` are no files), every argument of a program in
+//!    [`CHANGES_ARGS`], the destination of one in [`COPIES_TO`] (and the sources of a hard
+//!    link: the link is the same file), the output of `dd`, `curl`, `wget`, `sort`, `unzip`,
+//!    `tar`, `mktemp`, `git clone` / `init` / `worktree add`, `git rm` / `mv`, the working
+//!    folder of a git command that changes the working tree and of `patch`, the files of
+//!    `sed -i` and `perl -i`, the start folders of a `find` that deletes or runs such a
+//!    command, and the same inside `sh -c '…'`, `eval '…'`, a here-document or a here-string
+//!    fed to a shell. Braces are expanded first (`{a,/b}` is `a` and `/b`); a glob is judged
+//!    by its fixed folder and by what its pattern can match below it ([`Sets::glob_write`]):
+//!    vr-ide's config folder refused, a `.claude` folder asked. Relative paths are read from
+//!    the working folder and from every folder the command changes to. Not seen: any other
+//!    program's writes (a build, `npm install`, `zip`, `awk -i inplace`, a script file, an
+//!    interpreter's `-c` code), the files named inside a patch, paths from variables other
+//!    than `$HOME` / `$PWD`, from `xargs`, from command output or piped into a shell, and a
+//!    link inside a writable folder that a glob matches. claude's own permission rules still
+//!    apply to every shell command. All of it is a guard rail: the state folder sessions may
+//!    write holds their own roots and settings files (D-WS2-38).
 //!
 //! A remote window's sessions run on the server and never get any of it (D131).
 
@@ -494,8 +499,10 @@ pub fn render(r: &Roots) -> Vec<u8> {
 }
 
 /// The roots in `bytes`; `None` unless it is exactly what [`render`] writes. A file an older
-/// vr-ide wrote still reads: its start folder (`@`) is writable, its taken-back roots (`-`) and
-/// the parts of its own folders sessions could write (`%`) mean nothing any more.
+/// vr-ide wrote still reads: its start folder (`@`) is writable, its taken-back roots (`-`)
+/// mean nothing any more, and the parts of its own folders its sessions could write (`%`, such
+/// as the auto-clear hand-off file) stay writable; an own folder holding such a part is then
+/// no longer refused as a whole, so the rest of it is outside like any unlisted folder.
 pub fn parse(bytes: &[u8]) -> Option<Roots> {
     let body = bytes.strip_suffix(b"\n")?;
     let mut lines = body.split(|b| *b == b'\n');
@@ -503,6 +510,7 @@ pub fn parse(bytes: &[u8]) -> Option<Roots> {
         return None;
     }
     let mut r = Roots::default();
+    let mut parts: Vec<PathBuf> = Vec::new();
     let mut ended = false;
     for line in lines {
         if ended {
@@ -521,10 +529,13 @@ pub fn parse(bytes: &[u8]) -> Option<Roots> {
             b'+' | b'@' => r.writable.push(path),
             b'>' => r.state.push(path),
             b'=' => r.own.push(path),
-            b'-' | b'%' => {}
+            b'%' => parts.push(path),
+            b'-' => {}
             _ => return None,
         }
     }
+    r.own.retain(|o| !parts.iter().any(|p| p.starts_with(o)));
+    r.writable.extend(parts);
     ended.then_some(r)
 }
 
@@ -657,6 +668,48 @@ impl Sets {
             Decision::Silent
         }
     }
+
+    /// The answer for a shell write to `p`, which may hold glob characters: its fixed folder
+    /// is judged as a write ([`Sets::write`]); then a config folder the pattern below that
+    /// folder can match (the folder itself, a path in it or one holding it) is refused, and a
+    /// pattern that can match a `.claude` folder is asked. A leading `.` is matched only by a
+    /// literal one unless `dotglob` (bash's default). `None`: a form could not be made.
+    fn glob_write(&self, p: &Path, dotglob: bool) -> Option<Decision> {
+        let (folder, pattern) = glob_split(p);
+        let forms = path_forms(&folder)?;
+        let d = self.write(&forms);
+        let parts = match pattern {
+            _ if matches!(d, Decision::Deny(_) | Decision::Outside(_)) => return Some(d),
+            Pattern::Plain => return Some(d),
+            Pattern::Any => None,
+            Pattern::Parts(parts) => Some(parts),
+        };
+        let can = |pat: &[u8], name: &[u8]| glob_match(pat, name, dotglob);
+        let fits = |names: &[&[u8]]| {
+            parts
+                .as_ref()
+                .is_none_or(|ps| ps.iter().zip(names).all(|(p, n)| can(p.as_slice(), *n)))
+        };
+        let reaches = |o: &PathBuf| {
+            forms.iter().any(|f| {
+                let Ok(rel) = o.strip_prefix(f) else {
+                    return false;
+                };
+                let names: Vec<&[u8]> = rel.iter().map(OsStr::as_bytes).collect();
+                !names.is_empty() && fits(names.as_slice())
+            })
+        };
+        if self.own.iter().any(reaches) {
+            Some(Decision::Deny(OWN))
+        } else if parts
+            .as_ref()
+            .is_none_or(|ps| ps.iter().any(|p| can(p.as_slice(), &b".claude"[..])))
+        {
+            Some(Decision::Ask(PROTECTED))
+        } else {
+            Some(d)
+        }
+    }
 }
 
 /// The answer for claude's PreToolUse `input` given the session's `roots` (`None`: the roots
@@ -734,32 +787,39 @@ fn shell(v: &Value, sets: &Sets) -> Decision {
             return Decision::Deny(BROKEN);
         }
     }
+    // `shopt -s dotglob` or `GLOBIGNORE` lets a glob match a leading `.`.
+    let dotglob = cmd.contains("dotglob") || cmd.contains("GLOBIGNORE");
     let mut ask = false;
     let mut count = 0;
     for w in &parsed.writes {
-        let t = exp(w.as_str());
-        if t.is_empty() || t == "-" || device(&t) {
-            continue;
-        }
-        let paths: Vec<PathBuf> = if t.starts_with('/') {
-            vec![PathBuf::from(&t)]
-        } else if bases.is_empty() {
+        // Brace expansion comes first in bash, before `~` and before the word is a path.
+        let mut words = Vec::new();
+        if !braces(w.as_str(), &mut words) {
             return Decision::Deny(BROKEN);
-        } else {
-            bases.iter().map(|b| b.join(&t)).collect()
-        };
-        for p in paths {
-            count += 1;
-            if count > SHELL_PATHS_MAX {
-                return Decision::Deny(BROKEN);
+        }
+        for t in &words {
+            let t = exp(t.as_str());
+            if t.is_empty() || t == "-" || device(&t) {
+                continue;
             }
-            let Some(forms) = path_forms(&glob_folder(&p)) else {
+            let paths: Vec<PathBuf> = if t.starts_with('/') {
+                vec![PathBuf::from(&t)]
+            } else if bases.is_empty() {
                 return Decision::Deny(BROKEN);
+            } else {
+                bases.iter().map(|b| b.join(&t)).collect()
             };
-            match sets.write(&forms) {
-                Decision::Silent => {}
-                Decision::Ask(_) => ask = true,
-                refused => return refused,
+            for p in paths {
+                count += 1;
+                if count > SHELL_PATHS_MAX {
+                    return Decision::Deny(BROKEN);
+                }
+                match sets.glob_write(&p, dotglob) {
+                    None => return Decision::Deny(BROKEN),
+                    Some(Decision::Silent) => {}
+                    Some(Decision::Ask(_)) => ask = true,
+                    Some(refused) => return refused,
+                }
             }
         }
     }
@@ -807,19 +867,185 @@ fn device(t: &str) -> bool {
         .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
 }
 
-/// The folder a glob `p` can match in: its fixed folder (up to the first glob character), or
-/// `/` when the pattern can climb out of it (`..` after a glob character, as in `{a,../x}`).
-fn glob_folder(p: &Path) -> PathBuf {
+/// What follows the fixed folder of a shell path ([`glob_split`]).
+#[derive(Debug, PartialEq, Eq)]
+enum Pattern {
+    /// No glob character: the path is the folder.
+    Plain,
+    /// The pattern can climb out of the folder (`..` after a glob character): anything.
+    Any,
+    /// The path components below the folder, the first of them a glob.
+    Parts(Vec<Vec<u8>>),
+}
+
+/// The folder a glob `p` can match in and the pattern below it: its fixed folder (up to the
+/// first glob character), or `/` when the pattern can climb out of it.
+fn glob_split(p: &Path) -> (PathBuf, Pattern) {
     let text = p.as_os_str().as_bytes();
     let Some(i) = text.iter().position(|b| b"*?[{".contains(b)) else {
-        return p.to_path_buf();
+        return (p.to_path_buf(), Pattern::Plain);
     };
     if text[i..].windows(2).any(|w| w == b"..") {
-        return PathBuf::from("/");
+        return (PathBuf::from("/"), Pattern::Any);
     }
-    let head = &text[..i];
-    let cut = head.iter().rposition(|b| *b == b'/').unwrap_or(0);
-    PathBuf::from(OsStr::from_bytes(&head[..=cut]))
+    let cut = text[..i].iter().rposition(|b| *b == b'/').unwrap_or(0);
+    let parts = text[cut + 1..]
+        .split(|b| *b == b'/')
+        .filter(|c| !c.is_empty() && *c != b".")
+        .map(<[u8]>::to_vec)
+        .collect();
+    (
+        PathBuf::from(OsStr::from_bytes(&text[..=cut])),
+        Pattern::Parts(parts),
+    )
+}
+
+/// Bash's brace expansion of `w` into `out` (`a{b,c}d`, nested groups; a sequence such as
+/// `{1..9}` becomes `*`, which can match every name it gives). `false` past
+/// [`SHELL_PATHS_MAX`] words.
+fn braces(w: &str, out: &mut Vec<String>) -> bool {
+    if out.len() > SHELL_PATHS_MAX {
+        return false;
+    }
+    let b = w.as_bytes();
+    for (i, _) in w.match_indices('{') {
+        if i > 0 && matches!(b[i - 1], b'$' | b'\\') {
+            continue;
+        }
+        let Some((end, commas)) = group(&b[i + 1..]) else {
+            continue;
+        };
+        let close = i + 1 + end;
+        let inner = &w[i + 1..close];
+        let (pre, post) = (&w[..i], &w[close + 1..]);
+        if commas.is_empty() {
+            if sequence(inner) {
+                return braces(&format!("{pre}*{post}"), out);
+            }
+            continue;
+        }
+        let mut start = 0;
+        for c in commas.into_iter().chain([inner.len()]) {
+            if !braces(&format!("{pre}{}{post}", &inner[start..c]), out) {
+                return false;
+            }
+            start = c + 1;
+        }
+        return true;
+    }
+    out.push(w.to_string());
+    out.len() <= SHELL_PATHS_MAX
+}
+
+/// The group after a `{`: the index of its closing `}` and of its top-level commas; `None`
+/// when it is not closed.
+fn group(b: &[u8]) -> Option<(usize, Vec<usize>)> {
+    let (mut depth, mut commas) = (0usize, Vec::new());
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'\\' => i += 1,
+            b'{' => depth += 1,
+            b'}' if depth == 0 => return Some((i, commas)),
+            b'}' => depth -= 1,
+            b',' if depth == 0 => commas.push(i),
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// `inner` is a brace sequence: `1..9`, `-3..3..2`, `a..z`.
+fn sequence(inner: &str) -> bool {
+    let parts: Vec<&str> = inner.split("..").collect();
+    let num = |s: &str| {
+        let d = s.strip_prefix('-').unwrap_or(s);
+        !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit())
+    };
+    let letter = |s: &str| s.len() == 1 && s.as_bytes()[0].is_ascii_alphabetic();
+    matches!(parts.len(), 2 | 3)
+        && ((num(parts[0]) && num(parts[1])) || (letter(parts[0]) && letter(parts[1])))
+        && parts.get(2).is_none_or(|s| num(*s))
+}
+
+/// Bash's match of one path component `name` against the glob `pat` (`*`, `?`, `[…]`, `\`);
+/// a leading `.` of `name` is matched only by a literal `.` unless `dotglob`. A character
+/// class (`[[:alpha:]]`) matches any character, so the hook errs towards matching.
+fn glob_match(pat: &[u8], name: &[u8], dotglob: bool) -> bool {
+    if !dotglob && name.first() == Some(&b'.') && !matches!(pat, [b'.', ..] | [b'\\', b'.', ..]) {
+        return false;
+    }
+    let (mut p, mut n) = (0, 0);
+    let mut star: Option<(usize, usize)> = None;
+    while n < name.len() {
+        if pat.get(p) == Some(&b'*') {
+            p += 1;
+            star = Some((p, n));
+        } else if let Some(len) = one(&pat[p..], name[n]) {
+            p += len;
+            n += 1;
+        } else if let Some((sp, sn)) = star {
+            p = sp;
+            n = sn + 1;
+            star = Some((sp, n));
+        } else {
+            return false;
+        }
+    }
+    pat[p..].iter().all(|b| *b == b'*')
+}
+
+/// The length of the pattern item at the start of `pat` when it matches the byte `c`.
+fn one(pat: &[u8], c: u8) -> Option<usize> {
+    match *pat.first()? {
+        b'*' => None,
+        b'?' => Some(1),
+        b'[' => match class(&pat[1..], c) {
+            Some((hit, len)) => hit.then_some(len + 1),
+            None => (c == b'[').then_some(1),
+        },
+        b'\\' if pat.len() > 1 => (pat[1] == c).then_some(2),
+        b => (b == c).then_some(1),
+    }
+}
+
+/// A bracket expression after its `[`: whether `c` is in it and its length with the closing
+/// `]`; `None` when it is not closed.
+fn class(pat: &[u8], c: u8) -> Option<(bool, usize)> {
+    let negate = matches!(pat.first(), Some(b'!' | b'^'));
+    let mut i = usize::from(negate);
+    let (mut hit, mut named, mut first) = (false, false, true);
+    loop {
+        let b = *pat.get(i)?;
+        if b == b']' && !first {
+            return Some((named || hit != negate, i + 1));
+        }
+        first = false;
+        if b == b'[' && matches!(pat.get(i + 1), Some(b':' | b'=' | b'.')) {
+            let kind = pat[i + 1];
+            let end = pat
+                .get(i + 2..)?
+                .windows(2)
+                .position(|w| w[0] == kind && w[1] == b']')?;
+            named = true;
+            i += 2 + end + 2;
+            continue;
+        }
+        let lo = if b == b'\\' {
+            i += 1;
+            *pat.get(i)?
+        } else {
+            b
+        };
+        if pat.get(i + 1) == Some(&b'-') && pat.get(i + 2).is_some_and(|e| *e != b']') {
+            hit |= lo <= c && c <= pat[i + 2];
+            i += 3;
+        } else {
+            hit |= lo == c;
+            i += 1;
+        }
+    }
 }
 
 // ---- what a shell command writes ----------------------------------------------------------------
@@ -848,8 +1074,10 @@ enum Redir {
     Out,
     /// `>&`: a file descriptor, or a file written when the word is none.
     OutDup,
-    /// `<`, `<<<`, `<&`: read.
+    /// `<`, `<&`: read.
     In,
+    /// `<<<`: the word is the command's input.
+    Str,
     /// `<<`, `<<-`: a here-document's delimiter.
     Here,
 }
@@ -959,7 +1187,7 @@ fn tokens(cmd: &str) -> (Vec<Tok>, Vec<String>) {
             '<' => {
                 let r = if chars.next_if_eq(&'<').is_some() {
                     if chars.next_if_eq(&'<').is_some() {
-                        Redir::In
+                        Redir::Str
                     } else {
                         let strip = chars.next_if_eq(&'-').is_some();
                         lx.redir(Redir::Here);
@@ -1022,6 +1250,7 @@ fn read_command(cmd: &str, depth: u8, out: &mut Parsed) {
     let (toks, bodies) = tokens(cmd);
     let mut words: Vec<String> = Vec::new();
     let mut stdin_shell = false;
+    let mut strings: Vec<String> = Vec::new();
     let mut i = 0;
     while i < toks.len() {
         match &toks[i] {
@@ -1035,6 +1264,8 @@ fn read_command(cmd: &str, depth: u8, out: &mut Parsed) {
                     let fd = w == "-" || (!w.is_empty() && w.bytes().all(|b| b.is_ascii_digit()));
                     if *r == Redir::Out || (*r == Redir::OutDup && !fd) {
                         out.writes.push(w.clone());
+                    } else if *r == Redir::Str {
+                        strings.push(w.clone());
                     }
                     i += 1;
                 }
@@ -1043,9 +1274,9 @@ fn read_command(cmd: &str, depth: u8, out: &mut Parsed) {
         i += 1;
     }
     stdin_shell |= simple(&words, depth, out);
-    // A here-document fed to a shell is a script.
+    // A here-document or a here-string fed to a shell is a script.
     if stdin_shell && depth < NEST_MAX {
-        for b in &bodies {
+        for b in bodies.iter().chain(&strings) {
             read_command(b, depth + 1, out);
         }
     }
@@ -1066,8 +1297,16 @@ const WRAPPER_VALUES: [&str; 20] = [
     "-E", "-h", "-t", "-S",
 ];
 /// Programs that change every path they are given (PowerShell's cmdlets and aliases too).
-const CHANGES_ARGS: [&str; 36] = [
+const CHANGES_ARGS: [&str; 44] = [
     "rm",
+    "gzip",
+    "gunzip",
+    "bzip2",
+    "bunzip2",
+    "xz",
+    "unxz",
+    "zstd",
+    "rename",
     "rmdir",
     "unlink",
     "shred",
@@ -1249,6 +1488,15 @@ fn writes_of(prog: &str, args: &[String], depth: u8, out: &mut Parsed) -> bool {
         p if COPIES_TO.contains(&p) => {
             let all = plain(args, &[]);
             let to = values(args, &["-t", "--target-directory", "-destination"]);
+            // A hard link is the same file under a second name: a later write to the link is a
+            // write to its source, so the source counts as written now.
+            let symbolic = args.iter().any(|a| {
+                a.eq_ignore_ascii_case("--symbolic")
+                    || cluster(a, false).is_some_and(|c| c.contains('s'))
+            });
+            if matches!(p, "ln" | "link") && !symbolic {
+                w.extend(all.iter().map(|a| a.to_string()));
+            }
             if p == "install" && args.iter().any(|a| a == "-d" || a == "--directory") {
                 w.extend(all.into_iter().cloned());
             } else if !to.is_empty() {
@@ -1342,8 +1590,34 @@ fn writes_of(prog: &str, args: &[String], depth: u8, out: &mut Parsed) -> bool {
                 Some("worktree") if rest.first().is_some_and(|a| *a == "add") => {
                     w.extend(rest.get(1).map(|d| d.to_string()));
                 }
+                Some("rm" | "mv") => {
+                    w.push(".".into());
+                    w.extend(rest.iter().map(|d| d.to_string()));
+                }
+                // These change the working tree of the repository the command runs in.
+                Some(
+                    "checkout" | "switch" | "restore" | "reset" | "apply" | "am" | "stash"
+                    | "clean" | "pull" | "merge" | "rebase" | "cherry-pick" | "revert" | "commit",
+                ) => w.push(".".into()),
                 _ => {}
             }
+        }
+        "patch" => {
+            // The files a patch changes are named inside it; the working folder (or `-d`'s)
+            // and the files given stand for them.
+            w.push(".".into());
+            w.extend(
+                plain(
+                    args,
+                    &["-p", "-i", "-o", "-r", "-d", "-D", "-B", "-F", "-z"],
+                )
+                .into_iter()
+                .cloned(),
+            );
+            w.extend(values(
+                args,
+                &["-o", "--output", "-d", "--directory", "-r", "--reject-file"],
+            ));
         }
         "sed" | "perl" => {
             let in_place = args.iter().any(|a| {
@@ -1433,7 +1707,10 @@ fn writes_of(prog: &str, args: &[String], depth: u8, out: &mut Parsed) -> bool {
             let script = args
                 .iter()
                 .position(|a| cluster(a, false).is_some_and(|c| c.ends_with('c')))
-                .and_then(|i| args.get(i + 1));
+                .and_then(|i| match args.get(i + 1) {
+                    Some(end) if end == "--" => args.get(i + 2),
+                    s => s,
+                });
             return match script {
                 Some(s) => {
                     if depth < NEST_MAX {
