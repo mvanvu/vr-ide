@@ -114,7 +114,7 @@ fn a_narrow_editor_column_falls_back_to_the_bottom() {
     draw(&mut app, 40, 12);
     assert_eq!(app.layout.terminal_sep, Rect::default());
     assert_eq!(app.layout.terminal.width, 40);
-    assert_eq!(app.layout.terminal.height, 5);
+    assert_eq!(app.layout.terminal.height, 4);
     // Explorer shown: 80 columns leave a 60-column editor column, 78 leave 59.
     app.explorer.visible = true;
     draw(&mut app, 80, 24);
@@ -487,7 +487,7 @@ fn the_pty_follows_every_layout_change() {
     app.run_command("terminal.toggle_position", CmdArgs::None);
     app.focus = Focus::Terminal;
     check(&mut app, "bottom");
-    assert_eq!(tab(&app).size(), (120, 15));
+    assert_eq!(tab(&app).size(), (120, 14));
 }
 
 /// A terminal started while the position is right starts at the right panel's size.

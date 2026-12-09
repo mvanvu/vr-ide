@@ -444,7 +444,7 @@ fn the_terminal_follows_the_panel_size() {
     for (w, h) in [(80, 24), (120, 40), (40, 12)] {
         draw(&mut app, w, h);
         let area = app.layout.terminal;
-        assert!(area.height >= 5, "{area:?}");
+        assert!(area.height >= 4, "{area:?}");
         assert_eq!(area.width, w);
         let want = format!("{} {}", area.height - 1, area.width);
         assert_eq!(
@@ -457,9 +457,15 @@ fn the_terminal_follows_the_panel_size() {
     }
     // Default height: 40 % of the screen, at least 5 rows.
     draw(&mut app, 80, 24);
-    assert_eq!(app.layout.terminal.height, 10);
+    assert_eq!(
+        app.layout.terminal.height + app.layout.terminal_top.height,
+        10
+    );
     draw(&mut app, 40, 12);
-    assert_eq!(app.layout.terminal.height, 5);
+    assert_eq!(
+        app.layout.terminal.height + app.layout.terminal_top.height,
+        5
+    );
 }
 
 #[test]
@@ -2063,4 +2069,64 @@ fn super_chords_are_not_forwarded_to_the_terminal() {
         assert!(!screen.contains(forwarded), "{forwarded}: {screen}");
     }
     crate::commands::terminal::shutdown(&mut app);
+}
+
+// ---- bottom panel top divider (FU-TDIV) ----------------------------------------------------
+
+/// The bottom panel draws a divider row above its tab bar, taken from the panel's rows: the
+/// editor keeps its rows and the PTY gets the grid under the tab bar.
+#[test]
+fn bottom_panel_has_a_top_divider() {
+    for (w, h) in [(80u16, 24u16), (120, 40)] {
+        let (_d, mut app) = snapshot_app();
+        let t = draw(&mut app, w, h);
+        let l = app.layout;
+        assert_eq!(l.terminal_top.height, 1, "{w}x{h}");
+        assert_eq!(l.terminal_top.y + 1, l.terminal.y, "{w}x{h}");
+        assert_eq!(l.terminal_top.width, l.terminal.width, "{w}x{h}");
+        assert_eq!(l.editor.y + l.editor.height, l.terminal_top.y, "{w}x{h}");
+        assert_eq!(l.terminal.y + l.terminal.height, l.status.y, "{w}x{h}");
+        let row: Vec<char> = row_text(&t, l.terminal_top.y).chars().collect();
+        assert_eq!(row[usize::from(l.terminal_top.x)], '─', "{w}x{h}");
+        assert_eq!(
+            row[usize::from(l.terminal_top.x + l.terminal_top.width - 1)],
+            '─'
+        );
+        assert_eq!(l.terminal_sep.width, 0);
+    }
+}
+
+/// A panel that fills the whole editor area needs no divider.
+#[test]
+fn bottom_panel_filling_the_editor_has_no_divider() {
+    let mut l = crate::ui::layout::compute(
+        ratatui::layout::Rect::new(0, 0, 40, 6),
+        0,
+        crate::ui::layout::Side::None,
+    );
+    crate::ui::layout::place_terminal(&mut l, 6, 90);
+    assert_eq!(l.terminal_top.height, 0);
+    assert_eq!(l.terminal.height, l.editor.height + l.terminal.height);
+}
+
+/// Dragging the divider resizes the panel like the tab bar's empty part does.
+#[test]
+fn bottom_divider_is_a_drag_handle() {
+    let (_d, mut app) = snapshot_app();
+    draw(&mut app, 80, 24);
+    let top = app.layout.terminal_top;
+    let before = app.terminal.height_percent;
+    let ev = |kind, row| crossterm::event::MouseEvent {
+        kind,
+        column: 5,
+        row,
+        modifiers: crossterm::event::KeyModifiers::NONE,
+    };
+    use crossterm::event::{MouseButton as MB, MouseEventKind as MK};
+    app.handle_mouse(ev(MK::Down(MB::Left), top.y));
+    app.handle_mouse(ev(MK::Drag(MB::Left), top.y - 3));
+    app.handle_mouse(ev(MK::Up(MB::Left), top.y - 3));
+    assert!(app.terminal.height_percent > before);
+    draw(&mut app, 80, 24);
+    assert_eq!(app.layout.terminal_top.y, top.y - 3);
 }

@@ -848,7 +848,8 @@ fn step_size(app: &mut App, up: bool) {
             share(right_cols(column, HEIGHT_MAX), column),
         )
     } else if !right && app.terminal.visible && screen > 0 && app.layout.terminal.height > 0 {
-        let total = app.layout.terminal.height + app.layout.editor.height;
+        let total =
+            app.layout.terminal.height + app.layout.terminal_top.height + app.layout.editor.height;
         let max_rows = if total >= TERMINAL_MIN_ROWS + EDITOR_MIN_ROWS {
             total - EDITOR_MIN_ROWS
         } else {
@@ -2045,8 +2046,9 @@ pub fn handle_mouse(app: &mut App, ev: &MouseEvent) -> bool {
     let inside = |r: Rect| {
         ev.column >= r.x && ev.column < r.x + r.width && ev.row >= r.y && ev.row < r.y + r.height
     };
-    // The separator of a panel on the right is its drag handle (T19).
-    if app.terminal.visible && inside(app.layout.terminal_sep) {
+    // The separator of a panel on the right, or the divider of one at the bottom, is its drag handle.
+    if app.terminal.visible && (inside(app.layout.terminal_sep) || inside(app.layout.terminal_top))
+    {
         if ev.kind == MK::Down(MB::Left) {
             app.terminal.resizing = true;
         }
