@@ -1269,3 +1269,52 @@ fn palette_key_column_shows_the_one_key() {
         assert!(items.iter().all(|i| !i.keys.contains("alt")));
     }
 }
+
+/// The Team commands are aliases of the ai-dev-team plugin: the palette neither lists nor finds
+/// them, while they stay registered for their keys, `/team ...` and the Team views.
+#[test]
+fn palette_hides_every_team_command_but_they_stay_registered() {
+    const TEAM: &[&str] = &[
+        "team.board",
+        "team.agent",
+        "team.import_board",
+        "team.answer",
+        "team.report",
+        "team.monitor",
+        "team.monitor_toggle",
+        "team.monitor_destination",
+        "ai.start_team",
+        "ai.team_update",
+        "ai.team_hangs_up",
+        "ai.team_iam_back",
+    ];
+    let (mut app, _) = test_app(Path::new("/p"));
+    app.run_command("app.palette", CmdArgs::None);
+    let listed = |app: &App| {
+        app.palette
+            .as_ref()
+            .unwrap()
+            .items
+            .iter()
+            .map(|i| i.name.to_string())
+            .collect::<Vec<_>>()
+    };
+    let all = listed(&app);
+    assert!(all.iter().any(|n| n == "file.save"));
+    for id in TEAM {
+        assert!(crate::commands::find(id).is_some(), "{id} stays registered");
+        assert!(!all.iter().any(|n| n == id), "{id} listed");
+        app.palette.as_mut().unwrap().input.set(id);
+        crate::commands::palette::refilter(&mut app);
+        assert!(!listed(&app).iter().any(|n| n == id), "{id} found by name");
+    }
+    for q in ["Team:", "Start Team", "Hang Up", "I'm Back"] {
+        app.palette.as_mut().unwrap().input.set(q);
+        crate::commands::palette::refilter(&mut app);
+        let found = listed(&app);
+        assert!(
+            !found.iter().any(|n| TEAM.contains(&n.as_str())),
+            "{q}: {found:?}"
+        );
+    }
+}

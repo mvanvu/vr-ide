@@ -292,14 +292,14 @@ Otherwise the team runs the prose path described above, unchanged:
 
 ### Tabs and commands
 
-- **Board tab.** `Team: Show Board` (palette, `team.board`) shows the board of the first folder
+- **Board tab.** `Team: Show Board` (`team.board`; not listed in the command palette) shows the board of the first folder
   in the AI panel: ID, task, owner, status and rounds, coloured by status, a one-line summary
   and a question line: "No pending question", or the question the leader asked with `ask_user`.
   It is read-only and refreshes by itself.
   `up`/`down`, `pageup`/`pagedown`, `home`/`end` scroll; `esc` closes it; a click on the tab bar
-  goes back to the sessions. While a question is open, `a` (or the palette command **Team:
+  goes back to the sessions. While a question is open, `a` (or the command **Team:
   Answer Question**, `team.answer`) asks for the answer; it goes only to the session that asked.
-- **Agent tab.** `Team: Show Agent` (palette, `team.agent`), or `enter` on the Board, opens a
+- **Agent tab.** `Team: Show Agent` (`team.agent`; not listed in the command palette), or `enter` on the Board, opens a
   worker's stream (role, task, model, state, the last events, cost). `left`/`right` or `tab`
   switch worker; `up`/`down`, page keys, `home`/`end` scroll (`end` follows the newest event);
   `esc` closes the pane, `esc` again closes the Board.
@@ -326,7 +326,7 @@ The monitor model is asked only to judge recorded text and to write rule wording
 | `Team: Show Monitor` (`team.monitor`) | Opens the Monitor view in the AI panel. |
 | `Team: Monitor Proposal Destination` (`team.monitor_destination`) | Switches the selected text proposal between the plugin repository and a user-level override (below). Same as `d` in the view. |
 
-None of them has a key binding; use the command palette. All three are local-only. In an SSH
+None of them has a key binding and the command palette does not list them (the Team commands are aliases of the ai-dev-team plugin). All three are local-only. In an SSH
 window, or while an SSH place is the active one, each is refused with the one "not available in
 an SSH workspace" notice, and the view is never drawn over a server session.
 

@@ -80,7 +80,24 @@ pub struct Palette {
 }
 
 /// Registered only so a `[terminal]` key can run them (D291, D330).
-const PALETTE_HIDDEN: &[&str] = &["terminal.new", "terminal.close"];
+/// The Team commands are aliases of the ai-dev-team plugin: their keys, `/team ...`, the Team
+/// views and menus run them, the palette does not list them.
+const PALETTE_HIDDEN: &[&str] = &[
+    "terminal.new",
+    "terminal.close",
+    "team.board",
+    "team.agent",
+    "team.import_board",
+    "team.answer",
+    "team.report",
+    "team.monitor",
+    "team.monitor_toggle",
+    "team.monitor_destination",
+    "ai.start_team",
+    "ai.team_update",
+    "ai.team_hangs_up",
+    "ai.team_iam_back",
+];
 
 /// Commands the palette offers: every registered one except itself, the placeholders of later
 /// tasks and the palette-hidden ones.

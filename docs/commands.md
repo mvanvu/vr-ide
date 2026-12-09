@@ -241,7 +241,7 @@ them.
 "AI: Hang Up (ai-dev-team)" (`ai.team_hangs_up`, also `/team hangs-up`) and "AI: I'm Back
 (ai-dev-team)" (`ai.team_iam_back`, also `/team iam-back`) are shortcuts for them: each types
 `/ai-dev-team:hangs-up` (or `/ai-dev-team:iam-back`) and Enter into the active AI tab, and does
-nothing else. They have no key of their own (command palette or `/team` only) and are not
+nothing else. They have no key of their own (`/team` only; the palette does not list them) and are not
 available in an SSH workspace. Nothing is typed, and one notice says why, when:
 
 - the active AI tab is not a running claude session on this machine;
