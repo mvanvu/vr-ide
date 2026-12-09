@@ -122,7 +122,8 @@ pub struct Settings {
     /// asked to write its hand-off; 0..=50, 0 never asks.
     pub ai_auto_clear_context_left: u8,
     /// A local claude session may read and edit every open local workspace root without a
-    /// prompt and loses a root the moment it leaves the workspace (P4-6, D130–D132).
+    /// prompt and loses a root the moment it leaves the workspace (P4-6, D130–D132), except
+    /// what lies in the folder the session was started in, which it always keeps (D-WS2-34).
     pub ai_edit_all_workspaces: bool,
     /// Font family of the window frontend; empty = the system monospace font. One line, at most
     /// 100 characters.

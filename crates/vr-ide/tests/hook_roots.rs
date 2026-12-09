@@ -235,6 +235,7 @@ impl Session {
             roots: vec![a.clone(), b.clone()],
             own,
             exempt,
+            start_dir: None,
         };
         let files =
             usage::prepare_claude_granted(&state, Path::new(BIN), &[], &[], Some(&grant)).unwrap();
@@ -607,6 +608,7 @@ fn granted(
         roots: roots.to_vec(),
         own,
         exempt,
+        start_dir: None,
     };
     let files =
         usage::prepare_claude_granted(state, Path::new(BIN), &[], &[], Some(&grant)).unwrap();
@@ -756,4 +758,142 @@ fn a_hung_hook_is_refused_within_about_five_seconds() {
         took >= Duration::from_secs(3) && took <= Duration::from_secs(8),
         "{took:?}"
     );
+}
+
+/// D-WS2-34 through the real binary: a command with a glob run in a live root is not refused
+/// because a taken-back folder lies below that root; a glob that can reach a taken-back root
+/// outside every live one still is.
+#[test]
+fn a_glob_in_a_live_root_is_not_refused_for_a_taken_back_folder_below_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path().canonicalize().unwrap();
+    let (x, y) = (base.join("x"), base.join("y"));
+    let wt = x.join(".worktrees/a");
+    let b = y.join("b");
+    for d in [&wt, &b, &x.join("docs")] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let roots = base.join("s.roots");
+    std::fs::write(
+        &roots,
+        format!(
+            "vr-ide-roots 1\n+{}\n-{}\n-{}\nend\n",
+            x.display(),
+            wt.display(),
+            b.display()
+        ),
+    )
+    .unwrap();
+    let bash = |cmd: &str| {
+        json!({ "tool_name": "Bash", "tool_input": { "command": cmd }, "cwd": x }).to_string()
+    };
+    for cmd in [
+        "ls .worktrees/*".to_string(),
+        "grep -n x docs/*.md".to_string(),
+        format!("ls {}/.worktrees/*", x.display()),
+    ] {
+        let out = hook(&base, &roots, &bash(&cmd));
+        assert_eq!(out.status.code(), Some(0), "{cmd}: {out:?}");
+        assert!(out.stderr.is_empty(), "{cmd}: {out:?}");
+    }
+    let out = hook(&base, &roots, &bash(&format!("rm -rf {}/*", y.display())));
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+}
+
+/// D-WS2-34 AC-4 through the real binary and the roots file vr-ide writes: a session started in
+/// `x` (a root, or no root while a worktree below it is one) keeps `x/.worktrees/a` for Edit and
+/// a shell command after that worktree, and `x` itself, are taken back; a taken-back `y/b`
+/// outside `x` is still refused, and so are writes into vr-ide's state folder inside `x`.
+#[test]
+fn the_real_hook_keeps_the_start_folder_after_a_worktree_below_it_is_taken_back() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().canonicalize().unwrap();
+    let x = home.join("x");
+    let wt = x.join(".worktrees/a");
+    let (b, other) = (home.join("y/b"), home.join("other"));
+    let state = x.join("state");
+    for d in [&wt, &b, &other] {
+        std::fs::create_dir_all(d).unwrap();
+        std::fs::write(d.join("f.txt"), "x").unwrap();
+    }
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&state)
+        .unwrap();
+    let s = Session::new();
+    // The start folder a root at start, or not (a worktree below it is one instead).
+    for (start_roots, steps) in [
+        (
+            vec![x.clone(), other.clone(), b.clone()],
+            vec![vec![other.clone(), b.clone()], vec![other.clone()]],
+        ),
+        (
+            vec![wt.clone(), other.clone(), b.clone()],
+            vec![vec![other.clone()]],
+        ),
+    ] {
+        let (own, exempt) = roots::own_folders(Some(&state), None);
+        let grant = Grant {
+            roots: start_roots.clone(),
+            own,
+            exempt,
+            start_dir: Some(x.clone()),
+        };
+        let mut files =
+            usage::prepare_claude_granted(&state, Path::new(BIN), &[], &[], Some(&grant)).unwrap();
+        let settings: Value =
+            serde_json::from_slice(&std::fs::read(&files.settings).unwrap()).unwrap();
+        let pre = settings["hooks"]["PreToolUse"].as_array().unwrap();
+        let ours = pre.iter().find(|e| e["matcher"] == MATCHER).unwrap();
+        let cmd = ours["hooks"][0]["command"].as_str().unwrap().to_string();
+        let f = files.roots.as_mut().unwrap();
+        for step in &steps {
+            f.update(step).unwrap();
+        }
+        let now = roots::read_roots(&f.path).unwrap();
+        assert_eq!(now.start_dir.as_ref(), Some(&x));
+        assert!(now.revoked.contains(&b), "{now:?}");
+        let what = format!("{start_roots:?}");
+        let in_wt = wt.join("f.txt");
+        let edit = call(
+            "Edit",
+            json!({ "file_path": in_wt, "old_string": "x", "new_string": "y" }),
+            None,
+        );
+        silent(
+            &s.run(&cmd, &edit),
+            &format!("Edit in the worktree, {what}"),
+        );
+        for c in [
+            format!("echo y > {}", in_wt.display()),
+            format!("rm -rf {}", wt.display()),
+        ] {
+            silent(&s.run(&cmd, &sh("Bash", &c, &x)), &format!("{c}, {what}"));
+        }
+        silent(
+            &s.run(&cmd, &sh("Bash", "rm f.txt", &wt)),
+            &format!("cwd in the worktree, {what}"),
+        );
+        let in_b = b.join("f.txt");
+        let edit_b = call("Edit", json!({ "file_path": in_b }), None);
+        let o = s.run(&cmd, &edit_b);
+        denied(&o, &format!("Edit in y/b, {what}"));
+        assert!(o.err.contains("removed from the workspace"), "{}", o.err);
+        denied(
+            &s.run(&cmd, &sh("Bash", &format!("rm {}", in_b.display()), &x)),
+            &format!("rm in y/b, {what}"),
+        );
+        denied(
+            &s.run(&cmd, &sh("Bash", "rm f.txt", &b)),
+            &format!("cwd in y/b, {what}"),
+        );
+        let own = call(
+            "Write",
+            json!({ "file_path": state.join("ai-state") }),
+            None,
+        );
+        let o = s.run(&cmd, &own);
+        denied(&o, &format!("state inside x, {what}"));
+        assert!(o.err.contains("own state"), "{}", o.err);
+    }
 }

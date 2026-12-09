@@ -1305,11 +1305,12 @@ fn start_run(
     let plugins_off = plugin_installs::for_session(app, tool, account, kind);
     // P4-6 (D130–D132): every local root, granted in the same settings file; never to the
     // native leader, whose allow list holds only the team tools (D142, SEC-O9), nor through a
-    // claude whose failed hook would not block (D141).
+    // claude whose failed hook would not block (D141). `root` is the folder the process starts
+    // in: the hook never takes it back (D-WS2-34).
     let granted = if grant.is_some() {
         None
     } else {
-        roots::for_session(app, tool)
+        roots::for_session(app, tool, root)
     };
     let granted = granted.filter(|_| roots::claude_supported(app, &program));
     // HU-0: a claude run's hand-off file, new for every run (an inherited one was removed with

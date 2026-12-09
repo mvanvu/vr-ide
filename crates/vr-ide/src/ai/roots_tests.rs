@@ -63,12 +63,14 @@ fn with_state(mut r: Roots, state: &Path) -> Roots {
     r
 }
 
-/// The roots file of a session started as `l` logged: `r` with vr-ide's state folder `state`,
-/// and the run's own hand-off file as one more exempt path (auto-clear writes it).
-fn session_roots(r: Roots, state: &Path, l: &Logged) -> Roots {
+/// The roots file of a session started as `l` logged in the folder `start`: `r` with vr-ide's
+/// state folder `state`, the run's own hand-off file as one more exempt path (auto-clear writes
+/// it), and `start` as its start folder.
+fn session_roots(r: Roots, state: &Path, l: &Logged, start: &Path) -> Roots {
     let mut r = with_state(r, state);
     assert!(Path::new(&l.handoff).is_absolute(), "{l:?}");
     r.exempt.push(PathBuf::from(&l.handoff));
+    r.start_dir = Some(start.to_path_buf());
     r
 }
 
@@ -168,6 +170,18 @@ fn the_roots_file_reads_back_what_was_written() {
         "vr-ide-roots 1\n+/w/a\n=/s\n%/s/accounts\n%/s/team/snap\nend\n"
     );
     assert_eq!(parse(&render(&own)), Some(own));
+    // The session's start folder (D-WS2-34): one line, last.
+    let mut started = roots(&[Path::new("/w/a")], &[Path::new("/w/x/wt")]);
+    started.start_dir = Some(PathBuf::from("/w/x"));
+    assert_eq!(
+        String::from_utf8(render(&started)).unwrap(),
+        "vr-ide-roots 1\n+/w/a\n-/w/x/wt\n@/w/x\nend\n"
+    );
+    assert_eq!(parse(&render(&started)), Some(started));
+    // One that cannot be named is left out: the hook is then only stricter.
+    let mut odd = roots(&[Path::new("/w/a")], &[]);
+    odd.start_dir = Some(PathBuf::from("/w/x\ny"));
+    assert_eq!(parse(&render(&odd)), Some(roots(&[Path::new("/w/a")], &[])));
 }
 
 #[test]
@@ -181,6 +195,9 @@ fn a_damaged_roots_file_is_not_read() {
         "vr-ide-roots 1\n*/w/a\nend\n",
         "vr-ide-roots 1\n+/w/a\nend\n+/w/b\n",
         "vr-ide-roots 1\n+\nend\n",
+        "vr-ide-roots 1\n@/w/x\n@/w/y\nend\n",
+        "vr-ide-roots 1\n@w/x\nend\n",
+        "vr-ide-roots 1\n@\nend\n",
     ] {
         assert_eq!(parse(bad.as_bytes()), None, "{bad:?}");
     }
@@ -1074,7 +1091,7 @@ fn a_new_claude_tab_gets_every_local_root() {
     let state = e.app.ai.state_dir.clone().unwrap();
     assert_eq!(
         read_roots(&file),
-        Some(session_roots(roots(&[&e.a, &b], &[]), &state, l)),
+        Some(session_roots(roots(&[&e.a, &b], &[]), &state, l, &e.a)),
         "{}",
         std::fs::read_to_string(&file).unwrap()
     );
@@ -1198,7 +1215,7 @@ fn removing_a_root_revokes_it_at_once_and_adding_it_back_restores_it() {
     let state = e.app.ai.state_dir.clone().unwrap();
     assert_eq!(
         read_roots(&file),
-        Some(session_roots(roots(&[&e.a], &[&b]), &state, &started))
+        Some(session_roots(roots(&[&e.a], &[&b]), &state, &started, &e.a))
     );
     // The shell too (D141).
     let rm = sh("Bash", &format!("rm -rf {}", in_b.display()), &e.a);
@@ -1212,7 +1229,12 @@ fn removing_a_root_revokes_it_at_once_and_adding_it_back_restores_it() {
     assert_eq!(hook(&file, "Edit", &in_b), Decision::Silent);
     assert_eq!(
         read_roots(&file),
-        Some(session_roots(roots(&[&e.a, &b], &[]), &state, &started))
+        Some(session_roots(
+            roots(&[&e.a, &b], &[]),
+            &state,
+            &started,
+            &e.a
+        ))
     );
     assert_eq!(decide(&rm, read_roots(&file).as_ref()), Decision::Silent);
 
@@ -1256,6 +1278,11 @@ fn a_session_that_lost_a_root_restarts_without_it() {
     assert_eq!(second.argv[at + 1], ID, "on its conversation");
     let file = hook_file(&second.settings);
     let now = read_roots(&file).unwrap();
+    assert_eq!(
+        now.start_dir.as_ref(),
+        Some(&e.a),
+        "the restart keeps its start folder"
+    );
     assert_eq!((now.current, now.revoked), (vec![e.a.clone()], vec![]));
     assert_ne!(e.app.ai.sessions[0].tab.pid(), pid);
     assert!(e.app.ai.restarts.is_empty());
@@ -1405,7 +1432,7 @@ fn the_setting_off_grants_nothing() {
         .map(|d| d.unwrap().file_name().to_string_lossy().into_owned())
         .collect();
     assert!(!names.iter().any(|n| n.ends_with(".roots")), "{names:?}");
-    assert_eq!(for_session(&e.app, &e.app.settings.ai_tools[0]), None);
+    assert_eq!(for_session(&e.app, &e.app.settings.ai_tools[0], &e.a), None);
 }
 
 /// The roots file goes with the session's other files; one the folder check refuses to
@@ -1583,4 +1610,218 @@ fn the_version_gate_boundaries() {
         let n = e.app.notices.iter().filter(|n| n.text == warn).count();
         assert_eq!(n, usize::from(!granted), "{version:?}: {:?}", e.app.notices);
     }
+}
+
+// ---- the session's own folder (D-WS2-34) -----------------------------------------------------
+
+/// D-WS2-34 (AC-1, AC-3, AC-4): a session keeps every path under the folder it was started in,
+/// also after that folder and then a folder below it are taken back (a worktree can be a root
+/// only while its parent is not: nested roots are refused), for the file tools and the shell
+/// alike; a taken-back root outside that folder stays refused, also through a link from inside
+/// it or a `cd` into it.
+#[test]
+fn a_session_keeps_its_start_folder_after_roots_under_it_are_taken_back() {
+    let mut e = Env::new();
+    let b = e.add("b");
+    e.start(0);
+    let file = hook_file(&e.starts(1)[0].settings);
+    let a = e.a.clone();
+    let wt = dir(&a.join(".worktrees/w"));
+    std::fs::write(wt.join("f.txt"), "x").unwrap();
+    e.remove(&a);
+    e.app.add_root(&wt).unwrap();
+    e.remove(&wt);
+    let c = e.add("c");
+    std::fs::write(c.join("f.txt"), "x").unwrap();
+    e.remove(&c);
+    let now = read_roots(&file).unwrap();
+    assert_eq!(now.current, vec![b.clone()]);
+    for p in [
+        wt.join("f.txt"),
+        a.join("f.txt"),
+        a.join("new/g.txt"),
+        wt.clone(),
+    ] {
+        for (tool, _) in each_tool(&p) {
+            assert_eq!(
+                hook(&file, tool, &p),
+                Decision::Silent,
+                "{tool} {}",
+                p.display()
+            );
+        }
+        for cmd in [
+            format!("echo x > {}", p.display()),
+            format!("rm -rf {}", p.display()),
+        ] {
+            for tool in ["Bash", "PowerShell", "Monitor"] {
+                assert_eq!(
+                    decide(&sh(tool, &cmd, &a), Some(&now)),
+                    Decision::Silent,
+                    "{tool}: {cmd}"
+                );
+            }
+        }
+    }
+    for cmd in ["ls .worktrees/*", "cd .worktrees/w && rm f.txt", "ls"] {
+        assert_eq!(
+            decide(&sh("Bash", cmd, &a), Some(&now)),
+            Decision::Silent,
+            "{cmd}"
+        );
+    }
+    assert_eq!(
+        decide(&sh("Bash", "rm f.txt", &wt), Some(&now)),
+        Decision::Silent
+    );
+    // Outside the start folder a taken-back root stays refused, whatever the working folder.
+    assert_eq!(
+        hook(&file, "Edit", &c.join("f.txt")),
+        Decision::Deny(REVOKED)
+    );
+    for (cmd, cwd) in [
+        (format!("rm {}/f.txt", c.display()), &a),
+        (format!("cd {} && rm f.txt", c.display()), &a),
+        ("rm f.txt".to_string(), &c),
+    ] {
+        assert_eq!(
+            decide(&sh("Bash", &cmd, cwd), Some(&now)),
+            Decision::Deny(REVOKED),
+            "{cmd}"
+        );
+    }
+    symlink(&c, a.join("to_c")).unwrap();
+    assert_eq!(
+        hook(&file, "Edit", &a.join("to_c/f.txt")),
+        Decision::Deny(REVOKED)
+    );
+    assert_eq!(
+        decide(&sh("Bash", "rm to_c/f.txt", &a), Some(&now)),
+        Decision::Deny(REVOKED)
+    );
+}
+
+/// D-WS2-34 at the decision, with the start folder `x` a current root, no root, or beside
+/// another root (AC-4): paths in `x` are never taken back, also when `x` itself was (AC-1);
+/// writes into vr-ide's own folders inside `x` stay refused (AC-2); a taken-back root outside
+/// `x` stays refused, through a link or `..` from `x`, a glob, or a later working folder
+/// (AC-3): the hook's `cwd` never widens the start folder.
+#[test]
+fn the_start_folder_is_never_taken_back_but_its_own_folders_and_the_rest_are() {
+    let t = tempfile::tempdir().unwrap();
+    let base = canon(t.path());
+    let x = dir(&base.join("x"));
+    let wt = dir(&x.join(".worktrees/a"));
+    let b = dir(&base.join("y/b"));
+    let other = dir(&base.join("other"));
+    let state = dir(&x.join("state"));
+    dir(&x.join("docs"));
+    for d in [&x, &wt, &b] {
+        std::fs::write(d.join("f.txt"), "x").unwrap();
+    }
+    symlink(&b, x.join("to_b")).unwrap();
+    let mut variants = Vec::new();
+    for current in [vec![x.as_path()], vec![], vec![other.as_path()]] {
+        let mut r = with_state(roots(&current, &[&wt, &b]), &state);
+        r.start_dir = Some(x.clone());
+        variants.push(r.clone());
+        // `x` itself taken back too.
+        r.revoked.push(x.clone());
+        variants.push(r);
+    }
+    let glob = format!("{}/*", wt.parent().unwrap().display());
+    for r in &variants {
+        let what = format!("{r:?}");
+        for p in [
+            wt.join("f.txt"),
+            wt.join("new/g.txt"),
+            x.join("f.txt"),
+            wt.clone(),
+        ] {
+            for (tool, input) in each_tool(&p) {
+                assert_eq!(
+                    decide(&input, Some(r)),
+                    Decision::Silent,
+                    "{tool} {p:?} {what}"
+                );
+            }
+        }
+        for cmd in [
+            format!("rm -rf {}", wt.display()),
+            format!("echo x > {}/f.txt", wt.display()),
+            format!("ls {glob}"),
+            "grep -n x docs/*.md".to_string(),
+            "cd .worktrees/a && rm f.txt".to_string(),
+        ] {
+            for tool in ["Bash", "PowerShell", "Monitor"] {
+                assert_eq!(
+                    decide(&sh(tool, &cmd, &x), Some(r)),
+                    Decision::Silent,
+                    "{tool}: {cmd} {what}"
+                );
+            }
+        }
+        assert_eq!(
+            decide(&sh("Bash", "rm f.txt", &wt), Some(r)),
+            Decision::Silent
+        );
+        // AC-2: vr-ide's own folder inside the start folder.
+        for tool in EDITS {
+            assert_eq!(
+                hook_input(r, tool, &state.join("ai-state")),
+                Decision::Deny(OWN),
+                "{tool} {what}"
+            );
+        }
+        let echo = format!("echo x > {}/ai-state", state.display());
+        assert_eq!(decide(&sh("Bash", &echo, &x), Some(r)), Decision::Deny(OWN));
+        // AC-3: outside the start folder.
+        for p in [
+            b.join("f.txt"),
+            x.join("to_b/f.txt"),
+            x.join("../y/b/f.txt"),
+        ] {
+            for (tool, input) in each_tool(&p) {
+                assert_eq!(
+                    decide(&input, Some(r)),
+                    Decision::Deny(REVOKED),
+                    "{tool} {p:?} {what}"
+                );
+            }
+        }
+        for (cmd, cwd) in [
+            (format!("rm {}/f.txt", b.display()), &x),
+            ("rm to_b/f.txt".to_string(), &x),
+            ("rm ../y/b/f.txt".to_string(), &x),
+            (format!("rm -rf {}/*", base.join("y").display()), &x),
+            (format!("cd {} && rm f.txt", b.display()), &x),
+            ("rm f.txt".to_string(), &b),
+            ("ls".to_string(), &b),
+        ] {
+            assert_eq!(
+                decide(&sh("Bash", &cmd, cwd), Some(r)),
+                Decision::Deny(REVOKED),
+                "{cmd} in {cwd:?} {what}"
+            );
+        }
+        let rel = call("Read", json!({ "file_path": "f.txt" }), Some(&b));
+        assert_eq!(decide(&rel, Some(r)), Decision::Deny(REVOKED), "{what}");
+    }
+    // Without a start folder (a file written before D-WS2-34) a taken-back folder below a
+    // folder that is no root is refused as before.
+    let old = roots(&[], &[&wt]);
+    assert_eq!(
+        hook_input(&old, "Edit", &wt.join("f.txt")),
+        Decision::Deny(REVOKED)
+    );
+}
+
+/// What [`decide`] answers for `tool` on `p` with the roots `r`.
+fn hook_input(r: &Roots, tool: &str, p: &Path) -> Decision {
+    let input = each_tool(p)
+        .into_iter()
+        .find(|(t, _)| *t == tool)
+        .unwrap()
+        .1;
+    decide(&input, Some(r))
 }
