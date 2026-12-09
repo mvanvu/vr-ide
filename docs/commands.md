@@ -90,7 +90,7 @@ or `ctrl+f8` / `ctrl+f9`, to change it) and falls back to the bottom while the e
 under 60 columns wide. A new terminal and closing one: the `+` and the `x` of each tab in the
 panel's tab bar, or `ctrl+n` / `ctrl+w` in a focused terminal (no slash command).
 
-`/ssh` (also: `ssh` and a space, or SSH: Connect to Host in the command list) lists the open SSH
+`/ssh` (also: `ssh` and a space in the command window) lists the open SSH
 sessions, the recently used lines and the `Host` names of `~/.ssh/config`; type what you would
 type after `ssh ` in a terminal (`-i credentials/key user@host`, `-p 2222 user@host`,
 `-J jump host`; quotes and `\` work, no shell runs it) and press Enter on its row. Relative paths
@@ -98,7 +98,7 @@ resolve in the workspace folder of the active file; the window shows `runs: ssh 
 resolved. The session starts in a terminal tab and takes the whole window once the login
 succeeded; see "SSH sessions" in the README.
 
-`/remote` (also: `ctrl+f1`, SSH: Connect to Host… in the command list) adds a folder of an SSH
+`/remote` (also: `ctrl+f1`) adds a folder of an SSH
 host to this window as one more place, beside the local folders. The list shows the recent remote workspaces (`#1`, `#2`, …)
 and the `Host` names of `~/.ssh/config`; a typed `user@host`, `host` or `user@host:port` is
 checked first ("SSH: not a valid target"). ssh logs in in a terminal tab that asks its own
@@ -109,7 +109,7 @@ a recent row opens its folders directly). Nothing local is closed: the window ga
 `remote.helper_download` in settings.toml say where the helper goes and whether it may be
 downloaded.
 
-SSH: Forget Target… (`remote.forget`, also the right-click menu of an `SSH: <target>` section
+SSH: Forget Target… (`remote.forget`, not in the command palette: the right-click menu of an `SSH: <target>` section
 header) removes everything vr-ide keeps for that target after one question (Cancel selected):
 the section, its session entry, its recent entries, the recovery copies the question lists and,
 when connected, the helper vr-ide installed on the server. `~/.ssh` is never touched; see
@@ -191,7 +191,7 @@ protocol does not send are marked).
 | `/term bottom` | Terminal panel at the bottom, for this session |
 | `/run <command>` | Type the command and Enter into the terminal (opens one) |
 | `/ai [<tool> [@account]]` | Start an AI tool of ai_tools in the AI panel (none: pick one); /ai rename <name>, usage, autoswitch on/off |
-| `/team [@account]` | Start the AI team: claude with the ai-dev-team plugin, in the workspace folder; /team report: the run report; /team update: download the newest ai-dev-team now; /team hangs-up, /team iam-back: type the plugin's command into the active claude tab |
+| `/team [@account]` | Start the AI team: claude with the ai-dev-team plugin, in the workspace folder; /team board, /team monitor, /team monitor on/off: the Team views and the monitor switch; /team report: the run report; /team update: download the newest ai-dev-team now; /team hangs-up, /team iam-back: type the plugin's command into the active claude tab |
 | `/ssh [ssh args]` | Open an SSH session, args as after ssh (none: list hosts) |
 | `/remote [host\|#n]` | Open a folder of an SSH host as this window's workspace (none: list hosts) |
 | `/ws add <folder>` | Add a folder to the workspace |
@@ -241,7 +241,7 @@ them.
 "AI: Hang Up (ai-dev-team)" (`ai.team_hangs_up`, also `/team hangs-up`) and "AI: I'm Back
 (ai-dev-team)" (`ai.team_iam_back`, also `/team iam-back`) are shortcuts for them: each types
 `/ai-dev-team:hangs-up` (or `/ai-dev-team:iam-back`) and Enter into the active AI tab, and does
-nothing else. They have no key of their own (command palette or `/team` only) and are not
+nothing else. They have no key of their own (`/team` only; the palette does not list them) and are not
 available in an SSH workspace. Nothing is typed, and one notice says why, when:
 
 - the active AI tab is not a running claude session on this machine;
@@ -249,7 +249,7 @@ available in an SSH workspace. Nothing is typed, and one notice says why, when:
 - claude's input line is not on screen: a question or permission dialog is open (the line would
   answer it), or the tab is scrolled back.
 
-"AI: Update Team Plugin" (`ai.team_update`, also `/team update`) downloads the newest ai-dev-team
+"AI: Update Team Plugin" (`ai.team_update`, run as `/team update`; not listed in the command palette) downloads the newest ai-dev-team
 from `team.plugin_repo` now instead of at the next five-minute check, with the same rules as that
 check (fast-forward only, time limits, one download at a time across vr-ide windows, the snapshot
 verified before use), without blocking the editor. One notice gives the result:

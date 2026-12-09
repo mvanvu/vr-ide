@@ -1106,8 +1106,8 @@ step (NTP) when you run agents in a network folder, or check a diff there before
 vr-ide opens SSH sessions with your system `ssh` (OpenSSH), so your `~/.ssh/config`, keys, agent
 and known hosts apply as they do in a terminal.
 
-- Open the command window (`F1`) and type `ssh` and a space (or `/ssh `, or pick SSH: Connect to
-  Host). The list shows the open sessions first, then recently used lines, then the `Host` names
+- Open the command window (`F1`) and type `ssh` and a space (or `/ssh `; SSH: Connect to Host is not
+  listed in the palette). The list shows the open sessions first, then recently used lines, then the `Host` names
   of `~/.ssh/config` and the files it includes (patterns such as `*` are left out). Type what you
   would type after `ssh ` in a terminal: `/ssh -i credentials/id_example root@app.example.vn`,
   `/ssh -p 2222 user@host`, `/ssh -J jump host`. The first row is what you typed; under the list
@@ -1268,8 +1268,8 @@ with your terminal's own paste shortcut (bracketed paste is supported).
 ## Dev team
 
 vr-ide includes a dev team: Claude Code agents (leader, developer, reviewer, QC, monitor) that
-plan, build, review and test a feature in your project. Start it with **AI: Start Team** in the
-command palette, or with `/team` (`/team @account` to pick the account). It needs the `claude`
+plan, build, review and test a feature in your project. Start it with `/team` (`/team @account` to pick the account;
+the command palette does not list the Team commands; `/team board` opens the board, `/team monitor` the Monitor view). It needs the `claude`
 tool. With the AI panel focused on a plain local claude session (not a team, no team tab running
 in its folder, and `/team` naming no other account), Start Team makes no new tab: that session
 becomes the team leader. vr-ide ends the run, waits for the session to be idle, restarts the same
@@ -1291,7 +1291,7 @@ team-wide account switch on a usage limit, and a Board tab and Agent tab (`Team:
 `Team: Show Agent`). Without it, or in a second vr-ide on the same repo, the team works as
 before. Details: [docs/team.md](docs/team.md).
 
-The team monitor is vr-ide's own and is off until you switch it on with **Team: Monitor On/Off**
+The team monitor is vr-ide's own and is off until you switch it on with `/team monitor on` (`/team monitor off` switches it off)
 (it needs the native team; local windows only, refused in an SSH window). Each switch shows a
 notice, `Team monitor: ON (it scans while the team works)` or `Team monitor: OFF`, and while it is on the right end of the status
 bar shows `Monitor ON` (`MON` in a narrow bar). While it is on, vr-ide
@@ -1307,8 +1307,8 @@ to its branch, never forced; without push access the commits stay local with the
 keeps it as a user-level override the next team leader gets instead. A proposal that changes
 code becomes a task on the board. `r` on a waiting proposal rejects it with a reason. vr-ide has
 no away mode, so nothing answers or approves for you; hang-up mode belongs to the plugin, and
-**AI: Hang Up (ai-dev-team)** and **AI: I'm Back (ai-dev-team)** (palette, or `/team hangs-up`
-and `/team iam-back`) only type the plugin's command into the active claude tab on this machine
+`/team hangs-up`
+and `/team iam-back` only type the plugin's command into the active claude tab on this machine
 (nothing is typed over a draft or a dialog). Details: [The team
 monitor](docs/team.md#the-team-monitor).
 

@@ -400,6 +400,32 @@ fn find(app: &mut App, input: &str) -> Option<Found> {
             let cands = path_cands(app, place, &base, &lead, word, Filter::All, Style::Word);
             Some(found(cands, word, Note::Keys))
         }
+        // `/team`'s own words (an account is `@name` and has no list here).
+        ("team", _) => {
+            if arg.starts_with('@') {
+                return None;
+            }
+            let cands = [
+                "board",
+                "monitor",
+                "monitor on",
+                "monitor off",
+                "report",
+                "update",
+                "hangs-up",
+                "iam-back",
+            ]
+            .into_iter()
+            .filter(|w| w.starts_with(arg))
+            .map(|w| Cand {
+                fill: format!("{head}{w}"),
+                label: w.to_string(),
+                kind: CandKind::Other,
+                source: "",
+            })
+            .collect();
+            Some(found(cands, arg, Note::Keys))
+        }
         ("ai", _) => {
             if let Some(("autoswitch", rest)) = arg.split_once(' ') {
                 let word = rest.trim_start();

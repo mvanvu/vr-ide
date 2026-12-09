@@ -1914,6 +1914,16 @@ pub fn remove_confirmed(app: &mut App, n: u32) {
 /// runtime get a notice and write nothing. The command refuses a remote window and an active SSH
 /// place before this runs.
 pub fn toggle(app: &mut App) {
+    switch(app, None);
+}
+
+/// `/team monitor on|off`: the same write as [`toggle`] with the wanted value (`None` flips).
+pub fn switch(app: &mut App, want: Option<bool>) {
+    // One write for both ways: an explicit value is set, no value flips what is on disk.
+    let apply = |s: &mut MonitorStore| match want {
+        Some(on) => s.set_on(on).map(|_| on),
+        None => s.toggle(),
+    };
     if !app.active_place().is_local() {
         return;
     }
@@ -1937,8 +1947,8 @@ pub fn toggle(app: &mut App) {
         // The runtime's handle: no second Owner open (it would reset approvals).
         Some(store) => {
             let mut g = self::lock(&store);
-            match g.toggle() {
-                Err(MonStoreError::Stale { .. }) => g.toggle(),
+            match apply(&mut g) {
+                Err(MonStoreError::Stale { .. }) => apply(&mut g),
                 r => r,
             }
         }
@@ -1962,8 +1972,8 @@ pub fn toggle(app: &mut App) {
             };
             // Another writer moved the file on since this handle read it: the handle holds the
             // newer state now and the flip is made on that.
-            match store.toggle() {
-                Err(MonStoreError::Stale { .. }) => store.toggle(),
+            match apply(store) {
+                Err(MonStoreError::Stale { .. }) => apply(store),
                 r => r,
             }
         }
