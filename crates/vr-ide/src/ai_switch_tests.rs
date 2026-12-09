@@ -270,8 +270,29 @@ impl Env {
             session_id: Some(id.to_string()),
             ..Default::default()
         });
+        // A conversation under way has its transcript in the account's history, as claude
+        // keeps it.
+        if let Some(id) = id {
+            self.transcript(id, true);
+        }
         wait_for(&self.app, i, |s| s.contains("ACCT:"));
         i
+    }
+
+    /// Conversation `id`'s transcript in the shared claude history (`there`) or gone, where
+    /// claude keeps it: `<history>/<project folder>/<id>.jsonl`.
+    fn transcript(&self, id: &str, there: bool) {
+        let Some(history) = self.app.ai.history_dirs.get("claude") else {
+            return;
+        };
+        let project = history.join("-proj");
+        let file = project.join(format!("{id}.jsonl"));
+        if there {
+            std::fs::create_dir_all(&project).unwrap();
+            std::fs::write(&file, "{}\n").unwrap();
+        } else {
+            let _ = std::fs::remove_file(&file);
+        }
     }
 
     fn account(&self, i: usize) -> Option<&str> {
@@ -3246,6 +3267,61 @@ fn menu_switch_without_an_id_starts_new_on_the_chosen_account() {
         e.notices().contains(
             &"claude@work: new conversation; the old one stays on claude@personal".to_string()
         ),
+        "{:?}",
+        e.notices()
+    );
+}
+
+/// BUG-ACCSW AC-1, AC-2: the conversation goes along whenever the chosen account can open it,
+/// whatever the tab's start once found about its history (the flag is set at the first start
+/// only; a later start of the account linked it and moved its transcripts to the shared
+/// history). The tab keeps its name and folder.
+#[test]
+fn menu_switch_keeps_the_conversation_the_new_account_can_open() {
+    let mut e = setup(&["work", "personal"]);
+    let a = e.open(Some("work"), Some(ID));
+    e.app.ai.sessions[a].shared = false;
+    e.app.ai.sessions[a].name = Some("mine".into());
+    let root = e.app.ai.sessions[a].root.clone();
+    e.settle(a, "ACCT:work");
+    menu_choose(&mut e, a, Some("personal"));
+    let text = e.switched(a, Some("personal"));
+    // The argument row wraps on the screen.
+    let argv = squeeze(&text);
+    assert!(argv.contains(&format!("--resume|{ID}|")), "{text}");
+    assert_eq!(e.app.ai.sessions.len(), 1, "the same tab");
+    assert_eq!(e.app.ai.label(a), "mine@personal", "its name kept");
+    assert_eq!(e.app.ai.sessions[a].root, root);
+    assert_eq!(e.app.ai.sessions[a].session_id(), Some(ID));
+    assert!(
+        e.notices()
+            .contains(&"switched from claude@work to claude@personal".to_string()),
+        "{:?}",
+        e.notices()
+    );
+}
+
+/// BUG-ACCSW AC-3: a known id whose transcript the chosen account cannot reach (not written
+/// yet, or kept elsewhere) is not passed to `--resume`, where claude would only exit with "No
+/// conversation found" and leave a dead tab: the run starts a new conversation and one notice
+/// says the old one stays on the account left.
+#[test]
+fn menu_switch_without_a_reachable_transcript_starts_new_with_one_notice() {
+    let mut e = setup(&["work", "personal"]);
+    let a = e.open(Some("work"), Some(ID));
+    e.transcript(ID, false);
+    e.settle(a, "ACCT:work");
+    menu_choose(&mut e, a, Some("personal"));
+    let text = e.switched(a, Some("personal"));
+    let argv = squeeze(&text);
+    assert!(!argv.contains("--resume"), "{text}");
+    assert!(!argv.contains("--continue"), "{text}");
+    assert!(e.app.ai.sessions[a].running(), "a live run, not a dead tab");
+    assert_eq!(e.app.ai.sessions[a].mode, StartMode::New);
+    let said = "claude@personal: new conversation; the old one stays on claude@work";
+    assert_eq!(
+        e.notices().iter().filter(|n| n.as_str() == said).count(),
+        1,
         "{:?}",
         e.notices()
     );

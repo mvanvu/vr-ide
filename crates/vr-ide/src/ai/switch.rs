@@ -213,7 +213,8 @@ struct Pending {
     until: Option<i64>,
     /// The conversation, a canonical UUID; `None` when the switch cannot take its conversation
     /// along, whether chosen by hand (D65) or made by itself at a limit (AC-20): the id is not
-    /// known, or one of the two histories is not the shared one. The new run then starts a new
+    /// known, or one of the two histories is not the shared one (a switch by hand: the
+    /// account chosen cannot open the transcript, [`reachable`]). The new run then starts a new
     /// conversation.
     id: Option<String>,
     /// The target's history is the shared one.
@@ -941,12 +942,15 @@ fn take(
 /// AC-12, D65: session `i` moves to account `to`, chosen in its tab menu, at once (busy or
 /// not, nothing is asked), through the steps of an automatic switch: the target is checked and
 /// held before the old run is touched, the old run is hung up and must have ended (killed after
-/// [`END_WAIT`]) before the new one starts in the same tab. The conversation goes along (by id)
-/// when the tool resumes by id, the id is known and both histories are the shared one; else
-/// the new run starts a new conversation (never the continue arguments, which would pick the
-/// folder's latest conversation of any tab and account) and a notice says the old one stays
-/// on the account left. No other account is tried, nothing is typed into the new run, and
-/// auto-switch's own count is left alone. An exited session starts on `to` at once.
+/// [`END_WAIT`]) before the new one starts in the same tab, with its name and folder. The
+/// conversation goes along (by id) when the tool resumes by id, the id is known and the
+/// account chosen can open it: its history holds the transcript ([`reachable`]; for a tool
+/// where that is not known, both histories are the shared one). Else the new run starts a new
+/// conversation (never the continue arguments, which would pick the folder's latest
+/// conversation of any tab and account, nor an id the tool would only refuse) and one notice
+/// says the old one stays on the account left (AC-3). No other account is tried, nothing is
+/// typed into the new run, and auto-switch's own count is left alone. An exited session starts
+/// on `to` at once.
 pub fn to_account(app: &mut App, i: usize, to: Option<String>, now: Instant) -> Result<(), String> {
     let s = app.ai.sessions.get(i).ok_or("the session is gone")?;
     let (tool, from) = (s.tool.clone(), s.account.clone());
@@ -963,8 +967,11 @@ pub fn to_account(app: &mut App, i: usize, to: Option<String>, now: Instant) -> 
     }
     let id = s
         .session_id()
-        .filter(|_| s.shared && spawn::resume_words(&tool).is_some())
+        .filter(|_| spawn::resume_words(&tool).is_some())
         .map(str::to_string);
+    // Only what the tab's first start found about its history: a later start of the account
+    // may have linked it since.
+    let was_shared = s.shared;
     let state = app.ai.state_dir.clone().ok_or("account folder missing")?;
     if let Some(name) = &to
         && !accounts::for_tool(&state, &tool).contains(name)
@@ -974,7 +981,8 @@ pub fn to_account(app: &mut App, i: usize, to: Option<String>, now: Instant) -> 
     // The link first: making it needs the account to itself (as a session start does). An
     // unshared target still runs, on a new conversation (D65).
     let shared = super::share_history(app, &tool, to.as_deref());
-    let id = id.filter(|_| shared);
+    let id =
+        id.filter(|id| reachable(app, &tool, to.as_deref(), id).unwrap_or(was_shared && shared));
     let lock = match &to {
         None => None,
         Some(name) => {
@@ -1013,6 +1021,23 @@ pub fn to_account(app: &mut App, i: usize, to: Option<String>, now: Instant) -> 
     advance(app, i, now);
     app.dirty = true;
     Ok(())
+}
+
+/// Whether account `to` of `tool` can open conversation `id`: the account's history entry (the
+/// tool's shared folder for its own config) holds the transcript ([`super::history::holds`]).
+/// `None` when that is not known (a tool that keeps its conversations another way, no state
+/// folder, no shared folder).
+fn reachable(app: &App, tool: &str, to: Option<&str>, id: &str) -> Option<bool> {
+    let history = match to {
+        None => app.ai.history_dirs.get(tool)?.clone(),
+        Some(name) => {
+            let state = app.ai.state_dir.as_deref()?;
+            let entry = super::history::entry(tool)?;
+            // Only the account's history entry is looked into, by history.rs.
+            accounts::path_of(state, name).ok()?.join(entry)
+        }
+    };
+    super::history::holds(&history, tool, id)
 }
 
 /// D-WS2-6, AC-T2: "AI: Start Team" with plain claude session `i` focused makes that tab the

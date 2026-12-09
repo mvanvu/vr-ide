@@ -173,6 +173,36 @@ fn resolve(p: &Path) -> Option<PathBuf> {
     }
 }
 
+/// At most this many project folders are looked at for one conversation ([`holds`]).
+pub const MAX_PROJECTS: usize = 10_000;
+
+/// Whether the history folder `history` of `tool` holds conversation `id` (a canonical UUID):
+/// claude keeps each conversation as `<history>/<project folder>/<id>.jsonl` and resumes it by id
+/// from any project folder (claude 2.1.340). `None` when this is not known: a tool that keeps its
+/// conversations another way (codex: dated folders), or an id that is no canonical UUID. A
+/// history that cannot be read holds nothing. Only names are looked at (one level of folders,
+/// at most [`MAX_PROJECTS`]); no file is opened.
+pub fn holds(history: &Path, tool: &str, id: &str) -> Option<bool> {
+    if tool != "claude" || !super::usage::valid_session_id(id) {
+        return None;
+    }
+    let file = format!("{id}.jsonl");
+    let Ok(projects) = std::fs::read_dir(history) else {
+        return Some(false);
+    };
+    let found = projects
+        .take(MAX_PROJECTS)
+        .flatten()
+        .filter(|p| p.file_type().is_ok_and(|t| t.is_dir()))
+        .any(|p| {
+            p.path()
+                .join(&file)
+                .symlink_metadata()
+                .is_ok_and(|m| m.is_file())
+        });
+    Some(found)
+}
+
 /// Makes `account_dir`'s history entry of `tool` a link to `shared` (AC-2), creating `shared`
 /// (0700) when missing. Runs before the account's session takes its hold.
 pub fn ensure(account_dir: &Path, tool: &str, shared: &Path) -> Shared {
@@ -589,6 +619,33 @@ mod tests {
             Shared::NotShared(why) => why,
             Shared::Linked => panic!("linked"),
         }
+    }
+
+    /// BUG-ACCSW: a claude conversation is found by its id in any project folder of a history
+    /// (through a linked history entry too); a missing one, an unreadable history, another
+    /// tool or an id that is no canonical UUID are told apart.
+    #[test]
+    fn holds_finds_a_claude_transcript_by_id_in_any_project_folder() {
+        let d = tempfile::tempdir().unwrap();
+        let shared = d.path().join("shared");
+        let id = "0f8e2c1a-7b3d-4e5f-9a1b-2c3d4e5f6a7b";
+        write(
+            &shared.join("-other-folder").join(format!("{id}.jsonl")),
+            "{}\n",
+        );
+        std::fs::create_dir_all(shared.join("-proj")).unwrap();
+        let entry = d.path().join("account-projects");
+        std::os::unix::fs::symlink(&shared, &entry).unwrap();
+        assert_eq!(holds(&shared, "claude", id), Some(true));
+        assert_eq!(holds(&entry, "claude", id), Some(true));
+        let other = "11111111-2222-4333-8444-555555555555";
+        assert_eq!(holds(&entry, "claude", other), Some(false));
+        assert_eq!(holds(&d.path().join("missing"), "claude", id), Some(false));
+        // A folder named like the transcript is no transcript.
+        std::fs::create_dir_all(shared.join("-proj").join(format!("{other}.jsonl"))).unwrap();
+        assert_eq!(holds(&shared, "claude", other), Some(false));
+        assert_eq!(holds(&shared, "codex", id), None);
+        assert_eq!(holds(&shared, "claude", "../x"), None);
     }
 
     fn is_real_dir(p: &Path) -> bool {
