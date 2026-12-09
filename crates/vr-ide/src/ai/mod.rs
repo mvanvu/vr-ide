@@ -1303,10 +1303,10 @@ fn start_run(
     // D118-6, AC-T9: the account's own ai-dev-team installs, turned off in the settings file
     // (read-only scan, on every start: a switch is a start on the new account).
     let plugins_off = plugin_installs::for_session(app, tool, account, kind);
-    // P4-6 (D130–D132): every local root, granted in the same settings file; never to the
+    // P4-6 (D130, D131): every local root, granted in the same settings file; never to the
     // native leader, whose allow list holds only the team tools (D142, SEC-O9), nor through a
     // claude whose failed hook would not block (D141). `root` is the folder the process starts
-    // in: the hook never takes it back (D-WS2-34).
+    // in: writable for the whole run, whatever the workspace lists later (D-WS2-35).
     let granted = if grant.is_some() {
         None
     } else {
@@ -1323,12 +1323,6 @@ fn start_run(
     } else {
         None
     };
-    // The grant's hook keeps vr-ide's state folder unwritable; this run's own hand-off file is
-    // the one exception (auto-clear), never another session's.
-    let granted = granted.map(|mut g| {
-        g.exempt.extend(handoff.iter().cloned());
-        g
-    });
     // M7b (AC-M12, SEC-M7): a native leader gets the user-level overrides the index vouches for,
     // as a 0400 snapshot beside its config (read-allowed in its settings, named in its env) and
     // as the same text in its system prompt. A prose leader gets none of it.

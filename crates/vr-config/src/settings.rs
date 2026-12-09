@@ -122,8 +122,9 @@ pub struct Settings {
     /// asked to write its hand-off; 0..=50, 0 never asks.
     pub ai_auto_clear_context_left: u8,
     /// A local claude session may read and edit every open local workspace root without a
-    /// prompt and loses a root the moment it leaves the workspace (P4-6, D130–D132), except
-    /// what lies in the folder the session was started in, which it always keeps (D-WS2-34).
+    /// prompt (P4-6, D130); it may write only in the folder it was started in, in the roots the
+    /// workspace lists at that moment and in vr-ide's state folder, never in vr-ide's config
+    /// folder; reads are never refused (D-WS2-35, D-WS2-38).
     pub ai_edit_all_workspaces: bool,
     /// Font family of the window frontend; empty = the system monospace font. One line, at most
     /// 100 characters.

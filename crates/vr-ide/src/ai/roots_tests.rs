@@ -1,8 +1,9 @@
-//! P4-6 (spec Track T item 12, AC-T13, AC-T14; D130–D132): every open local workspace root
-//! is granted to a local claude session (argv, allow rules in the one settings file) and taken
-//! back at once when it leaves the workspace (the roots file the session's PreToolUse hook
-//! reads on every call). The claude here is a script that logs its argv and settings file; the
-//! tests play claude's part for the hook: they take the roots file from the settings' hook
+//! P4-6 (spec Track T item 12, AC-T13; D130, D131, D-WS2-35, D-WS2-37 rev, D-WS2-38): every
+//! open local workspace root is granted to a local claude session (argv, allow rules in the one
+//! settings file); the session may write only in the folder it was started in, in the roots the
+//! workspace lists at that moment and in vr-ide's state folder, never in vr-ide's config folder;
+//! reads are never refused. The claude here is a script that logs its argv and settings file;
+//! the tests play claude's part for the hook: they take the roots file from the settings' hook
 //! command and ask [`decide`] what claude would be told.
 
 use std::ffi::OsString;
@@ -13,8 +14,8 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 
 use super::{
-    BROKEN, Decision, MATCHER, OWN, PROTECTED, REVOKED, Roots, allow_rules, answer, claude_version,
-    decide, for_session, grantable, own_folders, parse, read_roots, render,
+    BROKEN, Decision, MATCHER, OWN, PROTECTED, Roots, allow_rules, answer, claude_version, decide,
+    for_session, grantable, outside_text, own_folders, parse, read_roots, render,
 };
 use crate::ai::spawn::{Kind, StartMode};
 use crate::ai_tests::{WAIT, ai_app, pass, script, tool};
@@ -35,8 +36,12 @@ pub(crate) fn versioned_as(path: &Path, version: &str) -> PathBuf {
     path.to_path_buf()
 }
 
-/// The edit tools: the only ones a `.claude` path or vr-ide's own folders matter to.
+/// The edit tools: the only file tools the hook may refuse or ask about.
 const EDITS: [&str; 4] = ["Edit", "Write", "MultiEdit", "NotebookEdit"];
+/// The read tools: never refused.
+const READS: [&str; 3] = ["Read", "Glob", "Grep"];
+/// The shell tools.
+const SHELLS: [&str; 3] = ["Bash", "PowerShell", "Monitor"];
 
 fn canon(p: &Path) -> PathBuf {
     p.canonicalize().unwrap()
@@ -47,31 +52,24 @@ fn dir(p: &Path) -> PathBuf {
     canon(p)
 }
 
-fn roots(current: &[&Path], revoked: &[&Path]) -> Roots {
+/// A session that may write in `writable`.
+fn roots(writable: &[&Path]) -> Roots {
     Roots {
-        current: current.iter().map(|p| p.to_path_buf()).collect(),
-        revoked: revoked.iter().map(|p| p.to_path_buf()).collect(),
+        writable: writable.iter().map(|p| p.to_path_buf()).collect(),
         ..Roots::default()
     }
 }
 
-/// `r` with vr-ide's state folder `state` (and its exempt parts) as its own folders.
-fn with_state(mut r: Roots, state: &Path) -> Roots {
-    let (own, exempt) = own_folders(Some(state), None);
-    r.own = own;
-    r.exempt = exempt;
+/// `r` with vr-ide's state folder `state` (writable) and config folder `config` (no writes).
+fn with_state(mut r: Roots, state: &Path, config: Option<&Path>) -> Roots {
+    r.state = vec![state.to_path_buf()];
+    r.own = config.iter().map(|c| c.to_path_buf()).collect();
     r
 }
 
-/// The roots file of a session started as `l` logged in the folder `start`: `r` with vr-ide's
-/// state folder `state`, the run's own hand-off file as one more exempt path (auto-clear writes
-/// it), and `start` as its start folder.
-fn session_roots(r: Roots, state: &Path, l: &Logged, start: &Path) -> Roots {
-    let mut r = with_state(r, state);
-    assert!(Path::new(&l.handoff).is_absolute(), "{l:?}");
-    r.exempt.push(PathBuf::from(&l.handoff));
-    r.start_dir = Some(start.to_path_buf());
-    r
+/// The refusal of a write outside, naming the state folder `state`.
+fn outside(state: &Path) -> Decision {
+    Decision::Outside(Some(state.to_path_buf()))
 }
 
 /// A shell call of `tool` running `cmd` in `cwd`.
@@ -134,54 +132,74 @@ fn each_tool(p: &Path) -> Vec<(&'static str, Vec<u8>)> {
     ]
 }
 
-/// Two roots `a` and `b` (with a file each) and a folder `out` outside both.
-fn three() -> (tempfile::TempDir, PathBuf, PathBuf, PathBuf) {
+/// Every file tool on `p`: the read tools silent, the edit tools `write`.
+fn check_tools(r: &Roots, p: &Path, write: &Decision) {
+    for (tool, input) in each_tool(p) {
+        let want = if EDITS.contains(&tool) {
+            write.clone()
+        } else {
+            Decision::Silent
+        };
+        assert_eq!(decide(&input, Some(r)), want, "{tool} {}", p.display());
+    }
+}
+
+/// `cmd` run in `cwd` by every shell tool gets `want`.
+fn check_shell(r: &Roots, cmd: &str, cwd: &Path, want: &Decision) {
+    for tool in SHELLS {
+        assert_eq!(
+            decide(&sh(tool, cmd, cwd), Some(r)),
+            *want,
+            "{tool} in {}: {cmd}",
+            cwd.display()
+        );
+    }
+}
+
+/// Two folders `a` and `b` (with a file each), a folder `out` and vr-ide's state folder
+/// `state`; a session that may write `a` and `state`.
+fn three() -> (tempfile::TempDir, PathBuf, PathBuf, PathBuf, PathBuf, Roots) {
     let t = tempfile::tempdir().unwrap();
     let a = dir(&t.path().join("a"));
     let b = dir(&t.path().join("b"));
     let out = dir(&t.path().join("out"));
+    let state = dir(&t.path().join("state"));
     for d in [&a, &b, &out] {
         std::fs::write(d.join("f.txt"), "x").unwrap();
     }
-    (t, a, b, out)
+    let r = with_state(roots(&[&a]), &state, None);
+    (t, a, b, out, state, r)
 }
 
 // ---- the roots file --------------------------------------------------------------------------
 
 #[test]
 fn the_roots_file_reads_back_what_was_written() {
-    let r = roots(
-        &[Path::new("/w/a"), Path::new("/w/b c")],
-        &[Path::new("/w/old")],
-    );
+    let r = Roots {
+        writable: vec![PathBuf::from("/w/a"), PathBuf::from("/w/b c")],
+        state: vec![PathBuf::from("/s")],
+        own: vec![PathBuf::from("/c")],
+    };
     let text = render(&r);
     assert_eq!(
         String::from_utf8(text.clone()).unwrap(),
-        "vr-ide-roots 1\n+/w/a\n+/w/b c\n-/w/old\nend\n"
+        "vr-ide-roots 1\n+/w/a\n+/w/b c\n>/s\n=/c\nend\n"
     );
     assert_eq!(parse(&text), Some(r));
     // A path with a line break is never written (it was never granted either).
-    let odd = roots(&[Path::new("/w/a"), Path::new("/w/x\ny")], &[]);
-    assert_eq!(parse(&render(&odd)), Some(roots(&[Path::new("/w/a")], &[])));
-    // vr-ide's own folders and their exempt parts.
-    let own = with_state(roots(&[Path::new("/w/a")], &[]), Path::new("/s"));
+    let odd = roots(&[Path::new("/w/a"), Path::new("/w/x\ny")]);
+    assert_eq!(parse(&render(&odd)), Some(roots(&[Path::new("/w/a")])));
+    // A file an older vr-ide wrote: its start folder (`@`) is writable; its taken-back roots
+    // (`-`) and the parts of its own folders sessions could write (`%`) mean nothing now.
+    let old = "vr-ide-roots 1\n+/w/a\n-/w/old\n=/s\n%/s/accounts\n@/w/x\nend\n";
     assert_eq!(
-        String::from_utf8(render(&own)).unwrap(),
-        "vr-ide-roots 1\n+/w/a\n=/s\n%/s/accounts\n%/s/team/snap\nend\n"
+        parse(old.as_bytes()),
+        Some(Roots {
+            writable: vec![PathBuf::from("/w/a"), PathBuf::from("/w/x")],
+            state: vec![],
+            own: vec![PathBuf::from("/s")],
+        })
     );
-    assert_eq!(parse(&render(&own)), Some(own));
-    // The session's start folder (D-WS2-34): one line, last.
-    let mut started = roots(&[Path::new("/w/a")], &[Path::new("/w/x/wt")]);
-    started.start_dir = Some(PathBuf::from("/w/x"));
-    assert_eq!(
-        String::from_utf8(render(&started)).unwrap(),
-        "vr-ide-roots 1\n+/w/a\n-/w/x/wt\n@/w/x\nend\n"
-    );
-    assert_eq!(parse(&render(&started)), Some(started));
-    // One that cannot be named is left out: the hook is then only stricter.
-    let mut odd = roots(&[Path::new("/w/a")], &[]);
-    odd.start_dir = Some(PathBuf::from("/w/x\ny"));
-    assert_eq!(parse(&render(&odd)), Some(roots(&[Path::new("/w/a")], &[])));
 }
 
 #[test]
@@ -195,21 +213,20 @@ fn a_damaged_roots_file_is_not_read() {
         "vr-ide-roots 1\n*/w/a\nend\n",
         "vr-ide-roots 1\n+/w/a\nend\n+/w/b\n",
         "vr-ide-roots 1\n+\nend\n",
-        "vr-ide-roots 1\n@/w/x\n@/w/y\nend\n",
-        "vr-ide-roots 1\n@w/x\nend\n",
-        "vr-ide-roots 1\n@\nend\n",
+        "vr-ide-roots 1\n>s\nend\n",
+        "vr-ide-roots 1\n=\nend\n",
     ] {
         assert_eq!(parse(bad.as_bytes()), None, "{bad:?}");
     }
-    assert_eq!(parse(b"vr-ide-roots 1\nend\n"), Some(roots(&[], &[])));
+    assert_eq!(parse(b"vr-ide-roots 1\nend\n"), Some(Roots::default()));
 }
 
 #[test]
 fn only_a_small_regular_file_is_read_as_the_roots_file() {
     let t = tempfile::tempdir().unwrap();
     let good = t.path().join("s.roots");
-    std::fs::write(&good, render(&roots(&[Path::new("/w/a")], &[]))).unwrap();
-    assert_eq!(read_roots(&good), Some(roots(&[Path::new("/w/a")], &[])));
+    std::fs::write(&good, render(&roots(&[Path::new("/w/a")]))).unwrap();
+    assert_eq!(read_roots(&good), Some(roots(&[Path::new("/w/a")])));
     assert_eq!(read_roots(&t.path().join("missing.roots")), None);
     let link = t.path().join("link.roots");
     symlink(&good, &link).unwrap();
@@ -238,244 +255,230 @@ fn only_a_small_regular_file_is_read_as_the_roots_file() {
 
 // ---- the hook's decision ---------------------------------------------------------------------
 
+/// D-WS2-38 (AC-3): no read is refused, anywhere: outside every writable folder, in vr-ide's
+/// config and state folders, through a link loop, or with no roots file at all; nor a shell
+/// command that only reads.
 #[test]
-fn a_file_in_a_current_root_is_left_to_claude() {
-    let (_t, a, b, _) = three();
-    let r = roots(&[&a, &b], &[]);
-    for (tool, input) in each_tool(&a.join("f.txt")) {
-        assert_eq!(decide(&input, Some(&r)), Decision::Silent, "{tool}");
+fn reads_are_never_refused() {
+    let (t, a, b, out, state, r) = three();
+    let config = dir(&t.path().join("config"));
+    let r = with_state(r, &state, Some(&config));
+    symlink(a.join("loop2"), a.join("loop1")).unwrap();
+    symlink(a.join("loop1"), a.join("loop2")).unwrap();
+    for p in [
+        b.join("f.txt"),
+        out.clone(),
+        config.join("settings.toml"),
+        state.join("accounts/w/.credentials.json"),
+        a.join("loop1/f.txt"),
+        a.join("../b/f.txt"),
+    ] {
+        for (tool, input) in each_tool(&p) {
+            if READS.contains(&tool) {
+                assert_eq!(decide(&input, Some(&r)), Decision::Silent, "{tool} {p:?}");
+                assert_eq!(decide(&input, None), Decision::Silent, "{tool} {p:?}");
+            }
+        }
     }
-    // A new file in a new folder of a root.
-    for (tool, input) in each_tool(&b.join("new/deeper/g.txt")) {
-        assert_eq!(decide(&input, Some(&r)), Decision::Silent, "{tool}");
+    // A search without a path reads claude's working folder.
+    let glob = call("Glob", json!({ "pattern": "**/*.rs" }), Some(&b));
+    assert_eq!(decide(&glob, Some(&r)), Decision::Silent);
+    let (bs, os, cs) = (b.display(), out.display(), config.display());
+    for cmd in [
+        format!("cat {bs}/f.txt"),
+        format!("ls -la {bs} {os}"),
+        format!("grep -rn x {cs} {}", state.display()),
+        format!("cd {bs} && ls"),
+        format!("diff {bs}/f.txt {os}/f.txt"),
+        format!("find {bs} -name '*.rs'"),
+        format!("find {bs} -exec grep -l x {{}} \\;"),
+        format!("sed -n 1,5p {bs}/f.txt"),
+        format!("perl -ne 'print' {bs}/f.txt"),
+        format!("tar -tzf {os}/z.tgz"),
+        format!("git -C {bs} status"),
+        "curl -s https://x | jq .".to_string(),
+    ] {
+        check_shell(&r, &cmd, &a, &Decision::Silent);
+    }
+    for cwd in [&b, &out, &config] {
+        check_shell(&r, "ls", cwd, &Decision::Silent);
     }
 }
 
-/// AC-T14 at the decision: every file tool on a removed root is denied.
+/// D-WS2-35 (AC-2, AC-3): the edit tools may write in a writable folder (a new file in a new
+/// folder too) and in vr-ide's state folder; anywhere else the write is refused and the reason
+/// names the state folder.
 #[test]
-fn a_file_in_a_removed_root_is_denied_for_every_file_tool() {
-    let (_t, a, b, _) = three();
-    let r = roots(&[&a], &[&b]);
-    for (tool, input) in each_tool(&b.join("f.txt")) {
-        assert_eq!(decide(&input, Some(&r)), Decision::Deny(REVOKED), "{tool}");
+fn a_write_lands_only_in_the_writable_folders_and_the_state_folder() {
+    let (_t, a, b, out, state, r) = three();
+    for p in [
+        a.join("f.txt"),
+        a.join("new/deeper/g.txt"),
+        state.join("notes/n.txt"),
+        state.clone(),
+    ] {
+        check_tools(&r, &p, &Decision::Silent);
     }
-    for (tool, input) in each_tool(&b) {
-        assert_eq!(
-            decide(&input, Some(&r)),
-            Decision::Deny(REVOKED),
-            "{tool} on the folder"
-        );
+    for p in [b.join("f.txt"), b.clone(), out.join("new.txt")] {
+        check_tools(&r, &p, &outside(&state));
     }
-}
-
-/// Outside every root, current or removed: claude's own rules decide (AC-T13: it still prompts).
-#[test]
-fn a_file_outside_every_root_is_left_to_claude() {
-    let (_t, a, b, out) = three();
-    let r = roots(&[&a], &[&b]);
-    for (tool, input) in each_tool(&out.join("f.txt")) {
-        assert_eq!(decide(&input, Some(&r)), Decision::Silent, "{tool}");
-    }
-}
-
-#[test]
-fn dot_dot_into_a_removed_root_is_denied() {
-    let (_t, a, b, _) = three();
-    let r = roots(&[&a], &[&b]);
-    let up = a.join("../b/f.txt");
-    for (tool, input) in each_tool(&up) {
-        assert_eq!(decide(&input, Some(&r)), Decision::Deny(REVOKED), "{tool}");
-    }
-    let nested = a.join("x/../../b/f.txt");
-    let input = call("Read", json!({ "file_path": nested }), None);
-    assert_eq!(decide(&input, Some(&r)), Decision::Deny(REVOKED));
-    // Glob's pattern and Grep's glob are paths too.
-    let glob = call("Glob", json!({ "pattern": "../b/**", "path": a }), None);
-    assert_eq!(decide(&glob, Some(&r)), Decision::Deny(REVOKED));
-    let abs = call(
-        "Glob",
-        json!({ "pattern": format!("{}/**/*.txt", b.display()) }),
-        Some(&a),
+    // A relative path is read from the working folder.
+    let rel = call("Write", json!({ "file_path": "f.txt" }), Some(&b));
+    assert_eq!(decide(&rel, Some(&r)), outside(&state));
+    let rel = call("Write", json!({ "file_path": "f.txt" }), Some(&a));
+    assert_eq!(decide(&rel, Some(&r)), Decision::Silent);
+    // The reason names the state folder; a file without one still names its kind.
+    let text = outside_text(Some(&state));
+    assert!(
+        text.contains(&format!("{}/", state.display())) && text.contains("may write only"),
+        "{text}"
     );
-    assert_eq!(decide(&abs, Some(&r)), Decision::Deny(REVOKED));
-    let grep = call(
-        "Grep",
-        json!({ "pattern": "x", "path": a, "glob": "../b/*.txt" }),
-        None,
-    );
-    assert_eq!(decide(&grep, Some(&r)), Decision::Deny(REVOKED));
-    // claude folds `..` as text before it opens the file: a link in the removed root back into
-    // a current one does not make `b/link/../f.txt` (= b/f.txt) reachable.
-    let sub = dir(&a.join("sub"));
-    symlink(&sub, b.join("back")).unwrap();
-    let folded = call(
-        "Edit",
-        json!({ "file_path": b.join("back/../f.txt") }),
-        None,
-    );
-    assert_eq!(decide(&folded, Some(&r)), Decision::Deny(REVOKED));
-    // `..` that stays inside the root is fine.
-    let inside = call("Read", json!({ "file_path": a.join("x/../f.txt") }), None);
-    assert_eq!(decide(&inside, Some(&r)), Decision::Silent);
+    assert!(outside_text(None).contains("vr-ide's state folder"));
+    let no_state = roots(&[&a]);
+    let input = call("Write", json!({ "file_path": b.join("f.txt") }), None);
+    assert_eq!(decide(&input, Some(&no_state)), Decision::Outside(None));
 }
 
+/// A write is checked as written, with `..` folded and with every link resolved: a way out of
+/// a writable folder by `..` or a link (to a folder, a file, a chain, a dangling or relative
+/// link) is refused; `..` that stays inside is not.
 #[test]
-fn a_link_into_a_removed_root_is_denied() {
-    let (_t, a, b, _) = three();
-    let r = roots(&[&a], &[&b]);
-    // A folder link, a file link, a chain of links, and a dangling link a Write would create
-    // its target through.
+fn dot_dot_and_links_out_of_a_writable_folder_are_refused() {
+    let (_t, a, b, _, state, r) = three();
     symlink(&b, a.join("to_b")).unwrap();
     symlink(b.join("f.txt"), a.join("file_link")).unwrap();
     symlink(a.join("to_b"), a.join("chain")).unwrap();
     symlink(b.join("new.txt"), a.join("dangling")).unwrap();
     symlink("../b", a.join("relative")).unwrap();
+    let sub = dir(&b.join("sub"));
+    symlink(&sub, a.join("to_sub")).unwrap();
+    // claude folds `..` as text before it opens the file: a link in `b` back into `a` does not
+    // make `b/back/../f.txt` (= b/f.txt) writable.
+    symlink(&a, b.join("back")).unwrap();
     for p in [
+        a.join("../b/f.txt"),
+        a.join("x/../../b/f.txt"),
         a.join("to_b/f.txt"),
         a.join("to_b"),
         a.join("file_link"),
         a.join("chain/f.txt"),
         a.join("dangling"),
         a.join("relative/f.txt"),
+        a.join("to_sub/../f.txt"),
+        b.join("back/../f.txt"),
     ] {
-        for (tool, input) in each_tool(&p) {
-            assert_eq!(
-                decide(&input, Some(&r)),
-                Decision::Deny(REVOKED),
-                "{tool} {}",
-                p.display()
-            );
-        }
+        check_tools(&r, &p, &outside(&state));
     }
-    // `..` after a link is the link target's parent.
-    let sub = dir(&b.join("sub"));
-    symlink(&sub, a.join("to_sub")).unwrap();
-    let input = call(
-        "Read",
-        json!({ "file_path": a.join("to_sub/../f.txt") }),
-        None,
-    );
-    assert_eq!(decide(&input, Some(&r)), Decision::Deny(REVOKED));
-}
-
-/// A root opened through a link is the same root as its target.
-#[test]
-fn a_root_written_through_a_link_matches_its_target() {
-    let (t, a, b, _) = three();
-    let b_link = t.path().join("b_link");
-    symlink(&b, &b_link).unwrap();
-    let r = roots(&[&a], &[&b_link]);
-    let input = call("Read", json!({ "file_path": b.join("f.txt") }), None);
-    assert_eq!(decide(&input, Some(&r)), Decision::Deny(REVOKED));
-}
-
-#[test]
-fn a_link_loop_fails_closed() {
-    let (_t, a, b, _) = three();
-    let r = roots(&[&a], &[&b]);
+    check_tools(&r, &a.join("x/../f.txt"), &Decision::Silent);
+    // A link loop cannot be worked out: the write is refused.
     symlink(a.join("loop2"), a.join("loop1")).unwrap();
     symlink(a.join("loop1"), a.join("loop2")).unwrap();
-    let input = call("Read", json!({ "file_path": a.join("loop1/f.txt") }), None);
-    assert_eq!(decide(&input, Some(&r)), Decision::Deny(BROKEN));
+    check_tools(&r, &a.join("loop1/f.txt"), &Decision::Deny(BROKEN));
 }
 
-/// A root inside a removed one keeps its files; a removed root inside a current one too.
+/// Review finding 3: a writable folder is the place the roots file recorded; swapped for a link
+/// later (the start folder, a root, the state folder), it does not carry the link's target along.
 #[test]
-fn a_file_still_under_a_current_root_keeps_access() {
-    let (_t, a, _, _) = three();
-    let inner = dir(&a.join("inner"));
-    std::fs::write(inner.join("g.txt"), "x").unwrap();
-    let r = roots(&[&a], &[&inner]);
-    let input = call("Edit", json!({ "file_path": inner.join("g.txt") }), None);
-    assert_eq!(decide(&input, Some(&r)), Decision::Silent);
-    let r = roots(&[&inner], &[&a]);
-    assert_eq!(decide(&input, Some(&r)), Decision::Silent);
-    let other = call("Edit", json!({ "file_path": a.join("f.txt") }), None);
-    assert_eq!(decide(&other, Some(&r)), Decision::Deny(REVOKED));
+fn a_writable_folder_swapped_for_a_link_later_does_not_carry_its_target() {
+    let t = tempfile::tempdir().unwrap();
+    let base = canon(t.path());
+    let (x, state) = (dir(&base.join("x")), dir(&base.join("state")));
+    let y = dir(&base.join("y"));
+    std::fs::write(y.join("f.txt"), "x").unwrap();
+    let r = with_state(roots(&[&x]), &state, None);
+    check_tools(&r, &x.join("f.txt"), &Decision::Silent);
+    for p in [&x, &state] {
+        std::fs::rename(p, p.with_extension("old")).unwrap();
+        symlink(&y, p).unwrap();
+        check_tools(&r, &p.join("f.txt"), &outside(&state));
+        let rm = format!("rm {}/f.txt", p.display());
+        check_shell(&r, &rm, &base, &outside(&state));
+    }
 }
 
-/// `.claude/**` inside a root is never pre-approved: the hook asks before an edit (AC-T13: it
-/// still prompts), also through a link and `..`; reads and searches pass as anywhere else in
-/// the root (review finding 5); the team's worktrees under `.claude/worktrees/<name>/` are
-/// ordinary folders.
+/// AC-4: an edit under a `.claude` folder is put to the user in every writable folder (also
+/// through a link and `..`, from the shell too); reads pass; the team's worktrees under
+/// `.claude/worktrees/<name>/` are ordinary folders; outside the writable folders the write is
+/// refused as any other.
 #[test]
-fn dot_claude_inside_a_root_asks_before_an_edit() {
-    let (_t, a, _, out) = three();
-    let r = roots(&[&a], &[]);
+fn dot_claude_in_a_writable_folder_asks_before_an_edit() {
+    let (_t, a, _, out, state, r) = three();
     let claude = dir(&a.join(".claude"));
     std::fs::write(claude.join("settings.json"), "{}").unwrap();
     symlink(&claude, a.join("cfg")).unwrap();
+    let ask = Decision::Ask(PROTECTED);
     for p in [
         claude.join("settings.json"),
+        claude.join("settings.local.json"),
         claude.clone(),
         a.join("sub/.claude/agents/x.md"),
         a.join("cfg/settings.json"),
         a.join("src/../.claude/settings.json"),
         a.join(".claude/worktrees"),
         a.join(".claude/worktrees/w/.claude/settings.json"),
+        state.join("x/.claude/settings.json"),
     ] {
-        for (tool, input) in each_tool(&p) {
-            let want = if EDITS.contains(&tool) {
-                Decision::Ask(PROTECTED)
-            } else {
-                Decision::Silent
-            };
-            assert_eq!(decide(&input, Some(&r)), want, "{tool} {}", p.display());
-        }
+        check_tools(&r, &p, &ask);
     }
     for p in [
         a.join(".claude/worktrees/w"),
         a.join(".claude/worktrees/w/src/main.rs"),
         a.join("not.claude/x"),
     ] {
-        for (tool, input) in each_tool(&p) {
-            assert_eq!(
-                decide(&input, Some(&r)),
-                Decision::Silent,
-                "{tool} {}",
-                p.display()
-            );
-        }
+        check_tools(&r, &p, &Decision::Silent);
     }
-    // Outside every root claude's own protection applies; vr-ide says nothing.
-    let input = call("Read", json!({ "file_path": out.join(".claude/x") }), None);
-    assert_eq!(decide(&input, Some(&r)), Decision::Silent);
+    check_tools(&r, &out.join(".claude/x"), &outside(&state));
+    check_shell(&r, "echo '{}' > .claude/settings.json", &a, &ask);
+    check_shell(&r, "rm -rf .claude/worktrees/w", &a, &Decision::Silent);
+    // A refusal wins over a question.
+    let both = format!("echo x > .claude/k; rm {}/f.txt", out.display());
+    check_shell(&r, &both, &a, &outside(&state));
 }
 
-/// A removed root wins over `.claude` (deny, not ask).
+/// D143, D-WS2-38 (AC-4): no write reaches vr-ide's config folder, also inside a writable folder
+/// and through `..` or a link; vr-ide's state folder is writable as a whole (its roots, settings
+/// and account files included: the user's decision); both are readable.
 #[test]
-fn a_removed_roots_dot_claude_is_denied() {
-    let (_t, a, b, _) = three();
-    let r = roots(&[&a], &[&b]);
-    let input = call(
-        "Read",
-        json!({ "file_path": b.join(".claude/settings.json") }),
-        None,
-    );
-    assert_eq!(decide(&input, Some(&r)), Decision::Deny(REVOKED));
+fn vr_ides_config_folder_is_never_written_and_its_state_folder_is() {
+    let (t, a, _, _, state, r) = three();
+    let config = dir(&t.path().join("config"));
+    let inner = dir(&a.join("cfg"));
+    let mut r = with_state(r, &state, Some(&config));
+    r.own.push(inner.clone());
+    symlink(&config, a.join("to_config")).unwrap();
+    for p in [
+        config.join("settings.toml"),
+        config.clone(),
+        inner.join("k.toml"),
+        a.join("../config/x"),
+        a.join("to_config/settings.toml"),
+    ] {
+        check_tools(&r, &p, &Decision::Deny(OWN));
+        let cmd = format!("echo + > {}", p.display());
+        check_shell(&r, &cmd, &a, &Decision::Deny(OWN));
+        let cmd = format!("cat {}", p.display());
+        check_shell(&r, &cmd, &a, &Decision::Silent);
+    }
+    check_shell(&r, "rm -rf cfg", &a, &Decision::Deny(OWN));
+    for p in [
+        state.join("ai-usage/x.roots"),
+        state.join("ai-usage/x.json"),
+        state.join("accounts/work/settings.json"),
+        state.join("accounts/work/projects/p/memory/m.md"),
+        state.join("ai-state"),
+        a.join("../state/team/snap/s/run.sh"),
+    ] {
+        check_tools(&r, &p, &Decision::Silent);
+        let cmd = format!("echo + > {}", p.display());
+        check_shell(&r, &cmd, &a, &Decision::Silent);
+    }
 }
 
-/// Glob and Grep without a path search claude's working folder.
-#[test]
-fn a_search_without_a_path_checks_the_working_folder() {
-    let (_t, a, b, _) = three();
-    let r = roots(&[&a], &[&b]);
-    let glob = call("Glob", json!({ "pattern": "**/*.rs" }), Some(&b));
-    assert_eq!(decide(&glob, Some(&r)), Decision::Deny(REVOKED));
-    let grep = call("Grep", json!({ "pattern": "x" }), Some(&b));
-    assert_eq!(decide(&grep, Some(&r)), Decision::Deny(REVOKED));
-    let glob = call("Glob", json!({ "pattern": "**/*.rs" }), Some(&a));
-    assert_eq!(decide(&glob, Some(&r)), Decision::Silent);
-    let rel = call("Read", json!({ "file_path": "f.txt" }), Some(&b));
-    assert_eq!(decide(&rel, Some(&r)), Decision::Deny(REVOKED));
-}
-
-/// Anything the hook cannot read is refused (fail closed); a tool it does not check is left
-/// alone even then.
+/// Anything the hook cannot read is refused (fail closed) for the edit and shell tools; a read
+/// tool or a tool the hook does not check is left alone even then.
 #[test]
 fn a_malformed_hook_input_fails_closed() {
-    let (_t, a, b, _) = three();
-    let r = roots(&[&a], &[&b]);
+    let (_t, a, _, _, _, r) = three();
     let f = a.join("f.txt");
     let bad: Vec<Vec<u8>> = vec![
         b"not json".to_vec(),
@@ -487,21 +490,28 @@ fn a_malformed_hook_input_fails_closed() {
         json!({ "tool_name": 3, "tool_input": { "file_path": f } })
             .to_string()
             .into_bytes(),
-        call("Read", json!(null), None),
-        call("Read", json!({}), None),
-        call("Read", json!({ "file_path": 7 }), None),
+        call("Write", json!(null), None),
+        call("Edit", json!({}), None),
+        call("Write", json!({ "file_path": 7 }), None),
         call("Edit", json!({ "path": f }), None),
-        call("Read", json!({ "file_path": "relative.txt" }), None),
+        call("NotebookEdit", json!({ "file_path": f }), None),
+        call("Write", json!({ "file_path": "relative.txt" }), None),
         call(
-            "Read",
+            "Edit",
             json!({ "file_path": "f.txt" }),
             Some(Path::new("relative")),
         ),
-        call("Glob", json!({ "pattern": "*" }), None),
-        call("Glob", json!({ "path": a }), None),
-        call("Grep", json!({ "pattern": "x", "path": 1 }), None),
-        call("Read", json!({ "file_path": "~someone/x" }), Some(&a)),
-        call("Read", json!({ "file_path": "/w/a\u{0}b" }), None),
+        call("Write", json!({ "file_path": "~someone/x" }), Some(&a)),
+        call("Write", json!({ "file_path": "/w/a\u{0}b" }), None),
+        call("Bash", json!(null), Some(&a)),
+        call("Bash", json!({ "command": 3 }), Some(&a)),
+        call(
+            "PowerShell",
+            json!({ "command": "ls" }),
+            Some(Path::new("rel")),
+        ),
+        // A relative write with no working folder to read it from.
+        call("Bash", json!({ "command": "echo x > f.txt" }), None),
     ];
     for input in &bad {
         assert_eq!(
@@ -511,181 +521,170 @@ fn a_malformed_hook_input_fails_closed() {
             String::from_utf8_lossy(input)
         );
     }
-    // A shell call it cannot read is refused too.
-    for input in [
-        call("Bash", json!(null), Some(&a)),
-        call("Bash", json!({ "command": 3 }), Some(&a)),
-        call(
-            "PowerShell",
-            json!({ "command": "ls" }),
-            Some(Path::new("rel")),
-        ),
-    ] {
-        assert_eq!(decide(&input, Some(&r)), Decision::Deny(BROKEN));
-    }
-    // No roots file: every checked tool is refused (shell commands too); another tool is not
-    // this hook's business.
+    // No roots file: every edit and shell call is refused; a read is not.
     for (tool, input) in each_tool(&f) {
-        assert_eq!(decide(&input, None), Decision::Deny(BROKEN), "{tool}");
+        let want = if EDITS.contains(&tool) {
+            Decision::Deny(BROKEN)
+        } else {
+            Decision::Silent
+        };
+        assert_eq!(decide(&input, None), want, "{tool}");
     }
     let bash = sh("Bash", "ls", &a);
     assert_eq!(decide(&bash, None), Decision::Deny(BROKEN));
     assert_eq!(decide(&bash, Some(&r)), Decision::Silent);
+    let abs = call(
+        "Bash",
+        json!({ "command": format!("echo x > {}", f.display()) }),
+        None,
+    );
+    assert_eq!(decide(&abs, Some(&r)), Decision::Silent);
     let fetch = call("WebFetch", json!({ "url": "https://x" }), Some(&a));
     assert_eq!(decide(&fetch, None), Decision::Silent);
-}
-
-// ---- shell commands (D141) -------------------------------------------------------------------
-
-/// AC-T14 for the shell: once a root is removed, a command that names a path in it, in any
-/// spelling, or runs in it, is refused; a command in a live root gets no answer (claude's own
-/// prompt decides).
-#[test]
-fn a_shell_command_into_a_removed_root_is_denied() {
-    let (t, a, b, out) = three();
-    let r = roots(&[&a], &[&b]);
-    std::fs::create_dir_all(b.join("sub")).unwrap();
-    symlink(&b, a.join("to_b")).unwrap();
-    let bs = b.display().to_string();
-    let parent = t.path().canonicalize().unwrap();
-    let home = std::env::var("HOME").unwrap();
-    for cmd in [
-        format!("rm -rf {bs}/x"),
-        format!("sed -i 's/a/b/' {bs}/f.txt"),
-        format!("echo x > {bs}/f.txt"),
-        format!("echo x >{bs}/f.txt"),
-        format!("cp {bs}/s {}/", a.display()),
-        format!("cd {bs} && ls"),
-        format!("cat '{bs}'/f.txt"),
-        format!("cat \"{bs}/f.txt\""),
-        format!("cat {}", bs.replace('/', "\\/")),
-        format!("cat {}/../b/f.txt", a.display()),
-        "cat to_b/f.txt".to_string(),
-        "cat ../b/f.txt".to_string(),
-        format!("cd {} && cat b/f.txt", parent.display()),
-        format!("cd {} && rm -rf *", parent.display()),
-        format!("rm -rf {}/b*", parent.display()),
-        format!("ls {}/{{a,b}}", parent.display()),
-        format!("tar -C{bs} -cf x.tar ."),
-        format!("dd if={bs}/f.txt of=x"),
-        format!("make --directory={bs}"),
-        format!("X=$(cat {bs}/f.txt); echo $X"),
-        format!("grep -r x {bs}"),
-    ] {
-        for tool in ["Bash", "PowerShell", "Monitor"] {
-            assert_eq!(
-                decide(&sh(tool, &cmd, &a), Some(&r)),
-                Decision::Deny(REVOKED),
-                "{tool}: {cmd}"
-            );
-        }
-    }
-    // `~` and `$HOME` are the user's home.
-    if let Ok(rel) = b.strip_prefix(&home) {
-        for cmd in [
-            format!("cat ~/{}", rel.display()),
-            format!("cat $HOME/{}", rel.display()),
-        ] {
-            assert_eq!(
-                decide(&sh("Bash", &cmd, &a), Some(&r)),
-                Decision::Deny(REVOKED)
-            );
-        }
-    }
-    // Run in the removed root, or in a folder of it.
-    for cwd in [&b, &b.join("sub")] {
-        assert_eq!(
-            decide(&sh("Bash", "ls", cwd), Some(&r)),
-            Decision::Deny(REVOKED)
-        );
-    }
-    // In a live root, or outside every root: no answer.
-    for cmd in [
-        "ls".to_string(),
-        format!("rm -rf {}/x", a.display()),
-        format!("cat {}/f.txt", out.display()),
-        "cargo test --manifest-path Cargo.toml".to_string(),
-        "ls *.rs".to_string(),
-        "echo 'a b' | grep -c b".to_string(),
-    ] {
-        assert_eq!(
-            decide(&sh("Bash", &cmd, &a), Some(&r)),
-            Decision::Silent,
-            "{cmd}"
-        );
-    }
-    // A Monitor WebSocket watch names no path.
+    // A Monitor WebSocket watch runs no command.
     let ws = call("Monitor", json!({ "ws": { "url": "wss://x" } }), Some(&a));
     assert_eq!(decide(&ws, Some(&r)), Decision::Silent);
-    // A command that names too many paths to check is refused.
+}
+
+// ---- shell commands (D141, D-WS2-35) ---------------------------------------------------------
+
+/// AC-3 for the shell: what a command writes, as far as the hook can tell, must land in a
+/// writable folder or the state folder; every such write outside is refused in every spelling
+/// the hook reads (redirections, commands that change their arguments, copy destinations,
+/// output options, in-place edits, `find -delete`, nested shells, wrappers, PowerShell
+/// cmdlets), from every folder the command changes to.
+#[test]
+fn a_shell_write_outside_the_writable_folders_is_refused() {
+    let (t, a, b, _, state, r) = three();
+    let parent = canon(t.path());
+    symlink(&b, a.join("to_b")).unwrap();
+    let (bs, as_) = (b.display(), a.display());
+    for cmd in [
+        format!("rm -rf {bs}/x"),
+        format!("rm -- {bs}/-x"),
+        format!("sed -i 's/a/b/' {bs}/f.txt"),
+        format!("sed -i.bak -e 's/a/b/' {bs}/f.txt"),
+        format!("perl -pi -e 's/a/b/' {bs}/f.txt"),
+        format!("echo x > {bs}/f.txt"),
+        format!("echo x >{bs}/f.txt"),
+        format!("echo x >> '{bs}'/f.txt"),
+        format!("echo x 2> \"{bs}/err.txt\""),
+        format!("echo x &> {bs}/all.txt"),
+        format!("echo x >& {bs}/all.txt"),
+        format!("echo x >| {bs}/f.txt"),
+        format!("cat <> {bs}/f.txt"),
+        format!("cp f.txt {bs}/"),
+        format!("cp -t {bs} f.txt"),
+        format!("cp -rt {bs} f.txt"),
+        format!("cp --target-directory={bs} f.txt"),
+        format!("mv f.txt {bs}/"),
+        format!("mv {bs}/f.txt ."),
+        format!("ln -s f.txt {bs}/l"),
+        format!("install -m 644 f.txt {bs}/g"),
+        format!("rsync -a ./ {bs}/"),
+        format!("mkdir -p {bs}/new"),
+        format!("touch {bs}/new.txt"),
+        format!("tee -a {bs}/log < f.txt"),
+        format!("chmod 600 {bs}/f.txt"),
+        format!("dd if=f.txt of={bs}/g"),
+        format!("curl -o {bs}/page https://x"),
+        format!("curl -so {bs}/page https://x"),
+        format!("wget -O {bs}/page https://x"),
+        format!("sort -o {bs}/s f.txt"),
+        format!("unzip z.zip -d {bs}"),
+        format!("tar -xzf z.tgz -C {bs}"),
+        format!("tar -czf {bs}/z.tgz ."),
+        format!("git clone https://x/r {bs}/r"),
+        format!("git -C {bs} init"),
+        format!("git worktree add {bs}/w"),
+        format!("find {bs} -name '*.o' -delete"),
+        format!("find {bs} -type f -exec rm {{}} \\;"),
+        format!("cd {bs} && rm f.txt"),
+        format!("cd {bs}; echo x > g"),
+        format!("cd {bs}\nrm f.txt"),
+        "cd .. && rm f.txt".to_string(),
+        "rm ../b/f.txt".to_string(),
+        "rm to_b/f.txt".to_string(),
+        "rm $PWD/../b/f.txt".to_string(),
+        format!("rm -rf {}/*", parent.display()),
+        format!("rm -rf {as_}/{{x,../b}}"),
+        format!("bash -c 'rm -rf {bs}/x'"),
+        format!("sh -ec \"echo x > {bs}/f\""),
+        format!("eval \"rm {bs}/f.txt\""),
+        format!("bash <<EOF\nrm {bs}/f.txt\nEOF"),
+        format!("cat <<'EOF' | sh\nrm {bs}/f.txt\nEOF"),
+        format!("sudo -u root rm {bs}/f.txt"),
+        format!("env X=1 rm {bs}/f.txt"),
+        format!("timeout 10 rm {bs}/f.txt"),
+        format!("X=1 /bin/rm {bs}/f.txt"),
+        format!("if true; then rm {bs}/f.txt; fi"),
+        format!("{{ rm {bs}/f.txt; }}"),
+        format!("(rm {bs}/f.txt)"),
+        format!("echo $(rm {bs}/f.txt)"),
+        format!("echo `rm {bs}/f.txt`"),
+        "mktemp".to_string(),
+        "mktemp -d".to_string(),
+        format!("mktemp -p {bs}"),
+        format!("mktemp --tmpdir={bs} x.XXXX"),
+        format!("Remove-Item -Path {bs}/f.txt"),
+        format!("Set-Content -Path {bs}/f.txt -Value x"),
+        format!("Copy-Item f.txt -Destination {bs}/g"),
+    ] {
+        check_shell(&r, &cmd, &a, &outside(&state));
+    }
+    // Run in `b`, a relative write lands there.
+    check_shell(&r, "rm f.txt", &b, &outside(&state));
+    check_shell(&r, "echo x > g", &b, &outside(&state));
+    // A command that writes too many paths to check is refused.
     let many: String = (0..super::SHELL_PATHS_MAX + 1)
         .map(|i| format!("w{i} "))
         .collect();
-    assert_eq!(
-        decide(&sh("Bash", &many, &a), Some(&r)),
-        Decision::Deny(BROKEN)
-    );
+    check_shell(&r, &format!("rm {many}"), &a, &Decision::Deny(BROKEN));
 }
 
-// ---- vr-ide's own folders (D143) -------------------------------------------------------------
-
-/// No session may change vr-ide's state or config folder, its roots file included: the edit
-/// tools and every shell command naming them (a read too: code cannot tell a read-only command)
-/// are refused; the read tools pass, and so do claude's account folders and the plugin snapshots
-/// (claude keeps its memory there, sessions run plugin scripts).
+/// AC-2 for the shell: writes inside a writable folder or the state folder, to a null device
+/// or a standard stream, to another machine, inside quotes, comments and here-document text,
+/// and commands that write nothing the hook can see, get no answer (claude's own prompt
+/// decides).
 #[test]
-fn writes_into_vr_ides_own_folders_are_denied() {
-    let (t, a, _, _) = three();
-    let state = dir(&t.path().join("state"));
-    let config = dir(&t.path().join("config"));
-    let roots_file = state.join("ai-usage/x.roots");
-    let mut r = with_state(roots(&[&a], &[]), &state);
-    r.own.push(config.clone());
-    for p in [
-        roots_file.clone(),
-        state.join("ai-state"),
-        config.join("settings.toml"),
-        a.join("../state/ai-usage/y.json"),
+fn a_shell_write_inside_the_writable_folders_is_left_to_claude() {
+    let (_t, a, b, out, state, r) = three();
+    let (bs, os, as_, ss) = (b.display(), out.display(), a.display(), state.display());
+    for cmd in [
+        "echo x > f.txt".to_string(),
+        format!("echo x > {as_}/new/g.txt"),
+        "echo x >> sub/log 2>&1".to_string(),
+        "echo x 2>/dev/null >/dev/stderr".to_string(),
+        "echo x > /dev/null; echo y &>/dev/null; echo z >/dev/fd/2; echo w >&2".to_string(),
+        format!("rm -rf {as_}/*"),
+        "rm -rf docs/*.md".to_string(),
+        "cd sub && rm -rf build".to_string(),
+        "cargo test 2>&1 | tail -3".to_string(),
+        format!("git commit -m \"x > {os}/f\""),
+        format!("echo '> {os}/f'"),
+        format!("# rm -rf {os}"),
+        format!("cat <<EOF > notes.txt\nrm -rf {os}\nEOF"),
+        format!("cp {bs}/f.txt ."),
+        format!("cp {bs}/f.txt {os}/f.txt {as_}/"),
+        format!("ln -s {bs}/f.txt link"),
+        format!("tar -xzf {os}/z.tgz"),
+        format!("sed 's/a/b/' {bs}/f.txt > out.txt"),
+        format!("mktemp -p {ss}"),
+        format!("echo x > {ss}/scratch/n.txt"),
+        format!("mv {as_}/f.txt {ss}/f.txt"),
+        format!("rsync -a {as_}/ host:/srv/x"),
+        format!("scp f.txt host:{os}/f"),
+        "git clone https://x/r".to_string(),
+        "find . -name '*.o' -delete".to_string(),
+        "for f in *.txt; do mv \"$f\" \"${f%.txt}.md\"; done".to_string(),
+        "Remove-Item -Path f.txt".to_string(),
+        "Get-Content f.txt > $null".to_string(),
     ] {
-        for (tool, input) in each_tool(&p) {
-            let want = if EDITS.contains(&tool) {
-                Decision::Deny(OWN)
-            } else {
-                Decision::Silent
-            };
-            assert_eq!(decide(&input, Some(&r)), want, "{tool} {}", p.display());
-        }
-        for cmd in [
-            format!("echo + > {}", p.display()),
-            format!("cat {}", p.display()),
-        ] {
-            assert_eq!(
-                decide(&sh("Bash", &cmd, &a), Some(&r)),
-                Decision::Deny(OWN),
-                "{cmd}"
-            );
-        }
-    }
-    // Through a link in a root.
-    symlink(&state, a.join("st")).unwrap();
-    let input = call("Write", json!({ "file_path": a.join("st/ai-state") }), None);
-    assert_eq!(decide(&input, Some(&r)), Decision::Deny(OWN));
-    // The exempt parts.
-    for p in [
-        state.join("accounts/work/projects/p/memory/m.md"),
-        state.join("team/snap/abc/scripts/run.sh"),
-    ] {
-        let input = call("Write", json!({ "file_path": p }), None);
-        assert_eq!(
-            decide(&input, Some(&r)),
-            Decision::Silent,
-            "{}",
-            p.display()
-        );
-        let cmd = format!("sh {}", p.display());
-        assert_eq!(decide(&sh("Bash", &cmd, &a), Some(&r)), Decision::Silent);
+        check_shell(&r, &cmd, &a, &Decision::Silent);
     }
 }
+
+// ---- vr-ide's own folders and grantable roots (D143) -----------------------------------------
 
 /// D143: `$HOME`, a root holding vr-ide's state or config folder, and a root with a line
 /// break are never granted; any other root is.
@@ -696,7 +695,7 @@ fn home_and_roots_holding_vr_ides_folders_are_not_granted() {
     let state = dir(&home.join(".local/state/vr-ide"));
     let config = dir(&home.join(".config/vr-ide"));
     let proj = dir(&home.join("proj"));
-    let (own, _) = own_folders(Some(&state), Some(&config));
+    let own = own_folders(Some(&state), Some(&config));
     assert!(grantable(&proj, Some(&home), &own));
     for bad in [
         home.clone(),
@@ -759,14 +758,20 @@ fn a_panic_in_the_hook_refuses_the_call() {
     );
 }
 
-/// Deny: exit 2 with the reason on stderr (claude's documented blocking exit); ask: claude's
-/// JSON on stdout; silent: nothing.
+/// A refusal: exit 2 with the reason on stderr (claude's documented blocking exit); ask:
+/// claude's JSON on stdout; silent: nothing.
 #[test]
 fn the_answer_is_what_claude_reads() {
     let (mut out, mut err) = (Vec::new(), Vec::new());
-    assert_eq!(answer(&Decision::Deny(REVOKED), &mut out, &mut err), 2);
+    assert_eq!(answer(&Decision::Deny(OWN), &mut out, &mut err), 2);
     assert!(out.is_empty());
-    assert_eq!(String::from_utf8(err).unwrap(), REVOKED);
+    assert_eq!(String::from_utf8(err).unwrap(), OWN);
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let state = PathBuf::from("/s/vr-ide");
+    let refused = Decision::Outside(Some(state.clone()));
+    assert_eq!(answer(&refused, &mut out, &mut err), 2);
+    assert!(out.is_empty());
+    assert_eq!(String::from_utf8(err).unwrap(), outside_text(Some(&state)));
     let (mut out, mut err) = (Vec::new(), Vec::new());
     assert_eq!(answer(&Decision::Ask(PROTECTED), &mut out, &mut err), 0);
     assert!(err.is_empty());
@@ -872,7 +877,7 @@ struct Env {
     _state: tempfile::TempDir,
     app: App,
     log: PathBuf,
-    /// The first root (the project folder).
+    /// The first root (the project folder), where sessions start.
     a: PathBuf,
 }
 
@@ -913,6 +918,37 @@ impl Env {
             a,
             other,
             _state: state_tmp,
+        }
+    }
+
+    fn state(&self) -> PathBuf {
+        self.app.ai.state_dir.clone().unwrap()
+    }
+
+    /// The roots file a session started in `a` holds while the workspace lists `listed`:
+    /// `a`, then each listed root, each as written and resolved; the state folder; the config
+    /// folder.
+    fn expected(&self, listed: &[&Path]) -> Roots {
+        let forms = |p: &Path| {
+            let mut v = vec![p.to_path_buf()];
+            let real = canon(p);
+            if real != p {
+                v.push(real);
+            }
+            v
+        };
+        let mut writable = forms(&self.a);
+        for r in listed {
+            for f in forms(r) {
+                if !writable.contains(&f) {
+                    writable.push(f);
+                }
+            }
+        }
+        Roots {
+            writable,
+            state: forms(&self.state()),
+            own: self.app.config_dir.iter().cloned().collect(),
         }
     }
 
@@ -1040,7 +1076,8 @@ fn allows(settings: &Value) -> Vec<String> {
 /// `--settings` (which ends the variadic flag), no permission mode (D141: claude's own, so
 /// shell commands keep their prompts), Read and Edit allows for both (no Bash, nothing under
 /// `.claude`) and the hook on the file and shell tools, all in the one settings file next to
-/// its statusLine; the roots file is private and names vr-ide's own folders.
+/// its statusLine; the roots file is private and names the start folder, the roots and vr-ide's
+/// state folder.
 #[test]
 fn a_new_claude_tab_gets_every_local_root() {
     let mut e = Env::new();
@@ -1088,21 +1125,19 @@ fn a_new_claude_tab_gets_every_local_root() {
     );
     use std::os::unix::fs::MetadataExt;
     assert_eq!(std::fs::metadata(&file).unwrap().mode() & 0o777, 0o600);
-    let state = e.app.ai.state_dir.clone().unwrap();
     assert_eq!(
         read_roots(&file),
-        Some(session_roots(roots(&[&e.a, &b], &[]), &state, l, &e.a)),
+        Some(e.expected(&[&e.a, &b])),
         "{}",
         std::fs::read_to_string(&file).unwrap()
     );
-    // Each root is silent to the hook (claude's allows decide); a file outside still prompts.
+    // Each root is silent to the hook (claude's allows decide); a write outside is refused.
     for root in [&e.a, &b] {
         assert_eq!(hook(&file, "Edit", &root.join("f.txt")), Decision::Silent);
     }
-    assert_eq!(
-        hook(&file, "Edit", &e.d.path().join("../elsewhere.txt")),
-        Decision::Silent
-    );
+    let elsewhere = e.d.path().join("../elsewhere.txt");
+    assert_eq!(hook(&file, "Edit", &elsewhere), outside(&e.state()));
+    assert_eq!(hook(&file, "Read", &elsewhere), Decision::Silent);
     assert_eq!(
         hook(&file, "Edit", &b.join(".claude/settings.json")),
         Decision::Ask(PROTECTED)
@@ -1121,7 +1156,7 @@ fn a_new_claude_tab_gets_every_local_root() {
 #[test]
 fn a_root_holding_vr_ides_state_is_not_granted() {
     let mut e = Env::new();
-    let state = e.app.ai.state_dir.clone().unwrap();
+    let state = e.state();
     let holder = canon(state.parent().unwrap());
     e.app.add_root(&holder).unwrap();
     e.start(0);
@@ -1131,170 +1166,116 @@ fn a_root_holding_vr_ides_state_is_not_granted() {
     assert!(!allows(&l.settings).iter().any(|r| r.contains(h)));
     assert!(l.argv.iter().any(|w| w == e.a.to_str().unwrap()));
     let file = hook_file(&l.settings);
-    assert_eq!(read_roots(&file).unwrap().current, vec![e.a.clone()]);
-    // Removing it takes nothing back (it was never given).
-    let id = e
-        .app
-        .workspace
-        .roots()
-        .iter()
-        .find(|r| r.local_path() == Some(holder.as_path()))
-        .unwrap()
-        .id;
-    e.app.remove_root(id).unwrap();
-    assert!(read_roots(&file).unwrap().revoked.is_empty());
+    assert_eq!(read_roots(&file), Some(e.expected(&[])));
+    assert_eq!(hook(&file, "Write", &holder.join("f.txt")), outside(&state));
 }
 
-/// Auto-clear (HU-0) with the grant: a session may write its own hand-off file, with the edit
-/// tools and from the shell, also after the roots file is rewritten; another session's hand-off
-/// file and the rest of vr-ide's state folder stay refused.
+/// D-WS2-38 with two sessions and auto-clear (HU-0): each may write vr-ide's state folder as a
+/// whole (its own and the other session's hand-off file, the state files), with the edit tools
+/// and from the shell, also after the roots file is rewritten; vr-ide's config folder stays
+/// unwritable.
 #[test]
-fn a_session_may_write_only_its_own_hand_off_file() {
+fn a_session_may_write_vr_ides_state_folder_but_not_its_config_folder() {
     let mut e = Env::new();
+    let config = dir(&e.other.path().join("config"));
+    e.app.config_dir = Some(config.clone());
     let b = e.add("b");
     e.start(0);
     e.start(0);
     let l = e.starts(2);
     let (file, own) = (hook_file(&l[0].settings), PathBuf::from(&l[0].handoff));
     let other = PathBuf::from(&l[1].handoff);
-    let state = e.app.ai.state_dir.clone().unwrap();
+    let state = e.state();
     assert!(
         own.starts_with(&state) && other.starts_with(&state),
         "{l:?}"
     );
     assert_ne!(own, other);
+    assert_eq!(read_roots(&file), Some(e.expected(&[&e.a, &b])));
     let a = e.a.clone();
     let check = |file: &Path| {
         let r = read_roots(file);
-        for tool in EDITS {
-            assert_eq!(hook(file, tool, &own), Decision::Silent, "{tool}");
-            assert_eq!(hook(file, tool, &other), Decision::Deny(OWN), "{tool}");
-            assert_eq!(
-                hook(file, tool, &state.join("ai-state")),
-                Decision::Deny(OWN),
-                "{tool}"
-            );
+        for p in [&own, &other, &state.join("ai-state"), &file.to_path_buf()] {
+            for tool in EDITS {
+                assert_eq!(hook(file, tool, p), Decision::Silent, "{tool} {p:?}");
+            }
+            let echo = sh("Bash", &format!("echo done > {}", p.display()), &a);
+            assert_eq!(decide(&echo, r.as_ref()), Decision::Silent, "{p:?}");
         }
-        let echo = |p: &Path| sh("Bash", &format!("echo done > {}", p.display()), &a);
-        assert_eq!(decide(&echo(&own), r.as_ref()), Decision::Silent);
-        assert_eq!(decide(&echo(&other), r.as_ref()), Decision::Deny(OWN));
-        assert_eq!(
-            decide(&echo(&state.join("ai-state")), r.as_ref()),
-            Decision::Deny(OWN)
-        );
+        let settings = config.join("settings.toml");
+        for tool in EDITS {
+            assert_eq!(hook(file, tool, &settings), Decision::Deny(OWN), "{tool}");
+        }
+        let echo = sh("Bash", &format!("echo x > {}", settings.display()), &a);
+        assert_eq!(decide(&echo, r.as_ref()), Decision::Deny(OWN));
+        assert_eq!(hook(file, "Read", &settings), Decision::Silent);
     };
     check(&file);
-    // The second session's file names its own hand-off, not the first one's.
-    let second = hook_file(&l[1].settings);
-    assert_eq!(hook(&second, "Write", &own), Decision::Deny(OWN));
-    assert_eq!(hook(&second, "Write", &other), Decision::Silent);
-    // A root change rewrites the file; the exception stays.
+    check(&hook_file(&l[1].settings));
+    // A root change rewrites the file; nothing changes for the state and config folders.
     e.remove(&b);
     check(&file);
 }
 
-/// AC-T14 and D132: a running session loses a root the moment it leaves the workspace, keeps
-/// the others, gets it back when it is added again; a root added while it runs is current too
-/// and is taken back the same way.
+/// AC-1 (D-WS2-35): a root that leaves the workspace is not taken back: the running session may
+/// still read it and run shell commands in it, may no longer write it (refused as any write
+/// outside, naming the state folder), keeps every other folder, and is not restarted; added
+/// again, the root is writable again; a root added while it runs is writable until removed.
 #[test]
-fn removing_a_root_revokes_it_at_once_and_adding_it_back_restores_it() {
+fn a_root_leaving_the_workspace_stays_readable_and_is_no_longer_writable() {
     let mut e = Env::new();
     let b = e.add("b");
     e.start(0);
     let started = e.starts(1).remove(0);
     let file = hook_file(&started.settings);
-    let in_b = b.join("f.txt");
-    let in_a = e.a.join("f.txt");
+    std::fs::write(b.join("f.txt"), "x").unwrap();
+    let (in_b, in_a) = (b.join("f.txt"), e.a.join("f.txt"));
+    let state = e.state();
     assert_eq!(hook(&file, "Edit", &in_b), Decision::Silent);
+    e.idle(0);
+    let pid = e.app.ai.sessions[0].tab.pid();
 
     e.remove(&b);
-    for tool in ["Read", "Edit", "Write", "MultiEdit", "Glob", "Grep"] {
-        assert_eq!(hook(&file, tool, &in_b), Decision::Deny(REVOKED), "{tool}");
+    assert_eq!(read_roots(&file), Some(e.expected(&[&e.a])));
+    let r = read_roots(&file).unwrap();
+    check_tools(&r, &in_b, &outside(&state));
+    check_tools(&r, &in_a, &Decision::Silent);
+    let rm = format!("rm -rf {}", in_b.display());
+    check_shell(&r, &rm, &e.a, &outside(&state));
+    for (cmd, cwd) in [
+        (format!("cat {}", in_b.display()), &e.a),
+        ("ls -la".to_string(), &b),
+        ("grep -rn x .".to_string(), &b),
+    ] {
+        check_shell(&r, &cmd, cwd, &Decision::Silent);
     }
-    assert_eq!(hook(&file, "Edit", &in_a), Decision::Silent);
-    let state = e.app.ai.state_dir.clone().unwrap();
-    assert_eq!(
-        read_roots(&file),
-        Some(session_roots(roots(&[&e.a], &[&b]), &state, &started, &e.a))
+    assert!(
+        e.app.ai.restarts.is_empty(),
+        "no restart for a removed root"
     );
-    // The shell too (D141).
-    let rm = sh("Bash", &format!("rm -rf {}", in_b.display()), &e.a);
-    assert_eq!(
-        decide(&rm, read_roots(&file).as_ref()),
-        Decision::Deny(REVOKED)
-    );
+    let t0 = Instant::now();
+    while t0.elapsed() < Duration::from_millis(1500) {
+        pass(&mut e.app, Instant::now());
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert_eq!(e.app.ai.sessions[0].tab.pid(), pid, "still the same run");
+    assert_eq!(e.starts(1).len(), 1);
 
     let b_again = e.add("b");
     assert_eq!(b_again, b);
     assert_eq!(hook(&file, "Edit", &in_b), Decision::Silent);
-    assert_eq!(
-        read_roots(&file),
-        Some(session_roots(
-            roots(&[&e.a, &b], &[]),
-            &state,
-            &started,
-            &e.a
-        ))
-    );
-    assert_eq!(decide(&rm, read_roots(&file).as_ref()), Decision::Silent);
-
+    assert_eq!(read_roots(&file), Some(e.expected(&[&e.a, &b])));
     let c = e.add("c");
     assert_eq!(hook(&file, "Write", &c.join("n.txt")), Decision::Silent);
     e.remove(&c);
-    assert_eq!(
-        hook(&file, "Write", &c.join("n.txt")),
-        Decision::Deny(REVOKED)
-    );
+    assert_eq!(hook(&file, "Write", &c.join("n.txt")), outside(&state));
+    assert_eq!(hook(&file, "Read", &c.join("n.txt")), Decision::Silent);
     assert_eq!(hook(&file, "Edit", &in_b), Decision::Silent);
-    // Without loop passes nothing restarts: no new process, argv as it was.
-    assert_eq!(e.starts(1).len(), 1);
-}
-
-/// D141: a session that lost a root it was started with is restarted on its conversation at
-/// its next idle point; the new run's argv, allows and roots file no longer name that root.
-#[test]
-fn a_session_that_lost_a_root_restarts_without_it() {
-    let mut e = Env::new();
-    let b = e.add("b");
-    e.start(0);
-    let first = &e.starts(1)[0];
-    assert!(first.argv.iter().any(|w| w == b.to_str().unwrap()));
-    e.idle(0);
-    let (serial, pid) = (e.app.ai.sessions[0].serial, e.app.ai.sessions[0].tab.pid());
-    e.remove(&b);
-    assert!(e.app.ai.restarts.contains_key(&serial), "planned");
-    let l = e.pass_until_starts(2);
-    let second = &l[1];
-    let bs = b.to_str().unwrap();
-    assert!(!second.argv.iter().any(|w| w == bs), "{:?}", second.argv);
-    assert!(!allows(&second.settings).iter().any(|r| r.contains(bs)));
-    assert_eq!(
-        second.argv[..2],
-        ["--add-dir", e.a.to_str().unwrap()],
-        "{:?}",
-        second.argv
-    );
-    let at = second.argv.iter().position(|w| w == "--resume").unwrap();
-    assert_eq!(second.argv[at + 1], ID, "on its conversation");
-    let file = hook_file(&second.settings);
-    let now = read_roots(&file).unwrap();
-    assert_eq!(
-        now.start_dir.as_ref(),
-        Some(&e.a),
-        "the restart keeps its start folder"
-    );
-    assert_eq!((now.current, now.revoked), (vec![e.a.clone()], vec![]));
-    assert_ne!(e.app.ai.sessions[0].tab.pid(), pid);
-    assert!(e.app.ai.restarts.is_empty());
-    // A root added while it runs needs no restart (the argv never named it).
-    e.idle(0);
-    let c = e.add("c");
-    e.remove(&c);
     assert!(e.app.ai.restarts.is_empty());
 }
 
 /// A draft whose first line is empty (its text on the row below the prompt) is a draft: the
-/// planned restart waits and the run is never hung up over it.
+/// restart planned after the roots file broke waits and the run is never hung up over it.
 #[test]
 fn a_planned_restart_waits_over_a_draft_below_an_empty_prompt_row() {
     let mut e = Env::new();
@@ -1305,11 +1286,15 @@ fn a_planned_restart_waits_over_a_draft_below_an_empty_prompt_row() {
     assert_ne!(draft, text);
     std::fs::write(&real, draft).unwrap();
     e.start(0);
-    e.starts(1);
+    let file = hook_file(&e.starts(1)[0].settings);
     e.idle(0);
     crate::ai_tests::wait_for(&e.app, 0, |s| s.contains("fix the login test"));
     let (serial, pid) = (e.app.ai.sessions[0].serial, e.app.ai.sessions[0].tab.pid());
+    // The usage folder refuses the rewrite: the file breaks and a restart is planned.
+    let usage = file.parent().unwrap().to_path_buf();
+    std::fs::set_permissions(&usage, std::fs::Permissions::from_mode(0o755)).unwrap();
     e.remove(&b);
+    std::fs::set_permissions(&usage, std::fs::Permissions::from_mode(0o700)).unwrap();
     assert!(e.app.ai.restarts.contains_key(&serial), "planned");
     let t0 = Instant::now();
     while t0.elapsed() < Duration::from_millis(2500) {
@@ -1353,6 +1338,8 @@ fn a_restart_gets_the_roots_open_now() {
         want.push(format!("Edit(/{}/**)", r.display()));
     }
     assert_eq!(allows(&second.settings), want);
+    let file = hook_file(&second.settings);
+    assert_eq!(read_roots(&file), Some(e.expected(&[&e.a, &c])));
 }
 
 /// D141, review finding 4 (c): a claude older than 2.1.295, or of no known version, gets no
@@ -1391,7 +1378,7 @@ fn an_old_or_unknown_claude_gets_no_grant() {
     }
 }
 
-/// Every session's roots file follows the workspace, each with its own revoked set.
+/// Every session's roots file follows the workspace.
 #[test]
 fn every_running_session_follows_the_workspace() {
     let mut e = Env::new();
@@ -1404,7 +1391,8 @@ fn every_running_session_follows_the_workspace() {
     assert_ne!(files[0], files[1]);
     e.remove(&b);
     for f in &files {
-        assert_eq!(hook(f, "Read", &b.join("f.txt")), Decision::Deny(REVOKED));
+        assert_eq!(hook(f, "Edit", &b.join("f.txt")), outside(&e.state()));
+        assert_eq!(hook(f, "Read", &b.join("f.txt")), Decision::Silent);
     }
 }
 
@@ -1436,7 +1424,8 @@ fn the_setting_off_grants_nothing() {
 }
 
 /// The roots file goes with the session's other files; one the folder check refuses to
-/// rewrite is removed, so every file tool is refused (fail closed), with one notice.
+/// rewrite is removed, so every edit and shell call is refused (fail closed; reads still
+/// pass), with one notice, and the session is restarted at its next idle point.
 #[test]
 fn a_roots_file_that_cannot_be_kept_current_fails_closed() {
     let mut e = Env::new();
@@ -1445,19 +1434,21 @@ fn a_roots_file_that_cannot_be_kept_current_fails_closed() {
     e.start(0);
     let l = &e.starts(1)[0];
     let file = hook_file(&l.settings);
+    let serial = e.app.ai.sessions[0].serial;
     let usage = file.parent().unwrap().to_path_buf();
     std::fs::set_permissions(&usage, std::fs::Permissions::from_mode(0o755)).unwrap();
     e.remove(&b);
     std::fs::set_permissions(&usage, std::fs::Permissions::from_mode(0o700)).unwrap();
     assert!(!file.exists(), "removed rather than left stale");
+    for p in [b.join("f.txt"), e.a.join("f.txt")] {
+        assert_eq!(hook(&file, "Edit", &p), Decision::Deny(BROKEN));
+        assert_eq!(hook(&file, "Read", &p), Decision::Silent);
+    }
     assert_eq!(
-        hook(&file, "Read", &b.join("f.txt")),
+        decide(&sh("Bash", "ls", &e.a), read_roots(&file).as_ref()),
         Decision::Deny(BROKEN)
     );
-    assert_eq!(
-        hook(&file, "Read", &e.a.join("f.txt")),
-        Decision::Deny(BROKEN)
-    );
+    assert!(e.app.ai.restarts.contains_key(&serial), "restart planned");
     let warn = e.app.t("ai_roots.sync_failed");
     let count = |app: &App| app.notices.iter().filter(|n| n.text == warn).count();
     assert_eq!(count(&e.app), 1, "{:?}", e.app.notices);
@@ -1539,39 +1530,6 @@ fn no_roots_file_means_no_grant() {
     );
 }
 
-/// D141: after a root is removed the session restarts without it, on its conversation. (The
-/// restarted run's real hook is checked with the built binary in tests/hook_roots.rs,
-/// `a_restarted_run_is_silent_about_the_removed_root`: an integration test is the only place
-/// cargo provides the binary's path.)
-#[test]
-fn the_session_restarts_without_the_removed_root() {
-    let mut e = Env::new();
-    let b = e.add("b");
-    e.start(0);
-    let first = e.starts(1).remove(0);
-    let old_file = hook_file(&first.settings);
-    e.idle(0);
-    let pid = e.app.ai.sessions[0].tab.pid();
-    e.remove(&b);
-    let l = e.pass_until_starts(2);
-    let second = &l[1];
-    let bs = b.to_str().unwrap();
-    assert!(first.argv.iter().any(|w| w == bs));
-    assert!(!second.argv.iter().any(|w| w == bs), "{:?}", second.argv);
-    assert!(!allows(&second.settings).iter().any(|r| r.contains(bs)));
-    let at = second.argv.iter().position(|w| w == "--resume").unwrap();
-    assert_eq!(second.argv[at + 1], ID);
-    assert_ne!(e.app.ai.sessions[0].tab.pid(), pid);
-    let new_file = hook_file(&second.settings);
-    assert_ne!(new_file, old_file);
-    assert!(
-        !old_file.exists(),
-        "old roots file removed with the old run"
-    );
-    let now = read_roots(&new_file).unwrap();
-    assert_eq!((now.current, now.revoked), (vec![e.a.clone()], vec![]));
-}
-
 /// The version gate: older than 2.1.295 or unknown: no grant and one notice; 2.1.295 and
 /// newer: granted, no notice.
 #[test]
@@ -1612,216 +1570,78 @@ fn the_version_gate_boundaries() {
     }
 }
 
-// ---- the session's own folder (D-WS2-34) -----------------------------------------------------
+// ---- the session's start folder (D-WS2-34, D-WS2-35) -----------------------------------------
 
-/// D-WS2-34 (AC-1, AC-3, AC-4): a session keeps every path under the folder it was started in,
-/// also after that folder and then a folder below it are taken back (a worktree can be a root
-/// only while its parent is not: nested roots are refused), for the file tools and the shell
-/// alike; a taken-back root outside that folder stays refused, also through a link from inside
-/// it or a `cd` into it.
+/// AC-2 (and AC-1, AC-3, AC-4) with the real sequence: a session started in `a` may write
+/// everything under `a` for its whole run, also after `a` leaves the workspace and a worktree
+/// below it comes and goes (a folder and one nested in it are never roots together); and every
+/// root the workspace lists at that moment. A root that left, and a folder never listed, are
+/// readable but not writable, also through a link or `cd` from `a`; `.claude` under `a` still
+/// asks; vr-ide's config folder under `a` stays unwritable.
 #[test]
-fn a_session_keeps_its_start_folder_after_roots_under_it_are_taken_back() {
+fn a_session_writes_its_start_folder_and_every_listed_root_and_nothing_else() {
     let mut e = Env::new();
+    let a = e.a.clone();
+    let config = dir(&a.join("cfg"));
+    e.app.config_dir = Some(config.clone());
     let b = e.add("b");
     e.start(0);
     let file = hook_file(&e.starts(1)[0].settings);
-    let a = e.a.clone();
     let wt = dir(&a.join(".worktrees/w"));
     std::fs::write(wt.join("f.txt"), "x").unwrap();
     e.remove(&a);
     e.app.add_root(&wt).unwrap();
     e.remove(&wt);
     let c = e.add("c");
-    std::fs::write(c.join("f.txt"), "x").unwrap();
-    e.remove(&c);
-    let now = read_roots(&file).unwrap();
-    assert_eq!(now.current, vec![b.clone()]);
+    let d = e.add("d");
+    e.remove(&d);
+    let out = dir(&e.other.path().join("out"));
+    for p in [&c, &d, &out] {
+        std::fs::write(p.join("f.txt"), "x").unwrap();
+    }
+    let state = e.state();
+    assert_eq!(read_roots(&file), Some(e.expected(&[&b, &c])));
+    let r = read_roots(&file).unwrap();
     for p in [
         wt.join("f.txt"),
+        wt.clone(),
         a.join("f.txt"),
         a.join("new/g.txt"),
-        wt.clone(),
+        b.join("f.txt"),
+        c.join("f.txt"),
     ] {
-        for (tool, _) in each_tool(&p) {
-            assert_eq!(
-                hook(&file, tool, &p),
-                Decision::Silent,
-                "{tool} {}",
-                p.display()
-            );
-        }
+        check_tools(&r, &p, &Decision::Silent);
         for cmd in [
             format!("echo x > {}", p.display()),
             format!("rm -rf {}", p.display()),
         ] {
-            for tool in ["Bash", "PowerShell", "Monitor"] {
-                assert_eq!(
-                    decide(&sh(tool, &cmd, &a), Some(&now)),
-                    Decision::Silent,
-                    "{tool}: {cmd}"
-                );
-            }
+            check_shell(&r, &cmd, &a, &Decision::Silent);
         }
     }
-    for cmd in ["ls .worktrees/*", "cd .worktrees/w && rm f.txt", "ls"] {
-        assert_eq!(
-            decide(&sh("Bash", cmd, &a), Some(&now)),
-            Decision::Silent,
-            "{cmd}"
-        );
+    for cmd in ["rm -rf .worktrees/*", "cd .worktrees/w && rm f.txt", "ls"] {
+        check_shell(&r, cmd, &a, &Decision::Silent);
     }
-    assert_eq!(
-        decide(&sh("Bash", "rm f.txt", &wt), Some(&now)),
-        Decision::Silent
-    );
-    // Outside the start folder a taken-back root stays refused, whatever the working folder.
-    assert_eq!(
-        hook(&file, "Edit", &c.join("f.txt")),
-        Decision::Deny(REVOKED)
-    );
+    check_shell(&r, "rm f.txt", &wt, &Decision::Silent);
+    // Not listed now, or never: readable, not writable, whatever the working folder.
+    symlink(&d, a.join("to_d")).unwrap();
+    for p in [d.join("f.txt"), out.join("f.txt"), a.join("to_d/f.txt")] {
+        check_tools(&r, &p, &outside(&state));
+    }
     for (cmd, cwd) in [
-        (format!("rm {}/f.txt", c.display()), &a),
-        (format!("cd {} && rm f.txt", c.display()), &a),
-        ("rm f.txt".to_string(), &c),
+        (format!("rm {}/f.txt", d.display()), &a),
+        (format!("cd {} && rm f.txt", d.display()), &a),
+        ("rm to_d/f.txt".to_string(), &a),
+        ("rm f.txt".to_string(), &d),
     ] {
-        assert_eq!(
-            decide(&sh("Bash", &cmd, cwd), Some(&now)),
-            Decision::Deny(REVOKED),
-            "{cmd}"
-        );
+        check_shell(&r, &cmd, cwd, &outside(&state));
     }
-    symlink(&c, a.join("to_c")).unwrap();
-    assert_eq!(
-        hook(&file, "Edit", &a.join("to_c/f.txt")),
-        Decision::Deny(REVOKED)
+    check_shell(&r, "cat f.txt", &d, &Decision::Silent);
+    // AC-4 inside the start folder, which is no root any more.
+    check_tools(
+        &r,
+        &a.join(".claude/settings.json"),
+        &Decision::Ask(PROTECTED),
     );
-    assert_eq!(
-        decide(&sh("Bash", "rm to_c/f.txt", &a), Some(&now)),
-        Decision::Deny(REVOKED)
-    );
-}
-
-/// D-WS2-34 at the decision, with the start folder `x` a current root, no root, or beside
-/// another root (AC-4): paths in `x` are never taken back, also when `x` itself was (AC-1);
-/// writes into vr-ide's own folders inside `x` stay refused (AC-2); a taken-back root outside
-/// `x` stays refused, through a link or `..` from `x`, a glob, or a later working folder
-/// (AC-3): the hook's `cwd` never widens the start folder.
-#[test]
-fn the_start_folder_is_never_taken_back_but_its_own_folders_and_the_rest_are() {
-    let t = tempfile::tempdir().unwrap();
-    let base = canon(t.path());
-    let x = dir(&base.join("x"));
-    let wt = dir(&x.join(".worktrees/a"));
-    let b = dir(&base.join("y/b"));
-    let other = dir(&base.join("other"));
-    let state = dir(&x.join("state"));
-    dir(&x.join("docs"));
-    for d in [&x, &wt, &b] {
-        std::fs::write(d.join("f.txt"), "x").unwrap();
-    }
-    symlink(&b, x.join("to_b")).unwrap();
-    let mut variants = Vec::new();
-    for current in [vec![x.as_path()], vec![], vec![other.as_path()]] {
-        let mut r = with_state(roots(&current, &[&wt, &b]), &state);
-        r.start_dir = Some(x.clone());
-        variants.push(r.clone());
-        // `x` itself taken back too.
-        r.revoked.push(x.clone());
-        variants.push(r);
-    }
-    let glob = format!("{}/*", wt.parent().unwrap().display());
-    for r in &variants {
-        let what = format!("{r:?}");
-        for p in [
-            wt.join("f.txt"),
-            wt.join("new/g.txt"),
-            x.join("f.txt"),
-            wt.clone(),
-        ] {
-            for (tool, input) in each_tool(&p) {
-                assert_eq!(
-                    decide(&input, Some(r)),
-                    Decision::Silent,
-                    "{tool} {p:?} {what}"
-                );
-            }
-        }
-        for cmd in [
-            format!("rm -rf {}", wt.display()),
-            format!("echo x > {}/f.txt", wt.display()),
-            format!("ls {glob}"),
-            "grep -n x docs/*.md".to_string(),
-            "cd .worktrees/a && rm f.txt".to_string(),
-        ] {
-            for tool in ["Bash", "PowerShell", "Monitor"] {
-                assert_eq!(
-                    decide(&sh(tool, &cmd, &x), Some(r)),
-                    Decision::Silent,
-                    "{tool}: {cmd} {what}"
-                );
-            }
-        }
-        assert_eq!(
-            decide(&sh("Bash", "rm f.txt", &wt), Some(r)),
-            Decision::Silent
-        );
-        // AC-2: vr-ide's own folder inside the start folder.
-        for tool in EDITS {
-            assert_eq!(
-                hook_input(r, tool, &state.join("ai-state")),
-                Decision::Deny(OWN),
-                "{tool} {what}"
-            );
-        }
-        let echo = format!("echo x > {}/ai-state", state.display());
-        assert_eq!(decide(&sh("Bash", &echo, &x), Some(r)), Decision::Deny(OWN));
-        // AC-3: outside the start folder.
-        for p in [
-            b.join("f.txt"),
-            x.join("to_b/f.txt"),
-            x.join("../y/b/f.txt"),
-        ] {
-            for (tool, input) in each_tool(&p) {
-                assert_eq!(
-                    decide(&input, Some(r)),
-                    Decision::Deny(REVOKED),
-                    "{tool} {p:?} {what}"
-                );
-            }
-        }
-        for (cmd, cwd) in [
-            (format!("rm {}/f.txt", b.display()), &x),
-            ("rm to_b/f.txt".to_string(), &x),
-            ("rm ../y/b/f.txt".to_string(), &x),
-            (format!("rm -rf {}/*", base.join("y").display()), &x),
-            (format!("cd {} && rm f.txt", b.display()), &x),
-            ("rm f.txt".to_string(), &b),
-            ("ls".to_string(), &b),
-        ] {
-            assert_eq!(
-                decide(&sh("Bash", &cmd, cwd), Some(r)),
-                Decision::Deny(REVOKED),
-                "{cmd} in {cwd:?} {what}"
-            );
-        }
-        let rel = call("Read", json!({ "file_path": "f.txt" }), Some(&b));
-        assert_eq!(decide(&rel, Some(r)), Decision::Deny(REVOKED), "{what}");
-    }
-    // Without a start folder (a file written before D-WS2-34) a taken-back folder below a
-    // folder that is no root is refused as before.
-    let old = roots(&[], &[&wt]);
-    assert_eq!(
-        hook_input(&old, "Edit", &wt.join("f.txt")),
-        Decision::Deny(REVOKED)
-    );
-}
-
-/// What [`decide`] answers for `tool` on `p` with the roots `r`.
-fn hook_input(r: &Roots, tool: &str, p: &Path) -> Decision {
-    let input = each_tool(p)
-        .into_iter()
-        .find(|(t, _)| *t == tool)
-        .unwrap()
-        .1;
-    decide(&input, Some(r))
+    check_tools(&r, &config.join("settings.toml"), &Decision::Deny(OWN));
+    check_shell(&r, "echo x > cfg/k", &a, &Decision::Deny(OWN));
 }

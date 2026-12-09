@@ -70,10 +70,11 @@ ai_auto_clear = true
 ai_auto_clear_context_left = 15
 
 # A local claude session vr-ide starts may read, create and edit files in every folder of the
-# open workspace without asking (`--permission-mode acceptEdits`, `--add-dir` per folder, Read and
-# Edit allows in vr-ide's own settings file for the session). A folder removed from the workspace
-# is taken back from running sessions at once. Shell commands still ask, `.claude/` files always
-# ask, and SSH workspace sessions are never changed. false: claude asks as it does on its own.
+# open workspace without asking (`--add-dir` per folder, Read and Edit allows in vr-ide's own
+# settings file for the session). It may write only in the folder it was started in, in the
+# folders the workspace lists at that moment and in vr-ide's state folder, never in vr-ide's
+# config folder; reads are never refused. Shell commands still ask, `.claude/` files always ask,
+# and SSH workspace sessions are never changed. false: claude asks as it does on its own.
 ai_edit_all_workspaces = true
 
 # Font of the window frontend (ignored by the terminal one). An empty family is the system

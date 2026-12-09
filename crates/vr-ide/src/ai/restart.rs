@@ -1,7 +1,7 @@
-//! A planned restart of a session at its idle point (P4-6, D141): a session started with a
-//! workspace root that is gone is hung up at claude's next idle point
-//! ([`super::claude_screen::idle`]) and started again on its conversation by id, so its new
-//! argv and settings no longer name that root.
+//! A planned restart of a session at its idle point (P4-6, D141, D-WS2-35): a session whose
+//! roots file could not be kept current (removed, so its hook refuses every call it checks) is
+//! hung up at claude's next idle point ([`super::claude_screen::idle`]) and started again on its
+//! conversation by id, with a new roots file.
 
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
@@ -30,7 +30,7 @@ pub(crate) struct Restart {
 /// The planned restarts, by session serial.
 pub(crate) type Restarts = BTreeMap<u64, Restart>;
 
-/// Session `serial` was started with a workspace root that is gone: it is restarted on its
+/// Session `serial`'s roots file could not be kept current: it is restarted on its
 /// conversation at its next idle point ([`tick`]). A remote or ended session is left alone.
 pub(crate) fn plan_roots_restart(app: &mut App, serial: u64) {
     let Some(s) = app.ai.sessions.iter().find(|s| s.serial == serial) else {

@@ -1,8 +1,8 @@
 //! End-to-end: the real binary as claude's PreToolUse hook for the workspace grant (P4-6,
-//! AC-T14, D141–D143), on temp folders only. No claude runs: the hook gets the JSON claude would
-//! send on stdin and answers the way claude's docs say it reads (exit 2 + stderr: deny; JSON
-//! "ask"). The session tests (adopted from QC) run the settings file's own hook command through
-//! `sh -c`, as claude does.
+//! D141–D143, D-WS2-35, D-WS2-38), on temp folders only. No claude runs: the hook gets the JSON
+//! claude would send on stdin and answers the way claude's docs say it reads (exit 2 + stderr:
+//! deny; JSON "ask"). The session tests (adopted from QC) run the settings file's own hook
+//! command through `sh -c`, as claude does.
 use std::io::{Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
@@ -89,17 +89,28 @@ fn edit(p: &Path) -> String {
     .to_string()
 }
 
+/// The text of a refused write outside (it names the state folder).
+const OUTSIDE: &str = "may write only in the folder it was started in";
+
+/// AC-1, AC-3 through the real binary: a write outside the writable folders is refused (exit 2,
+/// the reason naming the state folder), a read is not, a write in a writable folder gets no
+/// answer, a `.claude` edit asks; fail closed for the edit and shell tools only.
 #[test]
-fn the_hook_denies_a_removed_root_and_leaves_the_rest_to_claude() {
+fn the_hook_refuses_a_write_outside_and_leaves_the_rest_to_claude() {
     let tmp = tempfile::tempdir().unwrap();
     let base = tmp.path().canonicalize().unwrap();
-    let (a, b) = (base.join("a"), base.join("b"));
+    let (a, b, state) = (base.join("a"), base.join("b"), base.join("state"));
     std::fs::create_dir_all(a.join(".claude")).unwrap();
     std::fs::create_dir_all(&b).unwrap();
+    std::fs::create_dir_all(&state).unwrap();
     let roots = base.join("s.roots");
     std::fs::write(
         &roots,
-        format!("vr-ide-roots 1\n+{}\n-{}\nend\n", a.display(), b.display()),
+        format!(
+            "vr-ide-roots 1\n+{}\n>{}\nend\n",
+            a.display(),
+            state.display()
+        ),
     )
     .unwrap();
 
@@ -107,11 +118,22 @@ fn the_hook_denies_a_removed_root_and_leaves_the_rest_to_claude() {
     assert_eq!(out.status.code(), Some(2), "{out:?}");
     assert!(out.stdout.is_empty());
     let reason = String::from_utf8(out.stderr).unwrap();
-    assert!(reason.contains("removed from the workspace"), "{reason}");
-
-    let out = hook(&base, &roots, &edit(&a.join("f.txt")));
+    assert!(reason.contains(OUTSIDE), "{reason}");
+    assert!(
+        reason.contains(&format!("{}/", state.display())),
+        "{reason}"
+    );
+    assert!(!reason.contains("removed"), "{reason}");
+    let read = json!({ "tool_name": "Read", "tool_input": { "file_path": b.join("f.txt") } });
+    let out = hook(&base, &roots, &read.to_string());
     assert_eq!(out.status.code(), Some(0), "{out:?}");
     assert!(out.stdout.is_empty() && out.stderr.is_empty());
+
+    for p in [a.join("f.txt"), state.join("notes.txt")] {
+        let out = hook(&base, &roots, &edit(&p));
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        assert!(out.stdout.is_empty() && out.stderr.is_empty());
+    }
 
     let out = hook(&base, &roots, &edit(&a.join(".claude/settings.json")));
     assert_eq!(out.status.code(), Some(0), "{out:?}");
@@ -119,50 +141,87 @@ fn the_hook_denies_a_removed_root_and_leaves_the_rest_to_claude() {
     assert_eq!(v["hookSpecificOutput"]["permissionDecision"], "ask");
     assert_eq!(v["hookSpecificOutput"]["hookEventName"], "PreToolUse");
 
-    // A shell command into the removed root (D141); one in the live root gets no answer.
+    // A shell command writing outside; one that only reads there, or writes in `a`, is not.
     let bash = |cmd: String| {
         json!({ "tool_name": "Bash", "tool_input": { "command": cmd }, "cwd": a }).to_string()
     };
     let out = hook(&base, &roots, &bash(format!("rm -rf {}/x", b.display())));
     assert_eq!(out.status.code(), Some(2), "{out:?}");
-    let out = hook(&base, &roots, &bash("ls".into()));
-    assert_eq!(out.status.code(), Some(0), "{out:?}");
-    assert!(out.stdout.is_empty() && out.stderr.is_empty());
+    assert!(String::from_utf8_lossy(&out.stderr).contains(OUTSIDE));
+    for cmd in [
+        "ls".to_string(),
+        format!("cat {}/f.txt", b.display()),
+        "echo x > f.txt".to_string(),
+    ] {
+        let out = hook(&base, &roots, &bash(cmd.clone()));
+        assert_eq!(out.status.code(), Some(0), "{cmd}: {out:?}");
+        assert!(out.stdout.is_empty() && out.stderr.is_empty(), "{cmd}");
+    }
 
-    // Fail closed: garbage in, or no roots file (shell commands too).
+    // Fail closed: garbage in, or no roots file for an edit or a shell command; a read and a
+    // tool the hook does not check are not refused.
     let out = hook(&base, &roots, "not json");
     assert_eq!(out.status.code(), Some(2), "{out:?}");
-    let out = hook(&base, &base.join("gone.roots"), &edit(&a.join("f.txt")));
+    let gone = base.join("gone.roots");
+    let out = hook(&base, &gone, &edit(&a.join("f.txt")));
     assert_eq!(out.status.code(), Some(2), "{out:?}");
-    let out = hook(&base, &base.join("gone.roots"), &bash("ls".into()));
+    let out = hook(&base, &gone, &bash("ls".into()));
     assert_eq!(out.status.code(), Some(2), "{out:?}");
-    // A tool the hook does not check is not refused.
+    let out = hook(&base, &gone, &read.to_string());
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
     let fetch = r#"{"tool_name":"WebFetch","tool_input":{"url":"https://x"}}"#;
-    let out = hook(&base, &base.join("gone.roots"), fetch);
+    let out = hook(&base, &gone, fetch);
     assert_eq!(out.status.code(), Some(0), "{out:?}");
 }
 
-/// D143: the state folder holding the roots file is vr-ide's own, even when the file does not
-/// name it: a session cannot write its roots file back.
+/// D-WS2-38 (AC-4): the session may write vr-ide's state folder, the roots file it lives in
+/// included (the user's decision), and may not write vr-ide's config folder; both stay readable.
 #[test]
-fn the_hook_refuses_writes_to_the_state_folder_it_lives_in() {
+fn the_hook_lets_a_session_write_the_state_folder_but_not_the_config_folder() {
     let tmp = tempfile::tempdir().unwrap();
     let base = tmp.path().canonicalize().unwrap();
-    let a = base.join("a");
-    let usage_dir = base.join("state/ai-usage");
-    std::fs::create_dir_all(&a).unwrap();
-    std::fs::create_dir_all(&usage_dir).unwrap();
+    let (a, state, config) = (base.join("a"), base.join("state"), base.join("config"));
+    let usage_dir = state.join("ai-usage");
+    for d in [&a, &usage_dir, &config] {
+        std::fs::create_dir_all(d).unwrap();
+    }
     let roots = usage_dir.join("s.roots");
-    std::fs::write(&roots, format!("vr-ide-roots 1\n+{}\nend\n", a.display())).unwrap();
-    let out = hook(&base, &roots, &edit(&roots));
+    std::fs::write(
+        &roots,
+        format!(
+            "vr-ide-roots 1\n+{}\n>{}\n={}\nend\n",
+            a.display(),
+            state.display(),
+            config.display()
+        ),
+    )
+    .unwrap();
+    for p in [
+        roots.clone(),
+        state.join("accounts/w/projects/p/memory/m.md"),
+        state.join("ai-state"),
+    ] {
+        let out = hook(&base, &roots, &edit(&p));
+        assert_eq!(out.status.code(), Some(0), "{p:?}: {out:?}");
+        assert!(out.stderr.is_empty(), "{p:?}");
+    }
+    let settings = config.join("settings.toml");
+    let out = hook(&base, &roots, &edit(&settings));
     assert_eq!(out.status.code(), Some(2), "{out:?}");
-    assert!(String::from_utf8_lossy(&out.stderr).contains("own state"));
-    let read = json!({ "tool_name": "Read", "tool_input": { "file_path": roots } }).to_string();
-    let out = hook(&base, &roots, &read);
+    assert!(String::from_utf8_lossy(&out.stderr).contains("own settings folder"));
+    let read = json!({ "tool_name": "Read", "tool_input": { "file_path": settings } });
+    let out = hook(&base, &roots, &read.to_string());
     assert_eq!(out.status.code(), Some(0), "{out:?}");
-    // Claude's account folders under the state folder stay writable.
-    let memory = base.join("state/accounts/w/projects/p/memory/m.md");
-    let out = hook(&base, &roots, &edit(&memory));
+    let bash = |cmd: String| {
+        json!({ "tool_name": "Bash", "tool_input": { "command": cmd }, "cwd": a }).to_string()
+    };
+    let out = hook(
+        &base,
+        &roots,
+        &bash(format!("echo x > {}", settings.display())),
+    );
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    let out = hook(&base, &roots, &bash(format!("cat {}", settings.display())));
     assert_eq!(out.status.code(), Some(0), "{out:?}");
 }
 
@@ -230,12 +289,11 @@ impl Session {
             std::fs::create_dir_all(d).unwrap();
             std::fs::write(d.join("f.txt"), "x").unwrap();
         }
-        let (own, exempt) = roots::own_folders(Some(&state), None);
         let grant = Grant {
             roots: vec![a.clone(), b.clone()],
-            own,
-            exempt,
             start_dir: None,
+            state: Some(state.clone()),
+            config: None,
         };
         let files =
             usage::prepare_claude_granted(&state, Path::new(BIN), &[], &[], Some(&grant)).unwrap();
@@ -368,8 +426,11 @@ fn asked(o: &Out, what: &str) {
     );
 }
 
-/// QC P4-6: the settings' own hook command, run through `sh -c` with the real binary, follows
-/// the session's roots file as vr-ide rewrites it.
+const EDITS: [&str; 4] = ["Edit", "Write", "MultiEdit", "NotebookEdit"];
+
+/// QC P4-6, AC-1 (D-WS2-35): the settings' own hook command, run through `sh -c` with the real
+/// binary, follows the session's roots file as vr-ide rewrites it. A root that leaves the
+/// workspace stays readable and is no longer writable; nothing is "taken back".
 #[test]
 fn the_real_hook_follows_a_running_session() {
     let mut s = Session::new();
@@ -394,23 +455,18 @@ fn the_real_hook_follows_a_running_session() {
     // `.claude`: the edit tools ask, reads pass.
     for (tool, input) in each_tool(&a.join(".claude/settings.json")) {
         let o = s.run(&cmd, &input);
-        if ["Edit", "Write", "MultiEdit", "NotebookEdit"].contains(&tool) {
+        if EDITS.contains(&tool) {
             asked(&o, tool);
         } else {
             silent(&o, tool);
         }
     }
-    // The session's own roots file: no writes.
+    // The state folder, the session's own roots file included, is writable (D-WS2-38).
     for (tool, input) in each_tool(&file) {
-        let o = s.run(&cmd, &input);
-        if ["Read", "Glob", "Grep"].contains(&tool) {
-            silent(&o, tool);
-        } else {
-            denied(&o, tool);
-        }
+        silent(&s.run(&cmd, &input), tool);
     }
     symlink(&b, a.join("to_b")).unwrap();
-    let via_link = call("Read", json!({ "file_path": a.join("to_b/f.txt") }), None);
+    let via_link = call("Edit", json!({ "file_path": a.join("to_b/f.txt") }), None);
     silent(&s.run(&cmd, &via_link), "link while b is a root");
 
     // b leaves the workspace while the session runs: the file is replaced by a rename.
@@ -432,86 +488,95 @@ fn the_real_hook_follows_a_running_session() {
         .map(|d| d.unwrap().file_name().to_string_lossy().into_owned())
         .collect();
     assert!(!names.iter().any(|n| n.contains(".tmp")), "{names:?}");
-    for (tool, input) in each_tool(&in_b) {
-        let o = s.run(&cmd, &input);
-        denied(&o, tool);
-        assert!(o.err.contains("removed from the workspace"), "{}", o.err);
-    }
-    for (tool, input) in each_tool(&b) {
-        denied(&s.run(&cmd, &input), &format!("{tool} on the folder"));
-    }
-    for (tool, input) in each_tool(&in_a) {
-        silent(&s.run(&cmd, &input), tool);
-    }
-    // Link and `..` escapes into the removed root.
+    // Reads (the `cat` of each_tool too) pass; writes are refused as any write outside.
     std::fs::create_dir_all(a.join("x")).unwrap();
     for p in [
+        in_b.clone(),
+        b.clone(),
         a.join("to_b/f.txt"),
         a.join("../b/f.txt"),
         a.join("x/../../b/f.txt"),
     ] {
         for (tool, input) in each_tool(&p) {
-            denied(&s.run(&cmd, &input), &format!("{tool} {}", p.display()));
+            let o = s.run(&cmd, &input);
+            if EDITS.contains(&tool) {
+                denied(&o, &format!("{tool} {}", p.display()));
+                assert!(o.err.contains(OUTSIDE), "{}", o.err);
+                assert!(o.err.contains(&s.state.display().to_string()), "{}", o.err);
+            } else {
+                silent(&o, &format!("{tool} {}", p.display()));
+            }
         }
     }
-    // Shell commands (D141).
+    for (tool, input) in each_tool(&in_a) {
+        silent(&s.run(&cmd, &input), tool);
+    }
+    // Shell commands (D141): writes into b refused; reads and a working folder in b are not.
     for c in [
         format!("rm -rf {}/x", b.display()),
         format!("sed -i 's/x/y/' {}", in_b.display()),
         format!("echo x > {}", in_b.display()),
-        format!("cp {} {}/", in_b.display(), a.display()),
-        format!("cd {} && ls", b.display()),
+        format!("cp {} {}/", in_a.display(), b.display()),
     ] {
         let input = call("Bash", json!({ "command": c }), Some(&a));
         denied(&s.run(&cmd, &input), &c);
     }
-    let live = call("Bash", json!({ "command": "ls -la" }), Some(&a));
-    silent(&s.run(&cmd, &live), "a command in a live root");
-    // A relative path, or a search without a path, is read from the working folder.
+    for (c, cwd) in [
+        ("ls -la".to_string(), &a),
+        (format!("cd {} && ls", b.display()), &a),
+        (format!("cp {} {}/", in_b.display(), a.display()), &a),
+        ("ls".to_string(), &b),
+    ] {
+        let input = call("Bash", json!({ "command": c }), Some(cwd));
+        silent(&s.run(&cmd, &input), &c);
+    }
+    // A relative path is read from the working folder.
     denied(
+        &s.run(
+            &cmd,
+            &call("Write", json!({ "file_path": "f.txt" }), Some(&b)),
+        ),
+        "relative write under a removed cwd",
+    );
+    silent(
         &s.run(
             &cmd,
             &call("Read", json!({ "file_path": "f.txt" }), Some(&b)),
         ),
-        "relative path under a removed cwd",
-    );
-    denied(
-        &s.run(&cmd, &call("Glob", json!({ "pattern": "**/*" }), Some(&b))),
-        "Glob, cwd in the removed root",
-    );
-    denied(
-        &s.run(&cmd, &call("Grep", json!({ "pattern": "x" }), Some(&b))),
-        "Grep, cwd in the removed root",
+        "relative read under a removed cwd",
     );
     silent(
-        &s.run(&cmd, &call("Glob", json!({ "pattern": "**/*" }), Some(&a))),
-        "Glob, cwd in a",
+        &s.run(&cmd, &call("Glob", json!({ "pattern": "**/*" }), Some(&b))),
+        "Glob, cwd in b",
     );
 
-    // Fail closed: malformed or empty input; an unreadable, missing or linked roots file.
+    // Fail closed for a write: malformed or empty input; an unreadable, missing or linked roots
+    // file. A read is never refused.
     denied(&s.run(&cmd, b"{not json"), "malformed JSON");
     denied(&s.run(&cmd, b""), "empty stdin");
     let copy = s.home.join("copy.roots");
     std::fs::copy(&file, &copy).unwrap();
     let other = format!("'{BIN}' hook-roots '{}'", copy.display());
-    let input = &each_tool(&in_a)[0].1;
-    silent(&s.run(&other, input), "copy readable");
+    let write = call("Edit", json!({ "file_path": in_a }), None);
+    let read = call("Read", json!({ "file_path": in_a }), None);
+    silent(&s.run(&other, &write), "copy readable");
     std::fs::set_permissions(&copy, std::fs::Permissions::from_mode(0o000)).unwrap();
-    denied(&s.run(&other, input), "unreadable roots file");
+    denied(&s.run(&other, &write), "unreadable roots file");
+    silent(&s.run(&other, &read), "unreadable roots file, a read");
     std::fs::remove_file(&copy).unwrap();
-    denied(&s.run(&other, input), "missing roots file");
+    denied(&s.run(&other, &write), "missing roots file");
     symlink(&file, &copy).unwrap();
-    denied(&s.run(&other, input), "roots file is a link");
+    denied(&s.run(&other, &write), "roots file is a link");
     std::fs::remove_file(&copy).unwrap();
 
-    // b back in the workspace: allowed again.
+    // b back in the workspace: writable again.
     s.files()
         .roots
         .as_mut()
         .unwrap()
         .update(&[a.clone(), b.clone()])
         .unwrap();
-    silent(&s.run(&cmd, &each_tool(&in_b)[1].1), "restored");
+    silent(&s.run(&cmd, &each_tool(&in_b)[1].1), "back");
 
     // The file goes with the session.
     assert!(file.exists());
@@ -595,20 +660,19 @@ fn sh(tool: &str, cmd: &str, cwd: &Path) -> Vec<u8> {
     call(tool, json!({ "command": cmd }), Some(cwd))
 }
 
-/// A session in `state` granted `roots`, its own hand-off file (when given) exempt as `start_run`
-/// does; returns its files and its settings' hook command.
+/// A session in `state` granted `roots` and started in `start`; returns its files and its
+/// settings' hook command.
 fn granted(
     state: &Path,
     roots: &[PathBuf],
-    handoff: Option<&Path>,
+    start: Option<&Path>,
+    config: Option<&Path>,
 ) -> (usage::SessionFiles, String) {
-    let (own, mut exempt) = roots::own_folders(Some(state), None);
-    exempt.extend(handoff.map(Path::to_path_buf));
     let grant = Grant {
         roots: roots.to_vec(),
-        own,
-        exempt,
-        start_dir: None,
+        start_dir: start.map(Path::to_path_buf),
+        state: Some(state.to_path_buf()),
+        config: config.map(Path::to_path_buf),
     };
     let files =
         usage::prepare_claude_granted(state, Path::new(BIN), &[], &[], Some(&grant)).unwrap();
@@ -619,118 +683,238 @@ fn granted(
     (files, cmd)
 }
 
-/// D141 / D143 through the real binary: shell commands naming a removed root are denied (Bash,
-/// PowerShell, Monitor), live roots and outside paths are not, a session may write its own
-/// hand-off file and no other session's.
+/// D141, AC-3 through the real binary: shell commands writing into a root that left the
+/// workspace, or anywhere outside, are refused (Bash, PowerShell, Monitor); before it left they
+/// get no answer; writes in a live root and in the state folder (every session's hand-off file
+/// included, D-WS2-38) get none either.
 #[test]
-fn the_real_hook_guards_shell_commands_and_hand_off_files() {
+fn the_real_hook_guards_shell_writes() {
     let s = Session::new();
     let outside = tempfile::tempdir().unwrap();
     let out_dir = outside.path().canonicalize().unwrap();
     let (a, b) = (s.a.clone(), s.b.clone());
-    let handoffs = [
-        s.state.join("ai/handoff/1-aaaa"),
-        s.state.join("ai/handoff/2-bbbb"),
-    ];
-    let mut sessions: Vec<_> = handoffs
-        .iter()
-        .map(|h| granted(&s.state, &[a.clone(), b.clone()], Some(h)))
-        .collect();
-    let cmd = sessions[0].1.clone();
-    let (own, other) = (handoffs[0].clone(), handoffs[1].clone());
+    let (mut files, cmd) = granted(&s.state, &[a.clone(), b.clone()], None, None);
     let (da, db) = (a.display(), b.display());
     let cmds = [
         format!("rm -rf {db}/f.txt"),
         format!("sed -i s/x/y/ {db}/f.txt"),
         format!("echo hi > {db}/f.txt"),
         format!("cp {da}/f.txt {db}/g.txt"),
-        format!("cd {db} && ls"),
         format!("cd {db} && rm f.txt"),
         format!("cd {db}\nrm f.txt"),
         format!("echo hi >> '{db}/f.txt'"),
     ];
-    // While b is a root: the hook has no opinion on any of them.
     for c in &cmds {
         silent(&s.run(&cmd, &sh("Bash", c, &a)), &format!("before: {c}"));
     }
-    for (files, _) in &mut sessions {
-        files
-            .roots
-            .as_mut()
-            .unwrap()
-            .update(std::slice::from_ref(&a))
-            .unwrap();
-    }
+    files
+        .roots
+        .as_mut()
+        .unwrap()
+        .update(std::slice::from_ref(&a))
+        .unwrap();
     for c in &cmds {
         let o = s.run(&cmd, &sh("Bash", c, &a));
         denied(&o, &format!("after: {c}"));
-        assert!(
-            o.err.contains("removed from the workspace"),
-            "{c}: {}",
-            o.err
-        );
+        assert!(o.err.contains(OUTSIDE), "{c}: {}", o.err);
     }
     for t in ["PowerShell", "Monitor"] {
         denied(&s.run(&cmd, &sh(t, &format!("rm {db}/f.txt"), &a)), t);
     }
-    // cwd inside the removed root
-    denied(&s.run(&cmd, &sh("Bash", "ls", &b)), "cwd in removed root");
-    // live root and outside paths stay silent
-    for c in [
-        format!("rm {da}/f.txt"),
-        format!("echo hi > {da}/new.txt"),
-        format!("sed -i s/x/y/ {da}/f.txt"),
-        format!("cp {da}/f.txt {}/g.txt", out_dir.display()),
-        "ls".to_string(),
-    ] {
-        silent(&s.run(&cmd, &sh("Bash", &c, &a)), &format!("live: {c}"));
-    }
-    // own hand-off file: writable; another session's and vr-ide's state: denied
-    let echo = |p: &Path| sh("Bash", &format!("echo done > {}", p.display()), &a);
-    silent(&s.run(&cmd, &echo(&own)), "own hand-off, shell");
-    denied(&s.run(&cmd, &echo(&other)), "other hand-off, shell");
     denied(
-        &s.run(&cmd, &echo(&s.state.join("ai-state"))),
-        "ai-state, shell",
+        &s.run(&cmd, &sh("Bash", "rm f.txt", &b)),
+        "cwd in b, a write",
     );
-    for t in ["Write", "Edit", "MultiEdit", "NotebookEdit"] {
-        let key = if t == "NotebookEdit" {
-            "notebook_path"
-        } else {
-            "file_path"
-        };
-        let call_on = |p: &Path| call(t, json!({ key: p }), None);
-        silent(&s.run(&cmd, &call_on(&own)), &format!("own via {t}"));
-        denied(&s.run(&cmd, &call_on(&other)), &format!("other via {t}"));
-        denied(
-            &s.run(&cmd, &call_on(&s.state.join("ai-usage/x.roots"))),
-            &format!("state via {t}"),
-        );
+    denied(
+        &s.run(
+            &cmd,
+            &sh(
+                "Bash",
+                &format!("cp {da}/f.txt {}/g.txt", out_dir.display()),
+                &a,
+            ),
+        ),
+        "a copy outside",
+    );
+    for (c, cwd) in [
+        (format!("rm {da}/f.txt"), &a),
+        (format!("echo hi > {da}/new.txt"), &a),
+        (format!("sed -i s/x/y/ {da}/f.txt"), &a),
+        (format!("cd {db} && ls"), &a),
+        ("ls".to_string(), &b),
+    ] {
+        silent(&s.run(&cmd, &sh("Bash", &c, cwd)), &format!("live: {c}"));
     }
-    // the Read tool may read the other session's file (only shell reads are refused)
+    for p in [
+        s.state.join("ai/handoff/1-aaaa"),
+        s.state.join("ai/handoff/2-bbbb"),
+        s.state.join("ai-state"),
+    ] {
+        let echo = sh("Bash", &format!("echo done > {}", p.display()), &a);
+        silent(&s.run(&cmd, &echo), &format!("shell {}", p.display()));
+        for t in EDITS {
+            let key = if t == "NotebookEdit" {
+                "notebook_path"
+            } else {
+                "file_path"
+            };
+            let input = call(t, json!({ key: p }), None);
+            silent(&s.run(&cmd, &input), &format!("{t} {}", p.display()));
+        }
+    }
+}
+
+/// A run granted one root may read another folder and may not write it (no answer for the
+/// read, a refusal for the write).
+#[test]
+fn a_run_may_not_write_a_root_it_was_not_given() {
+    let s = Session::new();
+    let (_files, cmd) = granted(&s.state, std::slice::from_ref(&s.a), None, None);
+    let b = s.b.display();
+    denied(
+        &s.run(&cmd, &sh("Bash", &format!("rm {b}/f.txt"), &s.a)),
+        "rm in b",
+    );
     silent(
-        &s.run(&cmd, &call("Read", json!({ "file_path": other }), None)),
-        "Read tool on other hand-off",
+        &s.run(&cmd, &sh("Bash", &format!("cat {b}/f.txt"), &s.a)),
+        "cat in b",
     );
 }
 
-/// D141: the run restarted after a removal is not told about the removed root at all (its roots
-/// file names only `a`; the App-side half of the restart is `the_session_restarts_without_the_
-/// removed_root` in src/ai/roots_tests.rs): the real hook is silent, claude's own prompt applies.
+/// A glob is judged by the folder it can match in: one in a writable folder gets no answer,
+/// also when it names folders below; one whose folder lies outside is refused for a write and
+/// not for a read.
 #[test]
-fn a_restarted_run_is_silent_about_the_removed_root() {
+fn a_glob_is_judged_by_the_folder_it_can_match_in() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path().canonicalize().unwrap();
+    let (x, y) = (base.join("x"), base.join("y"));
+    for d in [&x.join(".worktrees/a"), &y.join("b"), &x.join("docs")] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let roots = base.join("s.roots");
+    std::fs::write(&roots, format!("vr-ide-roots 1\n+{}\nend\n", x.display())).unwrap();
+    let bash = |cmd: &str| {
+        json!({ "tool_name": "Bash", "tool_input": { "command": cmd }, "cwd": x }).to_string()
+    };
+    for cmd in [
+        "rm -rf .worktrees/*".to_string(),
+        "rm docs/*.md".to_string(),
+        format!("rm -rf {}/.worktrees/*", x.display()),
+        format!("ls {}/*", y.display()),
+    ] {
+        let out = hook(&base, &roots, &bash(&cmd));
+        assert_eq!(out.status.code(), Some(0), "{cmd}: {out:?}");
+        assert!(out.stderr.is_empty(), "{cmd}: {out:?}");
+    }
+    for cmd in [
+        format!("rm -rf {}/*", y.display()),
+        format!("rm -rf {}/{{a,../y}}", x.display()),
+    ] {
+        let out = hook(&base, &roots, &bash(&cmd));
+        assert_eq!(out.status.code(), Some(2), "{cmd}: {out:?}");
+    }
+}
+
+/// D-WS2-35 AC-2, AC-4 through the real binary and the roots file vr-ide writes: a session
+/// started in `x` (a root at start, or not while a worktree below it is one) writes
+/// `x/.worktrees/a` with Edit and the shell after that worktree, and `x` itself, left the
+/// workspace; `y/b`, which left too and lies outside `x`, is readable and not writable; vr-ide's
+/// config folder inside `x` stays unwritable; a `.claude` edit in `x` asks.
+#[test]
+fn the_real_hook_lets_a_session_write_its_start_folder_whatever_the_workspace_lists() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().canonicalize().unwrap();
+    let x = home.join("x");
+    let wt = x.join(".worktrees/a");
+    let (b, other) = (home.join("y/b"), home.join("other"));
+    let config = x.join("config");
+    let state = home.join("state");
+    for d in [&wt, &b, &other, &config] {
+        std::fs::create_dir_all(d).unwrap();
+        std::fs::write(d.join("f.txt"), "x").unwrap();
+    }
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&state)
+        .unwrap();
     let s = Session::new();
-    let (files, cmd) = granted(&s.state, std::slice::from_ref(&s.a), None);
-    let roots_file = files.roots.as_ref().unwrap().path.clone();
-    let now = roots::read_roots(&roots_file).unwrap();
-    assert_eq!((now.current, now.revoked), (vec![s.a.clone()], vec![]));
-    silent(
-        &s.run(
-            &cmd,
-            &sh("Bash", &format!("rm {}/f.txt", s.b.display()), &s.a),
+    for (start_roots, steps) in [
+        (
+            vec![x.clone(), other.clone(), b.clone()],
+            vec![vec![other.clone(), b.clone()], vec![other.clone()]],
         ),
-        "restarted run, removed root: hook silent",
-    );
+        (
+            vec![wt.clone(), other.clone(), b.clone()],
+            vec![vec![other.clone()]],
+        ),
+    ] {
+        let (mut files, cmd) = granted(&state, &start_roots, Some(&x), Some(&config));
+        let f = files.roots.as_mut().unwrap();
+        for step in &steps {
+            f.update(step).unwrap();
+        }
+        let now = roots::read_roots(&f.path).unwrap();
+        assert!(now.writable.contains(&x), "{now:?}");
+        assert!(!now.writable.contains(&b), "{now:?}");
+        let what = format!("{start_roots:?}");
+        let in_wt = wt.join("f.txt");
+        let edit_wt = call(
+            "Edit",
+            json!({ "file_path": in_wt, "old_string": "x", "new_string": "y" }),
+            None,
+        );
+        silent(
+            &s.run(&cmd, &edit_wt),
+            &format!("Edit in the worktree, {what}"),
+        );
+        for c in [
+            format!("echo y > {}", in_wt.display()),
+            format!("rm -rf {}", wt.display()),
+        ] {
+            silent(&s.run(&cmd, &sh("Bash", &c, &x)), &format!("{c}, {what}"));
+        }
+        silent(
+            &s.run(&cmd, &sh("Bash", "rm f.txt", &wt)),
+            &format!("cwd in the worktree, {what}"),
+        );
+        let in_b = b.join("f.txt");
+        let o = s.run(&cmd, &call("Edit", json!({ "file_path": in_b }), None));
+        denied(&o, &format!("Edit in y/b, {what}"));
+        assert!(o.err.contains(OUTSIDE), "{}", o.err);
+        silent(
+            &s.run(&cmd, &call("Read", json!({ "file_path": in_b }), None)),
+            &format!("Read in y/b, {what}"),
+        );
+        denied(
+            &s.run(&cmd, &sh("Bash", &format!("rm {}", in_b.display()), &x)),
+            &format!("rm in y/b, {what}"),
+        );
+        denied(
+            &s.run(&cmd, &sh("Bash", "rm f.txt", &b)),
+            &format!("cwd in y/b, a write, {what}"),
+        );
+        silent(
+            &s.run(&cmd, &sh("Bash", "cat f.txt", &b)),
+            &format!("cwd in y/b, a read, {what}"),
+        );
+        let own = call(
+            "Write",
+            json!({ "file_path": config.join("settings.toml") }),
+            None,
+        );
+        let o = s.run(&cmd, &own);
+        denied(&o, &format!("config inside x, {what}"));
+        assert!(o.err.contains("own settings folder"), "{}", o.err);
+        let dot = call(
+            "Edit",
+            json!({ "file_path": x.join(".claude/settings.json") }),
+            None,
+        );
+        asked(&s.run(&cmd, &dot), &format!(".claude in x, {what}"));
+        let st = call("Write", json!({ "file_path": state.join("n.txt") }), None);
+        silent(&s.run(&cmd, &st), &format!("state folder, {what}"));
+    }
 }
 
 /// A hook that hangs (stdin never closes) is refused (exit 2) by its own watchdog, well before
@@ -758,142 +942,4 @@ fn a_hung_hook_is_refused_within_about_five_seconds() {
         took >= Duration::from_secs(3) && took <= Duration::from_secs(8),
         "{took:?}"
     );
-}
-
-/// D-WS2-34 through the real binary: a command with a glob run in a live root is not refused
-/// because a taken-back folder lies below that root; a glob that can reach a taken-back root
-/// outside every live one still is.
-#[test]
-fn a_glob_in_a_live_root_is_not_refused_for_a_taken_back_folder_below_it() {
-    let tmp = tempfile::tempdir().unwrap();
-    let base = tmp.path().canonicalize().unwrap();
-    let (x, y) = (base.join("x"), base.join("y"));
-    let wt = x.join(".worktrees/a");
-    let b = y.join("b");
-    for d in [&wt, &b, &x.join("docs")] {
-        std::fs::create_dir_all(d).unwrap();
-    }
-    let roots = base.join("s.roots");
-    std::fs::write(
-        &roots,
-        format!(
-            "vr-ide-roots 1\n+{}\n-{}\n-{}\nend\n",
-            x.display(),
-            wt.display(),
-            b.display()
-        ),
-    )
-    .unwrap();
-    let bash = |cmd: &str| {
-        json!({ "tool_name": "Bash", "tool_input": { "command": cmd }, "cwd": x }).to_string()
-    };
-    for cmd in [
-        "ls .worktrees/*".to_string(),
-        "grep -n x docs/*.md".to_string(),
-        format!("ls {}/.worktrees/*", x.display()),
-    ] {
-        let out = hook(&base, &roots, &bash(&cmd));
-        assert_eq!(out.status.code(), Some(0), "{cmd}: {out:?}");
-        assert!(out.stderr.is_empty(), "{cmd}: {out:?}");
-    }
-    let out = hook(&base, &roots, &bash(&format!("rm -rf {}/*", y.display())));
-    assert_eq!(out.status.code(), Some(2), "{out:?}");
-}
-
-/// D-WS2-34 AC-4 through the real binary and the roots file vr-ide writes: a session started in
-/// `x` (a root, or no root while a worktree below it is one) keeps `x/.worktrees/a` for Edit and
-/// a shell command after that worktree, and `x` itself, are taken back; a taken-back `y/b`
-/// outside `x` is still refused, and so are writes into vr-ide's state folder inside `x`.
-#[test]
-fn the_real_hook_keeps_the_start_folder_after_a_worktree_below_it_is_taken_back() {
-    let tmp = tempfile::tempdir().unwrap();
-    let home = tmp.path().canonicalize().unwrap();
-    let x = home.join("x");
-    let wt = x.join(".worktrees/a");
-    let (b, other) = (home.join("y/b"), home.join("other"));
-    let state = x.join("state");
-    for d in [&wt, &b, &other] {
-        std::fs::create_dir_all(d).unwrap();
-        std::fs::write(d.join("f.txt"), "x").unwrap();
-    }
-    std::fs::DirBuilder::new()
-        .mode(0o700)
-        .create(&state)
-        .unwrap();
-    let s = Session::new();
-    // The start folder a root at start, or not (a worktree below it is one instead).
-    for (start_roots, steps) in [
-        (
-            vec![x.clone(), other.clone(), b.clone()],
-            vec![vec![other.clone(), b.clone()], vec![other.clone()]],
-        ),
-        (
-            vec![wt.clone(), other.clone(), b.clone()],
-            vec![vec![other.clone()]],
-        ),
-    ] {
-        let (own, exempt) = roots::own_folders(Some(&state), None);
-        let grant = Grant {
-            roots: start_roots.clone(),
-            own,
-            exempt,
-            start_dir: Some(x.clone()),
-        };
-        let mut files =
-            usage::prepare_claude_granted(&state, Path::new(BIN), &[], &[], Some(&grant)).unwrap();
-        let settings: Value =
-            serde_json::from_slice(&std::fs::read(&files.settings).unwrap()).unwrap();
-        let pre = settings["hooks"]["PreToolUse"].as_array().unwrap();
-        let ours = pre.iter().find(|e| e["matcher"] == MATCHER).unwrap();
-        let cmd = ours["hooks"][0]["command"].as_str().unwrap().to_string();
-        let f = files.roots.as_mut().unwrap();
-        for step in &steps {
-            f.update(step).unwrap();
-        }
-        let now = roots::read_roots(&f.path).unwrap();
-        assert_eq!(now.start_dir.as_ref(), Some(&x));
-        assert!(now.revoked.contains(&b), "{now:?}");
-        let what = format!("{start_roots:?}");
-        let in_wt = wt.join("f.txt");
-        let edit = call(
-            "Edit",
-            json!({ "file_path": in_wt, "old_string": "x", "new_string": "y" }),
-            None,
-        );
-        silent(
-            &s.run(&cmd, &edit),
-            &format!("Edit in the worktree, {what}"),
-        );
-        for c in [
-            format!("echo y > {}", in_wt.display()),
-            format!("rm -rf {}", wt.display()),
-        ] {
-            silent(&s.run(&cmd, &sh("Bash", &c, &x)), &format!("{c}, {what}"));
-        }
-        silent(
-            &s.run(&cmd, &sh("Bash", "rm f.txt", &wt)),
-            &format!("cwd in the worktree, {what}"),
-        );
-        let in_b = b.join("f.txt");
-        let edit_b = call("Edit", json!({ "file_path": in_b }), None);
-        let o = s.run(&cmd, &edit_b);
-        denied(&o, &format!("Edit in y/b, {what}"));
-        assert!(o.err.contains("removed from the workspace"), "{}", o.err);
-        denied(
-            &s.run(&cmd, &sh("Bash", &format!("rm {}", in_b.display()), &x)),
-            &format!("rm in y/b, {what}"),
-        );
-        denied(
-            &s.run(&cmd, &sh("Bash", "rm f.txt", &b)),
-            &format!("cwd in y/b, {what}"),
-        );
-        let own = call(
-            "Write",
-            json!({ "file_path": state.join("ai-state") }),
-            None,
-        );
-        let o = s.run(&cmd, &own);
-        denied(&o, &format!("state inside x, {what}"));
-        assert!(o.err.contains("own state"), "{}", o.err);
-    }
 }

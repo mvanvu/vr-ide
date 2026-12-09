@@ -1343,8 +1343,8 @@ no_run = "Giám sát: đề xuất {id} chưa được commit: không có tab tr
 grant_failed = "claude: không cấp được quyền vào các thư mục của workspace cho phiên này; phiên sẽ hỏi trước khi đọc hoặc sửa tệp ở đó."
 sync_failed = "claude: không cập nhật được danh sách thư mục workspace cho một phiên đang chạy; các lệnh làm việc với tệp và lệnh shell của phiên đó bị từ chối cho tới khi phiên khởi động lại, việc vr-ide tự làm khi phiên rảnh."
 old_claude = "claude: các phiên AI khởi động mà không có quyền vào các thư mục workspace vì bản claude này cũ hơn {version} hoặc không rõ phiên bản; phiên sẽ hỏi trước khi đọc hoặc sửa tệp ở đó."
-restart_stuck = "{session} vẫn còn quyền vào một thư mục workspace đã bị gỡ (nó hiện việc mà vr-ide không biết đã xong chưa); hãy tự khởi động lại khi nó xong"
-restart_failed = "{session} không dừng; nó vẫn còn quyền vào một thư mục workspace đã bị gỡ (hãy tự khởi động lại)"
+restart_stuck = "{session} không dùng được các lệnh làm việc với tệp và lệnh shell cho tới khi khởi động lại (nó hiện việc mà vr-ide không biết đã xong chưa); hãy tự khởi động lại khi nó xong"
+restart_failed = "{session} không dừng; các lệnh làm việc với tệp và lệnh shell của nó vẫn bị từ chối cho tới khi khởi động lại (hãy tự khởi động lại)"
 
 # S8a: AI sessions per place (D137: this task's own block).
 [ai_place]

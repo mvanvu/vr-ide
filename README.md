@@ -980,28 +980,39 @@ there. No hand-off within 15 minutes: one notice, nothing else.
 Workspace access: a claude session vr-ide starts in a local window may read, create and edit
 files in every folder of that window's workspace without asking. vr-ide passes
 `--add-dir <folder>` for each folder, and its own per-session settings file allows `Read` and
-`Edit` on those folders. No permission mode is set: claude's own mode applies. When
-you remove a folder from the workspace, every running session loses it at once: a
-PreToolUse hook (`vr-ide hook-roots`) reads the session's current folder list on each file tool
-call and shell command (Bash, PowerShell, Monitor) and refuses a call that names a path in a
-removed folder or runs in one. The session is then restarted on its conversation at its next idle
-point, so its new start no longer names that folder. A folder added while a session runs is not
-refused, but claude asks for it until the session is restarted.
+`Edit` on those folders. No permission mode is set: claude's own mode applies. A PreToolUse hook
+(`vr-ide hook-roots`) reads the session's current folder list on each file tool call and shell
+command (Bash, PowerShell, Monitor):
 
-- Shell commands still ask. Edits under a `.claude/` folder always ask (the team's
-  `.claude/worktrees/<name>/` folders count as ordinary folders). Files outside the workspace are
-  left to claude, which asks as usual.
+- The session may write in the folder it was started in (for its whole run), in every folder the
+  workspace lists at that moment, and in vr-ide's state folder (`~/.local/state/vr-ide/` by
+  default). Any other write is refused, and the reason names the state folder as the place for
+  other files. A folder you remove from the workspace is no longer writable for running sessions
+  (unless it lies in their start folder); nothing else changes and no session is restarted.
+- Reads are never refused, anywhere.
+- Writes into vr-ide's config folder are refused, also when it lies in a writable folder.
+- Edits under a `.claude/` folder always ask (the team's `.claude/worktrees/<name>/` folders
+  count as ordinary folders).
+- A path is checked as written, with `..` folded and with every link followed; a writable folder
+  is taken as it was when vr-ide first saw it, so replacing it with a link later gains nothing.
+- For a shell command the hook works out what it writes as far as it can tell: redirections
+  (`>`, `>>`, `&>`; `/dev/null` and the standard streams are fine), the arguments of commands
+  that change files (`rm`, `mv`, `mkdir`, `touch`, `tee`, `chmod`, …), the destination of `cp`,
+  `ln`, `install`, `rsync`, `scp`, the output of `dd`, `curl`, `wget`, `sort`, `unzip`, `tar`,
+  `mktemp`, `git clone` / `init` / `worktree add`, `sed -i` / `perl -i`, a `find` that deletes,
+  and the same inside `sh -c`, `eval` and a here-document fed to a shell. It cannot see what a
+  build, `git commit`, `npm install`, a script or an interpreter's code writes, paths held in
+  variables (other than `$HOME` / `$PWD`) or passed through `xargs`. Shell commands still ask as
+  claude's own rules say.
 - Never granted: your home folder itself, a folder holding vr-ide's state or config folder, and a
-  folder whose name has a line break. No session may write into vr-ide's state or config folder
-  (claude's account folders, the plugin snapshots under the state folder and the session's own
-  auto-clear hand-off file excepted). Shell commands that name vr-ide's state or config folder
-  are refused, reads included, since vr-ide cannot tell a read-only command reliably; the `Read`
-  tool may read those folders.
+  folder whose name has a line break.
+- If the folder list cannot be kept current for a running session, its file and shell tools are
+  refused and vr-ide restarts it on its conversation at its next idle point.
 - The grant needs claude 2.1.295 or later (its `onFailure: "block"` makes a failed hook refuse
   the call); with an older claude, or one whose version vr-ide cannot read from claude's
   `versions/` folder, sessions start without it and vr-ide says so once.
-- If the hook cannot read its input or the folder list, panics, or has not answered within 5
-  seconds, it refuses the call.
+- If the hook cannot read its input (or, for a write or a shell command, the folder list),
+  panics, or has not answered within 5 seconds, it refuses the call.
 - The native team leader never gets it: its allow list holds only the team tools.
 - `ai_edit_all_workspaces = false` in `settings.toml` turns all of this off for new sessions.
 - SSH workspace sessions are never changed.

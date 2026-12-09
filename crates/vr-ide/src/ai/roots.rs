@@ -1,7 +1,9 @@
-//! The workspace grant (P4-6; spec Track T item 12, AC-T13, AC-T14; D130–D132, D140–D143): a
-//! local claude session vr-ide starts may read and edit every open local workspace root of its
-//! window without a prompt, and loses a root the moment it leaves the workspace. vr-ide code
-//! does all of it; nothing is asked of the model:
+//! The workspace grant (P4-6; spec Track T item 12, AC-T13; D130, D131, D140–D143, D-WS2-35,
+//! D-WS2-37 rev, D-WS2-38): a local claude session vr-ide starts may read and edit every open
+//! local workspace root of its window without a prompt. It may write only in the folder it was
+//! started in, in every root its window's workspace lists at that moment, and in vr-ide's state
+//! folder; never in vr-ide's config folder. Reads are never refused. vr-ide code does all of
+//! it; nothing is asked of the model:
 //!
 //! 1. Start ([`for_session`], [`start_args`], [`allow_rules`], [`hook_entry`]): claude gets
 //!    `--add-dir <root>` per grantable local root, before `--settings <file>` (a flag with one
@@ -14,38 +16,51 @@
 //!    failures do not block, one notice), and a root that is `$HOME`, holds vr-ide's state or
 //!    config folder, or has a line break (D143).
 //! 2. The roots file `<state>/ai-usage/<stem>.roots` (0600, next to the settings file, gone
-//!    with it): the current roots, the ones taken back from this session, vr-ide's own
-//!    folders, and the folder vr-ide started the session in (its working folder at start, as
-//!    code knew it; never the folder the session later changes to). vr-ide rewrites it
-//!    atomically on every root change ([`sync`]); one it cannot rewrite is removed, which
-//!    makes the hook refuse every call it checks (fail closed). A session that lost a root it
-//!    was started with, or its file, is restarted on its conversation at its next idle point
-//!    ([`super::restart`]), so its argv and allows no longer name that root.
-//! 3. The hook ([`run_hook`], [`decide`]) on every file tool and every shell command
-//!    (Bash, PowerShell, Monitor): a path in a taken-back root and in no current root and not
-//!    in the session's start folder is denied (exit 2, the reason on stderr: claude's docs say
-//!    this blocks the call before its permission rules); so is a write into vr-ide's own state
-//!    or config folder, also inside the start folder; a `.claude` path inside a current root is
-//!    "ask" for the edit tools; the rest is left to claude's own rules. A file path is checked
-//!    as written, with `..` folded, and with every link resolved (a link from the start folder
-//!    into a taken-back root is that root's); a command is split into shell words and every
-//!    word that can name a path is checked the same way, globs included. Input or a roots file
-//!    it cannot read, a panic, or no answer within [`WATCHDOG`] refuses the call.
-//!
-//! The start folder (D-WS2-34): a session may always read and write everything in the folder
-//! it was started in, even after that folder or a folder in it leaves the workspace. A folder
-//! and one nested in it are never roots together (the workspace refuses it), so a worktree
-//! below the session's folder is a root only while that folder is not; taking the worktree
-//! back must not lock the session out of its own folder.
+//!    with it): the folders the session may write (its start folder: the working folder vr-ide
+//!    gave the process, never one it later changes to; the window's current roots; vr-ide's
+//!    state folder), each as written and as it resolved when vr-ide first saw it, and vr-ide's
+//!    config folder. vr-ide rewrites it atomically on every root change ([`sync`]). Nothing is
+//!    taken back: a root that leaves the workspace is no longer writable (it stays readable)
+//!    and the session runs on. A file vr-ide cannot rewrite is removed, which makes the hook
+//!    refuse every call it checks (fail closed), and that session is restarted on its
+//!    conversation at its next idle point ([`super::restart`]), which gives it a new file.
+//! 3. The hook ([`run_hook`], [`decide`]) on every file tool and every shell command (Bash,
+//!    PowerShell, Monitor) refuses a write (exit 2, the reason on stderr: claude's docs say
+//!    this blocks the call before its permission rules) into vr-ide's config folder, also
+//!    inside the start folder or a root, and a write outside every writable folder (the reason
+//!    names the state folder). A write under a `.claude` folder (outside
+//!    `.claude/worktrees/<name>/`) is put to the user; the rest is left to claude's own rules.
+//!    A path is checked as written, with `..` folded, and with every link resolved; every form
+//!    must lie in a writable folder. The writable folders are taken as the file records them
+//!    and never resolved again: a folder swapped for a link later does not carry the link's
+//!    target along. Input or a roots file the hook cannot read, a panic, or no answer within
+//!    [`WATCHDOG`] refuses the call.
+//! 4. What a shell command writes, as far as the hook can tell ([`writes_of`]): the command is
+//!    split into simple commands, and a write is the target of an output redirection (`>`,
+//!    `>>`, `>|`, `&>`, `<>`, `>&file`; `/dev/null`, `/dev/stdout`, `/dev/stderr`, `/dev/tty`
+//!    and `/dev/fd/<n>` are no files), every argument of a command that changes the paths it
+//!    is given (`rm`, `mv`, `mkdir`, `touch`, `tee`, `chmod`, …), the destination of a copy or
+//!    link (`cp`, `ln`, `install`, `rsync`, `scp`), the output of `dd`, `curl`, `wget`, `sort`,
+//!    `unzip`, `tar`, `mktemp`, `git clone` / `init` / `worktree add`, the files of `sed -i` and
+//!    `perl -i`, the start folders of a `find` that deletes or runs such a command, and the
+//!    same inside `sh -c '…'`, `eval '…'` and a here-document fed to a shell. A glob stands for
+//!    its fixed folder; relative paths are read from the working folder and from every folder
+//!    the command changes to. Not seen: a program that writes where its own code or settings
+//!    say (a build, `git commit`, `npm install`, a script file, an interpreter's `-c` code),
+//!    paths from variables other than `$HOME` / `$PWD`, from `xargs` or from command output,
+//!    and a link inside a writable folder that a glob matches. claude's own permission rules
+//!    still apply to every shell command.
 //!
 //! A remote window's sessions run on the server and never get any of it (D131).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io::{self, Read, Write};
+use std::iter::Peekable;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
+use std::str::Chars;
 use std::time::Duration;
 
 use rustix::fs::{FileType, Mode, OFlags};
@@ -88,40 +103,51 @@ pub const ROOTS_EXT: &str = ".roots";
 pub const INPUT_MAX: u64 = 1024 * 1024;
 /// Bytes of a roots file read at most.
 pub const FILE_MAX: u64 = 1024 * 1024;
-/// Distinct paths one command may name before the hook gives up on it (refused).
+/// Distinct paths one command may write before the hook gives up on it (refused).
 pub const SHELL_PATHS_MAX: usize = 20_000;
+/// `sh -c`, `eval`, a here-document fed to a shell and `find -exec` read inside one another
+/// this deep at most.
+const NEST_MAX: u8 = 4;
 /// Links followed while resolving one path, at most (Linux's own limit).
 const HOPS_MAX: u32 = 40;
 const HEADER: &str = "vr-ide-roots 1";
 const END: &str = "end";
 
-/// What claude is told when a call reaches into a folder taken back from the session.
-pub const REVOKED: &str = "vr-ide: this folder was removed from the workspace, so this session \
-    no longer has access to it. Do not try another way in; work in the open workspace folders.";
 /// What claude is told when the hook cannot check a call (fail closed).
 pub const BROKEN: &str = "vr-ide: the workspace access check could not read this call or the \
     session's folder list, so the call is refused.";
-/// What claude is told when a call would change vr-ide's own state or settings.
-pub const OWN: &str = "vr-ide: this path is in vr-ide's own state or settings folder, which AI \
-    sessions may not change.";
+/// What claude is told when a call would change vr-ide's settings.
+pub const OWN: &str = "vr-ide: this path is in vr-ide's own settings folder, which AI sessions \
+    may not change.";
 /// Why a `.claude` path is put to the user.
 pub const PROTECTED: &str = "vr-ide never pre-approves files under .claude/: the user decides.";
 
-/// The current roots of a session, the ones taken back from it, vr-ide's own folders (`own`,
-/// no writes) with the parts of them sessions use (`exempt`: claude's account folders, the
-/// plugin snapshots), and the folder the session was started in (`start_dir`: never taken
-/// back).
+/// What claude is told when a call would write outside the folders the session may write in;
+/// `state` is vr-ide's state folder, the place for any other file it needs to write.
+pub fn outside_text(state: Option<&Path>) -> String {
+    let place = match state {
+        Some(s) => format!("vr-ide's state folder {}/", s.display()),
+        None => "vr-ide's state folder".to_string(),
+    };
+    format!(
+        "vr-ide: this session may write only in the folder it was started in, in the open \
+         workspace folders and in {place}; put any other file you need to write there."
+    )
+}
+
+/// What the hook knows of a session: the folders it may write in (`writable`: its start folder
+/// and the window's current roots; `state`: vr-ide's state folder, also named when a write is
+/// refused), each as written and as it resolved when vr-ide first saw it, and vr-ide's config
+/// folder (`own`: no writes).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Roots {
-    pub current: Vec<PathBuf>,
-    pub revoked: Vec<PathBuf>,
+    pub writable: Vec<PathBuf>,
+    pub state: Vec<PathBuf>,
     pub own: Vec<PathBuf>,
-    pub exempt: Vec<PathBuf>,
-    pub start_dir: Option<PathBuf>,
 }
 
 /// The hook's answer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Decision {
     /// No opinion: claude's own rules decide.
     Silent,
@@ -129,6 +155,8 @@ pub enum Decision {
     Ask(&'static str),
     /// Refuse the call.
     Deny(&'static str),
+    /// Refuse a write outside the writable folders, naming vr-ide's state folder.
+    Outside(Option<PathBuf>),
 }
 
 /// What a new session is granted.
@@ -136,35 +164,23 @@ pub enum Decision {
 pub struct Grant {
     /// The roots given at start (`--add-dir`, allows).
     pub roots: Vec<PathBuf>,
-    /// vr-ide's own folders and their exempt parts ([`Roots`]).
-    pub own: Vec<PathBuf>,
-    pub exempt: Vec<PathBuf>,
-    /// The folder the session is started in ([`Roots::start_dir`]).
+    /// The folder the session is started in: writable as long as it runs.
     pub start_dir: Option<PathBuf>,
+    /// vr-ide's state folder (writable) and config folder (no writes).
+    pub state: Option<PathBuf>,
+    pub config: Option<PathBuf>,
 }
 
 // ---- start --------------------------------------------------------------------------------------
 
-/// vr-ide's own folders (`state`, `config`) and the parts of the state folder sessions use:
-/// each account's claude folder (claude keeps its memory there) and the plugin snapshots
-/// (sessions run their scripts).
-pub fn own_folders(state: Option<&Path>, config: Option<&Path>) -> (Vec<PathBuf>, Vec<PathBuf>) {
-    let own: Vec<PathBuf> = [state, config]
+/// vr-ide's own folders (`state`, `config`): no root holding one is granted.
+pub fn own_folders(state: Option<&Path>, config: Option<&Path>) -> Vec<PathBuf> {
+    [state, config]
         .into_iter()
         .flatten()
         .filter(|p| p.is_absolute())
         .map(Path::to_path_buf)
-        .collect();
-    let exempt = state
-        .filter(|p| p.is_absolute())
-        .map(|s| {
-            vec![
-                s.join(super::accounts::ACCOUNTS_DIR),
-                s.join(super::team::TEAM_DIR).join(super::plugin_src::SNAP),
-            ]
-        })
-        .unwrap_or_default();
-    (own, exempt)
+        .collect()
 }
 
 /// `root` may be granted (D143): absolute, no line break (the roots file could not name it),
@@ -189,7 +205,7 @@ pub fn grantable(root: &Path, home: Option<&Path>, own: &[PathBuf]) -> bool {
 /// The local roots of the window's workspace that may be granted (`App.workspace` holds
 /// LOCAL's folders only; an SSH place's folders are never granted).
 pub fn local_roots(app: &App) -> Vec<PathBuf> {
-    let (own, _) = own_folders(app.ai.state_dir.as_deref(), app.config_dir.as_deref());
+    let own = own_folders(app.ai.state_dir.as_deref(), app.config_dir.as_deref());
     let home = std::env::var_os("HOME").map(PathBuf::from);
     app.workspace
         .roots()
@@ -208,17 +224,17 @@ pub fn for_session(app: &App, tool: &AiTool, start_dir: &Path) -> Option<Grant> 
     if !app.settings.ai_edit_all_workspaces || tool.name != super::spawn::TEAM_TOOL {
         return None;
     }
-    let (own, exempt) = own_folders(app.ai.state_dir.as_deref(), app.config_dir.as_deref());
     // place: guarded (local window only): `--add-dir` of a folder that is gone fails claude.
     let roots = local_roots(app)
         .into_iter()
         .filter(|p| p.is_dir())
         .collect();
+    let absolute = |p: Option<&Path>| p.filter(|p| p.is_absolute()).map(Path::to_path_buf);
     Some(Grant {
         roots,
-        own,
-        exempt,
-        start_dir: Some(start_dir.to_path_buf()).filter(|d| d.is_absolute()),
+        start_dir: absolute(Some(start_dir)),
+        state: absolute(app.ai.state_dir.as_deref()),
+        config: absolute(app.config_dir.as_deref()),
     })
 }
 
@@ -316,13 +332,44 @@ pub struct RootsFile {
     pub path: PathBuf,
     /// The roots given at start (`--add-dir`, allows).
     pub start: Vec<PathBuf>,
-    /// Every root that was current for this session at some point.
-    granted: BTreeSet<PathBuf>,
+    /// The start folder's and the state folder's forms, recorded at start.
+    start_dir: Vec<PathBuf>,
+    state: Vec<PathBuf>,
     own: Vec<PathBuf>,
-    exempt: Vec<PathBuf>,
-    start_dir: Option<PathBuf>,
+    /// Every root seen so far with its forms when vr-ide first saw it: a root later swapped for
+    /// a link does not carry the link's target into the file.
+    seen: BTreeMap<PathBuf, Vec<PathBuf>>,
     /// The file could not be kept current and was removed: it is never made again.
     pub(crate) broken: bool,
+}
+
+/// `p` as written (with `..` folded) and as it resolves now, each once.
+fn recorded(p: &Path) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = lexical(p).into_iter().collect();
+    if let Some(real) = lexical(p).and_then(|_| p.canonicalize().ok())
+        && !out.contains(&real)
+    {
+        out.push(real);
+    }
+    out
+}
+
+/// The writable folders for the window's `current` roots: the start folder's forms, then each
+/// root's forms as first seen.
+fn writable_of(
+    start_dir: &[PathBuf],
+    seen: &mut BTreeMap<PathBuf, Vec<PathBuf>>,
+    current: &[PathBuf],
+) -> Vec<PathBuf> {
+    let mut out = start_dir.to_vec();
+    for r in current {
+        for f in seen.entry(r.clone()).or_insert_with(|| recorded(r)).iter() {
+            if !out.contains(f) {
+                out.push(f.clone());
+            }
+        }
+    }
+    out
 }
 
 impl RootsFile {
@@ -338,12 +385,14 @@ impl RootsFile {
         if FAIL_NEXT_CREATE.with(|f| f.replace(false)) {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
+        let start_dir = grant.start_dir.as_deref().map(recorded).unwrap_or_default();
+        let state = grant.state.as_deref().map(recorded).unwrap_or_default();
+        let own: Vec<PathBuf> = grant.config.iter().cloned().collect();
+        let mut seen = BTreeMap::new();
         let body = render(&Roots {
-            current: grant.roots.clone(),
-            revoked: Vec::new(),
-            own: grant.own.clone(),
-            exempt: grant.exempt.clone(),
-            start_dir: grant.start_dir.clone(),
+            writable: writable_of(&start_dir, &mut seen, &grant.roots),
+            state: state.clone(),
+            own: own.clone(),
         });
         let flags =
             OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
@@ -359,38 +408,22 @@ impl RootsFile {
         Ok(RootsFile {
             path,
             start: grant.roots.clone(),
-            granted: grant.roots.iter().cloned().collect(),
-            own: grant.own.clone(),
-            exempt: grant.exempt.clone(),
-            start_dir: grant.start_dir.clone(),
+            start_dir,
+            state,
+            own,
+            seen,
             broken: false,
         })
     }
 
-    /// The file now holds `current`; every root granted before and not in `current` is
-    /// revoked.
+    /// The file now names `current` as the window's roots.
     pub fn update(&mut self, current: &[PathBuf]) -> io::Result<()> {
-        self.granted.extend(current.iter().cloned());
-        let revoked = self
-            .granted
-            .iter()
-            .filter(|g| !current.contains(g))
-            .cloned()
-            .collect();
         let body = render(&Roots {
-            current: current.to_vec(),
-            revoked,
+            writable: writable_of(&self.start_dir, &mut self.seen, current),
+            state: self.state.clone(),
             own: self.own.clone(),
-            exempt: self.exempt.clone(),
-            start_dir: self.start_dir.clone(),
         });
         super::usage::rewrite_roots(&self.path, &body)
-    }
-
-    /// A root the session was started with is not in `current`: its argv and allows still
-    /// name it.
-    fn outdated(&self, current: &[PathBuf]) -> bool {
-        self.start.iter().any(|r| !current.contains(r))
     }
 }
 
@@ -402,13 +435,12 @@ impl Drop for RootsFile {
 }
 
 /// Every running session's roots file follows the workspace (called on every root change). A
-/// file that cannot be rewritten is removed (its hook then refuses every call it checks) and the
-/// user is told once per window. A session started with a root that is gone, or whose file was
-/// removed, is restarted at its next idle point (D141).
+/// file that cannot be rewritten is removed (its hook then refuses every call it checks), the
+/// user is told once per window, and that session is restarted at its next idle point with a
+/// new file.
 pub fn sync(app: &mut App) {
     // Only local sessions have a roots file (an SSH place's session gets no grant).
     let current = local_roots(app);
-    let mut failed = false;
     let mut restart = Vec::new();
     for s in &mut app.ai.sessions {
         let Some(f) = s.usage_files.as_mut().and_then(|u| u.roots.as_mut()) else {
@@ -419,14 +451,12 @@ pub fn sync(app: &mut App) {
         }
         if f.update(&current).is_err() {
             f.broken = true;
-            failed = true;
             // remove_file never follows a link.
             let _ = std::fs::remove_file(&f.path);
-        }
-        if f.broken || f.outdated(&current) {
             restart.push(s.serial);
         }
     }
+    let failed = !restart.is_empty();
     for serial in restart {
         super::restart::plan_roots_restart(app, serial);
     }
@@ -439,22 +469,14 @@ pub fn sync(app: &mut App) {
 
 // ---- the roots file -----------------------------------------------------------------------------
 
-/// The file's text: [`HEADER`], `+<path>` per current root, `-<path>` per revoked one,
-/// `=<path>` per own folder, `%<path>` per exempt part, `@<path>` for the start folder,
-/// [`END`]. A path that is not absolute or holds a line break is left out (such a root is never
-/// granted either; such a start folder only keeps the hook stricter).
+/// The file's text: [`HEADER`], `+<path>` per writable folder, `><path>` per form of the state
+/// folder, `=<path>` per folder no write may reach, [`END`]. A path that is not absolute or
+/// holds a line break is left out (such a root is never granted either).
 pub fn render(r: &Roots) -> Vec<u8> {
     let mut out = Vec::new();
     out.extend_from_slice(HEADER.as_bytes());
     out.push(b'\n');
-    let start: Vec<PathBuf> = r.start_dir.iter().cloned().collect();
-    let lists = [
-        (b'+', &r.current),
-        (b'-', &r.revoked),
-        (b'=', &r.own),
-        (b'%', &r.exempt),
-        (b'@', &start),
-    ];
+    let lists = [(b'+', &r.writable), (b'>', &r.state), (b'=', &r.own)];
     for (mark, list) in lists {
         for p in list {
             let bytes = p.as_os_str().as_bytes();
@@ -471,8 +493,9 @@ pub fn render(r: &Roots) -> Vec<u8> {
     out
 }
 
-/// The roots in `bytes`; `None` unless it is exactly what [`render`] writes (one start folder
-/// at most; a file without one, as written before start folders, reads as none).
+/// The roots in `bytes`; `None` unless it is exactly what [`render`] writes. A file an older
+/// vr-ide wrote still reads: its start folder (`@`) is writable, its taken-back roots (`-`) and
+/// the parts of its own folders sessions could write (`%`) mean nothing any more.
 pub fn parse(bytes: &[u8]) -> Option<Roots> {
     let body = bytes.strip_suffix(b"\n")?;
     let mut lines = body.split(|b| *b == b'\n');
@@ -495,11 +518,10 @@ pub fn parse(bytes: &[u8]) -> Option<Roots> {
             return None;
         }
         match mark {
-            b'+' => r.current.push(path),
-            b'-' => r.revoked.push(path),
+            b'+' | b'@' => r.writable.push(path),
+            b'>' => r.state.push(path),
             b'=' => r.own.push(path),
-            b'%' => r.exempt.push(path),
-            b'@' if r.start_dir.is_none() => r.start_dir = Some(path),
+            b'-' | b'%' => {}
             _ => return None,
         }
     }
@@ -524,12 +546,6 @@ pub fn read_roots(path: &Path) -> Option<Roots> {
         return None;
     }
     parse(&bytes)
-}
-
-/// The state folder a roots file at `file` lives in (`<state>/ai-usage/<stem>.roots`).
-fn state_of_file(file: &Path) -> Option<&Path> {
-    let usage = file.parent()?;
-    (usage.file_name()? == super::usage::DIR).then_some(usage.parent()?)
 }
 
 // ---- the hook -----------------------------------------------------------------------------------
@@ -561,24 +577,15 @@ pub fn run_hook(file: &Path) -> i32 {
         .is_ok()
         && input.len() as u64 <= INPUT_MAX;
     let decision = if read {
-        let roots = read_roots(file).map(|mut r| {
-            // The state folder holding the file is vr-ide's own, whatever the file says.
-            if let Some(state) = state_of_file(file) {
-                let (own, exempt) = own_folders(Some(state), None);
-                r.own.extend(own);
-                r.exempt.extend(exempt);
-            }
-            r
-        });
-        decide(&input, roots.as_ref())
+        decide(&input, read_roots(file).as_ref())
     } else {
         Decision::Deny(BROKEN)
     };
     answer(&decision, &mut std::io::stdout(), &mut std::io::stderr())
 }
 
-/// Writes `d` the way claude reads it and returns the exit code: deny = exit 2 with the reason
-/// on stderr; ask = claude's JSON on stdout; silent = nothing.
+/// Writes `d` the way claude reads it and returns the exit code: a refusal = exit 2 with the
+/// reason on stderr; ask = claude's JSON on stdout; silent = nothing.
 pub fn answer(d: &Decision, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     match d {
         Decision::Silent => 0,
@@ -595,55 +602,65 @@ pub fn answer(d: &Decision, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
                 .and_then(|()| out.flush());
             0
         }
-        Decision::Deny(reason) => {
-            let _ = err.write_all(reason.as_bytes()).and_then(|()| err.flush());
-            2
-        }
+        Decision::Deny(reason) => refuse(reason, err),
+        Decision::Outside(state) => refuse(&outside_text(state.as_deref()), err),
     }
 }
 
-/// The folders of a [`Roots`], each as written (with `..` folded) and resolved.
+/// A refusal: `reason` on `err`, exit 2.
+fn refuse(reason: &str, err: &mut dyn Write) -> i32 {
+    let _ = err.write_all(reason.as_bytes()).and_then(|()| err.flush());
+    2
+}
+
+/// The folders of a [`Roots`] as the hook compares them: the writable ones only as recorded
+/// (`..` folded, never resolved again), the config folder also resolved.
 struct Sets {
-    current: Vec<PathBuf>,
-    revoked: Vec<PathBuf>,
+    writable: Vec<PathBuf>,
     own: Vec<PathBuf>,
-    exempt: Vec<PathBuf>,
-    start_dir: Vec<PathBuf>,
+    state: Option<PathBuf>,
 }
 
 impl Sets {
     fn of(r: &Roots) -> Sets {
-        let start: Vec<PathBuf> = r.start_dir.iter().cloned().collect();
         Sets {
-            current: forms_of(&r.current),
-            revoked: forms_of(&r.revoked),
+            writable: r
+                .writable
+                .iter()
+                .chain(&r.state)
+                .filter_map(|p| lexical(p))
+                .collect(),
             own: forms_of(&r.own),
-            exempt: forms_of(&r.exempt),
-            start_dir: forms_of(&start),
+            state: r.state.first().cloned(),
         }
     }
 
-    /// `f` is in a current root or in the session's start folder: never taken back.
-    fn kept(&self, f: &Path) -> bool {
-        self.current
+    /// The answer for a write to the path whose forms are `forms`: refused when a form is in
+    /// vr-ide's config folder or any form is outside every writable folder; asked under a
+    /// `.claude` folder of a writable one.
+    fn write(&self, forms: &[PathBuf]) -> Decision {
+        let under = |f: &PathBuf| self.writable.iter().any(|w| f.starts_with(w));
+        if forms
             .iter()
-            .chain(&self.start_dir)
-            .any(|r| f.starts_with(r))
-    }
-
-    /// `f` is in a taken-back root, in no current one and outside the start folder.
-    fn revoked(&self, f: &Path) -> bool {
-        !self.kept(f) && self.revoked.iter().any(|r| f.starts_with(r))
-    }
-
-    /// `f` is in vr-ide's own folders, outside their exempt parts.
-    fn own(&self, f: &Path) -> bool {
-        self.own.iter().any(|o| f.starts_with(o)) && !self.exempt.iter().any(|x| f.starts_with(x))
+            .any(|f| self.own.iter().any(|o| f.starts_with(o)))
+        {
+            Decision::Deny(OWN)
+        } else if !forms.iter().all(under) {
+            Decision::Outside(self.state.clone())
+        } else if forms.iter().any(|f| {
+            self.writable
+                .iter()
+                .any(|w| f.strip_prefix(w).is_ok_and(protected))
+        }) {
+            Decision::Ask(PROTECTED)
+        } else {
+            Decision::Silent
+        }
     }
 }
 
 /// The answer for claude's PreToolUse `input` given the session's `roots` (`None`: the roots
-/// file could not be read).
+/// file could not be read). Reads are never refused (D-WS2-38).
 pub fn decide(input: &[u8], roots: Option<&Roots>) -> Decision {
     let Ok(v) = serde_json::from_slice::<Value>(input) else {
         return Decision::Deny(BROKEN);
@@ -651,7 +668,7 @@ pub fn decide(input: &[u8], roots: Option<&Roots>) -> Decision {
     let Some(tool) = v.get("tool_name").and_then(Value::as_str) else {
         return Decision::Deny(BROKEN);
     };
-    if !TOOLS.contains(&tool) {
+    if !EDIT_TOOLS.contains(&tool) && !SHELL_TOOLS.contains(&tool) {
         return Decision::Silent;
     }
     let Some(roots) = roots else {
@@ -661,40 +678,18 @@ pub fn decide(input: &[u8], roots: Option<&Roots>) -> Decision {
     if SHELL_TOOLS.contains(&tool) {
         return shell(&v, &sets);
     }
-    let Some(paths) = paths_of(tool, &v) else {
+    let Some(p) = edited_path(tool, &v) else {
         return Decision::Deny(BROKEN);
     };
-    let write = EDIT_TOOLS.contains(&tool);
-    let mut ask = false;
-    for p in paths {
-        let Some(forms) = path_forms(&p) else {
-            return Decision::Deny(BROKEN);
-        };
-        for f in &forms {
-            if sets.revoked(f) {
-                return Decision::Deny(REVOKED);
-            }
-            if write && sets.own(f) {
-                return Decision::Deny(OWN);
-            }
-            if write {
-                ask |= sets
-                    .current
-                    .iter()
-                    .any(|r| f.strip_prefix(r).is_ok_and(protected));
-            }
-        }
-    }
-    if ask {
-        Decision::Ask(PROTECTED)
-    } else {
-        Decision::Silent
-    }
+    let Some(forms) = path_forms(&p) else {
+        return Decision::Deny(BROKEN);
+    };
+    sets.write(&forms)
 }
 
-/// A shell command (Bash, PowerShell, Monitor's `command`): denied when its working folder or a
-/// word of it names a path in a taken-back root or in vr-ide's own folders; else no opinion
-/// (claude's own prompt). A Monitor WebSocket watch has no command and is not checked.
+/// A shell command (Bash, PowerShell, Monitor's `command`): each path it writes, as far as the
+/// hook can tell ([`read_command`]), answered as a file tool's write; the strictest answer
+/// wins. A Monitor WebSocket watch has no command and is not checked.
 fn shell(v: &Value, sets: &Sets) -> Decision {
     let Some(input) = v.get("tool_input").and_then(Value::as_object) else {
         return Decision::Deny(BROKEN);
@@ -713,148 +708,70 @@ fn shell(v: &Value, sets: &Sets) -> Decision {
             None => return Decision::Deny(BROKEN),
         },
     };
-    if sets.revoked.is_empty() && sets.own.is_empty() {
+    let mut parsed = Parsed::default();
+    read_command(cmd, 0, &mut parsed);
+    if parsed.writes.is_empty() {
         return Decision::Silent;
     }
     let home = std::env::var_os("HOME")
         .map(PathBuf::from)
         .filter(|h| h.is_absolute());
-    let words = words(cmd);
-    // Relative words are read from the working folder and from every folder the command
-    // changes to.
-    let mut bases: Vec<PathBuf> = cwd.iter().cloned().collect();
-    let mut texts: BTreeSet<(String, bool)> = BTreeSet::new();
-    let mut dir_next = false;
-    for w in &words {
-        let ps = pieces(w, home.as_deref(), cwd.as_deref());
-        if dir_next && let Some((p, _)) = ps.first().filter(|(p, _)| p.starts_with('/')) {
-            bases.push(PathBuf::from(p));
-        }
-        dir_next = matches!(
-            w.as_str(),
-            "cd" | "pushd" | "Set-Location" | "Push-Location" | "sl" | "-C" | "--directory"
-        );
-        texts.extend(ps);
-    }
-    let mut paths: BTreeSet<(PathBuf, bool)> = cwd.iter().map(|c| (c.clone(), true)).collect();
-    for (t, glob) in &texts {
-        if t.starts_with('/') {
-            paths.insert((PathBuf::from(t), *glob));
+    let exp = |w: &str| expand(w, home.as_deref(), cwd.as_deref());
+    // Relative paths are read from the working folder and from every folder the command
+    // changes to, in any order (code cannot tell which `cd` ran before which write).
+    let mut bases: BTreeSet<PathBuf> = cwd.iter().filter_map(|c| lexical(c)).collect();
+    for d in &parsed.dirs {
+        let d = exp(d.as_str());
+        let more: Vec<PathBuf> = if d.starts_with('/') {
+            lexical(Path::new(&d)).into_iter().collect()
+        } else if d.is_empty() {
+            Vec::new()
         } else {
-            paths.extend(bases.iter().map(|b| (b.join(t), *glob)));
-        }
-        if paths.len() > SHELL_PATHS_MAX {
+            bases.iter().filter_map(|b| lexical(&b.join(&d))).collect()
+        };
+        bases.extend(more);
+        if bases.len() > SHELL_PATHS_MAX {
             return Decision::Deny(BROKEN);
         }
     }
-    for (p, glob) in &paths {
-        if let Some(d) = shell_path(p, *glob, sets) {
-            return d;
+    let mut ask = false;
+    let mut count = 0;
+    for w in &parsed.writes {
+        let t = exp(w.as_str());
+        if t.is_empty() || t == "-" || device(&t) {
+            continue;
         }
-    }
-    Decision::Silent
-}
-
-/// The answer for one path a command names, `None` when it reaches nothing checked. A path
-/// with a glob character stands for every path its pattern can match: its fixed folder, and
-/// (when `glob`: a pattern something can expand) every taken-back root outside the kept
-/// folders below that folder whose next name the pattern's fixed start allows.
-fn shell_path(p: &Path, glob: bool, sets: &Sets) -> Option<Decision> {
-    let text = p.as_os_str().as_bytes();
-    let (fixed, start) = match text.iter().position(|b| b"*?[{".contains(b)) {
-        None => (p.to_path_buf(), None),
-        Some(i) => {
-            let head = &text[..i];
-            let cut = head.iter().rposition(|b| *b == b'/').unwrap_or(0);
-            let folder = PathBuf::from(OsStr::from_bytes(&head[..=cut]));
-            (folder, Some(OsStr::from_bytes(&head[cut + 1..])))
-        }
-    };
-    let forms = loose_forms(&fixed);
-    for f in &forms {
-        if sets.revoked(f) {
-            return Some(Decision::Deny(REVOKED));
-        }
-        if sets.own(f) {
-            return Some(Decision::Deny(OWN));
-        }
-    }
-    let start = start.filter(|_| glob)?;
-    for f in &forms {
-        for r in sets.revoked.iter().filter(|r| !sets.kept(r)) {
-            let Ok(below) = r.strip_prefix(f) else {
-                continue;
+        let paths: Vec<PathBuf> = if t.starts_with('/') {
+            vec![PathBuf::from(&t)]
+        } else if bases.is_empty() {
+            return Decision::Deny(BROKEN);
+        } else {
+            bases.iter().map(|b| b.join(&t)).collect()
+        };
+        for p in paths {
+            count += 1;
+            if count > SHELL_PATHS_MAX {
+                return Decision::Deny(BROKEN);
+            }
+            let Some(forms) = path_forms(&glob_folder(&p)) else {
+                return Decision::Deny(BROKEN);
             };
-            let next = below.components().next();
-            if next.is_some_and(|n| n.as_os_str().as_bytes().starts_with(start.as_bytes())) {
-                return Some(Decision::Deny(REVOKED));
+            match sets.write(&forms) {
+                Decision::Silent => {}
+                Decision::Ask(_) => ask = true,
+                refused => return refused,
             }
         }
     }
-    None
-}
-
-/// `cmd` split into shell words: quotes removed (`'…'`, `"…"` with its backslash escapes), a
-/// backslash keeps the next character, and blanks and the operators `; | & < > ( )` and the
-/// backquote end a word.
-fn words(cmd: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut cur = String::new();
-    let mut chars = cmd.chars().peekable();
-    let flush = |cur: &mut String, out: &mut Vec<String>| {
-        if !cur.is_empty() {
-            out.push(std::mem::take(cur));
-        }
-    };
-    while let Some(c) = chars.next() {
-        match c {
-            '\'' => {
-                for d in chars.by_ref() {
-                    if d == '\'' {
-                        break;
-                    }
-                    cur.push(d);
-                }
-            }
-            '"' => {
-                while let Some(d) = chars.next() {
-                    match d {
-                        '"' => break,
-                        '\\' => match chars.peek() {
-                            Some(&e) if matches!(e, '"' | '\\' | '$' | '`') => {
-                                chars.next();
-                                cur.push(e);
-                            }
-                            Some('\n') => {
-                                chars.next();
-                            }
-                            _ => cur.push('\\'),
-                        },
-                        _ => cur.push(d),
-                    }
-                }
-            }
-            '\\' => {
-                if let Some(e) = chars.next()
-                    && e != '\n'
-                {
-                    cur.push(e);
-                }
-            }
-            c if c.is_whitespace() || ";|&<>()`".contains(c) => flush(&mut cur, &mut out),
-            c => cur.push(c),
-        }
+    if ask {
+        Decision::Ask(PROTECTED)
+    } else {
+        Decision::Silent
     }
-    flush(&mut cur, &mut out);
-    out
 }
 
-/// The texts in shell word `w` that may name a path: the word, what follows each `=` and `:`
-/// (`--file=…`, `if=…`, `a:b`), and what follows its first `/` (`-C/x`); `$HOME`, `${HOME}`,
-/// `$PWD`, `${PWD}` and a leading `~` expanded. Each comes with whether its glob characters
-/// can expand: not for the text after the first `/`, which no shell expands on its own (the
-/// shell expands the whole word, checked as such): `docs/*.md` must not stand for `/*.md`.
-fn pieces(w: &str, home: Option<&Path>, cwd: Option<&Path>) -> Vec<(String, bool)> {
+/// Shell word `w` with `$HOME`, `${HOME}`, `$PWD`, `${PWD}` and a leading `~` / `~/` expanded.
+fn expand(w: &str, home: Option<&Path>, cwd: Option<&Path>) -> String {
     let mut w = w.to_string();
     for (var, val) in [("HOME", home), ("PWD", cwd)] {
         let Some(val) = val.and_then(Path::to_str) else {
@@ -864,64 +781,694 @@ fn pieces(w: &str, home: Option<&Path>, cwd: Option<&Path>) -> Vec<(String, bool
             .replace(&format!("${{{var}}}"), val)
             .replace(&format!("${var}"), val);
     }
-    let mut out = vec![(w.clone(), true)];
-    for (i, _) in w.match_indices(['=', ':']) {
-        out.push((w[i + 1..].to_string(), true));
+    match (w.strip_prefix('~'), home.and_then(Path::to_str)) {
+        (Some(rest), Some(h)) if rest.is_empty() || rest.starts_with('/') => format!("{h}{rest}"),
+        _ => w,
     }
-    if let Some(i) = w.find('/')
-        && i > 0
-    {
-        out.push((w[i..].to_string(), false));
-    }
-    out.into_iter()
-        .map(
-            |(p, glob)| match (p.strip_prefix('~'), home.and_then(Path::to_str)) {
-                (Some(rest), Some(h)) if rest.is_empty() || rest.starts_with('/') => {
-                    (format!("{h}{rest}"), glob)
-                }
-                _ => (p, glob),
-            },
-        )
-        .filter(|(p, _)| !p.is_empty())
-        .collect()
 }
 
-/// Every path the call reaches, absolute: the file of a file tool; the folder of a search
-/// (its `path`, else claude's working folder) and the fixed start of its pattern. `None`: the
-/// input does not have the shape claude documents.
-fn paths_of(tool: &str, v: &Value) -> Option<Vec<PathBuf>> {
+/// `t` (absolute) names a terminal, a null device or a standard stream, not a file.
+fn device(t: &str) -> bool {
+    let Some(p) = lexical(Path::new(t)) else {
+        return false;
+    };
+    let text = p.to_string_lossy();
+    matches!(
+        &*text,
+        "/dev/null"
+            | "/dev/zero"
+            | "/dev/full"
+            | "/dev/stdin"
+            | "/dev/stdout"
+            | "/dev/stderr"
+            | "/dev/tty"
+    ) || text
+        .strip_prefix("/dev/fd/")
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// The folder a glob `p` can match in: its fixed folder (up to the first glob character), or
+/// `/` when the pattern can climb out of it (`..` after a glob character, as in `{a,../x}`).
+fn glob_folder(p: &Path) -> PathBuf {
+    let text = p.as_os_str().as_bytes();
+    let Some(i) = text.iter().position(|b| b"*?[{".contains(b)) else {
+        return p.to_path_buf();
+    };
+    if text[i..].windows(2).any(|w| w == b"..") {
+        return PathBuf::from("/");
+    }
+    let head = &text[..i];
+    let cut = head.iter().rposition(|b| *b == b'/').unwrap_or(0);
+    PathBuf::from(OsStr::from_bytes(&head[..=cut]))
+}
+
+// ---- what a shell command writes ----------------------------------------------------------------
+
+/// What the hook reads from a shell command: the words it writes to and the folders it changes
+/// to, both as written.
+#[derive(Debug, Default)]
+struct Parsed {
+    writes: Vec<String>,
+    dirs: Vec<String>,
+}
+
+/// A piece of a command.
+#[derive(Debug)]
+enum Tok {
+    Word(String),
+    /// Ends a simple command: `;`, `|`, `&`, `(`, `)`, a backquote, a line break.
+    Sep,
+    Redir(Redir),
+}
+
+/// A redirection; the word after it is its target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Redir {
+    /// `>`, `>>`, `>|`, `&>`, `&>>`, `<>`: a file written.
+    Out,
+    /// `>&`: a file descriptor, or a file written when the word is none.
+    OutDup,
+    /// `<`, `<<<`, `<&`: read.
+    In,
+    /// `<<`, `<<-`: a here-document's delimiter.
+    Here,
+}
+
+/// The word being read and what follows from it.
+#[derive(Default)]
+struct Lexer {
+    toks: Vec<Tok>,
+    cur: String,
+    /// A word has begun (an empty quoted word counts).
+    started: bool,
+    /// The word holds a quote or a backslash.
+    quoted: bool,
+    /// The next word is a here-document's delimiter (with leading tabs stripped: `<<-`).
+    delim_next: Option<bool>,
+    /// Here-documents whose text starts on the next line.
+    heres: Vec<(String, bool)>,
+}
+
+impl Lexer {
+    fn flush(&mut self) {
+        if !self.started {
+            return;
+        }
+        let w = std::mem::take(&mut self.cur);
+        (self.started, self.quoted) = (false, false);
+        if let Some(strip) = self.delim_next.take() {
+            self.heres.push((w.clone(), strip));
+        }
+        self.toks.push(Tok::Word(w));
+    }
+
+    /// A redirection: unquoted digits just before it are its file descriptor, not a word.
+    fn redir(&mut self, r: Redir) {
+        if !self.quoted && !self.cur.is_empty() && self.cur.bytes().all(|b| b.is_ascii_digit()) {
+            self.cur.clear();
+            (self.started, self.quoted) = (false, false);
+        } else {
+            self.flush();
+        }
+        self.toks.push(Tok::Redir(r));
+    }
+}
+
+/// `cmd` split into words, separators and redirections (quotes removed: `'…'`, `"…"` with its
+/// backslash escapes; a backslash keeps the next character; `#` at a word's start ends the
+/// line), and the text of each here-document.
+fn tokens(cmd: &str) -> (Vec<Tok>, Vec<String>) {
+    let mut lx = Lexer::default();
+    let mut bodies = Vec::new();
+    let mut chars = cmd.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\'' => {
+                (lx.started, lx.quoted) = (true, true);
+                for d in chars.by_ref() {
+                    if d == '\'' {
+                        break;
+                    }
+                    lx.cur.push(d);
+                }
+            }
+            '"' => {
+                (lx.started, lx.quoted) = (true, true);
+                while let Some(d) = chars.next() {
+                    match d {
+                        '"' => break,
+                        '\\' => match chars.peek() {
+                            Some(&e) if matches!(e, '"' | '\\' | '$' | '`') => {
+                                chars.next();
+                                lx.cur.push(e);
+                            }
+                            Some('\n') => {
+                                chars.next();
+                            }
+                            _ => lx.cur.push('\\'),
+                        },
+                        _ => lx.cur.push(d),
+                    }
+                }
+            }
+            '\\' => {
+                if let Some(e) = chars.next()
+                    && e != '\n'
+                {
+                    (lx.started, lx.quoted) = (true, true);
+                    lx.cur.push(e);
+                }
+            }
+            '#' if !lx.started => while chars.next_if(|d| *d != '\n').is_some() {},
+            '\n' => {
+                lx.flush();
+                lx.toks.push(Tok::Sep);
+                for (delim, strip) in std::mem::take(&mut lx.heres) {
+                    bodies.push(here_body(&mut chars, &delim, strip));
+                }
+            }
+            '>' => {
+                let r = if chars.next_if_eq(&'&').is_some() {
+                    Redir::OutDup
+                } else {
+                    let _ = chars.next_if(|d| matches!(d, '>' | '|'));
+                    Redir::Out
+                };
+                lx.redir(r);
+            }
+            '<' => {
+                let r = if chars.next_if_eq(&'<').is_some() {
+                    if chars.next_if_eq(&'<').is_some() {
+                        Redir::In
+                    } else {
+                        let strip = chars.next_if_eq(&'-').is_some();
+                        lx.redir(Redir::Here);
+                        lx.delim_next = Some(strip);
+                        continue;
+                    }
+                } else if chars.next_if_eq(&'>').is_some() {
+                    Redir::Out
+                } else {
+                    let _ = chars.next_if_eq(&'&');
+                    Redir::In
+                };
+                lx.redir(r);
+            }
+            '&' if chars.peek() == Some(&'>') => {
+                chars.next();
+                let _ = chars.next_if_eq(&'>');
+                lx.redir(Redir::Out);
+            }
+            c if c.is_whitespace() => lx.flush(),
+            ';' | '|' | '&' | '(' | ')' | '`' => {
+                lx.flush();
+                lx.toks.push(Tok::Sep);
+            }
+            c => {
+                lx.started = true;
+                lx.cur.push(c);
+            }
+        }
+    }
+    lx.flush();
+    (lx.toks, bodies)
+}
+
+/// The lines of a here-document up to its `delim` line (all that is left when there is none).
+fn here_body(chars: &mut Peekable<Chars<'_>>, delim: &str, strip: bool) -> String {
+    let mut body = String::new();
+    while chars.peek().is_some() {
+        let mut line = String::new();
+        while let Some(c) = chars.next_if(|c| *c != '\n') {
+            line.push(c);
+        }
+        chars.next();
+        let key = if strip {
+            line.trim_start_matches('\t')
+        } else {
+            &line
+        };
+        if key == delim {
+            break;
+        }
+        body.push_str(&line);
+        body.push('\n');
+    }
+    body
+}
+
+/// Adds what `cmd` writes and changes to into `out`; `depth` counts the commands it is nested in.
+fn read_command(cmd: &str, depth: u8, out: &mut Parsed) {
+    let (toks, bodies) = tokens(cmd);
+    let mut words: Vec<String> = Vec::new();
+    let mut stdin_shell = false;
+    let mut i = 0;
+    while i < toks.len() {
+        match &toks[i] {
+            Tok::Word(w) => words.push(w.clone()),
+            Tok::Sep => {
+                stdin_shell |= simple(&words, depth, out);
+                words.clear();
+            }
+            Tok::Redir(r) => {
+                if let Some(Tok::Word(w)) = toks.get(i + 1) {
+                    let fd = w == "-" || (!w.is_empty() && w.bytes().all(|b| b.is_ascii_digit()));
+                    if *r == Redir::Out || (*r == Redir::OutDup && !fd) {
+                        out.writes.push(w.clone());
+                    }
+                    i += 1;
+                }
+            }
+        }
+        i += 1;
+    }
+    stdin_shell |= simple(&words, depth, out);
+    // A here-document fed to a shell is a script.
+    if stdin_shell && depth < NEST_MAX {
+        for b in &bodies {
+            read_command(b, depth + 1, out);
+        }
+    }
+}
+
+/// Words before a command that are no program: shell keywords.
+const KEYWORDS: [&str; 11] = [
+    "!", "{", "}", "if", "then", "else", "elif", "do", "while", "until", "time",
+];
+/// Programs that run the command after their own options.
+const WRAPPERS: [&str; 12] = [
+    "sudo", "doas", "env", "command", "builtin", "exec", "nice", "nohup", "timeout", "stdbuf",
+    "ionice", "xargs",
+];
+/// Options of [`WRAPPERS`] that take the next word as their value.
+const WRAPPER_VALUES: [&str; 20] = [
+    "-u", "-g", "-n", "-C", "-D", "-p", "-U", "-s", "-k", "-I", "-P", "-d", "-a", "-L", "-o", "-e",
+    "-E", "-h", "-t", "-S",
+];
+/// Programs that change every path they are given (PowerShell's cmdlets and aliases too).
+const CHANGES_ARGS: [&str; 36] = [
+    "rm",
+    "rmdir",
+    "unlink",
+    "shred",
+    "truncate",
+    "touch",
+    "mkdir",
+    "mkfifo",
+    "mknod",
+    "chmod",
+    "chown",
+    "chgrp",
+    "chattr",
+    "setfacl",
+    "mv",
+    "tee",
+    "remove-item",
+    "ri",
+    "del",
+    "erase",
+    "rd",
+    "move-item",
+    "mi",
+    "move",
+    "rename-item",
+    "ren",
+    "rni",
+    "set-content",
+    "sc",
+    "add-content",
+    "ac",
+    "out-file",
+    "new-item",
+    "ni",
+    "clear-content",
+    "clc",
+];
+/// Programs that write to their last path or their target folder.
+const COPIES_TO: [&str; 9] = [
+    "cp",
+    "ln",
+    "link",
+    "install",
+    "rsync",
+    "scp",
+    "copy-item",
+    "cpi",
+    "copy",
+];
+/// Shells: `-c` takes a script; with no script they read one from stdin.
+const SHELLS: [&str; 6] = ["sh", "bash", "zsh", "dash", "ksh", "fish"];
+
+/// One simple command's `words`: skips assignments, keywords and wrappers, then adds what its
+/// program writes ([`writes_of`]). True when it is a shell reading its script from stdin.
+fn simple(words: &[String], depth: u8, out: &mut Parsed) -> bool {
+    let mut rest = words;
+    while let Some(first) = rest.first() {
+        let name = program(first);
+        if assignment(first) || KEYWORDS.contains(&name.as_str()) {
+            rest = &rest[1..];
+        } else if WRAPPERS.contains(&name.as_str()) {
+            rest = &rest[1..];
+            while let Some(w) = rest.first() {
+                if WRAPPER_VALUES.contains(&w.as_str()) {
+                    rest = rest.get(2..).unwrap_or_default();
+                } else if w.starts_with('-') || assignment(w) || duration(w) {
+                    rest = &rest[1..];
+                } else {
+                    break;
+                }
+            }
+        } else {
+            return writes_of(&name, &rest[1..], depth, out);
+        }
+    }
+    false
+}
+
+/// The program a command word names: its last path part, lower case (PowerShell's cmdlets).
+fn program(w: &str) -> String {
+    w.rsplit('/').next().unwrap_or(w).to_ascii_lowercase()
+}
+
+/// `NAME=value` before a command.
+fn assignment(w: &str) -> bool {
+    w.split_once('=').is_some_and(|(n, _)| {
+        n.bytes().next().is_some_and(|b| !b.is_ascii_digit())
+            && n.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    })
+}
+
+/// A number or a duration (`timeout 10s`, `nice 5`).
+fn duration(w: &str) -> bool {
+    !w.is_empty()
+        && w.bytes()
+            .all(|b| b.is_ascii_digit() || b".smhd".contains(&b))
+}
+
+/// The words of `args` that are no option (all after `--`), leaving out the value after each
+/// option in `valued`.
+fn plain<'a>(args: &'a [String], valued: &[&str]) -> Vec<&'a String> {
+    let mut out = Vec::new();
+    let mut options = true;
+    let mut skip = false;
+    for a in args {
+        if skip {
+            skip = false;
+        } else if options && a == "--" {
+            options = false;
+        } else if options && a.starts_with('-') && a != "-" {
+            skip = valued.contains(&a.as_str());
+        } else {
+            out.push(a);
+        }
+    }
+    out
+}
+
+/// The values `args` gives the options `names`: the next word; the text after `=`
+/// (`--name=value`); for a short option (`-o`, compared exactly) the text glued to it
+/// (`-ovalue`) or the next word after a cluster it ends (`-so file`). A longer name is compared
+/// in any case (PowerShell's `-Destination`).
+fn values(args: &[String], names: &[&str]) -> Vec<String> {
+    let mut out = Vec::new();
+    for (i, a) in args.iter().enumerate() {
+        for n in names {
+            let short = n.len() == 2;
+            let same = |x: &str| {
+                if short {
+                    x == *n
+                } else {
+                    x.eq_ignore_ascii_case(n)
+                }
+            };
+            let next = || args.get(i + 1).cloned();
+            if same(a.as_str()) {
+                out.extend(next());
+            } else if a.get(..n.len()).is_some_and(same) {
+                let rest = &a[n.len()..];
+                if n.starts_with("--") {
+                    out.extend(rest.strip_prefix('=').map(str::to_string));
+                } else if short {
+                    out.push(rest.to_string());
+                }
+            } else if short
+                && cluster(a, false).is_some_and(|c| c.len() > 1 && c.ends_with(&n[1..]))
+            {
+                out.extend(next());
+            }
+        }
+    }
+    out
+}
+
+/// A single-dash cluster of letters (`-xzf`), or `tar`'s old-style first word (`xzf`).
+fn cluster(a: &str, first: bool) -> Option<&str> {
+    let letters = match a.strip_prefix('-') {
+        Some(r) if !r.starts_with('-') => r,
+        Some(_) => return None,
+        None if first => a,
+        None => return None,
+    };
+    (!letters.is_empty() && letters.bytes().all(|b| b.is_ascii_alphabetic())).then_some(letters)
+}
+
+/// Adds what `prog` run with `args` writes, and the folders it works in, to `out`. True when it
+/// is a shell reading its script from stdin.
+fn writes_of(prog: &str, args: &[String], depth: u8, out: &mut Parsed) -> bool {
+    let w = &mut out.writes;
+    match prog {
+        "cd" | "pushd" | "chdir" | "set-location" | "sl" | "push-location" => {
+            let to = plain(args, &[]).first().map(|d| d.to_string());
+            out.dirs.push(to.unwrap_or_else(|| "~".into()));
+            return false;
+        }
+        p if CHANGES_ARGS.contains(&p) => {
+            w.extend(plain(args, &[]).into_iter().cloned());
+            w.extend(values(args, &["--target-directory"]));
+        }
+        p if COPIES_TO.contains(&p) => {
+            let all = plain(args, &[]);
+            let to = values(args, &["-t", "--target-directory", "-destination"]);
+            if p == "install" && args.iter().any(|a| a == "-d" || a == "--directory") {
+                w.extend(all.into_iter().cloned());
+            } else if !to.is_empty() {
+                w.extend(to);
+            } else if let Some(last) = all.last().filter(|_| all.len() >= 2) {
+                // rsync / scp to `host:path` writes on another machine.
+                let remote = matches!(p, "rsync" | "scp")
+                    && last
+                        .find(':')
+                        .is_some_and(|c| last.find('/').is_none_or(|s| c < s));
+                if !remote {
+                    w.push(last.to_string());
+                }
+            } else if matches!(p, "ln" | "link") {
+                w.push(".".into());
+            }
+        }
+        "dd" => w.extend(
+            args.iter()
+                .filter_map(|a| a.strip_prefix("of=").map(str::to_string)),
+        ),
+        "curl" => {
+            w.extend(values(args, &["-o", "--output", "--output-dir"]));
+            if args
+                .iter()
+                .any(|a| a == "-O" || a.starts_with("--remote-name"))
+            {
+                w.push(".".into());
+            }
+        }
+        "wget" => {
+            let to = values(
+                args,
+                &["-O", "--output-document", "-P", "--directory-prefix"],
+            );
+            if to.is_empty() {
+                w.push(".".into());
+            }
+            w.extend(to);
+            w.extend(values(
+                args,
+                &["-o", "--output-file", "-a", "--append-output"],
+            ));
+        }
+        "sort" => w.extend(values(args, &["-o", "--output"])),
+        "unzip" => {
+            let to = values(args, &["-d"]);
+            if to.is_empty() {
+                w.push(".".into());
+            }
+            w.extend(to);
+        }
+        "tar" => {
+            let modes: String = args
+                .iter()
+                .enumerate()
+                .filter_map(|(i, a)| cluster(a, i == 0))
+                .collect();
+            let long = |names: &[&str]| args.iter().any(|a| names.contains(&a.as_str()));
+            if modes.contains('x') || long(&["--extract", "--get"]) {
+                // Into the working folder or `-C`'s (a folder it changes to).
+                w.push(".".into());
+            }
+            if modes.contains(['c', 'r', 'u', 'A'])
+                || long(&["--create", "--append", "--update", "--concatenate"])
+            {
+                for (i, a) in args.iter().enumerate() {
+                    if cluster(a, i == 0).is_some_and(|c| c.ends_with('f')) {
+                        w.extend(args.get(i + 1).cloned());
+                    }
+                }
+                w.extend(values(args, &["--file"]));
+            }
+        }
+        "git" => {
+            let mut i = 0;
+            while let Some(a) = args.get(i) {
+                if matches!(a.as_str(), "-C" | "-c") {
+                    i += 2;
+                } else if a.starts_with('-') {
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+            let sub = args.get(i).map(String::as_str);
+            let rest = plain(args.get(i + 1..).unwrap_or_default(), &[]);
+            match sub {
+                Some("clone") => w.push(rest.get(1).map_or(".".into(), |d| d.to_string())),
+                Some("init") => w.push(rest.first().map_or(".".into(), |d| d.to_string())),
+                Some("worktree") if rest.first().is_some_and(|a| *a == "add") => {
+                    w.extend(rest.get(1).map(|d| d.to_string()));
+                }
+                _ => {}
+            }
+        }
+        "sed" | "perl" => {
+            let in_place = args.iter().any(|a| {
+                a.starts_with("--in-place")
+                    || (a.starts_with('-') && !a.starts_with("--") && a[1..].contains('i'))
+            });
+            if in_place {
+                let valued: &[&str] = if prog == "sed" {
+                    &["-e", "-f", "-l", "--expression", "--file", "--line-length"]
+                } else {
+                    &["-e", "-E"]
+                };
+                let given = args.iter().any(|a| {
+                    valued.contains(&a.as_str())
+                        || a.starts_with("--expression=")
+                        || a.starts_with("--file=")
+                });
+                let files = plain(args, valued);
+                // Without `-e` the first word is the script.
+                let skip = usize::from(!given);
+                w.extend(files.into_iter().skip(skip).cloned());
+            }
+        }
+        "find" => {
+            let starts: Vec<String> = args
+                .iter()
+                .skip_while(|a| matches!(a.as_str(), "-H" | "-L" | "-P"))
+                .take_while(|a| !a.starts_with('-') && !matches!(a.as_str(), "(" | "!"))
+                .cloned()
+                .collect();
+            let mut changes = false;
+            let mut i = 0;
+            while let Some(a) = args.get(i) {
+                match a.as_str() {
+                    "-delete" => changes = true,
+                    "-exec" | "-execdir" | "-ok" | "-okdir" => {
+                        let from = i + 1;
+                        let end = args[from..]
+                            .iter()
+                            .position(|a| a == ";" || a == "+")
+                            .map_or(args.len(), |n| from + n);
+                        if depth < NEST_MAX {
+                            let mut inner = Parsed::default();
+                            simple(&args[from..end], depth + 1, &mut inner);
+                            changes |= !inner.writes.is_empty();
+                            w.extend(inner.writes.into_iter().filter(|t| !t.contains("{}")));
+                        }
+                        i = end;
+                    }
+                    "-fprint" | "-fprint0" | "-fprintf" | "-fls" => {
+                        w.extend(args.get(i + 1).cloned());
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
+            if changes {
+                if starts.is_empty() {
+                    w.push(".".into());
+                }
+                w.extend(starts);
+            }
+        }
+        "mktemp" => {
+            let tmp = std::env::var_os("TMPDIR")
+                .map(PathBuf::from)
+                .filter(|t| t.is_absolute())
+                .unwrap_or_else(|| PathBuf::from("/tmp"));
+            let tmp = tmp.to_string_lossy().into_owned();
+            // `--tmpdir` takes its folder only as `--tmpdir=<dir>`.
+            let mut dir = values(args, &["-p"]);
+            dir.extend(
+                args.iter()
+                    .filter_map(|a| a.strip_prefix("--tmpdir=").map(str::to_string)),
+            );
+            let template = plain(args, &["-p", "--suffix"]);
+            let in_tmp = args.iter().any(|a| a == "-t" || a == "--tmpdir");
+            if !dir.is_empty() {
+                w.extend(dir);
+            } else if template.is_empty() || in_tmp {
+                w.push(tmp);
+            } else {
+                w.extend(template.into_iter().cloned());
+            }
+        }
+        p if SHELLS.contains(&p) => {
+            let script = args
+                .iter()
+                .position(|a| cluster(a, false).is_some_and(|c| c.ends_with('c')))
+                .and_then(|i| args.get(i + 1));
+            return match script {
+                Some(s) => {
+                    if depth < NEST_MAX {
+                        read_command(s, depth + 1, out);
+                    }
+                    false
+                }
+                None => plain(args, &["-o", "-O"]).is_empty(),
+            };
+        }
+        "eval" if depth < NEST_MAX => {
+            let text: Vec<&str> = plain(args, &[]).into_iter().map(String::as_str).collect();
+            read_command(&text.join(" "), depth + 1, out);
+        }
+        _ => {}
+    }
+    // `-C <dir>` / `--directory=<dir>` (git, make, tar) works in that folder.
+    out.dirs.extend(values(args, &["-C", "--directory"]));
+    false
+}
+
+/// The file an edit tool changes, absolute. `None`: the input does not have the shape claude
+/// documents.
+fn edited_path(tool: &str, v: &Value) -> Option<PathBuf> {
     let input = v.get("tool_input")?.as_object()?;
     let cwd = match v.get("cwd") {
         None | Some(Value::Null) => None,
         Some(c) => Some(PathBuf::from(c.as_str()?)).filter(|c| c.is_absolute()),
     };
-    let abs = |s: &str| -> Option<PathBuf> { absolute(s, cwd.as_deref()) };
-    let base = |key: &str| -> Option<PathBuf> {
-        match input.get(key) {
-            None | Some(Value::Null) => cwd.clone(),
-            Some(p) => abs(p.as_str()?),
-        }
+    let key = if tool == "NotebookEdit" {
+        "notebook_path"
+    } else {
+        "file_path"
     };
-    let field = |key: &str| -> Option<&str> { input.get(key)?.as_str() };
-    Some(match tool {
-        "Read" | "Write" | "Edit" | "MultiEdit" => vec![abs(field("file_path")?)?],
-        "NotebookEdit" => vec![abs(field("notebook_path")?)?],
-        "Glob" => {
-            let base = base("path")?;
-            let start = pattern_start(&base, field("pattern")?)?;
-            vec![base, start]
-        }
-        "Grep" => {
-            let base = base("path")?;
-            let mut out = vec![base.clone()];
-            match input.get("glob") {
-                None | Some(Value::Null) => {}
-                Some(g) => out.push(pattern_start(&base, g.as_str()?)?),
-            }
-            out
-        }
-        _ => return None,
-    })
+    absolute(input.get(key)?.as_str()?, cwd.as_deref())
 }
 
 /// `s` as an absolute path: as it is, `~` / `~/…` under `$HOME`, else below `cwd`. `None`:
@@ -948,32 +1495,6 @@ fn absolute(s: &str, cwd: Option<&Path>) -> Option<PathBuf> {
     }
 }
 
-/// The fixed start of a glob `pattern` searched from `base`: its folders up to the first one
-/// with a pattern character.
-fn pattern_start(base: &Path, pattern: &str) -> Option<PathBuf> {
-    let mut out = if pattern.starts_with('/') || pattern.starts_with('~') {
-        let first = pattern.split('/').next().unwrap_or("");
-        let start = if first.is_empty() { "/" } else { first };
-        absolute(start, None)?
-    } else {
-        base.to_path_buf()
-    };
-    if pattern.contains('\0') {
-        return None;
-    }
-    let skip = usize::from(pattern.starts_with('~'));
-    for part in pattern.split('/').skip(skip) {
-        if part.is_empty() {
-            continue;
-        }
-        if part.contains(['*', '?', '[', '{']) {
-            break;
-        }
-        out.push(part);
-    }
-    Some(out)
-}
-
 /// A `.claude` folder in `rel` (a path below a root), outside `.claude/worktrees/<name>/`.
 fn protected(rel: &Path) -> bool {
     let parts: Vec<&OsStr> = rel
@@ -997,7 +1518,7 @@ fn protected(rel: &Path) -> bool {
     false
 }
 
-/// Each root as written (with `..` folded) and resolved, when it resolves.
+/// Each folder as written (with `..` folded) and resolved, when it resolves.
 fn forms_of(roots: &[PathBuf]) -> Vec<PathBuf> {
     let mut out = Vec::new();
     for r in roots {
@@ -1017,20 +1538,6 @@ fn forms_of(roots: &[PathBuf]) -> Vec<PathBuf> {
 fn path_forms(p: &Path) -> Option<Vec<PathBuf>> {
     let folded = lexical(p)?;
     Some(vec![resolve(p)?, resolve(&folded)?, folded])
-}
-
-/// [`path_forms`] for a word of a command, which may be no path at all: the forms that can be
-/// worked out (the shell cannot reach through a link loop or an unreadable folder either).
-fn loose_forms(p: &Path) -> Vec<PathBuf> {
-    let Some(folded) = lexical(p) else {
-        return Vec::new();
-    };
-    let mut out: Vec<PathBuf> = [resolve(p), resolve(&folded)]
-        .into_iter()
-        .flatten()
-        .collect();
-    out.push(folded);
-    out
 }
 
 /// `p` with `.` dropped and `..` taking off the folder before it, as text.
