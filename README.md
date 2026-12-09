@@ -1000,21 +1000,32 @@ command (Bash, PowerShell, Monitor):
   of `rm`, `rmdir`, `unlink`, `shred`, `truncate`, `touch`, `mkdir`, `mkfifo`, `mknod`, `chmod`,
   `chown`, `chgrp`, `chattr`, `setfacl`, `mv`, `tee`, `gzip`, `gunzip`, `bzip2`, `bunzip2`, `xz`,
   `unxz`, `zstd`, `rename` and PowerShell's file cmdlets; the destination of `cp`, `ln`,
-  `install`, `rsync`, `scp` (and the sources of a hard link, which becomes the same file); the
-  output of `dd`, `curl`, `wget`, `sort`, `unzip`, `tar`, `mktemp`; `git clone` / `init` /
-  `worktree add`, `git rm` / `mv`, and the working folder for the git commands that change the
-  working tree (`checkout`, `switch`, `restore`, `reset`, `apply`, `am`, `stash`, `clean`,
-  `pull`, `merge`, `rebase`, `cherry-pick`, `revert`, `commit`); `patch` (the working folder and
-  the files given); `sed -i` / `perl -i`; a `find` that deletes or runs such a command; and the
-  same inside `sh -c`, `eval`, a here-document or a here-string fed to a shell. Braces are
-  expanded the way bash does (`{a,b}`); for a glob (`*`, `?`, `[…]`) the folder before it is
-  checked, and a glob that could match vr-ide's config folder is refused and one that could
-  match a `.claude` folder asks (a leading `.` counts only when written, unless the command
-  mentions `dotglob` or `GLOBIGNORE`). Not seen: any other program's writes (a build, `npm
-  install`, `zip`, `split`, `awk -i inplace`, `7z`, a script or an interpreter's code), the files
-  named inside a patch, paths held in variables (other than `$HOME` / `$PWD`), passed through
-  `xargs` or piped into a shell (`echo … | sh`), and a link inside a writable folder that a glob
-  matches. Shell commands still ask as claude's own rules say.
+  `install`, `rsync`, `scp` (and the sources of a hard link, `ln` or `cp -l`, which becomes the
+  same file); the output of `dd`, `curl`, `wget`, `sort`, `unzip`, `tar`, `mktemp`; `git clone`
+  / `init` / `worktree add`, `git rm` / `mv`, and the working folder for the git commands that
+  change the working tree (`checkout`, `switch`, `restore`, `reset`, `apply`, `am`, `stash`,
+  `clean`, `pull`, `merge`, `rebase`, `cherry-pick`, `revert`, `commit`); `patch` (the working
+  folder and the files given); `sed -i` / `perl -i`; a `find` that deletes or runs such a
+  command; and the same inside `sh -c` (options before the script are skipped), `eval`, and a
+  here-document or here-string fed to a shell, to `bash -`, `bash /dev/stdin` or
+  `. /dev/stdin`. Quoted characters are taken literally, and so are the characters of the
+  folder the command runs in. Braces are expanded the way bash does (`{a,b}`); for a glob (`*`,
+  `?`, `[…]`, an extglob group such as `@(…)`) the folder before it is checked, a glob that
+  could match vr-ide's config folder is refused and one that could match a `.claude` folder
+  asks. Your shell may set `dotglob`, `extglob` or `globstar`, so for the config folder a
+  leading `.` may match and `**` spans folders; for `.claude` a leading `.` counts when
+  written, when the command mentions `dotglob` or `GLOBIGNORE`, below the first folder level,
+  or when a `.claude` folder lies right there.
+- Removing, moving or changing the permissions of a folder that holds vr-ide's config folder
+  (`rm -rf ~/.config`, `mv`, `chmod`, `chown`, `chgrp`, `chattr`, `setfacl`, `rmdir`, `shred`,
+  `rename`, `Remove-Item`, `Move-Item`, `Rename-Item`) is refused. Creating in or copying into
+  such a folder (`cp f ~/`, `touch`, `mkdir`, a recursive copy or an extract into it) is not
+  checked against the config folder below it.
+- Not seen by the shell check: any other program's writes (a build, `npm install`, `zip`,
+  `split`, `awk -i inplace`, `7z`, a script or an interpreter's code), the files named inside a
+  patch, paths held in variables (other than `$HOME` / `$PWD`), passed through `xargs` or piped
+  into a shell (`echo … | sh`), and a link inside a writable folder that a glob matches. Shell
+  commands still ask as claude's own rules say.
 - All of this is a guard rail, not a lock: the state folder, which sessions may write, also holds
   each session's own folder-list and settings files, so a session can change its own limits.
 - Never granted: your home folder itself, a folder holding vr-ide's state or config folder, and a

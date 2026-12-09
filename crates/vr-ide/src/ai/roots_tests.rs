@@ -782,6 +782,8 @@ fn every_path_a_shell_word_can_expand_to_is_judged() {
         "rm -rf .c*".to_string(),
         "rm -rf .*".to_string(),
         "shopt -s dotglob; rm -rf *".to_string(),
+        // The user's shell may set `dotglob`.
+        "rm -rf *".to_string(),
         format!("ln {cs}/settings.toml s"),
         format!("ln -f {cs}/settings.toml s"),
     ] {
@@ -807,7 +809,6 @@ fn every_path_a_shell_word_can_expand_to_is_judged() {
         check_shell(&r, &cmd, &a, &outside(&state));
     }
     for cmd in [
-        "rm -rf *".to_string(),
         "rm -rf .config2*".to_string(),
         "touch x{1..3}.txt {a,b}/f".to_string(),
         "rm build/*".to_string(),
@@ -816,6 +817,124 @@ fn every_path_a_shell_word_can_expand_to_is_judged() {
         "git checkout -- f.txt".to_string(),
         "patch -p1 < x.diff".to_string(),
         "gzip f.txt".to_string(),
+    ] {
+        check_shell(&rc, &cmd, &a, &Decision::Silent);
+    }
+}
+
+/// Round-3 finding 1 (AC-2): glob and brace characters in the working folder's own name, and
+/// quoted ones in a word, are literal; a session in such a folder writes there like anywhere.
+#[test]
+fn a_folder_with_glob_characters_in_its_name_is_written_as_any_other() {
+    let (t, _, b, _, state, _) = three();
+    let a = dir(&t.path().join("app[v2]{x,y}*"));
+    std::fs::write(a.join("f.txt"), "x").unwrap();
+    let r = with_state(roots(&[&a]), &state, None);
+    let as_ = a.display();
+    for cmd in [
+        "echo x > out.txt".to_string(),
+        "mkdir d && rm f.txt".to_string(),
+        "git commit -m x".to_string(),
+        "git checkout -- f.txt".to_string(),
+        "rm *.o".to_string(),
+        "touch {c,d}.txt".to_string(),
+        format!("echo x > \"{as_}/f.txt\""),
+        format!("rm '{as_}'/f.txt"),
+        format!("cd \"{as_}\" && rm f.txt"),
+        "echo x > \"a*b\" && touch 'c[1]' \"{e,f}\"".to_string(),
+    ] {
+        check_shell(&r, &cmd, &a, &Decision::Silent);
+    }
+    // Still refused: a write outside, also when its quoted name looks like a glob of `a`.
+    let bs = b.display();
+    check_shell(&r, &format!("rm '{bs}'/f.txt"), &a, &outside(&state));
+    check_shell(&r, "rm '../*'", &a, &outside(&state));
+    // A stand-in character in the command itself is not read.
+    check_shell(&r, "echo x > \u{E02A}", &a, &Decision::Deny(BROKEN));
+}
+
+/// Round-3 findings 2–5: shell options the command does not set may be on in the user's shell;
+/// `cp -l` makes hard links; more ways to hand a script to a shell; removing, moving or
+/// changing the permissions of a folder holding vr-ide's config folder is refused (D-WS2-46),
+/// creating or copying into it is not.
+#[test]
+fn shell_options_hard_link_copies_scripts_and_config_parents() {
+    let (_t, a, b, _, state, r) = three();
+    let claude = dir(&a.join(".claude"));
+    std::fs::write(claude.join("settings.json"), "{}").unwrap();
+    let config = dir(&a.join(".config/vr-ide"));
+    let rc = with_state(r.clone(), &state, Some(&config));
+    let (as_, bs, cs) = (a.display(), b.display(), config.display());
+    let ask = Decision::Ask(PROTECTED);
+    let own = Decision::Deny(OWN);
+    // dotglob, extglob, globstar.
+    for cmd in [
+        "rm -rf *",
+        "rm -rf **",
+        "rm -rf */*",
+        "rm -rf .cl@(aude)",
+        "rm -rf !(src)",
+        "cp -al .claude x",
+        // `**` may cross a `.claude` folder at any depth.
+        "rm -rf src/**/*.o",
+    ] {
+        check_shell(&r, cmd, &a, &ask);
+    }
+    for cmd in ["rm -rf build/*", "rm -rf *.o", "rm -rf src/x*/*.o"] {
+        check_shell(&r, cmd, &a, &Decision::Silent);
+    }
+    for cmd in [
+        "rm -rf *".to_string(),
+        "rm -rf **/settings.toml".to_string(),
+        "rm -rf .config/@(vr-ide|x)".to_string(),
+        format!("cp -l {cs}/settings.toml s"),
+        format!("cp --link {cs}/settings.toml s"),
+    ] {
+        check_shell(&rc, &cmd, &a, &own);
+    }
+    // Scripts handed to a shell.
+    for cmd in [
+        format!("cp -l {bs}/f.txt s"),
+        format!("bash -c -e 'rm {bs}/f.txt'"),
+        format!("bash -c -o pipefail 'rm {bs}/f.txt'"),
+        format!("bash -ce 'rm {bs}/f.txt'"),
+        format!("bash /dev/stdin <<< 'rm {bs}/f.txt'"),
+        format!("bash - <<< 'rm {bs}/f.txt'"),
+        format!("bash -s <<< 'rm {bs}/f.txt'"),
+        format!(". /dev/stdin <<< 'rm {bs}/f.txt'"),
+        format!("source /dev/stdin <<EOF\nrm {bs}/f.txt\nEOF"),
+    ] {
+        check_shell(&r, &cmd, &a, &outside(&state));
+    }
+    for cmd in [
+        format!("bash run.sh <<< 'rm {bs}/f.txt'"),
+        ". ./env.sh".to_string(),
+        "cp f.txt g.txt".to_string(),
+    ] {
+        check_shell(&r, &cmd, &a, &Decision::Silent);
+    }
+    // D-WS2-46: the config folder's parents.
+    for cmd in [
+        "rm -rf .config".to_string(),
+        format!("rm -rf {as_}"),
+        "rm -rf .".to_string(),
+        "rmdir .config".to_string(),
+        "mv .config x".to_string(),
+        "mv x .config".to_string(),
+        "chmod -R 000 .config".to_string(),
+        "chown -R u .".to_string(),
+        "Remove-Item -Recurse .config".to_string(),
+    ] {
+        check_shell(&rc, &cmd, &a, &own);
+    }
+    for cmd in [
+        format!("cp f.txt {as_}/"),
+        "cp -r d .config".to_string(),
+        "touch .config/x".to_string(),
+        "mkdir -p .config/other".to_string(),
+        "tar -xf z.tar".to_string(),
+        "rm -rf .config/other".to_string(),
+        "mv f.txt g.txt".to_string(),
     ] {
         check_shell(&rc, &cmd, &a, &Decision::Silent);
     }

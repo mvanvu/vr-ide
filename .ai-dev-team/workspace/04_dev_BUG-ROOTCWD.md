@@ -195,8 +195,71 @@ Gate commands: unchanged (items 1–5 under "Tests for the gate" above). roots_t
 
 Re-read for types: `glob_write` (match guard before move, closures `fits` / `reaches` take slices, `*n` deref), `braces` / `group` / `sequence` (byte indices only at ASCII `{` `,` `}`), `glob_match` / `one` / `class` (indices bounded by `get`), `Redir::Str` (no exhaustive match on `Redir` elsewhere), `writes_of` (`&String == &str`, `cluster(&String)` coercion), the test imports (`braces`, `glob_match`).
 
+## Round 3 fixes
+Review $TEAM_WS/review_BUG-ROOTCWD.md `## Round 3` on e687800; leader decision D-WS2-46 (narrow config-parent rule). No cargo (D-WS2-41); `rustfmt --edition 2024` on roots.rs, roots_tests.rs, tests/hook_roots.rs only; copies before editing in qa-artifacts/BUG-ROOTCWD/*.r3-base.
+
+Per finding:
+1. [major] fixed (roots.rs):
+   - The lexer keeps every quoted or backslash-escaped `* ? [ ] { } , \ ( ) |` as a private-use stand-in (`literal`, `mark`, `SPECIAL`, `MARK`), so `braces` and `glob_split` see them as plain text. `unmark` turns them back: plain for a folder and for nested scripts (`sh -c`, `eval`, here-strings), escaped for a glob part. Here-doc delimiters are unmarked.
+   - `shell` marks the working folder and `$HOME` before they enter a path (`literal_path`). It joins each relative word to each base as text and only then runs `glob_split`, so the folder's own characters stay literal, while a glob in a `cd` target stays live.
+   - `glob_split` now takes the text and returns the plain folder plus escaped parts. A command holding a stand-in character itself is refused (`has_marks`): such a character would otherwise turn into an ASCII character in the checked path.
+2. [low] fixed (`Sets::glob_write`, `reach`, lexer, `glob_match`):
+   - Config folder: a leading `.` may always match (the user's shell may set `dotglob`), and `**` spans any number of folders (`reach`, a DP table, no exponential case).
+   - `.claude`: a leading `.` counts when written, when the command mentions `dotglob`/`GLOBIGNORE`, for any part below the first, for a `**` part, or when a `.claude` entry lies right in the folder (one `symlink_metadata` per folder form). So `rm build/*` stays silent and `rm -rf *` next to a `.claude` asks.
+   - Extglob/zsh groups: a `(` right after word text (not after `$` or `=`) stays in the word up to its `)`, and `glob_match` treats a part with `(` as matching anything.
+3. [low] fixed: `cp` with `--link` or a cluster holding `l` counts its sources as written, like `ln`.
+4. [low] fixed:
+   - The `-c` script is the first word after the `-c` cluster (any cluster holding `c`) that is no option: `-o`/`+o` with their value, other `-x`/`+x`, and one `--` are skipped.
+   - A shell reads stdin when it has no operand, its first operand is `-`, `/dev/stdin`, `/dev/fd/0` or `/proc/self/fd/0` (`reads_stdin`), or it has `-s`; `.` / `source` with such an operand do too.
+5. [minor + D-WS2-46] fixed:
+   - New `REMOVES` table (21 entries, a subset of `CHANGES_ARGS`): `rm`, `rmdir`, `shred`, `rename`, `mv`, `chmod`, `chown`, `chgrp`, `chattr`, `setfacl` and the PowerShell remove/move/rename cmdlets and aliases. Their words also go to `Parsed.removes`. For those, `glob_write` refuses (`Deny(OWN)`) a plain path at or holding the config folder.
+   - Creating or copying into such a folder stays a documented limit: README bullet and module doc item 4.
+   - The README shell bullet was split into three bullets: what is seen, the config-parent rule with its limit, and what is not seen.
+
+Tests (to run at the gate):
+- roots_tests `a_folder_with_glob_characters_in_its_name_is_written_as_any_other` (new): working folder `app[v2]{x,y}*`.
+  - Silent: a relative write, `mkdir` + `rm`, `git commit`, `git checkout --`, `rm *.o`, braces, a quoted absolute path, `cd "<folder>"`, quoted globs.
+  - Outside: `'../*'` and a quoted path in `b`.
+  - `Deny(BROKEN)`: a stand-in character in the command.
+- roots_tests `shell_options_hard_link_copies_scripts_and_config_parents` (new):
+  - Ask: dotglob `*` next to `.claude`, `**`, `*/*`, `.cl@(aude)`, `!(src)`, `cp -al .claude`, `src/**/*.o`.
+  - Silent: `build/*`, `*.o`, `src/x*/*.o`.
+  - Deny(OWN): `rm -rf *`, `**/settings.toml`, `.config/@(vr-ide|x)`, `cp -l` / `--link` of the config file.
+  - Outside: `cp -l` from outside; `bash -c -e`, `-c -o pipefail`, `-ce`, `bash /dev/stdin <<<`, `bash - <<<`, `bash -s <<<`, `. /dev/stdin <<<`, `source /dev/stdin <<EOF`.
+  - Silent: `bash run.sh <<<`, `. ./env.sh`.
+  - D-WS2-46 Deny(OWN): `rm -rf .config`, `rm -rf <home>`, `rm -rf .`, `rmdir`, `mv .config x`, `mv x .config`, `chmod -R`, `chown -R`, `Remove-Item -Recurse`.
+  - D-WS2-46 Silent: `cp f <home>/`, `cp -r d .config`, `touch` / `mkdir` under it, `tar -xf`, `rm -rf .config/other`, `mv f g`.
+- roots_tests `every_path_a_shell_word_can_expand_to_is_judged` (changed): `rm -rf *` moved from Silent to the Deny(OWN) rows (dotglob now assumed for the config folder).
+- hook_roots `a_glob_is_judged_by_every_path_it_can_match` (changed): the same move, to exit 2.
+- hook_roots `the_real_hook_takes_a_folder_name_literally_and_guards_the_config_parents` (new, real binary):
+  - Silent: start folder `app[v2]{x,y}*` with a relative write, `git commit`, `rm *.o`, a quoted absolute path; with home writable, `cp out.txt ~/` and `mkdir -p ~/.config/other`.
+  - Exit 2 with the own-settings-folder reason: `rm -rf ~/.config`, `mv ~/.config ~/x`, `chmod -R 000 ~`.
+- Counts: roots_tests 36 tests, hook_roots 12.
+
+Red proof at the gate. Mutate the final roots.rs from a copy, run, `cp` back, `cmp` (BASE-51):
+- M11: `literal(c)` returns `c` → red: the quoted rows of `a_folder_with_glob_characters…`.
+- M12: in `shell`, `literal_path` → `p.to_str().map(PathBuf::from)` → red: the relative rows of the same test and the real-binary test.
+- M13: `glob_match(&ps[i], names[j], false)` in `reach` → red: `rm -rf *` Deny rows.
+- M14: drop the `cp_link` term → red: the `cp -l` rows.
+- M15: the `-c` script back to `args.get(i + 1)` → red: the `-c -e` / `-c -o` rows.
+- M16: `Pattern::Plain` returns `Some(d)` without the `removing` check → red: the D-WS2-46 Deny rows and the real-binary `rm -rf ~/.config`.
+
+The new tests do not compile on e687800 (the `Pattern` / `glob_write` signatures changed). Gate commands are unchanged (items 1–5 under "Tests for the gate").
+
+Re-read for types:
+- `glob_write`: `d` moved only in returning arms; `parts: Option<&Vec<Vec<u8>>>` is Copy inside the closures; `p == b"**"` is `[u8]: PartialEq<[u8; 2]>`.
+- `reach`: `ps[i] == b"**"` is `Vec<u8>: PartialEq<&[u8; 2]>`.
+- `glob_split`: byte slicing only at ASCII `/`.
+- `literal` / `unmark`: `u32::from(char)`, `char::from(u8)`.
+- The `literal_path` calls take `as_path()`.
+- In the SHELLS arm the closure returns `Option<&String>`; `reads_stdin(&&String)` goes through deref coercion.
+- `out.removes` beside `w = &mut out.writes` is a disjoint field borrow.
+- The lexer arm `'('` comes before the separator arm.
+
+Remaining limits (README and module doc): creating or copying into a folder holding the config folder; a cd target holding a glob followed by `..` is judged as `/` (stricter); an unquoted absolute path naming a folder with glob characters is judged as a glob (stricter).
+
 ## Rule compliance
-unverified: tree not compiled since the round-2 fixes (D-WS2-41: build only at the batch gate); every `pass` naming a test means "written, to run at the gate".
+unverified: tree not compiled since the round-3 fixes (D-WS2-41: build only at the batch gate); every `pass` naming a test means "written, to run at the gate".
 
 | Rule | Status | Evidence |
 |---|---|---|
@@ -210,7 +273,7 @@ unverified: tree not compiled since the round-2 fixes (D-WS2-41: build only at t
 | BASE-11 | pass | no checkout/restore/stash/reset; files rebuilt only from my own copies in qa-artifacts |
 | BASE-16 | pass | roots.rs changed in place; take-back code (`revoked`, `granted`, `outdated`, exempt parts, `state_of_file`, old word/piece checks, Glob/Grep path parsing) removed; `## Reuse (round 2)` |
 | BASE-19 | pass | Round 2 progress lines |
-| BASE-20 | pass | module doc, settings.rs doc, defaults/settings.toml, README, restart.rs docs, i18n texts, capabilities line; docs/ has no grant text; round-2 fixes: module doc item 4 and README name the closed program table, braces/globs, here-strings, hard links, the pipe-into-shell limit and the state-folder consequence |
+| BASE-20 | pass | module doc, settings.rs doc, defaults/settings.toml, README, restart.rs docs, i18n texts, capabilities line; docs/ has no grant text; round-2 fixes: module doc item 4 and README name the closed program table, braces/globs, here-strings, hard links, the pipe-into-shell limit and the state-folder consequence; round 3: module doc item 4 and README name quoting, shell options, the new script forms, D-WS2-46 and the create/copy-into-parent limit |
 | BASE-22 | pass | test names in the files' sentence style; helpers beside `each_tool` / `sh` |
 | BASE-23 | pass | every entry path: Read/Glob/Grep/Edit/Write/MultiEdit/NotebookEdit (`check_tools`), Bash/PowerShell/Monitor (`check_shell`), real binary through the settings' hook command |
 | BASE-24 | pass | nothing staged or committed |
@@ -219,7 +282,7 @@ unverified: tree not compiled since the round-2 fixes (D-WS2-41: build only at t
 | BASE-34 | pass | the installed hook's refusal of a notes heredoc was not worked around in the shell; notes written with the Edit tool |
 | BASE-38 | pass | `rustfmt --edition 2024` on the six changed .rs files only |
 | BASE-43 | pass | applies to every local claude session (start/restart/switch go through `start_run` → `for_session`, plus `sync`) |
-| BASE-51 | pass | originals copied to qa-artifacts/BUG-ROOTCWD/*.r2base before rewriting; mutation protocol written for the gate; round-2 fixes: copies *.r2fix-base |
+| BASE-51 | pass | originals copied to qa-artifacts/BUG-ROOTCWD/*.r2base before rewriting; mutation protocol written for the gate; round-2 fixes: copies *.r2fix-base; round 3: copies *.r3-base |
 | BASE-54 | pass | scratch only in qa-artifacts/BUG-ROOTCWD |
 | COST-1 | pass | no heavy command run here |
 | COST-3 | pass | no sleep/pgrep polling |
@@ -232,9 +295,9 @@ unverified: tree not compiled since the round-2 fixes (D-WS2-41: build only at t
 | COST-31 | pass | `### Self-review` above |
 | COST-37 | pass | gate commands use CARGO_TARGET_DIR=qa-artifacts/BUG-ROOTCWD/target |
 | AC-1 | pass | no taken-back state in roots file, sync, hook, restart, docs; `a_root_leaving_the_workspace_stays_readable_and_is_no_longer_writable`, `every_running_session_follows_the_workspace`, hook_roots `the_real_hook_follows_a_running_session` (reason without "removed") |
-| AC-2 | pass | `a_session_writes_its_start_folder_and_every_listed_root_and_nothing_else`, `a_write_lands_only_in_the_writable_folders_and_the_state_folder`, `a_shell_write_inside_the_writable_folders_is_left_to_claude`, hook_roots `the_real_hook_lets_a_session_write_its_start_folder_whatever_the_workspace_lists` |
-| AC-3 | pass | outside place = state folder (D-WS2-37 rev / 38), message names it (`outside_text`, `the_answer_is_what_claude_reads`); `a_shell_write_outside_the_writable_folders_is_refused`, `reads_are_never_refused`, hook_roots `the_hook_refuses_a_write_outside_and_leaves_the_rest_to_claude`, `the_real_hook_guards_shell_writes`, `a_glob_is_judged_by_every_path_it_can_match`, `every_path_a_shell_word_can_expand_to_is_judged` (braces made absolute, here-string, `-c --`, new programs), `braces_and_globs_expand_as_bash_does`; shell-write limits documented (module doc item 4, README) |
-| AC-4 | pass | `.claude` ask: `dot_claude_in_a_writable_folder_asks_before_an_edit`, start-folder and real-binary cases; config refused: `vr_ides_config_folder_is_never_written_and_its_state_folder_is`, hook_roots `the_hook_lets_a_session_write_the_state_folder_but_not_the_config_folder` (state part replaced by D-WS2-38); globs/braces/hard links reaching config or `.claude`: `every_path_a_shell_word_can_expand_to_is_judged`, hook_roots `a_glob_is_judged_by_every_path_it_can_match` |
+| AC-2 | pass | `a_session_writes_its_start_folder_and_every_listed_root_and_nothing_else`, `a_write_lands_only_in_the_writable_folders_and_the_state_folder`, `a_shell_write_inside_the_writable_folders_is_left_to_claude`, hook_roots `the_real_hook_lets_a_session_write_its_start_folder_whatever_the_workspace_lists`; a folder whose name holds glob or brace characters: `a_folder_with_glob_characters_in_its_name_is_written_as_any_other`, hook_roots `the_real_hook_takes_a_folder_name_literally_and_guards_the_config_parents` |
+| AC-3 | pass | outside place = state folder (D-WS2-37 rev / 38), message names it (`outside_text`, `the_answer_is_what_claude_reads`); `a_shell_write_outside_the_writable_folders_is_refused`, `reads_are_never_refused`, hook_roots `the_hook_refuses_a_write_outside_and_leaves_the_rest_to_claude`, `the_real_hook_guards_shell_writes`, `a_glob_is_judged_by_every_path_it_can_match`, `every_path_a_shell_word_can_expand_to_is_judged` (braces made absolute, here-string, `-c --`, new programs), `braces_and_globs_expand_as_bash_does`; shell-write limits documented (module doc item 4, README); round 3: `cp -l`, `bash -c -e`/`-o`, `bash -`/`/dev/stdin`, `. /dev/stdin` (`shell_options_hard_link_copies_scripts_and_config_parents`) |
+| AC-4 | pass | `.claude` ask: `dot_claude_in_a_writable_folder_asks_before_an_edit`, start-folder and real-binary cases; config refused: `vr_ides_config_folder_is_never_written_and_its_state_folder_is`, hook_roots `the_hook_lets_a_session_write_the_state_folder_but_not_the_config_folder` (state part replaced by D-WS2-38); globs/braces/hard links reaching config or `.claude`: `every_path_a_shell_word_can_expand_to_is_judged`, hook_roots `a_glob_is_judged_by_every_path_it_can_match`; round 3: user shell options (dotglob, extglob, globstar), `cp -l`, D-WS2-46 config parents (`shell_options_hard_link_copies_scripts_and_config_parents`, hook_roots `the_real_hook_takes_a_folder_name_literally_and_guards_the_config_parents`) |
 | AC-5 | pass | real-binary tests in tests/hook_roots.rs for AC-1..AC-4 plus decision-level tests in roots_tests.rs (run at the gate) |
 | USER-4 "no writes to the user's config outside vr-ide's own state" | pass | tests use temp folders and synthetic HOMEs only |
 | USER-13 "decisions are made in code" | pass | shell writes from a code table (`writes_of`); start folder from `start_run`; restarts decided by `sync` |

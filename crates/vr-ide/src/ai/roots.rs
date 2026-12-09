@@ -40,21 +40,30 @@
 //!    redirection (`>`, `>>`, `>|`, `&>`, `<>`, `>&file`; `/dev/null`, `/dev/stdout`,
 //!    `/dev/stderr`, `/dev/tty` and `/dev/fd/<n>` are no files), every argument of a program in
 //!    [`CHANGES_ARGS`], the destination of one in [`COPIES_TO`] (and the sources of a hard
-//!    link: the link is the same file), the output of `dd`, `curl`, `wget`, `sort`, `unzip`,
-//!    `tar`, `mktemp`, `git clone` / `init` / `worktree add`, `git rm` / `mv`, the working
-//!    folder of a git command that changes the working tree and of `patch`, the files of
-//!    `sed -i` and `perl -i`, the start folders of a `find` that deletes or runs such a
-//!    command, and the same inside `sh -c '…'`, `eval '…'`, a here-document or a here-string
-//!    fed to a shell. Braces are expanded first (`{a,/b}` is `a` and `/b`); a glob is judged
-//!    by its fixed folder and by what its pattern can match below it ([`Sets::glob_write`]):
-//!    vr-ide's config folder refused, a `.claude` folder asked. Relative paths are read from
-//!    the working folder and from every folder the command changes to. Not seen: any other
-//!    program's writes (a build, `npm install`, `zip`, `awk -i inplace`, a script file, an
-//!    interpreter's `-c` code), the files named inside a patch, paths from variables other
-//!    than `$HOME` / `$PWD`, from `xargs`, from command output or piped into a shell, and a
-//!    link inside a writable folder that a glob matches. claude's own permission rules still
-//!    apply to every shell command. All of it is a guard rail: the state folder sessions may
-//!    write holds their own roots and settings files (D-WS2-38).
+//!    link, `ln` or `cp -l`: the link is the same file), the output of `dd`, `curl`, `wget`,
+//!    `sort`, `unzip`, `tar`, `mktemp`, `git clone` / `init` / `worktree add`, `git rm` / `mv`,
+//!    the working folder of a git command that changes the working tree and of `patch`, the
+//!    files of `sed -i` and `perl -i`, the start folders of a `find` that deletes or runs such
+//!    a command, and the same inside `sh -c '…'` (options before the script skipped),
+//!    `eval '…'`, and a here-document or here-string fed to a shell, `bash -` /
+//!    `bash /dev/stdin` or `. /dev/stdin`. Quoted characters are literal; braces are expanded
+//!    first (`{a,/b}` is `a` and `/b`); a glob is judged by its fixed folder and by what its
+//!    pattern can match below it ([`Sets::glob_write`]): vr-ide's config folder refused, a
+//!    `.claude` folder asked. The user's shell may set `dotglob`, `extglob` or `globstar`, so
+//!    a leading `.` may match the config folder, `**` spans folders and an extglob group
+//!    matches anything; for `.claude` a leading `.` counts when written, when the command
+//!    mentions `dotglob`, below the first part, or when a `.claude` entry lies right in the
+//!    folder. A program in [`REMOVES`] (remove, move, change permissions) is also refused on a
+//!    folder that holds the config folder (D-WS2-46); creating in or copying into such a
+//!    folder (`cp f ~/`, `touch`, `mkdir`, a recursive copy or an extract) is not. Relative
+//!    paths are read from the working folder and from every folder the command changes to;
+//!    the working folder's own characters are literal. Not seen: any other program's writes
+//!    (a build, `npm install`, `zip`, `awk -i inplace`, a script file, an interpreter's `-c`
+//!    code), the files named inside a patch, paths from variables other than `$HOME` /
+//!    `$PWD`, from `xargs`, from command output or piped into a shell, and a link inside a
+//!    writable folder that a glob matches. claude's own permission rules still apply to every
+//!    shell command. All of it is a guard rail: the state folder sessions may write holds
+//!    their own roots and settings files (D-WS2-38).
 //!
 //! A remote window's sessions run on the server and never get any of it (D131).
 
@@ -669,26 +678,37 @@ impl Sets {
         }
     }
 
-    /// The answer for a shell write to `p`, which may hold glob characters: its fixed folder
-    /// is judged as a write ([`Sets::write`]); then a config folder the pattern below that
-    /// folder can match (the folder itself, a path in it or one holding it) is refused, and a
-    /// pattern that can match a `.claude` folder is asked. A leading `.` is matched only by a
-    /// literal one unless `dotglob` (bash's default). `None`: a form could not be made.
-    fn glob_write(&self, p: &Path, dotglob: bool) -> Option<Decision> {
-        let (folder, pattern) = glob_split(p);
-        let forms = path_forms(&folder)?;
+    /// The answer for a shell write to `folder` and the glob `pattern` below it
+    /// ([`glob_split`]): the folder is judged as a write ([`Sets::write`]). A config folder
+    /// the pattern can name (the folder itself, a path in it or one holding it) is refused,
+    /// and so is, for a `removing` program, a plain path holding it (D-WS2-46). A pattern that
+    /// can match a `.claude` folder is asked. The user's shell may set `dotglob`, so a leading
+    /// `.` may match: always for the config folder, and for `.claude` when the command
+    /// mentions it (`command_dotglob`), the part is not the first, or a `.claude` entry lies
+    /// right below the folder. `None`: a form could not be made.
+    fn glob_write(
+        &self,
+        folder: &Path,
+        pattern: &Pattern,
+        removing: bool,
+        command_dotglob: bool,
+    ) -> Option<Decision> {
+        let forms = path_forms(folder)?;
         let d = self.write(&forms);
-        let parts = match pattern {
-            _ if matches!(d, Decision::Deny(_) | Decision::Outside(_)) => return Some(d),
-            Pattern::Plain => return Some(d),
+        if matches!(d, Decision::Deny(_) | Decision::Outside(_)) {
+            return Some(d);
+        }
+        let parts: Option<&Vec<Vec<u8>>> = match pattern {
+            Pattern::Plain => {
+                let holds = |o: &PathBuf| forms.iter().any(|f| o.starts_with(f));
+                return Some(if removing && self.own.iter().any(holds) {
+                    Decision::Deny(OWN)
+                } else {
+                    d
+                });
+            }
             Pattern::Any => None,
             Pattern::Parts(parts) => Some(parts),
-        };
-        let can = |pat: &[u8], name: &[u8]| glob_match(pat, name, dotglob);
-        let fits = |names: &[&[u8]]| {
-            parts
-                .as_ref()
-                .is_none_or(|ps| ps.iter().zip(names).all(|(p, n)| can(p.as_slice(), *n)))
         };
         let reaches = |o: &PathBuf| {
             forms.iter().any(|f| {
@@ -696,20 +716,48 @@ impl Sets {
                     return false;
                 };
                 let names: Vec<&[u8]> = rel.iter().map(OsStr::as_bytes).collect();
-                !names.is_empty() && fits(names.as_slice())
+                !names.is_empty() && parts.is_none_or(|ps| reach(ps, &names))
             })
+        };
+        let claude_below = || {
+            forms
+                .iter()
+                .any(|f| f.join(".claude").symlink_metadata().is_ok())
+        };
+        let claude = |i: usize, p: &[u8]| {
+            glob_match(p, b".claude", command_dotglob)
+                || (glob_match(p, b".claude", true) && (i > 0 || p == b"**" || claude_below()))
         };
         if self.own.iter().any(reaches) {
             Some(Decision::Deny(OWN))
-        } else if parts
-            .as_ref()
-            .is_none_or(|ps| ps.iter().any(|p| can(p.as_slice(), &b".claude"[..])))
+        } else if parts.is_none_or(|ps| ps.iter().enumerate().any(|(i, p)| claude(i, p.as_slice())))
         {
             Some(Decision::Ask(PROTECTED))
         } else {
             Some(d)
         }
     }
+}
+
+/// The glob parts `ps` below a folder can name a path at, in or holding the path `names` below
+/// it. A `**` part spans any number of components (`globstar`); a leading `.` may match (the
+/// user's shell may set `dotglob`).
+fn reach(ps: &[Vec<u8>], names: &[&[u8]]) -> bool {
+    // can[i][j]: the parts from `i` on can name a path at, in or holding `names[j..]`.
+    let (p, n) = (ps.len(), names.len());
+    let mut can = vec![vec![false; n + 1]; p + 1];
+    for i in (0..=p).rev() {
+        for j in (0..=n).rev() {
+            can[i][j] = if i == p || j == n {
+                true
+            } else if ps[i] == b"**" {
+                can[i + 1][j] || can[i][j + 1]
+            } else {
+                glob_match(&ps[i], names[j], true) && can[i + 1][j + 1]
+            };
+        }
+    }
+    can[0][0]
 }
 
 /// The answer for claude's PreToolUse `input` given the session's `roots` (`None`: the roots
@@ -761,14 +809,29 @@ fn shell(v: &Value, sets: &Sets) -> Decision {
             None => return Decision::Deny(BROKEN),
         },
     };
+    // The stand-ins for quoted characters must not come from the command itself.
+    if has_marks(cmd) {
+        return Decision::Deny(BROKEN);
+    }
     let mut parsed = Parsed::default();
     read_command(cmd, 0, &mut parsed);
     if parsed.writes.is_empty() {
         return Decision::Silent;
     }
+    // The home and working folders are literal text in a path: the shell never expands their
+    // glob or brace characters.
+    let literal_path = |p: &Path| p.to_str().map(|s| PathBuf::from(mark(s)));
     let home = std::env::var_os("HOME")
         .map(PathBuf::from)
-        .filter(|h| h.is_absolute());
+        .filter(|h| h.is_absolute())
+        .and_then(|h| literal_path(h.as_path()));
+    let cwd = match cwd {
+        Some(c) => match literal_path(c.as_path()) {
+            Some(c) => Some(c),
+            None => return Decision::Deny(BROKEN),
+        },
+        None => None,
+    };
     let exp = |w: &str| expand(w, home.as_deref(), cwd.as_deref());
     // Relative paths are read from the working folder and from every folder the command
     // changes to, in any order (code cannot tell which `cd` ran before which write).
@@ -791,34 +854,42 @@ fn shell(v: &Value, sets: &Sets) -> Decision {
     let dotglob = cmd.contains("dotglob") || cmd.contains("GLOBIGNORE");
     let mut ask = false;
     let mut count = 0;
-    for w in &parsed.writes {
-        // Brace expansion comes first in bash, before `~` and before the word is a path.
-        let mut words = Vec::new();
-        if !braces(w.as_str(), &mut words) {
-            return Decision::Deny(BROKEN);
-        }
-        for t in &words {
-            let t = exp(t.as_str());
-            if t.is_empty() || t == "-" || device(&t) {
-                continue;
-            }
-            let paths: Vec<PathBuf> = if t.starts_with('/') {
-                vec![PathBuf::from(&t)]
-            } else if bases.is_empty() {
+    for (list, removing) in [(&parsed.writes, false), (&parsed.removes, true)] {
+        for w in list {
+            // Brace expansion comes first in bash, before `~` and before the word is a path.
+            let mut words = Vec::new();
+            if !braces(w.as_str(), &mut words) {
                 return Decision::Deny(BROKEN);
-            } else {
-                bases.iter().map(|b| b.join(&t)).collect()
-            };
-            for p in paths {
-                count += 1;
-                if count > SHELL_PATHS_MAX {
-                    return Decision::Deny(BROKEN);
+            }
+            for t in &words {
+                let t = exp(t.as_str());
+                if t.is_empty() || t == "-" || device(&unmark(&t, false)) {
+                    continue;
                 }
-                match sets.glob_write(&p, dotglob) {
-                    None => return Decision::Deny(BROKEN),
-                    Some(Decision::Silent) => {}
-                    Some(Decision::Ask(_)) => ask = true,
-                    Some(refused) => return refused,
+                // Joined as text, then split at the first glob character: the stand-ins of the
+                // working folder keep its own characters literal.
+                let texts: Vec<String> = if t.starts_with('/') {
+                    vec![t.clone()]
+                } else if bases.is_empty() {
+                    return Decision::Deny(BROKEN);
+                } else {
+                    bases
+                        .iter()
+                        .map(|b| b.join(&t).to_string_lossy().into_owned())
+                        .collect()
+                };
+                for text in texts {
+                    count += 1;
+                    if count > SHELL_PATHS_MAX {
+                        return Decision::Deny(BROKEN);
+                    }
+                    let (folder, pattern) = glob_split(&text);
+                    match sets.glob_write(&folder, &pattern, removing, dotglob) {
+                        None => return Decision::Deny(BROKEN),
+                        Some(Decision::Silent) => {}
+                        Some(Decision::Ask(_)) => ask = true,
+                        Some(refused) => return refused,
+                    }
                 }
             }
         }
@@ -878,26 +949,28 @@ enum Pattern {
     Parts(Vec<Vec<u8>>),
 }
 
-/// The folder a glob `p` can match in and the pattern below it: its fixed folder (up to the
-/// first glob character), or `/` when the pattern can climb out of it.
-fn glob_split(p: &Path) -> (PathBuf, Pattern) {
-    let text = p.as_os_str().as_bytes();
-    let Some(i) = text.iter().position(|b| b"*?[{".contains(b)) else {
-        return (p.to_path_buf(), Pattern::Plain);
+/// The folder a shell path `text` ([`mark`]ed where literal) can match in and the pattern
+/// below it: its fixed folder (up to the first glob character that is not literal), or `/`
+/// when the pattern can climb out of it. The folder comes back plain, the pattern with its
+/// literal characters escaped for [`glob_match`].
+fn glob_split(text: &str) -> (PathBuf, Pattern) {
+    let b = text.as_bytes();
+    let Some(i) = b.iter().position(|c| b"*?[{(".contains(c)) else {
+        return (PathBuf::from(unmark(text, false)), Pattern::Plain);
     };
-    if text[i..].windows(2).any(|w| w == b"..") {
+    if b[i..].windows(2).any(|w| w == b"..") {
         return (PathBuf::from("/"), Pattern::Any);
     }
-    let cut = text[..i].iter().rposition(|b| *b == b'/').unwrap_or(0);
-    let parts = text[cut + 1..]
-        .split(|b| *b == b'/')
-        .filter(|c| !c.is_empty() && *c != b".")
-        .map(<[u8]>::to_vec)
+    let (fixed, rest) = match b[..i].iter().rposition(|c| *c == b'/') {
+        Some(cut) => (&text[..=cut], &text[cut + 1..]),
+        None => ("", text),
+    };
+    let parts = rest
+        .split('/')
+        .filter(|c| !c.is_empty() && *c != ".")
+        .map(|c| unmark(c, true).into_bytes())
         .collect();
-    (
-        PathBuf::from(OsStr::from_bytes(&text[..=cut])),
-        Pattern::Parts(parts),
-    )
+    (PathBuf::from(unmark(fixed, false)), Pattern::Parts(parts))
 }
 
 /// Bash's brace expansion of `w` into `out` (`a{b,c}d`, nested groups; a sequence such as
@@ -971,8 +1044,12 @@ fn sequence(inner: &str) -> bool {
 
 /// Bash's match of one path component `name` against the glob `pat` (`*`, `?`, `[…]`, `\`);
 /// a leading `.` of `name` is matched only by a literal `.` unless `dotglob`. A character
-/// class (`[[:alpha:]]`) matches any character, so the hook errs towards matching.
+/// class (`[[:alpha:]]`) matches any character and a pattern with an extglob or zsh group
+/// (`@(…)`, `!(…)`) matches any name, so the hook errs towards matching.
 fn glob_match(pat: &[u8], name: &[u8], dotglob: bool) -> bool {
+    if pat.contains(&b'(') {
+        return true;
+    }
     if !dotglob && name.first() == Some(&b'.') && !matches!(pat, [b'.', ..] | [b'\\', b'.', ..]) {
         return false;
     }
@@ -1051,11 +1128,58 @@ fn class(pat: &[u8], c: u8) -> Option<(bool, usize)> {
 // ---- what a shell command writes ----------------------------------------------------------------
 
 /// What the hook reads from a shell command: the words it writes to and the folders it changes
-/// to, both as written.
+/// to, both as written ([`mark`]ed where quoted).
 #[derive(Debug, Default)]
 struct Parsed {
     writes: Vec<String>,
+    /// The words of the writes that remove, move or change the permissions of what they name:
+    /// a folder holding vr-ide's config folder is refused for them (D-WS2-46).
+    removes: Vec<String>,
     dirs: Vec<String>,
+}
+
+/// Characters that mean something to brace expansion or a glob; quoted, they are kept as a
+/// private-use stand-in ([`mark`]) so they stay literal.
+const SPECIAL: &str = "*?[]{},\\()|";
+/// The first of the private-use stand-ins: `MARK + c` stands for the quoted ASCII `c`.
+const MARK: u32 = 0xE000;
+
+/// `c` as a literal: its stand-in when it is one of [`SPECIAL`].
+fn literal(c: char) -> char {
+    if SPECIAL.contains(c) {
+        char::from_u32(MARK + c as u32).unwrap_or(c)
+    } else {
+        c
+    }
+}
+
+/// Every [`SPECIAL`] character of `s` made literal (a path the shell does not expand).
+fn mark(s: &str) -> String {
+    s.chars().map(literal).collect()
+}
+
+/// `s` with its stand-ins turned back: into the plain character, or with `escape` into a
+/// backslash and the character (literal in a glob pattern).
+fn unmark(s: &str, escape: bool) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match u32::from(c).checked_sub(MARK).filter(|d| *d < 0x80) {
+            Some(d) => {
+                if escape {
+                    out.push('\\');
+                }
+                out.push(char::from(d as u8));
+            }
+            None => out.push(c),
+        }
+    }
+    out
+}
+
+/// `s` holds a stand-in character itself (from the command text, not from [`mark`]).
+fn has_marks(s: &str) -> bool {
+    s.chars()
+        .any(|c| (MARK..MARK + 0x80).contains(&u32::from(c)))
 }
 
 /// A piece of a command.
@@ -1105,7 +1229,7 @@ impl Lexer {
         let w = std::mem::take(&mut self.cur);
         (self.started, self.quoted) = (false, false);
         if let Some(strip) = self.delim_next.take() {
-            self.heres.push((w.clone(), strip));
+            self.heres.push((unmark(&w, false), strip));
         }
         self.toks.push(Tok::Word(w));
     }
@@ -1137,7 +1261,7 @@ fn tokens(cmd: &str) -> (Vec<Tok>, Vec<String>) {
                     if d == '\'' {
                         break;
                     }
-                    lx.cur.push(d);
+                    lx.cur.push(literal(d));
                 }
             }
             '"' => {
@@ -1148,14 +1272,14 @@ fn tokens(cmd: &str) -> (Vec<Tok>, Vec<String>) {
                         '\\' => match chars.peek() {
                             Some(&e) if matches!(e, '"' | '\\' | '$' | '`') => {
                                 chars.next();
-                                lx.cur.push(e);
+                                lx.cur.push(literal(e));
                             }
                             Some('\n') => {
                                 chars.next();
                             }
-                            _ => lx.cur.push('\\'),
+                            _ => lx.cur.push(literal('\\')),
                         },
-                        _ => lx.cur.push(d),
+                        _ => lx.cur.push(literal(d)),
                     }
                 }
             }
@@ -1164,7 +1288,30 @@ fn tokens(cmd: &str) -> (Vec<Tok>, Vec<String>) {
                     && e != '\n'
                 {
                     (lx.started, lx.quoted) = (true, true);
-                    lx.cur.push(e);
+                    lx.cur.push(literal(e));
+                }
+            }
+            // An extglob or zsh group right after a word's text (`.cl@(aude)`, `!(x)`): part
+            // of the word, a glob that can match anything ([`glob_match`]). Not after `$`
+            // (`$(…)`) or `=` (an array).
+            '(' if lx
+                .cur
+                .chars()
+                .last()
+                .is_some_and(|l| l.is_alphanumeric() || "@!+?*._-/~]".contains(l)) =>
+            {
+                lx.cur.push('(');
+                let mut depth = 1u32;
+                for d in chars.by_ref() {
+                    lx.cur.push(d);
+                    match d {
+                        '(' => depth += 1,
+                        ')' => depth -= 1,
+                        _ => {}
+                    }
+                    if depth == 0 {
+                        break;
+                    }
                 }
             }
             '#' if !lx.started => while chars.next_if(|d| *d != '\n').is_some() {},
@@ -1265,7 +1412,7 @@ fn read_command(cmd: &str, depth: u8, out: &mut Parsed) {
                     if *r == Redir::Out || (*r == Redir::OutDup && !fd) {
                         out.writes.push(w.clone());
                     } else if *r == Redir::Str {
-                        strings.push(w.clone());
+                        strings.push(unmark(w, false));
                     }
                     i += 1;
                 }
@@ -1295,6 +1442,31 @@ const WRAPPERS: [&str; 12] = [
 const WRAPPER_VALUES: [&str; 20] = [
     "-u", "-g", "-n", "-C", "-D", "-p", "-U", "-s", "-k", "-I", "-P", "-d", "-a", "-L", "-o", "-e",
     "-E", "-h", "-t", "-S",
+];
+/// Of [`CHANGES_ARGS`], those that remove, move or change the permissions of a path: a folder
+/// holding vr-ide's config folder is refused for them (D-WS2-46).
+const REMOVES: [&str; 21] = [
+    "rm",
+    "rmdir",
+    "shred",
+    "rename",
+    "mv",
+    "chmod",
+    "chown",
+    "chgrp",
+    "chattr",
+    "setfacl",
+    "remove-item",
+    "ri",
+    "del",
+    "erase",
+    "rd",
+    "move-item",
+    "mi",
+    "move",
+    "rename-item",
+    "ren",
+    "rni",
 ];
 /// Programs that change every path they are given (PowerShell's cmdlets and aliases too).
 const CHANGES_ARGS: [&str; 44] = [
@@ -1484,6 +1656,10 @@ fn writes_of(prog: &str, args: &[String], depth: u8, out: &mut Parsed) -> bool {
         p if CHANGES_ARGS.contains(&p) => {
             w.extend(plain(args, &[]).into_iter().cloned());
             w.extend(values(args, &["--target-directory"]));
+            if REMOVES.contains(&p) {
+                out.removes.extend(plain(args, &[]).into_iter().cloned());
+                out.removes.extend(values(args, &["--target-directory"]));
+            }
         }
         p if COPIES_TO.contains(&p) => {
             let all = plain(args, &[]);
@@ -1494,7 +1670,13 @@ fn writes_of(prog: &str, args: &[String], depth: u8, out: &mut Parsed) -> bool {
                 a.eq_ignore_ascii_case("--symbolic")
                     || cluster(a, false).is_some_and(|c| c.contains('s'))
             });
-            if matches!(p, "ln" | "link") && !symbolic {
+            // `cp -l` / `--link` makes hard links too.
+            let cp_link = p == "cp"
+                && args.iter().any(|a| {
+                    a.eq_ignore_ascii_case("--link")
+                        || cluster(a, false).is_some_and(|c| c.contains('l'))
+                });
+            if (matches!(p, "ln" | "link") && !symbolic) || cp_link {
                 w.extend(all.iter().map(|a| a.to_string()));
             }
             if p == "install" && args.iter().any(|a| a == "-d" || a == "--directory") {
@@ -1698,38 +1880,66 @@ fn writes_of(prog: &str, args: &[String], depth: u8, out: &mut Parsed) -> bool {
             if !dir.is_empty() {
                 w.extend(dir);
             } else if template.is_empty() || in_tmp {
-                w.push(tmp);
+                w.push(mark(&tmp));
             } else {
                 w.extend(template.into_iter().cloned());
             }
         }
         p if SHELLS.contains(&p) => {
+            // With `-c` the script is the first word after it that is no option (`-e`,
+            // `-o pipefail`, one `--`).
             let script = args
                 .iter()
-                .position(|a| cluster(a, false).is_some_and(|c| c.ends_with('c')))
-                .and_then(|i| match args.get(i + 1) {
-                    Some(end) if end == "--" => args.get(i + 2),
-                    s => s,
+                .position(|a| cluster(a, false).is_some_and(|c| c.contains('c')))
+                .and_then(|i| {
+                    let mut j = i + 1;
+                    while let Some(a) = args.get(j) {
+                        if a == "--" {
+                            return args.get(j + 1);
+                        } else if a == "-o" || a == "+o" {
+                            j += 2;
+                        } else if a.len() > 1 && (a.starts_with('-') || a.starts_with('+')) {
+                            j += 1;
+                        } else {
+                            return Some(a);
+                        }
+                    }
+                    None
                 });
             return match script {
                 Some(s) => {
                     if depth < NEST_MAX {
-                        read_command(s, depth + 1, out);
+                        read_command(&unmark(s, false), depth + 1, out);
                     }
                     false
                 }
-                None => plain(args, &["-o", "-O"]).is_empty(),
+                None => {
+                    args.iter()
+                        .any(|a| cluster(a, false).is_some_and(|c| c.contains('s')))
+                        || plain(args, &["-o", "-O", "+o", "+O"])
+                            .first()
+                            .is_none_or(|f| reads_stdin(f))
+                }
             };
+        }
+        // `. /dev/stdin <<< '…'` runs its input as a script.
+        "." | "source" => {
+            return plain(args, &[]).first().is_some_and(|f| reads_stdin(f));
         }
         "eval" if depth < NEST_MAX => {
             let text: Vec<&str> = plain(args, &[]).into_iter().map(String::as_str).collect();
-            read_command(&text.join(" "), depth + 1, out);
+            read_command(&unmark(&text.join(" "), false), depth + 1, out);
         }
         _ => {}
     }
     // `-C <dir>` / `--directory=<dir>` (git, make, tar) works in that folder.
     out.dirs.extend(values(args, &["-C", "--directory"]));
     false
+}
+
+/// `f` names the standard input: a shell given it runs what it reads there.
+fn reads_stdin(f: &str) -> bool {
+    matches!(f, "-" | "/dev/stdin" | "/dev/fd/0" | "/proc/self/fd/0")
 }
 
 /// The file an edit tool changes, absolute. `None`: the input does not have the shape claude

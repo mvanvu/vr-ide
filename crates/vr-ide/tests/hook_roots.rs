@@ -818,7 +818,6 @@ fn a_glob_is_judged_by_every_path_it_can_match() {
     for cmd in [
         "rm -rf .worktrees/*".to_string(),
         "rm docs/*.md".to_string(),
-        "rm -rf *".to_string(),
         "touch docs/x{1..3}.md".to_string(),
         format!("rm -rf {xs}/.worktrees/*"),
         format!("ls {ys}/*"),
@@ -853,12 +852,67 @@ fn a_glob_is_judged_by_every_path_it_can_match() {
         "echo x > .config/vr-id?/settings.toml".to_string(),
         "rm -rf .config/*".to_string(),
         "rm -rf .c*".to_string(),
+        // The user's shell may set `dotglob`.
+        "rm -rf *".to_string(),
         format!("ln {cs}/settings.toml s"),
         format!("bash <<< 'rm -rf {ys}/b'"),
         format!("bash -c -- 'rm -rf {ys}/b'"),
     ] {
         let out = hook(&base, &roots, &bash(&cmd));
         assert_eq!(out.status.code(), Some(2), "{cmd}: {out:?}");
+    }
+}
+
+/// Round-3 findings 1 and 5 through the real binary: a session started in a folder whose name
+/// holds glob and brace characters writes there through the shell like anywhere else; with
+/// home writable, removing, moving or changing the permissions of a folder holding vr-ide's
+/// config folder is refused (D-WS2-46), creating in or copying into it is not.
+#[test]
+fn the_real_hook_takes_a_folder_name_literally_and_guards_the_config_parents() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().canonicalize().unwrap();
+    let w = home.join("app[v2]{x,y}*");
+    let config = home.join(".config/vr-ide");
+    for d in [&w, &config] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let roots = home.join("s.roots");
+    std::fs::write(
+        &roots,
+        format!(
+            "vr-ide-roots 1\n+{}\n+{}\n={}\nend\n",
+            w.display(),
+            home.display(),
+            config.display()
+        ),
+    )
+    .unwrap();
+    let bash = |cmd: &str| {
+        json!({ "tool_name": "Bash", "tool_input": { "command": cmd }, "cwd": w }).to_string()
+    };
+    let ws = w.display();
+    for cmd in [
+        "echo x > out.txt".to_string(),
+        "git commit -m x".to_string(),
+        "rm *.o".to_string(),
+        format!("echo x > \"{ws}/f\""),
+        "cp out.txt ~/".to_string(),
+        "mkdir -p ~/.config/other".to_string(),
+    ] {
+        let out = hook(&home, &roots, &bash(&cmd));
+        assert_eq!(out.status.code(), Some(0), "{cmd}: {out:?}");
+        assert!(
+            out.stdout.is_empty() && out.stderr.is_empty(),
+            "{cmd}: {out:?}"
+        );
+    }
+    for cmd in ["rm -rf ~/.config", "mv ~/.config ~/x", "chmod -R 000 ~"] {
+        let out = hook(&home, &roots, &bash(cmd));
+        assert_eq!(out.status.code(), Some(2), "{cmd}: {out:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("own settings folder"),
+            "{cmd}"
+        );
     }
 }
 
