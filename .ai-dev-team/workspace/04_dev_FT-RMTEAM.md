@@ -1,6 +1,6 @@
 # FT-RMTEAM Remove the ai-dev-team feature and the team monitor (D-WS2-47)
 
-Status: **DONE (fix round 1)** — review F1-F6 fixed on master 0861e99 + working tree; `cargo check --workspace --all-targets` and `cargo clippy --workspace --all-targets -- -D warnings` exit 0, `cargo test -p vr-ide --lib -- team_data slash_tests` 87 passed / 0 failed (see `## Fix round 1`). Not run here (outside D-WS2-50's allowed filter, for the gate): `ai::spawn::tests::path_and_env_are_cleaned` (F6), place_audit_tests, the rest of the gate list below.
+Status: **DONE (fix round 2)** — on 6009c19: R1-1 (move aside before the drain, leftover asides) and R1-2 (README, D-WS2-51) fixed, ai_switch_tests.rs blank line formatted; `cargo test -p vr-ide --lib -- team_data` 22 passed / 0 failed, `cargo clippy --workspace --all-targets -- -D warnings` exit 0 (see `## Fix round 2`). Round 1: review F1-F6 fixed on master 0861e99 + working tree; `cargo check --workspace --all-targets` and `cargo clippy --workspace --all-targets -- -D warnings` exit 0, `cargo test -p vr-ide --lib -- team_data slash_tests` 87 passed / 0 failed (see `## Fix round 1`). Not run here (outside D-WS2-50's allowed filter, for the gate): `ai::spawn::tests::path_and_env_are_cleaned` (F6), place_audit_tests, the rest of the gate list below.
 
 ## Progress
 - read: brief, decisions D-WS2-47; surveyed orch/, ai/ team files, monitor, vr-git-write
@@ -223,16 +223,53 @@ team_data tests (18, all ok in test6): removes_exactly_the_team_folders_and_keep
 - No new dependency: `rustix` (fs feature) and `tracing` were already dependencies of vr-ide.
 - Not covered by a run here: F6 test and the gate list (place_audit_tests lists team_data.rs as a local-state file; no new `state_dir` call added in it).
 
+## Fix round 2
+Base 6009c19. Findings: review_FT-RMTEAM.md `## Round 1` R1-1 [blocker], R1-2 [minor] (D-WS2-51). Scratch: qa-artifacts/FT-RMTEAM/fix2/.
+
+### Progress
+- read: review Round 1, D-WS2-51, team_data.rs (6009c19), fsx::aside / drain / rename_noreplace
+- pre-edit copies: fix2/pre/{team_data.rs, README.md}
+- design: own aside rename (not `fsx::aside`: that one lists the folder in Disk Cleanup's trash list, whose `finish_pending` drains it without the in-use check)
+- coordinator item: `rustfmt --edition 2024 crates/vr-ide/src/ai_switch_tests.rs` (copy fix2/pre/ai_switch_tests.rs); `git diff` shows only the stray blank line before `/// Session \`i\` shows its limit line…` (line 182 of HEAD) removed
+- code: team_data.rs (aside rename, leftover asides, `Outcome::Removed(Vec<String>)`, `run_with` test seam, 4 new tests); README Dev team paragraph (R1-2 + aside); capabilities.md line. Two call sites switched to `.as_str()` with one `sed -i` (mechanical; every other edit with Edit)
+- test1 green 22/0; test2 red (mutations); restored, cmp ok; test3 green 22/0 + clippy rc=0; rustfmt --check clean
+
+### Per finding
+**R1-1 [blocker] fixed** — crates/vr-ide/src/team_data.rs. With the team lock held and the scan saying nothing uses them, each present folder is renamed in one step inside the state folder (`move_aside`: `renameat2(RENAME_NOREPLACE)`, falling back to a checked-free `renameat` where the file system has no NOREPLACE) to `<name>.removing-<pid>-<16 hex>` (`ASIDE_MARK`); the moved inode is checked to be the one seen (dev/ino); only then the aside paths are drained, the lock fd held until every drain ended. `.lock` moves with the folder, so an older window that starts a tab afterwards creates a new `team` (new lock inode, new snapshot) that nothing here touches; a later start removes it once unused. Leftover asides (`team.removing-*`, `ai-run-log.removing-*`, exact prefix) are found by one `read_dir` of the state folder at every start and go through the same checks (not a link, a folder, this uid; scan complete; not in use) before they are drained where they are. A rename that finds the name gone (another vr-ide moved it first) counts as gone. Not `fsx::aside`: it lists the folder in Disk Cleanup's trash list, whose `finish_pending` would drain it without the in-use check.
+- red→green (test2, mutations from copy fix2/team_data.green.rs: M1 no rename, M2 no leftover lookup; restored with cp, `cmp` → `restored-cmp-ok`): `a_window_starting_a_tab_during_the_removal_keeps_its_new_folder` FAILED (`team_data.rs:757 … both folders are moved aside before anything is emptied; left: 0`), `an_aside_folder_a_quit_left_is_removed_at_the_next_start` FAILED (`left: Nothing`), `an_aside_folder_in_use_is_kept` FAILED, `a_linked_aside_folder_is_refused` FAILED (:837); test3: 22 passed, 0 failed. The writer test failed at its first assertion (asides exist when the writer runs); its "new folder survives" assertions were not separately proven red.
+**R1-2 [minor] fixed (D-WS2-51, README only)** — README "Dev team": the data stays, without a notice, while vr-ide cannot read all processes in `/proc` (a process the kernel hides, or `/proc` unreadable); also says each folder is renamed `<name>.removing-…` first and a renamed folder left by a quit goes at a later start. No code change for R1-2.
+**Coordinator item** — crates/vr-ide/src/ai_switch_tests.rs: rustfmt removed only the stray blank line at 182 (`git diff` checked).
+
+### Files changed (round 2)
+crates/vr-ide/src/team_data.rs, crates/vr-ide/src/ai_switch_tests.rs (blank line), README.md, .ai-dev-team/capabilities.md.
+
+### Commands (trimmed; full logs in qa-artifacts/FT-RMTEAM/fix2/)
+```
+test1.txt       cargo test -p vr-ide --lib -- team_data   test result: ok. 22 passed; 0 failed; … rc=0
+test2-red.txt   (M1 + M2)                                   18 passed; 4 failed; rc=101
+test3-green.txt cargo test -p vr-ide --lib -- team_data   test result: ok. 22 passed; 0 failed; … rc=0 (no leftover process)
+clippy.txt      cargo clippy --workspace --all-targets -- -D warnings   Finished … rc=0
+rustfmt --edition 2024 --check team_data.rs ai_switch_tests.rs → clean
+```
+
+### New states (round 2)
+- **Aside folder `<name>.removing-<pid>-<n>`**. Quit between the rename and the end of the drain: the aside stays; the next start drains it after the same lock-free/scan/in-use checks (test). Error halfway: `Failed` notice, the aside stays, retried. Second window at once: the team lock makes it `Kept`; for `ai-run-log` (no lock) the second rename gets ENOENT → gone, not a failure. Concurrent writer: an older window making `team/…` after the rename gets a new folder that survives (test); an older launcher that opened the old `team` before the rename finds the held lock inode and gets busy after its 2 s. Input changing: the moved inode is checked against the one seen, and the drain checks it again (dev/ino, mount, owner). A name already taken: NOREPLACE fails with EEXIST, another fresh name is tried (4 tries). A link or a non-folder with an aside name: refused with a notice (test), never followed.
+- Residual: a launcher that opened the old `team` folder fd before the rename and calls `openat(".lock", O_CREAT)` only after the drain unlinked the old `.lock` would lock a new file inside the aside folder; the older code opens the lock right after the folder, so this needs it to stall for the whole scan and rename. Not covered by a test.
+
+### Self-review (round 2)
+- Rename stays inside the state folder (same file system, one directory fd opened `O_DIRECTORY|O_NOFOLLOW`), never replaces an entry, and the leftover pattern is an exact `<removed name>.removing-` prefix (test keeps `team.removing` and `teamwork.removing-1-1`).
+- The notice lists `team` / `ai-run-log` for folders moved now and the aside name for a leftover.
+
 ## Rule compliance
 | Rule | Status | Evidence |
 |---|---|---|
 | AC-1 | pass | /team gone from code and tests: slash_tests leftovers fixed (F3, red in test3, green in test6); `grep -rn '"/team\b\|"/team \|/team \['` over crates → 0 hits; earlier zero-reference greps (developers 3-4) |
-| AC-2 | pass | README "Dev team" paragraph matches round-1 behaviour (removal when unused, later start retries, notice only for a removal or failure); capabilities.md line updated |
-| AC-3 | pass | team_data.rs: exactly `<state>/team` + `<state>/ai-run-log`, accounts and siblings kept (test removes_exactly_…), no link followed (3 link tests), not while in use (lock + procscan tests), every start until gone (every_start_… test); 18 tests green (test6) |
-| AC-4 | pass | check + clippy exit 0 on the workspace (all targets); team_data + slash_tests 87/0 (test6); the remaining gate list is for the gate (D-WS2-50) |
-| BASE-1 | pass | round-1 diff only: team_data.rs, app.rs, event_loop.rs, main.rs, slash_tests.rs, 2 slash snapshots, ai/spawn.rs, README.md, capabilities.md (`git status --short`); no GATE-FIX-1 file edited |
+| AC-2 | pass | README "Dev team" paragraph matches round-2 behaviour (removal when unused; incomplete /proc read keeps the data without a notice, D-WS2-51; rename aside first; later start retries); capabilities.md line updated |
+| AC-3 | pass | team_data.rs: exactly `<state>/team` + `<state>/ai-run-log` (+ their own `.removing-` asides), accounts and siblings kept (removes_exactly_…, aside-pattern test keeps `team.removing`, `teamwork.removing-1-1`), no link followed (4 link tests), not while in use (lock + procscan tests), moved aside before the drain so a concurrent older window's new folder survives (a_window_starting_a_tab_during_the_removal_…); 22 tests green (fix2/test3-green.txt) |
+| AC-4 | pass | round 2: clippy exit 0 on the workspace (all targets), team_data 22/0; round 1: team_data + slash_tests 87/0; the remaining gate list is for the gate (D-WS2-50) |
+| BASE-1 | pass | round-2 diff only: team_data.rs, README.md, capabilities.md, and ai_switch_tests.rs (the one blank line the coordinator asked for); round 1: team_data.rs, app.rs, event_loop.rs, main.rs, slash_tests.rs, 2 slash snapshots, ai/spawn.rs (`git status --short`) |
 | BASE-2 | pass | no external contract: `team_data` API is internal (callers main.rs, event_loop.rs only; grep `team_data::`); `internal_vars` signature unchanged |
-| BASE-3 | pass | per finding red→green above: test3/test4/test5 FAILED under mutations, test6 green; F6 compiled, its run is for the gate (not in the allowed filter) |
+| BASE-3 | pass | round 2: fix2/test2-red.txt 4 new tests FAILED under M1/M2, test3 green; round 1: per finding red→green above: test3/test4/test5 FAILED under mutations, test6 green; F6 compiled, its run is for the gate (not in the allowed filter) |
 | BASE-4 | pass | trimmed outputs in `### Commands`; full logs qa-artifacts/FT-RMTEAM/fix1/*.txt |
 | BASE-5 | pass | every cargo command through `$TEAM_BIN/run-heavy.sh` with the brief's CARGO_TARGET_DIR |
 | BASE-6 | pass | English; comments say why (own lock fd, gone counts as removed, the shell waiting in `read`); no bug history in code |
@@ -267,7 +304,7 @@ team_data tests (18, all ok in test6): removes_exactly_the_team_folders_and_keep
 | BASE-35 | n-a | no USER pack in this brief |
 | BASE-36 | n-a | no app scope change |
 | BASE-37 | n-a | not replayed on the running app: the brief forbids touching the real state folder; replayed in tempdirs with real processes and the real /proc (two live tests) |
-| BASE-38 | pass | rustfmt --edition 2024 only on team_data.rs; --check on the other changed files |
+| BASE-38 | pass | rustfmt --edition 2024 only on team_data.rs (rounds 1-2) and ai_switch_tests.rs (round 2, coordinator's item; diff = one blank line); --check on the other changed files |
 | BASE-39 | n-a | no schema |
 | BASE-40 | n-a | no outward write |
 | BASE-41 | n-a | no credential |
@@ -275,15 +312,15 @@ team_data tests (18, all ok in test6): removes_exactly_the_team_folders_and_keep
 | BASE-43 | n-a | no access rule |
 | BASE-44 | n-a | no client fake adapter |
 | BASE-45 | n-a | ACs from the board row and review; spec text is the leader's |
-| BASE-46 | pass | after the last red run only the restore by cp (cmp identical); test6 + clippy ran on the final code |
+| BASE-46 | pass | after the last red run only the restore by cp (cmp identical); round 2: test3-green + clippy ran on the final code (round 1: test6 + clippy) |
 | BASE-47 | pass | readers of the changed values: `team_data::Outcome` read only by `team_data::notify`; `App.team_data` only by `team_data::tick` (grep `team_data` in crates/vr-ide/src: team_data.rs, app.rs, event_loop.rs, main.rs, lib.rs, place_audit_tests.rs file list) |
 | BASE-48 | pass | flock semantics proven by a real held shared lock (a_held_team_lock_…), /proc by real child processes, not assumed |
 | BASE-49 | n-a | no external tool behaviour learned from help text |
 | BASE-50 | n-a | not a verifier |
-| BASE-51 | pass | mutations from copies fix1/mut/{team_data.green.rs, team_data.green2.rs, slash_tests.green.rs}; restored with cp, `cmp` → `restored-cmp-ok` (3 times) |
+| BASE-51 | pass | mutations from copies fix1/mut/{team_data.green.rs, team_data.green2.rs, slash_tests.green.rs}; restored with cp, `cmp` → `restored-cmp-ok` (3 times); round 2 from fix2/team_data.green.rs, `restored-cmp-ok` |
 | BASE-52 | n-a | no request closed by a decision |
 | BASE-53 | pass | the stored "done" marker is gone (F2): every start reads the disk afresh; a leftover marker is removed |
-| BASE-54 | pass | scratch only in qa-artifacts/FT-RMTEAM/fix1/; build output in the brief's qa-artifacts/GATE/target |
+| BASE-54 | pass | scratch only in qa-artifacts/FT-RMTEAM/fix1/ and fix2/; build output in the brief's qa-artifacts/GATE/target |
 | BASE-55 | pass | the one screen change (slash palette one row shorter without `/team`) is covered by the project's screen test `render_slash_mode` with its updated snapshots |
 | COST-1 | pass | cargo through run-heavy.sh |
 | COST-2 | n-a | no UI check in a browser |
@@ -292,7 +329,7 @@ team_data tests (18, all ok in test6): removes_exactly_the_team_folders_and_keep
 | COST-5 | n-a | no browser |
 | COST-6 | n-a | no browser |
 | COST-7 | n-a | no audit |
-| COST-8 | pass | Edit tool for every edit (notes included); team_data.rs written whole once |
+| COST-8 | pass | Edit tool for the edits (notes included); team_data.rs written whole once in round 1; round 2: one mechanical `sed -i` turned two rename call arguments into `.as_str()` (recorded in Progress), everything else with Edit |
 | COST-9 | pass | nothing left running: all background tasks completed; test children killed by handle; no leftover after test3-6 |
 | COST-10 | pass | `grep -rln "team_data\|internal_vars"` over src/tests: team_data.rs (run), place_audit_tests.rs and ai::spawn tests listed for the gate (outside the allowed filter) |
 | COST-11 | n-a | no e2e |

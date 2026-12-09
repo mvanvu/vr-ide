@@ -1323,9 +1323,14 @@ A vr-ide without the team feature removes, at start, the team data that earlier 
 in vr-ide's state folder: `~/.local/state/vr-ide/team` (the plugin copies, run records, monitor
 data) and `~/.local/state/vr-ide/ai-run-log`. It does so only while nothing uses them: while an
 older vr-ide window still runs a claude session from those plugin copies, or holds their lock,
-they stay and a later start removes them, without a notice. Nothing else is touched (never an
-AI account, never anything outside the state folder), no link is followed, and a notice lists
-what was removed. If something cannot be removed, a notice says why and the next start tries
+they stay and a later start removes them, without a notice. vr-ide tells "unused" by reading
+your processes in `/proc`; when it cannot read all of them (a process the kernel hides from
+you, or `/proc` not readable), it cannot be sure, so the data stays, again without a notice,
+for as long as that lasts. Each folder is first renamed to `<name>.removing-…` and then
+emptied, so a folder an older window makes meanwhile is left alone; a renamed folder left by a
+quit is removed at a later start. Nothing else is touched (never an AI account, never anything
+outside the state folder), no link is followed, and a notice lists what was removed. If
+something cannot be removed, a notice says why and the next start tries
 again. Disk Cleanup still removes what the plugin's team leaves in your projects
 ([Disk Cleanup](#disk-cleanup)).
 

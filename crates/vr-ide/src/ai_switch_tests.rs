@@ -179,7 +179,6 @@ impl Env {
         self.step(1100);
     }
 
-
     /// Session `i` shows its limit line for a quiet second: the limit event.
     fn limit(&mut self, i: usize) {
         let before = self.app.ai.sessions[i]

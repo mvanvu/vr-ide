@@ -16,6 +16,12 @@
 //! - **Every start.** There is no "done" mark: an older window can write these folders again
 //!   after a removal, so every start removes what is there when nothing uses it (cheap once the
 //!   folders are gone). Only a start that removed something shows a notice.
+//! - **Moved aside first.** With the lock held and nothing using them, each folder is renamed
+//!   in one step to `<name>.removing-<pid>-<n>` ([`ASIDE_MARK`]) in the state folder, and only
+//!   that aside folder is emptied, the lock fd kept open until the end. The lock file goes with
+//!   the folder, so an older window that starts a tab meanwhile makes a new `team` of its own,
+//!   which the removal never touches (a later start removes it once unused). An aside folder a
+//!   quit left behind is removed by a later start, under the same rules.
 //! - **How.** Never through a link: a state folder or a listed name that is a link (or not a
 //!   folder) is refused and left as it is. A folder is emptied by the Disk Cleanup drainer
 //!   ([`fsx::drain`]): no recursion, no link followed, never another file system or mount, only
@@ -29,7 +35,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
-use rustix::fs::{FlockOperation, Mode, OFlags};
+use rustix::fs::{AtFlags, FlockOperation, Mode, OFlags, RenameFlags};
 use rustix::io::Errno;
 
 use crate::app::App;
@@ -44,6 +50,9 @@ pub const REMOVED: [&str; 2] = ["team", "ai-run-log"];
 /// while their own cleanup removed snapshots.
 pub const LOCK_NAME: &str = ".lock";
 
+/// Between a name of [`REMOVED`] and `<pid>-<n>`: the name a folder is moved aside to.
+pub const ASIDE_MARK: &str = ".removing-";
+
 /// A "removed once" mark an earlier build of this removal wrote; dropped when seen.
 const OLD_MARKER: &str = "team-data-removed";
 
@@ -52,8 +61,9 @@ const OLD_MARKER: &str = "team-data-removed";
 pub enum Outcome {
     /// None of the folders is there (or there is no state folder yet).
     Nothing,
-    /// Removed now: the folders that were there and are gone.
-    Removed(Vec<&'static str>),
+    /// Removed now: the names in the state folder that were there and are gone (a folder of
+    /// [`REMOVED`], or an aside folder an earlier start left).
+    Removed(Vec<String>),
     /// Left for a later start without a notice: the team lock is held, something uses a
     /// folder, or `/proc` could not be read in full. The text says which, for the log.
     Kept(String),
@@ -61,18 +71,136 @@ pub enum Outcome {
     Failed(String),
 }
 
-/// One folder of [`REMOVED`] that is there, checked: a folder of this user, not a link.
+/// One folder of [`REMOVED`] (or an aside folder of one) that is there, checked: a folder of
+/// this user, not a link.
 struct Present {
-    name: &'static str,
+    name: String,
     path: PathBuf,
     dev: u64,
     ino: u64,
+    /// Already moved aside by an earlier start: drained where it is.
+    aside: bool,
+}
+
+/// Checks `name` in `state`: `Ok(None)` when it is not there.
+fn checked(state: &Path, name: &str, aside: bool) -> Result<Option<Present>, String> {
+    let path = state.join(name);
+    let m = match std::fs::symlink_metadata(&path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    };
+    if m.file_type().is_symlink() {
+        Err(format!("{} is a link (not followed)", path.display()))
+    } else if !m.file_type().is_dir() {
+        Err(format!("{} is not a folder", path.display()))
+    } else if m.uid() != fsx::euid() {
+        Err(format!("{} belongs to another user", path.display()))
+    } else {
+        Ok(Some(Present {
+            name: name.to_string(),
+            path,
+            dev: m.dev(),
+            ino: m.ino(),
+            aside,
+        }))
+    }
+}
+
+/// The names in `state` of aside folders an earlier start left (`<removed name>.removing-…`).
+fn aside_names(state: &Path) -> io::Result<Vec<String>> {
+    let mut out = Vec::new();
+    for entry in std::fs::read_dir(state)? {
+        let name = entry?.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if REMOVED.iter().any(|r| {
+            name.strip_prefix(r)
+                .is_some_and(|rest| rest.starts_with(ASIDE_MARK))
+        }) {
+            out.push(name.to_string());
+        }
+    }
+    out.sort();
+    Ok(out)
+}
+
+/// Moves `p` aside within `state` in one rename that never replaces anything. `Ok(None)`: it
+/// is gone already (another vr-ide starting at the same time moved it first).
+fn move_aside(state: &Path, p: &Present) -> Result<Option<PathBuf>, String> {
+    let dir = rustix::fs::open(
+        state,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| format!("{}: {e}", state.display()))?;
+    for _ in 0..4 {
+        let to = format!(
+            "{}{ASIDE_MARK}{}-{:016x}",
+            p.name,
+            std::process::id(),
+            fresh()
+        );
+        let moved = match rustix::fs::renameat_with(
+            &dir,
+            p.name.as_str(),
+            &dir,
+            to.as_str(),
+            RenameFlags::NOREPLACE,
+        ) {
+            // No RENAME_NOREPLACE on this file system: the fresh name is checked to be free.
+            Err(Errno::INVAL | Errno::NOSYS) => {
+                match rustix::fs::statat(&dir, to.as_str(), AtFlags::SYMLINK_NOFOLLOW) {
+                    Err(Errno::NOENT) => {
+                        rustix::fs::renameat(&dir, p.name.as_str(), &dir, to.as_str())
+                    }
+                    Ok(_) => Err(Errno::EXIST),
+                    Err(e) => Err(e),
+                }
+            }
+            r => r,
+        };
+        match moved {
+            Ok(()) => {}
+            Err(Errno::EXIST) => continue,
+            Err(Errno::NOENT) => return Ok(None),
+            Err(e) => return Err(format!("{}: {e}", p.path.display())),
+        }
+        // What was moved must be the folder that was checked; the drain checks it again.
+        let st = rustix::fs::statat(&dir, to.as_str(), AtFlags::SYMLINK_NOFOLLOW)
+            .map_err(|e| format!("{}: {e}", state.join(&to).display()))?;
+        if st.st_dev != p.dev || st.st_ino as u64 != p.ino {
+            return Err(format!(
+                "{} changed while it was moved aside to {to}",
+                p.path.display()
+            ));
+        }
+        return Ok(Some(state.join(to)));
+    }
+    Err(format!("{}: no free aside name", p.path.display()))
+}
+
+/// A number not used before by this process, mixed with the clock.
+fn fresh() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static N: AtomicU64 = AtomicU64::new(0);
+    let t = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos() as u64);
+    t ^ N.fetch_add(1, Ordering::Relaxed).rotate_left(40)
 }
 
 /// Removes the folders of [`REMOVED`] from `state` when nothing uses them (see the module
 /// docs). `scan` reads which paths the user's processes use; it is called only when there is
 /// something to remove, with the team lock held.
 pub fn run(state: &Path, scan: impl FnOnce() -> InUse) -> Outcome {
+    run_with(state, scan, || {})
+}
+
+/// [`run`], with `moved` called once the folders are moved aside and before they are emptied
+/// (tests put a concurrent writer there).
+fn run_with(state: &Path, scan: impl FnOnce() -> InUse, moved: impl FnOnce()) -> Outcome {
     let meta = match std::fs::symlink_metadata(state) {
         Ok(m) => m,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Outcome::Nothing,
@@ -95,29 +223,19 @@ pub fn run(state: &Path, scan: impl FnOnce() -> InUse) -> Outcome {
 
     let mut present = Vec::new();
     let mut failed = Vec::new();
-    for name in REMOVED {
-        let path = state.join(name);
-        let m = match std::fs::symlink_metadata(&path) {
-            Ok(m) => m,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-            Err(e) => {
-                failed.push(format!("{}: {e}", path.display()));
-                continue;
-            }
-        };
-        if m.file_type().is_symlink() {
-            failed.push(format!("{} is a link (not followed)", path.display()));
-        } else if !m.file_type().is_dir() {
-            failed.push(format!("{} is not a folder", path.display()));
-        } else if m.uid() != fsx::euid() {
-            failed.push(format!("{} belongs to another user", path.display()));
-        } else {
-            present.push(Present {
-                name,
-                path,
-                dev: m.dev(),
-                ino: m.ino(),
-            });
+    let asides = match aside_names(state) {
+        Ok(names) => names,
+        Err(e) => {
+            failed.push(format!("{}: {e}", state.display()));
+            Vec::new()
+        }
+    };
+    let names = REMOVED.iter().map(|n| (n.to_string(), false));
+    for (name, aside) in names.chain(asides.into_iter().map(|n| (n, true))) {
+        match checked(state, &name, aside) {
+            Ok(Some(p)) => present.push(p),
+            Ok(None) => {}
+            Err(why) => failed.push(why),
         }
     }
     if present.is_empty() {
@@ -128,9 +246,9 @@ pub fn run(state: &Path, scan: impl FnOnce() -> InUse) -> Outcome {
         };
     }
 
-    // Held until every drain below has ended; the drain unlinks the lock file too.
+    // Held until every drain below has ended; the lock file moves aside with `team`.
     let mut lock = None;
-    if let Some(team) = present.iter().find(|p| p.name == REMOVED[0]) {
+    if let Some(team) = present.iter().find(|p| !p.aside && p.name == REMOVED[0]) {
         match lock_team(team) {
             Ok(held) => lock = Some(held),
             Err(Locked::Busy) => return Outcome::Kept(format!("{} is held", team_lock(team))),
@@ -158,22 +276,39 @@ pub fn run(state: &Path, scan: impl FnOnce() -> InUse) -> Outcome {
         return Outcome::Kept(format!("{} is in use", p.path.display()));
     }
 
-    let mut removed = Vec::new();
+    // Moved aside in one rename each before anything is deleted: whatever an older window
+    // makes under these names from now on is a new folder that this removal never enters.
+    let mut targets = Vec::new();
     for p in &present {
-        let why = match fsx::drain(&p.path, p.dev, p.ino, &mut Unpaced) {
+        if p.aside {
+            targets.push((p, p.path.clone()));
+            continue;
+        }
+        match move_aside(state, p) {
+            Ok(Some(to)) => targets.push((p, to)),
+            // Another vr-ide starting at the same time moved it first.
+            Ok(None) => {}
+            Err(why) => failed.push(why),
+        }
+    }
+    moved();
+
+    let mut removed = Vec::new();
+    for (p, path) in targets {
+        let why = match fsx::drain(&path, p.dev, p.ino, &mut Unpaced) {
             fsx::Drained::Done { .. } => {
-                removed.push(p.name);
+                removed.push(p.name.clone());
                 continue;
             }
             fsx::Drained::Stopped { .. } => "stopped".to_string(),
             fsx::Drained::Failed { why, .. } => why,
         };
         // Another vr-ide starting at the same time removed it first: gone is what was wanted.
-        if matches!(std::fs::symlink_metadata(&p.path), Err(e) if e.kind() == io::ErrorKind::NotFound)
+        if matches!(std::fs::symlink_metadata(&path), Err(e) if e.kind() == io::ErrorKind::NotFound)
         {
             continue;
         }
-        failed.push(format!("{}: {why}", p.path.display()));
+        failed.push(format!("{}: {why}", path.display()));
     }
     drop(lock);
     if !failed.is_empty() {
@@ -339,6 +474,10 @@ mod tests {
         }
     }
 
+    fn removed(names: &[&str]) -> Outcome {
+        Outcome::Removed(names.iter().map(|n| n.to_string()).collect())
+    }
+
     fn never_scanned() -> InUse {
         panic!("nothing to remove: /proc must not be read")
     }
@@ -408,10 +547,7 @@ mod tests {
         std::fs::write(state.join("team-notes"), "mine").unwrap();
         std::fs::create_dir(state.join("ai-usage")).unwrap();
 
-        assert_eq!(
-            run(&state, unused),
-            Outcome::Removed(vec!["team", "ai-run-log"])
-        );
+        assert_eq!(run(&state, unused), removed(&["team", "ai-run-log"]));
         assert!(!state.join("team").exists());
         assert!(!state.join("ai-run-log").exists());
         assert!(state.join("accounts/work/.credentials.json").is_file());
@@ -432,10 +568,7 @@ mod tests {
         std::fs::create_dir(state.join("ai-run-log")).unwrap();
         std::fs::write(state.join("ai-run-log/events.jsonl"), "{}\n").unwrap();
 
-        assert_eq!(
-            run(&state, unused),
-            Outcome::Removed(vec!["team", "ai-run-log"])
-        );
+        assert_eq!(run(&state, unused), removed(&["team", "ai-run-log"]));
         assert!(!state.join("team").exists());
         assert!(!state.join("ai-run-log").exists());
         let left: Vec<OsString> = std::fs::read_dir(&state)
@@ -483,10 +616,7 @@ mod tests {
         all_kept(&state);
 
         drop(held);
-        assert_eq!(
-            run(&state, unused),
-            Outcome::Removed(vec!["team", "ai-run-log"])
-        );
+        assert_eq!(run(&state, unused), removed(&["team", "ai-run-log"]));
     }
 
     /// review F1: a running claude of an older window uses its snapshot (open or mapped files,
@@ -556,10 +686,7 @@ mod tests {
             paths: vec![lock.canonicalize().unwrap()],
             ..InUse::default()
         };
-        assert_eq!(
-            run(&state, seen),
-            Outcome::Removed(vec!["team", "ai-run-log"])
-        );
+        assert_eq!(run(&state, seen), removed(&["team", "ai-run-log"]));
     }
 
     /// review F1, with the real /proc: a live process working inside a snapshot keeps it.
@@ -615,8 +742,102 @@ mod tests {
             std::fs::remove_dir_all(&other).unwrap();
             unused()
         };
-        assert_eq!(run(&state, seen), Outcome::Removed(vec!["team"]));
+        assert_eq!(run(&state, seen), removed(&["team"]));
         assert!(!state.join("ai-run-log").exists());
+    }
+
+    /// review R1-1: an older window starts a tab while the removal empties the folder: it makes
+    /// a new `team` with its own lock and snapshot, which survives; the moved-aside one goes.
+    #[test]
+    fn a_window_starting_a_tab_during_the_removal_keeps_its_new_folder() {
+        let (_d, state) = state();
+        old_data(&state);
+        let held = std::cell::RefCell::new(None);
+        let writer = || {
+            assert_eq!(
+                aside_names(&state).unwrap().len(),
+                2,
+                "both folders are moved aside before anything is emptied"
+            );
+            let snap = state.join("team/snap/fedcba98/skills");
+            std::fs::create_dir_all(&snap).unwrap();
+            let lock = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(state.join("team").join(LOCK_NAME))
+                .unwrap();
+            rustix::fs::flock(&lock, FlockOperation::NonBlockingLockShared).unwrap();
+            *held.borrow_mut() = Some(lock);
+            std::fs::write(snap.join("SKILL.md"), "new").unwrap();
+            std::fs::create_dir(state.join("ai-run-log")).unwrap();
+            std::fs::write(state.join("ai-run-log/events.jsonl"), "{}\n").unwrap();
+        };
+
+        assert_eq!(
+            run_with(&state, unused, writer),
+            removed(&["team", "ai-run-log"])
+        );
+        assert_eq!(
+            std::fs::read_to_string(state.join("team/snap/fedcba98/skills/SKILL.md")).unwrap(),
+            "new"
+        );
+        assert!(state.join("team").join(LOCK_NAME).is_file());
+        assert!(state.join("ai-run-log/events.jsonl").is_file());
+        assert!(!state.join("team/runs").exists(), "the old content is gone");
+        assert_eq!(aside_names(&state).unwrap(), Vec::<String>::new());
+        drop(held);
+    }
+
+    /// A quit between the move aside and the end of the drain leaves an aside folder; the next
+    /// start removes it, and only names of that exact form.
+    #[test]
+    fn an_aside_folder_a_quit_left_is_removed_at_the_next_start() {
+        let (_d, state) = state();
+        std::fs::create_dir_all(state.join("team.removing-41-00ff/snap/x")).unwrap();
+        std::fs::write(state.join("team.removing-41-00ff/snap/x/f"), "x").unwrap();
+        std::fs::create_dir(state.join("ai-run-log.removing-41-0a")).unwrap();
+        std::fs::create_dir(state.join("team.removing")).unwrap();
+        std::fs::create_dir(state.join("teamwork.removing-1-1")).unwrap();
+
+        assert_eq!(
+            run(&state, unused),
+            removed(&["ai-run-log.removing-41-0a", "team.removing-41-00ff"])
+        );
+        assert!(!state.join("team.removing-41-00ff").exists());
+        assert!(!state.join("ai-run-log.removing-41-0a").exists());
+        assert!(state.join("team.removing").is_dir());
+        assert!(state.join("teamwork.removing-1-1").is_dir());
+        assert_eq!(run(&state, never_scanned), Outcome::Nothing);
+    }
+
+    #[test]
+    fn an_aside_folder_in_use_is_kept() {
+        let (_d, state) = state();
+        let aside = state.join("team.removing-41-00ff");
+        std::fs::create_dir_all(aside.join("snap/x")).unwrap();
+        let seen = InUse {
+            complete: true,
+            paths: vec![aside.join("snap/x")],
+            ..InUse::default()
+        };
+        kept_in_use(run(&state, || seen));
+        assert!(aside.join("snap/x").is_dir());
+    }
+
+    #[test]
+    fn a_linked_aside_folder_is_refused() {
+        let (d, state) = state();
+        let elsewhere = d.path().join("elsewhere");
+        std::fs::create_dir(&elsewhere).unwrap();
+        std::fs::write(elsewhere.join("keep"), "x").unwrap();
+        symlink(&elsewhere, state.join("team.removing-41-00ff")).unwrap();
+        let Outcome::Failed(why) = run(&state, never_scanned) else {
+            panic!("a linked aside folder must be refused");
+        };
+        assert!(why.contains("link"), "{why}");
+        assert!(elsewhere.join("keep").is_file());
     }
 
     #[test]
@@ -656,7 +877,7 @@ mod tests {
         std::fs::create_dir_all(state.join("team/snap")).unwrap();
         symlink(&elsewhere, state.join("team/snap/link")).unwrap();
 
-        assert_eq!(run(&state, unused), Outcome::Removed(vec!["team"]));
+        assert_eq!(run(&state, unused), removed(&["team"]));
         assert!(elsewhere.join("keep").is_file());
     }
 
@@ -722,7 +943,7 @@ mod tests {
         }
         assert_eq!(app.notices.len(), before);
 
-        app.team_data = Some(pending(Outcome::Removed(vec!["team"])));
+        app.team_data = Some(pending(removed(&["team"])));
         assert!(tick(&mut app));
         assert!(!tick(&mut app), "once");
         assert_eq!(app.notices.len(), before + 1);
