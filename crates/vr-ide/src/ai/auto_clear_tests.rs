@@ -215,7 +215,7 @@ fn every_false_condition_blocks() {
     assert_eq!(blocked(&facts(), Trigger::Now), None);
     /// Sets one condition false, the block it gives, and whether the command is blocked too.
     type Case = (fn(&mut Facts), Block, bool);
-    let cases: [Case; 12] = [
+    let cases: [Case; 10] = [
         (|f| f.on = false, Block::Off, false),
         (|f| f.local = false, Block::Remote, true),
         (|f| f.claude = false, Block::NotClaude, true),

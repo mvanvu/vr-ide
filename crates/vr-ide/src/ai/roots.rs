@@ -1108,7 +1108,7 @@ fn sequence(inner: &str) -> bool {
     let letter = |s: &str| s.len() == 1 && s.as_bytes()[0].is_ascii_alphabetic();
     matches!(parts.len(), 2 | 3)
         && ((num(parts[0]) && num(parts[1])) || (letter(parts[0]) && letter(parts[1])))
-        && parts.get(2).is_none_or(|s| num(*s))
+        && parts.get(2).is_none_or(|s| num(s))
 }
 
 /// Bash's match of one path component `name` against the glob `pat` (`*`, `?`, `[…]`, `\`);

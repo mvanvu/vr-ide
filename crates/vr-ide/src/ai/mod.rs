@@ -1739,7 +1739,7 @@ pub fn close(app: &mut App, i: usize) {
     review::session_closing(app, serial);
     let p = &mut app.ai;
     // Dropping the session ends its tracker and deletes its store (SEC-10).
-    let mut s = p.sessions.remove(i);
+    let s = p.sessions.remove(i);
     s.tab.close_later();
     p.selection = None;
     p.captured = false;

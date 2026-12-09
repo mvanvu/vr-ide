@@ -179,29 +179,6 @@ impl Env {
         self.step(1100);
     }
 
-    /// Session `i`'s screen shows `want`, the loop's passes going on meanwhile: a prompt the
-    /// loop types waits for a quiet second of the run's output as the loop's pass saw it, and a
-    /// pass that saw the output late (a loaded machine) needs another second to go by. The
-    /// time moves on only while the screen stands still; a stuck run still fails at the deadline.
-    fn until_screen(&mut self, i: usize, want: &str) -> String {
-        let deadline = Instant::now() + WAIT;
-        let mut last = String::new();
-        let mut moved = Instant::now();
-        loop {
-            pass(&mut self.app, self.t);
-            let text = self.app.ai.sessions[i].tab.screen_text();
-            if text.contains(want) {
-                return text;
-            }
-            assert!(Instant::now() < deadline, "timed out; screen:\n{text}");
-            if text == last && moved.elapsed() >= Duration::from_millis(100) {
-                self.step(1100);
-                moved = Instant::now();
-            }
-            last = text;
-            std::thread::sleep(Duration::from_millis(10));
-        }
-    }
 
     /// Session `i` shows its limit line for a quiet second: the limit event.
     fn limit(&mut self, i: usize) {

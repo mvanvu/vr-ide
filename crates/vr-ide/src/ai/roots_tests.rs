@@ -1350,24 +1350,6 @@ impl Env {
             .session_id = Some(ID.to_string());
     }
 
-    /// Loop passes until `n` starts are logged.
-    fn pass_until_starts(&mut self, n: usize) -> Vec<Logged> {
-        let deadline = Instant::now() + WAIT;
-        loop {
-            pass(&mut self.app, Instant::now());
-            let text = std::fs::read_to_string(&self.log).unwrap_or_default();
-            if text.lines().filter(|l| *l == "END").count() >= n {
-                return logged(&text);
-            }
-            assert!(
-                Instant::now() < deadline,
-                "{n} starts never logged:\n{text}\n{:?}",
-                self.app.notices
-            );
-            std::thread::sleep(Duration::from_millis(50));
-        }
-    }
-
     /// A folder outside the project (a nested root is refused), added as a root.
     fn add(&mut self, name: &str) -> PathBuf {
         let p = dir(&self.other.path().join(name));

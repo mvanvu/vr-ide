@@ -338,7 +338,7 @@ fn act(app: &mut App, place: PlaceId, name: &str) -> Result<(), String> {
         return Ok(());
     }
     let start = spawn::Start::Mode(StartMode::New);
-    spawn(app, place, &tool, None, start, &folder, None, false)?;
+    spawn(app, place, &tool, None, start, &folder, None)?;
     app.ai.picker = None;
     app.ai.active = app.ai.sessions.len() - 1;
     super::reveal(app);
