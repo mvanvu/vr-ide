@@ -944,6 +944,7 @@ err_root_refused = "tài khoản trên máy chủ là root: xác nhận để ch
 err_elevated = "trình trợ giúp từ chối khởi động với quyền được nâng"
 err_worker = "việc kiểm tra thư mục đã dừng bất ngờ"
 err_place = "cửa sổ này không thể trở thành không gian làm việc SSH"
+err_no_folder = "không có thư mục nào được mở"
 
 # R29a: a remote window after the connect (status row, link notices) and the disk-change wording.
 [rlife]

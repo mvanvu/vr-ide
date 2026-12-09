@@ -813,3 +813,138 @@ fn remote_connect_wiring_a_local_terminal_stays_through_the_connect() {
     remote::shutdown(&mut w.app);
     crate::commands::terminal::shutdown(&mut w.app);
 }
+
+// ---- the new place in view (BUG-SSHSEC: AC-1, AC-4) -----------------------------------------
+
+/// The text of the explorer column of the whole window drawn at `w`×`h` (the component the
+/// screen renders, not the explorer's rows): empty when the explorer is not shown.
+fn explorer_column(app: &mut App, w: u16, h: u16) -> String {
+    let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(w, h)).unwrap();
+    term.draw(|f| crate::ui::render(f, app)).unwrap();
+    let area = app.layout.explorer;
+    let buf = term.backend().buffer();
+    (area.y..area.y + area.height)
+        .map(|y| {
+            (area.x..area.x + area.width)
+                .map(|x| buf[(x, y)].symbol().to_string())
+                .collect::<String>()
+                .trim_end()
+                .to_string()
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+        .trim_end()
+        .to_string()
+}
+
+/// The palette path of the report: `user@host` typed in the host list, the server folder typed
+/// in the picker and opened with ctrl+o.
+fn connect_and_pick(app: &mut App, target: &str, folder: &str) {
+    connect_from_palette(app, target);
+    run_until(app, "the picker", picker_ready);
+    for c in folder.chars() {
+        app.handle_key(key(KeyCode::Char(c)));
+    }
+    app.handle_key(ctrl('o'));
+    run_until(app, "the SSH place", |a| !a.places.all().is_empty());
+    assert!(
+        !remote::busy(app),
+        "the handover is over: {:?}",
+        notices(app)
+    );
+}
+
+/// BUG-SSHSEC (AC-1, AC-4): a window whose own tree is taller than the explorer connects to
+/// `user@host`; the new `SSH: user@host` section with the picked folder is in view right after
+/// the connect (not below the local rows), and SSH: Forget Target… reaches it from there.
+#[test]
+fn remote_connect_wiring_the_new_section_is_in_view_below_a_long_local_tree() {
+    let mut w = world(true, vec![Script::Ok]);
+    let local_root = w._dir.path().canonicalize().unwrap();
+    for i in 0..60 {
+        std::fs::write(local_root.join(format!("file{i:02}.txt")), "x\n").unwrap();
+    }
+    assert!(w.app.run_command("explorer.focus", CmdArgs::None));
+    assert!(w.app.explorer.visible);
+    let before = explorer_column(&mut w.app, 100, 30);
+    assert!(before.contains("file00.txt"), "{before}");
+    connect_and_pick(&mut w.app, "bob@h", "/home/bob/proj");
+    let id = w.app.places.all()[0].id();
+    let shown = explorer_column(&mut w.app, 100, 30);
+    assert!(
+        shown.contains("SSH: bob@h"),
+        "the section header shows:\n{shown}"
+    );
+    assert!(shown.contains("proj"), "with the picked folder:\n{shown}");
+    assert_eq!(
+        w.app.terminal.active_tab().map(|t| t.role()),
+        Some(TermRole::SshMain(id)),
+        "the place's SSH tab keeps the keys"
+    );
+    // From the section shown, Forget asks about this place.
+    w.app.focus = crate::app::Focus::Explorer;
+    assert_eq!(
+        w.app.explorer.cursor_place(),
+        id,
+        "the cursor is on the section"
+    );
+    assert!(w.app.run_command("remote.forget", CmdArgs::None));
+    assert!(
+        w.app.dialog.is_some(),
+        "the forget question: {:?}",
+        notices(&w.app)
+    );
+    remote::shutdown(&mut w.app);
+}
+
+/// BUG-SSHSEC (AC-1): a window without a folder (the welcome screen, explorer hidden) connects
+/// to `user@host`; the explorer comes up with the new `SSH: user@host` section and its folder.
+#[test]
+fn remote_connect_wiring_a_window_without_a_folder_shows_the_new_section() {
+    let mut w = world(true, vec![Script::Ok]);
+    let mut app = crate::app_tests::empty_app();
+    app.remote_ui.backend = w.fake.clone();
+    app.remote_ui.load(w.fake.state.path());
+    w.app = app;
+    assert!(!w.app.explorer.visible);
+    assert_eq!(
+        explorer_column(&mut w.app, 100, 30),
+        "",
+        "no explorer before"
+    );
+    connect_and_pick(&mut w.app, "dev@192.0.2.10", "/home/bob/proj");
+    let shown = explorer_column(&mut w.app, 100, 30);
+    assert!(
+        shown.contains("SSH: dev@192.0.2.10"),
+        "the section header shows:\n{shown}"
+    );
+    assert!(shown.contains("proj"), "with the picked folder:\n{shown}");
+    assert_eq!(w.app.places.all()[0].target, "dev@192.0.2.10");
+    remote::shutdown(&mut w.app);
+}
+
+/// BUG-SSHSEC (AC-2): a connect whose opening brought no folder for a new place ends with one
+/// notice naming the target, its master closed, and adds nothing.
+#[test]
+fn remote_connect_wiring_a_connect_that_opened_no_folder_says_so() {
+    let mut w = world(true, vec![Script::Ok]);
+    crate::commands::remote::slash(&mut w.app, "bob@h").unwrap();
+    run_until(&mut w.app, "the picker", |a| a.folder_picker.is_some());
+    w.app.folder_picker = None;
+    w.app.notices.clear();
+    remote::open_no_folder(&mut w.app);
+    run_until(&mut w.app, "the end of the handover", |a| {
+        a.remote_ui.handover.is_none()
+    });
+    wait_for(|| w.fake.closes.load(Ordering::Relaxed) == 1);
+    assert!(w.app.places.all().is_empty(), "no SSH place");
+    assert!(w.app.explorer.sections.is_empty());
+    assert_eq!(
+        notices(&w.app),
+        vec![
+            "SSH bob@h: the folder could not be opened (no folder was opened); the window is \
+             unchanged"
+                .to_string()
+        ]
+    );
+}
