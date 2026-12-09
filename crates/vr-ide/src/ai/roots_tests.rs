@@ -742,6 +742,10 @@ fn braces_and_globs_expand_as_bash_does() {
         ("\\*", "*", false, true),
         ("[", "[", false, true),
         ("**", "", false, true),
+        // An extglob group matches anything; an escaped `\(` is a literal parenthesis.
+        ("@(x)", ".claude", false, true),
+        ("r\\(1\\)*", "r(1).md", false, true),
+        ("\\(*", ".claude", true, false),
     ] {
         assert_eq!(
             glob_match(pat.as_bytes(), name.as_bytes(), dotglob),
@@ -849,8 +853,20 @@ fn a_folder_with_glob_characters_in_its_name_is_written_as_any_other() {
     let bs = b.display();
     check_shell(&r, &format!("rm '{bs}'/f.txt"), &a, &outside(&state));
     check_shell(&r, "rm '../*'", &a, &outside(&state));
-    // A stand-in character in the command itself is not read.
-    check_shell(&r, "echo x > \u{E02A}", &a, &Decision::Deny(BROKEN));
+    // Round-4 item 2 (FU-HOOKLOW AC-2): the stand-ins are plane-16 private-use characters. One
+    // in the command, or in the working folder a write is read from, is refused; icon-font
+    // characters (the BMP's private-use area, plane 15) are ordinary text.
+    for cmd in [
+        "echo x > \u{E02A}",
+        "echo \u{E0A0} main > out.txt",
+        "touch \u{F0001}.txt",
+    ] {
+        check_shell(&r, cmd, &a, &Decision::Silent);
+    }
+    check_shell(&r, "echo x > \u{10002A}", &a, &Decision::Deny(BROKEN));
+    let marked = a.join("\u{10002E}\u{10002E}");
+    check_shell(&r, "echo x > f.txt", &marked, &Decision::Deny(BROKEN));
+    check_shell(&r, "ls", &marked, &Decision::Silent);
 }
 
 /// Round-3 findings 2–5: shell options the command does not set may be on in the user's shell;
@@ -920,7 +936,6 @@ fn shell_options_hard_link_copies_scripts_and_config_parents() {
         "rm -rf .".to_string(),
         "rmdir .config".to_string(),
         "mv .config x".to_string(),
-        "mv x .config".to_string(),
         "chmod -R 000 .config".to_string(),
         "chown -R u .".to_string(),
         "Remove-Item -Recurse .config".to_string(),
@@ -935,8 +950,126 @@ fn shell_options_hard_link_copies_scripts_and_config_parents() {
         "tar -xf z.tar".to_string(),
         "rm -rf .config/other".to_string(),
         "mv f.txt g.txt".to_string(),
+        // D-WS2-48: `mv` is judged by its sources.
+        "mv x .config".to_string(),
     ] {
         check_shell(&rc, &cmd, &a, &Decision::Silent);
+    }
+}
+
+/// Round-4 items 1, 3, 4, 5 and 8 (FU-HOOKLOW AC-1): a subshell glued to a keyword or in a
+/// command word's place, `~+` / `~user`, `$(…)` and backquotes inside double quotes, the
+/// option values of `bash -O` / `+O`, `bash +x` reading stdin, and an escaped `\(` in a glob
+/// are read as bash reads them.
+#[test]
+fn keywords_tildes_and_quoted_substitutions_hide_no_write() {
+    let (_t, a, b, _, state, r) = three();
+    let claude = dir(&a.join(".claude"));
+    std::fs::write(claude.join("settings.json"), "{}").unwrap();
+    let config = dir(&a.join(".config/vr-ide"));
+    let rc = with_state(r.clone(), &state, Some(&config));
+    let bs = b.display();
+    let own = Decision::Deny(OWN);
+    for cmd in [
+        "if(rm -rf .config/vr-ide);then :;fi",
+        "if true;then(rm -rf .config/vr-ide);fi",
+        "if false;then :;else(rm -rf .config/vr-ide);fi",
+        "while(rm -rf .config/vr-ide);do :;done",
+        "until true;do(rm .config/vr-ide/x);done",
+        "time(rm .config/vr-ide/x)",
+        "!(rm .config/vr-ide/x)",
+        "if !(rm .config/vr-ide/x);then :;fi",
+        "f() { rm .config/vr-ide/x; }",
+        "echo x > ~+/.config/vr-ide/settings.toml",
+        "x=\"$(rm -rf .config/vr-ide)\"",
+        "echo \"a `rm .config/vr-ide/x` b\"",
+        "echo \"$(echo \"$(rm .config/vr-ide/x)\")\"",
+        "echo \"$(cat ')' \"(\"; rm .config/vr-ide/x)\"",
+        // An extglob group in an argument is still a glob.
+        "rm -rf .config/@(vr-ide|x)",
+        "echo x > .config/vr-id@(e|x)/settings.toml",
+    ] {
+        check_shell(&rc, cmd, &a, &own);
+    }
+    for cmd in [
+        format!("x=\"$(rm {bs}/f.txt)\""),
+        format!("echo \"`rm {bs}/f.txt`\""),
+        format!("bash -c -O extglob 'rm {bs}/f.txt'"),
+        format!("bash -c +O extglob 'rm {bs}/f.txt'"),
+        format!("bash -O extglob -c 'rm {bs}/f.txt'"),
+        format!("bash +x <<< 'rm {bs}/f.txt'"),
+        format!("bash +O extglob <<< 'rm {bs}/f.txt'"),
+        format!("bash --rcfile x.rc <<< 'rm {bs}/f.txt'"),
+    ] {
+        check_shell(&r, &cmd, &a, &outside(&state));
+    }
+    // `~root` is root's home from the passwd database, judged as that path written out (a
+    // folder this user may not look into is refused as unreadable, else as outside).
+    let root = super::user_home("root").expect("root has a passwd entry");
+    let spelled = sh("Bash", &format!("echo x > {}/f.txt", root.display()), &a);
+    let want = decide(&spelled, Some(&r));
+    assert!(
+        matches!(want, Decision::Outside(_) | Decision::Deny(BROKEN)),
+        "{want:?}"
+    );
+    check_shell(&r, "echo x > ~root/f.txt", &a, &want);
+    for cmd in [
+        "echo x > ~no-such-user-fu-hooklow/f.txt",
+        "cd ~no-such-user-fu-hooklow && rm f.txt",
+        "echo x > ~-/f.txt",
+    ] {
+        check_shell(&r, cmd, &a, &Decision::Deny(BROKEN));
+    }
+    for cmd in [
+        "echo x > ~+/out.txt",
+        "touch '~root' \\~nobody-fu-hooklow \"~x\"",
+        "echo \"$(date)\" > out.txt",
+        "echo \"`date`\" > out.txt",
+        "rm \"report (1)\"*",
+        "bash run.sh -O extglob <<< 'rm /x'",
+    ] {
+        check_shell(&r, cmd, &a, &Decision::Silent);
+    }
+    // An extglob group in an argument can match `.claude`.
+    check_shell(&r, "rm -rf !(src)", &a, &Decision::Ask(PROTECTED));
+}
+
+/// Round-4 items 6 and 7 (FU-HOOKLOW AC-1, AC-2; D-WS2-46, D-WS2-48): a `find` that deletes or
+/// runs a removing program counts its start folders as removed, `rsync --delete` its
+/// destination; `mv` counts only what it moves away.
+#[test]
+fn find_rsync_and_mv_remove_what_they_remove() {
+    let (_t, a, _, _, state, r) = three();
+    let config = dir(&a.join(".config/vr-ide"));
+    let rc = with_state(r, &state, Some(&config));
+    for cmd in [
+        "find . -delete",
+        "find -name x -delete",
+        "find . -name .config -exec rm -rf {} +",
+        "find . -type d -execdir rm -rf {} \\;",
+        "find . -name x -ok chmod 000 {} \\;",
+        "find . -name x -exec mv {} y \\;",
+        "rsync -a --delete src/ .",
+        "rsync -a --delete-after src/ ./",
+        "rsync -at --del src/ .",
+        "mv -t x .config",
+        "mv -ft x .config",
+        "Move-Item -Destination x -Path .config",
+    ] {
+        check_shell(&rc, cmd, &a, &Decision::Deny(OWN));
+    }
+    for cmd in [
+        "find build -delete",
+        "find . -name '*.o' -exec ls {} \\;",
+        "find . -name '*.tmp' -exec touch {} +",
+        "rsync -a src/ .",
+        "rsync -at src/ .",
+        "mv f.txt .",
+        "mv -t . f.txt",
+        "mv -t. f.txt",
+        "Move-Item -Path f.txt -Destination .",
+    ] {
+        check_shell(&rc, cmd, &a, &Decision::Silent);
     }
 }
 

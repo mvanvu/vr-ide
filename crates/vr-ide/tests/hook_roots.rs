@@ -864,31 +864,47 @@ fn a_glob_is_judged_by_every_path_it_can_match() {
 }
 
 /// Round-3 findings 1 and 5 through the real binary: a session started in a folder whose name
-/// holds glob and brace characters writes there through the shell like anywhere else; with
-/// home writable, removing, moving or changing the permissions of a folder holding vr-ide's
-/// config folder is refused (D-WS2-46), creating in or copying into it is not.
+/// holds glob and brace characters writes there through the shell like anywhere else (only that
+/// folder writable, so a path split at its `[` would land outside); with home writable,
+/// removing, moving or changing the permissions of a folder holding vr-ide's config folder is
+/// refused (D-WS2-46, a `find -delete` and `rsync --delete` too), creating in or copying into it
+/// is not, and `mv` is judged by its sources (D-WS2-48). A home holding a stand-in character is
+/// refused (FU-HOOKLOW AC-2).
 #[test]
 fn the_real_hook_takes_a_folder_name_literally_and_guards_the_config_parents() {
     let tmp = tempfile::tempdir().unwrap();
     let home = tmp.path().canonicalize().unwrap();
     let w = home.join("app[v2]{x,y}*");
     let config = home.join(".config/vr-ide");
-    for d in [&w, &config] {
+    let marked_home = home.join("h\u{10002A}");
+    for d in [&w, &config, &marked_home] {
         std::fs::create_dir_all(d).unwrap();
     }
-    let roots = home.join("s.roots");
-    std::fs::write(
-        &roots,
-        format!(
-            "vr-ide-roots 1\n+{}\n+{}\n={}\nend\n",
-            w.display(),
-            home.display(),
-            config.display()
-        ),
-    )
-    .unwrap();
+    let roots_file = |name: &str, writable: &[&Path]| {
+        let path = home.join(name);
+        let plus: String = writable
+            .iter()
+            .map(|p| format!("+{}\n", p.display()))
+            .collect();
+        std::fs::write(
+            &path,
+            format!("vr-ide-roots 1\n{plus}={}\nend\n", config.display()),
+        )
+        .unwrap();
+        path
+    };
+    let only_w = roots_file("w.roots", &[w.as_path()]);
+    let with_home = roots_file("home.roots", &[w.as_path(), home.as_path()]);
     let bash = |cmd: &str| {
         json!({ "tool_name": "Bash", "tool_input": { "command": cmd }, "cwd": w }).to_string()
+    };
+    let quiet = |roots: &Path, cmd: &str| {
+        let out = hook(&home, roots, &bash(cmd));
+        assert_eq!(out.status.code(), Some(0), "{cmd}: {out:?}");
+        assert!(
+            out.stdout.is_empty() && out.stderr.is_empty(),
+            "{cmd}: {out:?}"
+        );
     };
     let ws = w.display();
     for cmd in [
@@ -896,24 +912,37 @@ fn the_real_hook_takes_a_folder_name_literally_and_guards_the_config_parents() {
         "git commit -m x".to_string(),
         "rm *.o".to_string(),
         format!("echo x > \"{ws}/f\""),
-        "cp out.txt ~/".to_string(),
-        "mkdir -p ~/.config/other".to_string(),
     ] {
-        let out = hook(&home, &roots, &bash(&cmd));
-        assert_eq!(out.status.code(), Some(0), "{cmd}: {out:?}");
-        assert!(
-            out.stdout.is_empty() && out.stderr.is_empty(),
-            "{cmd}: {out:?}"
-        );
+        quiet(only_w.as_path(), cmd.as_str());
     }
-    for cmd in ["rm -rf ~/.config", "mv ~/.config ~/x", "chmod -R 000 ~"] {
-        let out = hook(&home, &roots, &bash(cmd));
+    for cmd in [
+        "cp out.txt ~/",
+        "mkdir -p ~/.config/other",
+        "mv out.txt ~/",
+        "find ~/x -delete",
+    ] {
+        quiet(with_home.as_path(), cmd);
+    }
+    for cmd in [
+        "rm -rf ~/.config",
+        "mv ~/.config ~/x",
+        "chmod -R 000 ~",
+        "find ~ -name x -delete",
+        "rsync -a --delete out/ ~/",
+    ] {
+        let out = hook(&home, &with_home, &bash(cmd));
         assert_eq!(out.status.code(), Some(2), "{cmd}: {out:?}");
         assert!(
             String::from_utf8_lossy(&out.stderr).contains("own settings folder"),
             "{cmd}"
         );
     }
+    let out = hook(&marked_home, &only_w, &bash("echo x > out.txt"));
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("could not read"),
+        "{out:?}"
+    );
 }
 
 /// D-WS2-35 AC-2, AC-4 through the real binary and the roots file vr-ide writes: a session

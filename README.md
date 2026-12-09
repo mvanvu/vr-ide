@@ -1012,10 +1012,16 @@ command (Bash, PowerShell, Monitor):
   change the working tree (`checkout`, `switch`, `restore`, `reset`, `apply`, `am`, `stash`,
   `clean`, `pull`, `merge`, `rebase`, `cherry-pick`, `revert`, `commit`); `patch` (the working
   folder and the files given); `sed -i` / `perl -i`; a `find` that deletes or runs such a
-  command; and the same inside `sh -c` (options before the script are skipped), `eval`, and a
-  here-document or here-string fed to a shell, to `bash -`, `bash /dev/stdin` or
-  `. /dev/stdin`. Quoted characters are taken literally, and so are the characters of the
-  folder the command runs in. Braces are expanded the way bash does (`{a,b}`); for a glob (`*`,
+  command; and the same inside `sh -c` (options before the script are skipped), `eval`,
+  `$(…)` or backquotes (also inside double quotes), a subshell right after a keyword
+  (`if(…)`), and a here-document or here-string fed to a shell, to `bash -`, `bash /dev/stdin`
+  or `. /dev/stdin`. Quoted characters are taken literally, and so are the characters of the
+  folder the command runs in. `~user` is that user's home, `~+` the folder the command runs
+  in; an unknown user, `~-`, or `~` / `$HOME` without a usable home folder is refused. A
+  command, working folder, home folder or `TMPDIR` holding a character of Unicode plane 16's
+  private-use area (U+100000 to U+10007F, never typed in practice; icon-font characters are
+  fine) is refused, because the hook uses those as stand-ins for quoted characters. Braces
+  are expanded the way bash does (`{a,b}`); for a glob (`*`,
   `?`, `[…]`, an extglob group such as `@(…)`) the folder before it is checked, a glob that
   could match vr-ide's config folder is refused and one that could match a `.claude` folder
   asks. Your shell may set `dotglob`, `extglob` or `globstar`, so for the config folder a
@@ -1024,9 +1030,16 @@ command (Bash, PowerShell, Monitor):
   or when a `.claude` folder lies right there.
 - Removing, moving or changing the permissions of a folder that holds vr-ide's config folder
   (`rm -rf ~/.config`, `mv`, `chmod`, `chown`, `chgrp`, `chattr`, `setfacl`, `rmdir`, `shred`,
-  `rename`, `Remove-Item`, `Move-Item`, `Rename-Item`) is refused. Creating in or copying into
-  such a folder (`cp f ~/`, `touch`, `mkdir`, a recursive copy or an extract into it) is not
-  checked against the config folder below it.
+  `rename`, `Remove-Item`, `Move-Item`, `Rename-Item`) is refused, and so is a `find` started
+  there that deletes or runs such a program (`find ~ -delete`) and `rsync --delete` into it.
+  `mv` and `Move-Item` count only what they move away, not the destination (`mv f ~/` is
+  fine). Creating in or copying into such a folder (`cp f ~/`, `touch`, `mkdir`, a recursive
+  copy or an extract into it) is not checked against the config folder below it.
+- Stricter than bash: an unquoted absolute path that runs through a folder whose name holds
+  glob characters (`/home/me/app[v2]/f`) is judged as a glob by the folder before them, so a
+  write there is usually refused as outside (quote the path); a relative
+  path with `..` after a `cd` to a glob (`cd build*; rm ../f`) is judged as anywhere and
+  refused.
 - Not seen by the shell check: any other program's writes (a build, `npm install`, `zip`,
   `split`, `awk -i inplace`, `7z`, a script or an interpreter's code), the files named inside a
   patch, paths held in variables (other than `$HOME` / `$PWD`), passed through `xargs` or piped

@@ -45,7 +45,8 @@
 //!    the working folder of a git command that changes the working tree and of `patch`, the
 //!    files of `sed -i` and `perl -i`, the start folders of a `find` that deletes or runs such
 //!    a command, and the same inside `sh -c '…'` (options before the script skipped),
-//!    `eval '…'`, and a here-document or here-string fed to a shell, `bash -` /
+//!    `eval '…'`, `$(…)` or backquotes (also inside double quotes), a subshell glued to a
+//!    keyword (`if(…)`), and a here-document or here-string fed to a shell, `bash -` /
 //!    `bash /dev/stdin` or `. /dev/stdin`. Quoted characters are literal; braces are expanded
 //!    first (`{a,/b}` is `a` and `/b`); a glob is judged by its fixed folder and by what its
 //!    pattern can match below it ([`Sets::glob_write`]): vr-ide's config folder refused, a
@@ -53,11 +54,20 @@
 //!    a leading `.` may match the config folder, `**` spans folders and an extglob group
 //!    matches anything; for `.claude` a leading `.` counts when written, when the command
 //!    mentions `dotglob`, below the first part, or when a `.claude` entry lies right in the
-//!    folder. A program in [`REMOVES`] (remove, move, change permissions) is also refused on a
-//!    folder that holds the config folder (D-WS2-46); creating in or copying into such a
-//!    folder (`cp f ~/`, `touch`, `mkdir`, a recursive copy or an extract) is not. Relative
-//!    paths are read from the working folder and from every folder the command changes to;
-//!    the working folder's own characters are literal. Not seen: any other program's writes
+//!    folder. A program in [`REMOVES`] (remove, move, change permissions; `mv` by its sources
+//!    only, D-WS2-48), a `find` that deletes or runs such a program (its start folders) and
+//!    `rsync --delete` (its destination) are also refused on a folder that holds the config
+//!    folder (D-WS2-46); creating in or copying into such a folder (`cp f ~/`, `touch`,
+//!    `mkdir`, a recursive copy or an extract) is not. Relative paths are read from the
+//!    working folder and from every folder the command changes to; the working folder's own
+//!    characters are literal. `~user` is that user's home in the passwd database and `~+` the
+//!    working folder; an unknown user, `~-`, or `~` / `$HOME` with no usable home is refused.
+//!    The quoted characters are kept as plane-16 private-use stand-ins, so a command, working
+//!    folder, home or `TMPDIR` holding one is refused. Stricter than bash: an unquoted
+//!    absolute path that runs through a folder whose name holds glob characters is judged as
+//!    a glob (by the folder before them, so usually refused as outside), and a relative path
+//!    with `..` read from a `cd` target that holds a glob is judged as anywhere (`/`, refused).
+//!    Not seen: any other program's writes
 //!    (a build, `npm install`, `zip`, `awk -i inplace`, a script file, an interpreter's `-c`
 //!    code), the files named inside a patch, paths from variables other than `$HOME` /
 //!    `$PWD`, from `xargs`, from command output or piped into a shell, and a link inside a
@@ -809,7 +819,8 @@ fn shell(v: &Value, sets: &Sets) -> Decision {
             None => return Decision::Deny(BROKEN),
         },
     };
-    // The stand-ins for quoted characters must not come from the command itself.
+    // The stand-ins for quoted characters must not come from the command itself: a nested
+    // script is unmarked before it is read, so one could turn into a quote there.
     if has_marks(cmd) {
         return Decision::Deny(BROKEN);
     }
@@ -818,9 +829,12 @@ fn shell(v: &Value, sets: &Sets) -> Decision {
     if parsed.writes.is_empty() {
         return Decision::Silent;
     }
-    // The home and working folders are literal text in a path: the shell never expands their
-    // glob or brace characters.
-    let literal_path = |p: &Path| p.to_str().map(|s| PathBuf::from(mark(s)));
+    // A folder the paths are built from must not hold a stand-in either: it would be turned
+    // back into the character it stands for, and the path checked would not be the real one.
+    let env_marked = |k: &str| std::env::var_os(k).is_some_and(|v| has_marks(&v.to_string_lossy()));
+    if env_marked("HOME") || env_marked("TMPDIR") {
+        return Decision::Deny(BROKEN);
+    }
     let home = std::env::var_os("HOME")
         .map(PathBuf::from)
         .filter(|h| h.is_absolute())
@@ -837,7 +851,9 @@ fn shell(v: &Value, sets: &Sets) -> Decision {
     // changes to, in any order (code cannot tell which `cd` ran before which write).
     let mut bases: BTreeSet<PathBuf> = cwd.iter().filter_map(|c| lexical(c)).collect();
     for d in &parsed.dirs {
-        let d = exp(d.as_str());
+        let Some(d) = exp(d.as_str()) else {
+            return Decision::Deny(BROKEN);
+        };
         let more: Vec<PathBuf> = if d.starts_with('/') {
             lexical(Path::new(&d)).into_iter().collect()
         } else if d.is_empty() {
@@ -862,7 +878,9 @@ fn shell(v: &Value, sets: &Sets) -> Decision {
                 return Decision::Deny(BROKEN);
             }
             for t in &words {
-                let t = exp(t.as_str());
+                let Some(t) = exp(t.as_str()) else {
+                    return Decision::Deny(BROKEN);
+                };
                 if t.is_empty() || t == "-" || device(&unmark(&t, false)) {
                     continue;
                 }
@@ -901,20 +919,72 @@ fn shell(v: &Value, sets: &Sets) -> Decision {
     }
 }
 
-/// Shell word `w` with `$HOME`, `${HOME}`, `$PWD`, `${PWD}` and a leading `~` / `~/` expanded.
-fn expand(w: &str, home: Option<&Path>, cwd: Option<&Path>) -> String {
+/// `p` as literal text in a shell path ([`mark`]ed: the shell never expands the glob or brace
+/// characters of the home or working folder); `None` when it is not UTF-8 or holds a
+/// stand-in.
+fn literal_path(p: &Path) -> Option<PathBuf> {
+    p.to_str()
+        .filter(|s| !has_marks(s))
+        .map(|s| PathBuf::from(mark(s)))
+}
+
+/// Shell word `w` with `$HOME`, `${HOME}`, `$PWD`, `${PWD}` and a leading unquoted tilde
+/// expanded: `~` / `~/…` to `home`, `~+` to `cwd`, `~user` to that user's home. A quoted `~` is
+/// a stand-in and stays. `None`: a variable or tilde that cannot be expanded (no usable home,
+/// an unknown user, `~-`).
+fn expand(w: &str, home: Option<&Path>, cwd: Option<&Path>) -> Option<String> {
     let mut w = w.to_string();
     for (var, val) in [("HOME", home), ("PWD", cwd)] {
-        let Some(val) = val.and_then(Path::to_str) else {
+        let (long, short) = (format!("${{{var}}}"), format!("${var}"));
+        if !w.contains(&short) && !w.contains(&long) {
             continue;
-        };
-        w = w
-            .replace(&format!("${{{var}}}"), val)
-            .replace(&format!("${var}"), val);
+        }
+        let val = val.and_then(Path::to_str)?;
+        w = w.replace(&long, val).replace(&short, val);
     }
-    match (w.strip_prefix('~'), home.and_then(Path::to_str)) {
-        (Some(rest), Some(h)) if rest.is_empty() || rest.starts_with('/') => format!("{h}{rest}"),
-        _ => w,
+    let Some(rest) = w.strip_prefix('~') else {
+        return Some(w);
+    };
+    let (name, tail) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+    let dir = match name {
+        "" => home.and_then(Path::to_str)?.to_string(),
+        "+" => cwd.and_then(Path::to_str)?.to_string(),
+        "-" => return None,
+        user => literal_path(&user_home(user)?)?.to_str()?.to_string(),
+    };
+    Some(format!("{dir}{tail}"))
+}
+
+/// The home folder of the user `name` in the passwd database; `None` when there is no such
+/// user or its entry has no absolute home.
+fn user_home(name: &str) -> Option<PathBuf> {
+    let c_name = std::ffi::CString::new(name).ok()?;
+    let mut buf: Vec<libc::c_char> = vec![0; 16 * 1024];
+    loop {
+        // SAFETY: an all-zero `passwd` is valid (null pointers, zero ids); getpwnam_r fills it.
+        let mut pwd: libc::passwd = unsafe { std::mem::zeroed() };
+        let mut found: *mut libc::passwd = std::ptr::null_mut();
+        // SAFETY: every pointer is valid for the call and `buf.len()` is the buffer's size.
+        let rc = unsafe {
+            libc::getpwnam_r(
+                c_name.as_ptr(),
+                &mut pwd,
+                buf.as_mut_ptr(),
+                buf.len(),
+                &mut found,
+            )
+        };
+        if rc == libc::ERANGE && buf.len() < 1 << 20 {
+            buf.resize(buf.len() * 4, 0);
+            continue;
+        }
+        if rc != 0 || found.is_null() || pwd.pw_dir.is_null() {
+            return None;
+        }
+        // SAFETY: `pw_dir` points to a NUL-terminated string inside `buf`, still alive here.
+        let dir = unsafe { std::ffi::CStr::from_ptr(pwd.pw_dir) };
+        let dir = PathBuf::from(OsStr::from_bytes(dir.to_bytes()));
+        return dir.is_absolute().then_some(dir);
     }
 }
 
@@ -1047,8 +1117,15 @@ fn sequence(inner: &str) -> bool {
 /// class (`[[:alpha:]]`) matches any character and a pattern with an extglob or zsh group
 /// (`@(…)`, `!(…)`) matches any name, so the hook errs towards matching.
 fn glob_match(pat: &[u8], name: &[u8], dotglob: bool) -> bool {
-    if pat.contains(&b'(') {
-        return true;
+    // An escaped `\(` is a literal parenthesis, no group.
+    let mut i = 0;
+    while i < pat.len() {
+        match pat[i] {
+            b'\\' => i += 1,
+            b'(' => return true,
+            _ => {}
+        }
+        i += 1;
     }
     if !dotglob && name.first() == Some(&b'.') && !matches!(pat, [b'.', ..] | [b'\\', b'.', ..]) {
         return false;
@@ -1138,11 +1215,13 @@ struct Parsed {
     dirs: Vec<String>,
 }
 
-/// Characters that mean something to brace expansion or a glob; quoted, they are kept as a
-/// private-use stand-in ([`mark`]) so they stay literal.
-const SPECIAL: &str = "*?[]{},\\()|";
-/// The first of the private-use stand-ins: `MARK + c` stands for the quoted ASCII `c`.
-const MARK: u32 = 0xE000;
+/// Characters that mean something to brace expansion, a glob or tilde expansion; quoted, they
+/// are kept as a private-use stand-in ([`mark`]) so they stay literal.
+const SPECIAL: &str = "*?[]{},\\()|~";
+/// The first of the stand-ins: `MARK + c` stands for the quoted ASCII `c`. Plane 16's private
+/// use area, which no icon font uses (Nerd Fonts' icons lie in the BMP's area and plane 15), so
+/// a command that holds one is refused without refusing icons.
+const MARK: u32 = 0x10_0000;
 
 /// `c` as a literal: its stand-in when it is one of [`SPECIAL`].
 fn literal(c: char) -> char {
@@ -1219,9 +1298,43 @@ struct Lexer {
     delim_next: Option<bool>,
     /// Here-documents whose text starts on the next line.
     heres: Vec<(String, bool)>,
+    /// The commands of a `$(…)` or backquote pair inside double quotes, read as scripts.
+    scripts: Vec<String>,
 }
 
 impl Lexer {
+    /// A `(` here opens an extglob or zsh group glued to the word's text (`.cl@(aude)`,
+    /// `!(x)`): the text ends in a character such a group follows, and the word is a program's
+    /// argument or a redirection's target. In a command word's place (`if(…)`, `then(…)`,
+    /// `!(…)`, `f() {…}`) it starts a subshell or a function, as in bash.
+    fn group_here(&self) -> bool {
+        let glued = self
+            .cur
+            .chars()
+            .last()
+            .is_some_and(|l| l.is_alphanumeric() || "@!+?*._-/~]".contains(l));
+        if !glued {
+            return false;
+        }
+        let from = self
+            .toks
+            .iter()
+            .rposition(|t| matches!(t, Tok::Sep))
+            .map_or(0, |i| i + 1);
+        let (mut program, mut target) = (false, false);
+        for t in &self.toks[from..] {
+            match t {
+                Tok::Redir(_) => target = true,
+                Tok::Word(w) => {
+                    program |= !target && !assignment(w) && !KEYWORDS.contains(&w.as_str());
+                    target = false;
+                }
+                Tok::Sep => {}
+            }
+        }
+        program || target
+    }
+
     fn flush(&mut self) {
         if !self.started {
             return;
@@ -1248,8 +1361,8 @@ impl Lexer {
 
 /// `cmd` split into words, separators and redirections (quotes removed: `'…'`, `"…"` with its
 /// backslash escapes; a backslash keeps the next character; `#` at a word's start ends the
-/// line), and the text of each here-document.
-fn tokens(cmd: &str) -> (Vec<Tok>, Vec<String>) {
+/// line), the text of each here-document, and the commands substituted inside double quotes.
+fn tokens(cmd: &str) -> (Vec<Tok>, Vec<String>, Vec<String>) {
     let mut lx = Lexer::default();
     let mut bodies = Vec::new();
     let mut chars = cmd.chars().peekable();
@@ -1279,6 +1392,32 @@ fn tokens(cmd: &str) -> (Vec<Tok>, Vec<String>) {
                             }
                             _ => lx.cur.push(literal('\\')),
                         },
+                        // Command substitution still runs inside double quotes.
+                        '$' if chars.peek() == Some(&'(') => {
+                            chars.next();
+                            let inner = substitution(&mut chars);
+                            lx.cur.push_str(&mark(&format!("$({inner})")));
+                            lx.scripts.push(inner);
+                        }
+                        '`' => {
+                            let mut inner = String::new();
+                            while let Some(e) = chars.next() {
+                                match e {
+                                    '`' => break,
+                                    '\\' => match chars.next() {
+                                        Some(f) if matches!(f, '$' | '`' | '\\') => inner.push(f),
+                                        Some(f) => {
+                                            inner.push('\\');
+                                            inner.push(f);
+                                        }
+                                        None => {}
+                                    },
+                                    _ => inner.push(e),
+                                }
+                            }
+                            lx.cur.push_str(&mark(&format!("`{inner}`")));
+                            lx.scripts.push(inner);
+                        }
                         _ => lx.cur.push(literal(d)),
                     }
                 }
@@ -1291,15 +1430,10 @@ fn tokens(cmd: &str) -> (Vec<Tok>, Vec<String>) {
                     lx.cur.push(literal(e));
                 }
             }
-            // An extglob or zsh group right after a word's text (`.cl@(aude)`, `!(x)`): part
-            // of the word, a glob that can match anything ([`glob_match`]). Not after `$`
-            // (`$(…)`) or `=` (an array).
-            '(' if lx
-                .cur
-                .chars()
-                .last()
-                .is_some_and(|l| l.is_alphanumeric() || "@!+?*._-/~]".contains(l)) =>
-            {
+            // An extglob or zsh group right after an argument's text (`.cl@(aude)`, `!(x)`):
+            // part of the word, a glob that can match anything ([`glob_match`]). Not after `$`
+            // (`$(…)`) or `=` (an array), nor glued to a command word ([`Lexer::group_here`]).
+            '(' if lx.group_here() => {
                 lx.cur.push('(');
                 let mut depth = 1u32;
                 for d in chars.by_ref() {
@@ -1366,7 +1500,49 @@ fn tokens(cmd: &str) -> (Vec<Tok>, Vec<String>) {
         }
     }
     lx.flush();
-    (lx.toks, bodies)
+    (lx.toks, bodies, lx.scripts)
+}
+
+/// The text of a `$(…)` after its `(`, up to its closing `)` (taken off `chars`), across nested
+/// parentheses, quotes and backslashes.
+fn substitution(chars: &mut Peekable<Chars<'_>>) -> String {
+    let mut out = String::new();
+    let mut depth = 1u32;
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => {
+                out.push(c);
+                out.extend(chars.next());
+                continue;
+            }
+            '\'' | '"' => {
+                out.push(c);
+                while let Some(e) = chars.next() {
+                    out.push(e);
+                    if e == c {
+                        break;
+                    }
+                    if e == '\\'
+                        && c == '"'
+                        && let Some(f) = chars.next()
+                    {
+                        out.push(f);
+                    }
+                }
+                continue;
+            }
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    break;
+                }
+            }
+            _ => {}
+        }
+        out.push(c);
+    }
+    out
 }
 
 /// The lines of a here-document up to its `delim` line (all that is left when there is none).
@@ -1394,7 +1570,12 @@ fn here_body(chars: &mut Peekable<Chars<'_>>, delim: &str, strip: bool) -> Strin
 
 /// Adds what `cmd` writes and changes to into `out`; `depth` counts the commands it is nested in.
 fn read_command(cmd: &str, depth: u8, out: &mut Parsed) {
-    let (toks, bodies) = tokens(cmd);
+    let (toks, bodies, scripts) = tokens(cmd);
+    if depth < NEST_MAX {
+        for s in &scripts {
+            read_command(s, depth + 1, out);
+        }
+    }
     let mut words: Vec<String> = Vec::new();
     let mut stdin_shell = false;
     let mut strings: Vec<String> = Vec::new();
@@ -1656,14 +1837,21 @@ fn writes_of(prog: &str, args: &[String], depth: u8, out: &mut Parsed) -> bool {
         p if CHANGES_ARGS.contains(&p) => {
             w.extend(plain(args, &[]).into_iter().cloned());
             w.extend(values(args, &["--target-directory"]));
-            if REMOVES.contains(&p) {
+            if matches!(p, "mv" | "move-item" | "mi" | "move") {
+                out.removes.extend(move_sources(args).into_iter().cloned());
+            } else if REMOVES.contains(&p) {
                 out.removes.extend(plain(args, &[]).into_iter().cloned());
                 out.removes.extend(values(args, &["--target-directory"]));
             }
         }
         p if COPIES_TO.contains(&p) => {
             let all = plain(args, &[]);
-            let to = values(args, &["-t", "--target-directory", "-destination"]);
+            // rsync's and scp's `-t` is no target folder (`rsync -at`: keep times).
+            let to = if matches!(p, "rsync" | "scp") {
+                Vec::new()
+            } else {
+                values(args, &["-t", "--target-directory", "-destination"])
+            };
             // A hard link is the same file under a second name: a later write to the link is a
             // write to its source, so the source counts as written now.
             let symbolic = args.iter().any(|a| {
@@ -1679,22 +1867,36 @@ fn writes_of(prog: &str, args: &[String], depth: u8, out: &mut Parsed) -> bool {
             if (matches!(p, "ln" | "link") && !symbolic) || cp_link {
                 w.extend(all.iter().map(|a| a.to_string()));
             }
-            if p == "install" && args.iter().any(|a| a == "-d" || a == "--directory") {
-                w.extend(all.into_iter().cloned());
-            } else if !to.is_empty() {
-                w.extend(to);
-            } else if let Some(last) = all.last().filter(|_| all.len() >= 2) {
-                // rsync / scp to `host:path` writes on another machine.
-                let remote = matches!(p, "rsync" | "scp")
-                    && last
-                        .find(':')
-                        .is_some_and(|c| last.find('/').is_none_or(|s| c < s));
-                if !remote {
-                    w.push(last.to_string());
-                }
-            } else if matches!(p, "ln" | "link") {
-                w.push(".".into());
+            let dest: Vec<String> =
+                if p == "install" && args.iter().any(|a| a == "-d" || a == "--directory") {
+                    all.into_iter().cloned().collect()
+                } else if !to.is_empty() {
+                    to
+                } else if let Some(last) = all.last().filter(|_| all.len() >= 2) {
+                    // rsync / scp to `host:path` writes on another machine.
+                    let remote = matches!(p, "rsync" | "scp")
+                        && last
+                            .find(':')
+                            .is_some_and(|c| last.find('/').is_none_or(|s| c < s));
+                    if remote {
+                        Vec::new()
+                    } else {
+                        vec![last.to_string()]
+                    }
+                } else if matches!(p, "ln" | "link") {
+                    vec![".".into()]
+                } else {
+                    Vec::new()
+                };
+            // `rsync --delete…` / `--del` removes what the destination holds beyond the source.
+            if p == "rsync"
+                && args
+                    .iter()
+                    .any(|a| a == "--del" || a.starts_with("--delete"))
+            {
+                out.removes.extend(dest.iter().cloned());
             }
+            w.extend(dest);
         }
         "dd" => w.extend(
             args.iter()
@@ -1830,11 +2032,13 @@ fn writes_of(prog: &str, args: &[String], depth: u8, out: &mut Parsed) -> bool {
                 .take_while(|a| !a.starts_with('-') && !matches!(a.as_str(), "(" | "!"))
                 .cloned()
                 .collect();
-            let mut changes = false;
+            // `changes`: it deletes or runs a writing program on what it finds; `removes`: one
+            // that removes, moves or changes permissions (D-WS2-46 for its start folders).
+            let (mut changes, mut removes) = (false, false);
             let mut i = 0;
             while let Some(a) = args.get(i) {
                 match a.as_str() {
-                    "-delete" => changes = true,
+                    "-delete" => (changes, removes) = (true, true),
                     "-exec" | "-execdir" | "-ok" | "-okdir" => {
                         let from = i + 1;
                         let end = args[from..]
@@ -1845,7 +2049,10 @@ fn writes_of(prog: &str, args: &[String], depth: u8, out: &mut Parsed) -> bool {
                             let mut inner = Parsed::default();
                             simple(&args[from..end], depth + 1, &mut inner);
                             changes |= !inner.writes.is_empty();
+                            removes |= !inner.removes.is_empty();
                             w.extend(inner.writes.into_iter().filter(|t| !t.contains("{}")));
+                            out.removes
+                                .extend(inner.removes.into_iter().filter(|t| !t.contains("{}")));
                         }
                         i = end;
                     }
@@ -1857,8 +2064,13 @@ fn writes_of(prog: &str, args: &[String], depth: u8, out: &mut Parsed) -> bool {
                 i += 1;
             }
             if changes {
-                if starts.is_empty() {
-                    w.push(".".into());
+                let starts = if starts.is_empty() {
+                    vec![".".to_string()]
+                } else {
+                    starts
+                };
+                if removes {
+                    out.removes.extend(starts.iter().cloned());
                 }
                 w.extend(starts);
             }
@@ -1886,26 +2098,11 @@ fn writes_of(prog: &str, args: &[String], depth: u8, out: &mut Parsed) -> bool {
             }
         }
         p if SHELLS.contains(&p) => {
-            // With `-c` the script is the first word after it that is no option (`-e`,
-            // `-o pipefail`, one `--`).
+            // With `-c` the script is the first word after it that is no option.
             let script = args
                 .iter()
                 .position(|a| cluster(a, false).is_some_and(|c| c.contains('c')))
-                .and_then(|i| {
-                    let mut j = i + 1;
-                    while let Some(a) = args.get(j) {
-                        if a == "--" {
-                            return args.get(j + 1);
-                        } else if a == "-o" || a == "+o" {
-                            j += 2;
-                        } else if a.len() > 1 && (a.starts_with('-') || a.starts_with('+')) {
-                            j += 1;
-                        } else {
-                            return Some(a);
-                        }
-                    }
-                    None
-                });
+                .and_then(|i| shell_operand(&args[i + 1..]));
             return match script {
                 Some(s) => {
                     if depth < NEST_MAX {
@@ -1916,9 +2113,7 @@ fn writes_of(prog: &str, args: &[String], depth: u8, out: &mut Parsed) -> bool {
                 None => {
                     args.iter()
                         .any(|a| cluster(a, false).is_some_and(|c| c.contains('s')))
-                        || plain(args, &["-o", "-O", "+o", "+O"])
-                            .first()
-                            .is_none_or(|f| reads_stdin(f))
+                        || shell_operand(args).is_none_or(|f| reads_stdin(f))
                 }
             };
         }
@@ -1935,6 +2130,54 @@ fn writes_of(prog: &str, args: &[String], depth: u8, out: &mut Parsed) -> bool {
     // `-C <dir>` / `--directory=<dir>` (git, make, tar) works in that folder.
     out.dirs.extend(values(args, &["-C", "--directory"]));
     false
+}
+
+/// The first word of a shell's `args` that is no option: options start with `-` or `+`
+/// (`-e`, `+x`); `-o` / `+o` / `-O` / `+O` / `--rcfile` / `--init-file` take the next word;
+/// after `--` the next word is it.
+fn shell_operand(args: &[String]) -> Option<&String> {
+    let mut j = 0;
+    while let Some(a) = args.get(j) {
+        if a == "--" {
+            return args.get(j + 1);
+        } else if matches!(
+            a.as_str(),
+            "-o" | "+o" | "-O" | "+O" | "--rcfile" | "--init-file"
+        ) {
+            j += 2;
+        } else if a.len() > 1 && (a.starts_with('-') || a.starts_with('+')) {
+            j += 1;
+        } else {
+            return Some(a);
+        }
+    }
+    None
+}
+
+/// What `mv` (or PowerShell's `Move-Item`) moves away: its words that are no option, without
+/// the destination (the last one, or the value of `-t`, `--target-directory`, `-Destination`).
+/// `mv` cannot replace a non-empty folder, so only the sources can remove one (D-WS2-48).
+fn move_sources(args: &[String]) -> Vec<&String> {
+    let mut out = Vec::new();
+    let (mut options, mut skip) = (true, false);
+    for a in args {
+        if skip {
+            skip = false;
+        } else if options && a == "--" {
+            options = false;
+        } else if options && a.starts_with('-') && a != "-" {
+            // As [`values`] reads them: `-t dir`, `-ft dir`, `-tdir` (no value after it).
+            let short_t = a == "-t"
+                || (!a.starts_with("-t") && cluster(a, false).is_some_and(|c| c.ends_with('t')));
+            skip = short_t || a == "--target-directory" || a.eq_ignore_ascii_case("-destination");
+        } else {
+            out.push(a);
+        }
+    }
+    if values(args, &["-t", "--target-directory", "-destination"]).is_empty() {
+        out.pop();
+    }
+    out
 }
 
 /// `f` names the standard input: a shell given it runs what it reads there.
