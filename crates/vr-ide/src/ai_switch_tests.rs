@@ -1915,6 +1915,104 @@ fn no_session_id_switches_to_a_new_conversation() {
     }
 }
 
+/// FU-AUTOSW AC-1, AC-2: the switch at a limit takes the conversation along whenever the account
+/// taken can open it (its history holds the transcript), whatever the tab's first start found
+/// about its own history: that start may have found it unshared for a moment, and a later
+/// start linked it. Same tab, name, folder and place; resumed by id; the continue prompt once.
+#[test]
+fn a_limit_switch_keeps_the_conversation_the_new_account_can_open() {
+    let mut e = setup(&["work", "personal"]);
+    let i = e.open(Some("work"), Some(ID));
+    e.app.ai.sessions[i].shared = false;
+    e.app.ai.sessions[i].name = Some("fix".into());
+    let (serial, root) = (
+        e.app.ai.sessions[i].serial,
+        e.app.ai.sessions[i].root.clone(),
+    );
+    let place = e.app.ai.sessions[i].tab.place();
+    e.limit(i);
+    let text = e.switched(i, Some("personal"));
+    // The argument row may wrap on the screen.
+    let argv = squeeze(&text);
+    assert!(argv.contains(&format!("--base|--resume|{ID}|")), "{text}");
+    assert!(!argv.contains("--continue"), "{text}");
+    assert_eq!(e.app.ai.sessions.len(), 1, "the same tab");
+    let s = &e.app.ai.sessions[i];
+    assert_eq!(s.serial, serial);
+    assert_eq!(s.root, root);
+    assert_eq!(s.tab.place(), place);
+    assert_eq!(s.session_id(), Some(ID));
+    assert_eq!(e.app.ai.label(i), "fix@personal", "its name kept");
+    let notices = e.notices();
+    assert!(
+        notices
+            .iter()
+            .any(|n| n.starts_with("switched from claude@work to claude@personal")),
+        "{notices:?}"
+    );
+    assert!(
+        !notices.iter().any(|n| n.contains("new conversation")),
+        "{notices:?}"
+    );
+    wait_for(&e.app, i, boxed);
+    e.step(0);
+    e.step(1100);
+    wait_for(&e.app, i, |s| s.contains(&format!("GOT:{PROMPT}")));
+}
+
+/// FU-AUTOSW AC-3: a known id whose transcript the account taken cannot reach (not written yet,
+/// or kept elsewhere) is never passed to `--resume`, where claude would only exit with "No
+/// conversation found" and leave a dead tab: the run on the next account starts a new
+/// conversation, one warning says the old one stays on the account left, nothing is typed.
+#[test]
+fn a_limit_switch_without_a_reachable_transcript_starts_new_with_one_notice() {
+    let mut e = setup(&["work", "personal"]);
+    let i = e.open(Some("work"), Some(ID));
+    assert!(
+        e.app.ai.sessions[i].shared,
+        "its start found the history shared"
+    );
+    e.transcript(ID, false);
+    let (serial, root) = (
+        e.app.ai.sessions[i].serial,
+        e.app.ai.sessions[i].root.clone(),
+    );
+    e.limit(i);
+    let text = e.switched_late(i, Some("personal"));
+    let argv = squeeze(&text);
+    assert!(!argv.contains("--resume"), "{text}");
+    assert!(!argv.contains("--continue"), "{text}");
+    assert!(!argv.contains(ID), "{text}");
+    let s = &e.app.ai.sessions[i];
+    assert!(s.running(), "a live run, not a dead tab");
+    assert_eq!(s.mode, StartMode::New);
+    assert_eq!(
+        (s.serial, &s.root),
+        (serial, &root),
+        "the same tab and folder"
+    );
+    let notices = e.notices();
+    let said: Vec<&String> = notices
+        .iter()
+        .filter(|n| n.contains("new conversation"))
+        .collect();
+    assert_eq!(said.len(), 1, "{notices:?}");
+    assert!(
+        said[0].starts_with("switched from claude@work to claude@personal")
+            && said[0].ends_with("; new conversation, the old one stays on claude@work"),
+        "{notices:?}"
+    );
+    wait_for(&e.app, i, boxed);
+    for _ in 0..4 {
+        e.step(1100);
+    }
+    assert_eq!(
+        e.log(),
+        ["start work", "got work limit", "start personal"],
+        "nothing typed into the new conversation"
+    );
+}
+
 /// AC-7: `/ai autoswitch off` for the session, or the setting, leaves the limit a notice; the
 /// tab's label carries the mark while it is off.
 #[test]
@@ -3577,6 +3675,10 @@ impl Env {
             session_id: Some(id.to_string()),
             ..Default::default()
         });
+        // As in `open`: a conversation under way has its transcript in the account's history.
+        if let Some(id) = id {
+            self.transcript(id, true);
+        }
         wait_for(&self.app, i, |s| s.contains("ACCT:"));
         i
     }
