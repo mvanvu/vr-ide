@@ -3248,12 +3248,12 @@ fn menu_switch_without_an_id_starts_new_on_the_chosen_account() {
     );
     assert_eq!(e.app.ai.sessions[a].mode, StartMode::New);
 
-    // An unshared history cannot be resumed elsewhere either: a new conversation, not a refusal.
+    // An id known but with no transcript in any history (this tab was opened without one, so
+    // none was written) is not resumed elsewhere either: a new conversation, not a refusal.
     e.app.ai.sessions[a].usage = Some(usage::Usage {
         session_id: Some(ID.to_string()),
         ..Default::default()
     });
-    e.app.ai.sessions[a].shared = false;
     e.settle(a, "ACCT:personal");
     menu_choose(&mut e, a, Some("work"));
     let text = e.switched(a, Some("work"));
@@ -3325,6 +3325,52 @@ fn menu_switch_without_a_reachable_transcript_starts_new_with_one_notice() {
         "{:?}",
         e.notices()
     );
+}
+
+/// BUG-ACCSW AC-3: the chosen account opens only what its own history entry holds. Its entry is
+/// linked to another folder (left as found: "links elsewhere"), so the transcript in the shared
+/// history is out of its reach: no `--resume` (claude would refuse the id), no `--continue`, a
+/// new conversation and exactly one notice.
+#[test]
+fn menu_switch_to_an_account_that_keeps_its_own_history_starts_new_with_one_notice() {
+    let mut e = setup(&["work", "personal"]);
+    let a = e.open(Some("work"), Some(ID));
+    let entry = accounts::path_of(&e.state, "personal")
+        .unwrap()
+        .join("projects");
+    if entry.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+        std::fs::remove_dir_all(&entry).unwrap();
+    } else {
+        let _ = std::fs::remove_file(&entry);
+    }
+    let elsewhere = e.d.path().join("elsewhere");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, &entry).unwrap();
+    let kept = e.app.ai.history_dirs["claude"]
+        .join("-proj")
+        .join(format!("{ID}.jsonl"));
+    assert!(kept.is_file(), "the shared history holds the transcript");
+    e.settle(a, "ACCT:work");
+    menu_choose(&mut e, a, Some("personal"));
+    let text = e.switched(a, Some("personal"));
+    let argv = squeeze(&text);
+    assert!(!argv.contains("--resume"), "{text}");
+    assert!(!argv.contains("--continue"), "{text}");
+    assert!(e.app.ai.sessions[a].running(), "a live run, not a dead tab");
+    assert_eq!(e.app.ai.sessions[a].mode, StartMode::New);
+    let said = "claude@personal: new conversation; the old one stays on claude@work";
+    assert_eq!(
+        e.notices().iter().filter(|n| n.as_str() == said).count(),
+        1,
+        "{:?}",
+        e.notices()
+    );
+    assert_eq!(
+        std::fs::read_link(&entry).unwrap(),
+        elsewhere,
+        "left as found"
+    );
+    assert!(kept.is_file(), "the old conversation stays");
 }
 
 /// D63 (A1): the tab menu lists the tool's named accounts only (no `default`), so a tab can

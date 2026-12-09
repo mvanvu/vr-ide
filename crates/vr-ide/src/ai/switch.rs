@@ -953,7 +953,7 @@ fn take(
 /// on `to` at once.
 pub fn to_account(app: &mut App, i: usize, to: Option<String>, now: Instant) -> Result<(), String> {
     let s = app.ai.sessions.get(i).ok_or("the session is gone")?;
-    let (tool, from) = (s.tool.clone(), s.account.clone());
+    let (tool, from, root) = (s.tool.clone(), s.account.clone(), s.root.clone());
     let who = usage::account_name(&tool, from.as_deref());
     let target = usage::account_name(&tool, to.as_deref());
     if to == from {
@@ -981,8 +981,9 @@ pub fn to_account(app: &mut App, i: usize, to: Option<String>, now: Instant) -> 
     // The link first: making it needs the account to itself (as a session start does). An
     // unshared target still runs, on a new conversation (D65).
     let shared = super::share_history(app, &tool, to.as_deref());
-    let id =
-        id.filter(|id| reachable(app, &tool, to.as_deref(), id).unwrap_or(was_shared && shared));
+    let id = id.filter(|id| {
+        reachable(app, &tool, to.as_deref(), id, &root).unwrap_or(was_shared && shared)
+    });
     let lock = match &to {
         None => None,
         Some(name) => {
@@ -1023,11 +1024,17 @@ pub fn to_account(app: &mut App, i: usize, to: Option<String>, now: Instant) -> 
     Ok(())
 }
 
-/// Whether account `to` of `tool` can open conversation `id`: the account's history entry (the
-/// tool's shared folder for its own config) holds the transcript ([`super::history::holds`]).
-/// `None` when that is not known (a tool that keeps its conversations another way, no state
-/// folder, no shared folder).
-fn reachable(app: &App, tool: &str, to: Option<&str>, id: &str) -> Option<bool> {
+/// Whether account `to` of `tool` can open conversation `id`, started in folder `root`: the
+/// account's history entry (the tool's shared folder for its own config) holds the transcript
+/// ([`super::history::holds`]). `None` when that is not known (a tool that keeps its
+/// conversations another way, no state folder, no shared folder).
+fn reachable(
+    app: &App,
+    tool: &str,
+    to: Option<&str>,
+    id: &str,
+    root: &std::path::Path,
+) -> Option<bool> {
     let history = match to {
         None => app.ai.history_dirs.get(tool)?.clone(),
         Some(name) => {
@@ -1037,7 +1044,7 @@ fn reachable(app: &App, tool: &str, to: Option<&str>, id: &str) -> Option<bool> 
             accounts::path_of(state, name).ok()?.join(entry)
         }
     };
-    super::history::holds(&history, tool, id)
+    super::history::holds(&history, tool, id, root)
 }
 
 /// D-WS2-6, AC-T2: "AI: Start Team" with plain claude session `i` focused makes that tab the
