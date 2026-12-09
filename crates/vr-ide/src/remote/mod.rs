@@ -862,20 +862,34 @@ fn poll_handover(app: &mut App) {
                             add_place(app, Some(id), folders.unwrap_or_default(), missing)
                         }
                         (None, Some(folders)) => add_place(app, None, folders, missing),
-                        (None, None) => end_handover(app, false),
+                        // A new place needs a folder: the connect ends and says so.
+                        (None, None) => {
+                            let e = app.t("rconnect.err_no_folder").to_string();
+                            open_failed(app, &target, &e);
+                        }
                     }
                 }
-                Err(e) => {
-                    let text = app.tf(
-                        "rconnect.open_failed",
-                        &[("target", &target), ("error", &e)],
-                    );
-                    end_handover(app, false);
-                    app.error(text);
-                }
+                Err(e) => open_failed(app, &target, &e),
             }
         }
     }
+}
+
+/// The connect's folders did not become a place: the handover ends (its master closes) and
+/// one error notice names the target and why.
+fn open_failed(app: &mut App, target: &str, error: &str) {
+    let text = app.tf(
+        "rconnect.open_failed",
+        &[("target", &target), ("error", &error)],
+    );
+    end_handover(app, false);
+    app.error(text);
+}
+
+/// Opens no folder on the handover's helper (tests: the end of a connect that opened none).
+#[cfg(test)]
+pub(crate) fn open_no_folder(app: &mut App) {
+    open_folders(app, Vec::new());
 }
 
 /// The opened folders without the file system (they are server paths, compared as stored like
@@ -952,6 +966,7 @@ fn add_place(
             app.remote_ui.helper_dirs.retain(|(p, _)| *p != id);
             app.remote_ui.helper_dirs.push((id, helper_dir));
             app.remote_ui.record_recent(&h.target, folders);
+            crate::commands::explorer::reveal_section(app, id);
             return;
         }
         Err(refused) => *refused,

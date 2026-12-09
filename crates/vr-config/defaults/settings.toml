@@ -9,8 +9,8 @@ insert_spaces = true
 theme = "synthwave"
 # Explorer shows dotfiles (.env, .github, ...), like VS Code.
 show_hidden = true
-# Explorer shows paths matched by .gitignore (toggle: explorer.toggle_ignored).
-show_ignored = false
+# Explorer shows paths matched by .gitignore, dimmed, like VS Code (toggle: explorer.toggle_ignored).
+show_ignored = true
 # Syntax highlighting is switched off for files larger than this (10 MiB).
 max_highlight_bytes = 10485760
 # Terminal scrollback lines (M5).

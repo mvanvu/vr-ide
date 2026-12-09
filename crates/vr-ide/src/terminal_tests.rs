@@ -2130,3 +2130,70 @@ fn bottom_divider_is_a_drag_handle() {
     draw(&mut app, 80, 24);
     assert_eq!(app.layout.terminal_top.y, top.y - 3);
 }
+
+fn ctrl_shift_c(app: &mut App) {
+    key(
+        app,
+        KeyCode::Char('C'),
+        KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+    );
+}
+
+#[test]
+fn ctrl_shift_c_copies_the_selection_and_never_reaches_the_program() {
+    let (_d, mut app, clip) = term_app();
+    app.keyboard_enhanced = true;
+    app.terminal.tabs.push(fake_tab("sh", TermStatus::Running));
+    app.terminal.visible = true;
+    app.focus = Focus::Terminal;
+    draw(&mut app, 80, 24);
+    app.terminal.selection = Some(crate::commands::terminal::Selection {
+        anchor: (0, 2),
+        head: (1, 3),
+    });
+    ctrl_shift_c(&mut app);
+    assert_eq!(clip.contents().as_deref(), Some("ls --color\ndocs"));
+    assert!(app.terminal.selection.is_some(), "the selection stays");
+}
+
+#[test]
+fn ctrl_shift_c_without_a_selection_says_so_and_copies_nothing() {
+    let (_d, mut app, clip) = term_app();
+    app.keyboard_enhanced = true;
+    app.terminal.tabs.push(fake_tab("sh", TermStatus::Running));
+    app.terminal.visible = true;
+    app.focus = Focus::Terminal;
+    draw(&mut app, 80, 24);
+    ctrl_shift_c(&mut app);
+    assert_eq!(clip.contents(), None);
+    assert!(
+        app.notices
+            .iter()
+            .any(|n| n.text == app.t("terminal.nothing_to_copy")),
+        "{:?}",
+        app.notices
+    );
+}
+
+#[test]
+fn ctrl_shift_c_copies_an_ai_session_selection() {
+    use crate::ai::AiSession;
+    use crate::ai::spawn::StartMode;
+    let (_d, mut app, clip) = term_app();
+    app.keyboard_enhanced = true;
+    app.ai.sessions.push(AiSession::new(
+        fake_tab("claude", TermStatus::Running),
+        "claude",
+        None,
+        PathBuf::from("/tmp"),
+        StartMode::New,
+    ));
+    app.ai.visible = true;
+    app.focus = Focus::Ai;
+    app.ai.selection = Some(crate::commands::terminal::Selection {
+        anchor: (0, 2),
+        head: (1, 3),
+    });
+    ctrl_shift_c(&mut app);
+    assert_eq!(clip.contents().as_deref(), Some("ls --color\ndocs"));
+}

@@ -529,6 +529,7 @@ error = "Dòng lệnh: {error}"
 none_started = "không khởi động được cửa sổ dòng lệnh nào"
 busy_new_tab = "cửa sổ dòng lệnh đang chạy một chương trình: lệnh sẽ chạy trong một thẻ dòng lệnh mới"
 copy_failed = "Dòng lệnh: sao chép không thành công: {error}"
+nothing_to_copy = "Dòng lệnh: chưa chọn gì để sao chép"
 quit_one = "1 cửa sổ dòng lệnh vẫn đang chạy; thoát sẽ kết thúc nó."
 quit_many = "{n} cửa sổ dòng lệnh vẫn đang chạy; thoát sẽ kết thúc chúng."
 quit_ai_one = "1 phiên AI vẫn đang chạy; thoát sẽ kết thúc nó."
@@ -944,6 +945,7 @@ err_root_refused = "tài khoản trên máy chủ là root: xác nhận để ch
 err_elevated = "trình trợ giúp từ chối khởi động với quyền được nâng"
 err_worker = "việc kiểm tra thư mục đã dừng bất ngờ"
 err_place = "cửa sổ này không thể trở thành không gian làm việc SSH"
+err_no_folder = "không có thư mục nào được mở"
 
 # R29a: a remote window after the connect (status row, link notices) and the disk-change wording.
 [rlife]

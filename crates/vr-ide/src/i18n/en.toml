@@ -533,6 +533,7 @@ error = "Terminal: {error}"
 none_started = "no terminal could be started"
 busy_new_tab = "the active terminal is running a program: the command runs in a new terminal tab"
 copy_failed = "Terminal: copy failed: {error}"
+nothing_to_copy = "Terminal: nothing selected to copy"
 quit_one = "1 terminal still running; quitting ends it."
 quit_many = "{n} terminals still running; quitting ends them."
 quit_ai_one = "1 AI session still running; quitting ends it."
@@ -950,6 +951,7 @@ err_root_refused = "the remote account is root: confirm to start the remote help
 err_elevated = "the remote helper refused to start with raised privileges"
 err_worker = "the folder check stopped unexpectedly"
 err_place = "this window could not become an SSH workspace"
+err_no_folder = "no folder was opened"
 
 # R29a: a remote window after the connect (status row, link notices) and the disk-change wording.
 [rlife]
