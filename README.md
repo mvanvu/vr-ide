@@ -913,8 +913,12 @@ alone switches nothing; only the limit message does.
   shared, and accounts vr-ide has not yet seen working — an account counts as working once
   claude has run on it in vr-ide and reported its usage, so sign in and use each account once.
   An account that shows the login screen is taken as not working and the next one is tried.
-- Nothing is switched, and a notice says why, when the conversation id is not known yet (claude
-  reports it with its usage), or no account is left. When every other account is limited:
+- The conversation goes along only when the next account can open it, as for a switch by hand:
+  its transcript is in that account's history. When it cannot (the id is not known yet, claude
+  reports it with its usage, or the transcript is not there), the next account still takes over
+  on a new conversation, nothing is typed into it, and the notice ends `; new conversation, the
+  old one stays on claude@work` (never an id claude would only refuse).
+- Nothing is switched, and a notice says why, when no account is left. When every other account is limited:
   `all claude accounts are limited until 15:00` (the earliest reset of the others); otherwise
   each one with its reason, e.g. `no other claude account can be used now (claude: not used in
   vr-ide yet; claude@home: busy (being removed or set up); claude@team: limited until 15:00)`. The reasons: limited,

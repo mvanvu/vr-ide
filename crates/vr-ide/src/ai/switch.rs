@@ -213,9 +213,9 @@ struct Pending {
     until: Option<i64>,
     /// The conversation, a canonical UUID; `None` when the switch cannot take its conversation
     /// along, whether chosen by hand (D65) or made by itself at a limit (AC-20): the id is not
-    /// known, or one of the two histories is not the shared one (a switch by hand: the
-    /// account chosen cannot open the transcript, [`reachable`]). The new run then starts a new
-    /// conversation.
+    /// known, or the target account cannot open the transcript ([`reachable`]; for a tool where
+    /// that is not known, one of the two histories is not the shared one). The new run then
+    /// starts a new conversation.
     id: Option<String>,
     /// The target's history is the shared one.
     shared: bool,
@@ -553,7 +553,8 @@ pub(crate) fn tick(app: &mut App, now: Instant) -> bool {
 
 /// Session `i` hit its limit (a new event): with auto-switch on and a usable next account, its
 /// run is hung up and the switch begins, on the same conversation by id when the id is known and
-/// the history shared, else on a new conversation (AC-20; never the continue arguments, SEC-31);
+/// the account taken can open it ([`reachable`]), else on a new conversation (AC-20; never the
+/// continue arguments, SEC-31, nor an id the tool would only refuse);
 /// with every account limited, the session waits for the earliest known reset (D90); else a
 /// notice says why not, where the limit notice does not already.
 pub fn on_limit(app: &mut App, i: usize, now: Instant) {
@@ -634,11 +635,11 @@ fn wait_after_settle(app: &mut App, i: usize, now: Instant, secs: i64) {
 /// with none left, it waits for the earliest known reset (D90) or a notice says why not.
 fn move_on(app: &mut App, i: usize, now: Instant, secs: i64) {
     let s = &mut app.ai.sessions[i];
-    let tool = s.tool.clone();
-    let from = s.account.clone();
-    // Without the id, or without the shared history (its start said so), the conversation
-    // cannot go along: the next account still takes over, on a new one (AC-20).
-    let id = s.session_id().filter(|_| s.shared).map(str::to_string);
+    let (tool, from, root) = (s.tool.clone(), s.account.clone(), s.root.clone());
+    let id = s.session_id().map(str::to_string);
+    // Only what the tab's first start found about its history: a later start of the account
+    // may have linked it since. Used only where the target's history cannot be looked into.
+    let was_shared = s.shared;
     if !room(s, now) {
         turn_off(app, i);
         return;
@@ -651,6 +652,10 @@ fn move_on(app: &mut App, i: usize, now: Instant, secs: i64) {
         wait_or_notice(app, i, until, &skipped, now, secs);
         return;
     };
+    // As for a switch by hand: the conversation goes along when the account taken can open it,
+    // looked up after `choose` linked its history. Without the id, or with a transcript it
+    // cannot reach, the account still takes over, on a new conversation (AC-20).
+    let id = id.filter(|id| reachable(app, &tool, to.as_deref(), id, &root).unwrap_or(was_shared));
     let s = &mut app.ai.sessions[i];
     s.tab.hang_up();
     let owed = std::mem::take(&mut s.switch.owed);
@@ -1387,7 +1392,7 @@ fn run(
     // The session's own place: a switch never moves a session to this machine (SEC-S1).
     let place = super::place_of(app, i);
     let started = super::find_tool(app, &tool_name).and_then(|tool| {
-        // Without the id (or the shared history) a new conversation starts, chosen by hand (D65)
+        // Without an id the target can open, a new conversation starts, chosen by hand (D65)
         // or not (AC-20); SEC-31: never the continue arguments.
         let start = match id.as_deref() {
             Some(id) => spawn::Start::Id(id),
@@ -1479,7 +1484,7 @@ fn run(
                 None => format!("switched from {from} to {target}"),
             };
             if id.is_none() {
-                // AC-20: the conversation could not go along (no id, or no shared history).
+                // AC-20: the conversation could not go along (no id, or none the target can open).
                 text.push_str(&format!("; new conversation, the old one stays on {from}"));
             }
             p.phase = Phase::Starting {
