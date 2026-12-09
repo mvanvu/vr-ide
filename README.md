@@ -829,9 +829,11 @@ config is not reopened (one notice names those tabs and the accounts to pick).
   a restored session reopens on the same account, or not at all (a notice) when its folder is
   missing or not safe — never on `default`.
 - Switch: right-click a session's tab ([Tab menu](#tab-menu)) and pick another account. The tab switches at once, busy or
-  not, with no question: it resumes the conversation by its id when that account shares the
-  history, else it starts a new conversation with the notice `claude@personal: new conversation;
-  the old one stays on claude@work`. Without a known id a restart (Enter on an exited tab, a
+  not, with no question, and keeps its name and folder: it resumes the conversation by its id
+  when that account can open it (for claude: the conversation's transcript is in that account's
+  history, which the shared history gives every account), else it starts a new conversation with
+  the one notice `claude@personal: new conversation; the old one stays on claude@work` (never
+  an id claude would only refuse). Without a known id a restart (Enter on an exited tab, a
   reopened tab) of a tool that has accounts also starts a new conversation, never `--continue`.
 - Remove: `del` on the account in the picker, or `Remove account…` in a tab's right-click menu
   (then the account; an account a session uses is not listed there). It asks first, and is

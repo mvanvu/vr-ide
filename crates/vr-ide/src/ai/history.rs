@@ -173,6 +173,80 @@ fn resolve(p: &Path) -> Option<PathBuf> {
     }
 }
 
+/// At most this many project folders are looked at for one conversation ([`holds`]).
+pub const MAX_PROJECTS: usize = 10_000;
+
+/// Longest project folder name claude uses as is; a longer one gets a hash ([`claude_project`]).
+const PROJECT_NAME_MAX: usize = 200;
+
+/// The project folder claude keeps the conversations started in `root` in: the path with every
+/// character other than an ASCII letter or digit replaced by `-`, one per UTF-16 unit as claude
+/// counts them (`/home/u/my_app.v2` → `-home-u-my-app-v2`). `None` for a name longer than
+/// [`PROJECT_NAME_MAX`], which claude shortens with a hash this code does not repeat, and for a
+/// path that is not UTF-8; such conversations are found by [`holds`]' listing only.
+pub fn claude_project(root: &Path) -> Option<String> {
+    let mut name = String::new();
+    for c in root.to_str()?.chars() {
+        if c.is_ascii_alphanumeric() {
+            name.push(c);
+        } else {
+            name.extend(std::iter::repeat_n('-', c.len_utf16()));
+        }
+    }
+    (name.len() <= PROJECT_NAME_MAX).then_some(name)
+}
+
+/// Whether the history folder `history` of `tool` holds conversation `id` (a canonical UUID)
+/// started in folder `root`: claude keeps each conversation as `<history>/<project
+/// folder>/<id>.jsonl` and resumes it by id from any project folder (claude 2.1.340). The
+/// folder named after `root` ([`claude_project`]) is looked at first, by name: the usual case
+/// costs one lookup however large the history is. Only when it misses are the project folders
+/// listed (one level, at most [`MAX_PROJECTS`]). `None` when this is not known: a tool that
+/// keeps its conversations another way (codex: dated folders), or an id that is no canonical
+/// UUID. A history that cannot be read holds nothing. Only names are looked at; no file is
+/// opened.
+pub fn holds(history: &Path, tool: &str, id: &str, root: &Path) -> Option<bool> {
+    holds_bounded(history, tool, id, root, MAX_PROJECTS)
+}
+
+fn holds_bounded(
+    history: &Path,
+    tool: &str,
+    id: &str,
+    root: &Path,
+    max_projects: usize,
+) -> Option<bool> {
+    if tool != "claude" || !super::usage::valid_session_id(id) {
+        return None;
+    }
+    let file = format!("{id}.jsonl");
+    // A project folder that is a link, or a transcript that is one, counts as absent.
+    let in_folder = |dir: &Path| {
+        dir.symlink_metadata().is_ok_and(|m| m.is_dir())
+            && dir
+                .join(&file)
+                .symlink_metadata()
+                .is_ok_and(|m| m.is_file())
+    };
+    if claude_project(root).is_some_and(|name| in_folder(&history.join(name))) {
+        return Some(true);
+    }
+    let Ok(projects) = std::fs::read_dir(history) else {
+        return Some(false);
+    };
+    let found = projects
+        .take(max_projects)
+        .flatten()
+        .filter(|p| p.file_type().is_ok_and(|t| t.is_dir()))
+        .any(|p| {
+            p.path()
+                .join(&file)
+                .symlink_metadata()
+                .is_ok_and(|m| m.is_file())
+        });
+    Some(found)
+}
+
 /// Makes `account_dir`'s history entry of `tool` a link to `shared` (AC-2), creating `shared`
 /// (0700) when missing. Runs before the account's session takes its hold.
 pub fn ensure(account_dir: &Path, tool: &str, shared: &Path) -> Shared {
@@ -589,6 +663,82 @@ mod tests {
             Shared::NotShared(why) => why,
             Shared::Linked => panic!("linked"),
         }
+    }
+
+    /// BUG-ACCSW: a claude conversation is found by its id in any project folder of a history
+    /// (through a linked history entry too); a missing one, an unreadable history, another
+    /// tool or an id that is no canonical UUID are told apart.
+    #[test]
+    fn holds_finds_a_claude_transcript_by_id_in_any_project_folder() {
+        let d = tempfile::tempdir().unwrap();
+        let shared = d.path().join("shared");
+        let id = "0f8e2c1a-7b3d-4e5f-9a1b-2c3d4e5f6a7b";
+        write(
+            &shared.join("-other-folder").join(format!("{id}.jsonl")),
+            "{}\n",
+        );
+        std::fs::create_dir_all(shared.join("-proj")).unwrap();
+        let entry = d.path().join("account-projects");
+        std::os::unix::fs::symlink(&shared, &entry).unwrap();
+        let root = Path::new("/proj");
+        assert_eq!(holds(&shared, "claude", id, root), Some(true));
+        assert_eq!(holds(&entry, "claude", id, root), Some(true));
+        let other = "11111111-2222-4333-8444-555555555555";
+        assert_eq!(holds(&entry, "claude", other, root), Some(false));
+        assert_eq!(
+            holds(&d.path().join("missing"), "claude", id, root),
+            Some(false)
+        );
+        // A folder named like the transcript is no transcript, in the root's folder too.
+        std::fs::create_dir_all(shared.join("-proj").join(format!("{other}.jsonl"))).unwrap();
+        assert_eq!(holds(&shared, "claude", other, root), Some(false));
+        assert_eq!(holds(&shared, "codex", id, root), None);
+        assert_eq!(holds(&shared, "claude", "../x", root), None);
+    }
+
+    /// BUG-ACCSW: claude's folder for a root is looked at first, by name, so the usual case
+    /// needs no listing and is found even where the bounded listing would stop before it; a
+    /// conversation of another folder (or a long, hashed folder name) is still found by the
+    /// listing.
+    #[test]
+    fn holds_looks_in_the_folder_of_the_root_first() {
+        assert_eq!(
+            claude_project(Path::new("/home/u/my_app.v2")).as_deref(),
+            Some("-home-u-my-app-v2")
+        );
+        assert_eq!(
+            claude_project(Path::new("/w/.team/é😀")).as_deref(),
+            Some("-w--team----"),
+            "one dash per UTF-16 unit"
+        );
+        let long = PathBuf::from(format!("/{}", "a".repeat(PROJECT_NAME_MAX)));
+        assert_eq!(claude_project(&long), None, "claude hashes it");
+        let d = tempfile::tempdir().unwrap();
+        let history = d.path().join("h");
+        let id = "0f8e2c1a-7b3d-4e5f-9a1b-2c3d4e5f6a7b";
+        let root = Path::new("/home/u/my_app.v2");
+        write(
+            &history
+                .join("-home-u-my-app-v2")
+                .join(format!("{id}.jsonl")),
+            "{}\n",
+        );
+        assert_eq!(holds_bounded(&history, "claude", id, root, 0), Some(true));
+        let elsewhere = Path::new("/srv/other");
+        assert_eq!(
+            holds_bounded(&history, "claude", id, elsewhere, 0),
+            Some(false)
+        );
+        assert_eq!(holds(&history, "claude", id, elsewhere), Some(true));
+        assert_eq!(holds(&history, "claude", id, &long), Some(true));
+        // The root's folder as a link is not followed (as in the listing).
+        let linked = d.path().join("linked");
+        std::fs::create_dir_all(&linked).unwrap();
+        write(&linked.join(format!("{id}.jsonl")), "{}\n");
+        let h2 = d.path().join("h2");
+        std::fs::create_dir_all(&h2).unwrap();
+        std::os::unix::fs::symlink(&linked, h2.join("-home-u-my-app-v2")).unwrap();
+        assert_eq!(holds(&h2, "claude", id, root), Some(false));
     }
 
     fn is_real_dir(p: &Path) -> bool {
