@@ -73,6 +73,15 @@ fn monitor_toggle(app: &mut App, _: CmdArgs) -> CmdResult {
     Ok(())
 }
 
+/// `/team monitor on|off`: the switch of `Team: Monitor On/Off` with the value given. The same
+/// place rule as the command.
+pub(crate) fn monitor_set(app: &mut App, on: bool) {
+    if refused_while_ssh_active(app, "team.monitor_toggle") {
+        return;
+    }
+    crate::ai::monitor_tab::switch(app, Some(on));
+}
+
 /// `Team: Monitor Proposal Destination` (M9, AC-M12): switches the selected text proposal of the
 /// shown Monitor view between the ai-dev-team repository (D1) and a user-level override (D2); it
 /// is checked again on the other base and re-hashed before approve can run. Local-only (AC-M14).

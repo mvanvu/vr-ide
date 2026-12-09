@@ -1244,10 +1244,10 @@ fn palette_key_column_shows_the_one_key() {
         app.run_command("app.palette", CmdArgs::None);
         let items = app.palette.as_ref().unwrap().items.clone();
         let keys = |name: &str| items.iter().find(|i| i.name == name).unwrap().keys.clone();
-        // The palette does not list itself.
+        // The palette does not list itself, nor the hidden SSH connect (ctrl+f1 runs it).
         for &(_, k, cmd) in crate::app_tests::KEYSET_V2
             .iter()
-            .filter(|e| e.2 != "app.palette")
+            .filter(|e| e.2 != "app.palette" && e.2 != "remote.connect")
         {
             assert_eq!(keys(cmd), k, "{cmd} {enhanced}");
         }
@@ -1267,5 +1267,68 @@ fn palette_key_column_shows_the_one_key() {
         assert_eq!(keys("file.save"), "ctrl+s", "{enhanced}");
         assert!(items.iter().all(|i| !i.keys.contains(" / ")));
         assert!(items.iter().all(|i| !i.keys.contains("alt")));
+    }
+}
+
+/// The Team commands (aliases of the ai-dev-team plugin) and the SSH commands (ctrl+f1,
+/// `/remote`, `/ssh`, the SSH sections) are neither listed nor found by the palette. They
+/// stay registered for their keys, `/team ...` and the Team views.
+#[test]
+fn palette_hides_every_team_and_ssh_command_but_they_stay_registered() {
+    const TEAM: &[&str] = &[
+        "team.board",
+        "team.agent",
+        "team.import_board",
+        "team.answer",
+        "team.report",
+        "team.monitor",
+        "team.monitor_toggle",
+        "team.monitor_destination",
+        "ai.start_team",
+        "ai.team_update",
+        "ai.team_hangs_up",
+        "ai.team_iam_back",
+        "remote.connect",
+        "remote.disconnect",
+        "remote.retry",
+        "remote.forget",
+        "ssh.connect",
+    ];
+    let (mut app, _) = test_app(Path::new("/p"));
+    app.run_command("app.palette", CmdArgs::None);
+    let listed = |app: &App| {
+        app.palette
+            .as_ref()
+            .unwrap()
+            .items
+            .iter()
+            .map(|i| i.name.to_string())
+            .collect::<Vec<_>>()
+    };
+    let all = listed(&app);
+    assert!(all.iter().any(|n| n == "file.save"));
+    for id in TEAM {
+        assert!(crate::commands::find(id).is_some(), "{id} stays registered");
+        assert!(!all.iter().any(|n| n == id), "{id} listed");
+        app.palette.as_mut().unwrap().input.set(id);
+        crate::commands::palette::refilter(&mut app);
+        assert!(!listed(&app).iter().any(|n| n == id), "{id} found by name");
+    }
+    for q in [
+        "Team:",
+        "Start Team",
+        "Hang Up",
+        "I'm Back",
+        "SSH:",
+        "Connect to Host",
+        "Forget Target",
+    ] {
+        app.palette.as_mut().unwrap().input.set(q);
+        crate::commands::palette::refilter(&mut app);
+        let found = listed(&app);
+        assert!(
+            !found.iter().any(|n| TEAM.contains(&n.as_str())),
+            "{q}: {found:?}"
+        );
     }
 }
