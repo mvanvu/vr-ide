@@ -1,4 +1,4 @@
-//! T6: pal.filter(|e| e.2 != "app.palette" && e.2 != "remote.connect")tte, dialogs, go-to-line, external-change prompt and the quit guard, driven
+//! T6: palette, dialogs, go-to-line, external-change prompt and the quit guard, driven
 //! through the `App` API (no terminal).
 
 use std::path::Path;
@@ -1271,7 +1271,8 @@ fn palette_key_column_shows_the_one_key() {
 }
 
 /// The Team commands (aliases of the ai-dev-team plugin) and the SSH commands (ctrl+f1,
-/// `/remote`, `/ssh`, the SSH sections) are neither listed nor found by the palette; while they stay registered for their keys, `/team ...` and the Team views.
+/// `/remote`, `/ssh`, the SSH sections) are neither listed nor found by the palette. They
+/// stay registered for their keys, `/team ...` and the Team views.
 #[test]
 fn palette_hides_every_team_and_ssh_command_but_they_stay_registered() {
     const TEAM: &[&str] = &[
