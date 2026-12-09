@@ -259,7 +259,7 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
         "team",
         "[@account]",
         ArgKind::OptionalText,
-        "Start the AI team: claude with the ai-dev-team plugin, in the workspace folder; /team report: the run report; /team update: download the newest ai-dev-team now; /team hangs-up, /team iam-back: type the plugin's command into the active claude tab",
+        "Start the AI team: claude with the ai-dev-team plugin, in the workspace folder; /team board, /team monitor, /team monitor on/off: the Team views and the monitor switch; /team report: the run report; /team update: download the newest ai-dev-team now; /team hangs-up, /team iam-back: type the plugin's command into the active claude tab",
         team,
     ),
     cmd(
@@ -1237,6 +1237,30 @@ fn team(app: &mut App, arg: &str) -> Result<(), String> {
     if arg.trim() == "update" {
         crate::ai::team_update::run(app);
         return Ok(());
+    }
+    // D-WS2-28: the views the palette does not list. An account named like a word below is
+    // still reached as `/team @word`.
+    match arg.trim() {
+        "board" => {
+            app.run_command("team.board", super::registry::CmdArgs::None);
+            return Ok(());
+        }
+        "monitor" => {
+            app.run_command("team.monitor", super::registry::CmdArgs::None);
+            return Ok(());
+        }
+        "monitor on" => {
+            super::team::monitor_set(app, true);
+            return Ok(());
+        }
+        "monitor off" => {
+            super::team::monitor_set(app, false);
+            return Ok(());
+        }
+        w if w.starts_with("monitor ") => {
+            return Err(app.t("team.takes").into());
+        }
+        _ => {}
     }
     // AW-5: shortcuts that type the plugin's command into the active claude tab.
     match arg.trim() {

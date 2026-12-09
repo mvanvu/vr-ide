@@ -97,6 +97,13 @@ const PALETTE_HIDDEN: &[&str] = &[
     "ai.team_update",
     "ai.team_hangs_up",
     "ai.team_iam_back",
+    // The SSH commands run from `ctrl+f1`, `/remote`, `/ssh`, the welcome screen and the
+    // explorer's SSH sections (header x, Enter, the section menu), not from the palette.
+    "remote.connect",
+    "remote.disconnect",
+    "remote.retry",
+    "remote.forget",
+    "ssh.connect",
 ];
 
 /// Commands the palette offers: every registered one except itself, the placeholders of later

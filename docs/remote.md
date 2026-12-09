@@ -64,7 +64,7 @@ dropped, or was restored from the session, is filled again by connecting it.
 
 Three ways, in any window (with or without a folder):
 
-- `ctrl+f1`, or **SSH: Connect to Host…** in the command list (`F1`) (command `remote.connect`);
+- `ctrl+f1`, (command `remote.connect`, not listed in the command palette);
 - `/remote` in the command window, `/remote <host>` to name the host, `/remote #1` for the first
   recent remote workspace;
 - the **SSH: Connect to Host…** entry on the welcome screen (shown when no folder is open).
@@ -162,8 +162,7 @@ written and the tab stays modified. Terminal and AI tabs keep their last screen 
 connection lost — Enter to restart" (Enter before the link is back says "not connected"; press it
 again once the link is back). vr-ide reconnects on its own with waits of 1, 2, 4, 8, 16, 30, 60,
 60, 60, 60 seconds (10 tries). If ssh needs a new login, the login tab opens once. After the last
-try the status says "failed"; **SSH: Retry Connection** (`remote.retry` in the command list)
-runs one more cycle for the active SSH place, or the window's only one. With several places and
+try the status says "failed"; **SSH: Retry Connection** (`remote.retry`, not in the command palette; Enter on the section header does the same) runs one more cycle for the active SSH place, or the window's only one. With several places and
 none active, a notice asks you to focus a file, terminal or section of the one you mean. A
 section that shows "disconnected" ("Enter reconnects") is connected again with Enter on its
 header.
@@ -199,7 +198,7 @@ way, with one question that counts all of them. A project replace in progress mu
 
 ## Forget an SSH target
 
-**SSH: Forget Target…** (`remote.forget` in the command list, or the right-click menu of an
+**SSH: Forget Target…** (`remote.forget`, not in the command palette: use the right-click menu of an
 `SSH: <target>` section header) removes everything vr-ide keeps for that target, so the IDE no
 longer offers it. One question names what goes, with **Cancel** selected:
 

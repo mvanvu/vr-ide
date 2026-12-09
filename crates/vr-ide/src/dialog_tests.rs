@@ -1,4 +1,4 @@
-//! T6: palette, dialogs, go-to-line, external-change prompt and the quit guard, driven
+//! T6: pal.filter(|e| e.2 != "app.palette" && e.2 != "remote.connect")tte, dialogs, go-to-line, external-change prompt and the quit guard, driven
 //! through the `App` API (no terminal).
 
 use std::path::Path;
@@ -1244,10 +1244,10 @@ fn palette_key_column_shows_the_one_key() {
         app.run_command("app.palette", CmdArgs::None);
         let items = app.palette.as_ref().unwrap().items.clone();
         let keys = |name: &str| items.iter().find(|i| i.name == name).unwrap().keys.clone();
-        // The palette does not list itself.
+        // The palette does not list itself, nor the hidden SSH connect (ctrl+f1 runs it).
         for &(_, k, cmd) in crate::app_tests::KEYSET_V2
             .iter()
-            .filter(|e| e.2 != "app.palette")
+            .filter(|e| e.2 != "app.palette" && e.2 != "remote.connect")
         {
             assert_eq!(keys(cmd), k, "{cmd} {enhanced}");
         }
@@ -1270,10 +1270,10 @@ fn palette_key_column_shows_the_one_key() {
     }
 }
 
-/// The Team commands are aliases of the ai-dev-team plugin: the palette neither lists nor finds
-/// them, while they stay registered for their keys, `/team ...` and the Team views.
+/// The Team commands (aliases of the ai-dev-team plugin) and the SSH commands (ctrl+f1,
+/// `/remote`, `/ssh`, the SSH sections) are neither listed nor found by the palette; while they stay registered for their keys, `/team ...` and the Team views.
 #[test]
-fn palette_hides_every_team_command_but_they_stay_registered() {
+fn palette_hides_every_team_and_ssh_command_but_they_stay_registered() {
     const TEAM: &[&str] = &[
         "team.board",
         "team.agent",
@@ -1287,6 +1287,11 @@ fn palette_hides_every_team_command_but_they_stay_registered() {
         "ai.team_update",
         "ai.team_hangs_up",
         "ai.team_iam_back",
+        "remote.connect",
+        "remote.disconnect",
+        "remote.retry",
+        "remote.forget",
+        "ssh.connect",
     ];
     let (mut app, _) = test_app(Path::new("/p"));
     app.run_command("app.palette", CmdArgs::None);
@@ -1308,7 +1313,15 @@ fn palette_hides_every_team_command_but_they_stay_registered() {
         crate::commands::palette::refilter(&mut app);
         assert!(!listed(&app).iter().any(|n| n == id), "{id} found by name");
     }
-    for q in ["Team:", "Start Team", "Hang Up", "I'm Back"] {
+    for q in [
+        "Team:",
+        "Start Team",
+        "Hang Up",
+        "I'm Back",
+        "SSH:",
+        "Connect to Host",
+        "Forget Target",
+    ] {
         app.palette.as_mut().unwrap().input.set(q);
         crate::commands::palette::refilter(&mut app);
         let found = listed(&app);

@@ -644,3 +644,47 @@ fn monitor_tab_toggle_flips_again_after_the_team_runtime_restarts() {
         notices(&app)
     );
 }
+
+/// `/team board`, `/team monitor` and `/team monitor on|off` are the entry paths of the views
+/// the palette no longer lists; an unknown word is still taken as an account name and opens
+/// no view.
+#[test]
+fn team_slash_words_open_the_views_and_switch_the_monitor() {
+    use crate::orch::runtime::{Paths, Role, Runtime};
+    let d = tempfile::tempdir().unwrap();
+    let root = d.path().canonicalize().unwrap();
+    let state = root.join("state");
+    std::fs::create_dir(&state).unwrap();
+    std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let repo = root.join("repo");
+    std::fs::create_dir_all(repo.join(".ai-dev-team")).unwrap();
+    let (mut app, _) = test_app(&repo);
+    app.ai.mon_watch.set_state(state);
+    app.orch = Runtime::for_test(Paths {
+        run_dir: root.join("run"),
+        log_dir: root.join("logs"),
+        state_dir: root.join("orch-state"),
+    });
+    app.orch.step(false, Some(&repo), Instant::now());
+    assert_eq!(app.orch.get().unwrap().role(), Role::Orchestrator);
+    let slash = |app: &mut App, line: &str| {
+        let (c, arg) = crate::commands::slash::parse(crate::i18n::Lang::En, line).unwrap();
+        (c.run)(app, &arg)
+    };
+    slash(&mut app, "/team board").unwrap();
+    assert!(crate::ai::board_tab::shown(&app));
+    slash(&mut app, "/team monitor").unwrap();
+    assert!(monitor_tab::shown(&app));
+    slash(&mut app, "/team monitor on").unwrap();
+    assert!(app.ai.mon_watch.file().state.on);
+    slash(&mut app, "/team monitor on").unwrap();
+    assert!(app.ai.mon_watch.file().state.on, "on twice stays on");
+    slash(&mut app, "/team monitor off").unwrap();
+    assert!(!app.ai.mon_watch.file().state.on);
+    assert!(slash(&mut app, "/team monitor sideways").is_err());
+    assert!(!app.ai.mon_watch.file().state.on);
+    crate::ai::monitor_tab::close(&mut app);
+    crate::ai::board_tab::close(&mut app);
+    assert!(slash(&mut app, "/team nosuchword").is_err());
+    assert!(!monitor_tab::shown(&app) && !crate::ai::board_tab::shown(&app));
+}

@@ -16,8 +16,8 @@ Contents: [Start the team](#start-the-team) · [Accounts](#accounts) ·
 
 ## Start the team
 
-- Palette: **AI: Start Team** (command `ai.start_team`).
-- Slash command: `/team`, or `/team @account` to pick the account.
+- Slash command: `/team`, or `/team @account` to pick the account. The command `ai.start_team` ("AI: Start Team") is not listed in the command palette.
+- Other `/team` words: `/team board` opens the Team board, `/team monitor` the Monitor view, `/team monitor on` and `/team monitor off` switch the monitor (same effect as `team.monitor_toggle`, but explicit); the Agent view opens from the board. `/team report`, `/team update`, `/team hangs-up` and `/team iam-back` are listed in [commands.md](commands.md). All are local-only like `/team`.
 
 It needs the `claude` tool on your `PATH`; without it you get one notice and nothing starts. The
 session opens in the workspace folder (vr-ide asks first when the workspace has several folders or none) and its first prompt is `/ai-dev-team:dev-team`. The prompt is
@@ -27,21 +27,21 @@ command has no key binding.
 
 **In the session you are in.** When the AI panel has the focus on a plain `claude` session of this
 machine (not a team tab) in one of the workspace folders, no team tab of that folder runs in this
-window, and `/team @account` names no other account, **AI: Start Team** opens no new tab: that
+window, and `/team @account` names no other account, `/team` opens no new tab: that
 session becomes the team leader. A leader gets the team tools, its environment and its settings
 only when claude starts, so a running claude cannot become one as it runs: vr-ide waits until claude
 is idle (a turn under way is never cut short; a usage limit ends the turn too), ends it and starts
 the same tab again on the same account and conversation (`--resume <id>`) as a team run, then
 types `/ai-dev-team:dev-team` and Enter once its input box shows. If claude is not idle within 2
 minutes (a draft left in its input box, a background task), vr-ide gives up, leaves the session
-as it is and says so: run **AI: Start Team** again once it is idle. While it waits, **AI: Start
-Team** again for that folder says it is waiting; a team for another folder starts as usual. If a
+as it is and says so: run `/team` again once it is idle. While it waits, `/team`
+again for that folder says it is waiting; a team for another folder starts as usual. If a
 usage limit shows before the
 prompt is typed, the account switch gives the prompt to the next account's run (or to this one
 after its reset) in place of the continue prompt. From then on it is a team tab
 (named `team` unless you named it), kept as one across restarts, account switches and session
 restore; if vr-ide quits before the prompt was typed, the session comes back as the ordinary
-session it was (same conversation and account), ready for **AI: Start Team** again. If vr-ide does not know the conversation id yet, a new team conversation starts in the
+session it was (same conversation and account), ready for `/team` again. If vr-ide does not know the conversation id yet, a new team conversation starts in the
 same tab with the prompt, and a notice says so. If the prompt cannot be typed (a dialog or the
 login screen shows, you typed first, or the input box does not come within 30 s), a notice asks you
 to type `/ai-dev-team:dev-team` yourself; a session that does not end stays an ordinary one, with a
@@ -65,7 +65,7 @@ README; **AI: Clear Context Now** (`shift+f6`) does it at once.
 ## Accounts
 
 The team works on every account vr-ide manages for AI sessions. `/team @work` starts it on the
-account `work`; when claude has named accounts, **AI: Start Team** asks which one to use (only
+account `work`; when claude has named accounts, `/team` asks which one to use (only
 accounts of `claude` are listed).
 
 When vr-ide switches the session to another account automatically (usage limit), the session
@@ -194,7 +194,7 @@ Your sessions on the server run as they would without vr-ide's plugin.
 The team keeps its state in your project, in `.ai-dev-team/` (the ai-dev-team plugin's own
 folder): profile, specs, plans, task board, notes and reports.
 
-Earlier vr-ide versions kept it in a folder of their own. When **AI: Start Team** starts in a
+Earlier vr-ide versions kept it in a folder of their own. When `/team` starts in a
 project that has only that older folder, vr-ide moves it to `.ai-dev-team/` before the leader
 starts, once, and tells you in one line (only a new team start does this; restarting, switching
 account or restoring an existing team tab never moves it):
@@ -292,14 +292,14 @@ Otherwise the team runs the prose path described above, unchanged:
 
 ### Tabs and commands
 
-- **Board tab.** `Team: Show Board` (`team.board`; not listed in the command palette) shows the board of the first folder
+- **Board tab.** `/team board` (command `team.board`, not listed in the command palette) shows the board of the first folder
   in the AI panel: ID, task, owner, status and rounds, coloured by status, a one-line summary
   and a question line: "No pending question", or the question the leader asked with `ask_user`.
   It is read-only and refreshes by itself.
   `up`/`down`, `pageup`/`pagedown`, `home`/`end` scroll; `esc` closes it; a click on the tab bar
   goes back to the sessions. While a question is open, `a` (or the command **Team:
   Answer Question**, `team.answer`) asks for the answer; it goes only to the session that asked.
-- **Agent tab.** `Team: Show Agent` (`team.agent`; not listed in the command palette), or `enter` on the Board, opens a
+- **Agent tab.** `Team: Show Agent` (`team.agent`, not listed in the command palette), or `enter` on the Board (the way to reach it), opens a
   worker's stream (role, task, model, state, the last events, cost). `left`/`right` or `tab`
   switch worker; `up`/`down`, page keys, `home`/`end` scroll (`end` follows the newest event);
   `esc` closes the pane, `esc` again closes the Board.
@@ -326,7 +326,7 @@ The monitor model is asked only to judge recorded text and to write rule wording
 | `Team: Show Monitor` (`team.monitor`) | Opens the Monitor view in the AI panel. |
 | `Team: Monitor Proposal Destination` (`team.monitor_destination`) | Switches the selected text proposal between the plugin repository and a user-level override (below). Same as `d` in the view. |
 
-None of them has a key binding and the command palette does not list them (the Team commands are aliases of the ai-dev-team plugin). All three are local-only. In an SSH
+None of them has a key binding and the command palette does not list them (the Team commands are aliases of the ai-dev-team plugin): `/team monitor` opens the view, `/team monitor on` and `/team monitor off` switch it. All three are local-only. In an SSH
 window, or while an SSH place is the active one, each is refused with the one "not available in
 an SSH workspace" notice, and the view is never drawn over a server session.
 

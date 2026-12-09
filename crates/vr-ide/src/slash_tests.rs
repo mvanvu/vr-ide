@@ -1497,6 +1497,26 @@ fn ai_account_completion_is_local_only() {
     assert_eq!(input(&app), "/ai claude @work");
 }
 
+/// `/team` completes its own words (board, monitor, monitor on/off, report, update, hangs-up,
+/// iam-back), so the views the palette does not list can be found.
+#[test]
+fn team_completion_lists_its_words() {
+    let d = tempfile::tempdir().unwrap();
+    let (mut app, _) = test_app(d.path());
+    slash(&mut app, "/team bo");
+    key(&mut app, KeyCode::Tab);
+    assert_eq!(input(&app), "/team board");
+    key(&mut app, KeyCode::Esc);
+    slash(&mut app, "/team monitor o");
+    key(&mut app, KeyCode::Tab);
+    let shown = input(&app);
+    assert!(shown.starts_with("/team monitor o"), "{shown}");
+    key(&mut app, KeyCode::Esc);
+    slash(&mut app, "/team mon");
+    key(&mut app, KeyCode::Tab);
+    assert_eq!(input(&app), "/team monitor");
+}
+
 // ---- S9 fix round 1 (review_S9.md findings 1-4) ------------------------------------------------
 
 /// The server folder that the testkit server of [`placed`] serves for path `w`.
