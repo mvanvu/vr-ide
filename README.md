@@ -679,7 +679,7 @@ asking (see [Workspace](#workspace-several-folders)).
   leaves a scrolled view where it is (the `↑` indicator shows you are scrolled back). Programs that
   use the mouse get it; hold `shift` to select text anyway.
 - Dragging the mouse selects and copies to the clipboard; a click on one cell only gives the focus
-  (it selects nothing and leaves the clipboard as it was). `ctrl+shift+v` pastes (bracketed when
+  (it selects nothing and leaves the clipboard as it was). `ctrl+shift+c` copies the selection (nothing selected: a notice, nothing is sent), `ctrl+shift+v` pastes (bracketed when
   the program asked for it), as does your terminal's own paste; in the window it also works while
   an input method such as project-a is on, including right after a word typed in Vietnamese mode.
 - `ctrl+click` on a link opens it ([Links](#links-in-terminal-and-ai-tabs)).
