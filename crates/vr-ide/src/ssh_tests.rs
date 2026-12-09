@@ -278,11 +278,11 @@ fn ac_s1_the_list_shows_open_sessions_recent_targets_and_config_hosts() {
     typ(&mut f.app, "1");
     assert_eq!(titles(&f.app), ["web1  ssh config"]);
     key(&mut f.app, KeyCode::Esc);
-    // The palette lists the command under `ssh`, and `ssh` + space is the list itself.
+    // The palette does not list the SSH commands (D-WS2-31); `ssh` + space is the list itself.
     key(&mut f.app, KeyCode::F(1));
     typ(&mut f.app, "ssh");
     assert!(
-        titles(&f.app).iter().any(|t| t == "SSH: Connect to Host"),
+        !titles(&f.app).iter().any(|t| t.contains("Connect to Host")),
         "{:?}",
         titles(&f.app)
     );
@@ -290,7 +290,7 @@ fn ac_s1_the_list_shows_open_sessions_recent_targets_and_config_hosts() {
     assert_eq!(input(&f.app), "/ssh ");
     assert_eq!(titles(&f.app).len(), 3);
     key(&mut f.app, KeyCode::Esc);
-    // The palette command leads to the same list.
+    // The command, still registered for its keys, leads to the same list.
     f.app.run_command("ssh.connect", CmdArgs::None);
     assert_eq!(input(&f.app), "/ssh ");
     // Nothing was run to build any of these lists (SEC-S4).
