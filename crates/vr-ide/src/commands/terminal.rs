@@ -1701,7 +1701,7 @@ pub fn cursor_style(app: &App) -> Option<SetCursorStyle> {
 
 /// Keys while the terminal has the focus (D8): the `[terminal]` table runs its commands; every
 /// other key goes to the program. Built in: shift+pageup/pagedown scroll back (main screen),
-/// ctrl+shift+v pastes; on an exited terminal Enter restarts it and the close-file keys close
+/// ctrl+shift+c copies the selection, ctrl+shift+v pastes; on an exited terminal Enter restarts it and the close-file keys close
 /// it. Returns false when the terminal does not have the focus.
 pub fn handle_key(app: &mut App, key: &KeyEvent) -> bool {
     if app.focus != Focus::Terminal || app.dialog.is_some() {
@@ -1734,6 +1734,10 @@ pub fn handle_key(app: &mut App, key: &KeyEvent) -> bool {
     {
         let cmd = cmd.to_owned();
         app.run_command(&cmd, CmdArgs::None);
+        return true;
+    }
+    if chord.as_ref() == Some(&copy_chord()) {
+        copy_chord_selection(app);
         return true;
     }
     app.terminal.selection = None;
@@ -1794,6 +1798,26 @@ pub fn handle_key(app: &mut App, key: &KeyEvent) -> bool {
         send(app, &bytes);
     }
     true
+}
+
+/// Copies the selection for ctrl+shift+c; the key never reaches the program.
+fn copy_chord_selection(app: &mut App) {
+    let text = match (app.terminal.selection, app.terminal.active_tab()) {
+        (Some(sel), Some(tab)) if sel.anchor != sel.head => selected_text(&tab.grid, sel),
+        _ => String::new(),
+    };
+    if text.is_empty() {
+        app.info(app.t("terminal.nothing_to_copy"));
+    } else if let Err(e) = app.clipboard.set(&text) {
+        app.error(app.tf(
+            "terminal.copy_failed",
+            &[("error", &crate::clipboard::error_text(app.lang(), &e))],
+        ));
+    }
+}
+
+pub(crate) fn copy_chord() -> KeyChord {
+    "ctrl+shift+c".parse().expect("valid chord")
 }
 
 pub(crate) fn paste_chord() -> KeyChord {

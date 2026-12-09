@@ -527,12 +527,7 @@ fn explorer_toggle_ignored() {
     fs::create_dir(d.path().join("target")).unwrap();
     fs::write(d.path().join("debug.log"), "x\n").unwrap();
     app.explorer.reload_all();
-    assert!(
-        !rows(&app)
-            .iter()
-            .any(|r| r.contains("target") || r.contains("debug.log"))
-    );
-    app.run_command("explorer.toggle_ignored", crate::commands::CmdArgs::None);
+    // Ignored paths are listed by default, flagged for the dimmed style.
     let shown: Vec<_> = app
         .explorer
         .rows
@@ -542,7 +537,11 @@ fn explorer_toggle_ignored() {
         .collect();
     assert_eq!(shown, ["target", "debug.log"]);
     app.run_command("explorer.toggle_ignored", crate::commands::CmdArgs::None);
-    assert!(!rows(&app).iter().any(|r| r.contains("target")));
+    assert!(
+        !rows(&app)
+            .iter()
+            .any(|r| r.contains("target") || r.contains("debug.log"))
+    );
     // Dotfiles follow explorer.toggle_hidden (shown by default).
     assert!(rows(&app).contains(&"  .gitignore".to_string()));
     app.run_command("explorer.toggle_hidden", crate::commands::CmdArgs::None);
@@ -1373,6 +1372,8 @@ fn ignored_rows_carry_a_text_marker() {
     let (d, mut app) = project();
     fs::write(d.path().join(".gitignore"), "target/\n").unwrap();
     fs::create_dir(d.path().join("target")).unwrap();
+    app.explorer.reload_all();
+    app.run_command("explorer.toggle_ignored", crate::commands::CmdArgs::None);
     app.run_command("explorer.toggle_ignored", crate::commands::CmdArgs::None);
     assert!(
         notices(&app).contains('·'),
@@ -1519,6 +1520,8 @@ fn reveal_of_a_hidden_or_ignored_file_says_how_to_show_it() {
     app.watch_root();
     app.run_command("explorer.toggle_hidden", crate::commands::CmdArgs::None);
     assert!(!app.explorer.tree.show_hidden());
+    app.run_command("explorer.toggle_ignored", crate::commands::CmdArgs::None);
+    assert!(!app.explorer.tree.show_ignored());
     for (file, dir, hint) in [
         (".github/workflows/ci.yml", ".github", "ctrl+h"),
         ("build/out.txt", "build", "ctrl+f6"),
@@ -2807,4 +2810,34 @@ fn explorer_rename_in_the_local_tree_moves_only_local_tabs() {
     );
     assert_eq!(tab_text(app, ssh, &file), "server a\n");
     assert_eq!(tree_of(&t.server), server_before, "the server is untouched");
+}
+
+/// A fresh explorer lists `.env*` files even when `.gitignore` matches them (dimmed rows), and
+/// `explorer.toggle_ignored` hides them again.
+#[test]
+fn gitignored_env_files_show_by_default_and_toggle_hides_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let r = dir.path();
+    fs::write(r.join(".gitignore"), ".env*\n!.env.example\n").unwrap();
+    for n in [".env", ".env.staging", ".env.local", ".env.example"] {
+        fs::write(r.join(n), "A=1\n").unwrap();
+    }
+    let (mut app, _) = test_app(r);
+    app.explorer.visible = true;
+    explorer::ensure_loaded(&mut app);
+    let shown = rows(&app);
+    for n in [".env", ".env.staging", ".env.local", ".env.example"] {
+        assert!(shown.contains(&format!("  {n}")), "{n} missing: {shown:?}");
+    }
+    let staging = app
+        .explorer
+        .rows
+        .iter()
+        .find(|x| x.name() == ".env.staging")
+        .unwrap();
+    assert!(staging.ignored);
+    app.run_command("explorer.toggle_ignored", crate::commands::CmdArgs::None);
+    let shown = rows(&app);
+    assert!(!shown.contains(&"  .env.staging".to_string()), "{shown:?}");
+    assert!(shown.contains(&"  .env.example".to_string()), "{shown:?}");
 }

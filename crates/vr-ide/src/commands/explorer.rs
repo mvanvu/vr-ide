@@ -1014,6 +1014,30 @@ pub fn sync_places(app: &mut App) {
     }
 }
 
+/// A connect gave SSH place `place` its connection: its section is brought into view. The
+/// explorer shows (a window without a folder has it hidden), the cursor goes to the section's
+/// header and the view scrolls so the header and as many of its rows as fit are shown, below
+/// however many rows the window's own tree has. The keys stay where they are (the place's
+/// `SSH:` tab has them).
+pub(crate) fn reveal_section(app: &mut App, place: PlaceId) {
+    app.explorer.visible = true;
+    ensure_loaded(app);
+    let ex = &mut app.explorer;
+    let Some(header) = ex.rows.iter().position(|r| r.header && r.place == place) else {
+        return;
+    };
+    ex.cursor = header;
+    ex.anchor = None;
+    // The height of the last frame; before any frame the header goes to the top.
+    let height = usize::from(ex.area.height);
+    ex.top = match height {
+        0 => header,
+        h => header.min(ex.rows.len().saturating_sub(h)),
+    };
+    ex.follow_cursor = true;
+    app.dirty = true;
+}
+
 /// The window's own tree lists LOCAL's folders through LOCAL's file system; the SSH places
 /// follow as sections ([`sync_places`]).
 pub(crate) fn attach(app: &mut App) {
