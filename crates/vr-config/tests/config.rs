@@ -1101,3 +1101,11 @@ fn ctrl_or_alt_with_a_shifted_symbol_is_the_shift_chord_of_its_base_key() {
     assert_eq!(chord("?").mods, Mods::NONE);
     assert_eq!(chord("shift+?").code, KeyCode::Char('?'));
 }
+
+/// Like VS Code, the explorer lists dotfiles and gitignored paths (dimmed) by default.
+#[test]
+fn explorer_shows_hidden_and_ignored_by_default() {
+    let s = Settings::default();
+    assert!(s.show_hidden);
+    assert!(s.show_ignored);
+}

@@ -581,7 +581,7 @@ nothing. In `--tui` without the kitty keyboard protocol the palette (`F1`) runs 
 destination folder, relative to the project root; with several workspace folders it is typed as
 shown in the explorer, `folder-name/path`, and must be in the same folder) are palette only.
 
-By default dotfiles are shown and paths matched by `.gitignore` are hidden. Copy, move and rename
+By default dotfiles and paths matched by `.gitignore` are shown (the ignored ones dimmed); `ctrl+f6`, `/ignored` or `show_ignored = false` hides the ignored ones. Copy, move and rename
 never overwrite an existing item. Mouse clicks and the wheel work in the explorer.
 
 A right click on a row selects it and opens a small menu at the pointer with the same actions as
@@ -1369,7 +1369,7 @@ the error is shown. Example:
 # ~/.config/vr-ide/settings.toml
 tab_width = 2
 insert_spaces = false
-show_ignored = true
+show_ignored = false
 ```
 
 ```toml

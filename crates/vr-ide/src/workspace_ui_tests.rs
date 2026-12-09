@@ -258,18 +258,17 @@ fn each_root_hides_what_its_own_gitignore_lists() {
         ("web", &[("secret.txt", ""), (".env", "")]),
     ]);
     let mut app = explorer_app(&roots);
-    // Hidden files are shown by default.
-    assert_eq!(
-        tree(&app),
-        [
-            "api",
-            "  .gitignore",
-            "  x.rs",
-            "web",
-            "  .env",
-            "  secret.txt"
-        ]
-    );
+    // Hidden and ignored files are shown by default (ignored ones dimmed).
+    let all = [
+        "api",
+        "  .gitignore",
+        "  secret.txt",
+        "  x.rs",
+        "web",
+        "  .env",
+        "  secret.txt",
+    ];
+    assert_eq!(tree(&app), all);
     // The toggle applies to every root, each with its own rules.
     app.run_command("explorer.toggle_ignored", CmdArgs::None);
     assert_eq!(
@@ -277,13 +276,14 @@ fn each_root_hides_what_its_own_gitignore_lists() {
         [
             "api",
             "  .gitignore",
-            "  secret.txt",
             "  x.rs",
             "web",
             "  .env",
             "  secret.txt"
         ]
     );
+    app.run_command("explorer.toggle_ignored", CmdArgs::None);
+    assert_eq!(tree(&app), all);
     let ignored: Vec<String> = app
         .explorer
         .rows
