@@ -1022,12 +1022,7 @@ restart_failed = "{session} không dừng; các lệnh làm việc với tệp v
 [ai_place]
 not_local = "phiên của một workspace SSH chạy trên máy chủ của nó, không bao giờ chạy như một chương trình trên máy này"
 
-# DC2: the team janitor (D137: this task's own block).
 [cleanup]
-janitor_freed = "Dọn ổ đĩa: đã giải phóng {size} từ phần việc đã xong của nhóm AI ({items}); chi tiết trong {log}"
-janitor_removed = "Dọn ổ đĩa: đã xoá phần việc đã xong của nhóm AI ({items}); chi tiết trong {log}"
-janitor_items_one = "1 mục"
-janitor_items = "{count} mục"
 # DC6: the Disk Cleanup view, its confirm dialog and notices.
 title = "Dọn ổ đĩa"
 welcome_button = "Dọn ổ đĩa"
@@ -1060,7 +1055,7 @@ confirm_unchecked = "Mặc định không chọn, bạn đã chọn:"
 confirm_note = "Mỗi mục được xoá bằng đúng lệnh hiện trong danh sách; mọi bước đều ghi vào nhật ký dọn dẹp."
 remove = "Xoá"
 cancel = "Huỷ"
-run_busy = "Dọn ổ đĩa: đang có lượt dọn khác chạy (bộ dọn của nhóm hoặc cửa sổ khác); chưa xoá gì. Hãy thử lại sau giây lát."
+run_busy = "Dọn ổ đĩa: đang có lượt dọn khác chạy (ở cửa sổ khác); chưa xoá gì. Hãy thử lại sau giây lát."
 failed = "Dọn ổ đĩa không chạy được: {error}"
 ended = "Lượt dọn dẹp kết thúc mà không có kết quả. Nhấn r để quét lại."
 run_summary = "Dọn ổ đĩa: đã xoá {removed}/{total} mục, giải phóng {size}; chi tiết trong {log}"
@@ -1086,7 +1081,7 @@ progress_between = "{i}/{n} · đã giải phóng {freed}"
 progress_min = "{freed} · {i}/{n}"
 finished = "giải phóng {freed} · xong: đã xoá {removed}/{n}"
 finished_min = "giải phóng {freed}"
-busy = "Đang có lượt dọn khác chạy (bộ dọn của nhóm hoặc cửa sổ vr-ide khác). Lát nữa nhấn r để quét lại."
+busy = "Đang có lượt dọn khác chạy (ở cửa sổ vr-ide khác). Lát nữa nhấn r để quét lại."
 empty = "Không có gì để dọn: đã kiểm tra docker, kết quả build và bộ đệm công cụ."
 button_stop = "Dừng"
 button_clean = "Xoá mục đã chọn…"

@@ -1,8 +1,7 @@
 //! The `[cleanup]` table: one mode per cleanup category and the age limits (02_plan-cleanup.md
 //! §3, D128, D129). Only the user's own settings file sets these; no project file does
 //! (SEC-C6). `auto` items are preselected in the Disk Cleanup view, `ask` items are listed
-//! unchecked, `off` categories are never shown. Only `team` (the AI team's own build output,
-//! USER-14) ever runs without the user's confirm, and it takes `auto` or `off`.
+//! unchecked, `off` categories are never shown. Nothing is removed without the user's confirm.
 
 use serde::{Deserialize, Serialize};
 
@@ -10,7 +9,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum CleanupMode {
-    /// Preselected in the view; for `team`, cleaned unattended by the janitor.
+    /// Preselected in the view.
     Auto,
     /// Listed unchecked: removed only when the user checks it and confirms.
     Ask,
@@ -19,8 +18,7 @@ pub enum CleanupMode {
 }
 
 /// Every category id, in the order the view lists them.
-pub const CLEANUP_CATEGORIES: [&str; 14] = [
-    "team",
+pub const CLEANUP_CATEGORIES: [&str; 13] = [
     "docker_dangling",
     "docker_build_cache",
     "docker_stopped",
@@ -45,7 +43,6 @@ pub const MAX_DISK_FLOOR_GB: u64 = 100_000;
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct CleanupSettings {
-    pub team: CleanupMode,
     pub docker_dangling: CleanupMode,
     pub docker_build_cache: CleanupMode,
     pub docker_stopped: CleanupMode,
@@ -68,8 +65,7 @@ pub struct CleanupSettings {
     pub target_age_days: u32,
     /// A `node_modules` untouched for this long is stale.
     pub node_modules_age_days: u32,
-    /// Free GiB below which the janitor cleans the AI team's build output even when the machine
-    /// is busy or on battery (USER-14).
+    /// Free GiB below which vr-ide suggests opening Disk Cleanup.
     pub disk_floor_gb: u64,
 }
 
@@ -77,7 +73,6 @@ impl Default for CleanupSettings {
     fn default() -> Self {
         use CleanupMode::{Ask, Auto};
         CleanupSettings {
-            team: Auto,
             docker_dangling: Auto,
             docker_build_cache: Auto,
             docker_stopped: Ask,
@@ -104,7 +99,6 @@ impl CleanupSettings {
     /// The mode of category `id`; None for an id that is not in [`CLEANUP_CATEGORIES`].
     pub fn mode(&self, id: &str) -> Option<CleanupMode> {
         Some(match id {
-            "team" => self.team,
             "docker_dangling" => self.docker_dangling,
             "docker_build_cache" => self.docker_build_cache,
             "docker_stopped" => self.docker_stopped,
@@ -126,9 +120,6 @@ impl CleanupSettings {
 /// The checks `Settings` runs on its `[cleanup]` table when a file is read; the message names
 /// the key.
 pub fn check(c: &CleanupSettings) -> Result<(), String> {
-    if c.team == CleanupMode::Ask {
-        return Err("cleanup.team must be \"auto\" or \"off\"".into());
-    }
     for (key, days) in [
         ("cleanup.docker_age_days", c.docker_age_days),
         ("cleanup.target_age_days", c.target_age_days),
@@ -186,7 +177,6 @@ mod tests {
         assert_eq!(
             auto,
             [
-                "team",
                 "docker_dangling",
                 "docker_build_cache",
                 "cargo_targets",
@@ -235,7 +225,7 @@ mod tests {
     #[test]
     fn a_bad_key_warns_and_only_that_key_keeps_its_default() {
         let (s, w) = load(
-            "[cleanup]\nteam = \"ask\"\nnode_modules = \"auto\"\nyarn_cache = \"sometimes\"\n\
+            "[cleanup]\nnode_modules = \"auto\"\nyarn_cache = \"sometimes\"\n\
              target_age_days = 0\ncode_roots = [\"/\"]\nvolumes = \"auto\"\n\
              disk_floor_gb = 0\n",
         );
@@ -248,7 +238,6 @@ mod tests {
             })
             .collect();
         for k in [
-            "bad cleanup.team",
             "bad cleanup.yarn_cache",
             "bad cleanup.target_age_days",
             "bad cleanup.code_roots",
@@ -257,11 +246,6 @@ mod tests {
         ] {
             assert!(keys.iter().any(|x| x == k), "{k} in {keys:?}");
         }
-        assert_eq!(
-            s.cleanup.team,
-            CleanupMode::Auto,
-            "team takes auto or off only"
-        );
         assert_eq!(
             s.cleanup.node_modules,
             CleanupMode::Auto,
@@ -273,11 +257,15 @@ mod tests {
         assert_eq!(s.cleanup.disk_floor_gb, 20);
     }
 
+    /// D-NOAI-5: the retired `cleanup.team` loads without a warning, whatever its value.
     #[test]
-    fn team_may_be_turned_off() {
-        let (s, w) = load("[cleanup]\nteam = \"off\"\n");
-        assert!(w.is_empty(), "{w:?}");
-        assert_eq!(s.cleanup.team, CleanupMode::Off);
+    fn the_retired_team_key_loads_silently() {
+        for v in ["auto", "off", "ask", "nonsense"] {
+            let text = format!("[cleanup]\nteam = \"{v}\"\nnode_modules = \"auto\"\n");
+            let (s, w) = load(&text);
+            assert!(w.is_empty(), "{v}: {w:?}");
+            assert_eq!(s.cleanup.node_modules, CleanupMode::Auto);
+        }
     }
 
     /// D-WS2-47: a settings file of before the `[team]` table was dropped loads without a

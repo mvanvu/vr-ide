@@ -1028,12 +1028,7 @@ restart_failed = "{session} did not end; its file and shell tools stay refused u
 [ai_place]
 not_local = "a session of an SSH workspace runs on its server, never as a program on this machine"
 
-# DC2: the team janitor (D137: this task's own block).
 [cleanup]
-janitor_freed = "Disk cleanup: freed {size} of the AI team's finished work ({items}); details in {log}"
-janitor_removed = "Disk cleanup: removed the AI team's finished work ({items}); details in {log}"
-janitor_items_one = "1 item removed"
-janitor_items = "{count} items removed"
 # DC6: the Disk Cleanup view, its confirm dialog and notices.
 title = "Disk Cleanup"
 welcome_button = "Disk Cleanup"
@@ -1066,7 +1061,7 @@ confirm_unchecked = "Not checked by default, checked by you:"
 confirm_note = "Each item is removed with the command shown in the list; every step goes to the cleanup log."
 remove = "Remove"
 cancel = "Cancel"
-run_busy = "Disk Cleanup: another cleanup is running (the team janitor or another window); nothing was removed. Try again in a moment."
+run_busy = "Disk Cleanup: another cleanup is running (in another window); nothing was removed. Try again in a moment."
 failed = "Disk Cleanup could not run: {error}"
 ended = "The cleanup pass ended without a result. Press r to scan again."
 run_summary = "Disk Cleanup: removed {removed} of {total} items, {size} freed; details in {log}"
@@ -1092,7 +1087,7 @@ progress_between = "{i}/{n} · freed so far {freed}"
 progress_min = "{freed} · {i}/{n}"
 finished = "{freed} freed · done: {removed} of {n} removed"
 finished_min = "{freed} freed"
-busy = "Another cleanup is running (the team janitor or another vr-ide window). Press r to scan again in a moment."
+busy = "Another cleanup is running (in another vr-ide window). Press r to scan again in a moment."
 empty = "Nothing to clean up: docker, build output and tool caches were checked."
 button_stop = "Stop"
 button_clean = "Clean selected…"

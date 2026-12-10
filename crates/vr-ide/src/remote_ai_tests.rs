@@ -1473,8 +1473,8 @@ mod qc_s8a {
             "a server session touched local state:\n{}",
             ours.join("\n")
         );
-        // `cleanup` is the local janitor's own folder: the window is local and its janitor serves
-        // local roots only (D153), so its folder is expected here.
+        // `cleanup` is the local Disk Cleanup folder (registry entry, input stamp): the window is local,
+        // so its folder is expected here.
         subs.retain(|s| !s.is_empty() && s != "cleanup" && !s.starts_with(".tmp"));
         assert!(
             subs.is_empty(),

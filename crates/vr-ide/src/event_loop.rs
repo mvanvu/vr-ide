@@ -272,7 +272,7 @@ pub fn background_pass(app: &mut App, now: Instant) {
     app.drain_search();
     app.drain_ws_job();
     app.tick(now);
-    // Disk cleanup: the team janitor and the open-roots registry, off the UI thread.
+    // Disk cleanup: the open-roots registry and the input stamp, off the UI thread.
     if crate::cleanup::tick(app, now) {
         app.dirty = true;
     }
