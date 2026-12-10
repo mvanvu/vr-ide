@@ -835,6 +835,7 @@ mod tests {
         assert_eq!(inotify_watches(dir.path()), 0);
         assert_eq!(listed.read(), Vec::<PathBuf>::new(), "unwatch_dir listed");
         assert_eq!(collect(&rx, Duration::from_millis(300)), vec![]);
+        assert_eq!(listed.read(), Vec::<PathBuf>::new(), "listed later");
         listed.assert_live();
     }
 
