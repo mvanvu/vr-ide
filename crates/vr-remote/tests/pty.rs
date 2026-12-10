@@ -1091,16 +1091,31 @@ mod pty {
         assert_eq!(l.control.wait(Duration::ZERO), None);
     }
 
-    /// Waits until the foreground group is no longer the shell (it ran a program); returns its
-    /// group id (the program's pid).
-    fn wait_program(l: &Link) -> u32 {
+    /// Waits until the foreground group is the program started as `argv`; returns its group id
+    /// (the program's pid). Earlier foreground jobs of the typed line (`stty`) and the shell's
+    /// fork before its exec are skipped: they are other groups or still hold the shell's argv.
+    fn wait_program(l: &Link, argv: &[&str]) -> u32 {
         let end = Instant::now() + T;
+        let mut last = None;
         loop {
-            match l.control.foreground() {
-                Some(g) if !g.shell => return g.pgid,
-                _ => {}
+            if let Some(g) = l.control.foreground()
+                && !g.shell
+            {
+                let cmdline =
+                    std::fs::read(format!("/proc/{}/cmdline", g.pgid)).unwrap_or_default();
+                let args: Vec<&[u8]> = cmdline
+                    .split(|b| *b == 0)
+                    .filter(|a| !a.is_empty())
+                    .collect();
+                if args.iter().copied().eq(argv.iter().map(|a| a.as_bytes())) {
+                    return g.pgid;
+                }
+                last = Some((g.pgid, String::from_utf8_lossy(&cmdline).into_owned()));
             }
-            assert!(Instant::now() < end, "no program in the foreground");
+            assert!(
+                Instant::now() < end,
+                "no {argv:?} in the foreground; last other group: {last:?}"
+            );
             thread::sleep(Duration::from_millis(20));
         }
     }
@@ -1110,7 +1125,7 @@ mod pty {
         let (_d, remote, _h) = fixture();
         let mut l = split(remote.spawn_pty(req(Program::Shell)).unwrap());
         type_in(&mut l, "stty raw -echo; sleep 1000\n");
-        let pid = wait_program(&l);
+        let pid = wait_program(&l, &["sleep", "1000"]);
         // Five pastes just under vr-ide's 256 KiB paste cap, as a terminal writes them: more than
         // the helper held before input credit (1 MiB). Raw mode: a canonical tty would drop the
         // unread line past 4 KiB instead of holding it.
@@ -1159,7 +1174,7 @@ mod pty {
         let (_d, remote, _h) = fixture();
         let mut l = split(remote.spawn_pty(req(Program::Shell)).unwrap());
         type_in(&mut l, "cat\n");
-        wait_program(&l);
+        wait_program(&l, &["cat"]);
         let mut worst = Duration::ZERO;
         let t = Instant::now();
         for i in 1..=50 {
