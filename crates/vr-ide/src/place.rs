@@ -15,7 +15,6 @@ pub fn not_available(lang: crate::i18n::Lang, feature: &str) -> String {
     // The table names each feature in English; the entry of the same text is its translation.
     let name = match feature {
         "Replace in files" => t(lang, "place.f_replace_files"),
-        "AI change review" => t(lang, "place.f_ai_changes"),
         "Saving a workspace file" => t(lang, "place.f_workspace_file"),
         "Opening a recent workspace" => t(lang, "place.f_recent_workspace"),
         "Replace in folder" => t(lang, "place.f_replace_folder"),

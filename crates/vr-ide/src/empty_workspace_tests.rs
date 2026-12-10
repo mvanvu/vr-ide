@@ -346,7 +346,7 @@ fn a_refused_pick_is_reported_and_changes_nothing() {
     assert!(n.iter().any(|t| t.starts_with("Add workspace:")), "{n:?}");
 }
 
-/// The AI accounts folder (and anything under it) is never added as a workspace, even when
+/// A private folder (and anything under it) is never added as a workspace, even when
 /// its path is typed and picked: the picker refuses to list it, the pick is refused too.
 #[test]
 fn a_pick_at_or_under_the_accounts_folder_is_refused() {

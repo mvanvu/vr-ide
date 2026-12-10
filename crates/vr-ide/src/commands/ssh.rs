@@ -550,12 +550,11 @@ fn start(app: &mut App, line: Line, base: PathBuf, replace: Option<u64>) -> Resu
         session_path(app),
         app.ssh.probe_timeout,
     );
-    let dropped: Vec<std::ffi::OsString> = Vec::new();
     let wake = app.terminal.wake_handle();
     let started = std::thread::Builder::new()
         .name("vr-ssh-probe".into())
         .spawn(move || {
-            let _ = tx.send(ssh::probe(&bin, &line, &cwd, &path, &dropped, timeout));
+            let _ = tx.send(ssh::probe(&bin, &line, &cwd, &path, &[], timeout));
             wake.store(true, Ordering::Release);
         });
     match started {

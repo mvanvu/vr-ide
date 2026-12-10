@@ -98,9 +98,6 @@ fn place_table_phase_one_local_only_rows() {
         "search.replace_project",
         "search.replace_workspace_folder",
         "explorer.replace_folder",
-        "ai.changes",
-        "ai.keep",
-        "ai.revert",
         "workspace.save_as",
     ] {
         assert!(
@@ -190,7 +187,7 @@ fn place_far_caller_guards_hold_in_a_remote_window() {
     let accounts = state.join("accounts");
     std::fs::create_dir_all(&accounts).unwrap();
     vr_core::private::protect(&accounts);
-    // S10a2: the window is LOCAL's; a LOCAL path in the accounts folder is refused whatever
+    // S10a2: the window is LOCAL's; a LOCAL path in a private folder is refused whatever
     // place is active (SEC-16), and a server path is never asked here (SEC-S1).
     assert!(crate::commands::slash::in_accounts(&app, &accounts));
 

@@ -23,7 +23,6 @@ pub enum Where {
 use Where::{Any, LocalOnly, Placed};
 
 pub const REPLACE_FILES: Where = LocalOnly("Replace in files");
-const AI_CHANGES: Where = LocalOnly("AI change review");
 const WORKSPACE_FILE: Where = LocalOnly("Saving a workspace file");
 pub const RECENT_WORKSPACES: Where = LocalOnly("Opening a recent workspace");
 /// SEC-R8: the folder picker lists the local disk, so a remote window never opens it.
@@ -134,9 +133,6 @@ pub const COMMANDS: &[(&str, Where)] = &[
     ("ai.shrink", Any),
     ("ai.rename", Any),
     ("ai.close", Any),
-    ("ai.changes", AI_CHANGES),
-    ("ai.keep", AI_CHANGES),
-    ("ai.revert", AI_CHANGES),
     ("cleanup.open", DISK_CLEANUP),
     // D-WS2-24: the welcome calendar card's view, held in memory; no workspace path.
     ("calendar.prev_month", Any),

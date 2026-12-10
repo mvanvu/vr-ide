@@ -42,7 +42,6 @@ pub mod window_frontend;
 pub mod workspace;
 
 #[cfg(test)]
-mod ai_changes_tests;
 #[cfg(test)]
 mod ai_folder_tests;
 #[cfg(test)]

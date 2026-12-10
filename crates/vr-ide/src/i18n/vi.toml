@@ -78,15 +78,12 @@ err_place = "{path}: không đặt được {key} vào tệp"
 already = "Ngôn ngữ giao diện đã là {name}"
 
 [cmd]
-"ai.changes" = "AI: Xem thay đổi"
 "ai.close" = "AI: Đóng phiên"
 "ai.grow" = "AI: Tăng chiều rộng khung"
-"ai.keep" = "AI: Giữ thay đổi"
 "ai.new" = "AI: Phiên mới…"
 "ai.next" = "AI: Phiên kế tiếp"
 "ai.prev" = "AI: Phiên trước"
 "ai.rename" = "AI: Đổi tên phiên…"
-"ai.revert" = "AI: Hoàn tác thay đổi"
 "ai.shrink" = "AI: Giảm chiều rộng khung"
 "ai.toggle" = "AI: Hiện / ẩn khung"
 "app.palette" = "Bảng lệnh"
@@ -702,7 +699,6 @@ no_git_host = "Không tìm thấy git trên {host}: không hiện nhánh, thay �
 not_available = "{feature} chưa dùng được trong không gian làm việc SSH"
 not_connected = "{target} chưa kết nối: chưa thể liệt kê thư mục của nó cho tới khi kết nối trở lại"
 f_replace_files = "Thay thế trong tệp"
-f_ai_changes = "Xem lại thay đổi của AI"
 f_workspace_file = "Lưu tệp không gian làm việc"
 f_recent_workspace = "Mở không gian làm việc gần đây"
 f_replace_folder = "Thay thế trong thư mục"
@@ -776,7 +772,6 @@ looking = "Đang tìm các công cụ AI trên {host}…"
 none_found = "Không tìm thấy công cụ AI nào trên {host}"
 missing_line = "Chưa cài trên {host}: {tools}"
 others_line = "Không gian làm việc SSH chỉ chạy claude và codex, không chạy: {tools}"
-not_available_note = "Xem lại thay đổi chưa dùng được trong không gian làm việc SSH"
 lost = "[đã kết thúc: mất kết nối] — Enter để chạy lại"
 lost_again = "[đã kết thúc: mất kết nối] — Enter để chạy lại ({command})"
 not_connected = "chưa kết nối tới {host}: nhấn Enter lại khi đã có kết nối"
@@ -969,12 +964,6 @@ no_state = "Không khởi động lại được: vr-ide không có thư mục t
 replace_running = "Không khởi động lại được khi việc thay thế trong dự án đang ghi tệp"
 cleanup_running = "Không khởi động lại được khi Dọn ổ đĩa đang xoá tệp; nhấn s trong khung của nó để dừng trước"
 newer_installed = "Đã cài một bản vr-ide mới hơn ({path}): IDE: Khởi động lại (/reload) để dùng bản đó, phiên làm việc được giữ nguyên"
-
-# P4-6: the workspace grant of local claude sessions (D137: this task's own block).
-[ai_roots]
-grant_failed = "claude: không cấp được quyền vào các thư mục của workspace cho phiên này; phiên sẽ hỏi trước khi đọc hoặc sửa tệp ở đó."
-sync_failed = "claude: không cập nhật được danh sách thư mục workspace cho một phiên đang chạy; các lệnh làm việc với tệp và lệnh shell của phiên đó bị từ chối cho tới khi phiên khởi động lại, việc vr-ide tự làm khi phiên rảnh."
-old_claude = "claude: các phiên AI khởi động mà không có quyền vào các thư mục workspace vì bản claude này cũ hơn {version} hoặc không rõ phiên bản; phiên sẽ hỏi trước khi đọc hoặc sửa tệp ở đó."
 
 # S8a: AI sessions per place (D137: this task's own block).
 [ai_place]

@@ -2468,10 +2468,6 @@ fn remote_guard_save_terminal_and_ai_start_reach_the_server() {
         started("AI start", "claude", app);
         let session = &app.ai.sessions[0];
         assert!(session.tab.is_remote(), "a server PTY");
-        assert!(
-            session.changes.is_none(),
-            "no local change capture (ai/changes.rs is LOCAL_STATE)"
-        );
     }));
     wrong.extend(sweep.finish());
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));

@@ -36,9 +36,10 @@ fn main() -> Result<()> {
     if cli::retired_hook(&args) {
         std::process::exit(0);
     }
-    // The workspace grant's PreToolUse hook (P4-6): the same place, nothing else is loaded.
-    if let Some(roots) = cli::ai_roots_hook(&args) {
-        std::process::exit(vr_ide::ai::roots::run_hook(&roots));
+    // The workspace grant's PreToolUse hook an older vr-ide wrote into a still running claude's
+    // settings: no answer.
+    if cli::ai_roots_hook(&args).is_some() {
+        std::process::exit(0);
     }
     // codex's notify program (SEC-32): the same place, the same rules.
     if cli::ai_codex_notify(&args).is_some() {

@@ -412,16 +412,10 @@ impl TermTab {
 
     /// Hangs the program's process group up without waiting ([`Terminal::hang_up`]): the tab
     /// keeps showing it until it has exited.
+    #[cfg(test)]
     pub(crate) fn hang_up(&self) {
         if let Some(t) = &self.term {
             t.hang_up();
-        }
-    }
-
-    /// Kills the program's process group without waiting ([`Terminal::force_kill`]).
-    pub(crate) fn force_kill(&self) {
-        if let Some(t) = &self.term {
-            t.force_kill();
         }
     }
 

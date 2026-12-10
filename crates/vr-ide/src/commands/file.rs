@@ -152,15 +152,10 @@ pub fn save_doc(app: &mut App, i: usize) -> SaveOutcome {
         || app.t("file.untitled").to_string(),
         |p| app.display_path(p),
     );
-    let path = app.docs[i].path.clone();
-    own_save(app, path.as_deref(), true);
     let doc = &mut app.docs[i];
     doc.buffer.break_undo_group();
     // place: guarded (a server document returned above; its `Backing::External` writes nothing)
     let result = doc.save();
-    if matches!(result, Err(DocError::ChangedOnDisk)) {
-        own_save(app, path.as_deref(), false);
-    }
     match result {
         Ok(saved) => {
             if let Some(p) = app.docs[i].path.clone() {
@@ -196,14 +191,6 @@ pub fn save_doc(app: &mut App, i: usize) -> SaveOutcome {
 fn after_local_write(app: &mut App, p: &Path) {
     super::explorer::note_written(app, p);
     app.config_file_changed(p, true);
-}
-
-/// Tells the AI sessions' change trackers about a save of the editor: before it (`begins`),
-/// and again when it replaced nothing.
-fn own_save(app: &App, path: Option<&Path>, begins: bool) {
-    if let Some(p) = path {
-        crate::ai::review::own_save(app, p, begins);
-    }
 }
 
 fn hard_link_notice(app: &mut App, name: &str, saved: vr_core::Saved) {
@@ -594,7 +581,6 @@ pub fn save_as_doc(
     }
     // The tab takes `target`: a running project replace must leave that file alone.
     let claim = super::search::before_tab_opens(app, target).map_err(SaveAsError::Failed)?;
-    own_save(app, Some(target), true);
     let doc = &mut app.docs[i];
     let old = doc.path.clone();
     doc.buffer.break_undo_group();
@@ -605,9 +591,6 @@ pub fn save_as_doc(
         // place: local (a LocalPath: the target of a LOCAL document, see the top)
         (None, _) => doc.save_as_local(&local),
     };
-    if matches!(result, Err(DocError::ChangedOnDisk)) {
-        own_save(app, Some(target), false);
-    }
     if result.is_err()
         && let Some((gate, c)) = &claim
     {
@@ -798,8 +781,6 @@ fn keep_mine(app: &mut App, i: usize, seen: Option<&DiskVersion>) {
         let msg = app.tf("file.read_again", &[("name", &name)]);
         return prompt_external_change_with(app, i, true, Some(msg));
     };
-    let path = app.docs[i].path.clone();
-    own_save(app, path.as_deref(), true);
     let doc = &mut app.docs[i];
     doc.buffer.break_undo_group();
     let result = match injected_commit_error() {
@@ -807,9 +788,6 @@ fn keep_mine(app: &mut App, i: usize, seen: Option<&DiskVersion>) {
         // place: guarded (a remote window returned at the top)
         None => doc.save_overwrite_seen(seen),
     };
-    if matches!(result, Err(DocError::ChangedOnDisk)) {
-        own_save(app, path.as_deref(), false);
-    }
     match result {
         Ok(saved) => {
             if let Some(p) = app.docs[i].path.clone() {

@@ -141,3 +141,21 @@ fn private_guard_slash_check_and_open_share_one_list() {
         &accounts.parent().unwrap().join("recent.toml")
     ));
 }
+
+#[test]
+fn private_guard_startup_protects_the_accounts_folder() {
+    let d = tempfile::tempdir().unwrap();
+    let state = d.path().join("state");
+    let creds = state.join("accounts/work/.credentials.json");
+    fs::create_dir_all(creds.parent().unwrap()).unwrap();
+    fs::write(&creds, "{\"token\":\"x\"}\n").unwrap();
+    assert!(!vr_core::private::is_private(&creds));
+    let (app, _) = App::load_workspace_in(
+        crate::workspace::Workspace::single(d.path().to_path_buf()),
+        Box::new(crate::clipboard::MemoryClipboard::new()),
+        d.path().join("config"),
+        state,
+    );
+    assert!(vr_core::private::is_private(&creds));
+    drop(app);
+}

@@ -5,15 +5,9 @@
 //! table's.
 
 pub mod attention;
-pub mod channel;
-pub mod changes;
-#[cfg(test)]
-mod changes_tests;
 pub mod picker;
 pub mod remote;
 pub mod restore;
-pub mod review;
-pub mod roots;
 pub mod spawn;
 
 use std::ffi::OsString;
@@ -107,17 +101,8 @@ pub struct AiSession {
     pub attention: Option<u64>,
     /// Tells this session from every other one of this run (dialogs and the diff tab name it).
     pub serial: u64,
-    /// What changed in its folder while it ran (D8); `None`: not recorded.
-    pub changes: Option<changes::Changes>,
-    /// The tracker's list and banner as last read ([`review::refresh`]).
-    pub records: Vec<changes::Record>,
-    pub banner: Option<changes::Banner>,
-    pub(crate) changes_version: Option<u64>,
     /// Rate limit and text of the current notice (SEC-14).
     pub notify: attention::NotifyState,
-    /// The settings file of the current run (the workspace grant, P4-6); dropping it removes
-    /// the file.
-    pub(crate) channel_files: Option<channel::SessionFiles>,
     /// The scroll bar showed once: its column stays reserved, so a program that clears its
     /// scrollback cannot flip the bar and the PTY width back and forth.
     pub(crate) bar_latched: std::cell::Cell<bool>,
@@ -134,12 +119,7 @@ impl AiSession {
             mode,
             attention: None,
             serial: SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
-            changes: None,
-            records: Vec::new(),
-            banner: None,
-            changes_version: None,
             notify: Default::default(),
-            channel_files: None,
             bar_latched: std::cell::Cell::new(false),
         }
     }
@@ -172,42 +152,12 @@ pub struct AiPanel {
     pub(crate) bar_drag: bool,
     /// The separator is being dragged.
     resizing: bool,
-    /// `state_dir()/ai`, where sessions keep earlier versions (D8); `None`: changes are not
-    /// recorded (tests that do not set it).
-    pub changes_dir: Option<PathBuf>,
-    /// Bytes of every session's store (the total cap is shared).
-    pub changes_total: Arc<std::sync::atomic::AtomicU64>,
-    pub changes_limits: changes::Limits,
-    /// Folders never recorded: the state folder, the config folder, the trash.
-    pub changes_excluded: Vec<PathBuf>,
-    /// The changes list of the active session while open (f6).
-    pub list: Option<review::ChangeList>,
-    /// What the editor's diff tab shows.
-    pub diff: Option<review::DiffTab>,
-    /// Rows the list took at the top of the session in the last frame.
-    pub list_rows: u16,
     /// The login shell's `PATH`, read at startup for a launch without a terminal (A5); agents
     /// are looked up on it before vr-ide's own `PATH` ([`agent_path`]). Empty in tests that do
     /// not set one.
     pub login_path: spawn::LoginPath,
     /// The notice of a login shell `PATH` that could not be read was shown (once per run).
     pub(crate) login_path_noticed: bool,
-    /// The program the workspace grant's hook runs (`vr-ide hook-roots`); `None`: this
-    /// executable. Tests point it at a stand-in, the unit-test binary not being vr-ide.
-    pub hook_exe: Option<PathBuf>,
-    /// Old windows' session files were swept (once, before the first claude session).
-    pub(crate) swept: bool,
-    /// The "settings not available" notice was shown (once per run).
-    pub(crate) settings_warned: bool,
-    /// A session's workspace roots file could not be kept current and got the notice (P4-6,
-    /// once per window).
-    pub(crate) roots_warned: bool,
-    /// A session started without its workspace grant and got the notice (P4-6, once per
-    /// window).
-    pub(crate) grant_warned: bool,
-    /// A session started without its workspace grant because its claude is too old or of an
-    /// unknown version, and got the notice (P4-6, once per window).
-    pub(crate) version_warned: bool,
     /// A session waiting for its folder from `+ Add folder…` while the add is still checked
     /// off the UI thread or the nested-folder question is open (AC-8); started by
     /// [`roots_changed`] once that folder is a root.
@@ -241,21 +191,8 @@ impl AiPanel {
             captured: false,
             bar_drag: false,
             resizing: false,
-            changes_dir: None,
-            changes_total: Arc::default(),
-            changes_limits: changes::Limits::default(),
-            changes_excluded: Vec::new(),
-            list: None,
-            diff: None,
-            list_rows: 0,
             login_path: Default::default(),
             login_path_noticed: false,
-            hook_exe: None,
-            swept: false,
-            settings_warned: false,
-            roots_warned: false,
-            grant_warned: false,
-            version_warned: false,
             pending_add: None,
             remote_tools: Default::default(),
         }
@@ -794,14 +731,11 @@ pub(crate) fn spawn_start_in(
     root: &Path,
     name: Option<String>,
 ) -> Result<(), String> {
-    // A session of an SSH place starts the agent on that server and touches no local change
-    // data or workspace grant (R25, D131).
+    // A session of an SSH place starts the agent on that server (R25, D131).
     if !place.is_local() {
         return remote::spawn(app, place, tool, mode, root, name);
     }
-    // The tracker's start time must precede the program's first write (SEC-9).
-    let tracker = review::start(app, root);
-    let (tab_term, program, output, channel_files) = start_program(app, place, tool, mode, root)?;
+    let (tab_term, program, output) = start_program(app, place, tool, mode, root)?;
     let mut session = AiSession::new(
         TermTab::new(tab_term, program, output),
         &tool.name,
@@ -809,25 +743,17 @@ pub(crate) fn spawn_start_in(
         mode,
     );
     session.name = name;
-    session.changes = tracker;
-    session.channel_files = channel_files;
     app.ai.sessions.push(session);
     app.dirty = true;
     Ok(())
 }
 
-/// The program, its tab output flag and the settings file of a claude session with a workspace
-/// grant.
-pub(crate) type Started = (
-    vr_term::Terminal,
-    PathBuf,
-    Arc<AtomicBool>,
-    Option<channel::SessionFiles>,
-);
+/// The program and its tab output flag of a started session.
+pub(crate) type Started = (vr_term::Terminal, PathBuf, Arc<AtomicBool>);
 
 /// Starts `tool` as a program on this machine for a session of `place`, which must be LOCAL
 /// (SEC-S6): a session of an SSH place starts on its server ([`remote::spawn`]), so this
-/// refuses before anything local is read, built or run (no grant).
+/// refuses before anything local is read, built or run.
 fn start_program(
     app: &mut App,
     place: PlaceId,
@@ -841,29 +767,10 @@ fn start_program(
     let path = agent_path(app);
     let program = spawn::resolve(&tool.command, path.as_deref())
         .ok_or_else(|| format!("{} not on PATH (ai_tools in settings)", tool.name))?;
-    let mut args: Vec<OsString> = spawn::args(tool, mode)
+    let args: Vec<OsString> = spawn::args(tool, mode)
         .into_iter()
         .map(OsString::from)
         .collect();
-    // P4-6 (D130, D131): every local root, granted in the settings file; never through a
-    // claude whose failed hook would not block (D141). `root` is the folder the process starts
-    // in: writable for the whole run, whatever the workspace lists later (D-WS2-35).
-    let granted = roots::for_session(app, tool, root);
-    let granted = granted.filter(|_| roots::claude_supported(app, &program));
-    // SEC-22: two argv elements, before the tool's own arguments.
-    let channel_files = channel_files(app, granted.as_ref());
-    if let Some(f) = &channel_files {
-        args.splice(0..0, f.args.iter().cloned());
-        // P4-6: before `--settings <file>`, a flag with one value, which ends claude's variadic
-        // `--add-dir` whatever follows. No permission mode (D141): claude's own applies.
-        if let Some(r) = &f.roots {
-            args.splice(0..0, roots::start_args(&r.start));
-        } else if f.grant_failed && !app.ai.grant_warned {
-            app.ai.grant_warned = true;
-            let text = app.t("ai_roots.grant_failed");
-            app.warn(text);
-        }
-    }
     let mut env = Vec::new();
     if let Some(p) = &path {
         env.push((OsString::from("PATH"), spawn::absolute_path(p)));
@@ -879,33 +786,7 @@ fn start_program(
     let size = grid_size(app);
     let t = term::spawn_sized(app, &output, &program, args, root, extras, env, size)
         .map_err(|e| e.to_string())?;
-    Ok((t, program, output, channel_files))
-}
-
-/// SEC-22: a claude session with a workspace grant gets its settings file; the first one of a
-/// run sweeps what ended windows left. A path the hook cannot be named by gives one notice per
-/// run and a start without it.
-fn channel_files(app: &mut App, granted: Option<&roots::Grant>) -> Option<channel::SessionFiles> {
-    let granted = granted?;
-    let state = app.state_dir.clone()?;
-    if !app.ai.swept {
-        app.ai.swept = true;
-        channel::sweep(&state);
-    }
-    let exe = match app.ai.hook_exe.clone() {
-        Some(e) => Ok(e),
-        None => std::env::current_exe().map_err(|_| "vr-ide path unusable"),
-    };
-    match exe.and_then(|e| channel::prepare_claude_granted(&state, &e, granted)) {
-        Ok(files) => Some(files),
-        Err(why) => {
-            if !app.ai.settings_warned {
-                app.ai.settings_warned = true;
-                app.warn(format!("claude workspace grant not available ({why})"));
-            }
-            None
-        }
-    }
+    Ok((t, program, output))
 }
 
 /// The session grid's size: the panel's last frame, else where the next frame puts it.
@@ -1071,8 +952,6 @@ pub(crate) fn folder_resolved(app: &mut App, asked: &Path, real: &Path) {
 /// folder is a root. Any other change drops the wait, so a later, unrelated add never starts
 /// a session.
 pub(crate) fn roots_changed(app: &mut App) {
-    // P4-6 (D132): running sessions follow the workspace at once.
-    roots::sync(app);
     refresh_folder_step(app);
     let Some(wait) = app.ai.pending_add.take() else {
         return;
@@ -1179,10 +1058,6 @@ pub(crate) fn restart_in(app: &mut App, i: usize) {
         return;
     }
     let (name, root) = (s.tool.clone(), s.root.clone());
-    // A new run: what the folder holds now is its starting point.
-    if let Some(c) = &s.changes {
-        c.resume();
-    }
     let result = find_tool(app, &name).and_then(|tool| {
         // codex's `resume --last` could pick another tab's conversation ([`spawn::restart_mode`]).
         let mode = spawn::restart_mode(&tool);
@@ -1190,7 +1065,7 @@ pub(crate) fn restart_in(app: &mut App, i: usize) {
         start_program(app, place, &tool, mode, &root).map(|r| (r, mode, unknown))
     });
     match result {
-        Ok(((t, program, output, channel_files), mode, unknown)) => {
+        Ok(((t, program, output), mode, unknown)) => {
             if unknown {
                 app.info(format!(
                     "{name}: conversation id not known; started a new conversation"
@@ -1200,8 +1075,6 @@ pub(crate) fn restart_in(app: &mut App, i: usize) {
                 // The run before has exited: nothing overlaps.
                 s.tab.replace(t, program, output);
                 s.mode = mode;
-                // The last run's file goes with the replaced one.
-                s.channel_files = channel_files;
             }
             app.dirty = true;
         }
@@ -1251,12 +1124,10 @@ pub fn answer_close(app: &mut App, serial: u64, pid: Option<u32>) {
 /// Closes session `i` without asking (its process group is hung up). The last one leaves the
 /// empty state while the panel shows.
 pub fn close(app: &mut App, i: usize) {
-    let Some(serial) = app.ai.sessions.get(i).map(|s| s.serial) else {
+    if i >= app.ai.sessions.len() {
         return;
-    };
-    review::session_closing(app, serial);
+    }
     let p = &mut app.ai;
-    // Dropping the session ends its tracker and deletes its store (SEC-10).
     let s = p.sessions.remove(i);
     s.tab.close_later();
     p.selection = None;
@@ -1336,8 +1207,7 @@ pub fn refresh(app: &mut App) -> bool {
         }
         changed |= p.visible;
     }
-    let listed = review::refresh(app);
-    changed || listed
+    changed
 }
 
 /// Gives every session the grid size, an exited one less the rows of its exited line (after
@@ -1420,9 +1290,6 @@ pub fn handle_key(app: &mut App, key: &KeyEvent) -> bool {
     }
     if app.ai.picker_active() {
         picker_key(app, key);
-        return true;
-    }
-    if review::handle_key(app, key) {
         return true;
     }
     if chord.as_ref() == Some(&term::copy_chord()) {
@@ -1530,16 +1397,10 @@ fn send(app: &mut App, bytes: &[u8]) {
 
 // ---- mouse ------------------------------------------------------------------------------------
 
-/// A left click on the tab bar's `hit`. The `±N` count opens the change review, which an SSH
-/// workspace refuses as it refuses `ai.changes` (SEC-R8: the review reads this disk).
+/// A left click on the tab bar's `hit`.
 pub(crate) fn bar_action(app: &mut App, hit: BarHit) {
     match hit {
         BarHit::New => open_picker(app),
-        BarHit::Changes => {
-            if app.place_allows(crate::place_table::command("ai.changes")) {
-                review::open_list(app);
-            }
-        }
         BarHit::Close(i) if i >= app.ai.sessions.len() => close_picker(app),
         BarHit::Close(i) => close_asking(app, i),
         BarHit::Tab(i) => {
@@ -1554,8 +1415,6 @@ pub(crate) fn bar_action(app: &mut App, hit: BarHit) {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BarHit {
     New,
-    /// The `±N` count: opens the changes list.
-    Changes,
     Close(usize),
     Tab(usize),
 }
@@ -1574,17 +1433,11 @@ pub fn handle_mouse(app: &mut App, ev: &MouseEvent) -> bool {
         return true;
     }
     let area = app.layout.ai;
-    // The open changes list sits between the tab bar and the session.
-    let list_rows = if app.ai.list.is_some() && !app.ai.picker_active() {
-        app.ai.list_rows.min(area.height.saturating_sub(1))
-    } else {
-        0
-    };
     let grid_area = Rect::new(
         area.x,
-        area.y + 1 + list_rows,
+        area.y + 1,
         area.width,
-        area.height.saturating_sub(1 + list_rows),
+        area.height.saturating_sub(1),
     );
     if app.ai.bar_drag {
         let bar = app.ai.active_session().and_then(|s| {
@@ -1648,18 +1501,10 @@ pub fn handle_mouse(app: &mut App, ev: &MouseEvent) -> bool {
         return true;
     }
     if ev.row < grid_area.y {
-        if ev.kind == MK::Down(MB::Left)
-            && let Some(row) = crate::ui::ai_changes::row_at(app, ev.row - area.y - 1)
-        {
-            review::click_row(app, row);
-        }
         return true;
     }
     if matches!(ev.kind, MK::Down(_)) {
         app.focus = Focus::Ai;
-        if let Some(l) = &mut app.ai.list {
-            l.focused = false;
-        }
     }
     if app.ai.picker_active() {
         if ev.kind == MK::Down(MB::Left) {
@@ -1773,13 +1618,6 @@ fn bar_scroll_to(app: &mut App, bar: Rect, row: u16) {
 
 fn bar_hit(app: &App, x: u16) -> Option<BarHit> {
     let bar = crate::ui::ai_view::tab_bar(app, app.layout.ai.width);
-    if bar
-        .changes
-        .as_ref()
-        .is_some_and(|(text, at)| x >= *at && usize::from(x - *at) < text.chars().count())
-    {
-        return Some(BarHit::Changes);
-    }
     if bar
         .plus
         .is_some_and(|p| x >= p && x < p + crate::ui::ai_view::PLUS_WIDTH)

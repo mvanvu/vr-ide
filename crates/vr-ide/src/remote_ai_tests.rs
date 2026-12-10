@@ -21,12 +21,11 @@ use vr_term::{Grid, TermStatus};
 
 use crate::ai::picker::Row;
 use crate::ai::spawn::StartMode;
-use crate::ai::{AiSession, BarHit, remote as rai};
+use crate::ai::{AiSession, remote as rai};
 use crate::app::{App, Focus};
 use crate::app_tests::test_app;
 use crate::commands::terminal::TermTab;
 use crate::folder_picker::PickFor;
-use crate::i18n::Lang;
 use crate::places::{Live, PlaceId, SshState, SshWorkspace};
 use crate::slash_tests::notices;
 use vr_fs::PlaceFs;
@@ -236,10 +235,6 @@ fn remote_ai_picker_lists_the_servers_tools() {
         text.contains("Not installed on devbox: codex"),
         "the missing tool names the host:\n{text}"
     );
-    assert!(
-        text.contains("not available in an SSH workspace"),
-        "change review says so:\n{text}"
-    );
     assert_eq!(count(&app, "codex is not installed on devbox"), 1);
     assert_eq!(count(&app, "gemini does not run in an SSH workspace"), 1);
     // Opening the picker again says it no more.
@@ -342,23 +337,6 @@ fn remote_ai_request_carries_no_local_env_account_or_path() {
     );
 }
 
-// ---- SEC-R8: entry points that reach local account and change data --------------------------
-
-/// The AI bar's `±N` click is the change review: refused in a remote window like `ai.changes`.
-#[test]
-fn remote_ai_changes_click_is_refused() {
-    let (_d, root) = project();
-    let (mut app, _s) = remote_ai_app(&root);
-    fake_server_session(&mut app, &root, TermStatus::Running);
-    crate::ai::bar_action(&mut app, BarHit::Changes);
-    assert!(app.ai.list.is_none(), "no change list opens");
-    assert!(
-        notices(&app).contains(&crate::place::not_available(Lang::En, "AI change review")),
-        "{}",
-        notices(&app)
-    );
-}
-
 // ---- AC-R15: a dropped session ------------------------------------------------------------------
 
 /// A session whose link dropped says so with the restart it will run; Enter while the link is
@@ -383,43 +361,6 @@ fn remote_ai_lost_session_says_so_and_enter_waits_for_the_link() {
     );
     assert_eq!(app.ai.sessions.len(), 1);
     assert_eq!(app.ai.sessions[0].tab.status(), TermStatus::ConnectionLost);
-}
-
-/// P4-6, D131: a session of an SSH workspace gets no workspace grant (no `--add-dir`, allows,
-/// hook or roots file), with the setting on and a local state folder there; a root change in
-/// that window writes no roots file either.
-#[test]
-fn remote_ai_sessions_get_no_workspace_grant() {
-    let (_d, root) = project();
-    let local = tempfile::tempdir().unwrap();
-    let state = local.path().canonicalize().unwrap().join("state");
-    std::os::unix::fs::DirBuilderExt::mode(&mut std::fs::DirBuilder::new(), 0o700)
-        .create(&state)
-        .unwrap();
-    let (mut app, _s) = remote_ai_app_after(&root, |app| {
-        app.state_dir = Some(state.clone());
-        // The product default (test_app turns it off for the older tests).
-        app.settings.ai_edit_all_workspaces = true;
-    });
-    // S10a2: the window is LOCAL's, so `roots::for_session` answers for LOCAL starts only;
-    // an SSH place's session never asks it (`ai::start_program` refuses the place, the server
-    // start is `ai::remote::spawn`). The server folders are never LOCAL's roots.
-    assert!(crate::ai::roots::local_roots(&app).is_empty());
-    fake_server_session(&mut app, &root, TermStatus::Running);
-    app.notices.clear();
-    crate::ai::roots::sync(&mut app);
-    assert!(app.notices.is_empty());
-    let usage = state.join(crate::ai::channel::DIR);
-    let roots_files = std::fs::read_dir(&usage)
-        .map(|d| {
-            d.filter(|e| {
-                e.as_ref()
-                    .is_ok_and(|e| e.file_name().to_string_lossy().ends_with(".roots"))
-            })
-            .count()
-        })
-        .unwrap_or(0);
-    assert_eq!(roots_files, 0);
 }
 
 // ---- AC-R5: `+ Add folder…` ---------------------------------------------------------------------
@@ -580,7 +521,7 @@ fn run_child(name: &str, dirs: &ChildDirs, trace: Option<&Path>) -> String {
 }
 
 /// SEC-R19 / P-17 spy: a whole remote AI flow (picker, New, `/ai claude`, Enter-restart, the
-/// tab menu, the changes click, frames and the loop's background passes) reads and writes
+/// frames and the loop's background passes) reads and writes
 /// nothing under the local state folder (accounts, ai-login, usage files) or the home's
 /// `.claude` / `.codex`, seen by `strace` on every thread of the child process.
 #[test]
@@ -652,7 +593,6 @@ fn remote_ai_child_server_session_flow() {
     );
     let s = &app.ai.sessions[0];
     assert!(s.tab.is_remote(), "a server PTY");
-    assert!(s.changes.is_none() && s.channel_files.is_none());
     // `/ai claude` asks the server again, then starts.
     crate::ai::open_tool(&mut app, "claude").unwrap();
     settle(&mut app, "the second session", |a| a.ai.sessions.len() == 2);
@@ -670,7 +610,6 @@ fn remote_ai_child_server_session_flow() {
     let screen = wait_screen(&app, 1, "FAKE ready");
     assert!(screen.contains("FAKE args:--base --continue|"), "{screen}");
     // Everything else a window does with its AI panel, while the spy watches.
-    crate::ai::bar_action(&mut app, BarHit::Changes);
     for _ in 0..5 {
         crate::event_loop::background_pass(&mut app, Instant::now());
         crate::terminal_tests::draw(&mut app, 120, 40);
@@ -927,7 +866,6 @@ fn remote_ai_child_session_place() {
     let s = &app.ai.sessions[0];
     assert_eq!(s.tab.place(), id, "the session's tab is the place's");
     assert!(s.tab.is_remote());
-    assert!(s.channel_files.is_none() && s.changes.is_none());
     assert_eq!(
         app.ai.remote_tools.keys().copied().collect::<Vec<_>>(),
         [id],
@@ -1282,11 +1220,7 @@ mod qc_s8a {
             println!("S8A|{i}|argv={}|pwd={}", b.argv, b.pwd);
             assert_eq!(b.pwd, local, "this machine's folder");
             assert!(!b.argv.contains("--plugin-dir"), "{}", b.argv);
-            assert!(b.argv.contains("--settings"), "{}", b.argv);
-            assert!(
-                b.env.iter().any(|l| l.starts_with("CLAUDE_CONFIG_DIR=")),
-                "the account env"
-            );
+            assert!(!b.argv.contains("--settings"), "{}", b.argv);
         }
         if !have_strace {
             eprintln!("strace is not on PATH: the local-state spy assertions were skipped");
@@ -1356,8 +1290,8 @@ mod qc_s8a {
             local_window.len()
         );
         assert!(
-            local_window.iter().any(|l| l.contains("ai-usage")),
-            "the local start writes its settings/roots under the state folder"
+            !local_window.is_empty(),
+            "the local window touches the state folder"
         );
     }
 

@@ -273,7 +273,7 @@ impl App {
     /// Add Folder as the user asks for it: the checks that stat run off the UI thread.
     /// `None` while they still run (the result comes as a notice).
     pub fn add_root_checked(&mut self, path: &Path) -> Option<Result<RootId, WorkspaceError>> {
-        // No add path may take the accounts folder in (SEC-16): the picker does not list it,
+        // No add path may take a private folder in (SEC-16): the picker does not list it,
         // but a typed path can name it.
         if crate::commands::slash::in_accounts(self, path) {
             return Some(Err(WorkspaceError::Private(path.to_path_buf())));
@@ -582,7 +582,7 @@ impl App {
     pub fn open_folder_or_workspace(&mut self, file: LocalPath) -> Result<(), WorkspaceError> {
         // LOCAL's folders only: an SSH place's Open goes through its own server picker
         // (`PickFor::OpenServerFolder`).
-        // The picker does not list the accounts folder; typing its path must not open it (SEC-16).
+        // The picker does not list a private folder; typing its path must not open it (SEC-16).
         if crate::commands::slash::in_accounts(self, file.as_path()) {
             return Err(WorkspaceError::Private(file.as_path().to_path_buf()));
         }

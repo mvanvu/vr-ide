@@ -101,16 +101,6 @@ const LOCAL_STATE: &[&str] = &[
     "ai/usage.rs",
     "ai/limits.rs",
     "ai/history.rs",
-    // Local AI change capture (D8): its store under `state_dir()/ai/` and the walk of a local
-    // session's folder. Started only after `spawn`'s remote branch returned (R25: a server
-    // session has no capture), refused as `ai.changes` / `ai.keep` / `ai.revert` (LocalOnly);
-    // runtime check: the remote AI start in tests/remote_guard.rs leaves `changes` empty.
-    "ai/changes.rs",
-    // P4-6: the session roots files under `<state>/ai-usage/` (0600, private folder, opened
-    // without following links) and the hook, which runs in claude's process, never in a window.
-    // `for_session`, `local_roots` and `sync` return first in a remote window; runtime check:
-    // remote_ai_tests' `remote_ai_sessions_get_no_workspace_grant`.
-    "ai/roots.rs",
     "ssh/",
     "monitor.rs",
     // The system zone file read for local clock times (`TZ`, `/etc/localtime`).
@@ -247,7 +237,7 @@ const MARKED: &[(&str, &str, usize)] = &[
     // here (a server session or an ssh tab returns before), and `/proc` gives the foreground
     // program's folder and this machine's name.
     ("links.rs", "local", 7),
-    // FX-L1 (SEC-16): the accounts folder resolved once, so no clicked path inside it is
+    // FX-L1 (SEC-16): the private folder resolved once, so no clicked path inside it is
     // looked at.
     ("links.rs", "local-state", 1),
     // D-WS2-25: vr-ide's own install candidates (the running binary's path, the cargo and the

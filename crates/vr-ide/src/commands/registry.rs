@@ -42,7 +42,6 @@ const GROUPS: &[&[CommandSpec]] = &[
     super::cleanup::COMMANDS,
     super::calendar::COMMANDS,
     crate::ai::COMMANDS,
-    crate::ai::review::COMMANDS,
     PENDING,
 ];
 

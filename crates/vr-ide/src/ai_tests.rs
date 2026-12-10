@@ -489,9 +489,6 @@ fn session_window(state: &Path, home: &Path, tools: &[AiTool]) -> App {
     app.enter_settle = Duration::ZERO;
     app.enter_repeat_gap = Duration::ZERO;
     app.settings.ai_tools = tools.to_vec();
-    // As in `test_app`: the workspace grant (P4-6) is tested in ai/roots_tests.rs; the fake
-    // agent here has no claude version, which would add the grant's own notice.
-    app.settings.ai_edit_all_workspaces = false;
     crate::session::restore(&mut app, started.restore);
     crate::ai::restore::from_session(&mut app);
     app
@@ -1053,11 +1050,6 @@ fn reopening_the_open_folder_asks_nothing() {
         "{}",
         crate::slash_tests::notices(&app)
     );
-}
-
-/// One pass of the event loop at `now`.
-pub(crate) fn pass(app: &mut App, now: Instant) {
-    crate::event_loop::background_pass(app, now);
 }
 
 // ---- no login window (A1, D63, D64, SEC-38) ---------------------------------------------------

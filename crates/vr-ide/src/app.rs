@@ -8,6 +8,8 @@ use std::time::{Duration, Instant};
 
 /// Two presses on the same tab within this gap are a double click.
 const TAB_DOUBLE_CLICK: Duration = Duration::from_millis(400);
+/// The folder under the state folder where older versions kept OAuth tokens.
+pub const PRIVATE_ACCOUNTS: &str = "accounts";
 
 use crossterm::event::{
     KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
@@ -456,26 +458,30 @@ impl App {
         workspace: Workspace,
         clipboard: Box<dyn Clipboard>,
     ) -> (App, Vec<ConfigWarning>) {
-        let dir = vr_config::config_dir();
+        App::load_workspace_in(
+            workspace,
+            clipboard,
+            vr_config::config_dir(),
+            vr_config::state_dir(),
+        )
+    }
+
+    /// [`App::load_workspace`] with the config and state folders given.
+    pub fn load_workspace_in(
+        workspace: Workspace,
+        clipboard: Box<dyn Clipboard>,
+        dir: PathBuf,
+        state: PathBuf,
+    ) -> (App, Vec<ConfigWarning>) {
         let (keymap, mut warnings) = Keymap::load(Some(&dir.join("keymap.toml")));
         let (settings, w) = Settings::load(Some(&dir.join("settings.toml")));
         warnings.extend(w);
         let mut app = App::with_workspace(workspace, keymap, settings, clipboard);
         warnings.extend(app.load_languages(Some(&dir.join(vr_config::LANGUAGES_FILE))));
-        let state = vr_config::state_dir();
         app.recovery_dir = Some(state.join("recovery"));
         app.newer_install.enabled = true;
-        // AI changes (D8): earlier versions live under the state folder; stores left by a
-        // vr-ide that is gone are removed, off the UI thread.
-        let ai_store = state.join("ai");
-        app.ai.changes_excluded = vec![state.clone(), dir.clone()];
-        app.ai
-            .changes_excluded
-            .extend(crate::ai::changes::trash_dirs());
-        app.ai.changes_dir = Some(ai_store.clone());
-        let _ = std::thread::Builder::new()
-            .name("vr-ai-sweep".into())
-            .spawn(move || crate::ai::changes::sweep(&ai_store));
+        // OAuth tokens left in `<state>/accounts` by older versions stay hidden (SEC-16).
+        vr_core::private::protect(&state.join(PRIVATE_ACCOUNTS));
         let recent = state.join(vr_config::RECENT_FILE);
         let (list, w) = vr_config::RecentWorkspaces::load(&recent);
         warnings.extend(w);

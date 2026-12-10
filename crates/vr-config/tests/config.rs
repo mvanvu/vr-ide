@@ -74,10 +74,6 @@ const KEYSET_V2: &[(&str, &str, &str)] = &[
     ("global", "shift+f1", "workspace.add_workspace"),
     ("global", "f7", "ai.next"),
     ("global", "shift+f7", "ai.prev"),
-    // AI changes (D8).
-    ("global", "f6", "ai.changes"),
-    ("global", "f5", "ai.keep"),
-    ("global", "shift+f5", "ai.revert"),
     ("global", "ctrl+f1", "remote.connect"),
     ("ai", "ctrl+f8", "ai.grow"),
     ("ai", "ctrl+f9", "ai.shrink"),
@@ -178,9 +174,6 @@ const KNOWN: &[&str] = &[
     "ai.prev",
     "ai.grow",
     "ai.shrink",
-    "ai.changes",
-    "ai.keep",
-    "ai.revert",
     "remote.connect",
 ];
 
@@ -345,7 +338,6 @@ fn defaults_load_without_user_file() {
             && [
                 ("f1", "app.palette"),
                 ("f3", "focus.editor"),
-                ("f6", "ai.changes"),
                 ("f7", "ai.next"),
                 ("shift+f7", "ai.prev"),
                 ("f12", "ai.toggle"),
@@ -862,7 +854,7 @@ fn prefer_newest_install_defaults_to_on_and_is_settable() {
 }
 
 /// A focused AI session (ui-spec "Key plumbing"): its own table, no global fallback, so every
-/// other key reaches the agent; f5 / shift+f5 and ctrl letters are not taken.
+/// other key reaches the agent; ctrl letters are not taken.
 #[test]
 fn ai_context_keeps_only_its_table() {
     let (km, warnings) = Keymap::load(None);
@@ -871,7 +863,6 @@ fn ai_context_keeps_only_its_table() {
     for (k, cmd) in [
         ("f1", "app.palette"),
         ("f3", "focus.editor"),
-        ("f6", "ai.changes"),
         ("f7", "ai.next"),
         ("shift+f7", "ai.prev"),
         ("f12", "ai.toggle"),

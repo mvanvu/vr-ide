@@ -270,27 +270,6 @@ impl Places {
         );
         self.insert(ws).expect("a reserved id")
     }
-
-    /// Makes the test place `id` live over the testkit helper (no ssh, no network). The returned
-    /// guards keep that helper running; drop them last.
-    #[cfg(test)]
-    pub(crate) fn test_set_live(
-        &mut self,
-        id: PlaceId,
-    ) -> (tempfile::TempDir, vr_remote::testkit::ServerHandle) {
-        let install = tempfile::tempdir().unwrap();
-        let (remote, handle) = vr_remote::testkit::remote(install.path());
-        let fs = RemoteFs::new(remote.clone());
-        let live = Live {
-            remote,
-            fs: PlaceFs::remote(id, Arc::new(fs.clone())).expect("a server fs"),
-            server: Some(fs),
-            link: None,
-            life: None,
-        };
-        self.ssh_mut(id).expect("a test place").state = SshState::Live(Box::new(live));
-        (install, handle)
-    }
 }
 
 /// What a finished connect hands to [`App::add_ssh`]: the connection, its typed server file
