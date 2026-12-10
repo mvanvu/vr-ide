@@ -6,7 +6,7 @@ replace, project search and a command palette. It opens its own window when a di
 available and runs in the terminal otherwise (see [Window and terminal](#window-and-terminal)).
 
 Contents: [Requirements](#requirements) · [Install](#install) · [Quick start](#quick-start) ·
-[Using vr-ide](#using-vr-ide) · [Disk Cleanup](#disk-cleanup) · [Dev team](#dev-team) ·
+[Using vr-ide](#using-vr-ide) · [Disk Cleanup](#disk-cleanup) · [Upgrading](#upgrading) ·
 [Window and terminal](#window-and-terminal) ·
 [Configuration](#configuration) ·
 [Troubleshooting](#troubleshooting) · [Recovery](#recovery) · [Safety model](#safety-model) ·
@@ -33,27 +33,19 @@ Contents: [Requirements](#requirements) · [Install](#install) · [Quick start](
   disk version; recovery of unsaved text ([Explorer](#explorer), [External changes](#external-changes),
   [Quit guard](#quit-guard), [Recovery](#recovery), [Safety model](#safety-model)).
 - **Terminal panel** (``ctrl+` ``): several tabs, every key reaches the shell; `ctrl+click` opens a
-  URL, an OSC 8 link or `path:line` ([Terminal](#terminal), [Links](#links-in-terminal-and-ai-tabs)).
-- **AI panel** (`f12`): claude, codex, gemini, aider, cursor-agent; several sessions with a folder
-  each, with a root picker when the window holds several folders (`ctrl+f12`); several accounts,
-  their usage kept current from every vr-ide session and window (with an `as of` time when a
-  reading is old), `Remove account…` that skips accounts in use, switching
-  account at a limit, auto-clear of context, agent notifications; `ctrl+click` on links
-  ([AI panel](#ai-panel)).
+  URL, an OSC 8 link or `path:line` ([Terminal](#terminal), [Links](#links-in-terminal-tabs)).
 - **SSH places:** one window with LOCAL and several servers, each with its own link; files,
-  explorer, search, terminal and AI follow the active place; copy between places is refused; local-only
+  explorer, search and terminal follow the active place; copy between places is refused; local-only
   features are locked in an SSH place; recent servers; Forget SSH Target ([SSH sessions](#ssh-sessions),
   [Remote workspace over SSH](#remote-workspace-over-ssh)).
 - **Git:** gutter marks, branch with `↑n ↓n`, inline blame and a blame column, also in SSH places
   ([Git](#git)).
 - **Welcome screen:** the Vietnamese solar/lunar almanac card with a bordered month grid, CPU, RAM
-  and disk meters, recent files and workspaces, AI accounts; adding a workspace never asks and
+  and disk meters, recent files and workspaces; adding a workspace never asks and
   never closes running sessions ([Quick start](#quick-start),
   [Starting without a folder](#starting-without-a-folder)).
 - **Disk Cleanup:** sizes before, **Clean all** with one confirm and its total, freed size after
   ([Disk Cleanup](#disk-cleanup)).
-- **Safety:** the AI accounts folder is kept out of open, Go to File, search, the explorer and
-  links ([Safety model](#safety-model)).
 - **Not yet:** LSP ([Scope and roadmap](#scope-and-roadmap)).
 
 ## Requirements
@@ -290,7 +282,7 @@ vr-ide --session    # reopen the last session; the first time (or with none save
   `space` `space` opens the command palette and `tab` moves the focus to the next part. A new file
   from `ctrl+n` opens ready to type.
 - With no file open, the welcome dashboard shows the project, the keys to start with, an
-  `+ AI session` button (the AI picker, like `ctrl+f12`) and, on Linux, a live resource monitor
+  `+ Add workspace` button (when no folder is open) and, on Linux, a live resource monitor
   (CPU with history and per core, RAM, swap, load, uptime, vr-ide's own CPU and memory, and disk
   usage). It is sampled once a second only while it is on screen. Disk usage is the file system of
   the active workspace folder (your home folder when no folder is open): a `DSK` row with a bar,
@@ -302,7 +294,7 @@ vr-ide --session    # reopen the last session; the first time (or with none save
   figures shrink to one row (`DSK`, bar, free space, percentage).
 - Under the disk meter a **Disk Cleanup** button opens [Disk Cleanup](#disk-cleanup) (this machine
   only; the compact layout draws it when it has a spare row). The screen also lists the recent
-  files and workspaces, the AI accounts with their usage, and a calendar card: the solar date, the
+  files and workspaces, and a calendar card: the solar date, the
   Vietnamese lunar date with its can chi, Hoàng Đạo and the good hours, a month grid and almanac
   notes, in Vietnamese in every UI language. Whenever the bordered grid fits (from a
   110x33 window for a four-week month, 110x36 for five weeks and 110x39 for six), each day is a
@@ -351,19 +343,17 @@ session, when the saved session had none, or when `session.toml` cannot be read.
 current directory). With no folder:
 
 - The welcome screen says `No folder open` and shows two buttons, each with its key beside it:
-  `+ Add workspace` (`shift+f1`) and `+ AI session` (`ctrl+f12`). A click, or the key, runs it.
+  `+ Add workspace` (`shift+f1`). A click, or the key, runs it.
   The explorer says `No folder open` / `shift+f1: add one`, the status bar says `No folder open`
   and the window title is `vr-ide`.
 - **Add workspace** opens the in-IDE folder picker (below), titled `Add Workspace`. The folder you
   pick is added as one more workspace folder, exactly as `/ws add <folder>` does (the palette lists
   it as `Workspace: Add Workspace…`; `shift+f1` works with folders open too). It never asks
-  anything and never closes or moves what is open: tabs, terminals and running AI sessions keep
+  anything and never closes or moves what is open: tabs and terminals keep
   their folders. A folder that cannot be added gives the error `Add workspace: …` and changes
   nothing. The first folder goes to the front of `/ws recent` like any opened workspace, and
   `/ws open`, `/ws add` and a recent workspace on the welcome screen work as well.
-- **AI session** opens the AI picker: tool, then its folder step with only `+ Add folder…`
-  (see [AI panel](#ai-panel)). With folders open the welcome screen keeps the `+ AI session`
-  button, at the head of its START list, and drops `+ Add workspace`.
+- With folders open the welcome screen drops the `+ Add workspace` button.
 - A terminal starts in your home folder, and `/run` types into a terminal there. Project search
   and replace, New File and New Folder have no folder to act on and say
   `<command>: add a workspace folder first (/ws open or /ws add)`.
@@ -389,9 +379,7 @@ clicks outside it do nothing.
 | Cancel | `esc`, or the `[Cancel]` button |
 
 Folders that are links to folders are listed. A folder that cannot be read shows why in the list
-(for example `cannot read: permission denied`); the AI accounts folder under
-`~/.local/state/vr-ide/accounts/` is listed as `private folder: not listed`, and typing its path
-does not open it. A slow folder (a hung mount, a huge directory) shows `reading…` and the window stays
+(for example `cannot read: permission denied`). A slow folder (a hung mount, a huge directory) shows `reading…` and the window stays
 usable; a folder with more than 20 000 entries lists the first 20 000. The picker does not
 check what you pick: the owner applies its own rules and reports what it refuses.
 
@@ -410,14 +398,14 @@ check what you pick: the owner applies its own rules and reports what it refuses
 - `/ws open <folder>` switches the window to another folder, `/ws open <file>.vr-workspace` to
   the folders of a workspace file (so does `/ws recent`; a recent workspace on the welcome screen
   adds its folders to the open ones instead, with no question, and a window without a folder
-  takes it whole, its workspace file included). Open terminals and AI sessions run in the old folders: "Switching workspace closes 2
-  terminals and 1 AI session." asks first (Continue / Cancel, Cancel is the default), then unsaved
+  takes it whole, its workspace file included). Open terminals run in the old folders: "Switching workspace closes 2
+  terminals." asks first (Continue / Cancel, Cancel is the default), then unsaved
   files are asked about; Cancel at either step changes nothing. The window title follows.
 - Adding a folder that lies inside a workspace folder (or one that holds workspace folders) is
   refused with one message naming that folder, for example `<new> is inside the workspace folder
   api; nested folders are not added`; nothing is asked and nothing changes. This holds for every
-  way of adding (`shift+f1` / Add workspace, `/ws add`, a recent workspace on the welcome screen,
-  `+ Add folder…` in the AI picker). Adding a folder that is already a workspace folder is refused
+  way of adding (`shift+f1` / Add workspace, `/ws add`, a recent workspace on the welcome screen).
+  Adding a folder that is already a workspace folder is refused
   too.
 
 ## Using vr-ide
@@ -432,10 +420,10 @@ built in rather than in the keymap, and `ctrl+h` is an exception (the terminal s
 a different byte). The complete list, with command names, is in
 [docs/keymap.md](docs/keymap.md); every key can be overridden ([Configuration](#configuration)).
 Commands without a default key can be run from the palette (`F1`).
-Typing `/` in the palette runs slash commands (`/run`, `/ai`, `/ws add`, `/theme`, `/help`, ...);
+Typing `/` in the palette runs slash commands (`/run`, `/ws add`, `/theme`, `/help`, ...);
 the list is in [docs/commands.md](docs/commands.md).
 `tab` completes there: command names, paths (`/ws add`, `/ws open`, `/run` file arguments, the
-files of `/ssh -i`), `/ssh` hosts and `/ai` tools; a second `tab` lists the candidates, `tab` /
+files of `/ssh -i`) and `/ssh` hosts; a second `tab` lists the candidates, `tab` /
 `shift+tab` step through them, `enter` takes one and `esc` closes only the list.
 
 ### Files and tabs
@@ -449,8 +437,8 @@ files of `/ssh -i`), `/ssh` hosts and `/ai` tools; a second `tab` lists the cand
 | Save | `ctrl+s` |
 | Save As (a new file name, relative to the project root) | `ctrl+shift+s` |
 | Reload the file from disk | palette: Reload File from Disk, or `/reload-file` |
-| Restart vr-ide (the installed build) on the same files, terminals and AI sessions; the commands running in terminals run again | palette: IDE: Reload, or `/reload` |
-| Close the tab (in a focused terminal `ctrl+w` closes that terminal instead; an AI session gets the key) | `ctrl+w`, or left click the `x` at the end of its label (any tab, without switching to it) |
+| Restart vr-ide (the installed build) on the same files, terminals; the commands running in terminals run again | palette: IDE: Reload, or `/reload` |
+| Close the tab (in a focused terminal `ctrl+w` closes that terminal instead) | `ctrl+w`, or left click the `x` at the end of its label (any tab, without switching to it) |
 | Next / previous tab | `f9` / `shift+f9` |
 | Command palette | `F1` |
 
@@ -617,7 +605,7 @@ programs run in the [terminal panel](#terminal) it asks "N terminals still runni
 or Cancel (Cancel is the default); quitting hangs up every terminal's process group (SIGHUP, then
 SIGKILL for a program that ignores it).
 
-It is one question, never two in a row: running terminals, AI sessions or a running
+It is one question, never two in a row: running terminals or a running
 [Disk Cleanup](#disk-cleanup) and unsaved files are named together, with Save all, Discard and
 Cancel. When the question names running work it starts on **Cancel**, so one `Enter` never saves,
 quits and stops them. Quitting while a cleanup removes files stops it (the command in progress is
@@ -679,15 +667,14 @@ asking (see [Workspace](#workspace-several-folders)).
   (it selects nothing and leaves the clipboard as it was). `ctrl+shift+c` copies the selection (nothing selected: a notice, nothing is sent), `ctrl+shift+v` pastes (bracketed when
   the program asked for it), as does your terminal's own paste; in the window it also works while
   an input method such as project-a is on, including right after a word typed in Vietnamese mode.
-- `ctrl+click` on a link opens it ([Links](#links-in-terminal-and-ai-tabs)).
-- Colours: the terminal panel and the AI panel follow the theme. In `synthwave` and `dracula` they
-  take the editor's own background, text and selection colours; in `dark` and `light`, which leave
-  the editor on the colours of your terminal (the window's own palette in the window), the panels
-  do the same, so they look like the editor in both. The 16 ANSI colours of each theme are moved
+- `ctrl+click` on a link opens it ([Links](#links-in-terminal-tabs)).
+- Colours: the terminal panel follows the theme. In `synthwave` and `dracula` it
+  takes the editor's own background, text and selection colours; in `dark` and `light`, which leave
+  the editor on the colours of your terminal (the window's own palette in the window), the panel
+  does the same, so it looks like the editor in both. The 16 ANSI colours of each theme are moved
   toward the text colour until they read on the background (at least 3:1). A colour a program sets
-  itself (256-colour or true colour) is drawn as it asked. A theme switch repaints both panels at
-  once. The AI panel differs from the terminal panel only by an accent (the theme's AI colour) on
-  its active tab and its `+`, and on its left border while it does not have the keys.
+  itself (256-colour or true colour) is drawn as it asked. A theme switch repaints the panel at
+  once.
 - With the kitty keyboard protocol `ctrl+space` is a separate key that reaches the program.
 - Without it your terminal sends ``ctrl+` `` as NUL, the same byte as `ctrl+space` and `ctrl+@`.
   vr-ide takes NUL as ``ctrl+` `` everywhere, so it hides the panel from inside a terminal too,
@@ -696,9 +683,9 @@ asking (see [Workspace](#workspace-several-folders)).
   from the editor shows or hides the panel, and `shift+f12` from the editor hides it. The tab bar's
   hint shows the way out that works in your setup.
 
-#### Links in terminal and AI tabs
+#### Links in terminal tabs
 
-`ctrl+click` opens the link under the pointer, in a terminal tab and in an AI session alike. A
+`ctrl+click` opens the link under the pointer in a terminal tab. A
 plain click keeps its meaning (focus or selection, or the program's own mouse), and neither half
 of a `ctrl+click` on a link reaches the program, also when the program asked for the mouse.
 
@@ -714,439 +701,8 @@ of a `ctrl+click` on a link reaches the program, also when the program asked for
   it, the next one opens it.
 - Other schemes do nothing, and neither does a link with a control or invisible character (bidi
   override, zero-width) in it.
-- A session on an SSH place, or a terminal running `ssh`, `mosh`, `docker` or `kubectl`, opens
+- A terminal on an SSH place, or one running `ssh`, `mosh`, `docker` or `kubectl`, opens
   URLs only, never a path on this machine.
-- Nothing under the AI accounts folder is looked at, underlined or opened
-  ([Safety model](#safety-model)).
-
-### AI panel
-
-`f12` shows a column right of the editor, the window's full height, for terminal coding agents
-(claude, codex, gemini, aider, cursor-agent: the `ai_tools` setting; only the ones found on `PATH`
-are offered). Each tab is one agent session, and several sessions of one tool can run at once
-(`1 claude`, `2 claude·2`). With one workspace folder a session starts there; with two or more, or
-none, the picker asks for the folder after the tool (below). Switching to
-another workspace closes every session, running or exited, after asking (see
-[Workspace](#workspace-several-folders)); a `--session` window then keeps none of them.
-
-| Task | Keys |
-|---|---|
-| Show the AI panel with the keys / hide it (the agents keep running) | `f12` |
-| Start a session (picker: tool, then the folder when the workspace does not have exactly one, then New / Continue last / Choose earlier) | `ctrl+f12`, or the `+` of its tab bar, or `/ai` (picker) or `/ai <tool>`, or the welcome screen's `+ AI session` button |
-| Next / previous session | `f7` / `shift+f7` |
-| See what changed while the session ran | `f6` (list at the top of its tab), `enter` opens a file as a diff in the editor |
-| Keep / revert the selected change (list or diff tab) | `f5` / `shift+f5` |
-| Back to the editor (panel stays) | `f3` |
-| Panel width while it has the keys | `ctrl+f8` / `ctrl+f9`, or drag its separator |
-| Account, usage, rename or close for a session | right-click its tab (below) |
-| Rename / close a session | the tab's menu, or palette: AI: Rename Session…, AI: Close Session (or the tab's `x`) |
-
-A focused session takes every key except `f1`, `f3`, `f6`, `f7`, `shift+f7`, `f12`, `ctrl+f12`,
-`ctrl+f8`, `ctrl+f9` and ``ctrl+` ``; `ctrl+w`, `ctrl+n` and `f5` reach the agent (`f6` opens the changes list). Continue last and
-Choose earlier use the tool's own resume (claude `--continue` / `--resume`, codex `resume --last` /
-`resume`: `continue_args` and `resume_args` in `ai_tools`); vr-ide never reads the tools' history.
-A user file with the older `ai_presets` list still works: it is read as `ai_tools` (set only one
-of the two keys), and its entries need `continue_args` / `resume_args` for Continue last / Choose
-earlier.
-An agent that exits keeps its screen (`shift+pageup` / `shift+pagedown` scroll it back) and shows
-the exit line below it; `enter` starts it again with its continue arguments. With
-`vr-ide --session` the panel comes back as it was (shown, width, sessions and their names), each
-session started with its continue arguments and sent no input; a session whose tool is no longer
-in `ai_tools` or on `PATH`, or whose folder is no longer a workspace folder, is not reopened (one
-notice each). While the panel shows, a terminal set to the right sits at the bottom of
-the editor column. The tools are started directly (no shell), found only in the absolute
-`PATH` entries, and get no `VR_IDE_*` variables.
-
-#### Choosing the folder
-
-A session runs in a workspace folder. The picker asks which one when the workspace does not have
-exactly one folder, so a start is never in a folder the workspace does not hold. Adding a folder
-later never moves a running session: each keeps the folder it started in.
-
-- One folder: no question; the session starts there.
-- Two or more folders: after the tool (and its account), a folder step lists the workspace folders
-  (name and path, the path shortened from the left when it is long), then `+ Add folder…`. The
-  folder of the active file is highlighted. `up` / `down` move, `enter` or a click picks, `esc`
-  steps back to the tools. A tool that can pick up an earlier conversation then shows its New /
-  Continue last / Choose earlier step for that folder.
-- No folder (a window started without one): the step offers only `+ Add folder…`.
-- `/ai <tool>` (with `@account` when the tool has accounts) asks the same step when the workspace
-  does not have exactly one folder, and the folder you pick starts a New session at once, with no
-  second step.
-- `+ Add folder…` opens the [folder picker](#folder-picker) titled `Add Folder` over the AI picker.
-  The folder is added with the `/ws add` rules (a folder inside a workspace folder is refused, see
-  [Workspace](#workspace-several-folders)), then a New session of that tool and account starts in
-  it. `esc` in the popup comes back to the folder step; a folder that is refused says why
-  (`AI: Add Folder: …`) and nothing starts; while the check is still running, the session starts
-  once the folder is in the workspace.
-
-#### Tab menu
-
-A right click on a session's tab opens a menu under the pointer and makes that tab the active
-one. From top to bottom:
-
-- The tab's usage, one window a line as `/ai usage` shows it (`no usage reported yet` before the
-  first report; `codex does not report usage` for a tool that reports none). The box's title is
-  the tab's account, e.g. `claude@work`.
-- For claude and codex, the tool's named accounts, never the tool's own config, with `●` on the
-  tab's current one and, for claude, each account's last known usage, the newest any session of
-  the account reported in any vr-ide window (`5h 63% · wk 41%`, with `(as of 14:05)` once that
-  reading is ten minutes old; else `limited until 15:00`, `limited` or `no usage yet`). Choosing
-  another account switches the tab at once, busy or not, by the rules under [Accounts](#accounts)
-  (Switch). `Remove account…` turns the menu into the list of accounts to remove, leaving out
-  every account a session uses in this or another vr-ide window (when that is all of them, one
-  notice says so instead); choosing one asks the remove question described there.
-- `Rename…` (the same as AI: Rename Session…) and `Close` (asks first while the agent is running:
-  "is running; closing the session ends it.", Close / Cancel, Cancel being the default).
-
-`up` / `down` / `home` / `end` move over the rows that can be chosen (the current account and the
-usage lines cannot), `enter` chooses, `esc` or a click outside closes it, and any other key closes
-it and then does its usual job. A mouse move highlights a row and a left click chooses it. A
-right click on another tab opens that tab's menu. On a short screen the rule lines drop out and the
-list scrolls so the selected row stays visible.
-
-#### Accounts
-
-claude and codex sessions can each run on their own account, side by side. vr-ide keeps one
-config folder per account, `~/.local/state/vr-ide/accounts/<name>/` (private to you, 0700),
-and starts a session on it with `CLAUDE_CONFIG_DIR` (claude) or `CODEX_HOME` (codex) set to that
-folder, for that session only; `default` is the tool's own config (no variable). The picker lists
-each tool's accounts under it. Once a tool has an account, its own config is no longer offered:
-the picker shows only the accounts, `/ai claude` without `@` is refused with the accounts to name
-(`/ai: claude has accounts; name one: @alt, @work`), and a saved tab that ran on the tool's own
-config is not reopened (one notice names those tabs and the accounts to pick).
-
-- Add: `+ Add account…`, type a name (`a-z 0-9 - _`, up to 32, unique across tools), `enter`: the
-  folder is made and a terminal tab opens running the tool's own login with that folder
-  (`claude` with `CLAUDE_CONFIG_DIR`, then type `/login`; `codex login` with `CODEX_HOME`). The
-  sign-in page opens in your normal browser and signs in the claude.ai / ChatGPT account that
-  browser is logged in to: sign out there first, or use a private window, when adding a second
-  account. Then pick `tool@name` in the AI panel. vr-ide never reads, copies or stores tokens.
-- Use: pick the account in the picker, or `/ai claude @work` (`tab` after `@` completes the names). The tab shows it (`2 claude@work`);
-  a restored session reopens on the same account, or not at all (a notice) when its folder is
-  missing or not safe — never on `default`.
-- Switch: right-click a session's tab ([Tab menu](#tab-menu)) and pick another account. The tab switches at once, busy or
-  not, with no question, and keeps its name and folder: it resumes the conversation by its id
-  when that account can open it (for claude: the conversation's transcript is in that account's
-  history, which the shared history gives every account), else it starts a new conversation with
-  the one notice `claude@personal: new conversation; the old one stays on claude@work` (never
-  an id claude would only refuse). Without a known id a restart (Enter on an exited tab, a
-  reopened tab) of a tool that has accounts also starts a new conversation, never `--continue`.
-- Remove: `del` on the account in the picker, or `Remove account…` in a tab's right-click menu
-  (then the account; an account a session uses is not listed there). It asks first, and is
-  refused, before anything is asked or deleted, while a session on it is open in this or another
-  vr-ide window or its login terminal tab still runs. The folder is deleted for good (not to the trash): the tool's login and settings, and
-  the web sign-in data an earlier vr-ide version kept for the account under
-  `~/.local/state/vr-ide/ai-login/`. Conversation history is shared and stays: only the account's link to it
-  is removed (history that could not be shared, see below, lies in the folder and goes with it;
-  the question says which applies). The sign-in stays valid at the provider, so run `/logout`
-  in a session on that account first if you want it ended.
-- History is shared, logins are not: every account of a tool sees the conversations of the
-  default account and of each other (`/resume` lists them all). vr-ide makes the account's
-  history entry (`projects` for claude, `sessions` for codex) a link to the default account's
-  history folder, `${CLAUDE_CONFIG_DIR:-~/.claude}/projects` or `${CODEX_HOME:-~/.codex}/sessions`
-  as vr-ide itself was started. An account that already has history gets it moved into that
-  folder once, when a session starts on it and no other session uses it; nothing is ever
-  replaced. The account stays "not shared" (a warning says why, its files stay where they are)
-  when its entry is a link elsewhere or a file, a file exists on both sides, it
-  holds links or special files, the two folders are on different file systems, or the shared
-  folder is open to others (vr-ide does not change its permissions: run `chmod 700` on it).
-  It is tried again on the next start. Removing an account removes only the link.
-- A folder that is a symlink, belongs to another user, or is open to others is refused or made
-  private (0700) before use. vr-ide switches accounts on its own only at a usage limit (below).
-
-#### Usage
-
-A claude session shows how much of its account's usage limit is used, as claude reports it to its
-status line (vr-ide starts claude with `--settings` naming vr-ide itself as the status-line
-helper; nothing is read over the network or from claude's files). The tab reads
-`2 claude@work 63%`: the 5-hour window, or the weekly one as `91%w` when that is the higher, in the
-warning colour from 90 %. When the tab bar runs short the percent goes before any tab is folded
-into `+N`; a tab at 90 % or more then shows `!` after its number (`2!`), in the warning colour.
-
-- Reaching 90 % of a window gives one notice per window, e.g. `claude@work used 91% of its 5-hour
-  limit (resets 15:00)`.
-- `/ai usage` lists the active session's account with both windows and their reset times, in
-  local time (`Dec 3 15:00` when a day or more away).
-- When the tool shows its limit message, one notice says so, with the reset time when shown.
-  When no reset time is known (none on screen, none in a report at 100 %), the account counts as
-  limited for an hour, unless claude reports it under 100 % before then.
-- Usage is per account, whichever session reported it. Each report is kept with the time it was
-  read in vr-ide's account state, shared by every vr-ide window; each window reads it back every
-  10 seconds, off the UI thread, while it has a local session (a window whose sessions all run
-  on SSH workspaces never opens this machine's account state). A tab whose own last report is
-  older than its account's newest reading, from another tab or another vr-ide window on the
-  same account, shows that reading
-  (and `/ai usage` says it), the tab menu and the welcome screen's accounts list show the
-  newest reading of each account, and the automatic switch reads the same shared state, as it
-  stands then, when it picks the next account. A reading ten minutes
-  old or more carries its time wherever it is shown (`as of 14:05`; in the tab label
-  `5h 42% wk 87% (14:05)`); a window whose reset has passed reads as reset,
-  never as its old percent.
-- Only sessions vr-ide starts report. claude gives its usage only to a status-line command named
-  in its settings, its statusLine JSON does not say which account it is, and claude documents no
-  command or file that holds the 5-hour and weekly use. A plain `claude` in another terminal
-  (on `~/.claude`, or on an account folder with `CLAUDE_CONFIG_DIR`) would need a status line in
-  a settings file vr-ide does not change (your `~/.claude/settings.json`, or the one claude keeps
-  in the account folder). Its use shows once a vr-ide session on that account reports again;
-  until then the account shows its last reading with its time. vr-ide asks claude and the
-  provider nothing for this: no request, no prompt, no usage spent.
-
-Other tools (codex, gemini, ...) show no usage; `/ai usage` there says `codex does not report
-usage`.
-
-#### Switching accounts at a limit
-
-When a claude session shows its limit message, vr-ide moves it to another account: it ends
-claude, waits until it is gone, starts it again in the same tab on the next account with
-`--resume <conversation id>`, and types one line (`ai_auto_switch_prompt`, default `Continue where
-you left off.`) and Enter once claude's input box is back. A notice says so and stays until
-dismissed: `switched from claude@work to claude@personal (claude@work limited until 15:00)`
-(`claude` alone is the default account). Reaching 100 %
-alone switches nothing; only the limit message does.
-
-- The next account is the one after the current among the named accounts in the picker's order,
-  wrapping (the tool's own config, `default`, is never a target). Skipped: accounts limited until a later time, accounts whose history is not
-  shared, and accounts vr-ide has not yet seen working — an account counts as working once
-  claude has run on it in vr-ide and reported its usage, so sign in and use each account once.
-  An account that shows the login screen is taken as not working and the next one is tried.
-- The conversation goes along only when the next account can open it, as for a switch by hand:
-  its transcript is in that account's history. When it cannot (the id is not known yet, claude
-  reports it with its usage, or the transcript is not there), the next account still takes over
-  on a new conversation, nothing is typed into it, and the notice ends `; new conversation, the
-  old one stays on claude@work` (never an id claude would only refuse).
-- Nothing is switched, and a notice says why, when no account is left. When every other account is limited:
-  `all claude accounts are limited until 15:00` (the earliest reset of the others); otherwise
-  each one with its reason, e.g. `no other claude account can be used now (claude: not used in
-  vr-ide yet; claude@home: busy (being removed or set up); claude@team: limited until 15:00)`. The reasons: limited,
-  not used in vr-ide yet, history not shared (its warning comes once per account per run),
-  busy (being removed or set up), account folder not usable, not logged in. The session stays
-  as it is.
-- The line is typed only into claude's idle input box: not into a trust, login or permission
-  question, and not when you typed, pasted or clicked in the session after the limit. If the
-  box does not appear within 30 seconds: `claude@personal is waiting: type to continue`.
-- At most three switches per session in 30 minutes; then auto-switch turns itself off for that
-  session, with a notice naming `/ai autoswitch on` to turn it back on. A limit in the first minute on the new account counts only once
-  claude has reported from it.
-- Off: `ai_auto_switch = false` in `settings.toml` for new sessions, or `/ai autoswitch off`
-  (`on`) for the active one; its tab then shows `⊘` after the label (`2 claude@work ⊘ 63%`).
-- A resumed conversation shows its last lines again; an old limit message among them counts
-  only after you (or the typed line) sent a non-empty line to that run; with "Choose earlier" the Enter
-  that picks the conversation in its list does not count.
-
-Enter on an exited claude session, and reopening a `--session` window, also resume the tab's own
-conversation by its id when claude reported one (the id is kept in the session file); without
-an id they use the continue arguments, which with a shared history pick the folder's most
-recent conversation of any account and tab. If claude does not find the conversation, the next
-Enter falls back to the continue arguments. A run that cannot report (its report files could not
-be set up) keeps its id when it ends.
-
-#### Clearing a session's context (auto-clear)
-
-A claude session cannot type `/clear` into its own prompt, so vr-ide does it at a clean stop
-point. Every claude session vr-ide starts in a local window gets the environment variable
-`VR_IDE_HANDOFF`: a file path, new for every run, in `<state>/ai/handoff/` (a folder only you can
-read, `0700`, checked to be yours and not a link). When the session writes a one-line resume
-prompt there (at most 1 KiB) at a clean stop point (no agents running, its work committed),
-vr-ide, once the session is idle:
-
-1. reads the file and removes it before typing anything (a link, a folder, a file of another
-   user or a file over 1 KiB is removed and not used, with a notice);
-2. types `/clear` and Enter;
-3. waits for claude's input box (up to 30 seconds), then types the resume line (one line, control
-   characters dropped; an empty file gives `Continue the work from where you left off.`) and Enter;
-4. shows one notice: `claude@work: context cleared and resumed`.
-
-Idle means: no output for 20 seconds, claude's idle input box on screen (not a trust, login or
-permission question, not scrolled back), you typed, pasted or clicked nothing in that tab for 20
-seconds, and no account switch under way. A tab is cleared at most once in 10 minutes. Typing
-into the tab after `/clear` leaves the resume line to you.
-
-Context fill: when claude's own indicator (`Context left until auto-compact: 9%`, `Context low
-(9% remaining)`) shows `ai_auto_clear_context_left` percent or less (15 by default, 0 never asks)
-and the session is idle, vr-ide does not clear blindly: it types one line asking the session to
-write its hand-off to `$VR_IDE_HANDOFF` at its next clean stop point, and clears once the file is
-there. No hand-off within 15 minutes: one notice, nothing else.
-
-- `ai_auto_clear = false` in `settings.toml` turns the automatic clear off; "AI: Clear Context
-  Now" (`shift+f6`, also from a focused AI session) still clears the active claude session at once
-  with its hand-off line (or the default line), when claude is at its input box.
-- Local windows only: an SSH workspace's sessions run on the server, get no `VR_IDE_HANDOFF` and
-  are never cleared from here; the command is refused there.
-- Hand-off files of ended runs are removed when the run ends, and those of ended vr-ide
-  processes at the next claude start.
-
-Workspace access: a claude session vr-ide starts in a local window may read, create and edit
-files in every folder of that window's workspace without asking. vr-ide passes
-`--add-dir <folder>` for each folder, and its own per-session settings file allows `Read` and
-`Edit` on those folders. No permission mode is set: claude's own mode applies. A PreToolUse hook
-(`vr-ide hook-roots`) reads the session's current folder list on each file tool call and shell
-command (Bash, PowerShell, Monitor):
-
-- The session may write in the folder it was started in (for its whole run), in every folder the
-  workspace lists at that moment, and in vr-ide's state folder (`~/.local/state/vr-ide/` by
-  default). Any other write is refused, and the reason names the state folder as the place for
-  other files. A folder you remove from the workspace is no longer writable for running sessions
-  (unless it lies in their start folder); nothing else changes and no session is restarted.
-- Reads are never refused, anywhere.
-- Writes into vr-ide's config folder are refused, also when it lies in a writable folder.
-- Edits under a `.claude/` folder always ask (`.claude/worktrees/<name>/` folders, where agents
-  keep their worktrees, count as ordinary folders).
-- A path is checked as written, with `..` folded and with every link followed; a writable folder
-  is taken as it was when vr-ide first saw it, so replacing it with a link later gains nothing.
-- For a shell command the hook works out what it writes, and only for the programs it knows:
-  redirections (`>`, `>>`, `&>`; `/dev/null` and the standard streams are fine); every argument
-  of `rm`, `rmdir`, `unlink`, `shred`, `truncate`, `touch`, `mkdir`, `mkfifo`, `mknod`, `chmod`,
-  `chown`, `chgrp`, `chattr`, `setfacl`, `mv`, `tee`, `gzip`, `gunzip`, `bzip2`, `bunzip2`, `xz`,
-  `unxz`, `zstd`, `rename` and PowerShell's file cmdlets; the destination of `cp`, `ln`,
-  `install`, `rsync`, `scp` (and the sources of a hard link, `ln` or `cp -l`, which becomes the
-  same file); the output of `dd`, `curl`, `wget`, `sort`, `unzip`, `tar`, `mktemp`; `git clone`
-  / `init` / `worktree add`, `git rm` / `mv`, and the working folder for the git commands that
-  change the working tree (`checkout`, `switch`, `restore`, `reset`, `apply`, `am`, `stash`,
-  `clean`, `pull`, `merge`, `rebase`, `cherry-pick`, `revert`, `commit`); `patch` (the working
-  folder and the files given); `sed -i` / `perl -i`; a `find` that deletes or runs such a
-  command; and the same inside `sh -c` (options before the script are skipped), `eval`,
-  `$(…)` or backquotes (also inside double quotes), a subshell right after a keyword
-  (`if(…)`), and a here-document or here-string fed to a shell, to `bash -`, `bash /dev/stdin`
-  or `. /dev/stdin`. Quoted characters are taken literally, and so are the characters of the
-  folder the command runs in. `~user` is that user's home, `~+` the folder the command runs
-  in; an unknown user, `~-`, or `~` / `$HOME` without a usable home folder is refused. A
-  command, working folder, home folder or `TMPDIR` holding a character of Unicode plane 16's
-  private-use area (U+100000 to U+10007F, never typed in practice; icon-font characters are
-  fine) is refused, because the hook uses those as stand-ins for quoted characters. Braces
-  are expanded the way bash does (`{a,b}`); for a glob (`*`,
-  `?`, `[…]`, an extglob group such as `@(…)`) the folder before it is checked, a glob that
-  could match vr-ide's config folder is refused and one that could match a `.claude` folder
-  asks. Your shell may set `dotglob`, `extglob` or `globstar`, so for the config folder a
-  leading `.` may match and `**` spans folders; for `.claude` a leading `.` counts when
-  written, when the command mentions `dotglob` or `GLOBIGNORE`, below the first folder level,
-  or when a `.claude` folder lies right there.
-- Removing, moving or changing the permissions of a folder that holds vr-ide's config folder
-  (`rm -rf ~/.config`, `mv`, `chmod`, `chown`, `chgrp`, `chattr`, `setfacl`, `rmdir`, `shred`,
-  `rename`, `Remove-Item`, `Move-Item`, `Rename-Item`) is refused, and so is a `find` started
-  there that deletes or runs such a program (`find ~ -delete`) and `rsync --delete` into it.
-  `mv` and `Move-Item` count only what they move away, not the destination (`mv f ~/` is
-  fine). Creating in or copying into such a folder (`cp f ~/`, `touch`, `mkdir`, a recursive
-  copy or an extract into it) is not checked against the config folder below it.
-- Stricter than bash: an unquoted absolute path that runs through a folder whose name holds
-  glob characters (`/home/me/app[v2]/f`) is judged as a glob by the folder before them, so a
-  write there is usually refused as outside (quote the path); a relative
-  path with `..` after a `cd` to a glob (`cd build*; rm ../f`) is judged as anywhere and
-  refused.
-- Not seen by the shell check: any other program's writes (a build, `npm install`, `zip`,
-  `split`, `awk -i inplace`, `7z`, a script or an interpreter's code), the files named inside a
-  patch, paths held in variables (other than `$HOME` / `$PWD`), passed through `xargs` or piped
-  into a shell (`echo … | sh`), and a link inside a writable folder that a glob matches. Shell
-  commands still ask as claude's own rules say.
-- All of this is a guard rail, not a lock: the state folder, which sessions may write, also holds
-  each session's own folder-list and settings files, so a session can change its own limits.
-- Never granted: your home folder itself, a folder holding vr-ide's state or config folder, and a
-  folder whose name has a line break.
-- If the folder list cannot be kept current for a running session, its file and shell tools are
-  refused and vr-ide restarts it on its conversation at its next idle point.
-- The grant needs claude 2.1.295 or later (its `onFailure: "block"` makes a failed hook refuse
-  the call); with an older claude, or one whose version vr-ide cannot read from claude's
-  `versions/` folder, sessions start without it and vr-ide says so once.
-- If the hook cannot read its input (or, for a write or a shell command, the folder list),
-  panics, or has not answered within 5 seconds, it refuses the call.
-- `ai_edit_all_workspaces = false` in `settings.toml` turns all of this off for new sessions.
-- SSH workspace sessions are never changed.
-
-Codex sessions switch the same way, with `codex resume <conversation id>` (never `resume --last`),
-and Enter on an exited codex session or a restored tab resumes by that id too. Codex has no status
-line for vr-ide, so its id comes from codex's `notify` program: vr-ide starts codex with
-`-c notify=["<vr-ide>", "--ai-codex-notify", "<report file>"]`, and after each finished turn codex
-runs vr-ide with the turn's details, of which only the conversation id is kept (nothing is read
-from codex's files). This replaces your own `notify` setting from `~/.codex/config.toml` for the
-sessions vr-ide starts. What follows from it:
-
-- The id is known only once codex finished its first answer in that run; a limit before that
-  still switches to the next account, with a new conversation there: the switch notice ends
-  `; new conversation, the old one stays on codex@work`.
-- A turn whose text is larger than 128 KiB (a big paste) reports no id: Linux does not let codex
-  pass that much to vr-ide in one argument. Any smaller turn before or after it does.
-- Enter on an exited codex tab resumes its conversation by id even when you quit before codex
-  answered; only codex's own `No saved session found with ID …` drops the id, and the next start
-  is then a new conversation (never `resume --last`).
-- A codex tab with no id at all (quit before codex's first answer) also starts a new conversation
-  on Enter or when its `--session` window reopens, never `resume --last` (which could open another
-  tab's conversation), with the notice `codex@work: conversation id not known; started a new
-  conversation`.
-- Codex does not report usage this way, so a codex tab shows no percent and `/ai usage` has
-  nothing for it; limits are seen from codex's limit message only. A codex account counts as
-  working once it finished an answer in vr-ide.
-- The continue line is not typed into codex (vr-ide does not know codex's input box and
-  questions): after the switch a notice says `codex@personal is waiting: type to continue`.
-  A sign-in screen is still noticed and the next account tried.
-- With codex's sub-agents the id of the last finished turn is kept; should that be a sub-agent's,
-  the switch resumes that conversation of the same folder.
-
-The other tools (gemini, aider, cursor-agent) get no limit notice and are not switched.
-
-#### Agent notifications
-
-When an agent rings the terminal bell (BEL) or sends a desktop notification (OSC 9, or OSC 777
-`notify`), its tab gets a yellow `◆` and a notice `◆ <tab> (<folder>): <message>  f12 shows it`
-appears, also while the panel is hidden (the status bar then shows `◆ <tab>  f12`). `f12` opens
-the session that has waited longest; viewing a tab clears its mark and notice. The text comes from
-the program, so it is shown with control characters made visible, cut at 200 characters, behind the
-tab name, and at most one notice per session per second. The terminal panel's tabs do not mark.
-
-The agent has to send the signal: vr-ide reports itself to the tool as a plain `xterm-256color`
-terminal, so a tool that only notifies inside terminals it recognises stays quiet. vr-ide does not
-change the tools' configuration; set it yourself if you want the marks. Claude Code: the
-`preferredNotifChannel` setting (`terminal_bell` rings BEL when it needs you; `auto` only notifies
-in terminals it knows). Codex: the `[tui]` notification settings in `~/.codex/config.toml`
-(`notification_method = "bel"` or `"osc9"`). Names change between tool versions; check the tool's
-own documentation if the mark does not appear.
-
-**AI changes.** While a session's program runs, vr-ide records which files in its folder change
-(`M` modified, `A` created, `D` deleted; `±N` on the tab bar) — by any program except vr-ide's
-own editor, so another program's edits in that folder during that time count as the agent's (the
-list says so). `f6` lists them; `enter` shows a file as a read-only diff (earlier version against
-the file now, with the file's syntax colours). `f5` (Keep) drops the record. `shift+f5` (Revert)
-asks first, then writes the earlier version back byte for byte with its permission bits, or moves
-a file the agent created to the trash. Both act on the version you were shown: when the file
-changed again since then, nothing is kept or reverted and the diff reloads. Revert also refuses
-when the file has unsaved edits in the editor, or when a folder now sits at the file's path. A
-version Revert could neither keep in place nor prove to be its own is never deleted: the message
-names the file it was kept in. The version Revert replaces is not deleted either: it goes to the
-trash as `<name>.vr-ide-reverted-…` (one trash entry per Revert), so a program that still had the
-file open and writes a moment later writes into that trash copy, not into nothing. Where there is
-no trash for the folder, that version stays next to the file under that name and the notice says
-where. On file systems without an atomic exchange of two files (NFS, sshfs and other FUSE mounts)
-the replaced version gets a second name before it is replaced (a copy where there are no hard
-links) and goes to the trash the same way; where neither is possible Revert is refused and the
-file stays as it is. The trash works by path, so a file written to in the instant it is
-moved there still goes to the trash; the notice then says the trash holds a version you were not
-shown. `f5` / `shift+f5` act only in that list or on a diff tab; in a focused session they go to
-the agent.
-
-The earlier version is a copy taken when the session starts, only of files that were last written
-before that moment and that the ignore rules (`.gitignore`) do not leave out. A file vr-ide first
-saw after its change, one over 8 MiB, or one past the limits (256 MiB per session, 512 MiB for all
-sessions of all running vr-ide windows, 5 000 files per list, 10 000 watched folders) is still
-listed, marked `no earlier` / `too large` / `limit`: Keep only. The list says when it may be
-incomplete: while the folder is still being scanned after the session started (a folder not
-reached yet is not watched), when the file watcher lost events, and when the folder has more
-files or folders than vr-ide follows (200 000 files). Two notices stay until you press `enter`
-on them: `Incomplete: scan stopped early` when the program exited before the scan had been
-everywhere (what it changed in the folders not reached is not listed), and `Incomplete: files
-deleted during scan` when a folder's entries changed, or the folder itself went away, after the
-session started and before the scan reached it (a file deleted in that time left no trace). A
-file you save in vr-ide's editor and the agent
-then rewrites at once is listed `no earlier`: the copy from before your save is not offered, so
-Revert cannot undo your save. Copies live in `~/.local/state/vr-ide/ai/` (folder `0700`, files `0600`, also for
-secret files such as `.env`) until Keep, Revert or the session's tab closes; what a crash leaves
-is removed at the next start. `.git/`, the trash, vr-ide's state and config folders are never
-recorded.
-
-"Last written before the session started" is read from the file's change time (ctime), which the
-file system sets and a program cannot set back. On a local disk that is this machine's clock. On
-NFS and other network file systems it is the server's clock: if the server's clock runs behind
-this machine's by more than a moment, a file the agent wrote right after it started can look
-older than the session, and its content would be taken as the earlier version. Keep the clocks in
-step (NTP) when you run agents in a network folder, or check a diff there before you trust Revert.
 
 ### SSH sessions
 
@@ -1225,7 +781,7 @@ vr-ide. The last row (`SSH <target>`) is drawn by vr-ide and cannot be written b
 ### Remote workspace over SSH
 
 A vr-ide window can add the folders of a remote Linux server (x86_64 or aarch64) next to its
-local folders and work on them like local ones: explorer, editing, terminals, AI sessions, search
+local folders and work on them like local ones: explorer, editing, terminals, search
 and git all run on the server. It uses your system `ssh`, so `~/.ssh/config`, keys and known
 hosts apply.
 
@@ -1235,14 +791,14 @@ tab, then pick a folder of the server. The window stays local and gains a sectio
 the explorer (a **place**) and a terminal tab on the server; one window can hold several servers.
 The status row shows `SSH: host` while that place is the active one. Each place has its own
 connection: if one drops, its tabs keep their text and vr-ide reconnects on its own, and
-terminals and AI sessions on that server end and restart with Enter. The x of a section header
+terminals on that server end and restart with Enter. The x of a section header
 (or **SSH: Disconnect**) closes one place; **SSH: Forget Target…** (the section's right-click menu)
 removes everything vr-ide keeps for a target and never touches `~/.ssh`; recovery copies that
 another place on the same server may still use are kept and the question says so. `vr-ide --session`
 brings the places back disconnected; Enter on a header reconnects.
 
-What runs where: the editor and its screen run on your machine; files, terminals, AI tools
-(`claude`, `codex`, found on the server), search and git of a place run on that server, with the
+What runs where: the editor and its screen run on your machine; files, terminals,
+search and git of a place run on that server, with the
 server's own logins. A path of one place never reaches another: same-named files in two places
 are separate tabs, and copying between places is refused.
 
@@ -1312,28 +868,14 @@ terminal puts the text on its own computer's clipboard. Paste then returns the l
 inside vr-ide, because terminals rarely let programs read the clipboard; paste from other programs
 with your terminal's own paste shortcut (bracketed paste is supported).
 
-## Dev team
+## Upgrading
 
-The AI dev team is the ai-dev-team Claude Code plugin: install it in claude and run it there
-(`/ai-dev-team:dev-team`). vr-ide has no team feature of its own: no `/team` commands, board,
-agent or monitor views, plugin download or hang-up shortcuts; its claude sessions are ordinary
-sessions, which load the plugins your Claude account has installed.
-
-A vr-ide without the team feature removes, at start, the team data that earlier versions kept
-in vr-ide's state folder: `~/.local/state/vr-ide/team` (the plugin copies, run records, monitor
-data) and `~/.local/state/vr-ide/ai-run-log`. It does so only while nothing uses them: while an
-older vr-ide window still runs a claude session from those plugin copies, or holds their lock,
-they stay and a later start removes them, without a notice. vr-ide tells "unused" by reading
-your processes in `/proc`; when it cannot read all of them (a process the kernel hides from
-you, or `/proc` not readable), it cannot be sure, so the data stays, again without a notice,
-for as long as that lasts. Each folder is first renamed to `<name>.removing-…` and then
-emptied, so a folder an older window makes meanwhile is left alone; a renamed folder left by a
-quit is removed at a later start. Nothing else is touched (never an AI account, never anything
-outside the state folder), no link is followed, and a notice lists what was removed. If
-something cannot be removed, a notice says why and the next start tries
-again. Disk Cleanup still removes what the plugin's team leaves in your projects
-([Disk Cleanup](#disk-cleanup)).
-
+Earlier versions had AI tools (an AI panel, accounts, usage limits, change review and a team
+feature) that kept data in vr-ide's state folder (`~/.local/state/vr-ide/`). On the first start
+after upgrading, vr-ide asks once whether to remove that data. Keep is the default; Keep holds
+until another build or install of vr-ide. Nothing outside the state folder is touched. Files
+named `.vr-ide-reverted-*` that an old change review left beside your project files are not
+removed; delete them by hand if you do not want them.
 
 ## Window and terminal
 
@@ -1357,8 +899,7 @@ vr-ide --tui <dir>  # --tui goes with any of the forms in Quick start
   get the prompt back. Closing that terminal (`SIGHUP`) leaves the window open, so no work is lost
   when the terminal goes away.
 - **Attention.** While the window is not focused, a bell or desktop notification from an embedded
-  terminal or agent (see [Agent notifications](#agent-notifications)) asks the desktop for
-  attention (a taskbar hint).
+  terminal asks the desktop for attention (a taskbar hint).
 - **Keys.** Every chord the operating system delivers reaches vr-ide, so the limits of legacy
   terminals do not apply in the window; see [docs/keymap.md](docs/keymap.md). `super` (`cmd`)
   chords cannot be bound and are ignored: `super+c` never types `c`.
@@ -1378,7 +919,7 @@ vr-ide --tui <dir>  # --tui goes with any of the forms in Quick start
 
 | File | Purpose |
 |---|---|
-| `~/.config/vr-ide/settings.toml` | Tab width, spaces vs tabs, theme (`synthwave` by default, `dracula` also paints its own colours; `dark` and `light` share a neutral terminal palette; the terminal and AI panels use the theme's own background, text and selection colours), hidden/ignored files in the explorer, highlight size limit, terminal scrollback (`scrollback`), panel height, position and width (`terminal_height_percent`, `terminal_position`, `terminal_width_percent`) and whether NUL reaches terminal programs in a terminal without the kitty protocol (`terminal_pass_nul`, off), whether a logged-in SSH session takes the whole window (`ssh_fullscreen`, on), and the inline git blame of the cursor line (`git_inline_blame`, off), whether the most recently installed vr-ide runs (`prefer_newest_install`, on; see [Which vr-ide runs](#which-vr-ide-runs)), the interface language (`language`, `"en"` or `"vi"`; `/lang en` or `/lang vi` switches it at once and writes it here), and, for the window only, the font (`font_family`, `font_size`, `line_height`, see below). Built-in values: `crates/vr-config/defaults/settings.toml` |
+| `~/.config/vr-ide/settings.toml` | Tab width, spaces vs tabs, theme (`synthwave` by default, `dracula` also paints its own colours; `dark` and `light` share a neutral terminal palette; the terminal panel uses the theme's own background, text and selection colours), hidden/ignored files in the explorer, highlight size limit, terminal scrollback (`scrollback`), panel height, position and width (`terminal_height_percent`, `terminal_position`, `terminal_width_percent`) and whether NUL reaches terminal programs in a terminal without the kitty protocol (`terminal_pass_nul`, off), whether a logged-in SSH session takes the whole window (`ssh_fullscreen`, on), and the inline git blame of the cursor line (`git_inline_blame`, off), whether the most recently installed vr-ide runs (`prefer_newest_install`, on; see [Which vr-ide runs](#which-vr-ide-runs)), the interface language (`language`, `"en"` or `"vi"`; `/lang en` or `/lang vi` switches it at once and writes it here), and, for the window only, the font (`font_family`, `font_size`, `line_height`, see below). Built-in values: `crates/vr-config/defaults/settings.toml` |
 | `~/.config/vr-ide/keymap.toml` | Key overrides on top of the defaults; see [docs/keymap.md](docs/keymap.md) |
 | `~/.config/vr-ide/languages.toml` | File patterns → language for syntax highlighting; see [Syntax highlighting](#syntax-highlighting). Built-in table: `crates/vr-config/defaults/languages.toml` |
 
@@ -1509,17 +1050,9 @@ are never written into your project.
   the error names where. A save simply refused because the file changed earlier leaves no copy.
 - Deleting in the explorer asks first and moves the item to the system trash.
 - Explorer copy, move and rename never overwrite an existing item.
-- The AI accounts folder (`~/.local/state/vr-ide/accounts/`, holding each account's login) is kept
-  out of reach of the editor, even when a workspace folder contains vr-ide's state folder: it is
-  not opened (by path, Go to File, a search result, the explorer, a link or session restore), not
-  listed by the explorer or path completion, not walked by Go to File or project search, and not
-  shown as a folder in the picker (`private folder: not listed`). The check is by path (links are
-  resolved) and by the folder's identity on disk, so the folder reached through a second mount
-  of a folder above it (a bind mount of the home folder, for example) is refused as well. Remote
-  places are not affected.
-- Links in terminals and AI sessions open only `http`, `https` and files under the workspace; a
+- Links in terminals open only `http`, `https` and files under the workspace; a
   program cannot make a link open an address other than the one shown (see
-  [Links](#links-in-terminal-and-ai-tabs)).
+  [Links](#links-in-terminal-tabs)).
 
 ## Terminal notes
 
@@ -1541,9 +1074,8 @@ Built now:
 - The editor core (undo/redo, selection, long lines, large files), tabs, file explorer, command
   palette, go to file, find and replace in the file and across the project, keymap and settings.
 - Syntax highlighting with tree-sitter ([Syntax highlighting](#syntax-highlighting)).
-- The terminal panel ([Terminal](#terminal)) and the AI panel with accounts, usage and
-  notifications ([AI panel](#ai-panel)); links that open on `ctrl+click`
-  ([Links](#links-in-terminal-and-ai-tabs)).
+- The terminal panel ([Terminal](#terminal)); links that open on `ctrl+click`
+  ([Links](#links-in-terminal-tabs)).
 - Git: gutter, branch, inline blame and the blame column ([Git](#git)).
 - SSH places: a remote workspace next to the local folders ([Remote workspace over SSH](#remote-workspace-over-ssh)).
 - [Disk Cleanup](#disk-cleanup).

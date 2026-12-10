@@ -27,7 +27,7 @@ Project replace and reloads from disk still update open files in either mode.
 | Read | `ctrl+i` | enter edit mode (a keymap binding, `editor.edit_mode`) |
 | Read | `space` `space` | open Go to File (like `ctrl+p`) |
 | Read | `space` + any other key | shows the hint "space space: go to file" and nothing else |
-| Read | `tab` | focus the next part: editor → explorer → terminal → AI panel (each when shown) → editor; the find box is not in the cycle (`ctrl+f` reaches it, it keeps `tab` for its fields) |
+| Read | `tab` | focus the next part: editor → explorer → terminal (each when shown) → editor; the find box is not in the cycle (`ctrl+f` reaches it, it keeps `tab` for its fields) |
 | Edit | characters, `enter`, `backspace`, `delete` | edit the text |
 | Edit | `tab` / `shift+tab` | indent / outdent |
 | Edit | `esc` | back to read mode |
@@ -50,7 +50,7 @@ keys back with the panel shown).
 | `file.open` | Open File | `ctrl+o` |
 | `file.save` | Save | `ctrl+s` |
 | `file.save_as` | Save As | `ctrl+shift+s` |
-| `file.close` | Close File | `ctrl+w` (closes the active file tab; a focused terminal closes itself instead, an AI session gets the key) |
+| `file.close` | Close File | `ctrl+w` (closes the active file tab; a focused terminal closes itself instead) |
 | `explorer.new_file` | Explorer: New File | `ctrl+n` (creates the file on disk; there are no untitled buffers; in the active file's folder, else the explorer's selected folder, else the active workspace folder; in the explorer see below; a focused terminal opens a new terminal) |
 | `tab.next` | Next Tab | `f9` |
 | `tab.prev` | Previous Tab | `shift+f9` |
@@ -65,8 +65,8 @@ keys back with the panel shown).
 | `terminal.hide` | Terminal: Hide Terminal | `shift+f12` |
 | `terminal.next` | Terminal: Focus Next Terminal | `f8` |
 | `terminal.prev` | Terminal: Focus Previous Terminal | `shift+f8` |
-| `terminal.grow` | Terminal: Increase Panel Size | `ctrl+f8` (height at the bottom, width on the right; the AI panel's width while it has the keys) |
-| `terminal.shrink` | Terminal: Decrease Panel Size | `ctrl+f9` (height at the bottom, width on the right; the AI panel's width while it has the keys) |
+| `terminal.grow` | Terminal: Increase Panel Size | `ctrl+f8` (height at the bottom, width on the right) |
+| `terminal.shrink` | Terminal: Decrease Panel Size | `ctrl+f9` (height at the bottom, width on the right) |
 | `terminal.toggle_position` | Terminal: Toggle Panel Position | `ctrl+f7` (bottom ↔ right for this session; `terminal_position` in settings keeps it) |
 | `terminal.full_screen` | Terminal: Toggle Full Screen | `f11` (the active terminal tab, whatever runs in it, takes the whole window with one status row: its title and `f11 exit`; `f11` again gives back the layout of before; switching tabs keeps full screen, closing the last tab ends it; with no terminal tab a notice says so. Works from a focused terminal too. In `--tui`, when the host terminal keeps F11 for its own full screen, run it from `f1`) |
 | `editor.toggle_blame` | Toggle Blame Annotations | `shift+f2` (blame column on / off for this session, every editor tab, read and edit mode; see `docs/commands.md`) |
@@ -75,16 +75,6 @@ keys back with the panel shown).
 | `focus.editor` | Focus Editor | `f3` (the editor gets the keys; the panels stay shown; not taken from a focused terminal: mc's F3) |
 | `workspace.add_workspace` | Workspace: Add Workspace… | `shift+f1` (the in-IDE folder picker; the folder is added as one more workspace folder, like `/ws add`, with no question and nothing closed; the welcome screen's `+ Add workspace` button runs it too) |
 | `remote.connect` | SSH: Connect to Host… | `ctrl+f1` (not in the palette, also `/remote`: opens `/remote `: recent remote workspaces and the `~/.ssh/config` hosts; the chosen host logs in in a terminal tab, then the server is added to this window as an SSH place with its folder; a host that is already connected says "already connected to <target>") |
-| `ai.toggle` | AI: Show / Hide Panel | `f12` (hidden: shows the AI panel with the keys, on the session that needs you when one does; shown elsewhere: gives it the keys; focused: hides it, the agents keep running) |
-| `ai.new` | AI: New Session… | `ctrl+f12` (the session picker in a new tab of the panel; with two or more local folders it asks which one after the tool) |
-| `ai.next` | AI: Next Session | `f7` |
-| `ai.prev` | AI: Previous Session | `shift+f7` |
-| `ai.changes` | AI: Show Changes | `f6` (the list of files changed while the active session ran, at the top of its tab, with the keys; again, or `escape`: closes it) |
-| `ai.keep` | AI: Keep Change | `f5` (only while the changes list has the keys or the editor shows a diff tab: drops the record, no question) |
-| `ai.revert` | AI: Revert Change | `shift+f5` (same places: asks, then writes the earlier version back; a created file goes to the trash) |
-| `ai.clear_context` | AI: Clear Context Now | `shift+f6` (also from a focused AI session: types `/clear` into the active claude session at its idle input box, then its hand-off line from `$VR_IDE_HANDOFF`, else a default line; refused in an SSH workspace; see "Clearing a session's context" in the README) |
-| `ai.rename` | AI: Rename Session… | (palette; opens `/ai rename `) |
-| `ai.close` | AI: Close Session | (palette, or the tab's `x`; asks "Close session?" first while the agent runs) |
 
 On the right the panel takes the editor's full height under the tab bar and
 `terminal_width_percent` (40 % by default, at least 20 columns) of the editor column; drag the
@@ -129,36 +119,14 @@ under 60 columns wide the panel is shown at the bottom.
 | `explorer.replace_folder` | Explorer: Replace in Folder | `ctrl+shift+r` while the explorer has the keys (global: Replace in Workspace Folder), same menu: as above with the replace row |
 | `explorer.goto_file` | Explorer: Go to File in Folder | `space` `space` while the explorer has the keys (built in like the reading editor's, not a keymap binding; a single `space` does nothing): Go to File listing only the files under the folder under the cursor, a file row's own folder; in `--tui` without the kitty protocol use f1 (the palette lists all three) |
 
-### `[ai]`
-
-A focused AI session receives every key except eleven: `f1`, `f3` (`focus.editor`), `f6` (`ai.changes`), `f7` / `shift+f7`
-(`ai.next` / `ai.prev`), `f12` (`ai.toggle`), `ctrl+f12` (`ai.new`), `shift+f6` (`ai.clear_context`), `ctrl+f8` / `ctrl+f9`
-(`ai.grow` / `ai.shrink`: the panel's width) and ``ctrl+` `` (`terminal.toggle`; NUL follows the
-`terminal_pass_nul` rule of terminals). `f5` / `shift+f5` and every `ctrl` letter reach the agent.
-There is no `ctrl+n` / `ctrl+w` here (unlike `[terminal]`): agents' prompt editors use `ctrl+w`
-(delete word) and other `ctrl` letters, so a session takes only F keys from the program. Add your
-own keys to `[ai]` to take them from agents.
-
-| Command | Title | Key |
-|---|---|---|
-| `ai.grow` | AI: Increase Panel Width | `ctrl+f8` |
-| `ai.shrink` | AI: Decrease Panel Width | `ctrl+f9` |
-
-The AI panel is a column right of the editor from the top row to the notices, one tab per agent
-session (`n tool[@account][·k]`). Its width is `ai_width_percent` (40 % by default, at least 30
-columns; the editor keeps 30) of the screen right of the explorer; drag its separator to resize.
-Under 60 columns the shown panel takes that whole area until it hides. While it shows, a terminal
-set to the right is drawn at the bottom of the editor column (`ctrl+f7` then says it goes to the
-right when the AI panel hides).
-
 ### `[palette]`
 
 No keymap entries; the palette's keys are built in (see below).
 
 ### `[terminal]`
 
-A focused terminal receives every key except ten: ``ctrl+` ``, `f1` (the command window, from
-the terminal too), `f12` / `ctrl+f12` (the AI panel), `ctrl+f7` (panel position, bottom ↔ right), `ctrl+f8` / `ctrl+f9` (grow /
+A focused terminal receives every key except eight: ``ctrl+` ``, `f1` (the command window, from
+the terminal too), `ctrl+f7` (panel position, bottom ↔ right), `ctrl+f8` / `ctrl+f9` (grow /
 shrink the panel), `f11` (`terminal.full_screen`: full screen on / off; programs no longer get `f11`), `ctrl+n` (`terminal.new`: a new terminal tab, as the `+` button does) and
 `ctrl+w` (`terminal.close`: closes this terminal, as its `x` does; it asks "Close terminal?" first
 while a program other than the shell runs). Other global keys such as `ctrl+s`, `ctrl+p` or `f8` go to the program.
@@ -191,7 +159,7 @@ A `ctrl+space` binding you add to `[terminal]` wins over the NUL rule.
 | Command | Title |
 |---|---|
 | `file.reload` | Reload File from Disk |
-| `ide.reload` | IDE: Reload (also `/reload`: restart vr-ide on the same files, terminals and AI sessions) |
+| `ide.reload` | IDE: Reload (also `/reload`: restart vr-ide on the same files, terminals) |
 | `file.save_overwrite` | Save (overwrite) |
 | `search.project` | Search in Project (the find box in Project scope; `ctrl+f` twice does the same) |
 | `search.replace_project` | Replace in Project (every folder, with the replace row) |
@@ -265,13 +233,8 @@ Typing and cursor movement are built in and not listed in `keymap.toml`.
 | Welcome calendar | A click on `‹` / `›` of the card's title row shows the previous / next month, on the month and year opens the month picker (`‹` / `›` change its year, a click on a month shows it; `esc` or a click elsewhere on the welcome screen closes it, before `esc` dismisses a notice), on **Today** goes back, on a day shows its almanac. See [Calendar](commands.md#calendar) |
 | Dialogs | `left`/`right`/`tab`/`shift+tab` choose a button; `enter` confirms; `esc` cancels. A held (repeating) `enter` never confirms |
 | Find box, File scope | typing searches as you type; `up`/`down`/`pageup`/`pagedown` move in the list (the editor shows the match); `enter` in the find field goes to the match and gives the editor the keys in read mode (the box stays open: `f4`/`shift+f4` go on); `shift+enter` there selects the previous match and keeps the box (terminals with the kitty keyboard protocol; others send it as `enter`); in the replace field `enter` asks "Replace: One / All / Cancel" (One first; the box shows "enter replace"; each replacement is one undo step); `tab`/`shift+tab` switch field; `esc` closes the box and returns to read mode. A click on a row selects that match |
-| Terminal | Every key goes to the program except ``ctrl+` ``, `f1`, `ctrl+f7`, `ctrl+f8`, `ctrl+f9`, `f11` (full screen), `ctrl+n` (new terminal), `ctrl+w` (close this terminal), `f12`, `ctrl+f12` and these: `shift+pageup`/`shift+pagedown` scroll back (main screen only; a key sent to the program or a paste returns to the bottom, new output keeps the view); `ctrl+shift+c` copies the selection (nothing selected: a notice, nothing is sent), `ctrl+shift+v` pastes the clipboard (bracketed when the program asked for it). After the program exits, `enter` starts a new shell in the tab (an SSH tab connects to the same target again) and `ctrl+w` closes it. Mouse: drag selects and copies (a click on one cell selects and copies nothing), the wheel scrolls back (programs that ask for the mouse get it; hold `shift` to select anyway), a click on a tab switches to it, dragging a tab along the bar moves it there (past the last tab shown, onto `+N`, it moves on one place per cell; at the bar's left edge, past the first tab shown, it moves toward the front the same way), on its `x` closes it (asks "Close terminal?" first while a program other than the shell runs in it; Cancel is the default), on the `+` opens a new terminal, dragging the rest of the tab bar (at the bottom) or the separator (on the right) resizes the panel. `ctrl+click` on a link opens it (a plain click selects or goes to the program as before, and no part of a link's click reaches the program): an `http`/`https` URL in the text (also wrapped over rows; trailing `.,;:)]'"` left out) or an OSC 8 hyperlink opens in the browser through `xdg-open` (no shell; other schemes do nothing), a file reference `path`, `path:line` or `path:line:col` or a `file://` hyperlink opens in the editor at that line when it is an existing file under the workspace folders or the terminal's folder (relative paths start in the current folder of the program holding the terminal: the shell, or the program it runs); a terminal running ssh (an SSH tab, or `ssh`, `mosh`, `docker`, `kubectl` typed in it) or on an SSH workspace opens URLs only; a link holding an invisible format character (bidi override, zero-width) does nothing. With `ctrl` held, the link under the pointer is underlined, and an OSC 8 link whose target differs from its text shows ` → <target>` on the grid's bottom row (top row when the link is on the bottom one) |
-| AI changes list (`f6`) | `up`/`down` move; `enter` opens the selected file as a diff tab in the editor (the list keeps the keys), or hides the "may be incomplete" line; `f5` keeps and `shift+f5` reverts the selected file; `escape` or `f6` closes the list. Other keys do nothing (they are not typed into the agent). Mouse: a click on `±N` in the tab bar opens the list, a click on a row opens its diff, a click on the session below gives it the keys back. |
-| AI session picker | `up`/`down` move over the starts (tool headers are skipped); `enter` starts the selected one, or, for a tool that can pick up an earlier conversation (`continue_args` / `resume_args` in `ai_tools`), shows New / Continue last / Choose earlier first (Choose earlier opens the tool's own list in the tab); `esc` steps back (the empty state: hides the panel). A click on a row starts it |
-| AI folder step | After the tool, when the workspace does not have exactly one folder: `up`/`down` move over the workspace folders and `+ Add folder…`; `enter` or a click picks (a folder goes on to New / Continue last / Choose earlier for a tool that has them; `+ Add folder…` opens the folder picker); `esc` steps back. From `/ai <tool>` the folder starts a New session at once |
-| AI tab menu | Opened by a right click on a session's tab: `up`/`down`/`home`/`end` move over the rows that can be chosen (usage lines and the current account cannot), `enter` or a left click chooses (another account, `Remove account…`, which lists only the accounts no session uses, `Rename…`, `Close`), `esc` or a click outside closes it; any other key closes it and does its usual job |
+| Terminal | Every key goes to the program except ``ctrl+` ``, `f1`, `ctrl+f7`, `ctrl+f8`, `ctrl+f9`, `f11` (full screen), `ctrl+n` (new terminal), `ctrl+w` (close this terminal) and these: `shift+pageup`/`shift+pagedown` scroll back (main screen only; a key sent to the program or a paste returns to the bottom, new output keeps the view); `ctrl+shift+c` copies the selection (nothing selected: a notice, nothing is sent), `ctrl+shift+v` pastes the clipboard (bracketed when the program asked for it). After the program exits, `enter` starts a new shell in the tab (an SSH tab connects to the same target again) and `ctrl+w` closes it. Mouse: drag selects and copies (a click on one cell selects and copies nothing), the wheel scrolls back (programs that ask for the mouse get it; hold `shift` to select anyway), a click on a tab switches to it, dragging a tab along the bar moves it there (past the last tab shown, onto `+N`, it moves on one place per cell; at the bar's left edge, past the first tab shown, it moves toward the front the same way), on its `x` closes it (asks "Close terminal?" first while a program other than the shell runs in it; Cancel is the default), on the `+` opens a new terminal, dragging the rest of the tab bar (at the bottom) or the separator (on the right) resizes the panel. `ctrl+click` on a link opens it (a plain click selects or goes to the program as before, and no part of a link's click reaches the program): an `http`/`https` URL in the text (also wrapped over rows; trailing `.,;:)]'"` left out) or an OSC 8 hyperlink opens in the browser through `xdg-open` (no shell; other schemes do nothing), a file reference `path`, `path:line` or `path:line:col` or a `file://` hyperlink opens in the editor at that line when it is an existing file under the workspace folders or the terminal's folder (relative paths start in the current folder of the program holding the terminal: the shell, or the program it runs); a terminal running ssh (an SSH tab, or `ssh`, `mosh`, `docker`, `kubectl` typed in it) or on an SSH workspace opens URLs only; a link holding an invisible format character (bidi override, zero-width) does nothing. With `ctrl` held, the link under the pointer is underlined, and an OSC 8 link whose target differs from its text shows ` → <target>` on the grid's bottom row (top row when the link is on the bottom one) |
 | Folder picker | A popup (Add workspace, `+ Add folder…`) that takes every key and click: `up`/`down`/`pageup`/`pagedown` and the wheel move; `enter` or a double click goes into the folder (or to the typed path); `backspace` on an empty input goes up; typing filters (a text with `/`, or `~`, is a path); `ctrl+o` or `[Open this folder]` (`[Add this folder]` when the pick is added) picks the folder shown (or the typed path); `ctrl+t` or `[ ] hidden` shows hidden folders; `esc` or `[Cancel]` cancels |
-| AI session | Like a terminal: every key but the `[ai]` ones goes to the agent; `shift+pageup`/`shift+pagedown` scroll back; `ctrl+shift+c` copies the selection (nothing selected: a notice, nothing is sent), `ctrl+shift+v` pastes. After the agent exits, `enter` starts it again in the tab with its continue arguments. Mouse: as in a terminal (`ctrl+click` opens links; paths open when they are files under the session's folder); a click on a tab switches to it, on its `x` closes it, on the `+` opens the picker; dragging the separator resizes the panel |
 | Find box, Project scope | `tab`/`shift+tab` switch field; `enter` in the search field searches, in the replace field shows the replace preview, on a result opens it (read mode; the box stays open), and on a shown preview confirms the replace; `down` moves into the results; `up`/`down`/`pageup`/`pagedown`/`home`/`end` move in the list; `space` checks or unchecks a replace preview row; `esc` closes a preview (cancels a running replace), otherwise closes the box and returns to read mode |
 
 A user binding for a plain key in a context wins over that context's built-in key.
@@ -310,7 +273,7 @@ change; everything else keeps its default.
 # Remove a built-in binding: an empty command name.
 "ctrl+q" = ""
 
-# Context tables: editor | explorer | palette | terminal | ai.
+# Context tables: editor | explorer | palette | terminal.
 [editor]
 "ctrl+k" = "edit.delete_line"
 
@@ -322,8 +285,7 @@ A line can also name its context inline at the top level:
 `"f2" = { command = "explorer.rename", when = "explorer" }`.
 
 Lookup order: the focused context's table first, then the global keys. The terminal context is the
-exception: a focused terminal gets every key except the ones in `[terminal]`, and a focused AI
-session every key except the ones in `[ai]`.
+exception: a focused terminal gets every key except the ones in `[terminal]`.
 
 Key spelling:
 

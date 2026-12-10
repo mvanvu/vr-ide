@@ -54,7 +54,7 @@ What the official package carries, so a user installs nothing else for vr-ide it
 `libxkbcommon0`, `libxkbcommon-x11-0`, `libwayland-client0`. `Recommends` (installed by apt by
 default) names the programs vr-ide starts for optional features: `git` (Git panel),
 `openssh-client` (SSH sessions and workspaces), `fonts-dejavu-core` (the preferred window font;
-any installed monospace font works) and `xdg-utils` (opening links and the agent login page).
+any installed monospace font works) and `xdg-utils` (opening links).
 
 ## Publishing a release
 

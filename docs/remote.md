@@ -1,7 +1,7 @@
 # Remote workspace over SSH
 
 A vr-ide window can add the folders of a remote Linux server next to its local folders and work
-on them the way it works on a local folder: explorer, editing and saving, terminals, AI sessions,
+on them the way it works on a local folder: explorer, editing and saving, terminals,
 project search, go to file and the git views all run on the server. The window stays yours and
 local; each connected server is one more **place** in it (see
 [One window, several places](#one-window-several-places)). vr-ide uses your system `ssh`
@@ -29,7 +29,7 @@ is the full description; the short version is in the [README](../README.md#remot
 - On the server: Linux on x86_64 or aarch64, a `sh`, a checksum tool (`sha256sum`, `shasum` or
   `openssl`), a home folder you can write and that allows running programs (not `noexec`). No
   root, no sudo, nothing to install by hand.
-- Optional on the server: `git` (git views), `claude` and/or `codex` (AI sessions).
+- Optional on the server: `git` (git views).
 
 ## One window, several places
 
@@ -39,10 +39,10 @@ the server's folders. One window can hold the local workspace and several server
 target that is already connected is refused ("already connected to <target>"); a place that
 dropped, or was restored from the session, is filled again by connecting it.
 
-- Everything open belongs to one place: a file, a terminal tab, an AI session, a search result,
+- Everything open belongs to one place: a file, a terminal tab, a search result,
   an explorer row. A command acts on the place of the thing it acts on (save, close, reload and
   paste use the file's or row's own place). When there is no such thing, it uses the active
-  place: in the terminal panel the active tab's place, in the AI panel the active session's, in
+  place: in the terminal panel the active tab's place, in
   the explorer the cursor row's section, otherwise the active file's; with no file, the place
   used last (the local one at start).
 - The same path in two places is two different things: two tabs, two sets of expanded folders
@@ -107,8 +107,8 @@ window"); connect to the next host when it is done.
 
 ### Add and open folders
 
-While an SSH place is the active one, `workspace.add_folder`, `workspace.open` and the AI
-picker's **+ Add folder…** open the same server folder picker ("Add Folder on <target>" or
+While an SSH place is the active one, `workspace.add_folder`, `workspace.open` and the
+folder picker's **+ Add folder…** open the same server folder picker ("Add Folder on <target>" or
 "Open Folder on <target>"). The pick is added to that server's section (a folder nested in, or holding, one of its folders
 is refused with one notice) or, for open, becomes that section's only folder.
 `/ws remove` names a folder of the active place; a folder of another place's section is refused
@@ -131,12 +131,6 @@ is active; make the local place active first.
 - **Terminals and `/run`.** A terminal started while an SSH place is active (or from its section)
   runs on the server, in that place's folder, with your login shell there. One started in the
   local place runs here. Closing a tab ends that program's process group on the server.
-- **AI sessions.** `claude` and `codex` run on the server, in a server terminal tab. The tool is
-  found on the server with `which` over the absolute entries of its `PATH`; a tool that is not
-  installed gives one notice naming the tool and the host, and the picker lists only what the
-  server has. No local account, credential, account folder, path or API-key variable is sent and
-  none is read: the tool uses the server's own login. Only plain locale and colour variables
-  cross the wire. Other AI tools do not run on a server.
 - **Search and go to file.** Project search runs in the place that was active when it started
   and streams its hits (a new query or `esc` cancels the old one); each result opens in its own
   place. Go to file lists that place's files. Path completion of typed paths reads the active
@@ -161,7 +155,7 @@ the other servers keep working. The states:
 | `SSH: host — closed` | the place was closed |
 
 When the link drops, tabs and unsaved text stay and can be edited; a save says it was not
-written and the tab stays modified. Terminal and AI tabs keep their last screen with "ended:
+written and the tab stays modified. Terminal tabs keep their last screen with "ended:
 connection lost — Enter to restart" (Enter before the link is back says "not connected"; press it
 again once the link is back). vr-ide reconnects on its own with waits of 1, 2, 4, 8, 16, 30, 60,
 60, 60, 60 seconds (10 tries). If ssh needs a new login, the login tab opens once. After the last
@@ -173,11 +167,10 @@ header.
 When the connection is back, every open file of that place is re-checked: unmodified files that
 changed are reloaded, modified ones are flagged `[changed on server]` or `[deleted on server]`
 (the save question follows), and one notice lists them. Explorer and git refresh. Enter in an
-ended terminal tab starts a new login shell in the same folder; in an ended AI tab the same tool
-starts again with its continue arguments. A save whose reply was lost in the drop is written
+ended terminal tab starts a new login shell in the same folder. A save whose reply was lost in the drop is written
 exactly once.
 
-Terminals and agents do not survive a drop: the helper ends their processes 60 seconds after it
+Terminals do not survive a drop: the helper ends their processes 60 seconds after it
 sees the drop (stdin closed, or 30 s without a frame), so nothing of the window stays on the
 server.
 
@@ -190,9 +183,9 @@ and **Disconnect** closes that SSH place.
 
 An SSH place is closed by `remote.disconnect` (**SSH: Disconnect**, for the active SSH place or
 the window's only one), the x of its section header, or closing its `SSH: <host>` tab. One
-question names what of that place would be lost, for example "2 remote terminals, 1 agent" and
+question names what of that place would be lost, for example "2 remote terminals" and
 unsaved files ("Discard keeps a copy in the recovery folder"); with nothing to lose nothing is
-asked. After you confirm, that place's files, terminals and AI sessions close, its server
+asked. After you confirm, that place's files and terminals close, its server
 processes end, its helper exits, the ssh connection vr-ide made for it is closed (`ssh -O exit`,
 its control socket is removed), its login ssh ends and its section goes. The local workspace and
 every other server are untouched. A connection on your own `ControlPath` is never closed with
@@ -205,8 +198,8 @@ way, with one question that counts all of them. A project replace in progress mu
 `SSH: <target>` section header) removes everything vr-ide keeps for that target, so the IDE no
 longer offers it. One question names what goes, with **Cancel** selected:
 
-- the SSH place and its section; a connected place is disconnected first, and its terminals, AI
-  sessions and open files close (unsaved changes are not kept, the question names them);
+- the SSH place and its section; a connected place is disconnected first, and its terminals
+  and open files close (unsaved changes are not kept, the question names them);
 - its entry in the saved session (written at once) and its rows in `remote-recent` and
   `ssh-recent`;
 - the recovery copies of its unsaved server files that the question lists (count and names).
@@ -251,8 +244,8 @@ folders = ["/home/bob/p"]
 expanded = ["/home/bob/p/src"]
 ```
 
-Server paths live only in these entries, never as a local folder, tab, terminal folder, AI
-session, recent file or recent workspace; server file tabs and server terminals are not kept. A
+Server paths live only in these entries, never as a local folder, tab, terminal folder,
+recent file or recent workspace; server file tabs and server terminals are not kept. A
 session written by an older vr-ide with a `[remote]` section is read once as one such entry and
 that section is not written again. The recent remote list for the host picker is a separate file,
 `remote-recent` in the vr-ide state folder (a 0600 file, newest first, at most 20 entries).
@@ -353,7 +346,7 @@ failing, the message names the ways to get the helper: install curl, enable
   ids must match). It refuses to run as root (uid 0) unless vr-ide started it after your explicit
   "Connect as root?" confirmation.
 - **What the helper can do.** Everything it does is done as your server user: it lists, reads
-  and writes files under the workspace folders you opened, runs terminals and `claude`/`codex` in
+  and writes files under the workspace folders you opened, runs terminals in
   PTYs, searches, watches folders and runs `git`. It refuses paths outside those folders. It has
   no listening socket and talks only over the ssh connection that started it. Bad data from the
   server side (oversized frames, unknown frame kinds, paths outside the workspace) ends the
@@ -373,12 +366,10 @@ While an SSH place is the active one these say "<feature> is not available in an
 yet" (or the feature's own note); with the local place active they work as always:
 
 - replace in files and replace in a folder;
-- AI changes review, AI accounts, usage, limits and switching, and AI session history; clearing
-  an AI session's context;
 - opening local folders, local workspace files, local recent files or recent workspaces, saving a
   workspace file;
 - editing `settings.toml` and `keymap.toml`, and the key table;
-- reattaching a terminal or agent after a drop (they restart instead);
+- reattaching a terminal after a drop (they restart instead);
 - copying or moving between places;
 - trash on the server, automatic connect at `--session` start, a command-line `--ssh` option,
   macOS or BSD servers, port forwarding.
