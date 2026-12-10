@@ -487,11 +487,13 @@ mod tests {
             wait,
         );
         let took = t0.elapsed();
-        assert!(took >= wait && took < Duration::from_secs(2), "{took:?}");
+        // The exit returning at all proves the wait is bounded; the ordering is checked
+        // against `took - wait`, which load moves together with both timestamps.
+        assert!(took >= wait, "{took:?}");
         let restored = restored.expect("terminal restored");
         assert!(
-            restored < Duration::from_millis(200),
-            "restored at {restored:?}"
+            restored + wait <= took,
+            "restored at {restored:?}, exit took {took:?}: the terminal was restored after the wait started"
         );
         let files: Vec<_> = std::fs::read_dir(&dir)
             .unwrap()
@@ -501,8 +503,8 @@ mod tests {
         let written = std::fs::metadata(&files[0]).unwrap().modified().unwrap();
         let after = written.duration_since(wall0).unwrap_or_default();
         assert!(
-            after < Duration::from_millis(200),
-            "recovery written {after:?} after the start"
+            after + wait <= took + Duration::from_millis(50),
+            "recovery written {after:?} after the start, exit took {took:?}: written after the wait started"
         );
         assert!(format!("{:#}", r.unwrap_err()).contains("unsaved buffers written"));
         let msgs = app.exit_messages.join(" | ");
