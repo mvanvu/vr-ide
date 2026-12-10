@@ -85,11 +85,11 @@ pub(crate) fn start(remote: &Remote, s: Start) -> Result<Terminal, StartError> {
         .name("vr-ide-remote-pty".into())
         .spawn(move || run(&remote, req, tab, lang, &host));
     // Without the thread the terminal is dropped here, which ends nothing on the server.
-    started.map_err(pipe_error)?;
+    started.map_err(io_error)?;
     Ok(term)
 }
 
-fn pipe_error(e: std::io::Error) -> StartError {
+fn io_error(e: std::io::Error) -> StartError {
     StartError::Term(TermError::Pty(e.to_string()))
 }
 
@@ -109,8 +109,8 @@ fn attach(
     extras: SpawnExtras,
     notify: Notify,
 ) -> Result<(Terminal, Tab), StartError> {
-    let (out_r, out_w) = std::io::pipe().map_err(pipe_error)?;
-    let (in_r, in_w) = std::io::pipe().map_err(pipe_error)?;
+    let (out_r, out_w) = std::io::pipe().map_err(io_error)?;
+    let (in_r, in_w) = std::io::pipe().map_err(io_error)?;
     let control = Arc::new(Deferred::default());
     let term = Terminal::attach(
         opts,
