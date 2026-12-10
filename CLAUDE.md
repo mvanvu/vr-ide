@@ -1,5 +1,5 @@
 # vr-ide
 
-- Commits are authored by `mvanvu <mvanvu@gmail.com>` (set in this repository's `.git/config`, never in the global config) and carry no AI attribution: no `Co-Authored-By: Claude` trailer, no "Generated with Claude Code" line, no session URL and no 🤖, in commit messages and PR descriptions alike (`.claude/settings.json`: empty `attribution`, `sessionUrl: false`, `includeCoAuthoredBy: false`).
-- Build and test once per batch, never per task: every task of the batch is finished first, then one build and full test run on the integrated tree. Each failure is fixed in the task that owns it, without its own build or test runs; when every failure is fixed, build and run the tests once again, and repeat until green.
-- vr-ide code is the primary decision maker: every decision code can make deterministically (choosing the next task, retrying, merging when checks pass, picking defaults) is made by vr-ide code, not left to the model or the user. The model is asked only for what code cannot decide (understanding text, writing code, judging a design); vr-ide validates its answer and acts on it itself. A design that relies on the model to remember, notice or choose something code could do is a review finding.
+- Commits: author `mvanvu <mvanvu@gmail.com>` (repo `.git/config` only); no AI attribution anywhere (no co-author trailer, "Generated with" line, session URL or 🤖).
+- Build and test once per batch: finish every task, then one build + full test run; fix each failure in its own task, then rebuild and retest once.
+- vr-ide code makes every decision it can (next task, retry, merge, defaults); the model only handles what code cannot (text, code, design), and vr-ide validates its answer.
