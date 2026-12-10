@@ -10,10 +10,22 @@ use crate::{ConfigWarning, read_user_file, toml_error_message};
 pub const DEFAULT_SETTINGS: &str = include_str!("../defaults/settings.toml");
 
 /// Keys of features vr-ide no longer has, read from a user's settings.toml without a warning:
-/// `ai_auto_away` and `ai_auto_away_minutes` served vr-ide's own away mode (D203: away mode is
-/// the ai-dev-team plugin's); the `[team]` table set up vr-ide's own copy of that plugin
-/// (D-WS2-47), its `disk_floor_gb` is read as `cleanup.disk_floor_gb` ([`carry_disk_floor`]).
-pub const RETIRED_SETTINGS: &[&str] = &["ai_auto_away", "ai_auto_away_minutes", "team"];
+/// the `ai_*` settings, `ai_tools` and its old name `ai_presets` (the AI tools feature is gone,
+/// D-NOAI-5); the `[team]` table set up vr-ide's own copy of the ai-dev-team plugin (D-WS2-47),
+/// its `disk_floor_gb` is read as `cleanup.disk_floor_gb` ([`carry_disk_floor`]).
+pub const RETIRED_SETTINGS: &[&str] = &[
+    "ai_auto_away",
+    "ai_auto_away_minutes",
+    "ai_width_percent",
+    "ai_auto_switch",
+    "ai_auto_switch_prompt",
+    "ai_auto_clear",
+    "ai_auto_clear_context_left",
+    "ai_edit_all_workspaces",
+    "ai_tools",
+    "ai_presets",
+    "team",
+];
 
 /// Retired keys inside a table, read without a warning: `cleanup.team` served the team janitor
 /// (D-NOAI-5).
@@ -37,25 +49,6 @@ fn carry_disk_floor(user: &mut toml::Table) {
     {
         c.entry("disk_floor_gb").or_insert(floor);
     }
-}
-
-/// An AI agent CLI of the AI panel (D7, D14). Started as argv, never through a shell (SEC-8).
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct AiTool {
-    /// What the panel shows and a saved session names (`[A-Za-z0-9][A-Za-z0-9._-]{0,31}`).
-    pub name: String,
-    /// A bare name looked up in the absolute `PATH` entries, or an absolute path.
-    pub command: String,
-    /// Passed on every start.
-    #[serde(default)]
-    pub args: Vec<String>,
-    /// Added to continue the last conversation (picker, restore, restart); empty: none.
-    #[serde(default)]
-    pub continue_args: Vec<String>,
-    /// Added to choose an earlier conversation in the tool's own list; empty: none.
-    #[serde(default)]
-    pub resume_args: Vec<String>,
 }
 
 /// The language of the interface text (AC-19, D55). Key names, file paths and program output
@@ -134,23 +127,6 @@ pub struct Settings {
     /// The most recently installed vr-ide runs: the start, IDE: Reload and a notice follow a
     /// newer package or source install (D-WS2-25).
     pub prefer_newest_install: bool,
-    /// Width of the AI panel in percent of the screen right of the explorer, 10..=90 (D7).
-    pub ai_width_percent: u16,
-    /// Switch a rate-limited AI session to another logged-in account and resume it.
-    pub ai_auto_switch: bool,
-    /// One line typed into the resumed session after an automatic switch, 1..=200 characters.
-    pub ai_auto_switch_prompt: String,
-    /// Clear a local claude session's context at a clean stop point and resume it with the
-    /// hand-off line it wrote to `$VR_IDE_HANDOFF` (HU-0).
-    pub ai_auto_clear: bool,
-    /// At or under this percent of context left (claude's own indicator), an idle session is
-    /// asked to write its hand-off; 0..=50, 0 never asks.
-    pub ai_auto_clear_context_left: u8,
-    /// A local claude session may read and edit every open local workspace root without a
-    /// prompt (P4-6, D130); it may write only in the folder it was started in, in the roots the
-    /// workspace lists at that moment and in vr-ide's state folder, never in vr-ide's config
-    /// folder; reads are never refused (D-WS2-35, D-WS2-38).
-    pub ai_edit_all_workspaces: bool,
     /// Font family of the window frontend; empty = the system monospace font. One line, at most
     /// 100 characters.
     pub font_family: String,
@@ -165,7 +141,6 @@ pub struct Settings {
     pub remote: RemoteSettings,
     /// Disk cleanup categories and age limits (02_plan-cleanup.md §3).
     pub cleanup: crate::cleanup::CleanupSettings,
-    pub ai_tools: Vec<AiTool>,
 }
 
 /// The `[remote]` table (02_plan-remote.md, R28). Missing keys take their defaults.
@@ -260,12 +235,6 @@ impl Settings {
                 Ok(mut user_table) => {
                     carry_disk_floor(&mut user_table);
                     for (key, value) in user_table {
-                        // Legacy key: ai_presets is read as ai_tools.
-                        let key = if key == "ai_presets" {
-                            "ai_tools".to_string()
-                        } else {
-                            key
-                        };
                         if RETIRED_SETTINGS.contains(&key.as_str()) {
                             continue;
                         }
@@ -317,7 +286,7 @@ impl Settings {
     }
 
     /// The settings `/set` can change: every key of the built-in file with a single value
-    /// (lists such as `ai_tools` are edited in the file), in file order.
+    /// (tables such as `[remote]` are edited in the file), in file order.
     pub fn names() -> Vec<String> {
         // Read from the text, not a parsed table: the table does not keep the file's order.
         DEFAULT_SETTINGS
@@ -342,11 +311,7 @@ impl Settings {
     pub fn with_value(&self, key: &str, raw: &str) -> Result<Settings, String> {
         let raw = raw.trim();
         if !Settings::names().iter().any(|n| n == key) {
-            return Err(if key == "ai_tools" {
-                "ai_tools is a list: change it in settings.toml (/config)".to_string()
-            } else {
-                format!("unknown setting {key}")
-            });
+            return Err(format!("unknown setting {key}"));
         }
         if raw.is_empty() {
             return Err(format!("{key} needs a value"));
@@ -584,16 +549,6 @@ fn parse(table: toml::Table) -> Result<Settings, String> {
     if !(10..=90).contains(&s.terminal_width_percent) {
         return Err("terminal_width_percent must be between 10 and 90".into());
     }
-    if !(10..=90).contains(&s.ai_width_percent) {
-        return Err("ai_width_percent must be between 10 and 90".into());
-    }
-    let prompt = &s.ai_auto_switch_prompt;
-    if prompt.is_empty() || prompt.chars().count() > 200 || prompt.chars().any(char::is_control) {
-        return Err("ai_auto_switch_prompt must be one line of 1 to 200 characters".into());
-    }
-    if s.ai_auto_clear_context_left > 50 {
-        return Err("ai_auto_clear_context_left must be between 0 and 50".into());
-    }
     let family = &s.font_family;
     if family.chars().count() > 100 || family.chars().any(char::is_control) {
         return Err("font_family must be one line of at most 100 characters".into());
@@ -608,31 +563,7 @@ fn parse(table: toml::Table) -> Result<Settings, String> {
         return Err(INSTALL_DIR_RULE.into());
     }
     crate::cleanup::check(&s.cleanup)?;
-    for (i, t) in s.ai_tools.iter().enumerate() {
-        if !valid_tool_name(&t.name) {
-            return Err(format!(
-                "ai tool {:?}: a name is 1 to 32 of A-Z a-z 0-9 . _ - (letter or digit first)",
-                t.name
-            ));
-        }
-        if t.command.trim().is_empty() {
-            return Err(format!("ai tool {:?} has an empty command", t.name));
-        }
-        if s.ai_tools[..i].iter().any(|o| o.name == t.name) {
-            return Err(format!("ai tool {:?} is listed twice", t.name));
-        }
-    }
     Ok(s)
-}
-
-/// A tool name as `ai_tools` and a saved session hold it: shown in tab labels and matched on
-/// restore, so no spaces, control or direction characters (SEC-8).
-pub fn valid_tool_name(name: &str) -> bool {
-    let b = name.as_bytes();
-    (1..=32).contains(&b.len())
-        && b[0].is_ascii_alphanumeric()
-        && b.iter()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-'))
 }
 
 #[cfg(test)]
@@ -645,8 +576,7 @@ mod tests {
         assert_eq!(names[0], "tab_width");
         assert!(names.contains(&"theme".to_string()));
         assert!(names.contains(&"terminal_pass_nul".to_string()));
-        assert!(!names.contains(&"ai_tools".to_string()));
-        assert!(names.contains(&"ai_width_percent".to_string()));
+        assert!(!names.contains(&"remote".to_string()));
     }
 
     #[test]
@@ -680,7 +610,6 @@ mod tests {
             "tab_width must be between 1 and 16"
         );
         assert!(s.with_value("insert_spaces", "yes").is_err());
-        assert!(s.with_value("ai_tools", "[]").is_err());
         assert!(s.with_value("tab_width", "").is_err());
         // The original is untouched.
         assert_eq!(s, Settings::default());
@@ -731,14 +660,14 @@ mod language_tests {
     #[test]
     fn save_value_replaces_the_line_and_keeps_comments_and_tables() {
         let (_d, p) = user(
-            "# my settings\ntab_width = 2\nlanguage = \"en\" # was en\n\n[[ai_tools]]\nname = \"x\"\ncommand = \"x\"\n",
+            "# my settings\ntab_width = 2\nlanguage = \"en\" # was en\n\n[remote]\nhelper_download = false\n",
         );
         let s = Settings::default().with_value("language", "vi").unwrap();
         s.save_value(&p, "language").unwrap();
         let text = std::fs::read_to_string(&p).unwrap();
         assert_eq!(
             text,
-            "# my settings\ntab_width = 2\nlanguage = \"vi\" # was en\n\n[[ai_tools]]\nname = \"x\"\ncommand = \"x\"\n"
+            "# my settings\ntab_width = 2\nlanguage = \"vi\" # was en\n\n[remote]\nhelper_download = false\n"
         );
         assert_eq!(Settings::load(Some(&p)).0.language, UiLanguage::Vi);
     }
@@ -746,19 +675,19 @@ mod language_tests {
     #[test]
     fn save_value_adds_the_key_before_the_first_table() {
         let (_d, p) = user(
-            "# language = \"en\"\ntab_width = 2\n[[ai_tools]]\nname = \"x\"\ncommand = \"x\"\n",
+            "# language = \"en\"\ntab_width = 2\n[remote]\nhelper_download = false\n",
         );
         let s = Settings::default().with_value("language", "vi").unwrap();
         s.save_value(&p, "language").unwrap();
         let text = std::fs::read_to_string(&p).unwrap();
         assert_eq!(
             text,
-            "# language = \"en\"\ntab_width = 2\nlanguage = \"vi\"\n[[ai_tools]]\nname = \"x\"\ncommand = \"x\"\n"
+            "# language = \"en\"\ntab_width = 2\nlanguage = \"vi\"\n[remote]\nhelper_download = false\n"
         );
         let (loaded, w) = Settings::load(Some(&p));
         assert!(w.is_empty(), "{w:?}");
         assert_eq!(loaded.language, UiLanguage::Vi);
-        assert_eq!(loaded.ai_tools.len(), 1, "the table keeps its entry");
+        assert!(!loaded.remote.helper_download, "the table keeps its entry");
     }
 
     #[test]

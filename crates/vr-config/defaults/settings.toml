@@ -47,36 +47,6 @@ git_inline_blame = false
 # itself.
 prefer_newest_install = true
 
-# AI panel width in percent of the screen right of the explorer, 10..=90 (at least 30 columns;
-# the editor keeps 30). ctrl+f8 / ctrl+f9 in the focused panel and dragging its separator change
-# it for the session.
-ai_width_percent = 40
-
-# When an AI session hits its usage limit, move it to the next logged-in account of the same tool
-# and resume the conversation there.
-ai_auto_switch = true
-
-# One line typed into the resumed session after an automatic switch (1..=200 characters, no
-# control characters). An invalid value is reported and this default stays.
-ai_auto_switch_prompt = "Continue where you left off."
-
-# Every local claude session gets VR_IDE_HANDOFF, a file path. A one-line resume prompt written
-# there at a clean stop point makes vr-ide clear the session's context (`/clear`) once it is idle
-# and type that line back. "AI: Clear Context Now" does it at once.
-ai_auto_clear = true
-
-# At or under this percent of context left (claude's own indicator), an idle session is asked to
-# write its hand-off line; the clear follows once it did (0..=50, 0 never asks).
-ai_auto_clear_context_left = 15
-
-# A local claude session vr-ide starts may read, create and edit files in every folder of the
-# open workspace without asking (`--add-dir` per folder, Read and Edit allows in vr-ide's own
-# settings file for the session). It may write only in the folder it was started in, in the
-# folders the workspace lists at that moment and in vr-ide's state folder, never in vr-ide's
-# config folder; reads are never refused. Shell commands still ask, `.claude/` files always ask,
-# and SSH workspace sessions are never changed. false: claude asks as it does on its own.
-ai_edit_all_workspaces = true
-
 # Font of the window frontend (ignored by the terminal one). An empty family is the system
 # monospace font; a family that is not installed falls back to it with a warning. Size is in
 # points (6..=72), line_height a multiple of the font size (1.0..=2.0). An invalid value is
@@ -127,43 +97,3 @@ docker_age_days = 7
 target_age_days = 14
 node_modules_age_days = 30
 disk_floor_gb = 20
-
-# AI agent CLIs of the AI panel (f12, ctrl+f12, /ai <tool>); only the ones found on PATH are
-# offered. A user file that sets ai_tools replaces this whole list.
-#   command        a bare name looked up in the absolute PATH entries, or an absolute path;
-#                  started directly with its arguments, never through a shell
-#   args           passed on every start
-#   continue_args  added for "Continue last" (and when a restored or exited session starts again)
-#   resume_args    added for "Choose earlier": the tool shows its own list of conversations
-# A tool without continue_args and resume_args offers only "New". vr-ide never reads the
-# tools' own history files.
-# Legacy key: ai_presets is read as ai_tools; set only one of the two. Entries carried over
-# from ai_presets need continue_args / resume_args to offer Continue last / Choose earlier.
-[[ai_tools]]
-name = "claude"
-command = "claude"
-args = []
-continue_args = ["--continue"]
-resume_args = ["--resume"]
-
-[[ai_tools]]
-name = "codex"
-command = "codex"
-args = []
-continue_args = ["resume", "--last"]
-resume_args = ["resume"]
-
-[[ai_tools]]
-name = "gemini"
-command = "gemini"
-args = []
-
-[[ai_tools]]
-name = "aider"
-command = "aider"
-args = []
-
-[[ai_tools]]
-name = "cursor-agent"
-command = "cursor-agent"
-args = []

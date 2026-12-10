@@ -570,31 +570,16 @@ fn settings_defaults_and_override() {
     assert!(s.insert_spaces);
     assert_eq!(s.scrollback, 10_000);
     assert_eq!(s.terminal_height_percent, 40);
-    let names: Vec<&str> = s.ai_tools.iter().map(|p| p.name.as_str()).collect();
-    assert_eq!(
-        names,
-        ["claude", "codex", "gemini", "aider", "cursor-agent"]
-    );
-    assert_eq!(s.ai_tools[0].command, "claude");
-    assert_eq!(s.ai_tools[0].continue_args, ["--continue"]);
-    assert_eq!(s.ai_tools[0].resume_args, ["--resume"]);
-    assert_eq!(s.ai_tools[1].continue_args, ["resume", "--last"]);
-    assert_eq!(s.ai_tools[1].resume_args, ["resume"]);
-    assert!(s.ai_tools[2].continue_args.is_empty() && s.ai_tools[2].resume_args.is_empty());
-    assert_eq!(s.ai_width_percent, 40);
 
     let (_d, path) = write_user(
-        "tab_width = 2\nshow_hidden = false\nbogus = 1\ntheme = 7\n\n[[ai_tools]]\nname = \"aider\"\ncommand = \"aider\"\nargs = [\"--no-auto-commits\"]\n",
+        "tab_width = 2\nshow_hidden = false\nbogus = 1\ntheme = 7\n\n[remote]\nhelper_download = false\n",
     );
     let (s2, w2) = Settings::load(Some(&path));
     assert_eq!(s2.tab_width, 2);
     assert!(!s2.show_hidden);
     assert_eq!(s2.theme, s.theme, "bad value keeps the default");
     assert_eq!(s2.insert_spaces, s.insert_spaces);
-    assert_eq!(s2.ai_tools.len(), 1);
-    assert_eq!(s2.ai_tools[0].args, ["--no-auto-commits"]);
-    assert!(s2.ai_tools[0].continue_args.is_empty());
-    assert_eq!(w2.len(), 2, "{w2:?}");
+    assert!(!s2.remote.helper_download);
     assert!(
         w2.iter()
             .any(|w| matches!(w, ConfigWarning::UnknownSetting { key, .. } if key == "bogus"))
@@ -839,91 +824,37 @@ fn terminal_context_keeps_only_its_table() {
     );
 }
 
-/// `ai_tools` entries: a name the panel can show, a command, no repeats; an old user file's
-/// `ai_presets` list still applies as `ai_tools`.
+/// D-NOAI-5: an old user file with the retired AI settings and an `[ai]` keymap table loads
+/// without a warning and keeps its other settings.
 #[test]
-fn ai_tools_are_checked_and_ai_presets_still_read() {
+fn old_ai_settings_and_keymap_context_load_silently() {
     let (_d, path) = write_user(
-        "[[ai_presets]]\nname = \"claude\"\ncommand = \"/opt/claude/bin/claude\"\nargs = [\"--verbose\"]\n",
+        "tab_width = 2\nai_width_percent = 95\nai_auto_switch = false\nai_auto_switch_prompt = \"go\"\nai_auto_clear = true\nai_auto_clear_context_left = 99\nai_edit_all_workspaces = \"no\"\nshow_hidden = false\n\n[[ai_presets]]\nname = \"claude\"\ncommand = \"claude\"\n\n[[ai_tools]]\nname = \"\"\ncommand = \"x\"\n",
     );
     let (s, w) = Settings::load(Some(&path));
     assert!(w.is_empty(), "{w:?}");
-    assert_eq!(s.ai_tools.len(), 1);
-    assert_eq!(s.ai_tools[0].command, "/opt/claude/bin/claude");
-    assert!(s.ai_tools[0].continue_args.is_empty());
-    for bad in [
-        "[[ai_tools]]\nname = \"\"\ncommand = \"x\"\n",
-        "[[ai_tools]]\nname = \"a b\"\ncommand = \"x\"\n",
-        "[[ai_tools]]\nname = \"x\"\ncommand = \"\"\n",
-        "[[ai_tools]]\nname = \"x\"\ncommand = \"x\"\n[[ai_tools]]\nname = \"x\"\ncommand = \"y\"\n",
-        "ai_width_percent = 95\n",
-    ] {
-        let (_d, path) = write_user(bad);
-        let (s, w) = Settings::load(Some(&path));
-        assert_eq!(w.len(), 1, "{bad}: {w:?}");
-        assert_eq!(s, Settings::default(), "{bad}");
-    }
+    assert_eq!(s.tab_width, 2);
+    assert!(!s.show_hidden);
+    let text = vr_config::DEFAULT_SETTINGS;
+    assert!(!text.contains("ai_"), "no AI setting is left in the defaults");
+
+    let dir = tempfile::tempdir().unwrap();
+    let km_path = dir.path().join("keymap.toml");
+    fs::write(
+        &km_path,
+        "\"f11\" = { command = \"ai.new\", when = \"ai\" }\n\n[ai]\n\"f12\" = \"ai.toggle\"\n\n[editor]\n\"ctrl+9\" = \"edit.redo\"\n",
+    )
+    .unwrap();
+    let (km, w) = Keymap::load(Some(&km_path));
+    assert!(w.is_empty(), "{w:?}");
+    assert_eq!(
+        km.command_for_in(Context::Editor, &chord("ctrl+9")),
+        Some("edit.redo")
+    );
+    assert!(km.bindings().all(|(_, _, c)| !c.starts_with("ai.")));
+    assert!(Context::from_name("ai").is_none());
 }
 
-#[test]
-fn ai_auto_switch_defaults_and_override() {
-    let (s, w) = Settings::load(None);
-    assert!(w.is_empty(), "{w:?}");
-    assert!(s.ai_auto_switch);
-    assert_eq!(s.ai_auto_switch_prompt, "Continue where you left off.");
-
-    let (_d, path) = write_user("ai_auto_switch = false\nai_auto_switch_prompt = \"go on\"\n");
-    let (s, w) = Settings::load(Some(&path));
-    assert!(w.is_empty(), "{w:?}");
-    assert!(!s.ai_auto_switch);
-    assert_eq!(s.ai_auto_switch_prompt, "go on");
-
-    let too_long = "x".repeat(201);
-    let bad = [
-        "a\\u0007b".to_string(),
-        "two\\nlines".to_string(),
-        String::new(),
-        too_long,
-    ];
-    for prompt in bad {
-        let (_d, path) = write_user(&format!("ai_auto_switch_prompt = \"{prompt}\"\n"));
-        let (s, w) = Settings::load(Some(&path));
-        assert_eq!(s.ai_auto_switch_prompt, "Continue where you left off.");
-        assert!(
-            matches!(w.as_slice(), [ConfigWarning::InvalidValue { key, .. }] if key == "ai_auto_switch_prompt"),
-            "{prompt:?}: {w:?}"
-        );
-    }
-    let ok = "y".repeat(200);
-    let (_d, path) = write_user(&format!("ai_auto_switch_prompt = \"{ok}\"\n"));
-    let (s, w) = Settings::load(Some(&path));
-    assert!(w.is_empty(), "{w:?}");
-    assert_eq!(s.ai_auto_switch_prompt, ok);
-}
-
-#[test]
-fn ai_auto_clear_defaults_and_range() {
-    let (s, w) = Settings::load(None);
-    assert!(w.is_empty(), "{w:?}");
-    assert!(s.ai_auto_clear);
-    assert_eq!(s.ai_auto_clear_context_left, 15);
-
-    let (_d, path) = write_user("ai_auto_clear = false\nai_auto_clear_context_left = 0\n");
-    let (s, w) = Settings::load(Some(&path));
-    assert!(w.is_empty(), "{w:?}");
-    assert!(!s.ai_auto_clear);
-    assert_eq!(s.ai_auto_clear_context_left, 0);
-
-    for bad in ["51", "-1", "\"10\""] {
-        let (_d, path) = write_user(&format!("ai_auto_clear_context_left = {bad}\n"));
-        let (s, w) = Settings::load(Some(&path));
-        assert_eq!(s.ai_auto_clear_context_left, 15, "{bad}");
-        assert!(
-            matches!(w.as_slice(), [ConfigWarning::InvalidValue { key, .. }] if key == "ai_auto_clear_context_left"),
-            "{bad}: {w:?}"
-        );
-    }
-}
 
 /// D203: vr-ide has no away mode any more. Its old keys in a user's settings.toml are read
 /// without a warning, no setting of it is left in the defaults, and no key runs `ai.away` or the
@@ -944,29 +875,6 @@ fn the_retired_away_settings_and_key_are_gone() {
         assert!(km.keys_for(cmd).is_empty(), "{cmd}");
     }
     assert!(km.bindings().all(|(_, _, c)| c != "ai.away"));
-}
-
-/// P4-6 (D130): AI sessions may edit every open local workspace by default; off restores the
-/// prompts.
-#[test]
-fn ai_edit_all_workspaces_defaults_on() {
-    let (s, w) = Settings::load(None);
-    assert!(w.is_empty(), "{w:?}");
-    assert!(s.ai_edit_all_workspaces);
-    assert!(Settings::default().ai_edit_all_workspaces);
-
-    let (_d, path) = write_user("ai_edit_all_workspaces = false\n");
-    let (s, w) = Settings::load(Some(&path));
-    assert!(w.is_empty(), "{w:?}");
-    assert!(!s.ai_edit_all_workspaces);
-
-    let (_d, path) = write_user("ai_edit_all_workspaces = \"no\"\n");
-    let (s, w) = Settings::load(Some(&path));
-    assert!(s.ai_edit_all_workspaces, "a bad value keeps the default");
-    assert!(
-        matches!(w.as_slice(), [ConfigWarning::InvalidValue { key, .. }] if key == "ai_edit_all_workspaces"),
-        "{w:?}"
-    );
 }
 
 #[test]
