@@ -23,7 +23,6 @@ pub enum Where {
 use Where::{Any, LocalOnly, Placed};
 
 pub const REPLACE_FILES: Where = LocalOnly("Replace in files");
-const AI_CHANGES: Where = LocalOnly("AI change review");
 const WORKSPACE_FILE: Where = LocalOnly("Saving a workspace file");
 pub const RECENT_WORKSPACES: Where = LocalOnly("Opening a recent workspace");
 /// SEC-R8: the folder picker lists the local disk, so a remote window never opens it.
@@ -32,8 +31,6 @@ pub const LOCAL_FOLDER: Where = LocalOnly("Opening a local folder");
 /// `active_base`), whatever place is active: with the old remote window gone (AC-R19 was
 /// about that window) it runs from every place.
 const PLAIN_SSH: Where = Any;
-/// HU-0: the hand-off files are on the local disk; a server session is never typed into.
-const AI_CLEAR: Where = LocalOnly("Clearing an AI session's context");
 /// DC6 (02_plan-cleanup.md §3): the Disk Cleanup view scans and cleans this machine only (its
 /// docker, tool caches and LOCAL's build output); never while an SSH place is active.
 pub const DISK_CLEANUP: Where = LocalOnly("Disk Cleanup");
@@ -128,18 +125,6 @@ pub const COMMANDS: &[(&str, Where)] = &[
     // S15: acts on the command's SSH place (the active one, else the window's only one) and
     // vr-ide's own records of its target; no workspace path of any place is touched.
     ("remote.forget", Any),
-    ("ai.toggle", Placed),
-    ("ai.new", Placed),
-    ("ai.next", Any),
-    ("ai.prev", Any),
-    ("ai.grow", Any),
-    ("ai.shrink", Any),
-    ("ai.rename", Any),
-    ("ai.close", Any),
-    ("ai.clear_context", AI_CLEAR),
-    ("ai.changes", AI_CHANGES),
-    ("ai.keep", AI_CHANGES),
-    ("ai.revert", AI_CHANGES),
     ("cleanup.open", DISK_CLEANUP),
     // D-WS2-24: the welcome calendar card's view, held in memory; no workspace path.
     ("calendar.prev_month", Any),
@@ -167,7 +152,6 @@ pub const SLASH: &[(&str, Where)] = &[
     ("term right", Any),
     ("term bottom", Any),
     ("run", Placed),
-    ("ai", Placed),
     ("ssh", PLAIN_SSH),
     ("remote", Any),
     ("ws add", Placed),
@@ -189,30 +173,14 @@ pub const SLASH: &[(&str, Where)] = &[
     ("q!", Any),
 ];
 
-/// `/ai` actions on the local AI accounts (D36 Q4: a remote window uses the server's own login).
-const AI_ACCOUNTS: Where = LocalOnly("AI accounts, usage and switching");
-
 /// The rule of command `id`. A command with no row is refused in a remote window (the
 /// completeness test keeps that from happening).
 pub fn command(id: &str) -> Where {
     lookup(COMMANDS, id).unwrap_or(LocalOnly("This command"))
 }
 
-/// The rule of slash command `name` run with `arg`: `/ai usage`, `/ai autoswitch` and an
-/// `@account` word act on the local AI accounts.
-pub fn slash(name: &str, arg: &str) -> Where {
-    if name == "ai" {
-        let mut words = arg.split_whitespace();
-        match words.next().unwrap_or("") {
-            // A session name may start with `@`.
-            "rename" => {}
-            "usage" | "autoswitch" => return AI_ACCOUNTS,
-            tool if tool.starts_with('@') || words.any(|w| w.starts_with('@')) => {
-                return AI_ACCOUNTS;
-            }
-            _ => {}
-        }
-    }
+/// The rule of slash command `name` run with `_arg` (no command depends on its argument now).
+pub fn slash(name: &str, _arg: &str) -> Where {
     lookup(SLASH, name).unwrap_or(LocalOnly("This command"))
 }
 

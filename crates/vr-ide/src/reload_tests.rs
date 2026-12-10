@@ -17,7 +17,7 @@ use crate::app_tests::test_app;
 use crate::clipboard::MemoryClipboard;
 use crate::commands::CmdArgs;
 use crate::reload::{self, Foreground, Launcher, Mode, Plan};
-use crate::session::{self, AiSection, AiSession, ReloadSection, Session, TerminalCommand};
+use crate::session::{self, ReloadSection, Session, TerminalCommand};
 use crate::terminal_tests::{ctrl_backtick, draw, typ};
 use crate::workspace::Workspace;
 
@@ -62,7 +62,10 @@ fn good_answer() -> String {
 
 /// A shell script named `name` in `dir` that runs `body` (any arguments).
 fn probe_script(dir: &Path, name: &str, body: &str) -> PathBuf {
-    crate::ai_tests::script(dir, name, &format!("#!/bin/sh\n{body}\n"))
+    let p = dir.join(name);
+    std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
+    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    p
 }
 
 fn use_sh(app: &mut App) {
@@ -508,34 +511,28 @@ fn reload_types_the_recorded_command_into_its_tab_and_not_into_an_idle_shell() {
     crate::commands::terminal::shutdown(&mut app);
 }
 
-/// The AI section of a window that did not keep the session still reopens after its reload.
+/// A window that did not keep the session still restores its roots after its reload; an
+/// `[ai]` table in the reload file is ignored.
 #[test]
-fn reload_of_a_plain_window_reopens_its_ai_sessions() {
+fn reload_of_a_plain_window_restores_its_roots_and_ignores_an_ai_table() {
     let f = fx();
     let s = Session {
         roots: vec![f.project.clone()],
-        ai: AiSection {
-            shown: true,
-            width: None,
-            sessions: vec![AiSession {
-                tool: "claude".into(),
-                folder: f.project.clone(),
-                ..AiSession::default()
-            }],
-        },
         reload: Some(ReloadSection::default()),
         ..Session::default()
     };
     let pid = 4_000_000_001;
-    session::write_reload(&f.state.join(session::reload_file_name(pid)), &s).unwrap();
-    let mut app = reloaded_app(&f.state, pid);
+    let file = f.state.join(session::reload_file_name(pid));
+    session::write_reload(&file, &s).unwrap();
+    let mut body = std::fs::read_to_string(&file).unwrap();
+    body.push_str("[ai]\nshown = true\n[[ai.sessions]]\ntool = \"claude\"\n");
+    std::fs::write(&file, body).unwrap();
+    let app = reloaded_app(&f.state, pid);
     assert!(
         !session::keeps(&app),
         "a plain window never keeps the session"
     );
-    let ai = session::take_restored_ai(&mut app).expect("the AI section is handed out");
-    assert_eq!(ai.sessions.len(), 1);
-    assert_eq!(ai.sessions[0].tool, "claude");
+    assert!(!app.workspace.is_empty(), "the roots are restored");
 }
 
 #[test]

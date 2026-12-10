@@ -82,7 +82,7 @@ jobs:
         with:
           persist-credentials: false
 
-      # strace: vr-server's conn tests and vr-ide's remote AI tests trace the
+      # strace: vr-server's conn tests and vr-ide's remote tests trace the
       # helper to prove it opens no socket or FIFO (they fail without it).
       # desktop-file-utils: the menu entry test validates its file with it.
       # openssh-server: vr-remote's e2e_sshd starts a user-level /usr/sbin/sshd.
@@ -97,7 +97,7 @@ jobs:
         with:
           helper-tools: 'true'
 
-      # The end-to-end tests (vr-remote e2e_*, vr-git, vr-ide remote AI) run the
+      # The end-to-end tests (vr-remote e2e_*, vr-git, vr-ide remote tests) run the
       # real static helper from dist/server and fail without it, by design:
       # VR_REMOTE_E2E_SKIP is never set here.
       - name: Build the remote helper

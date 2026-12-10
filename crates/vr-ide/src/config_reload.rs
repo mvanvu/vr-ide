@@ -150,10 +150,6 @@ impl App {
                 changed.push(name);
             }
         }
-        if old.ai_tools != file.ai_tools {
-            next.ai_tools = file.ai_tools.clone();
-            changed.push("ai_tools".to_string());
-        }
         // `[remote]` is a table (vr-config checked install_dir per key); the next connect
         // reads it from the settings in use.
         if old.remote != file.remote {

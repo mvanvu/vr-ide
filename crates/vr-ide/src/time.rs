@@ -161,12 +161,6 @@ impl Zone {
             .map_or(0, |(_, off)| *off)
     }
 
-    /// The instant a local wall time names, with the offset in force then (summer time).
-    pub(crate) fn to_utc(&self, local: i64) -> i64 {
-        let guess = local - self.offset(local);
-        local - self.offset(guess)
-    }
-
     /// `shown` (a zone printed beside a time) is this zone.
     pub fn is(&self, shown: &str) -> bool {
         let norm = |n: &str| {

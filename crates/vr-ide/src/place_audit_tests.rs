@@ -80,7 +80,7 @@ fn other_meaning(rel: &str, pattern: &str) -> bool {
 
 /// Files (or folders, ending in `/`) beneath `src/` that keep vr-ide's own local state; they
 /// are exempt from the audit (plan: cli, main, desktop, detach (W1), config_reload, recovery,
-/// session, theme, ai/accounts, ai/login, ai/usage, ai/limits, ai/history, ssh/*, monitor,
+/// session, theme, ssh/*, monitor,
 /// place.rs).
 const LOCAL_STATE: &[&str] = &[
     "cli.rs",
@@ -96,25 +96,6 @@ const LOCAL_STATE: &[&str] = &[
     "session.rs",
     "theme.rs",
     "theme/",
-    "ai/accounts.rs",
-    "ai/login.rs",
-    "ai/usage.rs",
-    "ai/limits.rs",
-    "ai/history.rs",
-    // Local AI change capture (D8): its store under `state_dir()/ai/` and the walk of a local
-    // session's folder. Started only after `spawn`'s remote branch returned (R25: a server
-    // session has no capture), refused as `ai.changes` / `ai.keep` / `ai.revert` (LocalOnly);
-    // runtime check: the remote AI start in tests/remote_guard.rs leaves `changes` empty.
-    "ai/changes.rs",
-    // P4-6: the session roots files under `<state>/ai-usage/` (0600, private folder, opened
-    // without following links) and the hook, which runs in claude's process, never in a window.
-    // `for_session`, `local_roots` and `sync` return first in a remote window; runtime check:
-    // remote_ai_tests' `remote_ai_sessions_get_no_workspace_grant`.
-    "ai/roots.rs",
-    // HU-0: the hand-off files under `<state>/ai/handoff` (0700, owner-checked, opened without
-    // following links). `tick` returns first in a remote window, the place table refuses
-    // `ai.clear_context` there, and a server session gets no hand-off path.
-    "ai/auto_clear.rs",
     "ssh/",
     "monitor.rs",
     // The system zone file read for local clock times (`TZ`, `/etc/localtime`).
@@ -153,9 +134,6 @@ const LOCAL_STATE: &[&str] = &[
     // DC4: the tool caches size the folder each tool names (walk, canonicalize) and read the
     // user's `/proc` entries for the busy check. Reached only from a cleanup pass.
     "cleanup/cat/tools.rs",
-    // DC2: the team janitor works only on the window's LOCAL roots (`app.workspace`, never an
-    // SSH place, D153) inside team repos.
-    "cleanup/janitor.rs",
 ];
 
 /// A line whose `//` comment (never a string literal), or the comment block right above it,
@@ -193,16 +171,6 @@ fn marker_of(comment: &str) -> Option<&'static str> {
 /// row. Rows are `(file, marker, count)` in path then marker order; each task edits only the
 /// rows of its own files (the leader merges).
 const MARKED: &[(&str, &str, usize)] = &[
-    ("ai/mod.rs", "guarded", 2),
-    ("ai/mod.rs", "local-state", 2),
-    // S13b: `Root::on` hands a root of an SSH place back to that place (the session's folder).
-    ("ai/mod.rs", "own-place", 2),
-    ("ai/picker.rs", "local-state", 1),
-    // S13b: the folders of the picked place, started on that place.
-    ("ai/picker.rs", "own-place", 1),
-    ("ai/restore.rs", "guarded", 2),
-    ("ai/review.rs", "guarded", 1),
-    ("ai/spawn.rs", "guarded", 2),
     // S10a2: LOCAL's watcher is local-state, a tab's watch is its own place's (guarded, S13a),
     // the go-to-file index lists LOCAL's folders.
     ("app.rs", "guarded", 5),
@@ -254,7 +222,7 @@ const MARKED: &[(&str, &str, usize)] = &[
     // here (a server session or an ssh tab returns before), and `/proc` gives the foreground
     // program's folder and this machine's name.
     ("links.rs", "local", 7),
-    // FX-L1 (SEC-16): the accounts folder resolved once, so no clicked path inside it is
+    // FX-L1 (SEC-16): the private folder resolved once, so no clicked path inside it is
     // looked at.
     ("links.rs", "local-state", 1),
     // D-WS2-25: vr-ide's own install candidates (the running binary's path, the cargo and the
@@ -1145,7 +1113,7 @@ fn place_audit_scanner_finds_every_pattern() {
 #[test]
 fn place_audit_reload_counts_everywhere() {
     let src = "if let Err(e) = s.reload() {}\n";
-    assert_eq!(scan_in("ai/mod.rs", src).len(), 1);
+    assert_eq!(scan_in("commands/file.rs", src).len(), 1);
     assert_eq!(scan_in("app.rs", src).len(), 1);
     // The explorer's `reload(dir)` takes a folder and lists it through the window's fs.
     assert!(scan_in("commands/explorer.rs", "ex.reload(&d);\n").is_empty());
@@ -1213,8 +1181,8 @@ fn place_audit_classifies_test_and_local_state_files() {
     assert!(!is_test_file("app.rs"));
     assert!(is_local_state("ssh/config.rs"));
     assert!(is_local_state("theme/ansi.rs"));
-    assert!(is_local_state("ai/history.rs"));
-    assert!(!is_local_state("ai/spawn.rs"));
+    assert!(is_local_state("cleanup/mod.rs"));
+    assert!(!is_local_state("commands/terminal.rs"));
     assert!(!is_local_state("sessions.rs"));
 }
 

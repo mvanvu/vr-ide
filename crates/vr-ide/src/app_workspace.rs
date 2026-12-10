@@ -68,9 +68,6 @@ pub struct WsJob {
     /// The answer, kept while a dialog or the palette is open (applying it then would
     /// replace what the user is doing).
     held: Option<JobDone>,
-    /// A server Add Folder: the server path asked for, so the path the helper resolved can be
-    /// matched to it when the answer comes late (an AI add waiting for its folder).
-    asked: Option<PathBuf>,
     /// The SSH place whose section a server folder job adds to (`replace`: the folder becomes
     /// the place's only one, Open); `None` for LOCAL's own jobs.
     server: Option<(PlaceId, bool)>,
@@ -108,23 +105,14 @@ impl App {
         self.explorer.menu = None;
         let home = crate::session::home_dir().unwrap_or_else(|| PathBuf::from("/"));
         let start = start_dir(&home, self.active_root().and_then(|r| r.local_path()));
-        // Nothing in the AI accounts folder is listed, not even names (SEC-16).
-        let state = self
-            .state_dir
-            .clone()
-            .unwrap_or_else(vr_config::state_dir);
-        let private = vec![crate::ai::accounts::accounts_dir(&state)];
-        let picker = FolderPicker::new(&start, &home, private).titled(title);
+        let picker = FolderPicker::new(&start, &home, Vec::new()).titled(title);
         self.show_folder_picker(picker, why);
     }
 
     /// Shows `picker` as the modal folder picker popup (the palette and the explorer menu
     /// close); `why` says what the pick does.
     pub(crate) fn show_folder_picker(&mut self, picker: FolderPicker, why: PickFor) {
-        let adds = matches!(
-            why,
-            PickFor::AddWorkspace | PickFor::AddFolder(_) | PickFor::AiAddFolder { .. }
-        );
+        let adds = matches!(why, PickFor::AddWorkspace | PickFor::AddFolder(_));
         let picker = picker.adding(adds);
         commands::palette::close(self);
         self.explorer.menu = None;
@@ -162,13 +150,6 @@ impl App {
                 if let Some(e) = self.add_root_checked(&path).and_then(Result::err) {
                     self.error(self.tf("ws.add_failed", &[("error", &e.message(self.lang()))]));
                 }
-            }
-            PickFor::AiAddFolder {
-                tool,
-                account,
-                place,
-            } => {
-                crate::ai::add_folder_picked(self, place, tool, account, path);
             }
             PickFor::AddFolder(place) => {
                 if let Some(Err(e)) = self.add_server_root(place, &path, false) {
@@ -221,7 +202,6 @@ impl App {
                     what,
                     rx,
                     held: None,
-                    asked: None,
                     server: None,
                 });
                 None
@@ -254,23 +234,18 @@ impl App {
         if busy {
             return;
         }
-        let Some((done, asked, server)) = self
+        let Some((done, server)) = self
             .ws_job
             .take()
-            .and_then(|j| j.held.map(|d| (d, j.asked, j.server)))
+            .and_then(|j| j.held.map(|d| (d, j.server)))
         else {
             return;
         };
         let result = match done {
-            JobDone::Add(r) => {
-                if let (Some(asked), Ok(real)) = (&asked, &r) {
-                    crate::ai::folder_resolved(self, asked, real);
-                }
-                match server {
-                    Some((place, replace)) => self.finish_server_add(place, r, replace).map(|_| ()),
-                    None => self.finish_add(r).map(|_| ()),
-                }
-            }
+            JobDone::Add(r) => match server {
+                Some((place, replace)) => self.finish_server_add(place, r, replace).map(|_| ()),
+                None => self.finish_add(r).map(|_| ()),
+            },
             JobDone::Open(r) => self.finish_open(r),
             JobDone::AddAll(r) => self.finish_add_all(r),
         };
@@ -283,7 +258,7 @@ impl App {
     /// Add Folder as the user asks for it: the checks that stat run off the UI thread.
     /// `None` while they still run (the result comes as a notice).
     pub fn add_root_checked(&mut self, path: &Path) -> Option<Result<RootId, WorkspaceError>> {
-        // No add path may take the accounts folder in (SEC-16): the picker does not list it,
+        // No add path may take a private folder in (SEC-16): the picker does not list it,
         // but a typed path can name it.
         if crate::commands::slash::in_accounts(self, path) {
             return Some(Err(WorkspaceError::Private(path.to_path_buf())));
@@ -336,18 +311,12 @@ impl App {
             // Still checked: the late answer is matched to this path and this place
             // (`drain_ws_job`).
             if let Some(job) = &mut self.ws_job {
-                job.asked = Some(path.to_path_buf());
                 job.server = Some((place, replace));
             }
             return None;
         };
         match done {
-            JobDone::Add(r) => {
-                if let Ok(real) = &r {
-                    crate::ai::folder_resolved(self, path, real);
-                }
-                self.finish_server_add(place, r, replace).transpose()
-            }
+            JobDone::Add(r) => self.finish_server_add(place, r, replace).transpose(),
             JobDone::Open(_) | JobDone::AddAll(_) => None,
         }
     }
@@ -356,7 +325,7 @@ impl App {
     /// as its only folder). Compared with the place's stored folders only; a folder nested in
     /// (or holding) one of them, or already there, is refused with one notice (no Replace
     /// question for a section). Server-named text is made safe to show (SEC-R10). Then the
-    /// section, its watches and its git follow, and an AI add waiting for the folder starts.
+    /// section, its watches and its git follow.
     fn finish_server_add(
         &mut self,
         place: PlaceId,
@@ -397,18 +366,17 @@ impl App {
     }
 
     /// An SSH place's folders changed: its section is listed again, its folders are watched on
-    /// the server, its git follows them and an AI add waiting for one of them starts.
+    /// the server, its git follows them.
     pub(crate) fn place_roots_changed(&mut self) {
         commands::explorer::sync_places(self);
         self.ensure_place_watches();
         self.sync_explorer_watches();
         crate::git::roots_changed(self);
-        crate::ai::roots_changed(self);
         self.dirty = true;
     }
 
     /// Adds the checked folder as one more root (D-WS2-1): nothing is replaced or closed, so
-    /// every open tab, terminal and AI session keeps its folder. A folder nested in (or
+    /// every open tab and terminal keeps its folder. A folder nested in (or
     /// holding) a root is refused with the error naming that root (D-WS2-2), never asked
     /// about: replacing the root would move the sessions running in it.
     fn finish_add(
@@ -456,8 +424,8 @@ impl App {
 
     /// The welcome screen's recent workspace row (D-WS2-1): the entry's `.vr-workspace` file
     /// or folders are read off the UI thread like [`App::open_workspace_from`], then added to
-    /// the open roots ([`App::finish_add_all`]). Nothing asks and nothing closes: terminals and
-    /// AI sessions keep the folders they run in.
+    /// the open roots ([`App::finish_add_all`]). Nothing asks and nothing closes;
+    /// terminals keep the folders they run in.
     pub fn add_recent_workspace(
         &mut self,
         entry: &vr_config::RecentWorkspace,
@@ -592,7 +560,7 @@ impl App {
     pub fn open_folder_or_workspace(&mut self, file: LocalPath) -> Result<(), WorkspaceError> {
         // LOCAL's folders only: an SSH place's Open goes through its own server picker
         // (`PickFor::OpenServerFolder`).
-        // The picker does not list the accounts folder; typing its path must not open it (SEC-16).
+        // The picker does not list a private folder; typing its path must not open it (SEC-16).
         if crate::commands::slash::in_accounts(self, file.as_path()) {
             return Err(WorkspaceError::Private(file.as_path().to_path_buf()));
         }
@@ -690,10 +658,10 @@ impl App {
     }
 
     /// Replaces the roots with `ws`. Two questions come first, each only when it applies:
-    /// open terminals and AI sessions (Continue / Cancel; they run in the old folders and
+    /// open terminals (Continue / Cancel; they run in the old folders and
     /// close with the switch), then the unsaved-files question quit asks (Save all / Discard /
     /// Cancel). The first only asks; nothing closes before the last answer, so Cancel at
-    /// either step leaves everything as it was. Every tab, terminal and AI session is closed.
+    /// either step leaves everything as it was. Every tab and terminal is closed.
     /// Refused while a project replace writes files.
     pub fn open_workspace(&mut self, ws: Workspace) {
         if !self.replace_allows_switch(self.t("ws.open_title")) {
@@ -715,40 +683,22 @@ impl App {
         self.open_workspace_closing_sessions(ws);
     }
 
-    /// "Switching workspace closes 2 terminals and 1 AI session." for every terminal tab and
-    /// AI session open, running or exited (an exited one still shows the old folder's output);
-    /// `None` when there is none.
+    /// "Switching workspace closes 2 terminals." for every terminal tab open, running or exited
+    /// (an exited one still shows the old folder's output); `None` when there is none.
     fn sessions_closing_message(&self) -> Option<String> {
-        let parts: Vec<String> = [
-            match self.terminal.tabs.len() {
-                0 => None,
-                n => Some(crate::i18n::pick(
-                    n,
-                    self.tf("ws.count_terminal_one", &[("n", &n)]),
-                    self.tf("ws.count_terminal_other", &[("n", &n)]),
-                )),
-            },
-            match self.ai.sessions.len() {
-                0 => None,
-                n => Some(crate::i18n::pick(
-                    n,
-                    self.tf("ws.count_ai_one", &[("n", &n)]),
-                    self.tf("ws.count_ai_other", &[("n", &n)]),
-                )),
-            },
-        ]
-        .into_iter()
-        .flatten()
-        .collect();
-        (!parts.is_empty()).then(|| {
-            self.tf(
-                "ws.switching_closes",
-                &[("parts", &parts.join(self.t("ws.and")))],
-            )
-        })
+        let n = self.terminal.tabs.len();
+        if n == 0 {
+            return None;
+        }
+        let parts = crate::i18n::pick(
+            n,
+            self.tf("ws.count_terminal_one", &[("n", &n)]),
+            self.tf("ws.count_terminal_other", &[("n", &n)]),
+        );
+        Some(self.tf("ws.switching_closes", &[("parts", &parts)]))
     }
 
-    /// [`App::open_workspace`] once the terminals and AI sessions may close (Continue, or none
+    /// [`App::open_workspace`] once the terminals may close (Continue, or none
     /// open): the unsaved-files question, then the switch.
     pub(crate) fn open_workspace_closing_sessions(&mut self, ws: Workspace) {
         if !self.replace_allows_switch(self.t("ws.open_title")) {
@@ -949,7 +899,6 @@ impl App {
         // Branches and missing marks of new roots come with the next monitor sample.
         let paths = self.workspace.local_paths();
         self.root_info.retain(|i| paths.contains(&i.path));
-        crate::ai::roots_changed(self);
         self.dirty = true;
     }
 
@@ -968,19 +917,9 @@ impl App {
         self.remember_workspace();
     }
 
-    /// Closes every terminal and AI session through their own close paths (process groups
-    /// hung up off the UI thread; a session's account hold, change tracker and store go with
-    /// it) and hides both panels. The AI picker is dropped too: it names a folder of the old
-    /// workspace. The session store's next save holds none of them.
+    /// Closes every terminal through its own close path (process groups hung up off the UI
+    /// thread) and hides the panel. The session store's next save holds none of them.
     pub(crate) fn close_sessions(&mut self) {
-        // Hidden first: closing the last session of a shown panel would build the empty
-        // state on the old folder.
-        crate::ai::hide(self);
-        for i in (0..self.ai.sessions.len()).rev() {
-            crate::ai::close(self, i);
-        }
-        self.ai.picker = None;
-        self.ai.active = 0;
         // The last one hides the panel.
         for i in (0..self.terminal.tabs.len()).rev() {
             commands::terminal::close_tab(self, i);

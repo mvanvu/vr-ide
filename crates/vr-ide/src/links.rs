@@ -1,4 +1,4 @@
-//! Ctrl+click on a link in a terminal tab or an AI session (D-WS2-4). A plain click keeps its
+//! Ctrl+click on a link in a terminal tab (D-WS2-4). A plain click keeps its
 //! old meaning (selection, or the program's own mouse); a ctrl+left press on a link opens it and
 //! neither half of that click reaches the program.
 //!
@@ -13,8 +13,7 @@
 //!   machine; relative paths start in the folder of the foreground program of the terminal (the
 //!   shell, or the program it runs); a session on an SSH place, a terminal running an ssh session, or a
 //!   terminal whose foreground program is a remote login (`ssh`, `mosh`, ...) never opens a path
-//!   locally (AC-L3, AC-L4); nothing inside the AI accounts folder is looked at, underlined or
-//!   opened, whatever folder the pane has (SEC-16).
+//!   locally (AC-L3, AC-L4).
 //!
 //! With ctrl held, the link under the pointer is underlined (AC-L5), and an OSC 8 link whose
 //! target is not its visible text shows the target over the grid's edge row (the scheme and host
@@ -39,13 +38,11 @@ use vr_term::{Grid, LinkSpan, LinkTarget};
 use crate::app::App;
 use crate::commands::registry::CmdArgs;
 
-/// The two kinds of terminal view a link can be clicked in.
+/// The kind of terminal view a link can be clicked in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Pane {
     /// The active tab of the terminal panel.
     Terminal,
-    /// The active AI session.
-    Ai,
 }
 
 /// Link state of the window (`App.links`).
@@ -62,7 +59,6 @@ pub struct Links {
     /// Where each pane's grid cells were drawn in the last frame (`None`: not drawn): a
     /// modifier-only pointer update finds its pane here.
     term_grid: Cell<Option<Rect>>,
-    ai_grid: Cell<Option<Rect>>,
 }
 
 impl Links {
@@ -74,7 +70,6 @@ impl Links {
     fn grid_cell(&self, pane: Pane) -> &Cell<Option<Rect>> {
         match pane {
             Pane::Terminal => &self.term_grid,
-            Pane::Ai => &self.ai_grid,
         }
     }
 }
@@ -267,7 +262,6 @@ pub(crate) fn underline(
 /// Before a frame is drawn: no pane grid and no target line is known yet.
 pub(crate) fn frame_start(links: &Links) {
     links.term_grid.set(None);
-    links.ai_grid.set(None);
     if let Some(h) = &links.hover {
         h.line.borrow_mut().take();
     }
@@ -298,25 +292,22 @@ pub(crate) fn modifiers_only(ev: &MouseEvent) -> bool {
 }
 
 /// A modifier-only pointer update: with ctrl now held, the link under the pointer in the
-/// terminal or AI grid drawn there is hovered again; otherwise (and under a modal popup or a
+/// terminal grid drawn there is hovered again; otherwise (and under a modal popup or a
 /// menu) nothing is. `App::route_mouse` already moved the old hover away and stops after this.
 pub(crate) fn follow_modifiers(app: &mut App, ev: &MouseEvent) {
     let covered = app.dialog.is_some()
         || app.folder_picker.is_some()
         || app.palette.is_some()
-        || app.explorer.menu.is_some()
-        || app.ai.menu.is_some();
+        || app.explorer.menu.is_some();
     if covered || !ev.modifiers.contains(KeyModifiers::CONTROL) {
         return;
     }
     let at = Position::new(ev.column, ev.row);
-    for pane in [Pane::Terminal, Pane::Ai] {
-        if let Some(r) = app.links.grid_rect(pane)
-            && r.contains(at)
-        {
-            app.links.hover = hit(app, pane, ev, r).map(|(_, h)| h);
-            return;
-        }
+    let pane = Pane::Terminal;
+    if let Some(r) = app.links.grid_rect(pane)
+        && r.contains(at)
+    {
+        app.links.hover = hit(app, pane, ev, r).map(|(_, h)| h);
     }
 }
 
@@ -440,7 +431,6 @@ fn hit(app: &App, pane: Pane, ev: &MouseEvent, area: Rect) -> Option<(Open, Hove
 fn grid_of(app: &App, pane: Pane) -> Option<&Grid> {
     match pane {
         Pane::Terminal => app.terminal.active_tab().map(|t| &t.grid),
-        Pane::Ai => app.ai.active_session().map(|s| &s.tab.grid),
     }
 }
 
@@ -457,24 +447,6 @@ fn span_text(grid: &Grid, s: &LinkSpan) -> String {
 pub(crate) struct Local {
     pub(crate) base: PathBuf,
     pub(crate) roots: Vec<PathBuf>,
-    /// The AI accounts folder as written and as resolved: no path under it is looked at, even
-    /// under a root that holds it (`$HOME`) (SEC-16).
-    pub(crate) accounts: Vec<PathBuf>,
-}
-
-/// The accounts folder of the window's state folder (the one `slash::in_accounts` guards), as
-/// written and, when it exists, as resolved.
-fn accounts_of(app: &App) -> Vec<PathBuf> {
-    let state = app
-        .state_dir
-        .clone()
-        .unwrap_or_else(vr_config::state_dir);
-    let dir = lexical(&crate::ai::accounts::accounts_dir(&state));
-    // place: local-state (vr-ide's own accounts folder, resolved, never entered)
-    let real = dir.canonicalize().ok();
-    let mut out = vec![dir];
-    out.extend(real);
-    out
 }
 
 fn local_of(app: &App, pane: Pane) -> Option<Local> {
@@ -506,22 +478,7 @@ fn local_of(app: &App, pane: Pane) -> Option<Local> {
                     .or_else(|| tab.cwd.clone())
                     .or_else(|| roots.first().cloned())?,
             };
-            Some(Local {
-                base,
-                roots,
-                accounts: accounts_of(app),
-            })
-        }
-        Pane::Ai => {
-            let s = app.ai.active_session()?;
-            if !s.tab.place().is_local() || s.tab.ssh.is_some() {
-                return None;
-            }
-            Some(Local {
-                base: s.root.clone(),
-                roots: vec![s.root.clone()],
-                accounts: accounts_of(app),
-            })
+            Some(Local { base, roots })
         }
     }
 }
@@ -650,7 +607,7 @@ fn percent_decode(s: &str) -> Option<Vec<u8>> {
 }
 
 /// `raw` (relative to `local.base` unless absolute) when it is an existing regular file whose
-/// real path is under the real path of one of `local.roots` and not in the accounts folder.
+/// real path is under the real path of one of `local.roots`.
 /// Returns the path as written, cleaned of `.` and `..`, when that names the same file, else
 /// the real path: what opens is always the file that was checked. `~` is not expanded.
 pub(crate) fn local_file(raw: &Path, local: &Local) -> Option<PathBuf> {
@@ -662,18 +619,9 @@ pub(crate) fn local_file(raw: &Path, local: &Local) -> Option<PathBuf> {
     } else {
         local.base.join(raw)
     };
-    let private = |p: &Path| local.accounts.iter().any(|a| p.starts_with(a));
-    // A path written into the accounts folder is refused before the disk is asked anything.
     let clean = lexical(&joined);
-    if private(&clean) {
-        return None;
-    }
     // place: local (only a pane whose program runs here has a `Local`)
     let real = std::fs::canonicalize(&joined).ok()?;
-    // A link or `..` that leads into it: refused before the file itself is looked at.
-    if private(&real) {
-        return None;
-    }
     // place: local (the file just resolved on this disk)
     if !std::fs::metadata(&real).ok()?.is_file() {
         return None;
@@ -771,6 +719,7 @@ pub(crate) fn take_opened() -> Vec<String> {
 }
 
 /// The system opener.
+#[cfg(not(test))]
 pub(crate) const OPENER: &str = if cfg!(target_os = "macos") {
     "open"
 } else {

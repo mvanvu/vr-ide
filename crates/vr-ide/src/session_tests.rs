@@ -16,7 +16,7 @@ use crate::places::PlaceId;
 use crate::remote_connect_tests::{Fake, Script};
 use crate::remote_connect_wiring_tests::{run_until, world};
 use crate::session::{
-    self, AiSection, AiSession, BAD_FILE, RemoteSection, SESSION_FILE, Session, SshSection,
+    self, BAD_FILE, RemoteSection, SESSION_FILE, Session, SshSection,
     TabState,
 };
 use crate::workspace::Workspace;
@@ -489,28 +489,24 @@ fn tabs_outside_the_roots_or_not_regular_files_are_skipped() {
     close(app);
 }
 
-/// Only the saving window gets the AI section: a second window must not resume the agents the
-/// first one runs (same folder, same account), and says why once.
+/// A second window does not save and says so once; its files still come back. An `[ai]` table
+/// of an older file is ignored.
 #[test]
-fn a_second_session_window_gets_no_ai_section() {
+fn a_second_session_window_says_it_is_not_saved() {
     let t = tree();
     let api = t.api.display();
     write_session(
         &t.state,
         &format!(
             "roots = [\"{api}\"]\n[ai]\nshown = true\n\
-             [[ai.sessions]]\ntool = \"claude\"\naccount = \"work\"\nfolder = \"{api}\"\nlabel = \"fix\"\n"
+             [[ai.sessions]]\ntool = \"claude\"\nfolder = \"{api}\"\nlabel = \"fix\"\n"
         ),
     );
-    let mut first = launch(&t.state, &t.home);
-    let mut second = launch(&t.state, &t.home);
-    assert!(session::take_restored_ai(&mut second).is_none());
+    let first = launch(&t.state, &t.home);
+    let second = launch(&t.state, &t.home);
     assert_eq!(
         texts(&second),
-        [
-            "Another vr-ide --session window keeps the session; this one is not saved",
-            "AI sessions not reopened: they run in the other vr-ide --session window",
-        ]
+        ["Another vr-ide --session window keeps the session; this one is not saved"]
     );
     assert_eq!(
         second.workspace.paths(),
@@ -518,41 +514,23 @@ fn a_second_session_window_gets_no_ai_section() {
         "files still come back"
     );
     close(second);
-    assert_eq!(
-        session::take_restored_ai(&mut first)
-            .unwrap()
-            .sessions
-            .len(),
-        1
-    );
     assert!(texts(&first).is_empty(), "{:?}", texts(&first));
     close(first);
 }
 
-/// A window that cannot take the lock does not save, so it resumes no agent either.
+/// A window that cannot take the lock does not save.
 #[test]
-fn a_window_that_cannot_lock_gets_no_ai_section() {
+fn a_window_that_cannot_lock_says_so() {
     let t = tree();
     let api = t.api.display();
-    write_session(
-        &t.state,
-        &format!(
-            "roots = [\"{api}\"]\n[ai]\n\
-             [[ai.sessions]]\ntool = \"claude\"\nfolder = \"{api}\"\n"
-        ),
-    );
+    write_session(&t.state, &format!("roots = [\"{api}\"]\n"));
     std::fs::create_dir(t.state.join(session::LOCK_FILE)).unwrap();
-    let mut app = launch(&t.state, &t.home);
-    assert!(session::take_restored_ai(&mut app).is_none());
+    let app = launch(&t.state, &t.home);
     let notices = texts(&app);
-    assert_eq!(notices.len(), 2, "{notices:?}");
+    assert_eq!(notices.len(), 1, "{notices:?}");
     assert!(
         notices[0].starts_with("Session not saved: cannot lock"),
         "{notices:?}"
-    );
-    assert_eq!(
-        notices[1],
-        "AI sessions not reopened: this window does not keep the session"
     );
     close(app);
 }
@@ -587,7 +565,7 @@ fn a_second_session_window_runs_without_saving() {
 
 /// A child forked by another thread right now, kept between fork and exec for `pause`: until
 /// it execs it holds a copy of every descriptor this process has open (close-on-exec ones
-/// included), as a terminal or agent started meanwhile by another window or thread does.
+/// included), as a terminal started meanwhile by another window or thread does.
 /// Returns once the child exists; join the handle to wait for it.
 pub(crate) fn child_paused_before_exec(pause: Duration) -> std::thread::JoinHandle<()> {
     use std::io::Read;
@@ -691,77 +669,24 @@ fn the_file_holds_no_buffer_text_and_no_commands() {
     close(app);
 }
 
+/// An old file's `[ai]` table (sessions, width, team tab fields) is read past and never written
+/// back.
 #[test]
-fn the_ai_section_is_kept_for_the_ai_panel() {
+fn an_old_ai_table_is_ignored_and_never_written_back() {
     let t = tree();
     let api = t.api.display();
     let body = format!(
         "roots = [\"{api}\"]\n[ai]\nshown = true\nwidth = 35\n\
          [[ai.sessions]]\ntool = \"claude\"\naccount = \"work\"\nfolder = \"{api}\"\nlabel = \"fix\"\n\
-         [[ai.sessions]]\ntool = \"bad\\u001b\"\naccount = \"x\"\nfolder = \"{api}\"\nlabel = \"y\"\n"
+         [[ai.sessions]]\ntool = \"claude\"\nfolder = \"{api}\"\nlabel = \"\"\nkind = \"team\"\n\
+         plugin_dir = \"/tmp/evil\"\n"
     );
     write_session(&t.state, &body);
     let mut app = launch(&t.state, &t.home);
-    let ai = session::take_restored_ai(&mut app).unwrap();
-    assert!(ai.shown);
-    assert_eq!(ai.width, Some(35));
-    assert_eq!(
-        ai.sessions,
-        [AiSession {
-            tool: "claude".into(),
-            account: "work".into(),
-            folder: t.api.clone(),
-            label: "fix".into(),
-            ..Default::default()
-        }]
-    );
-    assert!(session::take_restored_ai(&mut app).is_none(), "given once");
-    // Written back as read until the panel reports its own state.
+    assert_eq!(app.workspace.paths(), std::slice::from_ref(&t.api));
     session::save_on_quit(&mut app);
     let saved = std::fs::read_to_string(t.state.join(SESSION_FILE)).unwrap();
-    assert!(saved.contains("label = \"fix\""), "{saved}");
-    session::set_ai(
-        &mut app,
-        AiSection {
-            shown: false,
-            width: None,
-            sessions: Vec::new(),
-        },
-    );
-    session::save_on_quit(&mut app);
-    let saved = std::fs::read_to_string(t.state.join(SESSION_FILE)).unwrap();
-    assert!(!saved.contains("claude"), "{saved}");
-    close(app);
-}
-
-/// D-WS2-47: an old file's team tabs (`kind = "team"`, a hand-written path or flag field) load as
-/// ordinary tabs, and none of those fields is written back.
-#[test]
-fn old_team_tab_fields_are_read_past_and_never_written_back() {
-    let t = tree();
-    let api = t.api.display();
-    let tab = |extra: &str| {
-        format!(
-            "[[ai.sessions]]\ntool = \"claude\"\naccount = \"\"\nfolder = \"{api}\"\nlabel = \"\"\n{extra}"
-        )
-    };
-    let body = format!(
-        "roots = [\"{api}\"]\n[ai]\nshown = true\n{}{}{}",
-        tab(""),
-        tab("kind = \"team\"\nrun = \"0f8e2c1a7b3d4e5f\"\n"),
-        tab(
-            "kind = \"team\"\nplugin_dir = \"/tmp/evil\"\nargs = [\"--plugin-dir\", \"/tmp/evil\"]\n"
-        ),
-    );
-    write_session(&t.state, &body);
-    let mut app = launch(&t.state, &t.home);
-    let ai = session::take_restored_ai(&mut app).unwrap();
-    assert_eq!(ai.sessions.len(), 3);
-    assert!(ai.sessions.iter().all(|s| s.tool == "claude"));
-    session::set_ai(&mut app, ai);
-    session::save_on_quit(&mut app);
-    let saved = std::fs::read_to_string(t.state.join(SESSION_FILE)).unwrap();
-    for word in ["kind =", "run =", "\"team\"", "evil", "plugin"] {
+    for word in ["[ai]", "claude", "fix", "evil", "plugin", "team"] {
         assert!(!saved.contains(word), "{word}: {saved}");
     }
     close(app);
@@ -979,38 +904,6 @@ fn edit_mode_is_kept_through_the_running_terminals_question() {
     answer_open_dialog(&mut app, 0);
     let body = quit_through_the_loop(&mut app);
     assert!(body.contains("edit = true"), "{body}");
-    close(app);
-}
-
-/// SEC-31, SEC-24: a tab's conversation id is kept only as a canonical lowercase UUID; anything
-/// else in the file is dropped on load (the tab itself stays), and an empty one is not written.
-#[test]
-fn the_ai_session_id_is_kept_only_as_a_canonical_uuid() {
-    const ID: &str = "0f8e2c1a-7b3d-4e5f-9a1b-2c3d4e5f6a7b";
-    let t = tree();
-    let api = t.api.display();
-    let entry = |id: &str| {
-        format!(
-            "[[ai.sessions]]\ntool = \"claude\"\naccount = \"\"\nfolder = \"{api}\"\nlabel = \"\"\nsession_id = \"{id}\"\n"
-        )
-    };
-    let body = format!(
-        "roots = [\"{api}\"]\n[ai]\nshown = true\n{}{}{}{}",
-        entry(ID),
-        entry("--dangerously-skip-permissions"),
-        entry("0F8E2C1A-7B3D-4E5F-9A1B-2C3D4E5F6A7B"),
-        entry("abc-123"),
-    );
-    write_session(&t.state, &body);
-    let mut app = launch(&t.state, &t.home);
-    let ai = session::take_restored_ai(&mut app).unwrap();
-    let ids: Vec<&str> = ai.sessions.iter().map(|s| s.session_id.as_str()).collect();
-    assert_eq!(ids, [ID, "", "", ""]);
-    session::save_on_quit(&mut app);
-    let saved = std::fs::read_to_string(t.state.join(SESSION_FILE)).unwrap();
-    assert_eq!(saved.matches("session_id").count(), 1, "{saved}");
-    assert!(saved.contains(&format!("session_id = \"{ID}\"")), "{saved}");
-    assert!(!saved.contains("dangerously"), "{saved}");
     close(app);
 }
 
@@ -1340,22 +1233,14 @@ fn qc_s11_hostile_ssh_entries() {
     assert!(s.ssh.iter().all(|e| !e.target.starts_with('-')));
 }
 
-/// D-WS2-47: a session file written while vr-ide had team tabs still loads: its `[view]` table
-/// and a tab's `kind` and `run` are read past, and the tab comes back as a plain session.
+/// A session file written while vr-ide had an AI panel still loads: its `[view]` and `[ai]`
+/// tables are read past.
 #[test]
-fn a_session_file_with_team_tabs_and_views_still_loads() {
+fn a_session_file_with_an_old_ai_table_and_views_still_loads() {
     let body = "roots = []\nactive_tab = 0\n\n[view]\nkind = \"agent\"\ntask = \"P2-1\"\n\n\
                 [ai]\nshown = true\n\n[[ai.sessions]]\ntool = \"claude\"\naccount = \"work\"\n\
                 folder = \"/w\"\nlabel = \"AI team\"\nkind = \"team\"\n\
                 run = \"0f8e2c1a7b3d4e5f\"\nsession_id = \"0f8e2c1a-7b3d-4e5f-9a1b-2c3d4e5f6a7b\"\n";
     let s: Session = toml::from_str(body).unwrap();
-    let ai = s.ai;
-    assert!(ai.shown);
-    assert_eq!(ai.sessions.len(), 1);
-    assert_eq!(ai.sessions[0].tool, "claude");
-    assert_eq!(ai.sessions[0].account, "work");
-    assert_eq!(
-        ai.sessions[0].session_id,
-        "0f8e2c1a-7b3d-4e5f-9a1b-2c3d4e5f6a7b"
-    );
+    assert_eq!(s.roots.len(), 0);
 }

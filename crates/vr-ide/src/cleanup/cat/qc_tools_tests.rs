@@ -95,7 +95,6 @@ impl Q {
             floor: 20 << 30,
             roots: Vec::new(),
             dog: Watchdog::new(),
-            recheck: false,
         };
         let path = format!("{}:{}", bin.display(), utils.display());
         let env = ToolEnv::from_vars([("PATH", path.as_str()), ("HOME", home.to_str().unwrap())]);

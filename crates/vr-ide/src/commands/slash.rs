@@ -22,8 +22,6 @@ pub enum ArgKind {
     Path { required: bool, dirs: bool },
     /// Free text, sent as typed (`/run`).
     Text,
-    /// Free text that may be left out (`/ai`: none opens the picker).
-    OptionalText,
     /// One of a fixed list.
     Choice(&'static [&'static str]),
     /// Optional: a root of the workspace by name (default: the root of the active file).
@@ -249,13 +247,6 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
         run,
     ),
     cmd(
-        "ai",
-        "[<tool> [@account]]",
-        ArgKind::OptionalText,
-        "Start an AI tool of ai_tools in the AI panel (none: pick one); /ai rename <name>, usage, autoswitch on/off",
-        ai,
-    ),
-    cmd(
         "ssh",
         "[ssh args]",
         ArgKind::Ssh,
@@ -367,7 +358,7 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
         "reload",
         "",
         NO_ARG,
-        "Restart vr-ide; files, terminals and AI sessions reopen, running commands run again",
+        "Restart vr-ide; files and terminals reopen, running commands run again",
         reload_ide,
     ),
     cmd("q", "", NO_ARG, "Quit (asks about unsaved files)", quit),
@@ -535,7 +526,7 @@ pub fn submit(lang: crate::i18n::Lang, input: &str, rows: &[Row], selected: usiz
 /// Values the argument of `kind` can take for the partial `arg`: (value, label).
 fn candidates(app: &App, c: &SlashCommand, arg: &str) -> Vec<(String, String)> {
     match c.arg {
-        ArgKind::None | ArgKind::Text | ArgKind::OptionalText => Vec::new(),
+        ArgKind::None | ArgKind::Text => Vec::new(),
         ArgKind::Path { dirs, .. } => path_candidates(app, c, arg, dirs),
         ArgKind::Choice(list) => list
             .iter()
@@ -741,15 +732,8 @@ impl DirListing {
 /// Entries read from one folder at most.
 pub const READ_LIMIT: usize = 1000;
 
-/// `dir` is, or is under, the accounts folder: nothing in it is listed, not even names (SEC-16).
-pub(crate) fn in_accounts(app: &App, dir: &Path) -> bool {
-    // A LOCAL path only: a server path is never asked here (the callers read LOCAL only).
-    let state = app
-        .state_dir
-        .clone()
-        .unwrap_or_else(vr_config::state_dir);
-    // The app's own store is always in the shared list the walks and listings consult.
-    crate::ai::accounts::protect(&state);
+/// `dir` is, or is under, a private folder: nothing in it is listed, not even names (SEC-16).
+pub(crate) fn in_accounts(_app: &App, dir: &Path) -> bool {
     vr_core::private::is_private(dir)
 }
 
@@ -1190,33 +1174,6 @@ fn run(app: &mut App, line: &str) -> Result<(), String> {
     super::terminal::type_line(app, line, LineTarget::Active)
 }
 
-/// `/ai <tool> [@account]` starts a tool of `ai_tools` in the AI panel (D7) as argv, never through
-/// a shell (SEC-8); `/ai rename <name>` names the active session (AI: Rename Session); `/ai`
-/// alone opens the tool picker, as ctrl+f12 does.
-fn ai(app: &mut App, arg: &str) -> Result<(), String> {
-    if arg.trim().is_empty() {
-        crate::ai::open_picker(app);
-        return Ok(());
-    }
-    one_line(app, "ai", arg)?;
-    if let Some(rest) = arg.strip_prefix("rename")
-        && (rest.is_empty() || rest.starts_with(' '))
-    {
-        return crate::ai::rename(app, rest);
-    }
-    if let Some(rest) = arg.strip_prefix("autoswitch")
-        && (rest.is_empty() || rest.starts_with(' '))
-    {
-        return crate::ai::switch::command(app, rest);
-    }
-    if let Some(rest) = arg.strip_prefix("usage")
-        && (rest.is_empty() || rest.starts_with(' '))
-    {
-        return crate::ai::usage::show(app, rest);
-    }
-    crate::ai::open_tool(app, arg)
-}
-
 /// The W-1 checks apply: a missing folder, a file, a repeat or a folder nested in (or
 /// holding) a root is refused with one message naming that root (D-WS2-2); nothing asks.
 fn ws_add(app: &mut App, arg: &str) -> Result<(), String> {
@@ -1309,7 +1266,7 @@ fn changed_on_disk(app: &App, path: &Path) -> String {
 }
 
 /// A folder replaces the workspace as its only root, a `.vr-workspace` file opens its roots.
-/// Open terminals and AI sessions, then unsaved files, ask first ([`App::open_workspace`]).
+/// Open terminals, then unsaved files, ask first ([`App::open_workspace`]).
 fn ws_open(app: &mut App, arg: &str) -> Result<(), String> {
     let path = ws_path(app, arg)?;
     // A path of the place `/ws` names: if that is ever a server's, it is `NotLocal` before any
@@ -1761,11 +1718,6 @@ pub(crate) fn apply_settings(app: &mut App, new: vr_config::Settings) {
     if old.terminal_width_percent != new.terminal_width_percent {
         app.terminal.width_percent = new.terminal_width_percent;
         app.terminal.width_cols = None;
-    }
-    if old.ai_width_percent != new.ai_width_percent {
-        app.ai.width_percent = new.ai_width_percent;
-        app.ai.width_cols = None;
-        app.dirty = true;
     }
     if old.terminal_position != new.terminal_position {
         app.terminal.position = new.terminal_position;

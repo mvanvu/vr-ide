@@ -1,7 +1,5 @@
 //! Rendering. `render` draws the whole frame from `App` and records the layout it used.
 
-pub mod ai_changes;
-pub mod ai_view;
 pub mod cleanup_view;
 pub mod dialog;
 pub mod editor_view;
@@ -13,7 +11,6 @@ pub mod layout;
 pub mod palette;
 pub mod remote_view;
 pub mod safe_text;
-pub mod scrollbar;
 pub mod search_panel;
 pub mod ssh_view;
 pub mod status_bar;
@@ -52,7 +49,6 @@ fn draw_layers(frame: &mut Frame, app: &mut App, theme: &Theme) {
     let area = frame.area();
     // Before the layout: a "highlighting is off" notice needs its row in this frame.
     app.sync_syntax();
-    crate::ai::attention::clear_viewed(app);
     // Paint the theme background everywhere first; widgets then only patch their own cells.
     frame.buffer_mut().set_style(area, theme.text);
     // The active terminal tab chosen for it (f11, AC-F1; an SSH login, FR-25) takes the window.
@@ -78,11 +74,6 @@ fn draw_layers(frame: &mut Frame, app: &mut App, theme: &Theme) {
         layout::Side::None
     };
     let mut layout = layout::compute(area, notice_rows, side);
-    // D7: the AI panel takes its column first, full height; the terminal and the find box then
-    // share what is left of the editor column (L1-A: a right terminal goes to the bottom).
-    if app.ai.visible {
-        layout::place_ai(&mut layout, app.ai.width_percent, app.ai.width_cols);
-    }
     // T19: a panel on the right takes the editor's full height and the find box sits over the
     // editor beside it; at the bottom (D275) the fields come first, then the panel, then the
     // list from what is left.
@@ -105,14 +96,10 @@ fn draw_layers(frame: &mut Frame, app: &mut App, theme: &Theme) {
         layout.editor.width,
     );
     layout::grow_find_box(&mut layout, list_rows);
-    if crate::ai::review::diff_shown(app) {
-        layout::place_diff_head(&mut layout);
-    }
     app.layout = layout;
     explorer::render(frame.buffer_mut(), layout.explorer, app, theme);
     tabs::render(frame.buffer_mut(), layout.tabs, app, theme);
     find_bar::render(frame, layout.find_bar, app, theme);
-    ai_changes::render_diff_head(frame.buffer_mut(), layout.diff_head, app, theme);
     editor_view::render(frame, layout.editor, app, theme);
     // Disk Cleanup covers the editor area while it is open and LOCAL is active (LocalOnly).
     if crate::commands::cleanup::shown(app) {
@@ -123,13 +110,10 @@ fn draw_layers(frame: &mut Frame, app: &mut App, theme: &Theme) {
     terminal_view::render(frame, layout.terminal, app, theme);
     terminal_view::render_separator(frame.buffer_mut(), layout.terminal_sep, app, theme);
     terminal_view::render_top_divider(frame.buffer_mut(), layout.terminal_top, app, theme);
-    ai_view::render(frame, layout.ai, app, theme);
-    ai_view::render_separator(frame.buffer_mut(), app, theme);
     status_bar::render_notice(frame.buffer_mut(), layout.notice, app, theme);
     status_bar::render(frame.buffer_mut(), layout.status, app, theme);
     // Overlays last: they draw over the editor and set the cursor.
     explorer_menu::render(frame.buffer_mut(), area, app, theme);
-    ai_view::render_menu(frame.buffer_mut(), app, theme);
     if app.palette.is_some() {
         palette::render(frame, area, app, theme);
     }
@@ -160,8 +144,6 @@ mod tests {
     use super::*;
     use crate::app_tests::{app_with_file, test_app};
 
-    mod ai_changes_view_tests;
-    mod ai_view_tests;
     mod i18n_view_tests;
     mod palette_detail;
     mod preview;

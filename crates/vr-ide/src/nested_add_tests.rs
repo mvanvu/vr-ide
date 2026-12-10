@@ -1,6 +1,6 @@
 //! W1 (spec WS2, D-WS2-1, D-WS2-2, AC-W1, AC-W2): every add path (shift+f1 / the palette's
 //! Add Workspace, `/ws add`, the welcome screen's recent workspace row) adds the folder as one
-//! more root with no question; an AI session, terminal or file open on the first root keeps
+//! more root with no question; a terminal or file open on the first root keeps
 //! running untouched. A folder nested in (or holding) a root is refused with one message
 //! naming that root; nothing is asked and nothing changes.
 
@@ -93,14 +93,12 @@ fn add_workspace_command(app: &mut App, path: &Path) {
     assert!(app.folder_picker.is_none(), "closed after the pick");
 }
 
-/// A click on the welcome screen's recent workspace row of `roots` (the AI panel is hidden
-/// so the welcome screen has the whole editor area; its sessions keep running).
+/// A click on the welcome screen's recent workspace row of `roots`.
 fn add_recent_row(app: &mut App, roots: &[PathBuf]) {
     app.recent_workspaces.push(vr_config::RecentWorkspace {
         file: None,
         roots: roots.to_vec(),
     });
-    crate::ai::hide(app);
     let mut t = Terminal::new(TestBackend::new(120, 40)).unwrap();
     t.draw(|f| crate::ui::render(f, app)).unwrap();
     let i = app
@@ -145,18 +143,12 @@ fn open_paths(app: &App) -> Vec<PathBuf> {
 /// What runs and is open before an add, to compare after it.
 #[derive(Debug, PartialEq)]
 struct Running {
-    serials: Vec<u64>,
-    pids: Vec<Option<u32>>,
-    roots: Vec<PathBuf>,
     terminals: Vec<String>,
     docs: Vec<PathBuf>,
 }
 
 fn running(app: &App) -> Running {
     Running {
-        serials: app.ai.sessions.iter().map(|s| s.serial).collect(),
-        pids: app.ai.sessions.iter().map(|s| s.tab.pid()).collect(),
-        roots: app.ai.sessions.iter().map(|s| s.root.clone()).collect(),
         terminals: app.terminal.tabs.iter().map(|t| t.title()).collect(),
         docs: open_paths(app),
     }
@@ -173,37 +165,22 @@ fn add_paths() -> Vec<(&'static str, AddPath)> {
     ]
 }
 
-/// A window on root `a` with a gemini session running in it, a terminal and a file of `a`
-/// open, and a folder `b` beside it.
+/// A window on root `a` with a file of `a`, and a folder `b` beside it.
 fn session_app() -> (tempfile::TempDir, tempfile::TempDir, PathBuf, PathBuf, App) {
-    let (d, mut app) = crate::ai_tests::ai_app();
-    let a = crate::ai_tests::canonical(&d);
+    let d = tempfile::tempdir().unwrap();
+    let (app, _) = crate::app_tests::test_app(d.path());
+    let a = d.path().canonicalize().unwrap();
     let other = tempfile::tempdir().unwrap();
     let b = other.path().canonicalize().unwrap().join("b");
     std::fs::create_dir(&b).unwrap();
     std::fs::write(a.join("a.txt"), "a\n").unwrap();
-    crate::ai::open_tool(&mut app, "gemini").unwrap();
-    assert_eq!(app.ai.sessions.len(), 1, "{}", notices(&app));
-    assert_eq!(app.ai.sessions[0].root, a);
     (d, other, a, b, app)
 }
 
-fn assert_alive(app: &App) {
-    for s in &app.ai.sessions {
-        assert_eq!(s.tab.status(), TermStatus::Running, "{}", s.tool);
-        if let Some(pid) = s.tab.pid() {
-            assert!(
-                Path::new(&format!("/proc/{pid}")).exists(),
-                "process {pid} ended"
-            );
-        }
-    }
-}
-
-/// AC-W1: with an AI session running on root A, each add path adds B with no question; the
-/// session keeps its tab, process and root A; the terminal and the open file stay.
+/// AC-W1: with a terminal and a file open on root A, each add path adds B with no question; the
+/// terminal and the open file stay.
 #[test]
-fn every_add_path_adds_a_root_and_leaves_the_ai_session_running() {
+fn every_add_path_adds_a_root_and_leaves_the_terminal_untouched() {
     for (way, add) in add_paths() {
         let (_d, _o, a, b, mut app) = session_app();
         app.open_path(&a.join("a.txt")).unwrap();
@@ -220,21 +197,20 @@ fn every_add_path_adds_a_root_and_leaves_the_ai_session_running() {
             notices(&app)
         );
         assert_eq!(running(&app), before, "{way}: nothing closed or moved");
-        assert_alive(&app);
         assert!(
             notices(&app).contains("workspace: added b"),
             "{way}: {}",
             notices(&app)
         );
-        crate::ai::shutdown(&mut app);
     }
 }
 
 /// AC-W1 for the welcome screen's recent workspace row: its folder is added, not switched to;
-/// the session keeps running on A.
+/// the terminal stays on A.
 #[test]
-fn the_recent_workspace_row_adds_its_folders_and_leaves_the_ai_session_running() {
+fn the_recent_workspace_row_adds_its_folders_and_leaves_the_terminal_untouched() {
     let (_d, _o, a, b, mut app) = session_app();
+    fake_terminal(&mut app, "sh", &a);
     let before = running(&app);
 
     add_recent_row(&mut app, std::slice::from_ref(&b));
@@ -247,8 +223,6 @@ fn the_recent_workspace_row_adds_its_folders_and_leaves_the_ai_session_running()
         notices(&app)
     );
     assert_eq!(running(&app), before);
-    assert_alive(&app);
-    crate::ai::shutdown(&mut app);
 }
 
 /// Unsaved work is no reason to ask: the add closes nothing, so the edited buffer stays.
@@ -270,7 +244,7 @@ fn an_add_with_unsaved_work_asks_nothing_and_keeps_the_edit() {
 }
 
 /// AC-W2: a folder inside a root is refused on every add path with one message naming the
-/// root; no question, and roots, session, terminal and files are as before.
+/// root; no question, and roots, terminal and files are as before.
 #[test]
 fn a_nested_folder_is_refused_naming_its_root_on_every_add_path() {
     for (way, add) in add_paths() {
@@ -298,8 +272,6 @@ fn a_nested_folder_is_refused_naming_its_root_on_every_add_path() {
         );
         assert_eq!(app.workspace.paths(), std::slice::from_ref(&a), "{way}");
         assert_eq!(running(&app), before, "{way}");
-        assert_alive(&app);
-        crate::ai::shutdown(&mut app);
     }
 }
 
@@ -376,7 +348,7 @@ fn an_empty_window_takes_a_recent_workspace_file_whole() {
 }
 
 /// A slow check (a hung mount) still adds without a question when its answer comes, and
-/// the session keeps running meanwhile.
+/// the open work stays meanwhile.
 #[test]
 fn a_slow_add_lands_later_without_a_question() {
     let (_d, _o, a, b, mut app) = session_app();
@@ -398,12 +370,10 @@ fn a_slow_add_lands_later_without_a_question() {
     assert!(app.dialog.is_none());
     assert_eq!(app.workspace.paths(), [a, b]);
     assert_eq!(running(&app), before);
-    assert_alive(&app);
-    crate::ai::shutdown(&mut app);
 }
 
 /// A slow read of a recent entry still adds its folder when the answer comes, with no
-/// question, and the session keeps running meanwhile.
+/// question, and the open work stays meanwhile.
 #[test]
 fn a_slow_recent_row_add_lands_later() {
     let (_d, _o, a, b, mut app) = session_app();
@@ -425,11 +395,9 @@ fn a_slow_recent_row_add_lands_later() {
     assert!(app.dialog.is_none());
     assert_eq!(app.workspace.paths(), [a, b]);
     assert_eq!(running(&app), before);
-    assert_alive(&app);
-    crate::ai::shutdown(&mut app);
 }
 
-/// A recent entry whose folder is gone is refused with a notice; the roots and the session
+/// A recent entry whose folder is gone is refused with a notice; the roots and the open work
 /// stay as they were.
 #[test]
 fn a_recent_row_whose_folder_is_gone_is_refused() {
@@ -443,8 +411,6 @@ fn a_recent_row_whose_folder_is_gone_is_refused() {
     assert_eq!(app.workspace.paths(), std::slice::from_ref(&a));
     assert!(!notices(&app).is_empty(), "a refusal notice");
     assert_eq!(running(&app), before);
-    assert_alive(&app);
-    crate::ai::shutdown(&mut app);
 }
 
 /// SEC-16: no add path takes a folder of the accounts store in, whatever the entry point.
@@ -452,8 +418,10 @@ fn accounts_app() -> (tempfile::TempDir, Vec<PathBuf>, PathBuf, App) {
     let (d, roots) = folders(&[("api", &[])]);
     let mut app = ws_app(&roots);
     let state = d.path().canonicalize().unwrap().join("state");
-    let private = crate::ai::accounts::accounts_dir(&state).join("acc");
+    let accounts = state.join("accounts");
+    let private = accounts.join("acc");
     std::fs::create_dir_all(&private).unwrap();
+    vr_core::private::protect(&accounts);
     app.state_dir = Some(state);
     (d, roots, private, app)
 }

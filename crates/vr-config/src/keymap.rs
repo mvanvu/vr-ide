@@ -19,9 +19,12 @@ type Seen = HashMap<(Context, KeyChord), String>;
 /// [`Keymap::validate`] accepts them so the startup notice stays quiet.
 pub const RESERVED_COMMANDS: &[&str] = &["focus.editor"];
 
+/// Contexts of features vr-ide no longer has: a user table or `when` naming one is skipped
+/// without a warning (D-NOAI-5: the AI panel's `ai` context).
+pub const RETIRED_CONTEXTS: &[&str] = &["ai"];
+
 /// Where a binding applies, like VS Code's `when`. Lookup in a context falls back to `Global`,
-/// except `Terminal` and `Ai`: a focused terminal or AI session receives every key that it does
-/// not bind itself (D8, D7).
+/// except `Terminal`: a focused terminal receives every key that it does not bind itself (D8).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Context {
     Global,
@@ -29,18 +32,15 @@ pub enum Context {
     Explorer,
     Palette,
     Terminal,
-    /// A focused session of the AI panel (D7).
-    Ai,
 }
 
 impl Context {
-    pub const ALL: [Context; 6] = [
+    pub const ALL: [Context; 5] = [
         Context::Global,
         Context::Editor,
         Context::Explorer,
         Context::Palette,
         Context::Terminal,
-        Context::Ai,
     ];
 
     pub fn name(self) -> &'static str {
@@ -50,7 +50,6 @@ impl Context {
             Context::Explorer => "explorer",
             Context::Palette => "palette",
             Context::Terminal => "terminal",
-            Context::Ai => "ai",
         }
     }
 
@@ -104,12 +103,11 @@ impl Keymap {
         self.command_for_in(Context::Editor, k)
     }
 
-    /// Command for `k` in `ctx`: the context's own binding, then the global one (not for `Terminal`
-    /// and `Ai`).
+    /// Command for `k` in `ctx`: the context's own binding, then the global one (not for `Terminal`).
     pub fn command_for_in(&self, ctx: Context, k: &KeyChord) -> Option<&str> {
         let own = self.bindings.get(&(ctx, k.clone()));
         let fallback = || match ctx {
-            Context::Global | Context::Terminal | Context::Ai => None,
+            Context::Global | Context::Terminal => None,
             _ => self.bindings.get(&(Context::Global, k.clone())),
         };
         own.or_else(fallback).map(String::as_str)
@@ -153,6 +151,9 @@ impl Keymap {
                     self.bind(Context::Global, &key, cmd, file, w, &mut seen)
                 }
                 toml::Value::Table(t) => {
+                    if RETIRED_CONTEXTS.contains(&key.as_str()) {
+                        continue;
+                    }
                     if let Some(ctx) = Context::from_name(&key) {
                         self.apply_context(ctx, t, file, w, &mut seen);
                     } else if t.contains_key("command") {
@@ -208,6 +209,7 @@ impl Keymap {
         };
         let ctx = match t.get("when") {
             None => Context::Global,
+            Some(toml::Value::String(name)) if RETIRED_CONTEXTS.contains(&name.as_str()) => return,
             Some(toml::Value::String(name)) => match Context::from_name(name) {
                 Some(c) => c,
                 None => {

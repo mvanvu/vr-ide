@@ -98,9 +98,6 @@ fn place_table_phase_one_local_only_rows() {
         "search.replace_project",
         "search.replace_workspace_folder",
         "explorer.replace_folder",
-        "ai.changes",
-        "ai.keep",
-        "ai.revert",
         "workspace.save_as",
     ] {
         assert!(
@@ -125,21 +122,6 @@ fn place_table_phase_one_local_only_rows() {
     ));
 }
 
-#[test]
-fn place_table_ai_account_words_are_local_only() {
-    let local = |arg: &str| matches!(place_table::slash("ai", arg), Where::LocalOnly(_));
-    assert!(local("usage"));
-    assert!(local("usage claude"));
-    assert!(local("autoswitch on"));
-    assert!(local("claude @work"));
-    assert!(local("@work"));
-    // Starting a tool on the server's own login and naming a session stay usable.
-    assert!(!local(""));
-    assert!(!local("claude"));
-    assert!(!local("rename @ops"));
-    assert!(!local("usagex"));
-}
-
 /// R31 (review R25 note): every refused feature is named in Vietnamese too, never shown in
 /// English in a vi window.
 #[test]
@@ -149,7 +131,6 @@ fn place_every_local_only_feature_is_translated() {
         .chain(place_table::SLASH)
         .map(|(_, w)| *w)
         .chain([
-            place_table::slash("ai", "usage"),
             place_table::command("no.such"),
             place_table::slash("nope", ""),
         ])
@@ -203,9 +184,10 @@ fn place_far_caller_guards_hold_in_a_remote_window() {
         .state_dir
         .clone()
         .unwrap_or_else(vr_config::state_dir);
-    let accounts = crate::ai::accounts::accounts_dir(&state);
+    let accounts = state.join("accounts");
     std::fs::create_dir_all(&accounts).unwrap();
-    // S10a2: the window is LOCAL's; a LOCAL path in the accounts folder is refused whatever
+    vr_core::private::protect(&accounts);
+    // S10a2: the window is LOCAL's; a LOCAL path in a private folder is refused whatever
     // place is active (SEC-16), and a server path is never asked here (SEC-S1).
     assert!(crate::commands::slash::in_accounts(&app, &accounts));
 
@@ -290,14 +272,6 @@ fn place_add_folder_picker_uses_the_add_wording() {
     let ssh = app.places.test_add("bob@devbox");
     for (why, adds) in [
         (PickFor::AddFolder(ssh), true),
-        (
-            PickFor::AiAddFolder {
-                tool: "claude".into(),
-                account: None,
-                place: ssh,
-            },
-            true,
-        ),
         (PickFor::OpenServerFolder(ssh), false),
         (PickFor::AddWorkspace, true),
         (PickFor::RemoteConnect, false),
@@ -417,9 +391,6 @@ fn place_remote_window_refuses_local_only_slash_commands() {
 
     // (`/ssh` is `Any` since S10a3: `place_plain_ssh_runs_from_every_place`; it is not typed
     // here, where it would start ssh.)
-
-    set_input_and_enter(&mut app, "/ai usage");
-    assert!(notices(&app).contains(&refused("AI accounts, usage and switching")));
 }
 
 #[test]
@@ -786,9 +757,6 @@ fn place_active_place_follows_the_table() {
     // No document: the place last active.
     app.places.last = ssh;
     app.focus = Focus::Editor;
-    assert_eq!(app.active_place(), ssh);
-    // The AI picker has no place of its own.
-    app.focus = Focus::Ai;
     assert_eq!(app.active_place(), ssh);
     // A terminal panel without tabs neither.
     app.focus = Focus::Terminal;

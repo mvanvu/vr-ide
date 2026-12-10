@@ -117,23 +117,11 @@ pub enum DialogAction {
     QuitTerminalsDiscard,
     /// A terminal tab's 'x' while a program holds it (D296): Close / Cancel; the tab's pid.
     CloseTerminal(Option<u32>),
-    /// An AI session's close while its program runs (D7): Close / Cancel; the session (serial)
-    /// and its run (pid) asked about.
-    CloseAiSession { serial: u64, pid: Option<u32> },
-    /// AI changes: Revert / Cancel, Cancel first. `seen` is the version of the file the user
-    /// was shown; Revert replaces only that one (SEC-12).
-    AiRevert {
-        session: u64,
-        rel: PathBuf,
-        seen: crate::ai::changes::Seen,
-    },
-    /// Delete on a named account in the AI picker (D11, SEC-17): Remove / Cancel, Cancel first.
-    RemoveAiAccount(String),
     /// Find box, File scope (D279): Replace: One / All / Cancel.
     ReplaceInFile,
     /// Unsaved files before the roots are replaced (W-1): Save all / Discard / Cancel.
     OpenWorkspace(Box<crate::workspace::Workspace>),
-    /// Terminals and AI sessions are open before the roots are replaced: Continue (closes
+    /// Terminals are open before the roots are replaced: Continue (closes
     /// them with the switch) / Cancel, Cancel first. Asked before [`DialogAction::OpenWorkspace`].
     OpenWorkspaceSessions(Box<crate::workspace::Workspace>),
     /// The one question before the window quits or an SSH place closes (AC-R16): Save all /
@@ -240,15 +228,6 @@ pub fn answer(app: &mut App, dialog: Dialog, outcome: Outcome) {
         (DialogAction::QuitTerminals, Outcome::Chosen(b)) => super::terminal::answer_quit(app, b),
         (DialogAction::CloseTerminal(pid), Outcome::Chosen(0)) => {
             super::terminal::answer_close(app, pid);
-        }
-        (DialogAction::CloseAiSession { serial, pid }, Outcome::Chosen(0)) => {
-            crate::ai::answer_close(app, serial, pid)
-        }
-        (DialogAction::AiRevert { session, rel, seen }, Outcome::Chosen(0)) => {
-            crate::ai::review::answer_revert(app, session, &rel, &seen);
-        }
-        (DialogAction::RemoveAiAccount(name), Outcome::Chosen(0)) => {
-            crate::ai::answer_remove_account(app, &name)
         }
         (DialogAction::QuitStuckReplaceDiscard, Outcome::Chosen(0)) => {
             super::search::allow_quit(app);

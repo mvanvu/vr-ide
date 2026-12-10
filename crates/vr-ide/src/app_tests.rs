@@ -20,9 +20,6 @@ pub(crate) fn test_app(root: &Path) -> (App, MemoryClipboard) {
     // Timing of Enter is tested on its own (held_or_in_flight_enter_never_answers_a_dialog).
     app.enter_settle = std::time::Duration::ZERO;
     app.enter_repeat_gap = std::time::Duration::ZERO;
-    // The workspace grant (P4-6, default on) adds argv and settings keys the older tests pin
-    // exactly; ai/roots_tests.rs and remote_ai_tests turn it on and test it.
-    app.settings.ai_edit_all_workspaces = false;
     (app, clip)
 }
 
@@ -36,7 +33,6 @@ pub(crate) fn empty_app() -> App {
     );
     app.enter_settle = std::time::Duration::ZERO;
     app.enter_repeat_gap = std::time::Duration::ZERO;
-    app.settings.ai_edit_all_workspaces = false;
     app
 }
 

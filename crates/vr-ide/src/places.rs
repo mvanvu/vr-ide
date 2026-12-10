@@ -2,7 +2,7 @@
 //! workspace, under an id that is never reused while vr-ide runs.
 //!
 //! Which place a command acts on is decided here by code ([`App::active_place`]), never left
-//! to the user or the model (USER-13): the focused terminal tab's place, the AI session's, the
+//! to the user or the model (USER-13): the focused terminal tab's place, the
 //! explorer row's, else the active document's [`crate::app::View::place`], else the place last
 //! active ([`Places::last`]).
 //!
@@ -270,27 +270,6 @@ impl Places {
         );
         self.insert(ws).expect("a reserved id")
     }
-
-    /// Makes the test place `id` live over the testkit helper (no ssh, no network). The returned
-    /// guards keep that helper running; drop them last.
-    #[cfg(test)]
-    pub(crate) fn test_set_live(
-        &mut self,
-        id: PlaceId,
-    ) -> (tempfile::TempDir, vr_remote::testkit::ServerHandle) {
-        let install = tempfile::tempdir().unwrap();
-        let (remote, handle) = vr_remote::testkit::remote(install.path());
-        let fs = RemoteFs::new(remote.clone());
-        let live = Live {
-            remote,
-            fs: PlaceFs::remote(id, Arc::new(fs.clone())).expect("a server fs"),
-            server: Some(fs),
-            link: None,
-            life: None,
-        };
-        self.ssh_mut(id).expect("a test place").state = SshState::Live(Box::new(live));
-        (install, handle)
-    }
 }
 
 /// What a finished connect hands to [`App::add_ssh`]: the connection, its typed server file
@@ -520,7 +499,6 @@ impl App {
     /// | Focus | Active place |
     /// |---|---|
     /// | Terminal | the active tab's place |
-    /// | AI | the active session's place (picker: `last`) |
     /// | Explorer | the cursor row's section |
     /// | Anything else | the active document's `View.place` |
     /// | No document | `last` |
@@ -534,11 +512,6 @@ impl App {
         };
         let found = match focus {
             Focus::Terminal => self.terminal.active_tab().map(|t| self.tab_place(t)),
-            // The active session's own place (S8a); the picker has none of its own.
-            Focus::Ai => self
-                .ai
-                .active_session()
-                .map(|s| crate::ai::session_place(self, s)),
             // The cursor row's place: a row (or header) of an `SSH: <target>` section is that
             // place's; a row of the window's own tree, or no row, is LOCAL's.
             Focus::Explorer => Some(self.explorer.cursor_place()),

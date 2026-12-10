@@ -63,9 +63,6 @@ impl Probes for QuietProbes {
     fn battery(&self) -> Option<Battery> {
         None
     }
-    fn heavy_busy(&self) -> Option<bool> {
-        Some(false)
-    }
 }
 
 /// A quiet machine whose commit after a removal takes `hang` (a `syncfs` behind much dirty
@@ -100,9 +97,6 @@ impl Probes for SlowCommit {
     }
     fn battery(&self) -> Option<Battery> {
         QuietProbes.battery()
-    }
-    fn heavy_busy(&self) -> Option<bool> {
-        QuietProbes.heavy_busy()
     }
 }
 

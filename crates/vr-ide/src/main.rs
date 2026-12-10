@@ -64,8 +64,6 @@ fn main() -> Result<()> {
     // The editor starts here: remember the binary's own file, so a remote connect after an
     // upgrade replaced it says "restart" instead of blaming the newer packaged helper (PK4).
     vr_remote::builds::note_exe_at_start();
-    // Before anything is listed, walked or opened: the AI account folders never are (SEC-16).
-    vr_ide::ai::accounts::protect(&vr_config::state_dir());
     // The window process a launcher started (D95): it reports to the launcher until it shows.
     let detached = detach::take_child_flag(&mut args);
     if detached {
@@ -123,8 +121,8 @@ fn main() -> Result<()> {
         }
     }
     // The display connection comes before the session lock and restore: a display that does
-    // not answer (a stale DISPLAY under ssh or tmux) is a start error before any terminal or
-    // saved AI conversation is resumed, so the terminal UI that takes over resumes them once.
+    // not answer (a stale DISPLAY under ssh or tmux) is a start error before any terminal is
+    // restored, so the terminal UI that takes over restores them once.
     #[cfg(feature = "window")]
     let mut display = None;
     #[cfg(feature = "window")]
@@ -147,14 +145,6 @@ fn main() -> Result<()> {
     // D-WS2-47, D-NOAI-2: what older versions left in the state folder, on its own thread (it
     // reads /proc); its notices and question come once the app is up and it has answered.
     let legacy = vr_ide::legacy::start(vr_config::state_dir());
-    // A5: a launch without a terminal (the desktop icon) has the session's PATH; the login
-    // shell's is read meanwhile, for the agents. A terminal launch, the window process it
-    // detached included (W1 detaches only from a terminal), keeps the terminal's PATH.
-    let login_path = vr_ide::ai::spawn::LoginPath::for_launch(
-        detach::is_child() || detach::on_terminal(),
-        std::env::var_os("SHELL"),
-        session::home_dir(),
-    );
 
     let cli::Launch {
         workspace,
@@ -179,7 +169,6 @@ fn main() -> Result<()> {
         clipboard::system()
     };
     let (mut app, warnings) = App::load_workspace(workspace, clipboard);
-    app.ai.login_path = login_path;
     if !window {
         enter_terminal(&app)?;
     }
@@ -191,8 +180,6 @@ fn main() -> Result<()> {
     app.start_watcher();
     if let Some(restore) = restore {
         session::restore(&mut app, restore);
-        // After the roots: a saved agent reopens only in one of them.
-        vr_ide::ai::restore::from_session(&mut app);
     }
     for file in &open_files {
         if let Err(e) = app.open_path(file) {

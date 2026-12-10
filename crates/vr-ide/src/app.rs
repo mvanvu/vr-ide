@@ -8,6 +8,8 @@ use std::time::{Duration, Instant};
 
 /// Two presses on the same tab within this gap are a double click.
 const TAB_DOUBLE_CLICK: Duration = Duration::from_millis(400);
+/// The folder under the state folder where older versions kept OAuth tokens.
+pub const PRIVATE_ACCOUNTS: &str = "accounts";
 
 use crossterm::event::{
     KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
@@ -38,8 +40,6 @@ pub enum Focus {
     Search,
     /// The integrated terminal panel (M5): every key but the `[terminal]` ones goes to it (D8).
     Terminal,
-    /// The AI panel (D7): every key but the `[ai]` ones goes to the session (or the picker).
-    Ai,
 }
 
 impl Focus {
@@ -53,7 +53,6 @@ impl Focus {
             Focus::Palette => Context::Palette,
             Focus::Search => Context::Global,
             Focus::Terminal => Context::Terminal,
-            Focus::Ai => Context::Ai,
         }
     }
 }
@@ -261,8 +260,6 @@ pub struct App {
     pub state_dir: Option<PathBuf>,
     /// The integrated terminal panel (M5); no terminal runs until the user opens one (AC-1).
     pub terminal: commands::terminal::TerminalPanel,
-    /// The AI panel (D7); no agent runs until the user starts one.
-    pub ai: crate::ai::AiPanel,
     /// SSH sessions (FR-25): the recent targets and the session being started.
     pub ssh: commands::ssh::SshState,
     /// Branch and missing mark of each root for the welcome screen (W-2), read with the
@@ -304,7 +301,7 @@ pub struct App {
     pub places: crate::places::Places,
     /// The remote overlays and connect state ([`crate::remote`]).
     pub remote_ui: crate::remote::RemoteUi,
-    /// Disk cleanup engine (02_plan-cleanup.md): the team janitor and the registry entry.
+    /// Disk cleanup engine (02_plan-cleanup.md): the registry entry and the input stamp.
     pub cleanup: crate::cleanup::Cleanup,
     /// The Disk Cleanup view (DC6) and its once-per-session low space notice.
     pub cleanup_ui: commands::cleanup::CleanupUi,
@@ -354,7 +351,6 @@ impl App {
         );
         terminal.position = settings.terminal_position;
         terminal.width_percent = settings.terminal_width_percent;
-        let settings_ai_width = settings.ai_width_percent;
         App {
             workspace,
             recent_workspaces: Default::default(),
@@ -413,7 +409,6 @@ impl App {
             config_dir: None,
             state_dir: None,
             terminal,
-            ai: crate::ai::AiPanel::new(settings_ai_width),
             ssh: Default::default(),
             root_info: Vec::new(),
             root_files: Default::default(),
@@ -457,26 +452,30 @@ impl App {
         workspace: Workspace,
         clipboard: Box<dyn Clipboard>,
     ) -> (App, Vec<ConfigWarning>) {
-        let dir = vr_config::config_dir();
+        App::load_workspace_in(
+            workspace,
+            clipboard,
+            vr_config::config_dir(),
+            vr_config::state_dir(),
+        )
+    }
+
+    /// [`App::load_workspace`] with the config and state folders given.
+    pub fn load_workspace_in(
+        workspace: Workspace,
+        clipboard: Box<dyn Clipboard>,
+        dir: PathBuf,
+        state: PathBuf,
+    ) -> (App, Vec<ConfigWarning>) {
         let (keymap, mut warnings) = Keymap::load(Some(&dir.join("keymap.toml")));
         let (settings, w) = Settings::load(Some(&dir.join("settings.toml")));
         warnings.extend(w);
         let mut app = App::with_workspace(workspace, keymap, settings, clipboard);
         warnings.extend(app.load_languages(Some(&dir.join(vr_config::LANGUAGES_FILE))));
-        let state = vr_config::state_dir();
         app.recovery_dir = Some(state.join("recovery"));
         app.newer_install.enabled = true;
-        // AI changes (D8): earlier versions live under the state folder; stores left by a
-        // vr-ide that is gone are removed, off the UI thread.
-        let ai_store = state.join("ai");
-        app.ai.changes_excluded = vec![state.clone(), dir.clone()];
-        app.ai
-            .changes_excluded
-            .extend(crate::ai::changes::trash_dirs());
-        app.ai.changes_dir = Some(ai_store.clone());
-        let _ = std::thread::Builder::new()
-            .name("vr-ai-sweep".into())
-            .spawn(move || crate::ai::changes::sweep(&ai_store));
+        // OAuth tokens left in `<state>/accounts` by older versions stay hidden (SEC-16).
+        vr_core::private::protect(&state.join(PRIVATE_ACCOUNTS));
         let recent = state.join(vr_config::RECENT_FILE);
         let (list, w) = vr_config::RecentWorkspaces::load(&recent);
         warnings.extend(w);
@@ -490,19 +489,7 @@ impl App {
         app.ssh = commands::ssh::SshState::load(&state);
         // Read only: a recent remote row connects when the user picks it (SEC-R17, D36 Q3).
         app.remote_ui.load(&state);
-        app.state_dir = Some(state.clone());
-        // AC-2, D1: each tool's shared history folder, from vr-ide's own environment.
-        crate::ai::history::configure(
-            &mut app.ai,
-            &state,
-            crate::session::home_dir().as_deref(),
-            std::env::var_os("CLAUDE_CONFIG_DIR").as_deref(),
-            std::env::var_os("CODEX_HOME").as_deref(),
-        );
-        warnings.extend(crate::ai::history::stray_warnings(
-            &state,
-            std::env::vars_os(),
-        ));
+        app.state_dir = Some(state);
         app.config_dir = Some(dir);
         (app, warnings)
     }
@@ -893,7 +880,7 @@ impl App {
     /// `place_jobs::open_at` with its place.
     pub fn open_path(&mut self, path: &Path) -> anyhow::Result<()> {
         let path = self.resolve(path);
-        // Nothing in an AI account folder opens, whoever asks: Go to File, search, explorer,
+        // Nothing in a private folder opens, whoever asks: Go to File, search, explorer,
         // a typed path, the command line, a restored session (SEC-16).
         if commands::slash::in_accounts(self, &path) {
             let e = crate::workspace::WorkspaceError::Private(path);
@@ -1694,8 +1681,7 @@ impl App {
         }
         // A focused terminal takes every key but its own table (D8); elsewhere a legacy
         // terminal's NUL stands for ctrl+` (D185).
-        if crate::ai::handle_key(self, &key)
-            || commands::terminal::handle_key(self, &key)
+        if commands::terminal::handle_key(self, &key)
             || commands::terminal::legacy_toggle(self, &key)
         {
             return;
@@ -1823,7 +1809,6 @@ impl App {
             Focus::Editor if commands::cleanup::shown(self) => {}
             Focus::Editor => commands::edit::insert_pasted(self, text),
             Focus::Terminal => commands::terminal::paste(self, text),
-            Focus::Ai => crate::ai::paste(self, text),
         }
     }
 
@@ -1899,7 +1884,7 @@ impl App {
             self.palette_dismissed(outside);
             return;
         }
-        if crate::ai::handle_mouse(self, &ev) || commands::terminal::handle_mouse(self, &ev) {
+        if commands::terminal::handle_mouse(self, &ev) {
             return;
         }
         // A click on the notice dismisses it without moving the focus: a focused terminal
@@ -1922,7 +1907,7 @@ impl App {
         if matches!(ev.kind, MouseEventKind::Down(_))
             && matches!(
                 self.focus,
-                Focus::Explorer | Focus::Search | Focus::FindBar | Focus::Terminal | Focus::Ai
+                Focus::Explorer | Focus::Search | Focus::FindBar | Focus::Terminal
             )
         {
             self.focus = Focus::Editor;
@@ -1975,10 +1960,6 @@ impl App {
                     match hit {
                         Some(WelcomeHit::Cal(h)) => commands::calendar::click(self, h),
                         Some(WelcomeHit::AddWorkspace) => self.add_workspace_action(),
-                        // The same command as its key, so the no-tool notice matches (AC-9).
-                        Some(WelcomeHit::AiSession) => {
-                            self.run_command(crate::ui::welcome::AI_SESSION_COMMAND, CmdArgs::None);
-                        }
                         Some(WelcomeHit::RemoteConnect) => {
                             self.run_command(
                                 crate::ui::welcome::REMOTE_CONNECT_COMMAND,

@@ -108,7 +108,7 @@ pub enum WorkspaceError {
     NotUtf8(PathBuf),
     /// `/ws open` was given something that is neither a folder nor a `.vr-workspace` file.
     NotAWorkspace(PathBuf),
-    /// The path is, or is under, a private folder (the AI accounts folder): never opened.
+    /// The path is, or is under, a private folder (a folder older versions kept credentials in): never opened.
     Private(PathBuf),
 }
 

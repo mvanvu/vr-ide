@@ -1,10 +1,9 @@
 //! Paste right after a word typed through an input method (AC-P1): what the window's input
-//! layer sends for it reaches a terminal tab and an AI session as the word followed by the
+//! layer sends for it reaches a terminal tab as the word followed by the
 //! clipboard text, once and unchanged.
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
-use crate::ai_tests::{ai_app, wait_for};
 use crate::app::App;
 use crate::clipboard::Clipboard;
 use crate::terminal_tests::{ctrl_backtick, draw, term_app, typ, wait_screen, wait_text};
@@ -38,18 +37,5 @@ fn a_paste_after_a_composed_word_reaches_the_terminal_once() {
     // The tty echoes the line and `cat` prints it back.
     let line = format!("use{CLIP}");
     let screen = wait_screen(&app, &line, |s| s.matches(line.as_str()).count() >= 2);
-    assert_eq!(screen.matches(CLIP).count(), 2, "{screen}");
-}
-
-#[test]
-fn a_paste_after_a_composed_word_reaches_the_ai_session_once() {
-    let (_d, mut app) = ai_app();
-    crate::ai::open_tool(&mut app, "gemini").unwrap();
-    // The agent's last startup line: keys sent earlier would mix with its output.
-    wait_for(&app, 0, |s| s.contains("VRIDE:"));
-    app.clipboard.set(CLIP).unwrap();
-    word_paste_enter(&mut app, "use");
-    let line = format!("use{CLIP}");
-    let screen = wait_for(&app, 0, |s| s.matches(line.as_str()).count() >= 2);
     assert_eq!(screen.matches(CLIP).count(), 2, "{screen}");
 }
