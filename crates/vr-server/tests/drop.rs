@@ -28,11 +28,16 @@ const WAIT: Duration = Duration::from_secs(60);
 /// The fake program. Its long waits end with the test process (`@TEST_WAIT@`, see `tie_to_test`): a
 /// test that fails or is killed before the helper's kill ladder ran leaves nothing behind, while
 /// during the test `hold` still needs the ladder's SIGKILL.
+///
+/// `spew` writes with the shell's builtin `printf`, one process and every byte through write(2):
+/// the tests watch its output by `wchar` (`/proc/<pid>/io`), and a `yes` may move its output with
+/// calls that `wchar` does not count, which would make "output flows" and "output stopped" both
+/// unprovable.
 const FAKE_PROG: &str = r#"#!/bin/sh
 case "$1" in
 hold) trap '' HUP TERM; printf 'READY\n'; exec @TEST_WAIT@;;
 escape) setsid @TEST_WAIT@ & (setsid @TEST_WAIT@ &); printf 'READY\n'; exec @TEST_WAIT@;;
-spew) exec yes vr-spew;;
+spew) while :; do printf 'vr-spew vr-spew vr-spew vr-spew vr-spew vr-spew vr-spew vr-spew\n'; done;;
 brief) printf 'READY\n'; sleep 1; exit 0;;
 esac
 "#;
@@ -144,8 +149,9 @@ impl Helper {
         }
     }
 
-    /// Starts the fake program in `mode`; returns (stream, pid) once it printed `ready` (if any).
-    fn prog(&mut self, mode: &str, marker: &str, ready: Option<&str>) -> (u32, u32) {
+    /// Starts the fake program in `mode`; returns (stream, pid) once it printed `ready` (which the
+    /// echo of the typed `exec` line never holds), so the shell before it has gone.
+    fn prog(&mut self, mode: &str, marker: &str, ready: &str) -> (u32, u32) {
         if !self.markers.iter().any(|m| m == marker) {
             self.markers.push(marker.to_string());
         }
@@ -159,8 +165,8 @@ impl Helper {
             px: (0, 0),
         });
         // The marker is set again on the `exec`: a login profile may rewrite locale variables it
-        // does not know (`locale-check`), and the program must still carry the marker its shell
-        // got. Markers and modes hold no shell-special characters.
+        // does not recognise, and the program must still carry the marker its shell got.
+        // Markers and modes hold no shell-special characters.
         self.send(ClientMsg::Data {
             stream: id,
             data: format!("exec env LC_IDENTIFICATION={marker} fakeprog {mode}\n").into_bytes(),
@@ -172,15 +178,10 @@ impl Helper {
                 ServerMsg::Evt {
                     stream,
                     evt: Event::PtyStarted { pid: p },
-                } if stream == id => {
-                    pid = p;
-                    if ready.is_none() {
-                        return (id, pid);
-                    }
-                }
+                } if stream == id => pid = p,
                 ServerMsg::Data { stream, data } if stream == id => {
                     out.push_str(&String::from_utf8_lossy(&data));
-                    if ready.is_some_and(|r| out.contains(r)) && pid != 0 {
+                    if out.contains(ready) && pid != 0 {
                         return (id, pid);
                     }
                 }
@@ -317,9 +318,11 @@ fn drop_stops_reading_waits_the_grace_then_cleans_up_every_tree_and_exits() {
     let mut h = Helper::start(Some("6000"));
     let m = marker("eof");
     // Ignores SIGHUP/SIGTERM; leaves its session twice (one escapee orphaned at once).
-    h.prog("hold", &m, Some("READY"));
-    h.prog("escape", &m, Some("READY"));
-    let (spew, spew_pid) = h.prog("spew", &m, None);
+    h.prog("hold", &m, "READY");
+    h.prog("escape", &m, "READY");
+    // Its first output, not its start: until the shell has run `exec`, its login profile may
+    // still start short-lived commands that carry the marker.
+    let (spew, spew_pid) = h.prog("spew", &m, "vr-spew");
     // The client keeps reading: the writer only stops when the helper stops reading.
     h.send(ClientMsg::Credit {
         stream: spew,
@@ -364,7 +367,7 @@ fn drop_grace_ends_early_when_the_children_exit() {
     const GRACE: Duration = Duration::from_secs(60);
     let mut h = Helper::start(Some("60000"));
     let m = marker("early");
-    h.prog("brief", &m, Some("READY"));
+    h.prog("brief", &m, "READY");
     let t0 = Instant::now();
     h.hang_up();
     let st = h.wait_exit(GRACE / 2);
@@ -378,8 +381,8 @@ fn drop_shutdown_cleans_up_at_once_inside_the_client_deadline() {
     // Full 60 s grace: Shutdown must not wait for it.
     let mut h = Helper::start(None);
     let m = marker("shutdown");
-    h.prog("hold", &m, Some("READY"));
-    h.prog("escape", &m, Some("READY"));
+    h.prog("hold", &m, "READY");
+    h.prog("escape", &m, "READY");
     // hold, escape and its two escaped waits.
     wait_until("the four processes", || with_marker(&m).len() == 4);
     let t0 = Instant::now();
@@ -409,8 +412,8 @@ fn drop_helper_drop_kills_children_that_ignore_the_ladder() {
     let m = marker("guard");
     {
         let mut h = Helper::start(None);
-        h.prog("hold", &m, Some("READY"));
-        h.prog("escape", &m, Some("READY"));
+        h.prog("hold", &m, "READY");
+        h.prog("escape", &m, "READY");
         wait_until("the four processes", || with_marker(&m).len() == 4);
         // Dropped here as on a panic: no Shutdown, no ladder, the test process still alive.
     }
@@ -428,8 +431,8 @@ fn drop_fakes_inner_killed_mid_test() {
     // A grace longer than the parent test waits: the helper's ladder cannot be what ends them.
     let mut h = Helper::start(Some("30000"));
     let m = marker("killed");
-    h.prog("hold", &m, Some("READY"));
-    h.prog("escape", &m, Some("READY"));
+    h.prog("hold", &m, "READY");
+    h.prog("escape", &m, "READY");
     wait_until("the four processes", || with_marker(&m).len() == 4);
     let server = h.child.as_ref().expect("helper").id();
     let mut out = std::io::stdout();

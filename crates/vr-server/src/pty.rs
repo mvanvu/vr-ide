@@ -492,8 +492,10 @@ fn open(
     client_env: &[(String, Vec<u8>)],
     size: Winsize,
 ) {
-    // Every answer below goes out only after this slot is given back (`free_then_finish`): a
-    // client that opens a new terminal on the answer must find the slot free.
+    // The final answers of this function go out only after this slot is given back
+    // (`free_then_finish`): a client that opens a new terminal on such an answer must find the
+    // slot free. The input-overflow `Busy` in `run` is answered while the session still closes;
+    // its slot is given back when the session has ended.
     let Some(slot) = Slot::take(&ctx.pty.slots) else {
         ctx.log().event("pty_busy", stream.id(), MAX_PTYS as u64);
         stream.finish(Err(RpcError::Busy("too many terminals".into())));
