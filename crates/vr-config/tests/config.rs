@@ -78,8 +78,6 @@ const KEYSET_V2: &[(&str, &str, &str)] = &[
     ("global", "f6", "ai.changes"),
     ("global", "f5", "ai.keep"),
     ("global", "shift+f5", "ai.revert"),
-    // HU-0: clear the active claude session's context now.
-    ("global", "shift+f6", "ai.clear_context"),
     ("global", "ctrl+f1", "remote.connect"),
     ("ai", "ctrl+f8", "ai.grow"),
     ("ai", "ctrl+f9", "ai.shrink"),
@@ -183,7 +181,6 @@ const KNOWN: &[&str] = &[
     "ai.changes",
     "ai.keep",
     "ai.revert",
-    "ai.clear_context",
     "remote.connect",
 ];
 
@@ -353,7 +350,6 @@ fn defaults_load_without_user_file() {
                 ("shift+f7", "ai.prev"),
                 ("f12", "ai.toggle"),
                 ("ctrl+f12", "ai.new"),
-                ("shift+f6", "ai.clear_context"),
                 ("ctrl+`", "terminal.toggle"),
             ]
             .iter()
@@ -882,7 +878,6 @@ fn ai_context_keeps_only_its_table() {
         ("ctrl+f12", "ai.new"),
         ("ctrl+f8", "ai.grow"),
         ("ctrl+f9", "ai.shrink"),
-        ("shift+f6", "ai.clear_context"),
         ("ctrl+`", "terminal.toggle"),
     ] {
         assert_eq!(km.command_for_in(Context::Ai, &chord(k)), Some(cmd), "{k}");

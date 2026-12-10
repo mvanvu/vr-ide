@@ -26,7 +26,6 @@ pub fn not_available(lang: crate::i18n::Lang, feature: &str) -> String {
         "The key table" => t(lang, "place.f_keys"),
         "AI accounts, usage and switching" => t(lang, "place.f_ai_accounts"),
         "This command" => t(lang, "place.f_command"),
-        "Clearing an AI session's context" => t(lang, "place.f_ai_clear"),
         "Disk Cleanup" => t(lang, "cleanup.feature"),
         other => other,
     };

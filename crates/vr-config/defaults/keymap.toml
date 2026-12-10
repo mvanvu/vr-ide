@@ -93,8 +93,6 @@
 "ctrl+f12" = "ai.new"
 "f7" = "ai.next"
 "shift+f7" = "ai.prev"
-# HU-0: clear the active claude session's context now and resume it with its hand-off line.
-"shift+f6" = "ai.clear_context"
 # AI changes (D8): f6 opens the list of files changed while the active session ran, at the top
 # of its tab (again, or escape: closes it). f5 keeps the selected change, shift+f5 reverts it
 # (asks first); both act only while that list has the keys or the editor shows a diff tab.
@@ -194,7 +192,6 @@
 "shift+f7" = "ai.prev"
 "f12" = "ai.toggle"
 "ctrl+f12" = "ai.new"
-"shift+f6" = "ai.clear_context"
 # Panel width while the AI panel has the keys (from the editor these keys size the terminal).
 "ctrl+f8" = "ai.grow"
 "ctrl+f9" = "ai.shrink"

@@ -111,10 +111,6 @@ const LOCAL_STATE: &[&str] = &[
     // `for_session`, `local_roots` and `sync` return first in a remote window; runtime check:
     // remote_ai_tests' `remote_ai_sessions_get_no_workspace_grant`.
     "ai/roots.rs",
-    // HU-0: the hand-off files under `<state>/ai/handoff` (0700, owner-checked, opened without
-    // following links). `tick` returns first in a remote window, the place table refuses
-    // `ai.clear_context` there, and a server session gets no hand-off path.
-    "ai/auto_clear.rs",
     "ssh/",
     "monitor.rs",
     // The system zone file read for local clock times (`TZ`, `/etc/localtime`).

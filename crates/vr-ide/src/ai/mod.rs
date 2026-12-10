@@ -6,17 +6,14 @@
 
 pub mod accounts;
 pub mod attention;
-pub mod auto_clear;
 pub mod changes;
 #[cfg(test)]
 mod changes_tests;
-pub mod claude_screen;
 pub mod history;
 pub mod limits;
 pub mod login;
 pub mod picker;
 pub mod remote;
-pub mod restart;
 pub mod restore;
 pub mod review;
 pub mod roots;
@@ -89,11 +86,6 @@ pub const COMMANDS: &[CommandSpec] = &[
         name: "ai.close",
         title: "AI: Close Session",
         run: close_cmd,
-    },
-    CommandSpec {
-        name: "ai.clear_context",
-        title: "AI: Clear Context Now",
-        run: auto_clear::command,
     },
 ];
 
@@ -352,10 +344,6 @@ pub struct AiPanel {
     pub(crate) pending_add: Option<PendingAdd>,
     /// Each SSH place's server AI tools as last asked (R25; one lookup per place, S8a).
     pub(crate) remote_tools: std::collections::BTreeMap<PlaceId, remote::Lookup>,
-    /// Hand-off files of the claude runs and each tab's auto-clear state (HU-0).
-    pub(crate) auto_clear: auto_clear::Book,
-    /// Sessions to restart at their idle point (a workspace root they started with is gone).
-    pub(crate) restarts: restart::Restarts,
 }
 
 /// What `+ Add folder…` starts once its folder is added.
@@ -409,8 +397,6 @@ impl AiPanel {
             usage_sync: Default::default(),
             pending_add: None,
             remote_tools: Default::default(),
-            auto_clear: Default::default(),
-            restarts: Default::default(),
         }
     }
 
@@ -1127,15 +1113,6 @@ fn start_program(
     // in: writable for the whole run, whatever the workspace lists later (D-WS2-35).
     let granted = roots::for_session(app, tool, root);
     let granted = granted.filter(|_| roots::claude_supported(app, &program));
-    // HU-0: a claude run's hand-off file, new for every run (an inherited one was removed with
-    // the other VR_IDE_ variables).
-    let handoff = if tool.name == "claude" {
-        app.state_dir
-            .as_deref()
-            .and_then(|state| app.ai.auto_clear.new_path(state))
-    } else {
-        None
-    };
     // SEC-22, SEC-32: two argv elements, before the tool's own arguments.
     let usage_files = usage_files(app, tool, granted.as_ref());
     if let Some(f) = &usage_files {
@@ -1165,12 +1142,6 @@ fn start_program(
     if let Some(state) = app.state_dir.as_deref() {
         env_remove.extend(history::stray_vars(state, std::env::vars_os()));
     }
-    if let Some(p) = &handoff {
-        env.push((
-            OsString::from(spawn::HANDOFF_ENV),
-            p.clone().into_os_string(),
-        ));
-    }
     let extras = SpawnExtras {
         marker: None,
         env_remove,
@@ -1181,9 +1152,6 @@ fn start_program(
     let size = grid_size(app);
     let t = term::spawn_sized(app, &output, &program, args, root, extras, env, size)
         .map_err(|e| e.to_string())?;
-    if let (Some(p), Some(pid)) = (handoff, t.pid()) {
-        app.ai.auto_clear.add_run(pid, p);
-    }
     Ok((t, program, output, usage_files))
 }
 
@@ -2300,9 +2268,6 @@ fn send_typed(app: &mut App, bytes: &[u8]) {
     if let Some(s) = app.ai.active_session_mut() {
         s.limit_watch.typed_input(bytes);
         s.switch.typed = true;
-        let serial = s.serial;
-        // HU-0: no auto-clear while the user works in the tab.
-        app.ai.auto_clear.typed(serial, std::time::Instant::now());
     }
     send(app, bytes);
 }
@@ -2655,8 +2620,6 @@ fn forward_mouse(app: &mut App, ev: &MouseEvent, col: u16, row: u16) {
         && let Some(s) = app.ai.active_session_mut()
     {
         s.switch.typed = true;
-        let serial = s.serial;
-        app.ai.auto_clear.typed(serial, std::time::Instant::now());
     }
     send(app, &bytes);
 }

@@ -33,7 +33,6 @@ pub const LOCAL_FOLDER: Where = LocalOnly("Opening a local folder");
 /// about that window) it runs from every place.
 const PLAIN_SSH: Where = Any;
 /// HU-0: the hand-off files are on the local disk; a server session is never typed into.
-const AI_CLEAR: Where = LocalOnly("Clearing an AI session's context");
 /// DC6 (02_plan-cleanup.md §3): the Disk Cleanup view scans and cleans this machine only (its
 /// docker, tool caches and LOCAL's build output); never while an SSH place is active.
 pub const DISK_CLEANUP: Where = LocalOnly("Disk Cleanup");
@@ -136,7 +135,6 @@ pub const COMMANDS: &[(&str, Where)] = &[
     ("ai.shrink", Any),
     ("ai.rename", Any),
     ("ai.close", Any),
-    ("ai.clear_context", AI_CLEAR),
     ("ai.changes", AI_CHANGES),
     ("ai.keep", AI_CHANGES),
     ("ai.revert", AI_CHANGES),

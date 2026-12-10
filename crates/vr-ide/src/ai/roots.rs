@@ -459,12 +459,11 @@ impl Drop for RootsFile {
 
 /// Every running session's roots file follows the workspace (called on every root change). A
 /// file that cannot be rewritten is removed (its hook then refuses every call it checks), the
-/// user is told once per window, and that session is restarted at its next idle point with a
-/// new file.
+/// user is told once per window.
 pub fn sync(app: &mut App) {
     // Only local sessions have a roots file (an SSH place's session gets no grant).
     let current = local_roots(app);
-    let mut restart = Vec::new();
+    let mut failed = false;
     for s in &mut app.ai.sessions {
         let Some(f) = s.usage_files.as_mut().and_then(|u| u.roots.as_mut()) else {
             continue;
@@ -474,14 +473,10 @@ pub fn sync(app: &mut App) {
         }
         if f.update(&current).is_err() {
             f.broken = true;
+            failed = true;
             // remove_file never follows a link.
             let _ = std::fs::remove_file(&f.path);
-            restart.push(s.serial);
         }
-    }
-    let failed = !restart.is_empty();
-    for serial in restart {
-        super::restart::plan_roots_restart(app, serial);
     }
     if failed && !app.ai.roots_warned {
         app.ai.roots_warned = true;

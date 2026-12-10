@@ -1233,8 +1233,7 @@ fn allow_rules_cover_each_usable_root_and_never_dot_claude() {
 
 // ---- sessions --------------------------------------------------------------------------------
 
-/// Logs its argv (`\x1f` between words), `SET|<settings>`, `HANDOFF|<its hand-off file>` and
-/// `END`, made in a file of its own
+/// Logs its argv (`\x1f` between words), `SET|<settings>` and `END`, made in a file of its own
 /// and added to the log in one write (two sessions' lines never interleave), then shows
 /// claude's idle input box and waits.
 const CLAUDE: &str = "#!/bin/sh\n\
@@ -1246,7 +1245,6 @@ done\n\
 {\n\
 printf 'ARGV|'; printf '%s\\037' \"$@\"; echo\n\
 if [ -n \"$set\" ]; then printf 'SET|'; tr -d '\\n' < \"$set\"; echo; fi\n\
-printf 'HANDOFF|%s\\n' \"$VR_IDE_HANDOFF\"\n\
 echo END\n\
 } > \"$LOG.$$\"\n\
 cat \"$LOG.$$\" >> \"$LOG\"\n\
@@ -1274,8 +1272,6 @@ struct Env {
 struct Logged {
     argv: Vec<String>,
     settings: Value,
-    /// `VR_IDE_HANDOFF` as the run got it (empty: none).
-    handoff: String,
 }
 
 impl Env {
@@ -1400,12 +1396,9 @@ fn logged(text: &str) -> Vec<Logged> {
             out.push(Logged {
                 argv,
                 settings: Value::Null,
-                handoff: String::new(),
             });
         } else if let Some(rest) = line.strip_prefix("SET|") {
             out.last_mut().unwrap().settings = serde_json::from_str(rest).unwrap();
-        } else if let Some(rest) = line.strip_prefix("HANDOFF|") {
-            out.last_mut().unwrap().handoff = rest.to_string();
         }
     }
     out
@@ -1541,8 +1534,8 @@ fn a_root_holding_vr_ides_state_is_not_granted() {
     assert_eq!(hook(&file, "Write", &holder.join("f.txt")), outside(&state));
 }
 
-/// D-WS2-38 with two sessions and auto-clear (HU-0): each may write vr-ide's state folder as a
-/// whole (its own and the other session's hand-off file, the state files), with the edit tools
+/// D-WS2-38 with two sessions: each may write vr-ide's state folder as a
+/// whole (any file in it, the state files), with the edit tools
 /// and from the shell, also after the roots file is rewritten; vr-ide's config folder stays
 /// unwritable.
 #[test]
@@ -1554,9 +1547,9 @@ fn a_session_may_write_vr_ides_state_folder_but_not_its_config_folder() {
     e.start(0);
     e.start(0);
     let l = e.starts(2);
-    let (file, own) = (hook_file(&l[0].settings), PathBuf::from(&l[0].handoff));
-    let other = PathBuf::from(&l[1].handoff);
+    let file = hook_file(&l[0].settings);
     let state = e.state();
+    let (own, other) = (state.join("run-a"), state.join("run-b"));
     assert!(
         own.starts_with(&state) && other.starts_with(&state),
         "{l:?}"
@@ -1590,7 +1583,7 @@ fn a_session_may_write_vr_ides_state_folder_but_not_its_config_folder() {
 
 /// AC-1 (D-WS2-35): a root that leaves the workspace is not taken back: the running session may
 /// still read it and run shell commands in it, may no longer write it (refused as any write
-/// outside, naming the state folder), keeps every other folder, and is not restarted; added
+/// outside, naming the state folder), keeps every other folder; added
 /// again, the root is writable again; a root added while it runs is writable until removed.
 #[test]
 fn a_root_leaving_the_workspace_stays_readable_and_is_no_longer_writable() {
@@ -1620,10 +1613,6 @@ fn a_root_leaving_the_workspace_stays_readable_and_is_no_longer_writable() {
     ] {
         check_shell(&r, &cmd, cwd, &Decision::Silent);
     }
-    assert!(
-        e.app.ai.restarts.is_empty(),
-        "no restart for a removed root"
-    );
     let t0 = Instant::now();
     while t0.elapsed() < Duration::from_millis(1500) {
         pass(&mut e.app, Instant::now());
@@ -1642,41 +1631,6 @@ fn a_root_leaving_the_workspace_stays_readable_and_is_no_longer_writable() {
     assert_eq!(hook(&file, "Write", &c.join("n.txt")), outside(&state));
     assert_eq!(hook(&file, "Read", &c.join("n.txt")), Decision::Silent);
     assert_eq!(hook(&file, "Edit", &in_b), Decision::Silent);
-    assert!(e.app.ai.restarts.is_empty());
-}
-
-/// A draft whose first line is empty (its text on the row below the prompt) is a draft: the
-/// restart planned after the roots file broke waits and the run is never hung up over it.
-#[test]
-fn a_planned_restart_waits_over_a_draft_below_an_empty_prompt_row() {
-    let mut e = Env::new();
-    let b = e.add("b");
-    let real = e.d.path().join("versions/2.1.332");
-    let text = std::fs::read_to_string(&real).unwrap();
-    let draft = text.replace(r"\342\235\257 \n", r"\342\235\257 \n  fix the login test\n");
-    assert_ne!(draft, text);
-    std::fs::write(&real, draft).unwrap();
-    e.start(0);
-    let file = hook_file(&e.starts(1)[0].settings);
-    e.idle(0);
-    crate::ai_tests::wait_for(&e.app, 0, |s| s.contains("fix the login test"));
-    let (serial, pid) = (e.app.ai.sessions[0].serial, e.app.ai.sessions[0].tab.pid());
-    // The usage folder refuses the rewrite: the file breaks and a restart is planned.
-    let usage = file.parent().unwrap().to_path_buf();
-    std::fs::set_permissions(&usage, std::fs::Permissions::from_mode(0o755)).unwrap();
-    e.remove(&b);
-    std::fs::set_permissions(&usage, std::fs::Permissions::from_mode(0o700)).unwrap();
-    assert!(e.app.ai.restarts.contains_key(&serial), "planned");
-    let t0 = Instant::now();
-    while t0.elapsed() < Duration::from_millis(2500) {
-        pass(&mut e.app, Instant::now());
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    assert_eq!(e.app.ai.sessions[0].tab.pid(), pid);
-    assert!(e.app.ai.sessions[0].running());
-    assert!(e.app.ai.restarts.contains_key(&serial), "still planned");
-    let log = std::fs::read_to_string(&e.log).unwrap();
-    assert_eq!(log.lines().filter(|l| *l == "END").count(), 1, "{log}");
 }
 
 /// A restart (Enter on an ended session) gets the roots open now, with the grant on.
@@ -1796,7 +1750,7 @@ fn the_setting_off_grants_nothing() {
 
 /// The roots file goes with the session's other files; one the folder check refuses to
 /// rewrite is removed, so every edit and shell call is refused (fail closed; reads still
-/// pass), with one notice, and the session is restarted at its next idle point.
+/// pass), with one notice.
 #[test]
 fn a_roots_file_that_cannot_be_kept_current_fails_closed() {
     let mut e = Env::new();
@@ -1805,7 +1759,6 @@ fn a_roots_file_that_cannot_be_kept_current_fails_closed() {
     e.start(0);
     let l = &e.starts(1)[0];
     let file = hook_file(&l.settings);
-    let serial = e.app.ai.sessions[0].serial;
     let usage = file.parent().unwrap().to_path_buf();
     std::fs::set_permissions(&usage, std::fs::Permissions::from_mode(0o755)).unwrap();
     e.remove(&b);
@@ -1819,7 +1772,6 @@ fn a_roots_file_that_cannot_be_kept_current_fails_closed() {
         decide(&sh("Bash", "ls", &e.a), read_roots(&file).as_ref()),
         Decision::Deny(BROKEN)
     );
-    assert!(e.app.ai.restarts.contains_key(&serial), "restart planned");
     let warn = e.app.t("ai_roots.sync_failed");
     let count = |app: &App| app.notices.iter().filter(|n| n.text == warn).count();
     assert_eq!(count(&e.app), 1, "{:?}", e.app.notices);

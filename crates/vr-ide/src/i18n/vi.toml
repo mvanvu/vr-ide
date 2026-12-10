@@ -89,7 +89,6 @@ already = "Ngôn ngữ giao diện đã là {name}"
 
 [cmd]
 "ai.changes" = "AI: Xem thay đổi"
-"ai.clear_context" = "AI: Xóa ngữ cảnh ngay"
 "ai.close" = "AI: Đóng phiên"
 "ai.grow" = "AI: Tăng chiều rộng khung"
 "ai.keep" = "AI: Giữ thay đổi"
@@ -728,7 +727,6 @@ f_keymap = "Sửa keymap.toml"
 f_keys = "Bảng phím"
 f_ai_accounts = "Tài khoản, mức dùng và chuyển đổi AI"
 f_command = "Lệnh này"
-f_ai_clear = "Xóa ngữ cảnh của phiên AI"
 
 [window]
 font_missing = "cài đặt: font_family {family} chưa được cài; dùng phông đơn cách của hệ thống ở cỡ {size} pt"
@@ -842,22 +840,6 @@ wait_none_free = "không còn tài khoản {tool} nào dùng được — tiếp
 wait_after_switch = "tiếp tục lúc {when} trên {account}"
 remove_all_in_use = "mọi tài khoản {tool} đang được một phiên đang mở dùng; đóng phiên đó để xóa tài khoản"
 remove_in_use_other = "Không xóa: {name} đang được một phiên khác dùng (ở cửa sổ vr-ide này hoặc cửa sổ khác); hãy đóng phiên đó trước"
-
-[auto_clear]
-done = "{who}: đã xóa ngữ cảnh và tiếp tục"
-asked = "{who}: còn {left}% ngữ cảnh; đã nhờ phiên ghi lời bàn giao"
-no_handoff = "{who}: không có lời bàn giao trong {minutes} phút; ngữ cảnh chưa bị xóa"
-write_failed = "{who}: không gõ được vào phiên; ngữ cảnh chưa bị xóa"
-not_own_file = "{who}: tệp bàn giao không phải tệp thường của bạn; đã xóa và không dùng"
-too_big = "{who}: tệp bàn giao lớn hơn {max} byte; đã xóa và không dùng"
-not_ready = "{who}: ô nhập của claude không trở lại sau /clear; dòng tiếp tục chưa được gõ"
-cmd_none = "Không có phiên AI nào để xóa"
-cmd_remote = "{who}: phiên của không gian SSH không được xóa từ đây"
-cmd_not_claude = "{who}: chỉ xóa được phiên claude"
-cmd_exited = "{who}: phiên đã thoát"
-cmd_busy = "{who}: đang xóa hoặc đang chuyển tài khoản cho phiên này"
-cmd_not_ready = "{who}: claude chưa ở ô nhập; hãy thử lại khi nó sẵn sàng"
-cmd_draft = "{who}: ô nhập còn chữ bạn chưa gửi; hãy gửi hoặc xóa trước"
 
 [rconnect]
 title = "SSH: {target}"
@@ -1015,8 +997,6 @@ newer_installed = "Đã cài một bản vr-ide mới hơn ({path}): IDE: Khởi
 grant_failed = "claude: không cấp được quyền vào các thư mục của workspace cho phiên này; phiên sẽ hỏi trước khi đọc hoặc sửa tệp ở đó."
 sync_failed = "claude: không cập nhật được danh sách thư mục workspace cho một phiên đang chạy; các lệnh làm việc với tệp và lệnh shell của phiên đó bị từ chối cho tới khi phiên khởi động lại, việc vr-ide tự làm khi phiên rảnh."
 old_claude = "claude: các phiên AI khởi động mà không có quyền vào các thư mục workspace vì bản claude này cũ hơn {version} hoặc không rõ phiên bản; phiên sẽ hỏi trước khi đọc hoặc sửa tệp ở đó."
-restart_stuck = "{session} không dùng được các lệnh làm việc với tệp và lệnh shell cho tới khi khởi động lại (nó hiện việc mà vr-ide không biết đã xong chưa); hãy tự khởi động lại khi nó xong"
-restart_failed = "{session} không dừng; các lệnh làm việc với tệp và lệnh shell của nó vẫn bị từ chối cho tới khi khởi động lại (hãy tự khởi động lại)"
 
 # S8a: AI sessions per place (D137: this task's own block).
 [ai_place]

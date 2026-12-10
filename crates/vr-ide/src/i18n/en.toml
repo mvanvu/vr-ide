@@ -93,7 +93,6 @@ already = "Interface language is already {name}"
 # Command titles (palette), by command name; kept equal to the title in the command table.
 [cmd]
 "ai.changes" = "AI: Show Changes"
-"ai.clear_context" = "AI: Clear Context Now"
 "ai.close" = "AI: Close Session"
 "ai.grow" = "AI: Increase Panel Width"
 "ai.keep" = "AI: Keep Change"
@@ -734,7 +733,6 @@ f_keymap = "Editing keymap.toml"
 f_keys = "The key table"
 f_ai_accounts = "AI accounts, usage and switching"
 f_command = "This command"
-f_ai_clear = "Clearing an AI session's context"
 
 [window]
 font_missing = "settings: font_family {family} is not installed; using the system monospace font at {size} pt"
@@ -848,22 +846,6 @@ wait_none_free = "no other {tool} account is free — continuing at {when} on {a
 wait_after_switch = "continuing at {when} on {account}"
 remove_all_in_use = "every {tool} account is in use by an open session; close it to remove the account"
 remove_in_use_other = "Not removed: {name} is in use by another session (in this or another vr-ide window); close it first"
-
-[auto_clear]
-done = "{who}: context cleared and resumed"
-asked = "{who}: {left}% context left; asked the session to write its hand-off"
-no_handoff = "{who}: no hand-off written within {minutes} minutes; the context was not cleared"
-write_failed = "{who}: could not type into the session; the context was not cleared"
-not_own_file = "{who}: the hand-off is not a plain file of yours; it was removed and not used"
-too_big = "{who}: the hand-off is over {max} bytes; it was removed and not used"
-not_ready = "{who}: claude's input box did not come back after /clear; the resume line was not typed"
-cmd_none = "No AI session to clear"
-cmd_remote = "{who}: a session of an SSH workspace is not cleared from here"
-cmd_not_claude = "{who}: only a claude session can be cleared"
-cmd_exited = "{who}: the session has exited"
-cmd_busy = "{who}: a clear or an account switch of this session is under way"
-cmd_not_ready = "{who}: claude is not at its input box; try again once it is"
-cmd_draft = "{who}: the input box holds text you have not sent; send or clear it first"
 
 [rconnect]
 title = "SSH: {target}"
@@ -1021,8 +1003,6 @@ newer_installed = "A newer vr-ide was installed ({path}): IDE: Reload (/reload) 
 grant_failed = "claude: this session could not be given access to the workspace folders; it asks before reading or editing files there."
 sync_failed = "claude: the list of workspace folders could not be updated for a running session; its file and shell tools are refused until it restarts, which vr-ide does at its next idle point."
 old_claude = "claude: AI sessions start without access to the workspace folders because this claude is older than {version} or its version is unknown; they ask before reading or editing files there."
-restart_stuck = "{session} cannot use its file and shell tools until it restarts (it shows work vr-ide does not know is finished); restart it yourself when it is done"
-restart_failed = "{session} did not end; its file and shell tools stay refused until it restarts (restart it yourself)"
 
 # S8a: AI sessions per place (D137: this task's own block).
 [ai_place]

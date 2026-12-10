@@ -92,11 +92,6 @@ impl Start<'_> {
     }
 }
 
-/// The hand-off file of a local claude run (HU-0, [`super::auto_clear`]): the session writes its
-/// one-line resume prompt there at a clean stop point and vr-ide clears its context and types
-/// that line back. Inherited values are removed with the other `VR_IDE_*` variables.
-pub const HANDOFF_ENV: &str = "VR_IDE_HANDOFF";
-
 /// The words `tool` resumes one conversation by its id with (the id follows as its own
 /// argument). Fixed per tool like the account variables, never from settings: claude
 /// `--resume <id>`, codex `resume <id>` (its subcommand, codex 0.144.1; SEC-32).
