@@ -927,14 +927,18 @@ fn remote_connect_recent_list_is_private_and_kept_apart_from_local_recents() {
     assert_eq!(mode, 0o600);
     let dir_mode = std::fs::metadata(&state_dir).unwrap().permissions().mode() & 0o777;
     assert_eq!(dir_mode, 0o700);
-    let names: Vec<String> = std::fs::read_dir(&state_dir)
+    let mut names: Vec<String> = std::fs::read_dir(&state_dir)
         .unwrap()
         .map(|e| e.unwrap().file_name().to_string_lossy().into())
         .collect();
+    names.sort();
     assert_eq!(
         names,
-        vec![remote_recent::FILE.to_string()],
-        "no other recent file"
+        vec![
+            remote_recent::FILE.to_string(),
+            format!("{}.lock", remote_recent::FILE)
+        ],
+        "no other recent file, only the list's own lock"
     );
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "bob@h\t/srv/a\n");
 }

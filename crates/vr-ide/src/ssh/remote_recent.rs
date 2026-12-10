@@ -7,14 +7,16 @@
 //! control and direction characters, both when written and when read back: another program of
 //! the same user may have written the file, and a file that others could have written is
 //! ignored (same rules as `ssh-recent`). The file names hosts and server paths, so it is
-//! private (0600 in a 0700 folder) and replaced atomically.
+//! private (0600 in a 0700 folder) and replaced atomically. Every change reads, changes and
+//! writes the list under its own `remote-recent.lock` ([`super::recent::with_lock`]), so two
+//! windows changing it at the same moment both keep their change.
 
-use std::io::Write;
+use std::io;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 
 use super::Target;
-use crate::recovery::{create_private_dir, create_private_file};
+use super::recent::{LOCK_WAIT, with_lock, write_records};
 
 /// Entries kept at most (plan: at most 20).
 pub const MAX: usize = 20;
@@ -115,30 +117,42 @@ pub fn load(path: &Path) -> Vec<Entry> {
 }
 
 /// Puts `entry` first in the list at `path` (the same host with the same folders goes from its
-/// older place) and returns the new list. The new file is written beside the old one and
-/// renamed over it, so a link at `path` is replaced, never written through.
-pub fn record(path: &Path, entry: &Entry) -> std::io::Result<Vec<Entry>> {
-    let mut list = load(path);
-    list.retain(|e| e != entry);
-    list.insert(0, entry.clone());
-    list.truncate(MAX);
-    store(path, list)
+/// older place) and returns the new list. The list is read and written under its lock, so an
+/// entry another window wrote meanwhile is kept. The new file is written beside the old one
+/// and renamed over it, so a link at `path` is replaced, never written through.
+pub fn record(path: &Path, entry: &Entry) -> io::Result<Vec<Entry>> {
+    with_lock(path, LOCK_WAIT, || {
+        let mut list = load(path);
+        list.retain(|e| e != entry);
+        list.insert(0, entry.clone());
+        list.truncate(MAX);
+        store(path, list)
+    })
 }
 
 /// Takes every entry of `target` out of the list at `path` (Forget SSH target, AC-S7; the same
-/// destination however it was written, [`Target::same_place`]) and returns the new list. The
-/// file is rewritten (atomically, as [`record`] does) only when it held such an entry.
-pub fn remove_target(path: &Path, target: &Target) -> std::io::Result<Vec<Entry>> {
-    let list = load(path);
+/// destination however it was written, [`Target::same_place`]) and returns the new list. Read
+/// and written under the list's lock, as [`record`] does; the file is rewritten only when it
+/// held such an entry. A list without one is left alone without taking the lock: an entry
+/// written after that read comes after the forget.
+pub fn remove_target(path: &Path, target: &Target) -> io::Result<Vec<Entry>> {
     let of_target = |e: &Entry| Target::parse(&e.host).is_some_and(|t| t.same_place(target));
-    if !list.iter().any(of_target) {
-        return Ok(list);
+    let seen = load(path);
+    if !seen.iter().any(of_target) {
+        return Ok(seen);
     }
-    store(path, list.into_iter().filter(|e| !of_target(e)).collect())
+    with_lock(path, LOCK_WAIT, || {
+        let list = load(path);
+        if !list.iter().any(of_target) {
+            return Ok(list);
+        }
+        store(path, list.into_iter().filter(|e| !of_target(e)).collect())
+    })
 }
 
-/// Writes `list` to `path` (cut to fit [`MAX_BYTES`]) and returns what was written.
-fn store(path: &Path, list: Vec<Entry>) -> std::io::Result<Vec<Entry>> {
+/// Writes `list` to `path` (cut to fit [`MAX_BYTES`]) and returns what was written. Called
+/// under the list's lock only.
+fn store(path: &Path, list: Vec<Entry>) -> io::Result<Vec<Entry>> {
     let mut list = list;
     let mut records: Vec<String> = list.iter().map(Entry::to_record).collect();
     // Long lines could make the file larger than a load accepts: the oldest go first.
@@ -146,24 +160,5 @@ fn store(path: &Path, list: Vec<Entry>) -> std::io::Result<Vec<Entry>> {
         records.pop();
         list.pop();
     }
-    let dir = path
-        .parent()
-        .ok_or_else(|| std::io::Error::other("the recent file has no folder"))?;
-    create_private_dir(dir)?;
-    let name = path.file_name().unwrap_or_default().to_string_lossy();
-    let tmp = dir.join(format!(".{name}.{}.tmp", std::process::id()));
-    // Left by a run that died between the write and the rename.
-    let _ = std::fs::remove_file(&tmp);
-    let written = (|| {
-        let mut f = create_private_file(&tmp)?;
-        for r in &records {
-            writeln!(f, "{r}")?;
-        }
-        f.sync_all()?;
-        std::fs::rename(&tmp, path)
-    })();
-    if written.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
-    written.map(|()| list)
+    write_records(path, &records).map(|()| list)
 }
