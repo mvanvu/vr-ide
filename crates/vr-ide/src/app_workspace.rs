@@ -112,10 +112,7 @@ impl App {
     /// Shows `picker` as the modal folder picker popup (the palette and the explorer menu
     /// close); `why` says what the pick does.
     pub(crate) fn show_folder_picker(&mut self, picker: FolderPicker, why: PickFor) {
-        let adds = matches!(
-            why,
-            PickFor::AddWorkspace | PickFor::AddFolder(_)
-        );
+        let adds = matches!(why, PickFor::AddWorkspace | PickFor::AddFolder(_));
         let picker = picker.adding(adds);
         commands::palette::close(self);
         self.explorer.menu = None;
@@ -245,12 +242,10 @@ impl App {
             return;
         };
         let result = match done {
-            JobDone::Add(r) => {
-                match server {
-                    Some((place, replace)) => self.finish_server_add(place, r, replace).map(|_| ()),
-                    None => self.finish_add(r).map(|_| ()),
-                }
-            }
+            JobDone::Add(r) => match server {
+                Some((place, replace)) => self.finish_server_add(place, r, replace).map(|_| ()),
+                None => self.finish_add(r).map(|_| ()),
+            },
             JobDone::Open(r) => self.finish_open(r),
             JobDone::AddAll(r) => self.finish_add_all(r),
         };
@@ -321,9 +316,7 @@ impl App {
             return None;
         };
         match done {
-            JobDone::Add(r) => {
-                self.finish_server_add(place, r, replace).transpose()
-            }
+            JobDone::Add(r) => self.finish_server_add(place, r, replace).transpose(),
             JobDone::Open(_) | JobDone::AddAll(_) => None,
         }
     }
@@ -431,8 +424,8 @@ impl App {
 
     /// The welcome screen's recent workspace row (D-WS2-1): the entry's `.vr-workspace` file
     /// or folders are read off the UI thread like [`App::open_workspace_from`], then added to
-    /// the open roots ([`App::finish_add_all`]). Nothing asks and nothing closes: terminals and
-    /// Terminals keep the folders they run in.
+    /// the open roots ([`App::finish_add_all`]). Nothing asks and nothing closes;
+    /// terminals keep the folders they run in.
     pub fn add_recent_workspace(
         &mut self,
         entry: &vr_config::RecentWorkspace,

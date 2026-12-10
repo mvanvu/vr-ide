@@ -11,8 +11,8 @@ use vr_almanac::{Almanac, Day, LunarDate, Weekday};
 use ratatui::layout::Rect;
 
 use super::{Palette, Pen, WelcomeHit, text_width};
-use crate::time::{Zone, civil_from_days, days_from_civil};
 use crate::i18n::{self, Lang};
+use crate::time::{Zone, civil_from_days, days_from_civil};
 
 /// A solar date: year, month, day.
 pub type Date = (i32, u32, u32);

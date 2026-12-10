@@ -32,3 +32,16 @@ Status: DONE. Last `cargo check --workspace --all-targets` (4th, via run-heavy.s
 | USER-13 "vr-ide code is the primary decision maker" | pass | removal only; no model-decided behaviour added |
 | USER-20 "Rust builds never run in parallel and never per task" | pass | check runs one at a time via run-heavy.sh; 3 checks used (more than 1+1), no tests/clippy/build |
 | USER-21 "never name the user's other projects, customers, hosts, key files, accounts or company" | pass | none named |
+
+## Round 1
+
+Findings fixed (crates/vr-ide only):
+1. tests/remote_guard.rs `session_case`: `vr_ide::session::save_on_quit(app);` restored after the terminal start, before session.toml is read.
+2. src/links.rs `follow_modifiers`: single-element loop replaced by a plain `let pane = Pane::Terminal; if let ... && ...`.
+3. rustfmt --edition 2024 run on the changed files (event_loop.rs, session.rs, ui/welcome.rs, app_workspace.rs, links.rs, frontend.rs, syntax.rs, theme/ansi.rs, ui/folder_picker.rs, ui/terminal_view.rs, tests/remote_guard.rs); app_workspace.rs `--check` clean.
+4. app_workspace.rs doc: "terminals keep the folders they run in." now follows a semicolon, lowercase.
+5. AI words removed in comments: frontend.rs (2), syntax.rs, theme/ansi.rs, ui/folder_picker.rs, ui/terminal_view.rs.
+
+Compile check: `run-heavy.sh cargo check --workspace --all-targets` failed in crates/vr-proto/src/limits.rs:300 (unexpected closing delimiter, another agent's in-progress edit; not touched). vr-ide not yet compiled in this round; re-run once vr-proto builds.
+
+Rule compliance: unchanged from the round-0 table above; USER-13 pass, USER-20 pass (one queued check), USER-21 pass.

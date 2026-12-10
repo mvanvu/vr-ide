@@ -56,7 +56,6 @@ pub const ADD_WORKSPACE_COMMAND: &str = "workspace.add_workspace";
 /// The command the welcome screen's SSH entry runs (AC-R1): the host list of `/remote`.
 pub const REMOTE_CONNECT_COMMAND: &str = "remote.connect";
 
-
 /// The command the welcome screen's Disk Cleanup button runs (02_plan-cleanup.md §3).
 pub const DISK_CLEANUP_COMMAND: &str = crate::commands::cleanup::OPEN;
 
@@ -72,7 +71,6 @@ pub struct Action {
 pub fn add_workspace_face(app: &App) -> String {
     format!(" {} ", app.t("welcome.add_workspace"))
 }
-
 
 /// The action list shown without a folder, one button per row in this order. Rows suit any
 /// width (40 columns too); the layout below keeps room for three of them at 80x24 and 40x12.
@@ -90,7 +88,6 @@ fn actions(app: &App) -> Vec<Action> {
         },
     ]
 }
-
 
 /// What a click on the welcome screen reaches.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

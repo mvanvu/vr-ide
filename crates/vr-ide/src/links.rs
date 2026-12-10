@@ -303,13 +303,11 @@ pub(crate) fn follow_modifiers(app: &mut App, ev: &MouseEvent) {
         return;
     }
     let at = Position::new(ev.column, ev.row);
-    for pane in [Pane::Terminal] {
-        if let Some(r) = app.links.grid_rect(pane)
-            && r.contains(at)
-        {
-            app.links.hover = hit(app, pane, ev, r).map(|(_, h)| h);
-            return;
-        }
+    let pane = Pane::Terminal;
+    if let Some(r) = app.links.grid_rect(pane)
+        && r.contains(at)
+    {
+        app.links.hover = hit(app, pane, ev, r).map(|(_, h)| h);
     }
 }
 

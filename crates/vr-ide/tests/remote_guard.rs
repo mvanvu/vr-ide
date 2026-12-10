@@ -2580,6 +2580,7 @@ fn session_case(remote_rows: bool) {
             expand(app, &r.join("src"));
             app.run_command("terminal.new", CmdArgs::None);
             assert!(settle(app, ANSWER, |a| !a.terminal.tabs.is_empty()));
+            vr_ide::session::save_on_quit(app);
             let text = std::fs::read_to_string(&file).expect("session.toml written");
             let saved: vr_ide::session::Session = toml::from_str(&text).unwrap();
             assert!(saved.roots.is_empty(), "no local root: {text}");
@@ -3192,34 +3193,31 @@ fn save_and_terminal_start_mixed(sweep: &Sweep, active: Active) -> Vec<String> {
             );
         }),
     );
-    wrong.extend(
-        sweep.step_in(
-            &format!("terminal start [{name} active]"),
-            None,
-            &make,
-            &|app| {
-                let from = m.spawned().len();
-                let pids: HashSet<String> =
-                    children().into_iter().map(|(pid, _)| pid).collect();
-                app.run_command("terminal.new", CmdArgs::None);
-                let came = settle(app, ANSWER, |_| {
-                    (started_since(m, from, &pids).iter()).any(|(cwd, _)| *cwd == want)
-                });
-                assert!(
-                    came,
-                    "a shell started in {}: {:?} / {:?}",
-                    want.display(),
-                    started_since(m, from, &pids),
-                    notices(app)
-                );
-                assert_eq!(
-                    app.terminal.tabs[0].is_remote(),
-                    active == Active::Ssh,
-                    "the terminal's PTY is the active place's"
-                );
-            },
-        ),
-    );
+    wrong.extend(sweep.step_in(
+        &format!("terminal start [{name} active]"),
+        None,
+        &make,
+        &|app| {
+            let from = m.spawned().len();
+            let pids: HashSet<String> = children().into_iter().map(|(pid, _)| pid).collect();
+            app.run_command("terminal.new", CmdArgs::None);
+            let came = settle(app, ANSWER, |_| {
+                (started_since(m, from, &pids).iter()).any(|(cwd, _)| *cwd == want)
+            });
+            assert!(
+                came,
+                "a shell started in {}: {:?} / {:?}",
+                want.display(),
+                started_since(m, from, &pids),
+                notices(app)
+            );
+            assert_eq!(
+                app.terminal.tabs[0].is_remote(),
+                active == Active::Ssh,
+                "the terminal's PTY is the active place's"
+            );
+        },
+    ));
     wrong
 }
 

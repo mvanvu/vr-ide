@@ -67,8 +67,8 @@ pub trait Frontend {
     /// The cell area of the text cursor after a draw (`None`: no cursor shown), where an input
     /// method puts its candidate window.
     fn set_ime_area(&mut self, area: Option<Rect>);
-    /// An embedded program rang the bell or sent a notification for an AI session the user is
-    /// not viewing (a new attention mark).
+    /// An embedded program rang the bell or sent a notification the user is
+    /// not looking at (a new attention mark).
     fn request_attention(&mut self);
     /// Whether key events tell apart every modified key (kitty protocol in a terminal);
     /// `App::report_keyboard` takes it, and `chord_from_key` decodes with it.
@@ -131,7 +131,7 @@ impl<W: Write> Frontend for Crossterm<W> {
 
     fn set_ime_area(&mut self, _area: Option<Rect>) {}
 
-    /// The bell already reached the terminal through the AI session's own notice.
+    /// The bell already reached the terminal through the terminal itself.
     fn request_attention(&mut self) {}
 
     fn keyboard_enhanced(&self) -> bool {

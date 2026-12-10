@@ -307,10 +307,7 @@ pub struct Restore {
 }
 
 /// The session lock, or why not (a notice).
-fn lock_or_notice(
-    dir: &Path,
-    notices: &mut Vec<(NoticeLevel, StartNotice)>,
-) -> Option<File> {
+fn lock_or_notice(dir: &Path, notices: &mut Vec<(NoticeLevel, StartNotice)>) -> Option<File> {
     let lock = match take_lock(dir) {
         Ok(Some(f)) => Some(f),
         Ok(None) => {
@@ -549,8 +546,6 @@ fn reload_notice(app: &mut App, ran: usize, r: &ReloadSection) {
 fn keeper_saves(app: &App) -> bool {
     app.session.as_ref().is_some_and(Keeper::saves)
 }
-
-
 
 /// Each saved SSH place comes back disconnected (SEC-S5, SEC-R17, D118-4): its section shows
 /// its folders and keeps its expanded folders, and nothing is connected, started or read (on
@@ -1315,7 +1310,6 @@ pub fn sanitize(mut s: Session) -> Session {
     }
     s
 }
-
 
 // ---- the file ----------------------------------------------------------------------------
 

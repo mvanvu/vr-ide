@@ -331,8 +331,6 @@ fn handle_event(app: &mut App, event: Event) {
     }
 }
 
-
-
 /// One turn of any frontend's loop: handles `events` in order (the ones after a quit are left
 /// unread, `events` is consumed lazily), runs the background pass at `now`, draws when something
 /// changed and gives the frontend the title, cursor shape and IME area when they changed. The
@@ -789,5 +787,4 @@ mod tests {
         assert!(f.titles.is_empty());
         assert_eq!(f.attention, 0);
     }
-
 }
