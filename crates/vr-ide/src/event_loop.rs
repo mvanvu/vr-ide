@@ -487,9 +487,14 @@ mod tests {
             wait,
         );
         let took = t0.elapsed();
-        // The exit returning at all proves the wait is bounded; the ordering is checked
-        // against `took - wait`, which load moves together with both timestamps.
-        assert!(took >= wait, "{took:?}");
+        // The wait ran and stayed bounded: the known work after recovery is about 1 s, so a
+        // 30 s margin tolerates load but catches an ignored bound or an extra wait. The
+        // ordering is checked against `took - wait`, which load moves together with both
+        // timestamps.
+        assert!(
+            took >= wait && took < wait + Duration::from_secs(30),
+            "{took:?}"
+        );
         let restored = restored.expect("terminal restored");
         assert!(
             restored + wait <= took,
