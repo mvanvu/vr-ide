@@ -369,7 +369,7 @@ yet" (or the feature's own note); with the local place active they work as alway
 - opening local folders, local workspace files, local recent files or recent workspaces, saving a
   workspace file;
 - editing `settings.toml` and `keymap.toml`, and the key table;
-- reattaching a terminal after a drop (they restart instead);
+- reattaching a terminal after a drop (it restarts instead);
 - copying or moving between places;
 - trash on the server, automatic connect at `--session` start, a command-line `--ssh` option,
   macOS or BSD servers, port forwarding.

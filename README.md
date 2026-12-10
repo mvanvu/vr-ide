@@ -343,7 +343,7 @@ session, when the saved session had none, or when `session.toml` cannot be read.
 current directory). With no folder:
 
 - The welcome screen says `No folder open` and shows two buttons, each with its key beside it:
-  `+ Add workspace` (`shift+f1`). A click, or the key, runs it.
+  `+ Add workspace` (`shift+f1`) and `SSH: Connect to Host…` (`ctrl+f1`). A click, or the key, runs it.
   The explorer says `No folder open` / `shift+f1: add one`, the status bar says `No folder open`
   and the window title is `vr-ide`.
 - **Add workspace** opens the in-IDE folder picker (below), titled `Add Workspace`. The folder you
@@ -872,8 +872,8 @@ with your terminal's own paste shortcut (bracketed paste is supported).
 
 Earlier versions had AI tools (an AI panel, accounts, usage limits, change review and a team
 feature) that kept data in vr-ide's state folder (`~/.local/state/vr-ide/`). On the first start
-after upgrading, vr-ide asks once whether to remove that data. Keep is the default; Keep holds
-until another build or install of vr-ide. Nothing outside the state folder is touched. Files
+after upgrading, vr-ide removes the old team folders on its own and asks once whether to remove the AI tools data. Keep is the default and holds
+until another build or install of vr-ide; Esc decides nothing, so the question comes back at the next start. Data an old window still uses is skipped and named. Nothing outside the state folder is touched. Files
 named `.vr-ide-reverted-*` that an old change review left beside your project files are not
 removed; delete them by hand if you do not want them.
 
