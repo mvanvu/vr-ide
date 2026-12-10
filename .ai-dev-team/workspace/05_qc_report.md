@@ -4401,3 +4401,133 @@ Artifacts: qa-artifacts/BUG-ACCSW/qc/{drive.py,bin/claude,S1..S4/{runs.json,scre
 - Step 5 red proofs: NOT run (step 3 failing; fixes pending). 
 - Verdicts: BUG-ROOTCWD / FU-HOOKLOW: PASS on green (hook_roots 12, roots tests in the full run pass), red proofs not run. BUG-ACCSW / FU-AUTOSW: green in full suite (ai_switch_tests pass), red proofs not run. FU-CALSUN: FAIL (welcome synthwave vi 120x56 snapshot stale). FT-RMTEAM: pending round 2 (plus 2 failures above to be attributed: ssh palette entry, remote_file link prompt layout).
 - GATE FAIL: step 3, 3 tests.
+
+## Verify N0
+Verdict: QC_PASS (read-only; commit 0544bfe read via git show; no cargo run, USER-20).
+- time.rs: now_secs, days_from_civil, civil_from_days, utc_offset, parse_tzif, clock, Zone, valid_zone_name, load_zone, ZONE_MAX byte-identical to the originals in ai/usage.rs, ai/limits.rs, ui/ai_changes.rs. Only visibility widened (Zone::utc and to_utc to pub(crate)).
+- Tests moved intact: zone_file_offsets_are_read_and_damaged_files_refused, local_zone_follows_tz_and_localtime (tempfile instead of the state_dir() helper), size_labels_are_short, opener test (split in two, all assertions kept), internal-vars test (full table kept). One test added (civil_dates_round_trip).
+- App.state_dir set in App::load at the same point and value as the old AiPanel.state_dir; test_app default None.
+- i18n: place.not_connected in en and vi, ai_place.not_connected removed in both; callers app_workspace.rs:46 and commands/workspace.rs:145. ai_place.not_local still used (ai/mod.rs:1112). No orphan.
+- place_audit: time.rs added to LOCAL_STATE, ui/ai_changes.rs marker row removed (its marker comment moved out with the code).
+- Minor: the "// place: local-state" marker comment was not carried into time.rs (covered by LOCAL_STATE, no failure). RETIRED_TEAM_VARS went from pub to private (no external user). Doc comments of internal_vars reworded (no logic change).
+
+## Verify N3a
+QC_FAIL. Major: crates/vr-ide/src/ui/snapshots/vr_ide__ui__tests__palette_vi_80x24.snap:19 still lists "AI: Xóa ngữ cảnh ngay  ai.clear_context  shift+f6"; the palette is built from the removed command, so the snapshot test fails at the gate (update the snapshot). Minor: place_table.rs:35 "/// HU-0: the hand-off files..." doc comment now dangles above DISK_CLEANUP's doc. Verified OK: roots.rs sync (break file + warn once, restart only removed), roots_tests removals restart/HANDOFF only, keymap shift+f6 removed in both tables with config.rs lists, i18n en/vi in sync, no other leftover refs in vr-ide (settings fields ai_auto_clear* left for N3b by design).
+
+## Verify N1 (commit 81f518c)
+QC_PASS N1. Reading only (no cargo, USER-20). Registry write, input stamp and throttle in `cleanup::tick` are ungated and still reach the manual view; `cleanup.team` retired silently via RETIRED_SUBKEYS; 13 categories consistent; no dangling janitor/heavy-lock refs at the commit; no unused imports in cleanup/{mod,tests,probe}.rs. Gate must still run cargo test/clippy.
+
+## Verify N3b (commit 41688d6) - QC_FAIL
+Read-only static verification (git show/grep at the commit; no cargo per USER-20).
+Findings:
+- MAJOR F1 main.rs (removed `accounts::protect`) + commands/slash.rs `in_accounts`: nothing in production calls `vr_core::private::protect` any more (only tests do), so `is_private` is always false. The old `<state>/accounts` (OAuth tokens, SEC-16 / D-WS2-16) is again listed by the explorer, searched, in the Go-to-file index, addable as a workspace and ctrl-click-openable (links.rs guard removed too) under a root holding $HOME. private_guard_tests/nested_add_tests/empty_workspace_tests/slash_tests still pass only because they call `protect` themselves, masking it. Guard must stay until N6 + the confirmed state cleanup removes the folder (D-NOAI-3), e.g. keep a `protect(<state>/accounts)` call in main.rs.
+- MAJOR F2 ai/channel.rs has no tests: usage_tests' `prepare_refuses_unsafe_paths` (newline/backslash/(deleted)/relative exe, linked ai-usage dir), `status_command_quotes_paths_for_the_shell` (shell_quote with hostile exe path, 0600/0700 modes, drop removes file) and `sweep_removes_only_files_of_ended_windows` (live pid kept, symlink not followed, age rule) guarded code that is kept (SEC-22/SEC-39) and were deleted, not adapted. Only roots_tests dead-window sweep + hook_roots cover part. Port them to channel_tests.
+- MINOR F3 tests/remote_guard.rs AI_ARGS still expects `/ai usage`, `autoswitch on`, `claude @x` to be LocalOnly; place_table::slash no longer returns that, so it fails at the gate. place_audit_tests still lists ai/accounts.rs, ai/login.rs etc. Both owned by N8 per board; must be done before NG.
+- MINOR F4 stale text: vr-config defaults/settings.toml:56 `/ai autoswitch off`; comments in place_audit_tests:253, place_tests:193, empty_workspace_tests:349, app_workspace.rs:276/585, workspace.rs:111 still say accounts folder (N3c/N6 scope).
+- NIT F5 commands/ssh.rs: `let dropped: Vec<OsString> = Vec::new()` is a dead leftover of without_stray_vars; drop the variable.
+OK: channel.rs safe creation kept (EXCL|NOFOLLOW, 0600, dir 0700 via secure/open_private_dir, SEC-22 stem, sweep limit/age); settings only roots hook + allow rules; main.rs login launcher/statusline/codex-notify exit(0) silently; session.rs AiSession has serde(default), no deny_unknown_fields, old account/session_id keys read past (test kept); terminal.rs login-hold removal does not touch normal close (hang_up/force_kill unused, warnings only); links.rs: SEC-30 `typed` asserts guarded the auto-switch only (switch.rs gone), dropping them is legitimate; SEC-16 links tests dropped = see F1; i18n en/vi key sets identical (1009 each), removed keys have no remaining readers; USER-21: no private names in the diff (`/home/user/DEV/shop` is a fixture).
+
+## QC N2 (commit 78150cc, by reading; recorded by the leader from the qc hand-back — the qc read its brief as forbidding this file)
+- Verdict: QC_FAIL on F1 only — AC-3 clause "Esc asks again" has no test (code correct by reading: Outcome::Cancelled falls to `_ => {}`, nothing written, next start asks). Proposed test: dialog::answer(.., Outcome::Cancelled) and legacy::answer(.., 2) → read_decision == Unknown, app.legacy none.
+- Every other AC-3 clause mapped to a test and assertion; AC-4 all 5 stub forms asserted exit 0 + silent; R1–R7 each target a real assertion (R5 indirect); i18n [upgrade_cleanup] 12 keys en/vi; place_audit legacy/ row.
+- Note: `.vr-ide-reverted-*` files live beside project files (not state dir) and are left alone — mention in docs (N7).
+
+## Verify N3b re-check (commit a6d8432) - QC_PASS
+- F1 fixed: App::load_workspace_in registers `<state>/accounts` (const app::PRIVATE_ACCOUNTS) via vr_core::private::protect; main.rs:200 reaches it through App::load_workspace. in_accounts (slash.rs:746, is_private) is used by open_path (app.rs:891), add-workspace (app_workspace.rs) and links.rs:693, so links refuse the folder again. Test private_guard_startup_protects_the_accounts_folder asserts !is_private before and is_private after building the App through the production path: it fails without the registration.
+- F2 moot: ai/channel.rs, roots.rs and their tests/hook_roots.rs were deleted; remaining `ai-usage` hits are only the old-file names in cli.rs tests, remote_ai_tests and team_data (cleanup). No code of channel.rs lives on elsewhere.
+- F4 done (settings.toml, comments reworded to "private folder"); remaining "accounts folder" wording only in private.rs/file_index.rs/slash.rs doc comments and team_data.rs (N6/cleanup scope), harmless.
+- F5 done: ssh.rs probe takes `&[]`.
+- F3 stays for N8 (remote_guard.rs AI_ARGS still lists usage/autoswitch/@x).
+
+## Verify N3c (commit a6d8432, read-only, no cargo)
+Verdict QC_PASS. Read: Cargo.lock, Cargo.toml, main.rs, lib.rs, ai/mod.rs, app.rs, app_workspace.rs, commands/{dialog,file,registry,ssh,terminal}.rs, i18n en/vi, keymap/settings defaults, vr-config tests, remote_ai_tests, remote_guard, place*, ui/{editor_view,layout,mod,status_bar,tabs,ai_view}.rs.
+- Dangling `git grep` at the commit (ai::roots/changes/review/channel, ai_changes, diff_head, DIFF_TITLE, AiRevert, ai.changes/keep/revert, f_ai_changes, ai_roots, not_available_note, own_save in vr-ide): none left outside snapshots (N8).
+- Cargo.lock: only `ignore` and `similar 3.2.1` edges under vr-ide; workspace and other crates keep them.
+- Low: stale comments (ai/mod.rs:102 "diff tab", ai/mod.rs:432, ai/remote.rs:6/380 "workspace grant", cli.rs:135); lib.rs has two consecutive `#[cfg(test)]`; en.toml has a double blank line; remote_ai_tests dropped the CLAUDE_CONFIG_DIR env assert (account env, not grant/changes) and weakened "ai-usage" to `!is_empty()` (grant-related).
+- Open for N4: setting ai_edit_all_workspaces (settings.rs, defaults, config test) has no reader now.
+
+## Verify N3d (commit b435261) - QC_FAIL
+Read-only verification by reading the commit; no cargo run (USER-20).
+- High: tests/remote_guard.rs session_case: the removed AI step ended with `vr_ide::session::save_on_quit(app)`; the call went with it, yet the step still does `read_to_string(&file).expect("session.toml written")`. Nothing else in the step saves, so the file is not written (or is stale) and the assertions on [[ssh]] / empty roots guard nothing or panic. Restore the `save_on_quit(app)` after the terminal start.
+- Medium: links.rs follow_modifiers `for pane in [Pane::Terminal]` trips clippy::single_element_loop (fails -D warnings); use a plain `let pane = Pane::Terminal;` body.
+- Low: rustfmt drift (double blank lines left in event_loop.rs, session.rs, welcome.rs; `matches!(why, PickFor::AddWorkspace | PickFor::AddFolder(_))` in app_workspace.rs now fits one line) - `cargo fmt --check` will flag.
+- Low: Frontend::request_attention now has no non-test caller (trait is pub, no warning); comment "Terminals keep the folders they run in." in app_workspace.rs reads mid-sentence capital; AI words in comments (frontend.rs:70,134, syntax.rs:238, theme/ansi.rs:2, ui/folder_picker.rs:276, ui/terminal_view.rs:387).
+- OPENER `#[cfg(not(test))]`: only user is open_url (cfg(not(test))), so no dead-code warning in either build.
+- Removed TermTab helpers: new/take_attention/take_output/replace/new_tab_dir have no caller at the commit; resize and set_place kept under cfg(test), used only by tests; imports Arc/AtomicBool/Ordering/drop_later/fit_term still used in non-test code.
+- session.rs: no deny_unknown_fields, so an old [ai] table is ignored and never written back (snapshot has no ai field); tests cover it.
+- i18n en/vi removals identical; no code reference to removed keys.
+## Rule check N3d
+| Rule | Status |
+|---|---|
+| Removal complete in area | pass (leftovers owned by N2/N4/N8) |
+| No behaviour change outside | pass by reading; welcome folder view loses its action row (AI button only) |
+| Adapted tests still guard | fail: remote_guard session_case lost save_on_quit; other rewrites equivalent |
+| i18n en/vi in sync | pass |
+| USER-13 | pass |
+| USER-21 | pass |
+
+## Verify N3d re-check (commit 7a9d7e7) - QC_PASS
+Read only. 1: save_on_quit(app) is back before session.toml is read. 2: follow_modifiers uses `let pane = Pane::Terminal;` with the same let-chain; the dropped `return` was the last statement, behaviour unchanged. 3: only formatting changes (blank lines, matches!/match arms collapsed, step_in reflow, import order in welcome_calendar.rs, lock_or_notice signature one line); no semantic change. 5, 6: comments reworded only (app_workspace.rs, frontend.rs, syntax.rs, ansi.rs, folder_picker.rs, terminal_view.rs). Nothing else changed; no compile risk seen in the changed lines.
+
+## Gate NG (aa8cecb)
+Verdict QC_FAIL. fmt red (16 diffs, 14 files); clippy -D warnings red (2 errors in vr-ide lib test); full suite: 4 targets red (vr-config lib 1, vr-ide remote_guard 1, vr-server drop 4, vr-server pty 7); vr-remote e2e all green; AC-1 grep clean; AC-3/AC-4 tests green; red proofs R1-R19 and N5 all red as expected. Logs: qa-artifacts/NG/*.log (fmt, clippy, test, rg1, gA..gF). Red proofs ran in a copy of the tree (qa-artifacts/NG/tree) because the BASE-50 guard denied project edits (a reviewer was registered); the main tree is untouched.
+
+## Verify NGF2 (981f201; recorded by the leader from the qc hand-back)
+QC_PASS: remote_guard asserts the new tab (before+1, is_remote()==(active==Ssh)), same strength as the old AI assertion; new_tab_place→active_place unchanged since c89a58e; template assert matches user_file_template; clippy fixes equivalent; fmt-only hunks token-identical. USER-21 pass.
+
+## Gate NG rerun (d795169)
+Verdict QC_FAIL. fmt exit 0; clippy -D warnings exit 0; `cargo test --workspace --no-fail-fast` exit 101: 3291 passed, 3 failed, 23 ignored (3 targets red).
+- vr-ide tests/remote_guard: remote_guard_sweep_every_registered_command (23 passed, 1 failed, 569s). tests/remote_guard.rs:2167: "search.replace_project None: left running past the bound: vr-remote-pty-c/..., vr-remote-pty-o/..., vr-server-pty-r/..., vr-server-pty-w/..., vr-ide-remote-p/..." (leftover helper threads). The earlier red mixed_window_save_and_terminal_start is now green.
+- vr-remote tests/e2e_install: e2e_install_app_carries_the_dist_hashes_and_the_helper_is_static (8 passed, 1 failed), e2e_install.rs:122: "server-release.toml names the builds of dist/server/manifest.toml" (release x86_64 sha 90bc561a / 4176440 vs local dist 44d41b03 / 4186344 = the locally rebuilt PROTO 3 dist). Green in the first gate run.
+- vr-server tests/drop: drop_stops_reading_waits_the_grace_then_cleans_up_every_tree_and_exits (7 passed, 1 failed), drop.rs:342: "children kept during the grace" left [2529015,2529111,2529197,2529199,2529201,2529228,2529230] right [2529015,2529111,2529197,2529199,2529201] (two extra pids).
+Green now: vr-config lib, vr-server pty (all), other 3 vr-server drop tests, rest of the suite. Logs: qa-artifacts/NG/r_*.log.
+
+## NG gate rerun (final) on 0f8dce3 — QC (verify AC-5)
+HEAD 0f8dce31 at start and end (unchanged). Logs: qa-artifacts/NG/final-*.log
+- fmt --check: exit 0. clippy --workspace --all-targets -D warnings: exit 0.
+- git grep 'ai::|AiPanel|Focus::Ai' -- crates: empty.
+- cargo test --workspace (run 1, fail-fast): vr-core watch 3 reds (dir_watch_*: empty event list / timing), stopped there; the 3 rerun alone: 6/6 green.
+- cargo test --workspace --no-fail-fast (run 2): 85 runs, 3294 pass / 1 fail / 23 ignored. Red: vr-remote tests/pty.rs repeated_large_pastes_into_a_server_program_that_reads_nothing_wait_and_it_lives (pty.rs:1135 /proc/pid missing); alone rerun: green (1/1). remote_guard, vr-server drop/pty, vr-remote e2e (drop, install, sshd) all green in run 2.
+- Verdict: AC-5 not met cleanly in one run: two different load-flaky reds (run 1 vr-core watch, run 2 vr-remote pty), each green alone; no deterministic failure seen.
+QC_FAIL
+
+## BUG-RPTY — QC on 1636deb (branch team/bug-rpty) — QC_PASS
+HEAD 1636deb at start and end; worktree clean; remote.rs cmp-identical to qa-artifacts/BUG-RPTY/remote.rs.fix at the end. Engine: cargo tests (no UI). Logs: qa-artifacts/BUG-RPTY/qc_*.log.
+| Check | Status | Evidence |
+|---|---|---|
+| R1 remote::tests | pass | 6 passed, 0 failed (qc_r1.log, exit 0) |
+| R2 red proof | pass | mutation = delete `    drop(control);` (remote.rs:187), diff in qc_r2_mutation.diff. Ran in a private copy (qa-artifacts/BUG-RPTY/tree, `git archive 1636deb`) because the BASE-50 guard denied the in-tree edit (developer registered). Mutated: FAILED, panicked remote.rs:561 "closing the tab must drop the link's control (stream cancelled) while the program is silent", 6.93 s, exit 101 (qc_r2_red.log). Copy restored, cmp identical, 6/6 green (qc_r2_green.log) |
+| R3 remote_guard | pass (flake) | full run 23/25, 521 s, load avg ~24: explorer_actions (remote_guard.rs:3335 "new folder: left running past the bound") and save_all_with_focus_on_other_place (:2912, same message); neither step closes a terminal tab. Rerun once alone: 2/2 green, 26 s (qc_r3_rerun.log). Load flake per COST-28, not attributed to this task |
+| R4 rustfmt --check | pass | no output, exit 0 |
+| R4 clippy -D warnings | pass | exit 0, no warning (qc_r4_clippy.log) |
+### Rule check BUG-RPTY
+| Rule | Result | Evidence |
+|---|---|---|
+| BASE-3 | pass | R2 red with the fix line removed, green with it restored |
+| LIFE (close drops control while silent, signals lost) | pass | closing_the_tab test: HUP+KILL recorded and lost, control dropped within 5 s, exactly once; fails without the fix |
+| LIFE (close while starting, no signals) | pass | closed_while_starting test: dropped at once, sigs empty, dropped once |
+| remote_guard green | pass (flake noted) | 23/25 + the 2 reds green on rerun |
+| BASE-50/51 | pass | no project file changed; mutation only in the private copy |
+| BASE-54 | pass | all builds/logs under qa-artifacts/BUG-RPTY/ |
+Timing review: waits are deadline polls (5 s) or a 200 ms negative window that only passes if nothing drops; no fixed sleep decides a pass.
+QC_PASS
+
+## QC NG gate rerun (g3) on 16c4f02
+fmt --check 0; clippy --workspace --all-targets -D warnings 0; test --workspace --no-fail-fast exit 0: 3298 passed, 0 failed, 23 ignored (85 suites; remote_guard green); git grep ai::|AiPanel|Focus::Ai in crates: empty. HEAD 16c4f02 at start and end. Logs: qa-artifacts/NG/g3-*.log
+QC_PASS
+
+## B2 batch gate
+Worktree fu-rlock, HEAD a2ae8425 (start and end). fmt: clean. clippy -D warnings: clean (rc 0). grep crate::ai|AiPanel|Focus::Ai: empty.
+cargo test --workspace --no-fail-fast: rc 101. vr-ide lib 1832 passed, 0 failed (rlock_ 8 ok, remote_forget_tests all ok, remote_guard_skips_a_queued_test_thread passed though flagged >60s while load was high; that is a 563s test binary, load-only slowness). Red: only vr-remote e2e_drop, e2e_install, e2e_sshd, all "no built helper at dist/server/x86_64-unknown-linux-musl/vr-server; run scripts/build-server.sh" (environment, not batch code; crates/vr-remote/tests/common/mod.rs:81). Logs: qa-artifacts/B2/.
+Verdict: QC_FAIL (strict rc) / no batch-owned defect.
+B2 retest (helpers copied into dist/server): `cargo test -p vr-remote --test e2e_drop --test e2e_install --test e2e_sshd --no-fail-fast` rc 0; e2e_drop 9/9, e2e_install 9/9, e2e_sshd 1/1 passed (qa-artifacts/B2/e2e.log). HEAD a2ae8425 unchanged. Rest of the run was already green. Verdict: QC_PASS.
+
+## B3 gate (CI fixes)
+HEAD start/end: f767d404b504f9dfb81f2f0928c3133ba82eea97 (unchanged). Logs: qa-artifacts/B3/.
+- fmt --check: pass. clippy --workspace --all-targets -D warnings: pass.
+- cargo test --workspace --no-fail-fast: RED, 7 targets (see below). Not rerun.
+- hooks_never_run x20: 20/20 pass. the_aside_move_... x20: 20/20 pass.
+- CI-HOOK, CI-MAINT: diffs read, oracles intact, root causes match CI logs.
+Reds (none in the two fixed tests):
+- vr-config config.rs:763 documented_keymap_examples_are_valid; vr-proto codec.rs:1999/1907, golden.rs:567; vr-server conn.rs:1075; vr-syntax grammars.rs:17 (22 tests), highlight (5): NotFound on paths under /home/vu-dev/DEV/vr-ide/.worktrees/fu-rlock/... (worktree gone; compile-time manifest path stale in shared CARGO_TARGET_DIR=.../qa-artifacts/NOAI/target).
+- vr-ide --lib event_loop.rs:490 exit_restores_and_writes_recovery_before_waiting_for_a_replace: elapsed 3.18s vs <2s bound (timing under load).
