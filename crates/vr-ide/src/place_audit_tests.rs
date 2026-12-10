@@ -106,9 +106,9 @@ const LOCAL_STATE: &[&str] = &[
     // window.
     "supervise/watchdog.rs",
     "supervise/shim.rs",
-    // D-WS2-47: the one-time removal of vr-ide's old `<state>/team` and `<state>/ai-run-log`
-    // (no-follow, owner-checked), run once at start before any window or place exists.
-    "team_data.rs",
+    // D-WS2-47, D-NOAI-2: the start's removal of what older versions left in vr-ide's own
+    // state folder (no-follow, owner-checked), run at start before any window or place exists.
+    "legacy/",
     // DC1: the disk cleanup engine's own folder `<state>/cleanup` (0700, owner-checked, opened
     // without following links), `/proc` and `/sys` readings and its low-priority children.
     // `cleanup::tick` returns first in a remote window (no thread, no file, no process); runtime

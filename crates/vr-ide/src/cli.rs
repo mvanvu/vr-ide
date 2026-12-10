@@ -186,6 +186,77 @@ pub fn orch_shim(args: &[OsString]) -> Option<&[OsString]> {
     }
 }
 
+/// The file name start of the login launchers older versions left (`vr-ide-login.<tool>.<account>`,
+/// a link to vr-ide that a claude they started runs as `$BROWSER <url>`).
+pub const LOGIN_LAUNCHER_PREFIX: &str = "vr-ide-login.";
+
+/// A helper form an older vr-ide wrote into the settings of the claude and codex runs it
+/// started, or a launcher it left (D-NOAI-1). Such a run can outlive that vr-ide: each form
+/// answers nothing and exits 0, so the run goes on as without the helper, for one release.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RetiredHelper {
+    /// Started under a [`LOGIN_LAUNCHER_PREFIX`] name, with any arguments.
+    LoginLauncher,
+    /// `--ai-statusline <report>`: claude writes its status on stdin.
+    Statusline,
+    /// `hook-roots <absolute path>`: claude writes the tool call on stdin.
+    RootsHook,
+    /// `--ai-codex-notify <report> <json>`.
+    CodexNotify,
+    /// `--ai-away-hook` / `--ai-away-stop-hook <absolute path>`.
+    AwayHook,
+}
+
+/// The retired helper `argv0` and `args` call, if any. Every other form opens the editor.
+pub fn retired_helper(argv0: &std::ffi::OsStr, args: &[OsString]) -> Option<RetiredHelper> {
+    let launcher = Path::new(argv0)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.starts_with(LOGIN_LAUNCHER_PREFIX));
+    if launcher {
+        Some(RetiredHelper::LoginLauncher)
+    } else if ai_statusline(args).is_some() {
+        Some(RetiredHelper::Statusline)
+    } else if ai_roots_hook(args).is_some() {
+        Some(RetiredHelper::RootsHook)
+    } else if ai_codex_notify(args).is_some() {
+        Some(RetiredHelper::CodexNotify)
+    } else if retired_hook(args) {
+        Some(RetiredHelper::AwayHook)
+    } else {
+        None
+    }
+}
+
+/// Longest wait for a helper's stdin to end: a caller that never closes it does not keep the
+/// helper running.
+pub const STDIN_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// What `helper` does: the forms claude writes stdin to read it to its end (at most
+/// [`STDIN_WAIT`], so the writer never meets a closed pipe); nothing is written anywhere and
+/// nothing printed. The exit code: always 0.
+pub fn answer_retired(helper: RetiredHelper) -> i32 {
+    if matches!(helper, RetiredHelper::Statusline | RetiredHelper::RootsHook) {
+        drain_stdin(STDIN_WAIT);
+    }
+    0
+}
+
+/// Reads stdin to its end on a thread of its own, waiting at most `wait`; the thread left
+/// reading ends with the process.
+fn drain_stdin(wait: std::time::Duration) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let spawned = std::thread::Builder::new()
+        .name("vr-helper-stdin".into())
+        .spawn(move || {
+            let _ = std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink());
+            let _ = tx.send(());
+        });
+    if spawned.is_ok() {
+        let _ = rx.recv_timeout(wait);
+    }
+}
+
 /// Resolves launch arguments (without argv[0]) against `cwd`.
 pub fn resolve(args: &[OsString], cwd: &Path) -> Result<Launch, CliError> {
     if args.iter().any(|a| a == SESSION_FLAG) {
@@ -553,6 +624,78 @@ mod tests {
         }
         // Never the statusLine helper's form either.
         assert_eq!(ai_statusline(&[os("--ai-codex-notify"), os("/r")]), None);
+    }
+
+    /// D-NOAI-1: each helper form of older versions, and a launcher name with any arguments, is
+    /// a retired helper; every editor form is not.
+    #[test]
+    fn retired_helper_forms() {
+        let call = |argv0: &str, args: &[&str]| {
+            let args: Vec<OsString> = args.iter().map(|a| os(a)).collect();
+            retired_helper(argv0.as_ref(), &args)
+        };
+        let url = "https://claude.ai/oauth/authorize?x=1";
+        for (argv0, args) in [
+            ("/s/ai-login/bin/vr-ide-login.claude.work", &[url][..]),
+            ("/s/ai-login/bin/vr-ide-login.claude.work", &[][..]),
+            ("/s/ai-login/bin/vr-ide-login.codex.Work", &[url, "x"][..]),
+            ("vr-ide-login.claude.work", &["--session"][..]),
+        ] {
+            assert_eq!(
+                call(argv0, args),
+                Some(RetiredHelper::LoginLauncher),
+                "{argv0} {args:?}"
+            );
+        }
+        let bin = "/usr/bin/vr-ide";
+        for (args, want) in [
+            (
+                &["--ai-statusline", "/s/ai-usage/1-1-x.report"][..],
+                RetiredHelper::Statusline,
+            ),
+            (
+                &["hook-roots", "/s/ai-usage/1-1-x.roots"][..],
+                RetiredHelper::RootsHook,
+            ),
+            (
+                &["--ai-codex-notify", "/s/ai-usage/1-1-x.report", "{}"][..],
+                RetiredHelper::CodexNotify,
+            ),
+            (&["--ai-away-hook", "/s/x"][..], RetiredHelper::AwayHook),
+            (
+                &["--ai-away-stop-hook", "/s/x"][..],
+                RetiredHelper::AwayHook,
+            ),
+        ] {
+            assert_eq!(call(bin, args), Some(want), "{args:?}");
+        }
+        for (argv0, args) in [
+            (bin, &[][..]),
+            (bin, &["."][..]),
+            (bin, &["--session"][..]),
+            (bin, &["hook-roots"][..]),
+            (bin, &["hook-roots", "relative/x.roots"][..]),
+            (bin, &["--ai-away-hook", "relative"][..]),
+            (bin, &["src", "hook-roots"][..]),
+            ("/s/ai-login/bin/vr-ide", &[url][..]),
+            ("vr-ide-login", &[url][..]),
+            ("", &[][..]),
+        ] {
+            assert_eq!(call(argv0, args), None, "{argv0} {args:?}");
+        }
+    }
+
+    /// A helper whose caller never writes stdin answers 0 at once; the stdin forms wait at
+    /// most [`STDIN_WAIT`] (checked end to end in tests/statusline_helper.rs).
+    #[test]
+    fn retired_helpers_answer_zero() {
+        for h in [
+            RetiredHelper::LoginLauncher,
+            RetiredHelper::CodexNotify,
+            RetiredHelper::AwayHook,
+        ] {
+            assert_eq!(answer_retired(h), 0);
+        }
     }
 
     #[cfg(unix)]

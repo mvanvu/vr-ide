@@ -12,38 +12,17 @@ fn main() -> Result<()> {
     let mut argv = std::env::args_os();
     let argv0 = argv.next().unwrap_or_default();
     let mut args: Vec<_> = argv.collect();
-    // A login launcher left by an earlier version (a claude it started runs `$BROWSER <url>`):
-    // known by its own name; it does nothing and the editor never starts under that name.
-    if std::path::Path::new(&argv0)
-        .file_name()
-        .and_then(|n| n.to_str())
-        .is_some_and(|n| n.starts_with("vr-ide-login."))
-    {
-        std::process::exit(0);
+    // A helper an older vr-ide wrote into a still running claude's or codex's settings, or a
+    // login launcher it left (D-NOAI-1): before everything else, silent, exit 0; under those
+    // forms the editor never starts.
+    if let Some(helper) = cli::retired_helper(&argv0, &args) {
+        std::process::exit(cli::answer_retired(helper));
     }
     // An IDE reload asks the binary it will start whether it takes the reload (D116): the
     // answer only, nothing else starts.
     if let Some(reply) = reload::probe_reply(&args) {
         println!("{reply}");
         return Ok(());
-    }
-    // The statusLine helper an older vr-ide wrote into a still running claude's settings: no
-    // answer.
-    if cli::ai_statusline(&args).is_some() {
-        std::process::exit(0);
-    }
-    // A hook flag an older vr-ide wrote into a still running claude's settings: no answer.
-    if cli::retired_hook(&args) {
-        std::process::exit(0);
-    }
-    // The workspace grant's PreToolUse hook an older vr-ide wrote into a still running claude's
-    // settings: no answer.
-    if cli::ai_roots_hook(&args).is_some() {
-        std::process::exit(0);
-    }
-    // codex's notify program (SEC-32): the same place, the same rules.
-    if cli::ai_codex_notify(&args).is_some() {
-        std::process::exit(0);
     }
     // The supervision shim vr-ide puts in front of the children it supervises (SEC-O8).
     if let Some(rest) = cli::orch_shim(&args) {
@@ -163,9 +142,9 @@ fn main() -> Result<()> {
         vr_ide::theme::ColorDepth::use_true_color();
     }
     recovery::install_panic_hook(vr_config::state_dir().join("recovery"), restore_if_entered);
-    // D-WS2-47: the ai-dev-team data of older versions goes when nothing uses it, on its own
-    // thread (it reads /proc); its notice is shown once the app is up and it has answered.
-    let team_data = vr_ide::team_data::start(vr_config::state_dir());
+    // D-WS2-47, D-NOAI-2: what older versions left in the state folder, on its own thread (it
+    // reads /proc); its notices and question come once the app is up and it has answered.
+    let legacy = vr_ide::legacy::start(vr_config::state_dir());
 
     let cli::Launch {
         workspace,
@@ -197,7 +176,7 @@ fn main() -> Result<()> {
     for n in notices {
         app.warn(n.message(app.lang()));
     }
-    app.team_data = team_data;
+    app.legacy = legacy;
     app.start_watcher();
     if let Some(restore) = restore {
         session::restore(&mut app, restore);
