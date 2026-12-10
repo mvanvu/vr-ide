@@ -869,6 +869,34 @@ fn remote_connect_host_rows_list_recent_then_config_and_filter() {
     assert_eq!(rows[0].pick, HostPick::None);
 }
 
+/// `#n` typed shows the recent row Enter resolves it to; a number with no such row says so.
+#[test]
+fn remote_connect_host_rows_number_shows_its_recent_row() {
+    let fake = Fake::new(true, vec![]);
+    let (mut app, _d) = app_with(&fake);
+    app.remote_ui.recent = vec![
+        remote_recent::Entry::new("bob@web", vec![PathBuf::from("/srv/site")]).unwrap(),
+        remote_recent::Entry::new("devbox", vec![PathBuf::from("/srv/app")]).unwrap(),
+    ];
+    let hosts = vec!["db".to_string()];
+    let rows = remote::host_rows(&app, &hosts, "#2");
+    assert_eq!(
+        rows.len(),
+        1,
+        "{:?}",
+        rows.iter().map(|r| &r.label).collect::<Vec<_>>()
+    );
+    assert_eq!(rows[0].label, "devbox  /srv/app");
+    assert_eq!(rows[0].hint, "recent");
+    assert_eq!(rows[0].pick, HostPick::Recent(1));
+    for typed in ["#3", "#0", "#x"] {
+        let rows = remote::host_rows(&app, &hosts, typed);
+        assert_eq!(rows.len(), 1, "{typed}");
+        assert_eq!(rows[0].hint, app.t("rconnect.no_recent"), "{typed}");
+        assert_eq!(rows[0].pick, HostPick::None, "{typed}");
+    }
+}
+
 #[test]
 fn remote_connect_host_rows_empty_state() {
     let fake = Fake::new(true, vec![]);
@@ -899,14 +927,18 @@ fn remote_connect_recent_list_is_private_and_kept_apart_from_local_recents() {
     assert_eq!(mode, 0o600);
     let dir_mode = std::fs::metadata(&state_dir).unwrap().permissions().mode() & 0o777;
     assert_eq!(dir_mode, 0o700);
-    let names: Vec<String> = std::fs::read_dir(&state_dir)
+    let mut names: Vec<String> = std::fs::read_dir(&state_dir)
         .unwrap()
         .map(|e| e.unwrap().file_name().to_string_lossy().into())
         .collect();
+    names.sort();
     assert_eq!(
         names,
-        vec![remote_recent::FILE.to_string()],
-        "no other recent file"
+        vec![
+            remote_recent::FILE.to_string(),
+            format!("{}.lock", remote_recent::FILE)
+        ],
+        "no other recent file, only the list's own lock"
     );
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "bob@h\t/srv/a\n");
 }

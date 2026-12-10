@@ -136,6 +136,10 @@ pub enum DialogAction {
         place: crate::places::PlaceId,
         files: Vec<std::path::PathBuf>,
     },
+    /// `/remote forget` of a saved target with no open place (FT-FORGET): Forget / Cancel, Cancel
+    /// first. On Forget its recent entries go (a place of it opened meanwhile gets the full
+    /// question instead).
+    RemoteForgetSaved { target: String },
     /// Disk Cleanup's Remove / Cancel, Cancel first (D129): Remove runs exactly the items the
     /// dialog listed.
     CleanupRun(Vec<crate::cleanup::cat::Item>),
@@ -249,6 +253,9 @@ pub fn answer(app: &mut App, dialog: Dialog, outcome: Outcome) {
         }
         (DialogAction::RemoteForget { place, files }, Outcome::Chosen(0)) => {
             crate::remote::forget::answer(app, place, &files)
+        }
+        (DialogAction::RemoteForgetSaved { target }, Outcome::Chosen(0)) => {
+            crate::remote::forget::answer_saved(app, &target)
         }
         (DialogAction::RemoveAiLeftovers(state), Outcome::Chosen(b)) => {
             crate::legacy::answer(app, &state, b)

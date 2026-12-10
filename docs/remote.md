@@ -226,6 +226,28 @@ keeps no passwords; the question says so. Another SSH place on the same server (
 keeps that server's helper and recovery copies, and other places and windows are untouched.
 Connecting again later is a new connect: a typed target or a `Host` of `~/.ssh/config`.
 
+### A saved target without a section
+
+`/remote forget [host]`, typed in the command window, reaches a target that has no section in
+the window, for example one you connected to with `/remote` or `/ssh` earlier. With no word the list shows every target that
+`remote-recent` and `ssh-recent` save, once (`ssh://bob@H`, `-l bob h` and `bob@h` are one
+target), and says how many entries of each list it has. Enter asks one question with **Cancel**
+selected that names this window's entries of that target; **Forget** removes every entry of that
+target from this window's lists and from both files, also one another window wrote since this
+window read them (each file rewritten atomically, only when it held one). Nothing else changes:
+`~/.ssh`, recovery copies and the helper on a server stay. A typed target goes through the same
+target check as `/remote` ("SSH: not a valid target"). Typed text that is no saved target is the
+first row ("nothing is saved for it", or not a valid target), so Enter says so and asks nothing;
+saved targets that only contain the text (`web10` for `web1`) stay below it, reached with Down. A
+target that has an open section in the window gets the full question above instead. The lists of
+another vr-ide window are its own and are read again from the files when it next records a
+target.
+
+In the `/remote` list, a typed start of `forget` (`/remote fo`) lists the word `forget` first, so
+Enter puts `/remote forget ` in the input; when the typed text is itself a host of `~/.ssh/config`
+or of a recent remote workspace, that host stays first and the word comes last. A host literally
+named `forget` is listed as `ssh://forget` and opens with Enter; typed, it is `/remote ssh://forget`.
+
 ## Session restore
 
 `vr-ide --session` brings back each SSH place of the window as a **disconnected** section

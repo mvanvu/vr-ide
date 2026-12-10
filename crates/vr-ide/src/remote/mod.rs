@@ -398,14 +398,29 @@ pub(crate) fn host(app: &App, place: crate::places::PlaceId) -> String {
     }
 }
 
-/// The host list for `typed`: a typed valid target first (or the "not a valid target" row when
-/// it names no listed host), then recent remote workspaces, then the hosts of the ssh config,
-/// each filtered by the typed text. With nothing to list: the empty-state row.
+/// The host list for `typed`: `#n` alone is the n-th recent remote workspace (or says there is
+/// none with that number); otherwise a typed valid target first (or the "not a valid target"
+/// row when it names no listed host), then recent remote workspaces, then the hosts of the ssh
+/// config, each filtered by the typed text. With nothing to list: the empty-state row.
 pub fn host_rows(app: &App, config_hosts: &[String], typed: &str) -> Vec<HostRow> {
     let typed = typed.trim();
     let needle = typed.to_lowercase();
     let matches = |s: &str| needle.is_empty() || s.to_lowercase().contains(&needle);
     let mut rows = Vec::new();
+    // `#n` names the n-th recent row, as Enter resolves it (`#` is outside the target charset).
+    if let Some(n) = typed.strip_prefix('#') {
+        let i = (n.parse::<usize>().ok())
+            .and_then(|n| n.checked_sub(1))
+            .filter(|&i| i < app.remote_ui.recent.len());
+        return match i {
+            Some(i) => vec![recent_row(app, i, &app.remote_ui.recent[i])],
+            None => vec![HostRow {
+                label: crate::ui::safe_text::sanitize(typed),
+                hint: app.t("rconnect.no_recent").to_string(),
+                pick: HostPick::None,
+            }],
+        };
+    }
     let recent: Vec<(usize, &remote_recent::Entry)> = app
         .remote_ui
         .recent
@@ -435,16 +450,7 @@ pub fn host_rows(app: &App, config_hosts: &[String], typed: &str) -> Vec<HostRow
         }
     }
     for (i, e) in recent {
-        let folders: Vec<String> = e
-            .folders
-            .iter()
-            .map(|f| crate::ui::safe_text::sanitize(&f.to_string_lossy()))
-            .collect();
-        rows.push(HostRow {
-            label: format!("{}  {}", e.host, folders.join(", ")),
-            hint: app.t("ssh.row_recent").to_string(),
-            pick: HostPick::Recent(i),
-        });
+        rows.push(recent_row(app, i, e));
     }
     for h in hosts {
         rows.push(HostRow {
@@ -461,6 +467,20 @@ pub fn host_rows(app: &App, config_hosts: &[String], typed: &str) -> Vec<HostRow
         });
     }
     rows
+}
+
+/// The row of recent remote workspace `i` (`e`): its target and server folders.
+fn recent_row(app: &App, i: usize, e: &remote_recent::Entry) -> HostRow {
+    let folders: Vec<String> = e
+        .folders
+        .iter()
+        .map(|f| crate::ui::safe_text::sanitize(&f.to_string_lossy()))
+        .collect();
+    HostRow {
+        label: format!("{}  {}", e.host, folders.join(", ")),
+        hint: app.t("ssh.row_recent").to_string(),
+        pick: HostPick::Recent(i),
+    }
 }
 
 // ---- the window's side of the connect (R28d) ------------------------------------------------
