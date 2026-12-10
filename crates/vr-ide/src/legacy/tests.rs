@@ -1,5 +1,6 @@
 use super::leftovers::{self, ACCOUNTS};
 use super::*;
+use crate::app::NoticeLevel;
 use std::ffi::OsString;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::process::{Child, Command, Stdio};
@@ -545,6 +546,12 @@ fn names(list: &[&str]) -> Vec<String> {
     list.iter().map(|n| n.to_string()).collect()
 }
 
+/// [`leftovers::remove`] with no older window running (the real check reads `/proc`, where a
+/// vr-ide of the host could hold the fixtures' pid).
+fn rm(state: &Path, scan: impl FnOnce() -> InUse) -> Report {
+    leftovers::remove_with(state, scan, |_| false, || {})
+}
+
 const ALL_FOUND: [&str; 11] = [
     ".ai-accounts.77.tmp",
     "accounts",
@@ -582,10 +589,7 @@ fn found_nothing_in_a_fresh_missing_or_linked_state_folder() {
     let link = d.path().join("state-link");
     symlink(&state, &link).unwrap();
     assert!(leftovers::found(&link).is_empty(), "never through a link");
-    assert_eq!(
-        leftovers::remove(&link, never_scanned).removed,
-        Vec::<String>::new()
-    );
+    assert_eq!(rm(&link, never_scanned).removed, Vec::<String>::new());
     assert!(state.join("accounts/work/.credentials.json").is_file());
 }
 
@@ -598,7 +602,7 @@ fn remove_takes_every_leftover_and_keeps_the_rest() {
     own_files(&state);
     std::fs::create_dir_all(state.join("ai-login.removing-3-1/x")).unwrap();
 
-    let report = leftovers::remove(&state, unused);
+    let report = rm(&state, unused);
     assert_eq!(report.failed, Vec::<String>::new());
     assert_eq!(report.skipped, Vec::<(String, String)>::new());
     let mut got = report.removed.clone();
@@ -625,7 +629,7 @@ fn a_link_inside_an_account_folder_is_never_followed() {
         let history = history(d.path());
         ai_data(&state, &history);
         let _held = one_in_use.then(|| hold(&state.join("accounts/.home.lock")));
-        let report = leftovers::remove(&state, unused);
+        let report = rm(&state, unused);
         assert_eq!(report.failed, Vec::<String>::new(), "{one_in_use}");
         assert!(!state.join("accounts/work").exists());
         assert!(history.join("-w/conv.jsonl").is_file(), "{one_in_use}");
@@ -645,15 +649,74 @@ fn a_linked_leftover_is_refused_and_its_target_stays() {
     std::fs::write(&file, "x").unwrap();
     symlink(&file, state.join("ai-account-state")).unwrap();
 
-    let report = leftovers::remove(&state, unused);
-    assert_eq!(report.failed.len(), 2, "{report:?}");
+    let report = rm(&state, never_scanned);
+    assert_eq!(report.refused.len(), 2, "{report:?}");
     assert!(
-        report.failed.iter().all(|f| f.contains("link")),
+        report.refused.iter().all(|f| f.contains("link")),
         "{report:?}"
     );
+    assert_eq!(report.failed, Vec::<String>::new());
     assert!(elsewhere.join("keep").is_file());
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "x");
     assert!(std::fs::symlink_metadata(state.join("ai")).is_ok());
+}
+
+/// A listed name `remove` refuses (a link, a file where a folder belongs, a folder where a
+/// file belongs, a linked lock and the data it guards) is never found: nothing is asked for
+/// it, and after Remove a later start neither tries it nor warns about it again. The Yes
+/// report says it once, as a warning.
+#[test]
+fn a_refused_entry_is_said_once_and_never_asked_about() {
+    let (d, state) = state();
+    let file = d.path().join("file");
+    std::fs::write(&file, "x").unwrap();
+    symlink(d.path(), state.join("ai")).unwrap();
+    std::fs::write(state.join("ai-usage"), "a file").unwrap();
+    std::fs::create_dir(state.join("ai-accounts")).unwrap();
+    symlink(&file, state.join("ai-account-state.lock")).unwrap();
+    std::fs::write(state.join("ai-account-state"), "{}").unwrap();
+
+    assert_eq!(leftovers::found(&state), Vec::<String>::new());
+    assert_eq!(
+        answers_of(&state, Some("i-a"), never_scanned),
+        vec![Answer::Team(Outcome::Nothing)],
+        "nothing asked"
+    );
+    write_decision(&state, &Decision::Remove(leftovers::kinds_id())).unwrap();
+    assert_eq!(
+        answers_of(&state, Some("i-a"), never_scanned),
+        vec![Answer::Team(Outcome::Nothing)],
+        "no pass, no warning at a later start"
+    );
+
+    let report = rm(&state, never_scanned);
+    assert_eq!(report.refused.len(), 5, "{report:?}");
+    assert!(report.removed.is_empty() && report.failed.is_empty());
+    assert!(
+        state.join("ai-account-state").is_file(),
+        "kept without its lock"
+    );
+    let d2 = tempfile::tempdir().unwrap();
+    let (mut app, _) = crate::app_tests::test_app(d2.path());
+    let before = app.notices.len();
+    assert!(notify(
+        &mut app,
+        &state,
+        &Answer::Ai {
+            report: report.clone(),
+            asked: true
+        }
+    ));
+    assert_eq!(app.notices.len(), before + 1);
+    assert_eq!(app.notices.back().unwrap().level, NoticeLevel::Warning);
+    assert!(!notify(
+        &mut app,
+        &state,
+        &Answer::Ai {
+            report,
+            asked: false
+        }
+    ));
 }
 
 /// An open lock, as an older window holds it for a session of the account.
@@ -677,7 +740,7 @@ fn an_account_in_use_is_skipped_and_reported() {
     ai_data(&state, &history(d.path()));
     let held = hold(&state.join("accounts/.work.lock"));
 
-    let report = leftovers::remove(&state, unused);
+    let report = rm(&state, unused);
     assert_eq!(report.failed, Vec::<String>::new());
     assert!(
         report
@@ -707,7 +770,7 @@ fn an_account_in_use_is_skipped_and_reported() {
 
     // Once the older window let go, a later pass takes the rest.
     drop(held);
-    let report = leftovers::remove(&state, unused);
+    let report = rm(&state, unused);
     assert_eq!(report.skipped, Vec::<(String, String)>::new());
     assert!(report.removed.contains(&ACCOUNTS.to_string()), "{report:?}");
     assert!(leftovers::found(&state).is_empty());
@@ -723,7 +786,7 @@ fn an_account_folder_in_use_by_a_process_is_skipped() {
         paths: vec![state.join("accounts/home/.credentials.json")],
         ..InUse::default()
     };
-    let report = leftovers::remove(&state, || seen);
+    let report = rm(&state, || seen);
     assert!(
         report
             .skipped
@@ -751,7 +814,7 @@ fn ai_usage_is_skipped_while_a_live_argv_names_it() {
         ]],
         ..InUse::default()
     };
-    let report = leftovers::remove(&state, || seen);
+    let report = rm(&state, || seen);
     assert!(
         report
             .skipped
@@ -782,14 +845,14 @@ fn ai_usage_is_skipped_while_a_live_process_names_it() {
         .unwrap();
     let pid = child.id();
     let live = Live(child);
-    let report = leftovers::remove(&state, || real_scan_of(pid));
+    let report = rm(&state, || real_scan_of(pid));
     assert!(
         report.skipped.iter().any(|(n, _)| n == "ai-usage"),
         "{report:?}"
     );
     assert!(settings.is_file());
     drop(live);
-    let report = leftovers::remove(&state, unused);
+    let report = rm(&state, unused);
     assert_eq!(report.removed, names(&["ai-usage"]));
     assert!(!state.join("ai-usage").exists());
 }
@@ -802,7 +865,7 @@ fn an_incomplete_scan_removes_no_ai_tools_data() {
         unread: vec!["no answer within 2s".into()],
         ..InUse::default()
     };
-    let report = leftovers::remove(&state, || seen);
+    let report = rm(&state, || seen);
     assert!(report.removed.is_empty(), "{report:?}");
     assert!(!report.skipped.is_empty());
     let mut kept = leftovers::found(&state);
@@ -821,7 +884,7 @@ fn a_held_record_lock_keeps_the_record() {
     let (d, state) = state();
     ai_data(&state, &history(d.path()));
     let held = hold(&state.join("ai-account-state.lock"));
-    let report = leftovers::remove(&state, unused);
+    let report = rm(&state, unused);
     assert!(state.join("ai-account-state").is_file());
     assert!(
         report
@@ -838,7 +901,215 @@ fn a_held_record_lock_keeps_the_record() {
 fn nothing_to_remove_never_reads_proc() {
     let (_d, state) = state();
     own_files(&state);
-    assert!(leftovers::remove(&state, never_scanned).is_empty());
+    assert!(rm(&state, never_scanned).is_empty());
+}
+
+/// Whether another opener could take `path` shared right now (an older window starting a
+/// session of the account, or writing the account record).
+fn free_to_take(path: &Path) -> bool {
+    let f = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)
+        .unwrap();
+    rustix::fs::flock(&f, FlockOperation::NonBlockingLockShared).is_ok()
+}
+
+/// Every lock is held for the whole pass, also one whose file older versions had not made yet
+/// (made 0600, never through a link), so no older window can start a session of an account,
+/// or write the account record, while its data goes; the lock files this pass made go too.
+#[test]
+fn every_lock_is_held_during_the_removal_also_when_missing() {
+    let (d, state) = state();
+    ai_data(&state, &history(d.path()));
+    for gone in [
+        "accounts/.work.lock",
+        "accounts/.home.lock",
+        "ai-accounts.lock",
+    ] {
+        std::fs::remove_file(state.join(gone)).unwrap();
+    }
+    let checked_locks = std::cell::Cell::new(false);
+    let scan = || {
+        for lock in [
+            "accounts/.work.lock",
+            "accounts/.home.lock",
+            "ai-accounts.lock",
+        ] {
+            let path = state.join(lock);
+            let m = std::fs::symlink_metadata(&path).expect("made by the pass");
+            assert!(m.file_type().is_file(), "{lock}");
+            assert_eq!(m.permissions().mode() & 0o777, 0o600, "{lock}");
+            assert!(!free_to_take(&path), "{lock} is held by the pass");
+        }
+        checked_locks.set(true);
+        unused()
+    };
+    let report = rm(&state, scan);
+    assert!(checked_locks.get());
+    assert_eq!(report.failed, Vec::<String>::new());
+    assert!(report.removed.contains(&ACCOUNTS.to_string()), "{report:?}");
+    assert!(report.removed.contains(&"ai-accounts".to_string()));
+    assert!(
+        !report.removed.contains(&"ai-accounts.lock".to_string()),
+        "a lock file the pass made is not reported"
+    );
+    assert!(!state.join("ai-accounts.lock").exists());
+    assert!(leftovers::found(&state).is_empty());
+}
+
+/// An older window wrote a run's settings in `ai-usage/` but has not started that claude yet
+/// (no process names the file): `ai-usage/` stays while the window that wrote it (the pid its
+/// file names start with) runs; the rest goes, and a later pass takes it once that window
+/// ended.
+#[test]
+fn ai_usage_is_skipped_while_the_window_that_wrote_it_runs() {
+    let (d, state) = state();
+    ai_data(&state, &history(d.path()));
+    let report = leftovers::remove_with(&state, unused, |pid| pid == 4242, || {});
+    assert!(
+        report
+            .skipped
+            .contains(&("ai-usage".into(), leftovers::WINDOW_RUNNING.into())),
+        "{report:?}"
+    );
+    assert!(state.join(format!("ai-usage/{STEM}.json")).is_file());
+    assert!(!state.join("accounts").exists(), "the rest goes");
+    let report = rm(&state, unused);
+    assert_eq!(report.removed, names(&["ai-usage"]));
+}
+
+/// The same with the real /proc: a live process of this user named vr-ide is a window; this
+/// process, an ended one and one of another name are not.
+#[test]
+fn a_live_vr_ide_process_is_a_window() {
+    let (d, state) = state();
+    let bin = d.path().join(leftovers::WINDOW_COMM);
+    symlink("/bin/sh", &bin).unwrap();
+    // The shell itself waits (a builtin read on a pipe, no child of its own).
+    let child = Command::new(&bin)
+        .arg("-c")
+        .arg("read x")
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let pid = child.id();
+    let live = Live(child);
+    let other = Command::new("sh")
+        .arg("-c")
+        .arg("read x")
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let other_pid = other.id();
+    let other = Live(other);
+    assert!(leftovers::window_alive(pid));
+    assert!(!leftovers::window_alive(other_pid));
+    assert!(!leftovers::window_alive(std::process::id()));
+
+    std::fs::create_dir(state.join("ai-usage")).unwrap();
+    let file = state.join(format!(
+        "ai-usage/{pid}-1-0123456789abcdef0123456789abcdef.json"
+    ));
+    std::fs::write(&file, "{}").unwrap();
+    let report = leftovers::remove(&state, unused);
+    assert!(
+        report
+            .skipped
+            .contains(&("ai-usage".into(), leftovers::WINDOW_RUNNING.into())),
+        "{report:?}"
+    );
+    assert!(file.is_file());
+    drop(live);
+    drop(other);
+    assert!(!leftovers::window_alive(pid));
+    assert_eq!(
+        leftovers::remove(&state, unused).removed,
+        names(&["ai-usage"])
+    );
+}
+
+/// An older window writes while the removal runs: it makes a new `ai-usage/` with a run's
+/// settings and adds an account, after every folder is moved aside and before any is emptied.
+/// What it made survives, the moved-aside data goes; with one account in use too (the
+/// accounts go one by one and `accounts/` stays).
+#[test]
+fn an_older_window_writing_during_the_removal_keeps_what_it_made() {
+    const NEW: &str = "5151-2-fedcba9876543210fedcba9876543210";
+    for one_in_use in [false, true] {
+        let (d, state) = state();
+        ai_data(&state, &history(d.path()));
+        let _held = one_in_use.then(|| hold(&state.join("accounts/.home.lock")));
+        let writer = || {
+            assert!(!state.join("ai-usage").exists(), "moved aside first");
+            assert!(!state.join("accounts/work").exists(), "moved aside first");
+            assert!(
+                state.join("accounts").exists() == one_in_use,
+                "the whole folder moves when no account is in use"
+            );
+            std::fs::create_dir(state.join("ai-usage")).unwrap();
+            std::fs::write(state.join(format!("ai-usage/{NEW}.json")), "new").unwrap();
+            std::fs::create_dir_all(state.join("accounts/new")).unwrap();
+            std::fs::write(state.join("accounts/new/.credentials.json"), "new").unwrap();
+        };
+        let report = leftovers::remove_with(&state, unused, |_| false, writer);
+        assert_eq!(report.failed, Vec::<String>::new(), "{one_in_use}");
+        assert!(report.removed.contains(&"ai-usage".to_string()));
+        let account = if one_in_use {
+            "accounts/work"
+        } else {
+            ACCOUNTS
+        };
+        assert!(report.removed.contains(&account.to_string()), "{report:?}");
+        assert_eq!(
+            std::fs::read_to_string(state.join(format!("ai-usage/{NEW}.json"))).unwrap(),
+            "new"
+        );
+        assert_eq!(
+            std::fs::read_to_string(state.join("accounts/new/.credentials.json")).unwrap(),
+            "new"
+        );
+        assert!(!state.join(format!("ai-usage/{STEM}.json")).exists());
+        assert!(aside_names(&state, &leftovers::DIRS).unwrap().is_empty());
+        assert!(
+            aside_names(&state.join("accounts"), &["work"])
+                .unwrap()
+                .is_empty()
+        );
+    }
+}
+
+/// A quit between moving one account aside and emptying it leaves `accounts/<name>.removing-…`;
+/// a later pass finds it and removes it, alone (another account in use) or with the folder.
+#[test]
+fn an_account_aside_folder_a_quit_left_is_removed() {
+    const ASIDE: &str = "work.removing-41-00ff";
+    for one_in_use in [false, true] {
+        let (d, state) = state();
+        ai_data(&state, &history(d.path()));
+        std::fs::create_dir_all(state.join("accounts").join(ASIDE).join("x")).unwrap();
+        std::fs::write(
+            state
+                .join("accounts")
+                .join(ASIDE)
+                .join("x/.credentials.json"),
+            "{}",
+        )
+        .unwrap();
+        let _held = one_in_use.then(|| hold(&state.join("accounts/.home.lock")));
+        let report = rm(&state, unused);
+        assert_eq!(report.failed, Vec::<String>::new(), "{one_in_use}");
+        assert!(!state.join("accounts").join(ASIDE).exists(), "{one_in_use}");
+        let gone = if one_in_use {
+            format!("accounts/{ASIDE}")
+        } else {
+            ACCOUNTS.to_string()
+        };
+        assert!(report.removed.contains(&gone), "{report:?}");
+        assert_eq!(state.join("accounts/home").is_dir(), one_in_use);
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -848,12 +1119,18 @@ fn nothing_to_remove_never_reads_proc() {
 fn the_answer_is_kept_and_read_back() {
     let (_d, state) = state();
     assert_eq!(read_decision(&state), Decision::Unknown);
-    write_decision(&state, &Decision::Keep("1.2.3".into())).unwrap();
-    assert_eq!(read_decision(&state), Decision::Keep("1.2.3".into()));
-    write_decision(&state, &Decision::Remove).unwrap();
-    assert_eq!(read_decision(&state), Decision::Remove);
-    std::fs::write(state.join(DECISION_FILE), "maybe\n").unwrap();
-    assert_eq!(read_decision(&state), Decision::Unknown);
+    write_decision(&state, &Decision::Keep("1:2:3.000000004".into())).unwrap();
+    assert_eq!(
+        read_decision(&state),
+        Decision::Keep("1:2:3.000000004".into())
+    );
+    let kinds = leftovers::kinds_id();
+    write_decision(&state, &Decision::Remove(kinds.clone())).unwrap();
+    assert_eq!(read_decision(&state), Decision::Remove(kinds));
+    for unknown in ["maybe\n", "remove\n", "keep\n", ""] {
+        std::fs::write(state.join(DECISION_FILE), unknown).unwrap();
+        assert_eq!(read_decision(&state), Decision::Unknown, "{unknown:?}");
+    }
 }
 
 #[test]
@@ -865,51 +1142,123 @@ fn a_linked_answer_file_is_not_read() {
     assert_eq!(read_decision(&state), Decision::Unknown);
 }
 
-/// AC-3 No: Keep counts for this version only; Remove counts for good; nothing found asks
-/// nothing whatever the answer.
+/// AC-3 No: Keep counts for this install only (another install, or none readable, asks);
+/// Remove counts for good for the kinds it was given for; nothing found asks nothing whatever
+/// the answer.
 #[test]
-fn the_step_follows_the_answer_and_the_version() {
+fn the_step_follows_the_answer_and_the_install() {
     let found = names(&["ai-usage"]);
+    let k = "k1";
     assert_eq!(
-        step(&Decision::Unknown, "2.0.0", found.clone()),
+        step(&Decision::Unknown, Some("i-a"), k, found.clone()),
         Step::Ask(found.clone())
     );
     assert_eq!(
-        step(&Decision::Keep("2.0.0".into()), "2.0.0", found.clone()),
+        step(&Decision::Keep("i-a".into()), Some("i-a"), k, found.clone()),
         Step::Nothing
     );
     assert_eq!(
-        step(&Decision::Keep("1.9.0".into()), "2.0.0", found.clone()),
+        step(&Decision::Keep("i-a".into()), Some("i-b"), k, found.clone()),
         Step::Ask(found.clone())
     );
     assert_eq!(
-        step(&Decision::Remove, "2.0.0", found.clone()),
+        step(&Decision::Keep("i-a".into()), None, k, found.clone()),
+        Step::Ask(found.clone())
+    );
+    assert_eq!(
+        step(&Decision::Remove(k.into()), Some("i-a"), k, found.clone()),
         Step::Remove
     );
     for d in [
         Decision::Unknown,
-        Decision::Remove,
-        Decision::Keep("x".into()),
+        Decision::Remove(k.into()),
+        Decision::Keep("i-a".into()),
     ] {
-        assert_eq!(step(&d, "2.0.0", Vec::new()), Step::Nothing);
+        assert_eq!(step(&d, Some("i-a"), k, Vec::new()), Step::Nothing);
     }
 }
 
-fn answers_of(state: &Path, version: &str, scan: impl Fn() -> InUse) -> Vec<Answer> {
+/// A Remove given for other kinds of data (a build that removes a kind the user never agreed
+/// to) counts as no answer: the user is asked, nothing is removed unasked.
+#[test]
+fn a_remove_given_for_other_kinds_asks_again() {
+    let found = names(&["ai-usage"]);
+    assert_eq!(
+        step(
+            &Decision::Remove("k0".into()),
+            Some("i-a"),
+            "k1",
+            found.clone()
+        ),
+        Step::Ask(found)
+    );
+    let (d, state) = state();
+    ai_data(&state, &history(d.path()));
+    write_decision(&state, &Decision::Remove("0000000000000000".into())).unwrap();
+    assert!(matches!(
+        answers_of(&state, Some("i-a"), never_scanned).last(),
+        Some(Answer::Ask(_))
+    ));
+    assert!(
+        state.join("accounts/work").is_dir(),
+        "nothing removed unasked"
+    );
+    let id = leftovers::kinds_id();
+    assert_eq!(id.len(), 16, "{id}");
+    assert!(id.bytes().all(|b| b.is_ascii_hexdigit()), "{id}");
+    assert_eq!(id, leftovers::kinds_id(), "stable");
+}
+
+/// The install identity is that of the running binary, stable while it runs, and another file
+/// at the same path (what each build and install writes) is another install.
+#[test]
+fn keep_holds_until_another_build_or_install_runs() {
+    let id = install_id().expect("the running binary is readable");
+    assert_eq!(install_id().as_deref(), Some(id.as_str()));
+
+    let d = tempfile::tempdir().unwrap();
+    let bin = d.path().join("vr-ide");
+    std::fs::write(&bin, "build 1").unwrap();
+    let first = install_id_of(&bin).unwrap();
+    assert_eq!(install_id_of(&bin).as_deref(), Some(first.as_str()));
+    let next = d.path().join("vr-ide.new");
+    std::fs::write(&next, "build 1").unwrap();
+    std::fs::rename(&next, &bin).unwrap();
+    let second = install_id_of(&bin).unwrap();
+    assert_ne!(
+        first, second,
+        "the same bytes installed again are another install"
+    );
+    assert_eq!(install_id_of(&d.path().join("missing")), None);
+
+    let (d, state) = state();
+    ai_data(&state, &history(d.path()));
+    write_decision(&state, &Decision::Keep(first.clone())).unwrap();
+    assert_eq!(
+        answers_of(&state, Some(first.as_str()), never_scanned),
+        vec![Answer::Team(Outcome::Nothing)]
+    );
+    assert!(matches!(
+        answers_of(&state, Some(second.as_str()), never_scanned).last(),
+        Some(Answer::Ask(_))
+    ));
+}
+
+fn answers_of(state: &Path, install: Option<&str>, scan: impl Fn() -> InUse) -> Vec<Answer> {
     let mut out = Vec::new();
-    at_start(state, version, scan, |a| out.push(a));
+    at_start(state, install, scan, |_| false, |a| out.push(a));
     out
 }
 
 /// A start with both kinds: the team data goes without asking (that pass is unchanged), the
-/// AI tools data is asked about; after Keep for this version the start asks nothing, the next
-/// version asks.
+/// AI tools data is asked about; after Keep for this install the start asks nothing, the next
+/// install asks.
 #[test]
 fn a_start_removes_team_data_and_asks_about_ai_tools_data() {
     let (d, state) = state();
     old_data(&state);
     ai_data(&state, &history(d.path()));
-    let got = answers_of(&state, "2.0.0", unused);
+    let got = answers_of(&state, Some("i-a"), unused);
     assert_eq!(got.len(), 2, "{got:?}");
     assert_eq!(got[0], Answer::Team(removed(&["team", "ai-run-log"])));
     let Answer::Ask(found) = &got[1] else {
@@ -921,13 +1270,13 @@ fn a_start_removes_team_data_and_asks_about_ai_tools_data() {
         "nothing removed unasked"
     );
 
-    write_decision(&state, &Decision::Keep("2.0.0".into())).unwrap();
+    write_decision(&state, &Decision::Keep("i-a".into())).unwrap();
     assert_eq!(
-        answers_of(&state, "2.0.0", never_scanned),
+        answers_of(&state, Some("i-a"), never_scanned),
         vec![Answer::Team(Outcome::Nothing)]
     );
     assert!(matches!(
-        answers_of(&state, "2.1.0", never_scanned).last(),
+        answers_of(&state, Some("i-b"), never_scanned).last(),
         Some(Answer::Ask(_))
     ));
     assert!(state.join("accounts/work").is_dir());
@@ -939,8 +1288,8 @@ fn a_start_removes_team_data_and_asks_about_ai_tools_data() {
 fn after_remove_a_later_start_takes_the_rest_without_asking() {
     let (d, state) = state();
     ai_data(&state, &history(d.path()));
-    write_decision(&state, &Decision::Remove).unwrap();
-    let got = answers_of(&state, "2.0.0", unused);
+    write_decision(&state, &Decision::Remove(leftovers::kinds_id())).unwrap();
+    let got = answers_of(&state, Some("i-a"), unused);
     let Some(Answer::Ai { report, asked }) = got.last() else {
         panic!("{got:?}");
     };
@@ -1034,23 +1383,114 @@ fn the_question_waits_for_a_free_moment_and_keep_is_remembered() {
     assert!(app.legacy.is_none());
 
     answer(&mut app, &state, 1);
-    assert_eq!(read_decision(&state), Decision::Keep(VERSION.to_string()));
-    assert!(app.legacy.is_none(), "Keep starts nothing");
+    let install = install_id();
     assert_eq!(
-        step(&read_decision(&state), VERSION, names(&["ai-usage"])),
+        read_decision(&state),
+        Decision::Keep(install.clone().unwrap())
+    );
+    assert!(app.legacy.is_none(), "Keep starts nothing");
+    let kinds = leftovers::kinds_id();
+    assert_eq!(
+        step(
+            &read_decision(&state),
+            install.as_deref(),
+            &kinds,
+            names(&["ai-usage"])
+        ),
         Step::Nothing
     );
 }
 
-/// Remove is kept for good and starts the removal thread.
+/// Esc on the question keeps no answer: nothing is written, nothing starts, and the next start
+/// asks again.
+#[test]
+fn esc_on_the_question_keeps_no_answer_and_the_next_start_asks() {
+    let d = tempfile::tempdir().unwrap();
+    let (mut app, _) = crate::app_tests::test_app(d.path());
+    let (_s, state) = state();
+    std::fs::create_dir(state.join("ai-usage")).unwrap();
+    app.legacy = Some(pending(&state, vec![Answer::Ask(names(&["ai-usage"]))]));
+    assert!(tick(&mut app));
+    let dialog = app.dialog.take().expect("the question is open");
+    assert!(matches!(dialog.action, DialogAction::RemoveAiLeftovers(_)));
+    crate::commands::dialog::answer(&mut app, dialog, crate::ui::dialog::Outcome::Cancelled);
+
+    assert_eq!(read_decision(&state), Decision::Unknown);
+    assert!(std::fs::symlink_metadata(state.join(DECISION_FILE)).is_err());
+    assert!(app.legacy.is_none(), "nothing starts");
+    assert!(state.join("ai-usage").is_dir());
+    assert_eq!(
+        answers_of(&state, install_id().as_deref(), never_scanned),
+        vec![
+            Answer::Team(Outcome::Nothing),
+            Answer::Ask(names(&["ai-usage"]))
+        ]
+    );
+}
+
+/// Remove is kept for good, for this build's kinds of data, and starts the removal thread.
 #[test]
 fn remove_is_remembered_and_starts_the_removal() {
     let d = tempfile::tempdir().unwrap();
     let (mut app, _) = crate::app_tests::test_app(d.path());
     let (_s, state) = state();
     answer(&mut app, &state, 0);
-    assert_eq!(read_decision(&state), Decision::Remove);
+    assert_eq!(
+        read_decision(&state),
+        Decision::Remove(leftovers::kinds_id())
+    );
     assert!(app.legacy.is_some(), "the removal runs");
+}
+
+/// A removal that failed in part gives a warning, after the user's Remove and at a later
+/// start alike (the next start tries again); every text shown from the file system is made
+/// safe, the error texts included.
+#[test]
+fn a_partial_failure_warns_and_every_shown_text_is_sanitized() {
+    let d = tempfile::tempdir().unwrap();
+    let (mut app, _) = crate::app_tests::test_app(d.path());
+    let s = Path::new("/s");
+    let report = Report {
+        failed: vec!["/s/ai\x1b[2J: Permission denied".into()],
+        ..Report::default()
+    };
+    for asked in [true, false] {
+        let before = app.notices.len();
+        assert!(notify(
+            &mut app,
+            s,
+            &Answer::Ai {
+                report: report.clone(),
+                asked
+            }
+        ));
+        assert_eq!(app.notices.len(), before + 1, "{asked}");
+        let n = app.notices.back().unwrap();
+        assert_eq!(n.level, NoticeLevel::Warning);
+        assert!(n.text.contains("Permission denied"), "{}", n.text);
+        assert!(!n.text.contains('\x1b'), "{:?}", n.text);
+    }
+
+    assert!(notify(
+        &mut app,
+        s,
+        &Answer::Team(Outcome::Failed("/s/team\x1b[2J is a link".into()))
+    ));
+    let n = app.notices.back().unwrap();
+    assert!(
+        n.text.contains("is a link") && !n.text.contains('\x1b'),
+        "{:?}",
+        n.text
+    );
+
+    // The answer cannot be kept: the error names the state path, made safe.
+    let bad = d.path().join("st\x1b[2Jate");
+    std::fs::write(&bad, "a file").unwrap();
+    let before = app.notices.len();
+    answer(&mut app, &bad, 0);
+    let n = app.notices.iter().nth(before).expect("a warning");
+    assert_eq!(n.level, NoticeLevel::Warning);
+    assert!(!n.text.contains('\x1b'), "{:?}", n.text);
 }
 
 /// What the user's Remove removed and skipped is said; a later start's skips are not.
@@ -1062,7 +1502,7 @@ fn the_ai_notices_name_removed_and_skipped_paths() {
     let report = Report {
         removed: names(&["ai-usage"]),
         skipped: vec![("accounts/work".into(), "its account is in use".into())],
-        failed: Vec::new(),
+        ..Report::default()
     };
     let before = app.notices.len();
     assert!(notify(

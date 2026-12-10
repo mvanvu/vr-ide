@@ -15,11 +15,13 @@
 //!   ([`leftovers`]: per-run settings, accounts, account records, change store, login data).
 //!   Removed only after the user's answer to one question; the answer is kept in
 //!   [`DECISION_FILE`] and decided on by code at every start ([`step`]): Remove counts for good
-//!   (a later start removes what an older window still used, without asking), Keep counts
-//!   until the version changes, Esc decides nothing (the next start asks). Each path an older
-//!   vr-ide's claude still uses is skipped and said: an account whose lock is held (the lock
-//!   older versions take for every session of the account), and every folder a live process
-//!   uses or names in its arguments (`--settings <state>/ai-usage/<stem>.json`).
+//!   for the kinds of data it was given for (a later start removes what an older window still
+//!   used, without asking; a build that removes more kinds asks again), Keep counts until
+//!   another build or install runs ([`install_id`]), Esc decides nothing (the next start
+//!   asks). Each path an older vr-ide's claude still uses is skipped and said: an account
+//!   whose lock is held (the lock older versions take for every session of the account),
+//!   every folder a live process uses or names in its arguments (`--settings
+//!   <state>/ai-usage/<stem>.json`), and `ai-usage/` while the window that wrote in it runs.
 //!
 //! The rules both kinds share:
 //! - **In use.** `/proc` is read ([`procscan::scan`]: cwd, open and mapped files, arguments)
@@ -74,15 +76,31 @@ pub const ASIDE_MARK: &str = ".removing-";
 /// A "removed once" mark file of the team removal; dropped when seen.
 const OLD_MARKER: &str = "team-data-removed";
 
-/// The user's answer about the AI tools data, in the state folder: `remove` or
-/// `keep <version>`.
+/// The user's answer about the AI tools data, in the state folder: `remove <kinds>` (the
+/// [`leftovers::kinds_id`] the user agreed to) or `keep <install>` (the [`install_id`] it was
+/// given in).
 pub const DECISION_FILE: &str = "upgrade-cleanup";
 
 /// Longest [`DECISION_FILE`] read.
 const DECISION_MAX: u64 = 256;
 
-/// This build's version: a Keep answer counts until it changes.
-pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+/// The running binary as an install: device, inode and inode change time of the file the
+/// kernel runs (`/proc/self/exe`, which still names it when an install has put another file
+/// at its path). Each build and each install writes a new file (newest.rs dates installs the
+/// same way), so this changes with each; a Keep answer counts until it does. `None` when it
+/// cannot be read: Keep is then not kept.
+pub fn install_id() -> Option<String> {
+    install_id_of(Path::new("/proc/self/exe"))
+}
+
+fn install_id_of(exe: &Path) -> Option<String> {
+    let m = std::fs::metadata(exe).ok()?;
+    let s = crate::newest::Stamp::of(&m);
+    Some(format!(
+        "{}:{}:{}.{:09}",
+        s.dev, s.ino, s.ctime.0, s.ctime.1
+    ))
+}
 
 /// Paths named in one notice or question; the rest are counted.
 const LISTED: usize = 12;
@@ -241,18 +259,14 @@ fn drain_checked(p: &Present, path: &Path) -> Result<bool, String> {
     Err(format!("{}: {why}", path.display()))
 }
 
-/// [`move_aside`] within `dir` (unless `p` is an aside folder already), then
-/// [`drain_checked`].
-fn take_away(dir: &Path, p: &Present) -> Result<bool, String> {
-    let path = if p.aside {
-        p.path.clone()
+/// Where `p` is emptied: its own path for an aside folder, else [`move_aside`] within `dir`.
+/// `Ok(None)`: it is gone already.
+fn set_aside(dir: &Path, p: &Present) -> Result<Option<PathBuf>, String> {
+    if p.aside {
+        Ok(Some(p.path.clone()))
     } else {
-        match move_aside(dir, p)? {
-            Some(to) => to,
-            None => return Ok(false),
-        }
-    };
-    drain_checked(p, &path)
+        move_aside(dir, p)
+    }
 }
 
 /// Takes this process's own lock fds out of `seen`: they are no use by another.
@@ -467,9 +481,9 @@ fn drop_old_marker(state: &Path) {
 pub enum Decision {
     /// Never answered (or Esc, or an unreadable file): asked when there is something.
     Unknown,
-    /// Remove, for good.
-    Remove,
-    /// Keep, until the version changes from this one.
+    /// Remove, for good, for the kinds of data with this [`leftovers::kinds_id`].
+    Remove(String),
+    /// Keep, while the running install has this [`install_id`].
     Keep(String),
 }
 
@@ -504,7 +518,7 @@ pub fn read_decision(state: &Path) -> Decision {
 fn parse_decision(text: &str) -> Decision {
     let line = text.lines().next().unwrap_or("").trim();
     match line.split_once(' ') {
-        None if line == "remove" => Decision::Remove,
+        Some(("remove", k)) if !k.trim().is_empty() => Decision::Remove(k.trim().to_string()),
         Some(("keep", v)) if !v.trim().is_empty() => Decision::Keep(v.trim().to_string()),
         _ => Decision::Unknown,
     }
@@ -515,7 +529,7 @@ fn parse_decision(text: &str) -> Decision {
 pub fn write_decision(state: &Path, decision: &Decision) -> io::Result<()> {
     let text = match decision {
         Decision::Unknown => return Ok(()),
-        Decision::Remove => "remove\n".to_string(),
+        Decision::Remove(k) => format!("remove {k}\n"),
         Decision::Keep(v) => format!("keep {v}\n"),
     };
     if !std::fs::symlink_metadata(state)?.file_type().is_dir() {
@@ -530,22 +544,25 @@ pub fn write_decision(state: &Path, decision: &Decision) -> io::Result<()> {
 /// What a start does about the AI tools data.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Step {
-    /// Nothing there, or kept by the user for this version.
+    /// Nothing there, or kept by the user for this install.
     Nothing,
     /// Ask the user, naming what was found.
     Ask(Vec<String>),
-    /// Removed without asking: the user answered Remove.
+    /// Removed without asking: the user answered Remove for these kinds of data.
     Remove,
 }
 
-/// The decision code makes from the kept answer, this build's version and what was found.
-pub fn step(decision: &Decision, version: &str, found: Vec<String>) -> Step {
+/// The decision code makes from the kept answer, the running install (`install`, from
+/// [`install_id`]), the kinds of data this build removes (`kinds`, from
+/// [`leftovers::kinds_id`]) and what was found. A Keep from another install, or a Remove given
+/// for other kinds, counts as no answer.
+pub fn step(decision: &Decision, install: Option<&str>, kinds: &str, found: Vec<String>) -> Step {
     if found.is_empty() {
         return Step::Nothing;
     }
     match decision {
-        Decision::Remove => Step::Remove,
-        Decision::Keep(v) if v == version => Step::Nothing,
+        Decision::Remove(k) if k == kinds => Step::Remove,
+        Decision::Keep(i) if Some(i.as_str()) == install => Step::Nothing,
         _ => Step::Ask(found),
     }
 }
@@ -555,27 +572,35 @@ pub fn step(decision: &Decision, version: &str, found: Vec<String>) -> Step {
 pub enum Answer {
     /// The team data pass ended.
     Team(Outcome),
-    /// AI tools data was found and the user has not decided for this version.
+    /// AI tools data was found and the user has not decided for this install and these kinds.
     Ask(Vec<String>),
-    /// The AI tools data pass ended; `asked`: right after the user's Remove (skips are said),
-    /// else a later start's pass (skips are logged only).
+    /// The AI tools data pass ended; `asked`: right after the user's Remove (skips and refused
+    /// entries are said), else a later start's pass (they are logged only).
     Ai { report: Report, asked: bool },
 }
 
-/// The start's whole pass: the team data, then the AI tools data as [`step`] decides. Each
+/// The start's whole pass: the team data, then the AI tools data as [`step`] decides for the
+/// running install `install`. `alive` tells whether a pid is a live older vr-ide window. Each
 /// answer goes to `send` as soon as it is known.
 pub fn at_start(
     state: &Path,
-    version: &str,
+    install: Option<&str>,
     scan: impl Fn() -> InUse,
+    alive: impl Fn(u32) -> bool,
     mut send: impl FnMut(Answer),
 ) {
     send(Answer::Team(remove_team(state, &scan)));
-    match step(&read_decision(state), version, leftovers::found(state)) {
+    let kinds = leftovers::kinds_id();
+    match step(
+        &read_decision(state),
+        install,
+        &kinds,
+        leftovers::found(state),
+    ) {
         Step::Nothing => {}
         Step::Ask(found) => send(Answer::Ask(found)),
         Step::Remove => send(Answer::Ai {
-            report: leftovers::remove(state, &scan),
+            report: leftovers::remove_with(state, &scan, &alive, || {}),
             asked: false,
         }),
     }
@@ -602,9 +627,16 @@ pub fn start(state: PathBuf) -> Option<Pending> {
     std::thread::Builder::new()
         .name("vr-upgrade-cleanup".into())
         .spawn(move || {
-            at_start(&dir, VERSION, real_scan, |a| {
-                let _ = tx.send(a);
-            });
+            let install = install_id();
+            at_start(
+                &dir,
+                install.as_deref(),
+                real_scan,
+                leftovers::window_alive,
+                |a| {
+                    let _ = tx.send(a);
+                },
+            );
         })
         .ok()?;
     Some(Pending {
@@ -716,19 +748,24 @@ fn ask(app: &mut App, state: &Path, found: &[String]) {
     );
 }
 
-/// The answer to [`ask`]: button 0 keeps Remove and starts the removal, button 1 keeps Keep
-/// for this version. Esc never reaches here: nothing is kept and the next start asks.
+/// The answer to [`ask`]: button 0 keeps Remove for this build's kinds of data and starts the
+/// removal, button 1 keeps Keep for the running install (nothing when that cannot be read: the
+/// next start asks). Esc never reaches here: nothing is kept and the next start asks.
 pub fn answer(app: &mut App, state: &Path, button: usize) {
     let decision = match button {
-        0 => Decision::Remove,
-        1 => Decision::Keep(VERSION.to_string()),
+        0 => Decision::Remove(leftovers::kinds_id()),
+        1 => match install_id() {
+            Some(id) => Decision::Keep(id),
+            None => return,
+        },
         _ => return,
     };
     if let Err(e) = write_decision(state, &decision) {
-        let text = app.tf("upgrade_cleanup.answer_failed", &[("error", &e)]);
+        let error = sanitize(&e.to_string());
+        let text = app.tf("upgrade_cleanup.answer_failed", &[("error", &error)]);
         app.warn(text);
     }
-    if decision != Decision::Remove {
+    if !matches!(decision, Decision::Remove(_)) {
         return;
     }
     match start_removal(state.to_path_buf()) {
@@ -770,11 +807,22 @@ fn notify_team(app: &mut App, state: &Path, outcome: &Outcome) -> bool {
             true
         }
         Outcome::Failed(why) => {
-            let text = app.tf("upgrade_cleanup.team_failed", &[("error", why)]);
+            let error = sanitize(why);
+            let text = app.tf("upgrade_cleanup.team_failed", &[("error", &error)]);
             app.warn(text);
             true
         }
     }
+}
+
+/// `items` as one line made safe to show; past [`LISTED`] the rest are counted.
+fn joined(items: &[String]) -> String {
+    let more = format!("+{}", items.len().saturating_sub(LISTED));
+    let mut out: Vec<&str> = items.iter().take(LISTED).map(String::as_str).collect();
+    if items.len() > LISTED {
+        out.push(&more);
+    }
+    sanitize(&out.join("; "))
 }
 
 fn notify_ai(app: &mut App, state: &Path, report: &Report, asked: bool) -> bool {
@@ -788,16 +836,12 @@ fn notify_ai(app: &mut App, state: &Path, report: &Report, asked: bool) -> bool 
         shown = true;
     }
     if !report.skipped.is_empty() {
-        let mut list: Vec<String> = report
+        let items: Vec<String> = report
             .skipped
             .iter()
-            .take(LISTED)
-            .map(|(n, why)| format!("{} ({why})", sanitize(&state.join(n).display().to_string())))
+            .map(|(n, why)| format!("{} ({why})", state.join(n).display()))
             .collect();
-        if report.skipped.len() > LISTED {
-            list.push(format!("+{}", report.skipped.len() - LISTED));
-        }
-        let list = list.join("; ");
+        let list = joined(&items);
         if asked {
             let text = app.tf("upgrade_cleanup.ai_skipped", &[("paths", &list)]);
             app.info(text);
@@ -806,11 +850,20 @@ fn notify_ai(app: &mut App, state: &Path, report: &Report, asked: bool) -> bool 
             tracing::info!("AI tools data kept for a later start: {list}");
         }
     }
+    // Refused entries are never found again, so they are said once, after the user's Remove.
+    if !report.refused.is_empty() {
+        let list = joined(&report.refused);
+        if asked {
+            let text = app.tf("upgrade_cleanup.ai_refused", &[("paths", &list)]);
+            app.warn(text);
+            shown = true;
+        } else {
+            tracing::info!("AI tools data left as it is: {list}");
+        }
+    }
     if !report.failed.is_empty() {
-        let text = app.tf(
-            "upgrade_cleanup.ai_failed",
-            &[("error", &report.failed.join("; "))],
-        );
+        let error = joined(&report.failed);
+        let text = app.tf("upgrade_cleanup.ai_failed", &[("error", &error)]);
         app.warn(text);
         shown = true;
     }
