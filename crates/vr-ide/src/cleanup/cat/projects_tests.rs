@@ -27,7 +27,8 @@ const BIN: &str = "debug/x";
 const NEW_FP: &str = "debug/build/x/0a1b2c3d/fingerprint/lib-x";
 
 /// Runs git for a fixture (never in a real repo of this machine); the user's own git config is
-/// never read.
+/// never read. Auto maintenance and gc are off so no detached git process outlives a call and
+/// creates or removes files (`objects/maintenance.lock`) while a test snapshots the tree.
 fn git(dir: &Path, args: &[&str]) -> String {
     let home = dir
         .ancestors()
@@ -53,6 +54,12 @@ fn git(dir: &Path, args: &[&str]) -> String {
             "commit.gpgsign=false",
             "-c",
             "core.hooksPath=/dev/null",
+            "-c",
+            "maintenance.auto=false",
+            "-c",
+            "gc.auto=0",
+            "-c",
+            "gc.autoDetach=false",
             "-C",
         ])
         .arg(dir)
