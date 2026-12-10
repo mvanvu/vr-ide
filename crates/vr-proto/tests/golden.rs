@@ -49,7 +49,6 @@ fn request_name(r: &Request) -> &'static str {
         Request::FileList { .. } => "FileList",
         Request::GitRun { .. } => "GitRun",
         Request::GitProbe { .. } => "GitProbe",
-        Request::Which { .. } => "Which",
         Request::PtyOpen { .. } => "PtyOpen",
         Request::PtyResize { .. } => "PtyResize",
         Request::PtySignal { .. } => "PtySignal",
@@ -73,7 +72,6 @@ fn response_name(r: &Response) -> &'static str {
         Response::FileListDone { .. } => "FileListDone",
         Response::GitDone { .. } => "GitDone",
         Response::Probes(_) => "Probes",
-        Response::Found(_) => "Found",
         Response::PtyExit { .. } => "PtyExit",
     }
 }
@@ -98,7 +96,6 @@ fn error_name(e: &RpcError) -> &'static str {
         RpcError::Timeout => "Timeout",
         RpcError::NoGit => "NoGit",
         RpcError::GitRefused => "GitRefused",
-        RpcError::NoTool => "NoTool",
         RpcError::Proto { .. } => "Proto",
         RpcError::Io { .. } => "Io",
         RpcError::BadRequest(_) => "BadRequest",
@@ -223,16 +220,10 @@ fn requests() -> Vec<Request> {
         Request::GitProbe {
             paths: vec![b"/home/u/proj/.git".to_vec()],
         },
-        Request::Which {
-            names: vec!["claude".into(), "codex".into()],
-        },
         Request::PtyOpen {
             root: Some(0),
             rel: b"sub".to_vec(),
-            program: Program::Agent {
-                tool: AgentTool::Claude,
-                args: vec![b"--continue".to_vec()],
-            },
+            program: Program::Shell,
             env: vec![("LANG".into(), b"en_US.UTF-8".to_vec())],
             cols: 120,
             rows: 40,
@@ -308,7 +299,6 @@ fn responses() -> Vec<Response> {
             }),
             None,
         ]),
-        Response::Found(vec![Some(b"/usr/bin/claude".to_vec()), None]),
         Response::PtyExit {
             code: None,
             signal: Some(9),
@@ -342,7 +332,6 @@ fn errors() -> Vec<RpcError> {
         RpcError::Timeout,
         RpcError::NoGit,
         RpcError::GitRefused,
-        RpcError::NoTool,
         RpcError::Proto { server: 1 },
         RpcError::Io {
             kind: 28,
@@ -431,24 +420,6 @@ fn client_lines() -> Vec<(String, ClientMsg)> {
                 root: None,
                 rel: vec![],
                 program: Program::Shell,
-                env: vec![],
-                cols: 80,
-                rows: 24,
-                px: (0, 0),
-            },
-        },
-    ));
-    v.push((
-        "Req.PtyOpen.Codex".into(),
-        ClientMsg::Req {
-            stream: 3,
-            req: Request::PtyOpen {
-                root: Some(1),
-                rel: vec![],
-                program: Program::Agent {
-                    tool: AgentTool::Codex,
-                    args: vec![],
-                },
                 env: vec![],
                 cols: 80,
                 rows: 24,

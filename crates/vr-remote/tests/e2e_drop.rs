@@ -24,7 +24,7 @@ use rustix::process::Signal;
 use vr_core::{Document, motion};
 use vr_fs::place::{SaveHow, WorkspaceFs};
 use vr_remote::fs::RemoteFs;
-use vr_remote::pty::{AgentTool, Program, PtyRequest};
+use vr_remote::pty::{Program, PtyRequest};
 use vr_remote::remote::{LinkState, Remote, RemoteEvent};
 use vr_remote::supervisor::Supervisor;
 use vr_search::{Query, SearchMsg};
@@ -90,14 +90,11 @@ impl Win {
             .expect("PTY on the real helper")
     }
 
-    fn agent(&self) -> PtyLink {
-        self.pty(
-            Program::Agent {
-                tool: AgentTool::Claude,
-                args: Vec::new(),
-            },
-            Vec::new(),
-        )
+    /// A login shell that replaces itself with the fake program.
+    fn prog(&self) -> PtyLink {
+        let link = self.pty(Program::Shell, Vec::new());
+        type_into(&link, "exec fakeprog\n");
+        link
     }
 
     fn open(&self, name: &str) -> Document {
@@ -178,7 +175,7 @@ fn e2e_drop_kill_of_the_local_ssh_leaves_no_process_of_the_window() {
     };
     let w = window(&b, &[]);
     let events = w.remote.events();
-    let _agent = w.agent();
+    let _prog = w.prog();
     let term = w.pty(shell(), Vec::new());
     let _out = drain(&term);
     // Two that escape the shell's job control, one that leaves its session too; a watcher in
@@ -215,7 +212,7 @@ fn e2e_drop_lost_heartbeat_ends_the_session_after_the_silence() {
         return;
     };
     let w = window(&b, &[]);
-    let _agent = w.agent();
+    let _prog = w.prog();
     w.wait_running(&["sleep 991", "sleep 992", "sleep 1000"]);
     let helper = w.h.helper_pid();
     // The network goes quiet: the relay stops moving bytes, nothing is closed.
@@ -226,7 +223,7 @@ fn e2e_drop_lost_heartbeat_ends_the_session_after_the_silence() {
     );
     assert!(
         common::wait_for(T, || common::procs_under(&w.root).is_empty()),
-        "terminal and agent processes left: {:?}",
+        "terminal and program processes left: {:?}",
         common::procs_under(&w.root)
     );
     w.h.kill_ssh();
@@ -243,7 +240,7 @@ fn e2e_drop_helper_holds_no_socket_while_busy() {
     // the window was busy must belong to a process whose fds can be read, i.e. not the helper.
     let before: Vec<u64> = listening(&net_dir()).into_iter().map(|l| l.1).collect();
     let w = window(&b, &[]);
-    let _agent = w.agent();
+    let _prog = w.prog();
     let (tx, _rx) = mpsc::channel();
     let mut watch = w.place.watcher(tx).unwrap();
     watch.watch_dir(&w.root).unwrap();
@@ -579,7 +576,7 @@ fn e2e_drop_logs_hold_no_file_text_query_env_or_input() {
 }
 
 /// The cleanup guard: a case that panics while the helper is stopped (as `cut_before_end` does
-/// between its STOP and CONT) and its agent's escaped children run still leaves no process.
+/// between its STOP and CONT) and its program's escaped children run still leaves no process.
 #[test]
 fn e2e_drop_a_panicking_case_leaves_no_process() {
     let Some(b) = need!("e2e_drop_a_panicking_case_leaves_no_process") else {
@@ -588,7 +585,7 @@ fn e2e_drop_a_panicking_case_leaves_no_process() {
     let seen: Mutex<Vec<(i32, String)>> = Mutex::new(Vec::new());
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let w = window(&b, &[]);
-        let _agent = w.agent();
+        let _prog = w.prog();
         w.wait_running(&["sleep 991", "sleep 992", "sleep 1000"]);
         let helper = w.h.helper_pid();
         common::signal(helper, Signal::STOP);
@@ -604,7 +601,7 @@ fn e2e_drop_a_panicking_case_leaves_no_process() {
     let seen = seen.into_inner().unwrap();
     assert!(
         seen.len() >= 5,
-        "helper, relay and agent processes: {seen:?}"
+        "helper, relay and program processes: {seen:?}"
     );
     // Same pid and same command line: still that process, not a reused pid.
     let left: Vec<&(i32, String)> = seen

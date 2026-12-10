@@ -373,16 +373,16 @@ mod session {
                 },
                 PROTO + 1,
             ),
-            // A helper from before input credit (PROTO 1) would not pace PTY input.
+            // A helper from before the agent removal (PROTO 2) still answers the removed requests.
             (
                 {
                     let mut w = welcome();
                     if let Response::Welcome { proto, .. } = &mut w {
-                        *proto = 1;
+                        *proto = PROTO - 1;
                     }
                     w
                 },
-                1,
+                PROTO - 1,
             ),
             (
                 {

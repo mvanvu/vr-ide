@@ -311,7 +311,6 @@ fn rpc_text(e: &RpcError) -> String {
         RpcError::Timeout => "timed out on the host".into(),
         RpcError::NoGit => "git not found on host".into(),
         RpcError::GitRefused => "git command refused".into(),
-        RpcError::NoTool => "tool not found on host".into(),
         RpcError::Proto { server } => format!("protocol mismatch (helper speaks {server})"),
         RpcError::Io { msg, .. } => format!("i/o error on the host: {}", server_text(msg)),
         RpcError::BadRequest(m) => format!("the helper refused the request: {}", server_text(m)),

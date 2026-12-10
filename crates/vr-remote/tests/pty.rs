@@ -1,5 +1,5 @@
 //! Remote PTYs (R18): `Remote::spawn_pty` as a `vr_term::PtyLink` (pipe pumps, credit,
-//! `PtyControl`), the client's env allow-list, `ConnectionLost` at a drop and `which`, against a
+//! `PtyControl`), the client's env allow-list, `ConnectionLost` at a drop, against a
 //! scripted fake helper and the in-process testkit server (real login shells).
 
 mod pty {
@@ -18,7 +18,7 @@ mod pty {
     use vr_proto::msg::{ClientMsg, Event, PtySig, Request, Response, RpcError, ServerMsg};
     use vr_remote::error::RemoteError;
     use vr_remote::error::Violation;
-    use vr_remote::pty::{AgentTool, Program, PtyRequest, env_allowed, filter_env};
+    use vr_remote::pty::{Program, PtyRequest, env_allowed, filter_env};
     use vr_remote::remote::Remote;
     use vr_remote::session::{SessionOptions, SessionState};
     use vr_remote::testkit::{self, ServerHandle};
@@ -382,10 +382,7 @@ mod pty {
     #[test]
     fn a_start_folder_is_opened_as_a_root_and_closed_once_the_program_started() {
         let (remote, mut f) = connect();
-        let mut r = req(Program::Agent {
-            tool: AgentTool::Claude,
-            args: vec![b"--continue".to_vec(), b"x; id".to_vec()],
-        });
+        let mut r = req(Program::Shell);
         r.dir = Some(PathBuf::from("/srv/proj"));
         let h = spawn_async(&remote, r);
         let (id, open) = f.req();
@@ -412,14 +409,7 @@ mod pty {
             unreachable!()
         };
         assert_eq!((root, rel), (Some(5), Vec::new()));
-        // Agent arguments go as argv items, unchanged (SEC-R18).
-        assert_eq!(
-            program,
-            Program::Agent {
-                tool: AgentTool::Claude,
-                args: vec![b"--continue".to_vec(), b"x; id".to_vec()],
-            }
-        );
+        assert_eq!(program, Program::Shell);
         let (cid, close) = f.req();
         assert_eq!(close, Request::CloseRoot { root: 5 });
         f.res(cid, Ok(Response::Ok));
@@ -454,10 +444,7 @@ mod pty {
     #[test]
     fn a_refused_start_is_the_error_and_leaves_no_root_open() {
         let (remote, mut f) = connect();
-        let mut r = req(Program::Agent {
-            tool: AgentTool::Codex,
-            args: Vec::new(),
-        });
+        let mut r = req(Program::Shell);
         r.dir = Some(PathBuf::from("/srv/proj"));
         let h = spawn_async(&remote, r);
         let (id, _) = f.req();
@@ -471,13 +458,13 @@ mod pty {
             }),
         );
         let (pty, _) = f.req();
-        f.res(pty, Err(RpcError::NoTool));
+        f.res(pty, Err(RpcError::Unsupported));
         let (cid, close) = f.req();
         assert_eq!(close, Request::CloseRoot { root: 9 });
         f.res(cid, Ok(Response::Ok));
         assert!(matches!(
             h.join().unwrap(),
-            Err(RemoteError::Rpc(RpcError::NoTool))
+            Err(RemoteError::Rpc(RpcError::Unsupported))
         ));
     }
 
@@ -847,8 +834,8 @@ mod pty {
             let s = s.clone();
             thread::spawn(move || {
                 s.call(
-                    Request::Which {
-                        names: vec!["x".into()],
+                    Request::GitProbe {
+                        paths: vec![b"/x".to_vec()],
                     },
                     T,
                 )
@@ -892,39 +879,6 @@ mod pty {
         ));
         assert_eq!(f.recv_within(Duration::from_millis(300)), None);
         drop(links);
-    }
-
-    #[test]
-    fn which_maps_the_answers_per_name_and_bounds_the_names() {
-        let (remote, mut f) = connect();
-        let r2 = remote.clone();
-        let h = thread::spawn(move || r2.try_which(&["claude", "codex", "git"]));
-        let (id, sent) = f.req();
-        assert_eq!(
-            sent,
-            Request::Which {
-                names: vec!["claude".into(), "codex".into(), "git".into()]
-            }
-        );
-        f.res(
-            id,
-            Ok(Response::Found(vec![
-                None,
-                Some(b"/usr/bin/codex".to_vec()),
-                None,
-            ])),
-        );
-        assert_eq!(
-            h.join().unwrap().unwrap(),
-            vec![None, Some(PathBuf::from("/usr/bin/codex")), None]
-        );
-        let nine = ["a"; 9];
-        assert!(matches!(
-            remote.try_which(&nine),
-            Err(RemoteError::Invalid(_))
-        ));
-        assert_eq!(remote.which(&[]), Vec::<Option<PathBuf>>::new());
-        assert_eq!(f.recv_within(Duration::from_millis(300)), None);
     }
 
     // ------------------------------------------------------------ in-process server
@@ -1062,11 +1016,6 @@ mod pty {
             remote.spawn_pty(req(Program::Shell)),
             Err(RemoteError::Disconnected)
         ));
-        assert!(matches!(
-            remote.try_which(&["sh"]),
-            Err(RemoteError::Disconnected)
-        ));
-        assert_eq!(remote.which(&["sh"]), vec![None]);
         // The helper's drop timer ends the shell (test grace 300 ms).
         assert!(gone(pid, T), "shell {pid} left after the drop");
     }
@@ -1101,16 +1050,6 @@ mod pty {
         let longest = text.split(|c| c != 'x').map(str::len).max().unwrap_or(0);
         assert_eq!(longest, 3_000_000);
         drop(link.control);
-    }
-
-    #[test]
-    fn which_finds_tools_on_the_servers_absolute_path_only() {
-        let (_d, remote, _h) = fixture();
-        let found = remote.which(&["sh", "vr-no-such-tool-r18"]);
-        assert_eq!(found.len(), 2);
-        let sh = found[0].clone().expect("sh on the server");
-        assert!(sh.is_absolute() && sh.ends_with("sh"), "{sh:?}");
-        assert_eq!(found[1], None);
     }
 
     #[test]
@@ -1197,7 +1136,7 @@ mod pty {
         let s = remote.session().unwrap();
         assert_eq!(s.state(), SessionState::Connected);
         assert!(
-            remote.try_which(&["sh"]).is_ok(),
+            s.call(Request::GitProbe { paths: Vec::new() }, T).is_ok(),
             "the session does not answer"
         );
         // Closing the tab ends the program and the wait.
