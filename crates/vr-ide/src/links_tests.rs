@@ -98,7 +98,6 @@ fn ai_app(root: &Path, g: Grid) -> App {
     app.ai.sessions = vec![AiSession::new(
         TermTab::fake(g, "claude", TermStatus::Running),
         "claude",
-        None,
         root.to_path_buf(),
         StartMode::New,
     )];
@@ -148,21 +147,11 @@ fn ai_ctrl_click_opens_a_url_once_and_the_program_gets_no_part_of_it() {
 
     click(&mut app, at, CTRL);
     assert_eq!(links::take_opened(), vec!["https://example.com/a?b=1"]);
-    // A mouse report to the agent marks the session as typed into (SEC-30): neither the press
-    // nor the release of a link's click was one.
-    assert!(
-        !app.ai.sessions[0].switch.typed,
-        "the click reached the agent"
-    );
     assert!(app.ai.selection.is_none());
 
     // A plain click keeps going to the program that asked for the mouse.
     click(&mut app, at, NONE);
     assert!(links::take_opened().is_empty());
-    assert!(
-        app.ai.sessions[0].switch.typed,
-        "a plain click is the agent's"
-    );
 }
 
 #[test]
@@ -377,7 +366,6 @@ fn a_path_opens_only_as_an_existing_file_under_the_folder() {
     let local = Local {
         base: base.to_path_buf(),
         roots: vec![dir.path().to_path_buf()],
-        accounts: Vec::new(),
     };
     let f = |p: &str| links::local_file(Path::new(p), &local);
     assert!(f("src/x.rs").is_some());
@@ -401,7 +389,6 @@ fn osc8_links_open_by_scheme() {
     let local = Local {
         base: dir.path().to_path_buf(),
         roots: vec![dir.path().to_path_buf()],
-        accounts: Vec::new(),
     };
     let none = || None;
     let x = dir.path().join("src/x.rs");
@@ -980,93 +967,6 @@ fn a_disguised_osc8_link_in_a_terminal_needs_its_target_shown() {
     assert_eq!(links::take_opened(), vec![evil]);
 }
 
-/// A root holding vr-ide's state folder, an account in it with a credentials file, and
-/// `src/x.rs`; returns (project, state folder, the credentials file).
-fn project_with_accounts() -> (tempfile::TempDir, PathBuf, PathBuf) {
-    let dir = project();
-    let state = dir.path().join("state");
-    let account = crate::ai::accounts::accounts_dir(&state).join("work");
-    std::fs::create_dir_all(&account).unwrap();
-    let creds = account.join("creds.json");
-    std::fs::write(&creds, "{\"token\":\"x\"}\n").unwrap();
-    (dir, state, creds)
-}
-
-/// SEC-16: a root that holds the accounts folder never lets a path inside it through, written
-/// plainly, through `..`, through a link or as a `file://` URI; files beside it still open.
-#[test]
-fn no_path_in_the_accounts_folder_resolves_even_under_a_root_that_holds_it() {
-    let (dir, state, creds) = project_with_accounts();
-    std::os::unix::fs::symlink(&creds, dir.path().join("link.json")).unwrap();
-    let accounts = crate::ai::accounts::accounts_dir(&state);
-    let local = Local {
-        base: dir.path().to_path_buf(),
-        roots: vec![dir.path().to_path_buf()],
-        accounts: vec![accounts.clone(), accounts.canonicalize().unwrap()],
-    };
-    let f = |p: &str| links::local_file(Path::new(p), &local);
-    assert!(f("src/x.rs").is_some(), "a file beside the state folder");
-    assert_eq!(f("state/accounts/work/creds.json"), None);
-    assert_eq!(f(&creds.to_string_lossy()), None, "absolute");
-    assert_eq!(
-        f("src/../state/accounts/work/creds.json"),
-        None,
-        "through .."
-    );
-    assert_eq!(f("link.json"), None, "through a link");
-    let uri = LinkTarget::Hyperlink(format!("file://{}", creds.display()));
-    assert_eq!(links::resolve(&uri, Some(&local), || None), None);
-    let path = LinkTarget::Path {
-        path: "state/accounts/work/creds.json".into(),
-        line: Some(1),
-        col: None,
-    };
-    assert_eq!(links::resolve(&path, Some(&local), || None), None);
-}
-
-/// SEC-16 through the panes: a session whose folder holds the state folder neither underlines
-/// nor opens an account's file (path:line or OSC 8 file://); a terminal tab neither.
-#[test]
-fn ctrl_hover_and_click_never_reach_an_accounts_file() {
-    let (dir, state, creds) = project_with_accounts();
-    let row0 = "state/accounts/work/creds.json:1";
-    let mut g = grid(100, 30, &[row0, "see src/x.rs:3", "open creds"]);
-    g.hyperlinks = vec![HyperlinkRun {
-        row: 2,
-        start: 5,
-        end: 10,
-        uri: format!("file://{}", creds.display()),
-    }];
-    let mut app = ai_app(dir.path(), g);
-    app.state_dir = Some(state.clone());
-    let t = draw(&mut app, 120, 40);
-    let docs = app.docs.len();
-    let path_at = find(&t, "creds.json:1");
-    let uri_at = find(&t, "creds");
-
-    mouse(&mut app, MouseEventKind::Moved, find(&t, "x.rs:3"), CTRL);
-    assert!(app.links.hover.is_some(), "a file beside it is a link");
-    for at in [path_at, uri_at] {
-        mouse(&mut app, MouseEventKind::Moved, at, CTRL);
-        assert!(app.links.hover.is_none(), "an account file underlined");
-        draw(&mut app, 120, 40);
-        click(&mut app, at, CTRL);
-        draw(&mut app, 120, 40);
-        click(&mut app, at, CTRL);
-        assert_eq!(app.docs.len(), docs, "an account file opened");
-    }
-
-    let mut app = term_fake_app(dir.path(), grid(80, 9, &[row0]));
-    app.state_dir = Some(state);
-    let t = draw(&mut app, 80, 24);
-    let docs = app.docs.len();
-    let at = find(&t, "creds.json:1");
-    mouse(&mut app, MouseEventKind::Moved, at, CTRL);
-    assert!(app.links.hover.is_none());
-    click(&mut app, at, CTRL);
-    assert_eq!(app.docs.len(), docs);
-}
-
 // ---- FX-L1 fix round 1 ---------------------------------------------------------------------------
 
 /// CWE-451: a script prints a disguised link and exits. The target line lands on the grid's
@@ -1193,18 +1093,9 @@ fn a_ctrl_change_moves_no_menu_row_and_reaches_no_program() {
 
     mouse(&mut app, MouseEventKind::Moved, at, only(CTRL));
     assert!(app.links.hover.is_some(), "ctrl down: the link is hovered");
-    assert!(
-        !app.ai.sessions[0].switch.typed,
-        "a modifier change reached the program"
-    );
     mouse(&mut app, MouseEventKind::Moved, at, only(NONE));
     assert!(app.links.hover.is_none(), "ctrl up: hover gone");
-    assert!(!app.ai.sessions[0].switch.typed);
     mouse(&mut app, MouseEventKind::Moved, at, NONE);
-    assert!(
-        app.ai.sessions[0].switch.typed,
-        "a real motion is the program's"
-    );
 
     use crate::commands::explorer_menu::{Item, Menu};
     let item = |command| Item {

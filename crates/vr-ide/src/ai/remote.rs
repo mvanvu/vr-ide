@@ -3,7 +3,7 @@
 //! The agent runs on the server: only `claude` or `codex` (the helper's fixed allow-list),
 //! found by the helper on the absolute entries of the server's `PATH`, started as argv in a
 //! server PTY ([`crate::commands::terminal::remote::start`]) in a server folder. It signs in with
-//! the server's own login: no account, account folder, usage report, history link or change
+//! the server's own login: no workspace grant or change
 //! capture of this machine is read, written or sent, and of the environment only vr-remote's
 //! locale and colour allow-list crosses ([`wire_env`]).
 //!
@@ -56,7 +56,7 @@ pub(crate) fn program(tool: &AiTool, mode: StartMode) -> Option<Program> {
 }
 
 /// The variables of `vars` that may cross the wire (SEC-R19): vr-remote's allow-list of plain
-/// locale and colour values; never an account folder, key, token or path.
+/// locale and colour values; never a key, token or path.
 pub(crate) fn wire_env(
     vars: impl Iterator<Item = (OsString, OsString)>,
 ) -> Vec<(OsString, OsString)> {
@@ -257,7 +257,7 @@ fn not_agent(app: &App, tool: &str) -> String {
     app.tf("remote_ai.not_agent", &[("tool", &tool)])
 }
 
-/// `/ai <tool>` on SSH place `place`: never an account (the server's own login, D36 Q4).
+/// `/ai <tool>` on SSH place `place` (the server's own login, D36 Q4).
 /// Starts at once on a tool the server is known to have; otherwise asks the server again and
 /// acts on the answer ([`poll`]).
 pub(crate) fn open_tool(app: &mut App, place: PlaceId, name: &str) -> Result<(), String> {
@@ -311,25 +311,24 @@ fn act(app: &mut App, place: PlaceId, name: &str) -> Result<(), String> {
     // Two or more folders of the place, or none: the picker asks for the folder (AC-5).
     if super::picker::asks_folder_in(app, place) {
         super::open_picker_in(app, place);
-        let mut step = super::picker::FolderStep::build_in(app, place, &tool.name, None, &folder);
+        let mut step = super::picker::FolderStep::build_in(app, place, &tool.name, &folder);
         step.new_only = true;
         if let Some(p) = &mut app.ai.picker {
             p.folders = Some(step);
         }
         return Ok(());
     }
-    let start = spawn::Start::Mode(StartMode::New);
-    spawn(app, place, &tool, None, start, &folder, None)?;
+    spawn(app, place, &tool, StartMode::New, &folder, None)?;
     app.ai.picker = None;
     app.ai.active = app.ai.sessions.len() - 1;
     super::reveal(app);
     Ok(())
 }
 
-/// The modes a server start runs in: a start by id becomes the continue words (no id is ever
-/// known in a remote window: the usage report is local), and "Choose earlier" is not offered.
-fn server_mode(start: spawn::Start<'_>) -> StartMode {
-    match start.mode() {
+/// The modes a server start runs in: "Choose earlier" becomes the continue words, as it is not
+/// offered there.
+fn server_mode(mode: StartMode) -> StartMode {
+    match mode {
         StartMode::New => StartMode::New,
         StartMode::Continue | StartMode::Resume => StartMode::Continue,
     }
@@ -377,33 +376,24 @@ fn start(
 }
 
 /// A new session of `tool` on the server of SSH place `place` in its folder `root` (the
-/// remote half of [`super::spawn_start_in`]): no account, no
-/// workspace grant, no change tracker, no usage files, no account switch. Its tab is that
+/// remote half of [`super::spawn_start_in`]): no
+/// workspace grant, no change tracker. Its tab is that
 /// place's from the start.
 pub(crate) fn spawn(
     app: &mut App,
     place: PlaceId,
     tool: &AiTool,
-    account: Option<&str>,
-    start_as: spawn::Start<'_>,
+    mode: StartMode,
     root: &Path,
     name: Option<String>,
 ) -> Result<(), String> {
-    if account.is_some() {
-        return Err(crate::place::not_available(
-            app.lang(),
-            "AI accounts, usage and switching",
-        ));
-    }
-    let mode = server_mode(start_as);
+    let mode = server_mode(mode);
     let (t, program, output) = start(app, place, tool, mode, root)?;
     let mut tab = TermTab::new(t, program, output);
     tab.set_place(place);
     tab.cwd = Some(root.to_path_buf());
-    let mut session = super::AiSession::new(tab, &tool.name, None, root.to_path_buf(), mode);
+    let mut session = super::AiSession::new(tab, &tool.name, root.to_path_buf(), mode);
     session.name = name;
-    session.auto_switch = false;
-    session.started(spawn::Start::Mode(mode));
     app.ai.sessions.push(session);
     app.dirty = true;
     Ok(())
@@ -428,8 +418,6 @@ pub(crate) fn restart(app: &mut App, i: usize) {
                 s.tab.replace(t, program, output);
                 s.tab.set_place(place);
                 s.mode = mode;
-                s.limit_seen = false;
-                s.started(spawn::Start::Mode(mode));
             }
             app.dirty = true;
         }

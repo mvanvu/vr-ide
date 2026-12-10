@@ -19,8 +19,6 @@ pub const PLUS_WIDTH: u16 = 3;
 const CLOSE: &str = "x ";
 /// The attention mark (D9) after a label.
 const MARK: &str = "◆ ";
-/// After the number of a tab whose account is at 90 % or more while its percent is not shown.
-const WARN_MARK: &str = "!";
 /// Picker rows start on this line of the grid area (a blank line, the title, a blank line).
 pub const PICKER_ROWS_AT: usize = 3;
 
@@ -97,107 +95,6 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App, theme: &Theme) {
         && focused
     {
         frame.set_cursor_position(pos);
-    }
-}
-
-/// The tab menu (AC-12, AC-13): a box under the right-clicked tab, its border and title in the
-/// AI accent; the usage lines, a rule, the accounts (the current one marked, each one's usage
-/// on the right, dim), a rule, Rename / Close. Rows that cannot be chosen are never highlighted.
-/// Drawn with the overlays, over the panel's separator and whatever lies left of the panel,
-/// never over the notice and status rows below it.
-pub fn render_menu(buf: &mut Buffer, app: &mut App, theme: &Theme) {
-    let l = app.layout;
-    let screen = Rect::new(0, 0, l.status.x + l.status.width, l.ai.y + l.ai.height);
-    let p = &mut app.ai;
-    let gone = p
-        .menu
-        .as_ref()
-        .is_some_and(|m| !p.sessions.iter().any(|s| s.serial == m.serial));
-    if !p.visible || gone || screen.height < 2 {
-        p.menu = None;
-    }
-    let Some(menu) = &mut p.menu else {
-        return;
-    };
-    menu.place(screen);
-    let rect = menu.area;
-    if rect.width < 4 || rect.height < 3 {
-        return;
-    }
-    use ratatui::widgets::{Block, Clear, Widget};
-    let accent = Style::default().fg(theme.ai_accent());
-    Clear.render(rect, buf);
-    Block::bordered()
-        .title(Span::styled(format!(" {} ", menu.title), accent))
-        .style(theme.popup)
-        .border_style(theme.popup_border.patch(accent))
-        .render(rect, buf);
-    let x0 = rect.x + 1;
-    let inner = rect.width - 2;
-    let end = x0 + inner;
-    let names = menu.name_width() as u16;
-    let mark_w = width_of(ai::tab_menu::CURRENT) as u16;
-    // Scrolled by `place` so the selected row is among the drawn ones (D58).
-    for (i, row) in menu
-        .rows
-        .iter()
-        .enumerate()
-        .skip(menu.top)
-        .take(menu.visible())
-    {
-        let y = rect.y + 1 + (i - menu.top) as u16;
-        let sel = i == menu.selected && row.enabled();
-        let base = if sel {
-            theme.list_selected
-        } else {
-            theme.popup
-        };
-        let dim = if sel { base } else { base.patch(theme.dim) };
-        buf.set_style(Rect::new(x0, y, inner, 1), base);
-        let room = |x: u16| usize::from(end.saturating_sub(x + 1));
-        let text_x = x0 + 1;
-        match row {
-            ai::tab_menu::Row::Info(t) => {
-                buf.set_stringn(text_x, y, t, room(text_x), base);
-            }
-            ai::tab_menu::Row::Rule => {
-                buf.set_string(x0, y, "─".repeat(usize::from(inner)), theme.popup_border);
-            }
-            ai::tab_menu::Row::Account {
-                name,
-                current,
-                usage,
-            } => {
-                if *current {
-                    buf.set_stringn(text_x, y, ai::tab_menu::CURRENT, room(text_x), accent);
-                }
-                let name_x = text_x + mark_w;
-                buf.set_stringn(name_x, y, name, room(name_x), base);
-                let uw = width_of(usage) as u16;
-                let ux = end.saturating_sub(uw + 1);
-                if uw > 0 && ux > text_x + names {
-                    let style = if usage.starts_with("limited") && !sel {
-                        base.patch(theme.warning)
-                    } else {
-                        dim
-                    };
-                    buf.set_string(ux, y, usage, style);
-                }
-            }
-            ai::tab_menu::Row::RemoveAccount(name) => {
-                let x = text_x + mark_w;
-                buf.set_stringn(x, y, name, room(x), base);
-            }
-            ai::tab_menu::Row::Remove | ai::tab_menu::Row::Rename | ai::tab_menu::Row::Close => {
-                let word = match row {
-                    ai::tab_menu::Row::Remove => ai::tab_menu::REMOVE,
-                    ai::tab_menu::Row::Rename => ai::tab_menu::RENAME,
-                    _ => ai::tab_menu::CLOSE,
-                };
-                let x = text_x + mark_w;
-                buf.set_stringn(x, y, word, room(x), base);
-            }
-        }
     }
 }
 
@@ -327,9 +224,6 @@ pub struct BarTab {
     pub close: Option<u16>,
     folder: Option<(u16, u16)>,
     mark: Option<u16>,
-    /// What is drawn in the warning colour (offset, width): the usage percent at 90 % or more,
-    /// or the `!` after the number of such a tab whose percent is not shown.
-    warn: Option<(u16, u16)>,
 }
 
 /// The tab bar laid out for a width; rendering and the mouse hit test use it.
@@ -343,14 +237,12 @@ pub struct TabBar {
     pub changes: Option<(String, u16)>,
 }
 
-/// A tab's text, its folder (offset, width), its mark's offset, its 'x''s offset and the part
-/// in the warning colour (offset, width).
+/// A tab's text, its folder (offset, width), its mark's offset and its 'x''s offset.
 struct TabText {
     text: String,
     folder: Option<(u16, u16)>,
     mark: Option<u16>,
     close: Option<u16>,
-    warn: Option<(u16, u16)>,
 }
 
 struct Item {
@@ -361,23 +253,12 @@ struct Item {
     folder: Option<String>,
     mark: bool,
     active: bool,
-    /// The usage suffix labelled, as the compact pair and with the window nearer its limit only
-    /// (` 5h 63% wk 41%`, ` 63/41%`, ` 63%` or ` 91%w`), each with its part that warns (AC-4).
-    usage: Option<[ai::usage::Suffix; 3]>,
-    /// A window is at the warning percent: without a suffix that warns, a `!` tells it (D39).
-    warns: bool,
-    /// Auto-switch is off for a session that could switch (AC-7): the label is followed by
-    /// [`ai::switch::OFF_MARK`], which gives way together with the usage suffix.
-    off: bool,
 }
 
 /// The text of one tab at fit level `level` (ui-spec S1): 0 full; 1 inactive tabs drop the
 /// folder; 2 the active tab drops its folder, inactive tabs show what tells them apart; 3 inactive
-/// tabs show their number only. `form`: the usage suffix labelled (0), as the compact pair (1),
-/// the window nearer its limit only (2) or none (3). `close`: past level 1, an active tab with usage still
-/// shows its `x`.
-fn tab_text(it: &Item, level: u8, form: usize, close: bool) -> TabText {
-    let with_usage = form < 3;
+/// tabs show their number only.
+fn tab_text(it: &Item, level: u8) -> TabText {
     let label = match (it.active, level) {
         (false, 3) => String::new(),
         (false, 2) => it.short.clone(),
@@ -387,33 +268,7 @@ fn tab_text(it: &Item, level: u8, form: usize, close: bool) -> TabText {
         .folder
         .as_ref()
         .filter(|_| level == 0 || (it.active && level < 2));
-    // The suffix follows any label that is shown, the short one included (it tells an account
-    // near its limit apart); its leading space is not painted. Without it, a `!` after the
-    // number carries the warning, so it is never told by colour alone (D39).
-    let suffix = it
-        .usage
-        .as_ref()
-        .and_then(|u| u.get(form))
-        .filter(|_| !label.is_empty());
-    let mut s = format!(" {}", it.num);
-    let mut warn = None;
-    if it.warns && suffix.is_none_or(|s| s.warn.is_none()) {
-        warn = Some((width_of(&s) as u16, 1));
-        s.push_str(WARN_MARK);
-    }
-    s.push(' ');
-    s.push_str(&label);
-    if it.off && with_usage && !label.is_empty() {
-        s.push_str(ai::switch::OFF_MARK);
-    }
-    if let Some(suffix) = suffix {
-        if let Some((at, n)) = suffix.warn {
-            let cols = |k: usize| width_of(&suffix.text.chars().take(k).collect::<String>());
-            let x = width_of(&s) + cols(at);
-            warn = Some((x as u16, (cols(at + n) - cols(at)) as u16));
-        }
-        s.push_str(&suffix.text);
-    }
+    let mut s = format!(" {} {label}", it.num);
     let mut folder_at = None;
     if let Some(f) = folder {
         s.push(' ');
@@ -428,9 +283,8 @@ fn tab_text(it: &Item, level: u8, form: usize, close: bool) -> TabText {
         mark_at = Some(width_of(&s) as u16);
         s.push_str(MARK);
     }
-    // Past level 1 only a tab with usage keeps its `x` (D97: the usage gives way first).
-    let keeps_x = level < 2 || (close && it.usage.is_some());
-    let close_at = (it.active && keeps_x).then(|| width_of(&s) as u16);
+    // Past level 1 the active tab drops its `x`.
+    let close_at = (it.active && level < 2).then(|| width_of(&s) as u16);
     if close_at.is_some() {
         s.push_str(CLOSE);
     }
@@ -439,7 +293,6 @@ fn tab_text(it: &Item, level: u8, form: usize, close: bool) -> TabText {
         folder: folder_at,
         mark: mark_at,
         close: close_at,
-        warn,
     }
 }
 
@@ -459,17 +312,12 @@ pub fn tab_bar(app: &App, width: u16) -> TabBar {
                 close: None,
                 folder: None,
                 mark: None,
-                warn: None,
             }],
             more: None,
             plus: None,
             changes: None,
         };
     }
-    let names = [app.t("tabs.usage_5h"), app.t("tabs.usage_week")];
-    let week_mark = app.t("tabs.usage_week_mark");
-    let now = crate::time::now_secs();
-    let zone = crate::time::Zone::local();
     let mut items: Vec<Item> = (0..p.sessions.len())
         .map(|i| Item {
             index: i,
@@ -479,28 +327,6 @@ pub fn tab_bar(app: &App, width: u16) -> TabBar {
             folder: p.folder(i, app.workspace.is_multi()),
             mark: p.sessions[i].attention.is_some(),
             active: i == p.active && !p.picker_active(),
-            usage: p.sessions[i].usage.as_ref().and_then(|u| {
-                // A reading ten minutes old or more carries the time it was read, in every
-                // form (AC-U2): ` 5h 42% wk 87% (as of 14:05)`, in parentheses because
-                // `@` already joins tool and account (`claude@work`) in the same label.
-                let age = ai::usage::old_reading(&u.at(now), p.sessions[i].usage_at, now, zone)
-                    .map(|when| app.tf("tabs.usage_as_of", &[("when", &when)]))
-                    .unwrap_or_default();
-                let aged = |mut s: ai::usage::Suffix| {
-                    s.text.push_str(&age);
-                    s
-                };
-                Some([
-                    aged(ai::usage::usage_suffix(u, names)?),
-                    aged(ai::usage::compact_suffix(u, names)?),
-                    aged(ai::usage::one_window_suffix(u, week_mark)?),
-                ])
-            }),
-            warns: p.sessions[i]
-                .usage
-                .as_ref()
-                .is_some_and(ai::usage::any_warns),
-            off: !ai::switch::off_mark(&p.sessions[i]).is_empty(),
         })
         .collect();
     if p.picker.is_some() {
@@ -513,9 +339,6 @@ pub fn tab_bar(app: &App, width: u16) -> TabBar {
             folder: None,
             mark: false,
             active: p.picker_active(),
-            usage: None,
-            warns: false,
-            off: false,
         });
     }
     let plus_w = if p.picker.is_none() {
@@ -529,37 +352,27 @@ pub fn tab_bar(app: &App, width: u16) -> TabBar {
     // The change count keeps its place only while the labels are whole (fit steps 0 and 1).
     let badge = changes_badge(app);
     let badge_w = badge.as_deref().map_or(0, |b| width_of(b) + 1);
-    // The fit steps (D97), one fixed order at every width so a wider bar never shows less than
-    // a narrower one: (level, usage form, the active tab's `x`). The inactive folders go, the
-    // usage turns into the compact pair, the inactive labels shrink, the usage shrinks to the
-    // window nearer its limit and then goes; only then the active tab drops its `x`. The first that fits
-    // gives the tabs and whether the badge shows (levels 0 and 1 only).
-    const STEPS: [(u8, usize, bool); 8] = [
-        (0, 0, true),
-        (1, 0, true),
-        (1, 1, true),
-        (2, 1, true),
-        (3, 1, true),
-        (3, 2, true),
-        (3, 3, true),
-        (3, 3, false),
-    ];
-    let texts = |(level, form, close): (u8, usize, bool), keep: &[bool]| {
+    // The fit levels (D97), one fixed order at every width so a wider bar never shows less than
+    // a narrower one: the inactive folders go, the inactive labels shrink, then the active tab
+    // drops its folder and its `x`. The first that fits gives the tabs and whether the badge
+    // shows (levels 0 and 1 only).
+    const STEPS: [u8; 4] = [0, 1, 2, 3];
+    let texts = |level: u8, keep: &[bool]| {
         items
             .iter()
             .zip(keep)
             .filter(|(_, k)| **k)
-            .map(|(it, _)| (it.index, tab_text(it, level, form, close)))
+            .map(|(it, _)| (it.index, tab_text(it, level)))
             .collect::<Vec<_>>()
     };
     let fitted = STEPS.iter().find_map(|&step| {
-        let room = if step.0 < 2 {
+        let room = if step < 2 {
             avail.saturating_sub(badge_w)
         } else {
             avail
         };
         let t = texts(step, &all);
-        (total(&t) <= room).then_some((t, None, step.0 < 2))
+        (total(&t) <= room).then_some((t, None, step < 2))
     });
     let (tabs, more, show_badge) = fitted.unwrap_or_else(|| {
         // Level 4: the last inactive, unmarked tabs go into `+N`; the active and marked tabs
@@ -567,7 +380,7 @@ pub fn tab_bar(app: &App, width: u16) -> TabBar {
         let mut keep = all.clone();
         let mut hidden = 0usize;
         loop {
-            let t = texts((3, 3, false), &keep);
+            let t = texts(3, &keep);
             let more = (hidden > 0).then(|| format!("+{hidden} "));
             let w = total(&t) + more.as_deref().map_or(0, width_of);
             let next = items
@@ -597,7 +410,6 @@ pub fn tab_bar(app: &App, width: u16) -> TabBar {
                 close,
                 folder: t.folder,
                 mark: t.mark,
-                warn: t.warn,
             };
             x += w;
             t
@@ -657,9 +469,6 @@ fn render_tab_bar(buf: &mut Buffer, row: Rect, p: &AiPanel, bar: &TabBar, theme:
         }
         if let Some(at) = t.mark {
             paint(buf, at, 1, theme.attention);
-        }
-        if let (Some((at, w)), Some(fg)) = (t.warn, theme.warning.fg) {
-            paint(buf, at, w, Style::default().fg(fg));
         }
         if let (Some(at), Some(fg)) = (t.close, theme.dim.fg) {
             paint(buf, at, 1, Style::default().fg(fg));
@@ -762,10 +571,6 @@ fn render_picker(buf: &mut Buffer, area: Rect, app: &App, theme: &Theme) {
     };
     if let Some(sec) = &pk.second {
         put(buf, y, area.x + 1, &sec.tool, header);
-        if let Some(a) = &sec.account {
-            let x = area.x + 1 + width_of(&sec.tool) as u16;
-            put(buf, y, x, &format!("@{a}"), account_style(theme));
-        }
         y += 1;
         let tool = app.settings.ai_tools.iter().find(|t| t.name == sec.tool);
         for (i, mode) in sec.modes.iter().enumerate() {
@@ -781,13 +586,9 @@ fn render_picker(buf: &mut Buffer, area: Rect, app: &App, theme: &Theme) {
             y += 1;
         }
     } else if let Some(step) = &pk.folders {
-        // The tool (and its account) heads the step; each folder by name with its path on
+        // The tool heads the step; each folder by name with its path on
         // the right, then `+ Add folder…`.
         put(buf, y, area.x + 1, &step.tool, header);
-        if let Some(a) = &step.account {
-            let x = area.x + 1 + width_of(&step.tool) as u16;
-            put(buf, y, x, &format!("@{a}"), account_style(theme));
-        }
         y += 1;
         for (i, (name, path)) in step.roots.iter().enumerate() {
             let left = format!("   {}", crate::ui::safe_text::sanitize(name));
@@ -808,55 +609,13 @@ fn render_picker(buf: &mut Buffer, area: Rect, app: &App, theme: &Theme) {
         );
     } else {
         for (i, row) in pk.rows.iter().enumerate() {
-            match row {
-                picker::Row::Header { tool } => put(buf, y, area.x + 1, tool, header),
-                picker::Row::Add { tool } => match pk.adding.as_ref().filter(|f| &f.tool == tool) {
-                    Some(field) => {
-                        // `name personal▌`, then the rule, or why Enter refused the name.
-                        let label = "   name ";
-                        put(buf, y, area.x, label, theme.dim);
-                        let x = area.x + width_of(label) as u16;
-                        let text = crate::ui::safe_text::sanitize(&field.text);
-                        put(buf, y, x, &format!("{text}▌"), theme.text);
-                        y += 1;
-                        let (line, style) = match &field.error {
-                            Some(e) => (format!("   {e}"), theme.error),
-                            None => (format!("   a-z 0-9 - _, for {tool}"), theme.note),
-                        };
-                        put(buf, y, area.x, &line, style);
-                    }
-                    None => row_line(
-                        buf,
-                        y,
-                        "   + Add account…",
-                        "",
-                        theme.note,
-                        i == pk.selected,
-                    ),
-                },
-                picker::Row::Choice {
-                    tool,
-                    account,
-                    open,
-                    single,
-                } => {
-                    let right = if *open > 0 {
-                        format!("{open} open")
-                    } else {
-                        "new".to_string()
-                    };
-                    let (left, style) = if *single {
-                        (format!(" {tool}"), header)
-                    } else {
-                        match account {
-                            // Named accounts in the AI badge's purple, shown as validated.
-                            Some(a) => (format!("   {a}"), account_style(theme)),
-                            None => ("   default".to_string(), Style::default()),
-                        }
-                    };
-                    row_line(buf, y, &left, &right, style, i == pk.selected);
-                }
-            }
+            let picker::Row::Choice { tool, open } = row;
+            let right = if *open > 0 {
+                format!("{open} open")
+            } else {
+                "new".to_string()
+            };
+            row_line(buf, y, &format!(" {tool}"), &right, header, i == pk.selected);
             y += 1;
         }
         y += u16::from(!pk.rows.is_empty());
@@ -888,25 +647,7 @@ fn render_picker(buf: &mut Buffer, area: Rect, app: &App, theme: &Theme) {
     } else {
         "back"
     };
-    // `del remove` only when there is a named account to remove.
-    let accounts = pk.second.is_none()
-        && pk.folders.is_none()
-        && pk.rows.iter().any(|r| {
-            matches!(
-                r,
-                picker::Row::Choice {
-                    account: Some(_),
-                    ..
-                }
-            )
-        });
-    let mut keys: Vec<(&str, &str)> = if pk.adding.is_some() {
-        vec![("enter", "create + sign in"), ("esc", "cancel")]
-    } else if accounts {
-        vec![("enter", "start"), ("del", "remove"), ("esc", esc)]
-    } else {
-        vec![("enter", "start"), ("esc", esc)]
-    };
+    let mut keys: Vec<(&str, &str)> = vec![("enter", "start"), ("esc", esc)];
     // Whole pairs only: the last ones give way when the row is too narrow (the first stays).
     let room = w.saturating_sub(2);
     let pairs_width = |keys: &[(&str, &str)]| -> usize {
@@ -948,8 +689,7 @@ fn folder_text(app: &App, place: crate::places::PlaceId, path: &std::path::Path)
 }
 
 /// The picker's notes in an SSH workspace (R25, AC-R10): the server's lookup under way or why it
-/// failed, the tools the server lacks (naming the host) or cannot run, and that accounts,
-/// usage, history and change review are not available there.
+/// failed, the tools the server lacks (naming the host) or cannot run,.
 fn remote_notes(app: &App, pk: &picker::Picker) -> Vec<String> {
     let host = crate::remote::host(app, pk.place);
     let lookup = ai::remote::lookup(app, pk.place);
@@ -1028,10 +768,7 @@ pub fn render_status(buf: &mut Buffer, area: Rect, app: &App, theme: &Theme) {
                     None => Some(folder_text(app, k.place, &k.folder)),
                 })
                 .unwrap_or_default();
-            let adding = p.picker.as_ref().is_some_and(|k| k.adding.is_some());
-            let what = if adding {
-                "new account"
-            } else if p.sessions.is_empty() {
+            let what = if p.sessions.is_empty() {
                 "no session"
             } else {
                 "new session"
@@ -1092,12 +829,4 @@ pub fn render_status(buf: &mut Buffer, area: Rect, app: &App, theme: &Theme) {
         rw,
         theme.status,
     );
-}
-
-/// Named accounts in the picker: the `AI` badge's colour as text.
-fn account_style(theme: &Theme) -> Style {
-    theme
-        .mode_ai
-        .bg
-        .map_or_else(Style::default, |c| Style::default().fg(c))
 }

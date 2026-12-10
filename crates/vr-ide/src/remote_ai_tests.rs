@@ -121,15 +121,6 @@ fn project() -> (tempfile::TempDir, PathBuf) {
     (dir, root)
 }
 
-/// A local state folder holding claude accounts `work` and `alt` (what a remote window must
-/// never read).
-fn local_accounts() -> tempfile::TempDir {
-    let state = tempfile::tempdir().unwrap();
-    crate::ai::accounts::create(state.path(), "claude", "work").unwrap();
-    crate::ai::accounts::create(state.path(), "claude", "alt").unwrap();
-    state
-}
-
 fn press(app: &mut App, code: KeyCode) {
     app.handle_key(KeyEvent::new(code, KeyModifiers::NONE));
 }
@@ -189,7 +180,7 @@ fn fake_session(app: &mut App, root: &Path, status: TermStatus) {
         ..Grid::default()
     };
     let tab = TermTab::fake(grid, "claude", status);
-    let s = AiSession::new(tab, "claude", None, root.to_path_buf(), StartMode::New);
+    let s = AiSession::new(tab, "claude", root.to_path_buf(), StartMode::New);
     app.ai.sessions.push(s);
     app.ai.active = app.ai.sessions.len() - 1;
     app.ai.visible = true;
@@ -221,16 +212,12 @@ fn fix(app: &mut App, l: rai::Lookup) {
 
 // ---- AC-R10: the picker lists the server's tools --------------------------------------------
 
-/// The picker shows the tools the server has (one row each, the server's own login: no account
-/// rows even though this machine has claude accounts, no `+ Add account…`), names the missing
-/// one with the host once, and says accounts, usage, history and change review are not
-/// available.
+/// The picker shows the tools the server has (one row each, the server.s own login), names the
+/// missing one with the host once, and says change review is not available.
 #[test]
-fn remote_ai_picker_lists_the_servers_tools_without_accounts() {
+fn remote_ai_picker_lists_the_servers_tools() {
     let (_d, root) = project();
     let (mut app, _s) = remote_ai_app(&root);
-    let state = local_accounts();
-    app.state_dir = Some(state.path().to_path_buf());
     fix(&mut app, rai::Lookup::fixed(true, false));
     app.run_command("ai.toggle", crate::commands::CmdArgs::None);
     let p = app.ai.picker.as_ref().expect("the picker");
@@ -238,11 +225,9 @@ fn remote_ai_picker_lists_the_servers_tools_without_accounts() {
         p.rows,
         [Row::Choice {
             tool: "claude".into(),
-            account: None,
-            open: 0,
-            single: true
+            open: 0
         }],
-        "only the server's claude, never the local accounts"
+        "only the server's claude"
     );
     assert_eq!(p.missing, ["codex", "gemini"]);
     let t = crate::terminal_tests::draw(&mut app, 120, 40);
@@ -253,9 +238,8 @@ fn remote_ai_picker_lists_the_servers_tools_without_accounts() {
     );
     assert!(
         text.contains("not available in an SSH workspace"),
-        "accounts / usage / history / changes say so:\n{text}"
+        "change review says so:\n{text}"
     );
-    assert!(!text.contains("Add account"), "{text}");
     assert_eq!(count(&app, "codex is not installed on devbox"), 1);
     assert_eq!(count(&app, "gemini does not run in an SSH workspace"), 1);
     // Opening the picker again says it no more.
@@ -302,13 +286,11 @@ fn remote_ai_second_step_offers_new_and_continue() {
 }
 
 /// `/ai <tool>` of a tool the server cannot run, or one the server lacks, is one notice naming
-/// it (and the host); with local claude accounts, `/ai claude` names no account.
+/// it (and the host).
 #[test]
 fn remote_ai_slash_ai_names_tools_the_server_cannot_run() {
     let (_d, root) = project();
     let (mut app, _s) = remote_ai_app(&root);
-    let state = local_accounts();
-    app.state_dir = Some(state.path().to_path_buf());
     fix(&mut app, rai::Lookup::fixed(false, false));
     let e = crate::ai::open_tool(&mut app, "gemini").unwrap_err();
     assert!(e.contains("gemini does not run in an SSH workspace"), "{e}");
@@ -316,36 +298,6 @@ fn remote_ai_slash_ai_names_tools_the_server_cannot_run() {
     let e = crate::ai::open_tool(&mut app, "claude").unwrap_err();
     assert_eq!(e, "claude is not installed on devbox");
     assert!(app.ai.sessions.is_empty());
-}
-
-/// The completion of `/ai claude @` lists no local account while an SSH place is active (D36
-/// Q4); with LOCAL active it does. S10a2: the window's own welcome panel (LOCAL's) may still
-/// name LOCAL's accounts, so the completion rows are what is checked.
-#[test]
-fn remote_ai_completion_offers_no_local_account() {
-    let (_d, root) = project();
-    let (mut app, _s) = remote_ai_app(&root);
-    let state = local_accounts();
-    app.state_dir = Some(state.path().to_path_buf());
-    // The argument rows show only after Tab; before it the window lists the command row.
-    crate::slash_tests::slash(&mut app, "/ai claude @");
-    press(&mut app, KeyCode::Tab);
-    let rows = crate::slash_tests::titles(&app);
-    assert!(
-        !rows
-            .iter()
-            .any(|t| t.contains("@work") || t.contains("@alt")),
-        "{rows:?}"
-    );
-    assert_eq!(crate::slash_tests::input(&app), "/ai claude @");
-    press(&mut app, KeyCode::Esc);
-    app.places.last = PlaceId::LOCAL;
-    assert!(app.active_place().is_local());
-    crate::slash_tests::slash(&mut app, "/ai claude @");
-    press(&mut app, KeyCode::Tab);
-    press(&mut app, KeyCode::Tab);
-    let rows = crate::slash_tests::titles(&app);
-    assert_eq!(rows, ["@alt", "@work"], "LOCAL offers them");
 }
 
 // ---- SEC-R19: nothing local crosses the wire -------------------------------------------------
@@ -407,35 +359,6 @@ fn remote_ai_changes_click_is_refused() {
     );
 }
 
-/// The tab menu lists no account, no remove and no usage of this machine: one row says they
-/// are not available; Rename and Close stay.
-#[test]
-fn remote_ai_tab_menu_says_accounts_are_not_available() {
-    let (_d, root) = project();
-    let (mut app, _s) = remote_ai_app(&root);
-    let state = local_accounts();
-    app.state_dir = Some(state.path().to_path_buf());
-    fake_server_session(&mut app, &root, TermStatus::Running);
-    crate::ai::tab_menu::open(&mut app, 0, (2, 1));
-    let menu = app.ai.menu.as_ref().expect("the menu");
-    use crate::ai::tab_menu::Row as M;
-    assert!(
-        !menu
-            .rows
-            .iter()
-            .any(|r| matches!(r, M::Account { .. } | M::Remove | M::RemoveAccount(_))),
-        "{:?}",
-        menu.rows
-    );
-    assert_eq!(
-        menu.rows.first(),
-        Some(&M::Info(
-            "Accounts and usage: not available in an SSH workspace".into()
-        ))
-    );
-    assert!(menu.rows.contains(&M::Rename) && menu.rows.contains(&M::Close));
-}
-
 // ---- AC-R15: a dropped session ------------------------------------------------------------------
 
 /// A session whose link dropped says so with the restart it will run; Enter while the link is
@@ -486,7 +409,7 @@ fn remote_ai_sessions_get_no_workspace_grant() {
     app.notices.clear();
     crate::ai::roots::sync(&mut app);
     assert!(app.notices.is_empty());
-    let usage = state.join(crate::ai::usage::DIR);
+    let usage = state.join(crate::ai::channel::DIR);
     let roots_files = std::fs::read_dir(&usage)
         .map(|d| {
             d.filter(|e| {
@@ -527,7 +450,6 @@ fn remote_ai_add_folder_opens_the_server_picker() {
         *why,
         PickFor::AiAddFolder {
             tool: "claude".into(),
-            account: None,
             place: server_place(&app),
         }
     );
@@ -600,8 +522,6 @@ fn child_dirs() -> ChildDirs {
             let _ = std::os::unix::fs::symlink(e.path(), sys.join(&n));
         }
     }
-    crate::ai::accounts::create(&state, "claude", "work").unwrap();
-    std::fs::create_dir_all(state.join("ai-login")).unwrap();
     ChildDirs {
         _tmp: tmp,
         bin,
@@ -713,7 +633,7 @@ fn remote_ai_child_server_session_flow() {
         a.ai.picker.as_ref().is_some_and(|p| !p.rows.is_empty())
     });
     let p = app.ai.picker.as_ref().unwrap();
-    assert_eq!(p.choice(), Some(("claude", None)));
+    assert_eq!(p.choice(), Some("claude"));
     assert_eq!(p.missing, ["codex", "gemini"]);
     assert_eq!(count(&app, "codex is not installed on devbox"), 1);
     // New from the second step.
@@ -732,9 +652,7 @@ fn remote_ai_child_server_session_flow() {
     );
     let s = &app.ai.sessions[0];
     assert!(s.tab.is_remote(), "a server PTY");
-    assert_eq!(s.account, None);
-    assert!(s.changes.is_none() && s.usage_file.is_none());
-    assert!(!s.auto_switch, "no account switch in an SSH workspace");
+    assert!(s.changes.is_none() && s.channel_files.is_none());
     // `/ai claude` asks the server again, then starts.
     crate::ai::open_tool(&mut app, "claude").unwrap();
     settle(&mut app, "the second session", |a| a.ai.sessions.len() == 2);
@@ -752,8 +670,6 @@ fn remote_ai_child_server_session_flow() {
     let screen = wait_screen(&app, 1, "FAKE ready");
     assert!(screen.contains("FAKE args:--base --continue|"), "{screen}");
     // Everything else a window does with its AI panel, while the spy watches.
-    crate::ai::tab_menu::open(&mut app, 0, (2, 1));
-    crate::ai::tab_menu::close(&mut app);
     crate::ai::bar_action(&mut app, BarHit::Changes);
     for _ in 0..5 {
         crate::event_loop::background_pass(&mut app, Instant::now());
@@ -1011,9 +927,7 @@ fn remote_ai_child_session_place() {
     let s = &app.ai.sessions[0];
     assert_eq!(s.tab.place(), id, "the session's tab is the place's");
     assert!(s.tab.is_remote());
-    assert_eq!(s.account, None);
-    assert!(s.usage_file.is_none() && s.changes.is_none());
-    assert!(!s.auto_switch);
+    assert!(s.channel_files.is_none() && s.changes.is_none());
     assert_eq!(
         app.ai.remote_tools.keys().copied().collect::<Vec<_>>(),
         [id],
@@ -1039,7 +953,7 @@ fn remote_ai_child_session_place() {
     crate::ai::open_picker(&mut app);
     let p = app.ai.picker.as_ref().expect("the picker");
     assert_eq!(p.place, id);
-    assert_eq!(p.choice(), Some(("claude", None)), "the server's claude");
+    assert_eq!(p.choice(), Some("claude"), "the server's claude");
     // New from its second step: again on that server, in the place's folder.
     press(&mut app, KeyCode::Enter);
     press(&mut app, KeyCode::Enter);
@@ -1056,8 +970,7 @@ fn remote_ai_child_session_place() {
     // A LOCAL document active: this machine.
     open_doc_in_place(&mut app, &local.join("b.txt"), PlaceId::LOCAL);
     app.places.last = id;
-    // This machine has claude accounts (child_dirs), so a local start names one (D63).
-    crate::ai::open_tool(&mut app, "claude @work").unwrap();
+    crate::ai::open_tool(&mut app, "claude").unwrap();
     settle(&mut app, "the local session", |a| a.ai.sessions.len() == 3);
     let screen = wait_screen(&app, 2, "FAKE ready");
     // D-WS2-47: vr-ide gives no plugin of its own; the user's claude loads what it installed.
@@ -1115,15 +1028,13 @@ fn remote_ai_sessions_start_only_on_their_server() {
 }
 
 /// The picker is the place's: opened with a document of the SSH place active it lists that
-/// server's tools (no local account rows, notices naming the place's target); with a LOCAL
-/// document active the local tools and accounts. Each place's server is asked on its own.
+/// server's tools (notices naming the place's target); with a LOCAL
+/// document active the local tools. Each place's server is asked on its own.
 #[test]
 fn remote_ai_picker_follows_the_place() {
     let (_l, local) = project();
     let (_d, server) = project();
     let (mut app, _s, id) = local_ai_app_with_place(&local, &[&server]);
-    let state = local_accounts();
-    app.state_dir = Some(state.path().to_path_buf());
     // A local claude this machine always has (the server answers from its lookup).
     app.settings.ai_tools[0].command = "/bin/sh".into();
     app.ai
@@ -1139,11 +1050,9 @@ fn remote_ai_picker_follows_the_place() {
         p.rows,
         [Row::Choice {
             tool: "claude".into(),
-            account: None,
-            open: 0,
-            single: true
+            open: 0
         }],
-        "the server's claude, never the local accounts"
+        "the server's claude"
     );
     assert_eq!(p.missing, ["codex", "gemini"]);
     let text = crate::terminal_tests::frame_text(&crate::terminal_tests::draw(&mut app, 120, 40));
@@ -1163,8 +1072,8 @@ fn remote_ai_picker_follows_the_place() {
     assert!(
         p.rows
             .iter()
-            .any(|r| matches!(r, Row::Choice { account: Some(a), .. } if a == "work")),
-        "the local accounts: {:?}",
+            .any(|r| matches!(r, Row::Choice { tool, .. } if tool == "claude")),
+        "the local tools: {:?}",
         p.rows
     );
     let text = crate::terminal_tests::frame_text(&crate::terminal_tests::draw(&mut app, 120, 40));
@@ -1205,8 +1114,7 @@ fn remote_ai_lookup_is_per_place() {
 }
 
 /// The AI focus acts on the active session's place (the picker on the place last active); a
-/// session's status and restart line follow its own place; no account switch runs for a
-/// session of an SSH place.
+/// session's status and restart line follow its own place.
 #[test]
 fn remote_ai_active_place_is_the_session_place() {
     let (_l, local) = project();
@@ -1245,11 +1153,6 @@ fn remote_ai_active_place_is_the_session_place() {
     assert!(text.contains(&server_root.display().to_string()), "{text}");
     assert!(!text.contains("~/s8a-server-proj"), "{text}");
 
-    // A limit on the server session: no switch is acted on (nothing changed).
-    app.ai.sessions[0].limit_seen = false;
-    app.ai.sessions[1].limit_seen = true;
-    assert!(!crate::ai::switch::tick(&mut app, Instant::now()));
-
     // The picker has no place of its own: the place last active answers.
     app.places.last = id;
     crate::ai::open_picker(&mut app);
@@ -1259,39 +1162,6 @@ fn remote_ai_active_place_is_the_session_place() {
 }
 
 // ---- S8b: the rest of the AI features per place (USER-13, SEC-S3) -----------------------------
-
-/// S8b, USER-13: the tab menu follows the session's own place. Beside a local window, a session
-/// of the SSH workspace lists none of this machine's accounts or usage (one row says so); a local
-/// session of the same window lists them.
-#[test]
-fn remote_ai_tab_menu_follows_the_session_place() {
-    use crate::ai::tab_menu::Row as M;
-    let (_l, local) = project();
-    let (_d, server) = project();
-    let (mut app, _s, id) = local_ai_app_with_place(&local, &[&server]);
-    let state = local_accounts();
-    app.state_dir = Some(state.path().to_path_buf());
-    fake_session(&mut app, &local, TermStatus::Running);
-    fake_session_on(&mut app, &server, TermStatus::Running, id);
-    let not_here = M::Info("Accounts and usage: not available in an SSH workspace".into());
-    crate::ai::tab_menu::open(&mut app, 1, (2, 1));
-    let rows = app.ai.menu.take().expect("the menu").rows;
-    assert_eq!(rows.first(), Some(&not_here), "{rows:?}");
-    assert!(
-        !rows
-            .iter()
-            .any(|r| matches!(r, M::Account { .. } | M::Remove | M::RemoveAccount(_))),
-        "{rows:?}"
-    );
-    crate::ai::tab_menu::open(&mut app, 0, (2, 1));
-    let rows = app.ai.menu.take().expect("the menu").rows;
-    assert!(!rows.contains(&not_here), "{rows:?}");
-    assert!(
-        rows.iter()
-            .any(|r| matches!(r, M::Account { name, .. } if name == "work")),
-        "{rows:?}"
-    );
-}
 
 // ---- QC S8a: argv/cwd/env logger helpers --------------------------------------------------------
 

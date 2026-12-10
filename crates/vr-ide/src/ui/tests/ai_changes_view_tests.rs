@@ -132,7 +132,6 @@ fn ai_changes_count_in_the_tab_bar_and_status() {
         let mut s = crate::ai::AiSession::new(
             TermTab::fake(Grid::default(), "claude", TermStatus::Running),
             "claude",
-            None,
             fx.app.ai.sessions[0].root.clone(),
             crate::ai::spawn::StartMode::New,
         );

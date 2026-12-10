@@ -127,9 +127,6 @@ pub struct TermTab {
     pub ssh: Option<super::ssh::Session>,
     /// The folder the shell was started in (a restored session reopens an exited one there).
     pub cwd: Option<PathBuf>,
-    /// An account's login running in this tab (D64) and its hold on the account (SEC-37): a
-    /// removal is refused until the program exits ([`release_login_holds`]) or the tab closes.
-    pub login: Option<(String, crate::ai::accounts::AccountLock)>,
     /// The place the program runs on (plan ssh-ws §1): LOCAL, or an SSH place whose server
     /// PTY it is (R24): then its pid is a server pid and its folder a server path, never looked
     /// up on the local disk. Fixed when the program starts; a restart starts it there again.
@@ -161,7 +158,6 @@ impl TermTab {
             fake_title: title.to_string(),
             ssh: None,
             cwd: None,
-            login: None,
             place: PlaceId::LOCAL,
             role: TermRole::Plain,
             connect_login: None,
@@ -376,7 +372,6 @@ impl TermTab {
             fake_title: String::new(),
             ssh: None,
             cwd: None,
-            login: None,
             place: PlaceId::LOCAL,
             role: TermRole::Plain,
             connect_login: None,
@@ -1153,7 +1148,6 @@ pub(crate) fn push_tab(
         fake_title: String::new(),
         ssh,
         cwd: None,
-        login: None,
         place: PlaceId::LOCAL,
         role: TermRole::Plain,
         connect_login: None,
@@ -1341,8 +1335,7 @@ fn spawn_here(
     let p = &app.terminal;
     let mut child = child_env(&p.env, crate::theme::ColorDepth::detect());
     child.extend(env);
-    // SEC-38: every terminal child (shell, ssh, `/run`, agent) passes here.
-    let mut extras = without_stray_vars(app.state_dir.as_deref(), std::env::vars_os(), extras);
+    let mut extras = extras;
     if cfg!(test) {
         // Unit tests' programs run no start-up file the host's environment names (their default
         // shell reads none from `HOME`); an entry of the test's own `terminal.env` still applies.
@@ -1424,24 +1417,6 @@ fn spawn_remote(
     }
 }
 
-/// `extras` with the inherited `CLAUDE_CONFIG_DIR` / `CODEX_HOME` that point into vr-ide's
-/// account folders added to `env_remove` (SEC-38); `vars` is the inherited environment. A
-/// variable a session sets itself (a named account) is applied after the removal.
-pub(crate) fn without_stray_vars(
-    state: Option<&Path>,
-    vars: impl Iterator<Item = (OsString, OsString)>,
-    mut extras: SpawnExtras,
-) -> SpawnExtras {
-    if let Some(state) = state {
-        for k in crate::ai::history::stray_vars(state, vars) {
-            if !extras.env_remove.contains(&k) {
-                extras.env_remove.push(k);
-            }
-        }
-    }
-    extras
-}
-
 /// Environment of a new terminal: `COLORTERM=truecolor` only when vr-ide itself can show true
 /// colour (its cells are otherwise downsampled, so a program must not be told it may use it);
 /// the user's own entries come last and win.
@@ -1489,7 +1464,6 @@ fn spawn_size(app: &App) -> (u16, u16) {
 /// to it. True when the panel must be redrawn.
 pub fn refresh(app: &mut App) -> bool {
     let mut changed = super::ssh::poll(app);
-    release_login_holds(app);
     let p = &mut app.terminal;
     for (i, tab) in p.tabs.iter_mut().enumerate() {
         if !tab.output.swap(false, Ordering::AcqRel) {
@@ -1508,16 +1482,6 @@ pub fn refresh(app: &mut App) -> bool {
         changed |= p.visible;
     }
     changed
-}
-
-/// Lets go of the account holds of login tabs whose program has exited (SEC-37), so that the
-/// account can be removed; a closed tab drops its hold with it.
-pub fn release_login_holds(app: &mut App) {
-    for tab in &mut app.terminal.tabs {
-        if tab.login.is_some() && !tab.running() {
-            tab.login = None;
-        }
-    }
 }
 
 /// Gives every terminal the panel's grid size (after each layout change; a no-op when equal).

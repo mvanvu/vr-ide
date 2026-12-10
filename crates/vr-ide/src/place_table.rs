@@ -32,7 +32,6 @@ pub const LOCAL_FOLDER: Where = LocalOnly("Opening a local folder");
 /// `active_base`), whatever place is active: with the old remote window gone (AC-R19 was
 /// about that window) it runs from every place.
 const PLAIN_SSH: Where = Any;
-/// HU-0: the hand-off files are on the local disk; a server session is never typed into.
 /// DC6 (02_plan-cleanup.md §3): the Disk Cleanup view scans and cleans this machine only (its
 /// docker, tool caches and LOCAL's build output); never while an SSH place is active.
 pub const DISK_CLEANUP: Where = LocalOnly("Disk Cleanup");
@@ -187,30 +186,14 @@ pub const SLASH: &[(&str, Where)] = &[
     ("q!", Any),
 ];
 
-/// `/ai` actions on the local AI accounts (D36 Q4: a remote window uses the server's own login).
-const AI_ACCOUNTS: Where = LocalOnly("AI accounts, usage and switching");
-
 /// The rule of command `id`. A command with no row is refused in a remote window (the
 /// completeness test keeps that from happening).
 pub fn command(id: &str) -> Where {
     lookup(COMMANDS, id).unwrap_or(LocalOnly("This command"))
 }
 
-/// The rule of slash command `name` run with `arg`: `/ai usage`, `/ai autoswitch` and an
-/// `@account` word act on the local AI accounts.
-pub fn slash(name: &str, arg: &str) -> Where {
-    if name == "ai" {
-        let mut words = arg.split_whitespace();
-        match words.next().unwrap_or("") {
-            // A session name may start with `@`.
-            "rename" => {}
-            "usage" | "autoswitch" => return AI_ACCOUNTS,
-            tool if tool.starts_with('@') || words.any(|w| w.starts_with('@')) => {
-                return AI_ACCOUNTS;
-            }
-            _ => {}
-        }
-    }
+/// The rule of slash command `name` run with `_arg` (no command depends on its argument now).
+pub fn slash(name: &str, _arg: &str) -> Where {
     lookup(SLASH, name).unwrap_or(LocalOnly("This command"))
 }
 

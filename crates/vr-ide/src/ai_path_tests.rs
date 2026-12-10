@@ -1,7 +1,7 @@
 //! A5: an agent installed in a folder that only the user's shell puts on `PATH` (`~/.local/bin`,
 //! nvm, pnpm) is found the same whatever started vr-ide. A desktop launch gets the session's
 //! `PATH`, which lacks those folders; the login shell's `PATH` read at startup fills the gap.
-//! Every entry point — the picker with its saved accounts, a session start, an account login and
+//! Every entry point — the picker, a session start and
 //! restore — looks the tool up on that `PATH`, and the agent runs with it.
 
 use std::ffi::{OsStr, OsString};
@@ -12,10 +12,8 @@ use std::time::{Duration, Instant};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use vr_config::AiTool;
 
-use crate::ai::accounts;
-use crate::ai::login::login_shell_path;
 use crate::ai::picker::Row;
-use crate::ai::spawn::{self, LoginPath};
+use crate::ai::spawn::{self, LoginPath, login_shell_path};
 use crate::app::App;
 use crate::app_tests::test_app;
 use crate::session::{AiSection, AiSession};
@@ -25,7 +23,7 @@ const WAIT: Duration = Duration::from_secs(10);
 /// A bare command name that no folder of the test process's own `PATH` has.
 const COMMAND: &str = "vr-a5-login-path-agent";
 
-/// Prints the `PATH` and account variable it got, then waits for input.
+/// Prints the `PATH` it got, then waits for input.
 const AGENT: &str = "#!/bin/sh\nprintf 'PATH:%s|\\n' \"$PATH\"; \
                      printf 'CCD:%s|\\n' \"${CLAUDE_CONFIG_DIR-unset}\"; exec cat\n";
 
@@ -64,8 +62,7 @@ fn script(dir: &Path, name: &str, text: &str) -> PathBuf {
     p
 }
 
-/// claude by bare name, installed in a folder off the process `PATH`, with accounts alpha and
-/// beta; `login`: the login shell's `PATH` has that folder.
+/// claude by bare name, installed in a folder off the process `PATH`; `login`: the login shell's `PATH` has that folder.
 fn setup(login: bool) -> Env {
     let dir = tempfile::tempdir().unwrap();
     let bin = dir.path().join("user-bin");
@@ -78,8 +75,6 @@ fn setup(login: bool) -> Env {
     );
     let state = dir.path().join(".state");
     std::fs::create_dir(&state).unwrap();
-    accounts::create(&state, "claude", "alpha").unwrap();
-    accounts::create(&state, "claude", "beta").unwrap();
     let (mut app, _) = test_app(dir.path());
     app.settings.ai_tools = vec![AiTool {
         name: "claude".into(),
@@ -104,12 +99,6 @@ fn setup(login: bool) -> Env {
 
 fn press(app: &mut App, code: KeyCode) {
     app.handle_key(KeyEvent::new(code, KeyModifiers::NONE));
-}
-
-fn type_text(app: &mut App, text: &str) {
-    for c in text.chars() {
-        press(app, KeyCode::Char(c));
-    }
 }
 
 fn notices(app: &App) -> Vec<String> {
@@ -138,48 +127,45 @@ fn printed_path(screen: &str) -> String {
         .to_string()
 }
 
-fn account_rows(app: &App) -> Vec<String> {
+fn tool_rows(app: &App) -> Vec<String> {
     app.ai
         .picker
         .as_ref()
         .unwrap()
         .rows
         .iter()
-        .filter_map(|r| match r {
-            Row::Choice {
-                account: Some(a), ..
-            } => Some(a.clone()),
-            _ => None,
+        .map(|r| match r {
+            Row::Choice { tool, .. } => tool.clone(),
         })
         .collect()
 }
 
-/// The user's report: the picker shows the saved accounts only when the tool is found, and a
+/// The user's report: the picker lists a tool only when it is found, and a
 /// desktop launch's `PATH` does not find it; with the login shell's `PATH` it does.
 #[test]
-fn picker_lists_saved_accounts_of_a_tool_on_the_login_shell_path() {
+fn picker_lists_a_tool_on_the_login_shell_path() {
     bounded(|| {
         let mut e = setup(false);
         press(&mut e.app, KeyCode::F(12));
         let p = e.app.ai.picker.as_ref().unwrap();
         assert_eq!(p.missing, ["claude"], "own PATH only: not found");
-        assert!(account_rows(&e.app).is_empty());
+        assert!(tool_rows(&e.app).is_empty());
 
         let mut e = setup(true);
         press(&mut e.app, KeyCode::F(12));
         let p = e.app.ai.picker.as_ref().unwrap();
         assert!(p.missing.is_empty(), "{:?}", p.missing);
-        assert_eq!(account_rows(&e.app), ["alpha", "beta"]);
+        assert_eq!(tool_rows(&e.app), ["claude"]);
     });
 }
 
-/// A session started on an account finds the program the same way and runs with that `PATH`
+/// A session started finds the program the same way and runs with that `PATH`
 /// (an agent that is a node script needs `node` from it).
 #[test]
 fn session_starts_from_the_login_shell_path_and_gets_it() {
     bounded(|| {
         let mut e = setup(true);
-        crate::ai::open_tool(&mut e.app, "claude @alpha").unwrap();
+        crate::ai::open_tool(&mut e.app, "claude").unwrap();
         assert_eq!(e.app.ai.sessions.len(), 1, "{:?}", notices(&e.app));
         let app = &e.app;
         let screen = wait_screen(|| app.ai.sessions[0].tab.screen_text(), "CCD:");
@@ -187,32 +173,6 @@ fn session_starts_from_the_login_shell_path_and_gets_it() {
         assert!(
             path.split(':').next() == Some(e.bin.to_str().unwrap()),
             "login shell folders first: {path}"
-        );
-        assert!(screen.contains("accounts/alpha|"), "{screen}");
-    });
-}
-
-/// `+ Add account…` runs the tool's login from the same `PATH`.
-#[test]
-fn account_login_runs_from_the_login_shell_path() {
-    bounded(|| {
-        let mut e = setup(true);
-        press(&mut e.app, KeyCode::F(12));
-        let p = e.app.ai.picker.as_mut().unwrap();
-        p.selected = p
-            .rows
-            .iter()
-            .position(|r| matches!(r, Row::Add { tool } if tool == "claude"))
-            .unwrap();
-        press(&mut e.app, KeyCode::Enter);
-        type_text(&mut e.app, "gamma");
-        press(&mut e.app, KeyCode::Enter);
-        assert_eq!(e.app.terminal.tabs.len(), 1, "{:?}", notices(&e.app));
-        let app = &e.app;
-        let screen = wait_screen(|| app.terminal.tabs[0].screen_text(), "CCD:");
-        assert!(
-            printed_path(&screen).starts_with(e.bin.to_str().unwrap()),
-            "{screen}"
         );
     });
 }
@@ -232,7 +192,6 @@ fn restore_reopens_from_the_login_shell_path() {
             sessions: vec![AiSession {
                 tool: "claude".into(),
                 folder: root,
-                account: "beta".into(),
                 ..Default::default()
             }],
             ..Default::default()
@@ -240,8 +199,7 @@ fn restore_reopens_from_the_login_shell_path() {
         crate::ai::restore::restore(&mut e.app, &state);
         assert_eq!(e.app.ai.sessions.len(), 1, "{:?}", notices(&e.app));
         let app = &e.app;
-        let screen = wait_screen(|| app.ai.sessions[0].tab.screen_text(), "CCD:");
-        assert!(screen.contains("accounts/beta|"), "{screen}");
+        wait_screen(|| app.ai.sessions[0].tab.screen_text(), "CCD:");
     });
 }
 
@@ -460,11 +418,11 @@ fn picker_does_not_wait_for_the_probe_and_a_failed_probe_is_said_once() {
         let p = e.app.ai.picker.as_ref().unwrap();
         assert!(p.path_pending);
         assert_eq!(p.missing, ["claude"]);
-        // Once read, the next sync lists the tool and its accounts.
+        // Once read, the next sync lists the tool.
         assert!(e.app.ai.login_path.get().is_some());
         let later = Instant::now() + Duration::from_secs(5);
         assert!(crate::ai::picker::sync(&mut e.app, later));
-        assert_eq!(account_rows(&e.app), ["alpha", "beta"]);
+        assert_eq!(tool_rows(&e.app), ["claude"]);
         assert!(!e.app.ai.picker.as_ref().unwrap().path_pending);
         assert!(!crate::ai::login_path_notice(&mut e.app), "read: no notice");
 

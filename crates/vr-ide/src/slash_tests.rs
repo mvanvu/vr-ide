@@ -641,7 +641,7 @@ fn ai_starts_only_tools_of_ai_tools_never_through_a_shell() {
     crate::commands::terminal::new_terminal(&mut app);
     // Not a tool of ai_tools: refused, nothing typed into a shell (SEC-8; the AI panel runs the
     // tools, ai_tests covers it).
-    slash_needs(&mut app, "/ai echo tool-ran", "/ai takes <tool> [@account]");
+    slash_needs(&mut app, "/ai echo tool-ran", "/ai takes <tool>");
     slash_needs(
         &mut app,
         "/ai vr-ide-no-such-tool",
@@ -902,8 +902,9 @@ fn ws_open_a_folder_replaces_the_workspace_with_it() {
 fn ws_open_refuses_the_accounts_folder_and_what_is_under_it() {
     let (d, mut app) = ws_app();
     let state = d.path().join("state");
-    let accounts = crate::ai::accounts::accounts_dir(&state);
+    let accounts = state.join("accounts");
     std::fs::create_dir_all(accounts.join("work")).unwrap();
+    vr_core::private::protect(&accounts);
     app.state_dir = Some(state);
     for target in [accounts.clone(), accounts.join("work")] {
         let before = root_paths(&app);
@@ -1468,28 +1469,6 @@ fn remove_folder_on_a_section_root_keeps_the_local_root_of_the_same_path() {
     app.explorer.cursor = own;
     assert!(app.run_command("workspace.remove_folder", crate::commands::CmdArgs::None));
     assert_eq!(root_paths(app), [f.other.clone()]);
-}
-
-/// D36 Q4: while an SSH place is the active one, `/ai <tool> @` offers none of this
-/// machine's accounts; with LOCAL active it does.
-#[test]
-fn ai_account_completion_is_local_only() {
-    let d = tempfile::tempdir().unwrap();
-    let state = tempfile::tempdir().unwrap();
-    crate::ai::accounts::create(state.path(), "claude", "work").unwrap();
-    let (mut app, _) = test_app(d.path());
-    app.state_dir = Some(state.path().to_path_buf());
-    let ssh = app.places.test_add("bob@devbox");
-    app.places.last = ssh;
-    assert_eq!(app.active_place(), ssh);
-    slash(&mut app, "/ai claude @w");
-    key(&mut app, KeyCode::Tab);
-    assert_eq!(input(&app), "/ai claude @w");
-    key(&mut app, KeyCode::Esc);
-    app.places.last = PlaceId::LOCAL;
-    slash(&mut app, "/ai claude @w");
-    key(&mut app, KeyCode::Tab);
-    assert_eq!(input(&app), "/ai claude @work");
 }
 
 // ---- S9 fix round 1 (review_S9.md findings 1-4) ------------------------------------------------

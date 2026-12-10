@@ -446,7 +446,7 @@ impl RootsFile {
             state: self.state.clone(),
             own: self.own.clone(),
         });
-        super::usage::rewrite_roots(&self.path, &body)
+        super::channel::rewrite_roots(&self.path, &body)
     }
 }
 
@@ -465,7 +465,7 @@ pub fn sync(app: &mut App) {
     let current = local_roots(app);
     let mut failed = false;
     for s in &mut app.ai.sessions {
-        let Some(f) = s.usage_files.as_mut().and_then(|u| u.roots.as_mut()) else {
+        let Some(f) = s.channel_files.as_mut().and_then(|u| u.roots.as_mut()) else {
             continue;
         };
         if f.broken {

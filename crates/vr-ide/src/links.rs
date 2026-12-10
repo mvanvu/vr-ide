@@ -13,8 +13,7 @@
 //!   machine; relative paths start in the folder of the foreground program of the terminal (the
 //!   shell, or the program it runs); a session on an SSH place, a terminal running an ssh session, or a
 //!   terminal whose foreground program is a remote login (`ssh`, `mosh`, ...) never opens a path
-//!   locally (AC-L3, AC-L4); nothing inside the AI accounts folder is looked at, underlined or
-//!   opened, whatever folder the pane has (SEC-16).
+//!   locally (AC-L3, AC-L4).
 //!
 //! With ctrl held, the link under the pointer is underlined (AC-L5), and an OSC 8 link whose
 //! target is not its visible text shows the target over the grid's edge row (the scheme and host
@@ -304,8 +303,7 @@ pub(crate) fn follow_modifiers(app: &mut App, ev: &MouseEvent) {
     let covered = app.dialog.is_some()
         || app.folder_picker.is_some()
         || app.palette.is_some()
-        || app.explorer.menu.is_some()
-        || app.ai.menu.is_some();
+        || app.explorer.menu.is_some();
     if covered || !ev.modifiers.contains(KeyModifiers::CONTROL) {
         return;
     }
@@ -457,24 +455,6 @@ fn span_text(grid: &Grid, s: &LinkSpan) -> String {
 pub(crate) struct Local {
     pub(crate) base: PathBuf,
     pub(crate) roots: Vec<PathBuf>,
-    /// The AI accounts folder as written and as resolved: no path under it is looked at, even
-    /// under a root that holds it (`$HOME`) (SEC-16).
-    pub(crate) accounts: Vec<PathBuf>,
-}
-
-/// The accounts folder of the window's state folder (the one `slash::in_accounts` guards), as
-/// written and, when it exists, as resolved.
-fn accounts_of(app: &App) -> Vec<PathBuf> {
-    let state = app
-        .state_dir
-        .clone()
-        .unwrap_or_else(vr_config::state_dir);
-    let dir = lexical(&crate::ai::accounts::accounts_dir(&state));
-    // place: local-state (vr-ide's own accounts folder, resolved, never entered)
-    let real = dir.canonicalize().ok();
-    let mut out = vec![dir];
-    out.extend(real);
-    out
 }
 
 fn local_of(app: &App, pane: Pane) -> Option<Local> {
@@ -506,11 +486,7 @@ fn local_of(app: &App, pane: Pane) -> Option<Local> {
                     .or_else(|| tab.cwd.clone())
                     .or_else(|| roots.first().cloned())?,
             };
-            Some(Local {
-                base,
-                roots,
-                accounts: accounts_of(app),
-            })
+            Some(Local { base, roots })
         }
         Pane::Ai => {
             let s = app.ai.active_session()?;
@@ -520,7 +496,6 @@ fn local_of(app: &App, pane: Pane) -> Option<Local> {
             Some(Local {
                 base: s.root.clone(),
                 roots: vec![s.root.clone()],
-                accounts: accounts_of(app),
             })
         }
     }
@@ -650,7 +625,7 @@ fn percent_decode(s: &str) -> Option<Vec<u8>> {
 }
 
 /// `raw` (relative to `local.base` unless absolute) when it is an existing regular file whose
-/// real path is under the real path of one of `local.roots` and not in the accounts folder.
+/// real path is under the real path of one of `local.roots`.
 /// Returns the path as written, cleaned of `.` and `..`, when that names the same file, else
 /// the real path: what opens is always the file that was checked. `~` is not expanded.
 pub(crate) fn local_file(raw: &Path, local: &Local) -> Option<PathBuf> {
@@ -662,18 +637,9 @@ pub(crate) fn local_file(raw: &Path, local: &Local) -> Option<PathBuf> {
     } else {
         local.base.join(raw)
     };
-    let private = |p: &Path| local.accounts.iter().any(|a| p.starts_with(a));
-    // A path written into the accounts folder is refused before the disk is asked anything.
     let clean = lexical(&joined);
-    if private(&clean) {
-        return None;
-    }
     // place: local (only a pane whose program runs here has a `Local`)
     let real = std::fs::canonicalize(&joined).ok()?;
-    // A link or `..` that leads into it: refused before the file itself is looked at.
-    if private(&real) {
-        return None;
-    }
     // place: local (the file just resolved on this disk)
     if !std::fs::metadata(&real).ok()?.is_file() {
         return None;

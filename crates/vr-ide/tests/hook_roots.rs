@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use vr_ide::ai::roots::{self, Grant, MATCHER};
-use vr_ide::ai::usage;
+use vr_ide::ai::channel;
 
 const BIN: &str = env!("CARGO_BIN_EXE_vr-ide");
 
@@ -269,7 +269,7 @@ struct Session {
     state: PathBuf,
     a: PathBuf,
     b: PathBuf,
-    files: Option<usage::SessionFiles>,
+    files: Option<channel::SessionFiles>,
     settings: Value,
 }
 
@@ -295,7 +295,7 @@ impl Session {
             state: Some(state.clone()),
             config: None,
         };
-        let files = usage::prepare_claude_granted(&state, Path::new(BIN), Some(&grant)).unwrap();
+        let files = channel::prepare_claude_granted(&state, Path::new(BIN), &grant).unwrap();
         let settings = serde_json::from_slice(&std::fs::read(&files.settings).unwrap()).unwrap();
         Session {
             _tmp: tmp,
@@ -308,7 +308,7 @@ impl Session {
         }
     }
 
-    fn files(&mut self) -> &mut usage::SessionFiles {
+    fn files(&mut self) -> &mut channel::SessionFiles {
         self.files.as_mut().unwrap()
     }
 
@@ -629,30 +629,6 @@ fn the_roots_file_is_never_torn_while_rewritten() {
     assert_eq!(bad, 0, "torn reads");
 }
 
-/// QC P4-6: without a grant the settings file has no hook and no allows, and no roots file is
-/// made.
-#[test]
-fn no_grant_gives_none_of_it() {
-    let tmp = tempfile::tempdir().unwrap();
-    let state = tmp.path().join("state");
-    std::fs::DirBuilder::new()
-        .mode(0o700)
-        .create(&state)
-        .unwrap();
-    let files = usage::prepare_claude_granted(&state, Path::new(BIN), None).unwrap();
-    assert!(files.roots.is_none() && !files.grant_failed);
-    assert_eq!(files.args.len(), 2, "--settings <file> only");
-    let v: Value = serde_json::from_slice(&std::fs::read(&files.settings).unwrap()).unwrap();
-    assert!(
-        v.get("hooks").is_none() && v.get("permissions").is_none(),
-        "{v}"
-    );
-    for d in std::fs::read_dir(files.settings.parent().unwrap()).unwrap() {
-        let n = d.unwrap().file_name().to_string_lossy().into_owned();
-        assert!(!n.contains(".roots"), "{n}");
-    }
-}
-
 // ---- QC P4-6 re-check (D141-D143) -------------------------------------------------------------
 
 fn sh(tool: &str, cmd: &str, cwd: &Path) -> Vec<u8> {
@@ -666,14 +642,14 @@ fn granted(
     roots: &[PathBuf],
     start: Option<&Path>,
     config: Option<&Path>,
-) -> (usage::SessionFiles, String) {
+) -> (channel::SessionFiles, String) {
     let grant = Grant {
         roots: roots.to_vec(),
         start_dir: start.map(Path::to_path_buf),
         state: Some(state.to_path_buf()),
         config: config.map(Path::to_path_buf),
     };
-    let files = usage::prepare_claude_granted(state, Path::new(BIN), Some(&grant)).unwrap();
+    let files = channel::prepare_claude_granted(state, Path::new(BIN), &grant).unwrap();
     let settings: Value = serde_json::from_slice(&std::fs::read(&files.settings).unwrap()).unwrap();
     let pre = settings["hooks"]["PreToolUse"].as_array().unwrap();
     let ours = pre.iter().find(|e| e["matcher"] == MATCHER).unwrap();

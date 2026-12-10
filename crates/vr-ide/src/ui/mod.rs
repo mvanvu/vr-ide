@@ -129,7 +129,6 @@ fn draw_layers(frame: &mut Frame, app: &mut App, theme: &Theme) {
     status_bar::render(frame.buffer_mut(), layout.status, app, theme);
     // Overlays last: they draw over the editor and set the cursor.
     explorer_menu::render(frame.buffer_mut(), area, app, theme);
-    ai_view::render_menu(frame.buffer_mut(), app, theme);
     if app.palette.is_some() {
         palette::render(frame, area, app, theme);
     }

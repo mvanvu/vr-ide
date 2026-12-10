@@ -250,9 +250,9 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
     ),
     cmd(
         "ai",
-        "[<tool> [@account]]",
+        "[<tool>]",
         ArgKind::OptionalText,
-        "Start an AI tool of ai_tools in the AI panel (none: pick one); /ai rename <name>, usage, autoswitch on/off",
+        "Start an AI tool of ai_tools in the AI panel (none: pick one); /ai rename <name>",
         ai,
     ),
     cmd(
@@ -741,15 +741,8 @@ impl DirListing {
 /// Entries read from one folder at most.
 pub const READ_LIMIT: usize = 1000;
 
-/// `dir` is, or is under, the accounts folder: nothing in it is listed, not even names (SEC-16).
-pub(crate) fn in_accounts(app: &App, dir: &Path) -> bool {
-    // A LOCAL path only: a server path is never asked here (the callers read LOCAL only).
-    let state = app
-        .state_dir
-        .clone()
-        .unwrap_or_else(vr_config::state_dir);
-    // The app's own store is always in the shared list the walks and listings consult.
-    crate::ai::accounts::protect(&state);
+/// `dir` is, or is under, a private folder: nothing in it is listed, not even names (SEC-16).
+pub(crate) fn in_accounts(_app: &App, dir: &Path) -> bool {
     vr_core::private::is_private(dir)
 }
 
@@ -1190,7 +1183,7 @@ fn run(app: &mut App, line: &str) -> Result<(), String> {
     super::terminal::type_line(app, line, LineTarget::Active)
 }
 
-/// `/ai <tool> [@account]` starts a tool of `ai_tools` in the AI panel (D7) as argv, never through
+/// `/ai <tool>` starts a tool of `ai_tools` in the AI panel (D7) as argv, never through
 /// a shell (SEC-8); `/ai rename <name>` names the active session (AI: Rename Session); `/ai`
 /// alone opens the tool picker, as ctrl+f12 does.
 fn ai(app: &mut App, arg: &str) -> Result<(), String> {
@@ -1203,16 +1196,6 @@ fn ai(app: &mut App, arg: &str) -> Result<(), String> {
         && (rest.is_empty() || rest.starts_with(' '))
     {
         return crate::ai::rename(app, rest);
-    }
-    if let Some(rest) = arg.strip_prefix("autoswitch")
-        && (rest.is_empty() || rest.starts_with(' '))
-    {
-        return crate::ai::switch::command(app, rest);
-    }
-    if let Some(rest) = arg.strip_prefix("usage")
-        && (rest.is_empty() || rest.starts_with(' '))
-    {
-        return crate::ai::usage::show(app, rest);
     }
     crate::ai::open_tool(app, arg)
 }

@@ -489,19 +489,7 @@ impl App {
         app.ssh = commands::ssh::SshState::load(&state);
         // Read only: a recent remote row connects when the user picks it (SEC-R17, D36 Q3).
         app.remote_ui.load(&state);
-        app.state_dir = Some(state.clone());
-        // AC-2, D1: each tool's shared history folder, from vr-ide's own environment.
-        crate::ai::history::configure(
-            &mut app.ai,
-            &state,
-            crate::session::home_dir().as_deref(),
-            std::env::var_os("CLAUDE_CONFIG_DIR").as_deref(),
-            std::env::var_os("CODEX_HOME").as_deref(),
-        );
-        warnings.extend(crate::ai::history::stray_warnings(
-            &state,
-            std::env::vars_os(),
-        ));
+        app.state_dir = Some(state);
         app.config_dir = Some(dir);
         (app, warnings)
     }

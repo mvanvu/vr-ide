@@ -7,6 +7,7 @@ use std::ffi::{OsStr, OsString};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use serde::{Deserialize, Serialize};
 use vr_config::AiTool;
@@ -75,118 +76,19 @@ pub fn again_mode(tool: &AiTool) -> StartMode {
     }
 }
 
-/// What a start runs: one of the picker's modes, or one known conversation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Start<'a> {
-    Mode(StartMode),
-    /// The conversation with this id ([`args_by_id`]); the session counts as continued.
-    Id(&'a str),
-}
-
-impl Start<'_> {
-    pub fn mode(self) -> StartMode {
-        match self {
-            Start::Mode(m) => m,
-            Start::Id(_) => StartMode::Continue,
-        }
+/// The mode a restart or restore of `tool` starts in: [`again_mode`], except that codex starts
+/// a new conversation: its `resume --last` takes the newest conversation of the shared sessions
+/// folder, which may be another tab's. claude keeps `--continue`.
+pub fn restart_mode(tool: &AiTool) -> StartMode {
+    match again_mode(tool) {
+        StartMode::Continue if tool.name == "codex" => StartMode::New,
+        mode => mode,
     }
 }
 
-/// The words `tool` resumes one conversation by its id with (the id follows as its own
-/// argument). Fixed per tool like the account variables, never from settings: claude
-/// `--resume <id>`, codex `resume <id>` (its subcommand, codex 0.144.1; SEC-32).
-pub fn resume_words(tool: &str) -> Option<&'static [&'static str]> {
-    match tool {
-        "claude" => Some(&["--resume"]),
-        "codex" => Some(&["resume"]),
-        _ => None,
-    }
-}
-
-/// What codex 0.144.1 prints (and then exits) when `resume <id>` names no saved conversation.
-pub const CODEX_NOT_FOUND: &str = "No saved session found with ID";
-
-/// Most non-blank characters codex's not-found line has after the id: the rest of its one
-/// sentence ("<id>. Run `codex resume` without an ID to choose from existing sessions.").
-const NOT_FOUND_REST_MAX: usize = 120;
-
-/// `screen` (rows joined by `\n`) ends with codex's exit message saying it found no conversation
-/// `id`: with every blank removed (a row loses its trailing blanks and a wrap may fall on a
-/// space), the rows after the last blank one hold [`CODEX_NOT_FOUND`] + `id`, followed by no
-/// more than the rest of that sentence. Whatever precedes it (codex's binary holds the sentence
-/// alone; a caller may add `Error: `) does not matter. A conversation shown again that merely
-/// quotes the line is not that message.
-pub fn codex_not_found(screen: &str, id: &str) -> bool {
-    exit_message(screen, CODEX_NOT_FOUND, id, NOT_FOUND_REST_MAX)
-}
-
-/// What claude prints (and then exits) when `--resume <id>` names no conversation; the id ends
-/// the message.
-pub const CLAUDE_NOT_FOUND: &str = "No conversation found with session ID:";
-
-/// `screen` ends with claude's exit message saying it found no conversation `id`, read as
-/// [`codex_not_found`] reads codex's, with nothing after the id.
-pub fn claude_not_found(screen: &str, id: &str) -> bool {
-    exit_message(screen, CLAUDE_NOT_FOUND, id, 0)
-}
-
-/// The rows after the last blank one, every blank removed, hold `message` + `id` followed by at
-/// most `rest_max` characters.
-fn exit_message(screen: &str, message: &str, id: &str, rest_max: usize) -> bool {
-    let squeeze = |s: &str| s.split_whitespace().collect::<String>();
-    let rows: Vec<&str> = screen.lines().collect();
-    let Some(end) = rows.iter().rposition(|r| !r.trim().is_empty()) else {
-        return false;
-    };
-    let start = rows[..end]
-        .iter()
-        .rposition(|r| r.trim().is_empty())
-        .map_or(0, |r| r + 1);
-    let block = squeeze(&rows[start..=end].concat());
-    let want = format!("{}{id}", squeeze(message));
-    block
-        .rfind(&want)
-        .is_some_and(|at| block[at + want.len()..].chars().count() <= rest_max)
-}
-
-/// The arguments resuming conversation `id` (SEC-24, SEC-31): the tool's `args`, its resume
-/// words, the id — each its own argument, never with `continue_args`. `None` unless the id is a
-/// canonical lowercase UUID (it could read as an option otherwise) and the tool resumes by id.
-pub fn args_by_id(tool: &AiTool, id: &str) -> Option<Vec<String>> {
-    let words = resume_words(&tool.name)?;
-    if !super::usage::valid_session_id(id) {
-        return None;
-    }
-    Some(
-        tool.args
-            .iter()
-            .cloned()
-            .chain(words.iter().map(|w| w.to_string()))
-            .chain([id.to_string()])
-            .collect(),
-    )
-}
-
-/// How a restored or exited session starts again (SEC-31): by its id when one is known and
-/// usable, in place of the continue arguments, which with a shared history would pick the
-/// folder's latest conversation of any tab and account; else [`again_mode`]. `with_accounts`:
-/// the tool has named accounts ([`new_without_id`]).
-pub fn again<'a>(tool: &AiTool, id: Option<&'a str>, with_accounts: bool) -> Start<'a> {
-    let mode = again_mode(tool);
-    match id {
-        Some(id) if mode == StartMode::Continue && args_by_id(tool, id).is_some() => Start::Id(id),
-        _ if new_without_id(tool, with_accounts) => Start::Mode(StartMode::New),
-        _ => Start::Mode(mode),
-    }
-}
-
-/// A restart or restore of `tool` with no usable id starts a new conversation instead of the
-/// continue arguments: codex's `resume --last` takes the newest conversation of the shared
-/// sessions folder, which may be another tab's (FR-1). Likewise for any tool once it has named
-/// accounts (D72): `--continue` may open a conversation of another account. claude without
-/// accounts keeps `--continue` for a session from before ids were kept (D5).
-pub fn new_without_id(tool: &AiTool, with_accounts: bool) -> bool {
-    again_mode(tool) == StartMode::Continue && (tool.name == "codex" || with_accounts)
+/// Whether [`restart_mode`] starts a new conversation where the tool could continue one.
+pub fn restarts_new(tool: &AiTool) -> bool {
+    again_mode(tool) == StartMode::Continue && restart_mode(tool) == StartMode::New
 }
 
 /// The start as a line for the screen (`claude --continue`); a word with a space or a quote is
@@ -275,10 +177,10 @@ impl LoginPath {
         let handle = std::thread::Builder::new()
             .name("vr-login-path".into())
             .spawn(move || {
-                super::login::login_shell_path(
+                login_shell_path(
                     &shell,
                     home.as_deref(),
-                    super::login::LOGIN_PATH_TIMEOUT,
+                    LOGIN_PATH_TIMEOUT,
                 )
             })
             .ok();
@@ -349,15 +251,152 @@ impl LoginPath {
     }
 }
 
-/// Variables an account adds to its session's environment (D11, SEC-18): the tool's own variable
-/// pointing at the account folder, checked now; nothing for `None` (the tool's own config). Only
-/// the spawn of that session gets them.
-pub fn account_env(
-    state: Option<&Path>,
-    tool: &AiTool,
-    account: Option<&str>,
-) -> Result<Vec<(OsString, OsString)>, String> {
-    super::accounts::env(state, &tool.name, account)
+// ---- the login shell's PATH (A5) -------------------------------------------------------------
+// Kept with the other launch-time process of vr-ide's own: it runs once from `main`, for a local
+// launch, before any window has a place ([`LoginPath::for_launch`]).
+
+/// How long the login shell may take to print its `PATH` before it is given up on.
+pub const LOGIN_PATH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// The lines the probe prints around the `PATH`, so what the rc files print is ignored.
+const PATH_START: &str = "__VR_IDE_PATH_START__";
+const PATH_END: &str = "__VR_IDE_PATH_END__";
+
+/// Most output the probe reads from the shell.
+const PROBE_OUTPUT_MAX: u64 = 256 * 1024;
+
+/// The `PATH` a new terminal of the user gets: the shell run both ways a terminal may start it,
+/// `shell -i -c` (an interactive shell, what most Linux terminals open: it reads `~/.bashrc`)
+/// and `shell -l -i -c` (a login shell: `~/.profile`, or `~/.bash_profile` instead when that
+/// exists, which then often never reads `~/.bashrc`), at the same time. The interactive shell's
+/// entries come first, then the login shell's it lacks. Either one alone is enough; the error,
+/// when both give nothing, is the login shell's.
+pub(crate) fn login_shell_path(
+    shell: &Path,
+    home: Option<&Path>,
+    timeout: std::time::Duration,
+) -> Result<std::ffi::OsString, String> {
+    let interactive = {
+        let (shell, home) = (shell.to_path_buf(), home.map(Path::to_path_buf));
+        std::thread::Builder::new()
+            .name("vr-login-path-i".into())
+            .spawn(move || shell_path(&shell, &["-i", "-c"], home.as_deref(), timeout))
+    };
+    let login = shell_path(shell, &["-l", "-i", "-c"], home, timeout);
+    let interactive = match interactive {
+        Ok(h) => h.join().unwrap_or_else(|_| Err("the probe failed".into())),
+        Err(e) => Err(e.to_string()),
+    };
+    match (interactive, login) {
+        (Ok(i), Ok(l)) => Ok(tool_path(Some(&i), Some(&l)).unwrap_or(i)),
+        (Ok(p), Err(_)) | (Err(_), Ok(p)) => Ok(p),
+        (Err(_), Err(e)) => Err(e),
+    }
+}
+
+/// One probe of [`login_shell_path`]: `shell <args> <script>` (interactive, because the usual
+/// `~/.bashrc` returns early otherwise and that is where folders such as nvm's are added), run in
+/// `home` with no input, in a session of its own and without vr-ide's own variables. Nothing is
+/// changed; the rc files only run as they do in a new terminal. The error says why there is no
+/// `PATH`: the shell did not start, printed none, or did not answer within `timeout` (then its
+/// whole process group is killed).
+fn shell_path(
+    shell: &Path,
+    args: &[&str],
+    home: Option<&Path>,
+    timeout: std::time::Duration,
+) -> Result<std::ffi::OsString, String> {
+    use std::io::Read;
+    use std::os::unix::process::CommandExt;
+    use std::process::Stdio;
+
+    // The leading newline: a banner printed without one would hide the start marker.
+    let script =
+        format!("printf '\\n%s\\n' {PATH_START}; printenv PATH; printf '%s\\n' {PATH_END}");
+    let mut cmd = Command::new(shell);
+    cmd.args(args)
+        .arg(&script)
+        .current_dir(home.unwrap_or(Path::new("/")))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    for k in crate::remote::connect::internal_vars(std::env::vars_os()) {
+        cmd.env_remove(k);
+    }
+    // Its own session, so no controlling terminal: an interactive bash opens `/dev/tty` for job
+    // control and, outside the foreground group, stops itself waiting for it (or takes the
+    // terminal from vr-ide). Being a group leader, its whole group is killed on a timeout.
+    // SAFETY: setsid is async-signal-safe and touches no memory of the parent.
+    unsafe {
+        cmd.pre_exec(|| {
+            rustix::process::setsid()
+                .map(|_| ())
+                .map_err(std::io::Error::from)
+        });
+    }
+    let shown = shell.display();
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("{shown} did not start ({e})"))?;
+    let group = rustix::process::Pid::from_child(&child);
+    let mut out = child
+        .stdout
+        .take()
+        .ok_or_else(|| format!("{shown} gave no output"))?
+        .take(PROBE_OUTPUT_MAX);
+    let (tx, rx) = std::sync::mpsc::channel();
+    // Reads until the end marker, not to EOF: a background job the rc files start may keep the
+    // pipe open long after the shell has exited.
+    let reader = std::thread::Builder::new()
+        .name("vr-login-path".into())
+        .spawn(move || {
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            let found = loop {
+                match out.read(&mut chunk) {
+                    Ok(0) | Err(_) => break parse_probe(&buf),
+                    Ok(n) => {
+                        buf.extend_from_slice(&chunk[..n]);
+                        if let Some(p) = parse_probe(&buf) {
+                            break Some(p);
+                        }
+                    }
+                }
+            };
+            let _ = tx.send(found);
+        });
+    let found = match reader {
+        Err(e) => Err(format!("{shown} could not be read ({e})")),
+        Ok(_) => match rx.recv_timeout(timeout) {
+            Ok(Some(p)) => Ok(p),
+            Ok(None) => Err(format!("{shown} printed no PATH")),
+            Err(_) => Err(format!(
+                "{shown} did not answer within {} s",
+                timeout.as_secs_f32()
+            )),
+        },
+    };
+    if found.is_err() {
+        let _ = rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
+    }
+    // Reaped off this thread: an rc file may leave the shell waiting on a job of its own.
+    let _ = std::thread::Builder::new()
+        .name("vr-login-reap".into())
+        .spawn(move || child.wait());
+    found
+}
+
+/// The `PATH` line between the probe's markers, once both were printed. The start marker may
+/// end a line that an rc file began without a newline.
+fn parse_probe(out: &[u8]) -> Option<std::ffi::OsString> {
+    let text = String::from_utf8_lossy(out);
+    let mut lines = text
+        .lines()
+        .skip_while(|l| !l.trim_end().ends_with(PATH_START));
+    lines.next()?;
+    let path = lines.next()?.trim_end();
+    (lines.next()?.trim_end() == PATH_END && path != PATH_END)
+        .then(|| std::ffi::OsString::from(path))
 }
 
 #[cfg(test)]
@@ -437,126 +476,5 @@ mod tests {
             absolute_path(OsStr::new("/usr/bin::.:bin:/opt/x/bin:")),
             OsString::from("/usr/bin:/opt/x/bin")
         );
-    }
-
-    /// SEC-24, SEC-31: only a canonical lowercase UUID becomes an argument, as its own word
-    /// after the tool's fixed resume word, never beside the continue arguments.
-    #[test]
-    fn resume_by_id_takes_only_a_canonical_uuid() {
-        const ID: &str = "0f8e2c1a-7b3d-4e5f-9a1b-2c3d4e5f6a7b";
-        let mut claude = tool();
-        claude.name = "claude".into();
-        assert_eq!(
-            args_by_id(&claude, ID).unwrap(),
-            ["--model", "o4 mini", "--resume", ID]
-        );
-        assert_eq!(again(&claude, Some(ID), true), Start::Id(ID));
-        assert_eq!(
-            again(&claude, None, false),
-            Start::Mode(StartMode::Continue)
-        );
-        // D72: with named accounts no id never means the folder's latest conversation.
-        assert_eq!(again(&claude, None, true), Start::Mode(StartMode::New));
-        assert!(new_without_id(&claude, true) && !new_without_id(&claude, false));
-        for bad in [
-            "--dangerously-skip-permissions",
-            "-x",
-            "abc-123",
-            "",
-            "0F8E2C1A-7B3D-4E5F-9A1B-2C3D4E5F6A7B",
-            "0f8e2c1a-7b3d-4e5f-9a1b-2c3d4e5f6a7b\n",
-            " 0f8e2c1a-7b3d-4e5f-9a1b-2c3d4e5f6a7b",
-        ] {
-            assert_eq!(args_by_id(&claude, bad), None, "{bad:?}");
-            assert_eq!(
-                again(&claude, Some(bad), false),
-                Start::Mode(StartMode::Continue),
-                "{bad:?}"
-            );
-        }
-        // codex (SEC-32): `resume <id>` as two arguments, never `resume --last` beside it.
-        assert_eq!(
-            args_by_id(&tool(), ID).unwrap(),
-            ["--model", "o4 mini", "resume", ID]
-        );
-        assert_eq!(again(&tool(), Some(ID), false), Start::Id(ID));
-        assert_eq!(
-            args_by_id(&tool(), "--dangerously-bypass-approvals-and-sandbox"),
-            None
-        );
-        // A tool without resume-by-id words and one that cannot continue keep their mode.
-        let mut gemini = tool();
-        gemini.name = "gemini".into();
-        assert_eq!(args_by_id(&gemini, ID), None);
-        assert_eq!(
-            again(&gemini, Some(ID), false),
-            Start::Mode(StartMode::Continue)
-        );
-        claude.continue_args.clear();
-        assert_eq!(again(&claude, Some(ID), false), Start::Mode(StartMode::New));
-        assert!(
-            !new_without_id(&claude, true),
-            "nothing to continue: its own mode"
-        );
-    }
-
-    /// `line` the way a terminal `width` wide shows it: cut into rows, each without its trailing
-    /// blanks.
-    fn wrapped(line: &str, width: usize) -> String {
-        let chars: Vec<char> = line.chars().collect();
-        chars
-            .chunks(width)
-            .map(|c| c.iter().collect::<String>().trim_end().to_string())
-            .collect::<Vec<_>>()
-            .join("\n")
-    }
-
-    #[test]
-    fn codex_not_found_line_at_every_width_and_only_as_the_exit_message() {
-        const ID: &str = "0f8e2c1a-7b3d-4e5f-9a1b-2c3d4e5f6a7b";
-        // codex 0.144.1's sentence as its binary holds it; whatever prefix may precede it.
-        let line = format!(
-            "No saved session found with ID {ID}. Run `codex resume` without an ID to choose \
-             from existing sessions."
-        );
-        for prefix in ["", "Error: ", "! "] {
-            // From 2: one column wide, each space of the sentence would be a blank row.
-            for width in 2..=200 {
-                let screen = format!(
-                    "ARGV:-c|notify=…|resume|{ID}|\nACCT:x\n{}\n\n",
-                    wrapped(&format!("{prefix}{line}"), width)
-                );
-                assert!(codex_not_found(&screen, ID), "width {width}:\n{screen}");
-            }
-        }
-        // Another conversation's id.
-        let other = line.replace(ID, "11111111-2222-4333-8444-555555555555");
-        assert!(!codex_not_found(&other, ID));
-        // A conversation's tail quoting it, then codex's own rows.
-        let tail = format!("{line}\n\n› Ask Codex to do anything\nquit\n");
-        assert!(!codex_not_found(&tail, ID));
-        let long = format!("{line} {}", "more ".repeat(40));
-        assert!(!codex_not_found(&long, ID));
-        assert!(!codex_not_found("", ID));
-    }
-
-    /// FR-1 QP1 (D85): claude's not-found message (as its binary holds it, the id last) at every
-    /// width, and only as the exit message.
-    #[test]
-    fn claude_not_found_line_at_every_width_and_only_as_the_exit_message() {
-        const ID: &str = "0f8e2c1a-7b3d-4e5f-9a1b-2c3d4e5f6a7b";
-        let line = format!("No conversation found with session ID: {ID}");
-        for width in 2..=120 {
-            let screen = format!("RAN:--resume|{ID}|\n{}\n\n", wrapped(&line, width));
-            assert!(claude_not_found(&screen, ID), "width {width}:\n{screen}");
-        }
-        let other = line.replace(ID, "11111111-2222-4333-8444-555555555555");
-        assert!(!claude_not_found(&other, ID));
-        // A conversation's tail quoting it, then more output.
-        assert!(!claude_not_found(&format!("{line}\n\n> quit\n"), ID));
-        assert!(!claude_not_found(&format!("{line} and more"), ID));
-        // codex's message is not claude's.
-        assert!(!claude_not_found(&format!("{CODEX_NOT_FOUND} {ID}."), ID));
-        assert!(!claude_not_found("", ID));
     }
 }

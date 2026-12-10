@@ -352,8 +352,9 @@ fn a_refused_pick_is_reported_and_changes_nothing() {
 fn a_pick_at_or_under_the_accounts_folder_is_refused() {
     let d = tempfile::tempdir().unwrap();
     let state = d.path().join("state");
-    let accounts = crate::ai::accounts::accounts_dir(&state);
+    let accounts = state.join("accounts");
     std::fs::create_dir_all(accounts.join("work")).unwrap();
+    vr_core::private::protect(&accounts);
     for target in [accounts.clone(), accounts.join("work")] {
         let mut app = empty_app();
         app.state_dir = Some(state.clone());

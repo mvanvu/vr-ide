@@ -304,13 +304,12 @@ fn remote_connect_ws_ai_add_folder_opens_the_places_picker() {
     let local_roots = w.app.workspace.paths();
     crate::ai::open_picker(&mut w.app);
     assert_eq!(w.app.ai.picker.as_ref().map(|p| p.place), Some(place));
-    crate::ai::add_folder(&mut w.app, "gemini".into(), None);
+    crate::ai::add_folder(&mut w.app, "gemini".into());
     let (picker, why) = w.app.folder_picker.as_ref().expect("the server picker");
     assert_eq!(
         *why,
         PickFor::AiAddFolder {
             tool: "gemini".into(),
-            account: None,
             place,
         }
     );
@@ -396,7 +395,6 @@ fn remote_connect_ws_ai_add_of_a_server_link_answered_late_starts_the_session() 
         &mut w.app,
         place,
         "gemini".into(),
-        None,
         "/home/bob/link".into(),
     );
     settle(&mut w.app, "the added folder", |a| {
@@ -424,7 +422,6 @@ fn remote_connect_ws_ai_add_of_a_nested_server_link_is_refused() {
         &mut w.app,
         place,
         "gemini".into(),
-        None,
         "/home/bob/srclink".into(),
     );
     settle(&mut w.app, "the refusal", |a| a.ws_job.is_none());

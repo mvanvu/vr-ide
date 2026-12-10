@@ -12,16 +12,6 @@ section_recent = "GẦN ĐÂY"
 section_workspaces = "KHÔNG GIAN LÀM VIỆC"
 recent_add = "+ thêm"
 section_system = "HỆ THỐNG"
-section_accounts = "TÀI KHOẢN"
-acct_limited_until = "giới hạn đến {when}"
-acct_limited_to = "giới hạn →{when}"
-acct_limited = "giới hạn"
-acct_login = "cần đăng nhập"
-acct_signed_in = "đã đăng nhập"
-acct_no_usage = "không báo mức dùng"
-acct_unused = "chưa dùng"
-acct_reset = "đã reset"
-acct_as_of = "lúc {when}"
 hint_goto = "Đi tới tệp"
 hint_palette = "Bảng lệnh"
 hint_explorer = "Cây thư mục"
@@ -540,7 +530,7 @@ quit_ai_many = "{n} phiên AI vẫn đang chạy; thoát sẽ kết thúc chúng
 "term right" = "Khung dòng lệnh ở bên phải, trong phiên này"
 "term bottom" = "Khung dòng lệnh ở phía dưới, trong phiên này"
 "run" = "Gõ lệnh và Enter vào dòng lệnh (mở một cửa sổ nếu cần)"
-"ai" = "Chạy một công cụ AI trong ai_tools ở khung AI (không có: chọn một); /ai rename <tên>, usage, autoswitch on/off"
+"ai" = "Chạy một công cụ AI trong ai_tools ở khung AI (không có: chọn một); /ai rename <tên>"
 "ssh" = "Mở phiên SSH, đối số như sau lệnh ssh (không có: liệt kê máy chủ)"
 "remote" = "Mở một thư mục của máy SSH làm không gian làm việc của cửa sổ này (không có: liệt kê máy chủ)"
 "ws add" = "Thêm một thư mục vào không gian làm việc"
@@ -597,10 +587,6 @@ keys_heading = "Bảng phím của bộ phím đang dùng (chỉ đọc; /keymap
 
 [tabs]
 deleted = " (đã xóa)"
-usage_5h = "5h"
-usage_week = "tuần"
-usage_week_mark = "t"
-usage_as_of = " (lúc {when})"
 
 [picker]
 open = "[Mở thư mục này]"
@@ -725,7 +711,6 @@ f_local_folder = "Mở thư mục trên máy này"
 f_settings = "Sửa settings.toml"
 f_keymap = "Sửa keymap.toml"
 f_keys = "Bảng phím"
-f_ai_accounts = "Tài khoản, mức dùng và chuyển đổi AI"
 f_command = "Lệnh này"
 
 [window]
@@ -791,8 +776,7 @@ looking = "Đang tìm các công cụ AI trên {host}…"
 none_found = "Không tìm thấy công cụ AI nào trên {host}"
 missing_line = "Chưa cài trên {host}: {tools}"
 others_line = "Không gian làm việc SSH chỉ chạy claude và codex, không chạy: {tools}"
-not_available_note = "Tài khoản, mức dùng, lịch sử và xem lại thay đổi chưa dùng được trong không gian làm việc SSH"
-menu_not_available = "Tài khoản và mức dùng: chưa dùng được trong không gian làm việc SSH"
+not_available_note = "Xem lại thay đổi chưa dùng được trong không gian làm việc SSH"
 lost = "[đã kết thúc: mất kết nối] — Enter để chạy lại"
 lost_again = "[đã kết thúc: mất kết nối] — Enter để chạy lại ({command})"
 not_connected = "chưa kết nối tới {host}: nhấn Enter lại khi đã có kết nối"
@@ -834,12 +818,6 @@ kept_changed = "{list}: đã sửa trong lúc lưu nên thẻ vẫn mở dưới
 kept_deleted = "{list}: đã sửa trong lúc xoá nên thẻ vẫn mở cùng chữ của bạn; khi lưu sẽ ghi lại tệp"
 queued = "{what}: chờ lệnh trước đó trên tệp này xong"
 
-[ai_switch]
-wait_all_limited = "mọi tài khoản {tool} đều đã chạm giới hạn — tiếp tục lúc {when} trên {account}"
-wait_none_free = "không còn tài khoản {tool} nào dùng được — tiếp tục lúc {when} trên {account}"
-wait_after_switch = "tiếp tục lúc {when} trên {account}"
-remove_all_in_use = "mọi tài khoản {tool} đang được một phiên đang mở dùng; đóng phiên đó để xóa tài khoản"
-remove_in_use_other = "Không xóa: {name} đang được một phiên khác dùng (ở cửa sổ vr-ide này hoặc cửa sổ khác); hãy đóng phiên đó trước"
 
 [rconnect]
 title = "SSH: {target}"

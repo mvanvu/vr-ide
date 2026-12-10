@@ -4,24 +4,17 @@
 //! picker in its own tab starts new ones; a focused session gets every key but the `[ai]`
 //! table's.
 
-pub mod accounts;
 pub mod attention;
+pub mod channel;
 pub mod changes;
 #[cfg(test)]
 mod changes_tests;
-pub mod history;
-pub mod limits;
-pub mod login;
 pub mod picker;
 pub mod remote;
 pub mod restore;
 pub mod review;
 pub mod roots;
 pub mod spawn;
-pub mod switch;
-pub mod tab_menu;
-pub mod usage;
-pub mod usage_sync;
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -98,17 +91,12 @@ pub const WIDTH_MAX: u16 = 90;
 pub const NAME_MAX: usize = 32;
 
 const CLOSE: &str = "Close";
-const REMOVE: &str = "Remove";
 
 /// One agent session: its program in a terminal tab and what started it.
 pub struct AiSession {
     pub tab: TermTab,
     /// The tool's name in `ai_tools`.
     pub tool: String,
-    /// The account it runs on (D11, T8); `None`: the tool's own config (`default`).
-    pub account: Option<String>,
-    /// The hold on that account (D17): no window removes it while this session is open.
-    pub account_lock: Option<accounts::AccountLock>,
     /// The canonical workspace folder it started in.
     pub root: PathBuf,
     /// Set by AI: Rename Session; replaces the tool name in the label.
@@ -127,62 +115,20 @@ pub struct AiSession {
     pub(crate) changes_version: Option<u64>,
     /// Rate limit and text of the current notice (SEC-14).
     pub notify: attention::NotifyState,
-    /// Its history is the tool's shared one (AC-2): the default account, or a named account
-    /// whose history entry links there; false for a tool without one, or when a warning said
-    /// why not.
-    pub shared: bool,
-    /// The statusLine report of a claude session (AC-3, SEC-22); `None`: none asked for.
-    pub usage_file: Option<PathBuf>,
-    /// What its last valid report said, or the account's newer record from another session of
-    /// the account ([`usage_sync`]).
-    pub usage: Option<usage::Usage>,
-    /// When `usage` was read (unix seconds): its own report, or the record it took. `None`:
-    /// not read here (set by hand), never replaced by a record.
-    pub(crate) usage_at: Option<i64>,
-    /// What its own last valid report said, whatever `usage` shows now: a new report is
-    /// compared with this, so claude re-running its statusLine with its last-known windows
-    /// (a mode or model change, a redraw) neither brings back its older numbers over the
-    /// account's newer record nor makes them look newer ([`read_usage`]).
-    pub(crate) own_report: Option<usage::Usage>,
-    /// The current run sent a valid report: its first one is acted on even when it says what
-    /// `usage` already holds (a run started by id is seeded with that id).
-    pub(crate) run_reported: bool,
-    /// When the report was last looked at (SEC-25, SEC-39).
-    pub(crate) usage_poll: usage::Poll,
-    /// The settings and report files of the current run; dropping them removes both.
-    pub(crate) usage_files: Option<usage::SessionFiles>,
-    /// The tool showed its limit message and this event is not over yet (AC-5, SEC-26): set on a
-    /// new hit, cleared once the user typed and the limit line is gone, or by a restart.
-    pub limit_seen: bool,
-    /// When its screen is read for limit and login messages.
-    pub(crate) limit_watch: limits::Watch,
-    /// The usage windows already warned about at 90 % (AC-4); kept across a restart on the
-    /// same account, whose windows go on.
-    pub(crate) high_warned: usage::Warned,
-    /// A limit screen moves this session to another account (AC-6): the setting
-    /// `ai_auto_switch` when it started, then `/ai autoswitch on|off`.
-    pub auto_switch: bool,
-    /// The switch in progress and what bounds the next one (SEC-28, SEC-29, SEC-30).
-    pub(crate) switch: switch::State,
+    /// The settings file of the current run (the workspace grant, P4-6); dropping it removes
+    /// the file.
+    pub(crate) channel_files: Option<channel::SessionFiles>,
     /// The scroll bar showed once: its column stays reserved, so a program that clears its
     /// scrollback cannot flip the bar and the PTY width back and forth.
     pub(crate) bar_latched: std::cell::Cell<bool>,
 }
 
 impl AiSession {
-    pub fn new(
-        tab: TermTab,
-        tool: &str,
-        account: Option<String>,
-        root: PathBuf,
-        mode: StartMode,
-    ) -> AiSession {
+    pub fn new(tab: TermTab, tool: &str, root: PathBuf, mode: StartMode) -> AiSession {
         static SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         AiSession {
             tab,
             tool: tool.to_string(),
-            account,
-            account_lock: None,
             root,
             name: None,
             mode,
@@ -193,68 +139,13 @@ impl AiSession {
             banner: None,
             changes_version: None,
             notify: Default::default(),
-            shared: false,
-            usage_file: None,
-            usage: None,
-            usage_at: None,
-            own_report: None,
-            run_reported: false,
-            usage_poll: Default::default(),
-            usage_files: None,
-            limit_seen: false,
-            limit_watch: Default::default(),
-            high_warned: Default::default(),
-            auto_switch: true,
+            channel_files: None,
             bar_latched: std::cell::Cell::new(false),
-            switch: Default::default(),
         }
     }
 
     pub fn running(&self) -> bool {
         self.tab.running()
-    }
-
-    /// The conversation id its tool last reported, when it may be passed on (SEC-24).
-    pub(crate) fn session_id(&self) -> Option<&str> {
-        self.usage
-            .as_ref()
-            .and_then(|u| u.session_id.as_deref())
-            .filter(|id| usage::valid_session_id(id))
-    }
-
-    /// The run in the tab was started by id and has ended showing that its tool did not find
-    /// that conversation. claude reports at once, so an exit without a report says so; codex
-    /// reports only after a finished turn (an exit without one is the usual quit), so only its
-    /// own not-found line counts (D62).
-    pub(crate) fn id_refused(&self) -> bool {
-        if !self.switch.unconfirmed || self.running() {
-            return false;
-        }
-        let said = |not_found: fn(&str, &str) -> bool| {
-            self.session_id()
-                .is_some_and(|id| not_found(&self.tab.screen_text(), id))
-        };
-        match self.tool.as_str() {
-            "codex" => said(spawn::codex_not_found),
-            _ if self.usage_file.is_some() => true,
-            // A run with no report channel (its files could not be set up) never reports: its
-            // silence says nothing about the id, only claude's own exit message does (D85).
-            "claude" => said(spawn::claude_not_found),
-            _ => false,
-        }
-    }
-
-    /// A run was put in the tab with `start`: a start by id keeps that id until the run reports
-    /// its own, and is unconfirmed until then; a run on an earlier conversation shows its tail
-    /// again, so a limit line there is not this run's until something was sent to it.
-    pub(crate) fn started(&mut self, start: spawn::Start<'_>) {
-        if let spawn::Start::Id(id) = start {
-            self.usage.get_or_insert_with(Default::default).session_id = Some(id.to_string());
-        }
-        self.switch.unconfirmed = matches!(start, spawn::Start::Id(_));
-        self.run_reported = false;
-        self.limit_watch.resumed = start.mode() != StartMode::New;
-        self.limit_watch.picking = start.mode() == StartMode::Resume;
     }
 }
 
@@ -295,25 +186,19 @@ pub struct AiPanel {
     pub diff: Option<review::DiffTab>,
     /// Rows the list took at the top of the session in the last frame.
     pub list_rows: u16,
-    /// The shared history folder of each tool that has one (AC-2, SEC-21), set at startup by
-    /// [`history::configure`]; empty: no account shares history (tests that do not set it).
-    pub history_dirs: std::collections::BTreeMap<String, PathBuf>,
     /// The login shell's `PATH`, read at startup for a launch without a terminal (A5); agents
     /// are looked up on it before vr-ide's own `PATH` ([`agent_path`]). Empty in tests that do
     /// not set one.
     pub login_path: spawn::LoginPath,
     /// The notice of a login shell `PATH` that could not be read was shown (once per run).
     pub(crate) login_path_noticed: bool,
-    /// The program claude's statusLine runs (`vr-ide --ai-statusline`); `None`: this executable.
-    /// Tests point it at a stand-in, the unit-test binary not being vr-ide.
-    pub usage_exe: Option<PathBuf>,
-    /// Old windows' usage files were swept (once, before the first claude session).
-    pub(crate) usage_swept: bool,
-    /// The "usage not available" notice was shown (once per run).
-    pub(crate) usage_warned: bool,
-    /// vr-ide itself runs with a usable `CLAUDE_CONFIG_DIR` (set by [`history::configure`]): the
-    /// default account's folder is that, so a command for it names it.
-    pub(crate) claude_config_env: bool,
+    /// The program the workspace grant's hook runs (`vr-ide hook-roots`); `None`: this
+    /// executable. Tests point it at a stand-in, the unit-test binary not being vr-ide.
+    pub hook_exe: Option<PathBuf>,
+    /// Old windows' session files were swept (once, before the first claude session).
+    pub(crate) swept: bool,
+    /// The "settings not available" notice was shown (once per run).
+    pub(crate) settings_warned: bool,
     /// A session's workspace roots file could not be kept current and got the notice (P4-6,
     /// once per window).
     pub(crate) roots_warned: bool,
@@ -323,21 +208,6 @@ pub struct AiPanel {
     /// A session started without its workspace grant because its claude is too old or of an
     /// unknown version, and got the notice (P4-6, once per window).
     pub(crate) version_warned: bool,
-    /// `tool@account` whose "history not shared" warning was shown (once per account per run:
-    /// every start and switch attempt on it would repeat it).
-    pub(crate) history_warned: std::collections::BTreeSet<String>,
-    /// Account-state writes from the UI thread: backed off after a busy lock (D86), with what
-    /// could not be written kept (D90).
-    pub(crate) state_writes: limits::Writes,
-    /// Report reads so far (SEC-39 test seam).
-    pub usage_reads: u64,
-    /// The open right-click menu of a tab (AC-12).
-    pub menu: Option<tab_menu::Menu>,
-    /// Each account's last report with usage windows this run, by [`limits::state_key`]: what
-    /// the tab menu shows for an account no tab is on now (AC-13).
-    pub account_usage: std::collections::BTreeMap<String, usage::Usage>,
-    /// The shared per-account usage read back off the UI thread (D-WS2-10, AC-U1).
-    pub(crate) usage_sync: usage_sync::UsageSync,
     /// A session waiting for its folder from `+ Add folder…` while the add is still checked
     /// off the UI thread or the nested-folder question is open (AC-8); started by
     /// [`roots_changed`] once that folder is a root.
@@ -350,7 +220,6 @@ pub struct AiPanel {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PendingAdd {
     pub tool: String,
-    pub account: Option<String>,
     /// The folder picked, as the picker gave it (links not resolved).
     pub picked: PathBuf,
     /// The place the folder is added to and the session starts on.
@@ -379,22 +248,14 @@ impl AiPanel {
             list: None,
             diff: None,
             list_rows: 0,
-            history_dirs: Default::default(),
             login_path: Default::default(),
             login_path_noticed: false,
-            usage_exe: None,
-            usage_swept: false,
-            usage_warned: false,
-            claude_config_env: false,
+            hook_exe: None,
+            swept: false,
+            settings_warned: false,
             roots_warned: false,
             grant_warned: false,
             version_warned: false,
-            history_warned: Default::default(),
-            state_writes: Default::default(),
-            usage_reads: 0,
-            menu: None,
-            account_usage: Default::default(),
-            usage_sync: Default::default(),
             pending_add: None,
             remote_tools: Default::default(),
         }
@@ -429,26 +290,22 @@ impl AiPanel {
         self.sessions.iter().filter(|s| s.running()).count()
     }
 
-    /// `tool[@account][·k]`, or `name[@account]` once renamed: `·k` numbers the 2nd, 3rd …
-    /// session of the same tool and account (ui-spec S1).
+    /// `tool[·k]`, or `name` once renamed: `·k` numbers the 2nd, 3rd … session of the same tool
+    /// (ui-spec S1).
     pub fn label(&self, i: usize) -> String {
         let s = &self.sessions[i];
-        let account = s
-            .account
-            .as_deref()
-            .map_or_else(String::new, |a| format!("@{a}"));
         if let Some(name) = &s.name {
-            return format!("{name}{account}");
+            return name.clone();
         }
-        format!("{}{account}{}", s.tool, self.ordinal(i))
+        format!("{}{}", s.tool, self.ordinal(i))
     }
 
-    /// `·k` for the k-th session (k ≥ 2) of the same tool and account, else nothing.
+    /// `·k` for the k-th session (k ≥ 2) of the same tool, else nothing.
     fn ordinal(&self, i: usize) -> String {
         let s = &self.sessions[i];
         let k = 1 + self.sessions[..i]
             .iter()
-            .filter(|o| o.tool == s.tool && o.account == s.account)
+            .filter(|o| o.tool == s.tool)
             .count();
         if k > 1 {
             format!("·{k}")
@@ -457,19 +314,15 @@ impl AiPanel {
         }
     }
 
-    /// What tells an inactive tab apart once labels must shrink: `@account` / `·k` when its tool
-    /// is the active session's, else the tool (or the given name).
+    /// What tells an inactive tab apart once labels must shrink: `·k` when its tool is the
+    /// active session's, else the tool (or the given name).
     pub fn short_label(&self, i: usize) -> String {
         let s = &self.sessions[i];
         if s.name.is_some() {
             return self.label(i);
         }
         let same_tool = self.active_session().is_some_and(|a| a.tool == s.tool);
-        let account = s
-            .account
-            .as_deref()
-            .map_or_else(String::new, |a| format!("@{a}"));
-        let rest = format!("{account}{}", self.ordinal(i));
+        let rest = self.ordinal(i);
         if same_tool && !rest.is_empty() {
             rest
         } else {
@@ -638,8 +491,8 @@ pub fn hide(app: &mut App) {
 //
 // Code decides where a session runs (USER-13): a new one on the place commands act on when it
 // is asked for ([`new_place`]), kept by the picker that asks; from then on its tab's place
-// ([`session_place`]). A session of an SSH place runs on that server with no local account
-// or workspace grant; LOCAL ones start as before.
+// ([`session_place`]). A session of an SSH place runs on that server with no local
+// workspace grant; LOCAL ones start as before.
 
 /// The place a new session starts on: the place commands act on now ([`App::active_place`]:
 /// the active document's, tab's or session's, else the place last active).
@@ -697,10 +550,7 @@ pub fn open_picker(app: &mut App) {
 fn open_picker_in(app: &mut App, place: PlaceId) {
     // A new intent: a session still waiting for an added folder no longer starts.
     app.ai.pending_add = None;
-    let prefer = app
-        .ai
-        .active_session()
-        .map(|s| (s.tool.clone(), s.account.clone()));
+    let prefer = app.ai.active_session().map(|s| s.tool.clone());
     let back = match &app.ai.picker {
         Some(p) => p.back,
         None => (!app.ai.sessions.is_empty()).then_some(app.ai.active),
@@ -709,13 +559,7 @@ fn open_picker_in(app: &mut App, place: PlaceId) {
         remote::ask(app, place);
     }
     let folder = start_at(app, place);
-    let picker = Picker::build_in(
-        app,
-        place,
-        folder,
-        prefer.as_ref().map(|(t, a)| (t.as_str(), a.as_deref())),
-        back,
-    );
+    let picker = Picker::build_in(app, place, folder, prefer.as_deref(), back);
     app.ai.picker = Some(picker);
     app.ai.active = app.ai.sessions.len();
     reveal(app);
@@ -812,80 +656,41 @@ fn resize_to(app: &mut App, column: u16) {
 
 // ---- sessions ---------------------------------------------------------------------------------
 
-/// `/ai <tool> [@account]`: a new session of a tool of `ai_tools` in this panel (New).
+/// `/ai <tool>`: a new session of a tool of `ai_tools` in this panel (New).
 pub fn open_tool(app: &mut App, arg: &str) -> Result<(), String> {
     let mut words = arg.split_whitespace();
     let name = words.next().ok_or("/ai needs <tool>")?;
-    let account = words.next();
     if words.next().is_some() {
-        return Err("/ai takes <tool> [@account]".into());
+        return Err("/ai takes <tool>".into());
     }
-    // An SSH place runs the server's tool on the server's own login: no local account is
-    // named or read (D36 Q4, SEC-R19).
+    // An SSH place runs the server's tool on the server's own login (D36 Q4, SEC-R19).
     let place = new_place(app);
     if !place.is_local() {
-        if account.is_some() {
-            return Err(crate::place::not_available(
-                app.lang(),
-                "AI accounts, usage and switching",
-            ));
-        }
         return remote::open_tool(app, place, name);
     }
-    let account = match account {
-        None => None,
-        Some(a) => {
-            let a = a.strip_prefix('@').ok_or("/ai takes <tool> [@account]")?;
-            // `@default` is refused like any reserved name (D63): the tool's own config is no
-            // account to pick.
-            let a =
-                accounts::validate(a).map_err(|e| format!("/ai: account name: {}", e.message()))?;
-            Some(a.to_string())
-        }
-    };
     let tool = find_tool(app, name)?;
-    let named = named_accounts(app, &tool.name);
-    // With accounts, a start names one (D63): never the tool's own config by omission.
-    if account.is_none() && !named.is_empty() {
-        let list: Vec<String> = named.iter().map(|n| format!("@{n}")).collect();
-        return Err(format!(
-            "/ai: {} has accounts; name one: {}",
-            tool.name,
-            list.join(", ")
-        ));
-    }
-    if let Some(a) = &account {
-        if !picker::supports_accounts(&tool.name) {
-            return Err(format!("/ai: {} cannot use accounts", tool.name));
-        }
-        if !named.contains(a) {
-            return Err(format!("/ai: account {a} not found for {}", tool.name));
-        }
-    }
     let folder = start_at(app, place);
     // Two or more workspace folders, or none: the picker asks for the folder (AC-5).
     if picker::asks_folder_in(app, place) {
         open_picker_in(app, place);
-        let mut step =
-            picker::FolderStep::build_in(app, place, &tool.name, account.as_deref(), &folder);
+        let mut step = picker::FolderStep::build_in(app, place, &tool.name, &folder);
         step.new_only = true;
         if let Some(p) = &mut app.ai.picker {
             p.folders = Some(step);
         }
         return Ok(());
     }
-    open_new_in(app, place, &tool, account, StartMode::New, &folder)
+    open_new_in(app, place, &tool, StartMode::New, &folder)
 }
 
 /// A new tab of `tool` in place of the picker, made active.
 pub(crate) fn open_new(
     app: &mut App,
     tool: &AiTool,
-    account: Option<String>,
     mode: StartMode,
     root: &Path,
 ) -> Result<(), String> {
-    open_new_in(app, PlaceId::LOCAL, tool, account, mode, root)
+    open_new_in(app, PlaceId::LOCAL, tool, mode, root)
 }
 
 /// [`open_new`] on `place`: a session of an SSH place starts on its server.
@@ -893,19 +698,10 @@ pub(crate) fn open_new_in(
     app: &mut App,
     place: PlaceId,
     tool: &AiTool,
-    account: Option<String>,
     mode: StartMode,
     root: &Path,
 ) -> Result<(), String> {
-    spawn_start_in(
-        app,
-        place,
-        tool,
-        account,
-        spawn::Start::Mode(mode),
-        root,
-        None,
-    )?;
+    spawn_start_in(app, place, tool, mode, root, None)?;
     app.ai.picker = None;
     app.ai.active = app.ai.sessions.len() - 1;
     reveal(app);
@@ -971,127 +767,72 @@ fn find_tool(app: &App, name: &str) -> Result<AiTool, String> {
 pub(crate) fn spawn_session(
     app: &mut App,
     tool: &AiTool,
-    account: Option<String>,
     mode: StartMode,
     root: &Path,
     name: Option<String>,
 ) -> Result<(), String> {
-    let start = spawn::Start::Mode(mode);
-    spawn_start(app, tool, account, start, root, name)
+    spawn_start(app, tool, mode, root, name)
 }
 
-/// A session on the window's own place, for any start: a picker mode, or one known
-/// conversation (a restored tab whose id the session file kept, SEC-31).
+/// A session on the window's own place, for any start mode.
 pub(crate) fn spawn_start(
     app: &mut App,
     tool: &AiTool,
-    account: Option<String>,
-    start: spawn::Start<'_>,
+    mode: StartMode,
     root: &Path,
     name: Option<String>,
 ) -> Result<(), String> {
-    spawn_start_in(app, PlaceId::LOCAL, tool, account, start, root, name)
+    spawn_start_in(app, PlaceId::LOCAL, tool, mode, root, name)
 }
 
 /// [`spawn_start`] on `place` (`root` is a folder of that place).
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn spawn_start_in(
     app: &mut App,
     place: PlaceId,
     tool: &AiTool,
-    account: Option<String>,
-    start: spawn::Start<'_>,
+    mode: StartMode,
     root: &Path,
     name: Option<String>,
 ) -> Result<(), String> {
-    // A session of an SSH place starts the agent on that server and touches no local account,
-    // history, usage, change data or workspace grant (R25, D131).
+    // A session of an SSH place starts the agent on that server and touches no local change
+    // data or workspace grant (R25, D131).
     if !place.is_local() {
-        return remote::spawn(app, place, tool, account.as_deref(), start, root, name);
+        return remote::spawn(app, place, tool, mode, root, name);
     }
-    let mode = start.mode();
-    // Before the hold: a first migration needs the account to itself (SEC-20).
-    let shared = share_history(app, &tool.name, account.as_deref());
-    // The hold comes first: the folder checks in `start_program` then see what a removal left.
-    let account_lock = match (&account, app.state_dir.as_deref()) {
-        (None, _) => None,
-        (Some(a), Some(state)) => {
-            Some(accounts::hold(state, a).map_err(|e| format!("account {a}: {e}"))?)
-        }
-        (Some(a), None) => return Err(format!("account {a}: account folder missing")),
-    };
     // The tracker's start time must precede the program's first write (SEC-9).
     let tracker = review::start(app, root);
-    let (tab_term, program, output, usage_files) =
-        start_program(app, place, tool, account.as_deref(), start, root)?;
+    let (tab_term, program, output, channel_files) = start_program(app, place, tool, mode, root)?;
     let mut session = AiSession::new(
         TermTab::new(tab_term, program, output),
         &tool.name,
-        account,
         root.to_path_buf(),
         mode,
     );
-    session.account_lock = account_lock;
-    session.shared = shared;
     session.name = name;
     session.changes = tracker;
-    session.usage_file = usage_files.as_ref().map(|f| f.report.clone());
-    session.usage_files = usage_files;
-    session.auto_switch = app.settings.ai_auto_switch;
-    session.started(start);
+    session.channel_files = channel_files;
     app.ai.sessions.push(session);
     app.dirty = true;
     Ok(())
 }
 
-/// AC-2: a named claude / codex account's history entry is linked to the tool's shared folder
-/// before its session starts ([`history::ensure`]); when it cannot be, the session still starts,
-/// unshared, with one warning naming the reason. The default account is the shared folder.
-fn share_history(app: &mut App, tool: &str, account: Option<&str>) -> bool {
-    let Some(shared) = app.ai.history_dirs.get(tool).cloned() else {
-        return false;
-    };
-    let Some(name) = account else {
-        return true;
-    };
-    // A missing or invalid account is reported by the hold that follows.
-    let Some(dir) = app
-        .state_dir
-        .as_deref()
-        .and_then(|s| accounts::path_of(s, name).ok())
-        // place: local-state (account folder)
-        .filter(|d| d.symlink_metadata().is_ok())
-    else {
-        return false;
-    };
-    match history::ensure(&dir, tool, &shared) {
-        history::Shared::Linked => true,
-        history::Shared::NotShared(why) => {
-            if app.ai.history_warned.insert(format!("{tool}@{name}")) {
-                app.warn(format!("{tool}@{name}: history not shared ({why})"));
-            }
-            false
-        }
-    }
-}
-
-/// The program, its tab output flag and the usage files of a claude session (AC-3).
+/// The program, its tab output flag and the settings file of a claude session with a workspace
+/// grant.
 pub(crate) type Started = (
     vr_term::Terminal,
     PathBuf,
     Arc<AtomicBool>,
-    Option<usage::SessionFiles>,
+    Option<channel::SessionFiles>,
 );
 
 /// Starts `tool` as a program on this machine for a session of `place`, which must be LOCAL
 /// (SEC-S6): a session of an SSH place starts on its server ([`remote::spawn`]), so this
-/// refuses before anything local is read, built or run (no account or grant).
+/// refuses before anything local is read, built or run (no grant).
 fn start_program(
     app: &mut App,
     place: PlaceId,
     tool: &AiTool,
-    account: Option<&str>,
-    start: spawn::Start<'_>,
+    mode: StartMode,
     root: &Path,
 ) -> Result<Started, String> {
     if !place.is_local() {
@@ -1100,22 +841,18 @@ fn start_program(
     let path = agent_path(app);
     let program = spawn::resolve(&tool.command, path.as_deref())
         .ok_or_else(|| format!("{} not on PATH (ai_tools in settings)", tool.name))?;
-    let words = match start {
-        spawn::Start::Mode(mode) => spawn::args(tool, mode),
-        // SEC-24: the id is checked again where the arguments are built.
-        spawn::Start::Id(id) => {
-            spawn::args_by_id(tool, id).ok_or("the session id cannot be used")?
-        }
-    };
-    let mut args: Vec<OsString> = words.into_iter().map(OsString::from).collect();
+    let mut args: Vec<OsString> = spawn::args(tool, mode)
+        .into_iter()
+        .map(OsString::from)
+        .collect();
     // P4-6 (D130, D131): every local root, granted in the settings file; never through a
     // claude whose failed hook would not block (D141). `root` is the folder the process starts
     // in: writable for the whole run, whatever the workspace lists later (D-WS2-35).
     let granted = roots::for_session(app, tool, root);
     let granted = granted.filter(|_| roots::claude_supported(app, &program));
-    // SEC-22, SEC-32: two argv elements, before the tool's own arguments.
-    let usage_files = usage_files(app, tool, granted.as_ref());
-    if let Some(f) = &usage_files {
+    // SEC-22: two argv elements, before the tool's own arguments.
+    let channel_files = channel_files(app, granted.as_ref());
+    if let Some(f) = &channel_files {
         args.splice(0..0, f.args.iter().cloned());
         // P4-6: before `--settings <file>`, a flag with one value, which ends claude's variadic
         // `--add-dir` whatever follows. No permission mode (D141): claude's own applies.
@@ -1131,17 +868,7 @@ fn start_program(
     if let Some(p) = &path {
         env.push((OsString::from("PATH"), spawn::absolute_path(p)));
     }
-    env.extend(spawn::account_env(
-        app.state_dir.as_deref(),
-        tool,
-        account,
-    )?);
-    let mut env_remove = crate::remote::connect::internal_vars(std::env::vars_os());
-    // SEC-38: an inherited variable pointing at one of vr-ide's accounts never reaches an agent
-    // started without that account (a named account's own variable is set after the removal).
-    if let Some(state) = app.state_dir.as_deref() {
-        env_remove.extend(history::stray_vars(state, std::env::vars_os()));
-    }
+    let env_remove = crate::remote::connect::internal_vars(std::env::vars_os());
     let extras = SpawnExtras {
         marker: None,
         env_remove,
@@ -1152,122 +879,33 @@ fn start_program(
     let size = grid_size(app);
     let t = term::spawn_sized(app, &output, &program, args, root, extras, env, size)
         .map_err(|e| e.to_string())?;
-    Ok((t, program, output, usage_files))
+    Ok((t, program, output, channel_files))
 }
 
-/// AC-3, SEC-22: claude with a state folder reports through the statusLine helper, codex
-/// (AC-8, SEC-32) its conversation id through the notify helper; the first one of a run sweeps
-/// what ended windows left. A path the helper cannot be named by gives one notice per run and a
-/// start without it.
-fn usage_files(
-    app: &mut App,
-    tool: &AiTool,
-    granted: Option<&roots::Grant>,
-) -> Option<usage::SessionFiles> {
-    let claude = match tool.name.as_str() {
-        "claude" => true,
-        "codex" => false,
-        _ => return None,
-    };
-    let prepare = |s: &Path, e: &Path| {
-        if claude {
-            usage::prepare_claude_granted(s, e, granted)
-        } else {
-            usage::prepare_codex(s, e)
-        }
-    };
+/// SEC-22: a claude session with a workspace grant gets its settings file; the first one of a
+/// run sweeps what ended windows left. A path the hook cannot be named by gives one notice per
+/// run and a start without it.
+fn channel_files(app: &mut App, granted: Option<&roots::Grant>) -> Option<channel::SessionFiles> {
+    let granted = granted?;
     let state = app.state_dir.clone()?;
-    if !app.ai.usage_swept {
-        app.ai.usage_swept = true;
-        usage::sweep(&state);
+    if !app.ai.swept {
+        app.ai.swept = true;
+        channel::sweep(&state);
     }
-    let exe = match app.ai.usage_exe.clone() {
+    let exe = match app.ai.hook_exe.clone() {
         Some(e) => Ok(e),
         None => std::env::current_exe().map_err(|_| "vr-ide path unusable"),
     };
-    match exe.and_then(|e| prepare(&state, &e)) {
+    match exe.and_then(|e| channel::prepare_claude_granted(&state, &e, granted)) {
         Ok(files) => Some(files),
         Err(why) => {
-            if !app.ai.usage_warned {
-                app.ai.usage_warned = true;
-                let what = if tool.name == "codex" {
-                    "codex session id"
-                } else {
-                    "claude usage"
-                };
-                app.warn(format!("{what} not available ({why})"));
+            if !app.ai.settings_warned {
+                app.ai.settings_warned = true;
+                app.warn(format!("claude workspace grant not available ({why})"));
             }
             None
         }
     }
-}
-
-/// Reads the reports that changed, on every loop pass (claude may report while silent or while
-/// the panel is hidden; SEC-25 / SEC-39 bound it: an `lstat` per session at most every 250 ms, a
-/// read at most once a second); true when a session's usage changed.
-pub(crate) fn read_usage(app: &mut App, now: std::time::Instant) -> bool {
-    let p = &mut app.ai;
-    let mut reported = Vec::new();
-    let wall = crate::time::now_secs();
-    for (i, s) in p.sessions.iter_mut().enumerate() {
-        let Some(path) = &s.usage_file else {
-            continue;
-        };
-        let Some(read) = s.usage_poll.check(path, now) else {
-            continue;
-        };
-        p.usage_reads += 1;
-        // A bad or missing report is ignored, without a notice (SEC-25).
-        if let Some(u) = read {
-            // The run reports: a conversation resumed by id was found.
-            s.switch.unconfirmed = false;
-            let first = !s.run_reported;
-            // claude rewrites the report on every statusLine run, also with no new answer from
-            // the provider: the same report again changes nothing, not even its time, so the
-            // account's newer record from another session stays or still comes.
-            if !first && s.own_report.as_ref() == Some(&u) {
-                continue;
-            }
-            let windows = |u: &usage::Usage| (u.five_hour, u.seven_day);
-            let has = u.five_hour.is_some() || u.seven_day.is_some();
-            let new_windows =
-                has && (first || s.own_report.as_ref().map(windows) != Some(windows(&u)));
-            s.run_reported = true;
-            s.own_report = Some(u.clone());
-            let shown = if new_windows {
-                // Its own read is the newest of its account until another session's record
-                // is newer ([`usage_sync::apply`]).
-                s.usage_at = Some(wall);
-                u
-            } else {
-                // Only its id or model changed, or it reports no window yet: the windows
-                // shown, perhaps the account's newer record, stay with their time.
-                let cur = s.usage.clone().unwrap_or_default();
-                usage::Usage {
-                    five_hour: cur.five_hour,
-                    seven_day: cur.seven_day,
-                    ..u
-                }
-            };
-            if s.usage.as_ref() != Some(&shown) || first {
-                // Kept past a switch or a close: the tab menu's last known usage (AC-13).
-                if (shown.five_hour.is_some() || shown.seven_day.is_some())
-                    && let Some(key) = limits::state_key(&s.tool, s.account.as_deref())
-                {
-                    p.account_usage.insert(key, shown.clone());
-                }
-                s.usage = Some(shown);
-                reported.push(i);
-            }
-        }
-    }
-    // Whether the account works and is limited (SEC-27).
-    let secs = crate::time::now_secs();
-    for &i in &reported {
-        limits::on_report(app, i);
-        usage::warn_high(app, i, secs, now);
-    }
-    !reported.is_empty()
 }
 
 /// The session grid's size: the panel's last frame, else where the next frame puts it.
@@ -1291,59 +929,45 @@ fn picker_enter(app: &mut App) {
     let Some(p) = &mut app.ai.picker else {
         return;
     };
-    if p.adding.is_some() {
-        add_account(app);
-        return;
-    }
-    if let Some(tool) = p.add_tool() {
-        p.adding = Some(picker::AddField {
-            tool: tool.to_string(),
-            text: String::new(),
-            error: None,
-        });
-        app.dirty = true;
-        return;
-    }
     // The place the picker was opened for: the session starts there, wherever the focus went.
     let place = p.place;
-    let (tool, account, mode) = if let Some(s) = &p.second {
-        (s.tool.clone(), s.account.clone(), s.modes[s.selected])
+    let (tool, mode) = if let Some(s) = &p.second {
+        (s.tool.clone(), s.modes[s.selected])
     } else if let Some(f) = &p.folders {
-        let (tool, account, new_only) = (f.tool.clone(), f.account.clone(), f.new_only);
+        let (tool, new_only) = (f.tool.clone(), f.new_only);
         let Some(folder) = f.folder().cloned() else {
-            add_folder(app, tool, account);
+            add_folder(app, tool);
             return;
         };
         p.folder = folder;
-        if !new_only && open_second(app, &tool, &account) {
+        if !new_only && open_second(app, &tool) {
             return;
         }
-        (tool, account, StartMode::New)
+        (tool, StartMode::New)
     } else {
-        let Some((tool, account)) = p.choice() else {
+        let Some(tool) = p.choice() else {
             return;
         };
-        let (tool, account) = (tool.to_string(), account.map(str::to_string));
+        let tool = tool.to_string();
         // Two or more workspace folders, or none: the folder comes next (AC-5, D3).
         if picker::asks_folder_in(app, place) {
             let start = start_at(app, place);
-            let step = picker::FolderStep::build_in(app, place, &tool, account.as_deref(), &start);
+            let step = picker::FolderStep::build_in(app, place, &tool, &start);
             if let Some(p) = &mut app.ai.picker {
                 p.folders = Some(step);
             }
             app.dirty = true;
             return;
         }
-        if open_second(app, &tool, &account) {
+        if open_second(app, &tool) {
             return;
         }
-        (tool, account, StartMode::New)
+        (tool, StartMode::New)
     };
     let Some(folder) = app.ai.picker.as_ref().map(|p| p.folder.clone()) else {
         return;
     };
-    let started =
-        find_tool(app, &tool).and_then(|t| open_new_in(app, place, &t, account, mode, &folder));
+    let started = find_tool(app, &tool).and_then(|t| open_new_in(app, place, &t, mode, &folder));
     if let Err(e) = started {
         app.error(format!("AI: {e}"));
     }
@@ -1351,7 +975,7 @@ fn picker_enter(app: &mut App) {
 
 /// The second step (D14) for `tool` when it can pick up an earlier conversation: true when it
 /// opened, false when the tool only starts New.
-fn open_second(app: &mut App, tool: &str, account: &Option<String>) -> bool {
+fn open_second(app: &mut App, tool: &str) -> bool {
     let Ok(t) = find_tool(app, tool) else {
         return false;
     };
@@ -1368,7 +992,6 @@ fn open_second(app: &mut App, tool: &str, account: &Option<String>) -> bool {
     if let Some(p) = &mut app.ai.picker {
         p.second = Some(picker::Second {
             tool: tool.to_string(),
-            account: account.clone(),
             modes,
             selected: 0,
         });
@@ -1379,14 +1002,10 @@ fn open_second(app: &mut App, tool: &str, account: &Option<String>) -> bool {
 
 /// `+ Add folder…` (AC-8, D5): the folder picker popup over the AI picker, which stays open
 /// under it (Esc in the popup comes back to the folder step).
-pub(crate) fn add_folder(app: &mut App, tool: String, account: Option<String>) {
+pub(crate) fn add_folder(app: &mut App, tool: String) {
     app.ai.pending_add = None;
     let place = app.ai.picker.as_ref().map_or(PlaceId::LOCAL, |p| p.place);
-    let why = crate::folder_picker::PickFor::AiAddFolder {
-        tool,
-        account,
-        place,
-    };
+    let why = crate::folder_picker::PickFor::AiAddFolder { tool, place };
     // A server session adds a folder of its own place: that place's server picker, never this
     // disk's (AC-R5, SEC-S1).
     if !place.is_local() {
@@ -1399,16 +1018,9 @@ pub(crate) fn add_folder(app: &mut App, tool: String, account: Option<String>) {
 /// The folder picked from `+ Add folder…`: added with the `/ws add` rules, then a New session
 /// of `tool` starts there. While the add is still checked, the session waits for that folder
 /// ([`roots_changed`]); a refused folder (a nested one included, D-WS2-2) says why.
-pub(crate) fn add_folder_picked(
-    app: &mut App,
-    place: PlaceId,
-    tool: String,
-    account: Option<String>,
-    picked: PathBuf,
-) {
+pub(crate) fn add_folder_picked(app: &mut App, place: PlaceId, tool: String, picked: PathBuf) {
     let wait = PendingAdd {
         tool: tool.clone(),
-        account: account.clone(),
         picked: picked.clone(),
         place,
     };
@@ -1432,7 +1044,7 @@ pub(crate) fn add_folder_picked(
             let Some(root) = root.map(Path::to_path_buf) else {
                 return;
             };
-            start_new_in(app, &tool, account, &root);
+            start_new_in(app, &tool, &root);
         }
         Some(Err(e)) => {
             if remote {
@@ -1485,9 +1097,9 @@ pub(crate) fn roots_changed(app: &mut App) {
     });
     if let Some(root) = root {
         if wait.place.is_local() {
-            start_new_in(app, &wait.tool, wait.account, &root);
+            start_new_in(app, &wait.tool, &root);
         } else {
-            start_new_at(app, wait.place, &wait.tool, wait.account, &root);
+            start_new_at(app, wait.place, &wait.tool, &root);
         }
     }
 }
@@ -1506,7 +1118,6 @@ fn refresh_folder_step(app: &mut App) {
         app,
         place,
         &old.tool,
-        old.account.as_deref(),
         keep.as_deref().unwrap_or(Path::new("")),
     );
     step.new_only = old.new_only;
@@ -1525,18 +1136,17 @@ fn refresh_folder_step(app: &mut App) {
 
 /// [`start_new_in`] on SSH place `place`: a New session of `tool` on that server in `root` (a
 /// folder of that place).
-fn start_new_at(app: &mut App, place: PlaceId, tool: &str, account: Option<String>, root: &Path) {
-    let started = find_tool(app, tool)
-        .and_then(|t| open_new_in(app, place, &t, account, StartMode::New, root));
+fn start_new_at(app: &mut App, place: PlaceId, tool: &str, root: &Path) {
+    let started =
+        find_tool(app, tool).and_then(|t| open_new_in(app, place, &t, StartMode::New, root));
     if let Err(e) = started {
         app.error(format!("AI: {e}"));
     }
 }
 
-/// A New session of `tool` on `account` in `root`, in place of the picker.
-fn start_new_in(app: &mut App, tool: &str, account: Option<String>, root: &Path) {
-    let started =
-        find_tool(app, tool).and_then(|t| open_new(app, &t, account, StartMode::New, root));
+/// A New session of `tool` in `root`, in place of the picker.
+fn start_new_in(app: &mut App, tool: &str, root: &Path) {
+    let started = find_tool(app, tool).and_then(|t| open_new(app, &t, StartMode::New, root));
     if let Err(e) = started {
         app.error(format!("AI: {e}"));
     }
@@ -1546,11 +1156,7 @@ fn start_new_in(app: &mut App, tool: &str, account: Option<String>, root: &Path)
 /// when the tool has them.
 fn restart(app: &mut App) {
     let i = app.ai.active;
-    let Some(s) = app.ai.active_session() else {
-        return;
-    };
-    // A switch owns the tab until its new run is in it (SEC-28).
-    if s.switch.busy() {
+    if app.ai.active_session().is_none() {
         return;
     }
     restart_in(app, i);
@@ -1569,83 +1175,33 @@ pub(crate) fn restart_in(app: &mut App, i: usize) {
     let Some(s) = app.ai.sessions.get_mut(i) else {
         return;
     };
-    if s.switch.busy() || s.running() {
+    if s.running() {
         return;
     }
-    // A run started by id that did not find the conversation: the id is given up, so this
-    // start is not the same failure again.
-    let refused = s.id_refused();
-    if refused && let Some(u) = &mut s.usage {
-        u.session_id = None;
-    }
-    // It then starts a new conversation: codex's `resume --last` and, with shared history,
-    // claude's `--continue` could pick another tab's (D62, D88). codex without any id does too
-    // ([`spawn::new_without_id`]).
-    let fresh = refused;
-    let (name, account, root) = (s.tool.clone(), s.account.clone(), s.root.clone());
-    let id = s.session_id().map(str::to_string);
-    let unheld = account.is_some() && s.account_lock.is_none();
+    let (name, root) = (s.tool.clone(), s.root.clone());
     // A new run: what the folder holds now is its starting point.
     if let Some(c) = &s.changes {
         c.resume();
     }
-    // A failed switch let the account go (SEC-28): no run on it without the hold.
-    let lock = match (&account, app.state_dir.as_deref()) {
-        (Some(a), Some(state)) if unheld => match accounts::hold(state, a) {
-            Ok(lock) => Some(lock),
-            Err(e) => {
-                app.error(format!("AI: account {a}: {e}"));
-                return;
-            }
-        },
-        _ => None,
-    };
-    let with_accounts = !named_accounts(app, &name).is_empty();
     let result = find_tool(app, &name).and_then(|tool| {
-        // SEC-31: the known conversation, not the folder's latest one.
-        let start = if fresh {
-            spawn::Start::Mode(StartMode::New)
-        } else {
-            spawn::again(&tool, id.as_deref(), with_accounts)
-        };
-        let unknown = start == spawn::Start::Mode(StartMode::New)
-            && (fresh || spawn::new_without_id(&tool, with_accounts));
-        start_program(app, place, &tool, account.as_deref(), start, &root).map(|r| {
-            let by_id = matches!(start, spawn::Start::Id(_));
-            (r, start.mode(), by_id, unknown)
-        })
+        // codex's `resume --last` could pick another tab's conversation ([`spawn::restart_mode`]).
+        let mode = spawn::restart_mode(&tool);
+        let unknown = spawn::restarts_new(&tool);
+        start_program(app, place, &tool, mode, &root).map(|r| (r, mode, unknown))
     });
     match result {
-        Ok(((t, program, output, usage_files), mode, by_id, unknown)) => {
+        Ok(((t, program, output, channel_files), mode, unknown)) => {
             if unknown {
                 app.info(format!(
-                    "{}: conversation id not known; started a new conversation",
-                    usage::account_name(&name, account.as_deref())
+                    "{name}: conversation id not known; started a new conversation"
                 ));
             }
             if let Some(s) = app.ai.sessions.get_mut(i) {
-                // The run before has exited: nothing overlaps (SEC-28).
+                // The run before has exited: nothing overlaps.
                 s.tab.replace(t, program, output);
                 s.mode = mode;
-                if lock.is_some() {
-                    s.account_lock = lock;
-                }
-                // The last run's files go; the usage it reported stays until a new report, but
-                // a New run is another conversation: the old id must not be resumed for it.
-                if mode == StartMode::New
-                    && let Some(u) = &mut s.usage
-                {
-                    u.session_id = None;
-                }
-                s.usage_file = usage_files.as_ref().map(|f| f.report.clone());
-                s.usage_files = usage_files;
-                s.usage_poll = Default::default();
-                s.limit_seen = false;
-                s.limit_watch.restarted();
-                s.started(match id.as_deref() {
-                    Some(id) if by_id => spawn::Start::Id(id),
-                    _ => spawn::Start::Mode(mode),
-                });
+                // The last run's file goes with the replaced one.
+                s.channel_files = channel_files;
             }
             app.dirty = true;
         }
@@ -1721,50 +1277,8 @@ pub fn close(app: &mut App, i: usize) {
     app.dirty = true;
 }
 
-// ---- accounts (D11) ---------------------------------------------------------------------------
-
-/// Enter in the name field (D64): the account folder is made (SEC-15, SEC-16) and the tool's
-/// own login runs in a new terminal tab on that folder ([`login_tab`]); vr-ide shows no sign-in
-/// window of its own. A refused name stays in the field with the reason under it.
-fn add_account(app: &mut App) {
-    let Some(p) = &app.ai.picker else {
-        return;
-    };
-    let Some(field) = &p.adding else {
-        return;
-    };
-    let (tool, name, folder) = (field.tool.clone(), field.text.clone(), p.folder.clone());
-    let made = match app.state_dir.as_deref() {
-        Some(state) => accounts::create(state, &tool, &name),
-        None => Err("account folders are not available".to_string()),
-    };
-    if let Err(e) = made {
-        if let Some(f) = app.ai.picker.as_mut().and_then(|p| p.adding.as_mut()) {
-            f.error = Some(e);
-        }
-        app.dirty = true;
-        return;
-    }
-    let opened = find_tool(app, &tool).and_then(|t| login_tab(app, &t, &name, &folder));
-    match opened {
-        Ok(hint) => {
-            close_picker(app);
-            let who = usage::account_name(&tool, Some(&name));
-            app.info(format!(
-                "Account {name} created: {hint}, then pick {who} in the AI panel"
-            ));
-        }
-        Err(e) => {
-            rebuild_picker(app);
-            app.error(format!(
-                "AI: account {name} created; its sign-in did not start: {e}"
-            ));
-        }
-    }
-}
-
 /// The `PATH` every agent is looked up on and started with (A5): the login shell's, then
-/// vr-ide's own, so the tools and their accounts are the same whatever launched vr-ide.
+/// vr-ide's own, so the tools are the same whatever launched vr-ide.
 pub(crate) fn agent_path(app: &App) -> Option<OsString> {
     spawn::tool_path(app.ai.login_path.get(), std::env::var_os("PATH").as_deref())
 }
@@ -1796,225 +1310,6 @@ pub fn login_path_notice(app: &mut App) -> bool {
     true
 }
 
-/// The named accounts of `tool` (D63): once there is one, the tool's own config is offered nowhere.
-pub(crate) fn named_accounts(app: &App, tool: &str) -> Vec<String> {
-    match app.state_dir.as_deref() {
-        Some(s) if picker::supports_accounts(tool) => accounts::for_tool(s, tool),
-        _ => Vec::new(),
-    }
-}
-
-/// D64: the tool's own login for account `name` in a new terminal tab of the panel, started in
-/// `root`: the tool's program (found as a session's is, SEC-8) with its fixed login words
-/// ([`accounts::login`]), the account's variable in that tab's environment only (SEC-18), no
-/// `VR_IDE_*` and no inherited account variable (SEC-38). The history entry is linked first, as
-/// a session start does (AC-2). Returns what the user does in the tab.
-fn login_tab(
-    app: &mut App,
-    tool: &AiTool,
-    name: &str,
-    root: &Path,
-) -> Result<&'static str, String> {
-    let (words, hint) = accounts::login(&tool.name).ok_or("no login for this tool")?;
-    let path = agent_path(app);
-    let program = spawn::resolve(&tool.command, path.as_deref())
-        .ok_or_else(|| format!("{} not on PATH (ai_tools in settings)", tool.name))?;
-    share_history(app, &tool.name, Some(name));
-    // SEC-37: held for as long as the login runs, so the folder cannot be removed under it
-    // (taken after the history link, which needs the account to itself).
-    let state = app.state_dir.clone().ok_or("no state folder")?;
-    let hold = accounts::hold(&state, name)?;
-    let mut env = Vec::new();
-    if let Some(p) = &path {
-        env.push((OsString::from("PATH"), spawn::absolute_path(p)));
-    }
-    env.extend(spawn::account_env(
-        app.state_dir.as_deref(),
-        tool,
-        Some(name),
-    )?);
-    let extras = SpawnExtras {
-        marker: None,
-        env_remove: crate::remote::connect::internal_vars(std::env::vars_os()),
-        attention: false,
-        hosts_programs: false,
-    };
-    let args = words.iter().map(OsString::from).collect();
-    let output = Arc::new(AtomicBool::new(false));
-    let t = term::spawn_program_env(app, &output, &program, args, root, extras, env)
-        .map_err(|e| e.to_string())?;
-    term::push_tab(app, t, program, output, None, true);
-    if let Some(tab) = app.terminal.tabs.last_mut() {
-        tab.cwd = Some(root.to_path_buf());
-        tab.login = Some((name.to_string(), hold));
-    }
-    term::reveal(app);
-    Ok(hint)
-}
-
-/// Why account `name` cannot be removed now: sessions are open on it (running or not; names are
-/// unique across tools), its login runs in a terminal tab (SEC-37), or another session holds it,
-/// in another vr-ide window or not on a tab of this one (D-WS2-11).
-pub(crate) fn account_busy(app: &App, name: &str) -> Option<String> {
-    if let Some(at) = app
-        .terminal
-        .tabs
-        .iter()
-        .position(|t| t.running() && t.login.as_ref().is_some_and(|(n, _)| n == name))
-    {
-        return Some(format!(
-            "Not removed: the login of {name} runs in terminal tab {}; finish it or close the tab first",
-            at + 1
-        ));
-    }
-    let tabs: Vec<String> = app
-        .ai
-        .sessions
-        .iter()
-        .enumerate()
-        .filter(|(_, s)| s.account.as_deref() == Some(name))
-        .map(|(i, _)| (i + 1).to_string())
-        .collect();
-    match tabs.as_slice() {
-        [] => {}
-        [one] => {
-            return Some(format!(
-                "Not removed: close the session on {name} first, tab {one}"
-            ));
-        }
-        _ => {
-            return Some(format!(
-                "Not removed: close the {} sessions on {name} first, tabs {}",
-                tabs.len(),
-                tabs.join(", ")
-            ));
-        }
-    }
-    // D-WS2-11: another session holds the account (D17): one of another vr-ide window, or one of
-    // this window that no tab shows on it (a switch moving to it); refused before the
-    // question, so nothing is asked that the removal would refuse.
-    app
-        .state_dir
-        .as_deref()
-        .filter(|state| accounts::in_use(state, name))
-        .map(|_| app.tf("ai_switch.remove_in_use_other", &[("name", &name)]))
-}
-
-/// Delete on a picker row: a named account asks first ([`ask_remove_account`]); the tool's own
-/// config (the single row of a tool without accounts) stays.
-fn ask_remove_picked(app: &mut App) {
-    // The server's own login: no local account is listed or removed there (D36 Q4).
-    let place = app.ai.picker.as_ref().map_or(PlaceId::LOCAL, |p| p.place);
-    if !place.is_local() {
-        app.warn(crate::place::not_available(
-            app.lang(),
-            "AI accounts, usage and switching",
-        ));
-        return;
-    }
-    let Some(p) = &app.ai.picker else {
-        return;
-    };
-    if p.second.is_some() || p.folders.is_some() {
-        return;
-    }
-    let Some((tool, account)) = p.choice() else {
-        return;
-    };
-    let tool = tool.to_string();
-    let Some(name) = account.map(str::to_string) else {
-        if picker::supports_accounts(&tool) {
-            app.info(format!("{tool}'s own config is no account to remove"));
-        }
-        return;
-    };
-    ask_remove_account(app, &tool, &name);
-}
-
-/// Remove for account `name` of `tool` (the picker's Delete, the tab menu's Remove account…):
-/// asks first, Cancel selected (SEC-17), unless a session is open on it.
-pub(crate) fn ask_remove_account(app: &mut App, tool: &str, name: &str) {
-    term::release_login_holds(app);
-    if let Some(why) = account_busy(app, name) {
-        app.warn(why);
-        return;
-    }
-    let Some(path) = app
-        .state_dir
-        .as_deref()
-        .and_then(|s| accounts::path_of(s, name).ok())
-    else {
-        return;
-    };
-    let shown = crate::git::home_relative(&path);
-    // The history entry itself, never what is behind it: a link is the shared history.
-    // place: local-state (account folder)
-    let history = match history::entry(tool).map(|e| path.join(e).symlink_metadata()) {
-        Some(Ok(m)) if m.file_type().is_symlink() => {
-            "The shared conversation history stays; only this account's link to it goes.\n"
-        }
-        Some(Ok(_)) => "Its conversation history is not shared and is deleted too.\n",
-        _ => "",
-    };
-    let message = format!(
-        "Deletes {shown}/ for good: its {tool} login and settings.\n\
-         {history}\
-         The sign-in stays valid at the provider; to end it, run /logout in a session on \
-         {name} first.\n\
-         Other accounts and {tool}'s own config stay."
-    );
-    let mut dialog = ConfirmDialog::new(
-        format!("Remove account {name}?"),
-        message,
-        &[REMOVE, CANCEL],
-    );
-    dialog.selected = 1;
-    app.open_dialog(
-        DialogWidget::Confirm(dialog),
-        DialogAction::RemoveAiAccount(name.to_string()),
-    );
-}
-
-/// Remove was chosen: checked again (a session may have started on it meanwhile), then the
-/// folder is deleted for good (SEC-17) and the picker lists what is left.
-pub fn answer_remove_account(app: &mut App, name: &str) {
-    term::release_login_holds(app);
-    if let Some(why) = account_busy(app, name) {
-        app.warn(why);
-        return;
-    }
-    let Some(state) = app.state_dir.clone() else {
-        return;
-    };
-    let removed = accounts::remove(&state, name);
-    if removed.is_ok() {
-        // Not written later either: the removed account's limit must not come back (D91).
-        app.ai.state_writes.forget(name);
-    }
-    match removed {
-        Ok(None) => app.info(format!("Account {name} removed")),
-        Ok(Some(why)) => app.warn(format!("Account {name} removed; {why}")),
-        Err(e) => app.error(format!("Not removed: {name}, {e}")),
-    }
-    rebuild_picker(app);
-}
-
-/// The open picker listed again (accounts changed), on the same tool's first row.
-fn rebuild_picker(app: &mut App) {
-    let Some(old) = app.ai.picker.take() else {
-        return;
-    };
-    let tool = old.rows.get(old.selected).and_then(|r| match r {
-        picker::Row::Choice { tool, .. } | picker::Row::Add { tool } => Some(tool.clone()),
-        picker::Row::Header { .. } => None,
-    });
-    let prefer = tool.as_deref().map(|t| (t, None));
-    // On the picker's own place: an SSH place's picker lists its server's tools again.
-    let picker = Picker::build_in(app, old.place, old.folder, prefer, old.back);
-    app.ai.picker = Some(picker);
-    app.dirty = true;
-}
-
 // ---- event loop, layout -----------------------------------------------------------------------
 
 /// After a wake: other sessions' tabs are refreshed while the panel shows (the active one is
@@ -2031,7 +1326,6 @@ pub fn refresh(app: &mut App) -> bool {
         if !s.tab.take_output() {
             continue;
         }
-        s.limit_watch.output();
         if i == active {
             p.selection = None;
         }
@@ -2096,10 +1390,6 @@ pub fn handle_key(app: &mut App, key: &KeyEvent) -> bool {
     if app.dialog.is_some() {
         return false;
     }
-    // The tab menu takes the keys it uses while it is open (AC-12).
-    if tab_menu::handle_key(app, key) {
-        return true;
-    }
     // A panel over the whole editor area leaves nothing else to type into.
     if covers_editor(app) && matches!(app.focus, Focus::Editor | Focus::FindBar | Focus::Search) {
         app.focus = Focus::Ai;
@@ -2154,11 +1444,6 @@ pub fn handle_key(app: &mut App, key: &KeyEvent) -> bool {
         app.dirty = true;
         return true;
     }
-    // Typed while a switch replaces the run: the user took over, whichever run got the key
-    // (SEC-30).
-    if s.switch.busy() {
-        s.switch.typed = true;
-    }
     if !s.running() {
         let closes = chord
             .as_ref()
@@ -2180,7 +1465,7 @@ pub fn handle_key(app: &mut App, key: &KeyEvent) -> bool {
     if let Some(k) = term::term_key(key) {
         let bytes = encode_key(k, modes);
         s.tab.scroll_to_bottom();
-        send_typed(app, &bytes);
+        send(app, &bytes);
     }
     true
 }
@@ -2189,29 +1474,7 @@ fn picker_key(app: &mut App, key: &KeyEvent) {
     if !key.modifiers.is_empty() && key.modifiers != KeyModifiers::SHIFT {
         return;
     }
-    if let Some(field) = app.ai.picker.as_mut().and_then(|p| p.adding.as_mut()) {
-        match key.code {
-            K::Char(c) if field.text.chars().count() < picker::FIELD_MAX => {
-                field.text.push(c);
-                field.error = None;
-            }
-            K::Backspace => {
-                field.text.pop();
-                field.error = None;
-            }
-            K::Enter => add_account(app),
-            K::Esc => {
-                if let Some(p) = &mut app.ai.picker {
-                    p.adding = None;
-                }
-            }
-            _ => {}
-        }
-        app.dirty = true;
-        return;
-    }
     match key.code {
-        K::Delete => ask_remove_picked(app),
         K::Up | K::Down => {
             if let Some(p) = &mut app.ai.picker {
                 p.step(key.code == K::Down);
@@ -2236,40 +1499,17 @@ fn picker_key(app: &mut App, key: &KeyEvent) {
 
 /// Pasted text for the focused session, bracketed when the program enabled it.
 pub fn paste(app: &mut App, text: &str) {
-    if app.ai.picker_active()
-        && let Some(field) = app.ai.picker.as_mut().and_then(|p| p.adding.as_mut())
-    {
-        // One line, as typed; the validator judges the rest.
-        let line = text.lines().next().unwrap_or("");
-        let room = picker::FIELD_MAX.saturating_sub(field.text.chars().count());
-        field.text.extend(line.chars().take(room));
-        field.error = None;
-        app.dirty = true;
-        return;
-    }
     let Some(s) = app.ai.active_session_mut() else {
         return;
     };
     s.tab.refresh();
-    if s.switch.busy() {
-        s.switch.typed = true;
-    }
     if !s.running() {
         return;
     }
     s.tab.scroll_to_bottom();
     let bytes = encode_paste(text, s.tab.grid.modes);
     app.ai.selection = None;
-    send_typed(app, &bytes);
-}
-
-/// Keys or a paste for the active session: input that ends a limit event once answered.
-fn send_typed(app: &mut App, bytes: &[u8]) {
-    if let Some(s) = app.ai.active_session_mut() {
-        s.limit_watch.typed_input(bytes);
-        s.switch.typed = true;
-    }
-    send(app, bytes);
+    send(app, &bytes);
 }
 
 /// Writes to the active session; a program that stopped reading gets one warning.
@@ -2325,10 +1565,6 @@ pub enum BarHit {
 /// when it asked for it (shift bypasses that), otherwise a drag selects and copies and the wheel
 /// scrolls back. False for events outside the panel.
 pub fn handle_mouse(app: &mut App, ev: &MouseEvent) -> bool {
-    // An open tab menu sees every mouse event first (AC-12).
-    if tab_menu::handle_mouse(app, ev) {
-        return true;
-    }
     if app.ai.resizing {
         match ev.kind {
             MK::Drag(MB::Left) => resize_to(app, ev.column),
@@ -2408,11 +1644,6 @@ pub fn handle_mouse(app: &mut App, ev: &MouseEvent) -> bool {
                 Some(hit) => bar_action(app, hit),
                 None => app.focus = Focus::Ai,
             }
-        } else if ev.kind == MK::Down(MB::Right)
-            && let Some(BarHit::Tab(i) | BarHit::Close(i)) = bar_hit(app, ev.column - area.x)
-            && i < app.ai.sessions.len()
-        {
-            tab_menu::open(app, i, (ev.column, ev.row));
         }
         return true;
     }
@@ -2569,10 +1800,6 @@ fn picker_click(app: &mut App, line: u16) {
     let Some(p) = &mut app.ai.picker else {
         return;
     };
-    // The name field shifts the rows under it; clicks wait until it is closed.
-    if p.adding.is_some() {
-        return;
-    }
     let Some(i) = usize::from(line).checked_sub(crate::ui::ai_view::PICKER_ROWS_AT) else {
         return;
     };
@@ -2589,10 +1816,7 @@ fn picker_click(app: &mut App, line: u16) {
         };
         f.selected = r;
     } else {
-        if !matches!(
-            p.rows.get(i),
-            Some(picker::Row::Choice { .. } | picker::Row::Add { .. })
-        ) {
+        if p.rows.get(i).is_none() {
             return;
         }
         p.selected = i;
@@ -2615,12 +1839,6 @@ fn forward_mouse(app: &mut App, ev: &MouseEvent, col: u16, row: u16) {
         },
     };
     let bytes = encode_mouse(m, s.tab.grid.modes);
-    // A mouse report is input too: no continue prompt is typed over it (SEC-30).
-    if !bytes.is_empty()
-        && let Some(s) = app.ai.active_session_mut()
-    {
-        s.switch.typed = true;
-    }
     send(app, &bytes);
 }
 

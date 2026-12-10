@@ -452,8 +452,10 @@ fn accounts_app() -> (tempfile::TempDir, Vec<PathBuf>, PathBuf, App) {
     let (d, roots) = folders(&[("api", &[])]);
     let mut app = ws_app(&roots);
     let state = d.path().canonicalize().unwrap().join("state");
-    let private = crate::ai::accounts::accounts_dir(&state).join("acc");
+    let accounts = state.join("accounts");
+    let private = accounts.join("acc");
     std::fs::create_dir_all(&private).unwrap();
+    vr_core::private::protect(&accounts);
     app.state_dir = Some(state);
     (d, roots, private, app)
 }

@@ -79,7 +79,7 @@ fn new_session(app: &mut App) {
 fn select(app: &mut App, tool: &str) {
     for code in [KeyCode::Up, KeyCode::Down] {
         for _ in 0..8 {
-            if app.ai.picker.as_ref().and_then(|p| p.choice()).map(|c| c.0) == Some(tool) {
+            if app.ai.picker.as_ref().and_then(|p| p.choice()) == Some(tool) {
                 return;
             }
             key(app, code);
@@ -158,8 +158,7 @@ fn cwd_of(app: &App, i: usize) -> String {
 fn one_folder_starts_without_a_folder_step() {
     let (_d, base, mut app) = app_with(&["api"]);
     new_session(&mut app);
-    // claude (no accounts) + Add account, then gemini.
-    key(&mut app, KeyCode::Down);
+    // claude, then gemini.
     key(&mut app, KeyCode::Down);
     key(&mut app, KeyCode::Enter);
     assert_eq!(app.ai.sessions.len(), 1, "{:?}", notices(&app));
@@ -185,7 +184,6 @@ fn two_folders_ask_the_folder_after_the_tool() {
     // Before the folder step the title names no folder.
     let s = lines(&mut app, 120, 40).join("\n");
     assert!(s.contains("Start an AI session"), "{s}");
-    key(&mut app, KeyCode::Down);
     key(&mut app, KeyCode::Down);
     key(&mut app, KeyCode::Enter);
     assert_eq!(step_names(&app), Some(vec!["api".into(), "web".into()]));
@@ -292,7 +290,6 @@ fn folder_rows_take_clicks() {
         why,
         &PickFor::AiAddFolder {
             tool: "gemini".into(),
-            account: None,
             place: vr_core::PlaceId::LOCAL,
         }
     );
@@ -325,7 +322,6 @@ fn zero_folders_offer_only_add_folder_and_start_in_the_folder_added() {
             notices(&app)
         );
         if how != "/ai gemini" {
-            key(&mut app, KeyCode::Down);
             key(&mut app, KeyCode::Down);
             key(&mut app, KeyCode::Enter);
         }
@@ -367,7 +363,6 @@ fn add_folder_adds_then_starts_and_a_refused_folder_says_why() {
         &mut app,
         vr_core::PlaceId::LOCAL,
         "gemini".into(),
-        None,
         base.join("api"),
     );
     assert_eq!(app.ai.sessions.len(), 1);
@@ -394,7 +389,6 @@ fn add_folder_waits_for_a_slow_check() {
         &mut app,
         vr_core::PlaceId::LOCAL,
         "gemini".into(),
-        None,
         base.join("docs"),
     );
     assert!(app.ai.sessions.is_empty());
@@ -424,7 +418,6 @@ fn add_folder_inside_a_root_is_refused_and_starts_nothing() {
         &mut app,
         vr_core::PlaceId::LOCAL,
         "gemini".into(),
-        None,
         inner.clone(),
     );
     assert!(app.dialog.is_none(), "no question");

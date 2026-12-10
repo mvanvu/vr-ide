@@ -108,13 +108,7 @@ impl App {
         self.explorer.menu = None;
         let home = crate::session::home_dir().unwrap_or_else(|| PathBuf::from("/"));
         let start = start_dir(&home, self.active_root().and_then(|r| r.local_path()));
-        // Nothing in the AI accounts folder is listed, not even names (SEC-16).
-        let state = self
-            .state_dir
-            .clone()
-            .unwrap_or_else(vr_config::state_dir);
-        let private = vec![crate::ai::accounts::accounts_dir(&state)];
-        let picker = FolderPicker::new(&start, &home, private).titled(title);
+        let picker = FolderPicker::new(&start, &home, Vec::new()).titled(title);
         self.show_folder_picker(picker, why);
     }
 
@@ -163,12 +157,8 @@ impl App {
                     self.error(self.tf("ws.add_failed", &[("error", &e.message(self.lang()))]));
                 }
             }
-            PickFor::AiAddFolder {
-                tool,
-                account,
-                place,
-            } => {
-                crate::ai::add_folder_picked(self, place, tool, account, path);
+            PickFor::AiAddFolder { tool, place } => {
+                crate::ai::add_folder_picked(self, place, tool, path);
             }
             PickFor::AddFolder(place) => {
                 if let Some(Err(e)) = self.add_server_root(place, &path, false) {

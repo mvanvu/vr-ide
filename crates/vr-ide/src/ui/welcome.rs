@@ -18,8 +18,6 @@ use crate::i18n::{self, Lang};
 use crate::monitor::{HISTORY, MemInfo, Monitor, Ring};
 use crate::theme::Theme;
 
-#[path = "welcome_accounts.rs"]
-pub(super) mod accounts;
 #[path = "welcome_calendar.rs"]
 mod calendar;
 
@@ -1018,12 +1016,6 @@ fn columns(
     // rows (D91); else a week strip goes under the monitor on the right.
     let shown = calendar_shown(app);
     let page = calendar::left_bottom(&mut left, left_end, shown, app.lang(), p, &mut hits);
-    let (accounts, now) = accounts::rows(app);
-    let zone = crate::time::Zone::local();
-    if !page {
-        // The week strip is on the right: the accounts take what the left column has left.
-        accounts::draw(&mut left, left_end, &accounts, app.lang(), now, zone, p);
-    }
     let rx = divider + 2;
     let width = area.width.saturating_sub(rx + 2).min(64);
     let mut right = Pen {
@@ -1033,11 +1025,7 @@ fn columns(
         top: area.y + 1,
         bottom,
     };
-    let end = right_column(&mut right, app, p, mode, !page, &mut hits);
-    if page {
-        // The calendar took the left bottom: the accounts go under the monitor, after a blank row.
-        accounts::draw(&mut right, end + 1, &accounts, app.lang(), now, zone, p);
-    }
+    right_column(&mut right, app, p, mode, !page, &mut hits);
     hits
 }
 

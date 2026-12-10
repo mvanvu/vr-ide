@@ -32,9 +32,9 @@
 //! # The AI panel's section
 //! [`Session::ai`] belongs to the AI panel; nothing here acts on it. The section read at start
 //! is handed out once, and only to the window that saves, by [`take_restored_ai`] (strings
-//! with control characters and entries over the caps already dropped, but tool, account and
+//! with control characters and entries over the caps already dropped, but tool and
 //! folder still unchecked: the panel applies its own rules before it starts anything). Until
-//! the panel reports its state with [`set_ai`] (on every change of its tabs, accounts,
+//! the panel reports its state with [`set_ai`] (on every change of its tabs,
 //! visibility or width), the section read at start is written back unchanged.
 
 use std::fs::{File, Metadata, OpenOptions};
@@ -64,7 +64,7 @@ pub const MAX_TABS: usize = 200;
 pub const MAX_EXPANDED: usize = 2_000;
 pub const MAX_TERMINALS: usize = 32;
 pub const MAX_AI_SESSIONS: usize = 32;
-/// Longest tool, account or label kept in the AI section, in characters.
+/// Longest tool or label kept in the AI section, in characters.
 pub const MAX_AI_TEXT: usize = 256;
 /// Cursor lines and columns and scroll positions are clamped to this on load (and to the
 /// file's real size when the tab opens).
@@ -299,19 +299,13 @@ pub struct AiSection {
     pub sessions: Vec<AiSession>,
 }
 
-/// One agent tab: the configured tool's name, the account name, its folder and its label, and
-/// the id of its conversation when the tool reported one.
+/// One agent tab: the configured tool's name, its folder and its label.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AiSession {
     pub tool: String,
-    pub account: String,
     pub folder: PathBuf,
     pub label: String,
-    /// The conversation the tab resumes (SEC-31): a canonical lowercase UUID, else empty — an
-    /// id that is anything else is dropped on load (SEC-24).
-    #[serde(skip_serializing_if = "String::is_empty")]
-    pub session_id: String,
 }
 
 /// The home folder (`$HOME` when absolute): where a terminal starts without a workspace folder.
@@ -548,7 +542,7 @@ fn restore_session(
     if let Some(s) = &session {
         keeper.ai = s.ai.clone();
         // Only the window that keeps the session resumes its agents: the holder of the lock
-        // already runs them in the same folders and accounts, and a second copy would resume
+        // already runs them in the same folders, and a second copy would resume
         // the same conversations (D2, D7). A reload's section is its own window's: the agents
         // it ran ended with it.
         if keeper.saves() || reloaded {
@@ -1406,17 +1400,11 @@ fn sanitize_ai(mut ai: AiSection) -> AiSection {
     let text_ok = |s: &str| s.chars().count() <= MAX_AI_TEXT && !s.chars().any(char::is_control);
     ai.sessions.retain(|a| {
         text_ok(&a.tool)
-            && text_ok(&a.account)
             && text_ok(&a.label)
             && a.folder.to_str().is_some_and(text_ok)
             && plain_absolute(&a.folder)
     });
     ai.sessions.truncate(MAX_AI_SESSIONS);
-    for a in &mut ai.sessions {
-        if !crate::ai::usage::valid_session_id(&a.session_id) {
-            a.session_id.clear();
-        }
-    }
     ai.width = ai.width.map(|v| v.clamp(10, 90));
     ai
 }

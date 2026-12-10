@@ -1,13 +1,13 @@
 //! What a `--session` window keeps of the AI panel (D1, D7) and how it comes back: the
-//! session file's `[ai]` section ([`AiSection`], T1) holds only tool names, account names,
-//! folders, labels and the layout — never a command line (SEC-8, SEC-18).
+//! session file's `[ai]` section ([`AiSection`], T1) holds only tool names, folders,
+//! labels and the layout — never a command line (SEC-8).
 //!
 //! [`from_session`] runs once at start, after the session's workspace roots and tabs are back;
 //! from then on [`report`] hands the panel's state to the session store before each save.
 
 use std::path::{Path, PathBuf};
 
-use super::{accounts, spawn};
+use super::spawn;
 use crate::app::App;
 use crate::session::{self, AiSection, AiSession};
 
@@ -22,18 +22,8 @@ pub fn capture(app: &App) -> AiSection {
         .filter(|s| !s.tab.is_remote())
         .map(|s| AiSession {
             tool: s.tool.clone(),
-            account: s.account.clone().unwrap_or_default(),
             folder: s.root.clone(),
             label: s.name.clone().unwrap_or_default(),
-            // A refused id is kept: reopened, it is refused again and Enter then starts a new
-            // conversation (D88), where an empty id would reopen claude with `--continue`,
-            // which may be another tab's conversation (D89). codex with no id already starts
-            // new (D79), so its refused id is dropped.
-            session_id: s
-                .session_id()
-                .filter(|_| !(s.tool == "codex" && s.id_refused()))
-                .unwrap_or_default()
-                .to_string(),
         })
         .collect();
     AiSection {
@@ -71,13 +61,10 @@ pub fn report(app: &mut App) {
     }
 }
 
-/// Reopens the saved sessions, each on its own conversation when its id was kept (SEC-31), else
-/// with its tool's continue arguments (D7), and without sending
-/// it any input. A session whose tool is no longer in `ai_tools` (by name) or not on `PATH`,
-/// whose folder is not an existing workspace folder, or whose account cannot be used now is not
-/// reopened — never on another account (SEC-8, SEC-18) — and gets one error notice. Once a tool
-/// has named accounts, its tabs saved on the tool's own config are not reopened either; one
-/// warning names them and the accounts to pick from (D71). The keys stay where they are.
+/// Reopens the saved sessions with their tool's continue arguments (D7), without sending it any
+/// input. A session whose tool is no longer in `ai_tools` (by name) or not on `PATH`, or whose
+/// folder is not an existing workspace folder, is not reopened (SEC-8) and gets one error
+/// notice. The keys stay where they are.
 pub fn restore(app: &mut App, state: &AiSection) {
     if let Some(w) = state.width {
         app.ai.width_percent = w.clamp(super::WIDTH_MIN, super::WIDTH_MAX);
@@ -85,44 +72,14 @@ pub fn restore(app: &mut App, state: &AiSection) {
     }
     // Only a session to reopen waits for the login shell's PATH (A5).
     let path = std::cell::OnceCell::new();
-    // D71: tabs saved on a tool's own config while that tool now has accounts; one notice.
-    let mut own_config: Vec<(String, Vec<String>)> = Vec::new();
     for s in state.sessions.iter().take(session::MAX_AI_SESSIONS) {
-        if s.account.is_empty() && vr_config::valid_tool_name(&s.tool) {
-            let named = super::named_accounts(app, &s.tool);
-            if !named.is_empty() {
-                let shown = crate::git::home_relative(&s.folder);
-                match own_config.iter_mut().find(|(t, _)| *t == s.tool) {
-                    Some((_, folders)) => folders.push(shown),
-                    None => own_config.push((s.tool.clone(), vec![shown])),
-                }
-                continue;
-            }
-        }
         let found = path.get_or_init(|| super::agent_path(app));
         match check(app, s, found.as_deref()) {
             Err(why) => app.error(format!("Not reopened: {why}")),
-            Ok((root, account)) => {
-                reopen(app, s, root, account);
+            Ok(root) => {
+                reopen(app, s, root);
             }
         }
-    }
-    if !own_config.is_empty() {
-        let parts: Vec<String> = own_config
-            .iter()
-            .map(|(tool, folders)| {
-                let pick: Vec<String> = super::named_accounts(app, tool)
-                    .iter()
-                    .map(|n| format!("@{n}"))
-                    .collect();
-                format!(
-                    "{tool} in {} ran on {tool}'s own config; pick an account: {}",
-                    folders.join(", "),
-                    pick.join(", ")
-                )
-            })
-            .collect();
-        app.warn(format!("Not reopened: {}", parts.join("; ")));
     }
     let p = &mut app.ai;
     p.picker = None;
@@ -131,10 +88,9 @@ pub fn restore(app: &mut App, state: &AiSection) {
     app.dirty = true;
 }
 
-/// Starts the saved session `s` (checked: tool, account, folder): on its own conversation when
-/// its id was kept, else as its tool starts again. True when it started (it is then the last
-/// tab).
-fn reopen(app: &mut App, s: &AiSession, root: PathBuf, account: Option<String>) -> bool {
+/// Starts the saved session `s` (checked: tool, folder) as its tool starts again. True when it
+/// started (it is then the last tab).
+fn reopen(app: &mut App, s: &AiSession, root: PathBuf) -> bool {
     let Some(tool) = app
         .settings
         .ai_tools
@@ -151,15 +107,9 @@ fn reopen(app: &mut App, s: &AiSession, root: PathBuf, account: Option<String>) 
     let name = Some(s.label.as_str())
         .filter(|l| !l.is_empty())
         .and_then(|n| super::clean_name(n).ok());
-    // SEC-31: the tab's own conversation when its id was kept (checked again where the
-    // arguments are built), else the continue arguments as before.
-    let id = Some(s.session_id.as_str()).filter(|id| !id.is_empty());
-    let with_accounts = !super::named_accounts(app, &tool.name).is_empty();
-    let start = spawn::again(&tool, id, with_accounts);
-    let who = super::usage::account_name(&tool.name, account.as_deref());
-    let unknown = start == spawn::Start::Mode(spawn::StartMode::New)
-        && spawn::new_without_id(&tool, with_accounts);
-    match super::spawn_start(app, &tool, account, start, &root, name) {
+    let mode = spawn::restart_mode(&tool);
+    let unknown = spawn::restarts_new(&tool);
+    match super::spawn_start(app, &tool, mode, &root, name) {
         Err(e) => {
             app.error(format!("Not reopened: {} ({e})", s.tool));
             false
@@ -167,7 +117,8 @@ fn reopen(app: &mut App, s: &AiSession, root: PathBuf, account: Option<String>) 
         Ok(()) => {
             if unknown {
                 app.info(format!(
-                    "{who}: conversation id not known; started a new conversation"
+                    "{}: conversation id not known; started a new conversation",
+                    tool.name
                 ));
             }
             true
@@ -175,14 +126,8 @@ fn reopen(app: &mut App, s: &AiSession, root: PathBuf, account: Option<String>) 
     }
 }
 
-/// The folder and account a saved session may reopen on, or why it may not (the notice's text).
-/// The account must pass SEC-15 and its folder SEC-16 now; there is no fallback to `default` or
-/// another account (SEC-18).
-fn check(
-    app: &App,
-    s: &AiSession,
-    path: Option<&std::ffi::OsStr>,
-) -> Result<(PathBuf, Option<String>), String> {
+/// The folder a saved session may reopen on, or why it may not (the notice's text).
+fn check(app: &App, s: &AiSession, path: Option<&std::ffi::OsStr>) -> Result<PathBuf, String> {
     let shown = crate::git::home_relative(&s.folder);
     let tool_name = if vr_config::valid_tool_name(&s.tool) {
         s.tool.clone()
@@ -194,22 +139,10 @@ fn check(
             "{tool_name} in {shown}, {tool_name} is not in ai_tools"
         ));
     };
-    // An empty name is the tool's own config; any other must be usable now.
-    let account = match s.account.as_str() {
-        "" => None,
-        a => {
-            let shown = crate::ui::safe_text::sanitize(a);
-            accounts::ready(app.state_dir.as_deref(), &tool.name, a)
-                .map_err(|why| format!("{tool_name}@{shown}, {why} (no fallback)"))?;
-            Some(a.to_string())
-        }
-    };
     if spawn::resolve(&tool.command, path).is_none() {
         return Err(format!("{tool_name} in {shown}, {tool_name} not on PATH"));
     }
-    let root = workspace_root(app, &s.folder)
-        .ok_or_else(|| format!("{tool_name} in {shown} (folder missing)"))?;
-    Ok((root, account))
+    workspace_root(app, &s.folder).ok_or_else(|| format!("{tool_name} in {shown} (folder missing)"))
 }
 
 /// `root` when it is one of the workspace's folders and exists, canonical.

@@ -13,17 +13,13 @@ fn main() -> Result<()> {
     let argv0 = argv.next().unwrap_or_default();
     let mut args: Vec<_> = argv.collect();
     // A login launcher left by an earlier version (a claude it started runs `$BROWSER <url>`):
-    // known by its own name, before everything else; under that name the editor never starts.
-    match cli::login_launcher(&argv0, &args) {
-        cli::LauncherCall::No => {}
-        cli::LauncherCall::Refused => {
-            eprintln!("vr-ide: a login launcher takes exactly one argument");
-            std::process::exit(2);
-        }
-        cli::LauncherCall::Run(l) => {
-            let code = vr_ide::ai::login::run_launcher(&l.state, &l.tool, &l.account, &l.target);
-            std::process::exit(code);
-        }
+    // known by its own name; it does nothing and the editor never starts under that name.
+    if std::path::Path::new(&argv0)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.starts_with("vr-ide-login."))
+    {
+        std::process::exit(0);
     }
     // An IDE reload asks the binary it will start whether it takes the reload (D116): the
     // answer only, nothing else starts.
@@ -31,9 +27,10 @@ fn main() -> Result<()> {
         println!("{reply}");
         return Ok(());
     }
-    // claude's statusLine helper (SEC-23): before the panic hook, session, config and terminal.
-    if let Some(report) = cli::ai_statusline(&args) {
-        std::process::exit(vr_ide::ai::usage::run_helper(&report));
+    // The statusLine helper an older vr-ide wrote into a still running claude's settings: no
+    // answer.
+    if cli::ai_statusline(&args).is_some() {
+        std::process::exit(0);
     }
     // A hook flag an older vr-ide wrote into a still running claude's settings: no answer.
     if cli::retired_hook(&args) {
@@ -44,8 +41,8 @@ fn main() -> Result<()> {
         std::process::exit(vr_ide::ai::roots::run_hook(&roots));
     }
     // codex's notify program (SEC-32): the same place, the same rules.
-    if let Some((report, payload)) = cli::ai_codex_notify(&args) {
-        std::process::exit(vr_ide::ai::usage::run_codex_notify(&report, &payload));
+    if cli::ai_codex_notify(&args).is_some() {
+        std::process::exit(0);
     }
     // The supervision shim vr-ide puts in front of the children it supervises (SEC-O8).
     if let Some(rest) = cli::orch_shim(&args) {
@@ -87,8 +84,6 @@ fn main() -> Result<()> {
     // The editor starts here: remember the binary's own file, so a remote connect after an
     // upgrade replaced it says "restart" instead of blaming the newer packaged helper (PK4).
     vr_remote::builds::note_exe_at_start();
-    // Before anything is listed, walked or opened: the AI account folders never are (SEC-16).
-    vr_ide::ai::accounts::protect(&vr_config::state_dir());
     // The window process a launcher started (D95): it reports to the launcher until it shows.
     let detached = detach::take_child_flag(&mut args);
     if detached {

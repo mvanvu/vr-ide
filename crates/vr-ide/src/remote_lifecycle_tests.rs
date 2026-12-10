@@ -1221,13 +1221,12 @@ fn closing_a_place_ends_its_ai_sessions_picker_and_pending_add_only() {
         tab.set_place(place);
         let root = PathBuf::from("/home/bob/proj");
         let mode = crate::ai::spawn::StartMode::New;
-        let s = crate::ai::AiSession::new(tab, "claude", None, root, mode);
+        let s = crate::ai::AiSession::new(tab, "claude", root, mode);
         app.ai.sessions.push(s);
     }
     fn pending(place: PlaceId) -> crate::ai::PendingAdd {
         crate::ai::PendingAdd {
             tool: "claude".into(),
-            account: None,
             picked: PathBuf::from("/home/bob/other"),
             place,
         }

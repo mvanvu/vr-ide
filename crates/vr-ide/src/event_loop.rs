@@ -292,23 +292,7 @@ pub fn background_pass(app: &mut App, now: Instant) {
             app.dirty = true;
         }
     }
-    // claude's usage reports come without output or a wake (a hidden panel, an idle agent).
-    if crate::ai::read_usage(app, now) {
-        app.dirty = true;
-    }
-    // What other sessions of the same account reported, from any vr-ide window (D-WS2-10).
-    if crate::ai::usage_sync::tick(app, now) {
-        app.dirty = true;
-    }
-    // A window that reached its reset reads as reset without waiting for a report (A6).
-    if crate::ai::usage::roll_over(app, crate::time::now_secs()) {
-        app.dirty = true;
-    }
-    // A quiet session's screen is read for its limit or login message (AC-5, SEC-26).
-    if crate::ai::limits::check(app, now) {
-        app.dirty = true;
-    }
-    // Accounts are global: an open picker shows those other windows added or removed.
+    // An open picker reads its tools again once the login shell's PATH is known or a server answered.
     if crate::ai::picker::sync(app, now) {
         app.dirty = true;
     }
@@ -318,10 +302,6 @@ pub fn background_pass(app: &mut App, now: Instant) {
     }
     // The start's removal of older versions' team data answered (D-WS2-47).
     if crate::team_data::tick(app) {
-        app.dirty = true;
-    }
-    // A limit event moves a session to another account; a switch under way goes on (AC-6).
-    if crate::ai::switch::tick(app, now) {
         app.dirty = true;
     }
 }

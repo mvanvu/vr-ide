@@ -14,16 +14,6 @@ section_recent = "RECENT"
 section_workspaces = "WORKSPACES"
 recent_add = "+ add"
 section_system = "SYSTEM"
-section_accounts = "ACCOUNTS"
-acct_limited_until = "limited until {when}"
-acct_limited_to = "limited →{when}"
-acct_limited = "limited"
-acct_login = "login needed"
-acct_signed_in = "signed in"
-acct_no_usage = "usage not reported"
-acct_unused = "not used yet"
-acct_reset = "reset"
-acct_as_of = "as of {when}"
 hint_goto = "Go to file"
 hint_palette = "Command palette"
 hint_explorer = "Explorer"
@@ -545,7 +535,7 @@ quit_ai_many = "{n} AI sessions still running; quitting ends them."
 "term right" = "Terminal panel on the right, for this session"
 "term bottom" = "Terminal panel at the bottom, for this session"
 "run" = "Type the command and Enter into the terminal (opens one)"
-"ai" = "Start an AI tool of ai_tools in the AI panel (none: pick one); /ai rename <name>, usage, autoswitch on/off"
+"ai" = "Start an AI tool of ai_tools in the AI panel (none: pick one); /ai rename <name>"
 "ssh" = "Open an SSH session, args as after ssh (none: list hosts)"
 "remote" = "Open a folder of an SSH host as this window's workspace (none: list hosts)"
 "ws add" = "Add a folder to the workspace"
@@ -602,11 +592,6 @@ keys_heading = "Key table of the keymap in use (read-only; /keymap opens keymap.
 
 [tabs]
 deleted = " (deleted)"
-usage_5h = "5h"
-usage_week = "wk"
-usage_week_mark = "w"
-# A reading ten minutes old or more, in the tab label: "as of" so it is not read as a reset time.
-usage_as_of = " (as of {when})"
 
 [picker]
 open = "[Open this folder]"
@@ -731,7 +716,6 @@ f_local_folder = "Opening a local folder"
 f_settings = "Editing settings.toml"
 f_keymap = "Editing keymap.toml"
 f_keys = "The key table"
-f_ai_accounts = "AI accounts, usage and switching"
 f_command = "This command"
 
 [window]
@@ -797,8 +781,7 @@ looking = "Looking up AI tools on {host}…"
 none_found = "No AI tool found on {host}"
 missing_line = "Not installed on {host}: {tools}"
 others_line = "Only claude and codex run in an SSH workspace, not: {tools}"
-not_available_note = "Accounts, usage, history and change review are not available in an SSH workspace"
-menu_not_available = "Accounts and usage: not available in an SSH workspace"
+not_available_note = "Change review is not available in an SSH workspace"
 lost = "[ended: connection lost] — Enter to restart"
 lost_again = "[ended: connection lost] — Enter to restart ({command})"
 not_connected = "not connected to {host}: press Enter again once the connection is back"
@@ -840,12 +823,6 @@ kept_changed = "{list}: edited while the save ran, so the tab stays open under t
 kept_deleted = "{list}: edited while the delete ran, so the tab stays open with your text; saving writes the file again"
 queued = "{what}: waits for the earlier server call on this file"
 
-[ai_switch]
-wait_all_limited = "all {tool} accounts are limited — continuing at {when} on {account}"
-wait_none_free = "no other {tool} account is free — continuing at {when} on {account}"
-wait_after_switch = "continuing at {when} on {account}"
-remove_all_in_use = "every {tool} account is in use by an open session; close it to remove the account"
-remove_in_use_other = "Not removed: {name} is in use by another session (in this or another vr-ide window); close it first"
 
 [rconnect]
 title = "SSH: {target}"

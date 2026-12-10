@@ -1253,9 +1253,6 @@ printf '\\342\\224\\200\\342\\224\\200\\342\\224\\200\\342\\224\\200\\n\\342\\23
 \\342\\224\\200\\342\\224\\200\\342\\224\\200\\342\\224\\200\\n  ? for shortcuts\\n'\n\
 exec cat\n";
 
-/// A conversation id for the sessions here.
-const ID: &str = "0f8e2c1a-7b3d-4e5f-9a1b-2c3d4e5f6a7b";
-
 struct Env {
     d: tempfile::TempDir,
     /// Holds the roots added after the project.
@@ -1293,7 +1290,7 @@ impl Env {
             &CLAUDE.replace("$LOG", &log.display().to_string()),
         );
         app.settings.ai_tools[0] = tool("claude", &versioned(&claude), true);
-        app.ai.usage_exe = Some(script(d.path(), "helper", "#!/bin/sh\nexit 0\n"));
+        app.ai.hook_exe = Some(script(d.path(), "helper", "#!/bin/sh\nexit 0\n"));
         let a = canon(d.path());
         let other = tempfile::tempdir().unwrap();
         Env {
@@ -1337,13 +1334,9 @@ impl Env {
         }
     }
 
-    /// Session `i` has its conversation id and is at its idle input box.
+    /// Session `i` is at its idle input box.
     fn idle(&mut self, i: usize) {
         crate::ai_tests::wait_for(&self.app, i, |s| s.contains("for shortcuts"));
-        self.app.ai.sessions[i]
-            .usage
-            .get_or_insert_with(Default::default)
-            .session_id = Some(ID.to_string());
     }
 
     /// A folder outside the project (a nested root is refused), added as a root.
@@ -1368,7 +1361,7 @@ impl Env {
     fn start(&mut self, i: usize) {
         let t = self.app.settings.ai_tools[i].clone();
         let root = self.a.clone();
-        crate::ai::spawn_session(&mut self.app, &t, None, StartMode::New, &root, None).unwrap();
+        crate::ai::spawn_session(&mut self.app, &t, StartMode::New, &root, None).unwrap();
     }
 
     fn starts(&self, n: usize) -> Vec<Logged> {
@@ -1795,7 +1788,7 @@ fn a_roots_file_that_cannot_be_kept_current_fails_closed() {
 fn a_dead_windows_roots_file_is_swept() {
     let t = tempfile::tempdir().unwrap();
     let state = t.path();
-    let usage = state.join(crate::ai::usage::DIR);
+    let usage = state.join(crate::ai::channel::DIR);
     std::fs::DirBuilder::new()
         .mode(0o700)
         .create(&usage)
@@ -1817,7 +1810,7 @@ fn a_dead_windows_roots_file_is_swept() {
             .set_modified(old)
             .unwrap();
     }
-    crate::ai::usage::sweep(state);
+    crate::ai::channel::sweep(state);
     for n in &names {
         assert!(!usage.join(n).exists(), "{n}");
     }

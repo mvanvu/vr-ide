@@ -180,7 +180,6 @@ pub(crate) fn fixture() -> Fx {
     let mut s = AiSession::new(
         TermTab::fake(Grid::default(), "claude", TermStatus::Running),
         "claude",
-        None,
         PathBuf::from(SHOWN_ROOT),
         StartMode::New,
     );
