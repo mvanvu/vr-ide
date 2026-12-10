@@ -3200,6 +3200,7 @@ fn save_and_terminal_start_mixed(sweep: &Sweep, active: Active) -> Vec<String> {
         &|app| {
             let from = m.spawned().len();
             let pids: HashSet<String> = children().into_iter().map(|(pid, _)| pid).collect();
+            let before = app.terminal.tabs.len();
             app.run_command("terminal.new", CmdArgs::None);
             let came = settle(app, ANSWER, |_| {
                 (started_since(m, from, &pids).iter()).any(|(cwd, _)| *cwd == want)
@@ -3211,8 +3212,15 @@ fn save_and_terminal_start_mixed(sweep: &Sweep, active: Active) -> Vec<String> {
                 started_since(m, from, &pids),
                 notices(app)
             );
+            // The mixed window already holds the SSH place's own tab, so the new terminal
+            // is the tab added after it.
             assert_eq!(
-                app.terminal.tabs[0].is_remote(),
+                app.terminal.tabs.len(),
+                before + 1,
+                "one terminal tab added"
+            );
+            assert_eq!(
+                app.terminal.tabs[before].is_remote(),
                 active == Active::Ssh,
                 "the terminal's PTY is the active place's"
             );

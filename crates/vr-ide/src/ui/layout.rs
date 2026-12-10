@@ -160,4 +160,3 @@ pub fn right_cols(width: u16, percent: u16) -> u16 {
     let max = width.saturating_sub(EDITOR_MIN_COLS + 1);
     (want as u16).max(TERMINAL_MIN_COLS).min(max)
 }
-

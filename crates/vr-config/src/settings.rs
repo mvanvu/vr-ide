@@ -674,9 +674,8 @@ mod language_tests {
 
     #[test]
     fn save_value_adds_the_key_before_the_first_table() {
-        let (_d, p) = user(
-            "# language = \"en\"\ntab_width = 2\n[remote]\nhelper_download = false\n",
-        );
+        let (_d, p) =
+            user("# language = \"en\"\ntab_width = 2\n[remote]\nhelper_download = false\n");
         let s = Settings::default().with_value("language", "vi").unwrap();
         s.save_value(&p, "language").unwrap();
         let text = std::fs::read_to_string(&p).unwrap();

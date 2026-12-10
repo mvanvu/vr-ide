@@ -27,8 +27,8 @@ pub use recent::{
 };
 pub use recent_files::{RECENT_FILES_FILE, RECENT_FILES_MAX, RecentFiles};
 pub use settings::{
-    DEFAULT_INSTALL_DIR, DEFAULT_SETTINGS, INSTALL_DIR_RULE, RemoteSettings, SaveError,
-    Settings, TerminalPosition, UiLanguage, valid_install_dir,
+    DEFAULT_INSTALL_DIR, DEFAULT_SETTINGS, INSTALL_DIR_RULE, RemoteSettings, SaveError, Settings,
+    TerminalPosition, UiLanguage, valid_install_dir,
 };
 pub use workspace_file::{
     MAX_WORKSPACE_FILE, WORKSPACE_EXT, format_workspace, is_workspace_file, parse_workspace,
@@ -138,7 +138,7 @@ mod tests {
         assert_eq!(s, Settings::default());
         let text = std::fs::read_to_string(&settings).unwrap();
         assert!(text.contains("\n# tab_width = 4\n"), "{text}");
-        assert!(text.contains("\n# [remote]\n"), "{text}");
+        assert!(text.contains("\n[remote]\n"), "table headers stay: {text}");
         std::fs::write(&settings, text.replace("# tab_width = 4", "tab_width = 2")).unwrap();
         assert_eq!(Settings::load(Some(&settings)).0.tab_width, 2);
 

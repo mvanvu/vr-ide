@@ -819,7 +819,10 @@ mod tests {
         let ids: Vec<&str> = REGISTRY.iter().map(|(i, _)| *i).collect();
         assert_eq!(ids, vr_config::CLEANUP_CATEGORIES, "same ids, same order");
         assert_eq!(owner("docker_volumes"), None);
-        assert!(category_of("team").is_none(), "team is no category any more");
+        assert!(
+            category_of("team").is_none(),
+            "team is no category any more"
+        );
         let mut seen: Vec<&str> = Vec::new();
         for c in view_categories() {
             for id in c.ids() {

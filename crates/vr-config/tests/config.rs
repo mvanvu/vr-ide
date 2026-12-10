@@ -836,7 +836,10 @@ fn old_ai_settings_and_keymap_context_load_silently() {
     assert_eq!(s.tab_width, 2);
     assert!(!s.show_hidden);
     let text = vr_config::DEFAULT_SETTINGS;
-    assert!(!text.contains("ai_"), "no AI setting is left in the defaults");
+    assert!(
+        !text.contains("ai_"),
+        "no AI setting is left in the defaults"
+    );
 
     let dir = tempfile::tempdir().unwrap();
     let km_path = dir.path().join("keymap.toml");

@@ -347,7 +347,6 @@ struct Found {
     in_arg: bool,
 }
 
-
 fn find(app: &mut App, input: &str) -> Option<Found> {
     slash::prepare(app, input);
     let Some((c, arg)) = slash::in_argument(input) else {
@@ -521,13 +520,7 @@ pub fn tab(app: &mut App, back: bool) {
     let text = p.input.text().to_string();
     let kind = slash::in_argument(&text).map(|(c, _)| c.arg);
     // A row the user highlighted with the arrows is an explicit choice: Tab takes it.
-    if p.moved
-        && !matches!(
-            kind,
-            Some(ArgKind::Text | ArgKind::None)
-        )
-        && take_row(app, &text)
-    {
+    if p.moved && !matches!(kind, Some(ArgKind::Text | ArgKind::None)) && take_row(app, &text) {
         return;
     }
     let found = find(app, &text).filter(|f| !f.cands.is_empty());

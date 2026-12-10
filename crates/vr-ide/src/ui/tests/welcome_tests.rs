@@ -354,11 +354,7 @@ fn a_command_without_a_key_has_no_hint() {
     assert!(row.contains("ctrl+`"), "{screen}");
     let dir = tempfile::tempdir().unwrap();
     let user = dir.path().join("keymap.toml");
-    std::fs::write(
-        &user,
-        "\"ctrl+`\" = \"\"\n[terminal]\n\"ctrl+`\" = \"\"\n",
-    )
-    .unwrap();
+    std::fs::write(&user, "\"ctrl+`\" = \"\"\n[terminal]\n\"ctrl+`\" = \"\"\n").unwrap();
     app.keymap = vr_config::Keymap::load(Some(&user)).0;
     let screen = lines(&mut app, 120, 40).join("\n");
     assert!(
@@ -1040,9 +1036,8 @@ fn a_leap_month_is_marked() {
     // The first day of 2023's leap month (Vietnam: tháng 2 nhuận Quý Mão).
     let leap = (1..=120)
         .map(|n| {
-            let (y, m, d) = crate::time::civil_from_days(
-                crate::time::days_from_civil(2023, 1, 1) + n,
-            );
+            let (y, m, d) =
+                crate::time::civil_from_days(crate::time::days_from_civil(2023, 1, 1) + n);
             (y as i32, m as u32, d as u32)
         })
         .find(|&(y, m, d)| {
@@ -2517,7 +2512,6 @@ fn w1_the_strip_drops_from_the_bottom_in_page_order_and_keeps_the_ngay_label() {
     assert_eq!(widest, order.len(), "a tall strip shows every part");
     set_today(TEST_TODAY);
 }
-
 
 // ---- W1 QC: independent checks of the calendar card. ----
 

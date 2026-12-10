@@ -604,15 +604,11 @@ fn run_without_enter_or_with_esc_starts_nothing() {
 #[test]
 fn run_refuses_control_characters() {
     let (_d, mut app) = sh_app();
-    for name in ["run"] {
-        let c = SLASH_COMMANDS.iter().find(|c| c.name == name).unwrap();
-        assert_eq!(
-            (c.run)(&mut app, "echo a\necho b"),
-            Err(format!(
-                "/{name}: the text must be one line without control characters"
-            ))
-        );
-    }
+    let c = SLASH_COMMANDS.iter().find(|c| c.name == "run").unwrap();
+    assert_eq!(
+        (c.run)(&mut app, "echo a\necho b"),
+        Err("/run: the text must be one line without control characters".to_string())
+    );
     assert!(app.terminal.tabs.is_empty());
 }
 

@@ -150,9 +150,7 @@ pub(crate) fn server_picker(app: &mut App, place: PlaceId, why: PickFor) -> bool
         .map(Path::to_path_buf);
     let start = start_dir(&home, active.as_deref());
     let title = match why {
-        PickFor::AddFolder(_) => {
-            app.tf("rconnect.add_picker_title", &[("target", &target)])
-        }
+        PickFor::AddFolder(_) => app.tf("rconnect.add_picker_title", &[("target", &target)]),
         _ => app.tf("rconnect.picker_title", &[("target", &target)]),
     };
     let reader: Reader = Arc::new(move |dir: &Path| crate::remote::browse(&fs, dir));

@@ -880,8 +880,7 @@ pub fn set_position(app: &mut App, to: TerminalPosition) {
 /// The panel goes on the right in an editor column `width` cells wide (the setting, unless the
 /// column is too narrow).
 pub fn right_in(app: &App, width: u16) -> bool {
-    app.terminal.position == TerminalPosition::Right
-        && crate::ui::layout::right_fits(width)
+    app.terminal.position == TerminalPosition::Right && crate::ui::layout::right_fits(width)
 }
 
 /// The panel is (or, shown, would be) on the right at the last frame's size. The tab bar spans

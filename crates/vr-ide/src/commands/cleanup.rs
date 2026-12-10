@@ -1137,8 +1137,7 @@ fn summary(lang: Lang, view: &View, log: &std::path::Path) -> (String, bool) {
 /// below `cleanup.disk_floor_gb` (02_plan-cleanup.md §3). Windows without a state folder (tests)
 /// keep quiet, like the engine.
 fn floor_notice(app: &mut App) {
-    if app.cleanup_ui.floor_noticed || app.state_dir.is_none() || !app.active_place().is_local()
-    {
+    if app.cleanup_ui.floor_noticed || app.state_dir.is_none() || !app.active_place().is_local() {
         return;
     }
     let Some(free) = app.monitor.reading.disk.as_ref().map(|d| d.free) else {

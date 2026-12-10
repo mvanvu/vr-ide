@@ -180,10 +180,7 @@ fn place_far_caller_guards_hold_in_a_remote_window() {
     assert_eq!(app.workspace.paths(), before);
     assert!(notices(&app).contains(&refused("Opening a recent workspace")));
 
-    let state = app
-        .state_dir
-        .clone()
-        .unwrap_or_else(vr_config::state_dir);
+    let state = app.state_dir.clone().unwrap_or_else(vr_config::state_dir);
     let accounts = state.join("accounts");
     std::fs::create_dir_all(&accounts).unwrap();
     vr_core::private::protect(&accounts);

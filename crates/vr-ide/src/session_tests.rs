@@ -15,10 +15,7 @@ use crate::commands::terminal::TermRole;
 use crate::places::PlaceId;
 use crate::remote_connect_tests::{Fake, Script};
 use crate::remote_connect_wiring_tests::{run_until, world};
-use crate::session::{
-    self, BAD_FILE, RemoteSection, SESSION_FILE, Session, SshSection,
-    TabState,
-};
+use crate::session::{self, BAD_FILE, RemoteSection, SESSION_FILE, Session, SshSection, TabState};
 use crate::workspace::Workspace;
 
 struct Tree {

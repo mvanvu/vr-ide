@@ -1545,7 +1545,7 @@ fn a_partial_failure_warns_and_every_shown_text_is_sanitized() {
     std::fs::write(&bad, "a file").unwrap();
     let before = app.notices.len();
     answer(&mut app, &bad, 0);
-    let n = app.notices.iter().nth(before).expect("a warning");
+    let n = app.notices.get(before).expect("a warning");
     assert_eq!(n.level, NoticeLevel::Warning);
     assert!(!n.text.contains('\x1b'), "{:?}", n.text);
 }

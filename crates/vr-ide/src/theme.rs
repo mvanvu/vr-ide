@@ -105,7 +105,6 @@ impl Theme {
             .unwrap_or_else(Self::dark)
     }
 
-
     /// Style of a syntax class (M4). Foreground and modifiers only: it is drawn over the text
     /// background, the selection and find matches, which keep their own background.
     pub fn syntax(&self, capture: Capture) -> Style {
