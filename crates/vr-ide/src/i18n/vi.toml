@@ -1148,6 +1148,14 @@ recovery_kept = "{target}: các bản khôi phục của nó được giữ lạ
 helper_stays = "{target}: chương trình trợ giúp vr-ide cài trên máy chủ vẫn ở lại đó (vr-ide không kết nối)"
 helper_shared = "{target}: chương trình trợ giúp vẫn ở lại máy chủ, {other} đang dùng nó"
 
-[team_data]
-removed = "Đã xoá dữ liệu ai-dev-team của các bản vr-ide trước (đội AI giờ là plugin Claude ai-dev-team): {paths}"
-failed = "Chưa xoá hết dữ liệu ai-dev-team của các bản vr-ide trước ({error}); vr-ide sẽ thử lại ở lần khởi động sau"
+[upgrade_cleanup]
+team_removed = "Đã xoá dữ liệu ai-dev-team của các bản vr-ide trước (đội AI giờ là plugin Claude ai-dev-team): {paths}"
+team_failed = "Chưa xoá hết dữ liệu ai-dev-team của các bản vr-ide trước ({error}); vr-ide sẽ thử lại ở lần khởi động sau"
+ask_title = "Dữ liệu công cụ AI của các bản vr-ide trước"
+ask_message = "vr-ide không còn công cụ AI. Các bản trước để lại dữ liệu trong thư mục trạng thái riêng của vr-ide: {paths}. Xoá chúng? Thứ gì một claude do bản vr-ide cũ khởi chạy vẫn đang dùng sẽ được giữ đến khi nó kết thúc. Lịch sử hội thoại trong ~/.claude và ~/.codex không bị động tới. Giữ lại: vr-ide sẽ hỏi lại sau lần cập nhật tới."
+remove = "Xoá"
+keep = "Giữ lại"
+ai_removed = "Đã xoá dữ liệu công cụ AI của các bản vr-ide trước: {paths}"
+ai_skipped = "Tạm giữ lại vì vẫn đang được dùng: {paths}; vr-ide sẽ xoá chúng ở lần khởi động sau khi chúng rảnh"
+ai_failed = "Chưa xoá hết dữ liệu công cụ AI của các bản vr-ide trước ({error}); vr-ide sẽ thử lại ở lần khởi động sau"
+answer_failed = "Không lưu được câu trả lời về dữ liệu công cụ AI ({error}); vr-ide sẽ hỏi lại ở lần khởi động sau"

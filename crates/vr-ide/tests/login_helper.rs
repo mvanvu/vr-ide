@@ -1,7 +1,7 @@
-//! End-to-end: the real binary under the name of a login launcher an earlier version set as
-//! claude's `$BROWSER` (the login window is gone, D64), on temp folders only. Every run here
-//! has no display (`DISPLAY` / `WAYLAND_DISPLAY` removed) and a stand-in `xdg-open`: no browser
-//! can open.
+//! End-to-end: the real binary under the name of a login launcher an older version set as
+//! claude's `$BROWSER` (D-NOAI-1), on temp folders only. Under that name, with any arguments,
+//! it exits 0 at once and silently: no opener runs, nothing is written, the editor never
+//! starts. Every run has no display and a stand-in `xdg-open` that records being called.
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -11,7 +11,7 @@ const START: &str = "https://claude.com/cai/oauth/authorize?code=true&client_id=
 struct Fx {
     tmp: tempfile::TempDir,
     state: PathBuf,
-    /// What the stand-in opener was called with.
+    /// Written by the stand-in opener when it is called.
     opened: PathBuf,
 }
 
@@ -24,7 +24,7 @@ fn fx() -> Fx {
     for opener in ["xdg-open", "open"] {
         let p = bin.join(opener);
         let text = format!(
-            "#!/bin/sh\nprintf 'ARG=%s\\n' \"$@\" > '{0}'\nprintf 'BROWSER=%s\\n' \"${{BROWSER-unset}}\" >> '{0}'\nexit 7\n",
+            "#!/bin/sh\nprintf 'ARG=%s\\n' \"$@\" > '{}'\nexit 7\n",
             opened.display()
         );
         std::fs::write(&p, text).unwrap();
@@ -50,7 +50,6 @@ fn run(f: &Fx, program: &Path, args: &[&str]) -> Output {
         .env("HOME", f.tmp.path())
         .env("VR_IDE_STATE_DIR", &f.state)
         .env("PATH", path)
-        // As claude's children inherit it.
         .env("BROWSER", launcher(f, "vr-ide-login.claude.work"))
         .env_remove("DISPLAY")
         .env_remove("WAYLAND_DISPLAY")
@@ -61,84 +60,34 @@ fn run(f: &Fx, program: &Path, args: &[&str]) -> Output {
         .unwrap()
 }
 
-fn text(out: &Output) -> String {
-    format!(
-        "{}{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    )
-}
-
-/// D6: what is not a claude login goes to the system opener unchanged, as one argument, with
-/// `BROWSER` removed (the opener cannot come back to the launcher); the exit code is its own.
 #[test]
-fn launcher_hands_other_urls_to_the_system_opener() {
-    let f = fx();
-    let link = launcher(&f, "vr-ide-login.claude.work");
-    for target in [
-        "https://example.com/a?b=c d&e",
-        "http://localhost:3000/",
-        "https://claude.ai/upgrade",
-        "/tmp/report.html",
-    ] {
-        let out = run(&f, &link, &[target]);
-        assert_eq!(out.status.code(), Some(7), "{target}: {}", text(&out));
-        assert_eq!(
-            std::fs::read_to_string(&f.opened).unwrap(),
-            format!("ARG={target}\nBROWSER=unset\n"),
-            "{target}"
-        );
-        assert!(out.stdout.is_empty(), "never the editor");
-    }
-    assert!(!f.state.join("ai-login/claude-work").exists());
-}
-
-/// D64: a claude login reaching an old launcher goes to the system opener like any other URL,
-/// unchanged and as one argument; no login data is created and the editor never starts.
-#[test]
-fn launcher_hands_a_login_to_the_system_opener() {
-    let f = fx();
-    let link = launcher(&f, "vr-ide-login.claude.work");
-    let out = run(&f, &link, &[START]);
-    assert_eq!(out.status.code(), Some(7), "{}", text(&out));
-    assert_eq!(
-        std::fs::read_to_string(&f.opened).unwrap(),
-        format!("ARG={START}\nBROWSER=unset\n")
-    );
-    assert!(out.stdout.is_empty(), "never the editor");
-    assert!(!f.state.join("ai-login/claude-work").exists());
-    assert!(!f.state.join("ai-login/claude-work.lock").exists());
-}
-
-/// An argument that starts with `-` would be read by a real `xdg-open` as an option.
-#[test]
-fn launcher_never_passes_an_option_to_the_opener() {
-    let f = fx();
-    let link = launcher(&f, "vr-ide-login.claude.work");
-    for target in ["--help", "-oProxyCommand=x", "-https://x/--version"] {
-        let out = run(&f, &link, &[target]);
-        assert_eq!(out.status.code(), Some(1), "{target}: {}", text(&out));
-        assert!(!f.opened.exists(), "{target}: the opener was run");
-    }
-}
-
-/// Under a launcher name the editor never starts: any other form exits 2 at once.
-#[test]
-fn launcher_takes_exactly_one_argument() {
+fn a_launcher_name_exits_0_silently_with_any_arguments() {
     let f = fx();
     let work = launcher(&f, "vr-ide-login.claude.work");
     let codex = launcher(&f, "vr-ide-login.codex.work");
     let odd = launcher(&f, "vr-ide-login.claude.Work");
     for (program, args) in [
+        (&work, &[START][..]),
+        (&work, &["https://example.com/a?b=c d&e"][..]),
+        (&work, &["--help"][..]),
         (&work, &[][..]),
         (&work, &[START, "x"][..]),
         (&codex, &[START][..]),
         (&odd, &[START][..]),
     ] {
         let out = run(&f, program, args);
-        assert_eq!(out.status.code(), Some(2), "{args:?}: {}", text(&out));
-        assert!(out.stdout.is_empty(), "no screen was set up");
-        assert!(!text(&out).contains("SECRET"));
+        assert_eq!(out.status.code(), Some(0), "{args:?}");
+        assert!(
+            out.stdout.is_empty() && out.stderr.is_empty(),
+            "{args:?}: {}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
-    assert!(!f.opened.exists());
+    assert!(!f.opened.exists(), "no opener ran");
+    assert!(!f.state.join("ai-login/claude-work").exists());
+    assert!(
+        !f.state.join("recovery").exists(),
+        "the editor never started"
+    );
 }

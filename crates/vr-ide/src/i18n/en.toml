@@ -1154,6 +1154,14 @@ recovery_kept = "{target}: its recovery copies were kept, {other} may use them"
 helper_stays = "{target}: the helper vr-ide installed on the server stays there (vr-ide was not connected)"
 helper_shared = "{target}: the helper stays on the server, {other} uses it"
 
-[team_data]
-removed = "Removed the ai-dev-team data of earlier vr-ide versions (the AI team is now the ai-dev-team Claude plugin): {paths}"
-failed = "The ai-dev-team data of earlier vr-ide versions was not all removed ({error}); vr-ide tries again at the next start"
+[upgrade_cleanup]
+team_removed = "Removed the ai-dev-team data of earlier vr-ide versions (the AI team is now the ai-dev-team Claude plugin): {paths}"
+team_failed = "The ai-dev-team data of earlier vr-ide versions was not all removed ({error}); vr-ide tries again at the next start"
+ask_title = "AI tools data of earlier vr-ide versions"
+ask_message = "vr-ide no longer has AI tools. Earlier versions left their data in vr-ide's own state folder: {paths}. Remove it? Anything a claude started by an older vr-ide still uses is kept until it ends. Your conversation history in ~/.claude and ~/.codex is not touched. Keep: vr-ide asks again after its next update."
+remove = "Remove"
+keep = "Keep"
+ai_removed = "Removed the AI tools data of earlier vr-ide versions: {paths}"
+ai_skipped = "Kept for now, still in use: {paths}; vr-ide removes them at a later start once they are free"
+ai_failed = "The AI tools data of earlier vr-ide versions was not all removed ({error}); vr-ide tries again at the next start"
+answer_failed = "Could not remember the answer about the AI tools data ({error}); vr-ide asks again at the next start"

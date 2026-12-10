@@ -316,8 +316,8 @@ pub fn background_pass(app: &mut App, now: Instant) {
     if crate::ai::login_path_notice(app) {
         app.dirty = true;
     }
-    // The start's removal of older versions' team data answered (D-WS2-47).
-    if crate::team_data::tick(app) {
+    // The start's removal of what older versions left answered, or its question is due.
+    if crate::legacy::tick(app) {
         app.dirty = true;
     }
     // A session that lost a workspace root restarts at its idle point (P4-6).
