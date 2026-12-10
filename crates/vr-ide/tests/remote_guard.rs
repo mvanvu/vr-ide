@@ -77,8 +77,11 @@ const ALLOWED_PROGRAMS: &[&str] = &["ssh", "curl"];
 /// server that landed on this disk, which only this check sees in [`Layout::Home`] (review R35
 /// F2).
 const OWN_STATE: &[&str] = &[
-    // The recent remote rows a remote window keeps (ssh/remote_recent.rs).
+    // The recent remote rows a remote window keeps (ssh/remote_recent.rs), and the lock every
+    // change of them holds (ssh/recent.rs `with_lock`); its temp file is renamed away before
+    // any snapshot.
     "remote-recent",
+    "remote-recent.lock",
     // session.toml, the recent workspaces and the recent files (vr-ide's own state).
     "session.toml",
     "recent.toml",
