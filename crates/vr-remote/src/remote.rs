@@ -76,7 +76,6 @@ impl HostInfo {
             | Response::FileListDone { .. }
             | Response::GitDone { .. }
             | Response::Probes(..)
-            | Response::Found(..)
             | Response::PtyExit { .. } => None,
         }
     }

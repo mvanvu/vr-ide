@@ -235,7 +235,7 @@ impl Syntax {
         }
     }
 
-    /// A highlighter for a text that is no document (a side of an AI diff), in the language
+    /// A highlighter for a text that is no document (for example a diff side), in the language
     /// the name `path` has; `None` for plain text. Its spans come through [`Syntax::spans_of`];
     /// dropping it stops its worker.
     pub fn standalone(&self, path: &Path, text: &str, max_bytes: u64) -> Option<Highlighter> {

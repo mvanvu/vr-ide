@@ -344,7 +344,7 @@ fn ssh_destination_completes_config_hosts_and_recent_targets() {
     assert_eq!(phase(app), None);
 }
 
-// ---- /run, /ai ------------------------------------------------------------------------------
+// ---- /run ----------------------------------------------------------------------------------------
 
 #[test]
 fn run_completes_file_arguments_not_the_program() {
@@ -356,105 +356,6 @@ fn run_completes_file_arguments_not_the_program() {
     crate::slash_tests::set(app, "/run REA");
     key(app, KeyCode::Tab);
     assert_eq!(input(app), "/run REA", "the first word is the program");
-}
-
-#[test]
-fn ai_completes_tool_names() {
-    let mut f = Fx::new("vr-ide");
-    let app = &mut f.app;
-    slash(app, "/ai cl");
-    key(app, KeyCode::Tab);
-    assert_eq!(input(app), "/ai claude ");
-    crate::slash_tests::set(app, "/ai ");
-    key(app, KeyCode::Tab);
-    let names: Vec<String> = app
-        .settings
-        .ai_tools
-        .iter()
-        .map(|t| t.name.clone())
-        .collect();
-    assert!(names.len() > 1, "{names:?}");
-    let mut want = names.clone();
-    // FR-1 M4: the subcommands follow the tool names.
-    want.extend(["usage", "autoswitch", "rename"].map(String::from));
-    assert_eq!(
-        titles(app),
-        want,
-        "the ai_tools setting, in order, then the subcommands"
-    );
-    assert_eq!(completion::ai_tool_names(app), names);
-    for (typed, done) in [
-        ("/ai us", "/ai usage"),
-        ("/ai au", "/ai autoswitch "),
-        ("/ai re", "/ai rename "),
-    ] {
-        crate::slash_tests::set(app, typed);
-        key(app, KeyCode::Tab);
-        assert_eq!(input(app), done, "{typed}");
-    }
-}
-
-#[test]
-fn ai_completes_the_names_of_the_ai_tools_setting() {
-    let mut f = Fx::new("vr-ide");
-    let mut agent = f.app.settings.ai_tools[0].clone();
-    agent.name = "cursor-agent".to_string();
-    f.app.settings.ai_tools.push(agent);
-    let app = &mut f.app;
-    slash(app, "/ai cu");
-    key(app, KeyCode::Tab);
-    assert_eq!(input(app), "/ai cursor-agent ");
-}
-
-/// `/ai <tool> @` completes that tool's accounts, never `@default` (D63: `/ai` refuses it); a
-/// tool without accounts and a third word complete nothing (D11).
-#[test]
-fn ai_completes_the_accounts_of_the_tool() {
-    let mut f = Fx::new("vr-ide");
-    let state = tempfile::tempdir().unwrap();
-    crate::ai::accounts::create(state.path(), "claude", "work").unwrap();
-    crate::ai::accounts::create(state.path(), "claude", "alt").unwrap();
-    crate::ai::accounts::create(state.path(), "codex", "cx").unwrap();
-    f.app.ai.state_dir = Some(state.path().to_path_buf());
-    let app = &mut f.app;
-    slash(app, "/ai claude @w");
-    key(app, KeyCode::Tab);
-    assert_eq!(input(app), "/ai claude @work");
-    crate::slash_tests::set(app, "/ai claude ");
-    key(app, KeyCode::Tab);
-    key(app, KeyCode::Tab);
-    assert_eq!(titles(app), ["@alt", "@work"]);
-    crate::slash_tests::set(app, "/ai codex @");
-    key(app, KeyCode::Tab);
-    assert_eq!(input(app), "/ai codex @cx", "the one account, no default");
-    for none in [
-        "/ai claude @d",
-        "/ai gemini @",
-        "/ai claude @work x",
-        "/ai claude w",
-    ] {
-        crate::slash_tests::set(app, none);
-        key(app, KeyCode::Tab);
-        assert_eq!(input(app), none, "{none}");
-    }
-}
-
-/// `/ai autoswitch ` completes `on` and `off`; a third word completes nothing.
-#[test]
-fn ai_autoswitch_completes_on_and_off() {
-    let mut f = Fx::new("vr-ide");
-    let app = &mut f.app;
-    slash(app, "/ai autoswitch of");
-    key(app, KeyCode::Tab);
-    assert_eq!(input(app), "/ai autoswitch off");
-    crate::slash_tests::set(app, "/ai autoswitch ");
-    key(app, KeyCode::Tab);
-    key(app, KeyCode::Tab);
-    assert_eq!(titles(app), ["on", "off"]);
-    let none = "/ai autoswitch on x";
-    crate::slash_tests::set(app, none);
-    key(app, KeyCode::Tab);
-    assert_eq!(input(app), none);
 }
 
 #[test]
@@ -571,12 +472,13 @@ fn a_completed_destination_gets_a_space_and_shows_what_runs() {
 fn sec16_path_completion_never_lists_an_account_folder() {
     let mut f = Fx::new("vr-ide");
     let state = tempfile::tempdir().unwrap();
-    crate::ai::accounts::create(state.path(), "claude", "work").unwrap();
-    let work = crate::ai::accounts::path_of(state.path(), "work").unwrap();
+    let work = state.path().join("accounts/work");
+    std::fs::create_dir_all(&work).unwrap();
+    vr_core::private::protect(&state.path().join("accounts"));
     std::fs::write(work.join(".credentials.json"), "").unwrap();
     std::fs::write(work.join("token"), "").unwrap();
     std::fs::create_dir(state.path().join("otherdir")).unwrap();
-    f.app.ai.state_dir = Some(state.path().to_path_buf());
+    f.app.state_dir = Some(state.path().to_path_buf());
     let app = &mut f.app;
     let s = state.path().display().to_string();
     slash(app, "/open");
@@ -615,9 +517,10 @@ fn sec16_path_completion_never_lists_an_account_folder() {
 fn sec16_the_accounts_folder_itself_is_never_listed() {
     let mut f = Fx::new("vr-ide");
     let state = tempfile::tempdir().unwrap();
-    crate::ai::accounts::create(state.path(), "claude", "work").unwrap();
-    crate::ai::accounts::create(state.path(), "claude", "other").unwrap();
-    f.app.ai.state_dir = Some(state.path().to_path_buf());
+    std::fs::create_dir_all(state.path().join("accounts/work")).unwrap();
+    std::fs::create_dir_all(state.path().join("accounts/other")).unwrap();
+    vr_core::private::protect(&state.path().join("accounts"));
+    f.app.state_dir = Some(state.path().to_path_buf());
     let app = &mut f.app;
     let s = state.path().display().to_string();
     for cmd in ["/ws add", "/open", "/ssh -i", "/run x"] {

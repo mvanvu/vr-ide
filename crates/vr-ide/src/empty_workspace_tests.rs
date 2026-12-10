@@ -81,10 +81,9 @@ fn notices(app: &App) -> Vec<String> {
     app.notices.iter().map(|n| n.text.clone()).collect()
 }
 
-/// Ends what a test started: terminals and agents.
+/// Ends what a test started: terminals.
 fn close(mut app: App) {
     crate::commands::terminal::shutdown(&mut app);
-    crate::ai::shutdown(&mut app);
 }
 
 fn folder(base: &Path, name: &str) -> PathBuf {
@@ -346,17 +345,18 @@ fn a_refused_pick_is_reported_and_changes_nothing() {
     assert!(n.iter().any(|t| t.starts_with("Add workspace:")), "{n:?}");
 }
 
-/// The AI accounts folder (and anything under it) is never added as a workspace, even when
+/// A private folder (and anything under it) is never added as a workspace, even when
 /// its path is typed and picked: the picker refuses to list it, the pick is refused too.
 #[test]
 fn a_pick_at_or_under_the_accounts_folder_is_refused() {
     let d = tempfile::tempdir().unwrap();
     let state = d.path().join("state");
-    let accounts = crate::ai::accounts::accounts_dir(&state);
+    let accounts = state.join("accounts");
     std::fs::create_dir_all(accounts.join("work")).unwrap();
+    vr_core::private::protect(&accounts);
     for target in [accounts.clone(), accounts.join("work")] {
         let mut app = empty_app();
-        app.ai.state_dir = Some(state.clone());
+        app.state_dir = Some(state.clone());
         press(&mut app, KeyCode::F(1), KeyModifiers::SHIFT);
         app.handle_paste(&target.display().to_string());
         press(&mut app, KeyCode::Char('o'), KeyModifiers::CONTROL);
@@ -540,8 +540,6 @@ fn features_that_need_a_folder_say_so_once() {
                 app.run_command("search.project", CmdArgs::None);
             }),
         ),
-        // AI starts without a folder offer `+ Add folder…` instead (T2, AC-5):
-        // ai_folder_tests::zero_folders_offer_only_add_folder_and_start_in_the_folder_added.
         (
             "replace in project",
             Box::new(|app: &mut App| {
@@ -558,7 +556,6 @@ fn features_that_need_a_folder_say_so_once() {
             .filter(|n| n.contains(NO_FOLDER))
             .collect();
         assert_eq!(said.len(), 1, "{what}: {:?}", notices(&app));
-        assert!(app.ai.sessions.is_empty(), "{what}");
         assert!(app.terminal.tabs.is_empty(), "{what}");
         close(app);
     }
@@ -700,7 +697,7 @@ fn needs_folder_says_so_once_only_without_a_folder() {
     app.add_root_checked(&folder(tmp.path(), "proj"))
         .unwrap()
         .unwrap();
-    assert!(!app.needs_folder("AI"));
+    assert!(!app.needs_folder("Search in Project"));
     assert!(notices(&app).iter().all(|n| !n.contains(NO_FOLDER)));
     close(app);
 }

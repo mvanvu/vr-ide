@@ -5,9 +5,12 @@
 //! the UI thread: the [`Terminal`] is attached at once to a pair of local pipes and a
 //! [`Deferred`] control, and a start thread asks the server. Once the program runs, the thread
 //! hands the control over to the link's and copies bytes between the link's pipes and the
-//! tab's (`std::io::copy`, spliced by the kernel). Typing during the start waits in the pipe; a
-//! close during the start ends the program as soon as it exists. A start the server refuses
-//! is written into the tab (sanitized) and ends it.
+//! tab's (`std::io::copy`, spliced by the kernel). The thread keeps no hold on the control while
+//! it copies, so the tab is its last owner: closing the tab drops the link's control, which
+//! cancels the stream, and the server ends the program (AC-R9) even when the tab's signals were
+//! lost. Typing during the start waits in the pipe; a close during the start ends the program
+//! as soon as it exists. A start the server refuses is written into the tab (sanitized) and
+//! ends it.
 
 use std::ffi::OsString;
 use std::io::{PipeReader, PipeWriter, Write};
@@ -42,8 +45,6 @@ pub(crate) struct Start {
     pub notify: Notify,
     /// The interface language for a refusal written into the tab.
     pub lang: Lang,
-    /// An agent (R25): the refusal names the AI tool, not the shell.
-    pub agent: bool,
 }
 
 /// Why no tab was started.
@@ -59,25 +60,15 @@ pub(crate) fn start(remote: &Remote, s: Start) -> Result<Terminal, StartError> {
     if remote.state() != LinkState::Connected {
         return Err(StartError::NotConnected);
     }
-    let io = |e: std::io::Error| StartError::Term(TermError::Pty(e.to_string()));
-    let (out_r, out_w) = std::io::pipe().map_err(io)?;
-    let (in_r, in_w) = std::io::pipe().map_err(io)?;
-    let control = Arc::new(Deferred::default());
-    let term = Terminal::attach(
+    let (term, tab) = attach(
         AttachOptions {
             cols: s.cols,
             rows: s.rows,
             scrollback: s.scrollback,
         },
         s.extras,
-        PtyLink {
-            output: out_r.into(),
-            input: in_w.into(),
-            control: control.clone(),
-        },
         s.notify,
-    )
-    .map_err(StartError::Term)?;
+    )?;
     let req = PtyRequest {
         dir: s.dir,
         program: s.program,
@@ -89,29 +80,62 @@ pub(crate) fn start(remote: &Remote, s: Start) -> Result<Terminal, StartError> {
     };
     let remote = remote.clone();
     let lang = s.lang;
-    let agent = s.agent;
     let host = crate::ui::safe_text::sanitize(&remote.info().host);
     let started = std::thread::Builder::new()
         .name("vr-ide-remote-pty".into())
-        .spawn(move || run(&remote, req, &control, out_w, in_r, (lang, agent), &host));
+        .spawn(move || run(&remote, req, tab, lang, &host));
     // Without the thread the terminal is dropped here, which ends nothing on the server.
-    started.map_err(io)?;
+    started.map_err(io_error)?;
     Ok(term)
 }
 
-/// The start thread: asks the server, then carries the program's output to the tab.
-fn run(
-    remote: &Remote,
-    req: PtyRequest,
-    control: &Deferred,
-    mut out_w: PipeWriter,
+fn io_error(e: std::io::Error) -> StartError {
+    StartError::Term(TermError::Pty(e.to_string()))
+}
+
+/// What the start thread keeps of a tab: the far ends of its two pipes and its control.
+struct Tab {
+    control: Arc<Deferred>,
+    /// The program's output, read by the tab.
+    out_w: PipeWriter,
+    /// What is typed in the tab.
     in_r: PipeReader,
-    (lang, agent): (Lang, bool),
-    host: &str,
-) {
-    let (cols, rows) = (req.cols, req.rows);
-    let link = match remote.spawn_pty(req) {
-        Ok(link) => link,
+}
+
+/// Attaches a terminal to two fresh pipes and a [`Deferred`] control; the start thread gets
+/// the other ends.
+fn attach(
+    opts: AttachOptions,
+    extras: SpawnExtras,
+    notify: Notify,
+) -> Result<(Terminal, Tab), StartError> {
+    let (out_r, out_w) = std::io::pipe().map_err(io_error)?;
+    let (in_r, in_w) = std::io::pipe().map_err(io_error)?;
+    let control = Arc::new(Deferred::default());
+    let term = Terminal::attach(
+        opts,
+        extras,
+        PtyLink {
+            output: out_r.into(),
+            input: in_w.into(),
+            control: control.clone(),
+        },
+        notify,
+    )
+    .map_err(StartError::Term)?;
+    let tab = Tab {
+        control,
+        out_w,
+        in_r,
+    };
+    Ok((term, tab))
+}
+
+/// The start thread: asks the server, then carries the program's output to the tab.
+fn run(remote: &Remote, req: PtyRequest, mut tab: Tab, lang: Lang, host: &str) {
+    let started = (req.cols, req.rows);
+    match remote.spawn_pty(req) {
+        Ok(link) => carry(link, tab, started),
         Err(e) => {
             let status = match e {
                 RemoteError::Disconnected => TermStatus::ConnectionLost,
@@ -122,23 +146,29 @@ fn run(
                 reason.truncate(cut);
             }
             let args: [(&str, &dyn std::fmt::Display); 2] = [("host", &host), ("reason", &reason)];
-            let text = if agent {
-                crate::i18n::tf(lang, "remote_ai.start_failed", &args)
-            } else {
-                crate::i18n::tf(lang, "remote_term.start_failed", &args)
-            };
-            let _ = write!(out_w, "\r\n{text}\r\n");
-            control.end(status);
-            return;
+            let text = crate::i18n::tf(lang, "remote_term.start_failed", &args);
+            let _ = write!(tab.out_w, "\r\n{text}\r\n");
+            tab.control.end(status);
         }
-    };
+    }
+}
+
+/// The program runs: hands the tab's control over to `link`'s, then copies bytes between the
+/// link's pipes and the tab's until the program's output ends or the tab stops reading.
+fn carry(link: PtyLink, tab: Tab, started: (u16, u16)) {
     let PtyLink {
         output,
         input,
         control: inner,
     } = link;
-    if !control.hand_over(inner.clone(), (cols, rows)) {
-        // Closed while starting: dropping the link ends the program on the server.
+    let Tab {
+        control,
+        mut out_w,
+        in_r,
+    } = tab;
+    if !control.hand_over(inner, started) {
+        // Closed while starting: the link's control is dropped, which ends the program on the
+        // server.
         return;
     }
     let mut to_server = PipeWriter::from(input);
@@ -149,9 +179,12 @@ fn run(
             let _ = std::io::copy(&mut from_tab, &mut to_server);
         });
     if fed.is_err() {
-        inner.signal(PtySignal::Hup);
+        control.signal(PtySignal::Hup);
         return;
     }
+    // From here the tab owns the link's control alone: its close drops it at once (stream
+    // cancelled, the server's kill ladder), not at the program's next output or end.
+    drop(control);
     let mut from_server = PipeReader::from(output);
     let _ = std::io::copy(&mut from_server, &mut out_w);
 }
@@ -180,7 +213,7 @@ fn lock(m: &Mutex<State>) -> MutexGuard<'_, State> {
 
 impl Deferred {
     /// The program runs: from now on `inner` answers. False when the tab was closed while
-    /// starting (the caller drops the link, which ends the program).
+    /// starting (`inner` is dropped here, which ends the program).
     fn hand_over(&self, inner: Arc<dyn PtyControl>, started: (u16, u16)) -> bool {
         let mut st = lock(&self.st);
         if st.end.is_some() {
@@ -415,6 +448,157 @@ mod tests {
         let f = fake();
         assert!(!d.hand_over(f.clone(), (80, 24)), "the link is dropped");
         assert!(f.sigs.lock().unwrap().is_empty());
+    }
+
+    /// The control of a server PTY whose program never ends on its own and never answers a
+    /// signal (both are lost on the way). Its drop is the stream's cancel, after which the
+    /// server's kill ladder ends the program; the test hears of it once.
+    struct Silent {
+        sigs: Arc<Mutex<Vec<PtySignal>>>,
+        dropped: Mutex<std::sync::mpsc::Sender<()>>,
+    }
+
+    impl PtyControl for Silent {
+        fn resize(&self, _: u16, _: u16, _: u16, _: u16) -> Result<(), TermError> {
+            Ok(())
+        }
+        fn signal(&self, sig: PtySignal) -> bool {
+            self.sigs.lock().unwrap().push(sig);
+            true
+        }
+        fn foreground(&self) -> Option<Foreground> {
+            Some(Foreground {
+                shell: true,
+                pgid: 7,
+            })
+        }
+        fn pid(&self) -> Option<u32> {
+            Some(7)
+        }
+        fn wait(&self, timeout: Duration) -> Option<TermStatus> {
+            std::thread::sleep(timeout);
+            None
+        }
+    }
+
+    impl Drop for Silent {
+        fn drop(&mut self) {
+            let _ = self.dropped.lock().unwrap().send(());
+        }
+    }
+
+    /// The server's side of a started PTY: the link a start returns, the program's output end
+    /// (kept open: the program prints nothing) and its input end.
+    struct Server {
+        link: PtyLink,
+        out: PipeWriter,
+        _input: PipeReader,
+        sigs: Arc<Mutex<Vec<PtySignal>>>,
+        dropped: std::sync::mpsc::Receiver<()>,
+    }
+
+    fn server() -> Server {
+        let (out_r, out) = std::io::pipe().unwrap();
+        let (input, in_w) = std::io::pipe().unwrap();
+        let sigs = Arc::new(Mutex::new(Vec::new()));
+        let (tx, dropped) = std::sync::mpsc::channel();
+        let control = Arc::new(Silent {
+            sigs: sigs.clone(),
+            dropped: Mutex::new(tx),
+        });
+        Server {
+            link: PtyLink {
+                output: out_r.into(),
+                input: in_w.into(),
+                control,
+            },
+            out,
+            _input: input,
+            sigs,
+            dropped,
+        }
+    }
+
+    fn tab() -> (Terminal, Tab) {
+        let opts = AttachOptions {
+            cols: 80,
+            rows: 24,
+            scrollback: 100,
+        };
+        attach(opts, SpawnExtras::default(), Arc::new(|| {})).unwrap()
+    }
+
+    /// Waits up to five seconds for `done`.
+    fn within(mut done: impl FnMut() -> bool) -> bool {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            if done() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        done()
+    }
+
+    #[test]
+    fn remote_terminal_closing_the_tab_drops_the_link_control_when_its_signals_are_lost() {
+        let (term, tab) = tab();
+        let Server {
+            link,
+            mut out,
+            _input,
+            sigs,
+            dropped,
+        } = server();
+        let carrying = std::thread::spawn(move || carry(link, tab, (80, 24)));
+        assert!(within(|| term.pid() == Some(7)), "the program never ran");
+        assert!(
+            dropped.recv_timeout(Duration::from_millis(200)).is_err(),
+            "an open tab keeps its program"
+        );
+        // The tab closes; its hang-up and kill never reach the program.
+        drop(term);
+        assert_eq!(*sigs.lock().unwrap(), vec![PtySignal::Hup, PtySignal::Kill]);
+        assert!(
+            dropped.recv_timeout(Duration::from_secs(5)).is_ok(),
+            "closing the tab must drop the link's control (stream cancelled) while the program \
+             is silent"
+        );
+        // Output after the close ends the copy; nothing panics.
+        let _ = out.write_all(b"late output\r\n");
+        assert!(
+            within(|| carrying.is_finished()),
+            "the copy outlived its tab"
+        );
+        carrying.join().unwrap();
+        assert!(
+            matches!(
+                dropped.try_recv(),
+                Err(std::sync::mpsc::TryRecvError::Disconnected)
+            ),
+            "dropped once"
+        );
+    }
+
+    #[test]
+    fn remote_terminal_closed_while_starting_drops_the_link_without_signals() {
+        let (term, tab) = tab();
+        let Server {
+            link,
+            out: _out,
+            _input,
+            sigs,
+            dropped,
+        } = server();
+        // The tab closes while the server is still starting the program.
+        drop(term);
+        carry(link, tab, (80, 24));
+        assert!(dropped.try_recv().is_ok(), "the link's control is dropped");
+        assert!(sigs.lock().unwrap().is_empty());
+        assert!(matches!(
+            dropped.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Disconnected)
+        ));
     }
 
     #[test]

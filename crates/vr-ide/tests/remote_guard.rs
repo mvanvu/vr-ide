@@ -6,13 +6,13 @@
 //! and vr-fs `PlaceFs`'s mismatch trap is armed, so a path or document handed to another
 //! place's file system panics even where a caller would swallow the refusal. Every registered
 //! command, every slash command and every explorer action runs in such a window, plus a save,
-//! a terminal start and an AI start; afterwards:
+//! and a terminal start; afterwards:
 //! - no place mismatch was raised (on any thread: a panic hook records them),
 //! - the decoy is unchanged since the test started (paths, sizes, mtimes, content hashes),
 //! - no local program was started other than ssh / curl (every program name of the original
 //!   `PATH` and `SHELL` leads to a spy that logs its folder and arguments and exits, and the
 //!   process's children in `/proc`); the in-process helper's own programs (a server shell, the
-//!   server's claude) run beneath the server's file system root and are told apart by that,
+//!   server's shell) run beneath the server's file system root and are told apart by that,
 //! - nothing local reached the screen: decoy files and names carry `LOCAL-ONLY` (the decoy
 //!   folder itself is a link to a `LOCAL-ONLY-…` folder), and neither a frame nor a notice may
 //!   show it,
@@ -35,8 +35,8 @@
 //! never cleared, and [`Sweep::finish`] waits for the steps' threads to end before it checks
 //! once more.
 //!
-//! The trap and the environment are process-wide: every test takes [`LOCK`] first, and sets the
-//! environment under it.
+//! The trap and the environment are process-wide: every test takes [`LOCK`] first ([`serial`]),
+//! and sets the environment under it.
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashSet};
@@ -174,6 +174,43 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Thread ids of this binary's test threads that are waiting for [`LOCK`] or hold it
+/// ([`serial`]). libtest runs each test on a thread of its own and starts a queued test's
+/// thread only when another test ends, so under load that thread can appear while the next
+/// test's step runs; it then waits for [`LOCK`] past any bound. It is no window's: [`threads`]
+/// leaves these ids out. Only a thread that ran [`serial`] is in it (never one of the product's,
+/// whatever its name), and only while it is alive, so an id is never reused meanwhile.
+static TEST_THREADS: Mutex<Vec<OsString>> = Mutex::new(Vec::new());
+
+/// The calling thread's id, as `/proc/self/task` names it.
+fn own_tid() -> OsString {
+    let link = std::fs::read_link("/proc/thread-self").expect("/proc/thread-self");
+    link.file_name().expect("a thread id").to_os_string()
+}
+
+/// [`LOCK`], taken by every test first; the test's thread is listed in [`TEST_THREADS`] from
+/// before it waits until just before it releases the lock.
+struct Serial {
+    tid: OsString,
+    _lock: MutexGuard<'static, ()>,
+}
+
+impl Drop for Serial {
+    // Runs before the guard field is dropped: the id is gone before the next test holds LOCK.
+    fn drop(&mut self) {
+        lock(&TEST_THREADS).retain(|t| *t != self.tid);
+    }
+}
+
+fn serial() -> Serial {
+    let tid = own_tid();
+    lock(&TEST_THREADS).push(tid.clone());
+    Serial {
+        tid,
+        _lock: lock(&LOCK),
+    }
+}
+
 /// Records every place mismatch (`PlaceFs`'s trap), on whichever thread it panics.
 fn record_violations() {
     HOOK.call_once(|| {
@@ -299,28 +336,84 @@ fn children() -> Vec<(String, String)> {
 /// [`children`] read from `tasks` (a `/proc/<pid>/task` folder). Fails closed: a kernel without
 /// the `children` files (CONFIG_PROC_CHILDREN) panics instead of reporting no child.
 fn children_at(tasks: &Path) -> Vec<(String, String)> {
-    let mut out = Vec::new();
+    children_within(tasks, ANSWER)
+}
+
+/// [`children_at`], waiting up to `exec_wait` (one bound for the whole read) for each child that
+/// is still between fork and exec ([`not_execed`]). The in-process server's programs are this
+/// process's children, and until such a child execs it shows this process's own command line and
+/// folder (the server's start folder is entered in the child just before exec), so a program
+/// meant to run beneath the server root would be judged as this binary in this folder. A child
+/// that has not exec'd at the bound is reported as it stands (fail closed: this binary is no
+/// allowed program, and this folder is no server folder).
+///
+/// A running child inside its exec shows no command line at all for a moment (the kernel shows
+/// none until the new image's arguments are set up): it is read again too, and one still
+/// without a command line at the bound is reported by its program file, never as an empty
+/// command line (which the checks skip as an exited child). Every `children` file is read
+/// before any wait: a child whose starting thread ends moves to another thread's file, and a
+/// read spread over a wait could miss it.
+fn children_within(tasks: &Path, exec_wait: Duration) -> Vec<(String, String)> {
+    let until = Instant::now() + exec_wait;
     let list = std::fs::read_dir(tasks)
         .unwrap_or_else(|e| panic!("children: cannot list {}: {e}", tasks.display()));
+    let mut pids = Vec::new();
     for t in list.flatten() {
         let file = t.path().join("children");
-        let pids = match std::fs::read_to_string(&file) {
-            Ok(s) => s,
+        match std::fs::read_to_string(&file) {
+            Ok(s) => pids.extend(s.split_whitespace().map(str::to_string)),
             // The thread ended between the listing and the read.
             Err(_) if !t.path().exists() => continue,
             Err(e) => panic!("children: cannot read {}: {e}", file.display()),
-        };
-        for pid in pids.split_whitespace() {
-            let cmd = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
-            let argv: Vec<String> = cmd
-                .split(|b| *b == 0)
-                .filter(|a| !a.is_empty())
-                .map(|a| String::from_utf8_lossy(a).into_owned())
-                .collect();
-            out.push((pid.to_string(), argv.join(" ")));
         }
     }
+    let argv_of = |cmd: &[u8]| -> String {
+        let argv: Vec<String> = cmd
+            .split(|b| *b == 0)
+            .filter(|a| !a.is_empty())
+            .map(|a| String::from_utf8_lossy(a).into_owned())
+            .collect();
+        argv.join(" ")
+    };
+    let mut out = Vec::new();
+    for pid in pids {
+        let read = || std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+        let unsettled =
+            |cmd: &[u8]| not_execed(&pid, cmd) || (argv_of(cmd).is_empty() && !exited(&pid));
+        let mut cmd = read();
+        while unsettled(&cmd) && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(1));
+            cmd = read();
+        }
+        let mut argv = argv_of(&cmd);
+        if argv.is_empty() && !exited(&pid) {
+            argv = match std::fs::read_link(format!("/proc/{pid}/exe")) {
+                Ok(exe) => exe.display().to_string(),
+                Err(_) => format!("(a program without a command line, pid {pid})"),
+            };
+        }
+        out.push((pid, argv));
+    }
     out
+}
+
+/// The child `pid`, whose command line reads `cmd`, has not exec'd yet: it runs this binary's
+/// image (`/proc/<pid>/exe` is this binary's file) with this process's own command line, as a
+/// forked child does until its exec. A child that exits instead has an empty command line.
+fn not_execed(pid: &str, cmd: &[u8]) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    static OWN: OnceLock<Vec<u8>> = OnceLock::new();
+    let own = OWN.get_or_init(|| std::fs::read("/proc/self/cmdline").unwrap_or_default());
+    if cmd.is_empty() || cmd != own.as_slice() {
+        return false;
+    }
+    let file = |p: &str| std::fs::metadata(p).map(|m| (m.dev(), m.ino()));
+    match (file("/proc/self/exe"), file(&format!("/proc/{pid}/exe"))) {
+        (Ok(me), Ok(kid)) => me == kid,
+        // Gone meanwhile (the next read finds no command line) or unreadable: read it again;
+        // at the bound the caller reports it as it stands.
+        _ => true,
+    }
 }
 
 /// The child `pid` has ended: reaped (gone) or a zombie (its spy line, if any, is written).
@@ -332,6 +425,29 @@ fn exited(pid: &str) -> bool {
             .rsplit_once(") ")
             .is_some_and(|(_, rest)| rest.starts_with(['Z', 'X'])),
     }
+}
+
+/// Process `pid`'s run state (`/proc/<pid>/stat`), its wait channel and its blocked, ignored and
+/// pending signal masks, for a report.
+fn run_state(pid: &str) -> String {
+    let read = |f: &str| std::fs::read_to_string(format!("/proc/{pid}/{f}")).unwrap_or_default();
+    let stat = read("stat");
+    let state = stat
+        .rsplit_once(") ")
+        .map_or("?", |(_, rest)| &rest[..1.min(rest.len())]);
+    let status = read("status");
+    let masks: Vec<&str> = (status.lines())
+        .filter(|l| {
+            ["SigPnd", "ShdPnd", "SigBlk", "SigIgn"]
+                .iter()
+                .any(|k| l.starts_with(k))
+        })
+        .map(|l| l.split_whitespace().last().unwrap_or(""))
+        .collect();
+    format!(
+        "state {state} wchan {} sig pnd/shd/blk/ign {masks:?}",
+        read("wchan")
+    )
 }
 
 /// The `comm` of the process or thread folder `dir` (empty when it cannot be read).
@@ -376,10 +492,16 @@ fn thread_named(tid: &OsString, names: &[&str]) -> bool {
         .is_ok_and(|c| names.contains(&c.trim_end()))
 }
 
-/// Thread ids of this process now.
+/// Thread ids of this process now, but the test threads of [`TEST_THREADS`].
 fn threads() -> HashSet<OsString> {
+    let tests = lock(&TEST_THREADS).clone();
     std::fs::read_dir("/proc/self/task")
-        .map(|l| l.flatten().map(|e| e.file_name()).collect())
+        .map(|l| {
+            l.flatten()
+                .map(|e| e.file_name())
+                .filter(|t| !tests.contains(t))
+                .collect()
+        })
         .unwrap_or_default()
 }
 
@@ -822,10 +944,9 @@ fn typ(app: &mut App, text: &str) {
     }
 }
 
-/// Ends what a window started: terminals and agents.
+/// Ends what a window started: terminals.
 fn close(mut app: App) {
     vr_ide::commands::terminal::shutdown(&mut app);
-    vr_ide::ai::shutdown(&mut app);
 }
 
 fn notices(app: &App) -> Vec<String> {
@@ -1329,6 +1450,19 @@ impl<'a> Sweep<'a> {
         for p in pids.iter().filter(|p| !old_pids.contains(*p)) {
             let comm = comm_at(&format!("/proc/{p}"));
             wrong.push(format!("{label}: left running past the bound: {comm}/{p}"));
+        }
+        if !wrong.is_empty() {
+            // The server's own programs at this moment (no window runs): a kept session's
+            // program that never got its signal, ignores it, or is held in the kernel reads
+            // differently here.
+            for (pid, argv) in children() {
+                if !argv.is_empty() && !exited(&pid) && self.m.on_server(&cwd_of(&pid)) {
+                    wrong.push(format!(
+                        "{label}: (context) a server program still running: pid {pid} {}: {argv}",
+                        run_state(&pid)
+                    ));
+                }
+            }
         }
         self.outlived_threads
             .borrow_mut()
@@ -1839,27 +1973,8 @@ fn sweep_slash(sweep: &Sweep, inside: &str, tab: &Path) -> Vec<String> {
             wrong.extend(slash_line(sweep, c.name, &arg, tab));
         }
     }
-    // The rules that depend on the argument (review R35 F7): the AI account words are refused
-    // with their notice, naming a session is not.
-    for (arg, local) in AI_ARGS {
-        let rule = place_table::slash("ai", arg);
-        assert_eq!(
-            matches!(rule, Where::LocalOnly(_)),
-            local,
-            "/ai {arg}: {rule:?}"
-        );
-        wrong.extend(slash_line(sweep, "ai", arg, tab));
-    }
     wrong
 }
-
-/// `/ai` arguments whose rule depends on the word, and whether that rule is local-only.
-const AI_ARGS: [(&str, bool); 4] = [
-    ("usage", true),
-    ("autoswitch on", true),
-    ("claude @x", true),
-    ("rename x", false),
-];
 
 /// Representative arguments of a slash command: none, a path inside the folder (`inside`), a
 /// relative name, the first choice.
@@ -1974,7 +2089,7 @@ fn sweep_commands_mixed(sweep: &Sweep) -> Vec<String> {
 }
 
 /// S13a: every slash command typed in the command line of mixed windows with representative
-/// arguments ([`slash_args`]; [`AI_ARGS`] too), with the first SSH place and with LOCAL active.
+/// arguments ([`slash_args`]), with the first SSH place and with LOCAL active.
 fn sweep_slash_mixed(sweep: &Sweep) -> Vec<String> {
     sweep.reseed.set(true);
     let mut wrong = Vec::new();
@@ -1985,9 +2100,6 @@ fn sweep_slash_mixed(sweep: &Sweep) -> Vec<String> {
             for arg in slash_args(&c.arg, &inside) {
                 wrong.extend(slash_line_mixed(sweep, c.name, &arg, active));
             }
-        }
-        for (arg, _) in AI_ARGS {
-            wrong.extend(slash_line_mixed(sweep, "ai", arg, active));
         }
     }
     wrong
@@ -2175,7 +2287,7 @@ fn spawn_case(
 /// notice.
 #[test]
 fn remote_guard_sweep_every_registered_command() {
-    let _g = lock(&LOCK);
+    let _g = serial();
     let m = Machine::new(Layout::Plain);
     let host = Host::serving(&m);
     let sweep = Sweep::new(&m, &host);
@@ -2193,7 +2305,7 @@ fn remote_guard_sweep_every_registered_command() {
 /// AC-R17, SEC-R8: every slash command typed in the command line of the remote window.
 #[test]
 fn remote_guard_sweep_every_slash_command() {
-    let _g = lock(&LOCK);
+    let _g = serial();
     let m = Machine::new(Layout::Plain);
     let host = Host::serving(&m);
     let sweep = Sweep::new(&m, &host);
@@ -2208,7 +2320,7 @@ fn remote_guard_sweep_every_slash_command() {
 /// the decoy none.
 #[test]
 fn remote_guard_explorer_actions_reach_the_server_only() {
-    let _g = lock(&LOCK);
+    let _g = serial();
     let m = Machine::new(Layout::Plain);
     let host = Host::serving(&m);
     let sweep = Sweep::new(&m, &host);
@@ -2365,11 +2477,10 @@ fn remote_guard_explorer_actions_reach_the_server_only() {
 }
 
 /// AC-R17, SEC-R8: a save and a save as write the server's copy; a terminal and `/run` start a
-/// server shell in the server folder; an AI start runs the server's claude there with no local
-/// change capture. Nothing of it starts on this machine.
+/// server shell in the server folder. Nothing of it starts on this machine.
 #[test]
-fn remote_guard_save_terminal_and_ai_start_reach_the_server() {
-    let _g = lock(&LOCK);
+fn remote_guard_save_and_terminal_start_reach_the_server() {
+    let _g = serial();
     let m = Machine::new(Layout::Plain);
     let host = Host::serving(&m);
     let sweep = Sweep::new(&m, &host);
@@ -2447,32 +2558,6 @@ fn remote_guard_save_terminal_and_ai_start_reach_the_server() {
             notices(app)
         );
     }));
-    wrong.extend(sweep.step("AI start", None, &|app| {
-        app.run_command("ai.toggle", CmdArgs::None);
-        assert!(
-            settle(app, ANSWER, |a| a
-                .ai
-                .picker
-                .as_ref()
-                .is_some_and(|p| !p.rows.is_empty())),
-            "the server's tools: {:?}",
-            notices(app)
-        );
-        key(app, KeyCode::Enter);
-        key(app, KeyCode::Enter);
-        assert!(
-            settle(app, ANSWER, |a| !a.ai.sessions.is_empty()),
-            "a session: {:?}",
-            notices(app)
-        );
-        started("AI start", "claude", app);
-        let session = &app.ai.sessions[0];
-        assert!(session.tab.is_remote(), "a server PTY");
-        assert!(
-            session.changes.is_none(),
-            "no local change capture (ai/changes.rs is LOCAL_STATE)"
-        );
-    }));
     wrong.extend(sweep.finish());
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     assert_eq!(
@@ -2489,7 +2574,7 @@ fn remote_guard_save_terminal_and_ai_start_reach_the_server() {
 /// [`remote_guard_home_overlap_explorer_commands`].
 #[test]
 fn remote_guard_home_overlap_sweep() {
-    let _g = lock(&LOCK);
+    let _g = serial();
     let m = Machine::new(Layout::Home);
     let host = Host::serving(&m);
     let sweep = Sweep::new(&m, &host);
@@ -2542,7 +2627,7 @@ fn remote_guard_home_overlap_sweep() {
 /// the same paths stay as they were.
 #[test]
 fn remote_guard_home_overlap_explorer_commands() {
-    let _g = lock(&LOCK);
+    let _g = serial();
     let m = Machine::new(Layout::Home);
     let host = Host::serving(&m);
     let sweep = Sweep::new(&m, &host);
@@ -2585,8 +2670,8 @@ fn remote_guard_home_overlap_explorer_commands() {
 }
 
 /// AC-R20, SEC-R9, SEC-S5 (rider of R25's QC): a `--session` window that holds an SSH place
-/// with the server folder, a tab, an expanded folder, a server terminal and a server AI
-/// session saves session.toml with `roots`, tabs, expanded folders, terminal and AI folders
+/// with the server folder, a tab, an expanded folder and a server terminal
+/// saves session.toml with `roots`, tabs, expanded folders and terminal folders
 /// empty, and the server paths nowhere but in the place's own `[[ssh]]` entry. The recent files
 /// hold nothing of it. Started again, the session opens no folder and nothing local, and
 /// connects nothing. The `[[ssh]]` entry, the restored disconnected section and the recent
@@ -2607,7 +2692,7 @@ fn remote_guard_session_saves_the_server_folder_in_remote() {
 
 /// The session case; `remote_rows` adds the `[[ssh]]`, section and recent-row checks (S11).
 fn session_case(remote_rows: bool) {
-    let _g = lock(&LOCK);
+    let _g = serial();
     let m = Machine::new(Layout::Plain);
     let host = Host::serving(&m);
     let sweep = Sweep::new(&m, &host);
@@ -2630,20 +2715,12 @@ fn session_case(remote_rows: bool) {
             expand(app, &r.join("src"));
             app.run_command("terminal.new", CmdArgs::None);
             assert!(settle(app, ANSWER, |a| !a.terminal.tabs.is_empty()));
-            app.run_command("ai.toggle", CmdArgs::None);
-            settle(app, ANSWER, |a| {
-                a.ai.picker.as_ref().is_some_and(|p| !p.rows.is_empty())
-            });
-            key(app, KeyCode::Enter);
-            key(app, KeyCode::Enter);
-            assert!(settle(app, ANSWER, |a| !a.ai.sessions.is_empty()));
             vr_ide::session::save_on_quit(app);
             let text = std::fs::read_to_string(&file).expect("session.toml written");
             let saved: vr_ide::session::Session = toml::from_str(&text).unwrap();
             assert!(saved.roots.is_empty(), "no local root: {text}");
             assert!(saved.tabs.is_empty() && saved.expanded.is_empty(), "{text}");
             assert!(saved.terminal.folders.is_empty(), "{text}");
-            assert!(saved.ai.sessions.is_empty(), "{text}");
             // A server path is written only in an `[[ssh]]` entry: the text names the server
             // folder exactly as often as those entries' folders and expanded folders do.
             let in_entries = (saved.ssh.iter())
@@ -2704,7 +2781,7 @@ fn session_case(remote_rows: bool) {
 /// folder, the decoy stays as it was.
 #[test]
 fn remote_guard_file_operations_reach_the_server_only() {
-    let _g = lock(&LOCK);
+    let _g = serial();
     let m = Machine::new(Layout::Plain);
     let host = Host::serving(&m);
     let sweep = Sweep::new(&m, &host);
@@ -2764,7 +2841,7 @@ fn remote_guard_file_operations_reach_the_server_only() {
 /// shows its notice with the SSH place active and LOCAL refuses nothing.
 #[test]
 fn remote_guard_mixed_window_sweep() {
-    let _g = lock(&LOCK);
+    let _g = serial();
     let m = Machine::new(Layout::Plain);
     let host = Host::serving(&m);
     let sweep = Sweep::mixed(&m, &host, true);
@@ -2784,7 +2861,7 @@ const SAVED: [&str; 3] = ["saved on A\n", "saved on B\n", "saved on LOCAL\n"];
 /// decoy and the servers' copies of LOCAL's folder stay as they were.
 #[test]
 fn remote_guard_save_all_with_focus_on_other_place() {
-    let _g = lock(&LOCK);
+    let _g = serial();
     let m = Machine::new(Layout::Plain);
     let host = Host::serving(&m);
     // The second SSH place's file is saved on purpose here.
@@ -2884,7 +2961,7 @@ fn remote_guard_save_all_with_focus_on_other_place() {
 /// folder or the decoy.
 #[test]
 fn remote_guard_spawn_cwd_per_place() {
-    let _g = lock(&LOCK);
+    let _g = serial();
     let m = Machine::new(Layout::Plain);
     let host = Host::serving(&m);
     let sweep = Sweep::mixed(&m, &host, true);
@@ -2963,7 +3040,7 @@ fn remote_guard_spawn_cwd_per_place() {
 /// them even from a tab of that place.
 #[test]
 fn remote_guard_unguarded_step_reports_the_other_mark_by_guard_and_tab() {
-    let _g = lock(&LOCK);
+    let _g = serial();
     let m = Machine::new(Layout::Plain);
     let host = Host::serving(&m);
     let sweep = Sweep::mixed(&m, &host, true);
@@ -3002,7 +3079,7 @@ fn remote_guard_unguarded_step_reports_the_other_mark_by_guard_and_tab() {
 /// records it and the step reports it once, not as a panic of its own.
 #[test]
 fn remote_guard_mismatch_trap_reports_a_path_handed_to_another_place() {
-    let _g = lock(&LOCK);
+    let _g = serial();
     let m = Machine::new(Layout::Plain);
     let host = Host::serving(&m);
     let sweep = Sweep::new(&m, &host);
@@ -3209,9 +3286,9 @@ fn explorer_actions_mixed(sweep: &Sweep, active: Active) -> Vec<String> {
 }
 
 /// S13a, plan ssh-ws §6: a save and a save as of the active place's own tab write that place's
-/// folder only, and an AI start runs that place's claude in its own folder (a server PTY for
+/// folder only, and a new terminal starts a shell in its own folder (a server PTY for
 /// the SSH place, a local one for LOCAL), in guarded mixed windows.
-fn save_and_ai_start_mixed(sweep: &Sweep, active: Active) -> Vec<String> {
+fn save_and_terminal_start_mixed(sweep: &Sweep, active: Active) -> Vec<String> {
     let m = sweep.m;
     let (root, name) = mixed_root(sweep, active);
     let store = mixed_store(sweep, active);
@@ -3251,45 +3328,39 @@ fn save_and_ai_start_mixed(sweep: &Sweep, active: Active) -> Vec<String> {
             );
         }),
     );
-    wrong.extend(
-        sweep.step_in(&format!("AI start [{name} active]"), None, &make, &|app| {
+    wrong.extend(sweep.step_in(
+        &format!("terminal start [{name} active]"),
+        None,
+        &make,
+        &|app| {
             let from = m.spawned().len();
             let pids: HashSet<String> = children().into_iter().map(|(pid, _)| pid).collect();
-            app.run_command("ai.toggle", CmdArgs::None);
-            assert!(
-                settle(app, ANSWER, |a| a
-                    .ai
-                    .picker
-                    .as_ref()
-                    .is_some_and(|p| !p.rows.is_empty())),
-                "the active place's tools: {:?}",
-                notices(app)
-            );
-            key(app, KeyCode::Enter);
-            key(app, KeyCode::Enter);
-            assert!(
-                settle(app, ANSWER, |a| !a.ai.sessions.is_empty()),
-                "a session: {:?}",
-                notices(app)
-            );
+            let before = app.terminal.tabs.len();
+            app.run_command("terminal.new", CmdArgs::None);
             let came = settle(app, ANSWER, |_| {
-                (started_since(m, from, &pids).iter())
-                    .any(|(cwd, line)| *cwd == want && line.contains("claude"))
+                (started_since(m, from, &pids).iter()).any(|(cwd, _)| *cwd == want)
             });
             assert!(
                 came,
-                "claude started in {}: {:?} / {:?}",
+                "a shell started in {}: {:?} / {:?}",
                 want.display(),
                 started_since(m, from, &pids),
                 notices(app)
             );
+            // The mixed window already holds the SSH place's own tab, so the new terminal
+            // is the tab added after it.
             assert_eq!(
-                app.ai.sessions[0].tab.is_remote(),
-                active == Active::Ssh,
-                "the session's PTY is the active place's"
+                app.terminal.tabs.len(),
+                before + 1,
+                "one terminal tab added"
             );
-        }),
-    );
+            assert_eq!(
+                app.terminal.tabs[before].is_remote(),
+                active == Active::Ssh,
+                "the terminal's PTY is the active place's"
+            );
+        },
+    ));
     wrong
 }
 
@@ -3297,7 +3368,7 @@ fn save_and_ai_start_mixed(sweep: &Sweep, active: Active) -> Vec<String> {
 /// section with it active and on LOCAL's tree with LOCAL active, under every mixed guard.
 #[test]
 fn remote_guard_mixed_window_explorer_actions() {
-    let _g = lock(&LOCK);
+    let _g = serial();
     let m = Machine::new(Layout::Plain);
     let host = Host::serving(&m);
     let sweep = Sweep::mixed(&m, &host, true);
@@ -3307,17 +3378,17 @@ fn remote_guard_mixed_window_explorer_actions() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
-/// S13a, plan ssh-ws §6: save, save as and an AI start in mixed windows, with the first SSH
+/// S13a, plan ssh-ws §6: save, save as and a terminal start in mixed windows, with the first SSH
 /// place active and with LOCAL active, under every mixed guard.
 #[test]
-fn remote_guard_mixed_window_save_and_ai_start() {
-    let _g = lock(&LOCK);
+fn remote_guard_mixed_window_save_and_terminal_start() {
+    let _g = serial();
     let m = Machine::new(Layout::Plain);
     let host = Host::serving(&m);
     let sweep = Sweep::mixed(&m, &host, true);
     sweep.reseed.set(true);
-    let mut wrong = save_and_ai_start_mixed(&sweep, Active::Ssh);
-    wrong.extend(save_and_ai_start_mixed(&sweep, Active::Local));
+    let mut wrong = save_and_terminal_start_mixed(&sweep, Active::Ssh);
+    wrong.extend(save_and_terminal_start_mixed(&sweep, Active::Local));
     wrong.extend(sweep.finish());
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
@@ -3357,7 +3428,7 @@ fn run_in(dir: &Path, program: &str, args: &[&str]) {
 /// spy line, a refusal. A guarded folder that does not exist stops the sweep.
 #[test]
 fn remote_guard_mixed_alarms_catch_faults() {
-    let _g = lock(&LOCK);
+    let _g = serial();
     let (ssh, end) = alarm_mixed(Active::Ssh, &|m, x, app| {
         std::fs::write(m.served(&x.local).join("a.txt"), "changed\n").unwrap();
         std::fs::write(x.served_b(&x.local).join("new.txt"), "new\n").unwrap();
@@ -3494,7 +3565,7 @@ fn has(lines: &[String], text: &str) -> bool {
 /// server also has is reported although vr-ide writes its own state there.
 #[test]
 fn remote_guard_alarms_catch_local_writes_spawns_and_children() {
-    let _g = lock(&LOCK);
+    let _g = serial();
 
     // The snapshot alarm names the created file by its full decoy path.
     let created = |lines: &[String], name: &str| {
@@ -3767,7 +3838,7 @@ fn remote_guard_alarms_catch_local_writes_spawns_and_children() {
 #[test]
 fn remote_guard_reports_what_a_window_left_running_when_it_turned_local() {
     use std::os::unix::process::CommandExt;
-    let _g = lock(&LOCK);
+    let _g = serial();
     let mut bad: Vec<String> = Vec::new();
 
     // Held back past the disconnect and the step's whole settle time, so it can only be seen
@@ -4027,7 +4098,7 @@ fn remote_guard_reports_what_a_window_left_running_when_it_turned_local() {
 /// again, and both fail closed while it runs.
 #[test]
 fn remote_guard_waits_once_for_what_outlives_the_bound() {
-    let _g = lock(&LOCK);
+    let _g = serial();
     let m = Machine::new(Layout::Plain);
     let host = Host::serving(&m);
     let sweep = Sweep::new(&m, &host);
@@ -4068,6 +4139,74 @@ fn remote_guard_waits_once_for_what_outlives_the_bound() {
     assert!(!has(&end, named), "{end:?}");
 }
 
+/// The thread of a test libtest starts while a step runs (one test ends, a queued one starts,
+/// late under load) waits for [`LOCK`] past the bound and is no window's: no step reports it,
+/// whether it is listed in [`TEST_THREADS`] before the step ends or only after. A thread that
+/// never took [`serial`] still is reported, though named like a test.
+#[test]
+fn remote_guard_skips_a_queued_test_thread() {
+    let g = serial();
+    let m = Machine::new(Layout::Plain);
+    let host = Host::serving(&m);
+    let sweep = Sweep::new(&m, &host);
+    let queued = Mutex::new(Vec::new());
+    let mut first = Vec::new();
+    // At once, and late (listed after the step's window closed, as a slow start would).
+    for (what, late) in [("a test starts", 0), ("a test starts late", 400)] {
+        first.extend(sweep.step(what, None, &|_| {
+            let t = std::thread::Builder::new()
+                .name("remote_guard_queued".into())
+                .spawn(move || {
+                    std::thread::sleep(Duration::from_millis(late));
+                    drop(serial());
+                });
+            lock(&queued).extend(t.ok());
+        }));
+    }
+    let next = sweep.step("next", None, &|_| {});
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let fake = Mutex::new(None);
+    let left = sweep.step("leaves a thread named like a test", None, &|_| {
+        let s = stop.clone();
+        *lock(&fake) = std::thread::Builder::new()
+            .name("remote_guard_fake".into())
+            .spawn(move || {
+                while !s.load(std::sync::atomic::Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            })
+            .ok();
+    });
+    let after = sweep.step("after the fake", None, &|_| {});
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    if let Some(f) = lock(&fake).take() {
+        let _ = f.join();
+    }
+    let end = sweep.finish();
+    drop(host);
+    drop(m);
+    // The queued threads take LOCK once this test lets it go.
+    drop(g);
+    for t in lock(&queued).drain(..) {
+        let _ = t.join();
+    }
+    let running = "left running past the bound";
+    assert!(!has(&first, running), "{first:?}");
+    assert!(
+        !has(&next, running),
+        "a queued test thread reported: {next:?}"
+    );
+    assert!(left.is_empty(), "{left:?}");
+    assert!(
+        has(
+            &after,
+            &format!("after the fake: {running}: remote_guard_fa")
+        ),
+        "{after:?}"
+    );
+    assert!(!has(&end, running), "{end:?}");
+}
+
 /// Set by the turn [`Sweep::in_pump`] runs in the pump self-test row.
 static TURNED_IN_PUMP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -4075,7 +4214,7 @@ static TURNED_IN_PUMP: std::sync::atomic::AtomicBool = std::sync::atomic::Atomic
 /// <step>", and what lands after the last step by the final check; nothing is cleared unread.
 #[test]
 fn remote_guard_reports_late_effects_of_a_step() {
-    let _g = lock(&LOCK);
+    let _g = serial();
     let m = Machine::new(Layout::Plain);
     let host = Host::serving(&m);
     let sweep = Sweep::new(&m, &host);
@@ -4150,7 +4289,7 @@ fn remote_guard_reports_late_effects_of_a_step() {
 /// A violation nobody read makes the next machine refuse to start instead of vanishing.
 #[test]
 fn remote_guard_unread_violations_stop_the_next_machine() {
-    let _g = lock(&LOCK);
+    let _g = serial();
     record_violations();
     lock(&VIOLATIONS).push("place mismatch: left behind".into());
     let made = catch_unwind(|| Machine::new(Layout::Plain));
@@ -4168,11 +4307,100 @@ fn remote_guard_children_check_fails_closed_without_proc_children() {
     children_at(tasks.path());
 }
 
+/// A child caught between fork and exec still shows this binary's command line and folder: the
+/// child list waits for its exec and reports the program it then runs, and reports one that has
+/// not exec'd at the bound as it stands (fail closed). A running child without a command line
+/// (as one inside its exec reads) is waited for too, then reported by its program file.
+#[test]
+fn remote_guard_children_wait_for_a_forked_child_to_exec() {
+    use std::io::{Read, Write};
+    use std::os::unix::process::CommandExt;
+    let _g = serial();
+    let sleep = ["/bin/sleep", "/usr/bin/sleep"]
+        .into_iter()
+        .find(|p| Path::new(p).exists())
+        .expect("sleep");
+    let own = String::from_utf8_lossy(&std::fs::read("/proc/self/cmdline").unwrap())
+        .split('\0')
+        .filter(|a| !a.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let tasks = Path::new("/proc/self/task");
+    // A child that sends its pid, then waits `hold` in the forked child before its exec. The pid
+    // comes from the child itself, so no other child of this process is taken for it. `spawn`
+    // returns after the exec, so it runs on a thread while the test reads the child list.
+    let start = |hold: Duration| {
+        let (mut from_kid, to_test) = std::io::pipe().unwrap();
+        let spawner = std::thread::spawn(move || {
+            let mut c = std::process::Command::new(sleep);
+            c.arg("30");
+            // SAFETY: only getpid, one write to a pipe and nanosleep run in the forked child;
+            // nothing is allocated.
+            unsafe {
+                c.pre_exec(move || {
+                    (&to_test).write_all(&std::process::id().to_le_bytes())?;
+                    std::thread::sleep(hold);
+                    Ok(())
+                });
+            }
+            c.spawn().unwrap()
+        });
+        let mut pid = [0u8; 4];
+        from_kid
+            .read_exact(&mut pid)
+            .expect("the forked child sends its pid");
+        (u32::from_le_bytes(pid).to_string(), spawner)
+    };
+    let argv_of = |list: Vec<(String, String)>, pid: &str| {
+        list.into_iter()
+            .find(|(p, _)| p == pid)
+            .map(|(_, a)| a)
+            .unwrap_or_default()
+    };
+    let end = |spawner: std::thread::JoinHandle<std::process::Child>| {
+        let mut kid = spawner.join().unwrap();
+        let _ = kid.kill();
+        let _ = kid.wait();
+    };
+
+    let (pid, spawner) = start(Duration::from_millis(500));
+    let execed = argv_of(children_at(tasks), &pid);
+    end(spawner);
+    assert_eq!(execed, format!("{sleep} 30"), "read after its exec");
+
+    let (pid, spawner) = start(Duration::from_secs(2));
+    let stuck = argv_of(children_within(tasks, Duration::from_millis(100)), &pid);
+    end(spawner);
+    assert_eq!(stuck, own, "reported as it stands at the bound");
+
+    // A running shell whose only argument is empty has no command line to show, as a child
+    // inside its exec reads; stdin stays open, so it keeps running.
+    let mut shell = std::process::Command::new("/bin/sh")
+        .arg0("")
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let pid = shell.id().to_string();
+    let wait = Duration::from_millis(100);
+    let t0 = Instant::now();
+    let unnamed = argv_of(children_within(tasks, wait), &pid);
+    let took = t0.elapsed();
+    let _ = shell.kill();
+    let _ = shell.wait();
+    let file = std::fs::canonicalize("/bin/sh").unwrap();
+    assert_eq!(
+        unnamed,
+        file.display().to_string(),
+        "named by its program file"
+    );
+    assert!(took >= wait, "read again until the bound: {took:?}");
+}
+
 /// Spies started at once write whole lines: one per spawn, each with its own folder, so no
 /// spawn is merged into another's line and judged by that one's folder.
 #[test]
 fn remote_guard_spy_lines_stay_whole() {
-    let _g = lock(&LOCK);
+    let _g = serial();
     let m = Machine::new(Layout::Plain);
     let before = m.spawned().len();
     let dirs: Vec<PathBuf> = (0..32)

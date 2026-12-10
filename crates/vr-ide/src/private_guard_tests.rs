@@ -1,5 +1,5 @@
 //! SEC-16 outside links: a workspace root that holds vr-ide's state folder (a root at `$HOME`)
-//! never opens, lists, indexes or searches a file of an AI account folder.
+//! never opens, lists, indexes or searches a file of a protected private folder.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -12,12 +12,12 @@ use crate::commands::explorer;
 
 /// A root holding `.local/state/vr-ide` with `accounts/work/.credentials.json`,
 /// `recent.toml` and `src/main.rs`; the app's state is that folder, protected as the editor's
-/// start does it.
+/// start would.
 fn home() -> (tempfile::TempDir, App, PathBuf) {
     let d = tempfile::tempdir().unwrap();
     let root = d.path();
     let state = root.join(".local/state/vr-ide");
-    let accounts = crate::ai::accounts::accounts_dir(&state);
+    let accounts = state.join("accounts");
     fs::create_dir_all(accounts.join("work")).unwrap();
     fs::write(
         accounts.join("work/.credentials.json"),
@@ -27,9 +27,9 @@ fn home() -> (tempfile::TempDir, App, PathBuf) {
     fs::write(state.join("recent.toml"), "\n").unwrap();
     fs::create_dir_all(root.join("src")).unwrap();
     fs::write(root.join("src/main.rs"), "fn main() {}\n").unwrap();
-    crate::ai::accounts::protect(&state);
+    vr_core::private::protect(&accounts);
     let (mut app, _) = test_app(root);
-    app.ai.state_dir = Some(state);
+    app.state_dir = Some(state);
     (d, app, accounts)
 }
 
@@ -127,18 +127,6 @@ fn private_guard_go_to_file_never_offers_a_file_of_the_folder() {
 }
 
 #[test]
-fn private_guard_the_editor_protects_the_store_before_it_loads_the_app() {
-    let main = include_str!("main.rs");
-    let protect = main
-        .find("vr_ide::ai::accounts::protect(&vr_config::state_dir());")
-        .expect("main protects the accounts folder");
-    let load = main
-        .find("App::load_workspace(")
-        .expect("main loads the app");
-    assert!(protect < load, "protected after the app was loaded");
-}
-
-#[test]
 fn private_guard_slash_check_and_open_share_one_list() {
     let (_d, app, accounts) = home();
     assert!(crate::commands::slash::in_accounts(
@@ -152,4 +140,22 @@ fn private_guard_slash_check_and_open_share_one_list() {
         &app,
         &accounts.parent().unwrap().join("recent.toml")
     ));
+}
+
+#[test]
+fn private_guard_startup_protects_the_accounts_folder() {
+    let d = tempfile::tempdir().unwrap();
+    let state = d.path().join("state");
+    let creds = state.join("accounts/work/.credentials.json");
+    fs::create_dir_all(creds.parent().unwrap()).unwrap();
+    fs::write(&creds, "{\"token\":\"x\"}\n").unwrap();
+    assert!(!vr_core::private::is_private(&creds));
+    let (app, _) = App::load_workspace_in(
+        crate::workspace::Workspace::single(d.path().to_path_buf()),
+        Box::new(crate::clipboard::MemoryClipboard::new()),
+        d.path().join("config"),
+        state,
+    );
+    assert!(vr_core::private::is_private(&creds));
+    drop(app);
 }

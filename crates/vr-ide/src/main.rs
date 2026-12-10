@@ -12,40 +12,17 @@ fn main() -> Result<()> {
     let mut argv = std::env::args_os();
     let argv0 = argv.next().unwrap_or_default();
     let mut args: Vec<_> = argv.collect();
-    // A login launcher left by an earlier version (a claude it started runs `$BROWSER <url>`):
-    // known by its own name, before everything else; under that name the editor never starts.
-    match cli::login_launcher(&argv0, &args) {
-        cli::LauncherCall::No => {}
-        cli::LauncherCall::Refused => {
-            eprintln!("vr-ide: a login launcher takes exactly one argument");
-            std::process::exit(2);
-        }
-        cli::LauncherCall::Run(l) => {
-            let code = vr_ide::ai::login::run_launcher(&l.state, &l.tool, &l.account, &l.target);
-            std::process::exit(code);
-        }
+    // A helper an older vr-ide wrote into a still running claude's or codex's settings, or a
+    // login launcher it left (D-NOAI-1): before everything else, silent, exit 0; under those
+    // forms the editor never starts.
+    if let Some(helper) = cli::retired_helper(&argv0, &args) {
+        std::process::exit(cli::answer_retired(helper));
     }
     // An IDE reload asks the binary it will start whether it takes the reload (D116): the
     // answer only, nothing else starts.
     if let Some(reply) = reload::probe_reply(&args) {
         println!("{reply}");
         return Ok(());
-    }
-    // claude's statusLine helper (SEC-23): before the panic hook, session, config and terminal.
-    if let Some(report) = cli::ai_statusline(&args) {
-        std::process::exit(vr_ide::ai::usage::run_helper(&report));
-    }
-    // A hook flag an older vr-ide wrote into a still running claude's settings: no answer.
-    if cli::retired_hook(&args) {
-        std::process::exit(0);
-    }
-    // The workspace grant's PreToolUse hook (P4-6): the same place, nothing else is loaded.
-    if let Some(roots) = cli::ai_roots_hook(&args) {
-        std::process::exit(vr_ide::ai::roots::run_hook(&roots));
-    }
-    // codex's notify program (SEC-32): the same place, the same rules.
-    if let Some((report, payload)) = cli::ai_codex_notify(&args) {
-        std::process::exit(vr_ide::ai::usage::run_codex_notify(&report, &payload));
     }
     // The supervision shim vr-ide puts in front of the children it supervises (SEC-O8).
     if let Some(rest) = cli::orch_shim(&args) {
@@ -87,8 +64,6 @@ fn main() -> Result<()> {
     // The editor starts here: remember the binary's own file, so a remote connect after an
     // upgrade replaced it says "restart" instead of blaming the newer packaged helper (PK4).
     vr_remote::builds::note_exe_at_start();
-    // Before anything is listed, walked or opened: the AI account folders never are (SEC-16).
-    vr_ide::ai::accounts::protect(&vr_config::state_dir());
     // The window process a launcher started (D95): it reports to the launcher until it shows.
     let detached = detach::take_child_flag(&mut args);
     if detached {
@@ -146,8 +121,8 @@ fn main() -> Result<()> {
         }
     }
     // The display connection comes before the session lock and restore: a display that does
-    // not answer (a stale DISPLAY under ssh or tmux) is a start error before any terminal or
-    // saved AI conversation is resumed, so the terminal UI that takes over resumes them once.
+    // not answer (a stale DISPLAY under ssh or tmux) is a start error before any terminal is
+    // restored, so the terminal UI that takes over restores them once.
     #[cfg(feature = "window")]
     let mut display = None;
     #[cfg(feature = "window")]
@@ -167,17 +142,9 @@ fn main() -> Result<()> {
         vr_ide::theme::ColorDepth::use_true_color();
     }
     recovery::install_panic_hook(vr_config::state_dir().join("recovery"), restore_if_entered);
-    // D-WS2-47: the ai-dev-team data of older versions goes when nothing uses it, on its own
-    // thread (it reads /proc); its notice is shown once the app is up and it has answered.
-    let team_data = vr_ide::team_data::start(vr_config::state_dir());
-    // A5: a launch without a terminal (the desktop icon) has the session's PATH; the login
-    // shell's is read meanwhile, for the agents. A terminal launch, the window process it
-    // detached included (W1 detaches only from a terminal), keeps the terminal's PATH.
-    let login_path = vr_ide::ai::spawn::LoginPath::for_launch(
-        detach::is_child() || detach::on_terminal(),
-        std::env::var_os("SHELL"),
-        session::home_dir(),
-    );
+    // D-WS2-47, D-NOAI-2: what older versions left in the state folder, on its own thread (it
+    // reads /proc); its notices and question come once the app is up and it has answered.
+    let legacy = vr_ide::legacy::start(vr_config::state_dir());
 
     let cli::Launch {
         workspace,
@@ -202,7 +169,6 @@ fn main() -> Result<()> {
         clipboard::system()
     };
     let (mut app, warnings) = App::load_workspace(workspace, clipboard);
-    app.ai.login_path = login_path;
     if !window {
         enter_terminal(&app)?;
     }
@@ -210,12 +176,10 @@ fn main() -> Result<()> {
     for n in notices {
         app.warn(n.message(app.lang()));
     }
-    app.team_data = team_data;
+    app.legacy = legacy;
     app.start_watcher();
     if let Some(restore) = restore {
         session::restore(&mut app, restore);
-        // After the roots: a saved agent reopens only in one of them.
-        vr_ide::ai::restore::from_session(&mut app);
     }
     for file in &open_files {
         if let Err(e) = app.open_path(file) {

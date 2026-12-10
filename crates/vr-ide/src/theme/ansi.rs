@@ -1,5 +1,5 @@
 //! The colours a program in the integrated terminal (M5) sees: the 16 ANSI colours and the
-//! default foreground / background. Both panels (terminal and AI, AC-10) take the active IDE
+//! default foreground / background. The terminal panel takes the active IDE
 //! theme's own background, text and selection; each theme brings an ANSI table that is
 //! fitted to that background (`readable`), so programs match the editor and stay legible in
 //! light and dark themes alike.

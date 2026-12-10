@@ -1166,7 +1166,6 @@ exit 0
                 floor: 20 << 30,
                 roots: Vec::new(),
                 dog: Watchdog::new(),
-                recheck: false,
             };
             let path = format!("{}:{}", bin.display(), utils.display());
             let env = ToolEnv::from_vars([

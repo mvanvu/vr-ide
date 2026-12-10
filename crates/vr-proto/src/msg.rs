@@ -126,10 +126,6 @@ pub enum Request {
         )]
         paths: Vec<Vec<u8>>,
     },
-    Which {
-        #[serde(deserialize_with = "crate::limits::de_list::<_, _, { crate::limits::WHICH_MAX }>")]
-        names: Vec<String>,
-    },
     PtyOpen {
         root: Option<u32>,
         rel: Vec<u8>,
@@ -178,23 +174,10 @@ pub struct Token {
     pub sha256: [u8; 32],
 }
 
-/// What a PTY runs. Only the login shell or one of the known agents (SEC-R18).
+/// What a PTY runs. Only the login shell (SEC-R18).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Program {
     Shell,
-    Agent {
-        tool: AgentTool,
-        #[serde(
-            deserialize_with = "crate::limits::de_list::<_, _, { crate::limits::AGENT_ARGS_MAX }>"
-        )]
-        args: Vec<Vec<u8>>,
-    },
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum AgentTool {
-    Claude,
-    Codex,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -304,10 +287,6 @@ pub enum Response {
             deserialize_with = "crate::limits::de_list::<_, _, { crate::limits::GIT_PROBE_MAX }>"
         )]
         Vec<Option<PathProbe>>,
-    ),
-    Found(
-        #[serde(deserialize_with = "crate::limits::de_list::<_, _, { crate::limits::WHICH_MAX }>")]
-        Vec<Option<Vec<u8>>>,
     ),
     PtyExit {
         code: Option<i32>,
@@ -431,7 +410,9 @@ pub enum RpcError {
     Timeout,
     NoGit,
     GitRefused,
-    NoTool,
+    /// Keeps the wire tag of the retired `NoTool`, so `Proto` and `Io` keep theirs and a helper
+    /// of another PROTO still gets its version refusal read as one. Never sent.
+    Retired,
     Proto {
         server: u16,
     },

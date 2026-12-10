@@ -1,7 +1,7 @@
-//! Terminal and agent processes on server PTYs (SEC-R18, SEC-R19, SEC-R20, SEC-R29).
+//! Terminal processes on server PTYs (SEC-R18, SEC-R19, SEC-R20, SEC-R29).
 //!
-//! `PtyOpen` starts the user's login shell, or `claude` / `codex` found on an absolute entry of the
-//! server's `PATH`, as argv on a new PTY, in its own session with the PTY as controlling terminal.
+//! `PtyOpen` starts the user's login shell as argv on a new PTY, in its own session with the PTY
+//! as controlling terminal.
 //! The child gets the PTY as fd 0/1/2 and no other descriptor of the helper: fd 0/1 of the helper
 //! are the transport and carry no close-on-exec flag, so stdio is always set explicitly and every
 //! other descriptor is marked close-on-exec just before exec.
@@ -19,7 +19,6 @@ use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
-use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -36,7 +35,7 @@ use rustix::process::{Pid, Signal, WaitId, WaitIdOptions};
 use rustix::pty::OpenptFlags;
 use rustix::termios::Winsize;
 use vr_proto::limits::INITIAL_PTY_INPUT_CREDIT;
-use vr_proto::msg::{AgentTool, Event, Program, PtySig, Request, Response, RpcError};
+use vr_proto::msg::{Event, Program, PtySig, Request, Response, RpcError};
 
 use crate::dispatch::{Ctx, Inbound, Input, Lane, Stream, rpc_io};
 use crate::limits::{MAX_DATA, MAX_PTYS};
@@ -96,14 +95,6 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 /// Answers the requests `dispatch` routes here.
 pub fn handle(ctx: &Arc<Ctx>, stream: Stream, req: Request) {
     match req {
-        Request::Which { names } => {
-            let path = std::env::var_os("PATH");
-            let found = names
-                .iter()
-                .map(|n| find_tool(n, path.as_deref()).map(|p| p.into_os_string().into_vec()))
-                .collect();
-            stream.finish(Ok(Response::Found(found)));
-        }
         Request::PtyOpen {
             root,
             rel,
@@ -159,33 +150,6 @@ fn winsize(cols: u16, rows: u16, px: (u16, u16)) -> Winsize {
 
 // --- what to start ------------------------------------------------------------------------
 
-/// A program name the client may look up: `[a-z0-9._-]{1,64}`, not `.` or `..`.
-fn valid_tool_name(name: &str) -> bool {
-    (1..=64).contains(&name.len())
-        && name != "."
-        && name != ".."
-        && name.bytes().all(|b| {
-            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-')
-        })
-}
-
-/// `name` in an absolute entry of `path`: an executable regular file. Relative and empty entries
-/// mean a folder of the workspace and are never searched (SEC-R18).
-pub fn find_tool(name: &str, path: Option<&OsStr>) -> Option<PathBuf> {
-    if !valid_tool_name(name) {
-        return None;
-    }
-    path?
-        .as_bytes()
-        .split(|b| *b == b':')
-        .filter(|d| d.starts_with(b"/"))
-        .map(|d| Path::new(OsStr::from_bytes(d)).join(name))
-        .find(|p| {
-            std::fs::metadata(p)
-                .is_ok_and(|m| m.file_type().is_file() && m.permissions().mode() & 0o111 != 0)
-        })
-}
-
 /// Client variables a child may get: the colour hint and the locale. Everything else the client
 /// sends is dropped here too (SEC-R19).
 pub fn client_var_allowed(name: &str) -> bool {
@@ -199,22 +163,11 @@ pub fn client_var_allowed(name: &str) -> bool {
     }
 }
 
-/// `PATH` without its relative entries (empty ones included: they mean the current folder).
-fn absolute_path(path: &OsStr) -> OsString {
-    let kept: Vec<&[u8]> = path
-        .as_bytes()
-        .split(|&b| b == b':')
-        .filter(|d| d.starts_with(b"/"))
-        .collect();
-    OsString::from_vec(kept.join(&b':'))
-}
-
 /// The child's environment: the helper's own minus its private variables, `TERM` forced, and the
-/// allowed client variables on top. Agents also lose the relative `PATH` entries.
+/// allowed client variables on top.
 pub fn child_env(
     own: impl Iterator<Item = (OsString, OsString)>,
     client: &[(String, Vec<u8>)],
-    agent: bool,
 ) -> Vec<(OsString, OsString)> {
     let mut env: BTreeMap<OsString, OsString> = own
         .filter(|(k, _)| {
@@ -222,9 +175,6 @@ pub fn child_env(
             k != b"TERM" && !k.starts_with(b"VR_SERVER_") && !k.starts_with(b"VR_IDE_")
         })
         .collect();
-    if agent && let Some(p) = env.get_mut(OsStr::new("PATH")) {
-        *p = absolute_path(p);
-    }
     env.insert("TERM".into(), TERM.into());
     for (k, v) in client {
         if client_var_allowed(k) && !v.contains(&0) {
@@ -339,23 +289,13 @@ fn launch(
     program: &Program,
     client_env: &[(String, Vec<u8>)],
 ) -> Result<Launch, RpcError> {
-    let (program, arg0, args, agent) = match program {
+    let (program, arg0, args) = match program {
         Program::Shell => {
             let shell = PathBuf::from(OsString::from_vec(hello::host_info(None).shell));
             // A leading `-` in argv[0] makes it a login shell.
             let mut a0 = OsString::from("-");
             a0.push(shell.file_name().unwrap_or(OsStr::new("sh")));
-            (shell, Some(a0), Vec::new(), false)
-        }
-        Program::Agent { tool, args } => {
-            let name = match tool {
-                AgentTool::Claude => "claude",
-                AgentTool::Codex => "codex",
-            };
-            let path = std::env::var_os("PATH");
-            let found = find_tool(name, path.as_deref()).ok_or(RpcError::NoTool)?;
-            let args = args.iter().map(|a| OsString::from_vec(a.clone())).collect();
-            (found, None, args, true)
+            (shell, Some(a0), Vec::new())
         }
     };
     let base = match root {
@@ -363,11 +303,11 @@ fn launch(
         None => open_dir(&hello::host_info(None).home)?,
     };
     let cwd = dir_beneath(base, rel)?;
-    let env = child_env(std::env::vars_os(), client_env, agent);
-    // Only a shell reads profile files; an agent keeps the helper's home.
+    let env = child_env(std::env::vars_os(), client_env);
+    // Only a shell reads profile files, so it gets the helper's own start-up home.
     let env = match ctx.shell_home() {
-        Some(home) if !agent => in_home(env, home),
-        _ => env,
+        Some(home) => in_home(env, home),
+        None => env,
     };
     Ok(Launch {
         program,
@@ -552,7 +492,11 @@ fn open(
     client_env: &[(String, Vec<u8>)],
     size: Winsize,
 ) {
-    let Some(_slot) = Slot::take(&ctx.pty.slots) else {
+    // The final answers of this function go out only after this slot is given back
+    // (`free_then_finish`): a client that opens a new terminal on such an answer must find the
+    // slot free. The input-overflow `Busy` in `run` is answered while the session still closes;
+    // its slot is given back when the session has ended.
+    let Some(slot) = Slot::take(&ctx.pty.slots) else {
         ctx.log().event("pty_busy", stream.id(), MAX_PTYS as u64);
         stream.finish(Err(RpcError::Busy("too many terminals".into())));
         return;
@@ -560,14 +504,14 @@ fn open(
     let l = match launch(ctx, root, rel, program, client_env) {
         Ok(l) => l,
         Err(e) => {
-            stream.finish(Err(e));
+            free_then_finish(slot, stream, Err(e));
             return;
         }
     };
     let (mut child, master) = match spawn(&l, size) {
         Ok(x) => x,
         Err(e) => {
-            stream.finish(Err(rpc_io(&e)));
+            free_then_finish(slot, stream, Err(rpc_io(&e)));
             return;
         }
     };
@@ -579,7 +523,7 @@ fn open(
             let _ = rustix::process::kill_process_group(p, Signal::KILL);
         }
         let _ = child.wait();
-        stream.finish(Err(RpcError::Cancelled));
+        free_then_finish(slot, stream, Err(RpcError::Cancelled));
         return;
     }
     let id = stream.id();
@@ -656,9 +600,17 @@ fn open(
     let stream = lock(&shared.stream).take();
     shared.done.store(true, Ordering::Release);
     shared.wake();
-    if let Some(s) = stream {
-        s.finish(res);
+    match stream {
+        Some(s) => free_then_finish(slot, s, res),
+        None => drop(slot),
     }
+}
+
+/// Gives the PTY slot back, then answers the stream: the answer is what tells the client the
+/// terminal is gone, so the slot must already be free when it arrives.
+fn free_then_finish(slot: Slot<'_>, stream: Stream, res: Result<Response, RpcError>) {
+    drop(slot);
+    stream.finish(res);
 }
 
 /// Reaps the leader: first only notes the exit (`WNOWAIT`) so `procs` stops signalling its pid,
@@ -985,7 +937,6 @@ mod tests {
                 ("VR_IDE_STATE_DIR", "/x"),
             ]),
             &client,
-            false,
         );
         assert_eq!(get(&env, "TERM"), Some(OsStr::new("xterm-256color")));
         assert_eq!(get(&env, "COLORTERM"), Some(OsStr::new("truecolor")));
@@ -1016,8 +967,6 @@ mod tests {
         ] {
             assert_eq!(get(&env, gone), None, "{gone}");
         }
-        let agent = child_env(own(&[("PATH", ".:/usr/bin::bin:/bin")]), &[], true);
-        assert_eq!(get(&agent, "PATH"), Some(OsStr::new("/usr/bin:/bin")));
     }
 
     #[test]
@@ -1032,7 +981,6 @@ mod tests {
                 ("LANG", "C"),
             ]),
             &[],
-            false,
         );
         let env = in_home(env, Path::new("/tmp/empty-home"));
         assert_eq!(get(&env, "HOME"), Some(OsStr::new("/tmp/empty-home")));
@@ -1047,26 +995,6 @@ mod tests {
         assert_eq!(get(&env, "PATH"), Some(OsStr::new("/usr/bin:/bin")));
         assert_eq!(get(&env, "LANG"), Some(OsStr::new("C")));
         assert_eq!(get(&env, "TERM"), Some(OsStr::new(TERM)));
-    }
-
-    #[test]
-    fn pty_tools_are_found_on_absolute_path_entries_only() {
-        let d = tempfile::tempdir().expect("tempdir");
-        let bin = d.path().join("bin");
-        std::fs::create_dir(&bin).expect("mkdir");
-        let tool = bin.join("claude");
-        std::fs::write(&tool, "#!/bin/sh\n").expect("write");
-        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).expect("chmod");
-        let plain = bin.join("codex");
-        std::fs::write(&plain, "not executable").expect("write");
-        let path = OsString::from(format!(".:bin::{}", bin.display()));
-        assert_eq!(find_tool("claude", Some(&path)), Some(tool));
-        assert_eq!(find_tool("codex", Some(&path)), None, "not executable");
-        let rel_only = OsString::from(".:bin:");
-        assert_eq!(find_tool("claude", Some(&rel_only)), None);
-        for bad in ["claude; id", "../claude", "a/b", "", ".", "..", "Claude"] {
-            assert_eq!(find_tool(bad, Some(&path)), None, "{bad:?}");
-        }
     }
 
     fn base(d: &Path) -> OwnedFd {

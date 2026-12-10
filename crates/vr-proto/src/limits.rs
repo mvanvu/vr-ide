@@ -43,7 +43,6 @@ pub const PRE_MARKER_TAIL: usize = 4 * 1024;
 pub const PATH_MAX: usize = 4096;
 pub const NAME_MAX: usize = 255;
 pub const TEXT_MAX: usize = 256;
-pub const TOOL_NAME_MAX: usize = 64;
 pub const ARG_MAX: usize = 4096;
 /// A search hit's line text; the sender cuts longer lines on a char boundary.
 pub const LINE_TEXT_MAX: usize = 4096;
@@ -54,8 +53,6 @@ pub const WATCH_ITEMS_MAX: usize = 1024;
 pub const ROOTS_MAX: usize = 64;
 pub const GIT_ARGS_MAX: usize = 64;
 pub const GIT_PROBE_MAX: usize = 256;
-pub const WHICH_MAX: usize = 8;
-pub const AGENT_ARGS_MAX: usize = 64;
 pub const ENV_MAX: usize = 32;
 pub const SEARCH_ERRORS_MAX: usize = 32;
 /// Entries per DirBatch / Files event; the sender also splits by bytes to fit one frame.
@@ -79,8 +76,6 @@ pub enum Rule {
     Arg(usize),
     /// Opaque bytes of at most this many.
     Bytes(usize),
-    /// Program name looked up on the server: `[a-z0-9._-]{1,64}`.
-    ToolName,
     /// Environment variable name: 1..=256 bytes, no NUL or `=`.
     EnvName,
     /// List of at most this many items.
@@ -132,11 +127,7 @@ bounds! {
     GIT_RUN_STDIN = "Request::GitRun.stdin": Rule::Bytes(GIT_STDIN_MAX);
     GIT_PROBE_PATHS = "Request::GitProbe.paths": Rule::Items(GIT_PROBE_MAX);
     GIT_PROBE_PATH = "Request::GitProbe.paths[]": Rule::Path;
-    WHICH_NAMES = "Request::Which.names": Rule::Items(WHICH_MAX);
-    WHICH_NAME = "Request::Which.names[]": Rule::ToolName;
     PTY_OPEN_REL = "Request::PtyOpen.rel": Rule::Rel;
-    AGENT_ARGS = "Program::Agent.args": Rule::Items(AGENT_ARGS_MAX);
-    AGENT_ARG = "Program::Agent.args[]": Rule::Arg(ARG_MAX);
     PTY_ENV = "Request::PtyOpen.env": Rule::Items(ENV_MAX);
     PTY_ENV_NAME = "Request::PtyOpen.env[].name": Rule::EnvName;
     PTY_ENV_VALUE = "Request::PtyOpen.env[].value": Rule::Arg(ARG_MAX);
@@ -155,8 +146,6 @@ bounds! {
     GIT_DONE_STDERR = "Response::GitDone.stderr": Rule::Bytes(GIT_STDERR_MAX);
     PROBES = "Response::Probes": Rule::Items(GIT_PROBE_MAX);
     PROBE_HEAD = "PathProbe.head": Rule::Text(TEXT_MAX);
-    FOUND = "Response::Found": Rule::Items(WHICH_MAX);
-    FOUND_PATH = "Response::Found[]": Rule::Path;
     DIR_BATCH = "Event::DirBatch": Rule::Items(BATCH_MAX);
     DIR_ENTRY_NAME = "DirEntry.name": Rule::Name;
     FS_REL = "FsWire.rel": Rule::Rel;
@@ -181,13 +170,6 @@ fn rel_ok(b: &[u8]) -> bool {
                     .all(|c| !matches!(c, b"" | b"." | b".."))))
 }
 
-fn tool_ok(s: &str) -> bool {
-    (1..=TOOL_NAME_MAX).contains(&s.len())
-        && s.bytes().all(|c| {
-            c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'.' | b'_' | b'-')
-        })
-}
-
 /// Checks bytes against a byte rule of `f`.
 pub fn check_bytes(f: &FieldBound, b: &[u8]) -> Result<(), ProtoError> {
     let ok = match f.rule {
@@ -203,7 +185,7 @@ pub fn check_bytes(f: &FieldBound, b: &[u8]) -> Result<(), ProtoError> {
         }
         Rule::Arg(n) => b.len() <= n && !b.contains(&0),
         Rule::Bytes(n) => b.len() <= n,
-        Rule::Text(_) | Rule::ToolName | Rule::EnvName | Rule::Items(_) | Rule::Range => false,
+        Rule::Text(_) | Rule::EnvName | Rule::Items(_) | Rule::Range => false,
     };
     if ok {
         Ok(())
@@ -216,7 +198,6 @@ pub fn check_bytes(f: &FieldBound, b: &[u8]) -> Result<(), ProtoError> {
 pub fn check_text(f: &FieldBound, s: &str) -> Result<(), ProtoError> {
     let ok = match f.rule {
         Rule::Text(n) => s.len() <= n,
-        Rule::ToolName => tool_ok(s),
         Rule::EnvName => {
             (1..=TEXT_MAX).contains(&s.len()) && !s.bytes().any(|c| c == 0 || c == b'=')
         }
@@ -304,10 +285,6 @@ impl Bounded for Request {
                     .map_or(Ok(()), |s| check_bytes(&GIT_RUN_STDIN, s))
             }
             Request::GitProbe { paths } => each_bytes(paths, &GIT_PROBE_PATHS, &GIT_PROBE_PATH),
-            Request::Which { names } => {
-                check_count(&WHICH_NAMES, names.len())?;
-                names.iter().try_for_each(|n| check_text(&WHICH_NAME, n))
-            }
             Request::PtyOpen {
                 rel, program, env, ..
             } => {
@@ -340,7 +317,6 @@ impl Bounded for Program {
     fn check(&self) -> Result<(), ProtoError> {
         match self {
             Program::Shell => Ok(()),
-            Program::Agent { args, .. } => each_bytes(args, &AGENT_ARGS, &AGENT_ARG),
         }
     }
 }
@@ -395,13 +371,6 @@ impl Bounded for Response {
                 check_count(&PROBES, probes.len())?;
                 probes.iter().flatten().try_for_each(PathProbe::check)
             }
-            Response::Found(found) => {
-                check_count(&FOUND, found.len())?;
-                found
-                    .iter()
-                    .flatten()
-                    .try_for_each(|p| check_bytes(&FOUND_PATH, p))
-            }
         }
     }
 }
@@ -436,7 +405,7 @@ impl Bounded for RpcError {
             | RpcError::Timeout
             | RpcError::NoGit
             | RpcError::GitRefused
-            | RpcError::NoTool
+            | RpcError::Retired
             | RpcError::Proto { .. } => Ok(()),
         }
     }

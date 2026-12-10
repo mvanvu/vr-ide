@@ -92,7 +92,7 @@ impl Seams {
             env: ToolEnv::from_process(),
             clock: Arc::clone(&app.cleanup.clock),
             probes: Arc::clone(&app.cleanup.probes),
-            state: app.ai.state_dir.clone(),
+            state: app.state_dir.clone(),
         }
     }
 }
@@ -108,7 +108,7 @@ pub enum Phase {
     Running,
     /// The run ended; the list shows each item's result.
     Done,
-    /// Another pass (the team janitor or another window) holds the run lock.
+    /// Another pass (in another window) holds the run lock.
     Busy,
     /// The cleanup folder could not be used (the reason, shown as it is).
     Failed(String),
@@ -434,7 +434,7 @@ pub fn size_text(lang: Lang, item: &Item) -> String {
     if size_unknown(item) {
         return i18n::t(lang, "cleanup.size_unknown").to_string();
     }
-    let size = engine::janitor::size_label(item.bytes);
+    let size = engine::size::size_label(item.bytes);
     if item.up_to {
         i18n::tf(lang, "cleanup.up_to", &[("size", &size)])
     } else {
@@ -445,7 +445,7 @@ pub fn size_text(lang: Lang, item: &Item) -> String {
 /// A total size, "up to …" when any part of it is an estimate or unknown (the confirm dialog,
 /// the title row and the summary read the same).
 pub fn total_text(lang: Lang, bytes: u64, estimate: bool) -> String {
-    let size = engine::janitor::size_label(bytes);
+    let size = engine::size::size_label(bytes);
     if estimate {
         i18n::tf(lang, "cleanup.up_to", &[("size", &size)])
     } else {
@@ -465,7 +465,7 @@ pub fn items_size(lang: Lang, items: &[Item]) -> String {
 pub fn items_total_size(lang: Lang, items: &[Item]) -> String {
     if items.iter().any(size_unknown) {
         let bytes = items.iter().fold(0u64, |a, i| a.saturating_add(i.bytes));
-        let size = engine::janitor::size_label(bytes);
+        let size = engine::size::size_label(bytes);
         return i18n::tf(lang, "cleanup.plus_unknown", &[("size", &size)]);
     }
     items_size(lang, items)
@@ -483,7 +483,7 @@ pub fn count_text(lang: Lang, n: usize) -> String {
 /// A measured freed size (AC-D3): the size; "at least …" when some removed item could not be
 /// measured; "not measured" when none could.
 pub fn freed_text(lang: Lang, f: Freed) -> String {
-    let size = engine::janitor::size_label(f.bytes);
+    let size = engine::size::size_label(f.bytes);
     if f.unmeasured == 0 {
         size
     } else if f.measured == 0 {
@@ -625,7 +625,6 @@ fn pass_ctx(app: &App, view: &View, stop: &Arc<AtomicBool>) -> Option<Ctx> {
         floor: app.settings.cleanup.disk_floor_gb.saturating_mul(1 << 30),
         roots,
         dog: Watchdog::new(),
-        recheck: false,
     })
 }
 
@@ -1138,8 +1137,7 @@ fn summary(lang: Lang, view: &View, log: &std::path::Path) -> (String, bool) {
 /// below `cleanup.disk_floor_gb` (02_plan-cleanup.md §3). Windows without a state folder (tests)
 /// keep quiet, like the engine.
 fn floor_notice(app: &mut App) {
-    if app.cleanup_ui.floor_noticed || app.ai.state_dir.is_none() || !app.active_place().is_local()
-    {
+    if app.cleanup_ui.floor_noticed || app.state_dir.is_none() || !app.active_place().is_local() {
         return;
     }
     let Some(free) = app.monitor.reading.disk.as_ref().map(|d| d.free) else {
@@ -1150,7 +1148,7 @@ fn floor_notice(app: &mut App) {
         return;
     }
     app.cleanup_ui.floor_noticed = true;
-    let size = engine::janitor::size_label(free);
+    let size = engine::size::size_label(free);
     let text = app.tf(
         "cleanup.low_space",
         &[("free", &size), ("floor", &floor_gb)],
@@ -1296,7 +1294,7 @@ fn begin(ctx: &Ctx, tx: &Sender<Msg>) -> Option<(lock::RunLock, log::Log)> {
         }
     };
     let now = engine::now_secs();
-    let offset = crate::ui::ai_changes::utc_offset(now);
+    let offset = crate::time::utc_offset(now);
     let log = match log::Log::open(&ctx.dir, now, offset) {
         Ok(l) => l,
         Err(e) => {

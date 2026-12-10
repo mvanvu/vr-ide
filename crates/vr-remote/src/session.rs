@@ -136,7 +136,6 @@ enum Op {
     FileList,
     GitRun,
     GitProbe(usize),
-    Which(usize),
     PtyOpen,
     PtyResize,
     PtySignal,
@@ -175,7 +174,6 @@ fn op_of(req: &Request) -> (Op, DataRule) {
         Request::FileList { .. } => (Op::FileList, none),
         Request::GitRun { max_output, .. } => (Op::GitRun, DataRule::Limit(*max_output)),
         Request::GitProbe { paths } => (Op::GitProbe(paths.len()), none),
-        Request::Which { names } => (Op::Which(names.len()), none),
         Request::PtyOpen { .. } => (Op::PtyOpen, DataRule::Credit),
         Request::PtyResize { .. } => (Op::PtyResize, none),
         Request::PtySignal { .. } => (Op::PtySignal, none),
@@ -210,7 +208,6 @@ fn answer_fits(op: Op, res: &Response) -> bool {
         Response::FileListDone { .. } => op == Op::FileList,
         Response::GitDone { .. } => op == Op::GitRun,
         Response::Probes(v) => op == Op::GitProbe(v.len()),
-        Response::Found(v) => op == Op::Which(v.len()),
         Response::PtyExit { .. } => op == Op::PtyOpen,
     }
 }

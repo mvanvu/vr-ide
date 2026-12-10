@@ -2,7 +2,7 @@
 //!
 //! Sources: after `/` the command names; path arguments (`/ws add|open|save`, `/save-as`,
 //! `/ssh -i|-F|-E|-S|-o …File=`, `/run` file arguments); the `/ssh` destination (ssh config
-//! hosts and recent targets); `/ai` tool names; the other slash arguments complete from the
+//! hosts and recent targets); the other slash arguments complete from the
 //! values the slash list already offers.
 //!
 //! One candidate completes; several insert their common part (phase [`Phase::Common`]); a Tab
@@ -347,17 +347,6 @@ struct Found {
     in_arg: bool,
 }
 
-/// The tools `/ai` completes: the names of the `ai_tools` setting, in its order, each once.
-pub fn ai_tool_names(app: &App) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
-    for t in &app.settings.ai_tools {
-        if !t.name.chars().any(safe_text::is_unsafe_char) && !out.contains(&t.name) {
-            out.push(t.name.clone());
-        }
-    }
-    out
-}
-
 fn find(app: &mut App, input: &str) -> Option<Found> {
     slash::prepare(app, input);
     let Some((c, arg)) = slash::in_argument(input) else {
@@ -400,71 +389,6 @@ fn find(app: &mut App, input: &str) -> Option<Found> {
             let cands = path_cands(app, place, &base, &lead, word, Filter::All, Style::Word);
             Some(found(cands, word, Note::Keys))
         }
-        ("ai", _) => {
-            if let Some(("autoswitch", rest)) = arg.split_once(' ') {
-                let word = rest.trim_start();
-                if word.contains(char::is_whitespace) {
-                    return None;
-                }
-                let lead = &input[..input.len() - word.len()];
-                let cands = ["on", "off"]
-                    .into_iter()
-                    .filter(|w| w.starts_with(word))
-                    .map(|w| Cand {
-                        fill: format!("{lead}{w}"),
-                        label: w.to_string(),
-                        kind: CandKind::Other,
-                        source: "",
-                    })
-                    .collect();
-                return Some(found(cands, word, Note::Keys));
-            }
-            if let Some((tool, rest)) = arg.split_once(' ') {
-                // `/ai <tool> @…`: the accounts added under that tool (D11); never `@default`, which
-                // `/ai` refuses (D63). Names come from the validated listing only.
-                let word = rest.trim_start();
-                let plain = word.is_empty() || word.starts_with('@');
-                // An SSH workspace names no local account (D36 Q4): none is read while an SSH
-                // place is the active one.
-                if word.contains(char::is_whitespace)
-                    || !plain
-                    || !app.active_place().is_local()
-                    || !crate::ai::picker::supports_accounts(tool)
-                    || !ai_tool_names(app).iter().any(|t| t == tool)
-                {
-                    return None;
-                }
-                let state = app.ai.state_dir.clone()?;
-                let lead = &input[..input.len() - word.len()];
-                let typed = word.strip_prefix('@').unwrap_or("");
-                let cands = crate::ai::accounts::for_tool(&state, tool)
-                    .into_iter()
-                    .filter(|n| n.starts_with(typed))
-                    .map(|n| Cand {
-                        fill: format!("{lead}@{n}"),
-                        label: format!("@{n}"),
-                        kind: CandKind::Other,
-                        source: "",
-                    })
-                    .collect();
-                return Some(found(cands, word, Note::Keys));
-            }
-            // The tool names, then `/ai`'s own words (`usage` takes nothing after it).
-            let subcommands = [("usage", ""), ("autoswitch", " "), ("rename", " ")];
-            let cands = ai_tool_names(app)
-                .into_iter()
-                .map(|t| (t, " "))
-                .chain(subcommands.map(|(w, gap)| (w.to_string(), gap)))
-                .filter(|(t, _)| t.starts_with(arg))
-                .map(|(t, gap)| Cand {
-                    fill: format!("{head}{t}{gap}"),
-                    label: t,
-                    kind: CandKind::Other,
-                    source: "",
-                })
-                .collect();
-            Some(found(cands, arg, Note::Keys))
-        }
         (name, ArgKind::Path { dirs, .. }) => {
             let filter = match (dirs, name) {
                 (true, _) => Filter::Dirs,
@@ -476,7 +400,7 @@ fn find(app: &mut App, input: &str) -> Option<Found> {
             let cands = path_cands(app, place, &base, head, arg, filter, Style::Plain);
             Some(found(cands, arg, Note::Keys))
         }
-        (_, ArgKind::None | ArgKind::Text | ArgKind::OptionalText) => None,
+        (_, ArgKind::None | ArgKind::Text) => None,
         _ => {
             let rows = slash::rows(app, input);
             // Nothing to offer: the slash list shows the command itself.
@@ -596,13 +520,7 @@ pub fn tab(app: &mut App, back: bool) {
     let text = p.input.text().to_string();
     let kind = slash::in_argument(&text).map(|(c, _)| c.arg);
     // A row the user highlighted with the arrows is an explicit choice: Tab takes it.
-    if p.moved
-        && !matches!(
-            kind,
-            Some(ArgKind::Text | ArgKind::OptionalText | ArgKind::None)
-        )
-        && take_row(app, &text)
-    {
+    if p.moved && !matches!(kind, Some(ArgKind::Text | ArgKind::None)) && take_row(app, &text) {
         return;
     }
     let found = find(app, &text).filter(|f| !f.cands.is_empty());

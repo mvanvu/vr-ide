@@ -4,12 +4,16 @@ expression: w1_styles(t.backend().buffer())
 ---
 CALENDAR                           ‹ Tháng 12 · 2026 ›
 aaaaaaaa                           a aaaaa aa a aaaa a
+                                                      
+                                                      
 ▄█       Thứ Ba                      │ Ngày   Kỷ Dậu  
 bb       ccc cc                      d eeee   ff fff  
  █       Dương lịch 01/12/2026       │ Tháng  Kỷ Hợi  
  b       eeeee eeee eeeeeeeeee       d eeeee  ff fff  
 ▄█▄      Âm lịch 23/10               │ Năm    Bính Ngọ
 bbb      ee eeee fffff               d eee    ffff fff
+                                                      
+                                                      
      T2     T3     T4     T5     T6     T7     CN     
      ee     ee     ee     ee     ee     ee     gg     
          ╭──────┬──────┬──────┬──────┬──────┬──────╮  

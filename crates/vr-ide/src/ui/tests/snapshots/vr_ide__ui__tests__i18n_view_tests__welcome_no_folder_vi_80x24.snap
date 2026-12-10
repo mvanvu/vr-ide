@@ -1,6 +1,5 @@
 ---
 source: crates/vr-ide/src/ui/tests/i18n_view_tests.rs
-assertion_line: 219
 expression: t.backend()
 ---
 "                                                                                "
@@ -8,17 +7,17 @@ expression: t.backend()
 "  vr-ide v0.0.0-test                    │ HỆ THỐNG ───────────────────────────  "
 "  Chưa mở thư mục nào                   │ CPU ▃▃▄▂▅▅▅▃▂▅▂▃▂▅▅▃▅▄▄▅▃▅▅▂▃▂▅  37%  "
 "   + Không gian làm việc   shift+f1     │ CORE 0▄ 1▂ 2▅ 3▂ 4▇ 5▃ 6▃ 7▄          "
-"   + Phiên AI   ctrl+f12                │ RAM ████████░░░░░░ 9.4/15.5 GiB  61%  "
-"   SSH: Kết nối tới máy chủ…   ctrl+f1  │ SWP ██░░░░░░░░░░░░  0.3/2.0 GiB  15%  "
-"                                        │ DSK ███░░░░░░░░ 120.0/465.8 GiB  26%  "
-"  BẮT ĐẦU ────────────────────────────  │  Dọn ổ đĩa       còn trống 345.8 GiB  "
-"  ctrl+p  Đi tới tệp                    │ LOAD                  1.42 1.18 0.97  "
-"  f1      Bảng lệnh                     │ UP                             3d 4h  "
-"  ctrl+e  Cây thư mục                   │                                       "
-"  ctrl+o  Mở tệp                        │ VR-IDE ─────────────────────────────  "
-"  ctrl+`  Dòng lệnh                     │ CPU                             1.2%  "
-"  f12     Khung AI                      │ RSS                           48 MiB  "
-"  ctrl+q  Thoát                         │                                       "
+"   SSH: Kết nối tới máy chủ…   ctrl+f1  │ RAM ████████░░░░░░ 9.4/15.5 GiB  61%  "
+"                                        │ SWP ██░░░░░░░░░░░░  0.3/2.0 GiB  15%  "
+"  BẮT ĐẦU ────────────────────────────  │ DSK ███░░░░░░░░ 120.0/465.8 GiB  26%  "
+"  ctrl+p  Đi tới tệp                    │  Dọn ổ đĩa       còn trống 345.8 GiB  "
+"  f1      Bảng lệnh                     │ LOAD                  1.42 1.18 0.97  "
+"  ctrl+e  Cây thư mục                   │ UP                             3d 4h  "
+"  ctrl+o  Mở tệp                        │                                       "
+"  ctrl+`  Dòng lệnh                     │ VR-IDE ─────────────────────────────  "
+"  ctrl+q  Thoát                         │ CPU                             1.2%  "
+"                                        │ RSS                           48 MiB  "
+"                                        │                                       "
 "                                        │ CALENDAR          ‹ Tháng 1 · 2025 ›  "
 "                                        │ Thứ Tư 01/01/2025 · Âm lịch 2/12      "
 "                                        │ Ngày Canh Ngọ · Tháng Đinh Sửu        "

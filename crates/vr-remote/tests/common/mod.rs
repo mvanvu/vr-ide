@@ -145,18 +145,18 @@ echo $! >"$here/down.pid"
 exec cat >"$d/i"
 "#;
 
-/// The fake agent on the host's PATH: leaves processes that escape the PTY's process group and
+/// The fake program on the host's PATH: leaves processes that escape the PTY's process group and
 /// session, then waits (SEC-R20). Each escapee gets a watcher inside the session (ended with it
 /// by the helper) that SIGKILLs it once this test process is gone: a killed test leaves no
 /// escapee for the rest of their sleep, and the escapees keep the names the tests look for.
-const FAKE_AGENT: &str = "#!/bin/sh\n\
+const FAKE_PROG: &str = "#!/bin/sh\n\
     setsid sleep 991 &\n\
     p=$!; (@TEST_WAIT@; grep -qs sleep /proc/$p/cmdline && kill -9 $p) &\n\
     (setsid sleep 992 & p=$!; (@TEST_WAIT@; grep -qs sleep /proc/$p/cmdline && kill -9 $p) &)\n\
     printf 'READY\\n'\nexec sleep 1000\n";
 
 /// A fake host: `bin/ssh` is the fake ssh, `home` its `$HOME`, `state` the window's state dir,
-/// `shim` the sshd side, `rbin` an extra folder on the host's `PATH` (the fake agent).
+/// `shim` the sshd side, `rbin` an extra folder on the host's `PATH` (the fake program).
 pub struct Host {
     _tmp: tempfile::TempDir,
     pub root: PathBuf,
@@ -195,14 +195,14 @@ impl Host {
         fs::write(bin.join("master"), "").expect("master");
         let scripts = root.join("scripts");
         fs::create_dir(&scripts).expect("scripts");
-        let agent = vr_core::testutil::tie_to_test(FAKE_AGENT);
-        for (name, body) in [("env", SHIM), ("claude", agent.as_str())] {
+        let prog = vr_core::testutil::tie_to_test(FAKE_PROG);
+        for (name, body) in [("env", SHIM), ("fakeprog", prog.as_str())] {
             let p = scripts.join(name);
             fs::write(&p, body).expect("script");
             set_mode(&p, 0o755);
         }
         symlink(scripts.join("env"), shim.join("env")).expect("link shim");
-        symlink(scripts.join("claude"), rbin.join("claude")).expect("link agent");
+        symlink(scripts.join("fakeprog"), rbin.join("fakeprog")).expect("link prog");
         Host {
             _tmp: tmp,
             root,
@@ -495,7 +495,7 @@ pub fn wait_for(limit: Duration, mut f: impl FnMut() -> bool) -> bool {
 
 /// Live processes whose working folder is `dir` or below it, as (pid, command line). Every
 /// process of a test starts beneath its temp folder (ssh in the state dir, the helper beside
-/// it, terminals and agents in the workspace folder) and children keep that folder, so this
+/// it, terminals in the workspace folder) and children keep that folder, so this
 /// finds processes that left the session and process group too. The helper (not dumpable,
 /// cwd hidden) is found by its command line, the installed path beneath `dir`.
 pub fn procs_under(dir: &Path) -> Vec<(i32, String)> {

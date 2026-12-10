@@ -18,8 +18,6 @@ use crate::i18n::{self, Lang};
 use crate::monitor::{HISTORY, MemInfo, Monitor, Ring};
 use crate::theme::Theme;
 
-#[path = "welcome_accounts.rs"]
-pub(super) mod accounts;
 #[path = "welcome_calendar.rs"]
 mod calendar;
 
@@ -58,9 +56,6 @@ pub const ADD_WORKSPACE_COMMAND: &str = "workspace.add_workspace";
 /// The command the welcome screen's SSH entry runs (AC-R1): the host list of `/remote`.
 pub const REMOTE_CONNECT_COMMAND: &str = "remote.connect";
 
-/// The command the welcome screen's AI button runs (AC-9, D6): the AI picker, as `ctrl+f12`.
-pub const AI_SESSION_COMMAND: &str = "ai.new";
-
 /// The command the welcome screen's Disk Cleanup button runs (02_plan-cleanup.md §3).
 pub const DISK_CLEANUP_COMMAND: &str = crate::commands::cleanup::OPEN;
 
@@ -77,14 +72,6 @@ pub fn add_workspace_face(app: &App) -> String {
     format!(" {} ", app.t("welcome.add_workspace"))
 }
 
-fn ai_session_action(app: &App) -> Action {
-    Action {
-        face: format!(" {} ", app.t("welcome.ai_session")),
-        command: AI_SESSION_COMMAND,
-        hit: WelcomeHit::AiSession,
-    }
-}
-
 /// The action list shown without a folder, one button per row in this order. Rows suit any
 /// width (40 columns too); the layout below keeps room for three of them at 80x24 and 40x12.
 fn actions(app: &App) -> Vec<Action> {
@@ -94,19 +81,12 @@ fn actions(app: &App) -> Vec<Action> {
             command: ADD_WORKSPACE_COMMAND,
             hit: WelcomeHit::AddWorkspace,
         },
-        ai_session_action(app),
         Action {
             face: format!(" {} ", app.t("welcome.remote_connect")),
             command: REMOTE_CONNECT_COMMAND,
             hit: WelcomeHit::RemoteConnect,
         },
     ]
-}
-
-/// The buttons shown while the workspace has folders (AC-9, D77): the AI button, at the head
-/// of the START list (in the compact layout, above the meters).
-fn folder_actions(app: &App) -> Vec<Action> {
-    vec![ai_session_action(app)]
 }
 
 /// What a click on the welcome screen reaches.
@@ -116,8 +96,6 @@ pub enum WelcomeHit {
     Recent(usize),
     /// The Add workspace button.
     AddWorkspace,
-    /// The AI button: the AI picker (AC-9).
-    AiSession,
     /// The SSH entry: `remote.connect` (AC-R1).
     RemoteConnect,
     /// The Disk Cleanup button beside the free space (`cleanup.open`); never shown while an
@@ -595,13 +573,12 @@ struct Hint {
 
 /// The keys that start things, from the keymap (USER-5); a command without a key is left out.
 fn hints(app: &App) -> Vec<Hint> {
-    let all: [(&str, &'static str, u8); 7] = [
+    let all: [(&str, &'static str, u8); 6] = [
         ("file.goto", app.t("welcome.hint_goto"), 0),
         ("app.palette", app.t("welcome.hint_palette"), 1),
         ("explorer.toggle_focus", app.t("welcome.hint_explorer"), 2),
         ("file.open", app.t("welcome.hint_open"), 4),
         ("terminal.toggle", app.t("welcome.hint_terminal"), 5),
-        ("ai.toggle", app.t("welcome.hint_ai"), 6),
         ("app.quit", app.t("welcome.hint_quit"), 3),
     ];
     all.iter()
@@ -939,14 +916,13 @@ fn compact(buf: &mut Buffer, area: Rect, app: &App, p: &Palette) -> Vec<(Rect, W
         pen.put(0, 1, &line, p.dim);
     }
     // The root is in the status bar; its row goes to the hints. The action list comes first:
-    // every action without a folder (AC-2), the AI button with folders (AC-9, D77).
+    // every action without a folder (AC-2), none with folders.
     let actions = if app.workspace.is_empty() {
         actions(app)
     } else {
-        folder_actions(app)
+        Vec::new()
     };
     let (hits, rows) = action_rows(&mut pen, 2, app, p, &actions);
-    // The one AI row sits on the meters (no blank row): the hints keep their room at 40x12.
     let mut row = 2 + rows + u16::from(app.workspace.is_empty());
     if m.supported() {
         cpu_trace_row(&mut pen, row, m, p);
@@ -1018,12 +994,6 @@ fn columns(
     // rows (D91); else a week strip goes under the monitor on the right.
     let shown = calendar_shown(app);
     let page = calendar::left_bottom(&mut left, left_end, shown, app.lang(), p, &mut hits);
-    let (accounts, now) = accounts::rows(app);
-    let zone = crate::ai::limits::Zone::local();
-    if !page {
-        // The week strip is on the right: the accounts take what the left column has left.
-        accounts::draw(&mut left, left_end, &accounts, app.lang(), now, zone, p);
-    }
     let rx = divider + 2;
     let width = area.width.saturating_sub(rx + 2).min(64);
     let mut right = Pen {
@@ -1033,11 +1003,7 @@ fn columns(
         top: area.y + 1,
         bottom,
     };
-    let end = right_column(&mut right, app, p, mode, !page, &mut hits);
-    if page {
-        // The calendar took the left bottom: the accounts go under the monitor, after a blank row.
-        accounts::draw(&mut right, end + 1, &accounts, app.lang(), now, zone, p);
-    }
+    right_column(&mut right, app, p, mode, !page, &mut hits);
     hits
 }
 
@@ -1074,16 +1040,9 @@ fn left_column(
     let keys = hints(app);
     let n = keys.len() as u16;
     pen.rule(row, app.t("welcome.section_start"), p.head, p.line);
-    let mut start = row + 1;
-    // With folders the AI button heads the START list (AC-9, D77); without, it is in the action
-    // list above.
-    if !app.workspace.is_empty() {
-        let (buttons, rows) = action_rows(pen, start, app, p, &folder_actions(app));
-        hits.extend(buttons);
-        start += rows;
-    }
+    let start = row + 1;
     // D183: when the whole card does not fit under the START block, its hints go two to a row
-    // (every key stays, the AI button keeps its row) so the card shows as far down as it can;
+    // (every key stays) so the card shows as far down as it can;
     // not when the card cannot show under them either (the strip goes right instead).
     let (least, whole) = calendar::page_reserve(pen.width, calendar_shown(app), p);
     let rows = pen.rows();

@@ -73,16 +73,12 @@ pub struct Theme {
     explorer_kinds: explorer::Table,
     /// Colours of programs in the integrated terminal; read through [`Theme::ansi_palette`].
     ansi: Option<AnsiPalette>,
-    /// Default colours of the terminal and AI panels (AC-10): the theme's own background, text and
+    /// Default colours of the terminal panel (AC-10): the theme's own background, text and
     /// selection (`dark` / `light` use fixed surfaces of their own, see their builders).
     pub terminal_fg: Color,
     pub terminal_bg: Color,
     /// Background of selected terminal text.
     pub terminal_selection: Color,
-    /// Status bar badge while the AI panel has the keys (`AI`, D7), apart from READ / EDIT / TERM.
-    pub mode_ai: Style,
-    /// An agent session that needs the user (`◆`, D9): not the orange of modified / warnings.
-    pub attention: Style,
     /// Secondary text below `fg` and above `dim` in rank: picker notes, inactive tab folders.
     pub note: Style,
     /// Backgrounds of added / removed lines in a diff (D8).
@@ -107,12 +103,6 @@ impl Theme {
         Self::named(name)
             .or_else(|| Self::named(DEFAULT_THEME))
             .unwrap_or_else(Self::dark)
-    }
-
-    /// Accent of the AI panel's tab bar and left border: the colour of its status badge, so the
-    /// AI panel differs from the terminal panel by this and nothing else (AC-10).
-    pub fn ai_accent(&self) -> Color {
-        self.mode_ai.bg.unwrap_or(Color::Reset)
     }
 
     /// Style of a syntax class (M4). Foreground and modifiers only: it is drawn over the text
@@ -206,13 +196,6 @@ impl Theme {
             terminal_fg: tfg,
             terminal_bg: tbg,
             terminal_selection: tsel,
-            mode_ai: Style::default()
-                .bg(Color::Indexed(141))
-                .fg(Color::Black)
-                .add_modifier(Modifier::BOLD),
-            attention: Style::default()
-                .fg(Color::Yellow)
-                .add_modifier(Modifier::BOLD),
             note: Style::default().fg(Color::Indexed(146)),
             diff_added_bg: Color::Indexed(22),
             diff_removed_bg: Color::Indexed(52),
@@ -296,13 +279,6 @@ impl Theme {
             terminal_fg: tfg,
             terminal_bg: tbg,
             terminal_selection: tsel,
-            mode_ai: Style::default()
-                .bg(Color::Indexed(91))
-                .fg(Color::White)
-                .add_modifier(Modifier::BOLD),
-            attention: Style::default()
-                .fg(Color::Indexed(136))
-                .add_modifier(Modifier::BOLD),
             note: Style::default().fg(Color::Indexed(60)),
             diff_added_bg: Color::Indexed(194),
             diff_removed_bg: Color::Indexed(224),
@@ -656,11 +632,6 @@ impl Theme {
             terminal_bg: tbg,
             terminal_selection: tsel,
             ansi: Some(ansi::palette(depth, tfg, tbg, &ansi::DRACULA_ANSI)),
-            mode_ai: Style::default()
-                .bg(cyan)
-                .fg(bg)
-                .add_modifier(Modifier::BOLD),
-            attention: Style::default().fg(yellow).add_modifier(Modifier::BOLD),
             note: Style::default().fg(muted),
             diff_added_bg: surface(0x1e3a2a, 22),
             diff_removed_bg: surface(0x4a2030, 52),
@@ -785,8 +756,6 @@ mod tests {
             t.mode_read,
             t.mode_edit,
             t.mode_term,
-            t.mode_ai,
-            t.attention,
             t.note,
         ]
     }
@@ -928,10 +897,8 @@ mod tests {
         v.push(("mode_read", fg(t.mode_read), bg(t.mode_read), 4.5));
         v.push(("mode_edit", fg(t.mode_edit), bg(t.mode_edit), 4.5));
         v.push(("mode_term", fg(t.mode_term), bg(t.mode_term), 4.5));
-        v.push(("mode_ai", fg(t.mode_ai), bg(t.mode_ai), 4.5));
         for surface in [editor, bg(t.tab_bar), bg(t.popup)] {
             v.push(("note", fg(t.note), surface, 4.5));
-            v.push(("attention", fg(t.attention), surface, 4.5));
         }
         v.push(("popup_border", fg(t.popup_border), bg(t.popup), 4.5));
         for (name, surface) in [
@@ -1078,13 +1045,13 @@ mod tests {
         }
     }
 
-    /// AC-10 (D21): in every theme and depth both panels take the theme's own background, text and
-    /// selection; the text reads on the background, the 16 ANSI colours read on it, and the AI
-    /// accent is told apart from the terminal's active tab. `dark` and `light` leave the editor
-    /// on the terminal's own colours (`Reset`), so their panels do the same; their contrast is
-    /// checked against the native window's palette in `window_frontend_tests`.
+    /// AC-10 (D21): in every theme and depth the panel takes the theme's own background, text and
+    /// selection; the text reads on the background and the 16 ANSI colours read on it. `dark` and
+    /// `light` leave the editor on the terminal's own colours (`Reset`), so their panel does the
+    /// same; their contrast is checked against the native window's palette in
+    /// `window_frontend_tests`.
     #[test]
-    fn terminal_and_ai_panels_follow_the_theme() {
+    fn terminal_panel_follows_the_theme() {
         let themes = [Theme::dark(), Theme::light()]
             .into_iter()
             .chain(BOTH.map(Theme::dracula_with))
@@ -1096,8 +1063,6 @@ mod tests {
             for i in 0..8 {
                 assert_ne!(p.colors[i], p.colors[i + 8], "ANSI {i} and its bright one");
             }
-            let accent = t.ai_accent();
-            assert_ne!(Some(accent), t.tab_active.fg, "AI accent vs terminal tab");
             let Some(editor_bg) = t.text.bg else {
                 // Same colours as the editor: the terminal's own.
                 assert_eq!((t.terminal_bg, t.terminal_fg), (Color::Reset, Color::Reset));
@@ -1113,10 +1078,6 @@ mod tests {
             for (i, c) in p.colors.iter().enumerate() {
                 assert!(ratio(*c, p.bg) >= 3.0, "ANSI {i} {c:?} on {:?}", p.bg);
             }
-            if let Some(bar) = t.tab_bar.bg {
-                assert!(ratio(accent, bar) >= 3.0, "accent {accent:?} on {bar:?}");
-            }
-            assert!(ratio(accent, t.terminal_bg) >= 3.0, "accent on the panel");
         }
     }
 

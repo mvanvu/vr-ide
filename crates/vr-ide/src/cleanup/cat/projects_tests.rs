@@ -191,7 +191,6 @@ impl Rig {
             floor: 20 << 30,
             roots: Vec::new(),
             dog: Watchdog::new(),
-            recheck: false,
         };
         let home = base.join(HOME);
         let env = ToolEnv::from_vars([

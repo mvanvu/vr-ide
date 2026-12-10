@@ -273,7 +273,7 @@ pub fn render(frame: &mut Frame, area: Rect, p: &mut FolderPicker, theme: &Theme
         theme.button,
     );
 
-    // Keys in the warning colour, words dim (as in the AI picker's footer).
+    // Keys in the warning colour, words dim.
     for (r, pairs) in keys.iter().enumerate() {
         let ky = by + button_rows + r as u16;
         let mut x = x0;

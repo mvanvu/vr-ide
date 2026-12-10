@@ -1,6 +1,5 @@
 ---
 source: crates/vr-ide/src/ui/tests/welcome_tests.rs
-assertion_line: 596
 expression: t.backend()
 ---
 " shop, web, docs                                                                "
@@ -13,17 +12,17 @@ expression: t.backend()
 "  docs  missing                         │ DSK ███░░░░░░░░ 120.0/465.8 GiB  26%  "
 "                                        │  Disk Cleanup         345.8 GiB free  "
 "  START ──────────────────────────────  │ LOAD                  1.42 1.18 0.97  "
-"   + AI session   ctrl+f12              │ UP                             3d 4h  "
-"  ctrl+p  Go to file                    │                                       "
-"  f1      Command palette               │ VR-IDE ─────────────────────────────  "
-"  ctrl+e  Explorer                      │ CPU                             1.2%  "
-"  ctrl+o  Open file                     │ RSS                           48 MiB  "
-"  ctrl+`  Terminal                      │                                       "
-"  f12     AI panel                      │ CALENDAR          ‹ Tháng 1 · 2025 ›  "
-"  ctrl+q  Quit                          │ Thứ Tư 01/01/2025 · Âm lịch 2/12      "
-"                                        │ Ngày Canh Ngọ · Tháng Đinh Sửu        "
-"  WORKSPACES ─────────────────────────  │  T2   T3   T4   T5   T6   T7   CN     "
-"  2  team  + add                        │             1    2    3    4    5     "
-"  3  blog  + add                        │             2    3    4    5    6     "
-"                                        │ Tiết Đông chí · Trực Phá              "
+"  ctrl+p  Go to file                    │ UP                             3d 4h  "
+"  f1      Command palette               │                                       "
+"  ctrl+e  Explorer                      │ VR-IDE ─────────────────────────────  "
+"  ctrl+o  Open file                     │ CPU                             1.2%  "
+"  ctrl+`  Terminal                      │ RSS                           48 MiB  "
+"  ctrl+q  Quit                          │                                       "
+"                                        │ CALENDAR          ‹ Tháng 1 · 2025 ›  "
+"  RECENT · +3 more ───────────────────  │ Thứ Tư 01/01/2025 · Âm lịch 2/12      "
+"  shop/src/main.rs                      │ Ngày Canh Ngọ · Tháng Đinh Sửu        "
+"  shop/src/app.rs                       │  T2   T3   T4   T5   T6   T7   CN     "
+"                                        │             1    2    3    4    5     "
+"  WORKSPACES · +1 more ───────────────  │             2    3    4    5    6     "
+"  2  team  + add                        │ Tiết Đông chí · Trực Phá              "
 " shop, web, docs                                                                "

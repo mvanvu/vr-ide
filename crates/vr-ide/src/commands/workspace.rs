@@ -131,18 +131,17 @@ fn open_recent(app: &mut App, _: CmdArgs) -> CmdResult {
 
 /// The folder picker over SSH place `place`'s server (its helper lists the folders, nothing
 /// local is read), in the parent of the place's active folder, else the server home. `why`:
-/// [`PickFor::AddFolder`] adds the pick to the place's section (the AI picker's
-/// [`PickFor::AiAddFolder`] then starts its session there), [`PickFor::OpenServerFolder`]
+/// [`PickFor::AddFolder`] adds the pick to the place's section, [`PickFor::OpenServerFolder`]
 /// makes it the place's only folder. A place without a live connection (or LOCAL) opens no
 /// picker: one notice says the place is not connected. Returns whether the picker opened.
 pub(crate) fn server_picker(app: &mut App, place: PlaceId, why: PickFor) -> bool {
-    let target = crate::ai::remote::host(app, place);
+    let target = crate::remote::host(app, place);
     let live = app.places.ssh(place).and_then(|s| {
         let l = s.live()?;
         Some((l.server.clone()?, l.remote.info().home.clone()))
     });
     let Some((fs, home)) = live else {
-        app.warn(app.tf("ai_place.not_connected", &[("target", &target)]));
+        app.warn(app.tf("place.not_connected", &[("target", &target)]));
         return false;
     };
     let active = crate::commands::terminal::server_root(app, place)
@@ -151,9 +150,7 @@ pub(crate) fn server_picker(app: &mut App, place: PlaceId, why: PickFor) -> bool
         .map(Path::to_path_buf);
     let start = start_dir(&home, active.as_deref());
     let title = match why {
-        PickFor::AddFolder(_) | PickFor::AiAddFolder { .. } => {
-            app.tf("rconnect.add_picker_title", &[("target", &target)])
-        }
+        PickFor::AddFolder(_) => app.tf("rconnect.add_picker_title", &[("target", &target)]),
         _ => app.tf("rconnect.picker_title", &[("target", &target)]),
     };
     let reader: Reader = Arc::new(move |dir: &Path| crate::remote::browse(&fs, dir));

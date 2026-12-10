@@ -198,6 +198,26 @@ impl HelperSource {
     }
 }
 
+/// Variables older vr-ide versions set only for their own team sessions (the worker mark, the
+/// overrides snapshot, the native leader mark). A value inherited from a shell one of them
+/// started must not steer the ai-dev-team plugin inside a server session.
+const RETIRED_TEAM_VARS: [&str; 3] = [
+    "AI_DEV_TEAM_WORKER",
+    "VR_TEAM_OVERRIDES",
+    "AI_DEV_TEAM_NATIVE",
+];
+
+/// vr-ide's own variables in `vars`, current and retired: a server session never gets them.
+pub fn internal_vars(vars: impl Iterator<Item = (OsString, OsString)>) -> Vec<OsString> {
+    use std::os::unix::ffi::OsStrExt;
+    vars.map(|(k, _)| k)
+        .filter(|k| {
+            k.as_bytes().starts_with(b"VR_IDE_")
+                || RETIRED_TEAM_VARS.iter().any(|r| k.as_os_str() == *r)
+        })
+        .collect()
+}
+
 /// A connect the user asked for (a host row, a typed target or a recent row).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Request {
@@ -232,7 +252,7 @@ impl Request {
             state_dir,
             runtime_dir: std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from),
             path_env: std::env::var_os("PATH").unwrap_or_default(),
-            env_remove: crate::ai::spawn::internal_vars(std::env::vars_os()),
+            env_remove: internal_vars(std::env::vars_os()),
         }
     }
 }
@@ -818,5 +838,36 @@ fn step_text(lang: Lang, s: &Step) -> &'static str {
         Step::Uploading { .. } => i18n::t(lang, "rconnect.step_uploading"),
         Step::Starting => i18n::t(lang, "rconnect.step_starting"),
         Step::Ready => i18n::t(lang, "rconnect.step_ready"),
+    }
+}
+
+#[cfg(test)]
+mod internal_vars_tests {
+    use super::*;
+
+    #[test]
+    fn internal_variables_are_picked_out_of_the_environment() {
+        let vars = [
+            ("VR_IDE_LOG", "1"),
+            ("HOME", "/home/u"),
+            ("VR_IDEX", "kept"),
+            ("VR_IDE_", "x"),
+            ("AI_DEV_TEAM_WORKER", "1"),
+            ("AI_DEV_TEAM_WORKERS", "kept"),
+            ("VR_TEAM_OVERRIDES", "/inherited/overrides.md"),
+            ("VR_TEAM_OVERRIDES_X", "kept"),
+            ("AI_DEV_TEAM_NATIVE", "1"),
+        ]
+        .map(|(k, v)| (OsString::from(k), OsString::from(v)));
+        assert_eq!(
+            internal_vars(vars.into_iter()),
+            [
+                OsString::from("VR_IDE_LOG"),
+                OsString::from("VR_IDE_"),
+                OsString::from("AI_DEV_TEAM_WORKER"),
+                OsString::from("VR_TEAM_OVERRIDES"),
+                OsString::from("AI_DEV_TEAM_NATIVE")
+            ]
+        );
     }
 }

@@ -2,7 +2,7 @@
 //! notices named by that place's target, file re-checks of that place and a login tab opened
 //! again for it; the status row segment shows the active place's link state. The close of one
 //! place (its SSH tab, its section's x, `remote.disconnect`) asks once when something of it is
-//! still open, then ends only that place: its editors, terminals and AI sessions, its
+//! still open, then ends only that place: its editors and terminals, its
 //! supervisor, its helper and, when vr-ide owns it, its ssh master.
 //!
 //! Everything the user reads about a server here names it by the target the one validator
@@ -130,7 +130,7 @@ fn open_queued_logins(app: &mut App) {
 
 /// The server of place `id` as every notice here names it (its validated target).
 fn host(app: &App, id: PlaceId) -> String {
-    crate::ai::remote::host(app, id)
+    crate::remote::host(app, id)
 }
 
 fn life_mut(app: &mut App, id: PlaceId) -> Option<&mut Life> {
@@ -390,23 +390,18 @@ fn retryable(why: &FailReason) -> bool {
     matches!(why, FailReason::GaveUp | FailReason::Connect(_))
 }
 
-/// A folder picker of place `id` (Add Folder, Open, an AI add) lists a server that may no
-/// longer be the place's: it closes, and an AI add waiting for its pick is dropped. A picker of
+/// A folder picker of place `id` (Add Folder, Open) lists a server that may no
+/// longer be the place's: it closes. A picker of
 /// another place or of LOCAL stays.
 fn close_pickers_of(app: &mut App, id: PlaceId) {
     let of_place = match app.folder_picker.as_ref().map(|(_, why)| why) {
-        Some(PickFor::AiAddFolder { place, .. }) => *place == id,
         Some(PickFor::AddFolder(p) | PickFor::OpenServerFolder(p)) => *p == id,
         _ => false,
     };
     if !of_place {
         return;
     }
-    if let Some((_, why)) = app.folder_picker.take()
-        && matches!(why, PickFor::AiAddFolder { .. })
-    {
-        app.ai.pending_add = None;
-    }
+    app.folder_picker = None;
     app.dirty = true;
 }
 
@@ -529,8 +524,6 @@ pub struct Counts {
     pub remote_terminals: usize,
     /// Running terminals on this machine.
     pub local_terminals: usize,
-    /// Running AI sessions.
-    pub agents: usize,
 }
 
 impl Counts {
@@ -590,13 +583,6 @@ pub fn counts(app: &App, leave: Leave) -> Counts {
             Leave::Place(_) => {}
         }
     }
-    let agents = (app.ai.sessions.iter())
-        .filter(|s| s.running())
-        .filter(|s| match leave {
-            Leave::Quit => true,
-            Leave::Place(id) => crate::ai::session_place(app, s) == id,
-        })
-        .count();
     Counts {
         unsaved: (0..app.docs.len())
             .filter(|&i| in_leave(app, i, leave) && app.docs[i].is_modified())
@@ -604,11 +590,10 @@ pub fn counts(app: &App, leave: Leave) -> Counts {
             .collect(),
         remote_terminals,
         local_terminals,
-        agents,
     }
 }
 
-/// "1 unsaved file (a.txt), 2 remote terminals, 1 agent".
+/// "1 unsaved file (a.txt), 2 remote terminals".
 pub fn counts_text(app: &App, c: &Counts) -> String {
     let mut parts = Vec::new();
     let n = c.unsaved.len();
@@ -620,7 +605,7 @@ pub fn counts_text(app: &App, c: &Counts) -> String {
             app.tf("rleave.unsaved_many", &a),
         ));
     }
-    let (r, l, g) = (c.remote_terminals, c.local_terminals, c.agents);
+    let (r, l) = (c.remote_terminals, c.local_terminals);
     if r > 0 {
         let a: [(&str, &dyn std::fmt::Display); 1] = [("n", &r)];
         parts.push(crate::i18n::pick(
@@ -635,14 +620,6 @@ pub fn counts_text(app: &App, c: &Counts) -> String {
             l,
             app.tf("rleave.local_terminal_one", &a),
             app.tf("rleave.local_terminals", &a),
-        ));
-    }
-    if g > 0 {
-        let a: [(&str, &dyn std::fmt::Display); 1] = [("n", &g)];
-        parts.push(crate::i18n::pick(
-            g,
-            app.tf("rleave.agent_one", &a),
-            app.tf("rleave.agents", &a),
         ));
     }
     parts.join(", ")
@@ -787,7 +764,7 @@ pub fn disconnect(app: &mut App) {
 }
 
 /// Closes SSH place `id` (plan ssh-ws §2 Close: its SSH tab, its section's x), asking first
-/// only when it has unsaved files, other running server terminals or running AI sessions.
+/// only when it has unsaved files, or other running server terminals.
 pub fn close_place_asking(app: &mut App, id: PlaceId) {
     if app.places.ssh(id).is_none() {
         return;
@@ -801,7 +778,7 @@ pub fn close_place_asking(app: &mut App, id: PlaceId) {
 /// the window first, so nothing closed after it reaches its watches on the server from the UI
 /// thread; a connect or handover to its target in progress ends too (it would bring the place
 /// back); its editors (unsaved text was saved or kept in the recovery folder by the question),
-/// terminals, AI sessions, pickers and queued login close; (2-4) on a worker its supervisor
+/// terminals, pickers and queued login close; (2-4) on a worker its supervisor
 /// stops, its helper ends every process of the place, its watches and git let go, its ssh
 /// master gets `-O exit` when vr-ide owns it (never the user's own ControlPath) and vr-ide's
 /// login ssh of it is hung up; (5) its section goes. LOCAL and every other place are untouched.
@@ -866,15 +843,7 @@ fn end_place(app: &mut App, id: PlaceId, then: Option<super::forget::Uninstall>)
             crate::commands::terminal::close_tab(app, i);
         }
     }
-    for i in (0..app.ai.sessions.len()).rev() {
-        if crate::ai::session_place(app, &app.ai.sessions[i]) == id {
-            crate::ai::close(app, i);
-        }
-    }
     close_pickers_of(app, id);
-    if app.ai.pending_add.as_ref().is_some_and(|p| p.place == id) {
-        app.ai.pending_add = None;
-    }
     app.remote_ui.pending_login.retain(|p| *p != id);
     if app.remote_ui.leaving == Some(Leave::Place(id)) {
         app.remote_ui.leaving = None;

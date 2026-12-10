@@ -1,10 +1,11 @@
 //! Server PTYs on the real helper binary (AC-R9, AC-R10, SEC-R18, SEC-R19, SEC-R20, SEC-R29).
 //!
 //! Every test starts its own `vr-server --stdio` with a controlled environment (`HOME` and `PATH`
-//! in a temp dir, a fake `claude` agent). Processes of a test are found by a marker the PTY gets
+//! in a temp dir, a fake program). Processes of a test are found by a marker the PTY gets
 //! through the allowed `LC_IDENTIFICATION` variable, so tests running side by side never look at
 //! each other's processes, and each test checks that none of its processes is left.
 
+use std::collections::HashMap;
 use std::fs;
 use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt;
@@ -17,16 +18,14 @@ use std::time::{Duration, Instant};
 
 use vr_core::testutil::tie_to_test;
 use vr_proto::marker::{MARKER_LEN, Nonce, start_line, start_marker};
-use vr_proto::msg::{
-    AgentTool, ClientMsg, Event, Program, PtySig, Request, Response, RpcError, ServerMsg,
-};
+use vr_proto::msg::{ClientMsg, Event, Program, PtySig, Request, Response, RpcError, ServerMsg};
 
 const WAIT: Duration = Duration::from_secs(10);
 
-/// The fake agent: what it does is chosen by its first argument. Its long waits end with the test
+/// The fake program: what it does is chosen by its first argument. Its long waits end with the test
 /// process (`@TEST_WAIT@`, see `tie_to_test`): a test that fails or is killed before the helper's
 /// kill ladder ran leaves nothing behind, while during the test `hold` still needs the SIGKILL.
-const FAKE_AGENT: &str = r#"#!/bin/sh
+const FAKE_PROG: &str = r#"#!/bin/sh
 case "$1" in
 args) shift; printf 'ARGS'; for a in "$@"; do printf '[%s]' "$a"; done; printf '\n'; exit 0;;
 env) printf 'ENV-START\n'; env; printf 'ENV-END\n'; exit 0;;
@@ -51,7 +50,7 @@ fn nonce() -> Nonce {
 type Incoming = Result<Option<ServerMsg>, vr_proto::ProtoError>;
 
 /// A temp layout: `<tmp>/inst/0.0.0-test/vr-server` (the install dir must be 0700, as the
-/// bootstrap makes it), `<tmp>/home`, `<tmp>/bin/claude`.
+/// bootstrap makes it), `<tmp>/home`, `<tmp>/bin/fakeprog`.
 struct Place {
     tmp: tempfile::TempDir,
     exe: PathBuf,
@@ -73,7 +72,7 @@ impl Place {
         fs::create_dir(tmp.path().join("home")).expect("home");
         let bin = tmp.path().join("bin");
         fs::create_dir(&bin).expect("bin");
-        write_exec(&bin.join("claude"), &tie_to_test(FAKE_AGENT));
+        write_exec(&bin.join("fakeprog"), &tie_to_test(FAKE_PROG));
         Place { tmp, exe }
     }
 
@@ -96,6 +95,8 @@ struct Helper {
     welcome: Response,
     /// Markers given to this helper's PTYs: `Drop` kills what still carries one.
     markers: Vec<String>,
+    /// Input bytes typed into each PTY stream by `type_in`: they count against its input credit.
+    typed: HashMap<u32, usize>,
 }
 
 impl Helper {
@@ -159,6 +160,7 @@ impl Helper {
             next: 1,
             welcome: Response::Ok,
             markers: Vec::new(),
+            typed: HashMap::new(),
         };
         let id = h.req(Request::Hello {
             proto: vr_proto::PROTO,
@@ -237,7 +239,7 @@ impl Helper {
             match self.next_msg(until) {
                 Some(ServerMsg::Evt { stream: s, evt }) if s == stream => return evt,
                 Some(m) => self.backlog.push(m),
-                None => panic!("no event on {stream}"),
+                None => panic!("no event on {stream}; backlog {:?}", self.backlog),
             }
         }
     }
@@ -266,17 +268,25 @@ impl Helper {
         }
     }
 
-    fn agent(&mut self, args: &[&str], marker: &str) -> (u32, u32) {
-        self.open(
-            Program::Agent {
-                tool: AgentTool::Claude,
-                args: args.iter().map(|a| a.as_bytes().to_vec()).collect(),
-            },
-            &[("LC_IDENTIFICATION", marker)],
-        )
+    /// Opens a login shell that replaces itself with the fake program in the mode `args` names.
+    /// The marker is set again on the `exec`: a login profile may rewrite locale variables it
+    /// does not recognise, and the program must still carry the marker its shell got.
+    fn prog(&mut self, args: &[&str], marker: &str) -> (u32, u32) {
+        let r = self.open(Program::Shell, &[("LC_IDENTIFICATION", marker)]);
+        let quoted: Vec<String> = args.iter().map(|a| sh_quote(a)).collect();
+        self.type_in(
+            r.0,
+            &format!(
+                "exec env LC_IDENTIFICATION={} fakeprog {}\n",
+                sh_quote(marker),
+                quoted.join(" ")
+            ),
+        );
+        r
     }
 
     fn type_in(&mut self, stream: u32, text: &str) {
+        *self.typed.entry(stream).or_default() += text.len();
         self.send(ClientMsg::Data {
             stream,
             data: text.as_bytes().to_vec(),
@@ -379,6 +389,11 @@ fn wait_none(marker: &str, wait: Duration) {
         assert!(Instant::now() < until, "processes left: {left:?}");
         thread::sleep(Duration::from_millis(50));
     }
+}
+
+/// `s` as one single-quoted shell word.
+fn sh_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
 }
 
 fn path_with_bin(place: &Place) -> String {
@@ -494,11 +509,11 @@ fn pty_resize_reaches_the_child_and_foreground_changes_are_events() {
 }
 
 #[test]
-fn pty_agent_gets_argv_only_allowed_env_and_no_helper_descriptor() {
+fn pty_shell_gets_only_allowed_client_env_and_no_helper_private_variables() {
     let place = Place::new();
     let mut h = Helper::start(
         &place,
-        &format!(".:{}:/usr/bin::/bin", place.bin().display()),
+        &path_with_bin(&place),
         place.tmp.path(),
         &[
             ("VR_SERVER_GRACE_MS", "60000"),
@@ -506,17 +521,6 @@ fn pty_agent_gets_argv_only_allowed_env_and_no_helper_descriptor() {
             ("TERM", "screen"),
         ],
     );
-    // argv: no shell between the client and the program.
-    let (id, _) = h.agent(&["args", "a b", "x; id", "$(id)", "`id`"], &marker("args"));
-    h.output_until(id, "ARGS[a b][x; id][$(id)][`id`]", WAIT);
-    assert_eq!(
-        h.res(id, WAIT),
-        Ok(Response::PtyExit {
-            code: Some(0),
-            signal: None
-        })
-    );
-
     let client_env = [
         ("COLORTERM", "truecolor"),
         ("LANG", "C.UTF-8"),
@@ -532,21 +536,11 @@ fn pty_agent_gets_argv_only_allowed_env_and_no_helper_descriptor() {
         ("PATH", "/local/bin"),
         ("LD_PRELOAD", "/local/x.so"),
     ];
-    let id = h.req(Request::PtyOpen {
-        root: None,
-        rel: Vec::new(),
-        program: Program::Agent {
-            tool: AgentTool::Claude,
-            args: vec![b"env".to_vec()],
-        },
-        env: client_env
-            .iter()
-            .map(|(k, v)| ((*k).to_string(), v.as_bytes().to_vec()))
-            .collect(),
-        cols: 80,
-        rows: 24,
-        px: (0, 0),
-    });
+    let m = marker("env");
+    let mut env: Vec<(&str, &str)> = client_env.to_vec();
+    env.push(("LC_IDENTIFICATION", m.as_str()));
+    let (id, _) = h.open(Program::Shell, &env);
+    h.type_in(id, "exec fakeprog env\n");
     let out = h.output_until(id, "ENV-END", WAIT);
     let vars: Vec<(String, String)> = out
         .split("ENV-START")
@@ -566,24 +560,29 @@ fn pty_agent_gets_argv_only_allowed_env_and_no_helper_descriptor() {
         Some("kept"),
         "the helper's own environment"
     );
-    assert_eq!(
-        get("PATH"),
-        Some(format!("{}:/usr/bin:/bin", place.bin().display()).as_str()),
-        "relative PATH entries dropped for agents"
-    );
     for (name, value) in client_env.iter().skip(4) {
         assert!(
-            vars.iter()
-                .all(|(k, v)| k != name || *name == "PATH" && v != value),
-            "{name} reached the agent: {out:?}"
+            vars.iter().all(|(k, v)| k != name || v != value),
+            "{name} reached the child: {out:?}"
         );
-        assert!(!out.contains(value), "{value} reached the agent");
+        assert!(!out.contains(value), "{value} reached the child");
     }
     assert_eq!(get("VR_SERVER_GRACE_MS"), None, "helper-private variable");
     let _ = h.res(id, WAIT);
+    h.shutdown();
+}
 
+#[test]
+fn pty_child_has_only_the_pty_as_stdio() {
+    let place = Place::new();
+    let mut h = Helper::start(
+        &place,
+        &path_with_bin(&place),
+        place.tmp.path(),
+        &[("VR_SERVER_GRACE_MS", "60000")],
+    );
     // Only the PTY as stdio; nothing else of the helper (its fd 0/1 are the transport).
-    let (id, _) = h.agent(&["fds"], &marker("fds"));
+    let (id, _) = h.prog(&["fds"], &marker("fds"));
     let out = h.output_until(id, "FDS-END", WAIT);
     let fds: Vec<String> = out
         .split("FDS-START")
@@ -607,73 +606,11 @@ fn pty_agent_gets_argv_only_allowed_env_and_no_helper_descriptor() {
 }
 
 #[test]
-fn pty_agents_and_which_use_absolute_path_entries_only() {
-    let place = Place::new();
-    // The workspace holds its own `claude` and `codex`; PATH starts with `.` and has an empty
-    // entry, both of which mean the current folder.
-    let ws = place.tmp.path().join("ws");
-    fs::create_dir(&ws).expect("ws");
-    write_exec(
-        &ws.join("claude"),
-        "#!/bin/sh\necho WORKSPACE-CLAUDE\nsleep 5\n",
-    );
-    write_exec(&ws.join("codex"), "#!/bin/sh\necho WORKSPACE-CODEX\n");
-    // Only `sh` is reachable through an absolute entry: a host that keeps a real `claude` or
-    // `codex` in /usr/bin would otherwise be started by the first loop.
-    let shbin = place.tmp.path().join("shbin");
-    fs::create_dir(&shbin).expect("shbin");
-    std::os::unix::fs::symlink("/bin/sh", shbin.join("sh")).expect("sh link");
-    let mut h = Helper::start(&place, &format!(".::{}", shbin.display()), &ws, &[]);
-    for tool in [AgentTool::Claude, AgentTool::Codex] {
-        let id = h.req(Request::PtyOpen {
-            root: None,
-            rel: Vec::new(),
-            program: Program::Agent {
-                tool,
-                args: Vec::new(),
-            },
-            env: Vec::new(),
-            cols: 80,
-            rows: 24,
-            px: (0, 0),
-        });
-        assert_eq!(h.res(id, WAIT), Err(RpcError::NoTool), "{tool:?}");
-    }
-    let id = h.req(Request::Which {
-        names: vec!["claude".into(), "codex".into(), "sh".into()],
-    });
-    match h.res(id, WAIT) {
-        Ok(Response::Found(f)) => {
-            assert_eq!(f[0], None);
-            assert_eq!(f[1], None);
-            let sh = f[2].clone().expect("sh found");
-            assert_eq!(sh, shbin.join("sh").as_os_str().as_encoded_bytes());
-        }
-        other => panic!("{other:?}"),
-    }
-    h.shutdown();
-
-    let mut h = Helper::start(&place, &place.bin().display().to_string(), &ws, &[]);
-    let id = h.req(Request::Which {
-        names: vec!["claude".into(), "codex".into()],
-    });
-    let want = place.bin().join("claude");
-    assert_eq!(
-        h.res(id, WAIT),
-        Ok(Response::Found(vec![
-            Some(want.as_os_str().as_encoded_bytes().to_vec()),
-            None
-        ]))
-    );
-    h.shutdown();
-}
-
-#[test]
 fn pty_output_waits_for_credit() {
     let place = Place::new();
     let mut h = Helper::start(&place, &path_with_bin(&place), place.tmp.path(), &[]);
     let m = marker("credit");
-    let (id, _) = h.agent(&["flood"], &m);
+    let (id, _) = h.prog(&["flood"], &m);
     // Without Credit the server stops at the initial 256 KiB.
     let mut got = 0usize;
     let mut quiet_since = Instant::now();
@@ -709,7 +646,7 @@ fn pty_cancel_runs_the_ladder_on_the_whole_session() {
     let mut h = Helper::start(&place, &path_with_bin(&place), place.tmp.path(), &[]);
     let m = marker("ladder");
     // Ignores SIGHUP and SIGTERM (its wait inherits that).
-    let (id, _) = h.agent(&["hold"], &m);
+    let (id, _) = h.prog(&["hold"], &m);
     h.output_until(id, "READY", WAIT);
     assert!(!with_marker(&m).is_empty());
     let t = Instant::now();
@@ -741,10 +678,10 @@ fn pty_kill_signal_ends_the_session_and_shutdown_sweeps_escaped_orphans() {
     let m = marker("escape");
     // The first escaped wait leaves the session under a live parent; the second (`( … &)`)
     // leaves it and is orphaned at once (re-parented to the helper, a child subreaper).
-    let (id, _) = h.agent(&["escape"], &m);
+    let (id, _) = h.prog(&["escape"], &m);
     h.output_until(id, "READY", WAIT);
     thread::sleep(Duration::from_millis(300));
-    assert_eq!(with_marker(&m).len(), 3, "agent + two escaped waits");
+    assert_eq!(with_marker(&m).len(), 3, "program + two escaped waits");
     let r = h.req(Request::PtySignal {
         pty: id,
         sig: PtySig::Kill,
@@ -769,7 +706,7 @@ fn pty_seventeenth_is_busy_and_shutdown_ends_every_session_in_time() {
     let m = marker("cap");
     let mut ids = Vec::new();
     for _ in 0..vr_server::limits::MAX_PTYS {
-        let (id, _) = h.agent(&["noread"], &m);
+        let (id, _) = h.prog(&["noread"], &m);
         ids.push(id);
     }
     let over = h.req(Request::PtyOpen {
@@ -792,7 +729,7 @@ fn pty_seventeenth_is_busy_and_shutdown_ends_every_session_in_time() {
     });
     assert_eq!(h.res(r, WAIT), Ok(Response::Ok));
     let _ = h.res(ids[0], WAIT);
-    let (_again, _) = h.agent(&["hold"], &m);
+    let (_again, _) = h.prog(&["hold"], &m);
     let took = h.shutdown();
     // One child ignores SIGHUP and SIGTERM: the ladder reaches SIGKILL at 5 s, well inside the
     // client's 10 s Shutdown deadline.
@@ -805,13 +742,16 @@ const PASTE: usize = 255 * 1024;
 const INPUT_CREDIT: usize = vr_proto::limits::INITIAL_PTY_INPUT_CREDIT as usize;
 
 struct Paced {
+    /// Bytes typed into the stream before the pastes (the shell's `exec` line): the helper
+    /// grants written input back only in batches, so they may still hold part of the credit.
+    before: usize,
     sent: usize,
     granted: usize,
 }
 
 impl Paced {
     fn credit(&self) -> usize {
-        INPUT_CREDIT + self.granted - self.sent
+        INPUT_CREDIT + self.granted - self.before - self.sent
     }
 }
 
@@ -849,6 +789,7 @@ impl Helper {
         let blob = ("y".repeat(1023) + "\n").repeat(PASTE / 1024);
         let total = pastes * PASTE;
         let mut p = Paced {
+            before: self.typed.get(&stream).copied().unwrap_or(0),
             sent: 0,
             granted: 0,
         };
@@ -890,7 +831,7 @@ fn pty_repeated_large_pastes_into_a_program_that_reads_nothing_wait_and_it_lives
     let place = Place::new();
     let mut h = Helper::start(&place, &path_with_bin(&place), place.tmp.path(), &[]);
     let m = marker("noread-pastes");
-    let (id, _) = h.agent(&["noread"], &m);
+    let (id, _) = h.prog(&["noread"], &m);
     h.output_until(id, "READY", WAIT);
     // Five pastes just under the client's paste cap: the PTY takes a little, the rest waits on
     // the client side for credit that does not come.
@@ -900,7 +841,10 @@ fn pty_repeated_large_pastes_into_a_program_that_reads_nothing_wait_and_it_lives
         "a program that reads nothing took {} bytes",
         p.sent
     );
-    assert!(p.sent >= INPUT_CREDIT, "the starting credit was not usable");
+    assert!(
+        p.before + p.sent >= INPUT_CREDIT,
+        "the starting credit was not usable"
+    );
     assert!(
         p.granted < INPUT_CREDIT,
         "{} bytes granted for a program that reads nothing",
@@ -939,7 +883,7 @@ fn pty_closing_a_tab_whose_input_waits_ends_every_thread_of_that_pty() {
     h.ping(1);
     let base = threads_of(helper);
     let m = marker("noread-close");
-    let (id, _) = h.agent(&["noread"], &m);
+    let (id, _) = h.prog(&["noread"], &m);
     h.output_until(id, "READY", WAIT);
     // The helper's PTY writer is now blocked on a full PTY.
     let p = h.paced_pastes(id, 5, Duration::from_secs(1));
@@ -967,7 +911,7 @@ fn pty_input_credit_comes_back_as_the_program_reads_it() {
     let place = Place::new();
     let mut h = Helper::start(&place, &path_with_bin(&place), place.tmp.path(), &[]);
     let m = marker("drain");
-    let (id, _) = h.agent(&["drain"], &m);
+    let (id, _) = h.prog(&["drain"], &m);
     h.output_until(id, "READY", WAIT);
     let t = Instant::now();
     let mut p = h.paced_pastes(id, 4, WAIT);
@@ -983,7 +927,12 @@ fn pty_input_credit_comes_back_as_the_program_reads_it() {
         t.elapsed()
     );
     // Grants never exceed what was sent.
-    assert!(p.granted <= p.sent, "{} granted for {}", p.granted, p.sent);
+    assert!(
+        p.granted <= p.before + p.sent,
+        "{} granted for {}",
+        p.granted,
+        p.before + p.sent
+    );
     h.shutdown();
     wait_none(&m, WAIT);
 }
@@ -994,7 +943,7 @@ fn pty_input_past_the_credit_ends_the_stream_busy_and_closes_the_session() {
     let place = Place::new();
     let mut h = Helper::start(&place, &path_with_bin(&place), place.tmp.path(), &[]);
     let m = marker("overflow");
-    let (id, _) = h.agent(&["noread"], &m);
+    let (id, _) = h.prog(&["noread"], &m);
     h.output_until(id, "READY", WAIT);
     let chunk = vec![b'x'; 65_536];
     for _ in 0..40 {
@@ -1017,7 +966,7 @@ fn pty_a_burst_of_tiny_input_frames_within_the_credit_reaches_a_slow_reader_in_o
     let place = Place::new();
     let mut h = Helper::start(&place, &path_with_bin(&place), place.tmp.path(), &[]);
     let m = marker("tiny-frames");
-    let (id, _) = h.agent(&["slowcat"], &m);
+    let (id, _) = h.prog(&["slowcat"], &m);
     h.output_until(id, "READY", WAIT);
     // One write holding every frame: the helper decodes them as fast as it can, while the
     // program does not read for a second.
@@ -1082,7 +1031,7 @@ fn pty_orphans_that_stay_in_the_session_are_reaped() {
     let m = marker("orphan");
     // `(sleep 0.2 &)`: the subshell exits at once, `sleep` is re-parented to the helper (a child
     // subreaper) while still in the PTY session, and exits 0.2 s later.
-    let (id, _) = h.agent(&["orphan"], &m);
+    let (id, _) = h.prog(&["orphan"], &m);
     h.output_until(id, "READY", WAIT);
     thread::sleep(Duration::from_millis(500));
     // Reaped within the record interval (2 s), not left for the connection's life.
@@ -1112,11 +1061,11 @@ fn pty_tab_close_ends_recorded_descendants_that_left_the_session() {
     let m = marker("recorded");
     // The escaped wait leaves the session (setsid) under a parent that lives 3 s, long enough to be
     // recorded; then it is orphaned and re-parented to the helper.
-    let (id, _) = h.agent(&["recorded"], &m);
+    let (id, _) = h.prog(&["recorded"], &m);
     h.output_until(id, "READY", WAIT);
     thread::sleep(Duration::from_millis(3500));
     let left = with_marker(&m);
-    assert_eq!(left.len(), 2, "agent's wait + escaped wait: {left:?}");
+    assert_eq!(left.len(), 2, "program's wait + escaped wait: {left:?}");
     assert!(
         left.iter()
             .any(|p| stat_of(*p).is_some_and(|(_, pp)| pp == helper)),
@@ -1152,15 +1101,13 @@ fn pty_children_get_the_starting_umask_and_may_raise_the_core_limit() {
     let m = marker("limits");
     let dir = place.tmp.path().join("home");
     let (id, _) = h.open(
-        Program::Agent {
-            tool: AgentTool::Claude,
-            args: vec![b"limits".to_vec()],
-        },
+        Program::Shell,
         &[
             ("LC_IDENTIFICATION", m.as_str()),
             ("LC_VRPROBE", dir.to_str().expect("utf8")),
         ],
     );
+    h.type_in(id, "exec fakeprog limits\n");
     let out = h.output_until(id, "]\r\n", WAIT);
     assert!(
         out.contains("U[0027] C[0] H["),
@@ -1201,10 +1148,7 @@ fn pty_open_in_an_open_root_starts_in_that_folder_until_close() {
         h.req(Request::PtyOpen {
             root: Some(root),
             rel: rel.as_bytes().to_vec(),
-            program: Program::Agent {
-                tool: AgentTool::Claude,
-                args: vec![b"noread".to_vec()],
-            },
+            program: Program::Shell,
             env: Vec::new(),
             cols: 80,
             rows: 24,

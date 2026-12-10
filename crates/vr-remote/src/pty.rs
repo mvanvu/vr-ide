@@ -26,8 +26,8 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
 use std::time::Duration;
 
-use vr_proto::limits::{ENV_MAX, INITIAL_PTY_CREDIT, WHICH_MAX};
-pub use vr_proto::msg::{AgentTool, Program};
+use vr_proto::limits::{ENV_MAX, INITIAL_PTY_CREDIT};
+pub use vr_proto::msg::Program;
 use vr_proto::msg::{Event, PtySig, Request, Response};
 use vr_term::{Foreground, PtyControl, PtyLink, PtySignal, TermError, TermStatus};
 
@@ -56,7 +56,7 @@ const CREDIT_BATCH: u32 = INITIAL_PTY_CREDIT / 4;
 pub struct PtyRequest {
     /// Absolute folder on the server to start in; `None` is the user's home there.
     pub dir: Option<PathBuf>,
-    /// The login shell or a known agent with its arguments (SEC-R18).
+    /// The login shell (SEC-R18).
     pub program: Program,
     /// Candidate variables, e.g. [`local_env`]; only [`env_allowed`] ones with plain values are
     /// sent (SEC-R19).
@@ -341,39 +341,6 @@ impl Remote {
             input: in_w.into(),
             control,
         })
-    }
-
-    /// The server's absolute path of each tool, found only on absolute entries of its `PATH`
-    /// (SEC-R18); `None` for one that is not there. A failed call (link down, refused) gives
-    /// `None` for every name; use [`Remote::try_which`] to tell those apart.
-    pub fn which(&self, names: &[&str]) -> Vec<Option<PathBuf>> {
-        self.try_which(names)
-            .unwrap_or_else(|_| vec![None; names.len()])
-    }
-
-    /// [`Remote::which`] that reports a failed call. At most 8 names per call.
-    pub fn try_which(&self, names: &[&str]) -> Result<Vec<Option<PathBuf>>, RemoteError> {
-        if names.is_empty() {
-            return Ok(Vec::new());
-        }
-        if names.len() > WHICH_MAX {
-            return Err(RemoteError::Invalid(vr_proto::ProtoError::Encode));
-        }
-        let req = Request::Which {
-            names: names.iter().map(|n| (*n).to_owned()).collect(),
-        };
-        match self.call(req, CALL_DEADLINE)? {
-            // The session already checked that the list has one entry per name.
-            Response::Found(found) => Ok(found
-                .into_iter()
-                .map(|p| {
-                    let p = PathBuf::from(OsString::from_vec(p?));
-                    // A hostile server's relative answer is not a found tool.
-                    p.is_absolute().then_some(p)
-                })
-                .collect()),
-            _ => Err(RemoteError::Invalid(vr_proto::ProtoError::Decode)),
-        }
     }
 }
 

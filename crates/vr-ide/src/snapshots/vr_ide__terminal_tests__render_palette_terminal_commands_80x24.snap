@@ -1,6 +1,5 @@
 ---
 source: crates/vr-ide/src/terminal_tests.rs
-assertion_line: 1532
 expression: t.backend()
 ---
 " /p                                                                             "
@@ -10,14 +9,14 @@ expression: t.backend()
 "    │ Terminal: Focus Next Terminal  terminal.next                      f8 │    "
 "    │ Terminal: Focus Previous Terminal  terminal.prev            shift+f8 │ —  "
 "  ST│ Terminal: Hide Terminal  terminal.hide                     shift+f12 │ —  "
-"   +│ Terminal: Increase Panel Size  terminal.grow                 ctrl+f8 │ —  "
-"  ct│ Terminal: Toggle Full Screen  terminal.full_screen               f11 │    "
-"  f1│ Terminal: Toggle Panel Position  terminal.toggle_position    ctrl+f7 │ —  "
+"  ct│ Terminal: Increase Panel Size  terminal.grow                 ctrl+f8 │ —  "
+"  f1│ Terminal: Toggle Full Screen  terminal.full_screen               f11 │    "
+"  ct│ Terminal: Toggle Panel Position  terminal.toggle_position    ctrl+f7 │ —  "
 "  ct│ Terminal: Toggle Terminal  terminal.toggle                    ctrl+` │ —  "
 "  ct└──────────────────────────────────────────────────────────────────────┘    "
-"  ctrl+`  Terminal                      │ VR-IDE ─────────────────────────────  "
-"  f12     AI panel                      │ CPU                                —  "
-"  ctrl+q  Quit                          │ RSS                                —  "
+"  ctrl+q  Quit                          │ VR-IDE ─────────────────────────────  "
+"                                        │ CPU                                —  "
+"                                        │ RSS                                —  "
 "                                        │                                       "
 "                                        │ CALENDAR          ‹ Tháng 1 · 2025 ›  "
 "                                        │ Thứ Tư 01/01/2025 · Âm lịch 2/12      "

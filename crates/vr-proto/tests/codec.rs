@@ -909,12 +909,6 @@ fn place(field: &str) -> Option<Place> {
             })
         }),
         "Request::GitProbe.paths[]" => Bytes(|p| req(Request::GitProbe { paths: vec![p] })),
-        "Request::Which.names" => Count(|n| {
-            req(Request::Which {
-                names: vec!["git".into(); n],
-            })
-        }),
-        "Request::Which.names[]" => Text(|s| req(Request::Which { names: vec![s] })),
         "Request::PtyOpen.rel" => Bytes(|r| {
             let Request::PtyOpen {
                 root,
@@ -931,60 +925,6 @@ fn place(field: &str) -> Option<Place> {
             req(Request::PtyOpen {
                 root,
                 rel: r,
-                program,
-                env,
-                cols,
-                rows,
-                px,
-            })
-        }),
-        "Program::Agent.args" => Count(|n| {
-            let Request::PtyOpen {
-                root,
-                rel,
-                env,
-                cols,
-                rows,
-                px,
-                ..
-            } = pty_open()
-            else {
-                unreachable!()
-            };
-            let program = Program::Agent {
-                tool: AgentTool::Claude,
-                args: vec![b"-c".to_vec(); n],
-            };
-            req(Request::PtyOpen {
-                root,
-                rel,
-                program,
-                env,
-                cols,
-                rows,
-                px,
-            })
-        }),
-        "Program::Agent.args[]" => Bytes(|a| {
-            let Request::PtyOpen {
-                root,
-                rel,
-                env,
-                cols,
-                rows,
-                px,
-                ..
-            } = pty_open()
-            else {
-                unreachable!()
-            };
-            let program = Program::Agent {
-                tool: AgentTool::Codex,
-                args: vec![a],
-            };
-            req(Request::PtyOpen {
-                root,
-                rel,
                 program,
                 env,
                 cols,
@@ -1336,8 +1276,6 @@ fn place(field: &str) -> Option<Place> {
                 head: Some(s),
             })]))
         }),
-        "Response::Found" => Count(|n| ok(Response::Found(vec![None; n]))),
-        "Response::Found[]" => Bytes(|p| ok(Response::Found(vec![Some(p)]))),
         "Event::DirBatch" => Count(|n| {
             evt(Event::DirBatch(vec![
                 DirEntry {
@@ -1454,16 +1392,6 @@ fn text_cases(rule: Rule) -> (Vec<String>, Vec<String>) {
         Rule::Text(n) => (
             vec![String::new(), s(n), format!("{}é", s(n - 2))],
             vec![s(n + 1), format!("{}é", s(n - 1))],
-        ),
-        Rule::ToolName => (
-            vec!["claude".into(), "a.b-c_9".into(), s(limits::TOOL_NAME_MAX)],
-            vec![
-                String::new(),
-                "Claude".into(),
-                "a b".into(),
-                "a/b".into(),
-                s(limits::TOOL_NAME_MAX + 1),
-            ],
         ),
         Rule::EnvName => (
             vec!["LANG".into(), "LC_ALL".into(), s(limits::TEXT_MAX)],
@@ -1595,8 +1523,6 @@ fn bound_table_names_are_unique_and_lists_match_the_contract() {
         Some(Rule::Bytes(1024 * 1024))
     );
     assert_eq!(rule("Request::GitProbe.paths"), Some(Rule::Items(256)));
-    assert_eq!(rule("Request::Which.names"), Some(Rule::Items(8)));
-    assert_eq!(rule("Request::Which.names[]"), Some(Rule::ToolName));
     assert_eq!(rule("Request::PtyOpen.env"), Some(Rule::Items(32)));
     assert_eq!(rule("Request::Search.roots"), Some(Rule::Items(64)));
     assert_eq!(rule("Request::FileList.roots"), Some(Rule::Items(64)));
@@ -1639,7 +1565,6 @@ fn server_variant(m: &ServerMsg) -> &'static str {
             Response::FileListDone { .. } => "FileListDone",
             Response::GitDone { .. } => "GitDone",
             Response::Probes(_) => "Probes",
-            Response::Found(_) => "Found",
             Response::PtyExit { .. } => "PtyExit",
         },
         ServerMsg::Res { res: Err(_), .. } => "Error",
@@ -1675,7 +1600,6 @@ fn server_to_client_messages_are_answers_and_stream_events_only() {
         "FileListDone",
         "GitDone",
         "Probes",
-        "Found",
         "PtyExit",
         "Error",
         "DirBatch",

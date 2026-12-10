@@ -480,6 +480,38 @@ mod tests {
         out
     }
 
+    /// Longest wait for an expected event. A loaded machine can stall the whole test process
+    /// for over a second; an event the watcher lost still fails, at this bound.
+    const LATE: Duration = Duration::from_secs(10);
+
+    /// Quiet time after the last expected event in which an extra event still fails the test:
+    /// two debounce windows (a following batch) plus a tick.
+    const TAIL: Duration = Duration::from_millis(500);
+
+    /// The events of one action: waits up to `LATE` until `n` events have come, then adds
+    /// whatever else arrives within `TAIL`. A wrong, missing or extra event still fails the
+    /// caller's `assert_eq!`; a late one under load does not.
+    fn events(rx: &Receiver<FsEvent>, n: usize) -> Vec<FsEvent> {
+        let start = Instant::now();
+        let end = start + LATE;
+        let mut out = Vec::new();
+        while out.len() < n {
+            let Some(left) = end.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            match rx.recv_timeout(left) {
+                Ok(e) => out.push(e),
+                Err(_) => break,
+            }
+        }
+        let took = start.elapsed();
+        if took > Duration::from_millis(700) {
+            eprintln!("late events: waited {took:?} for {n}, got {out:?}");
+        }
+        out.extend(collect(rx, TAIL));
+        out
+    }
+
     /// The first event within `d`, and how long it took.
     fn first(rx: &Receiver<FsEvent>, d: Duration) -> Option<(FsEvent, Duration)> {
         let t = Instant::now();
@@ -560,8 +592,7 @@ mod tests {
         let tmp = dir.path().join("a.txt.agent-tmp");
         fs::write(&tmp, "new").unwrap();
         fs::rename(&tmp, &p).unwrap();
-        let events = collect(&rx, Duration::from_millis(900));
-        assert_eq!(events, vec![FsEvent::Modified(p)]);
+        assert_eq!(events(&rx, 1), vec![FsEvent::Modified(p)]);
     }
 
     #[test]
@@ -597,17 +628,11 @@ mod tests {
         let saved = fs::read(&p).unwrap();
         assert_eq!(collect(&rx, Duration::from_millis(600)), vec![]);
         fs::write(&p, "agent edit\n").unwrap();
-        assert_eq!(
-            collect(&rx, Duration::from_millis(600)),
-            vec![FsEvent::Modified(p.clone())]
-        );
+        assert_eq!(events(&rx, 1), vec![FsEvent::Modified(p.clone())]);
         doc.reload().unwrap();
         // `git checkout` (or the agent undoing itself) puts our earlier save back.
         fs::write(&p, &saved).unwrap();
-        assert_eq!(
-            collect(&rx, Duration::from_millis(600)),
-            vec![FsEvent::Modified(p.clone())]
-        );
+        assert_eq!(events(&rx, 1), vec![FsEvent::Modified(p.clone())]);
         assert_eq!(doc.check_disk(), crate::document::DiskState::ChangedOnDisk);
     }
 
@@ -626,10 +651,7 @@ mod tests {
         assert_eq!(collect(&rx, Duration::from_millis(600)), vec![]);
         // Rewritten with identical bytes by someone else: a new write, not our save.
         fs::write(&p, &saved).unwrap();
-        assert_eq!(
-            collect(&rx, Duration::from_millis(600)),
-            vec![FsEvent::Modified(p.clone())]
-        );
+        assert_eq!(events(&rx, 1), vec![FsEvent::Modified(p.clone())]);
     }
 
     #[test]
@@ -640,20 +662,11 @@ mod tests {
         fs::create_dir(dir.path().join("sub")).unwrap();
         w.watch(dir.path()).unwrap();
         fs::write(&a, "x").unwrap();
-        assert_eq!(
-            collect(&rx, Duration::from_millis(700)),
-            vec![FsEvent::Created(a.clone())]
-        );
+        assert_eq!(events(&rx, 1), vec![FsEvent::Created(a.clone())]);
         fs::rename(&a, &b).unwrap();
-        assert_eq!(
-            collect(&rx, Duration::from_millis(700)),
-            vec![FsEvent::Renamed(a, b.clone())]
-        );
+        assert_eq!(events(&rx, 1), vec![FsEvent::Renamed(a, b.clone())]);
         fs::remove_file(&b).unwrap();
-        assert_eq!(
-            collect(&rx, Duration::from_millis(700)),
-            vec![FsEvent::Removed(b)]
-        );
+        assert_eq!(events(&rx, 1), vec![FsEvent::Removed(b)]);
     }
 
     #[test]
@@ -730,31 +743,16 @@ mod tests {
         let b = dir.path().join("b.txt");
         w.watch_dir(dir.path()).unwrap();
         fs::write(&a, "x").unwrap();
-        assert_eq!(
-            collect(&rx, Duration::from_millis(700)),
-            vec![FsEvent::Created(a.clone())]
-        );
+        assert_eq!(events(&rx, 1), vec![FsEvent::Created(a.clone())]);
         fs::write(&a, "y").unwrap();
-        assert_eq!(
-            collect(&rx, Duration::from_millis(700)),
-            vec![FsEvent::Modified(a.clone())]
-        );
+        assert_eq!(events(&rx, 1), vec![FsEvent::Modified(a.clone())]);
         fs::rename(&a, &b).unwrap();
-        assert_eq!(
-            collect(&rx, Duration::from_millis(700)),
-            vec![FsEvent::Renamed(a, b.clone())]
-        );
+        assert_eq!(events(&rx, 1), vec![FsEvent::Renamed(a, b.clone())]);
         fs::remove_file(&b).unwrap();
-        assert_eq!(
-            collect(&rx, Duration::from_millis(700)),
-            vec![FsEvent::Removed(b)]
-        );
+        assert_eq!(events(&rx, 1), vec![FsEvent::Removed(b)]);
         let sub = dir.path().join("sub");
         fs::create_dir(&sub).unwrap();
-        assert_eq!(
-            collect(&rx, Duration::from_millis(700)),
-            vec![FsEvent::Created(sub)]
-        );
+        assert_eq!(events(&rx, 1), vec![FsEvent::Created(sub)]);
     }
 
     /// Kernel inotify watches held by the watcher that watches `dir`: the lines of the one
@@ -792,10 +790,7 @@ mod tests {
         // A direct entry is still reported, so the silence above is not a dead watcher.
         let direct = dir.path().join("direct.txt");
         fs::write(&direct, "x").unwrap();
-        assert_eq!(
-            collect(&rx, Duration::from_millis(700)),
-            vec![FsEvent::Created(direct)]
-        );
+        assert_eq!(events(&rx, 1), vec![FsEvent::Created(direct)]);
     }
 
     #[test]
@@ -807,47 +802,85 @@ mod tests {
         w.watch_dir(dir.path()).unwrap();
         let a = dir.path().join("a.txt");
         fs::write(&a, "x").unwrap();
-        assert_eq!(
-            collect(&rx, Duration::from_millis(700)),
-            vec![FsEvent::Created(a)]
-        );
+        assert_eq!(events(&rx, 1), vec![FsEvent::Created(a)]);
         w.unwatch_dir(dir.path());
         fs::write(dir.path().join("b.txt"), "x").unwrap();
         assert_eq!(collect(&rx, Duration::from_millis(600)), vec![]);
         // The open file in the same directory is still watched.
         fs::write(&open, "2").unwrap();
-        assert_eq!(
-            collect(&rx, Duration::from_millis(700)),
-            vec![FsEvent::Modified(open.clone())]
-        );
+        assert_eq!(events(&rx, 1), vec![FsEvent::Modified(open.clone())]);
         w.unwatch(&open);
         assert_eq!(inotify_watches(dir.path()), 0);
     }
 
     #[test]
-    fn dir_watch_of_ten_thousand_subdirs_is_one_watch_and_fast() {
+    fn dir_watch_of_ten_thousand_subdirs_is_one_watch_and_no_walk() {
         let (dir, mut w, rx) = setup();
+        let ends = [dir.path().join("d00000"), dir.path().join("d09999")];
         for i in 0..10_000 {
             fs::create_dir(dir.path().join(format!("d{i:05}"))).unwrap();
         }
+        // The watch count is the O(1) proof for inotify; the access times prove nothing listed
+        // the directory or its subdirectories (any walk, or a file-id cache filling itself,
+        // starts with a listing). Unlike a time bound, neither depends on machine load.
+        let listed = ListProbe::new([dir.path(), &ends[0], &ends[1]]);
         let t = Instant::now();
         w.watch_dir(dir.path()).unwrap();
-        let took = t.elapsed();
-        eprintln!("watch_dir over 10,000 subdirs took {took:?}");
-        // The watch count is the O(1) proof; the time bound only catches a walk (10k dirs in
-        // a debug build cost far more) while leaving room for a loaded CI runner.
+        eprintln!("watch_dir over 10,000 subdirs took {:?}", t.elapsed());
         assert_eq!(inotify_watches(dir.path()), 1);
-        assert!(took < Duration::from_millis(50), "watch_dir took {took:?}");
+        assert_eq!(listed.read(), Vec::<PathBuf>::new(), "watch_dir listed");
         let t = Instant::now();
         w.unwatch_dir(dir.path());
-        let took = t.elapsed();
-        eprintln!("unwatch_dir took {took:?}");
-        assert!(
-            took < Duration::from_millis(50),
-            "unwatch_dir took {took:?}"
-        );
+        eprintln!("unwatch_dir took {:?}", t.elapsed());
         assert_eq!(inotify_watches(dir.path()), 0);
+        assert_eq!(listed.read(), Vec::<PathBuf>::new(), "unwatch_dir listed");
         assert_eq!(collect(&rx, Duration::from_millis(300)), vec![]);
+        assert_eq!(listed.read(), Vec::<PathBuf>::new(), "listed later");
+        listed.assert_live();
+    }
+
+    /// Tells which of some directories were listed (`readdir`) since it was made, from their
+    /// access times: these are set far in the past, so a listing moves them to now while a
+    /// `stat`, `open` or path lookup leaves them.
+    struct ListProbe {
+        dirs: Vec<PathBuf>,
+        old: std::time::SystemTime,
+    }
+
+    impl ListProbe {
+        fn new<'a>(dirs: impl IntoIterator<Item = &'a Path>) -> Self {
+            let old = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+            let dirs: Vec<PathBuf> = dirs.into_iter().map(Path::to_path_buf).collect();
+            for d in &dirs {
+                let times = fs::FileTimes::new().set_accessed(old);
+                fs::File::open(d).unwrap().set_times(times).unwrap();
+            }
+            let probe = Self { dirs, old };
+            assert_eq!(probe.read(), Vec::<PathBuf>::new(), "access time not set");
+            probe
+        }
+
+        /// The directories listed so far.
+        fn read(&self) -> Vec<PathBuf> {
+            self.dirs
+                .iter()
+                .filter(|d| fs::metadata(d).unwrap().accessed().unwrap() != self.old)
+                .cloned()
+                .collect()
+        }
+
+        /// Fails when this file system does not record listings (e.g. mounted `noatime`),
+        /// which would make every `read` above pass without proving anything.
+        fn assert_live(&self) {
+            for d in &self.dirs {
+                fs::read_dir(d).unwrap().for_each(drop);
+            }
+            assert_eq!(
+                self.read(),
+                self.dirs,
+                "listing does not update access times here; the probe proves nothing"
+            );
+        }
     }
 
     #[test]
@@ -863,10 +896,7 @@ mod tests {
         assert_eq!(inotify_watches(outside.path()), 0);
         let direct = dir.path().join("direct.txt");
         fs::write(&direct, "x").unwrap();
-        assert_eq!(
-            collect(&rx, Duration::from_millis(700)),
-            vec![FsEvent::Created(direct)]
-        );
+        assert_eq!(events(&rx, 1), vec![FsEvent::Created(direct)]);
     }
 
     #[test]
@@ -904,10 +934,7 @@ mod tests {
         w.watch(dir.path()).unwrap();
         let dest = dir.path().join("x.php");
         fs::rename(&src, &dest).unwrap();
-        assert_eq!(
-            collect(&rx, Duration::from_millis(700)),
-            vec![FsEvent::Created(dest)]
-        );
+        assert_eq!(events(&rx, 1), vec![FsEvent::Created(dest)]);
     }
 
     /// A tree walked by the caller: every directory is one flat watch, entries of each are
@@ -924,7 +951,7 @@ mod tests {
         assert_eq!(failed[0].0, gone);
         fs::write(a.join("x"), "1").unwrap();
         fs::write(b.join("y"), "1").unwrap();
-        let mut got = collect(&rx, Duration::from_millis(700));
+        let mut got = events(&rx, 2);
         got.sort_by_key(|e| format!("{e:?}"));
         assert_eq!(
             got,
@@ -933,9 +960,6 @@ mod tests {
         w.unwatch_dirs(std::slice::from_ref(&b));
         fs::write(b.join("z"), "1").unwrap();
         fs::write(a.join("w"), "1").unwrap();
-        assert_eq!(
-            collect(&rx, Duration::from_millis(700)),
-            vec![FsEvent::Created(a.join("w"))]
-        );
+        assert_eq!(events(&rx, 1), vec![FsEvent::Created(a.join("w"))]);
     }
 }

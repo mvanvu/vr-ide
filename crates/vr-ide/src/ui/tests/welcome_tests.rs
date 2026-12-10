@@ -245,8 +245,7 @@ fn compact_drops_everything_but_cpu_ram_and_four_keys() {
     ] {
         assert!(screen.contains(kept), "{kept:?} missing:\n{screen}");
     }
-    // The row the project root used to take holds the AI button (D77).
-    assert!(screen.contains("+ AI session"), "{screen}");
+    assert!(screen.contains("Open file"), "{screen}");
 }
 
 #[test]
@@ -355,11 +354,7 @@ fn a_command_without_a_key_has_no_hint() {
     assert!(row.contains("ctrl+`"), "{screen}");
     let dir = tempfile::tempdir().unwrap();
     let user = dir.path().join("keymap.toml");
-    std::fs::write(
-        &user,
-        "\"ctrl+`\" = \"\"\n[terminal]\n\"ctrl+`\" = \"\"\n[ai]\n\"ctrl+`\" = \"\"\n",
-    )
-    .unwrap();
+    std::fs::write(&user, "\"ctrl+`\" = \"\"\n[terminal]\n\"ctrl+`\" = \"\"\n").unwrap();
     app.keymap = vr_config::Keymap::load(Some(&user)).0;
     let screen = lines(&mut app, 120, 40).join("\n");
     assert!(
@@ -531,8 +526,8 @@ fn compact_welcome_does_not_repeat_the_root_and_shows_one_more_hint() {
     .iter()
     .filter(|t| body.contains(*t))
     .count();
-    // The AI button (D77) takes the row of the extra hint.
-    assert_eq!(shown, 2, "{body}");
+    // Three hint rows fit the body at 40x10.
+    assert_eq!(shown, 3, "{body}");
 }
 
 // ---- several roots (W-2) ----------------------------------------------------------------------
@@ -907,12 +902,12 @@ use crate::ui::welcome::{TEST_TODAY, local_date, set_today};
 
 /// Seconds since the epoch of a UTC wall time.
 fn utc(y: i64, mo: i64, d: i64, h: i64) -> i64 {
-    crate::ai::usage::days_from_civil(y, mo, d) * 86_400 + h * 3600
+    crate::time::days_from_civil(y, mo, d) * 86_400 + h * 3600
 }
 
 #[test]
 fn local_date_follows_the_zone() {
-    use crate::ai::limits::Zone;
+    use crate::time::Zone;
     let at = utc(2025, 1, 1, 20);
     assert_eq!(local_date(at, &Zone::fixed("UTC", 0)), (2025, 1, 1));
     assert_eq!(
@@ -1016,7 +1011,7 @@ fn the_compact_welcome_shows_one_date_line_and_keeps_the_rest() {
         assert!(date.contains("01/01/2025"), "{}", before.join("\n"));
         assert!(date.contains("ÂL 2/12/2024"), "{}", before.join("\n"));
         let screen = before.join("\n");
-        for kept in ["AI session", "CPU ", "RAM ", "DSK ", "Go to file"] {
+        for kept in ["CPU ", "RAM ", "DSK ", "Go to file"] {
             assert!(screen.contains(kept), "{kept:?} pushed off:\n{screen}");
         }
         // Only that line: no other almanac row at 40x12.
@@ -1041,9 +1036,8 @@ fn a_leap_month_is_marked() {
     // The first day of 2023's leap month (Vietnam: tháng 2 nhuận Quý Mão).
     let leap = (1..=120)
         .map(|n| {
-            let (y, m, d) = crate::ai::usage::civil_from_days(
-                crate::ai::usage::days_from_civil(2023, 1, 1) + n,
-            );
+            let (y, m, d) =
+                crate::time::civil_from_days(crate::time::days_from_civil(2023, 1, 1) + n);
             (y as i32, m as u32, d as u32)
         })
         .find(|&(y, m, d)| {
@@ -1203,9 +1197,9 @@ fn calendar_snapshots_multi_root_page_form() {
 fn the_grid_starts_on_monday_ends_on_sunday_and_has_no_inner_divider() {
     // D-WS2-20: the grid is bordered whenever its rows fit the card, the facts leaving from the
     // bottom (a six-week month at 120x40 keeps title, hero, grid and legend); one row short of
-    // the bordered grid (120x38) the plain grid shows. A tall screen holds the bordered page whole.
+    // the bordered grid (120x36) the plain grid shows. A tall screen holds the bordered page whole.
     let mut app = on(welcome_app(), NOV_2026, Lang::Vi);
-    for (h, bordered) in [(38, false), (40, true), (74, true)] {
+    for (h, bordered) in [(36, false), (40, true), (74, true)] {
         let rows = lines(&mut app, 120, h);
         let screen = rows.join("\n");
         let head = rows
@@ -1298,14 +1292,14 @@ fn the_grid_is_bordered_whenever_the_column_and_the_rows_fit_it() {
                 assert_eq!(boxed, want, "{date:?} {w}x{h}:\n{}", rows.join("\n"));
             }
         }
-        // The smallest windows with borders: the card starts on row 13 (START hints paired, no
+        // The smallest windows with borders: the card starts on row 11 (START hints paired, no
         // recent files), so a 4-, 5- and 6-week month need 19, 22 and 25 rows of it.
         let boxed = |app: &mut App, w, h| {
             lines(app, w, h)
                 .iter()
                 .any(|r| r.chars().take(58).any(|c| c == '╭' || c == '┼'))
         };
-        let least = 14 + 3 * weeks + 7;
+        let least = 12 + 3 * weeks + 7;
         assert!(boxed(&mut app, 110, least), "{date:?} 110x{least}");
         assert!(
             !boxed(&mut app, 110, least - 1),
@@ -1393,30 +1387,6 @@ fn the_page_and_the_strip_carry_the_whole_date() {
     assert!(right.contains("28/11/2026"), "{right}");
     assert!(right.to_lowercase().contains("thứ bảy"), "{right}");
     assert!(right.contains("Âm lịch 20/10"), "{right}");
-    set_today(TEST_TODAY);
-}
-
-#[test]
-fn at_80x24_recent_keeps_three_files_and_the_account_rows_stay_free() {
-    let mut app = on(welcome_app(), NOV_2026, Lang::En);
-    let rows = lines(&mut app, 80, 24);
-    let recent = rows.iter().position(|r| r.contains("RECENT")).unwrap();
-    for (i, f) in ["src/main.rs", "src/app.rs", "Cargo.toml"]
-        .iter()
-        .enumerate()
-    {
-        assert!(rows[recent + 1 + i].contains(f), "{}", rows.join("\n"));
-    }
-    assert!(!rows[recent + 4].contains("README"), "{}", rows.join("\n"));
-    // Two rows and a rule's worth under RECENT (the reserved accounts rows) hold nothing.
-    for r in &rows[recent + 4..recent + 7] {
-        let left: String = r.chars().take(40).collect();
-        assert!(
-            left.trim().is_empty() || left.trim() == "│",
-            "{}",
-            rows.join("\n")
-        );
-    }
     set_today(TEST_TODAY);
 }
 
@@ -1652,11 +1622,9 @@ fn the_page_shows_whenever_the_shortest_lists_fit() {
     }
     // The page has priority (D177): the recent files give way and one workspace stays, so the
     // 23 rows of a six-week month (the blank rows between weeks included) fit under the
-    // START block from 39 rows, and a taller screen never loses the page.
+    // START block from 35 rows, and a taller screen never loses the page.
     let from = first_page.expect("the page never shows");
-    // P5-W U-2: a block that is never drawn no longer reserves its rule and blank row, so the
-    // page fits 2 rows earlier (37).
-    assert_eq!(from, 37, "the page needs {from} rows");
+    assert_eq!(from, 35, "the page needs {from} rows");
     set_today(TEST_TODAY);
 }
 
@@ -1908,9 +1876,9 @@ fn w1_card_snapshots_at_120x56_120x40_and_80x24() {
 }
 
 /// Rows of a 120-column screen from which the card of a five-week month shows whole, every row of
-/// the image's rhythm included (measured by `w1_the_whole_card_shows_from_120x71`): the START
+/// the image's rhythm included (measured by `w1_the_whole_card_shows_from_120x69`): the START
 /// block with its hints two to a row takes the rows above it.
-const W1_WHOLE_HEIGHT: u16 = 71;
+const W1_WHOLE_HEIGHT: u16 = 69;
 
 /// The card's rows, top to bottom, at the least height that shows all of the image.
 fn w1_whole_card(lang: Lang) -> Vec<String> {
@@ -1941,8 +1909,8 @@ fn w1_used(rows: &[String]) -> usize {
 }
 
 #[test]
-fn w1_the_whole_card_shows_from_120x71() {
-    // The whole image is 57 rows; at 70 rows the last of its blank rows leaves, at 71 all show.
+fn w1_the_whole_card_shows_from_120x69() {
+    // The whole image is 57 rows; at 68 rows the last of its blank rows leaves, at 69 all show.
     let mut app = on(welcome_app(), DEC_2026, Lang::Vi);
     let first = (40..=100u16)
         .find(|&h| {
@@ -1960,7 +1928,6 @@ fn w1_the_whole_card_shows_from_120x71() {
         screen.contains("ctrl+p  Đi tới tệp    f1      Bảng lệnh"),
         "{screen}"
     );
-    assert!(screen.contains("+ Phiên AI"), "{screen}");
     set_today(TEST_TODAY);
 }
 
@@ -2332,23 +2299,23 @@ fn w1_every_element_wears_the_style_of_the_image_in_every_theme() {
 }
 
 #[test]
-fn w1_the_card_at_120x40_keeps_the_week_gaps_and_drops_from_the_bottom() {
+fn w1_the_card_at_120x38_keeps_the_week_gaps_and_drops_from_the_bottom() {
     use ratatui::style::Modifier;
     let theme = w1_theme("synthwave");
     let mut app = on(welcome_app(), DEC_2026, Lang::Vi);
-    let t = w1_draw(&mut app, &theme, 120, 40);
+    let t = w1_draw(&mut app, &theme, 120, 38);
     let buf = t.backend().buffer();
-    let rows = qc_card(&mut app, 120, 40);
+    let rows = qc_card(&mut app, 120, 38);
     let screen = rows.join("\n");
     // START compacts (hints two to a row) so the card shows down to the facts: 26 rows from
     // the title to the status bar.
-    let all = lines(&mut app, 120, 40).join("\n");
+    let all = lines(&mut app, 120, 38).join("\n");
     assert!(
         all.contains("ctrl+p  Đi tới tệp    f1      Bảng lệnh"),
         "{all}"
     );
     assert_eq!(rows.len(), 26, "{screen}");
-    // The bordered grid (D-WS2-13) fits at 120x40: every part down to Sao, in the image's order,
+    // The bordered grid (D-WS2-13) fits at 120x38: every part down to Sao, in the image's order,
     // the rule rows between weeks kept; the optional blank rows of the rhythm (under the title,
     // under the heading, over the legend) leave first and Hỷ thần and below from the bottom.
     assert!(rows[0].starts_with("CALENDAR") && rows[0].trim_end().ends_with("‹ Tháng 12 · 2026 ›"));
@@ -2463,7 +2430,7 @@ fn w1_the_strip_at_80x24_follows_the_page_order_and_styles() {
 fn w1_the_strip_puts_the_moon_mark_before_the_lunar_day() {
     // 28 Nov 2026: its week starts on 23 Nov, the full moon (15/10).
     let mut app = on(welcome_app(), NOV_2026, Lang::Vi);
-    let rows = lines(&mut app, 120, 36);
+    let rows = lines(&mut app, 120, 34);
     let right = right_part(&rows, 59);
     let head = right
         .iter()
@@ -2546,365 +2513,6 @@ fn w1_the_strip_drops_from_the_bottom_in_page_order_and_keeps_the_ngay_label() {
     set_today(TEST_TODAY);
 }
 
-// ---- ACCOUNTS block (C3b, A4b) ----
-
-mod accounts_block {
-    use super::*;
-    use crate::ai::limits::{AccountState, LastUsage, Login};
-    use crate::ai::usage::{self, Window};
-    use crate::ui::welcome::accounts::{Row, TEST_ROWS};
-
-    /// 28 Nov 2026 14:10 UTC.
-    fn now() -> i64 {
-        usage::days_from_civil(2026, 11, 28) * 86_400 + 14 * 3600 + 10 * 60
-    }
-
-    fn window(pct: f64, resets_in: Option<i64>) -> Window {
-        Window {
-            used_percentage: pct,
-            resets_at: resets_in.map(|s| now() + s),
-        }
-    }
-
-    fn row(name: &str, active: bool) -> Row {
-        Row {
-            name: name.into(),
-            active,
-            reports_usage: name.starts_with("claude"),
-            login: Login::Working,
-            limit: None,
-            usage: None,
-        }
-    }
-
-    /// The four states of the mockup: active with usage, limited, signed in without usage
-    /// numbers (codex), login needed.
-    fn four() -> Vec<Row> {
-        let mut active = row("claude", true);
-        active.usage = Some(LastUsage {
-            five_hour: Some(window(63.4, Some(50 * 60))),
-            seven_day: Some(window(41.0, Some(4 * 86_400 + 3600))),
-            as_of: now() - 60,
-        });
-        let mut limited = row("claude@work", false);
-        limited.limit = Some(Some(now() + 3 * 3600 + 10 * 60));
-        let codex = row("codex", false);
-        let mut login = row("codex@team", false);
-        login.login = Login::Needed;
-        vec![active, login, limited, codex]
-    }
-
-    fn with_rows(rows: Vec<Row>) {
-        TEST_ROWS.with(|t| *t.borrow_mut() = Some((rows, now())));
-    }
-
-    fn done() {
-        TEST_ROWS.with(|t| *t.borrow_mut() = None);
-        set_today(TEST_TODAY);
-    }
-
-    #[test]
-    fn accounts_snapshots() {
-        for lang in [Lang::En, Lang::Vi] {
-            with_rows(four());
-            let mut app = on(welcome_app(), NOV_2026, lang);
-            for (w, h) in [(120, 36), (80, 24)] {
-                let t = draw(&mut app, w, h);
-                insta::assert_snapshot!(
-                    format!("welcome_accounts_{}_{w}x{h}", lang_name(lang)),
-                    t.backend()
-                );
-            }
-            // Several roots fill the left column: the week strip and the accounts share the
-            // narrow forms.
-            let mut multi = on(multi_root_app(), NOV_2026, lang);
-            let t = draw(&mut multi, 120, 36);
-            insta::assert_snapshot!(
-                format!("welcome_accounts_multi_root_{}_120x36", lang_name(lang)),
-                t.backend()
-            );
-        }
-        done();
-    }
-
-    #[test]
-    fn rows_say_state_usage_and_reset_in_words() {
-        with_rows(four());
-        let mut app = on(welcome_app(), NOV_2026, Lang::En);
-        let screen = lines(&mut app, 120, 36).join("\n");
-        done();
-        for want in [
-            "ACCOUNTS",
-            "▶ claude",
-            "5h 63% →15:00",
-            "wk 41% →Dec 2 15:10",
-            "limited until 17:20",
-            "login needed",
-            "signed in · usage not reported",
-        ] {
-            assert!(screen.contains(want), "{want:?} missing:\n{screen}");
-        }
-        // Active first, then limited / login needed, then the rest.
-        let at = |s: &str| screen.find(s).unwrap();
-        assert!(at("▶ claude") < at("login needed"));
-        assert!(at("login needed") < at("limited until"));
-        assert!(at("login needed") < at("signed in"));
-        // 4 accounts, none hidden: no problem count.
-        assert!(!screen.contains("! 2"), "{screen}");
-    }
-
-    #[test]
-    fn a_reset_that_passed_reads_as_reset_not_as_the_old_percent() {
-        let mut r = row("claude", true);
-        r.usage = Some(LastUsage {
-            five_hour: Some(window(100.0, Some(-60))),
-            seven_day: Some(window(88.0, Some(86_400))),
-            as_of: now() - 7200,
-        });
-        with_rows(vec![r]);
-        let mut app = on(welcome_app(), NOV_2026, Lang::En);
-        let screen = lines(&mut app, 120, 36).join("\n");
-        done();
-        assert!(screen.contains("5h reset"), "{screen}");
-        assert!(!screen.contains("100%"), "{screen}");
-        // The weekly window has not reset; the report is two hours old.
-        assert!(screen.contains("wk 88% →"), "{screen}");
-        assert!(screen.contains("as of 12:10"), "{screen}");
-    }
-
-    #[test]
-    fn as_of_is_only_for_old_usage() {
-        let mut r = row("claude", true);
-        r.usage = Some(LastUsage {
-            five_hour: Some(window(10.0, Some(3600))),
-            seven_day: None,
-            as_of: now() - 30,
-        });
-        with_rows(vec![r]);
-        let mut app = on(welcome_app(), NOV_2026, Lang::En);
-        let screen = lines(&mut app, 120, 36).join("\n");
-        done();
-        assert!(screen.contains("5h 10% →15:10"), "{screen}");
-        assert!(!screen.contains("as of"), "{screen}");
-    }
-
-    #[test]
-    fn a_limit_with_an_unknown_end_says_limited_without_a_time() {
-        let mut r = row("claude@work", false);
-        r.limit = Some(None);
-        with_rows(vec![row("claude", true), r]);
-        let mut app = on(welcome_app(), NOV_2026, Lang::En);
-        let screen = lines(&mut app, 120, 36).join("\n");
-        done();
-        let line = screen.lines().find(|l| l.contains("claude@work")).unwrap();
-        assert!(line.contains("limited"), "{line}");
-        assert!(!line.contains("until"), "{line}");
-    }
-
-    #[test]
-    fn the_narrow_form_draws_the_active_account_and_counts_the_problems_left_out() {
-        with_rows(four());
-        let mut app = on(welcome_app(), NOV_2026, Lang::En);
-        let screen = lines(&mut app, 80, 24);
-        done();
-        let rule = screen.iter().find(|l| l.contains("ACCOUNTS")).unwrap();
-        assert!(rule.contains("4 · ! 2"), "{rule}");
-        let text = screen.join("\n");
-        assert!(text.contains("▶ claude"), "{text}");
-        assert!(!text.contains("login needed"), "{text}");
-    }
-
-    #[test]
-    fn none_at_40x12_nor_without_accounts() {
-        with_rows(four());
-        let mut app = on(welcome_app(), NOV_2026, Lang::En);
-        let tiny = lines(&mut app, 40, 12).join("\n");
-        assert!(!tiny.contains("ACCOUNTS"), "{tiny}");
-        with_rows(Vec::new());
-        for (w, h) in [(120, 36), (80, 24)] {
-            let screen = lines(&mut app, w, h).join("\n");
-            assert!(!screen.contains("ACCOUNTS"), "{w}x{h}:\n{screen}");
-        }
-        done();
-    }
-
-    #[test]
-    fn every_size_keeps_the_rows_inside_the_screen() {
-        with_rows(four());
-        let mut app = on(welcome_app(), NOV_2026, Lang::Vi);
-        for (w, h) in [
-            (64, 16),
-            (80, 20),
-            (100, 24),
-            (110, 26),
-            (120, 30),
-            (200, 60),
-        ] {
-            let rows = lines(&mut app, w, h);
-            assert_eq!(rows.len(), usize::from(h));
-        }
-        done();
-    }
-
-    #[test]
-    fn the_block_reads_the_shared_state_and_the_account_folders() {
-        let state = tempfile::tempdir().unwrap();
-        crate::ai::accounts::create(state.path(), "claude", "work").unwrap();
-        crate::ai::accounts::create(state.path(), "codex", "team").unwrap();
-        let t = usage::now_secs();
-        let mut map = std::collections::BTreeMap::new();
-        map.insert(
-            "claude/work".to_string(),
-            AccountState {
-                works: true,
-                limited_until: Some(t + 3 * 3600),
-                ..AccountState::default()
-            },
-        );
-        map.insert(
-            "codex/team".to_string(),
-            AccountState {
-                login_needed: true,
-                ..AccountState::default()
-            },
-        );
-        crate::ai::limits::save_state(state.path(), &map).unwrap();
-        let mut app = on(welcome_app(), NOV_2026, Lang::En);
-        app.ai.state_dir = Some(state.path().to_path_buf());
-        let screen = lines(&mut app, 120, 36).join("\n");
-        set_today(TEST_TODAY);
-        let until = usage::reset_clock(t + 3 * 3600, t, crate::ai::limits::Zone::local());
-        assert!(screen.contains("ACCOUNTS"), "{screen}");
-        assert!(
-            screen.contains(&format!("claude@work  limited until {until}")),
-            "{screen}"
-        );
-        assert!(screen.contains("codex@team"), "{screen}");
-        assert!(screen.contains("login needed"), "{screen}");
-        // The tool's own config is not listed once it has named accounts (D63).
-        assert!(
-            !screen
-                .lines()
-                .any(|l| l.contains("· claude  ") || l.contains("· codex  ")),
-            "{screen}"
-        );
-    }
-
-    fn screen_of(rows: Vec<Row>, lang: Lang, w: u16, h: u16) -> String {
-        with_rows(rows);
-        let mut app = on(welcome_app(), NOV_2026, lang);
-        let screen = lines(&mut app, w, h).join("\n");
-        done();
-        screen
-    }
-
-    #[test]
-    fn names_sharing_a_long_prefix_are_told_apart() {
-        let mk = || {
-            vec![
-                row("claude@work-2025-q1", true),
-                row("claude@work-2025-q2", false),
-            ]
-        };
-        // 58 wide: both names whole.
-        let wide = screen_of(mk(), Lang::En, 120, 36);
-        assert!(wide.contains("claude@work-2025-q1"), "{wide}");
-        assert!(wide.contains("claude@work-2025-q2"), "{wide}");
-        // 36 wide: cut in the middle, the end that differs stays.
-        let narrow = screen_of(
-            vec![
-                row("claude@work-2025-q1", false),
-                row("claude@work-2025-q2", false),
-            ],
-            Lang::En,
-            80,
-            30,
-        );
-        let cut: Vec<&str> = narrow
-            .lines()
-            .filter(|l| l.contains("claude@") && l.contains('…'))
-            .collect();
-        assert_eq!(cut.len(), 2, "{narrow}");
-        assert!(cut[0].contains("q1") && cut[1].contains("q2"), "{narrow}");
-    }
-
-    #[test]
-    fn a_signed_in_codex_never_reads_not_used_yet() {
-        let long = "codex@a-very-long-team-name";
-        let mut r = row(long, false);
-        r.reports_usage = false;
-        let screen = screen_of(vec![r], Lang::En, 80, 24);
-        assert!(screen.contains("signed in"), "{screen}");
-        assert!(!screen.contains("not used yet"), "{screen}");
-        assert!(!screen.contains("usage not reported"), "{screen}");
-    }
-
-    #[test]
-    fn a_reset_window_says_reset_beside_a_stale_as_of() {
-        let mut r = row("claude", true);
-        r.usage = Some(LastUsage {
-            five_hour: Some(window(100.0, Some(-60))),
-            seven_day: Some(window(30.0, Some(86_400))),
-            as_of: now() - 3 * 3600,
-        });
-        let screen = screen_of(vec![r], Lang::En, 120, 36);
-        assert!(screen.contains("5h reset"), "{screen}");
-        assert!(screen.contains("as of"), "{screen}");
-    }
-
-    #[test]
-    fn login_needed_sorts_before_limited_and_the_active_stays_first() {
-        let entries = [
-            ("claude", None),
-            ("claude", Some("lim".to_string())),
-            ("codex", Some("login".to_string())),
-            ("codex", Some("plain".to_string())),
-        ];
-        let mut known = std::collections::BTreeMap::new();
-        known.insert(
-            "claude/lim".to_string(),
-            AccountState {
-                works: true,
-                limited_until: Some(now() + 3600),
-                ..AccountState::default()
-            },
-        );
-        known.insert(
-            "codex/login".to_string(),
-            AccountState {
-                login_needed: true,
-                ..AccountState::default()
-            },
-        );
-        known.insert("claude/default".to_string(), AccountState::default());
-        let rows = crate::ui::welcome::accounts::rows_from(
-            &entries,
-            &known,
-            Some(("codex", Some("plain"))),
-            now(),
-        );
-        let names: Vec<&str> = rows.iter().map(|r| r.name.as_str()).collect();
-        assert_eq!(
-            names,
-            ["codex@plain", "codex@login", "claude@lim", "claude"]
-        );
-    }
-
-    #[test]
-    fn the_vietnamese_limit_keeps_its_time_at_80x24() {
-        let mut r = row("claude@alpha", false);
-        r.limit = Some(Some(now() + 3 * 3600 + 10 * 60));
-        let screen = screen_of(vec![row("claude", true), r], Lang::Vi, 120, 40);
-        assert!(screen.contains("17:20"), "{screen}");
-        let mut r = row("claude@alpha", false);
-        r.limit = Some(Some(now() + 3 * 3600 + 10 * 60));
-        r.login = Login::Working;
-        // The single narrow row: the limited account is first once nothing is active.
-        let narrow = screen_of(vec![r], Lang::Vi, 80, 24);
-        assert!(narrow.contains("17:20"), "{narrow}");
-    }
-}
-
 // ---- W1 QC: independent checks of the calendar card. ----
 
 /// 1 Mar 2026: a Sunday, a 31-day month, so Monday-first it needs six week rows.
@@ -2915,9 +2523,9 @@ const TET_2027: (i32, u32, u32) = (2027, 2, 6);
 const LEAP_2023: (i32, u32, u32) = (2023, 3, 22);
 
 fn qc_days_in(y: i32, m: u32) -> u32 {
-    let a = crate::ai::usage::days_from_civil(y as i64, m as i64, 1);
+    let a = crate::time::days_from_civil(y as i64, m as i64, 1);
     let (ny, nm) = if m == 12 { (y + 1, 1) } else { (y, m + 1) };
-    (crate::ai::usage::days_from_civil(ny as i64, nm as i64, 1) - a) as u32
+    (crate::time::days_from_civil(ny as i64, nm as i64, 1) - a) as u32
 }
 
 /// The card's region of a synthwave screen as one string per row, cut to the card width.
@@ -2985,7 +2593,7 @@ fn qc_expect(date: (i32, u32, u32), two_row: bool, w: u16, h: u16) {
         assert_eq!(sol, (1..=days).collect::<Vec<_>>(), "{date:?} {screen}");
         assert_eq!(lun, want_lunar, "{date:?} {lang:?}\n{screen}");
         // Weeks: Monday first.
-        let first = (crate::ai::usage::days_from_civil(y as i64, m as i64, 1) + 3).rem_euclid(7);
+        let first = (crate::time::days_from_civil(y as i64, m as i64, 1) + 3).rem_euclid(7);
         let weeks = (first as u32 + days).div_ceil(7) as usize;
         let head = rows
             .iter()
@@ -3073,7 +2681,7 @@ fn tet_week_shows_1_1_and_the_lunar_days_around_it() {
 fn a_31_day_month_starting_on_sunday_has_six_weeks_and_fits() {
     // 1 Mar 2026 is a Sunday: the 1st alone in the last column, then five full weeks.
     assert_eq!(
-        (crate::ai::usage::days_from_civil(2026, 3, 1) + 3).rem_euclid(7),
+        (crate::time::days_from_civil(2026, 3, 1) + 3).rem_euclid(7),
         6
     );
     qc_expect(MAR_2026, false, 120, 40);
@@ -3296,14 +2904,14 @@ mod calendar_nav {
     }
 
     /// The title row's arrows, label and today control at 120x40 and at the smallest windows of
-    /// a five-week month: bordered (110x36) and plain (110x35).
+    /// a five-week month: bordered (110x34) and plain (110x33).
     #[test]
     fn the_title_row_steps_the_month_and_returns_to_today_by_mouse() {
-        for (w, h) in [(120u16, 40u16), (110, 36), (110, 35)] {
+        for (w, h) in [(120u16, 40u16), (110, 34), (110, 33)] {
             for lang in [Lang::Vi, Lang::En] {
                 let mut app = on(welcome_app(), DEC_2026, lang);
                 let rows = lines(&mut app, w, h);
-                assert_eq!(boxed(&rows), h >= 36, "{w}x{h}:\n{}", rows.join("\n"));
+                assert_eq!(boxed(&rows), h >= 34, "{w}x{h}:\n{}", rows.join("\n"));
                 let y = rows.iter().position(|r| r.contains("CALENDAR")).unwrap();
                 assert!(
                     rows[y].contains("CALENDAR") && rows[y].contains("‹ Tháng 12 · 2026 ›"),
@@ -3344,7 +2952,7 @@ mod calendar_nav {
 
     #[test]
     fn a_click_on_a_day_shows_its_almanac_and_marks_it_while_today_keeps_its_block() {
-        for (w, h) in [(120u16, 40u16), (110, 35)] {
+        for (w, h) in [(120u16, 40u16), (110, 33)] {
             let mut app = on(welcome_app(), DEC_2026, Lang::Vi);
             lines(&mut app, w, h);
             // Both rows of the day's cell reach it.
@@ -3461,7 +3069,7 @@ mod calendar_nav {
 
     #[test]
     fn the_label_opens_the_month_picker_in_place_of_the_grid() {
-        for (w, h) in [(120u16, 40u16), (110, 35)] {
+        for (w, h) in [(120u16, 40u16), (110, 33)] {
             let mut app = on(welcome_app(), DEC_2026, Lang::Vi);
             let before = lines(&mut app, w, h);
             click(&mut app, CalHit::Label);
@@ -3510,15 +3118,15 @@ mod calendar_nav {
         assert!(!app.cal_view.picker_open());
         app.run_command("calendar.choose_month", CmdArgs::None);
         lines(&mut app, 120, 40);
-        // The AI button is off the card: the click only closes the picker.
-        let ai = app
+        // The Disk Cleanup button is off the card: the click only closes the picker.
+        let button = app
             .welcome_hits
             .iter()
-            .find(|(_, h)| *h == WelcomeHit::AiSession)
+            .find(|(_, h)| *h == WelcomeHit::DiskCleanup)
             .map(|(r, _)| *r)
             .unwrap();
         let ran = app.ran.len();
-        press(&mut app, ai.x, ai.y);
+        press(&mut app, button.x, button.y);
         assert!(!app.cal_view.picker_open());
         assert_eq!(app.ran.len(), ran, "{:?}", app.ran);
         // Nothing under the pointer: closes too.

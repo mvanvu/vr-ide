@@ -1,8 +1,7 @@
 //! The cleanup categories of the Disk Cleanup view (02_plan-cleanup.md §2, D128, D129,
 //! USER-4 exception 3).
 //!
-//! Every category id lives in [`REGISTRY`] with the module that owns it; the janitor owns
-//! `team` (USER-14), the view's categories own the rest. A [`Category`] scans read-only and
+//! Every category id lives in [`REGISTRY`] with the module that owns it. A [`Category`] scans read-only and
 //! cleans one confirmed item at a time; vr-ide code decides every step (USER-13):
 //!
 //! - which categories are listed (`off` never is) and which items are preselected
@@ -38,8 +37,6 @@ use crate::supervise::watchdog::Shimmed;
 /// Who owns a category id.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Owner {
-    /// The team janitor (`cleanup/janitor.rs`, row DC2): the only unattended work.
-    Janitor,
     /// [`docker`] (row DC3).
     Docker,
     /// [`tools`] (row DC4).
@@ -49,8 +46,7 @@ pub enum Owner {
 }
 
 /// Every category id in the view's order (= `vr_config::CLEANUP_CATEGORIES`) with its owner.
-pub const REGISTRY: [(&str, Owner); 14] = [
-    ("team", Owner::Janitor),
+pub const REGISTRY: [(&str, Owner); 13] = [
     ("docker_dangling", Owner::Docker),
     ("docker_build_cache", Owner::Docker),
     ("docker_stopped", Owner::Docker),
@@ -76,7 +72,7 @@ pub fn view_categories() -> [&'static dyn Category; 3] {
     [&docker::DOCKER, &projects::Projects, &tools::Tools]
 }
 
-/// The category that owns `id` in the view (None for `team` and unknown ids).
+/// The category that owns `id` in the view (None for unknown ids).
 pub fn category_of(id: &str) -> Option<&'static dyn Category> {
     view_categories()
         .into_iter()
@@ -822,11 +818,10 @@ mod tests {
     fn the_registry_holds_every_settings_id_once_with_its_owner() {
         let ids: Vec<&str> = REGISTRY.iter().map(|(i, _)| *i).collect();
         assert_eq!(ids, vr_config::CLEANUP_CATEGORIES, "same ids, same order");
-        assert_eq!(owner("team"), Some(Owner::Janitor));
         assert_eq!(owner("docker_volumes"), None);
         assert!(
             category_of("team").is_none(),
-            "the janitor is not a view category"
+            "team is no category any more"
         );
         let mut seen: Vec<&str> = Vec::new();
         for c in view_categories() {
@@ -844,7 +839,6 @@ mod tests {
             }
         }
         let mut all = seen.clone();
-        all.push("team");
         all.sort_unstable();
         let mut want = vr_config::CLEANUP_CATEGORIES.to_vec();
         want.sort_unstable();

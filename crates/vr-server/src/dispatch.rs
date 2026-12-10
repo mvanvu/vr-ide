@@ -318,10 +318,9 @@ pub(crate) fn route(ctx: &Arc<Ctx>, stream: Stream, req: Request) {
         Request::Watch | Request::WatchSet { .. } => watch::handle(ctx, stream, req),
         Request::Search { .. } | Request::FileList { .. } => search::handle(ctx, stream, req),
         Request::GitRun { .. } | Request::GitProbe { .. } => git::handle(ctx, stream, req),
-        Request::Which { .. }
-        | Request::PtyOpen { .. }
-        | Request::PtyResize { .. }
-        | Request::PtySignal { .. } => pty::handle(ctx, stream, req),
+        Request::PtyOpen { .. } | Request::PtyResize { .. } | Request::PtySignal { .. } => {
+            pty::handle(ctx, stream, req)
+        }
         // The connection answers these itself and never routes them.
         Request::Hello { .. } | Request::Shutdown => {
             stream.finish(Err(RpcError::BadRequest("not routed".into())));

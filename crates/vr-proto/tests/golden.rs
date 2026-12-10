@@ -49,14 +49,13 @@ fn request_name(r: &Request) -> &'static str {
         Request::FileList { .. } => "FileList",
         Request::GitRun { .. } => "GitRun",
         Request::GitProbe { .. } => "GitProbe",
-        Request::Which { .. } => "Which",
         Request::PtyOpen { .. } => "PtyOpen",
         Request::PtyResize { .. } => "PtyResize",
         Request::PtySignal { .. } => "PtySignal",
         Request::Shutdown => "Shutdown",
     }
 }
-const REQUESTS: usize = 24;
+const REQUESTS: usize = 23;
 
 fn response_name(r: &Response) -> &'static str {
     match r {
@@ -73,11 +72,10 @@ fn response_name(r: &Response) -> &'static str {
         Response::FileListDone { .. } => "FileListDone",
         Response::GitDone { .. } => "GitDone",
         Response::Probes(_) => "Probes",
-        Response::Found(_) => "Found",
         Response::PtyExit { .. } => "PtyExit",
     }
 }
-const RESPONSES: usize = 15;
+const RESPONSES: usize = 14;
 
 fn error_name(e: &RpcError) -> &'static str {
     match e {
@@ -98,7 +96,7 @@ fn error_name(e: &RpcError) -> &'static str {
         RpcError::Timeout => "Timeout",
         RpcError::NoGit => "NoGit",
         RpcError::GitRefused => "GitRefused",
-        RpcError::NoTool => "NoTool",
+        RpcError::Retired => "Retired",
         RpcError::Proto { .. } => "Proto",
         RpcError::Io { .. } => "Io",
         RpcError::BadRequest(_) => "BadRequest",
@@ -223,16 +221,10 @@ fn requests() -> Vec<Request> {
         Request::GitProbe {
             paths: vec![b"/home/u/proj/.git".to_vec()],
         },
-        Request::Which {
-            names: vec!["claude".into(), "codex".into()],
-        },
         Request::PtyOpen {
             root: Some(0),
             rel: b"sub".to_vec(),
-            program: Program::Agent {
-                tool: AgentTool::Claude,
-                args: vec![b"--continue".to_vec()],
-            },
+            program: Program::Shell,
             env: vec![("LANG".into(), b"en_US.UTF-8".to_vec())],
             cols: 120,
             rows: 40,
@@ -308,7 +300,6 @@ fn responses() -> Vec<Response> {
             }),
             None,
         ]),
-        Response::Found(vec![Some(b"/usr/bin/claude".to_vec()), None]),
         Response::PtyExit {
             code: None,
             signal: Some(9),
@@ -342,7 +333,7 @@ fn errors() -> Vec<RpcError> {
         RpcError::Timeout,
         RpcError::NoGit,
         RpcError::GitRefused,
-        RpcError::NoTool,
+        RpcError::Retired,
         RpcError::Proto { server: 1 },
         RpcError::Io {
             kind: 28,
@@ -431,24 +422,6 @@ fn client_lines() -> Vec<(String, ClientMsg)> {
                 root: None,
                 rel: vec![],
                 program: Program::Shell,
-                env: vec![],
-                cols: 80,
-                rows: 24,
-                px: (0, 0),
-            },
-        },
-    ));
-    v.push((
-        "Req.PtyOpen.Codex".into(),
-        ClientMsg::Req {
-            stream: 3,
-            req: Request::PtyOpen {
-                root: Some(1),
-                rel: vec![],
-                program: Program::Agent {
-                    tool: AgentTool::Codex,
-                    args: vec![],
-                },
                 env: vec![],
                 cols: 80,
                 rows: 24,
@@ -661,4 +634,23 @@ fn start_line_and_marker_match_golden_bytes() {
         "marker.txt",
         vec![("VRC1".into(), line), ("VRS1".into(), mark)],
     );
+}
+
+/// The refusal an old helper (PROTO 2) sends at the hello keeps its PROTO 2 bytes in this build,
+/// so a client of another PROTO reads it as the version mismatch, not as a frame violation.
+/// Goes red when a variant before `Proto` in `RpcError` is added or removed (its tag shifts).
+#[test]
+fn the_version_refusal_keeps_its_proto_2_bytes() {
+    let old_helper_refusal = b"\x03\x00\x00\x00\x01\x00\x00\x00\x02\x01\x12\x02";
+    let m = ServerMsg::Res {
+        stream: 1,
+        res: Err(RpcError::Proto { server: 2 }),
+    };
+    assert_eq!(
+        ServerMsg::read(&mut Cursor::new(&old_helper_refusal[..])),
+        Ok(Some(m.clone()))
+    );
+    let mut bytes = Vec::new();
+    m.encode(&mut bytes).unwrap();
+    assert_eq!(bytes, old_helper_refusal);
 }

@@ -294,26 +294,21 @@ fn remote_connect_ws_local_window_keeps_the_slash_path() {
     );
 }
 
-// ---- the AI picker's `+ Add folder…` on an SSH place -----------------------------------------------
+// ---- Add Folder on an SSH place --------------------------------------------------------------------
 
-/// AC-R5: the AI picker of an SSH place opens that place's server picker, never this disk's,
-/// and its pick is added to the place's section.
+/// AC-R5: Add Folder on an SSH place opens that place's server picker, never this disk's, and
+/// its pick is added to the place's section.
 #[test]
-fn remote_connect_ws_ai_add_folder_opens_the_places_picker() {
+fn remote_connect_ws_add_folder_opens_the_places_picker() {
     let (mut w, place) = ssh_world();
     let local_roots = w.app.workspace.paths();
-    crate::ai::open_picker(&mut w.app);
-    assert_eq!(w.app.ai.picker.as_ref().map(|p| p.place), Some(place));
-    crate::ai::add_folder(&mut w.app, "gemini".into(), None);
+    assert!(crate::commands::workspace::server_picker(
+        &mut w.app,
+        place,
+        PickFor::AddFolder(place)
+    ));
     let (picker, why) = w.app.folder_picker.as_ref().expect("the server picker");
-    assert_eq!(
-        *why,
-        PickFor::AiAddFolder {
-            tool: "gemini".into(),
-            account: None,
-            place,
-        }
-    );
+    assert_eq!(*why, PickFor::AddFolder(place));
     assert_eq!(picker.title(), "Add Folder on bob@h");
     assert_eq!(picker.dir(), Path::new("/home/bob"));
     settle(&mut w.app, "the server listing", picker_ready);
@@ -376,29 +371,17 @@ fn remote_connect_ws_tilde_user_is_refused_on_an_ssh_place() {
     assert!(w.app.ws_job.is_none(), "nothing sent to the helper");
 }
 
-// ---- an AI add of a server link --------------------------------------------------------------------
-
-/// The AI session's start was tried (the test world has no AI tool, so the start itself reports
-/// that).
-fn ai_start_tried(app: &App) -> bool {
-    notices(app)
-        .iter()
-        .any(|n| n.starts_with("AI: ") && !n.starts_with("AI: Add Folder:"))
-}
+// ---- an Add Folder of a server link ----------------------------------------------------------------
 
 #[test]
-fn remote_connect_ws_ai_add_of_a_server_link_answered_late_starts_the_session() {
+fn remote_connect_ws_add_of_a_server_link_answered_late_lands_resolved() {
     let (mut w, place) = ssh_world();
     std::os::unix::fs::symlink("other", w.srv.path().join("home/bob/link")).unwrap();
     // The helper answers after the UI stopped waiting.
     w.app.ws_job_wait = Duration::ZERO;
-    crate::ai::add_folder_picked(
-        &mut w.app,
-        place,
-        "gemini".into(),
-        None,
-        "/home/bob/link".into(),
-    );
+    let _ = w
+        .app
+        .add_server_root(place, Path::new("/home/bob/link"), false);
     settle(&mut w.app, "the added folder", |a| {
         section(a, place).len() == 2
     });
@@ -410,28 +393,19 @@ fn remote_connect_ws_ai_add_of_a_server_link_answered_late_starts_the_session() 
         ],
         "stored as the server resolved it"
     );
-    assert!(ai_start_tried(&w.app), "{:?}", notices(&w.app));
-    assert!(w.app.ai.pending_add.is_none());
 }
 
-/// A server link resolving into the section's folder is refused like any nested folder: no
-/// session starts and no wait is left behind.
+/// A server link resolving into the section's folder is refused like any nested folder.
 #[test]
-fn remote_connect_ws_ai_add_of_a_nested_server_link_is_refused() {
+fn remote_connect_ws_add_of_a_nested_server_link_is_refused() {
     let (mut w, place) = ssh_world();
     std::os::unix::fs::symlink("proj/src", w.srv.path().join("home/bob/srclink")).unwrap();
-    crate::ai::add_folder_picked(
-        &mut w.app,
-        place,
-        "gemini".into(),
-        None,
-        "/home/bob/srclink".into(),
-    );
+    let _ = w
+        .app
+        .add_server_root(place, Path::new("/home/bob/srclink"), false);
     settle(&mut w.app, "the refusal", |a| a.ws_job.is_none());
     assert!(w.app.dialog.is_none());
     assert_eq!(section(&w.app, place), [PathBuf::from("/home/bob/proj")]);
-    assert!(!ai_start_tried(&w.app), "{:?}", notices(&w.app));
-    assert!(w.app.ai.pending_add.is_none());
 }
 
 fn proc_with(needle: &str, cwd_under: &Path) -> Vec<u32> {

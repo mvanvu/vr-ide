@@ -56,7 +56,6 @@ pub(crate) struct FakeProbes {
     pub cores: usize,
     pub battery: Mutex<Option<Battery>>,
     pub free: Mutex<Option<u64>>,
-    pub heavy: Mutex<Option<bool>>,
     pub calls: Mutex<Vec<ThreadId>>,
     /// Folders [`Probes::commit_frees`] was asked about, in order.
     pub commits: Mutex<Vec<PathBuf>>,
@@ -74,7 +73,6 @@ impl Default for FakeProbes {
             cores: 8,
             battery: Mutex::new(None),
             free: Mutex::new(Some(100 << 30)),
-            heavy: Mutex::new(Some(false)),
             calls: Mutex::new(Vec::new()),
             commits: Mutex::new(Vec::new()),
         }
@@ -120,10 +118,6 @@ impl Probes for FakeProbes {
     fn battery(&self) -> Option<Battery> {
         self.call();
         *self.battery.lock().unwrap()
-    }
-    fn heavy_busy(&self) -> Option<bool> {
-        self.call();
-        *self.heavy.lock().unwrap()
     }
 }
 
@@ -296,39 +290,6 @@ fn psi_some_avg10_is_read_from_the_some_line() {
     assert_eq!(probe::parse_psi_some("some avg10=x\n"), None);
 }
 
-#[test]
-fn proc_locks_device_is_hex_and_waiters_are_ignored() {
-    // m10: device 0x103:0x02 = 259:2.
-    let held = "1: FLOCK  ADVISORY  WRITE 4242 103:02:5555 0 EOF\n";
-    assert!(probe::lock_line_matches(held, 259, 2, 5555));
-    assert!(!probe::lock_line_matches(held, 103, 2, 5555), "not decimal");
-    assert!(!probe::lock_line_matches(held, 259, 2, 5556));
-    let waiter = "2: -> FLOCK  ADVISORY  WRITE 99 103:02:5555 0 EOF\n";
-    assert!(!probe::lock_line_matches(waiter, 259, 2, 5555));
-    let posix = "3: POSIX  ADVISORY  WRITE 99 103:02:5555 0 EOF\n";
-    assert!(!probe::lock_line_matches(posix, 259, 2, 5555));
-}
-
-#[test]
-fn a_held_flock_shows_in_proc_locks_and_a_missing_lock_file_is_free() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("ai-dev-team-heavy.lock");
-    let missing = dir.path().join("ai-dev-team-heavy.lock.2");
-    let f = std::fs::File::create(&path).unwrap();
-    let locks = || std::fs::read_to_string("/proc/locks").unwrap();
-    assert!(!probe::file_locked(&locks(), &path), "not locked yet");
-    rustix::fs::flock(&f, rustix::fs::FlockOperation::NonBlockingLockExclusive).unwrap();
-    assert!(probe::file_locked(&locks(), &path));
-    assert!(!probe::file_locked(&locks(), &missing));
-    let probes = probe::SysProbes {
-        heavy_locks: vec![path.clone(), missing],
-        ..probe::SysProbes::new()
-    };
-    assert_eq!(probes.heavy_busy(), Some(true));
-    drop(f);
-    assert!(eventually(|| probes.heavy_busy() == Some(false)));
-}
-
 /// `cond` holds within 2 s. A child another test forks in the meantime holds a copy of every
 /// open fd (a flock included) until its exec closes the CLOEXEC ones, so a lock dropped here
 /// can stay held for a moment in the full parallel run.
@@ -343,37 +304,6 @@ fn eventually(cond: impl Fn() -> bool) -> bool {
         }
         std::thread::sleep(Duration::from_millis(20));
     }
-}
-
-/// The plugin's run-heavy.sh lock slots: `AI_DEV_TEAM_LOCK` (else `$TMPDIR` or `/tmp` with
-/// run-heavy.sh's file name), then `.2`, `.3`, … for the other slots.
-#[test]
-fn heavy_lock_paths_match_the_heavy_runner() {
-    let env = |k: &str| match k {
-        "AI_DEV_TEAM_LOCK" => Some("/x/lk".to_string()),
-        "AI_DEV_TEAM_SLOTS" => Some("3".to_string()),
-        _ => None,
-    };
-    let ours = probe::heavy_lock_paths(env);
-    assert_eq!(ours.len(), probe::MAX_HEAVY_SLOTS);
-    assert_eq!(ours[0], Path::new("/x/lk"));
-    assert_eq!(ours[1], Path::new("/x/lk.2"));
-    assert_eq!(ours[2], Path::new("/x/lk.3"));
-    let tmp = |k: &str| match k {
-        "TMPDIR" => Some("/t".to_string()),
-        "AI_DEV_TEAM_SLOTS" => Some("1".to_string()),
-        _ => None,
-    };
-    assert_eq!(
-        probe::heavy_lock_paths(tmp)[0],
-        Path::new("/t").join("ai-dev-team-heavy.lock"),
-        "same file name as run-heavy.sh"
-    );
-    assert_eq!(probe::HEAVY_LOCK_NAME, "ai-dev-team-heavy.lock");
-    assert_eq!(
-        probe::heavy_lock_paths(|_| None)[0],
-        Path::new("/tmp").join(probe::HEAVY_LOCK_NAME)
-    );
 }
 
 #[test]
@@ -423,7 +353,7 @@ fn procscan_sees_a_process_whose_cwd_is_under_a_folder() {
     let pid = child.id();
     // A process that is exiting right then (no command line any more, entries hidden: seen
     // here from other tests' and other runs' children) makes one scan incomplete, as it
-    // should; the janitor's next pass looks again, and so does this test, a few times.
+    // should; the next pass looks again, and so does this test, a few times.
     // The product deadline (2 s) is not the subject here: on a machine busy with other builds a
     // whole-/proc read can outlast it, so this test gives the scan a long one.
     let deadline = Duration::from_secs(30);
@@ -1252,8 +1182,8 @@ fn run_deadline_is_the_sum_of_item_limits_capped_at_30_min() {
         t + RUN_MAX
     );
     assert_eq!(
-        child_wall(t, t + JANITOR_BOX),
-        Some(JANITOR_BOX - prio::TERM_GRACE)
+        child_wall(t, t + SCAN_BOX),
+        Some(SCAN_BOX - prio::TERM_GRACE)
     );
     assert_eq!(child_wall(t, t + prio::TERM_GRACE), None);
 }
@@ -1301,46 +1231,6 @@ fn a_real_200k_tree_with_a_2_s_box_returns_within_2_3_s() {
     let took = begun.elapsed();
     assert!(sum.partial);
     assert!(took <= Duration::from_millis(2300), "{took:?}");
-}
-
-#[test]
-fn a_janitor_pass_ends_at_its_60_s_box_on_fake_time() {
-    let dir = tempfile::tempdir().unwrap();
-    let clock = FakeClock::new();
-    let p = parts(clock.clone());
-    let ctx = ctx_in(dir.path(), &p);
-    fn endless(ctx: &Ctx, th: &mut Throttle, _: &mut log::Log) -> janitor::Done {
-        while th.batch() == Gate::Go {
-            ctx.clock.sleep(Duration::from_millis(250));
-        }
-        janitor::Done::default()
-    }
-    let t0 = clock.now();
-    let r = janitor_pass(&ctx, endless);
-    assert!(r.ran, "{r:?}");
-    let took = clock.now() - t0;
-    // The 2 s baseline, then the 60 s box.
-    assert!(
-        took >= JANITOR_BOX
-            && took <= throttle::BASELINE_SPAN + JANITOR_BOX + Duration::from_millis(300),
-        "{took:?}"
-    );
-}
-
-fn ctx_in(base: &Path, p: &Parts) -> Ctx {
-    Ctx {
-        dir: base.join(DIR),
-        clock: Arc::clone(&p.clock),
-        probes: p.probes.clone(),
-        input: Arc::clone(&p.input),
-        stop: Arc::clone(&p.stop),
-        last_input: None,
-        settings: vr_config::CleanupSettings::default(),
-        floor: 20 << 30,
-        roots: Vec::new(),
-        dog: Watchdog::new(),
-        recheck: false,
-    }
 }
 
 // ---- fsx ------------------------------------------------------------------------------------
@@ -2001,7 +1891,6 @@ fn a_registry_entry_that_failed_to_write_is_written_again() {
     std::fs::create_dir_all(state.join(DIR)).unwrap();
     std::fs::write(&blocker, b"in the way").unwrap();
     let (mut app, _, _) = tick_app(&root, &state);
-    app.settings.cleanup.team = vr_config::CleanupMode::Off;
     let t0 = Instant::now();
     tick(&mut app, t0);
     settle(&mut app, t0);
@@ -2022,36 +1911,9 @@ fn a_registry_entry_that_failed_to_write_is_written_again() {
 
 // ---- gate and tick ----------------------------------------------------------------------------
 
-#[test]
-fn the_janitor_gate_needs_low_load_and_battery_unless_below_the_floor() {
-    let probes = FakeProbes::default();
-    let paths = [PathBuf::from("/x")];
-    let floor = 20u64 << 30;
-    assert_eq!(janitor_gate(&probes, &paths, floor), Ok(()));
-    *probes.load.lock().unwrap() = Some(4.0);
-    assert_eq!(
-        janitor_gate(&probes, &paths, floor),
-        Err(Hold::Load),
-        "8 cores: 4.0 is half"
-    );
-    *probes.load.lock().unwrap() = Some(0.5);
-    *probes.battery.lock().unwrap() = Some(Battery {
-        discharging: true,
-        percent: 29,
-    });
-    assert_eq!(janitor_gate(&probes, &paths, floor), Err(Hold::Battery));
-    *probes.free.lock().unwrap() = Some(floor - 1);
-    *probes.load.lock().unwrap() = Some(40.0);
-    assert_eq!(
-        janitor_gate(&probes, &paths, floor),
-        Ok(()),
-        "below the floor nothing holds it"
-    );
-}
-
 fn tick_app(root: &Path, state: &Path) -> (App, Arc<FakeProbes>, Arc<FakeClock>) {
     let (mut app, _) = crate::app_tests::test_app(root);
-    app.ai.state_dir = Some(state.to_path_buf());
+    app.state_dir = Some(state.to_path_buf());
     let probes = Arc::new(FakeProbes::default());
     let clock = FakeClock::new();
     app.cleanup.probes = probes.clone();
@@ -2059,15 +1921,12 @@ fn tick_app(root: &Path, state: &Path) -> (App, Arc<FakeProbes>, Arc<FakeClock>)
     (app, probes, clock)
 }
 
-/// Ticks until the running pass reported (real time, at most 10 s).
+/// Ticks until the registry and stamp writers ended (real time, at most 10 s).
 fn settle(app: &mut App, now: Instant) {
     let until = Instant::now() + Duration::from_secs(10);
-    while app.cleanup.busy()
-        || app.cleanup.registry_job.is_some()
-        || app.cleanup.stamp_job.is_some()
-    {
+    while app.cleanup.registry_job.is_some() || app.cleanup.stamp_job.is_some() {
         tick(app, now);
-        assert!(Instant::now() < until, "the pass ended");
+        assert!(Instant::now() < until, "the writers ended");
         std::thread::sleep(Duration::from_millis(5));
     }
 }
@@ -2081,7 +1940,6 @@ fn tick_does_no_probe_or_file_work_on_the_ui_thread() {
     let (mut app, probes, _) = tick_app(&root, &state);
     let t0 = Instant::now();
     assert!(!tick(&mut app, t0));
-    assert!(!app.cleanup.busy(), "nothing before 30 s idle");
     settle(&mut app, t0);
     let entry = state
         .join(DIR)
@@ -2091,129 +1949,12 @@ fn tick_does_no_probe_or_file_work_on_the_ui_thread() {
         entry.exists(),
         "the registry entry was written off the thread"
     );
-    let now = t0 + JANITOR_IDLE;
-    tick(&mut app, now);
-    assert!(app.cleanup.busy(), "the janitor started after 30 s idle");
-    settle(&mut app, now);
-    let r = app.cleanup.last_report.clone().unwrap();
-    assert!(r.ran, "{r:?}");
-    assert_eq!(app.cleanup.janitor_next(), Some(now + JANITOR_EVERY));
     let me = std::thread::current().id();
     let calls = probes.calls.lock().unwrap();
-    assert!(!calls.is_empty(), "the pass read its probes");
     assert!(
         calls.iter().all(|t| *t != me),
         "no probe was read on the UI thread"
     );
-    assert!(state.join(DIR).join(lock::RUN_LOCK).exists());
-}
-
-#[test]
-fn input_within_30_s_defers_the_janitor_and_off_turns_it_off() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path().join("proj");
-    std::fs::create_dir_all(&root).unwrap();
-    let state = state_in(dir.path());
-    let (mut app, _, _) = tick_app(&root, &state);
-    let t0 = Instant::now();
-    tick(&mut app, t0);
-    app.input_count += 1;
-    tick(&mut app, t0 + Duration::from_secs(20));
-    tick(&mut app, t0 + Duration::from_secs(31));
-    assert!(!app.cleanup.busy());
-    assert_eq!(
-        app.cleanup.janitor_next(),
-        Some(t0 + Duration::from_secs(50))
-    );
-    app.settings.cleanup.team = vr_config::CleanupMode::Off;
-    tick(&mut app, t0 + Duration::from_secs(120));
-    assert!(!app.cleanup.busy(), "team = off: no janitor");
-    settle(&mut app, t0);
-}
-
-#[test]
-fn a_busy_heavy_slot_brings_the_next_look_to_30_s() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path().join("proj");
-    std::fs::create_dir_all(&root).unwrap();
-    let state = state_in(dir.path());
-    let (mut app, probes, _) = tick_app(&root, &state);
-    *probes.heavy.lock().unwrap() = Some(true);
-    *probes.load.lock().unwrap() = Some(7.0);
-    let t0 = Instant::now();
-    tick(&mut app, t0);
-    let now = t0 + JANITOR_IDLE;
-    tick(&mut app, now);
-    settle(&mut app, now);
-    let r = app.cleanup.last_report.clone().unwrap();
-    assert_eq!(r.held, Some(Hold::Load));
-    assert_eq!(app.cleanup.janitor_next(), Some(now + HEAVY_RECHECK));
-    assert!(
-        !state.join(DIR).join(lock::RUN_LOCK).exists(),
-        "held before any write"
-    );
-}
-
-static BODY_RUNS: AtomicUsize = AtomicUsize::new(0);
-
-fn counting_body(_: &Ctx, _: &mut Throttle, _: &mut log::Log) -> janitor::Done {
-    BODY_RUNS.fetch_add(1, Ordering::SeqCst);
-    janitor::Done::default()
-}
-
-#[test]
-fn a_recheck_that_finds_the_heavy_slot_busy_runs_no_full_pass() {
-    // Review finding 2: while a slot stays busy the 30 s rechecks only probe; the full pass
-    // runs at the first look that finds it free.
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path().join("proj");
-    std::fs::create_dir_all(&root).unwrap();
-    let state = state_in(dir.path());
-    let (mut app, probes, _) = tick_app(&root, &state);
-    app.cleanup.janitor_body = counting_body;
-    *probes.heavy.lock().unwrap() = Some(true);
-    let t0 = Instant::now();
-    tick(&mut app, t0);
-    let first = t0 + JANITOR_IDLE;
-    tick(&mut app, first);
-    settle(&mut app, first);
-    let r = app.cleanup.last_report.clone().unwrap();
-    assert!(r.ran, "the first look runs in full: {r:?}");
-    assert_eq!(BODY_RUNS.load(Ordering::SeqCst), 1);
-    assert_eq!(app.cleanup.janitor_next(), Some(first + HEAVY_RECHECK));
-    let log_of = || {
-        std::fs::read_dir(state.join(DIR))
-            .unwrap()
-            .flatten()
-            .filter(|e| e.file_name().to_string_lossy().starts_with("log-"))
-            .map(|e| std::fs::read_to_string(e.path()).unwrap())
-            .collect::<String>()
-    };
-    let lines = log_of().lines().count();
-    let mut now = first;
-    for _ in 0..3 {
-        now += HEAVY_RECHECK;
-        tick(&mut app, now);
-        settle(&mut app, now);
-        let r = app.cleanup.last_report.clone().unwrap();
-        assert_eq!(r.held, Some(Hold::HeavyBusy), "{r:?}");
-        assert!(!r.ran);
-        assert_eq!(app.cleanup.janitor_next(), Some(now + HEAVY_RECHECK));
-    }
-    assert_eq!(
-        BODY_RUNS.load(Ordering::SeqCst),
-        1,
-        "no full pass while busy"
-    );
-    assert_eq!(log_of().lines().count(), lines, "not even a log line");
-    *probes.heavy.lock().unwrap() = Some(false);
-    now += HEAVY_RECHECK;
-    tick(&mut app, now);
-    settle(&mut app, now);
-    let r = app.cleanup.last_report.clone().unwrap();
-    assert!(r.ran, "busy → free starts the full pass: {r:?}");
-    assert_eq!(BODY_RUNS.load(Ordering::SeqCst), 2);
-    assert_eq!(app.cleanup.janitor_next(), Some(now + JANITOR_EVERY));
 }
 
 #[test]
@@ -2224,8 +1965,6 @@ fn input_writes_the_shared_stamp_off_the_ui_thread_at_most_once_a_second() {
     std::fs::create_dir_all(&root).unwrap();
     let state = state_in(dir.path());
     let (mut app, _, _) = tick_app(&root, &state);
-    // Ask: no unattended pass in this test, yet a pass the user starts can run.
-    app.settings.cleanup.team = vr_config::CleanupMode::Ask;
     let stamp = state.join(DIR).join(throttle::INPUT_STAMP);
     let t0 = Instant::now();
     tick(&mut app, t0);
@@ -2255,27 +1994,6 @@ fn input_writes_the_shared_stamp_off_the_ui_thread_at_most_once_a_second() {
     // Round 2 m5: only the time changes; the file is created once and never rewritten.
     assert_eq!((second.ino(), second.len()), (first.ino(), 0));
     assert_eq!(second.permissions().mode() & 0o777, 0o600);
-}
-
-#[test]
-fn no_input_stamp_is_written_while_no_pass_can_run() {
-    // Round 2 m5: cleanup.team off runs no pass, so typing touches no file.
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path().join("proj");
-    std::fs::create_dir_all(&root).unwrap();
-    let state = state_in(dir.path());
-    let (mut app, _, _) = tick_app(&root, &state);
-    app.settings.cleanup.team = vr_config::CleanupMode::Off;
-    let stamp = state.join(DIR).join(throttle::INPUT_STAMP);
-    let t0 = Instant::now();
-    for s in 0..3 {
-        app.input_count += 1;
-        let at = t0 + throttle::STAMP_EVERY * s;
-        tick(&mut app, at);
-        settle(&mut app, at);
-    }
-    assert!(!stamp.exists());
-    assert!(app.cleanup.stamp_job.is_none());
 }
 
 #[test]
@@ -2311,10 +2029,10 @@ fn typing_in_another_window_pauses_the_pass() {
 fn a_window_without_a_state_folder_or_roots_writes_nothing() {
     let dir = tempfile::tempdir().unwrap();
     let (mut app, _) = crate::app_tests::test_app(dir.path());
-    assert!(app.ai.state_dir.is_none());
+    assert!(app.state_dir.is_none());
     let t0 = Instant::now();
     tick(&mut app, t0 + Duration::from_secs(3600));
-    assert!(!app.cleanup.busy() && app.cleanup.registry_job.is_none());
+    assert!(app.cleanup.registry_job.is_none());
     // A window with a state folder but no folder open has no entry to write.
     let state = state_in(dir.path());
     let mut app = App::with_workspace(
@@ -2323,8 +2041,7 @@ fn a_window_without_a_state_folder_or_roots_writes_nothing() {
         vr_config::Settings::default(),
         Box::new(crate::clipboard::MemoryClipboard::new()),
     );
-    app.ai.state_dir = Some(state.clone());
-    app.settings.cleanup.team = vr_config::CleanupMode::Off;
+    app.state_dir = Some(state.clone());
     tick(&mut app, t0);
     assert!(app.cleanup.registry_job.is_none());
     assert!(!state.join(DIR).exists());

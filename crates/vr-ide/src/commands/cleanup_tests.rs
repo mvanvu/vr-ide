@@ -63,9 +63,6 @@ impl Probes for QuietProbes {
     fn battery(&self) -> Option<Battery> {
         None
     }
-    fn heavy_busy(&self) -> Option<bool> {
-        Some(false)
-    }
 }
 
 /// A quiet machine whose commit after a removal takes `hang` (a `syncfs` behind much dirty
@@ -100,9 +97,6 @@ impl Probes for SlowCommit {
     }
     fn battery(&self) -> Option<Battery> {
         QuietProbes.battery()
-    }
-    fn heavy_busy(&self) -> Option<bool> {
-        QuietProbes.heavy_busy()
     }
 }
 
@@ -1516,7 +1510,7 @@ fn cleanup_view_total_sums_every_cleanable_item_and_never_a_blocked_row() {
     ];
     assert_eq!(
         items_size(Lang::En, &huge),
-        crate::cleanup::janitor::size_label(u64::MAX)
+        crate::cleanup::size::size_label(u64::MAX)
     );
     assert_eq!(count_text(Lang::En, 1), "1 item");
     assert_eq!(count_text(Lang::En, 6), "6 items");
@@ -2503,7 +2497,7 @@ fn cleanup_view_low_space_notice_shows_once_per_session() {
     app.monitor = Monitor::fixed(low, &[], &[]);
     poll(&mut app);
     assert!(app.notices.is_empty(), "no state folder: quiet");
-    app.ai.state_dir = Some(PathBuf::from("/nonexistent-state"));
+    app.state_dir = Some(PathBuf::from("/nonexistent-state"));
     let ssh = app.places.test_add("bob@devbox");
     app.places.last = ssh;
     poll(&mut app);

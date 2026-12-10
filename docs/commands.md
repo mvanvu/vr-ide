@@ -10,14 +10,12 @@ The list shows the matching slash commands with their arguments and a short desc
   project folder (`~` is your home folder); the file arguments of `/run` (after the program);
   for `/ssh` the files of `-i`, `-F`, `-E`, `-S` and `-o IdentityFile=` (relative to the
   workspace folder of the active file, as ssh resolves them) and, in the destination position,
-  the recent targets and the hosts of `~/.ssh/config`; the tool names of `/ai` (setting
-  `ai_tools`) followed by its words `usage`, `autoswitch` and `rename`, and `on` / `off` after
-  `/ai autoswitch`; the theme names, the workspace folders of
+  the recent targets and the hosts of `~/.ssh/config`; the theme names, the workspace folders of
   `/ws remove`, the numbers of `/ws recent` and `/recent`, the values of `/indent` and `/eol`,
   `en` / `vi` and the language ids of `/lang`, and for `/set` the setting names (with their value now), then
   `true` / `false`, the theme names or `en` / `vi` (for `language`). Hidden files are offered only when what you typed starts
   with `.`; a folder is read up to 1000 entries and at most 100 are offered.
-- One match is completed (a folder ends with `/`; a finished `/ssh`, `/run` or `/ai` word gets a
+- One match is completed (a folder ends with `/`; a finished `/ssh` or `/run` word gets a
   space). Several: `Tab` fills in what they share and the input shows `tab: list (N)`; the next
   `Tab` (or the first, when nothing is shared) turns the list into the candidates with `i/N` beside
   the input. There `Tab` / `shift+tab` (or `up` / `down`) step through them, `Enter` takes the
@@ -35,28 +33,23 @@ The list shows the matching slash commands with their arguments and a short desc
 integrated panel: the panel's own shell reads it as if you had typed it (vr-ide adds no shell of
 its own), so a missing program shows that shell's error. `/run` uses the active terminal when its
 shell is waiting for a command; when there is none, its shell has exited or a program started from
-it holds the terminal (an AI tool, an editor, a password prompt), it opens a new terminal tab and
-runs the command there, with a notice. `/ai <tool>` always starts a new session in the AI panel,
-never in a terminal; `/ai` alone opens the tool picker there, as `ctrl+f12` does. `/ai usage`
-shows the active session's account with its 5-hour and weekly usage and their reset times (claude
-only: another tool's session gets `codex does not report usage`; see the README's AI panel usage
-section). `/ai autoswitch off` (or `on`) turns the automatic
-account switch at a usage limit off for the active session; its tab shows `⊘` while it is off.
+it holds the terminal (an editor, a password prompt), it opens a new terminal tab and
+runs the command there, with a notice.
 
 `/ws open <folder>` switches the window to that folder alone, `/ws open <file>.vr-workspace` to the
-folders the file lists; any other file is refused. With terminals or AI sessions open (running or
-exited), it asks first: "Switching workspace closes 2 terminals and 1 AI session." (Continue /
+folders the file lists; any other file is refused. With terminals open (running or
+exited), it asks first: "Switching workspace closes 2 terminals." (Continue /
 Cancel, Cancel is the default). Then unsaved files are asked about (Save all / Discard, which keeps
 a copy in the recovery folder / Cancel). Nothing closes before the last answer, so Cancel at either
-step leaves the workspace, the tabs, the terminals and the sessions as they were. On the switch
-every tab, terminal and AI session closes (their programs are ended) and both panels hide; the
+step leaves the workspace, the tabs and the terminals as they were. On the switch
+every tab and terminal closes (their programs are ended) and both panels hide; the
 window title names the new workspace. `/ws recent <n>` asks the same. Opening the folder that is
 already the workspace changes nothing and asks nothing.
 The new workspace goes to the front of `/ws recent`.
 
 `/ws add <folder>` (and `shift+f1` / `Workspace: Add Workspace…`, the welcome screen's recent
-workspace rows and the AI picker's `+ Add folder…`) adds one more folder and asks nothing: no
-tab, terminal or AI session closes or moves. A folder inside a workspace folder, or one holding
+workspace rows) adds one more folder and asks nothing: no
+tab or terminal closes or moves. A folder inside a workspace folder, or one holding
 one, is refused with one message naming that folder; so is a folder already in the workspace.
 
 `/ws save` without a name saves to the workspace's own file only when that file is still the
@@ -74,8 +67,7 @@ local terminal (read from `/proc`): a command the shell started whose own input 
 the terminal is recorded (`npm run dev`, `make`, `cargo watch` with their children), never a
 pipeline, a redirect, a background job or an interactive shell.
 The new vr-ide (a window started as the desktop launcher starts it, or the terminal UI in the same
-terminal) reopens the folders, files, layout, terminals and AI sessions (each on its own
-conversation), types each recorded command into its terminal (the folder it was typed in) and
+terminal) reopens the folders, files, layout and terminals, types each recorded command into its terminal (the folder it was typed in) and
 says so: "Reloaded: 2 terminals re-ran their command; 1 command not run again (…)". Each SSH place
 comes back as session restore brings it back: a disconnected `SSH: <target>` section with its saved
 server folders, connected only when you press Enter on its header (see "Session restore" in
@@ -199,7 +191,6 @@ protocol does not send are marked).
 | `/term right` | Terminal panel on the right, for this session |
 | `/term bottom` | Terminal panel at the bottom, for this session |
 | `/run <command>` | Type the command and Enter into the terminal (opens one) |
-| `/ai [<tool> [@account]]` | Start an AI tool of ai_tools in the AI panel (none: pick one); /ai rename <name>, usage, autoswitch on/off |
 | `/ssh [ssh args]` | Open an SSH session, args as after ssh (none: list hosts) |
 | `/remote [host\|#n]` | Open a folder of an SSH host as this window's workspace (none: list hosts) |
 | `/remote forget [host]` | Forget a saved SSH target: its recent entries, after a question (none: list them); ~/.ssh is not touched |
@@ -216,7 +207,7 @@ protocol does not send are marked).
 | `/keymap` | Open keymap.toml (made when missing) |
 | `/keys` | Show the key table (read-only tab) |
 | `/help` | List the slash commands |
-| `/reload` | Restart vr-ide; files, terminals and AI sessions reopen, running commands run again |
+| `/reload` | Restart vr-ide; files and terminals reopen, running commands run again |
 | `/q` | Quit (asks about unsaved files) |
 | `/q!` | Quit, discarding unsaved changes (copy kept in recovery) |
 <!-- slash-commands:end -->

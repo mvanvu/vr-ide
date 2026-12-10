@@ -2245,7 +2245,7 @@ fn section_header_x_closes_and_enter_reconnects_its_place() {
     assert!(app.dialog.is_none());
     // The x closes the place (S10b): nothing of it is open, so nothing is asked; its section
     // goes and one notice names it.
-    let target = crate::ai::remote::host(&app, id);
+    let target = crate::remote::host(&app, id);
     app.notices.clear();
     click(&mut app, x, y);
     use explorer::PlaceAction::{Close, Reconnect};

@@ -66,7 +66,6 @@ fn registry_has_the_phase_1_commands_once() {
         "term right",
         "term bottom",
         "run",
-        "ai",
         "ws add",
         "ws remove",
         "ws save",
@@ -543,7 +542,7 @@ fn use_sh(app: &mut App) {
     ];
 }
 
-// ---- /run and /ai -----------------------------------------------------------------------------
+// ---- /run ---------------------------------------------------------------------------------------
 
 const WAIT: Duration = Duration::from_secs(10);
 
@@ -605,17 +604,13 @@ fn run_without_enter_or_with_esc_starts_nothing() {
 }
 
 #[test]
-fn run_and_ai_refuse_control_characters() {
+fn run_refuses_control_characters() {
     let (_d, mut app) = sh_app();
-    for name in ["run", "ai"] {
-        let c = SLASH_COMMANDS.iter().find(|c| c.name == name).unwrap();
-        assert_eq!(
-            (c.run)(&mut app, "echo a\necho b"),
-            Err(format!(
-                "/{name}: the text must be one line without control characters"
-            ))
-        );
-    }
+    let c = SLASH_COMMANDS.iter().find(|c| c.name == "run").unwrap();
+    assert_eq!(
+        (c.run)(&mut app, "echo a\necho b"),
+        Err("/run: the text must be one line without control characters".to_string())
+    );
     assert!(app.terminal.tabs.is_empty());
 }
 
@@ -635,35 +630,6 @@ fn run_in_an_exited_terminal_opens_a_new_one() {
     assert_eq!(app.terminal.tabs.len(), 2);
     assert_eq!(app.terminal.active, 1);
     wait_for(&app, 1, |s| printed(s, "again"));
-}
-
-#[test]
-fn ai_starts_only_tools_of_ai_tools_never_through_a_shell() {
-    let (_d, mut app) = sh_app();
-    crate::commands::terminal::new_terminal(&mut app);
-    // Not a tool of ai_tools: refused, nothing typed into a shell (SEC-8; the AI panel runs the
-    // tools, ai_tests covers it).
-    slash_needs(&mut app, "/ai echo tool-ran", "/ai takes <tool> [@account]");
-    slash_needs(
-        &mut app,
-        "/ai vr-ide-no-such-tool",
-        "/ai: vr-ide-no-such-tool is not in ai_tools (claude, codex, gemini, aider, cursor-agent)",
-    );
-    assert_eq!(app.terminal.tabs.len(), 1, "no new terminal tab");
-    assert!(app.ai.sessions.is_empty());
-}
-
-/// `/ai` alone opens the picker of ai_tools in the AI panel, as ctrl+f12 does.
-#[test]
-fn ai_alone_opens_the_tool_picker() {
-    let (_d, mut app) = sh_app();
-    app.run_command("app.palette", crate::commands::CmdArgs::None);
-    typ(&mut app, "/ai");
-    key(&mut app, KeyCode::Enter);
-    assert_eq!(error(&app), None);
-    assert!(app.ai.picker_active(), "the picker is shown");
-    assert!(crate::ai::has_keys(&app), "the picker has the keys");
-    assert!(app.ai.sessions.is_empty(), "nothing is started yet");
 }
 
 /// Enter on `text` (in a fresh window) shows `message`.
@@ -904,9 +870,10 @@ fn ws_open_a_folder_replaces_the_workspace_with_it() {
 fn ws_open_refuses_the_accounts_folder_and_what_is_under_it() {
     let (d, mut app) = ws_app();
     let state = d.path().join("state");
-    let accounts = crate::ai::accounts::accounts_dir(&state);
+    let accounts = state.join("accounts");
     std::fs::create_dir_all(accounts.join("work")).unwrap();
-    app.ai.state_dir = Some(state);
+    vr_core::private::protect(&accounts);
+    app.state_dir = Some(state);
     for target in [accounts.clone(), accounts.join("work")] {
         let before = root_paths(&app);
         set_input_and_enter(&mut app, &format!("/ws open {}", target.display()));
@@ -1470,28 +1437,6 @@ fn remove_folder_on_a_section_root_keeps_the_local_root_of_the_same_path() {
     app.explorer.cursor = own;
     assert!(app.run_command("workspace.remove_folder", crate::commands::CmdArgs::None));
     assert_eq!(root_paths(app), [f.other.clone()]);
-}
-
-/// D36 Q4: while an SSH place is the active one, `/ai <tool> @` offers none of this
-/// machine's accounts; with LOCAL active it does.
-#[test]
-fn ai_account_completion_is_local_only() {
-    let d = tempfile::tempdir().unwrap();
-    let state = tempfile::tempdir().unwrap();
-    crate::ai::accounts::create(state.path(), "claude", "work").unwrap();
-    let (mut app, _) = test_app(d.path());
-    app.ai.state_dir = Some(state.path().to_path_buf());
-    let ssh = app.places.test_add("bob@devbox");
-    app.places.last = ssh;
-    assert_eq!(app.active_place(), ssh);
-    slash(&mut app, "/ai claude @w");
-    key(&mut app, KeyCode::Tab);
-    assert_eq!(input(&app), "/ai claude @w");
-    key(&mut app, KeyCode::Esc);
-    app.places.last = PlaceId::LOCAL;
-    slash(&mut app, "/ai claude @w");
-    key(&mut app, KeyCode::Tab);
-    assert_eq!(input(&app), "/ai claude @work");
 }
 
 // ---- S9 fix round 1 (review_S9.md findings 1-4) ------------------------------------------------

@@ -4,15 +4,15 @@
 //!
 //! - Each SSH place (plan ssh-ws §2, SEC-R9, SEC-S5, AC-R20) is kept in its own `[[ssh]]`
 //!   entry only: the validated target, its server folders and its expanded folders, at most
-//!   [`MAX_SSH`] places. Roots, tabs, terminal folders and AI sessions are LOCAL's only, so no
+//!   [`MAX_SSH`] places. Roots, tabs and terminal folders are LOCAL's only, so no
 //!   server path ever lands in a field a later start would open on the local disk; no server
 //!   file tab or server terminal is kept. The restore connects to nothing (D36 Q3, D118-4):
 //!   each entry comes back as a disconnected section that spawns and reads nothing until
 //!   Enter or a click on its header connects with the visible login. The `[remote]` section
 //!   of the old single-place remote window is read as one entry and never written.
 //! - Kept: workspace roots, file tabs (cursor, scroll, read/edit mode), the active tab, the
-//!   explorer's expanded folders, the terminal panel's layout and each terminal's folder, and
-//!   the AI panel's own section ([`AiSection`]). Never kept: buffer text, terminal input,
+//!   explorer's expanded folders, the terminal panel's layout and each terminal's folder. An `[ai]`
+//!   table of an older file is ignored. Never kept: buffer text, terminal input,
 //!   commands, ssh lines or anything secret; a restore starts each terminal as a fresh shell
 //!   and runs nothing else.
 //! - An IDE reload (D116, `crate::reload`) hands the same snapshot to the vr-ide it starts in a
@@ -29,13 +29,6 @@
 //!   notice and start without a folder. Counts are capped and numbers clamped on load; roots go
 //!   through the workspace's folder rules and tabs open only regular files inside a root.
 //!
-//! # The AI panel's section
-//! [`Session::ai`] belongs to the AI panel; nothing here acts on it. The section read at start
-//! is handed out once, and only to the window that saves, by [`take_restored_ai`] (strings
-//! with control characters and entries over the caps already dropped, but tool, account and
-//! folder still unchecked: the panel applies its own rules before it starts anything). Until
-//! the panel reports its state with [`set_ai`] (on every change of its tabs, accounts,
-//! visibility or width), the section read at start is written back unchanged.
 
 use std::fs::{File, Metadata, OpenOptions};
 use std::io::{self, Read, Write};
@@ -63,9 +56,6 @@ pub const MAX_ROOTS: usize = 64;
 pub const MAX_TABS: usize = 200;
 pub const MAX_EXPANDED: usize = 2_000;
 pub const MAX_TERMINALS: usize = 32;
-pub const MAX_AI_SESSIONS: usize = 32;
-/// Longest tool, account or label kept in the AI section, in characters.
-pub const MAX_AI_TEXT: usize = 256;
 /// Cursor lines and columns and scroll positions are clamped to this on load (and to the
 /// file's real size when the tab opens).
 const MAX_POSITION: u64 = 1 << 40;
@@ -91,7 +81,6 @@ pub struct Session {
     pub expanded: Vec<PathBuf>,
     pub tabs: Vec<TabState>,
     pub terminal: TerminalLayout,
-    pub ai: AiSection,
     /// The SSH places of the window, each with its own folders (server paths only).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub ssh: Vec<SshSection>,
@@ -289,31 +278,6 @@ pub struct TerminalLayout {
     pub active: usize,
 }
 
-/// The AI panel's part of the session (see the module docs).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct AiSection {
-    pub shown: bool,
-    /// Panel width in percent of the screen, 10..=90 after load.
-    pub width: Option<u16>,
-    pub sessions: Vec<AiSession>,
-}
-
-/// One agent tab: the configured tool's name, the account name, its folder and its label, and
-/// the id of its conversation when the tool reported one.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct AiSession {
-    pub tool: String,
-    pub account: String,
-    pub folder: PathBuf,
-    pub label: String,
-    /// The conversation the tab resumes (SEC-31): a canonical lowercase UUID, else empty — an
-    /// id that is anything else is dropped on load (SEC-24).
-    #[serde(skip_serializing_if = "String::is_empty")]
-    pub session_id: String,
-}
-
 /// The home folder (`$HOME` when absolute): where a terminal starts without a workspace folder.
 pub fn home_dir() -> Option<PathBuf> {
     std::env::var_os("HOME")
@@ -334,26 +298,21 @@ pub struct Restore {
     keeper: Keeper,
     session: Option<Session>,
     notices: Vec<(NoticeLevel, StartNotice)>,
-    /// Another window holds the lock (not a lock error).
-    other_window: bool,
-    /// Started by an IDE reload (D116): the AI section reopens even in a window that does not
-    /// keep the session (it was this window's own).
+    /// Started by an IDE reload (D116): the places come first in the recent remote list even in
+    /// a window that does not keep the session (it was this window's own).
     reloaded: bool,
     /// The reload file read: removed once the restore is done (a crash before leaves it for
     /// another `--reload` start).
     reload_file: Option<PathBuf>,
 }
 
-/// The session lock, or why not (a notice); true when another window holds it.
-fn lock_or_notice(
-    dir: &Path,
-    notices: &mut Vec<(NoticeLevel, StartNotice)>,
-) -> (Option<File>, bool) {
+/// The session lock, or why not (a notice).
+fn lock_or_notice(dir: &Path, notices: &mut Vec<(NoticeLevel, StartNotice)>) -> Option<File> {
     let lock = match take_lock(dir) {
         Ok(Some(f)) => Some(f),
         Ok(None) => {
             notices.push((NoticeLevel::Warning, StartNotice::AnotherWindow));
-            return (None, true);
+            return None;
         }
         Err(e) => {
             notices.push((
@@ -369,7 +328,7 @@ fn lock_or_notice(
     if lock.is_some() {
         remove_stale_temps(dir);
     }
-    (lock, false)
+    lock
 }
 
 /// Takes the lock and reads the session kept in `dir`; without one (or with a file that is
@@ -378,7 +337,7 @@ fn lock_or_notice(
 pub fn start(dir: &Path) -> Started {
     let file = dir.join(SESSION_FILE);
     let mut notices = Vec::new();
-    let (lock, other_window) = lock_or_notice(dir, &mut notices);
+    let lock = lock_or_notice(dir, &mut notices);
     let session = match load(&file) {
         Loaded::Missing => None,
         // A `[reload]` section belongs to the one-shot reload file only: commands are never
@@ -412,7 +371,6 @@ pub fn start(dir: &Path) -> Started {
             keeper: Keeper::new(file, lock),
             session,
             notices,
-            other_window,
             reloaded: false,
             reload_file: None,
         },
@@ -474,10 +432,10 @@ pub fn start_reload(dir: &Path, pid: u32) -> Started {
         .as_ref()
         .and_then(|s| s.reload.as_ref())
         .is_some_and(|r| r.keep_session);
-    let (lock, other_window) = if keep {
+    let lock = if keep {
         lock_or_notice(dir, &mut notices)
     } else {
-        (None, false)
+        None
     };
     let workspace = workspace_of(session.as_ref(), &mut notices);
     Started {
@@ -486,7 +444,6 @@ pub fn start_reload(dir: &Path, pid: u32) -> Started {
             keeper: Keeper::new(dir.join(SESSION_FILE), lock),
             session,
             notices,
-            other_window,
             reloaded: true,
             reload_file,
         },
@@ -507,13 +464,10 @@ pub(crate) fn keeps(app: &App) -> bool {
     keeper_saves(app)
 }
 
-/// What the window has open now with the AI panel as it is (a window without `--session`
-/// does not track it otherwise): what an IDE reload hands on.
+/// What the window has open now: what an IDE reload hands on (a window without `--session`
+/// keeps no store of its own).
 pub(crate) fn snapshot_for_reload(app: &mut App) -> Session {
-    crate::ai::restore::report(app);
-    let mut s = snapshot(app);
-    s.ai = crate::ai::restore::capture(app);
-    s
+    snapshot(app)
 }
 
 /// Puts the session back into `app` (built on [`Started::workspace`], with the file watcher
@@ -523,11 +477,10 @@ pub fn restore(app: &mut App, r: Restore) {
         keeper,
         session,
         notices,
-        other_window,
         reloaded,
         reload_file,
     } = r;
-    restore_session(app, keeper, session, notices, other_window, reloaded);
+    restore_session(app, keeper, session, notices, reloaded);
     // One shot, once the restore is done: a second start never runs the commands again.
     if let Some(f) = reload_file {
         let _ = std::fs::remove_file(f);
@@ -536,31 +489,13 @@ pub fn restore(app: &mut App, r: Restore) {
 
 fn restore_session(
     app: &mut App,
-    mut keeper: Keeper,
+    keeper: Keeper,
     session: Option<Session>,
     notices: Vec<(NoticeLevel, StartNotice)>,
-    other_window: bool,
     reloaded: bool,
 ) {
     for (level, notice) in notices {
         app.notify(level, notice.text(app.lang()));
-    }
-    if let Some(s) = &session {
-        keeper.ai = s.ai.clone();
-        // Only the window that keeps the session resumes its agents: the holder of the lock
-        // already runs them in the same folders and accounts, and a second copy would resume
-        // the same conversations (D2, D7). A reload's section is its own window's: the agents
-        // it ran ended with it.
-        if keeper.saves() || reloaded {
-            keeper.restored_ai = Some(s.ai.clone());
-        } else if !s.ai.sessions.is_empty() {
-            let why = if other_window {
-                app.t("session.ai_elsewhere")
-            } else {
-                app.t("session.ai_not_kept")
-            };
-            app.warn(why);
-        }
     }
     app.session = Some(keeper);
     let Some(s) = session else {
@@ -610,18 +545,6 @@ fn reload_notice(app: &mut App, ran: usize, r: &ReloadSection) {
 
 fn keeper_saves(app: &App) -> bool {
     app.session.as_ref().is_some_and(Keeper::saves)
-}
-
-/// The AI section read at start, once, in the window that saves (see the module docs).
-pub fn take_restored_ai(app: &mut App) -> Option<AiSection> {
-    app.session.as_mut()?.restored_ai.take()
-}
-
-/// The AI panel's current state; the next save writes it.
-pub fn set_ai(app: &mut App, ai: AiSection) {
-    if let Some(k) = app.session.as_mut() {
-        k.ai = sanitize_ai(ai);
-    }
 }
 
 /// Each saved SSH place comes back disconnected (SEC-S5, SEC-R17, D118-4): its section shows
@@ -964,8 +887,6 @@ pub struct Keeper {
     /// When the unsaved change was first seen.
     pending: Option<Instant>,
     checked: Option<Instant>,
-    ai: AiSection,
-    restored_ai: Option<AiSection>,
     /// The active file tab and its edit mode while no dialog was open: the quit question takes
     /// the keys (read mode) before the quit save, which keeps the mode the user had.
     edit_seen: Option<(PathBuf, bool)>,
@@ -1013,8 +934,6 @@ impl Keeper {
             saved: None,
             pending: None,
             checked: None,
-            ai: AiSection::default(),
-            restored_ai: None,
             edit_seen: None,
             error,
             reported: None,
@@ -1108,7 +1027,6 @@ pub fn tick(app: &mut App, now: Instant) {
     {
         return;
     }
-    crate::ai::restore::report(app);
     let snap = snapshot(app);
     let Some(k) = app.session.as_mut() else {
         return;
@@ -1159,7 +1077,6 @@ pub fn save_on_quit(app: &mut App) {
     if !app.session.as_ref().is_some_and(Keeper::saves) {
         return;
     }
-    crate::ai::restore::report(app);
     let snap = snapshot(app);
     if let Some(k) = app.session.as_mut() {
         k.send(snap);
@@ -1178,7 +1095,6 @@ pub fn save_now(app: &mut App) {
     if !app.session.as_ref().is_some_and(Keeper::saves) {
         return;
     }
-    crate::ai::restore::report(app);
     let snap = snapshot(app);
     if let Some(k) = app.session.as_mut() {
         k.pending = None;
@@ -1275,11 +1191,6 @@ pub fn snapshot(app: &App) -> Session {
             folders,
             active,
         },
-        ai: app
-            .session
-            .as_ref()
-            .map(|k| k.ai.clone())
-            .unwrap_or_default(),
         ssh: ssh_sections(app),
         remote: None,
         reload: None,
@@ -1346,7 +1257,6 @@ pub fn sanitize(mut s: Session) -> Session {
         s.terminal.folders.clear();
         s.terminal.active = 0;
         s.terminal.shown = false;
-        s.ai.sessions.clear();
         s.ssh.insert(
             0,
             SshSection {
@@ -1388,7 +1298,6 @@ pub fn sanitize(mut s: Session) -> Session {
     t.width_percent = t.width_percent.map(|v| v.clamp(10, 90));
     t.folders.truncate(MAX_TERMINALS);
     t.active = t.active.min(t.folders.len().saturating_sub(1));
-    s.ai = sanitize_ai(s.ai);
     let folders = s.terminal.folders.len();
     if let Some(r) = &mut s.reload {
         // One command per local terminal, only those safe to type (a remote window has none).
@@ -1400,25 +1309,6 @@ pub fn sanitize(mut s: Session) -> Session {
         r.skipped = r.skipped.min(MAX_TERMINALS);
     }
     s
-}
-
-fn sanitize_ai(mut ai: AiSection) -> AiSection {
-    let text_ok = |s: &str| s.chars().count() <= MAX_AI_TEXT && !s.chars().any(char::is_control);
-    ai.sessions.retain(|a| {
-        text_ok(&a.tool)
-            && text_ok(&a.account)
-            && text_ok(&a.label)
-            && a.folder.to_str().is_some_and(text_ok)
-            && plain_absolute(&a.folder)
-    });
-    ai.sessions.truncate(MAX_AI_SESSIONS);
-    for a in &mut ai.sessions {
-        if !crate::ai::usage::valid_session_id(&a.session_id) {
-            a.session_id.clear();
-        }
-    }
-    ai.width = ai.width.map(|v| v.clamp(10, 90));
-    ai
 }
 
 // ---- the file ----------------------------------------------------------------------------
