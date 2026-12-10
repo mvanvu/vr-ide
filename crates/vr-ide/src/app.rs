@@ -303,7 +303,7 @@ pub struct App {
     pub places: crate::places::Places,
     /// The remote overlays and connect state ([`crate::remote`]).
     pub remote_ui: crate::remote::RemoteUi,
-    /// Disk cleanup engine (02_plan-cleanup.md): the team janitor and the registry entry.
+    /// Disk cleanup engine (02_plan-cleanup.md): the registry entry and the input stamp.
     pub cleanup: crate::cleanup::Cleanup,
     /// The Disk Cleanup view (DC6) and its once-per-session low space notice.
     pub cleanup_ui: commands::cleanup::CleanupUi,

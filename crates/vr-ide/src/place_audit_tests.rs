@@ -149,9 +149,6 @@ const LOCAL_STATE: &[&str] = &[
     // DC4: the tool caches size the folder each tool names (walk, canonicalize) and read the
     // user's `/proc` entries for the busy check. Reached only from a cleanup pass.
     "cleanup/cat/tools.rs",
-    // DC2: the team janitor works only on the window's LOCAL roots (`app.workspace`, never an
-    // SSH place, D153) inside team repos.
-    "cleanup/janitor.rs",
 ];
 
 /// A line whose `//` comment (never a string literal), or the comment block right above it,

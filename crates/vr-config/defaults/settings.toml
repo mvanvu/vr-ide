@@ -101,18 +101,14 @@ install_dir = "~/.vr-ide-server"
 helper_download = true
 
 # Disk cleanup. "auto" = preselected in the Disk Cleanup view, "ask" = listed unchecked, "off" =
-# never shown. Nothing outside the AI team's own build output is removed without your confirm
-# in that view; team (the team's merged worktrees and their build output) takes "auto" or "off"
-# and is the only one vr-ide cleans by itself.
+# never shown. Nothing is removed without your confirm in that view.
 #   code_roots             folders searched for stale cargo targets and node_modules; [] = the
 #                          recent workspace folders and their parents (never / or the home folder)
 #   docker_age_days        dangling images and build cache older than this are offered
 #   target_age_days        a cargo target/ not built for this long is offered
 #   node_modules_age_days  a node_modules untouched for this long is offered
-#   disk_floor_gb          free GiB below which vr-ide cleans the team's own build output even
-#                          while the machine is busy or on battery
+#   disk_floor_gb          free GiB below which vr-ide suggests opening Disk Cleanup
 [cleanup]
-team = "auto"
 docker_dangling = "auto"
 docker_build_cache = "auto"
 docker_stopped = "ask"

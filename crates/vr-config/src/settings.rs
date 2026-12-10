@@ -15,6 +15,10 @@ pub const DEFAULT_SETTINGS: &str = include_str!("../defaults/settings.toml");
 /// (D-WS2-47), its `disk_floor_gb` is read as `cleanup.disk_floor_gb` ([`carry_disk_floor`]).
 pub const RETIRED_SETTINGS: &[&str] = &["ai_auto_away", "ai_auto_away_minutes", "team"];
 
+/// Retired keys inside a table, read without a warning: `cleanup.team` served the team janitor
+/// (D-NOAI-5).
+pub const RETIRED_SUBKEYS: &[&str] = &["cleanup.team"];
+
 /// A user file of before D-WS2-47 sets the disk floor as `team.disk_floor_gb`: it goes on as
 /// `cleanup.disk_floor_gb` unless the file sets that too. The rest of `[team]` is dropped.
 fn carry_disk_floor(user: &mut toml::Table) {
@@ -541,6 +545,9 @@ fn apply_table(
 ) {
     for (k, v) in sub {
         let full = format!("{table}.{k}");
+        if RETIRED_SUBKEYS.contains(&full.as_str()) {
+            continue;
+        }
         let known = matches!(merged.get(table), Some(toml::Value::Table(t)) if t.contains_key(&k));
         if !known {
             warnings.push(ConfigWarning::UnknownSetting {

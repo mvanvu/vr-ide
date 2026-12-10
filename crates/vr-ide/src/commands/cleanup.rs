@@ -108,7 +108,7 @@ pub enum Phase {
     Running,
     /// The run ended; the list shows each item's result.
     Done,
-    /// Another pass (the team janitor or another window) holds the run lock.
+    /// Another pass (in another window) holds the run lock.
     Busy,
     /// The cleanup folder could not be used (the reason, shown as it is).
     Failed(String),
@@ -625,7 +625,6 @@ fn pass_ctx(app: &App, view: &View, stop: &Arc<AtomicBool>) -> Option<Ctx> {
         floor: app.settings.cleanup.disk_floor_gb.saturating_mul(1 << 30),
         roots,
         dog: Watchdog::new(),
-        recheck: false,
     })
 }
 
