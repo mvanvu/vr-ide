@@ -35,8 +35,8 @@
 //! never cleared, and [`Sweep::finish`] waits for the steps' threads to end before it checks
 //! once more.
 //!
-//! The trap and the environment are process-wide: every test takes [`LOCK`] first, and sets the
-//! environment under it.
+//! The trap and the environment are process-wide: every test takes [`LOCK`] first ([`serial`]),
+//! and sets the environment under it.
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashSet};
@@ -172,6 +172,43 @@ static ORIGINAL_PATH: OnceLock<OsString> = OnceLock::new();
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Thread ids of this binary's test threads that are waiting for [`LOCK`] or hold it
+/// ([`serial`]). libtest runs each test on a thread of its own and starts a queued test's
+/// thread only when another test ends, so under load that thread can appear while the next
+/// test's step runs; it then waits for [`LOCK`] past any bound. It is no window's: [`threads`]
+/// leaves these ids out. Only a thread that ran [`serial`] is in it (never one of the product's,
+/// whatever its name), and only while it is alive, so an id is never reused meanwhile.
+static TEST_THREADS: Mutex<Vec<OsString>> = Mutex::new(Vec::new());
+
+/// The calling thread's id, as `/proc/self/task` names it.
+fn own_tid() -> OsString {
+    let link = std::fs::read_link("/proc/thread-self").expect("/proc/thread-self");
+    link.file_name().expect("a thread id").to_os_string()
+}
+
+/// [`LOCK`], taken by every test first; the test's thread is listed in [`TEST_THREADS`] from
+/// before it waits until just before it releases the lock.
+struct Serial {
+    tid: OsString,
+    _lock: MutexGuard<'static, ()>,
+}
+
+impl Drop for Serial {
+    // Runs before the guard field is dropped: the id is gone before the next test holds LOCK.
+    fn drop(&mut self) {
+        lock(&TEST_THREADS).retain(|t| *t != self.tid);
+    }
+}
+
+fn serial() -> Serial {
+    let tid = own_tid();
+    lock(&TEST_THREADS).push(tid.clone());
+    Serial {
+        tid,
+        _lock: lock(&LOCK),
+    }
 }
 
 /// Records every place mismatch (`PlaceFs`'s trap), on whichever thread it panics.
@@ -455,10 +492,16 @@ fn thread_named(tid: &OsString, names: &[&str]) -> bool {
         .is_ok_and(|c| names.contains(&c.trim_end()))
 }
 
-/// Thread ids of this process now.
+/// Thread ids of this process now, but the test threads of [`TEST_THREADS`].
 fn threads() -> HashSet<OsString> {
+    let tests = lock(&TEST_THREADS).clone();
     std::fs::read_dir("/proc/self/task")
-        .map(|l| l.flatten().map(|e| e.file_name()).collect())
+        .map(|l| {
+            l.flatten()
+                .map(|e| e.file_name())
+                .filter(|t| !tests.contains(t))
+                .collect()
+        })
         .unwrap_or_default()
 }
 
@@ -2244,7 +2287,7 @@ fn spawn_case(
 /// notice.
 #[test]
 fn remote_guard_sweep_every_registered_command() {
-    let _g = lock(&LOCK);
+    let _g = serial();
     let m = Machine::new(Layout::Plain);
     let host = Host::serving(&m);
     let sweep = Sweep::new(&m, &host);
@@ -2262,7 +2305,7 @@ fn remote_guard_sweep_every_registered_command() {
 /// AC-R17, SEC-R8: every slash command typed in the command line of the remote window.
 #[test]
 fn remote_guard_sweep_every_slash_command() {
-    let _g = lock(&LOCK);
+    let _g = serial();
     let m = Machine::new(Layout::Plain);
     let host = Host::serving(&m);
     let sweep = Sweep::new(&m, &host);
@@ -2277,7 +2320,7 @@ fn remote_guard_sweep_every_slash_command() {
 /// the decoy none.
 #[test]
 fn remote_guard_explorer_actions_reach_the_server_only() {
-    let _g = lock(&LOCK);
+    let _g = serial();
     let m = Machine::new(Layout::Plain);
     let host = Host::serving(&m);
     let sweep = Sweep::new(&m, &host);
@@ -2437,7 +2480,7 @@ fn remote_guard_explorer_actions_reach_the_server_only() {
 /// server shell in the server folder. Nothing of it starts on this machine.
 #[test]
 fn remote_guard_save_and_terminal_start_reach_the_server() {
-    let _g = lock(&LOCK);
+    let _g = serial();
     let m = Machine::new(Layout::Plain);
     let host = Host::serving(&m);
     let sweep = Sweep::new(&m, &host);
@@ -2531,7 +2574,7 @@ fn remote_guard_save_and_terminal_start_reach_the_server() {
 /// [`remote_guard_home_overlap_explorer_commands`].
 #[test]
 fn remote_guard_home_overlap_sweep() {
-    let _g = lock(&LOCK);
+    let _g = serial();
     let m = Machine::new(Layout::Home);
     let host = Host::serving(&m);
     let sweep = Sweep::new(&m, &host);
@@ -2584,7 +2627,7 @@ fn remote_guard_home_overlap_sweep() {
 /// the same paths stay as they were.
 #[test]
 fn remote_guard_home_overlap_explorer_commands() {
-    let _g = lock(&LOCK);
+    let _g = serial();
     let m = Machine::new(Layout::Home);
     let host = Host::serving(&m);
     let sweep = Sweep::new(&m, &host);
@@ -2649,7 +2692,7 @@ fn remote_guard_session_saves_the_server_folder_in_remote() {
 
 /// The session case; `remote_rows` adds the `[[ssh]]`, section and recent-row checks (S11).
 fn session_case(remote_rows: bool) {
-    let _g = lock(&LOCK);
+    let _g = serial();
     let m = Machine::new(Layout::Plain);
     let host = Host::serving(&m);
     let sweep = Sweep::new(&m, &host);
@@ -2738,7 +2781,7 @@ fn session_case(remote_rows: bool) {
 /// folder, the decoy stays as it was.
 #[test]
 fn remote_guard_file_operations_reach_the_server_only() {
-    let _g = lock(&LOCK);
+    let _g = serial();
     let m = Machine::new(Layout::Plain);
     let host = Host::serving(&m);
     let sweep = Sweep::new(&m, &host);
@@ -2798,7 +2841,7 @@ fn remote_guard_file_operations_reach_the_server_only() {
 /// shows its notice with the SSH place active and LOCAL refuses nothing.
 #[test]
 fn remote_guard_mixed_window_sweep() {
-    let _g = lock(&LOCK);
+    let _g = serial();
     let m = Machine::new(Layout::Plain);
     let host = Host::serving(&m);
     let sweep = Sweep::mixed(&m, &host, true);
@@ -2818,7 +2861,7 @@ const SAVED: [&str; 3] = ["saved on A\n", "saved on B\n", "saved on LOCAL\n"];
 /// decoy and the servers' copies of LOCAL's folder stay as they were.
 #[test]
 fn remote_guard_save_all_with_focus_on_other_place() {
-    let _g = lock(&LOCK);
+    let _g = serial();
     let m = Machine::new(Layout::Plain);
     let host = Host::serving(&m);
     // The second SSH place's file is saved on purpose here.
@@ -2918,7 +2961,7 @@ fn remote_guard_save_all_with_focus_on_other_place() {
 /// folder or the decoy.
 #[test]
 fn remote_guard_spawn_cwd_per_place() {
-    let _g = lock(&LOCK);
+    let _g = serial();
     let m = Machine::new(Layout::Plain);
     let host = Host::serving(&m);
     let sweep = Sweep::mixed(&m, &host, true);
@@ -2997,7 +3040,7 @@ fn remote_guard_spawn_cwd_per_place() {
 /// them even from a tab of that place.
 #[test]
 fn remote_guard_unguarded_step_reports_the_other_mark_by_guard_and_tab() {
-    let _g = lock(&LOCK);
+    let _g = serial();
     let m = Machine::new(Layout::Plain);
     let host = Host::serving(&m);
     let sweep = Sweep::mixed(&m, &host, true);
@@ -3036,7 +3079,7 @@ fn remote_guard_unguarded_step_reports_the_other_mark_by_guard_and_tab() {
 /// records it and the step reports it once, not as a panic of its own.
 #[test]
 fn remote_guard_mismatch_trap_reports_a_path_handed_to_another_place() {
-    let _g = lock(&LOCK);
+    let _g = serial();
     let m = Machine::new(Layout::Plain);
     let host = Host::serving(&m);
     let sweep = Sweep::new(&m, &host);
@@ -3325,7 +3368,7 @@ fn save_and_terminal_start_mixed(sweep: &Sweep, active: Active) -> Vec<String> {
 /// section with it active and on LOCAL's tree with LOCAL active, under every mixed guard.
 #[test]
 fn remote_guard_mixed_window_explorer_actions() {
-    let _g = lock(&LOCK);
+    let _g = serial();
     let m = Machine::new(Layout::Plain);
     let host = Host::serving(&m);
     let sweep = Sweep::mixed(&m, &host, true);
@@ -3339,7 +3382,7 @@ fn remote_guard_mixed_window_explorer_actions() {
 /// place active and with LOCAL active, under every mixed guard.
 #[test]
 fn remote_guard_mixed_window_save_and_terminal_start() {
-    let _g = lock(&LOCK);
+    let _g = serial();
     let m = Machine::new(Layout::Plain);
     let host = Host::serving(&m);
     let sweep = Sweep::mixed(&m, &host, true);
@@ -3385,7 +3428,7 @@ fn run_in(dir: &Path, program: &str, args: &[&str]) {
 /// spy line, a refusal. A guarded folder that does not exist stops the sweep.
 #[test]
 fn remote_guard_mixed_alarms_catch_faults() {
-    let _g = lock(&LOCK);
+    let _g = serial();
     let (ssh, end) = alarm_mixed(Active::Ssh, &|m, x, app| {
         std::fs::write(m.served(&x.local).join("a.txt"), "changed\n").unwrap();
         std::fs::write(x.served_b(&x.local).join("new.txt"), "new\n").unwrap();
@@ -3522,7 +3565,7 @@ fn has(lines: &[String], text: &str) -> bool {
 /// server also has is reported although vr-ide writes its own state there.
 #[test]
 fn remote_guard_alarms_catch_local_writes_spawns_and_children() {
-    let _g = lock(&LOCK);
+    let _g = serial();
 
     // The snapshot alarm names the created file by its full decoy path.
     let created = |lines: &[String], name: &str| {
@@ -3795,7 +3838,7 @@ fn remote_guard_alarms_catch_local_writes_spawns_and_children() {
 #[test]
 fn remote_guard_reports_what_a_window_left_running_when_it_turned_local() {
     use std::os::unix::process::CommandExt;
-    let _g = lock(&LOCK);
+    let _g = serial();
     let mut bad: Vec<String> = Vec::new();
 
     // Held back past the disconnect and the step's whole settle time, so it can only be seen
@@ -4055,7 +4098,7 @@ fn remote_guard_reports_what_a_window_left_running_when_it_turned_local() {
 /// again, and both fail closed while it runs.
 #[test]
 fn remote_guard_waits_once_for_what_outlives_the_bound() {
-    let _g = lock(&LOCK);
+    let _g = serial();
     let m = Machine::new(Layout::Plain);
     let host = Host::serving(&m);
     let sweep = Sweep::new(&m, &host);
@@ -4096,6 +4139,74 @@ fn remote_guard_waits_once_for_what_outlives_the_bound() {
     assert!(!has(&end, named), "{end:?}");
 }
 
+/// The thread of a test libtest starts while a step runs (one test ends, a queued one starts,
+/// late under load) waits for [`LOCK`] past the bound and is no window's: no step reports it,
+/// whether it is listed in [`TEST_THREADS`] before the step ends or only after. A thread that
+/// never took [`serial`] still is reported, though named like a test.
+#[test]
+fn remote_guard_skips_a_queued_test_thread() {
+    let g = serial();
+    let m = Machine::new(Layout::Plain);
+    let host = Host::serving(&m);
+    let sweep = Sweep::new(&m, &host);
+    let queued = Mutex::new(Vec::new());
+    let mut first = Vec::new();
+    // At once, and late (listed after the step's window closed, as a slow start would).
+    for (what, late) in [("a test starts", 0), ("a test starts late", 400)] {
+        first.extend(sweep.step(what, None, &|_| {
+            let t = std::thread::Builder::new()
+                .name("remote_guard_queued".into())
+                .spawn(move || {
+                    std::thread::sleep(Duration::from_millis(late));
+                    drop(serial());
+                });
+            lock(&queued).extend(t.ok());
+        }));
+    }
+    let next = sweep.step("next", None, &|_| {});
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let fake = Mutex::new(None);
+    let left = sweep.step("leaves a thread named like a test", None, &|_| {
+        let s = stop.clone();
+        *lock(&fake) = std::thread::Builder::new()
+            .name("remote_guard_fake".into())
+            .spawn(move || {
+                while !s.load(std::sync::atomic::Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            })
+            .ok();
+    });
+    let after = sweep.step("after the fake", None, &|_| {});
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    if let Some(f) = lock(&fake).take() {
+        let _ = f.join();
+    }
+    let end = sweep.finish();
+    drop(host);
+    drop(m);
+    // The queued threads take LOCK once this test lets it go.
+    drop(g);
+    for t in lock(&queued).drain(..) {
+        let _ = t.join();
+    }
+    let running = "left running past the bound";
+    assert!(!has(&first, running), "{first:?}");
+    assert!(
+        !has(&next, running),
+        "a queued test thread reported: {next:?}"
+    );
+    assert!(left.is_empty(), "{left:?}");
+    assert!(
+        has(
+            &after,
+            &format!("after the fake: {running}: remote_guard_fa")
+        ),
+        "{after:?}"
+    );
+    assert!(!has(&end, running), "{end:?}");
+}
+
 /// Set by the turn [`Sweep::in_pump`] runs in the pump self-test row.
 static TURNED_IN_PUMP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -4103,7 +4214,7 @@ static TURNED_IN_PUMP: std::sync::atomic::AtomicBool = std::sync::atomic::Atomic
 /// <step>", and what lands after the last step by the final check; nothing is cleared unread.
 #[test]
 fn remote_guard_reports_late_effects_of_a_step() {
-    let _g = lock(&LOCK);
+    let _g = serial();
     let m = Machine::new(Layout::Plain);
     let host = Host::serving(&m);
     let sweep = Sweep::new(&m, &host);
@@ -4178,7 +4289,7 @@ fn remote_guard_reports_late_effects_of_a_step() {
 /// A violation nobody read makes the next machine refuse to start instead of vanishing.
 #[test]
 fn remote_guard_unread_violations_stop_the_next_machine() {
-    let _g = lock(&LOCK);
+    let _g = serial();
     record_violations();
     lock(&VIOLATIONS).push("place mismatch: left behind".into());
     let made = catch_unwind(|| Machine::new(Layout::Plain));
@@ -4204,7 +4315,7 @@ fn remote_guard_children_check_fails_closed_without_proc_children() {
 fn remote_guard_children_wait_for_a_forked_child_to_exec() {
     use std::io::{Read, Write};
     use std::os::unix::process::CommandExt;
-    let _g = lock(&LOCK);
+    let _g = serial();
     let sleep = ["/bin/sleep", "/usr/bin/sleep"]
         .into_iter()
         .find(|p| Path::new(p).exists())
@@ -4289,7 +4400,7 @@ fn remote_guard_children_wait_for_a_forked_child_to_exec() {
 /// spawn is merged into another's line and judged by that one's folder.
 #[test]
 fn remote_guard_spy_lines_stay_whole() {
-    let _g = lock(&LOCK);
+    let _g = serial();
     let m = Machine::new(Layout::Plain);
     let before = m.spawned().len();
     let dirs: Vec<PathBuf> = (0..32)
