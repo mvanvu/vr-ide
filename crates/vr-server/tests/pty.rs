@@ -5,6 +5,7 @@
 //! through the allowed `LC_IDENTIFICATION` variable, so tests running side by side never look at
 //! each other's processes, and each test checks that none of its processes is left.
 
+use std::collections::HashMap;
 use std::fs;
 use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt;
@@ -94,6 +95,8 @@ struct Helper {
     welcome: Response,
     /// Markers given to this helper's PTYs: `Drop` kills what still carries one.
     markers: Vec<String>,
+    /// Input bytes typed into each PTY stream by `type_in`: they count against its input credit.
+    typed: HashMap<u32, usize>,
 }
 
 impl Helper {
@@ -157,6 +160,7 @@ impl Helper {
             next: 1,
             welcome: Response::Ok,
             markers: Vec::new(),
+            typed: HashMap::new(),
         };
         let id = h.req(Request::Hello {
             proto: vr_proto::PROTO,
@@ -235,7 +239,7 @@ impl Helper {
             match self.next_msg(until) {
                 Some(ServerMsg::Evt { stream: s, evt }) if s == stream => return evt,
                 Some(m) => self.backlog.push(m),
-                None => panic!("no event on {stream}"),
+                None => panic!("no event on {stream}; backlog {:?}", self.backlog),
             }
         }
     }
@@ -265,17 +269,24 @@ impl Helper {
     }
 
     /// Opens a login shell that replaces itself with the fake program in the mode `args` names.
+    /// The marker is set again on the `exec`: a login profile may rewrite locale variables it
+    /// does not know (`locale-check`), and the program must still carry the marker its shell got.
     fn prog(&mut self, args: &[&str], marker: &str) -> (u32, u32) {
         let r = self.open(Program::Shell, &[("LC_IDENTIFICATION", marker)]);
-        let quoted: Vec<String> = args
-            .iter()
-            .map(|a| format!("'{}'", a.replace('\'', "'\\''")))
-            .collect();
-        self.type_in(r.0, &format!("exec fakeprog {}\n", quoted.join(" ")));
+        let quoted: Vec<String> = args.iter().map(|a| sh_quote(a)).collect();
+        self.type_in(
+            r.0,
+            &format!(
+                "exec env LC_IDENTIFICATION={} fakeprog {}\n",
+                sh_quote(marker),
+                quoted.join(" ")
+            ),
+        );
         r
     }
 
     fn type_in(&mut self, stream: u32, text: &str) {
+        *self.typed.entry(stream).or_default() += text.len();
         self.send(ClientMsg::Data {
             stream,
             data: text.as_bytes().to_vec(),
@@ -378,6 +389,11 @@ fn wait_none(marker: &str, wait: Duration) {
         assert!(Instant::now() < until, "processes left: {left:?}");
         thread::sleep(Duration::from_millis(50));
     }
+}
+
+/// `s` as one single-quoted shell word.
+fn sh_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
 }
 
 fn path_with_bin(place: &Place) -> String {
@@ -726,13 +742,16 @@ const PASTE: usize = 255 * 1024;
 const INPUT_CREDIT: usize = vr_proto::limits::INITIAL_PTY_INPUT_CREDIT as usize;
 
 struct Paced {
+    /// Bytes typed into the stream before the pastes (the shell's `exec` line): the helper
+    /// grants written input back only in batches, so they may still hold part of the credit.
+    before: usize,
     sent: usize,
     granted: usize,
 }
 
 impl Paced {
     fn credit(&self) -> usize {
-        INPUT_CREDIT + self.granted - self.sent
+        INPUT_CREDIT + self.granted - self.before - self.sent
     }
 }
 
@@ -770,6 +789,7 @@ impl Helper {
         let blob = ("y".repeat(1023) + "\n").repeat(PASTE / 1024);
         let total = pastes * PASTE;
         let mut p = Paced {
+            before: self.typed.get(&stream).copied().unwrap_or(0),
             sent: 0,
             granted: 0,
         };
@@ -821,7 +841,10 @@ fn pty_repeated_large_pastes_into_a_program_that_reads_nothing_wait_and_it_lives
         "a program that reads nothing took {} bytes",
         p.sent
     );
-    assert!(p.sent >= INPUT_CREDIT, "the starting credit was not usable");
+    assert!(
+        p.before + p.sent >= INPUT_CREDIT,
+        "the starting credit was not usable"
+    );
     assert!(
         p.granted < INPUT_CREDIT,
         "{} bytes granted for a program that reads nothing",
@@ -904,7 +927,12 @@ fn pty_input_credit_comes_back_as_the_program_reads_it() {
         t.elapsed()
     );
     // Grants never exceed what was sent.
-    assert!(p.granted <= p.sent, "{} granted for {}", p.granted, p.sent);
+    assert!(
+        p.granted <= p.before + p.sent,
+        "{} granted for {}",
+        p.granted,
+        p.before + p.sent
+    );
     h.shutdown();
     wait_none(&m, WAIT);
 }

@@ -158,9 +158,12 @@ impl Helper {
             rows: 24,
             px: (0, 0),
         });
+        // The marker is set again on the `exec`: a login profile may rewrite locale variables it
+        // does not know (`locale-check`), and the program must still carry the marker its shell
+        // got. Markers and modes hold no shell-special characters.
         self.send(ClientMsg::Data {
             stream: id,
-            data: format!("exec fakeprog {mode}\n").into_bytes(),
+            data: format!("exec env LC_IDENTIFICATION={marker} fakeprog {mode}\n").into_bytes(),
         });
         let mut pid = 0;
         let mut out = String::new();

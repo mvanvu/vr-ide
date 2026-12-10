@@ -492,7 +492,9 @@ fn open(
     client_env: &[(String, Vec<u8>)],
     size: Winsize,
 ) {
-    let Some(_slot) = Slot::take(&ctx.pty.slots) else {
+    // Every answer below goes out only after this slot is given back (`free_then_finish`): a
+    // client that opens a new terminal on the answer must find the slot free.
+    let Some(slot) = Slot::take(&ctx.pty.slots) else {
         ctx.log().event("pty_busy", stream.id(), MAX_PTYS as u64);
         stream.finish(Err(RpcError::Busy("too many terminals".into())));
         return;
@@ -500,14 +502,14 @@ fn open(
     let l = match launch(ctx, root, rel, program, client_env) {
         Ok(l) => l,
         Err(e) => {
-            stream.finish(Err(e));
+            free_then_finish(slot, stream, Err(e));
             return;
         }
     };
     let (mut child, master) = match spawn(&l, size) {
         Ok(x) => x,
         Err(e) => {
-            stream.finish(Err(rpc_io(&e)));
+            free_then_finish(slot, stream, Err(rpc_io(&e)));
             return;
         }
     };
@@ -519,7 +521,7 @@ fn open(
             let _ = rustix::process::kill_process_group(p, Signal::KILL);
         }
         let _ = child.wait();
-        stream.finish(Err(RpcError::Cancelled));
+        free_then_finish(slot, stream, Err(RpcError::Cancelled));
         return;
     }
     let id = stream.id();
@@ -596,9 +598,17 @@ fn open(
     let stream = lock(&shared.stream).take();
     shared.done.store(true, Ordering::Release);
     shared.wake();
-    if let Some(s) = stream {
-        s.finish(res);
+    match stream {
+        Some(s) => free_then_finish(slot, s, res),
+        None => drop(slot),
     }
+}
+
+/// Gives the PTY slot back, then answers the stream: the answer is what tells the client the
+/// terminal is gone, so the slot must already be free when it arrives.
+fn free_then_finish(slot: Slot<'_>, stream: Stream, res: Result<Response, RpcError>) {
+    drop(slot);
+    stream.finish(res);
 }
 
 /// Reaps the leader: first only notes the exit (`WNOWAIT`) so `procs` stops signalling its pid,
