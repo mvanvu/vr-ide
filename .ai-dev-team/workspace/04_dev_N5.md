@@ -33,3 +33,9 @@ crates/vr-proto/tests/golden/client.txt, server.txt (stale until blessed).
 | BASE-54 | pass | build output only in qa-artifacts/NOAI/target |
 | COST-5 | pass | nothing left running |
 | COST-15 | n-a | goldens not regenerated now; one bless run held for the gate after code is final |
+
+## Round 1
+1. [major] `RpcError` tag shift: added `RpcError::Retired` in the old `NoTool` slot (after `GitRefused`, before `Proto`), so `Proto`/`Io`/`BadRequest` keep tags 18/19/20 and the PROTO 2 refusal bytes stay readable in both directions. Handled in vr-proto limits.rs, vr-remote fs.rs and error.rs, golden.rs (`error_name`, `errors()`). `Hello` (Request tag 0) and `Welcome` (Response tag 0) did not move, so the hello itself still decodes both ways. Added golden.rs test `the_version_refusal_keeps_its_proto_2_bytes` (pins `03000000 01000000 02 01 12 02` for `Err(Proto{server:2})`, decode and encode). Red-proof mutation (not run, USER-20): delete the `Retired` variant, then that test fails (tag 0x11). Also fixed the stale counts in golden.rs: `REQUESTS` 24->23, `RESPONSES` 15->14 (`ERRORS` stays 21: Retired replaces NoTool). Err.Proto/Err.Io/Err.BadRequest lines in golden/server.txt keep their pre-N5 bytes, so the bless run only drops Err.NoTool -> becomes Err.Retired and the Which/Found lines.
+2. [minor] Added `pty_shell_gets_only_allowed_client_env_and_no_helper_private_variables` in crates/vr-server/tests/pty.rs: shell path, `exec fakeprog env`, same client_env table (PATH of the shell is not asserted equal to the helper's since relative-entry stripping was agent-only).
+- Compile check: `cargo check -p vr-proto -p vr-server -p vr-remote --all-targets` queued once (result in the report).
+- Gate: golden bless + the new test + `cargo test -p vr-server --test pty`.

@@ -405,6 +405,7 @@ impl Bounded for RpcError {
             | RpcError::Timeout
             | RpcError::NoGit
             | RpcError::GitRefused
+            | RpcError::Retired
             | RpcError::Proto { .. } => Ok(()),
         }
     }

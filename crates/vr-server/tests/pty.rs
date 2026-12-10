@@ -493,6 +493,70 @@ fn pty_resize_reaches_the_child_and_foreground_changes_are_events() {
 }
 
 #[test]
+fn pty_shell_gets_only_allowed_client_env_and_no_helper_private_variables() {
+    let place = Place::new();
+    let mut h = Helper::start(
+        &place,
+        &path_with_bin(&place),
+        place.tmp.path(),
+        &[
+            ("VR_SERVER_GRACE_MS", "60000"),
+            ("SERVER_OWN", "kept"),
+            ("TERM", "screen"),
+        ],
+    );
+    let client_env = [
+        ("COLORTERM", "truecolor"),
+        ("LANG", "C.UTF-8"),
+        ("LC_TIME", "C"),
+        ("TERM", "dumb"),
+        ("CLAUDE_CONFIG_DIR", "/local/claude"),
+        ("CODEX_HOME", "/local/codex"),
+        ("BROWSER", "firefox"),
+        ("SSH_AUTH_SOCK", "/local/agent.sock"),
+        ("ANTHROPIC_API_KEY", "sk-local"),
+        ("GITHUB_TOKEN", "gh-local"),
+        ("VR_IDE_STATE_DIR", "/local/state"),
+        ("PATH", "/local/bin"),
+        ("LD_PRELOAD", "/local/x.so"),
+    ];
+    let m = marker("env");
+    let mut env: Vec<(&str, &str)> = client_env.to_vec();
+    env.push(("LC_IDENTIFICATION", m.as_str()));
+    let (id, _) = h.open(Program::Shell, &env);
+    h.type_in(id, "exec fakeprog env\n");
+    let out = h.output_until(id, "ENV-END", WAIT);
+    let vars: Vec<(String, String)> = out
+        .split("ENV-START")
+        .nth(1)
+        .expect("env start")
+        .lines()
+        .filter_map(|l| l.trim_end_matches('\r').split_once('='))
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+    let get = |k: &str| vars.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
+    assert_eq!(get("TERM"), Some("xterm-256color"));
+    assert_eq!(get("COLORTERM"), Some("truecolor"));
+    assert_eq!(get("LANG"), Some("C.UTF-8"));
+    assert_eq!(get("LC_TIME"), Some("C"));
+    assert_eq!(
+        get("SERVER_OWN"),
+        Some("kept"),
+        "the helper's own environment"
+    );
+    for (name, value) in client_env.iter().skip(4) {
+        assert!(
+            vars.iter().all(|(k, v)| k != name || v != value),
+            "{name} reached the child: {out:?}"
+        );
+        assert!(!out.contains(value), "{value} reached the child");
+    }
+    assert_eq!(get("VR_SERVER_GRACE_MS"), None, "helper-private variable");
+    let _ = h.res(id, WAIT);
+    h.shutdown();
+}
+
+#[test]
 fn pty_child_has_only_the_pty_as_stdio() {
     let place = Place::new();
     let mut h = Helper::start(
