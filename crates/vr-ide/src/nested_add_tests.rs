@@ -454,7 +454,7 @@ fn accounts_app() -> (tempfile::TempDir, Vec<PathBuf>, PathBuf, App) {
     let state = d.path().canonicalize().unwrap().join("state");
     let private = crate::ai::accounts::accounts_dir(&state).join("acc");
     std::fs::create_dir_all(&private).unwrap();
-    app.ai.state_dir = Some(state);
+    app.state_dir = Some(state);
     (d, roots, private, app)
 }
 
@@ -476,7 +476,7 @@ fn the_recent_row_refuses_the_accounts_folder() {
 
     // An empty window does not adopt such an entry whole either.
     let mut empty = crate::app_tests::empty_app();
-    empty.ai.state_dir = app.ai.state_dir.clone();
+    empty.state_dir = app.state_dir.clone();
     let entry = vr_config::RecentWorkspace {
         file: None,
         roots: vec![private],

@@ -51,21 +51,6 @@ pub fn is_helper_browser(value: &OsStr) -> bool {
     text.contains(WINDOW_FLAG) || text.split(':').any(launcher)
 }
 
-/// The system opener, as claude would have used it without vr-ide.
-pub(crate) const OPENER: &str = if cfg!(target_os = "macos") {
-    "open"
-} else {
-    "xdg-open"
-};
-
-/// `target` for the system opener, unchanged, as one argument and without a shell. `BROWSER`
-/// is removed: `xdg-open` reads it too and would start the launcher again.
-pub fn opener_command(program: &str, target: &OsStr) -> Command {
-    let mut c = Command::new(program);
-    c.arg(target).env_remove("BROWSER");
-    c
-}
-
 /// Whether the launcher may hand `target` on: `xdg-open` reads a leading `-` as an option and
 /// accepts no `--`, so such an argument is never passed.
 pub fn target_ok(target: &OsStr) -> bool {
@@ -81,8 +66,8 @@ pub fn run_launcher(_state: &Path, _tool: &str, _account: &str, target: &OsStr) 
         return 1;
     }
     use std::os::unix::process::CommandExt;
-    let failed = opener_command(OPENER, target).exec();
-    eprintln!("vr-ide: cannot run {OPENER}: {failed}");
+    let failed = crate::links::opener_command(crate::links::OPENER, target).exec();
+    eprintln!("vr-ide: cannot run {}: {failed}", crate::links::OPENER);
     1
 }
 
@@ -155,7 +140,7 @@ fn shell_path(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    for k in super::spawn::internal_vars(std::env::vars_os()) {
+    for k in crate::remote::connect::internal_vars(std::env::vars_os()) {
         cmd.env_remove(k);
     }
     // Its own session, so no controlling terminal: an interactive bash opens `/dev/tty` for job
@@ -261,16 +246,9 @@ mod tests {
         }
     }
 
-    /// The system opener gets the argument unchanged and no `BROWSER`, so it cannot come back to
-    /// the launcher; an argument that reads as an option is never handed on.
+    /// An argument that reads as an option is never handed on to the opener.
     #[test]
-    fn opener_gets_the_argument_without_browser() {
-        let c = opener_command("xdg-open", OsStr::new("https://example.com/a?b=c d"));
-        assert_eq!(c.get_program(), "xdg-open");
-        let args: Vec<&OsStr> = c.get_args().collect();
-        assert_eq!(args, [OsStr::new("https://example.com/a?b=c d")]);
-        let envs: Vec<_> = c.get_envs().collect();
-        assert_eq!(envs, [(OsStr::new("BROWSER"), None)]);
+    fn launcher_refuses_option_like_arguments() {
         for bad in ["--help", "-oProxyCommand=x", "-https://x"] {
             assert!(!target_ok(OsStr::new(bad)), "{bad}");
         }

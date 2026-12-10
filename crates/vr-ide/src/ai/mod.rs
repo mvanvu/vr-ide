@@ -303,9 +303,6 @@ pub struct AiPanel {
     pub diff: Option<review::DiffTab>,
     /// Rows the list took at the top of the session in the last frame.
     pub list_rows: u16,
-    /// The state folder holding `accounts/` (D11); `None`: no account can be used (tests that
-    /// do not set one never touch the real state folder).
-    pub state_dir: Option<PathBuf>,
     /// The shared history folder of each tool that has one (AC-2, SEC-21), set at startup by
     /// [`history::configure`]; empty: no account shares history (tests that do not set it).
     pub history_dirs: std::collections::BTreeMap<String, PathBuf>,
@@ -394,7 +391,6 @@ impl AiPanel {
             list: None,
             diff: None,
             list_rows: 0,
-            state_dir: None,
             history_dirs: Default::default(),
             login_path: Default::default(),
             login_path_noticed: false,
@@ -1031,7 +1027,7 @@ pub(crate) fn spawn_start_in(
     // Before the hold: a first migration needs the account to itself (SEC-20).
     let shared = share_history(app, &tool.name, account.as_deref());
     // The hold comes first: the folder checks in `start_program` then see what a removal left.
-    let account_lock = match (&account, app.ai.state_dir.as_deref()) {
+    let account_lock = match (&account, app.state_dir.as_deref()) {
         (None, _) => None,
         (Some(a), Some(state)) => {
             Some(accounts::hold(state, a).map_err(|e| format!("account {a}: {e}"))?)
@@ -1074,7 +1070,6 @@ fn share_history(app: &mut App, tool: &str, account: Option<&str>) -> bool {
     };
     // A missing or invalid account is reported by the hold that follows.
     let Some(dir) = app
-        .ai
         .state_dir
         .as_deref()
         .and_then(|s| accounts::path_of(s, name).ok())
@@ -1135,10 +1130,9 @@ fn start_program(
     // HU-0: a claude run's hand-off file, new for every run (an inherited one was removed with
     // the other VR_IDE_ variables).
     let handoff = if tool.name == "claude" {
-        let ai = &mut app.ai;
-        ai.state_dir
+        app.state_dir
             .as_deref()
-            .and_then(|state| ai.auto_clear.new_path(state))
+            .and_then(|state| app.ai.auto_clear.new_path(state))
     } else {
         None
     };
@@ -1161,14 +1155,14 @@ fn start_program(
         env.push((OsString::from("PATH"), spawn::absolute_path(p)));
     }
     env.extend(spawn::account_env(
-        app.ai.state_dir.as_deref(),
+        app.state_dir.as_deref(),
         tool,
         account,
     )?);
-    let mut env_remove = spawn::internal_vars(std::env::vars_os());
+    let mut env_remove = crate::remote::connect::internal_vars(std::env::vars_os());
     // SEC-38: an inherited variable pointing at one of vr-ide's accounts never reaches an agent
     // started without that account (a named account's own variable is set after the removal).
-    if let Some(state) = app.ai.state_dir.as_deref() {
+    if let Some(state) = app.state_dir.as_deref() {
         env_remove.extend(history::stray_vars(state, std::env::vars_os()));
     }
     if let Some(p) = &handoff {
@@ -1214,7 +1208,7 @@ fn usage_files(
             usage::prepare_codex(s, e)
         }
     };
-    let state = app.ai.state_dir.clone()?;
+    let state = app.state_dir.clone()?;
     if !app.ai.usage_swept {
         app.ai.usage_swept = true;
         usage::sweep(&state);
@@ -1246,7 +1240,7 @@ fn usage_files(
 pub(crate) fn read_usage(app: &mut App, now: std::time::Instant) -> bool {
     let p = &mut app.ai;
     let mut reported = Vec::new();
-    let wall = usage::now_secs();
+    let wall = crate::time::now_secs();
     for (i, s) in p.sessions.iter_mut().enumerate() {
         let Some(path) = &s.usage_file else {
             continue;
@@ -1300,7 +1294,7 @@ pub(crate) fn read_usage(app: &mut App, now: std::time::Instant) -> bool {
         }
     }
     // Whether the account works and is limited (SEC-27).
-    let secs = usage::now_secs();
+    let secs = crate::time::now_secs();
     for &i in &reported {
         limits::on_report(app, i);
         usage::warn_high(app, i, secs, now);
@@ -1628,7 +1622,7 @@ pub(crate) fn restart_in(app: &mut App, i: usize) {
         c.resume();
     }
     // A failed switch let the account go (SEC-28): no run on it without the hold.
-    let lock = match (&account, app.ai.state_dir.as_deref()) {
+    let lock = match (&account, app.state_dir.as_deref()) {
         (Some(a), Some(state)) if unheld => match accounts::hold(state, a) {
             Ok(lock) => Some(lock),
             Err(e) => {
@@ -1772,7 +1766,7 @@ fn add_account(app: &mut App) {
         return;
     };
     let (tool, name, folder) = (field.tool.clone(), field.text.clone(), p.folder.clone());
-    let made = match app.ai.state_dir.as_deref() {
+    let made = match app.state_dir.as_deref() {
         Some(state) => accounts::create(state, &tool, &name),
         None => Err("account folders are not available".to_string()),
     };
@@ -1836,7 +1830,7 @@ pub fn login_path_notice(app: &mut App) -> bool {
 
 /// The named accounts of `tool` (D63): once there is one, the tool's own config is offered nowhere.
 pub(crate) fn named_accounts(app: &App, tool: &str) -> Vec<String> {
-    match app.ai.state_dir.as_deref() {
+    match app.state_dir.as_deref() {
         Some(s) if picker::supports_accounts(tool) => accounts::for_tool(s, tool),
         _ => Vec::new(),
     }
@@ -1860,20 +1854,20 @@ fn login_tab(
     share_history(app, &tool.name, Some(name));
     // SEC-37: held for as long as the login runs, so the folder cannot be removed under it
     // (taken after the history link, which needs the account to itself).
-    let state = app.ai.state_dir.clone().ok_or("no state folder")?;
+    let state = app.state_dir.clone().ok_or("no state folder")?;
     let hold = accounts::hold(&state, name)?;
     let mut env = Vec::new();
     if let Some(p) = &path {
         env.push((OsString::from("PATH"), spawn::absolute_path(p)));
     }
     env.extend(spawn::account_env(
-        app.ai.state_dir.as_deref(),
+        app.state_dir.as_deref(),
         tool,
         Some(name),
     )?);
     let extras = SpawnExtras {
         marker: None,
-        env_remove: spawn::internal_vars(std::env::vars_os()),
+        env_remove: crate::remote::connect::internal_vars(std::env::vars_os()),
         attention: false,
         hosts_programs: false,
     };
@@ -1931,7 +1925,7 @@ pub(crate) fn account_busy(app: &App, name: &str) -> Option<String> {
     // D-WS2-11: another session holds the account (D17): one of another vr-ide window, or one of
     // this window that no tab shows on it (a switch moving to it); refused before the
     // question, so nothing is asked that the removal would refuse.
-    app.ai
+    app
         .state_dir
         .as_deref()
         .filter(|state| accounts::in_use(state, name))
@@ -1978,7 +1972,6 @@ pub(crate) fn ask_remove_account(app: &mut App, tool: &str, name: &str) {
         return;
     }
     let Some(path) = app
-        .ai
         .state_dir
         .as_deref()
         .and_then(|s| accounts::path_of(s, name).ok())
@@ -2022,7 +2015,7 @@ pub fn answer_remove_account(app: &mut App, name: &str) {
         app.warn(why);
         return;
     }
-    let Some(state) = app.ai.state_dir.clone() else {
+    let Some(state) = app.state_dir.clone() else {
         return;
     };
     let removed = accounts::remove(&state, name);

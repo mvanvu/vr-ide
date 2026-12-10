@@ -26,6 +26,7 @@ use vr_remote::pty::{AgentTool, Program};
 use vr_term::{SpawnExtras, Terminal};
 
 use super::spawn::{self, StartMode};
+use crate::remote::{host, remote_of};
 use crate::app::App;
 use crate::commands::terminal::{self as term, TermTab};
 use crate::places::PlaceId;
@@ -160,26 +161,6 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 pub(crate) fn lookup(app: &App, place: PlaceId) -> &Lookup {
     static NONE: std::sync::LazyLock<Lookup> = std::sync::LazyLock::new(Lookup::default);
     app.ai.remote_tools.get(&place).unwrap_or(&NONE)
-}
-
-/// The connection of SSH place `place`, while it has one.
-fn remote_of(app: &App, place: PlaceId) -> Option<&vr_remote::remote::Remote> {
-    app.places.ssh(place)?.live().map(|l| &l.remote)
-}
-
-/// The server of `place` as notices name it: its validated ssh target, else the host the
-/// server reported (sanitized: never raw server text, SEC-R10/SEC-R21/SEC-S8).
-pub(crate) fn host(app: &App, place: PlaceId) -> String {
-    let target = app
-        .places
-        .ssh(place)
-        .map(|s| s.target.as_str())
-        .filter(|t| *t != crate::places::NO_TARGET);
-    match (target, remote_of(app, place)) {
-        (Some(t), _) => crate::ui::safe_text::sanitize(t),
-        (None, Some(r)) => crate::ui::safe_text::sanitize(&r.info().host),
-        (None, None) => "?".to_string(),
-    }
 }
 
 /// Asks the server of `place` which of claude and codex it has, off the UI thread; a call

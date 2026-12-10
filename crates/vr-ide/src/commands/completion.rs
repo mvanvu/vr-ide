@@ -434,7 +434,7 @@ fn find(app: &mut App, input: &str) -> Option<Found> {
                 {
                     return None;
                 }
-                let state = app.ai.state_dir.clone()?;
+                let state = app.state_dir.clone()?;
                 let lead = &input[..input.len() - word.len()];
                 let typed = word.strip_prefix('@').unwrap_or("");
                 let cands = crate::ai::accounts::for_tool(&state, tool)

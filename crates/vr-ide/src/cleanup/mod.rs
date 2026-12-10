@@ -24,6 +24,7 @@ pub mod prio;
 pub mod probe;
 pub mod procscan;
 pub mod registry;
+pub mod size;
 pub mod throttle;
 
 #[cfg(test)]
@@ -251,7 +252,7 @@ pub fn janitor_pass(ctx: &Ctx, body: JanitorBody) -> PassReport {
         }
     };
     let now = now_secs();
-    let offset = crate::ui::ai_changes::utc_offset(now);
+    let offset = crate::time::utc_offset(now);
     let mut log = match log::Log::open(&ctx.dir, now, offset) {
         Ok(l) => l,
         Err(e) => {
@@ -483,7 +484,7 @@ fn show_notice(app: &mut App) -> bool {
     );
     // Items that held no bytes (empty leftovers) must not read as "freed 0 B".
     let text = if d.freed > 0 {
-        let size = janitor::size_label(d.freed);
+        let size = size::size_label(d.freed);
         app.tf(
             "cleanup.janitor_freed",
             &[("size", &size), ("items", &items), ("log", &log)],
@@ -504,7 +505,7 @@ pub fn tick(app: &mut App, now: Instant) -> bool {
     // The window is LOCAL's: its janitor serves local roots only (D127, D153); an SSH place
     // never starts a pass or gets a registry entry.
     // Tests and windows without a state folder keep nothing.
-    let Some(state) = app.ai.state_dir.clone() else {
+    let Some(state) = app.state_dir.clone() else {
         return false;
     };
     let dir = state.join(DIR);

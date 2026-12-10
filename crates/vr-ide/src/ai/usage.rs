@@ -31,13 +31,14 @@ use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use rustix::fs::{AtFlags, FileType, Mode, OFlags};
 use rustix::io::Errno;
 use serde_json::{Map, Value, json};
 
 use crate::cli::{AI_CODEX_NOTIFY_FLAG, AI_ROOTS_HOOK, AI_STATUSLINE_FLAG};
+use crate::time::{civil_from_days, days_from_civil, now_secs};
 
 /// The folder under the state folder holding every session's settings and report.
 pub const DIR: &str = "ai-usage";
@@ -127,13 +128,6 @@ pub fn valid_session_id(id: &str) -> bool {
             8 | 13 | 18 | 23 => c == b'-',
             _ => c.is_ascii_digit() || (b'a'..=b'f').contains(&c),
         })
-}
-
-pub fn now_secs() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
-        .unwrap_or(0)
 }
 
 pub fn parse_status(json: &[u8]) -> Option<Usage> {
@@ -278,30 +272,6 @@ fn days_in_month(year: i64, month: i64) -> i64 {
     }
 }
 
-/// Days since 1970-01-01 of a proleptic Gregorian date (H. Hinnant's `days_from_civil`).
-pub(crate) fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
-    let y = if month <= 2 { year - 1 } else { year };
-    let era = y.div_euclid(400);
-    let yoe = y - era * 400;
-    let mp = (month + 9) % 12;
-    let doy = (153 * mp + 2) / 5 + day - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe - 719_468
-}
-
-/// Year, month, day of a day count since 1970-01-01 (H. Hinnant's `civil_from_days`).
-pub(crate) fn civil_from_days(days: i64) -> (i64, i64, i64) {
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    (yoe + era * 400 + i64::from(month <= 2), month, day)
-}
-
 // ---- display (AC-4) -------------------------------------------------------------------------
 
 /// From this percent a window is nearly used up: warning colour in the tab, one notice.
@@ -444,13 +414,13 @@ pub(crate) fn roll_over(app: &mut crate::app::App, now: i64) -> bool {
 
 /// A reset time as local time (D26, D30): `15:00`, or `Dec 3 15:00` a day or more away; with
 /// ` UTC` when the local zone could not be read.
-pub fn reset_clock(at: i64, now: i64, zone: &super::limits::Zone) -> String {
+pub fn reset_clock(at: i64, now: i64, zone: &crate::time::Zone) -> String {
     reset_clock_lang(at, now, zone, crate::i18n::Lang::En)
 }
 
 /// When a reading was read, as it is shown with it (AC-U2): `15:00`, or `Dec 3 15:00` once it is
 /// a day or more back.
-pub fn read_clock(at: i64, now: i64, zone: &super::limits::Zone) -> String {
+pub fn read_clock(at: i64, now: i64, zone: &crate::time::Zone) -> String {
     let from = if now - at >= 86_400 { at - 86_400 } else { now };
     reset_clock(at, from, zone)
 }
@@ -463,7 +433,7 @@ pub fn old_reading(
     u: &Usage,
     at: Option<i64>,
     now: i64,
-    zone: &super::limits::Zone,
+    zone: &crate::time::Zone,
 ) -> Option<String> {
     let live = [u.five_hour, u.seven_day]
         .into_iter()
@@ -477,7 +447,7 @@ pub fn old_reading(
 pub fn reset_clock_lang(
     at: i64,
     now: i64,
-    zone: &super::limits::Zone,
+    zone: &crate::time::Zone,
     lang: crate::i18n::Lang,
 ) -> String {
     let local = at + zone.offset(at);
@@ -507,7 +477,7 @@ pub fn account_name(tool: &str, account: Option<&str>) -> String {
 
 /// What `/ai usage` says: `claude@work: 5-hour 63% (resets 15:00) · weekly 41% (resets Dec 3
 /// 15:00)`; a window the tool did not report says so.
-pub fn usage_text(who: &str, u: &Usage, now: i64, zone: &super::limits::Zone) -> String {
+pub fn usage_text(who: &str, u: &Usage, now: i64, zone: &crate::time::Zone) -> String {
     format!("{who}: {}", window_texts(u, now, zone).join(" · "))
 }
 
@@ -517,7 +487,7 @@ pub fn reports_usage(tool: &str) -> bool {
 }
 
 /// Each window as `/ai usage` names it: `5-hour 63% (resets 15:00)`, `weekly not reported`.
-pub fn window_texts(u: &Usage, now: i64, zone: &super::limits::Zone) -> Vec<String> {
+pub fn window_texts(u: &Usage, now: i64, zone: &crate::time::Zone) -> Vec<String> {
     [("5-hour", u.five_hour), ("weekly", u.seven_day)]
         .into_iter()
         .map(|(name, w)| match w {
@@ -552,7 +522,7 @@ pub fn show(app: &mut crate::app::App, rest: &str) -> Result<(), String> {
         .filter(|u| u.five_hour.is_some() || u.seven_day.is_some())
         .ok_or_else(|| format!("/ai usage: no usage reported yet for {who}"))?;
     let now = now_secs();
-    let zone = super::limits::Zone::local();
+    let zone = crate::time::Zone::local();
     let u = u.at(now);
     // A reading ten minutes old or more says when it was read (AC-U2).
     let who = match old_reading(&u, s.usage_at, now, zone) {
@@ -633,7 +603,7 @@ pub(crate) fn warn_high(app: &mut crate::app::App, i: usize, now: i64, at: Insta
             .map(|t| {
                 format!(
                     " (resets {})",
-                    reset_clock(t, now, super::limits::Zone::local())
+                    reset_clock(t, now, crate::time::Zone::local())
                 )
             })
             .unwrap_or_default();

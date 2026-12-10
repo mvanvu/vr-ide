@@ -44,7 +44,7 @@ fn fx() -> Fx {
     let exe = probe_script(&base, "vr-ide", &good_answer());
     let (mut app, _) = test_app(&project);
     use_sh(&mut app);
-    app.ai.state_dir = Some(state.clone());
+    app.state_dir = Some(state.clone());
     app.recovery_dir = Some(state.join("recovery"));
     Fx {
         _dir: dir,
@@ -642,7 +642,7 @@ fn reload_of_a_session_window_hands_the_session_on() {
     let f = fx();
     let started = session::start(&f.state);
     let mut app = bare_app(Workspace::single(f.project.clone()));
-    app.ai.state_dir = Some(f.state.clone());
+    app.state_dir = Some(f.state.clone());
     session::restore(&mut app, started.restore);
     assert!(session::keeps(&app));
     reload::request_with(&mut app, Ok(f.exe.clone()));

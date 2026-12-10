@@ -230,7 +230,7 @@ fn remote_ai_picker_lists_the_servers_tools_without_accounts() {
     let (_d, root) = project();
     let (mut app, _s) = remote_ai_app(&root);
     let state = local_accounts();
-    app.ai.state_dir = Some(state.path().to_path_buf());
+    app.state_dir = Some(state.path().to_path_buf());
     fix(&mut app, rai::Lookup::fixed(true, false));
     app.run_command("ai.toggle", crate::commands::CmdArgs::None);
     let p = app.ai.picker.as_ref().expect("the picker");
@@ -308,7 +308,7 @@ fn remote_ai_slash_ai_names_tools_the_server_cannot_run() {
     let (_d, root) = project();
     let (mut app, _s) = remote_ai_app(&root);
     let state = local_accounts();
-    app.ai.state_dir = Some(state.path().to_path_buf());
+    app.state_dir = Some(state.path().to_path_buf());
     fix(&mut app, rai::Lookup::fixed(false, false));
     let e = crate::ai::open_tool(&mut app, "gemini").unwrap_err();
     assert!(e.contains("gemini does not run in an SSH workspace"), "{e}");
@@ -326,7 +326,7 @@ fn remote_ai_completion_offers_no_local_account() {
     let (_d, root) = project();
     let (mut app, _s) = remote_ai_app(&root);
     let state = local_accounts();
-    app.ai.state_dir = Some(state.path().to_path_buf());
+    app.state_dir = Some(state.path().to_path_buf());
     // The argument rows show only after Tab; before it the window lists the command row.
     crate::slash_tests::slash(&mut app, "/ai claude @");
     press(&mut app, KeyCode::Tab);
@@ -414,7 +414,7 @@ fn remote_ai_tab_menu_says_accounts_are_not_available() {
     let (_d, root) = project();
     let (mut app, _s) = remote_ai_app(&root);
     let state = local_accounts();
-    app.ai.state_dir = Some(state.path().to_path_buf());
+    app.state_dir = Some(state.path().to_path_buf());
     fake_server_session(&mut app, &root, TermStatus::Running);
     crate::ai::tab_menu::open(&mut app, 0, (2, 1));
     let menu = app.ai.menu.as_ref().expect("the menu");
@@ -474,7 +474,7 @@ fn remote_ai_sessions_get_no_workspace_grant() {
         .create(&state)
         .unwrap();
     let (mut app, _s) = remote_ai_app_after(&root, |app| {
-        app.ai.state_dir = Some(state.clone());
+        app.state_dir = Some(state.clone());
         // The product default (test_app turns it off for the older tests).
         app.settings.ai_edit_all_workspaces = true;
     });
@@ -706,7 +706,7 @@ fn remote_ai_child_server_session_flow() {
     let root = child_env(ENV_ROOT);
     let state = child_env(ENV_STATE);
     let (mut app, _s) = remote_ai_app(&root);
-    app.ai.state_dir = Some(state.clone());
+    app.state_dir = Some(state.clone());
     // The server is asked which tools it has (claude yes, codex no).
     app.run_command("ai.toggle", crate::commands::CmdArgs::None);
     settle(&mut app, "the server's tools", |a| {
@@ -994,7 +994,7 @@ fn remote_ai_child_session_place() {
         .join("lp");
     std::fs::create_dir_all(&local).unwrap();
     let (mut app, _s, id) = local_ai_app_with_place(&local, &[&server]);
-    app.ai.state_dir = Some(state.clone());
+    app.state_dir = Some(state.clone());
 
     // An SSH document active: the session runs on that server, in the place's folder.
     open_doc_in_place(&mut app, &server.join("a.txt"), id);
@@ -1092,7 +1092,7 @@ fn remote_ai_sessions_start_only_on_their_server() {
         .create(&state)
         .unwrap();
     let (mut app, s, id) = local_ai_app_with_place(&local, &[&server]);
-    app.ai.state_dir = Some(state.clone());
+    app.state_dir = Some(state.clone());
     // The server goes away first: nothing may start in this process (no real claude).
     s.handle.kill();
     wait_until("the link down", || s.remote.state() != LinkState::Connected);
@@ -1123,7 +1123,7 @@ fn remote_ai_picker_follows_the_place() {
     let (_d, server) = project();
     let (mut app, _s, id) = local_ai_app_with_place(&local, &[&server]);
     let state = local_accounts();
-    app.ai.state_dir = Some(state.path().to_path_buf());
+    app.state_dir = Some(state.path().to_path_buf());
     // A local claude this machine always has (the server answers from its lookup).
     app.settings.ai_tools[0].command = "/bin/sh".into();
     app.ai
@@ -1270,7 +1270,7 @@ fn remote_ai_tab_menu_follows_the_session_place() {
     let (_d, server) = project();
     let (mut app, _s, id) = local_ai_app_with_place(&local, &[&server]);
     let state = local_accounts();
-    app.ai.state_dir = Some(state.path().to_path_buf());
+    app.state_dir = Some(state.path().to_path_buf());
     fake_session(&mut app, &local, TermStatus::Running);
     fake_session_on(&mut app, &server, TermStatus::Running, id);
     let not_here = M::Info("Accounts and usage: not available in an SSH workspace".into());
@@ -1501,7 +1501,7 @@ mod qc_s8a {
         let local = PathBuf::from(std::env::var_os("HOME").unwrap()).join("lp");
         std::fs::create_dir_all(&local).unwrap();
         let (mut app, _s, id) = local_ai_app_with_place(&local, &[&server]);
-        app.ai.state_dir = Some(state.clone());
+        app.state_dir = Some(state.clone());
 
         // 1. an SSH document active: the session is the place's.
         open_doc_in_place(&mut app, &server.join("a.txt"), id);

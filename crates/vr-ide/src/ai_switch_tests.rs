@@ -8,7 +8,8 @@ use std::time::{Duration, Instant};
 
 use crossterm::event::KeyCode;
 
-use crate::ai::limits::{self, AccountState, Zone};
+use crate::ai::limits::{self, AccountState};
+use crate::time::Zone;
 use crate::ai::spawn::StartMode;
 use crate::ai::{accounts, switch, usage};
 use crate::ai_tests::{
@@ -335,7 +336,7 @@ fn setup_tool(name: &str, agent: &str, named: &[&str]) -> Env {
     let (d, mut app) = ai_app();
     let state = d.path().join(".state");
     std::fs::create_dir(&state).unwrap();
-    app.ai.state_dir = Some(state.clone());
+    app.state_dir = Some(state.clone());
     let bin = d.path().join(".bin");
     let agent = script(&bin, name, agent);
     app.settings.ai_tools[0] = tool(name, &agent, true);
@@ -376,7 +377,7 @@ fn setup_tool(name: &str, agent: &str, named: &[&str]) -> Env {
 }
 
 fn clock(at: i64) -> String {
-    usage::reset_clock(at, usage::now_secs(), Zone::local())
+    usage::reset_clock(at, crate::time::now_secs(), Zone::local())
 }
 
 fn count(text: &str, what: &str) -> usize {
@@ -450,11 +451,11 @@ fn switches_to_next_working_account_and_resumes() {
         session_id: Some(ID.into()),
         five_hour: Some(usage::Window {
             used_percentage: 95.0,
-            resets_at: Some(usage::now_secs() + 3600),
+            resets_at: Some(crate::time::now_secs() + 3600),
         }),
         ..Default::default()
     });
-    usage::warn_high(&mut e.app, i, usage::now_secs(), Instant::now());
+    usage::warn_high(&mut e.app, i, crate::time::now_secs(), Instant::now());
     assert!(!e.app.ai.sessions[i].high_warned.none());
 
     e.limit(i);
@@ -573,7 +574,7 @@ fn the_limit_dialog_switches_and_continues() {
     e.step(1100);
     resumed_and_continued(&mut e, i, "dialog");
     let until = e.known()["claude/work"].limited_until;
-    assert!(until.is_some_and(|t| t > usage::now_secs()), "{until:?}");
+    assert!(until.is_some_and(|t| t > crate::time::now_secs()), "{until:?}");
 }
 
 /// AC-20: only a background agent met the limit and the main session is back at its input box;
@@ -582,7 +583,7 @@ fn the_limit_dialog_switches_and_continues() {
 fn background_agents_at_the_limit_switch_and_continue() {
     let mut e = setup(&["work", "personal"]);
     let i = e.open(Some("work"), Some(ID));
-    let reset = usage::now_secs() + 3600;
+    let reset = crate::time::now_secs() + 3600;
     e.app.ai.sessions[i].usage = Some(usage::Usage {
         session_id: Some(ID.into()),
         five_hour: Some(usage::Window {
@@ -709,7 +710,7 @@ fn a_later_limit_of_the_new_account_still_switches() {
     let text = e.switched(i, Some("third"));
     assert!(text.contains(&format!("--resume|{ID}|")), "{text}");
     let until = e.known()["claude/personal"].limited_until;
-    assert!(until.is_some_and(|t| t > usage::now_secs()), "{until:?}");
+    assert!(until.is_some_and(|t| t > crate::time::now_secs()), "{until:?}");
 }
 
 /// USER-7 (live, 2026-11-28 20:20): claude at its limit (the exact live line) keeps drawing
@@ -781,10 +782,10 @@ fn limit_until(e: &mut Env, i: usize, reset: Option<i64>) {
 #[test]
 fn all_limited_waits_for_the_reset_then_continues() {
     let mut e = setup(&["work", "personal"]);
-    seed_limit(&e, "personal", usage::now_secs() + 3600, false);
+    seed_limit(&e, "personal", crate::time::now_secs() + 3600, false);
     let i = e.open(Some("work"), Some(ID));
     let pid = e.app.ai.sessions[i].tab.pid();
-    let reset = usage::now_secs() + 120;
+    let reset = crate::time::now_secs() + 120;
     limit_until(&mut e, i, Some(reset));
     assert!(e.app.ai.sessions[i].switch.waiting());
     let want = format!(
@@ -824,11 +825,11 @@ fn all_limited_waits_for_the_reset_then_continues() {
 #[test]
 fn all_limited_waits_for_the_earliest_reset() {
     let mut e = setup(&["work", "personal", "third"]);
-    seed_limit(&e, "personal", usage::now_secs() + 3600, false);
-    let soon = usage::now_secs() + 120;
+    seed_limit(&e, "personal", crate::time::now_secs() + 3600, false);
+    let soon = crate::time::now_secs() + 120;
     seed_limit(&e, "third", soon, false);
     let i = e.open(Some("work"), Some(ID));
-    limit_until(&mut e, i, Some(usage::now_secs() + 1800));
+    limit_until(&mut e, i, Some(crate::time::now_secs() + 1800));
     let want = format!(
         "all claude accounts are limited — continuing at {} on claude@third",
         clock(soon)
@@ -862,12 +863,12 @@ fn a_limit_right_after_the_switch_waits_for_the_left_accounts_reset() {
     let mut e = setup(&["work", "personal"]);
     e.flag("limited", "personal");
     let i = e.open(Some("work"), Some(ID));
-    let reset = usage::now_secs() + 60;
+    let reset = crate::time::now_secs() + 60;
     limit_until(&mut e, i, Some(reset));
     e.switched(i, Some("personal"));
     // Limited outside vr-ide until well after work's reset: whatever the time of day makes of
     // its screen's reset, the later reset is kept, so work's reset is the earliest.
-    let theirs = usage::now_secs() + 7200;
+    let theirs = crate::time::now_secs() + 7200;
     limits::update_state(&e.state, |m| {
         m.get_mut("claude/personal").unwrap().limited_until = Some(theirs);
     })
@@ -913,9 +914,9 @@ fn a_limit_right_after_the_switch_waits_for_the_left_accounts_reset() {
 #[test]
 fn the_wait_for_a_reset_ends_when_the_user_types() {
     let mut e = setup(&["work", "personal"]);
-    seed_limit(&e, "personal", usage::now_secs() + 3600, false);
+    seed_limit(&e, "personal", crate::time::now_secs() + 3600, false);
     let i = e.open(Some("work"), Some(ID));
-    limit_until(&mut e, i, Some(usage::now_secs() + 120));
+    limit_until(&mut e, i, Some(crate::time::now_secs() + 120));
     assert!(e.app.ai.sessions[i].switch.waiting());
     e.user_says(i, "hello");
     assert!(!e.app.ai.sessions[i].switch.waiting());
@@ -930,7 +931,7 @@ fn the_wait_for_a_reset_ends_when_the_user_types() {
 #[test]
 fn all_limited_without_a_known_reset_does_not_wait() {
     let mut e = setup(&["work", "personal"]);
-    seed_limit(&e, "personal", usage::now_secs() + 3600, true);
+    seed_limit(&e, "personal", crate::time::now_secs() + 3600, true);
     let i = e.open(Some("work"), Some(ID));
     limit_until(&mut e, i, None);
     assert!(!e.app.ai.sessions[i].switch.waiting());
@@ -982,12 +983,12 @@ fn a_limit_screen_that_goes_still_after_a_busy_spell_still_switches() {
 /// limited for an hour, `third` (when named) for two.
 fn waiting_here(named: &[&str], reset: i64) -> (Env, usize) {
     let mut e = setup(named);
-    seed_limit(&e, "personal", usage::now_secs() + 3600, false);
+    seed_limit(&e, "personal", crate::time::now_secs() + 3600, false);
     if named.contains(&"third") {
-        seed_limit(&e, "third", usage::now_secs() + 7200, false);
+        seed_limit(&e, "third", crate::time::now_secs() + 7200, false);
     }
     let i = e.open(Some("work"), Some(ID));
-    limit_until(&mut e, i, Some(usage::now_secs() + reset));
+    limit_until(&mut e, i, Some(crate::time::now_secs() + reset));
     assert!(e.app.ai.sessions[i].switch.waiting(), "{:?}", e.notices());
     (e, i)
 }
@@ -1032,9 +1033,9 @@ fn the_wait_for_a_reset_follows_the_wall_clock() {
 #[test]
 fn the_wait_for_another_accounts_reset_follows_the_wall_clock() {
     let mut e = setup(&["work", "personal"]);
-    seed_limit(&e, "personal", usage::now_secs() + 3600, false);
+    seed_limit(&e, "personal", crate::time::now_secs() + 3600, false);
     let i = e.open(Some("work"), Some(ID));
-    limit_until(&mut e, i, Some(usage::now_secs() + 7200));
+    limit_until(&mut e, i, Some(crate::time::now_secs() + 7200));
     assert!(e.app.ai.sessions[i].switch.waiting());
     e.asleep(3600 + 31);
     let text = e.switched(i, Some("personal"));
@@ -1079,7 +1080,7 @@ fn the_exact_reset_of_the_report_is_preferred() {
 #[test]
 fn the_wait_uses_the_reports_second_of_the_shown_reset() {
     let mut e = setup(&["work", "personal"]);
-    seed_limit(&e, "personal", usage::now_secs() + 3 * 86_400, false);
+    seed_limit(&e, "personal", crate::time::now_secs() + 3 * 86_400, false);
     let i = e.open(Some("work"), Some(ID));
     e.limit(i);
     let shown = e.app.ai.sessions[i].switch.waits_until().expect("waiting");
@@ -1108,9 +1109,9 @@ fn the_wait_uses_the_reports_second_of_the_shown_reset() {
 #[test]
 fn the_limit_dialog_is_closed_with_esc_at_the_reset() {
     let mut e = setup(&["work", "personal"]);
-    seed_limit(&e, "personal", usage::now_secs() + 3600, false);
+    seed_limit(&e, "personal", crate::time::now_secs() + 3600, false);
     let i = e.open(Some("work"), Some(ID));
-    let reset = usage::now_secs() + 120;
+    let reset = crate::time::now_secs() + 120;
     e.app.ai.sessions[i].usage = Some(usage::Usage {
         session_id: Some(ID.into()),
         five_hour: Some(usage::Window {
@@ -1218,15 +1219,15 @@ fn the_wait_for_a_reset_ends_when_the_run_is_replaced() {
 #[test]
 fn a_resume_at_another_accounts_reset_counts_towards_the_cap() {
     let mut e = setup(&["work", "personal", "third"]);
-    seed_limit(&e, "personal", usage::now_secs() + 3600, false);
-    seed_limit(&e, "third", usage::now_secs() + 120, false);
+    seed_limit(&e, "personal", crate::time::now_secs() + 3600, false);
+    seed_limit(&e, "third", crate::time::now_secs() + 120, false);
     let i = e.open(Some("work"), Some(ID));
     // Two starts by a switch already in this window.
     let t = e.t;
     e.app.ai.sessions[i].switch.count_start(t);
     e.app.ai.sessions[i].switch.count_start(t);
     e.step(61_000);
-    limit_until(&mut e, i, Some(usage::now_secs() + 1800));
+    limit_until(&mut e, i, Some(crate::time::now_secs() + 1800));
     assert!(e.app.ai.sessions[i].switch.waiting());
     e.asleep(151);
     e.switched(i, Some("third"));
@@ -1255,10 +1256,10 @@ fn a_resume_at_another_accounts_reset_counts_towards_the_cap() {
 #[test]
 fn all_limited_but_a_busy_account_still_waits_for_the_earliest_reset() {
     let mut e = setup(&["work", "personal", "third"]);
-    seed_limit(&e, "personal", usage::now_secs() + 3600, false);
+    seed_limit(&e, "personal", crate::time::now_secs() + 3600, false);
     let other_window = accounts::hold_exclusive(&e.state, "third").unwrap();
     let i = e.open(Some("work"), Some(ID));
-    let reset = usage::now_secs() + 120;
+    let reset = crate::time::now_secs() + 120;
     limit_until(&mut e, i, Some(reset));
     assert!(e.app.ai.sessions[i].switch.waiting(), "{:?}", e.notices());
     let want = format!(
@@ -1286,13 +1287,13 @@ fn all_limited_but_a_busy_account_still_waits_for_the_earliest_reset() {
 #[test]
 fn an_unused_account_among_the_limited_ones_does_not_wait() {
     let mut e = setup(&["work", "personal", "third"]);
-    seed_limit(&e, "personal", usage::now_secs() + 3600, false);
+    seed_limit(&e, "personal", crate::time::now_secs() + 3600, false);
     limits::update_state(&e.state, |m| {
         m.remove("claude/third");
     })
     .unwrap();
     let i = e.open(Some("work"), Some(ID));
-    limit_until(&mut e, i, Some(usage::now_secs() + 120));
+    limit_until(&mut e, i, Some(crate::time::now_secs() + 120));
     assert!(!e.app.ai.sessions[i].switch.waiting());
     assert!(
         e.notices()
@@ -1333,10 +1334,10 @@ fn full_until(reset: i64) -> usage::Usage {
 fn a_limit_after_the_continue_on_the_own_account_is_a_new_event() {
     let mut e = setup(&["work", "personal"]);
     // No reset is known for the other account: after the session's own there is none to wait for.
-    seed_limit(&e, "personal", usage::now_secs() + 3600, true);
+    seed_limit(&e, "personal", crate::time::now_secs() + 3600, true);
     e.flag("again", "work");
     let i = e.open(Some("work"), Some(ID));
-    limit_until(&mut e, i, Some(usage::now_secs() + 1800));
+    limit_until(&mut e, i, Some(crate::time::now_secs() + 1800));
     assert!(e.app.ai.sessions[i].switch.waiting(), "{:?}", e.notices());
     let all = "all claude accounts are limited".to_string();
     assert!(!e.notices().contains(&all), "{:?}", e.notices());
@@ -1373,19 +1374,19 @@ fn a_limit_after_the_continue_on_the_own_account_is_a_new_event() {
 #[test]
 fn a_longer_window_still_blocking_after_the_reset_gives_a_new_wait() {
     let mut e = setup(&["work", "personal"]);
-    let other = usage::now_secs() + 3600;
+    let other = crate::time::now_secs() + 3600;
     seed_limit(&e, "personal", other, false);
     e.flag("again", "work");
     let i = e.open(Some("work"), Some(ID));
-    limit_until(&mut e, i, Some(usage::now_secs() + 120));
+    limit_until(&mut e, i, Some(crate::time::now_secs() + 120));
     assert!(e.app.ai.sessions[i].switch.waiting(), "{:?}", e.notices());
     // The run's report by the reset: the five-hour window is new, the seven-day one is full.
-    let week = usage::now_secs() + 3 * 86_400;
+    let week = crate::time::now_secs() + 3 * 86_400;
     e.app.ai.sessions[i].usage = Some(usage::Usage {
         session_id: Some(ID.into()),
         five_hour: Some(usage::Window {
             used_percentage: 0.0,
-            resets_at: Some(usage::now_secs() + 5 * 3600),
+            resets_at: Some(crate::time::now_secs() + 5 * 3600),
         }),
         seven_day: Some(usage::Window {
             used_percentage: 100.0,
@@ -1431,10 +1432,10 @@ fn a_longer_window_still_blocking_after_the_reset_gives_a_new_wait() {
 #[test]
 fn continues_on_the_own_account_count_towards_the_cap() {
     let mut e = setup(&["work", "personal"]);
-    seed_limit(&e, "personal", usage::now_secs() + 3 * 86_400, false);
+    seed_limit(&e, "personal", crate::time::now_secs() + 3 * 86_400, false);
     e.flag("again", "work");
     let i = e.open(Some("work"), Some(ID));
-    limit_until(&mut e, i, Some(usage::now_secs() + 120));
+    limit_until(&mut e, i, Some(crate::time::now_secs() + 120));
     let mut slept = 0;
     for n in 1..=3 {
         assert!(
@@ -1444,7 +1445,7 @@ fn continues_on_the_own_account_count_towards_the_cap() {
         );
         // The run's next limit lasts two minutes from the time it wakes at.
         slept += 151;
-        e.app.ai.sessions[i].usage = Some(full_until(usage::now_secs() + slept + 120));
+        e.app.ai.sessions[i].usage = Some(full_until(crate::time::now_secs() + slept + 120));
         e.asleep(151);
         limited_again(&mut e, i, n);
     }
@@ -1498,9 +1499,9 @@ fn the_wait_for_a_reset_ends_by_the_loops_clock_when_the_wall_clock_was_set_back
 #[test]
 fn the_wait_for_another_accounts_reset_ends_by_the_loops_clock_too() {
     let mut e = setup(&["work", "personal"]);
-    seed_limit(&e, "personal", usage::now_secs() + 120, false);
+    seed_limit(&e, "personal", crate::time::now_secs() + 120, false);
     let i = e.open(Some("work"), Some(ID));
-    limit_until(&mut e, i, Some(usage::now_secs() + 7200));
+    limit_until(&mut e, i, Some(crate::time::now_secs() + 7200));
     assert!(e.app.ai.sessions[i].switch.waiting(), "{:?}", e.notices());
     e.asleep(-3600);
     e.step(100_000);
@@ -1542,10 +1543,10 @@ fn a_login_screen_that_goes_still_after_a_busy_spell_is_read() {
 fn the_wait_notice_is_translated_and_true_for_a_busy_account() {
     let mut e = setup(&["work", "personal", "third"]);
     e.app.settings.language = crate::i18n::Lang::Vi;
-    seed_limit(&e, "personal", usage::now_secs() + 3600, false);
+    seed_limit(&e, "personal", crate::time::now_secs() + 3600, false);
     let other_window = accounts::hold_exclusive(&e.state, "third").unwrap();
     let i = e.open(Some("work"), Some(ID));
-    let reset = usage::now_secs() + 120;
+    let reset = crate::time::now_secs() + 120;
     limit_until(&mut e, i, Some(reset));
     let want = format!(
         "không còn tài khoản claude nào dùng được — tiếp tục lúc {} trên claude@work",
@@ -1556,9 +1557,9 @@ fn the_wait_notice_is_translated_and_true_for_a_busy_account() {
     // Every other account limited: the notice may say so.
     let mut e = setup(&["work", "personal"]);
     e.app.settings.language = crate::i18n::Lang::Vi;
-    seed_limit(&e, "personal", usage::now_secs() + 3600, false);
+    seed_limit(&e, "personal", crate::time::now_secs() + 3600, false);
     let i = e.open(Some("work"), Some(ID));
-    let reset = usage::now_secs() + 120;
+    let reset = crate::time::now_secs() + 120;
     limit_until(&mut e, i, Some(reset));
     let want = format!(
         "mọi tài khoản claude đều đã chạm giới hạn — tiếp tục lúc {} trên claude@work",
@@ -1606,7 +1607,7 @@ fn no_switch_at_100_percent_without_limit_screen() {
         session_id: Some(ID.into()),
         five_hour: Some(usage::Window {
             used_percentage: 100.0,
-            resets_at: Some(usage::now_secs() + 3600),
+            resets_at: Some(crate::time::now_secs() + 3600),
         }),
         ..Default::default()
     });
@@ -1744,7 +1745,7 @@ fn a_limit_while_the_new_run_starts_is_acted_on() {
 #[test]
 fn all_limited_notifies_and_keeps_session() {
     let mut e = setup(&["work", "personal", "fresh"]);
-    let now = usage::now_secs();
+    let now = crate::time::now_secs();
     limits::update_state(&e.state, |m| {
         m.get_mut("claude/personal").unwrap().limited_until = Some(now + 600);
         let d = m.entry("claude/default".into()).or_default();
@@ -1783,7 +1784,7 @@ fn all_limited_notifies_and_keeps_session() {
 #[test]
 fn all_limited_names_the_earliest_reset() {
     let mut e = setup(&["work", "personal"]);
-    let now = usage::now_secs();
+    let now = crate::time::now_secs();
     let later = now + 2 * 86_400;
     limits::update_state(&e.state, |m| {
         m.get_mut("claude/personal").unwrap().limited_until = Some(later);
@@ -1810,7 +1811,7 @@ fn all_limited_names_the_earliest_reset() {
 #[test]
 fn no_usable_account_names_each_reason() {
     let mut e = setup(&["work", "personal", "third", "fourth"]);
-    let now = usage::now_secs();
+    let now = crate::time::now_secs();
     limits::update_state(&e.state, |m| {
         m.remove("claude/personal");
         m.get_mut("claude/fourth").unwrap().limited_until = Some(now + 600);
@@ -2354,7 +2355,7 @@ fn a_replayed_limit_line_is_no_event_before_input() {
     let (d, mut app) = ai_app();
     let state = d.path().join(".state");
     std::fs::create_dir(&state).unwrap();
-    app.ai.state_dir = Some(state.clone());
+    app.state_dir = Some(state.clone());
     let agent = script(
         &d.path().join(".bin"),
         "replay",
@@ -2397,7 +2398,7 @@ fn a_replayed_limit_line_after_the_resume_list_is_no_event() {
     let (d, mut app) = ai_app();
     let state = d.path().join(".state");
     std::fs::create_dir(&state).unwrap();
-    app.ai.state_dir = Some(state.clone());
+    app.state_dir = Some(state.clone());
     let agent = script(
         &d.path().join(".bin"),
         "picker",
@@ -2816,7 +2817,7 @@ fn restart_resumes_by_the_known_id_and_falls_back_after_a_failed_resume() {
     app.settings.ai_tools[0] = tool("claude", &quick, true);
     let state = d.path().join(".state");
     std::fs::create_dir(&state).unwrap();
-    app.ai.state_dir = Some(state);
+    app.state_dir = Some(state);
     app.ai.usage_exe = Some(script(d.path(), "helper", "#!/bin/sh\nexit 0\n"));
     crate::ai::open_tool(&mut app, "claude").unwrap();
     wait_exit(&app, 0);
@@ -3467,7 +3468,7 @@ fn slash(app: &mut App, input: &str) -> Result<(), String> {
 fn an_account_whose_limit_reset_is_switched_to() {
     for (window, sticky) in [("five_hour", false), ("seven_day", true)] {
         let mut e = setup(&["work", "personal"]);
-        let now = usage::now_secs();
+        let now = crate::time::now_secs();
         let reset = now - 600;
         let text = serde_json::json!({
             "claude/work": {"works": true},

@@ -468,8 +468,8 @@ pub fn tab_bar(app: &App, width: u16) -> TabBar {
     }
     let names = [app.t("tabs.usage_5h"), app.t("tabs.usage_week")];
     let week_mark = app.t("tabs.usage_week_mark");
-    let now = ai::usage::now_secs();
-    let zone = ai::limits::Zone::local();
+    let now = crate::time::now_secs();
+    let zone = crate::time::Zone::local();
     let mut items: Vec<Item> = (0..p.sessions.len())
         .map(|i| Item {
             index: i,
@@ -951,7 +951,7 @@ fn folder_text(app: &App, place: crate::places::PlaceId, path: &std::path::Path)
 /// failed, the tools the server lacks (naming the host) or cannot run, and that accounts,
 /// usage, history and change review are not available there.
 fn remote_notes(app: &App, pk: &picker::Picker) -> Vec<String> {
-    let host = ai::remote::host(app, pk.place);
+    let host = crate::remote::host(app, pk.place);
     let lookup = ai::remote::lookup(app, pk.place);
     let mut notes = Vec::new();
     if let Some(why) = lookup.failure() {

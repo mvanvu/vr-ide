@@ -721,6 +721,7 @@ no_git_host = "git was not found on {host}: branch, changes and blame are not sh
 
 [place]
 not_available = "{feature} is not available in an SSH workspace yet"
+not_connected = "{target} is not connected: its folders cannot be listed until the connection is back"
 f_replace_files = "Replace in files"
 f_ai_changes = "AI change review"
 f_workspace_file = "Saving a workspace file"
@@ -1026,7 +1027,6 @@ restart_failed = "{session} did not end; its file and shell tools stay refused u
 # S8a: AI sessions per place (D137: this task's own block).
 [ai_place]
 not_local = "a session of an SSH workspace runs on its server, never as a program on this machine"
-not_connected = "{target} is not connected: its folders cannot be listed until the connection is back"
 
 # DC2: the team janitor (D137: this task's own block).
 [cleanup]

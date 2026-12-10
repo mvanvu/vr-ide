@@ -227,7 +227,7 @@ pub fn parse_created(s: &str) -> Option<i64> {
         return None;
     }
     let off = sign * (hm[..2].parse::<i64>().ok()? * 3600 + hm[2..].parse::<i64>().ok()? * 60);
-    let days = crate::ai::usage::days_from_civil(d[0], d[1], d[2]);
+    let days = crate::time::days_from_civil(d[0], d[1], d[2]);
     Some(days * 86_400 + t[0] * 3600 + t[1] * 60 + t[2] - off)
 }
 
@@ -1004,7 +1004,7 @@ exit 0
 
         fn fixtures(&self) {
             let day_ago = now_secs() - 86_400;
-            let (y, m, d) = crate::ai::usage::civil_from_days(day_ago.div_euclid(86_400));
+            let (y, m, d) = crate::time::civil_from_days(day_ago.div_euclid(86_400));
             let t = day_ago.rem_euclid(86_400);
             let recent = format!(
                 "{y:04}-{m:02}-{d:02} {:02}:{:02}:{:02} +0000 UTC",

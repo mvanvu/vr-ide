@@ -228,7 +228,7 @@ pub fn grantable(root: &Path, home: Option<&Path>, own: &[PathBuf]) -> bool {
 /// The local roots of the window's workspace that may be granted (`App.workspace` holds
 /// LOCAL's folders only; an SSH place's folders are never granted).
 pub fn local_roots(app: &App) -> Vec<PathBuf> {
-    let own = own_folders(app.ai.state_dir.as_deref(), app.config_dir.as_deref());
+    let own = own_folders(app.state_dir.as_deref(), app.config_dir.as_deref());
     let home = std::env::var_os("HOME").map(PathBuf::from);
     app.workspace
         .roots()
@@ -256,7 +256,7 @@ pub fn for_session(app: &App, tool: &AiTool, start_dir: &Path) -> Option<Grant> 
     Some(Grant {
         roots,
         start_dir: absolute(Some(start_dir)),
-        state: absolute(app.ai.state_dir.as_deref()),
+        state: absolute(app.state_dir.as_deref()),
         config: absolute(app.config_dir.as_deref()),
     })
 }

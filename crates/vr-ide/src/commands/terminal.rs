@@ -1342,7 +1342,7 @@ fn spawn_here(
     let mut child = child_env(&p.env, crate::theme::ColorDepth::detect());
     child.extend(env);
     // SEC-38: every terminal child (shell, ssh, `/run`, agent) passes here.
-    let mut extras = without_stray_vars(app.ai.state_dir.as_deref(), std::env::vars_os(), extras);
+    let mut extras = without_stray_vars(app.state_dir.as_deref(), std::env::vars_os(), extras);
     if cfg!(test) {
         // Unit tests' programs run no start-up file the host's environment names (their default
         // shell reads none from `HOME`); an entry of the test's own `terminal.env` still applies.

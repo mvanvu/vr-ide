@@ -42,8 +42,8 @@ fn open_server_root(fs: &RemoteFs, path: &Path) -> Result<PathBuf, WorkspaceErro
 /// An SSH place without a live connection (or made without the connect flow) has no helper
 /// to ask: refused with one notice naming the place.
 fn no_server(app: &App, place: PlaceId) -> WorkspaceError {
-    let target = crate::ai::remote::host(app, place);
-    WorkspaceError::File(app.tf("ai_place.not_connected", &[("target", &target)]))
+    let target = crate::remote::host(app, place);
+    WorkspaceError::File(app.tf("place.not_connected", &[("target", &target)]))
 }
 
 /// What a workspace job found.
@@ -110,7 +110,6 @@ impl App {
         let start = start_dir(&home, self.active_root().and_then(|r| r.local_path()));
         // Nothing in the AI accounts folder is listed, not even names (SEC-16).
         let state = self
-            .ai
             .state_dir
             .clone()
             .unwrap_or_else(vr_config::state_dir);

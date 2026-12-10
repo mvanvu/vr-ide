@@ -32,6 +32,7 @@ use super::fsx::{self, Drained, Expect, WalkOpts, WalkSum};
 use super::log::{self, Log};
 use super::procscan::{self, InUse};
 use super::registry::OpenRoots;
+use super::size::size_label;
 use super::throttle::{Gate, Throttle};
 use super::{Ctx, child_wall, prio};
 
@@ -292,22 +293,6 @@ fn lines(out: &[u8]) -> Vec<String> {
 
 // ---------------------------------------------------------------------------------------------
 // the pass
-
-/// Short size text for the log and the notice.
-pub fn size_label(bytes: u64) -> String {
-    const UNITS: [&str; 4] = ["KiB", "MiB", "GiB", "TiB"];
-    if bytes < 1024 {
-        return format!("{bytes} B");
-    }
-    let mut v = bytes as f64 / 1024.0;
-    let mut u = 0;
-    // Moves up at the rounded 1000 so the label never grows past "999.9 GiB" (9 cells).
-    while (v * 10.0).round() / 10.0 >= 1000.0 && u + 1 < UNITS.len() {
-        v /= 1024.0;
-        u += 1;
-    }
-    format!("{v:.1} {}", UNITS[u])
-}
 
 fn wall_secs() -> i64 {
     SystemTime::now()

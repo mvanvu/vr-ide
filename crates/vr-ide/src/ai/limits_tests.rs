@@ -3,7 +3,7 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::Path;
 
 use super::*;
-use crate::ai::usage::days_from_civil;
+use crate::time::days_from_civil;
 
 /// 2026-11-27 10:00 UTC.
 fn now() -> i64 {
@@ -961,59 +961,6 @@ fn reset_time_across_dst_and_zones() {
     }
 }
 
-/// A TZif v1 file with one transition from `before` to `after` at `at`.
-fn tzif(before: i32, after: i32, at: i32) -> Vec<u8> {
-    let mut b = b"TZif".to_vec();
-    b.extend([0u8; 16]);
-    for n in [0u32, 0, 0, 1, 2, 4] {
-        b.extend(n.to_be_bytes());
-    }
-    b.extend(at.to_be_bytes());
-    b.push(1);
-    for off in [before, after] {
-        b.extend(off.to_be_bytes());
-        b.extend([0, 0]);
-    }
-    b.extend(b"AAA\0");
-    b
-}
-
-#[test]
-fn local_zone_follows_tz_and_localtime() {
-    let root = state_dir();
-    let zi = root.path().join("usr/share/zoneinfo");
-    std::fs::create_dir_all(zi.join("Test")).unwrap();
-    std::fs::write(zi.join("Test/Plus2"), tzif(3600, 7200, 1000)).unwrap();
-    std::fs::write(zi.join("Test/Plus5"), tzif(18_000, 18_000, 0)).unwrap();
-    std::fs::create_dir(root.path().join("etc")).unwrap();
-    // No /etc/localtime and no TZ: the C library's UTC.
-    let z = load_zone(None, root.path());
-    assert!(z.known && z.is("UTC") && z.offset(5000) == 0);
-    std::os::unix::fs::symlink(zi.join("Test/Plus5"), root.path().join("etc/localtime")).unwrap();
-    let z = load_zone(None, root.path());
-    assert_eq!(z.name.as_deref(), Some("Test/Plus5"));
-    assert_eq!(z.offset(5000), 18_000);
-    // TZ wins over /etc/localtime, with or without the leading colon.
-    for tz in ["Test/Plus2", ":Test/Plus2"] {
-        let z = load_zone(Some(tz), root.path());
-        assert!(z.known && z.is("Test/Plus2"), "{tz}");
-        assert_eq!((z.offset(500), z.offset(5000)), (3600, 7200));
-    }
-    let z = load_zone(Some(""), root.path());
-    assert!(z.known && z.is("UTC"));
-    // A zone we cannot read is not guessed.
-    for tz in [
-        "Test/Missing",
-        "../etc/passwd",
-        "/usr/share/zoneinfo/Test/Plus2",
-        "Test/../Test/Plus2",
-        "CET-1CEST,M3.5.0,M10.5.0/3",
-    ] {
-        let z = load_zone(Some(tz), root.path());
-        assert!(!z.known, "{tz}");
-    }
-}
-
 #[test]
 fn login_screen_detected() {
     let claude = [
@@ -1150,7 +1097,7 @@ fn a_held_state_lock_is_given_up_quickly() {
 #[test]
 fn a_guessed_limit_gives_way_to_a_real_one() {
     let d = state_dir();
-    let soon = crate::ai::usage::now_secs() + 3600;
+    let soon = crate::time::now_secs() + 3600;
     let mut map = BTreeMap::new();
     let mut guess = entry(true, Some(soon));
     guess.guessed = true;
@@ -1231,7 +1178,7 @@ fn entry(works: bool, limited_until: Option<i64>) -> AccountState {
 #[test]
 fn state_roundtrip_and_mode_0600() {
     let d = state_dir();
-    let soon = crate::ai::usage::now_secs() + 3600;
+    let soon = crate::time::now_secs() + 3600;
     let mut map = BTreeMap::new();
     map.insert("claude/default".to_string(), entry(true, None));
     map.insert("claude/work".to_string(), entry(true, Some(soon)));
@@ -1264,7 +1211,7 @@ fn state_roundtrip_and_mode_0600() {
 #[test]
 fn state_drops_bad_keys_and_clamps() {
     let d = state_dir();
-    let now = crate::ai::usage::now_secs();
+    let now = crate::time::now_secs();
     let text = serde_json::json!({
         "claude/work": {"works": true, "limited_until": now + 100 * 86_400},
         "claude/../x": {"works": true},
@@ -1334,7 +1281,7 @@ fn state_ignores_oversize_or_garbage() {
 #[test]
 fn state_two_writers_keep_both() {
     let d = state_dir();
-    let base = crate::ai::usage::now_secs() + 60;
+    let base = crate::time::now_secs() + 60;
     let run = |key: &'static str, dir: &Path| {
         let dir = dir.to_path_buf();
         std::thread::spawn(move || {
@@ -1443,7 +1390,7 @@ fn last_usage(as_of: i64) -> LastUsage {
 #[test]
 fn an_old_state_file_loads_with_its_login_state_and_no_usage() {
     let d = state_dir();
-    let soon = crate::ai::usage::now_secs() + 3600;
+    let soon = crate::time::now_secs() + 3600;
     let text = serde_json::json!({
         "claude/work": {"works": true},
         "codex/work": {"works": false, "limited_until": soon},
@@ -1487,7 +1434,7 @@ fn login_needed_is_kept_and_a_report_ends_it() {
 #[test]
 fn last_usage_roundtrips_and_the_newest_wins() {
     let d = state_dir();
-    let now = crate::ai::usage::now_secs();
+    let now = crate::time::now_secs();
     let mut w = Writes::default();
     w.record(d.path(), "claude/work", Record::Usage(last_usage(now - 60)));
     let map = load_state(d.path());
@@ -1526,7 +1473,7 @@ fn last_usage_roundtrips_and_the_newest_wins() {
 #[test]
 fn last_usage_from_the_file_is_checked() {
     let d = state_dir();
-    let now = crate::ai::usage::now_secs();
+    let now = crate::time::now_secs();
     let text = serde_json::json!({
         "claude/a": {"works": true, "usage": {
             "five_hour": {"used_percentage": 5000, "resets_at": now + 3600},
@@ -1558,7 +1505,7 @@ fn last_usage_from_the_file_is_checked() {
 fn busy_lock_keeps_only_the_newest_usage_record() {
     use rustix::fs::{FlockOperation, Mode, OFlags};
     let d = state_dir();
-    let now = crate::ai::usage::now_secs();
+    let now = crate::time::now_secs();
     let flags = OFlags::RDWR | OFlags::CREATE | OFlags::CLOEXEC;
     let other =
         rustix::fs::open(d.path().join(STATE_LOCK), flags, Mode::RUSR | Mode::WUSR).unwrap();
@@ -1584,7 +1531,7 @@ fn busy_lock_keeps_only_the_newest_usage_record() {
 #[test]
 fn a_record_whose_reset_passed_while_closed_reads_as_reset() {
     let d = state_dir();
-    let now = crate::ai::usage::now_secs();
+    let now = crate::time::now_secs();
     let all = vec!["mvanvu".to_string(), "workacct1".to_string()];
     for (window, sticky, reset) in [("five_hour", false, now - 60), ("seven_day", true, now - 1)] {
         let text = serde_json::json!({
@@ -1638,7 +1585,7 @@ fn a_record_whose_reset_passed_while_closed_reads_as_reset() {
 /// last usage never carries a used-up window past its reset.
 #[test]
 fn last_usage_of_a_report_past_its_reset_is_reset() {
-    let now = crate::ai::usage::now_secs();
+    let now = crate::time::now_secs();
     let u = crate::ai::usage::Usage {
         five_hour: window(100.0, Some(now - 5)),
         seven_day: window(80.0, Some(now + 86_400)),

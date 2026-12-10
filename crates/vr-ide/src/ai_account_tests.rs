@@ -62,7 +62,7 @@ fn setup() -> Env {
         tool("codex", &agent),
         tool("gemini", &agent),
     ];
-    app.ai.state_dir = Some(state.clone());
+    app.state_dir = Some(state.clone());
     Env {
         _dir: dir,
         state,
@@ -682,7 +682,7 @@ fn removing_an_account_forgets_its_state() {
     let mut e = setup();
     accounts::create(&e.state, "claude", "work").unwrap();
     accounts::create(&e.state, "claude", "alt").unwrap();
-    let until = crate::ai::usage::now_secs() + 3600;
+    let until = crate::time::now_secs() + 3600;
     let limited = AccountState {
         works: true,
         limited_until: Some(until),
@@ -806,7 +806,7 @@ fn removing_an_account_drops_its_unwritten_records() {
     )
     .unwrap();
     rustix::fs::flock(&other, FlockOperation::LockExclusive).unwrap();
-    let until = crate::ai::usage::now_secs() + 3600;
+    let until = crate::time::now_secs() + 3600;
     let limit = Record::Limit {
         until,
         sticky: false,

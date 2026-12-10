@@ -93,7 +93,7 @@ pub(crate) fn ask(app: &mut App, id: PlaceId) {
     if app.places.ssh(id).is_none() {
         return;
     }
-    let target = crate::ai::remote::host(app, id);
+    let target = crate::remote::host(app, id);
     let files = recovery_files(app, id);
     let mut parts = vec![app.tf("rforget.ask", &[("target", &target)])];
     parts.push(match helper_plan(app, id) {
@@ -160,7 +160,7 @@ pub fn answer(app: &mut App, id: PlaceId, files: &[PathBuf]) {
     let Some(raw) = app.places.ssh(id).map(|s| s.target.clone()) else {
         return;
     };
-    let target = crate::ai::remote::host(app, id);
+    let target = crate::remote::host(app, id);
     let helper = helper_plan(app, id);
     let copies_unmatched = unmatched(app, id);
     let other_unmatched = unmatched_other(app, id);
@@ -258,7 +258,7 @@ fn helper_plan(app: &App, id: PlaceId) -> Helper {
     if known_server(s)
         && let Some(o) = shared_with(app, id, &s.install_id)
     {
-        return Helper::Shared(crate::ai::remote::host(app, o));
+        return Helper::Shared(crate::remote::host(app, o));
     }
     let connected = s
         .live()
@@ -291,11 +291,11 @@ fn shared_with(app: &App, id: PlaceId, install: &[u8; 16]) -> Option<PlaceId> {
 /// place `id` left the window, so it is asked again right before copies are deleted.
 fn holder(app: &App, id: PlaceId, install: &[u8; 16]) -> Option<Holder> {
     if let Some(o) = shared_with(app, id, install) {
-        return Some(Holder::Shared(crate::ai::remote::host(app, o)));
+        return Some(Holder::Shared(crate::remote::host(app, o)));
     }
     (app.places.all().iter())
         .find(|o| o.id() != id && !known_server(o))
-        .map(|o| Holder::Unknown(crate::ai::remote::host(app, o.id())))
+        .map(|o| Holder::Unknown(crate::remote::host(app, o.id())))
 }
 
 /// The recovery copies of SSH place `id`'s buffers in the recovery folder, oldest name first:

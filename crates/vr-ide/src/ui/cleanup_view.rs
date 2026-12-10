@@ -12,7 +12,7 @@ use ratatui::text::Span;
 
 use crate::app::App;
 use crate::cleanup::cat::Outcome;
-use crate::cleanup::janitor::size_label;
+use crate::cleanup::size::size_label;
 use crate::cleanup::throttle::Flow;
 use crate::commands::cleanup::{
     Entry, Hit, Mark, Phase, View, action_text, age_text, category_name, count_text, freed_text,

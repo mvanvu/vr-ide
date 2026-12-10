@@ -166,7 +166,7 @@ pub fn request_with(app: &mut App, exe: io::Result<PathBuf>) {
         app.warn(app.t("reload.replace_running"));
         return;
     }
-    let Some(state) = app.ai.state_dir.clone() else {
+    let Some(state) = app.state_dir.clone() else {
         app.error(app.t("reload.no_state"));
         return;
     };

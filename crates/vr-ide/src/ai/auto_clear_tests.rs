@@ -51,7 +51,7 @@ impl Env {
         let (d, mut app) = ai_app();
         let state = d.path().join(".state");
         std::fs::create_dir(&state).unwrap();
-        app.ai.state_dir = Some(state.clone());
+        app.state_dir = Some(state.clone());
         let bin = d.path().join(".bin");
         let claude = script(&bin, "claude", CLAUDE);
         app.settings.ai_tools[0] = tool("claude", &claude, true);

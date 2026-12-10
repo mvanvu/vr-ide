@@ -2032,7 +2032,7 @@ fn a_shell_tab_does_not_inherit_an_account_variable() {
         return;
     }
     let (_d, mut app, _) = term_app();
-    app.ai.state_dir = Some(PathBuf::from(STATE));
+    app.state_dir = Some(PathBuf::from(STATE));
     app.keyboard_enhanced = true;
     draw(&mut app, 80, 24);
     ctrl_backtick(&mut app);

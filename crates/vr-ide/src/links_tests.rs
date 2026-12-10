@@ -1038,7 +1038,7 @@ fn ctrl_hover_and_click_never_reach_an_accounts_file() {
         uri: format!("file://{}", creds.display()),
     }];
     let mut app = ai_app(dir.path(), g);
-    app.ai.state_dir = Some(state.clone());
+    app.state_dir = Some(state.clone());
     let t = draw(&mut app, 120, 40);
     let docs = app.docs.len();
     let path_at = find(&t, "creds.json:1");
@@ -1057,7 +1057,7 @@ fn ctrl_hover_and_click_never_reach_an_accounts_file() {
     }
 
     let mut app = term_fake_app(dir.path(), grid(80, 9, &[row0]));
-    app.ai.state_dir = Some(state);
+    app.state_dir = Some(state);
     let t = draw(&mut app, 80, 24);
     let docs = app.docs.len();
     let at = find(&t, "creds.json:1");
@@ -1232,4 +1232,19 @@ fn a_ctrl_change_moves_no_menu_row_and_reaches_no_program() {
         1,
         "a real move does"
     );
+}
+
+/// The system opener gets the argument unchanged and no `BROWSER`, so it cannot come back to a
+/// launcher of an earlier version.
+#[test]
+fn opener_gets_the_argument_without_browser() {
+    let c = links::opener_command(
+        "xdg-open",
+        std::ffi::OsStr::new("https://example.com/a?b=c d"),
+    );
+    assert_eq!(c.get_program(), "xdg-open");
+    let args: Vec<&std::ffi::OsStr> = c.get_args().collect();
+    assert_eq!(args, [std::ffi::OsStr::new("https://example.com/a?b=c d")]);
+    let envs: Vec<_> = c.get_envs().collect();
+    assert_eq!(envs, [(std::ffi::OsStr::new("BROWSER"), None)]);
 }

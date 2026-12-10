@@ -136,13 +136,13 @@ fn open_recent(app: &mut App, _: CmdArgs) -> CmdResult {
 /// makes it the place's only folder. A place without a live connection (or LOCAL) opens no
 /// picker: one notice says the place is not connected. Returns whether the picker opened.
 pub(crate) fn server_picker(app: &mut App, place: PlaceId, why: PickFor) -> bool {
-    let target = crate::ai::remote::host(app, place);
+    let target = crate::remote::host(app, place);
     let live = app.places.ssh(place).and_then(|s| {
         let l = s.live()?;
         Some((l.server.clone()?, l.remote.info().home.clone()))
     });
     let Some((fs, home)) = live else {
-        app.warn(app.tf("ai_place.not_connected", &[("target", &target)]));
+        app.warn(app.tf("place.not_connected", &[("target", &target)]));
         return false;
     };
     let active = crate::commands::terminal::server_root(app, place)

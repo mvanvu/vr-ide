@@ -189,7 +189,7 @@ impl Picker {
             return Picker::build_remote(app, place, folder, prefer, back);
         }
         // Taken before the rows are read: a change made meanwhile is seen by the next [`sync`].
-        let stamp = store_stamp(app.ai.state_dir.as_deref());
+        let stamp = store_stamp(app.state_dir.as_deref());
         // Never waits for the login shell: while it is read the rows come from vr-ide's own
         // PATH and [`sync`] reads them again once it is known.
         let (path, path_pending) = super::agent_path_now(app);
@@ -210,7 +210,7 @@ impl Picker {
                     .count()
             };
             let named = if supports_accounts(&tool.name) {
-                app.ai
+                app
                     .state_dir
                     .as_deref()
                     .map(|s| super::accounts::for_tool(s, &tool.name))
@@ -461,7 +461,7 @@ pub fn sync(app: &mut App, now: Instant) -> bool {
     }
     p.checked = Some(now);
     let path_known = p.path_pending && app.ai.login_path.try_get().is_some();
-    if !path_known && store_stamp(app.ai.state_dir.as_deref()) == p.stamp {
+    if !path_known && store_stamp(app.state_dir.as_deref()) == p.stamp {
         return answered;
     }
     rebuild(app, now) || answered

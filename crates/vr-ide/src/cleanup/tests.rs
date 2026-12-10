@@ -2051,7 +2051,7 @@ fn the_janitor_gate_needs_low_load_and_battery_unless_below_the_floor() {
 
 fn tick_app(root: &Path, state: &Path) -> (App, Arc<FakeProbes>, Arc<FakeClock>) {
     let (mut app, _) = crate::app_tests::test_app(root);
-    app.ai.state_dir = Some(state.to_path_buf());
+    app.state_dir = Some(state.to_path_buf());
     let probes = Arc::new(FakeProbes::default());
     let clock = FakeClock::new();
     app.cleanup.probes = probes.clone();
@@ -2311,7 +2311,7 @@ fn typing_in_another_window_pauses_the_pass() {
 fn a_window_without_a_state_folder_or_roots_writes_nothing() {
     let dir = tempfile::tempdir().unwrap();
     let (mut app, _) = crate::app_tests::test_app(dir.path());
-    assert!(app.ai.state_dir.is_none());
+    assert!(app.state_dir.is_none());
     let t0 = Instant::now();
     tick(&mut app, t0 + Duration::from_secs(3600));
     assert!(!app.cleanup.busy() && app.cleanup.registry_job.is_none());
@@ -2323,7 +2323,7 @@ fn a_window_without_a_state_folder_or_roots_writes_nothing() {
         vr_config::Settings::default(),
         Box::new(crate::clipboard::MemoryClipboard::new()),
     );
-    app.ai.state_dir = Some(state.clone());
+    app.state_dir = Some(state.clone());
     app.settings.cleanup.team = vr_config::CleanupMode::Off;
     tick(&mut app, t0);
     assert!(app.cleanup.registry_job.is_none());

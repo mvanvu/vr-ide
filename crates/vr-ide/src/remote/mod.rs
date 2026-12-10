@@ -378,6 +378,26 @@ pub struct HostRow {
     pub pick: HostPick,
 }
 
+/// The connection of SSH place `place`, while it has one.
+pub(crate) fn remote_of(app: &App, place: crate::places::PlaceId) -> Option<&Remote> {
+    app.places.ssh(place)?.live().map(|l| &l.remote)
+}
+
+/// The server of `place` as notices name it: its validated ssh target, else the host the
+/// server reported (sanitized: never raw server text, SEC-R10/SEC-R21/SEC-S8).
+pub(crate) fn host(app: &App, place: crate::places::PlaceId) -> String {
+    let target = app
+        .places
+        .ssh(place)
+        .map(|s| s.target.as_str())
+        .filter(|t| *t != crate::places::NO_TARGET);
+    match (target, remote_of(app, place)) {
+        (Some(t), _) => crate::ui::safe_text::sanitize(t),
+        (None, Some(r)) => crate::ui::safe_text::sanitize(&r.info().host),
+        (None, None) => "?".to_string(),
+    }
+}
+
 /// The host list for `typed`: a typed valid target first (or the "not a valid target" row when
 /// it names no listed host), then recent remote workspaces, then the hosts of the ssh config,
 /// each filtered by the typed text. With nothing to list: the empty-state row.
@@ -672,7 +692,7 @@ pub(crate) fn reopen_login(app: &mut App, id: crate::places::PlaceId) -> Reopen 
         None => {}
     }
     let (program, args) = app.remote_ui.backend.login(&link);
-    let target = crate::ai::remote::host(app, id);
+    let target = host(app, id);
     let label = app.tf("rconnect.login_label", &[("target", &target)]);
     let before = app.terminal.tabs.len();
     open_login(

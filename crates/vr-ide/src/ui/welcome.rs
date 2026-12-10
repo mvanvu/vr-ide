@@ -1019,7 +1019,7 @@ fn columns(
     let shown = calendar_shown(app);
     let page = calendar::left_bottom(&mut left, left_end, shown, app.lang(), p, &mut hits);
     let (accounts, now) = accounts::rows(app);
-    let zone = crate::ai::limits::Zone::local();
+    let zone = crate::time::Zone::local();
     if !page {
         // The week strip is on the right: the accounts take what the left column has left.
         accounts::draw(&mut left, left_end, &accounts, app.lang(), now, zone, p);

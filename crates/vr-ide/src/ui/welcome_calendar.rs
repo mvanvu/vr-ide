@@ -11,8 +11,7 @@ use vr_almanac::{Almanac, Day, LunarDate, Weekday};
 use ratatui::layout::Rect;
 
 use super::{Palette, Pen, WelcomeHit, text_width};
-use crate::ai::limits::Zone;
-use crate::ai::usage::{civil_from_days, days_from_civil};
+use crate::time::{Zone, civil_from_days, days_from_civil};
 use crate::i18n::{self, Lang};
 
 /// A solar date: year, month, day.
@@ -48,7 +47,7 @@ pub(super) fn today() -> Date {
 
 #[cfg(not(test))]
 pub(super) fn today() -> Date {
-    local_date(crate::ai::usage::now_secs(), Zone::local())
+    local_date(crate::time::now_secs(), Zone::local())
 }
 
 /// The almanac day of `date`, `None` outside its range (D62: the clock is input, so never

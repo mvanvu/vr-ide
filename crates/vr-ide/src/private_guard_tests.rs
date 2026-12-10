@@ -29,7 +29,7 @@ fn home() -> (tempfile::TempDir, App, PathBuf) {
     fs::write(root.join("src/main.rs"), "fn main() {}\n").unwrap();
     crate::ai::accounts::protect(&state);
     let (mut app, _) = test_app(root);
-    app.ai.state_dir = Some(state);
+    app.state_dir = Some(state);
     (d, app, accounts)
 }
 

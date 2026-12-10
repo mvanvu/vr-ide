@@ -35,6 +35,7 @@ pub mod supervise;
 pub mod syntax;
 pub mod team_data;
 pub mod theme;
+pub mod time;
 pub mod ui;
 #[cfg(feature = "window")]
 pub mod window_frontend;

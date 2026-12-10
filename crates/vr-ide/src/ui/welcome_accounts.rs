@@ -7,7 +7,8 @@ use std::collections::BTreeMap;
 use ratatui::style::Style;
 
 use super::{Palette, Pen, text_width};
-use crate::ai::limits::{self, AccountState, Login, Zone};
+use crate::ai::limits::{self, AccountState, Login};
+use crate::time::Zone;
 use crate::ai::usage::{self, Window};
 use crate::app::App;
 use crate::i18n::{self, Lang};
@@ -55,8 +56,8 @@ pub(super) fn rows(app: &App) -> (Vec<Row>, i64) {
     if let Some(t) = TEST_ROWS.with(|t| t.borrow().clone()) {
         return t;
     }
-    let now = usage::now_secs();
-    let Some(state) = app.ai.state_dir.as_deref() else {
+    let now = crate::time::now_secs();
+    let Some(state) = app.state_dir.as_deref() else {
         return (Vec::new(), now);
     };
     let (known, entries) = scan(app, state);

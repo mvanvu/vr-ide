@@ -605,7 +605,7 @@ fn revert_cmd(app: &mut App, _: CmdArgs) -> CmdResult {
         _ => c.diff(&rel).map_err(|e| anyhow::anyhow!("{name}: {e}"))?,
     };
     let label = app.ai.label(si);
-    let at = crate::ui::ai_changes::clock(diff.since);
+    let at = crate::time::clock(diff.since);
     let since = format!("Edits by other programs since {at} count as {label}'s.");
     let (message, note) = match diff.kind {
         Kind::Modified => (

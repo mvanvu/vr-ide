@@ -745,7 +745,6 @@ pub const READ_LIMIT: usize = 1000;
 pub(crate) fn in_accounts(app: &App, dir: &Path) -> bool {
     // A LOCAL path only: a server path is never asked here (the callers read LOCAL only).
     let state = app
-        .ai
         .state_dir
         .clone()
         .unwrap_or_else(vr_config::state_dir);

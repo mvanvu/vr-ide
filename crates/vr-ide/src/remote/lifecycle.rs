@@ -130,7 +130,7 @@ fn open_queued_logins(app: &mut App) {
 
 /// The server of place `id` as every notice here names it (its validated target).
 fn host(app: &App, id: PlaceId) -> String {
-    crate::ai::remote::host(app, id)
+    crate::remote::host(app, id)
 }
 
 fn life_mut(app: &mut App, id: PlaceId) -> Option<&mut Life> {

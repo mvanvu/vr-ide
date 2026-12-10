@@ -354,25 +354,6 @@ impl LoginPath {
     }
 }
 
-/// Variables older vr-ide versions set only for their own team sessions (the worker mark, the
-/// overrides snapshot, the native leader mark). A value inherited from a shell one of them
-/// started must not steer the ai-dev-team plugin inside this vr-ide's sessions.
-pub const RETIRED_TEAM_VARS: [&str; 3] = [
-    "AI_DEV_TEAM_WORKER",
-    "VR_TEAM_OVERRIDES",
-    "AI_DEV_TEAM_NATIVE",
-];
-
-/// vr-ide's own variables in `vars`, current and retired: an agent never gets them.
-pub fn internal_vars(vars: impl Iterator<Item = (OsString, OsString)>) -> Vec<OsString> {
-    vars.map(|(k, _)| k)
-        .filter(|k| {
-            k.as_bytes().starts_with(b"VR_IDE_")
-                || RETIRED_TEAM_VARS.iter().any(|r| k.as_os_str() == *r)
-        })
-        .collect()
-}
-
 /// Variables an account adds to its session's environment (D11, SEC-18): the tool's own variable
 /// pointing at the account folder, checked now; nothing for `None` (the tool's own config). Only
 /// the spawn of that session gets them.
@@ -456,32 +437,10 @@ mod tests {
     }
 
     #[test]
-    fn path_and_env_are_cleaned() {
+    fn path_is_cleaned() {
         assert_eq!(
             absolute_path(OsStr::new("/usr/bin::.:bin:/opt/x/bin:")),
             OsString::from("/usr/bin:/opt/x/bin")
-        );
-        let vars = [
-            ("VR_IDE_LOG", "1"),
-            ("HOME", "/home/u"),
-            ("VR_IDEX", "kept"),
-            ("VR_IDE_", "x"),
-            ("AI_DEV_TEAM_WORKER", "1"),
-            ("AI_DEV_TEAM_WORKERS", "kept"),
-            ("VR_TEAM_OVERRIDES", "/inherited/overrides.md"),
-            ("VR_TEAM_OVERRIDES_X", "kept"),
-            ("AI_DEV_TEAM_NATIVE", "1"),
-        ]
-        .map(|(k, v)| (OsString::from(k), OsString::from(v)));
-        assert_eq!(
-            internal_vars(vars.into_iter()),
-            [
-                OsString::from("VR_IDE_LOG"),
-                OsString::from("VR_IDE_"),
-                OsString::from("AI_DEV_TEAM_WORKER"),
-                OsString::from("VR_TEAM_OVERRIDES"),
-                OsString::from("AI_DEV_TEAM_NATIVE")
-            ]
         );
     }
 

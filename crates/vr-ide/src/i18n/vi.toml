@@ -715,6 +715,7 @@ no_git_host = "Không tìm thấy git trên {host}: không hiện nhánh, thay �
 
 [place]
 not_available = "{feature} chưa dùng được trong không gian làm việc SSH"
+not_connected = "{target} chưa kết nối: chưa thể liệt kê thư mục của nó cho tới khi kết nối trở lại"
 f_replace_files = "Thay thế trong tệp"
 f_ai_changes = "Xem lại thay đổi của AI"
 f_workspace_file = "Lưu tệp không gian làm việc"
@@ -1020,7 +1021,6 @@ restart_failed = "{session} không dừng; các lệnh làm việc với tệp v
 # S8a: AI sessions per place (D137: this task's own block).
 [ai_place]
 not_local = "phiên của một workspace SSH chạy trên máy chủ của nó, không bao giờ chạy như một chương trình trên máy này"
-not_connected = "{target} chưa kết nối: chưa thể liệt kê thư mục của nó cho tới khi kết nối trở lại"
 
 # DC2: the team janitor (D137: this task's own block).
 [cleanup]

@@ -42,7 +42,8 @@ use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 use super::accounts::AccountLock;
-use super::limits::{self, AccountState, Screen, Tool, Zone};
+use super::limits::{self, AccountState, Screen, Tool};
+use crate::time::Zone;
 use super::spawn::{self, StartMode};
 use super::{AiSession, accounts, usage};
 use crate::app::App;
@@ -77,7 +78,7 @@ fn wall() -> i64 {
     let skew = WALL_SKEW.with(std::cell::Cell::get);
     #[cfg(not(test))]
     let skew = 0;
-    usage::now_secs().saturating_add(skew)
+    crate::time::now_secs().saturating_add(skew)
 }
 
 /// What a session keeps for its switches.
@@ -481,7 +482,7 @@ pub fn on_limit(app: &mut App, i: usize, now: Instant) {
 /// The limit of `account` as recorded (written or not yet), unless it is a guess, which is not
 /// named as the time the account is limited until.
 fn known_until(app: &App, tool: &str, account: Option<&str>) -> Option<i64> {
-    app.ai
+    app
         .state_dir
         .as_deref()
         .zip(limits::state_key(tool, account))
@@ -496,7 +497,7 @@ fn known_until(app: &App, tool: &str, account: Option<&str>) -> Option<i64> {
 /// it waits for the earliest one as [`wait_or_notice`] does, then goes on there. Without one
 /// the warning already given stays the only notice.
 fn wait_after_settle(app: &mut App, i: usize, now: Instant, secs: i64) {
-    let Some(state) = app.ai.state_dir.clone() else {
+    let Some(state) = app.state_dir.clone() else {
         return;
     };
     let s = &app.ai.sessions[i];
@@ -608,7 +609,6 @@ fn soonest_reset(
 ) -> Option<(i64, Option<String>)> {
     let s = &app.ai.sessions[i];
     let named = app
-        .ai
         .state_dir
         .as_deref()
         .is_some_and(|state| !accounts::for_tool(state, &s.tool).is_empty());
@@ -779,7 +779,7 @@ fn choose(
     skipped: &mut Vec<(Option<String>, Skip)>,
     now: i64,
 ) -> Option<(Option<String>, Option<AccountLock>)> {
-    let state = app.ai.state_dir.clone()?;
+    let state = app.state_dir.clone()?;
     let all = accounts::for_tool(&state, tool);
     // With the records not written yet (D90): a limit seen while the lock was busy counts.
     let known = app.ai.state_writes.load(&state);
@@ -854,7 +854,7 @@ pub fn to_account(app: &mut App, i: usize, to: Option<String>, now: Instant) -> 
     // Only what the tab's first start found about its history: a later start of the account
     // may have linked it since.
     let was_shared = s.shared;
-    let state = app.ai.state_dir.clone().ok_or("account folder missing")?;
+    let state = app.state_dir.clone().ok_or("account folder missing")?;
     if let Some(name) = &to
         && !accounts::for_tool(&state, &tool).contains(name)
     {
@@ -875,7 +875,7 @@ pub fn to_account(app: &mut App, i: usize, to: Option<String>, now: Instant) -> 
                     .map(|_| lock)
                     .map_err(|_| Skip::NotReady)
             });
-            Some(lock.map_err(|why| format!("{target}: {}", why.text(usage::now_secs())))?)
+            Some(lock.map_err(|why| format!("{target}: {}", why.text(crate::time::now_secs())))?)
         }
     };
     let s = &mut app.ai.sessions[i];
@@ -918,7 +918,7 @@ fn reachable(
     let history = match to {
         None => app.ai.history_dirs.get(tool)?.clone(),
         Some(name) => {
-            let state = app.ai.state_dir.as_deref()?;
+            let state = app.state_dir.as_deref()?;
             let entry = super::history::entry(tool)?;
             // Only the account's history entry is looked into, by history.rs.
             accounts::path_of(state, name).ok()?.join(entry)
@@ -930,13 +930,13 @@ fn reachable(
 /// No account to switch to: why, per account (see [`none_left_text`]). A tool with only its
 /// default account says nothing more than its limit notice.
 fn none_left(app: &mut App, tool: &str, skipped: &[(Option<String>, Skip)]) {
-    let Some(state) = app.ai.state_dir.clone() else {
+    let Some(state) = app.state_dir.clone() else {
         return;
     };
     if accounts::for_tool(&state, tool).is_empty() {
         return;
     }
-    app.warn(none_left_text(tool, skipped, usage::now_secs()));
+    app.warn(none_left_text(tool, skipped, crate::time::now_secs()));
 }
 
 /// Moves the switch of session `i` on; true when something changed on screen.
@@ -1060,7 +1060,7 @@ fn run(
             let mut text = match p.until {
                 Some(t) => format!(
                     "switched from {from} to {target} ({from} limited until {})",
-                    usage::reset_clock(t, usage::now_secs(), Zone::local()),
+                    usage::reset_clock(t, crate::time::now_secs(), Zone::local()),
                 ),
                 None => format!("switched from {from} to {target}"),
             };
@@ -1184,7 +1184,7 @@ fn next_after_login(app: &mut App, i: usize, now: Instant) {
     let s = &mut app.ai.sessions[i];
     let (tool, at) = (s.tool.clone(), s.account.clone());
     let who = usage::account_name(&tool, at.as_deref());
-    if let Some(state) = app.ai.state_dir.clone()
+    if let Some(state) = app.state_dir.clone()
         && let Some(key) = limits::state_key(&tool, at.as_deref())
     {
         app.ai
@@ -1207,7 +1207,7 @@ fn next_after_login(app: &mut App, i: usize, now: Instant) {
         at.as_deref(),
         &mut p.tried,
         &mut p.skipped,
-        usage::now_secs(),
+        crate::time::now_secs(),
     ) else {
         none_left(app, &tool, &p.skipped);
         return;

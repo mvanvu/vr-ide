@@ -1,8 +1,6 @@
 //! AI changes on screen (ui-spec S3, L2-A): the list at the top of the session's tab, the diff
 //! tab's header row and line decorations, and the `DIFF` status bar.
 
-use std::time::{SystemTime, UNIX_EPOCH};
-
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
@@ -13,6 +11,7 @@ use crate::ai::changes::{DiffLine, Incomplete, Kind, Record};
 use crate::ai::review;
 use crate::app::App;
 use crate::theme::Theme;
+use crate::time::clock;
 
 /// Screen lines of the "may be incomplete" banner.
 const BANNER_LINES: u16 = 2;
@@ -42,76 +41,6 @@ fn banner_lines(text: &str, width: u16) -> Vec<String> {
 
 fn width_of(s: &str) -> usize {
     Span::raw(s).width()
-}
-
-/// Seconds east of UTC at `secs`, from the system's zone file (TZif: the last transition not
-/// after the time decides); 0 when it cannot be read.
-pub(crate) fn utc_offset(secs: i64) -> i64 {
-    if cfg!(test) {
-        return 0;
-    }
-    static ZONE: std::sync::OnceLock<Vec<(i64, i64)>> = std::sync::OnceLock::new();
-    let zone = ZONE.get_or_init(|| {
-        // place: local-state (system zone file)
-        std::fs::read("/etc/localtime")
-            .ok()
-            .and_then(|b| parse_tzif(&b))
-            .unwrap_or_default()
-    });
-    zone.iter()
-        .rev()
-        .find(|(at, _)| *at <= secs)
-        .or(zone.first())
-        .map_or(0, |(_, off)| *off)
-}
-
-/// (transition time, offset after it), oldest first; the first entry is the zone's base.
-pub(crate) fn parse_tzif(b: &[u8]) -> Option<Vec<(i64, i64)>> {
-    let be = |at: usize, n: usize| -> Option<i64> {
-        let s = b.get(at..at + n)?;
-        Some(match n {
-            4 => i64::from(i32::from_be_bytes(s.try_into().ok()?)),
-            _ => i64::from_be_bytes(s.try_into().ok()?),
-        })
-    };
-    let header = |at: usize| -> Option<[usize; 6]> {
-        if b.get(at..at + 4)? != b"TZif" {
-            return None;
-        }
-        let mut c = [0usize; 6];
-        for (i, v) in c.iter_mut().enumerate() {
-            *v = usize::try_from(be(at + 20 + 4 * i, 4)?).ok()?;
-        }
-        Some(c)
-    };
-    // Counts: isut, isstd, leap, time, type, char.
-    let mut at = 0;
-    let mut c = header(at)?;
-    let mut size = 4;
-    if b.get(4).is_some_and(|v| *v >= b'2') {
-        at += 44 + c[3] * 5 + c[4] * 6 + c[5] + c[2] * 8 + c[1] + c[0];
-        c = header(at)?;
-        size = 8;
-    }
-    let times = at + 44;
-    let idx = times + c[3] * size;
-    let types = idx + c[3];
-    let offset = |t: usize| be(types + 6 * t, 4);
-    let mut out = vec![(i64::MIN, offset(0)?)];
-    for i in 0..c[3] {
-        let t = usize::from(*b.get(idx + i)?);
-        out.push((be(times + i * size, size)?, offset(t)?));
-    }
-    Some(out)
-}
-
-/// `14:32`, local time.
-pub fn clock(t: SystemTime) -> String {
-    let secs = t
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs() as i64);
-    let local = (secs + utc_offset(secs)).rem_euclid(86_400);
-    format!("{:02}:{:02}", local / 3600, local % 3600 / 60)
 }
 
 /// `±N` for the active session's changes (tab bar, status bar); nothing without any.
@@ -636,33 +565,4 @@ pub fn render_status(buf: &mut Buffer, area: Rect, app: &App, theme: &Theme) -> 
         theme.status,
     );
     true
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// A version-1 zone file: base offset 0, one transition at t = 1000 to +07:00.
-    #[test]
-    fn zone_file_offsets_are_read_and_damaged_files_refused() {
-        let mut b = b"TZif".to_vec();
-        b.extend([0u8; 16]);
-        for count in [0u32, 0, 0, 1, 2, 4] {
-            b.extend(count.to_be_bytes());
-        }
-        b.extend(1000i32.to_be_bytes());
-        b.push(1);
-        for off in [0i32, 25_200] {
-            b.extend(off.to_be_bytes());
-            b.extend([0, 0]);
-        }
-        b.extend(b"UTC\0");
-        assert_eq!(parse_tzif(&b), Some(vec![(i64::MIN, 0), (1000, 25_200)]));
-        assert_eq!(parse_tzif(&b[..50]), None);
-        assert_eq!(parse_tzif(b"not a zone file"), None);
-        assert_eq!(
-            clock(UNIX_EPOCH + std::time::Duration::from_secs(52_320)),
-            "14:32"
-        );
-    }
 }

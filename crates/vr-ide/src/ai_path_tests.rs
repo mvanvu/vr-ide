@@ -88,7 +88,7 @@ fn setup(login: bool) -> Env {
         continue_args: vec!["--continue".into()],
         resume_args: vec![],
     }];
-    app.ai.state_dir = Some(state);
+    app.state_dir = Some(state);
     if login {
         app.ai.login_path = LoginPath::ready(Some(OsString::from(format!(
             "{}:/usr/bin:/bin",

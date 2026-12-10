@@ -199,7 +199,7 @@ fn check(
         "" => None,
         a => {
             let shown = crate::ui::safe_text::sanitize(a);
-            accounts::ready(app.ai.state_dir.as_deref(), &tool.name, a)
+            accounts::ready(app.state_dir.as_deref(), &tool.name, a)
                 .map_err(|why| format!("{tool_name}@{shown}, {why} (no fallback)"))?;
             Some(a.to_string())
         }

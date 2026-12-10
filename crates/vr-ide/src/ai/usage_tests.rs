@@ -822,7 +822,7 @@ fn a_report_read_after_its_reset_reads_as_reset() {
 #[test]
 fn ai_usage_reset_clock_lang_dates() {
     use crate::i18n::Lang;
-    let utc = crate::ai::limits::Zone::fixed("UTC", 0);
+    let utc = crate::time::Zone::fixed("UTC", 0);
     let far = NOW + 3 * 86_400;
     assert_eq!(reset_clock_lang(far, NOW, &utc, Lang::En), "Sep 24 14:13");
     assert_eq!(reset_clock_lang(far, NOW, &utc, Lang::Vi), "24/9 14:13");
@@ -831,18 +831,18 @@ fn ai_usage_reset_clock_lang_dates() {
 
 #[test]
 fn ai_usage_reset_clock_formats() {
-    let utc = crate::ai::limits::Zone::fixed("UTC", 0);
+    let utc = crate::time::Zone::fixed("UTC", 0);
     assert_eq!(reset_clock(NOW + 3600, NOW, &utc), "15:13");
     assert_eq!(reset_clock(NOW + 3 * 86_400, NOW, &utc), "Sep 24 14:13");
-    let berlin = crate::ai::limits::Zone::fixed("Europe/Berlin", 7200);
+    let berlin = crate::time::Zone::fixed("Europe/Berlin", 7200);
     assert_eq!(reset_clock(NOW + 3600, NOW, &berlin), "17:13");
-    let unknown = crate::ai::limits::Zone::unknown();
+    let unknown = crate::time::Zone::unknown();
     assert_eq!(reset_clock(NOW + 3600, NOW, &unknown), "15:13 UTC");
 }
 
 #[test]
 fn ai_usage_text_lists_both_windows() {
-    let utc = crate::ai::limits::Zone::fixed("UTC", 0);
+    let utc = crate::time::Zone::fixed("UTC", 0);
     let u = Usage {
         five_hour: window(63.0, Some(NOW + 3600)),
         seven_day: window(41.0, Some(NOW + 3 * 86_400)),

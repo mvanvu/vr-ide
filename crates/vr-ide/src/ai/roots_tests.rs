@@ -1289,7 +1289,7 @@ impl Env {
             .mode(0o700)
             .create(&state)
             .unwrap();
-        app.ai.state_dir = Some(state);
+        app.state_dir = Some(state);
         let log = d.path().join("claude.log");
         let claude = script(
             d.path(),
@@ -1311,7 +1311,7 @@ impl Env {
     }
 
     fn state(&self) -> PathBuf {
-        self.app.ai.state_dir.clone().unwrap()
+        self.app.state_dir.clone().unwrap()
     }
 
     /// The roots file a session started in `a` holds while the workspace lists `listed`:

@@ -57,7 +57,7 @@ fn accounts_in_use_here_or_in_another_window_are_not_offered() {
     let state = d.path().join(".state");
     std::fs::create_dir(&state).unwrap();
     let (mut app, _) = crate::app_tests::test_app(d.path());
-    app.ai.state_dir = Some(state.clone());
+    app.state_dir = Some(state.clone());
     for name in ["alt", "home", "work"] {
         accounts::create(&state, "claude", name).unwrap();
     }
@@ -127,7 +127,7 @@ fn an_exited_login_tab_does_not_keep_its_account_off_the_list() {
     let state = d.path().join(".state");
     std::fs::create_dir(&state).unwrap();
     let (mut app, _) = crate::app_tests::test_app(d.path());
-    app.ai.state_dir = Some(state.clone());
+    app.state_dir = Some(state.clone());
     for name in ["alt", "work"] {
         accounts::create(&state, "claude", name).unwrap();
     }

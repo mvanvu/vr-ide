@@ -1089,11 +1089,11 @@ fn usage_app() -> (tempfile::TempDir, App, PathBuf) {
     let (d, mut app) = ai_app();
     let state = d.path().join(".state");
     std::fs::create_dir(&state).unwrap();
-    app.ai.state_dir = Some(state);
+    app.state_dir = Some(state);
     let bin = d.path().join(".bin");
     let helper = script(&bin, "helper", STAND_IN_HELPER);
     app.ai.usage_exe = Some(helper.clone());
-    let now = crate::ai::usage::now_secs();
+    let now = crate::time::now_secs();
     let status = format!(
         r#"{{"session_id":"{USAGE_ID}","model":{{"display_name":"Opus 5.5"}},"rate_limits":{{"five_hour":{{"used_percentage":63,"resets_at":{}}}}}}}"#,
         now + 3600
@@ -1250,7 +1250,7 @@ const RUN_ID: &str = "0f8e2c1a-7b3d-4e5f-9a1b-00000000000";
 fn restart_replaces_usage_files_and_forgets_a_new_runs_old_id() {
     for continues in [true, false] {
         let (d, mut app, _) = usage_app();
-        let reset = crate::ai::usage::now_secs() + 3600;
+        let reset = crate::time::now_secs() + 3600;
         let bin = d.path().join(".bin");
         let agent = script(
             &bin,
@@ -1314,7 +1314,7 @@ done
 /// (`15:40`; tests run in UTC). A fixed `3pm` reads as a reset that just passed during the hour
 /// after 15:00 UTC, and the tests that wait for it failed then.
 pub(crate) fn screen_reset() -> (String, String) {
-    let at = (crate::ai::usage::now_secs() + 40 * 60).rem_euclid(86_400);
+    let at = (crate::time::now_secs() + 40 * 60).rem_euclid(86_400);
     let (h, m) = (at / 3600, at % 3600 / 60);
     let half = if h < 12 { "am" } else { "pm" };
     let h12 = if h % 12 == 0 { 12 } else { h % 12 };
@@ -1336,7 +1336,7 @@ fn limit_app_at(reset: &(String, String)) -> (tempfile::TempDir, App, PathBuf) {
     let (d, mut app) = ai_app();
     let state = d.path().join(".state");
     std::fs::create_dir(&state).unwrap();
-    app.ai.state_dir = Some(state.clone());
+    app.state_dir = Some(state.clone());
     let agent = script(
         &d.path().join(".bin"),
         "limits",
@@ -1385,7 +1385,7 @@ fn ai_limit_counts_after_a_quiet_second_with_one_notice_per_event() {
         "a limit never ends the process"
     );
     let until = crate::ai::limits::load_state(&state)["claude/default"].limited_until;
-    let now = crate::ai::usage::now_secs();
+    let now = crate::time::now_secs();
     assert!(
         until.is_some_and(|t| t > now && t <= now + 86_400),
         "{until:?}"
@@ -1428,7 +1428,7 @@ fn ai_limit_without_a_reset_is_recorded_for_an_hour() {
     pass(&mut app, t0 + Duration::from_millis(1000));
     assert_eq!(limit_notices(&app), ["claude hit its usage limit"]);
     let got = crate::ai::limits::load_state(&state)["claude/default"];
-    let now = crate::ai::usage::now_secs();
+    let now = crate::time::now_secs();
     let until = got.limited_until.expect("a provisional limit");
     assert!(
         (now + 3600 - 5..=now + 3600).contains(&until),
@@ -1480,8 +1480,8 @@ fn ai_limit_typing_marks_the_session() {
 fn ai_limit_state_follows_usage_reports() {
     for (percent, sticky) in [(63, false), (63, true), (100, false)] {
         let (d, mut app, _) = usage_app();
-        let state = app.ai.state_dir.clone().unwrap();
-        let now = crate::ai::usage::now_secs();
+        let state = app.state_dir.clone().unwrap();
+        let now = crate::time::now_secs();
         let mut seeded = std::collections::BTreeMap::new();
         seeded.insert(
             "claude/default".to_string(),
@@ -1529,14 +1529,14 @@ fn ai_limit_state_follows_usage_reports() {
 #[test]
 fn ai_usage_report_keeps_the_accounts_last_usage() {
     let (d, mut app, _) = usage_app();
-    let state = app.ai.state_dir.clone().unwrap();
-    let before = crate::ai::usage::now_secs();
+    let state = app.state_dir.clone().unwrap();
+    let before = crate::time::now_secs();
     start(&mut app, &d, 0);
     wait_for(&app, 0, |s| s.contains("ARGV:"));
     let t0 = Instant::now();
     pass(&mut app, t0);
     pass(&mut app, t0 + Duration::from_secs(2));
-    let after = crate::ai::usage::now_secs();
+    let after = crate::time::now_secs();
     let got = crate::ai::limits::load_state(&state)["claude/default"];
     assert_eq!(got.login(), crate::ai::limits::Login::Working);
     let u = got.usage.expect("last usage kept");
@@ -1679,9 +1679,9 @@ fn notice_once_at_90_percent() {
     start(&mut app, &d, 0);
     wait_for(&app, 0, |s| s.contains("ARGV:"));
     let report = app.ai.sessions[0].usage_file.clone().unwrap();
-    let now = crate::ai::usage::now_secs();
+    let now = crate::time::now_secs();
     let (reset, week) = (now + 3600, now + 3 * 86_400);
-    let clock = |t: i64| crate::ai::usage::reset_clock(t, now, crate::ai::limits::Zone::local());
+    let clock = |t: i64| crate::ai::usage::reset_clock(t, now, crate::time::Zone::local());
     let t0 = Instant::now();
     let at = |s: u64| t0 + Duration::from_secs(s);
     pass(&mut app, at(0));
@@ -1762,7 +1762,7 @@ fn usage_warning_expires_and_returns_only_for_a_new_window() {
     start(&mut app, &d, 0);
     wait_for(&app, 0, |s| s.contains("ARGV:"));
     let report = app.ai.sessions[0].usage_file.clone().unwrap();
-    let now = crate::ai::usage::now_secs();
+    let now = crate::time::now_secs();
     let (reset, week) = (now + 3600, now + 3 * 86_400);
     let t0 = Instant::now();
     let at = |s: u64| t0 + Duration::from_secs(s);
@@ -1793,7 +1793,7 @@ fn usage_warning_expires_and_returns_only_for_a_new_window() {
 fn ai_usage_command_lists_windows() {
     let (d, mut app, _) = usage_app();
     start(&mut app, &d, 0);
-    let now = crate::ai::usage::now_secs();
+    let now = crate::time::now_secs();
     let (reset, week) = (now + 3600, now + 3 * 86_400);
     app.ai.sessions[0].account = Some("work".into());
     app.ai.sessions[0].usage = Some(windows((63.0, reset), (41.0, week)));
@@ -1875,7 +1875,7 @@ fn claude_gets_no_browser_from_vr_ide() {
     let (d, mut app, _) = usage_app();
     let fake = script(&d.path().join(".bin"), "browser-agent", BROWSER_AGENT);
     app.settings.ai_tools[0] = tool("claude", &fake, true);
-    let state = app.ai.state_dir.clone().unwrap();
+    let state = app.state_dir.clone().unwrap();
     let inherited = match std::env::var_os("BROWSER") {
         Some(v) if !crate::ai::login::is_helper_browser(&v) => v.to_string_lossy().into_owned(),
         _ => "unset".into(),

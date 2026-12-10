@@ -9,7 +9,8 @@ use vr_term::{Grid, TermStatus};
 
 use super::*;
 use crate::ai::AiSession;
-use crate::ai::limits::{AccountState, Zone};
+use crate::ai::limits::AccountState;
+use crate::time::Zone;
 use crate::ai::spawn::StartMode;
 use crate::ai::usage::Window;
 use crate::commands::terminal::TermTab;
@@ -27,7 +28,7 @@ fn setup(accounts: &[&str]) -> Env {
     let state = d.path().join(".state");
     std::fs::create_dir(&state).unwrap();
     let (mut app, _) = crate::app_tests::test_app(d.path());
-    app.ai.state_dir = Some(state.clone());
+    app.state_dir = Some(state.clone());
     for name in accounts {
         crate::ai::accounts::create(&state, "claude", name).unwrap();
     }
@@ -71,7 +72,7 @@ fn other_window_reports(state: &std::path::Path, key: &str, five: f64, week: f64
 #[test]
 fn a_report_from_another_window_reaches_this_tab() {
     let mut e = setup(&["work"]);
-    let now = usage::now_secs();
+    let now = crate::time::now_secs();
     let mut s = session("claude", Some("work"));
     s.usage = Some(Usage {
         session_id: Some(ID.into()),
@@ -116,7 +117,7 @@ fn a_report_from_another_window_reaches_this_tab() {
 #[test]
 fn only_a_newer_record_replaces_a_tabs_usage() {
     let mut e = setup(&["work", "home"]);
-    let now = usage::now_secs();
+    let now = crate::time::now_secs();
     let own = Usage {
         five_hour: window(60.0, now + 3600),
         ..Usage::default()
@@ -165,7 +166,7 @@ fn only_a_newer_record_replaces_a_tabs_usage() {
 fn the_tab_menu_shows_the_newest_reading_with_its_age() {
     use crate::ai::tab_menu::Row;
     let mut e = setup(&["work", "home", "alt"]);
-    let now = usage::now_secs();
+    let now = crate::time::now_secs();
     e.app.ai.sessions.push(session("claude", Some("work")));
     e.app.ai.account_usage.insert(
         "claude/home".into(),
@@ -195,7 +196,7 @@ fn the_tab_menu_shows_the_newest_reading_with_its_age() {
 #[test]
 fn the_sync_writes_nothing() {
     let mut e = setup(&["work"]);
-    let now = usage::now_secs();
+    let now = crate::time::now_secs();
     other_window_reports(&e.state, "claude/work", 47.0, 33.0, now);
     e.app.ai.sessions.push(session("claude", Some("work")));
     let file = e.state.join(limits::STATE_FILE);
@@ -252,7 +253,7 @@ fn tab_with_own_report(e: &mut Env, now: i64, t: Instant) -> PathBuf {
 #[test]
 fn the_tabs_unchanged_report_never_takes_back_a_newer_reading() {
     let mut e = setup(&["work"]);
-    let now = usage::now_secs();
+    let now = crate::time::now_secs();
     let t = Instant::now();
     let path = tab_with_own_report(&mut e, now, t);
     other_window_reports(&e.state, "claude/work", 70.0, 40.0, now - 100);
@@ -286,7 +287,7 @@ fn the_tabs_unchanged_report_never_takes_back_a_newer_reading() {
 #[test]
 fn the_tabs_unchanged_report_never_holds_back_a_newer_reading() {
     let mut e = setup(&["work"]);
-    let now = usage::now_secs();
+    let now = crate::time::now_secs();
     let t = Instant::now();
     let path = tab_with_own_report(&mut e, now, t);
     other_window_reports(&e.state, "claude/work", 70.0, 40.0, now - 100);
@@ -307,7 +308,7 @@ fn the_tabs_unchanged_report_never_holds_back_a_newer_reading() {
 fn a_reading_ten_minutes_old_shows_its_time_everywhere() {
     use crate::ai::tab_menu::Row;
     let mut e = setup(&["work"]);
-    let now = usage::now_secs();
+    let now = crate::time::now_secs();
     e.app.ai.sessions.push(session("claude", Some("work")));
     e.app.ai.active = 0;
     other_window_reports(&e.state, "claude/work", 40.0, 30.0, now - 1200);
@@ -350,7 +351,7 @@ fn a_reading_ten_minutes_old_shows_its_time_everywhere() {
 #[test]
 fn a_window_with_only_ssh_sessions_reads_no_local_state() {
     let mut e = setup(&["work"]);
-    let now = usage::now_secs();
+    let now = crate::time::now_secs();
     other_window_reports(&e.state, "claude/work", 40.0, 30.0, now - 60);
     let server = e.app.places.test_add("bob@devbox");
     e.app.ai.sessions.push(session("claude", Some("work")));

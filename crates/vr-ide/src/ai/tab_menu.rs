@@ -12,7 +12,8 @@ use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, MouseButton, MouseEvent,
 use ratatui::layout::Rect;
 use ratatui::text::Span;
 
-use super::limits::{self, Zone};
+use super::limits;
+use crate::time::Zone;
 use super::{accounts, switch, usage};
 use crate::app::{App, Focus};
 /// Cells between an account's name and its usage.
@@ -199,7 +200,7 @@ pub fn open(app: &mut App, i: usize, at: (u16, u16)) {
         return;
     };
     let tool = s.tool.clone();
-    let now = usage::now_secs();
+    let now = crate::time::now_secs();
     let zone = Zone::local();
     let mut rows = Vec::new();
     // An SSH workspace runs the agent on the server's own login (D36 Q4): this machine's
@@ -236,7 +237,7 @@ pub fn open(app: &mut App, i: usize, at: (u16, u16)) {
     }
     // The tool's named accounts, in the picker's order; never its own config (D63): picking an
     // account runs exactly that account.
-    let state = app.ai.state_dir.clone();
+    let state = app.state_dir.clone();
     if let Some(state) = state
         .as_deref()
         .filter(|_| !remote && accounts::var_for(&tool).is_some())
@@ -395,7 +396,6 @@ pub const REMOVE_TITLE: &str = "Remove account";
 fn open_remove(app: &mut App, i: usize, at: (u16, u16)) {
     let tool = app.ai.sessions[i].tool.clone();
     let all = app
-        .ai
         .state_dir
         .as_deref()
         .map(|state| accounts::for_tool(state, &tool))

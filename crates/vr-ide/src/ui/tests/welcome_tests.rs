@@ -907,12 +907,12 @@ use crate::ui::welcome::{TEST_TODAY, local_date, set_today};
 
 /// Seconds since the epoch of a UTC wall time.
 fn utc(y: i64, mo: i64, d: i64, h: i64) -> i64 {
-    crate::ai::usage::days_from_civil(y, mo, d) * 86_400 + h * 3600
+    crate::time::days_from_civil(y, mo, d) * 86_400 + h * 3600
 }
 
 #[test]
 fn local_date_follows_the_zone() {
-    use crate::ai::limits::Zone;
+    use crate::time::Zone;
     let at = utc(2025, 1, 1, 20);
     assert_eq!(local_date(at, &Zone::fixed("UTC", 0)), (2025, 1, 1));
     assert_eq!(
@@ -1041,8 +1041,8 @@ fn a_leap_month_is_marked() {
     // The first day of 2023's leap month (Vietnam: tháng 2 nhuận Quý Mão).
     let leap = (1..=120)
         .map(|n| {
-            let (y, m, d) = crate::ai::usage::civil_from_days(
-                crate::ai::usage::days_from_civil(2023, 1, 1) + n,
+            let (y, m, d) = crate::time::civil_from_days(
+                crate::time::days_from_civil(2023, 1, 1) + n,
             );
             (y as i32, m as u32, d as u32)
         })
@@ -2556,7 +2556,7 @@ mod accounts_block {
 
     /// 28 Nov 2026 14:10 UTC.
     fn now() -> i64 {
-        usage::days_from_civil(2026, 11, 28) * 86_400 + 14 * 3600 + 10 * 60
+        crate::time::days_from_civil(2026, 11, 28) * 86_400 + 14 * 3600 + 10 * 60
     }
 
     fn window(pct: f64, resets_in: Option<i64>) -> Window {
@@ -2751,7 +2751,7 @@ mod accounts_block {
         let state = tempfile::tempdir().unwrap();
         crate::ai::accounts::create(state.path(), "claude", "work").unwrap();
         crate::ai::accounts::create(state.path(), "codex", "team").unwrap();
-        let t = usage::now_secs();
+        let t = crate::time::now_secs();
         let mut map = std::collections::BTreeMap::new();
         map.insert(
             "claude/work".to_string(),
@@ -2770,10 +2770,10 @@ mod accounts_block {
         );
         crate::ai::limits::save_state(state.path(), &map).unwrap();
         let mut app = on(welcome_app(), NOV_2026, Lang::En);
-        app.ai.state_dir = Some(state.path().to_path_buf());
+        app.state_dir = Some(state.path().to_path_buf());
         let screen = lines(&mut app, 120, 36).join("\n");
         set_today(TEST_TODAY);
-        let until = usage::reset_clock(t + 3 * 3600, t, crate::ai::limits::Zone::local());
+        let until = usage::reset_clock(t + 3 * 3600, t, crate::time::Zone::local());
         assert!(screen.contains("ACCOUNTS"), "{screen}");
         assert!(
             screen.contains(&format!("claude@work  limited until {until}")),
@@ -2915,9 +2915,9 @@ const TET_2027: (i32, u32, u32) = (2027, 2, 6);
 const LEAP_2023: (i32, u32, u32) = (2023, 3, 22);
 
 fn qc_days_in(y: i32, m: u32) -> u32 {
-    let a = crate::ai::usage::days_from_civil(y as i64, m as i64, 1);
+    let a = crate::time::days_from_civil(y as i64, m as i64, 1);
     let (ny, nm) = if m == 12 { (y + 1, 1) } else { (y, m + 1) };
-    (crate::ai::usage::days_from_civil(ny as i64, nm as i64, 1) - a) as u32
+    (crate::time::days_from_civil(ny as i64, nm as i64, 1) - a) as u32
 }
 
 /// The card's region of a synthwave screen as one string per row, cut to the card width.
@@ -2985,7 +2985,7 @@ fn qc_expect(date: (i32, u32, u32), two_row: bool, w: u16, h: u16) {
         assert_eq!(sol, (1..=days).collect::<Vec<_>>(), "{date:?} {screen}");
         assert_eq!(lun, want_lunar, "{date:?} {lang:?}\n{screen}");
         // Weeks: Monday first.
-        let first = (crate::ai::usage::days_from_civil(y as i64, m as i64, 1) + 3).rem_euclid(7);
+        let first = (crate::time::days_from_civil(y as i64, m as i64, 1) + 3).rem_euclid(7);
         let weeks = (first as u32 + days).div_ceil(7) as usize;
         let head = rows
             .iter()
@@ -3073,7 +3073,7 @@ fn tet_week_shows_1_1_and_the_lunar_days_around_it() {
 fn a_31_day_month_starting_on_sunday_has_six_weeks_and_fits() {
     // 1 Mar 2026 is a Sunday: the 1st alone in the last column, then five full weeks.
     assert_eq!(
-        (crate::ai::usage::days_from_civil(2026, 3, 1) + 3).rem_euclid(7),
+        (crate::time::days_from_civil(2026, 3, 1) + 3).rem_euclid(7),
         6
     );
     qc_expect(MAR_2026, false, 120, 40);

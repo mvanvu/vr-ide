@@ -466,7 +466,6 @@ pub(crate) struct Local {
 /// written and, when it exists, as resolved.
 fn accounts_of(app: &App) -> Vec<PathBuf> {
     let state = app
-        .ai
         .state_dir
         .clone()
         .unwrap_or_else(vr_config::state_dir);
@@ -748,7 +747,7 @@ fn run(app: &mut App, open: Open) {
 
 #[cfg(not(test))]
 fn open_url(app: &mut App, url: &str) {
-    if let Err(e) = spawn_opener(crate::ai::login::OPENER, url) {
+    if let Err(e) = spawn_opener(OPENER, url) {
         let msg = app.tf("nav.link_failed", &[("error", &e)]);
         app.error(msg);
     }
@@ -771,6 +770,21 @@ pub(crate) fn take_opened() -> Vec<String> {
     OPENED.with(|o| std::mem::take(&mut *o.borrow_mut()))
 }
 
+/// The system opener.
+pub(crate) const OPENER: &str = if cfg!(target_os = "macos") {
+    "open"
+} else {
+    "xdg-open"
+};
+
+/// `target` for the system opener, unchanged, as one argument and without a shell. `BROWSER`
+/// is removed: `xdg-open` reads it too and would start the launcher again.
+pub(crate) fn opener_command(program: &str, target: &std::ffi::OsStr) -> std::process::Command {
+    let mut c = std::process::Command::new(program);
+    c.arg(target).env_remove("BROWSER");
+    c
+}
+
 /// Starts `program url` (the URL as one argument, no shell; `BROWSER` removed as for the old
 /// login launcher) with no terminal input or output, in a process group of its own, and reaps
 /// it on a thread of its own so the UI never waits for the opener.
@@ -778,7 +792,7 @@ pub(crate) fn spawn_opener(
     program: &str,
     url: &str,
 ) -> std::io::Result<std::thread::JoinHandle<()>> {
-    let mut cmd = crate::ai::login::opener_command(program, std::ffi::OsStr::new(url));
+    let mut cmd = opener_command(program, std::ffi::OsStr::new(url));
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())

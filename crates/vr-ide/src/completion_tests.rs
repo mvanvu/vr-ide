@@ -415,7 +415,7 @@ fn ai_completes_the_accounts_of_the_tool() {
     crate::ai::accounts::create(state.path(), "claude", "work").unwrap();
     crate::ai::accounts::create(state.path(), "claude", "alt").unwrap();
     crate::ai::accounts::create(state.path(), "codex", "cx").unwrap();
-    f.app.ai.state_dir = Some(state.path().to_path_buf());
+    f.app.state_dir = Some(state.path().to_path_buf());
     let app = &mut f.app;
     slash(app, "/ai claude @w");
     key(app, KeyCode::Tab);
@@ -576,7 +576,7 @@ fn sec16_path_completion_never_lists_an_account_folder() {
     std::fs::write(work.join(".credentials.json"), "").unwrap();
     std::fs::write(work.join("token"), "").unwrap();
     std::fs::create_dir(state.path().join("otherdir")).unwrap();
-    f.app.ai.state_dir = Some(state.path().to_path_buf());
+    f.app.state_dir = Some(state.path().to_path_buf());
     let app = &mut f.app;
     let s = state.path().display().to_string();
     slash(app, "/open");
@@ -617,7 +617,7 @@ fn sec16_the_accounts_folder_itself_is_never_listed() {
     let state = tempfile::tempdir().unwrap();
     crate::ai::accounts::create(state.path(), "claude", "work").unwrap();
     crate::ai::accounts::create(state.path(), "claude", "other").unwrap();
-    f.app.ai.state_dir = Some(state.path().to_path_buf());
+    f.app.state_dir = Some(state.path().to_path_buf());
     let app = &mut f.app;
     let s = state.path().display().to_string();
     for cmd in ["/ws add", "/open", "/ssh -i", "/run x"] {

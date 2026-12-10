@@ -552,7 +552,7 @@ fn start(app: &mut App, line: Line, base: PathBuf, replace: Option<u64>) -> Resu
     );
     // SEC-38: the probe runs the user's `Match exec` commands, so it drops the same variables.
     let dropped = terminal::without_stray_vars(
-        app.ai.state_dir.as_deref(),
+        app.state_dir.as_deref(),
         std::env::vars_os(),
         Default::default(),
     )

@@ -3147,7 +3147,7 @@ pub(crate) fn host(app: &App, place: PlaceId) -> Option<String> {
     if place.is_local() {
         return None;
     }
-    Some(host_label(&crate::ai::remote::host(app, place)))
+    Some(host_label(&crate::remote::host(app, place)))
 }
 
 /// Characters of a host name the delete dialog and its notices show.

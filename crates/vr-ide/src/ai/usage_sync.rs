@@ -87,7 +87,7 @@ pub(crate) fn tick(app: &mut App, now: Instant) -> bool {
     let due = app.ai.usage_sync.pending.is_none()
         && app.ai.usage_sync.next_read.is_none_or(|t| now >= t)
         && wants_read(app);
-    if due && let Some(state) = app.ai.state_dir.clone() {
+    if due && let Some(state) = app.state_dir.clone() {
         app.ai.usage_sync.next_read = Some(now + GAP);
         app.ai.usage_sync.pending = start_read(state);
     }
@@ -104,7 +104,7 @@ pub(crate) fn tick(app: &mut App, now: Instant) -> bool {
     };
     app.ai.usage_sync.pending = None;
     app.ai.usage_sync.shared = map;
-    apply(app, usage::now_secs())
+    apply(app, crate::time::now_secs())
 }
 
 /// The record's windows whose reset has not passed at `now`: a window past its reset says

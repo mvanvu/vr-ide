@@ -904,7 +904,7 @@ fn ws_open_refuses_the_accounts_folder_and_what_is_under_it() {
     let state = d.path().join("state");
     let accounts = crate::ai::accounts::accounts_dir(&state);
     std::fs::create_dir_all(accounts.join("work")).unwrap();
-    app.ai.state_dir = Some(state);
+    app.state_dir = Some(state);
     for target in [accounts.clone(), accounts.join("work")] {
         let before = root_paths(&app);
         set_input_and_enter(&mut app, &format!("/ws open {}", target.display()));
@@ -1478,7 +1478,7 @@ fn ai_account_completion_is_local_only() {
     let state = tempfile::tempdir().unwrap();
     crate::ai::accounts::create(state.path(), "claude", "work").unwrap();
     let (mut app, _) = test_app(d.path());
-    app.ai.state_dir = Some(state.path().to_path_buf());
+    app.state_dir = Some(state.path().to_path_buf());
     let ssh = app.places.test_add("bob@devbox");
     app.places.last = ssh;
     assert_eq!(app.active_place(), ssh);

@@ -117,6 +117,8 @@ const LOCAL_STATE: &[&str] = &[
     "ai/auto_clear.rs",
     "ssh/",
     "monitor.rs",
+    // The system zone file read for local clock times (`TZ`, `/etc/localtime`).
+    "time.rs",
     "place.rs",
     // The process-group watchdog and the `orch-shim` supervisor of the children Disk Cleanup
     // starts on this machine; reached only from a cleanup pass, which never runs for a remote
@@ -275,7 +277,6 @@ const MARKED: &[(&str, &str, usize)] = &[
     ("remote/lifecycle.rs", "own-place", 1),
     // S13c: the folders a place reconnects to on its own server.
     ("remote/mod.rs", "own-place", 1),
-    ("ui/ai_changes.rs", "local-state", 1),
     ("workspace.rs", "guarded", 5),
     // S13c: a workspace file and `/ws open`'s path read as a `LocalPath`.
     ("workspace.rs", "local", 3),

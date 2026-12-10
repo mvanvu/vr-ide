@@ -205,7 +205,7 @@ fn ai_picker() {
     let mut app = panel_app(3);
     let state = tempfile::tempdir().unwrap();
     crate::ai::accounts::create(state.path(), "claude", "work").unwrap();
-    app.ai.state_dir = Some(state.path().to_path_buf());
+    app.state_dir = Some(state.path().to_path_buf());
     let picker = Picker::build(
         &app,
         PathBuf::from(ROOT),
@@ -258,7 +258,7 @@ fn ai_account_screens() {
     let state = tempfile::tempdir().unwrap();
     crate::ai::accounts::create(state.path(), "claude", "work").unwrap();
     crate::ai::accounts::create(state.path(), "claude", "old-team").unwrap();
-    app.ai.state_dir = Some(state.path().to_path_buf());
+    app.state_dir = Some(state.path().to_path_buf());
     let mut picker = Picker::build(&app, PathBuf::from(ROOT), None, Some(0));
     picker.selected = picker
         .rows
@@ -289,7 +289,7 @@ fn ai_account_screens() {
     assert!(text.contains("   use a-z 0-9 - _ only"), "{text}");
     press(&mut app, KeyCode::Esc);
     // Remove: the question, with a path that does not depend on the temp folder.
-    app.ai.state_dir = Some(PathBuf::from("/home/user/.local/state/vr-ide"));
+    app.state_dir = Some(PathBuf::from("/home/user/.local/state/vr-ide"));
     let p = app.ai.picker.as_mut().unwrap();
     p.selected = p
         .rows
@@ -924,7 +924,7 @@ fn menu_app(state: &Path) -> App {
             crate::ai::accounts::create(state, tool, name).unwrap();
         }
     }
-    app.ai.state_dir = Some(state.to_path_buf());
+    app.state_dir = Some(state.to_path_buf());
     app.ai.sessions[1].usage = usage(63.0, Some(41.0));
     app.ai
         .account_usage
@@ -934,7 +934,7 @@ fn menu_app(state: &Path) -> App {
         "claude/personal".to_string(),
         crate::ai::limits::AccountState {
             works: true,
-            limited_until: Some(crate::ai::usage::now_secs() + 3600),
+            limited_until: Some(crate::time::now_secs() + 3600),
             sticky: false,
             guessed: true,
             ..Default::default()
@@ -1008,7 +1008,7 @@ fn ai_tab_menu_account_usage_reads_the_language_in_use() {
 fn ai_tab_menu_usage_has_reset_times() {
     let state = tempfile::tempdir().unwrap();
     let mut app = menu_app(state.path());
-    let now = crate::ai::usage::now_secs();
+    let now = crate::time::now_secs();
     let (five, week) = (now + 2 * 3600, now + 3 * 86_400);
     let u = app.ai.sessions[1].usage.as_mut().unwrap();
     u.five_hour.as_mut().unwrap().resets_at = Some(five);
@@ -1017,7 +1017,7 @@ fn ai_tab_menu_usage_has_reset_times() {
     right_click_tab(&mut app, 1);
     let t = draw(&mut app, 120, 40);
     let rows = menu_rows(&app, &t);
-    let zone = crate::ai::limits::Zone::local();
+    let zone = crate::time::Zone::local();
     let clock = |at| crate::ai::usage::reset_clock(at, now, zone);
     assert_eq!(rows[0], format!("5-hour 63% (resets {})", clock(five)));
     assert_eq!(rows[1], format!("weekly 41% (resets {})", clock(week)));
@@ -1345,7 +1345,7 @@ fn a_reset_window_never_shows_its_stale_percent() {
     use crate::ai::usage::{Usage, Window};
     let state = tempfile::tempdir().unwrap();
     let mut app = menu_app(state.path());
-    let now = crate::ai::usage::now_secs();
+    let now = crate::time::now_secs();
     let used_up = |five: i64, week: i64| Usage {
         five_hour: Some(Window {
             used_percentage: 100.0,

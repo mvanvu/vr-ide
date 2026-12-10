@@ -256,6 +256,9 @@ pub struct App {
     recent_writer: Option<crate::recent_files::RecentWriter>,
     /// The folder of settings.toml and keymap.toml (`/config`, `/keymap`); None in tests.
     pub config_dir: Option<PathBuf>,
+    /// vr-ide's own state folder (`accounts/`, `cleanup/`, session and recent files); `None`: no
+    /// state is read or written (tests that do not set one never touch the real state folder).
+    pub state_dir: Option<PathBuf>,
     /// The integrated terminal panel (M5); no terminal runs until the user opens one (AC-1).
     pub terminal: commands::terminal::TerminalPanel,
     /// The AI panel (D7); no agent runs until the user starts one.
@@ -407,6 +410,7 @@ impl App {
             recent_files_file: None,
             recent_writer: None,
             config_dir: None,
+            state_dir: None,
             terminal,
             ai: crate::ai::AiPanel::new(settings_ai_width),
             ssh: Default::default(),
@@ -485,7 +489,7 @@ impl App {
         app.ssh = commands::ssh::SshState::load(&state);
         // Read only: a recent remote row connects when the user picks it (SEC-R17, D36 Q3).
         app.remote_ui.load(&state);
-        app.ai.state_dir = Some(state.clone());
+        app.state_dir = Some(state.clone());
         // AC-2, D1: each tool's shared history folder, from vr-ide's own environment.
         crate::ai::history::configure(
             &mut app.ai,

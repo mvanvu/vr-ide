@@ -77,9 +77,9 @@ use std::time::{Duration, Instant};
 use serde_json::{Map, Value};
 
 use super::accounts;
-use super::usage::{self, Usage, Window, civil_from_days, days_from_civil};
+use super::usage::{self, Usage, Window};
 use crate::app::App;
-use crate::ui::ai_changes::parse_tzif;
+use crate::time::{Zone, civil_from_days, days_from_civil};
 
 pub const STATE_FILE: &str = "ai-account-state";
 pub const STATE_LOCK: &str = "ai-account-state.lock";
@@ -104,8 +104,6 @@ const WRAP_SLACK: usize = 4;
 const PAST_GRACE: i64 = 3600;
 /// Characters of the user's latest input kept to tell an echo of it from the tool's message.
 pub(crate) const TYPED_MAX: usize = 2048;
-/// A zone file larger than this is not one.
-const ZONE_MAX: u64 = 256 * 1024;
 
 /// The tool showed its limit message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -587,7 +585,7 @@ pub fn limit_hit(tool: &str, screen: &str) -> Option<LimitHit> {
     let rows: Vec<&str> = screen.lines().collect();
     // The width is not known: no row is taken for a wrap of the one above.
     let cols = usize::MAX;
-    limit_hit_at(tool, &rows, cols, usage::now_secs(), Zone::local())
+    limit_hit_at(tool, &rows, cols, crate::time::now_secs(), Zone::local())
 }
 
 /// The matcher on one message (no screen around it): `text`, trimmed, is wholly one of the
@@ -736,144 +734,6 @@ fn typed_has(typed: &str, text: &str) -> bool {
     let words = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
     let text = words(text);
     !text.is_empty() && words(typed).contains(&text)
-}
-
-// ---- time zone ------------------------------------------------------------------------------------
-
-/// The zone local times are read in.
-#[derive(Debug, Clone, Default)]
-pub struct Zone {
-    /// Its name as the tools print it (`Europe/Berlin`), when known.
-    pub name: Option<String>,
-    /// (transition time, offset after it), oldest first; empty is UTC.
-    offsets: Vec<(i64, i64)>,
-    /// The zone was read: without it no local time on screen is believed.
-    pub known: bool,
-}
-
-impl Zone {
-    pub fn fixed(name: &str, offset: i64) -> Zone {
-        Zone::with_offsets(name, vec![(i64::MIN, offset)])
-    }
-
-    pub fn with_offsets(name: &str, offsets: Vec<(i64, i64)>) -> Zone {
-        Zone {
-            name: Some(name.to_string()),
-            offsets,
-            known: true,
-        }
-    }
-
-    fn utc() -> Zone {
-        Zone::fixed("UTC", 0)
-    }
-
-    pub fn unknown() -> Zone {
-        Zone::default()
-    }
-
-    /// The zone vr-ide runs in (`TZ`, else `/etc/localtime`), read once; UTC under test.
-    pub fn local() -> &'static Zone {
-        static LOCAL: std::sync::OnceLock<Zone> = std::sync::OnceLock::new();
-        LOCAL.get_or_init(|| {
-            if cfg!(test) {
-                return Zone::utc();
-            }
-            load_zone(std::env::var("TZ").ok().as_deref(), Path::new("/"))
-        })
-    }
-
-    /// Seconds east of UTC at the instant `utc`.
-    pub fn offset(&self, utc: i64) -> i64 {
-        self.offsets
-            .iter()
-            .rev()
-            .find(|(at, _)| *at <= utc)
-            .or(self.offsets.first())
-            .map_or(0, |(_, off)| *off)
-    }
-
-    /// The instant a local wall time names, with the offset in force then (summer time).
-    fn to_utc(&self, local: i64) -> i64 {
-        let guess = local - self.offset(local);
-        local - self.offset(guess)
-    }
-
-    /// `shown` (a zone printed beside a time) is this zone.
-    pub fn is(&self, shown: &str) -> bool {
-        let norm = |n: &str| {
-            let n = n.strip_prefix("Etc/").unwrap_or(n);
-            match n {
-                "UCT" | "Universal" | "Zulu" => "UTC".to_string(),
-                n => n.to_string(),
-            }
-        };
-        self.name.as_deref().is_some_and(|n| norm(n) == norm(shown))
-    }
-}
-
-/// A zone name that may name a file under the zoneinfo folder: no absolute path, no `..`, no
-/// POSIX rule string.
-fn valid_zone_name(name: &str) -> bool {
-    name.len() <= 64
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"/_-+".contains(&b))
-        && name
-            .split('/')
-            .all(|c| !c.is_empty() && !c.starts_with('.'))
-}
-
-/// The zone the C library would use with `TZ` = `tz`, files read under `root`.
-fn load_zone(tz: Option<&str>, root: &Path) -> Zone {
-    let read = |p: &Path| -> Option<Vec<(i64, i64)>> {
-        let file = std::fs::File::open(p).ok()?;
-        if !file.metadata().ok()?.is_file() {
-            return None;
-        }
-        let mut bytes = Vec::new();
-        file.take(ZONE_MAX).read_to_end(&mut bytes).ok()?;
-        parse_tzif(&bytes)
-    };
-    let zoneinfo = root.join("usr/share/zoneinfo");
-    match tz.map(|t| t.strip_prefix(':').unwrap_or(t)) {
-        Some("") => Zone::utc(),
-        Some(name) if valid_zone_name(name) => match read(&zoneinfo.join(name)) {
-            Some(offsets) => Zone::with_offsets(name, offsets),
-            None => Zone::unknown(),
-        },
-        Some(_) => Zone::unknown(),
-        None => {
-            let link = root.join("etc/localtime");
-            if link.symlink_metadata().is_err() {
-                // No zone file: the C library runs in UTC.
-                return Zone::utc();
-            }
-            let Some(offsets) = read(&link) else {
-                return Zone::unknown();
-            };
-            let from_link = std::fs::read_link(&link).ok().and_then(|t| {
-                let t = t.to_str()?;
-                let (_, name) = t.split_once("zoneinfo/")?;
-                let name = name
-                    .strip_prefix("posix/")
-                    .or_else(|| name.strip_prefix("right/"))
-                    .unwrap_or(name);
-                Some(name.to_string())
-            });
-            let name = from_link
-                .or_else(|| {
-                    let text = std::fs::read_to_string(root.join("etc/timezone")).ok()?;
-                    Some(text.trim().to_string())
-                })
-                .filter(|n| valid_zone_name(n));
-            Zone {
-                name,
-                offsets,
-                known: true,
-            }
-        }
-    }
 }
 
 // ---- reset times ----------------------------------------------------------------------------------
@@ -1123,7 +983,7 @@ fn read_strict(state: &Path, now: i64) -> io::Result<BTreeMap<String, AccountSta
 
 /// What every window knows of the accounts; empty when unreadable.
 pub fn load_state(state: &Path) -> BTreeMap<String, AccountState> {
-    read_strict(state, usage::now_secs()).unwrap_or_default()
+    read_strict(state, crate::time::now_secs()).unwrap_or_default()
 }
 
 /// Held while the state is read, changed and written.
@@ -1196,7 +1056,7 @@ fn write(state: &Path, _lock: &StateLock, map: &BTreeMap<String, AccountState>) 
 pub fn save_state(state: &Path, map: &BTreeMap<String, AccountState>) -> io::Result<()> {
     let lock = lock(state)?;
     let mut map = map.clone();
-    clean(&mut map, usage::now_secs());
+    clean(&mut map, crate::time::now_secs());
     write(state, &lock, &map)
 }
 
@@ -1208,7 +1068,7 @@ pub fn update_state(
     f: impl FnOnce(&mut BTreeMap<String, AccountState>),
 ) -> io::Result<bool> {
     let lock = lock(state)?;
-    let now = usage::now_secs();
+    let now = crate::time::now_secs();
     let mut map = read_strict(state, now)?;
     let before = map.clone();
     f(&mut map);
@@ -1277,7 +1137,7 @@ impl Writes {
         for (key, r) in &self.unsaved {
             r.apply(&mut m, key);
         }
-        clean(&mut m, usage::now_secs());
+        clean(&mut m, crate::time::now_secs());
         m
     }
 
@@ -1548,7 +1408,7 @@ struct Seen {
 /// with its time. True when a notice was shown.
 pub(crate) fn check(app: &mut App, now: Instant) -> bool {
     // Records kept while the lock was busy land once the back-off is over (D90).
-    if let Some(state) = app.ai.state_dir.as_deref() {
+    if let Some(state) = app.state_dir.as_deref() {
         app.ai.state_writes.flush(state);
     }
     // Each session by its own place (S8b): one of an SSH workspace beside this local window uses
@@ -1605,7 +1465,7 @@ pub(crate) fn check(app: &mut App, now: Instant) -> bool {
         let screen = Screen::new(&rows, grid.cols);
         let typed = &s.limit_watch.typed_text;
         // What the user typed, echoed back, is never the tool's message (QC F1).
-        let secs = usage::now_secs();
+        let secs = crate::time::now_secs();
         let own = find_limit_at(kind, &screen, secs, Zone::local())
             .filter(|(_, text, _)| !typed_has(typed, text));
         let row = own.as_ref().map(|(_, _, row)| *row);
@@ -1648,7 +1508,7 @@ pub(crate) fn check(app: &mut App, now: Instant) -> bool {
 }
 
 fn act(app: &mut App, i: usize, found: Seen, now: Instant) -> bool {
-    let state = app.ai.state_dir.clone();
+    let state = app.state_dir.clone();
     let s = &mut app.ai.sessions[i];
     let key = state_key(&s.tool, s.account.as_deref());
     // A run whose own validated report carried an id works, whatever its screen shows.
@@ -1680,7 +1540,7 @@ fn act(app: &mut App, i: usize, found: Seen, now: Instant) -> bool {
     s.limit_seen = true;
     s.limit_watch.typed = false;
     s.limit_watch.clear_checked = false;
-    let secs = usage::now_secs();
+    let secs = crate::time::now_secs();
     let resets = hit
         .resets_at
         .or_else(|| report_reset(s.usage.as_ref(), secs));
@@ -1753,7 +1613,7 @@ pub fn forget(state: &Path, name: &str) -> io::Result<bool> {
 /// ([`state_key`]): [`AccountState::login`], [`AccountState::usage`] with its `as_of`, and the
 /// limit.
 pub(crate) fn known(app: &App) -> BTreeMap<String, AccountState> {
-    app.ai
+    app
         .state_dir
         .as_deref()
         .map(|state| app.ai.state_writes.load(state))
@@ -1768,7 +1628,7 @@ pub(crate) fn known(app: &App) -> BTreeMap<String, AccountState> {
 /// The report is the session's own ([`super::AiSession::own_report`]), not a record of another
 /// session it shows, which is that session's to write.
 pub(crate) fn on_report(app: &mut App, i: usize) {
-    let Some(state) = app.ai.state_dir.clone() else {
+    let Some(state) = app.state_dir.clone() else {
         return;
     };
     let s = &mut app.ai.sessions[i];
@@ -1782,8 +1642,8 @@ pub(crate) fn on_report(app: &mut App, i: usize) {
     s.limit_watch.works_marked |= u.session_id.is_some();
     let works = u.session_id.is_some() && !s.limit_watch.works_saved;
     let clear =
-        !s.limit_seen && !s.limit_watch.clear_checked && below_full(&u.at(usage::now_secs()));
-    let last = LastUsage::of(u, usage::now_secs());
+        !s.limit_seen && !s.limit_watch.clear_checked && below_full(&u.at(crate::time::now_secs()));
+    let last = LastUsage::of(u, crate::time::now_secs());
     let windows = last.map(|l| {
         [l.five_hour, l.seven_day]
             .map(|w| w.map(|w| (usage::shown(w.used_percentage), w.resets_at)))
@@ -1825,7 +1685,7 @@ mod message_tests {
     #[test]
     fn message_limit_matches_only_the_whole_message() {
         // 2025-11-30 12:00 UTC; the recorded fixture's text resets at 3pm UTC that day.
-        let now = crate::ai::usage::days_from_civil(2025, 11, 30) * 86_400 + 12 * 3600;
+        let now = crate::time::days_from_civil(2025, 11, 30) * 86_400 + 12 * 3600;
         let utc = Zone::fixed("UTC", 0);
         let hit = message_limit(
             "claude",

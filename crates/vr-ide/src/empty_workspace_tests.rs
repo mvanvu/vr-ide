@@ -356,7 +356,7 @@ fn a_pick_at_or_under_the_accounts_folder_is_refused() {
     std::fs::create_dir_all(accounts.join("work")).unwrap();
     for target in [accounts.clone(), accounts.join("work")] {
         let mut app = empty_app();
-        app.ai.state_dir = Some(state.clone());
+        app.state_dir = Some(state.clone());
         press(&mut app, KeyCode::F(1), KeyModifiers::SHIFT);
         app.handle_paste(&target.display().to_string());
         press(&mut app, KeyCode::Char('o'), KeyModifiers::CONTROL);

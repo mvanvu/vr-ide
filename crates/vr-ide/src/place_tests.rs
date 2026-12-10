@@ -200,7 +200,6 @@ fn place_far_caller_guards_hold_in_a_remote_window() {
     assert!(notices(&app).contains(&refused("Opening a recent workspace")));
 
     let state = app
-        .ai
         .state_dir
         .clone()
         .unwrap_or_else(vr_config::state_dir);

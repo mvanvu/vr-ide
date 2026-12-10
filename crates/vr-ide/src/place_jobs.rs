@@ -645,7 +645,7 @@ fn ask_outside(app: &mut App, place: PlaceId, path: &Path, target: &[u8]) {
     if target.is_empty() {
         target = "?".to_string();
     }
-    let host = crate::ai::remote::host(app, place);
+    let host = crate::remote::host(app, place);
     let message = app.tf(
         "rfile.outside_ask",
         &[

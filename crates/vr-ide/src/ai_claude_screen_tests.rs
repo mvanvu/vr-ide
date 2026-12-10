@@ -561,7 +561,7 @@ fn restart_app() -> (tempfile::TempDir, App) {
     let (d, mut app) = ai_app();
     let state = d.path().join(".state");
     std::fs::create_dir(&state).unwrap();
-    app.ai.state_dir = Some(state);
+    app.state_dir = Some(state);
     let helper = script(&d.path().join(".bin"), "helper", "#!/bin/sh\nexit 0\n");
     app.ai.usage_exe = Some(helper);
     (d, app)
