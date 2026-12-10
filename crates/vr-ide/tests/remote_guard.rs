@@ -4163,7 +4163,7 @@ fn remote_guard_skips_a_queued_test_thread() {
                     std::thread::sleep(Duration::from_millis(late));
                     drop(serial());
                 });
-            lock(&queued).extend(t.ok());
+            lock(&queued).push(t.expect("spawn a queued test thread"));
         }));
     }
     let next = sweep.step("next", None, &|_| {});
