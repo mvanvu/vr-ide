@@ -299,28 +299,84 @@ fn children() -> Vec<(String, String)> {
 /// [`children`] read from `tasks` (a `/proc/<pid>/task` folder). Fails closed: a kernel without
 /// the `children` files (CONFIG_PROC_CHILDREN) panics instead of reporting no child.
 fn children_at(tasks: &Path) -> Vec<(String, String)> {
-    let mut out = Vec::new();
+    children_within(tasks, ANSWER)
+}
+
+/// [`children_at`], waiting up to `exec_wait` (one bound for the whole read) for each child that
+/// is still between fork and exec ([`not_execed`]). The in-process server's programs are this
+/// process's children, and until such a child execs it shows this process's own command line and
+/// folder (the server's start folder is entered in the child just before exec), so a program
+/// meant to run beneath the server root would be judged as this binary in this folder. A child
+/// that has not exec'd at the bound is reported as it stands (fail closed: this binary is no
+/// allowed program, and this folder is no server folder).
+///
+/// A running child inside its exec shows no command line at all for a moment (the kernel shows
+/// none until the new image's arguments are set up): it is read again too, and one still
+/// without a command line at the bound is reported by its program file, never as an empty
+/// command line (which the checks skip as an exited child). Every `children` file is read
+/// before any wait: a child whose starting thread ends moves to another thread's file, and a
+/// read spread over a wait could miss it.
+fn children_within(tasks: &Path, exec_wait: Duration) -> Vec<(String, String)> {
+    let until = Instant::now() + exec_wait;
     let list = std::fs::read_dir(tasks)
         .unwrap_or_else(|e| panic!("children: cannot list {}: {e}", tasks.display()));
+    let mut pids = Vec::new();
     for t in list.flatten() {
         let file = t.path().join("children");
-        let pids = match std::fs::read_to_string(&file) {
-            Ok(s) => s,
+        match std::fs::read_to_string(&file) {
+            Ok(s) => pids.extend(s.split_whitespace().map(str::to_string)),
             // The thread ended between the listing and the read.
             Err(_) if !t.path().exists() => continue,
             Err(e) => panic!("children: cannot read {}: {e}", file.display()),
-        };
-        for pid in pids.split_whitespace() {
-            let cmd = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
-            let argv: Vec<String> = cmd
-                .split(|b| *b == 0)
-                .filter(|a| !a.is_empty())
-                .map(|a| String::from_utf8_lossy(a).into_owned())
-                .collect();
-            out.push((pid.to_string(), argv.join(" ")));
         }
     }
+    let argv_of = |cmd: &[u8]| -> String {
+        let argv: Vec<String> = cmd
+            .split(|b| *b == 0)
+            .filter(|a| !a.is_empty())
+            .map(|a| String::from_utf8_lossy(a).into_owned())
+            .collect();
+        argv.join(" ")
+    };
+    let mut out = Vec::new();
+    for pid in pids {
+        let read = || std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+        let unsettled =
+            |cmd: &[u8]| not_execed(&pid, cmd) || (argv_of(cmd).is_empty() && !exited(&pid));
+        let mut cmd = read();
+        while unsettled(&cmd) && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(1));
+            cmd = read();
+        }
+        let mut argv = argv_of(&cmd);
+        if argv.is_empty() && !exited(&pid) {
+            argv = match std::fs::read_link(format!("/proc/{pid}/exe")) {
+                Ok(exe) => exe.display().to_string(),
+                Err(_) => format!("(a program without a command line, pid {pid})"),
+            };
+        }
+        out.push((pid, argv));
+    }
     out
+}
+
+/// The child `pid`, whose command line reads `cmd`, has not exec'd yet: it runs this binary's
+/// image (`/proc/<pid>/exe` is this binary's file) with this process's own command line, as a
+/// forked child does until its exec. A child that exits instead has an empty command line.
+fn not_execed(pid: &str, cmd: &[u8]) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    static OWN: OnceLock<Vec<u8>> = OnceLock::new();
+    let own = OWN.get_or_init(|| std::fs::read("/proc/self/cmdline").unwrap_or_default());
+    if cmd.is_empty() || cmd != own.as_slice() {
+        return false;
+    }
+    let file = |p: &str| std::fs::metadata(p).map(|m| (m.dev(), m.ino()));
+    match (file("/proc/self/exe"), file(&format!("/proc/{pid}/exe"))) {
+        (Ok(me), Ok(kid)) => me == kid,
+        // Gone meanwhile (the next read finds no command line) or unreadable: read it again;
+        // at the bound the caller reports it as it stands.
+        _ => true,
+    }
 }
 
 /// The child `pid` has ended: reaped (gone) or a zombie (its spy line, if any, is written).
@@ -332,6 +388,29 @@ fn exited(pid: &str) -> bool {
             .rsplit_once(") ")
             .is_some_and(|(_, rest)| rest.starts_with(['Z', 'X'])),
     }
+}
+
+/// Process `pid`'s run state (`/proc/<pid>/stat`), its wait channel and its blocked, ignored and
+/// pending signal masks, for a report.
+fn run_state(pid: &str) -> String {
+    let read = |f: &str| std::fs::read_to_string(format!("/proc/{pid}/{f}")).unwrap_or_default();
+    let stat = read("stat");
+    let state = stat
+        .rsplit_once(") ")
+        .map_or("?", |(_, rest)| &rest[..1.min(rest.len())]);
+    let status = read("status");
+    let masks: Vec<&str> = (status.lines())
+        .filter(|l| {
+            ["SigPnd", "ShdPnd", "SigBlk", "SigIgn"]
+                .iter()
+                .any(|k| l.starts_with(k))
+        })
+        .map(|l| l.split_whitespace().last().unwrap_or(""))
+        .collect();
+    format!(
+        "state {state} wchan {} sig pnd/shd/blk/ign {masks:?}",
+        read("wchan")
+    )
 }
 
 /// The `comm` of the process or thread folder `dir` (empty when it cannot be read).
@@ -1328,6 +1407,19 @@ impl<'a> Sweep<'a> {
         for p in pids.iter().filter(|p| !old_pids.contains(*p)) {
             let comm = comm_at(&format!("/proc/{p}"));
             wrong.push(format!("{label}: left running past the bound: {comm}/{p}"));
+        }
+        if !wrong.is_empty() {
+            // The server's own programs at this moment (no window runs): a kept session's
+            // program that never got its signal, ignores it, or is held in the kernel reads
+            // differently here.
+            for (pid, argv) in children() {
+                if !argv.is_empty() && !exited(&pid) && self.m.on_server(&cwd_of(&pid)) {
+                    wrong.push(format!(
+                        "{label}: (context) a server program still running: pid {pid} {}: {argv}",
+                        run_state(&pid)
+                    ));
+                }
+            }
         }
         self.outlived_threads
             .borrow_mut()
@@ -4102,6 +4194,95 @@ fn remote_guard_children_check_fails_closed_without_proc_children() {
     let tasks = tempfile::tempdir().unwrap();
     std::fs::create_dir(tasks.path().join("1")).unwrap();
     children_at(tasks.path());
+}
+
+/// A child caught between fork and exec still shows this binary's command line and folder: the
+/// child list waits for its exec and reports the program it then runs, and reports one that has
+/// not exec'd at the bound as it stands (fail closed). A running child without a command line
+/// (as one inside its exec reads) is waited for too, then reported by its program file.
+#[test]
+fn remote_guard_children_wait_for_a_forked_child_to_exec() {
+    use std::io::{Read, Write};
+    use std::os::unix::process::CommandExt;
+    let _g = lock(&LOCK);
+    let sleep = ["/bin/sleep", "/usr/bin/sleep"]
+        .into_iter()
+        .find(|p| Path::new(p).exists())
+        .expect("sleep");
+    let own = String::from_utf8_lossy(&std::fs::read("/proc/self/cmdline").unwrap())
+        .split('\0')
+        .filter(|a| !a.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let tasks = Path::new("/proc/self/task");
+    // A child that sends its pid, then waits `hold` in the forked child before its exec. The pid
+    // comes from the child itself, so no other child of this process is taken for it. `spawn`
+    // returns after the exec, so it runs on a thread while the test reads the child list.
+    let start = |hold: Duration| {
+        let (mut from_kid, to_test) = std::io::pipe().unwrap();
+        let spawner = std::thread::spawn(move || {
+            let mut c = std::process::Command::new(sleep);
+            c.arg("30");
+            // SAFETY: only getpid, one write to a pipe and nanosleep run in the forked child;
+            // nothing is allocated.
+            unsafe {
+                c.pre_exec(move || {
+                    (&to_test).write_all(&std::process::id().to_le_bytes())?;
+                    std::thread::sleep(hold);
+                    Ok(())
+                });
+            }
+            c.spawn().unwrap()
+        });
+        let mut pid = [0u8; 4];
+        from_kid
+            .read_exact(&mut pid)
+            .expect("the forked child sends its pid");
+        (u32::from_le_bytes(pid).to_string(), spawner)
+    };
+    let argv_of = |list: Vec<(String, String)>, pid: &str| {
+        list.into_iter()
+            .find(|(p, _)| p == pid)
+            .map(|(_, a)| a)
+            .unwrap_or_default()
+    };
+    let end = |spawner: std::thread::JoinHandle<std::process::Child>| {
+        let mut kid = spawner.join().unwrap();
+        let _ = kid.kill();
+        let _ = kid.wait();
+    };
+
+    let (pid, spawner) = start(Duration::from_millis(500));
+    let execed = argv_of(children_at(tasks), &pid);
+    end(spawner);
+    assert_eq!(execed, format!("{sleep} 30"), "read after its exec");
+
+    let (pid, spawner) = start(Duration::from_secs(2));
+    let stuck = argv_of(children_within(tasks, Duration::from_millis(100)), &pid);
+    end(spawner);
+    assert_eq!(stuck, own, "reported as it stands at the bound");
+
+    // A running shell whose only argument is empty has no command line to show, as a child
+    // inside its exec reads; stdin stays open, so it keeps running.
+    let mut shell = std::process::Command::new("/bin/sh")
+        .arg0("")
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let pid = shell.id().to_string();
+    let wait = Duration::from_millis(100);
+    let t0 = Instant::now();
+    let unnamed = argv_of(children_within(tasks, wait), &pid);
+    let took = t0.elapsed();
+    let _ = shell.kill();
+    let _ = shell.wait();
+    let file = std::fs::canonicalize("/bin/sh").unwrap();
+    assert_eq!(
+        unnamed,
+        file.display().to_string(),
+        "named by its program file"
+    );
+    assert!(took >= wait, "read again until the bound: {took:?}");
 }
 
 /// Spies started at once write whole lines: one per spawn, each with its own folder, so no
