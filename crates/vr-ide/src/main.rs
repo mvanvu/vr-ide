@@ -142,8 +142,8 @@ fn main() -> Result<()> {
         }
     }
     // The display connection comes before the session lock and restore: a display that does
-    // not answer (a stale DISPLAY under ssh or tmux) is a start error before any terminal or
-    // saved AI conversation is resumed, so the terminal UI that takes over resumes them once.
+    // not answer (a stale DISPLAY under ssh or tmux) is a start error before any terminal is
+    // restored, so the terminal UI that takes over restores them once.
     #[cfg(feature = "window")]
     let mut display = None;
     #[cfg(feature = "window")]
@@ -166,14 +166,6 @@ fn main() -> Result<()> {
     // D-WS2-47: the ai-dev-team data of older versions goes when nothing uses it, on its own
     // thread (it reads /proc); its notice is shown once the app is up and it has answered.
     let team_data = vr_ide::team_data::start(vr_config::state_dir());
-    // A5: a launch without a terminal (the desktop icon) has the session's PATH; the login
-    // shell's is read meanwhile, for the agents. A terminal launch, the window process it
-    // detached included (W1 detaches only from a terminal), keeps the terminal's PATH.
-    let login_path = vr_ide::ai::spawn::LoginPath::for_launch(
-        detach::is_child() || detach::on_terminal(),
-        std::env::var_os("SHELL"),
-        session::home_dir(),
-    );
 
     let cli::Launch {
         workspace,
@@ -198,7 +190,6 @@ fn main() -> Result<()> {
         clipboard::system()
     };
     let (mut app, warnings) = App::load_workspace(workspace, clipboard);
-    app.ai.login_path = login_path;
     if !window {
         enter_terminal(&app)?;
     }
@@ -210,8 +201,6 @@ fn main() -> Result<()> {
     app.start_watcher();
     if let Some(restore) = restore {
         session::restore(&mut app, restore);
-        // After the roots: a saved agent reopens only in one of them.
-        vr_ide::ai::restore::from_session(&mut app);
     }
     for file in &open_files {
         if let Err(e) = app.open_path(file) {

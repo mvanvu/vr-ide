@@ -166,7 +166,6 @@ pub fn exit_with(
     // A connect in progress ends with the window; its login goes to the panel to be reaped.
     crate::remote::shutdown(app);
     crate::commands::terminal::shutdown(app);
-    crate::ai::shutdown(app);
     // A git read stuck on a slow disk must not outlive vr-ide (SEC-1).
     crate::git::shutdown(app);
     // After the recovery write: printing can block on a full stderr. A closed or hung-up
@@ -208,12 +207,7 @@ pub(crate) fn poll_interval(app: &App) -> Duration {
         .tabs
         .iter()
         .any(|t| t.status() == vr_term::TermStatus::Running);
-    let agents = app
-        .ai
-        .sessions
-        .iter()
-        .any(|s| s.tab.status() == vr_term::TermStatus::Running);
-    if (app.terminal.visible && running) || (app.ai.visible && agents) || crate::remote::busy(app) {
+    if (app.terminal.visible && running) || crate::remote::busy(app) {
         TERMINAL_POLL
     } else {
         POLL
@@ -263,7 +257,7 @@ fn set_title(frontend: &mut impl Frontend, last: &mut Option<String>, app: &App)
 }
 
 /// What one pass of the loop does before it draws: watcher, index, search and workspace jobs,
-/// timers, highlighters, terminal output, AI usage reports. Sets `app.dirty` when something must
+/// timers, highlighters, terminal output. Sets `app.dirty` when something must
 /// be redrawn. Public for the same-path guard sweep (tests/remote_guard.rs), which runs exactly
 /// this pass while its steps settle.
 pub fn background_pass(app: &mut App, now: Instant) {
@@ -286,19 +280,10 @@ pub fn background_pass(app: &mut App, now: Instant) {
     }
     // A terminal printed, changed its title or exited since the last pass.
     if app.terminal.take_wake() {
-        // Terminals and AI sessions share the wake flag (one PTY machinery).
         let terminals = crate::commands::terminal::refresh(app);
-        if crate::ai::refresh(app) || terminals {
+        if terminals {
             app.dirty = true;
         }
-    }
-    // An open picker reads its tools again once the login shell's PATH is known or a server answered.
-    if crate::ai::picker::sync(app, now) {
-        app.dirty = true;
-    }
-    // A login shell PATH that could not be read is said once (A5).
-    if crate::ai::login_path_notice(app) {
-        app.dirty = true;
     }
     // The start's removal of older versions' team data answered (D-WS2-47).
     if crate::team_data::tick(app) {
@@ -346,20 +331,7 @@ fn handle_event(app: &mut App, event: Event) {
     }
 }
 
-/// The attention marks of AI sessions (`ai::attention::mark`), as (session serial, mark order).
-fn attention_marks(app: &App) -> Vec<(u64, u64)> {
-    app.ai
-        .sessions
-        .iter()
-        .filter_map(|s| s.attention.map(|order| (s.serial, order)))
-        .collect()
-}
 
-/// A mark in `after` that `before` did not have: a session asked for the user. Counting would
-/// miss a mark cleared and another one added in the same pass.
-fn new_mark(before: &[(u64, u64)], after: &[(u64, u64)]) -> bool {
-    after.iter().any(|m| !before.contains(m))
-}
 
 /// One turn of any frontend's loop: handles `events` in order (the ones after a quit are left
 /// unread, `events` is consumed lazily), runs the background pass at `now`, draws when something
@@ -384,11 +356,7 @@ where
             break;
         }
     }
-    let marked = attention_marks(app);
     background_pass(app, now);
-    if new_mark(&marked, &attention_marks(app)) {
-        frontend.request_attention();
-    }
     if app.dirty {
         draw_frame(terminal, app, &recovery::GLOBAL, ui::render)?;
         set_cursor_shape(frontend, &mut state.cursor, cursor_style(app));
@@ -822,15 +790,4 @@ mod tests {
         assert_eq!(f.attention, 0);
     }
 
-    /// One mark cleared and another added in the same pass still asks for attention; marks
-    /// only cleared, or unchanged, do not.
-    #[test]
-    fn a_new_mark_is_seen_even_when_another_was_cleared() {
-        assert!(new_mark(&[(1, 0)], &[(2, 0)]), "cleared one, added one");
-        assert!(new_mark(&[], &[(1, 0)]));
-        assert!(new_mark(&[(1, 0)], &[(1, 0), (2, 1)]));
-        assert!(!new_mark(&[(1, 0), (2, 1)], &[(2, 1)]), "only cleared");
-        assert!(!new_mark(&[(1, 0)], &[(1, 0)]), "unchanged");
-        assert!(!new_mark(&[], &[]));
-    }
 }

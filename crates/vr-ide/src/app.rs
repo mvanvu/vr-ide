@@ -40,8 +40,6 @@ pub enum Focus {
     Search,
     /// The integrated terminal panel (M5): every key but the `[terminal]` ones goes to it (D8).
     Terminal,
-    /// The AI panel (D7): every key but the `[ai]` ones goes to the session (or the picker).
-    Ai,
 }
 
 impl Focus {
@@ -55,7 +53,6 @@ impl Focus {
             Focus::Palette => Context::Palette,
             Focus::Search => Context::Global,
             Focus::Terminal => Context::Terminal,
-            Focus::Ai => Context::Ai,
         }
     }
 }
@@ -263,8 +260,6 @@ pub struct App {
     pub state_dir: Option<PathBuf>,
     /// The integrated terminal panel (M5); no terminal runs until the user opens one (AC-1).
     pub terminal: commands::terminal::TerminalPanel,
-    /// The AI panel (D7); no agent runs until the user starts one.
-    pub ai: crate::ai::AiPanel,
     /// SSH sessions (FR-25): the recent targets and the session being started.
     pub ssh: commands::ssh::SshState,
     /// Branch and missing mark of each root for the welcome screen (W-2), read with the
@@ -355,7 +350,6 @@ impl App {
         );
         terminal.position = settings.terminal_position;
         terminal.width_percent = settings.terminal_width_percent;
-        let settings_ai_width = settings.ai_width_percent;
         App {
             workspace,
             recent_workspaces: Default::default(),
@@ -414,7 +408,6 @@ impl App {
             config_dir: None,
             state_dir: None,
             terminal,
-            ai: crate::ai::AiPanel::new(settings_ai_width),
             ssh: Default::default(),
             root_info: Vec::new(),
             root_files: Default::default(),
@@ -886,7 +879,7 @@ impl App {
     /// `place_jobs::open_at` with its place.
     pub fn open_path(&mut self, path: &Path) -> anyhow::Result<()> {
         let path = self.resolve(path);
-        // Nothing in an AI account folder opens, whoever asks: Go to File, search, explorer,
+        // Nothing in a private folder opens, whoever asks: Go to File, search, explorer,
         // a typed path, the command line, a restored session (SEC-16).
         if commands::slash::in_accounts(self, &path) {
             let e = crate::workspace::WorkspaceError::Private(path);
@@ -1687,8 +1680,7 @@ impl App {
         }
         // A focused terminal takes every key but its own table (D8); elsewhere a legacy
         // terminal's NUL stands for ctrl+` (D185).
-        if crate::ai::handle_key(self, &key)
-            || commands::terminal::handle_key(self, &key)
+        if commands::terminal::handle_key(self, &key)
             || commands::terminal::legacy_toggle(self, &key)
         {
             return;
@@ -1816,7 +1808,6 @@ impl App {
             Focus::Editor if commands::cleanup::shown(self) => {}
             Focus::Editor => commands::edit::insert_pasted(self, text),
             Focus::Terminal => commands::terminal::paste(self, text),
-            Focus::Ai => crate::ai::paste(self, text),
         }
     }
 
@@ -1892,7 +1883,7 @@ impl App {
             self.palette_dismissed(outside);
             return;
         }
-        if crate::ai::handle_mouse(self, &ev) || commands::terminal::handle_mouse(self, &ev) {
+        if commands::terminal::handle_mouse(self, &ev) {
             return;
         }
         // A click on the notice dismisses it without moving the focus: a focused terminal
@@ -1915,7 +1906,7 @@ impl App {
         if matches!(ev.kind, MouseEventKind::Down(_))
             && matches!(
                 self.focus,
-                Focus::Explorer | Focus::Search | Focus::FindBar | Focus::Terminal | Focus::Ai
+                Focus::Explorer | Focus::Search | Focus::FindBar | Focus::Terminal
             )
         {
             self.focus = Focus::Editor;
@@ -1968,10 +1959,6 @@ impl App {
                     match hit {
                         Some(WelcomeHit::Cal(h)) => commands::calendar::click(self, h),
                         Some(WelcomeHit::AddWorkspace) => self.add_workspace_action(),
-                        // The same command as its key, so the no-tool notice matches (AC-9).
-                        Some(WelcomeHit::AiSession) => {
-                            self.run_command(crate::ui::welcome::AI_SESSION_COMMAND, CmdArgs::None);
-                        }
                         Some(WelcomeHit::RemoteConnect) => {
                             self.run_command(
                                 crate::ui::welcome::REMOTE_CONNECT_COMMAND,

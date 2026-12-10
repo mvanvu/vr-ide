@@ -47,12 +47,6 @@ pub enum PickFor {
     /// Welcome "Add workspace" (shift+f1): the folder is added as one more root (`/ws add`
     /// rules, D-WS2-1); nothing is replaced or closed.
     AddWorkspace,
-    /// The AI picker's `+ Add folder…` (AC-8): the folder is added to `place` (`/ws add`
-    /// rules), then a New session of `tool` starts there.
-    AiAddFolder {
-        tool: String,
-        place: vr_core::place::PlaceId,
-    },
     /// Add Folder on SSH place `.0` (R28e): the server folder picked is added to that place's
     /// section, checked by its helper.
     AddFolder(vr_core::place::PlaceId),

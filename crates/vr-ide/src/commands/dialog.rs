@@ -117,14 +117,11 @@ pub enum DialogAction {
     QuitTerminalsDiscard,
     /// A terminal tab's 'x' while a program holds it (D296): Close / Cancel; the tab's pid.
     CloseTerminal(Option<u32>),
-    /// An AI session's close while its program runs (D7): Close / Cancel; the session (serial)
-    /// and its run (pid) asked about.
-    CloseAiSession { serial: u64, pid: Option<u32> },
     /// Find box, File scope (D279): Replace: One / All / Cancel.
     ReplaceInFile,
     /// Unsaved files before the roots are replaced (W-1): Save all / Discard / Cancel.
     OpenWorkspace(Box<crate::workspace::Workspace>),
-    /// Terminals and AI sessions are open before the roots are replaced: Continue (closes
+    /// Terminals are open before the roots are replaced: Continue (closes
     /// them with the switch) / Cancel, Cancel first. Asked before [`DialogAction::OpenWorkspace`].
     OpenWorkspaceSessions(Box<crate::workspace::Workspace>),
     /// The one question before the window quits or an SSH place closes (AC-R16): Save all /
@@ -228,9 +225,6 @@ pub fn answer(app: &mut App, dialog: Dialog, outcome: Outcome) {
         (DialogAction::QuitTerminals, Outcome::Chosen(b)) => super::terminal::answer_quit(app, b),
         (DialogAction::CloseTerminal(pid), Outcome::Chosen(0)) => {
             super::terminal::answer_close(app, pid);
-        }
-        (DialogAction::CloseAiSession { serial, pid }, Outcome::Chosen(0)) => {
-            crate::ai::answer_close(app, serial, pid)
         }
         (DialogAction::QuitStuckReplaceDiscard, Outcome::Chosen(0)) => {
             super::search::allow_quit(app);

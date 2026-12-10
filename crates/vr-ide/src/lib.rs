@@ -3,7 +3,6 @@
 //! The binary (`main.rs`) only sets up the terminal; everything else lives here so that
 //! commands and rendering can be driven in tests without a terminal.
 
-pub mod ai;
 pub mod app;
 mod app_workspace;
 pub mod cleanup;
@@ -41,13 +40,6 @@ pub mod ui;
 pub mod window_frontend;
 pub mod workspace;
 
-#[cfg(test)]
-#[cfg(test)]
-mod ai_folder_tests;
-#[cfg(test)]
-mod ai_path_tests;
-#[cfg(test)]
-mod ai_tests;
 #[cfg(test)]
 mod app_tests;
 #[cfg(test)]
@@ -97,7 +89,6 @@ mod private_guard_tests;
 #[cfg(test)]
 mod reload_tests;
 #[cfg(test)]
-mod remote_ai_tests;
 #[cfg(test)]
 mod remote_connect_tests;
 #[cfg(test)]

@@ -344,7 +344,7 @@ fn ssh_destination_completes_config_hosts_and_recent_targets() {
     assert_eq!(phase(app), None);
 }
 
-// ---- /run, /ai ------------------------------------------------------------------------------
+// ---- /run ----------------------------------------------------------------------------------------
 
 #[test]
 fn run_completes_file_arguments_not_the_program() {
@@ -356,52 +356,6 @@ fn run_completes_file_arguments_not_the_program() {
     crate::slash_tests::set(app, "/run REA");
     key(app, KeyCode::Tab);
     assert_eq!(input(app), "/run REA", "the first word is the program");
-}
-
-#[test]
-fn ai_completes_tool_names() {
-    let mut f = Fx::new("vr-ide");
-    let app = &mut f.app;
-    slash(app, "/ai cl");
-    key(app, KeyCode::Tab);
-    assert_eq!(input(app), "/ai claude ");
-    crate::slash_tests::set(app, "/ai ");
-    key(app, KeyCode::Tab);
-    let names: Vec<String> = app
-        .settings
-        .ai_tools
-        .iter()
-        .map(|t| t.name.clone())
-        .collect();
-    assert!(names.len() > 1, "{names:?}");
-    let mut want = names.clone();
-    // FR-1 M4: the subcommands follow the tool names.
-    want.extend(["rename"].map(String::from));
-    assert_eq!(
-        titles(app),
-        want,
-        "the ai_tools setting, in order, then the subcommands"
-    );
-    assert_eq!(completion::ai_tool_names(app), names);
-    for (typed, done) in [
-        ("/ai re", "/ai rename "),
-    ] {
-        crate::slash_tests::set(app, typed);
-        key(app, KeyCode::Tab);
-        assert_eq!(input(app), done, "{typed}");
-    }
-}
-
-#[test]
-fn ai_completes_the_names_of_the_ai_tools_setting() {
-    let mut f = Fx::new("vr-ide");
-    let mut agent = f.app.settings.ai_tools[0].clone();
-    agent.name = "cursor-agent".to_string();
-    f.app.settings.ai_tools.push(agent);
-    let app = &mut f.app;
-    slash(app, "/ai cu");
-    key(app, KeyCode::Tab);
-    assert_eq!(input(app), "/ai cursor-agent ");
 }
 
 #[test]

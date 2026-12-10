@@ -272,13 +272,6 @@ fn place_add_folder_picker_uses_the_add_wording() {
     let ssh = app.places.test_add("bob@devbox");
     for (why, adds) in [
         (PickFor::AddFolder(ssh), true),
-        (
-            PickFor::AiAddFolder {
-                tool: "claude".into(),
-                place: ssh,
-            },
-            true,
-        ),
         (PickFor::OpenServerFolder(ssh), false),
         (PickFor::AddWorkspace, true),
         (PickFor::RemoteConnect, false),
@@ -764,9 +757,6 @@ fn place_active_place_follows_the_table() {
     // No document: the place last active.
     app.places.last = ssh;
     app.focus = Focus::Editor;
-    assert_eq!(app.active_place(), ssh);
-    // The AI picker has no place of its own.
-    app.focus = Focus::Ai;
     assert_eq!(app.active_place(), ssh);
     // A terminal panel without tabs neither.
     app.focus = Focus::Terminal;

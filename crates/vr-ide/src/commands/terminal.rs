@@ -190,9 +190,9 @@ impl TermTab {
         !self.place.is_local()
     }
 
-    /// The program in this tab was started on `place` by code other than this module (an AI
-    /// session on its server, R25 / S8a): its pid and folder are then never looked up on this
-    /// disk unless `place` is LOCAL.
+    /// Marks the program in this tab as started on `place` (tests): its pid and folder are then
+    /// never looked up on this disk unless `place` is LOCAL.
+    #[cfg(test)]
     pub(crate) fn set_place(&mut self, place: PlaceId) {
         self.place = place;
     }
@@ -360,54 +360,12 @@ impl TermTab {
         self.term.as_ref().map(|t| (t.size(), t.cell_pixels()))
     }
 
-    /// A tab for a started program (the AI panel's sessions use the same machinery).
-    pub(crate) fn new(term: Terminal, shell: PathBuf, output: Arc<AtomicBool>) -> TermTab {
-        TermTab {
-            term: Some(term),
-            shell,
-            scroll: 0,
-            grid: Grid::default(),
-            output,
-            fake_status: TermStatus::Running,
-            fake_title: String::new(),
-            ssh: None,
-            cwd: None,
-            place: PlaceId::LOCAL,
-            role: TermRole::Plain,
-            connect_login: None,
-            main_label: None,
-            login_of: None,
-        }
-    }
-
-    /// The bells and notifications the program sent since the last call.
-    pub(crate) fn take_attention(&self) -> Vec<vr_term::Attention> {
-        self.term
-            .as_ref()
-            .map_or_else(Vec::new, Terminal::take_attention)
-    }
-
-    /// The program printed, changed its title or exited since the last call.
-    pub(crate) fn take_output(&self) -> bool {
-        self.output.swap(false, Ordering::AcqRel)
-    }
-
-    /// Gives the PTY `cols` x `rows` and the cell size in pixels (a no-op when equal; an exited
-    /// one keeps its last size).
+    /// Gives the PTY `cols` x `rows` and the cell size in pixels (tests).
+    #[cfg(test)]
     pub(crate) fn resize(&self, cols: u16, rows: u16, cell_px: (u16, u16)) {
         if let Some(t) = &self.term {
             fit_term(t, cols, rows, cell_px);
         }
-    }
-
-    /// Puts a newly started program in this tab in place of the exited one.
-    pub(crate) fn replace(&mut self, term: Terminal, shell: PathBuf, output: Arc<AtomicBool>) {
-        let old = self.term.replace(term);
-        self.shell = shell;
-        self.output = output;
-        self.scroll = 0;
-        self.grid = Grid::default();
-        drop_later(old);
     }
 
     /// Hangs the program's process group up without waiting ([`Terminal::hang_up`]): the tab
@@ -620,15 +578,8 @@ fn close_cmd(app: &mut App, _: CmdArgs) -> CmdResult {
     Ok(())
 }
 
-/// Where the '+' starts a shell: the active file's root, else the first root whose folder
-/// exists; the active root when none does (the start then fails with a notice). One stat per
-/// click. Without a folder: the home folder (AC-3).
-pub(crate) fn new_tab_dir(app: &App) -> PathBuf {
-    local_tab_dir(app).as_path().to_path_buf()
-}
-
-/// [`new_tab_dir`] of a local shell: only a folder of this machine (SEC-S6), the LOCAL
-/// workspace's roots by [`crate::workspace::Root::local`], else the home folder.
+/// Where a local shell starts: only a folder of this machine (SEC-S6): the active file's root,
+/// else the first root whose folder exists (one stat per click), else the home folder.
 fn local_tab_dir(app: &App) -> LocalPath {
     let active = app.active_root().and_then(|r| r.local());
     let found = active
@@ -686,8 +637,8 @@ fn server_tab_dir(app: &App, place: PlaceId) -> Option<At> {
     server_root(app, place).map(crate::workspace::Root::at)
 }
 
-/// The root of SSH place `place` a program of it starts in ([`server_tab_dir`]; an AI session
-/// of that place, S8a): the active document's root when the document is on `place`, else its
+/// The root of SSH place `place` a program of it starts in ([`server_tab_dir`]): the active
+/// document's root when the document is on `place`, else its
 /// first root; `None` without one, and for LOCAL.
 pub(crate) fn server_root(app: &App, place: PlaceId) -> Option<&crate::workspace::Root> {
     if place.is_local() {
@@ -905,8 +856,6 @@ pub fn set_position(app: &mut App, to: TerminalPosition) {
         app.info(app.tf("terminal.already", &[("place", &place)]));
         return;
     }
-    // L1-A: the AI panel holds the right column; the choice applies once it hides.
-    let ai_holds = to == TerminalPosition::Right && app.ai.visible;
     let p = &mut app.terminal;
     p.position = to;
     // The grid changes shape: a selection or a drag of the old edge no longer applies.
@@ -915,11 +864,6 @@ pub fn set_position(app: &mut App, to: TerminalPosition) {
     p.resizing = false;
     p.tab_drag = None;
     app.dirty = true;
-    if ai_holds {
-        let key = app.key_hint("ai.toggle");
-        app.info(app.tf("terminal.ai_holds", &[("key", &key)]));
-        return;
-    }
     let mut text = app.tf("terminal.placed", &[("place", &place)]);
     if to == TerminalPosition::Right && !right_now(app) {
         text.push_str(&app.tf(
@@ -936,10 +880,8 @@ pub fn set_position(app: &mut App, to: TerminalPosition) {
 /// The panel goes on the right in an editor column `width` cells wide (the setting, unless the
 /// column is too narrow).
 pub fn right_in(app: &App, width: u16) -> bool {
-    // L1-A (D12): while the AI panel shows, a right terminal is drawn at the bottom.
     app.terminal.position == TerminalPosition::Right
         && crate::ui::layout::right_fits(width)
-        && !app.ai.visible
 }
 
 /// The panel is (or, shown, would be) on the right at the last frame's size. The tab bar spans
@@ -961,9 +903,6 @@ fn focus_editor(app: &mut App, _: CmdArgs) -> CmdResult {
     }
     // A panel that covers the whole editor keeps the keys: nothing would show them.
     if editor_covered(app) && has_keys(app) {
-        return Ok(());
-    }
-    if crate::ai::covers_editor(app) && crate::ai::has_keys(app) {
         return Ok(());
     }
     super::search::focus_editor(app);
@@ -1402,7 +1341,6 @@ fn spawn_remote(
         extras: SpawnExtras::default(),
         notify: notify_for(app, output),
         lang: app.lang(),
-        agent: false,
     };
     match remote::start(r, start) {
         Ok(term) => Ok((term, r.info().shell.clone(), dir)),
@@ -2364,7 +2302,7 @@ pub fn unconfirmed_running_message(app: &App) -> Option<String> {
     }
 }
 
-/// What a quit would end: every place's terminals and the AI sessions, named by count, and a
+/// What a quit would end: every place's terminals, named by count, and a
 /// Disk Cleanup run (also while an SSH place hides its view); `None` when nothing runs.
 /// Shared by the terminals-only question and the one that also covers unsaved files (D199).
 pub fn running_message(app: &App) -> Option<String> {
@@ -2383,11 +2321,6 @@ pub fn running_message(app: &App) -> Option<String> {
         0 => {}
         1 => parts.push(app.t("terminal.quit_one").to_string()),
         n => parts.push(app.tf("terminal.quit_many", &[("n", &n)])),
-    }
-    match app.ai.running() {
-        0 => {}
-        1 => parts.push(app.t("terminal.quit_ai_one").to_string()),
-        n => parts.push(app.tf("terminal.quit_ai_many", &[("n", &n)])),
     }
     // Quit anyway stops it and waits for its results in the log (exit sequence).
     if super::cleanup::running(app) {

@@ -125,14 +125,6 @@ pub const COMMANDS: &[(&str, Where)] = &[
     // S15: acts on the command's SSH place (the active one, else the window's only one) and
     // vr-ide's own records of its target; no workspace path of any place is touched.
     ("remote.forget", Any),
-    ("ai.toggle", Placed),
-    ("ai.new", Placed),
-    ("ai.next", Any),
-    ("ai.prev", Any),
-    ("ai.grow", Any),
-    ("ai.shrink", Any),
-    ("ai.rename", Any),
-    ("ai.close", Any),
     ("cleanup.open", DISK_CLEANUP),
     // D-WS2-24: the welcome calendar card's view, held in memory; no workspace path.
     ("calendar.prev_month", Any),
@@ -160,7 +152,6 @@ pub const SLASH: &[(&str, Where)] = &[
     ("term right", Any),
     ("term bottom", Any),
     ("run", Placed),
-    ("ai", Placed),
     ("ssh", PLAIN_SSH),
     ("remote", Any),
     ("ws add", Placed),

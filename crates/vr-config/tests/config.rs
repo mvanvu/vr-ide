@@ -66,17 +66,10 @@ const KEYSET_V2: &[(&str, &str, &str)] = &[
     ("global", "shift+f2", "editor.toggle_blame"),
     ("global", "f1", "app.palette"),
     ("global", "ctrl+q", "app.quit"),
-    // AI panel (D7, run 4 key table).
-    ("global", "f12", "ai.toggle"),
-    ("global", "ctrl+f12", "ai.new"),
     ("global", "f3", "focus.editor"),
     // The welcome screen's Add workspace button (run 7, D2).
     ("global", "shift+f1", "workspace.add_workspace"),
-    ("global", "f7", "ai.next"),
-    ("global", "shift+f7", "ai.prev"),
     ("global", "ctrl+f1", "remote.connect"),
-    ("ai", "ctrl+f8", "ai.grow"),
-    ("ai", "ctrl+f9", "ai.shrink"),
     // Explorer focus. ctrl+n there asks File / Folder first (user change to the spec).
     ("explorer", "f2", "explorer.rename"),
     ("explorer", "ctrl+n", "explorer.new"),
@@ -168,12 +161,6 @@ const KNOWN: &[&str] = &[
     "terminal.new",
     "terminal.close",
     "editor.toggle_blame",
-    "ai.toggle",
-    "ai.new",
-    "ai.next",
-    "ai.prev",
-    "ai.grow",
-    "ai.shrink",
     "remote.connect",
 ];
 
@@ -327,27 +314,11 @@ fn defaults_load_without_user_file() {
                 ("f11", "terminal.full_screen"),
                 ("ctrl+n", "terminal.new"),
                 ("ctrl+w", "terminal.close"),
-                ("f12", "ai.toggle"),
-                ("ctrl+f12", "ai.new"),
-            ]
-            .iter()
-            .any(|&(key, command)| chord(key) == *k && command == cmd);
-        // The [ai] table repeats the global keys a focused session keeps for vr-ide (ui-spec
-        // "Key plumbing").
-        let ai_repeat = ctx == Context::Ai
-            && [
-                ("f1", "app.palette"),
-                ("f3", "focus.editor"),
-                ("f7", "ai.next"),
-                ("shift+f7", "ai.prev"),
-                ("f12", "ai.toggle"),
-                ("ctrl+f12", "ai.new"),
-                ("ctrl+`", "terminal.toggle"),
             ]
             .iter()
             .any(|&(key, command)| chord(key) == *k && command == cmd);
         assert!(
-            listed || terminal_repeat || ai_repeat,
+            listed || terminal_repeat,
             "{ctx} {k} = {cmd} is not in the T21 table"
         );
     }
@@ -853,50 +824,18 @@ fn prefer_newest_install_defaults_to_on_and_is_settable() {
     assert!(Settings::names().contains(&"prefer_newest_install".to_string()));
 }
 
-/// A focused AI session (ui-spec "Key plumbing"): its own table, no global fallback, so every
-/// other key reaches the agent; ctrl letters are not taken.
+/// A focused terminal (ui-spec "Key plumbing"): its own table, no global fallback, so every
+/// other key reaches the program; f3, f6 and f7 stay with it.
 #[test]
-fn ai_context_keeps_only_its_table() {
+fn terminal_context_keeps_only_its_table() {
     let (km, warnings) = Keymap::load(None);
     assert!(warnings.is_empty(), "{warnings:?}");
-    assert_eq!(Context::from_name("ai"), Some(Context::Ai));
-    for (k, cmd) in [
-        ("f1", "app.palette"),
-        ("f3", "focus.editor"),
-        ("f7", "ai.next"),
-        ("shift+f7", "ai.prev"),
-        ("f12", "ai.toggle"),
-        ("ctrl+f12", "ai.new"),
-        ("ctrl+f8", "ai.grow"),
-        ("ctrl+f9", "ai.shrink"),
-        ("ctrl+`", "terminal.toggle"),
-    ] {
-        assert_eq!(km.command_for_in(Context::Ai, &chord(k)), Some(cmd), "{k}");
-    }
-    for k in [
-        "f5", "shift+f5", "ctrl+w", "ctrl+n", "ctrl+c", "ctrl+s", "f8", "ctrl+f7",
-    ] {
-        assert_eq!(km.command_for_in(Context::Ai, &chord(k)), None, "{k}");
-    }
-    // A focused terminal gains f12 and ctrl+f12 and still keeps f3 / f7 for its program.
-    assert_eq!(
-        km.command_for_in(Context::Terminal, &chord("f12")),
-        Some("ai.toggle")
-    );
-    assert_eq!(
-        km.command_for_in(Context::Terminal, &chord("ctrl+f12")),
-        Some("ai.new")
-    );
-    for k in ["f3", "f6", "f7", "shift+f7"] {
+    for k in ["f3", "f6", "f7", "shift+f7", "ctrl+s"] {
         assert_eq!(km.command_for_in(Context::Terminal, &chord(k)), None, "{k}");
     }
-    // Users may add keys to [ai].
-    let (_d, path) = write_user("[ai]\n\"ctrl+f6\" = \"ai.prev\"\n");
-    let (km, warnings) = Keymap::load(Some(&path));
-    assert!(warnings.is_empty(), "{warnings:?}");
     assert_eq!(
-        km.command_for_in(Context::Ai, &chord("ctrl+f6")),
-        Some("ai.prev")
+        km.command_for_in(Context::Terminal, &chord("ctrl+n")),
+        Some("terminal.new")
     );
 }
 

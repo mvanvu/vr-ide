@@ -66,7 +66,6 @@ fn registry_has_the_phase_1_commands_once() {
         "term right",
         "term bottom",
         "run",
-        "ai",
         "ws add",
         "ws remove",
         "ws save",
@@ -541,7 +540,7 @@ fn use_sh(app: &mut App) {
     ];
 }
 
-// ---- /run and /ai -----------------------------------------------------------------------------
+// ---- /run ---------------------------------------------------------------------------------------
 
 const WAIT: Duration = Duration::from_secs(10);
 
@@ -603,9 +602,9 @@ fn run_without_enter_or_with_esc_starts_nothing() {
 }
 
 #[test]
-fn run_and_ai_refuse_control_characters() {
+fn run_refuses_control_characters() {
     let (_d, mut app) = sh_app();
-    for name in ["run", "ai"] {
+    for name in ["run"] {
         let c = SLASH_COMMANDS.iter().find(|c| c.name == name).unwrap();
         assert_eq!(
             (c.run)(&mut app, "echo a\necho b"),
@@ -633,35 +632,6 @@ fn run_in_an_exited_terminal_opens_a_new_one() {
     assert_eq!(app.terminal.tabs.len(), 2);
     assert_eq!(app.terminal.active, 1);
     wait_for(&app, 1, |s| printed(s, "again"));
-}
-
-#[test]
-fn ai_starts_only_tools_of_ai_tools_never_through_a_shell() {
-    let (_d, mut app) = sh_app();
-    crate::commands::terminal::new_terminal(&mut app);
-    // Not a tool of ai_tools: refused, nothing typed into a shell (SEC-8; the AI panel runs the
-    // tools, ai_tests covers it).
-    slash_needs(&mut app, "/ai echo tool-ran", "/ai takes <tool>");
-    slash_needs(
-        &mut app,
-        "/ai vr-ide-no-such-tool",
-        "/ai: vr-ide-no-such-tool is not in ai_tools (claude, codex, gemini, aider, cursor-agent)",
-    );
-    assert_eq!(app.terminal.tabs.len(), 1, "no new terminal tab");
-    assert!(app.ai.sessions.is_empty());
-}
-
-/// `/ai` alone opens the picker of ai_tools in the AI panel, as ctrl+f12 does.
-#[test]
-fn ai_alone_opens_the_tool_picker() {
-    let (_d, mut app) = sh_app();
-    app.run_command("app.palette", crate::commands::CmdArgs::None);
-    typ(&mut app, "/ai");
-    key(&mut app, KeyCode::Enter);
-    assert_eq!(error(&app), None);
-    assert!(app.ai.picker_active(), "the picker is shown");
-    assert!(crate::ai::has_keys(&app), "the picker has the keys");
-    assert!(app.ai.sessions.is_empty(), "nothing is started yet");
 }
 
 /// Enter on `text` (in a fresh window) shows `message`.

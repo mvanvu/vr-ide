@@ -1207,29 +1207,18 @@ fn window_close_on_a_hung_link_lets_go_of_watches_and_git_off_the_ui_thread() {
     );
 }
 
-/// Closing a place ends its AI sessions, its folder picker and its pending AI add; another
-/// place's and LOCAL's stay.
+/// Closing a place ends its terminals and its folder picker; another place's and LOCAL's stay.
 #[test]
-fn closing_a_place_ends_its_ai_sessions_picker_and_pending_add_only() {
-    fn session(app: &mut App, place: PlaceId) {
+fn closing_a_place_ends_its_terminals_and_picker_only() {
+    fn terminal(app: &mut App, place: PlaceId) {
         let grid = vr_term::Grid {
             rows: 10,
             cols: 80,
             ..vr_term::Grid::default()
         };
-        let mut tab = TermTab::fake(grid, "claude", TermStatus::Running);
+        let mut tab = TermTab::fake(grid, "sh", TermStatus::Running);
         tab.set_place(place);
-        let root = PathBuf::from("/home/bob/proj");
-        let mode = crate::ai::spawn::StartMode::New;
-        let s = crate::ai::AiSession::new(tab, "claude", root, mode);
-        app.ai.sessions.push(s);
-    }
-    fn pending(place: PlaceId) -> crate::ai::PendingAdd {
-        crate::ai::PendingAdd {
-            tool: "claude".into(),
-            picked: PathBuf::from("/home/bob/other"),
-            place,
-        }
+        app.terminal.tabs.push(tab);
     }
     let dir = tempfile::tempdir().unwrap();
     let start = dir.path().canonicalize().unwrap();
@@ -1239,23 +1228,17 @@ fn closing_a_place_ends_its_ai_sessions_picker_and_pending_add_only() {
         let mut app = TiedApp(app);
         let other = app.places.test_add("alice@h");
         for place in [fx.place, other, PlaceId::LOCAL] {
-            session(&mut app, place);
+            terminal(&mut app, place);
         }
-        let (picked_on, added_on) = if closed_has_picker {
-            (fx.place, other)
-        } else {
-            (other, fx.place)
-        };
+        let picked_on = if closed_has_picker { fx.place } else { other };
         app.folder_picker = Some((
             picker(),
             crate::folder_picker::PickFor::AddFolder(picked_on),
         ));
-        app.ai.pending_add = Some(pending(added_on));
         lifecycle::disconnect_place(&mut app, fx.place);
-        let left: Vec<PlaceId> = (app.ai.sessions.iter()).map(|s| s.tab.place()).collect();
+        let left: Vec<PlaceId> = (app.terminal.tabs.iter()).map(|t| t.place()).collect();
         assert_eq!(left, vec![other, PlaceId::LOCAL], "{closed_has_picker}");
         assert_eq!(app.folder_picker.is_some(), !closed_has_picker);
-        assert_eq!(app.ai.pending_add.is_some(), closed_has_picker);
     }
 }
 

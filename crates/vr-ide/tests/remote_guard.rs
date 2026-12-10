@@ -6,13 +6,13 @@
 //! and vr-fs `PlaceFs`'s mismatch trap is armed, so a path or document handed to another
 //! place's file system panics even where a caller would swallow the refusal. Every registered
 //! command, every slash command and every explorer action runs in such a window, plus a save,
-//! a terminal start and an AI start; afterwards:
+//! and a terminal start; afterwards:
 //! - no place mismatch was raised (on any thread: a panic hook records them),
 //! - the decoy is unchanged since the test started (paths, sizes, mtimes, content hashes),
 //! - no local program was started other than ssh / curl (every program name of the original
 //!   `PATH` and `SHELL` leads to a spy that logs its folder and arguments and exits, and the
 //!   process's children in `/proc`); the in-process helper's own programs (a server shell, the
-//!   server's claude) run beneath the server's file system root and are told apart by that,
+//!   server's shell) run beneath the server's file system root and are told apart by that,
 //! - nothing local reached the screen: decoy files and names carry `LOCAL-ONLY` (the decoy
 //!   folder itself is a link to a `LOCAL-ONLY-…` folder), and neither a frame nor a notice may
 //!   show it,
@@ -822,10 +822,9 @@ fn typ(app: &mut App, text: &str) {
     }
 }
 
-/// Ends what a window started: terminals and agents.
+/// Ends what a window started: terminals.
 fn close(mut app: App) {
     vr_ide::commands::terminal::shutdown(&mut app);
-    vr_ide::ai::shutdown(&mut app);
 }
 
 fn notices(app: &App) -> Vec<String> {
@@ -1839,27 +1838,8 @@ fn sweep_slash(sweep: &Sweep, inside: &str, tab: &Path) -> Vec<String> {
             wrong.extend(slash_line(sweep, c.name, &arg, tab));
         }
     }
-    // The rules that depend on the argument (review R35 F7): the AI account words are refused
-    // with their notice, naming a session is not.
-    for (arg, local) in AI_ARGS {
-        let rule = place_table::slash("ai", arg);
-        assert_eq!(
-            matches!(rule, Where::LocalOnly(_)),
-            local,
-            "/ai {arg}: {rule:?}"
-        );
-        wrong.extend(slash_line(sweep, "ai", arg, tab));
-    }
     wrong
 }
-
-/// `/ai` arguments whose rule depends on the word, and whether that rule is local-only.
-const AI_ARGS: [(&str, bool); 4] = [
-    ("usage", true),
-    ("autoswitch on", true),
-    ("claude @x", true),
-    ("rename x", false),
-];
 
 /// Representative arguments of a slash command: none, a path inside the folder (`inside`), a
 /// relative name, the first choice.
@@ -1974,7 +1954,7 @@ fn sweep_commands_mixed(sweep: &Sweep) -> Vec<String> {
 }
 
 /// S13a: every slash command typed in the command line of mixed windows with representative
-/// arguments ([`slash_args`]; [`AI_ARGS`] too), with the first SSH place and with LOCAL active.
+/// arguments ([`slash_args`]), with the first SSH place and with LOCAL active.
 fn sweep_slash_mixed(sweep: &Sweep) -> Vec<String> {
     sweep.reseed.set(true);
     let mut wrong = Vec::new();
@@ -1985,9 +1965,6 @@ fn sweep_slash_mixed(sweep: &Sweep) -> Vec<String> {
             for arg in slash_args(&c.arg, &inside) {
                 wrong.extend(slash_line_mixed(sweep, c.name, &arg, active));
             }
-        }
-        for (arg, _) in AI_ARGS {
-            wrong.extend(slash_line_mixed(sweep, "ai", arg, active));
         }
     }
     wrong
@@ -2365,10 +2342,9 @@ fn remote_guard_explorer_actions_reach_the_server_only() {
 }
 
 /// AC-R17, SEC-R8: a save and a save as write the server's copy; a terminal and `/run` start a
-/// server shell in the server folder; an AI start runs the server's claude there with no local
-/// change capture. Nothing of it starts on this machine.
+/// server shell in the server folder. Nothing of it starts on this machine.
 #[test]
-fn remote_guard_save_terminal_and_ai_start_reach_the_server() {
+fn remote_guard_save_and_terminal_start_reach_the_server() {
     let _g = lock(&LOCK);
     let m = Machine::new(Layout::Plain);
     let host = Host::serving(&m);
@@ -2446,28 +2422,6 @@ fn remote_guard_save_terminal_and_ai_start_reach_the_server() {
             "/run in a server PTY: {:?}",
             notices(app)
         );
-    }));
-    wrong.extend(sweep.step("AI start", None, &|app| {
-        app.run_command("ai.toggle", CmdArgs::None);
-        assert!(
-            settle(app, ANSWER, |a| a
-                .ai
-                .picker
-                .as_ref()
-                .is_some_and(|p| !p.rows.is_empty())),
-            "the server's tools: {:?}",
-            notices(app)
-        );
-        key(app, KeyCode::Enter);
-        key(app, KeyCode::Enter);
-        assert!(
-            settle(app, ANSWER, |a| !a.ai.sessions.is_empty()),
-            "a session: {:?}",
-            notices(app)
-        );
-        started("AI start", "claude", app);
-        let session = &app.ai.sessions[0];
-        assert!(session.tab.is_remote(), "a server PTY");
     }));
     wrong.extend(sweep.finish());
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
@@ -2581,8 +2535,8 @@ fn remote_guard_home_overlap_explorer_commands() {
 }
 
 /// AC-R20, SEC-R9, SEC-S5 (rider of R25's QC): a `--session` window that holds an SSH place
-/// with the server folder, a tab, an expanded folder, a server terminal and a server AI
-/// session saves session.toml with `roots`, tabs, expanded folders, terminal and AI folders
+/// with the server folder, a tab, an expanded folder and a server terminal
+/// saves session.toml with `roots`, tabs, expanded folders and terminal folders
 /// empty, and the server paths nowhere but in the place's own `[[ssh]]` entry. The recent files
 /// hold nothing of it. Started again, the session opens no folder and nothing local, and
 /// connects nothing. The `[[ssh]]` entry, the restored disconnected section and the recent
@@ -2626,20 +2580,11 @@ fn session_case(remote_rows: bool) {
             expand(app, &r.join("src"));
             app.run_command("terminal.new", CmdArgs::None);
             assert!(settle(app, ANSWER, |a| !a.terminal.tabs.is_empty()));
-            app.run_command("ai.toggle", CmdArgs::None);
-            settle(app, ANSWER, |a| {
-                a.ai.picker.as_ref().is_some_and(|p| !p.rows.is_empty())
-            });
-            key(app, KeyCode::Enter);
-            key(app, KeyCode::Enter);
-            assert!(settle(app, ANSWER, |a| !a.ai.sessions.is_empty()));
-            vr_ide::session::save_on_quit(app);
             let text = std::fs::read_to_string(&file).expect("session.toml written");
             let saved: vr_ide::session::Session = toml::from_str(&text).unwrap();
             assert!(saved.roots.is_empty(), "no local root: {text}");
             assert!(saved.tabs.is_empty() && saved.expanded.is_empty(), "{text}");
             assert!(saved.terminal.folders.is_empty(), "{text}");
-            assert!(saved.ai.sessions.is_empty(), "{text}");
             // A server path is written only in an `[[ssh]]` entry: the text names the server
             // folder exactly as often as those entries' folders and expanded folders do.
             let in_entries = (saved.ssh.iter())
@@ -3205,9 +3150,9 @@ fn explorer_actions_mixed(sweep: &Sweep, active: Active) -> Vec<String> {
 }
 
 /// S13a, plan ssh-ws §6: a save and a save as of the active place's own tab write that place's
-/// folder only, and an AI start runs that place's claude in its own folder (a server PTY for
+/// folder only, and a new terminal starts a shell in its own folder (a server PTY for
 /// the SSH place, a local one for LOCAL), in guarded mixed windows.
-fn save_and_ai_start_mixed(sweep: &Sweep, active: Active) -> Vec<String> {
+fn save_and_terminal_start_mixed(sweep: &Sweep, active: Active) -> Vec<String> {
     let m = sweep.m;
     let (root, name) = mixed_root(sweep, active);
     let store = mixed_store(sweep, active);
@@ -3248,43 +3193,32 @@ fn save_and_ai_start_mixed(sweep: &Sweep, active: Active) -> Vec<String> {
         }),
     );
     wrong.extend(
-        sweep.step_in(&format!("AI start [{name} active]"), None, &make, &|app| {
-            let from = m.spawned().len();
-            let pids: HashSet<String> = children().into_iter().map(|(pid, _)| pid).collect();
-            app.run_command("ai.toggle", CmdArgs::None);
-            assert!(
-                settle(app, ANSWER, |a| a
-                    .ai
-                    .picker
-                    .as_ref()
-                    .is_some_and(|p| !p.rows.is_empty())),
-                "the active place's tools: {:?}",
-                notices(app)
-            );
-            key(app, KeyCode::Enter);
-            key(app, KeyCode::Enter);
-            assert!(
-                settle(app, ANSWER, |a| !a.ai.sessions.is_empty()),
-                "a session: {:?}",
-                notices(app)
-            );
-            let came = settle(app, ANSWER, |_| {
-                (started_since(m, from, &pids).iter())
-                    .any(|(cwd, line)| *cwd == want && line.contains("claude"))
-            });
-            assert!(
-                came,
-                "claude started in {}: {:?} / {:?}",
-                want.display(),
-                started_since(m, from, &pids),
-                notices(app)
-            );
-            assert_eq!(
-                app.ai.sessions[0].tab.is_remote(),
-                active == Active::Ssh,
-                "the session's PTY is the active place's"
-            );
-        }),
+        sweep.step_in(
+            &format!("terminal start [{name} active]"),
+            None,
+            &make,
+            &|app| {
+                let from = m.spawned().len();
+                let pids: HashSet<String> =
+                    children().into_iter().map(|(pid, _)| pid).collect();
+                app.run_command("terminal.new", CmdArgs::None);
+                let came = settle(app, ANSWER, |_| {
+                    (started_since(m, from, &pids).iter()).any(|(cwd, _)| *cwd == want)
+                });
+                assert!(
+                    came,
+                    "a shell started in {}: {:?} / {:?}",
+                    want.display(),
+                    started_since(m, from, &pids),
+                    notices(app)
+                );
+                assert_eq!(
+                    app.terminal.tabs[0].is_remote(),
+                    active == Active::Ssh,
+                    "the terminal's PTY is the active place's"
+                );
+            },
+        ),
     );
     wrong
 }
@@ -3303,17 +3237,17 @@ fn remote_guard_mixed_window_explorer_actions() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
-/// S13a, plan ssh-ws §6: save, save as and an AI start in mixed windows, with the first SSH
+/// S13a, plan ssh-ws §6: save, save as and a terminal start in mixed windows, with the first SSH
 /// place active and with LOCAL active, under every mixed guard.
 #[test]
-fn remote_guard_mixed_window_save_and_ai_start() {
+fn remote_guard_mixed_window_save_and_terminal_start() {
     let _g = lock(&LOCK);
     let m = Machine::new(Layout::Plain);
     let host = Host::serving(&m);
     let sweep = Sweep::mixed(&m, &host, true);
     sweep.reseed.set(true);
-    let mut wrong = save_and_ai_start_mixed(&sweep, Active::Ssh);
-    wrong.extend(save_and_ai_start_mixed(&sweep, Active::Local));
+    let mut wrong = save_and_terminal_start_mixed(&sweep, Active::Ssh);
+    wrong.extend(save_and_terminal_start_mixed(&sweep, Active::Local));
     wrong.extend(sweep.finish());
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }

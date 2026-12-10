@@ -1,4 +1,4 @@
-//! Ctrl+click on a link in a terminal tab or an AI session (D-WS2-4). A plain click keeps its
+//! Ctrl+click on a link in a terminal tab (D-WS2-4). A plain click keeps its
 //! old meaning (selection, or the program's own mouse); a ctrl+left press on a link opens it and
 //! neither half of that click reaches the program.
 //!
@@ -38,13 +38,11 @@ use vr_term::{Grid, LinkSpan, LinkTarget};
 use crate::app::App;
 use crate::commands::registry::CmdArgs;
 
-/// The two kinds of terminal view a link can be clicked in.
+/// The kind of terminal view a link can be clicked in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Pane {
     /// The active tab of the terminal panel.
     Terminal,
-    /// The active AI session.
-    Ai,
 }
 
 /// Link state of the window (`App.links`).
@@ -61,7 +59,6 @@ pub struct Links {
     /// Where each pane's grid cells were drawn in the last frame (`None`: not drawn): a
     /// modifier-only pointer update finds its pane here.
     term_grid: Cell<Option<Rect>>,
-    ai_grid: Cell<Option<Rect>>,
 }
 
 impl Links {
@@ -73,7 +70,6 @@ impl Links {
     fn grid_cell(&self, pane: Pane) -> &Cell<Option<Rect>> {
         match pane {
             Pane::Terminal => &self.term_grid,
-            Pane::Ai => &self.ai_grid,
         }
     }
 }
@@ -266,7 +262,6 @@ pub(crate) fn underline(
 /// Before a frame is drawn: no pane grid and no target line is known yet.
 pub(crate) fn frame_start(links: &Links) {
     links.term_grid.set(None);
-    links.ai_grid.set(None);
     if let Some(h) = &links.hover {
         h.line.borrow_mut().take();
     }
@@ -297,7 +292,7 @@ pub(crate) fn modifiers_only(ev: &MouseEvent) -> bool {
 }
 
 /// A modifier-only pointer update: with ctrl now held, the link under the pointer in the
-/// terminal or AI grid drawn there is hovered again; otherwise (and under a modal popup or a
+/// terminal grid drawn there is hovered again; otherwise (and under a modal popup or a
 /// menu) nothing is. `App::route_mouse` already moved the old hover away and stops after this.
 pub(crate) fn follow_modifiers(app: &mut App, ev: &MouseEvent) {
     let covered = app.dialog.is_some()
@@ -308,7 +303,7 @@ pub(crate) fn follow_modifiers(app: &mut App, ev: &MouseEvent) {
         return;
     }
     let at = Position::new(ev.column, ev.row);
-    for pane in [Pane::Terminal, Pane::Ai] {
+    for pane in [Pane::Terminal] {
         if let Some(r) = app.links.grid_rect(pane)
             && r.contains(at)
         {
@@ -438,7 +433,6 @@ fn hit(app: &App, pane: Pane, ev: &MouseEvent, area: Rect) -> Option<(Open, Hove
 fn grid_of(app: &App, pane: Pane) -> Option<&Grid> {
     match pane {
         Pane::Terminal => app.terminal.active_tab().map(|t| &t.grid),
-        Pane::Ai => app.ai.active_session().map(|s| &s.tab.grid),
     }
 }
 
@@ -487,16 +481,6 @@ fn local_of(app: &App, pane: Pane) -> Option<Local> {
                     .or_else(|| roots.first().cloned())?,
             };
             Some(Local { base, roots })
-        }
-        Pane::Ai => {
-            let s = app.ai.active_session()?;
-            if !s.tab.place().is_local() || s.tab.ssh.is_some() {
-                return None;
-            }
-            Some(Local {
-                base: s.root.clone(),
-                roots: vec![s.root.clone()],
-            })
         }
     }
 }
@@ -737,6 +721,7 @@ pub(crate) fn take_opened() -> Vec<String> {
 }
 
 /// The system opener.
+#[cfg(not(test))]
 pub(crate) const OPENER: &str = if cfg!(target_os = "macos") {
     "open"
 } else {

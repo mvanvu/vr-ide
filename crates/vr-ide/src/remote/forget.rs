@@ -1,7 +1,7 @@
 //! Forget SSH target (D126, spec P4 item 10, AC-S7): `remote.forget` and the section menu of
 //! an SSH place remove everything vr-ide keeps for that place's target, so the IDE no longer
 //! offers it: the place and its section (a live place is disconnected first, its helper,
-//! terminals and AI sessions ending as with `remote.disconnect`), its `[[ssh]]` session entry
+//! terminals ending as with `remote.disconnect`), its `[[ssh]]` session entry
 //! (the session is written at once), its `remote-recent` and `ssh-recent` entries, its
 //! recovery copies (only those the question listed) and the helper vr-ide installed on the
 //! server (over the place's own link, after the helper ended and before the link closes).

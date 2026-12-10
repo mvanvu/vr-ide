@@ -10,11 +10,11 @@
 //! shell), and writes the snapshot to a one-shot reload
 //! file in the state folder (`crate::session::start_reload` reads it, the restore removes it).
 //! Any failure is an error notice and vr-ide keeps running. Then it quits as on `app.quit`:
-//! the session file (of a `--session` window) is saved, terminals and AI sessions end. `main`
+//! the session file (of a `--session` window) is saved, terminals end. `main`
 //! then calls [`finish`]: the App is dropped, then [`restart`]: the window
 //! starts the new vr-ide without a terminal, as the desktop launcher does; the terminal UI
 //! replaces itself in the same terminal (exec). The new vr-ide reopens the workspace, files,
-//! layout, terminals and AI sessions (resumed by id) and types each recorded command into its
+//! layout, terminals and types each recorded command into its
 //! terminal.
 
 use std::ffi::OsString;

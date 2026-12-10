@@ -357,7 +357,7 @@ fn a_command_without_a_key_has_no_hint() {
     let user = dir.path().join("keymap.toml");
     std::fs::write(
         &user,
-        "\"ctrl+`\" = \"\"\n[terminal]\n\"ctrl+`\" = \"\"\n[ai]\n\"ctrl+`\" = \"\"\n",
+        "\"ctrl+`\" = \"\"\n[terminal]\n\"ctrl+`\" = \"\"\n",
     )
     .unwrap();
     app.keymap = vr_config::Keymap::load(Some(&user)).0;
@@ -3128,15 +3128,15 @@ mod calendar_nav {
         assert!(!app.cal_view.picker_open());
         app.run_command("calendar.choose_month", CmdArgs::None);
         lines(&mut app, 120, 40);
-        // The AI button is off the card: the click only closes the picker.
-        let ai = app
+        // The Add workspace button is off the card: the click only closes the picker.
+        let button = app
             .welcome_hits
             .iter()
-            .find(|(_, h)| *h == WelcomeHit::AiSession)
+            .find(|(_, h)| *h == WelcomeHit::AddWorkspace)
             .map(|(r, _)| *r)
             .unwrap();
         let ran = app.ran.len();
-        press(&mut app, ai.x, ai.y);
+        press(&mut app, button.x, button.y);
         assert!(!app.cal_view.picker_open());
         assert_eq!(app.ran.len(), ran, "{:?}", app.ran);
         // Nothing under the pointer: closes too.

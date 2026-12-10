@@ -2,7 +2,7 @@
 //!
 //! Sources: after `/` the command names; path arguments (`/ws add|open|save`, `/save-as`,
 //! `/ssh -i|-F|-E|-S|-o …File=`, `/run` file arguments); the `/ssh` destination (ssh config
-//! hosts and recent targets); `/ai` tool names; the other slash arguments complete from the
+//! hosts and recent targets); the other slash arguments complete from the
 //! values the slash list already offers.
 //!
 //! One candidate completes; several insert their common part (phase [`Phase::Common`]); a Tab
@@ -347,16 +347,6 @@ struct Found {
     in_arg: bool,
 }
 
-/// The tools `/ai` completes: the names of the `ai_tools` setting, in its order, each once.
-pub fn ai_tool_names(app: &App) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
-    for t in &app.settings.ai_tools {
-        if !t.name.chars().any(safe_text::is_unsafe_char) && !out.contains(&t.name) {
-            out.push(t.name.clone());
-        }
-    }
-    out
-}
 
 fn find(app: &mut App, input: &str) -> Option<Found> {
     slash::prepare(app, input);
@@ -400,27 +390,6 @@ fn find(app: &mut App, input: &str) -> Option<Found> {
             let cands = path_cands(app, place, &base, &lead, word, Filter::All, Style::Word);
             Some(found(cands, word, Note::Keys))
         }
-        ("ai", _) => {
-            // Nothing completes after a tool or `rename`.
-            if arg.contains(' ') {
-                return None;
-            }
-            // The tool names, then `/ai`'s own word.
-            let subcommands = [("rename", " ")];
-            let cands = ai_tool_names(app)
-                .into_iter()
-                .map(|t| (t, " "))
-                .chain(subcommands.map(|(w, gap)| (w.to_string(), gap)))
-                .filter(|(t, _)| t.starts_with(arg))
-                .map(|(t, gap)| Cand {
-                    fill: format!("{head}{t}{gap}"),
-                    label: t,
-                    kind: CandKind::Other,
-                    source: "",
-                })
-                .collect();
-            Some(found(cands, arg, Note::Keys))
-        }
         (name, ArgKind::Path { dirs, .. }) => {
             let filter = match (dirs, name) {
                 (true, _) => Filter::Dirs,
@@ -432,7 +401,7 @@ fn find(app: &mut App, input: &str) -> Option<Found> {
             let cands = path_cands(app, place, &base, head, arg, filter, Style::Plain);
             Some(found(cands, arg, Note::Keys))
         }
-        (_, ArgKind::None | ArgKind::Text | ArgKind::OptionalText) => None,
+        (_, ArgKind::None | ArgKind::Text) => None,
         _ => {
             let rows = slash::rows(app, input);
             // Nothing to offer: the slash list shows the command itself.
@@ -555,7 +524,7 @@ pub fn tab(app: &mut App, back: bool) {
     if p.moved
         && !matches!(
             kind,
-            Some(ArgKind::Text | ArgKind::OptionalText | ArgKind::None)
+            Some(ArgKind::Text | ArgKind::None)
         )
         && take_row(app, &text)
     {

@@ -71,7 +71,7 @@ fn quit(app: &mut App, _: CmdArgs) -> CmdResult {
         "quit.unsaved",
         &[("n", &unsaved.len()), ("files", &unsaved.join(", "))],
     );
-    // USER-13: a question that ends running work (terminals, AI sessions, a cleanup run)
+    // USER-13: a question that ends running work (terminals, a cleanup run)
     // starts on Cancel, so one Enter never saves, quits and stops them.
     let ends_work = running.is_some();
     if let Some(running) = running {

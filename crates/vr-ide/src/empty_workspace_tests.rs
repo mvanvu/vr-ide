@@ -81,10 +81,9 @@ fn notices(app: &App) -> Vec<String> {
     app.notices.iter().map(|n| n.text.clone()).collect()
 }
 
-/// Ends what a test started: terminals and agents.
+/// Ends what a test started: terminals.
 fn close(mut app: App) {
     crate::commands::terminal::shutdown(&mut app);
-    crate::ai::shutdown(&mut app);
 }
 
 fn folder(base: &Path, name: &str) -> PathBuf {
@@ -541,8 +540,6 @@ fn features_that_need_a_folder_say_so_once() {
                 app.run_command("search.project", CmdArgs::None);
             }),
         ),
-        // AI starts without a folder offer `+ Add folder…` instead (T2, AC-5):
-        // ai_folder_tests::zero_folders_offer_only_add_folder_and_start_in_the_folder_added.
         (
             "replace in project",
             Box::new(|app: &mut App| {
@@ -559,7 +556,6 @@ fn features_that_need_a_folder_say_so_once() {
             .filter(|n| n.contains(NO_FOLDER))
             .collect();
         assert_eq!(said.len(), 1, "{what}: {:?}", notices(&app));
-        assert!(app.ai.sessions.is_empty(), "{what}");
         assert!(app.terminal.tabs.is_empty(), "{what}");
         close(app);
     }
@@ -701,7 +697,7 @@ fn needs_folder_says_so_once_only_without_a_folder() {
     app.add_root_checked(&folder(tmp.path(), "proj"))
         .unwrap()
         .unwrap();
-    assert!(!app.needs_folder("AI"));
+    assert!(!app.needs_folder("Search in Project"));
     assert!(notices(&app).iter().all(|n| !n.contains(NO_FOLDER)));
     close(app);
 }

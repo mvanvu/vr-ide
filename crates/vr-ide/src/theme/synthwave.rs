@@ -142,8 +142,6 @@ pub(super) fn build(depth: ColorDepth) -> Theme {
         terminal_fg: tfg,
         terminal_bg: tbg,
         terminal_selection: tsel,
-        mode_ai: Style::default().bg(purple).fg(bg).add_modifier(bold),
-        attention: Style::default().fg(yellow).add_modifier(bold),
         note: Style::default().fg(fit(p.note, &[bg, bar, raised], 4.5)),
         diff_added_bg: surface(p.diff_added),
         diff_removed_bg: surface(p.diff_removed),
