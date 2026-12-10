@@ -29,6 +29,7 @@
 use std::collections::BTreeSet;
 use std::fs::File;
 use std::io;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
@@ -319,13 +320,19 @@ fn usage_writer_runs(dir: &Path, alive: &impl Fn(u32) -> bool) -> bool {
     pids.into_iter().any(alive)
 }
 
-/// Whether `pid` is a live vr-ide process of this user other than this one (its `comm` is
-/// [`WINDOW_COMM`]). A process that exists but cannot be read counts as one.
+/// Longest `/proc/<pid>/cmdline` read for argv0.
+const CMDLINE_MAX: u64 = 4096;
+
+/// Whether `pid` is a live vr-ide process of this user other than this one: its `comm`, the
+/// file name of its program (`/proc/<pid>/exe`, without the kernel's ` (deleted)` mark) or the
+/// file name of its argv0 is [`WINDOW_COMM`]. All three are read because a vr-ide that
+/// newest.rs started through `execveat(fd, "", AT_EMPTY_PATH)` has the fd number as `comm` on
+/// kernels before 6.14. A process that exists but cannot be read counts as one.
 pub fn window_alive(pid: u32) -> bool {
     window_alive_in(Path::new("/proc"), pid)
 }
 
-fn window_alive_in(proc: &Path, pid: u32) -> bool {
+pub(super) fn window_alive_in(proc: &Path, pid: u32) -> bool {
     if pid == std::process::id() {
         return false;
     }
@@ -336,11 +343,33 @@ fn window_alive_in(proc: &Path, pid: u32) -> bool {
         Ok(m) if m.uid() != fsx::euid() => return false,
         Ok(_) => {}
     }
-    match std::fs::read_to_string(dir.join("comm")) {
-        Ok(comm) => comm.trim_end() == WINDOW_COMM,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => false,
-        Err(_) => true,
+    let comm = std::fs::read_to_string(dir.join("comm")).map(|c| c.trim_end().to_string());
+    let exe = std::fs::read_link(dir.join("exe")).map(|p| {
+        p.file_name().map(|n| {
+            let n = n.to_string_lossy();
+            n.strip_suffix(" (deleted)").unwrap_or(&n).to_string()
+        })
+    });
+    let argv0 = File::open(dir.join("cmdline")).and_then(|f| {
+        let mut raw = Vec::new();
+        io::Read::read_to_end(&mut io::Read::take(f, CMDLINE_MAX), &mut raw)?;
+        let first = raw.split(|&b| b == 0).next().unwrap_or_default();
+        Ok(Path::new(std::ffi::OsStr::from_bytes(first))
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned()))
+    });
+    let named = |n: &Option<String>| n.as_deref() == Some(WINDOW_COMM);
+    if comm.as_deref().is_ok_and(|c| c == WINDOW_COMM)
+        || exe.as_ref().is_ok_and(named)
+        || argv0.as_ref().is_ok_and(named)
+    {
+        return true;
     }
+    // Not named vr-ide where it could be read; an unreadable source counts as a vr-ide.
+    let unreadable = |e: &io::Error| e.kind() != io::ErrorKind::NotFound;
+    comm.as_ref().err().is_some_and(unreadable)
+        || exe.as_ref().err().is_some_and(unreadable)
+        || argv0.as_ref().err().is_some_and(unreadable)
 }
 
 /// One entry of `accounts/`.

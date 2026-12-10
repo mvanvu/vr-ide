@@ -1031,6 +1031,62 @@ fn a_live_vr_ide_process_is_a_window() {
     );
 }
 
+/// A vr-ide that newest.rs started through `execveat(fd, "", AT_EMPTY_PATH)` has the fd number
+/// as `comm` on kernels before 6.14: its program's file name (also with the kernel's
+/// ` (deleted)` mark once an install put another file at its path) or its argv0's file name
+/// still shows it is a window; another program is not one. A fake `/proc` entry of this user.
+#[test]
+fn a_window_whose_comm_is_an_fd_number_is_still_a_window() {
+    let d = tempfile::tempdir().unwrap();
+    let proc = d.path();
+    let pid = std::process::id().wrapping_add(1_000_000);
+    let fake = |comm: &str, exe: &str, cmdline: &[u8]| {
+        let dir = proc.join(pid.to_string());
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("comm"), format!("{comm}\n")).unwrap();
+        symlink(exe, dir.join("exe")).unwrap();
+        std::fs::write(dir.join("cmdline"), cmdline).unwrap();
+    };
+    let windows: [(&str, &str, &[u8], &str); 5] = [
+        (
+            "5",
+            "/usr/bin/vr-ide (deleted)",
+            b"/x/other\0",
+            "program, deleted",
+        ),
+        ("5", "/usr/bin/vr-ide", b"sh\0", "program"),
+        ("5", "/usr/bin/dash", b"vr-ide\0--x\0", "argv0"),
+        (
+            "5",
+            "/usr/bin/dash",
+            b"/w/.cargo/bin/vr-ide\0",
+            "argv0 path",
+        ),
+        ("vr-ide", "/usr/bin/dash", b"sh\0", "comm"),
+    ];
+    for (comm, exe, cmdline, by) in windows {
+        fake(comm, exe, cmdline);
+        assert!(leftovers::window_alive_in(proc, pid), "by {by}");
+    }
+    let others: [(&str, &str, &[u8]); 3] = [
+        ("5", "/usr/bin/dash", b"sh\0--vr-ide\0"),
+        ("5", "/usr/bin/vr-ide-old", b"vr-ide-x\0"),
+        ("sh", "/usr/bin/dash", b"\0"),
+    ];
+    for (comm, exe, cmdline) in others {
+        fake(comm, exe, cmdline);
+        assert!(
+            !leftovers::window_alive_in(proc, pid),
+            "{comm} {exe} {cmdline:?}"
+        );
+    }
+    assert!(
+        !leftovers::window_alive_in(proc, pid + 1),
+        "no such process"
+    );
+}
+
 /// An older window writes while the removal runs: it makes a new `ai-usage/` with a run's
 /// settings and adds an account, after every folder is moved aside and before any is emptied.
 /// What it made survives, the moved-aside data goes; with one account in use too (the
