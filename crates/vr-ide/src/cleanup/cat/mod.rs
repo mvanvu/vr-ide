@@ -33,7 +33,7 @@ use super::log::Log;
 use super::prio::{self, ChildEnd};
 use super::throttle::Throttle;
 use super::{Ctx, child_wall};
-use crate::orch::watchdog::Shimmed;
+use crate::supervise::watchdog::Shimmed;
 
 /// Who owns a category id.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

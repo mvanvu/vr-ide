@@ -1,6 +1,5 @@
 ---
 source: crates/vr-ide/src/terminal_tests.rs
-assertion_line: 1466
 expression: t.backend()
 ---
 " /home/user/DEV/shop                                                                                                    "
@@ -26,13 +25,13 @@ expression: t.backend()
 "                                                          │             1    2    3    4    5                           "
 "                                                          │             2    3    4    5    6                           "
 "                                                          │ Tiết     Đông chí              Trực       Phá               "
+"────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────"
 " 1 sh x  2 htop [0] x  +                                                                                    ctrl+` hide "
 "$ ls --color                                                                                                            "
 "docs  src  README.md  run.sh                                                                                            "
 "$ echo 'xin chào 世界'                                                                                                  " Hidden by multi-width symbols: [(18, " "), (20, " ")]
 "xin chào 世界                                                                                                           " Hidden by multi-width symbols: [(10, " "), (12, " ")]
 "$                                                                                                                       "
-"                                                                                                                        "
 "                                                                                                                        "
 "                                                                                                                        "
 "                                                                                                                        "

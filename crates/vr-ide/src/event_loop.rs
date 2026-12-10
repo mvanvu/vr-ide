@@ -272,7 +272,6 @@ pub fn background_pass(app: &mut App, now: Instant) {
     app.drain_search();
     app.drain_ws_job();
     app.tick(now);
-    crate::orch::runtime::tick(app, now);
     // Disk cleanup: the team janitor and the open-roots registry, off the UI thread.
     if crate::cleanup::tick(app, now) {
         app.dirty = true;
@@ -313,20 +312,12 @@ pub fn background_pass(app: &mut App, now: Instant) {
     if crate::ai::picker::sync(app, now) {
         app.dirty = true;
     }
-    // The Board view re-reads its file while shown (P2-11).
-    if crate::ai::board_tab::poll(app, now) {
-        app.dirty = true;
-    }
-    // The Monitor view re-reads the monitor store while shown, and the new-proposal notice (M8).
-    if crate::ai::monitor_tab::poll(app, now) {
-        app.dirty = true;
-    }
-    // An "AI: Start Team" whose copy check answered starts its session.
-    if crate::ai::team_start::poll(app) {
-        app.dirty = true;
-    }
     // A login shell PATH that could not be read is said once (A5).
     if crate::ai::login_path_notice(app) {
+        app.dirty = true;
+    }
+    // The start's removal of older versions' team data answered (D-WS2-47).
+    if crate::team_data::tick(app) {
         app.dirty = true;
     }
     // A session that lost a workspace root restarts at its idle point (P4-6).
@@ -339,10 +330,6 @@ pub fn background_pass(app: &mut App, now: Instant) {
     }
     // A session's hand-off or context fill clears its context and resumes it (HU-0).
     if crate::ai::auto_clear::tick(app, now) {
-        app.dirty = true;
-    }
-    // A team board that became all done gets its run report (R1).
-    if crate::ai::run_report::tick(app, now) {
         app.dirty = true;
     }
 }

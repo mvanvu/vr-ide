@@ -1040,8 +1040,10 @@ fn remote_forget_lists_each_saved_target_once_with_where_it_is_saved() {
     assert_eq!(rows[1].1, format!("alice@h  {}", ws(1)));
     assert_eq!(rows[2].1, format!("devbox  {}", ssh(1)));
     assert_eq!(rows[3].1, format!("bob@h:2222  {}", ssh(1)));
+    // `DEV` is a valid target with nothing saved: its info row first, then what holds it.
     let rows = crate::commands::remote::forget_rows(&app, "DEV");
-    assert_eq!(values(&rows), ["devbox"]);
+    assert_eq!(values(&rows), ["", "devbox"]);
+    assert_eq!(rows[0].1, format!("DEV  {}", app.t("rforget.row_nothing")));
     let rows = crate::commands::remote::forget_rows(&app, "ssh://alice@H");
     assert_eq!(values(&rows), ["alice@h"]);
     // The slash list shows the same rows.
@@ -1135,8 +1137,8 @@ fn remote_forget_asks_then_drops_only_the_targets_recent_entries() {
 }
 
 /// A target only in remote-recent and one only in ssh-recent are each forgotten from their
-/// list; `/remote forget` with no word takes the highlighted saved target, a typed part the
-/// first row it filters to.
+/// list; `/remote forget` with no word takes the highlighted saved target; a typed part that
+/// is no saved target is the first row (nothing saved), the saved one is reached with Down.
 #[test]
 fn remote_forget_a_target_saved_in_one_list_only() {
     let d = tempfile::tempdir().unwrap();
@@ -1151,6 +1153,7 @@ fn remote_forget_a_target_saved_in_one_list_only() {
         (Vec::<String>::new(), vec!["devbox".to_string()])
     );
     crate::slash_tests::slash(&mut app, "/remote forget dev");
+    crate::slash_tests::key(&mut app, KeyCode::Down);
     crate::slash_tests::key(&mut app, KeyCode::Enter);
     let (title, msg, ..) = confirm(&app);
     assert_eq!(title, app.tf("rforget.title", &[("target", &"devbox")]));
@@ -1221,8 +1224,8 @@ fn remote_forget_a_target_with_an_open_place_gets_the_full_question() {
     let mut w = Tied(world(true, vec![Script::Ok, Script::Ok]));
     let id = connect_place(&mut w, "bob@h");
     let rows = crate::commands::remote::forget_rows(&w.app, "bob");
-    assert_eq!(values(&rows), ["bob@h"]);
-    assert!(rows[0].1.contains(w.app.t("rforget.row_open")), "{rows:?}");
+    assert_eq!(values(&rows), ["", "bob@h"]);
+    assert!(rows[1].1.contains(w.app.t("rforget.row_open")), "{rows:?}");
     crate::commands::remote::forget_slash(&mut w.app, "ssh://bob@H").unwrap();
     assert_eq!(forget_asked(&w.app), Some(id));
     answer(&mut w.app, 1);
@@ -1268,4 +1271,80 @@ fn remote_forget_says_when_a_recent_file_cannot_be_rewritten() {
     let failed = app.tf("rforget.recent_failed", &[("target", &"alice@h")]);
     assert!(notices(&app).contains(&failed), "{}", notices(&app));
     assert!(recent_hosts(&app).is_empty());
+}
+
+/// Enter on typed text that is no saved target never asks about another target that holds
+/// the text (`web1` with `web10` saved, `h` with `bob@h`): a valid target says nothing is saved
+/// for it, an invalid one is refused, and no question opens; the saved target stays a row
+/// below, reached with Down.
+#[test]
+fn remote_forget_enter_on_a_typed_target_with_nothing_saved_asks_nothing() {
+    let d = tempfile::tempdir().unwrap();
+    let mut app = saved_window(d.path(), &[], &["web10", "bob@h"]);
+    for (typed, saved) in [("web1", "web10"), ("h", "bob@h")] {
+        let rows = crate::commands::remote::forget_rows(&app, typed);
+        assert_eq!(values(&rows), ["", saved], "{typed}: {rows:?}");
+        crate::slash_tests::slash(&mut app, &format!("/remote forget {typed}"));
+        crate::slash_tests::key(&mut app, KeyCode::Enter);
+        assert!(app.dialog.is_none(), "{typed}: no question");
+        let none = app.tf("rforget.nothing_saved", &[("target", &typed)]);
+        assert_eq!(crate::slash_tests::error(&app), Some(none), "{typed}");
+        crate::slash_tests::key(&mut app, KeyCode::Esc);
+    }
+    crate::slash_tests::slash(&mut app, "/remote forget bob@");
+    crate::slash_tests::key(&mut app, KeyCode::Enter);
+    assert!(app.dialog.is_none(), "bob@: no question");
+    assert_eq!(
+        crate::slash_tests::error(&app).as_deref(),
+        Some(app.t("ssh.err_not_valid"))
+    );
+    crate::slash_tests::key(&mut app, KeyCode::Esc);
+    assert_eq!(lists(&app, d.path()).1, ["web10", "bob@h"], "nothing went");
+    crate::slash_tests::slash(&mut app, "/remote forget web1");
+    crate::slash_tests::key(&mut app, KeyCode::Down);
+    crate::slash_tests::key(&mut app, KeyCode::Enter);
+    let (title, ..) = confirm(&app);
+    assert_eq!(title, app.tf("rforget.title", &[("target", &"web10")]));
+}
+
+/// `/remote fo…` lists the `forget` word first unless the typed text is a known host (a config
+/// host or a recent remote workspace), so a bare Enter fills `/remote forget `; a config host
+/// named `forget` keeps a row that opens it (`ssh://forget`), never the forget command.
+#[test]
+fn remote_forget_word_first_and_a_host_named_forget_stays_openable() {
+    use crate::commands::slash::{Row, Submit, submit};
+    let d = tempfile::tempdir().unwrap();
+    let app = saved_window(d.path(), &[("fo", "/srv/f")], &[]);
+    let as_rows = |rows: &[(String, String)]| -> Vec<Row> {
+        (rows.iter())
+            .map(|(v, l)| Row {
+                title: l.clone(),
+                detail: String::new(),
+                fill: format!("/remote {v}"),
+            })
+            .collect()
+    };
+    let hosts = vec!["forget".to_string()];
+    let rows = crate::commands::remote::rows(&app, "forg", &hosts);
+    assert_eq!(rows[0].0, "forget ", "{rows:?}");
+    let host = (rows.iter())
+        .position(|(_, l)| l.ends_with(app.t("ssh.row_config")))
+        .expect("the config host is listed");
+    assert_eq!(rows[host].0, "ssh://forget");
+    let list = as_rows(&rows);
+    match submit(app.lang(), "/remote forg", &list, 0) {
+        Submit::Fill(f) => assert_eq!(f, "/remote forget "),
+        other => panic!("{other:?}"),
+    }
+    match submit(app.lang(), "/remote forg", &list, host) {
+        Submit::Run(c, arg) => assert_eq!((c.name, arg.as_str()), ("remote", "ssh://forget")),
+        other => panic!("{other:?}"),
+    }
+    // A typed known host keeps its row first: the recent `fo`, the config host `forg`.
+    let rows = crate::commands::remote::rows(&app, "fo", &hosts);
+    assert_eq!(rows[0].0, "fo", "{rows:?}");
+    assert_eq!(rows.last().unwrap().0, "forget ");
+    let rows = crate::commands::remote::rows(&app, "forg", &["forg".to_string()]);
+    assert_eq!(rows[0].0, "forg", "{rows:?}");
+    assert_eq!(rows.last().unwrap().0, "forget ");
 }

@@ -10,9 +10,7 @@
 //!   user, no process and no open window in it);
 //! - (b) `target` / `target-*` folders of `<repo>/.ai-dev-team/workspace/qa-artifacts/<task>/`
 //!   (and of its `qc/` and `merge/`) older than 2 h, of any age below the disk floor;
-//! - (c) leftover plugin clones under `<state>/team` (the team's own cleanup rules, with the
-//!   team lock held only for the scan and the moves aside);
-//! - (d) the merged worktree itself (`git worktree remove`, never `--force`) once nothing but
+//! - (c) the merged worktree itself (`git worktree remove`, never `--force`) once nothing but
 //!   the removed targets was there.
 //!
 //! vr-ide code decides every step (USER-13); a check that cannot be made keeps the item. The
@@ -23,7 +21,6 @@
 
 use std::ffi::{OsStr, OsString};
 use std::io::Read;
-use std::os::fd::BorrowedFd;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -37,7 +34,6 @@ use super::procscan::{self, InUse};
 use super::registry::OpenRoots;
 use super::throttle::{Gate, Throttle};
 use super::{Ctx, child_wall, prio};
-use crate::ai::team;
 
 #[cfg(test)]
 #[path = "janitor_tests.rs"]
@@ -63,8 +59,6 @@ pub const TEAM_DIR: &str = ".ai-dev-team";
 pub const TEAM_BRANCHES: &str = "refs/heads/team/";
 /// Commits a worktree's HEAD log may name before it is too long to check.
 pub const HEAD_LOG_COMMITS: usize = 10_000;
-/// Time the pass must still have for (c) to start.
-pub const LEFTOVERS_MIN: Duration = Duration::from_secs(3);
 
 /// What one janitor pass did (the notice and [`super::PassReport`]).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -80,37 +74,18 @@ pub struct Done {
     pub log: Option<PathBuf>,
 }
 
-/// Takes one plugin leftover away: `(team fd, team folder, name)`, true when it went.
-pub(crate) type RemoveOne<'r> = dyn FnMut(BorrowedFd, &Path, &str) -> bool + 'r;
-
-/// The team's cleanup of `<state>`, given `go` and `remove` ([`Env::plugin_tmp`]).
-pub(crate) type PluginTmp<'a> = dyn Fn(&Path, &dyn Fn(Duration) -> bool, &mut RemoveOne) + 'a;
-
 /// What the janitor reads of the machine besides files and git (fakes in tests).
 pub(crate) struct Env<'a> {
     /// The user's processes ([`procscan::scan`]); called anew before every removal.
     pub in_use: &'a dyn Fn() -> InUse,
     /// The roots open in vr-ide windows ([`Ctx::open_roots`]); called anew before every removal.
     pub open_roots: &'a dyn Fn() -> OpenRoots,
-    /// The team's cleanup of `<state>/team` ([`team::cleanup_by`]): `go` gets how long the team
-    /// lock has been held, `remove` takes one name away while it is held.
-    pub plugin_tmp: &'a PluginTmp<'a>,
 }
 
 /// The janitor body of every window ([`super::JanitorBody`]).
 pub fn run(ctx: &Ctx, th: &mut Throttle, log: &mut Log) -> Done {
     let scan = || procscan::scan(Path::new("/proc"), fsx::euid(), procscan::DEADLINE);
     let open = || ctx.open_roots();
-    let tmp = |state: &Path, go: &dyn Fn(Duration) -> bool, remove: &mut RemoveOne| {
-        team::cleanup_by(
-            state,
-            Box::new(team::running_plugin_dirs),
-            team::now_secs(),
-            &team::pid_alive,
-            go,
-            remove,
-        );
-    };
     run_with(
         ctx,
         th,
@@ -118,7 +93,6 @@ pub fn run(ctx: &Ctx, th: &mut Throttle, log: &mut Log) -> Done {
         &Env {
             in_use: &scan,
             open_roots: &open,
-            plugin_tmp: &tmp,
         },
     )
 }
@@ -143,7 +117,7 @@ pub(crate) fn run_with(ctx: &Ctx, th: &mut Throttle, log: &mut Log, env: &Env) -
     if p.git.is_none() {
         p.say("janitor: no git program on an absolute PATH entry; worktrees are kept");
     }
-    // (a), and the worktrees (d) may remove once (b) and (c) are done.
+    // (a), and the worktrees (c) may remove once (b) is done.
     let mut merged = Vec::new();
     for repo in &repos {
         if p.ended {
@@ -159,13 +133,6 @@ pub(crate) fn run_with(ctx: &Ctx, th: &mut Throttle, log: &mut Log, env: &Env) -
         p.qa(repo);
     }
     // (c)
-    if !p.ended
-        && p.go()
-        && let Some(state) = ctx.dir.parent()
-    {
-        p.leftovers(state);
-    }
-    // (d)
     for m in merged {
         if p.ended {
             break;
@@ -390,7 +357,7 @@ struct Pass<'a, 'b> {
     ended: bool,
 }
 
-/// A worktree whose targets all went, for (d).
+/// A worktree whose targets all went, for (c).
 struct Merged {
     repo: PathBuf,
     wt: PathBuf,
@@ -518,7 +485,7 @@ impl Pass<'_, '_> {
     // ---- (a) worktrees and their targets ------------------------------------------------
 
     /// Removes the targets of every merged worktree of `repo`; returns the worktrees whose
-    /// targets all went, for (d).
+    /// targets all went, for (c).
     fn worktrees(&mut self, repo: &Path) -> Vec<Merged> {
         let mut out = Vec::new();
         if self.git.is_none() {
@@ -927,87 +894,7 @@ impl Pass<'_, '_> {
         }
     }
 
-    // ---- (c) plugin leftovers -----------------------------------------------------------
-
-    /// The team's own cleanup of `<state>/team` (old copies and clones no process uses). Under
-    /// the team lock each leftover is only moved aside, while the time the lock is held stays
-    /// below [`team::ASIDE_HOLD`] and the pass is not stopped, so a `/team` launch waiting for
-    /// the lock still gets it; the drains run after the lock is released.
-    fn leftovers(&mut self, state: &Path) {
-        let left = self
-            .th
-            .deadline()
-            .saturating_duration_since(self.ctx.clock.now());
-        if left < LEFTOVERS_MIN {
-            self.say("janitor: plugin leftovers skipped: less than 3 s left in this pass");
-            return;
-        }
-        let team_dir = state.join(team::TEAM_DIR);
-        self.say(&format!(
-            "janitor: plugin leftovers: old team copies in {} that no running process uses are moved aside, then drained",
-            team_dir.display()
-        ));
-        let ctx = self.ctx;
-        let deadline = self.th.deadline();
-        let go = |held: Duration| {
-            held < team::ASIDE_HOLD
-                && !ctx.stop.load(Ordering::Relaxed)
-                && ctx.clock.now() < deadline
-        };
-        let log = &mut *self.log;
-        let mut moved = Vec::new();
-        let mut refused = 0;
-        let mut remove = |_: BorrowedFd, team: &Path, name: &str| {
-            let path = team.join(name);
-            let Ok(expect) = fsx::Expect::of(&path) else {
-                return false;
-            };
-            if !std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir()) {
-                log.line(
-                    wall_secs(),
-                    &format!("janitor: kept {}: not a folder", path.display()),
-                );
-                return false;
-            }
-            log.line(
-                wall_secs(),
-                &format!(
-                    "janitor: remove plugin leftover {}: move aside, then drain",
-                    path.display()
-                ),
-            );
-            match fsx::aside(&ctx.dir, team, OsStr::new(name), expect) {
-                Ok(aside) => {
-                    moved.push((path, aside, expect));
-                    true
-                }
-                Err(e) => {
-                    log.line(
-                        wall_secs(),
-                        &format!("janitor: left {}: {e}", path.display()),
-                    );
-                    refused += 1;
-                    false
-                }
-            }
-        };
-        (self.env.plugin_tmp)(state, &go, &mut remove);
-        self.done.left += refused;
-        for (path, aside, expect) in moved {
-            let opts = WalkOpts {
-                max_entries: SIZE_BUDGET,
-                skip: None,
-            };
-            let bytes = fsx::walk(&aside, &opts, self.th).map_or(0, |s| s.bytes);
-            self.drain_aside(&path, &aside, expect, bytes);
-            if self.ended {
-                // The rest stays in the trash list; the next pass drains it.
-                break;
-            }
-        }
-    }
-
-    // ---- (d) the worktree itself --------------------------------------------------------
+    // ---- (c) the worktree itself --------------------------------------------------------
 
     fn remove_worktree(&mut self, m: &Merged) {
         let (repo, wt, bytes) = (m.repo.as_path(), m.wt.as_path(), m.bytes);

@@ -845,7 +845,7 @@ mod tests {
     use crate::cleanup::probe::{Psi, RealClock};
     use crate::cleanup::tests::FakeProbes;
     use crate::cleanup::{Ctx, SCAN_BOX, fsx};
-    use crate::orch::watchdog::Watchdog;
+    use crate::supervise::watchdog::Watchdog;
 
     /// The fake docker: records argv, the endpoint variables, cwd, env, stdin and nice, then
     /// answers from `<rec>/<name>.{out,code,sleep,linger}` by the command it was given

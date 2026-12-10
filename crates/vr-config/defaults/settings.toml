@@ -70,10 +70,11 @@ ai_auto_clear = true
 ai_auto_clear_context_left = 15
 
 # A local claude session vr-ide starts may read, create and edit files in every folder of the
-# open workspace without asking (`--permission-mode acceptEdits`, `--add-dir` per folder, Read and
-# Edit allows in vr-ide's own settings file for the session). A folder removed from the workspace
-# is taken back from running sessions at once. Shell commands still ask, `.claude/` files always
-# ask, and SSH workspace sessions are never changed. false: claude asks as it does on its own.
+# open workspace without asking (`--add-dir` per folder, Read and Edit allows in vr-ide's own
+# settings file for the session). It may write only in the folder it was started in, in the
+# folders the workspace lists at that moment and in vr-ide's state folder, never in vr-ide's
+# config folder; reads are never refused. Shell commands still ask, `.claude/` files always ask,
+# and SSH workspace sessions are never changed. false: claude asks as it does on its own.
 ai_edit_all_workspaces = true
 
 # Font of the window frontend (ignored by the terminal one). An empty family is the system
@@ -99,20 +100,6 @@ language = "en"
 install_dir = "~/.vr-ide-server"
 helper_download = true
 
-# The ai-dev-team plugin every local Claude session loads (vr-ide keeps a clone and read-only
-# snapshots of it under its state folder).
-#   plugin_repo    https:// address (no credentials) or an absolute local path for plugin work
-#   plugin_branch  the branch followed, fast-forward only
-#   plugin_work    vr-ide's working clone for approved monitor proposals; "" = <state>/team/work,
-#                  else an absolute path
-#   disk_floor_gb  free GiB below which vr-ide cleans the team's own build output even while the
-#                  machine is busy or on battery
-[team]
-plugin_repo = "https://github.com/mvanvu/ai-dev-team"
-plugin_branch = "master"
-plugin_work = ""
-disk_floor_gb = 20
-
 # Disk cleanup. "auto" = preselected in the Disk Cleanup view, "ask" = listed unchecked, "off" =
 # never shown. Nothing outside the AI team's own build output is removed without your confirm
 # in that view; team (the team's merged worktrees and their build output) takes "auto" or "off"
@@ -122,6 +109,8 @@ disk_floor_gb = 20
 #   docker_age_days        dangling images and build cache older than this are offered
 #   target_age_days        a cargo target/ not built for this long is offered
 #   node_modules_age_days  a node_modules untouched for this long is offered
+#   disk_floor_gb          free GiB below which vr-ide cleans the team's own build output even
+#                          while the machine is busy or on battery
 [cleanup]
 team = "auto"
 docker_dangling = "auto"
@@ -141,6 +130,7 @@ code_roots = []
 docker_age_days = 7
 target_age_days = 14
 node_modules_age_days = 30
+disk_floor_gb = 20
 
 # AI agent CLIs of the AI panel (f12, ctrl+f12, /ai <tool>); only the ones found on PATH are
 # offered. A user file that sets ai_tools replaces this whole list.

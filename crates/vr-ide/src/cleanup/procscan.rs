@@ -1,6 +1,6 @@
 //! Which paths the user's processes use (02_plan-cleanup.md §1, SEC-C1): for every process of
 //! our uid its cwd, root, exe, command line, comm, open files (at most [`FD_CAP`] fd links in
-//! all) and mapped files. Same pattern as `ai::team::plugin_dirs_in`, own code (M7). A scan
+//! all) and mapped files. A scan
 //! that cannot read one of our processes (bar the kernel-explained refusals of
 //! [`refusal_mark`]), passes the fd cap or misses its deadline is incomplete, and an
 //! incomplete scan blocks every path item. Processes of other uids are not read.

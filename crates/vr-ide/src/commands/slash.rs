@@ -260,13 +260,6 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
         ai,
     ),
     cmd(
-        "team",
-        "[@account]",
-        ArgKind::OptionalText,
-        "Start the AI team: claude with the ai-dev-team plugin, in the workspace folder; /team board, /team monitor, /team monitor on/off: the Team views and the monitor switch; /team report: the run report; /team update: download the newest ai-dev-team now; /team hangs-up, /team iam-back: type the plugin's command into the active claude tab",
-        team,
-    ),
-    cmd(
         "ssh",
         "[ssh args]",
         ArgKind::Ssh,
@@ -1256,58 +1249,6 @@ fn ai(app: &mut App, arg: &str) -> Result<(), String> {
         return crate::ai::usage::show(app, rest);
     }
     crate::ai::open_tool(app, arg)
-}
-
-/// `/team [@account]` is "AI: Start Team" (T4a): the account as for `/ai claude`.
-fn team(app: &mut App, arg: &str) -> Result<(), String> {
-    one_line(app, "team", arg)?;
-    // R1: `/team report` rebuilds the run report and opens it; an account named `report` is
-    // still reached as `/team @report`.
-    if arg.trim() == "report" {
-        return crate::ai::run_report::command(app);
-    }
-    // AW-4: `/team update` is "AI: Update Team Plugin" (an account named `update`: `@update`).
-    if arg.trim() == "update" {
-        crate::ai::team_update::run(app);
-        return Ok(());
-    }
-    // D-WS2-28: the views the palette does not list. An account named like a word below is
-    // still reached as `/team @word`.
-    match arg.trim() {
-        "board" => {
-            app.run_command("team.board", super::registry::CmdArgs::None);
-            return Ok(());
-        }
-        "monitor" => {
-            app.run_command("team.monitor", super::registry::CmdArgs::None);
-            return Ok(());
-        }
-        "monitor on" => {
-            super::team::monitor_set(app, true);
-            return Ok(());
-        }
-        "monitor off" => {
-            super::team::monitor_set(app, false);
-            return Ok(());
-        }
-        w if w.starts_with("monitor ") => {
-            return Err(app.t("team.takes").into());
-        }
-        _ => {}
-    }
-    // AW-5: shortcuts that type the plugin's command into the active claude tab.
-    match arg.trim() {
-        "hangs-up" => {
-            crate::ai::team_cmds::send(app, crate::ai::team_cmds::Cmd::HangsUp);
-            return Ok(());
-        }
-        "iam-back" => {
-            crate::ai::team_cmds::send(app, crate::ai::team_cmds::Cmd::IamBack);
-            return Ok(());
-        }
-        _ => {}
-    }
-    crate::ai::team_start::start(app, arg)
 }
 
 /// The W-1 checks apply: a missing folder, a file, a repeat or a folder nested in (or

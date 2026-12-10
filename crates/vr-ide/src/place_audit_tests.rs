@@ -70,13 +70,7 @@ const PATTERNS: &[&str] = &[
 
 /// A pattern that means another, local-only call in the files beneath a prefix: `(pattern,
 /// prefix, why)`. Kept narrow: the pattern still counts everywhere else.
-const OTHER_MEANING: &[(&str, &str, &str)] = &[(
-    ".reload()",
-    "orch/",
-    "`BoardStore::reload` of the team board in the repo's state folder (orch/store.rs, on \
-     LOCAL_STATE); the orchestrator never runs for a remote window (SEC-O13), not \
-     `Document::reload`",
-)];
+const OTHER_MEANING: &[(&str, &str, &str)] = &[];
 
 fn other_meaning(rel: &str, pattern: &str) -> bool {
     OTHER_MEANING
@@ -112,25 +106,6 @@ const LOCAL_STATE: &[&str] = &[
     // session has no capture), refused as `ai.changes` / `ai.keep` / `ai.revert` (LocalOnly);
     // runtime check: the remote AI start in tests/remote_guard.rs leaves `changes` empty.
     "ai/changes.rs",
-    // The team folder `<state>/team`: root checks, lock and old-copy cleanup (fd-based,
-    // SEC-T1/T2).
-    "ai/team.rs",
-    // P4-1: the ai-dev-team clone and snapshots under `<state>/team` (fd-based, the same root
-    // checks as ai/team.rs); used only for local-place Claude sessions (D119-3, P4-2a).
-    "ai/plugin_src.rs",
-    // P4-2a: team run records under `<state>/team/runs` (fd-based, the same root checks), and
-    // the test-only fixture origin next to a test's state folder.
-    "ai/run_record.rs",
-    "ai/plugin_fixture.rs",
-    // R1: the run log `<state>/ai-run-log/` (fd-based, the same root checks as `<state>/team`);
-    // written only for local sessions' reports and switches (a remote window's sessions report
-    // nothing local and never switch accounts, S8b).
-    "ai/run_log.rs",
-    // P4-2c (D118-6): a read-only look at a local claude account's `settings.json` and
-    // `plugins/installed_plugins.json` (`<state>/accounts/<n>` or the default config folder).
-    // `for_session` returns first in a remote window and for a start without the snapshot;
-    // runtime check: remote_ai_tests' `remote_ai_sessions_scan_no_local_plugin_installs`.
-    "ai/plugin_installs.rs",
     // P4-6: the session roots files under `<state>/ai-usage/` (0600, private folder, opened
     // without following links) and the hook, which runs in claude's process, never in a window.
     // `for_session`, `local_roots` and `sync` return first in a remote window; runtime check:
@@ -143,48 +118,14 @@ const LOCAL_STATE: &[&str] = &[
     "ssh/",
     "monitor.rs",
     "place.rs",
-    // The orchestrator is local-only by design (SEC-O13): its board store in the repo's team
-    // state folder, the heavy-command slots and the worker watchdog never run for a remote window.
-    "orch/store.rs",
-    "orch/heavy.rs",
-    "orch/watchdog.rs",
-    // Worker spawn (local-only, SEC-O13): its run files in the 0700 MCP run dir and the
-    // worktree check before claude starts there.
-    "orch/worker.rs",
-    // The runtime refuses remote windows before any local call; the shim is the re-executed
-    // vr-ide that supervises those local children (SEC-O8, SEC-O13).
-    "orch/runtime.rs",
-    // M6b: the runtime's monitor thread (started only by an orchestrator, never for a remote
-    // window): the D1 work clone's presence before the start reconcile.
-    "orch/runtime/monitor.rs",
-    "orch/shim.rs",
-    // The team account switch reads the local AI accounts folder (local-only, SEC-O13).
-    "orch/accounts.rs",
-    // The monitor store under `<state>/team/monitor/` (fd-based, owner and link checks of its
-    // own, SEC-M12); the monitor never runs for a remote window (AC-M14).
-    "orch/mon_store.rs",
-    // The monitor digest folders under the 0700 MCP run dir (fd-based, owner and link checks of
-    // their own, SEC-M2); the monitor never runs for a remote window (AC-M14).
-    "orch/mon_digest.rs",
-    // The monitor collector reads the local claude history and the repo's team files (fd-based,
-    // no-follow and owner checks of its own, SEC-M2); the monitor never runs remote (AC-M14).
-    "orch/mon_collect.rs",
-    // M7a: the D1 work clone (`<state>/team/work` or the user-level `team.plugin_work`, an
-    // absolute local path) and the plugin's check run on a temp checkout under `<state>/team`;
-    // git goes through vr-git-write. The monitor never runs for a remote window (AC-M14).
-    "orch/mon_apply.rs",
-    // M7b: the D2 overrides, their index and proposal files under `<state>/team` and the leader's
-    // snapshot in the 0700 MCP run dir (fd-based, no-follow and owner checks of their own,
-    // SEC-M7); written only for a native leader, which a remote window never gets (SEC-O13).
-    "orch/mon_override.rs",
-    // D-WS2-8: the monitor's pull request branch in the same work clone (git through
-    // vr-git-write) and `gh` started with `Command::new` (absolute path, cwd `/`, no shell);
-    // run only from the monitor thread or a Monitor view job of a local orchestrator, never for
-    // a remote window (AC-M14).
-    "orch/mon_pr.rs",
-    // P4-3: the state-folder migration takes a `LocalPath` only (made by `At::local`), and the
-    // team start refuses remote windows before it; no-follow checks of its own.
-    "orch/migrate.rs",
+    // The process-group watchdog and the `orch-shim` supervisor of the children Disk Cleanup
+    // starts on this machine; reached only from a cleanup pass, which never runs for a remote
+    // window.
+    "supervise/watchdog.rs",
+    "supervise/shim.rs",
+    // D-WS2-47: the one-time removal of vr-ide's old `<state>/team` and `<state>/ai-run-log`
+    // (no-follow, owner-checked), run once at start before any window or place exists.
+    "team_data.rs",
     // DC1: the disk cleanup engine's own folder `<state>/cleanup` (0700, owner-checked, opened
     // without following links), `/proc` and `/sys` readings and its low-priority children.
     // `cleanup::tick` returns first in a remote window (no thread, no file, no process); runtime
@@ -211,7 +152,7 @@ const LOCAL_STATE: &[&str] = &[
     // user's `/proc` entries for the busy check. Reached only from a cleanup pass.
     "cleanup/cat/tools.rs",
     // DC2: the team janitor works only on the window's LOCAL roots (`app.workspace`, never an
-    // SSH place, D153) inside team repos, plus vr-ide's own `<state>/team` leftovers.
+    // SSH place, D153) inside team repos.
     "cleanup/janitor.rs",
 ];
 
@@ -250,12 +191,10 @@ fn marker_of(comment: &str) -> Option<&'static str> {
 /// row. Rows are `(file, marker, count)` in path then marker order; each task edits only the
 /// rows of its own files (the leader merges).
 const MARKED: &[(&str, &str, usize)] = &[
-    ("ai/board_tab.rs", "guarded", 1),
     ("ai/mod.rs", "guarded", 2),
     ("ai/mod.rs", "local-state", 2),
     // S13b: `Root::on` hands a root of an SSH place back to that place (the session's folder).
     ("ai/mod.rs", "own-place", 2),
-    ("ai/monitor_tab.rs", "guarded", 1),
     ("ai/picker.rs", "local-state", 1),
     // S13b: the folders of the picked place, started on that place.
     ("ai/picker.rs", "own-place", 1),
@@ -320,11 +259,8 @@ const MARKED: &[(&str, &str, usize)] = &[
     // package location), their folders and `/proc/self/exe`; never a server path.
     ("newest.rs", "local-state", 11),
     // local-only (SEC-O13)
-    ("orch/mcp.rs", "local-state", 1),
     // local-only (SEC-O13)
-    ("orch/peer.rs", "local-state", 1),
     // local-only (SEC-O13)
-    ("orch/tools.rs", "local-state", 1),
     // S10a2: an SSH place's tab is watched by that place's own watches only.
     ("place_jobs.rs", "guarded", 1),
     // S11: a reconnected SSH place's tabs are watched by that place's own watches only.
@@ -1206,16 +1142,10 @@ fn place_audit_scanner_finds_every_pattern() {
 }
 
 #[test]
-fn place_audit_other_meaning_is_scoped_to_its_prefix() {
+fn place_audit_reload_counts_everywhere() {
     let src = "if let Err(e) = s.reload() {}\n";
-    assert!(scan_in("orch/merge.rs", src).is_empty());
-    assert_eq!(scan_in("ai/board_tab.rs", src).len(), 1);
+    assert_eq!(scan_in("ai/mod.rs", src).len(), 1);
     assert_eq!(scan_in("app.rs", src).len(), 1);
-    // Only the named pattern: a real call in an orch file still counts.
-    assert_eq!(
-        scan_in("orch/merge.rs", "std::fs::write(p, b)?;\n").len(),
-        1
-    );
     // The explorer's `reload(dir)` takes a folder and lists it through the window's fs.
     assert!(scan_in("commands/explorer.rs", "ex.reload(&d);\n").is_empty());
 }

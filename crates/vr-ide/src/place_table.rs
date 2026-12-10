@@ -32,15 +32,6 @@ pub const LOCAL_FOLDER: Where = LocalOnly("Opening a local folder");
 /// `active_base`), whatever place is active: with the old remote window gone (AC-R19 was
 /// about that window) it runs from every place.
 const PLAIN_SSH: Where = Any;
-/// T4a: the team copy and its `--plugin-dir` path are on the local disk; a server claude
-/// could not load them.
-const AI_TEAM: Where = LocalOnly("The AI team");
-/// P2-11: the board is read through the local orchestrator store (SEC-O13).
-const TEAM_BOARD: Where = LocalOnly("The team board");
-const TEAM_AGENT: Where = LocalOnly("The team agent view");
-/// M8 (AC-M14, SEC-M10): the monitor store is in the local state folder and its switch belongs
-/// to the local orchestrator.
-const TEAM_MONITOR: Where = LocalOnly("The team monitor");
 /// HU-0: the hand-off files are on the local disk; a server session is never typed into.
 const AI_CLEAR: Where = LocalOnly("Clearing an AI session's context");
 /// DC6 (02_plan-cleanup.md §3): the Disk Cleanup view scans and cleans this machine only (its
@@ -145,28 +136,10 @@ pub const COMMANDS: &[(&str, Where)] = &[
     ("ai.shrink", Any),
     ("ai.rename", Any),
     ("ai.close", Any),
-    ("ai.start_team", AI_TEAM),
-    // AW-4: downloads into the local state folder's plugin clone and snapshots.
-    ("ai.team_update", AI_TEAM),
     ("ai.clear_context", AI_CLEAR),
-    // AW-5: types the plugin's command into the active claude tab of this machine only.
-    ("ai.team_hangs_up", AI_TEAM),
-    ("ai.team_iam_back", AI_TEAM),
     ("ai.changes", AI_CHANGES),
     ("ai.keep", AI_CHANGES),
     ("ai.revert", AI_CHANGES),
-    ("team.board", TEAM_BOARD),
-    ("team.agent", TEAM_AGENT),
-    // P2-17: the import writes the local board store; the questions live in the local
-    // orchestrator. Both are the team board's (`// place: local-only`, SEC-O13).
-    ("team.import_board", TEAM_BOARD),
-    ("team.answer", TEAM_BOARD),
-    // R1: the report is built from the local board and vr-ide's own run log.
-    ("team.report", TEAM_BOARD),
-    // M8: the Monitor view reads the local monitor store; the switch writes it.
-    ("team.monitor", TEAM_MONITOR),
-    ("team.monitor_destination", TEAM_MONITOR),
-    ("team.monitor_toggle", TEAM_MONITOR),
     ("cleanup.open", DISK_CLEANUP),
     // D-WS2-24: the welcome calendar card's view, held in memory; no workspace path.
     ("calendar.prev_month", Any),
@@ -195,7 +168,6 @@ pub const SLASH: &[(&str, Where)] = &[
     ("term bottom", Any),
     ("run", Placed),
     ("ai", Placed),
-    ("team", AI_TEAM),
     ("ssh", PLAIN_SSH),
     ("remote", Any),
     // FT-FORGET: rewrites only vr-ide's own recent lists in the local state folder (an open

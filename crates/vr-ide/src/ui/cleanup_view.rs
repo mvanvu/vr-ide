@@ -20,8 +20,8 @@ use crate::commands::cleanup::{
 };
 use crate::i18n::{self, Lang};
 use crate::theme::Theme;
-use crate::ui::orch_board::truncate;
 use crate::ui::palette::keep_end;
+use crate::ui::tabs::truncate;
 
 fn width_of(s: &str) -> usize {
     Span::raw(s).width()

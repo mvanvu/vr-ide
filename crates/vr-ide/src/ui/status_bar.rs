@@ -138,49 +138,20 @@ pub fn render_notice(buf: &mut Buffer, area: Rect, app: &App, theme: &Theme) {
 }
 
 pub fn render(buf: &mut Buffer, area: Rect, app: &App, theme: &Theme) {
-    // The attention badge takes the right end first: a session that needs the user is never
-    // hidden by the monitor mark, which only gets what the badge leaves. The bar reflows into
-    // the width left after both (its tiers drop detail as usual).
+    // The attention badge takes the right end first; the bar reflows into the width it leaves
+    // (its tiers drop detail as usual).
     let badge = (area.height > 0)
         .then(|| crate::ai::attention::badge(app, area.width))
         .flatten();
     let Some(parts) = badge else {
-        let area = render_monitor(buf, area, app, theme);
         render_bar(buf, area, app, theme);
         return;
     };
     let total = (width_of(&parts.0) + width_of(&parts.1)) as u16;
     buf.set_style(area, theme.status);
     let left = Rect::new(area.x, area.y, area.width - total, area.height);
-    let left = render_monitor(buf, left, app, theme);
     render_bar(buf, left, app, theme);
     crate::ai::attention::render_badge(buf, area, theme, &parts);
-}
-
-/// D-WS2-5: the team monitor's mark at the right end of `area` (the bar's, or what the
-/// attention badge leaves of it) while the monitor is on, whatever has the focus; the rest of
-/// the bar draws into what is left.
-fn render_monitor(buf: &mut Buffer, area: Rect, app: &App, theme: &Theme) -> Rect {
-    if area.height == 0 {
-        return area;
-    }
-    let Some(text) = crate::ai::monitor_tab::indicator(app, area.width) else {
-        return area;
-    };
-    let w = (width_of(&text) as u16).min(area.width);
-    let style = theme
-        .status
-        .fg(theme.ai_accent())
-        .add_modifier(ratatui::style::Modifier::BOLD);
-    buf.set_style(area, theme.status);
-    buf.set_stringn(
-        area.x + area.width - w,
-        area.y,
-        &text,
-        usize::from(w),
-        style,
-    );
-    Rect::new(area.x, area.y, area.width - w, area.height)
 }
 
 /// The remote segment drawn at the bar's left edge: the longest text of the link state that

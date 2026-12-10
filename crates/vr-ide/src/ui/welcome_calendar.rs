@@ -1073,12 +1073,9 @@ fn bordered_grid(shown: Shown, w: u16, lang: Lang, p: &Palette) -> Option<Grid> 
         slot >= first && slot < first + days
     };
     let rule_style = |pink: bool| if pink { p.pink } else { p.sep };
-    // A line or junction is pink only when every day cell touching it is a Sunday: the line
-    // between Saturday and Sunday and the junctions shared with other days keep the grid's tone.
-    let sunday_only = |cells: &[(isize, isize)]| {
-        let mut touching = cells.iter().filter(|&&(r, c)| has(r, c)).peekable();
-        touching.peek().is_some() && touching.all(|&(_, c)| c == 6)
-    };
+    // Sunday's cell is pink on all four sides: its left edge (the line shared with Saturday, with
+    // the junctions on it) and its right edge. Horizontal lines are pink only across Sunday itself.
+    let sunday_edge = |r: isize, j: isize| (j == 6 || j == 7) && (has(r - 1, 6) || has(r, 6));
     // The filled squares (today first, then the picked day) as (week, column), and the lines
     // touching one carry its fill as their meet colour: the window then paints the fill up to
     // the middle of those lines (vr_window `meet_color`); a terminal shows nothing of it.
@@ -1117,7 +1114,7 @@ fn bordered_grid(shown: Shown, w: u16, lang: Lang, p: &Palette) -> Option<Grid> 
                 has(r - 1, j - 1) || has(r, j - 1),
                 has(r - 1, j) || has(r, j),
             );
-            let sunday = sunday_only(&[(r - 1, j - 1), (r - 1, j), (r, j - 1), (r, j)]);
+            let sunday = sunday_edge(r, j);
             let glyph = box_glyph(up, down, left, right);
             rule.push(
                 glyph,
@@ -1147,7 +1144,7 @@ fn bordered_grid(shown: Shown, w: u16, lang: Lang, p: &Palette) -> Option<Grid> 
         for j in 0..=7isize {
             let edge = has(r, j - 1) || has(r, j);
             let style = meets(
-                rule_style(sunday_only(&[(r, j - 1), (r, j)])),
+                rule_style(has(r, 6) && (j == 6 || j == 7)),
                 &[(r, j - 1), (r, j)],
             );
             for line in [&mut solar, &mut lunar] {
@@ -2837,10 +2834,10 @@ mod tests {
         // Rounded corners, no square ones.
         assert!(rows.iter().all(|r| !r.contains(['┌', '┐', '└', '┘'])));
         // Lines are the theme's line colour, Sunday's own lines pink, today's cell filled. The
-        // line Sunday shares with a Saturday of the month keeps the line colour.
+        // line Sunday shares with Saturday is Sunday's left edge, pink too.
         assert_eq!(style_at(&grid.weeks[0], 9), p.sep);
         assert_eq!(style_at(&grid.weeks[0], 51), p.pink);
-        assert_eq!(style_at(&grid.weeks[1], 44), p.sep);
+        assert_eq!(style_at(&grid.weeks[1], 44), p.pink);
         assert_eq!(style_at(&grid.weeks[1], 51), p.pink);
         assert_eq!(style_at(&grid.weeks[1], 10), p.today);
         assert_eq!(style_at(&grid.weeks[2], 10), p.today);
@@ -3546,8 +3543,8 @@ mod tests {
     }
 
     /// Box glyphs drawn pink in a bordered grid must belong to Sunday cells alone: the Sunday
-    /// column's own rules (x0+43..x0+48), its right edge (x0+49) and the line at x0+42 only
-    /// where no Saturday cell touches it. Each Sunday cell's own rules and right edge are pink.
+    /// column's own rules (x0+43..x0+48), its right edge (x0+49) and the line at x0+42 (Sunday's left edge)
+    /// only where a Sunday cell touches it. Each Sunday cell's own rules and right edge are pink.
     #[test]
     fn sundays_pink_border_never_reaches_the_lines_of_other_days() {
         let p = palette();
@@ -3577,29 +3574,20 @@ mod tests {
                 } else {
                     vec![(k / 3) as isize]
                 };
-                let saturday = weeks_touching.iter().any(|&r| has(r, 5));
                 let sunday = weeks_touching.iter().any(|&r| has(r, 6));
                 let mut x = 0;
                 for ch in text(l).chars() {
                     let s = ch.to_string();
                     if boxes.contains(ch) {
                         let pink = style_at(l, x).fg == p.pink.fg;
-                        let own = (x0 + 43..=x0 + 49).contains(&x)
-                            || (x == x0 + 42 && !saturday && sunday);
+                        let own = (x0 + 43..=x0 + 49).contains(&x) || (x == x0 + 42 && sunday);
                         assert!(
                             !pink || own,
                             "{date:?} row {k} x {x} {s:?} is pink: {:?}",
                             text(l)
                         );
-                        if sunday && own && x != x0 + 42 {
+                        if sunday && own {
                             assert!(pink, "{date:?} row {k} x {x} {s:?} is not pink");
-                        }
-                        if x == x0 + 42 && saturday {
-                            assert_eq!(
-                                style_at(l, x).fg,
-                                p.sep.fg,
-                                "{date:?} row {k}: Sat|Sun line"
-                            );
                         }
                     }
                     x += text_width(&s);

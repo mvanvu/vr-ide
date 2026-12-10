@@ -80,7 +80,6 @@ const KEYSET_V2: &[(&str, &str, &str)] = &[
     ("global", "shift+f5", "ai.revert"),
     // HU-0: clear the active claude session's context now.
     ("global", "shift+f6", "ai.clear_context"),
-    ("global", "ctrl+f11", "team.import_board"),
     ("global", "ctrl+f1", "remote.connect"),
     ("ai", "ctrl+f8", "ai.grow"),
     ("ai", "ctrl+f9", "ai.shrink"),
@@ -185,7 +184,6 @@ const KNOWN: &[&str] = &[
     "ai.keep",
     "ai.revert",
     "ai.clear_context",
-    "team.import_board",
     "remote.connect",
 ];
 
@@ -1004,7 +1002,7 @@ fn ai_auto_clear_defaults_and_range() {
 
 /// D203: vr-ide has no away mode any more. Its old keys in a user's settings.toml are read
 /// without a warning, no setting of it is left in the defaults, and no key runs `ai.away` or the
-/// ai-dev-team shortcuts (palette only).
+/// ai-dev-team commands (all removed, D-WS2-47).
 #[test]
 fn the_retired_away_settings_and_key_are_gone() {
     let (_d, path) = write_user("ai_auto_away = false\nai_auto_away_minutes = 1440\n");
@@ -1012,7 +1010,12 @@ fn the_retired_away_settings_and_key_are_gone() {
     assert!(w.is_empty(), "{w:?}");
     assert!(!vr_config::DEFAULT_SETTINGS.contains("ai_auto_away"));
     let (km, _) = Keymap::load(None);
-    for cmd in ["ai.away", "ai.team_hangs_up", "ai.team_iam_back"] {
+    for cmd in [
+        "ai.away",
+        "ai.team_hangs_up",
+        "ai.team_iam_back",
+        "team.import_board",
+    ] {
         assert!(km.keys_for(cmd).is_empty(), "{cmd}");
     }
     assert!(km.bindings().all(|(_, _, c)| c != "ai.away"));

@@ -117,9 +117,12 @@ when connected, the helper vr-ide installed on the server. `~/.ssh` is never tou
 
 `/remote forget [host]` forgets a saved target that has no section: with no word it lists every
 target the recent lists save (`remote-recent`, `ssh-recent`), once, and says where each is saved;
-after one question (Cancel selected) that names its rows, only those rows go. A target with an
-open section gets the SSH: Forget Target… question instead. `~/.ssh` is never touched. A host
-literally named `forget` stays reachable as a recent row (`/remote #n`).
+after one question (Cancel selected) that names this window's rows of it, every entry of that
+target goes from both lists and both files, and nothing of any other target. Typed text that is
+no saved target is the first row and Enter on it says nothing is saved (no question). A target
+with an open section gets the SSH: Forget Target… question instead. `~/.ssh` is never touched.
+`/remote fo` lists the `forget` word first (last when the typed text is a known host); a host
+literally named `forget` is listed and typed as `ssh://forget`.
 
 Git (read only): in a folder that is a git repository (or inside one) the gutter marks the lines
 of the active file that differ from the git index, unsaved changes included: a bar for added and
@@ -197,7 +200,6 @@ protocol does not send are marked).
 | `/term bottom` | Terminal panel at the bottom, for this session |
 | `/run <command>` | Type the command and Enter into the terminal (opens one) |
 | `/ai [<tool> [@account]]` | Start an AI tool of ai_tools in the AI panel (none: pick one); /ai rename <name>, usage, autoswitch on/off |
-| `/team [@account]` | Start the AI team: claude with the ai-dev-team plugin, in the workspace folder; /team board, /team monitor, /team monitor on/off: the Team views and the monitor switch; /team report: the run report; /team update: download the newest ai-dev-team now; /team hangs-up, /team iam-back: type the plugin's command into the active claude tab |
 | `/ssh [ssh args]` | Open an SSH session, args as after ssh (none: list hosts) |
 | `/remote [host\|#n]` | Open a folder of an SSH host as this window's workspace (none: list hosts) |
 | `/remote forget [host]` | Forget a saved SSH target: its recent entries, after a question (none: list them); ~/.ssh is not touched |
@@ -236,42 +238,6 @@ vr-ide --uninstall-desktop            remove it (alone)
   Otherwise (SSH, a console, a terminal-only build) it runs in the terminal. If the window cannot
   be opened, it prints the reason on stderr and runs in the terminal instead.
 - The window does not need a terminal; the terminal mode needs an interactive one.
-
-## The ai-dev-team commands
-
-vr-ide has no away mode of its own: hang-up mode belongs to the ai-dev-team plugin, whose two
-commands you can type yourself into a claude tab, `/ai-dev-team:hangs-up` (it asks every open point
-once, then never asks again until you return) and `/ai-dev-team:iam-back` (it ends that and gives
-the return summary). Typed by you, they go to claude like any other line; vr-ide does not look at
-them.
-
-"AI: Hang Up (ai-dev-team)" (`ai.team_hangs_up`, also `/team hangs-up`) and "AI: I'm Back
-(ai-dev-team)" (`ai.team_iam_back`, also `/team iam-back`) are shortcuts for them: each types
-`/ai-dev-team:hangs-up` (or `/ai-dev-team:iam-back`) and Enter into the active AI tab, and does
-nothing else. They have no key of their own (`/team` only; the palette does not list them) and are not
-available in an SSH workspace. Nothing is typed, and one notice says why, when:
-
-- the active AI tab is not a running claude session on this machine;
-- claude's input line holds text you typed (send or clear it first);
-- claude's input line is not on screen: a question or permission dialog is open (the line would
-  answer it), or the tab is scrolled back.
-
-"AI: Update Team Plugin" (`ai.team_update`, run as `/team update`; not listed in the command palette) downloads the newest ai-dev-team
-from `team.plugin_repo` now instead of at the next five-minute check, with the same rules as that
-check (fast-forward only, time limits, one download at a time across vr-ide windows, the snapshot
-verified before use), without blocking the editor. One notice gives the result:
-`ai-dev-team: <old> → <new>`, `ai-dev-team: <commit> is the newest` or
-`ai-dev-team: update failed (…)`. The next session starts on the new snapshot; a running team run
-keeps the commit it started with. Pressing Enter in a team tab whose input box shows
-`/ai-dev-team:update` or `/update` (and no dialog) runs this command instead (the plugin's own
-update does not apply to vr-ide's copy): vr-ide clears the input line and does not send it to
-claude. Not available in an SSH workspace.
-
-"AI: Start Team" (`ai.start_team`, also `/team [@account]`) starts the team: in the focused plain
-claude session when it can, which then restarts as the team leader on its own conversation, else
-in a new team tab. "Team: Monitor On/Off" (`team.monitor_toggle`) says `Team monitor: ON` or
-`Team monitor: OFF`, and the status bar shows `Monitor ON` while it is on. Details in
-[team.md](team.md).
 
 ## Disk Cleanup
 

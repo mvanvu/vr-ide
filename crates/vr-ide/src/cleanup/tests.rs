@@ -16,7 +16,7 @@ use super::fsx::{self, Drained, Expect, Pending, TrashEntry, WalkOpts};
 use super::probe::{self, Battery, Clock, Probes, Psi};
 use super::throttle::{self, BATCH, Flow, Gate, Pace, Throttle, Unpaced};
 use super::*;
-use crate::orch::watchdog::Watchdog;
+use crate::supervise::watchdog::Watchdog;
 
 // ---- fakes ----------------------------------------------------------------------------------
 
@@ -345,6 +345,8 @@ fn eventually(cond: impl Fn() -> bool) -> bool {
     }
 }
 
+/// The plugin's run-heavy.sh lock slots: `AI_DEV_TEAM_LOCK` (else `$TMPDIR` or `/tmp` with
+/// run-heavy.sh's file name), then `.2`, `.3`, … for the other slots.
 #[test]
 fn heavy_lock_paths_match_the_heavy_runner() {
     let env = |k: &str| match k {
@@ -352,23 +354,25 @@ fn heavy_lock_paths_match_the_heavy_runner() {
         "AI_DEV_TEAM_SLOTS" => Some("3".to_string()),
         _ => None,
     };
-    let cfg = crate::orch::heavy::HeavyConfig::resolve(Path::new("/"), env);
     let ours = probe::heavy_lock_paths(env);
     assert_eq!(ours.len(), probe::MAX_HEAVY_SLOTS);
-    for n in 1..=3 {
-        assert_eq!(ours[n - 1], cfg.slot_lock(n), "slot {n}");
-    }
+    assert_eq!(ours[0], Path::new("/x/lk"));
+    assert_eq!(ours[1], Path::new("/x/lk.2"));
+    assert_eq!(ours[2], Path::new("/x/lk.3"));
     let tmp = |k: &str| match k {
         "TMPDIR" => Some("/t".to_string()),
         "AI_DEV_TEAM_SLOTS" => Some("1".to_string()),
         _ => None,
     };
-    let cfg = crate::orch::heavy::HeavyConfig::resolve(Path::new("/"), tmp);
-    assert_eq!(probe::heavy_lock_paths(tmp)[0], cfg.lock);
     assert_eq!(
-        cfg.lock,
-        Path::new("/t").join(probe::HEAVY_LOCK_NAME),
+        probe::heavy_lock_paths(tmp)[0],
+        Path::new("/t").join("ai-dev-team-heavy.lock"),
         "same file name as run-heavy.sh"
+    );
+    assert_eq!(probe::HEAVY_LOCK_NAME, "ai-dev-team-heavy.lock");
+    assert_eq!(
+        probe::heavy_lock_paths(|_| None)[0],
+        Path::new("/tmp").join(probe::HEAVY_LOCK_NAME)
     );
 }
 

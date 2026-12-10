@@ -734,11 +734,10 @@ fn the_ai_section_is_kept_for_the_ai_panel() {
     close(app);
 }
 
-/// SEC-T9: a file from before the kind loads every tab as ordinary; `kind = "team"` is kept;
-/// any other kind is cleared (ordinary); a path or flag field hand-written into a tab is not
-/// read and is gone once the file is written back.
+/// D-WS2-47: an old file's team tabs (`kind = "team"`, a hand-written path or flag field) load as
+/// ordinary tabs, and none of those fields is written back.
 #[test]
-fn the_ai_kind_loads_only_as_team_or_ordinary_and_no_path_is_read() {
+fn old_team_tab_fields_are_read_past_and_never_written_back() {
     let t = tree();
     let api = t.api.display();
     let tab = |extra: &str| {
@@ -747,10 +746,9 @@ fn the_ai_kind_loads_only_as_team_or_ordinary_and_no_path_is_read() {
         )
     };
     let body = format!(
-        "roots = [\"{api}\"]\n[ai]\nshown = true\n{}{}{}{}",
+        "roots = [\"{api}\"]\n[ai]\nshown = true\n{}{}{}",
         tab(""),
-        tab("kind = \"team\"\n"),
-        tab("kind = \"x\"\n"),
+        tab("kind = \"team\"\nrun = \"0f8e2c1a7b3d4e5f\"\n"),
         tab(
             "kind = \"team\"\nplugin_dir = \"/tmp/evil\"\nargs = [\"--plugin-dir\", \"/tmp/evil\"]\n"
         ),
@@ -758,57 +756,14 @@ fn the_ai_kind_loads_only_as_team_or_ordinary_and_no_path_is_read() {
     write_session(&t.state, &body);
     let mut app = launch(&t.state, &t.home);
     let ai = session::take_restored_ai(&mut app).unwrap();
-    let kinds: Vec<&str> = ai.sessions.iter().map(|s| s.kind.as_str()).collect();
-    assert_eq!(kinds, ["", "team", "", "team"]);
+    assert_eq!(ai.sessions.len(), 3);
+    assert!(ai.sessions.iter().all(|s| s.tool == "claude"));
+    session::set_ai(&mut app, ai);
     session::save_on_quit(&mut app);
     let saved = std::fs::read_to_string(t.state.join(SESSION_FILE)).unwrap();
-    assert_eq!(saved.matches("kind = \"team\"").count(), 2, "{saved}");
-    assert!(!saved.contains("kind = \"x\""), "{saved}");
-    assert!(
-        !saved.contains("evil") && !saved.contains("plugin"),
-        "{saved}"
-    );
-    close(app);
-}
-
-/// SEC-T9: a team tab is written as `kind = "team"` and nothing else of the team: no path,
-/// hash, flag or prompt; an ordinary tab gets no `kind` line.
-#[test]
-fn a_team_tab_is_saved_with_its_kind_only() {
-    let t = tree();
-    let mut app = launch(&t.state, &t.home);
-    let tab = |kind: &str| AiSession {
-        tool: "claude".into(),
-        folder: t.api.clone(),
-        label: "team".into(),
-        kind: kind.into(),
-        ..Default::default()
-    };
-    session::set_ai(
-        &mut app,
-        AiSection {
-            shown: true,
-            width: None,
-            sessions: vec![tab("team"), tab("")],
-        },
-    );
-    session::save_on_quit(&mut app);
-    let saved = std::fs::read_to_string(t.state.join(SESSION_FILE)).unwrap();
-    assert_eq!(saved.matches("kind").count(), 1, "{saved}");
-    assert!(saved.contains("kind = \"team\""), "{saved}");
-    for word in [
-        "plugin",
-        "ai-dev-team",
-        "dev-team",
-        "/team/",
-        "/snap/",
-        "--plugin-dir",
-    ] {
+    for word in ["kind =", "run =", "\"team\"", "evil", "plugin"] {
         assert!(!saved.contains(word), "{word}: {saved}");
     }
-    let back: Session = toml::from_str(&saved).unwrap();
-    assert_eq!(back.ai.sessions[0].kind, "team");
-    assert_eq!(back.ai.sessions[1].kind, "");
     close(app);
 }
 
@@ -1383,4 +1338,24 @@ fn qc_s11_hostile_ssh_entries() {
             .all(|f| !f.to_string_lossy().contains(".."))
     }));
     assert!(s.ssh.iter().all(|e| !e.target.starts_with('-')));
+}
+
+/// D-WS2-47: a session file written while vr-ide had team tabs still loads: its `[view]` table
+/// and a tab's `kind` and `run` are read past, and the tab comes back as a plain session.
+#[test]
+fn a_session_file_with_team_tabs_and_views_still_loads() {
+    let body = "roots = []\nactive_tab = 0\n\n[view]\nkind = \"agent\"\ntask = \"P2-1\"\n\n\
+                [ai]\nshown = true\n\n[[ai.sessions]]\ntool = \"claude\"\naccount = \"work\"\n\
+                folder = \"/w\"\nlabel = \"AI team\"\nkind = \"team\"\n\
+                run = \"0f8e2c1a7b3d4e5f\"\nsession_id = \"0f8e2c1a-7b3d-4e5f-9a1b-2c3d4e5f6a7b\"\n";
+    let s: Session = toml::from_str(body).unwrap();
+    let ai = s.ai;
+    assert!(ai.shown);
+    assert_eq!(ai.sessions.len(), 1);
+    assert_eq!(ai.sessions[0].tool, "claude");
+    assert_eq!(ai.sessions[0].account, "work");
+    assert_eq!(
+        ai.sessions[0].session_id,
+        "0f8e2c1a-7b3d-4e5f-9a1b-2c3d4e5f6a7b"
+    );
 }

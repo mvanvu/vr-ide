@@ -38,8 +38,8 @@ Contents: [Requirements](#requirements) · [Install](#install) · [Quick start](
   each, with a root picker when the window holds several folders (`ctrl+f12`); several accounts,
   their usage kept current from every vr-ide session and window (with an `as of` time when a
   reading is old), `Remove account…` that skips accounts in use, switching
-  account at a limit, auto-clear of context, agent notifications; `ctrl+click` on links; the
-  plugin's hang-up and back shortcuts ([AI panel](#ai-panel), [Dev team](#dev-team)).
+  account at a limit, auto-clear of context, agent notifications; `ctrl+click` on links
+  ([AI panel](#ai-panel)).
 - **SSH places:** one window with LOCAL and several servers, each with its own link; files,
   explorer, search, terminal and AI follow the active place; copy between places is refused; local-only
   features are locked in an SSH place; recent servers; Forget SSH Target ([SSH sessions](#ssh-sessions),
@@ -52,9 +52,6 @@ Contents: [Requirements](#requirements) · [Install](#install) · [Quick start](
   [Starting without a folder](#starting-without-a-folder)).
 - **Disk Cleanup:** sizes before, **Clean all** with one confirm and its total, freed size after
   ([Disk Cleanup](#disk-cleanup)).
-- **Dev team** (the ai-dev-team plugin): `/team`, also in a plain claude tab; the board and agent
-  views; the team monitor with an ON/OFF notice and one pull request per team run
-  ([Dev team](#dev-team)).
 - **Safety:** the AI accounts folder is kept out of open, Go to File, search, the explorer and
   links ([Safety model](#safety-model)).
 - **Not yet:** LSP ([Scope and roadmap](#scope-and-roadmap)).
@@ -829,9 +826,11 @@ config is not reopened (one notice names those tabs and the accounts to pick).
   a restored session reopens on the same account, or not at all (a notice) when its folder is
   missing or not safe — never on `default`.
 - Switch: right-click a session's tab ([Tab menu](#tab-menu)) and pick another account. The tab switches at once, busy or
-  not, with no question: it resumes the conversation by its id when that account shares the
-  history, else it starts a new conversation with the notice `claude@personal: new conversation;
-  the old one stays on claude@work`. Without a known id a restart (Enter on an exited tab, a
+  not, with no question, and keeps its name and folder: it resumes the conversation by its id
+  when that account can open it (for claude: the conversation's transcript is in that account's
+  history, which the shared history gives every account), else it starts a new conversation with
+  the one notice `claude@personal: new conversation; the old one stays on claude@work` (never
+  an id claude would only refuse). Without a known id a restart (Enter on an exited tab, a
   reopened tab) of a tool that has accounts also starts a new conversation, never `--continue`.
 - Remove: `del` on the account in the picker, or `Remove account…` in a tab's right-click menu
   (then the account; an account a session uses is not listed there). It asks first, and is
@@ -911,8 +910,12 @@ alone switches nothing; only the limit message does.
   shared, and accounts vr-ide has not yet seen working — an account counts as working once
   claude has run on it in vr-ide and reported its usage, so sign in and use each account once.
   An account that shows the login screen is taken as not working and the next one is tried.
-- Nothing is switched, and a notice says why, when the conversation id is not known yet (claude
-  reports it with its usage), or no account is left. When every other account is limited:
+- The conversation goes along only when the next account can open it, as for a switch by hand:
+  its transcript is in that account's history. When it cannot (the id is not known yet, claude
+  reports it with its usage, or the transcript is not there), the next account still takes over
+  on a new conversation, nothing is typed into it, and the notice ends `; new conversation, the
+  old one stays on claude@work` (never an id claude would only refuse).
+- Nothing is switched, and a notice says why, when no account is left. When every other account is limited:
   `all claude accounts are limited until 15:00` (the earliest reset of the others); otherwise
   each one with its reason, e.g. `no other claude account can be used now (claude: not used in
   vr-ide yet; claude@home: busy (being removed or set up); claude@team: limited until 15:00)`. The reasons: limited,
@@ -951,16 +954,13 @@ vr-ide, once the session is idle:
    user or a file over 1 KiB is removed and not used, with a notice);
 2. types `/clear` and Enter;
 3. waits for claude's input box (up to 30 seconds), then types the resume line (one line, control
-   characters dropped; an empty file gives `Continue the work from where you left off.`, for a
-   team leader `Read .ai-dev-team/workspace/02_tasks.md and continue the run from its hand-off line.`)
-   and Enter;
+   characters dropped; an empty file gives `Continue the work from where you left off.`) and Enter;
 4. shows one notice: `claude@work: context cleared and resumed`.
 
 Idle means: no output for 20 seconds, claude's idle input box on screen (not a trust, login or
 permission question, not scrolled back), you typed, pasted or clicked nothing in that tab for 20
-seconds, no account switch under way, and for a team leader no native workers running (a team run
-by another vr-ide is left alone). A tab is cleared at most once in 10 minutes. Typing into the tab
-after `/clear` leaves the resume line to you.
+seconds, and no account switch under way. A tab is cleared at most once in 10 minutes. Typing
+into the tab after `/clear` leaves the resume line to you.
 
 Context fill: when claude's own indicator (`Context left until auto-compact: 9%`, `Context low
 (9% remaining)`) shows `ai_auto_clear_context_left` percent or less (15 by default, 0 never asks)
@@ -970,8 +970,7 @@ there. No hand-off within 15 minutes: one notice, nothing else.
 
 - `ai_auto_clear = false` in `settings.toml` turns the automatic clear off; "AI: Clear Context
   Now" (`shift+f6`, also from a focused AI session) still clears the active claude session at once
-  with its hand-off line (or the default line), when claude is at its input box and no team
-  workers run.
+  with its hand-off line (or the default line), when claude is at its input box.
 - Local windows only: an SSH workspace's sessions run on the server, get no `VR_IDE_HANDOFF` and
   are never cleared from here; the command is refused there.
 - Hand-off files of ended runs are removed when the run ends, and those of ended vr-ide
@@ -980,29 +979,76 @@ there. No hand-off within 15 minutes: one notice, nothing else.
 Workspace access: a claude session vr-ide starts in a local window may read, create and edit
 files in every folder of that window's workspace without asking. vr-ide passes
 `--add-dir <folder>` for each folder, and its own per-session settings file allows `Read` and
-`Edit` on those folders. No permission mode is set: claude's own mode applies. When
-you remove a folder from the workspace, every running session loses it at once: a
-PreToolUse hook (`vr-ide hook-roots`) reads the session's current folder list on each file tool
-call and shell command (Bash, PowerShell, Monitor) and refuses a call that names a path in a
-removed folder or runs in one. The session is then restarted on its conversation at its next idle
-point, so its new start no longer names that folder. A folder added while a session runs is not
-refused, but claude asks for it until the session is restarted.
+`Edit` on those folders. No permission mode is set: claude's own mode applies. A PreToolUse hook
+(`vr-ide hook-roots`) reads the session's current folder list on each file tool call and shell
+command (Bash, PowerShell, Monitor):
 
-- Shell commands still ask. Edits under a `.claude/` folder always ask (the team's
-  `.claude/worktrees/<name>/` folders count as ordinary folders). Files outside the workspace are
-  left to claude, which asks as usual.
+- The session may write in the folder it was started in (for its whole run), in every folder the
+  workspace lists at that moment, and in vr-ide's state folder (`~/.local/state/vr-ide/` by
+  default). Any other write is refused, and the reason names the state folder as the place for
+  other files. A folder you remove from the workspace is no longer writable for running sessions
+  (unless it lies in their start folder); nothing else changes and no session is restarted.
+- Reads are never refused, anywhere.
+- Writes into vr-ide's config folder are refused, also when it lies in a writable folder.
+- Edits under a `.claude/` folder always ask (`.claude/worktrees/<name>/` folders, where agents
+  keep their worktrees, count as ordinary folders).
+- A path is checked as written, with `..` folded and with every link followed; a writable folder
+  is taken as it was when vr-ide first saw it, so replacing it with a link later gains nothing.
+- For a shell command the hook works out what it writes, and only for the programs it knows:
+  redirections (`>`, `>>`, `&>`; `/dev/null` and the standard streams are fine); every argument
+  of `rm`, `rmdir`, `unlink`, `shred`, `truncate`, `touch`, `mkdir`, `mkfifo`, `mknod`, `chmod`,
+  `chown`, `chgrp`, `chattr`, `setfacl`, `mv`, `tee`, `gzip`, `gunzip`, `bzip2`, `bunzip2`, `xz`,
+  `unxz`, `zstd`, `rename` and PowerShell's file cmdlets; the destination of `cp`, `ln`,
+  `install`, `rsync`, `scp` (and the sources of a hard link, `ln` or `cp -l`, which becomes the
+  same file); the output of `dd`, `curl`, `wget`, `sort`, `unzip`, `tar`, `mktemp`; `git clone`
+  / `init` / `worktree add`, `git rm` / `mv`, and the working folder for the git commands that
+  change the working tree (`checkout`, `switch`, `restore`, `reset`, `apply`, `am`, `stash`,
+  `clean`, `pull`, `merge`, `rebase`, `cherry-pick`, `revert`, `commit`); `patch` (the working
+  folder and the files given); `sed -i` / `perl -i`; a `find` that deletes or runs such a
+  command; and the same inside `sh -c` (options before the script are skipped), `eval`,
+  `$(…)` or backquotes (also inside double quotes), a subshell right after a keyword
+  (`if(…)`), and a here-document or here-string fed to a shell, to `bash -`, `bash /dev/stdin`
+  or `. /dev/stdin`. Quoted characters are taken literally, and so are the characters of the
+  folder the command runs in. `~user` is that user's home, `~+` the folder the command runs
+  in; an unknown user, `~-`, or `~` / `$HOME` without a usable home folder is refused. A
+  command, working folder, home folder or `TMPDIR` holding a character of Unicode plane 16's
+  private-use area (U+100000 to U+10007F, never typed in practice; icon-font characters are
+  fine) is refused, because the hook uses those as stand-ins for quoted characters. Braces
+  are expanded the way bash does (`{a,b}`); for a glob (`*`,
+  `?`, `[…]`, an extglob group such as `@(…)`) the folder before it is checked, a glob that
+  could match vr-ide's config folder is refused and one that could match a `.claude` folder
+  asks. Your shell may set `dotglob`, `extglob` or `globstar`, so for the config folder a
+  leading `.` may match and `**` spans folders; for `.claude` a leading `.` counts when
+  written, when the command mentions `dotglob` or `GLOBIGNORE`, below the first folder level,
+  or when a `.claude` folder lies right there.
+- Removing, moving or changing the permissions of a folder that holds vr-ide's config folder
+  (`rm -rf ~/.config`, `mv`, `chmod`, `chown`, `chgrp`, `chattr`, `setfacl`, `rmdir`, `shred`,
+  `rename`, `Remove-Item`, `Move-Item`, `Rename-Item`) is refused, and so is a `find` started
+  there that deletes or runs such a program (`find ~ -delete`) and `rsync --delete` into it.
+  `mv` and `Move-Item` count only what they move away, not the destination (`mv f ~/` is
+  fine). Creating in or copying into such a folder (`cp f ~/`, `touch`, `mkdir`, a recursive
+  copy or an extract into it) is not checked against the config folder below it.
+- Stricter than bash: an unquoted absolute path that runs through a folder whose name holds
+  glob characters (`/home/me/app[v2]/f`) is judged as a glob by the folder before them, so a
+  write there is usually refused as outside (quote the path); a relative
+  path with `..` after a `cd` to a glob (`cd build*; rm ../f`) is judged as anywhere and
+  refused.
+- Not seen by the shell check: any other program's writes (a build, `npm install`, `zip`,
+  `split`, `awk -i inplace`, `7z`, a script or an interpreter's code), the files named inside a
+  patch, paths held in variables (other than `$HOME` / `$PWD`), passed through `xargs` or piped
+  into a shell (`echo … | sh`), and a link inside a writable folder that a glob matches. Shell
+  commands still ask as claude's own rules say.
+- All of this is a guard rail, not a lock: the state folder, which sessions may write, also holds
+  each session's own folder-list and settings files, so a session can change its own limits.
 - Never granted: your home folder itself, a folder holding vr-ide's state or config folder, and a
-  folder whose name has a line break. No session may write into vr-ide's state or config folder
-  (claude's account folders, the plugin snapshots under the state folder and the session's own
-  auto-clear hand-off file excepted). Shell commands that name vr-ide's state or config folder
-  are refused, reads included, since vr-ide cannot tell a read-only command reliably; the `Read`
-  tool may read those folders.
+  folder whose name has a line break.
+- If the folder list cannot be kept current for a running session, its file and shell tools are
+  refused and vr-ide restarts it on its conversation at its next idle point.
 - The grant needs claude 2.1.295 or later (its `onFailure: "block"` makes a failed hook refuse
   the call); with an older claude, or one whose version vr-ide cannot read from claude's
   `versions/` folder, sessions start without it and vr-ide says so once.
-- If the hook cannot read its input or the folder list, panics, or has not answered within 5
-  seconds, it refuses the call.
-- The native team leader never gets it: its allow list holds only the team tools.
+- If the hook cannot read its input (or, for a write or a shell command, the folder list),
+  panics, or has not answered within 5 seconds, it refuses the call.
 - `ai_edit_all_workspaces = false` in `settings.toml` turns all of this off for new sessions.
 - SSH workspace sessions are never changed.
 
@@ -1015,7 +1061,8 @@ from codex's files). This replaces your own `notify` setting from `~/.codex/conf
 sessions vr-ide starts. What follows from it:
 
 - The id is known only once codex finished its first answer in that run; a limit before that
-  gives the limit notice and `codex@work: session id not known; not switching accounts`.
+  still switches to the next account, with a new conversation there: the switch notice ends
+  `; new conversation, the old one stays on codex@work`.
 - A turn whose text is larger than 128 KiB (a big paste) reports no id: Linux does not let codex
   pass that much to vr-ide in one argument. Any smaller turn before or after it does.
 - Enter on an exited codex tab resumes its conversation by id even when you quit before codex
@@ -1268,50 +1315,26 @@ with your terminal's own paste shortcut (bracketed paste is supported).
 
 ## Dev team
 
-vr-ide includes a dev team: Claude Code agents (leader, developer, reviewer, QC, monitor) that
-plan, build, review and test a feature in your project. Start it with `/team` (`/team @account` to pick the account;
-the command palette does not list the Team commands; `/team board` opens the board, `/team monitor` the Monitor view). It needs the `claude`
-tool. With the AI panel focused on a plain local claude session (not a team, no team tab running
-in its folder, and `/team` naming no other account), Start Team makes no new tab: that session
-becomes the team leader. vr-ide ends the run, waits for the session to be idle, restarts the same
-tab on the same account and conversation (`--resume`) as a team run and types
-`/ai-dev-team:dev-team` into it once its input box shows; a notice asks you to type it yourself if
-it cannot be typed. Otherwise a new team tab opens as before. The team is the ai-dev-team Claude Code plugin: nothing is installed by you, vr-ide pulls it
-from its repository (settings `team.plugin_repo` and `team.plugin_branch`), checks it and gives each
-local `claude` session a read-only snapshot of it; a team run keeps the snapshot it started with,
-and a newer commit applies to the next run. Offline, sessions keep the last snapshot; before the
-first download an ordinary session starts without the plugin and the team does not start. A copy
-of the plugin installed in your Claude account is turned off in the sessions vr-ide starts (vr-ide's
-copy wins; the account's files are never changed). Sessions on an SSH server get no plugin. The
-team works on every vr-ide AI account. Local windows only; the native part is Linux only. The
-team's project state lives in `.ai-dev-team/`; a folder from an earlier vr-ide version is moved
-there once when the team starts. In a project with a `.ai-dev-team/` folder vr-ide also runs
-the team natively: the task board (JSON, rendered to markdown), scheduling, task worktrees and
-gated fast-forward merges, heavy-command slots shared with `run-heavy.sh`, headless workers, a
-team-wide account switch on a usage limit, and a Board tab and Agent tab (`Team: Show Board`,
-`Team: Show Agent`). Without it, or in a second vr-ide on the same repo, the team works as
-before. Details: [docs/team.md](docs/team.md).
+The AI dev team is the ai-dev-team Claude Code plugin: install it in claude and run it there
+(`/ai-dev-team:dev-team`). vr-ide has no team feature of its own: no `/team` commands, board,
+agent or monitor views, plugin download or hang-up shortcuts; its claude sessions are ordinary
+sessions, which load the plugins your Claude account has installed.
 
-The team monitor is vr-ide's own and is off until you switch it on with `/team monitor on` (`/team monitor off` switches it off)
-(it needs the native team; local windows only, refused in an SSH window). Each switch shows a
-notice, `Team monitor: ON (it scans while the team works)` or `Team monitor: OFF`, and while it is on the right end of the status
-bar shows `Monitor ON` (`MON` in a narrow bar). While it is on, vr-ide
-watches the run, decides itself when to scan (at most 4 scans an hour, never ahead of a waiting
-review) and gives a read-only model one sanitized digest to judge. The model's findings are
-checked by code; a run-fix reaches the team leader only as marked untrusted data, and one that
-would rewrite history, delete, push, use the network or change settings is shown to you instead.
-Rule changes it proposes (to the plugin's `skills/` and `agents/` Markdown) appear in **Team: Show
-Monitor** as a diff vr-ide rendered itself. While the monitor is on, each accepted text change is
-committed, checked and pushed to one pull request per team run on the plugin repository (never
-to its branch, never forced; without push access the commits stay local with the `git push` /
-`gh pr create` commands to run, see [docs/team.md](docs/team.md)), where you review and merge it; `r` there reverts it on the pull request, and `d`
-keeps it as a user-level override the next team leader gets instead. A proposal that changes
-code becomes a task on the board. `r` on a waiting proposal rejects it with a reason. vr-ide has
-no away mode, so nothing answers or approves for you; hang-up mode belongs to the plugin, and
-`/team hangs-up`
-and `/team iam-back` only type the plugin's command into the active claude tab on this machine
-(nothing is typed over a draft or a dialog). Details: [The team
-monitor](docs/team.md#the-team-monitor).
+A vr-ide without the team feature removes, at start, the team data that earlier versions kept
+in vr-ide's state folder: `~/.local/state/vr-ide/team` (the plugin copies, run records, monitor
+data) and `~/.local/state/vr-ide/ai-run-log`. It does so only while nothing uses them: while an
+older vr-ide window still runs a claude session from those plugin copies, or holds their lock,
+they stay and a later start removes them, without a notice. vr-ide tells "unused" by reading
+your processes in `/proc`; when it cannot read all of them (a process the kernel hides from
+you, or `/proc` not readable), it cannot be sure, so the data stays, again without a notice,
+for as long as that lasts. Each folder is first renamed to `<name>.removing-…` and then
+emptied, so a folder an older window makes meanwhile is left alone; a renamed folder left by a
+quit is removed at a later start. Nothing else is touched (never an AI account, never anything
+outside the state folder), no link is followed, and a notice lists what was removed. If
+something cannot be removed, a notice says why and the next start tries
+again. Disk Cleanup still removes what the plugin's team leaves in your projects
+([Disk Cleanup](#disk-cleanup)).
+
 
 ## Window and terminal
 
@@ -1525,7 +1548,6 @@ Built now:
 - Git: gutter, branch, inline blame and the blame column ([Git](#git)).
 - SSH places: a remote workspace next to the local folders ([Remote workspace over SSH](#remote-workspace-over-ssh)).
 - [Disk Cleanup](#disk-cleanup).
-- The dev team and its monitor ([Dev team](#dev-team)).
 
 Not yet:
 

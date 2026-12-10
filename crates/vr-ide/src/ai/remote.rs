@@ -338,7 +338,7 @@ fn act(app: &mut App, place: PlaceId, name: &str) -> Result<(), String> {
         return Ok(());
     }
     let start = spawn::Start::Mode(StartMode::New);
-    spawn(app, place, &tool, None, start, &folder, None, false)?;
+    spawn(app, place, &tool, None, start, &folder, None)?;
     app.ai.picker = None;
     app.ai.active = app.ai.sessions.len() - 1;
     super::reveal(app);
@@ -396,10 +396,9 @@ fn start(
 }
 
 /// A new session of `tool` on the server of SSH place `place` in its folder `root` (the
-/// remote half of [`super::spawn_kind_in`]): no account, no team copy, no plugin snapshot, no
+/// remote half of [`super::spawn_start_in`]): no account, no
 /// workspace grant, no change tracker, no usage files, no account switch. Its tab is that
 /// place's from the start.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn spawn(
     app: &mut App,
     place: PlaceId,
@@ -408,16 +407,12 @@ pub(crate) fn spawn(
     start_as: spawn::Start<'_>,
     root: &Path,
     name: Option<String>,
-    team: bool,
 ) -> Result<(), String> {
     if account.is_some() {
         return Err(crate::place::not_available(
             app.lang(),
             "AI accounts, usage and switching",
         ));
-    }
-    if team {
-        return Err(crate::place::not_available(app.lang(), "The AI team"));
     }
     let mode = server_mode(start_as);
     let (t, program, output) = start(app, place, tool, mode, root)?;

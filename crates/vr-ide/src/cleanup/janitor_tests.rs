@@ -17,7 +17,7 @@ use crate::cleanup::procscan::InUse;
 use crate::cleanup::tests::{FakeClock, FakeProbes};
 use crate::cleanup::throttle::Throttle;
 use crate::cleanup::{Ctx, DIR, log};
-use crate::orch::watchdog::Watchdog;
+use crate::supervise::watchdog::Watchdog;
 
 // ---- fixtures -------------------------------------------------------------------------------
 
@@ -240,11 +240,9 @@ impl Run {
     fn pass(&self, in_use: InUse) -> (Done, String) {
         let scan = move || in_use.clone();
         let open = || self.ctx.open_roots();
-        let tmp = |_: &Path, _: &dyn Fn(Duration) -> bool, _: &mut RemoveOne| {};
         self.pass_env(&Env {
             in_use: &scan,
             open_roots: &open,
-            plugin_tmp: &tmp,
         })
     }
 
@@ -900,11 +898,9 @@ fn a_build_started_in_a_second_worktree_while_the_first_is_cleaned_keeps_it() {
         }
     };
     let open = || open_with(&run, None);
-    let tmp = |_: &Path, _: &dyn Fn(Duration) -> bool, _: &mut RemoveOne| {};
     let (done, log) = run.pass_env(&Env {
         in_use: &scan,
         open_roots: &open,
-        plugin_tmp: &tmp,
     });
     assert!(!a.exists(), "{log}");
     assert!(b.join("target/debug/deps/f0").exists(), "{log}");
@@ -926,11 +922,9 @@ fn a_process_started_between_the_targets_and_the_worktree_removal_keeps_the_work
         }
     };
     let open = || open_with(&run, None);
-    let tmp = |_: &Path, _: &dyn Fn(Duration) -> bool, _: &mut RemoveOne| {};
     let (done, log) = run.pass_env(&Env {
         in_use: &scan,
         open_roots: &open,
-        plugin_tmp: &tmp,
     });
     assert!(!a.exists(), "{log}");
     assert!(!b.join("target").exists(), "{log}");
@@ -950,11 +944,9 @@ fn a_window_opened_mid_pass_on_a_second_worktree_keeps_it() {
         let late = (!a.join("target").exists()).then(|| b.join("src"));
         open_with(&run, late)
     };
-    let tmp = |_: &Path, _: &dyn Fn(Duration) -> bool, _: &mut RemoveOne| {};
     let (done, log) = run.pass_env(&Env {
         in_use: &scan,
         open_roots: &open,
-        plugin_tmp: &tmp,
     });
     assert!(!a.exists(), "{log}");
     assert!(b.join("target/debug/deps/f0").exists(), "{log}");
@@ -971,7 +963,6 @@ fn a_window_opened_mid_pass_on_a_second_worktree_keeps_it() {
     let (done, log) = run.pass_env(&Env {
         in_use: &scan,
         open_roots: &open,
-        plugin_tmp: &tmp,
     });
     assert!(!a.exists(), "{log}");
     assert!(b.join("b-0.txt").exists(), "{log}");
@@ -986,151 +977,15 @@ fn an_unreadable_window_list_keeps_everything() {
     let run = Run::new(&fx, vec![fx.repo.clone()]);
     let scan = free_of_processes;
     let open = || OpenRoots::default();
-    let tmp = |_: &Path, _: &dyn Fn(Duration) -> bool, _: &mut RemoveOne| {};
     let (done, log) = run.pass_env(&Env {
         in_use: &scan,
         open_roots: &open,
-        plugin_tmp: &tmp,
     });
     assert!(
         a.join("target").exists() && b.join("target").exists(),
         "{log}"
     );
     assert_eq!(done.removed, 0, "{done:?}\n{log}");
-}
-
-// ---- (c) plugin leftovers (minor 4) ---------------------------------------------------------
-
-/// `<state>/team` with an old copy, a clone of a dead process, one of this process and a name
-/// the team's cleanup never touches; returns the team folder.
-fn team_leftovers(fx: &Fx) -> PathBuf {
-    use std::os::unix::fs::PermissionsExt;
-    let state = fx.state.parent().unwrap();
-    std::fs::set_permissions(state, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let team = state.join(team::TEAM_DIR);
-    std::fs::create_dir(&team).unwrap();
-    std::fs::set_permissions(&team, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let copy = team.join("0123456789abcdef");
-    fill(&copy, 3, 100);
-    // Copies are read-only.
-    std::fs::set_permissions(copy.join("debug"), std::fs::Permissions::from_mode(0o500)).unwrap();
-    fill(&team.join(".tmp-999999999-x"), 1, 100);
-    fill(&team.join(format!(".tmp-{}-y", std::process::id())), 1, 10);
-    fill(&team.join("src"), 1, 10);
-    team
-}
-
-fn real_team_cleanup(state: &Path, go: &dyn Fn(Duration) -> bool, remove: &mut RemoveOne) {
-    let running = || team::RunningDirs {
-        values: Vec::new(),
-        complete: true,
-    };
-    team::cleanup_by(
-        state,
-        Box::new(running),
-        team::now_secs(),
-        &team::pid_alive,
-        go,
-        remove,
-    );
-}
-
-#[test]
-fn plugin_leftovers_are_moved_aside_under_the_lock_and_drained_after_it() {
-    let fx = Fx::new();
-    let team_dir = team_leftovers(&fx);
-    let run = Run::new(&fx, vec![fx.repo.clone()]);
-    let scan = free_of_processes;
-    let open = || run.ctx.open_roots();
-    let lock_free_after = std::cell::Cell::new(None);
-    let tmp = |s: &Path, go: &dyn Fn(Duration) -> bool, remove: &mut RemoveOne| {
-        real_team_cleanup(s, go, remove);
-        // Right after the team's cleanup returns, before any drain, a launch gets the lock.
-        let fd = rustix::fs::open(
-            &team_dir,
-            rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::DIRECTORY,
-            rustix::fs::Mode::empty(),
-        )
-        .unwrap();
-        let aside_left = std::fs::read_dir(&team_dir)
-            .unwrap()
-            .flatten()
-            .any(|e| e.file_name().to_string_lossy().starts_with(".vr-ide-trash"));
-        let shared = team::TeamLock::shared(rustix::fd::AsFd::as_fd(&fd), &team_dir).is_ok();
-        lock_free_after.set(Some((shared, aside_left)));
-    };
-    let (done, log) = run.pass_env(&Env {
-        in_use: &scan,
-        open_roots: &open,
-        plugin_tmp: &tmp,
-    });
-    assert_eq!(lock_free_after.get(), Some((true, true)), "{log}");
-    assert!(!team_dir.join("0123456789abcdef").exists(), "{log}");
-    assert!(!team_dir.join(".tmp-999999999-x").exists(), "{log}");
-    assert!(team_dir.join("src/debug/deps/f0").exists(), "{log}");
-    assert!(
-        team_dir
-            .join(format!(".tmp-{}-y", std::process::id()))
-            .exists()
-    );
-    assert_eq!(done.removed, 2, "{done:?}\n{log}");
-    assert!(done.freed >= 400, "{done:?}");
-    assert_eq!(done.left, 0, "{done:?}\n{log}");
-    // Plan line first, for each leftover.
-    let plan = log.find("remove plugin leftover").expect(&log);
-    let removed = log.find("janitor: removed ").expect(&log);
-    assert!(plan < removed, "{log}");
-    assert!(fsx::trash_read(&fx.state).unwrap().is_empty(), "{log}");
-    let only_trash = std::fs::read_dir(&team_dir)
-        .unwrap()
-        .flatten()
-        .all(|e| !e.file_name().to_string_lossy().starts_with(".vr-ide-trash"));
-    assert!(only_trash, "every aside folder drained\n{log}");
-}
-
-#[test]
-fn plugin_leftovers_wait_when_the_pass_has_less_than_3_s_or_the_lock_was_held_too_long() {
-    let fx = Fx::new();
-    let team_dir = team_leftovers(&fx);
-    let run = Run::new(&fx, vec![fx.repo.clone()]);
-    let scan = free_of_processes;
-    let open = || run.ctx.open_roots();
-    let tmp = |s: &Path, go: &dyn Fn(Duration) -> bool, remove: &mut RemoveOne| {
-        real_team_cleanup(s, go, remove)
-    };
-    let env = Env {
-        in_use: &scan,
-        open_roots: &open,
-        plugin_tmp: &tmp,
-    };
-    let (done, log) = run.pass_box(&env, Duration::from_secs(2));
-    assert!(team_dir.join("0123456789abcdef").exists(), "{log}");
-    assert_eq!(done.removed, 0, "{log}");
-    assert!(log.contains("less than 3 s"), "{log}");
-
-    // The team's cleanup stops removing once `go` says no (lock held too long, or stop): the
-    // first removal outlasts the hold, so the second leftover is kept for the next pass.
-    let mut calls = 0;
-    let mut remove = |_: rustix::fd::BorrowedFd, _: &Path, _: &str| {
-        calls += 1;
-        std::thread::sleep(team::ASIDE_HOLD + Duration::from_millis(50));
-        true
-    };
-    let cleaned = team::cleanup_by(
-        fx.state.parent().unwrap(),
-        Box::new(|| team::RunningDirs {
-            values: Vec::new(),
-            complete: true,
-        }),
-        team::now_secs(),
-        &team::pid_alive,
-        &|held| held < team::ASIDE_HOLD,
-        &mut remove,
-    );
-    assert_eq!(calls, 1, "the cutoff stops the second removal");
-    assert_eq!(cleaned.removed.len(), 1);
-    // This process's own `.tmp-` clone is always kept; the other kept name is the cut-off one.
-    assert_eq!(cleaned.kept.len(), 2);
 }
 
 // ---- the notice (minor 3) -------------------------------------------------------------------
@@ -1367,7 +1222,6 @@ fn size_labels_are_short() {
 fn body_without_processes(ctx: &Ctx, th: &mut Throttle, log: &mut log::Log) -> Done {
     let scan = free_of_processes;
     let open = || ctx.open_roots();
-    let tmp = |_: &Path, _: &dyn Fn(Duration) -> bool, _: &mut RemoveOne| {};
     run_with(
         ctx,
         th,
@@ -1375,7 +1229,6 @@ fn body_without_processes(ctx: &Ctx, th: &mut Throttle, log: &mut log::Log) -> D
         &Env {
             in_use: &scan,
             open_roots: &open,
-            plugin_tmp: &tmp,
         },
     )
 }
@@ -1673,11 +1526,9 @@ fn qa_target_in_use_is_kept_then_cleaned_once_the_process_is_gone() {
         }
     };
     let open = || run.ctx.open_roots();
-    let tmp = |_: &Path, _: &dyn Fn(Duration) -> bool, _: &mut RemoveOne| {};
     let (done, log) = run.pass_env(&Env {
         in_use: &scan,
         open_roots: &open,
-        plugin_tmp: &tmp,
     });
     assert!(!first.exists(), "{log}");
     assert!(
@@ -1825,54 +1676,4 @@ fn cleanup_team_off_runs_no_janitor_and_auto_does() {
         assert!(Instant::now() < until, "auto runs the body");
         std::thread::sleep(Duration::from_millis(5));
     }
-}
-
-#[test]
-fn plugin_leftover_lock_is_held_at_most_about_1_75_s_and_a_launch_gets_it() {
-    let fx = Fx::new();
-    let team_dir = team_leftovers(&fx);
-    for i in 0..30u32 {
-        std::fs::create_dir(team_dir.join(format!("{i:016x}"))).unwrap();
-    }
-    let t0 = Instant::now();
-    let launch = {
-        let team_dir = team_dir.clone();
-        std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(300));
-            let fd = rustix::fs::open(
-                &team_dir,
-                rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::DIRECTORY,
-                rustix::fs::Mode::empty(),
-            )
-            .unwrap();
-            let got = team::TeamLock::shared(rustix::fd::AsFd::as_fd(&fd), &team_dir).is_ok();
-            (got, t0.elapsed())
-        })
-    };
-    let mut slow = |_: rustix::fd::BorrowedFd, _: &Path, _: &str| {
-        std::thread::sleep(Duration::from_millis(100));
-        true
-    };
-    let cleaned = team::cleanup_by(
-        fx.state.parent().unwrap(),
-        Box::new(|| team::RunningDirs {
-            values: Vec::new(),
-            complete: true,
-        }),
-        team::now_secs(),
-        &team::pid_alive,
-        &|held| held < team::ASIDE_HOLD,
-        &mut slow,
-    );
-    let (got, at) = launch.join().unwrap();
-    assert!(got, "the launch got the lock (no Busy failure)");
-    assert!(at <= Duration::from_millis(2000), "{at:?}");
-    assert!(
-        at >= Duration::from_millis(1000),
-        "it did wait for the hold: {at:?}"
-    );
-    assert!(
-        !cleaned.kept.is_empty() && !cleaned.removed.is_empty(),
-        "cut off, rest for the next pass"
-    );
 }

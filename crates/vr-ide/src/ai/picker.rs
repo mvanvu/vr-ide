@@ -135,9 +135,6 @@ pub struct Picker {
     pub checked: Option<Instant>,
     /// The rows were read while the login shell's `PATH` was not known yet (A5).
     pub path_pending: bool,
-    /// Opened by "AI: Start Team": only claude is listed, and the choice starts the team
-    /// (a new conversation, no second step).
-    pub team: bool,
 }
 
 /// The name field of `+ Add account…`: what is typed and why Enter refused it.
@@ -166,19 +163,18 @@ impl Picker {
         prefer: Option<(&str, Option<&str>)>,
         back: Option<usize>,
     ) -> Picker {
-        Picker::build_for(app, folder, prefer, back, false)
+        Picker::build_for(app, folder, prefer, back)
     }
 
-    /// [`Picker::build`]; `team`: the team picker, which lists only claude. On the window's
+    /// [`Picker::build`] on the window's
     /// own place (LOCAL; until S10a the old remote window's).
     pub fn build_for(
         app: &App,
         folder: PathBuf,
         prefer: Option<(&str, Option<&str>)>,
         back: Option<usize>,
-        team: bool,
     ) -> Picker {
-        Picker::build_in(app, PlaceId::LOCAL, folder, prefer, back, team)
+        Picker::build_in(app, PlaceId::LOCAL, folder, prefer, back)
     }
 
     /// [`Picker::build_for`] for sessions of `place`: an SSH place lists its server's tools.
@@ -188,7 +184,6 @@ impl Picker {
         folder: PathBuf,
         prefer: Option<(&str, Option<&str>)>,
         back: Option<usize>,
-        team: bool,
     ) -> Picker {
         if !place.is_local() {
             return Picker::build_remote(app, place, folder, prefer, back);
@@ -201,9 +196,6 @@ impl Picker {
         let mut rows = Vec::new();
         let mut missing = Vec::new();
         for tool in &app.settings.ai_tools {
-            if team && tool.name != spawn::TEAM_TOOL {
-                continue;
-            }
             if spawn::resolve(&tool.command, path.as_deref()).is_none() {
                 missing.push(tool.name.clone());
                 continue;
@@ -288,7 +280,6 @@ impl Picker {
             stamp,
             checked: None,
             path_pending,
-            team,
         }
     }
 
@@ -349,7 +340,6 @@ impl Picker {
             stamp: StoreStamp::default(),
             checked: None,
             path_pending: lookup.pending(),
-            team: false,
         }
     }
 
@@ -483,7 +473,7 @@ fn rebuild(app: &mut App, now: Instant) -> bool {
     let Some(old) = app.ai.picker.take() else {
         return false;
     };
-    let mut new = Picker::build_in(app, old.place, old.folder.clone(), None, old.back, old.team);
+    let mut new = Picker::build_in(app, old.place, old.folder.clone(), None, old.back);
     let same = |r: &Row| match (r, old.rows.get(old.selected)) {
         (
             Row::Choice { tool, account, .. },

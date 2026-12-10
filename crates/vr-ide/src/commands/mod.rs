@@ -18,7 +18,6 @@ pub mod search;
 pub mod slash;
 pub mod ssh;
 pub mod tab;
-pub mod team;
 pub mod terminal;
 pub mod workspace;
 

@@ -523,7 +523,10 @@ pub(crate) fn saved(app: &App) -> Vec<Saved> {
 
 /// The list rows of `/remote forget <typed>` as (value, label): the saved targets whose text
 /// holds what is typed (any case), a typed form of a saved target first; each label says
-/// where it is saved and whether a place of it is open.
+/// where it is saved and whether a place of it is open. Typed text that names no saved target
+/// comes first as an info row (empty value: Enter runs what was typed, which says nothing is
+/// saved for it or that it is not a valid target), so Enter never asks about a target that
+/// merely holds the typed text; those stay below, reached with Down.
 pub(crate) fn rows(app: &App, typed: &str) -> Vec<(String, String)> {
     let typed = typed.trim();
     let needle = typed.to_lowercase();
@@ -534,22 +537,29 @@ pub(crate) fn rows(app: &App, typed: &str) -> Vec<(String, String)> {
             || s.target.as_str().to_lowercase().contains(&needle)
     });
     list.sort_by_key(|s| !exact.as_ref().is_some_and(|t| t.same_place(&s.target)));
-    list.iter()
-        .map(|s| {
-            let mut notes = Vec::new();
-            if s.workspaces > 0 {
-                notes.push(app.tf("rforget.row_remote", &[("n", &s.workspaces)]));
-            }
-            if s.lines > 0 {
-                notes.push(app.tf("rforget.row_ssh", &[("n", &s.lines)]));
-            }
-            if s.place.is_some() {
-                notes.push(app.t("rforget.row_open").to_string());
-            }
-            let value = s.target.as_str().to_string();
-            (value.clone(), format!("{value}  {}", notes.join(" · ")))
-        })
-        .collect()
+    let named = (exact.as_ref()).is_some_and(|t| list.iter().any(|s| t.same_place(&s.target)));
+    let typed_row = (!typed.is_empty() && !named).then(|| {
+        let (shown, why) = match &exact {
+            Some(t) => (t.as_str().to_string(), app.t("rforget.row_nothing")),
+            None => (sanitize(typed), app.t("ssh.err_not_valid")),
+        };
+        (String::new(), format!("{shown}  {why}"))
+    });
+    let saved_rows = list.iter().map(|s| {
+        let mut notes = Vec::new();
+        if s.workspaces > 0 {
+            notes.push(app.tf("rforget.row_remote", &[("n", &s.workspaces)]));
+        }
+        if s.lines > 0 {
+            notes.push(app.tf("rforget.row_ssh", &[("n", &s.lines)]));
+        }
+        if s.place.is_some() {
+            notes.push(app.t("rforget.row_open").to_string());
+        }
+        let value = s.target.as_str().to_string();
+        (value.clone(), format!("{value}  {}", notes.join(" · ")))
+    });
+    typed_row.into_iter().chain(saved_rows).collect()
 }
 
 /// `/remote forget <target>`: the target goes through the one target validator first; an

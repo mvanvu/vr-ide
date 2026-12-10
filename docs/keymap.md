@@ -82,19 +82,9 @@ keys back with the panel shown).
 | `ai.changes` | AI: Show Changes | `f6` (the list of files changed while the active session ran, at the top of its tab, with the keys; again, or `escape`: closes it) |
 | `ai.keep` | AI: Keep Change | `f5` (only while the changes list has the keys or the editor shows a diff tab: drops the record, no question) |
 | `ai.revert` | AI: Revert Change | `shift+f5` (same places: asks, then writes the earlier version back; a created file goes to the trash) |
-| `ai.clear_context` | AI: Clear Context Now | `shift+f6` (also from a focused AI session: types `/clear` into the active claude session at its idle input box, then its hand-off line from `$VR_IDE_HANDOFF`, else a default line; refused while a team's workers run and in an SSH workspace; see "Clearing a session's context" in the README) |
+| `ai.clear_context` | AI: Clear Context Now | `shift+f6` (also from a focused AI session: types `/clear` into the active claude session at its idle input box, then its hand-off line from `$VR_IDE_HANDOFF`, else a default line; refused in an SSH workspace; see "Clearing a session's context" in the README) |
 | `ai.rename` | AI: Rename Session… | (palette; opens `/ai rename `) |
 | `ai.close` | AI: Close Session | (palette, or the tab's `x`; asks "Close session?" first while the agent runs) |
-| `ai.start_team` | AI: Start Team | (`/team [@account]`, not in the palette; claude with the ai-dev-team plugin, `--plugin-dir` on a verified snapshot and `/ai-dev-team:dev-team` as the first prompt of a new conversation) |
-| `team.board` | Team: Show Board | (`/team board`, not in the palette; the read-only task board in the AI panel, local windows only; `esc` closes it) |
-| `team.agent` | Team: Show Agent | (not in the palette; a worker's stream in the AI panel, local windows only; `esc` closes it) |
-| `team.report` | Team: Run Report | (`/team report`, not in the palette; rebuilds `.ai-dev-team/workspace/run-report.md` from the board and vr-ide's run log and opens it; local windows only) |
-| `team.monitor` | Team: Show Monitor | (`/team monitor`, not in the palette; the Monitor view in the AI panel, local windows only; `esc` closes it; see [team.md](team.md#the-team-monitor)) |
-| `team.monitor_toggle` | Team: Monitor On/Off | (`/team monitor on` and `/team monitor off` set it explicitly, not in the palette; switches the team monitor of this folder, off by default; only the vr-ide that runs the team; local windows only) |
-| `team.monitor_destination` | Team: Monitor Proposal Destination | (not in the palette; switches the selected text proposal between the plugin repository and a user-level override, same as `d` in the view; local windows only) |
-| `ai.team_hangs_up` | AI: Hang Up (ai-dev-team) | (`/team hangs-up`, not in the palette; types `/ai-dev-team:hangs-up` and Enter into the active claude tab, nothing else; see [commands.md](commands.md#the-ai-dev-team-commands)) |
-| `ai.team_iam_back` | AI: I'm Back (ai-dev-team) | (`/team iam-back`, not in the palette; types `/ai-dev-team:iam-back` and Enter into the active claude tab, nothing else) |
-| `team.import_board` | Team: Import Board | `ctrl+f11` (not in the palette; imports the markdown boards of `.ai-dev-team/workspace/` into their JSON even while rows are in progress; only the vr-ide that runs the repo's team, a second one on the repo refuses; refused in an SSH workspace; works from the Team board view too, not from a focused AI session) |
 
 On the right the panel takes the editor's full height under the tab bar and
 `terminal_width_percent` (40 % by default, at least 20 columns) of the editor column; drag the
@@ -220,7 +210,6 @@ A `ctrl+space` binding you add to `[terminal]` wins over the NUL rule.
 | `workspace.save_as` | Workspace: Save As… (opens `/ws save `) |
 | `workspace.open` | Workspace: Open… (opens `/ws open `: a folder or a `.vr-workspace` file) |
 | `workspace.open_recent` | Workspace: Open Recent (opens `/ws recent `; the welcome screen lists them too, a click opens one) |
-| `team.answer` | Team: Answer Question (not in the palette; the open `ask_user` question of the AI team; `a` in the Team board does the same; the answer goes only to the session that asked) |
 | `calendar.prev_month` | Calendar: Previous Month (the welcome calendar card; `‹` on its title row) |
 | `calendar.next_month` | Calendar: Next Month (`›` on the card's title row) |
 | `calendar.choose_month` | Calendar: Choose Month… (the month picker; a click on the card's month and year) |

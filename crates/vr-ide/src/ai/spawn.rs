@@ -92,122 +92,10 @@ impl Start<'_> {
     }
 }
 
-/// The only `ai_tools` entry a team session runs on (SEC-T12).
-pub const TEAM_TOOL: &str = "claude";
-
-/// The first prompt of a new team conversation: claude's positional prompt, never typed into
-/// the terminal (SEC-T11).
-pub const TEAM_PROMPT: &str = "/ai-dev-team:dev-team";
-
-/// The plugin name of the ai-dev-team snapshot (its `.claude-plugin/plugin.json`): claude
-/// names its agents `ai-dev-team:<name>` (D124: task workers run them).
-pub const PLUGIN_NAME: &str = "ai-dev-team";
-
-/// What a session is started as (P4-2a): an ordinary agent without the plugin, an ordinary
-/// local claude session on the ai-dev-team snapshot `plugin_src` has just verified, or the team
-/// ("AI: Start Team") on its run's pinned snapshot. The caller holds the snapshot's spawn lock
-/// until the start returns. The path lives only for this start: it is never stored (SEC-T8).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum Kind<'a> {
-    /// No `--plugin-dir`: a tool other than claude, a session on a server, or no snapshot.
-    #[default]
-    Ordinary,
-    /// A local claude session with `--plugin-dir <plugin_dir>` and no first prompt.
-    Plugin {
-        plugin_dir: &'a Path,
-    },
-    Team {
-        plugin_dir: &'a Path,
-    },
-}
-
-impl<'a> Kind<'a> {
-    /// A team session on `plugin_dir` when `team`; else an ordinary one, with the plugin when a
-    /// snapshot was given. A team session always has its snapshot (the check refuses without).
-    pub fn of(team: bool, plugin_dir: Option<&'a Path>) -> Kind<'a> {
-        match (team, plugin_dir) {
-            (true, Some(plugin_dir)) => Kind::Team { plugin_dir },
-            (_, Some(plugin_dir)) => Kind::Plugin { plugin_dir },
-            (_, None) => Kind::Ordinary,
-        }
-    }
-
-    /// The snapshot this start passes as `--plugin-dir`.
-    pub fn plugin_dir(self) -> Option<&'a Path> {
-        match self {
-            Kind::Ordinary => None,
-            Kind::Plugin { plugin_dir } | Kind::Team { plugin_dir } => Some(plugin_dir),
-        }
-    }
-
-    /// The same start without the plugin (a team start is kept). Only tests use it: a session
-    /// of an SSH place never reaches a local start (AC-T11).
-    #[cfg(test)]
-    pub fn without_plugin(self) -> Kind<'a> {
-        match self {
-            Kind::Plugin { .. } => Kind::Ordinary,
-            other => other,
-        }
-    }
-}
-
-/// `args` (the tool's words for `start`) for a session of `kind`. A claude session with a
-/// snapshot (ordinary or team) gets `--plugin-dir <dir>` as two elements in front (SEC-T8). A
-/// team session gets [`TEAM_PROMPT`] as the last word only on a new conversation, never on a
-/// start by id or a continue (SEC-T11), after `--`: an option of the user's `args` that takes
-/// several values (claude's `--add-dir <dirs...>`) would otherwise read the prompt as one more
-/// value. A session without a snapshot (SEC-T10), or any tool not named claude (SEC-T12), keeps
-/// `args` as they are.
-pub fn kind_args(tool: &str, kind: Kind<'_>, start: Start<'_>, args: &mut Vec<OsString>) {
-    let Some(plugin_dir) = kind.plugin_dir() else {
-        return;
-    };
-    if tool != TEAM_TOOL {
-        return;
-    }
-    args.splice(
-        0..0,
-        [
-            OsString::from("--plugin-dir"),
-            plugin_dir.as_os_str().to_owned(),
-        ],
-    );
-    if matches!(kind, Kind::Team { .. }) && start == Start::Mode(StartMode::New) {
-        args.push(OsString::from("--"));
-        args.push(OsString::from(TEAM_PROMPT));
-    }
-}
-
-/// The team MCP server's name in a leader's `--mcp-config` (P2-9).
-pub const TEAM_SERVER: &str = "vr-ide-team";
-
-/// The only permission a native leader gains (SEC-O9): the team server's tools.
-pub const TEAM_ALLOW: &str = "mcp__vr-ide-team__*";
-
-/// Set to `1` in a native leader's environment (the team's skill and guard read it); removed
-/// from every other agent's environment, so an inherited value never reaches a prose leader.
-pub const NATIVE_ENV: &str = "AI_DEV_TEAM_NATIVE";
-
 /// The hand-off file of a local claude run (HU-0, [`super::auto_clear`]): the session writes its
 /// one-line resume prompt there at a clean stop point and vr-ide clears its context and types
 /// that line back. Inherited values are removed with the other `VR_IDE_*` variables.
 pub const HANDOFF_ENV: &str = "VR_IDE_HANDOFF";
-
-/// A native team leader (P2-9): `--mcp-config <config>` as two elements in front of `args`,
-/// called after [`kind_args`], so `--plugin-dir` always follows and closes claude's variadic
-/// `--mcp-config <configs...>`. Only claude, only a team session; anything else is unchanged.
-pub fn native_args(tool: &str, kind: Kind<'_>, config: &Path, args: &mut Vec<OsString>) {
-    if tool != TEAM_TOOL || !matches!(kind, Kind::Team { .. }) {
-        return;
-    }
-    args.splice(
-        0..0,
-        [
-            OsString::from("--mcp-config"),
-            config.as_os_str().to_owned(),
-        ],
-    );
-}
 
 /// The words `tool` resumes one conversation by its id with (the id follows as its own
 /// argument). Fixed per tool like the account variables, never from settings: claude
@@ -466,16 +354,21 @@ impl LoginPath {
     }
 }
 
-/// vr-ide's own variables in `vars`: an agent never gets them. The team's worker marker is one
-/// (`orch::worker::WORKER_ENV`): only a worker's own settings set it, so the leader and every
-/// other session never carry an inherited one (review_P2-10 F1). So is the overrides snapshot
-/// path (`mon_override::ENV`): only a native leader's own start sets it, after this removal.
+/// Variables older vr-ide versions set only for their own team sessions (the worker mark, the
+/// overrides snapshot, the native leader mark). A value inherited from a shell one of them
+/// started must not steer the ai-dev-team plugin inside this vr-ide's sessions.
+pub const RETIRED_TEAM_VARS: [&str; 3] = [
+    "AI_DEV_TEAM_WORKER",
+    "VR_TEAM_OVERRIDES",
+    "AI_DEV_TEAM_NATIVE",
+];
+
+/// vr-ide's own variables in `vars`, current and retired: an agent never gets them.
 pub fn internal_vars(vars: impl Iterator<Item = (OsString, OsString)>) -> Vec<OsString> {
     vars.map(|(k, _)| k)
         .filter(|k| {
             k.as_bytes().starts_with(b"VR_IDE_")
-                || k == crate::orch::worker::WORKER_ENV
-                || k == crate::orch::mon_override::ENV
+                || RETIRED_TEAM_VARS.iter().any(|r| k.as_os_str() == *r)
         })
         .collect()
 }
@@ -577,6 +470,7 @@ mod tests {
             ("AI_DEV_TEAM_WORKERS", "kept"),
             ("VR_TEAM_OVERRIDES", "/inherited/overrides.md"),
             ("VR_TEAM_OVERRIDES_X", "kept"),
+            ("AI_DEV_TEAM_NATIVE", "1"),
         ]
         .map(|(k, v)| (OsString::from(k), OsString::from(v)));
         assert_eq!(
@@ -585,36 +479,9 @@ mod tests {
                 OsString::from("VR_IDE_LOG"),
                 OsString::from("VR_IDE_"),
                 OsString::from("AI_DEV_TEAM_WORKER"),
-                OsString::from("VR_TEAM_OVERRIDES")
+                OsString::from("VR_TEAM_OVERRIDES"),
+                OsString::from("AI_DEV_TEAM_NATIVE")
             ]
-        );
-    }
-
-    /// review_P2-10 F1: the leader's launch never carries the worker marker: its argv (native
-    /// tools included) names none, and an inherited one is removed from its environment.
-    #[test]
-    fn the_leader_launch_never_carries_the_worker_marker() {
-        let mut args = Vec::new();
-        let kind = Kind::Team {
-            plugin_dir: Path::new("/state/team/snap/0123456789abcdef0123456789abcdef01234567"),
-        };
-        kind_args("claude", kind, Start::Mode(StartMode::New), &mut args);
-        native_args(
-            "claude",
-            kind,
-            Path::new("/run/vr-ide/leader.json"),
-            &mut args,
-        );
-        assert_eq!(args[0], OsString::from("--mcp-config"));
-        assert!(
-            !args
-                .iter()
-                .any(|a| a.to_string_lossy().contains("AI_DEV_TEAM_WORKER"))
-        );
-        let inherited = [("AI_DEV_TEAM_WORKER", "1"), ("HOME", "/home/u")]
-            .map(|(k, v)| (OsString::from(k), OsString::from(v)));
-        assert!(
-            internal_vars(inherited.into_iter()).contains(&OsString::from("AI_DEV_TEAM_WORKER"))
         );
     }
 

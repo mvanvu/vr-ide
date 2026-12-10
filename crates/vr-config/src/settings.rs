@@ -11,8 +11,29 @@ pub const DEFAULT_SETTINGS: &str = include_str!("../defaults/settings.toml");
 
 /// Keys of features vr-ide no longer has, read from a user's settings.toml without a warning:
 /// `ai_auto_away` and `ai_auto_away_minutes` served vr-ide's own away mode (D203: away mode is
-/// the ai-dev-team plugin's).
-pub const RETIRED_SETTINGS: &[&str] = &["ai_auto_away", "ai_auto_away_minutes"];
+/// the ai-dev-team plugin's); the `[team]` table set up vr-ide's own copy of that plugin
+/// (D-WS2-47), its `disk_floor_gb` is read as `cleanup.disk_floor_gb` ([`carry_disk_floor`]).
+pub const RETIRED_SETTINGS: &[&str] = &["ai_auto_away", "ai_auto_away_minutes", "team"];
+
+/// A user file of before D-WS2-47 sets the disk floor as `team.disk_floor_gb`: it goes on as
+/// `cleanup.disk_floor_gb` unless the file sets that too. The rest of `[team]` is dropped.
+fn carry_disk_floor(user: &mut toml::Table) {
+    let Some(floor) = user
+        .get("team")
+        .and_then(toml::Value::as_table)
+        .and_then(|t| t.get("disk_floor_gb"))
+        .cloned()
+    else {
+        return;
+    };
+    // A `cleanup` that is not a table gets its own warning; nothing is carried then.
+    if let toml::Value::Table(c) = user
+        .entry("cleanup")
+        .or_insert_with(|| toml::Value::Table(toml::Table::new()))
+    {
+        c.entry("disk_floor_gb").or_insert(floor);
+    }
+}
 
 /// An AI agent CLI of the AI panel (D7, D14). Started as argv, never through a shell (SEC-8).
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
@@ -122,7 +143,9 @@ pub struct Settings {
     /// asked to write its hand-off; 0..=50, 0 never asks.
     pub ai_auto_clear_context_left: u8,
     /// A local claude session may read and edit every open local workspace root without a
-    /// prompt and loses a root the moment it leaves the workspace (P4-6, D130–D132).
+    /// prompt (P4-6, D130); it may write only in the folder it was started in, in the roots the
+    /// workspace lists at that moment and in vr-ide's state folder, never in vr-ide's config
+    /// folder; reads are never refused (D-WS2-35, D-WS2-38).
     pub ai_edit_all_workspaces: bool,
     /// Font family of the window frontend; empty = the system monospace font. One line, at most
     /// 100 characters.
@@ -136,83 +159,9 @@ pub struct Settings {
     pub language: UiLanguage,
     /// SSH workspaces: the helper's folder on the server and the helper download.
     pub remote: RemoteSettings,
-    /// The ai-dev-team plugin source (P4-1).
-    pub team: TeamSettings,
     /// Disk cleanup categories and age limits (02_plan-cleanup.md §3).
     pub cleanup: crate::cleanup::CleanupSettings,
     pub ai_tools: Vec<AiTool>,
-}
-
-/// The `[team]` table (02_plan-p4.md P4-1, D119-6). Missing keys take their defaults.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(deny_unknown_fields, default)]
-pub struct TeamSettings {
-    /// `https://` address without credentials, or an absolute local path ([`valid_plugin_repo`]).
-    pub plugin_repo: String,
-    /// The branch followed ([`valid_plugin_branch`]).
-    pub plugin_branch: String,
-    /// vr-ide's working clone for monitor proposals: empty = `<state>/team/work`, else an
-    /// absolute path. A user-level key only, never read from a project file.
-    pub plugin_work: String,
-    /// Free GiB below which the janitor cleans the team's output even when the machine is
-    /// busy or on battery (USER-14).
-    pub disk_floor_gb: u64,
-}
-
-impl Default for TeamSettings {
-    fn default() -> Self {
-        TeamSettings {
-            plugin_repo: DEFAULT_PLUGIN_REPO.to_string(),
-            plugin_branch: DEFAULT_PLUGIN_BRANCH.to_string(),
-            plugin_work: String::new(),
-            disk_floor_gb: 20,
-        }
-    }
-}
-
-/// `team.plugin_repo` when the user sets none.
-pub const DEFAULT_PLUGIN_REPO: &str = "https://github.com/mvanvu/ai-dev-team";
-/// `team.plugin_branch` when the user sets none.
-pub const DEFAULT_PLUGIN_BRANCH: &str = "master";
-
-/// Whether `url` may be `team.plugin_repo`: `https://<host>/...` without `user@` credentials,
-/// or an absolute path of plain components; no blank or control character. vr-git-write's
-/// `PluginUrl::new` applies the same rule again before git runs.
-pub fn valid_plugin_repo(url: &str) -> bool {
-    if url.is_empty() || url.len() > 2048 || url.bytes().any(|b| b <= b' ' || b == 0x7f) {
-        return false;
-    }
-    if let Some(rest) = url.strip_prefix("https://") {
-        let authority = rest.split('/').next().unwrap_or("");
-        return !authority.is_empty() && !authority.contains('@') && !url.contains('\\');
-    }
-    valid_abs_path(url) && !url.contains(':')
-}
-
-/// Whether `name` may be `team.plugin_branch`: a plain branch name.
-pub fn valid_plugin_branch(name: &str) -> bool {
-    let ok_chars = name
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || b"._/-".contains(&b));
-    !(name.is_empty()
-        || name.len() > 100
-        || !ok_chars
-        || name.starts_with(['-', '.', '/'])
-        || name.ends_with(['.', '/'])
-        || name.ends_with(".lock")
-        || name.contains("..")
-        || name.contains("//")
-        || name.contains("/."))
-}
-
-fn valid_abs_path(p: &str) -> bool {
-    p.starts_with('/')
-        && p.len() <= 4096
-        && !p.bytes().any(|b| b < b' ' || b == 0x7f)
-        && p[1..]
-            .trim_end_matches('/')
-            .split('/')
-            .all(|c| !c.is_empty() && c != "." && c != "..")
 }
 
 /// The `[remote]` table (02_plan-remote.md, R28). Missing keys take their defaults.
@@ -304,7 +253,8 @@ impl Settings {
                     file: path.to_owned(),
                     message: toml_error_message(&text, &e),
                 }),
-                Ok(user_table) => {
+                Ok(mut user_table) => {
+                    carry_disk_floor(&mut user_table);
                     for (key, value) in user_table {
                         // Legacy key: ai_presets is read as ai_tools.
                         let key = if key == "ai_presets" {
@@ -324,7 +274,7 @@ impl Settings {
                         }
                         // The [remote] table is applied key by key: a bad or unknown sub-key
                         // warns and only that key keeps its default.
-                        if key == "remote" || key == "team" || key == "cleanup" {
+                        if key == "remote" || key == "cleanup" {
                             match value {
                                 toml::Value::Table(sub) => {
                                     apply_table(&mut merged, &key, sub, path, &mut warnings)
@@ -580,7 +530,7 @@ fn trailing_comment(line: &str) -> &str {
     }
 }
 
-/// Applies the keys of a user `[remote]`, `[team]` or `[cleanup]` table one at a time onto
+/// Applies the keys of a user `[remote]` or `[cleanup]` table one at a time onto
 /// `merged`; the keys the built-in file has in that table are the known ones.
 fn apply_table(
     merged: &mut toml::Table,
@@ -650,20 +600,7 @@ fn parse(table: toml::Table) -> Result<Settings, String> {
     if !valid_install_dir(&s.remote.install_dir) {
         return Err(INSTALL_DIR_RULE.into());
     }
-    if !valid_plugin_repo(&s.team.plugin_repo) {
-        return Err(
-            "team.plugin_repo must be an https:// address without credentials or an absolute \
-             local path"
-                .into(),
-        );
-    }
-    if !valid_plugin_branch(&s.team.plugin_branch) {
-        return Err("team.plugin_branch must be a plain branch name".into());
-    }
-    if !s.team.plugin_work.is_empty() && !valid_abs_path(&s.team.plugin_work) {
-        return Err("team.plugin_work must be empty or an absolute path".into());
-    }
-    crate::cleanup::check(&s.cleanup, s.team.disk_floor_gb)?;
+    crate::cleanup::check(&s.cleanup)?;
     for (i, t) in s.ai_tools.iter().enumerate() {
         if !valid_tool_name(&t.name) {
             return Err(format!(
@@ -1060,86 +997,6 @@ mod remote_keys_tests {
     fn remote_that_is_not_a_table_warns_and_keeps_defaults() {
         let (s, w) = load("remote = 3\n");
         assert_eq!(s.remote, RemoteSettings::default());
-        assert_eq!(w.len(), 1, "{w:?}");
-    }
-}
-
-#[cfg(test)]
-mod team_tests {
-    use super::*;
-
-    fn load(text: &str) -> (Settings, Vec<ConfigWarning>) {
-        let d = tempfile::tempdir().unwrap();
-        let p = d.path().join("settings.toml");
-        std::fs::write(&p, text).unwrap();
-        Settings::load(Some(&p))
-    }
-
-    #[test]
-    fn team_defaults_follow_master_of_the_github_repo() {
-        let s = Settings::default();
-        assert_eq!(s.team.plugin_repo, "https://github.com/mvanvu/ai-dev-team");
-        assert_eq!(s.team.plugin_branch, "master");
-        assert_eq!(s.team.plugin_work, "");
-        assert_eq!(s.team, TeamSettings::default());
-        // A table: not offered by /set.
-        assert!(!Settings::names().iter().any(|n| n.starts_with("plugin")));
-    }
-
-    #[test]
-    fn team_keys_are_read_one_by_one() {
-        let (s, w) = load(
-            "[team]\nplugin_repo = \"/home/me/ai-dev-team\"\nplugin_branch = \"dev\"\n\
-             plugin_work = \"/home/me/work\"\n",
-        );
-        assert!(w.is_empty(), "{w:?}");
-        assert_eq!(s.team.plugin_repo, "/home/me/ai-dev-team");
-        assert_eq!(s.team.plugin_branch, "dev");
-        assert_eq!(s.team.plugin_work, "/home/me/work");
-        let (s, w) = load("[team]\nplugin_repo = \"ssh://git@x/y\"\nplugin_branch = \"dev\"\n");
-        assert_eq!(s.team.plugin_repo, DEFAULT_PLUGIN_REPO);
-        assert_eq!(s.team.plugin_branch, "dev");
-        assert!(
-            matches!(&w[..], [ConfigWarning::InvalidValue { key, .. }] if key == "team.plugin_repo"),
-            "{w:?}"
-        );
-        let (_, w) = load("[team]\nplugin_rep = \"x\"\n");
-        assert!(
-            matches!(&w[..], [ConfigWarning::UnknownSetting { key, .. }] if key == "team.plugin_rep"),
-            "{w:?}"
-        );
-    }
-
-    #[test]
-    fn plugin_repo_branch_and_work_rules() {
-        for good in [
-            "https://github.com/mvanvu/ai-dev-team",
-            "https://example.org/x.git",
-            "/srv/ai-dev-team",
-        ] {
-            assert!(valid_plugin_repo(good), "{good}");
-        }
-        for bad in [
-            "",
-            "http://github.com/x",
-            "git@github.com:x/y",
-            "file:///srv/x",
-            "https://u:p@github.com/x",
-            "https://",
-            "relative",
-            "/srv/../x",
-            "/srv/a b",
-        ] {
-            assert!(!valid_plugin_repo(bad), "{bad}");
-        }
-        for good in ["main", "release/v1", "dev-2"] {
-            assert!(valid_plugin_branch(good), "{good}");
-        }
-        for bad in ["", "-x", "a..b", "a.lock", "/a", "a b"] {
-            assert!(!valid_plugin_branch(bad), "{bad}");
-        }
-        let (s, w) = load("[team]\nplugin_work = \"rel/work\"\n");
-        assert_eq!(s.team.plugin_work, "");
         assert_eq!(w.len(), 1, "{w:?}");
     }
 }

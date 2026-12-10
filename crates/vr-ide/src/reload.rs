@@ -497,9 +497,8 @@ pub fn recovery_command(plan: &Plan, mode: Mode) -> String {
 }
 
 /// After the exit sequence (`event_loop::exit*`) of a vr-ide that asked for a reload: the App
-/// is dropped first, so the session lock, the orchestrator lock, its MCP socket, its workers
-/// and every other file it holds are let go before the new vr-ide starts (exec runs no
-/// destructor). A start that still fails is an error naming the reload file and the command
+/// is dropped first, so the session lock and every other file it holds are let go before the
+/// new vr-ide starts (exec runs no destructor). A start that still fails is an error naming the reload file and the command
 /// that restores it by hand.
 pub fn finish(
     mut app: App,
@@ -511,23 +510,7 @@ pub fn finish(
         return result;
     };
     result?;
-    // The repo whose orchestrator lock this window holds: the new vr-ide takes it over.
-    let held = app
-        .orch
-        .get()
-        .filter(|o| o.lock().is_some())
-        .map(|o| o.repo().to_path_buf());
     drop(app);
-    if let Some(repo) = held
-        && !wait_lock_free(&repo, LOCK_WAIT)
-    {
-        // Started anyway: the new window is then a viewer until the lock comes free.
-        eprintln!(
-            "vr-ide: the orchestrator lock of {} was still held after {} s; starting anyway",
-            repo.display(),
-            LOCK_WAIT.as_secs()
-        );
-    }
     restart(&plan, mode, launcher).map_err(|e| {
         anyhow::anyhow!(
             "cannot start {} again: {e}; the window state is kept in {}; to restore it, run: {}",
@@ -536,29 +519,6 @@ pub fn finish(
             recovery_command(&plan, mode)
         )
     })
-}
-
-/// How long [`finish`] waits for the orchestrator lock to come free before it starts the new
-/// vr-ide anyway.
-pub const LOCK_WAIT: Duration = Duration::from_secs(5);
-
-/// Waits up to `wait` until the orchestrator lock of `repo` can be taken (it is let go again at
-/// once): a thread of the dropped App, or a child another thread forked, may still hold it for
-/// a moment. True when it came free.
-pub fn wait_lock_free(repo: &Path, wait: Duration) -> bool {
-    let end = Instant::now() + wait;
-    loop {
-        match crate::orch::store::OrchestratorLock::try_acquire(repo) {
-            Ok(Some(lock)) => {
-                lock.release();
-                return true;
-            }
-            // The folder is gone or unreadable: nothing to wait for.
-            Err(_) => return true,
-            Ok(None) if Instant::now() >= end => return false,
-            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
-        }
-    }
 }
 
 /// Reload files older than this are removed at start.

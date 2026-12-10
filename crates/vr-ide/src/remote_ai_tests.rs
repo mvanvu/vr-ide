@@ -462,56 +462,6 @@ fn remote_ai_lost_session_says_so_and_enter_waits_for_the_link() {
     assert_eq!(app.ai.sessions[0].tab.status(), TermStatus::ConnectionLost);
 }
 
-// ---- AC-T11 (P4-2a): no ai-dev-team snapshot for a session on a server -----------------------
-
-/// AC-T11 with an SSH place active (the per-session model is
-/// `remote_ai_sessions_get_no_plugin_dir`): Enter on an exited server claude tab goes straight
-/// to the server's restart, with no snapshot check, and Start Team there is refused with the
-/// translated place notice, also without one.
-#[test]
-fn remote_ai_ssh_place_sessions_get_no_plugin_dir() {
-    let (_d, root) = project();
-    let local = tempfile::tempdir().unwrap();
-    let state = local.path().canonicalize().unwrap().join("state");
-    std::os::unix::fs::DirBuilderExt::mode(&mut std::fs::DirBuilder::new(), 0o700)
-        .create(&state)
-        .unwrap();
-    let (mut app, s) = remote_ai_app_after(&root, |app| {
-        app.ai.state_dir = Some(state.clone());
-        crate::ai::plugin_fixture::install(app, &state);
-        assert!(crate::ai::team_start::needs_check(app, "claude", false));
-    });
-    fake_server_session(&mut app, &root, TermStatus::ConnectionLost);
-    s.handle.kill();
-    wait_until("the link down", || s.remote.state() != LinkState::Connected);
-    press(&mut app, KeyCode::Enter);
-    assert!(app.ai.team_start.is_empty(), "no snapshot check");
-    assert!(
-        notices(&app).contains("not connected to devbox"),
-        "the server's restart path: {}",
-        notices(&app)
-    );
-    // Start Team on the server, from the palette and as `/team`: the translated place notice,
-    // no snapshot check (review_P4-2a #5).
-    let want = crate::place::not_available(app.lang(), "The AI team");
-    app.notices.clear();
-    app.run_command("ai.start_team", crate::commands::CmdArgs::None);
-    assert!(app.ai.team_start.is_empty(), "no snapshot check");
-    assert!(notices(&app).contains(&want), "{}", notices(&app));
-    app.notices.clear();
-    crate::slash_tests::slash(&mut app, "/team");
-    press(&mut app, KeyCode::Enter);
-    assert!(app.ai.team_start.is_empty(), "no snapshot check");
-    let said = format!(
-        "{} {}",
-        notices(&app),
-        crate::slash_tests::error(&app).unwrap_or_default()
-    );
-    assert!(said.contains(&want), "{said}");
-    // Nothing was cloned or exported for the server session.
-    assert!(!state.join("team").exists());
-}
-
 /// P4-6, D131: a session of an SSH workspace gets no workspace grant (no `--add-dir`, allows,
 /// hook or roots file), with the setting on and a local state folder there; a root change in
 /// that window writes no roots file either.
@@ -737,38 +687,6 @@ fn remote_ai_server_session_reads_no_local_account_state() {
         hits.is_empty(),
         "local account state touched in a remote window:\n{}",
         hits.join("\n")
-    );
-}
-
-/// D160: the plugin's start cleanup and prefetch wait while the window holds an SSH place and
-/// no LOCAL session (no local state work); the first pass with a LOCAL session runs both.
-#[test]
-fn remote_ai_plugin_tick_waits_for_a_local_session() {
-    let (_d, root) = project();
-    let (mut app, _s) = remote_ai_app(&root);
-    let state = tempfile::tempdir().unwrap();
-    app.ai.state_dir = Some(state.path().to_path_buf());
-    crate::ai::plugin_fixture::install(&mut app, state.path());
-    app.ai.plugin.started = false;
-    fake_server_session(&mut app, &root, TermStatus::Exited(0));
-    crate::ai::team_start::poll(&mut app);
-    assert!(
-        !app.ai.plugin.started,
-        "an SSH-only window ran the start cleanup"
-    );
-    assert!(
-        app.ai.plugin.next_prefetch.is_none(),
-        "an SSH-only window prefetched the plugin"
-    );
-    fake_session(&mut app, &root, TermStatus::Exited(0));
-    crate::ai::team_start::poll(&mut app);
-    assert!(
-        app.ai.plugin.started,
-        "a LOCAL session runs the start cleanup"
-    );
-    assert!(
-        app.ai.plugin.next_prefetch.is_some(),
-        "a LOCAL session prefetches the plugin"
     );
 }
 
@@ -1077,17 +995,11 @@ fn remote_ai_child_session_place() {
     std::fs::create_dir_all(&local).unwrap();
     let (mut app, _s, id) = local_ai_app_with_place(&local, &[&server]);
     app.ai.state_dir = Some(state.clone());
-    crate::ai::plugin_fixture::install(&mut app, &state);
-    assert!(
-        crate::ai::team_start::needs_check(&mut app, "claude", false),
-        "a local claude start would wait for the snapshot"
-    );
 
     // An SSH document active: the session runs on that server, in the place's folder.
     open_doc_in_place(&mut app, &server.join("a.txt"), id);
     app.places.last = PlaceId::LOCAL;
     crate::ai::open_tool(&mut app, "claude").unwrap();
-    assert!(app.ai.team_start.is_empty(), "no snapshot check");
     settle(&mut app, "the server session", |a| a.ai.sessions.len() == 1);
     let screen = wait_screen(&app, 0, "FAKE ready");
     assert!(screen.contains("FAKE args:--base|"), "{screen}");
@@ -1100,7 +1012,7 @@ fn remote_ai_child_session_place() {
     assert_eq!(s.tab.place(), id, "the session's tab is the place's");
     assert!(s.tab.is_remote());
     assert_eq!(s.account, None);
-    assert!(s.usage_file.is_none() && s.changes.is_none() && s.team_grant.is_none());
+    assert!(s.usage_file.is_none() && s.changes.is_none());
     assert!(!s.auto_switch);
     assert_eq!(
         app.ai.remote_tools.keys().copied().collect::<Vec<_>>(),
@@ -1113,7 +1025,6 @@ fn remote_ai_child_session_place() {
     typ_line(&mut app, "bye");
     wait_until("the agent's exit", || !app.ai.sessions[0].running());
     press(&mut app, KeyCode::Enter);
-    assert!(app.ai.team_start.is_empty(), "no snapshot check");
     let screen = wait_screen(&app, 0, "FAKE args:--base --continue|");
     assert!(
         screen.contains(&format!("FAKE pwd:{}|", server.display())),
@@ -1142,15 +1053,16 @@ fn remote_ai_child_session_place() {
     assert_eq!(app.ai.sessions[1].tab.place(), id);
     assert!(app.ai.sessions[1].tab.is_remote());
 
-    // A LOCAL document active: this machine, with the snapshot.
+    // A LOCAL document active: this machine.
     open_doc_in_place(&mut app, &local.join("b.txt"), PlaceId::LOCAL);
     app.places.last = id;
     // This machine has claude accounts (child_dirs), so a local start names one (D63).
     crate::ai::open_tool(&mut app, "claude @work").unwrap();
     settle(&mut app, "the local session", |a| a.ai.sessions.len() == 3);
     let screen = wait_screen(&app, 2, "FAKE ready");
+    // D-WS2-47: vr-ide gives no plugin of its own; the user's claude loads what it installed.
     assert!(
-        screen.contains("--plugin-dir"),
+        !screen.contains("--plugin-dir"),
         "{screen}\nnotices: {}",
         notices(&app)
     );
@@ -1168,12 +1080,10 @@ fn remote_ai_child_session_place() {
     println!("R25-CHILD-OK");
 }
 
-/// AC-T11 (P4-2a, rewritten for the place model): with a local plugin source in the window, a
-/// session of an SSH place never waits for a snapshot nor gets `--plugin-dir`: Enter on it and
-/// `/ai claude` from that place go straight to its server (here gone: "not connected to" the
-/// place's target), while a LOCAL claude start still checks the snapshot.
+/// A session of an SSH place starts only on its server: Enter on it and `/ai claude` from that
+/// place go straight to its server (here gone: "not connected to" the place's target).
 #[test]
-fn remote_ai_sessions_get_no_plugin_dir() {
+fn remote_ai_sessions_start_only_on_their_server() {
     let (_l, local) = project();
     let (_d, server) = project();
     let base = tempfile::tempdir().unwrap();
@@ -1183,10 +1093,6 @@ fn remote_ai_sessions_get_no_plugin_dir() {
         .unwrap();
     let (mut app, s, id) = local_ai_app_with_place(&local, &[&server]);
     app.ai.state_dir = Some(state.clone());
-    crate::ai::plugin_fixture::install(&mut app, &state);
-    assert!(crate::ai::team_start::needs_check(
-        &mut app, "claude", false
-    ));
     // The server goes away first: nothing may start in this process (no real claude).
     s.handle.kill();
     wait_until("the link down", || s.remote.state() != LinkState::Connected);
@@ -1194,7 +1100,6 @@ fn remote_ai_sessions_get_no_plugin_dir() {
     // Enter on an ended session of the place: its server's restart, no check.
     fake_session_on(&mut app, &server, TermStatus::ConnectionLost, id);
     press(&mut app, KeyCode::Enter);
-    assert!(app.ai.team_start.is_empty(), "no snapshot check");
     let want = format!("not connected to {PLACE_TARGET}");
     assert!(notices(&app).contains(&want), "{}", notices(&app));
 
@@ -1206,7 +1111,6 @@ fn remote_ai_sessions_get_no_plugin_dir() {
     open_doc_in_place(&mut app, &server.join("a.txt"), id);
     let e = crate::ai::open_tool(&mut app, "claude").unwrap_err();
     assert!(e.contains(&want), "{e}");
-    assert!(app.ai.team_start.is_empty(), "no snapshot check");
     assert_eq!(app.ai.sessions.len(), 1, "nothing started");
 }
 
@@ -1354,12 +1258,6 @@ fn remote_ai_active_place_is_the_session_place() {
     assert_eq!(app.active_place(), PlaceId::LOCAL);
 }
 
-#[test]
-fn remote_ai_team_refusal_is_translated() {
-    let vi = crate::place::not_available(Lang::Vi, "The AI team");
-    assert!(vi.contains("Nhóm AI"), "{vi}");
-}
-
 // ---- S8b: the rest of the AI features per place (USER-13, SEC-S3) -----------------------------
 
 /// S8b, USER-13: the tab menu follows the session's own place. Beside a local window, a session
@@ -1393,105 +1291,6 @@ fn remote_ai_tab_menu_follows_the_session_place() {
             .any(|r| matches!(r, M::Account { name, .. } if name == "work")),
         "{rows:?}"
     );
-}
-
-/// S8b, SEC-S3: the team board is this machine's. With a document of the SSH workspace active
-/// beside a local window, `Team: Show Board` is refused with the table's notice and no view
-/// opens; with a local document active it opens.
-#[test]
-fn remote_ai_board_refused_while_ssh_place_active() {
-    let (_l, local) = project();
-    let (_d, server) = project();
-    let (mut app, _s, id) = local_ai_app_with_place(&local, &[&server]);
-    open_doc_in_place(&mut app, &server.join("a.txt"), id);
-    assert_eq!(app.active_place(), id);
-    app.run_command("team.board", crate::commands::CmdArgs::None);
-    assert!(app.ai.board.is_none());
-    let want = crate::place::not_available(Lang::En, "The team board");
-    assert_eq!(count(&app, &want), 1, "{}", notices(&app));
-    open_doc_in_place(&mut app, &local.join("b.txt"), PlaceId::LOCAL);
-    assert_eq!(app.active_place(), PlaceId::LOCAL);
-    app.run_command("team.board", crate::commands::CmdArgs::None);
-    assert!(app.ai.board.is_some(), "{}", notices(&app));
-    assert_eq!(count(&app, &want), 1, "{}", notices(&app));
-}
-
-/// S8b review: `Team: Show Agent` is refused the same way while an SSH place is active (the
-/// refusal sits in the command, so session restore is not affected), and opens with a local
-/// document active.
-#[test]
-fn remote_ai_agent_refused_while_ssh_place_active() {
-    let (_l, local) = project();
-    let (_d, server) = project();
-    let (mut app, _s, id) = local_ai_app_with_place(&local, &[&server]);
-    open_doc_in_place(&mut app, &server.join("a.txt"), id);
-    assert_eq!(app.active_place(), id);
-    app.run_command("team.agent", crate::commands::CmdArgs::None);
-    assert!(app.ai.board.is_none());
-    let want = crate::place::not_available(Lang::En, "The team agent view");
-    assert_eq!(count(&app, &want), 1, "{}", notices(&app));
-    open_doc_in_place(&mut app, &local.join("b.txt"), PlaceId::LOCAL);
-    app.run_command("team.agent", crate::commands::CmdArgs::None);
-    assert!(app.ai.board.is_some(), "{}", notices(&app));
-    assert_eq!(count(&app, &want), 1, "{}", notices(&app));
-}
-
-const QC_BOARD: &str = "# Task board\n\n| ID | Title | Owner | Status | Rounds |\n|---|---|---|---|---|\n| T1 | a | be | done | 1 |\n";
-
-/// QC R1 AC6: an all-done board in an SSH place root gets no report (neither by the tick nor by
-/// `/team report` and Team: Run Report while the SSH place is active); the local root's board is
-/// the control and does get one.
-#[test]
-fn ssh_place_gets_no_report() {
-    use std::time::Instant;
-    let (_l, local) = project();
-    let (_d, server) = project();
-    for r in [&local, &server] {
-        std::fs::create_dir_all(r.join(".ai-dev-team/workspace")).unwrap();
-        std::fs::write(r.join(".ai-dev-team/workspace/02_tasks.md"), QC_BOARD).unwrap();
-    }
-    let (mut app, _s, id) = local_ai_app_with_place(&local, &[&server]);
-    // Control: the tick writes the local one.
-    let mut t = Instant::now();
-    for _ in 0..3 {
-        t += crate::ai::run_report::POLL;
-        crate::event_loop::background_pass(&mut app, t);
-    }
-    assert!(local.join(".ai-dev-team/workspace/run-report.md").exists());
-    assert!(!server.join(".ai-dev-team/workspace/run-report.md").exists());
-    // Only the SSH board: remove the local report and board.
-    std::fs::remove_file(local.join(".ai-dev-team/workspace/run-report.md")).unwrap();
-    std::fs::remove_file(local.join(".ai-dev-team/workspace/02_tasks.md")).unwrap();
-    open_doc_in_place(&mut app, &server.join("a.txt"), id);
-    assert_eq!(app.active_place(), id);
-    for _ in 0..3 {
-        t += crate::ai::run_report::POLL;
-        crate::event_loop::background_pass(&mut app, t);
-    }
-    app.run_command("team.report", crate::commands::CmdArgs::None);
-    let (c, arg) = crate::commands::slash::parse(Lang::En, "/team report").unwrap();
-    let _ = (c.run)(&mut app, &arg);
-    assert!(!server.join(".ai-dev-team/workspace/run-report.md").exists());
-    assert!(!local.join(".ai-dev-team/workspace/run-report.md").exists());
-}
-
-/// QC R1 AC6: a window that is itself remote does nothing for the report.
-#[test]
-fn remote_window_gets_no_report() {
-    use std::time::Instant;
-    let (_d, root) = project();
-    std::fs::create_dir_all(root.join(".ai-dev-team/workspace")).unwrap();
-    std::fs::write(root.join(".ai-dev-team/workspace/02_tasks.md"), QC_BOARD).unwrap();
-    let (mut app, _s) = remote_ai_app(&root);
-    let mut t = Instant::now();
-    for _ in 0..3 {
-        t += crate::ai::run_report::POLL;
-        crate::event_loop::background_pass(&mut app, t);
-    }
-    app.run_command("team.report", crate::commands::CmdArgs::None);
-    let (c, arg) = crate::commands::slash::parse(Lang::En, "/team report").unwrap();
-    let _ = (c.run)(&mut app, &arg);
-    assert!(!root.join(".ai-dev-team/workspace/run-report.md").exists());
 }
 
 // ---- QC S8a: argv/cwd/env logger helpers --------------------------------------------------------
@@ -1612,7 +1411,7 @@ mod qc_s8a {
             let b = &blocks[i];
             println!("S8A|{i}|argv={}|pwd={}", b.argv, b.pwd);
             assert_eq!(b.pwd, local, "this machine's folder");
-            assert!(b.argv.contains("--plugin-dir"), "{}", b.argv);
+            assert!(!b.argv.contains("--plugin-dir"), "{}", b.argv);
             assert!(b.argv.contains("--settings"), "{}", b.argv);
             assert!(
                 b.env.iter().any(|l| l.starts_with("CLAUDE_CONFIG_DIR=")),
@@ -1644,9 +1443,8 @@ mod qc_s8a {
                 .map(|l| l.to_string())
                 .collect()
         };
-        // The window's own background (the plugin snapshot refresh the fixture started) touches
-        // `team`; a server session must add nothing else: no settings file, roots file, account
-        // or login folder, `.claude` or `.codex`.
+        // A server session adds nothing under the state folder: no settings file, roots file,
+        // account or login folder, `.claude` or `.codex`.
         let prefix = format!("{state}/");
         let mut subs = std::collections::BTreeSet::new();
         for l in &lines[a..b] {
@@ -1677,7 +1475,7 @@ mod qc_s8a {
         );
         // `cleanup` is the local janitor's own folder: the window is local and its janitor serves
         // local roots only (D153), so its folder is expected here.
-        subs.retain(|s| !s.is_empty() && s != "team" && s != "cleanup" && !s.starts_with(".tmp"));
+        subs.retain(|s| !s.is_empty() && s != "cleanup" && !s.starts_with(".tmp"));
         assert!(
             subs.is_empty(),
             "unexpected state subfolders in the SSH window: {subs:?}"
@@ -1704,7 +1502,6 @@ mod qc_s8a {
         std::fs::create_dir_all(&local).unwrap();
         let (mut app, _s, id) = local_ai_app_with_place(&local, &[&server]);
         app.ai.state_dir = Some(state.clone());
-        crate::ai::plugin_fixture::install(&mut app, &state);
 
         // 1. an SSH document active: the session is the place's.
         open_doc_in_place(&mut app, &server.join("a.txt"), id);

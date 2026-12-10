@@ -4189,3 +4189,215 @@ target/ was 12 GB and is removed.
 - cargo test -p vr-config -p vr-core -p vr-window -p vr-remote: pass. First combined run: vr-remote tests/pty.rs repeated_large_pastes_into_a_server_program_that_reads_nothing_wait_and_it_lives failed once (/proc/pid assertion, flaky under load), passed on 2 single reruns and in the full --no-fail-fast rerun of vr-window + vr-remote (rc=0, 16 ok binaries). Recorded as flaky. vr-config 45+33+8, vr-core 182+6 passed.
 - Private-term grep on tracked files outside .ai-dev-team: 0 matches.
 - target/ was 14G; removed.
+
+## Verify FU-TEAMF1
+Run: `cargo test -p vr-ide --lib palette` -> 45 passed, 0 failed (incl. new dialog_tests test and render_palette_80x24 snapshot).
+Findings:
+- F1 (medium, BASE-23): by default, team.board, team.agent, team.monitor, team.monitor_toggle have no key (default keymap only binds ctrl+f11 = team.import_board) and no /team slash form (slash.rs handles only report, update, hangs-up, iam-back, [@account]). Their only callers were the palette; board_tab::show / agent_tab::show / monitor_tab::show are called only from commands/team.rs. They are now reachable only through a user-added [keys] binding. A user cannot open the Team board/monitor or switch the monitor without F1 any more.
+- F2 (low, BASE-20): docs/team.md:19 still says "Palette: **AI: Start Team**"; docs/team.md:37,44,68,197 and docs/commands.md:252 ("AI: Update Team Plugin") still name palette commands by title; team.md:307 fine.
+- No test elsewhere searches the palette for these ids (grep); only snapshot with a Team row was render_palette_80x24, regenerated.
+
+## Verify BUG-TCOPY
+Diff f658697 read in full (terminal.rs, ai/mod.rs, i18n, keymap.toml, README, docs/keymap.md, terminal_tests.rs). `cargo test -p vr-ide --lib terminal_tests` -> 86 passed, 0 failed (incl. the 3 ctrl_shift_c tests).
+Findings (non-blocking): (1) AI copy error text "AI: copy failed: {e}" is hardcoded English, same as the existing AI copy_selection (pre-existing pattern). (2) Doc comments in handle_key are over-long lines (fmt/clippy passed per dev). (3) Legacy --tui (ctrl+shift+c arrives as ctrl+c) is documented in the dev notes only, not in docs; keymap.md does not mention it.
+Key order: user [terminal]/[ai] keymap lookup first (user entry wins), then copy chord, before selection reset and before the exited check, so it covers plain, SSH, exited, full-screen tabs and AI sessions; ctrl+c unchanged; paste untouched; selection kept.
+
+## Rule check BUG-TCOPY
+| Rule | Result | Evidence |
+|---|---|---|
+| BASE-1 | pass | only copy chord, docs, i18n, tests |
+| BASE-3 | pass | red (3 failed) and green recorded in 04_dev_BUG-TCOPY.md |
+| BASE-20 | pass | keymap.toml [terminal] and [ai] comments, README, docs/keymap.md (Terminal and AI rows), doc comments name ctrl+shift+c |
+| BASE-23 | pass | shared handle_key for plain/SSH/exited/full-screen; AI path in ai/mod.rs; user keymap wins (lookup precedes); ctrl+c unchanged; paste unchanged; selection kept (test asserts); i18n nothing_to_copy in en and vi; --tui limitation: only in dev notes (minor) |
+| USER-5 | pass | one key, no fallback added |
+| USER-13 | pass | code decides copy vs notice |
+| USER-21 | pass | no private names in diff |
+
+QC_PASS
+
+## Verify BUG-ENVF
+- vr-config: 45+34+8 passed, `explorer_shows_hidden_and_ignored_by_default` ok.
+- vr-ide --lib explorer: 144 passed, 3 FAILED: `ui::tests::render_explorer`, `render_explorer_narrow`, `render_explorer_menu` (insta snapshots render_explorer_80x24, render_explorer_narrow, render_explorer_menu_80x24 stale after the default flip, not updated by the commit). `gitignored_env_files_show_by_default_and_toggle_hides_them` ok.
+- Code paths: Tree::children is one-dir lazy (ignored dirs not read until expanded); local, SSH section (list_on -> server fs_read::list with show_ignored) and toggle/`/set` reload read the same tree flag; ui/explorer.rs dims + marks ignored rows; README updated (line 584, example 1372); settings.toml updated.
+- Cost: search/index unchanged (README 536: ignored not searched); ignored rows now appear in tree (target/, node_modules/ listed, collapsed), shown dimmed with marker.
+
+## Rule check BUG-ENVF
+| Rule | Result | Evidence |
+|---|---|---|
+| BASE-1 | pass | diff limited to default, tests, README |
+| BASE-3 | pass | both new tests assert the new default; old default false would fail them |
+| BASE-20/47 | FAIL | 3 render_explorer* snapshots stale |
+| BASE-23 | pass | local/SSH/toggle//ignored/settings false paths share flag; lazy; dimmed |
+| USER-13 | pass | code decides |
+| USER-21 | pass | no private names in diff |
+QC_FAIL: stale snapshots
+
+## QC BUG-SSHSEC
+Commit bcc4c9e (binary built from it: qa-artifacts/BUG-SSHSEC/target/debug/vr-ide, build log qc/build.txt). Engines: cargo test, GNU screen + private sshd (127.0.0.1:59601, own keys/HOME/XDG; ~/.ssh, /etc/ssh, localhost:22 and installed vr-ide untouched). Tools: Bash only; no browser (TUI).
+
+| AC | Status | Evidence |
+|---|---|---|
+| AC-1 | pass | live: local tree of 60 files, explorer shown (qc/live/before_explorer.txt, no section in view), ctrl+f1 -> `vu-dev@127.0.0.1:59601` -> picker path + ctrl+o -> qc/live/after_long_tree.txt: `SSH: vu-dev@127&` header + `proj` in the explorer, status row `SSH: vu-dev@127.0.0.1:59601`. Test `..._new_section_is_in_view_below_a_long_local_tree`, `..._window_without_a_folder_shows_the_new_section` ok |
+| AC-2 | pass | test `..._connect_that_opened_no_folder_says_so` ok; `/remote #1` on an already-connected place gives notice "already connected to ..." (qc/live/remote_hash1.txt); wrong user earlier closed the connect without leaving the palette open (login failure notice path, not captured) |
+| AC-3 | pass | red.txt (long-tree + welcome FAILED before fix), red2.txt (3/3 FAILED on mutation), green.txt; my run: `cargo test -p vr-ide --lib remote_connect_wiring` -> 24 passed, 0 failed (qc/test3.txt), the 3 new tests ok |
+| AC-4 | pass | live: F1 "forget" -> `SSH: Forget Target` -> dialog "Forget vu-dev@127.0.0.1:59601" (cancelled); test asserts cursor on section + remote.forget question |
+
+Entry paths (BASE-23): ctrl+f1 + typed user@host:port (window with local folder, explorer shown, long tree): pass. `/remote #1` via F1 palette in a window with the explorer hidden: pass, explorer opened with the section in view (qc/live/after_remote_hash1_hidden_explorer.txt). Welcome window without a folder: test pass (live by developer: live/after_welcome.txt, not re-run by me). Refill of a restored section: not re-run live (my restart via screen quit did not restore a session, so no restored section appeared); covered by the shared add_place branch and developer's live note -> unverified live by QC. `/remote user@host` typed form is the same as ctrl+f1 host list entry (pass).
+
+Observations (not defects of this change): with the `SSH:` terminal tab focused after the connect, ctrl+f1/ctrl+e/ctrl+q are typed into the shell (keys stay with the new tab by design); the palette row for `/remote #1` shows "not a valid target" while Enter resolves #1; the explorer only shows header + `proj` row at 40 rows because of the notices beneath it.
+
+## Rule check BUG-SSHSEC
+| Rule | Result | Evidence |
+|---|---|---|
+| AC-1 | pass | qc/live/after_long_tree.txt, new tests |
+| AC-2 | pass | no-folder test, already-connected notice |
+| AC-3 | pass | red/red2/green + my 24-pass run |
+| AC-4 | pass | forget dialog live, test |
+| BASE-23 | pass | ctrl+f1, /remote #1, hidden/shown explorer, local folder; refill and welcome not re-run live (see above) |
+| BASE-37 | pass | own build of bcc4c9e, private sshd, before/after screens in qa-artifacts/BUG-SSHSEC/qc/live |
+| BASE-46 | pass | all checks on bcc4c9e |
+| BASE-14/15 | pass | sshd via background task stopped with TaskStop; screen session quit; no pkill |
+| BASE-50/54 | pass | no project-tree edits; scratch only in qa-artifacts/BUG-SSHSEC/qc |
+| COST, USER-4/13/20/21 | pass | run-heavy for test and build, one compile at a time, neutral targets (127.0.0.1) |
+
+## Re-check FU-TEAMF1 round 1
+Run: `cargo test -p vr-ide --lib -- palette dialog_tests slash_tests monitor_tab remote_forget` -> see test result line in qa-artifacts/FU-TEAMF1/r1.log (passed, 0 failed).
+- BASE-23 team: /team board, /team monitor, /team monitor on|off now exist (slash.rs, completion, test team_slash_words_open_the_views_and_switch_the_monitor); team.agent via Enter on the Board; team.monitor_destination via d in the Monitor view. Earlier finding F1 resolved.
+- BASE-23 ssh: remote.connect = ctrl+f1 (default keymap), welcome entry, /remote; ssh.connect = /ssh; remote.disconnect/retry = section header x / Enter, /remote; remote.forget = section right-click menu (explorer_menu.rs). All reachable.
+- BASE-20: docs/team.md, commands.md, remote.md, keymap.md updated; F2 resolved.
+- New defect (low): crates/vr-ide/src/dialog_tests.rs line 1 doc comment is corrupted: `//! T6: pal.filter(|e| e.2 != "app.palette" && e.2 != "remote.connect")tte, dialogs...` (a paste in the wrong place). Also two docs lines (dialog_tests test comment) are overlong/unformatted. Fix to `//! T6: palette, dialogs, ...`.
+Rule table: BASE-1 pass; BASE-3 pass; BASE-20 pass; BASE-23 pass; BASE-26 pass (only the 17 ids added); USER-13 pass; USER-21 pass.
+
+## Re-check BUG-ENVF round 1
+- d0dd220: 5 snapshots changed only by the `  ▸ vendor ·` row (plus the trailing blank row dropped to keep height); menu_40x12 shifts one row because the menu anchors one row lower, vendor row sits under the menu. No other snapshot mentions `vendor`, none left stale.
+- `cargo test -p vr-ide --lib explorer`: 147 passed, 0 failed.
+
+## Rule check BUG-ENVF (round 1)
+| Rule | Result | Evidence |
+|---|---|---|
+| BASE-1 | pass | snapshot-only commit |
+| BASE-3 | pass | unchanged |
+| BASE-20/47 | pass | snapshots consistent, 147 pass |
+| BASE-23 | pass | unchanged |
+| USER-13 | pass | n/a change |
+| USER-21 | pass | no private names |
+QC_PASS
+
+## Verify FU-TDIV
+- Diff read: layout.rs, terminal_view.rs, ui/mod.rs, commands/terminal.rs, terminal_tests.rs, terminal_right_tests.rs, 7 snaps.
+- Run: `cargo test -p vr-ide --lib -- terminal layout mouse ui::tests` -> 451 passed, 1 failed (`i18n_view_tests::vietnamese_snapshots`, `palette_vi_80x24`: palette command list, a file this branch does not touch; not a terminal/layout path). Stray `.snap.new` removed.
+- Snapshots read: bottom 80x24, 120x40, 40x12 show a `─` row above the tab bar, editor rows intact, PTY = rows under tab bar; right-position snaps unchanged (`│`).
+- Layout code: divider only when rows>=2 and rows<editor height (no divider at min 1 row / filling); step_size total includes divider; drag handle covers terminal_top; full-screen/SSH/AI paths untouched. Same draw fn for all themes, style focus/dim identical to right separator.
+- Design QA: one row cost (D-WS2-32), no decoration, minimal; no layout-affecting USER rule violated.
+
+## Rule check FU-TDIV
+| Rule | Status | Evidence |
+|---|---|---|
+| BASE-1 | pass | diff limited to divider |
+| BASE-3 | pass | red/green in dev notes, bottom_ tests pass now |
+| BASE-23 | pass | snapshots 3 sizes, min-row test, right unchanged, shared style |
+| BASE-47 | pass | PTY size tests, drag test, step_size, hit-test |
+| USER-13/21 | pass | no extra decoration; layout rows accounted |
+
+## QC FT-FORGET
+Commit be0dcbc (branch team/remote-forget, worktree .worktrees/remote-forget). Engine: the real binary built for this commit (qa-artifacts/FT-FORGET/target/debug/vr-ide) driven through a pty (python harness in qa-artifacts/FT-FORGET/harness/), own HOME + VR_IDE_STATE_DIR under qa-artifacts/FT-FORGET/qc (removed after), seeded: remote-recent {host.example, user@host.example (2 folders), [::1]}, ssh-recent {host.example, user@host.example, -p 2222 user@host.example, user@::1}, fake ~/.ssh (config, known_hosts, key) checksummed (sha256) before/after.
+Tools: Bash, python3 pty; no tmux/pyte, no browser needed. No live SSH server.
+
+| Check | Result |
+|---|---|
+| `/remote forget` (no host), F1 then Enter | lists 5 targets once each with counts ("recent workspaces: 1 · /ssh lines: 1"; `user@host.example:2222` separate; IPv6 both forms) - pass |
+| `/remote fo` completion | Enter on the default row runs `fo` as a target (its row is first); Down to the `forget` row + Enter puts `/remote forget ` in the input and shows the list; Tab offers the 2 rows - pass (note: the word is the 2nd row, by design) |
+| `/remote forget user@host.example`, Enter | question names remote-recent folders and the /ssh line, says ~/.ssh untouched; `[Forget] [Cancel]`, Cancel selected |
+| Cancel (Enter) / Esc | both files byte-identical, ~/.ssh identical - pass |
+| Forget (Left, Enter) | remote-recent keeps host.example and [::1]; ssh-recent keeps host.example, `-p 2222 user@host.example`, user@::1; only user@host.example entries gone; ~/.ssh 3 files sha256 identical (BASE-13 pass) |
+| `/remote forget a;b` | "SSH: not a valid target"; files unchanged |
+| `/remote forget nothere.example` | "/remote forget: nothing is saved for nothere.example"; files unchanged |
+| F1 palette typing `forget` / `remote` | "No matching commands" - not in F1 (D-WS2-31 held) |
+| `/remote #1`, `#2` (typed list) | row shows the recent row (`host.example /srv/a`, `user@host.example /srv/b, /srv/c`); Enter connects to that same target |
+| `/remote #9` | "SSH: no recent remote workspace with that number" (not "not a valid target") - pass |
+| Section-menu Forget / open place -> full Forget question | unverified live (no SSH server): checked by code path forget.rs `slash` (`open_place` -> `ask`, else `ask_saved`) and the developer's test `remote_forget_a_target_with_an_open_place_gets_the_full_question` (not rerun) |
+
+Environment note, not a defect: connecting from the seeded HOME failed with "control socket path too long" because the QC state dir path is long.
+Cleanup (BASE-30): qa-artifacts/FT-FORGET/qc removed; no vr-ide process left; no user file or real HOME touched.
+
+## Rule check FT-FORGET
+| Rule | Status | Evidence |
+|---|---|---|
+| BASE-13 | pass | Forget removed only user@host.example rows from both recent files; the other 3 targets stay in both; ~/.ssh 3 files sha256 identical before/after Cancel, Esc and Forget |
+| BASE-23 | pass (open-place path unverified live) | typed host, no-host list, `/remote fo` word completion (Down+Enter / Tab), none in F1; section menu + open place by code path and developer test |
+| BASE-30 | pass | qc home/state removed; scripts kept in qa-artifacts/FT-FORGET/harness |
+| BASE-46 | pass | all evidence on commit be0dcbc |
+| USER-21 | pass | only host.example, user@host.example, ::1 in what is written |
+
+QC_PASS
+
+## QC BUG-ROOTCWD
+Commit 6001fbf (master); binary target/debug/vr-ide built from it. Black-box: `vr-ide hook-roots <file>` with own roots files (synthetic folders under qa-artifacts/BUG-ROOTCWD/qc), script qa-artifacts/BUG-ROOTCWD/run.sh, per-case results qa-artifacts/BUG-ROOTCWD/qc-result.txt. Engine: real hook binary.
+- A (D current, D/sub + y/b taken back, @D): 7 allowed cases (Read/Write/Edit in D/sub, relative globs `docs/*.md` and `sub/*`, absolute glob in D, cat) PASS; 9 refused cases (abs y/b Read/Write, `..` from D, symlink Read and cat, `cat ../y/b/f`, `-C/y/b/*`, `--file=/y/b/f`, abs glob in y/b) PASS; own state folder Write and `echo >` refused (OWN) PASS.
+- B (D not current, D/sub + y/b taken back, @D): same 18 cases, all PASS.
+- C (two @ lines) and D (relative @): 18 calls each, all refused, PASS.
+- E (old file, no @, D taken back): D/sub Read, cat D/f.txt, y/b Read refused, PASS. F (old file, no @, D current): D/f.txt allowed, y/b refused PASS; D/sub Read and `ls docs/*.md` allowed (INFO, no expectation).
+Total 77 PASS, 0 FAIL, 2 INFO. The qc folder was removed afterwards.
+
+## Rule check BUG-ROOTCWD
+| Rule | Status | Evidence |
+|---|---|---|
+| AC-1 | pass | A and B allowed cases, file tools and Bash, with D and D/sub taken back |
+| AC-2 | pass | Write and `echo >` into the state folder under D refused in A and B |
+| AC-3 | pass | y/b refused by abs path, `..`, symlink, `-C`, `--file=`, glob in A and B; old files unchanged (E, F) |
+| BASE-30 | pass | qc folder removed; no process left |
+| BASE-46 | pass | evidence names commit 6001fbf |
+| USER-21 | pass | synthetic names only |
+
+## QC BUG-ACCSW
+Commit 61a8c85 (team/ai-switch-keep), debug build of the worktree in qa-artifacts/BUG-ACCSW/target. Engine: real vr-ide `--tui` in a pty (pexpect, own screen emulator), own HOME and VR_IDE_STATE_DIR under qa-artifacts/BUG-ACCSW/qc/<scenario>/, CLAUDE*/VR_IDE* env scrubbed, two fake accounts (work, personal), fake `claude` (qc/bin/claude) that logs argv + CLAUDE_CONFIG_DIR + cwd, reports its session id through the `--settings` statusLine command like claude, refuses `--resume <id>` with "No conversation found" when the id is not in `$CLAUDE_CONFIG_DIR/projects/*`. Driven: palette `/ai claude @work`, right-click the tab, click `personal` in the tab menu (the only manual entry path: `to_account` has one caller, ai/tab_menu.rs:441). Not verified live: continuation on a real claude login (no login available).
+
+| Scenario | Setup | Observed (runs.json) |
+|---|---|---|
+| S1 | fake claude writes the transcript in work's history | run 2: `--resume 0f8e2c1a-...` , config=accounts/personal, notice "switched from claude@work to claude@personal" (x2 reruns) |
+| S2 | no transcript anywhere | run 2: no `--resume`/`--continue`, config=personal, live run; notice `claude@personal: new conversation; the old one stays on claude@work` seen once |
+| S3 | transcript seeded in personal's own history only | run 2 `--resume <id>` (the app links both histories and moves it into the shared one first) |
+| S4 | transcript seeded in shared history | run 2 `--resume <id>`, personal |
+AC-2: tab bar `1 claude@work` -> `1 claude@personal`, one tab, same cwd (…/ws) in both runs (screen1/screen3.txt).
+BASE-13: before/after checksum of the seeded transcripts and account files: S1, S2, S4 no file changed or removed. S3 only: personal's seeded transcript path became a link into the shared history by the existing share_history migration (content hash ca3d163bab05 identical, file present in shared history); not part of this change.
+Harness note: one S1 run first made the switch before the id report was read (short wait) -> correctly a new conversation; rerun with a longer wait gave `--resume`.
+Not driven live: root cause 1 (stale `shared` flag) and the unknown-id/codex fallback; covered by the developer's unit tests (not rerun).
+Artifacts: qa-artifacts/BUG-ACCSW/qc/{drive.py,bin/claude,S1..S4/{runs.json,screen*.txt},*.out}
+
+## Rule check BUG-ACCSW
+| Rule | Result | Evidence |
+|---|---|---|
+| AC-1 | pass (fake claude; live not verified) | S1/S3/S4: restart carries `--resume <same id>` and the new account's config dir |
+| AC-2 | pass | label, one tab, same cwd |
+| AC-3 | pass | S2: no `--resume`, one new-conversation notice, tab alive; fake claude would have exited on a missing id |
+| BASE-13 | pass | checksums above |
+| BASE-23 | pass | single entry path (tab menu) driven |
+| BASE-30 | pass | only own HOME/state; the user's real accounts not touched (env scrubbed after a first run showed inherited CLAUDE_CONFIG_DIR; that run only read and the app refused the folder as open to others, nothing written) |
+| BASE-46 | pass | binary built from 61a8c85 |
+| USER-21 | pass | diff names only work/personal/mine |
+
+## Batch gate WS2 (master 0861e99)
+- Step 1 `cargo build --workspace --all-targets` (CARGO_TARGET_DIR=qa-artifacts/GATE/target): exit 101, log qa-artifacts/GATE/build.log. Stopped here.
+  - E0061 crates/vr-ide/src/ai/remote.rs:341 `spawn(app, place, &tool, None, start, &folder, None, false)` — spawn (remote.rs:402) takes 7 args, 8 supplied.
+  - E0308 crates/vr-ide/src/ai/auto_clear_tests.rs:218 `let cases: [Case; 12]` mismatched length (lib test).
+  - warning ai/mod.rs:1742 unused `mut s` (fails clippy -D warnings).
+- GATE FAIL at step 1; steps 2-5 not run.
+
+## Batch gate WS2 rerun (master 6009c19)
+- Step 1 `cargo build --workspace --all-targets`: exit 0 (4m32s).
+- Step 2 `cargo fmt --all --check`: exit 1, clippy not run. Diff in crates/vr-ide/src/ai_switch_tests.rs:179 (blank line before `/// Session i shows its limit line...` doc comment in fn limit must be removed). Log qa-artifacts/GATE/guard2.log.
+- GATE FAIL at step 2; steps 3-5 not run.
+
+### Rerun continued (master 6009c19; main tree held uncommitted FT-RMTEAM round-2 WIP in team_data.rs that does not compile, so the gate ran on a clean `git archive 6009c19` copy in qa-artifacts/GATE/src, target qa-artifacts/GATE/target)
+- Step 1 build: exit 0 (on the archive copy the rest of the steps ran).
+- Step 2 fmt: 1 known diff (ai_switch_tests.rs:179), fixed in the next commit. Clippy `--workspace --all-targets -D warnings`: exit 0 (clippy3.log).
+- Step 3 `cargo test --workspace`: first run killed by the host (exit 137, linker, environment); rerun (test4.log): exit 101, 2855 passed / 3 failed / 18 ignored. Failures (deterministic: rerun of the 3 alone, rerun3.log, 0 passed 3 failed):
+  1. remote_file_tests::remote_file_link_prompt_in_vietnamese_at_80x24 (snapshot vr_ide__remote_file_tests__remote_file_link_prompt_vi_80x24): rows 18-19 differ: committed `" 1 SSH: │ [Mở] [Hủy] ... │rl+` ẩn "` / `"        └────...┘        "`; now `"────────│ [Mở] [Hủy] ... │────────"` / `" 1 SSH: └────┘rl+` ẩn "`.
+  2. ssh_tests::ac_s1_the_list_shows_open_sessions_recent_targets_and_config_hosts: ssh_tests.rs:284 `titles(&f.app)` is `[]`; palette typed `ssh` lists no "SSH: Connect to Host".
+  3. ui::tests::welcome_tests::w1_card_snapshots_at_120x56_120x40_and_80x24 (snapshot welcome_w1_styles_synthwave_vi_120x56): the FU-CALSUN Sunday border column moved one cell left in the new render (e.g. row 18 `...hhhhggggggg` -> `...hhhgggggggg`; cell rows `h   g  g` -> `g   g  g`); the committed vi 120x56 snapshot was not updated for FU-CALSUN.
+  Pending .snap.new: the two snapshot failures wrote .snap.new (insta wrote them into the MAIN tree crates/vr-ide/...); moved to qa-artifacts/GATE/snapnew/, main tree clean of .snap.new. None accepted. The 2 slash-list snapshots (render_slash_list_80x24/120x40) pass on 6009c19.
+  Evidence asked for: ai::spawn::tests::path_and_env_are_cleaned ... ok; place_audit_tests (all listed) ... ok.
+- Step 4: hook_roots 12 passed (5.2s); remote_guard 24 passed (608s). exit 0.
+- Step 5 red proofs: NOT run (step 3 failing; fixes pending). 
+- Verdicts: BUG-ROOTCWD / FU-HOOKLOW: PASS on green (hook_roots 12, roots tests in the full run pass), red proofs not run. BUG-ACCSW / FU-AUTOSW: green in full suite (ai_switch_tests pass), red proofs not run. FU-CALSUN: FAIL (welcome synthwave vi 120x56 snapshot stale). FT-RMTEAM: pending round 2 (plus 2 failures above to be attributed: ssh palette entry, remote_file link prompt layout).
+- GATE FAIL: step 3, 3 tests.

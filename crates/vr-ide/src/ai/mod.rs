@@ -5,10 +5,8 @@
 //! table's.
 
 pub mod accounts;
-pub mod agent_tab;
 pub mod attention;
 pub mod auto_clear;
-pub mod board_tab;
 pub mod changes;
 #[cfg(test)]
 mod changes_tests;
@@ -16,29 +14,15 @@ pub mod claude_screen;
 pub mod history;
 pub mod limits;
 pub mod login;
-pub mod monitor_tab;
-#[cfg(test)]
-pub(crate) mod monitor_tab_tests;
 pub mod picker;
-#[cfg(test)]
-pub(crate) mod plugin_fixture;
-pub mod plugin_installs;
-pub mod plugin_src;
 pub mod remote;
 pub mod restart;
 pub mod restore;
 pub mod review;
 pub mod roots;
-pub mod run_log;
-pub mod run_record;
-pub mod run_report;
 pub mod spawn;
 pub mod switch;
 pub mod tab_menu;
-pub mod team;
-pub mod team_cmds;
-pub mod team_start;
-pub mod team_update;
 pub mod usage;
 pub mod usage_sync;
 
@@ -60,7 +44,6 @@ use crate::commands::file::CANCEL;
 use crate::commands::registry::{CmdArgs, CmdResult, CommandSpec};
 use crate::commands::terminal::{self as term, Selection, TermTab};
 use crate::event_loop::chord_from_key;
-use crate::orch::mon_override;
 use crate::places::PlaceId;
 use crate::ui::dialog::{ConfirmDialog, DialogWidget};
 use picker::Picker;
@@ -106,26 +89,6 @@ pub const COMMANDS: &[CommandSpec] = &[
         name: "ai.close",
         title: "AI: Close Session",
         run: close_cmd,
-    },
-    CommandSpec {
-        name: "ai.start_team",
-        title: "AI: Start Team",
-        run: team_start::command,
-    },
-    CommandSpec {
-        name: team_update::COMMAND,
-        title: "AI: Update Team Plugin",
-        run: team_update::command,
-    },
-    CommandSpec {
-        name: team_cmds::HANGS_UP_COMMAND,
-        title: "AI: Hang Up (ai-dev-team)",
-        run: team_cmds::hangs_up_command,
-    },
-    CommandSpec {
-        name: team_cmds::IAM_BACK_COMMAND,
-        title: "AI: I'm Back (ai-dev-team)",
-        run: team_cmds::iam_back_command,
     },
     CommandSpec {
         name: "ai.clear_context",
@@ -212,18 +175,6 @@ pub struct AiSession {
     /// The scroll bar showed once: its column stays reserved, so a program that clears its
     /// scrollback cannot flip the bar and the PTY width back and forth.
     pub(crate) bar_latched: std::cell::Cell<bool>,
-    /// Started by "AI: Start Team" (T4b): every later run of this tab is a team run on the copy
-    /// checked for that run (SEC-T8); the session file keeps only this kind (SEC-T9).
-    pub team: bool,
-    /// Its place in the session file it was reopened from: a saved team tab that reopens later
-    /// (its copy check answered) goes in before the first tab saved after it.
-    pub(crate) restore_pos: Option<usize>,
-    /// The native leader grant of the current team run (P2-9): its token and config file, in
-    /// memory only (never in the session file); replaced and revoked on every new run.
-    pub(crate) team_grant: Option<team_start::Grant>,
-    /// The run of a team tab (P4-2a): its record names the ai-dev-team commit every run of
-    /// this tab and every worker of it use. `None` for an ordinary tab.
-    pub(crate) run: Option<run_record::RunId>,
 }
 
 impl AiSession {
@@ -264,10 +215,6 @@ impl AiSession {
             auto_switch: true,
             bar_latched: std::cell::Cell::new(false),
             switch: Default::default(),
-            team: false,
-            restore_pos: None,
-            team_grant: None,
-            run: None,
         }
     }
 
@@ -375,9 +322,6 @@ pub struct AiPanel {
     pub(crate) usage_swept: bool,
     /// The "usage not available" notice was shown (once per run).
     pub(crate) usage_warned: bool,
-    /// Accounts whose installed ai-dev-team could not be checked and got the notice (D118-6,
-    /// once per account per window).
-    pub(crate) plugin_install_warned: std::collections::BTreeSet<String>,
     /// vr-ide itself runs with a usable `CLAUDE_CONFIG_DIR` (set by [`history::configure`]): the
     /// default account's folder is that, so a command for it names it.
     pub(crate) claude_config_env: bool,
@@ -398,12 +342,6 @@ pub struct AiPanel {
     pub(crate) state_writes: limits::Writes,
     /// Report reads so far (SEC-39 test seam).
     pub usage_reads: u64,
-    /// The read-only team board shown in place of the session (P2-11).
-    pub board: Option<board_tab::BoardTab>,
-    /// The read-only Monitor view shown in place of the session (P3 M8), and the monitor store
-    /// reader it and the new-proposal notice share.
-    pub monitor: Option<monitor_tab::MonitorTab>,
-    pub(crate) mon_watch: monitor_tab::Watch,
     /// The open right-click menu of a tab (AC-12).
     pub menu: Option<tab_menu::Menu>,
     /// Each account's last report with usage windows this run, by [`limits::state_key`]: what
@@ -415,29 +353,12 @@ pub struct AiPanel {
     /// off the UI thread or the nested-folder question is open (AC-8); started by
     /// [`roots_changed`] once that folder is a root.
     pub(crate) pending_add: Option<PendingAdd>,
-    /// Team starts waiting for their copy check ([`team_start::poll`]): a new team tab, or the
-    /// next run of a team tab (Enter-restart, switch, reopen).
-    pub(crate) team_start: Vec<team_start::Pending>,
-    /// Saved team tabs whose copy check stayed busy at reopen (another vr-ide's cleanup):
-    /// kept in the session file at their place for the next start ([`restore::capture`]).
-    pub(crate) restore_kept: Vec<team_start::Reopen>,
-    /// The team view of the session file while saved team tabs wait for their copy check
-    /// (AC-O9): reopened once none waits, so the tab they add does not move the panel off it,
-    /// and kept in the session file meanwhile ([`restore::capture_view`]). Dropped when the
-    /// user moves the panel or the focus first.
-    pub(crate) restore_view: Option<restore::HeldView>,
     /// Each SSH place's server AI tools as last asked (R25; one lookup per place, S8a).
     pub(crate) remote_tools: std::collections::BTreeMap<PlaceId, remote::Lookup>,
     /// Hand-off files of the claude runs and each tab's auto-clear state (HU-0).
     pub(crate) auto_clear: auto_clear::Book,
-    /// The ai-dev-team source of this window and its timer (P4-2a).
-    pub(crate) plugin: team_start::PluginSlot,
-    /// "AI: Update Team Plugin" under way (AW-4).
-    pub(crate) team_update: team_update::Updating,
     /// Sessions to restart at their idle point (a workspace root they started with is gone).
     pub(crate) restarts: restart::Restarts,
-    /// The run report's trigger (R1).
-    pub(crate) run_report: run_report::Watch,
 }
 
 /// What `+ Add folder…` starts once its folder is added.
@@ -447,8 +368,6 @@ pub(crate) struct PendingAdd {
     pub account: Option<String>,
     /// The folder picked, as the picker gave it (links not resolved).
     pub picked: PathBuf,
-    /// Started from the team picker: a team start.
-    pub team: bool,
     /// The place the folder is added to and the session starts on.
     pub place: PlaceId,
 }
@@ -482,7 +401,6 @@ impl AiPanel {
             usage_exe: None,
             usage_swept: false,
             usage_warned: false,
-            plugin_install_warned: Default::default(),
             claude_config_env: false,
             roots_warned: false,
             grant_warned: false,
@@ -490,22 +408,13 @@ impl AiPanel {
             history_warned: Default::default(),
             state_writes: Default::default(),
             usage_reads: 0,
-            board: None,
-            monitor: None,
-            mon_watch: Default::default(),
             menu: None,
             account_usage: Default::default(),
             usage_sync: Default::default(),
             pending_add: None,
-            team_start: Vec::new(),
-            restore_kept: Vec::new(),
-            restore_view: None,
             remote_tools: Default::default(),
             auto_clear: Default::default(),
-            plugin: Default::default(),
-            team_update: Default::default(),
             restarts: Default::default(),
-            run_report: Default::default(),
         }
     }
 
@@ -650,19 +559,16 @@ fn toggle_cmd(app: &mut App, _: CmdArgs) -> CmdResult {
 
 /// ctrl+f12: the picker in a new tab of the panel, shown with the keys.
 fn new_cmd(app: &mut App, _: CmdArgs) -> CmdResult {
-    board_tab::close(app);
     open_picker(app);
     Ok(())
 }
 
 fn next_cmd(app: &mut App, _: CmdArgs) -> CmdResult {
-    board_tab::close(app);
     step(app, true);
     Ok(())
 }
 
 fn prev_cmd(app: &mut App, _: CmdArgs) -> CmdResult {
-    board_tab::close(app);
     step(app, false);
     Ok(())
 }
@@ -689,7 +595,6 @@ fn rename_cmd(app: &mut App, _: CmdArgs) -> CmdResult {
 
 /// The active session's 'x': asks first while its program runs; on the picker, closes it.
 fn close_cmd(app: &mut App, _: CmdArgs) -> CmdResult {
-    board_tab::close(app);
     if app.ai.picker_active() {
         close_picker(app);
         return Ok(());
@@ -717,7 +622,7 @@ pub fn reveal(app: &mut App) {
             remote::ask(app, place);
         }
         let folder = start_at(app, place);
-        app.ai.picker = Some(Picker::build_in(app, place, folder, None, None, false));
+        app.ai.picker = Some(Picker::build_in(app, place, folder, None, None));
         app.ai.active = 0;
         if !place.is_local() {
             remote::notice_missing(app, place);
@@ -751,8 +656,8 @@ pub fn hide(app: &mut App) {
 //
 // Code decides where a session runs (USER-13): a new one on the place commands act on when it
 // is asked for ([`new_place`]), kept by the picker that asks; from then on its tab's place
-// ([`session_place`]). A session of an SSH place runs on that server with no local account,
-// plugin snapshot or workspace grant; LOCAL ones start as before.
+// ([`session_place`]). A session of an SSH place runs on that server with no local account
+// or workspace grant; LOCAL ones start as before.
 
 /// The place a new session starts on: the place commands act on now ([`App::active_place`]:
 /// the active document's, tab's or session's, else the place last active).
@@ -763,18 +668,6 @@ pub(crate) fn new_place(app: &App) -> PlaceId {
 /// The place session `s` runs on: its tab's, fixed when its program started.
 pub(crate) fn session_place(_app: &App, s: &AiSession) -> PlaceId {
     s.tab.place()
-}
-
-/// Whether this window does local AI state work (the away state file, the plugin's start
-/// cleanup and prefetch). D159, D160, SEC-R19: not while it holds an SSH place and no LOCAL
-/// session; a window without SSH places keeps it (other windows' toggles, a restart).
-pub(crate) fn uses_local_state(app: &App) -> bool {
-    app.places.all().is_empty()
-        || app
-            .ai
-            .sessions
-            .iter()
-            .any(|s| session_place(app, s).is_local())
 }
 
 /// The place of session `i` (LOCAL when there is none).
@@ -792,12 +685,6 @@ pub(crate) fn place_ws(app: &App, place: PlaceId) -> Option<&crate::workspace::W
         return Some(&app.workspace);
     }
     app.places.ssh(place).map(|s| &s.ws)
-}
-
-/// The folder a new session starts in: the active file's workspace folder (D7), canonical.
-/// Kept for the callers that start on the window's own place (team starts, LOCAL only).
-pub(crate) fn start_folder(app: &App) -> PathBuf {
-    start_at(app, PlaceId::LOCAL)
 }
 
 /// The folder a new session of `place` starts in. LOCAL: the active file's workspace folder
@@ -846,7 +733,6 @@ fn open_picker_in(app: &mut App, place: PlaceId) {
         folder,
         prefer.as_ref().map(|(t, a)| (t.as_str(), a.as_deref())),
         back,
-        false,
     );
     app.ai.picker = Some(picker);
     app.ai.active = app.ai.sessions.len();
@@ -1009,9 +895,7 @@ pub fn open_tool(app: &mut App, arg: &str) -> Result<(), String> {
     open_new_in(app, place, &tool, account, StartMode::New, &folder)
 }
 
-/// A new tab of `tool` in place of the picker, made active. A local claude tab is started once
-/// its ai-dev-team snapshot is obtained off the UI thread ([`team_start::check`]); a second
-/// one meanwhile waits beside it (each opens its own tab). Any other start runs now.
+/// A new tab of `tool` in place of the picker, made active.
 pub(crate) fn open_new(
     app: &mut App,
     tool: &AiTool,
@@ -1022,8 +906,7 @@ pub(crate) fn open_new(
     open_new_in(app, PlaceId::LOCAL, tool, account, mode, root)
 }
 
-/// [`open_new`] on `place`: a session of an SSH place starts on its server at once, with no
-/// snapshot check (AC-T11: the snapshot is a local path).
+/// [`open_new`] on `place`: a session of an SSH place starts on its server.
 pub(crate) fn open_new_in(
     app: &mut App,
     place: PlaceId,
@@ -1032,17 +915,7 @@ pub(crate) fn open_new_in(
     mode: StartMode,
     root: &Path,
 ) -> Result<(), String> {
-    if place.is_local() && team_start::needs_check(app, &tool.name, false) {
-        let then = team_start::Then::New {
-            tool: tool.name.clone(),
-            account,
-            root: root.to_path_buf(),
-            mode,
-            team: false,
-        };
-        return team_start::check(app, then);
-    }
-    spawn_kind_in(
+    spawn_start_in(
         app,
         place,
         tool,
@@ -1050,7 +923,6 @@ pub(crate) fn open_new_in(
         spawn::Start::Mode(mode),
         root,
         None,
-        spawn::Kind::Ordinary,
     )?;
     app.ai.picker = None;
     app.ai.active = app.ai.sessions.len() - 1;
@@ -1112,7 +984,7 @@ fn find_tool(app: &App, name: &str) -> Result<AiTool, String> {
 /// caller decides what becomes active. SEC-8: the program and its arguments come from
 /// `ai_tools` only, found in the absolute `PATH` entries, started without a shell; its
 /// environment loses `VR_IDE_*` and the relative `PATH` entries. Tests only: every start of the
-/// app goes through [`spawn_kind_in`] with the place it was decided for (S8a).
+/// app goes through [`spawn_start_in`] with the place it was decided for (S8a).
 #[cfg(test)]
 pub(crate) fn spawn_session(
     app: &mut App,
@@ -1123,27 +995,25 @@ pub(crate) fn spawn_session(
     name: Option<String>,
 ) -> Result<(), String> {
     let start = spawn::Start::Mode(mode);
-    spawn_kind(app, tool, account, start, root, name, spawn::Kind::Ordinary)
+    spawn_start(app, tool, account, start, root, name)
 }
 
-/// A session of `kind` (a team session: "AI: Start Team") on the window's own place, for any
-/// start: a picker mode, or one known conversation (a restored tab whose id the session file
-/// kept, SEC-31).
-pub(crate) fn spawn_kind(
+/// A session on the window's own place, for any start: a picker mode, or one known
+/// conversation (a restored tab whose id the session file kept, SEC-31).
+pub(crate) fn spawn_start(
     app: &mut App,
     tool: &AiTool,
     account: Option<String>,
     start: spawn::Start<'_>,
     root: &Path,
     name: Option<String>,
-    kind: spawn::Kind<'_>,
 ) -> Result<(), String> {
-    spawn_kind_in(app, PlaceId::LOCAL, tool, account, start, root, name, kind)
+    spawn_start_in(app, PlaceId::LOCAL, tool, account, start, root, name)
 }
 
-/// [`spawn_kind`] on `place` (`root` is a folder of that place).
+/// [`spawn_start`] on `place` (`root` is a folder of that place).
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn spawn_kind_in(
+pub(crate) fn spawn_start_in(
     app: &mut App,
     place: PlaceId,
     tool: &AiTool,
@@ -1151,22 +1021,11 @@ pub(crate) fn spawn_kind_in(
     start: spawn::Start<'_>,
     root: &Path,
     name: Option<String>,
-    kind: spawn::Kind<'_>,
 ) -> Result<(), String> {
     // A session of an SSH place starts the agent on that server and touches no local account,
-    // history, usage, change data, plugin snapshot or workspace grant (R25, AC-T11, D131).
+    // history, usage, change data or workspace grant (R25, D131).
     if !place.is_local() {
-        let team = matches!(kind, spawn::Kind::Team { .. });
-        return remote::spawn(
-            app,
-            place,
-            tool,
-            account.as_deref(),
-            start,
-            root,
-            name,
-            team,
-        );
+        return remote::spawn(app, place, tool, account.as_deref(), start, root, name);
     }
     let mode = start.mode();
     // Before the hold: a first migration needs the account to itself (SEC-20).
@@ -1181,8 +1040,8 @@ pub(crate) fn spawn_kind_in(
     };
     // The tracker's start time must precede the program's first write (SEC-9).
     let tracker = review::start(app, root);
-    let (tab_term, program, output, usage_files, grant) =
-        start_program(app, place, tool, account.as_deref(), start, root, kind)?;
+    let (tab_term, program, output, usage_files) =
+        start_program(app, place, tool, account.as_deref(), start, root)?;
     let mut session = AiSession::new(
         TermTab::new(tab_term, program, output),
         &tool.name,
@@ -1196,10 +1055,7 @@ pub(crate) fn spawn_kind_in(
     session.changes = tracker;
     session.usage_file = usage_files.as_ref().map(|f| f.report.clone());
     session.usage_files = usage_files;
-    session.team_grant = grant;
     session.auto_switch = app.settings.ai_auto_switch;
-    // Only claude ever runs as the team (SEC-T12), so no other tool keeps the kind.
-    session.team = matches!(kind, spawn::Kind::Team { .. }) && tool.name == spawn::TEAM_TOOL;
     session.started(start);
     app.ai.sessions.push(session);
     app.dirty = true;
@@ -1238,19 +1094,17 @@ fn share_history(app: &mut App, tool: &str, account: Option<&str>) -> bool {
     }
 }
 
-/// The program, its tab output flag, the usage files of a claude session (AC-3), and the
-/// native leader grant of a team run (P2-9).
+/// The program, its tab output flag and the usage files of a claude session (AC-3).
 pub(crate) type Started = (
     vr_term::Terminal,
     PathBuf,
     Arc<AtomicBool>,
     Option<usage::SessionFiles>,
-    Option<team_start::Grant>,
 );
 
 /// Starts `tool` as a program on this machine for a session of `place`, which must be LOCAL
-/// (SEC-S6, AC-T11): a session of an SSH place starts on its server ([`remote::spawn`]), so
-/// this refuses before anything local is read, built or run (no account, snapshot or grant).
+/// (SEC-S6): a session of an SSH place starts on its server ([`remote::spawn`]), so this
+/// refuses before anything local is read, built or run (no account or grant).
 fn start_program(
     app: &mut App,
     place: PlaceId,
@@ -1258,25 +1112,10 @@ fn start_program(
     account: Option<&str>,
     start: spawn::Start<'_>,
     root: &Path,
-    kind: spawn::Kind<'_>,
 ) -> Result<Started, String> {
     if !place.is_local() {
         return Err(app.t("ai_place.not_local").to_string());
     }
-    start_run(app, tool, account, start, root, kind, true)
-}
-
-/// [`start_program`]; `native`: a claude team run may ask for the native tools (false: the
-/// prose path, after a native start whose process could not be bound).
-fn start_run(
-    app: &mut App,
-    tool: &AiTool,
-    account: Option<&str>,
-    start: spawn::Start<'_>,
-    root: &Path,
-    kind: spawn::Kind<'_>,
-    native: bool,
-) -> Result<Started, String> {
     let path = agent_path(app);
     let program = spawn::resolve(&tool.command, path.as_deref())
         .ok_or_else(|| format!("{} not on PATH (ai_tools in settings)", tool.name))?;
@@ -1288,33 +1127,14 @@ fn start_run(
         }
     };
     let mut args: Vec<OsString> = words.into_iter().map(OsString::from).collect();
-    // SEC-T8, SEC-T10..12: `--plugin-dir <snapshot>` for a local claude session with one, and
-    // the first prompt of a new team conversation only.
-    spawn::kind_args(&tool.name, kind, start, &mut args);
-    // P2-9: a team leader gets the native tools only from the orchestrator of its repo (a new
-    // token for every run); else it runs the prose path, with one notice.
-    let mut grant = None;
-    if native && matches!(kind, spawn::Kind::Team { .. }) && tool.name == spawn::TEAM_TOOL {
-        match team_start::leader_grant(app, root) {
-            Ok(g) => grant = Some(g),
-            Err(why) => team_start::prose_notice(app, &why),
-        }
-    }
-    // D118-6, AC-T9: the account's own ai-dev-team installs, turned off in the settings file
-    // (read-only scan, on every start: a switch is a start on the new account).
-    let plugins_off = plugin_installs::for_session(app, tool, account, kind);
-    // P4-6 (D130–D132): every local root, granted in the same settings file; never to the
-    // native leader, whose allow list holds only the team tools (D142, SEC-O9), nor through a
-    // claude whose failed hook would not block (D141).
-    let granted = if grant.is_some() {
-        None
-    } else {
-        roots::for_session(app, tool)
-    };
+    // P4-6 (D130, D131): every local root, granted in the settings file; never through a
+    // claude whose failed hook would not block (D141). `root` is the folder the process starts
+    // in: writable for the whole run, whatever the workspace lists later (D-WS2-35).
+    let granted = roots::for_session(app, tool, root);
     let granted = granted.filter(|_| roots::claude_supported(app, &program));
     // HU-0: a claude run's hand-off file, new for every run (an inherited one was removed with
     // the other VR_IDE_ variables).
-    let handoff = if tool.name == spawn::TEAM_TOOL {
+    let handoff = if tool.name == "claude" {
         let ai = &mut app.ai;
         ai.state_dir
             .as_deref()
@@ -1322,42 +1142,8 @@ fn start_run(
     } else {
         None
     };
-    // The grant's hook keeps vr-ide's state folder unwritable; this run's own hand-off file is
-    // the one exception (auto-clear), never another session's.
-    let granted = granted.map(|mut g| {
-        g.exempt.extend(handoff.iter().cloned());
-        g
-    });
-    // M7b (AC-M12, SEC-M7): a native leader gets the user-level overrides the index vouches for,
-    // as a 0400 snapshot beside its config (read-allowed in its settings, named in its env) and
-    // as the same text in its system prompt. A prose leader gets none of it.
-    let overrides = match &grant {
-        Some(g) => leader_overrides(app, g),
-        None => mon_override::ForLeader::default(),
-    };
-    let leader = grant.is_some().then_some(overrides.snapshot);
     // SEC-22, SEC-32: two argv elements, before the tool's own arguments.
-    let mut usage_files = usage_files(app, tool, leader, &plugins_off, granted.as_ref());
-    if grant.is_some() && usage_files.is_none() {
-        // Without the settings file the allow-list is missing: all three or none.
-        team_start::retire(app, grant.take());
-        let why = team_start::Prose::Failed("no settings file".into());
-        team_start::prose_notice(app, &why);
-        // The prose start keeps its own settings (plugin off-list, statusLine).
-        usage_files = self::usage_files(app, tool, None, &plugins_off, granted.as_ref());
-    }
-    if let Some(g) = &grant {
-        spawn::native_args(&tool.name, kind, g.config(), &mut args);
-        // One flag with one value in front of `--mcp-config`, which `--plugin-dir` still closes.
-        if let Some(text) = overrides.prompt {
-            let flag = OsString::from(mon_override::SYSTEM_PROMPT_FLAG);
-            args.splice(0..0, [flag, OsString::from(text)]);
-        }
-    }
-    if let Some(f) = &mut usage_files {
-        // AW-4: a typed `/ai-dev-team:update` is vr-ide's update only in a team run.
-        f.team_run = team_cmds::hears(kind);
-    }
+    let usage_files = usage_files(app, tool, granted.as_ref());
     if let Some(f) = &usage_files {
         args.splice(0..0, f.args.iter().cloned());
         // P4-6: before `--settings <file>`, a flag with one value, which ends claude's variadic
@@ -1385,24 +1171,6 @@ fn start_run(
     if let Some(state) = app.ai.state_dir.as_deref() {
         env_remove.extend(history::stray_vars(state, std::env::vars_os()));
     }
-    if grant.is_some() {
-        env.push((OsString::from(spawn::NATIVE_ENV), OsString::from("1")));
-    } else {
-        env_remove.push(OsString::from(spawn::NATIVE_ENV));
-    }
-    // Only a native leader's own snapshot; an inherited value is removed here
-    // (`spawn::internal_vars`, which every child spawn shares) and set again only for that leader.
-    let snapshot = grant
-        .as_ref()
-        .and(usage_files.as_ref())
-        .and_then(|f| f.overrides.as_ref());
-    match snapshot {
-        Some(s) => env.push((
-            OsString::from(mon_override::ENV),
-            s.path().as_os_str().to_owned(),
-        )),
-        None => env_remove.push(OsString::from(mon_override::ENV)),
-    }
     if let Some(p) = &handoff {
         env.push((
             OsString::from(spawn::HANDOFF_ENV),
@@ -1417,112 +1185,21 @@ fn start_run(
     };
     let output = Arc::new(AtomicBool::new(false));
     let size = grid_size(app);
-    let t = match term::spawn_sized(app, &output, &program, args, root, extras, env, size) {
-        Ok(t) => t,
-        Err(e) => {
-            team_start::retire(app, grant);
-            return Err(e.to_string());
-        }
-    };
+    let t = term::spawn_sized(app, &output, &program, args, root, extras, env, size)
+        .map_err(|e| e.to_string())?;
     if let (Some(p), Some(pid)) = (handoff, t.pid()) {
         app.ai.auto_clear.add_run(pid, p);
     }
-    if let Some(g) = &mut grant {
-        // SEC-O5: right after the spawn, the leader's tree becomes the token's root.
-        team_start::bind(app, g, t.pid());
-        if !g.bound {
-            // An unbound grant must not outlive this start, and the run must not keep the
-            // native env and config: it ends now and starts again on the prose path.
-            t.force_kill();
-            drop(t);
-            drop(usage_files);
-            team_start::retire(app, grant.take());
-            let why = team_start::Prose::Failed("the leader process could not be bound".into());
-            team_start::prose_notice(app, &why);
-            return start_run(app, tool, account, start, root, kind, false);
-        }
-        let token = g.token().clone();
-        // AC-M12: the monitor_status baseline is the listing the prompt was built from, also
-        // when that listing failed (kept is then empty), never a later read.
-        pin_workers(app, &token, kind, overrides.kept.into_iter().collect());
-    }
-    Ok((t, program, output, usage_files, grant))
-}
-
-/// The overrides of a native leader starting with `g` (M7b, AC-M12): its snapshot is
-/// `<run>/<sid>-overrides.md`, `<run>/<sid>.json` being the grant's config. Entries left out are
-/// logged here and listed by the Monitor view ([`mon_override::list`]).
-fn leader_overrides(app: &App, g: &team_start::Grant) -> mon_override::ForLeader {
-    let config = g.config();
-    let sid = config.file_stem().and_then(|s| s.to_str());
-    let (Some(state), Some(run), Some(sid)) = (app.ai.state_dir.as_deref(), config.parent(), sid)
-    else {
-        return mon_override::ForLeader::default();
-    };
-    let f = mon_override::for_leader(state, run, sid);
-    for d in &f.dropped {
-        tracing::warn!("overrides: {:?} left out ({})", d.heading, d.reason.text());
-    }
-    if let Some(e) = &f.error {
-        tracing::warn!("overrides: {e}");
-    }
-    f
-}
-
-/// A native leader runs (P4-2a, spec Track T item 5): every worker this leader (its grant
-/// `token`) starts uses this run's pinned snapshot, named by the snapshot folder
-/// (`snap/<commit>`); another leader's workers keep their own run. `kept`: the overrides of the
-/// leader's system prompt, the baseline of its monitor view, which starts even without a pin.
-fn pin_workers(
-    app: &mut App,
-    token: &crate::orch::mcp::Token,
-    kind: spawn::Kind<'_>,
-    kept: crate::orch::tools::OverrideKeys,
-) {
-    let commit = match kind {
-        spawn::Kind::Team { plugin_dir } => plugin_dir
-            .file_name()
-            .and_then(|n| n.to_str())
-            .and_then(|n| vr_git_write::Oid::new(n).ok()),
-        _ => None,
-    };
-    let source = team_start::plugin_source(app);
-    let Some(o) = app.orch.get() else {
-        tracing::warn!("plugin: the leader's snapshot was not pinned for its workers");
-        return;
-    };
-    match (commit, source) {
-        (Some(commit), Some(source)) => {
-            let run = crate::orch::worker::PinnedRun { source, commit };
-            if !o.pin_run_with_overrides(token, run, Some(kept)) {
-                tracing::warn!("plugin: the leader's session ended before its snapshot was pinned");
-            }
-        }
-        _ => {
-            if o.start_leader_view(token, Some(kept)) {
-                tracing::warn!(
-                    "plugin: no snapshot to pin for the leader's workers; its monitor view started"
-                );
-            } else {
-                tracing::warn!(
-                    "plugin: no snapshot to pin for the leader's workers, and its session ended \
-                     before its monitor view started"
-                );
-            }
-        }
-    }
+    Ok((t, program, output, usage_files))
 }
 
 /// AC-3, SEC-22: claude with a state folder reports through the statusLine helper, codex
 /// (AC-8, SEC-32) its conversation id through the notify helper; the first one of a run sweeps
 /// what ended windows left. A path the helper cannot be named by gives one notice per run and a
 /// start without it.
-/// `leader`: a native leader's start, with its overrides snapshot when it has one.
 fn usage_files(
     app: &mut App,
     tool: &AiTool,
-    leader: Option<Option<mon_override::SnapshotFile>>,
-    plugins_off: &[String],
     granted: Option<&roots::Grant>,
 ) -> Option<usage::SessionFiles> {
     let claude = match tool.name.as_str() {
@@ -1530,12 +1207,12 @@ fn usage_files(
         "codex" => false,
         _ => return None,
     };
-    // P2-9, SEC-O9, M7b SEC-M7: a native leader's settings allow only the team server's tools
-    // (and its snapshot) and deny writes under `<state>/team`.
-    let prepare = |s: &Path, e: &Path| match (claude, leader) {
-        (true, Some(snapshot)) => usage::prepare_leader(s, e, plugins_off, snapshot),
-        (true, None) => usage::prepare_claude_granted(s, e, &[], plugins_off, granted),
-        (false, _) => usage::prepare_codex(s, e),
+    let prepare = |s: &Path, e: &Path| {
+        if claude {
+            usage::prepare_claude_granted(s, e, granted)
+        } else {
+            usage::prepare_codex(s, e)
+        }
     };
     let state = app.ai.state_dir.clone()?;
     if !app.ai.usage_swept {
@@ -1665,8 +1342,6 @@ fn picker_enter(app: &mut App) {
         app.dirty = true;
         return;
     }
-    // The team picker lists only claude and always starts a new conversation (SEC-T11).
-    let team = p.team;
     // The place the picker was opened for: the session starts there, wherever the focus went.
     let place = p.place;
     let (tool, account, mode) = if let Some(s) = &p.second {
@@ -1678,7 +1353,7 @@ fn picker_enter(app: &mut App) {
             return;
         };
         p.folder = folder;
-        if !new_only && !team && open_second(app, &tool, &account) {
+        if !new_only && open_second(app, &tool, &account) {
             return;
         }
         (tool, account, StartMode::New)
@@ -1690,16 +1365,14 @@ fn picker_enter(app: &mut App) {
         // Two or more workspace folders, or none: the folder comes next (AC-5, D3).
         if picker::asks_folder_in(app, place) {
             let start = start_at(app, place);
-            let mut step =
-                picker::FolderStep::build_in(app, place, &tool, account.as_deref(), &start);
-            step.new_only = team;
+            let step = picker::FolderStep::build_in(app, place, &tool, account.as_deref(), &start);
             if let Some(p) = &mut app.ai.picker {
                 p.folders = Some(step);
             }
             app.dirty = true;
             return;
         }
-        if !team && open_second(app, &tool, &account) {
+        if open_second(app, &tool, &account) {
             return;
         }
         (tool, account, StartMode::New)
@@ -1707,10 +1380,6 @@ fn picker_enter(app: &mut App) {
     let Some(folder) = app.ai.picker.as_ref().map(|p| p.folder.clone()) else {
         return;
     };
-    if team {
-        team_start::launch(app, account, folder);
-        return;
-    }
     let started =
         find_tool(app, &tool).and_then(|t| open_new_in(app, place, &t, account, mode, &folder));
     if let Err(e) = started {
@@ -1775,13 +1444,10 @@ pub(crate) fn add_folder_picked(
     account: Option<String>,
     picked: PathBuf,
 ) {
-    // The picker stays open under the folder popup: a team picker adds a team start.
-    let team = app.ai.picker.as_ref().is_some_and(|p| p.team);
     let wait = PendingAdd {
         tool: tool.clone(),
         account: account.clone(),
         picked: picked.clone(),
-        team,
         place,
     };
     // A server folder waits before the check: the path the helper resolves (a link's target)
@@ -1804,7 +1470,7 @@ pub(crate) fn add_folder_picked(
             let Some(root) = root.map(Path::to_path_buf) else {
                 return;
             };
-            start_new_in(app, &tool, account, &root, team);
+            start_new_in(app, &tool, account, &root);
         }
         Some(Err(e)) => {
             if remote {
@@ -1857,9 +1523,9 @@ pub(crate) fn roots_changed(app: &mut App) {
     });
     if let Some(root) = root {
         if wait.place.is_local() {
-            start_new_in(app, &wait.tool, wait.account, &root, wait.team);
+            start_new_in(app, &wait.tool, wait.account, &root);
         } else {
-            start_new_at(app, wait.place, &wait.tool, wait.account, &root, wait.team);
+            start_new_at(app, wait.place, &wait.tool, wait.account, &root);
         }
     }
 }
@@ -1895,23 +1561,9 @@ fn refresh_folder_step(app: &mut App) {
     app.dirty = true;
 }
 
-/// A New session of `tool` on `account` in `root`, in place of the picker; `team`: a team
-/// start (its copy is checked first, [`team_start::launch`]).
 /// [`start_new_in`] on SSH place `place`: a New session of `tool` on that server in `root` (a
-/// folder of that place). The AI team runs on this machine only: a team start is refused with
-/// the table's notice.
-fn start_new_at(
-    app: &mut App,
-    place: PlaceId,
-    tool: &str,
-    account: Option<String>,
-    root: &Path,
-    team: bool,
-) {
-    if team {
-        app.warn(crate::place::not_available(app.lang(), "The AI team"));
-        return;
-    }
+/// folder of that place).
+fn start_new_at(app: &mut App, place: PlaceId, tool: &str, account: Option<String>, root: &Path) {
     let started = find_tool(app, tool)
         .and_then(|t| open_new_in(app, place, &t, account, StartMode::New, root));
     if let Err(e) = started {
@@ -1919,11 +1571,8 @@ fn start_new_at(
     }
 }
 
-fn start_new_in(app: &mut App, tool: &str, account: Option<String>, root: &Path, team: bool) {
-    if team {
-        team_start::launch(app, account, root.to_path_buf());
-        return;
-    }
+/// A New session of `tool` on `account` in `root`, in place of the picker.
+fn start_new_in(app: &mut App, tool: &str, account: Option<String>, root: &Path) {
     let started =
         find_tool(app, tool).and_then(|t| open_new(app, &t, account, StartMode::New, root));
     if let Err(e) = started {
@@ -1932,62 +1581,21 @@ fn start_new_in(app: &mut App, tool: &str, account: Option<String>, root: &Path,
 }
 
 /// Enter on an exited session: its tool again in the same tab, with the continue arguments
-/// when the tool has them. A local claude tab obtains its ai-dev-team snapshot first, off the
-/// UI thread ([`team_start::check`]): a team tab its run's pinned one, an ordinary tab the
-/// current one; it starts once that answered ([`restart_checked`]).
+/// when the tool has them.
 fn restart(app: &mut App) {
     let i = app.ai.active;
-    let Some(s) = app.ai.active_session_mut() else {
+    let Some(s) = app.ai.active_session() else {
         return;
     };
     // A switch owns the tab until its new run is in it (SEC-28).
     if s.switch.busy() {
         return;
     }
-    let (team, serial, tool) = (s.team, s.serial, s.tool.clone());
-    // A session of an SSH place has no snapshot (AC-T11): it starts again as a plain session
-    // on its server, with no check.
-    if !place_of(app, i).is_local() || !team_start::needs_check(app, &tool, team) {
-        restart_in(app, i, spawn::Kind::Ordinary);
-        return;
-    }
-    if team_start::waits_for(app, serial) {
-        if team {
-            app.info(app.t("team.already"));
-        }
-        return;
-    }
-    if let Err(e) = team_start::check(app, team_start::Then::Restart { serial }) {
-        app.error(e);
-    }
+    restart_in(app, i);
 }
 
-/// The snapshot check for the Enter-restart of tab `serial` answered: the tab starts again on
-/// that snapshot (a team tab as a team run, an ordinary one with or without the plugin), or
-/// the check's one notice says why not. A tab that was closed, or got a run of its own
-/// meanwhile, is left as it is.
-pub(crate) fn restart_checked(
-    app: &mut App,
-    serial: u64,
-    ready: Result<team_start::Ready<'_>, String>,
-) {
-    let Some(i) = app.ai.sessions.iter().position(|s| s.serial == serial) else {
-        return;
-    };
-    match ready {
-        Ok(ready) => {
-            let team = app.ai.sessions[i].team;
-            if team && let Some(run) = ready.run {
-                app.ai.sessions[i].run = Some(run.clone());
-            }
-            restart_in(app, i, ready.kind(team));
-        }
-        Err(e) => app.error(e),
-    }
-}
-
-/// [`restart`] of session `i` as `kind`.
-pub(crate) fn restart_in(app: &mut App, i: usize, kind: spawn::Kind<'_>) {
+/// [`restart`] of session `i`.
+pub(crate) fn restart_in(app: &mut App, i: usize) {
     // A session of an SSH place starts again on its server (AC-R15).
     let place = place_of(app, i);
     if !place.is_local() {
@@ -2040,15 +1648,13 @@ pub(crate) fn restart_in(app: &mut App, i: usize, kind: spawn::Kind<'_>) {
         };
         let unknown = start == spawn::Start::Mode(StartMode::New)
             && (fresh || spawn::new_without_id(&tool, with_accounts));
-        // A team tab: `--plugin-dir` on every start, the first prompt only on a new
-        // conversation (fresh, or no usable id) (SEC-T8, SEC-T11).
-        start_program(app, place, &tool, account.as_deref(), start, &root, kind).map(|r| {
+        start_program(app, place, &tool, account.as_deref(), start, &root).map(|r| {
             let by_id = matches!(start, spawn::Start::Id(_));
             (r, start.mode(), by_id, unknown)
         })
     });
     match result {
-        Ok(((t, program, output, usage_files, grant), mode, by_id, unknown)) => {
+        Ok(((t, program, output, usage_files), mode, by_id, unknown)) => {
             if unknown {
                 app.info(format!(
                     "{}: conversation id not known; started a new conversation",
@@ -2078,11 +1684,6 @@ pub(crate) fn restart_in(app: &mut App, i: usize, kind: spawn::Kind<'_>) {
                     Some(id) if by_id => spawn::Start::Id(id),
                     _ => spawn::Start::Mode(mode),
                 });
-                // P2-9: the last run's token is revoked, the new run's kept.
-                let old = std::mem::replace(&mut s.team_grant, grant);
-                team_start::retire(app, old);
-            } else {
-                team_start::retire(app, grant);
             }
             app.dirty = true;
         }
@@ -2138,11 +1739,8 @@ pub fn close(app: &mut App, i: usize) {
     review::session_closing(app, serial);
     let p = &mut app.ai;
     // Dropping the session ends its tracker and deletes its store (SEC-10).
-    let mut s = p.sessions.remove(i);
+    let s = p.sessions.remove(i);
     s.tab.close_later();
-    let grant = s.team_grant.take();
-    // The team run ends with its tab: its record no longer keeps its snapshot.
-    let run = s.run.take();
     p.selection = None;
     p.captured = false;
     if let Some(picker) = &mut p.picker
@@ -2157,10 +1755,6 @@ pub fn close(app: &mut App, i: usize) {
         }
     } else if i < p.active || p.active >= p.tab_count() {
         p.active = p.active.saturating_sub(1);
-    }
-    team_start::retire(app, grant);
-    if let Some(run) = run {
-        team_start::forget_run(app, run);
     }
     app.dirty = true;
 }
@@ -2178,7 +1772,6 @@ fn add_account(app: &mut App) {
         return;
     };
     let (tool, name, folder) = (field.tool.clone(), field.text.clone(), p.folder.clone());
-    let team = p.team;
     let made = match app.ai.state_dir.as_deref() {
         Some(state) => accounts::create(state, &tool, &name),
         None => Err("account folders are not available".to_string()),
@@ -2195,15 +1788,9 @@ fn add_account(app: &mut App) {
         Ok(hint) => {
             close_picker(app);
             let who = usage::account_name(&tool, Some(&name));
-            // The login tab now has the focus, so the team picker cannot wait for it: the
-            // team starts on the new account once it is signed in, by name.
-            if team {
-                app.info(app.tf("team.account_added", &[("name", &name), ("hint", &hint)]));
-            } else {
-                app.info(format!(
-                    "Account {name} created: {hint}, then pick {who} in the AI panel"
-                ));
-            }
+            app.info(format!(
+                "Account {name} created: {hint}, then pick {who} in the AI panel"
+            ));
         }
         Err(e) => {
             rebuild_picker(app);
@@ -2342,7 +1929,7 @@ pub(crate) fn account_busy(app: &App, name: &str) -> Option<String> {
         }
     }
     // D-WS2-11: another session holds the account (D17): one of another vr-ide window, or one of
-    // this window that no tab shows on it (a switch moving to it, a team); refused before the
+    // this window that no tab shows on it (a switch moving to it); refused before the
     // question, so nothing is asked that the removal would refuse.
     app.ai
         .state_dir
@@ -2462,7 +2049,7 @@ fn rebuild_picker(app: &mut App) {
     });
     let prefer = tool.as_deref().map(|t| (t, None));
     // On the picker's own place: an SSH place's picker lists its server's tools again.
-    let picker = Picker::build_in(app, old.place, old.folder, prefer, old.back, old.team);
+    let picker = Picker::build_in(app, old.place, old.folder, prefer, old.back);
     app.ai.picker = Some(picker);
     app.dirty = true;
 }
@@ -2519,9 +2106,8 @@ pub fn snapshot_active(app: &mut App) {
     }
 }
 
-/// Stops the Monitor view's job, then ends every session and waits for them, in parallel.
+/// Ends every session and waits for them, in parallel.
 pub fn shutdown(app: &mut App) {
-    monitor_tab::shutdown(app);
     let sessions = std::mem::take(&mut app.ai.sessions);
     app.ai.visible = false;
     let handles: Vec<_> = sessions
@@ -2579,9 +2165,6 @@ pub fn handle_key(app: &mut App, key: &KeyEvent) -> bool {
     {
         let cmd = cmd.to_owned();
         app.run_command(&cmd, CmdArgs::None);
-        return true;
-    }
-    if board_tab::handle_key(app, key) || monitor_tab::handle_key(app, key) {
         return true;
     }
     if app.ai.picker_active() {
@@ -2721,11 +2304,6 @@ pub fn paste(app: &mut App, text: &str) {
 
 /// Keys or a paste for the active session: input that ends a limit event once answered.
 fn send_typed(app: &mut App, bytes: &[u8]) {
-    // AW-4: `/ai-dev-team:update` in a team tab is vr-ide's update, never sent to claude (nor
-    // recorded as a line sent).
-    if team_cmds::take_update(app, bytes) {
-        return;
-    }
     if let Some(s) = app.ai.active_session_mut() {
         s.limit_watch.typed_input(bytes);
         s.switch.typed = true;
@@ -2799,9 +2377,6 @@ pub fn handle_mouse(app: &mut App, ev: &MouseEvent) -> bool {
             MK::Up(MB::Left) => app.ai.resizing = false,
             _ => {}
         }
-        return true;
-    }
-    if board_tab::handle_mouse(app, ev) || monitor_tab::handle_mouse(app, ev) {
         return true;
     }
     let area = app.layout.ai;

@@ -21,7 +21,6 @@ pub mod i18n;
 pub mod links;
 pub mod monitor;
 pub mod newest;
-pub mod orch;
 pub mod place;
 pub mod place_jobs;
 pub mod place_table;
@@ -32,7 +31,9 @@ pub mod reload;
 pub mod remote;
 pub mod session;
 pub mod ssh;
+pub mod supervise;
 pub mod syntax;
+pub mod team_data;
 pub mod theme;
 pub mod ui;
 #[cfg(feature = "window")]
@@ -51,10 +52,6 @@ mod ai_folder_tests;
 mod ai_path_tests;
 #[cfg(test)]
 mod ai_switch_tests;
-#[cfg(test)]
-mod ai_team_cmds_tests;
-#[cfg(test)]
-mod ai_team_tests;
 #[cfg(test)]
 mod ai_tests;
 #[cfg(test)]
@@ -131,8 +128,6 @@ mod remote_terminal_tests;
 mod search_tests;
 #[cfg(test)]
 mod session_tests;
-#[cfg(test)]
-mod session_view_tests;
 #[cfg(test)]
 mod slash2_tests;
 #[cfg(test)]

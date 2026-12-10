@@ -10,9 +10,6 @@ pub mod explorer_menu;
 pub mod find_bar;
 pub mod folder_picker;
 pub mod layout;
-pub mod orch_agent;
-pub mod orch_board;
-pub mod orch_monitor;
 pub mod palette;
 pub mod remote_view;
 pub mod safe_text;
@@ -125,6 +122,7 @@ fn draw_layers(frame: &mut Frame, app: &mut App, theme: &Theme) {
     }
     terminal_view::render(frame, layout.terminal, app, theme);
     terminal_view::render_separator(frame.buffer_mut(), layout.terminal_sep, app, theme);
+    terminal_view::render_top_divider(frame.buffer_mut(), layout.terminal_top, app, theme);
     ai_view::render(frame, layout.ai, app, theme);
     ai_view::render_separator(frame.buffer_mut(), app, theme);
     status_bar::render_notice(frame.buffer_mut(), layout.notice, app, theme);
@@ -165,9 +163,6 @@ mod tests {
     mod ai_changes_view_tests;
     mod ai_view_tests;
     mod i18n_view_tests;
-    mod orch_agent_tests;
-    mod orch_board_tests;
-    mod orch_monitor_tests;
     mod palette_detail;
     mod preview;
     mod welcome_tests;

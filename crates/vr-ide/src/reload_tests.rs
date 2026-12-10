@@ -697,9 +697,6 @@ fn reload_sweep_removes_only_files_older_than_a_day() {
 struct Recorder {
     exec: Vec<(OsString, Vec<OsString>)>,
     spawn: Vec<(OsString, Vec<OsString>)>,
-    /// For each call: whether the repo's orchestrator lock could be taken then.
-    lock_free: Vec<bool>,
-    repo: Option<PathBuf>,
 }
 
 fn parts(cmd: &Command) -> (OsString, Vec<OsString>) {
@@ -709,24 +706,13 @@ fn parts(cmd: &Command) -> (OsString, Vec<OsString>) {
     )
 }
 
-impl Recorder {
-    fn look(&mut self) {
-        if let Some(repo) = &self.repo {
-            let got = crate::orch::store::OrchestratorLock::try_acquire(repo).unwrap();
-            self.lock_free.push(got.is_some());
-        }
-    }
-}
-
 impl Launcher for Recorder {
     fn exec(&mut self, cmd: Command) -> io::Error {
-        self.look();
         self.exec.push(parts(&cmd));
         io::Error::other("recorded")
     }
 
     fn spawn(&mut self, cmd: Command) -> io::Result<()> {
-        self.look();
         self.spawn.push(parts(&cmd));
         Ok(())
     }
@@ -766,26 +752,6 @@ fn reload_restart_goes_through_the_launcher() {
     );
 }
 
-/// RL-1b: the wait before the start sees a held lock as held (bounded) and a released one as
-/// free.
-#[test]
-fn reload_waits_for_the_orchestrator_lock_to_come_free() {
-    let dir = tempfile::tempdir().unwrap();
-    let repo = dir.path().canonicalize().unwrap();
-    std::fs::create_dir_all(repo.join(".ai-dev-team")).unwrap();
-    let held = crate::orch::store::OrchestratorLock::try_acquire(&repo)
-        .unwrap()
-        .unwrap();
-    let start = Instant::now();
-    assert!(!reload::wait_lock_free(&repo, Duration::from_millis(200)));
-    assert!(
-        start.elapsed() >= Duration::from_millis(200),
-        "bounded, not skipped"
-    );
-    held.release();
-    assert!(reload::wait_lock_free(&repo, Duration::from_millis(200)));
-}
-
 #[test]
 fn reload_finish_drops_the_app_before_the_launcher_and_names_the_way_back() {
     let dir = tempfile::Builder::new()
@@ -796,31 +762,11 @@ fn reload_finish_drops_the_app_before_the_launcher_and_names_the_way_back() {
     let repo = base.join("repo");
     std::fs::create_dir_all(repo.join(".ai-dev-team/workspace")).unwrap();
     let (mut app, _) = test_app(&repo);
-    app.orch = crate::orch::runtime::Runtime::for_test(crate::orch::runtime::Paths {
-        run_dir: base.join("run"),
-        log_dir: base.join("logs"),
-        state_dir: base.join("state"),
-    });
-    app.orch.step(false, Some(&repo), Instant::now());
-    assert!(
-        app.orch.get().is_some_and(|o| o.lock().is_some()),
-        "this window orchestrates the repo"
-    );
-    assert_eq!(
-        crate::orch::store::OrchestratorLock::try_acquire(&repo)
-            .unwrap()
-            .map(|_| ()),
-        None,
-        "held while the App lives"
-    );
     app.reload = Some(plan("/opt/vr-ide"));
-    let mut r = Recorder {
-        repo: Some(repo.clone()),
-        ..Recorder::default()
-    };
+    let mut r = Recorder::default();
     let e = reload::finish(app, Ok(()), Mode::Window, &mut r);
     assert!(e.is_ok());
-    assert_eq!(r.lock_free, [true], "the lock is let go before the start");
+    assert_eq!(r.spawn.len(), 1, "the new vr-ide starts");
 
     // A start that fails names the reload file and the command that restores it.
     let mut app = test_app(&repo).0;

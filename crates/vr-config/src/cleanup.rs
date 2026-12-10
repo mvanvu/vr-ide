@@ -38,7 +38,7 @@ pub const CLEANUP_CATEGORIES: [&str; 14] = [
 
 /// Longest age limit accepted, in days (ten years).
 pub const MAX_AGE_DAYS: u32 = 3650;
-/// Largest `team.disk_floor_gb` accepted.
+/// Largest `cleanup.disk_floor_gb` accepted.
 pub const MAX_DISK_FLOOR_GB: u64 = 100_000;
 
 /// The `[cleanup]` table. Missing keys take their defaults (the D128 table, confirmed by the user).
@@ -68,6 +68,9 @@ pub struct CleanupSettings {
     pub target_age_days: u32,
     /// A `node_modules` untouched for this long is stale.
     pub node_modules_age_days: u32,
+    /// Free GiB below which the janitor cleans the AI team's build output even when the machine
+    /// is busy or on battery (USER-14).
+    pub disk_floor_gb: u64,
 }
 
 impl Default for CleanupSettings {
@@ -92,6 +95,7 @@ impl Default for CleanupSettings {
             docker_age_days: 7,
             target_age_days: 14,
             node_modules_age_days: 30,
+            disk_floor_gb: 20,
         }
     }
 }
@@ -119,9 +123,9 @@ impl CleanupSettings {
     }
 }
 
-/// The checks `Settings` runs on its `[cleanup]` table and `team.disk_floor_gb` when a file is
-/// read; the message names the key.
-pub fn check(c: &CleanupSettings, disk_floor_gb: u64) -> Result<(), String> {
+/// The checks `Settings` runs on its `[cleanup]` table when a file is read; the message names
+/// the key.
+pub fn check(c: &CleanupSettings) -> Result<(), String> {
     if c.team == CleanupMode::Ask {
         return Err("cleanup.team must be \"auto\" or \"off\"".into());
     }
@@ -140,9 +144,9 @@ pub fn check(c: &CleanupSettings, disk_floor_gb: u64) -> Result<(), String> {
                 .into(),
         );
     }
-    if !(1..=MAX_DISK_FLOOR_GB).contains(&disk_floor_gb) {
+    if !(1..=MAX_DISK_FLOOR_GB).contains(&c.disk_floor_gb) {
         return Err(format!(
-            "team.disk_floor_gb must be between 1 and {MAX_DISK_FLOOR_GB}"
+            "cleanup.disk_floor_gb must be between 1 and {MAX_DISK_FLOOR_GB}"
         ));
     }
     Ok(())
@@ -206,7 +210,7 @@ mod tests {
             (7, 14, 30)
         );
         assert!(c.code_roots.is_empty());
-        assert_eq!(s.team.disk_floor_gb, 20);
+        assert_eq!(c.disk_floor_gb, 20);
         // The built-in file spells out exactly the struct's defaults.
         assert_eq!(c, &CleanupSettings::default());
     }
@@ -216,14 +220,14 @@ mod tests {
         let (s, w) = load(
             "[cleanup]\nnode_modules = \"auto\"\ndocker_tagged = \"off\"\n\
              target_age_days = 21\ncode_roots = [\"/home/u/code\"]\n\
-             [team]\ndisk_floor_gb = 35\n",
+             disk_floor_gb = 35\n",
         );
         assert!(w.is_empty(), "{w:?}");
         assert_eq!(s.cleanup.node_modules, CleanupMode::Auto);
         assert_eq!(s.cleanup.docker_tagged, CleanupMode::Off);
         assert_eq!(s.cleanup.target_age_days, 21);
         assert_eq!(s.cleanup.code_roots, ["/home/u/code"]);
-        assert_eq!(s.team.disk_floor_gb, 35);
+        assert_eq!(s.cleanup.disk_floor_gb, 35);
         // Untouched keys keep their defaults.
         assert_eq!(s.cleanup.cargo_targets, CleanupMode::Auto);
     }
@@ -233,7 +237,7 @@ mod tests {
         let (s, w) = load(
             "[cleanup]\nteam = \"ask\"\nnode_modules = \"auto\"\nyarn_cache = \"sometimes\"\n\
              target_age_days = 0\ncode_roots = [\"/\"]\nvolumes = \"auto\"\n\
-             [team]\ndisk_floor_gb = 0\n",
+             disk_floor_gb = 0\n",
         );
         let keys: Vec<String> = w
             .iter()
@@ -249,7 +253,7 @@ mod tests {
             "bad cleanup.target_age_days",
             "bad cleanup.code_roots",
             "unknown cleanup.volumes",
-            "bad team.disk_floor_gb",
+            "bad cleanup.disk_floor_gb",
         ] {
             assert!(keys.iter().any(|x| x == k), "{k} in {keys:?}");
         }
@@ -266,7 +270,7 @@ mod tests {
         assert_eq!(s.cleanup.yarn_cache, CleanupMode::Ask);
         assert_eq!(s.cleanup.target_age_days, 14);
         assert!(s.cleanup.code_roots.is_empty());
-        assert_eq!(s.team.disk_floor_gb, 20);
+        assert_eq!(s.cleanup.disk_floor_gb, 20);
     }
 
     #[test]
@@ -274,6 +278,31 @@ mod tests {
         let (s, w) = load("[cleanup]\nteam = \"off\"\n");
         assert!(w.is_empty(), "{w:?}");
         assert_eq!(s.cleanup.team, CleanupMode::Off);
+    }
+
+    /// D-WS2-47: a settings file of before the `[team]` table was dropped loads without a
+    /// warning; its disk floor goes on as `cleanup.disk_floor_gb` unless that is set too, and is
+    /// checked as one.
+    #[test]
+    fn an_old_team_table_is_dropped_and_its_disk_floor_carried() {
+        let (s, w) = load(
+            "[team]\nplugin_repo = \"https://example.org/x\"\nplugin_branch = \"dev\"\n\
+             plugin_work = \"\"\ndisk_floor_gb = 35\n",
+        );
+        assert!(w.is_empty(), "{w:?}");
+        assert_eq!(s.cleanup.disk_floor_gb, 35);
+        let (s, w) = load("[team]\ndisk_floor_gb = 35\n[cleanup]\ndisk_floor_gb = 40\n");
+        assert!(w.is_empty(), "{w:?}");
+        assert_eq!(s.cleanup.disk_floor_gb, 40, "the new key wins");
+        let (s, w) = load("[team]\nplugin_repo = \"x\"\n");
+        assert!(w.is_empty(), "{w:?}");
+        assert_eq!(s.cleanup.disk_floor_gb, 20);
+        let (s, w) = load("[team]\ndisk_floor_gb = 0\n");
+        assert!(
+            matches!(&w[..], [ConfigWarning::InvalidValue { key, .. }] if key == "cleanup.disk_floor_gb"),
+            "{w:?}"
+        );
+        assert_eq!(s.cleanup.disk_floor_gb, 20);
     }
 
     #[test]
