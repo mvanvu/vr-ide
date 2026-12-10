@@ -1,6 +1,5 @@
 ---
 source: crates/vr-ide/src/slash_tests.rs
-assertion_line: 1092
 expression: t.backend()
 ---
 " /home/user/DEV/shop                                                                                                    "
@@ -10,16 +9,16 @@ expression: t.backend()
 "                        │ /theme synthwave|dracula|dark|light  Switch the colour theme for th… │                        "
 "                        │ ──────────────────────────────────────────────────────────────────── │                        "
 "  START ────────────────│ /theme synthwave|dracula|dark|light  Switch the colour theme for     │                        "
-"   + AI session   ctrl+f│ this session                                                         │                        "
-"  ctrl+p  Go to file   f└──────────────────────────────────────────────────────────────────────┘                        "
-"  ctrl+e  Explorer     ctrl+o  Open file                  │                                                             "
-"  ctrl+`  Terminal     f12     AI panel                   │                                                             "
-"  ctrl+q  Quit                                            │ CORE —                                                      "
+"  ctrl+p  Go to file   f│ this session                                                         │                        "
+"  ctrl+e  Explorer     c└──────────────────────────────────────────────────────────────────────┘                        "
+"  ctrl+`  Terminal     ctrl+q  Quit                       │                                                             "
 "                                                          │                                                             "
-"  CALENDAR                            ‹ Tháng 1 · 2025 ›  │ RAM ░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░ —    —  "
-"  ▄█       Thứ Tư                     │ Ngày   Canh Ngọ   │ SWP ░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░ —    —  "
-"   █       Dương lịch 01/01/2025      │ Tháng  Đinh Sửu   │ DSK ░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░ —    —  "
-"  ▄█▄      Âm lịch 2/12               │ Năm    Giáp Thìn  │  Disk Cleanup                                               "
+"  CALENDAR                            ‹ Tháng 1 · 2025 ›  │ CORE —                                                      "
+"                                                          │                                                             "
+"  ▄█       Thứ Tư                     │ Ngày   Canh Ngọ   │ RAM ░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░ —    —  "
+"   █       Dương lịch 01/01/2025      │ Tháng  Đinh Sửu   │ SWP ░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░ —    —  "
+"  ▄█▄      Âm lịch 2/12               │ Năm    Giáp Thìn  │ DSK ░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░ —    —  "
+"                                                          │  Disk Cleanup                                               "
 "       T2     T3     T4     T5     T6     T7     CN       │                                                             "
 "                  ╭──────┬──────┬──────┬──────┬──────╮    │ LOAD —                                                UP —  "
 "                  │   1  │   2  │   3  │   4  │   5  │    │                                                             "

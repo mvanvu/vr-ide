@@ -245,8 +245,7 @@ fn compact_drops_everything_but_cpu_ram_and_four_keys() {
     ] {
         assert!(screen.contains(kept), "{kept:?} missing:\n{screen}");
     }
-    // The row the project root used to take holds the AI button (D77).
-    assert!(screen.contains("+ AI session"), "{screen}");
+    assert!(screen.contains("Open file"), "{screen}");
 }
 
 #[test]
@@ -531,8 +530,8 @@ fn compact_welcome_does_not_repeat_the_root_and_shows_one_more_hint() {
     .iter()
     .filter(|t| body.contains(*t))
     .count();
-    // The AI button (D77) takes the row of the extra hint.
-    assert_eq!(shown, 2, "{body}");
+    // Three hint rows fit the body at 40x10.
+    assert_eq!(shown, 3, "{body}");
 }
 
 // ---- several roots (W-2) ----------------------------------------------------------------------
@@ -1016,7 +1015,7 @@ fn the_compact_welcome_shows_one_date_line_and_keeps_the_rest() {
         assert!(date.contains("01/01/2025"), "{}", before.join("\n"));
         assert!(date.contains("ÂL 2/12/2024"), "{}", before.join("\n"));
         let screen = before.join("\n");
-        for kept in ["AI session", "CPU ", "RAM ", "DSK ", "Go to file"] {
+        for kept in ["CPU ", "RAM ", "DSK ", "Go to file"] {
             assert!(screen.contains(kept), "{kept:?} pushed off:\n{screen}");
         }
         // Only that line: no other almanac row at 40x12.
@@ -1203,9 +1202,9 @@ fn calendar_snapshots_multi_root_page_form() {
 fn the_grid_starts_on_monday_ends_on_sunday_and_has_no_inner_divider() {
     // D-WS2-20: the grid is bordered whenever its rows fit the card, the facts leaving from the
     // bottom (a six-week month at 120x40 keeps title, hero, grid and legend); one row short of
-    // the bordered grid (120x38) the plain grid shows. A tall screen holds the bordered page whole.
+    // the bordered grid (120x36) the plain grid shows. A tall screen holds the bordered page whole.
     let mut app = on(welcome_app(), NOV_2026, Lang::Vi);
-    for (h, bordered) in [(38, false), (40, true), (74, true)] {
+    for (h, bordered) in [(36, false), (40, true), (74, true)] {
         let rows = lines(&mut app, 120, h);
         let screen = rows.join("\n");
         let head = rows
@@ -1298,14 +1297,14 @@ fn the_grid_is_bordered_whenever_the_column_and_the_rows_fit_it() {
                 assert_eq!(boxed, want, "{date:?} {w}x{h}:\n{}", rows.join("\n"));
             }
         }
-        // The smallest windows with borders: the card starts on row 13 (START hints paired, no
+        // The smallest windows with borders: the card starts on row 11 (START hints paired, no
         // recent files), so a 4-, 5- and 6-week month need 19, 22 and 25 rows of it.
         let boxed = |app: &mut App, w, h| {
             lines(app, w, h)
                 .iter()
                 .any(|r| r.chars().take(58).any(|c| c == '╭' || c == '┼'))
         };
-        let least = 14 + 3 * weeks + 7;
+        let least = 12 + 3 * weeks + 7;
         assert!(boxed(&mut app, 110, least), "{date:?} 110x{least}");
         assert!(
             !boxed(&mut app, 110, least - 1),
@@ -1628,11 +1627,9 @@ fn the_page_shows_whenever_the_shortest_lists_fit() {
     }
     // The page has priority (D177): the recent files give way and one workspace stays, so the
     // 23 rows of a six-week month (the blank rows between weeks included) fit under the
-    // START block from 39 rows, and a taller screen never loses the page.
+    // START block from 35 rows, and a taller screen never loses the page.
     let from = first_page.expect("the page never shows");
-    // P5-W U-2: a block that is never drawn no longer reserves its rule and blank row, so the
-    // page fits 2 rows earlier (37).
-    assert_eq!(from, 37, "the page needs {from} rows");
+    assert_eq!(from, 35, "the page needs {from} rows");
     set_today(TEST_TODAY);
 }
 
@@ -1884,9 +1881,9 @@ fn w1_card_snapshots_at_120x56_120x40_and_80x24() {
 }
 
 /// Rows of a 120-column screen from which the card of a five-week month shows whole, every row of
-/// the image's rhythm included (measured by `w1_the_whole_card_shows_from_120x71`): the START
+/// the image's rhythm included (measured by `w1_the_whole_card_shows_from_120x69`): the START
 /// block with its hints two to a row takes the rows above it.
-const W1_WHOLE_HEIGHT: u16 = 71;
+const W1_WHOLE_HEIGHT: u16 = 69;
 
 /// The card's rows, top to bottom, at the least height that shows all of the image.
 fn w1_whole_card(lang: Lang) -> Vec<String> {
@@ -1917,8 +1914,8 @@ fn w1_used(rows: &[String]) -> usize {
 }
 
 #[test]
-fn w1_the_whole_card_shows_from_120x71() {
-    // The whole image is 57 rows; at 70 rows the last of its blank rows leaves, at 71 all show.
+fn w1_the_whole_card_shows_from_120x69() {
+    // The whole image is 57 rows; at 68 rows the last of its blank rows leaves, at 69 all show.
     let mut app = on(welcome_app(), DEC_2026, Lang::Vi);
     let first = (40..=100u16)
         .find(|&h| {
@@ -1936,7 +1933,6 @@ fn w1_the_whole_card_shows_from_120x71() {
         screen.contains("ctrl+p  Đi tới tệp    f1      Bảng lệnh"),
         "{screen}"
     );
-    assert!(screen.contains("+ Phiên AI"), "{screen}");
     set_today(TEST_TODAY);
 }
 
@@ -2308,23 +2304,23 @@ fn w1_every_element_wears_the_style_of_the_image_in_every_theme() {
 }
 
 #[test]
-fn w1_the_card_at_120x40_keeps_the_week_gaps_and_drops_from_the_bottom() {
+fn w1_the_card_at_120x38_keeps_the_week_gaps_and_drops_from_the_bottom() {
     use ratatui::style::Modifier;
     let theme = w1_theme("synthwave");
     let mut app = on(welcome_app(), DEC_2026, Lang::Vi);
-    let t = w1_draw(&mut app, &theme, 120, 40);
+    let t = w1_draw(&mut app, &theme, 120, 38);
     let buf = t.backend().buffer();
-    let rows = qc_card(&mut app, 120, 40);
+    let rows = qc_card(&mut app, 120, 38);
     let screen = rows.join("\n");
     // START compacts (hints two to a row) so the card shows down to the facts: 26 rows from
     // the title to the status bar.
-    let all = lines(&mut app, 120, 40).join("\n");
+    let all = lines(&mut app, 120, 38).join("\n");
     assert!(
         all.contains("ctrl+p  Đi tới tệp    f1      Bảng lệnh"),
         "{all}"
     );
     assert_eq!(rows.len(), 26, "{screen}");
-    // The bordered grid (D-WS2-13) fits at 120x40: every part down to Sao, in the image's order,
+    // The bordered grid (D-WS2-13) fits at 120x38: every part down to Sao, in the image's order,
     // the rule rows between weeks kept; the optional blank rows of the rhythm (under the title,
     // under the heading, over the legend) leave first and Hỷ thần and below from the bottom.
     assert!(rows[0].starts_with("CALENDAR") && rows[0].trim_end().ends_with("‹ Tháng 12 · 2026 ›"));
@@ -2439,7 +2435,7 @@ fn w1_the_strip_at_80x24_follows_the_page_order_and_styles() {
 fn w1_the_strip_puts_the_moon_mark_before_the_lunar_day() {
     // 28 Nov 2026: its week starts on 23 Nov, the full moon (15/10).
     let mut app = on(welcome_app(), NOV_2026, Lang::Vi);
-    let rows = lines(&mut app, 120, 36);
+    let rows = lines(&mut app, 120, 34);
     let right = right_part(&rows, 59);
     let head = right
         .iter()
@@ -2914,14 +2910,14 @@ mod calendar_nav {
     }
 
     /// The title row's arrows, label and today control at 120x40 and at the smallest windows of
-    /// a five-week month: bordered (110x36) and plain (110x35).
+    /// a five-week month: bordered (110x34) and plain (110x33).
     #[test]
     fn the_title_row_steps_the_month_and_returns_to_today_by_mouse() {
-        for (w, h) in [(120u16, 40u16), (110, 36), (110, 35)] {
+        for (w, h) in [(120u16, 40u16), (110, 34), (110, 33)] {
             for lang in [Lang::Vi, Lang::En] {
                 let mut app = on(welcome_app(), DEC_2026, lang);
                 let rows = lines(&mut app, w, h);
-                assert_eq!(boxed(&rows), h >= 36, "{w}x{h}:\n{}", rows.join("\n"));
+                assert_eq!(boxed(&rows), h >= 34, "{w}x{h}:\n{}", rows.join("\n"));
                 let y = rows.iter().position(|r| r.contains("CALENDAR")).unwrap();
                 assert!(
                     rows[y].contains("CALENDAR") && rows[y].contains("‹ Tháng 12 · 2026 ›"),
@@ -2962,7 +2958,7 @@ mod calendar_nav {
 
     #[test]
     fn a_click_on_a_day_shows_its_almanac_and_marks_it_while_today_keeps_its_block() {
-        for (w, h) in [(120u16, 40u16), (110, 35)] {
+        for (w, h) in [(120u16, 40u16), (110, 33)] {
             let mut app = on(welcome_app(), DEC_2026, Lang::Vi);
             lines(&mut app, w, h);
             // Both rows of the day's cell reach it.
@@ -3079,7 +3075,7 @@ mod calendar_nav {
 
     #[test]
     fn the_label_opens_the_month_picker_in_place_of_the_grid() {
-        for (w, h) in [(120u16, 40u16), (110, 35)] {
+        for (w, h) in [(120u16, 40u16), (110, 33)] {
             let mut app = on(welcome_app(), DEC_2026, Lang::Vi);
             let before = lines(&mut app, w, h);
             click(&mut app, CalHit::Label);
@@ -3128,11 +3124,11 @@ mod calendar_nav {
         assert!(!app.cal_view.picker_open());
         app.run_command("calendar.choose_month", CmdArgs::None);
         lines(&mut app, 120, 40);
-        // The Add workspace button is off the card: the click only closes the picker.
+        // The Disk Cleanup button is off the card: the click only closes the picker.
         let button = app
             .welcome_hits
             .iter()
-            .find(|(_, h)| *h == WelcomeHit::AddWorkspace)
+            .find(|(_, h)| *h == WelcomeHit::DiskCleanup)
             .map(|(r, _)| *r)
             .unwrap();
         let ran = app.ran.len();

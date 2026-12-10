@@ -986,7 +986,8 @@ fn ai_usage_is_skipped_while_the_window_that_wrote_it_runs() {
 #[test]
 fn a_live_vr_ide_process_is_a_window() {
     let (d, state) = state();
-    let bin = d.path().join(leftovers::WINDOW_COMM);
+    std::fs::create_dir(d.path().join("bin")).unwrap();
+    let bin = d.path().join("bin").join(leftovers::WINDOW_COMM);
     symlink("/bin/sh", &bin).unwrap();
     // The shell itself waits (a builtin read on a pipe, no child of its own).
     let child = Command::new(&bin)

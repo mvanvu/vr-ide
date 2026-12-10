@@ -89,7 +89,6 @@ mod private_guard_tests;
 #[cfg(test)]
 mod reload_tests;
 #[cfg(test)]
-#[cfg(test)]
 mod remote_connect_tests;
 #[cfg(test)]
 mod remote_connect_wiring_tests;

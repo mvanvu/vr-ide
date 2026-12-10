@@ -132,8 +132,8 @@ pub fn ai_statusline(args: &[OsString]) -> Option<PathBuf> {
     }
 }
 
-/// The workspace grant's PreToolUse hook (P4-6): `vr-ide hook-roots <session roots file>`, run
-/// by claude.
+/// A retired PreToolUse hook an older vr-ide wrote into claude's settings:
+/// `vr-ide hook-roots <session roots file>`.
 pub const AI_ROOTS_HOOK: &str = "hook-roots";
 
 /// The roots file, only for exactly the two arguments `hook-roots <path>` with an absolute path.

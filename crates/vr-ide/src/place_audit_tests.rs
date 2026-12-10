@@ -222,15 +222,11 @@ const MARKED: &[(&str, &str, usize)] = &[
     // here (a server session or an ssh tab returns before), and `/proc` gives the foreground
     // program's folder and this machine's name.
     ("links.rs", "local", 7),
-    // FX-L1 (SEC-16): the private folder resolved once, so no clicked path inside it is
-    // looked at.
+    // The system opener's program is started on this machine.
     ("links.rs", "local-state", 1),
     // D-WS2-25: vr-ide's own install candidates (the running binary's path, the cargo and the
     // package location), their folders and `/proc/self/exe`; never a server path.
     ("newest.rs", "local-state", 11),
-    // local-only (SEC-O13)
-    // local-only (SEC-O13)
-    // local-only (SEC-O13)
     // S10a2: an SSH place's tab is watched by that place's own watches only.
     ("place_jobs.rs", "guarded", 1),
     // S11: a reconnected SSH place's tabs are watched by that place's own watches only.

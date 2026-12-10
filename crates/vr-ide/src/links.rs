@@ -729,6 +729,7 @@ pub(crate) const OPENER: &str = if cfg!(target_os = "macos") {
 /// `target` for the system opener, unchanged, as one argument and without a shell. `BROWSER`
 /// is removed: `xdg-open` reads it too and would start the launcher again.
 pub(crate) fn opener_command(program: &str, target: &std::ffi::OsStr) -> std::process::Command {
+    // place: local-state (the system opener: a program on this machine, never a server path)
     let mut c = std::process::Command::new(program);
     c.arg(target).env_remove("BROWSER");
     c

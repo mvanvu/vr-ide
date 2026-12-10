@@ -1,6 +1,5 @@
 ---
 source: crates/vr-ide/src/ui/mod.rs
-assertion_line: 186
 expression: t.backend()
 ---
 " /home/user/DEV/shop                                                            "
@@ -10,14 +9,14 @@ expression: t.backend()
 "                                        │ CORE —                                "
 "                                        │ RAM ░░░░░░░░░░░░░░░░░░░░░░░░░ —    —  "
 "  START ──────────────────────────────  │ SWP ░░░░░░░░░░░░░░░░░░░░░░░░░ —    —  "
-"   + AI session   ctrl+f12              │ DSK ░░░░░░░░░░░░░░░░░░░░░░░░░ —    —  "
-"  ctrl+p  Go to file                    │  Disk Cleanup                         "
-"  f1      Command palette               │ LOAD                               —  "
-"  ctrl+e  Explorer                      │ UP                                 —  "
-"  ctrl+o  Open file                     │                                       "
-"  ctrl+`  Terminal                      │ VR-IDE ─────────────────────────────  "
-"  f12     AI panel                      │ CPU                                —  "
-"  ctrl+q  Quit                          │ RSS                                —  "
+"  ctrl+p  Go to file                    │ DSK ░░░░░░░░░░░░░░░░░░░░░░░░░ —    —  "
+"  f1      Command palette               │  Disk Cleanup                         "
+"  ctrl+e  Explorer                      │ LOAD                               —  "
+"  ctrl+o  Open file                     │ UP                                 —  "
+"  ctrl+`  Terminal                      │                                       "
+"  ctrl+q  Quit                          │ VR-IDE ─────────────────────────────  "
+"                                        │ CPU                                —  "
+"                                        │ RSS                                —  "
 "                                        │                                       "
 "                                        │ CALENDAR          ‹ Tháng 1 · 2025 ›  "
 "                                        │ Thứ Tư 01/01/2025 · Âm lịch 2/12      "

@@ -855,7 +855,6 @@ fn old_ai_settings_and_keymap_context_load_silently() {
     assert!(Context::from_name("ai").is_none());
 }
 
-
 /// D203: vr-ide has no away mode any more. Its old keys in a user's settings.toml are read
 /// without a warning, no setting of it is left in the defaults, and no key runs `ai.away` or the
 /// ai-dev-team commands (all removed, D-WS2-47).

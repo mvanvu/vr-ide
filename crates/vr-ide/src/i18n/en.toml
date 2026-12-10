@@ -626,7 +626,7 @@ not_local = "the document is not a local file"
 io = "{file}: cannot read: {message}"
 malformed = "{file}: invalid TOML, built-in defaults kept: {message}"
 malformed_reload = "{file}: invalid TOML: {message}"
-unknown_context = "{file}: [{name}] is not a keymap context (editor, explorer, palette, terminal, ai)"
+unknown_context = "{file}: [{name}] is not a keymap context (editor, explorer, palette, terminal)"
 invalid_key = "{file}: key {key} is not a valid key chord: {reason}"
 invalid_value = "{file}: {key}: {message}"
 unknown_setting = "{file}: unknown setting {key}"
@@ -784,7 +784,6 @@ changed_while_saving = "{name} saved, but you typed while it was being saved: th
 kept_changed = "{list}: edited while the save ran, so the tab stays open under the new name; saving it writes that new file and leaves the saved one alone"
 kept_deleted = "{list}: edited while the delete ran, so the tab stays open with your text; saving writes the file again"
 queued = "{what}: waits for the earlier server call on this file"
-
 
 [rconnect]
 title = "SSH: {target}"

@@ -738,7 +738,7 @@ pub(crate) fn in_accounts(_app: &App, dir: &Path) -> bool {
 }
 
 /// The one way path completion reads a folder `base` of `place`: this disk for LOCAL (never
-/// the accounts folder), the server for an SSH place through that place's own file system,
+/// the private folder), the server for an SSH place through that place's own file system,
 /// never the other place's (SEC-S1).
 fn read_listing(app: &App, place: PlaceId, base: &Path) -> DirListing {
     if !place.is_local() {

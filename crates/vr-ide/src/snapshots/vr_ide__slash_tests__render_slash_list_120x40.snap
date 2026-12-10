@@ -1,6 +1,5 @@
 ---
 source: crates/vr-ide/src/slash_tests.rs
-assertion_line: 1083
 expression: t.backend()
 ---
 " /home/user/DEV/shop                                                                                                    "
@@ -10,16 +9,16 @@ expression: t.backend()
 "                        │ /reload-file  Reload the file from disk                              │                        "
 "                        │ /rename <name>  Rename the file on disk (the tab follows)            │                        "
 "  START ────────────────│ /copy-path  Copy the file's full path                                │                        "
-"   + AI session   ctrl+f│ /copy-relpath  Copy the path within its workspace folder             │                        "
-"  ctrl+p  Go to file   f│ /recent [n|name]  Open a recent file (no argument: list them)        │                        "
-"  ctrl+e  Explorer     c│ /sort  Sort the selected lines (none: the file)                      │                        "
-"  ctrl+`  Terminal     f│ /unique  Drop repeated lines (selection or file)                     │                        "
-"  ctrl+q  Quit          │ /upper  Upper-case the selection (or the file)                       │                        "
+"  ctrl+p  Go to file   f│ /copy-relpath  Copy the path within its workspace folder             │                        "
+"  ctrl+e  Explorer     c│ /recent [n|name]  Open a recent file (no argument: list them)        │                        "
+"  ctrl+`  Terminal     c│ /sort  Sort the selected lines (none: the file)                      │                        "
+"                        │ /unique  Drop repeated lines (selection or file)                     │                        "
+"  CALENDAR              │ /upper  Upper-case the selection (or the file)                       │                        "
 "                        │ /lower  Lower-case the selection (or the file)                       │                        "
-"  CALENDAR              │ /trim  Drop trailing spaces (selection or file)                      │░░░░░░░░░░░░░░░ —    —  "
-"  ▄█       Thứ Tư       │ /indent 2|4|tab  Re-indent; set the file's indent unit               │░░░░░░░░░░░░░░░ —    —  "
-"   █       Dương lịch 01│ ──────────────────────────────────────────────────────────────────── │░░░░░░░░░░░░░░░ —    —  "
-"  ▄█▄      Âm lịch 2/12 │ /save-as [path]  Save under another name (no path: the Save As       │                        "
+"  ▄█       Thứ Tư       │ /trim  Drop trailing spaces (selection or file)                      │░░░░░░░░░░░░░░░ —    —  "
+"   █       Dương lịch 01│ /indent 2|4|tab  Re-indent; set the file's indent unit               │░░░░░░░░░░░░░░░ —    —  "
+"  ▄█▄      Âm lịch 2/12 │ ──────────────────────────────────────────────────────────────────── │░░░░░░░░░░░░░░░ —    —  "
+"                        │ /save-as [path]  Save under another name (no path: the Save As       │                        "
 "       T2     T3     T4 │ prompt)                                                              │                        "
 "                  ╭─────└──────────────────────────────────────────────────────────────────────┘                  UP —  "
 "                  │   1  │   2  │   3  │   4  │   5  │    │                                                             "

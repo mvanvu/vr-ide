@@ -621,7 +621,7 @@ not_local = "tài liệu không phải tệp cục bộ"
 io = "{file}: không đọc được: {message}"
 malformed = "{file}: TOML không hợp lệ, giữ mặc định có sẵn: {message}"
 malformed_reload = "{file}: TOML không hợp lệ: {message}"
-unknown_context = "{file}: [{name}] không phải ngữ cảnh phím (editor, explorer, palette, terminal, ai)"
+unknown_context = "{file}: [{name}] không phải ngữ cảnh phím (editor, explorer, palette, terminal)"
 invalid_key = "{file}: phím {key} không phải tổ hợp phím hợp lệ: {reason}"
 invalid_value = "{file}: {key}: {message}"
 unknown_setting = "{file}: cài đặt không rõ {key}"
@@ -779,7 +779,6 @@ changed_while_saving = "Đã lưu {name}, nhưng bạn gõ thêm trong lúc lưu
 kept_changed = "{list}: đã sửa trong lúc lưu nên thẻ vẫn mở dưới tên mới; khi lưu sẽ ghi tệp mới đó và không đụng tới tệp vừa lưu"
 kept_deleted = "{list}: đã sửa trong lúc xoá nên thẻ vẫn mở cùng chữ của bạn; khi lưu sẽ ghi lại tệp"
 queued = "{what}: chờ lệnh trước đó trên tệp này xong"
-
 
 [rconnect]
 title = "SSH: {target}"

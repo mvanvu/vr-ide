@@ -1,6 +1,5 @@
 ---
 source: crates/vr-ide/src/ui/tests/welcome_tests.rs
-assertion_line: 1971
 expression: screen
 ---
 CALENDAR                           ‹ Tháng 12 · 2026 ›
