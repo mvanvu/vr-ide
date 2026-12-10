@@ -997,8 +997,11 @@ const DOCS_END: &str = "<!-- slash-commands:end -->";
 
 #[test]
 fn docs_table_matches_the_registry() {
-    let docs = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/commands.md");
-    let text = std::fs::read_to_string(&docs).unwrap();
+    // Run-time manifest dir: a binary reused from a shared target dir bakes in a stale path.
+    let manifest = std::env::var("CARGO_MANIFEST_DIR").expect("cargo sets CARGO_MANIFEST_DIR");
+    let docs = Path::new(&manifest).join("../../docs/commands.md");
+    let text =
+        std::fs::read_to_string(&docs).unwrap_or_else(|e| panic!("read {}: {e}", docs.display()));
     let start = text.find(DOCS_START).expect("start marker") + DOCS_START.len();
     let end = text.find(DOCS_END).expect("end marker");
     assert_eq!(text[start..end].trim(), slash::docs_table().trim());

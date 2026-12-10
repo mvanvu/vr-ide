@@ -757,10 +757,15 @@ fn leader_key_is_not_a_setting() {
 /// commands (review: documented syntax must be valid).
 #[test]
 fn documented_keymap_examples_are_valid() {
-    let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
+    // The manifest dir is read from the environment at run time, not baked in at compile time.
+    let root = format!(
+        "{}/../..",
+        std::env::var("CARGO_MANIFEST_DIR").expect("cargo sets CARGO_MANIFEST_DIR")
+    );
     let mut blocks = Vec::new();
     for doc in ["docs/keymap.md", "README.md"] {
-        let text = fs::read_to_string(format!("{root}/{doc}")).unwrap();
+        let path = format!("{root}/{doc}");
+        let text = fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {path}: {e}"));
         let mut rest = text.as_str();
         while let Some(start) = rest.find("```toml\n") {
             let body = &rest[start + 8..];
