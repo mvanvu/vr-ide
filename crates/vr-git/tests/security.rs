@@ -181,10 +181,10 @@ fn hooks_never_run() {
     let hooks = f.dir.join(".git/hooks");
     std::fs::create_dir_all(&hooks).unwrap();
     std::fs::copy(&script, hooks.join("post-index-change")).unwrap();
-    plain(&f, &["update-index", "--refresh"]);
-    plain(&f, &["add", "a.txt"]);
+    // `add` of changed content always writes the index; a status refresh only does so when a
+    // racy timestamp needs smudging, which depends on the filesystem clock granularity.
     f.write("a.txt", "two\n");
-    plain(&f, &["status"]);
+    plain(&f, &["add", "a.txt"]);
     assert!(marker.exists(), "control: plain git runs post-index-change");
     std::fs::remove_file(&marker).unwrap();
     // Also through core.hooksPath.
@@ -193,6 +193,13 @@ fn hooks_never_run() {
     std::fs::copy(&script, dir.join("post-index-change")).unwrap();
     f.git(&["config", "core.hooksPath", dir.to_str().unwrap()]);
     f.write("a.txt", "three\n");
+    plain(&f, &["add", "a.txt"]);
+    assert!(
+        marker.exists(),
+        "control: plain git runs the core.hooksPath hook"
+    );
+    std::fs::remove_file(&marker).unwrap();
+    f.write("a.txt", "four\n");
     read_everything(&f.repo(), "a.txt");
     assert!(!marker.exists());
 }
