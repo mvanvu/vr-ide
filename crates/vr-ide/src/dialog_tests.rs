@@ -577,9 +577,11 @@ fn race_enter_on(
     // `Before` waits until the writer has put a version in place (the save must be refused),
     // `After` starts the writer once Enter has returned (the save must succeed), `Held(n)`
     // starts a writer of `n` versions from inside Enter, at the commit seam, and holds Enter
-    // there until its first version is in place (the save must be refused). With one version
-    // nothing else changes the file before the commit, so a save that replaces it always
-    // fails; more versions race the commit itself.
+    // there until its first version is in place (the save must be refused). That version is
+    // complete before the save's own freshness check, so the save is refused there, before a
+    // temp file is written. With one version nothing else changes the file, so a save that
+    // replaces it always fails; with more, later versions keep changing the file while the
+    // refusal and the prompt shown again read it.
     #[derive(Clone, Copy)]
     enum Place {
         Sweep(Duration),
@@ -706,7 +708,7 @@ fn race_enter_on(
                 raced += 1;
             }
         }
-        let swept = raced;
+        let (swept, swept_refused) = (raced, refused);
         // With every core busy and a tmpfs (fsync returns at once), Enter is a short call that
         // never blocks and the writer thread gets no core while it runs: the sweep can then
         // miss Enter in every run. These runs put a version inside Enter whatever the load,
@@ -732,7 +734,9 @@ fn race_enter_on(
             "{name} {mode:?}: no writer version began while Enter ran (ok={ok_count} \
              refused={refused})"
         );
-        // An outcome the sweep never reached is produced with the order fixed.
+        // An outcome the sweep never reached is produced with the order fixed. A held run puts
+        // its version in place only once Enter runs, so it does not stand in for `Before` (a
+        // version already in place when Enter begins).
         if ok_count == 0 {
             assert!(
                 run_one(Place::After).0,
@@ -740,7 +744,7 @@ fn race_enter_on(
             );
             ok_count += 1;
         }
-        if refused == 0 {
+        if swept_refused == 0 {
             assert!(
                 !run_one(Place::Before).0,
                 "{name} {mode:?}: saved over a version the writer had put in place"
@@ -815,7 +819,7 @@ fn save_as_to_own_path_checks_freshness_like_save() {
 /// Save As + Enter on the prefilled name with a writer racing it: same rule as Save.
 #[test]
 fn save_as_to_own_path_never_loses_a_concurrent_write() {
-    race_enter("save_as_own", b"old\n", false, |app, _| {
+    race_enter("save_as_own", b"old\n", true, |app, _| {
         typ(app, "mine ");
         app.run_command("file.save_as", CmdArgs::None);
         assert_eq!(prompt_text(app).as_deref(), Some("a.txt"));

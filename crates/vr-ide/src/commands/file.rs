@@ -154,6 +154,10 @@ pub fn save_doc(app: &mut App, i: usize) -> SaveOutcome {
     );
     let doc = &mut app.docs[i];
     doc.buffer.break_undo_group();
+    #[cfg(test)]
+    {
+        seam::before_commit();
+    }
     // place: guarded (a server document returned above; its `Backing::External` writes nothing)
     let result = doc.save();
     match result {
@@ -905,9 +909,9 @@ pub(crate) mod seam {
         static BEFORE_COMMIT: RefCell<Option<Hook>> = const { RefCell::new(None) };
     }
 
-    /// Runs `f` once on this thread when the next Save As, Replace or Keep mine reaches its
-    /// commit: inside the key press, after the version to replace was taken and before the
-    /// document is written.
+    /// Runs `f` once on this thread when the next Save, Save As, Replace or Keep mine reaches
+    /// its commit: inside the key press, after the version to replace was taken (for Save, the
+    /// snapshot the document was read or last saved at) and before the document is written.
     pub(crate) fn on_next_commit(f: impl FnOnce() + 'static) {
         BEFORE_COMMIT.with(|c| *c.borrow_mut() = Some(Box::new(f)));
     }
