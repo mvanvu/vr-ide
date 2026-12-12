@@ -23,6 +23,13 @@ use crate::workspace::Workspace;
 const T0: i64 = 1_700_000_000;
 const DAY: i64 = 86_400;
 
+/// How long the git tests wait for an answer to arrive (a liveness bound, not a speed check).
+/// Measured under load: one git answer took up to 5.8 s beside the full lib on 32
+/// threads and up to 16.3 s under a heavier load (3 runs of 32 threads and 40 busy loops on 8
+/// CPUs), and a wait can cover a chain of about five answers queued on one repo worker
+/// (discovery, HEAD, ahead/behind, marks, blame).
+pub(crate) const WAIT: Duration = Duration::from_secs(60);
+
 pub(crate) struct Fixture {
     _tmp: tempfile::TempDir,
     pub base: PathBuf,
@@ -138,8 +145,8 @@ impl Fixture {
     }
 }
 
-/// An app on `ws` with git started on the fixture's environment; debounce and rest are zero
-/// unless a test sets them (timing has its own tests).
+/// An app on `ws` with git started on the fixture's environment; debounce, rest and the retry
+/// delay are zero unless a test sets them (timing has its own tests).
 fn git_app(f: &Fixture, ws: Workspace) -> App {
     git_app_with(ws, f.options())
 }
@@ -151,6 +158,7 @@ fn git_app_with(ws: Workspace, options: vr_git::Options) -> App {
     app.git.options = options;
     app.git.debounce = Duration::ZERO;
     app.git.rest = Duration::ZERO;
+    app.git.retry = Duration::ZERO;
     app.start_git();
     app
 }
@@ -164,9 +172,9 @@ pub(crate) fn single_with(root: &Path, options: vr_git::Options) -> App {
     git_app_with(Workspace::single(root.to_path_buf()), options)
 }
 
-/// Ticks (real time) until `cond` holds; fails after 15 s.
+/// Ticks (real time) until `cond` holds; fails after [`WAIT`].
 pub(crate) fn wait(app: &mut App, what: &str, mut cond: impl FnMut(&App) -> bool) {
-    let end = Instant::now() + Duration::from_secs(15);
+    let end = Instant::now() + WAIT;
     loop {
         app.tick(Instant::now());
         if cond(app) {
@@ -851,7 +859,7 @@ fn git_never_runs_on_the_ui_thread() {
 /// Ticks at the fake time `at` until the blame of the active document's current text has
 /// arrived (real time passes meanwhile; the fake clock does not move).
 fn wait_blame(app: &mut App, at: Instant) {
-    let end = Instant::now() + Duration::from_secs(15);
+    let end = Instant::now() + WAIT;
     while !app.git.blame_ready() {
         app.tick(at);
         assert!(Instant::now() < end, "no blame");
