@@ -166,6 +166,9 @@ fn nested_server_folder_is_refused_with_one_notice(wait: Duration) {
     let (mut w, place) = ssh_world();
     w.app.ws_job_wait = wait;
     add_via_picker(&mut w.app, place, "/home/bob/proj/src");
+    if wait.is_zero() {
+        assert!(w.app.ws_job.is_some(), "the late path did not run");
+    }
     settle(&mut w.app, "the refusal", |a| a.ws_job.is_none());
     assert!(w.app.dialog.is_none(), "no D31 question for a section");
     assert_eq!(section(&w.app, place), [PathBuf::from("/home/bob/proj")]);
@@ -362,6 +365,9 @@ fn added_notice_shows_server_names_safely(wait: Duration) {
     std::fs::create_dir(w.srv.path().join("home/bob").join(evil)).unwrap();
     let path = format!("/home/bob/{evil}");
     add_via_picker(&mut w.app, place, &path);
+    if wait.is_zero() {
+        assert!(w.app.ws_job.is_some(), "the late path did not run");
+    }
     settle(&mut w.app, "the added folder", |a| {
         section(a, place).len() == 2
     });
@@ -370,6 +376,9 @@ fn added_notice_shows_server_names_safely(wait: Duration) {
     assert!(shown.contains("U+202E"), "{shown:?}");
     w.app.notices.clear();
     add_via_picker(&mut w.app, place, &path);
+    if wait.is_zero() {
+        assert!(w.app.ws_job.is_some(), "the late path did not run");
+    }
     settle(&mut w.app, "the refusal", |a| a.ws_job.is_none());
     let refused = notices(&w.app).join(" | ");
     assert!(refused.contains("already in the workspace"), "{refused:?}");

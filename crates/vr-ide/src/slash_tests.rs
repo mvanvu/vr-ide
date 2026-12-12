@@ -1461,16 +1461,17 @@ fn rename_of_a_server_file_renames_nothing_on_this_disk() {
     let server = server_dir_of(&f.w);
     let server_before = std::fs::read_dir(&server).unwrap().count();
     on_place(app, f.ssh);
+    app.notices.clear();
     slash(app, "/rename x.txt");
     key(app, KeyCode::Enter);
     if settle_place_jobs(app) {
         // The server answered late: the window closed with nothing renamed yet, and the
-        // server's refusal came as an error notice.
+        // server's refusal came as an error notice that names the file.
         assert!(app.palette.is_none());
         assert!(
-            app.notices
-                .iter()
-                .any(|n| n.level == crate::app::NoticeLevel::Error),
+            app.notices.iter().any(|n| {
+                n.level == crate::app::NoticeLevel::Error && n.text.contains("local-only.txt")
+            }),
             "the server has no local-only.txt: {}",
             notices(app)
         );

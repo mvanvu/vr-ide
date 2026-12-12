@@ -1265,6 +1265,75 @@ fn remote_file_late_open_never_lands_in_the_next_workspace() {
     assert!(app.docs.is_empty());
 }
 
+/// A workspace switch drops the waiting line of the job it drops, not only the job.
+#[test]
+fn remote_file_workspace_switch_drops_the_waiting_notice() {
+    let (mut app, fx) = window(&[], &[("a.txt", b"a\n")]);
+    let other = tempfile::tempdir().unwrap();
+    fx.handle.cut();
+    open(&mut app, &fx.local.join("a.txt"));
+    assert_eq!(crate::place_jobs::pending(&app), 1);
+    assert!(
+        notices(&app).contains("waiting for the server"),
+        "{}",
+        notices(&app)
+    );
+    app.open_workspace_closing_sessions(crate::workspace::Workspace::single(
+        other.path().canonicalize().unwrap(),
+    ));
+    assert_eq!(crate::place_jobs::pending(&app), 0);
+    assert!(
+        !notices(&app).contains("waiting for the server"),
+        "{}",
+        notices(&app)
+    );
+}
+
+/// A job whose worker ends without an answer leaves with its waiting line, and the stop is
+/// shown as an error that names the job.
+#[test]
+fn remote_file_a_worker_that_ends_drops_the_waiting_notice() {
+    let (mut app, _fx) = window(&[], &[]);
+    let place = server(&app);
+    let work = || {
+        std::thread::sleep(crate::place_jobs::JOB_WAIT + Duration::from_millis(300));
+        if true {
+            panic!("worker ended on purpose");
+        }
+    };
+    crate::place_jobs::run_paths(
+        &mut app,
+        place,
+        Vec::new(),
+        "Probe".into(),
+        work,
+        |_, _, _| (),
+    );
+    assert_eq!(crate::place_jobs::pending(&app), 1);
+    assert!(
+        notices(&app).contains("waiting for the server"),
+        "{}",
+        notices(&app)
+    );
+    assert!(
+        settle(&mut app, 20, |a| crate::place_jobs::pending(a) == 0),
+        "{}",
+        notices(&app)
+    );
+    assert!(
+        !notices(&app).contains("waiting for the server"),
+        "{}",
+        notices(&app)
+    );
+    assert!(
+        app.notices
+            .iter()
+            .any(|n| n.level == crate::app::NoticeLevel::Error && n.text.contains("Probe")),
+        "{}",
+        notices(&app)
+    );
+}
+
 /// An untitled tab saved under a new name never touches what is known of a real file named as
 /// the old shadow (`.vr-untitled`): that file's next save is not a false conflict.
 #[test]
