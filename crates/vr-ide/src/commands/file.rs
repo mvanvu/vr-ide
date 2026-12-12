@@ -154,6 +154,10 @@ pub fn save_doc(app: &mut App, i: usize) -> SaveOutcome {
     );
     let doc = &mut app.docs[i];
     doc.buffer.break_undo_group();
+    #[cfg(test)]
+    {
+        seam::before_commit();
+    }
     // place: guarded (a server document returned above; its `Backing::External` writes nothing)
     let result = doc.save();
     match result {
@@ -491,11 +495,15 @@ fn keeps_changing() -> DocError {
     ))
 }
 
-/// An error the test seam injects in place of a commit's result.
+/// An error the test seam injects in place of a commit's result. Called right before the
+/// commit, so it also runs the seam's `on_next_commit` hook there.
 fn injected_commit_error() -> Option<DocError> {
     #[cfg(test)]
-    if let Some(msg) = seam::commit_error() {
-        return Some(DocError::Io(std::io::Error::other(msg)));
+    {
+        seam::before_commit();
+        if let Some(msg) = seam::commit_error() {
+            return Some(DocError::Io(std::io::Error::other(msg)));
+        }
     }
     None
 }
@@ -887,14 +895,33 @@ pub fn answer_deleted(app: &mut App, doc: &DocRef, button: usize) {
 }
 
 /// Test seam: makes the next version reads or the next commit fail, as a writer that keeps
-/// rewriting a file (D78) or a commit that ends with a conflict copy would.
+/// rewriting a file (D78) or a commit that ends with a conflict copy would, or runs a hook
+/// right before the next commit.
 #[cfg(test)]
 pub(crate) mod seam {
     use std::cell::{Cell, RefCell};
 
+    type Hook = Box<dyn FnOnce()>;
+
     thread_local! {
         static FAIL_VERSIONS: Cell<u32> = const { Cell::new(0) };
         static COMMIT_ERROR: RefCell<Option<String>> = const { RefCell::new(None) };
+        static BEFORE_COMMIT: RefCell<Option<Hook>> = const { RefCell::new(None) };
+    }
+
+    /// Runs `f` once on this thread when the next Save, Save As, Replace or Keep mine reaches
+    /// its commit: inside the key press, after the version to replace was taken (for Save, the
+    /// snapshot the document was read or last saved at) and before the document is written.
+    pub(crate) fn on_next_commit(f: impl FnOnce() + 'static) {
+        BEFORE_COMMIT.with(|c| *c.borrow_mut() = Some(Box::new(f)));
+    }
+
+    pub(super) fn before_commit() {
+        // Taken out before it runs: a hook that reaches a commit must not find itself borrowed.
+        let f = BEFORE_COMMIT.with(|c| c.borrow_mut().take());
+        if let Some(f) = f {
+            f();
+        }
     }
 
     pub(crate) fn fail_next_versions(n: u32) {

@@ -205,15 +205,21 @@ fn commit_fs_commits_a_folder_and_never_blocks_on_a_fifo() {
     assert!(t.elapsed() < Duration::from_secs(10), "{:?}", t.elapsed());
 }
 
-/// `commit_fs` on `dir`, tried again while another test's commit is in flight for a moment
-/// (one at a time).
+/// `commit_fs` on `dir`, tried again for up to `wait` while another commit in this test binary
+/// is in flight (one at a time). That commit is a `syncfs` too, and on a disk that a parallel
+/// test run keeps writing to (the temp folder on a CI runner is not a tmpfs) it can take
+/// seconds; a slot that never comes free (a stopped commit that leaks it) still fails here.
 fn committed(dir: &Path, wait: Duration, stop: &AtomicBool) -> bool {
-    (0..200).any(|_| {
-        probe::commit_fs(dir, wait, stop) || {
-            std::thread::sleep(Duration::from_millis(10));
-            false
+    let end = Instant::now() + wait;
+    loop {
+        if probe::commit_fs(dir, wait, stop) {
+            return true;
         }
-    })
+        if Instant::now() >= end {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 /// Review DC re-check: Stop and quit never wait for a commit. With Stop already set it returns

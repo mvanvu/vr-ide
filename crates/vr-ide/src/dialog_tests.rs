@@ -533,14 +533,16 @@ fn deleted_on_disk_marks_tab() {
 
 /// Races a writer against one Enter that writes the file: `prepare` leaves `shown` on disk
 /// and the dialog ready for Enter. Asserts the strict D77 rule (conflict copies count as
-/// kept), that a refused write asks again, and that both outcomes occurred.
-fn race_enter(name: &str, shown: &[u8], prepare: impl Fn(&mut App, &Path)) {
+/// kept), that a refused write asks again, and that both outcomes occurred. `held`: Enter
+/// reaches the commit seam (`seam::on_next_commit`), see [`race_enter_on`].
+fn race_enter(name: &str, shown: &[u8], held: bool, prepare: impl Fn(&mut App, &Path)) {
     use vr_core::testutil::WriterMode;
     race_enter_on(
         name,
         &[WriterMode::InPlace, WriterMode::TempRename],
         shown,
         std::time::Duration::ZERO,
+        held,
         |app, path| {
             prepare(app, path);
             path.to_path_buf()
@@ -552,12 +554,14 @@ fn race_enter(name: &str, shown: &[u8], prepare: impl Fn(&mut App, &Path)) {
 /// [`race_enter`] on the file `prepare` returns (it may be another file, or one that does
 /// not exist: `shown` empty), with the writer started up to `lead` before Enter, while the
 /// prompt is still open. Success means the active document is saved to that file; a refusal
-/// must leave `asks_again` true.
+/// must leave `asks_again` true. `held`: Enter passes the commit seam, so some runs also hold
+/// Enter at its commit until a writer version is in place.
 fn race_enter_on(
     name: &str,
     modes: &[vr_core::testutil::WriterMode],
     shown: &[u8],
     lead: std::time::Duration,
+    held: bool,
     prepare: impl Fn(&mut App, &Path) -> std::path::PathBuf,
     asks_again: impl Fn(&App) -> bool,
 ) {
@@ -567,18 +571,27 @@ fn race_enter_on(
     };
     const STEPS: u32 = 40;
     const MIN_STEP: Duration = Duration::from_micros(300);
-    // How a run places the writer against Enter. `Sweep` races them at an offset; the other two
-    // fix the order, so both outcomes are reached without relying on scheduling: `Before` waits
-    // until the writer has put a version in place (the save must be refused), `After` starts the
-    // writer once Enter has returned (the save must succeed).
+    const HELD_RUNS: u32 = 8;
+    // How a run places the writer against Enter. `Sweep` races them at an offset; the others
+    // fix the order, so each outcome and the race are reached without relying on scheduling:
+    // `Before` waits until the writer has put a version in place (the save must be refused),
+    // `After` starts the writer once Enter has returned (the save must succeed), `Held(n)`
+    // starts a writer of `n` versions from inside Enter, at the commit seam, and holds Enter
+    // there until its first version is in place (the save must be refused). That version is
+    // complete before the save's own freshness check, so the save is refused there, before a
+    // temp file is written. With one version nothing else changes the file, so a save that
+    // replaces it always fails; with more, later versions keep changing the file while the
+    // refusal and the prompt shown again read it.
     #[derive(Clone, Copy)]
     enum Place {
         Sweep(Duration),
         Before,
         After,
+        Held(usize),
     }
     for &mode in modes {
-        let slowest = std::cell::Cell::new(Duration::ZERO);
+        // Writer-start-to-Enter-end time of every sweep run.
+        let spans = std::cell::RefCell::new(Vec::<Duration>::new());
         // (saved, a writer version began while Enter ran): the second shows the run raced Enter.
         let run_one = |place: Place| -> (bool, bool) {
             let (d, own, mut app, _) = app_with_file("old\n");
@@ -593,6 +606,9 @@ fn race_enter_on(
             let start = |offset| {
                 RacingWriter::start_after(offset, &path, mode, Duration::from_micros(300), 6)
             };
+            // `Held`: the writer the commit seam started.
+            let held_writer: std::rc::Rc<std::cell::RefCell<Option<RacingWriter>>> =
+                Default::default();
             let mut writer = match place {
                 Place::Sweep(offset) => Some(start(offset)),
                 Place::Before => {
@@ -601,6 +617,15 @@ fn race_enter_on(
                     Some(w)
                 }
                 Place::After => None,
+                Place::Held(n) => {
+                    let (slot, target) = (held_writer.clone(), path.clone());
+                    crate::commands::file::seam::on_next_commit(move || {
+                        let w = RacingWriter::start(&target, mode, Duration::from_micros(300), n);
+                        w.wait_for_versions(1, Duration::from_secs(30));
+                        *slot.borrow_mut() = Some(w);
+                    });
+                    None
+                }
             };
             // A lead makes some writes land before Enter, while the prompt is still open.
             std::thread::sleep(lead);
@@ -613,9 +638,20 @@ fn race_enter_on(
                 },
                 |saved| *saved,
             );
-            slowest.set(slowest.get().max(run.finished.duration_since(started)));
+            if matches!(place, Place::Sweep(_)) {
+                spans
+                    .borrow_mut()
+                    .push(run.finished.duration_since(started));
+            }
             if matches!(place, Place::After) {
                 writer = Some(start(Duration::ZERO));
+            }
+            if matches!(place, Place::Held(_)) {
+                writer = held_writer.borrow_mut().take();
+                assert!(
+                    writer.is_some(),
+                    "{name} {mode:?}: Enter never reached the commit seam"
+                );
             }
             let versions = writer.unwrap().stop();
             assert_exchange_proofs_known(d.path(), &versions);
@@ -647,17 +683,20 @@ fn race_enter_on(
         let (mut ok_count, mut refused, mut raced) = (0, 0, 0);
         // Success needs the writer's first write to land after Enter has put our bytes in
         // place. Under load (fsyncs queued behind other tests) Enter can take longer than a
-        // fixed sweep spans, so each sweep (up to 5) spans twice the slowest writer-start-to-
-        // Enter-end time seen so far, and stops once both outcomes occurred and a write began
-        // while Enter ran (the only window where one can be lost). The first sweep keeps the
-        // fine step around Enter. Every run is checked.
+        // fixed sweep spans, so each sweep (up to 5) spans twice the median writer-start-to-
+        // Enter-end time of the sweep runs so far (the median: one run stalled by the load
+        // must not stretch every later step past Enter), and stops once both outcomes
+        // occurred and a write began while Enter ran (the only window where one can be lost).
+        // The first sweep keeps the fine step around Enter. Every run is checked.
         let mut step = MIN_STEP;
         for i in 0..5 * STEPS {
             if i > 0 && i % STEPS == 0 {
                 if ok_count > 0 && refused > 0 && raced > 0 {
                     break;
                 }
-                step = MIN_STEP.max(slowest.get() * 2 / STEPS);
+                let mut sorted = spans.borrow().clone();
+                sorted.sort_unstable();
+                step = MIN_STEP.max(sorted[sorted.len() / 2] * 2 / STEPS);
             }
             let (ok, during) = run_one(Place::Sweep(step * (i % STEPS)));
             if ok {
@@ -669,13 +708,35 @@ fn race_enter_on(
                 raced += 1;
             }
         }
-        // The fixed-order runs below cannot put a write inside Enter: the sweep must have.
+        let (swept, swept_refused) = (raced, refused);
+        // With every core busy and a tmpfs (fsync returns at once), Enter is a short call that
+        // never blocks and the writer thread gets no core while it runs: the sweep can then
+        // miss Enter in every run. These runs put a version inside Enter whatever the load,
+        // between taking the version to replace and the commit, where it must be refused.
+        let held_runs = if held { HELD_RUNS } else { 0 };
+        for i in 0..held_runs {
+            let (ok, during) = run_one(Place::Held(if i % 2 == 0 { 1 } else { 6 }));
+            assert!(
+                !ok,
+                "{name} {mode:?}: saved over a version created while Enter ran"
+            );
+            assert!(
+                during,
+                "{name} {mode:?}: the held writer's version began outside Enter"
+            );
+            refused += 1;
+            raced += 1;
+        }
+        // The other fixed-order runs below cannot put a write inside Enter: the sweep or the
+        // held runs must have.
         assert!(
             raced > 0,
             "{name} {mode:?}: no writer version began while Enter ran (ok={ok_count} \
              refused={refused})"
         );
-        // An outcome the sweep never reached is produced with the order fixed.
+        // An outcome the sweep never reached is produced with the order fixed. A held run puts
+        // its version in place only once Enter runs, so it does not stand in for `Before` (a
+        // version already in place when Enter begins).
         if ok_count == 0 {
             assert!(
                 run_one(Place::After).0,
@@ -683,14 +744,17 @@ fn race_enter_on(
             );
             ok_count += 1;
         }
-        if refused == 0 {
+        if swept_refused == 0 {
             assert!(
                 !run_one(Place::Before).0,
                 "{name} {mode:?}: saved over a version the writer had put in place"
             );
             refused += 1;
         }
-        eprintln!("{name} {mode:?}: ok={ok_count} refused={refused} raced={raced}");
+        eprintln!(
+            "{name} {mode:?}: ok={ok_count} refused={refused} raced={raced} (sweep {swept}, \
+             held {held_runs})"
+        );
     }
 }
 
@@ -699,7 +763,7 @@ fn race_enter_on(
 #[test]
 fn keep_mine_never_loses_a_concurrent_write() {
     const SHOWN: &[u8] = b"agent v1\n";
-    race_enter("keep_mine", SHOWN, |app, path| {
+    race_enter("keep_mine", SHOWN, true, |app, path| {
         typ(app, "mine ");
         std::fs::write(path, SHOWN).unwrap();
         app.handle_key(ctrl('s'));
@@ -755,7 +819,7 @@ fn save_as_to_own_path_checks_freshness_like_save() {
 /// Save As + Enter on the prefilled name with a writer racing it: same rule as Save.
 #[test]
 fn save_as_to_own_path_never_loses_a_concurrent_write() {
-    race_enter("save_as_own", b"old\n", |app, _| {
+    race_enter("save_as_own", b"old\n", true, |app, _| {
         typ(app, "mine ");
         app.run_command("file.save_as", CmdArgs::None);
         assert_eq!(prompt_text(app).as_deref(), Some("a.txt"));
@@ -1018,6 +1082,7 @@ fn replace_never_loses_a_concurrent_write() {
         &[WriterMode::InPlace, WriterMode::TempRename],
         SHOWN,
         std::time::Duration::from_millis(3),
+        true,
         |app, own| {
             let other = own.with_file_name("other.txt");
             std::fs::write(&other, SHOWN).unwrap();
@@ -1050,6 +1115,7 @@ fn save_as_new_name_never_loses_a_concurrent_create() {
         &[WriterMode::TempRename],
         b"",
         std::time::Duration::from_millis(1),
+        true,
         |app, own| {
             typ(app, "mine ");
             app.run_command("file.save_as", CmdArgs::None);
