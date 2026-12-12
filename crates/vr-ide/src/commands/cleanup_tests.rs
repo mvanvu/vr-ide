@@ -2784,3 +2784,59 @@ fn cleanup_view_a_pass_still_ending_after_its_last_message_keeps_its_result() {
     assert!(settle(&mut r.app, |a| phase(a) == ended));
     assert!(!view(&r.app).busy());
 }
+
+/// A child another thread forks while a pass holds the run lock (a terminal or a tool started
+/// then) keeps a copy of the lock until its exec: a scan or a run started right after waits
+/// that moment out instead of saying another cleanup is running.
+#[test]
+fn cleanup_view_a_pass_right_after_another_waits_out_a_forked_childs_lock_copy() {
+    let mut r = rig();
+    let dir = r.state.path().join(engine::DIR);
+    fsx::ensure_state_dir(&dir).unwrap();
+    // The lock let go by a pass, with a copy kept by a child that has not run its program yet.
+    let copy_in_a_child = || {
+        let held = lock::RunLock::try_take(&dir).unwrap().unwrap();
+        let child = crate::session_tests::child_paused_before_exec(Duration::from_millis(200));
+        drop(held);
+        child
+    };
+    let child = copy_in_a_child();
+    assert!(r.app.run_command(OPEN, CmdArgs::None));
+    assert!(
+        settle(&mut r.app, |a| phase(a) == Some(Phase::Listed)),
+        "{:?}",
+        phase(&r.app)
+    );
+    child.join().unwrap();
+    let child = copy_in_a_child();
+    key(&mut r.app, KeyCode::Enter);
+    answer(&mut r.app, Answer::Chosen(0));
+    assert!(
+        settle(&mut r.app, |a| phase(a) == Some(Phase::Done)),
+        "{:?} {:?}",
+        phase(&r.app),
+        notices(&r.app)
+    );
+    assert!(!r.docker.cleaned().is_empty(), "the run ran");
+    child.join().unwrap();
+}
+
+/// A pass's last message goes out with the run lock already let go, so a pass the view starts
+/// on it never finds the lock held by the one that ended.
+#[test]
+fn cleanup_view_a_pass_sends_its_last_message_with_the_run_lock_let_go() {
+    let state = tempfile::tempdir().unwrap();
+    let dir = state.path().join(engine::DIR);
+    fsx::ensure_state_dir(&dir).unwrap();
+    let held = lock::RunLock::try_take(&dir).unwrap().unwrap();
+    let log = Log::open(&dir, 0, 0).unwrap();
+    let mut free = None;
+    finish(held, log, || {
+        free = Some(lock::RunLock::try_take(&dir).unwrap().is_some());
+    });
+    assert_eq!(
+        free,
+        Some(true),
+        "the lock is free when the last message goes out"
+    );
+}

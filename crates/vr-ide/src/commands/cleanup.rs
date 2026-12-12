@@ -1285,7 +1285,8 @@ fn begin(ctx: &Ctx, tx: &Sender<Msg>) -> Option<(lock::RunLock, log::Log)> {
         let _ = tx.send(Msg::Failed(e.to_string()));
         return None;
     }
-    let held = match lock::RunLock::try_take(&ctx.dir) {
+    // A lock held only by a child forked meanwhile is free within the wait; Stop ends it.
+    let held = match lock::RunLock::take_within(&ctx.dir, lock::RUN_LOCK_WAIT, &ctx.stop) {
         Ok(Some(l)) => l,
         Ok(None) => {
             let _ = tx.send(Msg::Busy);
@@ -1359,16 +1360,19 @@ fn scan_pass(ctx: Ctx, env: ToolEnv, cats: Vec<&'static dyn Category>, tx: Sende
     }
     log.line(engine::now_secs(), "view: scan ends");
     let path = log.path().to_path_buf();
-    finish(&tx, held, log, Msg::ScanDone(path));
+    finish(held, log, || {
+        let _ = tx.send(Msg::ScanDone(path));
+    });
 }
 
-/// The end of a pass that began: closes the log, lets go of the run lock, then sends `last`.
-/// Once the view has `last` the pass holds nothing, so [`poll`] lets go of it at once and the
-/// next pass can start while this thread is still returning.
-fn finish(tx: &Sender<Msg>, held: lock::RunLock, log: log::Log, last: Msg) {
+/// The end of a pass that began: closes the log, lets go of the run lock, then runs `send`,
+/// which sends the pass's last message. Once the view has it the pass holds nothing, so
+/// [`poll`] lets go of it at once and the next pass can start while this thread is still
+/// returning.
+fn finish(held: lock::RunLock, log: log::Log, send: impl FnOnce()) {
     drop(log);
     drop(held);
-    let _ = tx.send(last);
+    send();
 }
 
 /// The item limit of a confirmed run item (02_plan-cleanup.md §1 time limits).
@@ -1501,7 +1505,9 @@ fn run_pass(
     }
     log.line(engine::now_secs(), "view: run ends");
     let path = log.path().to_path_buf();
-    finish(&tx, held, log, Msg::RunDone(path));
+    finish(held, log, || {
+        let _ = tx.send(Msg::RunDone(path));
+    });
 }
 
 /// `c`'s reading of `item` `when`, unless `off` (its costly reading failed earlier in this run)
