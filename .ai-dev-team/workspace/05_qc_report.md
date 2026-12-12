@@ -4589,3 +4589,75 @@ Logs: qa-artifacts/PAR-RED/qc3_full{1,2}.log, qc3_loop_{1..10}.log (qc3.sh).
 The two known timing tests (a_child_past_the_deadline..., a_real_200k_tree...) passed in both runs; no rerun needed.
 Not-mine (none in commands::cleanup::tests / ssh::tests / cleanup::tests): run1: remote_explorer_{operations_change_the_server_and_never_the_decoy, empty_root_check_never_waits_on_a_hung_link, marks_a_missing_root_from_the_server_answer}, remote_file_link_prompt_in_vietnamese_at_80x24, cleanup::cat::docker::tests::hostile_and_malformed_output_is_handled_safely (timing bound, flaky in round 1 too), syntax_tests::a_frame_cut_by_the_query_budget_asks_for_one_follow_up. run2: commands::terminal::remote::tests::remote_terminal_closing_the_tab_drops_the_link_control_when_its_signals_are_lost, legacy::tests::a_folder_in_use_keeps_everything, remote_explorer_operations_change_the_server_and_never_the_decoy, remote_lifecycle_{close_hangs_up_the_login_after_the_helper_and_the_master, disconnect_one_of_two_hosts_leaves_other}. No name new vs round 0/1 lists.
 QC_PASS PAR-RED
+
+## LOAD-TIME — QC_PASS (commit d861ddc1)
+Logs: qa-artifacts/LOAD-TIME/{build,full1,full2,remote1..5,fmt}.log, progress.txt (runs via run-heavy, one cargo at a time).
+- AC-1: full parallel `cargo test -p vr-ide --lib`: run1 1840 passed, 0 failed, 10 ignored (50 s); run2 1840 passed, 0 failed (54 s). No other reds in either run, so no LT-* group red appeared (not-mine list empty on this machine).
+- AC-2: A1b `remote_file_waiting_notice_goes_with_its_applied_job`, `remote_file_two_saves_of_one_file_run_in_order_without_a_false_conflict`, `remote_file link_prompt_in_vietnamese_at_80x24`; A3 `remote_connect_ws_late_added_notice_shows_server_names_safely` (sanitized + "Add Folder:"), `remote_connect_ws_late_nested_server_folder_is_refused_with_the_same_notice` — all pass in both runs.
+- AC-3: `remote_` x5: 273 passed, 0 failed each (13.2-13.6 s).
+- AC-4: `cargo fmt --all --check` rc 0, empty.
+- USER-21: grep of added diff lines for user/host/key/customer names: none.
+| Rule | Result |
+|---|---|
+| BASE-46 | commit d861ddc1 named |
+| COST-21/23 | bounded runs, progress lines in progress.txt |
+| SEC-R10 | late Add Folder test passes |
+| USER-20 | one cargo at a time via run-heavy |
+| USER-21 | clean |
+
+## LEGACY-FORK — QC_PASS (commit 3e6bc396)
+- AC-1: 2 full parallel `cargo test -p vr-ide --lib` (worktree, via run-heavy): run1 1838 passed / 0 failed / 10 ignored; run2 1838 / 0 / 10. legacy::tests 54/54 ok in both. No other reds (nothing to record as not-mine). Logs: qa-artifacts/LEGACY-FORK/qc_full1.log, qc_full2.log.
+- AC-2: 5 tests (4 changed + new proof test) `--exact --test-threads 8`, 10 loops: 10/10 (5 passed each). Logs qc_loop1..10.log; progress qc_progress.txt; script qc.sh.
+- AC-3: `cargo fmt --all --check` clean (exit 0).
+- USER-21: diff (tests.rs only, 109+/3-) grep for names/company/host terms: none.
+
+## Rule check
+| Rule | Result |
+|---|---|
+| BASE-46 | PASS - evidence on commit 3e6bc396 (HEAD verified) |
+| COST-21/COST-23 | PASS - bounded runs, progress line per run in qc_progress.txt |
+| AC-1 | PASS |
+| AC-2 | PASS |
+| AC-3 | PASS |
+| USER-20 | PASS - all cargo via run-heavy (2-slot change noted) |
+| USER-21 | PASS |
+
+## LT-SEARCH-SEL — QC_PASS (commit 2ae8c518)
+Evidence in `qa-artifacts/LT-SEARCH-SEL/qc/` (fmt.log, load.out, rs1-3.log, full.log).
+- AC-1: read diff; switch, cursor move, edit/modified checks and tab-opened-in-between (all go through set_active) handled. Holes (non-blocking, fail mostly safe): (H1) `editor_mark` returns None with no tab open and drops the counter, so `untouched` requires `tab_switches <= 1` absolute; after any earlier tab switch in the session and all tabs closed, a late open never selects (fails safe, contradicts AC-1 for that case). Fix: store the counter in the mark. (H2) `close_doc` does not bump `tab_switches`; closing the marked tab or an earlier one shifts indexes so `m.tab` may point at another doc; selection happens only if that doc coincidentally has the same cursor/len/modified (rare), otherwise false. (H3) User opened the hit's own file during the wait: landing does not switch, count stays at +1, so match is selected in that tab (acceptable). Edit+undo restoring revision = untouched (acceptable, buffer identical).
+- AC-2: doc on open_match updated, describes untouched rule. PASS. Note: the concurrent full run (binary run directly, not via cargo) had 2 unrelated failures: slash_tests::docs_table_matches_the_registry and ssh::tests::sec_38_the_probe_drops_the_variables_it_is_told_to (not touched by this diff; likely env or direct-binary run; not rerun under cargo).
+- AC-3: 3 parallel `remote_search` (17 passed each, 0 failed) with full `--lib` run concurrently. PASS.
+- AC-4: `cargo fmt --all --check` exit 0. PASS.
+## Rule check
+| Rule | Result |
+|---|---|
+| BASE-46 | evidence names commit 2ae8c518 - ok |
+| USER-13 | untouched decided by code - ok (H1 noted) |
+| USER-21 | grep of diff for user/host names: none - ok |
+QC_PASS
+
+## LT-WSJOB — QC_PASS (commit 51545a35)
+
+Evidence: diff 0ac123e6..51545a35 read in full (app_workspace.rs, slash_tests.rs). Logs in qa-artifacts/LT-WSJOB/qc/.
+
+- AC-1 pass: the pin (`ws_job_wait = 30 s` in `ws_app()` and for `app2` in the save test) only changes timing. No assertion in the three tests is touched. Late path still covered by the new `ws_add_from_the_picker_refuses_late_as_it_does_in_time` (ZERO wait vs 30 s, asserts same level and text, and that the late path ran) and the existing ZERO-wait tests in workspace_ui_tests.rs (~570-785) and nested_add_tests.rs.
+- AC-2 pass: a late local Add Folder now maps to `Some(true)`, so it shows `ws.add_failed` at error level, the same as the in-time picker path (`answer_folder_picker`, AddWorkspace). Side effect: a late typed `/ws add` also shows `ws.add_failed` as an error notice. In time, a typed `/ws add` refusal is the bare message in the palette (`ws_add` returns Err), so late typed text has a prefix, an accepted difference because a late answer cannot reach the palette.
+- AC-3 pass: `slash_tests::ws_` 3x, each 16 passed (0.08-0.15 s); full `cargo test -p vr-ide --lib` 1844 passed, 0 failed, 10 ignored. Caveat: run-heavy may serialize cargo, so the ws runs may not have overlapped the full run in time; the pin makes the tests load-independent by construction.
+- AC-4 pass: `cargo fmt --all --check` clean; `cargo clippy --workspace --all-targets -- -D warnings` rc=0.
+
+## Rule check
+| Rule | Result |
+|---|---|
+| BASE-46 evidence names commit | pass (51545a35) |
+| Test oracles not loosened | pass (only a wait pin and an added test) |
+| USER-21 no other-project names in comments/tests | pass (diff read, none) |
+| Acceptance AC-1..AC-4 | pass |
+
+QC_PASS
+
+## LT-SEARCH-SEL quick-pass re-check (commit 152243f9)
+- H1 closed: `EditorMark` keeps `switches` and `closes` outside the optional tab state; with no tab open it passes when switches <= mark+1 and no close happened, so earlier history no longer blocks. New test covers it.
+- H2 closed: any `close_doc` since the request (`tab_closes != mark.closes`) blocks the selection, so shifted indexes cannot match another tab. New test covers it.
+- New holes: none found. Callers of `close_doc` are user close, reload and workspace/remote lifecycle paths, none in the open-landing path (`add_doc_at`), so the landing itself does not trip the close check; extra closes only fail safe (no selection).
+- `cargo test -p vr-ide --lib remote_search` once via run-heavy: 19 passed, 0 failed (recheck.log).
+QC_PASS

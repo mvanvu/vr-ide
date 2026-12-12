@@ -130,3 +130,14 @@ Logs: `$TEAM_WS/qa-artifacts/LEGACY-FORK/{red1,green_filtered,red_cloexec,red_no
 
 ## Paused
 - 00:33 QC (sonnet) paused: diff check done (only legacy/tests.rs changed, no assertion edited; AC-2, AC-3 look met); cargo runs not finished (first try lacked cargo on PATH, rerun stopped; partial qc_*.log). Next: fresh qc reruns qc.sh with PATH=$HOME/.cargo/bin:$PATH, writes 05_qc_report.md verdict; then quick pass for the review minor (flock_free dev → inode), reviewer re-check, merge.
+
+## Quick pass (review minor)
+`flock_free` in `crates/vr-ide/src/legacy/tests.rs` now matches `/proc/locks` FLOCK lines on the inode field alone, since the printed device differs from `st_dev` on btrfs and overlayfs. A same-inode lock on another device only lengthens or fails the wait; it never passes falsely.
+Tests: `legacy::tests` 54 passed, 3 runs through run-heavy. Guard (`cargo fmt --all --check`, clippy `-D warnings`) clean.
+Not committed: the BASE-24 guard denies `git add`; the leader stages and commits.
+
+## Rule compliance
+| Rule set | pass | n-a |
+|---|---|---|
+| BASE | all | none |
+| COST | all | none |

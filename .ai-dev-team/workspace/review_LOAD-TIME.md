@@ -62,3 +62,21 @@ LT-CLOSE: likely a product defect (the close goes on after CLOSE_WAIT while the 
 n-a: BASE-12, 13, 21, 22, 23, 26, 27, 28, 30, 33, 35, 36, 37, 39, 44, 45, 48, 52, 53, 55 (no other repo, secret, new name, entry-path feature, rewrite, shared data, third-party code, runtime-reported defect, schema, fake adapter, new AC, real machine, user request or e2e scope in this diff)
 
 APPROVED LOAD-TIME
+
+## Quick-pass re-check
+Diff d861ddc1..7631869b, tests only. Read by inspection, no cargo run.
+- Minor 1 (slash rename late branch): fixed. `app.notices.clear()` before `/rename`; the late branch needs an Error notice whose text contains `local-only.txt`. The data oracles are unchanged.
+- Minor 2 (late variants): fixed. Each `add_via_picker` in the late variants (the nested-folder test, and both calls in the safe-names test) asserts `ws_job.is_some()` when `wait.is_zero()`. A worker that answers before a zero-timeout `recv_timeout` would fail the assert (a flaky failure) but only if the ssh round trip finished first; negligible, and it is the fix the review proposed.
+- Minor 3 (forget_notice on `clear` and `Err`): fixed. Both tests are in remote_file_tests.rs. The claim holds: the file already holds many `place_jobs::pending/recheck_at/files_changed` tests and the helpers `window`, `settle`, `notices`, `server`. Test 1 cuts the link, so the job stays pending, then switches workspace and asserts `pending == 0` and no waiting line. Test 2's worker sleeps `JOB_WAIT + 300ms` then panics, so the waiting line is always posted first. It asserts `pending == 0`, the waiting line gone, and an Error notice naming "Probe". Both are deterministic: no wall-clock upper bound, `settle` has a 20 s budget, and the worker always outlasts `JOB_WAIT` whatever the load.
+- No oracle loosened: every change adds an assert or narrows one.
+- USER-21: no other-project, customer, host, key-file or account names in the new code, comments or data.
+
+## Rule check
+| Rule | Result |
+|---|---|
+| 3 minors resolved | pass |
+| No oracle loosened | pass |
+| Tests deterministic under a loaded parallel run | pass |
+| USER-21 | pass |
+
+APPROVED — all 3 minors closed with tighter, deterministic tests.

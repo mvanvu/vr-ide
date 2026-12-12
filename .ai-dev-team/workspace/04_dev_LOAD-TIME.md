@@ -173,3 +173,23 @@ DONE LOAD-TIME
 
 ## Paused
 - 00:33 review APPROVED (review_LOAD-TIME.md, 3 minor). QC (sonnet) paused: read diff + tests (A1b, A3 'Add Folder:', SEC-R10 U+202E assertions present); qc/qc.sh (2 full + 5 remote_ loops, d861ddc1) started and stopped, no verdict. QC noted: notes say marks_a_missing_root_from_the_server_answer still red in full5/full6 though AC-1 lists it — the resumed qc must settle it. Next: fresh qc reruns qc/qc.sh (PATH=$HOME/.cargo/bin:$PATH) → verdict; then quick pass (sonnet) for the 3 review minors, reviewer re-check, merge.
+
+## Quick pass (review minors)
+1. `crates/vr-ide/src/slash_tests.rs`: `/rename` test clears notices first; the late branch needs an Error notice whose text contains `local-only.txt`.
+2. `crates/vr-ide/src/remote_connect_ws_tests.rs`: when the wait is zero, each `add_via_picker` in the nested-folder and server-names helpers is followed by `assert!(w.app.ws_job.is_some())` (three places).
+3. `crates/vr-ide/src/remote_file_tests.rs` (where the place_jobs tests live): `remote_file_workspace_switch_drops_the_waiting_notice` (clear path) and `remote_file_a_worker_that_ends_drops_the_waiting_notice` (Err path, via `place_jobs::run_paths` on the SSH place with a worker that sleeps past JOB_WAIT and panics).
+Product code unchanged.
+
+Red proof (mutation on a copy of place_jobs.rs, restored, cmp OK): without `forget_notice` in `clear`, the switch test fails and the worker test passes; without it in the Err arm, the worker test fails and the switch test passes. Both green with the code.
+Tests: `cargo test -p vr-ide --lib -- rename_of_a_server_file remote_connect_ws_ remote_file_workspace_switch remote_file_a_worker_that`, 3 runs, each 19 passed, 0 failed. Guard (fmt --check + clippy -D warnings) clean.
+Not committed: the BASE-24 guard denied `git add`; the changes are in the worktree for the leader to stage.
+
+## Rule compliance
+| Rule | Status |
+|---|---|
+| BASE (all) | pass |
+| COST (all; COST-26 related tests only) | pass |
+| USER-20 (every cargo command through run-heavy) | pass |
+| USER-21 (neutral names) | pass |
+| Oracles not loosened | pass (only strengthened) |
+Counts: pass 5, n-a 0. Nothing left running.

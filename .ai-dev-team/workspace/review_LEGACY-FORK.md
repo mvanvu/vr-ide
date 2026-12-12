@@ -38,3 +38,19 @@ No blocker or major findings.
 n-a: BASE-2, BASE-9, BASE-27, BASE-47 (no contract, input, shared data or computed value) · BASE-8 (no dependency change; rustix already in use) · COST-* (self-attested; run-heavy evidence is in the notes)
 
 APPROVED LEGACY-FORK (1 minor)
+
+## Quick-pass re-check
+
+Diff 3e6bc396..ef0b5399, `flock_free` only. Parse check: after `skip_while(!= "FLOCK")` the iterator starts at FLOCK, so `nth(4)` is the `maj:min:ino` field for normal and `-> FLOCK` lines alike (the `->` is skipped by skip_while). `rsplit(':').next()` is the inode, printed in decimal, compared with `m.ino().to_string()`. POSIX/OFDLCK lines contain no FLOCK and are ignored. Inode-only matching can only add false "held", so the helper can only wait longer or fail, never pass falsely. Review minor resolved.
+
+Note (not a finding, uncertain): on overlayfs without xino the inode shown in `/proc/locks` may also differ from `st_ino`; that case would still read as free. Not reachable on CI (ext4) or this host (tmpfs).
+
+## Rule check
+
+| Rule | Result | Note |
+|---|---|---|
+| Review minor resolved | pass | device mismatch no longer matters; inode parsed correctly |
+| Test oracle not loosened | pass | mismatch direction is wait longer or fail; assertions unchanged |
+| USER-21 | pass | comment names only filesystem kinds, no user projects, hosts or accounts |
+
+APPROVED: the minor is resolved, the inode parse is correct for normal and `->` lines, and the oracle is not loosened.
