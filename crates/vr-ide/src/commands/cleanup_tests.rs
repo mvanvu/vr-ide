@@ -2714,3 +2714,73 @@ fn cleanup_view_done_shows_the_whole_sentence_when_the_name_yields() {
         assert!(shown);
     }
 }
+
+/// A pass started with `body` on the view's worker thread, the way the view starts its own.
+fn start_pass(
+    app: &mut App,
+    body: impl FnOnce(Sender<Msg>) + Send + 'static,
+) -> std::sync::mpsc::Sender<()> {
+    let (go, gate) = std::sync::mpsc::channel::<()>();
+    assert!(spawn(app, move |_ctx, _env, _cats, tx| {
+        body(tx);
+        // The thread goes on until the test lets it end, as one the scheduler parks does.
+        let _ = gate.recv();
+    }));
+    go
+}
+
+/// Waits (at most 10 s) until the thread the view keeps for its pass, if any, has ended.
+fn thread_ended(app: &App) {
+    let until = Instant::now() + Duration::from_secs(10);
+    while view(app)
+        .worker
+        .as_ref()
+        .and_then(|w| w.handle.as_ref())
+        .is_some_and(|h| !h.is_finished())
+    {
+        assert!(Instant::now() < until, "the pass thread never ended");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// A pass whose thread is still ending when its last message reaches the view (the full
+/// parallel test run parks it there for a moment): the view keeps the result, never turns it
+/// into "ended" once the thread is gone, and a rescan or a run asked for right away starts.
+/// A pass that ends without its last message (a panic) still fails the view.
+#[test]
+fn cleanup_view_a_pass_still_ending_after_its_last_message_keeps_its_result() {
+    let mut r = rig();
+    listed(&mut r.app);
+    let log = r.state.path().join("a.log");
+    // A scan: Listed stays Listed after the thread ends.
+    r.app.cleanup_ui.view.as_mut().unwrap().phase = Phase::Scanning(1, 1);
+    let go = start_pass(&mut r.app, move |tx| {
+        let _ = tx.send(Msg::ScanDone(log));
+    });
+    assert!(settle(&mut r.app, |a| phase(a) == Some(Phase::Listed)));
+    drop(go);
+    thread_ended(&r.app);
+    poll(&mut r.app);
+    assert_eq!(phase(&r.app), Some(Phase::Listed), "not \"ended\"");
+    assert!(!view(&r.app).busy());
+    // A run: Done stays Done, and `r` right after it rescans.
+    let log = r.state.path().join("b.log");
+    r.app.cleanup_ui.view.as_mut().unwrap().phase = Phase::Running;
+    let go = start_pass(&mut r.app, move |tx| {
+        let _ = tx.send(Msg::RunDone(log));
+    });
+    assert!(settle(&mut r.app, |a| phase(a) == Some(Phase::Done)));
+    key(&mut r.app, KeyCode::Char('r'));
+    assert!(
+        settle(&mut r.app, |a| phase(a) == Some(Phase::Listed)),
+        "the rescan ran: {:?}",
+        phase(&r.app)
+    );
+    drop(go);
+    // A pass that ends without its last message still fails the view.
+    let go = start_pass(&mut r.app, |_tx| {});
+    drop(go);
+    let ended = Some(Phase::Failed(String::new()));
+    assert!(settle(&mut r.app, |a| phase(a) == ended));
+    assert!(!view(&r.app).busy());
+}

@@ -183,9 +183,10 @@ pub(super) fn lock_path(path: &Path) -> io::Result<PathBuf> {
 ///
 /// The lock is released when the lock file is closed: when this returns, when `f` panics
 /// (unwinding drops it) and, for a process that dies holding it, by the kernel. The descriptor
-/// is close-on-exec, so a child started meanwhile does not keep it. A lock file that is not the
-/// user's own regular file (a link is not followed) is refused, and so is a lock held longer
-/// than `wait` (`ErrorKind::WouldBlock`); `f` does not run then, so nothing is written.
+/// is close-on-exec, so a child started meanwhile keeps it only until its exec. A lock file
+/// that is not the user's own regular file (a link is not followed) is refused, and so is a
+/// lock held longer than `wait` (`ErrorKind::WouldBlock`); `f` does not run then, so nothing
+/// is written.
 pub(super) fn with_lock<T>(
     path: &Path,
     wait: Duration,
