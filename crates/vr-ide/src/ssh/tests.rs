@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use super::*;
+use crate::session_tests::eventually;
 
 fn t(s: &str) -> Target {
     Target::parse(s).unwrap_or_else(|| panic!("{s:?} should be a target"))
@@ -630,10 +631,14 @@ fn hold_list_lock(file: &Path) -> std::fs::File {
     lock
 }
 
-/// Whether nobody holds the lock of the list at `file` now.
+/// Whether nobody holds the lock of the list at `file`, waiting out a child another test forked
+/// while a change held it ([`eventually`]); a lock this process leaks, or one a child's
+/// program keeps, stays held past the wait.
 fn list_lock_free(file: &Path) -> bool {
     let lock = std::fs::File::open(recent::lock_path(file).unwrap()).unwrap();
-    rustix::fs::flock(&lock, rustix::fs::FlockOperation::NonBlockingLockExclusive).is_ok()
+    eventually(|| {
+        rustix::fs::flock(&lock, rustix::fs::FlockOperation::NonBlockingLockExclusive).is_ok()
+    })
 }
 
 /// The names in `dir`, sorted.
@@ -886,6 +891,31 @@ fn rlock_the_lock_is_let_go_on_return_on_error_and_on_panic() {
     });
     assert!(panicked.is_err());
     assert!(list_lock_free(&file), "a panic does not keep the lock");
+}
+
+/// A child another thread forks while a change holds the lock (a terminal, a tool) keeps a
+/// copy of the lock's descriptor until it execs: the lock is free once it has, while the
+/// program it runs goes on (the descriptor is close-on-exec, so the program never holds it).
+/// The program outlives the wait of [`list_lock_free`] by seconds, so a descriptor that is not
+/// close-on-exec fails here even when the test thread is slow to check.
+#[test]
+fn rlock_a_child_forked_during_a_change_lets_the_lock_go_at_its_exec() {
+    let d = tempfile::tempdir().unwrap();
+    let file = d.path().join(recent::FILE);
+    let mut child = None;
+    recent::with_lock(&file, Duration::from_millis(50), || {
+        child = Some(crate::session_tests::child_paused_before_exec_of(
+            Duration::from_millis(300),
+            &["/bin/sleep", "6"],
+        ));
+        Ok(())
+    })
+    .unwrap();
+    assert!(
+        list_lock_free(&file),
+        "free once the child runs its program"
+    );
+    child.unwrap().join().unwrap();
 }
 
 #[test]

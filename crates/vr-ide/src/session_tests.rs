@@ -565,13 +565,22 @@ fn a_second_session_window_runs_without_saving() {
 /// included), as a terminal started meanwhile by another window or thread does.
 /// Returns once the child exists; join the handle to wait for it.
 pub(crate) fn child_paused_before_exec(pause: Duration) -> std::thread::JoinHandle<()> {
+    child_paused_before_exec_of(pause, &["/bin/true"])
+}
+
+/// [`child_paused_before_exec`] whose child then runs `argv` (the program and its arguments).
+pub(crate) fn child_paused_before_exec_of(
+    pause: Duration,
+    argv: &'static [&'static str],
+) -> std::thread::JoinHandle<()> {
     use std::io::Read;
     use std::os::fd::{AsRawFd, BorrowedFd};
     use std::os::unix::process::CommandExt;
     let (mut forked, tell) = std::io::pipe().unwrap();
     let child = std::thread::spawn(move || {
         let fd = tell.as_raw_fd();
-        let mut cmd = std::process::Command::new("/bin/true");
+        let mut cmd = std::process::Command::new(argv[0]);
+        cmd.args(&argv[1..]);
         // SAFETY: only async-signal-safe calls (write, nanosleep) run in the forked child.
         unsafe {
             cmd.pre_exec(move || {
@@ -586,6 +595,23 @@ pub(crate) fn child_paused_before_exec(pause: Duration) -> std::thread::JoinHand
     let mut b = [0u8; 1];
     forked.read_exact(&mut b).unwrap();
     child
+}
+
+/// `cond` holds within 2 s. A child another test forks in the meantime holds a copy of every
+/// open fd (a flock included) until its exec closes the CLOEXEC ones, so a lock let go by a
+/// test can stay held for a moment in the full parallel run; a lock really kept stays held
+/// past the wait.
+pub(crate) fn eventually(cond: impl Fn() -> bool) -> bool {
+    let until = std::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        if cond() {
+            return true;
+        }
+        if std::time::Instant::now() >= until {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
 
 /// The lock is free as soon as its window quits, even while a child forked before that (by

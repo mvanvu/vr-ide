@@ -6,12 +6,20 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use rustix::fs::{FlockOperation, OFlags};
 use rustix::io::Errno;
 
 pub const RUN_LOCK: &str = "run.lock";
 pub const RUN_OWNER: &str = "run.lock.owner";
+
+/// How long a pass waits for the run lock before it says another pass holds it. A child any
+/// thread of the window forks while a pass holds the lock (a terminal, a tool) keeps a copy of
+/// it until its exec closes it (it is close-on-exec), so a pass started right after another can
+/// find it held for a moment.
+pub const RUN_LOCK_WAIT: Duration = Duration::from_secs(1);
 
 /// The held run lock; dropping it releases the lock.
 #[derive(Debug)]
@@ -55,5 +63,24 @@ impl RunLock {
             let _ = writeln!(f, "pid {} since {since}", std::process::id());
         }
         Ok(Some(RunLock { _file: file }))
+    }
+
+    /// [`RunLock::try_take`], tried again every 10 ms while the lock is held, for at most
+    /// `wait` and not after `stop` is set; None when it is still held then.
+    pub fn take_within(
+        state: &Path,
+        wait: Duration,
+        stop: &AtomicBool,
+    ) -> io::Result<Option<RunLock>> {
+        let until = Instant::now() + wait;
+        loop {
+            if let Some(held) = Self::try_take(state)? {
+                return Ok(Some(held));
+            }
+            if stop.load(Ordering::Relaxed) || Instant::now() >= until {
+                return Ok(None);
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 }

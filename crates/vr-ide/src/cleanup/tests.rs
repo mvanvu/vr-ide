@@ -16,6 +16,7 @@ use super::fsx::{self, Drained, Expect, Pending, TrashEntry, WalkOpts};
 use super::probe::{self, Battery, Clock, Probes, Psi};
 use super::throttle::{self, BATCH, Flow, Gate, Pace, Throttle, Unpaced};
 use super::*;
+use crate::session_tests::eventually;
 use crate::supervise::watchdog::Watchdog;
 
 // ---- fakes ----------------------------------------------------------------------------------
@@ -294,22 +295,6 @@ fn psi_some_avg10_is_read_from_the_some_line() {
     assert_eq!(probe::parse_psi_some(text), Some(12.5));
     assert_eq!(probe::parse_psi_some("full avg10=4.00\n"), None);
     assert_eq!(probe::parse_psi_some("some avg10=x\n"), None);
-}
-
-/// `cond` holds within 2 s. A child another test forks in the meantime holds a copy of every
-/// open fd (a flock included) until its exec closes the CLOEXEC ones, so a lock dropped here
-/// can stay held for a moment in the full parallel run.
-fn eventually(cond: impl Fn() -> bool) -> bool {
-    let until = Instant::now() + Duration::from_secs(2);
-    loop {
-        if cond() {
-            return true;
-        }
-        if Instant::now() >= until {
-            return false;
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
 }
 
 #[test]
@@ -1752,6 +1737,50 @@ fn one_pass_holds_the_run_lock_at_a_time() {
         .permissions()
         .mode();
     assert_eq!(mode & 0o777, 0o600);
+}
+
+/// A pass waits for a held run lock at most its wait, and not at all once Stop is set; a lock
+/// let go meanwhile is taken. The wait is short: a window never waits long for another pass.
+#[test]
+fn the_run_lock_wait_ends_at_its_bound_or_at_stop_and_takes_a_lock_let_go() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = state_in(dir.path());
+    let first = lock::RunLock::try_take(&s).unwrap().expect("free");
+    // The holder lets go when told, or after 5 s at the latest: a wait that ignores its bound
+    // or Stop then takes the lock and fails below instead of hanging the run. Its own thread,
+    // not a scoped one: a scope waits for its threads even when the test fails.
+    let (let_go, told) = std::sync::mpsc::channel::<()>();
+    let holder = std::thread::spawn(move || {
+        let _ = told.recv_timeout(Duration::from_secs(5));
+        drop(first);
+    });
+    let go_on = AtomicBool::new(false);
+    let started = Instant::now();
+    let got = lock::RunLock::take_within(&s, Duration::from_millis(100), &go_on).unwrap();
+    assert!(got.is_none(), "still held after the wait");
+    assert!(started.elapsed() >= Duration::from_millis(100));
+    assert!(started.elapsed() < Duration::from_secs(2));
+    let stopped = AtomicBool::new(true);
+    let started = Instant::now();
+    let got = lock::RunLock::take_within(&s, Duration::from_secs(30), &stopped).unwrap();
+    assert!(got.is_none(), "Stop ends the wait while the lock is held");
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "Stop ends the wait"
+    );
+    std::thread::scope(|sc| {
+        sc.spawn(|| {
+            std::thread::sleep(Duration::from_millis(100));
+            let_go.send(()).unwrap();
+        });
+        let got = lock::RunLock::take_within(&s, Duration::from_secs(30), &go_on).unwrap();
+        assert!(got.is_some(), "taken once let go");
+    });
+    holder.join().unwrap();
+    assert!(
+        lock::RUN_LOCK_WAIT <= Duration::from_secs(2),
+        "a window never waits long"
+    );
 }
 
 #[test]

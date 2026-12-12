@@ -421,6 +421,20 @@ fn listed(app: &mut App) {
     );
 }
 
+/// Takes the run lock of `dir` right after a pass let go of it. A child another test forked
+/// while that pass held it keeps a copy until its exec, so the lock can stay held a moment; a
+/// lock still held after [`crate::session_tests::eventually`]'s wait fails the test.
+fn take_run_lock(dir: &Path) -> lock::RunLock {
+    let held = std::cell::OnceCell::new();
+    assert!(
+        crate::session_tests::eventually(|| lock::RunLock::try_take(dir)
+            .unwrap()
+            .is_some_and(|l| held.set(l).is_ok())),
+        "the run lock let go by the last pass is still held"
+    );
+    held.into_inner().unwrap()
+}
+
 fn key(app: &mut App, code: KeyCode) {
     app.handle_key(KeyEvent::new(code, KeyModifiers::NONE));
 }
@@ -1160,7 +1174,7 @@ fn cleanup_view_waits_for_another_pass_holding_the_run_lock() {
     key(&mut r.app, KeyCode::Char('r'));
     assert!(settle(&mut r.app, |a| phase(a) == Some(Phase::Listed)));
     key(&mut r.app, KeyCode::Enter);
-    let held = lock::RunLock::try_take(&dir).unwrap().unwrap();
+    let held = take_run_lock(&dir);
     answer(&mut r.app, Answer::Chosen(0));
     assert!(settle(&mut r.app, |a| phase(a) == Some(Phase::Listed)));
     drop(held);
@@ -2713,4 +2727,134 @@ fn cleanup_view_done_shows_the_whole_sentence_when_the_name_yields() {
         }
         assert!(shown);
     }
+}
+
+/// A pass started with `body` on the view's worker thread, the way the view starts its own.
+fn start_pass(
+    app: &mut App,
+    body: impl FnOnce(Sender<Msg>) + Send + 'static,
+) -> std::sync::mpsc::Sender<()> {
+    let (go, gate) = std::sync::mpsc::channel::<()>();
+    assert!(spawn(app, move |_ctx, _env, _cats, tx| {
+        body(tx);
+        // The thread goes on until the test lets it end, as one the scheduler parks does.
+        let _ = gate.recv();
+    }));
+    go
+}
+
+/// Waits (at most 10 s) until the thread the view keeps for its pass, if any, has ended.
+fn thread_ended(app: &App) {
+    let until = Instant::now() + Duration::from_secs(10);
+    while view(app)
+        .worker
+        .as_ref()
+        .and_then(|w| w.handle.as_ref())
+        .is_some_and(|h| !h.is_finished())
+    {
+        assert!(Instant::now() < until, "the pass thread never ended");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// A pass whose thread is still ending when its last message reaches the view (the full
+/// parallel test run parks it there for a moment): the view keeps the result, never turns it
+/// into "ended" once the thread is gone, and a rescan or a run asked for right away starts.
+/// A pass that ends without its last message (a panic) still fails the view.
+#[test]
+fn cleanup_view_a_pass_still_ending_after_its_last_message_keeps_its_result() {
+    let mut r = rig();
+    listed(&mut r.app);
+    let log = r.state.path().join("a.log");
+    // A scan: Listed stays Listed after the thread ends.
+    r.app.cleanup_ui.view.as_mut().unwrap().phase = Phase::Scanning(1, 1);
+    let go = start_pass(&mut r.app, move |tx| {
+        let _ = tx.send(Msg::ScanDone(log));
+    });
+    assert!(settle(&mut r.app, |a| phase(a) == Some(Phase::Listed)));
+    drop(go);
+    thread_ended(&r.app);
+    poll(&mut r.app);
+    assert_eq!(phase(&r.app), Some(Phase::Listed), "not \"ended\"");
+    assert!(!view(&r.app).busy());
+    // A run: Done stays Done, and `r` right after it rescans.
+    let log = r.state.path().join("b.log");
+    r.app.cleanup_ui.view.as_mut().unwrap().phase = Phase::Running;
+    let go = start_pass(&mut r.app, move |tx| {
+        let _ = tx.send(Msg::RunDone(log));
+    });
+    assert!(settle(&mut r.app, |a| phase(a) == Some(Phase::Done)));
+    key(&mut r.app, KeyCode::Char('r'));
+    assert!(
+        settle(&mut r.app, |a| phase(a) == Some(Phase::Listed)),
+        "the rescan ran: {:?}",
+        phase(&r.app)
+    );
+    drop(go);
+    // A pass that ends without its last message still fails the view.
+    let go = start_pass(&mut r.app, |_tx| {});
+    drop(go);
+    let ended = Some(Phase::Failed(String::new()));
+    assert!(settle(&mut r.app, |a| phase(a) == ended));
+    assert!(!view(&r.app).busy());
+}
+
+/// A child another thread forks while a pass holds the run lock (a terminal or a tool started
+/// then) keeps a copy of the lock until its exec: a scan or a run started right after waits
+/// that moment out instead of saying another cleanup is running.
+#[test]
+fn cleanup_view_a_pass_right_after_another_waits_out_a_forked_childs_lock_copy() {
+    let mut r = rig();
+    let dir = r.state.path().join(engine::DIR);
+    fsx::ensure_state_dir(&dir).unwrap();
+    // The lock let go by a pass, with a copy kept by a child that has not run its program yet.
+    let copy_in_a_child = || {
+        let held = take_run_lock(&dir);
+        let child = crate::session_tests::child_paused_before_exec(Duration::from_millis(200));
+        drop(held);
+        child
+    };
+    let child = copy_in_a_child();
+    assert!(r.app.run_command(OPEN, CmdArgs::None));
+    assert!(
+        settle(&mut r.app, |a| phase(a) == Some(Phase::Listed)),
+        "{:?}",
+        phase(&r.app)
+    );
+    child.join().unwrap();
+    let child = copy_in_a_child();
+    key(&mut r.app, KeyCode::Enter);
+    answer(&mut r.app, Answer::Chosen(0));
+    assert!(
+        settle(&mut r.app, |a| phase(a) == Some(Phase::Done)),
+        "{:?} {:?}",
+        phase(&r.app),
+        notices(&r.app)
+    );
+    assert!(!r.docker.cleaned().is_empty(), "the run ran");
+    child.join().unwrap();
+}
+
+/// A pass's last message goes out with the run lock already let go, so a pass the view starts
+/// on it never finds the lock held by the one that ended.
+#[test]
+fn cleanup_view_a_pass_sends_its_last_message_with_the_run_lock_let_go() {
+    let state = tempfile::tempdir().unwrap();
+    let dir = state.path().join(engine::DIR);
+    fsx::ensure_state_dir(&dir).unwrap();
+    let held = lock::RunLock::try_take(&dir).unwrap().unwrap();
+    let log = Log::open(&dir, 0, 0).unwrap();
+    let mut free = None;
+    // `finish` waits in this send meanwhile, so only a let-go before the send frees the lock;
+    // the wait outlasts a copy a child another test forked keeps until its exec.
+    finish(held, log, || {
+        free = Some(crate::session_tests::eventually(|| {
+            lock::RunLock::try_take(&dir).unwrap().is_some()
+        }));
+    });
+    assert_eq!(
+        free,
+        Some(true),
+        "the lock is let go before the last message goes out"
+    );
 }

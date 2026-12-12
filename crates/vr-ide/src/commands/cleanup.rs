@@ -977,17 +977,20 @@ pub fn poll(app: &mut App) {
     while let Ok(m) = worker.rx.try_recv() {
         msgs.push(m);
     }
-    if ended {
-        if let Some(h) = worker.handle.take() {
+    let last = msgs.iter().any(|m| {
+        matches!(
+            m,
+            Msg::ScanDone(_) | Msg::RunDone(_) | Msg::Busy | Msg::Failed(_)
+        )
+    });
+    // A pass sends its last message holding nothing ([`finish`]): the view lets go of it then,
+    // even while its thread is still returning (the thread is left to end on its own).
+    if ended || last {
+        if ended && let Some(h) = worker.handle.take() {
             let _ = h.join();
         }
         // A worker that ended (a panic) without its last message leaves no pass behind.
-        if !msgs.iter().any(|m| {
-            matches!(
-                m,
-                Msg::ScanDone(_) | Msg::RunDone(_) | Msg::Busy | Msg::Failed(_)
-            )
-        }) {
+        if !last {
             msgs.push(Msg::Failed(String::new()));
         }
         view.worker = None;
@@ -1282,7 +1285,8 @@ fn begin(ctx: &Ctx, tx: &Sender<Msg>) -> Option<(lock::RunLock, log::Log)> {
         let _ = tx.send(Msg::Failed(e.to_string()));
         return None;
     }
-    let held = match lock::RunLock::try_take(&ctx.dir) {
+    // A lock held only by a child forked meanwhile is free within the wait; Stop ends it.
+    let held = match lock::RunLock::take_within(&ctx.dir, lock::RUN_LOCK_WAIT, &ctx.stop) {
         Ok(Some(l)) => l,
         Ok(None) => {
             let _ = tx.send(Msg::Busy);
@@ -1298,6 +1302,8 @@ fn begin(ctx: &Ctx, tx: &Sender<Msg>) -> Option<(lock::RunLock, log::Log)> {
     let log = match log::Log::open(&ctx.dir, now, offset) {
         Ok(l) => l,
         Err(e) => {
+            // The last message goes out with the lock let go, as in [`finish`].
+            drop(held);
             let _ = tx.send(Msg::Failed(e.to_string()));
             return None;
         }
@@ -1309,7 +1315,7 @@ fn begin(ctx: &Ctx, tx: &Sender<Msg>) -> Option<(lock::RunLock, log::Log)> {
 /// The read-only scan of every view category inside [`engine::SCAN_BOX`]; a category reached
 /// after Stop or the box reads "not measured".
 fn scan_pass(ctx: Ctx, env: ToolEnv, cats: Vec<&'static dyn Category>, tx: Sender<Msg>) {
-    let Some((_lock, mut log)) = begin(&ctx, &tx) else {
+    let Some((held, mut log)) = begin(&ctx, &tx) else {
         return;
     };
     log.line(engine::now_secs(), "view: scan starts");
@@ -1353,7 +1359,20 @@ fn scan_pass(ctx: Ctx, env: ToolEnv, cats: Vec<&'static dyn Category>, tx: Sende
         let _ = tx.send(Msg::Listed(listings, th.flow()));
     }
     log.line(engine::now_secs(), "view: scan ends");
-    let _ = tx.send(Msg::ScanDone(log.path().to_path_buf()));
+    let path = log.path().to_path_buf();
+    finish(held, log, || {
+        let _ = tx.send(Msg::ScanDone(path));
+    });
+}
+
+/// The end of a pass that began: closes the log, lets go of the run lock, then runs `send`,
+/// which sends the pass's last message. Once the view has it the pass holds nothing, so
+/// [`poll`] lets go of it at once and the next pass can start while this thread is still
+/// returning.
+fn finish(held: lock::RunLock, log: log::Log, send: impl FnOnce()) {
+    drop(log);
+    drop(held);
+    send();
 }
 
 /// The item limit of a confirmed run item (02_plan-cleanup.md §1 time limits).
@@ -1375,7 +1394,7 @@ fn run_pass(
     items: Vec<Item>,
     tx: Sender<Msg>,
 ) {
-    let Some((_lock, mut log)) = begin(&ctx, &tx) else {
+    let Some((held, mut log)) = begin(&ctx, &tx) else {
         return;
     };
     let total = items.iter().fold(0u64, |a, i| a.saturating_add(i.bytes));
@@ -1485,7 +1504,10 @@ fn run_pass(
         let _ = tx.send(Msg::Ended(i, outcome, freed));
     }
     log.line(engine::now_secs(), "view: run ends");
-    let _ = tx.send(Msg::RunDone(log.path().to_path_buf()));
+    let path = log.path().to_path_buf();
+    finish(held, log, || {
+        let _ = tx.send(Msg::RunDone(path));
+    });
 }
 
 /// `c`'s reading of `item` `when`, unless `off` (its costly reading failed earlier in this run)
