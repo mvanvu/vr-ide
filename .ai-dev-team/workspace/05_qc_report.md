@@ -4556,3 +4556,36 @@ Recommendation: rerun the full suite on an idle machine with sshd installed to c
 | USER-20 | pass | every cargo via run-heavy.sh, sequential scripts seq2.sh/seq3.sh |
 | USER-21 | pass | no other project names |
 | BASE-54 | pass | only GATE-CI folder used |
+
+## PAR-RED — QC_FAIL (commit cbe549cf, worktree .worktrees/parred)
+Logs: qa-artifacts/PAR-RED/qc_full{1,2}.log, qc_loop_*_{1..10}.log (script qc.sh).
+| AC | Status | Evidence |
+|---|---|---|
+| AC-1 (2 full parallel --lib runs) | fail | run1: 1821 passed / 13 failed; run2: 1823 passed / 11 failed. The 4 named old tests and the new rlock test ok in both runs. The new cleanup test `cleanup_view_a_pass_still_ending_after_its_last_message_keeps_its_result` FAILED in run1 (cleanup_tests.rs:2774 "the rescan ran: Some(Busy)"), ok in run2. |
+| AC-2 (10x each filter) | pass | commands::cleanup::tests 10/10 runs 44 passed 0 failed; ssh::tests 10/10 runs 37 passed 0 failed |
+Other cleanup failures in the full runs (the developer's 3 green runs had every cleanup test ok): run1 `cleanup_view_a_failed_costly_reading_stops_that_categorys_readings_for_the_run` (cleanup_tests.rs:1985 settle Done); run2 `cleanup_view_reload_during_a_run_is_refused_and_the_run_goes_on` (:933 settle docker.started).
+Not-mine failures (outside cleanup/ssh): run1: remote_explorer_{a_written_server_file_gets_its_row_in_the_section, delete_asks_delete_permanently..., empty_root_check_never_waits_on_a_hung_link, new_file_on_a_disconnected_place..., operations_change_the_server...}, remote_forget forget_live_place..., remote_git_{branch_and_ahead_behind..., hostile_blame...}, remote_lifecycle_{close_hangs_up_the_login..., disconnect_one_of_two_hosts...}, remote_search_opening_a_hit_selects_the_real_match_not_the_sanitized_width. run2: explorer_tests::drop_nested_keeps_order_and_scales, remote_connect_ws_added_notice_shows_server_names_safely, remote_explorer_{delete_asks..., empty_root_check..., marks_a_missing_root..., new_file_on_a_disconnected_place...}, remote_file_link_prompt_in_vietnamese_at_80x24, remote_forget..., remote_git_hostile_blame..., remote_lifecycle_disconnect_one_of_two_hosts....
+New names vs developer's list: remote_explorer_a_written_server_file_gets_its_row_in_the_section, remote_explorer_empty_root_check_never_waits_on_a_hung_link, remote_search_opening_a_hit_selects_the_real_match_not_the_sanitized_width, remote_connect_ws_added_notice_shows_server_names_safely, remote_file_link_prompt_in_vietnamese_at_80x24 (all remote_*, load-timing in kind), plus the 3 cleanup names above (in scope).
+QC_FAIL PAR-RED
+
+## PAR-RED round 1 — QC_FAIL (commit 1ddf4dd7)
+Logs: qa-artifacts/PAR-RED/qc2_full{1,2}.log, qc2_loop_{1..10}.log (qc2.sh).
+| Check | Status | Evidence |
+|---|---|---|
+| Full run 1 | 1822 passed / 15 failed | all commands::cleanup::tests, cleanup::tests, ssh::tests ok (147 ok lines), incl. the 3 new tests and the :2774 case; :1985 and :933 ok |
+| Full run 2 | 1831 passed / 6 failed | `commands::cleanup::tests::cleanup_view_a_pass_right_after_another_waits_out_a_forked_childs_lock_copy` FAILED (cleanup_tests.rs:2798:59 `Option::unwrap()` on None: the test's own `lock::RunLock::try_take(&dir).unwrap().unwrap()` in `copy_in_a_child` found the lock held, i.e. another test's forked child holds a copy; the same mechanism the test is meant to cover) |
+| Loop commands::cleanup::tests 10x | pass | 10/10 runs, 46 passed 0 failed |
+Not-mine failures: legacy::tests::a_folder_in_use_keeps_everything (run1, legacy/tests.rs:216 ".lock is held", same fork-copy mechanism, NEW name vs developer list; the developer listed legacy an_account_in_use_is_skipped_and_reported); cleanup::cat::docker::tests::hostile_and_malformed_output_is_handled_safely (run1, docker.rs:2272 took 22.9 s vs 20 s bound, load timing, NEW); commands::terminal::remote::tests::remote_terminal_closing_the_tab_drops_the_link_control_when_its_signals_are_lost (run1, NEW); remote_explorer_tests::{dialog_place_is_fixed_when_it_opens, rereads_a_late_listing_once_per_announcement (NEW), operations_change_the_server_and_never_the_decoy, new_file_on_a_disconnected_place_is_refused_before_the_prompt}; remote_connect_ws_added_notice_shows_server_names_safely, remote_file_link_prompt_in_vietnamese_at_80x24, remote_search_opening_a_hit..., remote_git_branch_and_ahead_behind..., remote_forget forget_live_place..., remote_lifecycle_{close_hangs_up_the_login..., disconnect_one_of_two_hosts...}, syntax_tests::a_frame_cut_by_the_query_budget_asks_for_one_follow_up.
+Defect: the new fork-copy test's own setup uses a single `try_take` on the shared state dir lock and is flaky under full parallel load (1 of 2 runs); give it the same bounded wait.
+QC_FAIL PAR-RED
+
+## PAR-RED round 2 — QC_PASS (commit 3ffbd353)
+Logs: qa-artifacts/PAR-RED/qc3_full{1,2}.log, qc3_loop_{1..10}.log (qc3.sh).
+| Check | Status | Evidence |
+|---|---|---|
+| Full run 1 | 1831 passed / 6 failed | all commands::cleanup::tests, cleanup::tests, ssh::tests ok (147 ok lines), incl. forked_childs_lock_copy |
+| Full run 2 | 1832 passed / 5 failed | same 147 ok; forked_childs_lock_copy ok |
+| Loop commands::cleanup::tests 10x | pass | 10/10 runs, 46 passed 0 failed |
+The two known timing tests (a_child_past_the_deadline..., a_real_200k_tree...) passed in both runs; no rerun needed.
+Not-mine (none in commands::cleanup::tests / ssh::tests / cleanup::tests): run1: remote_explorer_{operations_change_the_server_and_never_the_decoy, empty_root_check_never_waits_on_a_hung_link, marks_a_missing_root_from_the_server_answer}, remote_file_link_prompt_in_vietnamese_at_80x24, cleanup::cat::docker::tests::hostile_and_malformed_output_is_handled_safely (timing bound, flaky in round 1 too), syntax_tests::a_frame_cut_by_the_query_budget_asks_for_one_follow_up. run2: commands::terminal::remote::tests::remote_terminal_closing_the_tab_drops_the_link_control_when_its_signals_are_lost, legacy::tests::a_folder_in_use_keeps_everything, remote_explorer_operations_change_the_server_and_never_the_decoy, remote_lifecycle_{close_hangs_up_the_login_after_the_helper_and_the_master, disconnect_one_of_two_hosts_leaves_other}. No name new vs round 0/1 lists.
+QC_PASS PAR-RED
