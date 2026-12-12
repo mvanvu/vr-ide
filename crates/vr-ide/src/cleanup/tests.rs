@@ -1746,6 +1746,14 @@ fn the_run_lock_wait_ends_at_its_bound_or_at_stop_and_takes_a_lock_let_go() {
     let dir = tempfile::tempdir().unwrap();
     let s = state_in(dir.path());
     let first = lock::RunLock::try_take(&s).unwrap().expect("free");
+    // The holder lets go when told, or after 5 s at the latest: a wait that ignores its bound
+    // or Stop then takes the lock and fails below instead of hanging the run. Its own thread,
+    // not a scoped one: a scope waits for its threads even when the test fails.
+    let (let_go, told) = std::sync::mpsc::channel::<()>();
+    let holder = std::thread::spawn(move || {
+        let _ = told.recv_timeout(Duration::from_secs(5));
+        drop(first);
+    });
     let go_on = AtomicBool::new(false);
     let started = Instant::now();
     let got = lock::RunLock::take_within(&s, Duration::from_millis(100), &go_on).unwrap();
@@ -1755,7 +1763,7 @@ fn the_run_lock_wait_ends_at_its_bound_or_at_stop_and_takes_a_lock_let_go() {
     let stopped = AtomicBool::new(true);
     let started = Instant::now();
     let got = lock::RunLock::take_within(&s, Duration::from_secs(30), &stopped).unwrap();
-    assert!(got.is_none());
+    assert!(got.is_none(), "Stop ends the wait while the lock is held");
     assert!(
         started.elapsed() < Duration::from_secs(2),
         "Stop ends the wait"
@@ -1763,11 +1771,12 @@ fn the_run_lock_wait_ends_at_its_bound_or_at_stop_and_takes_a_lock_let_go() {
     std::thread::scope(|sc| {
         sc.spawn(|| {
             std::thread::sleep(Duration::from_millis(100));
-            drop(first);
+            let_go.send(()).unwrap();
         });
         let got = lock::RunLock::take_within(&s, Duration::from_secs(30), &go_on).unwrap();
         assert!(got.is_some(), "taken once let go");
     });
+    holder.join().unwrap();
     assert!(
         lock::RUN_LOCK_WAIT <= Duration::from_secs(2),
         "a window never waits long"

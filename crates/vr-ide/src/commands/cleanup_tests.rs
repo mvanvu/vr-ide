@@ -421,6 +421,20 @@ fn listed(app: &mut App) {
     );
 }
 
+/// Takes the run lock of `dir` right after a pass let go of it. A child another test forked
+/// while that pass held it keeps a copy until its exec, so the lock can stay held a moment; a
+/// lock still held after [`crate::session_tests::eventually`]'s wait fails the test.
+fn take_run_lock(dir: &Path) -> lock::RunLock {
+    let held = std::cell::OnceCell::new();
+    assert!(
+        crate::session_tests::eventually(|| lock::RunLock::try_take(dir)
+            .unwrap()
+            .is_some_and(|l| held.set(l).is_ok())),
+        "the run lock let go by the last pass is still held"
+    );
+    held.into_inner().unwrap()
+}
+
 fn key(app: &mut App, code: KeyCode) {
     app.handle_key(KeyEvent::new(code, KeyModifiers::NONE));
 }
@@ -1160,7 +1174,7 @@ fn cleanup_view_waits_for_another_pass_holding_the_run_lock() {
     key(&mut r.app, KeyCode::Char('r'));
     assert!(settle(&mut r.app, |a| phase(a) == Some(Phase::Listed)));
     key(&mut r.app, KeyCode::Enter);
-    let held = lock::RunLock::try_take(&dir).unwrap().unwrap();
+    let held = take_run_lock(&dir);
     answer(&mut r.app, Answer::Chosen(0));
     assert!(settle(&mut r.app, |a| phase(a) == Some(Phase::Listed)));
     drop(held);
@@ -2795,7 +2809,7 @@ fn cleanup_view_a_pass_right_after_another_waits_out_a_forked_childs_lock_copy()
     fsx::ensure_state_dir(&dir).unwrap();
     // The lock let go by a pass, with a copy kept by a child that has not run its program yet.
     let copy_in_a_child = || {
-        let held = lock::RunLock::try_take(&dir).unwrap().unwrap();
+        let held = take_run_lock(&dir);
         let child = crate::session_tests::child_paused_before_exec(Duration::from_millis(200));
         drop(held);
         child
@@ -2831,12 +2845,16 @@ fn cleanup_view_a_pass_sends_its_last_message_with_the_run_lock_let_go() {
     let held = lock::RunLock::try_take(&dir).unwrap().unwrap();
     let log = Log::open(&dir, 0, 0).unwrap();
     let mut free = None;
+    // `finish` waits in this send meanwhile, so only a let-go before the send frees the lock;
+    // the wait outlasts a copy a child another test forked keeps until its exec.
     finish(held, log, || {
-        free = Some(lock::RunLock::try_take(&dir).unwrap().is_some());
+        free = Some(crate::session_tests::eventually(|| {
+            lock::RunLock::try_take(&dir).unwrap().is_some()
+        }));
     });
     assert_eq!(
         free,
         Some(true),
-        "the lock is free when the last message goes out"
+        "the lock is let go before the last message goes out"
     );
 }
