@@ -1191,39 +1191,51 @@ fn open_match(app: &mut App, gi: usize, mi: usize) -> bool {
 /// What the editor showed when an open was asked for.
 struct EditorMark {
     switches: u64,
-    tab: usize,
+    closes: u64,
+    /// The active tab's state; None with no tab open.
+    tab: Option<TabMark>,
+}
+
+struct TabMark {
+    index: usize,
     cursor: (usize, usize),
     chars: usize,
     modified: bool,
 }
 
-/// The editor's state now; None with no tab open.
-fn editor_mark(app: &App) -> Option<EditorMark> {
-    let doc = app.active_doc()?;
-    let sel = doc.buffer.selection().primary();
-    Some(EditorMark {
+fn editor_mark(app: &App) -> EditorMark {
+    let tab = app.active_doc().map(|doc| {
+        let sel = doc.buffer.selection().primary();
+        TabMark {
+            index: app.active,
+            cursor: (sel.anchor, sel.head),
+            chars: doc.buffer.text().len_chars(),
+            modified: doc.is_modified(),
+        }
+    });
+    EditorMark {
         switches: app.tab_switches,
-        tab: app.active,
-        cursor: (sel.anchor, sel.head),
-        chars: doc.buffer.text().len_chars(),
-        modified: doc.is_modified(),
-    })
+        closes: app.tab_closes,
+        tab,
+    }
 }
 
 /// True when, since `mark`, the user did not switch tab (the landing itself is the one allowed
-/// switch), move the cursor or edit. With no tab before the open there is nothing to disturb.
-fn untouched(app: &App, mark: &Option<EditorMark>) -> bool {
-    let Some(m) = mark else {
-        return app.tab_switches <= 1;
+/// switch), close a tab, move the cursor or edit.
+fn untouched(app: &App, mark: &EditorMark) -> bool {
+    if app.tab_switches > mark.switches + 1 || app.tab_closes != mark.closes {
+        return false;
+    }
+    let Some(t) = &mark.tab else {
+        return true;
     };
-    let Some(prev) = app.docs.get(m.tab) else {
+    let Some(prev) = app.docs.get(t.index) else {
         return false;
     };
     let sel = prev.buffer.selection().primary();
-    app.tab_switches <= m.switches + 1
-        && (sel.anchor, sel.head) == m.cursor
-        && prev.buffer.text().len_chars() == m.chars
-        && prev.is_modified() == m.modified
+    (sel.anchor, sel.head) == t.cursor
+        && prev.buffer.text().len_chars() == t.chars
+        && prev.is_modified() == t.modified
 }
 
 /// Selects `width` chars of match `m` in the active tab when that is `place`'s tab of the

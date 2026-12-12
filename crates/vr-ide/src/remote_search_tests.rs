@@ -371,6 +371,45 @@ fn remote_search_a_late_open_leaves_the_cursor_when_the_user_moved_the_cursor() 
 }
 
 #[test]
+fn remote_search_a_late_open_into_an_empty_editor_selects_after_earlier_tab_switches() {
+    let (mut app, place, path, _guard) = hit_window(true);
+    // Earlier in the session the user switched tabs several times, then closed them all.
+    let other = tempfile::tempdir().unwrap();
+    for name in ["a.txt", "b.txt", "c.txt"] {
+        let f = other.path().join(name);
+        std::fs::write(&f, "same\n").unwrap();
+        app.open_path(&f).unwrap();
+    }
+    while !app.docs.is_empty() {
+        app.close_doc(0);
+    }
+    app.handle_key(key(KeyCode::Enter));
+    assert!(crate::commands::search::tab_of(&app, place, &path).is_none());
+    jobs_done(&mut app);
+    assert_eq!(selected_text(&app), "needle\tend");
+}
+
+#[test]
+fn remote_search_a_late_open_leaves_the_cursor_when_a_tab_before_the_active_one_was_closed() {
+    let (mut app, place, path, _guard) = hit_window(true);
+    let other = tempfile::tempdir().unwrap();
+    for name in ["a.txt", "b.txt", "c.txt"] {
+        let f = other.path().join(name);
+        std::fs::write(&f, "same\n").unwrap();
+        app.open_path(&f).unwrap();
+    }
+    app.set_active(1);
+    app.handle_key(key(KeyCode::Enter));
+    assert!(crate::commands::search::tab_of(&app, place, &path).is_none());
+    // The closed tab shifts the indexes: the marked index now holds another, alike tab.
+    app.close_doc(0);
+    jobs_done(&mut app);
+    let i = crate::commands::search::tab_of(&app, place, &path).expect("the tab landed");
+    let sel = app.docs[i].buffer.selection().primary();
+    assert_eq!((sel.anchor, sel.head), (0, 0));
+}
+
+#[test]
 fn remote_search_esc_cancels_a_running_remote_search() {
     let (mut app, _fx) = window(&[], &[("a.txt", b"needle\n")]);
     type_query(&mut app, "needle");

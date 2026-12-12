@@ -161,6 +161,8 @@ pub struct App {
     pub active: usize,
     /// Counts every change of the active tab; a late answer compares it with the count it saw.
     pub tab_switches: u64,
+    /// Counts every closed tab, like `tab_switches` for a late answer to compare.
+    pub tab_closes: u64,
     pub focus: Focus,
     pub notices: VecDeque<Notice>,
     pub keymap: Keymap,
@@ -361,6 +363,7 @@ impl App {
             views: Vec::new(),
             active: 0,
             tab_switches: 0,
+            tab_closes: 0,
             focus: Focus::Editor,
             notices: VecDeque::new(),
             keymap,
@@ -1035,6 +1038,7 @@ impl App {
         if i >= self.docs.len() {
             return;
         }
+        self.tab_closes += 1;
         let doc = self.docs.remove(i);
         let place = self.views.remove(i).place;
         self.syntax.remove(i);
