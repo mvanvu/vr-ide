@@ -277,6 +277,25 @@ fn remote_file_open_never_waits_on_a_hung_link() {
     assert_eq!(crate::place_jobs::pending(&app), 0);
 }
 
+/// The "waiting for the server" line belongs to its job: shown while the job waits, gone once
+/// its answer is applied (it must not say "waiting" next to the opened file for its whole
+/// notice time).
+#[test]
+fn remote_file_waiting_notice_goes_with_its_applied_job() {
+    let (mut app, fx) = window(&[], &[("a.txt", b"late\n")]);
+    fx.handle.cut();
+    open(&mut app, &fx.local.join("a.txt"));
+    let waiting = |a: &App| notices(a).contains("waiting for the server");
+    assert!(waiting(&app), "{}", notices(&app));
+    fx.handle.heal();
+    assert!(
+        settle(&mut app, 10, |a| !a.docs.is_empty()),
+        "{}",
+        notices(&app)
+    );
+    assert!(!waiting(&app), "{}", notices(&app));
+}
+
 #[test]
 fn remote_file_late_answer_waits_for_an_open_dialog() {
     let (mut app, fx) = window(&[], &[("a.txt", b"late\n")]);
@@ -967,6 +986,17 @@ fn remote_file_two_saves_of_one_file_run_in_order_without_a_false_conflict() {
     fx.handle.heal();
     assert!(settle(&mut app, 10, |a| crate::place_jobs::pending(a) == 0));
     assert!(app.dialog.is_none(), "a false conflict: {}", notices(&app));
+    // The waiting and queued lines went with their jobs.
+    assert!(
+        !notices(&app).contains("waits for the earlier server call"),
+        "{}",
+        notices(&app)
+    );
+    assert!(
+        !notices(&app).contains("waiting for the server"),
+        "{}",
+        notices(&app)
+    );
     assert_eq!(fs::read(fx.remote.join("a.txt")).unwrap(), b"a\nb\nc\n");
     assert!(!app.active_doc().unwrap().is_modified());
 }
@@ -1233,6 +1263,75 @@ fn remote_file_late_open_never_lands_in_the_next_workspace() {
     fx.handle.heal();
     settle(&mut app, 1, |_| false);
     assert!(app.docs.is_empty());
+}
+
+/// A workspace switch drops the waiting line of the job it drops, not only the job.
+#[test]
+fn remote_file_workspace_switch_drops_the_waiting_notice() {
+    let (mut app, fx) = window(&[], &[("a.txt", b"a\n")]);
+    let other = tempfile::tempdir().unwrap();
+    fx.handle.cut();
+    open(&mut app, &fx.local.join("a.txt"));
+    assert_eq!(crate::place_jobs::pending(&app), 1);
+    assert!(
+        notices(&app).contains("waiting for the server"),
+        "{}",
+        notices(&app)
+    );
+    app.open_workspace_closing_sessions(crate::workspace::Workspace::single(
+        other.path().canonicalize().unwrap(),
+    ));
+    assert_eq!(crate::place_jobs::pending(&app), 0);
+    assert!(
+        !notices(&app).contains("waiting for the server"),
+        "{}",
+        notices(&app)
+    );
+}
+
+/// A job whose worker ends without an answer leaves with its waiting line, and the stop is
+/// shown as an error that names the job.
+#[test]
+fn remote_file_a_worker_that_ends_drops_the_waiting_notice() {
+    let (mut app, _fx) = window(&[], &[]);
+    let place = server(&app);
+    let work = || {
+        std::thread::sleep(crate::place_jobs::JOB_WAIT + Duration::from_millis(300));
+        if true {
+            panic!("worker ended on purpose");
+        }
+    };
+    crate::place_jobs::run_paths(
+        &mut app,
+        place,
+        Vec::new(),
+        "Probe".into(),
+        work,
+        |_, _, _| (),
+    );
+    assert_eq!(crate::place_jobs::pending(&app), 1);
+    assert!(
+        notices(&app).contains("waiting for the server"),
+        "{}",
+        notices(&app)
+    );
+    assert!(
+        settle(&mut app, 20, |a| crate::place_jobs::pending(a) == 0),
+        "{}",
+        notices(&app)
+    );
+    assert!(
+        !notices(&app).contains("waiting for the server"),
+        "{}",
+        notices(&app)
+    );
+    assert!(
+        app.notices
+            .iter()
+            .any(|n| n.level == crate::app::NoticeLevel::Error && n.text.contains("Probe")),
+        "{}",
+        notices(&app)
+    );
 }
 
 /// An untitled tab saved under a new name never touches what is known of a real file named as

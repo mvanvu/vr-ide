@@ -108,6 +108,10 @@ pub struct PlaceJob {
     /// places is two files and never orders one place's jobs behind the other's.
     keys: Vec<At>,
     step: Step,
+    /// The text of the info notice that says this job waits ("waiting for the server", "waits
+    /// for the earlier server call"): it goes when the job leaves the list, so it never says
+    /// "waiting" next to the answer it waited for.
+    notice: String,
 }
 
 impl std::fmt::Debug for PlaceJob {
@@ -140,12 +144,27 @@ pub struct PlaceJobs {
     applying: Option<(usize, usize)>,
 }
 
-impl PlaceJobs {
-    /// Drops every job not applied yet (the workspace changed: their answers are about files
-    /// of the folder left). Workers still running end on their own; nobody takes their answer.
-    pub fn clear(&mut self) {
-        self.list.clear();
-        self.applying = None;
+/// Drops every job not applied yet (the workspace changed: their answers are about files of the
+/// folder left), with their waiting notices. Workers still running end on their own; nobody
+/// takes their answer.
+pub fn clear(app: &mut App) {
+    let jobs = std::mem::take(&mut app.place_jobs.list);
+    app.place_jobs.applying = None;
+    for job in jobs {
+        forget_notice(app, &job.notice);
+    }
+}
+
+/// Removes the waiting notice of a job that left the list (one of them when two jobs said the
+/// same; nothing when it expired or was dismissed).
+fn forget_notice(app: &mut App, text: &str) {
+    let at = app
+        .notices
+        .iter()
+        .position(|n| n.level == crate::app::NoticeLevel::Info && n.text == text);
+    if let Some(at) = at {
+        app.notices.remove(at);
+        app.dirty = true;
     }
 }
 
@@ -167,11 +186,13 @@ fn blocked(app: &App, keys: &[At]) -> bool {
 
 /// Queues `start` behind the jobs on `keys`; [`drain`] calls it once their answers are applied.
 fn defer(app: &mut App, what: String, keys: Vec<At>, start: impl FnOnce(&mut App) + 'static) {
-    app.info(app.tf("rfile.queued", &[("what", &what)]));
+    let notice = app.tf("rfile.queued", &[("what", &what)]);
+    app.info(notice.clone());
     app.place_jobs.list.push(PlaceJob {
         what,
         keys,
         step: Step::Queued(Box::new(start)),
+        notice,
     });
     app.dirty = true;
 }
@@ -261,7 +282,8 @@ where
             None
         }
         Err(RecvTimeoutError::Timeout) => {
-            app.info(app.tf("rfile.waiting", &[("what", &what)]));
+            let notice = app.tf("rfile.waiting", &[("what", &what)]);
+            app.info(notice.clone());
             app.place_jobs.list.push(PlaceJob {
                 what,
                 keys,
@@ -270,6 +292,7 @@ where
                     held: None,
                     then,
                 })),
+                notice,
             });
             app.dirty = true;
             None
@@ -298,6 +321,7 @@ pub fn drain(app: &mut App) {
         match ready {
             Ok(true) if !busy => {
                 let job = app.place_jobs.list.remove(at);
+                forget_notice(app, &job.notice);
                 let len = app.place_jobs.list.len();
                 app.place_jobs.applying = Some((at, len));
                 match job.step {
@@ -320,6 +344,7 @@ pub fn drain(app: &mut App) {
             Ok(_) => at += 1,
             Err(()) => {
                 let job = app.place_jobs.list.remove(at);
+                forget_notice(app, &job.notice);
                 app.error(app.tf("rfile.stopped", &[("what", &job.what)]));
             }
         }
@@ -487,7 +512,7 @@ pub fn open_at(
 /// [`open_at`] that also calls `done` with whether a tab of `place` on `path` is open once
 /// the open is over: at once, or when a queued or late open ends. A caller that reserved
 /// something for the tab (the replace gate) releases it there; `done` is dropped uncalled
-/// when a server's worker could not run at all, and when [`PlaceJobs::clear`] drops a queued
+/// when a server's worker could not run at all, and when [`clear`] drops a queued
 /// or running open (a workspace switch or a disconnect).
 pub fn open_at_then(
     app: &mut App,

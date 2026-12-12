@@ -151,8 +151,24 @@ fn remote_connect_ws_add_folder_esc_in_the_server_picker_keeps_the_section() {
 
 #[test]
 fn remote_connect_ws_add_nested_server_folder_is_refused_with_one_notice() {
+    nested_server_folder_is_refused_with_one_notice(Duration::from_secs(30));
+}
+
+/// The helper answers after the UI stopped waiting: the refusal reads as it does in time.
+#[test]
+fn remote_connect_ws_late_nested_server_folder_is_refused_with_the_same_notice() {
+    nested_server_folder_is_refused_with_one_notice(Duration::ZERO);
+}
+
+/// `wait`: how long the UI waits for the helper's answer (30 s: always in time; zero: always
+/// late, applied by `drain_ws_job`).
+fn nested_server_folder_is_refused_with_one_notice(wait: Duration) {
     let (mut w, place) = ssh_world();
+    w.app.ws_job_wait = wait;
     add_via_picker(&mut w.app, place, "/home/bob/proj/src");
+    if wait.is_zero() {
+        assert!(w.app.ws_job.is_some(), "the late path did not run");
+    }
     settle(&mut w.app, "the refusal", |a| a.ws_job.is_none());
     assert!(w.app.dialog.is_none(), "no D31 question for a section");
     assert_eq!(section(&w.app, place), [PathBuf::from("/home/bob/proj")]);
@@ -332,11 +348,26 @@ fn remote_connect_ws_add_folder_opens_the_places_picker() {
 /// and so does the refusal of the same folder again.
 #[test]
 fn remote_connect_ws_added_notice_shows_server_names_safely() {
+    added_notice_shows_server_names_safely(Duration::from_secs(30));
+}
+
+/// The same with the helper's answers late: the "waiting" notice names the folder safely too.
+#[test]
+fn remote_connect_ws_late_added_notice_shows_server_names_safely() {
+    added_notice_shows_server_names_safely(Duration::ZERO);
+}
+
+/// `wait`: as in `nested_server_folder_is_refused_with_one_notice`.
+fn added_notice_shows_server_names_safely(wait: Duration) {
     let (mut w, place) = ssh_world();
+    w.app.ws_job_wait = wait;
     let evil = "ev\u{202e}il";
     std::fs::create_dir(w.srv.path().join("home/bob").join(evil)).unwrap();
     let path = format!("/home/bob/{evil}");
     add_via_picker(&mut w.app, place, &path);
+    if wait.is_zero() {
+        assert!(w.app.ws_job.is_some(), "the late path did not run");
+    }
     settle(&mut w.app, "the added folder", |a| {
         section(a, place).len() == 2
     });
@@ -345,6 +376,9 @@ fn remote_connect_ws_added_notice_shows_server_names_safely() {
     assert!(shown.contains("U+202E"), "{shown:?}");
     w.app.notices.clear();
     add_via_picker(&mut w.app, place, &path);
+    if wait.is_zero() {
+        assert!(w.app.ws_job.is_some(), "the late path did not run");
+    }
     settle(&mut w.app, "the refusal", |a| a.ws_job.is_none());
     let refused = notices(&w.app).join(" | ");
     assert!(refused.contains("already in the workspace"), "{refused:?}");

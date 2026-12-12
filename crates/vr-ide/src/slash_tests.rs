@@ -1461,9 +1461,23 @@ fn rename_of_a_server_file_renames_nothing_on_this_disk() {
     let server = server_dir_of(&f.w);
     let server_before = std::fs::read_dir(&server).unwrap().count();
     on_place(app, f.ssh);
+    app.notices.clear();
     slash(app, "/rename x.txt");
     key(app, KeyCode::Enter);
-    assert!(error(app).is_some(), "the server has no local-only.txt");
+    if settle_place_jobs(app) {
+        // The server answered late: the window closed with nothing renamed yet, and the
+        // server's refusal came as an error notice that names the file.
+        assert!(app.palette.is_none());
+        assert!(
+            app.notices.iter().any(|n| {
+                n.level == crate::app::NoticeLevel::Error && n.text.contains("local-only.txt")
+            }),
+            "the server has no local-only.txt: {}",
+            notices(app)
+        );
+    } else {
+        assert!(error(app).is_some(), "the server has no local-only.txt");
+    }
     assert!(f.w.join("local-only.txt").exists(), "the local file stays");
     assert!(!f.w.join("x.txt").exists());
     assert!(!server.join("x.txt").exists());
@@ -1473,6 +1487,24 @@ fn rename_of_a_server_file_renames_nothing_on_this_disk() {
         doc.path.as_deref(),
         Some(f.w.join("local-only.txt").as_path())
     );
+}
+
+/// Runs the loop until the place jobs a command started were applied: a server answer later
+/// than `place_jobs::JOB_WAIT` (a loaded machine) is applied by `App::tick`, as the event loop
+/// applies it, instead of being checked before it came. True when one was late.
+fn settle_place_jobs(app: &mut App) -> bool {
+    let late = crate::place_jobs::pending(app) > 0;
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while crate::place_jobs::pending(app) > 0 {
+        assert!(
+            Instant::now() < deadline,
+            "a place job never finished: {}",
+            notices(app)
+        );
+        app.tick(Instant::now());
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    late
 }
 
 /// Starts a shell through `/run`'s own path into the active terminal of the active place and
@@ -1680,10 +1712,17 @@ mod same_path_decoys {
         let server = server_dir_of(&f.w);
         open_dup_on_server(&mut f);
         let local_before = snap(&[&f.w, &f.other]);
+        f.app.notices.clear();
         slash(&mut f.app, "/rename renamed.txt");
         key(&mut f.app, KeyCode::Enter);
+        settle_place_jobs(&mut f.app);
         // The server's file is renamed there, with the server's bytes; this disk is untouched.
         assert_eq!(error(&f.app), None);
+        assert!(
+            !(f.app.notices.iter()).any(|n| n.level == crate::app::NoticeLevel::Error),
+            "{}",
+            notices(&f.app)
+        );
         assert_eq!(snap(&[&f.w, &f.other]), local_before);
         assert_eq!(
             std::fs::read_to_string(server.join("renamed.txt")).unwrap(),
