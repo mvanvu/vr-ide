@@ -4531,3 +4531,28 @@ HEAD start/end: f767d404b504f9dfb81f2f0928c3133ba82eea97 (unchanged). Logs: qa-a
 Reds (none in the two fixed tests):
 - vr-config config.rs:763 documented_keymap_examples_are_valid; vr-proto codec.rs:1999/1907, golden.rs:567; vr-server conn.rs:1075; vr-syntax grammars.rs:17 (22 tests), highlight (5): NotFound on paths under /home/vu-dev/DEV/vr-ide/.worktrees/fu-rlock/... (worktree gone; compile-time manifest path stale in shared CARGO_TARGET_DIR=.../qa-artifacts/NOAI/target).
 - vr-ide --lib event_loop.rs:490 exit_restores_and_writes_recovery_before_waiting_for_a_replace: elapsed 3.18s vs <2s bound (timing under load).
+
+## GATE-CI
+Verdict: QC_BLOCKED (full-suite cannot be judged on this machine; the three fixes' own tests are green). Worktree /home/rainy/vr-ide/.worktrees/cifix, HEAD 229757cd1d9c64e2dae42814d7fbf839ba4804f3 at start and end (unchanged). Fresh target dir; logs in qa-artifacts/GATE-CI/.
+- fmt: `cargo fmt --all --check` exit 0.
+- clippy: `--workspace --all-targets -D warnings` exit 0 (first try hit run-heavy 1800 s timeout cold; rerun with AI_DEV_TEAM_TIMEOUT=3600: Finished, 13m32s, no warnings).
+- cargo test -p vr-ide (unfiltered): lib 1757 passed / 75 failed / 10 ignored (610 s); cargo stopped there. Then `--no-fail-fast --test '*'`: cleanup_latency 0/0/1 ignored; desktop_cli 3/0/0; hook_roots 3/0/0; login_helper 1/0/0; remote_guard 23 passed / 3 failed (2255 s); statusline_helper 3/0/0. Doc tests 0/0/0 ok.
+- Loops (20 invocations each): cleanup::tests::commit_ 20/20 pass; dialog_tests::save_as_new_name_never_loses 20/20 pass; dialog_tests::save_as_to_own_path_never_loses 20/20 pass.
+- Full lib x3 in a row: 1785p/47f, 1730p/102f, 1781p/51f (+1 failing stray); failure set differs per run (123 distinct names over 3 runs, 27 fail in all four runs). No commit_ or save_as test failed in any run (the three changed areas are green under full-suite load).
+- Machine state: load average ~22 (32 cores, other scripts), no sshd, no docker daemon check, git global identity set, zig present.
+Failure classes (lib, run 1; remote_*/ssh/git ones vary by run):
+- env-red, no sshd (remote_* tests need a local sshd / spy ssh): remote_git_tests (14), remote_explorer_tests (7), remote_terminal_tests (5), ssh_tests (7), remote_lifecycle (2), remote_file (2), remote_connect_ws (2), remote_forget, remote_search, session_tests::ssh_enter..., slash_tests server-file renames — messages are "timed out waiting for ...", "waiting for the server…", "the server has no local-only.txt". Cause not proven; sshd absence plus load are both plausible.
+- env-red, missing program (Os NotFound at docker.rs:2635, tools.rs:1944, remote_explorer_tests.rs:786, slash_tests.rs:1689): 4 tests.
+- load/time-bound: cleanup::cat::docker timing (23 s, 69 s), tools pip_cache "timed out", docker buildx "timed out", cleanup::tests::a_child_past_the_deadline (1.55 s), explorer_tests::drop_nested_keeps_order_and_scales (16x time), ssh::tests::sec_s11 (7.7 s), git_tests gutter/blame timeouts (git_tests.rs:175).
+- Unclassified assertion failures (could be env or real; not in changed areas): folder_picker enter/backspace (folder_picker.rs:890), legacy::tests::a_held_team_lock (legacy/tests.rs:174), syntax_tests (2), language_snapshot vue, nested_add_tests, slash_tests ws_* (4), explorer_tests paste_across_places / removed_place (explorer_tests.rs:1948), remote_file snapshot vi_80x24, commands::cleanup tests (3), procscan_sees_a_process... (cleanup/tests.rs:386).
+- remote_guard (3 fails): remote_guard_mixed_window_sweep (remote_guard.rs:2854), home_overlap_sweep (:2619), sweep_every_slash_command (:2318): "a local child process: /bin/sh .../spy/ssh -G 1" still alive at check; likely timing under load, unproven.
+Recommendation: rerun the full suite on an idle machine with sshd installed to confirm; none of the 3 batch tasks' tests fail.
+
+## Rule check GATE-CI
+| Rule | Result | Evidence |
+|---|---|---|
+| BASE-25 | n/a-with-note | no guard change in scope; commands run as given |
+| BASE-42 | pass | real counts above; commit 229757cd named, unchanged |
+| USER-20 | pass | every cargo via run-heavy.sh, sequential scripts seq2.sh/seq3.sh |
+| USER-21 | pass | no other project names |
+| BASE-54 | pass | only GATE-CI folder used |
