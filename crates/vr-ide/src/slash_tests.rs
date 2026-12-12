@@ -666,11 +666,51 @@ fn ws_app() -> (tempfile::TempDir, App) {
     std::fs::write(d.path().join("file.txt"), "x").unwrap();
     let (mut app, _) = test_app(&d.path().join("main"));
     app.recent_workspaces_file = Some(d.path().join("recent.toml"));
+    // A slash command shows its refusal in the palette only when the check answers in time;
+    // a loaded machine must not turn that into the late notice path.
+    app.ws_job_wait = Duration::from_secs(30);
     (d, app)
 }
 
 fn root_paths(app: &App) -> Vec<PathBuf> {
     app.workspace.paths()
+}
+
+/// The refusal notices a picker Add Folder of a folder already open leaves, as (level, text).
+fn picker_add_refusal(wait: Duration) -> Vec<(crate::app::NoticeLevel, String)> {
+    use crate::folder_picker::{PickFor, PickOutcome};
+    let (d, mut app) = ws_app();
+    app.ws_job_wait = wait;
+    app.open_folder_picker("Add Folder", PickFor::AddWorkspace);
+    app.answer_folder_picker(PickOutcome::Picked(d.path().join("main")));
+    if wait.is_zero() {
+        assert!(app.ws_job.is_some(), "the late path did not run");
+    }
+    let end = Instant::now() + Duration::from_secs(10);
+    while app.ws_job.is_some() {
+        assert!(Instant::now() < end, "the refusal never came");
+        std::thread::sleep(Duration::from_millis(5));
+        app.drain_ws_job();
+    }
+    app.notices
+        .iter()
+        .filter(|n| n.text.contains("is already in the workspace"))
+        .map(|n| {
+            (
+                n.level,
+                n.text.replace(&d.path().display().to_string(), "<dir>"),
+            )
+        })
+        .collect()
+}
+
+/// A refusal that came late reads and ranks like the one that came in time.
+#[test]
+fn ws_add_from_the_picker_refuses_late_as_it_does_in_time() {
+    let in_time = picker_add_refusal(Duration::from_secs(30));
+    assert_eq!(in_time.len(), 1, "{in_time:?}");
+    assert_eq!(in_time[0].0, crate::app::NoticeLevel::Error);
+    assert_eq!(picker_add_refusal(Duration::ZERO), in_time);
 }
 
 #[test]
@@ -1167,6 +1207,7 @@ fn ws_save_refuses_a_workspace_file_changed_since_it_was_opened() {
     // Opened from the file, then the file is edited by hand (or by another window).
     let (mut app2, _) = test_app(&d.path().join("other2"));
     app2.recent_workspaces_file = Some(d.path().join("recent.toml"));
+    app2.ws_job_wait = Duration::from_secs(30);
     set_input_and_enter(&mut app2, "/ws open ../team.vr-workspace");
     assert!(app2.palette.is_none(), "{:?}", error(&app2));
     let edited = format!("{}# hand edit\n", std::fs::read_to_string(&file).unwrap());
