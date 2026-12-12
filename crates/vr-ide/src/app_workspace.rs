@@ -241,15 +241,15 @@ impl App {
         else {
             return;
         };
-        // A server Add Folder or Open (`Some(replace)`) says its refusal as it does when the
-        // answer came in time (`answer_folder_picker`).
+        // An Add Folder or Open (`Some(replace)`), local or server, says its refusal as it does when
+        // the answer came in time (`answer_folder_picker`).
         let (result, server_replace) = match done {
             JobDone::Add(r) => match server {
                 Some((place, replace)) => (
                     self.finish_server_add(place, r, replace).map(|_| ()),
                     Some(replace),
                 ),
-                None => (self.finish_add(r).map(|_| ()), None),
+                None => (self.finish_add(r).map(|_| ()), Some(true)),
             },
             JobDone::Open(r) => (self.finish_open(r), None),
             JobDone::AddAll(r) => (self.finish_add_all(r), None),
