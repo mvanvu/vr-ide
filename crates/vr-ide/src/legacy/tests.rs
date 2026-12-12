@@ -19,17 +19,18 @@ fn flock_free(path: &Path) -> bool {
     let Ok(m) = std::fs::metadata(path) else {
         return true;
     };
-    let id = format!(
-        "{:02x}:{:02x}:{}",
-        rustix::fs::major(m.dev()),
-        rustix::fs::minor(m.dev()),
-        m.ino()
-    );
+    let ino = m.ino().to_string();
     let locks = std::fs::read_to_string("/proc/locks").unwrap();
     // `<n>: [-> ]FLOCK <ADVISORY> <READ|WRITE> <pid> <major>:<minor>:<inode> <start> <end>`
+    // Matched on the inode alone: the device printed there differs from `st_dev` on some
+    // filesystems (btrfs, overlayfs), so a device match could miss a held lock. An unrelated
+    // lock with the same inode on another device only makes the wait longer.
     !locks.lines().any(|l| {
         let mut fields = l.split_whitespace().skip_while(|f| *f != "FLOCK");
-        fields.nth(4) == Some(id.as_str())
+        fields
+            .nth(4)
+            .and_then(|id| id.rsplit(':').next())
+            .is_some_and(|i| i == ino)
     })
 }
 
