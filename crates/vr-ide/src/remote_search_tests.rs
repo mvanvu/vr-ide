@@ -272,13 +272,16 @@ fn remote_search_a_folder_scope_with_dot_dot_is_refused() {
     assert!(!inside(&fx.local.join("sub/../../x")));
 }
 
-#[test]
-fn remote_search_opening_a_hit_selects_the_real_match_not_the_sanitized_width() {
+/// A search over a server folder whose one file holds a tab inside the match; the first hit is
+/// selected in the list. `late` holds the file's open job so the open lands after the key.
+type HitWindow = (App, PlaceId, PathBuf, Box<dyn std::any::Any>);
+
+fn hit_window(late: bool) -> HitWindow {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().canonicalize().unwrap();
     std::fs::write(root.join("f.txt"), "ab needle\tend xyz\n").unwrap();
     let install = tempfile::tempdir().unwrap();
-    let (r, _h) = vr_remote::testkit::remote(install.path());
+    let (r, h) = vr_remote::testkit::remote(install.path());
     let fs = vr_remote::fs::RemoteFs::new(r.clone());
     // The server opens the folder, as a connect does.
     fs.open_root(&root).expect("the server opens the folder");
@@ -289,16 +292,82 @@ fn remote_search_opening_a_hit_selects_the_real_match_not_the_sanitized_width() 
     wait_done(&mut app);
     let m = &app.search.groups[0].matches[0];
     assert!(m.match_range.1 - m.match_range.0 > "needle\tend".chars().count());
+    let place = app.search.groups[0].place;
+    let path = app.search.groups[0].matches[0].path.clone();
+    if late {
+        crate::place_jobs::hold(&mut app, vec![At::new(place, path.clone())]);
+    }
     app.handle_key(key(KeyCode::Down));
-    app.handle_key(key(KeyCode::Enter));
-    jobs_done(&mut app);
+    (app, place, path, Box::new((tmp, install, h)))
+}
+
+fn selected_text(app: &App) -> String {
     let doc = app.active_doc().unwrap();
     let sel = doc.buffer.selection().primary();
-    let text = doc
-        .buffer
+    doc.buffer
         .text()
-        .slice(sel.anchor.min(sel.head)..sel.anchor.max(sel.head));
-    assert_eq!(text.to_string(), "needle\tend");
+        .slice(sel.anchor.min(sel.head)..sel.anchor.max(sel.head))
+        .to_string()
+}
+
+#[test]
+fn remote_search_opening_a_hit_selects_the_real_match_not_the_sanitized_width() {
+    let (mut app, _, _, _guard) = hit_window(false);
+    app.handle_key(key(KeyCode::Enter));
+    jobs_done(&mut app);
+    assert_eq!(selected_text(&app), "needle\tend");
+}
+
+#[test]
+fn remote_search_a_late_open_of_a_hit_selects_the_real_match() {
+    let (mut app, place, path, _guard) = hit_window(true);
+    app.handle_key(key(KeyCode::Enter));
+    // The open is still on its way: the late path really runs.
+    assert!(crate::commands::search::tab_of(&app, place, &path).is_none());
+    assert!(crate::place_jobs::pending(&app) > 0);
+    jobs_done(&mut app);
+    assert!(crate::commands::search::tab_of(&app, place, &path).is_some());
+    assert_eq!(selected_text(&app), "needle\tend");
+}
+
+#[test]
+fn remote_search_a_late_open_leaves_the_cursor_when_the_user_went_to_another_tab() {
+    let (mut app, place, path, _guard) = hit_window(true);
+    // A tab of the user's own is open when the hit is asked for.
+    let other = tempfile::tempdir().unwrap();
+    let f = other.path().join("o.txt");
+    std::fs::write(&f, "other text\n").unwrap();
+    app.open_path(&f).unwrap();
+    app.handle_key(key(KeyCode::Enter));
+    assert!(crate::commands::search::tab_of(&app, place, &path).is_none());
+    // The user opens a second tab, then comes back, before the answer arrives.
+    let f2 = other.path().join("p.txt");
+    std::fs::write(&f2, "more\n").unwrap();
+    app.open_path(&f2).unwrap();
+    app.set_active(0);
+    jobs_done(&mut app);
+    let i = crate::commands::search::tab_of(&app, place, &path).expect("the tab landed");
+    let sel = app.docs[i].buffer.selection().primary();
+    assert_eq!((sel.anchor, sel.head), (0, 0));
+}
+
+#[test]
+fn remote_search_a_late_open_leaves_the_cursor_when_the_user_moved_the_cursor() {
+    let (mut app, place, path, _guard) = hit_window(true);
+    let other = tempfile::tempdir().unwrap();
+    let f = other.path().join("o.txt");
+    std::fs::write(&f, "other text\n").unwrap();
+    app.open_path(&f).unwrap();
+    app.handle_key(key(KeyCode::Enter));
+    assert!(crate::commands::search::tab_of(&app, place, &path).is_none());
+    app.active_doc_mut()
+        .unwrap()
+        .buffer
+        .set_selection(vr_core::Selection::single(3, 3));
+    jobs_done(&mut app);
+    let i = crate::commands::search::tab_of(&app, place, &path).expect("the tab landed");
+    let sel = app.docs[i].buffer.selection().primary();
+    assert_eq!((sel.anchor, sel.head), (0, 0));
 }
 
 #[test]

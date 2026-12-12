@@ -159,6 +159,8 @@ pub struct App {
     pub docs: Vec<Document>,
     pub views: Vec<View>,
     pub active: usize,
+    /// Counts every change of the active tab; a late answer compares it with the count it saw.
+    pub tab_switches: u64,
     pub focus: Focus,
     pub notices: VecDeque<Notice>,
     pub keymap: Keymap,
@@ -358,6 +360,7 @@ impl App {
             docs: Vec::new(),
             views: Vec::new(),
             active: 0,
+            tab_switches: 0,
             focus: Focus::Editor,
             notices: VecDeque::new(),
             keymap,
@@ -1018,6 +1021,9 @@ impl App {
                 && let Some(d) = self.docs.get_mut(self.active)
             {
                 d.buffer.break_undo_group();
+            }
+            if i != self.active {
+                self.tab_switches += 1;
             }
             self.active = i;
             self.dirty = true;

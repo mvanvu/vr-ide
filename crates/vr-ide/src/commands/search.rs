@@ -1156,7 +1156,8 @@ fn open_workspace_folder(app: &mut App, replace: bool) {
 }
 
 /// Opens the file of match `mi` of group `gi` and selects the match (file:line:col); false
-/// when nothing was opened.
+/// when nothing was opened. A server's answer that comes late selects the match only when the
+/// user did nothing in the editor since the open was asked for (see [`untouched`]).
 fn open_match(app: &mut App, gi: usize, mi: usize) -> bool {
     let Some((place, m, width)) = app.search.groups.get(gi).and_then(|g| {
         let m = g.matches.get(mi)?;
@@ -1166,15 +1167,68 @@ fn open_match(app: &mut App, gi: usize, mi: usize) -> bool {
     }) else {
         return false;
     };
-    match open_result(app, place, &m.path) {
+    let mark = editor_mark(app);
+    let late = {
+        let m = m.clone();
+        move |app: &mut App| {
+            if untouched(app, &mark) {
+                select_match(app, place, &m, width);
+            }
+        }
+    };
+    match open_result(app, place, &m.path, late) {
         Err(e) => {
             report_open_error_at(app, place, &e);
             return false;
         }
-        // The server's answer is on its way: its tab comes then, without a selection.
+        // The server's answer is on its way: its tab comes then, selected if still untouched.
         Ok(false) => return true,
         Ok(true) => {}
     }
+    select_match(app, place, &m, width)
+}
+
+/// What the editor showed when an open was asked for.
+struct EditorMark {
+    switches: u64,
+    tab: usize,
+    cursor: (usize, usize),
+    chars: usize,
+    modified: bool,
+}
+
+/// The editor's state now; None with no tab open.
+fn editor_mark(app: &App) -> Option<EditorMark> {
+    let doc = app.active_doc()?;
+    let sel = doc.buffer.selection().primary();
+    Some(EditorMark {
+        switches: app.tab_switches,
+        tab: app.active,
+        cursor: (sel.anchor, sel.head),
+        chars: doc.buffer.text().len_chars(),
+        modified: doc.is_modified(),
+    })
+}
+
+/// True when, since `mark`, the user did not switch tab (the landing itself is the one allowed
+/// switch), move the cursor or edit. With no tab before the open there is nothing to disturb.
+fn untouched(app: &App, mark: &Option<EditorMark>) -> bool {
+    let Some(m) = mark else {
+        return app.tab_switches <= 1;
+    };
+    let Some(prev) = app.docs.get(m.tab) else {
+        return false;
+    };
+    let sel = prev.buffer.selection().primary();
+    app.tab_switches <= m.switches + 1
+        && (sel.anchor, sel.head) == m.cursor
+        && prev.buffer.text().len_chars() == m.chars
+        && prev.is_modified() == m.modified
+}
+
+/// Selects `width` chars of match `m` in the active tab when that is `place`'s tab of the
+/// match's file; false otherwise.
+fn select_match(app: &mut App, place: PlaceId, m: &ProjectMatch, width: usize) -> bool {
     // Only the result's own tab is touched: never another place's tab of the same path.
     if tab_of(app, place, &m.path) != Some(app.active) {
         return false;
@@ -1196,7 +1250,7 @@ fn open_match(app: &mut App, gi: usize, mi: usize) -> bool {
 }
 
 /// The tab of `place`'s file `path`; a tab of another place on the same path is another file.
-fn tab_of(app: &App, place: PlaceId, path: &Path) -> Option<usize> {
+pub(crate) fn tab_of(app: &App, place: PlaceId, path: &Path) -> Option<usize> {
     (0..app.docs.len()).find(|&i| {
         app.docs[i].path.as_deref() == Some(path) && super::file::doc_place(app, i) == place
     })
@@ -1205,7 +1259,14 @@ fn tab_of(app: &App, place: PlaceId, path: &Path) -> Option<usize> {
 /// Opens result file `path` in a tab of `place`, the place the search walked, never the
 /// focused one (SEC-S2, AC-S2). `Ok(true)` once that tab is active, `Ok(false)` while a
 /// server's answer is on its way (the tab comes then).
-fn open_result(app: &mut App, place: PlaceId, path: &Path) -> anyhow::Result<bool> {
+/// `landed` runs when a late server answer has put the tab up (never for a tab that was already
+/// there, nor for a failed open).
+fn open_result(
+    app: &mut App,
+    place: PlaceId,
+    path: &Path,
+    landed: impl FnOnce(&mut App) + 'static,
+) -> anyhow::Result<bool> {
     // `App::open_path` takes the first tab on the path, of any place: used only when that
     // tab, if any, is this place's (it keeps the replace gate and the recent list).
     let first = app
@@ -1228,9 +1289,12 @@ fn open_result(app: &mut App, place: PlaceId, path: &Path) -> anyhow::Result<boo
         None
     };
     // The claim is released when no tab came of the open, now or once a queued open ran.
-    let done = move |_: &mut App, opened: bool| {
+    let done = move |app: &mut App, opened: bool| {
         if let (false, Some((gate, c))) = (opened, claim) {
             gate.open_failed(&c);
+        }
+        if opened {
+            landed(app);
         }
     };
     match crate::place_jobs::open_at_then(app, place, path.to_path_buf(), false, done) {
@@ -2789,7 +2853,7 @@ mod gate_tests {
 
         crate::place_jobs::hold(&mut app, vec![at.clone()]);
         assert!(
-            !open_result(&mut app, PlaceId::LOCAL, &f).unwrap(),
+            !open_result(&mut app, PlaceId::LOCAL, &f, |_| {}).unwrap(),
             "queued"
         );
         std::fs::remove_file(&f).unwrap();
@@ -2803,7 +2867,7 @@ mod gate_tests {
         std::fs::write(&f, "foo\n").unwrap();
         crate::place_jobs::hold(&mut app, vec![at]);
         assert!(
-            !open_result(&mut app, PlaceId::LOCAL, &f).unwrap(),
+            !open_result(&mut app, PlaceId::LOCAL, &f, |_| {}).unwrap(),
             "queued"
         );
         while crate::place_jobs::pending(&app) > 0 {
