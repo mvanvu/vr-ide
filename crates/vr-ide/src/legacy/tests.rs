@@ -1,9 +1,51 @@
 use super::leftovers::{self, ACCOUNTS};
 use super::*;
 use crate::app::NoticeLevel;
+use crate::session_tests::{child_paused_before_exec, child_paused_before_exec_of, eventually};
 use std::ffi::OsString;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::process::{Child, Command, Stdio};
+use std::time::Duration;
+
+/// How long a child forked during a test stays between its fork and its exec: well past the
+/// moment the next pass takes the lock, and short, since the child also holds a copy of every
+/// other test's descriptors meanwhile.
+const FORK_PAUSE: Duration = Duration::from_millis(100);
+
+/// Whether no process holds a flock on the file at `path` (a missing file holds none). Read
+/// from `/proc/locks`, never by opening the file: a check that took the lock itself would be
+/// one more descriptor a child forked meanwhile could copy.
+fn flock_free(path: &Path) -> bool {
+    let Ok(m) = std::fs::metadata(path) else {
+        return true;
+    };
+    let ino = m.ino().to_string();
+    let locks = std::fs::read_to_string("/proc/locks").unwrap();
+    // `<n>: [-> ]FLOCK <ADVISORY> <READ|WRITE> <pid> <major>:<minor>:<inode> <start> <end>`
+    // Matched on the inode alone: the device printed there differs from `st_dev` on some
+    // filesystems (btrfs, overlayfs), so a device match could miss a held lock. An unrelated
+    // lock with the same inode on another device only makes the wait longer.
+    !locks.lines().any(|l| {
+        let mut fields = l.split_whitespace().skip_while(|f| *f != "FLOCK");
+        fields
+            .nth(4)
+            .and_then(|id| id.rsplit(':').next())
+            .is_some_and(|i| i == ino)
+    })
+}
+
+/// Waits until every lock of `paths` is let go, before a pass that takes them. A child another
+/// test thread forked while one was open holds a copy until its exec closes it; a lock this
+/// process still holds, or one a child keeps past its exec, stays and fails the wait.
+fn let_go(paths: &[PathBuf]) {
+    for p in paths {
+        assert!(
+            eventually(|| flock_free(p)),
+            "{} is still locked 2 s after it was let go",
+            p.display()
+        );
+    }
+}
 
 fn state() -> (tempfile::TempDir, PathBuf) {
     let d = tempfile::tempdir().unwrap();
@@ -170,11 +212,15 @@ fn a_held_team_lock_keeps_everything_for_a_later_start() {
     assert!(why.contains(LOCK_NAME), "{why}");
     all_kept(&state);
 
+    // A terminal another thread starts now keeps a copy of the held fd until its exec.
+    let child = child_paused_before_exec(FORK_PAUSE);
     drop(held);
+    let_go(&[state.join("team").join(LOCK_NAME)]);
     assert_eq!(
         remove_team(&state, unused),
         removed(&["team", "ai-run-log"])
     );
+    child.join().unwrap();
 }
 
 /// A running claude of an older window uses its snapshot (open or mapped files, cwd, a
@@ -209,13 +255,22 @@ fn a_folder_in_use_keeps_everything() {
             ..InUse::default()
         },
     ];
+    let mut child = None;
     for seen in uses {
-        let Outcome::Kept(why) = remove_team(&state, || seen.clone()) else {
+        // Each pass takes the team lock the pass before it let go.
+        let_go(&[state.join("team").join(LOCK_NAME)]);
+        // A terminal another thread starts while the first pass holds the team lock.
+        let scan = || {
+            child.get_or_insert_with(|| child_paused_before_exec(FORK_PAUSE));
+            seen.clone()
+        };
+        let Outcome::Kept(why) = remove_team(&state, scan) else {
             panic!("in use, must be kept: {seen:?}");
         };
         assert!(why.contains("in use"), "{why}");
         all_kept(&state);
     }
+    child.unwrap().join().unwrap();
 }
 
 #[test]
@@ -247,6 +302,37 @@ fn its_own_lock_is_not_a_use() {
     assert_eq!(remove_team(&state, seen), removed(&["team", "ai-run-log"]));
 }
 
+/// The locks a pass takes are close-on-exec: a child forked while the pass holds the team lock
+/// (a terminal or git started meanwhile by another thread) keeps a copy only until it runs its
+/// program. The program runs 6 s, well past the 2 s [`let_go`] waits, so a lock fd that a child
+/// kept past its exec fails here.
+#[test]
+fn a_child_forked_during_a_pass_lets_its_lock_go_at_its_exec() {
+    let (_d, state) = state();
+    old_data(&state);
+    let lock = state.join("team").join(LOCK_NAME);
+    let mut child = None;
+    let scan = || {
+        child = Some(child_paused_before_exec_of(
+            Duration::from_millis(500),
+            &["/bin/sleep", "6"],
+        ));
+        InUse {
+            complete: true,
+            paths: vec![state.join("team/runs/r1")],
+            ..InUse::default()
+        }
+    };
+    kept_in_use(remove_team(&state, scan));
+    assert!(
+        !flock_free(&lock),
+        "the child forked meanwhile holds a copy"
+    );
+    let_go(std::slice::from_ref(&lock));
+    all_kept(&state);
+    child.unwrap().join().unwrap();
+}
+
 /// With the real /proc: a live process working inside a snapshot keeps it.
 #[test]
 fn a_live_process_working_in_a_snapshot_keeps_everything() {
@@ -260,10 +346,19 @@ fn a_live_process_working_in_a_snapshot_keeps_everything() {
         .unwrap();
     let pid = child.id();
     let live = Live(child);
-    kept_in_use(remove_team(&state, || real_scan_of(pid)));
+    let mut forked = None;
+    let scan = || {
+        let seen = real_scan_of(pid);
+        // A terminal another thread starts while the pass holds the team lock.
+        forked = Some(child_paused_before_exec(FORK_PAUSE));
+        seen
+    };
+    kept_in_use(remove_team(&state, scan));
     all_kept(&state);
     drop(live);
+    let_go(&[state.join("team").join(LOCK_NAME)]);
     assert!(matches!(remove_team(&state, unused), Outcome::Removed(_)));
+    forked.unwrap().join().unwrap();
 }
 
 /// With the real /proc: a live process naming a snapshot as `--plugin-dir`.
@@ -740,7 +835,13 @@ fn an_account_in_use_is_skipped_and_reported() {
     ai_data(&state, &history(d.path()));
     let held = hold(&state.join("accounts/.work.lock"));
 
-    let report = rm(&state, unused);
+    let mut child = None;
+    let scan = || {
+        // A terminal another thread starts while the pass and the older window hold locks.
+        child = Some(child_paused_before_exec(FORK_PAUSE));
+        unused()
+    };
+    let report = rm(&state, scan);
     assert_eq!(report.failed, Vec::<String>::new());
     assert!(
         report
@@ -770,10 +871,16 @@ fn an_account_in_use_is_skipped_and_reported() {
 
     // Once the older window let go, a later pass takes the rest.
     drop(held);
+    let_go(&[
+        state.join("accounts/.work.lock"),
+        state.join("ai-accounts.lock"),
+        state.join("ai-account-state.lock"),
+    ]);
     let report = rm(&state, unused);
     assert_eq!(report.skipped, Vec::<(String, String)>::new());
     assert!(report.removed.contains(&ACCOUNTS.to_string()), "{report:?}");
     assert!(leftovers::found(&state).is_empty());
+    child.unwrap().join().unwrap();
 }
 
 /// An account folder a live process uses (its cwd or an open file) is skipped as well.
