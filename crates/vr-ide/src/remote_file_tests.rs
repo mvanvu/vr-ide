@@ -277,6 +277,25 @@ fn remote_file_open_never_waits_on_a_hung_link() {
     assert_eq!(crate::place_jobs::pending(&app), 0);
 }
 
+/// The "waiting for the server" line belongs to its job: shown while the job waits, gone once
+/// its answer is applied (it must not say "waiting" next to the opened file for its whole
+/// notice time).
+#[test]
+fn remote_file_waiting_notice_goes_with_its_applied_job() {
+    let (mut app, fx) = window(&[], &[("a.txt", b"late\n")]);
+    fx.handle.cut();
+    open(&mut app, &fx.local.join("a.txt"));
+    let waiting = |a: &App| notices(a).contains("waiting for the server");
+    assert!(waiting(&app), "{}", notices(&app));
+    fx.handle.heal();
+    assert!(
+        settle(&mut app, 10, |a| !a.docs.is_empty()),
+        "{}",
+        notices(&app)
+    );
+    assert!(!waiting(&app), "{}", notices(&app));
+}
+
 #[test]
 fn remote_file_late_answer_waits_for_an_open_dialog() {
     let (mut app, fx) = window(&[], &[("a.txt", b"late\n")]);
@@ -967,6 +986,17 @@ fn remote_file_two_saves_of_one_file_run_in_order_without_a_false_conflict() {
     fx.handle.heal();
     assert!(settle(&mut app, 10, |a| crate::place_jobs::pending(a) == 0));
     assert!(app.dialog.is_none(), "a false conflict: {}", notices(&app));
+    // The waiting and queued lines went with their jobs.
+    assert!(
+        !notices(&app).contains("waits for the earlier server call"),
+        "{}",
+        notices(&app)
+    );
+    assert!(
+        !notices(&app).contains("waiting for the server"),
+        "{}",
+        notices(&app)
+    );
     assert_eq!(fs::read(fx.remote.join("a.txt")).unwrap(), b"a\nb\nc\n");
     assert!(!app.active_doc().unwrap().is_modified());
 }

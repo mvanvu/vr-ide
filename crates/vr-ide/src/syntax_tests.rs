@@ -444,7 +444,15 @@ fn a_landed_parse_asks_the_event_loop_to_redraw() {
     let (_d, _p, mut app) = open("main.rs", RUST);
     draw(&mut app);
     assert!(app.syntax.wait(0, WAIT));
-    assert!(app.syntax.take_wake(), "notify did not fire");
+    // The worker raises the wake flag just after it publishes the spans `wait` saw: a test
+    // thread woken in between waits for the flag (bounded).
+    let deadline = std::time::Instant::now() + WAIT;
+    let mut woke = app.syntax.take_wake();
+    while !woke && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(1));
+        woke = app.syntax.take_wake();
+    }
+    assert!(woke, "notify did not fire");
     assert!(!app.syntax.take_wake(), "taken once");
 }
 
@@ -473,6 +481,8 @@ fn coloured_cells(app: &App, buf: &Buffer) -> usize {
 #[test]
 fn a_frame_cut_by_the_query_budget_asks_for_one_follow_up() {
     let (_d, _p, mut app) = open("dense.rs", &dense_rust());
+    // The uncut frames get a budget no loaded machine runs out of; the cut ones get none.
+    app.syntax.set_query_timeout(WAIT);
     let full = draw_settled(&mut app);
     let full_cells = coloured_cells(&app, &full);
     assert!(full_cells > 0);

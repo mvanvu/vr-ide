@@ -241,16 +241,26 @@ impl App {
         else {
             return;
         };
-        let result = match done {
+        // A server Add Folder or Open (`Some(replace)`) says its refusal as it does when the
+        // answer came in time (`answer_folder_picker`).
+        let (result, server_replace) = match done {
             JobDone::Add(r) => match server {
-                Some((place, replace)) => self.finish_server_add(place, r, replace).map(|_| ()),
-                None => self.finish_add(r).map(|_| ()),
+                Some((place, replace)) => (
+                    self.finish_server_add(place, r, replace).map(|_| ()),
+                    Some(replace),
+                ),
+                None => (self.finish_add(r).map(|_| ()), None),
             },
-            JobDone::Open(r) => self.finish_open(r),
-            JobDone::AddAll(r) => self.finish_add_all(r),
+            JobDone::Open(r) => (self.finish_open(r), None),
+            JobDone::AddAll(r) => (self.finish_add_all(r), None),
         };
         if let Err(e) = result {
-            self.warn(self.tf("ws.error", &[("error", &e.message(self.lang()))]));
+            let error = e.message(self.lang());
+            match server_replace {
+                Some(false) => self.error(self.tf("ws.add_folder_error", &[("error", &error)])),
+                Some(true) => self.error(self.tf("ws.add_failed", &[("error", &error)])),
+                None => self.warn(self.tf("ws.error", &[("error", &error)])),
+            }
         }
         self.dirty = true;
     }
@@ -303,8 +313,10 @@ impl App {
             return Some(Err(no_server(self, place)));
         };
         let target = path.to_path_buf();
+        // The name is a server's: its notices show it made safe (SEC-R10).
+        let shown = crate::ui::safe_text::sanitize(&path.display().to_string());
         let done = self.run_ws_job(
-            self.tf("ws.job_add_folder", &[("path", &path.display())]),
+            self.tf("ws.job_add_folder", &[("path", &shown)]),
             move || JobDone::Add(open_server_root(&fs, &target)),
         );
         let Some(done) = done else {
@@ -908,7 +920,7 @@ impl App {
             self.close_doc(i);
         }
         // Late answers are about files of the folder left: none lands in the new workspace.
-        self.place_jobs.clear();
+        crate::place_jobs::clear(self);
         self.workspace = ws;
         self.roots_changed();
         // Results of the old workspace that were not searched again over the new one.

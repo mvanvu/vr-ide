@@ -126,11 +126,13 @@ fn rows(app: &App) -> Vec<String> {
         .collect()
 }
 
-/// Lets watcher events (and late listings) in until `done` holds; false after `secs`.
+/// Lets watcher events (and late listings) and the late answers of place jobs in, as the event
+/// loop does, until `done` holds; false after `secs`.
 fn wait_for(app: &mut App, secs: u64, done: impl Fn(&App) -> bool) -> bool {
     let deadline = Instant::now() + Duration::from_secs(secs);
     loop {
         app.drain_fs_events();
+        crate::place_jobs::drain(app);
         if done(app) {
             return true;
         }
@@ -198,6 +200,20 @@ fn submit(app: &mut App, s: &str) {
     }
     typ(app, s);
     app.handle_key(key(KeyCode::Enter));
+    quiet(app);
+}
+
+/// After a command: waits until the place jobs it started were applied, so a server answer
+/// later than `place_jobs::JOB_WAIT` (a loaded machine) is applied as the event loop applies
+/// it instead of being checked before it came. An open dialog (a refusal under the prompt)
+/// ends the wait: no answer is applied under a dialog.
+fn quiet(app: &mut App) {
+    assert!(
+        wait_for(app, 20, |a| crate::place_jobs::pending(a) == 0
+            || a.dialog.is_some()),
+        "a place job never finished: {}",
+        notices(app)
+    );
 }
 
 fn confirm(app: &App) -> crate::ui::dialog::ConfirmDialog {
@@ -346,6 +362,7 @@ fn remote_explorer_operations_change_the_server_and_never_the_decoy() {
     app.run_command("explorer.copy", CmdArgs::None);
     select(&mut app, &w.join("made"));
     app.run_command("explorer.paste", CmdArgs::None);
+    quiet(&mut app);
     assert_eq!(
         fs::read(s.join("made/b.txt")).unwrap(),
         b"server a",
@@ -359,6 +376,7 @@ fn remote_explorer_operations_change_the_server_and_never_the_decoy() {
     app.run_command("explorer.cut", CmdArgs::None);
     select(&mut app, &w.join("made"));
     app.run_command("explorer.paste", CmdArgs::None);
+    quiet(&mut app);
     assert!(s.join("made/dir/keep.txt").is_file(), "{}", notices(&app));
     assert!(!s.join("dir").exists());
 
@@ -416,6 +434,7 @@ fn remote_explorer_delete_asks_delete_permanently_on_host_and_deletes_on_the_ser
     app.handle_key(key(KeyCode::Delete));
     app.handle_key(key(KeyCode::Left));
     app.handle_key(key(KeyCode::Enter));
+    quiet(&mut app);
     assert!(!fx.remote.join("gone.txt").exists(), "{}", notices(&app));
     assert!(!fx.remote.join("d").exists());
     assert!(fx.remote.join("stay.txt").exists());
