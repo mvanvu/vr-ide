@@ -563,3 +563,5 @@ Plan 02_plan-hotup.md rev 2 answers review_plan-hotup.md B1–B10/N1–N16. Each
 - 11:44 D-CI-2: CI on team/ci-fix replaces the local full-suite gate (local machine lacks sshd, under foreign load); merge to master only on a green CI run. Recommended reading of the approved 'merge + push after a green gate'.
 - 11:58 D-CI-3: master merge/push held — the local gate was not green and the push was refused; the user decides on return (options in the board notes).
 - 20:23 D-CI-4 (user): merge team/ci-fix into master and push without a green full local suite; master CI is the gate. Local: the 3 target fixes green; 3 parallel-only reds outside the branch's files → row PAR-RED.
+- 00:21 D-LT-1 (user): LT-SEARCH-SEL option (a) — select the real match when a late search-hit open lands on a still-active, untouched tab; otherwise leave the cursor as is.
+- 00:33 paused by the user (/ai-dev-team:pause --current)
