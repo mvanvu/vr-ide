@@ -15,6 +15,7 @@ use vr_core::place::At;
 use vr_fs::{LocalFs, Node, NodeKind, PlaceFs, PlaceKind, Tree, WorkspaceFs};
 
 use super::dialog::{DialogAction, reopen_with_error};
+use super::explorer_ssh::{SshRequest, SshRowKind, SshView};
 use super::registry::{CmdArgs, CmdResult, CommandSpec};
 use crate::app::{App, Focus};
 use crate::places::PlaceId;
@@ -144,14 +145,13 @@ pub struct Row {
     /// The place the row's path is on (plan ssh-ws §1): the same path in two sections is two
     /// rows of two places, never one.
     pub place: PlaceId,
-    /// The header row of an SSH section (`SSH: <target>` and its x button); its `path` names
-    /// no file.
+    /// A row of the SSH section that names no file (its header, add row, store error, a
+    /// connection that is not connected, a status line, a folder error): its `path` is a
+    /// NUL-marked name and file commands refuse it.
     pub header: bool,
-    /// A header whose place is disconnected: Enter or a click reconnects it.
-    pub offline: bool,
-    /// The line under a disconnected section's header that says so (a `header` row too, so
-    /// it is acted on as the header: Enter or a click reconnects; it has no x button).
-    pub status: bool,
+    /// The row's kind in the SSH section; also set on a connected connection's row, which
+    /// is its start folder's root (`header` is false there).
+    pub ssh: Option<SshRowKind>,
 }
 
 /// A workspace root as the explorer shows it.
@@ -214,7 +214,7 @@ impl std::fmt::Debug for SectionFs {
 }
 
 /// An SSH place of the window other than the one the window's own folders are on (plan
-/// ssh-ws §1/§2): a header row `SSH: <target>` with its x button, then its folders. Its tree
+/// ssh-ws §1/§2): its tree is listed under the connection's row of the SSH section. Its tree
 /// keeps its own expanded folders, listings and pending reads and lists only through its
 /// place's `PlaceFs`, so the same path on two places never shares state (SEC-S2).
 #[derive(Debug, Clone)]
@@ -227,34 +227,20 @@ pub struct Section {
     pub tree: Explorer,
 }
 
-impl Section {
-    fn header_row(&self) -> Row {
-        Row {
-            // No real entry has a NUL in its name, so this path never names a file.
-            path: PathBuf::from(format!("\u{0}ssh-{}", self.place.0)),
-            kind: NodeKind::Dir,
-            ignored: false,
-            depth: 0,
-            label: Some(self.title.clone()),
-            missing: false,
-            reading: false,
-            link: false,
-            place: self.place,
-            header: true,
-            offline: !self.live,
-            status: false,
-        }
-    }
-
-    /// The line under a disconnected section's header: the state, drawn translated.
-    fn status_row(&self) -> Row {
-        Row {
-            // No real entry has a NUL in its name, so this path never names a file.
-            path: PathBuf::from(format!("\u{0}ssh-{}-status", self.place.0)),
-            label: Some(String::new()),
-            status: true,
-            ..self.header_row()
-        }
+/// A row of the SSH section: a NUL-marked path names no file.
+fn ssh_row(path: String, depth: usize, place: PlaceId, label: String, kind: SshRowKind) -> Row {
+    Row {
+        path: PathBuf::from(format!("\u{0}ssh-{path}")),
+        kind: NodeKind::File,
+        ignored: false,
+        depth,
+        label: Some(label),
+        missing: false,
+        reading: false,
+        link: false,
+        place,
+        header: true,
+        ssh: Some(kind),
     }
 }
 
@@ -489,6 +475,13 @@ pub struct Explorer {
     pub watching: bool,
     /// The right-click menu while open (T23); it takes keys and clicks first.
     pub menu: Option<super::explorer_menu::Menu>,
+    /// The SSH section as the owner last set it (`None`: no section is drawn).
+    pub ssh: Option<SshView>,
+    /// What the SSH rows asked for since the owner last took them.
+    pub ssh_requests: Vec<SshRequest>,
+    /// Folders of a section whose listing failed: the reason (made visible) shown as an error
+    /// row under the open folder until it is read again.
+    list_errors: HashMap<PathBuf, String>,
 }
 
 impl Explorer {
@@ -539,6 +532,9 @@ impl Explorer {
             watched: HashSet::new(),
             watching: false,
             menu: None,
+            ssh: None,
+            ssh_requests: Vec::new(),
+            list_errors: HashMap::new(),
         }
     }
 
@@ -859,9 +855,20 @@ impl Explorer {
     /// A listing still on its way shows the folder open with a "reading…" row (no error):
     /// the late answer replaces it through the watcher ([`on_fs_event`]).
     pub fn expand(&mut self, dir: &Path) -> io::Result<()> {
+        self.list_errors.remove(dir);
         let nodes = match self.list(dir) {
             Ok(n) => n,
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                self.expanded.insert(dir.to_path_buf());
+                self.rebuild();
+                return Ok(());
+            }
+            Err(e) if self.section.is_some() && !self.is_root(dir) && !is_gone(&e) => {
+                // A server folder that cannot be read stays open with its reason on an error
+                // row; Enter or a click reads it again.
+                let reason = crate::ui::safe_text::sanitize(&e.to_string());
+                self.children.remove(dir);
+                self.list_errors.insert(dir.to_path_buf(), reason);
                 self.expanded.insert(dir.to_path_buf());
                 self.rebuild();
                 return Ok(());
@@ -882,9 +889,10 @@ impl Explorer {
 
     /// Collapses `dir` (never the only root); folders below it are read again when shown.
     pub fn collapse(&mut self, dir: &Path) {
-        if !self.is_multi() && dir == self.root() {
+        if self.section.is_none() && !self.is_multi() && dir == self.root() {
             return;
         }
+        self.list_errors.retain(|p, _| !p.starts_with(dir));
         self.expanded.retain(|p| !p.starts_with(dir));
         self.children.retain(|p, _| !p.starts_with(dir));
         self.pending.retain(|p| !p.starts_with(dir));
@@ -943,23 +951,13 @@ impl Explorer {
         self.rebuild();
     }
 
-    /// Flattens the expanded tree into rows, then each section's header and rows. The cursor
-    /// stays on its row (or near its old place when that row is gone); selected paths that
-    /// are gone are dropped.
+    /// Flattens the expanded tree into rows, then the SSH section. The cursor stays on its
+    /// row (or near its old place when that row is gone); selected paths that are gone are
+    /// dropped.
     pub fn rebuild(&mut self) {
         let keep = self.current().map(|r| (r.place, r.header, r.path.clone()));
         let mut rows = self.own_rows();
-        for s in &self.sections {
-            rows.push(s.header_row());
-            if s.live {
-                rows.extend(s.tree.own_rows());
-            } else {
-                // Disconnected: the state on its own line (it never fits beside the target),
-                // then the folders as names only (nothing was or is listed).
-                rows.push(s.status_row());
-                rows.extend(s.tree.own_rows().into_iter().filter(|r| r.depth == 0));
-            }
-        }
+        self.push_ssh_rows(&mut rows);
         let old = self.cursor;
         self.rows = rows;
         self.cursor = keep
@@ -973,12 +971,95 @@ impl Explorer {
         let shown: HashSet<&PathBuf> = self
             .rows
             .iter()
-            .filter(|r| r.place == sel && !r.header)
+            .filter(|r| r.place == sel && !r.header && r.ssh.is_none())
             .map(|r| &r.path)
             .collect();
         self.selected.retain(|p| shown.contains(p));
         if self.selected.is_empty() {
             self.sel_place = None;
+        }
+    }
+
+    /// The SSH section's rows: its header, then the add row, the store error or each saved
+    /// connection with its status line and, when connected, its tree (the first folder of the
+    /// section's tree is the connection's row itself). Trees of places no connection owns
+    /// are listed as plain folders.
+    fn push_ssh_rows(&self, rows: &mut Vec<Row>) {
+        let own = self.place;
+        let mut owned: HashSet<PlaceId> = HashSet::new();
+        if let Some(view) = &self.ssh {
+            rows.push(ssh_row(
+                "header".into(),
+                0,
+                own,
+                String::new(),
+                SshRowKind::Header,
+            ));
+            if view.store_refused.is_some() {
+                rows.push(ssh_row(
+                    "store".into(),
+                    1,
+                    own,
+                    String::new(),
+                    SshRowKind::StoreError,
+                ));
+            } else if view.conns.is_empty() {
+                rows.push(ssh_row(
+                    "add".into(),
+                    1,
+                    own,
+                    String::new(),
+                    SshRowKind::AddRow,
+                ));
+            }
+            for c in &view.conns {
+                let kind = SshRowKind::Connection(c.id);
+                let status = super::explorer_ssh::has_status(&c.state).then(|| {
+                    ssh_row(
+                        format!("{}-status", c.id),
+                        1,
+                        own,
+                        c.name.clone(),
+                        SshRowKind::Status(c.id),
+                    )
+                });
+                let tree = c
+                    .place
+                    .filter(|_| super::explorer_ssh::lists_tree(&c.state))
+                    .and_then(|p| self.section(p))
+                    .filter(|s| s.live);
+                if let Some(s) = tree {
+                    owned.insert(s.place);
+                    let mut srows = s.tree.own_rows().into_iter();
+                    let first = srows.next();
+                    match first {
+                        Some(mut r) => {
+                            r.label = Some(c.name.clone());
+                            r.missing = false;
+                            r.ssh = Some(kind);
+                            rows.push(r);
+                        }
+                        None => {
+                            rows.push(ssh_row(c.id.to_string(), 0, own, c.name.clone(), kind));
+                        }
+                    }
+                    rows.extend(status);
+                    rows.extend(srows);
+                } else {
+                    rows.push(ssh_row(c.id.to_string(), 0, own, c.name.clone(), kind));
+                    rows.extend(status);
+                }
+            }
+        }
+        for s in &self.sections {
+            if owned.contains(&s.place) {
+                continue;
+            }
+            if s.live {
+                rows.extend(s.tree.own_rows());
+            } else {
+                rows.extend(s.tree.own_rows().into_iter().filter(|r| r.depth == 0));
+            }
         }
     }
 
@@ -997,8 +1078,7 @@ impl Explorer {
                 link: false,
                 place: self.place,
                 header: false,
-                offline: false,
-                status: false,
+                ssh: None,
             });
             if self.expanded.contains(&root.path) {
                 self.push_children(&root.path, 1, &mut rows);
@@ -1023,9 +1103,21 @@ impl Explorer {
                     link: false,
                     place: self.place,
                     header: false,
-                    offline: false,
-                    status: false,
+                    ssh: None,
                 });
+            } else if let Some(reason) = self.list_errors.get(dir) {
+                let mut r = Row {
+                    path: dir.join("\u{0}error"),
+                    ..ssh_row(
+                        String::new(),
+                        depth,
+                        self.place,
+                        reason.clone(),
+                        SshRowKind::FolderError,
+                    )
+                };
+                r.place = self.place;
+                rows.push(r);
             }
             return;
         };
@@ -1043,8 +1135,7 @@ impl Explorer {
                 link,
                 place: self.place,
                 header: false,
-                offline: false,
-                status: false,
+                ssh: None,
             });
             if n.kind.is_expandable() && !link && self.expanded.contains(&n.path) {
                 self.push_children(&n.path, n.depth + 2, rows);
@@ -1200,6 +1291,7 @@ pub fn sync_places(app: &mut App) {
         if live != s.live {
             // What one connection listed is never shown for another (or for none).
             s.tree.children.clear();
+            s.tree.list_errors.clear();
             s.tree.pending.clear();
             s.tree.announced.clear();
             s.tree.owed.clear();
@@ -1289,7 +1381,11 @@ pub(crate) fn reveal_section(app: &mut App, place: PlaceId) {
     app.explorer.visible = true;
     ensure_loaded(app);
     let ex = &mut app.explorer;
-    let Some(header) = ex.rows.iter().position(|r| r.header && r.place == place) else {
+    let Some(header) = ex
+        .rows
+        .iter()
+        .position(|r| r.place == place && matches!(r.ssh, Some(SshRowKind::Connection(_))))
+    else {
         return;
     };
     ex.cursor = header;
@@ -1512,6 +1608,10 @@ fn move_cursor(app: &mut App, i: isize, extend: bool) {
     }
     let last = ex.rows.len() as isize - 1;
     let to = i.clamp(0, last) as usize;
+    // The SSH rows take no selection: the cursor moves and the selection is dropped.
+    let extend = extend
+        && ex.rows[to].ssh.is_none()
+        && ex.rows.get(ex.cursor).is_none_or(|r| r.ssh.is_none());
     if extend {
         let anchor = *ex.anchor.get_or_insert(ex.cursor);
         let (a, b) = (anchor.min(to), anchor.max(to));
@@ -1519,7 +1619,7 @@ fn move_cursor(app: &mut App, i: isize, extend: bool) {
         let place = ex.rows[to].place;
         ex.selected = ex.rows[a..=b]
             .iter()
-            .filter(|r| r.place == place && !r.header)
+            .filter(|r| r.place == place && !r.header && r.ssh.is_none())
             .map(|r| r.path.clone())
             .collect();
         ex.sel_place = Some(place);
@@ -1542,11 +1642,8 @@ fn activate(app: &mut App, to_editor: bool) {
     if row.reading {
         return;
     }
-    if row.header {
-        // Enter on a disconnected section's header reconnects that place.
-        if row.offline {
-            place_action(app, PlaceAction::Reconnect, row.place);
-        }
+    if row.header || row.ssh.is_some() {
+        // The SSH rows have their own Enter and click ([`ssh_enter`], [`ssh_click`]).
         return;
     }
     if row.link {
@@ -1703,39 +1800,149 @@ fn toggle_row(app: &mut App, row: &Row) {
     }
 }
 
-/// What a section header asks of its place.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum PlaceAction {
-    /// The x button: close the place (asking first when it has unsaved work).
-    Close,
-    /// Enter or a click on a disconnected header.
-    Reconnect,
+impl Explorer {
+    /// Sets the SSH section's content (`None`: no section); rows follow.
+    pub fn set_ssh(&mut self, view: Option<SshView>) {
+        if self.ssh != view {
+            self.ssh = view;
+            self.rebuild();
+        }
+    }
+
+    /// What the SSH rows asked for since the last call.
+    pub fn take_ssh_requests(&mut self) -> Vec<SshRequest> {
+        std::mem::take(&mut self.ssh_requests)
+    }
+
+    /// Lines the panel draws above the rows: the no-folder hint, when the SSH section is all
+    /// there is (spec S1-d).
+    pub fn hint_rows(&self) -> usize {
+        if self.roots.is_empty() && self.ssh.is_some() {
+            2
+        } else {
+            0
+        }
+    }
+
+    /// The row index drawn at screen line `y`; `None` on a hint line or above the panel.
+    pub fn row_at(&self, y: u16) -> Option<usize> {
+        let line = usize::from(y.checked_sub(self.area.y)?).checked_sub(self.hint_rows())?;
+        Some(self.drawn_top + line)
+    }
+
+    /// The saved connection `id` as the section shows it.
+    pub fn conn(
+        &self,
+        id: crate::ssh_conn::model::ConnId,
+    ) -> Option<&super::explorer_ssh::SshConn> {
+        self.ssh.as_ref()?.conns.iter().find(|c| c.id == id)
+    }
 }
 
-#[cfg(test)]
-thread_local! {
-    static PLACE_ACTIONS: std::cell::RefCell<Vec<(PlaceAction, PlaceId)>> =
-        const { std::cell::RefCell::new(Vec::new()) };
-}
-
-/// The header actions this thread asked for so far (tests).
-#[cfg(test)]
-pub(crate) fn place_actions() -> Vec<(PlaceAction, PlaceId)> {
-    PLACE_ACTIONS.with(|a| a.borrow().clone())
-}
-
-/// Runs a header action through the place lifecycle (plan ssh-ws §2): the x button closes
-/// the place, a disconnected header retries its link
-/// ([`crate::remote::lifecycle::retry_place`]). The decision is code's (USER-13); the
-/// lifecycle asks the user only when the place has unsaved work.
-fn place_action(app: &mut App, action: PlaceAction, place: PlaceId) {
-    #[cfg(test)]
-    PLACE_ACTIONS.with(|a| a.borrow_mut().push((action, place)));
-    match action {
-        PlaceAction::Close => crate::remote::lifecycle::close_place_asking(app, place),
-        PlaceAction::Reconnect => crate::remote::lifecycle::retry_place(app, place),
+/// Add Connection: a request for the add form; a refused store never takes it.
+fn ssh_add(app: &mut App) {
+    if app
+        .explorer
+        .ssh
+        .as_ref()
+        .is_some_and(|v| v.store_refused.is_some())
+    {
+        app.warn(app.t("ssh_conn.row_store_refused_add"));
+    } else {
+        app.explorer.ssh_requests.push(SshRequest::Add);
     }
     app.dirty = true;
+}
+
+fn ssh_do(
+    app: &mut App,
+    action: crate::ssh_conn::model::SshAction,
+    id: crate::ssh_conn::model::ConnId,
+) {
+    app.explorer.ssh_requests.push(SshRequest::Do(action, id));
+    app.dirty = true;
+}
+
+fn store_details(app: &mut App) {
+    if let Some(why) = app.explorer.ssh.as_ref().and_then(|v| v.store_refused) {
+        app.explorer
+            .ssh_requests
+            .push(SshRequest::StoreDetails(why));
+        app.dirty = true;
+    }
+}
+
+/// Reads the folder under a folder error row again.
+fn reread_folder(app: &mut App, row: &Row) {
+    if let Some(dir) = row.path.parent() {
+        expand_in(app, row.place, dir);
+    }
+}
+
+/// The screen cell of the cursor row (where a menu opened with Enter hangs).
+fn cursor_cell(app: &App) -> (u16, u16) {
+    let ex = &app.explorer;
+    let line = ex.cursor.saturating_sub(ex.drawn_top) + ex.hint_rows();
+    (ex.area.x + 2, ex.area.y + line as u16)
+}
+
+/// Enter on a row of the SSH section (USER-13: code picks the action from the state).
+fn ssh_enter(app: &mut App, row: &Row, kind: &SshRowKind) {
+    match kind {
+        SshRowKind::Header | SshRowKind::AddRow => ssh_add(app),
+        SshRowKind::StoreError => store_details(app),
+        SshRowKind::Connection(id) => {
+            let (col, line) = cursor_cell(app);
+            super::explorer_menu::open_ssh(app, *id, true, col, line);
+        }
+        SshRowKind::Status(id) => {
+            if let Some(c) = app.explorer.conn(*id) {
+                let action = super::explorer_ssh::plan(&c.state).enter;
+                ssh_do(app, action, *id);
+            }
+        }
+        SshRowKind::FolderError => reread_folder(app, row),
+    }
+}
+
+/// A left click at `column` on a row of the SSH section.
+fn ssh_click(app: &mut App, row: &Row, kind: &SshRowKind, column: u16) {
+    use super::explorer_ssh as es;
+    let area = app.explorer.area;
+    let off = usize::from(column.saturating_sub(area.x));
+    let room = usize::from(area.width.saturating_sub(1));
+    let lang = app.lang();
+    match kind {
+        SshRowKind::Header | SshRowKind::AddRow => ssh_add(app),
+        SshRowKind::StoreError => store_details(app),
+        SshRowKind::FolderError => reread_folder(app, row),
+        SshRowKind::Connection(id) => {
+            let Some(c) = app.explorer.conn(*id) else {
+                return;
+            };
+            if !row.header && es::lists_tree(&c.state) {
+                toggle_row(app, row);
+            } else if let Some(a) = es::plan(&c.state).click {
+                ssh_do(app, a, *id);
+            }
+        }
+        SshRowKind::Status(id) => {
+            let Some(c) = app.explorer.conn(*id) else {
+                return;
+            };
+            let plan = es::plan(&c.state);
+            let forms = es::status_forms(lang, &c.state);
+            let word = es::pick_status(&forms, 2, room).and_then(|(_, words)| {
+                words
+                    .into_iter()
+                    .find(|(a, b, _)| off >= *a && off < *b)
+                    .map(|(_, _, act)| act)
+            });
+            if let Some(a) = word.or(plan.click) {
+                ssh_do(app, a, *id);
+            }
+        }
+    }
 }
 
 /// A command that acts on the window's own folders only (Workspace: Remove Folder) on a row
@@ -1790,7 +1997,10 @@ pub fn handle_builtin_key(app: &mut App, key: &KeyEvent) -> bool {
                 Some(s) => s.tree.is_multi(),
                 None => app.explorer.is_multi(),
             };
-            if (row.depth > 0 || multi) && row.expandable() && app.explorer.is_expanded(&row) {
+            if (row.depth > 0 || multi || row.ssh.is_some())
+                && row.expandable()
+                && app.explorer.is_expanded(&row)
+            {
                 collapse_row(app, &row);
             } else if let Some(parent) = row.path.parent().filter(|_| !row.header)
                 && let Some(i) = app
@@ -1803,7 +2013,15 @@ pub fn handle_builtin_key(app: &mut App, key: &KeyEvent) -> bool {
             }
         }
         KeyCode::Enter if key.kind == KeyEventKind::Repeat => {}
-        KeyCode::Enter => activate(app, true),
+        KeyCode::Enter => {
+            if let Some(row) = app.explorer.current().cloned()
+                && let Some(kind) = row.ssh.clone()
+            {
+                ssh_enter(app, &row, &kind);
+            } else {
+                activate(app, true);
+            }
+        }
         KeyCode::Esc => app.focus = Focus::Editor,
         // Tab moves the focus on, as in the reading editor (T21).
         KeyCode::Tab if m.is_empty() => {
@@ -1832,16 +2050,16 @@ pub fn handle_mouse(app: &mut App, ev: &MouseEvent) {
     match ev.kind {
         MouseEventKind::Down(MouseButton::Right) => {
             app.focus = Focus::Explorer;
-            let i = app.explorer.drawn_top + usize::from(ev.row.saturating_sub(area.y));
+            let Some(i) = app.explorer.row_at(ev.row) else {
+                return;
+            };
             let in_selection = app
                 .explorer
                 .rows
                 .get(i)
                 .is_some_and(|r| app.explorer.is_selected(r));
-            if app.explorer.rows.get(i).is_some_and(|r| r.header) {
-                // A right press on a section header selects it and opens no menu
-                // ([`super::explorer_menu::open`] passes header rows by); its x and a click stay
-                // its actions.
+            if app.explorer.rows.get(i).is_some_and(|r| r.ssh.is_some()) {
+                // The SSH rows have their own menu (none on a store or folder error row).
                 move_cursor(app, i as isize, false);
                 super::explorer_menu::open(app, ev.column, ev.row);
                 app.dirty = true;
@@ -1863,17 +2081,27 @@ pub fn handle_mouse(app: &mut App, ev: &MouseEvent) {
         }
         MouseEventKind::Down(MouseButton::Left) => {
             app.focus = Focus::Explorer;
-            let i = app.explorer.drawn_top + usize::from(ev.row.saturating_sub(area.y));
-            if i >= app.explorer.rows.len() {
+            let Some(i) = app
+                .explorer
+                .row_at(ev.row)
+                .filter(|&i| i < app.explorer.rows.len())
+            else {
                 return;
-            }
+            };
             app.explorer.follow_cursor = true;
-            if let Some(row) = app.explorer.rows.get(i).filter(|r| r.header).cloned() {
+            if let Some(row) = app
+                .explorer
+                .rows
+                .get(i)
+                .filter(|r| r.ssh.is_some())
+                .cloned()
+            {
                 move_cursor(app, i as isize, false);
-                if !row.status && on_close_button(area, ev.column) {
-                    place_action(app, PlaceAction::Close, row.place);
-                } else if row.offline {
-                    place_action(app, PlaceAction::Reconnect, row.place);
+                let plain = !ev
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::SHIFT);
+                if plain && let Some(kind) = row.ssh.clone() {
+                    ssh_click(app, &row, &kind, ev.column);
                 }
                 app.dirty = true;
                 return;
@@ -1922,12 +2150,6 @@ pub fn handle_mouse(app: &mut App, ev: &MouseEvent) {
         _ => {}
     }
     app.dirty = true;
-}
-
-/// A click at `column` hits a section header's x button (the cell drawn and one on each
-/// side, so a slightly missed click still closes).
-fn on_close_button(area: Rect, column: u16) -> bool {
-    crate::ui::explorer::close_x(area).is_some_and(|x| column + 1 >= x && column <= x + 1)
 }
 
 /// Ignore rules changed: files that were filtered out may be listed now.
@@ -2318,8 +2540,8 @@ fn op_fs(app: &App, place: PlaceId) -> Result<OpFs, String> {
     }
     app.places.fs(place).map(OpFs::Place).ok_or_else(|| {
         app.tf(
-            "explorer.place_offline",
-            &[("place", &place_name(app, place))],
+            "ssh_conn.not_connected_row",
+            &[("name", &place_name(app, place))],
         )
     })
 }
@@ -2328,6 +2550,18 @@ fn op_fs(app: &App, place: PlaceId) -> Result<OpFs, String> {
 /// while its place is live, never on its header (no folder). Otherwise one notice names the
 /// place and nothing is read or written.
 fn usable(app: &mut App, place: PlaceId, header: bool) -> bool {
+    if header {
+        // A row of the SSH section names no file: one notice, nothing is read or written.
+        let msg = match app.explorer.current().map(|r| (&r.ssh, r.label.clone())) {
+            Some((Some(SshRowKind::Connection(_) | SshRowKind::Status(_)), Some(name))) => {
+                let name = crate::ui::safe_text::sanitize(&name);
+                app.tf("ssh_conn.not_connected_row", &[("name", &name)])
+            }
+            _ => app.t("ssh_conn.on_section_row").to_string(),
+        };
+        app.warn(msg);
+        return false;
+    }
     if place == app.explorer.place {
         return true;
     }
@@ -2335,11 +2569,7 @@ fn usable(app: &mut App, place: PlaceId, header: bool) -> bool {
         app.explorer.section(place).is_some_and(|s| s.live) && app.places.fs(place).is_some();
     let name = place_name(app, place);
     if !live {
-        app.warn(app.tf("explorer.place_offline", &[("place", &name)]));
-        return false;
-    }
-    if header {
-        app.warn(app.tf("explorer.on_header", &[("place", &name)]));
+        app.warn(app.tf("ssh_conn.not_connected_row", &[("name", &name)]));
         return false;
     }
     true

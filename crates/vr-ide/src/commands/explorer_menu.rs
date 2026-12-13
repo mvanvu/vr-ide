@@ -7,8 +7,10 @@ use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, MouseButton, MouseEvent,
 use ratatui::layout::Rect;
 use ratatui::text::Span;
 
+use super::explorer_ssh::{SshRequest, SshRowKind};
 use super::registry::CmdArgs;
 use crate::app::App;
+use crate::ssh_conn::model::{ConnId, SshAction};
 
 /// Label and command of each item, in menu order.
 const ITEMS: [(&str, &str); 6] = [
@@ -33,10 +35,21 @@ pub const REMOVE_ROOT: &str = "Remove Folder from Workspace";
 /// Cells between the longest label and the key column.
 const KEY_GAP: u16 = 3;
 
+/// What an item does when chosen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MenuAction {
+    /// Runs the `explorer.*` (or workspace) command its key runs.
+    Command(&'static str),
+    /// An action of a saved connection: a request to the owner of the SSH section.
+    Ssh(SshAction, ConnId),
+    /// Add Connection: a request for the add form.
+    AddConnection,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Item {
     pub label: &'static str,
-    pub command: &'static str,
+    pub action: MenuAction,
     /// The command's key as the keymap has it (empty when unbound).
     pub key: String,
     /// False: drawn dimmed, skipped by the arrows, a click does nothing.
@@ -134,10 +147,17 @@ fn screen(app: &App) -> Rect {
 /// caller selected them). Actions the target refuses are dimmed: the root row is never
 /// renamed, copied, cut or deleted; Paste needs something copied or cut.
 pub fn open(app: &mut App, column: u16, row: u16) {
-    let ex = &app.explorer;
-    if ex.current().is_some_and(|r| r.header) {
+    if let Some(kind) = app.explorer.current().and_then(|r| r.ssh.clone()) {
+        match kind {
+            SshRowKind::Header | SshRowKind::AddRow => open_add(app, column, row),
+            SshRowKind::Connection(id) | SshRowKind::Status(id) => {
+                open_ssh(app, id, false, column, row);
+            }
+            SshRowKind::StoreError | SshRowKind::FolderError => {}
+        }
         return;
     }
+    let ex = &app.explorer;
     // Every file command acts on the row's own place; the rows of a disconnected section
     // (its folder names only) take none, so they are dimmed there.
     let row_place = ex.cursor_place();
@@ -154,7 +174,7 @@ pub fn open(app: &mut App, column: u16, row: u16) {
         .iter()
         .map(|&(label, command)| Item {
             label,
-            command,
+            action: MenuAction::Command(command),
             key: app.display_key(command).unwrap_or_default(),
             enabled: match command {
                 "explorer.new" => live,
@@ -170,7 +190,7 @@ pub fn open(app: &mut App, column: u16, row: u16) {
         for (label, command) in FOLDER_ITEMS {
             items.push(Item {
                 label,
-                command,
+                action: MenuAction::Command(command),
                 key: app.display_key(command).unwrap_or_default(),
                 // Replace in Folder is local only for now (place table): dimmed on a server
                 // folder (a row of an SSH section).
@@ -181,7 +201,7 @@ pub fn open(app: &mut App, column: u16, row: u16) {
     if remove_root {
         items.push(Item {
             label: REMOVE_ROOT,
-            command: "workspace.remove_folder",
+            action: MenuAction::Command("workspace.remove_folder"),
             key: app
                 .display_key("workspace.remove_folder")
                 .unwrap_or_default(),
@@ -221,9 +241,16 @@ fn choose(app: &mut App, i: usize) {
     if !item.enabled {
         return;
     }
-    let command = item.command;
+    let action = item.action;
     close(app);
-    app.run_command(command, CmdArgs::None);
+    match action {
+        MenuAction::Command(command) => {
+            app.run_command(command, CmdArgs::None);
+        }
+        MenuAction::Ssh(a, id) => app.explorer.ssh_requests.push(SshRequest::Do(a, id)),
+        MenuAction::AddConnection => app.explorer.ssh_requests.push(SshRequest::Add),
+    }
+    app.dirty = true;
 }
 
 /// Keys while the menu is open: Up/Down/Home/End move over the enabled items, Enter runs
@@ -298,4 +325,79 @@ pub fn handle_mouse(app: &mut App, ev: &MouseEvent) -> bool {
         _ => {}
     }
     true
+}
+
+/// The menu of the SSH header and the add row: Add Connection… (dimmed while the store file
+/// is refused).
+fn open_add(app: &mut App, column: u16, row: u16) {
+    let refused = app
+        .explorer
+        .ssh
+        .as_ref()
+        .is_some_and(|v| v.store_refused.is_some());
+    let items = vec![Item {
+        label: app.t("ssh_conn.menu_add"),
+        action: MenuAction::AddConnection,
+        key: String::new(),
+        enabled: !refused,
+    }];
+    show(app, items, column, row);
+}
+
+/// The menu of a saved connection's row (fixed order, UI spec S1): the state's main action,
+/// New Terminal when connected, Edit…, Details… in an error state, Remove…. `enter`: opened
+/// with Enter, so the item Enter highlights for the state is the selected one.
+pub fn open_ssh(app: &mut App, id: ConnId, enter: bool, column: u16, row: u16) {
+    use super::explorer_ssh::plan;
+    let Some(state) = app
+        .explorer
+        .ssh
+        .as_ref()
+        .and_then(|v| v.conns.iter().find(|c| c.id == id))
+        .map(|c| c.state.clone())
+    else {
+        return;
+    };
+    let p = plan(&state);
+    let connected = matches!(state, crate::ssh_conn::model::ConnState::Connected { .. });
+    let item = |label: &'static str, a: SshAction, enabled: bool| Item {
+        label,
+        action: MenuAction::Ssh(a, id),
+        key: String::new(),
+        enabled,
+    };
+    let first_label = match p.first {
+        SshAction::Stop => app.t("ssh_conn.menu_stop"),
+        SshAction::Disconnect => app.t("ssh_conn.menu_disconnect"),
+        SshAction::Retry => app.t("ssh_conn.menu_retry"),
+        _ => app.t("ssh_conn.menu_connect"),
+    };
+    let mut items = vec![
+        item(first_label, p.first, p.first_enabled),
+        item(
+            app.t("ssh_conn.menu_new_terminal"),
+            SshAction::NewTerminal,
+            connected,
+        ),
+        item(app.t("ssh_conn.menu_edit"), SshAction::Edit, true),
+    ];
+    if p.details {
+        items.push(item(
+            app.t("ssh_conn.menu_details"),
+            SshAction::Details,
+            true,
+        ));
+    }
+    items.push(item(app.t("ssh_conn.menu_remove"), SshAction::Remove, true));
+    let wanted = enter.then(|| {
+        items
+            .iter()
+            .position(|i| i.enabled && i.action == MenuAction::Ssh(p.enter, id))
+    });
+    show(app, items, column, row);
+    if let Some(Some(i)) = wanted
+        && let Some(m) = &mut app.explorer.menu
+    {
+        m.selected = i;
+    }
 }

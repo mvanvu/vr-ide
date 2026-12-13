@@ -1880,6 +1880,7 @@ fn explorer_names_take_their_kind_colour() {
 
 // ---- S3: one section per place (plan ssh-ws §1/§2, AC-S1/S3/S5/S6, SEC-S2/S8) --------------
 
+use crate::commands::explorer_ssh::SshRowKind;
 use crate::places::{Live, PlaceId, SshState, SshWorkspace};
 use crate::remote_explorer_tests::snapshot as tree_of;
 
@@ -1945,6 +1946,37 @@ fn two_places(target: &str, host: &str) -> TwoPlaces {
 }
 
 /// Rows as "<place> <indent><name>" ("L" for the window's own, "S<n>" for SSH place n).
+/// Shows the SSH section the way the registry will: one connection per section, connected
+/// while its place is live, offline otherwise (a test fake of the owner's view).
+fn show_ssh(app: &mut App) {
+    use crate::ssh_conn::model::{ConnId, ConnState, Fail};
+    let conns = app
+        .explorer
+        .sections
+        .iter()
+        .map(|s| crate::commands::explorer_ssh::SshConn {
+            id: ConnId([s.place.0 as u8; 16]),
+            name: s.title.clone(),
+            user: None,
+            host: String::new(),
+            state: if s.live {
+                ConnState::Connected { place: s.place }
+            } else {
+                ConnState::Failed {
+                    fail: Fail::Offline,
+                    details: None,
+                }
+            },
+            place: Some(s.place),
+        })
+        .collect();
+    app.explorer
+        .set_ssh(Some(crate::commands::explorer_ssh::SshView {
+            store_refused: None,
+            conns,
+        }));
+}
+
 fn placed_rows(app: &App) -> Vec<String> {
     app.explorer
         .rows
@@ -1994,7 +2026,6 @@ fn same_path_two_sections_separate_state() {
             "L w",
             "L   src",
             "L   local-only.txt",
-            &format!("S{} SSH: bob@devbox", ssh.0),
             &format!("S{} w", ssh.0),
             &format!("S{}   src", ssh.0),
             &format!("S{}   server-only.txt", ssh.0),
@@ -2035,12 +2066,22 @@ fn same_path_two_sections_separate_state() {
             .is_selected(row_of(app, PlaceId::LOCAL, &w.join("src")))
     );
     assert!(!app.explorer.is_selected(row_of(app, ssh, &w.join("src"))));
-    // Shift+Down across the header keeps only the rows of the place the cursor lands on.
+    // Shift+Down onto the SSH rows is refused: no selection is made there.
+    show_ssh(app);
     let header = app.explorer.rows.iter().position(|r| r.header).unwrap();
-    // A plain Down onto the last row above the header drops the old selection and anchor.
     app.explorer.cursor = header - 2;
     app.handle_key(key(KeyCode::Down));
     app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::SHIFT));
+    app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::SHIFT));
+    assert!(app.explorer.selected.is_empty());
+    assert_eq!(app.explorer.sel_place, None);
+    // Among the section's own files the selection is on that place.
+    app.explorer.cursor = app
+        .explorer
+        .rows
+        .iter()
+        .position(|r| r.place == ssh && r.ssh.is_none())
+        .unwrap();
     app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::SHIFT));
     assert_eq!(app.explorer.sel_place, Some(ssh));
     assert!(
@@ -2117,13 +2158,15 @@ fn paste_across_places_refused() {
     // Two SSH places: one host's paths never go to the other either.
     let other = app.places.test_add("alice@other");
     explorer::sync_places(app);
-    let header = app
+    show_ssh(app);
+    let id = crate::ssh_conn::model::ConnId([other.0 as u8; 16]);
+    let row = app
         .explorer
         .rows
         .iter()
-        .position(|r| r.header && r.place == other)
+        .position(|r| r.ssh == Some(SshRowKind::Connection(id)))
         .unwrap();
-    app.explorer.cursor = header;
+    app.explorer.cursor = row;
     app.run_command("explorer.paste", crate::commands::CmdArgs::None);
     assert_eq!(only_notice(app), [refused]);
     // Nothing was read or written anywhere: both trees as they were.
@@ -2146,11 +2189,12 @@ fn section_header_validated_target_only() {
     );
     app.places.insert(ws).unwrap();
     explorer::sync_places(app);
+    show_ssh(app);
     let titles: Vec<String> = app
         .explorer
         .rows
         .iter()
-        .filter(|r| r.header && !r.status)
+        .filter(|r| matches!(r.ssh, Some(SshRowKind::Connection(_))))
         .map(|r| r.name())
         .collect();
     assert_eq!(
@@ -2172,7 +2216,7 @@ fn section_header_validated_target_only() {
     assert!(text.contains("SSH: bob@devbox"), "{text}");
     // Disconnected: the title as it is, the state on the line under it.
     assert!(text.contains("SSH: (ssh)"), "{text}");
-    assert!(text.contains(app.t("explorer.disconnected")), "{text}");
+    assert!(text.contains(app.t("ssh_conn.row_offline")), "{text}");
     for word in ["HOST", "evil", "\u{202e}", "\u{1b}"] {
         assert!(!text.contains(word), "{word:?} drawn: {text}");
     }
@@ -2188,7 +2232,7 @@ fn section_header_validated_target_only() {
 }
 
 #[test]
-fn section_header_x_closes_and_enter_retries_its_place() {
+fn disconnected_connection_row_lists_names_only_and_takes_no_file_command() {
     let (_d, mut app) = project();
     let id = app.places.test_add("bob@devbox");
     let p = PathBuf::from("/nonexistent-s3/home/bob/p");
@@ -2199,17 +2243,18 @@ fn section_header_x_closes_and_enter_retries_its_place() {
         s.missing.push(gone.clone());
     }
     explorer::sync_places(&mut app);
-    // AC-S5: disconnected: the state line, its folders by name only, the missing one marked;
-    // nothing read.
+    show_ssh(&mut app);
+    // AC-S5: disconnected: the connection row and its state line, the folders by name only,
+    // the missing one marked; nothing read.
     let tail: Vec<String> = placed_rows(&app)
         .into_iter()
-        .skip_while(|r| !r.contains("SSH:"))
+        .skip_while(|r| !r.contains("SSH"))
         .collect();
     assert_eq!(
         tail,
         [
-            format!("S{} SSH: bob@devbox", id.0),
-            format!("S{} ", id.0),
+            "L SSH: bob@devbox".to_string(),
+            "L   SSH: bob@devbox".to_string(),
             format!("S{} p", id.0),
             format!("S{} gone", id.0)
         ]
@@ -2217,115 +2262,54 @@ fn section_header_x_closes_and_enter_retries_its_place() {
     let sec = app.explorer.section(id).unwrap();
     assert!(!sec.live && sec.tree.children.is_empty() && !sec.tree.is_loaded());
     assert!(row_of(&app, id, &gone).missing);
-    let header = app.explorer.rows.iter().position(|r| r.header).unwrap();
-    assert!(app.explorer.rows[header].offline);
     // Opening a folder of a disconnected place reads nothing.
     app.focus = Focus::Explorer;
     cursor_to(&mut app, id, &p);
     app.handle_key(key(KeyCode::Enter));
     assert!(app.explorer.section(id).unwrap().tree.children.is_empty());
-
-    let before = explorer::place_actions().len();
-    // Enter on the header retries its link; the window's own place is never the one acted on.
-    // A place without a connection has no link to retry: one notice says so and nothing
-    // connects (the fake ssh backend counts every plan and connect).
-    let fake = crate::remote_connect_tests::Fake::new(true, Vec::new());
-    app.remote_ui.backend = fake.clone();
-    let nothing_connects = |what: &str| {
-        let plans = fake.plans.load(std::sync::atomic::Ordering::Relaxed);
-        assert_eq!(plans, 0, "{what} plans no link");
-        assert!(
-            fake.connects.lock().unwrap().is_empty(),
-            "{what} connects nothing"
+    // The connection row and its state line take no file command: one notice each names the
+    // connection, nothing is read.
+    for row in [
+        app.explorer
+            .rows
+            .iter()
+            .position(|r| matches!(r.ssh, Some(SshRowKind::Connection(_))))
+            .unwrap(),
+        app.explorer
+            .rows
+            .iter()
+            .position(|r| matches!(r.ssh, Some(SshRowKind::Status(_))))
+            .unwrap(),
+    ] {
+        app.explorer.cursor = row;
+        app.notices.clear();
+        app.run_command("explorer.delete", crate::commands::CmdArgs::None);
+        app.run_command("explorer.rename", crate::commands::CmdArgs::None);
+        let n: Vec<String> = app.notices.iter().map(|n| n.text.clone()).collect();
+        let off = app.tf(
+            "ssh_conn.not_connected_row",
+            &[("name", &"SSH: bob@devbox")],
         );
-    };
-    app.explorer.cursor = header;
-    app.notices.clear();
-    app.handle_key(key(KeyCode::Enter));
-    nothing_connects("Enter on the header");
-    let not_remote = app.t("rleave.not_remote").to_string();
-    assert!(app.notices.iter().any(|n| n.text == not_remote));
-    // A click on the title retries too, and so does the state line under it, wherever it is
-    // clicked (it has no x): the same notice each time, and nothing connects.
-    draw(&mut app, 80, 24);
-    let a = app.explorer.area;
-    let y = a.y + (header - app.explorer.top) as u16;
-    let x = crate::ui::explorer::close_x(a).unwrap();
-    let click = |app: &mut App, column: u16, row: u16| {
-        app.handle_mouse(crossterm::event::MouseEvent {
-            kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
-            column,
-            row,
-            modifiers: KeyModifiers::NONE,
-        });
-    };
-    app.notices.clear();
-    click(&mut app, a.x + 2, y);
-    click(&mut app, x, y + 1);
-    let retried = (app.notices.iter())
-        .filter(|n| n.text == not_remote)
-        .count();
-    assert_eq!(retried, 2, "each click retries");
-    nothing_connects("a click");
-    assert!(app.explorer.rows[header + 1].status);
-    // A disconnected place takes no file command: one notice each names it, nothing is read.
-    app.explorer.cursor = header;
-    app.notices.clear();
-    app.run_command("explorer.delete", crate::commands::CmdArgs::None);
-    app.run_command("explorer.rename", crate::commands::CmdArgs::None);
-    let n: Vec<String> = app.notices.iter().map(|n| n.text.clone()).collect();
-    let offline = app.tf("explorer.place_offline", &[("place", &"SSH: bob@devbox")]);
-    assert_eq!(n, [offline.clone(), offline]);
-    assert!(app.dialog.is_none());
-    // The x closes the place (S10b): nothing of it is open, so nothing is asked; its section
-    // goes and one notice names it.
-    let target = crate::remote::host(&app, id);
-    app.notices.clear();
-    click(&mut app, x, y);
-    use explorer::PlaceAction::{Close, Reconnect};
-    assert_eq!(
-        explorer::place_actions()[before..],
-        [
-            (Reconnect, id),
-            (Reconnect, id),
-            (Reconnect, id),
-            (Close, id)
-        ]
-    );
-    assert!(app.dialog.is_none());
-    assert!(app.places.ssh(id).is_none(), "the place is closed");
-    assert!(app.explorer.section(id).is_none(), "its section is gone");
-    let n: Vec<String> = app.notices.iter().map(|n| n.text.clone()).collect();
-    let closed = app.tf("rleave.closed", &[("target", &target)]);
-    assert!(n.contains(&closed), "{n:?}");
+        assert_eq!(n, [off.clone(), off]);
+        assert!(app.dialog.is_none());
+    }
 }
 
 #[test]
-fn live_section_clicks_on_its_title_do_not_reconnect_and_its_rows_take_file_commands_there() {
+fn live_section_rows_take_file_commands_there() {
     let mut t = two_places("bob@devbox", "devbox");
     let (app, ssh, w) = (&mut t.app, t.ssh, t.local.clone());
     let server_before = tree_of(&t.server);
     draw(app, 80, 24);
-    let before = explorer::place_actions().len();
+    show_ssh(app);
+    draw(app, 80, 24);
     let header = app.explorer.rows.iter().position(|r| r.header).unwrap();
     let a = app.explorer.area;
-    app.handle_mouse(crossterm::event::MouseEvent {
-        kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
-        column: a.x + 2,
-        row: a.y + (header - app.explorer.top) as u16,
-        modifiers: KeyModifiers::NONE,
-    });
-    assert_eq!(
-        explorer::place_actions().len(),
-        before,
-        "a live title click does nothing"
-    );
-    // The header of a live place is no folder: a file command there names it and does nothing.
+    // The SSH header is no folder: a file command there says so and does nothing.
     app.explorer.cursor = header;
     app.notices.clear();
     app.run_command("explorer.rename", crate::commands::CmdArgs::None);
-    let on_header = app.tf("explorer.on_header", &[("place", &"SSH: bob@devbox")]);
-    assert_eq!(notice_texts(app), [on_header]);
+    assert_eq!(notice_texts(app), [app.t("ssh_conn.on_section_row")]);
     assert!(app.dialog.is_none());
     // A file command on a row of the section opens its dialog fixed to that row's place;
     // nothing is read or written before it is answered.
@@ -2389,7 +2373,10 @@ fn live_section_clicks_on_its_title_do_not_reconnect_and_its_rows_take_file_comm
         .items
         .iter()
         .filter(|i| i.enabled)
-        .map(|i| i.command)
+        .filter_map(|i| match i.action {
+            crate::commands::explorer_menu::MenuAction::Command(c) => Some(c),
+            _ => None,
+        })
         .collect();
     for cmd in [
         "explorer.new",
@@ -2519,7 +2506,7 @@ fn missing_section_folder_never_read_on_enter_click_or_reconnect() {
 }
 
 #[test]
-fn disconnected_section_state_line_shows_at_both_sizes_and_reads_in_light() {
+fn offline_connection_row_and_state_line_show_at_both_sizes_and_read_in_light() {
     use crate::theme::Theme;
     use ratatui::style::{Color, Modifier};
     for (w, h) in [(120, 40), (80, 24)] {
@@ -2527,17 +2514,22 @@ fn disconnected_section_state_line_shows_at_both_sizes_and_reads_in_light() {
         let app = &mut t.app;
         let id = app.places.test_add("alice@build-01");
         explorer::sync_places(app);
-        let state = app.t("explorer.disconnected").to_string();
-        // How to reconnect fits the default panels in its short form (120x40: 29 columns;
-        // 80x24: 19, with the state's short word).
-        let word = if w == 120 {
-            state.clone()
-        } else {
-            app.t("explorer.disconnected_short").to_string()
-        };
-        let short = format!("{word} · {}", app.t("explorer.reconnect_short"));
+        show_ssh(app);
+        let want = format!(
+            "{} · {}",
+            app.t("ssh_conn.row_offline"),
+            app.t("ssh_conn.act_retry")
+        );
         app.focus = Focus::Editor;
-        let status = app.explorer.rows.iter().position(|r| r.status).unwrap();
+        let cid = crate::ssh_conn::model::ConnId([id.0 as u8; 16]);
+        let conn = app
+            .explorer
+            .rows
+            .iter()
+            .position(|r| r.ssh == Some(SshRowKind::Connection(cid)))
+            .unwrap();
+        let status = conn + 1;
+        assert_eq!(app.explorer.rows[status].ssh, Some(SshRowKind::Status(cid)));
         for (name, theme, on_cursor) in [
             ("dark", Theme::dark(), false),
             ("light", Theme::light(), false),
@@ -2551,34 +2543,29 @@ fn disconnected_section_state_line_shows_at_both_sizes_and_reads_in_light() {
                 .unwrap();
             let buf = term.backend().buffer().clone();
             let a = app.explorer.area;
-            let header = app
-                .explorer
-                .rows
-                .iter()
-                .position(|r| r.place == id && r.header)
-                .unwrap();
-            let y = a.y + (header - app.explorer.top) as u16;
+            let y = a.y + (conn - app.explorer.top) as u16;
             let line = |y: u16| -> String {
                 (a.x..a.x + a.width - 1)
                     .map(|x| buf[(x, y)].symbol())
                     .collect()
             };
             let at = format!("{name} {w}x{h} cursor={on_cursor}");
-            // The header keeps the target (cut to the panel), drawn as text: the theme's text
-            // colour, bold.
-            assert!(line(y).starts_with("SSH: alice@b"), "{at}: {:?}", line(y));
-            let title = &buf[(a.x, y)];
-            assert_eq!(title.fg, theme.text.fg.unwrap_or(Color::Reset), "{at}");
-            assert!(title.modifier.contains(Modifier::BOLD), "{at}");
-            // The state and how to reconnect, on its own line under it, whole.
-            assert_eq!(line(y + 1).trim(), short, "{at}");
+            // The row: chevron, the state's glyph and the name (cut to the panel), bold.
+            assert!(
+                line(y).starts_with("▸ ! SSH: alice@b"),
+                "{at}: {:?}",
+                line(y)
+            );
+            assert!(buf[(a.x + 4, y)].modifier.contains(Modifier::BOLD), "{at}");
+            // The state and its action, on its own line under it, whole.
+            assert_eq!(line(y + 1).trim(), want, "{at}");
             let x = a.x + (line(y + 1).len() - line(y + 1).trim_start().len()) as u16;
             let cell = &buf[(x, y + 1)];
             if on_cursor {
                 assert_eq!(cell.fg, theme.text.fg.unwrap_or(Color::Reset), "{at}");
                 assert_eq!(Some(cell.bg), theme.selection.bg, "{at}");
             } else {
-                assert_eq!(Some(cell.fg), theme.warning.fg, "{at}");
+                assert_eq!(Some(cell.fg), theme.error.fg, "{at}");
             }
             // Readable on the light window's background and on its selection (≥ 4.5:1).
             if name == "light" {
@@ -2590,7 +2577,6 @@ fn disconnected_section_state_line_shows_at_both_sizes_and_reads_in_light() {
         }
     }
 }
-
 #[test]
 fn section_file_click_and_enter_open_the_servers_file_in_its_place() {
     let mut t = two_places("bob@devbox", "devbox");
@@ -2873,4 +2859,560 @@ fn gitignored_env_files_show_by_default_and_toggle_hides_them() {
     let shown = rows(&app);
     assert!(!shown.contains(&"  .env.staging".to_string()), "{shown:?}");
     assert!(shown.contains(&"  .env.example".to_string()), "{shown:?}");
+}
+
+mod ssh_rows {
+    use super::*;
+    use crate::commands::explorer_menu::MenuAction;
+    use crate::commands::explorer_ssh::{
+        self as es, SshConn, SshRequest, SshView, pick_status, plan, row_layout, status_forms,
+    };
+    use crate::i18n::Lang;
+    use crate::ssh_conn::model::{
+        Busy, ConnId, ConnState, Fail, Rejected, SecretKind, SshAction::*,
+    };
+    use crate::ssh_conn::store::Refused;
+
+    fn cid(n: u8) -> ConnId {
+        ConnId([n; 16])
+    }
+
+    fn conn(n: u8, name: &str, state: ConnState) -> SshConn {
+        SshConn {
+            id: cid(n),
+            name: name.into(),
+            user: Some("deploy".into()),
+            host: "host.example".into(),
+            state,
+            place: None,
+        }
+    }
+
+    fn failed(fail: Fail) -> ConnState {
+        ConnState::Failed {
+            fail,
+            details: None,
+        }
+    }
+
+    fn with_view(conns: Vec<SshConn>, refused: Option<Refused>) -> (tempfile::TempDir, App) {
+        let (d, mut app) = project();
+        app.explorer.set_ssh(Some(SshView {
+            store_refused: refused,
+            conns,
+        }));
+        app.focus = Focus::Explorer;
+        draw(&mut app, 80, 24);
+        (d, app)
+    }
+
+    fn row_of_kind(app: &App, kind: SshRowKind) -> usize {
+        app.explorer
+            .rows
+            .iter()
+            .position(|r| r.ssh.as_ref() == Some(&kind))
+            .unwrap_or_else(|| panic!("no {kind:?}"))
+    }
+
+    fn click_at(app: &mut App, i: usize, dx: u16) {
+        let a = app.explorer.area;
+        app.handle_mouse(crossterm::event::MouseEvent {
+            kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+            column: a.x + dx,
+            row: a.y + (i - app.explorer.top) as u16,
+            modifiers: KeyModifiers::NONE,
+        });
+    }
+
+    #[test]
+    fn plan_table_matches_the_states() {
+        let p = |s: &ConnState| {
+            let p = plan(s);
+            (p.click, p.enter, p.first, p.first_enabled)
+        };
+        assert_eq!(p(&ConnState::Idle), (Some(Connect), Connect, Connect, true));
+        assert_eq!(
+            p(&ConnState::Busy(Busy::Connecting)),
+            (None, Stop, Stop, true)
+        );
+        let up = ConnState::Connected {
+            place: vr_core::place::PlaceId::LOCAL,
+        };
+        assert_eq!(p(&up), (None, NewTerminal, Disconnect, true));
+        assert_eq!(p(&failed(Fail::Offline)), (Some(Retry), Retry, Retry, true));
+        let rej = failed(Fail::Rejected(Rejected::Password));
+        assert_eq!(p(&rej), (Some(Edit), Edit, Retry, true));
+        assert_eq!(
+            p(&failed(Fail::HostKeyUnknown)),
+            (Some(Connect), Connect, Connect, true)
+        );
+        let mismatch = failed(Fail::SecretMismatch(SecretKind::Password));
+        assert_eq!(p(&mismatch), (Some(Edit), Edit, Connect, true));
+        // An invalid entry never offers Connect.
+        assert_eq!(
+            p(&failed(Fail::InvalidEntry)),
+            (Some(Edit), Edit, Connect, false)
+        );
+        assert_eq!(
+            p(&failed(Fail::HelperFailed)),
+            (Some(Details), Details, Retry, true)
+        );
+    }
+
+    fn widest(lang: Lang, state: &ConnState, room: usize) -> Option<String> {
+        pick_status(&status_forms(lang, state), 2, room).map(|(t, _)| t)
+    }
+
+    #[test]
+    fn status_text_shrinks_long_mid_short() {
+        let (narrow, wide) = (19 - 2, 39 - 2);
+        let rej = failed(Fail::Rejected(Rejected::Password));
+        assert_eq!(
+            widest(Lang::En, &rej, wide).unwrap().trim(),
+            "password rejected · Edit · Retry"
+        );
+        assert_eq!(
+            widest(Lang::En, &rej, narrow).unwrap().trim(),
+            "auth failed"
+        );
+        let re = ConnState::Busy(Busy::Reconnecting { n: 2 });
+        assert_eq!(
+            widest(Lang::En, &re, wide).unwrap().trim(),
+            "reconnecting (2/3)"
+        );
+        assert_eq!(widest(Lang::En, &re, narrow).unwrap().trim(), "retry 2/3");
+        let mm = failed(Fail::SecretMismatch(SecretKind::Passphrase));
+        assert_eq!(
+            widest(Lang::En, &mm, wide).unwrap().trim(),
+            "no longer matches · Edit"
+        );
+        let other = failed(Fail::OtherWindow);
+        assert_eq!(
+            widest(Lang::En, &other, narrow).unwrap().trim(),
+            "other window"
+        );
+        assert!(status_forms(Lang::En, &ConnState::Idle).is_empty());
+        assert!(!es::has_status(&ConnState::Idle));
+    }
+
+    #[test]
+    fn connection_row_layout_rules() {
+        // `lab` leaves 12 >= 10 at 19 cells: the target is drawn; a 6-cell name is not.
+        assert_eq!(row_layout(19, 3, 12), (3, Some(10)));
+        assert_eq!(row_layout(19, 6, 12), (6, None));
+        assert_eq!(row_layout(19, 30, 12), (15, None));
+        assert_eq!(row_layout(39, 31, 12), (31, None));
+        assert_eq!(row_layout(39, 11, 40), (11, Some(22)));
+    }
+
+    #[test]
+    fn rows_draw_glyphs_chevron_and_status_lines() {
+        let (_d, mut app) = with_view(
+            vec![
+                conn(1, "lab", ConnState::Busy(Busy::Connecting)),
+                conn(2, "db-backup", failed(Fail::Rejected(Rejected::Password))),
+                conn(3, "web", ConnState::Idle),
+            ],
+            None,
+        );
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
+        term.draw(|f| crate::ui::render(f, &mut app)).unwrap();
+        let buf = term.backend().buffer().clone();
+        let a = app.explorer.area;
+        let lines: Vec<String> = (0..a.height)
+            .map(|y| {
+                (a.x..a.x + a.width - 1)
+                    .map(|x| buf[(x, y)].symbol())
+                    .collect()
+            })
+            .collect();
+        let text = lines.join("\n");
+        assert!(text.contains("SSH"), "{text}");
+        assert!(lines.iter().any(|l| l.starts_with("▸ ◌ lab")), "{text}");
+        assert!(lines.iter().any(|l| l.trim() == "connecting…"), "{text}");
+        assert!(
+            lines.iter().any(|l| l.starts_with("▸ ! db-backup")),
+            "{text}"
+        );
+        assert!(lines.iter().any(|l| l.trim() == "auth failed"), "{text}");
+        // A not connected row has the chevron closed and no status line.
+        let web = lines.iter().position(|l| l.starts_with("▸ ○ web")).unwrap();
+        assert!(lines.get(web + 1).is_none_or(|l| l.trim().is_empty()));
+        assert!(
+            lines
+                .iter()
+                .filter(|l| l.contains("lab") || l.contains("web") || l.contains("db-backup"))
+                .all(|l| !l.contains('▾')),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn enter_opens_the_menu_with_the_states_action_highlighted() {
+        let (_d, mut app) = with_view(
+            vec![
+                conn(1, "a", failed(Fail::Rejected(Rejected::Password))),
+                conn(
+                    2,
+                    "b",
+                    failed(Fail::HostKeyChanged {
+                        hint: String::new(),
+                    }),
+                ),
+            ],
+            None,
+        );
+        for (n, want) in [(1, Edit), (2, Details)] {
+            app.explorer.cursor = row_of_kind(&app, SshRowKind::Connection(cid(n)));
+            app.handle_key(key(KeyCode::Enter));
+            let m = app.explorer.menu.as_ref().expect("menu");
+            assert_eq!(m.items[m.selected].action, MenuAction::Ssh(want, cid(n)));
+            app.handle_key(key(KeyCode::Esc));
+            assert!(app.explorer.menu.is_none());
+        }
+        // Enter on the menu's highlighted item sends that action.
+        app.explorer.cursor = row_of_kind(&app, SshRowKind::Connection(cid(1)));
+        app.handle_key(key(KeyCode::Enter));
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(
+            app.explorer.take_ssh_requests(),
+            [SshRequest::Do(Edit, cid(1))]
+        );
+    }
+
+    #[test]
+    fn click_runs_the_main_action_and_a_status_word_its_own() {
+        let (_d, mut app) = with_view(
+            vec![
+                conn(1, "idle", ConnState::Idle),
+                conn(2, "busy", ConnState::Busy(Busy::Connecting)),
+                conn(3, "off", failed(Fail::Offline)),
+            ],
+            None,
+        );
+        let i = row_of_kind(&app, SshRowKind::Connection(cid(1)));
+        click_at(&mut app, i, 6);
+        assert_eq!(
+            app.explorer.take_ssh_requests(),
+            [SshRequest::Do(Connect, cid(1))]
+        );
+        // A busy row has no click action.
+        let i = row_of_kind(&app, SshRowKind::Connection(cid(2)));
+        click_at(&mut app, i, 6);
+        assert!(app.explorer.take_ssh_requests().is_empty());
+        // `offline · Retry`: the word Retry is cells 12..17 of the line.
+        let i = row_of_kind(&app, SshRowKind::Status(cid(3)));
+        click_at(&mut app, i, 13);
+        assert_eq!(
+            app.explorer.take_ssh_requests(),
+            [SshRequest::Do(Retry, cid(3))]
+        );
+    }
+
+    #[test]
+    fn file_keys_do_nothing_on_ssh_rows() {
+        let (_d, mut app) = with_view(vec![conn(1, "idle", ConnState::Idle)], None);
+        for kind in [
+            SshRowKind::Header,
+            SshRowKind::AddRow,
+            SshRowKind::Connection(cid(1)),
+        ] {
+            let Some(i) = app
+                .explorer
+                .rows
+                .iter()
+                .position(|r| r.ssh.as_ref() == Some(&kind))
+            else {
+                continue;
+            };
+            app.explorer.cursor = i;
+            for cmd in [
+                "explorer.new",
+                "explorer.rename",
+                "explorer.delete",
+                "explorer.paste",
+            ] {
+                app.notices.clear();
+                app.run_command(cmd, crate::commands::CmdArgs::None);
+                assert!(app.dialog.is_none(), "{cmd} on {kind:?}");
+                assert_eq!(app.notices.len(), 1, "{cmd} on {kind:?}: one notice");
+            }
+        }
+    }
+
+    #[test]
+    fn empty_list_shows_the_add_row_and_it_adds() {
+        let (_d, mut app) = with_view(Vec::new(), None);
+        let i = row_of_kind(&app, SshRowKind::AddRow);
+        click_at(&mut app, i, 4);
+        assert_eq!(app.explorer.take_ssh_requests(), [SshRequest::Add]);
+        app.explorer.cursor = i;
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.explorer.take_ssh_requests(), [SshRequest::Add]);
+    }
+
+    #[test]
+    fn refused_store_has_an_error_row_with_details_and_no_add() {
+        let (_d, mut app) = with_view(Vec::new(), Some(Refused::WritableByOthers));
+        assert!(
+            app.explorer
+                .rows
+                .iter()
+                .all(|r| r.ssh != Some(SshRowKind::AddRow))
+        );
+        assert!(
+            app.explorer
+                .rows
+                .iter()
+                .all(|r| !matches!(r.ssh, Some(SshRowKind::Connection(_))))
+        );
+        let i = row_of_kind(&app, SshRowKind::StoreError);
+        click_at(&mut app, i, 4);
+        assert_eq!(
+            app.explorer.take_ssh_requests(),
+            [SshRequest::StoreDetails(Refused::WritableByOthers)]
+        );
+        // The header's Add says why it is off and requests nothing.
+        let h = row_of_kind(&app, SshRowKind::Header);
+        app.explorer.cursor = h;
+        app.notices.clear();
+        app.handle_key(key(KeyCode::Enter));
+        assert!(app.explorer.take_ssh_requests().is_empty());
+        assert_eq!(
+            notice_texts(&mut app),
+            [app.t("ssh_conn.row_store_refused_add")]
+        );
+        // No menu on the error row; the header's menu has Add dimmed.
+        app.explorer.cursor = i;
+        crate::commands::explorer_menu::open(&mut app, 3, 3);
+        assert!(app.explorer.menu.is_none());
+        app.explorer.cursor = h;
+        crate::commands::explorer_menu::open(&mut app, 3, 3);
+        assert!(!app.explorer.menu.as_ref().unwrap().items[0].enabled);
+    }
+
+    #[test]
+    fn store_refused_text_names_one_fixed_reason() {
+        for lang in [Lang::En, Lang::Vi] {
+            for why in [
+                Refused::Link,
+                Refused::NotRegular,
+                Refused::OtherOwner,
+                Refused::WritableByOthers,
+                Refused::TooLarge,
+                Refused::TooMany,
+                Refused::NotValid,
+                Refused::Unreadable,
+            ] {
+                let (title, body) = es::store_refused_text(lang, why);
+                assert!(!title.is_empty() && !body.is_empty() && !body.contains('{'));
+            }
+        }
+    }
+
+    #[test]
+    fn invalid_entry_row_menu_dims_connect() {
+        let (_d, mut app) = with_view(vec![conn(1, "bad", failed(Fail::InvalidEntry))], None);
+        app.explorer.cursor = row_of_kind(&app, SshRowKind::Connection(cid(1)));
+        app.handle_key(key(KeyCode::Enter));
+        let m = app.explorer.menu.as_ref().unwrap();
+        assert!(!m.items[0].enabled, "Connect is dimmed");
+        assert_eq!(m.items[m.selected].action, MenuAction::Ssh(Edit, cid(1)));
+    }
+
+    /// The explorer panel as drawn, one string per screen line.
+    fn panel_lines(app: &mut App, w: u16, h: u16) -> Vec<String> {
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(w, h)).unwrap();
+        term.draw(|f| crate::ui::render(f, app)).unwrap();
+        let buf = term.backend().buffer().clone();
+        let a = app.explorer.area;
+        (a.y..a.y + a.height)
+            .map(|y| {
+                (a.x..a.x + a.width - 1)
+                    .map(|x| buf[(x, y)].symbol())
+                    .collect()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn vi_status_forms_fit_17_and_37_cells() {
+        let (narrow, wide) = (19 - 2, 39 - 2);
+        let cases = [
+            (
+                failed(Fail::Rejected(Rejected::Password)),
+                "sai mật khẩu",
+                "đăng nhập lỗi",
+            ),
+            (
+                ConnState::Busy(Busy::Reconnecting { n: 2 }),
+                "đang kết nối lại (2/3)",
+                "thử lại 2/3",
+            ),
+            (
+                failed(Fail::SecretMismatch(SecretKind::Passphrase)),
+                "không còn khớp",
+                "không còn khớp",
+            ),
+            (failed(Fail::OtherWindow), "ở cửa sổ khác", "ở cửa sổ khác"),
+        ];
+        for (state, long, short) in cases {
+            let at = |room| widest(Lang::Vi, &state, room).unwrap();
+            let (w, n) = (at(wide), at(narrow));
+            assert!(w.trim().starts_with(long), "{w:?}");
+            assert_eq!(n.trim(), short, "{state:?}");
+            assert!(
+                ratatui::text::Span::raw(n.as_str()).width() <= narrow,
+                "{n:?}"
+            );
+            assert!(
+                ratatui::text::Span::raw(w.as_str()).width() <= wide,
+                "{w:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn hint_rows_with_only_the_ssh_section() {
+        let (_d, mut app) = project();
+        app.explorer.roots.clear();
+        app.explorer.set_ssh(Some(SshView {
+            store_refused: None,
+            conns: vec![conn(1, "lab", ConnState::Idle)],
+        }));
+        app.focus = Focus::Explorer;
+        assert_eq!(app.explorer.hint_rows(), 2);
+        let lines = panel_lines(&mut app, 80, 24);
+        let a = app.explorer.area;
+        assert!(lines[0].contains(app.t("welcome.no_folder")), "{lines:?}");
+        // The rows start below the hint and a click maps to the row drawn there.
+        assert!(lines[2].starts_with("SSH"), "{lines:?}");
+        assert_eq!(app.explorer.row_at(a.y + 2), Some(0));
+        let i = row_of_kind(&app, SshRowKind::Connection(cid(1)));
+        click_at_line(&mut app, a.y + 2 + (i as u16), 6);
+        assert_eq!(
+            app.explorer.take_ssh_requests(),
+            [SshRequest::Do(Connect, cid(1))]
+        );
+    }
+
+    fn click_at_line(app: &mut App, y: u16, dx: u16) {
+        let a = app.explorer.area;
+        app.handle_mouse(crossterm::event::MouseEvent {
+            kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+            column: a.x + dx,
+            row: y,
+            modifiers: KeyModifiers::NONE,
+        });
+    }
+
+    #[test]
+    fn name_and_host_are_sanitised_in_the_drawn_row() {
+        let mut c = conn(1, "la\u{1b}[2Jb\u{202e}x", ConnState::Idle);
+        c.host = "ho\u{1b}[31mst.example".into();
+        let (_d, mut app) = with_view(vec![c], None);
+        let lines = panel_lines(&mut app, 80, 24);
+        let text = lines.join("\n");
+        assert!(text.contains("lab") || text.contains("la"), "{text}");
+        assert!(
+            !text.contains('\u{1b}') && !text.contains('\u{202e}'),
+            "{text:?}"
+        );
+    }
+
+    #[test]
+    fn folder_error_row_rereads_on_enter_and_click_and_shrinks() {
+        use std::os::unix::fs::PermissionsExt;
+        let mut t = two_places("bob@devbox", "devbox");
+        let (app, ssh, server) = (&mut t.app, t.ssh, t.local.clone());
+        show_ssh(app);
+        app.focus = Focus::Explorer;
+        let src = server.join("src");
+        let denied = t.server.join("src");
+        fs::set_permissions(&denied, fs::Permissions::from_mode(0o000)).unwrap();
+        let src_row = |app: &App| {
+            app.explorer
+                .rows
+                .iter()
+                .position(|r| r.place == ssh && !r.header && r.path == src)
+                .unwrap()
+        };
+        let err_row = |app: &App| {
+            app.explorer
+                .rows
+                .iter()
+                .position(|r| r.ssh == Some(SshRowKind::FolderError))
+        };
+        app.explorer.cursor = src_row(app);
+        app.handle_key(key(KeyCode::Right));
+        let Some(e) = err_row(app) else {
+            fs::set_permissions(&denied, fs::Permissions::from_mode(0o755)).unwrap();
+            panic!("no folder error row: {:?}", placed_rows(app));
+        };
+        let lines = panel_lines(app, 80, 24);
+        let text = lines.join("\n");
+        assert!(text.contains("! cannot read"), "{text}");
+        // Still unreadable: Enter reads again and the error row stays.
+        app.explorer.cursor = e;
+        app.handle_key(key(KeyCode::Enter));
+        assert!(err_row(app).is_some());
+        // The folder becomes readable: a click on the error row lists it.
+        fs::set_permissions(&denied, fs::Permissions::from_mode(0o755)).unwrap();
+        let e = err_row(app).unwrap();
+        let a = app.explorer.area;
+        click_at_line(app, a.y + (e - app.explorer.top) as u16, 6);
+        assert!(err_row(app).is_none(), "{:?}", placed_rows(app));
+        assert!(
+            placed_rows(app).iter().any(|r| r.ends_with("b.rs")),
+            "{:?}",
+            placed_rows(app)
+        );
+    }
+
+    #[test]
+    fn folder_error_row_uses_the_short_form_when_the_reason_does_not_fit() {
+        use std::os::unix::fs::PermissionsExt;
+        let mut t = two_places("bob@devbox", "devbox");
+        let (app, ssh, server) = (&mut t.app, t.ssh, t.local.clone());
+        show_ssh(app);
+        let src = server.join("src");
+        let denied = t.server.join("src");
+        fs::set_permissions(&denied, fs::Permissions::from_mode(0o000)).unwrap();
+        let i = app
+            .explorer
+            .rows
+            .iter()
+            .position(|r| r.place == ssh && !r.header && r.path == src)
+            .unwrap();
+        app.explorer.cursor = i;
+        app.focus = Focus::Explorer;
+        app.handle_key(key(KeyCode::Right));
+        let lines = panel_lines(app, 80, 24);
+        fs::set_permissions(&denied, fs::Permissions::from_mode(0o755)).unwrap();
+        let w = app.explorer.area.width as usize - 1;
+        let line = lines.iter().find(|l| l.contains("! cannot read")).unwrap();
+        // The panel is narrow enough that the reason is dropped, never cut mid-word.
+        assert!(line.trim_end().ends_with("! cannot read"), "{line:?} ({w})");
+    }
+
+    #[test]
+    fn left_from_a_server_child_goes_to_the_connection_row() {
+        let mut t = two_places("bob@devbox", "devbox");
+        let (app, ssh, server) = (&mut t.app, t.ssh, t.local.clone());
+        show_ssh(app);
+        app.focus = Focus::Explorer;
+        let child = server.join("server-only.txt");
+        app.explorer.cursor = app
+            .explorer
+            .rows
+            .iter()
+            .position(|r| r.place == ssh && !r.header && r.path == child)
+            .unwrap();
+        app.handle_key(key(KeyCode::Left));
+        let row = app.explorer.current().unwrap();
+        assert!(
+            matches!(row.ssh, Some(SshRowKind::Connection(_))),
+            "{row:?}"
+        );
+    }
 }
