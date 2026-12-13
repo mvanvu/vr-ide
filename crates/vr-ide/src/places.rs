@@ -33,8 +33,8 @@ pub const NO_TARGET: &str = "(ssh)";
 pub enum SshState {
     /// Connected, reconnecting under its supervisor, or given up: a place whose reconnects
     /// gave up stays `Live` and only its link has given up (`Remote::state` is Failed or
-    /// Closed, or needs a new login, `lifecycle::link_given_up`); its section shows it
-    /// disconnected, its documents and held saves stay, and Enter or Retry retries its own link.
+    /// Closed, `lifecycle::link_given_up`); its section shows it disconnected, its documents
+    /// and held saves stay, and Enter or Retry retries its own link.
     Live(Box<Live>),
     /// No connection at all: the connection already taken out to end on a worker or to be
     /// replaced by a new one. Every path sets `gave_up` to false: a give-up is the `Live` case

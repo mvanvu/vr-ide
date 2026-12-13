@@ -127,7 +127,6 @@ pub enum LinkState {
     Reconnecting {
         n: u32,
     },
-    LoginNeeded,
     Failed(FailReason),
     Closed,
 }
@@ -250,7 +249,6 @@ impl Remote {
             LinkState::Connected => Ok((link.session.clone(), link.generation)),
             LinkState::Stalled
             | LinkState::Reconnecting { .. }
-            | LinkState::LoginNeeded
             | LinkState::Failed(_)
             | LinkState::Closed => Err(RemoteError::Disconnected),
         }
@@ -278,7 +276,6 @@ impl Remote {
             LinkState::Connected => Ok(link.session.clone()),
             LinkState::Stalled
             | LinkState::Reconnecting { .. }
-            | LinkState::LoginNeeded
             | LinkState::Failed(_)
             | LinkState::Closed => Err(RemoteError::Disconnected),
         }

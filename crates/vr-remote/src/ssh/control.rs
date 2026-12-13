@@ -6,7 +6,6 @@
 //! When the user's own config sets a `ControlPath` (`ssh -G`), vr-ide adds no control option,
 //! uses the user's master and never sends `-O exit` to it.
 
-use std::ffi::OsString;
 use std::fs;
 use std::io;
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt};
@@ -202,12 +201,6 @@ impl ControlMaster {
         self.socket.is_some()
     }
 
-    /// Arguments of the visible login (the program is `ep.ssh`): `-o ControlMaster=auto
-    /// [-o ControlPath=<p> -o ControlPersist=no] -N <target>`.
-    pub fn login_argv(&self, ep: &SshEndpoint) -> Vec<OsString> {
-        argv::login(self, ep)
-    }
-
     /// `ssh -O check`: whether the master answers. Blocks up to [`CONTROL_TIMEOUT`]; call it off
     /// the UI thread.
     pub fn check(&self, ep: &SshEndpoint) -> bool {
@@ -241,6 +234,21 @@ impl ControlMaster {
     pub fn close(&self, ep: &SshEndpoint) {
         self.send_exit(ep, CONTROL_TIMEOUT);
         self.remove_socket_dir();
+    }
+
+    /// Removes vr-ide's own socket folder once every master known to use it ended: a socket
+    /// still at the path gets `ssh -O exit` first ([`ControlMaster::close`]), so a master nobody
+    /// tracked does not outlive its folder; with no socket left no ssh runs. Nothing happens with
+    /// the user's `ControlPath`.
+    pub fn close_left(&self, ep: &SshEndpoint) {
+        let Some(sock) = &self.socket else {
+            return;
+        };
+        if fs::symlink_metadata(sock).is_ok() {
+            self.close(ep);
+        } else {
+            self.remove_socket_dir();
+        }
     }
 
     /// `ssh -O exit` to vr-ide's own master, waiting at most `timeout`; nothing with the user's

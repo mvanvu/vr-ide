@@ -36,12 +36,12 @@ use vr_remote::search::{self, LeaseStep};
 use vr_remote::session::Session;
 use vr_remote::ssh::argv::forbidden_word;
 use vr_remote::ssh::install::connect_with;
-use vr_remote::ssh::master::MasterEnd;
+use vr_remote::ssh::master::{Master, MasterEnd};
 use vr_remote::ssh::scripts::InstallDir;
 use vr_remote::ssh::{ConnectOptions, ControlMaster, MasterAuth, MasterSpec, SshEndpoint};
 use vr_remote::supervisor::{
-    Attempt, BACKOFF, Clock, Connector, MAX_TRIES, MasterSlot, SshConnector, Stop, Supervisor,
-    SystemClock,
+    Attempt, BACKOFF, Clock, Connector, MAX_TRIES, RestartFn, SshConnector, Stop, Supervisor,
+    SystemClock, start_master,
 };
 use vr_remote::{testkit, transport};
 use vr_search::{Query, SearchMsg};
@@ -186,7 +186,7 @@ struct TestConnector {
     masters: VecDeque<bool>,
     /// Answers of the master restarts, one per restart; `Ok` once empty.
     restarts: VecDeque<Result<(), FailReason>>,
-    /// `false`: the connector cannot start a master (the trait default, `MasterGone`).
+    /// `false`: the connector cannot start a master (the trait default, `MasterGone`, retried).
     can_restart: bool,
     /// Errors of the next launches, one per try; a helper is served once empty.
     fails: VecDeque<ConnectError>,
@@ -930,10 +930,35 @@ fn reconnect_backoff_runs_three_tries_on_the_table_with_one_reinstall_then_gives
 }
 
 #[test]
-fn reconnect_asks_for_a_login_once_per_cycle_while_the_master_is_gone() {
+fn reconnect_retries_while_the_master_is_gone_and_launches_once_it_answers() {
     let w = Window::new();
     let (mut conn, log) = TestConnector::new(&w.server_dir());
     conn.masters = VecDeque::from([false, false]);
+    let clock = FakeClock::default();
+    let events = w.remote.events();
+    let sup = Supervisor::start(w.place.clone(), Box::new(conn), Box::new(clock.clone()));
+    w.handle.kill();
+
+    let got = until(&events, |e| *e == RemoteEvent::Reconnected || is_failed(e));
+    assert_eq!(*got.last().unwrap(), RemoteEvent::Reconnected, "{got:?}");
+    assert!(
+        got.contains(&RemoteEvent::StateChanged(LinkState::Reconnecting { n: 3 })),
+        "{got:?}"
+    );
+    let log = log.lock().unwrap();
+    assert_eq!(log.master_checks, 3);
+    assert_eq!(log.restarts, 0, "this connector cannot start a master");
+    assert_eq!(log.may_install.len(), 1, "no launch without the master");
+    drop(log);
+    assert_eq!(*clock.waits.lock().unwrap(), BACKOFF);
+    sup.stop();
+}
+
+#[test]
+fn reconnect_gives_up_after_three_tries_when_the_master_stays_gone() {
+    let w = Window::new();
+    let (mut conn, log) = TestConnector::new(&w.server_dir());
+    conn.masters = VecDeque::from([false; 4]);
     let events = w.remote.events();
     let sup = Supervisor::start(
         w.place.clone(),
@@ -942,25 +967,15 @@ fn reconnect_asks_for_a_login_once_per_cycle_while_the_master_is_gone() {
     );
     w.handle.kill();
 
-    let got = until(&events, |e| *e == RemoteEvent::Reconnected);
-    let logins = got
-        .iter()
-        .filter(|e| **e == RemoteEvent::StateChanged(LinkState::LoginNeeded))
-        .count();
-    assert_eq!(logins, 1, "{got:?}");
-    let login = got
-        .iter()
-        .position(|e| *e == RemoteEvent::StateChanged(LinkState::LoginNeeded))
-        .unwrap();
-    let third = got
-        .iter()
-        .position(|e| *e == RemoteEvent::StateChanged(LinkState::Reconnecting { n: 3 }))
-        .expect("the try after the login");
-    assert!(login < third, "{got:?}");
+    let got = until(&events, is_failed);
+    assert_eq!(
+        *got.last().unwrap(),
+        RemoteEvent::StateChanged(LinkState::Failed(FailReason::GaveUp)),
+        "{got:?}"
+    );
     let log = log.lock().unwrap();
-    assert_eq!(log.master_checks, 3);
-    assert_eq!(log.restarts, 0, "this connector cannot start a master");
-    assert_eq!(log.may_install.len(), 1, "no launch without the master");
+    assert_eq!(log.master_checks, MAX_TRIES);
+    assert!(log.may_install.is_empty(), "no launch without a master");
     drop(log);
     sup.stop();
 }
@@ -978,10 +993,6 @@ fn reconnect_starts_a_gone_master_again_without_asking_for_a_login() {
 
     let got = until(&events, |e| *e == RemoteEvent::Reconnected || is_failed(e));
     assert_eq!(*got.last().unwrap(), RemoteEvent::Reconnected, "{got:?}");
-    assert!(
-        !got.contains(&RemoteEvent::StateChanged(LinkState::LoginNeeded)),
-        "{got:?}"
-    );
     let log = log.lock().unwrap();
     assert_eq!(
         (log.master_checks, log.restarts, log.may_install.len()),
@@ -1017,10 +1028,6 @@ fn reconnect_stops_the_cycle_at_once_when_the_master_restart_needs_the_user() {
             *got.last().unwrap(),
             RemoteEvent::StateChanged(LinkState::Failed(FailReason::Login(stop))),
             "{got:?}"
-        );
-        assert!(
-            !got.contains(&RemoteEvent::StateChanged(LinkState::LoginNeeded)),
-            "{stop:?}: {got:?}"
         );
         {
             let log = log.lock().unwrap();
@@ -1071,10 +1078,6 @@ fn reconnect_master_restart_that_keeps_failing_to_connect_gives_up_after_three_t
         RemoteEvent::StateChanged(LinkState::Failed(FailReason::GaveUp)),
         "{got:?}"
     );
-    assert!(
-        !got.contains(&RemoteEvent::StateChanged(LinkState::LoginNeeded)),
-        "{got:?}"
-    );
     let log = log.lock().unwrap();
     assert_eq!(log.restarts, MAX_TRIES);
     assert!(log.may_install.is_empty(), "no launch without a master");
@@ -1084,7 +1087,7 @@ fn reconnect_master_restart_that_keeps_failing_to_connect_gives_up_after_three_t
 }
 
 #[test]
-fn reconnect_login_error_of_a_launch_asks_for_the_login_and_tries_again() {
+fn reconnect_retries_a_launch_that_found_no_master() {
     let w = Window::new();
     let (mut conn, log) = TestConnector::new(&w.server_dir());
     conn.fails = VecDeque::from([ConnectError::AuthNeeded, ConnectError::MasterGone]);
@@ -1095,14 +1098,8 @@ fn reconnect_login_error_of_a_launch_asks_for_the_login_and_tries_again() {
         Box::new(FakeClock::default()),
     );
     w.handle.kill();
-    let got = until(&events, |e| *e == RemoteEvent::Reconnected);
-    assert_eq!(
-        got.iter()
-            .filter(|e| **e == RemoteEvent::StateChanged(LinkState::LoginNeeded))
-            .count(),
-        1,
-        "{got:?}"
-    );
+    let got = until(&events, |e| *e == RemoteEvent::Reconnected || is_failed(e));
+    assert_eq!(*got.last().unwrap(), RemoteEvent::Reconnected, "{got:?}");
     assert_eq!(log.lock().unwrap().may_install.len(), 3);
     sup.stop();
 }
@@ -1243,6 +1240,15 @@ fn fake_helper_entry() {
     };
     let _ = vr_server::serve(stdin, stdout, opts);
     std::process::exit(0);
+}
+
+/// What a test's restart callback saw: the askpass token of each restart's spec, the pid of each
+/// master as `start_master` reported it (before its login), and the masters that came up.
+#[derive(Default)]
+struct Restarts {
+    tokens: Vec<String>,
+    spawned: Vec<i32>,
+    masters: Vec<Master>,
 }
 
 /// A fake host: `bin/ssh` is the fake ssh, `home` its `$HOME`, `state` the window's state dir.
@@ -1439,18 +1445,51 @@ impl Host {
         }
     }
 
-    /// A master spec whose askpass program is the fake's `askpass` personality.
-    fn master_spec(&self, auth: MasterAuth) -> MasterSpec {
+    /// A per-restart callback as a connection's owner gives one: each call builds a fresh spec
+    /// (its own askpass token; the askpass program is the fake's `askpass` personality), records
+    /// the new master's pid when `start_master` reports it and keeps the master that came up.
+    fn restarter(&self, auth: MasterAuth, log: Arc<Mutex<Restarts>>) -> Box<RestartFn> {
         let askpass = self.bin.join("askpass");
         std::os::unix::fs::symlink(self.bin.join("ssh"), &askpass).unwrap();
-        MasterSpec {
-            auth,
-            connect_timeout: Duration::from_secs(5),
-            env: vec![
-                ("SSH_ASKPASS".into(), askpass.into()),
-                ("SSH_ASKPASS_REQUIRE".into(), "force".into()),
-            ],
-        }
+        let (ep, cm) = (self.ep(), self.cm());
+        let mut n = 0;
+        Box::new(move |stop: &Stop| {
+            n += 1;
+            let token = format!("token-{n}");
+            let spec = MasterSpec {
+                auth: auth.clone(),
+                connect_timeout: Duration::from_secs(5),
+                env: vec![
+                    ("SSH_ASKPASS".into(), askpass.clone().into()),
+                    ("SSH_ASKPASS_REQUIRE".into(), "force".into()),
+                    ("VR_IDE_ASKPASS_TOKEN".into(), token.clone().into()),
+                ],
+            };
+            log.lock().unwrap().tokens.push(token);
+            let mut seen = |m: &Master| log.lock().unwrap().spawned.push(m.pid());
+            let master = start_master(&ep, &cm, &spec, stop, &mut seen)?;
+            log.lock().unwrap().masters.push(master);
+            Ok(())
+        })
+    }
+
+    /// The askpass tokens of the masters the fake started, in order (`master-env.log`).
+    fn master_tokens(&self) -> Vec<String> {
+        fs::read_to_string(self.bin.join("master-env.log"))
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|l| l.strip_prefix("VR_IDE_ASKPASS_TOKEN="))
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// The pids of the masters the fake started, in order (`spawned.log`).
+    fn master_pids(&self) -> Vec<i32> {
+        fs::read_to_string(self.bin.join("spawned.log"))
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|l| l.trim().parse().ok())
+            .collect()
     }
 
     /// Headless masters the fake started.
@@ -1540,7 +1579,7 @@ fn reconnect_through_ssh_into_another_home_reinstalls_once_and_refuses() {
 }
 
 #[test]
-fn reconnect_through_ssh_starts_the_gone_master_again_with_no_login_question() {
+fn reconnect_through_ssh_starts_the_gone_master_again_with_no_question() {
     let h = Host::new();
     let w = h.home.join("w");
     fs::create_dir(&w).unwrap();
@@ -1548,10 +1587,10 @@ fn reconnect_through_ssh_starts_the_gone_master_again_with_no_login_question() {
     let place = RemoteFs::new(remote.clone());
     let root = place.open_root(&w).unwrap();
     let events = remote.events();
-    let slot = MasterSlot::default();
+    let log = Arc::new(Mutex::new(Restarts::default()));
     let conn = h
         .connector()
-        .with_master(h.master_spec(MasterAuth::Default), slot.clone());
+        .with_master(h.restarter(MasterAuth::Default, log.clone()));
     let sup = Supervisor::start(
         place.clone(),
         Box::new(conn),
@@ -1563,20 +1602,17 @@ fn reconnect_through_ssh_starts_the_gone_master_again_with_no_login_question() {
 
     let got = until(&events, |e| *e == RemoteEvent::Reconnected || is_failed(e));
     assert_eq!(*got.last().unwrap(), RemoteEvent::Reconnected, "{got:?}");
-    assert!(
-        !got.contains(&RemoteEvent::StateChanged(LinkState::LoginNeeded)),
-        "{got:?}"
-    );
     assert_eq!(h.masters_spawned(), 1, "one restarted master");
     assert!(h.prompts().is_empty(), "a key login asks nothing");
     assert_eq!(h.helper_runs(), 2);
     assert!(place.is_dir(&root));
     h.assert_argv_rules();
     sup.stop();
-    let master = slot
+    let master = log
         .lock()
         .unwrap()
-        .take()
+        .masters
+        .pop()
         .expect("the restarted master is kept");
     let pid = master.pid();
     // `-O exit` first; a reply that misses its 2 s step on a busy machine is followed by
@@ -1597,10 +1633,10 @@ fn reconnect_through_ssh_stops_at_a_refused_password_after_one_prompt() {
     let place = RemoteFs::new(remote.clone());
     place.open_root(&w).unwrap();
     let events = remote.events();
-    let slot = MasterSlot::default();
+    let log = Arc::new(Mutex::new(Restarts::default()));
     let conn = h
         .connector()
-        .with_master(h.master_spec(MasterAuth::Password), slot.clone());
+        .with_master(h.restarter(MasterAuth::Password, log.clone()));
     let clock = FakeClock::default();
     let sup = Supervisor::start(place.clone(), Box::new(conn), Box::new(clock.clone()));
     fs::write(h.bin.join("mode"), "askpass-password").unwrap();
@@ -1621,8 +1657,81 @@ fn reconnect_through_ssh_stops_at_a_refused_password_after_one_prompt() {
     assert!(prompts[0].ends_with("password: "), "{prompts:?}");
     assert_eq!(*clock.waits.lock().unwrap(), [BACKOFF[0]]);
     assert_eq!(h.helper_runs(), 1, "no launch without a master");
-    assert!(slot.lock().unwrap().is_none());
+    {
+        let log = log.lock().unwrap();
+        assert_eq!(log.tokens.len(), 1, "one restart");
+        assert_eq!(
+            log.spawned,
+            h.master_pids(),
+            "its pid seen before the login"
+        );
+        assert!(log.masters.is_empty(), "a refused master is not kept");
+    }
     h.assert_argv_rules();
     sup.stop();
+    remote.shutdown(false);
+}
+
+/// SEC-S2-15: every restart runs with a spec of its own (a fresh askpass token) and reports its
+/// own new master's pid before that master's login is awaited, so the askpass check admits the
+/// new master and never the old one.
+#[test]
+fn reconnect_through_ssh_gives_each_master_restart_a_fresh_token_and_its_own_pid() {
+    let h = Host::new();
+    let w = h.home.join("w");
+    fs::create_dir(&w).unwrap();
+    let remote = h.connect();
+    let place = RemoteFs::new(remote.clone());
+    let root = place.open_root(&w).unwrap();
+    let events = remote.events();
+    let log = Arc::new(Mutex::new(Restarts::default()));
+    let conn = h
+        .connector()
+        .with_master(h.restarter(MasterAuth::Default, log.clone()));
+    let sup = Supervisor::start(
+        place.clone(),
+        Box::new(conn),
+        Box::new(FakeClock::default()),
+    );
+    for round in 1..=2 {
+        // The master is gone, then the helper's channel drops.
+        fs::remove_file(h.bin.join("master")).unwrap();
+        h.kill_helper();
+        let got = until(&events, |e| *e == RemoteEvent::Reconnected || is_failed(e));
+        assert_eq!(
+            *got.last().unwrap(),
+            RemoteEvent::Reconnected,
+            "round {round}: {got:?}"
+        );
+        assert_eq!(h.masters_spawned(), round, "one new master per drop");
+    }
+    assert!(place.is_dir(&root));
+    sup.stop();
+
+    let mut log = log.lock().unwrap();
+    assert_eq!(
+        log.tokens,
+        ["token-1", "token-2"],
+        "a fresh token per restart"
+    );
+    assert_eq!(
+        log.tokens,
+        h.master_tokens(),
+        "each master ran with its own token"
+    );
+    let pids = h.master_pids();
+    assert_eq!(log.spawned, pids, "each new pid reported, in order");
+    assert_eq!(pids.len(), 2);
+    assert_ne!(pids[0], pids[1], "the second restart is a new master");
+    let kept: Vec<i32> = log.masters.iter().map(Master::pid).collect();
+    assert_eq!(kept, pids, "both masters are kept by their owner");
+    // The newest first: `-O exit` names the master holding the socket.
+    while let Some(master) = log.masters.pop() {
+        let pid = master.pid();
+        assert_ne!(master.end(&h.ep(), &h.cm()), MasterEnd::Killed);
+        assert!(!common::alive(pid), "master {pid} is gone after end");
+    }
+    drop(log);
+    h.assert_argv_rules();
     remote.shutdown(false);
 }

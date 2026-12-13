@@ -29,4 +29,5 @@ pub struct Ssh {
 /// One pass of the background loop for saved connections.
 pub fn tick(app: &mut App, now: Instant) {
     registry::tick(app, now);
+    lifecycle::tick(app, now);
 }

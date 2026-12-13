@@ -11,7 +11,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -24,6 +24,7 @@ use super::attempt::{
     self, Backend, Ended, IdLock, Job, MasterBackend, MasterHandle, Msg, Question, Questions,
     Reached, Reply,
 };
+use super::connector::{Connectors, HeldCopy, Masters, Restarter, SshConnectors};
 use super::model::{
     AskWhy, AuthKind, Busy, ConnEvent, ConnId, ConnState, Fail, NoticeKind, Rejected,
     SavedConnection, Secret, SecretKind, SecretStore, Started, StoreError, StoreKind, StoredSecret,
@@ -32,20 +33,30 @@ use super::model::{
 use super::secret_store::{self, GrantError};
 use crate::app::App;
 use crate::i18n::{self, Lang};
+use crate::places::PlaceId;
 use crate::remote::connect::{Link, PlanRequest};
+use vr_remote::ssh::install::ConnectOptions;
+use vr_remote::ssh::scripts::InstallDir;
 
 /// How long the host key question waits for an answer.
 pub const HOST_KEY_WAIT: Duration = Duration::from_secs(120);
 
 /// The registry of one window.
 pub struct Registry {
-    conns: Vec<ConnView>,
+    pub(super) conns: Vec<ConnView>,
     tests: Vec<TestRun>,
-    events: Vec<ConnEvent>,
+    pub(super) events: Vec<ConnEvent>,
     next_attempt: u64,
-    backend: Arc<dyn Backend>,
+    pub(super) backend: Arc<dyn Backend>,
     /// The keyring, opened by the first keyring worker that needs it.
-    secrets: Arc<OnceLock<Arc<dyn SecretStore>>>,
+    pub(super) secrets: Arc<OnceLock<Arc<dyn SecretStore>>>,
+    /// The reconnect connectors of the connections that come up.
+    connectors: Arc<dyn Connectors>,
+    /// The lifecycle's own work (its first pass, secret deletions; [`super::lifecycle`]).
+    pub(super) life: super::lifecycle::LifeWork,
+    /// Each connection lock this window took ([`IdLock::held_mark`]): one still alive is held here,
+    /// by an attempt, a test, a connection that is up or the end of one on a worker.
+    own_locks: Vec<(ConnId, Weak<()>)>,
 }
 
 impl Default for Registry {
@@ -57,6 +68,9 @@ impl Default for Registry {
             next_attempt: 1,
             backend: Arc::new(MasterBackend),
             secrets: Arc::new(OnceLock::new()),
+            connectors: Arc::new(SshConnectors),
+            life: super::lifecycle::LifeWork::default(),
+            own_locks: Vec::new(),
         }
     }
 }
@@ -80,11 +94,18 @@ pub struct ConnView {
     /// A secret the keyring did not take, for this run only.
     held: Option<Held>,
     /// Automatic connects are refused until the user connects.
-    automation_stopped: bool,
-    /// The master and lock of a connection that is up.
-    live: Option<LiveConn>,
+    pub(super) automation_stopped: bool,
+    /// The masters, link and lock of a connection that is up.
+    pub(super) live: Option<LiveConn>,
     /// A typed secret on its way into the keyring.
     storing: Option<Storing>,
+    /// Removed while an attempt still ran: the view goes once the attempt ended.
+    pub(super) gone: bool,
+    /// The place the next connection of this id takes again (a retry after a login stop).
+    refill: Option<PlaceId>,
+    /// A connect that waits for this window's own end of the connection to let the lock go
+    /// (a Connect right after Disconnect): it shows Connecting and starts at the [`tick`] after.
+    queued: Option<Started>,
 }
 
 impl std::fmt::Debug for ConnView {
@@ -97,6 +118,7 @@ impl std::fmt::Debug for ConnView {
             .field("held", &self.held.is_some())
             .field("automation_stopped", &self.automation_stopped)
             .field("live", &self.live.is_some())
+            .field("queued", &self.queued)
             .finish()
     }
 }
@@ -112,6 +134,9 @@ impl ConnView {
             automation_stopped: false,
             live: None,
             storing: None,
+            gone: false,
+            refill: None,
+            queued: None,
         }
     }
 
@@ -130,7 +155,7 @@ impl ConnView {
         self.held.is_some()
     }
 
-    /// The master, link and lock of a connection that is up; the lifecycle ends them.
+    /// The masters, link and lock of a connection that is up; the lifecycle ends them.
     pub fn take_live(&mut self) -> Option<LiveConn> {
         self.live.take()
     }
@@ -139,14 +164,76 @@ impl ConnView {
     pub fn drop_held(&mut self) {
         self.held = None;
     }
+
+    /// An attempt runs (internal: [`ConnView::busy`] for the screen).
+    pub(super) fn has_attempt(&self) -> bool {
+        self.attempt.is_some()
+    }
+
+    /// A typed secret is on its way into the keyring.
+    pub(super) fn storing(&self) -> bool {
+        self.storing.is_some()
+    }
+
+    /// A connect waits for this window's own end of the connection ([`ConnView::queued`]).
+    pub(super) fn queued(&self) -> bool {
+        self.queued.is_some()
+    }
+
+    /// Holds `secret` for this run as a keyring refusal would (tests).
+    #[cfg(test)]
+    pub(crate) fn hold(&mut self, kind: SecretKind, secret: Secret) {
+        self.held = Some(Held {
+            kind,
+            binding: secret_store::binding(&self.entry, kind),
+            secret,
+        });
+    }
 }
 
-/// What a connection that is up owns besides its place: the master, how to reach it, and the
-/// lock that keeps the connection in this window.
+/// What a connection that is up owns besides its place: its masters (the current one last, one
+/// more after each restart), how to reach them, the lock that keeps the connection in this
+/// window, the install folder of its own connect (what a removal cleans up on the server,
+/// SEC-R1) and the place it became.
 pub struct LiveConn {
-    pub master: Box<dyn MasterHandle>,
+    pub masters: Masters,
     pub link: Link,
     pub lock: Option<IdLock>,
+    pub install_dir: InstallDir,
+    pub place: PlaceId,
+}
+
+impl LiveConn {
+    /// Ends every master, newest first (each: `-O exit`, then its process group, then its
+    /// socket folder), removes the connection's socket folder whatever the list held, then
+    /// lets the lock go: last, so no other window takes the connection while a master of it
+    /// still runs. Blocking: runs on a worker.
+    pub fn end(self) {
+        let LiveConn {
+            masters,
+            link,
+            lock,
+            ..
+        } = self;
+        end_masters(&masters, &link);
+        remove_own_folder(&link);
+        drop(lock);
+    }
+}
+
+/// Ends the masters in `masters`, newest first.
+pub(super) fn end_masters(masters: &Masters, link: &Link) {
+    let all = std::mem::take(&mut *super::connector::lock(masters));
+    for m in all.into_iter().rev() {
+        m.end(link);
+    }
+}
+
+/// Removes the connection's own control socket folder once its listed masters ended (a master
+/// that died and was let go, or a restart master that never came up, is not in the list and
+/// leaves the folder behind, SEC-S2-14). Blocking: runs on a worker.
+pub(super) fn remove_own_folder(link: &Link) {
+    link.cm.close_left(&link.ep);
 }
 
 struct Held {
@@ -186,6 +273,8 @@ struct Attempt {
     started: Started,
     test: bool,
     lock: Option<IdLock>,
+    /// The helper options a connection that comes up reconnects with (its own connect's).
+    reconnect: Option<ConnectOptions>,
     cancel: Arc<AtomicBool>,
     rx: Receiver<Msg>,
     steps: Receiver<Step>,
@@ -288,6 +377,12 @@ impl Registry {
         self.backend = backend;
     }
 
+    /// Builds the reconnect connectors of connections that come up after this call with
+    /// `connectors`.
+    pub fn set_connectors(&mut self, connectors: Arc<dyn Connectors>) {
+        self.connectors = connectors;
+    }
+
     /// Uses `store` as the keyring instead of opening the machine's own.
     pub fn set_secret_store(&mut self, store: Arc<dyn SecretStore>) {
         let cell = OnceLock::new();
@@ -350,6 +445,18 @@ impl Registry {
         self.tests.iter().any(|r| r.entry.id == *id)
     }
 
+    /// This window still holds the lock of connection `id` (an end of it on a worker, when
+    /// nothing else of it runs here).
+    fn holds_lock(&self, id: &ConnId) -> bool {
+        (self.own_locks.iter()).any(|(i, w)| i == id && w.strong_count() > 0)
+    }
+
+    /// Records `lock` of connection `id` as taken by this window; locks let go are forgotten.
+    fn took_lock(&mut self, id: ConnId, lock: &IdLock) {
+        self.own_locks.retain(|(_, w)| w.strong_count() > 0);
+        self.own_locks.push((id, lock.held_mark()));
+    }
+
     fn start(&mut self, job_of: impl FnOnce(u64) -> Job) -> Option<(u64, Spawned)> {
         let n = self.next_attempt;
         self.next_attempt += 1;
@@ -368,7 +475,7 @@ impl Registry {
 
     /// One pass over every attempt. Returns the connections that came up, for [`tick`] to
     /// place.
-    fn pump(&mut self, lang: Lang, now: Instant) -> Vec<(ConnId, Box<Reached>, Option<IdLock>)> {
+    fn pump(&mut self, lang: Lang, now: Instant) -> Vec<Up> {
         let mut reached = Vec::new();
         let Registry {
             conns,
@@ -409,13 +516,18 @@ impl Registry {
                         remote,
                         ..
                     } = *r;
-                    end_on_worker(Some(remote), master, link, a.lock.take());
+                    end_on_worker(Some(remote), vec![master], link, a.lock.take());
                     view.state = ConnState::Idle;
                     events.push(ConnEvent::State(view.entry.id));
                 }
                 Some(Done::Connected(r)) => {
                     a.close(false);
-                    reached.push((view.entry.id, r, a.lock.take()));
+                    reached.push(Up {
+                        id: view.entry.id,
+                        reached: r,
+                        lock: a.lock.take(),
+                        opts: a.reconnect.take(),
+                    });
                 }
                 Some(done) => finish_conn(view, a, done, lang, events),
             }
@@ -908,7 +1020,7 @@ fn plan_request(words: Vec<String>, state_dir: &Path) -> PlanRequest {
     }
 }
 
-fn master_auth(auth: &AuthKind) -> MasterAuth {
+pub(super) fn master_auth(auth: &AuthKind) -> MasterAuth {
     match auth {
         AuthKind::Default => MasterAuth::Default,
         AuthKind::Password => MasterAuth::Password,
@@ -921,6 +1033,7 @@ struct NewAttempt {
     grants: Grants,
     test: bool,
     lock: Option<IdLock>,
+    reconnect: Option<ConnectOptions>,
     state_dir: PathBuf,
     given: Option<Secret>,
 }
@@ -931,6 +1044,7 @@ fn new_attempt(n: u64, sp: Spawned, new: NewAttempt) -> Attempt {
         started: new.started,
         test: new.test,
         lock: new.lock,
+        reconnect: new.reconnect,
         cancel: sp.cancel,
         rx: sp.rx,
         steps: sp.steps,
@@ -966,6 +1080,13 @@ fn fail_view(app: &mut App, id: ConnId, fail: Fail, details: Option<String>) {
 /// or for an automatic connect after automation stopped; the 17th live connection is refused
 /// with a notice (SEC-S2-30).
 pub fn connect(app: &mut App, id: ConnId, started: Started) {
+    connect_with(app, id, started, &mut None);
+}
+
+/// [`connect`] with `kept`: the lock of `id` this window already holds (a retry of a live
+/// connection whose masters still end), used instead of taking it again; it is left in `kept`
+/// when no attempt starts.
+fn connect_with(app: &mut App, id: ConnId, started: Started, kept: &mut Option<IdLock>) {
     let lang = app.lang();
     let install_dir = app.settings.remote.install_dir.clone();
     let download = app.settings.remote.helper_download;
@@ -978,6 +1099,7 @@ pub fn connect(app: &mut App, id: ConnId, started: Started) {
     };
     if view.attempt.is_some()
         || view.live.is_some()
+        || view.queued.is_some()
         || matches!(view.state, ConnState::Connected { .. })
         || (started == Started::Automatic && view.automation_stopped)
     {
@@ -1003,21 +1125,32 @@ pub fn connect(app: &mut App, id: ConnId, started: Started) {
     let Some(state_dir) = state_dir else {
         return fail_view(app, id, Fail::HelperFailed { detail: None }, None);
     };
-    let lock = match attempt::lock_id(&state_dir, &id) {
-        Ok(Some(lock)) => lock,
-        Ok(None) => return fail_view(app, id, Fail::OtherWindow, None),
-        Err(e) => {
-            let d = attempt::text_details(&e.to_string());
-            return fail_view(app, id, Fail::HelperFailed { detail: d }, None);
-        }
+    let lock = match kept.take() {
+        Some(lock) => lock,
+        None => match attempt::lock_id(&state_dir, &id) {
+            Ok(Some(lock)) => {
+                app.ssh.registry.took_lock(id, &lock);
+                lock
+            }
+            // This window's own end of the connection still runs: the connect waits for it.
+            Ok(None) if app.ssh.registry.holds_lock(&id) => return queue(app, id, started),
+            Ok(None) => return fail_view(app, id, Fail::OtherWindow, None),
+            Err(e) => {
+                let d = attempt::text_details(&e.to_string());
+                return fail_view(app, id, Fail::HelperFailed { detail: d }, None);
+            }
+        },
     };
     let opts = match attempt::connect_options(&install_dir, download) {
         Ok(o) => o,
         Err(e) => {
+            *kept = Some(lock);
             let d = attempt::text_details(&crate::remote::connect::error_text(lang, &e));
             return fail_view(app, id, Fail::HelperFailed { detail: d }, None);
         }
     };
+    // The same setting parsed again: the reconnects run with what this connect ran with.
+    let reconnect = attempt::connect_options(&install_dir, download).ok();
     let req = plan_request(target.words(), &state_dir);
     let reg = &mut app.ssh.registry;
     let Some((n, sp)) = reg.start(|n| Job {
@@ -1027,7 +1160,7 @@ pub fn connect(app: &mut App, id: ConnId, started: Started) {
         opts: Some(opts),
         folder: entry.start_folder.clone(),
     }) else {
-        drop(lock);
+        *kept = Some(lock);
         return fail_view(app, id, Fail::HelperFailed { detail: None }, None);
     };
     let a = new_attempt(
@@ -1038,6 +1171,7 @@ pub fn connect(app: &mut App, id: ConnId, started: Started) {
             grants: Grants::new(&entry.auth, started == Started::User),
             test: false,
             lock: Some(lock),
+            reconnect,
             state_dir,
             given: None,
         },
@@ -1049,20 +1183,90 @@ pub fn connect(app: &mut App, id: ConnId, started: Started) {
     reg.events.push(ConnEvent::State(id));
 }
 
-/// Connects again after a failure.
-pub fn retry(app: &mut App, id: ConnId) {
-    connect(app, id, Started::User);
+/// A connect of `id` while this window's own end of that connection still holds its lock:
+/// the row shows Connecting, and the connect starts once that end let the lock go
+/// ([`start_queued`]); Stop, Disconnect and the window's close drop it.
+fn queue(app: &mut App, id: ConnId, started: Started) {
+    let reg = &mut app.ssh.registry;
+    if let Some(v) = reg.get_mut(&id) {
+        v.queued = Some(started);
+        v.state = ConnState::Busy(Busy::Connecting);
+        reg.events.push(ConnEvent::State(id));
+    }
 }
 
-/// Stops the attempt of `id`: open questions are refused and the worker ends the master; the
-/// connection stays busy until the worker is done, then shows Idle.
-pub fn stop(app: &mut App, id: ConnId) {
-    if let Some(a) = app
+/// The connects that waited for this window's own end of their connection start once that
+/// end let the lock go; one whose lock another window took meanwhile fails as usual.
+fn start_queued(app: &mut App) {
+    let reg = &mut app.ssh.registry;
+    let mut ready = Vec::new();
+    for v in reg.conns.iter_mut() {
+        let id = v.entry.id;
+        let ours = (reg.own_locks.iter()).any(|(i, w)| *i == id && w.strong_count() > 0);
+        if v.queued.is_some() && !ours {
+            ready.extend(v.queued.take().map(|s| (id, s)));
+            v.state = ConnState::Idle;
+            reg.events.push(ConnEvent::State(id));
+        }
+    }
+    for (id, started) in ready {
+        connect_with(app, id, started, &mut None);
+    }
+}
+
+/// Connects again after a failure. A connection whose reconnects gave up keeps its place: after
+/// a passing failure its supervisor runs one more cycle; after a stop that needs the user (a
+/// login, a host key, the keyring) its link ends, the place stays with its documents, and a new
+/// connect started by the user takes that place again.
+pub fn retry(app: &mut App, id: ConnId) {
+    let place = app
         .ssh
         .registry
         .get_mut(&id)
-        .and_then(|v| v.attempt.as_mut())
+        .and_then(|v| v.live.as_ref())
+        .map(|l| l.place);
+    let Some(place) = place else {
+        return connect(app, id, Started::User);
+    };
+    let state = crate::remote::remote_of(app, place).map(vr_remote::remote::Remote::state);
+    let login = matches!(
+        state,
+        Some(vr_remote::remote::LinkState::Failed(
+            vr_remote::remote::FailReason::Login(_)
+        ))
+    );
+    if !login {
+        return crate::remote::lifecycle::retry_place(app, place);
+    }
+    let reg = &mut app.ssh.registry;
+    let Some(v) = reg.get_mut(&id) else {
+        return;
+    };
+    let Some(mut live) = v.live.take() else {
+        return;
+    };
+    v.refill = Some(place);
+    v.state = ConnState::Idle;
+    // The new connect keeps this window's lock while the old masters end; a connect that does
+    // not start hands it back, to go after those masters.
+    let mut kept = live.lock.take();
+    connect_with(app, id, Started::User, &mut kept);
+    live.lock = kept;
+    crate::remote::retire_owned(app, place, live);
+}
+
+/// Stops the attempt of `id`: open questions are refused and the worker ends the master; the
+/// connection stays busy until the worker is done, then shows Idle. A connect that waits for
+/// this window's own end of the connection is dropped: Idle at once.
+pub fn stop(app: &mut App, id: ConnId) {
+    let reg = &mut app.ssh.registry;
+    if let Some(v) = reg.get_mut(&id)
+        && v.queued.take().is_some()
     {
+        v.state = ConnState::Idle;
+        reg.events.push(ConnEvent::State(id));
+    }
+    if let Some(a) = reg.get_mut(&id).and_then(|v| v.attempt.as_mut()) {
         a.dismissed = true;
         a.refuse_open();
         a.cancel.store(true, Ordering::SeqCst);
@@ -1090,8 +1294,13 @@ pub fn test(app: &mut App, form: u64, entry: SavedConnection, typed: Option<Secr
         let d = attempt::text_details(i18n::t(lang, "ssh_attempt.too_many"));
         return fail(reg, Fail::HelperFailed { detail: d }, None);
     }
+    // Still ending in this window is told apart from another window's hold: the row is idle but the lock is still ours.
     if reg.in_use(&entry.id) {
         let d = attempt::text_details(i18n::t(lang, "ssh_attempt.in_use"));
+        return fail(reg, Fail::OtherWindow, d);
+    }
+    if reg.holds_lock(&entry.id) {
+        let d = attempt::text_details(i18n::t(lang, "ssh_attempt.ending"));
         return fail(reg, Fail::OtherWindow, d);
     }
     let Some(target) = super::store::target(&entry) else {
@@ -1101,7 +1310,10 @@ pub fn test(app: &mut App, form: u64, entry: SavedConnection, typed: Option<Secr
         return fail(reg, Fail::HelperFailed { detail: None }, None);
     };
     let lock = match attempt::lock_id(&state_dir, &entry.id) {
-        Ok(Some(lock)) => lock,
+        Ok(Some(lock)) => {
+            reg.took_lock(entry.id, &lock);
+            lock
+        }
         Ok(None) => return fail(reg, Fail::OtherWindow, None),
         Err(e) => {
             let d = attempt::text_details(&e.to_string());
@@ -1128,6 +1340,7 @@ pub fn test(app: &mut App, form: u64, entry: SavedConnection, typed: Option<Secr
             grants: Grants::new(&entry.auth, true),
             test: true,
             lock: Some(lock),
+            reconnect: None,
             state_dir,
             given: typed,
         },
@@ -1224,71 +1437,140 @@ pub fn list(app: &App) -> &[ConnView] {
     app.ssh.registry.list()
 }
 
-/// One pass: attempts move on, connections that came up become SSH places.
+/// A connection that came up, for [`tick`] to place.
+struct Up {
+    id: ConnId,
+    reached: Box<Reached>,
+    lock: Option<IdLock>,
+    opts: Option<ConnectOptions>,
+}
+
+/// One pass: attempts move on, connections that came up become SSH places, connects that
+/// waited for this window's own end of their connection start.
 pub fn tick(app: &mut App, now: Instant) {
     let lang = app.lang();
     let reached = app.ssh.registry.pump(lang, now);
-    for (id, r, lock) in reached {
-        place(app, id, *r, lock);
+    for up in reached {
+        place(app, up);
     }
+    start_queued(app);
 }
 
-/// A connection that came up becomes an SSH place with its first folder; the place records the
-/// connection's id, the registry keeps the master and the lock. A refused place ends the helper
-/// and the master on a worker and shows the failure.
-fn place(app: &mut App, id: ConnId, reached: Reached, lock: Option<IdLock>) {
+/// A connection that came up becomes an SSH place with its first folder (the place a retry
+/// after a login stop left behind takes it again); the place records the connection's id, the
+/// registry keeps the masters, the link and the lock, and the place's supervisor reconnects it
+/// after a drop through a [`Restarter`] (with the options of its own connect). A refused place
+/// ends the supervisor, the helper and the master on a worker and shows the failure.
+fn place(app: &mut App, up: Up) {
+    let Up {
+        id,
+        reached,
+        lock,
+        opts,
+    } = up;
     let Reached {
         master,
         link,
         remote,
         folder,
-    } = reached;
-    let target = app
-        .ssh
-        .registry
-        .get_mut(&id)
-        .and_then(|v| super::store::target(&v.entry))
-        .map(|t| t.as_str().to_string());
-    let placed = match target {
-        Some(target) => app
-            .add_ssh(crate::places::NewSsh {
-                target,
-                server: RemoteFs::new(remote.clone()),
-                remote,
-                link: None,
-                life: None,
-                folders: vec![folder],
-            })
-            .map_err(|new| Some(new.remote)),
-        None => {
-            remote.shutdown(true);
-            Err(None)
+    } = *reached;
+    let masters: Masters = Arc::new(std::sync::Mutex::new(vec![master]));
+    let reg = &mut app.ssh.registry;
+    let Some(v) = reg.conns.iter_mut().find(|v| v.entry.id == id) else {
+        remote.shutdown(true);
+        return end_on_worker(None, take_all(&masters), link, lock);
+    };
+    let target = super::store::target(&v.entry).map(|t| t.as_str().to_string());
+    let refill = v.refill.take();
+    let held = (v.held.as_ref()).map(|h| HeldCopy {
+        kind: h.kind,
+        binding: h.binding,
+        secret: Secret::new(h.secret.expose().to_vec()),
+    });
+    let Some(target) = target else {
+        remote.shutdown(true);
+        end_on_worker(None, take_all(&masters), link, lock);
+        return fail_view(app, id, Fail::HelperFailed { detail: None }, None);
+    };
+    let install_dir = opts.as_ref().map(|o| o.install_dir.clone());
+    let server = RemoteFs::new(remote.clone());
+    let connector = opts.map(|opts| {
+        let mut restarter = Restarter {
+            link: link.clone(),
+            entry: v.entry.clone(),
+            backend: reg.backend.clone(),
+            connectors: reg.connectors.clone(),
+            masters: masters.clone(),
+            secrets: reg.secrets.clone(),
+            held,
+            n: 0,
+        };
+        let restart = Box::new(move |s: &vr_remote::supervisor::Stop| restarter.restart(s));
+        reg.connectors.connector(&link, opts, restart)
+    });
+    let life = crate::remote::lifecycle::life_of(&remote, server.clone(), connector);
+    let new = crate::places::NewSsh {
+        target,
+        server,
+        remote,
+        link: None,
+        life: Some(life),
+        folders: vec![folder],
+    };
+    let refill = refill.filter(|p| {
+        app.places
+            .ssh(*p)
+            .is_some_and(|s| s.conn == Some(id) && s.live().is_none())
+    });
+    let placed = match refill {
+        Some(p) => app.refill_ssh(p, new, Vec::new()),
+        None => app.add_ssh(new),
+    };
+    let (place, install_dir) = match (placed, install_dir) {
+        (Ok(place), Some(dir)) => (place, dir),
+        (Ok(place), None) => {
+            // Not reached: a connect always has its options. The place goes with its link.
+            crate::remote::lifecycle::disconnect_place(app, place);
+            end_on_worker(None, take_all(&masters), link, lock);
+            return fail_view(app, id, Fail::HelperFailed { detail: None }, None);
+        }
+        (Err(new), _) => {
+            let mut new = *new;
+            let sup = new.life.as_mut().and_then(|l| l.take_supervisor());
+            if let Some(sup) = sup {
+                sup.stop();
+            }
+            end_on_worker(Some(new.remote), take_all(&masters), link, lock);
+            return fail_view(app, id, Fail::HelperFailed { detail: None }, None);
         }
     };
-    match placed {
-        Ok(place) => {
-            if let Some(ws) = app.places.ssh_mut(place) {
-                ws.conn = Some(id);
-            }
-            let reg = &mut app.ssh.registry;
-            if let Some(v) = reg.get_mut(&id) {
-                v.state = ConnState::Connected { place };
-                v.live = Some(LiveConn { master, link, lock });
-            }
-            reg.events.push(ConnEvent::State(id));
-        }
-        Err(remote) => {
-            end_on_worker(remote, master, link, lock);
-            fail_view(app, id, Fail::HelperFailed { detail: None }, None);
-        }
+    if let Some(ws) = app.places.ssh_mut(place) {
+        ws.conn = Some(id);
     }
+    let reg = &mut app.ssh.registry;
+    if let Some(v) = reg.get_mut(&id) {
+        v.state = ConnState::Connected { place };
+        v.live = Some(LiveConn {
+            masters,
+            link,
+            lock,
+            install_dir,
+            place,
+        });
+    }
+    reg.events.push(ConnEvent::State(id));
 }
 
-/// Ends a connection that came up but is not kept, on a worker: the helper, then the master,
-/// then the lock.
+/// Every master of `masters`, taken out.
+fn take_all(masters: &Masters) -> Vec<Box<dyn MasterHandle>> {
+    std::mem::take(&mut *super::connector::lock(masters))
+}
+
+/// Ends a connection that came up but is not kept, on a worker: the helper, then the masters
+/// (newest first), then its socket folder, then the lock.
 fn end_on_worker(
     remote: Option<vr_remote::remote::Remote>,
-    master: Box<dyn MasterHandle>,
+    masters: Vec<Box<dyn MasterHandle>>,
     link: Link,
     lock: Option<IdLock>,
 ) {
@@ -1298,7 +1580,10 @@ fn end_on_worker(
             if let Some(r) = remote {
                 r.shutdown(true);
             }
-            master.end(&link);
+            for m in masters.into_iter().rev() {
+                m.end(&link);
+            }
+            remove_own_folder(&link);
             drop(lock);
         });
 }

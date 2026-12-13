@@ -2,9 +2,9 @@
 //! connect (the deleted-on-server wording, AC-R8; the loop staying awake for server calls; a
 //! server path never resolved on this disk by the configuration check, SEC-R8, AC-R17), and the
 //! per-place lifecycle: closing one place by its section (AC-S3, SEC-S4, SEC-S7), a drop shown
-//! only by that place (AC-S4), a link that needs a new login leaving the place offline without
-//! a tab, a retry that never starts a connect (SEC-S2-26), the next started helper of a dropped
-//! place's target filling that place, and the quit naming every place's files.
+//! only by that place (AC-S4), a retry that never starts a connect (SEC-S2-26), the next started
+//! helper of a dropped place's target filling that place, and the quit naming every place's
+//! files.
 //!
 //! No test runs ssh or touches `~/.ssh`: the connect tests use the fake backend of
 //! `remote_connect_tests`, and the ControlPath case a shim in place of ssh. Every program a
@@ -620,7 +620,7 @@ impl Clock for NoWait {
 }
 
 /// Passes the first wait when `first`, then holds every wait until the supervisor stops: the
-/// link stays in the state it reached (reconnecting, or waiting for a login).
+/// link stays in the state it reached (reconnecting).
 struct Hold {
     first: bool,
 }
@@ -649,7 +649,7 @@ impl Connector for NeverBack {
     }
 }
 
-/// The ssh master is gone: the supervisor asks for a login.
+/// The ssh master is gone and this connector cannot start it: every try fails and is retried.
 struct NoMaster;
 
 impl Connector for NoMaster {
@@ -873,46 +873,9 @@ fn drop_shows_only_in_own_tabs() {
     }
 }
 
-// ---- a link that needs a new login ------------------------------------------------------------
-
-/// The link of a place needs a new login: no tab opens; the place goes offline in its
-/// section with one notice named by its target, and keeps its tabs; a retry says it needs a
-/// login and starts nothing; "reconnected" later says the link came back.
-#[test]
-fn login_needed_leaves_the_place_offline_without_a_tab() {
-    let mut w = Tied(world(true));
-    let a = connect_place(&mut w, "bob@h");
-    let tabs = w.app.terminal.tabs.len();
-    supervise(&mut w.app, a, Hold { first: true });
-    w.app.notices.clear();
-    w.fake.handles.lock().unwrap()[0].kill();
-    let needed = w.app.tf("rlife.login_needed", &[("target", &"bob@h")]);
-    run_until(&mut w.app, "bob@h's login needed", |app| {
-        link_state(app, a) == Some(LinkState::LoginNeeded) && notices(app).contains(&needed)
-    });
-    assert_eq!(w.app.terminal.tabs.len(), tabs, "no tab opens");
-    assert!(w.app.places.ssh(a).is_some(), "the place stays");
-    let sec = w.app.explorer.section(a).expect("its section stays");
-    assert!(!sec.live, "its section shows the place offline");
-    w.app.notices.clear();
-    lifecycle::retry_place(&mut w.app, a);
-    assert!(
-        w.app.remote_ui.handover.is_none(),
-        "a retry connects nothing"
-    );
-    assert!(notices(&w.app).contains(&needed), "{}", notices(&w.app));
-    lifecycle::apply(&mut w.app, a, RemoteEvent::Reconnected);
-    let reconnected = w.app.tf("rlife.reconnected", &[("target", &"bob@h")]);
-    assert!(
-        notices(&w.app).contains(&reconnected),
-        "{}",
-        notices(&w.app)
-    );
-}
-
 // ---- the next connect of a dropped place's target (review S10a) --------------------------------
 
-/// A place whose link needs a login again does not block its target, and the next started
+/// A place whose link is down and still trying does not block its target, and the next started
 /// helper for it fills that same place: its old link (supervisor, helper) ends and its old
 /// server tab goes, so a shared user ControlPath can never leave two live places on one target.
 #[test]
@@ -922,8 +885,8 @@ fn a_dropped_place_is_filled_by_the_next_connect_of_its_target() {
     let old = remote_of(&w.app, a);
     supervise(&mut w.app, a, Hold { first: true });
     w.fake.handles.lock().unwrap()[0].kill();
-    run_until(&mut w.app, "bob@h's login needed", |app| {
-        link_state(app, a) == Some(LinkState::LoginNeeded)
+    run_until(&mut w.app, "bob@h's second try waiting", |app| {
+        link_state(app, a) == Some(LinkState::Reconnecting { n: 2 })
     });
     connect_to(&mut w.app, "bob@h").unwrap();
     run_until(&mut w.app, "the same place connected again", |app| {
@@ -1285,8 +1248,8 @@ fn closing_a_place_ends_a_handover_to_its_target() {
     let a = connect_place(&mut w, "bob@h");
     supervise(&mut w.app, a, Hold { first: true });
     w.fake.handles.lock().unwrap()[0].kill();
-    run_until(&mut w.app, "bob@h's login needed", |app| {
-        link_state(app, a) == Some(LinkState::LoginNeeded)
+    run_until(&mut w.app, "bob@h's second try waiting", |app| {
+        link_state(app, a) == Some(LinkState::Reconnecting { n: 2 })
     });
     connect_to(&mut w.app, "bob@h").unwrap();
     assert!(w.app.remote_ui.handover.is_some());
