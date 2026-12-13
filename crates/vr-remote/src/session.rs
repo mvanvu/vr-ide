@@ -524,6 +524,16 @@ impl Shared {
                 Ok(())
             }
             ServerMsg::Res { stream, res } => {
+                // A violation is judged while the slot is still registered: removing it first would
+                // drop its sender and let the waiting stream see a dead link before the session
+                // records the violation.
+                let known = st
+                    .slots
+                    .get(&stream)
+                    .ok_or(Violation::UnknownStream { stream })?;
+                if !known.cancelled && res.as_ref().is_ok_and(|r| !answer_fits(known.op, r)) {
+                    return Err(Violation::WrongResponse { stream });
+                }
                 let slot = st
                     .slots
                     .remove(&stream)
@@ -543,8 +553,7 @@ impl Shared {
                     return Ok(());
                 }
                 let d = match res {
-                    Ok(r) if answer_fits(slot.op, &r) => Delivery::Item(Item::Done(r), 0),
-                    Ok(_) => return Err(Violation::WrongResponse { stream }),
+                    Ok(r) => Delivery::Item(Item::Done(r), 0),
                     Err(RpcError::Cancelled) => Delivery::Fail(RemoteError::Cancelled),
                     Err(e) => Delivery::Fail(RemoteError::Rpc(e)),
                 };
