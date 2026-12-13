@@ -963,7 +963,7 @@ fn legacy_ssh_and_remote_sections_restore_no_place() {
     for cursor in 0..app.explorer.rows.len() {
         app.explorer.cursor = cursor;
         app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-        assert!(app.remote_ui.connect.is_none() && app.remote_ui.handover.is_none());
+        assert!(app.remote_ui.handover.is_none());
     }
     session::save_on_quit(&mut app);
     close(app);

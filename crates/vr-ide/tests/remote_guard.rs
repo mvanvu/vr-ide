@@ -2720,7 +2720,7 @@ fn session_case() {
             assert!(app.docs.is_empty(), "the decoy file is not opened");
             assert!(app.places.all().is_empty(), "no SSH place restored");
             assert!(app.terminal.tabs.is_empty(), "nothing spawned");
-            assert!(app.remote_ui.connect.is_none(), "no connect started");
+            assert!(app.remote_ui.handover.is_none(), "no connect started");
         }),
     );
     wrong.extend(sweep.finish());

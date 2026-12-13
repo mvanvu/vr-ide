@@ -579,12 +579,7 @@ fn remote_terminal_a_start_the_server_refuses_shows_why_in_the_tab() {
     // A server tab of the SSH place in a folder its server does not have.
     let place = app.places.all()[0].id();
     let at = vr_core::place::At::new(place, gone.clone());
-    assert!(term::add_ssh_main_tab(
-        &mut app,
-        place,
-        Some(at),
-        "devbox".into()
-    ));
+    assert!(term::add_place_tab(&mut app, place, Some(at)));
     wait_status(&app, TermStatus::Exited(vr_remote::pty::END_UNKNOWN));
     // The tab ends as soon as the reason is written to its pipe; the emulator may draw the
     // text a little later.
@@ -674,7 +669,6 @@ fn local_app_with_place(local: &Path, folders: &[&Path]) -> (App, Server, PlaceI
     let live = Live {
         remote: remote.clone(),
         fs: PlaceFs::remote(id, Arc::new(fs.clone())).expect("a server file system"),
-        server: Some(fs.clone()),
         link: None,
         life: None,
     };

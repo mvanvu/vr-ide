@@ -1926,7 +1926,6 @@ fn two_places(target: &str, host: &str) -> TwoPlaces {
     let live = Live {
         remote,
         fs: vr_fs::PlaceFs::remote(id, std::sync::Arc::new(rfs)).unwrap(),
-        server: None,
         link: None,
         life: None,
     };
@@ -2191,8 +2190,6 @@ fn section_header_validated_target_only() {
 #[test]
 fn section_header_x_closes_and_enter_reconnects_its_place() {
     let (_d, mut app) = project();
-    // Reconnecting starts a connect (S11): over the fake backend, never ssh.
-    app.remote_ui.backend = crate::remote_connect_tests::Fake::new(true, Vec::new());
     let id = app.places.test_add("bob@devbox");
     let p = PathBuf::from("/nonexistent-s3/home/bob/p");
     let gone = PathBuf::from("/nonexistent-s3/home/bob/gone");
@@ -2229,16 +2226,18 @@ fn section_header_x_closes_and_enter_reconnects_its_place() {
     assert!(app.explorer.section(id).unwrap().tree.children.is_empty());
 
     let before = explorer::place_actions().len();
-    // Enter on the header reconnects; the window's own place is never the one acted on.
+    // Enter on the header retries its link; the window's own place is never the one acted on.
+    // A place without a connection has no link to retry: one notice says so and nothing
+    // connects.
     app.explorer.cursor = header;
+    app.notices.clear();
     app.handle_key(key(KeyCode::Enter));
-    // A place without a connection reconnects with a new connect (S11); each one is ended so
-    // its popup takes none of the clicks below.
     assert!(
-        app.remote_ui.connect.is_some(),
-        "Enter on the header starts a connect"
+        app.remote_ui.handover.is_none(),
+        "Enter on the header starts no connect"
     );
-    crate::remote::abort(&mut app);
+    let not_remote = app.t("rleave.not_remote").to_string();
+    assert!(app.notices.iter().any(|n| n.text == not_remote));
     // A click on the title reconnects too, and so does the state line under it, wherever it is
     // clicked (it has no x).
     draw(&mut app, 80, 24);
@@ -2252,7 +2251,6 @@ fn section_header_x_closes_and_enter_reconnects_its_place() {
             row,
             modifiers: KeyModifiers::NONE,
         });
-        crate::remote::abort(app);
     };
     click(&mut app, a.x + 2, y);
     click(&mut app, x, y + 1);
@@ -2722,7 +2720,6 @@ fn second_place(
     let live = Live {
         remote,
         fs: vr_fs::PlaceFs::remote(id, std::sync::Arc::new(rfs)).unwrap(),
-        server: None,
         link: None,
         life: None,
     };

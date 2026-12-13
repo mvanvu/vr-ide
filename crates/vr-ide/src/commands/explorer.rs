@@ -1146,8 +1146,8 @@ pub fn sync_places(app: &mut App) {
         .iter()
         .filter(|s| s.id() != primary)
         .map(|s| {
-            // A link whose reconnects gave up (or was closed) shows its section disconnected;
-            // Enter on the header retries it.
+            // A link whose reconnects gave up (or was closed, or needs a new login) shows its
+            // section disconnected; Enter on the header retries it.
             let up = s
                 .live()
                 .filter(|l| !crate::remote::lifecycle::link_given_up(&l.remote.state()));
@@ -1725,14 +1725,15 @@ pub(crate) fn place_actions() -> Vec<(PlaceAction, PlaceId)> {
 }
 
 /// Runs a header action through the place lifecycle (plan ssh-ws §2): the x button closes
-/// the place, a disconnected header reconnects it. The decision is code's (USER-13); the
+/// the place, a disconnected header retries its link
+/// ([`crate::remote::lifecycle::retry_place`]). The decision is code's (USER-13); the
 /// lifecycle asks the user only when the place has unsaved work.
 fn place_action(app: &mut App, action: PlaceAction, place: PlaceId) {
     #[cfg(test)]
     PLACE_ACTIONS.with(|a| a.borrow_mut().push((action, place)));
     match action {
         PlaceAction::Close => crate::remote::lifecycle::close_place_asking(app, place),
-        PlaceAction::Reconnect => crate::remote::lifecycle::reconnect_place(app, place),
+        PlaceAction::Reconnect => crate::remote::lifecycle::retry_place(app, place),
     }
     app.dirty = true;
 }

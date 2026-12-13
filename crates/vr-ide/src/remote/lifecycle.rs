@@ -1,9 +1,9 @@
 //! The life of each SSH place after its connect (plan ssh-ws §2): its link's events become
-//! notices named by that place's target, file re-checks of that place and a login tab opened
-//! again for it; the status row segment shows the active place's link state. The close of one
-//! place (its SSH tab, its section's x) asks once when something of it is
-//! still open, then ends only that place: its editors and terminals, its
-//! supervisor, its helper and, when vr-ide owns it, its ssh master.
+//! notices named by that place's target and file re-checks of that place; a link that needs a
+//! new login leaves the place offline in its section. The status row segment shows the active
+//! place's link state. The close of one place (its section's x) asks once when something of it
+//! is still open, then ends only that place: its editors and terminals, its supervisor, its
+//! helper and, when vr-ide owns it, its ssh master.
 //!
 //! Everything the user reads about a server here names it by the target the one validator
 //! accepted at the connect (SEC-R10, SEC-R21, SEC-S8), never by what the helper or a remote
@@ -19,7 +19,6 @@ use vr_remote::supervisor::{Connector, Supervisor, SystemClock};
 use crate::app::{App, NoticeLevel};
 use crate::commands::dialog::DialogAction;
 use crate::commands::file::{SaveOutcome, save_doc};
-use crate::commands::terminal::TermRole;
 use crate::places::{PlaceId, SshState};
 use crate::ui::dialog::{ConfirmDialog, DialogWidget};
 use crate::ui::safe_text::sanitize;
@@ -79,18 +78,9 @@ pub(crate) fn life_with(remote: &vr_remote::remote::Remote, sup: Option<Supervis
     }
 }
 
-#[cfg(test)]
-impl Life {
-    /// Takes the events still queued and counts them.
-    pub(crate) fn queued(&self) -> usize {
-        self.events.try_iter().count()
-    }
-}
-
 /// The events that came since the last tick, applied in order (from `remote::tick`).
 pub fn tick(app: &mut App) {
     drain_places(app);
-    open_queued_logins(app);
     leave_when_saved(app);
 }
 
@@ -105,24 +95,6 @@ fn drain_places(app: &mut App) {
         .collect();
     for (id, ev) in events {
         apply(app, id, ev);
-    }
-}
-
-/// The logins queued behind a connect (plan ssh-ws §2 m3) open once no connect runs, whichever
-/// way it ended; a place whose link no longer waits for a login is skipped.
-fn open_queued_logins(app: &mut App) {
-    if app.remote_ui.connect.is_some() || app.remote_ui.pending_login.is_empty() {
-        return;
-    }
-    for id in std::mem::take(&mut app.remote_ui.pending_login) {
-        if !super::waits_for_login(app, id) {
-            continue;
-        }
-        if super::reopen_login(app, id) == super::Reopen::Opened {
-            let target = host(app, id);
-            let text = app.tf("rleave.login_opened", &[("target", &target)]);
-            say(app, id, NoticeLevel::Warning, text);
-        }
     }
 }
 
@@ -155,10 +127,13 @@ fn set_down(app: &mut App, id: PlaceId, down: bool) -> bool {
 }
 
 /// Whether a link in `state` will not come back without the user (its supervisor gave up, the
-/// reconnect was refused, or it was closed): its section shows the place disconnected, and
-/// Enter on its header retries ([`reconnect_place`]).
+/// reconnect was refused, the server needs a new login, or it was closed): its section shows
+/// the place disconnected, and Enter on its header retries ([`retry_place`]).
 pub(crate) fn link_given_up(state: &LinkState) -> bool {
-    matches!(state, LinkState::Failed(_) | LinkState::Closed)
+    matches!(
+        state,
+        LinkState::Failed(_) | LinkState::LoginNeeded | LinkState::Closed
+    )
 }
 
 /// Applies one link event of SSH place `id` to that place only (plan ssh-ws §2 Drop: only its
@@ -170,28 +145,19 @@ pub(crate) fn apply(app: &mut App, id: PlaceId, ev: RemoteEvent) {
     app.dirty = true;
     let target = host(app, id);
     match ev {
-        RemoteEvent::StateChanged(
-            state @ (LinkState::Stalled | LinkState::Reconnecting { .. }),
-        ) => {
-            // A Reconnecting after a login means the master answers again.
-            if matches!(state, LinkState::Reconnecting { .. }) {
-                super::hide_login(app, id);
-            }
+        RemoteEvent::StateChanged(LinkState::Stalled | LinkState::Reconnecting { .. }) => {
             if !set_down(app, id, true) {
                 let text = app.tf("rlife.lost", &[("target", &target)]);
                 say(app, id, NoticeLevel::Warning, text);
             }
         }
+        // The server needs a new login: no login tab opens; the place goes offline
+        // in its section with one notice, its documents and held saves kept.
         RemoteEvent::StateChanged(LinkState::LoginNeeded) => {
             set_down(app, id, true);
-            // The supervisor asks once per cycle; the tab opens once with it (AC-R13).
-            let text = match super::reopen_login(app, id) {
-                super::Reopen::Opened => app.tf("rleave.login_opened", &[("target", &target)]),
-                super::Reopen::Queued | super::Reopen::Not => {
-                    app.tf("rlife.login_needed", &[("target", &target)])
-                }
-            };
+            let text = app.tf("rlife.login_needed", &[("target", &target)]);
             say(app, id, NoticeLevel::Warning, text);
+            crate::commands::explorer::sync_places(app);
         }
         RemoteEvent::StateChanged(LinkState::Failed(why)) => {
             set_down(app, id, true);
@@ -215,7 +181,6 @@ pub(crate) fn apply(app: &mut App, id: PlaceId, ev: RemoteEvent) {
         }
         RemoteEvent::StateChanged(LinkState::Connected | LinkState::Closed) => {}
         RemoteEvent::Reconnected => {
-            super::hide_login(app, id);
             set_down(app, id, false);
             let text = app.tf("rlife.reconnected", &[("target", &target)]);
             say(app, id, NoticeLevel::Info, text);
@@ -422,37 +387,55 @@ fn ask_not_same(app: &mut App, id: PlaceId, why: &FailReason) {
     );
 }
 
-/// One more reconnect cycle of SSH place `id`'s own link after the tries ran out or a launch
-/// failed. A link that cannot take one goes to [`reconnect_place`], which connects again or
-/// asks; a link that is up or already trying says so; a place not in the window, or without a
-/// connection, says it is not connected.
+/// SSH place `id` is retried (plan ssh-ws §2 Drop: Enter on its header, or the Retry action),
+/// decided by code: one more reconnect cycle of its own link after the tries ran out or a
+/// launch failed, while that link can take one. Another server or folder keeps its question
+/// ([`ask_not_same`]); a link that ended for good (a protocol break, another helper version, no
+/// supervisor to retry) says why again; a link that needs a new login says so; a link that is
+/// up or already trying says so; a place not in the window, without a connection or with a
+/// closed link, says it is not connected. Nothing here starts a new connect.
 pub fn retry_place(app: &mut App, id: PlaceId) {
     let target = host(app, id);
     let a: [(&str, &dyn std::fmt::Display); 1] = [("target", &target)];
-    let Some(live) = app.places.ssh(id).and_then(|s| s.live()) else {
-        let text = app.t("rleave.not_remote").to_string();
-        app.warn(text);
-        return;
-    };
-    let state = live.remote.state();
-    let supervised = live.life.as_ref().is_some_and(|l| l.supervisor.is_some());
-    let text = match (state, supervised) {
-        (LinkState::Failed(why), true) if retryable(&why) => {
+    let link = app.places.ssh(id).and_then(|s| s.live()).map(|l| {
+        let supervised = l.life.as_ref().is_some_and(|l| l.supervisor.is_some());
+        (l.remote.state(), supervised)
+    });
+    let (level, text) = match link {
+        None | Some((LinkState::Closed, _)) => {
+            (NoticeLevel::Warning, app.t("rleave.not_remote").to_string())
+        }
+        Some((LinkState::Failed(why), true)) if retryable(&why) => {
             if let Some(sup) = life_mut(app, id).and_then(|l| l.supervisor.as_ref()) {
                 sup.retry();
             }
-            app.tf("rleave.retrying", &a)
+            (NoticeLevel::Info, app.tf("rleave.retrying", &a))
         }
-        (LinkState::Failed(_) | LinkState::Closed, _) => {
-            reconnect_place(app, id);
+        Some((LinkState::Failed(why), _))
+            if matches!(
+                why,
+                FailReason::DifferentServer | FailReason::DifferentFolder
+            ) =>
+        {
+            ask_not_same(app, id, &why);
             return;
         }
-        (LinkState::Connected, _) => app.tf("rleave.retry_connected", &a),
-        (LinkState::Stalled | LinkState::Reconnecting { .. } | LinkState::LoginNeeded, _) => {
-            app.tf("rleave.retry_busy", &a)
+        Some((LinkState::Failed(why), _)) => {
+            let reason = fail_text(app, &why);
+            let b: [(&str, &dyn std::fmt::Display); 2] = [("target", &target), ("reason", &reason)];
+            (NoticeLevel::Error, app.tf("rlife.failed", &b))
+        }
+        Some((LinkState::LoginNeeded, _)) => {
+            (NoticeLevel::Warning, app.tf("rlife.login_needed", &a))
+        }
+        Some((LinkState::Connected, _)) => {
+            (NoticeLevel::Info, app.tf("rleave.retry_connected", &a))
+        }
+        Some((LinkState::Stalled | LinkState::Reconnecting { .. }, _)) => {
+            (NoticeLevel::Info, app.tf("rleave.retry_busy", &a))
         }
     };
-    app.notify(NoticeLevel::Info, text);
+    app.notify(level, text);
 }
 
 /// What a close question is about.
@@ -460,7 +443,7 @@ pub fn retry_place(app: &mut App, id: PlaceId) {
 pub enum Leave {
     /// The window closes (ctrl+q, the close button, SIGTERM): every place.
     Quit,
-    /// SSH place `.0` closes (its SSH tab, its section's x); the window,
+    /// SSH place `.0` closes (its section's x); the window,
     /// LOCAL and every other place stay.
     Place(PlaceId),
 }
@@ -515,21 +498,15 @@ fn in_leave(app: &App, i: usize, leave: Leave) -> bool {
     }
 }
 
-/// What `leave` would end now. A place's own `SSH:` tab is not counted (closing it is the
-/// close), nor is a login, which is the link and not a terminal of the workspace.
+/// What `leave` would end now.
 pub fn counts(app: &App, leave: Leave) -> Counts {
     // One pass: a tab's status is set by its reader thread and may change between reads.
     let (mut remote_terminals, mut local_terminals) = (0, 0);
     for t in app.terminal.tabs.iter().filter(|t| t.running()) {
-        if t.connect_login.is_some() {
-            continue;
-        }
         match leave {
             Leave::Quit if t.is_remote() => remote_terminals += 1,
             Leave::Quit => local_terminals += 1,
-            Leave::Place(id) if t.place() == id && t.role() != TermRole::SshMain(id) => {
-                remote_terminals += 1
-            }
+            Leave::Place(id) if t.place() == id => remote_terminals += 1,
             Leave::Place(_) => {}
         }
     }
@@ -705,7 +682,7 @@ fn go(app: &mut App, leave: Leave) {
     }
 }
 
-/// Closes SSH place `id` (plan ssh-ws §2 Close: its SSH tab, its section's x), asking first
+/// Closes SSH place `id` (plan ssh-ws §2 Close: its section's x), asking first
 /// only when it has unsaved files, or other running server terminals.
 pub fn close_place_asking(app: &mut App, id: PlaceId) {
     if app.places.ssh(id).is_none() {
@@ -718,12 +695,12 @@ pub fn close_place_asking(app: &mut App, id: PlaceId) {
 
 /// Ends SSH place `id` and only it (plan ssh-ws §2 Close, AC-S3, SEC-S4): (1) the place leaves
 /// the window first, so nothing closed after it reaches its watches on the server from the UI
-/// thread; a connect or handover to its target in progress ends too (it would bring the place
-/// back); its editors (unsaved text was saved or kept in the recovery folder by the question),
-/// terminals, pickers and queued login close; (2-4) on a worker its supervisor
-/// stops, its helper ends every process of the place, its watches and git let go, its ssh
-/// master gets `-O exit` when vr-ide owns it (never the user's own ControlPath) and vr-ide's
-/// login ssh of it is hung up; (5) its section goes. LOCAL and every other place are untouched.
+/// thread; a handover to its target in progress ends too (it would bring the place back); its
+/// editors (unsaved text was saved or kept in the recovery folder by the question), terminals
+/// and pickers close; (2-4) on a worker its supervisor stops, its helper ends every process of
+/// the place, its watches and git let go, and its ssh master gets `-O exit` when vr-ide owns it
+/// (never the user's own ControlPath); (5) its section goes. LOCAL and every other place are
+/// untouched.
 pub fn disconnect_place(app: &mut App, id: PlaceId) {
     // Named before the place leaves the window: its target goes with it.
     let target = host(app, id);
@@ -754,19 +731,11 @@ fn end_place(app: &mut App, id: PlaceId, then: Option<super::forget::Uninstall>)
     };
     if app
         .remote_ui
-        .connect
-        .as_ref()
-        .is_some_and(|c| c.target == raw_target)
-    {
-        super::abort(app);
-    }
-    if app
-        .remote_ui
         .handover
         .as_ref()
         .is_some_and(|h| h.target == raw_target)
     {
-        super::end_handover(app, false);
+        super::end_handover(app);
     }
     for i in (0..app.docs.len()).rev() {
         if app.views.get(i).is_some_and(|v| v.place == id) {
@@ -774,12 +743,10 @@ fn end_place(app: &mut App, id: PlaceId, then: Option<super::forget::Uninstall>)
         }
     }
     for i in (0..app.terminal.tabs.len()).rev() {
-        let t = &app.terminal.tabs[i];
-        if t.place() == id || t.role() == TermRole::SshMain(id) || t.login_of == Some(id) {
+        if app.terminal.tabs[i].place() == id {
             crate::commands::terminal::close_tab(app, i);
         }
     }
-    app.remote_ui.pending_login.retain(|p| *p != id);
     if app.remote_ui.leaving == Some(Leave::Place(id)) {
         app.remote_ui.leaving = None;
     }
@@ -790,49 +757,4 @@ fn end_place(app: &mut App, id: PlaceId, then: Option<super::forget::Uninstall>)
     crate::git::roots_changed(app);
     app.dirty = true;
     true
-}
-
-/// Reconnects SSH place `id` (plan ssh-ws §2 Drop, Restore: click or Enter on its header, or
-/// the Retry action), decided by code: one more reconnect cycle of its own link while that link
-/// can take one ([`retry_place`]); a place without a connection, or whose link ended for good
-/// (closed, a protocol break, another helper version, no supervisor to retry), gets a new
-/// connect with the visible login that fills the same place and keeps its tabs
-/// ([`super::reconnect`]). Another server or folder keeps its question ([`ask_not_same`]).
-pub fn reconnect_place(app: &mut App, id: PlaceId) {
-    let Some(s) = app.places.ssh(id) else {
-        retry_place(app, id);
-        return;
-    };
-    let link = s.live().map(|l| {
-        let supervised = l.life.as_ref().is_some_and(|l| l.supervisor.is_some());
-        (l.remote.state(), supervised)
-    });
-    match link {
-        None => {
-            super::reconnect(app, id);
-        }
-        Some((LinkState::Failed(why), _))
-            if matches!(
-                why,
-                FailReason::DifferentServer | FailReason::DifferentFolder
-            ) =>
-        {
-            ask_not_same(app, id, &why);
-        }
-        Some((LinkState::Failed(why), supervised)) if !(retryable(&why) && supervised) => {
-            refill(app, id);
-        }
-        Some((LinkState::Closed, _)) => refill(app, id),
-        Some(_) => retry_place(app, id),
-    }
-}
-
-/// The link of SSH place `id` cannot come back: a new connect to its target fills the place
-/// (its old link ends once the new one is in); one notice says so.
-fn refill(app: &mut App, id: PlaceId) {
-    if super::reconnect(app, id) {
-        let target = host(app, id);
-        let text = app.tf("rleave.connecting_again", &[("target", &target)]);
-        app.info(text);
-    }
 }
