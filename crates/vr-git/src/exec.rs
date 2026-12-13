@@ -28,10 +28,13 @@ pub trait GitExec: Send + Sync {
         stdin: Option<&[u8]>,
         lim: &Limits,
     ) -> Result<Output>;
-    /// Metadata of each path (`None` = missing or not readable), in order.
-    fn probe(&self, paths: &[&Path]) -> Vec<Option<PathProbe>>;
-    /// The canonical form of an existing path.
-    fn canonicalize(&self, p: &Path) -> Option<PathBuf>;
+    /// Metadata of each path (`None` = missing or not readable), in order. `Err` when the
+    /// call itself failed (a link that is down, a call that timed out): what the paths are is
+    /// then unknown, which is never the same as missing.
+    fn probe(&self, paths: &[&Path]) -> Result<Vec<Option<PathProbe>>>;
+    /// The canonical form of an existing path; `Ok(None)` when it does not exist or cannot be
+    /// resolved, `Err` when the call itself failed (as for [`GitExec::probe`]).
+    fn canonicalize(&self, p: &Path) -> Result<Option<PathBuf>>;
     /// Kill what runs and refuse later runs with [`GitError::ShutDown`].
     fn shutdown(&self);
 }
@@ -99,17 +102,17 @@ pub(crate) fn canonicalize_local(p: &Path) -> Option<PathBuf> {
 
 /// Probe through `opts.exec`, or locally when there is none (before a runner exists, so a
 /// missing local git still reads as "no repo here" for a missing path).
-pub(crate) fn probe_with(opts: &Options, paths: &[&Path]) -> Vec<Option<PathProbe>> {
+pub(crate) fn probe_with(opts: &Options, paths: &[&Path]) -> Result<Vec<Option<PathProbe>>> {
     match &opts.exec {
         Some(exec) => exec.probe(paths),
-        None => paths.iter().map(|p| probe_local(p)).collect(),
+        None => Ok(paths.iter().map(|p| probe_local(p)).collect()),
     }
 }
 
-pub(crate) fn canonicalize_with(opts: &Options, p: &Path) -> Option<PathBuf> {
+pub(crate) fn canonicalize_with(opts: &Options, p: &Path) -> Result<Option<PathBuf>> {
     match &opts.exec {
         Some(exec) => exec.canonicalize(p),
-        None => canonicalize_local(p),
+        None => Ok(canonicalize_local(p)),
     }
 }
 
@@ -168,14 +171,17 @@ impl Git {
         }
     }
 
+    /// The probes of the worker's cache stamps. A failed call reads as every path missing: the
+    /// stamp then differs from the one of a real answer, so the cache is asked again, never
+    /// hit with a stale entry.
     pub fn probe(&self, paths: &[&Path]) -> Vec<Option<PathProbe>> {
-        let mut v = self.exec.probe(paths);
+        let mut v = self.exec.probe(paths).unwrap_or_default();
         // A short answer from a remote exec reads as missing, never as a panic.
         v.resize(paths.len(), None);
         v
     }
 
-    pub fn canonicalize(&self, p: &Path) -> Option<PathBuf> {
+    pub fn canonicalize(&self, p: &Path) -> Result<Option<PathBuf>> {
         self.exec.canonicalize(p)
     }
 
@@ -238,19 +244,35 @@ mod tests {
                 stderr: String::new(),
             })
         }
-        fn probe(&self, paths: &[&Path]) -> Vec<Option<PathProbe>> {
+        fn probe(&self, paths: &[&Path]) -> Result<Vec<Option<PathProbe>>> {
             self.probes
                 .lock()
                 .unwrap()
                 .extend(paths.iter().map(|p| p.to_path_buf()));
-            Vec::new()
+            Ok(Vec::new())
         }
-        fn canonicalize(&self, _: &Path) -> Option<PathBuf> {
-            None
+        fn canonicalize(&self, _: &Path) -> Result<Option<PathBuf>> {
+            Ok(None)
         }
         fn shutdown(&self) {
             *self.shut.lock().unwrap() = true;
         }
+    }
+
+    /// Every call fails, as a remote exec's calls do while its link is down.
+    struct Down;
+
+    impl GitExec for Down {
+        fn run(&self, _: &Path, _: &[&OsStr], _: Option<&[u8]>, _: &Limits) -> Result<Output> {
+            Err(GitError::Io("not connected".into()))
+        }
+        fn probe(&self, _: &[&Path]) -> Result<Vec<Option<PathProbe>>> {
+            Err(GitError::Io("not connected".into()))
+        }
+        fn canonicalize(&self, _: &Path) -> Result<Option<PathBuf>> {
+            Err(GitError::Io("not connected".into()))
+        }
+        fn shutdown(&self) {}
     }
 
     fn git_with(spy: &Arc<Spy>) -> Git {
@@ -292,9 +314,26 @@ mod tests {
         // The spy answers nothing: each path still gets an answer, missing.
         assert_eq!(git.probe(&[a, a]), vec![None, None]);
         assert_eq!(spy.probes.lock().unwrap().len(), 2);
-        assert_eq!(git.canonicalize(a), None);
+        assert_eq!(git.canonicalize(a), Ok(None));
         git.shutdown();
         assert!(*spy.shut.lock().unwrap());
+    }
+
+    #[test]
+    fn a_failed_lookup_stays_an_error_and_a_failed_stamp_probe_reads_missing() {
+        let git = Git::new(Options {
+            env: Some(vec![("PATH".into(), "/nonexistent".into())]),
+            exec: Some(Arc::new(Down)),
+            ..Options::default()
+        })
+        .expect("no local git needed");
+        let a = Path::new("/remote/a");
+        assert_eq!(
+            git.canonicalize(a),
+            Err(GitError::Io("not connected".into()))
+        );
+        // A stamp of a failed probe is all missing: it differs from a real answer's.
+        assert_eq!(git.probe(&[a, a]), vec![None, None]);
     }
 
     #[test]

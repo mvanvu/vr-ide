@@ -227,7 +227,7 @@ mod git {
         let p = thread::spawn(move || ex.probe(&[Path::new("/repo/.git/HEAD")]));
         let (id, _) = f.req();
         f.res(id, Err(RpcError::NoGit));
-        assert_eq!(p.join().unwrap(), vec![None]);
+        assert_eq!(p.join().unwrap(), Ok(vec![None]));
     }
 
     #[test]
@@ -242,7 +242,7 @@ mod git {
         let (id, req) = f.req();
         assert!(matches!(req, Request::GitProbe { .. }), "{req:?}");
         f.res(id, Ok(Response::Probes(vec![None])));
-        p.join().unwrap();
+        assert_eq!(p.join().unwrap(), Ok(vec![None]));
     }
 
     #[test]
@@ -259,8 +259,11 @@ mod git {
         );
         assert!(matches!(got, Err(GitError::Io(_))), "{got:?}");
         assert!(started.elapsed() < T);
-        assert_eq!(exec.probe(&[Path::new("/repo")]), vec![None]);
-        assert_eq!(exec.canonicalize(Path::new("/repo")), None);
+        // LT-GITDISC: a lookup the link cannot make is an error, never a missing path.
+        let probed = exec.probe(&[Path::new("/repo")]);
+        assert!(matches!(probed, Err(GitError::Io(_))), "{probed:?}");
+        let canon = exec.canonicalize(Path::new("/repo"));
+        assert!(matches!(canon, Err(GitError::Io(_))), "{canon:?}");
     }
 
     // ------------------------------------------------------------ cancel and shutdown
@@ -315,8 +318,11 @@ mod git {
             &lim(),
         );
         assert!(matches!(later, Err(GitError::ShutDown)), "{later:?}");
-        assert_eq!(exec.probe(&[Path::new("/repo")]), vec![None]);
-        assert_eq!(exec.canonicalize(Path::new("/repo")), None);
+        assert_eq!(exec.probe(&[Path::new("/repo")]), Err(GitError::ShutDown));
+        assert_eq!(
+            exec.canonicalize(Path::new("/repo")),
+            Err(GitError::ShutDown)
+        );
         // D57: each git_exec() is its own handle; another one still works.
         let other = r.git_exec();
         let o = run_bg(&other, &["symbolic-ref", "-q", "HEAD"], lim());
@@ -419,7 +425,7 @@ mod git {
                 None,
             ])),
         );
-        let got = p.join().unwrap();
+        let got = p.join().unwrap().expect("the probe answered");
         assert_eq!(got.len(), 3);
         let head = got[0].as_ref().unwrap();
         assert_eq!(head.head.as_deref(), Some("ref: refs/heads/main\n"));
@@ -466,7 +472,7 @@ mod git {
                 .collect();
             f.res(id, Ok(Response::Probes(answers)));
         }
-        let got = p.join().unwrap();
+        let got = p.join().unwrap().expect("the probes answered");
         assert_eq!(got.len(), 300);
         assert!(got.iter().all(|g| g.as_ref().is_some_and(|g| g.is_dir)));
     }
@@ -501,7 +507,7 @@ mod git {
         assert_eq!(req, Request::CloseRoot { root: 41 });
         f.res(id, Ok(Response::Ok));
         let (a, b) = c.join().unwrap();
-        assert_eq!(a, Some(PathBuf::from("/data/repo")));
+        assert_eq!(a, Ok(Some(PathBuf::from("/data/repo"))));
         assert_eq!(b, a, "the second lookup comes from the cache (D57)");
     }
 
@@ -513,7 +519,102 @@ mod git {
         let c = thread::spawn(move || ex.canonicalize(Path::new("/gone")));
         let (id, _) = f.req();
         f.res(id, Err(RpcError::NotFound));
-        assert_eq!(c.join().unwrap(), None);
+        assert_eq!(c.join().unwrap(), Ok(None));
+    }
+
+    /// LT-GITDISC: the helper's answers that a folder cannot be resolved are `Ok(None)`, as a
+    /// local `canonicalize` failing; a call that could not be made is an error, never `None`,
+    /// and nothing is cached or closed for it.
+    #[test]
+    fn canonicalize_maps_a_failed_call_to_an_error_and_a_missing_path_to_none() {
+        let (r, mut f) = connect();
+        let exec = r.git_exec();
+        let answers = [
+            RpcError::NotFound,
+            RpcError::NotDir,
+            RpcError::Denied,
+            RpcError::BadPath,
+            RpcError::OutsideRoot {
+                target: b"/elsewhere".to_vec(),
+            },
+            RpcError::Io {
+                kind: 40,
+                msg: "FilesystemLoop".into(),
+            },
+        ];
+        for err in answers {
+            let ex = exec.clone();
+            let c = thread::spawn(move || ex.canonicalize(Path::new("/repo")));
+            let (id, _) = f.req();
+            f.res(id, Err(err.clone()));
+            assert_eq!(c.join().unwrap(), Ok(None), "{err:?}");
+        }
+        type Want = fn(&GitError) -> bool;
+        let failures: [(RpcError, Want); 4] = [
+            (
+                RpcError::Timeout,
+                |e| matches!(e, GitError::Timeout(w) if w == "canonicalize"),
+            ),
+            (RpcError::Busy("roots".into()), |e| {
+                matches!(e, GitError::Io(_))
+            }),
+            (RpcError::Cancelled, |e| matches!(e, GitError::Io(_))),
+            (RpcError::Unsupported, |e| matches!(e, GitError::Io(_))),
+        ];
+        for (err, want) in failures {
+            let ex = exec.clone();
+            let c = thread::spawn(move || ex.canonicalize(Path::new("/repo")));
+            let (id, _) = f.req();
+            f.res(id, Err(err.clone()));
+            let got = c.join().unwrap();
+            assert!(got.as_ref().is_err_and(want), "{err:?} -> {got:?}");
+        }
+        // Nothing was cached: the next lookup asks the helper again (and nothing was closed:
+        // the next frame is this `OpenRoot`).
+        let ex = exec.clone();
+        let c = thread::spawn(move || ex.canonicalize(Path::new("/repo")));
+        let (id, req) = f.req();
+        assert!(matches!(req, Request::OpenRoot { .. }), "{req:?}");
+        f.res(
+            id,
+            Ok(Response::Root {
+                root: 7,
+                real: b"/repo".to_vec(),
+                dev: 1,
+                ino: 2,
+            }),
+        );
+        let (id, req) = f.req();
+        assert_eq!(req, Request::CloseRoot { root: 7 });
+        f.res(id, Ok(Response::Ok));
+        assert_eq!(c.join().unwrap(), Ok(Some(PathBuf::from("/repo"))));
+    }
+
+    /// LT-GITDISC: a probe call that could not be made is an error, never "every path missing";
+    /// no git on the server is an answer (missing).
+    #[test]
+    fn probe_maps_a_failed_call_to_an_error() {
+        let (r, mut f) = connect();
+        let exec = r.git_exec();
+        type Want = fn(&GitError) -> bool;
+        let failures: [(Result<Response, RpcError>, Want); 3] = [
+            (
+                Err(RpcError::Timeout),
+                |e| matches!(e, GitError::Timeout(w) if w == "probe"),
+            ),
+            (Err(RpcError::Busy("probes".into())), |e| {
+                matches!(e, GitError::Io(_))
+            }),
+            (Ok(Response::Ok), |e| matches!(e, GitError::Io(_))),
+        ];
+        for (res, want) in failures {
+            let ex = exec.clone();
+            let p = thread::spawn(move || ex.probe(&[Path::new("/repo")]));
+            let (id, _) = f.req();
+            f.res(id, res.clone());
+            let got = p.join().unwrap();
+            assert!(got.as_ref().is_err_and(want), "{res:?} -> {got:?}");
+        }
     }
 
     // ------------------------------------------------------------ in-process server (testkit)
@@ -536,11 +637,13 @@ mod git {
         let exec = r.git_exec();
         assert_eq!(
             exec.canonicalize(&work.path().join("link").join("sub")),
-            Some(real.join("sub"))
+            Ok(Some(real.join("sub")))
         );
-        assert_eq!(exec.canonicalize(&work.path().join("missing")), None);
+        assert_eq!(exec.canonicalize(&work.path().join("missing")), Ok(None));
         if git_available() {
-            let got = exec.probe(&[&real.join("HEAD"), &real.join("nope")]);
+            let got = exec
+                .probe(&[&real.join("HEAD"), &real.join("nope")])
+                .expect("the probe answered");
             assert_eq!(
                 got[0].as_ref().unwrap().head.as_deref(),
                 Some("ref: refs/heads/main\n")

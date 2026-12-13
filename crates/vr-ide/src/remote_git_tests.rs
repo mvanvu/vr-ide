@@ -41,10 +41,10 @@ impl GitExec for Spy {
         self.runs.fetch_add(1, Ordering::SeqCst);
         self.inner.run(cwd, args, stdin, lim)
     }
-    fn probe(&self, paths: &[&Path]) -> Vec<Option<PathProbe>> {
+    fn probe(&self, paths: &[&Path]) -> vr_git::Result<Vec<Option<PathProbe>>> {
         self.inner.probe(paths)
     }
-    fn canonicalize(&self, p: &Path) -> Option<PathBuf> {
+    fn canonicalize(&self, p: &Path) -> vr_git::Result<Option<PathBuf>> {
         self.inner.canonicalize(p)
     }
     fn shutdown(&self) {
@@ -62,8 +62,8 @@ impl GitExec for NoGit {
         self.runs.fetch_add(1, Ordering::SeqCst);
         Err(GitError::GitNotFound)
     }
-    fn probe(&self, paths: &[&Path]) -> Vec<Option<PathProbe>> {
-        paths
+    fn probe(&self, paths: &[&Path]) -> vr_git::Result<Vec<Option<PathProbe>>> {
+        Ok(paths
             .iter()
             .map(|p| {
                 let m = std::fs::metadata(p).ok()?;
@@ -75,10 +75,10 @@ impl GitExec for NoGit {
                     ino: 0,
                 })
             })
-            .collect()
+            .collect())
     }
-    fn canonicalize(&self, p: &Path) -> Option<PathBuf> {
-        p.canonicalize().ok()
+    fn canonicalize(&self, p: &Path) -> vr_git::Result<Option<PathBuf>> {
+        Ok(p.canonicalize().ok())
     }
     fn shutdown(&self) {}
 }
@@ -803,10 +803,10 @@ impl GitExec for FailFirst {
         }
         self.inner.run(cwd, args, stdin, lim)
     }
-    fn probe(&self, paths: &[&Path]) -> Vec<Option<PathProbe>> {
+    fn probe(&self, paths: &[&Path]) -> vr_git::Result<Vec<Option<PathProbe>>> {
         self.inner.probe(paths)
     }
-    fn canonicalize(&self, p: &Path) -> Option<PathBuf> {
+    fn canonicalize(&self, p: &Path) -> vr_git::Result<Option<PathBuf>> {
         self.inner.canonicalize(p)
     }
     fn shutdown(&self) {
@@ -1013,6 +1013,174 @@ fn remote_git_a_read_due_while_its_tab_is_hidden_keeps_its_tries() {
     }
 }
 
+// ---- a discovery whose folder lookup fails is looked for again -----------------------------
+
+/// Which lookup of the root a [`FailLookup`] fails.
+#[derive(Clone, Copy, PartialEq)]
+enum Lookup {
+    /// The probe of the root alone (the discovery's "is it a folder").
+    Probe,
+    /// The canonical form of the root.
+    Canon,
+}
+
+/// Fails the `what` lookups of `path` alone while `left` lasts, as the server exec answers a
+/// call it could not make (a link that is down or a call that timed out), then hands them on;
+/// `seen` counts those lookups. Shared by every exec the factory makes.
+struct FailLookup {
+    inner: Arc<dyn GitExec>,
+    path: PathBuf,
+    what: Lookup,
+    left: Arc<AtomicUsize>,
+    seen: Arc<AtomicUsize>,
+}
+
+impl FailLookup {
+    /// Whether this lookup is one to fail now (counted when it is one of `path` alone).
+    fn fails(&self, what: Lookup, paths: &[&Path]) -> bool {
+        if what != self.what || paths != [self.path.as_path()] {
+            return false;
+        }
+        self.seen.fetch_add(1, Ordering::SeqCst);
+        self.left
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+            .is_ok()
+    }
+}
+
+impl GitExec for FailLookup {
+    fn run(
+        &self,
+        cwd: &Path,
+        args: &[&OsStr],
+        stdin: Option<&[u8]>,
+        lim: &Limits,
+    ) -> vr_git::Result<Output> {
+        self.inner.run(cwd, args, stdin, lim)
+    }
+    fn probe(&self, paths: &[&Path]) -> vr_git::Result<Vec<Option<PathProbe>>> {
+        if self.fails(Lookup::Probe, paths) {
+            return Err(GitError::Io("not connected".into()));
+        }
+        self.inner.probe(paths)
+    }
+    fn canonicalize(&self, p: &Path) -> vr_git::Result<Option<PathBuf>> {
+        if self.fails(Lookup::Canon, &[p]) {
+            return Err(GitError::Io("not connected".into()));
+        }
+        self.inner.canonicalize(p)
+    }
+    fn shutdown(&self) {
+        self.inner.shutdown();
+    }
+}
+
+/// An SSH place on `root` whose git runs through the helper, the `what` lookups of `root`
+/// failing `fails` times. Also returns how many of those lookups were made.
+fn lookup_failing_place(
+    root: &Path,
+    what: Lookup,
+    fails: usize,
+) -> (App, Server, Arc<AtomicUsize>, PlaceId) {
+    lookup_failing_place_at(root, root, what, fails)
+}
+
+/// [`lookup_failing_place`] failing the `what` lookups of `path` instead.
+fn lookup_failing_place_at(
+    root: &Path,
+    path: &Path,
+    what: Lookup,
+    fails: usize,
+) -> (App, Server, Arc<AtomicUsize>, PlaceId) {
+    let (mut app, server) = window(Workspace::single(root.to_path_buf()));
+    let left = Arc::new(AtomicUsize::new(fails));
+    let seen = Arc::new(AtomicUsize::new(0));
+    let (remote, s, p) = (server.remote.clone(), seen.clone(), path.to_path_buf());
+    let id = go_remote(&mut app, &server, move || -> Arc<dyn GitExec> {
+        Arc::new(FailLookup {
+            inner: remote.git_exec(),
+            path: p.clone(),
+            what,
+            left: left.clone(),
+            seen: s.clone(),
+        })
+    });
+    (app, server, seen, id)
+}
+
+/// A discovery whose canonical lookup of the root failed is not taken as "no repo": it is
+/// looked for again and finds the repo without any change in the folder to wake it.
+#[test]
+fn remote_git_a_discovery_whose_folder_lookup_fails_is_looked_for_again() {
+    let f = Fixture::new();
+    f.commit("a.txt", "1\n", "c1");
+    let (mut app, _server, seen, id) = lookup_failing_place(&f.dir, Lookup::Canon, 1);
+    wait(&mut app, "branch", |a| status_text(a) == "main");
+    assert!(
+        seen.load(Ordering::SeqCst) >= 2,
+        "the lookup was made again"
+    );
+    assert_eq!(place_git(&app, id).repo_count(), 1);
+}
+
+/// A discovery whose probe of the root failed does not take the root for a file (looking in
+/// its parent, here another repo): it is looked for again and finds the root's own repo. (The
+/// helper also refuses git in that parent, an `Io` error that is retried as well; `vr-git`
+/// `tests/exec.rs` `a_failed_lookup_is_a_discovery_error_not_no_repo` pins the discovery
+/// itself.)
+#[test]
+fn remote_git_a_discovery_whose_folder_probe_fails_is_looked_for_again() {
+    let f = Fixture::bare_dir("outer");
+    f.git(&["init", "-q", "-b", "outer"]);
+    f.commit("o.txt", "o\n", "outer c1");
+    let inner = f.dir.join("inner");
+    std::fs::create_dir_all(&inner).unwrap();
+    std::fs::write(inner.join("a.txt"), "1\n").unwrap();
+    f.git_in(&inner, &["init", "-q", "-b", "main"]);
+    f.git_in(&inner, &["add", "--", "a.txt"]);
+    f.git_in(&inner, &["commit", "-q", "-m", "c1"]);
+    let (mut app, _server, seen, id) = lookup_failing_place(&inner, Lookup::Probe, 1);
+    wait(&mut app, "the root's own branch", |a| {
+        status_text(a) == "main"
+    });
+    assert!(seen.load(Ordering::SeqCst) >= 2, "the probe was made again");
+    let git = place_git(&app, id);
+    assert_eq!(git.repo_count(), 1);
+}
+
+/// A root without a repo whose `.git` folder probe failed is looked at again, so its `.git`
+/// folder is watched (a repo made in it later is found) instead of being taken as absent.
+#[test]
+fn remote_git_a_dot_git_probe_that_fails_is_looked_at_again() {
+    let f = Fixture::bare_dir("repo");
+    let dot_git = f.dir.join(".git");
+    std::fs::create_dir_all(&dot_git).unwrap();
+    let (mut app, _server, seen, id) = lookup_failing_place_at(&f.dir, &dot_git, Lookup::Probe, 1);
+    wait(&mut app, "the .git folder watch", |a| {
+        place_git(a, id).unborn_watched() == [dot_git.clone()]
+    });
+    assert!(seen.load(Ordering::SeqCst) >= 2, "the probe was made again");
+}
+
+/// A root lookup that keeps failing is tried again only a bounded number of times; after the
+/// last try nothing more runs and nothing is shown.
+#[test]
+fn remote_git_a_folder_lookup_that_keeps_failing_is_tried_a_bounded_number_of_times() {
+    let f = Fixture::new();
+    f.commit("a.txt", "1\n", "c1");
+    let tries = 1 + crate::git::RETRY_TRIES as usize;
+    for what in [Lookup::Canon, Lookup::Probe] {
+        let (mut app, _server, seen, id) = lookup_failing_place(&f.dir, what, usize::MAX);
+        wait(&mut app, "the last discovery", |a| {
+            seen.load(Ordering::SeqCst) >= tries && !place_git(a, id).discovering()
+        });
+        tick_for(&mut app, Duration::from_millis(500));
+        assert_eq!(seen.load(Ordering::SeqCst), tries);
+        assert_eq!(place_git(&app, id).repo_count(), 0);
+        assert_eq!(status_text(&app), "");
+    }
+}
+
 // ---- AC-S2, SEC-S1, SEC-S2: one git per place (plan ssh-ws §1, row S6) ---------------------
 
 /// Counts the calls that end an exec (the place's git shutting its runners down).
@@ -1031,10 +1199,10 @@ impl GitExec for Ends {
     ) -> vr_git::Result<Output> {
         self.inner.run(cwd, args, stdin, lim)
     }
-    fn probe(&self, paths: &[&Path]) -> Vec<Option<PathProbe>> {
+    fn probe(&self, paths: &[&Path]) -> vr_git::Result<Vec<Option<PathProbe>>> {
         self.inner.probe(paths)
     }
-    fn canonicalize(&self, p: &Path) -> Option<PathBuf> {
+    fn canonicalize(&self, p: &Path) -> vr_git::Result<Option<PathBuf>> {
         self.inner.canonicalize(p)
     }
     fn shutdown(&self) {
@@ -1431,13 +1599,13 @@ impl GitExec for Remap {
         o.stdout = out;
         Ok(o)
     }
-    fn probe(&self, paths: &[&Path]) -> Vec<Option<PathProbe>> {
+    fn probe(&self, paths: &[&Path]) -> vr_git::Result<Vec<Option<PathProbe>>> {
         let m: Vec<PathBuf> = paths.iter().map(|p| self.fw(p)).collect();
         let r: Vec<&Path> = m.iter().map(|p| p.as_path()).collect();
         self.inner.probe(&r)
     }
-    fn canonicalize(&self, p: &Path) -> Option<PathBuf> {
-        self.inner.canonicalize(&self.fw(p)).map(|c| self.bw(c))
+    fn canonicalize(&self, p: &Path) -> vr_git::Result<Option<PathBuf>> {
+        Ok(self.inner.canonicalize(&self.fw(p))?.map(|c| self.bw(c)))
     }
     fn shutdown(&self) {
         self.inner.shutdown();

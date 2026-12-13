@@ -5,6 +5,10 @@
 //! the server's resolved path, and closes it again. vr-git asks it only for folders (the start
 //! of discovery, the work tree, the parents of a path), and the answers are cached per handle
 //! (D57).
+//!
+//! A probe or canonicalize call that could not be made (a link that is down, a call that timed
+//! out, a shut handle) is an error, never "missing": discovery then fails and is asked again
+//! instead of ending as "no repo".
 
 use std::collections::HashMap;
 use std::ffi::OsStr;
@@ -110,6 +114,37 @@ impl RemoteGit {
             other => GitError::Io(other.to_string()),
         }
     }
+
+    /// A probe or canonicalize call that could not be made (`what` names it): never "missing",
+    /// so a discovery that needed it is an error its caller asks again.
+    fn lookup_error(&self, e: RemoteError, what: &str) -> GitError {
+        match e {
+            _ if self.is_shut() => GitError::ShutDown,
+            RemoteError::Rpc(RpcError::Timeout) | RemoteError::Timeout => {
+                GitError::Timeout(what.to_owned())
+            }
+            // The message of a helper error is sanitized by `RemoteError`'s Display.
+            other => GitError::Io(other.to_string()),
+        }
+    }
+}
+
+/// The helper's answers to `OpenRoot` that say the folder cannot be resolved, as a local
+/// `canonicalize` failing on the same path: a missing, non-folder, denied or invalid path, a
+/// link out of bounds, or the server's own file system error on it. Every other error is a call
+/// that could not be made.
+fn unresolvable(e: &RemoteError) -> bool {
+    matches!(
+        e,
+        RemoteError::Rpc(
+            RpcError::NotFound
+                | RpcError::NotDir
+                | RpcError::Denied
+                | RpcError::BadPath
+                | RpcError::OutsideRoot { .. }
+                | RpcError::Io { .. }
+        )
+    )
 }
 
 impl GitExec for RemoteGit {
@@ -194,10 +229,10 @@ impl GitExec for RemoteGit {
         }
     }
 
-    fn probe(&self, paths: &[&Path]) -> Vec<Option<PathProbe>> {
+    fn probe(&self, paths: &[&Path]) -> vr_git::Result<Vec<Option<PathProbe>>> {
         let mut out: Vec<Option<PathProbe>> = vec![None; paths.len()];
         if self.is_shut() {
-            return out;
+            return Err(GitError::ShutDown);
         }
         // The helper reads a path that is not absolute as missing; such a path, or one over
         // the wire bound, is not sent at all.
@@ -212,43 +247,55 @@ impl GitExec for RemoteGit {
             let req = Request::GitProbe {
                 paths: chunk.iter().map(|(_, b)| b.clone()).collect(),
             };
-            // No git, a down link or an error: these paths read as missing, as a local probe of
-            // an unreadable path does.
-            if let Ok(Response::Probes(found)) = self.remote.call(req, CALL_DEADLINE) {
-                for ((i, _), p) in chunk.iter().zip(found) {
-                    if let Some(slot) = out.get_mut(*i) {
-                        *slot = p.map(|p| PathProbe {
-                            is_dir: p.is_dir,
-                            len: p.len,
-                            mtime_ns: p.mtime_ns,
-                            head: p.head,
-                            // The wire probe carries no inode (R9 contract note).
-                            ino: 0,
-                        });
-                    }
+            let found = match self.remote.call(req, CALL_DEADLINE) {
+                Ok(Response::Probes(found)) => found,
+                // No git on the server is an answer: its paths read as missing (the run says
+                // `GitNotFound`).
+                Err(RemoteError::Rpc(RpcError::NoGit)) => continue,
+                // The session lets nothing else answer a `GitProbe`.
+                Ok(_) => return Err(GitError::Io("unexpected answer from the host".into())),
+                Err(e) => return Err(self.lookup_error(e, "probe")),
+            };
+            for ((i, _), p) in chunk.iter().zip(found) {
+                if let Some(slot) = out.get_mut(*i) {
+                    *slot = p.map(|p| PathProbe {
+                        is_dir: p.is_dir,
+                        len: p.len,
+                        mtime_ns: p.mtime_ns,
+                        head: p.head,
+                        // The wire probe carries no inode (R9 contract note).
+                        ino: 0,
+                    });
                 }
             }
         }
-        out
+        Ok(out)
     }
 
-    fn canonicalize(&self, p: &Path) -> Option<PathBuf> {
+    fn canonicalize(&self, p: &Path) -> vr_git::Result<Option<PathBuf>> {
         if self.is_shut() {
-            return None;
+            return Err(GitError::ShutDown);
         }
         if let Some(hit) = lock(&self.canon).get(p) {
-            return Some(hit.clone());
+            return Ok(Some(hit.clone()));
         }
         // One session for both: the id is only a number of the helper that answered.
-        let session = self.remote.session().ok()?;
-        let (id, real) = open_root(&session, p).ok()?;
+        let session = self
+            .remote
+            .session()
+            .map_err(|e| self.lookup_error(e, "canonicalize"))?;
+        let (id, real) = match open_root(&session, p) {
+            Ok(found) => found,
+            Err(e) if unresolvable(&e) => return Ok(None),
+            Err(e) => return Err(self.lookup_error(e, "canonicalize")),
+        };
         close_root(&session, id);
         let mut cache = lock(&self.canon);
         if cache.len() >= CANON_CACHE_MAX {
             cache.clear();
         }
         cache.insert(p.to_path_buf(), real.clone());
-        Some(real)
+        Ok(Some(real))
     }
 
     fn shutdown(&self) {
