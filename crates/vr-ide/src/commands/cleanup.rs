@@ -591,6 +591,14 @@ fn open(app: &mut App, _: CmdArgs) -> CmdResult {
     if !app.active_place().is_local() {
         return Ok(());
     }
+    // An SSH tab shown in the editor area would hide the view while the focus is elsewhere:
+    // refused with the same notice, so the user sees a result.
+    if crate::commands::terminal::shown_editor(app)
+        .is_some_and(|k| !app.terminal.editor[k].place().is_local())
+    {
+        app.warn(crate::place::not_available(app.lang(), "Disk Cleanup"));
+        return Ok(());
+    }
     app.focus = Focus::Editor;
     if app.cleanup_ui.view.is_some() {
         return Ok(());

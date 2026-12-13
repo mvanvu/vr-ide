@@ -373,6 +373,11 @@ pub(crate) fn render_tab_grid(
     if tab.starting() && tab.conn().is_some() && area.height > 0 {
         let name = crate::ui::tabs::truncate(&tab.title(), crate::ui::tabs::TAG_WIDTH);
         let text = crate::i18n::tf(lang, "ssh_conn.term_starting", &[("name", &name)]);
+        // A cut name already ends with `…`; the text's own one is not doubled.
+        let text = match text.strip_suffix('…') {
+            Some(head) if name.ends_with('…') => head.to_string(),
+            _ => text,
+        };
         buf.set_stringn(area.x, area.y, text, w, theme.dim);
         return None;
     }

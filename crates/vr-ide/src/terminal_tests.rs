@@ -2835,7 +2835,7 @@ fn vi_ssh_texts_fit_80x24() {
     let id = open_ssh(&mut app, &long, TermStatus::Running);
     let k = app.terminal.editor_index(id).unwrap();
     app.terminal.editor[k].set_starting();
-    let want = format!("Đang khởi động shell trên {}……", &long[..15]);
+    let want = format!("Đang khởi động shell trên {}…", &long[..15]);
     let t = draw(&mut app, 80, 24);
     assert_eq!(row_text(&t, 0).trim_end(), want, "{}", frame_text(&t));
     f11(&mut app);
@@ -2847,4 +2847,21 @@ fn vi_ssh_texts_fit_80x24() {
         .take(usize::from(e.width))
         .collect();
     assert_eq!(line.trim_end(), want, "{}", frame_text(&t));
+}
+
+/// Disk Cleanup with an SSH tab shown in the strip is refused with the place notice: no view
+/// opens hidden under the tab and no scan starts.
+#[test]
+fn disk_cleanup_is_refused_with_a_notice_while_an_ssh_tab_is_shown() {
+    let (_d, mut app) = strip_app();
+    open_ssh(&mut app, "web-prod", TermStatus::Running);
+    assert!(term::shown_editor(&app).is_some());
+    // The focus is off the SSH tab, so the active place is LOCAL and the place table lets it by.
+    app.focus = Focus::Explorer;
+    assert!(app.active_place().is_local());
+    app.run_command("cleanup.open", CmdArgs::None);
+    assert!(app.cleanup_ui.view.is_none());
+    let want = crate::place::not_available(app.lang(), "Disk Cleanup");
+    let notices: Vec<String> = app.notices.iter().map(|n| n.text.clone()).collect();
+    assert!(notices.contains(&want), "{notices:?}");
 }
