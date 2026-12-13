@@ -635,7 +635,7 @@ mod tests {
         fs::write(root.join("b.txt"), "old\n").unwrap();
         let files = [PathBuf::from("a.txt"), PathBuf::from("b.txt")];
         let previews = plan_replace(root, &re("old"), "new", &files);
-        // An agent rewrites a.txt while the preview is on screen.
+        // Another program rewrites a.txt while the preview is on screen.
         fs::write(root.join("a.txt"), "old\nagent line\n").unwrap();
         let results = apply_replace(&previews, &[root.join("a.txt"), root.join("b.txt")]);
         let err = results[0].1.as_ref().unwrap_err();
