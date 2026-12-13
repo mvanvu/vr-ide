@@ -897,6 +897,114 @@ fn remote_explorer_a_check_answer_re_reads_a_late_root_listing_once() {
     assert!(fx.local.join("decoy.txt").exists());
 }
 
+/// The announcement of a folder's late listing and a watcher event of a change in that folder
+/// come in one drain (in the order `announcement_first` says) while the link is held: the
+/// flush's re-read of the folder is late and gets the listing kept from before the change. That
+/// listing is not final: the folder stays pending, the next announcement re-reads it and the
+/// change (`y.txt` in `src`) shows; no further re-read follows on its own.
+fn late_announcement_with(
+    change: impl FnOnce(&Path),
+    event: impl FnOnce(&Path) -> vr_core::FsEvent,
+    announcement_first: bool,
+) {
+    let (mut app, fx) = window(
+        &[],
+        &[
+            ("src/main.rs", b"x"),
+            ("src/old.txt", b"o"),
+            ("a.txt", b"a"),
+        ],
+    );
+    show_until(&mut app, "  src");
+    let src = fx.local.join("src");
+    select(&mut app, &src);
+    app.handle_key(key(KeyCode::Right));
+    assert!(
+        wait_for(&mut app, 10, |a| has_row(a, "    main.rs")
+            && !section(a).is_pending(&src)),
+        "{:?}",
+        rows(&app)
+    );
+    // The link holds every answer: the re-read is late and src waits for its fresher listing.
+    fx.handle.cut();
+    app.explorer.sections[0].tree.reload_all();
+    assert!(section(&app).is_pending(&src), "{:?}", rows(&app));
+    change(&fx.remote.join("src"));
+    let announcement = vr_core::FsEvent::Modified(src.clone());
+    let ev = event(&src);
+    let (first, second) = if announcement_first {
+        (announcement, ev)
+    } else {
+        (ev, announcement)
+    };
+    let place = app.places.all()[0].id();
+    app.apply_place_event(place, first);
+    app.apply_place_event(place, second);
+    // One flush for both: its re-read of src is late again (the link is still held).
+    app.drain_fs_events();
+    fx.handle.heal();
+    let root = fx.local.clone();
+    assert!(
+        wait_for(&mut app, 10, |a| has_row(a, "    y.txt")
+            && !section(a).is_pending(&src)
+            && !section(a).is_pending(&root)),
+        "the change in src was lost: {:?}",
+        rows(&app)
+    );
+    let before = crate::commands::explorer::reload_count();
+    drain_for(&mut app, 1000);
+    assert_eq!(
+        crate::commands::explorer::reload_count() - before,
+        0,
+        "a settled folder is not read again on its own"
+    );
+}
+
+#[test]
+fn remote_explorer_a_late_announced_listing_never_drops_a_created_file() {
+    late_announcement_with(
+        |srv| fs::write(srv.join("y.txt"), b"y").unwrap(),
+        |src| vr_core::FsEvent::Created(src.join("y.txt")),
+        true,
+    );
+}
+
+#[test]
+fn remote_explorer_a_late_announced_listing_never_drops_a_file_created_before_the_announcement() {
+    late_announcement_with(
+        |srv| fs::write(srv.join("y.txt"), b"y").unwrap(),
+        |src| vr_core::FsEvent::Created(src.join("y.txt")),
+        false,
+    );
+}
+
+#[test]
+fn remote_explorer_a_late_announced_listing_never_drops_a_rename() {
+    late_announcement_with(
+        |srv| fs::rename(srv.join("old.txt"), srv.join("y.txt")).unwrap(),
+        |src| vr_core::FsEvent::Renamed(src.join("old.txt"), src.join("y.txt")),
+        true,
+    );
+}
+
+#[test]
+fn remote_explorer_a_late_announced_listing_never_drops_an_unknown_change() {
+    late_announcement_with(
+        |srv| fs::write(srv.join("y.txt"), b"y").unwrap(),
+        |src| vr_core::FsEvent::Modified(src.join("y.txt")),
+        true,
+    );
+}
+
+#[test]
+fn remote_explorer_a_late_announced_listing_never_drops_a_rescan() {
+    late_announcement_with(
+        |srv| fs::write(srv.join("y.txt"), b"y").unwrap(),
+        |src| vr_core::FsEvent::Rescan(src.to_path_buf()),
+        true,
+    );
+}
+
 #[test]
 fn remote_explorer_late_listing_resolves_without_a_local_watcher() {
     let (mut app, fx) = window_with(&[], &[("src/main.rs", b"x")], false);
