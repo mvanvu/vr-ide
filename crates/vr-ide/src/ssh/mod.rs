@@ -44,25 +44,14 @@ impl Target {
             Some((user, rest)) => (Some(user), rest),
             None => (None, s),
         };
-        if let Some(user) = user {
-            let first = *user.as_bytes().first()?;
-            let ok = user.len() <= USER_MAX
-                && (first.is_ascii_alphanumeric() || first == b'.' || first == b'_')
-                && user.bytes().all(name_byte);
-            if !ok {
-                return None;
-            }
+        if user.is_some_and(|u| !user_ok(u)) {
+            return None;
         }
         let (host, v6, port) = if let Some(inner) = rest.strip_prefix('[') {
             let (addr, after) = inner.split_once(']')?;
-            // Hex digits, colons and dots only: a zone (`%eth0`) is refused with the rest.
-            if !addr
-                .bytes()
-                .all(|b| b.is_ascii_hexdigit() || b == b':' || b == b'.')
-            {
+            if !v6_ok(addr) {
                 return None;
             }
-            addr.parse::<std::net::Ipv6Addr>().ok()?;
             let port = match after {
                 "" => None,
                 _ => Some(after.strip_prefix(':')?),
@@ -73,10 +62,7 @@ impl Target {
                 Some((host, port)) => (host, Some(port)),
                 None => (rest, None),
             };
-            let ok = host.len() <= HOST_MAX
-                && host.as_bytes().first()?.is_ascii_alphanumeric()
-                && host.bytes().all(name_byte);
-            if !ok {
+            if !host_name_ok(host) {
                 return None;
             }
             (host, false, port)
@@ -135,6 +121,34 @@ impl std::fmt::Display for Target {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.text)
     }
+}
+
+/// The user rule of a [`Target`]: ASCII letters, digits, `.`, `_` and `-`, at most 64 bytes,
+/// not empty and not starting with `-`.
+pub fn user_ok(user: &str) -> bool {
+    user.as_bytes().first().is_some_and(|&first| {
+        user.len() <= USER_MAX
+            && (first.is_ascii_alphanumeric() || first == b'.' || first == b'_')
+            && user.bytes().all(name_byte)
+    })
+}
+
+/// The host-name rule of a [`Target`] (an IPv6 address is [`v6_ok`]): ASCII letters, digits,
+/// `.`, `_` and `-`, at most 253 bytes, starting with a letter or digit.
+pub fn host_name_ok(host: &str) -> bool {
+    host.as_bytes()
+        .first()
+        .is_some_and(|first| first.is_ascii_alphanumeric())
+        && host.len() <= HOST_MAX
+        && host.bytes().all(name_byte)
+}
+
+/// The IPv6 rule of a [`Target`], for the address written between the brackets: hex digits,
+/// colons and dots only (a zone such as `%eth0` is refused with the rest), and a valid address.
+pub fn v6_ok(addr: &str) -> bool {
+    addr.bytes()
+        .all(|b| b.is_ascii_hexdigit() || b == b':' || b == b'.')
+        && addr.parse::<std::net::Ipv6Addr>().is_ok()
 }
 
 fn name_byte(b: u8) -> bool {
