@@ -2,7 +2,7 @@
 source: crates/vr-ide/src/explorer_tests.rs
 expression: "rows[..rows.len() - 1].join(\"\\n\")"
 ---
- Chưa mở thư mục nà
+ Chưa mở thư mục   
  shift+f1: thêm    
 SSH              + 
   + Thêm kết nối

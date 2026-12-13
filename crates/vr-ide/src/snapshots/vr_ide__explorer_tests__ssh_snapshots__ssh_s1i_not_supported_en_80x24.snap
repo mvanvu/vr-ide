@@ -7,7 +7,7 @@ expression: term.backend()
 "    local-only.txt │                                                            "
 "SSH              + │                                                            "
 "▸ ! c1-no  deploy@…│                                                            "
-"  server not suppo…│                                                            "
+"  not supported    │                                                            "
 "▸ ! c2-he  deploy@…│                                                            "
 "  helper failed    │                                                            "
 "▸ ! c3-re  deploy@…│                                                            "

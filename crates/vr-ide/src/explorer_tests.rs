@@ -3727,6 +3727,9 @@ mod ssh_snapshots {
                     term.draw(|f| crate::ui::render(f, &mut app)).unwrap();
                     let rows = panel(&text_of(&term), w);
                     assert!(rows[2].starts_with("SSH"), "{rows:?}");
+                    // The hint line is the whole text, not cut at the panel edge.
+                    let hint = crate::i18n::t(lang, "welcome.no_folder");
+                    assert_eq!(rows[0].trim(), hint, "{lang:?} {w}");
                     insta::assert_snapshot!(
                         format!("ssh_{name}_{tag}_{w}x{h}"),
                         rows[..rows.len() - 1].join("\n")
@@ -3793,6 +3796,10 @@ mod ssh_snapshots {
                 .find(|r| r.contains('!'))
                 .unwrap_or_else(|| panic!("{rows:?}"));
             assert!(line.trim_start().starts_with('!'), "{lang:?} {w}: {line:?}");
+            if *w == 80 {
+                let short = crate::i18n::t(*lang, "ssh_conn.row_folder_error_short");
+                assert_eq!(line.trim(), short, "{lang:?}: cut at 80x24");
+            }
         }
     }
 
@@ -3907,6 +3914,24 @@ mod ssh_snapshots {
                     assert!(
                         ratatui::text::Span::raw(r.as_str()).width() <= width,
                         "{lang:?} {w}: {r:?}"
+                    );
+                }
+                // Each status line is one whole form (never cut with an ellipsis) at its room.
+                let rows = panel(s, *w);
+                for (i, (name, state)) in chunk.iter().enumerate() {
+                    let line = rows[5 + 2 * i].trim().to_string();
+                    let forms: Vec<String> = crate::commands::explorer_ssh::status_forms(*lang, state)
+                        .iter()
+                        .map(|f| {
+                            f.iter()
+                                .map(|(t, _)| t.as_str())
+                                .collect::<Vec<_>>()
+                                .join(crate::commands::explorer_ssh::SEP)
+                        })
+                        .collect();
+                    assert!(
+                        forms.contains(&line),
+                        "{lang:?} {w} {name}: {line:?} is not a whole form of {forms:?}"
                     );
                 }
             }
