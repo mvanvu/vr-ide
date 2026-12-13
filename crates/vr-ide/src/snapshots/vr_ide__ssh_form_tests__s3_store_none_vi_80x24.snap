@@ -1,0 +1,28 @@
+---
+source: crates/vr-ide/src/ssh_form_tests.rs
+expression: t.backend()
+---
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"        ┌ Thêm kết nối SSH ────────────────────────────────────────────┐        "
+"        │                                                              │        "
+"        │ Tên           giống máy chủ                                  │        "
+"        │ Máy chủ                                                      │        "
+"        │ Cổng          22                                             │        "
+"        │ Người dùng    theo ssh config                                │        "
+"        │›Đăng nhập     ( ) Mặc định  (•) Mật khẩu  ( ) Tệp khóa       │        "
+"        │ Mật khẩu                                                     │        "
+"        │ Thư mục đầu   thư mục nhà                                    │        "
+"        │                                                              │        "
+"        │ Hệ thống không có kho lưu an toàn: hãy chọn Mặc định, hoặc   │        "
+"        │ bật một dịch vụ kho khóa.                                    │        "
+"        │                                                              │        "
+"        │ [Thử kết nối]                                    [Lưu] [Hủy] │        "
+"        │ Tab: ô kế · Enter: Lưu · Esc: Hủy                            │        "
+"        └──────────────────────────────────────────────────────────────┘        "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
