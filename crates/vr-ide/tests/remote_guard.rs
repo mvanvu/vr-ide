@@ -61,11 +61,11 @@ use std::time::{Duration, Instant, SystemTime};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
+use std::sync::atomic::AtomicBool;
+use std::sync::mpsc::Sender;
 use vr_core::place::{At, PlaceId};
 use vr_core::{Document, motion};
 use vr_fs::place::PlaceSave;
-use std::sync::atomic::AtomicBool;
-use std::sync::mpsc::Sender;
 use vr_ide::app::App;
 use vr_ide::clipboard::MemoryClipboard;
 use vr_ide::commands::CmdArgs;
@@ -79,9 +79,11 @@ use vr_ide::remote::connect::{Link, PlanRequest};
 use vr_ide::ssh_conn::askpass::GHost;
 use vr_ide::ssh_conn::attempt::{Backend, MasterHandle, Question, Questions};
 use vr_ide::ssh_conn::connector::Connectors;
-use vr_ide::ssh_conn::model::{ALL_ACTIONS, ConnId, ConnState, SavedConnection, SshAction, StoreKind};
+use vr_ide::ssh_conn::model::{
+    ALL_ACTIONS, ConnId, ConnState, SavedConnection, SecretKind, SecretStore, SshAction,
+    StoreError, StoreKind, StoredSecret,
+};
 use vr_ide::ssh_conn::registry as ssh_registry;
-use vr_ide::ssh_conn::secret_store::MemoryStore;
 use vr_ide::ssh_conn::store::{AuthChoice, Draft, Store};
 use vr_ide::workspace::Workspace;
 use vr_remote::error::{ConnectError, Step};
@@ -1112,6 +1114,24 @@ impl Backend for GuardBackend {
     }
 }
 
+/// A keyring that holds nothing (the saved connection uses the default auth: no secret).
+struct NoSecrets;
+
+impl SecretStore for NoSecrets {
+    fn kind(&self) -> StoreKind {
+        StoreKind::SecretService
+    }
+    fn get(&self, _: &ConnId, _: SecretKind) -> Result<Option<StoredSecret>, StoreError> {
+        Ok(None)
+    }
+    fn set(&self, _: &ConnId, _: SecretKind, _: &StoredSecret) -> Result<(), StoreError> {
+        Ok(())
+    }
+    fn delete(&self, _: &ConnId, _: SecretKind) -> Result<(), StoreError> {
+        Ok(())
+    }
+}
+
 /// A reconnect that never comes back (no step of the sweep drops a link on purpose).
 struct NeverBack;
 
@@ -1196,9 +1216,13 @@ fn connect_window(m: &Machine, focus: TabFocus) -> App {
         servers: Mutex::new(Vec::new()),
     }));
     reg.set_connectors(Arc::new(GuardConnectors));
-    reg.set_secret_store(Arc::new(MemoryStore::new(StoreKind::SecretService)));
+    reg.set_secret_store(Arc::new(NoSecrets));
     app.start_watcher();
     vr_ide::commands::explorer::ensure_loaded(&mut app);
+    // The first pass of the event loop reads the store (ssh_conn::actions::tick).
+    settle(&mut app, ANSWER, |a| {
+        (ssh_registry::list(a).iter()).any(|v| v.entry.name == CONN_NAME)
+    });
     let id = conn_id(&app);
     (app.explorer.ssh_requests).push(SshRequest::Do(SshAction::Connect, id));
     let up = settle(&mut app, ANSWER, |a| {
@@ -1220,7 +1244,8 @@ fn connect_window(m: &Machine, focus: TabFocus) -> App {
     );
     let root = m.decoy.clone();
     let listed = settle(&mut app, ANSWER, |a| {
-        (a.explorer.rows.iter()).any(|r| r.place == place && r.path.starts_with(&root) && r.path != root)
+        (a.explorer.rows.iter())
+            .any(|r| r.place == place && r.path.starts_with(&root) && r.path != root)
     });
     assert!(
         listed,
@@ -1246,7 +1271,13 @@ fn connect_window(m: &Machine, focus: TabFocus) -> App {
                 std::fs::write(&doc, "local notes\n").unwrap();
             }
             open_on(&mut app, PlaceId::LOCAL, &doc);
-            assert!(app.active_place().is_local(), "the local document is active");
+            // The keys leave the explorer (its cursor is on the connection's tree) for the
+            // document, as after the user opens it.
+            app.focus = vr_ide::app::Focus::Editor;
+            assert!(
+                app.active_place().is_local(),
+                "the local document is active"
+            );
         }
     }
     app
@@ -4583,10 +4614,7 @@ fn remote_guard_alarms_catch_local_writes_spawns_and_children() {
     let (curl, _) = alarm(&|_| {
         let _ = std::process::Command::new("curl").arg("-V").status();
     });
-    assert!(
-        has(&curl, "started a local program: curl -V"),
-        "{curl:?}"
-    );
+    assert!(has(&curl, "started a local program: curl -V"), "{curl:?}");
     // An allowed program started in the server folder's local path (the decoy, a link, and a
     // folder in it) is reported all the same (review R35 F5).
     for sub in ["", "src"] {
@@ -4696,6 +4724,77 @@ fn remote_guard_alarms_catch_local_writes_spawns_and_children() {
         "{from_local:?}"
     );
     assert!(sweep.finish().is_empty());
+}
+
+/// The S2-24 alarms go off: a program other than the ssh master started with an askpass
+/// variable (SEC-S2-12), a live child carrying one, a change to the user's `~/.ssh`
+/// (SEC-S2-18) and an `ssh-keygen` run (SEC-S2-26) are reported; the ssh master with the
+/// variables is not.
+#[test]
+fn remote_guard_alarms_catch_askpass_variables_ssh_files_and_keygen() {
+    let _g = serial();
+
+    let (channel, _) = alarm(&|_| {
+        let _ = std::process::Command::new("ssh")
+            .args(["-G", "x"])
+            .env("SSH_ASKPASS", "/x")
+            .status();
+    });
+    assert!(
+        has(&channel, "a program carried an askpass variable: ssh -G x"),
+        "{channel:?}"
+    );
+
+    let (master, end) = alarm(&|_| {
+        let _ = std::process::Command::new("ssh")
+            .args(["-o", "ControlMaster=yes", "-N", TARGET])
+            .env("VR_IDE_ASKPASS_TOKEN", "t")
+            .status();
+    });
+    assert!(master.is_empty() && end.is_empty(), "{master:?} {end:?}");
+
+    let child = Mutex::new(None);
+    let sleep = ["/bin/sleep", "/usr/bin/sleep"]
+        .into_iter()
+        .find(|p| Path::new(p).exists())
+        .expect("sleep");
+    let (kid, _) = alarm(&|_| {
+        *lock(&child) = Some(
+            std::process::Command::new(sleep)
+                .arg("5")
+                .env("VR_IDE_ASKPASS_SOCK", "/x")
+                .spawn()
+                .unwrap(),
+        );
+    });
+    if let Some(mut c) = lock(&child).take() {
+        let _ = c.kill();
+        let _ = c.wait();
+    }
+    assert!(
+        has(&kid, "a child process carried an askpass variable"),
+        "{kid:?}"
+    );
+
+    let (hosts, _) = alarm(&|m| {
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(m.ssh_dir.join("known_hosts"))
+            .unwrap();
+        f.write_all(b"otherbox ssh-ed25519 AAAA\n").unwrap();
+    });
+    assert!(has(&hosts, "the user's ssh folder changed"), "{hosts:?}");
+
+    let (keygen, _) = alarm(&|_| {
+        let _ = std::process::Command::new("ssh-keygen")
+            .args(["-R", "devbox"])
+            .status();
+    });
+    assert!(
+        has(&keygen, "started a local program: ssh-keygen -R devbox"),
+        "{keygen:?}"
+    );
 }
 
 /// What a remote window left running is that window's, though it ends local: git in a folder
