@@ -186,7 +186,7 @@ fn open_connect_tabs(app: &mut App) {
 
 fn stamp(app: &App) -> Option<Stamp> {
     let state = app.state_dir.as_ref()?;
-    let m = std::fs::symlink_metadata(Store::new(state).path()).ok()?;
+    let m = std::fs::symlink_metadata(Store::new(state).path()).ok()?; // place: local-state
     Some(Stamp {
         dev: m.dev(),
         ino: m.ino(),
@@ -786,12 +786,12 @@ fn remove(app: &mut App, id: ConnId) {
         // Another window removed it first: the list follows.
         Err(RemoveError::Store(SaveError::Gone)) => reload_store(app),
         Err(RemoveError::Store(e)) => {
-            let key = match e {
-                SaveError::Busy => "ssh_conn.save_busy",
-                _ => "ssh_conn.save_failed",
+            let why = match e {
+                SaveError::Busy => app.t("ssh_conn.save_busy"),
+                _ => app.t("ssh_conn.save_failed"),
             };
             let name = sanitize(&entry.map(|e| e.name).unwrap_or_default());
-            app.warn(format!("{name}: {}", app.t(key)));
+            app.warn(format!("{name}: {why}"));
         }
     }
 }
