@@ -525,7 +525,8 @@ impl App {
     /// "Switching workspace closes 2 terminals." for every terminal tab open, running or exited
     /// (an exited one still shows the old folder's output); `None` when there is none.
     fn sessions_closing_message(&self) -> Option<String> {
-        let n = self.terminal.tabs.len();
+        // Editor-strip terminals close with them.
+        let n = self.terminal.tabs.len() + self.terminal.editor.len();
         if n == 0 {
             return None;
         }
@@ -763,6 +764,7 @@ impl App {
         for i in (0..self.terminal.tabs.len()).rev() {
             commands::terminal::close_tab(self, i);
         }
+        commands::terminal::close_editor_tabs(self);
     }
 
     /// Roots are not replaced while a project replace writes files: the tabs it hands
