@@ -2544,6 +2544,9 @@ fn an_ssh_tab_shown_is_the_place_commands_act_on() {
     assert_eq!(app.active_place(), PlaceId::LOCAL);
     open_ssh(&mut app, "web-prod", TermStatus::Running);
     assert_eq!(app.active_place(), CONN_PLACE);
+    // CONN_PLACE is not in `places` here (a gone place): it is never kept as the last one.
+    app.note_active_place();
+    assert!(app.places.has(app.places.last), "{:?}", app.places.last);
     f11(&mut app);
     assert_eq!(app.active_place(), CONN_PLACE);
     key(&mut app, KeyCode::F(1), KeyModifiers::NONE);
@@ -2755,6 +2758,12 @@ fn the_status_bar_shows_the_ssh_tab_in_the_strip() {
     assert!(row.starts_with(" TERM  web-prod"), "{row:?}");
     assert!(row.contains(" 1/1 "), "{row:?}");
     assert!(!row.contains("a.txt"), "{row:?}");
+    // The explorer has the keys, the SSH tab is still shown: never the hidden document's
+    // name or position (D-SSH2-36).
+    app.focus = Focus::Explorer;
+    let t = draw(&mut app, 80, 24);
+    let row = row_text(&t, app.layout.status.y);
+    assert!(!row.contains("a.txt") && !row.contains("Ln "), "{row:?}");
 }
 
 /// S6-a / S6-b: until its shell shows something an SSH tab says ` [starting]` in the strip and
@@ -2821,4 +2830,21 @@ fn vi_ssh_texts_fit_80x24() {
         strip.contains(">_ web-prod [đang khởi động] x"),
         "{strip:?}"
     );
+    // A 64-cell name is cut to the tab label's 16 cells with `…`, full screen and in the strip.
+    let long = "staging-database-cluster-".repeat(3)[..64].to_string();
+    let id = open_ssh(&mut app, &long, TermStatus::Running);
+    let k = app.terminal.editor_index(id).unwrap();
+    app.terminal.editor[k].set_starting();
+    let want = format!("Đang khởi động shell trên {}……", &long[..15]);
+    let t = draw(&mut app, 80, 24);
+    assert_eq!(row_text(&t, 0).trim_end(), want, "{}", frame_text(&t));
+    f11(&mut app);
+    let t = draw(&mut app, 80, 24);
+    let e = app.layout.editor;
+    let line: String = row_text(&t, e.y)
+        .chars()
+        .skip(usize::from(e.x))
+        .take(usize::from(e.width))
+        .collect();
+    assert_eq!(line.trim_end(), want, "{}", frame_text(&t));
 }

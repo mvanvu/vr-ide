@@ -1048,6 +1048,21 @@ fn remote_terminal_ssh_tab_opens_on_its_connection_and_the_17th_is_refused() {
     term::shutdown(&mut app);
 }
 
+/// A workspace switch closes every SSH tab without `last_tab_closed`: the user closed nothing,
+/// the connection stays up silently.
+#[test]
+fn remote_terminal_a_workspace_switch_closes_ssh_tabs_without_a_notice() {
+    let (_l, local) = project();
+    let (_d, server) = project();
+    let (mut app, _s, _id) = ssh_app(&local, &[&server]);
+    term::open_ssh_tab(&mut app, WEB).unwrap();
+    app.notices.clear();
+    app.close_sessions();
+    assert!(app.terminal.editor.is_empty());
+    assert_eq!(notices(&app), "");
+    term::shutdown(&mut app);
+}
+
 /// S10: a saved connection that is not connected opens no tab, local or remote: one notice.
 #[test]
 fn remote_terminal_ssh_tab_of_a_connection_not_up_is_refused() {

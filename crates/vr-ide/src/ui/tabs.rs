@@ -23,8 +23,9 @@ fn close_style(active: bool, base: Style, theme: &Theme) -> Style {
     }
 }
 
-/// Widest place tag, `:` included (D128): a long ssh target never fills the tab bar.
-const TAG_WIDTH: usize = 16;
+/// Widest place tag, `:` included (D128): a long ssh target never fills the tab bar. Also the
+/// cut of an SSH tab's name in its label and its starting line (S6-b).
+pub(crate) const TAG_WIDTH: usize = 16;
 
 /// The place tag in front of each file tab's name, from the tab's own place (never the
 /// focused one): every file of an SSH place carries [`place_tag_text`] (A8, AC-7); a tab

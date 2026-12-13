@@ -887,11 +887,12 @@ pub fn close_editor_asking(app: &mut App, k: usize) {
     ask_close(app, Slot::Editor(k));
 }
 
-/// Closes every editor-strip terminal once (a workspace switch).
+/// Closes every editor-strip terminal once (a workspace switch); the user closed none of them,
+/// so no connection says it stays up.
 pub fn close_editor_tabs(app: &mut App) {
     let ids: Vec<TermId> = app.terminal.editor.iter().map(TermTab::id).collect();
     for id in ids {
-        close_chosen(app, id);
+        close_by_id(app, id);
     }
 }
 

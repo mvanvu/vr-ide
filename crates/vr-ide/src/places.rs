@@ -525,9 +525,13 @@ impl App {
         tab.place()
     }
 
-    /// Keeps [`Places::last`] on the place the focus is on (each case of the table sets it).
+    /// Keeps [`Places::last`] on the place the focus is on (each case of the table sets it);
+    /// a place that is gone (an SSH tab that outlived its connection's place) is never kept.
     pub(crate) fn note_active_place(&mut self) {
-        self.places.last = self.active_place();
+        let place = self.active_place();
+        if self.places.has(place) {
+            self.places.last = place;
+        }
     }
 }
 

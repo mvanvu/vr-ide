@@ -18,8 +18,10 @@ pub enum Where {
     /// workspace yet" while an SSH place is active (SEC-S3; until S10a: in the old remote
     /// window, `App::place_allows`).
     LocalOnly(&'static str),
-    /// Opens a terminal of the panel, which holds local terminals only: always on this machine
-    /// whatever place is active, never refused (A12).
+    /// Opens a terminal, never refused (A12): a panel terminal on this machine whatever place
+    /// is active, in a local folder only (never a path a server place names). The one
+    /// exception: while an SSH tab has the keys, `terminal.new` opens another tab of that
+    /// tab's connection on its server (S6-d).
     Local,
 }
 

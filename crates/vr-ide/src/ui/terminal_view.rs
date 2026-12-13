@@ -368,9 +368,11 @@ pub(crate) fn render_tab_grid(
     let cursor = render_cells(buf, area, Some(tab), selection, hover, theme);
     let w = usize::from(area.width);
     // An SSH tab whose shell has shown nothing yet says what it waits for (S6-a), dim, on
-    // its first row; the name is the saved connection's, never the server's.
+    // its first row; the name is the saved connection's, never the server's, cut as the tab
+    // label cuts it (16 cells with `…`).
     if tab.starting() && tab.conn().is_some() && area.height > 0 {
-        let text = crate::i18n::tf(lang, "ssh_conn.term_starting", &[("name", &tab.title())]);
+        let name = crate::ui::tabs::truncate(&tab.title(), crate::ui::tabs::TAG_WIDTH);
+        let text = crate::i18n::tf(lang, "ssh_conn.term_starting", &[("name", &name)]);
         buf.set_stringn(area.x, area.y, text, w, theme.dim);
         return None;
     }
