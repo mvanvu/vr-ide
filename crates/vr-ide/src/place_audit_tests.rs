@@ -91,7 +91,7 @@ const LOCAL_STATE: &[&str] = &[
     "config_reload.rs",
     "recovery.rs",
     // IDE reload (D116): vr-ide's own binary and reload file, and the `/proc` entries of
-    // local terminals only (a server or login tab returns before any is read).
+    // local terminals only (a server tab returns before any is read).
     "reload.rs",
     "session.rs",
     "theme.rs",

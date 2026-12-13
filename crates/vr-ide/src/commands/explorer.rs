@@ -1839,8 +1839,9 @@ pub fn handle_mouse(app: &mut App, ev: &MouseEvent) {
                 .get(i)
                 .is_some_and(|r| app.explorer.is_selected(r));
             if app.explorer.rows.get(i).is_some_and(|r| r.header) {
-                // A section header opens its place's section menu (Forget SSH Target, S15);
-                // its x and a click stay its other actions.
+                // A right press on a section header selects it and opens no menu
+                // ([`super::explorer_menu::open`] passes header rows by); its x and a click stay
+                // its actions.
                 move_cursor(app, i as isize, false);
                 super::explorer_menu::open(app, ev.column, ev.row);
                 app.dirty = true;

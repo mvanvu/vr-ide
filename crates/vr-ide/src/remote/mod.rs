@@ -39,7 +39,8 @@ pub struct RemoteUi {
     /// [`CLOSE_WAIT`] ([`end_later`]).
     window_closing: Arc<AtomicBool>,
     /// The install folder each SSH place's helper was started from (its connect's
-    /// `remote.install_dir`): what Forget SSH target removes on the server ([`forget`]).
+    /// `remote.install_dir`): what the clean-up of a removed connection removes on the server
+    /// ([`forget::cleanup`]).
     pub(crate) helper_dirs: Vec<(crate::places::PlaceId, InstallDir)>,
     /// Helper removals of forgotten targets still running on their workers ([`forget::tick`]).
     pub(crate) removals: Vec<forget::Removal>,
@@ -291,8 +292,8 @@ fn end_handover(app: &mut App) {
 
 /// The connect's folders are open on the helper (plan ssh-ws §2 Connect): the window stays
 /// local and gains an SSH place for the target ([`App::add_ssh`]) with these folders, the
-/// link and its reconnect supervisor, and its `SSH: <target>` tab; No question is asked: the local
-/// workspace and its tabs are untouched. `refill`: the place already on this target takes it
+/// link and its reconnect supervisor, and a server tab of the place. No question is asked: the
+/// local workspace and its tabs are untouched. `refill`: the place already on this target takes it
 /// instead ([`App::refill_ssh`]), with `missing` as its folders the server does not have; a
 /// link it still holds (dropped, or back by itself meanwhile) is ended first.
 fn add_place(
@@ -424,8 +425,8 @@ struct Ending {
     link: Option<Link>,
     watch: Option<crate::git::PlaceGitWatch>,
     git: Option<crate::git::GitState>,
-    /// Forget SSH target: the helper is removed over the link once it ended, before the link
-    /// closes ([`forget`]).
+    /// The clean-up of a removed connection: the helper is removed over the link once it ended,
+    /// before the link closes ([`forget`]).
     uninstall: Option<forget::Uninstall>,
 }
 
@@ -480,9 +481,10 @@ fn end_later(app: &mut App, end: Ending) {
 }
 
 /// SSH place `ws`, already out of the window, ends: its connection, watches and git, all on a
-/// worker ([`end_later`]). With `then` (Forget SSH target) the place's helper is removed over
-/// its link once the helper ended; a place without a connection has no link to remove it over:
-/// `then` is dropped, which its receiver reads as "not removed".
+/// worker ([`end_later`]). With `then` (the clean-up of a removed connection,
+/// [`forget::cleanup`]) the place's helper is removed over its link once the helper ended; a
+/// place without a connection has no link to remove it over: `then` is dropped, which its
+/// receiver reads as "not removed".
 pub(crate) fn end_place_then(
     app: &mut App,
     ws: crate::places::SshWorkspace,

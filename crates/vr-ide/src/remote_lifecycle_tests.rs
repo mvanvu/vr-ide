@@ -750,7 +750,6 @@ fn user_controlpath_no_o_exit() {
                 cwd: state.clone(),
             },
             cm,
-            forward_agent: false,
         };
         {
             let ws = app.places.ssh_mut(fx.place).unwrap();
@@ -819,7 +818,7 @@ fn drop_shows_only_in_own_tabs() {
 
 // ---- a link that needs a new login ------------------------------------------------------------
 
-/// The link of a place needs a new login: no login tab opens; the place goes offline in its
+/// The link of a place needs a new login: no tab opens; the place goes offline in its
 /// section with one notice named by its target, and keeps its tabs; a retry says it needs a
 /// login and starts nothing; "reconnected" later says the link came back.
 #[test]
@@ -834,7 +833,7 @@ fn login_needed_leaves_the_place_offline_without_a_tab() {
     run_until(&mut w.app, "bob@h's login needed", |app| {
         link_state(app, a) == Some(LinkState::LoginNeeded) && notices(app).contains(&needed)
     });
-    assert_eq!(w.app.terminal.tabs.len(), tabs, "no login tab");
+    assert_eq!(w.app.terminal.tabs.len(), tabs, "no tab opens");
     assert!(w.app.places.ssh(a).is_some(), "the place stays");
     let sec = w.app.explorer.section(a).expect("its section stays");
     assert!(!sec.live, "its section shows the place offline");
@@ -883,6 +882,52 @@ fn a_dropped_place_is_filled_by_the_next_connect_of_its_target() {
     assert!(w.app.terminal.tabs[main_tab(&w.app, a)].running());
     crate::remote::wait_closed(&mut w.app);
     assert_eq!(old.state(), LinkState::Closed, "the old link ended");
+}
+
+/// The place's link `drop`s into `want`, a state it does not come back from by itself; the
+/// next started helper for `bob@h` fills that same place (a dropped place never blocks its
+/// target) and its link is up again.
+fn filled_after(drop: impl FnOnce(&mut World, PlaceId), want: LinkState) {
+    let mut w = Tied(world(true, vec![Script::Ok, Script::Ok]));
+    let a = connect_place(&mut w, "bob@h");
+    drop(&mut w, a);
+    run_until(&mut w.app, "the dropped link", |app| {
+        link_state(app, a).as_ref() == Some(&want)
+    });
+    let connects = w.fake.connects.lock().unwrap().len();
+    connect_to(&mut w.app, "bob@h").unwrap();
+    run_until(&mut w.app, "the same place connected again", |app| {
+        app.remote_ui.handover.is_none() && link_state(app, a) == Some(LinkState::Connected)
+    });
+    assert!(w.fake.connects.lock().unwrap().len() > connects);
+    let ids: Vec<PlaceId> = w.app.places.all().iter().map(|s| s.id()).collect();
+    assert_eq!(ids, vec![a], "one place on bob@h");
+}
+
+#[test]
+fn a_closed_place_is_filled_by_the_next_connect_of_its_target() {
+    filled_after(
+        |w, id| remote_of(&w.app, id).shutdown(false),
+        LinkState::Closed,
+    );
+}
+
+#[test]
+fn a_failed_place_is_filled_by_the_next_connect_of_its_target() {
+    filled_after(
+        |w, id| {
+            let SshState::Live(live) = &mut w.app.places.ssh_mut(id).unwrap().state else {
+                panic!("a live place");
+            };
+            let fs = RemoteFs::new(live.remote.clone());
+            let sup = Supervisor::start(fs, Box::new(NeverBack), Box::new(NoWait));
+            live.life = Some(lifecycle::life_with(&live.remote, Some(sup)));
+            for h in w.fake.handles.lock().unwrap().iter() {
+                h.kill();
+            }
+        },
+        LinkState::Failed(FailReason::GaveUp),
+    );
 }
 
 // ---- fix round 1 (review S10b) ----------------------------------------------------------------

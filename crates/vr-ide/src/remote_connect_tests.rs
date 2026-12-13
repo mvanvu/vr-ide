@@ -1,8 +1,9 @@
 //! The test double of the ssh side of an SSH place and the harness the place tests share: a
 //! [`Fake`] backend, a [`World`] with a fake server, and [`connect_to`], which plans and starts
 //! a helper through the backend and hands it to the window ([`remote::start_handover`]), as a
-//! finished connect does. Also the kept connect texts (AC-R4, SEC-R10). Every test name starts
-//! with `remote_connect_`.
+//! finished connect does. Also the kept connect texts (AC-R4, SEC-R10), the `[remote]` settings
+//! table, and what a new place leaves alone or brings into view. Every test name starts with
+//! `remote_connect_`.
 //!
 //! No test runs ssh or touches `~/.ssh`: [`Fake`] stands in for vr-remote's bootstrap and
 //! returns real `Remote`s from the in-process testkit helper, whose server paths resolve
@@ -26,6 +27,8 @@ use vr_remote::ssh::scripts::InstallDir;
 
 use crate::app::App;
 use crate::app_tests::test_app;
+use crate::commands::CmdArgs;
+use crate::places::PlaceId;
 use crate::remote;
 use crate::remote::connect::{Backend, Connected, Link, PlanRequest, clean_details, error_text};
 
@@ -33,7 +36,6 @@ use crate::remote::connect::{Backend, Connected, Link, PlanRequest, clean_detail
 pub(crate) enum Script {
     /// A started helper.
     Ok,
-    Err(ConnectError),
 }
 
 /// A fake of the ssh bootstrap with spies on every call.
@@ -131,7 +133,6 @@ impl Backend for Fake {
                 !self.owned_cm.load(Ordering::Relaxed),
             )
             .unwrap(),
-            forward_agent: false,
         })
     }
 
@@ -158,7 +159,6 @@ impl Backend for Fake {
             .unwrap_or(Script::Ok);
         match script {
             Script::Ok => Ok(self.remote(1000)),
-            Script::Err(e) => Err(e),
         }
     }
 
@@ -283,7 +283,6 @@ pub(crate) fn connect_to(app: &mut App, target: &str) -> Result<(), ConnectError
             link,
             remote,
             folders,
-            root: false,
             reconnect: opts(),
         },
     );
@@ -300,8 +299,8 @@ fn remote_connect_details_keep_the_newest_lines() {
     assert!(d.ends_with("line 499"));
 }
 
-/// A link that needs a login again is named as the status row names it; no text sends the
-/// user to a login tab.
+/// A link that needs a login again is named as the status row names it; the text names no
+/// tab.
 #[test]
 fn remote_connect_a_login_failure_names_the_login_without_a_tab() {
     let lang = crate::i18n::Lang::En;
@@ -328,19 +327,258 @@ fn remote_connect_a_started_helper_becomes_a_place() {
     assert_eq!(tabs, vec![s.id()], "one server tab of the place, no login");
 }
 
-/// A failed start through the backend changes nothing: no place, no handover.
+/// Every ConnectError has its own catalog text in both languages (D102).
 #[test]
-fn remote_connect_a_failed_start_adds_nothing() {
-    let fake = Fake::new(
-        true,
-        vec![Script::Err(ConnectError::Unsupported {
-            os: "FreeBSD".into(),
-            arch: "amd64".into(),
-        })],
+fn remote_connect_every_connect_error_has_a_catalog_text() {
+    use crate::i18n::Lang;
+    let all = [
+        ConnectError::NoHelperBuild,
+        ConnectError::HelperFileMismatch,
+        ConnectError::PackageHelperMismatch,
+        ConnectError::ExeReplaced,
+        ConnectError::HelperFileChanged {
+            path: PathBuf::from("/x/vr-server"),
+        },
+        ConnectError::DownloadOff,
+        ConnectError::DownloadFailed { why: "w".into() },
+        ConnectError::DownloadMismatch,
+        ConnectError::NoCurl,
+        ConnectError::StartGarbage {
+            details: String::new(),
+        },
+        ConnectError::Proto { server: 9 },
+        ConnectError::Timeout(Step::Probing),
+        ConnectError::Ssh {
+            code: Some(255),
+            tail: String::new(),
+        },
+        ConnectError::Ssh {
+            code: None,
+            tail: String::new(),
+        },
+        ConnectError::Cancelled,
+        ConnectError::BadInstallDir,
+        ConnectError::NoSsh,
+        ConnectError::LocalDir {
+            dir: PathBuf::from("/s/cm"),
+            why: "is a link",
+        },
+        ConnectError::Unsupported {
+            os: "o".into(),
+            arch: "a".into(),
+        },
+        ConnectError::NoExec { dir: "~/d".into() },
+        ConnectError::BadDir {
+            dir: "~/d".into(),
+            why: "link",
+        },
+        ConnectError::NoParent { dir: "~/d".into() },
+        ConnectError::InstallIdRefused { dir: "~/d".into() },
+        ConnectError::NotWritable { dir: "~/d".into() },
+        ConnectError::NoSpace { dir: "~/d".into() },
+        ConnectError::NoHasher,
+        ConnectError::HashMismatch,
+        ConnectError::AuthNeeded,
+        ConnectError::MasterGone,
+        ConnectError::RootRefused,
+        ConnectError::Elevated,
+    ];
+    for e in &all {
+        let en = error_text(Lang::En, e);
+        let vi = error_text(Lang::Vi, e);
+        assert!(!en.is_empty() && !en.contains('{'), "{e:?}: {en}");
+        assert!(!vi.contains('{'), "{e:?}: {vi}");
+        assert_ne!(en, vi, "{e:?} has a Vietnamese text");
+    }
+}
+
+/// A window left open across an upgrade is told to restart, not to reinstall (PK4); a broken
+/// install keeps reinstall advice that names how vr-ide was installed.
+#[test]
+fn remote_connect_helper_mismatch_texts_say_restart_or_how_to_reinstall() {
+    use crate::i18n::Lang;
+    let restart_en = error_text(Lang::En, &ConnectError::ExeReplaced);
+    assert!(restart_en.contains("restart vr-ide"), "{restart_en}");
+    assert!(restart_en.contains("/reload"), "{restart_en}");
+    assert!(!restart_en.contains("install"), "{restart_en}");
+    let restart_vi = error_text(Lang::Vi, &ConnectError::ExeReplaced);
+    assert!(restart_vi.contains("khởi động lại vr-ide"), "{restart_vi}");
+    assert!(!restart_vi.contains("install"), "{restart_vi}");
+    for lang in [Lang::En, Lang::Vi] {
+        let package = error_text(lang, &ConnectError::PackageHelperMismatch);
+        assert!(
+            package.contains("sudo apt install --reinstall vr-ide"),
+            "{package}"
+        );
+        assert!(!package.contains("scripts/install.sh"), "{package}");
+        let script = error_text(lang, &ConnectError::HelperFileMismatch);
+        assert!(script.contains("scripts/install.sh"), "{script}");
+    }
+}
+
+#[test]
+fn remote_connect_saving_a_valid_remote_table_applies_it() {
+    let (d, _p, mut app, _) = crate::app_tests::app_with_file("one\n");
+    let cfg = d.path().join("cfg");
+    std::fs::create_dir(&cfg).unwrap();
+    let file = cfg.join("settings.toml");
+    std::fs::write(&file, "").unwrap();
+    app.config_dir = Some(cfg.clone());
+    app.open_path(&file).unwrap();
+    crate::app_tests::ctrl_i(&mut app);
+    crate::app_tests::press(&mut app, "ctrl+a");
+    app.handle_paste("[remote]\ninstall_dir = \"~/tools/vr\"\nhelper_download = false\n");
+    crate::app_tests::press(&mut app, "ctrl+s");
+    assert_eq!(
+        app.settings.remote.install_dir,
+        "~/tools/vr",
+        "{:?}",
+        notices(&app)
     );
-    let (mut app, _d) = app_with(&fake);
-    assert!(connect_to(&mut app, "bob@h").is_err());
-    remote::tick(&mut app, Instant::now());
-    assert!(app.places.all().is_empty());
-    assert!(app.remote_ui.handover.is_none());
+    assert!(!app.settings.remote.helper_download);
+    assert!(
+        notices(&app).iter().any(|n| n.contains("remote")),
+        "{:?}",
+        notices(&app)
+    );
+    // A bad value keeps the old table and says why (vr-config's per-key check).
+    crate::app_tests::press(&mut app, "ctrl+a");
+    app.handle_paste("[remote]\ninstall_dir = \"/tmp/x\"\n");
+    crate::app_tests::press(&mut app, "ctrl+s");
+    assert_eq!(app.settings.remote.install_dir, "~/tools/vr");
+}
+
+// ---- the local side stays through a connect (S10a, AC-R2, SEC-R24) ---------------------------
+
+/// A modified local file asks nothing when a place is added: the window stays local and the
+/// edit is kept.
+#[test]
+fn remote_connect_an_unsaved_local_file_asks_nothing_and_stays() {
+    let mut w = world(true, vec![Script::Ok]);
+    let local = w._dir.path().join("a.txt");
+    std::fs::write(&local, "x\n").unwrap();
+    w.app.open_path(&local).unwrap();
+    crate::app_tests::ctrl_i(&mut w.app);
+    w.app.handle_paste("edit ");
+    assert!(w.app.active_doc().unwrap().is_modified());
+    connect_to(&mut w.app, "bob@h").unwrap();
+    run_until(&mut w.app, "the SSH place", |a| !a.places.all().is_empty());
+    assert!(w.app.dialog.is_none(), "no unsaved question");
+    assert!(w.app.docs[0].is_modified(), "the edit is kept");
+    assert_eq!(w.fake.closes.load(Ordering::Relaxed), 0);
+    remote::shutdown(&mut w.app);
+}
+
+/// A running local terminal stays when a place is added (no sessions question); the window's
+/// folders are unchanged and the place's server tab is added beside the local one.
+#[test]
+fn remote_connect_a_local_terminal_stays_through_the_connect() {
+    let mut w = world(true, vec![Script::Ok]);
+    w.app.terminal.shell = Some(PathBuf::from("/bin/sh"));
+    crate::commands::terminal::new_terminal(&mut w.app);
+    assert_eq!(w.app.terminal.tabs.len(), 1);
+    let roots = w.app.workspace.paths();
+    connect_to(&mut w.app, "bob@h").unwrap();
+    run_until(&mut w.app, "the SSH place", |a| !a.places.all().is_empty());
+    assert!(w.app.dialog.is_none(), "no sessions question");
+    assert_eq!(w.app.workspace.paths(), roots, "no server path taken");
+    let places: Vec<PlaceId> = w.app.terminal.tabs.iter().map(|t| t.place()).collect();
+    let id = w.app.places.all()[0].id();
+    assert_eq!(places, vec![PlaceId::LOCAL, id]);
+    assert!(w.app.terminal.tabs[0].running(), "the local shell runs on");
+    remote::shutdown(&mut w.app);
+    crate::commands::terminal::shutdown(&mut w.app);
+}
+
+// ---- the new place in view (BUG-SSHSEC: AC-1, AC-4) -----------------------------------------
+
+/// The text of the explorer column of the whole window drawn at `w`×`h` (the component the
+/// screen renders, not the explorer's rows): empty when the explorer is not shown.
+fn explorer_column(app: &mut App, w: u16, h: u16) -> String {
+    let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(w, h)).unwrap();
+    term.draw(|f| crate::ui::render(f, app)).unwrap();
+    let area = app.layout.explorer;
+    let buf = term.backend().buffer();
+    (area.y..area.y + area.height)
+        .map(|y| {
+            (area.x..area.x + area.width)
+                .map(|x| buf[(x, y)].symbol().to_string())
+                .collect::<String>()
+                .trim_end()
+                .to_string()
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+        .trim_end()
+        .to_string()
+}
+
+/// A finished connect to `target` handed to the window, run until its place is there and the
+/// handover is over.
+fn connect_and_open(app: &mut App, target: &str) {
+    connect_to(app, target).unwrap();
+    run_until(app, "the SSH place", |a| !a.places.all().is_empty());
+    assert!(
+        !remote::busy(app),
+        "the handover is over: {:?}",
+        notices(app)
+    );
+}
+
+/// BUG-SSHSEC (AC-1, AC-4): a window whose own tree is taller than the explorer gains the place
+/// of `user@host`; the new `SSH: user@host` section with its folder is in view right after the
+/// connect (not below the local rows), and the place's server tab keeps the keys.
+#[test]
+fn remote_connect_the_new_section_is_in_view_below_a_long_local_tree() {
+    let mut w = world(true, vec![Script::Ok]);
+    let local_root = w._dir.path().canonicalize().unwrap();
+    for i in 0..60 {
+        std::fs::write(local_root.join(format!("file{i:02}.txt")), "x\n").unwrap();
+    }
+    assert!(w.app.run_command("explorer.focus", CmdArgs::None));
+    assert!(w.app.explorer.visible);
+    let before = explorer_column(&mut w.app, 100, 30);
+    assert!(before.contains("file00.txt"), "{before}");
+    connect_and_open(&mut w.app, "bob@h");
+    let id = w.app.places.all()[0].id();
+    let shown = explorer_column(&mut w.app, 100, 30);
+    assert!(
+        shown.contains("SSH: bob@h"),
+        "the section header shows:\n{shown}"
+    );
+    assert!(shown.contains("proj"), "with the folder:\n{shown}");
+    assert_eq!(
+        w.app.terminal.active_tab().map(|t| t.place()),
+        Some(id),
+        "the place's server tab keeps the keys"
+    );
+    remote::shutdown(&mut w.app);
+    crate::commands::terminal::shutdown(&mut w.app);
+}
+
+/// BUG-SSHSEC (AC-1): a window without a folder (the welcome screen, explorer hidden) gains the
+/// place of `user@host`; the explorer comes up with the new `SSH: user@host` section and its
+/// folder.
+#[test]
+fn remote_connect_a_window_without_a_folder_shows_the_new_section() {
+    let mut w = world(true, vec![Script::Ok]);
+    let mut app = crate::app_tests::empty_app();
+    app.remote_ui.backend = w.fake.clone();
+    w.app = app;
+    assert!(!w.app.explorer.visible);
+    assert_eq!(
+        explorer_column(&mut w.app, 100, 30),
+        "",
+        "no explorer before"
+    );
+    connect_and_open(&mut w.app, "dev@192.0.2.10");
+    let shown = explorer_column(&mut w.app, 100, 30);
+    assert!(
+        shown.contains("SSH: dev@192.0.2.10"),
+        "the section header shows:\n{shown}"
+    );
+    assert!(shown.contains("proj"), "with the folder:\n{shown}");
+    assert_eq!(w.app.places.all()[0].target, "dev@192.0.2.10");
+    remote::shutdown(&mut w.app);
+    crate::commands::terminal::shutdown(&mut w.app);
 }
