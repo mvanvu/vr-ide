@@ -843,8 +843,8 @@ pub fn fail_text(lang: Lang, fail: &Fail) -> String {
         Fail::NeedsInput { .. } => i18n::t(lang, "ssh_conn.st_needs_input"),
         Fail::Unreachable => i18n::t(lang, "ssh_conn.st_unreachable"),
         Fail::NoKeyring => i18n::t(lang, "ssh_conn.st_no_keyring"),
-        Fail::ServerNotSupported => i18n::t(lang, "ssh_conn.st_unsupported"),
-        Fail::HelperFailed => i18n::t(lang, "ssh_conn.st_helper_failed"),
+        Fail::ServerNotSupported { .. } => i18n::t(lang, "ssh_conn.st_unsupported"),
+        Fail::HelperFailed { .. } => i18n::t(lang, "ssh_conn.st_helper_failed"),
     };
     text.to_owned()
 }

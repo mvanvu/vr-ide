@@ -2954,7 +2954,7 @@ mod ssh_rows {
             (Some(Edit), Edit, Connect, false)
         );
         assert_eq!(
-            p(&failed(Fail::HelperFailed)),
+            p(&failed(Fail::HelperFailed { detail: None })),
             (Some(Details), Details, Retry, true)
         );
     }

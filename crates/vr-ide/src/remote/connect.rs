@@ -7,8 +7,9 @@
 //! tests replace ssh with a fake.
 //!
 //! Security notes: the target is checked by the one target validator before any argv is built
-//! (SEC-S1); the connect path must check `Request.install_dir` before it uses it, so a value
-//! that reached the settings by another way never starts ssh (SEC-R1); vr-ide's own master is
+//! (SEC-S1); every connect parses `remote.install_dir` with `InstallDir::parse` before ssh is
+//! planned (`ssh_conn::attempt::connect_options`), so a value that reached the settings by
+//! another way never starts ssh (SEC-R1); vr-ide's own master is
 //! closed on every way out (SEC-R24); text from the server is shown only sanitized (SEC-R10).
 
 use std::ffi::OsString;
@@ -197,8 +198,8 @@ pub struct Request {
     pub target: String,
     /// The server folders to open.
     pub folders: Vec<PathBuf>,
-    /// `remote.install_dir` (vr-config validates it too; the connect path must check it again
-    /// before use, SEC-R1).
+    /// `remote.install_dir` (vr-config validates it too; a connect parses it again before use,
+    /// SEC-R1).
     pub install_dir: String,
     pub helper: HelperSource,
     pub state_dir: PathBuf,

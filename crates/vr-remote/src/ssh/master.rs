@@ -143,28 +143,186 @@ pub struct MasterConfig {
     pub known_hosts: Vec<PathBuf>,
     /// `controlpath` and `forwardagent` from the same read, so a connect runs `ssh -G` once.
     pub user: UserConfig,
+    /// The login, host and host-key names ssh itself resolved, from the same read; an error
+    /// when ssh's output does not state them plainly, so no name is ever guessed.
+    pub names: Result<SshNames, SshNamesError>,
 }
 
-/// Reads `stricthostkeychecking`, `userknownhostsfile`, `controlpath` and `forwardagent` from
-/// `ssh -G` output.
+/// The names ssh uses for the target after applying the user's config (`ssh -G`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SshNames {
+    /// `user`: the remote login name.
+    pub user: String,
+    /// `hostname`: the host ssh connects to.
+    pub hostname: String,
+    /// `hostkeyalias`: the name ssh looks the host key up under instead of `hostname`;
+    /// `None` when ssh prints no alias or `none`.
+    pub host_key_alias: Option<String>,
+    /// `port`: 1..=65535.
+    pub port: u16,
+}
+
+/// Why the `ssh -G` output gave no [`SshNames`]; carries the `ssh -G` key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SshNamesError {
+    /// The key is not in the output (`user`, `hostname` or `port`).
+    Missing(&'static str),
+    /// The key has no value, more than one word, is printed twice, (`port`) is not a plain
+    /// decimal number in 1..=65535, or (the names) holds a control, BIDI or invisible format
+    /// character or starts with `-`.
+    Malformed(&'static str),
+}
+
+/// The ASCII characters ssh itself splits `ssh_config` words on (`\n` ends the line).
+const SSH_SPACE: [char; 3] = [' ', '\t', '\r'];
+
+/// The text after the key and exactly one separator on an `ssh -G` line, minus a final `\r`.
+/// Nothing else is trimmed: a space or tab around the value stays in it, so [`one_word`]
+/// refuses it. A line that does not start with the key gives a value that is never a word.
+fn after_key(line: &str) -> &str {
+    let line = line.strip_suffix('\r').unwrap_or(line);
+    match line.split_once(SSH_SPACE) {
+        Some(("", _)) => " ",
+        Some((_, v)) => v,
+        None => "",
+    }
+}
+
+/// `v` when it is one word: not empty and no whitespace of any kind in it.
+fn one_word(v: &str) -> Option<&str> {
+    (!v.is_empty() && !v.contains(char::is_whitespace)).then_some(v)
+}
+
+/// `v` when it is a name safe to show and to quote into a hint: no control character (C0, DEL,
+/// C1), no BIDI or invisible format character, no U+FFFD (bytes that were not UTF-8, so not
+/// ssh's real name) and no leading `-` (the shape of an option).
+fn plain_name(v: &str) -> Option<&str> {
+    let hidden = |c: char| {
+        c.is_control()
+            || matches!(c,
+                '\u{061c}'
+                | '\u{200b}'..='\u{200f}'
+                | '\u{202a}'..='\u{202e}'
+                | '\u{2060}'..='\u{206f}'
+                | '\u{feff}'
+                | '\u{fffd}'
+                | '\u{00ad}'
+                | '\u{034f}'
+                | '\u{180e}'
+                | '\u{115f}'
+                | '\u{1160}'
+                | '\u{3164}'
+                | '\u{ffa0}'
+                | '\u{fff9}'..='\u{fffb}'
+                | '\u{fe00}'..='\u{fe0f}'
+                | '\u{e0000}'..='\u{e007f}'
+                | '\u{e0100}'..='\u{e01ef}')
+    };
+    (!v.starts_with('-') && !v.chars().any(hidden)).then_some(v)
+}
+
+/// `v` when it holds none of the characters OpenSSH refuses in a host name.
+fn host_chars(v: &str) -> Option<&str> {
+    (!v.contains(|c| "'\"`$\\;&<>|(){}".contains(c))).then_some(v)
+}
+
+/// Plain decimal digits only (no sign, no prefix), 1..=65535.
+fn port_number(v: &str) -> Option<u16> {
+    if v.is_empty() || !v.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    v.parse::<u16>().ok().filter(|p| *p != 0)
+}
+
+/// Collects `user`, `hostname`, `hostkeyalias` and `port`; a malformed key wins over a
+/// missing one, so the error names the line that is wrong.
+#[derive(Default)]
+struct NamesReader {
+    user: Option<String>,
+    hostname: Option<String>,
+    alias: Option<Option<String>>,
+    port: Option<u16>,
+    malformed: Option<&'static str>,
+}
+
+impl NamesReader {
+    /// `rest` is the line after the key ([`after_key`]).
+    fn read(&mut self, key: &'static str, rest: &str) {
+        let value = one_word(rest).and_then(|v| match key {
+            "port" => Some(v),
+            "user" => plain_name(v),
+            _ => plain_name(v).and_then(host_chars),
+        });
+        let seen = match key {
+            "user" => self.user.is_some(),
+            "hostname" => self.hostname.is_some(),
+            "hostkeyalias" => self.alias.is_some(),
+            // The remaining key is `port`.
+            _ => self.port.is_some(),
+        };
+        let ok = !seen
+            && match (key, value) {
+                (_, None) => false,
+                ("user", Some(v)) => {
+                    self.user = Some(v.to_owned());
+                    true
+                }
+                ("hostname", Some(v)) => {
+                    self.hostname = Some(v.to_owned());
+                    true
+                }
+                ("hostkeyalias", Some(v)) => {
+                    self.alias = Some((!v.eq_ignore_ascii_case("none")).then(|| v.to_owned()));
+                    true
+                }
+                // `port`
+                (_, Some(v)) => port_number(v).map(|p| self.port = Some(p)).is_some(),
+            };
+        if !ok && self.malformed.is_none() {
+            self.malformed = Some(key);
+        }
+    }
+
+    fn finish(self) -> Result<SshNames, SshNamesError> {
+        if let Some(key) = self.malformed {
+            return Err(SshNamesError::Malformed(key));
+        }
+        Ok(SshNames {
+            user: self.user.ok_or(SshNamesError::Missing("user"))?,
+            hostname: self.hostname.ok_or(SshNamesError::Missing("hostname"))?,
+            host_key_alias: self.alias.flatten(),
+            port: self.port.ok_or(SshNamesError::Missing("port"))?,
+        })
+    }
+}
+
+/// Reads `stricthostkeychecking`, `userknownhostsfile`, `user`, `hostname`, `hostkeyalias`,
+/// `port`, `controlpath` and `forwardagent` from `ssh -G` output.
 pub fn parse_master_config(out: &[u8]) -> MasterConfig {
     let text = String::from_utf8_lossy(out);
-    let mut cfg = MasterConfig {
-        host_key: HostKeyCheck::Ask,
-        known_hosts: Vec::new(),
-        user: parse_config(out),
-    };
+    let mut host_key = HostKeyCheck::Ask;
+    let mut known_hosts = Vec::new();
+    let mut names = NamesReader::default();
     for line in text.lines() {
         let mut w = line.split_whitespace();
         match w.next().map(str::to_ascii_lowercase).as_deref() {
             Some("stricthostkeychecking") => {
-                cfg.host_key = HostKeyCheck::from_config(w.next().unwrap_or_default());
+                host_key = HostKeyCheck::from_config(w.next().unwrap_or_default());
             }
-            Some("userknownhostsfile") => cfg.known_hosts = w.map(PathBuf::from).collect(),
+            Some("userknownhostsfile") => known_hosts = w.map(PathBuf::from).collect(),
+            Some("user") => names.read("user", after_key(line)),
+            Some("hostname") => names.read("hostname", after_key(line)),
+            Some("hostkeyalias") => names.read("hostkeyalias", after_key(line)),
+            Some("port") => names.read("port", after_key(line)),
             _ => {}
         }
     }
-    cfg
+    MasterConfig {
+        host_key,
+        known_hosts,
+        user: parse_config(out),
+        names: names.finish(),
+    }
 }
 
 /// Runs `ssh -G -N <target>` (local only, no connection); gives up at `cancel`.
@@ -264,6 +422,7 @@ pub fn master_argv(
             }
             v.push("-i".into());
             v.push(file.into());
+            argv::opt(&mut v, "IdentitiesOnly=yes");
             argv::opt(&mut v, "PasswordAuthentication=no");
             argv::opt(&mut v, "KbdInteractiveAuthentication=no");
         }

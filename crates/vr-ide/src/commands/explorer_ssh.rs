@@ -102,8 +102,8 @@ pub fn plan(state: &ConnState) -> Plan {
             },
             Fail::HostKeyCheckFailed
             | Fail::NoKeyring
-            | Fail::ServerNotSupported
-            | Fail::HelperFailed => p(Some(Details), Details, Retry, true),
+            | Fail::ServerNotSupported { .. }
+            | Fail::HelperFailed { .. } => p(Some(Details), Details, Retry, true),
         },
     }
 }
@@ -255,10 +255,12 @@ pub fn status_forms(lang: Lang, state: &ConnState) -> Vec<Vec<Piece>> {
                 only(i18n::t(lang, "ssh_conn.row_hk_check_failed_short")),
             ],
             Fail::NoKeyring => detail_class(lang, i18n::t(lang, "ssh_conn.row_no_keyring")),
-            Fail::ServerNotSupported => {
+            Fail::ServerNotSupported { .. } => {
                 detail_class(lang, i18n::t(lang, "ssh_conn.row_unsupported"))
             }
-            Fail::HelperFailed => detail_class(lang, i18n::t(lang, "ssh_conn.row_helper_failed")),
+            Fail::HelperFailed { .. } => {
+                detail_class(lang, i18n::t(lang, "ssh_conn.row_helper_failed"))
+            }
         },
     }
 }

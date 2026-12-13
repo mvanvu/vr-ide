@@ -1,1 +1,1304 @@
+//! The window's saved connections and their attempts (free functions on `&mut App`).
+//!
+//! A connect runs [`attempt::run`] on a worker thread; [`tick`] reads its messages, answers the
+//! master's askpass questions and turns the end of an attempt into a connection state, an SSH
+//! place or a test result. Secrets: one secret per attempt, only to the password or passphrase
+//! prompt the connection's sign-in kind expects, from the keyring only when its binding digest
+//! matches the entry. A secret typed into the secret dialog is stored only after the login
+//! succeeded; one the keyring did not take stays in memory for this run, checked against the
+//! entry's binding digest at each use and dropped when ssh rejects it.
 
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::{Arc, OnceLock};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use vr_remote::error::Step;
+use vr_remote::fs::RemoteFs;
+use vr_remote::ssh::master::{MasterAuth, MasterExit};
+
+use super::askpass::{Decision, GHost, Grants, Refusal};
+use super::attempt::{
+    self, Backend, Ended, IdLock, Job, MasterBackend, MasterHandle, Msg, Question, Questions,
+    Reached, Reply,
+};
+use super::model::{
+    AskWhy, AuthKind, Busy, ConnEvent, ConnId, ConnState, Fail, NoticeKind, Rejected,
+    SavedConnection, Secret, SecretKind, SecretStore, Started, StoreError, StoreKind, StoredSecret,
+    TermId, TestOk,
+};
+use super::secret_store::{self, GrantError};
+use crate::app::App;
+use crate::i18n::{self, Lang};
+use crate::remote::connect::{Link, PlanRequest};
+
+/// How long the host key question waits for an answer.
+pub const HOST_KEY_WAIT: Duration = Duration::from_secs(120);
+
+/// The registry of one window.
+pub struct Registry {
+    conns: Vec<ConnView>,
+    tests: Vec<TestRun>,
+    events: Vec<ConnEvent>,
+    next_attempt: u64,
+    backend: Arc<dyn Backend>,
+    /// The keyring, opened by the first keyring worker that needs it.
+    secrets: Arc<OnceLock<Arc<dyn SecretStore>>>,
+}
+
+impl Default for Registry {
+    fn default() -> Registry {
+        Registry {
+            conns: Vec::new(),
+            tests: Vec::new(),
+            events: Vec::new(),
+            next_attempt: 1,
+            backend: Arc::new(MasterBackend),
+            secrets: Arc::new(OnceLock::new()),
+        }
+    }
+}
+
+impl std::fmt::Debug for Registry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Registry")
+            .field("conns", &self.conns)
+            .field("tests", &self.tests.len())
+            .field("events", &self.events)
+            .finish_non_exhaustive()
+    }
+}
+
+/// One saved connection as the window sees it.
+pub struct ConnView {
+    pub entry: SavedConnection,
+    pub state: ConnState,
+    pub tabs: Vec<TermId>,
+    attempt: Option<Attempt>,
+    /// A secret the keyring did not take, for this run only.
+    held: Option<Held>,
+    /// Automatic connects are refused until the user connects.
+    automation_stopped: bool,
+    /// The master and lock of a connection that is up.
+    live: Option<LiveConn>,
+    /// A typed secret on its way into the keyring.
+    storing: Option<Storing>,
+}
+
+impl std::fmt::Debug for ConnView {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConnView")
+            .field("id", &self.entry.id)
+            .field("state", &self.state)
+            .field("tabs", &self.tabs)
+            .field("attempt", &self.attempt.as_ref().map(|a| a.n))
+            .field("held", &self.held.is_some())
+            .field("automation_stopped", &self.automation_stopped)
+            .field("live", &self.live.is_some())
+            .finish()
+    }
+}
+
+impl ConnView {
+    fn new(entry: SavedConnection) -> ConnView {
+        ConnView {
+            entry,
+            state: ConnState::Idle,
+            tabs: Vec::new(),
+            attempt: None,
+            held: None,
+            automation_stopped: false,
+            live: None,
+            storing: None,
+        }
+    }
+
+    /// An attempt runs.
+    pub fn busy(&self) -> bool {
+        self.attempt.is_some()
+    }
+
+    /// Automatic connects are refused until the user connects.
+    pub fn automation_stopped(&self) -> bool {
+        self.automation_stopped
+    }
+
+    /// A secret is kept in memory for this run.
+    pub fn holds_secret(&self) -> bool {
+        self.held.is_some()
+    }
+
+    /// The master, link and lock of a connection that is up; the lifecycle ends them.
+    pub fn take_live(&mut self) -> Option<LiveConn> {
+        self.live.take()
+    }
+
+    /// Drops the in-memory secret (an edit of the entry's binding fields, a removal).
+    pub fn drop_held(&mut self) {
+        self.held = None;
+    }
+}
+
+/// What a connection that is up owns besides its place: the master, how to reach it, and the
+/// lock that keeps the connection in this window.
+pub struct LiveConn {
+    pub master: Box<dyn MasterHandle>,
+    pub link: Link,
+    pub lock: Option<IdLock>,
+}
+
+struct Held {
+    kind: SecretKind,
+    binding: [u8; 32],
+    secret: Secret,
+}
+
+struct Storing {
+    kind: SecretKind,
+    binding: [u8; 32],
+    /// `None`: stored; `Some`: the keyring refused it and the secret comes back.
+    rx: Receiver<Option<Secret>>,
+}
+
+struct TestRun {
+    form: u64,
+    entry: SavedConnection,
+    attempt: Attempt,
+}
+
+/// How a host key question ended without a yes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HostKeyEnd {
+    Refused,
+    TimedOut,
+}
+
+struct KeyAnswer {
+    store: StoreKind,
+    result: Result<Option<Secret>, GrantError>,
+}
+
+/// The UI side of one running attempt.
+struct Attempt {
+    n: u64,
+    started: Started,
+    test: bool,
+    lock: Option<IdLock>,
+    cancel: Arc<AtomicBool>,
+    rx: Receiver<Msg>,
+    steps: Receiver<Step>,
+    state_dir: PathBuf,
+    cm_dir: Option<PathBuf>,
+    questions: Option<Box<dyn Questions>>,
+    registered: bool,
+    /// The grant policy of this attempt (SEC-S2-16, SEC-S2-17, SEC-S2-19).
+    grants: Grants,
+    /// ssh's own names for the target, once the master read its config.
+    names: Option<GHost>,
+    /// The secret given to this attempt's master (at most one).
+    granted: Option<SecretKind>,
+    /// A copy of the secret the user typed, stored once the login succeeds.
+    typed: Option<Secret>,
+    /// A test's secret from the form, given first.
+    given: Option<Secret>,
+    host_key: Option<(Box<dyn Reply>, Instant)>,
+    host_key_end: Option<HostKeyEnd>,
+    secret_wait: Option<(SecretKind, Box<dyn Reply>)>,
+    keyring: Option<Receiver<KeyAnswer>>,
+    /// What a question decided about the failure; the first one wins.
+    verdict: Option<(Fail, Option<String>)>,
+    keeps_host_keys: bool,
+    /// The user stopped it or dismissed its dialog: it ends as Idle.
+    dismissed: bool,
+    /// A test whose form closed: it ends without a result.
+    form_gone: bool,
+}
+
+impl Attempt {
+    fn set_verdict(&mut self, fail: Fail, details: Option<String>) {
+        if self.verdict.is_none() {
+            self.verdict = Some((fail, details));
+        }
+    }
+
+    /// Answers every open question with a refusal.
+    fn refuse_open(&mut self) {
+        if let Some((reply, _)) = self.host_key.take() {
+            let _ = reply.refuse();
+        }
+        if let Some((_, reply)) = self.secret_wait.take() {
+            let _ = reply.refuse();
+        }
+        self.keyring = None;
+    }
+
+    /// Stops listening for questions (the askpass socket goes) and, when the master is gone,
+    /// removes the attempt's control socket folder.
+    fn close(&mut self, master_gone: bool) {
+        self.refuse_open();
+        self.questions = None;
+        if master_gone && let Some(dir) = self.cm_dir.take() {
+            attempt::remove_cm_dir(&dir);
+        }
+    }
+}
+
+/// How an attempt ended.
+enum Done {
+    Connected(Box<Reached>),
+    Tested,
+    Failed(Ended),
+    Stopped,
+}
+
+/// What a step of an attempt may change outside it.
+struct Ctx<'a> {
+    entry: &'a SavedConnection,
+    state: Option<&'a mut ConnState>,
+    held: Option<&'a mut Option<Held>>,
+    storing: Option<&'a mut Option<Storing>>,
+    events: &'a mut Vec<ConnEvent>,
+    secrets: &'a Arc<OnceLock<Arc<dyn SecretStore>>>,
+    lang: Lang,
+}
+
+impl Ctx<'_> {
+    fn busy(&mut self, busy: Busy) {
+        if let Some(state) = self.state.as_deref_mut() {
+            let next = ConnState::Busy(busy);
+            if *state != next {
+                *state = next;
+                self.events.push(ConnEvent::State(self.entry.id));
+            }
+        }
+    }
+}
+
+struct Spawned {
+    cancel: Arc<AtomicBool>,
+    rx: Receiver<Msg>,
+    steps: Receiver<Step>,
+}
+
+impl Registry {
+    /// Runs the attempts started after this call on `backend`.
+    pub fn set_backend(&mut self, backend: Arc<dyn Backend>) {
+        self.backend = backend;
+    }
+
+    /// Uses `store` as the keyring instead of opening the machine's own.
+    pub fn set_secret_store(&mut self, store: Arc<dyn SecretStore>) {
+        let cell = OnceLock::new();
+        let _ = cell.set(store);
+        self.secrets = Arc::new(cell);
+    }
+
+    /// The saved connections as the store lists them: a view whose id is not in `entries` and
+    /// that is not in use goes, a new id comes in Idle, an entry not in use takes its new
+    /// fields (a change of its binding fields drops the in-memory secret).
+    pub fn set_entries(&mut self, entries: Vec<SavedConnection>) {
+        self.conns.retain(|v| {
+            entries.iter().any(|e| e.id == v.entry.id) || v.attempt.is_some() || v.live.is_some()
+        });
+        for entry in entries {
+            match self.conns.iter_mut().find(|v| v.entry.id == entry.id) {
+                Some(v) if v.attempt.is_none() => {
+                    if let Some(h) = &v.held
+                        && secret_store::binding(&entry, h.kind) != h.binding
+                    {
+                        v.held = None;
+                    }
+                    v.entry = entry;
+                }
+                Some(_) => {}
+                None => self.conns.push(ConnView::new(entry)),
+            }
+        }
+    }
+
+    pub fn list(&self) -> &[ConnView] {
+        &self.conns
+    }
+
+    pub fn get_mut(&mut self, id: &ConnId) -> Option<&mut ConnView> {
+        self.conns.iter_mut().find(|v| v.entry.id == *id)
+    }
+
+    /// Connections up or connecting, tests included.
+    fn live_count(&self) -> usize {
+        self.conns
+            .iter()
+            .filter(|v| v.attempt.is_some() || v.live.is_some())
+            .count()
+            + self.tests.len()
+    }
+
+    /// Connection `id` is connecting, up or being tested in this window.
+    fn in_use(&self, id: &ConnId) -> bool {
+        self.conns.iter().any(|v| {
+            v.entry.id == *id
+                && (v.attempt.is_some()
+                    || v.live.is_some()
+                    || matches!(v.state, ConnState::Connected { .. }))
+        }) || self.testing(id)
+    }
+
+    /// A test of connection `id` runs.
+    fn testing(&self, id: &ConnId) -> bool {
+        self.tests.iter().any(|r| r.entry.id == *id)
+    }
+
+    fn start(&mut self, job_of: impl FnOnce(u64) -> Job) -> Option<(u64, Spawned)> {
+        let n = self.next_attempt;
+        self.next_attempt += 1;
+        let job = job_of(n);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = mpsc::channel();
+        let (steps_tx, steps) = mpsc::channel();
+        let backend = self.backend.clone();
+        let flag = cancel.clone();
+        thread::Builder::new()
+            .name("vr-ide-ssh-attempt".into())
+            .spawn(move || attempt::run(&*backend, job, &flag, &tx, steps_tx))
+            .ok()?;
+        Some((n, Spawned { cancel, rx, steps }))
+    }
+
+    /// One pass over every attempt. Returns the connections that came up, for [`tick`] to
+    /// place.
+    fn pump(&mut self, lang: Lang, now: Instant) -> Vec<(ConnId, Box<Reached>, Option<IdLock>)> {
+        let mut reached = Vec::new();
+        let Registry {
+            conns,
+            tests,
+            events,
+            secrets,
+            ..
+        } = self;
+        for view in conns.iter_mut() {
+            pump_storing(view);
+            let Some(mut a) = view.attempt.take() else {
+                continue;
+            };
+            let ConnView {
+                entry,
+                state,
+                held,
+                storing,
+                ..
+            } = &mut *view;
+            let mut ctx = Ctx {
+                entry,
+                state: Some(state),
+                held: Some(held),
+                storing: Some(storing),
+                events,
+                secrets,
+                lang,
+            };
+            match step(&mut a, &mut ctx, now) {
+                None => view.attempt = Some(a),
+                Some(Done::Connected(r)) if a.dismissed => {
+                    // The stop came after the worker's last check: the stop wins.
+                    a.close(false);
+                    let Reached {
+                        master,
+                        link,
+                        remote,
+                        ..
+                    } = *r;
+                    end_on_worker(Some(remote), master, link, a.lock.take());
+                    view.state = ConnState::Idle;
+                    events.push(ConnEvent::State(view.entry.id));
+                }
+                Some(Done::Connected(r)) => {
+                    a.close(false);
+                    reached.push((view.entry.id, r, a.lock.take()));
+                }
+                Some(done) => finish_conn(view, a, done, lang, events),
+            }
+        }
+        let mut i = 0;
+        while i < tests.len() {
+            let run = &mut tests[i];
+            let mut ctx = Ctx {
+                entry: &run.entry,
+                state: None,
+                held: None,
+                storing: None,
+                events,
+                secrets,
+                lang,
+            };
+            match step(&mut run.attempt, &mut ctx, now) {
+                None => i += 1,
+                Some(done) => {
+                    let run = tests.remove(i);
+                    finish_test(run, done, lang, events);
+                }
+            }
+        }
+        reached
+    }
+}
+
+/// The `Busy` state a helper start step shows.
+fn busy_of(step: &Step) -> Option<Busy> {
+    let percent = |a: u64, b: u64| {
+        a.min(b)
+            .saturating_mul(100)
+            .checked_div(b)
+            .map_or(0, |p| u8::try_from(p).unwrap_or(100))
+    };
+    match *step {
+        Step::Downloading { got, total } => Some(Busy::Copying {
+            percent: percent(got, total),
+        }),
+        Step::Uploading { sent, total } => Some(Busy::Copying {
+            percent: percent(sent, total),
+        }),
+        Step::Locating | Step::Probing | Step::Starting => Some(Busy::StartingHelper),
+        Step::Ready => None,
+    }
+}
+
+/// One pass of one attempt: progress, then the worker's messages, then the questions of its
+/// master (registered before the first poll), then a keyring answer. `Some`: it ended.
+fn step(a: &mut Attempt, ctx: &mut Ctx<'_>, now: Instant) -> Option<Done> {
+    while let Ok(s) = a.steps.try_recv() {
+        if let Some(b) = busy_of(&s) {
+            ctx.busy(b);
+        }
+    }
+    loop {
+        match a.rx.try_recv() {
+            Ok(Msg::Planned { cm_dir }) => a.cm_dir = Some(cm_dir),
+            Ok(Msg::Questions(q)) => a.questions = Some(q),
+            Ok(Msg::Spawned {
+                pid,
+                keeps_host_keys,
+                names,
+            }) => {
+                a.keeps_host_keys = keeps_host_keys;
+                if let Some(q) = a.questions.as_mut() {
+                    q.register(pid, a.n, ctx.entry, &names);
+                    a.registered = true;
+                }
+                a.names = Some(names);
+            }
+            Ok(Msg::Up) => on_up(a, ctx),
+            Ok(Msg::Connected(r)) => return Some(Done::Connected(r)),
+            Ok(Msg::Tested) => return Some(Done::Tested),
+            Ok(Msg::Failed(e)) => return Some(Done::Failed(e)),
+            Ok(Msg::Stopped) => return Some(Done::Stopped),
+            Err(TryRecvError::Empty) => break,
+            Err(TryRecvError::Disconnected) => {
+                return Some(Done::Failed(Ended::Askpass(std::io::Error::other(
+                    "the attempt's worker ended",
+                ))));
+            }
+        }
+    }
+    if a.registered {
+        let asked = a.questions.as_mut().map(|q| q.poll()).unwrap_or_default();
+        for q in asked {
+            on_question(a, ctx, q, now);
+        }
+    }
+    if let Some(rx) = &a.keyring {
+        let answer = match rx.try_recv() {
+            Ok(ans) => Some(ans),
+            Err(TryRecvError::Empty) => None,
+            Err(TryRecvError::Disconnected) => Some(KeyAnswer {
+                store: StoreKind::None,
+                result: Err(GrantError::Store(StoreError::Absent)),
+            }),
+        };
+        if let Some(ans) = answer {
+            a.keyring = None;
+            on_keyring(a, ctx, ans);
+        }
+    }
+    if let Some((_, since)) = &a.host_key
+        && now.saturating_duration_since(*since) >= HOST_KEY_WAIT
+        && let Some((reply, _)) = a.host_key.take()
+    {
+        let _ = reply.refuse();
+        a.host_key_end = Some(HostKeyEnd::TimedOut);
+        ctx.busy(Busy::Connecting);
+    }
+    None
+}
+
+/// The login succeeded: a secret the user typed goes into the keyring, on a worker.
+fn on_up(a: &mut Attempt, ctx: &mut Ctx<'_>) {
+    if a.test {
+        return;
+    }
+    ctx.busy(Busy::StartingHelper);
+    let (Some(secret), Some(kind)) = (a.typed.take(), a.granted) else {
+        return;
+    };
+    let Some(storing) = ctx.storing.as_deref_mut() else {
+        return;
+    };
+    let binding = secret_store::binding(ctx.entry, kind);
+    let (tx, rx) = mpsc::channel();
+    let secrets = ctx.secrets.clone();
+    let id = ctx.entry.id;
+    let state_dir = a.state_dir.clone();
+    let spawned = thread::Builder::new()
+        .name("vr-ide-keyring-store".into())
+        .spawn(move || {
+            let store = secrets.get_or_init(secret_store::open).clone();
+            let stored = StoredSecret { binding, secret };
+            let back = match store.set(&id, kind, &stored) {
+                Ok(()) => {
+                    let _ = super::store::Store::new(&state_dir).set_secret_flag(id, kind, true);
+                    None
+                }
+                Err(_) => Some(stored.secret),
+            };
+            let _ = tx.send(back);
+        });
+    if spawned.is_ok() {
+        *storing = Some(Storing { kind, binding, rx });
+    }
+}
+
+/// A typed secret's trip into the keyring ended: stored, or kept in memory for this run.
+fn pump_storing(view: &mut ConnView) {
+    let Some(st) = &view.storing else {
+        return;
+    };
+    match st.rx.try_recv() {
+        Ok(None) => {
+            match st.kind {
+                SecretKind::Password => view.entry.has_password = true,
+                SecretKind::Passphrase => view.entry.has_passphrase = true,
+            }
+            view.storing = None;
+        }
+        Ok(Some(secret)) => {
+            view.held = Some(Held {
+                kind: st.kind,
+                binding: st.binding,
+                secret,
+            });
+            view.storing = None;
+        }
+        Err(TryRecvError::Empty) => {}
+        Err(TryRecvError::Disconnected) => view.storing = None,
+    }
+}
+
+/// The secret kind the entry's sign-in expects, if any.
+fn expected_kind(auth: &AuthKind) -> Option<SecretKind> {
+    match auth {
+        AuthKind::Default => None,
+        AuthKind::Password => Some(SecretKind::Password),
+        AuthKind::Key { .. } => Some(SecretKind::Passphrase),
+    }
+}
+
+fn give(a: &mut Attempt, ctx: &mut Ctx<'_>, kind: SecretKind, reply: Box<dyn Reply>, s: Secret) {
+    let _ = reply.secret(s);
+    a.granted = Some(kind);
+    ctx.busy(Busy::Connecting);
+}
+
+/// One question of the master: the attempt's [`Grants`] decide, this turns the decision into an
+/// answer, a dialog or the failure the attempt shows.
+fn on_question(a: &mut Attempt, ctx: &mut Ctx<'_>, q: Question, now: Instant) {
+    if q.attempt != a.n {
+        let _ = q.reply.refuse();
+        return;
+    }
+    let why = match a.grants.decide(&q.class) {
+        Decision::Secret(kind) => return on_secret_question(a, ctx, kind, q.reply),
+        Decision::AskHostKey {
+            key_type,
+            fingerprint,
+        } => {
+            a.host_key = Some((q.reply, now));
+            ctx.busy(Busy::HostKey);
+            ctx.events.push(ConnEvent::AskHostKey {
+                id: ctx.entry.id,
+                attempt: a.n,
+                key_type,
+                fingerprint,
+            });
+            return;
+        }
+        Decision::Refuse(why) => why,
+    };
+    let _ = q.reply.refuse();
+    match why {
+        Refusal::OtherBuild => {
+            let text = i18n::t(ctx.lang, "ssh_attempt.restart");
+            a.set_verdict(attempt::helper_failed(text), None);
+        }
+        // A prompt the IDE cannot answer (a one-time code after the password, a menu): the
+        // attempt needs the user's terminal, also after a granted secret.
+        Refusal::NotAsked => a.set_verdict(Fail::NeedsInput { jump: false }, None),
+        // A secret prompt the connection's sign-in never answers: unless a secret was given,
+        // whose rejection is then the failure shown, it needs the user's terminal.
+        Refusal::DefaultAuth | Refusal::WrongSecret => {
+            if a.granted.is_none() {
+                a.set_verdict(Fail::NeedsInput { jump: false }, None);
+            }
+        }
+        // ssh asks again after a rejected answer: one secret per attempt.
+        Refusal::SecondSecret => {}
+        Refusal::HostKeyNotUserStarted => a.set_verdict(Fail::HostKeyUnknown, None),
+        Refusal::HostKeyAfterSecret | Refusal::SecondHostKey => {
+            a.set_verdict(Fail::HostKeyCheckFailed, None);
+        }
+    }
+}
+
+/// The secret [`Grants`] allowed for a password or passphrase prompt: the form's, a held one
+/// with the entry's binding, else the keyring's. A kind other than the one the entry's current
+/// sign-in expects (the entry was edited while the attempt runs) gets nothing.
+fn on_secret_question(a: &mut Attempt, ctx: &mut Ctx<'_>, kind: SecretKind, reply: Box<dyn Reply>) {
+    if expected_kind(&ctx.entry.auth) != Some(kind) {
+        let _ = reply.refuse();
+        a.set_verdict(Fail::NeedsInput { jump: false }, None);
+        return;
+    }
+    if let Some(s) = a.given.take() {
+        return give(a, ctx, kind, reply, s);
+    }
+    let binding = secret_store::binding(ctx.entry, kind);
+    if let Some(held) = ctx.held.as_deref_mut() {
+        match held {
+            Some(h) if h.kind == kind && h.binding == binding => {
+                let copy = Secret::new(h.secret.expose().to_vec());
+                return give(a, ctx, kind, reply, copy);
+            }
+            Some(h) if h.kind == kind => *held = None,
+            _ => {}
+        }
+    }
+    ask_keyring(a, ctx, kind, reply);
+}
+
+/// Looks the secret up on a keyring worker. A test never deletes a mismatched secret: the
+/// form's entry may not be saved yet.
+fn ask_keyring(a: &mut Attempt, ctx: &mut Ctx<'_>, kind: SecretKind, reply: Box<dyn Reply>) {
+    let (tx, rx) = mpsc::channel();
+    let secrets = ctx.secrets.clone();
+    let entry = ctx.entry.clone();
+    let test = a.test;
+    let spawned = thread::Builder::new()
+        .name("vr-ide-keyring-grant".into())
+        .spawn(move || {
+            let store = secrets.get_or_init(secret_store::open).clone();
+            let result = if test {
+                peek(&*store, &entry, kind)
+            } else {
+                secret_store::grant(&*store, &entry, kind)
+            };
+            let _ = tx.send(KeyAnswer {
+                store: store.kind(),
+                result,
+            });
+        });
+    if spawned.is_err() {
+        let _ = reply.refuse();
+        a.set_verdict(Fail::NoKeyring, None);
+        return;
+    }
+    a.keyring = Some(rx);
+    a.secret_wait = Some((kind, reply));
+    ctx.busy(Busy::Keyring);
+}
+
+/// The stored secret if its binding matches, without deleting a mismatch.
+fn peek(
+    store: &dyn SecretStore,
+    entry: &SavedConnection,
+    kind: SecretKind,
+) -> Result<Option<Secret>, GrantError> {
+    match store.get(&entry.id, kind).map_err(GrantError::Store)? {
+        None => Ok(None),
+        Some(s) if s.binding == secret_store::binding(entry, kind) => Ok(Some(s.secret)),
+        Some(_) => Err(GrantError::Mismatch {
+            kind,
+            delete_error: None,
+        }),
+    }
+}
+
+/// The keyring answered: its secret goes to the master; without one, the user is asked, and
+/// an automatic connect refuses and stops.
+fn on_keyring(a: &mut Attempt, ctx: &mut Ctx<'_>, ans: KeyAnswer) {
+    let Some((kind, reply)) = a.secret_wait.take() else {
+        return;
+    };
+    let why = match (&ans.result, ans.store) {
+        (Err(GrantError::Mismatch { .. }), _) => AskWhy::KeyringAfterMismatch,
+        (Err(GrantError::Store(StoreError::Locked)), _) => AskWhy::Locked,
+        (_, StoreKind::SecretService | StoreKind::SessionKeyring) => AskWhy::Session,
+        (_, StoreKind::RunKeyring | StoreKind::None) => AskWhy::Run,
+    };
+    let fail = match &ans.result {
+        Ok(Some(_)) => None,
+        Ok(None) => Some(Fail::NeedsInput { jump: false }),
+        Err(GrantError::Mismatch { kind, .. }) => Some(Fail::SecretMismatch(*kind)),
+        Err(GrantError::Store(StoreError::Absent)) => Some(Fail::NoKeyring),
+        Err(GrantError::Store(_)) => Some(Fail::KeyringLocked),
+    };
+    match (ans.result, fail) {
+        (Ok(Some(secret)), _) => give(a, ctx, kind, reply, secret),
+        (_, Some(_)) if a.started == Started::User => {
+            a.secret_wait = Some((kind, reply));
+            ctx.busy(Busy::Connecting);
+            ctx.events.push(ConnEvent::AskSecret {
+                id: ctx.entry.id,
+                attempt: a.n,
+                kind,
+                why,
+            });
+        }
+        (_, fail) => {
+            let _ = reply.refuse();
+            a.set_verdict(fail.unwrap_or(Fail::KeyringLocked), None);
+        }
+    }
+}
+
+/// The failure an ended attempt shows, or `None` when it ends as Idle (stopped by the user, a
+/// refused or unanswered host key question), with the notice to show.
+fn outcome(
+    a: &mut Attempt,
+    done: &Done,
+    entry: &SavedConnection,
+    lang: Lang,
+) -> (Option<(Fail, Option<String>)>, Option<NoticeKind>) {
+    let ended = match done {
+        Done::Failed(e) => e,
+        Done::Stopped | Done::Tested | Done::Connected(_) => return (None, None),
+    };
+    if a.dismissed {
+        return (None, None);
+    }
+    let exit = match ended {
+        Ended::Exit { exit, .. } => Some(*exit),
+        _ => None,
+    };
+    if exit == Some(MasterExit::HostKeyFailed) {
+        match a.host_key_end {
+            Some(HostKeyEnd::Refused) => return (None, Some(NoticeKind::HostKeyCancelled)),
+            Some(HostKeyEnd::TimedOut) => return (None, Some(NoticeKind::HostKeyTimeout)),
+            None => {}
+        }
+    }
+    let rejected = match (a.granted, &entry.auth) {
+        (Some(SecretKind::Password), _) | (None, AuthKind::Password) => Rejected::Password,
+        (Some(SecretKind::Passphrase), _) => Rejected::Passphrase,
+        (None, _) => Rejected::Key,
+    };
+    let (mut fail, mut details) = attempt::fail_of(lang, ended, entry, rejected, a.names.as_ref());
+    let blocking = matches!(fail, Fail::HostKeyChanged { .. });
+    if exit.is_some()
+        && !blocking
+        && let Some((f, d)) = a.verdict.take()
+    {
+        fail = f;
+        details = d.or(details);
+    }
+    if fail == Fail::HostKeyUnknown && !a.keeps_host_keys {
+        details = attempt::text_details(i18n::t(lang, "ssh_attempt.no_known_hosts"));
+    }
+    (Some((fail, details)), None)
+}
+
+/// Whether a failure stops automatic connects until the user connects (SEC-S2-19): anything
+/// that needs the user, not a network that may come back.
+fn stops_automation(fail: &Fail) -> bool {
+    !matches!(
+        fail,
+        Fail::Offline
+            | Fail::OtherWindow
+            | Fail::Unreachable
+            | Fail::ServerNotSupported { .. }
+            | Fail::HelperFailed { .. }
+    )
+}
+
+fn finish_conn(
+    view: &mut ConnView,
+    mut a: Attempt,
+    done: Done,
+    lang: Lang,
+    events: &mut Vec<ConnEvent>,
+) {
+    a.close(true);
+    if matches!(
+        &done,
+        Done::Failed(Ended::Exit {
+            exit: MasterExit::AuthFailed,
+            ..
+        })
+    ) {
+        view.held = None;
+        a.typed = None;
+    }
+    let (fail, notice) = outcome(&mut a, &done, &view.entry, lang);
+    view.state = match fail {
+        None => ConnState::Idle,
+        Some((fail, details)) => {
+            if a.started == Started::Automatic && stops_automation(&fail) {
+                view.automation_stopped = true;
+            }
+            ConnState::Failed { fail, details }
+        }
+    };
+    if let Some(kind) = notice {
+        events.push(ConnEvent::Notice(kind, view.entry.id));
+    }
+    events.push(ConnEvent::State(view.entry.id));
+}
+
+/// The one [`ConnEvent::TestDone`] of a test. A test the client ended itself (its form closed,
+/// or its secret dialog cancelled) has none.
+fn finish_test(mut run: TestRun, done: Done, lang: Lang, events: &mut Vec<ConnEvent>) {
+    run.attempt.close(true);
+    if run.attempt.form_gone {
+        return;
+    }
+    let result = match &done {
+        Done::Tested => {
+            let user = run
+                .entry
+                .user
+                .clone()
+                .or_else(|| std::env::var("USER").ok())
+                .unwrap_or_default();
+            Ok(TestOk {
+                root_warning: user == "root",
+                user,
+                host: run.entry.host.clone(),
+            })
+        }
+        _ => match outcome(&mut run.attempt, &done, &run.entry, lang) {
+            (Some(f), _) => Err(f),
+            // The host key question was refused or timed out: "host key not accepted".
+            (None, Some(_)) => Err((Fail::HostKeyUnknown, None)),
+            (None, None) => return,
+        },
+    };
+    events.push(ConnEvent::TestDone {
+        form: run.form,
+        result,
+    });
+}
+
+/// The plan request of the target `words` with the process environment.
+fn plan_request(words: Vec<String>, state_dir: &Path) -> PlanRequest {
+    PlanRequest {
+        words: words.into_iter().map(Into::into).collect(),
+        state_dir: state_dir.to_path_buf(),
+        runtime_dir: std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from),
+        path_env: std::env::var_os("PATH").unwrap_or_default(),
+        env_remove: crate::remote::connect::internal_vars(std::env::vars_os()),
+    }
+}
+
+fn master_auth(auth: &AuthKind) -> MasterAuth {
+    match auth {
+        AuthKind::Default => MasterAuth::Default,
+        AuthKind::Password => MasterAuth::Password,
+        AuthKind::Key { identity } => MasterAuth::Key(identity.clone()),
+    }
+}
+
+struct NewAttempt {
+    started: Started,
+    grants: Grants,
+    test: bool,
+    lock: Option<IdLock>,
+    state_dir: PathBuf,
+    given: Option<Secret>,
+}
+
+fn new_attempt(n: u64, sp: Spawned, new: NewAttempt) -> Attempt {
+    Attempt {
+        n,
+        started: new.started,
+        test: new.test,
+        lock: new.lock,
+        cancel: sp.cancel,
+        rx: sp.rx,
+        steps: sp.steps,
+        state_dir: new.state_dir,
+        cm_dir: None,
+        questions: None,
+        registered: false,
+        grants: new.grants,
+        names: None,
+        granted: None,
+        typed: None,
+        given: new.given,
+        host_key: None,
+        host_key_end: None,
+        secret_wait: None,
+        keyring: None,
+        verdict: None,
+        keeps_host_keys: true,
+        dismissed: false,
+        form_gone: false,
+    }
+}
+
+fn fail_view(app: &mut App, id: ConnId, fail: Fail, details: Option<String>) {
+    let reg = &mut app.ssh.registry;
+    if let Some(v) = reg.get_mut(&id) {
+        v.state = ConnState::Failed { fail, details };
+        reg.events.push(ConnEvent::State(id));
+    }
+}
+
+/// Connects saved connection `id`. Nothing happens while it is connected or an attempt runs,
+/// or for an automatic connect after automation stopped; the 17th live connection is refused
+/// with a notice (SEC-S2-30).
+pub fn connect(app: &mut App, id: ConnId, started: Started) {
+    let lang = app.lang();
+    let install_dir = app.settings.remote.install_dir.clone();
+    let download = app.settings.remote.helper_download;
+    let state_dir = app.state_dir.clone();
+    let reg = &mut app.ssh.registry;
+    let live = reg.live_count();
+    let testing = reg.testing(&id);
+    let Some(view) = reg.get_mut(&id) else {
+        return;
+    };
+    if view.attempt.is_some()
+        || view.live.is_some()
+        || matches!(view.state, ConnState::Connected { .. })
+        || (started == Started::Automatic && view.automation_stopped)
+    {
+        return;
+    }
+    if started == Started::User {
+        view.automation_stopped = false;
+    }
+    let entry = view.entry.clone();
+    if live >= crate::ssh::MAX_SESSIONS {
+        reg.events
+            .push(ConnEvent::Notice(NoticeKind::TooManyConnections, id));
+        return;
+    }
+    if testing {
+        // One attempt per connection id (SEC-S2-19): a test of it runs in this window.
+        let d = attempt::text_details(i18n::t(lang, "ssh_attempt.testing"));
+        return fail_view(app, id, Fail::OtherWindow, d);
+    }
+    let Some(target) = super::store::target(&entry) else {
+        return fail_view(app, id, Fail::InvalidEntry, None);
+    };
+    let Some(state_dir) = state_dir else {
+        return fail_view(app, id, Fail::HelperFailed { detail: None }, None);
+    };
+    let lock = match attempt::lock_id(&state_dir, &id) {
+        Ok(Some(lock)) => lock,
+        Ok(None) => return fail_view(app, id, Fail::OtherWindow, None),
+        Err(e) => {
+            let d = attempt::text_details(&e.to_string());
+            return fail_view(app, id, Fail::HelperFailed { detail: d }, None);
+        }
+    };
+    let opts = match attempt::connect_options(&install_dir, download) {
+        Ok(o) => o,
+        Err(e) => {
+            let d = attempt::text_details(&crate::remote::connect::error_text(lang, &e));
+            return fail_view(app, id, Fail::HelperFailed { detail: d }, None);
+        }
+    };
+    let req = plan_request(target.words(), &state_dir);
+    let reg = &mut app.ssh.registry;
+    let Some((n, sp)) = reg.start(|n| Job {
+        attempt: n,
+        req,
+        auth: master_auth(&entry.auth),
+        opts: Some(opts),
+        folder: entry.start_folder.clone(),
+    }) else {
+        drop(lock);
+        return fail_view(app, id, Fail::HelperFailed { detail: None }, None);
+    };
+    let a = new_attempt(
+        n,
+        sp,
+        NewAttempt {
+            started,
+            grants: Grants::new(&entry.auth, started == Started::User),
+            test: false,
+            lock: Some(lock),
+            state_dir,
+            given: None,
+        },
+    );
+    if let Some(v) = reg.get_mut(&id) {
+        v.attempt = Some(a);
+        v.state = ConnState::Busy(Busy::Connecting);
+    }
+    reg.events.push(ConnEvent::State(id));
+}
+
+/// Connects again after a failure.
+pub fn retry(app: &mut App, id: ConnId) {
+    connect(app, id, Started::User);
+}
+
+/// Stops the attempt of `id`: open questions are refused and the worker ends the master; the
+/// connection stays busy until the worker is done, then shows Idle.
+pub fn stop(app: &mut App, id: ConnId) {
+    if let Some(a) = app
+        .ssh
+        .registry
+        .get_mut(&id)
+        .and_then(|v| v.attempt.as_mut())
+    {
+        a.dismissed = true;
+        a.refuse_open();
+        a.cancel.store(true, Ordering::SeqCst);
+    }
+}
+
+/// Tests the form's `entry` with its own short-lived master: the login only, no helper. The
+/// form's `typed` secret is given first, else the keyring's (never deleted on a mismatch).
+/// The answer is one [`ConnEvent::TestDone`] for `form`. A test counts as an attempt of the
+/// entry's id (SEC-S2-19): it is refused while that id connects, is up or is tested in this
+/// window, or another window holds the id's lock, which the test holds until it ends.
+pub fn test(app: &mut App, form: u64, entry: SavedConnection, typed: Option<Secret>) {
+    let lang = app.lang();
+    let state_dir = app.state_dir.clone();
+    let reg = &mut app.ssh.registry;
+    let fail = |reg: &mut Registry, fail: Fail, details: Option<String>| {
+        reg.events.push(ConnEvent::TestDone {
+            form,
+            result: Err((fail, details)),
+        });
+    };
+    if reg.live_count() >= crate::ssh::MAX_SESSIONS {
+        reg.events
+            .push(ConnEvent::Notice(NoticeKind::TooManyConnections, entry.id));
+        let d = attempt::text_details(i18n::t(lang, "ssh_attempt.too_many"));
+        return fail(reg, Fail::HelperFailed { detail: d }, None);
+    }
+    if reg.in_use(&entry.id) {
+        let d = attempt::text_details(i18n::t(lang, "ssh_attempt.in_use"));
+        return fail(reg, Fail::OtherWindow, d);
+    }
+    let Some(target) = super::store::target(&entry) else {
+        return fail(reg, Fail::InvalidEntry, None);
+    };
+    let Some(state_dir) = state_dir else {
+        return fail(reg, Fail::HelperFailed { detail: None }, None);
+    };
+    let lock = match attempt::lock_id(&state_dir, &entry.id) {
+        Ok(Some(lock)) => lock,
+        Ok(None) => return fail(reg, Fail::OtherWindow, None),
+        Err(e) => {
+            let d = attempt::text_details(&e.to_string());
+            return fail(reg, Fail::HelperFailed { detail: d }, None);
+        }
+    };
+    let req = plan_request(target.words(), &state_dir);
+    let auth = master_auth(&entry.auth);
+    let Some((n, sp)) = reg.start(|n| Job {
+        attempt: n,
+        req,
+        auth,
+        opts: None,
+        folder: None,
+    }) else {
+        drop(lock);
+        return fail(reg, Fail::HelperFailed { detail: None }, None);
+    };
+    let attempt = new_attempt(
+        n,
+        sp,
+        NewAttempt {
+            started: Started::User,
+            grants: Grants::new(&entry.auth, true),
+            test: true,
+            lock: Some(lock),
+            state_dir,
+            given: typed,
+        },
+    );
+    reg.tests.push(TestRun {
+        form,
+        entry,
+        attempt,
+    });
+}
+
+/// Ends the test of `form` without a result.
+pub fn cancel_test(app: &mut App, form: u64) {
+    for run in app.ssh.registry.tests.iter_mut().filter(|r| r.form == form) {
+        run.attempt.dismissed = true;
+        run.attempt.form_gone = true;
+        run.attempt.refuse_open();
+        run.attempt.cancel.store(true, Ordering::SeqCst);
+    }
+}
+
+/// The attempt `attempt` of connection `id`, or of a test of that entry (`true`).
+fn attempt_of(reg: &mut Registry, id: ConnId, attempt: u64) -> Option<(&mut Attempt, bool)> {
+    let Registry { conns, tests, .. } = reg;
+    if let Some(a) = conns
+        .iter_mut()
+        .filter(|v| v.entry.id == id)
+        .find_map(|v| v.attempt.as_mut().filter(|a| a.n == attempt))
+    {
+        return Some((a, false));
+    }
+    tests
+        .iter_mut()
+        .find(|r| r.entry.id == id && r.attempt.n == attempt)
+        .map(|r| (&mut r.attempt, true))
+}
+
+/// The user's answer to the host key question of `attempt`. A refusal ends the attempt as Idle
+/// with a notice.
+pub fn answer_host_key(app: &mut App, id: ConnId, attempt: u64, accept: bool) {
+    let reg = &mut app.ssh.registry;
+    let Some((a, test)) = attempt_of(reg, id, attempt) else {
+        return;
+    };
+    let Some((reply, _)) = a.host_key.take() else {
+        return;
+    };
+    if accept {
+        let _ = reply.confirm();
+    } else {
+        let _ = reply.refuse();
+        a.host_key_end = Some(HostKeyEnd::Refused);
+    }
+    if !test && let Some(v) = reg.get_mut(&id) {
+        v.state = ConnState::Busy(Busy::Connecting);
+        reg.events.push(ConnEvent::State(id));
+    }
+}
+
+/// The user's answer to the secret question of `attempt`: `None` (cancelled) refuses it and
+/// stops the attempt, which ends as Idle. A typed secret is stored once the login succeeds.
+pub fn answer_secret(app: &mut App, id: ConnId, attempt: u64, secret: Option<Secret>) {
+    let reg = &mut app.ssh.registry;
+    let Some((a, test)) = attempt_of(reg, id, attempt) else {
+        return;
+    };
+    let Some((kind, reply)) = a.secret_wait.take() else {
+        return;
+    };
+    match secret {
+        Some(secret) => {
+            if !test {
+                a.typed = Some(Secret::new(secret.expose().to_vec()));
+            }
+            let _ = reply.secret(secret);
+            a.granted = Some(kind);
+        }
+        None => {
+            let _ = reply.refuse();
+            a.dismissed = true;
+            a.refuse_open();
+            a.cancel.store(true, Ordering::SeqCst);
+        }
+    }
+}
+
+/// The events since the last call.
+pub fn take_events(app: &mut App) -> Vec<ConnEvent> {
+    std::mem::take(&mut app.ssh.registry.events)
+}
+
+/// Every saved connection with its state.
+pub fn list(app: &App) -> &[ConnView] {
+    app.ssh.registry.list()
+}
+
+/// One pass: attempts move on, connections that came up become SSH places.
+pub fn tick(app: &mut App, now: Instant) {
+    let lang = app.lang();
+    let reached = app.ssh.registry.pump(lang, now);
+    for (id, r, lock) in reached {
+        place(app, id, *r, lock);
+    }
+}
+
+/// A connection that came up becomes an SSH place with its first folder; the place records the
+/// connection's id, the registry keeps the master and the lock. A refused place ends the helper
+/// and the master on a worker and shows the failure.
+fn place(app: &mut App, id: ConnId, reached: Reached, lock: Option<IdLock>) {
+    let Reached {
+        master,
+        link,
+        remote,
+        folder,
+    } = reached;
+    let target = app
+        .ssh
+        .registry
+        .get_mut(&id)
+        .and_then(|v| super::store::target(&v.entry))
+        .map(|t| t.as_str().to_string());
+    let placed = match target {
+        Some(target) => app
+            .add_ssh(crate::places::NewSsh {
+                target,
+                server: RemoteFs::new(remote.clone()),
+                remote,
+                link: None,
+                life: None,
+                folders: vec![folder],
+            })
+            .map_err(|new| Some(new.remote)),
+        None => {
+            remote.shutdown(true);
+            Err(None)
+        }
+    };
+    match placed {
+        Ok(place) => {
+            if let Some(ws) = app.places.ssh_mut(place) {
+                ws.conn = Some(id);
+            }
+            let reg = &mut app.ssh.registry;
+            if let Some(v) = reg.get_mut(&id) {
+                v.state = ConnState::Connected { place };
+                v.live = Some(LiveConn { master, link, lock });
+            }
+            reg.events.push(ConnEvent::State(id));
+        }
+        Err(remote) => {
+            end_on_worker(remote, master, link, lock);
+            fail_view(app, id, Fail::HelperFailed { detail: None }, None);
+        }
+    }
+}
+
+/// Ends a connection that came up but is not kept, on a worker: the helper, then the master,
+/// then the lock.
+fn end_on_worker(
+    remote: Option<vr_remote::remote::Remote>,
+    master: Box<dyn MasterHandle>,
+    link: Link,
+    lock: Option<IdLock>,
+) {
+    let _ = thread::Builder::new()
+        .name("vr-ide-ssh-end".into())
+        .spawn(move || {
+            if let Some(r) = remote {
+                r.shutdown(true);
+            }
+            master.end(&link);
+            drop(lock);
+        });
+}

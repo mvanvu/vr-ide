@@ -232,6 +232,8 @@ const MARKED: &[(&str, &str, usize)] = &[
     // S2: the SSH connection store, its secret store and the askpass server read vr-ide's own
     // state files, the user's keyring socket, `/proc` and the account files on this machine.
     ("ssh_conn/askpass.rs", "local-state", 18),
+    // A connect attempt's per-connection lock and its own control socket folder.
+    ("ssh_conn/attempt.rs", "local-state", 8),
     ("ssh_conn/secret_store.rs", "local-state", 2),
     ("ssh_conn/store.rs", "local-state", 18),
     ("workspace.rs", "guarded", 5),

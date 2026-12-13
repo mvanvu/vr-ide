@@ -248,18 +248,31 @@ pub enum Fail {
     Offline,
     Rejected(Rejected),
     HostKeyUnknown,
-    HostKeyChanged { hint: String },
+    HostKeyChanged {
+        hint: String,
+    },
     HostKeyCheckFailed,
     KeyringLocked,
     SecretMismatch(SecretKind),
     InvalidEntry,
-    SshTooOld { version: Option<String> },
+    SshTooOld {
+        version: Option<String>,
+    },
     OtherWindow,
-    NeedsInput { jump: bool },
+    NeedsInput {
+        jump: bool,
+    },
     Unreachable,
     NoKeyring,
-    ServerNotSupported,
-    HelperFailed,
+    /// `detail`: vr-ide's own text of the error (one sanitized line, at most 512 bytes), the
+    /// body of its Details; ssh's output stays in [`ConnState::Failed`]'s `details`.
+    ServerNotSupported {
+        detail: Option<String>,
+    },
+    /// `detail`: as for [`Fail::ServerNotSupported`].
+    HelperFailed {
+        detail: Option<String>,
+    },
 }
 
 /// The state of one connection.
