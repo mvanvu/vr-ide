@@ -1,0 +1,7 @@
+# SSH terminal tab S6 (UI spec S6-a, S6-b): the strip label while the shell starts, the grid's
+# starting line and the full-screen status row while the connection reconnects.
+
+[ssh_conn]
+tab_starting = " [đang khởi động]"
+term_starting = "Đang khởi động shell trên {name}…"
+term_reconnecting = "đang kết nối lại ({n}/{max})"

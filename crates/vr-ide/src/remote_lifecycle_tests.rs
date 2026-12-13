@@ -715,10 +715,10 @@ fn close_place_disconnects_place_only() {
     w.app.terminal.shell = Some(PathBuf::from("/bin/sh"));
     term::new_terminal(&mut w.app);
     let id = connect_place(&mut w, "bob@h");
-    // A second terminal of the place starts on its server.
+    // A second server terminal of the place (the panel's own new terminal is local, A12).
     w.app.focus = Focus::Terminal;
     w.app.terminal.active = main_tab(&w.app, id);
-    term::new_terminal(&mut w.app);
+    assert!(term::add_place_tab(&mut w.app, id, None));
     let places: Vec<PlaceId> = w.app.terminal.tabs.iter().map(|t| t.place()).collect();
     assert_eq!(places, vec![PlaceId::LOCAL, id, id]);
     let closes = w.fake.closes.load(Ordering::Relaxed);

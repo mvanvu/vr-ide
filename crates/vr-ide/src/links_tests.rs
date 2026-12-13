@@ -1051,3 +1051,38 @@ fn opener_gets_the_argument_without_browser() {
     let envs: Vec<_> = c.get_envs().collect();
     assert_eq!(envs, [(std::ffi::OsStr::new("BROWSER"), None)]);
 }
+
+/// SEC-S2-24: in an SSH tab (full screen, then in the editor area) ctrl+click opens http(s) URLs
+/// only: a path, even one that names an existing file of this machine's workspace or
+/// `/etc/passwd`, opens nothing.
+#[test]
+fn an_ssh_tab_opens_urls_but_never_a_path() {
+    let dir = project();
+    let (mut app, _) = test_app(dir.path());
+    app.keyboard_enhanced = true;
+    let abs = dir.path().join("src/x.rs");
+    let text = format!("{}:3 /etc/passwd https://example.com/s", abs.display());
+    let tab = TermTab::fake(grid(120, 9, &[&text]), "sh", TermStatus::Running);
+    let conn = crate::ssh_conn::model::ConnId([2; 16]);
+    crate::commands::terminal::open_editor_tab(&mut app, tab, conn, PlaceId(7), "web-prod");
+    links::take_opened();
+    for full in [true, false] {
+        if !full {
+            app.handle_key(KeyEvent::new(KeyCode::F(11), NONE));
+            assert!(!crate::commands::terminal::full_screen(&app));
+        }
+        let t = draw(&mut app, 140, 30);
+        let docs = app.docs.len();
+        click(&mut app, find(&t, "x.rs:3"), CTRL);
+        click(&mut app, find(&t, "passwd"), CTRL);
+        assert_eq!(app.docs.len(), docs, "full screen {full}: a path opened");
+        assert!(links::take_opened().is_empty());
+        click(&mut app, find(&t, "example.com"), CTRL);
+        assert_eq!(
+            links::take_opened(),
+            vec!["https://example.com/s"],
+            "full screen {full}"
+        );
+        assert!(crate::commands::terminal::editor_has_keys(&app));
+    }
+}
