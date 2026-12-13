@@ -6,22 +6,72 @@
 #   mode    empty, or one of: banner, password, truncate, fail255, stall (an upload never reads
 #           its input), tamper-after-probe (the installed helper changes right after a probe),
 #           close-stdout (a launch closes its stdout, then exits 3 a moment later)
-#   master  present = the control master answers `-O check`
+#   master  present = the control master answers `-O check`; a headless master writes its pid
+#           there and `-O check` names it (`Master running (pid=<n>)`) while it runs
 #   ssh-g   output of `ssh -G` (default: controlpath none, forwardagent no)
+#   version what `ssh -V` prints to stderr (default an OpenSSH 9.6p1 line)
+#   version-hang  present = `ssh -V` never answers
+# A headless master (`-o ControlMaster=yes … -N <target>`, no command) writes its pid to
+# spawned.log and its SSH_ASKPASS/VR_IDE_ASKPASS variables to master-env.log, then behaves by
+# `mode`; it asks through "$SSH_ASKPASS" exactly as ssh words it, compares the answer with the
+# file `secret`, and ends with 255 and ssh's own lines on refusal (plus the bytes of the file
+# `stderr-extra`, if present). Its modes:
+#   askpass-password    ssh's password prompt (refused at once with PasswordAuthentication=no)
+#   askpass-passphrase  the passphrase prompt for the `-i` key
+#   hostkey-new         unknown host key, by StrictHostKeyChecking: asks with the 4-line prompt
+#                       (ask), adds it silently (accept-new) or refuses (yes); an accepted key is
+#                       appended to known_hosts
+#   hostkey-changed     the changed-key marker on stderr, no prompt
+#   kbd-phish           a keyboard-interactive prompt imitating the passphrase prompt (none with
+#                       KbdInteractiveAuthentication=no); an answer is kept in `phished`
+#   jump-password       the password prompt asked by a child process, as a ProxyJump hop does
+#   fork-away           logs in, then a background process in a new session (as ssh's daemon(3)
+#                       call makes it) takes the socket and this one exits 0
+#   disconnect          the server ends the connection with the reason in the file `reason`
+#                       (ssh prints it on its `Received disconnect` line, newlines included)
+#   proxy-stays         logs in with a child in its process group that ignores SIGHUP and SIGTERM,
+#                       as a ProxyCommand may (its pid in proxy.pid)
+#   tty-probe           tries to open /dev/tty (tty.log: tty-open or tty-refused) and, when it
+#                       opens, writes TTY-CANARY-WRITE to it
+#   exit0               exits 0 at once without taking the socket
+#   hang                ignores `-O exit` and SIGTERM (ops.log: usr1, term), ends only by SIGKILL
+#   (anything else)     logs in at once
+# A master ends with 255 on `-O exit` (SIGUSR1) and on SIGTERM.
 # It appends every call to argv.log (words separated by 0x1f, one call per line) and the working
 # folder to cwd.log. Like ssh it joins the words after the target with spaces and hands them to a
 # shell on the "remote" side, here a local `sh -c` with a clean environment.
 here=$(dirname "$0")
+if [ "$(basename "$0")" = askpass ]; then
+    # Called as `askpass` (a link to this file): the askpass program of a test. Logs the prompt
+    # to askpass.log (then a `--` line) and its parent pid to askpass-ppid.log, prints the file
+    # `reply`, and refuses (exit 1, nothing printed) when there is none.
+    printf '%s\n--\n' "$1" >> "$here/askpass.log"
+    echo "$PPID" >> "$here/askpass-ppid.log"
+    [ -f "$here/reply" ] || exit 1
+    cat "$here/reply"
+    exit 0
+fi
 { for w in "$@"; do printf '%s\037' "$w"; done; echo; } >> "$here/argv.log"
 pwd >> "$here/cwd.log"
 mode=$(cat "$here/mode" 2>/dev/null)
 
-batch=no; op=; config=no; target=
+batch=no; op=; config=no; target=; cmaster=no; shk=; kbd=yes; pw=yes; ident=; version=no
 while [ $# -gt 0 ]; do
     case "$1" in
-        -o) [ "$2" = BatchMode=yes ] && batch=yes; shift 2 ;;
+        -o)
+            case "$2" in
+                BatchMode=yes) batch=yes ;;
+                ControlMaster=yes) cmaster=yes ;;
+                StrictHostKeyChecking=*) [ -n "$shk" ] || shk=${2#StrictHostKeyChecking=} ;;
+                KbdInteractiveAuthentication=no) kbd=no ;;
+                PasswordAuthentication=no) pw=no ;;
+            esac
+            shift 2
+            ;;
         -O) op=$2; shift 2 ;;
+        -i) ident=$2; shift 2 ;;
         -G) config=yes; shift ;;
+        -V) version=yes; shift ;;
         -T|-N) shift ;;
         --) shift; break ;;
         -*) echo "fake-ssh: unexpected option $1" >&2; exit 254 ;;
@@ -32,6 +82,15 @@ while [ $# -gt 0 ]; do
             ;;
     esac
 done
+if [ "$version" = yes ]; then
+    [ -f "$here/version-hang" ] && exec sleep 600
+    if [ -f "$here/version" ]; then
+        cat "$here/version" >&2
+    else
+        echo "OpenSSH_9.6p1 Ubuntu-3ubuntu13.20, OpenSSL 3.0.13 30 Jan 2024" >&2
+    fi
+    exit 0
+fi
 [ -n "$target" ] || { echo "fake-ssh: no target" >&2; exit 254; }
 
 if [ "$config" = yes ]; then
@@ -40,18 +99,139 @@ if [ "$config" = yes ]; then
 fi
 case "$op" in
     check)
-        [ -e "$here/master" ] && exit 0
+        if [ -e "$here/master" ]; then
+            pid=$(cat "$here/master")
+            if [ -n "$pid" ] && ! kill -0 "$pid" 2>/dev/null; then
+                echo "Control socket connect(fake): Connection refused" >&2
+                exit 255
+            fi
+            echo "Master running (pid=${pid:-0})" >&2
+            exit 0
+        fi
         echo "Control socket connect(fake): No such file or directory" >&2
         exit 255
         ;;
     exit)
         echo exit >> "$here/ops.log"
+        pid=$(cat "$here/master" 2>/dev/null)
         rm -f "$here/master"
+        [ -n "$pid" ] && kill -USR1 "$pid" 2>/dev/null
+        echo "Exit request sent." >&2
         exit 0
         ;;
     '') ;;
     *) echo "fake-ssh: unknown -O $op" >&2; exit 254 ;;
 esac
+
+# Ends with 255 and the given lines (plus stderr-extra) on stderr.
+refuse() {
+    printf '%s\n' "$@" >&2
+    [ -f "$here/stderr-extra" ] && cat "$here/stderr-extra" >&2
+    exit 255
+}
+
+# The answer of "$SSH_ASKPASS" to the prompt $1; fails when askpass refused.
+ask() {
+    [ -n "$SSH_ASKPASS" ] || return 1
+    "$SSH_ASKPASS" "$1" </dev/null
+}
+
+# Holds the socket until `-O exit` (SIGUSR1) or SIGTERM, then ends with 255.
+serve_master() {
+    echo $$ > "$here/master"
+    trap '[ "$(cat "$here/master" 2>/dev/null)" = "$$" ] && rm -f "$here/master"; exit 255' USR1 TERM
+    while :; do sleep 0.1; done
+}
+
+secret() { cat "$here/secret" 2>/dev/null; }
+
+if [ $# -eq 0 ] && [ "$cmaster" = yes ]; then
+    echo $$ >> "$here/spawned.log"
+    env | grep -E '^(SSH_ASKPASS|VR_IDE_ASKPASS)' | sort >> "$here/master-env.log"
+    echo -- >> "$here/master-env.log"
+    case "$mode" in
+        askpass-password)
+            [ "$pw" = no ] && refuse "user@$target: Permission denied (publickey)."
+            reply=$(ask "user@$target's password: ") && [ "$reply" = "$(secret)" ] && serve_master
+            refuse "user@$target: Permission denied (publickey,password)."
+            ;;
+        askpass-passphrase)
+            [ -n "$ident" ] || refuse "user@$target: Permission denied (publickey)."
+            reply=$(ask "Enter passphrase for key '$ident': ") && [ "$reply" = "$(secret)" ] && serve_master
+            refuse "user@$target: Permission denied (publickey)."
+            ;;
+        hostkey-new)
+            fp=SHA256:ht+qb8ckV14AvQbgJldN09NwZ23vdwTiRnXHtaFRcEY
+            case "$shk" in
+                yes)
+                    refuse "No ED25519 host key is known for $target and you have requested strict checking." \
+                        "Host key verification failed."
+                    ;;
+                accept-new) ;;
+                *)
+                    reply=$(ask "The authenticity of host '$target ($target)' can't be established.
+ED25519 key fingerprint is $fp.
+This key is not known by any other names.
+Are you sure you want to continue connecting (yes/no/[fingerprint])? ")
+                    [ "$reply" = yes ] || refuse "Host key verification failed."
+                    ;;
+            esac
+            echo "$target ssh-ed25519 AAAAexample" >> "$here/known_hosts"
+            serve_master
+            ;;
+        hostkey-changed)
+            printf '%s\r\n' \
+                '@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@' \
+                '@    WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!     @' \
+                '@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@' \
+                "Host key for $target has changed and you have requested strict checking." >&2
+            refuse "Host key verification failed."
+            ;;
+        kbd-phish)
+            [ "$kbd" = no ] && refuse "user@$target: Permission denied (publickey)."
+            if reply=$(ask "(user@$target) Enter passphrase for key '/home/user/.ssh/id_example': "); then
+                printf '%s' "$reply" > "$here/phished"
+            fi
+            refuse "user@$target: Permission denied (keyboard-interactive)."
+            ;;
+        jump-password)
+            reply=$(sh -c '"$0" "$1" </dev/null; status=$?; exit $status' "$SSH_ASKPASS" "user@jump's password: ") \
+                && [ "$reply" = "$(secret)" ] && serve_master
+            refuse "user@jump: Permission denied (publickey,password)." \
+                "Connection closed by UNKNOWN port 65535"
+            ;;
+        fork-away)
+            setsid sh -c 'echo $$ > "$1/master"; trap "exit 255" USR1 TERM; while :; do sleep 0.1; done' sh "$here" </dev/null 2>/dev/null &
+            while [ ! -s "$here/master" ]; do sleep 0.05; done
+            exit 0
+            ;;
+        disconnect)
+            refuse "Received disconnect from 192.0.2.10 port 22:2: $(cat "$here/reason" 2>/dev/null)" \
+                "Disconnected from 192.0.2.10 port 22"
+            ;;
+        proxy-stays)
+            sh -c 'trap "" HUP TERM; echo $$ > "$1/proxy.pid"; exec sleep 300' sh "$here" </dev/null 2>/dev/null &
+            serve_master
+            ;;
+        tty-probe)
+            if (: < /dev/tty) 2>/dev/null; then
+                echo tty-open >> "$here/tty.log"
+                echo TTY-CANARY-WRITE > /dev/tty
+            else
+                echo tty-refused >> "$here/tty.log"
+            fi
+            serve_master
+            ;;
+        exit0) exit 0 ;;
+        hang)
+            echo $$ > "$here/master"
+            trap 'echo usr1 >> "$here/ops.log"' USR1
+            trap 'echo term >> "$here/ops.log"' TERM
+            while :; do sleep 0.1; done
+            ;;
+        *) serve_master ;;
+    esac
+fi
 
 if [ $# -eq 0 ]; then
     # The visible login: become the master until killed.
