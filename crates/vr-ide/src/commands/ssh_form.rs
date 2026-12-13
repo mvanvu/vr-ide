@@ -757,7 +757,8 @@ fn copy_secret(dialog: &mut FormDialog, i: usize) -> Option<Secret> {
 }
 
 /// The owner's answer to a [`FormRequest::Test`] of form `form`: the S3-d result line. An
-/// answer for a form that is closed or replaced is dropped.
+/// answer for a form that is closed or replaced is dropped. While a Save runs the answer only
+/// ends the test: the result line keeps saying "Saving…" until the Save's outcome replaces it.
 pub fn show_test_result(app: &mut App, form: u64, result: Result<TestOk, (Fail, Option<String>)>) {
     let lang = app.lang();
     let Some(f) = app.ssh.form.open.as_mut() else {
@@ -767,8 +768,11 @@ pub fn show_test_result(app: &mut App, form: u64, result: Result<TestOk, (Fail, 
         return;
     }
     f.testing = false;
-    let saving = app.ssh.form.saving.is_some();
-    f.dialog.disabled = buttons_off(f.testing, saving);
+    app.dirty = true;
+    if app.ssh.form.saving.is_some() {
+        return;
+    }
+    f.dialog.disabled = buttons_off(f.testing, false);
     f.dialog.result = match result {
         Ok(ok) => {
             // The user can come from the ssh_config `User`: never trusted as screen text.
@@ -805,7 +809,6 @@ pub fn show_test_result(app: &mut App, form: u64, result: Result<TestOk, (Fail, 
             )]
         }
     };
-    app.dirty = true;
 }
 
 /// The fixed long text of a failure (S1's long form without its action), plus the changed-key

@@ -1133,6 +1133,45 @@ fn save_runs_off_the_ui_thread_with_a_saving_line() {
     }
 }
 
+/// A test answer that arrives while a Save runs ends the test but leaves the "Saving…" line:
+/// the form never shows a test result with every button off and no sign of the Save.
+#[test]
+fn test_answer_during_a_save_keeps_the_saving_line() {
+    let mut fx = Fx::new(StoreKind::SecretService);
+    fx.open(Mode::Add);
+    fx.set(HOST, "h.example");
+    fx.choose(1);
+    fx.type_secret(PASSWORD, "pw");
+    fx.form().dialog.set_focus(FormFocus::Button(BTN_TEST));
+    fx.press(KeyCode::Enter);
+    let form = match &fx.requests()[..] {
+        [FormRequest::Test { form, .. }] => *form,
+        other => panic!("{other:?}"),
+    };
+    let (release, gate) = mpsc::channel();
+    *fx.spy.gate.lock().unwrap() = Some(gate);
+    fx.form().dialog.set_focus(FormFocus::Field(NAME));
+    fx.press(KeyCode::Enter);
+    assert!(ssh_form::is_saving(&fx.app));
+    let ok = TestOk {
+        user: "deploy".into(),
+        host: "h.example".into(),
+        root_warning: false,
+    };
+    ssh_form::show_test_result(&mut fx.app, form, Ok(ok));
+    let saving = i18n::t(Lang::En, "ssh_conn.saving");
+    assert_eq!(fx.result(), vec![(saving.to_owned(), Tone::Dim)]);
+    assert!(fx.draw(80, 24).join("\n").contains(saving));
+    assert_eq!(
+        fx.form().dialog.disabled,
+        vec![BTN_TEST, ssh_form::BTN_SAVE, ssh_form::BTN_CANCEL]
+    );
+    release.send(()).unwrap();
+    ssh_form::finish_save(&mut fx.app);
+    assert!(!ssh_form::is_open(&fx.app), "the Save closes the form");
+    assert!(matches!(fx.requests()[..], [FormRequest::Saved { .. }]));
+}
+
 /// The user and host of a test result are screen text: control sequences never reach it.
 #[test]
 fn test_result_user_and_host_are_sanitized() {
