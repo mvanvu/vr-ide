@@ -113,6 +113,8 @@ mod slash2_tests;
 #[cfg(test)]
 mod slash_tests;
 #[cfg(test)]
+mod ssh_dialogs_tests;
+#[cfg(test)]
 mod ssh_form_tests;
 #[cfg(test)]
 mod syntax_tests;

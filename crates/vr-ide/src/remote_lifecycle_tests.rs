@@ -249,7 +249,7 @@ fn remote_lifecycle_close_with_an_unsaved_server_file_asks_and_keeps_it_in_recov
     let (title, message, buttons, selected) = confirm(&app);
     assert_eq!(title, "Disconnect from bob@h");
     assert!(message.contains("1 unsaved file (a.txt)"), "{message}");
-    assert_eq!(buttons, ["Save all", "Discard", "Cancel"]);
+    assert_eq!(buttons, ["Save All", "Discard", "Cancel"]);
     assert_eq!(selected, 2, "Cancel first");
     answer(&mut app, 2);
     assert!(app.places.ssh(fx.place).is_some_and(|s| s.is_live()));
@@ -311,7 +311,8 @@ fn remote_lifecycle_quit_names_the_unsaved_files_of_every_place() {
 }
 
 /// The reconnect of a place reached another server: the question names that place, Keep open
-/// selected; Disconnect closes that place only.
+/// selected; Disconnect closes that place only, with no second question about its running
+/// tabs (D-SSH2-17).
 #[test]
 fn remote_lifecycle_not_the_same_server_asks_about_its_place_only() {
     let (app, fx) = window(&[]);
@@ -333,9 +334,75 @@ fn remote_lifecycle_not_the_same_server_asks_about_its_place_only() {
         "{message}"
     );
     assert_eq!(selected, 1, "Keep open first");
+    // A program runs in a tab of the place: a plain Disconnect would ask about it.
+    let grid = vr_term::Grid {
+        rows: 10,
+        cols: 80,
+        ..vr_term::Grid::default()
+    };
+    let mut tab = TermTab::fake(grid, "top", TermStatus::Running);
+    tab.set_place(fx.place);
+    app.terminal.tabs.push(tab);
     answer(&mut app, 0);
-    // Its running server tab is asked about next, for its place only.
+    assert!(app.dialog.is_none(), "nothing more is asked");
+    assert!(app.places.ssh(fx.place).is_none());
+    assert!(app.places.ssh(other).is_some());
+}
+
+/// Not the Same Server → Disconnect with an unsaved server file still asks about that file
+/// (Save All / Discard / Cancel), and only about it.
+#[test]
+fn not_the_same_server_disconnect_still_asks_about_unsaved_files() {
+    let (app, fx) = window(&[("a.txt", "a\n")]);
+    let mut app = TiedApp(app);
+    open(&mut app, &fx.local.join("a.txt"));
+    append(&mut app, "server\n");
+    lifecycle::apply(
+        &mut app,
+        fx.place,
+        RemoteEvent::StateChanged(LinkState::Failed(FailReason::DifferentServer)),
+    );
+    answer(&mut app, 0);
     assert_eq!(leave_asked(&app), Some(Leave::Place(fx.place)));
+    let (_, message, buttons, selected) = confirm(&app);
+    assert!(message.contains("1 unsaved file (a.txt)"), "{message}");
+    assert!(!message.contains("program"), "{message}");
+    assert_eq!(buttons, ["Save All", "Discard", "Cancel"]);
+    assert_eq!(selected, 2);
+}
+
+/// F11: a tab of the place that runs a program other than the shell (or whose foreground
+/// cannot be told) is asked about: Disconnect / Cancel, Cancel selected; a place whose tabs
+/// all show their shell closes at once.
+#[test]
+fn disconnect_asks_only_while_a_program_runs_in_a_tab_of_the_place() {
+    let (app, fx) = window(&[]);
+    let mut app = TiedApp(app);
+    let other = app.places.test_add("alice@h");
+    close_place_tabs(&mut app, fx.place);
+    for (place, title) in [(fx.place, "top"), (other, "vim")] {
+        let grid = vr_term::Grid {
+            rows: 10,
+            cols: 80,
+            ..vr_term::Grid::default()
+        };
+        let mut tab = TermTab::fake(grid, title, TermStatus::Running);
+        tab.set_place(place);
+        app.terminal.tabs.push(tab);
+    }
+    lifecycle::close_place_asking(&mut app, fx.place);
+    assert_eq!(leave_asked(&app), Some(Leave::Place(fx.place)));
+    let (title, message, buttons, selected) = confirm(&app);
+    assert_eq!(title, "Disconnect from bob@h");
+    assert_eq!(
+        message,
+        "Disconnecting bob@h ends:\n- a program running in top\n- 1 terminal"
+    );
+    assert_eq!(buttons, ["Disconnect", "Cancel"]);
+    assert_eq!(selected, 1, "Cancel first");
+    answer(&mut app, 1);
+    assert!(app.places.ssh(fx.place).is_some(), "Cancel keeps it");
+    lifecycle::close_place_asking(&mut app, fx.place);
     answer(&mut app, 0);
     assert!(app.places.ssh(fx.place).is_none());
     assert!(app.places.ssh(other).is_some());
@@ -638,9 +705,9 @@ fn main_tab(app: &App, id: PlaceId) -> usize {
 
 // ---- close one place (AC-S3, SEC-S4, SEC-S7) -------------------------------------------------
 
-/// AC-S3: closing a place (its section's x) asks first while server terminals of the place run
-/// (Cancel selected; Cancel keeps all); Disconnect closes the place's tabs, its section and its
-/// link, and the local terminal, folder and recent lists are untouched.
+/// AC-S3, F11: closing a place (its section's x) whose server terminals only show their shell
+/// asks nothing; it closes the place's tabs, its section and its link, and the local terminal,
+/// folder and recent lists are untouched.
 #[test]
 fn close_place_disconnects_place_only() {
     let mut w = Tied(world(true, vec![Script::Ok]));
@@ -656,17 +723,7 @@ fn close_place_disconnects_place_only() {
     assert_eq!(places, vec![PlaceId::LOCAL, id, id]);
     let closes = w.fake.closes.load(Ordering::Relaxed);
     lifecycle::close_place_asking(&mut w.app, id);
-    assert_eq!(leave_asked(&w.app), Some(Leave::Place(id)));
-    let (title, message, buttons, selected) = confirm(&w.app);
-    assert_eq!(title, "Disconnect from bob@h");
-    assert!(message.contains("2 remote terminals"), "{message}");
-    assert_eq!(buttons, ["Disconnect", "Cancel"]);
-    assert_eq!(selected, 1, "Cancel first");
-    answer(&mut w.app, 1);
-    assert!(w.app.places.ssh(id).is_some_and(|s| s.is_live()));
-    assert_eq!(w.app.terminal.tabs.len(), 3, "Cancel closes nothing");
-    lifecycle::close_place_asking(&mut w.app, id);
-    answer(&mut w.app, 0);
+    assert!(w.app.dialog.is_none(), "only shells run: nothing asked");
     assert!(w.app.places.ssh(id).is_none(), "the place is closed");
     let left: Vec<(PlaceId, bool)> = (w.app.terminal.tabs.iter())
         .map(|t| (t.place(), t.running()))

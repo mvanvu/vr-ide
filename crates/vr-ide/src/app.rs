@@ -1384,6 +1384,7 @@ impl App {
         crate::session::tick(self, now);
         crate::remote::tick(self, now);
         crate::ssh_conn::tick(self, now);
+        commands::dialog::tick(self, now);
         crate::place_jobs::drain(self);
         crate::git::tick(self, now);
         crate::newest::tick(self, now);
@@ -1552,8 +1553,9 @@ impl App {
 
     // ---- dialogs -----------------------------------------------------------------------
 
-    /// Opens a modal dialog; it replaces any open one and closes the palette.
+    /// Opens a modal dialog; it replaces any open one (an SSH dialog waits) and closes the palette.
     pub fn open_dialog(&mut self, widget: DialogWidget, action: DialogAction) {
+        commands::ssh_dialogs::hold(self);
         commands::palette::close(self);
         self.explorer.menu = None;
         self.dialog = Some(Dialog { widget, action });
@@ -1643,8 +1645,8 @@ impl App {
         if modal && enter_ignored {
             return;
         }
-        if let Some(d) = &mut self.dialog {
-            let outcome = d.widget.handle_key(&key);
+        if self.dialog.is_some() {
+            let outcome = commands::dialog::handle_key(self, &key, now);
             self.answer_dialog(outcome);
             return;
         }
@@ -1846,8 +1848,8 @@ impl App {
                 && ev.row < r.y + r.height
         };
         self.dirty = true;
-        if let Some(d) = &mut self.dialog {
-            let outcome = d.widget.handle_mouse(&ev);
+        if self.dialog.is_some() {
+            let outcome = commands::dialog::handle_mouse(self, &ev, self.now());
             self.answer_dialog(outcome);
             return;
         }

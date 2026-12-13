@@ -2014,6 +2014,43 @@ mod widgets {
     }
 
     #[test]
+    fn footer_is_a_dim_row_under_the_buttons_and_a_dim_note_is_dim() {
+        let theme = Theme::dark();
+        let mut d = ConfirmDialog::new("Trust", "body\n", &["Accept", "Cancel"]);
+        d.note = Some("ssh said: x".into());
+        d.note_dim = true;
+        let hint = "Left, then Enter: Accept · Enter or Esc: Cancel";
+        d.footer = Some(hint.into());
+        let mut w = DialogWidget::Confirm(d);
+        let t = draw_widget(&mut w, 80, 24, Instant::now());
+        let (_, by) = find(&t, "[Accept] [Cancel]").unwrap();
+        let (fx, fy) = find(&t, hint).expect("the footer is shown whole: it sets the width");
+        assert_eq!(fy, by + 1, "the footer is the row under the buttons");
+        let b = t.backend().buffer();
+        assert_eq!(b[(fx, fy)].style().fg, theme.dim.fg, "footer dim");
+        let (nx, ny) = find(&t, "ssh said:").unwrap();
+        assert_eq!(b[(nx, ny)].style().fg, theme.dim.fg, "note dim");
+        assert!(
+            rows(&t)[usize::from(ny) - 1]
+                .trim_matches(|c| c == ' ' || c == '│')
+                .is_empty()
+        );
+        assert_eq!(ny + 2, by, "one blank row between the note and the buttons");
+        // A short screen keeps the buttons and the footer; the message scrolls.
+        let mut d = ConfirmDialog::new(
+            "T",
+            (0..30).map(|i| format!("l{i}\n")).collect::<String>(),
+            &["OK"],
+        );
+        d.footer = Some("hint".into());
+        let mut w = DialogWidget::Confirm(d);
+        let t = draw_widget(&mut w, 40, 12, Instant::now());
+        let (_, by) = find(&t, "[OK]").unwrap();
+        assert_eq!(find(&t, "hint").map(|p| p.1), Some(by + 1));
+        assert!(rows(&t).concat().contains("↑↓"));
+    }
+
+    #[test]
     fn unguarded_confirm_renders_and_answers_as_before() {
         let d = ConfirmDialog::new(
             "Quit",
