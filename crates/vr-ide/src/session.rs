@@ -2,9 +2,11 @@
 //! `state_dir()/session.toml` and restored by the next `--session` launch (the desktop
 //! launcher). Every other launch never reads or writes it.
 //!
-//! - Only LOCAL is kept: no server path, file tab or terminal is ever written. A `[[ssh]]` or
-//!   `[remote]` table of an older file is read past and dropped, so no SSH place comes back and
-//!   the next save writes neither.
+//! - Only LOCAL is kept, except `[ssh_conn]`: the ids of the saved SSH connections that were
+//!   open and the server folders each had expanded (no other field of a connection, no secret).
+//!   A restore shows every saved connection disconnected, connects nothing and reads no secret;
+//!   a connection's folders come back when the user connects it. No server file tab or terminal
+//!   is ever written. A `[[ssh]]` or `[remote]` table of an older file is read past and dropped.
 //! - Kept: workspace roots, file tabs (cursor, scroll, read/edit mode), the active tab, the
 //!   explorer's expanded folders, the terminal panel's layout and each terminal's folder. A table
 //!   this version does not know is ignored. Never kept: buffer text, terminal input,
@@ -25,6 +27,7 @@
 //!   through the workspace's folder rules and tabs open only regular files inside a root.
 //!
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, Metadata, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
@@ -37,8 +40,12 @@ use serde::{Deserialize, Serialize};
 use vr_config::TerminalPosition;
 use vr_core::Selection;
 
-use crate::app::{App, NoticeLevel};
+use crate::app::{App, Focus, NoticeLevel};
+use crate::commands::explorer_ssh::SshRowKind;
+use crate::places::PlaceId;
 use crate::recovery::{create_private_dir, create_private_file};
+use crate::ssh_conn::model::ConnId;
+use crate::ssh_conn::store::Store;
 use crate::workspace::{Workspace, WorkspaceError, normalize};
 
 pub const SESSION_FILE: &str = "session.toml";
@@ -80,7 +87,31 @@ pub struct Session {
     /// never written to, nor read from, the session file itself.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reload: Option<ReloadSection>,
+    /// The saved SSH connections that were open (AC-12); not written when none was.
+    #[serde(skip_serializing_if = "SshConnSection::is_empty")]
+    pub ssh_conn: SshConnSection,
 }
+
+/// `[ssh_conn]`: the saved connections that were open, by id, and the server folders each
+/// had expanded (`[ssh_conn.expanded] "<id>" = [...]`). Nothing else of a connection is kept:
+/// its fields are in the connection store and its secrets in the keyring (SEC-S2-2).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SshConnSection {
+    pub open: Vec<String>,
+    pub expanded: BTreeMap<String, Vec<PathBuf>>,
+}
+
+impl SshConnSection {
+    pub fn is_empty(&self) -> bool {
+        self.open.is_empty() && self.expanded.is_empty()
+    }
+}
+
+/// Most open connections a session keeps (the store's own cap) and most expanded server folders
+/// per connection.
+pub const MAX_SSH_OPEN: usize = crate::ssh_conn::store::MAX_ENTRIES;
+pub const MAX_SSH_EXPANDED: usize = 256;
 
 /// `[reload]`: what an IDE reload (D116) hands to the next vr-ide besides the session.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -376,9 +407,14 @@ fn restore_session(
         app.notify(level, notice.text(app.lang()));
     }
     app.session = Some(keeper);
+    // Every saved connection shows disconnected: the store file is read, nothing is connected
+    // and no secret is read until the user connects one (SEC-S2-23).
+    let saved = load_saved_connections(app);
     let Some(s) = session else {
+        show_ssh_at_start(app, saved);
         return;
     };
+    remember_open(app, &s.ssh_conn);
     restore_explorer(app, &s.expanded);
     let skipped = restore_tabs(app, &s);
     let commands = s.reload.as_ref().map_or(&[][..], |r| &r.commands[..]);
@@ -389,6 +425,7 @@ fn restore_session(
     if let Some(reload) = &s.reload {
         reload_notice(app, ran, reload);
     }
+    show_ssh_at_start(app, saved);
 }
 
 /// D116: one notice once the reloaded window is up.
@@ -720,6 +757,8 @@ pub struct Keeper {
     error: Arc<Mutex<Option<SaveError>>>,
     /// The error last shown, so a failing folder gives one notice, not one per change.
     reported: Option<SaveError>,
+    /// The saved connections' explorer folders (AC-12, A10).
+    ssh: SshMemory,
 }
 
 impl Drop for Keeper {
@@ -763,6 +802,7 @@ impl Keeper {
             edit_seen: None,
             error,
             reported: None,
+            ssh: SshMemory::default(),
         }
     }
 
@@ -836,8 +876,13 @@ fn write_error(file: &Path, e: &io::Error) -> SaveError {
 }
 
 /// Called from [`App::tick`]: at most every [`CHECK_EVERY`], compares the window with the last
-/// save and writes a change [`SAVE_DELAY`] after it was first seen.
+/// save and writes a change [`SAVE_DELAY`] after it was first seen. On every pass, the saved
+/// connections' explorer folders are followed ([`follow_ssh`]).
 pub fn tick(app: &mut App, now: Instant) {
+    if app.session.is_none() {
+        return;
+    }
+    follow_ssh(app);
     let Some(k) = app.session.as_ref() else {
         return;
     };
@@ -1018,6 +1063,7 @@ pub fn snapshot(app: &App) -> Session {
             active,
         },
         reload: None,
+        ssh_conn: ssh_snapshot(app),
     }
 }
 
@@ -1066,7 +1112,206 @@ pub fn sanitize(mut s: Session) -> Session {
         r.kept.truncate(MAX_TABS);
         r.skipped = r.skipped.min(MAX_TERMINALS);
     }
+    let ssh = &mut s.ssh_conn;
+    let mut seen = BTreeSet::new();
+    ssh.open
+        .retain(|t| t.parse::<ConnId>().is_ok() && seen.insert(t.clone()));
+    ssh.open.truncate(MAX_SSH_OPEN);
+    let open = &ssh.open;
+    ssh.expanded.retain(|id, _| open.contains(id));
+    for dirs in ssh.expanded.values_mut() {
+        dirs.retain(|p| plain_absolute(p) && utf8(p));
+        dirs.truncate(MAX_SSH_EXPANDED);
+    }
+    ssh.expanded.retain(|_, dirs| !dirs.is_empty());
     s
+}
+
+// ---- saved SSH connections (AC-12, A10, A11) ------------------------------------------------
+
+/// What the window remembers of its saved connections' explorer folders. Ids and server paths
+/// only, as the session file (SEC-S2-2).
+#[derive(Debug, Default)]
+struct SshMemory {
+    /// Restored as open and given no place in this window since.
+    open: BTreeSet<ConnId>,
+    /// Per connection: the expanded server folders its next place gets back.
+    folders: BTreeMap<ConnId, Vec<PathBuf>>,
+    /// Per connection: the place its folders were last given to (a place id is never reused).
+    given: BTreeMap<ConnId, PlaceId>,
+}
+
+/// Reads the connection store (one file read: no ssh, no keyring) and puts its valid entries
+/// into the registry, each Idle. Returns how many entries the store lists (an entry that failed
+/// at load counts: its row shows why). A refused store counts none; the explorer's store row
+/// says why once it is shown.
+fn load_saved_connections(app: &mut App) -> usize {
+    let Some(state) = app.state_dir.clone() else {
+        return 0;
+    };
+    let Ok(list) = Store::new(&state).load() else {
+        return 0;
+    };
+    let count = list.entries.len();
+    let valid = list
+        .entries
+        .into_iter()
+        .filter_map(|e| e.conn.ok())
+        .collect();
+    app.ssh.registry.set_entries(valid);
+    count
+}
+
+/// Keeps the connections the session names as open, with their folders, for their next
+/// connect; an id the store does not list is dropped silently.
+fn remember_open(app: &mut App, section: &SshConnSection) {
+    let saved: BTreeSet<ConnId> = (app.ssh.registry.list().iter())
+        .map(|v| v.entry.id)
+        .collect();
+    let Some(k) = app.session.as_mut() else {
+        return;
+    };
+    for text in &section.open {
+        let Some(id) = text.parse::<ConnId>().ok().filter(|id| saved.contains(id)) else {
+            continue;
+        };
+        k.ssh.open.insert(id);
+        if let Some(dirs) = section.expanded.get(text) {
+            k.ssh.folders.insert(id, dirs.clone());
+        }
+    }
+}
+
+/// A11: a window with no folder and at least one saved connection starts with the explorer
+/// shown and focused, its cursor on the SSH header (the first row without a folder). Any other
+/// window keeps the explorer as it was.
+fn show_ssh_at_start(app: &mut App, saved: usize) {
+    if saved == 0 || !app.workspace.is_empty() {
+        return;
+    }
+    app.explorer.visible = true;
+    crate::commands::explorer::ensure_loaded(app);
+    app.focus = Focus::Explorer;
+    let ex = &mut app.explorer;
+    ex.cursor = (ex.rows.iter())
+        .position(|r| r.ssh == Some(SshRowKind::Header))
+        .unwrap_or(0);
+    ex.follow_cursor = true;
+    app.dirty = true;
+}
+
+/// The SSH place of saved connection `id` in the window, if it has one.
+fn place_of(app: &App, id: ConnId) -> Option<PlaceId> {
+    (app.places.all().iter())
+        .find(|s| s.conn == Some(id))
+        .map(|s| s.id())
+}
+
+/// One pass: a connection whose place is new gets its remembered folders back in that place's
+/// section (AC-12, A10); a connection whose place has them has its section's folders remembered,
+/// so a disconnect keeps them for the next connect; a connection the registry does not list is
+/// forgotten.
+fn follow_ssh(app: &mut App) {
+    let conns: Vec<(ConnId, Option<PlaceId>)> = (app.ssh.registry.list().iter())
+        .map(|v| (v.entry.id, place_of(app, v.entry.id)))
+        .collect();
+    let (Some(k), ex) = (app.session.as_mut(), &mut app.explorer) else {
+        return;
+    };
+    let mem = &mut k.ssh;
+    let known = |id: &ConnId| conns.iter().any(|(c, _)| c == id);
+    mem.open.retain(known);
+    mem.folders.retain(|id, _| known(id));
+    mem.given.retain(|id, _| known(id));
+    let mut gave = false;
+    for (id, place) in conns {
+        let Some(place) = place else {
+            continue;
+        };
+        let Some(s) = ex.sections.iter_mut().find(|s| s.place == place) else {
+            continue;
+        };
+        if mem.given.get(&id) == Some(&place) {
+            let now = section_folders(&s.tree);
+            if mem.folders.get(&id) != Some(&now) {
+                mem.folders.insert(id, now);
+            }
+            continue;
+        }
+        give_back(
+            &mut s.tree,
+            mem.folders.get(&id).map_or(&[][..], |d| &d[..]),
+        );
+        mem.given.insert(id, place);
+        mem.open.remove(&id);
+        gave = true;
+    }
+    if gave {
+        ex.rebuild();
+        crate::commands::explorer::sync_section_watches(app);
+        app.dirty = true;
+    }
+}
+
+/// Opens `dirs` in a section's tree: those under one of its folders (never a folder itself),
+/// shallow first. A tree not read yet takes them into its first read.
+fn give_back(tree: &mut crate::commands::explorer::Explorer, dirs: &[PathBuf]) {
+    let roots: Vec<PathBuf> = (tree.roots.iter())
+        .filter(|r| !r.missing)
+        .map(|r| r.path.clone())
+        .collect();
+    let mut dirs: Vec<&PathBuf> = (dirs.iter())
+        .filter(|d| plain_absolute(d) && !roots.contains(d))
+        .filter(|d| roots.iter().any(|r| d.starts_with(r)))
+        .collect();
+    dirs.sort_by_key(|d| d.components().count());
+    for d in dirs {
+        if tree.is_loaded() {
+            let _ = tree.expand(d);
+        } else {
+            tree.expanded.insert(d.clone());
+        }
+    }
+}
+
+/// The expanded folders of a section's tree below its folders, sorted.
+fn section_folders(tree: &crate::commands::explorer::Explorer) -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = (tree.expanded.iter())
+        .filter(|d| !tree.is_root(d))
+        .cloned()
+        .collect();
+    dirs.sort();
+    dirs
+}
+
+/// `[ssh_conn]` as it would be saved: each saved connection with a place in the window, and
+/// each one restored as open that got none since, with its folders.
+fn ssh_snapshot(app: &App) -> SshConnSection {
+    let mem = app.session.as_ref().map(|k| &k.ssh);
+    let remembered = |id: &ConnId| mem.and_then(|m| m.folders.get(id)).cloned();
+    let mut out = SshConnSection::default();
+    for v in app.ssh.registry.list() {
+        let id = v.entry.id;
+        let dirs = match place_of(app, id) {
+            Some(place) if mem.and_then(|m| m.given.get(&id)) == Some(&place) => app
+                .explorer
+                .section(place)
+                .map(|s| section_folders(&s.tree)),
+            // A place [`follow_ssh`] has not seen: its folders are the remembered ones.
+            Some(_) => remembered(&id),
+            None if mem.is_some_and(|m| m.open.contains(&id)) => remembered(&id),
+            None => continue,
+        };
+        out.open.push(id.to_string());
+        let mut dirs = dirs.unwrap_or_default();
+        dirs.retain(|d| utf8(d));
+        dirs.truncate(MAX_SSH_EXPANDED);
+        if !dirs.is_empty() {
+            out.expanded.insert(id.to_string(), dirs);
+        }
+    }
+    out.open.truncate(MAX_SSH_OPEN);
+    out
 }
 
 // ---- the file ----------------------------------------------------------------------------
