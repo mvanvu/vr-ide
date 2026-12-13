@@ -6,7 +6,7 @@
 
 use std::ffi::OsString;
 use std::io::{Read, Write};
-use std::os::unix::ffi::OsStrExt;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::net::UnixStream;
 use std::time::Duration;
 
@@ -33,13 +33,14 @@ pub fn run_if_asked() -> Option<i32> {
 
 fn ask(sock: &OsString) -> Option<()> {
     harden()?;
-    let token = std::env::var_os(ENV_TOKEN)?;
+    let token = Zeroizing::new(std::env::var_os(ENV_TOKEN)?.into_vec());
     let mut args = std::env::args_os().skip(1);
     let prompt = args.next()?;
     if args.next().is_some() {
         return None;
     }
-    let request = request(token.as_bytes(), prompt.as_bytes())?;
+    let request = request(&token, prompt.as_bytes())?;
+    drop(token);
     let mut stream = UnixStream::connect(sock).ok()?;
     stream.set_write_timeout(Some(SEND_WAIT)).ok()?;
     stream.set_read_timeout(Some(REPLY_WAIT)).ok()?;
@@ -61,13 +62,14 @@ fn harden() -> Option<()> {
     rustix::process::setrlimit(rustix::process::Resource::Core, none).ok()
 }
 
-/// The request bytes, or `None` when they would pass [`MAX_REQUEST`].
-pub(crate) fn request(token: &[u8], prompt: &[u8]) -> Option<Vec<u8>> {
+/// The request bytes (they hold the token, so zeroized on drop), or `None` when they would pass
+/// [`MAX_REQUEST`].
+pub(crate) fn request(token: &[u8], prompt: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
     let len = WIRE_VERSION.len() + 1 + token.len() + 1 + prompt.len();
     if len > MAX_REQUEST || token.contains(&b'\n') {
         return None;
     }
-    let mut out = Vec::with_capacity(len);
+    let mut out = Zeroizing::new(Vec::with_capacity(len));
     out.extend_from_slice(WIRE_VERSION.as_bytes());
     out.push(b'\n');
     out.extend_from_slice(token);

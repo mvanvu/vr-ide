@@ -3,17 +3,18 @@
 //! (`askpass_child`), which sends `<WIRE_VERSION>\n<token>\n<prompt>` to the window's socket and
 //! shuts its write side. The server answers `Y<reply>` or `N` and closes.
 //!
-//! Every accepted client must pass, in this order: `SO_PEERCRED` uid == ours (at accept), at most
-//! [`MAX_CLIENTS`] at a time, the whole request within [`READ_LIMIT`] and [`MAX_REQUEST`] bytes, a
-//! registered token (constant-time compare), and a peer whose parent is the master registered for
-//! that token. Anything else is closed without a reply, so the child exits 1. [`AskpassServer::poll`]
-//! never blocks: a slow client only waits for the next poll.
+//! Every accepted client must pass, in this order: `SO_PEERCRED` uid == ours and a visible pid (at
+//! accept), at most [`MAX_CLIENTS`] at a time, the whole request within [`READ_LIMIT`] and
+//! [`MAX_REQUEST`] bytes, a registered token (constant-time compare), and a peer whose parent is
+//! the master registered for that token both at accept and when the request is complete. Anything
+//! else is closed without a reply, so the child exits 1. [`AskpassServer::poll`] never blocks: a
+//! slow client only waits for the next poll.
 
 use std::ffi::OsString;
 use std::fmt;
 use std::fs;
 use std::io::{self, Read, Write};
-use std::os::fd::OwnedFd;
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -21,7 +22,7 @@ use std::time::{Duration, Instant};
 
 use rustix::net::{AddressFamily, SocketAddrUnix, SocketFlags, SocketType};
 use vr_remote::ssh::argv::ASKPASS_ENV;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use super::model::Secret;
 
@@ -46,29 +47,35 @@ const WRITE_LIMIT: Duration = Duration::from_secs(2);
 const ACCEPTS_PER_POLL: usize = 64;
 const TOKEN_LEN: usize = 16;
 
-/// One connect attempt's 128-bit capability: valid while registered.
+/// One connect attempt's 128-bit capability: valid while registered; zeroized on drop.
 #[derive(Clone)]
 pub struct Token([u8; TOKEN_LEN]);
 
 impl Token {
     /// A new token from the operating system's random source.
     pub fn random() -> io::Result<Token> {
-        let mut bytes = [0u8; TOKEN_LEN];
+        let mut token = Token([0u8; TOKEN_LEN]);
         let mut filled = 0;
-        while filled < bytes.len() {
+        while filled < TOKEN_LEN {
             let n = rustix::rand::getrandom(
-                &mut bytes[filled..],
+                &mut token.0[filled..],
                 rustix::rand::GetRandomFlags::empty(),
             )
             .map_err(io::Error::from)?;
             filled += n;
         }
-        Ok(Token(bytes))
+        Ok(token)
     }
 
     /// The token as the child receives it in [`ENV_TOKEN`].
-    pub fn hex(&self) -> String {
-        self.0.iter().map(|b| format!("{b:02x}")).collect()
+    pub fn hex(&self) -> Zeroizing<String> {
+        const DIGITS: &[u8; 16] = b"0123456789abcdef";
+        let mut out = Zeroizing::new(String::with_capacity(TOKEN_LEN * 2));
+        for b in self.0 {
+            out.push(char::from(DIGITS[usize::from(b >> 4)]));
+            out.push(char::from(DIGITS[usize::from(b & 0xf)]));
+        }
+        out
     }
 
     /// Parses exactly 32 lowercase hex digits.
@@ -76,13 +83,21 @@ impl Token {
         if text.len() != TOKEN_LEN * 2 {
             return None;
         }
-        let mut bytes = [0u8; TOKEN_LEN];
+        let mut token = Token([0u8; TOKEN_LEN]);
         for (i, pair) in text.as_chunks::<2>().0.iter().enumerate() {
-            bytes[i] = (hex_digit(pair[0])? << 4) | hex_digit(pair[1])?;
+            token.0[i] = (hex_digit(pair[0])? << 4) | hex_digit(pair[1])?;
         }
-        Some(Token(bytes))
+        Some(token)
     }
 }
+
+impl Drop for Token {
+    fn drop(&mut self) {
+        self.0.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for Token {}
 
 impl fmt::Debug for Token {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -184,8 +199,64 @@ struct Registration {
 struct Client {
     stream: UnixStream,
     pid: i32,
+    /// The peer's parent when it connected; the request is admitted only if it is unchanged
+    /// (a pid reused within the read limit cannot inherit the master's place).
+    parent_at_accept: Option<i32>,
     buf: Zeroizing<Vec<u8>>,
     deadline: Instant,
+}
+
+/// What the server reads from `/proc` about a peer.
+pub(crate) trait ProcView: Send + Sync {
+    /// `/proc/<pid>/stat`, or `None` when it cannot be read (the process is gone, or `/proc` is
+    /// mounted with `hidepid` and the peer is not dumpable).
+    fn stat(&self, pid: i32) -> Option<Vec<u8>>;
+    /// Every pid listed in `/proc/<pid>/task/*/children`, or `None` when none can be read.
+    fn children(&self, pid: i32) -> Option<Vec<i32>>;
+}
+
+/// The running system's `/proc`.
+struct SystemProc;
+
+impl ProcView for SystemProc {
+    fn stat(&self, pid: i32) -> Option<Vec<u8>> {
+        fs::read(format!("/proc/{pid}/stat")).ok()
+    }
+
+    fn children(&self, pid: i32) -> Option<Vec<i32>> {
+        let mut all: Option<Vec<i32>> = None;
+        for task in fs::read_dir(format!("/proc/{pid}/task")).ok()?.flatten() {
+            let Ok(text) = fs::read(task.path().join("children")) else {
+                continue;
+            };
+            all.get_or_insert_with(Vec::new)
+                .extend(parse_children(&text)?);
+        }
+        all
+    }
+}
+
+/// The parent of `peer`: field 4 of its stat or, when the stat cannot be read, the one of
+/// `masters` whose children list holds `peer` (the master is our own dumpable child, so its list
+/// stays readable under `hidepid`).
+pub(crate) fn parent_of(
+    proc: &dyn ProcView,
+    peer: i32,
+    mut masters: impl Iterator<Item = i32>,
+) -> Option<i32> {
+    match proc.stat(peer) {
+        Some(stat) => parse_stat_ppid(&stat),
+        None => masters.find(|&m| proc.children(m).is_some_and(|c| c.contains(&peer))),
+    }
+}
+
+/// The pids of a `children` file: decimal numbers separated by spaces.
+pub(crate) fn parse_children(text: &[u8]) -> Option<Vec<i32>> {
+    std::str::from_utf8(text)
+        .ok()?
+        .split_ascii_whitespace()
+        .map(|p| p.parse().ok().filter(|&p: &i32| p > 0))
+        .collect()
 }
 
 enum ReadState {
@@ -206,6 +277,7 @@ pub struct AskpassServer {
     uid: u32,
     registrations: Vec<Registration>,
     clients: Vec<Client>,
+    proc: Box<dyn ProcView>,
 }
 
 impl fmt::Debug for AskpassServer {
@@ -254,7 +326,14 @@ impl AskpassServer {
             uid,
             registrations: Vec::new(),
             clients: Vec::new(),
+            proc: Box::new(SystemProc),
         })
+    }
+
+    /// Reads peers' `/proc` entries through `proc` (tests simulate hidden or changing entries).
+    #[cfg(test)]
+    pub(crate) fn set_proc(&mut self, proc: Box<dyn ProcView>) {
+        self.proc = proc;
     }
 
     /// The socket's path.
@@ -269,7 +348,7 @@ impl AskpassServer {
             exe.as_os_str().to_owned(),
             OsString::from("force"),
             self.path.as_os_str().to_owned(),
-            OsString::from(token.hex()),
+            OsString::from(token.hex().as_str()),
         ];
         ASKPASS_ENV.iter().map(OsString::from).zip(values).collect()
     }
@@ -308,7 +387,7 @@ impl AskpassServer {
                 ReadState::Pending | ReadState::Refuse => drop(self.clients.swap_remove(i)),
                 ReadState::Done => {
                     let client = self.clients.swap_remove(i);
-                    if let Some((attempt, asked)) = self.admit(&client.buf, client.pid) {
+                    if let Some((attempt, asked)) = self.admit(&client) {
                         prompts.push(Prompt {
                             attempt,
                             asked,
@@ -339,15 +418,21 @@ impl AskpassServer {
             if self.clients.len() >= MAX_CLIENTS {
                 continue;
             }
-            let Ok(cred) = rustix::net::sockopt::socket_peercred(&stream) else {
+            let Some((pid, uid)) = peer_cred(&stream) else {
                 continue;
             };
-            if !same_user(cred.uid.as_raw(), self.uid) || stream.set_nonblocking(true).is_err() {
+            let Some(pid) = peer_pid(pid, uid, self.uid) else {
+                continue;
+            };
+            if stream.set_nonblocking(true).is_err() {
                 continue;
             }
+            let masters = self.registrations.iter().map(|r| r.master_pid);
+            let parent_at_accept = parent_of(self.proc.as_ref(), pid, masters);
             self.clients.push(Client {
                 stream,
-                pid: cred.pid.as_raw_nonzero().get(),
+                pid,
+                parent_at_accept,
                 buf: Zeroizing::new(Vec::with_capacity(MAX_REQUEST)),
                 deadline: now + READ_LIMIT,
             });
@@ -355,8 +440,8 @@ impl AskpassServer {
     }
 
     /// The attempt and question of a complete request, or `None` to close it without a reply.
-    fn admit(&self, request: &[u8], peer_pid: i32) -> Option<(u64, Asked)> {
-        let (version, rest) = split_line(request)?;
+    fn admit(&self, client: &Client) -> Option<(u64, Asked)> {
+        let (version, rest) = split_line(&client.buf)?;
         let (token, prompt) = split_line(rest)?;
         let token = Token::from_hex(token)?;
         let mut found = None;
@@ -366,7 +451,12 @@ impl AskpassServer {
             }
         }
         let reg = found?;
-        if parent_pid(peer_pid)? != reg.master_pid {
+        let parent_now = parent_of(
+            self.proc.as_ref(),
+            client.pid,
+            std::iter::once(reg.master_pid),
+        );
+        if parent_now != Some(reg.master_pid) || client.parent_at_accept != parent_now {
             return None;
         }
         if version != WIRE_VERSION.as_bytes() {
@@ -387,8 +477,33 @@ impl Drop for AskpassServer {
     }
 }
 
-pub(crate) fn same_user(peer: u32, ours: u32) -> bool {
-    peer == ours
+/// `SO_PEERCRED` of `stream` as (pid, uid), read with libc: rustix's `UCred.pid` cannot hold the
+/// pid 0 the kernel reports for a peer in a pid namespace we cannot see.
+fn peer_cred(stream: &UnixStream) -> Option<(i32, u32)> {
+    let mut cred = libc::ucred {
+        pid: 0,
+        uid: u32::MAX,
+        gid: u32::MAX,
+    };
+    let size = std::mem::size_of::<libc::ucred>();
+    let mut len = libc::socklen_t::try_from(size).ok()?;
+    // SAFETY: getsockopt writes at most `len` bytes into `cred`, a plain C struct of that size
+    // that lives for the whole call; the fd is open while `stream` is borrowed.
+    let rc = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            (&raw mut cred).cast(),
+            &mut len,
+        )
+    };
+    (rc == 0 && usize::try_from(len).ok()? == size).then_some((cred.pid, cred.uid))
+}
+
+/// The peer's pid when the peer runs as `ours` and its pid is visible (not 0 or negative).
+pub(crate) fn peer_pid(pid: i32, uid: u32, ours: u32) -> Option<i32> {
+    (uid == ours && pid > 0).then_some(pid)
 }
 
 /// Reads what the client has sent so far without blocking.
@@ -411,12 +526,7 @@ fn split_line(bytes: &[u8]) -> Option<(&[u8], &[u8])> {
     Some((&bytes[..at], &bytes[at + 1..]))
 }
 
-/// The parent pid of `pid` from `/proc/<pid>/stat` (field 4, after the name in parentheses).
-pub(crate) fn parent_pid(pid: i32) -> Option<i32> {
-    let stat = fs::read(format!("/proc/{pid}/stat")).ok()?;
-    parse_stat_ppid(&stat)
-}
-
+/// The parent pid in a `/proc/<pid>/stat` text (field 4, after the name in parentheses).
 pub(crate) fn parse_stat_ppid(stat: &[u8]) -> Option<i32> {
     let close = stat.iter().rposition(|&b| b == b')')?;
     let rest = std::str::from_utf8(&stat[close + 1..]).ok()?;
@@ -424,34 +534,130 @@ pub(crate) fn parse_stat_ppid(stat: &[u8]) -> Option<i32> {
 }
 
 /// The running binary as ssh should start it for askpass (`SSH_ASKPASS`): its resolved absolute
-/// path, after [`check_exe`] for our uid. Call it at start and before each attempt; an error
-/// (the running binary's file is gone, or it or a folder above it is writable by another
-/// account) means saved connections refuse to connect.
+/// path, after [`check_exe`] for our uid and private group. Call it at start and before each
+/// attempt; an error (the running binary's file is gone, or another account could replace it)
+/// means saved connections refuse to connect. A refusal's inner error is an [`ExeRefused`].
 pub fn askpass_exe() -> io::Result<PathBuf> {
     let exe = fs::canonicalize(std::env::current_exe()?)?;
-    check_exe(&exe, rustix::process::getuid().as_raw())?;
+    let uid = rustix::process::getuid().as_raw();
+    let gid = rustix::process::getgid().as_raw();
+    let passwd = fs::read_to_string("/etc/passwd").unwrap_or_default();
+    let group = fs::read_to_string("/etc/group").unwrap_or_default();
+    check_exe(&exe, uid, private_group(uid, gid, &passwd, &group))?;
     Ok(exe)
 }
 
-/// `exe` is a regular file owned by root or `uid` and not group/other-writable, and so is every
-/// folder above it up to `/` (a root-owned sticky folder may be writable by others).
-pub fn check_exe(exe: &Path, uid: u32) -> io::Result<()> {
-    let owner_ok = |m: &fs::Metadata| m.uid() == 0 || m.uid() == uid;
-    let meta = fs::symlink_metadata(exe)?;
-    if !meta.file_type().is_file() || !owner_ok(&meta) || meta.mode() & 0o022 != 0 {
-        return Err(refused("the vr-ide binary is writable by another account"));
+/// Why [`check_exe`] refused a path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExeProblem {
+    /// The binary's path is not a regular file.
+    NotAFile,
+    /// A path above the binary is not a folder.
+    NotAFolder,
+    /// Owned by an account other than root or ours.
+    OtherOwner,
+    /// Writable by a group that is not our own private group.
+    GroupWritable,
+    /// Writable by every account.
+    OtherWritable,
+}
+
+/// A refusal of [`check_exe`]: the path it is about and the problem.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExeRefused {
+    pub path: PathBuf,
+    pub problem: ExeProblem,
+}
+
+impl fmt::Display for ExeRefused {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let p = self.path.display();
+        match self.problem {
+            ExeProblem::NotAFile => write!(f, "{p} is not a regular file"),
+            ExeProblem::NotAFolder => write!(f, "{p} is not a folder"),
+            ExeProblem::OtherOwner => write!(f, "{p} belongs to another account"),
+            ExeProblem::GroupWritable => {
+                write!(f, "{p} is writable by its group; run `chmod g-w {p}`")
+            }
+            ExeProblem::OtherWritable => {
+                write!(f, "{p} is writable by every account; run `chmod go-w {p}`")
+            }
+        }
     }
-    for dir in exe
-        .ancestors()
-        .skip(1)
-        .filter(|d| !d.as_os_str().is_empty())
-    {
-        let m = fs::symlink_metadata(dir)?;
-        let shared_sticky = m.uid() == 0 && m.mode() & 0o1000 != 0;
-        if !m.file_type().is_dir() || !owner_ok(&m) || (m.mode() & 0o022 != 0 && !shared_sticky) {
-            return Err(refused(
-                "a folder above the vr-ide binary is writable by another account",
-            ));
+}
+
+impl std::error::Error for ExeRefused {}
+
+/// `gid` when it is the user's own private group: the `/etc/group` entry with that gid is named
+/// as the user (`uid`'s `/etc/passwd` name) and has no members, and no other `/etc/passwd`
+/// entry has it as primary group. `None` for anything else, also when either text names extra
+/// sources (`+`/`-` lines) that could hold more members.
+pub(crate) fn private_group(uid: u32, gid: u32, passwd: &str, group: &str) -> Option<u32> {
+    fn entries(text: &str) -> Option<Vec<Vec<&str>>> {
+        let mut out = Vec::new();
+        for line in text
+            .lines()
+            .filter(|l| !l.trim().is_empty() && !l.starts_with('#'))
+        {
+            if line.starts_with('+') || line.starts_with('-') {
+                return None;
+            }
+            out.push(line.split(':').collect::<Vec<_>>());
+        }
+        Some(out)
+    }
+    let users = entries(passwd)?;
+    let groups = entries(group)?;
+    let id = |fields: &[&str], i: usize| fields.get(i).and_then(|f| f.parse::<u32>().ok());
+    let name = users.iter().find(|u| id(u, 2) == Some(uid))?[0];
+    let mut same_gid = groups.iter().filter(|g| id(g, 2) == Some(gid));
+    let entry = same_gid.next()?;
+    let members = entry.get(3).map_or("", |m| m.trim());
+    if same_gid.next().is_some() || entry[0] != name || !members.is_empty() {
+        return None;
+    }
+    let shared = users.iter().any(|u| id(u, 3) == Some(gid) && u[0] != name);
+    (!shared).then_some(gid)
+}
+
+/// `exe` is a regular file and every folder above it up to `/` is a folder; each is owned by
+/// root or `uid`, not writable by others (a root-owned sticky folder excepted) and not writable
+/// by a group other than `private_gid` (see [`private_group`]).
+pub fn check_exe(exe: &Path, uid: u32, private_gid: Option<u32>) -> io::Result<()> {
+    let verdict = |m: &fs::Metadata, is_file: bool| -> Option<ExeProblem> {
+        let kind_ok = if is_file {
+            m.file_type().is_file()
+        } else {
+            m.file_type().is_dir()
+        };
+        let shared_sticky = !is_file && m.uid() == 0 && m.mode() & 0o1000 != 0;
+        if !kind_ok {
+            Some(if is_file {
+                ExeProblem::NotAFile
+            } else {
+                ExeProblem::NotAFolder
+            })
+        } else if m.uid() != 0 && m.uid() != uid {
+            Some(ExeProblem::OtherOwner)
+        } else if shared_sticky {
+            None
+        } else if m.mode() & 0o002 != 0 {
+            Some(ExeProblem::OtherWritable)
+        } else if m.mode() & 0o020 != 0 && private_gid != Some(m.gid()) {
+            Some(ExeProblem::GroupWritable)
+        } else {
+            None
+        }
+    };
+    let ancestors = exe.ancestors().filter(|d| !d.as_os_str().is_empty());
+    for (i, path) in ancestors.enumerate() {
+        let m = fs::symlink_metadata(path)?;
+        if let Some(problem) = verdict(&m, i == 0) {
+            let refusal = ExeRefused {
+                path: path.to_owned(),
+                problem,
+            };
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, refusal));
         }
     }
     Ok(())

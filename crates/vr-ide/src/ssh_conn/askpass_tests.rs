@@ -135,11 +135,11 @@ fn a_wrong_or_malformed_token_is_closed_without_a_reply() {
     };
     last_byte_off.replace_range(31..32, flip);
     let cases = [
-        other,
-        last_byte_off,
+        other.to_string(),
+        last_byte_off.to_string(),
         token.hex().to_uppercase(),
         token.hex()[..31].to_owned(),
-        format!("{}0", token.hex()),
+        format!("{}0", token.hex().as_str()),
         String::new(),
     ];
     let clients: Vec<_> = cases
@@ -303,7 +303,7 @@ fn a_request_without_its_two_lines_is_closed() {
     let only_version = send(&server, WIRE_VERSION.as_bytes());
     let no_prompt_line = send(
         &server,
-        format!("{}\n{}", WIRE_VERSION, token.hex()).as_bytes(),
+        format!("{}\n{}", WIRE_VERSION, token.hex().as_str()).as_bytes(),
     );
     assert!(server.poll().is_empty());
     assert_eq!(reply_of(only_version), b"");
@@ -340,13 +340,36 @@ fn tokens_are_random_hex_and_compare_by_value() {
     assert!(!same_token(&a, &b));
     assert_eq!(format!("{a:?}"), "Token(***)");
     assert!(Token::from_hex(b"zz000000000000000000000000000000").is_none());
+    let known = Token::from_hex(b"00ff10a9000000000000000000000000").unwrap();
+    assert_eq!(known.hex().as_str(), "00ff10a9000000000000000000000000");
 }
 
 #[test]
-fn the_uid_check_admits_only_our_uid() {
-    assert!(same_user(1000, 1000));
-    assert!(!same_user(1001, 1000));
-    assert!(!same_user(0, 1000));
+fn tokens_and_their_text_are_zeroized() {
+    fn zeroized_on_drop<T: zeroize::ZeroizeOnDrop>() {}
+    zeroized_on_drop::<Token>();
+    let token = Token::random().unwrap();
+    let _: Zeroizing<String> = token.hex();
+    let req: Zeroizing<Vec<u8>> = askpass_child::request(token.hex().as_bytes(), PROMPT).unwrap();
+    drop(req);
+    let mut slot = std::mem::MaybeUninit::new(Token::from_hex(&[b'f'; 32]).unwrap());
+    // SAFETY: the token is dropped in place once; its bytes are then read as plain bytes from
+    // the still-valid slot, never used as a Token again.
+    let left: [u8; TOKEN_LEN] = unsafe {
+        std::ptr::drop_in_place(slot.as_mut_ptr());
+        std::ptr::read(std::ptr::addr_of!((*slot.as_ptr()).0))
+    };
+    assert_eq!(left, [0u8; TOKEN_LEN], "a dropped token left its bytes");
+}
+
+#[test]
+fn the_peer_check_admits_only_our_uid_and_a_visible_pid() {
+    assert_eq!(peer_pid(42, 1000, 1000), Some(42));
+    assert_eq!(peer_pid(42, 1001, 1000), None);
+    assert_eq!(peer_pid(42, 0, 1000), None);
+    // The kernel reports pid 0 for a peer in a pid namespace we cannot see.
+    assert_eq!(peer_pid(0, 1000, 1000), None);
+    assert_eq!(peer_pid(-1, 1000, 1000), None);
 }
 
 #[test]
@@ -356,7 +379,206 @@ fn the_parent_pid_is_read_after_the_last_parenthesis() {
     assert_eq!(parse_stat_ppid(b"123 (x"), None);
     assert_eq!(parse_stat_ppid(b"123 (x) S"), None);
     let own = rustix::process::getpid().as_raw_nonzero().get();
-    assert_eq!(parent_pid(own), Some(our_parent()));
+    assert_eq!(
+        parent_of(&SystemProc, own, std::iter::empty()),
+        Some(our_parent())
+    );
+}
+
+#[test]
+fn the_children_lists_of_every_task_are_read() {
+    assert_eq!(parse_children(b"12 345 \n"), Some(vec![12, 345]));
+    assert_eq!(parse_children(b""), Some(vec![]));
+    assert_eq!(parse_children(b"12 x"), None);
+    assert_eq!(parse_children(b"0"), None);
+    let mut child = std::process::Command::new("sleep")
+        .arg("30")
+        .spawn()
+        .unwrap();
+    let own = rustix::process::getpid().as_raw_nonzero().get();
+    let pid = i32::try_from(child.id()).unwrap();
+    let listed = SystemProc.children(own);
+    let _ = child.kill();
+    let _ = child.wait();
+    assert!(listed.unwrap().contains(&pid));
+}
+
+/// A `/proc` whose peer stat answers come from `stats` in turn (the last one repeats; `None` =
+/// hidden by `hidepid`) and whose children lists are fixed.
+struct FakeProc {
+    stats: std::sync::Mutex<Vec<Option<i32>>>,
+    children: Vec<(i32, Vec<i32>)>,
+}
+
+impl FakeProc {
+    fn boxed(stats: &[Option<i32>], children: &[(i32, Vec<i32>)]) -> Box<dyn ProcView> {
+        Box::new(FakeProc {
+            stats: std::sync::Mutex::new(stats.iter().rev().copied().collect()),
+            children: children.to_vec(),
+        })
+    }
+}
+
+impl ProcView for FakeProc {
+    fn stat(&self, pid: i32) -> Option<Vec<u8>> {
+        let mut stats = self.stats.lock().unwrap();
+        let ppid = if stats.len() > 1 {
+            stats.pop().unwrap()
+        } else {
+            stats[0]
+        };
+        ppid.map(|p| format!("{pid} (vr-ide) S {p} 1 1 0 -1").into_bytes())
+    }
+
+    fn children(&self, pid: i32) -> Option<Vec<i32>> {
+        self.children
+            .iter()
+            .find(|(p, _)| *p == pid)
+            .map(|(_, c)| c.clone())
+    }
+}
+
+const MASTER: i32 = 4242;
+
+fn faked(proc: Box<dyn ProcView>) -> (tempfile::TempDir, AskpassServer, Token) {
+    let dir = private_dir();
+    let mut server = AskpassServer::start(dir.path()).unwrap();
+    server.set_proc(proc);
+    let token = Token::random().unwrap();
+    server.register(&token, MASTER, 5);
+    (dir, server, token)
+}
+
+#[test]
+fn under_hidepid_a_child_listed_by_the_master_is_admitted() {
+    let own = rustix::process::getpid().as_raw_nonzero().get();
+    let (_dir, mut server, token) = faked(FakeProc::boxed(&[None], &[(MASTER, vec![7, own])]));
+    let c = send(&server, &request_bytes(WIRE_VERSION, &token.hex(), PROMPT));
+    let prompts = server.poll();
+    assert_eq!(prompts.len(), 1);
+    assert_eq!(prompts[0].attempt, 5);
+    drop(prompts);
+    drop(c);
+}
+
+#[test]
+fn under_hidepid_a_peer_the_master_does_not_list_is_closed() {
+    let (_dir, mut server, token) = faked(FakeProc::boxed(&[None], &[(MASTER, vec![7])]));
+    let c = send(&server, &request_bytes(WIRE_VERSION, &token.hex(), PROMPT));
+    assert!(server.poll().is_empty());
+    assert_eq!(reply_of(c), b"");
+    // No children list at all (kernel without it): closed too.
+    let (_dir, mut server, token) = faked(FakeProc::boxed(&[None], &[]));
+    let c = send(&server, &request_bytes(WIRE_VERSION, &token.hex(), PROMPT));
+    assert!(server.poll().is_empty());
+    assert_eq!(reply_of(c), b"");
+}
+
+#[test]
+fn a_peer_whose_parent_changes_after_accept_is_closed() {
+    // pid reuse: at accept the pid's parent is another process; when the request is complete
+    // the same pid is a child of the master.
+    let (_dir, mut server, token) = faked(FakeProc::boxed(&[Some(999), Some(MASTER)], &[]));
+    let c = send(&server, &request_bytes(WIRE_VERSION, &token.hex(), PROMPT));
+    assert!(server.poll().is_empty());
+    assert_eq!(reply_of(c), b"");
+    // The master's child at accept and at admit is admitted.
+    let (_dir, mut server, token) = faked(FakeProc::boxed(&[Some(MASTER)], &[]));
+    let c = send(&server, &request_bytes(WIRE_VERSION, &token.hex(), PROMPT));
+    assert_eq!(server.poll().len(), 1);
+    drop(c);
+}
+
+#[test]
+fn a_private_group_is_the_users_own_memberless_group() {
+    let passwd =
+        "root:x:0:0::/root:/bin/sh\nu:x:1000:1000::/home/u:/bin/sh\nw:x:1001:1001::/w:/bin/sh\n";
+    let group = "root:x:0:\nu:x:1000:\nw:x:1001:\nusers:x:100:u,w\n";
+    assert_eq!(private_group(1000, 1000, passwd, group), Some(1000));
+    // A shared group, a group with members, another name, a missing entry, a second account
+    // with the gid as primary group, extra sources.
+    assert_eq!(private_group(1000, 100, passwd, group), None);
+    assert_eq!(private_group(1000, 1000, passwd, "u:x:1000:w\n"), None);
+    assert_eq!(private_group(1000, 1000, passwd, "staff:x:1000:\n"), None);
+    assert_eq!(private_group(1000, 1000, passwd, "w:x:1001:\n"), None);
+    let shared = format!("{passwd}x:x:1002:1000::/x:/bin/sh\n");
+    assert_eq!(private_group(1000, 1000, &shared, group), None);
+    assert_eq!(
+        private_group(1000, 1000, passwd, &format!("{group}+\n")),
+        None
+    );
+    assert_eq!(
+        private_group(1000, 1000, &format!("{passwd}+::::::\n"), group),
+        None
+    );
+    assert_eq!(private_group(2000, 1000, passwd, group), None);
+    assert_eq!(
+        private_group(1000, 1000, passwd, "u:x:1000:\nu2:x:1000:\n"),
+        None
+    );
+}
+
+#[test]
+fn a_folder_and_binary_writable_only_by_the_private_group_are_accepted() {
+    let uid = rustix::process::getuid().as_raw();
+    let dir = private_dir();
+    let base = fs::canonicalize(dir.path()).unwrap();
+    let bin = base.join("bin");
+    let exe = bin.join("vr-ide");
+    fs::create_dir(&bin).unwrap();
+    fs::write(&exe, b"#!").unwrap();
+    fs::set_permissions(&bin, fs::Permissions::from_mode(0o775)).unwrap();
+    fs::set_permissions(&exe, fs::Permissions::from_mode(0o775)).unwrap();
+    let gid = fs::metadata(&bin).unwrap().gid();
+    assert_eq!(fs::metadata(&exe).unwrap().gid(), gid);
+    check_exe(&exe, uid, Some(gid)).unwrap();
+
+    let refusal = |private: Option<u32>| -> ExeRefused {
+        let err = check_exe(&exe, uid, private).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        err.into_inner()
+            .unwrap()
+            .downcast_ref::<ExeRefused>()
+            .unwrap()
+            .clone()
+    };
+    // The same modes with a shared group (not the private one) or no private group: the
+    // binary is named first, then the folder once the binary is fixed.
+    for private in [None, Some(gid.wrapping_add(1))] {
+        let r = refusal(private);
+        assert_eq!(
+            (r.path.as_path(), r.problem),
+            (exe.as_path(), ExeProblem::GroupWritable)
+        );
+        assert_eq!(
+            r.to_string(),
+            format!(
+                "{0} is writable by its group; run `chmod g-w {0}`",
+                exe.display()
+            )
+        );
+    }
+    fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
+    let r = refusal(None);
+    assert_eq!(
+        (r.path.as_path(), r.problem),
+        (bin.as_path(), ExeProblem::GroupWritable)
+    );
+    assert!(
+        r.to_string()
+            .ends_with(&format!("run `chmod g-w {}`", bin.display()))
+    );
+    // Write for every account is refused even for the private group.
+    fs::set_permissions(&bin, fs::Permissions::from_mode(0o777)).unwrap();
+    let r = refusal(Some(gid));
+    assert_eq!(
+        (r.path.as_path(), r.problem),
+        (bin.as_path(), ExeProblem::OtherWritable)
+    );
+    assert!(
+        r.to_string()
+            .ends_with(&format!("run `chmod go-w {}`", bin.display()))
+    );
 }
 
 #[test]
@@ -372,7 +594,7 @@ fn the_master_env_has_exactly_the_four_askpass_variables() {
     assert_eq!(env[0].1, "/opt/vr-ide/bin/vr-ide");
     assert_eq!(env[1].1, "force");
     assert_eq!(env[2].1, server.socket_path().as_os_str());
-    assert_eq!(env[3].1, OsString::from(token.hex()));
+    assert_eq!(env[3].1, OsString::from(token.hex().as_str()));
 }
 
 #[test]
@@ -401,7 +623,7 @@ fn the_child_prints_only_a_y_reply() {
 fn the_child_request_is_bounded_by_8_kib() {
     let token = Token::random().unwrap().hex();
     let req = askpass_child::request(token.as_bytes(), PROMPT).unwrap();
-    assert_eq!(req, request_bytes(WIRE_VERSION, &token, PROMPT));
+    assert_eq!(*req, request_bytes(WIRE_VERSION, &token, PROMPT));
     let room = MAX_REQUEST - request_bytes(WIRE_VERSION, &token, b"").len();
     assert!(askpass_child::request(token.as_bytes(), &vec![b'p'; room]).is_some());
     assert!(askpass_child::request(token.as_bytes(), &vec![b'p'; room + 1]).is_none());
@@ -418,42 +640,51 @@ fn the_askpass_exe_refuses_files_and_folders_others_can_write() {
     fs::write(&exe, b"#!").unwrap();
     fs::set_permissions(base.join("bin"), fs::Permissions::from_mode(0o755)).unwrap();
     fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
-    check_exe(&exe, uid).unwrap();
+    check_exe(&exe, uid, None).unwrap();
 
     fs::set_permissions(&exe, fs::Permissions::from_mode(0o775)).unwrap();
     assert_eq!(
-        check_exe(&exe, uid).unwrap_err().kind(),
+        check_exe(&exe, uid, None).unwrap_err().kind(),
         io::ErrorKind::PermissionDenied
     );
     fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
 
     fs::set_permissions(base.join("bin"), fs::Permissions::from_mode(0o777)).unwrap();
-    assert!(check_exe(&exe, uid).is_err(), "a parent writable by others");
+    assert!(
+        check_exe(&exe, uid, None).is_err(),
+        "a parent writable by others"
+    );
     fs::set_permissions(base.join("bin"), fs::Permissions::from_mode(0o1777)).unwrap();
     assert!(
-        check_exe(&exe, uid).is_err(),
+        check_exe(&exe, uid, None).is_err(),
         "a sticky folder counts only when root owns it"
     );
     fs::set_permissions(base.join("bin"), fs::Permissions::from_mode(0o755)).unwrap();
 
     assert!(
-        check_exe(&exe, uid + 1).is_err(),
+        check_exe(&exe, uid + 1, None).is_err(),
         "owned by another account"
     );
     assert!(
-        check_exe(&base.join("bin"), uid).is_err(),
+        check_exe(&base.join("bin"), uid, None).is_err(),
         "not a regular file"
     );
     let link = base.join("link");
     std::os::unix::fs::symlink(&exe, &link).unwrap();
     assert!(
-        check_exe(&link, uid).is_err(),
+        check_exe(&link, uid, None).is_err(),
         "a link, not the resolved file"
     );
-    // The running test binary: askpass_exe gives its resolved path exactly when check_exe
-    // accepts it (a build under a group-writable folder is refused).
+    // The running test binary: askpass_exe gives its resolved path exactly when check_exe with
+    // the same account data accepts it.
     let running = fs::canonicalize(std::env::current_exe().unwrap()).unwrap();
-    match check_exe(&running, uid) {
+    let private = private_group(
+        uid,
+        rustix::process::getgid().as_raw(),
+        &fs::read_to_string("/etc/passwd").unwrap_or_default(),
+        &fs::read_to_string("/etc/group").unwrap_or_default(),
+    );
+    match check_exe(&running, uid, private) {
         Ok(()) => assert_eq!(askpass_exe().unwrap(), running),
         Err(e) => assert_eq!(askpass_exe().unwrap_err().kind(), e.kind()),
     }
