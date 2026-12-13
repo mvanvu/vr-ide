@@ -275,8 +275,8 @@ pub fn handle_mouse(app: &mut App, ev: &MouseEvent, now: Instant) -> Outcome {
 const GUARD_REDRAW: Duration = Duration::from_millis(250);
 
 /// One pass of the loop: a dialog whose timeout is due answers by itself (an SSH host-key
-/// dialog as Cancel with its notice), a guarded button is redrawn when its guard ends, and a
-/// waiting SSH dialog opens once no dialog is open.
+/// dialog as Cancel with its notice, open or waiting), a guarded button is redrawn when its
+/// guard ends, and a waiting SSH dialog opens once no dialog is open.
 pub fn tick(app: &mut App, now: Instant) {
     if let Some(d) = app.dialog.as_mut() {
         if let DialogWidget::Confirm(c) = &d.widget
@@ -297,6 +297,7 @@ pub fn tick(app: &mut App, now: Instant) {
             }
         }
     }
+    super::ssh_dialogs::tick_waiting(app, now);
     super::ssh_dialogs::open_waiting(app, now);
 }
 

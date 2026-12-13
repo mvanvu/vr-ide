@@ -249,8 +249,8 @@ fn forget_in_use_notice_names_both_reasons() {
     );
     assert_eq!(
         tf(Lang::Vi, "ssh_conn.rm_helper_in_use", &a),
-        "bob@h: vẫn còn một vr-server đang chạy ở đó: một vr-ide khác, hoặc chương trình trợ \
-         giúp của nơi này vẫn đang tắt; chương trình trợ giúp được giữ nguyên ở /opt/h"
+        "bob@h: vẫn còn một vr-server đang chạy ở đó: một vr-ide khác, hoặc trình trợ giúp \
+         của nơi này vẫn đang tắt; trình trợ giúp được giữ nguyên ở /opt/h"
     );
 }
 

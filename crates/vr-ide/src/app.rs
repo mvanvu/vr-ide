@@ -1553,8 +1553,9 @@ impl App {
 
     // ---- dialogs -----------------------------------------------------------------------
 
-    /// Opens a modal dialog; it replaces any open one and closes the palette.
+    /// Opens a modal dialog; it replaces any open one (an SSH dialog waits) and closes the palette.
     pub fn open_dialog(&mut self, widget: DialogWidget, action: DialogAction) {
+        commands::ssh_dialogs::hold(self);
         commands::palette::close(self);
         self.explorer.menu = None;
         self.dialog = Some(Dialog { widget, action });

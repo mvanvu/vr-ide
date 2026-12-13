@@ -4,7 +4,9 @@
 //! never run anything. Each answer waits in [`State`] until the connection owner takes it with
 //! [`take_answers`]. One SSH dialog per connection is open or waiting at a time: a newer one
 //! replaces the older, which answers Cancel. An SSH dialog that arrives while another dialog is
-//! open waits and opens from [`super::dialog::tick`] once the screen is free.
+//! open waits and opens from [`super::dialog::tick`] once the screen is free; one that is open
+//! when another dialog opens goes back to the waiting queue ([`hold`]). Waiting dialogs age like
+//! open ones, and [`withdraw`] closes the dialog of an attempt that ended.
 
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
@@ -12,7 +14,7 @@ use std::time::{Duration, Instant};
 use ratatui::text::Span;
 
 use super::dialog::DialogAction;
-use crate::app::{App, NoticeLevel};
+use crate::app::{App, Dialog, NoticeLevel};
 use crate::i18n::{self, Lang};
 use crate::ssh_conn::model::{
     AskWhy, AuthKind, ConnId, Fail, NoticeKind, Rejected, SavedConnection, Secret, SecretKind,
@@ -263,8 +265,8 @@ fn show(app: &mut App, widget: DialogWidget, ask: SshAsk) {
     }
 }
 
-/// Opens the oldest waiting SSH dialog when no dialog is open. A guarded dialog's guard starts
-/// now; its timeout still counts from the ask.
+/// Opens the oldest waiting SSH dialog when no dialog is open. A guarded dialog starts on its
+/// start button again ([Cancel]) and its guard starts now; its timeout still counts from the ask.
 pub fn open_waiting(app: &mut App, now: Instant) {
     if app.dialog.is_some() {
         return;
@@ -274,13 +276,63 @@ pub fn open_waiting(app: &mut App, now: Instant) {
     };
     let widget = match w.widget {
         DialogWidget::Confirm(d) if d.guard.is_some() => {
-            let accept = d.guard.map_or(0, |g| g.accept);
-            let start = d.selected;
-            DialogWidget::Confirm(d.guarded(accept, HOST_KEY_GUARD, now).starting_on(start))
+            let (accept, start) = d.guard.map_or((0, d.selected), |g| (g.accept, g.start()));
+            DialogWidget::Confirm(d.starting_on(start).guarded(accept, HOST_KEY_GUARD, now))
         }
         other => other,
     };
     app.open_dialog(widget, DialogAction::Ssh(w.ask));
+}
+
+/// Called by `App::open_dialog` before another dialog takes the screen: an open SSH dialog goes
+/// to the front of the waiting queue with its answer path and timeout, so it is never lost.
+pub fn hold(app: &mut App) {
+    if open_ask(app).is_none() {
+        return;
+    }
+    if let Some(Dialog {
+        widget,
+        action: DialogAction::Ssh(ask),
+    }) = app.dialog.take()
+    {
+        app.ssh.dialogs.waiting.push_front(Waiting { widget, ask });
+    }
+}
+
+/// Ages the waiting SSH dialogs like open ones: one whose timeout is due goes away with the
+/// timeout's answer ([`timed_out`]: S4 gives Cancel and the `hk_timeout` notice).
+pub fn tick_waiting(app: &mut App, now: Instant) {
+    let mut due = Vec::new();
+    app.ssh.dialogs.waiting.retain_mut(|w| {
+        let pending = w.widget.tick(now) == Outcome::Pending;
+        if !pending {
+            due.push(w.ask.clone());
+        }
+        pending
+    });
+    for ask in due {
+        timed_out(app, ask);
+    }
+}
+
+/// Closes the host-key or secret dialog of `attempt` of `id`, open or waiting, without an
+/// answer: the attempt ended (ssh exited, its deadline passed, a disconnect), so nothing waits
+/// for one. A typed secret goes away with the widget (zeroized on drop). True when one closed.
+pub fn withdraw(app: &mut App, id: ConnId, attempt: u64) -> bool {
+    let of = |a: &SshAsk| {
+        matches!(*a,
+            SshAsk::HostKey { id: i, attempt: n, .. } | SshAsk::Secret { id: i, attempt: n }
+                if i == id && n == attempt)
+    };
+    let mut closed = false;
+    if open_ask(app).is_some_and(of) {
+        app.dialog = None;
+        app.dirty = true;
+        closed = true;
+    }
+    let before = app.ssh.dialogs.waiting.len();
+    app.ssh.dialogs.waiting.retain(|w| !of(&w.ask));
+    closed || app.ssh.dialogs.waiting.len() != before
 }
 
 // ---- S4 unknown host key ---------------------------------------------------------------
@@ -359,7 +411,7 @@ pub fn ask_host_key(
     .starting_on(1)
     .guarded(0, HOST_KEY_GUARD, now)
     .timing_out(HOST_KEY_TIMEOUT, Outcome::Cancelled, now);
-    d.note = Some(app.t("ssh_conn.hk_keys").to_string());
+    d.footer = Some(app.t("ssh_conn.hk_keys").to_string());
     show(
         app,
         DialogWidget::Confirm(d),
@@ -516,10 +568,18 @@ pub fn show_details(app: &mut App, conn: &SavedConnection, fail: &Fail, details:
     } else {
         vec![app.t("ssh_conn.close")]
     };
-    let mut d = ConfirmDialog::new(title, body, &buttons).starting_on(buttons.len() - 1);
-    d.note = details
+    let said = details
         .and_then(ssh_said)
         .map(|s| app.tf("ssh_conn.ssh_said", &[("text", &s)]));
+    // A blank row before the dim `ssh said:` line (S5).
+    let body = if said.is_some() {
+        format!("{body}\n")
+    } else {
+        body
+    };
+    let mut d = ConfirmDialog::new(title, body, &buttons).starting_on(buttons.len() - 1);
+    d.note = said;
+    d.note_dim = true;
     show(
         app,
         DialogWidget::Confirm(d),
@@ -867,10 +927,36 @@ pub fn timed_out(app: &mut App, ask: SshAsk) {
 
 // ---- S10 notices -----------------------------------------------------------------------
 
-/// The level and full text of a notice about `conn`.
+/// Cells of a name, a host and a keyring error in a notice: with them the longest notice fits
+/// the three notice rows at 60 columns in every language (S10).
+const NOTICE_NAME_CELLS: usize = 24;
+const NOTICE_HOST_CELLS: usize = 24;
+const NOTICE_ERROR_CELLS: usize = 24;
+
+/// The start of `text` within `cells` cells; a cut ends in `…`.
+fn keep_start(text: &str, cells: usize) -> String {
+    if Span::raw(text).width() <= cells {
+        return text.to_string();
+    }
+    let mut out = String::new();
+    let mut used = 1;
+    for c in text.chars() {
+        let w = Span::raw(c.to_string()).width();
+        if used + w > cells {
+            break;
+        }
+        used += w;
+        out.push(c);
+    }
+    out.push('…');
+    out
+}
+
+/// The level and full text of a notice about `conn`; the name, host and error are cut to fit
+/// the notice rows.
 pub fn note_text(lang: Lang, note: &Note, conn: &SavedConnection) -> (NoticeLevel, String) {
-    let name = sanitize(&conn.name);
-    let host = sanitize(&conn.host);
+    let name = keep_start(&sanitize(&conn.name), NOTICE_NAME_CELLS);
+    let host = keep_start(&sanitize(&conn.host), NOTICE_HOST_CELLS);
     let n: [(&str, &dyn std::fmt::Display); 1] = [("name", &name)];
     let nh: [(&str, &dyn std::fmt::Display); 2] = [("name", &name), ("host", &host)];
     let secret_kind = if conn.has_passphrase {
@@ -950,7 +1036,7 @@ pub fn note_text(lang: Lang, note: &Note, conn: &SavedConnection) -> (NoticeLeve
             let secret = secret_word(lang, secret_kind);
             let text = match error {
                 Some(e) => {
-                    let e = sanitize(e);
+                    let e = keep_start(&sanitize(e), NOTICE_ERROR_CELLS);
                     let a: [(&str, &dyn std::fmt::Display); 3] =
                         [("name", &name), ("secret", &secret), ("error", &e)];
                     i18n::tf(lang, "ssh_conn.rm_secret_failed", &a)

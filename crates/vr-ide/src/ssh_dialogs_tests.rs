@@ -19,7 +19,7 @@ use crate::ssh_conn::model::{
     AskWhy, AuthKind, ConnId, Fail, NoticeKind, Rejected, SavedConnection, SecretKind,
 };
 use crate::theme::Theme;
-use crate::ui::dialog::{DialogWidget, wrap};
+use crate::ui::dialog::DialogWidget;
 
 const FP: &str = "SHA256:Xk3fV0mQ0c3m5kq1Y7m3Gq6S2V0d8b1Y5H4kR9wQe2A";
 
@@ -319,6 +319,189 @@ fn an_ssh_dialog_waits_behind_another_dialog_and_its_guard_starts_when_shown() {
     assert_eq!(one_host_key_answer(&mut fx), (c.id, 5, false));
 }
 
+/// Esc on the open non-SSH dialog, then one loop pass at `at`.
+fn close_other_and_tick(fx: &mut Fx, at: Instant) {
+    assert!(fx.ask().is_none(), "the other dialog is on top");
+    fx.key_at(KeyCode::Esc, at);
+    assert!(fx.app.dialog.is_none());
+    crate::commands::dialog::tick(&mut fx.app, at);
+}
+
+fn other_dialog(fx: &mut Fx) {
+    fx.app.open_dialog(
+        DialogWidget::Confirm(crate::ui::dialog::ConfirmDialog::new("Other", "x", &["OK"])),
+        DialogAction::GotoLine,
+    );
+}
+
+#[test]
+fn another_dialog_over_the_host_key_dialog_holds_it_and_it_comes_back_with_its_timeout() {
+    let mut fx = Fx::new();
+    let c = conn(1);
+    let t0 = host_key(&mut fx, &c, 6);
+    fx.key_at(KeyCode::Left, t0 + Duration::from_millis(700));
+    assert_eq!(fx.confirm().selected, 0, "focus on [Accept]");
+    // A deferred file job asks its own question (place_jobs opens it with App::open_dialog).
+    other_dialog(&mut fx);
+    assert!(ssh_dialogs::is_asking(&fx.app, c.id), "S4 waits");
+    assert!(fx.answers().is_empty(), "no answer while it waits");
+    let back = t0 + Duration::from_secs(30);
+    close_other_and_tick(&mut fx, back);
+    assert!(matches!(fx.ask(), Some(SshAsk::HostKey { attempt: 6, .. })));
+    assert_eq!(fx.confirm().selected, 1, "back on [Cancel]");
+    fx.key_at(KeyCode::Left, back + Duration::from_millis(100));
+    assert_eq!(
+        fx.confirm().selected,
+        1,
+        "the guard restarted when it came back"
+    );
+    fx.app.tick(t0 + Duration::from_secs(119));
+    assert!(fx.ask().is_some() && fx.answers().is_empty());
+    fx.app.tick(t0 + Duration::from_secs(121));
+    assert!(fx.app.dialog.is_none());
+    assert_eq!(one_host_key_answer(&mut fx), (c.id, 6, false));
+    let (_, notice) = fx.last_notice().unwrap();
+    assert_eq!(
+        notice,
+        "web-prod: no answer about the host key in 2 minutes; nothing was saved"
+    );
+}
+
+#[test]
+fn another_dialog_over_the_secret_dialog_holds_it_with_what_was_typed() {
+    let mut fx = Fx::new();
+    let c = conn(1);
+    ssh_dialogs::ask_secret(&mut fx.app, &c, 8, SecretKind::Password, AskWhy::Run);
+    let t = Instant::now();
+    fx.key_at(KeyCode::Char('p'), t);
+    other_dialog(&mut fx);
+    assert!(ssh_dialogs::is_asking(&fx.app, c.id));
+    close_other_and_tick(&mut fx, t);
+    assert!(matches!(fx.ask(), Some(SshAsk::Secret { attempt: 8, .. })));
+    fx.key_at(KeyCode::Enter, t);
+    let a = fx.answers();
+    assert!(
+        matches!(
+            &a[..],
+            [Answer::Secret {
+                attempt: 8,
+                secret: Some(_),
+                ..
+            }]
+        ),
+        "{a:?}"
+    );
+}
+
+#[test]
+fn a_waiting_host_key_dialog_ages_and_times_out_behind_another_dialog() {
+    let mut fx = Fx::new();
+    other_dialog(&mut fx);
+    let c = conn(1);
+    let t0 = host_key(&mut fx, &c, 5);
+    fx.app.tick(t0 + Duration::from_secs(119));
+    assert!(ssh_dialogs::is_asking(&fx.app, c.id));
+    assert!(fx.answers().is_empty());
+    fx.app.tick(t0 + Duration::from_secs(121));
+    assert!(
+        !ssh_dialogs::is_asking(&fx.app, c.id),
+        "gone at its timeout"
+    );
+    assert_eq!(one_host_key_answer(&mut fx), (c.id, 5, false));
+    let (_, notice) = fx.last_notice().unwrap();
+    assert!(notice.contains("no answer about the host key in 2 minutes"));
+    assert!(fx.app.dialog.is_some(), "the other dialog stays");
+    close_other_and_tick(&mut fx, t0 + Duration::from_secs(122));
+    assert!(fx.app.dialog.is_none(), "nothing opens for the ended ask");
+}
+
+#[test]
+fn withdraw_closes_the_ask_of_that_attempt_open_or_waiting_without_an_answer() {
+    let mut fx = Fx::new();
+    let (a, b) = (conn(1), conn(2));
+    host_key(&mut fx, &a, 1);
+    ssh_dialogs::ask_secret(&mut fx.app, &b, 3, SecretKind::Password, AskWhy::Run);
+    assert!(ssh_dialogs::is_asking(&fx.app, b.id), "the secret waits");
+    assert!(
+        !ssh_dialogs::withdraw(&mut fx.app, a.id, 2),
+        "another attempt"
+    );
+    assert!(
+        !ssh_dialogs::withdraw(&mut fx.app, b.id, 1),
+        "another attempt"
+    );
+    assert!(fx.ask().is_some());
+    assert!(ssh_dialogs::withdraw(&mut fx.app, a.id, 1));
+    assert!(fx.app.dialog.is_none());
+    assert!(ssh_dialogs::withdraw(&mut fx.app, b.id, 3));
+    assert!(!ssh_dialogs::is_asking(&fx.app, b.id));
+    crate::commands::dialog::tick(&mut fx.app, Instant::now());
+    assert!(fx.app.dialog.is_none(), "nothing left to open");
+    assert!(fx.answers().is_empty(), "a withdrawn ask answers nothing");
+    // Only host-key and secret asks belong to an attempt.
+    ssh_dialogs::show_details(&mut fx.app, &a, &Fail::NoKeyring, None);
+    assert!(!ssh_dialogs::withdraw(&mut fx.app, a.id, 1));
+    assert!(fx.ask().is_some());
+}
+
+#[test]
+fn host_key_hint_is_the_dim_row_under_the_buttons() {
+    for mut fx in [Fx::new(), Fx::vi()] {
+        let t0 = host_key(&mut fx, &conn(1), 1);
+        let screen = fx.draw(80, 24, t0);
+        let lang = fx.app.lang();
+        let row_of = |s: &str| screen.iter().position(|r| r.contains(s));
+        let accept = format!("[{}]", text(lang, "ssh_conn.hk_accept"));
+        let buttons = row_of(&accept).expect("buttons");
+        let hint: String = text(lang, "ssh_conn.hk_keys").chars().take(12).collect();
+        assert_eq!(
+            row_of(&hint),
+            Some(buttons + 1),
+            "{lang:?}\n{}",
+            screen.join("\n")
+        );
+        assert!(!screen.concat().contains("↑↓"), "{lang:?} fits 80x24");
+    }
+}
+
+#[test]
+fn ssh_said_follows_a_blank_row_in_the_dim_colour() {
+    for mut fx in [Fx::new(), Fx::vi()] {
+        let fail = Fail::HostKeyChanged {
+            hint: "ssh-keygen -R host.example".into(),
+        };
+        ssh_dialogs::show_details(&mut fx.app, &conn(1), &fail, Some("@@@ WARNING"));
+        let mut t = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        let lang = fx.app.lang();
+        let d = fx.app.dialog.as_mut().unwrap();
+        t.draw(|f| {
+            d.widget
+                .render_at(f, f.area(), &Theme::dark(), lang, Instant::now())
+        })
+        .unwrap();
+        let b = t.backend().buffer();
+        let rows: Vec<String> = (0..b.area.height)
+            .map(|y| (0..b.area.width).map(|x| b[(x, y)].symbol()).collect())
+            .collect();
+        let label = text(lang, "ssh_conn.ssh_said");
+        let label = &label[..label.find('{').unwrap()];
+        let y = rows
+            .iter()
+            .position(|r| r.contains(label))
+            .expect("ssh said shown");
+        assert!(
+            rows[y - 1].contains("│ ")
+                && rows[y - 1]
+                    .trim_matches(|c| c == ' ' || c == '│')
+                    .is_empty()
+        );
+        assert!(rows[y - 2].contains("ssh-keygen -R host.example"));
+        let x = rows[y][..rows[y].find(label).unwrap()].chars().count() as u16;
+        assert_eq!(b[(x, y as u16)].style().fg, Theme::dark().dim.fg);
+        assert!(!rows.concat().contains("↑↓"), "{lang:?} fits 80x24");
+    }
+}
+
 // ---- S5 ----------------------------------------------------------------------------------
 
 #[test]
@@ -368,8 +551,8 @@ fn host_key_changed_details_has_no_accept_and_copies_the_checked_command() {
     let msg = fx.message();
     assert!(msg.contains("The host key of host.example is not the one saved"));
     assert!(
-        msg.ends_with("\n  ssh-keygen -R '[alias.example]:2200'"),
-        "{msg}"
+        msg.ends_with("\n  ssh-keygen -R '[alias.example]:2200'\n"),
+        "a blank row before ssh said: {msg}"
     );
     assert_eq!(
         fx.confirm().note.as_deref(),
@@ -825,18 +1008,65 @@ fn the_notices_read_as_the_spec_says() {
 }
 
 #[test]
-fn every_notice_fits_the_notice_rows_at_80_columns_in_both_languages() {
+fn every_notice_fits_the_notice_rows_at_60_and_80_columns_in_both_languages() {
     let mut c = conn(1);
-    c.name = "a-name-of-thirty-two-characters!".into();
-    c.host = "a-long-host-name.of.some.example".into();
-    for lang in [Lang::En, Lang::Vi] {
-        for note in every_note() {
-            let (_, t) = ssh_dialogs::note_text(lang, &note, &c);
-            assert!(!t.contains('{'), "{lang:?} {note:?}: {t}");
-            let rows = wrap(&t, 80).len();
-            assert!(rows <= 3, "{lang:?} {note:?}: {rows} rows: {t}");
+    // The longest name the store keeps, a long host and a long keyring error.
+    c.name = "n".repeat(crate::ssh_conn::store::NAME_MAX);
+    c.host = format!("{}.example", "h".repeat(200));
+    let long_error = "org.freedesktop.Secret.Error.IsLocked: the collection is locked".repeat(3);
+    let mut failed = Vec::new();
+    for mut fx in [Fx::new(), Fx::vi()] {
+        let lang = fx.app.lang();
+        let mut notes = every_note();
+        notes.push(Note::SecretNotDeleted {
+            error: Some(long_error.clone()),
+        });
+        for note in notes {
+            for cols in [60u16, 80] {
+                fx.app.notices.clear();
+                ssh_dialogs::notice(&mut fx.app, note.clone(), &c);
+                let text = crate::ui::status_bar::notice_text(&fx.app).unwrap();
+                assert!(!text.contains('{'), "{lang:?} {note:?}: {text}");
+                // Drawn on four rows: the fourth stays empty when the text fits the three
+                // notice rows (the bottom line's own wrap and its `(Esc)` hint included).
+                let area = ratatui::layout::Rect::new(0, 0, cols, 4);
+                let mut buf = ratatui::buffer::Buffer::empty(area);
+                crate::ui::status_bar::render_notice(&mut buf, area, &fx.app, &Theme::dark());
+                let rows: Vec<String> = (0..4)
+                    .map(|y| (0..cols).map(|x| buf[(x, y)].symbol()).collect())
+                    .collect();
+                if !rows[3].trim().is_empty() {
+                    failed.push(format!("{lang:?} {cols} {note:?}:\n{}", rows.join("\n")));
+                }
+            }
         }
     }
+    assert!(failed.is_empty(), "{}", failed.join("\n\n"));
+}
+
+#[test]
+fn a_notice_cuts_a_long_name_host_or_error_with_an_ellipsis() {
+    let mut c = conn(1);
+    c.name = "n".repeat(40);
+    c.host = "h".repeat(40);
+    let (_, t) = ssh_dialogs::note_text(Lang::En, &Note::HostKeyChanged, &c);
+    let cut = |ch: &str| format!("{}…", ch.repeat(23));
+    assert_eq!(
+        t,
+        format!(
+            "{}: the host key of {} changed; not connected (Details in its explorer menu)",
+            cut("n"),
+            cut("h")
+        )
+    );
+    let (_, t) = ssh_dialogs::note_text(
+        Lang::En,
+        &Note::SecretNotDeleted {
+            error: Some("e".repeat(30)),
+        },
+        &conn(1),
+    );
+    assert!(t.contains(&format!("({})", cut("e"))), "{t}");
 }
 
 #[test]
