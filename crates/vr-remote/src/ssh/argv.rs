@@ -29,9 +29,27 @@ pub struct SshEndpoint {
     pub cwd: PathBuf,
 }
 
+/// Variables that hand ssh an askpass program or its connection to vr-ide. Only the headless
+/// master gets them (`ssh::master`); every other ssh child has them removed.
+pub const ASKPASS_ENV: [&str; 4] = [
+    "SSH_ASKPASS",
+    "SSH_ASKPASS_REQUIRE",
+    "VR_IDE_ASKPASS_SOCK",
+    "VR_IDE_ASKPASS_TOKEN",
+];
+
+/// `StrictHostKeyChecking` values a login argv may carry: each one keeps or tightens ssh's own
+/// host key check, none turns it off.
+pub const HOST_KEY_WORDS: [&str; 3] = [
+    "StrictHostKeyChecking=yes",
+    "StrictHostKeyChecking=accept-new",
+    "StrictHostKeyChecking=ask",
+];
+
 /// Option words vr-remote never passes, alone or as the start of an `-o` value (SEC-R25).
-/// `-N` is allowed only in the login argv, where it is the master's own mechanics.
-pub const FORBIDDEN: [&str; 15] = [
+/// `-N` is allowed only in the login argv, where it is the master's own mechanics, and so are
+/// the [`HOST_KEY_WORDS`].
+pub const FORBIDDEN: [&str; 17] = [
     "-A",
     "-X",
     "-Y",
@@ -47,6 +65,8 @@ pub const FORBIDDEN: [&str; 15] = [
     "PermitLocalCommand",
     "ProxyCommand",
     "LocalCommand",
+    "GlobalKnownHostsFile",
+    "UpdateHostKeys",
 ];
 
 /// The first absolute PATH entry holding an executable `ssh`.
@@ -70,7 +90,8 @@ pub fn clean_path(path_env: &OsStr) -> OsString {
 
 impl SshEndpoint {
     /// The ssh child for `args`: argv only (no local shell), cwd the state folder, the cleaned
-    /// PATH, the listed variables removed. Standard streams are left to the caller.
+    /// PATH, the listed variables and the [`ASKPASS_ENV`] ones removed. Standard streams are
+    /// left to the caller.
     pub fn command(&self, args: &[OsString]) -> Command {
         let mut cmd = Command::new(&self.ssh);
         cmd.args(args)
@@ -79,20 +100,23 @@ impl SshEndpoint {
         for name in &self.env_remove {
             cmd.env_remove(name);
         }
+        for name in ASKPASS_ENV {
+            cmd.env_remove(name);
+        }
         cmd
     }
 
-    fn target_words(&self) -> impl Iterator<Item = OsString> + '_ {
+    pub(crate) fn target_words(&self) -> impl Iterator<Item = OsString> + '_ {
         self.target.iter().cloned()
     }
 }
 
-fn opt(v: &mut Vec<OsString>, value: impl Into<OsString>) {
+pub(crate) fn opt(v: &mut Vec<OsString>, value: impl Into<OsString>) {
     v.push("-o".into());
     v.push(value.into());
 }
 
-fn control_path_value(p: &Path) -> OsString {
+pub(crate) fn control_path_value(p: &Path) -> OsString {
     let mut s = OsString::from("ControlPath=");
     s.push(p);
     s
@@ -141,22 +165,29 @@ pub(crate) fn control(cm: &ControlMaster, ep: &SshEndpoint, op: &str) -> Vec<OsS
     v
 }
 
-/// `-G <target>`: the user's effective configuration, printed locally without connecting.
+/// `-G -N <target>`: the user's effective configuration, printed locally without connecting.
+/// `-N` is there because a config with `ForkAfterAuthentication yes` makes `ssh -G` without a
+/// command fail.
 pub(crate) fn config(ep: &SshEndpoint) -> Vec<OsString> {
-    let mut v: Vec<OsString> = vec!["-G".into()];
+    let mut v: Vec<OsString> = vec!["-G".into(), "-N".into()];
     v.extend(ep.target_words());
     v
 }
 
 /// The first forbidden word among vr-remote's own words of `argv` (everything before the
-/// target), if any. `login` says whether `-N` is allowed.
+/// target), if any. `login` says whether `-N` and the [`HOST_KEY_WORDS`] are allowed. Option
+/// names match in any case and also in the joined `-oName=value` form, as ssh reads them.
 pub fn forbidden_word(own: &[OsString], login: bool) -> Option<String> {
     own.iter().find_map(|w| {
         let w = w.to_string_lossy();
-        let bad = FORBIDDEN
-            .iter()
-            .any(|f| w == *f || (f.len() > 2 && w.starts_with(f)))
-            || (w == "-N" && !login);
+        let name = w.strip_prefix("-o").filter(|r| !r.is_empty()).unwrap_or(&w);
+        let lower = name.to_ascii_lowercase();
+        let allowed = login && HOST_KEY_WORDS.contains(&name);
+        let bad = !allowed
+            && (FORBIDDEN
+                .iter()
+                .any(|f| w == *f || (f.len() > 2 && lower.starts_with(&f.to_ascii_lowercase())))
+                || (w == "-N" && !login));
         bad.then(|| w.into_owned())
     })
 }
