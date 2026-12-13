@@ -21,6 +21,8 @@ use crate::app::App;
 pub struct Ssh {
     /// The add / edit connection form and its requests to the owner (UI spec S3).
     pub form: crate::commands::ssh_form::FormState,
+    /// The SSH dialogs' answers and the dialogs waiting for the screen (S4, S5, S7, S8, S9).
+    pub dialogs: crate::commands::ssh_dialogs::State,
 }
 
 /// One pass of the background loop for saved connections.
