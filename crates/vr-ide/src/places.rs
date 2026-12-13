@@ -33,12 +33,12 @@ pub const NO_TARGET: &str = "(ssh)";
 pub enum SshState {
     /// Connected, reconnecting under its supervisor, or given up: a place whose reconnects
     /// gave up stays `Live` and only its link has given up (`Remote::state` is Failed or
-    /// Closed, `lifecycle::link_given_up`); its section shows it disconnected, its documents
-    /// and held saves stay, and Enter or Retry connects again into the same place.
+    /// Closed, or needs a new login, `lifecycle::link_given_up`); its section shows it
+    /// disconnected, its documents and held saves stay, and Enter or Retry retries its own link.
     Live(Box<Live>),
-    /// No connection at all: restored without a connection (SEC-S5), or the connection already taken
-    /// out to end on a worker or to be replaced by a new one. Every path sets `gave_up` to
-    /// false: a give-up is the `Live` case above. Enter or a click connects.
+    /// No connection at all: the connection already taken out to end on a worker or to be
+    /// replaced by a new one. Every path sets `gave_up` to false: a give-up is the `Live` case
+    /// above.
     Disconnected { gave_up: bool },
 }
 
@@ -47,8 +47,6 @@ pub struct Live {
     pub remote: Remote,
     /// The server's file system under this place's id: takes only this place's paths.
     pub fs: PlaceFs,
-    /// The typed server file system for helper calls; `None` for a place made without the connect flow (tests).
-    pub server: Option<RemoteFs>,
     /// The ssh link and the reconnect supervisor; `None` for a place made without the connect
     /// flow ([`App::add_server_place`], tests and the guard harness).
     pub link: Option<crate::remote::connect::Link>,
@@ -70,10 +68,6 @@ pub struct SshWorkspace {
     pub state: SshState,
     /// The place's folders (`ws.place() == id`), server paths only.
     pub ws: Workspace,
-    /// The connect's ssh login, hidden and owned by the place (`ControlPersist=no` ties the
-    /// master to it), and the serial of its `SSH: <host>` server tab. Filled by S10a.
-    pub login_tab: Option<TermTab>,
-    pub main_tab: Option<u64>,
     /// The place's git context (S6).
     pub git: crate::git::GitState,
     /// The place's folder and document watches on the server ([`App::ensure_place_watches`]),
@@ -106,8 +100,6 @@ impl SshWorkspace {
             install_id,
             state,
             ws: Workspace::empty_in(id),
-            login_tab: None,
-            main_tab: None,
             git: Default::default(),
             watch: None,
             watch_rx: None,
@@ -275,8 +267,7 @@ impl Places {
 }
 
 /// What a finished connect hands to [`App::add_ssh`]: the connection, its typed server file
-/// system, the ssh link with its supervisor, the hidden login tab and the opened server
-/// folders (server paths only).
+/// system, the ssh link with its supervisor and the opened server folders (server paths only).
 pub(crate) struct NewSsh {
     /// The ssh target as the one target validator accepted it.
     pub target: String,
@@ -284,7 +275,6 @@ pub(crate) struct NewSsh {
     pub server: RemoteFs,
     pub link: Option<crate::remote::connect::Link>,
     pub life: Option<crate::remote::lifecycle::Life>,
-    pub login_tab: Option<TermTab>,
     pub folders: Vec<PathBuf>,
 }
 
@@ -295,12 +285,11 @@ impl App {
     }
 
     /// A connect finished (plan ssh-ws §2 Connect): the window stays local and gains SSH place
-    /// `id` — (1) the place with its explorer section `SSH: <target>`, (2) the login tab kept
-    /// out of view by the place, (3) its git and its link with the reconnect supervisor, and
-    /// (5) its `SSH: <target>` server tab in the first folder, active. The local workspace,
-    /// its tabs and every other place are untouched. `Err`: the server's file system was
-    /// refused as a place; nothing was added and the connection comes back whole, for the
-    /// caller to end (its login tab, helper, supervisor and master).
+    /// `id` — (1) the place with its explorer section `SSH: <target>`, (2) its git and its link
+    /// with the reconnect supervisor, and (3) a server tab in the first folder, active. The
+    /// local workspace, its tabs and every other place are untouched. `Err`: the server's file
+    /// system was refused as a place; nothing was added and the connection comes back whole,
+    /// for the caller to end (its helper, supervisor and master).
     pub(crate) fn add_ssh(&mut self, new: NewSsh) -> Result<PlaceId, Box<NewSsh>> {
         let id = self.places.reserve_id();
         let Some(fs) = PlaceFs::remote(id, Arc::new(new.server.clone())) else {
@@ -322,7 +311,6 @@ impl App {
         }
         // place: own-place (the place's first folder, for its own tabs)
         let first = ws.ws.on(id).into_iter().next();
-        let label = crate::commands::explorer::section_title(&ws.target);
         if self.places.insert(ws).is_err() {
             return Err(Box::new(new));
         }
@@ -332,20 +320,18 @@ impl App {
         ws.state = SshState::Live(Box::new(Live {
             remote: new.remote,
             fs,
-            server: Some(new.server),
             link: new.link,
             life: new.life,
         }));
-        ws.login_tab = new.login_tab;
-        self.place_up(id, first, label);
+        self.place_up(id, first);
         Ok(id)
     }
 
-    /// A connect to the target of SSH place `id`, which has no connection (restored from a
-    /// session, or its reconnects gave up), finished (plan ssh-ws §2 Restore, Drop): the same
+    /// A connect to the target of SSH place `id`, which has no connection or whose
+    /// reconnects gave up, finished (plan ssh-ws §2 Drop): the same
     /// place takes the connection, `new.folders` as its folders and `missing` as the saved
     /// folders the server does not have (shown `name (missing)`, never created); its open
-    /// server tabs are watched again, and its `SSH: <target>` tab starts in the first folder
+    /// server tabs are watched again, and a server tab starts in the first folder
     /// (the server home when none opened). `Err`: the place is gone, live again or on another
     /// target, or the file system was refused; nothing changed and the connection comes back
     /// whole for the caller to end.
@@ -378,26 +364,21 @@ impl App {
         ws.watch_failed = false;
         // place: own-place (the place's first folder, for its own tabs)
         let first = ws.ws.on(id).into_iter().next();
-        let label = crate::commands::explorer::section_title(&ws.target);
         ws.state = SshState::Live(Box::new(Live {
             remote: new.remote,
             fs,
-            server: Some(new.server),
             link: new.link,
             life: new.life,
         }));
-        if let Some(old) = std::mem::replace(&mut ws.login_tab, new.login_tab) {
-            old.close_later();
-        }
-        self.place_up(id, first, label);
+        self.place_up(id, first);
         self.rewatch_place_tabs(id);
         Ok(id)
     }
 
     /// SSH place `id` has its connection: it becomes the place last active, its section and
-    /// watches follow, its git reads its folders, and its `SSH: <target>` server tab starts in
+    /// watches follow, its git reads its folders, and a server tab of the place starts in
     /// `first` (the server home without one), active.
-    fn place_up(&mut self, id: PlaceId, first: Option<PathBuf>, label: String) {
+    fn place_up(&mut self, id: PlaceId, first: Option<PathBuf>) {
         self.places.last = id;
         crate::commands::explorer::sync_places(self);
         // The section's folders are watched on the server from the start: late listings and
@@ -406,7 +387,7 @@ impl App {
         self.sync_explorer_watches();
         crate::git::roots_changed(self);
         let dir = first.map(|p| vr_core::place::At::new(id, p));
-        crate::commands::terminal::add_ssh_main_tab(self, id, dir, label);
+        crate::commands::terminal::add_place_tab(self, id, dir);
         self.dirty = true;
     }
 
@@ -432,8 +413,8 @@ impl App {
         }
     }
 
-    /// An SSH place over `remote` without the connect flow (no ssh link, no supervisor, no
-    /// login tab): the tests' and the guard harness's way to put a server's folders in the
+    /// An SSH place over `remote` without the connect flow (no ssh link, no
+    /// supervisor): the tests' and the guard harness's way to put a server's folders in the
     /// window as a section, the same way a connect does ([`App::add_ssh`]). `None`: `server`
     /// is not a server's file system.
     pub fn add_server_place(
@@ -449,7 +430,6 @@ impl App {
             server,
             link: None,
             life: None,
-            login_tab: None,
             folders,
         };
         self.add_ssh(new).ok()
@@ -532,7 +512,7 @@ impl App {
     }
 
     /// The place a terminal tab runs in: its own ([`TermTab::place`]); a shell
-    /// and a login are programs on this machine (LOCAL).
+    /// is a program on this machine (LOCAL).
     pub fn tab_place(&self, tab: &TermTab) -> PlaceId {
         tab.place()
     }

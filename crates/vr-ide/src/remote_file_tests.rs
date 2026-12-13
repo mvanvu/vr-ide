@@ -1471,6 +1471,15 @@ fn remote_file_link_prompt_in_vietnamese_at_80x24() {
     let screen = format!("{}", t.backend())
         .replace(fx.local.parent().unwrap().to_str().unwrap(), "<tmp>")
         .replace(info(&app).host.as_str(), "<host>");
+    // The terminal body below the tab bar is this machine's shell output (a login hint, a
+    // prompt): blank it so the frame holds only what the app draws.
+    let mut lines: Vec<String> = screen.lines().map(str::to_string).collect();
+    let bar = lines.iter().position(|l| l.contains(" 1 bash ")).unwrap();
+    let status = lines.iter().rposition(|l| l.contains("SSH: ")).unwrap();
+    for l in &mut lines[bar + 1..status] {
+        *l = format!("\"{}\"", " ".repeat(80));
+    }
+    let screen = lines.join("\n");
     assert!(screen.contains("Liên kết ra ngoài"), "{screen}");
     assert!(screen.contains("Hủy") || screen.contains("Huỷ"), "{screen}");
     insta::assert_snapshot!("remote_file_link_prompt_vi_80x24", screen);

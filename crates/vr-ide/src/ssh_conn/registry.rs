@@ -1257,7 +1257,6 @@ fn place(app: &mut App, id: ConnId, reached: Reached, lock: Option<IdLock>) {
                 remote,
                 link: None,
                 life: None,
-                login_tab: None,
                 folders: vec![folder],
             })
             .map_err(|new| Some(new.remote)),

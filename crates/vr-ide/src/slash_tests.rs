@@ -1333,7 +1333,6 @@ fn placed_with(plant: impl Fn(&Path, &Path)) -> Placed {
     let live = Live {
         remote,
         fs: vr_fs::PlaceFs::remote(id, std::sync::Arc::new(rfs)).unwrap(),
-        server: None,
         link: None,
         life: None,
     };

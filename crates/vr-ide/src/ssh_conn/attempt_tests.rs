@@ -148,10 +148,6 @@ impl MasterHandle for FakeMaster {
         *self.0.keeps_host_keys.lock().unwrap()
     }
 
-    fn forward_agent(&self) -> bool {
-        false
-    }
-
     fn wait_up(
         &self,
         _link: &Link,
@@ -205,7 +201,6 @@ impl Backend for FakeBackend {
                 cwd: req.state_dir.clone(),
             },
             cm,
-            forward_agent: false,
         })
     }
 
@@ -973,6 +968,8 @@ fn secret_the_keyring_refused_is_held_reused_and_dropped_on_rejection() {
     w.rig.wait_result(Ok(()));
     w.settle("helper failure");
     w.until("held", |w| w.app.ssh.registry.list()[0].holds_secret());
+    // A real-ssh test forking at the same moment holds every open fd until its exec.
+    w.until("lock free", |w| w.lock_free());
 
     // The next attempt gets the held copy without reading the keyring.
     let gets_before = w.store.calls().len();
@@ -1345,7 +1342,8 @@ fn server_and_helper_errors_carry_vr_ide_s_text_as_their_detail() {
             "ssh's output line stays empty: the text is vr-ide's own"
         );
         assert_eq!(count(&w.rig.log, "end"), 1);
-        assert!(w.lock_free());
+        // A real-ssh test forking at the same moment holds every open fd until its exec.
+        w.until("lock free", |w| w.lock_free());
     }
 }
 

@@ -138,8 +138,6 @@ pub trait MasterHandle: Send {
     fn names(&self) -> Result<GHost, SshNamesError>;
     /// The config keeps host keys: its first `userknownhostsfile` is not `/dev/null`.
     fn keeps_host_keys(&self) -> bool;
-    /// The config forwards the agent.
-    fn forward_agent(&self) -> bool;
     /// Waits for the login (see [`Master::wait_up`]).
     fn wait_up(
         &self,
@@ -169,10 +167,6 @@ impl MasterHandle for Master {
             .known_hosts
             .first()
             .is_some_and(|p| p != Path::new("/dev/null"))
-    }
-
-    fn forward_agent(&self) -> bool {
-        self.config().user.forward_agent
     }
 
     fn wait_up(
@@ -243,11 +237,7 @@ impl Backend for MasterBackend {
             cwd: req.state_dir.clone(),
         };
         let cm = ControlMaster::plan_owned(&req.state_dir, req.runtime_dir.as_deref())?;
-        Ok(Link {
-            ep,
-            cm,
-            forward_agent: false,
-        })
+        Ok(Link { ep, cm })
     }
 
     fn questions(&self, cm_dir: &Path) -> io::Result<Box<dyn Questions>> {
@@ -395,7 +385,7 @@ pub fn run(
         Ok(exe) => exe,
         Err(e) => return send(Msg::Failed(Ended::Exe(e))),
     };
-    let mut link = match backend.plan(&job.req) {
+    let link = match backend.plan(&job.req) {
         Ok(link) => link,
         Err(e) => return send(Msg::Failed(Ended::Plan(e))),
     };
@@ -441,7 +431,6 @@ pub fn run(
             });
         }
     };
-    link.forward_agent = master.forward_agent();
     send(Msg::Spawned {
         pid: master.pid(),
         keeps_host_keys: master.keeps_host_keys(),
