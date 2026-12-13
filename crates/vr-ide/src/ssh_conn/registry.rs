@@ -16,7 +16,6 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use vr_remote::error::Step;
-use vr_remote::fs::RemoteFs;
 use vr_remote::ssh::master::{MasterAuth, MasterExit};
 
 use super::askpass::{Decision, GHost, Grants, Refusal};
@@ -1472,6 +1471,7 @@ fn place(app: &mut App, up: Up) {
         master,
         link,
         remote,
+        server,
         folder,
     } = *reached;
     let masters: Masters = Arc::new(std::sync::Mutex::new(vec![master]));
@@ -1493,7 +1493,6 @@ fn place(app: &mut App, up: Up) {
         return fail_view(app, id, Fail::HelperFailed { detail: None }, None);
     };
     let install_dir = opts.as_ref().map(|o| o.install_dir.clone());
-    let server = RemoteFs::new(remote.clone());
     let connector = opts.map(|opts| {
         let mut restarter = Restarter {
             link: link.clone(),
@@ -1516,6 +1515,7 @@ fn place(app: &mut App, up: Up) {
         link: None,
         life: Some(life),
         folders: vec![folder],
+        panel_tab: false,
     };
     let refill = refill.filter(|p| {
         app.places

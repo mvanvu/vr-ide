@@ -216,6 +216,11 @@ pub trait Backend: Send + Sync {
     ) -> Result<Remote, ConnectError>;
     /// The server folder `folder` as the place's first folder, resolved by the server.
     fn open_root(&self, remote: &Remote, folder: &Path) -> Result<PathBuf, String>;
+    /// [`Backend::open_root`] on `fs`, the place's own file system: the helper's answers for
+    /// that folder go through `fs` only once it opened it there.
+    fn open_root_in(&self, fs: &RemoteFs, folder: &Path) -> Result<PathBuf, String> {
+        self.open_root(fs.remote(), folder)
+    }
 }
 
 /// The real backend: vr-remote's headless master and helper start.
@@ -265,9 +270,13 @@ impl Backend for MasterBackend {
     }
 
     fn open_root(&self, remote: &Remote, folder: &Path) -> Result<PathBuf, String> {
-        RemoteFs::new(remote.clone())
-            .open_root(folder)
-            .map_err(|e| e.to_string())
+        (RemoteFs::new(remote.clone()).open_root(folder)).map_err(|e| e.to_string())
+    }
+
+    /// Opens the folder in `fs` itself, so the place's reads, watches and saves under it pass
+    /// the file system's root check (AC-7).
+    fn open_root_in(&self, fs: &RemoteFs, folder: &Path) -> Result<PathBuf, String> {
+        fs.open_root(folder).map_err(|e| e.to_string())
     }
 }
 
@@ -303,6 +312,8 @@ pub struct Reached {
     pub master: Box<dyn MasterHandle>,
     pub link: Link,
     pub remote: Remote,
+    /// The place's file system, with `folder` open in it.
+    pub server: RemoteFs,
     /// The first folder as the server resolved it.
     pub folder: PathBuf,
 }
@@ -471,7 +482,8 @@ pub fn run(
         }
     };
     let folder = job.folder.unwrap_or_else(|| remote.info().home.clone());
-    let folder = match backend.open_root(&remote, &folder) {
+    let server = RemoteFs::new(remote.clone());
+    let folder = match backend.open_root_in(&server, &folder) {
         Ok(f) => f,
         Err(why) => {
             remote.shutdown(true);
@@ -488,6 +500,7 @@ pub fn run(
         master,
         link,
         remote,
+        server,
         folder,
     })));
 }

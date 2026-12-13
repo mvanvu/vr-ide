@@ -12,6 +12,9 @@ pub mod registry;
 pub mod secret_store;
 pub mod store;
 
+#[cfg(test)]
+mod flow_tab_tests;
+
 use std::time::Instant;
 
 use crate::app::App;

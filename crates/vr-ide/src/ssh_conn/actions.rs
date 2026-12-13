@@ -54,6 +54,9 @@ pub struct Work {
     removing: Vec<(ConnId, PlaceId)>,
     /// The row the cursor goes to once the section shows it.
     focus: Option<ConnId>,
+    /// Connections that are up and got the SSH tab of their connect (one per connection that
+    /// is up: a connection that ends leaves it, so its next connect opens its tab again).
+    tabbed: Vec<ConnId>,
 }
 
 impl std::fmt::Debug for Work {
@@ -123,7 +126,8 @@ pub fn run(app: &mut App, action: SshAction, id: ConnId) {
 /// One pass: the store file, the keyring probe of a waiting form, the explorer's and the form's
 /// requests, the registry's events, then the dialogs' answers (a refused host-key question
 /// answers at once, so answers come after events), a removal waiting for its saves, the
-/// questions of ended attempts, and the explorer's section.
+/// questions of ended attempts, the explorer's section, then the SSH tab of each connect that
+/// came up.
 pub fn tick(app: &mut App, now: Instant) {
     check_store(app, now);
     poll_opening(app);
@@ -149,6 +153,33 @@ pub fn tick(app: &mut App, now: Instant) {
     finish_removing(app);
     forget_ended(app);
     show_section(app);
+    open_connect_tabs(app);
+}
+
+/// F4: a connection that came up gets one SSH tab in the editor strip (full screen, titled with
+/// its name; a refusal such as `too_many_tabs` tells itself) and its row in view (A11). An
+/// automatic reconnect keeps the connection up, so it opens nothing; a connection that ended
+/// is forgotten here, so its next connect opens its tab again.
+fn open_connect_tabs(app: &mut App) {
+    let up: Vec<(ConnId, PlaceId)> = (app.ssh.registry.list().iter())
+        .filter_map(|v| match (&v.live, &v.state) {
+            (Some(l), ConnState::Connected { place }) if l.place == *place => {
+                Some((v.entry.id, *place))
+            }
+            _ => None,
+        })
+        .collect();
+    let reg = &app.ssh.registry;
+    (app.ssh.actions.tabbed)
+        .retain(|id| (reg.list().iter()).any(|v| v.entry.id == *id && v.live.is_some()));
+    for (id, place) in up {
+        if app.ssh.actions.tabbed.contains(&id) {
+            continue;
+        }
+        app.ssh.actions.tabbed.push(id);
+        let _ = crate::commands::terminal::open_ssh_tab(app, id);
+        crate::commands::explorer::reveal_section(app, place);
+    }
 }
 
 // ---- the store file and the section ----
