@@ -1294,9 +1294,13 @@ pub fn test(app: &mut App, form: u64, entry: SavedConnection, typed: Option<Secr
         let d = attempt::text_details(i18n::t(lang, "ssh_attempt.too_many"));
         return fail(reg, Fail::HelperFailed { detail: d }, None);
     }
-    // Still ending in this window counts as in use here, not as another window's.
-    if reg.in_use(&entry.id) || reg.holds_lock(&entry.id) {
+    // Still ending in this window is told apart from another window's hold: the row is idle but the lock is still ours.
+    if reg.in_use(&entry.id) {
         let d = attempt::text_details(i18n::t(lang, "ssh_attempt.in_use"));
+        return fail(reg, Fail::OtherWindow, d);
+    }
+    if reg.holds_lock(&entry.id) {
+        let d = attempt::text_details(i18n::t(lang, "ssh_attempt.ending"));
         return fail(reg, Fail::OtherWindow, d);
     }
     let Some(target) = super::store::target(&entry) else {

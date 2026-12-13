@@ -841,12 +841,12 @@ fn a_test_while_this_window_still_ends_the_connection_says_so() {
     let entry = registry::list(&w.app)[0].entry.clone();
     registry::test(&mut w.app, 9, entry, None);
     w.tick();
-    let in_use = Some(crate::i18n::t(w.app.lang(), "ssh_attempt.in_use").to_string());
+    let ending = Some(crate::i18n::t(w.app.lang(), "ssh_attempt.ending").to_string());
     let done = (w.events.iter()).find_map(|e| match e {
         ConnEvent::TestDone { form: 9, result } => Some(result),
         _ => None,
     });
-    assert_eq!(done, Some(&Err((Fail::OtherWindow, in_use))));
+    assert_eq!(done, Some(&Err((Fail::OtherWindow, ending))));
     w.rig.release_restart.store(true, Ordering::SeqCst);
     w.until("the end let the lock go", |w| w.lock_free(A));
 }

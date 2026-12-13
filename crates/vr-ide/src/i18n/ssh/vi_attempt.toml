@@ -9,5 +9,6 @@ exe_group_writable = "vr-ide không thể cho ssh hỏi qua chính nó: nhóm c�
 exe_other_writable = "vr-ide không thể cho ssh hỏi qua chính nó: mọi tài khoản đều ghi được vào {path}; hãy chạy: chmod go-w {path}"
 too_many = "đang mở 16 kết nối; hãy ngắt một kết nối trước"
 in_use = "kết nối này đang kết nối hoặc đã kết nối trong cửa sổ này; hãy thử lại sau khi ngắt kết nối"
+ending = "kết nối này vẫn đang được ngắt trong cửa sổ này; hãy thử lại sau giây lát"
 testing = "kết nối này đang được thử trong cửa sổ này; hãy kết nối sau khi việc thử kết thúc"
 names = "cấu hình ssh của bạn không cho {key} dùng được cho kết nối này (ssh -G): hãy kiểm tra khối Host của nó trong cấu hình ssh rồi kết nối lại"

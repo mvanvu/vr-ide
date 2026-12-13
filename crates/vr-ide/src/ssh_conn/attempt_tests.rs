@@ -1484,6 +1484,7 @@ fn attempt_texts_exist_in_both_languages() {
         "ssh_attempt.exe_other_writable",
         "ssh_attempt.too_many",
         "ssh_attempt.in_use",
+        "ssh_attempt.ending",
         "ssh_attempt.testing",
         "ssh_attempt.names",
     ];
