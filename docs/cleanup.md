@@ -3,7 +3,7 @@
 vr-ide can list and remove what builds and tools leave on disk. Open it with "Disk Cleanup…" in
 the command palette or the **Disk Cleanup** button under the disk meter of the welcome screen
 (keys and entry points: [commands.md](commands.md#disk-cleanup)). It works on this machine only,
-never in an SSH workspace.
+never on a server connection.
 
 ## Categories
 

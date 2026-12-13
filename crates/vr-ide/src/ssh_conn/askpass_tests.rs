@@ -195,8 +195,8 @@ fn an_unregistered_token_is_closed_without_a_reply() {
 
 #[test]
 fn a_peer_whose_parent_is_not_the_master_gets_no_reply() {
-    // Jump-host shape: the prompt comes from a grandchild of the master, so the peer's parent is
-    // not the registered pid.
+    // The registered pid is the peer itself: the peer's parent is neither the master nor a
+    // process below it.
     let dir = private_dir();
     let mut server = AskpassServer::start(dir.path()).unwrap();
     let token = Token::random().unwrap();
@@ -435,31 +435,52 @@ fn the_children_lists_of_every_task_are_read() {
     assert!(listed.unwrap().contains(&pid));
 }
 
-/// A `/proc` whose peer stat answers come from `stats` in turn (the last one repeats; `None` =
-/// hidden by `hidepid`) and whose children lists are fixed.
-struct FakeProc {
-    stats: std::sync::Mutex<Vec<Option<i32>>>,
+const MASTER: i32 = 4242;
+
+/// The ProxyJump ssh the fake master started.
+const JUMP: i32 = 4300;
+
+/// A `/proc` of processes with fixed parents (`parents`) and children lists (`children`); the
+/// peer (the test process) has the parents of `peer` in turn (the last one repeats; `None` =
+/// hidden by `hidepid`, as the non-dumpable askpass child is).
+struct TreeProc {
+    peer: i32,
+    peer_stats: std::sync::Mutex<Vec<Option<i32>>>,
+    parents: Vec<(i32, i32)>,
     children: Vec<(i32, Vec<i32>)>,
 }
 
-impl FakeProc {
-    fn boxed(stats: &[Option<i32>], children: &[(i32, Vec<i32>)]) -> Box<dyn ProcView> {
-        Box::new(FakeProc {
-            stats: std::sync::Mutex::new(stats.iter().rev().copied().collect()),
+impl TreeProc {
+    fn boxed(
+        peer: &[Option<i32>],
+        parents: &[(i32, i32)],
+        children: &[(i32, Vec<i32>)],
+    ) -> Box<dyn ProcView> {
+        Box::new(TreeProc {
+            peer: rustix::process::getpid().as_raw_nonzero().get(),
+            peer_stats: std::sync::Mutex::new(peer.iter().rev().copied().collect()),
+            parents: parents.to_vec(),
             children: children.to_vec(),
         })
     }
 }
 
-impl ProcView for FakeProc {
+impl ProcView for TreeProc {
     fn stat(&self, pid: i32) -> Option<Vec<u8>> {
-        let mut stats = self.stats.lock().unwrap();
-        let ppid = if stats.len() > 1 {
-            stats.pop().unwrap()
+        let ppid = if pid == self.peer {
+            let mut stats = self.peer_stats.lock().unwrap();
+            if stats.len() > 1 {
+                stats.pop().unwrap()
+            } else {
+                stats[0]
+            }
         } else {
-            stats[0]
+            self.parents
+                .iter()
+                .find(|(p, _)| *p == pid)
+                .map(|(_, q)| *q)
         };
-        ppid.map(|p| format!("{pid} (vr-ide) S {p} 1 1 0 -1").into_bytes())
+        ppid.map(|p| format!("{pid} (ssh) S {p} 1 1 0 -1").into_bytes())
     }
 
     fn children(&self, pid: i32) -> Option<Vec<i32>> {
@@ -469,8 +490,6 @@ impl ProcView for FakeProc {
             .map(|(_, c)| c.clone())
     }
 }
-
-const MASTER: i32 = 4242;
 
 fn faked(proc: Box<dyn ProcView>) -> (tempfile::TempDir, AskpassServer, Token) {
     let dir = private_dir();
@@ -484,7 +503,7 @@ fn faked(proc: Box<dyn ProcView>) -> (tempfile::TempDir, AskpassServer, Token) {
 #[test]
 fn under_hidepid_a_child_listed_by_the_master_is_admitted() {
     let own = rustix::process::getpid().as_raw_nonzero().get();
-    let (_dir, mut server, token) = faked(FakeProc::boxed(&[None], &[(MASTER, vec![7, own])]));
+    let (_dir, mut server, token) = faked(TreeProc::boxed(&[None], &[], &[(MASTER, vec![7, own])]));
     let c = send(&server, &request_bytes(WIRE_VERSION, &token.hex(), PROMPT));
     let prompts = server.poll();
     assert_eq!(prompts.len(), 1);
@@ -495,12 +514,12 @@ fn under_hidepid_a_child_listed_by_the_master_is_admitted() {
 
 #[test]
 fn under_hidepid_a_peer_the_master_does_not_list_is_closed() {
-    let (_dir, mut server, token) = faked(FakeProc::boxed(&[None], &[(MASTER, vec![7])]));
+    let (_dir, mut server, token) = faked(TreeProc::boxed(&[None], &[], &[(MASTER, vec![7])]));
     let c = send(&server, &request_bytes(WIRE_VERSION, &token.hex(), PROMPT));
     assert!(server.poll().is_empty());
     assert_eq!(reply_of(c), b"");
     // No children list at all (kernel without it): closed too.
-    let (_dir, mut server, token) = faked(FakeProc::boxed(&[None], &[]));
+    let (_dir, mut server, token) = faked(TreeProc::boxed(&[None], &[], &[]));
     let c = send(&server, &request_bytes(WIRE_VERSION, &token.hex(), PROMPT));
     assert!(server.poll().is_empty());
     assert_eq!(reply_of(c), b"");
@@ -510,15 +529,195 @@ fn under_hidepid_a_peer_the_master_does_not_list_is_closed() {
 fn a_peer_whose_parent_changes_after_accept_is_closed() {
     // pid reuse: at accept the pid's parent is another process; when the request is complete
     // the same pid is a child of the master.
-    let (_dir, mut server, token) = faked(FakeProc::boxed(&[Some(999), Some(MASTER)], &[]));
+    let (_dir, mut server, token) = faked(TreeProc::boxed(&[Some(999), Some(MASTER)], &[], &[]));
     let c = send(&server, &request_bytes(WIRE_VERSION, &token.hex(), PROMPT));
     assert!(server.poll().is_empty());
     assert_eq!(reply_of(c), b"");
     // The master's child at accept and at admit is admitted.
-    let (_dir, mut server, token) = faked(FakeProc::boxed(&[Some(MASTER)], &[]));
+    let (_dir, mut server, token) = faked(TreeProc::boxed(&[Some(MASTER)], &[], &[]));
     let c = send(&server, &request_bytes(WIRE_VERSION, &token.hex(), PROMPT));
     assert_eq!(server.poll().len(), 1);
     drop(c);
+}
+
+/// The parent of the test process's parent: registered as the master, it makes an in-process
+/// client the master's grandchild, the shape of a ProxyJump ssh's askpass child.
+fn our_grandparent() -> i32 {
+    let stat = fs::read(format!("/proc/{}/stat", our_parent())).unwrap();
+    let pid = parse_stat_ppid(&stat).unwrap();
+    assert!(pid > 0, "the test process needs a grandparent");
+    pid
+}
+
+/// Whether `s` is still open: no byte and no end of stream within a short wait.
+fn still_open(s: &UnixStream) -> bool {
+    s.set_read_timeout(Some(Duration::from_millis(100)))
+        .unwrap();
+    let mut byte = [0u8; 1];
+    let open = matches!(
+        (&*s).read(&mut byte),
+        Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut)
+    );
+    s.set_read_timeout(None).unwrap();
+    open
+}
+
+#[test]
+fn a_jump_hosts_prompt_stays_open_until_refused_and_is_never_written() {
+    let dir = private_dir();
+    let mut server = AskpassServer::start(dir.path()).unwrap();
+    let token = Token::random().unwrap();
+    server.register(&token, our_grandparent(), 7, &entry(), &g_host());
+    // The entry's own password prompt text (twice), and a client of another build: all from
+    // below the master's child, so all are a jump host's.
+    let a = send(&server, &request_bytes(WIRE_VERSION, &token.hex(), PROMPT));
+    let b = send(
+        &server,
+        &request_bytes("vr-ide-askpass/0", &token.hex(), PROMPT),
+    );
+    let c = send(&server, &request_bytes(WIRE_VERSION, &token.hex(), PROMPT));
+    let prompts = server.poll();
+    assert_eq!(prompts.len(), 3);
+    assert!(
+        prompts
+            .iter()
+            .all(|p| p.attempt == 7 && p.class == PromptClass::JumpHost),
+        "{prompts:?}"
+    );
+    // Open until answered, so an attempt records its verdict before the client sees the close.
+    assert!(still_open(&a) && still_open(&b) && still_open(&c));
+    let mut it = prompts.into_iter();
+    let (p1, p2, p3) = (it.next().unwrap(), it.next().unwrap(), it.next().unwrap());
+    // A refusal closes it without a byte; a secret or a confirmation is never written.
+    p3.reply.refuse().unwrap();
+    assert_eq!(reply_of(c), b"");
+    assert_eq!(
+        p1.reply
+            .secret(Secret::new(b"hunter2-canary".to_vec()))
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::NotConnected
+    );
+    assert_eq!(
+        p2.reply.confirm().unwrap_err().kind(),
+        io::ErrorKind::NotConnected
+    );
+    assert_eq!(reply_of(a), b"");
+    assert_eq!(reply_of(b), b"");
+    assert_eq!(server.open_clients(), 0);
+}
+
+#[test]
+fn the_masters_own_child_is_never_a_jump_prompt() {
+    let (_dir, mut server, token) = started();
+    let a = send(&server, &request_bytes(WIRE_VERSION, &token.hex(), PROMPT));
+    let b = send(
+        &server,
+        &request_bytes(WIRE_VERSION, &token.hex(), b"Verification code: "),
+    );
+    let c = send(
+        &server,
+        &request_bytes("vr-ide-askpass/0", &token.hex(), PROMPT),
+    );
+    let mut got: Vec<String> = server
+        .poll()
+        .into_iter()
+        .map(|p| format!("{:?}", p.class))
+        .collect();
+    got.sort();
+    assert_eq!(got, ["Other", "OtherBuild", "Password"]);
+    drop((a, b, c));
+    // Under hidepid, listed by the master itself.
+    let own = rustix::process::getpid().as_raw_nonzero().get();
+    let (_dir, mut server, token) = faked(TreeProc::boxed(
+        &[None],
+        &[(JUMP, MASTER)],
+        &[(MASTER, vec![JUMP, own])],
+    ));
+    let c = send(&server, &request_bytes(WIRE_VERSION, &token.hex(), PROMPT));
+    let prompts = server.poll();
+    assert_eq!(prompts.len(), 1);
+    assert_eq!(prompts[0].class, PromptClass::Password);
+    drop(c);
+}
+
+/// The class `server` reports for one request from the test process, or `None` when it closed
+/// the request without reporting it.
+fn class_of(server: &mut AskpassServer, token: &Token) -> Option<PromptClass> {
+    let c = send(server, &request_bytes(WIRE_VERSION, &token.hex(), PROMPT));
+    let mut prompts = server.poll();
+    assert!(prompts.len() <= 1);
+    let class = prompts.pop().map(|p| p.class);
+    assert_eq!(reply_of(c), b"", "nothing is answered here");
+    class
+}
+
+#[test]
+fn a_peer_far_below_the_master_or_outside_it_is_closed() {
+    // A chain of `n` ssh processes below the master; the peer is the last one's child.
+    let chain = |n: i32| -> (i32, Vec<(i32, i32)>) {
+        let parents = (0..n)
+            .map(|k| (JUMP + k, if k == 0 { MASTER } else { JUMP + k - 1 }))
+            .collect();
+        (JUMP + n - 1, parents)
+    };
+    for (n, want) in [
+        (1, Some(PromptClass::JumpHost)),
+        (3, Some(PromptClass::JumpHost)),
+        (8, Some(PromptClass::JumpHost)),
+        (9, None),
+    ] {
+        let (parent, parents) = chain(n);
+        let (_dir, mut server, token) = faked(TreeProc::boxed(&[Some(parent)], &parents, &[]));
+        assert_eq!(class_of(&mut server, &token), want, "{n} hops");
+    }
+    // A parent outside the master's tree, up to init.
+    let (_dir, mut server, token) =
+        faked(TreeProc::boxed(&[Some(999)], &[(999, 998), (998, 1)], &[]));
+    assert_eq!(class_of(&mut server, &token), None);
+    // A parent whose own parent cannot be read and that the master does not list.
+    let (_dir, mut server, token) =
+        faked(TreeProc::boxed(&[Some(999)], &[], &[(MASTER, vec![JUMP])]));
+    assert_eq!(class_of(&mut server, &token), None);
+}
+
+#[test]
+fn a_jump_peer_whose_parent_changes_after_accept_is_closed() {
+    // pid reuse: at accept the pid's parent is outside the master's tree; when the request is
+    // complete the same pid is a child of the master's ProxyJump ssh.
+    let (_dir, mut server, token) = faked(TreeProc::boxed(
+        &[Some(999), Some(JUMP)],
+        &[(JUMP, MASTER), (999, 1)],
+        &[],
+    ));
+    assert_eq!(class_of(&mut server, &token), None);
+    let (_dir, mut server, token) = faked(TreeProc::boxed(&[Some(JUMP)], &[(JUMP, MASTER)], &[]));
+    assert_eq!(class_of(&mut server, &token), Some(PromptClass::JumpHost));
+}
+
+#[test]
+fn under_hidepid_a_jump_hosts_child_is_found_below_the_master() {
+    let own = rustix::process::getpid().as_raw_nonzero().get();
+    // The jump ssh's stat readable, or hidden too: found through the children lists.
+    for parents in [vec![(JUMP, MASTER)], vec![]] {
+        let (_dir, mut server, token) = faked(TreeProc::boxed(
+            &[None],
+            &parents,
+            &[(MASTER, vec![JUMP]), (JUMP, vec![own])],
+        ));
+        assert_eq!(
+            class_of(&mut server, &token),
+            Some(PromptClass::JumpHost),
+            "{parents:?}"
+        );
+    }
+    // Listed by no process below the master: closed.
+    let (_dir, mut server, token) = faked(TreeProc::boxed(
+        &[None],
+        &[(JUMP, MASTER)],
+        &[(MASTER, vec![JUMP]), (JUMP, vec![])],
+    ));
+    assert_eq!(class_of(&mut server, &token), None);
 }
 
 #[test]
@@ -1230,6 +1429,40 @@ fn grants_ask_the_host_key_only_for_a_user_started_attempt_before_any_secret() {
     assert_eq!(
         Grants::new(&AuthKind::Default, true).decide(&host_key_class()),
         ask
+    );
+}
+
+#[test]
+fn grants_refuse_a_jump_host_prompt_and_still_answer_the_masters_own() {
+    let key = AuthKind::Key {
+        identity: PathBuf::from("/k"),
+    };
+    for auth in [AuthKind::Default, AuthKind::Password, key] {
+        for user_started in [true, false] {
+            let mut g = Grants::new(&auth, user_started);
+            for _ in 0..2 {
+                assert_eq!(
+                    g.decide(&PromptClass::JumpHost),
+                    Decision::Refuse(Refusal::JumpHost),
+                    "{auth:?} {user_started}"
+                );
+            }
+        }
+    }
+    // A jump host's prompt neither uses up the attempt's one secret nor its host-key question.
+    let mut g = Grants::new(&AuthKind::Password, true);
+    g.decide(&PromptClass::JumpHost);
+    assert!(matches!(
+        g.decide(&host_key_class()),
+        Decision::AskHostKey { .. }
+    ));
+    assert_eq!(
+        g.decide(&PromptClass::Password),
+        Decision::Secret(SecretKind::Password)
+    );
+    assert_eq!(
+        g.decide(&PromptClass::JumpHost),
+        Decision::Refuse(Refusal::JumpHost)
     );
 }
 

@@ -1,0 +1,28 @@
+---
+source: crates/vr-ide/src/ssh_dialogs_tests.rs
+expression: t.backend()
+---
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"        ┌ web-prod: máy chủ hỏi thêm ──────────────────────────────────┐        "
+"        │ Một máy trung gian đặt trong ~/.ssh/config đã hỏi thông tin  │        "
+"        │ (mật khẩu, xác nhận khóa của máy hoặc thông tin khác).       │        "
+"        │ vr-ide chỉ trả lời câu hỏi của chính máy chủ đã lưu: hãy     │        "
+"        │ đăng nhập một lần từ cửa sổ dòng lệnh để tin khóa của máy    │        "
+"        │ trung gian, và dùng khóa hoặc agent cho nó.                  │        "
+"        │                                                              │        "
+"        │ ssh báo: ssh: connect failed                                 │        "
+"        │                                                              │        "
+"        │ [Đóng]                                                       │        "
+"        └──────────────────────────────────────────────────────────────┘        "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "

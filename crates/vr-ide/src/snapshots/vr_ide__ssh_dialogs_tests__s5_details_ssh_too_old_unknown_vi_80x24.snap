@@ -1,0 +1,28 @@
+---
+source: crates/vr-ide/src/ssh_dialogs_tests.rs
+expression: t.backend()
+---
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"        ┌ web-prod: ssh cũ hơn 8.4 ────────────────────────────────────┐        "
+"        │ vr-ide cần OpenSSH 8.4 trở lên cho các kết nối đã lưu; máy   │        "
+"        │ này có một bản OpenSSH cũ hơn.                               │        "
+"        │                                                              │        "
+"        │ ssh báo: ssh: connect failed                                 │        "
+"        │                                                              │        "
+"        │ [Đóng]                                                       │        "
+"        └──────────────────────────────────────────────────────────────┘        "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "

@@ -1,0 +1,28 @@
+---
+source: crates/vr-ide/src/ssh_dialogs_tests.rs
+expression: t.backend()
+---
+"                                                  "
+"                                                  "
+"                                                  "
+"┌ Khóa máy chủ lạ ───────────────────────────────┐"
+"│ Lần đầu kết nối tới web-prod: host.example,    │"
+"│ cổng 22. Hãy kiểm tra dấu vân tay của máy chủ  │"
+"│ là:                                            │"
+"│                                                │"
+"│ ED25519                                        │"
+"│ SHA256:Xk3fV0mQ0c3m5kq1Y7m3Gq6S2V0d8b1Y5H4kR9w │"
+"│ Qe2A                                           │"
+"│                                                │"
+"│ Chấp nhận sẽ lưu vào ~/.ssh/known_hosts; các   │"
+"│ lần sau được kiểm tra tự động. Không trả lời   │"
+"│ trong 2 phút được tính là Hủy.                 │"
+"│                                                │"
+"│ [Chấp nhận] [Hủy]                              │"
+"│ Left rồi Enter: Chấp nhận · Enter hoặc         │"
+"│ Esc: Hủy                                       │"
+"└────────────────────────────────────────────────┘"
+"                                                  "
+"                                                  "
+"                                                  "
+"                                                  "

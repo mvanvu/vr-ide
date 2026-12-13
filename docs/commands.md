@@ -192,7 +192,7 @@ vr-ide --uninstall-desktop            remove it (alone)
 "Disk Cleanup…" (`cleanup.open`) in the command palette, or the **Disk Cleanup** button on the row
 under the `DSK` meter of the welcome screen (the two-column layouts; the compact screen has none),
 opens the Disk Cleanup view over the editor area. It has no default key; bind one in keymap.toml
-if you want it. It works on this machine only: with an SSH workspace active the palette entry
+if you want it. It works on this machine only: with a server connection's file active the palette entry
 shows the not-available notice and the welcome screen has no button.
 
 The view scans first (docker, build output, tool caches) and removes nothing until you confirm.

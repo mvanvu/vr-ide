@@ -13,4 +13,4 @@ expression: t.backend()
 " ctrl+p  Đi tới tệp                     "
 " f1      Bảng lệnh                      "
 " ctrl+e  Cây thư mục                    "
-" Chưa mở thư mục nào                    "
+" Chưa mở thư mục                        "

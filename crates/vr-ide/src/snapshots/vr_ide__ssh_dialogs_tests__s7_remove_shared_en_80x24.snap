@@ -1,0 +1,28 @@
+---
+source: crates/vr-ide/src/ssh_dialogs_tests.rs
+expression: t.backend()
+---
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"        ┌ Remove web-prod ─────────────────────────────────────────────┐        "
+"        │ vr-ide deletes this connection and its saved password from   │        "
+"        │ the system keyring.                                          │        "
+"        │ web-staging is open on the same server, so that server's     │        "
+"        │ helper and recovery copies stay.                             │        "
+"        │ ~/.ssh (keys, known_hosts, config) is not touched.           │        "
+"        │                                                              │        "
+"        │ [Remove] [Cancel]                                            │        "
+"        └──────────────────────────────────────────────────────────────┘        "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "

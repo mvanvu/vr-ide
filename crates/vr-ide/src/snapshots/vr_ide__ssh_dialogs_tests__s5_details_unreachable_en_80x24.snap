@@ -1,0 +1,28 @@
+---
+source: crates/vr-ide/src/ssh_dialogs_tests.rs
+expression: t.backend()
+---
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                       ┌ web-prod: cannot reach host ──┐                        "
+"                       │ cannot reach host             │                        "
+"                       │                               │                        "
+"                       │ ssh said: ssh: connect failed │                        "
+"                       │                               │                        "
+"                       │ [Close]                       │                        "
+"                       └───────────────────────────────┘                        "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "

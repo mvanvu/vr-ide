@@ -601,25 +601,43 @@ fn contains(r: Rect, x: u16, y: u16) -> bool {
     x >= r.x && x < r.x + r.width && y >= r.y && y < r.y + r.height
 }
 
-/// Word wrap by display width; a word longer than `width` is cut by chars.
+/// Word wrap by display width; a word longer than `width` is cut by chars. A paragraph's
+/// leading spaces stay as an indent on its first line.
 pub fn wrap(text: &str, width: u16) -> Vec<String> {
+    wrap_with(text, width, false)
+}
+
+/// [`wrap`] where a word that does not fit and is wider than half the line (a run such as
+/// `@@@@…`) starts on the current line and fills it, instead of moving to a line of its own.
+fn wrap_fill(text: &str, width: u16) -> Vec<String> {
+    wrap_with(text, width, true)
+}
+
+fn wrap_with(text: &str, width: u16, fill: bool) -> Vec<String> {
     let width = usize::from(width.max(1));
     let w = |s: &str| Span::raw(s.to_string()).width();
     let mut lines = Vec::new();
     for para in text.split('\n') {
-        let mut line = String::new();
-        for word in para.split(' ') {
-            let sep = usize::from(!line.is_empty());
+        let rest = para.trim_start_matches(' ');
+        let indent = (para.len() - rest.len()).min(width / 2);
+        let mut line = " ".repeat(indent);
+        let mut empty = true;
+        for word in rest.split(' ') {
+            let sep = usize::from(!empty);
             if w(&line) + sep + w(word) <= width {
                 if sep == 1 {
                     line.push(' ');
                 }
                 line.push_str(word);
+                empty = false;
                 continue;
             }
-            if !line.is_empty() {
+            if fill && w(word) > width / 2 && !empty && w(&line) + 1 < width {
+                line.push(' ');
+            } else if !empty {
                 lines.push(std::mem::take(&mut line));
             }
+            empty = false;
             for c in word.chars() {
                 if w(&line) + w(c.encode_utf8(&mut [0; 4])) > width {
                     lines.push(std::mem::take(&mut line));
@@ -886,7 +904,7 @@ impl DialogWidget {
                         .map(|fg| ratatui::style::Style::default().fg(fg))
                 };
                 if let (Some(note), Some(style)) = (&d.note, note_style) {
-                    for l in wrap_text(note, inner_w) {
+                    for l in wrap_fill(note, inner_w) {
                         text.push(Row::Text(l, style));
                     }
                 }

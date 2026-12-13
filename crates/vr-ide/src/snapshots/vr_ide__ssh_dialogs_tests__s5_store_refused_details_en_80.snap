@@ -1,0 +1,44 @@
+---
+source: crates/vr-ide/src/ssh_dialogs_tests.rs
+expression: out
+---
+The saved connection list was not read: the file is a link. The file is left as
+it is and is never rewritten. Fix the file and restart vr-ide to use the saved
+connections again.  (Esc)
+
+--
+The saved connection list was not read: it is not a regular file. The file is
+left as it is and is never rewritten. Fix the file and restart vr-ide to use the
+saved connections again.  (Esc)
+
+--
+The saved connection list was not read: it belongs to another user. The file is
+left as it is and is never rewritten. Fix the file and restart vr-ide to use the
+saved connections again.  (Esc)
+
+--
+The saved connection list was not read: other users can write to it. The file is
+left as it is and is never rewritten. Fix the file and restart vr-ide to use the
+saved connections again.  (Esc)
+
+--
+The saved connection list was not read: it is larger than 256 KiB. The file is
+left as it is and is never rewritten. Fix the file and restart vr-ide to use the
+saved connections again.  (Esc)
+
+--
+The saved connection list was not read: it holds more than 128 connections. The
+file is left as it is and is never rewritten. Fix the file and restart vr-ide to
+use the saved connections again.  (Esc)
+
+--
+The saved connection list was not read: it is not a valid connection list. The
+file is left as it is and is never rewritten. Fix the file and restart vr-ide to
+use the saved connections again.  (Esc)
+
+--
+The saved connection list was not read: it could not be opened or read. The file
+is left as it is and is never rewritten. Fix the file and restart vr-ide to use
+the saved connections again.  (Esc)
+
+--

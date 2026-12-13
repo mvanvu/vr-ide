@@ -2,7 +2,7 @@
 # Keep every `{name}` placeholder; write composed (NFC) text with full diacritics.
 
 [welcome]
-no_folder = "Chưa mở thư mục nào"
+no_folder = "Chưa mở thư mục"
 add_workspace = "+ Không gian làm việc"
 section_project = "DỰ ÁN"
 section_start = "BẮT ĐẦU"
