@@ -89,7 +89,7 @@ use vr_ide::workspace::Workspace;
 use vr_remote::error::{ConnectError, Step};
 use vr_remote::fs::RemoteFs;
 use vr_remote::remote::{FailReason, Remote};
-use vr_remote::ssh::argv::{SshEndpoint, find_ssh};
+use vr_remote::ssh::argv::{ASKPASS_ENV, SshEndpoint, find_ssh};
 use vr_remote::ssh::control::ControlMaster;
 use vr_remote::ssh::install::ConnectOptions;
 use vr_remote::ssh::master::{MasterError, MasterExit, MasterSpec, SshNamesError};
@@ -580,6 +580,40 @@ fn ssh_master(line: &str) -> bool {
     program_name(line) == "ssh" && line.contains("ControlMaster=yes")
 }
 
+/// The kind of an ssh run vr-ide may start (SEC-S2-26), `None` for any other argv: the master
+/// (`ControlMaster=yes`), a channel over it (`ControlMaster=no`, `-T`, `--`), a control request
+/// (`-O check` / `-O exit`), the config query (`-G`) and the version check (`-V`).
+fn ssh_kind(line: &str) -> Option<&'static str> {
+    let words: Vec<&str> = line.split(' ').skip(1).collect();
+    let has = |w: &str| words.contains(&w);
+    if has("ControlMaster=yes") {
+        Some("master")
+    } else if has("ControlMaster=no") && has("-T") && has("--") {
+        Some("channel")
+    } else if words
+        .windows(2)
+        .any(|p| p[0] == "-O" && matches!(p[1], "check" | "exit"))
+    {
+        Some("control")
+    } else if words.first() == Some(&"-G") {
+        Some("config")
+    } else if words == ["-V"] {
+        Some("version")
+    } else {
+        None
+    }
+}
+
+/// What no window starts, whatever place or document is active: `ssh-keygen` (SEC-S2-18) and
+/// an ssh of no allowed kind ([`ssh_kind`], SEC-S2-26).
+fn never_allowed(line: &str) -> Option<&'static str> {
+    match program_name(line) {
+        "ssh-keygen" => Some("started ssh-keygen"),
+        "ssh" if ssh_kind(line).is_none() => Some("started ssh with an argv of no allowed kind"),
+        _ => None,
+    }
+}
+
 /// Every executable name in the folders of `path` (first one wins, as a lookup would).
 fn programs_on(path: &OsString) -> Vec<OsString> {
     let mut seen = HashSet::new();
@@ -1007,11 +1041,29 @@ struct GuardBackend {
     servers: Mutex<Vec<ServerHandle>>,
 }
 
+/// The askpass side of the saved-connection window: no prompt is ever asked, but the master's
+/// variables are the real names ([`ASKPASS_ENV`]) with canary values, so vr-ide holds them in
+/// the master's spec as it does with a real askpass server, and any copy of them into another
+/// process (a terminal, a helper, a channel, this process's own environment) goes off as an
+/// askpass-variable alarm (SEC-S2-12).
 struct NoQuestions;
 
+/// The value every askpass variable of [`NoQuestions::master_env`] carries.
+const ASKPASS_CANARY: &str = "s2-24-askpass-canary";
+
 impl Questions for NoQuestions {
-    fn master_env(&self, _exe: &Path) -> Vec<(OsString, OsString)> {
-        Vec::new()
+    fn master_env(&self, exe: &Path) -> Vec<(OsString, OsString)> {
+        ASKPASS_ENV
+            .iter()
+            .map(|name| {
+                let value = if *name == "SSH_ASKPASS" {
+                    exe.as_os_str().to_owned()
+                } else {
+                    OsString::from(ASKPASS_CANARY)
+                };
+                (OsString::from(name), value)
+            })
+            .collect()
     }
 
     fn register(&mut self, _pid: i32, _attempt: u64, _entry: &SavedConnection, _names: &GHost) {}
@@ -1942,6 +1994,10 @@ impl<'a> Sweep<'a> {
         }
         let spawned = self.m.spawned();
         for (cwd, line) in spawned.iter().skip(self.spy_cursor.get()) {
+            if let Some(why) = never_allowed(line) {
+                wrong.push(format!("{label}: {why}: {line} (in {})", cwd.display()));
+                continue;
+            }
             if self.m.on_server(cwd) || self.panel_shell(cwd, line, None) {
                 continue;
             }
@@ -2018,6 +2074,12 @@ impl<'a> Sweep<'a> {
                 wrong.push(format!(
                     "{label}: a child process carried an askpass variable: pid {pid}: {argv}"
                 ));
+            }
+            if let Some(why) = never_allowed(&argv) {
+                wrong.push(format!(
+                    "{label}: {why} (a child process): pid {pid}: {argv}"
+                ));
+                continue;
             }
             let cwd = std::fs::read_link(format!("/proc/{pid}/cwd")).unwrap_or_default();
             if self.m.on_server(&cwd) || self.panel_shell(&cwd, &argv, Some(&pid)) {
@@ -4059,9 +4121,6 @@ fn action_case(a: SshAction) -> (usize, &'static str) {
     }
 }
 
-/// The number of arms of [`action_case`].
-const ACTION_ARMS: usize = 9;
-
 /// A step whose act runs on the connection or on the explorer's rows of the saved-connection
 /// window: the window keeps the remote rules whatever it was focused on first (no local
 /// program but ssh and the askpass re-exec).
@@ -4274,13 +4333,47 @@ fn remote_guard_saved_connection_menu_items_and_ssh_actions() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
-/// Design review condition 6: `ALL_ACTIONS` (what the saved-connection sweep runs) lists each
-/// arm of [`action_case`] once, so the sweep runs every `SshAction`.
+/// The variants of `enum SshAction` as its source declares them (no count kept by hand).
+fn ssh_action_variants() -> Vec<String> {
+    let src = include_str!("../src/ssh_conn/model.rs");
+    let body = src
+        .split_once("pub enum SshAction {")
+        .and_then(|(_, rest)| rest.split_once('}'))
+        .expect("enum SshAction in ssh_conn/model.rs")
+        .0;
+    body.lines()
+        .map(|l| l.split("//").next().unwrap_or("").trim())
+        .filter(|l| !l.is_empty() && !l.starts_with("#["))
+        .map(|l| l.trim_end_matches(',').to_string())
+        .collect()
+}
+
+/// Design review condition 6: `ALL_ACTIONS` (what the saved-connection sweep runs) lists every
+/// variant of `SshAction` (read from its source) once, and each has its own arm of
+/// [`action_case`], numbered 0.. in the same count, so the sweep runs every `SshAction`.
 #[test]
 fn remote_guard_every_ssh_action_has_a_sweep_case() {
+    let variants = ssh_action_variants();
+    assert!(variants.len() >= 9, "{variants:?}");
+    let listed: Vec<String> = ALL_ACTIONS.iter().map(|a| format!("{a:?}")).collect();
+    let mut sorted_variants = variants.clone();
+    sorted_variants.sort();
+    let mut sorted_listed = listed.clone();
+    sorted_listed.sort();
+    assert_eq!(
+        sorted_listed, sorted_variants,
+        "ALL_ACTIONS against enum SshAction"
+    );
     let mut seen: Vec<usize> = ALL_ACTIONS.iter().map(|a| action_case(*a).0).collect();
     seen.sort_unstable();
-    assert_eq!(seen, (0..ACTION_ARMS).collect::<Vec<_>>());
+    assert_eq!(seen, (0..variants.len()).collect::<Vec<_>>());
+    for a in ALL_ACTIONS {
+        assert_eq!(
+            action_case(a).1,
+            format!("{a:?}"),
+            "the arm of {a:?} names it"
+        );
+    }
 }
 
 // ---- the alarms themselves ------------------------------------------------------------------
@@ -4786,15 +4879,95 @@ fn remote_guard_alarms_catch_askpass_variables_ssh_files_and_keygen() {
     });
     assert!(has(&hosts, "the user's ssh folder changed"), "{hosts:?}");
 
-    let (keygen, _) = alarm(&|_| {
+    // ssh-keygen and an ssh of no allowed kind are reported in every mode: a remote window and
+    // a saved-connection window on a local document.
+    let keygen_run = |_: &Machine| {
         let _ = std::process::Command::new("ssh-keygen")
             .args(["-R", "devbox"])
             .status();
-    });
-    assert!(
-        has(&keygen, "started a local program: ssh-keygen -R devbox"),
-        "{keygen:?}"
+    };
+    let ssh_runs = |_: &Machine| {
+        for args in [
+            &[TARGET][..],
+            &["-T", TARGET, "--", "true"],
+            &["-O", "forward", TARGET],
+            &["-N", "-L", "1:x:1", TARGET],
+        ] {
+            let _ = std::process::Command::new("ssh").args(args).status();
+        }
+    };
+    let allowed_ssh = |_: &Machine| {
+        for args in [
+            &["-o", "ControlMaster=yes", "-N", TARGET][..],
+            &[
+                "-o",
+                "ControlMaster=no",
+                "-o",
+                "BatchMode=yes",
+                "-T",
+                TARGET,
+                "--",
+                "true",
+            ],
+            &["-o", "BatchMode=yes", "-O", "check", TARGET],
+            &["-o", "BatchMode=yes", "-O", "exit", TARGET],
+            &["-G", "-N", TARGET],
+            &["-V"],
+        ] {
+            let _ = std::process::Command::new("ssh").args(args).status();
+        }
+    };
+    for (mode, run) in [
+        (
+            "remote",
+            &alarm as &dyn Fn(&dyn Fn(&Machine)) -> (Vec<String>, Vec<String>),
+        ),
+        ("local document", &alarm_local_doc),
+    ] {
+        let (keygen, _) = run(&keygen_run);
+        assert!(
+            has(&keygen, "started ssh-keygen: ssh-keygen -R devbox"),
+            "{mode}: {keygen:?}"
+        );
+        let (ssh, _) = run(&ssh_runs);
+        for want in [
+            format!("ssh {TARGET} "),
+            format!("ssh -T {TARGET} -- true "),
+            format!("ssh -O forward {TARGET} "),
+            format!("ssh -N -L 1:x:1 {TARGET} "),
+        ] {
+            assert!(
+                has(
+                    &ssh,
+                    &format!("started ssh with an argv of no allowed kind: {want}")
+                ),
+                "{mode}: {want}: {ssh:?}"
+            );
+        }
+        let (fine, end) = run(&allowed_ssh);
+        assert!(
+            fine.is_empty() && end.is_empty(),
+            "{mode}: {fine:?} {end:?}"
+        );
+    }
+}
+
+/// [`alarm`] with the step's window a remote one whose local document is active
+/// ([`Sweep::local_doc`]): local programs follow LOCAL's rule.
+fn alarm_local_doc(act: &dyn Fn(&Machine)) -> (Vec<String>, Vec<String>) {
+    let m = Machine::new(Layout::Plain);
+    let host = Host::serving(&m);
+    let sweep = Sweep::new(&m, &host);
+    let step = sweep.step_in(
+        "alarm",
+        None,
+        &|| {
+            sweep.local_doc.set(true);
+            sweep.window()
+        },
+        &|_| act(&m),
     );
+    (step, sweep.finish())
 }
 
 /// What a remote window left running is that window's, though it ends local: git in a folder

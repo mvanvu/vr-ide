@@ -181,33 +181,113 @@ fn split_lines(src: &str) -> Vec<(String, String)> {
     out
 }
 
+/// `t` without its leading attributes (`#[...]`, brackets matched).
+fn strip_attrs(mut t: &str) -> &str {
+    while let Some(rest) = t.strip_prefix("#[") {
+        let mut depth = 1;
+        let end = rest.char_indices().find_map(|(i, c)| {
+            match c {
+                '[' => depth += 1,
+                ']' => depth -= 1,
+                _ => {}
+            }
+            (depth == 0).then_some(i)
+        });
+        match end {
+            Some(i) => t = rest[i + 1..].trim_start(),
+            None => return "",
+        }
+    }
+    t
+}
+
+/// The first word of an item (after `pub`, `pub(...)`, `async`, `unsafe`, `extern "C"`) is one
+/// that starts a function, type, module, impl, use, const, static or macro: such an item ends at
+/// its `;` or its closing brace, never at a comma.
+fn starts_item(t: &str) -> bool {
+    let mut words = t.split_whitespace().peekable();
+    // A qualifier, or the ABI string of `extern "C"`.
+    while words
+        .next_if(|w| {
+            *w == "pub"
+                || w.starts_with("pub(")
+                || w.starts_with('"')
+                || matches!(*w, "async" | "unsafe" | "extern")
+        })
+        .is_some()
+    {}
+    words.next().is_some_and(|w| {
+        matches!(
+            w,
+            "fn" | "struct"
+                | "enum"
+                | "union"
+                | "impl"
+                | "mod"
+                | "trait"
+                | "use"
+                | "const"
+                | "static"
+                | "type"
+                | "macro_rules!"
+        ) || w.starts_with("fn") && !w[2..].starts_with(|c: char| c.is_alphanumeric() || c == '_')
+    })
+}
+
 /// The non-test code lines of `src`: comments removed, items under a test-only attribute left
-/// out (counted by braces; an item without a body ends at its `;`).
+/// out. An item is counted by brackets: it ends where its braces close, at its `;`, at its
+/// comma when it is a field, a struct-literal field, a variant or a match arm without braces,
+/// or where the block around it closes (that line is kept).
 fn code_lines(src: &str) -> Vec<(usize, String)> {
     let mut out = Vec::new();
     let mut skip = false;
     let mut depth = 0i32;
     let mut opened = false;
+    let mut item = false;
+    let mut started = false;
     for (n, (code, bare)) in split_lines(src).into_iter().enumerate() {
         let t = code.trim();
         if !skip && test_attr(t) {
             skip = true;
             depth = 0;
             opened = false;
+            item = false;
+            started = false;
         }
         if skip {
+            let rest = strip_attrs(t);
+            if !started && !rest.is_empty() {
+                started = true;
+                item = starts_item(rest);
+            }
+            let mut outer_closed = false;
             for c in bare.chars() {
                 match c {
                     '{' => {
                         depth += 1;
                         opened = true;
                     }
-                    '}' => depth -= 1,
+                    '(' | '[' => depth += 1,
+                    '}' | ')' | ']' => depth -= 1,
                     _ => {}
                 }
+                if depth < 0 {
+                    outer_closed = true;
+                    break;
+                }
             }
-            let attr_only = t.starts_with("#[") && t.ends_with(']');
-            if (opened && depth <= 0) || (!opened && !attr_only && t.ends_with(';')) {
+            if outer_closed {
+                // The block around the item closed on this line: the item ended before it.
+                skip = false;
+                out.push((n + 1, code));
+                continue;
+            }
+            let ends = if opened {
+                depth <= 0
+            } else {
+                started && depth == 0 && (t.ends_with(';') || (!item && t.ends_with(',')))
+            };
+            if ends {
                 skip = false;
             }
             continue;
@@ -354,20 +434,58 @@ const SPAWNS: &[Allowed] = &[
         1,
         "the supervision shim: this binary, not ssh",
     ),
+    (
+        "crates/vr-ide/src/cleanup/prio.rs",
+        "Watchdog::command(argv, Some(wall), TERM_GRACE)",
+        1,
+        "the cleanup runner: the argv of a cleanup category (no category names ssh: \
+         SSH_WORDS)",
+    ),
+    (
+        "crates/vr-ide/src/cleanup/cat/mod.rs",
+        "prio::command(argv, wall + SHIM_SLACK)",
+        1,
+        "the cleanup runner below the shim (the same argv)",
+    ),
+    (
+        "crates/vr-ide/src/app.rs",
+        "place_table::command(name)",
+        1,
+        "a place-table lookup, not a spawn",
+    ),
 ];
 
 /// Builders of a process: none but `SshEndpoint::command` names ssh.
 const BUILDERS: &[&str] = &["Command::new(", "CommandBuilder::new("];
 
+/// Where `code` calls one of the [`BUILDERS`] (a whole name: `RemoteCommand::new(` is not one),
+/// the text after the opening parenthesis.
+fn builder_args(code: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    for b in BUILDERS {
+        for (at, _) in code.match_indices(b) {
+            let whole = !code[..at].ends_with(|c: char| c.is_alphanumeric() || c == '_');
+            if whole {
+                out.push(code[at + b.len()..].trim_start());
+            }
+        }
+    }
+    out
+}
+
 #[test]
 fn ssh_sources_every_ssh_spawn_is_on_the_allow_list() {
     let code = product_code();
     let calls: Vec<&Line> = (code.iter())
-        .filter(|l| l.code.contains(".command(") || l.code.contains("Command::new(&self.ssh)"))
+        .filter(|l| {
+            l.code.contains(".command(")
+                || l.code.contains("::command(")
+                || l.code.contains("Command::new(&self.ssh)")
+        })
         .collect();
     let mut wrong = against(&calls, SPAWNS);
     for l in &code {
-        let builds = BUILDERS.iter().any(|b| l.code.contains(b));
+        let builds = !builder_args(&l.code).is_empty();
         if builds
             && l.code.to_lowercase().contains("ssh")
             && !l.code.contains("Command::new(&self.ssh)")
@@ -380,6 +498,147 @@ fn ssh_sources_every_ssh_spawn_is_on_the_allow_list() {
             ));
         }
     }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// SEC-S2-26: every string literal of shipped code that is `"ssh"` or starts with `"ssh "` (a
+/// program name, or a command line run through a shell). A program passed as a variable or an
+/// argv handed to a runner can only be ssh through one of these.
+const SSH_WORDS: &[Allowed] = &[
+    (
+        "crates/vr-remote/src/ssh/argv.rs",
+        ".map(|dir| dir.join(\"ssh\"))",
+        1,
+        "find_ssh: the path SshEndpoint::command runs",
+    ),
+    (
+        "crates/vr-ide/src/links.rs",
+        "\"ssh\",",
+        1,
+        "REMOTE_PROGRAMS: a foreground program's name is compared, nothing is run",
+    ),
+    (
+        "crates/vr-remote/src/error.rs",
+        "#[error(\"ssh ",
+        2,
+        "error text",
+    ),
+    (
+        "crates/vr-remote/src/error.rs",
+        "format!(\"ssh ended (exit code {c})",
+        1,
+        "error text",
+    ),
+    (
+        "crates/vr-remote/src/ssh/master.rs",
+        "#[error(\"ssh ",
+        2,
+        "error text",
+    ),
+    (
+        "crates/vr-remote/src/ssh/process.rs",
+        "io::Error::other(\"ssh pipes missing\")",
+        1,
+        "error text",
+    ),
+];
+
+#[test]
+fn ssh_sources_every_ssh_word_is_listed() {
+    let code = product_code();
+    let hits: Vec<&Line> = code
+        .iter()
+        .filter(|l| l.code.contains("\"ssh\"") || l.code.contains("\"ssh "))
+        .collect();
+    let wrong = against(&hits, SSH_WORDS);
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Every process builder of shipped code whose program is not a string literal, and the program
+/// it runs. A literal program is checked by [`ssh_sources_every_ssh_spawn_is_on_the_allow_list`].
+const PROGRAMS: &[Allowed] = &[
+    (
+        "crates/vr-remote/src/ssh/argv.rs",
+        "Command::new(&self.ssh)",
+        1,
+        "ssh (SshEndpoint::command, held to SPAWNS)",
+    ),
+    (
+        "crates/vr-git/src/cmd.rs",
+        "Command::new(&self.inner.exe)",
+        1,
+        "git, the binary vr-git found",
+    ),
+    (
+        "crates/vr-ide/src/desktop.rs",
+        "Command::new(prog)",
+        1,
+        "update-desktop-database, found on PATH by that name",
+    ),
+    (
+        "crates/vr-ide/src/links.rs",
+        "Command::new(program)",
+        1,
+        "the system opener (OPENER: xdg-open / open)",
+    ),
+    (
+        "crates/vr-ide/src/main.rs",
+        "Command::new(exe)",
+        1,
+        "vr-ide itself (current_exe) in a session of its own",
+    ),
+    (
+        "crates/vr-ide/src/reload.rs",
+        "Command::new(exe)",
+        1,
+        "the new vr-ide binary's probe",
+    ),
+    (
+        "crates/vr-ide/src/reload.rs",
+        "Command::new(&plan.exe)",
+        1,
+        "the new vr-ide binary a reload starts",
+    ),
+    (
+        "crates/vr-ide/src/supervise/shim.rs",
+        "Command::new(SELF_EXE)",
+        1,
+        "the supervision shim: this binary",
+    ),
+    (
+        "crates/vr-ide/src/supervise/shim.rs",
+        "Command::new(&a.argv[0])",
+        1,
+        "the argv the shim was handed by Watchdog::command (callers held to SPAWNS)",
+    ),
+    (
+        "crates/vr-remote/src/fetch.rs",
+        "Command::new(curl)",
+        1,
+        "curl, found on PATH by that name (find_curl)",
+    ),
+    (
+        "crates/vr-server/src/pty.rs",
+        "Command::new(&l.program)",
+        1,
+        "the server's PTY program (its shell), on the server",
+    ),
+    (
+        "crates/vr-term/src/terminal.rs",
+        "CommandBuilder::new(&opts.shell)",
+        1,
+        "the local terminal's shell",
+    ),
+];
+
+#[test]
+fn ssh_sources_every_program_variable_is_listed() {
+    let code = product_code();
+    let hits: Vec<&Line> = code
+        .iter()
+        .filter(|l| builder_args(&l.code).iter().any(|a| !a.starts_with('"')))
+        .collect();
+    let wrong = against(&hits, PROGRAMS);
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
@@ -652,5 +911,64 @@ fn d() { Command::new("ssh-keygen"); }
     assert!(
         wrong.iter().any(|w| w.contains("not on the list")),
         "{wrong:?}"
+    );
+}
+
+/// A test-only struct field, struct-literal field or enum variant ends at its comma (or at the
+/// brace that closes its block): the shipped lines after it are read. A test-only function keeps
+/// its signature, `where` clause and body out.
+#[test]
+fn ssh_sources_scanner_ends_a_test_only_field_at_its_comma() {
+    let src = r##"struct S {
+    #[cfg(test)]
+    ran: Vec<u8>,
+    kept_field: u8,
+}
+fn e() -> S {
+    S {
+        #[cfg(test)]
+        ran: Vec::new(),
+        kept_literal: { Command::new("ssh-keygen"); 1 },
+    }
+}
+enum E {
+    #[cfg(test)]
+    #[allow(dead_code)]
+    RanVariant,
+    KeptVariant,
+    #[cfg(any(test, feature = "testkit"))]
+    RanLast
+}
+#[cfg(test)]
+fn g<T>(
+    ran_arg: T,
+) -> u8
+where
+    T: Clone,
+{
+    Command::new("ran"); 0
+}
+fn kept_fn() { Command::new("ssh"); }
+"##;
+    let lines = code_lines(src);
+    let text: Vec<&str> = lines.iter().map(|(_, c)| c.trim()).collect();
+    for kept in [
+        "kept_field: u8,",
+        "kept_literal: { Command::new(\"ssh-keygen\"); 1 },",
+        "KeptVariant,",
+        "fn kept_fn() { Command::new(\"ssh\"); }",
+    ] {
+        assert!(text.contains(&kept), "{kept}: {text:?}");
+    }
+    assert!(
+        text.iter()
+            .all(|l| !l.contains("ran") && !l.contains("Ran") && !l.starts_with("#[")),
+        "{text:?}"
+    );
+    // The braces that close the struct, the literal, `e` and the enum stay.
+    assert_eq!(
+        text.iter().filter(|l| l.starts_with('}')).count(),
+        4,
+        "{text:?}"
     );
 }
