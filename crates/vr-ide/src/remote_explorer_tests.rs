@@ -172,6 +172,10 @@ fn show_until(app: &mut App, row: &str) {
 }
 
 fn select(app: &mut App, path: &Path) {
+    // A row whose listing came late is there once its answer is announced, as the user sees it.
+    if !app.explorer.rows.iter().any(|r| r.path == path) {
+        wait_for(app, 10, |a| a.explorer.rows.iter().any(|r| r.path == path));
+    }
     let i = app
         .explorer
         .rows
@@ -654,9 +658,13 @@ fn remote_explorer_rereads_a_late_listing_once_per_announcement() {
     // The answer comes; its announcement waits in the channel while the link is held again,
     // so the re-read it starts is late as well (a slow link: every listing takes > 300 ms).
     fx.handle.heal();
-    std::thread::sleep(Duration::from_millis(500));
+    let held = held_until_announced(&app, &fx.local.join("src"));
     fx.handle.cut();
     let before = crate::commands::explorer::reload_count();
+    let place = app.places.all()[0].id();
+    for ev in held {
+        app.apply_place_event(place, ev);
+    }
     assert!(
         wait_for(&mut app, 10, |a| has_row(a, "    main.rs")),
         "{:?}",
@@ -690,6 +698,203 @@ fn remote_explorer_empty_root_check_never_waits_on_a_hung_link() {
     );
     assert!(!section(&app).roots[0].missing);
     fx.handle.heal();
+}
+
+/// Takes the SSH place's events off its channel, without applying them, until the late
+/// answer of `dir` is announced among them (an event loop busy elsewhere meanwhile).
+fn held_until_announced(app: &App, dir: &Path) -> Vec<vr_core::FsEvent> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut held = Vec::new();
+    while !held
+        .iter()
+        .any(|ev| matches!(ev, vr_core::FsEvent::Modified(p) if p == dir))
+    {
+        assert!(
+            Instant::now() < deadline,
+            "the answer was never announced: {held:?}"
+        );
+        if let Some(rx) = &app.places.all()[0].watch_rx {
+            held.extend(rx.try_iter());
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    held
+}
+
+/// A by-name check of an empty root that answers after its wait still marks the root missing:
+/// the root stays pending and is re-read once the answer is in.
+#[test]
+fn remote_explorer_a_late_root_check_still_marks_the_missing_root() {
+    crate::commands::explorer::act_loaded(true, false);
+    let (mut app, fx) = window(&[("here.txt", b"decoy")], &[("a.txt", b"a")]);
+    fs::remove_dir_all(&fx.remote).unwrap();
+    show(&mut app);
+    assert!(
+        wait_for(&mut app, 10, |a| section(a).roots[0].missing),
+        "{:?}",
+        rows(&app)
+    );
+    assert!(!section(&app).is_pending(&fx.local));
+    assert_eq!(rows(&app), [HEADER, "ws"]);
+    assert!(fx.local.join("here.txt").exists());
+}
+
+/// A late listing of an empty root (every listing late, as on a loaded machine) still has the
+/// root checked by name: it is marked missing and stops being pending.
+#[test]
+fn remote_explorer_a_late_listing_of_an_empty_root_still_checks_it() {
+    crate::commands::explorer::act_loaded(false, true);
+    let (mut app, fx) = window(&[("here.txt", b"decoy")], &[("a.txt", b"a")]);
+    fs::remove_dir_all(&fx.remote).unwrap();
+    show(&mut app);
+    assert!(
+        wait_for(&mut app, 10, |a| section(a).roots[0].missing
+            && !section(a).is_pending(&fx.local)),
+        "{:?} pending {}",
+        rows(&app),
+        section(&app).is_pending(&fx.local)
+    );
+    assert!(fx.local.join("here.txt").exists());
+}
+
+/// Without a local watcher (`main` may fail to start one) no event comes to pick up a late
+/// root check's answer: the event loop's pass takes it all the same.
+#[test]
+fn remote_explorer_a_late_root_check_lands_without_a_local_watcher() {
+    crate::commands::explorer::act_loaded(true, false);
+    let (mut app, fx) = window_with(&[("here.txt", b"decoy")], &[("a.txt", b"a")], false);
+    fs::remove_dir_all(&fx.remote).unwrap();
+    show(&mut app);
+    assert!(
+        wait_for(&mut app, 10, |a| section(a).roots[0].missing),
+        "{:?}",
+        rows(&app)
+    );
+}
+
+/// An empty root that is there, with every check and listing late: one re-read takes the
+/// check's answer and settles it (not missing, not pending); no further check or re-read
+/// follows on its own.
+#[test]
+fn remote_explorer_a_late_check_of_an_empty_root_settles_with_one_re_read() {
+    crate::commands::explorer::act_loaded(true, true);
+    let (mut app, fx) = window(&[("decoy.txt", b"d")], &[]);
+    show(&mut app);
+    let root = fx.local.clone();
+    assert!(
+        wait_for(&mut app, 10, |a| !a.explorer.sections.is_empty()
+            && section(a).is_loaded()
+            && !section(a).is_pending(&root)),
+        "the root stayed pending: {:?}",
+        rows(&app)
+    );
+    assert!(!section(&app).roots[0].missing);
+    let before = crate::commands::explorer::reload_count();
+    let taken = crate::commands::explorer::late_answer_count();
+    drain_for(&mut app, 1000);
+    let reads = crate::commands::explorer::reload_count() - before;
+    let announced = crate::commands::explorer::late_answer_count() - taken;
+    // On a loaded machine the listing the check's re-read took may really be late: the
+    // fresher one still on its way is announced and re-read once (see the next tests).
+    assert!(
+        reads == 0 || (announced > 0 && reads == 1),
+        "a settled root is read again only on its listing's late answer, once: {reads} re-reads, \
+         {announced} announcements"
+    );
+    assert!(!section(&app).is_pending(&root) && !section(&app).roots[0].missing);
+}
+
+/// The by-name check of an empty root answers before the root's own listing (the helper runs
+/// each stream on a thread of its own): the re-read with the check's answer still gets the
+/// cache's old, empty listing, so the listing's late answer re-reads the root once more and
+/// the server's new file shows; no further re-read follows on its own.
+#[test]
+fn remote_explorer_a_listing_that_outlasts_the_root_check_still_shows_its_files() {
+    let (mut app, fx) = window(&[("decoy.txt", b"d")], &[]);
+    show(&mut app);
+    let root = fx.local.clone();
+    assert!(wait_for(&mut app, 10, |a| !a.explorer.sections.is_empty()
+        && section(a).is_loaded()
+        && !section(a).is_pending(&root)));
+    crate::commands::explorer::hold_root_checks();
+    // A file comes on the server; its watcher event (given here, no server watch runs) is
+    // applied once the link is held, so the root's listing is on its way while its check
+    // answers.
+    fs::write(fx.remote.join("new.txt"), b"n").unwrap();
+    fx.handle.cut();
+    let place = app.places.all()[0].id();
+    app.apply_place_event(place, vr_core::FsEvent::Created(root.join("new.txt")));
+    assert!(
+        wait_for(&mut app, 10, |a| section(a).is_pending(&root)),
+        "the root's check is not on its way: {:?}",
+        rows(&app)
+    );
+    assert_eq!(crate::commands::explorer::answer_held_root_checks(false), 1);
+    assert!(
+        wait_for(&mut app, 10, |a| !section(a).is_pending(&root)),
+        "the check's answer was not taken: {:?}",
+        rows(&app)
+    );
+    assert!(
+        !has_row(&app, "  new.txt"),
+        "the re-read with the check's answer got the old listing: {:?}",
+        rows(&app)
+    );
+    // The root's listing answers now; its announcement re-reads the root.
+    fx.handle.heal();
+    assert!(
+        wait_for(&mut app, 10, |a| has_row(a, "  new.txt")),
+        "the listing's late answer was lost: {:?}",
+        rows(&app)
+    );
+    let before = crate::commands::explorer::reload_count();
+    drain_for(&mut app, 1000);
+    assert_eq!(
+        crate::commands::explorer::reload_count() - before,
+        0,
+        "a settled root is not read again on its own"
+    );
+    assert!(!section(&app).roots[0].missing);
+}
+
+/// On a slow link every listing is late, the re-read with the check's answer included: the
+/// root listing's announcement re-reads the root once more with that answer, and that re-read
+/// is the check's last, so further announcements of the root start no chain of re-reads.
+#[test]
+fn remote_explorer_a_check_answer_re_reads_a_late_root_listing_once() {
+    crate::commands::explorer::act_loaded(true, true);
+    crate::commands::explorer::hold_root_checks();
+    let (mut app, fx) = window(&[("decoy.txt", b"d")], &[]);
+    show(&mut app);
+    let root = fx.local.clone();
+    assert!(
+        wait_for(&mut app, 10, |a| crate::commands::explorer::checks_root(a)
+            && section(a).is_pending(&root)),
+        "the root's check is not on its way: {:?}",
+        rows(&app)
+    );
+    assert_eq!(crate::commands::explorer::answer_held_root_checks(false), 1);
+    assert!(
+        wait_for(&mut app, 10, |a| !section(a).is_pending(&root)),
+        "the check's answer was not taken: {:?}",
+        rows(&app)
+    );
+    // The listing that re-read took was late: the root's announcements come (given here, as
+    // the cache sends them), each taken by the loop's drain at once.
+    let before = crate::commands::explorer::reload_count();
+    let place = app.places.all()[0].id();
+    for _ in 0..2 {
+        app.apply_place_event(place, vr_core::FsEvent::Modified(root.clone()));
+        app.drain_fs_events();
+    }
+    drain_for(&mut app, 500);
+    assert_eq!(
+        crate::commands::explorer::reload_count() - before,
+        1,
+        "the check's answer re-reads a late root listing once, never again"
+    );
+    assert!(!section(&app).is_pending(&root) && !section(&app).roots[0].missing);
+    assert!(fx.local.join("decoy.txt").exists());
 }
 
 #[test]

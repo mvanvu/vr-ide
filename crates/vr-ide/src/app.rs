@@ -2292,7 +2292,7 @@ impl App {
             None => Vec::new(),
         };
         let placed = self.drain_place_events();
-        if self.fs_rx.is_none() && placed.is_empty() {
+        if self.fs_rx.is_none() && placed.is_empty() && !commands::explorer::checks_root(self) {
             return;
         }
         for ev in events {

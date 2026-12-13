@@ -282,6 +282,117 @@ const _: () = assert!(
 /// How long the by-name check of an empty server root may hold the UI.
 const ROOT_CHECK_WAIT: Duration = vr_remote::fs_cache::LIST_WAIT;
 
+#[cfg(test)]
+thread_local! {
+    /// Tests: this thread acts as on a loaded machine (see [`act_loaded`]).
+    static LOADED: std::cell::Cell<(bool, bool)> = const { std::cell::Cell::new((false, false)) };
+}
+
+/// Tests: from now on this thread acts as on a loaded machine: no by-name root check answers
+/// within its wait (`checks`), every listing counts as late (`listings`).
+#[cfg(test)]
+pub fn act_loaded(checks: bool, listings: bool) {
+    LOADED.with(|l| l.set((checks, listings)));
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: the by-name root checks started on this thread, held for the test to answer
+    /// (see [`hold_root_checks`]); `None` while checks ask the server.
+    static HELD_CHECKS: std::cell::RefCell<Option<Vec<Arc<RootCheck>>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Tests: from now on a by-name root check started on this thread asks nothing and answers
+/// when the test says so ([`answer_held_root_checks`]), as a check whose answer comes before
+/// or after the root's listing.
+#[cfg(test)]
+pub fn hold_root_checks() {
+    HELD_CHECKS.with(|h| *h.borrow_mut() = Some(Vec::new()));
+}
+
+/// Tests: answers every held root check with `gone`; how many were held.
+#[cfg(test)]
+pub fn answer_held_root_checks(gone: bool) -> usize {
+    HELD_CHECKS.with(|h| {
+        let held = h
+            .borrow_mut()
+            .as_mut()
+            .map(std::mem::take)
+            .unwrap_or_default();
+        for check in &held {
+            check.answer(gone);
+        }
+        held.len()
+    })
+}
+
+/// [`ROOT_CHECK_WAIT`] (zero for a test acting loaded).
+fn root_check_wait() -> Duration {
+    #[cfg(test)]
+    if LOADED.with(std::cell::Cell::get).0 {
+        return Duration::ZERO;
+    }
+    ROOT_CHECK_WAIT
+}
+
+/// [`LATE_LISTING`] (zero for a test acting loaded).
+fn late_listing() -> Duration {
+    #[cfg(test)]
+    if LOADED.with(std::cell::Cell::get).1 {
+        return Duration::ZERO;
+    }
+    LATE_LISTING
+}
+
+/// The by-name check of an empty server root, run on a thread of its own: its answer
+/// (`Some(gone)`) once that thread has it.
+#[derive(Debug, Default)]
+struct RootCheck {
+    gone: std::sync::Mutex<Option<bool>>,
+    cv: std::sync::Condvar,
+}
+
+impl RootCheck {
+    fn answer(&self, gone: bool) {
+        *self
+            .gone
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(gone);
+        self.cv.notify_all();
+    }
+
+    /// The answer, waiting at most `wait` for it.
+    fn wait(&self, wait: Duration) -> Option<bool> {
+        let until = Instant::now() + wait;
+        let mut gone = self
+            .gone
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while gone.is_none() {
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            gone = self
+                .cv
+                .wait_timeout(gone, left)
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .0;
+        }
+        *gone
+    }
+}
+
+/// A by-name root check's answer, kept for the root's next re-read.
+#[derive(Debug, Clone, Copy)]
+struct RootAnswer {
+    gone: bool,
+    /// Taken on the announcement of the listing that outlasted the check's re-read: this
+    /// re-read is the last one of that check, late or not.
+    last: bool,
+}
+
 /// The project tree as shown: which folders are expanded, the listing of each, the cursor and
 /// the selection. Folders are read only when expanded (huge trees cost nothing until then).
 #[derive(Debug, Clone)]
@@ -310,6 +421,17 @@ pub struct Explorer {
     /// (now in the cache) and is taken as final, even when it comes after the wait again, so a
     /// slow link gets one re-read per announcement, never an endless chain of them.
     announced: HashSet<PathBuf>,
+    /// By-name checks of empty server roots that did not answer within their wait; the root
+    /// stays pending meanwhile. [`flush`] takes each answer once it is in and re-reads its
+    /// root then ([`Explorer::take_root_answers`]).
+    root_checks: HashMap<PathBuf, Arc<RootCheck>>,
+    /// The answers taken so: the re-read uses its root's answer instead of asking again, so a
+    /// slow link gets one check per re-read, never an endless chain of them.
+    root_answers: HashMap<PathBuf, RootAnswer>,
+    /// Roots whose re-read took a check's answer but got a late listing: the cache's older
+    /// one, while the fresher listing is still on its way. Its announcement (`Modified(dir)`)
+    /// re-reads the root once more with the same answer, the last re-read of that check.
+    late_answers: HashMap<PathBuf, bool>,
     /// The hidden / ignored toggles (one pair for every root) and the first root; each
     /// root's folders are listed with that root's own ignore files ([`Explorer::tree_for`]).
     pub tree: Tree,
@@ -371,6 +493,9 @@ impl Explorer {
             copied_place: None,
             pending: HashSet::new(),
             announced: HashSet::new(),
+            root_checks: HashMap::new(),
+            root_answers: HashMap::new(),
+            late_answers: HashMap::new(),
             // place: guarded (`Tree::new` reads nothing; listings use the place's fs)
             tree: Tree::new(root, show_hidden, show_ignored),
             roots: vec![ExplorerRoot {
@@ -448,6 +573,9 @@ impl Explorer {
         self.dirty.retain(|p| kept(p));
         self.pending.retain(|p| kept(p));
         self.announced.retain(|p| kept(p));
+        self.root_checks.retain(|p, _| kept(p));
+        self.root_answers.retain(|p, _| kept(p));
+        self.late_answers.retain(|p, _| kept(p));
         if self.loaded {
             self.rebuild();
         }
@@ -500,22 +628,46 @@ impl Explorer {
                 format!("{} is outside every workspace folder", dir.display()),
             )),
         };
-        let late = started.elapsed() >= LATE_LISTING;
+        let late = started.elapsed() >= late_listing();
         let announced = self.announced.remove(dir);
+        self.late_answers.remove(dir);
+        let check_answer = self
+            .root_answers
+            .get(dir)
+            .filter(|a| !a.last)
+            .map(|a| a.gone);
+        let mut checking = false;
         let listed = match listed {
-            // Only an answer that came in time: a late one is the cache's last listing, and a
-            // link that slow would only hold the UI longer.
-            Ok(nodes) if nodes.is_empty() && self.is_root(dir) && !late => self.empty_root(dir),
-            other => other,
+            Ok(nodes) if nodes.is_empty() && self.is_root(dir) => {
+                let (listed, on_its_way) = self.empty_root(dir, late);
+                checking = on_its_way;
+                listed
+            }
+            other => {
+                // A root with files, or one that cannot be listed: a check's answer is moot.
+                if !matches!(&other, Err(e) if e.kind() == io::ErrorKind::WouldBlock) {
+                    self.root_checks.remove(dir);
+                    self.root_answers.remove(dir);
+                }
+                other
+            }
         };
         let waiting = match &listed {
             Err(e) => e.kind() == io::ErrorKind::WouldBlock,
-            Ok(_) => self.is_remote() && late && !announced,
+            Ok(_) => checking || (self.is_remote() && late && !announced),
         };
         if waiting {
             self.pending.insert(dir.to_path_buf());
         } else {
             self.pending.remove(dir);
+            // A check's answer settled the root, but this listing may be the cache's older one
+            // while the fresher listing is still on its way: its announcement re-reads once more.
+            if late
+                && listed.is_ok()
+                && let Some(gone) = check_answer
+            {
+                self.late_answers.insert(dir.to_path_buf(), gone);
+            }
         }
         let blocked = matches!(&listed, Err(e) if e.kind() == io::ErrorKind::WouldBlock);
         if !blocked && let Some(r) = self.roots.iter_mut().find(|r| r.path == dir) {
@@ -524,40 +676,96 @@ impl Explorer {
         listed
     }
 
-    /// An empty listing of the root `dir`. A server folder that was removed still lists as
-    /// empty through the helper's open handle, so in a remote window the path is asked once
-    /// more by name (only for an empty root): not found there means missing.
-    fn empty_root(&self, dir: &Path) -> io::Result<Vec<Node>> {
+    /// An empty listing of the root `dir`, and whether its by-name check is still on its way.
+    /// The helper lists a server folder deleted under its open handle as empty, so on a
+    /// server the path is asked once more by name (only for an empty root): not found there
+    /// means missing.
+    ///
+    /// `browse` may take its full listing deadline (30 s) on a stalled link: it runs on a
+    /// thread of its own and the UI waits at most ROOT_CHECK_WAIT for it, and not at all after
+    /// a late listing (that one held the UI already) or for a check already on its way. A
+    /// check that has not answered keeps the root pending; [`flush`] re-reads the root once
+    /// its answer is in, and that re-read uses the answer.
+    fn empty_root(&mut self, dir: &Path, late: bool) -> (io::Result<Vec<Node>>, bool) {
+        if let Some(answer) = self.root_answers.remove(dir) {
+            return (root_answer(dir, answer.gone), false);
+        }
+        let (check, waited) = match self.root_checks.remove(dir) {
+            Some(check) => (check, true),
+            None => match self.start_root_check(dir) {
+                Some(check) => (check, late),
+                None => return (Ok(Vec::new()), false),
+            },
+        };
+        let wait = if waited {
+            Duration::ZERO
+        } else {
+            root_check_wait()
+        };
+        match check.wait(wait) {
+            Some(gone) => (root_answer(dir, gone), false),
+            None => {
+                self.root_checks.insert(dir.to_path_buf(), check);
+                (Ok(Vec::new()), true)
+            }
+        }
+    }
+
+    /// Asks the server for the root `dir` by name on a thread of its own; `None` for a tree
+    /// not on a server or when no thread can start (the root counts as still there then).
+    fn start_root_check(&self, dir: &Path) -> Option<Arc<RootCheck>> {
         use vr_proto::msg::RpcError;
         use vr_remote::error::RemoteError;
         let remote = match &self.section {
             Some(s) => s.remote.clone(),
             None => self.fs.1.clone(),
-        };
-        let Some(remote) = remote else {
-            return Ok(Vec::new());
-        };
-        // `browse` may take its full listing deadline (30 s) on a stalled link: it runs on a
-        // thread of its own and the UI waits at most ROOT_CHECK_WAIT for it; no answer in
-        // time counts as "still there" (the next re-read asks again).
-        let (tx, rx) = std::sync::mpsc::channel();
+        }?;
+        let check = Arc::new(RootCheck::default());
+        #[cfg(test)]
+        if HELD_CHECKS
+            .with(|h| h.borrow_mut().as_mut().map(|held| held.push(check.clone())))
+            .is_some()
+        {
+            return Some(check);
+        }
+        let answer = check.clone();
         let path = dir.to_path_buf();
-        let spawned = std::thread::Builder::new()
+        std::thread::Builder::new()
             .name("vr-ide-root-check".into())
             .spawn(move || {
-                let gone = matches!(
+                answer.answer(matches!(
                     remote.browse(&path, false),
                     Err(RemoteError::Rpc(RpcError::NotFound | RpcError::NotDir))
-                );
-                let _ = tx.send(gone);
-            });
-        if spawned.is_ok() && rx.recv_timeout(ROOT_CHECK_WAIT) == Ok(true) {
-            return Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                format!("{} is gone on the server", dir.display()),
-            ));
+                ));
+            })
+            .ok()?;
+        Some(check)
+    }
+
+    /// Takes the answers of root checks that came in since the last pass: each root that is
+    /// still shown is re-read on this flush, taken as final like an announced listing. When
+    /// that listing is late, the listing still on its way gets one more re-read on its
+    /// announcement ([`Explorer::late_answers`]).
+    fn take_root_answers(&mut self) {
+        let answered: Vec<(PathBuf, bool)> = self
+            .root_checks
+            .iter()
+            .filter_map(|(dir, check)| Some((dir.clone(), check.wait(Duration::ZERO)?)))
+            .collect();
+        for (dir, gone) in answered {
+            self.root_checks.remove(&dir);
+            if self.expanded.contains(&dir) {
+                self.root_answers
+                    .insert(dir.clone(), RootAnswer { gone, last: false });
+                self.announced.insert(dir.clone());
+                self.dirty.insert(dir);
+            }
         }
-        Ok(Vec::new())
+    }
+
+    /// A by-name root check of this tree is on its way.
+    fn checks_root(&self) -> bool {
+        !self.root_checks.is_empty()
     }
 
     /// This tree lists a server's files: it is an SSH place's section, or its own file system
@@ -647,6 +855,9 @@ impl Explorer {
         self.children.retain(|p, _| !p.starts_with(dir));
         self.pending.retain(|p| !p.starts_with(dir));
         self.announced.retain(|p| !p.starts_with(dir));
+        self.root_checks.retain(|p, _| !p.starts_with(dir));
+        self.root_answers.retain(|p, _| !p.starts_with(dir));
+        self.late_answers.retain(|p, _| !p.starts_with(dir));
         self.rebuild();
     }
 
@@ -816,6 +1027,17 @@ fn is_gone(e: &io::Error) -> bool {
         )
 }
 
+/// What the by-name check of the root `dir` answered: `gone` is missing, else an empty folder.
+fn root_answer(dir: &Path, gone: bool) -> io::Result<Vec<Node>> {
+    if gone {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("{} is gone on the server", dir.display()),
+        ));
+    }
+    Ok(Vec::new())
+}
+
 /// `dir` of root `root` listed through `fs`, the file system of `place` (a section's): the
 /// paths go out and come back as that place's `At`s, so another place's path is refused by
 /// `PlaceFs` before any I/O.
@@ -944,6 +1166,9 @@ pub fn sync_places(app: &mut App) {
             s.tree.children.clear();
             s.tree.pending.clear();
             s.tree.announced.clear();
+            s.tree.root_checks.clear();
+            s.tree.root_answers.clear();
+            s.tree.late_answers.clear();
             s.tree.filtered.clear();
             s.tree.loaded = false;
         }
@@ -974,6 +1199,9 @@ pub fn sync_places(app: &mut App) {
         s.tree.children.retain(|p, _| !under_missing(p));
         s.tree.pending.retain(|p| !under_missing(p));
         s.tree.announced.retain(|p| !under_missing(p));
+        s.tree.root_checks.retain(|p, _| !under_missing(p));
+        s.tree.root_answers.retain(|p, _| !under_missing(p));
+        s.tree.late_answers.retain(|p, _| !under_missing(p));
         if !(loaded && s.live) {
             continue;
         }
@@ -1724,6 +1952,20 @@ fn note_event(ex: &mut Explorer, ev: &vr_core::FsEvent) {
                 ex.dirty.insert(p.clone());
             }
         }
+        // The late answer of a root listing that a check's re-read outlasted: re-read once
+        // more with the same answer, as an announced listing.
+        FsEvent::Modified(p) if ex.late_answers.contains_key(p) => {
+            if let Some(gone) = ex.late_answers.remove(p)
+                && ex.expanded.contains(p)
+            {
+                #[cfg(test)]
+                LATE_ANSWERS.with(|c| c.set(c.get() + 1));
+                ex.root_answers
+                    .insert(p.clone(), RootAnswer { gone, last: true });
+                ex.announced.insert(p.clone());
+                ex.dirty.insert(p.clone());
+            }
+        }
         // A path the listing does not know yet (a create reported as a change).
         FsEvent::Modified(p) => {
             let known = p
@@ -1747,10 +1989,27 @@ fn note_event(ex: &mut Explorer, ev: &vr_core::FsEvent) {
     }
 }
 
+/// A by-name root check is on its way in the window's tree or a live section: [`flush`] has
+/// its answer to take even when no watcher event comes.
+pub(crate) fn checks_root(app: &App) -> bool {
+    app.explorer.checks_root()
+        || app
+            .explorer
+            .sections
+            .iter()
+            .any(|s| s.live && s.tree.checks_root())
+}
+
 /// Re-reads the folders noted by [`on_fs_event`], keeping expansion, cursor and selection.
 pub fn flush(app: &mut App) {
     attach(app);
     let ex = &mut app.explorer;
+    ex.take_root_answers();
+    for s in &mut ex.sections {
+        if s.live {
+            s.tree.take_root_answers();
+        }
+    }
     let sections = ex.sections.iter().any(|s| !s.tree.dirty.is_empty());
     if ex.dirty.is_empty() && !sections {
         return;
@@ -1782,12 +2041,20 @@ impl Explorer {
 #[cfg(test)]
 thread_local! {
     static RELOADS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static LATE_ANSWERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Folder re-reads done by this thread so far (tests count them).
 #[cfg(test)]
 pub fn reload_count() -> usize {
     RELOADS.with(std::cell::Cell::get)
+}
+
+/// Announcements of a root listing that outlasted its check's re-read, each taken by
+/// [`note_event`] to re-read the root once more, on this thread so far (tests count them).
+#[cfg(test)]
+pub fn late_answer_count() -> usize {
+    LATE_ANSWERS.with(std::cell::Cell::get)
 }
 
 /// A save of ours wrote `path`. The watcher drops events of our own writes (folder watches
