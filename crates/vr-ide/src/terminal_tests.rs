@@ -2505,6 +2505,13 @@ fn a_drag_in_the_editor_area_grid_selects_and_copies() {
     let panel = app.terminal.tabs[0].id();
     assert!(term::selection_for(&app, id, true).is_some());
     assert!(term::selection_for(&app, panel, false).is_none());
+    // The selection is drawn on the editor-area grid: a selected cell's background differs from
+    // an unselected one's on the same grid.
+    let t = draw(&mut app, 80, 24);
+    let buf = t.backend().buffer();
+    let bg = |x: u16, y: u16| buf[(x, y)].bg;
+    assert_ne!(bg(area.x + 2, area.y), bg(area.x + 6, area.y + 3));
+    assert_eq!(bg(area.x + 2, area.y), bg(area.x + 1, area.y + 1));
     clip.set("other").unwrap();
     key(
         &mut app,
@@ -2606,4 +2613,212 @@ fn close_all_and_shutdown_end_each_editor_strip_terminal_once() {
     term::shutdown(&mut app);
     assert!(app.terminal.editor.is_empty() && app.terminal.tabs.is_empty());
     assert_eq!(app.editor_term, None);
+}
+
+// ---- SSH tab views (S6-a, S6-b, D-SSH2-36) ---------------------------------------------------
+
+/// Saved connection [`CONN`] named `name` on `user@host:port`, in `state`.
+fn register(
+    app: &mut App,
+    name: &str,
+    (user, host, port): (&str, &str, u16),
+    state: crate::ssh_conn::model::ConnState,
+) {
+    let entry = crate::ssh_conn::model::SavedConnection {
+        id: CONN,
+        name: name.into(),
+        host: host.into(),
+        port,
+        user: Some(user.into()),
+        auth: crate::ssh_conn::model::AuthKind::Default,
+        start_folder: None,
+        has_password: false,
+        has_passphrase: false,
+    };
+    app.ssh.registry.set_entries(vec![entry]);
+    app.ssh.registry.get_mut(&CONN).unwrap().state = state;
+}
+
+fn connected() -> crate::ssh_conn::model::ConnState {
+    crate::ssh_conn::model::ConnState::Connected { place: CONN_PLACE }
+}
+
+/// The full-screen status row at 80×24.
+fn full_row(app: &mut App) -> String {
+    let t = draw(app, 80, 24);
+    row_text(&t, 23)
+}
+
+/// S6-a, SEC-S2-24: the status row and the strip label of an SSH tab come from the saved fields
+/// only: the OSC 0 title the server set shows nowhere; `:port` only when it is not 22; a long
+/// name is kept whole while `user@host` is cut, keeping its end.
+#[test]
+fn an_ssh_tabs_status_row_and_label_come_from_saved_fields_only() {
+    let (_d, mut app) = strip_app();
+    register(
+        &mut app,
+        "web-prod",
+        ("deploy", "host.example", 22),
+        connected(),
+    );
+    let id = open_ssh(&mut app, "web-prod", TermStatus::Running);
+    let k = app.terminal.editor_index(id).unwrap();
+    app.terminal.editor[k].grid.title = Some("evil-osc-title".into());
+    let row = full_row(&mut app);
+    assert!(
+        row.starts_with(" SSH  web-prod  deploy@host.example "),
+        "{row:?}"
+    );
+    assert!(row.trim_end().ends_with("f11 exit"), "{row:?}");
+    assert!(
+        !row.contains("evil") && !row.contains("remote-title"),
+        "{row:?}"
+    );
+
+    register(
+        &mut app,
+        "web-prod",
+        ("deploy", "host.example", 2222),
+        connected(),
+    );
+    let row = full_row(&mut app);
+    assert!(row.contains("  deploy@host.example:2222 "), "{row:?}");
+
+    let long = "customer-portal-production-eu1";
+    let host = "very-long-hostname.internal.example.com";
+    register(&mut app, long, ("deploy", host, 22), connected());
+    open_ssh(&mut app, long, TermStatus::Running);
+    let row = full_row(&mut app);
+    assert!(row.starts_with(&format!(" SSH  {long}  …")), "{row:?}");
+    assert!(row.contains("example.com "), "{row:?}");
+    assert!(row.trim_end().ends_with("f11 exit"), "{row:?}");
+
+    f11(&mut app);
+    let strip = strip_row(&mut app);
+    assert!(strip.contains(">_ web-prod x"), "{strip:?}");
+    assert!(strip.contains(">_ customer-portal… (2) x"), "{strip:?}");
+    assert!(
+        !strip.contains("evil") && !strip.contains("remote-title"),
+        "{strip:?}"
+    );
+}
+
+/// S6-a: while the connection reconnects the row says which try of how many; offline says so.
+#[test]
+fn ssh_status_row_shows_reconnecting_and_offline() {
+    use crate::ssh_conn::model::{Busy, ConnState, Fail};
+    let (_d, mut app) = strip_app();
+    let at = ("deploy", "host.example", 22);
+    register(
+        &mut app,
+        "web-prod",
+        at,
+        ConnState::Busy(Busy::Reconnecting { n: 2 }),
+    );
+    open_ssh(&mut app, "web-prod", TermStatus::ConnectionLost);
+    let row = full_row(&mut app);
+    assert!(
+        row.starts_with(" SSH  web-prod  deploy@host.example · reconnecting (2/3) "),
+        "{row:?}"
+    );
+    register(
+        &mut app,
+        "web-prod",
+        at,
+        ConnState::Failed {
+            fail: Fail::Offline,
+            details: None,
+        },
+    );
+    let row = full_row(&mut app);
+    assert!(
+        row.starts_with(" SSH  web-prod  deploy@host.example · offline "),
+        "{row:?}"
+    );
+}
+
+/// D-SSH2-36: with an SSH tab holding the keys in the strip, the status bar shows that
+/// terminal's status, never the document hidden under it.
+#[test]
+fn the_status_bar_shows_the_ssh_tab_in_the_strip() {
+    let (_d, mut app) = strip_app();
+    let doc_row = {
+        let t = draw(&mut app, 80, 24);
+        row_text(&t, app.layout.status.y)
+    };
+    assert!(doc_row.contains("a.txt"), "{doc_row:?}");
+    open_ssh(&mut app, "web-prod", TermStatus::Running);
+    f11(&mut app);
+    assert!(term::editor_has_keys(&app));
+    let t = draw(&mut app, 80, 24);
+    let row = row_text(&t, app.layout.status.y);
+    assert!(row.starts_with(" TERM  web-prod"), "{row:?}");
+    assert!(row.contains(" 1/1 "), "{row:?}");
+    assert!(!row.contains("a.txt"), "{row:?}");
+}
+
+/// S6-a / S6-b: until its shell shows something an SSH tab says ` [starting]` in the strip and
+/// draws one dim `Starting the shell on <name>…` line, full screen and in the editor area.
+#[test]
+fn a_starting_ssh_tab_says_so_in_its_label_and_grid() {
+    let (_d, mut app) = strip_app();
+    let id = open_ssh(&mut app, "web-prod", TermStatus::Running);
+    let k = app.terminal.editor_index(id).unwrap();
+    app.terminal.editor[k].set_starting();
+    let t = draw(&mut app, 80, 24);
+    assert!(
+        row_text(&t, 0).starts_with("Starting the shell on web-prod… "),
+        "{}",
+        frame_text(&t)
+    );
+    f11(&mut app);
+    let t = draw(&mut app, 80, 24);
+    let strip = row_text(&t, app.layout.tabs.y);
+    assert!(strip.contains(">_ web-prod [starting] x"), "{strip:?}");
+    let first = row_text(&t, app.layout.editor.y);
+    assert!(
+        first.contains("Starting the shell on web-prod… "),
+        "{first:?}"
+    );
+    // A tab whose shell already drew is not starting.
+    open_ssh(&mut app, "web-prod", TermStatus::Running);
+    f11(&mut app);
+    let strip = strip_row(&mut app);
+    assert!(strip.contains(">_ web-prod (2) x"), "{strip:?}");
+}
+
+/// The vi texts of the SSH tab fit 80×24 whole: the status row while reconnecting, the starting
+/// line and the strip label.
+#[test]
+fn vi_ssh_texts_fit_80x24() {
+    use crate::ssh_conn::model::{Busy, ConnState};
+    let (_d, mut app) = strip_app();
+    app.settings.language = crate::i18n::Lang::Vi;
+    register(
+        &mut app,
+        "web-prod",
+        ("deploy", "host.example", 22),
+        ConnState::Busy(Busy::Reconnecting { n: 2 }),
+    );
+    let id = open_ssh(&mut app, "web-prod", TermStatus::Running);
+    let k = app.terminal.editor_index(id).unwrap();
+    app.terminal.editor[k].set_starting();
+    let t = draw(&mut app, 80, 24);
+    let row = row_text(&t, 23);
+    assert!(
+        row.starts_with(" SSH  web-prod  deploy@host.example · đang kết nối lại (2/3) "),
+        "{row:?}"
+    );
+    assert!(row.trim_end().ends_with("f11 thoát"), "{row:?}");
+    assert!(
+        row_text(&t, 0).starts_with("Đang khởi động shell trên web-prod… "),
+        "{}",
+        frame_text(&t)
+    );
+    f11(&mut app);
+    let strip = strip_row(&mut app);
+    assert!(
+        strip.contains(">_ web-prod [đang khởi động] x"),
+        "{strip:?}"
+    );
 }

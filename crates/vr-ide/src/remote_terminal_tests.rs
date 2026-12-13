@@ -1016,11 +1016,20 @@ fn remote_terminal_ssh_tab_opens_on_its_connection_and_the_17th_is_refused() {
         "printf '\\033]0;evil-title\\007'; echo T-$PWD-$((3*3))",
     );
     wait_ssh(&app, &format!("T-{}-9", server.display()));
-    term::refresh(&mut app);
+    // A frame snapshots the shown tab with a title the server set (the OSC 0 above, or the
+    // shell's own prompt title).
+    let t = crate::terminal_tests::draw(&mut app, 80, 24);
+    let server_title = ssh_tab(&app).grid.title.clone().expect("a server title");
     assert_eq!(
         ssh_tab(&app).title(),
         "web-prod",
         "the remote title is never shown"
+    );
+    let row = crate::terminal_tests::row_text(&t, 23);
+    assert!(row.starts_with(" SSH  web-prod  bob@devbox "), "{row:?}");
+    assert!(
+        !row.contains("evil") && !row.contains(&server_title),
+        "{row:?}"
     );
 
     // 15 more (fakes) make 16; the 17th is refused and nothing opens.

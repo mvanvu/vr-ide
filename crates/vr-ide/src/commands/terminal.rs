@@ -290,6 +290,12 @@ impl TermTab {
         !self.seen_output && self.running()
     }
 
+    /// Marks a tab as one whose program has shown nothing yet (rendering tests).
+    #[cfg(test)]
+    pub fn set_starting(&mut self) {
+        self.seen_output = false;
+    }
+
     /// Takes a fresh snapshot; true when the view was scrolled back, in step with the last
     /// snapshot, and still shows the same lines in the same rows, so a selection on it still
     /// covers its text. Below the top of the history the emulator moves the offset by exactly
@@ -502,6 +508,13 @@ impl TerminalPanel {
         }
     }
 
+    /// The selection to draw on terminal `id`: in the editor area (`editor_area`) only when that
+    /// grid took it, in the panel or full screen only when no editor-area grid did.
+    pub fn selection_on(&self, id: TermId, editor_area: bool) -> Option<Selection> {
+        let owner = editor_area.then_some(id);
+        (self.sel_on == owner).then_some(self.selection).flatten()
+    }
+
     pub fn tab(&self, slot: Slot) -> Option<&TermTab> {
         match slot {
             Slot::Panel(i) => self.tabs.get(i),
@@ -631,13 +644,9 @@ fn sel_slot(app: &App) -> Option<Slot> {
     }
 }
 
-/// The selection to draw on terminal `id`: drawn in the editor area (`editor_area`) only when
-/// that grid took it, in the panel or full screen only when no editor-area grid did.
+/// [`TerminalPanel::selection_on`] of the window.
 pub fn selection_for(app: &App, id: TermId, editor_area: bool) -> Option<Selection> {
-    let owner = editor_area.then_some(id);
-    (app.terminal.sel_on == owner)
-        .then_some(app.terminal.selection)
-        .flatten()
+    app.terminal.selection_on(id, editor_area)
 }
 
 /// The editor-strip terminal at strip entry `i` (entries after the documents, D1).
@@ -2429,10 +2438,12 @@ fn grid_mouse(app: &mut App, ev: &MouseEvent, slot: Slot, grid_area: Rect, owner
         app.terminal.sel_on = owner;
     }
     let mine = app.terminal.sel_on == owner;
-    // Links of the panel's grid only (an editor-strip terminal opens no local path, SEC-S2-24).
-    if matches!(slot, Slot::Panel(_))
-        && crate::links::mouse(app, crate::links::Pane::Terminal, ev, grid_area)
-    {
+    // An editor-strip terminal's links open URLs only, never a path (SEC-S2-24).
+    let pane = match slot {
+        Slot::Panel(_) => crate::links::Pane::Terminal,
+        Slot::Editor(_) => crate::links::Pane::Ssh,
+    };
+    if crate::links::mouse(app, pane, ev, grid_area) {
         return;
     }
     if matches!(ev.kind, MK::Down(_)) {

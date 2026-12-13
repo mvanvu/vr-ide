@@ -11,7 +11,7 @@
 //!   in the editor at that line, only when the path is an existing regular file under the
 //!   session's folder (a terminal: the workspace folders and the folder it started in) on this
 //!   machine; relative paths start in the folder of the foreground program of the terminal (the
-//!   shell, or the program it runs); a session on an SSH place, or a
+//!   shell, or the program it runs); a session on an SSH place (an SSH tab included), or a
 //!   terminal whose foreground program is a remote login (`ssh`, `mosh`, ...) never opens a path
 //!   locally (AC-L3, AC-L4).
 //!
@@ -43,6 +43,9 @@ use crate::commands::registry::CmdArgs;
 pub enum Pane {
     /// The active tab of the terminal panel.
     Terminal,
+    /// The editor-strip terminal shown in the editor area or full screen: a shell on a server,
+    /// whose links open URLs only (SEC-S2-24).
+    Ssh,
 }
 
 /// Link state of the window (`App.links`).
@@ -59,6 +62,7 @@ pub struct Links {
     /// Where each pane's grid cells were drawn in the last frame (`None`: not drawn): a
     /// modifier-only pointer update finds its pane here.
     term_grid: Cell<Option<Rect>>,
+    ssh_grid: Cell<Option<Rect>>,
 }
 
 impl Links {
@@ -70,6 +74,7 @@ impl Links {
     fn grid_cell(&self, pane: Pane) -> &Cell<Option<Rect>> {
         match pane {
             Pane::Terminal => &self.term_grid,
+            Pane::Ssh => &self.ssh_grid,
         }
     }
 }
@@ -262,6 +267,7 @@ pub(crate) fn underline(
 /// Before a frame is drawn: no pane grid and no target line is known yet.
 pub(crate) fn frame_start(links: &Links) {
     links.term_grid.set(None);
+    links.ssh_grid.set(None);
     if let Some(h) = &links.hover {
         h.line.borrow_mut().take();
     }
@@ -303,11 +309,13 @@ pub(crate) fn follow_modifiers(app: &mut App, ev: &MouseEvent) {
         return;
     }
     let at = Position::new(ev.column, ev.row);
-    let pane = Pane::Terminal;
-    if let Some(r) = app.links.grid_rect(pane)
-        && r.contains(at)
-    {
-        app.links.hover = hit(app, pane, ev, r).map(|(_, h)| h);
+    for pane in [Pane::Terminal, Pane::Ssh] {
+        if let Some(r) = app.links.grid_rect(pane)
+            && r.contains(at)
+        {
+            app.links.hover = hit(app, pane, ev, r).map(|(_, h)| h);
+            return;
+        }
     }
 }
 
@@ -431,6 +439,10 @@ fn hit(app: &App, pane: Pane, ev: &MouseEvent, area: Rect) -> Option<(Open, Hove
 fn grid_of(app: &App, pane: Pane) -> Option<&Grid> {
     match pane {
         Pane::Terminal => app.terminal.active_tab().map(|t| &t.grid),
+        Pane::Ssh => {
+            let k = crate::commands::terminal::shown_editor(app)?;
+            app.terminal.editor.get(k).map(|t| &t.grid)
+        }
     }
 }
 
@@ -451,6 +463,8 @@ pub(crate) struct Local {
 
 fn local_of(app: &App, pane: Pane) -> Option<Local> {
     match pane {
+        // A shell on a server: its paths are never this machine's.
+        Pane::Ssh => None,
         Pane::Terminal => {
             let tab = app.terminal.active_tab()?;
             if tab.is_remote() {

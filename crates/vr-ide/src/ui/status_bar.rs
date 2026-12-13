@@ -176,7 +176,9 @@ fn render_bar(buf: &mut Buffer, area: Rect, app: &App, theme: &Theme) {
     if area.width == 0 {
         return;
     }
-    if crate::commands::terminal::has_focus(app) {
+    // A focused terminal, the SSH tab shown in the editor area included: its status, never
+    // that of the document hidden under it (D-SSH2-36).
+    if crate::commands::terminal::focus_slot(app).is_some() {
         crate::ui::terminal_view::render_status(buf, area, app, theme);
         return;
     }
