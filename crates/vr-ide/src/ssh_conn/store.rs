@@ -15,10 +15,17 @@
 //! start_folder = "/srv/project-a"
 //! has_password = false
 //! has_passphrase = true
+//!
+//! [recovery]
+//! "<32 hex>" = "ssh-host.example-0123456789abcdef"
 //! ```
 //!
 //! The file never holds a secret or an install id: only whether a secret is kept in the secret
-//! store (SEC-S2-2). It is read only when it is the user's own regular file, not writable by
+//! store (SEC-S2-2), and, under `[recovery]`, the recovery prefix of the server each entry last
+//! connected to (the server's host name and a hash of the helper's install id,
+//! [`crate::recovery::place_prefix`]), so that Remove of an entry that is not connected finds its
+//! recovery copies. A file without `[recovery]` loads as before; a prefix of another shape or
+//! of an id the file does not list is ignored. It is read only when it is the user's own regular file, not writable by
 //! group or others, at most 256 KiB and 128 connections; otherwise the whole list is refused
 //! with one [`Refused`] reason and the file is never rewritten (SEC-S2-1). Every change re-reads
 //! the file under an exclusive `flock` and replaces it with a private temp file, synced and
@@ -29,6 +36,7 @@
 //! follow the [`Target`] rules, so what reaches ssh are only the words of a validated `Target`
 //! ([`target`]). An entry that fails at load is kept as it is and shown as an invalid entry.
 
+use std::collections::BTreeMap;
 // place: local-state (vr-ide own state and /proc, never a server path)
 use std::fs::{File, Metadata, OpenOptions};
 use std::io::{self, Read, Write};
@@ -378,12 +386,14 @@ impl Store {
         Ok(Saved { conn, list })
     }
 
-    /// Takes the entry `id` out (nothing to do when it is not there). With `pending`, the id
-    /// joins `pending_delete` in the same write: its secrets are still to be deleted.
+    /// Takes the entry `id` and its recovery prefix out (nothing to do when it is not there).
+    /// With `pending`, the id joins `pending_delete` in the same write: its secrets are still to
+    /// be deleted.
     pub fn remove(&self, id: ConnId, pending: bool) -> Result<List, SaveError> {
         let text = id.to_string();
         self.change(|data, _| {
             data.connections.retain(|e| e.id != text);
+            data.recovery.remove(&text);
             if pending && !data.pending_delete.contains(&text) {
                 data.pending_delete.push(text.clone());
             }
@@ -423,6 +433,40 @@ impl Store {
             Ok(())
         })
         .map(|((), list)| list)
+    }
+
+    /// The recovery prefix saved with each entry of the file: only an entry the file lists,
+    /// only a prefix of the shape [`crate::recovery::place_prefix`] makes ([`prefix_ok`]).
+    /// Empty when the file is missing or refused.
+    pub fn recovery_prefixes(&self) -> Vec<(ConnId, String)> {
+        let Ok(Some((data, list))) = self.read() else {
+            return Vec::new();
+        };
+        (data.recovery.iter())
+            .filter(|(_, p)| prefix_ok(p))
+            .filter_map(|(id, p)| Some((id.parse::<ConnId>().ok()?, p.clone())))
+            .filter(|(id, _)| list.get(id).is_some())
+            .collect()
+    }
+
+    /// Saves `prefix` as the recovery prefix of entry `id` (the server it connected to). No
+    /// write when it is already saved; a prefix of another shape is never written.
+    pub fn set_recovery_prefix(&self, id: ConnId, prefix: &str) -> Result<(), SaveError> {
+        if !prefix_ok(prefix) {
+            return Err(SaveError::Invalid(Vec::new()));
+        }
+        if (self.recovery_prefixes().iter()).any(|(i, p)| *i == id && p == prefix) {
+            return Ok(());
+        }
+        let text = id.to_string();
+        self.change(|data, list| {
+            if list.get(&id).is_none() {
+                return Err(SaveError::Gone);
+            }
+            data.recovery.insert(text, prefix.to_string());
+            Ok(())
+        })
+        .map(drop)
     }
 
     /// Reads the file, then runs `f` on its content and writes the result, all under the lock,
@@ -644,6 +688,9 @@ pub(crate) struct FileData {
     pub(crate) pending_delete: Vec<String>,
     #[serde(default, rename = "connection")]
     pub(crate) connections: Vec<FileEntry>,
+    /// Entry id → recovery prefix of the server it last connected to.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) recovery: BTreeMap<String, String>,
 }
 
 impl Default for FileData {
@@ -652,8 +699,28 @@ impl Default for FileData {
             version: VERSION,
             pending_delete: Vec::new(),
             connections: Vec::new(),
+            recovery: BTreeMap::new(),
         }
     }
+}
+
+/// The shape of a recovery prefix ([`crate::recovery::place_prefix`]): `ssh-`, a host of 1 to
+/// 32 bytes of letters, digits, `.`, `-` and `_`, then `-` and 16 lowercase hex digits. Any
+/// other text could match copies that are not this server's, so it is never used.
+pub(crate) fn prefix_ok(p: &str) -> bool {
+    let Some(rest) = p.strip_prefix("ssh-") else {
+        return false;
+    };
+    let Some((host, hash)) = rest.rsplit_once('-') else {
+        return false;
+    };
+    !host.is_empty()
+        && host.len() <= 32
+        && host
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, '.' | '-' | '_'))
+        && hash.len() == 16
+        && hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 /// One `[[connection]]` table. A missing field reads as empty and fails validation, so the

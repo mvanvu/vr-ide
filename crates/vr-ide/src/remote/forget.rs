@@ -312,6 +312,14 @@ fn delete_recovery(
     if let Some(h) = holder(app, id, install) {
         return (0, Vec::new(), Some(h.name()));
     }
+    let (deleted, failed) = delete_listed(dir, prefix, files);
+    (deleted, failed, None)
+}
+
+/// Deletes those of `files` that are still this user's regular copies named with `prefix` in
+/// `dir`. Returns how many went and the names of those that could not (one already gone, or no
+/// longer such a copy, counts as neither).
+fn delete_listed(dir: &Path, prefix: &str, files: &[PathBuf]) -> (usize, Vec<String>) {
     let now = copies_with_prefix(dir, prefix);
     let mut deleted = 0;
     let mut failed = Vec::new();
@@ -331,7 +339,119 @@ fn delete_recovery(
             Err(_) => failed.push(name),
         }
     }
-    (deleted, failed, None)
+    (deleted, failed)
+}
+
+/// The recovery copies of a saved connection that is not up, found by the recovery prefix saved
+/// with it (the server it last connected to; D-SSH2-51).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SavedCopies {
+    /// No copy of it is in the recovery folder.
+    None,
+    /// These copies are its own: Remove deletes them.
+    Delete(Vec<PathBuf>),
+    /// SSH copies are there that cannot be told apart from another's (no prefix saved, another
+    /// saved entry with the same prefix, an open place whose server is not known yet): kept.
+    Kept,
+    /// An open place on the same server (named) may use them: kept.
+    Shared(String),
+}
+
+/// What Remove does with the recovery copies of a saved connection that is not up, whose saved
+/// recovery prefix is `prefix`; `others` are the prefixes saved with the other entries. A
+/// prefix of another shape is never matched ([`crate::ssh_conn::store::prefix_ok`]); without a
+/// prefix, the folder's SSH copies are kept.
+pub(crate) fn saved_copies(app: &App, prefix: Option<&str>, others: &[String]) -> SavedCopies {
+    let Some(dir) = app.recovery_dir.as_deref() else {
+        return SavedCopies::None;
+    };
+    let Some(prefix) = prefix.filter(|p| crate::ssh_conn::store::prefix_ok(p)) else {
+        return if holds_ssh_copies(app) {
+            SavedCopies::Kept
+        } else {
+            SavedCopies::None
+        };
+    };
+    let files = copies_with_prefix(dir, prefix);
+    if files.is_empty() {
+        return SavedCopies::None;
+    }
+    saved_holder(app, prefix, others).unwrap_or(SavedCopies::Delete(files))
+}
+
+/// Who else may use the copies named with `prefix`: an open place on that server, or (kept
+/// unnamed) another saved entry with that prefix or an open place whose server is not known.
+fn saved_holder(app: &App, prefix: &str, others: &[String]) -> Option<SavedCopies> {
+    let places = app.places.all();
+    if let Some(o) = (places.iter()).find(|o| known_server(o) && o.recovery_prefix() == prefix) {
+        return Some(SavedCopies::Shared(crate::remote::host(app, o.id())));
+    }
+    let unknown = places.iter().any(|o| !known_server(o));
+    (unknown || others.iter().any(|p| p == prefix)).then_some(SavedCopies::Kept)
+}
+
+/// The names S7 shows for recovery copies: the file part after the place prefix (`a.txt` of
+/// `<stamp>-<prefix>@a.txt`, without a `<root>+` part), sanitized.
+pub(crate) fn copy_names(files: &[PathBuf]) -> Vec<String> {
+    (files.iter())
+        .map(|f| {
+            let name = f.file_name().unwrap_or_default().to_string_lossy();
+            let rest = name.split_once('@').map_or(&*name, |(_, r)| r);
+            sanitize(rest.split_once('+').map_or(rest, |(_, r)| r))
+        })
+        .collect()
+}
+
+/// Deletes the copies `files` S7 listed for removed entry `name`, whose saved recovery prefix
+/// was `prefix`, after the entry left the store (SEC-S2-10 order), checked again now: while
+/// another may use them ([`saved_holder`]; `others`: the prefixes still saved) none goes; else
+/// only listed names still this user's regular copies with that prefix go. Notices say what was
+/// done.
+pub(crate) fn delete_saved_copies(
+    app: &mut App,
+    name: &str,
+    prefix: &str,
+    files: &[PathBuf],
+    others: &[String],
+) {
+    let (Some(dir), true) = (app.recovery_dir.clone(), !files.is_empty()) else {
+        return;
+    };
+    if !crate::ssh_conn::store::prefix_ok(prefix) {
+        return;
+    }
+    let name = sanitize(name);
+    match saved_holder(app, prefix, others) {
+        Some(SavedCopies::Shared(other)) => {
+            let text = app.tf(
+                "ssh_conn.rm_recovery_kept",
+                &[("name", &name), ("other", &other)],
+            );
+            return app.info(text);
+        }
+        Some(_) => {
+            let text = app.tf("ssh_conn.rm_unmatched", &[("name", &name)]);
+            return app.info(text);
+        }
+        None => {}
+    }
+    let (deleted, failed) = delete_listed(&dir, prefix, files);
+    if deleted > 0 {
+        let a: [(&str, &dyn std::fmt::Display); 2] = [("name", &name), ("n", &deleted)];
+        let text = crate::i18n::pick(
+            deleted,
+            app.tf("ssh_conn.rm_recovery_done_one", &a),
+            app.tf("ssh_conn.rm_recovery_done_many", &a),
+        );
+        app.info(text);
+    }
+    if !failed.is_empty() {
+        let text = app.tf(
+            "ssh_conn.rm_recovery_failed",
+            &[("name", &name), ("files", &failed.join(", "))],
+        );
+        app.warn(text);
+    }
 }
 
 /// The helper removals that ended since the last tick, each told once (from `remote::tick`).
