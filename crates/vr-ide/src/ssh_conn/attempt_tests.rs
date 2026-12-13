@@ -524,6 +524,90 @@ fn connect_twice_or_while_another_window_holds_the_lock() {
     drop(other);
 }
 
+/// A child another thread forked, held between its fork and its exec until dropped: it holds a
+/// copy of every fd of this process, close-on-exec ones too, as each ssh spawn does for a moment.
+struct PausedFork {
+    go: Option<std::io::PipeWriter>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl PausedFork {
+    fn start() -> PausedFork {
+        use std::io::Read;
+        use std::os::unix::process::CommandExt;
+        let (mut ready_r, ready_w) = std::io::pipe().unwrap();
+        let (go_r, go_w) = std::io::pipe().unwrap();
+        let thread = std::thread::spawn(move || {
+            let mut cmd = std::process::Command::new("true");
+            // SAFETY: the hook makes only async-signal-safe calls (one write, one read).
+            unsafe {
+                cmd.pre_exec(move || {
+                    let _ = rustix::io::write(&ready_w, b"r");
+                    let mut b = [0u8; 1];
+                    let _ = rustix::io::read(&go_r, &mut b[..]);
+                    Ok(())
+                });
+            }
+            let mut child = cmd.spawn().unwrap();
+            child.wait().unwrap();
+        });
+        let mut b = [0u8; 1];
+        ready_r.read_exact(&mut b).unwrap();
+        PausedFork {
+            go: Some(go_w),
+            thread: Some(thread),
+        }
+    }
+}
+
+impl Drop for PausedFork {
+    fn drop(&mut self) {
+        use std::io::Write;
+        if let Some(mut go) = self.go.take() {
+            let _ = go.write_all(b"g");
+        }
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+#[test]
+fn a_dropped_lock_is_free_while_another_thread_forks() {
+    let w = World::new(AuthKind::Default);
+    let lock = lock_id(w.state.path(), &w.id()).unwrap().expect("free");
+    let fork = PausedFork::start();
+    assert!(!w.lock_free(), "a held lock is still refused");
+    drop(lock);
+    assert!(
+        w.lock_free(),
+        "a dropped lock is free while a forked child still holds its fd"
+    );
+    drop(fork);
+}
+
+#[test]
+fn a_connect_is_not_refused_while_another_thread_forks() {
+    let mut w = World::new(AuthKind::Default);
+    w.connect(Started::User);
+    // The child is forked while the attempt holds the lock, and execs only after the reconnect.
+    let fork = PausedFork::start();
+    w.rig.wait_result(Err(MasterExit::Refused));
+    w.settle("failure");
+    assert_eq!(w.failed(), Some(Fail::Unreachable));
+    let id = w.id();
+    registry::connect(&mut w.app, id, Started::User);
+    assert_eq!(
+        w.state(),
+        ConnState::Busy(Busy::Connecting),
+        "a new attempt, not OtherWindow"
+    );
+    w.rig.wait_result(Err(MasterExit::Refused));
+    w.settle("second failure");
+    assert_eq!(w.failed(), Some(Fail::Unreachable));
+    drop(fork);
+}
+
 #[test]
 fn a_retry_gets_a_new_attempt_number_and_its_own_questions() {
     let mut w = World::new(AuthKind::Password);
@@ -968,8 +1052,7 @@ fn secret_the_keyring_refused_is_held_reused_and_dropped_on_rejection() {
     w.rig.wait_result(Ok(()));
     w.settle("helper failure");
     w.until("held", |w| w.app.ssh.registry.list()[0].holds_secret());
-    // A real-ssh test forking at the same moment holds every open fd until its exec.
-    w.until("lock free", |w| w.lock_free());
+    assert!(w.lock_free());
 
     // The next attempt gets the held copy without reading the keyring.
     let gets_before = w.store.calls().len();
@@ -1342,8 +1425,47 @@ fn server_and_helper_errors_carry_vr_ide_s_text_as_their_detail() {
             "ssh's output line stays empty: the text is vr-ide's own"
         );
         assert_eq!(count(&w.rig.log, "end"), 1);
-        // A real-ssh test forking at the same moment holds every open fd until its exec.
-        w.until("lock free", |w| w.lock_free());
+        assert!(w.lock_free());
+    }
+}
+
+#[test]
+fn helper_end_after_the_login_keeps_only_ssh_s_words() {
+    let step = Step::Uploading { sent: 1, total: 2 };
+    let reset = "Connection reset by peer";
+    for (err, details) in [
+        (ConnectError::MasterGone, None),
+        (ConnectError::Timeout(step), None),
+        (
+            ConnectError::Ssh {
+                code: Some(255),
+                tail: format!("{reset}\n"),
+            },
+            Some(reset.to_string()),
+        ),
+        (
+            ConnectError::Ssh {
+                code: None,
+                tail: String::new(),
+            },
+            None,
+        ),
+    ] {
+        let what = format!("{err:?}");
+        let mut w = World::new(AuthKind::Default);
+        *w.rig.helper.lock().unwrap() = Some(Err(err));
+        w.connect(Started::User);
+        w.rig.wait_result(Ok(()));
+        w.settle("helper failure");
+        assert_eq!(
+            w.state(),
+            ConnState::Failed {
+                fail: Fail::Offline,
+                details
+            },
+            "{what}: \"ssh said:\" holds ssh's stderr tail or nothing, never vr-ide's text"
+        );
+        assert!(w.lock_free(), "{what}");
     }
 }
 

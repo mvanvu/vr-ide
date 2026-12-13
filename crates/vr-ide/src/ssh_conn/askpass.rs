@@ -140,7 +140,7 @@ fn prompt_host(g_host: &GHost) -> &str {
 
 /// The name ssh stores and looks up the host key under, as its unknown-host-key question shows
 /// it: the alias as set, else the hostname, as `[hostname]:port` for a port other than 22.
-pub(crate) fn host_key_name(g_host: &GHost) -> String {
+fn host_key_name(g_host: &GHost) -> String {
     match &g_host.host_key_alias {
         Some(alias) => alias.clone(),
         None if g_host.port == 22 => g_host.hostname.clone(),

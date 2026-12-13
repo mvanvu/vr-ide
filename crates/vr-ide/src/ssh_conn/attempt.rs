@@ -496,7 +496,17 @@ pub fn run(
 /// `flock` on `<state>/ssh-locks/<id>`, released when dropped.
 #[derive(Debug)]
 pub struct IdLock {
-    _fd: OwnedFd,
+    fd: OwnedFd,
+}
+
+impl Drop for IdLock {
+    /// Unlocks before the fd closes. A child another thread of vr-ide forked holds a copy of
+    /// every fd until its exec; the lock belongs to the open file, so closing only our copy would
+    /// leave it held by that child, and a connect of the id in that moment would be refused.
+    fn drop(&mut self) {
+        // place: local-state (the unlock of the connection's lock file)
+        let _ = rustix::fs::flock(&self.fd, rustix::fs::FlockOperation::Unlock);
+    }
 }
 
 /// Takes the lock of `id`; `Ok(None)`: another window holds it. The lock folder must be our own
@@ -526,7 +536,7 @@ pub fn lock_id(state: &Path, id: &ConnId) -> io::Result<Option<IdLock>> {
     let fd = rustix::fs::open(dir.join(id.to_string()), flags, Mode::RUSR | Mode::WUSR)?;
     // place: local-state (the lock on that file)
     match rustix::fs::flock(&fd, FlockOperation::NonBlockingLockExclusive) {
-        Ok(()) => Ok(Some(IdLock { _fd: fd })),
+        Ok(()) => Ok(Some(IdLock { fd })),
         Err(rustix::io::Errno::WOULDBLOCK) => Ok(None),
         Err(e) => Err(e.into()),
     }
@@ -688,9 +698,9 @@ pub fn fail_of(
                     },
                     None,
                 ),
-                C::MasterGone | C::Timeout(_) | C::Ssh { .. } => {
-                    (Fail::Offline, text_details(&text))
-                }
+                // "ssh said:" shows only ssh's own words: its stderr tail, never vr-ide's text.
+                C::Ssh { tail, .. } => (Fail::Offline, details(tail.as_bytes())),
+                C::MasterGone | C::Timeout(_) => (Fail::Offline, None),
                 _ => (helper_failed(&text), None),
             }
         }

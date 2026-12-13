@@ -233,7 +233,7 @@ const MARKED: &[(&str, &str, usize)] = &[
     // state files, the user's keyring socket, `/proc` and the account files on this machine.
     ("ssh_conn/askpass.rs", "local-state", 18),
     // A connect attempt's per-connection lock and its own control socket folder.
-    ("ssh_conn/attempt.rs", "local-state", 7),
+    ("ssh_conn/attempt.rs", "local-state", 8),
     ("ssh_conn/secret_store.rs", "local-state", 2),
     ("ssh_conn/store.rs", "local-state", 18),
     ("workspace.rs", "guarded", 5),
