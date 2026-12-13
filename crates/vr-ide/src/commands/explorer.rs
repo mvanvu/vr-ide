@@ -269,9 +269,10 @@ pub(crate) fn section_title(target: &str) -> String {
     format!("SSH: {}", host_label(target))
 }
 
-/// A listing that took this long may be the last one kept while a fresher one is on its way:
-/// RemoteFs answers from its cache after waiting `LIST_WAIT` and announces the late answer.
-/// Derived from that wait, a little below it so the timer's jitter does not hide a late one.
+/// A listing that took this long held the UI already: an empty root's by-name check is not
+/// waited for after it. Whether the folder waits for a fresher listing is told by the answer
+/// itself ([`vr_remote::fs::take_listed`]), never by this time. Derived from RemoteFs's
+/// `LIST_WAIT`, a little below it so the timer's jitter does not hide a late one.
 const LATE_LISTING: Duration =
     vr_remote::fs_cache::LIST_WAIT.saturating_sub(Duration::from_millis(50));
 const _: () = assert!(
@@ -289,7 +290,7 @@ thread_local! {
 }
 
 /// Tests: from now on this thread acts as on a loaded machine: no by-name root check answers
-/// within its wait (`checks`), every listing counts as late (`listings`).
+/// within its wait (`checks`), every listing is measured late (`listings`).
 #[cfg(test)]
 pub fn act_loaded(checks: bool, listings: bool) {
     LOADED.with(|l| l.set((checks, listings)));
@@ -419,14 +420,21 @@ pub struct Explorer {
     pending: HashSet<PathBuf>,
     /// Folders whose late answer was just announced: the next listing of each is that answer
     /// (now in the cache) and is taken as final, even when it comes after the wait again, so a
-    /// slow link gets one re-read per announcement, never an endless chain of them.
+    /// slow link gets one re-read per announcement, never an endless chain of them. Unless the
+    /// cache tells that listing early (the announcement is still to come: the event taken for
+    /// it was a change of the folder itself), then the folder waits for the real one.
     announced: HashSet<PathBuf>,
     /// Folders a watcher event changed (a create, remove or rename in them, a change of a path
-    /// their listing does not know, a rescan) since the last flush. A late listing of one of
+    /// their listing does not know, the folder itself, a rescan) since the last flush. A late listing of one of
     /// them is never final, announced or not: the listing kept may be older than that change,
     /// so the folder stays pending until a fresher listing is announced. A set, so the order
     /// of the events within one drain does not matter.
     touched: HashSet<PathBuf>,
+    /// Folders whose cache announcement (`Modified(dir)`) is still to come: every listing
+    /// answered from the cache's older one, or not at all yet, has one. When nobody waits for
+    /// it any more (that listing was final, or a fresher one was read meanwhile) it is taken
+    /// and dropped, so a `Modified(dir)` after it is a change of the folder itself.
+    owed: HashSet<PathBuf>,
     /// By-name checks of empty server roots that did not answer within their wait; the root
     /// stays pending meanwhile. [`flush`] takes each answer once it is in and re-reads its
     /// root then ([`Explorer::take_root_answers`]).
@@ -500,6 +508,7 @@ impl Explorer {
             pending: HashSet::new(),
             announced: HashSet::new(),
             touched: HashSet::new(),
+            owed: HashSet::new(),
             root_checks: HashMap::new(),
             root_answers: HashMap::new(),
             late_answers: HashMap::new(),
@@ -581,6 +590,7 @@ impl Explorer {
         self.pending.retain(|p| kept(p));
         self.announced.retain(|p| kept(p));
         self.touched.retain(|p| kept(p));
+        self.owed.retain(|p| kept(p));
         self.root_checks.retain(|p, _| kept(p));
         self.root_answers.retain(|p, _| kept(p));
         self.late_answers.retain(|p, _| kept(p));
@@ -620,6 +630,7 @@ impl Explorer {
     /// UI budget or with `WouldBlock` while the listing is on its way ([`Explorer::pending`]).
     fn list(&mut self, dir: &Path) -> io::Result<Vec<Node>> {
         let started = Instant::now();
+        vr_remote::fs::take_listed();
         let (hidden, ignored) = (self.tree.show_hidden(), self.tree.show_ignored());
         let listed = match (self.root_of(dir), &self.section) {
             // A section lists only through its own place's file system, never `fs`.
@@ -637,14 +648,28 @@ impl Explorer {
             )),
         };
         let late = started.elapsed() >= late_listing();
-        // An announced listing is final unless a watcher event changed the folder since.
-        let fin = self.announced.remove(dir) && !self.touched.contains(dir);
+        // The cache's older listing, while the fresher one is on its way and is announced.
+        // `early`: asked while an earlier listing's announcement is still to come, so the event
+        // taken as the announcement was not it.
+        let (stale, early) = match vr_remote::fs::take_listed() {
+            Some(vr_remote::fs::Listed::Stale { early }) => (true, early),
+            _ => (false, false),
+        };
+        if stale || matches!(&listed, Err(e) if e.kind() == io::ErrorKind::WouldBlock) {
+            self.owed.insert(dir.to_path_buf());
+        }
         self.late_answers.remove(dir);
         let check_answer = self
             .root_answers
             .get(dir)
             .filter(|a| !a.last)
             .map(|a| a.gone);
+        // An announced listing is final unless a watcher event changed the folder since, or the
+        // cache announcement it was read for is still to come (a check's answer is no cache
+        // announcement: the late listing it took is re-read on that one, `late_answers`).
+        let fin = self.announced.remove(dir)
+            && !self.touched.contains(dir)
+            && (check_answer.is_some() || !early);
         let mut checking = false;
         let listed = match listed {
             Ok(nodes) if nodes.is_empty() && self.is_root(dir) => {
@@ -663,7 +688,7 @@ impl Explorer {
         };
         let waiting = match &listed {
             Err(e) => e.kind() == io::ErrorKind::WouldBlock,
-            Ok(_) => checking || (self.is_remote() && late && !fin),
+            Ok(_) => checking || (stale && !fin),
         };
         if waiting {
             self.pending.insert(dir.to_path_buf());
@@ -671,7 +696,7 @@ impl Explorer {
             self.pending.remove(dir);
             // A check's answer settled the root, but this listing may be the cache's older one
             // while the fresher listing is still on its way: its announcement re-reads once more.
-            if late
+            if stale
                 && listed.is_ok()
                 && let Some(gone) = check_answer
             {
@@ -864,6 +889,7 @@ impl Explorer {
         self.children.retain(|p, _| !p.starts_with(dir));
         self.pending.retain(|p| !p.starts_with(dir));
         self.announced.retain(|p| !p.starts_with(dir));
+        self.owed.retain(|p| !p.starts_with(dir));
         self.root_checks.retain(|p, _| !p.starts_with(dir));
         self.root_answers.retain(|p, _| !p.starts_with(dir));
         self.late_answers.retain(|p, _| !p.starts_with(dir));
@@ -892,6 +918,7 @@ impl Explorer {
                 self.expanded.retain(|p| !p.starts_with(dir));
                 self.children.retain(|p, _| !p.starts_with(dir));
                 self.pending.retain(|p| !p.starts_with(dir));
+                self.owed.retain(|p| !p.starts_with(dir));
             }
         }
     }
@@ -1175,6 +1202,7 @@ pub fn sync_places(app: &mut App) {
             s.tree.children.clear();
             s.tree.pending.clear();
             s.tree.announced.clear();
+            s.tree.owed.clear();
             s.tree.root_checks.clear();
             s.tree.root_answers.clear();
             s.tree.late_answers.clear();
@@ -1208,6 +1236,7 @@ pub fn sync_places(app: &mut App) {
         s.tree.children.retain(|p, _| !under_missing(p));
         s.tree.pending.retain(|p| !under_missing(p));
         s.tree.announced.retain(|p| !under_missing(p));
+        s.tree.owed.retain(|p| !under_missing(p));
         s.tree.root_checks.retain(|p, _| !under_missing(p));
         s.tree.root_answers.retain(|p, _| !under_missing(p));
         s.tree.late_answers.retain(|p, _| !under_missing(p));
@@ -1958,6 +1987,7 @@ fn note_event(ex: &mut Explorer, ev: &vr_core::FsEvent) {
         // The late answer of a listing on its way (RemoteFs announces it so).
         FsEvent::Modified(p) if ex.pending.contains(p) => {
             ex.pending.remove(p);
+            ex.owed.remove(p);
             if ex.expanded.contains(p) {
                 ex.announced.insert(p.clone());
                 ex.dirty.insert(p.clone());
@@ -1966,6 +1996,7 @@ fn note_event(ex: &mut Explorer, ev: &vr_core::FsEvent) {
         // The late answer of a root listing that a check's re-read outlasted: re-read once
         // more with the same answer, as an announced listing.
         FsEvent::Modified(p) if ex.late_answers.contains_key(p) => {
+            ex.owed.remove(p);
             if let Some(gone) = ex.late_answers.remove(p)
                 && ex.expanded.contains(p)
             {
@@ -1976,6 +2007,16 @@ fn note_event(ex: &mut Explorer, ev: &vr_core::FsEvent) {
                 ex.announced.insert(p.clone());
                 ex.dirty.insert(p.clone());
             }
+        }
+        // The announcement of a listing nobody waits for any more: nothing to read.
+        FsEvent::Modified(p) if ex.owed.contains(p) => {
+            ex.owed.remove(p);
+        }
+        // An open folder reported changed itself (replaced by a rename over it, or made
+        // again): re-read, and a late listing of it is not final.
+        FsEvent::Modified(p) if ex.expanded.contains(p) => {
+            ex.dirty.insert(p.clone());
+            ex.touched.insert(p.clone());
         }
         // A path the listing does not know yet (a create reported as a change).
         FsEvent::Modified(p) => {

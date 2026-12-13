@@ -1,12 +1,16 @@
 //! Connection supervisor (R21): reconnect after a drop with a fresh helper, fenced to the same
 //! host and folders.
 //!
-//! States: `Connected → Stalled → Reconnecting { n }` with the waits of [`BACKOFF`] (10 tries,
-//! SEC-R17), then `Connected` or `Failed`. The supervisor never connects on its own: it starts
+//! States: `Connected → Stalled → Reconnecting { n }` with the waits of [`BACKOFF`] (3 tries,
+//! SEC-S2-19), then `Connected` or `Failed`. The supervisor never connects on its own: it starts
 //! only after a drop of a connection the user made in this run, and re-runs only that connect's
 //! endpoint and options (the [`Connector`] holds them). Each try:
 //!
-//! 1. the ssh master is checked; gone → `LoginNeeded`, once per cycle (vr-ide opens the login tab);
+//! 1. the ssh master is checked; gone → [`Connector::restart_master`] starts it again with no
+//!    question to the user. A restart that needs the user (`FailReason::Login`: auth failed,
+//!    host key unknown or changed, keyring locked, a prompt) ends the cycle at once and nothing
+//!    more runs until the user's Retry; a connector that cannot restart a master reports
+//!    `MasterGone`, which asks for a login (`LoginNeeded`) once per cycle;
 //! 2. a fresh helper is launched (D32: never a reattach), with at most one reinstall per cycle;
 //! 3. the fence (SEC-R16): `Welcome.install_id` and `uid` must equal the first connection's, and
 //!    every open folder re-opened on the new helper must answer the same path and `(dev, ino)`.
@@ -36,24 +40,18 @@ use vr_proto::msg::{Request, Response};
 use crate::builds::{self, CompiledBuild, HelperFile};
 use crate::error::{ConnectError, RemoteError};
 use crate::fs::{RemoteFs, RootInfo};
-use crate::remote::{FailReason, HostInfo, LinkState, Remote, RemoteEvent};
+use crate::remote::{FailReason, HostInfo, LinkState, LoginStop, Remote, RemoteEvent};
 use crate::session::Session;
 use crate::ssh::argv::SshEndpoint;
 use crate::ssh::control::ControlMaster;
 use crate::ssh::install::{self, ConnectOptions};
+use crate::ssh::master::{Master, MasterError, MasterExit, MasterSpec, spawn_master};
 
-/// Wait before each reconnect try (SEC-R17); its length is the number of tries.
-pub const BACKOFF: [Duration; 10] = [
+/// Wait before each reconnect try (SEC-S2-19); its length is the number of tries.
+pub const BACKOFF: [Duration; 3] = [
     Duration::from_secs(1),
-    Duration::from_secs(2),
     Duration::from_secs(4),
-    Duration::from_secs(8),
     Duration::from_secs(16),
-    Duration::from_secs(30),
-    Duration::from_secs(60),
-    Duration::from_secs(60),
-    Duration::from_secs(60),
-    Duration::from_secs(60),
 ];
 /// Tries per reconnect cycle.
 pub const MAX_TRIES: usize = BACKOFF.len();
@@ -133,6 +131,45 @@ pub trait Connector: Send {
     /// Launches a fresh helper; uploads one only with `may_install`. Gives up with `Cancelled`
     /// soon after `stop` is set.
     fn launch(&mut self, may_install: bool, stop: &Stop) -> Attempt;
+    /// Starts the ssh master again after it ended, with no question to the user; `Ok` once it
+    /// answers. `FailReason::Login` stops the cycle; `FailReason::Connect` is judged like a launch
+    /// error (`Cancelled` soon after `stop` is set). This default cannot start a master: it
+    /// reports `MasterGone`, which asks the user for a login.
+    fn restart_master(&mut self, _stop: &Stop) -> Result<(), FailReason> {
+        Err(FailReason::Connect(ConnectError::MasterGone))
+    }
+}
+
+/// The headless master a connection owns, shared between vr-ide (which ends it) and the
+/// [`SshConnector`] that starts it again after a drop.
+///
+/// End order: vr-ide takes the master out of the slot and ends it ([`Master::end`]) only after
+/// [`Supervisor::stop`] returned, so no restart is in flight and none can store a new master
+/// afterwards. Nobody holds the slot's lock while a master stops (that takes up to about 8 s):
+/// take the master out in one statement, then stop it.
+pub type MasterSlot = Arc<Mutex<Option<Master>>>;
+
+/// Extra time for a restarted master's login on top of its `ConnectTimeout`.
+pub const MASTER_UP_EXTRA: Duration = Duration::from_secs(30);
+
+/// What a failed restart means for the cycle. Host key and login refusals need the user;
+/// refused or timed-out connections and unknown ends may pass with a later try (at most
+/// [`MAX_TRIES`]); a master that forked away needs a config change.
+pub fn restart_reason(exit: MasterExit, tail: &[u8]) -> FailReason {
+    let passing = |code| {
+        FailReason::Connect(ConnectError::Ssh {
+            code,
+            tail: crate::error::details(tail),
+        })
+    };
+    match exit {
+        MasterExit::AuthFailed => FailReason::Login(LoginStop::AuthFailed),
+        MasterExit::HostKeyChanged => FailReason::Login(LoginStop::HostKeyChanged),
+        MasterExit::HostKeyFailed => FailReason::Login(LoginStop::HostKeyUnknown),
+        MasterExit::ForkedAway => FailReason::Login(LoginStop::Other),
+        MasterExit::Refused | MasterExit::Timeout => passing(Some(255)),
+        MasterExit::Other(code) => passing(code),
+    }
 }
 
 /// A local helper lookup for [`SshConnector::with_builds`].
@@ -150,6 +187,8 @@ pub struct SshConnector {
     /// `None`: the helper builds compiled into this vr-ide.
     locate: Option<Box<LocateFn>>,
     build: Option<CompiledBuild>,
+    /// Set by [`SshConnector::with_master`]: the headless master is started again after a drop.
+    master: Option<(MasterSpec, MasterSlot)>,
 }
 
 impl SshConnector {
@@ -161,7 +200,15 @@ impl SshConnector {
             table: builds::compiled_builds().to_vec(),
             locate: None,
             build: None,
+            master: None,
         }
+    }
+
+    /// Starts the connection's headless master again (with `spec`, into `slot`) when it is gone
+    /// at a reconnect try, instead of asking for a login.
+    pub fn with_master(mut self, spec: MasterSpec, slot: MasterSlot) -> SshConnector {
+        self.master = Some((spec, slot));
+        self
     }
 
     /// With an explicit build table and helper lookup (tests, the e2e suite).
@@ -179,6 +226,7 @@ impl SshConnector {
             table,
             locate: Some(locate),
             build: None,
+            master: None,
         }
     }
 }
@@ -213,6 +261,48 @@ impl Connector for SshConnector {
         )
         .map(|s| (s.session, s.info));
         Attempt { result, installed }
+    }
+
+    fn restart_master(&mut self, stop: &Stop) -> Result<(), FailReason> {
+        let Some((spec, slot)) = &self.master else {
+            return Err(FailReason::Connect(ConnectError::MasterGone));
+        };
+        // The ended master is reaped; its folder stays for the new one. The lock is released
+        // before the stop.
+        let old = lock(slot).take();
+        if let Some(old) = old {
+            old.stop(&self.ep, &self.cm);
+        }
+        let cancel = stop.flag();
+        let master = spawn_master(&self.ep, &self.cm, spec, &cancel).map_err(|e| match e {
+            MasterError::NoSsh => FailReason::Connect(ConnectError::NoSsh),
+            MasterError::TooOld { .. }
+            | MasterError::Config { .. }
+            | MasterError::NotOwned
+            | MasterError::BadWord(_)
+            | MasterError::Running
+            | MasterError::Spawn => FailReason::Login(LoginStop::Other),
+            MasterError::Cancelled => FailReason::Connect(ConnectError::Cancelled),
+        })?;
+        let deadline = spec.connect_timeout + MASTER_UP_EXTRA;
+        match master.wait_up(&self.cm, &self.ep, deadline, &cancel) {
+            Ok(()) => {
+                *lock(slot) = Some(master);
+                Ok(())
+            }
+            Err(exit) => {
+                let tail = if master.exited().is_some() {
+                    master.stderr_tail()
+                } else {
+                    Vec::new()
+                };
+                master.stop(&self.ep, &self.cm);
+                if stop.is_set() {
+                    return Err(FailReason::Connect(ConnectError::Cancelled));
+                }
+                Err(restart_reason(exit, &tail))
+            }
+        }
     }
 }
 
@@ -377,7 +467,9 @@ impl Worker {
                 Ok(Msg::Retry) => {
                     if matches!(
                         self.remote.state(),
-                        LinkState::Failed(FailReason::GaveUp | FailReason::Connect(_))
+                        LinkState::Failed(
+                            FailReason::GaveUp | FailReason::Connect(_) | FailReason::Login(_)
+                        )
                     ) {
                         self.cycle();
                     }
@@ -403,22 +495,23 @@ impl Worker {
             if self.ended() {
                 return;
             }
-            let next = if self.conn.master_alive() {
-                if self.remote.state() == LinkState::LoginNeeded {
-                    self.remote.set_state(LinkState::Reconnecting { n });
-                }
-                let attempt = self.conn.launch(!installed, &self.stop);
-                installed |= attempt.installed;
-                match attempt.result {
-                    Ok((session, _)) if self.ended() => {
-                        session.close();
-                        Next::Stop
+            let next = match self.master_ready() {
+                Ok(()) => {
+                    if self.remote.state() == LinkState::LoginNeeded {
+                        self.remote.set_state(LinkState::Reconnecting { n });
                     }
-                    Ok((session, info)) => self.adopt(session, &info),
-                    Err(e) => judge(e),
+                    let attempt = self.conn.launch(!installed, &self.stop);
+                    installed |= attempt.installed;
+                    match attempt.result {
+                        Ok((session, _)) if self.ended() => {
+                            session.close();
+                            Next::Stop
+                        }
+                        Ok((session, info)) => self.adopt(session, &info),
+                        Err(e) => judge(e),
+                    }
                 }
-            } else {
-                Next::Login
+                Err(next) => next,
             };
             match next {
                 Next::Done | Next::Stop => return,
@@ -436,6 +529,18 @@ impl Worker {
             }
         }
         self.remote.set_state(LinkState::Failed(FailReason::GaveUp));
+    }
+
+    /// The master answers, or was started again; otherwise what the try ends with.
+    fn master_ready(&mut self) -> Result<(), Next> {
+        if self.conn.master_alive() {
+            return Ok(());
+        }
+        match self.conn.restart_master(&self.stop) {
+            Ok(()) => Ok(()),
+            Err(FailReason::Connect(e)) => Err(judge(e)),
+            Err(reason) => Err(Next::Fail(reason)),
+        }
     }
 
     /// The fence, then the session goes live and the window's state is restored.
@@ -592,10 +697,48 @@ mod tests {
     }
 
     #[test]
-    fn supervisor_backoff_is_ten_tries_up_to_a_minute() {
-        assert_eq!(MAX_TRIES, 10);
+    fn supervisor_backoff_is_three_tries() {
+        assert_eq!(MAX_TRIES, 3);
         assert!(BACKOFF.windows(2).all(|w| w[0] <= w[1]));
         assert_eq!(BACKOFF[0], Duration::from_secs(1));
-        assert_eq!(*BACKOFF.last().unwrap(), Duration::from_secs(60));
+        assert_eq!(*BACKOFF.last().unwrap(), Duration::from_secs(16));
+    }
+
+    #[test]
+    fn supervisor_restart_reasons_stop_on_login_and_host_key_only() {
+        let login = |s| FailReason::Login(s);
+        assert_eq!(
+            restart_reason(MasterExit::AuthFailed, b""),
+            login(LoginStop::AuthFailed)
+        );
+        assert_eq!(
+            restart_reason(MasterExit::HostKeyChanged, b""),
+            login(LoginStop::HostKeyChanged)
+        );
+        assert_eq!(
+            restart_reason(MasterExit::HostKeyFailed, b""),
+            login(LoginStop::HostKeyUnknown)
+        );
+        assert_eq!(
+            restart_reason(MasterExit::ForkedAway, b""),
+            login(LoginStop::Other)
+        );
+        // Passing ends retry within the bounded cycle; the tail is sanitized for Details.
+        for exit in [
+            MasterExit::Refused,
+            MasterExit::Timeout,
+            MasterExit::Other(Some(1)),
+            MasterExit::Other(None),
+        ] {
+            let r = restart_reason(exit, b"x\x1b[31m");
+            let FailReason::Connect(e) = r else {
+                panic!("{exit:?} → {r:?}")
+            };
+            assert_eq!(judge(e.clone()), Next::Retry, "{exit:?}");
+            let ConnectError::Ssh { tail, .. } = e else {
+                panic!("{exit:?}")
+            };
+            assert!(!tail.contains('\x1b'), "{tail:?}");
+        }
     }
 }
