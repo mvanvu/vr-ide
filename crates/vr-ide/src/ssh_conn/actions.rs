@@ -791,8 +791,8 @@ fn saved_prefixes(app: &App, id: ConnId) -> (Option<String>, Vec<String>) {
     let Some(state) = app.state_dir.as_ref() else {
         return (None, Vec::new());
     };
-    let (mine, others): (Vec<_>, Vec<_>) = (Store::new(state).recovery_prefixes().into_iter())
-        .partition(|(i, _)| *i == id);
+    let (mine, others): (Vec<_>, Vec<_>) =
+        (Store::new(state).recovery_prefixes().into_iter()).partition(|(i, _)| *i == id);
     let mine = mine.into_iter().next().map(|(_, p)| p);
     (mine, others.into_iter().map(|(_, p)| p).collect())
 }

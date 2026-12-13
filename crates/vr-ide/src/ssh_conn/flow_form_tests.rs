@@ -554,7 +554,13 @@ impl World {
     /// Replaces the text of form field `i` by keys.
     fn set(&mut self, i: usize, s: &str) {
         self.focus(FormFocus::Field(i));
-        let n = self.form().dialog.text(i).unwrap_or_default().chars().count();
+        let n = self
+            .form()
+            .dialog
+            .text(i)
+            .unwrap_or_default()
+            .chars()
+            .count();
         self.key(KeyCode::End);
         for _ in 0..n {
             self.key(KeyCode::Backspace);
@@ -608,8 +614,8 @@ impl World {
 
     fn cursor_conn(&self) -> Option<ConnId> {
         let ex = &self.app.explorer;
-        match ex.rows.get(ex.cursor).and_then(|r| r.ssh) {
-            Some(SshRowKind::Connection(id)) => Some(id),
+        match ex.rows.get(ex.cursor).and_then(|r| r.ssh.as_ref()) {
+            Some(SshRowKind::Connection(id)) => Some(*id),
             _ => None,
         }
     }
@@ -623,7 +629,9 @@ impl World {
 
     /// A recovery copy named `<stamp>-<head>@<tail>`.
     fn copy(&self, head: &str, tail: &str) -> PathBuf {
-        let p = self.recovery.join(format!("20261214T000000Z-{head}@{tail}"));
+        let p = self
+            .recovery
+            .join(format!("20261214T000000Z-{head}@{tail}"));
         std::fs::write(&p, "x\n").unwrap();
         p
     }
@@ -729,10 +737,14 @@ fn f2_edit_prefills_a_host_change_drops_the_secret_on_save_and_cancel_keeps_it()
     assert_eq!(w.form().dialog.text(NAME), Some("web-prod"));
     let saved = w.app.t("ssh_conn.ph_saved").to_string();
     let pw = &w.form().dialog.fields[PASSWORD];
-    assert!(pw.placeholder.contains(&saved), "{:?}", pw.placeholder);
+    assert_eq!(pw.saved_note, saved);
+    let screen = w.screen().join("\n");
+    assert!(screen.contains(&saved), "{screen}");
 
     w.set(HOST, "192.0.2.10");
-    let dropped = w.app.tf("ssh_conn.note_secret_dropped", &[("secret", &"password")]);
+    let dropped = w
+        .app
+        .tf("ssh_conn.note_secret_dropped", &[("secret", &"password")]);
     let notes: Vec<String> = (w.form().dialog.fields.iter())
         .flat_map(|f| f.messages.iter().map(|m| m.text.clone()))
         .collect();
@@ -750,7 +762,10 @@ fn f2_edit_prefills_a_host_change_drops_the_secret_on_save_and_cancel_keeps_it()
     }
     w.pass();
     assert!(!ssh_form::is_open(&w.app), "Cancel closed the form");
-    assert!(w.keyring.holds(&w.id, SecretKind::Password), "Cancel keeps it");
+    assert!(
+        w.keyring.holds(&w.id, SecretKind::Password),
+        "Cancel keeps it"
+    );
     assert!(w.deletes().is_empty());
 
     w.menu(SshAction::Edit);
@@ -876,6 +891,79 @@ fn f3_unknown_host_key_asks_over_the_form_accept_tests_cancel_says_not_accepted(
     }
 }
 
+/// F3 with a locked keyring: Esc on the test's S9 ends the test without a result line (no
+/// `✗ keyring locked`), and the saved row stays Idle.
+#[test]
+fn f3_esc_on_the_tests_secret_question_ends_it_without_a_result() {
+    let mut w = World::with(Secrets::Kept);
+    w.keyring.fail(MemOp::Get, Some(StoreError::Locked));
+    w.pass();
+    w.rig.hold.store(true, Ordering::SeqCst);
+    w.menu(SshAction::Edit);
+    w.until("the form", |w| ssh_form::is_open(&w.app));
+    w.focus(FormFocus::Button(BTN_TEST));
+    w.key(KeyCode::Enter);
+    w.until("the master registered", |w| {
+        !w.rig.attempts.lock().unwrap().is_empty()
+    });
+    w.rig.ask(PromptClass::Password, "p");
+    w.until("S9", |w| matches!(w.ask(), Some(SshAsk::Secret { .. })));
+    w.key(KeyCode::Esc);
+    w.until("the refusal", |w| w.rig.has("refuse:p"));
+    w.until("the test master's end", |w| w.rig.ended() == 1);
+    w.passes(3);
+    assert!(ssh_form::is_open(&w.app), "the form stays");
+    assert!(
+        !w.result().iter().any(|l| l.starts_with('✗')),
+        "{:?}",
+        w.result()
+    );
+    assert_eq!(w.state(), Some(ConnState::Idle));
+}
+
+/// F3 with a locked keyring, at the registry: the test whose S9 the client cancelled ends
+/// without a `TestDone` (the cancel already told the form), not as `keyring locked`.
+#[test]
+fn f3_a_cancelled_test_secret_question_sends_no_test_result() {
+    use crate::ssh_conn::model::ConnEvent;
+    use crate::ssh_conn::registry;
+    let mut w = World::with(Secrets::Kept);
+    w.keyring.fail(MemOp::Get, Some(StoreError::Locked));
+    w.pass();
+    w.rig.hold.store(true, Ordering::SeqCst);
+    w.menu(SshAction::Edit);
+    w.until("the form", |w| ssh_form::is_open(&w.app));
+    w.focus(FormFocus::Button(BTN_TEST));
+    w.key(KeyCode::Enter);
+    w.until("the master registered", |w| {
+        !w.rig.attempts.lock().unwrap().is_empty()
+    });
+    w.rig.ask(PromptClass::Password, "p");
+    w.until("S9", |w| matches!(w.ask(), Some(SshAsk::Secret { .. })));
+    let Some(&SshAsk::Secret { id, attempt }) = w.ask() else {
+        unreachable!()
+    };
+    registry::answer_secret(&mut w.app, id, attempt, None);
+    // The test run holds the id's lock until it ended: a free lock means it is done.
+    let mut events = Vec::new();
+    let end = Instant::now() + WAIT;
+    loop {
+        registry::tick(&mut w.app, Instant::now());
+        events.extend(registry::take_events(&mut w.app));
+        if crate::ssh_conn::attempt::lock_id(&w.state, &id).is_ok_and(|l| l.is_some()) {
+            break;
+        }
+        assert!(Instant::now() < end, "the test never ended");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    registry::tick(&mut w.app, Instant::now());
+    events.extend(registry::take_events(&mut w.app));
+    let results: Vec<&ConnEvent> = (events.iter())
+        .filter(|e| matches!(e, ConnEvent::TestDone { .. }))
+        .collect();
+    assert!(results.is_empty(), "{results:?}");
+}
+
 // ---- F11 notice after the S8 answers (D-SSH2-52) ----
 
 /// F11: Save All and Discard of S8 end with `Disconnected from web-prod`, as a Disconnect with
@@ -900,7 +988,9 @@ fn s8_save_all_and_discard_end_with_disconnected_from_the_name() {
         assert!(w.notices().contains(&said), "{:?}", w.notices());
         let closed = (w.app).tf("rleave.closed", &[("target", &"web-prod")]);
         assert!(
-            !w.notices().iter().any(|n| n.contains("SSH workspace closed")),
+            !w.notices()
+                .iter()
+                .any(|n| n.contains("SSH workspace closed")),
             "{:?} (not {closed})",
             w.notices()
         );
@@ -957,7 +1047,10 @@ fn f12_remove_of_a_disconnected_entry_deletes_its_secrets_and_its_own_copies_onl
     assert!(w.store().load().unwrap().get(&w.id).is_none());
     assert!(w.saved_prefix().is_none());
     let text = std::fs::read_to_string(w.store().path()).unwrap();
-    assert!(!text.contains(&prefix), "the prefix left with the entry: {text}");
+    assert!(
+        !text.contains(&prefix),
+        "the prefix left with the entry: {text}"
+    );
     assert!(!own[0].exists(), "its own copy deleted");
     assert!(other.exists(), "another server's copy kept");
     assert!(local.exists(), "a local copy kept");
@@ -1036,10 +1129,23 @@ fn s7_kept_copies_line_fits_80x24_in_vietnamese() {
     assert!(w.message().contains(&kept));
     let screen = w.screen().concat();
     assert!(!screen.contains("↑↓"), "scrolls");
-    let squeezed: String = screen.split_whitespace().collect();
+    let squeezed: String = (screen.split_whitespace())
+        .flat_map(|w| w.chars().filter(|c| *c != '│'))
+        .collect();
     let all: String = kept.split_whitespace().collect();
-    let tail: String = (all.chars().rev().take(20).collect::<Vec<_>>().into_iter().rev()).collect();
-    assert!(squeezed.contains(&tail), "{tail} not shown");
+    let tail: String = (all
+        .chars()
+        .rev()
+        .take(20)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev())
+    .collect();
+    assert!(
+        squeezed.contains(&tail),
+        "{tail} not shown:\n{}",
+        w.screen().join("\n")
+    );
 }
 
 /// A store file without `[recovery]` loads every entry; a prefix survives an Edit of the entry
@@ -1048,7 +1154,10 @@ fn s7_kept_copies_line_fits_80x24_in_vietnamese() {
 fn a_store_file_without_prefixes_loads_and_a_prefix_survives_an_edit() {
     let w = World::new();
     let text = std::fs::read_to_string(w.store().path()).unwrap();
-    assert!(!text.contains("[recovery]"), "an entry without a prefix: {text}");
+    assert!(
+        !text.contains("[recovery]"),
+        "an entry without a prefix: {text}"
+    );
     assert_eq!(w.store().load().unwrap().entries.len(), 1);
     let prefix = crate::recovery::place_prefix("host.example", &[9; 16]);
     w.store().set_recovery_prefix(w.id, &prefix).unwrap();
@@ -1125,10 +1234,31 @@ fn f14_a_locked_keyring_asks_and_esc_shows_keyring_locked() {
     );
 }
 
+/// F14: a Stop while S9 asks because the keyring is locked ends as Idle, not as a failure.
+#[test]
+fn f14_a_stop_while_the_locked_keyring_asks_ends_as_idle() {
+    let mut w = World::with(Secrets::Kept);
+    w.keyring.fail(MemOp::Get, Some(StoreError::Locked));
+    w.rig.hold.store(true, Ordering::SeqCst);
+    w.menu(SshAction::Connect);
+    w.until("the master registered", |w| {
+        !w.rig.attempts.lock().unwrap().is_empty()
+    });
+    w.rig.ask(PromptClass::Password, "p");
+    w.until("S9", |w| matches!(w.ask(), Some(SshAsk::Secret { .. })));
+    crate::ssh_conn::registry::stop(&mut w.app, w.id);
+    w.until("the attempt ended", |w| {
+        !crate::ssh_conn::registry::list(&w.app)[0].busy()
+    });
+    w.passes(3);
+    assert_eq!(w.state(), Some(ConnState::Idle));
+}
+
 // ---- F15 Store and binding errors ----
 
-/// F15 / S1-k: a store file refused at load shows one row `! connection list not read` and
-/// its Details; Add is off; the file is left as it is.
+/// F15 / S1-k: a store file refused at load shows one row `! connection list not read` (its
+/// short form `! list not read` in a narrow sidebar) and its Details; Add is off; the file is
+/// left as it is.
 #[test]
 fn f15_a_refused_store_shows_one_row_its_details_and_add_is_off() {
     let mut w = World::new();
@@ -1137,8 +1267,9 @@ fn f15_a_refused_store_shows_one_row_its_details_and_add_is_off() {
     w.passes(2);
     assert!(w.rows().is_empty(), "no connection row");
     let row = w.app.t("ssh_conn.store_err_row").to_string();
+    let short = w.app.t("ssh_conn.store_err_short").to_string();
     let screen = w.screen().join("\n");
-    assert!(screen.contains(&row), "{screen}");
+    assert!(screen.contains(&row) || screen.contains(&short), "{screen}");
     (w.app.explorer.ssh_requests).push(SshRequest::StoreDetails(Refused::WritableByOthers));
     w.pass();
     let body = store_refused_text(w.app.lang(), Refused::WritableByOthers).1;
@@ -1201,7 +1332,11 @@ fn f15_a_secret_bound_to_another_entry_is_deleted_and_the_row_says_so() {
     });
     w.rig.ask(PromptClass::Password, "p");
     w.until("S9", |w| matches!(w.ask(), Some(SshAsk::Secret { .. })));
-    assert_eq!(w.deletes(), [SecretKind::Password], "the stale secret deleted");
+    assert_eq!(
+        w.deletes(),
+        [SecretKind::Password],
+        "the stale secret deleted"
+    );
     assert!(!w.keyring.holds(&w.id, SecretKind::Password));
     assert!(!w.rig.has("secret:p=pw-example"), "never given to ssh");
     w.key(KeyCode::Esc);

@@ -960,7 +960,13 @@ fn mismatched_keyring_secret_asks_the_user_or_stops_automation() {
     registry::answer_secret(&mut w.app, id, n, None);
     w.settle("dismissed");
     assert!(has(&w.rig.log, "refuse:p"));
-    assert_eq!(w.state(), ConnState::Idle);
+    assert_eq!(
+        w.state(),
+        ConnState::Failed {
+            fail: Fail::SecretMismatch(SecretKind::Password),
+            details: None
+        }
+    );
 
     let mut w = World::new(AuthKind::Password);
     w.put_secret(SecretKind::Password, "old", &other);

@@ -300,6 +300,9 @@ struct Attempt {
     keeps_host_keys: bool,
     /// The user stopped it or dismissed its dialog: it ends as Idle.
     dismissed: bool,
+    /// The failure a dismissed secret question ends as instead of Idle: the keyring was locked
+    /// or held a secret bound to another entry when the user was asked.
+    cancelled_as: Option<Fail>,
     /// A test whose form closed: it ends without a result.
     form_gone: bool,
 }
@@ -864,7 +867,11 @@ fn on_keyring(a: &mut Attempt, ctx: &mut Ctx<'_>, ans: KeyAnswer) {
     };
     match (ans.result, fail) {
         (Ok(Some(secret)), _) => give(a, ctx, kind, reply, secret),
-        (_, Some(_)) if a.started == Started::User => {
+        (_, Some(fail)) if a.started == Started::User => {
+            a.cancelled_as = match why {
+                AskWhy::Locked | AskWhy::KeyringAfterMismatch => Some(fail),
+                _ => None,
+            };
             a.secret_wait = Some((kind, reply));
             ctx.busy(Busy::Connecting);
             ctx.events.push(ConnEvent::AskSecret {
@@ -891,10 +898,11 @@ fn outcome(
 ) -> (Option<(Fail, Option<String>)>, Option<NoticeKind>) {
     let ended = match done {
         Done::Failed(e) => e,
-        Done::Stopped | Done::Tested | Done::Connected(_) => return (None, None),
+        Done::Stopped => return (a.cancelled_as.take().map(|f| (f, None)), None),
+        Done::Tested | Done::Connected(_) => return (None, None),
     };
     if a.dismissed {
-        return (None, None);
+        return (a.cancelled_as.take().map(|f| (f, None)), None);
     }
     let exit = match ended {
         Ended::Exit { exit, .. } => Some(*exit),
@@ -1063,6 +1071,7 @@ fn new_attempt(n: u64, sp: Spawned, new: NewAttempt) -> Attempt {
         verdict: None,
         keeps_host_keys: true,
         dismissed: false,
+        cancelled_as: None,
         form_gone: false,
     }
 }
@@ -1267,6 +1276,7 @@ pub fn stop(app: &mut App, id: ConnId) {
     }
     if let Some(a) = reg.get_mut(&id).and_then(|v| v.attempt.as_mut()) {
         a.dismissed = true;
+        a.cancelled_as = None;
         a.refuse_open();
         a.cancel.store(true, Ordering::SeqCst);
     }
@@ -1400,7 +1410,8 @@ pub fn answer_host_key(app: &mut App, id: ConnId, attempt: u64, accept: bool) {
 }
 
 /// The user's answer to the secret question of `attempt`: `None` (cancelled) refuses it and
-/// stops the attempt, which ends as Idle. A typed secret is stored once the login succeeds.
+/// stops the attempt, which ends as Idle, or as the locked keyring or mismatched secret that
+/// made a connect ask (F14, F15). A typed secret is stored once the login succeeds.
 pub fn answer_secret(app: &mut App, id: ConnId, attempt: u64, secret: Option<Secret>) {
     let reg = &mut app.ssh.registry;
     let Some((a, test)) = attempt_of(reg, id, attempt) else {
@@ -1416,10 +1427,14 @@ pub fn answer_secret(app: &mut App, id: ConnId, attempt: u64, secret: Option<Sec
             }
             let _ = reply.secret(secret);
             a.granted = Some(kind);
+            a.cancelled_as = None;
         }
         None => {
             let _ = reply.refuse();
             a.dismissed = true;
+            if test {
+                a.cancelled_as = None;
+            }
             a.refuse_open();
             a.cancel.store(true, Ordering::SeqCst);
         }
