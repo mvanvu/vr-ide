@@ -730,3 +730,289 @@ impl tracing::Subscriber for Capture {
     fn enter(&self, _: &tracing::span::Id) {}
     fn exit(&self, _: &tracing::span::Id) {}
 }
+
+// --------------------------------------------------------------------------- a real sshd
+
+/// The OpenSSH server the real-sshd cases run as the current user.
+pub const SSHD: &str = "/usr/sbin/sshd";
+
+/// The current user's name (`id -un`): the only account a user-level sshd can log in.
+pub fn user_name() -> String {
+    let out = std::process::Command::new("id")
+        .arg("-un")
+        .output()
+        .expect("id");
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+/// `ssh-keygen -t ed25519` into `p`, with `passphrase` (empty: none). Run before anything that
+/// scans process arguments: the passphrase is a word of this one call.
+pub fn keygen(p: &Path, passphrase: &str) {
+    let ok = std::process::Command::new("ssh-keygen")
+        .args(["-q", "-t", "ed25519", "-C", "e2e", "-N", passphrase, "-f"])
+        .arg(p)
+        .stdin(std::process::Stdio::null())
+        .status()
+        .expect("ssh-keygen")
+        .success();
+    assert!(ok, "ssh-keygen {}", p.display());
+}
+
+/// The `SHA256:…` fingerprint of a public key file, as ssh shows it.
+pub fn fingerprint(public: &Path) -> String {
+    let out = std::process::Command::new("ssh-keygen")
+        .args(["-l", "-E", "sha256", "-f"])
+        .arg(public)
+        .output()
+        .expect("ssh-keygen -l");
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    (text.split_whitespace().nth(1))
+        .unwrap_or_else(|| panic!("no fingerprint in {text:?}"))
+        .to_string()
+}
+
+/// Test-only LD_PRELOAD shim (S2-1 spike recipe): answers `getspnam()` for one user with a fixed
+/// crypt hash, so a user-level sshd (`UsePAM no`) checks a password without reading
+/// `/etc/shadow`. Never the real account password: the hash is made from a test canary.
+const GETSPNAM_SHIM: &str = r#"#define _GNU_SOURCE
+#include <shadow.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+struct spwd *getspnam(const char *name) {
+  static struct spwd sp; static char hash[256];
+  const char *u = getenv("SHIM_USER"), *h = getenv("SHIM_HASH");
+  if (!u || !h || strcmp(u, name) != 0) return NULL;
+  strncpy(hash, h, sizeof hash - 1);
+  memset(&sp, 0, sizeof sp);
+  sp.sp_namp = (char *)name; sp.sp_pwdp = hash;
+  sp.sp_lstchg = (long)(time(NULL) / 86400); sp.sp_min = 0; sp.sp_max = -1;
+  sp.sp_warn = -1; sp.sp_inact = -1; sp.sp_expire = -1;
+  return &sp;
+}
+"#;
+
+/// What a [`RealSshd`] accepts and how its client wrapper signs in.
+#[derive(Default)]
+pub struct SshdSetup {
+    /// Password login for the current user with this password (the shim is built with `gcc`,
+    /// the hash made by `openssl passwd -6` reading the password on stdin).
+    pub password: Option<String>,
+    /// Public keys accepted for the current user.
+    pub authorized: Vec<PathBuf>,
+    /// The key the client config offers by itself (Default sign-in); `None`: no key file.
+    pub identity: Option<PathBuf>,
+}
+
+/// Why a real-sshd case cannot run on this machine (`None`: it can): no sshd, no ssh-keygen,
+/// and for a password login no gcc or openssl.
+pub fn sshd_missing(password: bool) -> Option<String> {
+    let found = |p: &str| {
+        std::env::var_os("PATH").is_some_and(|path| {
+            std::env::split_paths(&path).any(|d| d.join(p).is_file())
+        })
+    };
+    if !Path::new(SSHD).exists() {
+        return Some(format!("{SSHD} not found"));
+    }
+    let mut tools = vec!["ssh", "ssh-keygen"];
+    if password {
+        tools.extend(["gcc", "openssl"]);
+    }
+    (tools.into_iter().find(|t| !found(t))).map(|t| format!("{t} not found on PATH"))
+}
+
+/// A user-level sshd on 127.0.0.1 with a temp host key and a high port (the shape of
+/// `e2e_sshd.rs`, made reusable): the session's `HOME` is `home` (`SetEnv`), the client side is
+/// `bin/ssh`, a wrapper running `/usr/bin/ssh -F <own config>` so the user's own ssh config,
+/// keys, agent and known hosts are never read. Killed with its logins on drop.
+pub struct RealSshd {
+    _tmp: tempfile::TempDir,
+    pub dir: PathBuf,
+    pub home: PathBuf,
+    pub bin: PathBuf,
+    pub port: u16,
+    pub known_hosts: PathBuf,
+    pub host_pub: PathBuf,
+    child: std::process::Child,
+}
+
+impl Drop for RealSshd {
+    fn drop(&mut self) {
+        let logins = descendants(self.child.id() as i32);
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        for p in logins {
+            signal_same(p, rustix::process::Signal::KILL);
+        }
+        reap(&self.dir, None, None);
+    }
+}
+
+impl RealSshd {
+    /// Starts the server in a new private temp folder (removed on drop) and waits until it
+    /// listens.
+    pub fn start(setup: &SshdSetup) -> RealSshd {
+        let tmp = tempfile::Builder::new().prefix("e2s-").tempdir().unwrap();
+        let dir = tmp.path().canonicalize().unwrap();
+        set_mode(&dir, 0o700);
+        let (home, bin) = (dir.join("home"), dir.join("bin"));
+        for d in [&home, &bin] {
+            fs::create_dir(d).unwrap();
+            set_mode(d, 0o700);
+        }
+        keygen(&dir.join("host_key"), "");
+        let mut keys = String::new();
+        for k in &setup.authorized {
+            keys.push_str(&fs::read_to_string(k).unwrap());
+        }
+        fs::write(dir.join("authorized_keys"), keys).unwrap();
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let d = dir.display();
+        let user = user_name();
+        let password = if setup.password.is_some() {
+            "yes"
+        } else {
+            "no"
+        };
+        fs::write(
+            dir.join("sshd_config"),
+            format!(
+                "Port {port}\nListenAddress 127.0.0.1\nHostKey {d}/host_key\n\
+                 AuthorizedKeysFile {d}/authorized_keys\nPidFile {d}/sshd.pid\n\
+                 AllowUsers {user}\nStrictModes no\nUsePAM no\nPubkeyAuthentication yes\n\
+                 PasswordAuthentication {password}\nKbdInteractiveAuthentication no\n\
+                 PermitEmptyPasswords no\nAllowTcpForwarding no\nAllowAgentForwarding no\n\
+                 X11Forwarding no\nPrintMotd no\nPermitUserRC no\n\
+                 SetEnv HOME={h} VR_SERVER_GRACE_MS={GRACE_MS}\nLogLevel ERROR\n",
+                h = home.display(),
+            ),
+        )
+        .unwrap();
+        let known_hosts = dir.join("known_hosts");
+        fs::write(&known_hosts, "").unwrap();
+        let identity = (setup.identity.as_ref())
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| format!("{d}/no-key"));
+        fs::write(
+            dir.join("ssh_config"),
+            format!(
+                "Host *\n  UserKnownHostsFile {d}/known_hosts\n  GlobalKnownHostsFile /dev/null\n\
+                 IdentityFile {identity}\n  IdentitiesOnly yes\n  IdentityAgent none\n\
+                 UpdateHostKeys no\n  HashKnownHosts no\n  CheckHostIP no\n  LogLevel ERROR\n"
+            ),
+        )
+        .unwrap();
+        let wrapper = dir.join("ssh-wrapper");
+        fs::write(
+            &wrapper,
+            format!("#!/bin/sh\nexec /usr/bin/ssh -F {d}/ssh_config \"$@\"\n"),
+        )
+        .unwrap();
+        set_mode(&wrapper, 0o755);
+        symlink(&wrapper, bin.join("ssh")).unwrap();
+
+        let mut cmd = std::process::Command::new(SSHD);
+        cmd.args(["-D", "-e", "-f"])
+            .arg(dir.join("sshd_config"))
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(fs::File::create(dir.join("sshd.log")).unwrap());
+        if let Some(pw) = &setup.password {
+            cmd.env("LD_PRELOAD", build_shim(&dir))
+                .env("SHIM_USER", &user)
+                .env("SHIM_HASH", crypt_hash(pw));
+        }
+        let child = cmd.spawn().expect("start sshd");
+        let s = RealSshd {
+            _tmp: tmp,
+            host_pub: dir.join("host_key.pub"),
+            dir,
+            home,
+            bin,
+            port,
+            known_hosts,
+            child,
+        };
+        assert!(
+            wait_for(T, || std::net::TcpStream::connect(("127.0.0.1", port)).is_ok()),
+            "sshd listens: {}",
+            s.log()
+        );
+        s
+    }
+
+    /// The client wrapper (`ssh -F <own config>`).
+    pub fn ssh(&self) -> PathBuf {
+        self.bin.join("ssh")
+    }
+
+    pub fn log(&self) -> String {
+        fs::read_to_string(self.dir.join("sshd.log")).unwrap_or_default()
+    }
+
+    /// The known_hosts line of this server's real host key.
+    pub fn trust(&self) {
+        let key = fs::read_to_string(&self.host_pub).unwrap();
+        fs::write(&self.known_hosts, format!("[127.0.0.1]:{} {key}", self.port)).unwrap();
+    }
+
+    /// A known_hosts line for this server with another key of the same type (a changed key).
+    pub fn trust_other_key(&self) {
+        let other = self.dir.join("other_host_key");
+        keygen(&other, "");
+        let key = fs::read_to_string(other.with_extension("pub")).unwrap();
+        fs::write(&self.known_hosts, format!("[127.0.0.1]:{} {key}", self.port)).unwrap();
+    }
+
+    /// `ssh-keygen -F` finds this server's real key in the known hosts file.
+    pub fn known(&self) -> bool {
+        let out = std::process::Command::new("ssh-keygen")
+            .args(["-F", &format!("[127.0.0.1]:{}", self.port), "-f"])
+            .arg(&self.known_hosts)
+            .output()
+            .expect("ssh-keygen -F");
+        let real = fs::read_to_string(&self.host_pub).unwrap();
+        let blob = real.split_whitespace().nth(1).unwrap_or("-").to_string();
+        String::from_utf8_lossy(&out.stdout).contains(&blob)
+    }
+}
+
+/// Builds the getspnam shim beside the server; the path of the shared object.
+fn build_shim(dir: &Path) -> PathBuf {
+    let src = dir.join("shim.c");
+    let so = dir.join("shim.so");
+    fs::write(&src, GETSPNAM_SHIM).unwrap();
+    let ok = std::process::Command::new("gcc")
+        .args(["-shared", "-fPIC", "-O1", "-o"])
+        .arg(&so)
+        .arg(&src)
+        .status()
+        .expect("gcc")
+        .success();
+    assert!(ok, "gcc builds the getspnam shim");
+    so
+}
+
+/// `openssl passwd -6` of `password`, read on stdin (never a word of the command line).
+fn crypt_hash(password: &str) -> String {
+    use std::io::Write;
+    let mut child = std::process::Command::new("openssl")
+        .args(["passwd", "-6", "-stdin"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .expect("openssl");
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(password.as_bytes()).unwrap();
+    stdin.write_all(b"\n").unwrap();
+    drop(stdin);
+    let out = child.wait_with_output().unwrap();
+    let hash = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    assert!(hash.starts_with("$6$"), "openssl passwd -6: {hash:?}");
+    hash
+}
