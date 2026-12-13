@@ -254,7 +254,7 @@ fn capture_commands(app: &App) -> (Vec<TerminalCommand>, usize) {
 /// What a terminal runs in its foreground, as a reload sees it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Foreground {
-    /// The tab's own shell (or nothing: an exited, SSH or server tab).
+    /// The tab's own shell (or nothing: an exited, login or server tab).
     Idle,
     /// A command that is run again: one process, on the terminal, read in full.
     Recorded(TerminalCommand),

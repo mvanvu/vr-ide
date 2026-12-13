@@ -91,7 +91,7 @@ const LOCAL_STATE: &[&str] = &[
     "config_reload.rs",
     "recovery.rs",
     // IDE reload (D116): vr-ide's own binary and reload file, and the `/proc` entries of
-    // local terminals only (a server or SSH tab returns before any is read).
+    // local terminals only (a server or login tab returns before any is read).
     "reload.rs",
     "session.rs",
     "theme.rs",
@@ -214,8 +214,8 @@ const MARKED: &[(&str, &str, usize)] = &[
     // that git shows for an SSH place; S13c: the folders of a place's own git.
     ("git.rs", "own-place", 6),
     // L1 (D-WS2-4): a clicked path is checked on this disk only for a pane whose program runs
-    // here (a server session or an ssh tab returns before), and `/proc` gives the foreground
-    // program's folder and this machine's name.
+    // here (a server session returns before), and `/proc` gives the foreground program's
+    // folder and this machine's name.
     ("links.rs", "local", 7),
     // The system opener's program is started on this machine.
     ("links.rs", "local-state", 1),
@@ -1170,7 +1170,7 @@ fn place_audit_classifies_test_and_local_state_files() {
     assert!(is_test_file("ssh/tests.rs"));
     assert!(is_test_file("ui/tests/preview.rs"));
     assert!(!is_test_file("app.rs"));
-    assert!(is_local_state("ssh/config.rs"));
+    assert!(is_local_state("ssh/remote_recent.rs"));
     assert!(is_local_state("theme/ansi.rs"));
     assert!(is_local_state("cleanup/mod.rs"));
     assert!(!is_local_state("commands/terminal.rs"));

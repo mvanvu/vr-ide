@@ -51,7 +51,7 @@ fn draw_layers(frame: &mut Frame, app: &mut App, theme: &Theme) {
     app.sync_syntax();
     // Paint the theme background everywhere first; widgets then only patch their own cells.
     frame.buffer_mut().set_style(area, theme.text);
-    // The active terminal tab chosen for it (f11, AC-F1; an SSH login, FR-25) takes the window.
+    // The active terminal tab chosen for it (f11, AC-F1) takes the window.
     crate::commands::terminal::sync_full(app);
     if area.height >= 2 && crate::commands::terminal::full_screen(app) {
         ssh_view::render(frame, area, app, theme);

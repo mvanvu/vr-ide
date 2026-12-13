@@ -73,7 +73,7 @@ Steps:
 1. **Host list.** It shows the recent remote workspaces (`#1`, `#2`, …, newest first).
    Typing filters the list; a typed `host`, `user@host` or
    `user@host:port` names a new host. A target that does not parse shows "SSH: not a valid
-   target". Free ssh options are not accepted here. With no
+   target". ssh options are not accepted. With no
    recent remote workspace the list says "no recent remote workspaces; type user@host".
 2. **Login tab.** A terminal tab "SSH login: host" opens and runs ssh. ssh asks every question
    itself there (host key, password, passphrase, 2FA). vr-ide never reads, stores or logs what you

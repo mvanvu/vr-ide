@@ -1797,7 +1797,7 @@ pub fn handle_mouse(app: &mut App, ev: &MouseEvent) -> bool {
             _ => {}
         }
     }
-    // A full-screen session has no tab bar row: the grid starts at the top.
+    // A full-screen tab has no tab bar row: the grid starts at the top.
     let full = full_screen(app);
     let bar = u16::from(!full);
     let grid_area = Rect::new(

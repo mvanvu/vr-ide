@@ -120,11 +120,6 @@ impl Target {
         }
     }
 
-    /// A bare host name, as a `Host` alias of the ssh config is.
-    pub fn is_alias(&self) -> bool {
-        self.user.is_none() && self.port.is_none() && !self.v6
-    }
-
     /// Whether `self` and `other` name the same ssh destination however they were written
     /// (`ssh://bob@H` and `bob@h`, `h:22` and `h`): the same user, the host without regard to
     /// case, the same port (none is 22). Forget SSH target removes every record of it.

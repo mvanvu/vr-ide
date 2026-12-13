@@ -90,8 +90,6 @@ fn sec_s1_accepted_targets_and_their_text() {
     ] {
         assert_eq!(t(s).as_str(), s);
     }
-    assert!(t("web1").is_alias());
-    assert!(!t("bob@web1").is_alias() && !t("web1:22").is_alias() && !t("[::1]").is_alias());
 }
 
 #[test]

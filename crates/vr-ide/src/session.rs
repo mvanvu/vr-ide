@@ -13,7 +13,7 @@
 //! - Kept: workspace roots, file tabs (cursor, scroll, read/edit mode), the active tab, the
 //!   explorer's expanded folders, the terminal panel's layout and each terminal's folder. A table
 //!   this version does not know is ignored. Never kept: buffer text, terminal input,
-//!   commands, ssh lines or anything secret; a restore starts each terminal as a fresh shell
+//!   commands or anything secret; a restore starts each terminal as a fresh shell
 //!   and runs nothing else.
 //! - An IDE reload (D116, `crate::reload`) hands the same snapshot to the vr-ide it starts in a
 //!   one-shot file of its own (`reload/<pid>.toml`, written like this one, removed once restored),

@@ -1421,7 +1421,7 @@ impl App {
         // Disk Cleanup: the view's pass results and the low free space notice (after the
         // monitor's sample, which that notice reads).
         commands::cleanup::poll(self);
-        // Terminal full screen (f11, SSH) draws no notice row (D325). The row shows the front notice, so a timed
+        // Terminal full screen (f11) draws no notice row (D325). The row shows the front notice, so a timed
         // notice at place k keeps k+1 whole TTLs: once the IDE layout is back, each one is in
         // front for at least a TTL before it goes.
         if commands::terminal::full_screen(self) {
