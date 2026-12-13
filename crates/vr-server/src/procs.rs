@@ -38,9 +38,11 @@ use crate::dispatch::Ctx;
 
 /// Ladder: SIGHUP, up to this long for the session to end, …
 pub const HUP_WAIT: Duration = Duration::from_secs(1);
-/// … then SIGTERM (and SIGCONT for stopped jobs), up to this long, then SIGKILL. SIGKILL comes
-/// 5 s after the first signal (threat model SEC-R20), which keeps `Shutdown` inside the client's
-/// 10 s deadline.
+/// … then SIGHUP again with SIGTERM (and SIGCONT for stopped jobs), up to this long, then
+/// SIGKILL. The second SIGHUP is for an interactive shell (it ignores SIGTERM) that took the
+/// first one while it was still starting: it notes the signal without acting on it and then
+/// waits in its prompt, where only a new signal reaches it. SIGKILL comes 5 s after the first
+/// signal (threat model SEC-R20), which keeps `Shutdown` inside the client's 10 s deadline.
 pub const TERM_WAIT: Duration = Duration::from_secs(4);
 /// After SIGKILL: how long orphans that appear (re-parented to the helper) are still swept.
 pub const KILL_WAIT: Duration = Duration::from_secs(1);
@@ -273,7 +275,7 @@ fn ladder(state: &State, scope: Scope) {
     if wait_gone(state, scope, t0 + HUP_WAIT, None) {
         return;
     }
-    pass(state, scope, &[Signal::TERM, Signal::CONT]);
+    pass(state, scope, &[Signal::HUP, Signal::TERM, Signal::CONT]);
     if wait_gone(state, scope, t0 + HUP_WAIT + TERM_WAIT, None) {
         return;
     }
@@ -765,6 +767,37 @@ mod tests {
             thread::sleep(STEP);
         }
         cleanup_in(&state, false);
+    }
+
+    /// A shell that lets the first SIGHUP pass (an interactive shell that took it while it was
+    /// still starting stays in its prompt) and ignores SIGTERM is hung up again with the
+    /// SIGTERM pass, so it ends by SIGHUP long before SIGKILL.
+    #[test]
+    fn procs_a_shell_that_let_the_first_hang_up_pass_is_hung_up_again_before_sigkill() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ready = dir.path().join("ready");
+        // The loop ends by itself after about 30 s, so a failing test leaves nothing running.
+        let script = format!(
+            "trap 'trap - HUP' HUP; trap '' TERM; : > '{}'; i=0; \
+             while [ $i -lt 600 ]; do sleep 0.05; i=$((i + 1)); done",
+            ready.display()
+        );
+        let state = State::default();
+        let mut child = session_child(&["-c", &script]);
+        let pid = child.id();
+        assert!(track_in(&state, pid));
+        let until = Instant::now() + Duration::from_secs(10);
+        while !ready.exists() {
+            assert!(Instant::now() < until, "the shell never set its traps");
+            thread::sleep(Duration::from_millis(10));
+        }
+        cleanup_in(&state, false);
+        let status = child.wait().expect("wait");
+        assert_eq!(
+            std::os::unix::process::ExitStatusExt::signal(&status),
+            Some(Signal::HUP.as_raw()),
+            "ended by {status:?}, not by the second hang-up"
+        );
     }
 
     #[test]
