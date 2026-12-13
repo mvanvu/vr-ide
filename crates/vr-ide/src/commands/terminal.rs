@@ -276,13 +276,26 @@ impl TermTab {
         if let Some(t) = &self.term {
             self.grid = t.snapshot();
             self.scroll = self.grid.scroll_offset;
-            if !self.seen_output {
-                let g = &self.grid;
-                self.seen_output = !self.running()
-                    || g.scrollback_len > 0
-                    || g.cells.iter().any(|c| !c.ch.trim().is_empty());
-            }
+            self.note_output();
         }
+    }
+
+    /// Records that the program showed something once the stored grid has a non-blank cell,
+    /// scrollback, or the program ended.
+    fn note_output(&mut self) {
+        if !self.seen_output {
+            let g = &self.grid;
+            self.seen_output = !self.running()
+                || g.scrollback_len > 0
+                || g.cells.iter().any(|c| !c.ch.trim().is_empty());
+        }
+    }
+
+    /// Stores `grid` as the program's latest screen, as a refresh would (rendering tests).
+    #[cfg(test)]
+    pub fn show_grid(&mut self, grid: Grid) {
+        self.grid = grid;
+        self.note_output();
     }
 
     /// The program runs and has shown nothing yet (a server shell still starting, S6-a).

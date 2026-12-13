@@ -451,8 +451,8 @@ struct Found {
     cmd: Vec<u8>,
     /// When `cmd` was read.
     at: Instant,
-    /// The sampler's scan count right after `cmd` was read, when the scan is slow enough for
-    /// the count to move meanwhile; `None` takes the scan's own number.
+    /// The sampler's scan count right before the process was read, when the scan is slow enough
+    /// for the count to move meanwhile; `None` takes the scan's own number.
     scan: Option<u64>,
 }
 
@@ -496,6 +496,9 @@ fn procs_in(dirs: &[(PathBuf, bool)], askpass: &Path, scans: Option<&AtomicU64>)
     let mut out = Vec::new();
     for (dir, server) in dirs {
         for p in common::procs_under_ids(dir) {
+            // Taken before the process is read: a thread stalled after the reads cannot label
+            // a process with a count that moved while it was alive.
+            let scan = scans.map(|s| s.load(Ordering::SeqCst));
             let Some((parent, start)) = stat(p.pid) else {
                 continue;
             };
@@ -512,7 +515,7 @@ fn procs_in(dirs: &[(PathBuf, bool)], askpass: &Path, scans: Option<&AtomicU64>)
                     parent,
                     cmd,
                     at: Instant::now(),
-                    scan: scans.map(|s| s.load(Ordering::SeqCst)),
+                    scan,
                 });
             }
         }
@@ -607,7 +610,7 @@ fn outlived(last: u64, helper_last: Option<u64>) -> bool {
 /// ([`our_procs`]) about every millisecond, short enough to see an askpass child that lives a
 /// few milliseconds; another scans the whole machine by folder ([`procs_in`] over `dirs`), so a
 /// process that left the tree is sampled too. Both number their finds with the tree walk's
-/// scan count (the machine scan reads it per find, right after reading its command line).
+/// scan count (the machine scan reads it per find, right before reading the process).
 struct Sampler {
     stop: Arc<AtomicBool>,
     seen: Arc<Mutex<Vec<Sample>>>,
