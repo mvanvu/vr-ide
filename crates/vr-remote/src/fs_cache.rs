@@ -287,13 +287,24 @@ impl Cache {
             });
         if started.is_err() {
             // No thread: every ask waiting on this folder gets the error at once, and one that
-            // stopped waiting is told, so its folder is asked again.
-            let slot = lock(&self.st).slots.remove(&key).unwrap_or_default();
-            for f in std::iter::once(first).chain(slot.next.map(|(f, _)| f)) {
-                *lock(&f.result) = Some(Err(RemoteError::Busy));
+            // stopped waiting is told, so its folder is asked again. The results are stored in
+            // the same state-lock section that drops the slot, as the fetch thread does: an ask
+            // that finds no slot finds its result.
+            let (fetches, notice) = {
+                let mut st = lock(&self.st);
+                let slot = st.slots.remove(&key).unwrap_or_default();
+                let fetches: Vec<Arc<Fetch>> = std::iter::once(first)
+                    .chain(slot.next.map(|(f, _)| f))
+                    .collect();
+                for f in &fetches {
+                    *lock(&f.result) = Some(Err(RemoteError::Busy));
+                }
+                (fetches, slot.notice)
+            };
+            for f in &fetches {
                 f.cv.notify_all();
             }
-            if let Some((_, n)) = slot.notice {
+            if let Some((_, n)) = notice {
                 n();
             }
             return Err(RemoteError::Busy);
