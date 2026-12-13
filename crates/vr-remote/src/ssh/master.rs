@@ -167,15 +167,43 @@ pub struct SshNames {
 pub enum SshNamesError {
     /// The key is not in the output (`user`, `hostname` or `port`).
     Missing(&'static str),
-    /// The key has no value, more than one word, is printed twice, or (`port`) is not a
-    /// plain decimal number in 1..=65535.
+    /// The key has no value, more than one word, is printed twice, (`port`) is not a plain
+    /// decimal number in 1..=65535, or (the names) holds a control, BIDI or invisible format
+    /// character or starts with `-`.
     Malformed(&'static str),
 }
 
-/// The single word after the key, or `None` for no word or several words.
-fn one_word<'a>(mut w: impl Iterator<Item = &'a str>) -> Option<&'a str> {
-    let v = w.next()?;
-    w.next().is_none().then_some(v)
+/// The ASCII characters ssh itself splits `ssh_config` words on (`\n` ends the line).
+const SSH_SPACE: [char; 3] = [' ', '\t', '\r'];
+
+/// The text after the key on an `ssh -G` line, without the spaces ssh splits words on. Any
+/// other whitespace (NBSP, NEL, U+2028, …) is part of ssh's value and stays in it.
+fn after_key(line: &str) -> &str {
+    line.trim_matches(SSH_SPACE)
+        .split_once(SSH_SPACE)
+        .map_or("", |(_, v)| v.trim_start_matches(SSH_SPACE))
+}
+
+/// `v` when it is one word: not empty and no whitespace of any kind in it.
+fn one_word(v: &str) -> Option<&str> {
+    (!v.is_empty() && !v.contains(char::is_whitespace)).then_some(v)
+}
+
+/// `v` when it is a name safe to show and to quote into a hint: no control character (C0, DEL,
+/// C1), no BIDI or invisible format character, no U+FFFD (bytes that were not UTF-8, so not
+/// ssh's real name) and no leading `-` (the shape of an option).
+fn plain_name(v: &str) -> Option<&str> {
+    let hidden = |c: char| {
+        c.is_control()
+            || matches!(c,
+                '\u{061c}'
+                | '\u{200b}'..='\u{200f}'
+                | '\u{202a}'..='\u{202e}'
+                | '\u{2060}'..='\u{2069}'
+                | '\u{feff}'
+                | '\u{fffd}')
+    };
+    (!v.starts_with('-') && !v.chars().any(hidden)).then_some(v)
 }
 
 /// Plain decimal digits only (no sign, no prefix), 1..=65535.
@@ -198,8 +226,12 @@ struct NamesReader {
 }
 
 impl NamesReader {
-    fn read<'a>(&mut self, key: &'static str, words: impl Iterator<Item = &'a str>) {
-        let value = one_word(words);
+    /// `rest` is the line after the key ([`after_key`]).
+    fn read(&mut self, key: &'static str, rest: &str) {
+        let value = one_word(rest).and_then(|v| match key {
+            "port" => Some(v),
+            _ => plain_name(v),
+        });
         let seen = match key {
             "user" => self.user.is_some(),
             "hostname" => self.hostname.is_some(),
@@ -257,10 +289,10 @@ pub fn parse_master_config(out: &[u8]) -> MasterConfig {
                 host_key = HostKeyCheck::from_config(w.next().unwrap_or_default());
             }
             Some("userknownhostsfile") => known_hosts = w.map(PathBuf::from).collect(),
-            Some("user") => names.read("user", w),
-            Some("hostname") => names.read("hostname", w),
-            Some("hostkeyalias") => names.read("hostkeyalias", w),
-            Some("port") => names.read("port", w),
+            Some("user") => names.read("user", after_key(line)),
+            Some("hostname") => names.read("hostname", after_key(line)),
+            Some("hostkeyalias") => names.read("hostkeyalias", after_key(line)),
+            Some("port") => names.read("port", after_key(line)),
             _ => {}
         }
     }
