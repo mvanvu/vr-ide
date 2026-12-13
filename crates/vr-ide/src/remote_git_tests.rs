@@ -18,7 +18,7 @@ use vr_remote::remote::Remote;
 
 use crate::app::{App, NoticeLevel};
 use crate::app_tests::test_app;
-use crate::git_tests::{Fixture, wait};
+use crate::git_tests::{Fixture, WAIT, wait};
 use crate::places::{Live, SshState, SshWorkspace};
 use crate::workspace::Workspace;
 use vr_core::place::{At, PlaceId};
@@ -97,6 +97,7 @@ fn window(ws: Workspace) -> (App, Server) {
     app.roots_changed();
     app.git.debounce = Duration::ZERO;
     app.git.rest = Duration::ZERO;
+    app.git.retry = Duration::ZERO;
     let install = tempfile::tempdir().unwrap();
     let (remote, handle) = vr_remote::testkit::remote(install.path());
     (
@@ -770,6 +771,248 @@ fn remote_git_hostile_blame_author_and_summary_are_drawn_sanitized() {
     assert!(text.contains("^[[2J"), "{text}");
 }
 
+// ---- a git call that fails under load is asked again ---------------------------------------
+
+/// Fails the runs whose arguments hold `marker` with `err` while `left` lasts, then hands them
+/// on; `seen` counts the runs that held it. Shared by every exec the factory makes.
+struct FailFirst {
+    inner: Arc<dyn GitExec>,
+    marker: &'static str,
+    left: Arc<AtomicUsize>,
+    seen: Arc<AtomicUsize>,
+    err: MakeErr,
+}
+
+impl GitExec for FailFirst {
+    fn run(
+        &self,
+        cwd: &Path,
+        args: &[&OsStr],
+        stdin: Option<&[u8]>,
+        lim: &Limits,
+    ) -> vr_git::Result<Output> {
+        if args.iter().any(|a| a.to_str() == Some(self.marker)) {
+            self.seen.fetch_add(1, Ordering::SeqCst);
+            let fail = self
+                .left
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                .is_ok();
+            if fail {
+                return Err((self.err)(self.marker.to_string()));
+            }
+        }
+        self.inner.run(cwd, args, stdin, lim)
+    }
+    fn probe(&self, paths: &[&Path]) -> Vec<Option<PathProbe>> {
+        self.inner.probe(paths)
+    }
+    fn canonicalize(&self, p: &Path) -> Option<PathBuf> {
+        self.inner.canonicalize(p)
+    }
+    fn shutdown(&self) {
+        self.inner.shutdown();
+    }
+}
+
+/// An SSH place on `f`'s repo whose git runs through the helper, the runs holding `marker`
+/// failing `fails` times with `err`. Also returns how many runs held `marker`.
+fn failing_place(
+    f: &Fixture,
+    marker: &'static str,
+    fails: usize,
+    err: MakeErr,
+) -> (App, Server, Arc<AtomicUsize>, PlaceId) {
+    let (mut app, server) = window(Workspace::single(f.dir.clone()));
+    let left = Arc::new(AtomicUsize::new(fails));
+    let seen = Arc::new(AtomicUsize::new(0));
+    let (remote, s) = (server.remote.clone(), seen.clone());
+    let id = go_remote(&mut app, &server, move || -> Arc<dyn GitExec> {
+        Arc::new(FailFirst {
+            inner: remote.git_exec(),
+            marker,
+            left: left.clone(),
+            seen: s.clone(),
+            err,
+        })
+    });
+    (app, server, seen, id)
+}
+
+/// Builds the error a [`FailFirst`] run fails with.
+type MakeErr = fn(String) -> GitError;
+
+/// The marks read (`ls-files` marker, i/o error) and the inline blame read (`blame` marker,
+/// time-out). An inline blame read runs `ls-files` too, so a test turns inline blame on only
+/// for the `blame` one.
+const TEXT_READS: [(&str, MakeErr); 2] = [("ls-files", GitError::Io), ("blame", GitError::Timeout)];
+
+/// Ticks for `d` of real time.
+fn tick_for(app: &mut App, d: Duration) {
+    let end = Instant::now() + d;
+    while Instant::now() < end {
+        app.tick(Instant::now());
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// A discovery whose git timed out (a loaded host) is not taken as "no repo": it is run again.
+#[test]
+fn remote_git_a_discovery_that_times_out_is_looked_for_again() {
+    let f = Fixture::new();
+    f.commit("a.txt", "1\n", "c1");
+    let (mut app, _server, seen, _) = failing_place(&f, "--show-toplevel", 1, GitError::Timeout);
+    wait(&mut app, "branch", |a| status_text(a) == "main");
+    assert_eq!(
+        seen.load(Ordering::SeqCst),
+        2,
+        "the first discovery timed out, the second found the repo"
+    );
+}
+
+/// HEAD and ahead/behind reads that timed out are asked again: the branch shows without any
+/// change in `.git` to wake them.
+#[test]
+fn remote_git_a_branch_read_that_times_out_is_asked_again() {
+    let f = Fixture::new();
+    f.commit("a.txt", "1\n", "c1");
+    // HEAD's and ahead/behind's first `symbolic-ref` both fail, whichever runs first.
+    let (mut app, _server, seen, _) = failing_place(&f, "symbolic-ref", 2, GitError::Timeout);
+    wait(&mut app, "branch", |a| status_text(a) == "main");
+    assert!(seen.load(Ordering::SeqCst) > 2);
+}
+
+/// A marks read that failed on i/o is asked again for the same text: the gutter fills without
+/// an edit.
+#[test]
+fn remote_git_a_marks_read_that_fails_on_io_is_asked_again() {
+    let f = Fixture::new();
+    let p = f.commit("a.txt", "alpha\n", "c1");
+    let (mut app, _server, seen, id) = failing_place(&f, "ls-files", 1, GitError::Io);
+    open_in_place(&mut app, id, &p);
+    assert_eq!(wait_place_marks(&mut app, id), vec![]);
+    assert!(seen.load(Ordering::SeqCst) >= 2);
+}
+
+/// An inline blame read that timed out is asked again while the cursor rests on the line.
+#[test]
+fn remote_git_an_inline_blame_read_that_times_out_is_asked_again() {
+    let f = Fixture::new();
+    let p = f.commit("a.txt", "alpha\n", "Add alpha");
+    let when = f.last_time();
+    let (mut app, _server, seen, id) = failing_place(&f, "blame", 1, GitError::Timeout);
+    // A place's git takes LOCAL's settings when it is bound to its link (`settings_of`).
+    app.git.now_secs = Some(when + 2 * 86_400);
+    app.settings.git_inline_blame = true;
+    open_in_place(&mut app, id, &p);
+    wait(&mut app, "inline blame", |a| {
+        crate::git::inline_text(a).is_some()
+    });
+    assert_eq!(
+        crate::git::inline_text(&app).as_deref(),
+        Some("Ann Author, 2 days ago • Add alpha")
+    );
+    assert_eq!(seen.load(Ordering::SeqCst), 2);
+}
+
+/// A git that keeps timing out is tried again only a bounded number of times, for the
+/// discovery and for the reads; after the last try nothing more runs and nothing is shown.
+#[test]
+fn remote_git_a_git_that_keeps_timing_out_is_tried_a_bounded_number_of_times() {
+    let f = Fixture::new();
+    f.commit("a.txt", "1\n", "c1");
+    let tries = 1 + crate::git::RETRY_TRIES as usize;
+
+    let (mut app, _server, seen, id) =
+        failing_place(&f, "--show-toplevel", usize::MAX, GitError::Timeout);
+    wait(&mut app, "the last discovery", |a| {
+        seen.load(Ordering::SeqCst) >= tries && !place_git(a, id).discovering()
+    });
+    tick_for(&mut app, Duration::from_millis(500));
+    assert_eq!(seen.load(Ordering::SeqCst), tries);
+    assert_eq!(place_git(&app, id).repo_count(), 0);
+    assert_eq!(status_text(&app), "");
+
+    // HEAD and ahead/behind each run `symbolic-ref` first, each tried `tries` times.
+    let (mut app, _server, seen, id) =
+        failing_place(&f, "symbolic-ref", usize::MAX, GitError::Timeout);
+    wait(&mut app, "the last reads", |a| {
+        seen.load(Ordering::SeqCst) >= 2 * tries && place_git(a, id).repo_count() == 1
+    });
+    tick_for(&mut app, Duration::from_millis(500));
+    assert_eq!(seen.load(Ordering::SeqCst), 2 * tries);
+    assert_eq!(status_text(&app), "");
+
+    // The marks and the inline blame of a file that stays shown.
+    let p = f.dir.join("a.txt");
+    for (marker, err) in TEXT_READS {
+        let (mut app, _server, seen, id) = failing_place(&f, marker, usize::MAX, err);
+        // An inline blame read runs `ls-files` too: on only where its own marker is counted.
+        app.settings.git_inline_blame = marker == "blame";
+        open_in_place(&mut app, id, &p);
+        wait(&mut app, "the last reads", |_| {
+            seen.load(Ordering::SeqCst) >= tries
+        });
+        tick_for(&mut app, Duration::from_millis(500));
+        assert_eq!(seen.load(Ordering::SeqCst), tries, "{marker}");
+        let shown = match marker {
+            "ls-files" => crate::git::marks_for_at(&app, &At::new(id, p.clone())).is_some(),
+            _ => crate::git::inline_text(&app).is_some(),
+        };
+        assert!(!shown, "{marker}: nothing is shown after the last try");
+    }
+}
+
+/// A marks or inline blame try that comes due while its file's tab is hidden keeps its count:
+/// showing the file again asks with the tries left, so switching tabs while git keeps failing
+/// never starts the count over.
+#[test]
+fn remote_git_a_read_due_while_its_tab_is_hidden_keeps_its_tries() {
+    let f = Fixture::new();
+    let p = f.commit("a.txt", "alpha\n", "c1");
+    let tries = 1 + crate::git::RETRY_TRIES as usize;
+    for (marker, err) in TEXT_READS {
+        let (mut app, _server, seen, id) = failing_place(&f, marker, usize::MAX, err);
+        // An inline blame read runs `ls-files` too: on only where its own marker is counted.
+        app.settings.git_inline_blame = marker == "blame";
+        open_in_place(&mut app, id, &p);
+        let file = app.active;
+        app.docs.push(vr_core::Document::untitled());
+        app.views.push(crate::app::View::default());
+        let other = app.docs.len() - 1;
+        app.set_active(file);
+        wait(&mut app, "the first read", |_| {
+            seen.load(Ordering::SeqCst) >= 1
+        });
+        // One tick with the file shown asks what is due; the fake fails that run at once, and
+        // the tab is hidden before its answer is taken, so the next try comes due while hidden.
+        let round = |app: &mut App| {
+            app.set_active(file);
+            let before = seen.load(Ordering::SeqCst);
+            app.tick(Instant::now());
+            let end = Instant::now() + Duration::from_millis(300);
+            while seen.load(Ordering::SeqCst) == before && Instant::now() < end {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            app.set_active(other);
+            tick_for(app, Duration::from_millis(100));
+        };
+        let end = Instant::now() + WAIT;
+        while seen.load(Ordering::SeqCst) < tries {
+            assert!(
+                Instant::now() < end,
+                "timed out waiting for the tries of {marker}"
+            );
+            round(&mut app);
+        }
+        for _ in 0..4 {
+            round(&mut app);
+        }
+        app.set_active(file);
+        tick_for(&mut app, Duration::from_millis(300));
+        assert_eq!(seen.load(Ordering::SeqCst), tries, "{marker}");
+    }
+}
+
 // ---- AC-S2, SEC-S1, SEC-S2: one git per place (plan ssh-ws §1, row S6) ---------------------
 
 /// Counts the calls that end an exec (the place's git shutting its runners down).
@@ -861,7 +1104,7 @@ fn wait_watched(
     what: &str,
     mut cond: impl FnMut(&App) -> bool,
 ) {
-    let end = Instant::now() + Duration::from_secs(15);
+    let end = Instant::now() + WAIT;
     loop {
         app.tick(Instant::now());
         if cond(app) {

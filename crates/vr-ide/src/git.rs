@@ -15,6 +15,11 @@
 //! folder watches stay untouched. vr-git's reads never write under `.git` (SEC-8), so these
 //! watches cannot loop.
 //!
+//! A git call that timed out or failed on i/o (a loaded host, a spawn refused, a dropped link)
+//! is not taken as the answer: the discovery and the HEAD, ahead/behind, marks and inline blame
+//! reads are tried again, [`RETRY_TRIES`] times at most, after [`RETRY_FIRST`] and twice as
+//! long each time; a change of the input (a root, the text, `.git`) starts with fresh tries.
+//!
 //! The blame column (FR-27, D321) is toggled for the session and every tab. Its blame is read
 //! when a file is first shown with the column on and again after each save (or a change of the
 //! file or the repo); edits in between move each annotation with its line ([`remap`]), so
@@ -53,6 +58,12 @@ pub const DEBOUNCE: Duration = Duration::from_millis(250);
 
 /// How long the cursor rests on a line before its blame is shown (spec: ~300 ms).
 pub const REST: Duration = Duration::from_millis(300);
+
+/// A git call that timed out or failed on i/o is tried again this many times at most.
+pub(crate) const RETRY_TRIES: u32 = 3;
+
+/// Wait before the first try again; each next one waits twice as long.
+pub const RETRY_FIRST: Duration = Duration::from_secs(1);
 
 /// Branch names longer than this are cut in the status bar (full / short form).
 const BRANCH_FULL: usize = 32;
@@ -149,6 +160,8 @@ struct Discovered {
     parent: Option<String>,
     /// git itself is missing on the machine that ran it.
     no_git: bool,
+    /// git failed in a way a later try may not ([`retryable`]): look again.
+    retry: bool,
     /// Whether `<root>/.git` is a folder, as the server sees it (remote only; a local window
     /// looks when the answer is taken).
     dot_git_dir: Option<bool>,
@@ -179,6 +192,10 @@ struct RootGit {
     state: RootState,
     /// Its unborn `.git` changed while a discovery ran: look again when it answers "none".
     look_again: bool,
+    /// Discoveries tried again since the last answer that was not a [`retryable`] failure.
+    tries: u32,
+    /// When the next try is due.
+    retry_at: Option<Instant>,
 }
 
 enum Pending {
@@ -188,6 +205,35 @@ enum Pending {
     Blame(PathBuf, u64),
     /// The blame column's read: the text it was asked for, its version and disk stamp.
     FileBlame(PathBuf, u64, Rope, Option<DiskStamp>),
+}
+
+/// A read that is tried again after a [`retryable`] failure: the repo serial, and for marks
+/// and inline blame the path and buffer version asked about.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum ReadKey {
+    Head(u64),
+    AheadBehind(u64),
+    Marks(u64, PathBuf, u64),
+    Blame(u64, PathBuf, u64),
+}
+
+impl ReadKey {
+    /// The key of an automatic read; the blame column reports its own failures.
+    fn of(serial: u64, pending: &Pending) -> Option<ReadKey> {
+        match pending {
+            Pending::Head => Some(ReadKey::Head(serial)),
+            Pending::AheadBehind => Some(ReadKey::AheadBehind(serial)),
+            Pending::Marks(p, v) => Some(ReadKey::Marks(serial, p.clone(), *v)),
+            Pending::Blame(p, v) => Some(ReadKey::Blame(serial, p.clone(), *v)),
+            Pending::FileBlame(..) => None,
+        }
+    }
+}
+
+/// Tries made of one read and when the next is due (`None`: asked, or no tries left).
+struct Retry {
+    tries: u32,
+    due: Option<Instant>,
 }
 
 struct RepoEntry {
@@ -302,6 +348,8 @@ pub struct GitState {
     /// [`DEBOUNCE`] and [`REST`]; tests set their own.
     pub debounce: Duration,
     pub rest: Duration,
+    /// [`RETRY_FIRST`]; tests set their own.
+    pub retry: Duration,
     /// Wall clock for "3 days ago" (Unix seconds); `None` = now. Tests fix it.
     pub now_secs: Option<i64>,
     roots: Vec<RootGit>,
@@ -321,6 +369,8 @@ pub struct GitState {
     marks: HashMap<PathBuf, MarkSet>,
     asked_marks: HashMap<PathBuf, (u64, u64)>,
     asked_blame: Option<(u64, PathBuf, u64)>,
+    /// Reads that failed in a [`retryable`] way and are tried again.
+    retries: HashMap<ReadKey, Retry>,
     blame: Option<BlameSet>,
     inline: Option<Inline>,
     track: Track,
@@ -363,6 +413,7 @@ impl Default for GitState {
             options: vr_git::Options::default(),
             debounce: DEBOUNCE,
             rest: REST,
+            retry: RETRY_FIRST,
             now_secs: None,
             roots: Vec::new(),
             repos: Vec::new(),
@@ -378,6 +429,7 @@ impl Default for GitState {
             marks: HashMap::new(),
             asked_marks: HashMap::new(),
             asked_blame: None,
+            retries: HashMap::new(),
             blame: None,
             inline: None,
             track: Track::default(),
@@ -549,6 +601,7 @@ impl GitState {
         self.marks.clear();
         self.asked_marks.clear();
         self.asked_blame = None;
+        self.retries.clear();
         self.blame = None;
         self.inline = None;
         self.file_blames.clear();
@@ -573,6 +626,16 @@ impl GitState {
         for b in self.file_blames.values_mut().filter(|b| b.serial == serial) {
             b.stale = true;
         }
+        self.drop_text_retries(|s, _| s == serial);
+    }
+
+    /// Drops the marks and inline-blame tries `hit(serial, path)` picks: what they read
+    /// changed, so the next read of it starts with all its tries.
+    fn drop_text_retries(&mut self, hit: impl Fn(u64, &Path) -> bool) {
+        self.retries.retain(|k, _| match k {
+            ReadKey::Marks(s, p, _) | ReadKey::Blame(s, p, _) => !hit(*s, p),
+            ReadKey::Head(_) | ReadKey::AheadBehind(_) => true,
+        });
     }
 
     /// A document on `path` was opened or closed: a new document starts at version 0 again,
@@ -592,6 +655,7 @@ impl GitState {
         }
         self.file_blames.remove(path);
         self.asked_file_blame.remove(path);
+        self.drop_text_retries(|_, p| p == path);
         // Answers still on their way describe the earlier document: never kept.
         for e in &mut self.repos {
             e.pending.retain(|id, p| {
@@ -617,6 +681,7 @@ impl GitState {
         if let Some(m) = self.marks.get_mut(path) {
             m.fresh = false;
         }
+        self.drop_text_retries(|_, p| p == path);
     }
 }
 
@@ -757,6 +822,7 @@ fn settings_of(from: &GitState) -> GitState {
     git.options = from.options.clone();
     git.debounce = from.debounce;
     git.rest = from.rest;
+    git.retry = from.retry;
     git.now_secs = from.now_secs;
     git.annotations = from.annotations;
     git.lang = from.lang;
@@ -937,6 +1003,8 @@ fn set_roots(app: &mut App, git: &mut GitState, paths: Vec<PathBuf>) {
             path: p,
             state,
             look_again: false,
+            tries: 0,
+            retry_at: None,
         });
     }
     for r in &old {
@@ -993,13 +1061,14 @@ fn spawn_discovery(git: &mut GitState, root: &Path, generation: u64) -> bool {
                 return;
             }
             let remote = opts.exec.clone().filter(|_| home.is_some());
-            // Other errors (a refused repo, a timeout) mean "no repo": nothing is shown.
+            // A timeout or an i/o failure is looked at again ([`retryable`]); other errors (a
+            // refused repo, git failing on it) mean "no repo": nothing is shown.
             // place: guarded (an SSH place's git runs on its server via opts.exec; `discover`
             // starts none for an SSH place's git without its server binding)
-            let (repo, no_git) = match Repo::discover_with(&root, opts) {
-                Ok(repo) => (repo, false),
-                Err(GitError::GitNotFound) => (None, true),
-                Err(_) => (None, false),
+            let (repo, no_git, retry) = match Repo::discover_with(&root, opts) {
+                Ok(repo) => (repo, false, false),
+                Err(GitError::GitNotFound) => (None, true, false),
+                Err(e) => (None, false, retryable(&e)),
             };
             let parent =
                 repo.as_ref()
@@ -1024,6 +1093,7 @@ fn spawn_discovery(git: &mut GitState, root: &Path, generation: u64) -> bool {
                 repo,
                 parent,
                 no_git,
+                retry,
                 dot_git_dir,
             });
         });
@@ -1137,7 +1207,7 @@ fn drop_unused_repos(git: &mut GitState) {
     }
 }
 
-fn drain_discovered(app: &mut App, git: &mut GitState) {
+fn drain_discovered(app: &mut App, git: &mut GitState, now: Instant) {
     let found: Vec<Discovered> = git.rx.try_iter().collect();
     for d in found {
         let Some(i) = git
@@ -1155,6 +1225,15 @@ fn drain_discovered(app: &mut App, git: &mut GitState) {
             continue;
         }
         let Some(repo) = d.repo else {
+            let next = git.roots[i].tries + 1;
+            let delay = retry_delay(git.retry, next);
+            let r = &mut git.roots[i];
+            if d.retry && !look_again && next <= RETRY_TRIES {
+                r.tries = next;
+                r.retry_at = Some(now + delay);
+            } else if !d.retry {
+                r.tries = 0;
+            }
             git.roots[i].state = if look_again {
                 discover(git, &d.root)
             } else {
@@ -1163,6 +1242,8 @@ fn drain_discovered(app: &mut App, git: &mut GitState) {
             watch_unborn(git, &d.root, d.dot_git_dir);
             continue;
         };
+        git.roots[i].tries = 0;
+        git.roots[i].retry_at = None;
         unwatch_unborn(git, &d.root);
         // Two roots inside one repo share its worker.
         let serial = match git
@@ -1441,6 +1522,8 @@ fn root_git_changed(git: &mut GitState, ev: &FsEvent) -> bool {
         let state = discover(git, root);
         if let Some(r) = git.roots.iter_mut().find(|r| r.path == *root) {
             r.state = state;
+            r.tries = 0;
+            r.retry_at = None;
         }
     }
     if !hit.is_empty() {
@@ -1475,6 +1558,8 @@ fn drain_git_events(git: &mut GitState) {
             git.roots[i].look_again = true;
         } else {
             git.roots[i].state = discover(git, &root);
+            git.roots[i].tries = 0;
+            git.roots[i].retry_at = None;
         }
     }
     let mut changed: Vec<u64> = Vec::new();
@@ -1507,6 +1592,10 @@ fn drain_git_events(git: &mut GitState) {
             e.worker.invalidate();
         }
         git.forget_repo(serial);
+        // A new state of the repo: its reads start with fresh tries.
+        git.retries.retain(
+            |k, _| !matches!(k, ReadKey::Head(s) | ReadKey::AheadBehind(s) if *s == serial),
+        );
         git.request(serial, Request::Head, Pending::Head);
         git.request(serial, Request::AheadBehind, Pending::AheadBehind);
     }
@@ -1522,7 +1611,7 @@ fn event_under(ev: &FsEvent, dir: &Path) -> bool {
     }
 }
 
-fn drain_responses(app: &mut App, git: &mut GitState) {
+fn drain_responses(app: &mut App, git: &mut GitState, now: Instant) {
     let mut got = Vec::new();
     for e in &mut git.repos {
         while let Some(r) = e.worker.try_recv() {
@@ -1568,6 +1657,15 @@ fn drain_responses(app: &mut App, git: &mut GitState) {
         }
         if let Err(e) = &result {
             tracing::debug!(error = %e, "git read failed");
+        }
+        if let Some(key) = ReadKey::of(serial, &pending) {
+            match &result {
+                Ok(_) => {
+                    git.retries.remove(&key);
+                }
+                Err(e) if retryable(e) => retry_later(git, key, now),
+                Err(_) => {}
+            }
         }
         let reply = result.ok();
         match pending {
@@ -1624,6 +1722,99 @@ fn drain_responses(app: &mut App, git: &mut GitState) {
     }
 }
 
+/// A failure a later try may not meet: a call that timed out (a loaded host) or failed on i/o
+/// (a spawn refused, a dropped link). Other errors are answers (refused, too large, git
+/// failing on this repo) and stay.
+fn retryable(e: &GitError) -> bool {
+    matches!(e, GitError::Timeout(_) | GitError::Io(_))
+}
+
+/// Wait before try `n` (from 1): `first`, then twice as long each time.
+fn retry_delay(first: Duration, n: u32) -> Duration {
+    first.saturating_mul(1 << n.saturating_sub(1).min(16))
+}
+
+/// Read `key` failed in a [`retryable`] way: it is asked again later while tries are left.
+fn retry_later(git: &mut GitState, key: ReadKey, now: Instant) {
+    let first = git.retry;
+    let r = git.retries.entry(key).or_insert(Retry {
+        tries: 0,
+        due: None,
+    });
+    if r.tries < RETRY_TRIES {
+        r.tries += 1;
+        r.due = Some(now + retry_delay(first, r.tries));
+    }
+}
+
+/// Asks again what failed and is due: a root's discovery, a repo's HEAD and ahead/behind, and
+/// the marks and inline blame of a text still asked about (dropping their asked mark makes
+/// [`schedule`] ask for them when the file is shown). A released marks or blame try keeps its
+/// count while nothing is asked for its path, so the bound holds whichever of the two runs
+/// first and however long the file stays hidden. A try for something that went (a root, a
+/// repo, a newer text) is dropped.
+fn retry_due(git: &mut GitState, now: Instant) {
+    let roots: Vec<PathBuf> = git
+        .roots
+        .iter_mut()
+        .filter(|r| r.retry_at.is_some_and(|t| t <= now))
+        .map(|r| {
+            r.retry_at = None;
+            r.path.clone()
+        })
+        .collect();
+    for root in roots {
+        let idle = git
+            .roots
+            .iter()
+            .any(|r| r.path == root && r.state == RootState::NoRepo);
+        if idle {
+            let state = discover(git, &root);
+            if let Some(r) = git.roots.iter_mut().find(|r| r.path == root) {
+                r.state = state;
+            }
+        }
+    }
+    let (repos, asked_marks, asked_blame) = (&git.repos, &git.asked_marks, &git.asked_blame);
+    let live = |s: u64| repos.iter().any(|e| e.serial == s);
+    git.retries.retain(|k, _| match k {
+        ReadKey::Head(s) | ReadKey::AheadBehind(s) => live(*s),
+        // No asked mark: released below and not asked again yet. The `forget_*` calls drop
+        // the tries of a text that changed.
+        ReadKey::Marks(s, p, v) => match asked_marks.get(p) {
+            Some(a) => *a == (*s, *v),
+            None => live(*s),
+        },
+        ReadKey::Blame(s, p, v) => match asked_blame {
+            Some((bs, bp, bv)) => bs == s && bp == p && bv == v,
+            None => live(*s),
+        },
+    });
+    let due: Vec<ReadKey> = git
+        .retries
+        .iter_mut()
+        .filter(|(_, r)| r.due.is_some_and(|t| t <= now))
+        .map(|(k, r)| {
+            r.due = None;
+            k.clone()
+        })
+        .collect();
+    for key in due {
+        match key {
+            ReadKey::Head(s) => {
+                git.request(s, Request::Head, Pending::Head);
+            }
+            ReadKey::AheadBehind(s) => {
+                git.request(s, Request::AheadBehind, Pending::AheadBehind);
+            }
+            ReadKey::Marks(_, path, _) => {
+                git.asked_marks.remove(&path);
+            }
+            ReadKey::Blame(..) => git.asked_blame = None,
+        }
+    }
+}
+
 // ---- per frame ----------------------------------------------------------------------------
 
 /// Called from [`App::tick`]: takes discoveries, `.git` events and answers, then asks for what
@@ -1643,9 +1834,10 @@ pub fn tick(app: &mut App, now: Instant) {
 
 fn tick_git(app: &mut App, git: &mut GitState, now: Instant) {
     git.lang = app.lang();
-    drain_discovered(app, git);
+    drain_discovered(app, git, now);
     drain_git_events(git);
-    drain_responses(app, git);
+    drain_responses(app, git, now);
+    retry_due(git, now);
     schedule(app, git, now);
     schedule_annotations(app, git);
     sync_annotations_of(app, git);
