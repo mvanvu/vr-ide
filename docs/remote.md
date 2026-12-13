@@ -228,7 +228,7 @@ Connecting again later is a new connect: a typed target or a `Host` of `~/.ssh/c
 
 `/remote forget [host]`, typed in the command window, reaches a target that has no section in
 the window, for example one you connected to with `/remote` earlier. With no word the list shows every target that
-`remote-recent` saves, once (`ssh://bob@H`, `-l bob h` and `bob@h` are one
+`remote-recent` saves, once (`ssh://bob@H` and `bob@h` are one
 target), and says how many entries it has. Enter asks one question with **Cancel**
 selected that names this window's entries of that target; **Forget** removes every entry of that
 target from this window's list and from its file, also one another window wrote since this

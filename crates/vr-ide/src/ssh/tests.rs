@@ -102,6 +102,8 @@ fn the_words_ssh_gets_for_a_target() {
     assert_eq!(words("bob@h:2222"), ["-p", "2222", "bob@h"]);
     assert_eq!(words("u@[fe80::1]:2200"), ["-p", "2200", "u@fe80::1"]);
     assert_eq!(words("ssh://bob@h:2222"), ["-p", "2222", "bob@h"]);
+    assert_eq!(words("[::1]"), ["::1"]);
+    assert_eq!(words("u@[::1]"), ["u@::1"]);
 }
 
 // ---- FU-RLOCK: one change of a recent list at a time, across windows ------------------------

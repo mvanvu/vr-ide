@@ -208,6 +208,17 @@ fn unknown_command_shows_an_error_and_keeps_the_text() {
 }
 
 #[test]
+fn the_plain_ssh_word_is_not_a_command_name() {
+    assert!(
+        crate::commands::slash::SLASH_COMMANDS
+            .iter()
+            .all(|c| c.name != "ssh" && !c.name.starts_with("ssh "))
+    );
+    assert!(crate::commands::slash::lookup(&format!("{}ssh", '/')).is_none());
+    assert!(crate::commands::slash::lookup(&format!("{}ssh host", '/')).is_none());
+}
+
+#[test]
 fn bad_argument_shows_an_error_and_keeps_the_text() {
     let (mut app, _) = test_app(Path::new("/p"));
     slash(&mut app, "/theme pink");

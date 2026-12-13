@@ -28,8 +28,7 @@ pub enum CandKind {
     Other,
 }
 
-/// One candidate: the whole input it puts in place, its row label and where it comes from
-///
+/// One candidate: the whole input it puts in place and its row label.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Cand {
     pub fill: String,

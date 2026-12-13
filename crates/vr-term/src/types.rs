@@ -193,27 +193,12 @@ pub enum TermError {
 }
 
 /// What a session that is more than a plain shell adds to [`SpawnOptions`] (`Terminal::spawn_with`).
-#[derive(Clone, PartialEq, Eq, Default)]
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct SpawnExtras {
-    /// An exact byte sequence taken out of the program's output before the emulator sees it;
-    /// its first occurrence while the child runs sets `Terminal::marker_seen`.
-    pub marker: Option<Vec<u8>>,
     /// Inherited variables the child must not get.
     pub env_remove: Vec<OsString>,
     /// The program hosts programs of its own that share its process group here (ssh, `docker
     /// exec -it`): one of those leaving the alternate screen is not the program quitting, so the
     /// first key after it drops the kept screen, as for vim in a local shell.
     pub hosts_programs: bool,
-}
-
-/// The marker is a secret of the session (whoever knows it can fake the event), so debug
-/// output only says whether there is one.
-impl std::fmt::Debug for SpawnExtras {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("SpawnExtras")
-            .field("marker", &self.marker.as_ref().map(|_| ".."))
-            .field("env_remove", &self.env_remove)
-            .field("hosts_programs", &self.hosts_programs)
-            .finish()
-    }
 }

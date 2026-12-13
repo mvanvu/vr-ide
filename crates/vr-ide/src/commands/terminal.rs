@@ -2006,20 +2006,20 @@ fn bar_hit(app: &App, x: u16) -> Option<BarHit> {
 /// when it already is that tab, which carries it past tabs hidden behind `+N`. Mirrored on the
 /// left: on the first drawn tab's leading cells (its space and number) or left of the panel, it
 /// moves one place toward the front, past tabs hidden before it (only a bar that draws the
-/// active tab alone has hidden tabs before its first drawn one). Returns whether it moved.
-fn drag_tab_to(app: &mut App, column: u16) -> bool {
+/// active tab alone has hidden tabs before its first drawn one).
+fn drag_tab_to(app: &mut App, column: u16) {
     let Some(cur) = app.terminal.tab_drag else {
-        return false;
+        return;
     };
     let n = app.terminal.tabs.len();
     if cur >= n {
         app.terminal.tab_drag = None;
-        return false;
+        return;
     }
     let area = app.layout.terminal;
     let bar = crate::ui::terminal_view::tab_bar(app, area.width);
     let (Some(me), Some(last)) = (bar.tabs.iter().find(|t| t.index == cur), bar.tabs.last()) else {
-        return false;
+        return;
     };
     // Left of the panel (the separator, the editor) counts as its first column.
     let x = column.saturating_sub(area.x);
@@ -2042,7 +2042,7 @@ fn drag_tab_to(app: &mut App, column: u16) -> bool {
             })
     };
     let Some(to) = to else {
-        return false;
+        return;
     };
     let p = &mut app.terminal;
     let tab = p.tabs.remove(cur);
@@ -2050,7 +2050,6 @@ fn drag_tab_to(app: &mut App, column: u16) -> bool {
     p.active = to;
     p.tab_drag = Some(to);
     app.dirty = true;
-    true
 }
 
 /// Dragging the edge: at the bottom the panel reaches from the mouse row to its bottom; on the

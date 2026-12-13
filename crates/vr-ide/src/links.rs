@@ -468,12 +468,12 @@ fn local_of(app: &App, pane: Pane) -> Option<Local> {
                     if REMOTE_PROGRAMS.contains(&name.as_str()) {
                         return None;
                     }
-                    // place: local (a program here: remote and ssh tabs returned above)
+                    // place: local (a program here: remote tabs returned above)
                     std::fs::read_link(format!("/proc/{pgid}/cwd")).ok()?
                 }
                 // The shell's folder now, as `cd` left it; the folder it started in otherwise.
                 pid => pid
-                    // place: local (a shell on this machine: remote and ssh tabs returned above)
+                    // place: local (a shell on this machine: remote tabs returned above)
                     .and_then(|pid| std::fs::read_link(format!("/proc/{pid}/cwd")).ok())
                     .or_else(|| tab.cwd.clone())
                     .or_else(|| roots.first().cloned())?,

@@ -30,7 +30,6 @@ use rustix::io::Errno;
 
 use crate::alt::{self, Found};
 use crate::link::{AttachOptions, PtyControl, PtyLink, PtySignal};
-use crate::marker::MarkerScan;
 use crate::snapshot;
 use crate::types::{Grid, Notify, SpawnExtras, SpawnOptions, TermError, TermStatus};
 
@@ -173,8 +172,6 @@ struct Shared {
     closed: AtomicBool,
     /// Set by `Drop` once its signals are sent: an attached terminal's waiter stops asking.
     waiter_stop: AtomicBool,
-    /// The session's marker came through its own output while its child ran (sticky).
-    marker_seen: AtomicBool,
     /// The alternate screen the program last left (see [`alt`]): an exited program's snapshot
     /// shows it while [`alt::Left::holds`].
     alt_left: Mutex<Option<alt::Left>>,
@@ -227,7 +224,6 @@ impl Parts {
             dirty: AtomicBool::new(false),
             closed: AtomicBool::new(false),
             waiter_stop: AtomicBool::new(false),
-            marker_seen: AtomicBool::new(false),
             alt_left: Mutex::default(),
             scrollback,
             notify,
@@ -296,7 +292,7 @@ impl Terminal {
         Terminal::spawn_with(opts, SpawnExtras::default(), notify)
     }
 
-    /// [`Terminal::spawn`] for a session with a marker to watch for or variables to withhold.
+    /// [`Terminal::spawn`] for a session with variables to withhold.
     pub fn spawn_with(
         opts: SpawnOptions,
         extras: SpawnExtras,
@@ -394,16 +390,14 @@ impl Terminal {
             Some(pid) if !extras.hosts_programs => Root::Pid(pid),
             _ => Root::None,
         };
-        let scan = extras.marker.and_then(MarkerScan::new);
-        terminal.start_io(&alive_tx, reader, writer, input_rx, scan, root)?;
+        terminal.start_io(&alive_tx, reader, writer, input_rx, root)?;
         Ok(terminal)
     }
 
     /// Runs the emulator over a PTY that lives elsewhere: `link.output` is read as the program's
     /// output, `link.input` gets its input, and the waiter, signals, size and foreground go to
-    /// `link.control`. The PTY was sized by whoever created it. The marker and the
-    /// alternate-screen copy work as for [`Terminal::spawn_with`] (`extras.env_remove` has
-    /// nothing to act on). Dropping it hangs up (then kills) the program and closes both pipes.
+    /// `link.control`. The PTY was sized by whoever created it. The alternate-screen copy works as for
+    /// [`Terminal::spawn_with`] (`extras.env_remove` has nothing to act on). Dropping it hangs up (then kills) the program and closes both pipes.
     pub fn attach(
         opts: AttachOptions,
         extras: SpawnExtras,
@@ -453,8 +447,7 @@ impl Terminal {
         } else {
             Root::Link(control)
         };
-        let scan = extras.marker.and_then(MarkerScan::new);
-        terminal.start_io(&alive_tx, output, input, input_rx, scan, root)?;
+        terminal.start_io(&alive_tx, output, input, input_rx, root)?;
         Ok(terminal)
     }
 
@@ -466,13 +459,12 @@ impl Terminal {
         reader: OwnedFd,
         writer: OwnedFd,
         input_rx: Receiver<Input>,
-        scan: Option<MarkerScan>,
         root: Root,
     ) -> std::io::Result<()> {
         let shared = self.shared.clone();
         let reader_wake = self.wake.clone();
         let reader = spawn_thread(alive_tx, "vr-term-reader", move || {
-            read_loop(&reader, &reader_wake, &shared, scan, root)
+            read_loop(&reader, &reader_wake, &shared, root)
         })?;
         self.threads.push(reader);
         let wake = self.wake.clone();
@@ -615,12 +607,6 @@ impl Terminal {
         if left.frozen.is_none() {
             *slot = None;
         }
-    }
-
-    /// The marker given at spawn came through this terminal's own output while its child ran.
-    /// Later occurrences, and any after the child exited, are removed without effect.
-    pub fn marker_seen(&self) -> bool {
-        self.shared.marker_seen.load(Ordering::SeqCst)
     }
 
     /// Running, exited with its code once the child is reaped, or (attached only) the link lost.
@@ -964,13 +950,7 @@ impl Feed<'_> {
     }
 }
 
-fn read_loop(
-    reader: &OwnedFd,
-    wake: &OwnedFd,
-    shared: &Shared,
-    mut scan: Option<MarkerScan>,
-    root: Root,
-) {
+fn read_loop(reader: &OwnedFd, wake: &OwnedFd, shared: &Shared, root: Root) {
     let mut feed = Feed {
         shared,
         parser: Processor::new(),
@@ -980,8 +960,6 @@ fn read_loop(
         entered_by_root: None,
     };
     let mut buf = vec![0u8; READ_BUF];
-    // What is left of a read once the marker scanner took its bytes out.
-    let mut kept = Vec::new();
     let mut parse = |bytes: &[u8]| feed.feed(bytes);
     loop {
         // A holder of the slave that writes faster than we parse would never let the read hit
@@ -996,37 +974,8 @@ fn read_loop(
             // EOF, or EIO once every holder of the slave side has gone, or `Drop`'s wake.
             Ok(_) | Err(_) => break,
         };
-        let Some(scan) = &mut scan else {
-            parse(&buf[..n]);
-            shared.mark_dirty();
-            continue;
-        };
-        kept.clear();
-        let hits = scan.feed(&buf[..n], &mut kept);
-        parse(&kept);
-        // Only the first marker counts, and only while the child runs: whatever still holds
-        // the PTY after its exit proves nothing about the session.
-        if hits > 0
-            && *lock(&shared.status) == TermStatus::Running
-            && !shared.marker_seen.swap(true, Ordering::SeqCst)
-            && !shared.closed.load(Ordering::SeqCst)
-        {
-            // Not coalesced with output: the UI must hear of it even when it has not looked
-            // at this terminal since the last output.
-            (shared.notify)();
-        }
+        parse(&buf[..n]);
         shared.mark_dirty();
-    }
-    // The start of a marker that never completed is ordinary output.
-    if let Some(scan) = &mut scan
-        && !shared.closed.load(Ordering::SeqCst)
-    {
-        kept.clear();
-        scan.flush(&mut kept);
-        if !kept.is_empty() {
-            parse(&kept);
-            shared.mark_dirty();
-        }
     }
     if !feed.held.is_empty() && !shared.closed.load(Ordering::SeqCst) {
         feed.flush();

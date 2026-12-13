@@ -74,7 +74,7 @@ keys back with the panel shown).
 | `terminal.close` | Terminal: Close Terminal | `ctrl+w` in a focused terminal only (`[terminal]`; not in the palette; asks first while a program runs) |
 | `focus.editor` | Focus Editor | `f3` (the editor gets the keys; the panels stay shown; not taken from a focused terminal: mc's F3) |
 | `workspace.add_workspace` | Workspace: Add Workspace… | `shift+f1` (the in-IDE folder picker; the folder is added as one more workspace folder, like `/ws add`, with no question and nothing closed; the welcome screen's `+ Add workspace` button runs it too) |
-| `remote.connect` | SSH: Connect to Host… | `ctrl+f1` (not in the palette, also `/remote`: opens `/remote `: recent remote workspaces and the `~/.ssh/config` hosts; the chosen host logs in in a terminal tab, then the server is added to this window as an SSH place with its folder; a host that is already connected says "already connected to <target>") |
+| `remote.connect` | SSH: Connect to Host… | `ctrl+f1` (not in the palette, also `/remote`: opens `/remote `: recent remote workspaces; the chosen host logs in in a terminal tab, then the server is added to this window as an SSH place with its folder; a host that is already connected says "already connected to <target>") |
 
 On the right the panel takes the editor's full height under the tab bar and
 `terminal_width_percent` (40 % by default, at least 20 columns) of the editor column; drag the

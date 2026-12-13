@@ -315,19 +315,6 @@ fn attach_hang_up_and_force_kill_signal_through_the_control() {
     assert_eq!(p.fake.signals(), [PtySignal::Hup, PtySignal::Kill]);
 }
 
-#[test]
-fn attach_scans_for_the_marker() {
-    let extras = SpawnExtras {
-        marker: Some(b"<<MARK>>".to_vec()),
-        ..SpawnExtras::default()
-    };
-    let (term, wake, mut p) = attach_with(extras, Fake::default());
-    p.print(b"a<<MARK>>b\r\n");
-    let grid = wait_for(&term, &wake, T, |g| has_text(g, "ab"));
-    assert!(!has_text(&grid, "MARK"), "{}", screen(&grid));
-    assert!(term.marker_seen());
-}
-
 /// The program enters the alternate screen while `fg_shell` is the foreground answer, leaves it,
 /// gets a key, then exits; returns whether its last screen is kept.
 fn alt_kept(extras: SpawnExtras, fg_shell: bool) -> bool {
