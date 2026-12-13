@@ -1149,7 +1149,7 @@ struct Sweep<'a> {
     /// step's leftovers are read.
     panel_next: RefCell<Option<PathBuf>>,
     /// The step running now may start one local panel shell in this folder; `true` once it did.
-    panel_now: RefCell<Option<(PathBuf, bool)>>,
+    panel_now: RefCell<Option<(PathBuf, bool, Option<String>)>>,
 }
 
 /// What a guarded mixed step leaves alone besides what every step does: the folder of the
@@ -1505,7 +1505,7 @@ impl<'a> Sweep<'a> {
         }
         let spawned = self.m.spawned();
         for (cwd, line) in spawned.iter().skip(self.spy_cursor.get()) {
-            if self.m.on_server(cwd) || self.panel_shell(cwd, line, true) {
+            if self.m.on_server(cwd) || self.panel_shell(cwd, line, None) {
                 continue;
             }
             if self.mixed.is_some() {
@@ -1550,7 +1550,7 @@ impl<'a> Sweep<'a> {
                 continue;
             }
             let cwd = std::fs::read_link(format!("/proc/{pid}/cwd")).unwrap_or_default();
-            if self.m.on_server(&cwd) || self.panel_shell(&cwd, &argv, false) {
+            if self.m.on_server(&cwd) || self.panel_shell(&cwd, &argv, Some(&pid)) {
                 continue;
             }
             if self.mixed.is_some() {
@@ -1640,21 +1640,34 @@ impl<'a> Sweep<'a> {
     /// now may start ([`Sweep::panel_step`]): the account's `SHELL` without arguments, in the
     /// step's panel folder exactly. A spy line (`spawned`) is taken once: a second shell is
     /// reported; a child still running is that same shell.
-    fn panel_shell(&self, cwd: &Path, line: &str, spawned: bool) -> bool {
+    fn panel_shell(&self, cwd: &Path, line: &str, pid: Option<&str>) -> bool {
         let mut now = self.panel_now.borrow_mut();
-        let Some((dir, started)) = now.as_mut() else {
+        let Some((dir, started, seen)) = now.as_mut() else {
             return false;
         };
         let shell = std::env::var("SHELL").unwrap_or_default();
-        let ok = cwd == dir.as_path()
-            && !line.contains(' ')
-            && !shell.is_empty()
-            && program_name(line) == program_name(&shell)
-            && !(spawned && *started);
-        if ok && spawned {
-            *started = true;
+        if cwd != dir.as_path() || shell.is_empty() {
+            return false;
         }
-        ok
+        match pid {
+            // A running child: the account's `SHELL` by its full path, one pid per step.
+            Some(pid) => {
+                if line != shell || seen.as_deref().is_some_and(|p| p != pid) {
+                    return false;
+                }
+                *seen = Some(pid.to_string());
+                true
+            }
+            // A spy line: the shell without arguments, once per step.
+            None => {
+                let ok =
+                    !line.contains(' ') && program_name(line) == program_name(&shell) && !*started;
+                if ok {
+                    *started = true;
+                }
+                ok
+            }
+        }
     }
 
     /// Where a panel terminal of this sweep's windows starts (A12, 02_ui-spec-ssh2.md: the
@@ -1855,7 +1868,7 @@ impl<'a> Sweep<'a> {
         *self.panel_now.borrow_mut() = None;
         let mut wrong = self.leftovers();
         wrong.append(&mut outlived);
-        *self.panel_now.borrow_mut() = self.panel_next.take().map(|dir| (dir, false));
+        *self.panel_now.borrow_mut() = self.panel_next.take().map(|dir| (dir, false, None));
         // Threads running before the window exists: every later one may be that window's.
         let before = threads();
         let made = catch_unwind(AssertUnwindSafe(make));
@@ -2634,8 +2647,22 @@ fn remote_guard_save_and_terminal_start_reach_the_server() {
         );
     }));
     wrong.extend(sweep.panel_step("terminal toggle", None, &window, &|app| {
+        // The window's own connect tab holds the server PTY; toggle only shows or hides the
+        // panel (A12): no tab is added and the panel is shown or hidden.
+        started("the place's terminal", "", app);
+        let tabs = app.terminal.tabs.len();
+        let shown = app.terminal.visible;
         app.run_command("terminal.toggle", CmdArgs::None);
-        started("terminal.toggle", "", app);
+        settle(app, Duration::from_millis(300), |_| false);
+        assert_eq!(
+            app.terminal.tabs.len(),
+            tabs,
+            "terminal.toggle added a tab (A12: it only shows or hides the panel)"
+        );
+        assert_ne!(
+            app.terminal.visible, shown,
+            "terminal.toggle left the panel as it was (A12: it shows or hides the panel)"
+        );
     }));
     wrong.extend(sweep.step("/run", None, &|app| {
         app.run_command("app.palette", CmdArgs::None);
