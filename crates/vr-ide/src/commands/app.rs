@@ -38,6 +38,10 @@ fn reload_ide(app: &mut App, _: CmdArgs) -> CmdResult {
         app.warn(app.t("reload.cleanup_running"));
         return Ok(());
     }
+    if super::search::quit_block(app).is_some() {
+        app.warn(app.t("reload.replace_running"));
+        return Ok(());
+    }
     if let Some(message) = connections_text(app, Ends::Reload) {
         let dialog = ConfirmDialog::new(
             app.t("ssh_guard.reload_title"),

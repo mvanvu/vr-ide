@@ -997,6 +997,28 @@ mod ssh_guards {
         }
     }
 
+    /// A project replace that writes files refuses the reload before the connections question
+    /// opens.
+    #[test]
+    fn reload_with_a_running_replace_shows_the_refusal_and_no_question() {
+        let (mut app, _) = test_app(Path::new("/p"));
+        let up = connected(&mut app);
+        with_rows(&mut app, vec![(up, 1)]);
+        crate::commands::search::tests::stuck_job(
+            &mut app,
+            crate::commands::search::JobKind::Apply,
+        );
+        app.run_command("ide.reload", CmdArgs::None);
+        assert!(app.dialog.is_none(), "no question");
+        assert!(
+            texts(&app)
+                .iter()
+                .any(|t| t.contains("while a project replace writes")),
+            "{:?}",
+            texts(&app)
+        );
+    }
+
     /// No open connection: neither question appears (rows that connect, failed or idle do not
     /// count); the reload and the quit go on as before.
     #[test]
@@ -1369,8 +1391,8 @@ mod ssh_guards {
     }
 
     /// At the exec (or the window's start): the masters started, the masters ended and whether
-    /// every connection lock is free.
-    type Seen = (Vec<i32>, Vec<i32>, bool);
+    /// every connection lock is free, and the per-connection control folders left under `cm`.
+    type Seen = (Vec<i32>, Vec<i32>, bool, Vec<String>);
 
     struct AtExec {
         rig: Arc<Rig>,
@@ -1385,7 +1407,13 @@ mod ssh_guards {
             started.sort_unstable();
             ended.sort_unstable();
             let free = (self.ids.iter()).all(|id| lock_id(&self.rig.state, id).unwrap().is_some());
-            self.seen = Some((started, ended, free));
+            let left = std::fs::read_dir(self.rig.state.join("cm"))
+                .into_iter()
+                .flatten()
+                .flatten()
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect();
+            self.seen = Some((started, ended, free, left));
         }
     }
 
@@ -1417,10 +1445,14 @@ mod ssh_guards {
             seen: None,
         };
         assert!(reload::finish(w.app, Ok(()), Mode::Tui, &mut at).is_err());
-        let (started, ended, free) = at.seen.expect("the exec ran");
+        let (started, ended, free, left) = at.seen.expect("the exec ran");
         assert_eq!(started, [100, 101]);
         assert_eq!(ended, started, "every master ended before the exec");
         assert!(free, "every connection lock is free before the exec");
+        assert!(
+            left.is_empty(),
+            "no control folder left at the exec: {left:?}"
+        );
     }
 
     /// A connection whose end does not stop (its reconnect side hangs) holds the reload no
@@ -1440,8 +1472,12 @@ mod ssh_guards {
         assert!(reload::finish(w.app, Ok(()), Mode::Window, &mut at).is_ok());
         let took = started.elapsed();
         assert!(took < Duration::from_secs(10), "bounded: {took:?}");
-        let (started, ended, free) = at.seen.expect("the window started");
+        let (started, ended, free, left) = at.seen.expect("the window started");
         assert_eq!(ended, started);
         assert!(free);
+        assert!(
+            left.is_empty(),
+            "no control folder left at the start: {left:?}"
+        );
     }
 }
