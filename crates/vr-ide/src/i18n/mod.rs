@@ -22,6 +22,23 @@ pub use vr_config::UiLanguage as Lang;
 const EN_TOML: &str = include_str!("en.toml");
 const VI_TOML: &str = include_str!("vi.toml");
 
+/// The files of the saved-SSH feature, one set per language, loaded after the main file. A key in
+/// two files of one language is a load error (it would silently override).
+const EN_SSH: [&str; 5] = [
+    include_str!("ssh/en_explorer.toml"),
+    include_str!("ssh/en_form.toml"),
+    include_str!("ssh/en_dialogs.toml"),
+    include_str!("ssh/en_tab.toml"),
+    include_str!("ssh/en_session.toml"),
+];
+const VI_SSH: [&str; 5] = [
+    include_str!("ssh/vi_explorer.toml"),
+    include_str!("ssh/vi_form.toml"),
+    include_str!("ssh/vi_dialogs.toml"),
+    include_str!("ssh/vi_tab.toml"),
+    include_str!("ssh/vi_session.toml"),
+];
+
 /// One language's text by key (`[area]` tables flattened to `area.name`).
 #[derive(Debug, Default)]
 pub struct Catalog {
@@ -34,6 +51,20 @@ impl Catalog {
         let table: toml::Table = toml::from_str(toml_text).map_err(|e| e.to_string())?;
         let mut text = HashMap::new();
         flatten("", &table, &mut text)?;
+        Ok(Catalog { text })
+    }
+
+    /// Reads several files as one catalog; a key defined in two of them is an error.
+    pub fn parse_all(files: &[&str]) -> Result<Catalog, String> {
+        let mut text = HashMap::new();
+        for file in files {
+            let one = Catalog::parse(file)?;
+            for (k, v) in one.text {
+                if text.insert(k.clone(), v).is_some() {
+                    return Err(format!("{k}: defined in two catalog files"));
+                }
+            }
+        }
         Ok(Catalog { text })
     }
 
@@ -68,11 +99,14 @@ fn catalog(lang: Lang) -> &'static Catalog {
     static EN: OnceLock<Catalog> = OnceLock::new();
     static VI: OnceLock<Catalog> = OnceLock::new();
     // The files are compiled in and parsed by `i18n_tests`; a broken one fails every test.
-    let (cell, text) = match lang {
-        Lang::En => (&EN, EN_TOML),
-        Lang::Vi => (&VI, VI_TOML),
+    let (cell, main, ssh) = match lang {
+        Lang::En => (&EN, EN_TOML, &EN_SSH),
+        Lang::Vi => (&VI, VI_TOML, &VI_SSH),
     };
-    cell.get_or_init(|| Catalog::parse(text).expect("built-in i18n catalog is valid"))
+    cell.get_or_init(|| {
+        let files: Vec<&str> = std::iter::once(main).chain(ssh.iter().copied()).collect();
+        Catalog::parse_all(&files).expect("built-in i18n catalog is valid")
+    })
 }
 
 /// `key` in `primary`, else in `english`, else the key itself (a visible, harmless miss).

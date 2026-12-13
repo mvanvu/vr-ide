@@ -12,6 +12,7 @@ pub mod palette;
 pub mod remote_view;
 pub mod safe_text;
 pub mod search_panel;
+pub mod ssh_form;
 pub mod ssh_view;
 pub mod status_bar;
 pub mod tabs;
@@ -123,6 +124,7 @@ fn draw_layers(frame: &mut Frame, app: &mut App, theme: &Theme) {
     }
     // The connect progress sits under a dialog it asks (root confirmation).
     remote_view::render(frame, area, app, theme);
+    ssh_form::render(frame, area, app, theme);
     if let Some(d) = &mut app.dialog {
         d.widget.render(frame, area, theme, lang);
     }

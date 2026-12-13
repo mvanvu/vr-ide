@@ -16,6 +16,8 @@ pub mod registry;
 pub mod remote;
 pub mod search;
 pub mod slash;
+pub mod ssh_dialogs;
+pub mod ssh_form;
 pub mod tab;
 pub mod terminal;
 pub mod workspace;

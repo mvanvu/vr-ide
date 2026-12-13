@@ -30,6 +30,7 @@ pub mod reload;
 pub mod remote;
 pub mod session;
 pub mod ssh;
+pub mod ssh_conn;
 pub mod supervise;
 pub mod syntax;
 pub mod theme;

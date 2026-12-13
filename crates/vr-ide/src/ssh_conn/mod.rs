@@ -1,0 +1,24 @@
+//! Saved SSH connections: the data model, the store, the secret store and the connection
+//! lifecycle. Each submodule is filled by its own task; `model` is the contract the rest builds on.
+
+pub mod actions;
+pub mod askpass;
+pub mod askpass_child;
+pub mod attempt;
+pub mod connector;
+pub mod lifecycle;
+pub mod model;
+pub mod registry;
+pub mod secret_store;
+pub mod store;
+
+use std::time::Instant;
+
+use crate::app::App;
+
+/// The window's saved-connection state (filled by the registry and attempt modules).
+#[derive(Debug, Default)]
+pub struct Ssh {}
+
+/// One pass of the background loop for saved connections.
+pub fn tick(_app: &mut App, _now: Instant) {}

@@ -24,6 +24,11 @@ vr-remote.workspace = true
 vr-proto.workspace = true
 vr-almanac.workspace = true
 rustix = { workspace = true, features = ["event", "fs", "net", "process", "rand", "stdio", "thread"] }
+# Saved SSH connections (ssh_conn): secret storage in the desktop keyring (Secret Service over libdbus,
+# no async runtime) or the login session keyring, and the zeroized secret type.
+dbus-secret-service.workspace = true
+linux-keyutils.workspace = true
+zeroize.workspace = true
 ratatui.workspace = true
 crossterm.workspace = true
 arboard.workspace = true
