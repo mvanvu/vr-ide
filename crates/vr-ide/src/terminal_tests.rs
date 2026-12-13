@@ -1343,7 +1343,7 @@ fn mouse_selection_copies_and_a_click_focuses() {
 fn long_title_app() -> App {
     let (mut app, _) = test_app(Path::new("/home/user/DEV/shop"));
     for dir in ["alpha", "beta", "gamma", "delta"] {
-        let title = format!("rainy@rainy-Lenovo-IdeaPad-5: ~/DEV/{dir}");
+        let title = format!("user@host-with-a-longer-name: ~/DEV/{dir}");
         app.terminal
             .tabs
             .push(fake_tab(&title, TermStatus::Running));

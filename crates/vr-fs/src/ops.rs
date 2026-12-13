@@ -1241,7 +1241,7 @@ mod tests {
 
     #[test]
     fn link_move_keeps_a_save_made_during_the_move() {
-        // An editor or agent atomically saves `from` right after the source was
+        // An editor or another program atomically saves `from` right after the source was
         // taken: the new save must survive untouched under `from`.
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();

@@ -485,7 +485,7 @@ impl Terminal {
     }
 
     /// The shell itself is the terminal's foreground process group (`tcgetpgrp` on the PTY
-    /// equals its pid): no program it started (an editor, a pager, an agent, `sudo`) holds the
+    /// equals its pid): no program it started (an editor, a pager, `sudo`) holds the
     /// keyboard. False when that cannot be told (exited, closed, no pid).
     pub fn shell_in_foreground(&self) -> bool {
         if let Some(control) = &self.control {

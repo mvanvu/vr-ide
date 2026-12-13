@@ -1367,16 +1367,12 @@ fn palette_hides_every_ssh_command_but_they_stay_registered() {
         crate::commands::palette::refilter(&mut app);
         assert!(!listed(&app).iter().any(|n| n == id), "{id} found by name");
     }
-    for q in ["Team:", "SSH:", "Connect to Host", "Forget Target"] {
+    for q in ["SSH:", "Connect to Host", "Forget Target"] {
         app.palette.as_mut().unwrap().input.set(q);
         crate::commands::palette::refilter(&mut app);
         let found = listed(&app);
         assert!(
             !found.iter().any(|n| SSH.contains(&n.as_str())),
-            "{q}: {found:?}"
-        );
-        assert!(
-            !found.iter().any(|n| n.starts_with("team.")),
             "{q}: {found:?}"
         );
     }

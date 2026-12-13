@@ -630,7 +630,7 @@ mod tests {
         fs::write(&p, "agent edit\n").unwrap();
         assert_eq!(events(&rx, 1), vec![FsEvent::Modified(p.clone())]);
         doc.reload().unwrap();
-        // `git checkout` (or the agent undoing itself) puts our earlier save back.
+        // `git checkout` (or another program undoing its edit) puts our earlier save back.
         fs::write(&p, &saved).unwrap();
         assert_eq!(events(&rx, 1), vec![FsEvent::Modified(p.clone())]);
         assert_eq!(doc.check_disk(), crate::document::DiskState::ChangedOnDisk);

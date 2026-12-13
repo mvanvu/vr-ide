@@ -3599,7 +3599,7 @@ fn remote_guard_alarms_catch_local_writes_spawns_and_children() {
     );
 
     // git in a folder of the state folder (`<state>/sub`) is reported from a remote window
-    // and from a local one alike: no folder of the state folder is exempt (D-WS2-49); a local
+    // and from a local one alike: no folder of the state folder is exempt; a local
     // window's git anywhere else is reported too.
     let state_git = |_: &Machine| {
         let dir = vr_config::state_dir().join("sub");
@@ -3803,7 +3803,7 @@ fn remote_guard_alarms_catch_local_writes_spawns_and_children() {
         ),
         "{only_here:?}"
     );
-    // A folder of the state folder that is not one of vr-ide's own (`<state>/sub`, D-WS2-49):
+    // A folder of the state folder that is not one of vr-ide's own (`<state>/sub`):
     // a name a remote window or a local one writes there is reported.
     let sub = m.decoy.join(".local/state/vr-ide/sub");
     let from_remote = sweep.step("sub from a remote window", None, &|_| {

@@ -2427,7 +2427,7 @@ exit 0
             v.category = "docker_volumes";
             tampered.push(v);
             let mut v = b.clone();
-            v.category = "team";
+            v.category = "no_such_category";
             tampered.push(v);
         }
         // cross-category: tagged key with stopped category shape
