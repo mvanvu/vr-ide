@@ -117,6 +117,12 @@ pub enum DialogAction {
     QuitStuckReplaceDiscard,
     /// `/q!`: [`DialogAction::QuitTerminals`] whose Quit anyway goes on discarding.
     QuitTerminalsDiscard,
+    /// Quit while saved SSH connections are open (S10, SEC-S2-23): Quit anyway / Cancel, Cancel
+    /// first, input guard; `discard`: the quit of `/q!`.
+    QuitConnections { discard: bool },
+    /// `ide.reload` while saved SSH connections are open (S10, SEC-S2-22): Reload / Cancel,
+    /// Cancel first, input guard.
+    Reload,
     /// A terminal tab's 'x' while a program holds it (D296): Close / Cancel; its terminal.
     CloseTerminal(crate::ssh_conn::model::TermId),
     /// Find box, File scope (D279): Replace: One / All / Cancel.
@@ -223,6 +229,10 @@ pub fn answer(app: &mut App, dialog: Dialog, outcome: Outcome) {
         (DialogAction::ReplaceInFiles, Outcome::Chosen(0)) => super::search::apply(app),
         (DialogAction::QuitStuckReplace, Outcome::Chosen(0)) => super::app::answer_quit_stuck(app),
         (DialogAction::QuitTerminals, Outcome::Chosen(b)) => super::terminal::answer_quit(app, b),
+        (DialogAction::QuitConnections { discard }, Outcome::Chosen(0)) => {
+            super::app::answer_quit_connections(app, discard)
+        }
+        (DialogAction::Reload, Outcome::Chosen(0)) => super::app::answer_reload(app),
         (DialogAction::CloseTerminal(id), Outcome::Chosen(0)) => {
             super::terminal::answer_close(app, id);
         }

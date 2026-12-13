@@ -1,0 +1,11 @@
+# S2-18b: the quit and reload questions while saved SSH connections are open (UI spec S10).
+[ssh_guard]
+quit_one = "1 kết nối SSH đang mở ({terminals}); thoát sẽ ngắt kết nối này."
+quit_many = "{n} kết nối SSH đang mở ({terminals}); thoát sẽ ngắt các kết nối này."
+reload_title = "Tải lại vr-ide"
+reload = "Tải lại"
+reload_one = "1 kết nối SSH đang mở ({terminals}); tải lại sẽ ngắt kết nối này và không mở lại các cửa sổ dòng lệnh của nó."
+reload_many = "{n} kết nối SSH đang mở ({terminals}); tải lại sẽ ngắt các kết nối này và không mở lại các cửa sổ dòng lệnh của chúng."
+terminals_none = "không có cửa sổ dòng lệnh"
+terminal_one = "1 cửa sổ dòng lệnh"
+terminals_many = "{n} cửa sổ dòng lệnh"
