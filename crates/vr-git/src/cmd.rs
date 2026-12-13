@@ -639,12 +639,13 @@ impl GitExec for LocalRunner {
         self.spawn(cwd, args, stdin, lim, &forced.config)
     }
 
-    fn probe(&self, paths: &[&Path]) -> Vec<Option<PathProbe>> {
-        paths.iter().map(|p| probe_local(p)).collect()
+    /// A local probe is never a failed call: a path it cannot read is an answer (missing).
+    fn probe(&self, paths: &[&Path]) -> Result<Vec<Option<PathProbe>>> {
+        Ok(paths.iter().map(|p| probe_local(p)).collect())
     }
 
-    fn canonicalize(&self, p: &Path) -> Option<PathBuf> {
-        canonicalize_local(p)
+    fn canonicalize(&self, p: &Path) -> Result<Option<PathBuf>> {
+        Ok(canonicalize_local(p))
     }
 
     /// Kill every running git of this runner (all clones of the handle) with its process

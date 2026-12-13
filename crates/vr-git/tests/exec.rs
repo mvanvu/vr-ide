@@ -26,10 +26,21 @@ struct Recorder {
     probes: Mutex<Vec<PathBuf>>,
     canon: Mutex<Vec<PathBuf>>,
     shut: Mutex<u32>,
+    /// The probe call (`"probe"`) or canonicalize call (`"canon"`) of this number (from 0)
+    /// fails as a call that could not be made.
+    fail: Option<(&'static str, usize)>,
 }
 
 impl Recorder {
     fn new(f: &Fixture, map: Option<(PathBuf, PathBuf)>) -> Arc<Recorder> {
+        Recorder::failing(f, map, None)
+    }
+
+    fn failing(
+        f: &Fixture,
+        map: Option<(PathBuf, PathBuf)>,
+        fail: Option<(&'static str, usize)>,
+    ) -> Arc<Recorder> {
         Arc::new(Recorder {
             local: LocalRunner::new(f.options()).unwrap(),
             map,
@@ -37,7 +48,16 @@ impl Recorder {
             probes: Mutex::default(),
             canon: Mutex::default(),
             shut: Mutex::default(),
+            fail,
         })
+    }
+
+    /// The error of call `n` of `kind` when it is the one to fail.
+    fn failure(&self, kind: &str, n: usize) -> vr_git::Result<()> {
+        match self.fail {
+            Some((k, at)) if k == kind && at == n => Err(GitError::Io("not connected".into())),
+            _ => Ok(()),
+        }
     }
 
     fn real(&self, p: &Path) -> PathBuf {
@@ -70,18 +90,26 @@ impl GitExec for Recorder {
         self.local.run(&self.real(cwd), args, stdin, lim)
     }
 
-    fn probe(&self, paths: &[&Path]) -> Vec<Option<PathProbe>> {
-        self.probes
-            .lock()
-            .unwrap()
-            .extend(paths.iter().map(|p| p.to_path_buf()));
+    fn probe(&self, paths: &[&Path]) -> vr_git::Result<Vec<Option<PathProbe>>> {
+        let n = {
+            let mut probes = self.probes.lock().unwrap();
+            let n = probes.len();
+            probes.extend(paths.iter().map(|p| p.to_path_buf()));
+            n
+        };
+        self.failure("probe", n)?;
         let real: Vec<PathBuf> = paths.iter().map(|p| self.real(p)).collect();
         let refs: Vec<&Path> = real.iter().map(PathBuf::as_path).collect();
         self.local.probe(&refs)
     }
 
-    fn canonicalize(&self, p: &Path) -> Option<PathBuf> {
-        self.canon.lock().unwrap().push(p.to_path_buf());
+    fn canonicalize(&self, p: &Path) -> vr_git::Result<Option<PathBuf>> {
+        let n = {
+            let mut canon = self.canon.lock().unwrap();
+            canon.push(p.to_path_buf());
+            canon.len() - 1
+        };
+        self.failure("canon", n)?;
         self.local.canonicalize(&self.real(p))
     }
 
@@ -272,6 +300,27 @@ fn the_exec_answers_missing_paths_as_no_repo() {
         rec.calls().is_empty(),
         "no git for a path that does not exist"
     );
+}
+
+/// A lookup the exec could not make (the probe of the path, the canonical form of the start
+/// folder or of the work tree) is an error of the discovery, never "no repo": the caller
+/// cannot tell what is there and asks again.
+#[test]
+fn a_failed_lookup_is_a_discovery_error_not_no_repo() {
+    let f = rich_repo();
+    // The probe of the path, then the canonical start folder, then the work tree.
+    for fail in [("probe", 0), ("canon", 0), ("canon", 1)] {
+        let rec = Recorder::failing(&f, None, Some(fail));
+        let r = Repo::discover_with(&f.dir, with_exec(&f, rec.clone()));
+        assert_eq!(
+            r.map(|r| r.map(|r| r.workdir().to_path_buf())),
+            Err(GitError::Io("not connected".into())),
+            "{fail:?}"
+        );
+    }
+    let rec = Recorder::new(&f, None);
+    let r = Repo::discover_with(&f.dir, with_exec(&f, rec)).unwrap();
+    assert_eq!(r.map(|r| r.workdir().to_path_buf()), Some(f.dir.clone()));
 }
 
 #[test]

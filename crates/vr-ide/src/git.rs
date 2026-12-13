@@ -526,6 +526,12 @@ impl GitState {
         self.file_blame_sent
     }
 
+    /// The `.git` folders watched for roots without a repo yet (tests).
+    #[cfg(test)]
+    pub(crate) fn unborn_watched(&self) -> Vec<PathBuf> {
+        self.unborn_git.iter().map(|(_, d)| d.clone()).collect()
+    }
+
     /// The `.git` paths the repos' watches hold (tests).
     #[cfg(test)]
     pub(crate) fn watched_git_paths(&self) -> Vec<PathBuf> {
@@ -1061,8 +1067,9 @@ fn spawn_discovery(git: &mut GitState, root: &Path, generation: u64) -> bool {
                 return;
             }
             let remote = opts.exec.clone().filter(|_| home.is_some());
-            // A timeout or an i/o failure is looked at again ([`retryable`]); other errors (a
-            // refused repo, git failing on it) mean "no repo": nothing is shown.
+            // A timeout or an i/o failure (of git or of a lookup of the root on the server) is
+            // looked at again ([`retryable`]); other errors (a refused repo, git failing on it)
+            // mean "no repo": nothing is shown.
             // place: guarded (an SSH place's git runs on its server via opts.exec; `discover`
             // starts none for an SSH place's git without its server binding)
             let (repo, no_git, retry) = match Repo::discover_with(&root, opts) {
@@ -1078,14 +1085,21 @@ fn spawn_discovery(git: &mut GitState, root: &Path, generation: u64) -> bool {
                         None => home_relative(r.workdir()),
                     });
             // Asked here, off the UI thread: on the server it is a round trip.
-            let dot_git_dir = match (&remote, &repo) {
-                (Some(exec), None) if !no_git => Some(
-                    exec.probe(&[&root.join(".git")])
-                        .first()
-                        .is_some_and(|p| p.as_ref().is_some_and(|p| p.is_dir)),
-                ),
-                (Some(_), _) => Some(false),
-                (None, _) => None,
+            let (dot_git_dir, retry) = match (&remote, &repo) {
+                (Some(exec), None) if !no_git => match exec.probe(&[&root.join(".git")]) {
+                    Ok(found) => (
+                        Some(
+                            found
+                                .first()
+                                .is_some_and(|p| p.as_ref().is_some_and(|p| p.is_dir)),
+                        ),
+                        retry,
+                    ),
+                    // A probe that could not be made says nothing about `.git`: look again.
+                    Err(e) => (Some(false), retry || retryable(&e)),
+                },
+                (Some(_), _) => (Some(false), retry),
+                (None, _) => (None, retry),
             };
             let _ = tx.send(Discovered {
                 root,

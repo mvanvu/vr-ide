@@ -55,14 +55,15 @@ impl Repo {
     /// The work tree containing `path` (a file or directory), or `None` when there is no git, the
     /// repo is bare, `path` is inside `.git`, git refuses the repo (owned by another user and not
     /// allowed by `safe.directory`), or the work tree is not an ancestor of `path`
-    /// (`core.worktree` elsewhere).
+    /// (`core.worktree` elsewhere). An error when git or a lookup of a path could not be run
+    /// (a remote exec's link down, a call that timed out): what is there is then unknown.
     pub fn discover(path: &Path) -> Result<Option<Repo>> {
         Self::discover_with(path, Options::default())
     }
 
     pub fn discover_with(path: &Path, opts: Options) -> Result<Option<Repo>> {
         // Through the exec: the repo may be on another machine.
-        let is_dir = probe_with(&opts, &[path])
+        let is_dir = probe_with(&opts, &[path])?
             .first()
             .is_some_and(|p| p.as_ref().is_some_and(|p| p.is_dir));
         let start = if is_dir {
@@ -70,7 +71,7 @@ impl Repo {
         } else {
             path.parent().unwrap_or(path).to_path_buf()
         };
-        let Some(start) = canonicalize_with(&opts, &start) else {
+        let Some(start) = canonicalize_with(&opts, &start)? else {
             return Ok(None);
         };
         let git = Git::new(opts)?;
@@ -102,7 +103,7 @@ impl Repo {
             path_from(lines[3]),
             path_from(lines[4]),
         );
-        let Some(top) = git.canonicalize(&top) else {
+        let Some(top) = git.canonicalize(&top)? else {
             return Ok(None);
         };
         if !start.starts_with(&top) {
@@ -140,9 +141,12 @@ impl Repo {
     /// True when this repo was found above `root` (e.g. a dotfiles repo at `$HOME` for a
     /// workspace root without its own `.git`); the UI labels it "parent repo".
     pub fn is_parent_repo_of(&self, root: &Path) -> bool {
+        // A root that cannot be resolved (or whose lookup failed) is compared as given.
         let root = self
             .git
             .canonicalize(root)
+            .ok()
+            .flatten()
             .unwrap_or_else(|| root.to_path_buf());
         root != self.workdir && root.starts_with(&self.workdir)
     }
@@ -296,11 +300,12 @@ impl Repo {
 /// Canonicalize what exists of `path`: a deleted file keeps its name under the canonical parent.
 fn canonical_lenient(git: &Git, path: &Path) -> PathBuf {
     // The last component is kept as is: a tracked symlink names itself, not its target.
+    // A failed lookup is taken like a missing folder: the path keeps the names it was given.
+    let canon = |p: &Path| git.canonicalize(p).ok().flatten();
     match (path.parent(), path.file_name()) {
-        (Some(parent), Some(name)) => git
-            .canonicalize(parent)
+        (Some(parent), Some(name)) => canon(parent)
             .unwrap_or_else(|| canonical_lenient(git, parent))
             .join(name),
-        _ => git.canonicalize(path).unwrap_or_else(|| path.to_path_buf()),
+        _ => canon(path).unwrap_or_else(|| path.to_path_buf()),
     }
 }

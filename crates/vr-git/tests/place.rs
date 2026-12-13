@@ -89,20 +89,24 @@ impl GitExec for Server {
         Ok(out)
     }
 
-    fn probe(&self, paths: &[&Path]) -> Vec<Option<PathProbe>> {
+    fn probe(&self, paths: &[&Path]) -> vr_git::Result<Vec<Option<PathProbe>>> {
         let real: Vec<PathBuf> = paths.iter().map(|p| self.on_server(p)).collect();
         let refs: Vec<&Path> = real.iter().map(PathBuf::as_path).collect();
         self.runner.probe(&refs)
     }
 
-    fn canonicalize(&self, p: &Path) -> Option<PathBuf> {
+    fn canonicalize(&self, p: &Path) -> vr_git::Result<Option<PathBuf>> {
         // The server answers in its own namespace: the shared folder's name.
-        let real = self.runner.canonicalize(&self.on_server(p))?;
-        let disk = self.disk.canonicalize().ok()?;
-        Some(match real.strip_prefix(&disk) {
+        let Some(real) = self.runner.canonicalize(&self.on_server(p))? else {
+            return Ok(None);
+        };
+        let Ok(disk) = self.disk.canonicalize() else {
+            return Ok(None);
+        };
+        Ok(Some(match real.strip_prefix(&disk) {
             Ok(rest) => self.shared.join(rest),
             Err(_) => real,
-        })
+        }))
     }
 
     fn shutdown(&self) {

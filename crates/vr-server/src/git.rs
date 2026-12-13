@@ -112,7 +112,11 @@ impl State {
         let runner = self.runner()?;
         let local: Vec<Option<PathBuf>> = paths.iter().map(|p| server_path(p, prefix)).collect();
         let present: Vec<&Path> = local.iter().flatten().map(PathBuf::as_path).collect();
-        let mut found = runner.probe(&present).into_iter();
+        let found = runner.probe(&present).map_err(|_| RpcError::Io {
+            kind: 0,
+            msg: "git probe".into(),
+        })?;
+        let mut found = found.into_iter();
         Ok(local
             .iter()
             .map(|p| {
