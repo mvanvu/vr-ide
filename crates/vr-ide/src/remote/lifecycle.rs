@@ -623,24 +623,11 @@ pub fn answer_leave(app: &mut App, leave: Leave, button: usize) {
     let unsaved = mine.iter().any(|&i| app.docs[i].is_modified());
     match (unsaved, button) {
         (false, 0) => go(app, leave),
-        (true, 0) => {
-            let mut pending = false;
-            for i in mine {
-                if !app.docs.get(i).is_some_and(|d| d.is_modified()) {
-                    continue;
-                }
-                match save_doc(app, i) {
-                    SaveOutcome::Saved => {}
-                    SaveOutcome::Pending => pending = true,
-                    SaveOutcome::Prompted | SaveOutcome::Failed => return,
-                }
-            }
-            if pending {
-                app.remote_ui.leaving = Some(leave);
-            } else {
-                go(app, leave);
-            }
-        }
+        (true, 0) => match save_unsaved(app, &mine) {
+            Saving::Saved => go(app, leave),
+            Saving::Pending => app.remote_ui.leaving = Some(leave),
+            Saving::Stopped => {}
+        },
         (true, 1) => match app.keep_discarded(&mine) {
             Ok(files) => {
                 if !files.is_empty() {
@@ -656,6 +643,38 @@ pub fn answer_leave(app: &mut App, leave: Leave, button: usize) {
             Err(e) => app.error(e),
         },
         _ => {}
+    }
+}
+
+/// How a Save All of some documents went ([`save_unsaved`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Saving {
+    /// Every unsaved one was saved.
+    Saved,
+    /// A server save still runs on a place job; its answer comes later.
+    Pending,
+    /// A save failed or opened the external-change prompt: the rest were not tried.
+    Stopped,
+}
+
+/// Saves the unsaved documents among `docs` in order, a server file through its server; the
+/// first save that fails or asks stops the run.
+pub fn save_unsaved(app: &mut App, docs: &[usize]) -> Saving {
+    let mut pending = false;
+    for &i in docs {
+        if !app.docs.get(i).is_some_and(|d| d.is_modified()) {
+            continue;
+        }
+        match save_doc(app, i) {
+            SaveOutcome::Saved => {}
+            SaveOutcome::Pending => pending = true,
+            SaveOutcome::Prompted | SaveOutcome::Failed => return Saving::Stopped,
+        }
+    }
+    if pending {
+        Saving::Pending
+    } else {
+        Saving::Saved
     }
 }
 

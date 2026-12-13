@@ -24,10 +24,13 @@ pub struct Ssh {
     pub form: crate::commands::ssh_form::FormState,
     /// The SSH dialogs' answers and the dialogs waiting for the screen (S4, S5, S7, S8, S9).
     pub dialogs: crate::commands::ssh_dialogs::State,
+    /// What the actions keep between passes: the store read, the tests, the questions asked.
+    pub actions: actions::Work,
 }
 
 /// One pass of the background loop for saved connections.
 pub fn tick(app: &mut App, now: Instant) {
     registry::tick(app, now);
     lifecycle::tick(app, now);
+    actions::tick(app, now);
 }

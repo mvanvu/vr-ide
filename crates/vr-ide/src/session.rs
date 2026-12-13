@@ -45,7 +45,7 @@ use crate::commands::explorer_ssh::SshRowKind;
 use crate::places::PlaceId;
 use crate::recovery::{create_private_dir, create_private_file};
 use crate::ssh_conn::model::ConnId;
-use crate::ssh_conn::store::Store;
+use crate::ssh_conn::store::{List, Refused, Store};
 use crate::workspace::{Workspace, WorkspaceError, normalize};
 
 pub const SESSION_FILE: &str = "session.toml";
@@ -409,7 +409,9 @@ fn restore_session(
     app.session = Some(keeper);
     // Every saved connection shows disconnected: the store file is read, nothing is connected
     // and no secret is read until the user connects one (SEC-S2-23).
-    let saved = load_saved_connections(app);
+    // An entry that failed at load counts (its row shows why); a refused store counts none,
+    // the explorer's store row says why once it is shown.
+    let saved = (load_saved_connections(app).and_then(Result::ok)).map_or(0, |l| l.entries.len());
     let Some(s) = session else {
         show_ssh_at_start(app, saved);
         return;
@@ -1174,36 +1176,33 @@ impl StoreSeen {
 
 /// Reads the connection store (one file read: no ssh, no keyring) and puts its valid entries
 /// into the registry, each Idle; the ids of its entries that failed, or a refused store, are
-/// noted so that their `[ssh_conn]` lines are kept. Returns how many entries the store lists
-/// (an entry that failed at load counts: its row shows why). A refused store counts none; the
-/// explorer's store row says why once it is shown.
-fn load_saved_connections(app: &mut App) -> usize {
-    let list = app
-        .state_dir
-        .as_ref()
-        .and_then(|s| Store::new(s).load().ok());
-    let (count, seen) = match list {
-        None => (0, StoreSeen::Unread),
-        Some(list) => {
-            let count = list.entries.len();
+/// noted so that their `[ssh_conn]` lines are kept. Runs at the restore and again whenever the
+/// store changes during the run (`ssh_conn::actions`), so the noted ids follow the store.
+/// Returns the read: `None` without a state folder, else the list (entries that failed at load
+/// included: their rows show why) or why the store was refused.
+pub(crate) fn load_saved_connections(app: &mut App) -> Option<Result<List, Refused>> {
+    let read = app.state_dir.as_ref().map(|s| Store::new(s).load());
+    let seen = match &read {
+        Some(Ok(list)) => {
             let mut failed = BTreeSet::new();
             let mut valid = Vec::new();
-            for e in list.entries {
-                match e.conn {
-                    Ok(c) => valid.push(c),
+            for e in &list.entries {
+                match &e.conn {
+                    Ok(c) => valid.push(c.clone()),
                     Err(_) => {
                         failed.insert(e.id);
                     }
                 }
             }
             app.ssh.registry.set_entries(valid);
-            (count, StoreSeen::Loaded { failed })
+            StoreSeen::Loaded { failed }
         }
+        _ => StoreSeen::Unread,
     };
     if let Some(k) = app.session.as_mut() {
         k.ssh.store = seen;
     }
-    count
+    read
 }
 
 /// Keeps the connections the session names as open, with their folders, for their next

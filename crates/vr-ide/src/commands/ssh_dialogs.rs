@@ -525,6 +525,19 @@ pub(crate) fn target(conn: &SavedConnection) -> String {
 /// continue exists (SEC-S2-18). Other classes get `name: reason`, a fixed body and [Close].
 /// `details`: ssh's output of the attempt, shown as one sanitized `ssh said:` line.
 pub fn show_details(app: &mut App, conn: &SavedConnection, fail: &Fail, details: Option<&str>) {
+    show_details_with(app, conn, fail, details, None);
+}
+
+/// [`show_details`] with vr-ide's own detail of the failure (`own`, D-SSH2-29) on its own line
+/// after the body, sanitized; it is part of the dialog, so a dialog held behind another one
+/// keeps it.
+pub fn show_details_with(
+    app: &mut App,
+    conn: &SavedConnection,
+    fail: &Fail,
+    details: Option<&str>,
+    own: Option<&str>,
+) {
     let lang = app.lang();
     let name = sanitize(&conn.name);
     let host = sanitize(&conn.host);
@@ -571,6 +584,10 @@ pub fn show_details(app: &mut App, conn: &SavedConnection, fail: &Fail, details:
     let said = details
         .and_then(ssh_said)
         .map(|s| app.tf("ssh_conn.ssh_said", &[("text", &s)]));
+    let body = match own.map(sanitize).filter(|t| !t.trim().is_empty()) {
+        Some(own) => format!("{body}\n{own}"),
+        None => body,
+    };
     // A blank row before the dim `ssh said:` line (S5).
     let body = if said.is_some() {
         format!("{body}\n")

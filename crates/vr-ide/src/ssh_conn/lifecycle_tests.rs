@@ -472,7 +472,9 @@ impl World {
     }
 
     fn tick(&mut self) {
-        crate::ssh_conn::tick(&mut self.app, Instant::now());
+        let now = Instant::now();
+        registry::tick(&mut self.app, now);
+        super::tick(&mut self.app, now);
         self.events.extend(registry::take_events(&mut self.app));
     }
 
@@ -1334,7 +1336,7 @@ fn a_removal_the_store_refuses_changes_nothing() {
 // ---- the first pass ----
 
 #[test]
-fn the_first_pass_sweeps_only_folders_of_windows_that_are_gone_and_retries_pending_deletes() {
+fn the_first_pass_sweeps_only_folders_of_windows_that_are_gone_and_leaves_pending_deletes() {
     use std::os::unix::fs::PermissionsExt;
     let mut w = World::one(AuthKind::Password);
     let cm = w.rig.state.join("cm");
@@ -1354,17 +1356,22 @@ fn the_first_pass_sweeps_only_folders_of_windows_that_are_gone_and_retries_pendi
     }
     let old = ConnId([9; 16]);
     Store::new(&w.rig.state).remove(old, true).unwrap();
-    let stored = StoredSecret {
-        binding: [0; 32],
-        secret: Secret::new(b"x".to_vec()),
-    };
-    w.store.set(&old, SecretKind::Password, &stored).unwrap();
+    w.store.put_raw(&old, SecretKind::Password, b"x");
 
     w.tick();
     wait_first_pass(&mut w.app);
+    w.tick();
     assert!(own.is_dir(), "this window's folder stays");
     assert!(other.is_dir(), "a running window's folder stays");
     assert!(!gone.exists(), "a gone window's folder goes");
+    // The pending deletion waits for the first user action (SEC-S2-23, D-SSH2-45).
+    assert!(w.store.calls().is_empty(), "{:?}", w.store.calls());
+    assert!(w.store.holds(&old, SecretKind::Password));
+    let list = Store::new(&w.rig.state).load().unwrap();
+    assert_eq!(list.pending_delete, vec![old]);
+
+    retry_pending_deletes(&mut w.app);
+    wait_pending_deletes(&mut w.app);
     assert!(!w.store.holds(&old, SecretKind::Password));
     let list = Store::new(&w.rig.state).load().unwrap();
     assert!(list.pending_delete.is_empty());

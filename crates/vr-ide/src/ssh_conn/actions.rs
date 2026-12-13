@@ -1,1 +1,801 @@
+//! The owner of the saved connections' actions: the explorer's SSH requests, the form's
+//! requests, the registry's events and the SSH dialogs' answers meet here once per pass, and
+//! the explorer's SSH section follows the registry and the store file. Code decides every step
+//! (USER-13); the screens only show and ask.
 
+use std::os::unix::fs::MetadataExt;
+use std::sync::Arc;
+use std::sync::mpsc::{Receiver, TryRecvError};
+use std::time::{Duration, Instant};
+
+use super::lifecycle::{self, RemoveError};
+use super::model::{
+    AuthKind, ConnEvent, ConnId, ConnState, Fail, SavedConnection, SecretStore, SshAction, Started,
+    TestOk,
+};
+use super::store::{DEFAULT_PORT, Draft, Refused, SaveError, Store};
+use super::{registry, secret_store};
+use crate::app::App;
+use crate::commands::explorer_ssh::{SshConn, SshRequest, SshRowKind, SshView, store_refused_text};
+use crate::commands::ssh_dialogs::{self, Answer, Leave, LeaveFacts, Note, RemoveFacts};
+use crate::commands::ssh_form::{self, FormRequest, Mode};
+use crate::places::PlaceId;
+use crate::remote::forget;
+use crate::remote::lifecycle as rlife;
+use crate::ui::dialog::{FormLine, Tone};
+use crate::ui::safe_text::sanitize;
+
+/// What the actions keep between passes (`App.ssh.actions`).
+#[derive(Default)]
+pub struct Work {
+    /// The store file was read once in this window.
+    loaded: bool,
+    /// The store file as last read (`None`: no file).
+    stamp: Option<Stamp>,
+    /// When the store file was last looked at.
+    checked: Option<Instant>,
+    /// Why the store file was refused at the last read.
+    refused: Option<Refused>,
+    /// The entries that failed at the last read, with their text for the form.
+    invalid: Vec<(ConnId, Draft)>,
+    /// A form that waits for the keyring probe.
+    opening: Option<(Mode, Receiver<Arc<dyn SecretStore>>)>,
+    /// The tests that run, by form, with the entry each tests.
+    tests: Vec<(u64, SavedConnection)>,
+    /// Connections whose running attempt the user started.
+    user: Vec<ConnId>,
+    /// The host-key and secret questions shown, by connection and attempt.
+    asked: Vec<(ConnId, u64)>,
+    /// The last state told of each connection.
+    seen: Vec<(ConnId, ConnState)>,
+    /// Entries removed in this run, so that their last notices can name them.
+    gone: Vec<SavedConnection>,
+    /// The removals that wait for the saves of their unsaved files, one per connection.
+    removing: Vec<(ConnId, PlaceId)>,
+    /// The row the cursor goes to once the section shows it.
+    focus: Option<ConnId>,
+}
+
+impl std::fmt::Debug for Work {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Work")
+            .field("loaded", &self.loaded)
+            .field("refused", &self.refused)
+            .field("tests", &self.tests.len())
+            .field("user", &self.user)
+            .field("asked", &self.asked)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The identity of the store file as read: a write by any window changes one of these, and so
+/// does a change of its mode or owner (which may make the store refused).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Stamp {
+    dev: u64,
+    ino: u64,
+    len: u64,
+    mtime: i64,
+    mtime_nsec: i64,
+    mode: u32,
+    uid: u32,
+    ctime: i64,
+    ctime_nsec: i64,
+}
+
+/// How often the store file is looked at for a write by another window.
+const STORE_CHECK: Duration = Duration::from_secs(1);
+
+/// Removed entries kept for their last notices.
+const GONE_KEPT: usize = 16;
+
+/// Tests kept at most (one per form; a form that went without its cancel is dropped first).
+const TESTS_KEPT: usize = 8;
+
+/// Runs `action` on connection `id` (`Add` ignores the id). Every action has its own arm.
+pub fn run(app: &mut App, action: SshAction, id: ConnId) {
+    app.dirty = true;
+    match action {
+        SshAction::Add => open_form(app, Mode::Add),
+        SshAction::Connect => {
+            user_started(app, id);
+            registry::connect(app, id, Started::User);
+        }
+        SshAction::Retry => {
+            user_started(app, id);
+            registry::retry(app, id);
+        }
+        SshAction::Stop => registry::stop(app, id),
+        SshAction::Disconnect => disconnect(app, id),
+        // A refusal (not connected, too many tabs) tells itself.
+        SshAction::NewTerminal => {
+            let _ = crate::commands::terminal::open_ssh_tab(app, id);
+        }
+        SshAction::Edit => {
+            let connected = place_of(app, id).is_some();
+            open_form(app, Mode::Edit { id, connected });
+        }
+        SshAction::Details => details(app, id),
+        SshAction::Remove => ask_remove(app, id),
+    }
+}
+
+/// One pass: the store file, the keyring probe of a waiting form, the explorer's and the form's
+/// requests, the registry's events, then the dialogs' answers (a refused host-key question
+/// answers at once, so answers come after events), a removal waiting for its saves, the
+/// questions of ended attempts, and the explorer's section.
+pub fn tick(app: &mut App, now: Instant) {
+    check_store(app, now);
+    poll_opening(app);
+    for r in app.explorer.take_ssh_requests() {
+        match r {
+            SshRequest::Add => open_form(app, Mode::Add),
+            SshRequest::StoreDetails(why) => {
+                let body = store_refused_text(app.lang(), why).1;
+                app.warn(body);
+            }
+            SshRequest::Do(action, id) => run(app, action, id),
+        }
+    }
+    for r in ssh_form::take_requests(app) {
+        form_request(app, r);
+    }
+    for e in registry::take_events(app) {
+        route(app, e);
+    }
+    for a in ssh_dialogs::take_answers(app) {
+        answered(app, a);
+    }
+    finish_removing(app);
+    forget_ended(app);
+    show_section(app);
+}
+
+// ---- the store file and the section ----
+
+fn stamp(app: &App) -> Option<Stamp> {
+    let state = app.state_dir.as_ref()?;
+    let m = std::fs::symlink_metadata(Store::new(state).path()).ok()?; // place: local-state
+    Some(Stamp {
+        dev: m.dev(),
+        ino: m.ino(),
+        len: m.len(),
+        mtime: m.mtime(),
+        mtime_nsec: m.mtime_nsec(),
+        mode: m.mode(),
+        uid: m.uid(),
+        ctime: m.ctime(),
+        ctime_nsec: m.ctime_nsec(),
+    })
+}
+
+/// Reads the store at the first pass, then again whenever the file changed (looked at once per
+/// [`STORE_CHECK`]): one metadata read, no keyring, no ssh (SEC-S2-23).
+fn check_store(app: &mut App, now: Instant) {
+    if app.state_dir.is_none() {
+        return;
+    }
+    let w = &app.ssh.actions;
+    let due = w
+        .checked
+        .is_none_or(|t| now.saturating_duration_since(t) >= STORE_CHECK);
+    if w.loaded && !due {
+        return;
+    }
+    app.ssh.actions.checked = Some(now);
+    if !app.ssh.actions.loaded || stamp(app) != app.ssh.actions.stamp {
+        reload_store(app);
+    }
+}
+
+/// Reads the store into the registry (the session's own read, so its noted ids follow) and
+/// keeps why it was refused and which entries failed.
+fn reload_store(app: &mut App) {
+    let before = stamp(app);
+    let read = crate::session::load_saved_connections(app);
+    let w = &mut app.ssh.actions;
+    w.stamp = before;
+    w.loaded = true;
+    match read {
+        None => {}
+        Some(Err(why)) => {
+            w.refused = Some(why);
+            w.invalid.clear();
+        }
+        Some(Ok(list)) => {
+            w.refused = None;
+            w.invalid = (list.entries.into_iter())
+                .filter(|e| e.conn.is_err())
+                .map(|e| (e.id, e.draft))
+                .collect();
+        }
+    }
+}
+
+/// The explorer's SSH section: every connection and every entry that failed at load (one row
+/// per id), by name. While the store file is refused, its reason row, and of the connections
+/// only those that are up or connecting, so they can still be reached (a refusal read during the
+/// run). A window without a state folder has no store, so its section is left as it is.
+fn show_section(app: &mut App) {
+    if app.state_dir.is_none() {
+        return;
+    }
+    let w = &app.ssh.actions;
+    let refused = w.refused;
+    let mut conns: Vec<SshConn> = (app.ssh.registry.list().iter())
+        .filter(|v| {
+            let up = v.live.is_some() || matches!(v.state, ConnState::Connected { .. });
+            !v.gone && (refused.is_none() || up || v.busy())
+        })
+        .map(|v| SshConn {
+            id: v.entry.id,
+            name: v.entry.name.clone(),
+            user: v.entry.user.clone(),
+            host: v.entry.host.clone(),
+            state: v.state.clone(),
+            place: match v.state {
+                ConnState::Connected { place } => Some(place),
+                _ => v.live.as_ref().map(|l| l.place),
+            },
+        })
+        .collect();
+    let invalid: Vec<SshConn> = (w.invalid.iter())
+        .filter(|(id, _)| !conns.iter().any(|c| c.id == *id))
+        .map(|(id, d)| {
+            let e = draft_entry(*id, d);
+            SshConn {
+                id: e.id,
+                name: e.name,
+                user: e.user,
+                host: e.host,
+                state: ConnState::Failed {
+                    fail: Fail::InvalidEntry,
+                    details: None,
+                },
+                place: None,
+            }
+        })
+        .collect();
+    conns.extend(invalid);
+    conns.sort_by(|a, b| (a.name.to_lowercase().cmp(&b.name.to_lowercase())).then(a.id.cmp(&b.id)));
+    let view = SshView {
+        store_refused: refused,
+        conns,
+    };
+    app.explorer.set_ssh(Some(view));
+    if let Some(id) = app.ssh.actions.focus.take() {
+        let ex = &mut app.explorer;
+        if let Some(i) = (ex.rows.iter()).position(|r| r.ssh == Some(SshRowKind::Connection(id))) {
+            ex.cursor = i;
+            ex.follow_cursor = true;
+            app.dirty = true;
+        }
+    }
+}
+
+// ---- entries ----
+
+/// An entry that failed at load as the dialogs name it: its own text, ssh's defaults.
+fn draft_entry(id: ConnId, d: &Draft) -> SavedConnection {
+    SavedConnection {
+        id,
+        name: if d.name.is_empty() {
+            d.host.clone()
+        } else {
+            d.name.clone()
+        },
+        host: d.host.clone(),
+        port: d.port.parse().unwrap_or(DEFAULT_PORT),
+        user: (!d.user.is_empty()).then(|| d.user.clone()),
+        auth: AuthKind::Default,
+        start_folder: None,
+        has_password: d.has_password,
+        has_passphrase: d.has_passphrase,
+    }
+}
+
+/// The entry of `id`: a test's (newest first), the registry's, an entry that failed at load,
+/// or one removed in this run.
+fn entry_of(app: &App, id: ConnId) -> Option<SavedConnection> {
+    let w = &app.ssh.actions;
+    if let Some((_, e)) = w.tests.iter().rev().find(|(_, e)| e.id == id) {
+        return Some(e.clone());
+    }
+    if let Some(v) = app.ssh.registry.list().iter().find(|v| v.entry.id == id) {
+        return Some(v.entry.clone());
+    }
+    if let Some((_, d)) = w.invalid.iter().find(|(i, _)| *i == id) {
+        return Some(draft_entry(id, d));
+    }
+    w.gone.iter().rev().find(|e| e.id == id).cloned()
+}
+
+fn state_of(app: &App, id: ConnId) -> Option<ConnState> {
+    (app.ssh.registry.list().iter())
+        .find(|v| v.entry.id == id)
+        .map(|v| v.state.clone())
+}
+
+/// The place of connection `id` while it is up.
+fn place_of(app: &App, id: ConnId) -> Option<PlaceId> {
+    (app.ssh.registry.list().iter())
+        .find(|v| v.entry.id == id)
+        .and_then(|v| v.live.as_ref().map(|l| l.place))
+}
+
+/// An S10 notice about `id`; an entry no list knows any more is named by nothing rather than
+/// the notice dropped.
+fn notice(app: &mut App, note: Note, id: ConnId) {
+    let entry = entry_of(app, id).unwrap_or_else(|| SavedConnection {
+        id,
+        name: String::new(),
+        host: String::new(),
+        port: DEFAULT_PORT,
+        user: None,
+        auth: AuthKind::Default,
+        start_folder: None,
+        has_password: false,
+        has_passphrase: false,
+    });
+    ssh_dialogs::notice(app, note, &entry);
+}
+
+/// The user acted on a saved connection: the pending secret deletions are retried (once per
+/// window, D-SSH2-45) and the connection's questions may open.
+fn user_started(app: &mut App, id: ConnId) {
+    lifecycle::retry_pending_deletes(app);
+    let w = &mut app.ssh.actions;
+    if !w.user.contains(&id) {
+        w.user.push(id);
+    }
+}
+
+/// The running attempt or test of `id` was started by the user (SEC-S2-17).
+fn asked_by_user(app: &App, id: ConnId) -> bool {
+    let w = &app.ssh.actions;
+    w.tests.iter().any(|(_, e)| e.id == id) || w.user.contains(&id)
+}
+
+// ---- the form ----
+
+/// Opens the form with the window's keyring; the first form waits for the keyring probe.
+fn open_form(app: &mut App, mode: Mode) {
+    match app.ssh.registry.secrets.get().cloned() {
+        Some(store) => show_form(app, mode, store),
+        // A second request while the probe runs takes the first one's place.
+        None => app.ssh.actions.opening = Some((mode, secret_store::open_in_background())),
+    }
+}
+
+/// A refused store file opens no form (it is never rewritten, S1-k): Add says Add is off, Edit
+/// of a connection still listed says why the file was not read.
+fn show_form(app: &mut App, mode: Mode, store: Arc<dyn SecretStore>) {
+    if ssh_form::open_form(app, mode, store) {
+        return;
+    }
+    let Some(why) = app.ssh.actions.refused else {
+        return;
+    };
+    match mode {
+        Mode::Add => app.warn(app.t("ssh_conn.row_store_refused_add")),
+        Mode::Edit { .. } => {
+            let body = store_refused_text(app.lang(), why).1;
+            app.warn(body);
+        }
+    }
+}
+
+fn poll_opening(app: &mut App) {
+    let Some((mode, rx)) = &app.ssh.actions.opening else {
+        return;
+    };
+    let mode = *mode;
+    let store = match rx.try_recv() {
+        Ok(store) => app.ssh.registry.secrets.get_or_init(|| store).clone(),
+        Err(TryRecvError::Empty) => return,
+        // The probe could not start: the form opens without a keyring (its own S3 note).
+        Err(TryRecvError::Disconnected) => Arc::new(secret_store::NoStore),
+    };
+    app.ssh.actions.opening = None;
+    show_form(app, mode, store);
+}
+
+fn form_request(app: &mut App, r: FormRequest) {
+    match r {
+        FormRequest::Test { form, entry, typed } => {
+            lifecycle::retry_pending_deletes(app);
+            let w = &mut app.ssh.actions;
+            w.tests.retain(|(f, _)| *f != form);
+            if w.tests.len() >= TESTS_KEPT {
+                w.tests.remove(0);
+            }
+            w.tests.push((form, entry.clone()));
+            registry::test(app, form, entry, typed);
+        }
+        FormRequest::CancelTest { form } => {
+            registry::cancel_test(app, form);
+            app.ssh.actions.tests.retain(|(f, _)| *f != form);
+        }
+        FormRequest::Saved {
+            id,
+            binding_changed,
+        } => {
+            lifecycle::retry_pending_deletes(app);
+            if binding_changed && let Some(v) = app.ssh.registry.get_mut(&id) {
+                v.drop_held();
+            }
+            reload_store(app);
+            app.ssh.actions.focus = Some(id);
+            notice(app, Note::Saved, id);
+        }
+    }
+}
+
+/// vr-ide's own text of a failure inside this window (D-SSH2-29), sanitized; never ssh's words.
+fn own_detail(fail: &Fail, details: Option<&str>) -> Option<String> {
+    let raw = match fail {
+        Fail::HelperFailed { detail } | Fail::ServerNotSupported { detail } => detail.as_deref(),
+        Fail::OtherWindow => details,
+        Fail::Offline
+        | Fail::Rejected(_)
+        | Fail::HostKeyUnknown
+        | Fail::HostKeyChanged { .. }
+        | Fail::HostKeyCheckFailed
+        | Fail::KeyringLocked
+        | Fail::SecretMismatch(_)
+        | Fail::InvalidEntry
+        | Fail::SshTooOld { .. }
+        | Fail::NeedsInput { .. }
+        | Fail::Unreachable
+        | Fail::NoKeyring => None,
+    }?;
+    let text = sanitize(raw);
+    (!text.trim().is_empty()).then_some(text)
+}
+
+fn test_done(app: &mut App, form: u64, result: Result<TestOk, (Fail, Option<String>)>) {
+    app.ssh.actions.tests.retain(|(f, _)| *f != form);
+    let detail = match &result {
+        Err((fail, details)) => own_detail(fail, details.as_deref()),
+        Ok(_) => None,
+    };
+    ssh_form::show_test_result(app, form, result);
+    let Some(detail) = detail else {
+        return;
+    };
+    if ssh_form::is_saving(app) {
+        return;
+    }
+    if let Some(f) = app.ssh.form.open.as_mut()
+        && f.id == form
+    {
+        f.dialog.result.truncate(1);
+        (f.dialog.result).push(FormLine::new(format!("  {detail}"), Tone::Dim));
+    }
+}
+
+/// The secret question of a test was cancelled: the test ends without a result (D-SSH2-28), so
+/// the form leaves Testing with no result line.
+fn clear_testing(app: &mut App, id: ConnId) {
+    let forms: Vec<u64> = (app.ssh.actions.tests.iter())
+        .filter(|(_, e)| e.id == id)
+        .map(|(f, _)| *f)
+        .collect();
+    for form in forms {
+        app.ssh.actions.tests.retain(|(f, _)| *f != form);
+        let cancelled = Err((Fail::NeedsInput { jump: false }, None));
+        ssh_form::show_test_result(app, form, cancelled);
+        if !ssh_form::is_saving(app)
+            && let Some(f) = app.ssh.form.open.as_mut()
+            && f.id == form
+        {
+            f.dialog.result.clear();
+        }
+    }
+}
+
+// ---- events and answers ----
+
+fn route(app: &mut App, e: ConnEvent) {
+    match e {
+        ConnEvent::State(id) => state_changed(app, id),
+        ConnEvent::AskHostKey {
+            id,
+            attempt,
+            key_type,
+            fingerprint,
+        } => {
+            let user = asked_by_user(app, id);
+            let Some(entry) = entry_of(app, id) else {
+                return registry::answer_host_key(app, id, attempt, false);
+            };
+            // A refusal (automatic attempt, unparsed prompt) answers through the dialogs.
+            if ssh_dialogs::ask_host_key(app, &entry, attempt, &key_type, &fingerprint, user)
+                .is_ok()
+            {
+                app.ssh.actions.asked.push((id, attempt));
+            }
+        }
+        ConnEvent::AskSecret {
+            id,
+            attempt,
+            kind,
+            why,
+        } => {
+            let entry = entry_of(app, id).filter(|_| asked_by_user(app, id));
+            let Some(entry) = entry else {
+                return registry::answer_secret(app, id, attempt, None);
+            };
+            ssh_dialogs::ask_secret(app, &entry, attempt, kind, why);
+            app.ssh.actions.asked.push((id, attempt));
+        }
+        ConnEvent::TestDone { form, result } => test_done(app, form, result),
+        ConnEvent::Notice(kind, id) => notice(app, Note::from(kind), id),
+    }
+}
+
+/// A state is told once: the failures the user must act on get their S10 notice.
+fn state_changed(app: &mut App, id: ConnId) {
+    let Some(state) = state_of(app, id) else {
+        return;
+    };
+    let w = &mut app.ssh.actions;
+    if w.seen.iter().any(|(i, s)| *i == id && *s == state) {
+        return;
+    }
+    w.seen.retain(|(i, _)| *i != id);
+    w.seen.push((id, state.clone()));
+    let ConnState::Failed { fail, .. } = state else {
+        return;
+    };
+    let note = match fail {
+        Fail::HostKeyUnknown => Note::HostKeyUnknown,
+        Fail::HostKeyChanged { .. } => Note::HostKeyChanged,
+        Fail::Rejected(r) => Note::Rejected(r),
+        Fail::KeyringLocked => Note::KeyringLocked,
+        Fail::SecretMismatch(k) => Note::Mismatch(k),
+        Fail::Offline
+        | Fail::HostKeyCheckFailed
+        | Fail::InvalidEntry
+        | Fail::SshTooOld { .. }
+        | Fail::OtherWindow
+        | Fail::NeedsInput { .. }
+        | Fail::Unreachable
+        | Fail::NoKeyring
+        | Fail::ServerNotSupported { .. }
+        | Fail::HelperFailed { .. } => return,
+    };
+    notice(app, note, id);
+}
+
+fn answered(app: &mut App, a: Answer) {
+    match a {
+        Answer::HostKey {
+            id,
+            attempt,
+            accept,
+        } => registry::answer_host_key(app, id, attempt, accept),
+        Answer::Secret {
+            id,
+            attempt,
+            secret,
+        } => {
+            let cancelled = secret.is_none();
+            registry::answer_secret(app, id, attempt, secret);
+            if cancelled {
+                clear_testing(app, id);
+            }
+        }
+        Answer::Disconnect { id, choice } => leave(app, id, choice),
+        Answer::Remove { id, save_all: true } => save_then_remove(app, id),
+        Answer::Remove {
+            id,
+            save_all: false,
+        } => remove(app, id),
+    }
+}
+
+// ---- disconnect ----
+
+/// What disconnecting `id` (up as `place`) ends: its unsaved files, its tabs running a program
+/// other than the shell, its terminals.
+fn leave_facts(app: &App, id: ConnId, place: PlaceId) -> LeaveFacts {
+    let unsaved = rlife::counts(app, rlife::Leave::Place(place)).unsaved;
+    let t = &app.terminal;
+    let running = (t.editor.iter().filter(|t| t.conn() == Some(id)))
+        .chain(t.tabs.iter().filter(|t| t.place() == place))
+        .filter(|t| t.running() && !t.shell_in_foreground())
+        .map(|t| t.title())
+        .collect();
+    let terminals = (app.ssh.registry.list().iter())
+        .find(|v| v.entry.id == id)
+        .map_or(0, |v| v.tabs.len());
+    LeaveFacts {
+        unsaved,
+        running,
+        terminals,
+    }
+}
+
+/// Disconnect: S8 first when a file is unsaved or a program runs.
+fn disconnect(app: &mut App, id: ConnId) {
+    let (Some(place), Some(entry)) = (place_of(app, id), entry_of(app, id)) else {
+        return lifecycle::disconnect(app, id);
+    };
+    let facts = leave_facts(app, id, place);
+    if ssh_dialogs::ask_disconnect(app, &entry, &facts) {
+        lifecycle::disconnect(app, id);
+    }
+}
+
+/// The S8 answer: Save All and Discard go through the place's own close (its saves, its
+/// recovery copies); nothing unsaved disconnects at once.
+fn leave(app: &mut App, id: ConnId, choice: Leave) {
+    let Some(place) = place_of(app, id) else {
+        return lifecycle::disconnect(app, id);
+    };
+    let at = rlife::Leave::Place(place);
+    let unsaved = !rlife::counts(app, at).unsaved.is_empty();
+    match choice {
+        Leave::SaveAll if unsaved => rlife::answer_leave(app, at, 0),
+        Leave::Discard if unsaved => rlife::answer_leave(app, at, 1),
+        Leave::SaveAll | Leave::Discard | Leave::Disconnect => lifecycle::disconnect(app, id),
+    }
+}
+
+// ---- details and remove ----
+
+/// S5 of a failed connection (an entry that failed at load: its invalid-entry text). ssh's
+/// words go to the `ssh said:` line; vr-ide's own detail follows the body.
+fn details(app: &mut App, id: ConnId) {
+    let Some(entry) = entry_of(app, id) else {
+        return;
+    };
+    let (fail, words) = match state_of(app, id) {
+        Some(ConnState::Failed { fail, details }) => (fail, details),
+        Some(ConnState::Idle | ConnState::Busy(_) | ConnState::Connected { .. }) => return,
+        None => (Fail::InvalidEntry, None),
+    };
+    let said = if fail == Fail::OtherWindow {
+        None
+    } else {
+        words.as_deref()
+    };
+    let own = own_detail(&fail, words.as_deref());
+    ssh_dialogs::show_details_with(app, &entry, &fail, said, own.as_deref());
+}
+
+/// S7: what Remove deletes, and while connected what its disconnect ends.
+fn ask_remove(app: &mut App, id: ConnId) {
+    let Some(entry) = entry_of(app, id) else {
+        return;
+    };
+    let connected = place_of(app, id).map(|place| leave_facts(app, id, place));
+    let shared_with = (app.ssh.registry.list().iter())
+        .find(|v| {
+            v.entry.id != id
+                && v.live.is_some()
+                && v.entry.host == entry.host
+                && v.entry.port == entry.port
+                && v.entry.user == entry.user
+        })
+        .map(|v| v.entry.name.clone());
+    // Not up: no server names its recovery copies, so SSH copies there are kept and said so
+    // (the place's own clean-up matches them while it is up).
+    let unmatched = connected.is_none() && forget::holds_ssh_copies(app);
+    let facts = RemoveFacts {
+        connected,
+        recovery: Vec::new(),
+        unmatched,
+        shared_with,
+    };
+    ssh_dialogs::ask_remove(app, &entry, &facts);
+}
+
+/// S7 Save All: the connection's unsaved files are saved first; a save that fails or asks
+/// removes nothing. A remote save that runs on a place job is waited for ([`finish_removing`]).
+fn save_then_remove(app: &mut App, id: ConnId) {
+    match place_of(app, id) {
+        Some(place) => save_place_then_remove(app, id, place),
+        None => remove(app, id),
+    }
+}
+
+fn save_place_then_remove(app: &mut App, id: ConnId, place: PlaceId) {
+    let docs: Vec<usize> = (0..app.docs.len())
+        .filter(|&i| app.views.get(i).is_some_and(|v| v.place == place))
+        .collect();
+    match rlife::save_unsaved(app, &docs) {
+        rlife::Saving::Saved => remove(app, id),
+        rlife::Saving::Pending => {
+            let w = &mut app.ssh.actions;
+            w.removing.retain(|(i, _)| *i != id);
+            w.removing.push((id, place));
+        }
+        rlife::Saving::Stopped => notice(app, Note::NotRemoved, id),
+    }
+}
+
+/// The removals that waited for their saves: each is done once nothing of its place is
+/// unsaved; one whose saves ended and left a file unsaved removes nothing.
+fn finish_removing(app: &mut App) {
+    if app.ssh.actions.removing.is_empty() {
+        return;
+    }
+    let jobs = crate::place_jobs::pending(app);
+    for (id, place) in std::mem::take(&mut app.ssh.actions.removing) {
+        let unsaved = !rlife::counts(app, rlife::Leave::Place(place))
+            .unsaved
+            .is_empty();
+        if !unsaved {
+            remove(app, id);
+        } else if jobs == 0 {
+            notice(app, Note::NotRemoved, id);
+        } else {
+            app.ssh.actions.removing.push((id, place));
+        }
+    }
+}
+
+fn remove(app: &mut App, id: ConnId) {
+    lifecycle::retry_pending_deletes(app);
+    let entry = entry_of(app, id);
+    match lifecycle::remove(app, id) {
+        Ok(()) => {
+            if let Some(e) = entry {
+                let gone = &mut app.ssh.actions.gone;
+                if gone.len() >= GONE_KEPT {
+                    gone.remove(0);
+                }
+                gone.push(e);
+            }
+            reload_store(app);
+        }
+        Err(RemoveError::NoState) => {}
+        // Another window removed it first: the list follows.
+        Err(RemoveError::Store(SaveError::Gone)) => reload_store(app),
+        Err(RemoveError::Store(e)) => {
+            let why = match e {
+                SaveError::Busy => app.t("ssh_conn.save_busy"),
+                _ => app.t("ssh_conn.save_failed"),
+            };
+            let name = sanitize(&entry.map(|e| e.name).unwrap_or_default());
+            app.warn(format!("{name}: {why}"));
+        }
+    }
+}
+
+// ---- ended attempts ----
+
+/// Questions of attempts that ended are withdrawn; answered ones are forgotten; a connection's
+/// user mark lasts as long as its attempt.
+fn forget_ended(app: &mut App) {
+    let running = |app: &App, id: ConnId| {
+        app.ssh.actions.tests.iter().any(|(_, e)| e.id == id)
+            || (app.ssh.registry.list().iter())
+                .any(|v| v.entry.id == id && (v.busy() || matches!(v.state, ConnState::Busy(_))))
+    };
+    let mut kept = Vec::new();
+    for (id, attempt) in std::mem::take(&mut app.ssh.actions.asked) {
+        if !ssh_dialogs::is_asking(app, id) {
+            continue;
+        }
+        if running(app, id) {
+            kept.push((id, attempt));
+        } else {
+            ssh_dialogs::withdraw(app, id, attempt);
+        }
+    }
+    let user: Vec<ConnId> = (app.ssh.actions.user.iter().copied())
+        .filter(|id| running(app, *id))
+        .collect();
+    let w = &mut app.ssh.actions;
+    w.asked = kept;
+    w.user = user;
+    let reg = &app.ssh.registry;
+    (w.seen).retain(|(id, _)| reg.list().iter().any(|v| v.entry.id == *id));
+}
+
+#[cfg(test)]
+#[path = "actions_tests.rs"]
+mod tests;

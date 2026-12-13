@@ -861,6 +861,7 @@ mod ssh_guards {
     };
     use crate::ssh_conn::registry;
     use crate::ssh_conn::secret_store::MemoryStore;
+    use crate::ssh_conn::store::{AuthChoice, Draft, Store};
     use crate::ui::dialog::{ConfirmDialog, DialogWidget};
 
     fn entry(n: u8) -> SavedConnection {
@@ -1341,11 +1342,34 @@ mod ssh_guards {
     struct Window {
         app: App,
         rig: Arc<Rig>,
+        /// The saved connections, in the order they connected.
+        ids: Vec<ConnId>,
         _remote: Arc<crate::remote_connect_tests::Fake>,
         _state: tempfile::TempDir,
     }
 
-    /// A window with saved connections `1..=n`, each connected on fakes (no ssh runs).
+    /// Saves `box{k}` for `k` in `1..=n` in the store file under `state`; their ids.
+    fn save_entries(state: &Path, n: u8) -> Vec<ConnId> {
+        let store = Store::new(state);
+        (1..=n)
+            .map(|k| {
+                let d = Draft {
+                    name: format!("box{k}"),
+                    host: "box.example".into(),
+                    port: "22".into(),
+                    user: "dev".into(),
+                    auth: AuthChoice::Default,
+                    start_folder: "/srv/app".into(),
+                    ..Draft::default()
+                };
+                let saved = store.save(None, &d, Path::new("/home/user")).unwrap();
+                saved.conn.id
+            })
+            .collect()
+    }
+
+    /// A window with saved connections `box1..=boxn` in its store file, read as the window's
+    /// start does, each connected on fakes (no ssh runs).
     fn window_up(n: u8) -> Window {
         let mut app = crate::app_tests::empty_app();
         let state = tempfile::Builder::new().prefix("rl-").tempdir().unwrap();
@@ -1366,15 +1390,16 @@ mod ssh_guards {
         reg.set_backend(Arc::new(FakeBackend(rig.clone())));
         reg.set_connectors(Arc::new(FakeConnectors(rig.clone())));
         reg.set_secret_store(Arc::new(MemoryStore::new(StoreKind::SecretService)));
-        reg.set_entries((1..=n).map(entry).collect());
-        for k in 1..=n {
+        let ids = save_entries(state.path(), n);
+        crate::session::load_saved_connections(&mut app);
+        for (k, &id) in (1..).zip(&ids) {
             let (r, h) = vr_remote::testkit::remote(rig.install.path());
             rig.helpers.lock().unwrap().push(r);
             rig.handles.lock().unwrap().push(h);
-            registry::connect(&mut app, ConnId([k; 16]), Started::User);
+            registry::connect(&mut app, id, Started::User);
             let end = Instant::now() + WAIT;
             while !matches!(
-                registry::list(&app).iter().find(|v| v.entry.id == ConnId([k; 16])),
+                registry::list(&app).iter().find(|v| v.entry.id == id),
                 Some(v) if matches!(v.state, ConnState::Connected { .. })
             ) {
                 assert!(Instant::now() < end, "box{k} did not connect");
@@ -1385,6 +1410,7 @@ mod ssh_guards {
         Window {
             app,
             rig,
+            ids,
             _remote: remote,
             _state: state,
         }
@@ -1435,13 +1461,13 @@ mod ssh_guards {
     fn reload_execs_only_after_every_master_ended_and_the_lock_is_free() {
         let mut w = window_up(2);
         assert!(
-            lock_id(&w.rig.state, &ConnId([1; 16])).unwrap().is_none(),
+            lock_id(&w.rig.state, &w.ids[0]).unwrap().is_none(),
             "held while up"
         );
         w.app.reload = Some(plan("/opt/vr-ide"));
         let mut at = AtExec {
             rig: w.rig.clone(),
-            ids: vec![ConnId([1; 16]), ConnId([2; 16])],
+            ids: w.ids.clone(),
             seen: None,
         };
         assert!(reload::finish(w.app, Ok(()), Mode::Tui, &mut at).is_err());
@@ -1465,7 +1491,7 @@ mod ssh_guards {
         w.app.reload = Some(plan("/opt/vr-ide"));
         let mut at = AtExec {
             rig: w.rig.clone(),
-            ids: vec![ConnId([1; 16])],
+            ids: w.ids.clone(),
             seen: None,
         };
         let started = Instant::now();
