@@ -18,7 +18,6 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use rustix::io::Errno;
 use vr_git::{GitError, GitExec, GitRefused, Limits, Output, PathProbe};
 use vr_proto::limits::{GIT_PROBE_MAX, PATH_MAX};
 use vr_proto::msg::{Request, Response, RpcError};
@@ -144,9 +143,12 @@ fn unresolvable(e: &RemoteError) -> bool {
             | RpcError::BadPath
             | RpcError::OutsideRoot { .. },
         ) => true,
-        RemoteError::Rpc(RpcError::Io { kind, .. }) => [Errno::LOOP, Errno::NAMETOOLONG]
-            .iter()
-            .any(|e| e.raw_os_error() == i32::from(*kind)),
+        RemoteError::Rpc(RpcError::Io { kind, .. }) => {
+            // The server runs on Linux: its errno values are Linux ones, whatever the client is.
+            const LINUX_ELOOP: u8 = 40;
+            const LINUX_ENAMETOOLONG: u8 = 36;
+            matches!(*kind, LINUX_ELOOP | LINUX_ENAMETOOLONG)
+        }
         _ => false,
     }
 }
