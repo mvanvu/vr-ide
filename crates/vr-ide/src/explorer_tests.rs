@@ -3920,15 +3920,16 @@ mod ssh_snapshots {
                 let rows = panel(s, *w);
                 for (i, (name, state)) in chunk.iter().enumerate() {
                     let line = rows[5 + 2 * i].trim().to_string();
-                    let forms: Vec<String> = crate::commands::explorer_ssh::status_forms(*lang, state)
-                        .iter()
-                        .map(|f| {
-                            f.iter()
-                                .map(|(t, _)| t.as_str())
-                                .collect::<Vec<_>>()
-                                .join(crate::commands::explorer_ssh::SEP)
-                        })
-                        .collect();
+                    let forms: Vec<String> =
+                        crate::commands::explorer_ssh::status_forms(*lang, state)
+                            .iter()
+                            .map(|f| {
+                                f.iter()
+                                    .map(|(t, _)| t.as_str())
+                                    .collect::<Vec<_>>()
+                                    .join(crate::commands::explorer_ssh::SEP)
+                            })
+                            .collect();
                     assert!(
                         forms.contains(&line),
                         "{lang:?} {w} {name}: {line:?} is not a whole form of {forms:?}"
