@@ -13,6 +13,8 @@ pub mod secret_store;
 pub mod store;
 
 #[cfg(test)]
+mod flow_err_tests;
+#[cfg(test)]
 mod flow_tab_tests;
 
 use std::time::Instant;

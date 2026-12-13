@@ -563,7 +563,7 @@ impl World {
             String::new()
         };
         let id = save(&state, "web-prod", &folder, auth, &key);
-        let mut app = crate::app_tests::test_app(&base).0;
+        let mut app = crate::app_tests::empty_app();
         app.terminal.shell = Some(PathBuf::from("/bin/sh"));
         app.state_dir = Some(state.clone());
         let rig = new_rig();
@@ -847,7 +847,11 @@ fn an_unknown_host_key_cancel_or_esc_ends_idle_with_one_notice() {
         w.rig.end_next(Err(MasterExit::HostKeyFailed));
         w.until_ended();
         w.passes(10);
-        assert_eq!(w.state(), Some(ConnState::Idle), "row back to not connected");
+        assert_eq!(
+            w.state(),
+            Some(ConnState::Idle),
+            "row back to not connected"
+        );
         assert!(w.app.dialog.is_none());
         assert!(w.tabs().is_empty() && w.app.places.all().is_empty());
         assert_eq!(
@@ -950,7 +954,10 @@ fn an_automatic_reconnect_that_needs_the_user_stops_at_once_without_a_question()
             w.rig.attempts.lock().unwrap().len() == 2
         });
         assert!(
-            matches!(w.state(), Some(ConnState::Busy(Busy::Reconnecting { n: 1 }))),
+            matches!(
+                w.state(),
+                Some(ConnState::Busy(Busy::Reconnecting { n: 1 }))
+            ),
             "{:?}",
             w.state()
         );
@@ -1001,16 +1008,30 @@ fn an_automatic_reconnect_that_needs_the_user_stops_at_once_without_a_question()
             w.passes(5);
         }
         assert!(w.app.dialog.is_none(), "{case:?}: still nothing asks");
-        assert_eq!(w.rig.restarts.load(Ordering::SeqCst), 1, "{case:?}: one restart");
+        assert_eq!(
+            w.rig.restarts.load(Ordering::SeqCst),
+            1,
+            "{case:?}: one restart"
+        );
         assert_eq!(w.rig.launches.load(Ordering::SeqCst), 0, "{case:?}");
-        assert_eq!(w.rig.count("secret:auto"), usize::from(matches!(case, Case::Rejected)));
-        assert!(!w.rig.has("secret:again"), "{case:?}: one secret per attempt");
+        assert_eq!(
+            w.rig.count("secret:auto"),
+            usize::from(matches!(case, Case::Rejected))
+        );
+        assert!(
+            !w.rig.has("secret:again"),
+            "{case:?}: one secret per attempt"
+        );
         assert!(
             crate::ssh_conn::registry::list(&w.app)[0].automation_stopped(),
             "{case:?}"
         );
         assert_eq!(w.told(&w.note(note)), 1, "{case:?}: {:?}", w.notices());
-        assert_eq!(w.rig.plans.load(Ordering::SeqCst), 1, "{case:?}: no new connect");
+        assert_eq!(
+            w.rig.plans.load(Ordering::SeqCst),
+            1,
+            "{case:?}: no new connect"
+        );
         if matches!(case, Case::HostKey) {
             let line = w.status_line();
             assert!(line.contains("host key unknown"), "{line}");
@@ -1034,14 +1055,22 @@ fn connect_after_a_reconnect_stopped_at_the_host_key_asks_the_user() {
     w.rig.ask(host_key(), "auto");
     w.until("the refusal", |w| w.rig.has("refuse:auto"));
     w.rig.end_next(Err(MasterExit::HostKeyFailed));
-    w.until("host key unknown", |w| w.fail() == Some(Fail::HostKeyUnknown));
+    w.until("host key unknown", |w| {
+        w.fail() == Some(Fail::HostKeyUnknown)
+    });
     let plan = w.plan();
     assert_eq!(
         (plan.click, plan.enter, plan.first),
-        (Some(SshAction::Connect), SshAction::Connect, SshAction::Connect)
+        (
+            Some(SshAction::Connect),
+            SshAction::Connect,
+            SshAction::Connect
+        )
     );
     w.menu(SshAction::Connect);
-    w.until("a user attempt", |w| w.rig.plans.load(Ordering::SeqCst) == 2);
+    w.until("a user attempt", |w| {
+        w.rig.plans.load(Ordering::SeqCst) == 2
+    });
     w.until("its master registered", |w| {
         w.rig.attempts.lock().unwrap().len() == 3
     });
@@ -1062,27 +1091,33 @@ fn connect_after_a_reconnect_stopped_at_the_host_key_asks_the_user() {
 #[test]
 fn a_changed_host_key_blocks_with_the_hint_and_offers_no_accept() {
     let mut w = World::new();
-    *w.rig.tail.lock().unwrap() = b"@@@@@@@@@@@@@@@@@@@@\n@    WARNING: REMOTE HOST IDENTIFICATION \
+    *w.rig.tail.lock().unwrap() =
+        b"@@@@@@@@@@@@@@@@@@@@\n@    WARNING: REMOTE HOST IDENTIFICATION \
         HAS CHANGED!     @\nHost key verification failed.\n"
-        .to_vec();
+            .to_vec();
     w.connect_held();
     w.rig.end_next(Err(MasterExit::HostKeyChanged));
     w.until_ended();
     w.passes(10);
     let hint = "ssh-keygen -R host.example";
-    assert_eq!(
-        w.fail(),
-        Some(Fail::HostKeyChanged { hint: hint.into() })
-    );
+    assert_eq!(w.fail(), Some(Fail::HostKeyChanged { hint: hint.into() }));
     assert!(w.app.dialog.is_none(), "no host key question");
-    assert!(w.status_line().contains("host key changed"), "{}", w.status_line());
+    assert!(
+        w.status_line().contains("host key changed"),
+        "{}",
+        w.status_line()
+    );
     let notice = "web-prod: the host key of host.example changed; not connected (Details in its \
                   explorer menu)";
     assert_eq!(w.told(notice), 1, "{:?}", w.notices());
     let plan = w.plan();
     assert_eq!(
         (plan.click, plan.enter, plan.first),
-        (Some(SshAction::Details), SshAction::Details, SshAction::Connect)
+        (
+            Some(SshAction::Details),
+            SshAction::Details,
+            SshAction::Connect
+        )
     );
     assert!(plan.details);
     w.menu(SshAction::Details);
@@ -1093,7 +1128,10 @@ fn a_changed_host_key_blocks_with_the_hint_and_offers_no_accept() {
     assert_eq!(selected, 1, "starts on Close");
     let said = w.note_line().expect("the ssh said line");
     assert!(said.starts_with("ssh said:"), "{said}");
-    assert!(said.contains("REMOTE HOST IDENTIFICATION HAS CHANGED"), "{said}");
+    assert!(
+        said.contains("REMOTE HOST IDENTIFICATION HAS CHANGED"),
+        "{said}"
+    );
     w.choose(0);
     assert_eq!(w.app.clipboard.get().as_deref(), Some(hint));
     assert_eq!(w.confirm().0, "Host Key Changed", "the dialog stays");
@@ -1105,7 +1143,9 @@ fn a_changed_host_key_blocks_with_the_hint_and_offers_no_accept() {
     // Connect: a new attempt, the same check, the same block.
     w.rig.end_next(Err(MasterExit::HostKeyChanged));
     w.menu(SshAction::Connect);
-    w.until("the second check", |w| w.rig.plans.load(Ordering::SeqCst) == 2);
+    w.until("the second check", |w| {
+        w.rig.plans.load(Ordering::SeqCst) == 2
+    });
     w.until_ended();
     assert_eq!(w.fail(), Some(Fail::HostKeyChanged { hint: hint.into() }));
     assert!(w.app.dialog.is_none());
@@ -1150,7 +1190,11 @@ fn a_rejected_password_gets_one_attempt_and_waits_for_retry() {
             None => Rejected::Key,
         };
         assert_eq!(w.fail(), Some(Fail::Rejected(rejected)), "{auth:?}");
-        assert_eq!(w.rig.count("secret:"), usize::from(kind.is_some()), "{auth:?}");
+        assert_eq!(
+            w.rig.count("secret:"),
+            usize::from(kind.is_some()),
+            "{auth:?}"
+        );
         let word = match rejected {
             Rejected::Password => "password rejected",
             Rejected::Key => "key not accepted",
@@ -1160,12 +1204,19 @@ fn a_rejected_password_gets_one_attempt_and_waits_for_retry() {
         assert!(line.contains(word), "{line}");
         assert!(line.contains("Edit") && line.contains("Retry"), "{line}");
         let plan = w.plan();
-        assert_eq!((plan.enter, plan.first), (SshAction::Edit, SshAction::Retry));
+        assert_eq!(
+            (plan.enter, plan.first),
+            (SshAction::Edit, SshAction::Retry)
+        );
         let notice = format!(
             "web-prod: {word} by host.example; nothing is tried again until you Retry or Edit"
         );
         assert_eq!(w.told(&notice), 1, "{:?}", w.notices());
-        assert_eq!(w.rig.plans.load(Ordering::SeqCst), 1, "{auth:?}: nothing loops");
+        assert_eq!(
+            w.rig.plans.load(Ordering::SeqCst),
+            1,
+            "{auth:?}: nothing loops"
+        );
         assert_eq!(w.rig.spawns.load(Ordering::SeqCst), 1);
         assert!(w.lock_free());
         // Retry: one new attempt, one secret again.
@@ -1211,7 +1262,14 @@ fn a_drop_shows_reconnecting_1_2_3_then_offline_and_retry_comes_back() {
         (w.app.terminal.editor.iter()).all(|t| t.status() == TermStatus::ConnectionLost)
     });
     assert_eq!(w.tabs().len(), 1, "the tab stays");
-    assert!(w.screen().contains("web-prod [connection lost]"), "{}", w.screen());
+    let full = w.screen();
+    assert!(full.contains("[ended: connection lost]"), "{full}");
+    // Out of full screen the strip shows the tab's loss; F11 again goes back.
+    let f11 = KeyEvent::new(KeyCode::F(11), KeyModifiers::NONE);
+    w.app.handle_key(f11);
+    let strip = w.screen();
+    assert!(strip.contains("web-prod [connection lost]"), "{strip}");
+    w.app.handle_key(f11);
     w.rig.permit();
     w.passes(30);
     assert_eq!(w.rig.launches.load(Ordering::SeqCst), 3, "no fourth try");
@@ -1248,7 +1306,11 @@ fn ssh_older_than_8_4_is_refused_with_details_naming_the_version() {
         "{:?}",
         w.state()
     );
-    assert!(w.status_line().contains("ssh older than 8.4"), "{}", w.status_line());
+    assert!(
+        w.status_line().contains("ssh older than 8.4"),
+        "{}",
+        w.status_line()
+    );
     assert_eq!(w.rig.spawns.load(Ordering::SeqCst), 0);
     w.menu(SshAction::Details);
     let (title, body, buttons, _) = w.confirm();
@@ -1274,7 +1336,10 @@ fn a_connection_held_by_another_window_is_refused_until_it_is_free() {
     w.passes(5);
     assert_eq!(w.fail(), Some(Fail::OtherWindow));
     let line = w.status_line();
-    assert!(line.contains("connecting in another window") && line.contains("Retry"), "{line}");
+    assert!(
+        line.contains("connecting in another window") && line.contains("Retry"),
+        "{line}"
+    );
     assert_eq!(w.rig.plans.load(Ordering::SeqCst), 0, "nothing runs here");
     assert_eq!(w.rig.spawns.load(Ordering::SeqCst), 0);
     w.passes(20);
@@ -1288,6 +1353,8 @@ fn a_connection_held_by_another_window_is_refused_until_it_is_free() {
 /// F16 / SEC-S2-16: a prompt vr-ide does not answer (a one-time code, an unknown question) is
 /// refused, also after the one granted password, and the row shows `server asked for input ·
 /// Details`, whose S5 says to sign in from a terminal; no further secret is given.
+// FR-JUMP: a jump host's prompt (`Fail::NeedsInput { jump: true }` and its S5 body) is not
+// classified yet; its flow test belongs to that task.
 #[test]
 fn a_server_prompt_vr_ide_does_not_answer_needs_the_terminal() {
     for auth in [AuthChoice::Default, AuthChoice::Password] {
@@ -1310,7 +1377,11 @@ fn a_server_prompt_vr_ide_does_not_answer_needs_the_terminal() {
             w.rig.count("secret:"),
             usize::from(auth == AuthChoice::Password)
         );
-        assert!(w.status_line().contains("server asked for input"), "{}", w.status_line());
+        assert!(
+            w.status_line().contains("server asked for input"),
+            "{}",
+            w.status_line()
+        );
         w.menu(SshAction::Details);
         let (_, body, buttons, _) = w.confirm();
         assert!(
@@ -1394,12 +1465,19 @@ fn a_server_without_a_helper_build_fails_as_not_supported_and_ends_everything() 
         "{:?}",
         w.state()
     );
-    assert!(w.status_line().contains("server not supported"), "{}", w.status_line());
+    assert!(
+        w.status_line().contains("server not supported"),
+        "{}",
+        w.status_line()
+    );
     assert!(w.app.places.all().is_empty() && w.tabs().is_empty());
     w.until("the master's end and the lock", |w| {
         w.rig.count("end:") == 1 && w.lock_free()
     });
-    let Some(Fail::ServerNotSupported { detail: Some(detail) }) = w.fail() else {
+    let Some(Fail::ServerNotSupported {
+        detail: Some(detail),
+    }) = w.fail()
+    else {
         unreachable!()
     };
     w.menu(SshAction::Details);
@@ -1413,7 +1491,7 @@ fn a_server_without_a_helper_build_fails_as_not_supported_and_ends_everything() 
 /// only; the rest of the tree still lists.
 #[test]
 fn a_folder_read_error_shows_under_that_folder_only() {
-    if rustix::process::geteuid().is_root() {
+    if rustix::process::geteuid().as_raw() == 0 {
         return;
     }
     let mut w = World::new();
