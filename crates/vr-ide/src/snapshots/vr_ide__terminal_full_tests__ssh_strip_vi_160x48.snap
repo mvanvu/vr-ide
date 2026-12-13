@@ -4,8 +4,8 @@ expression: t.backend()
 ---
 "▾ project-a                            │ main.rs x  >_ web-prod x  >_ web-prod (2) x                                                                            "
 "    main.rs                            │deploy@app-01:/srv/project-a$ ls                                                                                        "
-"                                       │app  docker-compose.yml  logs                                                                                           "
-"                                       │deploy@app-01:/srv/project-a$                                                                                           "
+"SSH                                  + │app  docker-compose.yml  logs                                                                                           "
+"▸ ● web-prod  deploy@host.example      │deploy@app-01:/srv/project-a$                                                                                           "
 "                                       │                                                                                                                        "
 "                                       │                                                                                                                        "
 "                                       │                                                                                                                        "
@@ -49,4 +49,4 @@ expression: t.backend()
 "                                       │                                                                                                                        "
 "                                       │                                                                                                                        "
 "                                       │                                                                                                                        "
-" TERM  web-prod                                                                                                                                    2/2 · 160×48 "
+" TERM  web-prod                                                                                                                                    2/2 · 120×46 "

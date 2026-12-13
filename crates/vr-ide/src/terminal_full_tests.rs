@@ -320,6 +320,7 @@ fn ctrl_backtick_from_an_ssh_tab_shows_the_panel_and_gives_the_tab_back() {
 
 // ---- SSH tab snapshots (S6-a, S6-b, S6-c; AC-8, AC-10; SEC-S2-24, SEC-S2-27) -----------------
 
+use crate::commands::explorer_ssh::{SshConn, SshView};
 use crate::i18n::Lang;
 use crate::places::PlaceId;
 use crate::ssh_conn::model::{AuthKind, Busy, ConnId, ConnState, Fail, SavedConnection};
@@ -330,10 +331,9 @@ const SSH_PLACE: PlaceId = PlaceId(7);
 const SIZES: [(u16, u16); 2] = [(80, 24), (160, 48)];
 const LANGS: [(Lang, &str); 2] = [(Lang::En, "en"), (Lang::Vi, "vi")];
 
-/// A remote shell screen: `lines` from row 0, the cursor after the last one. Only documentation
-/// names (`example` host, user `deploy`) appear (SEC-S2-27).
-fn shell_grid(lines: &[&str]) -> Grid {
-    let (cols, rows) = (160, 48);
+/// A remote shell screen of `cols`×`rows`: `lines` from row 0, the cursor after the last one.
+/// Only documentation names (`example` host, user `deploy`) appear (SEC-S2-27).
+fn shell_grid(cols: usize, rows: usize, lines: &[&str]) -> Grid {
     let mut g = Grid {
         cols,
         rows,
@@ -361,27 +361,87 @@ fn shell_grid(lines: &[&str]) -> Grid {
     g
 }
 
-fn prompt_grid() -> Grid {
-    shell_grid(&[
-        "deploy@app-01:/srv/project-a$ ls",
-        "app  docker-compose.yml  logs",
-        "deploy@app-01:/srv/project-a$ ",
-    ])
+/// One drawn size: the app plus the size of a grid that fills the editor area.
+struct Snap {
+    _dir: tempfile::TempDir,
+    app: App,
+    w: u16,
+    h: u16,
+    cols: usize,
+    rows: usize,
 }
 
-/// An app under a fixed folder name with one open document, the saved connection `name` in
-/// `state`, language `lang`; no terminal yet.
-fn ssh_snap_app(lang: Lang, name: &str, state: ConnState) -> (tempfile::TempDir, App) {
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path().join("project-a");
-    std::fs::create_dir(&root).unwrap();
-    std::fs::write(root.join("main.rs"), "fn main() {}\n").unwrap();
-    let (mut app, _) = test_app(&root);
-    app.open_path(&root.join("main.rs")).unwrap();
-    app.keyboard_enhanced = true;
-    app.settings.language = lang;
-    register_snap(&mut app, name, state);
-    (dir, app)
+impl Snap {
+    /// An app under a fixed folder name with one open document and the explorer shown, the
+    /// saved connection `name` in `state`, language `lang`; no terminal yet.
+    fn new(lang: Lang, name: &str, state: ConnState, (w, h): (u16, u16)) -> Snap {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("project-a");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("main.rs"), "fn main() {}\n").unwrap();
+        let (mut app, _) = test_app(&root);
+        app.open_path(&root.join("main.rs")).unwrap();
+        app.keyboard_enhanced = true;
+        app.explorer.visible = true;
+        app.settings.language = lang;
+        register_snap(&mut app, name, state);
+        draw(&mut app, w, h);
+        let e = app.layout.editor;
+        let (cols, rows) = (usize::from(e.width), usize::from(e.height));
+        Snap {
+            _dir: dir,
+            app,
+            w,
+            h,
+            cols,
+            rows,
+        }
+    }
+
+    fn prompt(&self) -> Grid {
+        shell_grid(
+            self.cols,
+            self.rows,
+            &[
+                "deploy@app-01:/srv/project-a$ ls",
+                "app  docker-compose.yml  logs",
+                "deploy@app-01:/srv/project-a$ ",
+            ],
+        )
+    }
+
+    /// Opens an SSH tab named `name` (full screen with the keys) showing `grid`.
+    fn open(&mut self, name: &str, grid: Grid, status: TermStatus) -> usize {
+        let tab = crate::commands::terminal::TermTab::fake(grid, "remote-title", status);
+        let id = term::open_editor_tab(&mut self.app, tab, SSH_CONN, SSH_PLACE, name);
+        self.app.terminal.editor_index(id).unwrap()
+    }
+
+    fn open_prompt(&mut self, name: &str) -> usize {
+        let g = self.prompt();
+        self.open(name, g, TermStatus::Running)
+    }
+
+    fn draw(&mut self) -> ratatui::Terminal<ratatui::backend::TestBackend> {
+        draw(&mut self.app, self.w, self.h)
+    }
+
+    /// The last screen row (the full-screen status row).
+    fn status_row(&mut self) -> String {
+        let t = self.draw();
+        row_text(&t, self.h - 1)
+    }
+
+    fn strip_row(&mut self) -> String {
+        let t = self.draw();
+        row_text(&t, self.app.layout.tabs.y)
+    }
+
+    /// Snapshots the current screen as `<name>_<lang>_<w>x<h>`.
+    fn snap(&mut self, name: &str, lang: &str) {
+        let t = self.draw();
+        insta::assert_snapshot!(format!("{name}_{lang}_{}x{}", self.w, self.h), t.backend());
+    }
 }
 
 fn register_snap(app: &mut App, name: &str, state: ConnState) {
@@ -397,25 +457,30 @@ fn register_snap(app: &mut App, name: &str, state: ConnState) {
         has_passphrase: false,
     };
     app.ssh.registry.set_entries(vec![entry]);
-    app.ssh.registry.get_mut(&SSH_CONN).unwrap().state = state;
+    app.ssh.registry.get_mut(&SSH_CONN).unwrap().state = state.clone();
+    // The explorer's SSH section the registry would feed (S6-b: `SSH` / `● <name>`).
+    app.explorer.set_ssh(Some(SshView {
+        store_refused: None,
+        conns: vec![SshConn {
+            id: SSH_CONN,
+            name: name.into(),
+            user: Some("deploy".into()),
+            host: "host.example".into(),
+            state,
+            place: None,
+        }],
+    }));
 }
 
 fn up() -> ConnState {
     ConnState::Connected { place: SSH_PLACE }
 }
 
-/// Opens an SSH tab named `name` (full screen with the keys) showing `grid`.
-fn open_snap_tab(app: &mut App, name: &str, grid: Grid, status: TermStatus) -> usize {
-    let tab = crate::commands::terminal::TermTab::fake(grid, "remote-title", status);
-    let id = term::open_editor_tab(app, tab, SSH_CONN, SSH_PLACE, name);
-    app.terminal.editor_index(id).unwrap()
-}
-
-/// Draws `app` at every size and snapshots it as `<name>_<lang>_<w>x<h>`.
-fn snap_sizes(app: &mut App, name: &str, lang: &str) {
-    for (w, h) in SIZES {
-        let t = draw(app, w, h);
-        insta::assert_snapshot!(format!("{name}_{lang}_{w}x{h}"), t.backend());
+fn exit_hint(tag: &str) -> &'static str {
+    if tag == "en" {
+        "f11 exit"
+    } else {
+        "f11 thoát"
     }
 }
 
@@ -423,96 +488,126 @@ fn snap_sizes(app: &mut App, name: &str, lang: &str) {
 /// saved fields, and `f11 exit` (nothing the server sent).
 #[test]
 fn snapshot_ssh_full_screen() {
-    for (lang, tag) in LANGS {
-        let (_d, mut app) = ssh_snap_app(lang, "web-prod", up());
-        open_snap_tab(&mut app, "web-prod", prompt_grid(), TermStatus::Running);
-        let t = draw(&mut app, 80, 24);
-        let row = row_text(&t, 23);
-        assert!(
-            row.starts_with(" SSH  web-prod  deploy@host.example "),
-            "{row:?}"
-        );
-        assert!(
-            row.trim_end().ends_with(if tag == "en" {
-                "f11 exit"
-            } else {
-                "f11 thoát"
-            }),
-            "{row:?}"
-        );
-        snap_sizes(&mut app, "ssh_full", tag);
+    for size in SIZES {
+        for (lang, tag) in LANGS {
+            let mut s = Snap::new(lang, "web-prod", up(), size);
+            s.open_prompt("web-prod");
+            let row = s.status_row();
+            assert!(
+                row.starts_with(" SSH  web-prod  deploy@host.example "),
+                "{row:?}"
+            );
+            assert!(row.trim_end().ends_with(exit_hint(tag)), "{row:?}");
+            s.snap("ssh_full", tag);
+        }
     }
 }
 
 /// S6-b: after f11 the tabs `>_ web-prod x` and `>_ web-prod (2) x` sit in the editor strip
-/// beside the document, the active one's grid in the editor area.
+/// beside the document, the active one's grid in the editor area, the explorer's SSH section
+/// beside them, and the status bar names the grid's real size.
 #[test]
 fn snapshot_ssh_editor_strip() {
-    for (lang, tag) in LANGS {
-        let (_d, mut app) = ssh_snap_app(lang, "web-prod", up());
-        open_snap_tab(&mut app, "web-prod", prompt_grid(), TermStatus::Running);
-        open_snap_tab(&mut app, "web-prod", prompt_grid(), TermStatus::Running);
-        app.explorer.visible = true;
-        f11(&mut app);
-        let t = draw(&mut app, 80, 24);
-        let strip = row_text(&t, app.layout.tabs.y);
-        assert!(strip.contains(">_ web-prod x"), "{strip:?}");
-        assert!(strip.contains(">_ web-prod (2) x"), "{strip:?}");
-        snap_sizes(&mut app, "ssh_strip", tag);
+    for size in SIZES {
+        for (lang, tag) in LANGS {
+            let mut s = Snap::new(lang, "web-prod", up(), size);
+            s.open_prompt("web-prod");
+            s.open_prompt("web-prod");
+            f11(&mut s.app);
+            let strip = s.strip_row();
+            assert!(strip.contains(">_ web-prod x"), "{strip:?}");
+            assert!(strip.contains(">_ web-prod (2) x"), "{strip:?}");
+            let screen = frame_text(&s.draw());
+            assert!(screen.contains("SSH"), "{screen}");
+            assert!(screen.contains("● web-prod"), "{screen}");
+            let bar = row_text(&s.draw(), s.h - 1);
+            assert!(
+                bar.contains(&format!("{}×{}", s.cols, s.rows)),
+                "{bar:?} want {}×{}",
+                s.cols,
+                s.rows
+            );
+            s.snap("ssh_strip", tag);
+        }
     }
 }
 
 /// S6-c: a name over 16 cells is cut with `…` in the strip and keeps its ` (2)`; the full-screen
-/// status row keeps the whole name and cuts `user@host` first.
+/// status row keeps the whole name.
 #[test]
 fn snapshot_ssh_long_name() {
     let long = "customer-portal-production";
+    for size in SIZES {
+        for (lang, tag) in LANGS {
+            let mut s = Snap::new(lang, long, up(), size);
+            s.open_prompt(long);
+            s.open_prompt(long);
+            let row = s.status_row();
+            assert!(row.starts_with(&format!(" SSH  {long}  ")), "{row:?}");
+            s.snap("ssh_long_name_full", tag);
+            f11(&mut s.app);
+            let strip = s.strip_row();
+            assert!(strip.contains(">_ customer-portal… x"), "{strip:?}");
+            assert!(strip.contains(">_ customer-portal… (2) x"), "{strip:?}");
+            s.snap("ssh_long_name_strip", tag);
+        }
+    }
+}
+
+/// S6-a: when the row is too narrow the name is kept whole and `user@host` is cut first.
+#[test]
+fn ssh_status_row_cuts_user_host_before_the_name() {
+    let long = "customer-portal-production";
     for (lang, tag) in LANGS {
-        let (_d, mut app) = ssh_snap_app(lang, long, up());
-        open_snap_tab(&mut app, long, prompt_grid(), TermStatus::Running);
-        open_snap_tab(&mut app, long, prompt_grid(), TermStatus::Running);
-        let t = draw(&mut app, 80, 24);
-        let row = row_text(&t, 23);
-        assert!(row.starts_with(&format!(" SSH  {long}  ")), "{row:?}");
-        snap_sizes(&mut app, "ssh_long_name_full", tag);
-        f11(&mut app);
-        let t = draw(&mut app, 80, 24);
-        let strip = row_text(&t, app.layout.tabs.y);
-        assert!(strip.contains(">_ customer-portal… x"), "{strip:?}");
-        assert!(strip.contains(">_ customer-portal… (2) x"), "{strip:?}");
-        snap_sizes(&mut app, "ssh_long_name_strip", tag);
+        let mut s = Snap::new(lang, long, up(), (50, 24));
+        s.open_prompt(long);
+        let row = s.status_row();
+        assert!(row.starts_with(&format!(" SSH  {long}")), "{row:?}");
+        assert!(!row.contains("deploy@host.example"), "{row:?}");
+        assert!(row.contains('…'), "{row:?}");
+        assert!(row.trim_end().ends_with(exit_hint(tag)), "{row:?}");
     }
 }
 
 /// S6-a: until the shell shows something the grid is one dim line and the tab says
-/// ` [starting]`; once the shell's first line is there the marker is gone.
+/// ` [starting]`; a tab whose shell already drew its first line carries no marker beside it.
 #[test]
 fn snapshot_ssh_starting_and_first_line() {
-    for (lang, tag) in LANGS {
-        let (_d, mut app) = ssh_snap_app(lang, "web-prod", up());
-        let k = open_snap_tab(&mut app, "web-prod", shell_grid(&[]), TermStatus::Running);
-        app.terminal.editor[k].set_starting();
-        let t = draw(&mut app, 80, 24);
-        assert!(row_text(&t, 0).contains("web-prod"), "{}", frame_text(&t));
-        snap_sizes(&mut app, "ssh_starting_full", tag);
-        f11(&mut app);
-        let t = draw(&mut app, 80, 24);
-        let strip = row_text(&t, app.layout.tabs.y);
-        let want = if tag == "en" {
-            "[starting]"
-        } else {
-            "[đang khởi động]"
-        };
-        assert!(strip.contains(want), "{strip:?}");
-        snap_sizes(&mut app, "ssh_starting_strip", tag);
-        // A second tab whose shell has drawn its first line carries no marker beside the one
-        // still starting.
-        open_snap_tab(&mut app, "web-prod", prompt_grid(), TermStatus::Running);
-        f11(&mut app);
-        let t = draw(&mut app, 80, 24);
-        let strip = row_text(&t, app.layout.tabs.y);
-        assert!(strip.contains(want) && strip.contains("(2) x"), "{strip:?}");
-        snap_sizes(&mut app, "ssh_first_line_strip", tag);
+    for size in SIZES {
+        for (lang, tag) in LANGS {
+            let mut s = Snap::new(lang, "web-prod", up(), size);
+            let blank = shell_grid(s.cols, s.rows, &[]);
+            let k = s.open("web-prod", blank, TermStatus::Running);
+            s.app.terminal.editor[k].set_starting();
+            assert!(s.app.terminal.editor[k].starting());
+            let t = s.draw();
+            assert!(row_text(&t, 0).contains("web-prod"), "{}", frame_text(&t));
+            s.snap("ssh_starting_full", tag);
+            f11(&mut s.app);
+            let want = if tag == "en" {
+                "[starting]"
+            } else {
+                "[đang khởi động]"
+            };
+            let strip = s.strip_row();
+            assert!(
+                strip.contains(&format!(">_ web-prod {want} x")),
+                "{strip:?}"
+            );
+            s.snap("ssh_starting_strip", tag);
+            // The second tab's shell has drawn its first line: only the first tab is starting.
+            let k2 = s.open_prompt("web-prod");
+            assert!(!s.app.terminal.editor[k2].starting());
+            assert!(s.app.terminal.editor[k].starting());
+            f11(&mut s.app);
+            let strip = s.strip_row();
+            assert_eq!(strip.matches(want).count(), 1, "{strip:?}");
+            assert!(
+                strip.contains(&format!(">_ web-prod {want} x  >_ web-prod (2) x")),
+                "{strip:?}"
+            );
+            s.snap("ssh_first_line_strip", tag);
+        }
     }
 }
 
@@ -520,60 +615,48 @@ fn snapshot_ssh_starting_and_first_line() {
 /// strip and, in the status row, `reconnecting (n/3)` then `offline`.
 #[test]
 fn snapshot_ssh_lost_banner_and_reconnect_status() {
-    for (lang, tag) in LANGS {
-        let (_d, mut app) = ssh_snap_app(
-            lang,
-            "web-prod",
-            ConnState::Busy(Busy::Reconnecting { n: 2 }),
-        );
-        open_snap_tab(
-            &mut app,
-            "web-prod",
-            prompt_grid(),
-            TermStatus::ConnectionLost,
-        );
-        let t = draw(&mut app, 80, 24);
-        let row = row_text(&t, 23);
-        let state = if tag == "en" {
-            "reconnecting (2/3)"
-        } else {
-            "đang kết nối lại (2/3)"
-        };
-        assert!(row.contains(state), "{row:?}");
-        assert!(
-            row.trim_end().ends_with(if tag == "en" {
-                "f11 exit"
+    for size in SIZES {
+        for (lang, tag) in LANGS {
+            let mut s = Snap::new(
+                lang,
+                "web-prod",
+                ConnState::Busy(Busy::Reconnecting { n: 2 }),
+                size,
+            );
+            let g = s.prompt();
+            s.open("web-prod", g, TermStatus::ConnectionLost);
+            let t = s.draw();
+            let banner = row_text(&t, s.h - 2);
+            assert!(banner.contains("Enter"), "{banner:?}");
+            let row = row_text(&t, s.h - 1);
+            let state = if tag == "en" {
+                "reconnecting (2/3)"
             } else {
-                "f11 thoát"
-            }),
-            "{row:?}"
-        );
-        let banner = row_text(&t, 22);
-        assert!(banner.contains("Enter"), "{banner:?}");
-        snap_sizes(&mut app, "ssh_lost_reconnecting_full", tag);
-        register_snap(
-            &mut app,
-            "web-prod",
-            ConnState::Failed {
-                fail: Fail::Offline,
-                details: None,
-            },
-        );
-        let t = draw(&mut app, 80, 24);
-        let row = row_text(&t, 23);
-        assert!(
-            row.contains(if tag == "en" {
+                "đang kết nối lại (2/3)"
+            };
+            assert!(row.contains(state), "{row:?}");
+            assert!(row.trim_end().ends_with(exit_hint(tag)), "{row:?}");
+            s.snap("ssh_lost_reconnecting_full", tag);
+            register_snap(
+                &mut s.app,
+                "web-prod",
+                ConnState::Failed {
+                    fail: Fail::Offline,
+                    details: None,
+                },
+            );
+            let row = s.status_row();
+            let off = if tag == "en" {
                 "offline"
             } else {
                 "mất kết nối"
-            }),
-            "{row:?}"
-        );
-        snap_sizes(&mut app, "ssh_lost_offline_full", tag);
-        f11(&mut app);
-        let t = draw(&mut app, 80, 24);
-        let strip = row_text(&t, app.layout.tabs.y);
-        assert!(strip.contains(">_ web-prod"), "{strip:?}");
-        snap_sizes(&mut app, "ssh_lost_strip", tag);
+            };
+            assert!(row.contains(off), "{row:?}");
+            s.snap("ssh_lost_offline_full", tag);
+            f11(&mut s.app);
+            let strip = s.strip_row();
+            assert!(strip.contains(">_ web-prod"), "{strip:?}");
+            s.snap("ssh_lost_strip", tag);
+        }
     }
 }
