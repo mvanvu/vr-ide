@@ -7,9 +7,9 @@
 //! tests replace ssh with a fake.
 //!
 //! Security notes: the target is checked by the one target validator before any argv is built
-//! (SEC-S1); `remote.install_dir` is checked again before it is used, so a value that reached
-//! the settings by another way never starts ssh (SEC-R1); vr-ide's own master is closed on every
-//! way out (SEC-R24); text from the server is shown only sanitized (SEC-R10).
+//! (SEC-S1); the connect path must check `Request.install_dir` before it uses it, so a value
+//! that reached the settings by another way never starts ssh (SEC-R1); vr-ide's own master is
+//! closed on every way out (SEC-R24); text from the server is shown only sanitized (SEC-R10).
 
 use std::ffi::OsString;
 use std::path::PathBuf;
@@ -36,8 +36,6 @@ pub const DETAIL_LINES: usize = 200;
 pub struct Link {
     pub ep: SshEndpoint,
     pub cm: ControlMaster,
-    /// The user's config forwards the agent (`ssh -G`): the user is told once.
-    pub forward_agent: bool,
 }
 
 /// What [`Backend::plan`] needs to build a [`Link`].
@@ -73,8 +71,9 @@ pub trait Backend: Send + Sync {
     /// Ends vr-ide's own master (`ssh -O exit`); nothing for the user's own `ControlPath`.
     fn close(&self, link: &Link);
     /// Removes the helper vr-ide installed in `dir` on the host, over the link's master (no new
-    /// login); Forget SSH target (AC-S7) calls it after the place's helper ended and before the
-    /// master closes. `InUse`: another vr-ide still runs that helper, so it was left in place.
+    /// login); the clean-up of a removed connection ([`super::forget::cleanup`]) calls it after
+    /// the place's helper ended and before the master closes. `InUse`: another vr-ide still
+    /// runs that helper, so it was left in place.
     fn uninstall(&self, link: &Link, dir: &InstallDir) -> Result<Uninstalled, ConnectError>;
     /// What the reconnect supervisor of a remote window runs after a drop: the same endpoint,
     /// master and options as the connect the user started (SEC-R17, SEC-R25). `None`: no
@@ -104,11 +103,7 @@ impl Backend for SshBackend {
             req.runtime_dir.as_deref(),
             user.control_path,
         )?;
-        Ok(Link {
-            ep,
-            cm,
-            forward_agent: user.forward_agent,
-        })
+        Ok(Link { ep, cm })
     }
 
     fn master_alive(&self, link: &Link) -> bool {
@@ -202,7 +197,8 @@ pub struct Request {
     pub target: String,
     /// The server folders to open.
     pub folders: Vec<PathBuf>,
-    /// `remote.install_dir` (vr-config validates it too; it is checked again here).
+    /// `remote.install_dir` (vr-config validates it too; the connect path must check it again
+    /// before use, SEC-R1).
     pub install_dir: String,
     pub helper: HelperSource,
     pub state_dir: PathBuf,
@@ -242,10 +238,8 @@ pub struct Connected {
     pub remote: Remote,
     /// The server folders the new place opens.
     pub folders: Vec<PathBuf>,
-    /// The user confirmed starting the helper as root.
-    pub root: bool,
-    /// The options of this connect, for the reconnects after a drop (the same install folder,
-    /// helper source and root answer).
+    /// The options of this connect, for the reconnects after a drop (the same install folder
+    /// and helper source).
     pub reconnect: ConnectOptions,
 }
 
@@ -254,7 +248,6 @@ impl std::fmt::Debug for Connected {
         f.debug_struct("Connected")
             .field("target", &self.target)
             .field("folders", &self.folders)
-            .field("root", &self.root)
             .finish_non_exhaustive()
     }
 }

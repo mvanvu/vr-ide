@@ -59,7 +59,8 @@ fn remote_app_after(root: &Path, before: impl FnOnce(&mut App)) -> (App, Server)
     }
     let kept = app.terminal.tabs.len();
     crate::app_tests::ssh_place(&mut app, "devbox", remote.clone(), fs.clone(), roots);
-    // The place's own SSH tab is not one of the cases' tabs; the tabs `before` made stay.
+    // The server tab the place opens with is not one of the cases' tabs; the tabs `before`
+    // made stay.
     while app.terminal.tabs.len() > kept {
         term::close_tab(&mut app, kept);
     }
@@ -804,7 +805,7 @@ fn remote_terminal_spawn_cwd_per_place() {
     std::fs::write(&doc, "local\n").unwrap();
     app.open_path(&doc).unwrap();
     assert_eq!(app.views[app.active].place, PlaceId::LOCAL);
-    // From the SSH tab: the place's own first folder, not the local document's folder.
+    // From the place's server tab: its own first folder, not the local document's folder.
     new_tab_from(&mut app, Focus::Terminal, PlaceId::LOCAL);
     assert_eq!(tab(&app).place(), id);
     assert_eq!(tab(&app).cwd.as_deref(), Some(first.as_path()));

@@ -779,7 +779,7 @@ err_not_writable = "the remote folder {dir} cannot be written (read-only or no p
 err_no_space = "no space left on the remote host for the helper in {dir}"
 err_no_hasher = "the remote host has no sha256sum, shasum or openssl to check the helper; nothing was run"
 err_hash_mismatch = "the helper copied to the remote host did not match its checksum and was removed"
-err_root_refused = "the remote account is root: confirm to start the remote helper as root"
+err_root_refused = "the remote account is root: the remote helper was not started as root"
 err_elevated = "the remote helper refused to start with raised privileges"
 err_worker = "the folder check stopped unexpectedly"
 err_place = "this window could not become an SSH workspace"
@@ -822,7 +822,7 @@ flag_changed = "[changed on server]"
 flag_deleted = "[deleted on server]"
 
 [rleave]
-failed_retry = "{target}: {reason}; run SSH: Retry Connection to try again"
+failed_retry = "{target}: {reason}; press Enter on its header to try again"
 not_same_server_title = "Not the Same Server"
 not_same_server = "The reconnect to {target} reached another server than at the connect, so nothing was sent: no save, no file check, no terminal. Your tabs and unsaved text stay here. Disconnect closes this SSH workspace (unsaved files are asked about first)."
 not_same_folder_title = "Not the Same Folder"
@@ -954,7 +954,7 @@ all_data = "These may hold data (not checked by default, {size}):"
 all_remove = "Remove all"
 all_regenerable = "Only the regenerable ones"
 
-# S15: Forget SSH target (D126, AC-S7; own section, keep other tasks' keys out).
+# The clean-up of a removed connection: recovery copies and the helper (own section, keep other tasks' keys out).
 [rforget]
 recovery_done_one = "{target}: {n} recovery copy deleted"
 recovery_done_many = "{target}: {n} recovery copies deleted"

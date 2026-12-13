@@ -151,8 +151,8 @@ pub(crate) fn apply(app: &mut App, id: PlaceId, ev: RemoteEvent) {
                 say(app, id, NoticeLevel::Warning, text);
             }
         }
-        // The server needs a new login: no login tab opens; the place goes offline
-        // in its section with one notice, its documents and held saves kept.
+        // The server needs a new login: no tab opens; the place goes offline in
+        // its section with one notice, its documents and held saves kept.
         RemoteEvent::StateChanged(LinkState::LoginNeeded) => {
             set_down(app, id, true);
             let text = app.tf("rlife.login_needed", &[("target", &target)]);
@@ -710,9 +710,10 @@ pub fn disconnect_place(app: &mut App, id: PlaceId) {
     }
 }
 
-/// [`disconnect_place`] for Forget SSH target: the same close of the place, its helper removed
-/// over its link after it ended (`then`), and no notice of its own (the forget says what it
-/// did). `false`: the place was not in the window.
+/// [`disconnect_place`] for the clean-up of a removed connection ([`super::forget::cleanup`]):
+/// the same close of the place, its helper removed over its link after it ended (`then`), and
+/// no notice of its own (the clean-up says what it did). `false`: the place was not in the
+/// window.
 pub(crate) fn disconnect_place_then(
     app: &mut App,
     id: PlaceId,

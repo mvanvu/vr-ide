@@ -774,7 +774,7 @@ err_not_writable = "không ghi được vào thư mục {dir} trên máy chủ (
 err_no_space = "máy chủ hết chỗ trống cho trình trợ giúp trong {dir}"
 err_no_hasher = "máy chủ không có sha256sum, shasum hay openssl để kiểm tra trình trợ giúp; chưa chạy gì"
 err_hash_mismatch = "trình trợ giúp chép lên máy chủ không khớp mã kiểm tra và đã bị xóa"
-err_root_refused = "tài khoản trên máy chủ là root: xác nhận để chạy trình trợ giúp bằng root"
+err_root_refused = "tài khoản trên máy chủ là root: trình trợ giúp không được chạy bằng root"
 err_elevated = "trình trợ giúp từ chối khởi động với quyền được nâng"
 err_worker = "việc kiểm tra thư mục đã dừng bất ngờ"
 err_place = "cửa sổ này không thể trở thành không gian làm việc SSH"
@@ -817,7 +817,7 @@ flag_changed = "[đã đổi trên máy chủ]"
 flag_deleted = "[đã xóa trên máy chủ]"
 
 [rleave]
-failed_retry = "{target}: {reason}; chạy SSH: Thử kết nối lại để thử lại"
+failed_retry = "{target}: {reason}; nhấn Enter trên dòng tiêu đề của nó để thử lại"
 not_same_server_title = "Không phải cùng máy chủ"
 not_same_server = "Lần kết nối lại tới {target} đã tới một máy chủ khác lúc kết nối nên không gửi gì cả: không lưu, không kiểm tra tệp, không mở terminal. Các thẻ và chữ chưa lưu vẫn ở đây. Ngắt kết nối sẽ đóng không gian làm việc SSH này (sẽ hỏi về các tệp chưa lưu trước)."
 not_same_folder_title = "Không phải cùng thư mục"
@@ -949,7 +949,7 @@ all_data = "Các mục sau có thể chứa dữ liệu (mặc định không ch
 all_remove = "Xoá tất cả"
 all_regenerable = "Chỉ các mục tạo lại được"
 
-# S15: Forget SSH target (D126, AC-S7; own section, keep other tasks' keys out).
+# The clean-up of a removed connection: recovery copies and the helper (own section, keep other tasks' keys out).
 [rforget]
 recovery_done_one = "{target}: đã xoá {n} bản khôi phục"
 recovery_done_many = "{target}: đã xoá {n} bản khôi phục"
