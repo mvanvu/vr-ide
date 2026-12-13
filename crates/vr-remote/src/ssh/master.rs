@@ -422,6 +422,7 @@ pub fn master_argv(
             }
             v.push("-i".into());
             v.push(file.into());
+            argv::opt(&mut v, "IdentitiesOnly=yes");
             argv::opt(&mut v, "PasswordAuthentication=no");
             argv::opt(&mut v, "KbdInteractiveAuthentication=no");
         }

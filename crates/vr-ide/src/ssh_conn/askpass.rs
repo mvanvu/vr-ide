@@ -127,34 +127,23 @@ pub(crate) fn same_token(a: &Token, b: &Token) -> bool {
     std::hint::black_box(diff) == 0
 }
 
-/// The names `ssh -G -N` resolved for a saved connection. ssh builds its prompts from these, so
-/// a prompt is matched against them; nothing in a prompt is ever taken as a name.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct GHost {
-    /// `user`.
-    pub user: String,
-    /// `hostname`.
-    pub hostname: String,
-    /// `hostkeyalias`, when set.
-    pub host_key_alias: Option<String>,
-    /// `port`.
-    pub port: u16,
+/// The names `ssh -G -N` resolved for a saved connection (the master's config read). ssh builds
+/// its prompts from these, so a prompt is matched against them; nothing in a prompt is ever
+/// taken as a name.
+pub type GHost = vr_remote::ssh::master::SshNames;
+
+/// The host in ssh's password and keyboard-interactive prompts.
+fn prompt_host(g_host: &GHost) -> &str {
+    g_host.host_key_alias.as_deref().unwrap_or(&g_host.hostname)
 }
 
-impl GHost {
-    /// The host in ssh's password and keyboard-interactive prompts.
-    fn prompt_host(&self) -> &str {
-        self.host_key_alias.as_deref().unwrap_or(&self.hostname)
-    }
-
-    /// The host in ssh's unknown-host-key question: the alias as set, else the hostname, as
-    /// `[hostname]:port` for a port other than 22.
-    fn host_key_name(&self) -> String {
-        match &self.host_key_alias {
-            Some(alias) => alias.clone(),
-            None if self.port == 22 => self.hostname.clone(),
-            None => format!("[{}]:{}", self.hostname, self.port),
-        }
+/// The name ssh stores and looks up the host key under, as its unknown-host-key question shows
+/// it: the alias as set, else the hostname, as `[hostname]:port` for a port other than 22.
+pub(crate) fn host_key_name(g_host: &GHost) -> String {
+    match &g_host.host_key_alias {
+        Some(alias) => alias.clone(),
+        None if g_host.port == 22 => g_host.hostname.clone(),
+        None => format!("[{}]:{}", g_host.hostname, g_host.port),
     }
 }
 
@@ -203,7 +192,7 @@ const SHA256_LEN: usize = 43;
 /// the unknown-host-key question naming the entry's host and port. Everything else is
 /// [`PromptClass::Other`].
 pub fn classify(prompt: &str, entry: &SavedConnection, g_host: &GHost) -> PromptClass {
-    let (user, host) = (g_host.user.as_str(), g_host.prompt_host());
+    let (user, host) = (g_host.user.as_str(), prompt_host(g_host));
     let names_ok =
         !user.is_empty() && !host.is_empty() && entry.user.as_deref().is_none_or(|u| u == user);
     if names_ok
@@ -246,7 +235,7 @@ fn host_key_question(prompt: &str, entry: &SavedConnection, g_host: &GHost) -> O
         .strip_prefix("The authenticity of host '")?
         .strip_suffix("' can't be established.")?;
     let address = quoted
-        .strip_prefix(g_host.host_key_name().as_str())?
+        .strip_prefix(host_key_name(g_host).as_str())?
         .strip_prefix(" (")?
         .strip_suffix(')')?;
     if !is_host_address(address) {

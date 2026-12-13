@@ -262,7 +262,7 @@ fn master_argv_per_auth_kind_and_ssh_version() {
         (MasterAuth::Password, vec![]),
         (
             MasterAuth::Key(KEY.into()),
-            [words(&["-i", KEY]), off.clone()].concat(),
+            [words(&["-i", KEY, "-o", "IdentitiesOnly=yes"]), off.clone()].concat(),
         ),
         (MasterAuth::Default, off.clone()),
     ];
@@ -292,6 +292,31 @@ fn master_argv_per_auth_kind_and_ssh_version() {
                 assert!(!got.iter().any(|w| w == "StrictHostKeyChecking=no"));
             }
         }
+    }
+}
+
+#[test]
+fn master_argv_offers_only_the_saved_key_on_a_key_login() {
+    let r = Rig::new();
+    let (ep, cm) = (r.ep(), r.cm());
+    for auth in [
+        MasterAuth::Key(KEY.into()),
+        MasterAuth::Password,
+        MasterAuth::Default,
+    ] {
+        let got =
+            master_argv(&cm, &ep, &r.spec(auth.clone()), v(9, 6), HostKeyCheck::Ask).expect("argv");
+        let only = got
+            .windows(2)
+            .filter(|w| w[0] == "-o" && w[1] == "IdentitiesOnly=yes")
+            .count();
+        let want = usize::from(matches!(auth, MasterAuth::Key(_)));
+        assert_eq!(only, want, "{auth:?} {got:?}");
+        assert!(
+            !got.iter()
+                .any(|w| w.to_string_lossy().starts_with("IdentitiesOnly=no")),
+            "{got:?}"
+        );
     }
 }
 

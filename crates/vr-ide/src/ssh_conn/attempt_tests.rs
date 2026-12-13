@@ -61,8 +61,10 @@ struct Rig {
     log: Log,
     /// Questions waiting for the next poll.
     inbox: Mutex<Vec<Question>>,
-    /// `(pid, attempt)` of each registration.
-    registered: Mutex<Vec<(i32, u64)>>,
+    /// `(pid, attempt, entry, names)` of each registration.
+    registered: Mutex<Vec<(i32, u64, SavedConnection, GHost)>>,
+    /// What the master's config read gives as ssh's names (default: [`names`]).
+    names: Mutex<Option<Result<GHost, SshNamesError>>>,
     /// What each `wait_up` returns, in order; it waits while the queue is empty.
     waits: Mutex<VecDeque<Result<(), MasterExit>>>,
     master_err: Mutex<Option<MasterError>>,
@@ -81,10 +83,10 @@ impl Rig {
         Arc::new(rig)
     }
 
-    fn ask(&self, attempt: u64, ask: Ask, tag: &str) {
+    fn ask(&self, attempt: u64, class: PromptClass, tag: &str) {
         self.inbox.lock().unwrap().push(Question {
             attempt,
-            ask,
+            class,
             reply: Box::new(FakeReply {
                 log: self.log.clone(),
                 tag: tag.into(),
@@ -101,7 +103,7 @@ impl Rig {
             .lock()
             .unwrap()
             .iter()
-            .map(|(_, a)| *a)
+            .map(|(_, a, _, _)| *a)
             .collect()
     }
 }
@@ -113,8 +115,12 @@ impl Questions for FakeQuestions {
         Vec::new()
     }
 
-    fn register(&mut self, pid: i32, attempt: u64) {
-        self.0.registered.lock().unwrap().push((pid, attempt));
+    fn register(&mut self, pid: i32, attempt: u64, entry: &SavedConnection, names: &GHost) {
+        self.0
+            .registered
+            .lock()
+            .unwrap()
+            .push((pid, attempt, entry.clone(), names.clone()));
     }
 
     fn poll(&mut self) -> Vec<Question> {
@@ -127,6 +133,15 @@ struct FakeMaster(Arc<Rig>);
 impl MasterHandle for FakeMaster {
     fn pid(&self) -> i32 {
         4242
+    }
+
+    fn names(&self) -> Result<GHost, SshNamesError> {
+        self.0
+            .names
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap_or_else(|| Ok(names()))
     }
 
     fn keeps_host_keys(&self) -> bool {
@@ -249,9 +264,21 @@ impl Backend for FakeBackend {
 struct World {
     app: App,
     rig: Arc<Rig>,
+    /// The backend the registry runs on; each running attempt's worker holds a clone.
+    backend: Arc<FakeBackend>,
     store: Arc<MemoryStore>,
     state: tempfile::TempDir,
     events: Vec<ConnEvent>,
+}
+
+/// ssh's names for [`entry`]: user `dev`, host name `box.example`, no alias, port 22.
+fn names() -> GHost {
+    GHost {
+        user: "dev".into(),
+        hostname: "box.example".into(),
+        host_key_alias: None,
+        port: 22,
+    }
 }
 
 fn entry(auth: AuthKind) -> SavedConnection {
@@ -280,12 +307,14 @@ impl World {
         let rig = Rig::new();
         let store = Arc::new(MemoryStore::new(StoreKind::SecretService));
         let reg = &mut app.ssh.registry;
-        reg.set_backend(Arc::new(FakeBackend(rig.clone())));
+        let backend = Arc::new(FakeBackend(rig.clone()));
+        reg.set_backend(backend.clone());
         reg.set_secret_store(store.clone());
         reg.set_entries(entries);
         World {
             app,
             rig,
+            backend,
             store,
             state,
             events: Vec::new(),
@@ -452,7 +481,7 @@ fn master_start_errors_map_to_their_failures() {
             },
         ),
         (MasterError::BadWord("x"), Fail::InvalidEntry),
-        (MasterError::Running, Fail::HelperFailed),
+        (MasterError::Running, Fail::HelperFailed { detail: None }),
     ];
     for (err, fail) in cases {
         let mut w = World::new(AuthKind::Default);
@@ -514,7 +543,7 @@ fn a_retry_gets_a_new_attempt_number_and_its_own_questions() {
     let dirs = w.rig.cm_dirs.lock().unwrap().clone();
     assert_eq!(dirs.len(), 2, "each attempt opens its own askpass channel");
     assert_ne!(dirs[0], dirs[1]);
-    w.rig.ask(first, Ask::Password, "old");
+    w.rig.ask(first, PromptClass::Password, "old");
     w.until("stale refusal", |w| has(&w.rig.log, "refuse:old"));
     assert!(
         !w.rig
@@ -542,6 +571,114 @@ fn each_askpass_channel_has_its_own_token() {
     let b = AskpassQuestions::start(d2.path()).unwrap();
     assert_eq!(token(&a).len(), token(&b).len());
     assert_ne!(token(&a), token(&b), "a new attempt never reuses a token");
+}
+
+#[test]
+fn the_master_is_registered_with_its_pid_entry_and_ssh_s_names() {
+    let mut w = World::new(AuthKind::Password);
+    let alias = GHost {
+        host_key_alias: Some("box-key".into()),
+        ..names()
+    };
+    *w.rig.names.lock().unwrap() = Some(Ok(alias.clone()));
+    let n = w.connect(Started::User);
+    let reg = w.rig.registered.lock().unwrap().clone();
+    assert_eq!(reg.len(), 1);
+    let (pid, attempt, e, got) = &reg[0];
+    assert_eq!(
+        (*pid, *attempt),
+        (4242, n),
+        "the master's own pid, this attempt"
+    );
+    assert_eq!(
+        *e,
+        entry(AuthKind::Password),
+        "the entry the master was started for"
+    );
+    assert_eq!(*got, alias, "ssh's names from the master's config read");
+    let id = w.id();
+    registry::stop(&mut w.app, id);
+    w.settle("stop");
+}
+
+#[test]
+fn askpass_questions_classify_against_the_registered_entry_and_names() {
+    use std::io::Write;
+    let dir = tempfile::tempdir().unwrap();
+    let mut q = AskpassQuestions::start(dir.path()).unwrap();
+    // The test process's parent stands in for the master: an in-process client is its child.
+    let parent = rustix::process::getppid().map_or(0, |p| p.as_raw_nonzero().get());
+    let e = entry(AuthKind::Password);
+    q.register(parent, 5, &e, &names());
+    let ask = |prompt: &str| {
+        let mut s = std::os::unix::net::UnixStream::connect(q.server.socket_path()).unwrap();
+        let token = q.token.hex();
+        write!(s, "{}\n{}\n{prompt}", askpass::WIRE_VERSION, token.as_str()).unwrap();
+        s.shutdown(std::net::Shutdown::Write).unwrap();
+        s
+    };
+    let _a = ask("dev@box.example's password: ");
+    let _b = ask("dev@other.example's password: ");
+    let _c = ask("Verification code: ");
+    let got: Vec<(u64, PromptClass)> = q.poll().into_iter().map(|x| (x.attempt, x.class)).collect();
+    assert_eq!(got.len(), 3, "{got:?}");
+    assert_eq!(
+        got.iter()
+            .filter(|(_, c)| *c == PromptClass::Password)
+            .count(),
+        1,
+        "only the prompt for the entry's own user and host is a password prompt: {got:?}"
+    );
+    assert!(
+        got.iter()
+            .all(|(a, c)| *a == 5 && (*c == PromptClass::Password || *c == PromptClass::Other))
+    );
+}
+
+#[test]
+fn without_ssh_s_names_the_attempt_ends_and_no_prompt_is_answered() {
+    for (err, key) in [
+        (SshNamesError::Missing("hostname"), "hostname"),
+        (SshNamesError::Malformed("hostkeyalias"), "hostkeyalias"),
+    ] {
+        let mut w = World::new(AuthKind::Password);
+        let e = entry(AuthKind::Password);
+        w.put_secret(SecretKind::Password, "pw", &e);
+        *w.rig.names.lock().unwrap() = Some(Err(err));
+        w.rig.ask(1, PromptClass::Password, "p");
+        let id = w.id();
+        registry::connect(&mut w.app, id, Started::User);
+        w.settle("failure");
+        let text = i18n::tf(w.app.lang(), "ssh_attempt.names", &[("key", &key)]);
+        assert_eq!(
+            w.state(),
+            ConnState::Failed {
+                fail: Fail::HelperFailed {
+                    detail: text_details(&text)
+                },
+                details: None
+            },
+            "{key}"
+        );
+        assert!(w.rig.attempts().is_empty(), "nothing is registered");
+        assert!(
+            !w.rig
+                .log
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|l| l.starts_with("secret:") || l.starts_with("confirm:")),
+            "no prompt is answered"
+        );
+        assert!(
+            !w.store.calls().iter().any(|(op, _, _)| *op == MemOp::Get),
+            "no secret is read from the keyring"
+        );
+        assert_eq!(count(&w.rig.log, "end"), 1, "the master is ended");
+        assert!(w.lock_free());
+        let dir = w.rig.cm_dirs.lock().unwrap()[0].clone();
+        assert!(!dir.exists(), "the control socket folder is removed");
+    }
 }
 
 #[test]
@@ -585,11 +722,11 @@ fn one_secret_per_attempt_and_only_to_the_expected_prompt() {
     let mut w = World::new(AuthKind::Password);
     w.put_secret(SecretKind::Password, "pw1", &e);
     let n = w.connect(Started::User);
-    w.rig.ask(n, Ask::Password, "p1");
+    w.rig.ask(n, PromptClass::Password, "p1");
     w.until("grant", |w| has(&w.rig.log, "secret:p1:pw1"));
-    w.rig.ask(n, Ask::Password, "p2");
-    w.rig.ask(n, Ask::Passphrase, "pp");
-    w.rig.ask(n + 100, Ask::Password, "stale");
+    w.rig.ask(n, PromptClass::Password, "p2");
+    w.rig.ask(n, PromptClass::Passphrase, "pp");
+    w.rig.ask(n + 100, PromptClass::Password, "stale");
     w.until("refusals", |w| {
         ["p2", "pp", "stale"]
             .iter()
@@ -614,8 +751,8 @@ fn default_sign_in_never_gets_a_secret() {
     let mut w = World::new(AuthKind::Default);
     w.put_secret(SecretKind::Password, "pw", &entry(AuthKind::Default));
     let n = w.connect(Started::User);
-    w.rig.ask(n, Ask::Password, "p");
-    w.rig.ask(n, Ask::Passphrase, "pp");
+    w.rig.ask(n, PromptClass::Password, "p");
+    w.rig.ask(n, PromptClass::Passphrase, "pp");
     w.until("refusals", |w| {
         has(&w.rig.log, "refuse:p") && has(&w.rig.log, "refuse:pp")
     });
@@ -629,10 +766,53 @@ fn default_sign_in_never_gets_a_secret() {
 }
 
 #[test]
+fn a_prompt_of_the_other_secret_kind_gets_nothing() {
+    for (auth, class, kind) in [
+        (
+            AuthKind::Key {
+                identity: PathBuf::from("/home/dev/.ssh/id_ed25519"),
+            },
+            PromptClass::Password,
+            SecretKind::Password,
+        ),
+        (
+            AuthKind::Password,
+            PromptClass::Passphrase,
+            SecretKind::Passphrase,
+        ),
+    ] {
+        let mut w = World::new(auth.clone());
+        w.put_secret(kind, "wrong-kind", &entry(auth));
+        let n = w.connect(Started::User);
+        w.rig.ask(n, class.clone(), "w");
+        w.until("refusal", |w| has(&w.rig.log, "refuse:w"));
+        assert!(
+            !w.store.calls().iter().any(|(op, _, _)| *op == MemOp::Get),
+            "{class:?}: the keyring is not read"
+        );
+        w.rig.wait_result(Err(MasterExit::AuthFailed));
+        w.settle("failure");
+        assert_eq!(
+            w.failed(),
+            Some(Fail::NeedsInput { jump: false }),
+            "{class:?}"
+        );
+        assert!(
+            !w.rig
+                .log
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|l| l.starts_with("secret:"))
+        );
+    }
+}
+
+#[test]
 fn an_unknown_prompt_is_refused_and_needs_input() {
     let mut w = World::new(AuthKind::Password);
     let n = w.connect(Started::User);
-    w.rig.ask(n, Ask::Other, "o");
+    w.rig.ask(n, PromptClass::Other, "o");
     w.until("refusal", |w| has(&w.rig.log, "refuse:o"));
     w.rig.wait_result(Err(MasterExit::AuthFailed));
     w.settle("failure");
@@ -645,9 +825,9 @@ fn an_otp_prompt_after_a_granted_password_needs_input() {
     let mut w = World::new(AuthKind::Password);
     w.put_secret(SecretKind::Password, "pw", &e);
     let n = w.connect(Started::User);
-    w.rig.ask(n, Ask::Password, "p");
+    w.rig.ask(n, PromptClass::Password, "p");
     w.until("grant", |w| has(&w.rig.log, "secret:p:pw"));
-    w.rig.ask(n, Ask::Other, "otp");
+    w.rig.ask(n, PromptClass::Other, "otp");
     w.until("refusal", |w| has(&w.rig.log, "refuse:otp"));
     w.rig.wait_result(Err(MasterExit::AuthFailed));
     w.settle("failure");
@@ -662,7 +842,7 @@ fn an_otp_prompt_after_a_granted_password_needs_input() {
 fn other_build_fails_with_the_restart_text() {
     let mut w = World::new(AuthKind::Password);
     let n = w.connect(Started::User);
-    w.rig.ask(n, Ask::OtherBuild, "ob");
+    w.rig.ask(n, PromptClass::OtherBuild, "ob");
     w.until("refusal", |w| has(&w.rig.log, "refuse:ob"));
     w.rig.wait_result(Err(MasterExit::AuthFailed));
     w.settle("failure");
@@ -670,8 +850,10 @@ fn other_build_fails_with_the_restart_text() {
     assert_eq!(
         w.state(),
         ConnState::Failed {
-            fail: Fail::HelperFailed,
-            details: Some(restart.to_string())
+            fail: Fail::HelperFailed {
+                detail: Some(restart.to_string())
+            },
+            details: None
         }
     );
 }
@@ -683,7 +865,7 @@ fn mismatched_keyring_secret_asks_the_user_or_stops_automation() {
     let mut w = World::new(AuthKind::Password);
     w.put_secret(SecretKind::Password, "old", &other);
     let n = w.connect(Started::User);
-    w.rig.ask(n, Ask::Password, "p");
+    w.rig.ask(n, PromptClass::Password, "p");
     w.until("ask", |w| w.asked_secret().is_some());
     assert_eq!(w.asked_secret(), Some(AskWhy::KeyringAfterMismatch));
     assert!(
@@ -704,7 +886,7 @@ fn mismatched_keyring_secret_asks_the_user_or_stops_automation() {
     let mut w = World::new(AuthKind::Password);
     w.put_secret(SecretKind::Password, "old", &other);
     let n = w.connect(Started::Automatic);
-    w.rig.ask(n, Ask::Password, "p");
+    w.rig.ask(n, PromptClass::Password, "p");
     w.until("refusal", |w| has(&w.rig.log, "refuse:p"));
     w.rig.wait_result(Err(MasterExit::AuthFailed));
     w.settle("failure");
@@ -721,14 +903,14 @@ fn locked_keyring_asks_the_user_or_stops_automation() {
     let mut w = World::new(AuthKind::Password);
     w.store.fail(MemOp::Get, Some(StoreError::Locked));
     let n = w.connect(Started::User);
-    w.rig.ask(n, Ask::Password, "p");
+    w.rig.ask(n, PromptClass::Password, "p");
     w.until("ask", |w| w.asked_secret().is_some());
     assert_eq!(w.asked_secret(), Some(AskWhy::Locked));
 
     let mut w = World::new(AuthKind::Password);
     w.store.fail(MemOp::Get, Some(StoreError::Locked));
     let n = w.connect(Started::Automatic);
-    w.rig.ask(n, Ask::Password, "p");
+    w.rig.ask(n, PromptClass::Password, "p");
     w.until("refusal", |w| has(&w.rig.log, "refuse:p"));
     w.rig.wait_result(Err(MasterExit::AuthFailed));
     w.settle("failure");
@@ -748,7 +930,7 @@ fn locked_keyring_asks_the_user_or_stops_automation() {
 fn typed_secret_is_stored_only_after_the_login_succeeded() {
     let mut w = World::new(AuthKind::Password);
     let n = w.connect(Started::User);
-    w.rig.ask(n, Ask::Password, "p");
+    w.rig.ask(n, PromptClass::Password, "p");
     w.until("ask", |w| w.asked_secret().is_some());
     assert_eq!(w.asked_secret(), Some(AskWhy::Session));
     let id = w.id();
@@ -768,7 +950,7 @@ fn typed_secret_is_stored_only_after_the_login_succeeded() {
 fn typed_secret_is_not_stored_after_a_failed_login() {
     let mut w = World::new(AuthKind::Password);
     let n = w.connect(Started::User);
-    w.rig.ask(n, Ask::Password, "p");
+    w.rig.ask(n, PromptClass::Password, "p");
     w.until("ask", |w| w.asked_secret().is_some());
     let id = w.id();
     registry::answer_secret(&mut w.app, id, n, Some(Secret::new(b"typed".to_vec())));
@@ -784,7 +966,7 @@ fn secret_the_keyring_refused_is_held_reused_and_dropped_on_rejection() {
     let mut w = World::new(AuthKind::Password);
     w.store.fail(MemOp::Set, Some(StoreError::Locked));
     let n = w.connect(Started::User);
-    w.rig.ask(n, Ask::Password, "p");
+    w.rig.ask(n, PromptClass::Password, "p");
     w.until("ask", |w| w.asked_secret().is_some());
     let id = w.id();
     registry::answer_secret(&mut w.app, id, n, Some(Secret::new(b"typed".to_vec())));
@@ -795,7 +977,7 @@ fn secret_the_keyring_refused_is_held_reused_and_dropped_on_rejection() {
     // The next attempt gets the held copy without reading the keyring.
     let gets_before = w.store.calls().len();
     let n = w.connect(Started::User);
-    w.rig.ask(n, Ask::Password, "p2");
+    w.rig.ask(n, PromptClass::Password, "p2");
     w.until("grant", |w| has(&w.rig.log, "secret:p2:typed"));
     assert_eq!(w.store.calls().len(), gets_before);
     w.rig.wait_result(Err(MasterExit::AuthFailed));
@@ -808,7 +990,7 @@ fn held_secret_is_not_given_after_the_entry_changed() {
     let mut w = World::new(AuthKind::Password);
     w.store.fail(MemOp::Set, Some(StoreError::Locked));
     let n = w.connect(Started::User);
-    w.rig.ask(n, Ask::Password, "p");
+    w.rig.ask(n, PromptClass::Password, "p");
     w.until("ask", |w| w.asked_secret().is_some());
     let id = w.id();
     registry::answer_secret(&mut w.app, id, n, Some(Secret::new(b"typed".to_vec())));
@@ -828,7 +1010,7 @@ fn host_key_question_one_at_a_time_and_accepted() {
     let mut w = World::new(AuthKind::Default);
     let n = w.connect(Started::User);
     let fp = format!("SHA256:{}", "A".repeat(43));
-    let ask = Ask::HostKey {
+    let ask = PromptClass::HostKey {
         key_type: "ED25519".into(),
         fingerprint: fp.clone(),
     };
@@ -856,7 +1038,7 @@ fn host_key_refused_by_the_user_ends_idle_with_a_notice() {
     let n = w.connect(Started::User);
     w.rig.ask(
         n,
-        Ask::HostKey {
+        PromptClass::HostKey {
             key_type: "ED25519".into(),
             fingerprint: "SHA256:x".into(),
         },
@@ -881,7 +1063,7 @@ fn host_key_question_times_out() {
     let n = w.connect(Started::User);
     w.rig.ask(
         n,
-        Ask::HostKey {
+        PromptClass::HostKey {
             key_type: "RSA".into(),
             fingerprint: "SHA256:x".into(),
         },
@@ -907,7 +1089,7 @@ fn automatic_connect_never_opens_a_host_key_dialog() {
     let n = w.connect(Started::Automatic);
     w.rig.ask(
         n,
-        Ask::HostKey {
+        PromptClass::HostKey {
             key_type: "ED25519".into(),
             fingerprint: "SHA256:x".into(),
         },
@@ -934,11 +1116,11 @@ fn host_key_question_after_a_secret_is_refused() {
     let mut w = World::new(AuthKind::Password);
     w.put_secret(SecretKind::Password, "pw", &e);
     let n = w.connect(Started::User);
-    w.rig.ask(n, Ask::Password, "p");
+    w.rig.ask(n, PromptClass::Password, "p");
     w.until("grant", |w| has(&w.rig.log, "secret:p:pw"));
     w.rig.ask(
         n,
-        Ask::HostKey {
+        PromptClass::HostKey {
             key_type: "ED25519".into(),
             fingerprint: "SHA256:x".into(),
         },
@@ -985,23 +1167,79 @@ fn details_are_one_sanitized_line_of_at_most_512_bytes() {
 }
 
 #[test]
-fn changed_key_hint_uses_only_a_valid_config_host() {
+fn changed_key_hint_names_the_host_as_ssh_stores_it() {
     let e = entry(AuthKind::Default);
+    let n = |alias: Option<&str>, hostname: &str, port: u16| GHost {
+        user: "dev".into(),
+        hostname: hostname.into(),
+        host_key_alias: alias.map(String::from),
+        port,
+    };
     assert_eq!(changed_key_hint(&e, None), "ssh-keygen -R box.example");
+    // The config's HostName, not the saved host (a Host alias of the config).
     assert_eq!(
-        changed_key_hint(&e, Some(("real.example", 2222))),
+        changed_key_hint(&e, Some(&n(None, "real.example", 22))),
+        "ssh-keygen -R real.example"
+    );
+    assert_eq!(
+        changed_key_hint(&e, Some(&n(None, "real.example", 2222))),
         "ssh-keygen -R '[real.example]:2222'"
     );
-    for bad in ["-oProxyCommand=x", "a\x1bb", "h;rm", "a b", ""] {
+    // ssh stores the key under a HostKeyAlias as it is, whatever the port.
+    for port in [22, 2222] {
         assert_eq!(
-            changed_key_hint(&e, Some((bad, 22))),
+            changed_key_hint(&e, Some(&n(Some("box-key"), "real.example", port))),
+            "ssh-keygen -R box-key",
+            "{port}"
+        );
+    }
+    assert_eq!(
+        changed_key_hint(&e, Some(&n(None, "::1", 22))),
+        "ssh-keygen -R ::1"
+    );
+    assert_eq!(
+        changed_key_hint(&e, Some(&n(None, "::1", 2222))),
+        "ssh-keygen -R '[::1]:2222'"
+    );
+    // A name that fails the host rules falls back to the saved host and port, never to
+    // another of ssh's names.
+    for bad in ["-oProxyCommand=x", "a\x1bb", "h;rm", "a b", "", "a'b"] {
+        assert_eq!(
+            changed_key_hint(&e, Some(&n(None, bad, 2222))),
             "ssh-keygen -R box.example",
-            "{bad:?}"
+            "hostname {bad:?}"
+        );
+        assert_eq!(
+            changed_key_hint(&e, Some(&n(Some(bad), "real.example", 22))),
+            "ssh-keygen -R box.example",
+            "alias {bad:?}"
         );
     }
     let mut v6 = e.clone();
     v6.host = "::1".into();
-    assert_eq!(changed_key_hint(&v6, None), "ssh-keygen -R '[::1]:22'");
+    assert_eq!(changed_key_hint(&v6, None), "ssh-keygen -R ::1");
+    v6.port = 2200;
+    assert_eq!(changed_key_hint(&v6, None), "ssh-keygen -R '[::1]:2200'");
+}
+
+#[test]
+fn a_changed_host_key_hint_uses_ssh_s_names_of_the_attempt() {
+    let mut w = World::new(AuthKind::Default);
+    *w.rig.names.lock().unwrap() = Some(Ok(GHost {
+        user: "dev".into(),
+        hostname: "10.0.0.5".into(),
+        host_key_alias: None,
+        port: 2222,
+    }));
+    w.connect(Started::User);
+    w.rig.wait_result(Err(MasterExit::HostKeyChanged));
+    w.settle("end");
+    assert_eq!(
+        w.failed(),
+        Some(Fail::HostKeyChanged {
+            hint: "ssh-keygen -R '[10.0.0.5]:2222'".into()
+        })
+    );
 }
 
 #[test]
@@ -1045,11 +1283,70 @@ fn a_refused_askpass_program_fails_before_ssh_runs() {
     assert_eq!(
         w.state(),
         ConnState::Failed {
-            fail: Fail::HelperFailed,
-            details: Some(restart.to_string())
+            fail: Fail::HelperFailed {
+                detail: Some(restart.to_string())
+            },
+            details: None
         }
     );
     assert!(!has(&w.rig.log, "plan"));
+}
+
+#[test]
+fn a_bad_install_dir_setting_starts_nothing() {
+    let mut w = World::new(AuthKind::Default);
+    w.app.settings.remote.install_dir = "/tmp/x".into();
+    let id = w.id();
+    registry::connect(&mut w.app, id, Started::User);
+    w.tick_at(Instant::now());
+    let lang = w.app.lang();
+    let text = crate::remote::connect::error_text(lang, &ConnectError::BadInstallDir);
+    assert_eq!(
+        w.state(),
+        ConnState::Failed {
+            fail: Fail::HelperFailed {
+                detail: text_details(&text)
+            },
+            details: None
+        }
+    );
+    assert!(!has(&w.rig.log, "plan"), "ssh is never planned");
+    assert!(!has(&w.rig.log, "spawn"), "no master is started");
+    assert!(w.rig.cm_dirs.lock().unwrap().is_empty());
+    assert!(w.lock_free(), "the lock is released");
+}
+
+#[test]
+fn server_and_helper_errors_carry_vr_ide_s_text_as_their_detail() {
+    let lang = crate::i18n::Lang::En;
+    let text = |e: &ConnectError| text_details(&crate::remote::connect::error_text(lang, e));
+    for (err, not_supported) in [
+        (ConnectError::NoHelperBuild, true),
+        (ConnectError::DownloadOff, false),
+    ] {
+        let mut w = World::new(AuthKind::Default);
+        let detail = text(&err);
+        assert!(detail.is_some());
+        *w.rig.helper.lock().unwrap() = Some(Err(err));
+        w.connect(Started::User);
+        w.rig.wait_result(Ok(()));
+        w.settle("helper failure");
+        let fail = if not_supported {
+            Fail::ServerNotSupported { detail }
+        } else {
+            Fail::HelperFailed { detail }
+        };
+        assert_eq!(
+            w.state(),
+            ConnState::Failed {
+                fail,
+                details: None
+            },
+            "ssh's output line stays empty: the text is vr-ide's own"
+        );
+        assert_eq!(count(&w.rig.log, "end"), 1);
+        assert!(w.lock_free());
+    }
 }
 
 #[test]
@@ -1068,6 +1365,7 @@ fn attempt_texts_exist_in_both_languages() {
         "ssh_attempt.too_many",
         "ssh_attempt.in_use",
         "ssh_attempt.testing",
+        "ssh_attempt.names",
     ];
     for k in keys {
         assert!(en.contains(&k), "en {k}");
@@ -1115,7 +1413,12 @@ fn a_folder_that_does_not_open_ends_helper_and_master() {
     w.connect(Started::User);
     w.rig.wait_result(Ok(()));
     w.settle("failure");
-    assert_eq!(w.failed(), Some(Fail::HelperFailed));
+    assert_eq!(
+        w.failed(),
+        Some(Fail::HelperFailed {
+            detail: Some("no such folder".into())
+        })
+    );
     assert_eq!(count(&w.rig.log, "end"), 1);
     assert!(w.lock_free());
 }
@@ -1136,7 +1439,7 @@ fn a_test_gives_the_typed_secret_first_and_ends_its_master() {
     registry::test(&mut w.app, 9, e, Some(Secret::new(b"form".to_vec())));
     w.until("registration", |w| !w.rig.attempts().is_empty());
     let n = w.rig.attempts()[0];
-    w.rig.ask(n, Ask::Password, "p");
+    w.rig.ask(n, PromptClass::Password, "p");
     w.until("grant", |w| has(&w.rig.log, "secret:p:form"));
     assert_eq!(w.store.calls().len(), calls_before, "keyring untouched");
     w.rig.wait_result(Ok(()));
@@ -1164,7 +1467,7 @@ fn a_test_never_deletes_a_mismatched_secret() {
     registry::test(&mut w.app, 9, e, None);
     w.until("registration", |w| !w.rig.attempts().is_empty());
     let n = w.rig.attempts()[0];
-    w.rig.ask(n, Ask::Password, "p");
+    w.rig.ask(n, PromptClass::Password, "p");
     w.until("ask", |w| w.asked_secret().is_some());
     assert!(w.store.holds(&w.id(), SecretKind::Password));
     assert!(
@@ -1272,7 +1575,10 @@ fn a_test_refused_at_the_connection_cap_ends_with_one_result() {
     w.tick_at(Instant::now());
     let too_many = text(&w, "ssh_attempt.too_many");
     assert_eq!(test_dones(&w), 1);
-    assert_eq!(test_done(&w), Some(&Err((Fail::HelperFailed, too_many))));
+    assert_eq!(
+        test_done(&w),
+        Some(&Err((Fail::HelperFailed { detail: too_many }, None)))
+    );
     assert!(w.events.contains(&ConnEvent::Notice(
         NoticeKind::TooManyConnections,
         new_form.id
@@ -1295,7 +1601,7 @@ fn a_test_whose_host_key_was_not_accepted_ends_with_one_result() {
         let n = w.rig.attempts()[0];
         w.rig.ask(
             n,
-            Ask::HostKey {
+            PromptClass::HostKey {
                 key_type: "ED25519".into(),
                 fingerprint: fp.clone(),
             },
@@ -1329,13 +1635,20 @@ fn a_stop_after_the_login_came_up_ends_the_master_and_opens_no_place() {
     *w.rig.helper.lock().unwrap() = Some(Ok(remote));
     w.connect(Started::User);
     w.rig.wait_result(Ok(()));
-    // No tick until the worker has sent Connected: the stop lands after it.
+    // No tick until the worker has sent Connected: the worker drops its clone of the backend
+    // only after its last message, so the stop lands after it.
     let end = Instant::now() + Duration::from_secs(5);
-    while !has(&w.rig.log, "root") {
-        assert!(Instant::now() < end, "timed out waiting for the folder");
+    while Arc::strong_count(&w.backend) > 2 {
+        assert!(
+            Instant::now() < end,
+            "timed out waiting for the worker's end"
+        );
         std::thread::sleep(Duration::from_millis(2));
     }
-    std::thread::sleep(Duration::from_millis(200));
+    assert!(
+        has(&w.rig.log, "root"),
+        "the worker reached the first folder"
+    );
     let id = w.id();
     registry::stop(&mut w.app, id);
     w.settle("stop");
@@ -1352,6 +1665,17 @@ const FAKE_SSH: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../vr-remote/tests/bin/fake-ssh"
 );
+
+/// Puts the fake ssh in `bin` as `ssh`, with an `ssh -G` answer that names the target as ssh
+/// resolves `dev@box.example`.
+fn link_fake_ssh(bin: &Path) {
+    std::os::unix::fs::symlink(FAKE_SSH, bin.join("ssh")).unwrap();
+    std::fs::write(
+        bin.join("ssh-g"),
+        "user dev\nhostname box.example\nport 22\ncontrolpath none\nforwardagent no\n",
+    )
+    .unwrap();
+}
 
 /// The real backend with the askpass program of the fake.
 struct RealButExe(PathBuf);
@@ -1412,7 +1736,7 @@ fn one_ssh_g_per_connect_through_the_real_backend() {
         std::fs::create_dir(d).unwrap();
         std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o700)).unwrap();
     }
-    symlink(FAKE_SSH, bin.join("ssh")).unwrap();
+    link_fake_ssh(&bin);
     symlink(FAKE_SSH, bin.join("askpass")).unwrap();
     let mut path = OsString::from(bin.as_os_str());
     path.push(":");
@@ -1464,14 +1788,14 @@ fn write_executable(path: &Path, contents: &str) {
 
 #[test]
 fn stop_during_the_real_login_reports_stopped() {
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt, symlink};
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     let root = tempfile::Builder::new().prefix("s-").tempdir().unwrap();
     let (bin, state) = (root.path().join("bin"), root.path().join("state"));
     for d in [&bin, &state] {
         std::fs::create_dir(d).unwrap();
         std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o700)).unwrap();
     }
-    symlink(FAKE_SSH, bin.join("ssh")).unwrap();
+    link_fake_ssh(&bin);
     // The askpass program reads its answer from a pipe nobody writes: the login waits for it
     // until the stop.
     write_executable(

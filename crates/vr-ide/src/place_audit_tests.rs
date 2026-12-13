@@ -231,6 +231,8 @@ const MARKED: &[(&str, &str, usize)] = &[
     ("remote/forget.rs", "local-state", 4),
     // S13c: the folders a place reconnects to on its own server.
     ("remote/mod.rs", "own-place", 1),
+    // A connect attempt's per-connection lock and its own control socket folder.
+    ("ssh_conn/attempt.rs", "local-state", 7),
     ("workspace.rs", "guarded", 5),
     // S13c: a workspace file and `/ws open`'s path read as a `LocalPath`.
     ("workspace.rs", "local", 3),

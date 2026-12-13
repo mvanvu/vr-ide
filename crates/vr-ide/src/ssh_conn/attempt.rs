@@ -23,9 +23,11 @@ use vr_remote::remote::Remote;
 use vr_remote::ssh::argv::{SshEndpoint, clean_path, find_ssh};
 use vr_remote::ssh::control::ControlMaster;
 use vr_remote::ssh::install::{self, ConnectOptions};
-use vr_remote::ssh::master::{self, Master, MasterError, MasterExit, MasterSpec};
+use vr_remote::ssh::master::{self, Master, MasterError, MasterExit, MasterSpec, SshNamesError};
 
-use super::askpass::{self, Asked, AskpassServer, ExeProblem, ExeRefused, Replier, Token};
+use super::askpass::{
+    self, AskpassServer, ExeProblem, ExeRefused, GHost, PromptClass, Replier, Token,
+};
 use super::model::{ConnId, Fail, Rejected, SavedConnection, Secret};
 use crate::i18n::{self, Lang};
 use crate::remote::connect::{Link, PlanRequest};
@@ -39,31 +41,6 @@ pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 pub const UP_DEADLINE: Duration = Duration::from_secs(300);
 /// The folder of the per-connection lock files, under vr-ide's state folder.
 pub const LOCK_DIR: &str = "ssh-locks";
-
-/// What the master asks through askpass, as the attempt machine reads it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Ask {
-    Password,
-    Passphrase,
-    HostKey {
-        key_type: String,
-        fingerprint: String,
-    },
-    /// Any other prompt: never answered with a secret.
-    Other,
-    /// A different vr-ide build asked: the attempt fails with a "restart vr-ide" message.
-    OtherBuild,
-}
-
-/// How an askpass prompt read as text is classified. Every text prompt is [`Ask::Other`] (refused)
-/// until the prompt classifier of the askpass module is in place; this is the one place to map
-/// it.
-pub fn ask_of(asked: &Asked) -> Ask {
-    match asked {
-        Asked::OtherBuild => Ask::OtherBuild,
-        Asked::Text(_) => Ask::Other,
-    }
-}
 
 /// The answer channel of one question: each method answers once.
 pub trait Reply: Send {
@@ -86,10 +63,11 @@ impl Reply for Replier {
     }
 }
 
-/// One question of the master of attempt `attempt`.
+/// One question of the master of attempt `attempt`, classified against the attempt's entry and
+/// ssh's names for it ([`askpass::classify`]).
 pub struct Question {
     pub attempt: u64,
-    pub ask: Ask,
+    pub class: PromptClass,
     pub reply: Box<dyn Reply>,
 }
 
@@ -97,7 +75,7 @@ impl std::fmt::Debug for Question {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Question")
             .field("attempt", &self.attempt)
-            .field("ask", &self.ask)
+            .field("class", &self.class)
             .finish_non_exhaustive()
     }
 }
@@ -106,8 +84,10 @@ impl std::fmt::Debug for Question {
 pub trait Questions: Send {
     /// The variables the master gets to reach this server with `exe` as its askpass program.
     fn master_env(&self, exe: &Path) -> Vec<(OsString, OsString)>;
-    /// Admits the askpass children of master `pid` for `attempt`.
-    fn register(&mut self, pid: i32, attempt: u64);
+    /// Admits the askpass children of master `pid` for `attempt`; their prompts are classified
+    /// against `entry` (the one the master was started for) and `names`, ssh's own names for
+    /// it from the master's config read.
+    fn register(&mut self, pid: i32, attempt: u64, entry: &SavedConnection, names: &GHost);
     /// The questions that arrived since the last call.
     fn poll(&mut self) -> Vec<Question>;
 }
@@ -132,8 +112,9 @@ impl Questions for AskpassQuestions {
         self.server.master_env(exe, &self.token)
     }
 
-    fn register(&mut self, pid: i32, attempt: u64) {
-        self.server.register(&self.token, pid, attempt);
+    fn register(&mut self, pid: i32, attempt: u64, entry: &SavedConnection, names: &GHost) {
+        self.server
+            .register(&self.token, pid, attempt, entry, names);
     }
 
     fn poll(&mut self) -> Vec<Question> {
@@ -142,7 +123,7 @@ impl Questions for AskpassQuestions {
             .into_iter()
             .map(|p| Question {
                 attempt: p.attempt,
-                ask: ask_of(&p.asked),
+                class: p.class,
                 reply: Box::new(p.reply),
             })
             .collect()
@@ -152,6 +133,9 @@ impl Questions for AskpassQuestions {
 /// A started headless master.
 pub trait MasterHandle: Send {
     fn pid(&self) -> i32;
+    /// The user, host name, host key alias and port ssh resolved for the target in the
+    /// master's one config read.
+    fn names(&self) -> Result<GHost, SshNamesError>;
     /// The config keeps host keys: its first `userknownhostsfile` is not `/dev/null`.
     fn keeps_host_keys(&self) -> bool;
     /// The config forwards the agent.
@@ -174,6 +158,10 @@ pub trait MasterHandle: Send {
 impl MasterHandle for Master {
     fn pid(&self) -> i32 {
         Master::pid(self)
+    }
+
+    fn names(&self) -> Result<GHost, SshNamesError> {
+        self.config().names.clone()
     }
 
     fn keeps_host_keys(&self) -> bool {
@@ -337,6 +325,8 @@ pub enum Ended {
     Plan(ConnectError),
     Askpass(io::Error),
     Master(MasterError),
+    /// ssh's config read gave no usable names for the target: no prompt could be matched.
+    Names(SshNamesError),
     /// The master ended before it was up; `tail` is its last stderr bytes.
     Exit {
         exit: MasterExit,
@@ -356,9 +346,11 @@ pub enum Msg {
     },
     /// The askpass server listens; it is the registry's from now on.
     Questions(Box<dyn Questions>),
+    /// The master runs; `names` are ssh's own names for the target from its config read.
     Spawned {
         pid: i32,
         keeps_host_keys: bool,
+        names: GHost,
     },
     /// The login succeeded.
     Up,
@@ -436,10 +428,24 @@ pub fn run(
         Err(MasterError::Cancelled) => return send(Msg::Stopped),
         Err(e) => return send(Msg::Failed(Ended::Master(e))),
     };
+    // Without ssh's own names no prompt can be matched: end here rather than let every prompt
+    // be closed unanswered and read as a rejected login.
+    let names = match master.names() {
+        Ok(names) => names,
+        Err(e) => {
+            master.end(&link);
+            return send(if stopped() {
+                Msg::Stopped
+            } else {
+                Msg::Failed(Ended::Names(e))
+            });
+        }
+    };
     link.forward_agent = master.forward_agent();
     send(Msg::Spawned {
         pid: master.pid(),
         keeps_host_keys: master.keeps_host_keys(),
+        names,
     });
     if let Err(exit) = master.wait_up(&link, UP_DEADLINE, cancel) {
         // A stop makes wait_up give up with `Other(None)`: read the flag before the result.
@@ -560,16 +566,22 @@ pub fn details(raw: &[u8]) -> Option<String> {
     Some(clean[from..].trim_start().to_string())
 }
 
-/// The command that removes the old key of `entry` from known_hosts. `config`: the host and port
-/// `ssh -G` resolved, used only when the host passes the target validator's host rules;
-/// otherwise the saved host and port.
-pub fn changed_key_hint(entry: &SavedConnection, config: Option<(&str, u16)>) -> String {
+/// The command that removes the old key of `entry` from known_hosts, naming the host the way ssh
+/// stores it: from `names` (ssh's own, from the master's config read) the host key alias as
+/// set, else the host name, as `[host]:port` when the port is not 22. Each name must pass the
+/// target validator's host rules; without names, or when the name fails them, the saved host
+/// and port are used.
+pub fn changed_key_hint(entry: &SavedConnection, names: Option<&GHost>) -> String {
     let valid = |h: &str| crate::ssh::host_name_ok(h) || crate::ssh::v6_ok(h);
-    let (host, port) = match config {
-        Some((h, p)) if valid(h) => (h.to_string(), p),
-        _ => (entry.host.clone(), entry.port),
+    let (host, port) = match names {
+        Some(n) => match &n.host_key_alias {
+            Some(alias) if valid(alias) => return format!("ssh-keygen -R {alias}"),
+            None if valid(&n.hostname) => (n.hostname.as_str(), n.port),
+            _ => (entry.host.as_str(), entry.port),
+        },
+        None => (entry.host.as_str(), entry.port),
     };
-    if port == 22 && !host.contains(':') {
+    if port == 22 {
         format!("ssh-keygen -R {host}")
     } else {
         format!("ssh-keygen -R '[{host}]:{port}'")
@@ -606,26 +618,45 @@ pub fn text_details(text: &str) -> Option<String> {
     details(text.as_bytes())
 }
 
+/// [`Fail::HelperFailed`] with vr-ide's own `text` as its detail.
+pub fn helper_failed(text: &str) -> Fail {
+    Fail::HelperFailed {
+        detail: text_details(text),
+    }
+}
+
+/// The detail of a config read without usable names: the `ssh -G` key only, never the value ssh
+/// printed.
+fn names_text(lang: Lang, e: &SshNamesError) -> String {
+    let (SshNamesError::Missing(key) | SshNamesError::Malformed(key)) = e;
+    i18n::tf(lang, "ssh_attempt.names", &[("key", key)])
+}
+
 /// The failure of a worker run that ended in `ended`, before any question changed it.
-/// `rejected`: which answer ssh rejected on an authentication failure.
+/// `rejected`: which answer ssh rejected on an authentication failure; `names`: ssh's names
+/// for the target once the master read its config. vr-ide's own texts go in the failure's
+/// detail, ssh's output in the second value.
 pub fn fail_of(
     lang: Lang,
     ended: &Ended,
     entry: &SavedConnection,
     rejected: Rejected,
+    names: Option<&GHost>,
 ) -> (Fail, Option<String>) {
     use ConnectError as C;
+    let no_detail = Fail::HelperFailed { detail: None };
     match ended {
-        Ended::Exe(e) => (Fail::HelperFailed, text_details(&exe_refusal(lang, e))),
+        Ended::Exe(e) => (helper_failed(&exe_refusal(lang, e)), None),
         Ended::Plan(C::NoSsh) => (Fail::SshTooOld { version: None }, None),
         Ended::Plan(e) => (
-            Fail::HelperFailed,
-            text_details(&crate::remote::connect::error_text(lang, e)),
+            helper_failed(&crate::remote::connect::error_text(lang, e)),
+            None,
         ),
         Ended::Askpass(_) => (
-            Fail::HelperFailed,
-            text_details(i18n::t(lang, "ssh_attempt.askpass_failed")),
+            helper_failed(i18n::t(lang, "ssh_attempt.askpass_failed")),
+            None,
         ),
+        Ended::Names(e) => (helper_failed(&names_text(lang, e)), None),
         Ended::Master(e) => match e {
             MasterError::NoSsh => (Fail::SshTooOld { version: None }, None),
             MasterError::TooOld { version } => (
@@ -636,16 +667,14 @@ pub fn fail_of(
             ),
             MasterError::Config { tail, .. } => (Fail::Unreachable, details(tail.as_bytes())),
             MasterError::NotOwned | MasterError::BadWord(_) => (Fail::InvalidEntry, None),
-            MasterError::Running | MasterError::Spawn | MasterError::Cancelled => {
-                (Fail::HelperFailed, None)
-            }
+            MasterError::Running | MasterError::Spawn | MasterError::Cancelled => (no_detail, None),
         },
         Ended::Exit { exit, tail } => {
             let d = details(tail);
             match exit {
                 MasterExit::HostKeyChanged => (
                     Fail::HostKeyChanged {
-                        hint: changed_key_hint(entry, None),
+                        hint: changed_key_hint(entry, names),
                     },
                     d,
                 ),
@@ -654,25 +683,29 @@ pub fn fail_of(
                 MasterExit::Refused | MasterExit::Timeout | MasterExit::Other(_) => {
                     (Fail::Unreachable, d)
                 }
-                MasterExit::ForkedAway => (Fail::HelperFailed, d),
+                MasterExit::ForkedAway => (no_detail, d),
             }
         }
         Ended::Helper(e) => {
-            let fail = match e {
+            let text = crate::remote::connect::error_text(lang, e);
+            match e {
                 C::Unsupported { .. }
                 | C::NoHelperBuild
                 | C::NoExec { .. }
                 | C::Proto { .. }
-                | C::Protocol(_) => Fail::ServerNotSupported,
-                C::MasterGone | C::Timeout(_) | C::Ssh { .. } => Fail::Offline,
-                _ => Fail::HelperFailed,
-            };
-            (
-                fail,
-                text_details(&crate::remote::connect::error_text(lang, e)),
-            )
+                | C::Protocol(_) => (
+                    Fail::ServerNotSupported {
+                        detail: text_details(&text),
+                    },
+                    None,
+                ),
+                C::MasterGone | C::Timeout(_) | C::Ssh { .. } => {
+                    (Fail::Offline, text_details(&text))
+                }
+                _ => (helper_failed(&text), None),
+            }
         }
-        Ended::Folder(why) => (Fail::HelperFailed, text_details(why)),
+        Ended::Folder(why) => (helper_failed(why), None),
     }
 }
 

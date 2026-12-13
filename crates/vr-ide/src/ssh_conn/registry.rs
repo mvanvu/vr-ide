@@ -19,8 +19,9 @@ use vr_remote::error::Step;
 use vr_remote::fs::RemoteFs;
 use vr_remote::ssh::master::{MasterAuth, MasterExit};
 
+use super::askpass::{Decision, GHost, Grants, Refusal};
 use super::attempt::{
-    self, Ask, Backend, Ended, IdLock, Job, MasterBackend, MasterHandle, Msg, Question, Questions,
+    self, Backend, Ended, IdLock, Job, MasterBackend, MasterHandle, Msg, Question, Questions,
     Reached, Reply,
 };
 use super::model::{
@@ -192,6 +193,10 @@ struct Attempt {
     cm_dir: Option<PathBuf>,
     questions: Option<Box<dyn Questions>>,
     registered: bool,
+    /// The grant policy of this attempt (SEC-S2-16, SEC-S2-17, SEC-S2-19).
+    grants: Grants,
+    /// ssh's own names for the target, once the master read its config.
+    names: Option<GHost>,
     /// The secret given to this attempt's master (at most one).
     granted: Option<SecretKind>,
     /// A copy of the secret the user typed, stored once the login succeeds.
@@ -199,7 +204,6 @@ struct Attempt {
     /// A test's secret from the form, given first.
     given: Option<Secret>,
     host_key: Option<(Box<dyn Reply>, Instant)>,
-    host_key_asked: bool,
     host_key_end: Option<HostKeyEnd>,
     secret_wait: Option<(SecretKind, Box<dyn Reply>)>,
     keyring: Option<Receiver<KeyAnswer>>,
@@ -475,12 +479,14 @@ fn step(a: &mut Attempt, ctx: &mut Ctx<'_>, now: Instant) -> Option<Done> {
             Ok(Msg::Spawned {
                 pid,
                 keeps_host_keys,
+                names,
             }) => {
                 a.keeps_host_keys = keeps_host_keys;
                 if let Some(q) = a.questions.as_mut() {
-                    q.register(pid, a.n);
+                    q.register(pid, a.n, ctx.entry, &names);
                     a.registered = true;
                 }
+                a.names = Some(names);
             }
             Ok(Msg::Up) => on_up(a, ctx),
             Ok(Msg::Connected(r)) => return Some(Done::Connected(r)),
@@ -603,65 +609,63 @@ fn give(a: &mut Attempt, ctx: &mut Ctx<'_>, kind: SecretKind, reply: Box<dyn Rep
     ctx.busy(Busy::Connecting);
 }
 
-/// The policy of one question of the master.
+/// One question of the master: the attempt's [`Grants`] decide, this turns the decision into an
+/// answer, a dialog or the failure the attempt shows.
 fn on_question(a: &mut Attempt, ctx: &mut Ctx<'_>, q: Question, now: Instant) {
     if q.attempt != a.n {
         let _ = q.reply.refuse();
         return;
     }
-    match q.ask {
-        Ask::OtherBuild => {
-            let _ = q.reply.refuse();
-            let text = i18n::t(ctx.lang, "ssh_attempt.restart");
-            a.set_verdict(Fail::HelperFailed, attempt::text_details(text));
-        }
-        Ask::Other => {
-            // A prompt the IDE cannot answer (a one-time code after the password, a menu):
-            // the attempt needs the user's terminal, also after a granted secret.
-            let _ = q.reply.refuse();
-            a.set_verdict(Fail::NeedsInput { jump: false }, None);
-        }
-        Ask::HostKey {
+    let why = match a.grants.decide(&q.class) {
+        Decision::Secret(kind) => return on_secret_question(a, ctx, kind, q.reply),
+        Decision::AskHostKey {
             key_type,
             fingerprint,
         } => {
-            if a.granted.is_some() || a.host_key.is_some() || a.host_key_asked {
-                let _ = q.reply.refuse();
-                a.set_verdict(Fail::HostKeyCheckFailed, None);
-            } else if a.started == Started::Automatic {
-                let _ = q.reply.refuse();
-                a.set_verdict(Fail::HostKeyUnknown, None);
-            } else {
-                a.host_key = Some((q.reply, now));
-                a.host_key_asked = true;
-                ctx.busy(Busy::HostKey);
-                ctx.events.push(ConnEvent::AskHostKey {
-                    id: ctx.entry.id,
-                    attempt: a.n,
-                    key_type,
-                    fingerprint,
-                });
+            a.host_key = Some((q.reply, now));
+            ctx.busy(Busy::HostKey);
+            ctx.events.push(ConnEvent::AskHostKey {
+                id: ctx.entry.id,
+                attempt: a.n,
+                key_type,
+                fingerprint,
+            });
+            return;
+        }
+        Decision::Refuse(why) => why,
+    };
+    let _ = q.reply.refuse();
+    match why {
+        Refusal::OtherBuild => {
+            let text = i18n::t(ctx.lang, "ssh_attempt.restart");
+            a.set_verdict(attempt::helper_failed(text), None);
+        }
+        // A prompt the IDE cannot answer (a one-time code after the password, a menu): the
+        // attempt needs the user's terminal, also after a granted secret.
+        Refusal::NotAsked => a.set_verdict(Fail::NeedsInput { jump: false }, None),
+        // A secret prompt the connection's sign-in never answers: unless a secret was given,
+        // whose rejection is then the failure shown, it needs the user's terminal.
+        Refusal::DefaultAuth | Refusal::WrongSecret => {
+            if a.granted.is_none() {
+                a.set_verdict(Fail::NeedsInput { jump: false }, None);
             }
         }
-        Ask::Password => on_secret_question(a, ctx, SecretKind::Password, q.reply),
-        Ask::Passphrase => on_secret_question(a, ctx, SecretKind::Passphrase, q.reply),
+        // ssh asks again after a rejected answer: one secret per attempt.
+        Refusal::SecondSecret => {}
+        Refusal::HostKeyNotUserStarted => a.set_verdict(Fail::HostKeyUnknown, None),
+        Refusal::HostKeyAfterSecret | Refusal::SecondHostKey => {
+            a.set_verdict(Fail::HostKeyCheckFailed, None);
+        }
     }
 }
 
-/// A password or passphrase prompt: one secret per attempt, of the kind the entry expects. A
-/// prompt of another kind is refused and needs the user's terminal, unless a secret was already
-/// given, whose rejection is then the failure shown.
+/// The secret [`Grants`] allowed for a password or passphrase prompt: the form's, a held one
+/// with the entry's binding, else the keyring's. A kind other than the one the entry's current
+/// sign-in expects (the entry was edited while the attempt runs) gets nothing.
 fn on_secret_question(a: &mut Attempt, ctx: &mut Ctx<'_>, kind: SecretKind, reply: Box<dyn Reply>) {
     if expected_kind(&ctx.entry.auth) != Some(kind) {
         let _ = reply.refuse();
-        if a.granted.is_none() {
-            a.set_verdict(Fail::NeedsInput { jump: false }, None);
-        }
-        return;
-    }
-    if a.granted.is_some() || a.secret_wait.is_some() || a.keyring.is_some() {
-        // ssh asks again after a rejected answer: one secret per attempt.
-        let _ = reply.refuse();
+        a.set_verdict(Fail::NeedsInput { jump: false }, None);
         return;
     }
     if let Some(s) = a.given.take() {
@@ -797,7 +801,7 @@ fn outcome(
         (Some(SecretKind::Passphrase), _) => Rejected::Passphrase,
         (None, _) => Rejected::Key,
     };
-    let (mut fail, mut details) = attempt::fail_of(lang, ended, entry, rejected);
+    let (mut fail, mut details) = attempt::fail_of(lang, ended, entry, rejected, a.names.as_ref());
     let blocking = matches!(fail, Fail::HostKeyChanged { .. });
     if exit.is_some()
         && !blocking
@@ -820,8 +824,8 @@ fn stops_automation(fail: &Fail) -> bool {
         Fail::Offline
             | Fail::OtherWindow
             | Fail::Unreachable
-            | Fail::ServerNotSupported
-            | Fail::HelperFailed
+            | Fail::ServerNotSupported { .. }
+            | Fail::HelperFailed { .. }
     )
 }
 
@@ -914,6 +918,7 @@ fn master_auth(auth: &AuthKind) -> MasterAuth {
 
 struct NewAttempt {
     started: Started,
+    grants: Grants,
     test: bool,
     lock: Option<IdLock>,
     state_dir: PathBuf,
@@ -933,11 +938,12 @@ fn new_attempt(n: u64, sp: Spawned, new: NewAttempt) -> Attempt {
         cm_dir: None,
         questions: None,
         registered: false,
+        grants: new.grants,
+        names: None,
         granted: None,
         typed: None,
         given: new.given,
         host_key: None,
-        host_key_asked: false,
         host_key_end: None,
         secret_wait: None,
         keyring: None,
@@ -995,21 +1001,21 @@ pub fn connect(app: &mut App, id: ConnId, started: Started) {
         return fail_view(app, id, Fail::InvalidEntry, None);
     };
     let Some(state_dir) = state_dir else {
-        return fail_view(app, id, Fail::HelperFailed, None);
+        return fail_view(app, id, Fail::HelperFailed { detail: None }, None);
     };
     let lock = match attempt::lock_id(&state_dir, &id) {
         Ok(Some(lock)) => lock,
         Ok(None) => return fail_view(app, id, Fail::OtherWindow, None),
         Err(e) => {
             let d = attempt::text_details(&e.to_string());
-            return fail_view(app, id, Fail::HelperFailed, d);
+            return fail_view(app, id, Fail::HelperFailed { detail: d }, None);
         }
     };
     let opts = match attempt::connect_options(&install_dir, download) {
         Ok(o) => o,
         Err(e) => {
             let d = attempt::text_details(&crate::remote::connect::error_text(lang, &e));
-            return fail_view(app, id, Fail::HelperFailed, d);
+            return fail_view(app, id, Fail::HelperFailed { detail: d }, None);
         }
     };
     let req = plan_request(target.words(), &state_dir);
@@ -1022,13 +1028,14 @@ pub fn connect(app: &mut App, id: ConnId, started: Started) {
         folder: entry.start_folder.clone(),
     }) else {
         drop(lock);
-        return fail_view(app, id, Fail::HelperFailed, None);
+        return fail_view(app, id, Fail::HelperFailed { detail: None }, None);
     };
     let a = new_attempt(
         n,
         sp,
         NewAttempt {
             started,
+            grants: Grants::new(&entry.auth, started == Started::User),
             test: false,
             lock: Some(lock),
             state_dir,
@@ -1081,7 +1088,7 @@ pub fn test(app: &mut App, form: u64, entry: SavedConnection, typed: Option<Secr
         reg.events
             .push(ConnEvent::Notice(NoticeKind::TooManyConnections, entry.id));
         let d = attempt::text_details(i18n::t(lang, "ssh_attempt.too_many"));
-        return fail(reg, Fail::HelperFailed, d);
+        return fail(reg, Fail::HelperFailed { detail: d }, None);
     }
     if reg.in_use(&entry.id) {
         let d = attempt::text_details(i18n::t(lang, "ssh_attempt.in_use"));
@@ -1091,14 +1098,14 @@ pub fn test(app: &mut App, form: u64, entry: SavedConnection, typed: Option<Secr
         return fail(reg, Fail::InvalidEntry, None);
     };
     let Some(state_dir) = state_dir else {
-        return fail(reg, Fail::HelperFailed, None);
+        return fail(reg, Fail::HelperFailed { detail: None }, None);
     };
     let lock = match attempt::lock_id(&state_dir, &entry.id) {
         Ok(Some(lock)) => lock,
         Ok(None) => return fail(reg, Fail::OtherWindow, None),
         Err(e) => {
             let d = attempt::text_details(&e.to_string());
-            return fail(reg, Fail::HelperFailed, d);
+            return fail(reg, Fail::HelperFailed { detail: d }, None);
         }
     };
     let req = plan_request(target.words(), &state_dir);
@@ -1111,13 +1118,14 @@ pub fn test(app: &mut App, form: u64, entry: SavedConnection, typed: Option<Secr
         folder: None,
     }) else {
         drop(lock);
-        return fail(reg, Fail::HelperFailed, None);
+        return fail(reg, Fail::HelperFailed { detail: None }, None);
     };
     let attempt = new_attempt(
         n,
         sp,
         NewAttempt {
             started: Started::User,
+            grants: Grants::new(&entry.auth, true),
             test: true,
             lock: Some(lock),
             state_dir,
@@ -1272,7 +1280,7 @@ fn place(app: &mut App, id: ConnId, reached: Reached, lock: Option<IdLock>) {
         }
         Err(remote) => {
             end_on_worker(remote, master, link, lock);
-            fail_view(app, id, Fail::HelperFailed, None);
+            fail_view(app, id, Fail::HelperFailed { detail: None }, None);
         }
     }
 }
