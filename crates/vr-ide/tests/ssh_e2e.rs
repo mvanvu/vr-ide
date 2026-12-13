@@ -35,7 +35,7 @@ use std::fs;
 use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
@@ -51,11 +51,12 @@ use vr_ide::commands::explorer_ssh::SshRequest;
 use vr_ide::commands::ssh_dialogs::SshAsk;
 use vr_ide::commands::ssh_form::{self, AUTH, BTN_TEST, HOST, NAME, PASSWORD, PORT, USER};
 use vr_ide::remote::connect::{Link, PlanRequest};
-use vr_ide::ssh_conn::attempt::{Backend, MasterBackend, MasterHandle, Questions};
+use vr_ide::ssh_conn::askpass::GHost;
+use vr_ide::ssh_conn::attempt::{Backend, MasterBackend, MasterHandle, Question, Questions};
 use vr_ide::ssh_conn::connector::{Connectors, SshConnectors};
 use vr_ide::ssh_conn::model::{
-    Busy, ConnId, ConnState, Fail, Secret, SecretKind, SecretStore, SshAction, StoreError,
-    StoreKind, StoredSecret,
+    Busy, ConnId, ConnState, Fail, SavedConnection, Secret, SecretKind, SecretStore, SshAction,
+    StoreError, StoreKind, StoredSecret,
 };
 use vr_ide::ssh_conn::secret_store::binding;
 use vr_ide::ssh_conn::store::{AuthChoice, Draft, Store};
@@ -205,6 +206,38 @@ struct E2eBackend {
     ssh: PathBuf,
     askpass: PathBuf,
     helpers: PathBuf,
+    /// Every question vr-ide's askpass server took from an askpass child, first connects and
+    /// restarts alike (both get their askpass side here), as `Debug` (attempt and class).
+    asked: Arc<Mutex<Vec<String>>>,
+}
+
+impl E2eBackend {
+    fn asked(&self) -> Vec<String> {
+        self.asked.lock().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+}
+
+/// The real askpass side of an attempt, noting each question it hands to the window.
+struct NotedQuestions {
+    inner: Box<dyn Questions>,
+    asked: Arc<Mutex<Vec<String>>>,
+}
+
+impl Questions for NotedQuestions {
+    fn master_env(&self, exe: &Path) -> Vec<(OsString, OsString)> {
+        self.inner.master_env(exe)
+    }
+
+    fn register(&mut self, pid: i32, attempt: u64, entry: &SavedConnection, names: &GHost) {
+        self.inner.register(pid, attempt, entry, names);
+    }
+
+    fn poll(&mut self) -> Vec<Question> {
+        let got = self.inner.poll();
+        (self.asked.lock().unwrap_or_else(|p| p.into_inner()))
+            .extend(got.iter().map(|q| format!("{q:?}")));
+        got
+    }
 }
 
 impl Backend for E2eBackend {
@@ -226,7 +259,10 @@ impl Backend for E2eBackend {
     }
 
     fn questions(&self, cm_dir: &Path) -> io::Result<Box<dyn Questions>> {
-        MasterBackend.questions(cm_dir)
+        Ok(Box::new(NotedQuestions {
+            inner: MasterBackend.questions(cm_dir)?,
+            asked: self.asked.clone(),
+        }))
     }
 
     fn spawn_master(
@@ -326,6 +362,10 @@ struct Sample {
     odd: Vec<String>,
     first_scan: u64,
     last_scan: u64,
+    /// Seen in the test's process tree at least once (otherwise only by the machine scan).
+    in_tree: bool,
+    /// When the latest recorded command line was read.
+    cmd_at: Instant,
 }
 
 /// What kind of process `cmdline` is; `server` when it descends from the sshd.
@@ -409,6 +449,8 @@ struct Found {
     proc: common::Proc,
     parent: i32,
     cmd: Vec<u8>,
+    /// When `cmd` was read.
+    at: Instant,
 }
 
 /// The ssh, askpass, helper and server processes of this test: every one descends from this
@@ -434,7 +476,40 @@ fn our_procs(servers: &[i32], askpass: &Path) -> Vec<Found> {
                 proc: p,
                 parent,
                 cmd,
+                at: Instant::now(),
             });
+        }
+    }
+    out
+}
+
+/// This test's processes anywhere on the machine, by folder: for each `(dir, server)` every
+/// process whose program or working folder is beneath `dir` (`common::procs_under`), counted as
+/// the server's when `server`. A slower scan than [`our_procs`] (all of `/proc`), but it also
+/// finds a process that left the test's process tree: one reparented to init or a subreaper
+/// once its session ended.
+fn procs_in(dirs: &[(PathBuf, bool)], askpass: &Path) -> Vec<Found> {
+    let mut out = Vec::new();
+    for (dir, server) in dirs {
+        for p in common::procs_under_ids(dir) {
+            let Some((parent, start)) = stat(p.pid) else {
+                continue;
+            };
+            let Ok(cmd) = fs::read(format!("/proc/{}/cmdline", p.pid)) else {
+                continue;
+            };
+            if start != p.start || cmd.is_empty() {
+                continue;
+            }
+            if let Some(kind) = classify(&cmd, askpass, *server) {
+                out.push(Found {
+                    kind,
+                    proc: p,
+                    parent,
+                    cmd,
+                    at: Instant::now(),
+                });
+            }
         }
     }
     out
@@ -467,63 +542,107 @@ fn read_env(s: &mut Sample) {
     }
 }
 
-/// Samples [`our_procs`] about every millisecond until stopped: every command line a process
-/// had, and its environment for its latest program.
+/// Adds what one scan found of a process to `seen` at scan number `scan`. A find whose command
+/// line was read before the latest recorded one and differs from it (the program before an
+/// `exec` the other scan already recorded) is dropped, so the recorded command lines keep their
+/// real order.
+fn record(seen: &Mutex<Vec<Sample>>, f: Found, scan: u64, in_tree: bool) {
+    let mut all = seen.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(s) = all.iter().find(|x| x.proc == f.proc)
+        && f.at < s.cmd_at
+        && s.cmdlines.last() != Some(&f.cmd)
+    {
+        return;
+    }
+    let i = match all.iter().position(|x| x.proc == f.proc) {
+        Some(i) => i,
+        None => {
+            all.push(Sample {
+                kind: f.kind,
+                proc: f.proc,
+                parent: f.parent,
+                cmdlines: Vec::new(),
+                env: Env::Unread,
+                odd: Vec::new(),
+                first_scan: scan,
+                last_scan: scan,
+                in_tree: false,
+                cmd_at: f.at,
+            });
+            all.len() - 1
+        }
+    };
+    let sample = &mut all[i];
+    sample.last_scan = sample.last_scan.max(scan);
+    sample.in_tree |= in_tree;
+    sample.cmd_at = sample.cmd_at.max(f.at);
+    if sample.cmdlines.last() != Some(&f.cmd) {
+        sample.cmdlines.push(f.cmd);
+        sample.kind = f.kind;
+        sample.env = Env::Unread;
+    }
+    read_env(sample);
+}
+
+/// Samples this test's processes until stopped: every command line a process had, and its
+/// environment for its latest program. One thread walks the test's process tree
+/// ([`our_procs`]) about every millisecond, short enough to see an askpass child that lives a
+/// few milliseconds; another scans the whole machine by folder ([`procs_in`] over `dirs`), so a
+/// process that left the tree is sampled too. Both number their finds with the tree walk's
+/// scan count (the machine scan with the count from before it started).
 struct Sampler {
     stop: Arc<AtomicBool>,
     seen: Arc<Mutex<Vec<Sample>>>,
-    thread: Option<JoinHandle<()>>,
+    threads: Vec<JoinHandle<()>>,
 }
 
 impl Sampler {
-    fn start(servers: Vec<i32>, askpass: PathBuf) -> Sampler {
+    fn start(servers: Vec<i32>, askpass: PathBuf, dirs: Vec<(PathBuf, bool)>) -> Sampler {
         let stop = Arc::new(AtomicBool::new(false));
         let seen: Arc<Mutex<Vec<Sample>>> = Arc::default();
-        let (s, k) = (stop.clone(), seen.clone());
-        let thread = std::thread::spawn(move || {
-            let mut scan = 0u64;
-            while !s.load(Ordering::SeqCst) {
-                scan += 1;
-                for f in our_procs(&servers, &askpass) {
-                    let mut all = k.lock().unwrap_or_else(|p| p.into_inner());
-                    let i = match all.iter().position(|x| x.proc == f.proc) {
-                        Some(i) => i,
-                        None => {
-                            all.push(Sample {
-                                kind: f.kind,
-                                proc: f.proc,
-                                parent: f.parent,
-                                cmdlines: Vec::new(),
-                                env: Env::Unread,
-                                odd: Vec::new(),
-                                first_scan: scan,
-                                last_scan: scan,
-                            });
-                            all.len() - 1
-                        }
-                    };
-                    let sample = &mut all[i];
-                    sample.last_scan = scan;
-                    if sample.cmdlines.last() != Some(&f.cmd) {
-                        sample.cmdlines.push(f.cmd);
-                        sample.kind = f.kind;
-                        sample.env = Env::Unread;
+        let scans = Arc::new(AtomicU64::new(0));
+        let tree = {
+            let (stop, seen, scans, askpass) =
+                (stop.clone(), seen.clone(), scans.clone(), askpass.clone());
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::SeqCst) {
+                    let scan = scans.fetch_add(1, Ordering::SeqCst) + 1;
+                    for f in our_procs(&servers, &askpass) {
+                        record(&seen, f, scan, true);
                     }
-                    read_env(sample);
+                    std::thread::sleep(Duration::from_millis(1));
                 }
-                std::thread::sleep(Duration::from_millis(1));
-            }
-        });
+            })
+        };
+        let machine = {
+            let (stop, seen) = (stop.clone(), seen.clone());
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::SeqCst) {
+                    let scan = scans.load(Ordering::SeqCst);
+                    for f in procs_in(&dirs, &askpass) {
+                        record(&seen, f, scan, false);
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            })
+        };
         Sampler {
             stop,
             seen,
-            thread: Some(thread),
+            threads: vec![tree, machine],
         }
+    }
+
+    /// How many processes of `kind` were sampled so far.
+    fn count(&self, kind: Kind) -> usize {
+        (self.seen.lock().unwrap_or_else(|p| p.into_inner()).iter())
+            .filter(|s| s.kind == kind)
+            .count()
     }
 
     fn finish(mut self) -> Vec<Sample> {
         self.stop.store(true, Ordering::SeqCst);
-        if let Some(t) = self.thread.take() {
+        for t in self.threads.drain(..) {
             let _ = t.join();
         }
         self.seen.lock().unwrap_or_else(|p| p.into_inner()).clone()
@@ -536,9 +655,14 @@ impl Sampler {
 ///   inherits it); never in another ssh call, the helper or anything on the server;
 /// - every master's environment read (a master is dumpable); the askpass and helper refuse it
 ///   with `EACCES` (not dumpable) or were read before they hardened; no other read error;
-/// - exactly `want_askpass` askpass children (one per question), at least four masters, one
-///   helper, and the server side read too (the launch shell's environment is the helper's).
-fn sample_problems(samples: &[Sample], want_askpass: usize) -> Vec<String> {
+/// - no more askpass children than the `questions` vr-ide's askpass server took (each question
+///   comes from one); every one of the `held` questions the test answered in the window (the
+///   child waits for the answer, and the test waited for its sample) and at least one of those
+///   answered at once from the keyring or the form (a child of a few milliseconds, which a
+///   starved sampler may miss);
+/// - at least four masters, one helper, and the server side read too (the launch shell's
+///   environment is the helper's).
+fn sample_problems(samples: &[Sample], questions: usize, held: usize) -> Vec<String> {
     let mut out = Vec::new();
     let masters: Vec<i32> = (samples.iter())
         .filter(|s| s.kind == Kind::Master)
@@ -596,7 +720,8 @@ fn sample_problems(samples: &[Sample], want_askpass: usize) -> Vec<String> {
             "{primaries} masters sampled, want test, connect, reconnect, key"
         ));
     }
-    if count(Kind::Askpass) != want_askpass {
+    let at_once = usize::from(questions > held);
+    if !(held + at_once..=questions).contains(&count(Kind::Askpass)) {
         let seen: Vec<String> = (samples.iter())
             .filter(|s| matches!(s.kind, Kind::Master | Kind::Askpass))
             .map(|s| {
@@ -607,8 +732,10 @@ fn sample_problems(samples: &[Sample], want_askpass: usize) -> Vec<String> {
             })
             .collect();
         out.push(format!(
-            "{} askpass children sampled, want {want_askpass}: {seen:#?}",
-            count(Kind::Askpass)
+            "{} askpass children sampled, want {}..={questions} ({held} held for the window's \
+             answer, {questions} questions): {seen:#?}",
+            count(Kind::Askpass),
+            held + at_once,
         ));
     }
     if count(Kind::Helper) < 1 {
@@ -646,7 +773,7 @@ fn sampler_follows_an_exec_from_master_to_askpass() {
     let ssh = tmp.path().join("ssh");
     std::os::unix::fs::symlink("/bin/sh", &ssh).unwrap();
     let askpass = PathBuf::from("/usr/bin/sleep");
-    let sampler = Sampler::start(Vec::new(), askpass.clone());
+    let sampler = Sampler::start(Vec::new(), askpass.clone(), Vec::new());
     let mut child = std::process::Command::new(&ssh)
         .args([
             "-c",
@@ -741,6 +868,7 @@ impl World {
             ssh: sshd.ssh(),
             askpass: fs::canonicalize(ASKPASS).unwrap(),
             helpers: helpers.clone(),
+            asked: Arc::default(),
         });
         let connectors = Arc::new(E2eConnectors { helpers });
         let mut w = World {
@@ -1077,10 +1205,11 @@ fn masters_of(state: &Path) -> Vec<common::Proc> {
         .collect()
 }
 
-/// The live helpers of `sshd`.
+/// The live helpers of `sshd` anywhere on the machine (by their program, installed beneath the
+/// server's folder): one that outlived its sshd session is still counted.
 fn helpers_of(sshd: &RealSshd) -> Vec<common::Proc> {
     let askpass = fs::canonicalize(ASKPASS).unwrap();
-    let helpers: Vec<Found> = (our_procs(&[sshd.pid()], &askpass).into_iter())
+    let helpers: Vec<Found> = (procs_in(&[(sshd.dir.clone(), true)], &askpass).into_iter())
         .filter(|f| f.kind == Kind::Helper)
         .collect();
     // Not a helper's fork on its way to run a terminal's shell.
@@ -1121,7 +1250,11 @@ fn sec_s2_28_canary_sweep_add_test_connect_drop_reconnect_disconnect_remove() {
     });
     let mut w = World::new(&sshd, built.as_ref());
     let askpass = fs::canonicalize(ASKPASS).unwrap();
-    let sampler = Sampler::start(vec![sshd.pid()], askpass);
+    let sampler = Sampler::start(
+        vec![sshd.pid()],
+        askpass,
+        vec![(w.state.clone(), false), (sshd.dir.clone(), true)],
+    );
     let sampled_from = Instant::now();
 
     // Add → Test connection: the unknown host key asks with ssh's fingerprint, Accept, ✓.
@@ -1136,6 +1269,11 @@ fn sec_s2_28_canary_sweep_add_test_connect_drop_reconnect_disconnect_remove() {
     assert!(
         shown.contains(&common::fingerprint(&sshd.host_pub)) && shown.contains("127.0.0.1"),
         "host and fingerprint shown: {shown}"
+    );
+    // The askpass child of this question waits for the window's answer: it is sampled.
+    assert!(
+        common::wait_for(common::T, || sampler.count(Kind::Askpass) >= 1),
+        "the askpass child asking the host key question was sampled"
     );
     w.choose(0);
     w.until("the test result", |w| {
@@ -1154,7 +1292,11 @@ fn sec_s2_28_canary_sweep_add_test_connect_drop_reconnect_disconnect_remove() {
     w.enter();
     w.until("the form's save", |w| !ssh_form::is_open(&w.app));
     let id = w.id_of("srv-a");
-    assert!(w.keyring.holds(&id, SecretKind::Password));
+    // The secret is stored on a worker of the window.
+    assert!(
+        common::wait_for(common::T, || w.keyring.holds(&id, SecretKind::Password)),
+        "the password is in the keyring"
+    );
 
     // AC-3: after a restart the password comes from the keyring, no prompt.
     w.restart();
@@ -1257,16 +1399,27 @@ fn sec_s2_28_canary_sweep_add_test_connect_drop_reconnect_disconnect_remove() {
     });
     assert!(order.is_empty(), "AC-9 order: {order:#?}");
     assert_eq!(w.tabs_of(id, place), 0, "every SSH tab closed");
+    // Left over: anything of the window's state or the server's folder anywhere on the machine
+    // (an orphan reparented to init included), and anything still beneath the sshd.
+    let left = || {
+        let mut v: Vec<String> = [&w.state, &sshd.dir]
+            .into_iter()
+            .flat_map(|d| common::procs_under(d))
+            .map(|(pid, cmd)| format!("{pid} {cmd}"))
+            .collect();
+        v.extend((our_procs(&[sshd.pid()], &askpass).iter()).map(|f| {
+            format!(
+                "{} {}",
+                f.proc.pid,
+                String::from_utf8_lossy(&f.cmd).replace('\0', " ")
+            )
+        }));
+        v
+    };
     assert!(
-        common::wait_for(common::T, || {
-            common::procs_under(&w.state).is_empty()
-                && our_procs(&[sshd.pid()], &askpass).is_empty()
-        }),
-        "no ssh, askpass, helper or server process left: {:?} {:?}",
-        common::procs_under(&w.state),
-        (our_procs(&[sshd.pid()], &askpass).iter())
-            .map(|f| String::from_utf8_lossy(&f.cmd).replace('\0', " "))
-            .collect::<Vec<_>>()
+        common::wait_for(common::T, || left().is_empty()),
+        "no ssh, askpass, helper or server process left: {:#?}",
+        left()
     );
 
     // Remove: the entry and its secret go.
@@ -1277,27 +1430,40 @@ fn sec_s2_28_canary_sweep_add_test_connect_drop_reconnect_disconnect_remove() {
     let n = w.button("Remove");
     w.choose(n);
     w.until("removed", |w| w.state(id).is_none());
-    assert!(!w.keyring.holds(&id, SecretKind::Password));
+    // The secrets are deleted on a worker of the window (`lifecycle::remove`).
+    assert!(
+        common::wait_for(common::T, || !w.keyring.holds(&id, SecretKind::Password)),
+        "the password left the keyring"
+    );
 
     let samples = sampler.finish();
     let count = |k: Kind| samples.iter().filter(|s| s.kind == k).count();
     let env = |e: fn(&Env) -> bool| samples.iter().filter(|s| e(&s.env)).count();
     eprintln!(
-        "sampled: {} masters, {} other ssh, {} askpass, {} helpers, {} server; environments \
-         {} read, {} refused (not dumpable), {} not read; {} scans in {:?}",
+        "sampled: {} masters, {} other ssh, {} askpass, {} helpers, {} server ({} only outside \
+         the test's process tree); environments {} read, {} refused (not dumpable), {} not read; \
+         {} scans in {:?}",
         count(Kind::Master),
         count(Kind::Ssh),
         count(Kind::Askpass),
         count(Kind::Helper),
         count(Kind::Server),
+        samples.iter().filter(|s| !s.in_tree).count(),
         env(|e| matches!(e, Env::Read(_))),
         env(|e| *e == Env::Denied),
         env(|e| *e == Env::Unread),
         samples.iter().map(|s| s.last_scan).max().unwrap_or(0),
         sampled_from.elapsed(),
     );
-    // Test (host key, password), restart, reconnect, key passphrase: five questions.
-    let mut problems = sample_problems(&samples, 5);
+    // Test (host key, password), restart, reconnect, key passphrase: five questions, each from
+    // an askpass child to vr-ide's askpass server; the host key one held for the window's answer.
+    let asked = w.backend.asked();
+    assert_eq!(
+        asked.len(),
+        5,
+        "questions vr-ide's askpass server took: {asked:#?}"
+    );
+    let mut problems = sample_problems(&samples, asked.len(), 1);
     // AC-9 as the sampler saw it: the tabs' shells end no later than the helper, the helper no
     // later than the master.
     let last = |p: common::Proc| (samples.iter().find(|s| s.proc == p)).map(|s| s.last_scan);
