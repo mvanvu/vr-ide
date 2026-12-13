@@ -233,12 +233,15 @@ impl Backend for FakeBackend {
     }
 
     fn open_root(&self, _remote: &Remote, folder: &Path) -> Result<PathBuf, String> {
-        self.0
+        let root = self
+            .0
             .root
             .lock()
             .unwrap()
             .take()
-            .unwrap_or_else(|| Ok(folder.to_path_buf()))
+            .unwrap_or_else(|| Ok(folder.to_path_buf()));
+        push(&self.0.log, "root");
+        root
     }
 }
 
@@ -498,6 +501,50 @@ fn connect_twice_or_while_another_window_holds_the_lock() {
 }
 
 #[test]
+fn a_retry_gets_a_new_attempt_number_and_its_own_questions() {
+    let mut w = World::new(AuthKind::Password);
+    let first = w.connect(Started::User);
+    w.rig.wait_result(Err(MasterExit::Refused));
+    w.settle("failure");
+    let id = w.id();
+    registry::retry(&mut w.app, id);
+    w.until("second registration", |w| w.rig.attempts().len() == 2);
+    let second = w.rig.attempts()[1];
+    assert_ne!(first, second, "a retry never reuses the attempt number");
+    let dirs = w.rig.cm_dirs.lock().unwrap().clone();
+    assert_eq!(dirs.len(), 2, "each attempt opens its own askpass channel");
+    assert_ne!(dirs[0], dirs[1]);
+    w.rig.ask(first, Ask::Password, "old");
+    w.until("stale refusal", |w| has(&w.rig.log, "refuse:old"));
+    assert!(
+        !w.rig
+            .log
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|l| l.starts_with("secret:")),
+        "a question of the first attempt gets nothing"
+    );
+    registry::stop(&mut w.app, id);
+    w.settle("stop");
+}
+
+#[test]
+fn each_askpass_channel_has_its_own_token() {
+    let token = |q: &AskpassQuestions| {
+        q.master_env(Path::new("/usr/bin/vr-ide"))
+            .last()
+            .map(|(_, v)| v.clone())
+            .unwrap()
+    };
+    let (d1, d2) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let a = AskpassQuestions::start(d1.path()).unwrap();
+    let b = AskpassQuestions::start(d2.path()).unwrap();
+    assert_eq!(token(&a).len(), token(&b).len());
+    assert_ne!(token(&a), token(&b), "a new attempt never reuses a token");
+}
+
+#[test]
 fn the_seventeenth_live_connection_is_refused() {
     let entries: Vec<_> = (0..17u8)
         .map(|i| {
@@ -542,10 +589,9 @@ fn one_secret_per_attempt_and_only_to_the_expected_prompt() {
     w.until("grant", |w| has(&w.rig.log, "secret:p1:pw1"));
     w.rig.ask(n, Ask::Password, "p2");
     w.rig.ask(n, Ask::Passphrase, "pp");
-    w.rig.ask(n, Ask::Other, "o");
     w.rig.ask(n + 100, Ask::Password, "stale");
     w.until("refusals", |w| {
-        ["p2", "pp", "o", "stale"]
+        ["p2", "pp", "stale"]
             .iter()
             .all(|t| has(&w.rig.log, &format!("refuse:{t}")))
     });
@@ -591,6 +637,25 @@ fn an_unknown_prompt_is_refused_and_needs_input() {
     w.rig.wait_result(Err(MasterExit::AuthFailed));
     w.settle("failure");
     assert_eq!(w.failed(), Some(Fail::NeedsInput { jump: false }));
+}
+
+#[test]
+fn an_otp_prompt_after_a_granted_password_needs_input() {
+    let e = entry(AuthKind::Password);
+    let mut w = World::new(AuthKind::Password);
+    w.put_secret(SecretKind::Password, "pw", &e);
+    let n = w.connect(Started::User);
+    w.rig.ask(n, Ask::Password, "p");
+    w.until("grant", |w| has(&w.rig.log, "secret:p:pw"));
+    w.rig.ask(n, Ask::Other, "otp");
+    w.until("refusal", |w| has(&w.rig.log, "refuse:otp"));
+    w.rig.wait_result(Err(MasterExit::AuthFailed));
+    w.settle("failure");
+    assert_eq!(
+        w.failed(),
+        Some(Fail::NeedsInput { jump: false }),
+        "a second factor needs the user's terminal, the password was not rejected"
+    );
 }
 
 #[test]
@@ -1000,6 +1065,9 @@ fn attempt_texts_exist_in_both_languages() {
         "ssh_attempt.exe_other_owner",
         "ssh_attempt.exe_group_writable",
         "ssh_attempt.exe_other_writable",
+        "ssh_attempt.too_many",
+        "ssh_attempt.in_use",
+        "ssh_attempt.testing",
     ];
     for k in keys {
         assert!(en.contains(&k), "en {k}");
@@ -1110,6 +1178,172 @@ fn a_test_never_deletes_a_mismatched_secret() {
         w.app.ssh.registry.list()[0].state == ConnState::Idle
     });
     assert!(has(&w.rig.log, "refuse:p"));
+}
+
+fn test_dones(w: &World) -> usize {
+    w.events
+        .iter()
+        .filter(|e| matches!(e, ConnEvent::TestDone { form: 9, .. }))
+        .count()
+}
+
+fn text(w: &World, key: &'static str) -> Option<String> {
+    Some(i18n::t(w.app.lang(), key).to_string())
+}
+
+#[test]
+fn a_test_and_a_connect_of_one_id_exclude_each_other() {
+    let e = entry(AuthKind::Default);
+    let id = e.id;
+
+    // A connect runs: the test is refused at once and starts no master.
+    let mut w = World::new(AuthKind::Default);
+    w.connect(Started::User);
+    registry::test(&mut w.app, 9, e.clone(), None);
+    w.tick_at(Instant::now());
+    let in_use = text(&w, "ssh_attempt.in_use");
+    assert_eq!(
+        test_done(&w),
+        Some(&Err((Fail::OtherWindow, in_use.clone())))
+    );
+    assert_eq!(count(&w.rig.log, "spawn"), 1, "one master for the id");
+    registry::stop(&mut w.app, id);
+    w.settle("stop");
+
+    // A test runs: the connect is refused at once and starts no master.
+    let mut w = World::new(AuthKind::Default);
+    registry::test(&mut w.app, 9, e.clone(), None);
+    w.until("test registration", |w| !w.rig.attempts().is_empty());
+    registry::connect(&mut w.app, id, Started::User);
+    let testing = text(&w, "ssh_attempt.testing");
+    assert_eq!(
+        w.state(),
+        ConnState::Failed {
+            fail: Fail::OtherWindow,
+            details: testing
+        }
+    );
+    assert_eq!(count(&w.rig.log, "spawn"), 1, "one master for the id");
+    assert!(!w.lock_free(), "the test holds the connection's lock");
+    registry::cancel_test(&mut w.app, 9);
+    w.until("test end", |w| has(&w.rig.log, "end"));
+    w.until("lock free", |w| w.lock_free());
+
+    // A connect or a test in another window holds the lock: the test is refused.
+    let mut w = World::new(AuthKind::Default);
+    let other = lock_id(w.state.path(), &id).unwrap().expect("free");
+    registry::test(&mut w.app, 9, e.clone(), None);
+    w.tick_at(Instant::now());
+    assert_eq!(test_done(&w), Some(&Err((Fail::OtherWindow, None))));
+    assert!(!has(&w.rig.log, "spawn"));
+    drop(other);
+
+    // Connected in this window: the test is refused too.
+    let mut w = World::new(AuthKind::Default);
+    let install = tempfile::tempdir().unwrap();
+    let (remote, _handle) = vr_remote::testkit::remote(install.path());
+    *w.rig.helper.lock().unwrap() = Some(Ok(remote));
+    w.connect(Started::User);
+    w.rig.wait_result(Ok(()));
+    w.settle("connected");
+    registry::test(&mut w.app, 9, e, None);
+    w.tick_at(Instant::now());
+    assert_eq!(test_done(&w), Some(&Err((Fail::OtherWindow, in_use))));
+    assert_eq!(count(&w.rig.log, "spawn"), 1);
+    let live = w.view().take_live().expect("live");
+    live.master.end(&live.link);
+}
+
+#[test]
+fn a_test_refused_at_the_connection_cap_ends_with_one_result() {
+    let entries: Vec<_> = (0..16u8)
+        .map(|i| {
+            let mut e = entry(AuthKind::Default);
+            e.id = ConnId([i + 100; 16]);
+            e
+        })
+        .collect();
+    let mut w = World::with(entries.clone());
+    for e in &entries {
+        registry::connect(&mut w.app, e.id, Started::User);
+    }
+    let new_form = entry(AuthKind::Default);
+    registry::test(&mut w.app, 9, new_form.clone(), None);
+    w.tick_at(Instant::now());
+    let too_many = text(&w, "ssh_attempt.too_many");
+    assert_eq!(test_dones(&w), 1);
+    assert_eq!(test_done(&w), Some(&Err((Fail::HelperFailed, too_many))));
+    assert!(w.events.contains(&ConnEvent::Notice(
+        NoticeKind::TooManyConnections,
+        new_form.id
+    )));
+    for e in &entries {
+        registry::stop(&mut w.app, e.id);
+    }
+    w.until("all stopped", |w| {
+        registry::list(&w.app).iter().all(|v| !v.busy())
+    });
+}
+
+#[test]
+fn a_test_whose_host_key_was_not_accepted_ends_with_one_result() {
+    let fp = format!("SHA256:{}", "A".repeat(43));
+    for refuse in [true, false] {
+        let mut w = World::new(AuthKind::Default);
+        registry::test(&mut w.app, 9, entry(AuthKind::Default), None);
+        w.until("registration", |w| !w.rig.attempts().is_empty());
+        let n = w.rig.attempts()[0];
+        w.rig.ask(
+            n,
+            Ask::HostKey {
+                key_type: "ED25519".into(),
+                fingerprint: fp.clone(),
+            },
+            "h",
+        );
+        w.until("question", |w| w.asked_host_key());
+        if refuse {
+            let id = w.id();
+            registry::answer_host_key(&mut w.app, id, n, false);
+        } else {
+            w.tick_at(Instant::now() + HOST_KEY_WAIT + Duration::from_secs(1));
+        }
+        assert!(has(&w.rig.log, "refuse:h"));
+        w.rig.wait_result(Err(MasterExit::HostKeyFailed));
+        w.until("result", |w| test_done(w).is_some());
+        assert_eq!(
+            test_done(&w),
+            Some(&Err((Fail::HostKeyUnknown, None))),
+            "refused: {refuse}"
+        );
+        assert_eq!(test_dones(&w), 1);
+        assert_eq!(count(&w.rig.log, "end"), 1);
+    }
+}
+
+#[test]
+fn a_stop_after_the_login_came_up_ends_the_master_and_opens_no_place() {
+    let mut w = World::new(AuthKind::Default);
+    let install = tempfile::tempdir().unwrap();
+    let (remote, _handle) = vr_remote::testkit::remote(install.path());
+    *w.rig.helper.lock().unwrap() = Some(Ok(remote));
+    w.connect(Started::User);
+    w.rig.wait_result(Ok(()));
+    // No tick until the worker has sent Connected: the stop lands after it.
+    let end = Instant::now() + Duration::from_secs(5);
+    while !has(&w.rig.log, "root") {
+        assert!(Instant::now() < end, "timed out waiting for the folder");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    std::thread::sleep(Duration::from_millis(200));
+    let id = w.id();
+    registry::stop(&mut w.app, id);
+    w.settle("stop");
+    assert_eq!(w.state(), ConnState::Idle);
+    assert!(w.view().take_live().is_none(), "no live connection is kept");
+    assert!(w.app.places.all().is_empty(), "no place was opened");
+    w.until("master ended", |w| count(&w.rig.log, "end") == 1);
+    w.until("lock free", |w| w.lock_free());
 }
 
 // ---- the real backend: one `ssh -G` per connect ----

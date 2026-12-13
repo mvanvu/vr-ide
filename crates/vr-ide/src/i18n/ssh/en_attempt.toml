@@ -7,3 +7,6 @@ exe_not_folder = "vr-ide cannot let ssh ask through itself: {path} is not a fold
 exe_other_owner = "vr-ide cannot let ssh ask through itself: {path} belongs to another account"
 exe_group_writable = "vr-ide cannot let ssh ask through itself: {path} is writable by its group; run: chmod g-w {path}"
 exe_other_writable = "vr-ide cannot let ssh ask through itself: {path} is writable by every account; run: chmod go-w {path}"
+too_many = "16 connections are open; disconnect one first"
+in_use = "this connection is connecting or connected in this window; test it once it is disconnected"
+testing = "a test of this connection runs in this window; connect once it ends"

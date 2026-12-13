@@ -7,3 +7,6 @@ exe_not_folder = "vr-ide không thể cho ssh hỏi qua chính nó: {path} khôn
 exe_other_owner = "vr-ide không thể cho ssh hỏi qua chính nó: {path} thuộc về tài khoản khác"
 exe_group_writable = "vr-ide không thể cho ssh hỏi qua chính nó: nhóm của {path} có quyền ghi; hãy chạy: chmod g-w {path}"
 exe_other_writable = "vr-ide không thể cho ssh hỏi qua chính nó: mọi tài khoản đều ghi được vào {path}; hãy chạy: chmod go-w {path}"
+too_many = "đang mở 16 kết nối; hãy ngắt một kết nối trước"
+in_use = "kết nối này đang kết nối hoặc đã kết nối trong cửa sổ này; hãy thử lại sau khi ngắt kết nối"
+testing = "kết nối này đang được thử trong cửa sổ này; hãy kết nối sau khi việc thử kết thúc"

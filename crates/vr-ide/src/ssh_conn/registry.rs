@@ -208,6 +208,8 @@ struct Attempt {
     keeps_host_keys: bool,
     /// The user stopped it or dismissed its dialog: it ends as Idle.
     dismissed: bool,
+    /// A test whose form closed: it ends without a result.
+    form_gone: bool,
 }
 
 impl Attempt {
@@ -329,6 +331,21 @@ impl Registry {
             + self.tests.len()
     }
 
+    /// Connection `id` is connecting, up or being tested in this window.
+    fn in_use(&self, id: &ConnId) -> bool {
+        self.conns.iter().any(|v| {
+            v.entry.id == *id
+                && (v.attempt.is_some()
+                    || v.live.is_some()
+                    || matches!(v.state, ConnState::Connected { .. }))
+        }) || self.testing(id)
+    }
+
+    /// A test of connection `id` runs.
+    fn testing(&self, id: &ConnId) -> bool {
+        self.tests.iter().any(|r| r.entry.id == *id)
+    }
+
     fn start(&mut self, job_of: impl FnOnce(u64) -> Job) -> Option<(u64, Spawned)> {
         let n = self.next_attempt;
         self.next_attempt += 1;
@@ -379,6 +396,19 @@ impl Registry {
             };
             match step(&mut a, &mut ctx, now) {
                 None => view.attempt = Some(a),
+                Some(Done::Connected(r)) if a.dismissed => {
+                    // The stop came after the worker's last check: the stop wins.
+                    a.close(false);
+                    let Reached {
+                        master,
+                        link,
+                        remote,
+                        ..
+                    } = *r;
+                    end_on_worker(Some(remote), master, link, a.lock.take());
+                    view.state = ConnState::Idle;
+                    events.push(ConnEvent::State(view.entry.id));
+                }
                 Some(Done::Connected(r)) => {
                     a.close(false);
                     reached.push((view.entry.id, r, a.lock.take()));
@@ -586,8 +616,10 @@ fn on_question(a: &mut Attempt, ctx: &mut Ctx<'_>, q: Question, now: Instant) {
             a.set_verdict(Fail::HelperFailed, attempt::text_details(text));
         }
         Ask::Other => {
+            // A prompt the IDE cannot answer (a one-time code after the password, a menu):
+            // the attempt needs the user's terminal, also after a granted secret.
             let _ = q.reply.refuse();
-            needs_input(a);
+            a.set_verdict(Fail::NeedsInput { jump: false }, None);
         }
         Ask::HostKey {
             key_type,
@@ -616,19 +648,15 @@ fn on_question(a: &mut Attempt, ctx: &mut Ctx<'_>, q: Question, now: Instant) {
     }
 }
 
-/// A refused prompt the IDE cannot answer: the attempt needs the user's terminal, unless a secret
-/// was already given, whose rejection is then the failure shown.
-fn needs_input(a: &mut Attempt) {
-    if a.granted.is_none() {
-        a.set_verdict(Fail::NeedsInput { jump: false }, None);
-    }
-}
-
-/// A password or passphrase prompt: one secret per attempt, of the kind the entry expects.
+/// A password or passphrase prompt: one secret per attempt, of the kind the entry expects. A
+/// prompt of another kind is refused and needs the user's terminal, unless a secret was already
+/// given, whose rejection is then the failure shown.
 fn on_secret_question(a: &mut Attempt, ctx: &mut Ctx<'_>, kind: SecretKind, reply: Box<dyn Reply>) {
     if expected_kind(&ctx.entry.auth) != Some(kind) {
         let _ = reply.refuse();
-        needs_input(a);
+        if a.granted.is_none() {
+            a.set_verdict(Fail::NeedsInput { jump: false }, None);
+        }
         return;
     }
     if a.granted.is_some() || a.secret_wait.is_some() || a.keyring.is_some() {
@@ -831,8 +859,13 @@ fn finish_conn(
     events.push(ConnEvent::State(view.entry.id));
 }
 
+/// The one [`ConnEvent::TestDone`] of a test. A test the client ended itself (its form closed,
+/// or its secret dialog cancelled) has none.
 fn finish_test(mut run: TestRun, done: Done, lang: Lang, events: &mut Vec<ConnEvent>) {
     run.attempt.close(true);
+    if run.attempt.form_gone {
+        return;
+    }
     let result = match &done {
         Done::Tested => {
             let user = run
@@ -849,7 +882,9 @@ fn finish_test(mut run: TestRun, done: Done, lang: Lang, events: &mut Vec<ConnEv
         }
         _ => match outcome(&mut run.attempt, &done, &run.entry, lang) {
             (Some(f), _) => Err(f),
-            (None, _) => return,
+            // The host key question was refused or timed out: "host key not accepted".
+            (None, Some(_)) => Err((Fail::HostKeyUnknown, None)),
+            (None, None) => return,
         },
     };
     events.push(ConnEvent::TestDone {
@@ -909,6 +944,7 @@ fn new_attempt(n: u64, sp: Spawned, new: NewAttempt) -> Attempt {
         verdict: None,
         keeps_host_keys: true,
         dismissed: false,
+        form_gone: false,
     }
 }
 
@@ -930,6 +966,7 @@ pub fn connect(app: &mut App, id: ConnId, started: Started) {
     let state_dir = app.state_dir.clone();
     let reg = &mut app.ssh.registry;
     let live = reg.live_count();
+    let testing = reg.testing(&id);
     let Some(view) = reg.get_mut(&id) else {
         return;
     };
@@ -948,6 +985,11 @@ pub fn connect(app: &mut App, id: ConnId, started: Started) {
         reg.events
             .push(ConnEvent::Notice(NoticeKind::TooManyConnections, id));
         return;
+    }
+    if testing {
+        // One attempt per connection id (SEC-S2-19): a test of it runs in this window.
+        let d = attempt::text_details(i18n::t(lang, "ssh_attempt.testing"));
+        return fail_view(app, id, Fail::OtherWindow, d);
     }
     let Some(target) = super::store::target(&entry) else {
         return fail_view(app, id, Fail::InvalidEntry, None);
@@ -1022,26 +1064,42 @@ pub fn stop(app: &mut App, id: ConnId) {
 
 /// Tests the form's `entry` with its own short-lived master: the login only, no helper. The
 /// form's `typed` secret is given first, else the keyring's (never deleted on a mismatch).
-/// The answer is a [`ConnEvent::TestDone`] for `form`.
+/// The answer is one [`ConnEvent::TestDone`] for `form`. A test counts as an attempt of the
+/// entry's id (SEC-S2-19): it is refused while that id connects, is up or is tested in this
+/// window, or another window holds the id's lock, which the test holds until it ends.
 pub fn test(app: &mut App, form: u64, entry: SavedConnection, typed: Option<Secret>) {
+    let lang = app.lang();
     let state_dir = app.state_dir.clone();
     let reg = &mut app.ssh.registry;
-    let fail = |reg: &mut Registry, fail: Fail| {
+    let fail = |reg: &mut Registry, fail: Fail, details: Option<String>| {
         reg.events.push(ConnEvent::TestDone {
             form,
-            result: Err((fail, None)),
+            result: Err((fail, details)),
         });
     };
     if reg.live_count() >= crate::ssh::MAX_SESSIONS {
         reg.events
             .push(ConnEvent::Notice(NoticeKind::TooManyConnections, entry.id));
-        return;
+        let d = attempt::text_details(i18n::t(lang, "ssh_attempt.too_many"));
+        return fail(reg, Fail::HelperFailed, d);
+    }
+    if reg.in_use(&entry.id) {
+        let d = attempt::text_details(i18n::t(lang, "ssh_attempt.in_use"));
+        return fail(reg, Fail::OtherWindow, d);
     }
     let Some(target) = super::store::target(&entry) else {
-        return fail(reg, Fail::InvalidEntry);
+        return fail(reg, Fail::InvalidEntry, None);
     };
     let Some(state_dir) = state_dir else {
-        return fail(reg, Fail::HelperFailed);
+        return fail(reg, Fail::HelperFailed, None);
+    };
+    let lock = match attempt::lock_id(&state_dir, &entry.id) {
+        Ok(Some(lock)) => lock,
+        Ok(None) => return fail(reg, Fail::OtherWindow, None),
+        Err(e) => {
+            let d = attempt::text_details(&e.to_string());
+            return fail(reg, Fail::HelperFailed, d);
+        }
     };
     let req = plan_request(target.words(), &state_dir);
     let auth = master_auth(&entry.auth);
@@ -1052,7 +1110,8 @@ pub fn test(app: &mut App, form: u64, entry: SavedConnection, typed: Option<Secr
         opts: None,
         folder: None,
     }) else {
-        return fail(reg, Fail::HelperFailed);
+        drop(lock);
+        return fail(reg, Fail::HelperFailed, None);
     };
     let attempt = new_attempt(
         n,
@@ -1060,7 +1119,7 @@ pub fn test(app: &mut App, form: u64, entry: SavedConnection, typed: Option<Secr
         NewAttempt {
             started: Started::User,
             test: true,
-            lock: None,
+            lock: Some(lock),
             state_dir,
             given: typed,
         },
@@ -1076,6 +1135,7 @@ pub fn test(app: &mut App, form: u64, entry: SavedConnection, typed: Option<Secr
 pub fn cancel_test(app: &mut App, form: u64) {
     for run in app.ssh.registry.tests.iter_mut().filter(|r| r.form == form) {
         run.attempt.dismissed = true;
+        run.attempt.form_gone = true;
         run.attempt.refuse_open();
         run.attempt.cancel.store(true, Ordering::SeqCst);
     }
@@ -1211,16 +1271,27 @@ fn place(app: &mut App, id: ConnId, reached: Reached, lock: Option<IdLock>) {
             reg.events.push(ConnEvent::State(id));
         }
         Err(remote) => {
-            let _ = thread::Builder::new()
-                .name("vr-ide-ssh-end".into())
-                .spawn(move || {
-                    if let Some(r) = remote {
-                        r.shutdown(true);
-                    }
-                    master.end(&link);
-                    drop(lock);
-                });
+            end_on_worker(remote, master, link, lock);
             fail_view(app, id, Fail::HelperFailed, None);
         }
     }
+}
+
+/// Ends a connection that came up but is not kept, on a worker: the helper, then the master,
+/// then the lock.
+fn end_on_worker(
+    remote: Option<vr_remote::remote::Remote>,
+    master: Box<dyn MasterHandle>,
+    link: Link,
+    lock: Option<IdLock>,
+) {
+    let _ = thread::Builder::new()
+        .name("vr-ide-ssh-end".into())
+        .spawn(move || {
+            if let Some(r) = remote {
+                r.shutdown(true);
+            }
+            master.end(&link);
+            drop(lock);
+        });
 }
