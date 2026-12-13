@@ -36,8 +36,8 @@ pub struct RemoteUi {
     /// The ends of closed places still running on their workers ([`end_place_then`]): the
     /// window's close waits for them, so no `ssh -O exit` is cut off by the exit.
     closing: Vec<Receiver<()>>,
-    /// Set when the window closes: the ends still running stop waiting for their helpers past
-    /// [`CLOSE_WAIT`] ([`end_later`]).
+    /// Set when the window closes: the ends still running stop waiting for their supervisors and
+    /// helpers past [`CLOSE_WAIT`] ([`end_later`]).
     window_closing: Arc<AtomicBool>,
     /// The install folder each SSH place's helper was started from (its connect's
     /// `remote.install_dir`): what the clean-up of a removed connection removes on the server
@@ -383,10 +383,14 @@ const WINDOW_CHECK: Duration = Duration::from_millis(50);
 #[cfg(test)]
 const END_WAIT: Duration = HELPER_END_WAIT.saturating_add(CLOSE_WAIT.saturating_mul(3));
 
-/// Runs the helper's end `f` on a thread and waits for it at most [`HELPER_END_WAIT`]; once
-/// `window_closing` is set, at most [`CLOSE_WAIT`] from the start, like every other step of the
-/// window's close.
-fn bounded_helper_end(window_closing: &AtomicBool, f: impl FnOnce() + Send + 'static) {
+/// Runs `f` on a thread and waits for it at most `open` while the window stays open (`None`:
+/// until it ended); once `window_closing` is set, even while waiting, at most [`CLOSE_WAIT`] from
+/// the start, like every other step of the window's close.
+fn bounded_unless_closing(
+    window_closing: &AtomicBool,
+    open: Option<Duration>,
+    f: impl FnOnce() + Send + 'static,
+) {
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
         f();
@@ -395,15 +399,18 @@ fn bounded_helper_end(window_closing: &AtomicBool, f: impl FnOnce() + Send + 'st
     let started = Instant::now();
     loop {
         let limit = if window_closing.load(Ordering::Acquire) {
-            CLOSE_WAIT
+            Some(CLOSE_WAIT)
         } else {
-            HELPER_END_WAIT
+            open
         };
-        let left = limit.saturating_sub(started.elapsed());
-        if left.is_zero() {
+        let wait = match limit {
+            Some(limit) => limit.saturating_sub(started.elapsed()).min(WINDOW_CHECK),
+            None => WINDOW_CHECK,
+        };
+        if wait.is_zero() {
             return;
         }
-        match rx.recv_timeout(left.min(WINDOW_CHECK)) {
+        match rx.recv_timeout(wait) {
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => return,
         }
@@ -455,8 +462,9 @@ fn ending_of(live: crate::places::Live) -> Ending {
 /// the backend closes the link, which sends `ssh -O exit` only to a master vr-ide owns (with the
 /// user's own ControlPath nothing is sent, m1); last a saved connection's own masters end, newest
 /// first, then its socket folder and its lock go. A saved connection's supervisor is waited for
-/// in full (its restart master ends before the lock goes); any other's for at most
-/// [`CLOSE_WAIT`]. The helper's end is bounded by
+/// in full while the window stays open (its restart master ends before the lock goes); once the
+/// window closes, and any other place's supervisor always, for at most [`CLOSE_WAIT`], so the
+/// ordered end still runs within the window's close. The helper's end is bounded by
 /// [`HELPER_END_WAIT`] (by [`CLOSE_WAIT`] once the window closes), each other server step by
 /// [`CLOSE_WAIT`]; the window's close waits for the worker ([`shutdown`]).
 fn end_later(app: &mut App, end: Ending) {
@@ -476,12 +484,18 @@ fn end_later(app: &mut App, end: Ending) {
         match supervisor {
             // A saved connection's lock and socket folder must outlive every master of it,
             // including a restart master the supervisor is still stopping: its thread is waited
-            // for in full (each restart step ends on the stop, by the master's own end ladder).
-            Some(sup) if owned.is_some() => sup.stop(),
+            // for in full (each restart step ends on the stop, by the master's own end ladder)
+            // until the window closes; then the rest of the end must not be cut off by the exit,
+            // and a restart master still running goes with the process (PDEATHSIG).
+            Some(sup) if owned.is_some() => {
+                bounded_unless_closing(&window_closing, None, move || sup.stop());
+            }
             Some(sup) => bounded(move || sup.stop()),
             None => {}
         }
-        bounded_helper_end(&window_closing, move || remote.shutdown(true));
+        bounded_unless_closing(&window_closing, Some(HELPER_END_WAIT), move || {
+            remote.shutdown(true);
+        });
         bounded(move || drop((watch, git)));
         let over = link.as_ref().or(owned.as_ref().map(|o| &o.link));
         if let (Some(u), Some(link)) = (uninstall, over) {

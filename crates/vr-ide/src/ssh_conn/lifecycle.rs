@@ -98,9 +98,10 @@ pub(crate) fn install_dir(app: &App, conn: ConnId, place: PlaceId) -> Option<Ins
     Some(live.install_dir.clone())
 }
 
-/// Disconnect of connection `id`: a running attempt is stopped; a connection that is up ends in
-/// the module's order, its place and its terminals with it, and shows Idle with a notice. The
-/// question about running programs and unsaved documents is asked before this (S8).
+/// Disconnect of connection `id`: a running attempt is stopped, a waiting connect dropped; a
+/// connection that is up ends in the module's order, its place and its terminals with it, and
+/// shows Idle with a notice. The question about running programs and unsaved documents is asked
+/// before this (S8).
 pub fn disconnect(app: &mut App, id: ConnId) {
     if end_conn(app, id) {
         let reg = &mut app.ssh.registry;
@@ -114,7 +115,7 @@ fn end_conn(app: &mut App, id: ConnId) -> bool {
     let Some(v) = app.ssh.registry.get_mut(&id) else {
         return false;
     };
-    if v.has_attempt() {
+    if v.has_attempt() || v.queued() {
         registry::stop(app, id);
         return false;
     }
@@ -197,9 +198,10 @@ pub fn remove(app: &mut App, id: ConnId) -> Result<(), RemoveError> {
     Ok(())
 }
 
-/// The window closes or reloads: every attempt stops and every connection that is up ends in
-/// the module's order; waits for those ends (each at most [`END_ALL_WAIT`]) and for the stopped
-/// attempts' workers (at most [`crate::remote::CLOSE_WAIT`]), which end their own masters.
+/// The window closes or reloads: every attempt stops, every waiting connect is dropped and every
+/// connection that is up ends in the module's order; waits for those ends (each at most
+/// [`END_ALL_WAIT`]) and for the stopped attempts' workers (at most
+/// [`crate::remote::CLOSE_WAIT`]), which end their own masters.
 pub fn disconnect_all(app: &mut App) {
     let ids: Vec<ConnId> = (app.ssh.registry.list().iter())
         .map(|v| v.entry.id)

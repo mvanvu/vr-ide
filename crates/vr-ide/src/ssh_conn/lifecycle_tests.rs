@@ -92,6 +92,8 @@ struct Rig {
     all_gone: AtomicBool,
     /// A restart's master waits for its login until the stop, then takes this long to end.
     hold_restart: Mutex<Option<Duration>>,
+    /// Cuts that end short (a test lets the held restart go before it ends).
+    release_restart: AtomicBool,
     restart: Mutex<Option<Box<RestartFn>>>,
     /// The helper the next connect starts.
     helpers: Mutex<VecDeque<Remote>>,
@@ -348,8 +350,12 @@ impl Connectors for FakeConnectors {
             while !stop.is_set() && Instant::now() < end {
                 thread::sleep(Duration::from_millis(2));
             }
+            push(&rig.log, format!("restart-stop-seen:{}", m.pid));
             // The master's own end ladder after the stop (`-O exit`, waits, TERM).
-            thread::sleep(takes);
+            let end = Instant::now() + takes;
+            while Instant::now() < end && !rig.release_restart.load(Ordering::SeqCst) {
+                thread::sleep(Duration::from_millis(2));
+            }
             let folder = (link.cm.socket().and_then(Path::parent)).is_some_and(Path::exists);
             let line = format!(
                 "restart-stopped:{}:locked={}:folder={folder}",
@@ -435,6 +441,7 @@ impl World {
             hold_login: AtomicBool::new(false),
             all_gone: AtomicBool::new(false),
             hold_restart: Mutex::new(None),
+            release_restart: AtomicBool::new(false),
             restart: Mutex::new(None),
             helpers: Mutex::default(),
             helper_now: Mutex::new(None),
@@ -659,6 +666,189 @@ fn a_disconnect_during_a_restart_keeps_the_lock_and_folder_until_that_master_end
     );
     assert!(!cm_dir.exists());
     assert!(w.lock_free(A));
+}
+
+/// Connection A is up, its helper dropped and a restart's master waits for its login; once
+/// stopped, that master takes `takes` to end (until the rig lets it go). Its socket folder.
+fn up_with_a_held_restart(w: &mut World, takes: Duration) -> PathBuf {
+    w.up(A);
+    let cm_dir = w.cm_dir(A);
+    *w.rig.hold_restart.lock().unwrap() = Some(takes);
+    for h in w.rig.handles.lock().unwrap().iter() {
+        h.kill();
+    }
+    w.until("a restart master waits for its login", |w| {
+        w.rig.starts.load(Ordering::SeqCst) == 1
+    });
+    cm_dir
+}
+
+/// The first log line starting with `prefix`, waited for.
+fn wait_line(w: &World, prefix: &str) -> String {
+    let end = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(l) = (lines(&w.rig.log).into_iter()).find(|l| l.starts_with(prefix)) {
+            return l;
+        }
+        assert!(Instant::now() < end, "{prefix}: {:?}", lines(&w.rig.log));
+        thread::sleep(Duration::from_millis(2));
+    }
+}
+
+/// After the window's close: the connect's master ended while the lock was still held, the
+/// socket folder and the lock went, all without waiting for the held restart master.
+fn assert_ended_in_order_without_the_restart(w: &World, cm_dir: &Path) {
+    let log = lines(&w.rig.log);
+    assert!(
+        (log.iter()).any(|l| l.starts_with("end:100:") && l.ends_with(":locked=true")),
+        "the connect's master ended, before the lock: {log:?}"
+    );
+    assert!(!cm_dir.exists(), "the socket folder goes: {log:?}");
+    assert!(w.lock_free(A), "the lock goes last");
+    assert!(
+        !log.iter().any(|l| l.starts_with("restart-stopped:")),
+        "the end did not wait for the held restart master: {log:?}"
+    );
+}
+
+/// SEC-S2-21 at quit: a restart master that ignores its stop for longer than the window's close
+/// waits for one end ([`END_ALL_WAIT`]): the ordered end still runs, the supervisor waited for
+/// at most [`crate::remote::CLOSE_WAIT`] once the window closes.
+#[test]
+fn at_quit_a_stuck_supervisor_does_not_hold_back_the_ordered_end() {
+    let mut w = World::one(AuthKind::Default);
+    let cm_dir = up_with_a_held_restart(&mut w, END_ALL_WAIT + Duration::from_secs(5));
+
+    let started = Instant::now();
+    crate::remote::shutdown(&mut w.app);
+    let took = started.elapsed();
+    assert_ended_in_order_without_the_restart(&w, &cm_dir);
+    assert!(took < END_ALL_WAIT, "within the window's close: {took:?}");
+    w.rig.release_restart.store(true, Ordering::SeqCst);
+    wait_line(&w, "restart-stopped:");
+}
+
+/// A Disconnect's end waits for the supervisor without a bound; the window closing meanwhile
+/// bounds that wait from then on, and the rest of the end runs in order.
+#[test]
+fn a_quit_during_a_disconnect_bounds_the_supervisor_wait_it_started_without_one() {
+    let mut w = World::one(AuthKind::Default);
+    let cm_dir = up_with_a_held_restart(&mut w, END_ALL_WAIT + Duration::from_secs(5));
+    disconnect(&mut w.app, A);
+    wait_line(&w, "restart-stop-seen:");
+    // The end waits for the supervisor past CLOSE_WAIT while the window is open.
+    thread::sleep(crate::remote::CLOSE_WAIT + Duration::from_millis(200));
+    assert!(!w.lock_free(A), "{:?}", lines(&w.rig.log));
+
+    let started = Instant::now();
+    crate::remote::shutdown(&mut w.app);
+    let took = started.elapsed();
+    assert_ended_in_order_without_the_restart(&w, &cm_dir);
+    assert!(took < END_ALL_WAIT, "within the window's close: {took:?}");
+    w.rig.release_restart.store(true, Ordering::SeqCst);
+    wait_line(&w, "restart-stopped:");
+}
+
+/// A Connect right after Disconnect, while this window's own end still holds the lock: the row
+/// shows Connecting (never another window's), a second Connect changes nothing, and the
+/// connect starts once that end let the lock go.
+#[test]
+fn a_connect_right_after_disconnect_waits_for_this_windows_end_then_connects() {
+    let mut w = World::one(AuthKind::Default);
+    up_with_a_held_restart(&mut w, Duration::from_secs(30));
+    disconnect(&mut w.app, A);
+    w.rig.new_helper();
+    registry::connect(&mut w.app, A, Started::User);
+    assert_eq!(
+        w.state(A),
+        Some(ConnState::Busy(Busy::Connecting)),
+        "this window's own end, not another window"
+    );
+    registry::connect(&mut w.app, A, Started::User);
+    w.tick();
+    assert_eq!(w.state(A), Some(ConnState::Busy(Busy::Connecting)));
+    assert!(!w.lock_free(A), "the end still holds the lock");
+    assert_eq!(w.rig.next_pid.load(Ordering::SeqCst), 102, "no master yet");
+
+    w.rig.release_restart.store(true, Ordering::SeqCst);
+    let end = Instant::now() + Duration::from_secs(10);
+    loop {
+        w.tick();
+        let s = w.state(A);
+        assert!(!matches!(s, Some(ConnState::Failed { .. })), "{s:?}");
+        if matches!(s, Some(ConnState::Connected { .. })) {
+            break;
+        }
+        assert!(Instant::now() < end, "{s:?}: {:?}", lines(&w.rig.log));
+        thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(pids(&w.masters(A)), vec![102], "one new connect");
+    assert_eq!(w.rig.next_pid.load(Ordering::SeqCst), 103);
+    assert!(!w.lock_free(A), "the new connection holds the lock");
+}
+
+/// Stop drops a connect that waits for this window's own end: Idle at once, nothing starts
+/// once the end let the lock go.
+#[test]
+fn stopping_a_connect_that_waits_for_this_windows_end_starts_nothing() {
+    let mut w = World::one(AuthKind::Default);
+    up_with_a_held_restart(&mut w, Duration::from_secs(30));
+    disconnect(&mut w.app, A);
+    w.rig.new_helper();
+    registry::connect(&mut w.app, A, Started::User);
+    assert_eq!(w.state(A), Some(ConnState::Busy(Busy::Connecting)));
+    registry::stop(&mut w.app, A);
+    assert_eq!(w.state(A), Some(ConnState::Idle));
+
+    w.rig.release_restart.store(true, Ordering::SeqCst);
+    w.until("the end let the lock go", |w| w.lock_free(A));
+    for _ in 0..5 {
+        w.tick();
+    }
+    assert_eq!(w.state(A), Some(ConnState::Idle));
+    assert_eq!(w.rig.next_pid.load(Ordering::SeqCst), 102, "no new master");
+}
+
+/// The window's close drops a connect that waits for this window's own end of it: no connect
+/// starts once that end let the lock go.
+#[test]
+fn a_quit_drops_a_connect_that_waits_for_this_windows_end() {
+    let mut w = World::one(AuthKind::Default);
+    up_with_a_held_restart(&mut w, Duration::from_secs(30));
+    disconnect(&mut w.app, A);
+    w.rig.new_helper();
+    registry::connect(&mut w.app, A, Started::User);
+    assert_eq!(w.state(A), Some(ConnState::Busy(Busy::Connecting)));
+
+    crate::remote::shutdown(&mut w.app);
+    assert!(w.lock_free(A), "{:?}", lines(&w.rig.log));
+    for _ in 0..5 {
+        w.tick();
+    }
+    assert_eq!(w.state(A), Some(ConnState::Idle));
+    assert_eq!(w.rig.next_pid.load(Ordering::SeqCst), 102, "no new master");
+    w.rig.release_restart.store(true, Ordering::SeqCst);
+    wait_line(&w, "restart-stopped:");
+}
+
+/// A test (form) of a connection this window still ends is refused as in use here, not as
+/// another window's.
+#[test]
+fn a_test_while_this_window_still_ends_the_connection_says_so() {
+    let mut w = World::one(AuthKind::Default);
+    up_with_a_held_restart(&mut w, Duration::from_secs(30));
+    disconnect(&mut w.app, A);
+    let entry = registry::list(&w.app)[0].entry.clone();
+    registry::test(&mut w.app, 9, entry, None);
+    w.tick();
+    let in_use = Some(crate::i18n::t(w.app.lang(), "ssh_attempt.in_use").to_string());
+    let done = (w.events.iter()).find_map(|e| match e {
+        ConnEvent::TestDone { form: 9, result } => Some(result),
+        _ => None,
+    });
+    assert_eq!(done, Some(&Err((Fail::OtherWindow, in_use))));
+    w.rig.release_restart.store(true, Ordering::SeqCst);
+    w.until("the end let the lock go", |w| w.lock_free(A));
 }
 
 #[test]

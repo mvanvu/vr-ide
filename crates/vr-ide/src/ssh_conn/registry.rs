@@ -11,7 +11,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -54,6 +54,9 @@ pub struct Registry {
     connectors: Arc<dyn Connectors>,
     /// The lifecycle's own work (its first pass, secret deletions; [`super::lifecycle`]).
     pub(super) life: super::lifecycle::LifeWork,
+    /// Each connection lock this window took ([`IdLock::held_mark`]): one still alive is held here,
+    /// by an attempt, a test, a connection that is up or the end of one on a worker.
+    own_locks: Vec<(ConnId, Weak<()>)>,
 }
 
 impl Default for Registry {
@@ -67,6 +70,7 @@ impl Default for Registry {
             secrets: Arc::new(OnceLock::new()),
             connectors: Arc::new(SshConnectors),
             life: super::lifecycle::LifeWork::default(),
+            own_locks: Vec::new(),
         }
     }
 }
@@ -99,6 +103,9 @@ pub struct ConnView {
     pub(super) gone: bool,
     /// The place the next connection of this id takes again (a retry after a login stop).
     refill: Option<PlaceId>,
+    /// A connect that waits for this window's own end of the connection to let the lock go
+    /// (a Connect right after Disconnect): it shows Connecting and starts at the [`tick`] after.
+    queued: Option<Started>,
 }
 
 impl std::fmt::Debug for ConnView {
@@ -111,6 +118,7 @@ impl std::fmt::Debug for ConnView {
             .field("held", &self.held.is_some())
             .field("automation_stopped", &self.automation_stopped)
             .field("live", &self.live.is_some())
+            .field("queued", &self.queued)
             .finish()
     }
 }
@@ -128,6 +136,7 @@ impl ConnView {
             storing: None,
             gone: false,
             refill: None,
+            queued: None,
         }
     }
 
@@ -164,6 +173,11 @@ impl ConnView {
     /// A typed secret is on its way into the keyring.
     pub(super) fn storing(&self) -> bool {
         self.storing.is_some()
+    }
+
+    /// A connect waits for this window's own end of the connection ([`ConnView::queued`]).
+    pub(super) fn queued(&self) -> bool {
+        self.queued.is_some()
     }
 
     /// Holds `secret` for this run as a keyring refusal would (tests).
@@ -429,6 +443,18 @@ impl Registry {
     /// A test of connection `id` runs.
     fn testing(&self, id: &ConnId) -> bool {
         self.tests.iter().any(|r| r.entry.id == *id)
+    }
+
+    /// This window still holds the lock of connection `id` (an end of it on a worker, when
+    /// nothing else of it runs here).
+    fn holds_lock(&self, id: &ConnId) -> bool {
+        (self.own_locks.iter()).any(|(i, w)| i == id && w.strong_count() > 0)
+    }
+
+    /// Records `lock` of connection `id` as taken by this window; locks let go are forgotten.
+    fn took_lock(&mut self, id: ConnId, lock: &IdLock) {
+        self.own_locks.retain(|(_, w)| w.strong_count() > 0);
+        self.own_locks.push((id, lock.held_mark()));
     }
 
     fn start(&mut self, job_of: impl FnOnce(u64) -> Job) -> Option<(u64, Spawned)> {
@@ -1073,6 +1099,7 @@ fn connect_with(app: &mut App, id: ConnId, started: Started, kept: &mut Option<I
     };
     if view.attempt.is_some()
         || view.live.is_some()
+        || view.queued.is_some()
         || matches!(view.state, ConnState::Connected { .. })
         || (started == Started::Automatic && view.automation_stopped)
     {
@@ -1101,7 +1128,12 @@ fn connect_with(app: &mut App, id: ConnId, started: Started, kept: &mut Option<I
     let lock = match kept.take() {
         Some(lock) => lock,
         None => match attempt::lock_id(&state_dir, &id) {
-            Ok(Some(lock)) => lock,
+            Ok(Some(lock)) => {
+                app.ssh.registry.took_lock(id, &lock);
+                lock
+            }
+            // This window's own end of the connection still runs: the connect waits for it.
+            Ok(None) if app.ssh.registry.holds_lock(&id) => return queue(app, id, started),
             Ok(None) => return fail_view(app, id, Fail::OtherWindow, None),
             Err(e) => {
                 let d = attempt::text_details(&e.to_string());
@@ -1151,6 +1183,37 @@ fn connect_with(app: &mut App, id: ConnId, started: Started, kept: &mut Option<I
     reg.events.push(ConnEvent::State(id));
 }
 
+/// A connect of `id` while this window's own end of that connection still holds its lock:
+/// the row shows Connecting, and the connect starts once that end let the lock go
+/// ([`start_queued`]); Stop, Disconnect and the window's close drop it.
+fn queue(app: &mut App, id: ConnId, started: Started) {
+    let reg = &mut app.ssh.registry;
+    if let Some(v) = reg.get_mut(&id) {
+        v.queued = Some(started);
+        v.state = ConnState::Busy(Busy::Connecting);
+        reg.events.push(ConnEvent::State(id));
+    }
+}
+
+/// The connects that waited for this window's own end of their connection start once that
+/// end let the lock go; one whose lock another window took meanwhile fails as usual.
+fn start_queued(app: &mut App) {
+    let reg = &mut app.ssh.registry;
+    let mut ready = Vec::new();
+    for v in reg.conns.iter_mut() {
+        let id = v.entry.id;
+        let ours = (reg.own_locks.iter()).any(|(i, w)| *i == id && w.strong_count() > 0);
+        if v.queued.is_some() && !ours {
+            ready.extend(v.queued.take().map(|s| (id, s)));
+            v.state = ConnState::Idle;
+            reg.events.push(ConnEvent::State(id));
+        }
+    }
+    for (id, started) in ready {
+        connect_with(app, id, started, &mut None);
+    }
+}
+
 /// Connects again after a failure. A connection whose reconnects gave up keeps its place: after
 /// a passing failure its supervisor runs one more cycle; after a stop that needs the user (a
 /// login, a host key, the keyring) its link ends, the place stays with its documents, and a new
@@ -1193,14 +1256,17 @@ pub fn retry(app: &mut App, id: ConnId) {
 }
 
 /// Stops the attempt of `id`: open questions are refused and the worker ends the master; the
-/// connection stays busy until the worker is done, then shows Idle.
+/// connection stays busy until the worker is done, then shows Idle. A connect that waits for
+/// this window's own end of the connection is dropped: Idle at once.
 pub fn stop(app: &mut App, id: ConnId) {
-    if let Some(a) = app
-        .ssh
-        .registry
-        .get_mut(&id)
-        .and_then(|v| v.attempt.as_mut())
+    let reg = &mut app.ssh.registry;
+    if let Some(v) = reg.get_mut(&id)
+        && v.queued.take().is_some()
     {
+        v.state = ConnState::Idle;
+        reg.events.push(ConnEvent::State(id));
+    }
+    if let Some(a) = reg.get_mut(&id).and_then(|v| v.attempt.as_mut()) {
         a.dismissed = true;
         a.refuse_open();
         a.cancel.store(true, Ordering::SeqCst);
@@ -1228,7 +1294,8 @@ pub fn test(app: &mut App, form: u64, entry: SavedConnection, typed: Option<Secr
         let d = attempt::text_details(i18n::t(lang, "ssh_attempt.too_many"));
         return fail(reg, Fail::HelperFailed { detail: d }, None);
     }
-    if reg.in_use(&entry.id) {
+    // Still ending in this window counts as in use here, not as another window's.
+    if reg.in_use(&entry.id) || reg.holds_lock(&entry.id) {
         let d = attempt::text_details(i18n::t(lang, "ssh_attempt.in_use"));
         return fail(reg, Fail::OtherWindow, d);
     }
@@ -1239,7 +1306,10 @@ pub fn test(app: &mut App, form: u64, entry: SavedConnection, typed: Option<Secr
         return fail(reg, Fail::HelperFailed { detail: None }, None);
     };
     let lock = match attempt::lock_id(&state_dir, &entry.id) {
-        Ok(Some(lock)) => lock,
+        Ok(Some(lock)) => {
+            reg.took_lock(entry.id, &lock);
+            lock
+        }
         Ok(None) => return fail(reg, Fail::OtherWindow, None),
         Err(e) => {
             let d = attempt::text_details(&e.to_string());
@@ -1371,13 +1441,15 @@ struct Up {
     opts: Option<ConnectOptions>,
 }
 
-/// One pass: attempts move on, connections that came up become SSH places.
+/// One pass: attempts move on, connections that came up become SSH places, connects that
+/// waited for this window's own end of their connection start.
 pub fn tick(app: &mut App, now: Instant) {
     let lang = app.lang();
     let reached = app.ssh.registry.pump(lang, now);
     for up in reached {
         place(app, up);
     }
+    start_queued(app);
 }
 
 /// A connection that came up becomes an SSH place with its first folder (the place a retry
