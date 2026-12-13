@@ -75,16 +75,7 @@ pub struct Palette {
 }
 
 /// Registered only so a `[terminal]` key can run them (D291, D330).
-const PALETTE_HIDDEN: &[&str] = &[
-    "terminal.new",
-    "terminal.close",
-    // The SSH commands run from `ctrl+f1`, `/remote`, the welcome screen and the
-    // explorer's SSH sections (header x, Enter, the section menu), not from the palette.
-    "remote.connect",
-    "remote.disconnect",
-    "remote.retry",
-    "remote.forget",
-];
+const PALETTE_HIDDEN: &[&str] = &["terminal.new", "terminal.close"];
 
 /// Commands the palette offers: every registered one except itself, the placeholders of later
 /// tasks and the palette-hidden ones.

@@ -162,9 +162,8 @@ pub struct RemoteSection {
 pub const MAX_SSH: usize = 8;
 
 /// `[[ssh]]`: one SSH place. Every path is a server path: never read on this disk, restored
-/// only as the place's section. Checked on load and save by the recent remote list's own rules
-/// (a valid target, one to a few plain absolute folders); `expanded` keeps only folders inside
-/// them.
+/// only as the place's section. Checked on load and save ([`checked`](SshSection::checked): a valid
+/// target, one to a few plain absolute folders); `expanded` keeps only folders inside them.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SshSection {
@@ -183,26 +182,24 @@ pub struct SshSection {
 }
 
 impl SshSection {
-    /// The entry as the file may keep it, or `None` when the recent remote list would refuse
-    /// its target or folders. Expanded folders outside the folders, the folders themselves,
-    /// repeats and paths that list would refuse are dropped, the rest sorted and capped.
+    /// The entry as the file may keep it, or `None` when its target or folders are refused (see
+    /// [`valid_entry`]). Expanded folders outside the folders, the folders themselves, repeats and
+    /// paths refused there are dropped, the rest sorted and capped.
     fn checked(target: &str, folders: Vec<PathBuf>, expanded: &[PathBuf]) -> Option<SshSection> {
-        let e = crate::ssh::remote_recent::Entry::new(target, folders)?;
+        let (host, folders) = valid_entry(target, folders)?;
         let mut kept: Vec<PathBuf> = expanded
             .iter()
-            .filter(|p| !e.folders.contains(p) && e.folders.iter().any(|f| p.starts_with(f)))
-            // The same rules as a folder of the list (plain, absolute, nothing hidden).
-            .filter(|p| {
-                crate::ssh::remote_recent::Entry::new(&e.host, vec![(*p).clone()]).is_some()
-            })
+            .filter(|p| !folders.contains(p) && folders.iter().any(|f| p.starts_with(f)))
+            // The same rules as a folder of the entry (plain, absolute, nothing hidden).
+            .filter(|p| folder_ok(p))
             .cloned()
             .collect();
         kept.sort();
         kept.dedup();
         kept.truncate(MAX_EXPANDED);
         Some(SshSection {
-            target: e.host,
-            folders: e.folders,
+            target: host,
+            folders,
             expanded: kept,
             ..Default::default()
         })
@@ -298,9 +295,6 @@ pub struct Restore {
     keeper: Keeper,
     session: Option<Session>,
     notices: Vec<(NoticeLevel, StartNotice)>,
-    /// Started by an IDE reload (D116): the places come first in the recent remote list even in
-    /// a window that does not keep the session (it was this window's own).
-    reloaded: bool,
     /// The reload file read: removed once the restore is done (a crash before leaves it for
     /// another `--reload` start).
     reload_file: Option<PathBuf>,
@@ -371,7 +365,6 @@ pub fn start(dir: &Path) -> Started {
             keeper: Keeper::new(file, lock),
             session,
             notices,
-            reloaded: false,
             reload_file: None,
         },
     }
@@ -444,7 +437,6 @@ pub fn start_reload(dir: &Path, pid: u32) -> Started {
             keeper: Keeper::new(dir.join(SESSION_FILE), lock),
             session,
             notices,
-            reloaded: true,
             reload_file,
         },
     }
@@ -477,10 +469,9 @@ pub fn restore(app: &mut App, r: Restore) {
         keeper,
         session,
         notices,
-        reloaded,
         reload_file,
     } = r;
-    restore_session(app, keeper, session, notices, reloaded);
+    restore_session(app, keeper, session, notices);
     // One shot, once the restore is done: a second start never runs the commands again.
     if let Some(f) = reload_file {
         let _ = std::fs::remove_file(f);
@@ -492,7 +483,6 @@ fn restore_session(
     keeper: Keeper,
     session: Option<Session>,
     notices: Vec<(NoticeLevel, StartNotice)>,
-    reloaded: bool,
 ) {
     for (level, notice) in notices {
         app.notify(level, notice.text(app.lang()));
@@ -501,8 +491,7 @@ fn restore_session(
     let Some(s) = session else {
         return;
     };
-    let recent = keeper_saves(app) || reloaded;
-    restore_places(app, &s.ssh, recent);
+    restore_places(app, &s.ssh);
     restore_explorer(app, &s.expanded);
     let skipped = restore_tabs(app, &s);
     let commands = s.reload.as_ref().map_or(&[][..], |r| &r.commands[..]);
@@ -550,9 +539,8 @@ fn keeper_saves(app: &App) -> bool {
 /// Each saved SSH place comes back disconnected (SEC-S5, SEC-R17, D118-4): its section shows
 /// its folders and keeps its expanded folders, and nothing is connected, started or read (on
 /// this disk or the server) until Enter or a click on its header connects it with the visible
-/// login. A target already in the window is not added twice. `recent`: the places go first in
-/// the recent remote list too (the window that keeps the session, or a reload).
-fn restore_places(app: &mut App, entries: &[SshSection], recent: bool) {
+/// login. A target already in the window is not added twice.
+fn restore_places(app: &mut App, entries: &[SshSection]) {
     use crate::places::{SshState, SshWorkspace};
     let mut added = Vec::new();
     for e in entries {
@@ -586,12 +574,6 @@ fn restore_places(app: &mut App, entries: &[SshSection], recent: bool) {
         // Only names: the folders are read once the place is connected.
         if let Some(s) = app.explorer.sections.iter_mut().find(|s| s.place == id) {
             s.tree.expanded.extend(expanded.iter().cloned());
-        }
-    }
-    if recent {
-        // Last first, so the first place saved ends up first in the list.
-        for e in entries.iter().rev() {
-            app.remote_ui.record_recent(&e.target, e.folders.clone());
         }
     }
     app.dirty = true;
@@ -1199,7 +1181,7 @@ pub fn snapshot(app: &App) -> Session {
 
 /// Each SSH place as its `[[ssh]]` entry, in the order they were added: its folders (those
 /// found missing on the server too, so the next start looks again) and its section's expanded
-/// folders. A folder the recent remote list would refuse is dropped alone; a place left with no
+/// folders. A folder [`folder_ok`] refuses is dropped alone; a place left with no
 /// folder or with no valid target is left out.
 fn ssh_sections(app: &App) -> Vec<SshSection> {
     app.places
@@ -1212,10 +1194,8 @@ fn ssh_sections(app: &App) -> Vec<SshSection> {
                     folders.push(m.clone());
                 }
             }
-            // One folder the list would refuse drops that folder only, not its place.
-            folders.retain(|f| {
-                crate::ssh::remote_recent::Entry::new(&s.target, vec![f.clone()]).is_some()
-            });
+            // One refused folder drops that folder only, not its place.
+            folders.retain(|f| folder_ok(f));
             let expanded: Vec<PathBuf> = app
                 .explorer
                 .section(s.id())
@@ -1266,7 +1246,7 @@ pub fn sanitize(mut s: Session) -> Session {
             },
         );
     }
-    // An entry the recent remote list would refuse (bad target or folders) is dropped; one
+    // An entry [`valid_entry`] refuses (bad target or folders) is dropped; one
     // place per target (SEC-S7), the first kept.
     let mut targets: Vec<String> = Vec::new();
     s.ssh = std::mem::take(&mut s.ssh)
@@ -1586,6 +1566,43 @@ fn utf8(p: &Path) -> bool {
 /// Absolute with no `.` or `..` parts.
 fn plain_absolute(p: &Path) -> bool {
     p.is_absolute() && normalize(p) == p
+}
+
+/// The target and folders of an `[[ssh]]` entry as the session may keep them, or `None` when the
+/// target is not valid, there is no folder or more than [`MAX_ENTRY_FOLDERS`], or a folder is
+/// refused by [`folder_ok`]. Repeated folders are kept once.
+fn valid_entry(target: &str, folders: Vec<PathBuf>) -> Option<(String, Vec<PathBuf>)> {
+    let target = crate::ssh::Target::parse(target)?;
+    let mut kept: Vec<PathBuf> = Vec::new();
+    for f in folders {
+        if !folder_ok(&f) {
+            return None;
+        }
+        if !kept.contains(&f) {
+            kept.push(f);
+        }
+    }
+    if kept.is_empty() || kept.len() > MAX_ENTRY_FOLDERS {
+        return None;
+    }
+    Some((target.as_str().to_string(), kept))
+}
+
+/// Folders of one `[[ssh]]` entry at most.
+const MAX_ENTRY_FOLDERS: usize = 32;
+
+/// An absolute, UTF-8 path without `..`, control characters or the direction and invisible
+/// characters the screen filter shows as `<U+XXXX>`.
+fn folder_ok(p: &Path) -> bool {
+    let Some(s) = p.to_str() else {
+        return false;
+    };
+    p.is_absolute()
+        && !p
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+        && !s.chars().any(crate::ui::safe_text::is_unsafe_char)
+        && !s.chars().any(char::is_control)
 }
 
 fn clamp_usize(n: u64, max: usize) -> usize {

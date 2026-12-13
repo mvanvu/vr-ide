@@ -1016,11 +1016,6 @@ fn ssh_restored_disconnected_no_spawn() {
             .any(|r| r.place == id && r.depth > 0),
         "no row under the section's folder"
     );
-    let first = app.remote_ui.recent.first().expect("a recent remote row");
-    assert_eq!(
-        (first.host.as_str(), &first.folders[..]),
-        ("bob@devbox", std::slice::from_ref(&t.api))
-    );
     let snap = session::snapshot(&app);
     assert_eq!(
         snap.ssh,
@@ -1160,7 +1155,7 @@ fn missing_server_folder_shown_missing() {
 
 /// Plan ssh-ws §2 Session format: an old file's `[remote]` is read as one `[[ssh]]` entry (its
 /// window had no local folder: the local fields stay empty) and never written again. Entries
-/// are checked as the recent remote list checks its rows, one per target, at most `MAX_SSH`.
+/// are checked one per target, at most `MAX_SSH`.
 #[test]
 fn old_remote_section_migrates() {
     let t = tree();

@@ -53,9 +53,6 @@ const CRIT_AT: f32 = 85.0;
 /// The command the welcome screen's Add workspace button runs (AC-2, D2).
 pub const ADD_WORKSPACE_COMMAND: &str = "workspace.add_workspace";
 
-/// The command the welcome screen's SSH entry runs (AC-R1): the host list of `/remote`.
-pub const REMOTE_CONNECT_COMMAND: &str = "remote.connect";
-
 /// The command the welcome screen's Disk Cleanup button runs (02_plan-cleanup.md §3).
 pub const DISK_CLEANUP_COMMAND: &str = crate::commands::cleanup::OPEN;
 
@@ -75,18 +72,11 @@ pub fn add_workspace_face(app: &App) -> String {
 /// The action list shown without a folder, one button per row in this order. Rows suit any
 /// width (40 columns too); the layout below keeps room for three of them at 80x24 and 40x12.
 fn actions(app: &App) -> Vec<Action> {
-    vec![
-        Action {
-            face: add_workspace_face(app),
-            command: ADD_WORKSPACE_COMMAND,
-            hit: WelcomeHit::AddWorkspace,
-        },
-        Action {
-            face: format!(" {} ", app.t("welcome.remote_connect")),
-            command: REMOTE_CONNECT_COMMAND,
-            hit: WelcomeHit::RemoteConnect,
-        },
-    ]
+    vec![Action {
+        face: add_workspace_face(app),
+        command: ADD_WORKSPACE_COMMAND,
+        hit: WelcomeHit::AddWorkspace,
+    }]
 }
 
 /// What a click on the welcome screen reaches.
@@ -96,8 +86,6 @@ pub enum WelcomeHit {
     Recent(usize),
     /// The Add workspace button.
     AddWorkspace,
-    /// The SSH entry: `remote.connect` (AC-R1).
-    RemoteConnect,
     /// The Disk Cleanup button beside the free space (`cleanup.open`); never shown while an
     /// SSH place is active (LocalOnly).
     DiskCleanup,

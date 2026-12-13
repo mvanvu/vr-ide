@@ -47,14 +47,6 @@ pub enum PickFor {
     /// Welcome "Add workspace" (shift+f1): the folder is added as one more root (`/ws add`
     /// rules, D-WS2-1); nothing is replaced or closed.
     AddWorkspace,
-    /// Add Folder on SSH place `.0` (R28e): the server folder picked is added to that place's
-    /// section, checked by its helper.
-    AddFolder(vr_core::place::PlaceId),
-    /// Open on SSH place `.0`: the server folder picked becomes that place's only folder.
-    OpenServerFolder(vr_core::place::PlaceId),
-    /// The SSH connect (R28, AC-R5): a folder of the server, read through the helper; picking
-    /// opens it as the window's remote workspace, Esc ends the connect.
-    RemoteConnect,
 }
 
 /// Counts a reader thread as running until it ends.

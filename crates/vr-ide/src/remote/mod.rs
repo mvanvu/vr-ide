@@ -20,7 +20,6 @@ use std::time::{Duration, Instant};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, MouseEvent};
 
 use crate::app::{App, NoticeLevel};
-use crate::ssh::remote_recent;
 use crate::ui::dialog::Outcome as DialogOutcome;
 use connect::{
     Backend, Connect, Connected, Event, Link, Notice, Outcome, Request, SshBackend, Stage,
@@ -31,7 +30,6 @@ use vr_remote::remote::{LinkState, Remote};
 use vr_remote::ssh::scripts::InstallDir;
 
 use crate::commands::terminal::{self, TermTab};
-use crate::folder_picker::{FolderPicker, PickFor, ReadResult, Reader};
 
 /// What the remote side of the UI shows besides the workspace (progress popup, link state),
 /// kept on `App::remote_ui`.
@@ -42,13 +40,9 @@ pub struct RemoteUi {
     pub backend: Arc<dyn Backend>,
     /// What the window must do, oldest first ([`take_events`]).
     events: Vec<Event>,
-    /// The recent remote list file (`<state dir>/remote-recent`); `None`: nothing is kept.
-    pub recent_file: Option<PathBuf>,
-    /// The recent remote workspaces, most recent first.
-    pub recent: Vec<remote_recent::Entry>,
     /// vr-ide's state folder (`RemoteUi::load`): ssh's working folder and the control folder.
     pub state_dir: Option<PathBuf>,
-    /// A started helper on its way into the window (folder picker, opening, switch).
+    /// A started helper on its way into the window (opening, switch).
     pub handover: Option<Handover>,
     /// The connect's login tab once the master answered: out of the panel, still running
     /// (`ControlPersist=no` ties the master to it).
@@ -77,8 +71,6 @@ impl Default for RemoteUi {
             connect: None,
             backend: Arc::new(SshBackend),
             events: Vec::new(),
-            recent_file: None,
-            recent: Vec::new(),
             state_dir: None,
             handover: None,
             login_tab: None,
@@ -96,7 +88,6 @@ impl std::fmt::Debug for RemoteUi {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("RemoteUi")
             .field("connecting", &self.connect.as_ref().map(|c| &c.target))
-            .field("recent", &self.recent.len())
             .field("handover", &self.handover.as_ref().map(|h| &h.target))
             .field("login_hidden", &self.login_tab.is_some())
             .finish_non_exhaustive()
@@ -109,54 +100,9 @@ impl RemoteUi {
         self.login_tab.is_some()
     }
 
-    /// What the window keeps for SSH workspaces in `state_dir`: the recent remote list (read
-    /// only, SEC-R17) and the folder ssh runs in.
+    /// What the window keeps for SSH workspaces in `state_dir`: the folder ssh runs in.
     pub fn load(&mut self, state_dir: &Path) {
         self.state_dir = Some(state_dir.to_path_buf());
-        self.load_recent(state_dir);
-    }
-
-    /// Reads the recent remote list of `state_dir`. Reading the list never connects
-    /// (SEC-R17, D36 Q3): a row connects only when the user picks it.
-    pub fn load_recent(&mut self, state_dir: &Path) {
-        let file = state_dir.join(remote_recent::FILE);
-        self.recent = remote_recent::load(&file);
-        self.recent_file = Some(file);
-    }
-
-    /// Puts a remote workspace first in the recent remote list (its own 0600 file; never the
-    /// local recent files or workspaces, AC-R20, SEC-R27). Returns whether it was written.
-    pub fn record_recent(&mut self, host: &str, folders: Vec<PathBuf>) -> bool {
-        let (Some(file), Some(entry)) =
-            (&self.recent_file, remote_recent::Entry::new(host, folders))
-        else {
-            return false;
-        };
-        match remote_recent::record(file, &entry) {
-            Ok(list) => {
-                self.recent = list;
-                true
-            }
-            Err(_) => false,
-        }
-    }
-
-    /// Takes every entry of `target` out of the recent remote list, in memory and in its file
-    /// (Forget SSH target, AC-S7). `false`: the file could not be rewritten (the entries are
-    /// gone from this window's list all the same).
-    pub fn forget_recent(&mut self, target: &crate::ssh::Target) -> bool {
-        self.recent
-            .retain(|e| !crate::ssh::Target::parse(&e.host).is_some_and(|t| t.same_place(target)));
-        match &self.recent_file {
-            Some(file) => match remote_recent::remove_target(file, target) {
-                Ok(list) => {
-                    self.recent = list;
-                    true
-                }
-                Err(_) => false,
-            },
-            None => true,
-        }
     }
 }
 
@@ -361,27 +307,6 @@ fn root_answer(c: &mut Connect, answer: DialogOutcome) -> Outcome {
     }
 }
 
-/// What a row of the host list does when chosen.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum HostPick {
-    /// Connect to this target (typed or a config host).
-    Host(String),
-    /// Open this recent remote workspace (index into `RemoteUi::recent`).
-    Recent(usize),
-    /// Nothing: the typed text is not a valid target, or the list is empty.
-    None,
-}
-
-/// One row of the host list (AC-R1).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct HostRow {
-    /// The target, or for a recent row the target and its folders.
-    pub label: String,
-    /// The kind on the right: recent, ssh config, connect; or the message of an info row.
-    pub hint: String,
-    pub pick: HostPick,
-}
-
 /// The connection of SSH place `place`, while it has one.
 pub(crate) fn remote_of(app: &App, place: crate::places::PlaceId) -> Option<&Remote> {
     app.places.ssh(place)?.live().map(|l| &l.remote)
@@ -402,96 +327,11 @@ pub(crate) fn host(app: &App, place: crate::places::PlaceId) -> String {
     }
 }
 
-/// The host list for `typed`: `#n` alone is the n-th recent remote workspace (or says there is
-/// none with that number); otherwise a typed valid target first (or the "not a valid target"
-/// row when it names no listed host), then recent remote workspaces, then the given config
-/// hosts, each filtered by the typed text. With nothing to list: the empty-state row.
-pub fn host_rows(app: &App, config_hosts: &[String], typed: &str) -> Vec<HostRow> {
-    let typed = typed.trim();
-    let needle = typed.to_lowercase();
-    let matches = |s: &str| needle.is_empty() || s.to_lowercase().contains(&needle);
-    let mut rows = Vec::new();
-    // `#n` names the n-th recent row, as Enter resolves it (`#` is outside the target charset).
-    if let Some(n) = typed.strip_prefix('#') {
-        let i = (n.parse::<usize>().ok())
-            .and_then(|n| n.checked_sub(1))
-            .filter(|&i| i < app.remote_ui.recent.len());
-        return match i {
-            Some(i) => vec![recent_row(app, i, &app.remote_ui.recent[i])],
-            None => vec![HostRow {
-                label: crate::ui::safe_text::sanitize(typed),
-                hint: app.t("rconnect.no_recent").to_string(),
-                pick: HostPick::None,
-            }],
-        };
-    }
-    let recent: Vec<(usize, &remote_recent::Entry)> = app
-        .remote_ui
-        .recent
-        .iter()
-        .enumerate()
-        .filter(|(_, e)| {
-            matches(&e.host) || e.folders.iter().any(|f| matches(&f.to_string_lossy()))
-        })
-        .collect();
-    let hosts: Vec<&String> = config_hosts
-        .iter()
-        .filter(|h| crate::ssh::Target::parse(h).is_some() && matches(h))
-        .collect();
-    if !typed.is_empty() && !config_hosts.iter().any(|h| h == typed) {
-        match crate::ssh::Target::parse(typed) {
-            Some(t) => rows.push(HostRow {
-                label: t.as_str().to_string(),
-                hint: app.t("ssh.row_connect").to_string(),
-                pick: HostPick::Host(t.as_str().to_string()),
-            }),
-            None if recent.is_empty() && hosts.is_empty() => rows.push(HostRow {
-                label: crate::ui::safe_text::sanitize(typed),
-                hint: app.t("ssh.err_not_valid").to_string(),
-                pick: HostPick::None,
-            }),
-            None => {}
-        }
-    }
-    for (i, e) in recent {
-        rows.push(recent_row(app, i, e));
-    }
-    for h in hosts {
-        rows.push(HostRow {
-            label: h.clone(),
-            hint: app.t("ssh.row_config").to_string(),
-            pick: HostPick::Host(h.clone()),
-        });
-    }
-    if rows.is_empty() && typed.is_empty() {
-        rows.push(HostRow {
-            label: String::new(),
-            hint: app.t("rconnect.no_hosts").to_string(),
-            pick: HostPick::None,
-        });
-    }
-    rows
-}
-
-/// The row of recent remote workspace `i` (`e`): its target and server folders.
-fn recent_row(app: &App, i: usize, e: &remote_recent::Entry) -> HostRow {
-    let folders: Vec<String> = e
-        .folders
-        .iter()
-        .map(|f| crate::ui::safe_text::sanitize(&f.to_string_lossy()))
-        .collect();
-    HostRow {
-        label: format!("{}  {}", e.host, folders.join(", ")),
-        hint: app.t("ssh.row_recent").to_string(),
-        pick: HostPick::Recent(i),
-    }
-}
-
 // ---- the window's side of the connect (R28d) ------------------------------------------------
 
 /// A started helper on its way into the window.
 pub struct Handover {
-    /// The validated target (title of the picker, the place, the recent list).
+    /// The validated target (the place).
     pub target: String,
     link: Link,
     remote: Remote,
@@ -504,8 +344,6 @@ pub struct Handover {
 
 /// Where a [`Handover`] is.
 pub enum Phase {
-    /// The folder picker on the server is open.
-    Picking,
     /// The folders are being opened on the helper (off the UI thread); once open they become
     /// a new SSH place of the window (`add_place`).
     Opening(Receiver<Result<Opened, String>>),
@@ -552,8 +390,7 @@ fn place_of_target(app: &App, target: &str) -> Option<crate::places::PlaceId> {
         .map(|s| s.id())
 }
 
-/// `remote.connect` / `/remote`: the request for `target` (a recent row's `folders`, else the
-/// picker follows) with `remote.install_dir` and `remote.helper_download` of the settings.
+/// The request for `target` with its `folders` and `remote.install_dir` and `remote.helper_download` of the settings.
 pub fn request_for(app: &App, target: &str, folders: Vec<PathBuf>) -> Request {
     let state = app
         .remote_ui
@@ -769,7 +606,8 @@ fn close_login(app: &mut App) {
     }
 }
 
-/// The helper runs: the folder picker on the server's home, or a recent row's folders.
+/// The helper runs: its folders are opened on it, off the UI thread (a slow link must not
+/// freeze the window).
 fn start_handover(app: &mut App, c: Connected) {
     let Connected {
         target,
@@ -780,65 +618,19 @@ fn start_handover(app: &mut App, c: Connected) {
         ..
     } = c;
     let fs = RemoteFs::new(remote.clone());
-    let home = remote.info().home.clone();
+    let (tx, rx) = mpsc::channel();
+    let opener = fs.clone();
+    std::thread::spawn(move || {
+        let _ = tx.send(open_each(&opener, &folders));
+    });
     app.remote_ui.handover = Some(Handover {
-        target: target.clone(),
+        target,
         link,
         remote,
-        fs: fs.clone(),
+        fs,
         reconnect,
-        phase: Phase::Picking,
+        phase: Phase::Opening(rx),
     });
-    if !folders.is_empty() {
-        open_folders(app, folders);
-        return;
-    }
-    let reader: Reader = Arc::new(move |dir: &Path| browse(&fs, dir));
-    let picker = FolderPicker::with_reader(&home, &home, reader, crate::folder_picker::LOAD_WAIT)
-        .titled(app.tf("rconnect.picker_title", &[("target", &target)]));
-    app.show_folder_picker(picker, PickFor::RemoteConnect);
-}
-
-/// The sub-folders of a server folder, for the picker (runs on the picker's thread). The error
-/// text is the helper's, made safe to show.
-pub(crate) fn browse(fs: &RemoteFs, dir: &Path) -> ReadResult {
-    let list = fs.browse(dir, true).map_err(|e| {
-        format!(
-            "cannot read: {}",
-            crate::ui::safe_text::sanitize(&e.to_string())
-        )
-    })?;
-    Ok(crate::folder_picker::folders_of(list))
-}
-
-/// A folder of the server was picked: it is opened on the helper, then the window switches.
-pub fn folder_picked(app: &mut App, path: PathBuf) {
-    if app
-        .remote_ui
-        .handover
-        .as_ref()
-        .is_some_and(|h| matches!(h.phase, Phase::Picking))
-    {
-        open_folders(app, vec![path]);
-    }
-}
-
-/// Esc in the server's folder picker: the connect ends, the window is unchanged.
-pub fn picker_cancelled(app: &mut App) {
-    end_handover(app, true);
-}
-
-/// Opens `folders` on the helper off the UI thread (a slow link must not freeze the window).
-fn open_folders(app: &mut App, folders: Vec<PathBuf>) {
-    let Some(h) = app.remote_ui.handover.as_mut() else {
-        return;
-    };
-    let (tx, rx) = mpsc::channel();
-    let fs = h.fs.clone();
-    std::thread::spawn(move || {
-        let _ = tx.send(open_each(&fs, &folders));
-    });
-    h.phase = Phase::Opening(rx);
     app.dirty = true;
 }
 
@@ -881,7 +673,6 @@ fn poll_handover(app: &mut App) {
         return;
     };
     match &h.phase {
-        Phase::Picking => {}
         Phase::Opening(rx) => {
             let opened = match rx.try_recv() {
                 Ok(r) => r,
@@ -929,12 +720,6 @@ fn open_failed(app: &mut App, target: &str, error: &str) {
     app.error(text);
 }
 
-/// Opens no folder on the handover's helper (tests: the end of a connect that opened none).
-#[cfg(test)]
-pub(crate) fn open_no_folder(app: &mut App) {
-    open_folders(app, Vec::new());
-}
-
 /// The opened folders without the file system (they are server paths, compared as stored like
 /// `Workspace::add_checked`): a folder that repeats, sits in or holds an earlier one is left
 /// out by the workspace's own nesting rule (`workspace::check_against`). `None` without a
@@ -970,8 +755,7 @@ fn end_handover(app: &mut App, cancelled: bool) {
 
 /// The connect's folders are open on the helper (plan ssh-ws §2 Connect): the window stays
 /// local and gains an SSH place for the target ([`App::add_ssh`]) with these folders, the
-/// hidden login tab, the link and its reconnect supervisor, and its `SSH: <target>` tab; the
-/// folders go first in the recent remote list (AC-S1, AC-R20). No question is asked: the local
+/// hidden login tab, the link and its reconnect supervisor, and its `SSH: <target>` tab; No question is asked: the local
 /// workspace and its tabs are untouched. `refill`: the place already on this target takes it
 /// instead ([`App::refill_ssh`]), with `missing` as its folders the server does not have; a
 /// link it still holds (dropped, or back by itself meanwhile) is ended first.
@@ -1008,7 +792,6 @@ fn add_place(
         Ok(id) => {
             app.remote_ui.helper_dirs.retain(|(p, _)| *p != id);
             app.remote_ui.helper_dirs.push((id, helper_dir));
-            app.remote_ui.record_recent(&h.target, folders);
             crate::commands::explorer::reveal_section(app, id);
             return;
         }

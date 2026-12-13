@@ -554,9 +554,6 @@ fn reload_of_a_remote_window_lists_its_workspace_to_reconnect() {
     assert_eq!(app.places.all().len(), 1);
     assert!(!app.places.all()[0].is_live(), "nothing connects by itself");
     assert!(app.workspace.is_empty());
-    let first = app.remote_ui.recent.first().expect("a recent remote row");
-    assert_eq!(first.host, "bob@h");
-    assert_eq!(first.folders, vec![PathBuf::from("/home/bob/proj")]);
     assert!(
         texts(&app).iter().any(|t| t.starts_with("Reloaded")),
         "{:?}",

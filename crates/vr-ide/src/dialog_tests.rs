@@ -1310,10 +1310,10 @@ fn palette_key_column_shows_the_one_key() {
         app.run_command("app.palette", CmdArgs::None);
         let items = app.palette.as_ref().unwrap().items.clone();
         let keys = |name: &str| items.iter().find(|i| i.name == name).unwrap().keys.clone();
-        // The palette does not list itself, nor the hidden SSH connect (ctrl+f1 runs it).
+        // The palette does not list itself.
         for &(_, k, cmd) in crate::app_tests::KEYSET_V2
             .iter()
-            .filter(|e| e.2 != "app.palette" && e.2 != "remote.connect")
+            .filter(|e| e.2 != "app.palette")
         {
             assert_eq!(keys(cmd), k, "{cmd} {enhanced}");
         }
@@ -1333,46 +1333,5 @@ fn palette_key_column_shows_the_one_key() {
         assert_eq!(keys("file.save"), "ctrl+s", "{enhanced}");
         assert!(items.iter().all(|i| !i.keys.contains(" / ")));
         assert!(items.iter().all(|i| !i.keys.contains("alt")));
-    }
-}
-
-/// The SSH commands (ctrl+f1, `/remote`, the SSH sections) are neither listed nor found
-/// by the palette; they stay registered for their keys.
-#[test]
-fn palette_hides_every_ssh_command_but_they_stay_registered() {
-    const SSH: &[&str] = &[
-        "remote.connect",
-        "remote.disconnect",
-        "remote.retry",
-        "remote.forget",
-    ];
-    let (mut app, _) = test_app(Path::new("/p"));
-    app.run_command("app.palette", CmdArgs::None);
-    let listed = |app: &App| {
-        app.palette
-            .as_ref()
-            .unwrap()
-            .items
-            .iter()
-            .map(|i| i.name.to_string())
-            .collect::<Vec<_>>()
-    };
-    let all = listed(&app);
-    assert!(all.iter().any(|n| n == "file.save"));
-    for id in SSH {
-        assert!(crate::commands::find(id).is_some(), "{id} stays registered");
-        assert!(!all.iter().any(|n| n == id), "{id} listed");
-        app.palette.as_mut().unwrap().input.set(id);
-        crate::commands::palette::refilter(&mut app);
-        assert!(!listed(&app).iter().any(|n| n == id), "{id} found by name");
-    }
-    for q in ["SSH:", "Connect to Host", "Forget Target"] {
-        app.palette.as_mut().unwrap().input.set(q);
-        crate::commands::palette::refilter(&mut app);
-        let found = listed(&app);
-        assert!(
-            !found.iter().any(|n| SSH.contains(&n.as_str())),
-            "{q}: {found:?}"
-        );
     }
 }

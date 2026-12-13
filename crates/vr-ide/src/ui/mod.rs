@@ -9,7 +9,6 @@ pub mod find_bar;
 pub mod folder_picker;
 pub mod layout;
 pub mod palette;
-pub mod remote_view;
 pub mod safe_text;
 pub mod search_panel;
 pub mod ssh_form;
@@ -63,7 +62,6 @@ fn draw_layers(frame: &mut Frame, app: &mut App, theme: &Theme) {
         if let Some((p, _)) = &mut app.folder_picker {
             folder_picker::render(frame, area, p, theme, lang);
         }
-        remote_view::render(frame, area, app, theme);
         app.syntax.frame_drawn();
         return;
     }
@@ -122,8 +120,6 @@ fn draw_layers(frame: &mut Frame, app: &mut App, theme: &Theme) {
     if let Some((p, _)) = &mut app.folder_picker {
         folder_picker::render(frame, area, p, theme, lang);
     }
-    // The connect progress sits under a dialog it asks (root confirmation).
-    remote_view::render(frame, area, app, theme);
     ssh_form::render(frame, area, app, theme);
     if let Some(d) = &mut app.dialog {
         d.widget.render(frame, area, theme, lang);

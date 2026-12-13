@@ -77,11 +77,6 @@ const ALLOWED_PROGRAMS: &[&str] = &["ssh", "curl"];
 /// server that landed on this disk, which only this check sees in [`Layout::Home`] (review R35
 /// F2).
 const OWN_STATE: &[&str] = &[
-    // The recent remote rows a remote window keeps (ssh/remote_recent.rs), and the lock every
-    // change of them holds (ssh/remote_recent.rs `with_lock`); its temp file is renamed away before
-    // any snapshot.
-    "remote-recent",
-    "remote-recent.lock",
     // session.toml, the recent workspaces and the recent files (vr-ide's own state).
     "session.toml",
     "recent.toml",
@@ -879,7 +874,7 @@ fn alive(h: &Host) -> bool {
 
 /// The self-tests' turn to local within a step: the user leaves the SSH place for LOCAL (the
 /// editor focused with no server tab, LOCAL the place last used), the place staying open. The
-/// sweep's `remote.disconnect` closes the place for real since S10b (its tabs, its section and
+/// sweep's close of a place is real since S10b (its tabs, its section and
 /// its connection end, so the next step gets a spare connection, [`Sweep::with_host`]); this
 /// turn closes nothing.
 fn leave_place(app: &mut App) {
@@ -1669,8 +1664,7 @@ impl<'a> Sweep<'a> {
     }
 
     /// `f` with the (first) server on a live connection: the sweep's own, or a spare one once
-    /// a step ended that connection (a command that ends a link, `remote.disconnect`, does so
-    /// by design).
+    /// a step ended that connection (a step that ends a link does so by design).
     fn with_host<R>(&self, f: impl FnOnce(&Host) -> R) -> R {
         let mut spare = self.spare.borrow_mut();
         if spare.is_none() && alive(self.host) {
@@ -2664,8 +2658,8 @@ fn remote_guard_home_overlap_explorer_commands() {
 /// saves session.toml with `roots`, tabs, expanded folders and terminal folders
 /// empty, and the server paths nowhere but in the place's own `[[ssh]]` entry. The recent files
 /// hold nothing of it. Started again, the session opens no folder and nothing local, and
-/// connects nothing. The `[[ssh]]` entry, the restored disconnected section and the recent
-/// remote row are [`remote_guard_session_saves_the_server_folder_in_remote`] (S11).
+/// connects nothing. The `[[ssh]]` entry and the restored disconnected section are
+/// [`remote_guard_session_saves_the_server_folder_in_remote`] (S11).
 #[test]
 fn remote_guard_session_keeps_the_server_folder_out_of_roots() {
     session_case(false);
@@ -2674,7 +2668,7 @@ fn remote_guard_session_keeps_the_server_folder_out_of_roots() {
 /// The S11 half of [`remote_guard_session_keeps_the_server_folder_out_of_roots`]: the saved
 /// session holds the server folder and its expanded folder in the place's `[[ssh]]` entry for
 /// its target, and the session started again shows the place as a disconnected section with
-/// that folder and lists it as a recent remote row.
+/// that folder.
 #[test]
 fn remote_guard_session_saves_the_server_folder_in_remote() {
     session_case(true);
@@ -2756,9 +2750,6 @@ fn session_case(remote_rows: bool) {
                 assert_eq!(place.ws.on(place.id()), vec![r.clone()]);
                 assert!(app.terminal.tabs.is_empty(), "nothing spawned");
                 assert!(app.remote_ui.connect.is_none(), "no connect started");
-                let first = app.remote_ui.recent.first().expect("a recent remote row");
-                assert_eq!(first.host, TARGET);
-                assert_eq!(first.folders, vec![r.clone()]);
             }
         }),
     );

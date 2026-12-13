@@ -252,19 +252,14 @@ fn place_workspace_file_past_the_guard_is_not_local_on_an_ssh_place() {
     }
 }
 
-/// QC R28e: a picker that adds its pick says so on its button; one that opens keeps "Open".
+/// QC R28e: a picker that adds its pick says so on its button.
 #[test]
 fn place_add_folder_picker_uses_the_add_wording() {
     use crate::folder_picker::{FolderPicker, PickFor};
     let dir = tempfile::tempdir().unwrap();
     let (mut app, _) = test_app(dir.path());
-    let ssh = app.places.test_add("bob@devbox");
-    for (why, adds) in [
-        (PickFor::AddFolder(ssh), true),
-        (PickFor::OpenServerFolder(ssh), false),
-        (PickFor::AddWorkspace, true),
-        (PickFor::RemoteConnect, false),
-    ] {
+    let (why, adds) = (PickFor::AddWorkspace, true);
+    {
         let reader: crate::folder_picker::Reader = Arc::new(|_: &Path| Ok(Default::default()));
         let picker = FolderPicker::with_reader(
             dir.path(),

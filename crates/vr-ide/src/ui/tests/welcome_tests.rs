@@ -741,11 +741,8 @@ fn welcome_without_a_folder_shows_the_add_workspace_button_and_its_key() {
             .collect();
         assert_eq!(buttons.len(), 1, "{w}x{h}");
         let r = buttons[0].0;
-        // The buttons line up: each is padded to the widest face (the SSH entry).
-        let widest = crate::ui::welcome::add_workspace_face(&app)
-            .chars()
-            .count()
-            .max(" SSH: Connect to Host… ".chars().count());
+        // The buttons line up: each is padded to the widest face.
+        let widest = crate::ui::welcome::add_workspace_face(&app).chars().count();
         assert_eq!(usize::from(r.width), widest);
         let t = draw(&mut app, w, h);
         let row: String = (r.x..r.x + r.width)
@@ -787,42 +784,11 @@ fn click_at(app: &mut App, column: u16, row: u16) {
     });
 }
 
-/// AC-R1: the SSH entry sits in the action list with its key, at every size, and a click on
-/// it runs `remote.connect` (the host list of `/remote`).
-#[test]
-fn welcome_remote_connect_entry_shows_its_key_and_a_click_opens_the_host_list() {
-    for (w, h) in [(120, 40), (80, 24), (40, 12)] {
-        let mut app = empty_welcome_app();
-        let screen = lines(&mut app, w, h).join("\n");
-        assert!(
-            screen.contains("SSH: Connect to Host…   ctrl+f1"),
-            "{w}x{h}:\n{screen}"
-        );
-        let hit = app
-            .welcome_hits
-            .iter()
-            .find(|(_, h)| *h == crate::ui::welcome::WelcomeHit::RemoteConnect)
-            .unwrap_or_else(|| panic!("no SSH entry at {w}x{h}"))
-            .0;
-        click_at(&mut app, hit.x + 2, hit.y);
-        assert_eq!(
-            app.palette.as_ref().map(|p| p.input.text().to_string()),
-            Some("/remote ".to_string()),
-            "{w}x{h}"
-        );
-    }
-    // Vietnamese text, same entry.
-    let mut app = empty_welcome_app();
-    app.settings.language = vr_config::UiLanguage::Vi;
-    let screen = lines(&mut app, 120, 40).join("\n");
-    assert!(screen.contains("SSH: Kết nối tới máy chủ…"), "{screen}");
-}
-
 /// Plan ssh-ws §3 (S9): the welcome screen is the window's own (LOCAL) screen. With an SSH
-/// place open, and active, it keeps both entries (Add workspace and SSH) at every size, and
+/// place open, and active, it keeps its entry (Add workspace) at every size, and
 /// its disk figure stays on this machine's folder.
 #[test]
-fn welcome_keeps_both_entries_and_a_local_disk_with_an_ssh_place_active() {
+fn welcome_keeps_its_entry_and_a_local_disk_with_an_ssh_place_active() {
     let mut app = empty_welcome_app();
     let ssh = app.places.test_add("bob@devbox");
     app.places.last = ssh;
@@ -830,16 +796,12 @@ fn welcome_keeps_both_entries_and_a_local_disk_with_an_ssh_place_active() {
     for (w, h) in [(120, 40), (80, 24), (40, 12)] {
         let screen = lines(&mut app, w, h).join("\n");
         assert!(screen.contains("Add workspace"), "{w}x{h}:\n{screen}");
-        assert!(screen.contains("SSH: Connect"), "{w}x{h}:\n{screen}");
-        for hit in [
-            crate::ui::welcome::WelcomeHit::AddWorkspace,
-            crate::ui::welcome::WelcomeHit::RemoteConnect,
-        ] {
-            assert!(
-                app.welcome_hits.iter().any(|(_, h)| *h == hit),
-                "{w}x{h}: {hit:?}"
-            );
-        }
+        assert!(
+            app.welcome_hits
+                .iter()
+                .any(|(_, h)| *h == crate::ui::welcome::WelcomeHit::AddWorkspace),
+            "{w}x{h}"
+        );
     }
     app.tick(std::time::Instant::now());
     let home = crate::session::home_dir().unwrap_or_else(|| PathBuf::from("/"));
