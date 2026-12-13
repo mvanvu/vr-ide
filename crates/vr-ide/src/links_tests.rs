@@ -1012,7 +1012,7 @@ fn a_ctrl_change_moves_no_menu_row_and_reaches_no_program() {
     use crate::commands::explorer_menu::{Item, Menu};
     let item = |command| Item {
         label: "item",
-        command,
+        action: crate::commands::explorer_menu::MenuAction::Command(command),
         key: String::new(),
         enabled: true,
     };
