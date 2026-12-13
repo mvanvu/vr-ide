@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 use vr_remote::error::Step;
 use vr_remote::ssh::master::{MasterAuth, MasterExit};
 
-use super::askpass::{Decision, GHost, Grants, Refusal};
+use super::askpass::{Decision, GHost, Grants, PromptClass, Refusal};
 use super::attempt::{
     self, Backend, Ended, IdLock, Job, MasterBackend, MasterHandle, Msg, Question, Questions,
     Reached, Reply,
@@ -295,7 +295,8 @@ struct Attempt {
     host_key_end: Option<HostKeyEnd>,
     secret_wait: Option<(SecretKind, Box<dyn Reply>)>,
     keyring: Option<Receiver<KeyAnswer>>,
-    /// What a question decided about the failure; the first one wins.
+    /// What a question decided about the failure; the first one wins, except a jump host's
+    /// refusal, which a later prompt of the master itself replaces ([`on_question`]).
     verdict: Option<(Fail, Option<String>)>,
     keeps_host_keys: bool,
     /// The user stopped it or dismissed its dialog: it ends as Idle.
@@ -730,6 +731,13 @@ fn on_question(a: &mut Attempt, ctx: &mut Ctx<'_>, q: Question, now: Instant) {
         let _ = q.reply.refuse();
         return;
     }
+    // A prompt of the master itself shows that the jump connection is up: a jump host's refused
+    // prompt is then not why the attempt ends, and the master's own failure is the one shown.
+    if q.class != PromptClass::JumpHost
+        && matches!(a.verdict, Some((Fail::NeedsInput { jump: true }, _)))
+    {
+        a.verdict = None;
+    }
     let why = match a.grants.decide(&q.class) {
         Decision::Secret(kind) => return on_secret_question(a, ctx, kind, q.reply),
         Decision::AskHostKey {
@@ -757,6 +765,8 @@ fn on_question(a: &mut Attempt, ctx: &mut Ctx<'_>, q: Question, now: Instant) {
         // A prompt the IDE cannot answer (a one-time code after the password, a menu): the
         // attempt needs the user's terminal, also after a granted secret.
         Refusal::NotAsked => a.set_verdict(Fail::NeedsInput { jump: false }, None),
+        // A jump host's prompt: only the saved host's own prompts are answered (SEC-S2-19).
+        Refusal::JumpHost => a.set_verdict(Fail::NeedsInput { jump: true }, None),
         // A secret prompt the connection's sign-in never answers: unless a secret was given,
         // whose rejection is then the failure shown, it needs the user's terminal.
         Refusal::DefaultAuth | Refusal::WrongSecret => {
