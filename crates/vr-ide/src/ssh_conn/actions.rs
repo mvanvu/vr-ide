@@ -4,6 +4,7 @@
 //! (USER-13); the screens only show and ask.
 
 use std::os::unix::fs::MetadataExt;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::{Duration, Instant};
@@ -55,6 +56,12 @@ pub struct Work {
     gone: Vec<SavedConnection>,
     /// The removals that wait for the saves of their unsaved files, one per connection.
     removing: Vec<(ConnId, PlaceId)>,
+    /// The S8 Save All disconnects that wait for the saves of their unsaved files, one per
+    /// connection.
+    leaving: Vec<(ConnId, PlaceId)>,
+    /// The recovery copies S7 listed for a connection that is not up, with the recovery prefix
+    /// they were found by: Remove deletes exactly these (one per connection, the newest S7).
+    copies: Vec<(ConnId, String, Vec<PathBuf>)>,
     /// The row the cursor goes to once the section shows it.
     focus: Option<ConnId>,
     /// Connections that are up and got the SSH tab of their connect (one per connection that
@@ -171,9 +178,10 @@ pub fn tick(app: &mut App, now: Instant) {
 }
 
 /// F4: a connection that came up gets one SSH tab in the editor strip (full screen, titled with
-/// its name; a refusal such as `too_many_tabs` tells itself) and its row in view (A11). An
-/// automatic reconnect keeps the connection up, so it opens nothing; a connection that ended
-/// is forgotten here, so its next connect opens its tab again.
+/// its name; a refusal such as `too_many_tabs` tells itself) and its row in view (A11), and the
+/// recovery prefix of its server is saved with its entry (Remove finds its copies by it while
+/// it is not up, D-SSH2-51). An automatic reconnect keeps the connection up, so it opens
+/// nothing; a connection that ended is forgotten here, so its next connect opens its tab again.
 fn open_connect_tabs(app: &mut App) {
     let up: Vec<(ConnId, PlaceId)> = (app.ssh.registry.list().iter())
         .filter_map(|v| match (&v.live, &v.state) {
@@ -193,7 +201,17 @@ fn open_connect_tabs(app: &mut App) {
         app.ssh.actions.tabbed.push(id);
         let _ = crate::commands::terminal::open_ssh_tab(app, id);
         crate::commands::explorer::reveal_section(app, place);
+        save_recovery_prefix(app, id, place);
     }
+}
+
+/// Saves the recovery prefix of the server connection `id` reached (its place `place`) with its
+/// entry. A failed write keeps the old one: Remove then keeps the copies it cannot match.
+fn save_recovery_prefix(app: &App, id: ConnId, place: PlaceId) {
+    let (Some(state), Some(s)) = (app.state_dir.as_ref(), app.places.ssh(place)) else {
+        return;
+    };
+    let _ = Store::new(state).set_recovery_prefix(id, &s.recovery_prefix());
 }
 
 // ---- the store file and the section ----
@@ -698,19 +716,46 @@ fn disconnect(app: &mut App, id: ConnId) {
     }
 }
 
-/// The S8 answer: Save All and Discard go through the place's own close (its saves, its
-/// recovery copies); nothing unsaved disconnects at once.
+/// The S8 answer: Save All saves the place's unsaved files first (a save that fails or asks
+/// disconnects nothing; a server save on a place job is waited for, [`finish_waiting`]),
+/// Discard keeps their text in the recovery folder; then the connection disconnects as F11
+/// says, with `Disconnected from <name>`.
 fn leave(app: &mut App, id: ConnId, choice: Leave) {
     let Some(place) = place_of(app, id) else {
         return lifecycle::disconnect(app, id);
     };
-    let at = rlife::Leave::Place(place);
-    let unsaved = !rlife::counts(app, at).unsaved.is_empty();
+    let docs = place_docs(app, place);
+    let unsaved = docs.iter().any(|&i| app.docs[i].is_modified());
     match choice {
-        Leave::SaveAll if unsaved => rlife::answer_leave(app, at, 0),
-        Leave::Discard if unsaved => rlife::answer_leave(app, at, 1),
+        Leave::SaveAll if unsaved => match rlife::save_unsaved(app, &docs) {
+            rlife::Saving::Saved => lifecycle::disconnect(app, id),
+            rlife::Saving::Pending => {
+                let w = &mut app.ssh.actions;
+                w.leaving.retain(|(i, _)| *i != id);
+                w.leaving.push((id, place));
+            }
+            rlife::Saving::Stopped => {}
+        },
+        Leave::Discard if unsaved => match app.keep_discarded(&docs) {
+            Ok(files) => {
+                if !files.is_empty() {
+                    let list: Vec<String> = files.iter().map(|f| f.display().to_string()).collect();
+                    let text = app.tf("quit.kept", &[("files", &list.join(", "))]);
+                    app.info(text);
+                }
+                lifecycle::disconnect(app, id);
+            }
+            Err(e) => app.error(e),
+        },
         Leave::SaveAll | Leave::Discard | Leave::Disconnect => lifecycle::disconnect(app, id),
     }
+}
+
+/// The open documents of place `place`.
+fn place_docs(app: &App, place: PlaceId) -> Vec<usize> {
+    (0..app.docs.len())
+        .filter(|&i| app.views.get(i).is_some_and(|v| v.place == place))
+        .collect()
 }
 
 // ---- details and remove ----
@@ -750,16 +795,59 @@ fn ask_remove(app: &mut App, id: ConnId) {
                 && v.entry.user == entry.user
         })
         .map(|v| v.entry.name.clone());
-    // Not up: no server names its recovery copies, so SSH copies there are kept and said so
-    // (the place's own clean-up matches them while it is up).
-    let unmatched = connected.is_none() && forget::holds_ssh_copies(app);
+    // Up: the place's own clean-up matches its copies. Not up: the recovery prefix saved with
+    // the entry at its last connect names them; they are kept when none is saved or another
+    // may use them.
+    app.ssh.actions.copies.retain(|(i, _, _)| *i != id);
+    let (mut recovery, mut unmatched, mut shared_with) = (Vec::new(), false, shared_with);
+    if connected.is_none() {
+        let (prefix, others) = saved_prefixes(app, id);
+        match forget::saved_copies(app, id, prefix.as_deref(), &others) {
+            forget::SavedCopies::None => {}
+            forget::SavedCopies::Kept => unmatched = true,
+            forget::SavedCopies::Shared(other) => shared_with = shared_with.or(Some(other)),
+            forget::SavedCopies::Delete(files) => {
+                recovery = shown_copies(&files);
+                let w = &mut app.ssh.actions;
+                if w.copies.len() >= GONE_KEPT {
+                    w.copies.remove(0);
+                }
+                (w.copies).push((id, prefix.unwrap_or_default(), files));
+            }
+        }
+    }
     let facts = RemoveFacts {
         connected,
-        recovery: Vec::new(),
+        recovery,
         unmatched,
         shared_with,
     };
     ssh_dialogs::ask_remove(app, &entry, &facts);
+}
+
+/// The recovery prefix saved with entry `id`, and those saved with every other entry.
+fn saved_prefixes(app: &App, id: ConnId) -> (Option<String>, Vec<String>) {
+    let Some(state) = app.state_dir.as_ref() else {
+        return (None, Vec::new());
+    };
+    let (mine, others): (Vec<_>, Vec<_>) =
+        (Store::new(state).recovery_prefixes().into_iter()).partition(|(i, _)| *i == id);
+    let mine = mine.into_iter().next().map(|(_, p)| p);
+    (mine, others.into_iter().map(|(_, p)| p).collect())
+}
+
+/// Copies S7 names at most.
+const COPIES_SHOWN: usize = 3;
+
+/// The names S7 lists for `files`: the first [`COPIES_SHOWN`], then `…` (the count is said in
+/// full), so the dialog keeps its height.
+fn shown_copies(files: &[PathBuf]) -> Vec<String> {
+    let mut names = forget::copy_names(files);
+    if names.len() > COPIES_SHOWN {
+        names.truncate(COPIES_SHOWN);
+        names.push("…".into());
+    }
+    names
 }
 
 /// S7 Save All: the connection's unsaved files are saved first; a save that fails or asks
@@ -772,9 +860,7 @@ fn save_then_remove(app: &mut App, id: ConnId) {
 }
 
 fn save_place_then_remove(app: &mut App, id: ConnId, place: PlaceId) {
-    let docs: Vec<usize> = (0..app.docs.len())
-        .filter(|&i| app.views.get(i).is_some_and(|v| v.place == place))
-        .collect();
+    let docs = place_docs(app, place);
     match rlife::save_unsaved(app, &docs) {
         rlife::Saving::Saved => remove(app, id),
         rlife::Saving::Pending => {
@@ -786,32 +872,65 @@ fn save_place_then_remove(app: &mut App, id: ConnId, place: PlaceId) {
     }
 }
 
-/// The removals that waited for their saves: each is done once nothing of its place is
-/// unsaved; one whose saves ended and left a file unsaved removes nothing.
+/// The removals and S8 disconnects that waited for their saves ([`finish_waiting`]).
 fn finish_removing(app: &mut App) {
-    if app.ssh.actions.removing.is_empty() {
-        return;
+    let waiting = std::mem::take(&mut app.ssh.actions.removing);
+    let kept = finish_waiting(app, waiting, remove, |app, id| {
+        notice(app, Note::NotRemoved, id)
+    });
+    app.ssh.actions.removing.extend(kept);
+    let waiting = std::mem::take(&mut app.ssh.actions.leaving);
+    let kept = finish_waiting(app, waiting, lifecycle::disconnect, |app, _| {
+        let text = app.t("rleave.not_saved").to_string();
+        app.warn(text);
+    });
+    app.ssh.actions.leaving.extend(kept);
+}
+
+/// Of `waiting` (a connection and its place, waiting for the saves of its files): `done` runs
+/// once nothing of the place is unsaved; `stopped` once the saves ended and left a file unsaved.
+/// Returns those that still wait.
+fn finish_waiting(
+    app: &mut App,
+    waiting: Vec<(ConnId, PlaceId)>,
+    done: fn(&mut App, ConnId),
+    stopped: fn(&mut App, ConnId),
+) -> Vec<(ConnId, PlaceId)> {
+    if waiting.is_empty() {
+        return waiting;
     }
     let jobs = crate::place_jobs::pending(app);
-    for (id, place) in std::mem::take(&mut app.ssh.actions.removing) {
+    let mut kept = Vec::new();
+    for (id, place) in waiting {
         let unsaved = !rlife::counts(app, rlife::Leave::Place(place))
             .unsaved
             .is_empty();
         if !unsaved {
-            remove(app, id);
+            done(app, id);
         } else if jobs == 0 {
-            notice(app, Note::NotRemoved, id);
+            stopped(app, id);
         } else {
-            app.ssh.actions.removing.push((id, place));
+            kept.push((id, place));
         }
     }
+    kept
 }
 
+/// Remove: the entry, its secrets and, while up, its place's clean-up (lifecycle); then the
+/// recovery copies S7 listed for it while it was not up, checked again now.
 fn remove(app: &mut App, id: ConnId) {
     lifecycle::retry_pending_deletes(app);
     let entry = entry_of(app, id);
+    let listed = (app.ssh.actions.copies.iter().position(|(i, _, _)| *i == id))
+        .map(|k| app.ssh.actions.copies.remove(k))
+        .filter(|_| place_of(app, id).is_none());
     match lifecycle::remove(app, id) {
         Ok(()) => {
+            if let Some((_, prefix, files)) = listed {
+                let others = saved_prefixes(app, id).1;
+                let name = entry.as_ref().map(|e| e.name.clone()).unwrap_or_default();
+                forget::delete_saved_copies(app, id, &name, &prefix, &files, &others);
+            }
             if let Some(e) = entry {
                 let gone = &mut app.ssh.actions.gone;
                 if gone.len() >= GONE_KEPT {
