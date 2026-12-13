@@ -47,8 +47,9 @@ pub struct Live {
     pub remote: Remote,
     /// The server's file system under this place's id: takes only this place's paths.
     pub fs: PlaceFs,
-    /// The ssh link and the reconnect supervisor; `None` for a place made without the connect
-    /// flow ([`App::add_server_place`], tests and the guard harness).
+    /// The ssh link and the reconnect supervisor; `None` for a saved connection's place (the
+    /// registry keeps its link) and for a place made without the connect flow
+    /// ([`App::add_server_place`], tests and the guard harness).
     pub link: Option<crate::remote::connect::Link>,
     pub life: Option<crate::remote::lifecycle::Life>,
 }
@@ -278,6 +279,16 @@ pub(crate) struct NewSsh {
     pub folders: Vec<PathBuf>,
 }
 
+impl NewSsh {
+    /// Whether the place gets a server tab in the terminal panel when it comes up: not a saved
+    /// connection's place (a reconnect life without a link of its own: the registry keeps the
+    /// link), whose terminal is its SSH tab in the editor strip, opened by the connection's
+    /// owner once the registry shows it connected (`ssh_conn::actions`, AC-8).
+    fn panel_tab(&self) -> bool {
+        self.link.is_some() || self.life.is_none()
+    }
+}
+
 impl App {
     /// LOCAL's file system, taking plain paths: only ever this machine's disk.
     pub fn local_fs(&self) -> Arc<dyn vr_fs::WorkspaceFs> {
@@ -286,7 +297,8 @@ impl App {
 
     /// A connect finished (plan ssh-ws §2 Connect): the window stays local and gains SSH place
     /// `id` — (1) the place with its explorer section `SSH: <target>`, (2) its git and its link
-    /// with the reconnect supervisor, and (3) a server tab in the first folder, active. The
+    /// with the reconnect supervisor, and (3) a server tab in the first folder, active (not for
+    /// a saved connection's place, see [`NewSsh::panel_tab`]). The
     /// local workspace, its tabs and every other place are untouched. `Err`: the server's file
     /// system was refused as a place; nothing was added and the connection comes back whole,
     /// for the caller to end (its helper, supervisor and master).
@@ -297,6 +309,7 @@ impl App {
         };
         let info = new.remote.info();
         let (host, install_id) = (info.host.clone(), info.install_id);
+        let panel_tab = new.panel_tab();
         // The place goes in before it takes the connection, so a refusal hands it back.
         let mut ws = SshWorkspace::new(
             id,
@@ -323,7 +336,7 @@ impl App {
             link: new.link,
             life: new.life,
         }));
-        self.place_up(id, first);
+        self.place_up(id, first, panel_tab);
         Ok(id)
     }
 
@@ -346,6 +359,7 @@ impl App {
         };
         let info = new.remote.info();
         let (host, install_id) = (info.host.clone(), info.install_id);
+        let panel_tab = new.panel_tab();
         let Some(ws) = self
             .places
             .ssh_mut(id)
@@ -370,15 +384,16 @@ impl App {
             link: new.link,
             life: new.life,
         }));
-        self.place_up(id, first);
+        self.place_up(id, first, panel_tab);
         self.rewatch_place_tabs(id);
         Ok(id)
     }
 
     /// SSH place `id` has its connection: it becomes the place last active, its section and
-    /// watches follow, its git reads its folders, and a server tab of the place starts in
-    /// `first` (the server home without one), active.
-    fn place_up(&mut self, id: PlaceId, first: Option<PathBuf>) {
+    /// watches follow, its git reads its folders, and with `panel_tab` a server tab of the
+    /// place starts in `first` (the server home without one), active. A saved connection's
+    /// place has none here: its SSH tab opens once the registry shows it connected.
+    fn place_up(&mut self, id: PlaceId, first: Option<PathBuf>, panel_tab: bool) {
         self.places.last = id;
         crate::commands::explorer::sync_places(self);
         // The section's folders are watched on the server from the start: late listings and
@@ -386,8 +401,10 @@ impl App {
         self.ensure_place_watches();
         self.sync_explorer_watches();
         crate::git::roots_changed(self);
-        let dir = first.map(|p| vr_core::place::At::new(id, p));
-        crate::commands::terminal::add_place_tab(self, id, dir);
+        if panel_tab {
+            let dir = first.map(|p| vr_core::place::At::new(id, p));
+            crate::commands::terminal::add_place_tab(self, id, dir);
+        }
         self.dirty = true;
     }
 

@@ -570,9 +570,9 @@ fn disconnect_ends_tabs_then_helper_then_masters_newest_first_then_lock() {
     w.app.terminal.tabs.push(tab);
     w.tick();
     let tabs = registry::list(&w.app)[0].tabs.clone();
-    // The place's own server tab, started when it came up, and this one.
-    assert_eq!(tabs.len(), 2, "{tabs:?}");
-    assert!(tabs.contains(&ours), "the tab is the connection's");
+    // This one only: a saved connection's place starts no panel server tab (its SSH tab is
+    // opened by the actions, which this world does not run).
+    assert_eq!(tabs, vec![ours], "the tab is the connection's");
 
     disconnect(&mut w.app, A);
     assert!(
