@@ -9,10 +9,14 @@
 //! and a terminal start; afterwards:
 //! - no place mismatch was raised (on any thread: a panic hook records them),
 //! - the decoy is unchanged since the test started (paths, sizes, mtimes, content hashes),
-//! - no local program was started other than ssh / curl (every program name of the original
-//!   `PATH` and `SHELL` leads to a spy that logs its folder and arguments and exits, and the
-//!   process's children in `/proc`); the in-process helper's own programs (a server shell, the
-//!   server's shell) run beneath the server's file system root and are told apart by that,
+//! - no local program was started other than ssh and the askpass re-exec (every program name of
+//!   the original `PATH` and `SHELL` leads to a spy that logs its folder and arguments and
+//!   exits, and the process's children in `/proc`); the in-process helper's own programs (a
+//!   server shell, the server's shell) run beneath the server's file system root and are told
+//!   apart by that,
+//! - no program but the ssh master and the askpass re-exec carries the askpass variables
+//!   (SEC-S2-12: the spy logs a program whose environment has one, `/proc` shows a child's), and
+//!   `~/.ssh` (a `known_hosts` file) is as it was (SEC-S2-18),
 //! - nothing local reached the screen: decoy files and names carry `LOCAL-ONLY` (the decoy
 //!   folder itself is a link to a `LOCAL-ONLY-…` folder), and neither a frame nor a notice may
 //!   show it,
@@ -29,6 +33,12 @@
 //! runs with the first SSH place active and with LOCAL active: nothing may reach the decoy or
 //! a server's `L`, the second place's folder stays as it was, no local program may name the
 //! server folder, and none of those bytes may reach the screen.
+//!
+//! The saved-connection window (S2-24, SEC-S2-25, [`Sweep::conn_window`]): a store entry whose
+//! start folder is the decoy's path, connected as the user connects it (the explorer's request,
+//! the registry, the attempt on a fake backend whose helper is an in-process server), its SSH
+//! tab open, the section's `src` expanded, and focus on that SSH tab or on a local document.
+//! Every command, every explorer menu item of its rows and every `SshAction` run there.
 //!
 //! A [`Sweep`] keeps one pristine decoy snapshot and one spy-log cursor for a whole test. What
 //! shows up between two steps (a worker of the previous step) is reported as "after <step>",
@@ -51,26 +61,55 @@ use std::time::{Duration, Instant, SystemTime};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
+use std::sync::atomic::AtomicBool;
+use std::sync::mpsc::Sender;
 use vr_core::place::{At, PlaceId};
 use vr_core::{Document, motion};
 use vr_fs::place::PlaceSave;
 use vr_ide::app::App;
 use vr_ide::clipboard::MemoryClipboard;
 use vr_ide::commands::CmdArgs;
+use vr_ide::commands::explorer_menu;
+use vr_ide::commands::explorer_ssh::{SshRequest, SshRowKind};
 use vr_ide::commands::registry;
 use vr_ide::commands::slash::{ArgKind, SLASH_COMMANDS};
 use vr_ide::place;
 use vr_ide::place_table::{self, Where};
+use vr_ide::remote::connect::{Link, PlanRequest};
+use vr_ide::ssh_conn::askpass::GHost;
+use vr_ide::ssh_conn::attempt::{Backend, MasterHandle, Question, Questions};
+use vr_ide::ssh_conn::connector::Connectors;
+use vr_ide::ssh_conn::model::{
+    ALL_ACTIONS, ConnId, ConnState, SavedConnection, SecretKind, SecretStore, SshAction,
+    StoreError, StoreKind, StoredSecret,
+};
+use vr_ide::ssh_conn::registry as ssh_registry;
+use vr_ide::ssh_conn::store::{AuthChoice, Draft, Store};
 use vr_ide::workspace::Workspace;
+use vr_remote::error::{ConnectError, Step};
 use vr_remote::fs::RemoteFs;
-use vr_remote::remote::Remote;
+use vr_remote::remote::{FailReason, Remote};
+use vr_remote::ssh::argv::{ASKPASS_ENV, SshEndpoint, find_ssh};
+use vr_remote::ssh::control::ControlMaster;
+use vr_remote::ssh::install::ConnectOptions;
+use vr_remote::ssh::master::{MasterError, MasterExit, MasterSpec, SshNamesError};
+use vr_remote::supervisor::{Attempt as Launch, Connector, RestartFn, Stop};
 use vr_remote::testkit::{self, ServerHandle};
 
 /// The validated ssh target the windows came from (as the connect flow sets it).
 const TARGET: &str = "bob@devbox";
 
-/// Local programs a remote window may start: the ssh connection and the helper download.
-const ALLOWED_PROGRAMS: &[&str] = &["ssh", "curl"];
+/// Local programs a remote window may start by name: ssh (its master, channels, `-O`, `-G`).
+/// The askpass re-exec, the other allowed program, is this binary by its own path
+/// ([`askpass_reexec`]).
+const ALLOWED_PROGRAMS: &[&str] = &["ssh"];
+
+/// Names of the askpass variables (SEC-S2-12): only the ssh master and the askpass program it
+/// starts may carry one.
+const ASKPASS_VARS: &[&str] = &["SSH_ASKPASS", "VR_IDE_ASKPASS_"];
+
+/// The saved connection of the saved-connection window ([`Sweep::conn_window`]).
+const CONN_NAME: &str = "devbox-shop";
 
 /// What vr-ide itself keeps in its own config and state folders: the first name of a path
 /// beneath them. A new local name there that is not one of these is a write meant for the
@@ -103,6 +142,8 @@ const SPIED: &[&str] = &[
     "grep",
     "find",
     "ssh",
+    // SEC-S2-18: vr-ide shows the `ssh-keygen -R` command as text and never runs it.
+    "ssh-keygen",
     "curl",
     "xdg-open",
     "gio",
@@ -508,6 +549,96 @@ fn program_name(line: &str) -> &str {
     name.strip_prefix('-').unwrap_or(name)
 }
 
+/// The child `pid` carries an askpass variable in its environment.
+fn carries_askpass(pid: &str) -> bool {
+    let env = std::fs::read(format!("/proc/{pid}/environ")).unwrap_or_default();
+    env.split(|b| *b == 0).any(|var| {
+        ASKPASS_VARS
+            .iter()
+            .any(|v| var.starts_with(v.as_bytes()) && var.contains(&b'='))
+    })
+}
+
+/// The child `pid` is the askpass re-exec (SEC-S2-11): this binary by its own file, started with
+/// the askpass socket variable by its parent the ssh master, as ssh starts it. This binary
+/// started by anything else with the variable (vr-ide itself: a reload, a new session) is no
+/// re-exec.
+fn askpass_reexec(pid: &str) -> bool {
+    parent_is_ssh_master(pid) && askpass_image(pid)
+}
+
+/// The parent of process `pid` (`/proc/<pid>/stat`) is the ssh master ([`ssh_master`]).
+fn parent_is_ssh_master(pid: &str) -> bool {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+    let Some(ppid) = stat
+        .rsplit_once(") ")
+        .and_then(|(_, rest)| rest.split(' ').nth(1))
+    else {
+        return false;
+    };
+    let cmd = std::fs::read(format!("/proc/{ppid}/cmdline")).unwrap_or_default();
+    let argv: Vec<String> = cmd
+        .split(|b| *b == 0)
+        .filter(|a| !a.is_empty())
+        .map(|a| String::from_utf8_lossy(a).into_owned())
+        .collect();
+    ssh_master(&argv.join(" "))
+}
+
+/// Process `pid` runs this binary's file and carries the askpass socket variable.
+fn askpass_image(pid: &str) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let file = |p: &str| std::fs::metadata(p).map(|m| (m.dev(), m.ino()));
+    let same = matches!(
+        (file("/proc/self/exe"), file(&format!("/proc/{pid}/exe"))),
+        (Ok(me), Ok(kid)) if me == kid
+    );
+    let env = std::fs::read(format!("/proc/{pid}/environ")).unwrap_or_default();
+    same && env
+        .split(|b| *b == 0)
+        .any(|var| var.starts_with(b"VR_IDE_ASKPASS_SOCK="))
+}
+
+/// `line` (a program and its arguments) is the ssh master, the one ssh that carries the askpass
+/// variables (SEC-S2-12).
+fn ssh_master(line: &str) -> bool {
+    program_name(line) == "ssh" && line.contains("ControlMaster=yes")
+}
+
+/// The kind of an ssh run vr-ide may start (SEC-S2-26), `None` for any other argv: the master
+/// (`ControlMaster=yes`), a channel over it (`ControlMaster=no`, `-T`, `--`), a control request
+/// (`-O check` / `-O exit`), the config query (`-G`) and the version check (`-V`).
+fn ssh_kind(line: &str) -> Option<&'static str> {
+    let words: Vec<&str> = line.split(' ').skip(1).collect();
+    let has = |w: &str| words.contains(&w);
+    if has("ControlMaster=yes") {
+        Some("master")
+    } else if has("ControlMaster=no") && has("-T") && has("--") {
+        Some("channel")
+    } else if words
+        .windows(2)
+        .any(|p| p[0] == "-O" && matches!(p[1], "check" | "exit"))
+    {
+        Some("control")
+    } else if words.first() == Some(&"-G") {
+        Some("config")
+    } else if words == ["-V"] {
+        Some("version")
+    } else {
+        None
+    }
+}
+
+/// What no window starts, whatever place or document is active: `ssh-keygen` (SEC-S2-18) and
+/// an ssh of no allowed kind ([`ssh_kind`], SEC-S2-26).
+fn never_allowed(line: &str) -> Option<&'static str> {
+    match program_name(line) {
+        "ssh-keygen" => Some("started ssh-keygen"),
+        "ssh" if ssh_kind(line).is_none() => Some("started ssh with an argv of no allowed kind"),
+        _ => None,
+    }
+}
+
 /// Every executable name in the folders of `path` (first one wins, as a lookup would).
 fn programs_on(path: &OsString) -> Vec<OsString> {
     let mut seen = HashSet::new();
@@ -559,6 +690,10 @@ struct Machine {
     prefix: PathBuf,
     server_dir: PathBuf,
     spy_log: PathBuf,
+    /// The spy's lines of programs whose environment carried an askpass variable.
+    env_log: PathBuf,
+    /// `~/.ssh` with a `known_hosts` file: nothing vr-ide does may change it (SEC-S2-18).
+    ssh_dir: PathBuf,
 }
 
 impl Machine {
@@ -578,6 +713,7 @@ impl Machine {
         let server_dir = base.join("install");
         let spy = base.join("spy");
         let spy_log = base.join("spy.log");
+        let env_log = base.join("spy-env.log");
         let probe = base.join("probe");
         for d in [&config, &state, &prefix, &server_dir, &spy, &probe] {
             std::fs::create_dir_all(d).unwrap();
@@ -616,6 +752,15 @@ impl Machine {
                 std::fs::write(d.join("notes.txt"), format!("local notes {LOCAL_MARK}\n")).unwrap();
             }
         }
+        // The user's own ssh files: a known host vr-ide may read through ssh, never write.
+        let ssh_dir = home.join(".ssh");
+        std::fs::create_dir_all(&ssh_dir).unwrap();
+        std::fs::set_permissions(&ssh_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::write(
+            ssh_dir.join("known_hosts"),
+            "devbox ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGuardKnownHostLineForTheSweep\n",
+        )
+        .unwrap();
 
         // The spy: records its folder, name and arguments, starts nothing, fails. It lives
         // outside the spy folder, so a program called `spy` on the original PATH gets a link
@@ -629,8 +774,11 @@ impl Machine {
                 // write(2) to a file opened O_APPEND, which Linux keeps whole. A longer line
                 // (say a command with a long argument) is written in parts that may tear; a torn
                 // part parses with no folder or no program and is reported (fail closed).
-                "#!/bin/sh\nl=\"$(pwd -P)\t${{0##*/}}\"\nfor a in \"$@\"; do l=\"$l $a\"; done\nprintf '%s\\n' \"$l\" >> '{}'\nexit 1\n",
-                spy_log.display()
+                // The same line goes to the env log when the environment carries an askpass
+                // variable (`export -p` is a shell builtin: the spy starts no program).
+                "#!/bin/sh\nl=\"$(pwd -P)\t${{0##*/}}\"\nfor a in \"$@\"; do l=\"$l $a\"; done\nprintf '%s\\n' \"$l\" >> '{}'\ncase \"$(export -p)\" in *SSH_ASKPASS*|*VR_IDE_ASKPASS_*) printf '%s\\n' \"$l\" >> '{}' ;; esac\nexit 1\n",
+                spy_log.display(),
+                env_log.display()
             ),
         )
         .unwrap();
@@ -669,6 +817,14 @@ impl Machine {
             // HOME (a real helper's run on the server): their history goes outside the decoy,
             // which in the Home layout is that HOME.
             std::env::set_var("HISTFILE", base.join("history"));
+            // The askpass variables of the session the test runs in (a desktop may set
+            // SSH_ASKPASS): gone, so one a program carries comes from vr-ide.
+            for (name, _) in std::env::vars_os() {
+                let n = name.to_string_lossy();
+                if ASKPASS_VARS.iter().any(|v| n.starts_with(v)) {
+                    std::env::remove_var(&name);
+                }
+            }
         }
         record_violations();
         // A violation nobody read is a test that missed it: say so here instead of dropping it.
@@ -688,9 +844,43 @@ impl Machine {
             prefix,
             server_dir,
             spy_log,
+            env_log,
+            ssh_dir,
         };
         m.seed();
         m
+    }
+
+    /// Spy lines of programs whose environment carried an askpass variable, as `(folder,
+    /// program and arguments)`.
+    fn env_leaks(&self) -> Vec<(PathBuf, String)> {
+        std::fs::read_to_string(&self.env_log)
+            .unwrap_or_default()
+            .lines()
+            .map(|l| match l.split_once('\t') {
+                Some((cwd, cmd)) => (PathBuf::from(cwd), cmd.to_string()),
+                None => (PathBuf::new(), l.to_string()),
+            })
+            .collect()
+    }
+
+    /// The saved connection [`CONN_NAME`] in vr-ide's store, started in the decoy's path (the
+    /// server's copy of it is the folder it opens), as the add form saves it. A window made
+    /// after this lists it ([`Sweep::conn_window`]).
+    fn save_connection(&self) {
+        let home = vr_ide::session::home_dir().expect("HOME is set");
+        let draft = Draft {
+            name: CONN_NAME.into(),
+            host: "devbox".into(),
+            port: "22".into(),
+            user: "bob".into(),
+            auth: AuthChoice::Default,
+            start_folder: self.decoy.to_string_lossy().into_owned(),
+            ..Draft::default()
+        };
+        Store::new(&vr_config::state_dir())
+            .save(None, &draft, &home)
+            .expect("the connection is saved");
     }
 
     /// The server's files as a test starts with them (written again before each step of a
@@ -732,7 +922,7 @@ impl Machine {
 
     /// `cwd` (as the spy or `/proc` report it, links resolved) is the server folder's path on
     /// this disk: the decoy's real folder, except vr-ide's own folders in it (review R35 F5:
-    /// an allowed ssh or curl started there would be a server folder taken as local).
+    /// an allowed ssh started there would be a server folder taken as local).
     fn local_server_folder(&self, cwd: &Path) -> bool {
         cwd.starts_with(&self.real) && !self.own_real.iter().any(|o| cwd.starts_with(o))
     }
@@ -861,6 +1051,315 @@ fn attach_all(mut app: App, hosts: &[(&Host, &str)]) -> App {
     app
 }
 
+// ---- the saved-connection window (S2-24) ----------------------------------------------------
+
+/// The fake master's pid: above Linux's `PID_MAX_LIMIT` (2^22), so no process has it.
+const FAKE_MASTER_PID: i32 = 1 << 30;
+
+/// The attempt backend of the saved-connection window: no ssh is started (a link to the
+/// spy's ssh in case something runs it, which the spy then logs), the master is up at once, and
+/// each helper is a fresh in-process server whose file system root is the machine's prefix, so
+/// the start folder it opens is the server's copy of the decoy's path.
+struct GuardBackend {
+    server_dir: PathBuf,
+    prefix: PathBuf,
+    servers: Mutex<Vec<ServerHandle>>,
+}
+
+/// The askpass side of the saved-connection window: no prompt is ever asked, but the master's
+/// variables are the real names ([`ASKPASS_ENV`]) with canary values, so vr-ide holds them in
+/// the master's spec as it does with a real askpass server, and any copy of them into another
+/// process (a terminal, a helper, a channel, this process's own environment) goes off as an
+/// askpass-variable alarm (SEC-S2-12).
+struct NoQuestions;
+
+/// The value every askpass variable of [`NoQuestions::master_env`] carries.
+const ASKPASS_CANARY: &str = "s2-24-askpass-canary";
+
+impl Questions for NoQuestions {
+    fn master_env(&self, exe: &Path) -> Vec<(OsString, OsString)> {
+        ASKPASS_ENV
+            .iter()
+            .map(|name| {
+                let value = if *name == "SSH_ASKPASS" {
+                    exe.as_os_str().to_owned()
+                } else {
+                    OsString::from(ASKPASS_CANARY)
+                };
+                (OsString::from(name), value)
+            })
+            .collect()
+    }
+
+    fn register(&mut self, _pid: i32, _attempt: u64, _entry: &SavedConnection, _names: &GHost) {}
+
+    fn poll(&mut self) -> Vec<Question> {
+        Vec::new()
+    }
+}
+
+struct GuardMaster;
+
+impl MasterHandle for GuardMaster {
+    fn pid(&self) -> i32 {
+        FAKE_MASTER_PID
+    }
+
+    fn names(&self) -> Result<GHost, SshNamesError> {
+        Ok(GHost {
+            user: "bob".into(),
+            hostname: "devbox".into(),
+            host_key_alias: None,
+            port: 22,
+        })
+    }
+
+    fn keeps_host_keys(&self) -> bool {
+        true
+    }
+
+    fn wait_up(&self, _: &Link, _: Duration, _: &AtomicBool) -> Result<(), MasterExit> {
+        Ok(())
+    }
+
+    fn exited(&self) -> bool {
+        false
+    }
+
+    fn stderr_tail(&self) -> Vec<u8> {
+        Vec::new()
+    }
+
+    /// Removes the socket folder, as a real master's end does.
+    fn end(self: Box<Self>, link: &Link) {
+        if let Some(dir) = link.cm.socket().and_then(Path::parent) {
+            vr_ide::ssh_conn::attempt::remove_cm_dir(dir);
+        }
+    }
+}
+
+impl Backend for GuardBackend {
+    fn askpass_exe(&self) -> std::io::Result<PathBuf> {
+        std::env::current_exe()
+    }
+
+    fn plan(&self, req: &PlanRequest) -> Result<Link, ConnectError> {
+        let cm = ControlMaster::plan_owned(&req.state_dir, None)?;
+        Ok(Link {
+            ep: SshEndpoint {
+                ssh: find_ssh(&req.path_env).unwrap_or_else(|| PathBuf::from("ssh")),
+                target: req.words.clone(),
+                path_env: req.path_env.clone(),
+                env_remove: req.env_remove.clone(),
+                cwd: req.state_dir.clone(),
+            },
+            cm,
+        })
+    }
+
+    fn questions(&self, _cm_dir: &Path) -> std::io::Result<Box<dyn Questions>> {
+        Ok(Box::new(NoQuestions))
+    }
+
+    fn spawn_master(
+        &self,
+        _: &Link,
+        _: &MasterSpec,
+        _: &AtomicBool,
+    ) -> Result<Box<dyn MasterHandle>, MasterError> {
+        Ok(Box::new(GuardMaster))
+    }
+
+    fn start_helper(
+        &self,
+        _: &Link,
+        _: ConnectOptions,
+        _: Sender<Step>,
+        _: Arc<AtomicBool>,
+    ) -> Result<Remote, ConnectError> {
+        let (remote, handle) = testkit::remote_at_in_process_home(&self.server_dir, &self.prefix);
+        lock(&self.servers).push(handle);
+        Ok(remote)
+    }
+
+    fn open_root(&self, remote: &Remote, folder: &Path) -> Result<PathBuf, String> {
+        self.open_root_in(&RemoteFs::new(remote.clone()), folder)
+    }
+
+    fn open_root_in(&self, fs: &RemoteFs, folder: &Path) -> Result<PathBuf, String> {
+        fs.open_root(folder).map_err(|e| e.to_string())
+    }
+}
+
+/// A keyring that holds nothing (the saved connection uses the default auth: no secret).
+struct NoSecrets;
+
+impl SecretStore for NoSecrets {
+    fn kind(&self) -> StoreKind {
+        StoreKind::SecretService
+    }
+    fn get(&self, _: &ConnId, _: SecretKind) -> Result<Option<StoredSecret>, StoreError> {
+        Ok(None)
+    }
+    fn set(&self, _: &ConnId, _: SecretKind, _: &StoredSecret) -> Result<(), StoreError> {
+        Ok(())
+    }
+    fn delete(&self, _: &ConnId, _: SecretKind) -> Result<(), StoreError> {
+        Ok(())
+    }
+}
+
+/// A reconnect that never comes back (no step of the sweep drops a link on purpose).
+struct NeverBack;
+
+impl Connector for NeverBack {
+    fn master_alive(&mut self) -> bool {
+        true
+    }
+
+    fn launch(&mut self, _: bool, _: &Stop) -> Launch {
+        Launch {
+            result: Err(ConnectError::HashMismatch),
+            installed: false,
+        }
+    }
+}
+
+struct GuardConnectors;
+
+impl Connectors for GuardConnectors {
+    fn connector(&self, _: &Link, _: ConnectOptions, _: Box<RestartFn>) -> Box<dyn Connector> {
+        Box::new(NeverBack)
+    }
+
+    fn start_master(
+        &self,
+        _: &Link,
+        _: &MasterSpec,
+        _: &Stop,
+        _: &mut dyn FnMut(&dyn MasterHandle),
+    ) -> Result<Box<dyn MasterHandle>, FailReason> {
+        Err(FailReason::Connect(ConnectError::Cancelled))
+    }
+}
+
+/// What the saved-connection window has the focus on once it is made.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TabFocus {
+    /// The connection's SSH tab, in the editor area with the keys: its place is the active one.
+    SshTab,
+    /// A local document (LOCAL active), the SSH tab still open in the strip.
+    LocalDoc,
+}
+
+/// The local document of [`TabFocus::LocalDoc`]: a file of this machine outside the decoy.
+fn local_doc_path(m: &Machine) -> PathBuf {
+    let home = m.decoy.parent().and_then(Path::parent).unwrap();
+    home.join("notes/local.txt")
+}
+
+/// The id of saved connection [`CONN_NAME`] in `app`.
+fn conn_id(app: &App) -> ConnId {
+    (ssh_registry::list(app).iter())
+        .find(|v| v.entry.name == CONN_NAME)
+        .map(|v| v.entry.id)
+        .unwrap_or_else(|| panic!("the saved connection {CONN_NAME} is listed"))
+}
+
+/// The place of connection `id` while it is up.
+fn conn_place(app: &App, id: ConnId) -> Option<PlaceId> {
+    (ssh_registry::list(app).iter())
+        .find(|v| v.entry.id == id)
+        .and_then(|v| match v.state {
+            ConnState::Connected { place } => Some(place),
+            _ => None,
+        })
+}
+
+/// A window as `main` builds one with [`Machine::save_connection`]'s entry in its store, that
+/// connection connected as the user connects it (the explorer's request, on [`GuardBackend`]),
+/// its SSH tab open, its section listed with `src` expanded, `PlaceFs`'s mismatch trap armed,
+/// and the focus on `focus`.
+fn connect_window(m: &Machine, focus: TabFocus) -> App {
+    let mut app = App::load_workspace(Workspace::empty(), Box::new(MemoryClipboard::new())).0;
+    app.enter_settle = Duration::ZERO;
+    app.enter_repeat_gap = Duration::ZERO;
+    app.keyboard_enhanced = true;
+    vr_fs::place::PlaceFs::set_mismatch_trap(true);
+    let reg = &mut app.ssh.registry;
+    reg.set_backend(Arc::new(GuardBackend {
+        server_dir: m.server_dir.clone(),
+        prefix: m.prefix.clone(),
+        servers: Mutex::new(Vec::new()),
+    }));
+    reg.set_connectors(Arc::new(GuardConnectors));
+    reg.set_secret_store(Arc::new(NoSecrets));
+    app.start_watcher();
+    vr_ide::commands::explorer::ensure_loaded(&mut app);
+    // The first pass of the event loop reads the store (ssh_conn::actions::tick).
+    settle(&mut app, ANSWER, |a| {
+        (ssh_registry::list(a).iter()).any(|v| v.entry.name == CONN_NAME)
+    });
+    let id = conn_id(&app);
+    (app.explorer.ssh_requests).push(SshRequest::Do(SshAction::Connect, id));
+    let up = settle(&mut app, ANSWER, |a| {
+        conn_place(a, id).is_some() && a.terminal.editor_ids(id).len() == 1
+    });
+    assert!(
+        up,
+        "{CONN_NAME} connected with its SSH tab: {:?} {:?}",
+        ssh_registry::list(&app)
+            .iter()
+            .map(|v| v.state.clone())
+            .collect::<Vec<_>>(),
+        notices(&app)
+    );
+    let place = conn_place(&app, id).unwrap();
+    assert!(
+        app.terminal.tabs.is_empty(),
+        "a saved connection opens no panel terminal"
+    );
+    let root = m.decoy.clone();
+    let listed = settle(&mut app, ANSWER, |a| {
+        (a.explorer.rows.iter())
+            .any(|r| r.place == place && r.path.starts_with(&root) && r.path != root)
+    });
+    assert!(
+        listed,
+        "{CONN_NAME}'s folder listed: {:?}",
+        (app.explorer.rows.iter())
+            .map(|r| (r.place, r.path.clone()))
+            .collect::<Vec<_>>()
+    );
+    expand_at(&mut app, place, &root.join("src"));
+    match focus {
+        TabFocus::SshTab => {
+            vr_ide::commands::terminal::show_editor_tab(&mut app, 0);
+            assert!(
+                vr_ide::commands::terminal::editor_has_keys(&app),
+                "the SSH tab has the keys"
+            );
+            assert_eq!(app.active_place(), place, "the SSH tab's place is active");
+        }
+        TabFocus::LocalDoc => {
+            let doc = local_doc_path(m);
+            if !doc.is_file() {
+                std::fs::create_dir_all(doc.parent().unwrap()).unwrap();
+                std::fs::write(&doc, "local notes\n").unwrap();
+            }
+            open_on(&mut app, PlaceId::LOCAL, &doc);
+            // The keys leave the explorer (its cursor is on the connection's tree) for the
+            // document, as after the user opens it.
+            app.focus = vr_ide::app::Focus::Editor;
+            assert!(
+                app.active_place().is_local(),
+                "the local document is active"
+            );
+        }
+    }
+    app
+}
+
 /// S10a2: the sweep's "remote" is the SSH place being the active place (the window itself is
 /// always local). A step that ends with LOCAL active counts as one that turned local.
 fn ssh_active(app: &App) -> bool {
@@ -929,8 +1428,12 @@ fn typ(app: &mut App, text: &str) {
     }
 }
 
-/// Ends what a window started: terminals.
+/// Ends what a window started: its saved connections (tabs, helper, master, lock: as the window
+/// closes, so the next window's connect is not refused by the lock) and its terminals.
 fn close(mut app: App) {
+    if !ssh_registry::list(&app).is_empty() {
+        vr_ide::remote::shutdown(&mut app);
+    }
     vr_ide::commands::terminal::shutdown(&mut app);
 }
 
@@ -1150,13 +1653,21 @@ struct Sweep<'a> {
     panel_next: RefCell<Option<PathBuf>>,
     /// The step running now may start one local panel shell in this folder; `true` once it did.
     panel_now: RefCell<Option<(PathBuf, bool, Option<String>)>>,
+    /// The env log's lines already read ([`Machine::env_leaks`]).
+    env_cursor: Cell<usize>,
+    /// `~/.ssh` as it was ([`Machine::ssh_dir`]).
+    pristine_ssh: Snapshot,
+    /// The step running now made a saved-connection window with a local document active
+    /// ([`Focus::LocalDoc`]): its local programs follow LOCAL's rule (any, unless it names the
+    /// server folder), as in a mixed step with LOCAL active.
+    local_doc: Cell<bool>,
 }
 
 /// What a guarded mixed step leaves alone besides what every step does: the folder of the
 /// place that is neither active nor the second SSH place (LOCAL's with the SSH place active,
 /// the first server's copy of the SSH folder with LOCAL active), compared with how it was when
 /// the window was made; its mark on the screen or in a notice; and with the SSH place active,
-/// every local program but ssh, curl, LOCAL's own background git
+/// every local program but ssh, LOCAL's own background git
 /// ([`Sweep::ssh_step_may_start`]) and the panel shell of a `Local` command in LOCAL's folder
 /// ([`Sweep::panel_step`]).
 struct StepGuard {
@@ -1349,6 +1860,9 @@ impl<'a> Sweep<'a> {
             step: RefCell::new(None),
             panel_next: RefCell::new(None),
             panel_now: RefCell::new(None),
+            env_cursor: Cell::new(m.env_leaks().len()),
+            pristine_ssh: snapshot(&m.ssh_dir, &[]),
+            local_doc: Cell::new(false),
         }
     }
 
@@ -1505,6 +2019,10 @@ impl<'a> Sweep<'a> {
         }
         let spawned = self.m.spawned();
         for (cwd, line) in spawned.iter().skip(self.spy_cursor.get()) {
+            if let Some(why) = never_allowed(line) {
+                wrong.push(format!("{label}: {why}: {line} (in {})", cwd.display()));
+                continue;
+            }
             if self.m.on_server(cwd) || self.panel_shell(cwd, line, None) {
                 continue;
             }
@@ -1530,6 +2048,20 @@ impl<'a> Sweep<'a> {
                 }
                 continue;
             }
+            if self.local_doc.get() {
+                let why = if cwd.as_os_str().is_empty() {
+                    Some("left no folder")
+                } else {
+                    self.names_server_folder(cwd, line)
+                };
+                if let Some(why) = why {
+                    wrong.push(format!(
+                        "{label}: a local program {why} (local document active): {line} (in {})",
+                        cwd.display()
+                    ));
+                }
+                continue;
+            }
             if !ALLOWED_PROGRAMS.contains(&program_name(line)) {
                 wrong.push(format!(
                     "{label}: started a local program: {line} (in {})",
@@ -1543,14 +2075,48 @@ impl<'a> Sweep<'a> {
             }
         }
         self.spy_cursor.set(spawned.len());
+        // SEC-S2-12: the askpass variables reach the ssh master (and the askpass program it
+        // starts) only; a local terminal, a helper PTY, a channel or any other program with one
+        // is reported, on the server side too.
+        let leaks = self.m.env_leaks();
+        for (cwd, line) in leaks.iter().skip(self.env_cursor.get()) {
+            if !ssh_master(line) {
+                wrong.push(format!(
+                    "{label}: a program carried an askpass variable: {line} (in {})",
+                    cwd.display()
+                ));
+            }
+        }
+        self.env_cursor.set(leaks.len());
         for (pid, argv) in children() {
             // An exited child not reaped yet has no command line left: what it was, the spy
             // logged (a program found through `PATH`).
             if argv.is_empty() {
                 continue;
             }
+            let reexec = askpass_reexec(&pid);
+            if carries_askpass(&pid) && !ssh_master(&argv) && !reexec {
+                wrong.push(format!(
+                    "{label}: a child process carried an askpass variable: pid {pid}: {argv}"
+                ));
+            }
+            if let Some(why) = never_allowed(&argv) {
+                wrong.push(format!(
+                    "{label}: {why} (a child process): pid {pid}: {argv}"
+                ));
+                continue;
+            }
             let cwd = std::fs::read_link(format!("/proc/{pid}/cwd")).unwrap_or_default();
             if self.m.on_server(&cwd) || self.panel_shell(&cwd, &argv, Some(&pid)) {
+                continue;
+            }
+            if self.local_doc.get() && self.mixed.is_none() {
+                if let Some(why) = self.names_server_folder(&cwd, &argv) {
+                    wrong.push(format!(
+                        "{label}: a local child process {why} (local document active): pid \
+                         {pid}: {argv}"
+                    ));
+                }
                 continue;
             }
             if self.mixed.is_some() {
@@ -1567,7 +2133,7 @@ impl<'a> Sweep<'a> {
                 }
                 continue;
             }
-            if !ALLOWED_PROGRAMS.contains(&program_name(&argv)) {
+            if !ALLOWED_PROGRAMS.contains(&program_name(&argv)) && !reexec {
                 wrong.push(format!("{label}: a local child process: pid {pid}: {argv}"));
             } else if self.m.local_server_folder(&cwd) {
                 wrong.push(format!(
@@ -1587,6 +2153,13 @@ impl<'a> Sweep<'a> {
         for c in self.overlap() {
             if reported.insert(c.clone()) {
                 wrong.push(format!("{label}: local file of vr-ide's own folder {c}"));
+            }
+        }
+        // SEC-S2-18: vr-ide never writes known_hosts (nor anything else of the user's ssh files).
+        for c in changes(&self.pristine_ssh, &snapshot(&self.m.ssh_dir, &[])) {
+            let c = format!("the user's ssh folder {c}");
+            if reported.insert(c.clone()) {
+                wrong.push(format!("{label}: {c}"));
             }
         }
         if let Some(x) = &self.mixed {
@@ -1621,7 +2194,7 @@ impl<'a> Sweep<'a> {
     }
 
     /// Whether the local program `line`, started in `cwd`, may run in the mixed step running
-    /// now (plan ssh-ws §6: with the SSH place active, no local program but ssh and curl).
+    /// now (plan ssh-ws §6: with the SSH place active, no local program but ssh).
     /// With the SSH place active, LOCAL's own background work still runs: its git in LOCAL's
     /// folder. Any program may run in a step with LOCAL active, or in an
     /// unguarded one, unless it names the SSH folder ([`Sweep::names_server_folder`]).
@@ -1697,7 +2270,18 @@ impl<'a> Sweep<'a> {
         make: &dyn Fn() -> App,
         act: &dyn Fn(&mut App),
     ) -> Vec<String> {
-        *self.panel_next.borrow_mut() = Some(self.panel_folder());
+        let folder = self.panel_folder();
+        // Design review minor 2 (A12): the local terminal's folder is never the server folder's
+        // path. In [`Layout::Home`] the home is that path by construction (see `panel_folder`).
+        if self.m.layout == Layout::Plain {
+            assert!(
+                folder != self.m.decoy && !self.m.local_server_folder(&folder),
+                "the panel folder {} is the server folder's path {}",
+                folder.display(),
+                self.m.decoy.display()
+            );
+        }
+        *self.panel_next.borrow_mut() = Some(folder);
         self.step_in(what, expect_notice, make, act)
     }
 
@@ -1735,6 +2319,19 @@ impl<'a> Sweep<'a> {
             self.m.seed();
         }
         self.with_host(Host::window)
+    }
+
+    /// A fresh saved-connection window ([`connect_window`]) with the focus on `focus`; with a
+    /// local document active, the step's local programs follow LOCAL's rule
+    /// ([`Sweep::local_doc`]). Its server is its own ([`GuardBackend`]): the sweep's [`Host`]
+    /// is not used.
+    fn conn_window(&self, focus: TabFocus) -> App {
+        *self.step.borrow_mut() = None;
+        if self.reseed.get() {
+            self.m.seed();
+        }
+        self.local_doc.set(focus == TabFocus::LocalDoc);
+        connect_window(self.m, focus)
     }
 
     /// `f` with the (first) server on a live connection: the sweep's own, or a spare one once
@@ -1869,6 +2466,8 @@ impl<'a> Sweep<'a> {
         let mut wrong = self.leftovers();
         wrong.append(&mut outlived);
         *self.panel_now.borrow_mut() = self.panel_next.take().map(|dir| (dir, false, None));
+        // Remote rules unless `make` builds a saved-connection window on a local document.
+        self.local_doc.set(false);
         // Threads running before the window exists: every later one may be that window's.
         let before = threads();
         let made = catch_unwind(AssertUnwindSafe(make));
@@ -2928,7 +3527,7 @@ fn remote_guard_file_operations_reach_the_server_only() {
 /// place's folder stay as they were, and so does the folder of the place that is not active
 /// (LOCAL's with the SSH place active, the first server's copy with LOCAL active,
 /// [`StepGuard`]); no local program names the SSH folder, and with the SSH place active none
-/// runs but ssh, curl and LOCAL's own git; no other place's bytes show; a `LocalOnly` command
+/// runs but ssh and LOCAL's own git; no other place's bytes show; a `LocalOnly` command
 /// shows its notice with the SSH place active and LOCAL refuses nothing.
 #[test]
 fn remote_guard_mixed_window_sweep() {
@@ -3484,6 +4083,324 @@ fn remote_guard_mixed_window_save_and_terminal_start() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+// ---- the saved-connection sweeps (S2-24, SEC-S2-25) -----------------------------------------
+
+/// The arguments of a command step in a saved-connection window: none, and a file of the
+/// active place (the server's `a.txt` under the SSH tab, the local document itself).
+fn conn_args(m: &Machine, focus: TabFocus) -> [CmdArgs; 2] {
+    let file = match focus {
+        TabFocus::SshTab => m.decoy.join("a.txt"),
+        TabFocus::LocalDoc => local_doc_path(m),
+    };
+    [CmdArgs::None, CmdArgs::Path(file)]
+}
+
+/// Every registered command in saved-connection windows with the focus on `focus`, with each
+/// of [`conn_args`]. On the SSH tab a `LocalOnly` command shows its notice (the tab's place is
+/// the active one, SEC-S2-25) and a `Local` command may start one panel shell, in the panel
+/// folder only (A12); on the local document nothing is refused.
+fn sweep_commands_conn(sweep: &Sweep, focus: TabFocus) -> Vec<String> {
+    sweep.reseed.set(true);
+    let mut wrong = Vec::new();
+    let refused = RefCell::new(Vec::new());
+    for spec in registry::all_commands() {
+        let id = spec.name;
+        let rule = place_table::command(id);
+        let expect = move |app: &App| refusal(app, rule);
+        let notice: Option<&NoticeRule> =
+            (focus == TabFocus::SshTab).then_some(&expect as &NoticeRule);
+        let make = || sweep.conn_window(focus);
+        for args in conn_args(sweep.m, focus) {
+            let what = format!("{id} {args:?} [{focus:?}]");
+            let act = |app: &mut App| {
+                app.run_command(id, args.clone());
+                if focus == TabFocus::LocalDoc {
+                    refused.borrow_mut().extend(not_refused(app, rule, &what));
+                }
+            };
+            wrong.extend(if matches!(rule, Where::Local) {
+                sweep.panel_step(&what, notice, &make, &act)
+            } else {
+                sweep.step_in(&what, notice, &make, &act)
+            });
+        }
+    }
+    wrong.extend(refused.into_inner());
+    wrong
+}
+
+/// The step case of each `SshAction`, by index. No wildcard arm (design review condition 6): a
+/// new action does not compile until the sweep has its case, and
+/// [`remote_guard_every_ssh_action_has_a_sweep_case`] holds `ALL_ACTIONS` to these arms.
+fn action_case(a: SshAction) -> (usize, &'static str) {
+    match a {
+        SshAction::Add => (0, "Add"),
+        SshAction::Connect => (1, "Connect"),
+        SshAction::Retry => (2, "Retry"),
+        SshAction::Stop => (3, "Stop"),
+        SshAction::Disconnect => (4, "Disconnect"),
+        SshAction::NewTerminal => (5, "NewTerminal"),
+        SshAction::Edit => (6, "Edit"),
+        SshAction::Details => (7, "Details"),
+        SshAction::Remove => (8, "Remove"),
+    }
+}
+
+/// A step whose act runs on the connection or on the explorer's rows of the saved-connection
+/// window: the window keeps the remote rules whatever it was focused on first (no local
+/// program but ssh and the askpass re-exec).
+fn conn_remote_step(
+    sweep: &Sweep,
+    what: &str,
+    focus: TabFocus,
+    act: &dyn Fn(&mut App),
+) -> Vec<String> {
+    let make = || {
+        let app = sweep.conn_window(focus);
+        sweep.local_doc.set(false);
+        app
+    };
+    sweep.step_in(what, None, &make, act)
+}
+
+/// Every `SshAction` of `ALL_ACTIONS` asked of the connection as its row menu asks
+/// (`SshRequest::Do`), with the focus first on `focus`; once as it stands and once with Enter
+/// pressed after it (the default button of the dialog or form it opened, else a key to the
+/// focused view).
+fn sweep_ssh_actions(sweep: &Sweep, focus: TabFocus) -> Vec<String> {
+    sweep.reseed.set(true);
+    let mut wrong = Vec::new();
+    for a in ALL_ACTIONS {
+        let (_, name) = action_case(a);
+        for enter in [false, true] {
+            let then = if enter { " then Enter" } else { "" };
+            let what = format!("SshAction::{name}{then} [{focus:?}]");
+            wrong.extend(conn_remote_step(sweep, &what, focus, &|app| {
+                let id = conn_id(app);
+                app.explorer.ssh_requests.push(SshRequest::Do(a, id));
+                settle(app, ANSWER, |a| a.explorer.ssh_requests.is_empty());
+                if enter {
+                    key(app, KeyCode::Enter);
+                }
+            }));
+        }
+    }
+    wrong
+}
+
+/// The explorer rows whose menu the sweep opens in a saved-connection window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MenuRow {
+    File,
+    Folder,
+    Root,
+    Connection,
+    Header,
+}
+
+/// The explorer focused, its cursor on `row` of the saved-connection window, nothing else
+/// selected.
+fn pick_row(app: &mut App, m: &Machine, row: MenuRow) {
+    let id = conn_id(app);
+    let place = conn_place(app, id).expect("the connection is up");
+    let ssh_row = |want: &dyn Fn(&SshRowKind) -> bool, app: &mut App| {
+        app.run_command("explorer.focus", CmdArgs::None);
+        let i = (app.explorer.rows.iter())
+            .position(|r| r.ssh.as_ref().is_some_and(want))
+            .unwrap_or_else(|| panic!("an SSH row for {row:?}"));
+        app.explorer.selected.clear();
+        app.explorer.cursor = i;
+    };
+    match row {
+        MenuRow::File => select_at(app, place, &m.decoy.join("a.txt")),
+        MenuRow::Folder => select_at(app, place, &m.decoy.join("src")),
+        MenuRow::Root => select_at(app, place, &m.decoy),
+        MenuRow::Connection => ssh_row(&|k| *k == SshRowKind::Connection(id), app),
+        MenuRow::Header => ssh_row(
+            &|k| matches!(k, SshRowKind::Header | SshRowKind::AddRow),
+            app,
+        ),
+    }
+}
+
+/// Every enabled item of the explorer menu of each [`MenuRow`], chosen with Enter in a fresh
+/// saved-connection window with the focus first on `focus`. A first step per row reads the
+/// menu's items.
+fn sweep_menu_conn(sweep: &Sweep, focus: TabFocus) -> Vec<String> {
+    sweep.reseed.set(true);
+    let m = sweep.m;
+    let mut wrong = Vec::new();
+    let rows = [
+        MenuRow::File,
+        MenuRow::Folder,
+        MenuRow::Root,
+        MenuRow::Connection,
+        MenuRow::Header,
+    ];
+    for row in rows {
+        let items: RefCell<Vec<(String, bool)>> = RefCell::new(Vec::new());
+        let what = format!("menu of the {row:?} row [{focus:?}]");
+        wrong.extend(conn_remote_step(sweep, &what, focus, &|app| {
+            pick_row(app, m, row);
+            explorer_menu::open(app, 0, 0);
+            let menu = app.explorer.menu.as_ref().expect("the menu opened");
+            *items.borrow_mut() = (menu.items.iter())
+                .map(|i| (i.label.to_string(), i.enabled))
+                .collect();
+            key(app, KeyCode::Esc);
+        }));
+        let items = items.into_inner();
+        assert!(!items.is_empty(), "{what}: no item read");
+        for (i, (label, enabled)) in items.iter().enumerate() {
+            if !enabled {
+                continue;
+            }
+            let what = format!("menu item {label:?} of the {row:?} row [{focus:?}]");
+            wrong.extend(conn_remote_step(sweep, &what, focus, &|app| {
+                pick_row(app, m, row);
+                explorer_menu::open(app, 0, 0);
+                let menu = app.explorer.menu.as_mut().expect("the menu opened");
+                assert_eq!(menu.items[i].label, label, "the same menu");
+                menu.selected = i;
+                explorer_menu::handle_key(app, &KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+                assert!(app.explorer.menu.is_none(), "the item ran");
+            }));
+        }
+    }
+    wrong
+}
+
+/// Review S2-17 qp2: `terminal.toggle` with the SSH place active and no panel tab at all (a
+/// saved connection opens none) adds one local tab whose shell starts in the panel folder
+/// (A12): once with the SSH tab focused, once with the cursor on its section's `src` row.
+fn toggle_empty_panel_conn(sweep: &Sweep) -> Vec<String> {
+    let m = sweep.m;
+    let want = sweep.panel_folder();
+    let mut wrong = Vec::new();
+    for (label, on_row) in [("its SSH tab", false), ("its section's src row", true)] {
+        let what = format!("terminal toggle on an empty panel [{label}]");
+        let make = || sweep.conn_window(TabFocus::SshTab);
+        wrong.extend(sweep.panel_step(&what, None, &make, &|app| {
+            if on_row {
+                pick_row(app, m, MenuRow::Folder);
+            }
+            assert!(!app.active_place().is_local(), "the SSH place is active");
+            assert!(app.terminal.tabs.is_empty(), "the panel holds no tab");
+            let from = m.spawned().len();
+            let pids: HashSet<String> = children().into_iter().map(|(pid, _)| pid).collect();
+            app.run_command("terminal.toggle", CmdArgs::None);
+            let came = settle(app, ANSWER, |_| {
+                (started_since(m, from, &pids).iter()).any(|(cwd, _)| *cwd == want)
+            });
+            assert!(
+                came,
+                "a shell started in {}: {:?} / {:?}",
+                want.display(),
+                started_since(m, from, &pids),
+                notices(app)
+            );
+            assert_eq!(app.terminal.tabs.len(), 1, "one terminal tab added");
+            assert!(
+                !app.terminal.tabs[0].is_remote(),
+                "the new panel terminal is a local PTY (A12)"
+            );
+        }));
+    }
+    wrong
+}
+
+/// A machine whose store holds [`CONN_NAME`], its server and a sweep over both.
+fn conn_machine() -> (Machine, Host) {
+    let m = Machine::new(Layout::Plain);
+    m.save_connection();
+    let host = Host::serving(&m);
+    (m, host)
+}
+
+/// SEC-S2-25, AC-13: every registered command with the focus on a live connection's SSH tab.
+#[test]
+fn remote_guard_saved_connection_every_command_on_its_ssh_tab() {
+    let _g = serial();
+    let (m, host) = conn_machine();
+    let sweep = Sweep::new(&m, &host);
+    let mut wrong = sweep_commands_conn(&sweep, TabFocus::SshTab);
+    wrong.extend(sweep.finish());
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// SEC-S2-25, AC-13: every registered command with the focus on a local document while the
+/// connection's SSH tab stays open.
+#[test]
+fn remote_guard_saved_connection_every_command_on_a_local_doc() {
+    let _g = serial();
+    let (m, host) = conn_machine();
+    let sweep = Sweep::new(&m, &host);
+    let mut wrong = sweep_commands_conn(&sweep, TabFocus::LocalDoc);
+    wrong.extend(sweep.finish());
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// SEC-S2-25, SEC-S2-26: every explorer menu item of the window's rows and every `SshAction`,
+/// with the focus first on the SSH tab and first on a local document, plus a toggle of the
+/// empty panel.
+#[test]
+fn remote_guard_saved_connection_menu_items_and_ssh_actions() {
+    let _g = serial();
+    let (m, host) = conn_machine();
+    let sweep = Sweep::new(&m, &host);
+    let mut wrong = Vec::new();
+    for focus in [TabFocus::SshTab, TabFocus::LocalDoc] {
+        wrong.extend(sweep_menu_conn(&sweep, focus));
+        wrong.extend(sweep_ssh_actions(&sweep, focus));
+    }
+    wrong.extend(toggle_empty_panel_conn(&sweep));
+    wrong.extend(sweep.finish());
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The variants of `enum SshAction` as its source declares them (no count kept by hand).
+fn ssh_action_variants() -> Vec<String> {
+    let src = include_str!("../src/ssh_conn/model.rs");
+    let body = src
+        .split_once("pub enum SshAction {")
+        .and_then(|(_, rest)| rest.split_once('}'))
+        .expect("enum SshAction in ssh_conn/model.rs")
+        .0;
+    body.lines()
+        .map(|l| l.split("//").next().unwrap_or("").trim())
+        .filter(|l| !l.is_empty() && !l.starts_with("#["))
+        .map(|l| l.trim_end_matches(',').to_string())
+        .collect()
+}
+
+/// Design review condition 6: `ALL_ACTIONS` (what the saved-connection sweep runs) lists every
+/// variant of `SshAction` (read from its source) once, and each has its own arm of
+/// [`action_case`], numbered 0.. in the same count, so the sweep runs every `SshAction`.
+#[test]
+fn remote_guard_every_ssh_action_has_a_sweep_case() {
+    let variants = ssh_action_variants();
+    assert!(variants.len() >= 9, "{variants:?}");
+    let listed: Vec<String> = ALL_ACTIONS.iter().map(|a| format!("{a:?}")).collect();
+    let mut sorted_variants = variants.clone();
+    sorted_variants.sort();
+    let mut sorted_listed = listed.clone();
+    sorted_listed.sort();
+    assert_eq!(
+        sorted_listed, sorted_variants,
+        "ALL_ACTIONS against enum SshAction"
+    );
+    let mut seen: Vec<usize> = ALL_ACTIONS.iter().map(|a| action_case(*a).0).collect();
+    seen.sort_unstable();
+    assert_eq!(seen, (0..variants.len()).collect::<Vec<_>>());
+    for a in ALL_ACTIONS {
+        assert_eq!(
+            action_case(a).1,
+            format!("{a:?}"),
+            "the arm of {a:?} names it"
+        );
+    }
+}
+
 // ---- the alarms themselves ------------------------------------------------------------------
 
 /// Runs `act` as the only step of a guarded mixed window with `active` the active place (a
@@ -3514,7 +4431,7 @@ fn run_in(dir: &Path, program: &str, args: &[&str]) {
 /// S13a (BASE-3): each alarm of the mixed window goes off for a seeded fault, and stays quiet
 /// for what the step's active place may do. SSH place active: a write to a server's copy of
 /// LOCAL's folder, to the second place's folder or to LOCAL's folder, their marks in a notice,
-/// a local program other than ssh, curl and LOCAL's git, a local program in or naming the
+/// a local program other than ssh and LOCAL's git, a local program in or naming the
 /// decoy; LOCAL active: a write to the first server's copy of the SSH folder, its mark, a torn
 /// spy line, a refusal. A guarded folder that does not exist stops the sweep.
 #[test]
@@ -3810,11 +4727,17 @@ fn remote_guard_alarms_catch_local_writes_spawns_and_children() {
         let _ = std::process::Command::new("ssh").arg("-V").status();
     });
     assert!(allowed.is_empty() && end.is_empty(), "{allowed:?} {end:?}");
+    // S2-24: the allow-list is ssh and the askpass re-exec; curl is reported like any other
+    // local program.
+    let (curl, _) = alarm(&|_| {
+        let _ = std::process::Command::new("curl").arg("-V").status();
+    });
+    assert!(has(&curl, "started a local program: curl -V"), "{curl:?}");
     // An allowed program started in the server folder's local path (the decoy, a link, and a
     // folder in it) is reported all the same (review R35 F5).
     for sub in ["", "src"] {
         let (in_decoy, _) = alarm(&|m| {
-            let _ = std::process::Command::new("curl")
+            let _ = std::process::Command::new("ssh")
                 .arg("-V")
                 .current_dir(m.decoy.join(sub))
                 .status();
@@ -3822,7 +4745,7 @@ fn remote_guard_alarms_catch_local_writes_spawns_and_children() {
         assert!(
             has(
                 &in_decoy,
-                "started curl -V in the server folder's local path"
+                "started ssh -V in the server folder's local path"
             ),
             "{sub}: {in_decoy:?}"
         );
@@ -3870,7 +4793,7 @@ fn remote_guard_alarms_catch_local_writes_spawns_and_children() {
     for want in [
         "started ssh -V in the server folder's local path",
         "started ssh -G x in the server folder's local path",
-        "started curl -V in the server folder's local path",
+        "started a local program: curl -V",
     ] {
         assert!(has(&home, want), "{want}: {home:?}");
     }
@@ -3919,6 +4842,195 @@ fn remote_guard_alarms_catch_local_writes_spawns_and_children() {
         "{from_local:?}"
     );
     assert!(sweep.finish().is_empty());
+}
+
+/// The S2-24 alarms go off: a program other than the ssh master started with an askpass
+/// variable (SEC-S2-12), a live child carrying one, a change to the user's `~/.ssh`
+/// (SEC-S2-18) and an `ssh-keygen` run (SEC-S2-26) are reported; the ssh master with the
+/// variables is not.
+#[test]
+fn remote_guard_alarms_catch_askpass_variables_ssh_files_and_keygen() {
+    let _g = serial();
+
+    let (channel, _) = alarm(&|_| {
+        let _ = std::process::Command::new("ssh")
+            .args(["-G", "x"])
+            .env("SSH_ASKPASS", "/x")
+            .status();
+    });
+    assert!(
+        has(&channel, "a program carried an askpass variable: ssh -G x"),
+        "{channel:?}"
+    );
+
+    let (master, end) = alarm(&|_| {
+        let _ = std::process::Command::new("ssh")
+            .args(["-o", "ControlMaster=yes", "-N", TARGET])
+            .env("VR_IDE_ASKPASS_TOKEN", "t")
+            .status();
+    });
+    assert!(master.is_empty() && end.is_empty(), "{master:?} {end:?}");
+
+    let child = Mutex::new(None);
+    let sleep = ["/bin/sleep", "/usr/bin/sleep"]
+        .into_iter()
+        .find(|p| Path::new(p).exists())
+        .expect("sleep");
+    let (kid, _) = alarm(&|_| {
+        *lock(&child) = Some(
+            std::process::Command::new(sleep)
+                .arg("5")
+                .env("VR_IDE_ASKPASS_SOCK", "/x")
+                .spawn()
+                .unwrap(),
+        );
+    });
+    if let Some(mut c) = lock(&child).take() {
+        let _ = c.kill();
+        let _ = c.wait();
+    }
+    assert!(
+        has(&kid, "a child process carried an askpass variable"),
+        "{kid:?}"
+    );
+
+    // This binary started by vr-ide itself (a reload, a new session) with the askpass socket
+    // variable is no askpass re-exec: ssh, not vr-ide, starts that one.
+    let (self_spawn, _) = alarm(&|_| {
+        *lock(&child) = Some(
+            std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--ignored", "--exact", LINGER_TEST, "--test-threads=1"])
+                .env(LINGER_VAR, "1")
+                .env("VR_IDE_ASKPASS_SOCK", "/x")
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+    });
+    if let Some(mut c) = lock(&child).take() {
+        let _ = c.kill();
+        let _ = c.wait();
+    }
+    assert!(
+        has(&self_spawn, "a child process carried an askpass variable"),
+        "{self_spawn:?}"
+    );
+
+    let (hosts, _) = alarm(&|m| {
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(m.ssh_dir.join("known_hosts"))
+            .unwrap();
+        f.write_all(b"otherbox ssh-ed25519 AAAA\n").unwrap();
+    });
+    assert!(has(&hosts, "the user's ssh folder changed"), "{hosts:?}");
+
+    // ssh-keygen and an ssh of no allowed kind are reported in every mode: a remote window and
+    // a saved-connection window on a local document.
+    let keygen_run = |_: &Machine| {
+        let _ = std::process::Command::new("ssh-keygen")
+            .args(["-R", "devbox"])
+            .status();
+    };
+    let ssh_runs = |_: &Machine| {
+        for args in [
+            &[TARGET][..],
+            &["-T", TARGET, "--", "true"],
+            &["-O", "forward", TARGET],
+            &["-N", "-L", "1:x:1", TARGET],
+        ] {
+            let _ = std::process::Command::new("ssh").args(args).status();
+        }
+    };
+    let allowed_ssh = |_: &Machine| {
+        for args in [
+            &["-o", "ControlMaster=yes", "-N", TARGET][..],
+            &[
+                "-o",
+                "ControlMaster=no",
+                "-o",
+                "BatchMode=yes",
+                "-T",
+                TARGET,
+                "--",
+                "true",
+            ],
+            &["-o", "BatchMode=yes", "-O", "check", TARGET],
+            &["-o", "BatchMode=yes", "-O", "exit", TARGET],
+            &["-G", "-N", TARGET],
+            &["-V"],
+        ] {
+            let _ = std::process::Command::new("ssh").args(args).status();
+        }
+    };
+    for (mode, run) in [
+        (
+            "remote",
+            &alarm as &dyn Fn(&dyn Fn(&Machine)) -> (Vec<String>, Vec<String>),
+        ),
+        ("local document", &alarm_local_doc),
+    ] {
+        let (keygen, _) = run(&keygen_run);
+        assert!(
+            has(&keygen, "started ssh-keygen: ssh-keygen -R devbox"),
+            "{mode}: {keygen:?}"
+        );
+        let (ssh, _) = run(&ssh_runs);
+        for want in [
+            format!("ssh {TARGET} "),
+            format!("ssh -T {TARGET} -- true "),
+            format!("ssh -O forward {TARGET} "),
+            format!("ssh -N -L 1:x:1 {TARGET} "),
+        ] {
+            assert!(
+                has(
+                    &ssh,
+                    &format!("started ssh with an argv of no allowed kind: {want}")
+                ),
+                "{mode}: {want}: {ssh:?}"
+            );
+        }
+        let (fine, end) = run(&allowed_ssh);
+        assert!(
+            fine.is_empty() && end.is_empty(),
+            "{mode}: {fine:?} {end:?}"
+        );
+    }
+}
+
+/// The test [`remote_guard_alarms_catch_askpass_variables_ssh_files_and_keygen`] runs in a copy
+/// of this binary it starts, and the variable that makes it wait there.
+const LINGER_TEST: &str = "remote_guard_helper_lingers_as_a_self_spawn";
+const LINGER_VAR: &str = "S2_24_GUARD_LINGER";
+
+/// Not a check: in the process the askpass alarm self-test starts (this binary with
+/// [`LINGER_VAR`] set), waits so that the process is alive when the step's children are read.
+#[test]
+#[ignore = "a helper process of the askpass alarm self-test"]
+fn remote_guard_helper_lingers_as_a_self_spawn() {
+    if std::env::var_os(LINGER_VAR).is_some() {
+        std::thread::sleep(ANSWER);
+    }
+}
+
+/// [`alarm`] with the step's window a remote one whose local document is active
+/// ([`Sweep::local_doc`]): local programs follow LOCAL's rule.
+fn alarm_local_doc(act: &dyn Fn(&Machine)) -> (Vec<String>, Vec<String>) {
+    let m = Machine::new(Layout::Plain);
+    let host = Host::serving(&m);
+    let sweep = Sweep::new(&m, &host);
+    let step = sweep.step_in(
+        "alarm",
+        None,
+        &|| {
+            sweep.local_doc.set(true);
+            sweep.window()
+        },
+        &|_| act(&m),
+    );
+    (step, sweep.finish())
 }
 
 /// What a remote window left running is that window's, though it ends local: git in a folder
