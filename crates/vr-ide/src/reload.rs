@@ -10,8 +10,9 @@
 //! shell), and writes the snapshot to a one-shot reload
 //! file in the state folder (`crate::session::start_reload` reads it, the restore removes it).
 //! Any failure is an error notice and vr-ide keeps running. Then it quits as on `app.quit`:
-//! the session file (of a `--session` window) is saved, terminals end. `main`
-//! then calls [`finish`]: the App is dropped, then [`restart`]: the window
+//! the session file (of a `--session` window) is saved, saved SSH connections and terminals
+//! end. `main` then calls [`finish`]: every SSH connection has ended, the App is dropped, then
+//! [`restart`]: the window
 //! starts the new vr-ide without a terminal, as the desktop launcher does; the terminal UI
 //! replaces itself in the same terminal (exec). The new vr-ide reopens the workspace, files,
 //! layout, terminals and types each recorded command into its
@@ -511,10 +512,11 @@ pub fn recovery_command(plan: &Plan, mode: Mode) -> String {
         .join(" ")
 }
 
-/// After the exit sequence (`event_loop::exit*`) of a vr-ide that asked for a reload: the App
-/// is dropped first, so the session lock and every other file it holds are let go before the
-/// new vr-ide starts (exec runs no destructor). A start that still fails is an error naming the reload file and the command
-/// that restores it by hand.
+/// After the exit sequence (`event_loop::exit*`) of a vr-ide that asked for a reload: the
+/// saved SSH connections end ([`crate::remote::shutdown`]: no master and no connection lock of
+/// this vr-ide is left), then the App is dropped, so the session lock and every other file it
+/// holds are let go before the new vr-ide starts (exec runs no destructor). A start that still
+/// fails is an error naming the reload file and the command that restores it by hand.
 pub fn finish(
     mut app: App,
     result: anyhow::Result<()>,
@@ -525,6 +527,10 @@ pub fn finish(
         return result;
     };
     result?;
+    // SEC-S2-22: every saved connection ends in its order (tabs, helper, masters newest first,
+    // socket folder, lock), each step bounded as at quit, before anything else starts; the
+    // exit sequence already ran this, so it finds nothing left unless that did not run.
+    crate::remote::shutdown(&mut app);
     drop(app);
     restart(&plan, mode, launcher).map_err(|e| {
         anyhow::anyhow!(
