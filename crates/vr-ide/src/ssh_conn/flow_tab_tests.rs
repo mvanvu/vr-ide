@@ -215,13 +215,13 @@ impl Backend for FakeBackend {
         self.0.plans.fetch_add(1, Ordering::SeqCst);
         let cm = ControlMaster::plan_owned(&req.state_dir, None)?;
         Ok(Link {
-            ep: SshEndpoint {
-                ssh: PathBuf::from("/usr/bin/ssh"),
-                target: req.words.clone(),
-                path_env: req.path_env.clone(),
-                env_remove: Vec::new(),
-                cwd: req.state_dir.clone(),
-            },
+            ep: SshEndpoint::new(
+                PathBuf::from("/usr/bin/ssh"),
+                req.words.clone(),
+                req.path_env.clone(),
+                Vec::new(),
+                req.state_dir.clone(),
+            ),
             cm,
         })
     }

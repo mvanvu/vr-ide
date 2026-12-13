@@ -247,13 +247,13 @@ impl Backend for E2eBackend {
 
     fn plan(&self, req: &PlanRequest) -> Result<Link, ConnectError> {
         Ok(Link {
-            ep: SshEndpoint {
-                ssh: self.ssh.clone(),
-                target: req.words.clone(),
-                path_env: clean_path(&req.path_env),
-                env_remove: req.env_remove.clone(),
-                cwd: req.state_dir.clone(),
-            },
+            ep: SshEndpoint::new(
+                self.ssh.clone(),
+                req.words.clone(),
+                clean_path(&req.path_env),
+                req.env_remove.clone(),
+                req.state_dir.clone(),
+            ),
             cm: ControlMaster::plan_owned(&req.state_dir, None)?,
         })
     }

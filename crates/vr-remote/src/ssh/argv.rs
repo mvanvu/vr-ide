@@ -6,6 +6,7 @@
 //! prompt fails at once instead of waiting on a terminal nobody sees.
 
 use std::ffi::{OsStr, OsString};
+use std::fmt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -14,10 +15,11 @@ use super::control::ControlMaster;
 use super::scripts::RemoteCommand;
 
 /// How to run ssh for one host.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct SshEndpoint {
-    /// Absolute path of the local `ssh` (see [`find_ssh`]).
-    pub ssh: PathBuf,
+    /// Absolute path of the local `ssh` (see [`find_ssh`]). Private to this module: only
+    /// [`SshEndpoint::command`] runs it, so the path reaches no other process builder (SEC-S2-26).
+    ssh: PathBuf,
     /// The target words, built by vr-ide from its one validator (`ssh::Target`).
     pub target: Vec<OsString>,
     /// `PATH` for the ssh child; relative and empty entries are dropped (SEC-R3, SEC-4).
@@ -89,6 +91,29 @@ pub fn clean_path(path_env: &OsStr) -> OsString {
 }
 
 impl SshEndpoint {
+    /// The endpoint that runs the ssh program at `ssh` (from [`find_ssh`]) for `target`.
+    pub fn new(
+        ssh: PathBuf,
+        target: Vec<OsString>,
+        path_env: OsString,
+        env_remove: Vec<OsString>,
+        cwd: PathBuf,
+    ) -> Self {
+        Self {
+            ssh,
+            target,
+            path_env,
+            env_remove,
+            cwd,
+        }
+    }
+
+    /// Whether the ssh program is an absolute path (what [`find_ssh`] returns); a connect
+    /// refuses any other.
+    pub(crate) fn has_absolute_ssh(&self) -> bool {
+        self.ssh.is_absolute()
+    }
+
     /// The ssh child for `args`: argv only (no local shell), cwd the state folder, the cleaned
     /// PATH, the listed variables and the [`ASKPASS_ENV`] ones removed. Standard streams are
     /// left to the caller.
@@ -108,6 +133,18 @@ impl SshEndpoint {
 
     pub(crate) fn target_words(&self) -> impl Iterator<Item = OsString> + '_ {
         self.target.iter().cloned()
+    }
+}
+
+/// Every field but the ssh path, which would leave this module as text through `{:?}`.
+impl fmt::Debug for SshEndpoint {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SshEndpoint")
+            .field("target", &self.target)
+            .field("path_env", &self.path_env)
+            .field("env_remove", &self.env_remove)
+            .field("cwd", &self.cwd)
+            .finish_non_exhaustive()
     }
 }
 

@@ -369,7 +369,7 @@ impl std::fmt::Debug for MasterSpec {
     }
 }
 
-/// The master's arguments (the program is `ep.ssh`):
+/// The master's arguments (the program is the endpoint's ssh, run by `SshEndpoint::command`):
 /// `-o ControlMaster=yes -o ControlPath=<own> -o ControlPersist=no -o BatchMode=no
 /// -o NumberOfPasswordPrompts=1 [-o ForkAfterAuthentication=no] -o ConnectTimeout=<n>
 /// -o LogLevel=ERROR -o VisualHostKey=no -o FingerprintHash=sha256 -o StrictHostKeyChecking=<v>

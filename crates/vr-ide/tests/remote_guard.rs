@@ -1146,13 +1146,13 @@ impl Backend for GuardBackend {
     fn plan(&self, req: &PlanRequest) -> Result<Link, ConnectError> {
         let cm = ControlMaster::plan_owned(&req.state_dir, None)?;
         Ok(Link {
-            ep: SshEndpoint {
-                ssh: find_ssh(&req.path_env).unwrap_or_else(|| PathBuf::from("ssh")),
-                target: req.words.clone(),
-                path_env: req.path_env.clone(),
-                env_remove: req.env_remove.clone(),
-                cwd: req.state_dir.clone(),
-            },
+            ep: SshEndpoint::new(
+                find_ssh(&req.path_env).unwrap_or_else(|| PathBuf::from("ssh")),
+                req.words.clone(),
+                req.path_env.clone(),
+                req.env_remove.clone(),
+                req.state_dir.clone(),
+            ),
             cm,
         })
     }

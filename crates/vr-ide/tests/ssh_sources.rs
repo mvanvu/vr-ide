@@ -5,8 +5,9 @@
 //! - every ssh spawn goes through `SshEndpoint::command` and is one of the allowed kinds: the
 //!   master, a channel, a control request (`-O check` / `-O exit`), the config query (`-G`) and
 //!   the version check (`-V`); nothing else builds a process whose program names ssh;
-//! - the ssh path (`find_ssh`, `SshEndpoint::ssh`) goes into an endpoint and is read only where
-//!   the tables say, so it reaches no other process builder;
+//! - the ssh path (`find_ssh`) goes straight into `SshEndpoint::new`, and `SshEndpoint::ssh` is a
+//!   private field read only by the endpoint's own methods the tables list, so the path reaches no
+//!   other process builder;
 //! - `ssh-keygen` appears only as text (the hint vr-ide shows and copies, never runs);
 //! - `known_hosts` is only parsed from `ssh -G` and read, never written;
 //! - AC-1: no command, palette title, slash command or key binding names SSH.
@@ -683,8 +684,8 @@ fn names_ident(code: &str, word: &str) -> bool {
 }
 
 /// SEC-S2-26: every shipped line that names `find_ssh` (the path of the local ssh). Each call
-/// is `let ssh = find_ssh(…)` followed at once by an `SshEndpoint {` literal taking `ssh` as its
-/// field, so the path moves into the endpoint and no other use of it compiles
+/// is `let ssh = find_ssh(…)` followed at once by `SshEndpoint::new(` taking `ssh` as its first
+/// argument, so the path moves into the endpoint and no other use of it compiles
 /// ([`ssh_sources_find_ssh_feeds_only_the_endpoints`]).
 const FIND_SSH: &[Allowed] = &[
     (
@@ -707,8 +708,9 @@ const FIND_SSH: &[Allowed] = &[
     ),
 ];
 
-/// Every shipped line that writes or takes apart an `SshEndpoint` by its fields (a literal, a
-/// struct update or a pattern), besides its own declaration.
+/// Every shipped line that builds an `SshEndpoint` or names it as a path, an alias or a rename
+/// ([`endpoint_builds`]). Outside its own module only `SshEndpoint::new` can build one (the `ssh`
+/// field is private), so each caller is listed with where its program comes from.
 const ENDPOINTS: &[Allowed] = &[
     (
         "crates/vr-remote/src/ssh/argv.rs",
@@ -723,18 +725,55 @@ const ENDPOINTS: &[Allowed] = &[
         "its methods (the reads of `self.ssh` are held by PATH_READS)",
     ),
     (
+        "crates/vr-remote/src/ssh/argv.rs",
+        "impl fmt::Debug for SshEndpoint {",
+        1,
+        "Debug without the ssh path",
+    ),
+    (
+        "crates/vr-remote/src/ssh/argv.rs",
+        ") -> Self {",
+        1,
+        "SshEndpoint::new's signature",
+    ),
+    (
+        "crates/vr-remote/src/ssh/argv.rs",
+        "Self {",
+        1,
+        "SshEndpoint::new: the one literal, `ssh` as given",
+    ),
+    (
         "crates/vr-ide/src/ssh_conn/attempt.rs",
-        "let ep = SshEndpoint {",
+        "let ep = SshEndpoint::new(",
         1,
         "MasterBackend::plan: ssh from find_ssh",
     ),
     (
         "crates/vr-ide/src/remote/connect.rs",
-        "let ep = SshEndpoint {",
+        "let ep = SshEndpoint::new(",
         1,
         "SshBackend::plan: ssh from find_ssh",
     ),
 ];
+
+/// `code` builds an `SshEndpoint` or names one other than as a type: `SshEndpoint` followed by
+/// ` {` (a literal, a pattern, a declaration or an impl), `::` (`new` or another associated
+/// item, also as a function value) or ` as ` (a rename), or after `=` (a type alias); in the
+/// endpoint's own file also `Self {` and `Self::`.
+fn endpoint_builds(file: &str, code: &str) -> bool {
+    let ident = |c: char| c.is_alphanumeric() || c == '_';
+    let named = code.match_indices("SshEndpoint").any(|(at, w)| {
+        let (before, rest) = (&code[..at], &code[at + w.len()..]);
+        !before.ends_with(ident)
+            && !rest.starts_with(ident)
+            && (rest.trim_start().starts_with('{')
+                || rest.starts_with("::")
+                || rest.starts_with(" as ")
+                || before.trim_end().ends_with('='))
+    });
+    let own = file == ENDPOINT_FILE && (code.contains("Self {") || code.contains("Self::"));
+    named || own
+}
 
 #[test]
 fn ssh_sources_find_ssh_feeds_only_the_endpoints() {
@@ -759,11 +798,11 @@ fn ssh_sources_find_ssh_feeds_only_the_endpoints() {
                 .map_or("", |n| n.code.trim())
         };
         if !(t.starts_with("let ssh = find_ssh(")
-            && next(1).ends_with("= SshEndpoint {")
+            && next(1).ends_with("= SshEndpoint::new(")
             && next(2) == "ssh,")
         {
             wrong.push(format!(
-                "{}:{}: the path of find_ssh does not go straight into an SshEndpoint literal: \
+                "{}:{}: the path of find_ssh does not go straight into SshEndpoint::new: \
                  {t} / {} / {}",
                 l.file,
                 l.no,
@@ -773,145 +812,142 @@ fn ssh_sources_find_ssh_feeds_only_the_endpoints() {
         }
     }
     wrong.extend(against(&hits, FIND_SSH));
-    let literals: Vec<&Line> = code
+    let builds: Vec<&Line> = code
         .iter()
-        .filter(|l| l.code.contains("SshEndpoint {") || l.code.contains("SshEndpoint{"))
+        .filter(|l| endpoint_builds(&l.file, &l.code))
         .collect();
-    wrong.extend(against(&literals, ENDPOINTS));
+    wrong.extend(against(&builds, ENDPOINTS));
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
-/// The places in `code` (and the line after it, `next`, for a chain broken after `.ssh`) that
-/// read a field named `ssh` which may be an `SshEndpoint`'s path. Left out as provably another
-/// type: `.ssh` followed by a field (`.ssh.registry`: a path has no fields) or by an `Option`
-/// test (`.is_none()`, `.is_some()`, `.is_some_and(`: no method of a path); `.ssh(` is a method
-/// call, and `".ssh"` / `/.ssh/` are text.
-fn endpoint_path_reads(code: &str, next: &str) -> usize {
+/// The forms [`endpoint_builds`] picks, and the uses of the type it leaves.
+#[test]
+fn ssh_sources_endpoint_build_forms() {
+    let other = "crates/vr-ide/src/x.rs";
+    for (file, hit) in [
+        (other, "        let ep = SshEndpoint::new("),
+        (other, "    .map(SshEndpoint::new)"),
+        (other, "    let e = SshEndpoint {"),
+        (other, "    let SshEndpoint { target, .. } = ep;"),
+        (other, "use vr_remote::ssh::argv::SshEndpoint as Ep;"),
+        (other, "type Ep = SshEndpoint;"),
+        (ENDPOINT_FILE, "        Self {"),
+        (ENDPOINT_FILE, "        Self::new(p, t, e, r, c)"),
+    ] {
+        assert!(endpoint_builds(file, hit), "{hit}");
+    }
+    for miss in [
+        "use vr_remote::ssh::argv::{SshEndpoint, clean_path, find_ssh};",
+        "    ep: &SshEndpoint,",
+        "pub fn new(ep: SshEndpoint, cm: ControlMaster) -> SshConnector {",
+        "    pub ep: SshEndpoint,",
+        "    let x = MySshEndpoint { a };",
+        "        Self { a }",
+    ] {
+        assert!(!endpoint_builds(other, miss), "{miss}");
+    }
+}
+
+/// The one file that can see the private `SshEndpoint::ssh` field (it declares no child module).
+const ENDPOINT_FILE: &str = "crates/vr-remote/src/ssh/argv.rs";
+
+/// How many times `code` reads a field named `ssh`: `.ssh` after a receiver (a name, `)`, `]`,
+/// `?`, `}`, or a chain broken before `.ssh`). `.ssh(` is a method call, and `".ssh"` /
+/// `/.ssh/` are text.
+fn endpoint_path_reads(code: &str) -> usize {
     let ident = |c: char| c.is_alphanumeric() || c == '_';
     let mut n = 0;
     for (at, _) in code.match_indices(".ssh") {
-        let before = code[..at].chars().next_back();
-        let receiver = match before {
-            Some(c) => ident(c) || matches!(c, ')' | ']' | '?'),
-            // A chain broken before `.ssh`: the receiver is on the line above.
+        let receiver = match code[..at].chars().next_back() {
+            Some(c) => ident(c) || matches!(c, ')' | ']' | '?' | '}'),
             None => true,
         } || code[..at].trim().is_empty();
         let rest = &code[at + 4..];
-        if !receiver || rest.starts_with(ident) || rest.starts_with('(') {
-            continue;
-        }
-        let after = if rest.trim().is_empty() {
-            next.trim()
-        } else {
-            rest
-        };
-        let field = after.strip_prefix('.').is_some_and(|f| {
-            let name_end = f.find(|c: char| !ident(c)).unwrap_or(f.len());
-            let tail = &f[name_end..];
-            name_end > 0 && !tail.starts_with('(') && !tail.starts_with("::")
-        });
-        let option = [".is_none()", ".is_some()", ".is_some_and("]
-            .iter()
-            .any(|p| after.starts_with(p));
-        if !field && !option {
+        if receiver && !rest.starts_with(ident) && !rest.starts_with('(') {
             n += 1;
         }
     }
     n
 }
 
-/// SEC-S2-26: per file, the shipped lines that read a field named `ssh` which the text cannot
-/// tell from `SshEndpoint::ssh` ([`endpoint_path_reads`]), and what that field is. A new read
-/// fails here until its file's count says what it reads: an endpoint's path may reach a process
-/// builder only through `SshEndpoint::command`.
+/// SEC-S2-26: the lines of [`ENDPOINT_FILE`] that read `SshEndpoint::ssh`. The field is private,
+/// so the compiler refuses a read anywhere else; here a new read (an accessor handing the path
+/// out) fails until the table says why: the path may reach a process builder only through
+/// `SshEndpoint::command`.
 const PATH_READS: &[Allowed] = &[
     (
-        "crates/vr-remote/src/ssh/argv.rs",
-        ".ssh",
+        ENDPOINT_FILE,
+        "Command::new(&self.ssh)",
         1,
-        "SshEndpoint::command: `Command::new(&self.ssh)`, the one ssh builder",
+        "SshEndpoint::command: the one ssh builder",
     ),
     (
-        "crates/vr-remote/src/ssh/install.rs",
-        ".ssh",
-        2,
-        "`ep.ssh.is_absolute()`: the installer refuses a relative ssh path",
-    ),
-    (
-        "crates/vr-ide/src/commands/explorer.rs",
-        ".ssh",
-        11,
-        "Row::ssh (Option<SshRowKind>) and Explorer::ssh (Option<SshView>)",
-    ),
-    (
-        "crates/vr-ide/src/commands/explorer_menu.rs",
-        ".ssh",
-        3,
-        "Row::ssh and Explorer::ssh",
-    ),
-    (
-        "crates/vr-ide/src/places.rs",
-        ".ssh",
-        8,
-        "Places::ssh (Vec<SshWorkspace>)",
-    ),
-    (
-        "crates/vr-ide/src/session.rs",
-        ".ssh",
-        3,
-        "Row::ssh and the session's SshMemory",
-    ),
-    (
-        "crates/vr-ide/src/ssh_conn/actions.rs",
-        ".ssh",
+        ENDPOINT_FILE,
+        "self.ssh.is_absolute()",
         1,
-        "Row::ssh",
-    ),
-    (
-        "crates/vr-ide/src/ui/explorer.rs",
-        ".ssh",
-        2,
-        "Row::ssh and Explorer::ssh",
+        "SshEndpoint::has_absolute_ssh: the installer refuses a relative ssh path (a bool only)",
     ),
 ];
 
 #[test]
 fn ssh_sources_every_endpoint_path_read_is_listed() {
     let code = product_code();
-    let mut hits = Vec::new();
-    for (i, l) in code.iter().enumerate() {
-        let next = code
-            .get(i + 1)
-            .filter(|n| n.file == l.file)
-            .map_or("", |n| n.code.as_str());
-        if endpoint_path_reads(&l.code, next) > 0 {
-            hits.push(l);
+    let own: Vec<&Line> = code.iter().filter(|l| l.file == ENDPOINT_FILE).collect();
+    let mut wrong = Vec::new();
+    let field = (own.iter())
+        .skip_while(|l| l.code.trim() != "pub struct SshEndpoint {")
+        .skip(1)
+        .take_while(|l| l.code.trim() != "}")
+        .find(|l| names_ident(&l.code, "ssh"));
+    match field {
+        Some(l) if l.code.trim() == "ssh: PathBuf," => {}
+        Some(l) => wrong.push(format!(
+            "{}:{}: SshEndpoint::ssh is not a private field: {}",
+            l.file,
+            l.no,
+            l.code.trim()
+        )),
+        None => wrong.push(format!("{ENDPOINT_FILE}: no `ssh` field in SshEndpoint")),
+    }
+    for l in &own {
+        let mut words = (strip_attrs(l.code.trim()).split_whitespace())
+            .skip_while(|w| *w == "pub" || w.starts_with("pub("));
+        if words.next() == Some("mod") {
+            wrong.push(format!(
+                "{}:{}: a child module sees the private ssh field: {}",
+                l.file,
+                l.no,
+                l.code.trim()
+            ));
         }
     }
-    let wrong = against(&hits, PATH_READS);
+    let hits: Vec<&Line> = (own.into_iter())
+        .filter(|l| endpoint_path_reads(&l.code) > 0)
+        .collect();
+    wrong.extend(against(&hits, PATH_READS));
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
-/// The reads [`endpoint_path_reads`] picks and the ones it leaves as another type.
+/// The reads [`endpoint_path_reads`] picks and the text it leaves.
 #[test]
 fn ssh_sources_endpoint_path_read_forms() {
-    for (code, next, want) in [
-        ("    let p = ep.ssh.clone();", "", 1),
-        ("    Command::new(&self.ssh)", "", 1),
-        ("    if !link.ep.ssh.is_absolute() {", "", 1),
-        ("    let p = make()?.ssh;", "", 1),
-        ("    let p = ep", "", 0),
-        ("        .ssh", "        .as_os_str();", 1),
-        ("        .ssh", "        .registry", 0),
-        ("    app.ssh.registry.list()", "", 0),
-        ("    app.ssh.form.open.as_mut()", "", 0),
-        ("    row.ssh.is_none()", "", 0),
-        ("    app.places.ssh(place)", "", 0),
-        ("    home.join(\".ssh\")", "", 0),
-        ("    let ssh_dir = x.ssh_dir;", "", 0),
-        ("    f(&a.ssh, &b.ssh)", "", 2),
+    for (code, want) in [
+        ("    let p = ep.ssh.clone();", 1),
+        ("    Command::new(&self.ssh)", 1),
+        ("    if !link.ep.ssh.is_absolute() {", 1),
+        ("    let p = make()?.ssh;", 1),
+        ("    let p = eps[0].ssh;", 1),
+        ("    let p = match e { E::A(x) => x, E::B(x) => x }.ssh;", 1),
+        ("    let p = ep", 0),
+        ("        .ssh", 1),
+        ("        .ssh;", 1),
+        ("    app.places.ssh(place)", 0),
+        ("    home.join(\".ssh\")", 0),
+        ("    let k = \"~/.ssh/config\";", 0),
+        ("    let ssh_dir = x.ssh_dir;", 0),
+        ("    f(&a.ssh, &b.ssh)", 2),
     ] {
-        assert_eq!(endpoint_path_reads(code, next), want, "{code} / {next}");
+        assert_eq!(endpoint_path_reads(code), want, "{code}");
     }
 }
 
