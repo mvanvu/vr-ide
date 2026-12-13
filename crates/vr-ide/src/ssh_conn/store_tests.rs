@@ -1026,3 +1026,62 @@ fn a_link_in_place_of_the_lock_file_is_refused() {
     assert!(!env.file().exists());
     assert_eq!(std::fs::read(&outside).unwrap(), b"keep");
 }
+
+#[test]
+fn a_save_between_the_check_and_the_open_does_not_make_a_valid_file_unreadable() {
+    let env = Env::new();
+    env.save(&draft("host.example")).unwrap();
+    let other = env.state.join("next");
+    let store = env.store();
+    let got = store.read_with(&|| {
+        std::fs::copy(env.file(), &other).unwrap();
+        std::fs::rename(&other, env.file()).unwrap();
+    });
+    assert!(matches!(got, Ok(Some(_))), "{:?}", got.err());
+}
+
+#[test]
+fn an_open_state_folder_is_made_private() {
+    let env = Env::new();
+    std::fs::create_dir_all(&env.state).unwrap();
+    std::fs::set_permissions(&env.state, std::fs::Permissions::from_mode(0o755)).unwrap();
+    env.save(&draft("host.example")).unwrap();
+    let mode = std::fs::metadata(&env.state).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o700);
+}
+
+#[test]
+fn a_linked_state_folder_is_refused() {
+    let env = Env::new();
+    let real = env._dir.path().join("real");
+    std::fs::create_dir_all(&real).unwrap();
+    std::os::unix::fs::symlink(&real, &env.state).unwrap();
+    assert!(env.save(&draft("host.example")).is_err());
+    assert!(!real.join(FILE_NAME).exists());
+}
+
+#[test]
+fn default_ignorable_characters_are_refused_in_a_name() {
+    for c in [
+        '\u{034f}',
+        '\u{061c}',
+        '\u{115f}',
+        '\u{1160}',
+        '\u{17b4}',
+        '\u{180b}',
+        '\u{180f}',
+        '\u{2065}',
+        '\u{3164}',
+        '\u{fe00}',
+        '\u{fe0f}',
+        '\u{ffa0}',
+        '\u{fff0}',
+        '\u{1d173}',
+        '\u{e0001}',
+        '\u{e0020}',
+        '\u{e0100}',
+    ] {
+        assert!(!name_ok(&format!("a{c}b")), "U+{:04X}", c as u32);
+    }
+    assert!(name_ok("plain name"));
+}

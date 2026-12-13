@@ -40,7 +40,7 @@ use rustix::io::Errno;
 use serde::{Deserialize, Serialize};
 
 use super::model::{AuthKind, ConnId, SavedConnection, SecretKind};
-use crate::recovery::{create_private_dir, create_private_file};
+use crate::recovery::create_private_file;
 use crate::ssh::{Target, host_name_ok, user_ok, v6_ok};
 
 /// The store's file name in the state folder.
@@ -429,12 +429,19 @@ impl Store {
 
     /// The file's content and list, `None` when it does not exist.
     fn read(&self) -> Result<Option<(FileData, List)>, Refused> {
+        self.read_with(&|| {})
+    }
+
+    /// [`Store::read`], running `between` after the first look at the file and before it is
+    /// opened (the point a concurrent save can replace the file).
+    fn read_with(&self, between: &dyn Fn()) -> Result<Option<(FileData, List)>, Refused> {
         let meta = match std::fs::symlink_metadata(&self.file) {
             Ok(m) => m,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(_) => return Err(Refused::Unreadable),
         };
         refused(&meta)?;
+        between();
         let flags = OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
         let mut f = match OpenOptions::new()
             .read(true)
@@ -447,11 +454,9 @@ impl Store {
             }
             Err(_) => return Err(Refused::Unreadable),
         };
-        // The checks hold for what was opened, not for a file put in its place meanwhile.
+        // The checks hold for what was opened; a save may have replaced the file since the first
+        // look, which is no reason to refuse a valid file.
         let opened = f.metadata().map_err(|_| Refused::Unreadable)?;
-        if opened.dev() != meta.dev() || opened.ino() != meta.ino() {
-            return Err(Refused::Unreadable);
-        }
         refused(&opened)?;
         let mut bytes = Vec::new();
         (&mut f)
@@ -499,13 +504,13 @@ impl Store {
         Ok(())
     }
 
-    /// The state folder, created 0700 when missing.
+    /// The state folder: created 0700 when missing, made 0700 when open, refused when a link.
     fn folder(&self) -> io::Result<&Path> {
         let dir = self
             .file
             .parent()
             .ok_or_else(|| io::Error::other("the store file has no folder"))?;
-        create_private_dir(dir)?;
+        crate::session::private_dir(dir)?;
         Ok(dir)
     }
 
@@ -839,16 +844,28 @@ fn name_ok(name: &str) -> bool {
         && !name.chars().any(hidden_char)
 }
 
-/// Control, direction and zero-width characters: what the screen would act on or not draw.
+/// Control, direction, zero-width and other Default_Ignorable_Code_Point characters: what the
+/// screen would act on or not draw.
 fn hidden_char(c: char) -> bool {
     c.is_control()
         || crate::ui::safe_text::is_unsafe_char(c)
         || matches!(c,
             '\u{00ad}'
-            | '\u{180e}'
             | '\u{200b}'..='\u{200d}'
-            | '\u{2060}'..='\u{2064}'
-            | '\u{feff}')
+            | '\u{034f}'
+            | '\u{061c}'
+            | '\u{115f}'..='\u{1160}'
+            | '\u{17b4}'..='\u{17b5}'
+            | '\u{180b}'..='\u{180f}'
+            | '\u{2060}'..='\u{206f}'
+            | '\u{3164}'
+            | '\u{fe00}'..='\u{fe0f}'
+            | '\u{feff}'
+            | '\u{ffa0}'
+            | '\u{fff0}'..='\u{fff8}'
+            | '\u{1bca0}'..='\u{1bca3}'
+            | '\u{1d173}'..='\u{1d17a}'
+            | '\u{e0000}'..='\u{e0fff}')
 }
 
 fn host_problem(host: &str) -> Option<Problem> {
