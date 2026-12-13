@@ -590,6 +590,37 @@ mod git {
         assert_eq!(c.join().unwrap(), Ok(Some(PathBuf::from("/repo"))));
     }
 
+    /// A server file system error on the folder that may pass (EIO, out of descriptors or
+    /// memory, an unknown error) is a call to make again, not "cannot be resolved"; a link
+    /// loop or a name too long is an answer. Nothing failed is cached.
+    #[test]
+    fn canonicalize_maps_a_passing_server_io_error_to_an_error_and_a_lasting_one_to_none() {
+        let (r, mut f) = connect();
+        let exec = r.git_exec();
+        let io = |kind: u8| RpcError::Io {
+            kind,
+            msg: "Other".into(),
+        };
+        // EIO, ENFILE, EMFILE, ENOMEM, EAGAIN, ESTALE, no errno
+        for kind in [5, 23, 24, 12, 11, 116, 0] {
+            let ex = exec.clone();
+            let c = thread::spawn(move || ex.canonicalize(Path::new("/repo")));
+            let (id, req) = f.req();
+            assert!(matches!(req, Request::OpenRoot { .. }), "{req:?}");
+            f.res(id, Err(io(kind)));
+            let got = c.join().unwrap();
+            assert!(matches!(got, Err(GitError::Io(_))), "{kind} -> {got:?}");
+        }
+        // ELOOP, ENAMETOOLONG
+        for kind in [40, 36] {
+            let ex = exec.clone();
+            let c = thread::spawn(move || ex.canonicalize(Path::new("/repo")));
+            let (id, _) = f.req();
+            f.res(id, Err(io(kind)));
+            assert_eq!(c.join().unwrap(), Ok(None), "{kind}");
+        }
+    }
+
     /// A probe call that could not be made is an error, never "every path missing";
     /// no git on the server is an answer (missing).
     #[test]

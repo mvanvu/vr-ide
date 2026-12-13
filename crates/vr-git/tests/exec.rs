@@ -323,6 +323,64 @@ fn a_failed_lookup_is_a_discovery_error_not_no_repo() {
     assert_eq!(r.map(|r| r.workdir().to_path_buf()), Some(f.dir.clone()));
 }
 
+/// The lookup of a file's folder that could not be made is an error the caller asks again,
+/// never "the path keeps its names" (which puts a path through a link outside the repo).
+#[test]
+fn a_failed_lookup_of_a_file_folder_is_an_error_not_a_path_outside_the_repo() {
+    let f = rich_repo();
+    let link = f.tmp.path().join("work-link");
+    std::os::unix::fs::symlink(&f.dir, &link).unwrap();
+    let file = link.join("a.txt");
+    // Discovery makes canonicalize calls 0 (the start) and 1 (the work tree); call 2 is the
+    // lookup of the file's folder.
+    let rec = Recorder::failing(&f, None, Some(("canon", 2)));
+    let repo = Repo::discover_with(&f.dir, with_exec(&f, rec))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        repo.relative(&file),
+        Err(GitError::Io("not connected".into()))
+    );
+    assert_eq!(repo.relative(&file), Ok(PathBuf::from("a.txt")));
+    // A folder that does not exist is an answer: the path keeps the names it was given.
+    assert_eq!(
+        repo.relative(&f.dir.join("gone/new.txt")),
+        Ok(PathBuf::from("gone/new.txt"))
+    );
+
+    // Through the worker: the failed read is answered as the error and not cached, so the
+    // same request asked again gets the marks.
+    let rec = Recorder::failing(&f, None, Some(("canon", 2)));
+    let repo = Repo::discover_with(&f.dir, with_exec(&f, rec))
+        .unwrap()
+        .unwrap();
+    let (tx, rx) = mpsc::channel();
+    let w = GitWorker::start(repo, move || {
+        let _ = tx.send(());
+    });
+    let ask = || {
+        let id = w.request(Request::LineChanges {
+            path: file.clone(),
+            text: "one\n".into(),
+        });
+        loop {
+            rx.recv_timeout(Duration::from_secs(60)).expect("answer");
+            if let Some(r) = w.try_recv()
+                && r.id == id
+            {
+                break r.result;
+            }
+        }
+    };
+    let first = ask();
+    assert!(
+        matches!(&first, Err(GitError::Io(m)) if m == "not connected"),
+        "{first:?}"
+    );
+    let again = ask();
+    assert!(again.is_ok(), "{again:?}");
+}
+
 #[test]
 fn local_runner_refuses_argv_off_the_list_before_spawning() {
     let f = rich_repo();

@@ -131,20 +131,26 @@ impl RemoteGit {
 
 /// The helper's answers to `OpenRoot` that say the folder cannot be resolved, as a local
 /// `canonicalize` failing on the same path: a missing, non-folder, denied or invalid path, a
-/// link out of bounds, or the server's own file system error on it. Every other error is a call
-/// that could not be made.
+/// link out of bounds, or a server file system error that lasts for that path (a link loop, a
+/// name too long). Every other error is a call that could not be made, a server i/o error that
+/// may pass (EIO, out of descriptors or memory, no errno) included.
 fn unresolvable(e: &RemoteError) -> bool {
-    matches!(
-        e,
+    match e {
         RemoteError::Rpc(
             RpcError::NotFound
-                | RpcError::NotDir
-                | RpcError::Denied
-                | RpcError::BadPath
-                | RpcError::OutsideRoot { .. }
-                | RpcError::Io { .. }
-        )
-    )
+            | RpcError::NotDir
+            | RpcError::Denied
+            | RpcError::BadPath
+            | RpcError::OutsideRoot { .. },
+        ) => true,
+        RemoteError::Rpc(RpcError::Io { kind, .. }) => {
+            // The server runs on Linux: its errno values are Linux ones, whatever the client is.
+            const LINUX_ELOOP: u8 = 40;
+            const LINUX_ENAMETOOLONG: u8 = 36;
+            matches!(*kind, LINUX_ELOOP | LINUX_ENAMETOOLONG)
+        }
+        _ => false,
+    }
 }
 
 impl GitExec for RemoteGit {

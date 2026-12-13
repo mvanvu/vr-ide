@@ -151,10 +151,11 @@ impl Repo {
         root != self.workdir && root.starts_with(&self.workdir)
     }
 
-    /// The repo-relative form of `path` (absolute, or relative to the work tree).
+    /// The repo-relative form of `path` (absolute, or relative to the work tree). An error when
+    /// the lookup of one of its folders could not be made: where the path leads is then unknown.
     pub fn relative(&self, path: &Path) -> Result<PathBuf> {
         let rel = if path.is_absolute() {
-            let abs = canonical_lenient(&self.git, path);
+            let abs = canonical_lenient(&self.git, path)?;
             abs.strip_prefix(&self.workdir)
                 .map(Path::to_path_buf)
                 .map_err(|_| GitError::OutsideRepo(path.into()))?
@@ -298,14 +299,20 @@ impl Repo {
 }
 
 /// Canonicalize what exists of `path`: a deleted file keeps its name under the canonical parent.
-fn canonical_lenient(git: &Git, path: &Path) -> PathBuf {
+/// A folder that does not exist keeps the names it was given; a lookup that could not be made
+/// is the error.
+fn canonical_lenient(git: &Git, path: &Path) -> Result<PathBuf> {
     // The last component is kept as is: a tracked symlink names itself, not its target.
-    // A failed lookup is taken like a missing folder: the path keeps the names it was given.
-    let canon = |p: &Path| git.canonicalize(p).ok().flatten();
     match (path.parent(), path.file_name()) {
-        (Some(parent), Some(name)) => canon(parent)
-            .unwrap_or_else(|| canonical_lenient(git, parent))
-            .join(name),
-        _ => canon(path).unwrap_or_else(|| path.to_path_buf()),
+        (Some(parent), Some(name)) => {
+            let parent = match git.canonicalize(parent)? {
+                Some(real) => real,
+                None => canonical_lenient(git, parent)?,
+            };
+            Ok(parent.join(name))
+        }
+        _ => Ok(git
+            .canonicalize(path)?
+            .unwrap_or_else(|| path.to_path_buf())),
     }
 }
