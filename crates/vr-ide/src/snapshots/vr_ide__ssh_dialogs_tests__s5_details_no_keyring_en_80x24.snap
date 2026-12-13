@@ -1,0 +1,28 @@
+---
+source: crates/vr-ide/src/ssh_dialogs_tests.rs
+expression: t.backend()
+---
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"        ┌ web-prod: no keyring ────────────────────────────────────────┐        "
+"        │ No secure store on this system: choose Default, or start a   │        "
+"        │ keyring service.                                             │        "
+"        │                                                              │        "
+"        │ ssh said: ssh: connect failed                                │        "
+"        │                                                              │        "
+"        │ [Close]                                                      │        "
+"        └──────────────────────────────────────────────────────────────┘        "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "

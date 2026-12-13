@@ -1,0 +1,84 @@
+---
+source: crates/vr-ide/src/ssh_dialogs_tests.rs
+expression: out
+---
+Saved web-prod
+
+
+--
+Removed web-prod
+
+
+--
+Disconnected from web-prod
+
+
+--
+web-prod: host key not accepted; nothing was saved  (Esc)
+
+
+--
+web-prod: no answer about the host key in 2 minutes; nothing was saved  (Esc)
+
+
+--
+web-prod: the server's host key is not known yet; Connect to check it  (Esc)
+
+
+--
+web-prod: the host key of host.example changed; not connected (Details in its
+explorer menu)  (Esc)
+
+--
+web-prod: password rejected by host.example; nothing is tried again until you
+Retry or Edit  (Esc)
+
+--
+web-prod: key not accepted by host.example; nothing is tried again until you
+Retry or Edit  (Esc)
+
+--
+web-prod: wrong passphrase by host.example; nothing is tried again until you
+Retry or Edit  (Esc)
+
+--
+web-prod: the keyring stayed locked; nothing was read or stored elsewhere.
+Unlock it, then Retry  (Esc)
+
+--
+web-prod: the saved password no longer matches this connection and was deleted;
+Edit to enter it again  (Esc)
+
+--
+web-prod: the saved passphrase no longer matches this connection and was
+deleted; Edit to enter it again  (Esc)
+
+--
+web-prod stays connected; Disconnect is in its explorer menu
+
+
+--
+16 connections are open; disconnect one first  (Esc)
+
+
+--
+web-prod has 16 terminals open; close one first  (Esc)
+
+
+--
+web-prod is not connected; open it from the explorer first  (Esc)
+
+
+--
+web-prod not removed: a file is still unsaved  (Esc)
+
+
+--
+web-prod removed; its saved password could not be deleted from the keyring
+(org.freedesktop.Secret.…) and is deleted at the next start  (Esc)
+
+--
+web-prod removed; its saved password could not be deleted from the keyring and
+is deleted at the next start  (Esc)
+
+--

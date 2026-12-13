@@ -1,0 +1,28 @@
+---
+source: crates/vr-ide/src/ssh_dialogs_tests.rs
+expression: t.backend()
+---
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"        ┌ Tải lại vr-ide ──────────────────────────────────────────────┐        "
+"        │ 1 kết nối SSH đang mở (2 cửa sổ dòng lệnh); tải lại sẽ ngắt  │        "
+"        │ kết nối này và không mở lại các cửa sổ dòng lệnh của nó.     │        "
+"        │                                                              │        "
+"        │ [Tải lại] [Hủy]                                              │        "
+"        └──────────────────────────────────────────────────────────────┘        "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "

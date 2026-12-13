@@ -1,0 +1,28 @@
+---
+source: crates/vr-ide/src/ssh_dialogs_tests.rs
+expression: t.backend()
+---
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"        ┌ Disconnect from web-prod ────────────────────────────────────┐        "
+"        │ Disconnecting web-prod ends:                                 │        "
+"        │ - programs running in >_ a-very-long-n, >_ a-very-long-n, >_ │        "
+"        │ a-very-long-n, …                                             │        "
+"        │ - 4 terminals                                                │        "
+"        │                                                              │        "
+"        │ [Disconnect] [Cancel]                                        │        "
+"        └──────────────────────────────────────────────────────────────┘        "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "

@@ -1124,3 +1124,298 @@ fn the_timeout_notice_cuts_a_long_name_to_24_cells() {
     assert!(notice.starts_with(&format!("{cut}: ")), "{notice}");
     assert!(!notice.contains(&c.name), "{notice}");
 }
+
+// ---- Snapshots (UI spec S4, S5, S7, S8, S9, S10; AC-4, AC-5, AC-11) ------------------------
+
+impl Fx {
+    /// The open dialog drawn at `now` on a `cols`×`rows` screen.
+    fn shot(&mut self, cols: u16, rows: u16, now: Instant) -> Terminal<TestBackend> {
+        let mut t = Terminal::new(TestBackend::new(cols, rows)).unwrap();
+        let lang = self.app.lang();
+        let d = self.app.dialog.as_mut().unwrap();
+        t.draw(|f| d.widget.render_at(f, f.area(), &Theme::dark(), lang, now))
+            .unwrap();
+        t
+    }
+
+    fn for_lang(lang: Lang) -> Fx {
+        match lang {
+            Lang::En => Fx::new(),
+            Lang::Vi => Fx::vi(),
+        }
+    }
+}
+
+fn tag(lang: Lang) -> &'static str {
+    match lang {
+        Lang::En => "en",
+        Lang::Vi => "vi",
+    }
+}
+
+const SIZES: &[(u16, u16)] = &[(80, 24), (160, 48)];
+const LANGS: [Lang; 2] = [Lang::En, Lang::Vi];
+
+/// Snapshots the open dialog as `<name>_<lang>_<cols>x<rows>`, drawn after the input guard.
+fn snap(fx: &mut Fx, name: &str, sizes: &[(u16, u16)]) {
+    let later = Instant::now() + Duration::from_secs(5);
+    let lang = tag(fx.app.lang());
+    for &(w, h) in sizes {
+        let t = fx.shot(w, h, later);
+        insta::assert_snapshot!(format!("{name}_{lang}_{w}x{h}"), t.backend());
+    }
+}
+
+/// S4: the unknown host key dialog, with the fingerprint wrapped by characters on a narrow
+/// screen (never cut).
+#[test]
+fn snapshot_host_key() {
+    for lang in LANGS {
+        let mut fx = Fx::for_lang(lang);
+        host_key(&mut fx, &conn(1), 1);
+        snap(&mut fx, "s4_host_key", SIZES);
+        snap(&mut fx, "s4_host_key", &[(50, 24)]);
+        // While the input guard runs.
+        let t = fx.shot(80, 24, Instant::now());
+        assert!(t.backend().to_string().contains(&FP[..20]));
+    }
+}
+
+/// S5: the host key changed dialog (port 22, another port, with and without `ssh said:`).
+#[test]
+fn snapshot_host_key_changed() {
+    for lang in LANGS {
+        let mut fx = Fx::for_lang(lang);
+        let fail = Fail::HostKeyChanged {
+            hint: "ssh-keygen -R host.example".into(),
+        };
+        let said = "@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@\nWARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!";
+        ssh_dialogs::show_details(&mut fx.app, &conn(1), &fail, Some(said));
+        snap(&mut fx, "s5_changed", SIZES);
+        let mut fx = Fx::for_lang(lang);
+        let fail = Fail::HostKeyChanged {
+            hint: "ssh-keygen -R '[db.host.example]:2222'".into(),
+        };
+        ssh_dialogs::show_details(&mut fx.app, &conn(1), &fail, None);
+        snap(&mut fx, "s5_changed_port_no_said", &[(80, 24)]);
+    }
+}
+
+/// S5: every other failure class has its Details dialog.
+#[test]
+fn snapshot_details_every_class() {
+    let fails: Vec<(&str, Fail)> = vec![
+        ("offline", Fail::Offline),
+        ("rejected_password", Fail::Rejected(Rejected::Password)),
+        ("rejected_key", Fail::Rejected(Rejected::Key)),
+        ("rejected_passphrase", Fail::Rejected(Rejected::Passphrase)),
+        ("host_key_unknown", Fail::HostKeyUnknown),
+        ("host_key_check_failed", Fail::HostKeyCheckFailed),
+        ("keyring_locked", Fail::KeyringLocked),
+        (
+            "mismatch_password",
+            Fail::SecretMismatch(SecretKind::Password),
+        ),
+        (
+            "mismatch_passphrase",
+            Fail::SecretMismatch(SecretKind::Passphrase),
+        ),
+        ("invalid_entry", Fail::InvalidEntry),
+        (
+            "ssh_too_old",
+            Fail::SshTooOld {
+                version: Some("OpenSSH_8.2p1 Ubuntu-4, OpenSSL 1.1.1f".into()),
+            },
+        ),
+        ("ssh_too_old_unknown", Fail::SshTooOld { version: None }),
+        ("other_window", Fail::OtherWindow),
+        ("needs_input", Fail::NeedsInput { jump: false }),
+        ("needs_input_jump", Fail::NeedsInput { jump: true }),
+        ("unreachable", Fail::Unreachable),
+        ("no_keyring", Fail::NoKeyring),
+        (
+            "server_not_supported",
+            Fail::ServerNotSupported {
+                detail: Some("the server runs another system".into()),
+            },
+        ),
+        (
+            "helper_failed",
+            Fail::HelperFailed {
+                detail: Some("the helper did not start".into()),
+            },
+        ),
+    ];
+    for lang in LANGS {
+        for (name, fail) in &fails {
+            let mut fx = Fx::for_lang(lang);
+            ssh_dialogs::show_details(&mut fx.app, &conn(1), fail, Some("ssh: connect failed"));
+            snap(&mut fx, &format!("s5_details_{name}"), &[(80, 24)]);
+        }
+    }
+}
+
+/// S7: the Remove confirm, not connected (with recovery copies, without a secret) and
+/// connected (unsaved file, running program, terminals).
+#[test]
+fn snapshot_remove() {
+    for lang in LANGS {
+        let mut fx = Fx::for_lang(lang);
+        let facts = RemoveFacts {
+            recovery: vec![".env".into()],
+            ..RemoveFacts::default()
+        };
+        ssh_dialogs::ask_remove(&mut fx.app, &conn(1), &facts);
+        snap(&mut fx, "s7_remove_copies_listed", SIZES);
+
+        let mut fx = Fx::for_lang(lang);
+        ssh_dialogs::ask_remove(&mut fx.app, &conn(1), &RemoveFacts::default());
+        snap(&mut fx, "s7_remove_plain", &[(80, 24)]);
+
+        // Copies the entry cannot be matched to: kept, not deleted.
+        let mut fx = Fx::for_lang(lang);
+        let facts = RemoveFacts {
+            unmatched: true,
+            ..RemoveFacts::default()
+        };
+        ssh_dialogs::ask_remove(&mut fx.app, &conn(1), &facts);
+        snap(&mut fx, "s7_remove_copies_kept_not_connected_here", SIZES);
+
+        let mut fx = Fx::for_lang(lang);
+        let facts = RemoveFacts {
+            connected: Some(LeaveFacts {
+                unsaved: vec![".env".into()],
+                running: vec![">_ web-prod (2)".into()],
+                terminals: 2,
+            }),
+            ..RemoveFacts::default()
+        };
+        ssh_dialogs::ask_remove(&mut fx.app, &conn(1), &facts);
+        snap(&mut fx, "s7_remove_connected", SIZES);
+
+        let mut fx = Fx::for_lang(lang);
+        let facts = RemoveFacts {
+            shared_with: Some("web-staging".into()),
+            ..RemoveFacts::default()
+        };
+        ssh_dialogs::ask_remove(&mut fx.app, &conn(1), &facts);
+        snap(&mut fx, "s7_remove_shared", &[(80, 24)]);
+    }
+}
+
+/// S8: the Disconnect dialog with an unsaved file and a program, and with programs only.
+#[test]
+fn snapshot_disconnect() {
+    for lang in LANGS {
+        let mut fx = Fx::for_lang(lang);
+        let facts = LeaveFacts {
+            unsaved: vec![".env".into()],
+            running: vec![">_ web-prod (2)".into()],
+            terminals: 2,
+        };
+        ssh_dialogs::ask_disconnect(&mut fx.app, &conn(1), &facts);
+        snap(&mut fx, "s8_disconnect_files", SIZES);
+
+        let mut fx = Fx::for_lang(lang);
+        let facts = LeaveFacts {
+            unsaved: vec![],
+            running: (1..=4)
+                .map(|n| format!(">_ a-very-long-name-{n}"))
+                .collect(),
+            terminals: 4,
+        };
+        ssh_dialogs::ask_disconnect(&mut fx.app, &conn(1), &facts);
+        snap(&mut fx, "s8_disconnect_programs", &[(80, 24)]);
+    }
+}
+
+/// S9: ask once, in each case, for a password and a passphrase; a typed secret draws 8 bullets
+/// whatever its length.
+#[test]
+fn snapshot_ask_once() {
+    for lang in LANGS {
+        for (why, name) in [
+            (AskWhy::Session, "session"),
+            (AskWhy::Run, "run"),
+            (AskWhy::Locked, "locked"),
+            (AskWhy::KeyringAfterMismatch, "after_mismatch"),
+        ] {
+            let mut fx = Fx::for_lang(lang);
+            ssh_dialogs::ask_secret(&mut fx.app, &conn(1), 1, SecretKind::Password, why);
+            snap(&mut fx, &format!("s9_password_{name}"), SIZES);
+        }
+        let mut k = conn(2);
+        k.auth = AuthKind::Key {
+            identity: PathBuf::from("/home/user/.ssh/id_example"),
+        };
+        let mut fx = Fx::for_lang(lang);
+        ssh_dialogs::ask_secret(&mut fx.app, &k, 1, SecretKind::Passphrase, AskWhy::Run);
+        snap(&mut fx, "s9_passphrase_run", &[(80, 24)]);
+
+        let mut shots = Vec::new();
+        for s in ["cn3", "canary-secret-of-forty-chars-0123456789!"] {
+            let mut fx = Fx::for_lang(lang);
+            ssh_dialogs::ask_secret(&mut fx.app, &conn(1), 1, SecretKind::Password, AskWhy::Run);
+            let t0 = Instant::now() + Duration::from_secs(5);
+            for c in s.chars() {
+                fx.key_at(KeyCode::Char(c), t0);
+            }
+            let text = fx.shot(80, 24, t0).backend().to_string();
+            assert!(!text.contains(s), "the typed secret is on screen");
+            assert_eq!(text.matches('•').count(), 8, "{text}");
+            if s == "cn3" {
+                snap(&mut fx, "s9_password_typed", &[(80, 24)]);
+            }
+            shots.push(text);
+        }
+        assert_eq!(shots[0], shots[1], "{lang:?}: length-blind");
+    }
+}
+
+/// S10: every notice, as the bottom notice rows draw it at 80 columns.
+#[test]
+fn snapshot_notices() {
+    let c = conn(1);
+    for lang in LANGS {
+        let mut fx = Fx::for_lang(lang);
+        let mut out = String::new();
+        for note in every_note() {
+            fx.app.notices.clear();
+            ssh_dialogs::notice(&mut fx.app, note, &c);
+            let area = ratatui::layout::Rect::new(0, 0, 80, 3);
+            let mut buf = ratatui::buffer::Buffer::empty(area);
+            crate::ui::status_bar::render_notice(&mut buf, area, &fx.app, &Theme::dark());
+            for y in 0..3 {
+                let row: String = (0..80).map(|x| buf[(x, y)].symbol()).collect();
+                out.push_str(row.trim_end());
+                out.push('\n');
+            }
+            out.push_str("--\n");
+        }
+        insta::assert_snapshot!(format!("s10_notices_{}_80", tag(lang)), out);
+    }
+}
+
+/// S10: the quit and reload questions with live connections (one and two).
+#[test]
+fn snapshot_quit_and_reload_guards() {
+    use crate::ssh_conn::model::{ConnState, TermId};
+    for lang in LANGS {
+        for (n, name) in [(1usize, "one"), (2, "two")] {
+            for command in ["app.quit", "ide.reload"] {
+                let mut fx = Fx::for_lang(lang);
+                let entries: Vec<SavedConnection> = (1..=n as u8).map(conn).collect();
+                fx.app.ssh.registry.set_entries(entries);
+                for i in 1..=n as u8 {
+                    let place = fx.app.places.test_add("web-prod");
+                    let v = fx.app.ssh.registry.get_mut(&ConnId([i; 16])).unwrap();
+                    v.state = ConnState::Connected { place };
+                    v.tabs = (0..2).map(|k| TermId(u64::from(i) * 10 + k)).collect();
+                }
+                fx.app.run_command(command, crate::commands::CmdArgs::None);
+                let which = command.split('.').next_back().unwrap();
+                snap(&mut fx, &format!("s10_guard_{which}_{name}"), &[(80, 24)]);
+            }
+        }
+    }
+}

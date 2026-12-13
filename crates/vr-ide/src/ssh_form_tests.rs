@@ -1197,3 +1197,221 @@ fn test_result_user_and_host_are_sanitized() {
         "{line:?}"
     );
 }
+
+// ---- Snapshots (UI spec S3, AC-2, AC-11, SEC-S2-8, SEC-S2-27) -----------------------------
+
+/// A canary secret of 3 characters and one of 40: never a real value (SEC-S2-27).
+const SECRET_3: &str = "cn3";
+const SECRET_40: &str = "canary-secret-of-forty-chars-0123456789!";
+
+impl Fx {
+    /// The drawn form at `cols`×`rows`, as a terminal whose backend is the snapshot subject.
+    fn shot(&mut self, cols: u16, rows: u16) -> Terminal<TestBackend> {
+        let mut t = Terminal::new(TestBackend::new(cols, rows)).unwrap();
+        let app = &mut self.app;
+        t.draw(|f| crate::ui::ssh_form::render(f, f.area(), app, &Theme::dark()))
+            .unwrap();
+        t
+    }
+
+    fn lang(mut self, lang: Lang) -> Fx {
+        self.app.settings.language = lang;
+        self
+    }
+}
+
+fn tag(lang: Lang) -> &'static str {
+    match lang {
+        Lang::En => "en",
+        Lang::Vi => "vi",
+    }
+}
+
+/// Snapshots `fx` at each size as `<name>_<lang>_<cols>x<rows>`.
+fn snap(fx: &mut Fx, name: &str, lang: Lang, sizes: &[(u16, u16)]) {
+    for &(w, h) in sizes {
+        let t = fx.shot(w, h);
+        insta::assert_snapshot!(format!("{name}_{}_{w}x{h}", tag(lang)), t.backend());
+    }
+}
+
+const S80: &[(u16, u16)] = &[(80, 24)];
+const S80_160: &[(u16, u16)] = &[(80, 24), (160, 48)];
+
+/// S3-a / S3-e: the add form with the default sign-in, with Password chosen, and with Key file.
+#[test]
+fn snapshot_add_forms() {
+    for lang in [Lang::En, Lang::Vi] {
+        let mut fx = Fx::new(StoreKind::SecretService).lang(lang);
+        fx.open(Mode::Add);
+        snap(&mut fx, "s3a_add_default", lang, S80_160);
+        fx.choose(1);
+        snap(&mut fx, "s3a_add_password", lang, S80_160);
+        fx.choose(2);
+        snap(&mut fx, "s3a_add_key", lang, S80);
+    }
+}
+
+/// S3: the store line follows the store found (SEC-S2-6/7).
+#[test]
+fn snapshot_store_lines() {
+    for lang in [Lang::En, Lang::Vi] {
+        for (kind, name) in [
+            (StoreKind::SessionKeyring, "session"),
+            (StoreKind::RunKeyring, "run"),
+            (StoreKind::None, "none"),
+        ] {
+            let mut fx = Fx::new(kind).lang(lang);
+            fx.open(Mode::Add);
+            fx.choose(1);
+            snap(&mut fx, &format!("s3_store_{name}"), lang, S80);
+        }
+    }
+}
+
+/// S3-b: connected edit, host changed, so the saved password is dropped and asked again.
+#[test]
+fn snapshot_edit_connected_host_changed() {
+    for lang in [Lang::En, Lang::Vi] {
+        let mut fx = Fx::new(StoreKind::SecretService).lang(lang);
+        let conn = fx.seed(AuthChoice::Password, Path::new(""));
+        fx.open(Mode::Edit {
+            id: conn.id,
+            connected: true,
+        });
+        snap(&mut fx, "s3b_edit_saved", lang, S80);
+        fx.set(HOST, "host2.example");
+        fx.form().dialog.set_focus(FormFocus::Field(PASSWORD));
+        snap(&mut fx, "s3b_edit_host_changed", lang, S80);
+    }
+}
+
+/// S3-c: Save with an invalid host and port: the first invalid field has the focus and its
+/// message, the other gets `!`.
+#[test]
+fn snapshot_validation() {
+    for lang in [Lang::En, Lang::Vi] {
+        let mut fx = Fx::new(StoreKind::SecretService).lang(lang);
+        fx.open(Mode::Add);
+        fx.set(NAME, "web-prod");
+        fx.set(HOST, "-oProxyCommand=x");
+        fx.set(PORT, "99999");
+        fx.save();
+        snap(&mut fx, "s3c_invalid_host_port", lang, S80);
+        let mut fx = Fx::new(StoreKind::SecretService).lang(lang);
+        fx.open(Mode::Add);
+        fx.save();
+        snap(&mut fx, "s3c_host_required", lang, S80);
+        let mut fx = Fx::new(StoreKind::SecretService).lang(lang);
+        fx.open(Mode::Add);
+        fx.set(HOST, "host1.example");
+        fx.choose(1);
+        fx.save();
+        snap(&mut fx, "s3c_password_required", lang, S80);
+    }
+}
+
+/// S3-d: the test result line in each state (running, ok, root warning, rejected, key changed).
+#[test]
+fn snapshot_test_results() {
+    for lang in [Lang::En, Lang::Vi] {
+        let mut fx = Fx::new(StoreKind::SecretService).lang(lang);
+        fx.open(Mode::Add);
+        fx.set(HOST, "host1.example");
+        fx.set(USER, "deploy");
+        let shot = |fx: &mut Fx, name: &str, show: &dyn Fn(&mut Fx, u64)| {
+            fx.form().dialog.set_focus(FormFocus::Button(BTN_TEST));
+            fx.press(KeyCode::Enter);
+            let form = match &fx.requests()[..] {
+                [FormRequest::Test { form, .. }] => *form,
+                other => panic!("{other:?}"),
+            };
+            show(fx, form);
+            snap(fx, name, lang, S80);
+        };
+        shot(&mut fx, "s3d_testing", &|_, _| {});
+        // The running test ends before the next one starts.
+        let running = fx.form().dialog.result.len();
+        assert_eq!(running, 1);
+        let id = fx.form().id;
+        ssh_form::show_test_result(&mut fx.app, id, Err((Fail::Offline, None)));
+        let ok = |root: bool| TestOk {
+            user: if root { "root" } else { "deploy" }.into(),
+            host: "host1.example".into(),
+            root_warning: root,
+        };
+        shot(&mut fx, "s3d_ok", &|fx, f| {
+            ssh_form::show_test_result(&mut fx.app, f, Ok(ok(false)))
+        });
+        shot(&mut fx, "s3d_ok_root", &|fx, f| {
+            ssh_form::show_test_result(&mut fx.app, f, Ok(ok(true)))
+        });
+        shot(&mut fx, "s3d_rejected", &|fx, f| {
+            ssh_form::show_test_result(
+                &mut fx.app,
+                f,
+                Err((Fail::Rejected(Rejected::Password), Some("raw ssh".into()))),
+            )
+        });
+        shot(&mut fx, "s3d_key_changed", &|fx, f| {
+            let hint = "ssh-keygen -R host1.example".to_string();
+            ssh_form::show_test_result(&mut fx.app, f, Err((Fail::HostKeyChanged { hint }, None)))
+        });
+    }
+}
+
+/// S3-f: Discard changes? over the form.
+#[test]
+fn snapshot_discard_changes() {
+    for lang in [Lang::En, Lang::Vi] {
+        let mut fx = Fx::new(StoreKind::SecretService).lang(lang);
+        fx.open(Mode::Add);
+        fx.set(HOST, "host1.example");
+        fx.press(KeyCode::Esc);
+        assert!(fx.form().discard.is_some());
+        snap(&mut fx, "s3f_discard", lang, S80_160);
+    }
+}
+
+/// SEC-S2-8: a 3-character and a 40-character secret draw the same cells (8 bullets); the
+/// typed text never shows. A saved value draws the mask with its suffix.
+#[test]
+fn snapshot_secret_mask_is_length_blind() {
+    for lang in [Lang::En, Lang::Vi] {
+        for (kind, auth, field, name) in [
+            (SecretKind::Password, 1, PASSWORD, "password"),
+            (SecretKind::Passphrase, 2, PASSPHRASE, "passphrase"),
+        ] {
+            let mut cells = Vec::new();
+            for s in [SECRET_3, SECRET_40] {
+                let mut fx = Fx::new(StoreKind::SecretService).lang(lang);
+                fx.open(Mode::Add);
+                fx.choose(auth);
+                fx.type_secret(field, s);
+                let t = fx.shot(80, 24);
+                let text = t.backend().to_string();
+                assert!(!text.contains(s), "the typed secret is on screen");
+                assert_eq!(text.matches("••••••••").count(), 1, "{text}");
+                assert!(!text.contains("•••••••••"), "more than 8 bullets: {text}");
+                if s == SECRET_3 {
+                    insta::assert_snapshot!(
+                        format!("s3_mask_{name}_{}_80x24", tag(lang)),
+                        t.backend()
+                    );
+                }
+                cells.push(text);
+            }
+            assert_eq!(cells[0], cells[1], "{lang:?} {kind:?}");
+        }
+        let mut fx = Fx::new(StoreKind::SecretService).lang(lang);
+        let conn = fx.seed(AuthChoice::Password, Path::new(""));
+        fx.open(Mode::Edit {
+            id: conn.id,
+            connected: false,
+        });
+        let t = fx.shot(80, 24);
+        let text = t.backend().to_string();
+        assert!(!text.contains("old-secret"));
+        insta::assert_snapshot!(format!("s3_mask_saved_{}_80x24", tag(lang)), t.backend());
+    }
+}
