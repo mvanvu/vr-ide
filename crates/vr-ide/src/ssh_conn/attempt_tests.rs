@@ -899,6 +899,119 @@ fn an_unknown_prompt_is_refused_and_needs_input() {
 }
 
 #[test]
+fn a_jump_hosts_prompt_is_refused_unread_and_needs_input_for_the_jump_host() {
+    for auth in [
+        AuthKind::Default,
+        AuthKind::Password,
+        AuthKind::Key {
+            identity: PathBuf::from("/home/dev/.ssh/id_ed25519"),
+        },
+    ] {
+        let e = entry(auth.clone());
+        let mut w = World::new(auth.clone());
+        w.put_secret(SecretKind::Password, "pw", &e);
+        w.put_secret(SecretKind::Passphrase, "pp", &e);
+        let n = w.connect(Started::User);
+        w.rig.ask(n, PromptClass::JumpHost, "j");
+        w.until("refusal", |w| has(&w.rig.log, "refuse:j"));
+        assert!(
+            !w.store.calls().iter().any(|(op, _, _)| *op == MemOp::Get),
+            "{auth:?}: the keyring is not read"
+        );
+        // ssh's ProxyJump connection closes, and the master with it.
+        w.rig.wait_result(Err(MasterExit::Other(Some(255))));
+        w.settle("failure");
+        assert_eq!(
+            w.failed(),
+            Some(Fail::NeedsInput { jump: true }),
+            "{auth:?}"
+        );
+        assert!(
+            !w.rig
+                .log
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|l| l.starts_with("secret:")),
+            "{auth:?}"
+        );
+    }
+}
+
+#[test]
+fn a_jump_refusal_gives_way_to_the_masters_own_failure() {
+    // The jump host logged in another way (its prompt was refused): the master's own prompt
+    // comes next, and the master's own failure is the one shown.
+    let e = entry(AuthKind::Password);
+    let mut w = World::new(AuthKind::Password);
+    w.put_secret(SecretKind::Password, "stale", &e);
+    let n = w.connect(Started::User);
+    w.rig.ask(n, PromptClass::JumpHost, "j");
+    w.until("jump refusal", |w| has(&w.rig.log, "refuse:j"));
+    w.rig.ask(n, PromptClass::Password, "p");
+    w.until("grant", |w| has(&w.rig.log, "secret:p:stale"));
+    w.rig.wait_result(Err(MasterExit::AuthFailed));
+    w.settle("auth failure");
+    assert_eq!(w.failed(), Some(Fail::Rejected(Rejected::Password)));
+
+    let mut w = World::new(AuthKind::Password);
+    let n = w.connect(Started::User);
+    w.rig.ask(n, PromptClass::JumpHost, "j");
+    w.until("jump refusal", |w| has(&w.rig.log, "refuse:j"));
+    w.rig.ask(n, PromptClass::Other, "o");
+    w.until("refusal", |w| has(&w.rig.log, "refuse:o"));
+    w.rig.wait_result(Err(MasterExit::AuthFailed));
+    w.settle("failure");
+    assert_eq!(w.failed(), Some(Fail::NeedsInput { jump: false }));
+}
+
+#[test]
+fn the_masters_own_unknown_prompt_is_not_a_jump_hosts() {
+    let mut w = World::new(AuthKind::Password);
+    let n = w.connect(Started::User);
+    w.rig.ask(n, PromptClass::Other, "o");
+    w.until("refusal", |w| has(&w.rig.log, "refuse:o"));
+    w.rig.wait_result(Err(MasterExit::Other(Some(255))));
+    w.settle("failure");
+    assert_eq!(w.failed(), Some(Fail::NeedsInput { jump: false }));
+}
+
+#[test]
+fn askpass_questions_report_a_prompt_from_below_the_masters_child_as_a_jump_hosts() {
+    use std::io::{Read, Write};
+    let dir = tempfile::tempdir().unwrap();
+    let mut q = AskpassQuestions::start(dir.path()).unwrap();
+    // The test process's grandparent stands in for the master: an in-process client is then
+    // below the master's child, as a ProxyJump ssh's askpass child is.
+    let parent = rustix::process::getppid().map_or(0, |p| p.as_raw_nonzero().get());
+    let stat = std::fs::read(format!("/proc/{parent}/stat")).unwrap();
+    let grandparent = askpass::parse_stat_ppid(&stat).unwrap();
+    assert!(grandparent > 0);
+    let e = entry(AuthKind::Password);
+    q.register(grandparent, 5, &e, &names());
+    let mut s = std::os::unix::net::UnixStream::connect(q.server.socket_path()).unwrap();
+    let token = q.token.hex();
+    write!(
+        s,
+        "{}\n{}\ndev@box.example's password: ",
+        askpass::WIRE_VERSION,
+        token.as_str()
+    )
+    .unwrap();
+    s.shutdown(std::net::Shutdown::Write).unwrap();
+    let mut got = q.poll();
+    assert_eq!(got.len(), 1);
+    let x = got.pop().unwrap();
+    assert_eq!((x.attempt, x.class), (5, PromptClass::JumpHost));
+    assert!(x.reply.secret(Secret::new(b"pw".to_vec())).is_err());
+    let mut out = Vec::new();
+    s.set_read_timeout(Some(std::time::Duration::from_secs(5)))
+        .unwrap();
+    let _ = s.read_to_end(&mut out);
+    assert_eq!(out, b"", "closed without a reply");
+}
+
+#[test]
 fn an_otp_prompt_after_a_granted_password_needs_input() {
     let e = entry(AuthKind::Password);
     let mut w = World::new(AuthKind::Password);

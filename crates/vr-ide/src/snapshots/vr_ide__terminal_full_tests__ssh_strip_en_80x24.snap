@@ -1,0 +1,28 @@
+---
+source: crates/vr-ide/src/terminal_full_tests.rs
+expression: t.backend()
+---
+"▾ project-a        │ main.rs x  >_ web-prod x  >_ web-prod (2) x                "
+"    main.rs        │deploy@app-01:/srv/project-a$ ls                            "
+"SSH              + │app  docker-compose.yml  logs                               "
+"▸ ● web-prod       │deploy@app-01:/srv/project-a$                               "
+"                   │                                                            "
+"                   │                                                            "
+"                   │                                                            "
+"                   │                                                            "
+"                   │                                                            "
+"                   │                                                            "
+"                   │                                                            "
+"                   │                                                            "
+"                   │                                                            "
+"                   │                                                            "
+"                   │                                                            "
+"                   │                                                            "
+"                   │                                                            "
+"                   │                                                            "
+"                   │                                                            "
+"                   │                                                            "
+"                   │                                                            "
+"                   │                                                            "
+"                   │                                                            "
+" TERM  web-prod                                                     2/2 · 60×22 "
