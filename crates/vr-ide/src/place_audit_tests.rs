@@ -229,8 +229,6 @@ const MARKED: &[(&str, &str, usize)] = &[
     ("places.rs", "own-place", 2),
     // S15: Forget lists and deletes the place's copies in vr-ide's own recovery folder.
     ("remote/forget.rs", "local-state", 4),
-    // S13c: a place's folders compared with the ones released on its own helper.
-    ("remote/lifecycle.rs", "own-place", 1),
     // S13c: the folders a place reconnects to on its own server.
     ("remote/mod.rs", "own-place", 1),
     ("workspace.rs", "guarded", 5),

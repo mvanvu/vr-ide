@@ -550,9 +550,10 @@ fn reload_of_a_remote_window_lists_its_workspace_to_reconnect() {
     body.push_str("[remote]\nhost = \"bob@h\"\nfolders = [\"/home/bob/proj\"]\n");
     std::fs::write(&file, body).unwrap();
     let app = reloaded_app(&f.state, pid);
-    // S11: the old `[remote]` comes back as one disconnected place.
-    assert_eq!(app.places.all().len(), 1);
-    assert!(!app.places.all()[0].is_live(), "nothing connects by itself");
+    assert!(
+        app.places.all().is_empty(),
+        "the old section restores no place"
+    );
     assert!(app.workspace.is_empty());
     assert!(
         texts(&app).iter().any(|t| t.starts_with("Reloaded")),

@@ -70,7 +70,7 @@ pub fn add_workspace_face(app: &App) -> String {
 }
 
 /// The action list shown without a folder, one button per row in this order. Rows suit any
-/// width (40 columns too); the layout below keeps room for three of them at 80x24 and 40x12.
+/// width (40 columns too); the layout below fits them at 80x24 and 40x12.
 fn actions(app: &App) -> Vec<Action> {
     vec![Action {
         face: add_workspace_face(app),

@@ -2,14 +2,9 @@
 //! `state_dir()/session.toml` and restored by the next `--session` launch (the desktop
 //! launcher). Every other launch never reads or writes it.
 //!
-//! - Each SSH place (plan ssh-ws §2, SEC-R9, SEC-S5, AC-R20) is kept in its own `[[ssh]]`
-//!   entry only: the validated target, its server folders and its expanded folders, at most
-//!   [`MAX_SSH`] places. Roots, tabs and terminal folders are LOCAL's only, so no
-//!   server path ever lands in a field a later start would open on the local disk; no server
-//!   file tab or server terminal is kept. The restore connects to nothing (D36 Q3, D118-4):
-//!   each entry comes back as a disconnected section that spawns and reads nothing until
-//!   Enter or a click on its header connects with the visible login. The `[remote]` section
-//!   of the old single-place remote window is read as one entry and never written.
+//! - Only LOCAL is kept: no server path, file tab or terminal is ever written. A `[[ssh]]` or
+//!   `[remote]` table of an older file is read past and dropped, so no SSH place comes back and
+//!   the next save writes neither.
 //! - Kept: workspace roots, file tabs (cursor, scroll, read/edit mode), the active tab, the
 //!   explorer's expanded folders, the terminal panel's layout and each terminal's folder. A table
 //!   this version does not know is ignored. Never kept: buffer text, terminal input,
@@ -81,13 +76,6 @@ pub struct Session {
     pub expanded: Vec<PathBuf>,
     pub tabs: Vec<TabState>,
     pub terminal: TerminalLayout,
-    /// The SSH places of the window, each with its own folders (server paths only).
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub ssh: Vec<SshSection>,
-    /// The old remote window's section: read from older files only, moved into `ssh` on load
-    /// (every local path field is then emptied, as that window had none), never written.
-    #[serde(skip_serializing)]
-    pub remote: Option<RemoteSection>,
     /// Only in the one-shot file an IDE reload hands to the vr-ide it starts (D116, RL-1);
     /// never written to, nor read from, the session file itself.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -147,106 +135,6 @@ pub const RELOAD_DIR: &str = "reload";
 /// The reload file of the vr-ide with pid `pid`, relative to the state folder.
 pub fn reload_file_name(pid: u32) -> PathBuf {
     Path::new(RELOAD_DIR).join(format!("{pid}.toml"))
-}
-
-/// `[remote]` of an older file: the validated ssh target and the server folders of the old
-/// remote window. Never read as local paths; loaded as one [`SshSection`].
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct RemoteSection {
-    pub host: String,
-    pub folders: Vec<PathBuf>,
-}
-
-/// Most SSH places a session keeps.
-pub const MAX_SSH: usize = 8;
-
-/// `[[ssh]]`: one SSH place. Every path is a server path: never read on this disk, restored
-/// only as the place's section. Checked on load and save ([`checked`](SshSection::checked): a valid
-/// target, one to a few plain absolute folders); `expanded` keeps only folders inside them.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct SshSection {
-    pub target: String,
-    pub folders: Vec<PathBuf>,
-    pub expanded: Vec<PathBuf>,
-    /// The host name the server reported, saved once the place has connected (empty: not
-    /// known, as in entries written before it was kept). With `install_id` it names the
-    /// place's recovery copies ([`crate::recovery::place_prefix`]), so Forget finds them
-    /// before the place connects again.
-    #[serde(skip_serializing_if = "String::is_empty")]
-    pub host: String,
-    /// The helper's install id on that server, 32 lowercase hex digits (empty: not known).
-    #[serde(skip_serializing_if = "String::is_empty")]
-    pub install_id: String,
-}
-
-impl SshSection {
-    /// The entry as the file may keep it, or `None` when its target or folders are refused (see
-    /// [`valid_entry`]). Expanded folders outside the folders, the folders themselves, repeats and
-    /// paths refused there are dropped, the rest sorted and capped.
-    fn checked(target: &str, folders: Vec<PathBuf>, expanded: &[PathBuf]) -> Option<SshSection> {
-        let (host, folders) = valid_entry(target, folders)?;
-        let mut kept: Vec<PathBuf> = expanded
-            .iter()
-            .filter(|p| !folders.contains(p) && folders.iter().any(|f| p.starts_with(f)))
-            // The same rules as a folder of the entry (plain, absolute, nothing hidden).
-            .filter(|p| folder_ok(p))
-            .cloned()
-            .collect();
-        kept.sort();
-        kept.dedup();
-        kept.truncate(MAX_EXPANDED);
-        Some(SshSection {
-            target: host,
-            folders,
-            expanded: kept,
-            ..Default::default()
-        })
-    }
-
-    /// The entry with the server it names: `host` and `install_id` as the place has them, kept
-    /// only when the id is 32 lowercase hex digits (not all zero) and the host is at most 255
-    /// bytes without control characters; else neither is kept.
-    fn with_server(mut self, host: &str, install_id: &str) -> SshSection {
-        if parse_install_id(install_id).is_some() && host_ok(host) {
-            self.host = host.to_string();
-            self.install_id = install_id.to_string();
-        }
-        self
-    }
-
-    /// The server's host name and helper install id, when the entry keeps them.
-    pub fn server(&self) -> Option<(String, [u8; 16])> {
-        let id = parse_install_id(&self.install_id)?;
-        host_ok(&self.host).then(|| (self.host.clone(), id))
-    }
-}
-
-/// A server host name an entry may keep: at most 255 bytes, no control character.
-fn host_ok(host: &str) -> bool {
-    host.len() <= 255 && !host.chars().any(char::is_control)
-}
-
-/// An install id written as 32 lowercase hex digits, not all zero (zero means not known).
-fn parse_install_id(s: &str) -> Option<[u8; 16]> {
-    if s.len() != 32
-        || !s
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-    {
-        return None;
-    }
-    let mut id = [0u8; 16];
-    for (i, b) in id.iter_mut().enumerate() {
-        *b = u8::from_str_radix(&s[2 * i..2 * i + 2], 16).ok()?;
-    }
-    (id != [0; 16]).then_some(id)
-}
-
-/// `id` as 32 lowercase hex digits.
-fn install_id_hex(id: &[u8; 16]) -> String {
-    id.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// A file tab. Lines and columns count from 0, columns in characters.
@@ -491,7 +379,6 @@ fn restore_session(
     let Some(s) = session else {
         return;
     };
-    restore_places(app, &s.ssh);
     restore_explorer(app, &s.expanded);
     let skipped = restore_tabs(app, &s);
     let commands = s.reload.as_ref().map_or(&[][..], |r| &r.commands[..]);
@@ -534,49 +421,6 @@ fn reload_notice(app: &mut App, ran: usize, r: &ReloadSection) {
 
 fn keeper_saves(app: &App) -> bool {
     app.session.as_ref().is_some_and(Keeper::saves)
-}
-
-/// Each saved SSH place comes back disconnected (SEC-S5, SEC-R17, D118-4): its section shows
-/// its folders and keeps its expanded folders, and nothing is connected, started or read (on
-/// this disk or the server) until Enter or a click on its header connects it with the visible
-/// login. A target already in the window is not added twice.
-fn restore_places(app: &mut App, entries: &[SshSection]) {
-    use crate::places::{SshState, SshWorkspace};
-    let mut added = Vec::new();
-    for e in entries {
-        if app.places.all().iter().any(|s| s.target == e.target) {
-            continue;
-        }
-        let id = app.places.reserve_id();
-        // The server's host name and install id as saved (S15); an older entry has neither,
-        // and the connection brings them.
-        let (host, install_id) = e.server().unwrap_or_default();
-        let mut ws = SshWorkspace::new(
-            id,
-            e.target.clone(),
-            host,
-            install_id,
-            SshState::Disconnected { gave_up: false },
-        );
-        for f in &e.folders {
-            // Compared as stored: a server path is never looked up on this disk.
-            let _ = ws.ws.add_checked(f.clone());
-        }
-        if app.places.insert(ws).is_ok() {
-            added.push((id, &e.expanded));
-        }
-    }
-    if added.is_empty() {
-        return;
-    }
-    crate::commands::explorer::sync_places(app);
-    for (id, expanded) in added {
-        // Only names: the folders are read once the place is connected.
-        if let Some(s) = app.explorer.sections.iter_mut().find(|s| s.place == id) {
-            s.tree.expanded.extend(expanded.iter().cloned());
-        }
-    }
-    app.dirty = true;
 }
 
 fn restore_explorer(app: &mut App, expanded: &[PathBuf]) {
@@ -1071,8 +915,8 @@ pub fn save_on_quit(app: &mut App) {
 }
 
 /// Writes what is open now at once, off the UI thread, instead of after [`SAVE_DELAY`]: a
-/// change that must not wait for the next check (Forget SSH target takes the place's `[[ssh]]`
-/// entry out, AC-S7). Nothing in a window that does not save.
+/// change that must not wait for the next check (a Forget takes
+/// a place away). Nothing in a window that does not save.
 pub fn save_now(app: &mut App) {
     if !app.session.as_ref().is_some_and(Keeper::saves) {
         return;
@@ -1173,39 +1017,8 @@ pub fn snapshot(app: &App) -> Session {
             folders,
             active,
         },
-        ssh: ssh_sections(app),
-        remote: None,
         reload: None,
     }
-}
-
-/// Each SSH place as its `[[ssh]]` entry, in the order they were added: its folders (those
-/// found missing on the server too, so the next start looks again) and its section's expanded
-/// folders. A folder [`folder_ok`] refuses is dropped alone; a place left with no
-/// folder or with no valid target is left out.
-fn ssh_sections(app: &App) -> Vec<SshSection> {
-    app.places
-        .all()
-        .iter()
-        .filter_map(|s| {
-            let mut folders = s.ws.on(s.id());
-            for m in &s.missing {
-                if !folders.contains(m) {
-                    folders.push(m.clone());
-                }
-            }
-            // One refused folder drops that folder only, not its place.
-            folders.retain(|f| folder_ok(f));
-            let expanded: Vec<PathBuf> = app
-                .explorer
-                .section(s.id())
-                .map(|sec| sec.tree.expanded.iter().cloned().collect())
-                .unwrap_or_default();
-            SshSection::checked(&s.target, folders, &expanded)
-                .map(|e| e.with_server(&s.host, &install_id_hex(&s.install_id)))
-        })
-        .take(MAX_SSH)
-        .collect()
 }
 
 /// The terminal tabs the session keeps, in order (their places in
@@ -1227,41 +1040,6 @@ pub(crate) fn kept_terminals(app: &App) -> Vec<usize> {
 /// Caps counts and clamps numbers of a session read from the file (SEC-6). Paths are checked
 /// where they are used.
 pub fn sanitize(mut s: Session) -> Session {
-    // An old file's `[remote]`: that window had no local folder, so the local path fields are
-    // empty whatever the file says (SEC-R9), and the section becomes the first SSH entry.
-    if let Some(r) = s.remote.take() {
-        s.roots.clear();
-        s.tabs.clear();
-        s.active_tab = 0;
-        s.expanded.clear();
-        s.terminal.folders.clear();
-        s.terminal.active = 0;
-        s.terminal.shown = false;
-        s.ssh.insert(
-            0,
-            SshSection {
-                target: r.host,
-                folders: r.folders,
-                ..Default::default()
-            },
-        );
-    }
-    // An entry [`valid_entry`] refuses (bad target or folders) is dropped; one
-    // place per target (SEC-S7), the first kept.
-    let mut targets: Vec<String> = Vec::new();
-    s.ssh = std::mem::take(&mut s.ssh)
-        .into_iter()
-        .filter_map(|e| {
-            SshSection::checked(&e.target, e.folders, &e.expanded)
-                .map(|c| c.with_server(&e.host, &e.install_id))
-        })
-        .filter(|e| {
-            let new = !targets.contains(&e.target);
-            targets.push(e.target.clone());
-            new
-        })
-        .take(MAX_SSH)
-        .collect();
     s.roots.retain(|p| plain_absolute(p));
     s.roots.truncate(MAX_ROOTS);
     s.tabs.truncate(MAX_TABS);
@@ -1566,43 +1344,6 @@ fn utf8(p: &Path) -> bool {
 /// Absolute with no `.` or `..` parts.
 fn plain_absolute(p: &Path) -> bool {
     p.is_absolute() && normalize(p) == p
-}
-
-/// The target and folders of an `[[ssh]]` entry as the session may keep them, or `None` when the
-/// target is not valid, there is no folder or more than [`MAX_ENTRY_FOLDERS`], or a folder is
-/// refused by [`folder_ok`]. Repeated folders are kept once.
-fn valid_entry(target: &str, folders: Vec<PathBuf>) -> Option<(String, Vec<PathBuf>)> {
-    let target = crate::ssh::Target::parse(target)?;
-    let mut kept: Vec<PathBuf> = Vec::new();
-    for f in folders {
-        if !folder_ok(&f) {
-            return None;
-        }
-        if !kept.contains(&f) {
-            kept.push(f);
-        }
-    }
-    if kept.is_empty() || kept.len() > MAX_ENTRY_FOLDERS {
-        return None;
-    }
-    Some((target.as_str().to_string(), kept))
-}
-
-/// Folders of one `[[ssh]]` entry at most.
-const MAX_ENTRY_FOLDERS: usize = 32;
-
-/// An absolute, UTF-8 path without `..`, control characters or the direction and invisible
-/// characters the screen filter shows as `<U+XXXX>`.
-fn folder_ok(p: &Path) -> bool {
-    let Some(s) = p.to_str() else {
-        return false;
-    };
-    p.is_absolute()
-        && !p
-            .components()
-            .any(|c| matches!(c, std::path::Component::ParentDir))
-        && !s.chars().any(crate::ui::safe_text::is_unsafe_char)
-        && !s.chars().any(char::is_control)
 }
 
 fn clamp_usize(n: u64, max: usize) -> usize {

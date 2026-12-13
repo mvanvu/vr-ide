@@ -258,20 +258,17 @@ fn place_add_folder_picker_uses_the_add_wording() {
     use crate::folder_picker::{FolderPicker, PickFor};
     let dir = tempfile::tempdir().unwrap();
     let (mut app, _) = test_app(dir.path());
-    let (why, adds) = (PickFor::AddWorkspace, true);
-    {
-        let reader: crate::folder_picker::Reader = Arc::new(|_: &Path| Ok(Default::default()));
-        let picker = FolderPicker::with_reader(
-            dir.path(),
-            dir.path(),
-            reader,
-            std::time::Duration::from_millis(1),
-        );
-        app.show_folder_picker(picker, why.clone());
-        let shown = app.folder_picker.as_ref().map(|(p, _)| p.adds());
-        assert_eq!(shown, Some(adds), "{why:?}");
-        app.folder_picker = None;
-    }
+    let reader: crate::folder_picker::Reader = Arc::new(|_: &Path| Ok(Default::default()));
+    let picker = FolderPicker::with_reader(
+        dir.path(),
+        dir.path(),
+        reader,
+        std::time::Duration::from_millis(1),
+    );
+    app.show_folder_picker(picker, PickFor::AddWorkspace);
+    let shown = app.folder_picker.as_ref().map(|(p, _)| p.adds());
+    assert_eq!(shown, Some(true));
+    app.folder_picker = None;
 }
 
 // ---- an SSH place keeps the window local ---------------------------------------------------------

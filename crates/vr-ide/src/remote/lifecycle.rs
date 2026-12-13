@@ -10,7 +10,6 @@
 //! program reports. The reconnect itself is vr-remote's supervisor; this file starts it for
 //! the place, reads its events on the UI thread ([`tick`]) and stops it with the place.
 
-use std::path::PathBuf;
 use std::sync::mpsc::Receiver;
 
 use vr_remote::fs::RemoteFs;
@@ -835,27 +834,4 @@ fn refill(app: &mut App, id: PlaceId) {
         let text = app.tf("rleave.connecting_again", &[("target", &target)]);
         app.info(text);
     }
-}
-
-/// Server folders SSH place `place` no longer has (an Open that replaced them) are closed on
-/// its helper, off the UI thread (rider of R28e). A path that is still one of the place's
-/// folders is kept; LOCAL has no helper.
-pub fn release_place_roots(app: &App, place: PlaceId, paths: Vec<PathBuf>) {
-    let Some(s) = app.places.ssh(place) else {
-        return;
-    };
-    let Some(fs) = s.live().and_then(|l| l.server.clone()) else {
-        return;
-    };
-    // place: own-place (compared with the place's own folders, released on its helper)
-    let roots = s.ws.on(place);
-    let gone: Vec<PathBuf> = paths.into_iter().filter(|p| !roots.contains(p)).collect();
-    if gone.is_empty() {
-        return;
-    }
-    std::thread::spawn(move || {
-        for p in gone {
-            fs.close_root(&p);
-        }
-    });
 }

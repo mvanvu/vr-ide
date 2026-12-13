@@ -23,7 +23,6 @@ use crate::app::App;
 use crate::commands::dialog::DialogAction;
 use crate::commands::terminal as term;
 use crate::places::PlaceId;
-use crate::remote::lifecycle;
 use crate::remote_connect_tests::Script;
 use crate::remote_connect_wiring_tests::{World, connect_to, run_until, world};
 use crate::ui::dialog::{DialogWidget, Outcome};
@@ -105,21 +104,6 @@ fn copy_of(app: &App, id: PlaceId, dir: &Path, name: &str) -> PathBuf {
     p
 }
 
-/// The session file in `dir` as vr-ide writes it (0600): `session::start` ignores one that is
-/// writable by others, which a plain write under a umask such as 002 makes.
-fn write_session(dir: &Path, body: &str) {
-    use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
-    fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(dir.join(crate::session::SESSION_FILE))
-        .unwrap()
-        .write_all(body.as_bytes())
-        .unwrap();
-}
-
 /// The place's close and the helper removal ran, and [`crate::remote::forget::tick`] told it.
 fn settle_forget(app: &mut App) {
     crate::remote::wait_closed(app);
@@ -151,33 +135,14 @@ fn tree(root: &Path) -> Vec<(PathBuf, u32, u64, i64, i64, Vec<u8>)> {
     out
 }
 
-/// AC-S7: after the forget the section is gone, the session file has no entry, its recovery
-/// copy is gone and its helper was removed; the other target's entries, its place, LOCAL's recovery
-/// copy and another server's copy stay. alice@h's entry names its server (another one), so
-/// bob@h's copies are told apart from its.
+/// AC-S7: after the forget the place and its section are gone, its recovery copy is deleted
+/// and its helper uninstalled; LOCAL's recovery copy and another server's copy stay.
 #[test]
 fn forget_removes_every_vr_ide_record_of_the_target() {
     let mut w = Tied(world(true, vec![Script::Ok]));
-    let sess = tempfile::tempdir().unwrap();
-    write_session(
-        sess.path(),
-        "[[ssh]]\ntarget = \"bob@h\"\nfolders = [\"/home/bob/proj\"]\n\
-         [[ssh]]\ntarget = \"alice@h\"\nfolders = [\"/home/alice/web\"]\n\
-         host = \"web\"\ninstall_id = \"fedcba9876543210fedcba9876543210\"\n",
-    );
-    let started = crate::session::start(sess.path());
-    crate::session::restore(&mut w.app, started.restore);
-    let ids: Vec<PlaceId> = w.app.places.all().iter().map(|s| s.id()).collect();
-    let [bob, alice] = ids[..] else {
-        panic!("two restored places: {ids:?}");
-    };
-    // bob@h connects again (the same place takes the link); alice@h stays disconnected.
     // vr-ide owns its master: the plan makes its control folder under `<state>/cm/`.
     w.fake.owned_cm.store(true, Ordering::Relaxed);
-    lifecycle::reconnect_place(&mut w.app, bob);
-    run_until(&mut w.app, "bob@h live", |a| {
-        a.places.ssh(bob).is_some_and(|s| s.is_live())
-    });
+    let bob = connect_place(&mut w, "bob@h");
     let state = w.fake.state.path().to_path_buf();
     let cm = state.join("cm");
     assert_eq!(
@@ -185,7 +150,7 @@ fn forget_removes_every_vr_ide_record_of_the_target() {
         1,
         "bob@h's control folder"
     );
-    let rec = sess.path().join("recovery");
+    let rec = state.join("recovery");
     fs::create_dir_all(&rec).unwrap();
     w.app.recovery_dir = Some(rec.clone());
     let mine = copy_of(&w.app, bob, &rec, "main.rs");
@@ -199,17 +164,8 @@ fn forget_removes_every_vr_ide_record_of_the_target() {
     answer(&mut w.app, 0);
     settle_forget(&mut w.app);
 
-    let ids: Vec<PlaceId> = w.app.places.all().iter().map(|s| s.id()).collect();
-    assert_eq!(ids, [alice], "the place is gone, the other stays");
-    let sections: Vec<PlaceId> = w.app.explorer.sections.iter().map(|s| s.place).collect();
-    assert_eq!(sections, [alice], "its section is gone");
-    crate::session::flush(&mut w.app);
-    let saved = fs::read_to_string(sess.path().join(crate::session::SESSION_FILE)).unwrap();
-    assert!(saved.contains("alice@h"), "{saved}");
-    assert!(
-        !saved.contains("bob@h"),
-        "the session entry is gone: {saved}"
-    );
+    assert!(w.app.places.all().is_empty(), "the place is gone");
+    assert!(w.app.explorer.sections.is_empty(), "its section is gone");
     assert!(!mine.exists(), "its recovery copy is gone");
     assert!(local.exists() && other.exists(), "other copies stay");
     let uninstalls = w.fake.uninstalls.lock().unwrap().clone();
@@ -530,76 +486,6 @@ fn forget_keeps_the_helper_a_place_on_the_same_server_uses() {
     assert!(notices(&w.app).contains(&said), "{}", notices(&w.app));
 }
 
-/// P5-S S-1 (data loss): alice@h, restored from an entry that does not name its server, may be
-/// on bob@h's server, so bob@h's recovery copies cannot be told apart from hers. The question
-/// lists none and says why; whether alice@h stays unknown or connects (to the same server)
-/// while the question is open, Forget deletes no copy, and a notice says why when she is
-/// still unknown.
-#[test]
-fn forget_keeps_copies_a_place_with_an_unknown_server_may_use() {
-    for connects in [false, true] {
-        let mut w = Tied(world(true, vec![Script::Ok, Script::Ok]));
-        let sess = tempfile::tempdir().unwrap();
-        write_session(
-            sess.path(),
-            "[[ssh]]\ntarget = \"bob@h\"\nfolders = [\"/home/bob/proj\"]\n\
-             [[ssh]]\ntarget = \"alice@h\"\nfolders = [\"/home/alice/web\"]\n",
-        );
-        let started = crate::session::start(sess.path());
-        crate::session::restore(&mut w.app, started.restore);
-        let ids: Vec<PlaceId> = w.app.places.all().iter().map(|s| s.id()).collect();
-        let [bob, alice] = ids[..] else {
-            panic!("two restored places: {ids:?}");
-        };
-        lifecycle::reconnect_place(&mut w.app, bob);
-        run_until(&mut w.app, "bob@h live", |a| {
-            a.places.ssh(bob).is_some_and(|s| s.is_live())
-        });
-        let rec = sess.path().join("recovery");
-        fs::create_dir_all(&rec).unwrap();
-        w.app.recovery_dir = Some(rec.clone());
-        let copy = copy_of(&w.app, bob, &rec, "main.rs");
-        crate::remote::forget::ask(&mut w.app, bob);
-        let (_, message, _, _) = confirm(&w.app);
-        let name = copy.file_name().unwrap().to_string_lossy().into_owned();
-        assert!(
-            !message.contains(&name),
-            "{connects}: not listed: {message}"
-        );
-        let why = w.app.tf(
-            "rforget.ask_unmatched_other",
-            &[("target", &"bob@h"), ("other", &"alice@h")],
-        );
-        assert!(message.contains(&why), "{connects}: {message}");
-        let question = w.app.dialog.take().expect("the question");
-        if connects {
-            lifecycle::reconnect_place(&mut w.app, alice);
-            run_until(&mut w.app, "alice@h live", |a| {
-                a.places.ssh(alice).is_some_and(|s| s.is_live())
-            });
-        }
-        crate::commands::dialog::answer(&mut w.app, question, Outcome::Chosen(0));
-        settle_forget(&mut w.app);
-        assert!(w.app.places.ssh(bob).is_none(), "{connects}: forgotten");
-        assert!(w.app.places.ssh(alice).is_some(), "{connects}");
-        assert!(copy.exists(), "{connects}: the copy alice@h may need stays");
-        let kept = w.app.tf(
-            "rforget.recovery_kept",
-            &[("target", &"bob@h"), ("other", &"alice@h")],
-        );
-        let shared = w.app.tf(
-            "rforget.helper_shared",
-            &[("target", &"bob@h"), ("other", &"alice@h")],
-        );
-        let all = notices(&w.app);
-        if connects {
-            assert!(all.contains(&shared), "{all}");
-        } else {
-            assert!(all.contains(&kept), "{all}");
-        }
-    }
-}
-
 /// P5-S S-1, CWE-367: the copies the question listed are checked again when they are deleted.
 /// alice@h connects to bob@h's server while the question is open, so the listed copy is hers
 /// too by then: it stays, and a notice says why instead of "deleted".
@@ -633,178 +519,4 @@ fn forget_rechecks_at_deletion_who_may_use_the_listed_copies() {
     let a: [(&str, &dyn std::fmt::Display); 2] = [("target", &"bob@h"), ("n", &1)];
     let deleted = w.app.tf("rforget.recovery_done_one", &a);
     assert!(all.contains(&kept) && !all.contains(&deleted), "{all}");
-}
-
-/// A place without a connection (restored from the session) is forgotten all the same; its
-/// helper cannot be reached, which the question and one notice say, and nothing runs ssh.
-#[test]
-fn forget_a_disconnected_place_says_the_helper_stays() {
-    let mut w = Tied(world(true, vec![]));
-    let sess = tempfile::tempdir().unwrap();
-    write_session(
-        sess.path(),
-        "[[ssh]]\ntarget = \"bob@h\"\nfolders = [\"/home/bob/proj\"]\n",
-    );
-    let started = crate::session::start(sess.path());
-    crate::session::restore(&mut w.app, started.restore);
-    let id = w.app.places.all()[0].id();
-    crate::remote::forget::ask(&mut w.app, id);
-    let (_, message, _, _) = confirm(&w.app);
-    let stays = w
-        .app
-        .tf("rforget.ask_helper_stays", &[("target", &"bob@h")]);
-    assert!(message.contains(&stays), "{message}");
-    answer(&mut w.app, 0);
-    settle_forget(&mut w.app);
-    assert!(w.app.places.all().is_empty());
-    assert_eq!(w.fake.plans.load(Ordering::Relaxed), 0, "nothing ran ssh");
-    assert!(w.fake.uninstalls.lock().unwrap().is_empty());
-    let said = w.app.tf("rforget.helper_stays", &[("target", &"bob@h")]);
-    assert!(notices(&w.app).contains(&said), "{}", notices(&w.app));
-    crate::session::flush(&mut w.app);
-    let saved = fs::read_to_string(sess.path().join(crate::session::SESSION_FILE)).unwrap();
-    assert!(!saved.contains("bob@h"), "{saved}");
-}
-
-/// AC-S7, SEC-R27: the `[[ssh]]` entry of a place that connected keeps the server's host name
-/// and helper install id, so after a restart the place, still not connected, names its
-/// recovery copies: Forget lists them and deletes them, and says nothing about unmatched copies.
-#[test]
-fn forget_finds_the_recovery_copies_of_a_saved_place_not_connected_yet() {
-    let saved = {
-        let mut a = Tied(world(true, vec![Script::Ok]));
-        let id = connect_place(&mut a, "bob@h");
-        let place = a.app.places.ssh(id).unwrap();
-        let hex: String = place
-            .install_id
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect();
-        let snap = crate::session::snapshot(&a.app);
-        assert_eq!(snap.ssh.len(), 1);
-        assert_eq!(
-            (snap.ssh[0].host.as_str(), snap.ssh[0].install_id.as_str()),
-            (place.host.as_str(), hex.as_str()),
-            "the entry keeps the server"
-        );
-        assert_eq!(hex.len(), 32);
-        let only_ssh = crate::session::Session {
-            ssh: snap.ssh,
-            ..Default::default()
-        };
-        toml::to_string(&only_ssh).unwrap()
-    };
-    let mut w = Tied(world(true, vec![]));
-    let sess = tempfile::tempdir().unwrap();
-    write_session(sess.path(), &saved);
-    let started = crate::session::start(sess.path());
-    crate::session::restore(&mut w.app, started.restore);
-    let id = w.app.places.all()[0].id();
-    assert!(
-        !w.app.places.ssh(id).unwrap().is_live(),
-        "restored disconnected"
-    );
-    let rec = sess.path().join("recovery");
-    fs::create_dir_all(&rec).unwrap();
-    w.app.recovery_dir = Some(rec.clone());
-    let mine = copy_of(&w.app, id, &rec, "main.rs");
-    let other = rec.join("20260101T000000Z-ssh-other-0123456789abcdef@proj+x.rs");
-    fs::write(&other, "kept").unwrap();
-    crate::remote::forget::ask(&mut w.app, id);
-    let (_, message, _, _) = confirm(&w.app);
-    let name = mine.file_name().unwrap().to_string_lossy().into_owned();
-    assert!(message.contains(&name), "{message}");
-    let unmatched = w.app.tf("rforget.ask_unmatched", &[("target", &"bob@h")]);
-    assert!(!message.contains(&unmatched), "{message}");
-    answer(&mut w.app, 0);
-    settle_forget(&mut w.app);
-    assert!(!mine.exists(), "its recovery copy is gone");
-    assert!(other.exists(), "another server's copy stays");
-    assert_eq!(w.fake.plans.load(Ordering::Relaxed), 0, "nothing ran ssh");
-}
-
-/// An `[[ssh]]` entry saved before the server was kept (no host, no install id): its copies
-/// cannot be told apart, so the question says they are kept and a notice says to connect and
-/// Forget again; no copy is deleted. Without any SSH copy in the recovery folder neither is
-/// said.
-#[test]
-fn forget_of_an_old_entry_says_its_recovery_copies_cannot_be_matched() {
-    let mut w = Tied(world(true, vec![]));
-    let sess = tempfile::tempdir().unwrap();
-    write_session(
-        sess.path(),
-        "[[ssh]]\ntarget = \"bob@h\"\nfolders = [\"/home/bob/proj\"]\n",
-    );
-    let started = crate::session::start(sess.path());
-    crate::session::restore(&mut w.app, started.restore);
-    let id = w.app.places.all()[0].id();
-    let rec = sess.path().join("recovery");
-    fs::create_dir_all(&rec).unwrap();
-    w.app.recovery_dir = Some(rec.clone());
-    let local = rec.join("20260101T000000Z-proj+a.txt");
-    fs::write(&local, "kept").unwrap();
-    let unmatched = w.app.tf("rforget.ask_unmatched", &[("target", &"bob@h")]);
-    crate::remote::forget::ask(&mut w.app, id);
-    let (_, message, _, _) = confirm(&w.app);
-    assert!(
-        !message.contains(&unmatched),
-        "no SSH copy at all: {message}"
-    );
-    answer(&mut w.app, 1);
-    let copy = rec.join("20260101T000000Z-ssh-h-0123456789abcdef@proj+main.rs");
-    fs::write(&copy, "unsaved text").unwrap();
-    crate::remote::forget::ask(&mut w.app, id);
-    let (_, message, _, _) = confirm(&w.app);
-    assert!(message.contains(&unmatched), "{message}");
-    answer(&mut w.app, 0);
-    settle_forget(&mut w.app);
-    assert!(w.app.places.all().is_empty());
-    assert!(copy.exists() && local.exists(), "no copy is deleted");
-    let said = w
-        .app
-        .tf("rforget.recovery_unmatched", &[("target", &"bob@h")]);
-    assert!(notices(&w.app).contains(&said), "{}", notices(&w.app));
-}
-
-/// The server an `[[ssh]]` entry names is kept only when it is well formed: an install id of
-/// 32 lowercase hex digits (not all zero) and a host without control characters; else the
-/// entry loads as an old one (neither kept).
-#[test]
-fn forget_session_entry_keeps_only_a_well_formed_server() {
-    use crate::session::{Session, SshSection};
-    let good = "0123456789abcdef0123456789abcdef";
-    let entry = |target: &str, host: &str, id: &str| SshSection {
-        target: target.into(),
-        folders: vec![PathBuf::from("/home/bob/p")],
-        host: host.into(),
-        install_id: id.into(),
-        ..Default::default()
-    };
-    let s = crate::session::sanitize(Session {
-        ssh: vec![
-            entry("bob@h1", "h1", good),
-            entry("bob@h2", "h2", &good.to_uppercase()),
-            entry("bob@h3", "h3", &good[1..]),
-            entry("bob@h4", "h4", &"0".repeat(32)),
-            entry("bob@h5", "h\u{1b}[31m", good),
-            entry("bob@h6", "", ""),
-        ],
-        ..Default::default()
-    });
-    let kept: Vec<(&str, &str)> = (s.ssh.iter())
-        .map(|e| (e.host.as_str(), e.install_id.as_str()))
-        .collect();
-    assert_eq!(
-        kept,
-        [
-            ("h1", good),
-            ("", ""),
-            ("", ""),
-            ("", ""),
-            ("", ""),
-            ("", "")
-        ]
-    );
-    assert_eq!(s.ssh[0].server().map(|(h, _)| h), Some("h1".to_string()));
-    assert!(s.ssh[1].server().is_none());
 }

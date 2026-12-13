@@ -402,8 +402,7 @@ impl App {
     /// its place (`/ws open` by `slash::arg_place`, the Open picker lists LOCAL's folders), so
     /// nothing here assumes one.
     pub fn open_folder_or_workspace(&mut self, file: LocalPath) -> Result<(), WorkspaceError> {
-        // LOCAL's folders only: an SSH place's Open goes through its own server picker
-        // (`PickFor::OpenServerFolder`).
+        // LOCAL's folders only.
         let what = self.tf("ws.job_open_file", &[("path", &file.as_path().display())]);
         let Some(done) = self.run_ws_job(what, move || {
             JobDone::Open(Workspace::from_folder_or_file(&file))

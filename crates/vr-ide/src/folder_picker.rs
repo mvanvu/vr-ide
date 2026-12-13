@@ -231,20 +231,6 @@ pub fn read_folders(dir: &Path) -> ReadResult {
     Ok((entries, capped))
 }
 
-/// The folders of a listing another reader got as `(name, is a folder)` (the server's, R28),
-/// cut at [`READ_LIMIT`] and sorted like [`read_folders`].
-pub fn folders_of(list: Vec<(OsString, bool)>) -> (Vec<Entry>, bool) {
-    let mut entries: Vec<Entry> = list
-        .into_iter()
-        .filter(|(_, dir)| *dir)
-        .map(|(name, _)| Entry::new(name))
-        .collect();
-    let capped = entries.len() > READ_LIMIT;
-    entries.truncate(READ_LIMIT);
-    sort(&mut entries);
-    (entries, capped)
-}
-
 fn sort(entries: &mut [Entry]) {
     entries.sort_by(|a, b| {
         a.label

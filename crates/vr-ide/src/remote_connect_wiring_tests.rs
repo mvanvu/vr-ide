@@ -24,7 +24,7 @@ use crate::commands::terminal::TermRole;
 use crate::places::PlaceId;
 use crate::remote;
 use crate::remote::connect::Stage;
-use crate::remote_connect_tests::{Fake, Script, app_with, key, notices, stage_is, wait_for};
+use crate::remote_connect_tests::{Fake, Script, app_with, notices, stage_is, wait_for};
 
 /// A fake whose server keeps `/home/bob/proj` (with `main.rs`) and `/home/bob/other` beneath a
 /// temp folder, and an app with its state folder loaded. The temp dirs live in the result.
@@ -382,40 +382,6 @@ fn remote_connect_wiring_closing_the_window_mid_login_closes_tab_and_master() {
     assert_eq!(w.app.terminal.tabs.len(), 1);
     crate::commands::terminal::shutdown(&mut w.app);
     assert!(w.app.terminal.tabs.is_empty());
-}
-
-// ---- input while a connect runs (EASE) -----------------------------------------------------
-
-#[test]
-fn remote_connect_wiring_a_running_connect_takes_keys_mouse_and_paste() {
-    let mut w = world(true, vec![Script::UntilCancelled]);
-    let local = w._dir.path().join("a.txt");
-    std::fs::write(&local, "x\n").unwrap();
-    w.app.open_path(&local).unwrap();
-    w.app.handle_key(ctrl('i'));
-    connect_to(&mut w.app, "bob@h");
-    run_until(&mut w.app, "the install", |a| {
-        stage_is(a, |s| matches!(s, Stage::Progress(_)))
-    });
-    w.app.handle_key(key(KeyCode::Char('z')));
-    w.app.handle_paste("pasted");
-    w.app.handle_mouse(crossterm::event::MouseEvent {
-        kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
-        column: 1,
-        row: 1,
-        modifiers: KeyModifiers::NONE,
-    });
-    assert_eq!(
-        w.app.active_doc().unwrap().buffer.text(),
-        "x\n",
-        "nothing behind it acted"
-    );
-    w.app.handle_key(key(KeyCode::Esc));
-    assert!(stage_is(&w.app, |s| matches!(s, Stage::Cancelling(_))));
-    run_until(&mut w.app, "the connect to end", |a| {
-        a.remote_ui.connect.is_none()
-    });
-    wait_for(|| w.fake.closes.load(Ordering::Relaxed) == 1);
 }
 
 // ---- remote window, settings, delete dialog (SEC-R1, SEC-R8, R22 rider) ---------------------

@@ -232,7 +232,7 @@ pub fn busy(app: &App) -> bool {
         || crate::place_jobs::pending(app) > 0
 }
 
-/// Whether the connect popup takes the input (every stage but the login, whose tab does).
+/// Whether a running connect takes the input (every stage but the login, whose tab does).
 pub fn modal(app: &App) -> bool {
     app.remote_ui
         .connect
@@ -240,9 +240,9 @@ pub fn modal(app: &App) -> bool {
         .is_some_and(|c| c.stage.modal())
 }
 
-/// A key while the popup is modal: Esc cancels or closes, Enter shows the details of a
+/// A key while the connect is modal: Esc cancels or closes, Enter shows the details of a
 /// failure, the root question takes its own keys; every other key is swallowed so nothing
-/// behind the popup acts. `false`: not modal, the key goes on.
+/// else acts. `false`: not modal, the key goes on.
 pub fn handle_key(app: &mut App, key: &KeyEvent) -> bool {
     if !modal(app) {
         return false;
@@ -271,7 +271,7 @@ pub fn handle_key(app: &mut App, key: &KeyEvent) -> bool {
     true
 }
 
-/// A mouse event while the popup is modal: the root question's buttons answer, the rest is
+/// A mouse event while the connect is modal: the root question's buttons answer, the rest is
 /// swallowed.
 pub fn handle_mouse(app: &mut App, ev: &MouseEvent) -> bool {
     if !modal(app) {
@@ -291,7 +291,7 @@ pub fn handle_mouse(app: &mut App, ev: &MouseEvent) -> bool {
     true
 }
 
-/// A paste while the popup is modal goes nowhere (it must not reach a buffer behind it).
+/// A paste while the connect is modal goes nowhere (it must not reach a buffer).
 pub fn handle_paste(app: &mut App, _text: &str) -> bool {
     modal(app)
 }

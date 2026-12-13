@@ -1646,7 +1646,7 @@ impl App {
         if modal && enter_ignored {
             return;
         }
-        // The SSH connect popup (R28) is over everything while it shows: nothing behind it acts.
+        // A running connect takes every key: nothing else acts meanwhile.
         if remote_modal {
             crate::remote::handle_key(self, &key);
             return;
