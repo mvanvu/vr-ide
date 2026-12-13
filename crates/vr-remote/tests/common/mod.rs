@@ -808,9 +808,8 @@ pub struct SshdSetup {
 /// and for a password login no gcc or openssl.
 pub fn sshd_missing(password: bool) -> Option<String> {
     let found = |p: &str| {
-        std::env::var_os("PATH").is_some_and(|path| {
-            std::env::split_paths(&path).any(|d| d.join(p).is_file())
-        })
+        std::env::var_os("PATH")
+            .is_some_and(|path| std::env::split_paths(&path).any(|d| d.join(p).is_file()))
     };
     if !Path::new(SSHD).exists() {
         return Some(format!("{SSHD} not found"));
@@ -939,7 +938,8 @@ impl RealSshd {
             child,
         };
         assert!(
-            wait_for(T, || std::net::TcpStream::connect(("127.0.0.1", port)).is_ok()),
+            wait_for(T, || std::net::TcpStream::connect(("127.0.0.1", port))
+                .is_ok()),
             "sshd listens: {}",
             s.log()
         );
@@ -958,7 +958,11 @@ impl RealSshd {
     /// The known_hosts line of this server's real host key.
     pub fn trust(&self) {
         let key = fs::read_to_string(&self.host_pub).unwrap();
-        fs::write(&self.known_hosts, format!("[127.0.0.1]:{} {key}", self.port)).unwrap();
+        fs::write(
+            &self.known_hosts,
+            format!("[127.0.0.1]:{} {key}", self.port),
+        )
+        .unwrap();
     }
 
     /// A known_hosts line for this server with another key of the same type (a changed key).
@@ -966,7 +970,11 @@ impl RealSshd {
         let other = self.dir.join("other_host_key");
         keygen(&other, "");
         let key = fs::read_to_string(other.with_extension("pub")).unwrap();
-        fs::write(&self.known_hosts, format!("[127.0.0.1]:{} {key}", self.port)).unwrap();
+        fs::write(
+            &self.known_hosts,
+            format!("[127.0.0.1]:{} {key}", self.port),
+        )
+        .unwrap();
     }
 
     /// `ssh-keygen -F` finds this server's real key in the known hosts file.

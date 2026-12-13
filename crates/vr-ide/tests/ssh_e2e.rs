@@ -48,10 +48,10 @@ use vr_ide::remote::connect::{Link, PlanRequest};
 use vr_ide::ssh_conn::attempt::{Backend, MasterBackend, MasterHandle, Questions};
 use vr_ide::ssh_conn::connector::{Connectors, SshConnectors};
 use vr_ide::ssh_conn::model::{
-    Busy, ConnId, ConnState, Fail, Secret, SecretKind, SecretStore, SshAction, StoreKind,
-    StoredSecret,
+    Busy, ConnId, ConnState, Fail, Secret, SecretKind, SecretStore, SshAction, StoreError,
+    StoreKind, StoredSecret,
 };
-use vr_ide::ssh_conn::secret_store::{MemoryStore, binding};
+use vr_ide::ssh_conn::secret_store::binding;
 use vr_ide::ssh_conn::store::{AuthChoice, Draft, Store};
 use vr_ide::ui::dialog::{DialogWidget, FormFocus, Outcome};
 use vr_remote::error::{ConnectError, Step};
@@ -122,6 +122,55 @@ fn files_with_canary(dir: &Path) -> Vec<(PathBuf, &'static str)> {
 fn private_dir(p: &Path) {
     fs::create_dir_all(p).unwrap();
     fs::set_permissions(p, fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+/// The in-memory keyring of these tests (the threat model's test store). Its `Debug` prints every
+/// kept value through the product's own `StoredSecret` / `Secret` `Debug`.
+#[derive(Debug, Default)]
+struct Keyring {
+    values: Mutex<Vec<((ConnId, SecretKind), StoredSecret)>>,
+}
+
+impl Keyring {
+    fn lock(&self) -> MutexGuard<'_, Vec<((ConnId, SecretKind), StoredSecret)>> {
+        self.values.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn holds(&self, id: &ConnId, kind: SecretKind) -> bool {
+        self.lock().iter().any(|(k, _)| *k == (*id, kind))
+    }
+}
+
+impl SecretStore for Keyring {
+    fn kind(&self) -> StoreKind {
+        StoreKind::SecretService
+    }
+
+    fn get(&self, id: &ConnId, kind: SecretKind) -> Result<Option<StoredSecret>, StoreError> {
+        Ok(
+            (self.lock().iter().find(|(k, _)| *k == (*id, kind))).map(|(_, s)| StoredSecret {
+                binding: s.binding,
+                secret: Secret::new(s.secret.expose().to_vec()),
+            }),
+        )
+    }
+
+    fn set(&self, id: &ConnId, kind: SecretKind, secret: &StoredSecret) -> Result<(), StoreError> {
+        self.delete(id, kind)?;
+        self.lock().push((
+            (*id, kind),
+            StoredSecret {
+                binding: secret.binding,
+                secret: Secret::new(secret.secret.expose().to_vec()),
+            },
+        ));
+        Ok(())
+    }
+
+    fn delete(&self, id: &ConnId, kind: SecretKind) -> Result<(), StoreError> {
+        self.lock().retain(|(k, _)| *k != (*id, kind));
+        Ok(())
+    }
 }
 
 // --------------------------------------------------------------------------- backend
@@ -271,7 +320,12 @@ fn classify(cmdline: &[u8], askpass: &Path) -> Option<Kind> {
 /// Parent pid (`/proc/<pid>/stat` field 4).
 fn ppid(n: i32) -> Option<i32> {
     let s = fs::read_to_string(format!("/proc/{n}/stat")).ok()?;
-    s.rsplit_once(')')?.1.split_whitespace().nth(1)?.parse().ok()
+    s.rsplit_once(')')?
+        .1
+        .split_whitespace()
+        .nth(1)?
+        .parse()
+        .ok()
 }
 
 fn descends_from(mut n: i32, root: i32) -> bool {
@@ -387,7 +441,7 @@ impl Drop for Sampler {
 /// attempt code (see the module text) and an in-memory keyring.
 struct World {
     app: App,
-    keyring: Arc<MemoryStore>,
+    keyring: Arc<Keyring>,
     root: PathBuf,
     state: PathBuf,
     config: PathBuf,
@@ -425,7 +479,7 @@ fn window(w: &World) -> App {
     let entries = (Store::new(&w.state).load().map(|l| l.entries))
         .unwrap_or_default()
         .into_iter()
-        .filter_map(|e| e.conn)
+        .filter_map(|e| e.conn.ok())
         .collect();
     reg.set_entries(entries);
     app
@@ -455,7 +509,7 @@ impl World {
                 Settings::default(),
                 Box::new(MemoryClipboard::new()),
             ),
-            keyring: Arc::new(MemoryStore::new(StoreKind::SecretService)),
+            keyring: Arc::new(Keyring::default()),
             root,
             state,
             config,
@@ -496,10 +550,11 @@ impl World {
             }
             assert!(
                 Instant::now() < end,
-                "timed out waiting for {what}; states {:?}; dialog {:?}; notices {:?}",
+                "timed out waiting for {what}; states {:?}; dialog {:?}; notices {:?}; form {:?}",
                 self.states(),
                 self.message(),
-                self.notices()
+                self.notices(),
+                self.form_lines()
             );
             std::thread::sleep(PASS_GAP);
         }
@@ -556,8 +611,9 @@ impl World {
     /// The button of the open dialog whose label starts with `label`.
     fn button(&self, label: &str) -> usize {
         let b = self.buttons();
-        (b.iter().position(|t| t.trim_start_matches('[').starts_with(label)))
-            .unwrap_or_else(|| panic!("no {label} button in {b:?}"))
+        (b.iter()
+            .position(|t| t.trim_start_matches('[').starts_with(label)))
+        .unwrap_or_else(|| panic!("no {label} button in {b:?}"))
     }
 
     /// What the row menu asks for, then one pass.
@@ -570,7 +626,7 @@ impl World {
         let list = Store::new(&self.state).load().expect("the store");
         (list.entries.iter())
             .find(|e| e.name() == name)
-            .and_then(|e| e.conn.as_ref())
+            .and_then(|e| e.conn.as_ref().ok())
             .unwrap_or_else(|| panic!("{name} saved"))
             .id
     }
@@ -618,7 +674,7 @@ impl World {
         if let Some((kind, text)) = secret {
             store.set_secret_flag(id, kind, true).unwrap();
             let entry = (store.load().unwrap().entries.into_iter())
-                .filter_map(|e| e.conn)
+                .filter_map(|e| e.conn.ok())
                 .find(|c| c.id == id)
                 .unwrap();
             let kept = StoredSecret {
@@ -628,7 +684,7 @@ impl World {
             self.keyring.set(&id, kind, &kept).unwrap();
         }
         let entries = (store.load().unwrap().entries.into_iter())
-            .filter_map(|e| e.conn)
+            .filter_map(|e| e.conn.ok())
             .collect();
         self.app.ssh.registry.set_entries(entries);
         self.pass();
@@ -639,6 +695,13 @@ impl World {
 
     fn key(&mut self, code: KeyCode) {
         self.app.handle_key(KeyEvent::new(code, KeyModifiers::NONE));
+    }
+
+    /// A deliberate Enter: pressed after the window's settle time, as a person does (an Enter
+    /// right after a dialog closed or after another Enter is dropped as not deliberate).
+    fn enter(&mut self) {
+        std::thread::sleep(self.app.enter_settle.max(self.app.enter_repeat_gap) + PASS_GAP);
+        self.key(KeyCode::Enter);
     }
 
     fn typed(&mut self, s: &str) {
@@ -672,6 +735,23 @@ impl World {
             .unwrap_or_default()
     }
 
+    /// What the open form shows beside its fields (field messages, result lines, Save running),
+    /// for a timeout message.
+    fn form_lines(&self) -> Vec<String> {
+        let Some(f) = self.app.ssh.form.open.as_ref() else {
+            return vec!["closed".into()];
+        };
+        let mut out: Vec<String> = (f.dialog.fields.iter().enumerate())
+            .flat_map(|(i, x)| {
+                (x.messages.iter())
+                    .map(move |m| format!("field {i} (invalid {}): {}", x.invalid, m.text))
+            })
+            .collect();
+        out.extend(self.result());
+        out.push(format!("saving {}", self.app.ssh.form.saving.is_some()));
+        out
+    }
+
     /// Opens Add and fills a password entry for the server, typing `password`.
     fn fill_password_form(&mut self, name: &str, port: u16, password: &str) {
         self.app.explorer.ssh_requests.push(SshRequest::Add);
@@ -696,7 +776,9 @@ fn entry_draft(name: &str, port: u16, auth: AuthChoice, identity: Option<&Path>)
         port: port.to_string(),
         user: common::user_name(),
         auth,
-        identity_file: identity.map(|p| p.display().to_string()).unwrap_or_default(),
+        identity_file: identity
+            .map(|p| p.display().to_string())
+            .unwrap_or_default(),
         ..Draft::default()
     }
 }
@@ -745,7 +827,7 @@ fn sec_s2_28_canary_sweep_add_test_connect_drop_reconnect_disconnect_remove() {
     // Add → Test connection: the unknown host key asks with ssh's fingerprint, Accept, ✓.
     w.fill_password_form("srv-a", sshd.port, CANARY_PW);
     w.focus(FormFocus::Button(BTN_TEST));
-    w.key(KeyCode::Enter);
+    w.enter();
     w.until("the host key question", |w| {
         matches!(w.ask(), Some(SshAsk::HostKey { .. }))
     });
@@ -768,7 +850,7 @@ fn sec_s2_28_canary_sweep_add_test_connect_drop_reconnect_disconnect_remove() {
     );
     assert!(sshd.known(), "Accept wrote the key through ssh");
     w.focus(FormFocus::Field(NAME));
-    w.key(KeyCode::Enter);
+    w.enter();
     w.until("the form's save", |w| !ssh_form::is_open(&w.app));
     let id = w.id_of("srv-a");
     assert!(w.keyring.holds(&id, SecretKind::Password));
@@ -785,8 +867,15 @@ fn sec_s2_28_canary_sweep_add_test_connect_drop_reconnect_disconnect_remove() {
     w.until_with(
         "reconnected after the drop",
         |w| {
-            reconnecting |= matches!(w.state(id), Some(ConnState::Busy(Busy::Reconnecting { .. })));
-            assert!(w.ask().is_none(), "no question on a reconnect: {:?}", w.message());
+            reconnecting |= matches!(
+                w.state(id),
+                Some(ConnState::Busy(Busy::Reconnecting { .. }))
+            );
+            assert!(
+                w.ask().is_none(),
+                "no question on a reconnect: {:?}",
+                w.message()
+            );
         },
         |w| {
             matches!(w.state(id), Some(ConnState::Connected { .. }))
@@ -807,8 +896,12 @@ fn sec_s2_28_canary_sweep_add_test_connect_drop_reconnect_disconnect_remove() {
     assert!(
         common::wait_for(common::T, || {
             common::procs_under(&w.state).is_empty()
-                && our_procs(std::process::id() as i32, &[installed_under.clone()], &w.backend.askpass)
-                    .is_empty()
+                && our_procs(
+                    std::process::id() as i32,
+                    std::slice::from_ref(&installed_under),
+                    &w.backend.askpass,
+                )
+                .is_empty()
         }),
         "no ssh, askpass or helper left: {:?}",
         common::procs_under(&w.state)
@@ -834,10 +927,17 @@ fn sec_s2_28_canary_sweep_add_test_connect_drop_reconnect_disconnect_remove() {
         count(Kind::Askpass),
         count(Kind::Helper)
     );
-    assert!(count(Kind::Master) >= 4, "test, connect, restart, key masters: {samples:?}");
+    assert!(
+        count(Kind::Master) >= 4,
+        "test, connect, restart, key masters: {samples:?}"
+    );
     assert!(count(Kind::Askpass) >= 1, "an askpass child was sampled");
     assert!(count(Kind::Helper) >= 1, "a helper was sampled");
-    let last = |k: Kind| (samples.iter().filter(|s| s.kind == k)).map(|s| s.last_scan).max();
+    let last = |k: Kind| {
+        (samples.iter().filter(|s| s.kind == k))
+            .map(|s| s.last_scan)
+            .max()
+    };
     assert!(
         last(Kind::Helper) <= last(Kind::Master),
         "the helper ends before the master (AC-9): {:?} {:?}",
@@ -897,7 +997,7 @@ fn panic_child_entry() {
         private_dir(d);
     }
     fs::write(work.join("notes.txt"), "draft\n").unwrap();
-    let keyring = Arc::new(MemoryStore::new(StoreKind::SecretService));
+    let keyring = Arc::new(Keyring::default());
     let mut app = App::new(
         work.clone(),
         Keymap::load(None).0,
@@ -911,7 +1011,10 @@ fn panic_child_entry() {
     app.ssh.registry.set_secret_store(keyring.clone());
     app.open_path(&work.join("notes.txt")).unwrap();
     app.enter_edit_mode();
-    app.active_doc_mut().unwrap().buffer.insert_text("unsaved\n");
+    app.active_doc_mut()
+        .unwrap()
+        .buffer
+        .insert_text("unsaved\n");
     app.explorer.ssh_requests.push(SshRequest::Add);
     let end = Instant::now() + WAIT;
     while !ssh_form::is_open(&app) {
@@ -929,9 +1032,9 @@ fn panic_child_entry() {
     for c in CANARY_PW.chars() {
         app.handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
     }
-    let held = (app.ssh.form.open.as_ref()).and_then(|f| f.dialog.text(PASSWORD));
+    let held = (app.ssh.form.open.as_ref()).and_then(|f| f.dialog.secret(PASSWORD));
     assert!(
-        held == Some(CANARY_PW),
+        held.is_some_and(|s| !s.is_empty() && !s.is_saved()),
         "the form holds the typed password"
     );
     let rec: &'static vr_ide::recovery::RecoveryState =
@@ -951,7 +1054,13 @@ fn forced_panic_with_a_secret_in_the_form_leaks_no_canary() {
     let tmp = tempfile::Builder::new().prefix("e2p-").tempdir().unwrap();
     let dir = tmp.path().canonicalize().unwrap();
     let out = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "panic_child_entry", "--nocapture", "--test-threads", "1"])
+        .args([
+            "--exact",
+            "panic_child_entry",
+            "--nocapture",
+            "--test-threads",
+            "1",
+        ])
         .env(PANIC_VAR, &dir)
         .env("RUST_BACKTRACE", "full")
         .env("RUST_LOG", "trace")
@@ -962,7 +1071,10 @@ fn forced_panic_with_a_secret_in_the_form_leaks_no_canary() {
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr),
     );
-    assert!(!out.status.success(), "the child panicked: {stdout}{stderr}");
+    assert!(
+        !out.status.success(),
+        "the child panicked: {stdout}{stderr}"
+    );
     assert!(
         stderr.contains("forced panic on the main thread"),
         "the forced panic ran: {stderr}"
@@ -1000,7 +1112,11 @@ fn no_snapshot_holds_a_canary() {
         }
     }
     visit(&crates, &mut snaps);
-    assert!(snaps.len() > 10, "the snapshots were found: {}", snaps.len());
+    assert!(
+        snaps.len() > 10,
+        "the snapshots were found: {}",
+        snaps.len()
+    );
     let held: Vec<_> = (snaps.iter())
         .filter(|p| fs::read(p).is_ok_and(|b| b.windows(7).any(|w| w == b"CANARY-")))
         .collect();
@@ -1029,7 +1145,10 @@ fn real_sshd_unknown_host_key_asks_and_changed_key_blocks() {
         identity: Some(key.clone()),
     });
     let mut w = World::new(&sshd, built.as_ref());
-    let id = w.saved(entry_draft("srv-k", sshd.port, AuthChoice::Default, None), None);
+    let id = w.saved(
+        entry_draft("srv-k", sshd.port, AuthChoice::Default, None),
+        None,
+    );
     let fp = common::fingerprint(&sshd.host_pub);
 
     // Unknown → Cancel: no change.
@@ -1038,7 +1157,10 @@ fn real_sshd_unknown_host_key_asks_and_changed_key_blocks() {
         matches!(w.ask(), Some(SshAsk::HostKey { .. }))
     });
     let shown = w.message().unwrap();
-    assert!(shown.contains(&fp) && shown.contains("127.0.0.1"), "{shown}");
+    assert!(
+        shown.contains(&fp) && shown.contains("127.0.0.1"),
+        "{shown}"
+    );
     let cancel = w.button("Cancel");
     w.choose(cancel);
     w.until("the connect ends", |w| {
@@ -1049,7 +1171,11 @@ fn real_sshd_unknown_host_key_asks_and_changed_key_blocks() {
         "{:?}",
         w.states()
     );
-    assert_eq!(fs::read(&sshd.known_hosts).unwrap(), b"", "Cancel wrote nothing");
+    assert_eq!(
+        fs::read(&sshd.known_hosts).unwrap(),
+        b"",
+        "Cancel wrote nothing"
+    );
     assert!(
         common::wait_for(common::T, || masters_of(&w.state).is_empty()),
         "the cancelled master ended"
@@ -1093,7 +1219,11 @@ fn real_sshd_unknown_host_key_asks_and_changed_key_blocks() {
         }) => assert!(hint.contains("ssh-keygen -R"), "{hint}"),
         other => panic!("not host key changed: {other:?}; sshd log {}", sshd.log()),
     }
-    assert_eq!(fs::read(&sshd.known_hosts).unwrap(), before, "known_hosts untouched");
+    assert_eq!(
+        fs::read(&sshd.known_hosts).unwrap(),
+        before,
+        "known_hosts untouched"
+    );
     assert!(
         common::wait_for(common::T, || masters_of(&w.state).is_empty()),
         "no master left"
@@ -1106,7 +1236,11 @@ fn real_sshd_unknown_host_key_asks_and_changed_key_blocks() {
 fn screen(t: &vr_term::Terminal) -> Vec<String> {
     let g = t.snapshot();
     (0..g.rows)
-        .map(|r| (0..g.cols).map(|c| g.cells[r * g.cols + c].ch.as_str()).collect())
+        .map(|r| {
+            (0..g.cols)
+                .map(|c| g.cells[r * g.cols + c].ch.as_str())
+                .collect()
+        })
         .collect()
 }
 
@@ -1184,6 +1318,12 @@ fn kill_9_of_vr_ide_tui_leaves_no_ssh_within_2_s() {
     let ide = term.pid().expect("vr-ide pid") as i32;
     let guard = KillOnDrop(ide);
 
+    // The first frame (the welcome page of an empty folder), then the explorer by ctrl+e.
+    let drawn = common::wait_for(Duration::from_secs(30), || {
+        screen(&term).iter().any(|l| l.contains("vr-ide"))
+    });
+    assert!(drawn, "vr-ide draws: {:#?}", screen(&term));
+    term.write(b"\x05").unwrap();
     let mut at = None;
     let found = common::wait_for(Duration::from_secs(30), || {
         at = screen(&term).iter().enumerate().find_map(|(y, l)| {
@@ -1200,12 +1340,23 @@ fn kill_9_of_vr_ide_tui_leaves_no_ssh_within_2_s() {
 
     let ours = || {
         (common::descendants(ide).into_iter())
-            .filter(|p| classify(&fs::read(format!("/proc/{}/cmdline", p.pid)).unwrap_or_default(), &exe).is_some())
+            .filter(|p| {
+                classify(
+                    &fs::read(format!("/proc/{}/cmdline", p.pid)).unwrap_or_default(),
+                    &exe,
+                )
+                .is_some()
+            })
             .collect::<Vec<_>>()
     };
     let kinds = |ps: &[common::Proc]| {
         (ps.iter())
-            .filter_map(|p| classify(&fs::read(format!("/proc/{}/cmdline", p.pid)).unwrap_or_default(), &exe))
+            .filter_map(|p| {
+                classify(
+                    &fs::read(format!("/proc/{}/cmdline", p.pid)).unwrap_or_default(),
+                    &exe,
+                )
+            })
             .collect::<Vec<_>>()
     };
     let waiting = common::wait_for(Duration::from_secs(30), || {
@@ -1223,14 +1374,20 @@ fn kill_9_of_vr_ide_tui_leaves_no_ssh_within_2_s() {
     let t0 = Instant::now();
     common::signal(ide, rustix::process::Signal::KILL);
     let gone = common::wait_for(Duration::from_secs(2), || {
-        procs.iter().all(|p| common::proc_of(p.pid) != Some(*p) || !common::alive(p.pid))
+        procs
+            .iter()
+            .all(|p| common::proc_of(p.pid) != Some(*p) || !common::alive(p.pid))
             && common::procs_under(&state).is_empty()
     });
     let left: Vec<_> = (procs.iter())
         .filter(|p| common::proc_of(p.pid) == Some(**p) && common::alive(p.pid))
         .map(|p| common::cmdline(p.pid))
         .collect();
-    assert!(gone, "left after kill -9 of vr-ide: {left:?} {:?}", common::procs_under(&state));
+    assert!(
+        gone,
+        "left after kill -9 of vr-ide: {left:?} {:?}",
+        common::procs_under(&state)
+    );
     eprintln!(
         "kill -9 of vr-ide: {} ssh/askpass processes gone in {:?}",
         procs.len(),
