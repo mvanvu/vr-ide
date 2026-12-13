@@ -1,0 +1,28 @@
+---
+source: crates/vr-ide/src/terminal_full_tests.rs
+expression: t.backend()
+---
+" main.rs x  >_ web-prod [starting] x                                            "
+"Starting the shell on web-prod…                                                 "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+" TERM  web-prod                                                    1/1 · 160×48 "

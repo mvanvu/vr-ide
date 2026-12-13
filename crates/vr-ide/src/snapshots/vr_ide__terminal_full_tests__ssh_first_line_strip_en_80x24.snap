@@ -1,0 +1,28 @@
+---
+source: crates/vr-ide/src/terminal_full_tests.rs
+expression: t.backend()
+---
+" main.rs x  >_ web-prod [starting] x  >_ web-prod (2) x                         "
+"deploy@app-01:/srv/project-a$ ls                                                "
+"app  docker-compose.yml  logs                                                   "
+"deploy@app-01:/srv/project-a$                                                   "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+" TERM  web-prod                                                    2/2 · 160×48 "

@@ -1,0 +1,28 @@
+---
+source: crates/vr-ide/src/terminal_full_tests.rs
+expression: t.backend()
+---
+" main.rs x  >_ web-prod [connection lost] x                                     "
+"deploy@app-01:/srv/project-a$ ls                                                "
+"app  docker-compose.yml  logs                                                   "
+"deploy@app-01:/srv/project-a$                                                   "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+" [ended: connection lost] — Enter to restart, ctrl+w to close                   "
+" TERM  web-prod [ended: connection lost]                           1/1 · 160×48 "
