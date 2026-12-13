@@ -1,0 +1,9 @@
+[ssh_attempt]
+restart = "vr-ide đã được cập nhật hoặc thay thế khi đang chạy: hãy khởi động lại vr-ide rồi kết nối lại"
+no_known_hosts = "cấu hình ssh của bạn không lưu khóa máy chủ (UserKnownHostsFile /dev/null), nên mỗi lần kết nối đều hỏi về khóa máy chủ; tự động kết nối lại bị tắt cho kết nối này"
+askpass_failed = "vr-ide không mở được kênh đăng nhập cho ssh trong thư mục điều khiển của nó"
+exe_not_file = "vr-ide không thể cho ssh hỏi qua chính nó: {path} không phải là tệp thông thường"
+exe_not_folder = "vr-ide không thể cho ssh hỏi qua chính nó: {path} không phải là thư mục"
+exe_other_owner = "vr-ide không thể cho ssh hỏi qua chính nó: {path} thuộc về tài khoản khác"
+exe_group_writable = "vr-ide không thể cho ssh hỏi qua chính nó: nhóm của {path} có quyền ghi; hãy chạy: chmod g-w {path}"
+exe_other_writable = "vr-ide không thể cho ssh hỏi qua chính nó: mọi tài khoản đều ghi được vào {path}; hãy chạy: chmod go-w {path}"

@@ -18,7 +18,11 @@ use crate::app::App;
 
 /// The window's saved-connection state (filled by the registry and attempt modules).
 #[derive(Debug, Default)]
-pub struct Ssh {}
+pub struct Ssh {
+    pub registry: registry::Registry,
+}
 
 /// One pass of the background loop for saved connections.
-pub fn tick(_app: &mut App, _now: Instant) {}
+pub fn tick(app: &mut App, now: Instant) {
+    registry::tick(app, now);
+}

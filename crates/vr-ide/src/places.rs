@@ -86,6 +86,8 @@ pub struct SshWorkspace {
     /// Explorer folders shown expanded, and saved folders missing on the server (S11).
     pub expanded: BTreeSet<PathBuf>,
     pub missing: Vec<PathBuf>,
+    /// The saved connection this place belongs to; `None` for a place of a typed target.
+    pub conn: Option<crate::ssh_conn::model::ConnId>,
 }
 
 impl SshWorkspace {
@@ -112,6 +114,7 @@ impl SshWorkspace {
             watch_failed: false,
             expanded: BTreeSet::new(),
             missing: Vec::new(),
+            conn: None,
         }
     }
 
