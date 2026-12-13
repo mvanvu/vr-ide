@@ -94,8 +94,28 @@ pub enum FailReason {
     DifferentFolder,
     /// A reconnect try could not start.
     Connect(ConnectError),
-    /// Every reconnect try failed (SEC-R17).
+    /// Every reconnect try failed (SEC-S2-19).
     GaveUp,
+    /// The ssh master could not be started again without the user; automation stops until a
+    /// user action (SEC-S2-19).
+    Login(LoginStop),
+}
+
+/// Why starting the ssh master again needs the user.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoginStop {
+    /// ssh refused the login (a wrong or missing secret, a refused key).
+    AuthFailed,
+    /// ssh asked about a host key it does not know, or refused one.
+    HostKeyUnknown,
+    /// ssh found another host key than the one it knows.
+    HostKeyChanged,
+    /// The secret store is locked.
+    KeyringLocked,
+    /// A question only the user can answer (a secret that is not stored, another prompt).
+    NeedsInput,
+    /// Anything else that will not pass by itself.
+    Other,
 }
 
 /// State of the link as the UI shows it.

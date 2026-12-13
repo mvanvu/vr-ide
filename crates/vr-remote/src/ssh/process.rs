@@ -80,10 +80,15 @@ impl Shared {
 
 impl Shared {
     fn kill(&self) {
+        self.signal(Signal::KILL);
+    }
+
+    /// Sends `sig` to the child's process group while the child is not reaped yet.
+    fn signal(&self, sig: Signal) {
         let life = lock(&self.life);
         if *life == Life::Running {
             // ESRCH: the group already ended.
-            let _ = kill_process_group(self.pid, Signal::KILL);
+            let _ = kill_process_group(self.pid, sig);
         }
     }
 }
@@ -102,6 +107,40 @@ pub fn spawn(mut cmd: Command) -> io::Result<Proc> {
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    start(cmd)
+}
+
+/// Starts `cmd` as the leader of a new session, which is also its own process group: it has no
+/// controlling terminal, so nothing it starts can open `/dev/tty`. stdin is `/dev/null`, stdout
+/// is discarded, stderr is drained into the tail. The child gets SIGTERM when the thread that
+/// called this ends (`PR_SET_PDEATHSIG` follows the forking thread), so call it from a thread
+/// that lives as long as the process (see `ssh::master`); a parent already gone at that point
+/// makes the start fail.
+pub fn spawn_session(mut cmd: Command) -> io::Result<Proc> {
+    use std::os::unix::process::CommandExt;
+    let parent = rustix::process::getpid();
+    // SAFETY: the hook only makes raw system calls (setsid, prctl, getppid) and builds its error
+    // from a raw errno, so it neither allocates nor takes a lock between fork and exec.
+    unsafe {
+        cmd.pre_exec(move || {
+            rustix::process::setsid()?;
+            rustix::process::set_parent_process_death_signal(Some(Signal::TERM))?;
+            if rustix::process::getppid() != Some(parent) {
+                return Err(io::Error::from_raw_os_error(
+                    rustix::io::Errno::SRCH.raw_os_error(),
+                ));
+            }
+            Ok(())
+        });
+    }
+    // stdout stays unread: `-N` prints nothing, and a pipe nobody reads could stall the child.
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    start(cmd)
+}
+
+fn start(mut cmd: Command) -> io::Result<Proc> {
     let mut child = cmd.spawn()?;
     let pid = Pid::from_child(&child);
     let stdin = child.stdin.take();
@@ -166,6 +205,15 @@ impl Proc {
 
     pub fn kill(&self) {
         self.sh.kill();
+    }
+
+    /// Sends `sig` to the child's process group unless the child is already reaped.
+    pub fn signal_group(&self, sig: Signal) {
+        self.sh.signal(sig);
+    }
+
+    pub fn pid(&self) -> i32 {
+        self.sh.pid.as_raw_nonzero().get()
     }
 
     /// The exit code once the child is gone: `Some(None)` after a signal, `None` while it runs
