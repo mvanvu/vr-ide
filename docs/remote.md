@@ -1,291 +1,147 @@
-# Remote workspace over SSH
+# SSH connections in the explorer
 
-A vr-ide window can add the folders of a remote Linux server next to its local folders and work
-on them the way it works on a local folder: explorer, editing and saving, terminals,
-project search, go to file and the git views all run on the server. The window stays yours and
-local; each connected server is one more **place** in it (see
-[One window, several places](#one-window-several-places)). vr-ide uses your system `ssh`
-(OpenSSH), so your `~/.ssh/config`, keys, agent and known hosts apply as in a terminal. This page
-is the full description; the short version is in the [README](../README.md#remote-workspace-over-ssh).
+The explorer has an **SSH** section that lists your saved connections. Click one to connect: its
+server folder appears in the explorer and a terminal on the server opens full screen. Files,
+editing and saving, project search, go to file and the git views all work on the server like on a
+local folder. vr-ide uses your system `ssh` (OpenSSH), so your `~/.ssh/config`, keys, agent and
+known hosts apply as in a terminal. This page is the full description; the short version is in the
+[README](../README.md#ssh-connections-in-the-explorer).
 
 - [Requirements](#requirements)
-- [One window, several places](#one-window-several-places)
-- [Connecting](#connecting)
-- [Working in an SSH place](#working-in-an-ssh-place)
-- [Status and a dropped connection](#status-and-a-dropped-connection)
-- [Disconnect and close](#disconnect-and-close)
-- [Forget an SSH target](#forget-an-ssh-target)
-- [Session restore](#session-restore)
-- [Settings](#settings)
+- [Add or edit a connection](#add-or-edit-a-connection)
+- [Connect](#connect)
+- [Host key](#host-key)
+- [Details and failures](#details-and-failures)
+- [Terminals](#terminals)
+- [Disconnect](#disconnect)
+- [Remove](#remove)
+- [Secret store](#secret-store)
+- [After a restart](#after-a-restart)
 - [The helper: what is installed, built and downloaded](#the-helper)
-- [Security notes](#security-notes)
-- [Not available yet](#not-available-yet)
 - [Releasing the helper (maintainers)](#releasing-the-helper-maintainers)
 
 ## Requirements
 
-- On your machine: `ssh` (OpenSSH client) on `PATH`. For an app without a local helper file
-  (see [The helper](#the-helper)) also `curl`.
+- On your machine: `ssh` (OpenSSH client) 8.4 or newer on `PATH`. For an app without a local
+  helper file (see [The helper](#the-helper)) also `curl`.
 - On the server: Linux on x86_64 or aarch64, a `sh`, a checksum tool (`sha256sum`, `shasum` or
   `openssl`), a home folder you can write and that allows running programs (not `noexec`). No
   root, no sudo, nothing to install by hand.
 - Optional on the server: `git` (git views).
+- Optional on your machine, to keep a password or key passphrase: a Secret Service (GNOME
+  Keyring, KWallet) or the Linux kernel keyring; see [Secret store](#secret-store).
 
-## One window, several places
+## Add or edit a connection
 
-A vr-ide window always keeps its own local workspace. Every server you connect to is added as a
-**place** beside it: an explorer section titled `SSH: <target>` below the local folders, holding
-the server's folders. One window can hold the local workspace and several servers at once. A
-target that is already connected is refused ("already connected to <target>"); a place that
-dropped, or was restored from the session, is filled again by connecting it.
+Click `+` on the SSH header (or press `enter` on the header or on `+ Add connection`). The form
+asks for a name, host, port, user, the sign-in method (Default, password or key file), the
+key file when you pick one and the start folder. A new connection starts on Default, which uses
+your own ssh keys and agent. A jump host is not a form field: it comes from `ProxyJump` in your
+`~/.ssh/config`. Example values: host `host.example` or `192.0.2.10`, key file
+`/home/user/.ssh/id_example`, start folder `/home/user/project-a`.
 
-- Everything open belongs to one place: a file, a terminal tab, a search result,
-  an explorer row. A command acts on the place of the thing it acts on (save, close, reload and
-  paste use the file's or row's own place). When there is no such thing, it uses the active
-  place: in the terminal panel the active tab's place, in
-  the explorer the cursor row's section, otherwise the active file's; with no file, the place
-  used last (the local one at start).
-- The same path in two places is two different things: two tabs, two sets of expanded folders
-  and selections in the explorer, two recovery copies. A save goes to the place the tab came
-  from, never to another place that has the same path.
-- Copy, cut and paste between this computer and a server, or between two servers, are refused
-  with a notice; paste into a folder of the same place.
-- No server path is read or written on the local disk, and no local path on a server. Each place
-  has its own file access and a path of one place cannot reach another; see
-  [Security notes](#security-notes).
-- Some features work on the local disk only. While an SSH place is the active one they say
-  "<feature> is not available in an SSH workspace yet" (list in
-  [Not available yet](#not-available-yet)); with the local place active they work as always.
-- The window title names the local workspace only. A server is shown by its explorer section,
-  its tabs and the status row.
+- **Save** stores the entry; the row `○ name` appears sorted by name.
+- **Test connection** tries the connection and shows one result line. It saves nothing except a
+  host key you accept.
+- **Edit** is in the row's menu (or the `Edit` action of a status line). A saved secret shows as
+  `•••••••• saved (type to replace)`. When the host, port, user, sign-in method or key file
+  changes, the secret field empties and asks for it again; putting the fields back brings
+  `saved` back. The stored secret is replaced or deleted on **Save** only; Cancel keeps it.
+- In a password or passphrase field `backspace` clears the whole value and copy / cut are
+  refused. `tab` / `shift+tab` move between fields, `enter` saves, `esc` cancels.
 
-## Connecting
+## Connect
 
-Three ways, in any window (with or without a folder):
+Click the row (or `enter`, then Connect). The row shows `◌ connecting…` and the secret is read
+silently from the [secret store](#secret-store). The SSH tab opens full screen only once the
+connection is up: the row goes through `◌ starting helper…` and turns `●`, and the server folder
+fills the tree. A failed attempt opens no tab; the row shows the problem as a status line.
+Connect, Retry and Test connection are the only things that start a login; vr-ide never retries a
+failed sign-in by itself.
 
-- `ctrl+f1`, (command `remote.connect`, not listed in the command palette);
-- `/remote` in the command window, `/remote <host>` to name the host, `/remote #1` for the first
-  recent remote workspace;
-- the **SSH: Connect to Host…** entry on the welcome screen (shown when no folder is open).
+Up to 16 connections can be open in one window. The 17th is refused with a notice and the row
+stays `○`.
 
-Steps:
+## Host key
 
-1. **Host list.** It shows the recent remote workspaces (`#1`, `#2`, …, newest first).
-   Typing filters the list; a typed `host`, `user@host` or
-   `user@host:port` names a new host. A target that does not parse shows "SSH: not a valid
-   target". ssh options are not accepted. With no
-   recent remote workspace the list says "no recent remote workspaces; type user@host".
-2. **Login tab.** A terminal tab "SSH login: host" opens and runs ssh. ssh asks every question
-   itself there (host key, password, passphrase, 2FA). vr-ide never reads, stores or logs what you
-   type. Cancelling (`ctrl+c`, closing the tab) or a failed login leaves the window unchanged and
-   shows one notice. After a successful login the tab is hidden and kept alive: vr-ide owns one
-   ssh connection per place (an OpenSSH ControlMaster) and the rest of the connect needs no
-   second login. If your ssh config sets its own `ControlPath`, that one is used and vr-ide
-   never closes it.
-3. **Helper steps.** A popup shows "Checking the server", "Downloading the helper (n %)" (only
-   for an app without a local helper file, once per version), "Copying the helper (n %)"
-   (skipped when the same version is installed and its checksum matches) and "Starting". `esc`
-   cancels and leaves nothing half-installed. A failure shows a message and **Details** (`enter`)
-   with a sanitized tail.
-4. **Server folder picker.** The title is "Open Folder on <target>". It opens in the server's
-   home folder and lists the server's folders: `up`/`down` move, `enter` goes into a folder,
-   `backspace` on an empty input goes up, typing filters (text with `/` or `~` is a path),
-   `ctrl+t` shows hidden folders, `ctrl+o` (or **[Open this folder]**) picks the folder shown,
-   `esc` cancels. A recent-workspace row skips the picker and opens its folders.
-5. **The server is added.** The window gains the section `SSH: <target>` with the folder you
-   picked, a terminal tab `SSH: <host>` on the server in that folder (it becomes the active
-   tab), and a row in the recent remote list. The explorer shows that section at once: it opens
-   if it was hidden and scrolls to the section, below however many local rows there are, with
-   the cursor on its header (the keys stay with the new tab). Nothing local is closed and no
-   question about local files or terminals is asked. Connecting as root asks once more
-   ("Connect as root?").
+The first time you connect to a server, an **Unknown Host Key** dialog shows the connection
+name, host, port, key type and fingerprint. It starts on **Cancel** and ignores input for 500 ms
+after it opens and after each focus move; only `left` (or `tab`) to **Accept**, then `enter`,
+accepts. Cancel, `esc` or 2 minutes without an answer cancels the attempt. Accepting lets `ssh`
+write the key to your `known_hosts`.
 
-If your ssh config forwards the agent to the server, vr-ide says so in one notice. Only one
-connection can be set up per window at a time ("a connection is already being set up in this
-window"); connect to the next host when it is done.
+When the key of a known server **changed**, the row shows `! host key changed · Details`.
+Details explains it and offers a `ssh-keygen -R host.example` command to copy. There is no
+accept button for a changed key: fix `known_hosts` yourself and connect again.
 
-### Add and open folders
+## Details and failures
 
-While an SSH place is the active one, `workspace.add_folder`, `workspace.open` and the
-folder picker's **+ Add folder…** open the same server folder picker ("Add Folder on <target>" or
-"Open Folder on <target>"). The pick is added to that server's section (a folder nested in, or holding, one of its folders
-is refused with one notice) or, for open, becomes that section's only folder.
-`/ws remove` names a folder of the active place; a folder of another place's section is refused
-with one notice. Opening a local folder or a local workspace file is refused while an SSH place
-is active; make the local place active first.
+A problem shows as a status line under the row, for example `! password rejected · Edit · Retry`,
+`! offline · Retry`, `! keyring locked · Retry` or `! server asked for input · Details`. Click
+the line (or put the cursor on it and press `enter`) to run its main action. **Details** opens a
+dialog with the full text. A failed sign-in is tried once only; nothing is tried again until you
+Retry or Edit.
 
-## Working in an SSH place
+When a connection drops, the row shows `◌ reconnecting (1/3)` to `(3/3)` and the open SSH tabs
+show a lost banner; after a reconnect the tabs offer `enter` to restart their shell, and when it
+gives up the row shows `! offline · Retry`. An automatic reconnect that meets a failed sign-in,
+a locked keyring or an unknown host key stops at once and shows the matching status line.
 
-- **Explorer.** List, expand, new file/folder, rename, copy/cut/paste/move and delete all happen
-  on the server for the rows of its section. Delete is permanent and asks "Delete permanently on
-  host?" first (there is no trash on the server). A change made on the server by another program
-  shows in the tree within a couple of seconds. A symlink is shown as a link; the tree does not
-  follow it. One folder listing holds at most 100,000 entries. The section header has an x
-  (disconnect) and a right-click menu with **Forget SSH Target…**.
-- **Files.** Open, edit, save, save as and reload work with the usual changed-on-disk rules. A
-  save is a compare-and-swap on the server: it writes a temporary file and renames it, keeps the
-  file's mode (setuid/setgid dropped) and, if another program changed the file, asks before
-  replacing only the version you were shown. Binary and non-UTF-8 files open read-only; files over
-  16 MiB, FIFOs and devices are refused with a message.
-- **Terminals and `/run`.** A terminal started while an SSH place is active (or from its section)
-  runs on the server, in that place's folder, with your login shell there. One started in the
-  local place runs here. Closing a tab ends that program's process group on the server.
-- **Search and go to file.** Project search runs in the place that was active when it started
-  and streams its hits (a new query or `esc` cancels the old one); each result opens in its own
-  place. Go to file lists that place's files. Path completion of typed paths reads the active
-  place.
-- **Git.** Branch, ahead/behind, the gutter and blame come from the server's `git`. Without `git`
-  on the server one notice says so and everything else keeps working.
+A server or jump host that asks for input vr-ide does not answer (a one-time code, an unknown
+prompt, a jump-host password) is refused. For a jump host set in `~/.ssh/config` the Details text
+says that vr-ide answers only the saved host's own prompts: sign in once from a terminal to trust
+the jump host's key, and use a key or agent for it.
 
-## Status and a dropped connection
+## Terminals
 
-The status row shows the state of the **active** place when it is an SSH place: `SSH: host`
-(`SSH: root@host` for root). With the local place active it shows nothing about SSH. Each place
-has its own link, so a drop affects only that place's tabs and section; the local workspace and
-the other servers keep working. The states:
+A terminal on a saved connection opens from the connection's explorer menu (**New Terminal**) or
+with `ctrl+n` in one of its SSH tabs; panel terminals are always local. An SSH tab is a tab in the
+editor tab strip and starts full screen. A connection holds at most 16 tabs.
 
-| Status | Meaning |
-|---|---|
-| `SSH: host` | connected |
-| `SSH: host — not responding` | no sign of the server for 15 s |
-| `SSH: host — disconnected, reconnecting (n)` | the link dropped; vr-ide retries |
-| `SSH: host — login needed` | ssh needs a new login before it can reconnect |
-| `SSH: host — failed` | the tries are used up, or the failure cannot be retried |
-| `SSH: host — closed` | the place was closed |
+In an SSH tab every key goes to the server program except the `[terminal]` keys: `ctrl+n` opens
+another SSH tab on the same connection, `ctrl+w` closes that tab only (the connection stays),
+``ctrl+` `` shows or hides the local panel, `f1` opens the command window and runs commands on that
+connection, `f11` toggles full screen. See [keymap.md](keymap.md#terminal). To leave an SSH tab:
+`f11` (out of full screen), then `f1` and Explorer: Focus, Next Tab or Focus Editor, or click the
+explorer or another tab. Closing the last tab leaves the connection open; Disconnect is in its
+explorer menu.
 
-When the link drops, tabs and unsaved text stay and can be edited; a save says it was not
-written and the tab stays modified. Terminal tabs keep their last screen with "ended:
-connection lost — Enter to restart" (Enter before the link is back says "not connected"; press it
-again once the link is back). vr-ide reconnects on its own with waits of 1, 2, 4, 8, 16, 30, 60,
-60, 60, 60 seconds (10 tries). If ssh needs a new login, the login tab opens once. After the last
-try the status says "failed"; **SSH: Retry Connection** (`remote.retry`, not in the command palette; Enter on the section header does the same) runs one more cycle for the active SSH place, or the window's only one. With several places and
-none active, a notice asks you to focus a file, terminal or section of the one you mean. A
-section that shows "disconnected" ("Enter reconnects") is connected again with Enter on its
+## Disconnect
+
+Open the row's menu and choose **Disconnect**. Its tabs close, then the helper, then the
+connection; the row returns to `○`. A dialog asks first only when a file of the connection has
+unsaved changes or one of its tabs runs a program other than the shell; it starts on Cancel.
+Reloading or quitting with live connections asks the same way and disconnects all of them.
+
+## Remove
+
+**Remove…** in the row's menu deletes the entry and its stored secret, and cleans up the helper
+folder on the server. A connected entry also lists its unsaved files and running programs; the
+dialog starts on Cancel. vr-ide never touches `~/.ssh`.
+
+## Secret store
+
+A password or key passphrase you type in the form can be kept so that connecting needs no
+typing. vr-ide never writes it to a file and never shows it.
+
+- **Secret Service** (GNOME Keyring, KWallet, through D-Bus): the form says `Kept in the system
+  keyring.` This needs `libdbus-1-3`, which the package depends on.
+- **Kernel keyring** (no Secret Service, but a login-session keyring): the secret is kept until
+  you log out, then asked once.
+- **In memory** (neither): the secret is kept until vr-ide closes, then asked once.
+- With no store at all, Save with a secret is refused; the Default sign-in method (agent, keys)
+  still works.
+
+When the secret is gone (reboot, a new run), a user-started connect asks once and then connects.
+When the keyring is locked, vr-ide waits up to 30 seconds for you to unlock it; then a
+user-started connect asks once, and an automatic one stops with `! keyring locked · Retry`.
+
+## After a restart
+
+The connection rows come back from the saved list, all `○`, and the folders you had expanded are
+remembered. Nothing connects and no secret is read until you click a row; no SSH tab is replayed.
+With saved connections and no open folder, the explorer is shown with the cursor on the SSH
 header.
-
-When the connection is back, every open file of that place is re-checked: unmodified files that
-changed are reloaded, modified ones are flagged `[changed on server]` or `[deleted on server]`
-(the save question follows), and one notice lists them. Explorer and git refresh. Enter in an
-ended terminal tab starts a new login shell in the same folder. A save whose reply was lost in the drop is written
-exactly once.
-
-Terminals do not survive a drop: the helper ends their processes 60 seconds after it
-sees the drop (stdin closed, or 30 s without a frame), so nothing of the window stays on the
-server.
-
-The reconnect stops and sends nothing when it reaches another server than the first connect
-(install id or user id differs) or when a workspace folder is now a different directory. A
-dialog explains it ("Not the Same Server", "Not the Same Folder"); your tabs and unsaved text stay
-and **Disconnect** closes that SSH place.
-
-## Disconnect and close
-
-An SSH place is closed by `remote.disconnect` (**SSH: Disconnect**, for the active SSH place or
-the window's only one), the x of its section header, or closing its `SSH: <host>` tab. One
-question names what of that place would be lost, for example "2 remote terminals" and
-unsaved files ("Discard keeps a copy in the recovery folder"); with nothing to lose nothing is
-asked. After you confirm, that place's files and terminals close, its server
-processes end, its helper exits, the ssh connection vr-ide made for it is closed (`ssh -O exit`,
-its control socket is removed), its login ssh ends and its section goes. The local workspace and
-every other server are untouched. A connection on your own `ControlPath` is never closed with
-`-O exit`; only vr-ide's own login process ends. Closing the window ends every place the same
-way, with one question that counts all of them. A project replace in progress must end first.
-
-## Forget an SSH target
-
-**SSH: Forget Target…** (`remote.forget`, not in the command palette: use the right-click menu of an
-`SSH: <target>` section header) removes everything vr-ide keeps for that target, so the IDE no
-longer offers it. One question names what goes, with **Cancel** selected:
-
-- the SSH place and its section; a connected place is disconnected first, and its terminals
-  and open files close (unsaved changes are not kept, the question names them);
-- its entry in the saved session (written at once) and its rows in `remote-recent`;
-- the recovery copies of its unsaved server files that the question lists (count and names).
-  The saved session keeps the server's host name and helper install id once the place has
-  connected, so the copies are found even before it connects again. An entry saved before vr-ide
-  kept them has neither: the question and a notice then say its copies cannot be matched and are
-  kept; connect to it, then Forget it again to delete them;
-- its control socket folder under `<state>/cm/` (vr-ide's own master only);
-- when it is connected, the helper vr-ide installed on the server, removed over the existing
-  connection after the helper ended and before the connection closes: in each version folder of
-  `remote.install_dir` (named `<version>-<12 hex digits>`) the `vr-server` file, its `log` and
-  rotated `log.*`, then the version folder if it is empty. The server's `install-id` file (its
-  identity marker, not a credential) and the temp file of an upload in progress stay, so other
-  vr-ide windows or machines on that account still recognise the server; the install folder goes
-  only when nothing else is left in it. When a `vr-server` still runs there (another vr-ide, or
-  this place's helper still shutting down; looked for three times, a second apart), nothing is
-  removed and a notice says it was left in place. An install folder that is unsafe (a link, not
-  yours, writable by group or others, or under a home folder others can write) is refused and
-  nothing is removed; when a file cannot be removed, a notice says the helper stays. When the
-  place is not connected, a notice says the helper stays on the server.
-
-vr-ide never touches `~/.ssh` (keys, `known_hosts`, `config`) or your own ControlPath master, and
-keeps no passwords; the question says so. Another SSH place on the same server (the same helper)
-keeps that server's helper and recovery copies, and other places and windows are untouched.
-Connecting again later is a new connect: a typed target or a `Host` of `~/.ssh/config`.
-
-### A saved target without a section
-
-`/remote forget [host]`, typed in the command window, reaches a target that has no section in
-the window, for example one you connected to with `/remote` earlier. With no word the list shows every target that
-`remote-recent` saves, once (`ssh://bob@H` and `bob@h` are one
-target), and says how many entries it has. Enter asks one question with **Cancel**
-selected that names this window's entries of that target; **Forget** removes every entry of that
-target from this window's list and from its file, also one another window wrote since this
-window read them (each file rewritten atomically, only when it held one). Nothing else changes:
-`~/.ssh`, recovery copies and the helper on a server stay. A typed target goes through the same
-target check as `/remote` ("SSH: not a valid target"). Typed text that is no saved target is the
-first row ("nothing is saved for it", or not a valid target), so Enter says so and asks nothing;
-saved targets that only contain the text (`web10` for `web1`) stay below it, reached with Down. A
-target that has an open section in the window gets the full question above instead. The lists of
-another vr-ide window are its own and are read again from the files when it next records a
-target.
-
-In the `/remote` list, a typed start of `forget` (`/remote fo`) lists the word `forget` first, so
-Enter puts `/remote forget ` in the input; when the typed text is itself a host of a recent remote workspace, that host stays first and the word comes last. A host literally
-named `forget` is listed as `ssh://forget` and opens with Enter; typed, it is `/remote ssh://forget`.
-
-## Session restore
-
-`vr-ide --session` brings back each SSH place of the window as a **disconnected** section
-`SSH: <target>` with its saved server folders, and starts nothing: no ssh, no login, no terminal.
-Press Enter on the section header to connect; the usual login tab opens, the saved folders open
-once it succeeds, then the `SSH: <host>` tab. vr-ide never connects on its own at start. A saved
-folder that no longer exists on the server shows as `name (missing)` and is never created; the
-others open (all missing: the server tab starts in the server's home folder).
-
-The session file keeps one `[[ssh]]` entry per SSH place (at most 8):
-
-```toml
-[[ssh]]
-target = "bob@devbox"
-folders = ["/home/bob/p"]
-expanded = ["/home/bob/p/src"]
-```
-
-Server paths live only in these entries, never as a local folder, tab, terminal folder,
-recent file or recent workspace; server file tabs and server terminals are not kept. A
-session written by an older vr-ide with a `[remote]` section is read once as one such entry and
-that section is not written again. The recent remote list for the host picker is a separate file,
-`remote-recent` in the vr-ide state folder (a 0600 file, newest first, at most 20 entries).
-Unsaved text of a server file is kept in the recovery folder under a name that marks the host.
-
-## Settings
-
-In `~/.config/vr-ide/settings.toml`, table `[remote]` (a change applies to the next connect):
-
-```toml
-[remote]
-install_dir = "~/.vr-ide-server"   # where the helper goes on the server
-helper_download = true              # may an app without a local helper download it?
-```
-
-- `remote.install_dir`: `~/<folder>` or an absolute path made of letters, digits and `. _ / -`,
-  not `.`/`..` parts, and not in or below `/tmp`, `/var/tmp`, `/dev/shm` or `/run/user`. A bad
-  value refuses to connect and starts nothing; there is no fallback folder. Use it when the home
-  folder is `noexec` or read-only.
-- `remote.helper_download`: when `false`, vr-ide never downloads the helper; with no local helper
-  file the connect fails with a message that says how to get it.
 
 ## The helper
 
@@ -297,7 +153,7 @@ over your ssh connection. It is the only thing installed on the server:
 - Nothing else: no service, no cron entry, no shell profile edit, no listening socket, nothing in
   `/tmp`, no sudo.
 - It runs only while you are connected: it ends when the connection ends.
-- To remove it, use **Forget SSH Target…** or delete the folder (`rm -r ~/.vr-ide-server`). The
+- To remove it, use **Remove…** on the connection or delete the folder (`rm -r ~/.vr-ide-server`). The
   next connect installs it again.
 
 The connect copies the helper only when the same version is not installed there or its checksum
@@ -342,56 +198,11 @@ An app that carries release hashes and has no local helper file (for example one
 `cargo install`) downloads the helper of its own version once, on first connect, from
 `https://github.com/mvanvu/vr-ide/releases/download/v<version>/vr-server-<triple>` using
 `curl` (HTTPS only, at most 5 redirects, TLS 1.2 or newer, a size cap and a time limit). The
-progress popup shows "Downloading the helper (n %)". The file is kept in the download cache only if
+connection row shows "Downloading the helper (n %)". The file is kept in the download cache only if
 its size and sha256 equal the compiled values; anything else is deleted and never uploaded. This
 download is the only network access of vr-ide itself. Without curl, or with downloads off or
 failing, the message names the ways to get the helper: install curl, enable
 `remote.helper_download`, or run `scripts/build-server.sh`.
-
-## Security notes
-
-- **Places, not a fence.** Every path carries its place and only the file access of that place
-  accepts it: a server path cannot be handed to the local disk, nor the other way round, even
-  when the same path exists in both. The document code refuses to touch a server file on this
-  disk, so a save of a server buffer cannot land locally. Remote-capable commands act on the
-  place of their object; local-only ones refuse while an SSH place is active. A source scan
-  requires every local file call to be marked as local, and guard tests run every command and
-  slash command in a window with a local folder and servers (with decoys of the same path in the
-  other place) and check that nothing leaked either way. The source scan, the mismatch trap
-  (which stops a path handed to the wrong place) and the sweep run in tests only; in the running
-  app the typed place APIs are what stop a wrong path. The earlier process-wide "fence" no
-  longer exists.
-- **Refuses elevated starts.** The helper never runs with raised privileges (real and effective
-  ids must match). It refuses to run as root (uid 0) unless vr-ide started it after your explicit
-  "Connect as root?" confirmation.
-- **What the helper can do.** Everything it does is done as your server user: it lists, reads
-  and writes files under the workspace folders you opened, runs terminals in
-  PTYs, searches, watches folders and runs `git`. It refuses paths outside those folders. It has
-  no listening socket and talks only over the ssh connection that started it. Bad data from the
-  server side (oversized frames, unknown frame kinds, paths outside the workspace) ends the
-  connection with one notice; file content, passwords and command lines never appear in notices or
-  logs.
-- **Your ssh.** vr-ide never reads, stores or logs login input. No credential leaves your machine
-  except through ssh itself. vr-ide never touches `~/.ssh`, also not when you forget a target.
-- **Local state.** No server path is stored as a local workspace path (see
-  [Session restore](#session-restore)). Each place has its own ssh connection; closing one never
-  closes another's, and your own `ControlPath` master is never closed by vr-ide.
-- **Names on screen.** A section header shows only the validated target, never text the server
-  sent.
-
-## Not available yet
-
-While an SSH place is the active one these say "<feature> is not available in an SSH workspace
-yet" (or the feature's own note); with the local place active they work as always:
-
-- replace in files and replace in a folder;
-- opening local folders, local workspace files, local recent files or recent workspaces, saving a
-  workspace file;
-- editing `settings.toml` and `keymap.toml`, and the key table;
-- reattaching a terminal after a drop (it restarts instead);
-- copying or moving between places;
-- trash on the server, automatic connect at `--session` start, a command-line `--ssh` option,
-  macOS or BSD servers, port forwarding.
 
 ## Releasing the helper (maintainers)
 

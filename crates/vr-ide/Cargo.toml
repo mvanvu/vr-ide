@@ -77,13 +77,15 @@ priority = "optional"
 # The window loads its X11 / Wayland libraries at run time (winit, softbuffer: dlopen), so
 # dpkg-shlibdeps ($auto) cannot see them; they are listed here by the sonames the binary opens.
 depends = "$auto, libx11-6, libx11-xcb1, libxcursor1, libxi6, libxkbcommon0, libxkbcommon-x11-0, libwayland-client0"
-# Git panel, SSH / remote workspace and the link opener (xdg-open) run these
+# Git panel, SSH connections and the link opener (xdg-open) run these
 # programs; the window prefers DejaVu Sans Mono.
 recommends = "git, openssh-client, fonts-dejavu-core, xdg-utils"
+# Packaging note: the SSH secret store reaches the Secret Service through libdbus (a C library,
+# SEC-S2-29); dpkg-shlibdeps adds libdbus-1-3 to $auto from the binary, so no entry is needed here.
 extended-description = """\
 A lightweight, non-modal IDE written in Rust: a tabbed editor next to a file \
 explorer, find and replace, project search, a command palette, an integrated \
-terminal, Git and SSH remote workspaces. It opens its own window on \
+terminal, Git and SSH connections. It opens its own window on \
 X11 or Wayland and runs in the terminal otherwise (vr-ide --tui).
 .
 The package adds an apt source for the project's signed release repository, \
