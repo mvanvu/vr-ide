@@ -607,6 +607,7 @@ pub(crate) fn session_bus_check(
     }
     let user_bus = getenv("XDG_RUNTIME_DIR")
         .filter(|dir| !dir.is_empty())
+        // place: local-state (vr-ide own state and /proc, never a server path)
         .and_then(|dir| std::fs::symlink_metadata(std::path::Path::new(&dir).join("bus")).ok())
         .is_some_and(|meta| meta.uid() == uid && meta.file_type().is_socket());
     if user_bus {
@@ -809,6 +810,7 @@ pub(crate) enum RingChoice {
 pub(crate) fn choose_ring() -> RingChoice {
     let uid = rustix::process::getuid().as_raw();
     if let Ok(ring) = KeyRing::from_special_id(KeyRingIdentifier::Session, false)
+        // place: local-state (vr-ide own state and /proc, never a server path)
         && let Ok(meta) = ring.metadata()
         && !is_user_session_ring(meta.get_description(), uid)
     {
