@@ -34,10 +34,11 @@ known hosts apply as in a terminal. This page is the full description; the short
 ## Add or edit a connection
 
 Click `+` on the SSH header (or press `enter` on the header or on `+ Add connection`). The form
-asks for a name, host, port, user, the sign-in method (Default, password or key file; a new connection starts on Default, which uses your own ssh keys and agent), the key
-file when you pick one, an optional jump host and the start folder. Example values: host
-`host.example` or `192.0.2.10`, key file `/home/user/.ssh/id_example`, start folder
-`/home/user/project-a`.
+asks for a name, host, port, user, the sign-in method (Default, password or key file), the
+key file when you pick one and the start folder. A new connection starts on Default, which uses
+your own ssh keys and agent. A jump host is not a form field: it comes from `ProxyJump` in your
+`~/.ssh/config`. Example values: host `host.example` or `192.0.2.10`, key file
+`/home/user/.ssh/id_example`, start folder `/home/user/project-a`.
 
 - **Save** stores the entry; the row `○ name` appears sorted by name.
 - **Test connection** tries the connection and shows one result line. It saves nothing except a
@@ -54,9 +55,9 @@ file when you pick one, an optional jump host and the start folder. Example valu
 Click the row (or `enter`, then Connect). The row shows `◌ connecting…` and the secret is read
 silently from the [secret store](#secret-store). The SSH tab opens full screen only once the
 connection is up: the row goes through `◌ starting helper…` and turns `●`, and the server folder
-fills the tree. A failed attempt opens no tab; the row shows the problem as a status line. Connect, Retry and Test
-connection are the only things that start a login; vr-ide never retries a failed sign-in by
-itself.
+fills the tree. A failed attempt opens no tab; the row shows the problem as a status line.
+Connect, Retry and Test connection are the only things that start a login; vr-ide never retries a
+failed sign-in by itself.
 
 Up to 16 connections can be open in one window. The 17th is refused with a notice and the row
 stays `○`.
@@ -87,8 +88,9 @@ gives up the row shows `! offline · Retry`. An automatic reconnect that meets a
 a locked keyring or an unknown host key stops at once and shows the matching status line.
 
 A server or jump host that asks for input vr-ide does not answer (a one-time code, an unknown
-prompt, a jump-host password) is refused. For a jump host the Details text says that vr-ide answers only the
-saved host's own prompts: use a key or agent for the jump host, or sign in from a terminal.
+prompt, a jump-host password) is refused. For a jump host set in `~/.ssh/config` the Details text
+says that vr-ide answers only the saved host's own prompts: sign in once from a terminal to trust
+the jump host's key, and use a key or agent for it.
 
 ## Terminals
 
