@@ -1376,3 +1376,960 @@ fn palette_hides_every_ssh_command_but_they_stay_registered() {
         );
     }
 }
+
+/// S2-12: the SSH dialog widgets — secret input (SEC-S2-8), secret prompt, guarded and timed
+/// confirm (SEC-S2-17, D-SSH2-4) and the form dialog (UI spec S3).
+mod widgets {
+    use std::path::Path;
+    use std::time::{Duration, Instant};
+
+    use crossterm::event::{
+        KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+    };
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+    use ratatui::layout::Position;
+
+    use crate::app_tests::test_app;
+    use crate::commands::dialog::DialogAction;
+    use crate::i18n::Lang;
+    use crate::ssh_conn::secret_store::MAX_SECRET_LEN;
+    use crate::theme::Theme;
+    use crate::ui::dialog::{
+        ConfirmDialog, DialogWidget, FormDialog, FormEvent, FormField, FormFocus, FormLine,
+        Outcome, PromptDialog, SECRET_MASK, SecretInput, SecretKey, Tone,
+    };
+
+    const CANARY: &str = "CANARY-PW-s2-12";
+    const GUARD: Duration = Duration::from_millis(500);
+    const TIMEOUT: Duration = Duration::from_secs(120);
+
+    fn key(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    fn ctrl(c: char) -> KeyEvent {
+        KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL)
+    }
+
+    fn held_enter() -> KeyEvent {
+        let mut k = key(KeyCode::Enter);
+        k.kind = KeyEventKind::Repeat;
+        k
+    }
+
+    fn click(x: u16, y: u16) -> MouseEvent {
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: x,
+            row: y,
+            modifiers: KeyModifiers::NONE,
+        }
+    }
+
+    fn ms(t0: Instant, n: u64) -> Instant {
+        t0 + Duration::from_millis(n)
+    }
+
+    fn type_secret(s: &mut SecretInput, text: &str) {
+        for c in text.chars() {
+            assert_eq!(s.handle_key(&key(KeyCode::Char(c))), SecretKey::Edited);
+        }
+    }
+
+    /// The typed value, moved out of the field.
+    fn value(s: &mut SecretInput) -> String {
+        s.take()
+            .map(|v| String::from_utf8(v.expose().to_vec()).unwrap())
+            .unwrap_or_default()
+    }
+
+    fn rows(t: &Terminal<TestBackend>) -> Vec<String> {
+        let b = t.backend().buffer();
+        (0..b.area.height)
+            .map(|y| (0..b.area.width).map(|x| b[(x, y)].symbol()).collect())
+            .collect()
+    }
+
+    /// Cell coordinates of the first `needle` on screen.
+    fn find(t: &Terminal<TestBackend>, needle: &str) -> Option<(u16, u16)> {
+        rows(t).iter().enumerate().find_map(|(y, r)| {
+            let at = r.find(needle)?;
+            Some((r[..at].chars().count() as u16, y as u16))
+        })
+    }
+
+    fn draw_widget(w: &mut DialogWidget, cols: u16, h: u16, now: Instant) -> Terminal<TestBackend> {
+        let mut t = Terminal::new(TestBackend::new(cols, h)).unwrap();
+        t.draw(|f| w.render_at(f, f.area(), &Theme::dark(), Lang::En, now))
+            .unwrap();
+        t
+    }
+
+    fn draw_form(f: &mut FormDialog, cols: u16, h: u16) -> Terminal<TestBackend> {
+        let mut t = Terminal::new(TestBackend::new(cols, h)).unwrap();
+        t.draw(|fr| f.render(fr, fr.area(), &Theme::dark()))
+            .unwrap();
+        t
+    }
+
+    fn cursor(t: &Terminal<TestBackend>) -> Position {
+        t.backend().cursor_position()
+    }
+
+    fn host_key(t0: Instant) -> ConfirmDialog {
+        ConfirmDialog::new(
+            "Unknown Host Key",
+            "First connection to web-prod: host.example, port 22. Check that the server's \
+             fingerprint is:\n\nED25519 SHA256:Xk3fV0mQ0c3m5kq1Y7m3Gq6S2V0d8b1Y5H4kR9wQe2A",
+            &["Accept", "Cancel"],
+        )
+        .starting_on(1)
+        .guarded(0, GUARD, t0)
+        .timing_out(TIMEOUT, Outcome::Cancelled, t0)
+    }
+
+    /// The S3-a add form: Password chosen, the key-file rows hidden.
+    fn s3_form() -> FormDialog {
+        let fields = vec![
+            FormField::text("Name", "", "same as host"),
+            FormField::text("Host", "", ""),
+            FormField::number("Port", "22", 6),
+            FormField::text("User", "", "from ssh config"),
+            FormField::radio("Sign in", &["Default", "Password", "Key file"], 1),
+            FormField::secret("Password", false, "", "saved (type to replace)"),
+            FormField::text("Key file", "", "~/.ssh/id_ed25519"),
+            FormField::secret("Passphrase", false, "none", "saved (type to replace)"),
+            FormField::text("Start folder", "", "home folder"),
+        ];
+        let mut f = FormDialog::new(
+            "Add SSH Connection",
+            fields,
+            &["Test connection", "Save", "Cancel"],
+            1,
+        );
+        f.fields[6].hidden = true;
+        f.fields[7].hidden = true;
+        f.left_buttons = 1;
+        f.footer = vec![FormLine::new("Kept in the system keyring.", Tone::Dim)];
+        f.keys_hint = "Tab: next field · Enter: Save · Esc: Cancel".into();
+        f
+    }
+
+    // ---- SecretInput and the secret prompt (SEC-S2-8) -------------------------------------
+
+    #[test]
+    fn secret_mask_hides_the_length() {
+        let t0 = Instant::now();
+        let long: String = CANARY.chars().cycle().take(400).collect();
+        for (cols, h) in [(80, 24), (40, 12)] {
+            let mut seen = None;
+            for n in [1, 3, 40, 400] {
+                let mut w = DialogWidget::Prompt(PromptDialog::secret(
+                    "Password for web-prod",
+                    "Password for deploy@host.example.",
+                ));
+                for c in long.chars().take(n) {
+                    w.handle_key(&key(KeyCode::Char(c)));
+                }
+                let t = draw_widget(&mut w, cols, h, t0);
+                let screen = rows(&t).join("\n");
+                assert_eq!(screen.matches(SECRET_MASK).count(), 1, "{screen}");
+                assert!(!screen.contains("CANARY"), "{screen}");
+                let (mx, my) = find(&t, SECRET_MASK).unwrap();
+                assert_eq!(
+                    cursor(&t),
+                    Position::new(mx + 8, my),
+                    "still cursor after the mask"
+                );
+                let drawn = (t.backend().buffer().clone(), cursor(&t));
+                match &seen {
+                    None => seen = Some(drawn),
+                    Some(first) => assert!(*first == drawn, "{n} chars draw other cells"),
+                }
+            }
+        }
+        // Empty: no mask, the cursor at the first cell of the input.
+        let mut w = DialogWidget::Prompt(PromptDialog::secret(
+            "Password for web-prod",
+            "Password for deploy@host.example.",
+        ));
+        let t = draw_widget(&mut w, 80, 24, t0);
+        assert!(find(&t, SECRET_MASK).is_none());
+        let (lx, ly) = find(&t, "Password for deploy").unwrap();
+        assert_eq!(
+            cursor(&t),
+            Position::new(lx, ly + 1),
+            "input row under the label"
+        );
+    }
+
+    #[test]
+    fn secret_keys_append_or_clear_only() {
+        let mut s = SecretInput::new();
+        type_secret(&mut s, "ab");
+        for k in [KeyCode::Left, KeyCode::Home, KeyCode::Right, KeyCode::End] {
+            assert_eq!(
+                s.handle_key(&key(k)),
+                SecretKey::Kept,
+                "{k:?} moves nothing"
+            );
+        }
+        type_secret(&mut s, "c");
+        assert_eq!(value(&mut s), "abc", "typing after Left/Home still appends");
+        assert!(s.is_empty(), "take empties the field");
+
+        type_secret(&mut s, "xyz");
+        assert_eq!(s.handle_key(&key(KeyCode::Backspace)), SecretKey::Edited);
+        assert!(s.is_empty(), "Backspace clears the whole value");
+        assert_eq!(s.handle_key(&key(KeyCode::Backspace)), SecretKey::Kept);
+        type_secret(&mut s, "xyz");
+        s.handle_key(&key(KeyCode::Home));
+        assert_eq!(s.handle_key(&key(KeyCode::Delete)), SecretKey::Edited);
+        assert!(s.is_empty(), "Delete clears the whole value");
+
+        // No undo: ctrl+z (or any other chord) is not the field's and brings nothing back.
+        type_secret(&mut s, "pq");
+        s.handle_key(&key(KeyCode::Backspace));
+        assert_eq!(s.handle_key(&ctrl('z')), SecretKey::NotMine);
+        assert!(s.is_empty());
+        type_secret(&mut s, "pq");
+        assert_eq!(value(&mut s), "pq");
+
+        // Paste appends without control characters.
+        assert!(s.insert_str("ab\ncd\r\t"));
+        assert!(!s.insert_str("\n"));
+        assert_eq!(value(&mut s), "abcd");
+    }
+
+    #[test]
+    fn secret_copy_and_cut_are_refused_and_the_clipboard_untouched() {
+        let mut s = SecretInput::new();
+        type_secret(&mut s, CANARY);
+        for k in [
+            ctrl('c'),
+            ctrl('x'),
+            KeyEvent::new(
+                KeyCode::Char('C'),
+                KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+            ),
+        ] {
+            assert_eq!(s.handle_key(&k), SecretKey::CopyRefused, "{k:?}");
+        }
+        assert_eq!(value(&mut s), CANARY, "the value stays");
+
+        // Through the app: the open secret prompt takes the keys; the clipboard stays empty.
+        let (mut app, clip) = test_app(Path::new("/p"));
+        app.open_dialog(
+            DialogWidget::Prompt(PromptDialog::secret("Password for web-prod", "Password")),
+            DialogAction::GotoLine,
+        );
+        for c in CANARY.chars() {
+            app.handle_key(key(KeyCode::Char(c)));
+        }
+        app.handle_key(ctrl('c'));
+        app.handle_key(ctrl('x'));
+        assert_eq!(
+            clip.contents(),
+            None,
+            "copy / cut never reach the clipboard"
+        );
+        let d = app.dialog.as_mut().expect("the prompt stays open");
+        assert!(
+            d.widget.take_copy_refused(),
+            "the owner learns the copy was refused"
+        );
+        assert!(!d.widget.take_copy_refused(), "once");
+        let DialogWidget::Prompt(p) = &mut d.widget else {
+            unreachable!()
+        };
+        let v = p.take_secret().unwrap();
+        assert_eq!(v.expose(), CANARY.as_bytes());
+    }
+
+    #[test]
+    fn secret_never_leaves_through_debug_clone_or_outcome() {
+        let mut s = SecretInput::new();
+        type_secret(&mut s, CANARY);
+        assert_eq!(format!("{s:?}"), "SecretInput(***)");
+        let mut copy = s.clone();
+        assert!(
+            copy.is_empty() && copy.take().is_none(),
+            "a clone holds no value"
+        );
+
+        let mut p = PromptDialog::secret("Password for web-prod", "Password");
+        assert_eq!(p.handle_key(&key(KeyCode::Char('x'))), Outcome::Pending);
+        p.handle_key(&key(KeyCode::Backspace));
+        for c in CANARY.chars() {
+            p.handle_key(&key(KeyCode::Char(c)));
+        }
+        let mut w = DialogWidget::Prompt(p);
+        w.handle_paste("-tail");
+        let out = w.handle_key(&key(KeyCode::Enter));
+        assert_eq!(
+            out,
+            Outcome::SubmittedSecret,
+            "the value never travels in the outcome"
+        );
+        assert_eq!(w.handle_key(&held_enter()), Outcome::Pending);
+        let cloned = w.clone();
+        for text in [format!("{w:?}"), format!("{cloned:?}"), format!("{out:?}")] {
+            assert!(!text.contains("CANARY") && !text.contains("tail"), "{text}");
+        }
+        let DialogWidget::Prompt(mut c) = cloned else {
+            unreachable!()
+        };
+        assert!(c.take_secret().is_none(), "a cloned dialog holds no value");
+        let DialogWidget::Prompt(p) = &mut w else {
+            unreachable!()
+        };
+        let v = p.take_secret().unwrap();
+        assert_eq!(v.expose(), format!("{CANARY}-tail").as_bytes());
+        assert_eq!(format!("{v:?}"), "Secret(***)");
+        assert!(p.take_secret().is_none(), "moved out, not copied");
+        assert_eq!(w.handle_key(&key(KeyCode::Esc)), Outcome::Cancelled);
+
+        let mut f = s3_form();
+        f.set_focus(FormFocus::Field(5));
+        f.handle_paste(CANARY);
+        assert!(!format!("{f:?}").contains("CANARY"));
+        assert_eq!(f.take_secret(5).unwrap().expose(), CANARY.as_bytes());
+        f.handle_paste(CANARY);
+        f.clear_secrets();
+        assert!(
+            f.secret(5).unwrap().is_empty(),
+            "clear wipes the typed value"
+        );
+    }
+
+    #[test]
+    fn secret_buffer_is_never_reallocated() {
+        let mut s = SecretInput::new();
+        let at = s.buffer_ptr();
+        // 3-byte characters up to the cap, then single bytes to fill it exactly.
+        for _ in 0..MAX_SECRET_LEN / 3 {
+            assert_eq!(s.handle_key(&key(KeyCode::Char('ệ'))), SecretKey::Edited);
+        }
+        for _ in 0..MAX_SECRET_LEN % 3 {
+            assert_eq!(s.handle_key(&key(KeyCode::Char('a'))), SecretKey::Edited);
+        }
+        assert_eq!(
+            s.handle_key(&key(KeyCode::Char('a'))),
+            SecretKey::Kept,
+            "full"
+        );
+        assert!(!s.insert_str("a"), "full");
+        assert_eq!(s.buffer_ptr(), at, "typing never moved the buffer");
+        let v = s.take().unwrap();
+        assert_eq!(
+            (v.len(), v.expose().as_ptr()),
+            (MAX_SECRET_LEN, at),
+            "moved, not copied"
+        );
+
+        let big = "b".repeat(MAX_SECRET_LEN + 1);
+        assert!(!s.insert_str(&big), "a paste over the cap adds nothing");
+        assert!(s.is_empty());
+    }
+
+    #[test]
+    fn secret_saved_mark_and_replace() {
+        let mut s = SecretInput::saved();
+        assert!(s.is_saved() && s.is_empty());
+        type_secret(&mut s, "x");
+        assert!(
+            !s.is_saved(),
+            "the first typed character starts a new value"
+        );
+        assert_eq!(value(&mut s), "x");
+
+        let mut s = SecretInput::saved();
+        assert_eq!(s.handle_key(&key(KeyCode::Backspace)), SecretKey::Edited);
+        assert!(
+            !s.is_saved() && s.is_empty(),
+            "Backspace clears the saved mark"
+        );
+        s.set_saved(true);
+        assert!(s.is_saved(), "the binding put back shows it again");
+        s.set_saved(false);
+        type_secret(&mut s, "y");
+        s.set_saved(true);
+        assert!(!s.is_saved(), "a typed value is never covered by the mark");
+        assert_eq!(value(&mut s), "y");
+
+        // Drawn: mask + dim note inside the input, cursor still after the mask.
+        let mut f = s3_form();
+        f.fields[5] = FormField::secret("Password", true, "", "saved (type to replace)");
+        f.set_focus(FormFocus::Field(5));
+        let t = draw_form(&mut f, 80, 24);
+        let (x, y) = find(&t, "•••••••• saved (type to replace)").expect("saved mark");
+        assert_eq!(cursor(&t), Position::new(x + 8, y));
+        let note = t.backend().buffer()[(x + 9, y)].style();
+        assert_eq!(note.fg, Theme::dark().dim.fg, "the suffix is dim");
+    }
+
+    // ---- Guarded, timed confirm (SEC-S2-17, D-SSH2-4) -------------------------------------
+
+    #[test]
+    fn host_key_enter_on_the_default_cancels() {
+        let t0 = Instant::now();
+        let mut d = host_key(t0);
+        assert_eq!(d.selected, 1, "starts on Cancel");
+        assert_eq!(
+            d.handle_key_at(&key(KeyCode::Enter), ms(t0, 100)),
+            Outcome::Pending
+        );
+        assert_eq!(
+            d.handle_key_at(&key(KeyCode::Enter), ms(t0, 600)),
+            Outcome::Chosen(1)
+        );
+
+        // Even a dialog built to start on the guarded button never accepts by Enter there.
+        let mut d = ConfirmDialog::new("Unknown Host Key", "x", &["Accept", "Cancel"])
+            .starting_on(0)
+            .guarded(0, GUARD, t0);
+        assert_eq!(
+            d.handle_key_at(&key(KeyCode::Enter), ms(t0, 600)),
+            Outcome::Pending
+        );
+        // Esc and a click still answer Cancel / the clicked button after the guard.
+        assert_eq!(
+            d.handle_key_at(&key(KeyCode::Esc), ms(t0, 700)),
+            Outcome::Cancelled
+        );
+    }
+
+    #[test]
+    fn host_key_guard_restarts_on_each_focus_move() {
+        let t0 = Instant::now();
+        let mut d = host_key(t0);
+        assert_eq!(
+            d.handle_key_at(&key(KeyCode::Left), ms(t0, 600)),
+            Outcome::Pending
+        );
+        assert_eq!(d.selected, 0, "Left reaches Accept");
+        for at in [700, 900, 1099] {
+            let out = d.handle_key_at(&key(KeyCode::Enter), ms(t0, at));
+            assert_eq!(
+                out,
+                Outcome::Pending,
+                "Enter {at} ms after open, inside the new guard"
+            );
+        }
+        assert_eq!(
+            d.handle_key_at(&key(KeyCode::Enter), ms(t0, 1100)),
+            Outcome::Chosen(0)
+        );
+
+        // Moving back to Cancel restarts it too; Right on the last button moves nothing.
+        let mut d = host_key(t0);
+        d.handle_key_at(&key(KeyCode::Left), ms(t0, 600));
+        d.handle_key_at(&key(KeyCode::Right), ms(t0, 1100));
+        assert_eq!(d.selected, 1);
+        assert_eq!(
+            d.handle_key_at(&key(KeyCode::Esc), ms(t0, 1500)),
+            Outcome::Pending
+        );
+        d.handle_key_at(&key(KeyCode::Right), ms(t0, 1600));
+        assert_eq!(d.selected, 1, "arrows do not wrap to Accept");
+        assert_eq!(
+            d.handle_key_at(&key(KeyCode::Enter), ms(t0, 1601)),
+            Outcome::Chosen(1)
+        );
+
+        // Tab and Shift+Tab reach Accept as well, each with a new guard.
+        for k in [
+            key(KeyCode::Tab),
+            KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT),
+        ] {
+            let mut d = host_key(t0);
+            d.handle_key_at(&k, ms(t0, 600));
+            assert_eq!(d.selected, 0, "{k:?}");
+            assert_eq!(
+                d.handle_key_at(&key(KeyCode::Enter), ms(t0, 800)),
+                Outcome::Pending
+            );
+            assert_eq!(
+                d.handle_key_at(&key(KeyCode::Enter), ms(t0, 1100)),
+                Outcome::Chosen(0)
+            );
+        }
+    }
+
+    #[test]
+    fn host_key_input_in_the_guard_is_dropped() {
+        let t0 = Instant::now();
+        let mut d = host_key(t0);
+        // Typed inside the guard: dropped, not kept for later.
+        for k in [KeyCode::Left, KeyCode::Tab, KeyCode::Esc, KeyCode::Enter] {
+            assert_eq!(
+                d.handle_key_at(&key(k), ms(t0, 100)),
+                Outcome::Pending,
+                "{k:?}"
+            );
+        }
+        assert_eq!(d.selected, 1, "the Left typed in the guard moved nothing");
+        assert_eq!(
+            d.handle_key_at(&key(KeyCode::Enter), ms(t0, 600)),
+            Outcome::Chosen(1)
+        );
+
+        // A key handled late but typed inside the guard is judged by when it was typed.
+        let mut d = host_key(t0);
+        d.handle_key_at(&key(KeyCode::Left), ms(t0, 600));
+        assert_eq!(
+            d.handle_key_at(&key(KeyCode::Enter), ms(t0, 1000)),
+            Outcome::Pending
+        );
+        assert_eq!(d.selected, 0);
+        // Nothing queued: the next deliberate Enter after the guard is the first answer.
+        assert_eq!(
+            d.handle_key_at(&key(KeyCode::Enter), ms(t0, 1200)),
+            Outcome::Chosen(0)
+        );
+    }
+
+    #[test]
+    fn host_key_timeout_is_cancel_even_on_accept() {
+        let t0 = Instant::now();
+        let mut d = host_key(t0);
+        assert_eq!(
+            d.next_wake(t0),
+            Some(ms(t0, 500)),
+            "redraw when the guard ends"
+        );
+        d.handle_key_at(&key(KeyCode::Left), ms(t0, 600));
+        assert_eq!(d.next_wake(ms(t0, 600)), Some(ms(t0, 1100)));
+        assert_eq!(d.next_wake(ms(t0, 1100)), Some(t0 + TIMEOUT));
+        assert_eq!(
+            d.tick(t0 + TIMEOUT - Duration::from_millis(1)),
+            Outcome::Pending
+        );
+        assert_eq!(
+            d.tick(t0 + TIMEOUT),
+            Outcome::Cancelled,
+            "focus on Accept, still Cancel"
+        );
+        assert_eq!(d.tick(t0 + TIMEOUT * 2), Outcome::Pending, "answers once");
+
+        // A timeout configured as the guarded button still answers Cancel.
+        let mut d = ConfirmDialog::new("t", "m", &["Accept", "Cancel"])
+            .starting_on(1)
+            .guarded(0, GUARD, t0)
+            .timing_out(TIMEOUT, Outcome::Chosen(0), t0);
+        let mut w = DialogWidget::Confirm(d.clone());
+        assert_eq!(d.tick(t0 + TIMEOUT), Outcome::Cancelled);
+        assert_eq!(
+            w.tick(t0 + TIMEOUT),
+            Outcome::Cancelled,
+            "through the widget"
+        );
+    }
+
+    #[test]
+    fn host_key_click_and_held_enter() {
+        let t0 = Instant::now();
+        let mut w = DialogWidget::Confirm(host_key(t0));
+        draw_widget(&mut w, 80, 24, t0);
+        let DialogWidget::Confirm(d) = &mut w else {
+            unreachable!()
+        };
+        let accept = d.button_areas[0];
+        let at = click(accept.x + 1, accept.y);
+        assert_eq!(
+            d.handle_mouse_at(&at, ms(t0, 100)),
+            Outcome::Pending,
+            "click in the guard"
+        );
+        let wheel = MouseEvent {
+            kind: MouseEventKind::ScrollDown,
+            ..at
+        };
+        d.handle_mouse_at(&wheel, ms(t0, 100));
+        assert_eq!(d.scroll, 0, "the wheel is dropped too");
+        assert_eq!(
+            d.handle_mouse_at(&at, ms(t0, 600)),
+            Outcome::Chosen(0),
+            "click after it"
+        );
+
+        let mut d = host_key(t0);
+        d.handle_key_at(&key(KeyCode::Left), ms(t0, 600));
+        assert_eq!(
+            d.handle_key_at(&held_enter(), ms(t0, 1200)),
+            Outcome::Pending,
+            "held Enter"
+        );
+    }
+
+    #[test]
+    fn host_key_accept_is_dim_while_guarded() {
+        let t0 = Instant::now();
+        let theme = Theme::dark();
+        let fg_at = |w: &mut DialogWidget, now: Instant| {
+            let t = draw_widget(w, 80, 24, now);
+            let (x, y) = find(&t, "[Accept]").unwrap();
+            t.backend().buffer()[(x + 1, y)].style()
+        };
+        let mut w = DialogWidget::Confirm(host_key(t0));
+        assert_eq!(
+            fg_at(&mut w, ms(t0, 100)).fg,
+            theme.dim.fg,
+            "dim in the guard"
+        );
+        assert_eq!(
+            fg_at(&mut w, ms(t0, 600)).fg,
+            theme.button.fg,
+            "plain after it"
+        );
+        w.handle_key_at(&key(KeyCode::Left), ms(t0, 600));
+        let s = fg_at(&mut w, ms(t0, 700));
+        assert_eq!(s.fg, theme.dim.fg, "dim again after the focus move");
+        assert_eq!(s.bg, theme.button_selected.bg, "the focus still shows");
+        let s = fg_at(&mut w, ms(t0, 1100));
+        assert_eq!(
+            (s.fg, s.bg),
+            (theme.button_selected.fg, theme.button_selected.bg)
+        );
+    }
+
+    #[test]
+    fn unguarded_confirm_renders_and_answers_as_before() {
+        let d = ConfirmDialog::new(
+            "Quit",
+            "2 unsaved files",
+            &["Save all", "Discard", "Cancel"],
+        );
+        let mut a = DialogWidget::Confirm(d.clone());
+        let mut b = DialogWidget::Confirm(d.clone());
+        let mut ta = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        ta.draw(|f| a.render(f, f.area(), &Theme::dark(), Lang::En))
+            .unwrap();
+        let tb = draw_widget(&mut b, 80, 24, Instant::now() + Duration::from_secs(3600));
+        assert!(ta.backend().buffer() == tb.backend().buffer());
+        assert_eq!(a.tick(Instant::now() + TIMEOUT * 10), Outcome::Pending);
+        assert_eq!(a.next_wake(Instant::now()), None);
+        let mut d = d;
+        d.handle_key(&key(KeyCode::Left));
+        assert_eq!(d.selected, 2, "Left still wraps");
+        assert_eq!(
+            d.handle_key(&key(KeyCode::Enter)),
+            Outcome::Chosen(2),
+            "at once"
+        );
+    }
+
+    // ---- FormDialog (UI spec S3) ---------------------------------------------------------
+
+    #[test]
+    fn form_draws_the_s3_layout() {
+        for (cols, h) in [(80, 24), (160, 48)] {
+            let mut f = s3_form();
+            let t = draw_form(&mut f, cols, h);
+            let screen = rows(&t);
+            let all = screen.join("\n");
+            let (left, top) = find(&t, "┌").unwrap();
+            let right = screen[top as usize].chars().position(|c| c == '┐').unwrap() as u16;
+            assert_eq!(right - left + 1, 64, "inner 60 + borders + padding");
+            assert!(screen[top as usize].contains(" Add SSH Connection "));
+            let x0 = left + 2;
+            let (nx, ny) = find(&t, "›Name").unwrap();
+            assert_eq!(nx, x0 - 1, "focus mark in the padding cell");
+            assert_eq!(
+                cursor(&t),
+                Position::new(x0 + 14, ny),
+                "cursor in the Name input"
+            );
+            let (px, _) = find(&t, "same as host").unwrap();
+            assert_eq!(px, x0 + 14, "14-cell label column");
+            let input = t.backend().buffer()[(x0 + 14 + 40, ny)].style();
+            assert_eq!(input.bg, Theme::dark().input.bg, "46-cell input");
+            for row in [
+                "Host",
+                "Port          22",
+                "User          from ssh config",
+                "Sign in       ( ) Default  (•) Password  ( ) Key file",
+                "Password",
+                "Start folder  home folder",
+                "Kept in the system keyring.",
+                "Tab: next field · Enter: Save · Esc: Cancel",
+            ] {
+                assert!(all.contains(row), "{row:?}\n{all}");
+            }
+            assert!(
+                !all.contains("│ Key file") && !all.contains("Passphrase"),
+                "hidden rows"
+            );
+            let (bx, by) = find(&t, "[Test connection]").unwrap();
+            assert_eq!(bx, x0);
+            let (sx, sy) = find(&t, "[Save] [Cancel]").unwrap();
+            assert_eq!(
+                (sy, sx + 15),
+                (by, x0 + 60),
+                "right group ends at the inner edge"
+            );
+            assert_eq!(
+                screen[by as usize - 1].trim_matches(['│', ' ']),
+                "",
+                "blank above"
+            );
+            assert!(
+                screen[ny as usize - 1].trim_matches(['│', ' ']).is_empty(),
+                "blank under the title"
+            );
+        }
+    }
+
+    #[test]
+    fn form_tab_order_skips_hidden_rows_and_wraps() {
+        let mut f = s3_form();
+        let mut seen = vec![f.focus()];
+        for _ in 0..10 {
+            assert_eq!(f.handle_key(&key(KeyCode::Tab)), FormEvent::None);
+            seen.push(f.focus());
+        }
+        use FormFocus::{Button as B, Field as F};
+        assert_eq!(
+            seen,
+            [
+                F(0),
+                F(1),
+                F(2),
+                F(3),
+                F(4),
+                F(5),
+                F(8),
+                B(0),
+                B(1),
+                B(2),
+                F(0)
+            ]
+        );
+        f.handle_key(&KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT));
+        assert_eq!(f.focus(), B(2), "Shift+Tab wraps back");
+        f.set_focus(F(6));
+        assert_eq!(f.focus(), B(2), "a hidden field takes no focus");
+        // Key file chosen: its rows show, the password row goes.
+        f.fields[5].hidden = true;
+        f.fields[6].hidden = false;
+        f.fields[7].hidden = false;
+        f.set_focus(F(4));
+        let order: Vec<_> = (0..4)
+            .map(|_| {
+                f.handle_key(&key(KeyCode::Tab));
+                f.focus()
+            })
+            .collect();
+        assert_eq!(order, [F(6), F(7), F(8), B(0)]);
+        // A focused row that becomes hidden hands the focus to the first stop.
+        f.set_focus(F(7));
+        f.fields[7].hidden = true;
+        draw_form(&mut f, 80, 24);
+        assert_eq!(f.focus(), F(0));
+    }
+
+    #[test]
+    fn form_keys_and_buttons() {
+        let mut f = s3_form();
+        for c in "web".chars() {
+            assert_eq!(f.handle_key(&key(KeyCode::Char(c))), FormEvent::Changed(0));
+        }
+        assert_eq!(
+            f.handle_key(&key(KeyCode::Left)),
+            FormEvent::None,
+            "cursor move"
+        );
+        f.handle_key(&key(KeyCode::Char('-')));
+        assert_eq!(f.text(0), Some("we-b"), "Left moves a text cursor");
+        f.set_focus(FormFocus::Field(2));
+        assert_eq!(
+            f.handle_key(&key(KeyCode::Char('x'))),
+            FormEvent::None,
+            "digits only"
+        );
+        assert_eq!(
+            f.handle_key(&key(KeyCode::Char('2'))),
+            FormEvent::Changed(2)
+        );
+        assert_eq!(f.text(2), Some("222"));
+        f.set_focus(FormFocus::Field(4));
+        assert_eq!(f.handle_key(&key(KeyCode::Left)), FormEvent::Changed(4));
+        assert_eq!(f.chosen(4), Some(0));
+        assert_eq!(
+            f.handle_key(&key(KeyCode::Left)),
+            FormEvent::None,
+            "stops at the end"
+        );
+        assert_eq!(f.handle_key(&key(KeyCode::Right)), FormEvent::Changed(4));
+        f.set_focus(FormFocus::Field(5));
+        type_secret(f.secret_mut(5).unwrap(), "pw");
+        assert_eq!(f.handle_key(&key(KeyCode::Left)), FormEvent::None);
+        assert_eq!(f.handle_key(&ctrl('c')), FormEvent::CopyRefused);
+        assert_eq!(f.handle_key(&ctrl('x')), FormEvent::CopyRefused);
+        assert_eq!(
+            f.handle_key(&key(KeyCode::Char('d'))),
+            FormEvent::Changed(5)
+        );
+        // Enter: Save from a field, the focused button otherwise; a held Enter does nothing.
+        assert_eq!(f.handle_key(&key(KeyCode::Enter)), FormEvent::Pressed(1));
+        assert_eq!(f.handle_key(&held_enter()), FormEvent::None);
+        f.set_focus(FormFocus::Button(0));
+        assert_eq!(f.handle_key(&key(KeyCode::Enter)), FormEvent::Pressed(0));
+        f.disabled = vec![0];
+        assert_eq!(
+            f.handle_key(&key(KeyCode::Enter)),
+            FormEvent::None,
+            "dimmed button"
+        );
+        f.handle_key(&key(KeyCode::Right));
+        assert_eq!(f.focus(), FormFocus::Button(1));
+        f.handle_key(&key(KeyCode::Right));
+        f.handle_key(&key(KeyCode::Right));
+        assert_eq!(f.focus(), FormFocus::Button(2), "stops at the last button");
+        assert_eq!(f.handle_key(&key(KeyCode::Enter)), FormEvent::Pressed(2));
+        assert_eq!(f.handle_key(&key(KeyCode::Esc)), FormEvent::Cancelled);
+        assert_eq!(f.take_secret(5).unwrap().expose(), b"pwd");
+        // Paste: digits only into a number, appended to a secret.
+        f.set_focus(FormFocus::Field(2));
+        assert_eq!(f.handle_paste("2a2"), FormEvent::Changed(2));
+        assert_eq!(f.text(2), Some("22222"));
+        assert_eq!(f.handle_paste("ab"), FormEvent::None);
+        f.set_focus(FormFocus::Field(4));
+        assert_eq!(
+            f.handle_paste("x"),
+            FormEvent::None,
+            "a radio takes no paste"
+        );
+    }
+
+    #[test]
+    fn form_errors_mark_and_clear_on_edit() {
+        let mut f = s3_form();
+        let msg = "Host: ASCII without spaces or @ % $ ' \" ` ; / \\, not starting with -.";
+        f.fields[1].invalid = true;
+        f.fields[1].messages = vec![FormLine::new(msg, Tone::Error)];
+        f.fields[2].invalid = true;
+        f.fields[3].messages = vec![FormLine::new(
+            "The helper runs as root on this server.",
+            Tone::Warning,
+        )];
+        f.set_focus(FormFocus::Field(1));
+        let t = draw_form(&mut f, 80, 24);
+        let (hx, hy) = find(&t, "›Host !").expect("mark after the label");
+        let (mx, my) = find(&t, "Host: ASCII").unwrap();
+        assert_eq!((mx, my), (hx + 1 + 14, hy + 1), "message under the input");
+        assert!(find(&t, "\\, not starting").is_some(), "wrapped, not cut");
+        assert_eq!(
+            t.backend().buffer()[(mx, my)].style().fg,
+            Theme::dark().error.fg
+        );
+        assert!(find(&t, "Port !").is_some());
+        assert_eq!(
+            f.handle_key(&key(KeyCode::Char('h'))),
+            FormEvent::Changed(1)
+        );
+        assert!(
+            !f.fields[1].invalid && f.fields[1].messages.is_empty(),
+            "edit clears"
+        );
+        assert!(f.fields[2].invalid, "other fields keep their mark");
+        f.set_focus(FormFocus::Field(3));
+        f.handle_key(&key(KeyCode::Char('r')));
+        assert_eq!(
+            f.fields[3].messages.len(),
+            1,
+            "a warning stays for the owner"
+        );
+    }
+
+    #[test]
+    fn form_result_line_takes_up_to_two_rows() {
+        let mut f = s3_form();
+        let h0 = {
+            let t = draw_form(&mut f, 80, 24);
+            rows(&t).iter().filter(|r| r.contains('│')).count()
+        };
+        f.result = vec![
+            FormLine::new("✓ Connected as root to host.example.", Tone::Ok),
+            FormLine::new("  The helper runs as root on this server.", Tone::Warning),
+            FormLine::new("third line", Tone::Plain),
+        ];
+        f.disabled = vec![0];
+        let t = draw_form(&mut f, 80, 24);
+        let h1 = rows(&t).iter().filter(|r| r.contains('│')).count();
+        assert_eq!(h1, h0 + 1, "2 rows replace the blank one");
+        let (_, ry) = find(&t, "✓ Connected as root").unwrap();
+        let (_, wy) = find(&t, "The helper runs as root").unwrap();
+        let (bx, by) = find(&t, "[Test connection]").unwrap();
+        assert_eq!((wy, by), (ry + 1, ry + 2), "right above the buttons");
+        assert!(find(&t, "third line").is_none());
+        let dim = t.backend().buffer()[(bx + 1, by)].style();
+        assert_eq!(dim.fg, Theme::dark().dim.fg, "a disabled button is dim");
+    }
+
+    #[test]
+    fn form_scroll_keeps_the_focus_visible() {
+        let mut f = s3_form();
+        f.top = vec![FormLine::new(
+            "Connected now: changes apply at the next connect.",
+            Tone::Plain,
+        )];
+        for (focus, needle) in [
+            (FormFocus::Field(0), "›Name"),
+            (FormFocus::Field(8), "›Start folder"),
+            (FormFocus::Button(1), "Tab: next field"),
+            (FormFocus::Field(3), "›User"),
+            (FormFocus::Field(0), "Connected now"),
+        ] {
+            f.set_focus(focus);
+            let t = draw_form(&mut f, 80, 10);
+            assert!(
+                find(&t, needle).is_some(),
+                "{focus:?}: {needle}\n{}",
+                rows(&t).join("\n")
+            );
+            assert!(rows(&t).iter().filter(|r| r.contains('│')).count() <= 8);
+        }
+    }
+
+    #[test]
+    fn form_secret_mask_hides_the_length() {
+        let long: String = CANARY.chars().cycle().take(40).collect();
+        let mut seen = None;
+        for n in [3, 40] {
+            let mut f = s3_form();
+            f.set_focus(FormFocus::Field(5));
+            for c in long.chars().take(n) {
+                f.handle_key(&key(KeyCode::Char(c)));
+            }
+            let t = draw_form(&mut f, 80, 24);
+            let (x, y) = find(&t, SECRET_MASK).unwrap();
+            assert_eq!(cursor(&t), Position::new(x + 8, y));
+            assert!(!rows(&t).join("").contains("CAN"));
+            let drawn = (t.backend().buffer().clone(), cursor(&t));
+            match &seen {
+                None => seen = Some(drawn),
+                Some(first) => assert!(*first == drawn, "{n} chars draw other cells"),
+            }
+        }
+    }
+
+    #[test]
+    fn form_mouse_focuses_chooses_and_presses() {
+        let mut f = s3_form();
+        let t = draw_form(&mut f, 80, 24);
+        let (dx, dy) = find(&t, "( ) Default").unwrap();
+        assert_eq!(f.handle_mouse(&click(dx + 4, dy)), FormEvent::Changed(4));
+        assert_eq!((f.chosen(4), f.focus()), (Some(0), FormFocus::Field(4)));
+        let (hx, hy) = find(&t, "Host").unwrap();
+        assert_eq!(f.handle_mouse(&click(hx, hy)), FormEvent::None);
+        assert_eq!(f.focus(), FormFocus::Field(1));
+        let (sx, sy) = find(&t, "[Save]").unwrap();
+        assert_eq!(f.handle_mouse(&click(sx + 1, sy)), FormEvent::Pressed(1));
+        f.disabled = vec![0];
+        let (bx, by) = find(&t, "[Test connection]").unwrap();
+        assert_eq!(f.handle_mouse(&click(bx + 1, by)), FormEvent::None);
+        assert_eq!(f.handle_mouse(&click(0, 0)), FormEvent::None, "outside");
+    }
+}
