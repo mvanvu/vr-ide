@@ -5,8 +5,35 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
-use vr_ide::ssh_conn::askpass::{Asked, AskpassServer, ENV_SOCK, ENV_TOKEN, Prompt, Token};
-use vr_ide::ssh_conn::model::Secret;
+use vr_ide::ssh_conn::askpass::{
+    AskpassServer, ENV_SOCK, ENV_TOKEN, GHost, Prompt, PromptClass, Token,
+};
+use vr_ide::ssh_conn::model::{AuthKind, ConnId, SavedConnection, Secret};
+
+/// A saved password connection `u@h:22`, matching [`PROMPT`].
+fn entry() -> SavedConnection {
+    SavedConnection {
+        id: ConnId([1; 16]),
+        name: String::from("n"),
+        host: String::from("h"),
+        port: 22,
+        user: Some(String::from("u")),
+        auth: AuthKind::Password,
+        start_folder: None,
+        has_password: false,
+        has_passphrase: false,
+    }
+}
+
+/// The `ssh -G -N` names of [`entry`].
+fn g_host() -> GHost {
+    GHost {
+        user: String::from("u"),
+        hostname: String::from("h"),
+        host_key_alias: None,
+        port: 22,
+    }
+}
 
 const PROMPT: &str = "u@h's password: ";
 const WAIT: Duration = Duration::from_secs(20);
@@ -22,7 +49,7 @@ fn rig(master_pid: i32) -> Rig {
     std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
     let mut server = AskpassServer::start(dir.path()).unwrap();
     let token = Token::random().unwrap();
-    server.register(&token, master_pid, 3);
+    server.register(&token, master_pid, 3, &entry(), &g_host());
     Rig {
         _dir: dir,
         server,
@@ -85,10 +112,7 @@ fn a_granted_secret_is_printed_once_with_a_newline_and_nothing_else() {
     let pid = child.id();
     let p = next_prompt(&mut r.server, &mut child).expect("prompt");
     assert_eq!(p.attempt, 3);
-    match &p.asked {
-        Asked::Text(t) => assert_eq!(t.as_str(), PROMPT),
-        other => panic!("{other:?}"),
-    }
+    assert_eq!(p.class, PromptClass::Password);
     // The child is waiting for the reply: it is non-dumpable (the files under its /proc folder
     // belong to root and its environment cannot be read) and may not write a core file.
     if rustix::process::getuid().as_raw() != 0 {

@@ -1594,19 +1594,20 @@ impl FormDialog {
                 if self.focus == FormFocus::Field(i) {
                     buf.set_string(x0 - 1, y, "›", theme.popup);
                 }
-                // A valid label keeps the last cell of the column as the gap before the input.
-                // An invalid one may take that cell for " !"; the label text is cut with `…`
-                // to leave room for the mark, so the mark is drawn whatever the label length.
-                let (l, lw) = if f.invalid {
-                    let room = usize::from(label_w).saturating_sub(2);
+                // Every label keeps the last cell of the column as the gap before the input. An
+                // invalid one is cut with `…` to leave room for " !" before that gap, so the
+                // mark is drawn whatever the label length.
+                let lw = usize::from(label_w.saturating_sub(1));
+                let l = if f.invalid {
+                    let room = lw.saturating_sub(2);
                     let text = if room == 0 {
                         String::new()
                     } else {
                         crate::ui::explorer::fit(&f.label, room)
                     };
-                    (format!("{text} !"), usize::from(label_w))
+                    format!("{text} !")
                 } else {
-                    (f.label.clone(), usize::from(label_w.saturating_sub(1)))
+                    f.label.clone()
                 };
                 buf.set_stringn(x0, y, l, lw, theme.popup);
             };

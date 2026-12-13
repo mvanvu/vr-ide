@@ -29,12 +29,15 @@
 //! follow the [`Target`] rules, so what reaches ssh are only the words of a validated `Target`
 //! ([`target`]). An entry that fails at load is kept as it is and shown as an invalid entry.
 
+// place: local-state (vr-ide own state and /proc, never a server path)
 use std::fs::{File, Metadata, OpenOptions};
 use std::io::{self, Read, Write};
+// place: local-state (vr-ide own state and /proc, never a server path)
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+// place: local-state (vr-ide own state and /proc, never a server path)
 use rustix::fs::{FlockOperation, OFlags};
 use rustix::io::Errno;
 use serde::{Deserialize, Serialize};
@@ -289,6 +292,25 @@ pub fn check(
     validate(draft, Mode::Save { home }, Some((list, id))).map(drop)
 }
 
+/// The connection [`Store::save`] writes for `draft` as the entry `id`, read the same way: an
+/// empty port is 22, an empty user is ssh's choice, a key file `~/…` is expanded with `home`
+/// and an empty name is the host (without the ` (n)` suffix a taken name gets from the list).
+/// The draft's problems as [`check`] lists them, apart from a name another entry has.
+pub fn resolve(draft: &Draft, id: ConnId, home: &Path) -> Result<SavedConnection, Vec<Problem>> {
+    let valid = validate(draft, Mode::Save { home }, None)?;
+    Ok(SavedConnection {
+        id,
+        name: valid.name.unwrap_or_else(|| valid.host.clone()),
+        host: valid.host,
+        port: valid.port,
+        user: valid.user,
+        auth: valid.auth,
+        start_folder: valid.start_folder,
+        has_password: valid.has_password,
+        has_passphrase: valid.has_passphrase,
+    })
+}
+
 /// The store of one state folder.
 #[derive(Debug, Clone)]
 pub struct Store {
@@ -435,6 +457,7 @@ impl Store {
     /// [`Store::read`], running `between` after the first look at the file and before it is
     /// opened (the point a concurrent save can replace the file).
     fn read_with(&self, between: &dyn Fn()) -> Result<Option<(FileData, List)>, Refused> {
+        // place: local-state (vr-ide own state and /proc, never a server path)
         let meta = match std::fs::symlink_metadata(&self.file) {
             Ok(m) => m,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -443,6 +466,7 @@ impl Store {
         refused(&meta)?;
         between();
         let flags = OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+        // place: local-state (vr-ide own state and /proc, never a server path)
         let mut f = match OpenOptions::new()
             .read(true)
             .custom_flags(flags.bits() as i32)
@@ -456,6 +480,7 @@ impl Store {
         };
         // The checks hold for what was opened; a save may have replaced the file since the first
         // look, which is no reason to refuse a valid file.
+        // place: local-state (vr-ide own state and /proc, never a server path)
         let opened = f.metadata().map_err(|_| Refused::Unreadable)?;
         refused(&opened)?;
         let mut bytes = Vec::new();
@@ -483,6 +508,7 @@ impl Store {
     fn write(&self, body: &[u8]) -> io::Result<()> {
         let dir = self.folder()?;
         let tmp = dir.join(TEMP_NAME);
+        // place: local-state (vr-ide own state and /proc, never a server path)
         let _ = std::fs::remove_file(&tmp);
         let done = (|| {
             let mut f = create_private_file(&tmp)?;
@@ -492,12 +518,15 @@ impl Store {
             if FAIL_BEFORE_RENAME.with(std::cell::Cell::get) {
                 return Err(io::Error::other("test: stopped before the rename"));
             }
+            // place: local-state (vr-ide own state and /proc, never a server path)
             std::fs::rename(&tmp, &self.file)
         })();
         if done.is_err() {
+            // place: local-state (vr-ide own state and /proc, never a server path)
             let _ = std::fs::remove_file(&tmp);
         }
         done?;
+        // place: local-state (vr-ide own state and /proc, never a server path)
         if let Ok(d) = File::open(dir) {
             let _ = d.sync_all();
         }
@@ -520,6 +549,7 @@ impl Store {
     /// and by the kernel for a process that dies holding it; the descriptor is close-on-exec.
     fn with_lock<T>(&self, f: impl FnOnce() -> Result<T, SaveError>) -> Result<T, SaveError> {
         self.folder()?;
+        // place: local-state (vr-ide own state and /proc, never a server path)
         let lock = OpenOptions::new()
             .read(true)
             .write(true)
@@ -528,7 +558,9 @@ impl Store {
             .mode(0o600)
             .custom_flags((OFlags::NOFOLLOW | OFlags::CLOEXEC).bits() as i32)
             .open(&self.lock)?;
+        // place: local-state (vr-ide own state and /proc, never a server path)
         let m = lock.metadata()?;
+        // place: local-state (vr-ide own state and /proc, never a server path)
         if !m.file_type().is_file() || m.uid() != own_uid() {
             return Err(SaveError::Io(io::Error::other(
                 "the store's lock file is not your own regular file",
@@ -553,6 +585,7 @@ fn take(lock: &File, wait: Duration) -> Result<(), SaveError> {
     let deadline = Instant::now() + wait;
     let mut sleep = Duration::from_millis(1);
     loop {
+        // place: local-state (vr-ide own state and /proc, never a server path)
         match rustix::fs::flock(lock, FlockOperation::NonBlockingLockExclusive) {
             Ok(()) => return Ok(()),
             Err(Errno::INTR) => {}
@@ -573,6 +606,7 @@ fn refused(m: &Metadata) -> Result<(), Refused> {
     let kind = m.file_type();
     if kind.is_symlink() {
         Err(Refused::Link)
+    // place: local-state (vr-ide own state and /proc, never a server path)
     } else if !kind.is_file() {
         Err(Refused::NotRegular)
     } else if m.uid() != own_uid() {
@@ -918,12 +952,15 @@ fn key_file(text: &str, mode: Mode<'_>) -> Result<PathBuf, Problem> {
 /// A readable regular file (a link to one is followed). It is opened non-blocking only after
 /// it is seen to be a regular file, so a FIFO or a device in its place never hangs the check.
 fn key_on_disk(path: &Path) -> Result<(), Problem> {
+    // place: local-state (vr-ide own state and /proc, never a server path)
     let regular = std::fs::metadata(path).is_ok_and(|m| m.file_type().is_file());
     let readable = regular
+        // place: local-state (vr-ide own state and /proc, never a server path)
         && OpenOptions::new()
             .read(true)
             .custom_flags((OFlags::NONBLOCK | OFlags::CLOEXEC).bits() as i32)
             .open(path)
+            // place: local-state (vr-ide own state and /proc, never a server path)
             .is_ok_and(|f| f.metadata().is_ok_and(|m| m.file_type().is_file()));
     if readable {
         Ok(())

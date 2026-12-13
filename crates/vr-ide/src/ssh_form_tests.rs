@@ -1,8 +1,11 @@
 //! The connection form S3: open, validation, Save with the secret binding rule (SEC-S2-9),
 //! store line, Test requests and result, Discard, secrets kept out of text, and fit.
 
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::Duration;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::Terminal;
@@ -25,10 +28,17 @@ use crate::theme::Theme;
 use crate::ui::dialog::{FormFocus, Tone};
 
 /// A secret store that records, at each delete, what the connection file held at that moment.
+/// Its `set` can wait for a gate, break the connection file, or store and then answer an error.
 struct Spy {
     inner: MemoryStore,
     file: PathBuf,
     deletes: Mutex<Vec<(SecretKind, String)>>,
+    /// `set` waits for a message (or the gate's end) before it does anything.
+    gate: Mutex<Option<mpsc::Receiver<()>>>,
+    /// `set` makes the connection file writable by others, so the store refuses it.
+    break_file: AtomicBool,
+    /// `set` stores the value, then answers this error (an answer that came too late).
+    late: Mutex<Option<StoreError>>,
 }
 
 impl SecretStore for Spy {
@@ -39,7 +49,19 @@ impl SecretStore for Spy {
         self.inner.get(id, kind)
     }
     fn set(&self, id: &ConnId, kind: SecretKind, secret: &StoredSecret) -> Result<(), StoreError> {
-        self.inner.set(id, kind, secret)
+        let gate = self.gate.lock().unwrap().take();
+        if let Some(gate) = gate {
+            let _ = gate.recv_timeout(Duration::from_secs(20));
+        }
+        if self.break_file.load(Ordering::SeqCst) {
+            let mode = std::fs::Permissions::from_mode(0o666);
+            std::fs::set_permissions(&self.file, mode).unwrap();
+        }
+        let put = self.inner.set(id, kind, secret);
+        match self.late.lock().unwrap().clone() {
+            Some(e) if put.is_ok() => Err(e),
+            _ => put,
+        }
     }
     fn delete(&self, id: &ConnId, kind: SecretKind) -> Result<(), StoreError> {
         let file = std::fs::read_to_string(&self.file).unwrap_or_default();
@@ -63,6 +85,9 @@ impl Fx {
             inner: MemoryStore::new(kind),
             file: Store::new(dir.path()).path().to_path_buf(),
             deletes: Mutex::new(Vec::new()),
+            gate: Mutex::new(None),
+            break_file: AtomicBool::new(false),
+            late: Mutex::new(None),
         });
         Fx { dir, app, spy }
     }
@@ -156,9 +181,29 @@ impl Fx {
         self.typed(s);
     }
 
+    /// [Save] by Enter, then waits for its worker and applies the outcome.
     fn save(&mut self) {
         self.form().dialog.set_focus(FormFocus::Field(NAME));
         self.press(KeyCode::Enter);
+        ssh_form::finish_save(&mut self.app);
+    }
+
+    /// The store's flag of `kind` for `id` (the file made private again first).
+    fn flag(&self, id: &ConnId, kind: SecretKind) -> bool {
+        let mode = std::fs::Permissions::from_mode(0o600);
+        std::fs::set_permissions(self.store().path(), mode).unwrap();
+        let list = self.store().load().unwrap();
+        let conn = list.get(id).unwrap().conn.clone().unwrap();
+        match kind {
+            SecretKind::Password => conn.has_password,
+            SecretKind::Passphrase => conn.has_passphrase,
+        }
+    }
+
+    fn result(&mut self) -> Vec<(String, Tone)> {
+        (self.form().dialog.result.iter())
+            .map(|l| (l.text.clone(), l.tone))
+            .collect()
     }
 
     fn requests(&mut self) -> Vec<FormRequest> {
@@ -834,14 +879,31 @@ fn fits_80x24_and_60_cols() {
             let all = fx.draw(cols, rows).join("\n");
             assert!(all.contains(i18n::t(lang, "dialog.save")), "{cols}: {all}");
             assert!(all.contains(i18n::t(lang, "ssh_conn.btn_test")), "{cols}");
-            for row in &screen {
-                assert!(row.chars().count() <= cols as usize);
+            let keys = i18n::t(lang, "ssh_conn.form_keys");
+            let first = keys.split(" · ").next().unwrap();
+            assert!(
+                all.contains(first),
+                "{lang:?} {cols}: keys hint shown: {all}"
+            );
+            // Every row of the form is cut at its frame: the right border is never drawn over.
+            let top = screen.iter().position(|r| r.contains('┌')).unwrap();
+            let bottom = screen.iter().position(|r| r.contains('└')).unwrap();
+            let right = screen[top].chars().position(|c| c == '┐').unwrap();
+            assert_eq!(screen[bottom].chars().nth(right), Some('┘'));
+            for row in &screen[top + 1..bottom] {
+                let edge = row.chars().nth(right);
+                assert_eq!(
+                    edge,
+                    Some('│'),
+                    "{lang:?} {cols}: text past the frame: {row}"
+                );
             }
         }
     }
 }
 
-/// Review note of S2-12: the `!` mark shows after every S3 label, en and vi.
+/// Review note of S2-12: the `!` mark shows after every S3 label, en and vi, with one blank
+/// cell between it and the input (a label too long for both is cut with `…`).
 #[test]
 fn invalid_mark_on_every_label_en_vi() {
     for lang in [Lang::En, Lang::Vi] {
@@ -858,11 +920,280 @@ fn invalid_mark_on_every_label_en_vi() {
         };
         assert_eq!(labels.len(), 9);
         let all = fx.draw(80, 40).join("\n");
+        // The 14-cell label column: 11 cells of label, " !", one gap cell.
         for label in labels {
-            assert!(
-                all.contains(&format!("{label} !")),
-                "{lang:?} {label}: {all}"
-            );
+            let marked = format!("{} ! ", crate::ui::explorer::fit(&label, 11));
+            assert!(all.contains(&marked), "{lang:?} {marked:?}: {all}");
         }
     }
+}
+
+/// SEC-S2-9: a new secret typed over a saved one (binding unchanged) whose `set` fails leaves
+/// neither the old nor the new secret under a flag that says none is stored, whatever the
+/// store answered; the form stays open as the Edit of the written entry and says so.
+#[test]
+fn replaced_secret_never_outlives_its_flag_when_set_fails() {
+    for (what, error, late) in [
+        ("refused", StoreError::Locked, false),
+        ("no answer", StoreError::Timeout, false),
+        ("stored, then too late", StoreError::Timeout, true),
+    ] {
+        let mut fx = Fx::new(StoreKind::SecretService);
+        let conn = fx.seed(AuthChoice::Password, Path::new(""));
+        if late {
+            *fx.spy.late.lock().unwrap() = Some(error.clone());
+        } else {
+            fx.spy.inner.fail(MemOp::Set, Some(error.clone()));
+        }
+        fx.open(Mode::Edit {
+            id: conn.id,
+            connected: false,
+        });
+        fx.type_secret(PASSWORD, "new-secret");
+        fx.save();
+        let held = fx.spy.inner.holds(&conn.id, SecretKind::Password);
+        let flag = fx.flag(&conn.id, SecretKind::Password);
+        assert!(!held, "{what}: neither secret is left in the store");
+        assert_eq!(held, flag, "{what}: the flag says what the store holds");
+        assert!(ssh_form::is_open(&fx.app), "{what}");
+        let text = fx.result();
+        assert_eq!(text.len(), 1, "{what}");
+        assert!(
+            text[0].0.starts_with("Saved without the password"),
+            "{what}: {text:?}"
+        );
+        assert_eq!(text[0].1, Tone::Error);
+        assert!(
+            fx.form().dialog.secret(PASSWORD).unwrap().is_empty(),
+            "{what}"
+        );
+        assert!(
+            !fx.form().dialog.secret(PASSWORD).unwrap().is_saved(),
+            "{what}"
+        );
+        assert!(
+            fx.form().dialog.disabled.is_empty(),
+            "{what}: buttons back on"
+        );
+        assert!(
+            matches!(fx.requests()[..], [FormRequest::Saved { id, .. }] if id == conn.id),
+            "{what}"
+        );
+    }
+}
+
+/// SEC-S2-9: when the store's late answer may have stored the secret and the delete that
+/// follows fails too, the entry keeps its flag: a stored secret never sits under a false flag.
+#[test]
+fn unsure_set_whose_delete_fails_keeps_the_flag() {
+    let mut fx = Fx::new(StoreKind::SecretService);
+    fx.open(Mode::Add);
+    fx.set(HOST, "h.example");
+    fx.choose(1);
+    fx.type_secret(PASSWORD, "pw");
+    *fx.spy.late.lock().unwrap() = Some(StoreError::Timeout);
+    fx.spy.inner.fail(MemOp::Delete, Some(StoreError::Timeout));
+    fx.save();
+    let id = match fx.requests()[..] {
+        [FormRequest::Saved { id, .. }] => id,
+        ref other => panic!("{other:?}"),
+    };
+    assert!(fx.spy.inner.holds(&id, SecretKind::Password));
+    assert!(
+        fx.flag(&id, SecretKind::Password),
+        "flag kept with the secret"
+    );
+    assert!(ssh_form::is_open(&fx.app));
+    // The form knows a secret may be stored: a new one typed later deletes it first.
+    fx.spy.inner.fail(MemOp::Delete, None);
+    *fx.spy.late.lock().unwrap() = None;
+    fx.type_secret(PASSWORD, "pw2");
+    fx.save();
+    assert!(!ssh_form::is_open(&fx.app));
+    assert_eq!(
+        fx.deletes().len(),
+        2,
+        "the failed delete, then the one before the rewrite"
+    );
+    let list = fx.store().load().unwrap();
+    let conn = list.get(&id).unwrap().conn.clone().unwrap();
+    let got = crate::ssh_conn::secret_store::grant(&*fx.spy, &conn, SecretKind::Password)
+        .unwrap()
+        .unwrap();
+    assert_eq!(got.expose(), b"pw2");
+}
+
+/// SEC-S2-9: the flag is written with the entry, before the secret: a store file that cannot
+/// be written after `set` leaves the secret stored and flagged, and the form closes.
+#[test]
+fn stored_secret_is_flagged_even_when_the_file_breaks_after_set() {
+    let mut fx = Fx::new(StoreKind::SecretService);
+    fx.open(Mode::Add);
+    fx.set(HOST, "h.example");
+    fx.choose(1);
+    fx.type_secret(PASSWORD, "pw");
+    fx.spy.break_file.store(true, Ordering::SeqCst);
+    fx.save();
+    let id = match fx.requests()[..] {
+        [FormRequest::Saved { id, .. }] => id,
+        ref other => panic!("{other:?}"),
+    };
+    assert!(fx.spy.inner.holds(&id, SecretKind::Password));
+    assert!(fx.flag(&id, SecretKind::Password));
+    assert!(!ssh_form::is_open(&fx.app), "nothing failed");
+}
+
+/// SEC-S2-9: `set` refused and the flag cannot be turned off: the flag stays on with nothing
+/// stored (the safe side), and the form does not claim a saved secret.
+#[test]
+fn refused_set_with_an_unwritable_file_leaves_no_secret() {
+    let mut fx = Fx::new(StoreKind::SecretService);
+    fx.open(Mode::Add);
+    fx.set(HOST, "h.example");
+    fx.choose(1);
+    fx.type_secret(PASSWORD, "pw");
+    fx.spy.break_file.store(true, Ordering::SeqCst);
+    fx.spy.inner.fail(MemOp::Set, Some(StoreError::Locked));
+    fx.save();
+    let id = match fx.requests()[..] {
+        [FormRequest::Saved { id, .. }] => id,
+        ref other => panic!("{other:?}"),
+    };
+    assert!(!fx.spy.inner.holds(&id, SecretKind::Password));
+    assert!(ssh_form::is_open(&fx.app));
+    assert!(!fx.form().dialog.secret(PASSWORD).unwrap().is_saved());
+    assert!(fx.result()[0].0.contains("keyring locked"));
+}
+
+/// After a partial Save the form is the Edit form of the written entry, titled with its name.
+#[test]
+fn partial_save_retitles_the_form_as_edit() {
+    let mut fx = Fx::new(StoreKind::SecretService);
+    fx.open(Mode::Add);
+    assert_eq!(fx.form().dialog.title, en("ssh_conn.form_add_title"));
+    fx.set(NAME, "web-prod");
+    fx.set(HOST, "h.example");
+    fx.choose(1);
+    fx.type_secret(PASSWORD, "pw");
+    fx.spy.inner.fail(MemOp::Set, Some(StoreError::Locked));
+    fx.save();
+    assert!(matches!(fx.form().mode, Mode::Edit { .. }));
+    assert_eq!(fx.form().dialog.title, "Edit web-prod");
+    assert!(fx.draw(80, 24).join("\n").contains("Edit web-prod"));
+}
+
+/// D-SSH2-25: Save runs its keyring calls off the UI thread: the form shows "Saving…" with its
+/// buttons off and takes no input until the outcome is applied by the background pass.
+#[test]
+fn save_runs_off_the_ui_thread_with_a_saving_line() {
+    for lang in [Lang::En, Lang::Vi] {
+        let mut fx = Fx::new(StoreKind::SecretService);
+        fx.app.settings.language = lang;
+        fx.open(Mode::Add);
+        fx.set(HOST, "h.example");
+        fx.choose(1);
+        fx.type_secret(PASSWORD, "pw");
+        let (release, gate) = mpsc::channel();
+        *fx.spy.gate.lock().unwrap() = Some(gate);
+        fx.form().dialog.set_focus(FormFocus::Field(NAME));
+        fx.press(KeyCode::Enter);
+        // The key returned while the store still waits.
+        assert!(ssh_form::is_saving(&fx.app));
+        let saving = i18n::t(lang, "ssh_conn.saving");
+        assert_eq!(fx.result(), vec![(saving.to_owned(), Tone::Dim)]);
+        assert!(fx.draw(80, 24).join("\n").contains(saving), "{lang:?}");
+        assert_eq!(
+            fx.form().dialog.disabled,
+            vec![BTN_TEST, ssh_form::BTN_SAVE, ssh_form::BTN_CANCEL]
+        );
+        // Keys, paste and Esc do nothing meanwhile.
+        fx.typed("x");
+        fx.app.handle_paste("y");
+        fx.press(KeyCode::Esc);
+        assert!(ssh_form::is_open(&fx.app));
+        assert!(fx.form().discard.is_none());
+        assert_eq!(fx.form().dialog.text(NAME), Some(""));
+        ssh_form::poll(&mut fx.app);
+        assert!(ssh_form::is_saving(&fx.app), "nothing to apply yet");
+        assert!(fx.requests().is_empty());
+        release.send(()).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        while ssh_form::is_saving(&fx.app) && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+            crate::event_loop::background_pass(&mut fx.app, std::time::Instant::now());
+        }
+        assert!(
+            !ssh_form::is_open(&fx.app),
+            "{lang:?}: applied by the background pass"
+        );
+        assert!(matches!(fx.requests()[..], [FormRequest::Saved { .. }]));
+        let list = fx.store().load().unwrap();
+        let conn = list.entries[0].conn.clone().unwrap();
+        assert!(conn.has_password && fx.spy.inner.holds(&conn.id, SecretKind::Password));
+    }
+}
+
+/// A test answer that arrives while a Save runs ends the test but leaves the "Saving…" line:
+/// the form never shows a test result with every button off and no sign of the Save.
+#[test]
+fn test_answer_during_a_save_keeps_the_saving_line() {
+    let mut fx = Fx::new(StoreKind::SecretService);
+    fx.open(Mode::Add);
+    fx.set(HOST, "h.example");
+    fx.choose(1);
+    fx.type_secret(PASSWORD, "pw");
+    fx.form().dialog.set_focus(FormFocus::Button(BTN_TEST));
+    fx.press(KeyCode::Enter);
+    let form = match &fx.requests()[..] {
+        [FormRequest::Test { form, .. }] => *form,
+        other => panic!("{other:?}"),
+    };
+    let (release, gate) = mpsc::channel();
+    *fx.spy.gate.lock().unwrap() = Some(gate);
+    fx.form().dialog.set_focus(FormFocus::Field(NAME));
+    fx.press(KeyCode::Enter);
+    assert!(ssh_form::is_saving(&fx.app));
+    let ok = TestOk {
+        user: "deploy".into(),
+        host: "h.example".into(),
+        root_warning: false,
+    };
+    ssh_form::show_test_result(&mut fx.app, form, Ok(ok));
+    let saving = i18n::t(Lang::En, "ssh_conn.saving");
+    assert_eq!(fx.result(), vec![(saving.to_owned(), Tone::Dim)]);
+    assert!(fx.draw(80, 24).join("\n").contains(saving));
+    assert_eq!(
+        fx.form().dialog.disabled,
+        vec![BTN_TEST, ssh_form::BTN_SAVE, ssh_form::BTN_CANCEL]
+    );
+    release.send(()).unwrap();
+    ssh_form::finish_save(&mut fx.app);
+    assert!(!ssh_form::is_open(&fx.app), "the Save closes the form");
+    assert!(matches!(fx.requests()[..], [FormRequest::Saved { .. }]));
+}
+
+/// The user and host of a test result are screen text: control sequences never reach it.
+#[test]
+fn test_result_user_and_host_are_sanitized() {
+    let mut fx = Fx::new(StoreKind::SecretService);
+    fx.open(Mode::Add);
+    fx.set(HOST, "h.example");
+    fx.form().dialog.set_focus(FormFocus::Button(BTN_TEST));
+    fx.press(KeyCode::Enter);
+    let form = match &fx.requests()[..] {
+        [FormRequest::Test { form, .. }] => *form,
+        other => panic!("{other:?}"),
+    };
+    let ok = TestOk {
+        user: "dep\u{1b}]0;owned\u{7}loy".into(),
+        host: "h\u{1b}[2J.example\u{202e}".into(),
+        root_warning: false,
+    };
+    ssh_form::show_test_result(&mut fx.app, form, Ok(ok));
+    let line = &fx.result()[0].0;
+    assert!(line.starts_with("✓ Connected as dep"), "{line:?}");
+    assert!(
+        !line.chars().any(|c| c.is_control() || c == '\u{202e}'),
+        "{line:?}"
+    );
 }
