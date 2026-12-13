@@ -18,6 +18,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
+use rustix::io::Errno;
 use vr_git::{GitError, GitExec, GitRefused, Limits, Output, PathProbe};
 use vr_proto::limits::{GIT_PROBE_MAX, PATH_MAX};
 use vr_proto::msg::{Request, Response, RpcError};
@@ -131,20 +132,23 @@ impl RemoteGit {
 
 /// The helper's answers to `OpenRoot` that say the folder cannot be resolved, as a local
 /// `canonicalize` failing on the same path: a missing, non-folder, denied or invalid path, a
-/// link out of bounds, or the server's own file system error on it. Every other error is a call
-/// that could not be made.
+/// link out of bounds, or a server file system error that lasts for that path (a link loop, a
+/// name too long). Every other error is a call that could not be made, a server i/o error that
+/// may pass (EIO, out of descriptors or memory, no errno) included.
 fn unresolvable(e: &RemoteError) -> bool {
-    matches!(
-        e,
+    match e {
         RemoteError::Rpc(
             RpcError::NotFound
-                | RpcError::NotDir
-                | RpcError::Denied
-                | RpcError::BadPath
-                | RpcError::OutsideRoot { .. }
-                | RpcError::Io { .. }
-        )
-    )
+            | RpcError::NotDir
+            | RpcError::Denied
+            | RpcError::BadPath
+            | RpcError::OutsideRoot { .. },
+        ) => true,
+        RemoteError::Rpc(RpcError::Io { kind, .. }) => [Errno::LOOP, Errno::NAMETOOLONG]
+            .iter()
+            .any(|e| e.raw_os_error() == i32::from(*kind)),
+        _ => false,
+    }
 }
 
 impl GitExec for RemoteGit {

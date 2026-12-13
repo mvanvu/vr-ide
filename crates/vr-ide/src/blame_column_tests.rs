@@ -11,7 +11,7 @@ use crate::app::App;
 use crate::app_tests::ctrl_i;
 use crate::commands::CmdArgs;
 use crate::git::Ann;
-use crate::git_tests::{Fixture, draw, row, shim_git, single, single_with, wait, wait_marks};
+use crate::git_tests::{Fixture, WAIT, draw, row, shim_git, single, single_with, wait, wait_marks};
 use crate::ui::editor_view;
 
 /// The fixture's first commit time (T0 + one minute), as the column shows it (UTC).
@@ -524,9 +524,11 @@ fn a_busy_git_folder_never_keeps_a_slow_blame_from_showing() {
     app.open_path(&big).unwrap();
     toggle(&mut app);
     wait(&mut app, "big asked", |a| a.git.file_blame_requests() == 1);
-    // Something writes under .git faster than the blame runs: each write asks again.
+    // Something writes under .git faster than the blame runs: each write asks again. The
+    // writes go on until the column shows, so a blame killed by each new ask never shows
+    // within any bound; the bound is the liveness wait of the git tests.
     let touch = f.dir.join(".git").join("vr-busy");
-    let end = Instant::now() + std::time::Duration::from_secs(12);
+    let end = Instant::now() + WAIT;
     let mut n = 0;
     while !crate::git::annotations_ready(&app) {
         assert!(Instant::now() < end, "the column never appeared");
