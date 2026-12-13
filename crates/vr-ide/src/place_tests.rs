@@ -252,31 +252,23 @@ fn place_workspace_file_past_the_guard_is_not_local_on_an_ssh_place() {
     }
 }
 
-/// QC R28e: a picker that adds its pick says so on its button; one that opens keeps "Open".
+/// QC R28e: a picker that adds its pick says so on its button.
 #[test]
 fn place_add_folder_picker_uses_the_add_wording() {
     use crate::folder_picker::{FolderPicker, PickFor};
     let dir = tempfile::tempdir().unwrap();
     let (mut app, _) = test_app(dir.path());
-    let ssh = app.places.test_add("bob@devbox");
-    for (why, adds) in [
-        (PickFor::AddFolder(ssh), true),
-        (PickFor::OpenServerFolder(ssh), false),
-        (PickFor::AddWorkspace, true),
-        (PickFor::RemoteConnect, false),
-    ] {
-        let reader: crate::folder_picker::Reader = Arc::new(|_: &Path| Ok(Default::default()));
-        let picker = FolderPicker::with_reader(
-            dir.path(),
-            dir.path(),
-            reader,
-            std::time::Duration::from_millis(1),
-        );
-        app.show_folder_picker(picker, why.clone());
-        let shown = app.folder_picker.as_ref().map(|(p, _)| p.adds());
-        assert_eq!(shown, Some(adds), "{why:?}");
-        app.folder_picker = None;
-    }
+    let reader: crate::folder_picker::Reader = Arc::new(|_: &Path| Ok(Default::default()));
+    let picker = FolderPicker::with_reader(
+        dir.path(),
+        dir.path(),
+        reader,
+        std::time::Duration::from_millis(1),
+    );
+    app.show_folder_picker(picker, PickFor::AddWorkspace);
+    let shown = app.folder_picker.as_ref().map(|(p, _)| p.adds());
+    assert_eq!(shown, Some(true));
+    app.folder_picker = None;
 }
 
 // ---- an SSH place keeps the window local ---------------------------------------------------------

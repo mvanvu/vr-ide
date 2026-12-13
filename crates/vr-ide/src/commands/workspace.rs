@@ -1,18 +1,9 @@
 //! Workspace commands of the palette (W-2, spec W): each opens the matching `/ws` slash
 //! command in the F1 window, which holds the path completion, the root and recent-workspace
 //! lists and the checks. Only Add Workspace (the welcome screen's button) has a default key.
-//! While an SSH place is active, Add Folder and Open open that place's server folder picker
-//! instead (R28e, AC-R5): the folders are the server's, listed and opened by its helper, and
-//! go to the place's own section.
-
-use std::path::Path;
-use std::sync::Arc;
-
-use vr_core::place::PlaceId;
 
 use super::registry::{CmdArgs, CmdResult, CommandSpec};
 use crate::app::{App, Focus};
-use crate::folder_picker::{FolderPicker, LOAD_WAIT, PickFor, Reader, start_dir};
 
 pub const COMMANDS: &[CommandSpec] = &[
     CommandSpec {
@@ -60,11 +51,6 @@ fn add_workspace(app: &mut App, _: CmdArgs) -> CmdResult {
 }
 
 fn add_folder(app: &mut App, _: CmdArgs) -> CmdResult {
-    let place = app.active_place();
-    if !place.is_local() {
-        server_picker(app, place, PickFor::AddFolder(place));
-        return Ok(());
-    }
     open_slash(app, "/ws add ");
     Ok(())
 }
@@ -115,11 +101,6 @@ fn save_as(app: &mut App, _: CmdArgs) -> CmdResult {
 }
 
 fn open(app: &mut App, _: CmdArgs) -> CmdResult {
-    let place = app.active_place();
-    if !place.is_local() {
-        server_picker(app, place, PickFor::OpenServerFolder(place));
-        return Ok(());
-    }
     open_slash(app, "/ws open ");
     Ok(())
 }
@@ -127,34 +108,4 @@ fn open(app: &mut App, _: CmdArgs) -> CmdResult {
 fn open_recent(app: &mut App, _: CmdArgs) -> CmdResult {
     open_slash(app, "/ws recent ");
     Ok(())
-}
-
-/// The folder picker over SSH place `place`'s server (its helper lists the folders, nothing
-/// local is read), in the parent of the place's active folder, else the server home. `why`:
-/// [`PickFor::AddFolder`] adds the pick to the place's section, [`PickFor::OpenServerFolder`]
-/// makes it the place's only folder. A place without a live connection (or LOCAL) opens no
-/// picker: one notice says the place is not connected. Returns whether the picker opened.
-pub(crate) fn server_picker(app: &mut App, place: PlaceId, why: PickFor) -> bool {
-    let target = crate::remote::host(app, place);
-    let live = app.places.ssh(place).and_then(|s| {
-        let l = s.live()?;
-        Some((l.server.clone()?, l.remote.info().home.clone()))
-    });
-    let Some((fs, home)) = live else {
-        app.warn(app.tf("place.not_connected", &[("target", &target)]));
-        return false;
-    };
-    let active = crate::commands::terminal::server_root(app, place)
-        // place: own-place (the picker lists that same place's folders)
-        .and_then(|r| r.on(place))
-        .map(Path::to_path_buf);
-    let start = start_dir(&home, active.as_deref());
-    let title = match why {
-        PickFor::AddFolder(_) => app.tf("rconnect.add_picker_title", &[("target", &target)]),
-        _ => app.tf("rconnect.picker_title", &[("target", &target)]),
-    };
-    let reader: Reader = Arc::new(move |dir: &Path| crate::remote::browse(&fs, dir));
-    let picker = FolderPicker::with_reader(&start, &home, reader, LOAD_WAIT).titled(title);
-    app.show_folder_picker(picker, why);
-    true
 }

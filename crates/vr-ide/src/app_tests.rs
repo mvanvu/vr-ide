@@ -766,7 +766,6 @@ pub(crate) const KEYSET_V2: &[(&str, &str, &str)] = &[
     ("global", "f11", "terminal.full_screen"),
     ("global", "shift+f2", "editor.toggle_blame"),
     ("global", "f1", "app.palette"),
-    ("global", "ctrl+f1", "remote.connect"),
     ("global", "ctrl+q", "app.quit"),
     ("explorer", "f2", "explorer.rename"),
     ("explorer", "ctrl+n", "explorer.new"),
@@ -780,7 +779,7 @@ pub(crate) const KEYSET_V2: &[(&str, &str, &str)] = &[
 
 /// Keys the spec removed (T21; ctrl+f2 by the user's later changes; f3 / shift+f3,
 /// ctrl+f4 and ctrl+f12 by D279 / D280). ctrl+f7, kept free for T19, is the panel position key.
-/// ctrl+i came back as the edit key (D30); ctrl+f1 came back as SSH: Connect to Host (R28d).
+/// ctrl+i came back as the edit key (D30).
 pub(crate) const REMOVED_V2: &[&str] = &[
     "ctrl+]", "ctrl+u", "ctrl+t", "shift+f3", "ctrl+f2", "ctrl+f3", "ctrl+f5", "ctrl+f4",
 ];
@@ -835,7 +834,6 @@ pub(crate) fn legacy_event(k: &str) -> (Vec<u8>, Option<KeyEvent>) {
         "ctrl+up" => "\x1b[1;5A",
         "ctrl+down" => "\x1b[1;5B",
         "f1" => "\x1bOP",
-        "ctrl+f1" => "\x1b[1;5P",
         "f2" => "\x1bOQ",
         "shift+f2" => "\x1b[1;2Q",
         "f3" => "\x1bOR",

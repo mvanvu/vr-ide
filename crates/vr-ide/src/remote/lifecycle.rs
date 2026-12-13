@@ -1,7 +1,7 @@
 //! The life of each SSH place after its connect (plan ssh-ws §2): its link's events become
 //! notices named by that place's target, file re-checks of that place and a login tab opened
 //! again for it; the status row segment shows the active place's link state. The close of one
-//! place (its SSH tab, its section's x, `remote.disconnect`) asks once when something of it is
+//! place (its SSH tab, its section's x) asks once when something of it is
 //! still open, then ends only that place: its editors and terminals, its
 //! supervisor, its helper and, when vr-ide owns it, its ssh master.
 //!
@@ -10,7 +10,6 @@
 //! program reports. The reconnect itself is vr-remote's supervisor; this file starts it for
 //! the place, reads its events on the UI thread ([`tick`]) and stops it with the place.
 
-use std::path::PathBuf;
 use std::sync::mpsc::Receiver;
 
 use vr_remote::fs::RemoteFs;
@@ -21,7 +20,6 @@ use crate::app::{App, NoticeLevel};
 use crate::commands::dialog::DialogAction;
 use crate::commands::file::{SaveOutcome, save_doc};
 use crate::commands::terminal::TermRole;
-use crate::folder_picker::PickFor;
 use crate::places::{PlaceId, SshState};
 use crate::ui::dialog::{ConfirmDialog, DialogWidget};
 use crate::ui::safe_text::sanitize;
@@ -391,21 +389,6 @@ fn retryable(why: &FailReason) -> bool {
     matches!(why, FailReason::GaveUp | FailReason::Connect(_))
 }
 
-/// A folder picker of place `id` (Add Folder, Open) lists a server that may no
-/// longer be the place's: it closes. A picker of
-/// another place or of LOCAL stays.
-fn close_pickers_of(app: &mut App, id: PlaceId) {
-    let of_place = match app.folder_picker.as_ref().map(|(_, why)| why) {
-        Some(PickFor::AddFolder(p) | PickFor::OpenServerFolder(p)) => *p == id,
-        _ => false,
-    };
-    if !of_place {
-        return;
-    }
-    app.folder_picker = None;
-    app.dirty = true;
-}
-
 /// AC-R18, SEC-R16: the reconnect of place `id` reached another server or folder. Nothing was
 /// sent; the question says so and offers Disconnect (that place), Keep open selected (its tabs
 /// and their unsaved text stay). With another question open, the notice already shown stands
@@ -414,7 +397,6 @@ fn ask_not_same(app: &mut App, id: PlaceId, why: &FailReason) {
     if app.dialog.is_some() {
         return;
     }
-    close_pickers_of(app, id);
     let target = host(app, id);
     let a: [(&str, &dyn std::fmt::Display); 1] = [("target", &target)];
     let (title, message) = if *why == FailReason::DifferentServer {
@@ -438,39 +420,6 @@ fn ask_not_same(app: &mut App, id: PlaceId, why: &FailReason) {
         DialogWidget::Confirm(dialog),
         DialogAction::RemoteNotSame(id),
     );
-}
-
-/// The SSH place a command without an object acts on (`remote.disconnect`, `remote.retry`),
-/// decided by code: the active place when it is an SSH place, else the window's only SSH
-/// place. With none, or with several while LOCAL is active, one notice says why and `None`.
-pub(crate) fn command_place(app: &mut App) -> Option<PlaceId> {
-    let active = app.active_place();
-    if !active.is_local() {
-        return Some(active);
-    }
-    let ids: Vec<PlaceId> = app.places.all().iter().map(|s| s.id()).collect();
-    match ids.as_slice() {
-        [] => {
-            let text = app.t("rleave.not_remote").to_string();
-            app.warn(text);
-            None
-        }
-        [only] => Some(*only),
-        many => {
-            let names: Vec<String> = many.iter().map(|id| host(app, *id)).collect();
-            let text = app.tf("rleave.pick_place", &[("targets", &names.join(", "))]);
-            app.warn(text);
-            None
-        }
-    }
-}
-
-/// `remote.retry` (the Retry of the "failed" state): [`reconnect_place`] on the command's
-/// place.
-pub fn retry(app: &mut App) {
-    if let Some(id) = command_place(app) {
-        reconnect_place(app, id);
-    }
 }
 
 /// One more reconnect cycle of SSH place `id`'s own link after the tries ran out or a launch
@@ -511,7 +460,7 @@ pub fn retry_place(app: &mut App, id: PlaceId) {
 pub enum Leave {
     /// The window closes (ctrl+q, the close button, SIGTERM): every place.
     Quit,
-    /// SSH place `.0` closes (its SSH tab, its section's x, `remote.disconnect`); the window,
+    /// SSH place `.0` closes (its SSH tab, its section's x); the window,
     /// LOCAL and every other place stay.
     Place(PlaceId),
 }
@@ -756,14 +705,6 @@ fn go(app: &mut App, leave: Leave) {
     }
 }
 
-/// `remote.disconnect`: closes the command's SSH place ([`close_place_asking`]); the window,
-/// LOCAL and every other place stay.
-pub fn disconnect(app: &mut App) {
-    if let Some(id) = command_place(app) {
-        close_place_asking(app, id);
-    }
-}
-
 /// Closes SSH place `id` (plan ssh-ws §2 Close: its SSH tab, its section's x), asking first
 /// only when it has unsaved files, or other running server terminals.
 pub fn close_place_asking(app: &mut App, id: PlaceId) {
@@ -825,12 +766,6 @@ fn end_place(app: &mut App, id: PlaceId, then: Option<super::forget::Uninstall>)
         .as_ref()
         .is_some_and(|h| h.target == raw_target)
     {
-        if matches!(
-            app.folder_picker.as_ref().map(|(_, why)| why),
-            Some(PickFor::RemoteConnect)
-        ) {
-            app.folder_picker = None;
-        }
         super::end_handover(app, false);
     }
     for i in (0..app.docs.len()).rev() {
@@ -844,7 +779,6 @@ fn end_place(app: &mut App, id: PlaceId, then: Option<super::forget::Uninstall>)
             crate::commands::terminal::close_tab(app, i);
         }
     }
-    close_pickers_of(app, id);
     app.remote_ui.pending_login.retain(|p| *p != id);
     if app.remote_ui.leaving == Some(Leave::Place(id)) {
         app.remote_ui.leaving = None;
@@ -859,7 +793,7 @@ fn end_place(app: &mut App, id: PlaceId, then: Option<super::forget::Uninstall>)
 }
 
 /// Reconnects SSH place `id` (plan ssh-ws §2 Drop, Restore: click or Enter on its header, or
-/// `remote.retry`), decided by code: one more reconnect cycle of its own link while that link
+/// the Retry action), decided by code: one more reconnect cycle of its own link while that link
 /// can take one ([`retry_place`]); a place without a connection, or whose link ended for good
 /// (closed, a protocol break, another helper version, no supervisor to retry), gets a new
 /// connect with the visible login that fills the same place and keeps its tabs
@@ -901,27 +835,4 @@ fn refill(app: &mut App, id: PlaceId) {
         let text = app.tf("rleave.connecting_again", &[("target", &target)]);
         app.info(text);
     }
-}
-
-/// Server folders SSH place `place` no longer has (an Open that replaced them) are closed on
-/// its helper, off the UI thread (rider of R28e). A path that is still one of the place's
-/// folders is kept; LOCAL has no helper.
-pub fn release_place_roots(app: &App, place: PlaceId, paths: Vec<PathBuf>) {
-    let Some(s) = app.places.ssh(place) else {
-        return;
-    };
-    let Some(fs) = s.live().and_then(|l| l.server.clone()) else {
-        return;
-    };
-    // place: own-place (compared with the place's own folders, released on its helper)
-    let roots = s.ws.on(place);
-    let gone: Vec<PathBuf> = paths.into_iter().filter(|p| !roots.contains(p)).collect();
-    if gone.is_empty() {
-        return;
-    }
-    std::thread::spawn(move || {
-        for p in gone {
-            fs.close_root(&p);
-        }
-    });
 }

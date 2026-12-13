@@ -484,7 +484,6 @@ impl App {
         warnings.extend(w);
         app.recent_files = list;
         app.recent_files_file = Some(files);
-        // Read only: a recent remote row connects when the user picks it (SEC-R17, D36 Q3).
         app.remote_ui.load(&state);
         app.state_dir = Some(state);
         app.config_dir = Some(dir);
@@ -1647,7 +1646,7 @@ impl App {
         if modal && enter_ignored {
             return;
         }
-        // The SSH connect popup (R28) is over everything while it shows: nothing behind it acts.
+        // A running connect takes every key: nothing else acts meanwhile.
         if remote_modal {
             crate::remote::handle_key(self, &key);
             return;
@@ -1956,12 +1955,6 @@ impl App {
                     match hit {
                         Some(WelcomeHit::Cal(h)) => commands::calendar::click(self, h),
                         Some(WelcomeHit::AddWorkspace) => self.add_workspace_action(),
-                        Some(WelcomeHit::RemoteConnect) => {
-                            self.run_command(
-                                crate::ui::welcome::REMOTE_CONNECT_COMMAND,
-                                CmdArgs::None,
-                            );
-                        }
                         // The same command as the palette entry, through the place guard.
                         Some(WelcomeHit::DiskCleanup) => {
                             self.run_command(

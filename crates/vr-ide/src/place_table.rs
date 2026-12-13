@@ -35,8 +35,7 @@ pub const DISK_CLEANUP: Where = LocalOnly("Disk Cleanup");
 pub const COMMANDS: &[(&str, Where)] = &[
     ("app.quit", Any),
     ("app.palette", Any),
-    // D116: restarts the local vr-ide; a remote window comes back as its session restore does
-    // (the workspace first in the recent remote list, reconnected from there).
+    // D116: restarts the local vr-ide.
     ("ide.reload", Any),
     ("file.save", Placed),
     ("file.save_as", Placed),
@@ -112,14 +111,6 @@ pub const COMMANDS: &[(&str, Where)] = &[
     ("workspace.open", Placed),
     ("workspace.save_as", WORKSPACE_FILE),
     ("workspace.open_recent", RECENT_WORKSPACES),
-    // Refused by the command itself in a remote window ("already connected"), with the target.
-    ("remote.connect", Any),
-    // Act on the window's own link; a local window gets "not connected".
-    ("remote.disconnect", Any),
-    ("remote.retry", Any),
-    // S15: acts on the command's SSH place (the active one, else the window's only one) and
-    // vr-ide's own records of its target; no workspace path of any place is touched.
-    ("remote.forget", Any),
     ("cleanup.open", DISK_CLEANUP),
     // D-WS2-24: the welcome calendar card's view, held in memory; no workspace path.
     ("calendar.prev_month", Any),
@@ -147,10 +138,6 @@ pub const SLASH: &[(&str, Where)] = &[
     ("term right", Any),
     ("term bottom", Any),
     ("run", Placed),
-    ("remote", Any),
-    // FT-FORGET: rewrites only vr-ide's own recent lists in the local state folder (an open
-    // place of the target gets the `remote.forget` question); no workspace path is touched.
-    ("remote forget", Any),
     ("ws add", Placed),
     ("ws remove", Placed),
     ("ws save", WORKSPACE_FILE),

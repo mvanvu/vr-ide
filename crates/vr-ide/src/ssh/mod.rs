@@ -3,8 +3,6 @@
 //! What a user typed reaches ssh only as the words of a validated [`Target`]: an argv, never a
 //! command string.
 
-pub mod remote_recent;
-
 /// Live ssh connections at most.
 pub const MAX_SESSIONS: usize = 16;
 

@@ -280,7 +280,7 @@ pub enum Event {
 
 /// A started helper, handed to the window.
 pub struct Connected {
-    /// The validated target text (title, status row, recent list).
+    /// The validated target text (title, status row).
     pub target: String,
     pub link: Link,
     pub remote: Remote,

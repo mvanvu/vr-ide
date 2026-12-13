@@ -34,12 +34,6 @@ pub enum ArgKind {
     Language,
     /// A setting name, then its value.
     Setting,
-    /// Optional: an ssh target to open as an SSH workspace, or `#n` for a recent remote
-    /// workspace; the list shows those (R28, AC-R1).
-    Remote,
-    /// Optional: a saved ssh target to forget; the list shows every target the recent list
-    /// saves, once (FT-FORGET).
-    RemoteForget,
 }
 
 impl ArgKind {
@@ -63,8 +57,6 @@ impl ArgKind {
                 | ArgKind::Recent
                 | ArgKind::RecentFile
                 | ArgKind::Language
-                | ArgKind::Remote
-                | ArgKind::RemoteForget
         )
     }
 }
@@ -245,20 +237,6 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
         ArgKind::Text,
         "Type the command and Enter into the terminal (opens one)",
         run,
-    ),
-    cmd(
-        "remote",
-        "[host|#n]",
-        ArgKind::Remote,
-        "Open a folder of an SSH host as this window's workspace (none: list hosts)",
-        remote,
-    ),
-    cmd(
-        "remote forget",
-        "[host]",
-        ArgKind::RemoteForget,
-        "Forget a saved SSH target: its recent entries, after a question (none: list them); ~/.ssh is not touched",
-        remote_forget,
     ),
     cmd(
         "ws add",
@@ -483,23 +461,15 @@ pub enum Submit {
 /// Enter: a complete command runs; a partial name takes the highlighted command (run when it
 /// needs no argument); an empty choice takes the highlighted value.
 pub fn submit(lang: crate::i18n::Lang, input: &str, rows: &[Row], selected: usize) -> Submit {
-    // A listed choice with nothing typed yet ("/ws recent "): the highlighted value. The
-    // remote lists always run their highlighted row: what was typed is its first row when it is
-    // a target.
+    // A listed choice with nothing typed yet ("/ws recent "): the highlighted value.
     if let Some((c, typed)) = in_argument(input)
-        && (typed.is_empty() || matches!(c.arg, ArgKind::Remote | ArgKind::RemoteForget))
+        && typed.is_empty()
         && c.arg.picks_from_list()
         && let Some(row) = rows.get(selected)
         && let Ok((listed, arg)) = parse(lang, &row.fill)
+        && !arg.is_empty()
     {
-        // A listed word naming another command (`/remote forget`) goes in the input: Enter on
-        // it never runs what was typed as the first command's argument.
-        if listed.name != c.name {
-            return Submit::Fill(row.fill.clone());
-        }
-        if !arg.is_empty() {
-            return Submit::Run(listed, arg);
-        }
+        return Submit::Run(listed, arg);
     }
     let err = match parse(lang, input) {
         Ok((c, arg)) => return Submit::Run(c, arg),
@@ -576,8 +546,6 @@ fn candidates(app: &App, c: &SlashCommand, arg: &str) -> Vec<(String, String)> {
             )
             .collect(),
         ArgKind::Setting => setting_candidates(app, arg),
-        ArgKind::Remote => super::remote::rows(app, arg, &[]),
-        ArgKind::RemoteForget => super::remote::forget_rows(app, arg),
     }
 }
 
@@ -898,9 +866,6 @@ pub fn prepare(app: &mut App, input: &str) {
     let Some((c, arg)) = in_argument(input) else {
         return;
     };
-    if c.arg == ArgKind::Remote {
-        return;
-    }
     if !matches!(c.arg, ArgKind::Path { .. }) {
         return;
     }
@@ -1077,25 +1042,6 @@ fn reload_file(app: &mut App, _: &str) -> Result<(), String> {
 fn reload_ide(app: &mut App, _: &str) -> Result<(), String> {
     app.run_command("ide.reload", CmdArgs::None);
     Ok(())
-}
-
-fn remote(app: &mut App, arg: &str) -> Result<(), String> {
-    if arg.is_empty() {
-        palette::open(app);
-        set_input(app, super::remote::SLASH);
-        return Ok(());
-    }
-    super::remote::slash(app, arg)
-}
-
-/// `/remote forget [host]`: no word shows the saved targets (none saved: the message).
-fn remote_forget(app: &mut App, arg: &str) -> Result<(), String> {
-    if arg.is_empty() && !super::remote::forget_rows(app, "").is_empty() {
-        palette::open(app);
-        set_input(app, super::remote::FORGET_SLASH);
-        return Ok(());
-    }
-    super::remote::forget_slash(app, arg)
 }
 
 fn term_right(app: &mut App, _: &str) -> Result<(), String> {

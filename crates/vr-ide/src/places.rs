@@ -36,7 +36,7 @@ pub enum SshState {
     /// Closed, `lifecycle::link_given_up`); its section shows it disconnected, its documents
     /// and held saves stay, and Enter or Retry connects again into the same place.
     Live(Box<Live>),
-    /// No connection at all: restored from a session (SEC-S5), or the connection already taken
+    /// No connection at all: restored without a connection (SEC-S5), or the connection already taken
     /// out to end on a worker or to be replaced by a new one. Every path sets `gave_up` to
     /// false: a give-up is the `Live` case above. Enter or a click connects.
     Disconnected { gave_up: bool },
@@ -47,8 +47,7 @@ pub struct Live {
     pub remote: Remote,
     /// The server's file system under this place's id: takes only this place's paths.
     pub fs: PlaceFs,
-    /// The typed server file system for helper calls (open a server folder as a root, the
-    /// server folder picker); `None` for a place made without the connect flow (tests).
+    /// The typed server file system for helper calls; `None` for a place made without the connect flow (tests).
     pub server: Option<RemoteFs>,
     /// The ssh link and the reconnect supervisor; `None` for a place made without the connect
     /// flow ([`App::add_server_place`], tests and the guard harness).

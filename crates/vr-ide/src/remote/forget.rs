@@ -1,9 +1,8 @@
-//! Forget SSH target (D126, spec P4 item 10, AC-S7): `remote.forget` and the section menu of
-//! an SSH place remove everything vr-ide keeps for that place's target, so the IDE no longer
-//! offers it: the place and its section (a live place is disconnected first, its helper,
-//! terminals ending as with `remote.disconnect`), its `[[ssh]]` session entry
-//! (the session is written at once), its `remote-recent` entries, its
-//! recovery copies (only those the question listed) and the helper vr-ide installed on the
+//! Forget SSH target (D126, spec P4 item 10, AC-S7): forgetting an SSH place removes everything
+//! vr-ide keeps for that place's target, so the IDE no longer offers it: the place and its section
+//! (a live place is disconnected first, its helper and terminals ending as on a close), its
+//! saved-connection record, its recovery copies (only those the
+//! question listed) and the helper vr-ide installed on the
 //! server (over the place's own link, after the helper ended and before the link closes).
 //!
 //! Every step is decided here by code; the user answers one question (Forget / Cancel, Cancel
@@ -13,11 +12,6 @@
 //! place on the same server (the same helper install id) keeps that server's helper and
 //! recovery copies, and so does a place whose server is not known yet (it may be the same
 //! one). Who may still use the copies is decided again at the moment they are deleted.
-//!
-//! `/remote forget <target>` reaches a target without a section: every target the recent list
-//! (`remote-recent`) saves is listed once, and after one question (Forget / Cancel,
-//! Cancel selected) only its entries in that list go. A target with an open SSH place in the
-//! window gets the full question above instead. `~/.ssh` is not touched there either.
 
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -29,7 +23,6 @@ use vr_remote::ssh::scripts::InstallDir;
 use crate::app::App;
 use crate::commands::dialog::DialogAction;
 use crate::places::PlaceId;
-use crate::ssh::Target;
 use crate::ui::dialog::{ConfirmDialog, DialogWidget};
 use crate::ui::safe_text::sanitize;
 
@@ -83,19 +76,11 @@ impl Holder {
     }
 }
 
-/// `remote.forget`: asks about the command's SSH place (the active one, else the window's only
-/// one; with none or several, one notice says why).
-pub fn forget(app: &mut App) {
-    if let Some(id) = lifecycle::command_place(app) {
-        ask(app, id);
-    }
-}
-
 /// The one question before forgetting SSH place `id`: what goes (section, session entry,
-/// recent entries, the helper or why it stays), what ends now (unsaved files are not kept),
+/// the helper or why it stays), what ends now (unsaved files are not kept),
 /// the recovery copies that are deleted, and that `~/.ssh` is not touched. Forget / Cancel,
 /// Cancel selected.
-pub(crate) fn ask(app: &mut App, id: PlaceId) {
+pub fn ask(app: &mut App, id: PlaceId) {
     if app.places.ssh(id).is_none() {
         return;
     }
@@ -155,17 +140,16 @@ fn listed_names(app: &App, files: &[PathBuf]) -> String {
     names.join(", ")
 }
 
-/// Forget confirmed for SSH place `id`: (1) the place closes as on `remote.disconnect`, with
-/// the helper removed over its link when it is up ([`helper_plan`]); (2) every recent entry
-/// of its target goes, in memory and in its file; (3) the session is written without its
-/// entry; (4) of the recovery copies the question listed (`files`), those that are still
+/// Forget confirmed for SSH place `id`: (1) the place closes as on any close, with
+/// the helper removed over its link when it is up ([`helper_plan`]); (2) the session is written without its
+/// entry; (3) of the recovery copies the question listed (`files`), those that are still
 /// copies of the place's server when they are deleted go, unless another open place may use
 /// them by then ([`delete_recovery`]). A place closed meanwhile is not forgotten (nothing
 /// happens). Notices say what was done.
 pub fn answer(app: &mut App, id: PlaceId, files: &[PathBuf]) {
-    let Some(raw) = app.places.ssh(id).map(|s| s.target.clone()) else {
+    if app.places.ssh(id).is_none() {
         return;
-    };
+    }
     let target = crate::remote::host(app, id);
     let helper = helper_plan(app, id);
     let copies_unmatched = unmatched(app, id);
@@ -194,10 +178,6 @@ pub fn answer(app: &mut App, id: PlaceId, files: &[PathBuf]) {
         return;
     }
     app.remote_ui.removals.extend(removal);
-    let recent_ok = match crate::ssh::Target::parse(&raw) {
-        Some(t) => app.remote_ui.forget_recent(&t),
-        None => true,
-    };
     crate::session::save_now(app);
     let text = app.tf("rforget.done", &[("target", &target)]);
     app.info(text);
@@ -237,10 +217,6 @@ pub fn answer(app: &mut App, id: PlaceId, files: &[PathBuf]) {
             "rforget.recovery_failed",
             &[("target", &target), ("files", &failed.join(", "))],
         );
-        app.warn(text);
-    }
-    if !recent_ok {
-        let text = app.tf("rforget.recent_failed", &[("target", &target)]);
         app.warn(text);
     }
     if copies_unmatched {
@@ -459,176 +435,5 @@ pub fn tick(app: &mut App) {
             }
         }
         app.dirty = true;
-    }
-}
-
-// ---- `/remote forget`: a saved target without a section (FT-FORGET) ----------------------------
-
-/// A target `/remote forget` lists: the validated target as first seen, and how many entries
-/// of the recent list reach it (the same matches the forget takes out).
-#[derive(Debug, Clone)]
-pub(crate) struct Saved {
-    pub(crate) target: Target,
-    /// `remote-recent` entries of the target ([`crate::ssh::Target::same_place`]).
-    pub(crate) workspaces: usize,
-    /// An open SSH place of the window with that target: the full Forget question goes there.
-    pub(crate) place: Option<PlaceId>,
-}
-
-/// The open SSH place of the window whose target is `t` (however either was written).
-fn open_place(app: &App, t: &Target) -> Option<PlaceId> {
-    (app.places.all().iter())
-        .find(|s| Target::parse(&s.target).is_some_and(|o| o.same_place(t)))
-        .map(|s| s.id())
-}
-
-/// Every target vr-ide has saved for this window, each once: the targets of `remote-recent`,
-/// then open SSH places not in it; most recent first.
-pub(crate) fn saved(app: &App) -> Vec<Saved> {
-    let remote = (app.remote_ui.recent.iter()).filter_map(|e| Target::parse(&e.host));
-    let places = (app.places.all().iter()).filter_map(|s| Target::parse(&s.target));
-    let mut out: Vec<Saved> = Vec::new();
-    for t in remote.chain(places) {
-        if out.iter().any(|s| s.target.same_place(&t)) {
-            continue;
-        }
-        let workspaces = (app.remote_ui.recent.iter())
-            .filter(|e| Target::parse(&e.host).is_some_and(|h| h.same_place(&t)))
-            .count();
-        let place = open_place(app, &t);
-        out.push(Saved {
-            target: t,
-            workspaces,
-            place,
-        });
-    }
-    out
-}
-
-/// The list rows of `/remote forget <typed>` as (value, label): the saved targets whose text
-/// holds what is typed (any case), a typed form of a saved target first; each label says
-/// where it is saved and whether a place of it is open. Typed text that names no saved target
-/// comes first as an info row (empty value: Enter runs what was typed, which says nothing is
-/// saved for it or that it is not a valid target), so Enter never asks about a target that
-/// merely holds the typed text; those stay below, reached with Down.
-pub(crate) fn rows(app: &App, typed: &str) -> Vec<(String, String)> {
-    let typed = typed.trim();
-    let needle = typed.to_lowercase();
-    let exact = Target::parse(typed);
-    let mut list = saved(app);
-    list.retain(|s| {
-        exact.as_ref().is_some_and(|t| t.same_place(&s.target))
-            || s.target.as_str().to_lowercase().contains(&needle)
-    });
-    list.sort_by_key(|s| !exact.as_ref().is_some_and(|t| t.same_place(&s.target)));
-    let named = (exact.as_ref()).is_some_and(|t| list.iter().any(|s| t.same_place(&s.target)));
-    let typed_row = (!typed.is_empty() && !named).then(|| {
-        let (shown, why) = match &exact {
-            Some(t) => (t.as_str().to_string(), app.t("rforget.row_nothing")),
-            None => (sanitize(typed), app.t("ssh.err_not_valid")),
-        };
-        (String::new(), format!("{shown}  {why}"))
-    });
-    let saved_rows = list.iter().map(|s| {
-        let mut notes = Vec::new();
-        if s.workspaces > 0 {
-            notes.push(app.tf("rforget.row_remote", &[("n", &s.workspaces)]));
-        }
-        if s.place.is_some() {
-            notes.push(app.t("rforget.row_open").to_string());
-        }
-        let value = s.target.as_str().to_string();
-        (value.clone(), format!("{value}  {}", notes.join(" · ")))
-    });
-    typed_row.into_iter().chain(saved_rows).collect()
-}
-
-/// `/remote forget <target>`: the target goes through the one target validator first; an
-/// open place of it gets the full Forget question ([`ask`]); otherwise its recent entries get
-/// the question of [`ask_saved`]. `Err`: the message under the input (not a valid target,
-/// nothing saved).
-pub(crate) fn slash(app: &mut App, arg: &str) -> Result<(), String> {
-    let arg = arg.trim();
-    if arg.is_empty() {
-        return Err(app.t("rforget.none_saved").to_string());
-    }
-    let Some(t) = Target::parse(arg) else {
-        return Err(app.t("ssh.err_not_valid").to_string());
-    };
-    if let Some(id) = open_place(app, &t) {
-        ask(app, id);
-        return Ok(());
-    }
-    if !ask_saved(app, &t) {
-        return Err(app.tf("rforget.nothing_saved", &[("target", &t.as_str())]));
-    }
-    Ok(())
-}
-
-/// The question before forgetting saved target `t` (no place of it open): the recent entries
-/// that go, named one by one up to [`LISTED`] per list, that nothing else changes and that
-/// `~/.ssh` is not touched. Forget / Cancel, Cancel selected. `false`: nothing is saved for
-/// it (no question).
-fn ask_saved(app: &mut App, t: &Target) -> bool {
-    let workspaces: Vec<String> = (app.remote_ui.recent.iter())
-        .filter(|e| Target::parse(&e.host).is_some_and(|h| h.same_place(t)))
-        .map(|e| {
-            let folders: Vec<String> = (e.folders.iter())
-                .map(|f| sanitize(&f.to_string_lossy()))
-                .collect();
-            format!("{} {}", e.host, folders.join(", "))
-        })
-        .collect();
-    if workspaces.is_empty() {
-        return false;
-    }
-    let target = t.as_str().to_string();
-    let mut parts = vec![app.tf("rforget.ask_saved", &[("target", &target)])];
-    if !workspaces.is_empty() {
-        let rows = listed_rows(app, &workspaces);
-        parts.push(app.tf("rforget.ask_saved_remote", &[("rows", &rows)]));
-    }
-    parts.push(app.t("rforget.ask_saved_rest").to_string());
-    parts.push(app.t("rforget.ask_ssh").to_string());
-    let title = app.tf("rforget.title", &[("target", &target)]);
-    let buttons = [app.t("rforget.forget"), app.t("dialog.cancel")];
-    let mut dialog = ConfirmDialog::new(title, parts.join(" "), &buttons);
-    dialog.selected = buttons.len() - 1;
-    app.open_dialog(
-        DialogWidget::Confirm(dialog),
-        DialogAction::RemoteForgetSaved { target },
-    );
-    true
-}
-
-/// `rows` joined for a question, past [`LISTED`] the rest counted.
-fn listed_rows(app: &App, rows: &[String]) -> String {
-    let mut shown: Vec<String> = rows.iter().take(LISTED).cloned().collect();
-    if rows.len() > LISTED {
-        let rest = rows.len() - LISTED;
-        shown.push(app.tf("rforget.more", &[("n", &rest)]));
-    }
-    shown.join("; ")
-}
-
-/// Forget confirmed for saved target `target`: every entry of it leaves the recent list, in
-/// memory and in its file (rewritten atomically, only when it held one), and one
-/// notice says so, or that the file could not be rewritten. A place of it opened while the
-/// question was up gets the full Forget question instead, so its section is never left behind.
-pub fn answer_saved(app: &mut App, target: &str) {
-    let Some(t) = Target::parse(target) else {
-        return;
-    };
-    if let Some(id) = open_place(app, &t) {
-        ask(app, id);
-        return;
-    }
-    let remote = app.remote_ui.forget_recent(&t);
-    if remote {
-        let text = app.tf("rforget.saved_done", &[("target", &target)]);
-        app.info(text);
-    } else {
-        let text = app.tf("rforget.recent_failed", &[("target", &target)]);
-        app.warn(text);
     }
 }

@@ -175,10 +175,9 @@ const MARKED: &[(&str, &str, usize)] = &[
     ("app.rs", "local-state", 3),
     // S13b: the go-to-file index of a place lists that place's own folders.
     ("app.rs", "own-place", 1),
-    // S13c: `save_workspace` takes its file as a `LocalPath`; a server place's folders go back
-    // to its own recent list and helper (`Workspace::on`).
+    // S13c: `save_workspace` takes its file as a `LocalPath`; a server place's folders go to
+    // its own helper (`Workspace::on`).
     ("app_workspace.rs", "local", 7),
-    ("app_workspace.rs", "own-place", 2),
     // S10a2: per-section watches of an SSH place (its own section's folders); S13a: the two
     // `Tree::new` lines (no I/O; listings go through the place's file system).
     ("commands/explorer.rs", "guarded", 11),
@@ -205,8 +204,6 @@ const MARKED: &[(&str, &str, usize)] = &[
     // S13a: `spawn_remote` sends the place's own folder to that place's server (SEC-S6);
     // S13b: a place's missing folders are matched with that place's roots.
     ("commands/terminal.rs", "own-place", 2),
-    // S13b: the folder picker of an SSH place starts in that place's folder.
-    ("commands/workspace.rs", "own-place", 1),
     ("folder_picker.rs", "guarded", 3),
     ("git.rs", "guarded", 9),
     ("git.rs", "local-state", 2),
@@ -232,8 +229,6 @@ const MARKED: &[(&str, &str, usize)] = &[
     ("places.rs", "own-place", 2),
     // S15: Forget lists and deletes the place's copies in vr-ide's own recovery folder.
     ("remote/forget.rs", "local-state", 4),
-    // S13c: a place's folders compared with the ones released on its own helper.
-    ("remote/lifecycle.rs", "own-place", 1),
     // S13c: the folders a place reconnects to on its own server.
     ("remote/mod.rs", "own-place", 1),
     ("workspace.rs", "guarded", 5),
@@ -1170,7 +1165,7 @@ fn place_audit_classifies_test_and_local_state_files() {
     assert!(is_test_file("ssh/tests.rs"));
     assert!(is_test_file("ui/tests/preview.rs"));
     assert!(!is_test_file("app.rs"));
-    assert!(is_local_state("ssh/remote_recent.rs"));
+    assert!(is_local_state("ssh/mod.rs"));
     assert!(is_local_state("theme/ansi.rs"));
     assert!(is_local_state("cleanup/mod.rs"));
     assert!(!is_local_state("commands/terminal.rs"));

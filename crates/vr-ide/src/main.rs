@@ -9,6 +9,11 @@ use vr_ide::frontend::{self, Crossterm, Frontend, restore_terminal};
 use vr_ide::{cli, clipboard, detach, event_loop, recovery, reload, session, ui};
 
 fn main() -> Result<()> {
+    // ssh running vr-ide as its askpass program (SEC-S2-11): before every other dispatch, so no
+    // logger, config, panic hook, terminal or keyring code runs in that process.
+    if let Some(code) = vr_ide::ssh_conn::askpass_child::run_if_asked() {
+        std::process::exit(code);
+    }
     let mut argv = std::env::args_os();
     let argv0 = argv.next().unwrap_or_default();
     let mut args: Vec<_> = argv.collect();

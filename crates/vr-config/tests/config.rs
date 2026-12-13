@@ -69,7 +69,6 @@ const KEYSET_V2: &[(&str, &str, &str)] = &[
     ("global", "f3", "focus.editor"),
     // The welcome screen's Add workspace button (run 7, D2).
     ("global", "shift+f1", "workspace.add_workspace"),
-    ("global", "ctrl+f1", "remote.connect"),
     // Explorer focus. ctrl+n there asks File / Folder first (user change to the spec).
     ("explorer", "f2", "explorer.rename"),
     ("explorer", "ctrl+n", "explorer.new"),
@@ -83,8 +82,7 @@ const KEYSET_V2: &[(&str, &str, &str)] = &[
 
 /// Keys the spec removed (T21 "Removed"; ctrl+f2 by the user's later change; f3 / shift+f3,
 /// ctrl+f4 and ctrl+f12 by D279 / D280): bound nowhere. ctrl+f7, kept free for T19, is the
-/// panel position key now. ctrl+i came back as the edit key (D30); ctrl+f1 came back as SSH:
-/// Connect to Host (R28d).
+/// panel position key now. ctrl+i came back as the edit key (D30).
 const REMOVED_V2: &[&str] = &[
     "ctrl+]", "ctrl+u", "ctrl+t", "shift+f3", "ctrl+f2", "ctrl+f3", "ctrl+f5", "ctrl+f4",
 ];
@@ -161,7 +159,6 @@ const KNOWN: &[&str] = &[
     "terminal.new",
     "terminal.close",
     "editor.toggle_blame",
-    "remote.connect",
 ];
 
 #[test]

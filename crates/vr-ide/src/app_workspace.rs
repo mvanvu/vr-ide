@@ -6,9 +6,8 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, TryRecvError};
 use std::time::Duration;
 
-use vr_core::place::{At, LocalPath, PlaceId};
+use vr_core::place::{At, LocalPath};
 use vr_core::{DiskVersion, Document};
-use vr_remote::fs::RemoteFs;
 
 use crate::app::{App, RootInfo};
 use crate::commands;
@@ -22,29 +21,6 @@ use crate::workspace::{Root, RootId, Workspace, WorkspaceError};
 /// A local disk answers well within it, so the result (or the error under the F1 input)
 /// comes at once; a hung mount leaves the UI responsive and the result comes later.
 pub const JOB_WAIT: Duration = Duration::from_millis(300);
-
-/// Opens the server folder `path` on the helper (runs on a workspace job's thread) and returns
-/// the path the server resolved; the helper's error text is made safe to show (SEC-R10).
-fn open_server_root(fs: &RemoteFs, path: &Path) -> Result<PathBuf, WorkspaceError> {
-    let real = fs.open_root(path).map_err(|e| {
-        WorkspaceError::Io(
-            path.to_path_buf(),
-            crate::ui::safe_text::sanitize(&e.to_string()),
-        )
-    })?;
-    // Workspace files and the recent lists are TOML: such a folder would come back as another.
-    if real.to_str().is_none() {
-        return Err(WorkspaceError::NotUtf8(real));
-    }
-    Ok(real)
-}
-
-/// An SSH place without a live connection (or made without the connect flow) has no helper
-/// to ask: refused with one notice naming the place.
-fn no_server(app: &App, place: PlaceId) -> WorkspaceError {
-    let target = crate::remote::host(app, place);
-    WorkspaceError::File(app.tf("place.not_connected", &[("target", &target)]))
-}
 
 /// What a workspace job found.
 #[derive(Debug)]
@@ -68,9 +44,6 @@ pub struct WsJob {
     /// The answer, kept while a dialog or the palette is open (applying it then would
     /// replace what the user is doing).
     held: Option<JobDone>,
-    /// The SSH place whose section a server folder job adds to (`replace`: the folder becomes
-    /// the place's only one, Open); `None` for LOCAL's own jobs.
-    server: Option<(PlaceId, bool)>,
 }
 
 #[cfg(test)]
@@ -112,7 +85,7 @@ impl App {
     /// Shows `picker` as the modal folder picker popup (the palette and the explorer menu
     /// close); `why` says what the pick does.
     pub(crate) fn show_folder_picker(&mut self, picker: FolderPicker, why: PickFor) {
-        let adds = matches!(why, PickFor::AddWorkspace | PickFor::AddFolder(_));
+        let adds = matches!(why, PickFor::AddWorkspace);
         let picker = picker.adding(adds);
         commands::palette::close(self);
         self.explorer.menu = None;
@@ -133,14 +106,6 @@ impl App {
             return;
         };
         self.dirty = true;
-        // The SSH connect's picker (R28): Esc ends the connect too, closing its master.
-        if why == PickFor::RemoteConnect {
-            match picked {
-                Some(path) => crate::remote::folder_picked(self, path),
-                None => crate::remote::picker_cancelled(self),
-            }
-            return;
-        }
         let Some(path) = picked else {
             return;
         };
@@ -151,19 +116,6 @@ impl App {
                     self.error(self.tf("ws.add_failed", &[("error", &e.message(self.lang()))]));
                 }
             }
-            PickFor::AddFolder(place) => {
-                if let Some(Err(e)) = self.add_server_root(place, &path, false) {
-                    self.error(
-                        self.tf("ws.add_folder_error", &[("error", &e.message(self.lang()))]),
-                    );
-                }
-            }
-            PickFor::OpenServerFolder(place) => {
-                if let Some(Err(e)) = self.add_server_root(place, &path, true) {
-                    self.error(self.tf("ws.add_failed", &[("error", &e.message(self.lang()))]));
-                }
-            }
-            PickFor::RemoteConnect => {}
         }
     }
 
@@ -202,7 +154,6 @@ impl App {
                     what,
                     rx,
                     held: None,
-                    server: None,
                 });
                 None
             }
@@ -234,32 +185,22 @@ impl App {
         if busy {
             return;
         }
-        let Some((done, server)) = self
-            .ws_job
-            .take()
-            .and_then(|j| j.held.map(|d| (d, j.server)))
-        else {
+        let Some(done) = self.ws_job.take().and_then(|j| j.held) else {
             return;
         };
-        // An Add Folder or Open (`Some(replace)`), local or server, says its refusal as it does when
-        // the answer came in time (`answer_folder_picker`).
-        let (result, server_replace) = match done {
-            JobDone::Add(r) => match server {
-                Some((place, replace)) => (
-                    self.finish_server_add(place, r, replace).map(|_| ()),
-                    Some(replace),
-                ),
-                None => (self.finish_add(r).map(|_| ()), Some(true)),
-            },
-            JobDone::Open(r) => (self.finish_open(r), None),
-            JobDone::AddAll(r) => (self.finish_add_all(r), None),
+        // An Add Folder says its refusal as it does when the answer came in time
+        // (`answer_folder_picker`).
+        let (result, adds) = match done {
+            JobDone::Add(r) => (self.finish_add(r).map(|_| ()), true),
+            JobDone::Open(r) => (self.finish_open(r), false),
+            JobDone::AddAll(r) => (self.finish_add_all(r), false),
         };
         if let Err(e) = result {
             let error = e.message(self.lang());
-            match server_replace {
-                Some(false) => self.error(self.tf("ws.add_folder_error", &[("error", &error)])),
-                Some(true) => self.error(self.tf("ws.add_failed", &[("error", &error)])),
-                None => self.warn(self.tf("ws.error", &[("error", &error)])),
+            if adds {
+                self.error(self.tf("ws.add_failed", &[("error", &error)]));
+            } else {
+                self.warn(self.tf("ws.error", &[("error", &error)]));
             }
         }
         self.dirty = true;
@@ -268,7 +209,7 @@ impl App {
     /// Add Folder as the user asks for it: the checks that stat run off the UI thread.
     /// `None` while they still run (the result comes as a notice).
     pub fn add_root_checked(&mut self, path: &Path) -> Option<Result<RootId, WorkspaceError>> {
-        // LOCAL's folders (`App.workspace`); an SSH place's go through `add_server_root`.
+        // LOCAL's folders (`App.workspace`).
         let roots = self.workspace.local_named_paths();
         let target = path.to_path_buf();
         #[cfg(test)]
@@ -287,99 +228,6 @@ impl App {
             JobDone::Add(r) => Some(self.finish_add(r)),
             JobDone::Open(_) | JobDone::AddAll(_) => None,
         }
-    }
-
-    /// Add Folder (or Open, `replace`) on SSH place `place`: its helper opens the server folder
-    /// `path` off the UI thread (a missing folder or a file is refused by the server); the
-    /// folder it resolved then goes to the place's own section ([`App::finish_server_add`]).
-    /// Nothing is looked up on this disk and `App.workspace` (LOCAL's) is never touched.
-    pub(crate) fn add_server_root(
-        &mut self,
-        place: PlaceId,
-        path: &Path,
-        replace: bool,
-    ) -> Option<Result<RootId, WorkspaceError>> {
-        let fs = self
-            .places
-            .ssh(place)
-            .and_then(|s| s.live())
-            .and_then(|l| l.server.clone());
-        let Some(fs) = fs else {
-            return Some(Err(no_server(self, place)));
-        };
-        let target = path.to_path_buf();
-        // The name is a server's: its notices show it made safe (SEC-R10).
-        let shown = crate::ui::safe_text::sanitize(&path.display().to_string());
-        let done = self.run_ws_job(
-            self.tf("ws.job_add_folder", &[("path", &shown)]),
-            move || JobDone::Add(open_server_root(&fs, &target)),
-        );
-        let Some(done) = done else {
-            // Still checked: the late answer is matched to this path and this place
-            // (`drain_ws_job`).
-            if let Some(job) = &mut self.ws_job {
-                job.server = Some((place, replace));
-            }
-            return None;
-        };
-        match done {
-            JobDone::Add(r) => self.finish_server_add(place, r, replace).transpose(),
-            JobDone::Open(_) | JobDone::AddAll(_) => None,
-        }
-    }
-
-    /// Adds the server folder the helper resolved to SSH place `place`'s section (`replace`:
-    /// as its only folder). Compared with the place's stored folders only; a folder nested in
-    /// (or holding) one of them, or already there, is refused with one notice (no Replace
-    /// question for a section). Server-named text is made safe to show (SEC-R10). Then the
-    /// section, its watches and its git follow.
-    fn finish_server_add(
-        &mut self,
-        place: PlaceId,
-        checked: Result<PathBuf, WorkspaceError>,
-        replace: bool,
-    ) -> Result<Option<RootId>, WorkspaceError> {
-        let lang = self.lang();
-        let safe = |e: WorkspaceError| {
-            WorkspaceError::File(crate::ui::safe_text::sanitize(&e.message(lang)))
-        };
-        let canon = checked.map_err(safe)?;
-        let Some(s) = self.places.ssh_mut(place) else {
-            return Err(no_server(self, place));
-        };
-        let mut next = if replace {
-            Workspace::empty_in(place)
-        } else {
-            s.ws.clone()
-        };
-        let id = next.add_checked(canon).map_err(safe)?;
-        let name = next.get(id).map(|r| r.name.clone()).unwrap_or_default();
-        // place: own-place (the place's recent list, under its own target)
-        let paths = next.on(place);
-        // place: own-place (released on the place's own helper)
-        let old = std::mem::replace(&mut s.ws, next).on(place);
-        // The place's folders go first in the recent remote list (never the local one,
-        // AC-R20, SEC-R27), under the validated target only.
-        let target = s.target.clone();
-        if target != crate::places::NO_TARGET {
-            self.remote_ui.record_recent(&target, paths);
-        }
-        // Folders an Open replaced are closed on the place's helper.
-        crate::remote::lifecycle::release_place_roots(self, place, old);
-        self.place_roots_changed();
-        let msg = crate::ui::safe_text::sanitize(&self.tf("ws.added", &[("name", &name)]));
-        self.info(msg);
-        Ok(Some(id))
-    }
-
-    /// An SSH place's folders changed: its section is listed again, its folders are watched on
-    /// the server, its git follows them.
-    pub(crate) fn place_roots_changed(&mut self) {
-        commands::explorer::sync_places(self);
-        self.ensure_place_watches();
-        self.sync_explorer_watches();
-        crate::git::roots_changed(self);
-        self.dirty = true;
     }
 
     /// Adds the checked folder as one more root (D-WS2-1): nothing is replaced or closed, so
@@ -554,8 +402,7 @@ impl App {
     /// its place (`/ws open` by `slash::arg_place`, the Open picker lists LOCAL's folders), so
     /// nothing here assumes one.
     pub fn open_folder_or_workspace(&mut self, file: LocalPath) -> Result<(), WorkspaceError> {
-        // LOCAL's folders only: an SSH place's Open goes through its own server picker
-        // (`PickFor::OpenServerFolder`).
+        // LOCAL's folders only.
         let what = self.tf("ws.job_open_file", &[("path", &file.as_path().display())]);
         let Some(done) = self.run_ws_job(what, move || {
             JobDone::Open(Workspace::from_folder_or_file(&file))
