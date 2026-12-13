@@ -451,6 +451,9 @@ struct Found {
     cmd: Vec<u8>,
     /// When `cmd` was read.
     at: Instant,
+    /// The sampler's scan count right after `cmd` was read, when the scan is slow enough for
+    /// the count to move meanwhile; `None` takes the scan's own number.
+    scan: Option<u64>,
 }
 
 /// The ssh, askpass, helper and server processes of this test: every one descends from this
@@ -477,6 +480,7 @@ fn our_procs(servers: &[i32], askpass: &Path) -> Vec<Found> {
                 parent,
                 cmd,
                 at: Instant::now(),
+                scan: None,
             });
         }
     }
@@ -488,7 +492,7 @@ fn our_procs(servers: &[i32], askpass: &Path) -> Vec<Found> {
 /// the server's when `server`. A slower scan than [`our_procs`] (all of `/proc`), but it also
 /// finds a process that left the test's process tree: one reparented to init or a subreaper
 /// once its session ended.
-fn procs_in(dirs: &[(PathBuf, bool)], askpass: &Path) -> Vec<Found> {
+fn procs_in(dirs: &[(PathBuf, bool)], askpass: &Path, scans: Option<&AtomicU64>) -> Vec<Found> {
     let mut out = Vec::new();
     for (dir, server) in dirs {
         for p in common::procs_under_ids(dir) {
@@ -508,6 +512,7 @@ fn procs_in(dirs: &[(PathBuf, bool)], askpass: &Path) -> Vec<Found> {
                     parent,
                     cmd,
                     at: Instant::now(),
+                    scan: scans.map(|s| s.load(Ordering::SeqCst)),
                 });
             }
         }
@@ -548,10 +553,16 @@ fn read_env(s: &mut Sample) {
 /// real order.
 fn record(seen: &Mutex<Vec<Sample>>, f: Found, scan: u64, in_tree: bool) {
     let mut all = seen.lock().unwrap_or_else(|p| p.into_inner());
-    if let Some(s) = all.iter().find(|x| x.proc == f.proc)
+    if let Some(s) = all.iter_mut().find(|x| x.proc == f.proc)
         && f.at < s.cmd_at
         && s.cmdlines.last() != Some(&f.cmd)
     {
+        // A program before the latest `exec`: kept (before it) when not recorded yet, so its
+        // command line is still checked for a canary.
+        if !s.cmdlines.contains(&f.cmd) {
+            let last = s.cmdlines.len() - 1;
+            s.cmdlines.insert(last, f.cmd);
+        }
         return;
     }
     let i = match all.iter().position(|x| x.proc == f.proc) {
@@ -584,12 +595,19 @@ fn record(seen: &Mutex<Vec<Sample>>, f: Found, scan: u64, in_tree: bool) {
     read_env(sample);
 }
 
+/// Whether a shell last seen at scan `last` outlived its helper, last seen at scan `helper_last`.
+/// A shell is read by the slower machine scan, which numbers it with the count at its read, one
+/// ahead of the tree walk that last saw the helper when both were alive then.
+fn outlived(last: u64, helper_last: Option<u64>) -> bool {
+    helper_last.is_some_and(|h| last > h + 1)
+}
+
 /// Samples this test's processes until stopped: every command line a process had, and its
 /// environment for its latest program. One thread walks the test's process tree
 /// ([`our_procs`]) about every millisecond, short enough to see an askpass child that lives a
 /// few milliseconds; another scans the whole machine by folder ([`procs_in`] over `dirs`), so a
 /// process that left the tree is sampled too. Both number their finds with the tree walk's
-/// scan count (the machine scan with the count from before it started).
+/// scan count (the machine scan reads it per find, right after reading its command line).
 struct Sampler {
     stop: Arc<AtomicBool>,
     seen: Arc<Mutex<Vec<Sample>>>,
@@ -618,8 +636,8 @@ impl Sampler {
             let (stop, seen) = (stop.clone(), seen.clone());
             std::thread::spawn(move || {
                 while !stop.load(Ordering::SeqCst) {
-                    let scan = scans.load(Ordering::SeqCst);
-                    for f in procs_in(&dirs, &askpass) {
+                    for f in procs_in(&dirs, &askpass, Some(&scans)) {
+                        let scan = f.scan.unwrap_or(0);
                         record(&seen, f, scan, false);
                     }
                     std::thread::sleep(Duration::from_millis(5));
@@ -1209,7 +1227,7 @@ fn masters_of(state: &Path) -> Vec<common::Proc> {
 /// server's folder): one that outlived its sshd session is still counted.
 fn helpers_of(sshd: &RealSshd) -> Vec<common::Proc> {
     let askpass = fs::canonicalize(ASKPASS).unwrap();
-    let helpers: Vec<Found> = (procs_in(&[(sshd.dir.clone(), true)], &askpass).into_iter())
+    let helpers: Vec<Found> = (procs_in(&[(sshd.dir.clone(), true)], &askpass, None).into_iter())
         .filter(|f| f.kind == Kind::Helper)
         .collect();
     // Not a helper's fork on its way to run a terminal's shell.
@@ -1474,7 +1492,7 @@ fn sec_s2_28_canary_sweep_add_test_connect_drop_reconnect_disconnect_remove() {
         ));
     }
     for s in (samples.iter()).filter(|s| s.kind == Kind::Server && s.parent == helper.pid) {
-        if Some(s.last_scan) > helper_last {
+        if outlived(s.last_scan, helper_last) {
             problems.push(format!(
                 "AC-9: a shell of the helper outlived it: {:?}",
                 s.cmdlines
@@ -1965,5 +1983,46 @@ impl Drop for KillOnDrop {
         if common::alive(self.0) {
             common::signal(self.0, rustix::process::Signal::KILL);
         }
+    }
+}
+
+#[cfg(test)]
+mod sampler_bookkeeping {
+    use super::*;
+
+    fn found(cmd: &[u8], at: Instant) -> Found {
+        Found {
+            kind: Kind::Server,
+            proc: common::Proc {
+                pid: 4242,
+                start: 7,
+            },
+            parent: 1,
+            cmd: cmd.to_vec(),
+            at,
+            scan: None,
+        }
+    }
+
+    /// A process that ran A and then exec'd B, B recorded first: A is still recorded, before B.
+    #[test]
+    fn a_stale_command_line_never_seen_is_kept_before_the_latest() {
+        let seen = Mutex::new(Vec::new());
+        let t = Instant::now();
+        record(&seen, found(b"B", t + Duration::from_millis(5)), 1, true);
+        record(&seen, found(b"A", t), 1, false);
+        record(&seen, found(b"A", t), 2, false);
+        let all = seen.lock().unwrap();
+        assert_eq!(all[0].cmdlines, vec![b"A".to_vec(), b"B".to_vec()]);
+    }
+
+    /// A shell last seen a scan after the helper's last one is not later than it (a slow scan
+    /// counts its finds one ahead); two scans after is.
+    #[test]
+    fn a_shell_outlives_its_helper_only_past_one_scan() {
+        assert!(!outlived(10, Some(10)));
+        assert!(!outlived(11, Some(10)));
+        assert!(outlived(12, Some(10)));
+        assert!(!outlived(12, None));
     }
 }
