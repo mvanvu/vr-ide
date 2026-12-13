@@ -664,6 +664,114 @@ fn master_config_names_are_never_guessed_when_missing_or_malformed() {
     assert_eq!(c.names, Err(Malformed("port")));
 }
 
+/// `ssh -G` output whose `key` line holds `value`, the other names plain.
+fn names_with(key: &str, value: &str) -> String {
+    let line = |k: &str, plain: &str| format!("{k} {}\n", if k == key { value } else { plain });
+    line("user", "deploy")
+        + &line("hostname", "build.example.org")
+        + &line("hostkeyalias", "pinned-name")
+        + "port 2222\n"
+}
+
+const NAME_KEYS: [&str; 3] = ["user", "hostname", "hostkeyalias"];
+
+#[test]
+fn master_config_names_refuse_control_bidi_and_invisible_characters() {
+    // These names reach the host-key dialog and the `ssh-keygen -R` hint, so no character
+    // that drives the terminal, reorders the text or hides in it is ever taken.
+    let c0 = [
+        "\0",
+        "\x01",
+        "\x07",
+        "\x08",
+        "\x1b",
+        "\x1b[31m",
+        "\x1b]52;c;eA==\x07",
+        "\x1f",
+    ];
+    let del_c1 = ["\x7f", "\u{80}", "\u{85}", "\u{9b}", "\u{9f}"];
+    let bidi = [
+        "\u{202a}", "\u{202b}", "\u{202c}", "\u{202d}", "\u{202e}", "\u{2066}", "\u{2067}",
+        "\u{2068}", "\u{2069}", "\u{061c}",
+    ];
+    let format = [
+        "\u{200b}", "\u{200c}", "\u{200d}", "\u{200e}", "\u{200f}", "\u{2060}", "\u{2064}",
+        "\u{feff}",
+    ];
+    // ssh splits words on ASCII space, TAB and CR only: any other whitespace is part of
+    // ssh's value, so it is never trimmed away into a different name.
+    let spaces = ["\x0b", "\x0c", "\u{a0}", "\u{2028}", "\u{2029}", "\u{3000}"];
+    let malformed = |key: &'static str, value: String| {
+        assert_eq!(
+            names(&names_with(key, &value)),
+            Err(SshNamesError::Malformed(key)),
+            "{key} {value:?}"
+        );
+    };
+    for key in NAME_KEYS {
+        for bad in c0
+            .iter()
+            .chain(&del_c1)
+            .chain(&bidi)
+            .chain(&format)
+            .chain(&spaces)
+        {
+            malformed(key, format!("a{bad}b"));
+            malformed(key, format!("{bad}ab"));
+            malformed(key, format!("ab{bad}"));
+        }
+        // ssh's own separators inside the value make two words.
+        for bad in [" ", "\t", "\r"] {
+            malformed(key, format!("a{bad}b"));
+        }
+        // Around the value they are only separators.
+        let mut padded = names_with(key, "ab").replacen(&format!("{key} ab"), "", 1);
+        padded.push_str(&format!("\t{key}  ab \r\n"));
+        assert!(names(&padded).is_ok(), "{key} {padded:?}");
+        // Bytes that are not UTF-8 come out of the lossy read as U+FFFD: not ssh's name.
+        let mut out = names_with(key, "a@b").into_bytes();
+        let at = out.iter().position(|b| *b == b'@').unwrap();
+        out[at] = 0xff;
+        assert_eq!(
+            parse_master_config(&out).names,
+            Err(SshNamesError::Malformed(key)),
+            "{key} 0xff"
+        );
+    }
+}
+
+#[test]
+fn master_config_names_refuse_a_leading_dash() {
+    // A name shaped like an option never reaches an argv or a hint to run.
+    for key in NAME_KEYS {
+        for value in ["-oProxyCommand=x", "-", "--", "-R"] {
+            assert_eq!(
+                names(&names_with(key, value)),
+                Err(SshNamesError::Malformed(key)),
+                "{key} {value:?}"
+            );
+        }
+    }
+    // Plain names keep their dashes, dots, digits and letters of any script.
+    let n = names(
+        "user d.e-p_l0y\nhostname xn--bcher-kva.example\nhostkeyalias pinned-name.\nport 22\n",
+    )
+    .expect("plain names");
+    assert_eq!(n.user, "d.e-p_l0y");
+    assert_eq!(n.hostname, "xn--bcher-kva.example");
+    assert_eq!(n.host_key_alias.as_deref(), Some("pinned-name."));
+    let n = names("user đặng\nhostname bücher.example\nhostkeyalias 主机\nport 22\n")
+        .expect("non-ASCII names");
+    assert_eq!(
+        (
+            n.user.as_str(),
+            n.hostname.as_str(),
+            n.host_key_alias.as_deref()
+        ),
+        ("đặng", "bücher.example", Some("主机"))
+    );
+}
+
 #[test]
 fn master_config_carries_the_names_from_the_one_ssh_g_run() {
     let r = Rig::new();
