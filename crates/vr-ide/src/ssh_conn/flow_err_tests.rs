@@ -120,11 +120,12 @@ impl Rig {
             .expect("an askpass server");
         inbox.lock().unwrap().push(Question {
             attempt,
-            class,
             reply: Box::new(FakeReply {
                 rig: self.clone(),
                 tag: tag.into(),
+                host_key: matches!(class, PromptClass::HostKey { .. }),
             }),
+            class,
         });
     }
 
@@ -144,6 +145,8 @@ impl Rig {
 struct FakeReply {
     rig: Arc<Rig>,
     tag: String,
+    /// A host-key question: ssh exits with `HostKeyFailed` at once when it is refused.
+    host_key: bool,
 }
 
 impl Reply for FakeReply {
@@ -159,6 +162,9 @@ impl Reply for FakeReply {
 
     fn refuse(self: Box<Self>) -> io::Result<()> {
         self.rig.push(format!("refuse:{}", self.tag));
+        if self.host_key {
+            self.rig.end_next(Err(MasterExit::HostKeyFailed));
+        }
         Ok(())
     }
 }
@@ -211,6 +217,7 @@ impl FakeMaster {
             if let Some(r) = self.rig.waits.lock().unwrap().pop_front() {
                 if r.is_err() {
                     self.failed.store(true, Ordering::SeqCst);
+                    self.rig.push(format!("exit:{}", self.pid));
                 }
                 return r;
             }
@@ -675,6 +682,20 @@ impl World {
         });
     }
 
+    /// A master's login ended (as ssh exits), with no pass of the window meanwhile; then the time
+    /// its attempt's worker needs to report it, so the next pass sees that end.
+    fn until_exit(&self) {
+        let end = Instant::now() + WAIT;
+        while !self.rig.has("exit:") {
+            assert!(
+                Instant::now() < end,
+                "timed out waiting for the master's exit"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
     /// The attempt of `web-prod` ended (no attempt runs any more).
     fn until_ended(&mut self) {
         self.until("the attempt ended", |w| {
@@ -844,7 +865,6 @@ fn an_unknown_host_key_cancel_or_esc_ends_idle_with_one_notice() {
         }
         assert!(w.rig.has("refuse:h"), "{esc}");
         assert!(!w.rig.has("confirm:h"));
-        w.rig.end_next(Err(MasterExit::HostKeyFailed));
         w.until_ended();
         w.passes(10);
         assert_eq!(
@@ -867,7 +887,10 @@ fn an_unknown_host_key_cancel_or_esc_ends_idle_with_one_notice() {
 }
 
 /// F5 / S4: no answer in 2 minutes counts as Cancel: the dialog closes, the key is refused and
-/// the `hk_timeout` notice is told once (never `hk_cancelled` beside it).
+/// the `hk_timeout` notice is told once (never `hk_cancelled` beside it). Both 2-minute timers
+/// end in one pass: the registry's refuses first and ssh exits at once, so the registry's notice
+/// arrives in the next pass, before the dialog's queued refusal is handled. The next attempt's
+/// own Cancel is still told once.
 #[test]
 fn an_unanswered_host_key_closes_after_two_minutes_with_one_timeout_notice() {
     let mut w = World::new();
@@ -875,22 +898,27 @@ fn an_unanswered_host_key_closes_after_two_minutes_with_one_timeout_notice() {
     w.rig.ask(host_key(), "h");
     w.until("S4", World::asks_host_key);
     w.app.tick(Instant::now() + Duration::from_secs(121));
-    w.app.tick(Instant::now() + Duration::from_secs(122));
     assert!(w.rig.has("refuse:h"));
     assert!(!w.asks_host_key(), "the dialog closed");
-    w.rig.end_next(Err(MasterExit::HostKeyFailed));
+    w.until_exit();
+    w.app.tick(Instant::now() + Duration::from_secs(122));
     w.until_ended();
     w.passes(10);
     assert_eq!(w.state(), Some(ConnState::Idle));
     let timeout = "web-prod: no answer about the host key in 2 minutes; nothing was saved";
+    let cancelled = "web-prod: host key not accepted; nothing was saved";
     assert_eq!(w.told(timeout), 1, "{:?}", w.notices());
-    assert_eq!(
-        w.told("web-prod: host key not accepted; nothing was saved"),
-        0,
-        "{:?}",
-        w.notices()
-    );
+    assert_eq!(w.told(cancelled), 0, "{:?}", w.notices());
     assert_eq!(w.rig.plans.load(Ordering::SeqCst), 1);
+    w.connect_held();
+    w.rig.ask(host_key(), "again");
+    w.until("S4 again", World::asks_host_key);
+    w.choose(1);
+    w.until_ended();
+    w.passes(10);
+    assert_eq!(w.told(cancelled), 1, "{:?}", w.notices());
+    assert_eq!(w.told(timeout), 1, "{:?}", w.notices());
+    assert_eq!(w.rig.plans.load(Ordering::SeqCst), 2);
 }
 
 /// SEC-S2-17: Enter during the input guard does nothing, and Enter on the default [Cancel]
@@ -986,7 +1014,10 @@ fn an_automatic_reconnect_that_needs_the_user_stops_at_once_without_a_question()
             }
         };
         assert!(w.app.dialog.is_none(), "{case:?}: nothing asks the user");
-        w.rig.end_next(Err(exit));
+        // A refused host-key question ends ssh by itself (the rig's ssh).
+        if !matches!(exit, MasterExit::HostKeyFailed) {
+            w.rig.end_next(Err(exit));
+        }
         let (fail, note) = match case {
             Case::HostKey => (Fail::HostKeyUnknown, Note::HostKeyUnknown),
             Case::Locked => (Fail::KeyringLocked, Note::KeyringLocked),
@@ -1038,6 +1069,26 @@ fn an_automatic_reconnect_that_needs_the_user_stops_at_once_without_a_question()
             assert!(line.contains("Connect"), "{line}");
         }
         assert_eq!(w.tabs().len(), 1, "{case:?}: the tab stays");
+        if matches!(case, Case::Changed) {
+            // Connect on the kept place: a new user attempt meets the same changed key, and
+            // nothing offers to accept it.
+            w.rig.end_next(Err(MasterExit::HostKeyChanged));
+            w.menu(SshAction::Connect);
+            w.until("the user attempt", |w| {
+                w.rig.plans.load(Ordering::SeqCst) == 2
+            });
+            w.until_ended();
+            w.passes(10);
+            assert!(w.app.dialog.is_none(), "no dialog");
+            assert!(!w.rig.has("confirm:"), "{:?}", w.rig.log.lock().unwrap());
+            assert!(
+                matches!(w.fail(), Some(Fail::HostKeyChanged { .. })),
+                "{:?}",
+                w.state()
+            );
+            // The lost tabs are not asserted here: `registry::retry` retires them when the
+            // user attempt starts.
+        }
     }
 }
 
@@ -1054,7 +1105,6 @@ fn connect_after_a_reconnect_stopped_at_the_host_key_asks_the_user() {
     });
     w.rig.ask(host_key(), "auto");
     w.until("the refusal", |w| w.rig.has("refuse:auto"));
-    w.rig.end_next(Err(MasterExit::HostKeyFailed));
     w.until("host key unknown", |w| {
         w.fail() == Some(Fail::HostKeyUnknown)
     });

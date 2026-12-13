@@ -154,10 +154,14 @@ pub fn tick(app: &mut App, now: Instant) {
     for r in ssh_form::take_requests(app) {
         form_request(app, r);
     }
+    // The answers given so far are marked before the events: an event may already carry the
+    // registry's notice of a refusal whose dialog told it (its timeout ends with the registry's).
+    let answers = ssh_dialogs::take_answers(app);
+    mark_told(app, &answers);
     for e in registry::take_events(app) {
         route(app, e);
     }
-    for a in ssh_dialogs::take_answers(app) {
+    for a in answers.into_iter().chain(ssh_dialogs::take_answers(app)) {
         answered(app, a);
     }
     finish_removing(app);
@@ -616,20 +620,31 @@ fn state_changed(app: &mut App, id: ConnId) {
     notice(app, note, id);
 }
 
+/// Marks the host-key refusals among `answers` whose dialog was shown (Cancel, Esc, its
+/// timeout): that dialog told the refusal, so the registry's notice of it is skipped once.
+fn mark_told(app: &mut App, answers: &[Answer]) {
+    let w = &mut app.ssh.actions;
+    for a in answers {
+        if let Answer::HostKey {
+            id,
+            attempt,
+            accept: false,
+        } = a
+            && w.asked.contains(&(*id, *attempt))
+            && !w.hk_told.contains(id)
+        {
+            w.hk_told.push(*id);
+        }
+    }
+}
+
 fn answered(app: &mut App, a: Answer) {
     match a {
         Answer::HostKey {
             id,
             attempt,
             accept,
-        } => {
-            // A refusal from a dialog that was shown: the dialog told it.
-            let w = &mut app.ssh.actions;
-            if !accept && w.asked.contains(&(id, attempt)) && !w.hk_told.contains(&id) {
-                w.hk_told.push(id);
-            }
-            registry::answer_host_key(app, id, attempt, accept);
-        }
+        } => registry::answer_host_key(app, id, attempt, accept),
         Answer::Secret {
             id,
             attempt,
