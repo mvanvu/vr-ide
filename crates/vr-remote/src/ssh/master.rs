@@ -176,12 +176,16 @@ pub enum SshNamesError {
 /// The ASCII characters ssh itself splits `ssh_config` words on (`\n` ends the line).
 const SSH_SPACE: [char; 3] = [' ', '\t', '\r'];
 
-/// The text after the key on an `ssh -G` line, without the spaces ssh splits words on. Any
-/// other whitespace (NBSP, NEL, U+2028, …) is part of ssh's value and stays in it.
+/// The text after the key and exactly one separator on an `ssh -G` line, minus a final `\r`.
+/// Nothing else is trimmed: a space or tab around the value stays in it, so [`one_word`]
+/// refuses it. A line that does not start with the key gives a value that is never a word.
 fn after_key(line: &str) -> &str {
-    line.trim_matches(SSH_SPACE)
-        .split_once(SSH_SPACE)
-        .map_or("", |(_, v)| v.trim_start_matches(SSH_SPACE))
+    let line = line.strip_suffix('\r').unwrap_or(line);
+    match line.split_once(SSH_SPACE) {
+        Some(("", _)) => " ",
+        Some((_, v)) => v,
+        None => "",
+    }
 }
 
 /// `v` when it is one word: not empty and no whitespace of any kind in it.
@@ -199,11 +203,27 @@ fn plain_name(v: &str) -> Option<&str> {
                 '\u{061c}'
                 | '\u{200b}'..='\u{200f}'
                 | '\u{202a}'..='\u{202e}'
-                | '\u{2060}'..='\u{2069}'
+                | '\u{2060}'..='\u{206f}'
                 | '\u{feff}'
-                | '\u{fffd}')
+                | '\u{fffd}'
+                | '\u{00ad}'
+                | '\u{034f}'
+                | '\u{180e}'
+                | '\u{115f}'
+                | '\u{1160}'
+                | '\u{3164}'
+                | '\u{ffa0}'
+                | '\u{fff9}'..='\u{fffb}'
+                | '\u{fe00}'..='\u{fe0f}'
+                | '\u{e0000}'..='\u{e007f}'
+                | '\u{e0100}'..='\u{e01ef}')
     };
     (!v.starts_with('-') && !v.chars().any(hidden)).then_some(v)
+}
+
+/// `v` when it holds none of the characters OpenSSH refuses in a host name.
+fn host_chars(v: &str) -> Option<&str> {
+    (!v.contains(|c| "'\"`$\\;&<>|(){}".contains(c))).then_some(v)
 }
 
 /// Plain decimal digits only (no sign, no prefix), 1..=65535.
@@ -230,7 +250,8 @@ impl NamesReader {
     fn read(&mut self, key: &'static str, rest: &str) {
         let value = one_word(rest).and_then(|v| match key {
             "port" => Some(v),
-            _ => plain_name(v),
+            "user" => plain_name(v),
+            _ => plain_name(v).and_then(host_chars),
         });
         let seen = match key {
             "user" => self.user.is_some(),

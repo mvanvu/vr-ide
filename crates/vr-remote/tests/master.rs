@@ -724,10 +724,26 @@ fn master_config_names_refuse_control_bidi_and_invisible_characters() {
         for bad in [" ", "\t", "\r"] {
             malformed(key, format!("a{bad}b"));
         }
-        // Around the value they are only separators.
-        let mut padded = names_with(key, "ab").replacen(&format!("{key} ab"), "", 1);
-        padded.push_str(&format!("\t{key}  ab \r\n"));
-        assert!(names(&padded).is_ok(), "{key} {padded:?}");
+        // Spaces or tabs around the value are not ssh's value: refused, never trimmed.
+        for line in [
+            format!("{key}  ab"),
+            format!("{key} ab "),
+            format!("{key} \tab"),
+            format!("\t{key} ab"),
+            format!(" {key} ab"),
+        ] {
+            let mut padded = names_with(key, "ab").replacen(&format!("{key} ab"), "", 1);
+            padded.push_str(&format!("{line}\r\n"));
+            assert_eq!(
+                names(&padded),
+                Err(SshNamesError::Malformed(key)),
+                "{key} {padded:?}"
+            );
+        }
+        // One separator and a final CR are the whole frame.
+        let mut framed = names_with(key, "ab").replacen(&format!("{key} ab"), "", 1);
+        framed.push_str(&format!("{key} ab\r\n"));
+        assert!(names(&framed).is_ok(), "{key} {framed:?}");
         // Bytes that are not UTF-8 come out of the lossy read as U+FFFD: not ssh's name.
         let mut out = names_with(key, "a@b").into_bytes();
         let at = out.iter().position(|b| *b == b'@').unwrap();
@@ -738,6 +754,60 @@ fn master_config_names_refuse_control_bidi_and_invisible_characters() {
             "{key} 0xff"
         );
     }
+}
+
+#[test]
+fn master_config_names_refuse_more_invisible_characters() {
+    let singles = [
+        '\u{00ad}', '\u{034f}', '\u{180e}', '\u{115f}', '\u{1160}', '\u{3164}', '\u{ffa0}',
+    ];
+    let ranges = [
+        ('\u{206a}', '\u{206f}'),
+        ('\u{fff9}', '\u{fffb}'),
+        ('\u{fe00}', '\u{fe0f}'),
+        ('\u{e0100}', '\u{e01ef}'),
+        ('\u{e0000}', '\u{e007f}'),
+    ];
+    let mut bad: Vec<char> = singles.to_vec();
+    for (lo, hi) in ranges {
+        bad.extend([lo, hi]);
+        bad.push(char::from_u32((lo as u32 + hi as u32) / 2).unwrap());
+    }
+    for key in NAME_KEYS {
+        for c in &bad {
+            for v in [format!("a{c}b"), format!("{c}ab"), format!("ab{c}")] {
+                assert_eq!(
+                    names(&names_with(key, &v)),
+                    Err(SshNamesError::Malformed(key)),
+                    "{key} {v:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn master_config_host_names_refuse_shell_metacharacters() {
+    for key in ["hostname", "hostkeyalias"] {
+        let m = Err(SshNamesError::Malformed(key));
+        assert_eq!(names(&names_with(key, "x';id;'")), m, "{key}");
+        for c in "'\"`$\\;&<>|(){}".chars() {
+            for v in [format!("a{c}b"), format!("{c}ab"), format!("ab{c}")] {
+                assert_eq!(names(&names_with(key, &v)), m, "{key} {v:?}");
+            }
+        }
+        for ok in [
+            "a.b-c",
+            "h1",
+            "b\u{fc}cher.example",
+            "fe80::1",
+            "2001:db8::1",
+        ] {
+            assert!(names(&names_with(key, ok)).is_ok(), "{key} {ok}");
+        }
+    }
+    // The login name is not a host name: its characters are ssh's own business.
+    assert!(names(&names_with("user", "o'brien")).is_ok());
 }
 
 #[test]
