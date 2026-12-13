@@ -1443,9 +1443,10 @@ fn a_server_prompt_vr_ide_does_not_answer_needs_the_terminal() {
     }
 }
 
-/// F16 / SEC-S2-19: a jump host's password prompt (ProxyJump in ~/.ssh/config) gets no secret,
-/// not even the stored one; the row shows `server asked for input · Details`, whose S5 names the
-/// jump host and says to use a key or agent for it or a terminal.
+/// F16 / SEC-S2-19: a jump host's prompt (ProxyJump in ~/.ssh/config) gets no secret, not even
+/// the stored one; the row shows `server asked for input · Details`, whose S5 names the jump host,
+/// says it may ask a password or a host key question and says to sign in from a terminal and use
+/// a key or agent for it (D-SSH2-64).
 #[test]
 fn a_jump_hosts_prompt_is_refused_and_the_row_says_why() {
     for auth in [AuthChoice::Default, AuthChoice::Password] {
@@ -1467,8 +1468,10 @@ fn a_jump_hosts_prompt_is_refused_and_the_row_says_why() {
         w.menu(SshAction::Details);
         let (_, body, buttons, _) = w.confirm();
         assert!(
-            body.contains("A jump host set in ~/.ssh/config asked for a password")
-                && body.contains("use a key or agent for the jump host"),
+            body.contains("A jump host set in ~/.ssh/config asked for input")
+                && body.contains("a host key confirmation")
+                && body.contains("sign in once from a terminal to trust the jump host's key")
+                && body.contains("use a key or agent for it"),
             "{body}"
         );
         assert!(!body.contains("one-time code"), "{body}");

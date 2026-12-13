@@ -435,31 +435,52 @@ fn the_children_lists_of_every_task_are_read() {
     assert!(listed.unwrap().contains(&pid));
 }
 
-/// A `/proc` whose peer stat answers come from `stats` in turn (the last one repeats; `None` =
-/// hidden by `hidepid`) and whose children lists are fixed.
-struct FakeProc {
-    stats: std::sync::Mutex<Vec<Option<i32>>>,
+const MASTER: i32 = 4242;
+
+/// The ProxyJump ssh the fake master started.
+const JUMP: i32 = 4300;
+
+/// A `/proc` of processes with fixed parents (`parents`) and children lists (`children`); the
+/// peer (the test process) has the parents of `peer` in turn (the last one repeats; `None` =
+/// hidden by `hidepid`, as the non-dumpable askpass child is).
+struct TreeProc {
+    peer: i32,
+    peer_stats: std::sync::Mutex<Vec<Option<i32>>>,
+    parents: Vec<(i32, i32)>,
     children: Vec<(i32, Vec<i32>)>,
 }
 
-impl FakeProc {
-    fn boxed(stats: &[Option<i32>], children: &[(i32, Vec<i32>)]) -> Box<dyn ProcView> {
-        Box::new(FakeProc {
-            stats: std::sync::Mutex::new(stats.iter().rev().copied().collect()),
+impl TreeProc {
+    fn boxed(
+        peer: &[Option<i32>],
+        parents: &[(i32, i32)],
+        children: &[(i32, Vec<i32>)],
+    ) -> Box<dyn ProcView> {
+        Box::new(TreeProc {
+            peer: rustix::process::getpid().as_raw_nonzero().get(),
+            peer_stats: std::sync::Mutex::new(peer.iter().rev().copied().collect()),
+            parents: parents.to_vec(),
             children: children.to_vec(),
         })
     }
 }
 
-impl ProcView for FakeProc {
+impl ProcView for TreeProc {
     fn stat(&self, pid: i32) -> Option<Vec<u8>> {
-        let mut stats = self.stats.lock().unwrap();
-        let ppid = if stats.len() > 1 {
-            stats.pop().unwrap()
+        let ppid = if pid == self.peer {
+            let mut stats = self.peer_stats.lock().unwrap();
+            if stats.len() > 1 {
+                stats.pop().unwrap()
+            } else {
+                stats[0]
+            }
         } else {
-            stats[0]
+            self.parents
+                .iter()
+                .find(|(p, _)| *p == pid)
+                .map(|(_, q)| *q)
         };
-        ppid.map(|p| format!("{pid} (vr-ide) S {p} 1 1 0 -1").into_bytes())
+        ppid.map(|p| format!("{pid} (ssh) S {p} 1 1 0 -1").into_bytes())
     }
 
     fn children(&self, pid: i32) -> Option<Vec<i32>> {
@@ -469,8 +490,6 @@ impl ProcView for FakeProc {
             .map(|(_, c)| c.clone())
     }
 }
-
-const MASTER: i32 = 4242;
 
 fn faked(proc: Box<dyn ProcView>) -> (tempfile::TempDir, AskpassServer, Token) {
     let dir = private_dir();
@@ -484,7 +503,7 @@ fn faked(proc: Box<dyn ProcView>) -> (tempfile::TempDir, AskpassServer, Token) {
 #[test]
 fn under_hidepid_a_child_listed_by_the_master_is_admitted() {
     let own = rustix::process::getpid().as_raw_nonzero().get();
-    let (_dir, mut server, token) = faked(FakeProc::boxed(&[None], &[(MASTER, vec![7, own])]));
+    let (_dir, mut server, token) = faked(TreeProc::boxed(&[None], &[], &[(MASTER, vec![7, own])]));
     let c = send(&server, &request_bytes(WIRE_VERSION, &token.hex(), PROMPT));
     let prompts = server.poll();
     assert_eq!(prompts.len(), 1);
@@ -495,12 +514,12 @@ fn under_hidepid_a_child_listed_by_the_master_is_admitted() {
 
 #[test]
 fn under_hidepid_a_peer_the_master_does_not_list_is_closed() {
-    let (_dir, mut server, token) = faked(FakeProc::boxed(&[None], &[(MASTER, vec![7])]));
+    let (_dir, mut server, token) = faked(TreeProc::boxed(&[None], &[], &[(MASTER, vec![7])]));
     let c = send(&server, &request_bytes(WIRE_VERSION, &token.hex(), PROMPT));
     assert!(server.poll().is_empty());
     assert_eq!(reply_of(c), b"");
     // No children list at all (kernel without it): closed too.
-    let (_dir, mut server, token) = faked(FakeProc::boxed(&[None], &[]));
+    let (_dir, mut server, token) = faked(TreeProc::boxed(&[None], &[], &[]));
     let c = send(&server, &request_bytes(WIRE_VERSION, &token.hex(), PROMPT));
     assert!(server.poll().is_empty());
     assert_eq!(reply_of(c), b"");
@@ -510,12 +529,12 @@ fn under_hidepid_a_peer_the_master_does_not_list_is_closed() {
 fn a_peer_whose_parent_changes_after_accept_is_closed() {
     // pid reuse: at accept the pid's parent is another process; when the request is complete
     // the same pid is a child of the master.
-    let (_dir, mut server, token) = faked(FakeProc::boxed(&[Some(999), Some(MASTER)], &[]));
+    let (_dir, mut server, token) = faked(TreeProc::boxed(&[Some(999), Some(MASTER)], &[], &[]));
     let c = send(&server, &request_bytes(WIRE_VERSION, &token.hex(), PROMPT));
     assert!(server.poll().is_empty());
     assert_eq!(reply_of(c), b"");
     // The master's child at accept and at admit is admitted.
-    let (_dir, mut server, token) = faked(FakeProc::boxed(&[Some(MASTER)], &[]));
+    let (_dir, mut server, token) = faked(TreeProc::boxed(&[Some(MASTER)], &[], &[]));
     let c = send(&server, &request_bytes(WIRE_VERSION, &token.hex(), PROMPT));
     assert_eq!(server.poll().len(), 1);
     drop(c);
@@ -530,30 +549,48 @@ fn our_grandparent() -> i32 {
     pid
 }
 
+/// Whether `s` is still open: no byte and no end of stream within a short wait.
+fn still_open(s: &UnixStream) -> bool {
+    s.set_read_timeout(Some(Duration::from_millis(100)))
+        .unwrap();
+    let mut byte = [0u8; 1];
+    let open = matches!(
+        (&*s).read(&mut byte),
+        Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut)
+    );
+    s.set_read_timeout(None).unwrap();
+    open
+}
+
 #[test]
-fn a_jump_hosts_prompt_is_reported_and_closed_without_a_reply() {
+fn a_jump_hosts_prompt_stays_open_until_refused_and_is_never_written() {
     let dir = private_dir();
     let mut server = AskpassServer::start(dir.path()).unwrap();
     let token = Token::random().unwrap();
     server.register(&token, our_grandparent(), 7, &entry(), &g_host());
-    // The entry's own password prompt text, and a client of another build: both from below the
-    // master's child, so both are a jump host's.
+    // The entry's own password prompt text (twice), and a client of another build: all from
+    // below the master's child, so all are a jump host's.
     let a = send(&server, &request_bytes(WIRE_VERSION, &token.hex(), PROMPT));
     let b = send(
         &server,
         &request_bytes("vr-ide-askpass/0", &token.hex(), PROMPT),
     );
+    let c = send(&server, &request_bytes(WIRE_VERSION, &token.hex(), PROMPT));
     let prompts = server.poll();
-    assert_eq!(prompts.len(), 2);
+    assert_eq!(prompts.len(), 3);
     assert!(
         prompts
             .iter()
             .all(|p| p.attempt == 7 && p.class == PromptClass::JumpHost),
         "{prompts:?}"
     );
+    // Open until answered, so an attempt records its verdict before the client sees the close.
+    assert!(still_open(&a) && still_open(&b) && still_open(&c));
     let mut it = prompts.into_iter();
-    let (p1, p2) = (it.next().unwrap(), it.next().unwrap());
-    // Closed before any answer: nothing can be written to it, not even a secret.
+    let (p1, p2, p3) = (it.next().unwrap(), it.next().unwrap(), it.next().unwrap());
+    // A refusal closes it without a byte; a secret or a confirmation is never written.
+    p3.reply.refuse().unwrap();
+    assert_eq!(reply_of(c), b"");
     assert_eq!(
         p1.reply
             .secret(Secret::new(b"hunter2-canary".to_vec()))
@@ -602,60 +639,6 @@ fn the_masters_own_child_is_never_a_jump_prompt() {
     assert_eq!(prompts.len(), 1);
     assert_eq!(prompts[0].class, PromptClass::Password);
     drop(c);
-}
-
-/// The ProxyJump ssh the fake master started.
-const JUMP: i32 = 4300;
-
-/// A `/proc` of processes with fixed parents; the peer (the test process) has the parents of
-/// `peer` in turn (the last one repeats; `None` = hidden by `hidepid`, as the non-dumpable
-/// askpass child is).
-struct TreeProc {
-    peer: i32,
-    peer_stats: std::sync::Mutex<Vec<Option<i32>>>,
-    parents: Vec<(i32, i32)>,
-    children: Vec<(i32, Vec<i32>)>,
-}
-
-impl TreeProc {
-    fn boxed(
-        peer: &[Option<i32>],
-        parents: &[(i32, i32)],
-        children: &[(i32, Vec<i32>)],
-    ) -> Box<dyn ProcView> {
-        Box::new(TreeProc {
-            peer: rustix::process::getpid().as_raw_nonzero().get(),
-            peer_stats: std::sync::Mutex::new(peer.iter().rev().copied().collect()),
-            parents: parents.to_vec(),
-            children: children.to_vec(),
-        })
-    }
-}
-
-impl ProcView for TreeProc {
-    fn stat(&self, pid: i32) -> Option<Vec<u8>> {
-        let ppid = if pid == self.peer {
-            let mut stats = self.peer_stats.lock().unwrap();
-            if stats.len() > 1 {
-                stats.pop().unwrap()
-            } else {
-                stats[0]
-            }
-        } else {
-            self.parents
-                .iter()
-                .find(|(p, _)| *p == pid)
-                .map(|(_, q)| *q)
-        };
-        ppid.map(|p| format!("{pid} (ssh) S {p} 1 1 0 -1").into_bytes())
-    }
-
-    fn children(&self, pid: i32) -> Option<Vec<i32>> {
-        self.children
-            .iter()
-            .find(|(p, _)| *p == pid)
-            .map(|(_, c)| c.clone())
-    }
 }
 
 /// The class `server` reports for one request from the test process, or `None` when it closed

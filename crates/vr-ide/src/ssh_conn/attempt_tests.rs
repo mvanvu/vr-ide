@@ -939,6 +939,33 @@ fn a_jump_hosts_prompt_is_refused_unread_and_needs_input_for_the_jump_host() {
 }
 
 #[test]
+fn a_jump_refusal_gives_way_to_the_masters_own_failure() {
+    // The jump host logged in another way (its prompt was refused): the master's own prompt
+    // comes next, and the master's own failure is the one shown.
+    let e = entry(AuthKind::Password);
+    let mut w = World::new(AuthKind::Password);
+    w.put_secret(SecretKind::Password, "stale", &e);
+    let n = w.connect(Started::User);
+    w.rig.ask(n, PromptClass::JumpHost, "j");
+    w.until("jump refusal", |w| has(&w.rig.log, "refuse:j"));
+    w.rig.ask(n, PromptClass::Password, "p");
+    w.until("grant", |w| has(&w.rig.log, "secret:p:stale"));
+    w.rig.wait_result(Err(MasterExit::AuthFailed));
+    w.settle("auth failure");
+    assert_eq!(w.failed(), Some(Fail::Rejected(Rejected::Password)));
+
+    let mut w = World::new(AuthKind::Password);
+    let n = w.connect(Started::User);
+    w.rig.ask(n, PromptClass::JumpHost, "j");
+    w.until("jump refusal", |w| has(&w.rig.log, "refuse:j"));
+    w.rig.ask(n, PromptClass::Other, "o");
+    w.until("refusal", |w| has(&w.rig.log, "refuse:o"));
+    w.rig.wait_result(Err(MasterExit::AuthFailed));
+    w.settle("failure");
+    assert_eq!(w.failed(), Some(Fail::NeedsInput { jump: false }));
+}
+
+#[test]
 fn the_masters_own_unknown_prompt_is_not_a_jump_hosts() {
     let mut w = World::new(AuthKind::Password);
     let n = w.connect(Started::User);

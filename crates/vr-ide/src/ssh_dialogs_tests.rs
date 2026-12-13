@@ -615,7 +615,7 @@ fn other_classes_get_a_fixed_body_and_close_only() {
         ),
         (
             Fail::NeedsInput { jump: true },
-            "A jump host set in ~/.ssh/config asked for a password.",
+            "A jump host set in ~/.ssh/config asked for input (a password, a host key confirmation or other input).",
         ),
         (Fail::NoKeyring, "No secure store on this system"),
     ];
@@ -742,6 +742,40 @@ fn the_longest_dialog_fits_80x24_in_both_languages() {
             .rev()
             .collect();
         assert!(screen.concat().contains(&tail), "{}", screen.join("\n"));
+    }
+}
+
+#[test]
+fn the_jump_host_details_fit_80x24_in_both_languages() {
+    for mut fx in [Fx::new(), Fx::vi()] {
+        ssh_dialogs::show_details(
+            &mut fx.app,
+            &conn(1),
+            &Fail::NeedsInput { jump: true },
+            None,
+        );
+        let screen = fx.draw(80, 24, Instant::now());
+        let lang = fx.app.lang();
+        assert!(
+            !screen.concat().contains("↑↓"),
+            "{lang:?}: scrolls\n{}",
+            screen.join("\n")
+        );
+        let body = text(lang, "ssh_conn.jump_body");
+        let tail: String = body
+            .chars()
+            .rev()
+            .take(12)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        assert!(
+            screen.concat().contains(&tail),
+            "{lang:?}\n{}",
+            screen.join("\n")
+        );
+        assert!(fx.message().contains(body), "{lang:?}");
     }
 }
 

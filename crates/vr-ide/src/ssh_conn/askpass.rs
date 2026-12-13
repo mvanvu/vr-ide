@@ -10,11 +10,11 @@
 //! else is closed without a reply, so the child exits 1. [`AskpassServer::poll`] never blocks: a
 //! slow client only waits for the next poll.
 //!
-//! One shape is closed without a reply and still reported: a peer whose parent, the same at
-//! accept and when the request is complete, runs below that master (the ProxyJump ssh the master
-//! starts asks for the jump host's password through its own askpass child). It is reported as
-//! [`PromptClass::JumpHost`] with a [`Replier`] that can send nothing, so the attempt can say a
-//! jump host asked for input; its text is not read.
+//! One shape gets no reply and is still reported: a peer whose parent, the same at accept and
+//! when the request is complete, runs below that master (the ProxyJump ssh the master starts
+//! asks the jump host's questions through its own askpass child). It is reported as
+//! [`PromptClass::JumpHost`] with a [`Replier`] that can send nothing and only closes, so the
+//! attempt can say a jump host asked for input; its text is not read.
 //!
 //! An admitted prompt is reported only as its [`PromptClass`] (SEC-S2-16, SEC-S2-17): its text
 //! is matched in place and never kept, shown or logged. [`Grants`] decides what each class gets.
@@ -174,7 +174,7 @@ pub enum PromptClass {
     /// gets no answer, and the attempt fails with a "restart vr-ide" message.
     OtherBuild,
     /// A prompt of a jump host: the client's parent is a process below the master, not the
-    /// master. The server already closed it without a reply; it never gets an answer.
+    /// master. Its replier never sends anything: it only closes, and the child exits 1.
     JumpHost,
 }
 
@@ -423,10 +423,13 @@ impl Grants {
 
 /// The answer channel of one [`Prompt`]: each method answers once and closes. Dropping it
 /// without an answer closes the connection, which the child takes as a refusal. A
-/// [`PromptClass::JumpHost`] prompt's replier has no connection: every answer fails and sends
-/// nothing.
+/// [`PromptClass::JumpHost`] prompt's replier is never written to: `secret` and `confirm` fail
+/// with `NotConnected` and `refuse` only closes; its connection stays open until then, so the
+/// attempt records its verdict before the child exits.
 pub struct Replier {
-    stream: Option<UnixStream>,
+    stream: UnixStream,
+    /// A jump host's prompt: nothing is ever sent on `stream`.
+    jump: bool,
 }
 
 impl fmt::Debug for Replier {
@@ -451,15 +454,20 @@ impl Replier {
         self.send(b"Yyes")
     }
 
-    /// Refuses: the child exits 1 without output.
+    /// Refuses: the child exits 1 without output. A jump host's prompt is closed without a byte.
     pub fn refuse(self) -> io::Result<()> {
+        if self.jump {
+            return self.stream.shutdown(std::net::Shutdown::Both);
+        }
         self.send(b"N")
     }
 
+    /// The only write to a client; a jump host's prompt gets none (SEC-S2-19).
     fn send(self, msg: &[u8]) -> io::Result<()> {
-        let Some(mut stream) = self.stream else {
+        if self.jump {
             return Err(io::Error::from(io::ErrorKind::NotConnected));
-        };
+        }
+        let mut stream = self.stream;
         stream.set_nonblocking(false)?;
         stream.set_write_timeout(Some(WRITE_LIMIT))?;
         stream.write_all(msg)?;
@@ -741,12 +749,14 @@ impl AskpassServer {
                 ReadState::Done => {
                     let client = self.clients.swap_remove(i);
                     if let Some((attempt, class)) = self.admit(&client) {
-                        // A jump host's client is closed here, before anyone can answer it.
-                        let stream = (class != PromptClass::JumpHost).then_some(client.stream);
+                        let jump = class == PromptClass::JumpHost;
                         prompts.push(Prompt {
                             attempt,
                             class,
-                            reply: Replier { stream },
+                            reply: Replier {
+                                stream: client.stream,
+                                jump,
+                            },
                         });
                     }
                 }
