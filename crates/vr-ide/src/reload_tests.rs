@@ -91,7 +91,6 @@ fn bare_app(ws: Workspace) -> App {
 fn reloaded_app(state: &Path, pid: u32) -> App {
     let started = session::start_reload(state, pid);
     let mut app = bare_app(started.workspace);
-    app.remote_ui.load(state);
     session::restore(&mut app, started.restore);
     app
 }

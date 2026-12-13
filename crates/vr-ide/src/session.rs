@@ -1031,7 +1031,7 @@ pub(crate) fn kept_terminals(app: &App) -> Vec<usize> {
         .tabs
         .iter()
         .enumerate()
-        .filter(|(_, t)| !t.is_remote() && t.connect_login.is_none())
+        .filter(|(_, t)| !t.is_remote())
         .map(|(i, _)| i)
         .take(MAX_TERMINALS)
         .collect()

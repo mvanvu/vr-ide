@@ -106,7 +106,7 @@ impl Target {
 
     /// Whether `self` and `other` name the same ssh destination however they were written
     /// (`ssh://bob@H` and `bob@h`, `h:22` and `h`): the same user, the host without regard to
-    /// case, the same port (none is 22). Forget SSH target removes every record of it.
+    /// case, the same port (none is 22).
     pub fn same_place(&self, other: &Target) -> bool {
         self.user == other.user
             && self.v6 == other.v6

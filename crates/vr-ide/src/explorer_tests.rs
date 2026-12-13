@@ -1926,7 +1926,6 @@ fn two_places(target: &str, host: &str) -> TwoPlaces {
     let live = Live {
         remote,
         fs: vr_fs::PlaceFs::remote(id, std::sync::Arc::new(rfs)).unwrap(),
-        server: None,
         link: None,
         life: None,
     };
@@ -2189,10 +2188,8 @@ fn section_header_validated_target_only() {
 }
 
 #[test]
-fn section_header_x_closes_and_enter_reconnects_its_place() {
+fn section_header_x_closes_and_enter_retries_its_place() {
     let (_d, mut app) = project();
-    // Reconnecting starts a connect (S11): over the fake backend, never ssh.
-    app.remote_ui.backend = crate::remote_connect_tests::Fake::new(true, Vec::new());
     let id = app.places.test_add("bob@devbox");
     let p = PathBuf::from("/nonexistent-s3/home/bob/p");
     let gone = PathBuf::from("/nonexistent-s3/home/bob/gone");
@@ -2229,18 +2226,27 @@ fn section_header_x_closes_and_enter_reconnects_its_place() {
     assert!(app.explorer.section(id).unwrap().tree.children.is_empty());
 
     let before = explorer::place_actions().len();
-    // Enter on the header reconnects; the window's own place is never the one acted on.
+    // Enter on the header retries its link; the window's own place is never the one acted on.
+    // A place without a connection has no link to retry: one notice says so and nothing
+    // connects (the fake ssh backend counts every plan and connect).
+    let fake = crate::remote_connect_tests::Fake::new(true, Vec::new());
+    app.remote_ui.backend = fake.clone();
+    let nothing_connects = |what: &str| {
+        let plans = fake.plans.load(std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(plans, 0, "{what} plans no link");
+        assert!(
+            fake.connects.lock().unwrap().is_empty(),
+            "{what} connects nothing"
+        );
+    };
     app.explorer.cursor = header;
+    app.notices.clear();
     app.handle_key(key(KeyCode::Enter));
-    // A place without a connection reconnects with a new connect (S11); each one is ended so
-    // its popup takes none of the clicks below.
-    assert!(
-        app.remote_ui.connect.is_some(),
-        "Enter on the header starts a connect"
-    );
-    crate::remote::abort(&mut app);
-    // A click on the title reconnects too, and so does the state line under it, wherever it is
-    // clicked (it has no x).
+    nothing_connects("Enter on the header");
+    let not_remote = app.t("rleave.not_remote").to_string();
+    assert!(app.notices.iter().any(|n| n.text == not_remote));
+    // A click on the title retries too, and so does the state line under it, wherever it is
+    // clicked (it has no x): the same notice each time, and nothing connects.
     draw(&mut app, 80, 24);
     let a = app.explorer.area;
     let y = a.y + (header - app.explorer.top) as u16;
@@ -2252,10 +2258,15 @@ fn section_header_x_closes_and_enter_reconnects_its_place() {
             row,
             modifiers: KeyModifiers::NONE,
         });
-        crate::remote::abort(app);
     };
+    app.notices.clear();
     click(&mut app, a.x + 2, y);
     click(&mut app, x, y + 1);
+    let retried = (app.notices.iter())
+        .filter(|n| n.text == not_remote)
+        .count();
+    assert_eq!(retried, 2, "each click retries");
+    nothing_connects("a click");
     assert!(app.explorer.rows[header + 1].status);
     // A disconnected place takes no file command: one notice each names it, nothing is read.
     app.explorer.cursor = header;
@@ -2722,7 +2733,6 @@ fn second_place(
     let live = Live {
         remote,
         fs: vr_fs::PlaceFs::remote(id, std::sync::Arc::new(rfs)).unwrap(),
-        server: None,
         link: None,
         life: None,
     };

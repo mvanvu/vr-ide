@@ -953,7 +953,12 @@ fn legacy_ssh_and_remote_sections_restore_no_place() {
              expanded = [\"{api}/src\"]\n[remote]\nhost = \"alice@h\"\nfolders = [\"/home/a\"]\n"
         ),
     );
-    let mut app = launch_plain(&t.state);
+    // The fake ssh backend spies on every plan and connect from the restore on (SEC-S2-23).
+    let fake = crate::remote_connect_tests::Fake::new(true, Vec::new());
+    let started = session::start(&t.state);
+    let mut app = app_on(started.workspace);
+    app.remote_ui.backend = fake.clone();
+    session::restore(&mut app, started.restore);
     assert!(app.places.all().is_empty(), "no SSH place");
     assert_eq!(app.workspace.paths(), std::slice::from_ref(&t.web));
     app.explorer.visible = true;
@@ -963,8 +968,16 @@ fn legacy_ssh_and_remote_sections_restore_no_place() {
     for cursor in 0..app.explorer.rows.len() {
         app.explorer.cursor = cursor;
         app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-        assert!(app.remote_ui.connect.is_none() && app.remote_ui.handover.is_none());
     }
+    assert_eq!(
+        fake.plans.load(std::sync::atomic::Ordering::Relaxed),
+        0,
+        "nothing planned"
+    );
+    assert!(
+        fake.connects.lock().unwrap().is_empty(),
+        "nothing connected"
+    );
     session::save_on_quit(&mut app);
     close(app);
     let body = std::fs::read_to_string(t.state.join(SESSION_FILE)).unwrap();

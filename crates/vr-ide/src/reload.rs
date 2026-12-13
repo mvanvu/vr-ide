@@ -268,7 +268,7 @@ pub fn foreground_command(tab: &TermTab) -> Foreground {
     // Only a program of this machine is read and run again: a tab on any SSH place has a
     // server pid.
     let local = tab.place().is_local();
-    if !local || tab.connect_login.is_some() || !tab.running() {
+    if !local || !tab.running() {
         return Foreground::Idle;
     }
     let (Some(shell), Some(pgid)) = (tab.pid(), tab.foreground_pgid()) else {

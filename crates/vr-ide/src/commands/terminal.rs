@@ -100,16 +100,6 @@ pub const REMOTE_PASTE_MAX: usize = 256 * 1024;
 /// The shell when `$SHELL` is unset or cannot be started.
 const FALLBACK_SHELL: &str = "/bin/sh";
 
-/// What a terminal tab is to its place (plan ssh-ws §1).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TermRole {
-    /// A terminal like any other: closing it ends only its program.
-    Plain,
-    /// The `SSH: <host>` tab of SSH place `id`: closing it closes that place
-    /// ([`crate::remote::lifecycle::close_place_asking`]).
-    SshMain(PlaceId),
-}
-
 /// One terminal tab: the running (or exited) program and what the panel last showed of it.
 pub struct TermTab {
     /// `None` only for a tab made by [`TermTab::fake`] (rendering tests).
@@ -129,18 +119,6 @@ pub struct TermTab {
     /// PTY it is (R24): then its pid is a server pid and its folder a server path, never looked
     /// up on the local disk. Fixed when the program starts; a restart starts it there again.
     place: PlaceId,
-    /// What the tab is to its place: a plain terminal, or an SSH workspace's own `SSH: <host>`
-    /// tab (its close ends the place, S10b).
-    role: TermRole,
-    /// The visible ssh login of an SSH workspace connect (R28), titled with this label (built
-    /// from the validated target only); the connect finds its tab by it.
-    pub connect_login: Option<String>,
-    /// The SSH place whose link this login was opened again for (a reconnect that needs a new
-    /// login, AC-R13); `None` for the login of a connect and for every other tab.
-    pub(crate) login_of: Option<PlaceId>,
-    /// The fixed `SSH: <target>` label of an SSH workspace's own tab (built from the validated
-    /// target only, SEC-S8): the server's title never replaces it.
-    main_label: Option<String>,
 }
 
 impl TermTab {
@@ -156,10 +134,6 @@ impl TermTab {
             fake_title: title.to_string(),
             cwd: None,
             place: PlaceId::LOCAL,
-            role: TermRole::Plain,
-            connect_login: None,
-            main_label: None,
-            login_of: None,
         }
     }
 
@@ -176,10 +150,6 @@ impl TermTab {
     /// The place the program runs on.
     pub fn place(&self) -> PlaceId {
         self.place
-    }
-
-    pub fn role(&self) -> TermRole {
-        self.role
     }
 
     /// The program runs on a server (any SSH place), not on this machine.
@@ -307,9 +277,6 @@ impl TermTab {
     /// The tab's label text: the program's title (OSC 0/2)
     /// with control and direction-changing characters made visible, else the shell's name.
     pub fn title(&self) -> String {
-        if let Some(label) = self.connect_login.as_ref().or(self.main_label.as_ref()) {
-            return label.clone();
-        }
         if self.term.is_none() {
             return self.fake_title.clone();
         }
@@ -350,25 +317,6 @@ impl TermTab {
         if let Some(t) = &self.term {
             fit_term(t, cols, rows, cell_px);
         }
-    }
-
-    /// Hangs the program's process group up without waiting ([`Terminal::hang_up`]): the tab
-    /// keeps showing it until it has exited.
-    #[cfg(test)]
-    pub(crate) fn hang_up(&self) {
-        if let Some(t) = &self.term {
-            t.hang_up();
-        }
-    }
-
-    /// Ends the program off the UI thread (its process group is hung up).
-    pub(crate) fn close_later(self) {
-        drop_later(self.term);
-    }
-
-    /// Ends the program and waits for it (quit); `None` for a fake tab.
-    pub(crate) fn into_terminal(self) -> Option<Terminal> {
-        self.term
     }
 }
 
@@ -620,19 +568,10 @@ pub(crate) fn server_root(app: &App, place: PlaceId) -> Option<&crate::workspace
 /// up) at once, unless a program other than the shell holds its foreground: then "Close
 /// terminal?" asks first, Cancel selected. When the foreground cannot be told on a running
 /// terminal it asks too, naming "A program"; an exited terminal closes at once.
-///
-/// The `SSH: <host>` tab of an SSH place closes that place instead (plan ssh-ws §2 Close),
-/// running or exited: its own question names what else of the place ends.
 pub fn close_tab_asking(app: &mut App, i: usize) {
     let Some(tab) = app.terminal.tabs.get(i) else {
         return;
     };
-    if let TermRole::SshMain(place) = tab.role()
-        && app.places.ssh(place).is_some()
-    {
-        crate::remote::lifecycle::close_place_asking(app, place);
-        return;
-    }
     if !tab.running() || tab.shell_in_foreground() {
         close_tab(app, i);
         return;
@@ -669,9 +608,9 @@ pub fn close_tab(app: &mut App, i: usize) {
     }
 }
 
-/// Takes terminal `i` out of the panel with its program still running (the SSH workspace
-/// keeps its login out of view, R28); the last one hides the panel.
-pub(crate) fn take_tab(app: &mut App, i: usize) -> Option<TermTab> {
+/// Takes terminal `i` out of the panel with its program still running; the last one hides
+/// the panel.
+fn take_tab(app: &mut App, i: usize) -> Option<TermTab> {
     let p = &mut app.terminal;
     if i >= p.tabs.len() {
         return None;
@@ -961,7 +900,7 @@ fn add_local_tab(app: &mut App, cwd: &LocalPath) -> bool {
     let output = Arc::new(AtomicBool::new(false));
     match spawn(app, &output, cwd) {
         Ok((term, shell)) => {
-            push_tab(app, term, shell, output, true);
+            push_tab(app, term, shell, output);
             if let Some(t) = app.terminal.tabs.last_mut() {
                 t.cwd = Some(cwd.as_path().to_path_buf());
             }
@@ -980,7 +919,7 @@ fn add_server_tab(app: &mut App, place: PlaceId, dir: Option<At>) -> bool {
     let output = Arc::new(AtomicBool::new(false));
     match spawn_remote(app, place, &output, dir.as_ref()) {
         Ok((term, shell, dir)) => {
-            push_tab(app, term, shell, output, true);
+            push_tab(app, term, shell, output);
             if let Some(t) = app.terminal.tabs.last_mut() {
                 t.cwd = dir;
                 t.place = place;
@@ -994,35 +933,19 @@ fn add_server_tab(app: &mut App, place: PlaceId, dir: Option<At>) -> bool {
     }
 }
 
-/// The `SSH: <target>` tab of SSH place `place` (plan ssh-ws §2 Connect step 5): its server
-/// shell in `dir` (`None`: the home there), active and shown, labelled `label` (built from
-/// the validated target only, SEC-S8), with the role that ties its close to the place (S10b).
-/// False when nothing started (one notice says why).
-pub(crate) fn add_ssh_main_tab(
-    app: &mut App,
-    place: PlaceId,
-    dir: Option<At>,
-    label: String,
-) -> bool {
+/// The first server tab of SSH place `place` once it has its connection (plan ssh-ws §2
+/// Connect step 5): its server shell in `dir` (`None`: the home there), active and shown, a
+/// terminal like any other of the place. False when nothing started (one notice says why).
+pub(crate) fn add_place_tab(app: &mut App, place: PlaceId, dir: Option<At>) -> bool {
     if !add_server_tab(app, place, dir) {
         return false;
-    }
-    if let Some(t) = app.terminal.tabs.last_mut() {
-        t.role = TermRole::SshMain(place);
-        t.main_label = Some(label);
     }
     reveal(app);
     true
 }
 
-/// Adds a tab for a started program; `activate`: it becomes the active tab.
-pub(crate) fn push_tab(
-    app: &mut App,
-    term: Terminal,
-    shell: PathBuf,
-    output: Arc<AtomicBool>,
-    activate: bool,
-) {
+/// Adds a tab for a started program and makes it the active tab.
+fn push_tab(app: &mut App, term: Terminal, shell: PathBuf, output: Arc<AtomicBool>) {
     let p = &mut app.terminal;
     p.tabs.push(TermTab {
         term: Some(term),
@@ -1034,14 +957,7 @@ pub(crate) fn push_tab(
         fake_title: String::new(),
         cwd: None,
         place: PlaceId::LOCAL,
-        role: TermRole::Plain,
-        connect_login: None,
-        main_label: None,
-        login_of: None,
     });
-    if !activate {
-        return;
-    }
     p.active = p.tabs.len() - 1;
     p.selection = None;
     p.captured = false;
@@ -1172,23 +1088,6 @@ pub(crate) fn spawn_sized(
     spawn_here(app, output, program, args, cwd, extras, env, (cols, rows))
 }
 
-/// The ssh login of the window's own link (R28 connect, R29 login again after a drop): a
-/// vr-ide program on this machine in vr-ide's state folder, so it also starts in an SSH
-/// workspace. Never a workspace program: `program` is the ssh the connect found and `cwd` the
-/// state folder (both from the link, never from the server).
-pub(crate) fn spawn_link_login(
-    app: &App,
-    output: &Arc<AtomicBool>,
-    program: &Path,
-    args: Vec<OsString>,
-    cwd: &Path,
-    extras: SpawnExtras,
-    env: Vec<(OsString, OsString)>,
-) -> Result<Terminal, TermError> {
-    let size = spawn_size(app);
-    spawn_here(app, output, program, args, cwd, extras, env, size)
-}
-
 /// Starts `program` on this machine, without the place switch (callers decide).
 #[allow(clippy::too_many_arguments)]
 fn spawn_here(
@@ -1213,7 +1112,7 @@ fn spawn_here(
             .extend(["ENV", "BASH_ENV"].map(OsString::from));
     }
     let notify = notify_for(app, output);
-    // place: guarded (place switch above; the link login runs in the state folder)
+    // place: guarded (place switch above)
     Terminal::spawn_with(
         SpawnOptions {
             shell: program.to_path_buf(),
@@ -1445,11 +1344,6 @@ fn leave_full(app: &mut App) {
     }
 }
 
-/// Shows the panel with the keys on its active terminal.
-pub(crate) fn reveal_panel(app: &mut App) {
-    reveal(app);
-}
-
 /// The terminal has the keys: focused, shown, no dialog or palette over it.
 pub fn has_keys(app: &App) -> bool {
     app.focus == Focus::Terminal
@@ -1533,17 +1427,7 @@ pub fn handle_key(app: &mut App, key: &KeyEvent) -> bool {
             .as_ref()
             .is_some_and(|c| app.keymap.keys_for("file.close").contains(c));
         if key.code == K::Enter && key.modifiers.is_empty() {
-            if let Some(place) = tab.login_of {
-                // An ended login of an SSH place goes; a local shell in its tab would pass for
-                // it. A new login opens only while that place's link still waits for one (a
-                // link that came back or failed needs none).
-                close_tab(app, app.terminal.active);
-                if crate::remote::waits_for_login(app, place) {
-                    crate::remote::reopen_login(app, place);
-                }
-            } else {
-                restart(app);
-            }
+            restart(app);
         } else if closes {
             close_active(app);
         }
