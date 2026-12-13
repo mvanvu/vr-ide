@@ -687,7 +687,7 @@ fn remove_while_connected_with_an_unsaved_file_offers_save_all_only() {
     assert_eq!(fx.buttons(), ["Save All", "Cancel"]);
     let msg = fx.message();
     assert!(msg.starts_with(
-        "vr-ide deletes this connection and its saved passphrase from the system keyring.\nIt is connected: Remove disconnects it first, which ends:\n- 1 unsaved file (.env)\n- a program running in >_ web-prod (2)\n- 2 terminals\nThe helper vr-ide installed on the server is removed after the disconnect"
+        "vr-ide deletes this connection and its saved passphrase from the system keyring.\nIt is connected: Remove disconnects it first, which ends:\n- 1 unsaved file (.env)\n- a program running in >_\u{a0}web-prod\u{a0}(2)\n- 2 terminals\nThe helper vr-ide installed on the server is removed after the disconnect"
     ), "{msg}");
     assert!(msg.ends_with("Save All saves the files on the server, then removes."));
     let t = Instant::now();
@@ -758,6 +758,28 @@ fn disconnect_with_nothing_running_asks_nothing() {
     assert!(fx.app.dialog.is_none());
 }
 
+/// Long tab names that differ only by their `(n)` suffix stay distinct after the cut, and
+/// `>_` never separates from its name.
+#[test]
+fn long_tab_names_keep_their_suffix_and_stay_together() {
+    let mut fx = Fx::new();
+    let facts = LeaveFacts {
+        unsaved: vec![],
+        running: (1..=3)
+            .map(|n| format!(">_ a-very-long-name ({n})"))
+            .collect(),
+        terminals: 3,
+    };
+    ssh_dialogs::ask_disconnect(&mut fx.app, &conn(1), &facts);
+    let msg = fx.message();
+    for n in 1..=3 {
+        assert!(
+            msg.contains(&format!(">_\u{a0}a-very-l…\u{a0}({n})")),
+            "{msg}"
+        );
+    }
+}
+
 #[test]
 fn disconnect_with_programs_only_has_no_discard_and_cuts_tab_names() {
     let mut fx = Fx::new();
@@ -777,7 +799,7 @@ fn disconnect_with_programs_only_has_no_discard_and_cuts_tab_names() {
     assert_eq!(fx.confirm().selected, 1);
     assert_eq!(
         fx.message(),
-        "Disconnecting web-prod ends:\n- programs running in >_ a-very-long-c, >_ b, >_ c, …\n- 4 terminals"
+        "Disconnecting web-prod ends:\n- programs running in >_\u{a0}a-very-l…\u{a0}(2), >_\u{a0}b, >_\u{a0}c, …\n- 4 terminals"
     );
     let t = Instant::now();
     fx.key_at(KeyCode::Enter, t);
@@ -1320,7 +1342,7 @@ fn snapshot_disconnect() {
         let facts = LeaveFacts {
             unsaved: vec![],
             running: (1..=4)
-                .map(|n| format!(">_ a-very-long-name-{n}"))
+                .map(|n| format!(">_ a-very-long-name ({n})"))
                 .collect(),
             terminals: 4,
         };
@@ -1353,6 +1375,7 @@ fn snapshot_ask_once() {
         snap(&mut fx, "s9_passphrase_run", &[(80, 24)]);
 
         let mut shots = Vec::new();
+        let mut cursors = Vec::new();
         for s in ["cn3", "canary-secret-of-forty-chars-0123456789!"] {
             let mut fx = Fx::for_lang(lang);
             ssh_dialogs::ask_secret(&mut fx.app, &conn(1), 1, SecretKind::Password, AskWhy::Run);
@@ -1360,7 +1383,9 @@ fn snapshot_ask_once() {
             for c in s.chars() {
                 fx.key_at(KeyCode::Char(c), t0);
             }
-            let text = fx.shot(80, 24, t0).backend().to_string();
+            let mut t = fx.shot(80, 24, t0);
+            cursors.push(t.get_cursor_position().unwrap());
+            let text = t.backend().to_string();
             assert!(!text.contains(s), "the typed secret is on screen");
             assert_eq!(text.matches('•').count(), 8, "{text}");
             if s == "cn3" {
@@ -1369,6 +1394,10 @@ fn snapshot_ask_once() {
             shots.push(text);
         }
         assert_eq!(shots[0], shots[1], "{lang:?}: length-blind");
+        assert_eq!(
+            cursors[0], cursors[1],
+            "{lang:?}: cursor moved with the length"
+        );
     }
 }
 
@@ -1379,9 +1408,20 @@ fn snapshot_notices() {
     for lang in LANGS {
         let mut fx = Fx::for_lang(lang);
         let mut out = String::new();
-        for note in every_note() {
+        // The notices of the form and the explorer: copy refused, store not read.
+        for extra in 0..every_note().len() + 2 {
             fx.app.notices.clear();
-            ssh_dialogs::notice(&mut fx.app, note, &c);
+            let notes = every_note();
+            let n = notes.len();
+            if extra < n {
+                ssh_dialogs::notice(&mut fx.app, notes.into_iter().nth(extra).unwrap(), &c);
+            } else if extra == n {
+                let text = fx.app.t("ssh_conn.secret_no_copy").to_string();
+                fx.app.info(text);
+            } else {
+                let text = fx.app.t("ssh_conn.row_store_refused_add").to_string();
+                fx.app.warn(text);
+            }
             let area = ratatui::layout::Rect::new(0, 0, 80, 3);
             let mut buf = ratatui::buffer::Buffer::empty(area);
             crate::ui::status_bar::render_notice(&mut buf, area, &fx.app, &Theme::dark());
@@ -1417,5 +1457,41 @@ fn snapshot_quit_and_reload_guards() {
                 snap(&mut fx, &format!("s10_guard_{which}_{name}"), &[(80, 24)]);
             }
         }
+    }
+}
+
+/// S5 / S1-k: the Details of a refused saved-connections file, one fixed reason per class,
+/// as the bottom notice rows draw it at 80 columns.
+#[test]
+fn snapshot_store_refused_details() {
+    use crate::commands::explorer_ssh::store_refused_text;
+    use crate::ssh_conn::store::Refused;
+    for lang in LANGS {
+        let mut fx = Fx::for_lang(lang);
+        let mut out = String::new();
+        for why in [
+            Refused::Link,
+            Refused::NotRegular,
+            Refused::OtherOwner,
+            Refused::WritableByOthers,
+            Refused::TooLarge,
+            Refused::TooMany,
+            Refused::NotValid,
+            Refused::Unreadable,
+        ] {
+            fx.app.notices.clear();
+            let body = store_refused_text(fx.app.lang(), why).1;
+            fx.app.warn(body);
+            let area = ratatui::layout::Rect::new(0, 0, 80, 4);
+            let mut buf = ratatui::buffer::Buffer::empty(area);
+            crate::ui::status_bar::render_notice(&mut buf, area, &fx.app, &Theme::dark());
+            for y in 0..4 {
+                let row: String = (0..80).map(|x| buf[(x, y)].symbol()).collect();
+                out.push_str(row.trim_end());
+                out.push('\n');
+            }
+            out.push_str("--\n");
+        }
+        insta::assert_snapshot!(format!("s5_store_refused_details_{}_80", tag(lang)), out);
     }
 }

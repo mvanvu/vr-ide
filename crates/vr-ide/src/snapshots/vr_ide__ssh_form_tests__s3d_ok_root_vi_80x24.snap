@@ -17,7 +17,7 @@ expression: t.backend()
 "        │                                                              │        "
 "        │ Dùng ssh agent và ~/.ssh/config; không lưu gì.               │        "
 "        │ ✓ Đã kết nối tới host1.example với tên root.                 │        "
-"        │ Trình trợ giúp sẽ chạy với quyền root trên máy chủ này.      │        "
+"        │   Trình trợ giúp sẽ chạy với quyền root trên máy chủ này.    │        "
 "        │ [Thử kết nối]                                    [Lưu] [Hủy] │        "
 "        │ Tab: ô kế · Enter: Lưu · Esc: Hủy                            │        "
 "        └──────────────────────────────────────────────────────────────┘        "

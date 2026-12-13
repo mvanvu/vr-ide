@@ -16,7 +16,7 @@ expression: t.backend()
 "        │                                                              │        "
 "        │ If you know why it changed, remove the old key in a          │        "
 "        │ terminal, then connect again:                                │        "
-"        │ ssh-keygen -R '[db.host.example]:2222'                       │        "
+"        │   ssh-keygen -R '[db.host.example]:2222'                     │        "
 "        │                                                              │        "
 "        │ [Copy Command] [Close]                                       │        "
 "        └──────────────────────────────────────────────────────────────┘        "

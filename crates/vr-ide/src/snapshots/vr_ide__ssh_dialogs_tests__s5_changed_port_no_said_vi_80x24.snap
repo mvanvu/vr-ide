@@ -15,7 +15,7 @@ expression: t.backend()
 "        │                                                              │        "
 "        │ Nếu bạn biết vì sao khóa đổi, hãy xóa khóa cũ trong cửa sổ   │        "
 "        │ dòng lệnh rồi kết nối lại:                                   │        "
-"        │ ssh-keygen -R '[db.host.example]:2222'                       │        "
+"        │   ssh-keygen -R '[db.host.example]:2222'                     │        "
 "        │                                                              │        "
 "        │ [Chép lệnh] [Đóng]                                           │        "
 "        └──────────────────────────────────────────────────────────────┘        "

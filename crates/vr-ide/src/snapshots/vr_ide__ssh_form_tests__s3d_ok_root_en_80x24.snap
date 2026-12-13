@@ -17,7 +17,7 @@ expression: t.backend()
 "        │                                                              │        "
 "        │ Uses your ssh agent and ~/.ssh/config; nothing is stored.    │        "
 "        │ ✓ Connected as root to host1.example.                        │        "
-"        │ The helper runs as root on this server.                      │        "
+"        │   The helper runs as root on this server.                    │        "
 "        │ [Test connection]                            [Save] [Cancel] │        "
 "        │ Tab: next field · Enter: Save · Esc: Cancel                  │        "
 "        └──────────────────────────────────────────────────────────────┘        "

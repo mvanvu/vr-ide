@@ -1308,6 +1308,58 @@ fn snapshot_validation() {
         fx.choose(1);
         fx.save();
         snap(&mut fx, "s3c_password_required", lang, S80);
+        let mut fx = Fx::new(StoreKind::SecretService).lang(lang);
+        fx.open(Mode::Add);
+        fx.set(NAME, &"n".repeat(65));
+        fx.set(HOST, "host1.example");
+        fx.save();
+        snap(&mut fx, "s3c_name_too_long", lang, S80);
+        let mut fx = Fx::new(StoreKind::SecretService).lang(lang);
+        fx.seed(AuthChoice::Default, Path::new(""));
+        fx.open(Mode::Add);
+        fx.set(NAME, "web-prod");
+        fx.set(HOST, "host2.example");
+        fx.save();
+        snap(&mut fx, "s3c_name_taken", lang, S80);
+        let mut fx = Fx::new(StoreKind::SecretService).lang(lang);
+        fx.open(Mode::Add);
+        fx.set(HOST, "host1.example");
+        fx.set(USER, "root");
+        fx.press(KeyCode::Tab);
+        snap(&mut fx, "s3c_root_user_warning", lang, S80);
+        let mut fx = Fx::new(StoreKind::SecretService).lang(lang);
+        fx.open(Mode::Add);
+        fx.set(HOST, "host1.example");
+        fx.choose(2);
+        fx.set(KEY_FILE, "/home/user/.ssh/id_missing");
+        fx.save();
+        snap(&mut fx, "s3c_key_missing", lang, S80);
+        let mut fx = Fx::new(StoreKind::SecretService).lang(lang);
+        let public = fx.dir.path().join("id_test.pub");
+        std::fs::write(&public, "k").unwrap();
+        fx.open(Mode::Add);
+        fx.set(HOST, "host1.example");
+        fx.choose(2);
+        fx.set(KEY_FILE, &public.display().to_string());
+        fx.save();
+        // The temp folder name is random: shown as a fixed path of the same length.
+        let shown = fx
+            .shot(80, 24)
+            .backend()
+            .to_string()
+            .replace(&fx.dir.path().display().to_string(), "/home/user/.ssh");
+        insta::assert_snapshot!(format!("s3c_key_public_{}_80x24", tag(lang)), shown);
+        let mut fx = Fx::new(StoreKind::SecretService).lang(lang);
+        fx.open(Mode::Add);
+        fx.set(HOST, "host1.example");
+        fx.set(START, "relative/dir");
+        fx.save();
+        snap(&mut fx, "s3c_start_folder", lang, S80);
+        let mut fx = Fx::new(StoreKind::SecretService).lang(lang);
+        fx.open(Mode::Add);
+        fx.set(HOST, "2001:db8::1");
+        fx.save();
+        snap(&mut fx, "s3c_ipv6", lang, S80);
     }
 }
 
@@ -1383,12 +1435,13 @@ fn snapshot_secret_mask_is_length_blind() {
             (SecretKind::Passphrase, 2, PASSPHRASE, "passphrase"),
         ] {
             let mut cells = Vec::new();
+            let mut cursors = Vec::new();
             for s in [SECRET_3, SECRET_40] {
                 let mut fx = Fx::new(StoreKind::SecretService).lang(lang);
                 fx.open(Mode::Add);
                 fx.choose(auth);
                 fx.type_secret(field, s);
-                let t = fx.shot(80, 24);
+                let mut t = fx.shot(80, 24);
                 let text = t.backend().to_string();
                 assert!(!text.contains(s), "the typed secret is on screen");
                 assert_eq!(text.matches("••••••••").count(), 1, "{text}");
@@ -1400,8 +1453,10 @@ fn snapshot_secret_mask_is_length_blind() {
                     );
                 }
                 cells.push(text);
+                cursors.push(t.get_cursor_position().unwrap());
             }
             assert_eq!(cells[0], cells[1], "{lang:?} {kind:?}");
+            assert_eq!(cursors[0], cursors[1], "cursor moved with the length");
         }
         let mut fx = Fx::new(StoreKind::SecretService).lang(lang);
         let conn = fx.seed(AuthChoice::Password, Path::new(""));

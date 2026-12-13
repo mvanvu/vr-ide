@@ -609,20 +609,40 @@ pub fn show_details_with(
 
 // ---- S8 Disconnect / S7 Remove ---------------------------------------------------------
 
-/// A tab name cut at 16 cells.
+/// A tab name of at most 16 cells: a longer one is cut with `…` and keeps its trailing ` (n)`
+/// marker, so tabs of one name stay apart. Its spaces are non-breaking: the `>_` marker never
+/// wraps away from the name.
 fn cut_name(name: &str) -> String {
     let clean = sanitize(name);
-    let mut out = String::new();
-    let mut used = 0;
-    for c in clean.chars() {
-        let w = Span::raw(c.to_string()).width();
-        if used + w > TAB_NAME_CELLS {
-            break;
+    let w = |s: &str| Span::raw(s.to_string()).width();
+    let out = if w(&clean) <= TAB_NAME_CELLS {
+        clean
+    } else {
+        let (base, suffix) = match clean.rfind(" (") {
+            Some(i)
+                if clean.ends_with(')')
+                    && clean[i + 2..clean.len() - 1]
+                        .chars()
+                        .all(|c| c.is_ascii_digit()) =>
+            {
+                clean.split_at(i)
+            }
+            _ => (clean.as_str(), ""),
+        };
+        let room = TAB_NAME_CELLS.saturating_sub(w(suffix) + 1);
+        let mut head = String::new();
+        let mut used = 0;
+        for c in base.chars() {
+            let cw = w(&c.to_string());
+            if used + cw > room {
+                break;
+            }
+            used += cw;
+            head.push(c);
         }
-        used += w;
-        out.push(c);
-    }
-    out
+        format!("{head}…{suffix}")
+    };
+    out.replace(' ', "\u{a0}")
 }
 
 /// The `- …` lines of what disconnecting ends (S8).

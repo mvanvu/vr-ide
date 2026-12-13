@@ -1,0 +1,28 @@
+---
+source: crates/vr-ide/src/ssh_form_tests.rs
+expression: t.backend()
+---
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"        ┌ Thêm kết nối SSH ────────────────────────────────────────────┐        "
+"        │                                                              │        "
+"        │ Tên           giống máy chủ                                  │        "
+"        │›Máy chủ !     2001:db8::1                                    │        "
+"        │               Địa chỉ IPv6 được viết trong ngoặc vuông, như  │        "
+"        │               [2001:db8::1].                                 │        "
+"        │ Cổng          22                                             │        "
+"        │ Người dùng    theo ssh config                                │        "
+"        │ Đăng nhập     (•) Mặc định  ( ) Mật khẩu  ( ) Tệp khóa       │        "
+"        │ Thư mục đầu   thư mục nhà                                    │        "
+"        │                                                              │        "
+"        │ Dùng ssh agent và ~/.ssh/config; không lưu gì.               │        "
+"        │                                                              │        "
+"        │ [Thử kết nối]                                    [Lưu] [Hủy] │        "
+"        │ Tab: ô kế · Enter: Lưu · Esc: Hủy                            │        "
+"        └──────────────────────────────────────────────────────────────┘        "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "

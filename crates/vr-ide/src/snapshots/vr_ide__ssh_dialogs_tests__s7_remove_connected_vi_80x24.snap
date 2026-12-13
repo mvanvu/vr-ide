@@ -12,7 +12,7 @@ expression: t.backend()
 "        │ Kết nối đang mở: Xóa sẽ ngắt kết nối trước, việc đó kết      │        "
 "        │ thúc:                                                        │        "
 "        │ - 1 tệp chưa lưu (.env)                                      │        "
-"        │ - một chương trình đang chạy trong >_ web-prod (2)           │        "
+"        │ - một chương trình đang chạy trong >_ web-prod (2)           │        "
 "        │ - 2 cửa sổ dòng lệnh                                         │        "
 "        │ Trình trợ giúp vr-ide đã cài trên máy chủ sẽ bị gỡ sau khi   │        "
 "        │ ngắt kết nối, trừ khi một vr-ide khác vẫn đang chạy nó.      │        "

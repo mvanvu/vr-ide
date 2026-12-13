@@ -12,7 +12,7 @@ expression: t.backend()
 "           ┌ Ngắt kết nối khỏi web-prod ───────────────────────────┐            "
 "           │ Ngắt kết nối web-prod sẽ kết thúc:                    │            "
 "           │ - 1 tệp chưa lưu (.env)                               │            "
-"           │ - một chương trình đang chạy trong >_ web-prod (2)    │            "
+"           │ - một chương trình đang chạy trong >_ web-prod (2)    │            "
 "           │ - 2 cửa sổ dòng lệnh                                  │            "
 "           │ Không lưu sẽ giữ một bản sao trong thư mục khôi phục. │            "
 "           │                                                       │            "

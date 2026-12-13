@@ -82,3 +82,11 @@ web-prod removed; its saved password could not be deleted from the keyring and
 is deleted at the next start  (Esc)
 
 --
+Passwords and passphrases cannot be copied from the form.
+
+
+--
+The saved connections were not read; Add is off until the file is fixed (Details
+on the SSH section)  (Esc)
+
+--

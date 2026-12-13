@@ -12,7 +12,7 @@ expression: t.backend()
 "        │ the system keyring.                                          │        "
 "        │ It is connected: Remove disconnects it first, which ends:    │        "
 "        │ - 1 unsaved file (.env)                                      │        "
-"        │ - a program running in >_ web-prod (2)                       │        "
+"        │ - a program running in >_ web-prod (2)                       │        "
 "        │ - 2 terminals                                                │        "
 "        │ The helper vr-ide installed on the server is removed after   │        "
 "        │ the disconnect, unless another vr-ide still runs it.         │        "
