@@ -835,7 +835,10 @@ pub fn answer(app: &mut App, mut widget: DialogWidget, ask: SshAsk, outcome: Out
                 },
             );
             if !accept {
-                app.warn(app.tf("ssh_conn.hk_cancelled", &[("name", &name)]));
+                app.warn(app.tf(
+                    "ssh_conn.hk_cancelled",
+                    &[("name", &keep_start(&name, NOTICE_NAME_CELLS))],
+                ));
             }
         }
         (SshAsk::Secret { id, attempt }, Outcome::SubmittedSecret) => {
@@ -919,7 +922,10 @@ pub fn timed_out(app: &mut App, ask: SshAsk) {
                 accept: false,
             },
         );
-        app.warn(app.tf("ssh_conn.hk_timeout", &[("name", &name)]));
+        app.warn(app.tf(
+            "ssh_conn.hk_timeout",
+            &[("name", &keep_start(&name, NOTICE_NAME_CELLS))],
+        ));
     } else if let Some(a) = ask.unanswered() {
         push(app, a);
     }

@@ -1094,3 +1094,33 @@ fn names_from_the_store_are_shown_sanitized() {
         "{msg:?}"
     );
 }
+
+fn long_named() -> SavedConnection {
+    let mut c = conn(1);
+    c.name = "n".repeat(40);
+    c
+}
+
+#[test]
+fn the_cancel_notice_cuts_a_long_name_to_24_cells() {
+    let mut fx = Fx::new();
+    let c = long_named();
+    let t0 = host_key(&mut fx, &c, 2);
+    fx.key_at(KeyCode::Esc, t0 + Duration::from_millis(700));
+    let (_, notice) = fx.last_notice().unwrap();
+    let cut = format!("{}…", "n".repeat(23));
+    assert!(notice.starts_with(&format!("{cut}: ")), "{notice}");
+    assert!(!notice.contains(&c.name), "{notice}");
+}
+
+#[test]
+fn the_timeout_notice_cuts_a_long_name_to_24_cells() {
+    let mut fx = Fx::new();
+    let c = long_named();
+    let t0 = host_key(&mut fx, &c, 9);
+    fx.app.tick(t0 + Duration::from_secs(121));
+    let (_, notice) = fx.last_notice().unwrap();
+    let cut = format!("{}…", "n".repeat(23));
+    assert!(notice.starts_with(&format!("{cut}: ")), "{notice}");
+    assert!(!notice.contains(&c.name), "{notice}");
+}
