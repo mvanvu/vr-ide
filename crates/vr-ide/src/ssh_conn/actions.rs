@@ -15,15 +15,14 @@ use super::model::{
 };
 use super::store::{DEFAULT_PORT, Draft, Refused, SaveError, Store};
 use super::{registry, secret_store};
-use crate::app::{App, Dialog};
-use crate::commands::dialog::DialogAction;
+use crate::app::App;
 use crate::commands::explorer_ssh::{SshConn, SshRequest, SshRowKind, SshView, store_refused_text};
-use crate::commands::file::SaveOutcome;
-use crate::commands::ssh_dialogs::{self, Answer, Leave, LeaveFacts, Note, RemoveFacts, SshAsk};
+use crate::commands::ssh_dialogs::{self, Answer, Leave, LeaveFacts, Note, RemoveFacts};
 use crate::commands::ssh_form::{self, FormRequest, Mode};
 use crate::places::PlaceId;
+use crate::remote::forget;
 use crate::remote::lifecycle as rlife;
-use crate::ui::dialog::{DialogWidget, FormLine, Tone};
+use crate::ui::dialog::{FormLine, Tone};
 use crate::ui::safe_text::sanitize;
 
 /// What the actions keep between passes (`App.ssh.actions`).
@@ -51,8 +50,8 @@ pub struct Work {
     seen: Vec<(ConnId, ConnState)>,
     /// Entries removed in this run, so that their last notices can name them.
     gone: Vec<SavedConnection>,
-    /// A removal that waits for the saves of its unsaved files.
-    removing: Option<(ConnId, PlaceId)>,
+    /// The removals that wait for the saves of their unsaved files, one per connection.
+    removing: Vec<(ConnId, PlaceId)>,
     /// The row the cursor goes to once the section shows it.
     focus: Option<ConnId>,
 }
@@ -69,7 +68,8 @@ impl std::fmt::Debug for Work {
     }
 }
 
-/// The identity of the store file as read: a write by any window changes one of these.
+/// The identity of the store file as read: a write by any window changes one of these, and so
+/// does a change of its mode or owner (which may make the store refused).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Stamp {
     dev: u64,
@@ -77,6 +77,10 @@ struct Stamp {
     len: u64,
     mtime: i64,
     mtime_nsec: i64,
+    mode: u32,
+    uid: u32,
+    ctime: i64,
+    ctime_nsec: i64,
 }
 
 /// How often the store file is looked at for a write by another window.
@@ -158,6 +162,10 @@ fn stamp(app: &App) -> Option<Stamp> {
         len: m.len(),
         mtime: m.mtime(),
         mtime_nsec: m.mtime_nsec(),
+        mode: m.mode(),
+        uid: m.uid(),
+        ctime: m.ctime(),
+        ctime_nsec: m.ctime_nsec(),
     })
 }
 
@@ -204,56 +212,55 @@ fn reload_store(app: &mut App) {
     }
 }
 
-/// The explorer's SSH section: the store's reason when refused, else every connection and every
-/// entry that failed at load, by name. A window without a state folder has no store, so its
-/// section is left as it is.
+/// The explorer's SSH section: every connection and every entry that failed at load (one row
+/// per id), by name. While the store file is refused, its reason row, and of the connections
+/// only those that are up or connecting, so they can still be reached (a refusal read during the
+/// run). A window without a state folder has no store, so its section is left as it is.
 fn show_section(app: &mut App) {
     if app.state_dir.is_none() {
         return;
     }
     let w = &app.ssh.actions;
-    let view = match w.refused {
-        Some(why) => SshView {
-            store_refused: Some(why),
-            conns: Vec::new(),
-        },
-        None => {
-            let mut conns: Vec<SshConn> = (app.ssh.registry.list().iter())
-                .filter(|v| !v.gone)
-                .map(|v| SshConn {
-                    id: v.entry.id,
-                    name: v.entry.name.clone(),
-                    user: v.entry.user.clone(),
-                    host: v.entry.host.clone(),
-                    state: v.state.clone(),
-                    place: match v.state {
-                        ConnState::Connected { place } => Some(place),
-                        _ => v.live.as_ref().map(|l| l.place),
-                    },
-                })
-                .collect();
-            conns.extend(w.invalid.iter().map(|(id, d)| {
-                let e = draft_entry(*id, d);
-                SshConn {
-                    id: e.id,
-                    name: e.name,
-                    user: e.user,
-                    host: e.host,
-                    state: ConnState::Failed {
-                        fail: Fail::InvalidEntry,
-                        details: None,
-                    },
-                    place: None,
-                }
-            }));
-            conns.sort_by(|a, b| {
-                (a.name.to_lowercase().cmp(&b.name.to_lowercase())).then(a.id.cmp(&b.id))
-            });
-            SshView {
-                store_refused: None,
-                conns,
+    let refused = w.refused;
+    let mut conns: Vec<SshConn> = (app.ssh.registry.list().iter())
+        .filter(|v| {
+            let up = v.live.is_some() || matches!(v.state, ConnState::Connected { .. });
+            !v.gone && (refused.is_none() || up || v.busy())
+        })
+        .map(|v| SshConn {
+            id: v.entry.id,
+            name: v.entry.name.clone(),
+            user: v.entry.user.clone(),
+            host: v.entry.host.clone(),
+            state: v.state.clone(),
+            place: match v.state {
+                ConnState::Connected { place } => Some(place),
+                _ => v.live.as_ref().map(|l| l.place),
+            },
+        })
+        .collect();
+    let invalid: Vec<SshConn> = (w.invalid.iter())
+        .filter(|(id, _)| !conns.iter().any(|c| c.id == *id))
+        .map(|(id, d)| {
+            let e = draft_entry(*id, d);
+            SshConn {
+                id: e.id,
+                name: e.name,
+                user: e.user,
+                host: e.host,
+                state: ConnState::Failed {
+                    fail: Fail::InvalidEntry,
+                    details: None,
+                },
+                place: None,
             }
-        }
+        })
+        .collect();
+    conns.extend(invalid);
+    conns.sort_by(|a, b| (a.name.to_lowercase().cmp(&b.name.to_lowercase())).then(a.id.cmp(&b.id)));
+    let view = SshView {
+        store_refused: refused,
+        conns,
     };
     app.explorer.set_ssh(Some(view));
     if let Some(id) = app.ssh.actions.focus.take() {
@@ -360,9 +367,21 @@ fn open_form(app: &mut App, mode: Mode) {
     }
 }
 
+/// A refused store file opens no form (it is never rewritten, S1-k): Add says Add is off, Edit
+/// of a connection still listed says why the file was not read.
 fn show_form(app: &mut App, mode: Mode, store: Arc<dyn SecretStore>) {
-    if !ssh_form::open_form(app, mode, store) && app.ssh.actions.refused.is_some() {
-        app.warn(app.t("ssh_conn.row_store_refused_add"));
+    if ssh_form::open_form(app, mode, store) {
+        return;
+    }
+    let Some(why) = app.ssh.actions.refused else {
+        return;
+    };
+    match mode {
+        Mode::Add => app.warn(app.t("ssh_conn.row_store_refused_add")),
+        Mode::Edit { .. } => {
+            let body = store_refused_text(app.lang(), why).1;
+            app.warn(body);
+        }
     }
 }
 
@@ -642,21 +661,8 @@ fn details(app: &mut App, id: ConnId) {
     } else {
         words.as_deref()
     };
-    ssh_dialogs::show_details(app, &entry, &fail, said);
-    let Some(detail) = own_detail(&fail, words.as_deref()) else {
-        return;
-    };
-    if let Some(Dialog {
-        widget: DialogWidget::Confirm(c),
-        action: DialogAction::Ssh(SshAsk::Details { id: shown, .. }),
-    }) = app.dialog.as_mut()
-        && *shown == id
-    {
-        c.message = match c.message.strip_suffix('\n') {
-            Some(body) => format!("{body}\n{detail}\n"),
-            None => format!("{}\n{detail}", c.message),
-        };
-    }
+    let own = own_detail(&fail, words.as_deref());
+    ssh_dialogs::show_details_with(app, &entry, &fail, said, own.as_deref());
 }
 
 /// S7: what Remove deletes, and while connected what its disconnect ends.
@@ -674,10 +680,13 @@ fn ask_remove(app: &mut App, id: ConnId) {
                 && v.entry.user == entry.user
         })
         .map(|v| v.entry.name.clone());
+    // Not up: no server names its recovery copies, so SSH copies there are kept and said so
+    // (the place's own clean-up matches them while it is up).
+    let unmatched = connected.is_none() && forget::holds_ssh_copies(app);
     let facts = RemoveFacts {
         connected,
         recovery: Vec::new(),
-        unmatched: false,
+        unmatched,
         shared_with,
     };
     ssh_dialogs::ask_remove(app, &entry, &facts);
@@ -686,45 +695,45 @@ fn ask_remove(app: &mut App, id: ConnId) {
 /// S7 Save All: the connection's unsaved files are saved first; a save that fails or asks
 /// removes nothing. A remote save that runs on a place job is waited for ([`finish_removing`]).
 fn save_then_remove(app: &mut App, id: ConnId) {
-    let Some(place) = place_of(app, id) else {
-        return remove(app, id);
-    };
-    let docs: Vec<usize> = (0..app.docs.len())
-        .filter(|&i| app.views.get(i).is_some_and(|v| v.place == place))
-        .filter(|&i| app.docs[i].is_modified())
-        .collect();
-    let mut pending = false;
-    for i in docs {
-        match crate::commands::file::save_doc(app, i) {
-            SaveOutcome::Saved => {}
-            SaveOutcome::Pending => pending = true,
-            SaveOutcome::Prompted | SaveOutcome::Failed => {
-                return notice(app, Note::NotRemoved, id);
-            }
-        }
-    }
-    if pending {
-        app.ssh.actions.removing = Some((id, place));
-    } else {
-        remove(app, id);
+    match place_of(app, id) {
+        Some(place) => save_place_then_remove(app, id, place),
+        None => remove(app, id),
     }
 }
 
-/// A removal that waited for its saves: done once nothing is unsaved; a save that ended and
-/// left a file unsaved removes nothing.
+fn save_place_then_remove(app: &mut App, id: ConnId, place: PlaceId) {
+    let docs: Vec<usize> = (0..app.docs.len())
+        .filter(|&i| app.views.get(i).is_some_and(|v| v.place == place))
+        .collect();
+    match rlife::save_unsaved(app, &docs) {
+        rlife::Saving::Saved => remove(app, id),
+        rlife::Saving::Pending => {
+            let w = &mut app.ssh.actions;
+            w.removing.retain(|(i, _)| *i != id);
+            w.removing.push((id, place));
+        }
+        rlife::Saving::Stopped => notice(app, Note::NotRemoved, id),
+    }
+}
+
+/// The removals that waited for their saves: each is done once nothing of its place is
+/// unsaved; one whose saves ended and left a file unsaved removes nothing.
 fn finish_removing(app: &mut App) {
-    let Some((id, place)) = app.ssh.actions.removing else {
+    if app.ssh.actions.removing.is_empty() {
         return;
-    };
-    let unsaved = !rlife::counts(app, rlife::Leave::Place(place))
-        .unsaved
-        .is_empty();
-    if !unsaved {
-        app.ssh.actions.removing = None;
-        remove(app, id);
-    } else if crate::place_jobs::pending(app) == 0 {
-        app.ssh.actions.removing = None;
-        notice(app, Note::NotRemoved, id);
+    }
+    let jobs = crate::place_jobs::pending(app);
+    for (id, place) in std::mem::take(&mut app.ssh.actions.removing) {
+        let unsaved = !rlife::counts(app, rlife::Leave::Place(place))
+            .unsaved
+            .is_empty();
+        if !unsaved {
+            remove(app, id);
+        } else if jobs == 0 {
+            notice(app, Note::NotRemoved, id);
+        } else {
+            app.ssh.actions.removing.push((id, place));
+        }
     }
 }
 

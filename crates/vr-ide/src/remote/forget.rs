@@ -251,10 +251,14 @@ fn copies_with_prefix(dir: &Path, prefix: &str) -> Vec<PathBuf> {
 /// server is not known ([`known_server`]) while the recovery folder holds copies of some SSH
 /// place. A notice then says to connect and Forget again.
 fn unmatched(app: &App, id: PlaceId) -> bool {
-    let (Some(dir), Some(s)) = (app.recovery_dir.as_deref(), app.places.ssh(id)) else {
-        return false;
-    };
-    !known_server(s) && !copies(dir, &|head| head.contains("-ssh-")).is_empty()
+    app.places.ssh(id).is_some_and(|s| !known_server(s)) && holds_ssh_copies(app)
+}
+
+/// Whether the recovery folder holds recovery copies of some SSH place. A saved connection
+/// that is not up has no server to match them by, so they are kept and said so.
+pub(crate) fn holds_ssh_copies(app: &App) -> bool {
+    (app.recovery_dir.as_deref())
+        .is_some_and(|dir| !copies(dir, &|head| head.contains("-ssh-")).is_empty())
 }
 
 /// The regular files of this user in `dir` (a link is never followed) whose name has an `@`

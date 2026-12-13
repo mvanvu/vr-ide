@@ -9,10 +9,13 @@ use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use vr_core::motion;
 use vr_remote::error::{ConnectError, Step};
+use vr_remote::fs::RemoteFs;
 use vr_remote::remote::Remote;
 use vr_remote::ssh::install::ConnectOptions;
 use vr_remote::ssh::master::{MasterError, MasterSpec};
+use vr_remote::testkit::{self, ServerHandle};
 
 use super::*;
 use crate::commands::dialog::DialogAction;
@@ -82,12 +85,26 @@ struct W {
     keyring: Arc<MemoryStore>,
     fake: Arc<Fake>,
     state: PathBuf,
+    /// The in-process servers of [`W::server_place`]; they end after the window closed.
+    servers: Vec<Server>,
     _dir: tempfile::TempDir,
+}
+
+/// An SSH place on an in-process server ([`W::server_place`]).
+struct Server {
+    place: PlaceId,
+    handle: ServerHandle,
+    /// The server folder on the "server" side.
+    folder: PathBuf,
+    _install: tempfile::TempDir,
 }
 
 impl Drop for W {
     fn drop(&mut self) {
         self.fake.hold.store(false, Ordering::SeqCst);
+        if !self.servers.is_empty() {
+            crate::remote::shutdown(&mut self.app);
+        }
     }
 }
 
@@ -110,6 +127,7 @@ impl W {
             keyring,
             fake,
             state,
+            servers: Vec::new(),
             _dir: dir,
         }
     }
@@ -249,6 +267,69 @@ impl W {
             key_type: "ED25519".into(),
             fingerprint: FP.into(),
         });
+    }
+
+    /// An SSH place `target` on an in-process server whose folder `project-a` holds `a.txt`,
+    /// with `a.txt` open in it and edited (unsaved); the place's index in `servers`.
+    fn server_place(&mut self, target: &str) -> usize {
+        let base = self._dir.path().canonicalize().unwrap().join(target);
+        let local = base.join("project-a");
+        let prefix = base.join("srv");
+        let folder = prefix.join(local.strip_prefix("/").unwrap());
+        std::fs::create_dir_all(&local).unwrap();
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("a.txt"), "a\n").unwrap();
+        let install = tempfile::tempdir().unwrap();
+        let (r, handle) = testkit::remote_at(install.path(), &prefix);
+        let rfs = RemoteFs::new(r.clone());
+        assert_eq!(rfs.open_root(&local).unwrap(), local);
+        let place = crate::app_tests::ssh_place(&mut self.app, target, r, rfs, vec![local.clone()]);
+        let opened = crate::place_jobs::open_at(&mut self.app, place, local.join("a.txt"), false);
+        assert!(!matches!(opened, Some(Err(_))), "{opened:?}");
+        self.settle("the open", |w| crate::place_jobs::pending(&w.app) == 0);
+        let doc = self.app.active_doc_mut().unwrap();
+        motion::doc_end(&mut doc.buffer, false);
+        doc.buffer.insert_text("x\n");
+        assert_eq!(self.app.views[self.app.active].place, place);
+        self.servers.push(Server {
+            place,
+            handle,
+            folder,
+            _install: install,
+        });
+        self.servers.len() - 1
+    }
+
+    /// Runs the window's whole pass (place jobs included) until `done`.
+    fn settle(&mut self, what: &str, done: impl Fn(&W) -> bool) {
+        let end = Instant::now() + Duration::from_secs(30);
+        loop {
+            self.app.tick(Instant::now());
+            self.app.drain_ws_job();
+            if done(self) {
+                return;
+            }
+            assert!(Instant::now() < end, "timed out waiting for {what}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn stored(&self, id: ConnId) -> bool {
+        self.store().load().unwrap().get(&id).is_some()
+    }
+
+    fn rows_of(&self, id: ConnId) -> usize {
+        let rows = &self.app.explorer.rows;
+        rows.iter()
+            .filter(|r| r.ssh == Some(SshRowKind::Connection(id)))
+            .count()
+    }
+
+    fn message(&self) -> String {
+        match self.app.dialog.as_ref().map(|d| &d.widget) {
+            Some(DialogWidget::Confirm(c)) => c.message.clone(),
+            other => panic!("no confirm dialog: {other:?}"),
+        }
     }
 }
 
@@ -629,4 +710,236 @@ fn details_of_a_helper_failure_show_vr_ides_own_detail() {
         "{}",
         c.message
     );
+}
+
+// ---- review round 1 ----
+
+/// A store file refused while the window runs keeps the connections that are up or connecting
+/// listed (with their actions) under the refused row; idle ones go as at a refused load.
+#[test]
+fn a_store_refused_mid_run_keeps_live_connections_listed_with_the_refused_row() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut w = W::new();
+    let a = w.add("web-prod");
+    let b = w.add("db-prod");
+    let t0 = Instant::now();
+    w.tick_at(t0);
+    run(&mut w.app, SshAction::Connect, a);
+    assert!(w.busy(a), "connecting");
+    let file = w.store().path().to_path_buf();
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o666)).unwrap();
+    w.tick_at(t0 + Duration::from_millis(1100));
+    let view = w.app.explorer.ssh.clone().expect("the section");
+    assert_eq!(view.store_refused, Some(Refused::WritableByOthers));
+    let ids: Vec<ConnId> = view.conns.iter().map(|c| c.id).collect();
+    assert_eq!(ids, [a], "the connecting one stays, the idle one goes");
+    assert!(
+        (w.app.explorer.rows.iter()).any(|r| r.ssh == Some(SshRowKind::StoreError)),
+        "the refused row shows"
+    );
+    assert_eq!(w.rows_of(a), 1);
+    assert!(w.app.explorer.conn(b).is_none());
+
+    // Edit is answered with why the file was not read (it is never rewritten).
+    w.app
+        .explorer
+        .ssh_requests
+        .push(SshRequest::Do(SshAction::Edit, a));
+    w.tick_at(t0 + Duration::from_millis(1200));
+    assert!(w.app.ssh.form.open.is_none());
+    let body = store_refused_text(w.app.lang(), Refused::WritableByOthers).1;
+    assert_eq!(w.last_notice(), body);
+
+    // Disconnect still reaches the connection.
+    w.app
+        .explorer
+        .ssh_requests
+        .push(SshRequest::Do(SshAction::Disconnect, a));
+    w.tick_at(t0 + Duration::from_millis(1300));
+    w.fake.hold.store(false, Ordering::SeqCst);
+    w.until("idle", |w| !w.busy(a));
+    assert_eq!(w.state_of(a), Some(ConnState::Idle));
+}
+
+/// A connection shown as up stays listed while the store is refused.
+#[test]
+fn a_store_refused_mid_run_keeps_a_connected_row() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut w = W::new();
+    let a = w.add("web-prod");
+    let t0 = Instant::now();
+    w.tick_at(t0);
+    let place = w.app.places.last;
+    w.set_state(a, ConnState::Connected { place });
+    let file = w.store().path().to_path_buf();
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o666)).unwrap();
+    w.tick_at(t0 + Duration::from_millis(1100));
+    let view = w.app.explorer.ssh.clone().expect("the section");
+    assert_eq!(view.store_refused, Some(Refused::WritableByOthers));
+    assert_eq!(view.conns.len(), 1);
+    assert_eq!(view.conns[0].id, a);
+}
+
+/// S7 of an entry that is not up: SSH recovery copies cannot be matched to it, so the dialog
+/// says they are kept, and Remove keeps them.
+#[test]
+fn remove_of_a_disconnected_entry_says_its_recovery_copies_are_kept() {
+    let mut w = W::new();
+    let a = w.add("web-prod");
+    let recovery = w._dir.path().join("recovery");
+    std::fs::create_dir_all(&recovery).unwrap();
+    w.app.recovery_dir = Some(recovery.clone());
+    let kept = w.app.tf("ssh_conn.rm_unmatched", &[("name", &"web-prod")]);
+
+    run(&mut w.app, SshAction::Remove, a);
+    assert!(!w.message().contains(&kept), "no copies: {}", w.message());
+    w.app.dialog = None;
+
+    let copy = recovery.join("20261213-ssh-host.example-0123456789abcdef@a.txt");
+    std::fs::write(&copy, "x\n").unwrap();
+    run(&mut w.app, SshAction::Remove, a);
+    assert!(w.message().contains(&kept), "{}", w.message());
+    w.choose(0);
+    w.tick();
+    assert!(!w.stored(a));
+    assert!(copy.exists(), "kept, as S7 said");
+}
+
+/// S5 of vr-ide's own failure opened behind another dialog still carries vr-ide's detail
+/// when it opens.
+#[test]
+fn details_held_behind_another_dialog_keep_vr_ides_own_detail() {
+    let mut w = W::new();
+    let a = w.add("web-prod");
+    let b = w.add("db-prod");
+    w.set_state(
+        b,
+        ConnState::Failed {
+            fail: Fail::Offline,
+            details: None,
+        },
+    );
+    w.set_state(
+        a,
+        ConnState::Failed {
+            fail: Fail::HelperFailed {
+                detail: Some("the helper did not start".into()),
+            },
+            details: None,
+        },
+    );
+    run(&mut w.app, SshAction::Details, b);
+    run(&mut w.app, SshAction::Details, a);
+    assert!(matches!(w.ask(), Some(SshAsk::Details { id, .. }) if *id == b));
+    w.app.dialog = None;
+    crate::commands::dialog::tick(&mut w.app, Instant::now());
+    assert!(matches!(w.ask(), Some(SshAsk::Details { id, .. }) if *id == a));
+    assert!(
+        w.message().contains("the helper did not start"),
+        "{}",
+        w.message()
+    );
+}
+
+/// A connection still connecting whose store line turns invalid shows once.
+#[test]
+fn a_connected_entry_whose_line_turns_invalid_shows_once() {
+    let mut w = W::new();
+    let a = w.add("web-prod");
+    let t0 = Instant::now();
+    w.tick_at(t0);
+    run(&mut w.app, SshAction::Connect, a);
+    assert!(w.busy(a), "connecting");
+    let file = w.store().path().to_path_buf();
+    let text = std::fs::read_to_string(&file).unwrap();
+    std::fs::write(&file, text.replace("port = 22", "port = 0")).unwrap();
+    w.tick_at(t0 + Duration::from_millis(1100));
+    let view = w.app.explorer.ssh.clone().expect("the section");
+    assert!(
+        w.app.ssh.actions.invalid.iter().any(|(id, _)| *id == a),
+        "the line failed"
+    );
+    assert_eq!(view.conns.iter().filter(|c| c.id == a).count(), 1);
+    assert_eq!(w.rows_of(a), 1);
+}
+
+/// S7 Save All with a server save out: the entry goes once the save landed, with the text on
+/// the server.
+#[test]
+fn a_save_all_removal_waits_for_its_save_then_removes() {
+    let mut w = W::new();
+    let a = w.add("web-prod");
+    let s = w.server_place("web-prod");
+    let place = w.servers[s].place;
+    w.servers[s].handle.cut();
+    save_place_then_remove(&mut w.app, a, place);
+    assert!(crate::place_jobs::pending(&w.app) > 0, "the save is out");
+    assert!(w.stored(a), "waits for its save");
+    assert_eq!(w.app.ssh.actions.removing, [(a, place)]);
+    w.servers[s].handle.heal();
+    w.settle("the removal", |w| !w.stored(a));
+    let folder = &w.servers[s].folder;
+    assert_eq!(
+        std::fs::read_to_string(folder.join("a.txt")).unwrap(),
+        "a\nx\n"
+    );
+    assert!(w.app.ssh.actions.removing.is_empty());
+}
+
+/// Two S7 Save All removals in a row, both with a save out: both entries go, neither is told
+/// as not removed.
+#[test]
+fn two_save_all_removals_in_a_row_both_complete() {
+    let mut w = W::new();
+    let a = w.add("web-prod");
+    let b = w.add("db-prod");
+    let sa = w.server_place("web-prod");
+    let sb = w.server_place("db-prod");
+    let (pa, pb) = (w.servers[sa].place, w.servers[sb].place);
+    assert_ne!(pa, pb);
+    w.servers[sa].handle.cut();
+    w.servers[sb].handle.cut();
+    save_place_then_remove(&mut w.app, a, pa);
+    save_place_then_remove(&mut w.app, b, pb);
+    assert!(w.stored(a) && w.stored(b), "both wait for their saves");
+    w.servers[sa].handle.heal();
+    w.servers[sb].handle.heal();
+    w.settle("both removals", |w| !w.stored(a) && !w.stored(b));
+    let not_removed = |w: &W, id: ConnId| -> String {
+        let e = w.app.ssh.actions.gone.iter().find(|e| e.id == id).cloned();
+        let e = e.expect("named for its last notice");
+        ssh_dialogs::note_text(w.app.lang(), &Note::NotRemoved, &e).1
+    };
+    let texts: Vec<String> = w.app.notices.iter().map(|n| n.text.clone()).collect();
+    assert!(!texts.contains(&not_removed(&w, a)), "{texts:?}");
+    assert!(!texts.contains(&not_removed(&w, b)), "{texts:?}");
+    assert!(w.app.ssh.actions.removing.is_empty());
+}
+
+/// S7 Save All whose server save fails after it went out: nothing is removed and
+/// `rm_not_saved` says so.
+#[test]
+fn a_save_all_removal_whose_save_fails_removes_nothing_and_says_so() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut w = W::new();
+    let a = w.add("web-prod");
+    let s = w.server_place("web-prod");
+    let place = w.servers[s].place;
+    let folder = w.servers[s].folder.clone();
+    let entry = w.entry(a);
+    w.servers[s].handle.cut();
+    save_place_then_remove(&mut w.app, a, place);
+    assert!(crate::place_jobs::pending(&w.app) > 0, "the save is out");
+    let mode = |m| std::fs::Permissions::from_mode(m);
+    std::fs::set_permissions(folder.join("a.txt"), mode(0o444)).unwrap();
+    std::fs::set_permissions(&folder, mode(0o555)).unwrap();
+    w.servers[s].handle.heal();
+    w.settle("the save's end", |w| {
+        w.app.ssh.actions.removing.is_empty() && crate::place_jobs::pending(&w.app) == 0
+    });
+    std::fs::set_permissions(&folder, mode(0o755)).unwrap();
+    assert!(w.stored(a), "nothing removed");
+    let text = ssh_dialogs::note_text(w.app.lang(), &Note::NotRemoved, &entry).1;
+    let texts: Vec<String> = w.app.notices.iter().map(|n| n.text.clone()).collect();
+    assert!(texts.contains(&text), "{texts:?}");
 }
