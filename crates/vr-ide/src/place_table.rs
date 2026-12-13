@@ -18,9 +18,12 @@ pub enum Where {
     /// workspace yet" while an SSH place is active (SEC-S3; until S10a: in the old remote
     /// window, `App::place_allows`).
     LocalOnly(&'static str),
+    /// Opens a terminal of the panel, which holds local terminals only: always on this machine
+    /// whatever place is active, never refused (A12).
+    Local,
 }
 
-use Where::{Any, LocalOnly, Placed};
+use Where::{Any, Local, LocalOnly, Placed};
 
 pub const REPLACE_FILES: Where = LocalOnly("Replace in files");
 const WORKSPACE_FILE: Where = LocalOnly("Saving a workspace file");
@@ -95,8 +98,8 @@ pub const COMMANDS: &[(&str, Where)] = &[
     ("search.prev_result", Placed),
     ("search.replace_project", REPLACE_FILES),
     ("search.replace_workspace_folder", REPLACE_FILES),
-    ("terminal.new", Placed),
-    ("terminal.toggle", Placed),
+    ("terminal.new", Local),
+    ("terminal.toggle", Local),
     ("terminal.close", Any),
     ("terminal.hide", Any),
     ("terminal.next", Any),

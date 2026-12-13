@@ -27,7 +27,7 @@ use super::dialog::DialogAction;
 use super::registry::{CmdArgs, CmdResult, CommandSpec};
 use crate::app::{App, Focus, WHEEL_LINES};
 use crate::event_loop::chord_from_key;
-use crate::ssh_conn::model::{ConnId, Placement, TermId};
+use crate::ssh_conn::model::{ConnId, ConnState, NoticeKind, Placement, SavedConnection, TermId};
 use crate::ui::dialog::{ConfirmDialog, DialogWidget};
 
 pub const COMMANDS: &[CommandSpec] = &[
@@ -126,6 +126,9 @@ pub struct TermTab {
     placement: Placement,
     /// An editor-strip tab's saved connection name, its only title (SEC-S2-24).
     name: String,
+    /// The program showed something (a non-blank cell) or ended; until then an editor-strip tab
+    /// is "starting" (S6-a).
+    seen_output: bool,
 }
 
 /// The next [`TermId`]; ids are never reused while the process runs.
@@ -151,6 +154,7 @@ impl TermTab {
             id: next_term_id(),
             placement: Placement::Panel,
             name: String::new(),
+            seen_output: true,
         }
     }
 
@@ -169,6 +173,7 @@ impl TermTab {
             id: next_term_id(),
             placement: Placement::Panel,
             name: String::new(),
+            seen_output: false,
         }
     }
 
@@ -271,7 +276,18 @@ impl TermTab {
         if let Some(t) = &self.term {
             self.grid = t.snapshot();
             self.scroll = self.grid.scroll_offset;
+            if !self.seen_output {
+                let g = &self.grid;
+                self.seen_output = !self.running()
+                    || g.scrollback_len > 0
+                    || g.cells.iter().any(|c| !c.ch.trim().is_empty());
+            }
         }
+    }
+
+    /// The program runs and has shown nothing yet (a server shell still starting, S6-a).
+    pub fn starting(&self) -> bool {
+        !self.seen_output && self.running()
     }
 
     /// Takes a fresh snapshot; true when the view was scrolled back, in step with the last
@@ -438,6 +454,9 @@ pub struct TerminalPanel {
     selecting: bool,
     /// The program got a mouse press; drags and the release go to it until that release.
     captured: bool,
+    /// The editor-strip terminal drawn in the editor area whose grid the selection and a
+    /// captured press belong to; `None`: the panel's grid or the full-screen one.
+    sel_on: Option<TermId>,
     /// The panel's edge is being dragged: its tab bar at the bottom, the separator on the right.
     resizing: bool,
     /// The tab of terminal `i` is being dragged along the bar to a new place (FR-19).
@@ -475,6 +494,7 @@ impl TerminalPanel {
             selection: None,
             selecting: false,
             captured: false,
+            sel_on: None,
             resizing: false,
             tab_drag: None,
             quit_confirmed: false,
@@ -591,6 +611,35 @@ fn view_slot(app: &App) -> Slot {
     }
 }
 
+/// The editor-strip terminal drawn in the editor area (not full screen) when the selection and
+/// a captured press belong to its grid, with that grid's area.
+fn editor_grab(app: &App) -> Option<(Slot, Rect)> {
+    if full_screen(app) {
+        return None;
+    }
+    let k = shown_editor(app)?;
+    (app.terminal.sel_on == Some(app.terminal.editor[k].id()))
+        .then_some((Slot::Editor(k), app.layout.editor))
+}
+
+/// The terminal the selection belongs to: the editor-area grid that took it, else the grid in
+/// view ([`view_slot`]); `None` while the editor-area terminal that took it is not shown.
+fn sel_slot(app: &App) -> Option<Slot> {
+    match app.terminal.sel_on {
+        Some(_) => editor_grab(app).map(|(slot, _)| slot),
+        None => Some(view_slot(app)),
+    }
+}
+
+/// The selection to draw on terminal `id`: drawn in the editor area (`editor_area`) only when
+/// that grid took it, in the panel or full screen only when no editor-area grid did.
+pub fn selection_for(app: &App, id: TermId, editor_area: bool) -> Option<Selection> {
+    let owner = editor_area.then_some(id);
+    (app.terminal.sel_on == owner)
+        .then_some(app.terminal.selection)
+        .flatten()
+}
+
 /// The editor-strip terminal at strip entry `i` (entries after the documents, D1).
 pub fn strip_terminal(app: &App, i: usize) -> Option<usize> {
     i.checked_sub(app.docs.len())
@@ -663,6 +712,129 @@ pub fn open_editor_term(
     )
 }
 
+/// Most terminal tabs one saved connection has open at once (SEC-S2-30, SEC-R29); the next is
+/// refused with the `too_many_tabs` notice.
+pub const MAX_SSH_TABS: usize = 16;
+
+/// Saved connection `conn` as the registry knows it, and the place it is connected on when
+/// that place has its connection now (`None`: not connected, reconnecting or offline).
+fn ssh_conn(app: &App, conn: ConnId) -> Option<(SavedConnection, Option<PlaceId>)> {
+    let view = crate::ssh_conn::registry::list(app)
+        .iter()
+        .find(|v| v.entry.id == conn)?;
+    let place = match view.state {
+        ConnState::Connected { place } => Some(place),
+        _ => None,
+    };
+    let live = place.filter(|p| app.places.ssh(*p).is_some_and(|s| s.is_live()));
+    Some((view.entry.clone(), live))
+}
+
+/// The S10 notice `kind` about saved connection `entry`.
+fn ssh_notice(app: &mut App, kind: NoticeKind, entry: &SavedConnection) {
+    super::ssh_dialogs::notice(app, kind, entry);
+}
+
+/// A new SSH terminal tab of saved connection `conn` (A1, AC-8): the host's login shell in a
+/// helper PTY on the connection's place, started in that place's folder (never a local shell,
+/// never a remote `cd` string), titled with the saved name only, shown full screen with the keys
+/// (S6-a, A3). Refused with one notice when the connection is not up (`nt_not_connected`) or
+/// already has [`MAX_SSH_TABS`] tabs (`too_many_tabs`); `None` then, and when nothing started.
+pub fn open_ssh_tab(app: &mut App, conn: ConnId) -> Option<TermId> {
+    let (entry, place) = ssh_conn(app, conn)?;
+    let Some(place) = place else {
+        ssh_notice(app, NoticeKind::NotConnected, &entry);
+        return None;
+    };
+    if app.terminal.editor_ids(conn).len() >= MAX_SSH_TABS {
+        ssh_notice(app, NoticeKind::TooManyTabs, &entry);
+        return None;
+    }
+    let output = Arc::new(AtomicBool::new(false));
+    let dir = server_tab_dir(app, place);
+    let size = full_size(app);
+    match spawn_remote_sized(app, place, &output, dir.as_ref(), size) {
+        Ok((term, shell, dir)) => {
+            let id = open_editor_term(app, conn, place, &entry.name, term, shell, output);
+            if let Some(k) = app.terminal.editor_index(id) {
+                app.terminal.editor[k].cwd = dir;
+            }
+            if let Some(v) = app.ssh.registry.get_mut(&conn) {
+                v.tabs.push(id);
+            }
+            Some(id)
+        }
+        Err(Spawned::NotConnected(_)) => {
+            ssh_notice(app, NoticeKind::NotConnected, &entry);
+            None
+        }
+        Err(Spawned::Failed(text)) => {
+            app.warn(text);
+            None
+        }
+    }
+}
+
+/// Enter on the ended SSH tab `k`: a new shell of its connection in the same tab, in its own
+/// start folder, while the connection is up; otherwise the `nt_not_connected` notice (S6-d).
+fn restart_ssh(app: &mut App, k: usize) {
+    let Some(tab) = app.terminal.editor.get(k) else {
+        return;
+    };
+    let Some(conn) = tab.conn() else {
+        return;
+    };
+    let cwd = tab.cwd.clone();
+    let Some((entry, place)) = ssh_conn(app, conn) else {
+        return;
+    };
+    let Some(place) = place else {
+        ssh_notice(app, NoticeKind::NotConnected, &entry);
+        return;
+    };
+    let output = Arc::new(AtomicBool::new(false));
+    let dir = cwd.map(|c| At::new(place, c));
+    let size = app.terminal.editor[k].size();
+    match spawn_remote_sized(app, place, &output, dir.as_ref(), size) {
+        Ok((term, shell, dir)) => {
+            replace_slot(app, Slot::Editor(k), term, shell, output);
+            let tab = &mut app.terminal.editor[k];
+            tab.place = place;
+            tab.cwd = dir;
+        }
+        Err(Spawned::NotConnected(_)) => ssh_notice(app, NoticeKind::NotConnected, &entry),
+        Err(Spawned::Failed(text)) => app.warn(text),
+    }
+}
+
+/// The grid of a terminal drawn full screen: the window less its status row (80 x 23 before
+/// the first frame).
+fn full_size(app: &App) -> (u16, u16) {
+    let s = app.layout.status;
+    let (w, h) = (s.x + s.width, s.y + s.height);
+    if w > 0 && h > 1 { (w, h - 1) } else { (80, 23) }
+}
+
+/// Closes terminal `id` the user chose to close (its 'x', ctrl+w, the close question): the
+/// last SSH tab of a connection that stays up says how to disconnect (S6-d, `last_tab_closed`).
+fn close_chosen(app: &mut App, id: TermId) {
+    let conn = app
+        .terminal
+        .editor_index(id)
+        .and_then(|k| app.terminal.editor[k].conn());
+    if !close_by_id(app, id) {
+        return;
+    }
+    let Some(conn) = conn else {
+        return;
+    };
+    if app.terminal.editor_ids(conn).is_empty()
+        && let Some((entry, Some(_))) = ssh_conn(app, conn)
+    {
+        ssh_notice(app, NoticeKind::LastTabClosed, &entry);
+    }
+}
+
 /// Closes terminal `id`, panel or editor strip, without asking (its process group is hung up
 /// off the UI thread). Closing the shown editor-strip terminal shows its neighbour in the
 /// strip, else the active document; full screen of the last one ends with it. False when no
@@ -676,6 +848,12 @@ pub fn close_by_id(app: &mut App, id: TermId) -> bool {
         return false;
     };
     let tab = app.terminal.editor.remove(k);
+    if let Some(v) = tab.conn().and_then(|c| app.ssh.registry.get_mut(&c)) {
+        v.tabs.retain(|t| *t != id);
+    }
+    if app.terminal.sel_on == Some(id) {
+        reset_view(&mut app.terminal);
+    }
     if app.editor_term == Some(id) {
         let p = &mut app.terminal;
         let next = p.editor.get(k.min(p.editor.len().saturating_sub(1)));
@@ -704,43 +882,26 @@ pub fn close_editor_asking(app: &mut App, k: usize) {
 pub fn close_editor_tabs(app: &mut App) {
     let ids: Vec<TermId> = app.terminal.editor.iter().map(TermTab::id).collect();
     for id in ids {
-        close_by_id(app, id);
+        close_chosen(app, id);
     }
 }
 
-/// The mouse over the editor area while it shows an editor-strip terminal: a press gives it the
-/// keys, the wheel scrolls it back (arrow keys on the alternate screen, as in the panel); the
-/// document under it is never reached. False when the editor area shows a document.
+/// The mouse over the editor area while it shows an editor-strip terminal: its grid works as
+/// the panel's does ([`grid_mouse`]: a press gives it the keys, a drag selects and copies, the
+/// wheel scrolls back, a program that asked for the mouse gets it); the document under it is
+/// never reached. Drags and the release after a press here are followed by [`handle_mouse`].
+/// False when the editor area shows a document.
 pub fn editor_mouse(app: &mut App, ev: &MouseEvent) -> bool {
     let Some(k) = shown_editor(app) else {
         return false;
     };
-    match ev.kind {
-        MK::Down(_) => {
-            app.focus = Focus::Editor;
-            app.dirty = true;
-        }
-        MK::ScrollUp | MK::ScrollDown => {
-            let up = ev.kind == MK::ScrollUp;
-            let slot = Slot::Editor(k);
-            let Some(tab) = app.terminal.tab_mut(slot) else {
-                return true;
-            };
-            tab.refresh();
-            if tab.grid.modes.alt_screen {
-                if tab.running() {
-                    let key = vr_term::KeyEvent::plain(if up { T::Up } else { T::Down });
-                    let bytes = encode_key(key, tab.grid.modes).repeat(WHEEL_LINES);
-                    send_to(app, slot, &bytes);
-                }
-            } else {
-                let lines = WHEEL_LINES as isize;
-                tab.scroll_by(if up { lines } else { -lines });
-            }
-            app.dirty = true;
-        }
-        _ => {}
+    if matches!(ev.kind, MK::Down(_)) {
+        app.terminal.captured = false;
+        app.terminal.selecting = false;
     }
+    let owner = Some(app.terminal.editor[k].id());
+    grid_mouse(app, ev, Slot::Editor(k), app.layout.editor, owner);
+    app.dirty = true;
     true
 }
 
@@ -793,9 +954,11 @@ pub fn new_terminal(app: &mut App) {
 /// ctrl+n in a focused terminal (D330): the same as the '+'. Bound in `[terminal]` only; the
 /// palette does not list it (D291).
 fn new_cmd(app: &mut App, _: CmdArgs) -> CmdResult {
-    // An editor-strip terminal never opens a local shell (S6-d): its new tab belongs to its
-    // connection.
-    if editor_has_keys(app) {
+    // In an SSH tab the new tab belongs to the same connection, never a local shell (S6-d).
+    if let Some(Slot::Editor(k)) = key_slot(app) {
+        if let Some(conn) = app.terminal.editor[k].conn() {
+            open_ssh_tab(app, conn);
+        }
         return Ok(());
     }
     new_terminal(app);
@@ -911,7 +1074,7 @@ fn ask_close(app: &mut App, slot: Slot) {
     };
     let id = tab.id;
     if !tab.running() || tab.shell_in_foreground() {
-        close_by_id(app, id);
+        close_chosen(app, id);
         return;
     }
     let program = tab
@@ -933,7 +1096,7 @@ fn ask_close(app: &mut App, slot: Slot) {
 /// Close was chosen: terminal `id` goes (a server or helper PTY may have no local pid to tell
 /// it by); already gone = nothing.
 pub fn answer_close(app: &mut App, id: TermId) {
-    close_by_id(app, id);
+    close_chosen(app, id);
 }
 
 /// Closes terminal `i` without asking: its process group is hung up; the last one hides the
@@ -1207,6 +1370,7 @@ fn hide(app: &mut App) {
     p.selection = None;
     p.selecting = false;
     p.captured = false;
+    p.sel_on = None;
     p.resizing = false;
     p.tab_drag = None;
     if app.focus == Focus::Terminal {
@@ -1232,9 +1396,36 @@ fn step(app: &mut App, forward: bool) {
     reveal(app);
 }
 
-/// Starts a terminal in a new tab and makes it active; a failure becomes an error notice.
-/// A new terminal tab in the root of the active file, else the first root (spec W).
+/// Starts a local shell in a new panel tab and makes it active; a failure becomes an error
+/// notice. The panel holds local terminals only (A12): its folder is [`panel_dir`].
 fn add_tab(app: &mut App) -> bool {
+    let cwd = panel_dir(app);
+    add_local_tab(app, &cwd)
+}
+
+/// Where a panel terminal starts (A12): the active local folder ([`local_tab_dir`]); while an
+/// SSH tab is shown or a server file is the active document, the first local workspace folder
+/// that exists, else the home folder. Never a path the active server place names (a local
+/// folder may carry the same path as a decoy).
+fn panel_dir(app: &App) -> LocalPath {
+    let remote_shown = shown_editor(app).is_some()
+        || app
+            .views
+            .get(app.active)
+            .is_some_and(|v| !v.place.is_local());
+    if !remote_shown {
+        return local_tab_dir(app);
+    }
+    let mut roots = app.workspace.roots().iter().filter_map(|r| r.local());
+    // place: local (a LocalPath)
+    let first = roots.find(|p| p.as_path().is_dir());
+    first.unwrap_or_else(local_home)
+}
+
+/// A new tab on the place commands act on ([`new_tab_place`]) for a line typed by
+/// [`type_line`]: a local shell in the root of the active file, else the first root (spec W),
+/// or a server shell in that place's folder.
+fn add_placed_tab(app: &mut App) -> bool {
     let place = new_tab_place(app);
     if place.is_local() {
         let cwd = local_tab_dir(app);
@@ -1316,20 +1507,37 @@ pub(crate) fn replace_term(
     shell: PathBuf,
     output: Arc<AtomicBool>,
 ) {
-    let tab = &mut app.terminal.tabs[i];
+    replace_slot(app, Slot::Panel(i), term, shell, output);
+}
+
+/// Puts a newly started program in the tab of `slot` in place of the exited one; the tab shows
+/// "starting" again until the program shows something.
+fn replace_slot(
+    app: &mut App,
+    slot: Slot,
+    term: Terminal,
+    shell: PathBuf,
+    output: Arc<AtomicBool>,
+) {
+    let Some(tab) = app.terminal.tab_mut(slot) else {
+        drop_later(Some(term));
+        return;
+    };
     let old = tab.term.replace(term);
     tab.shell = shell;
     tab.output = output;
     tab.scroll = 0;
     tab.grid = Grid::default();
+    tab.seen_output = false;
     drop_later(old);
 }
 
 /// Enter on an exited terminal: a new shell in the same tab. An editor-strip terminal restarts
-/// through its own connection only, never as a local shell (S6-d): nothing here.
+/// through its own connection only, never as a local shell (S6-d).
 fn restart(app: &mut App, slot: Slot) {
-    let Slot::Panel(i) = slot else {
-        return;
+    let i = match slot {
+        Slot::Panel(i) => i,
+        Slot::Editor(k) => return restart_ssh(app, k),
     };
     let Some(tab) = app.terminal.tabs.get(i) else {
         return;
@@ -1495,7 +1703,30 @@ fn spawn_remote(
     output: &Arc<AtomicBool>,
     dir: Option<&At>,
 ) -> Result<(Terminal, PathBuf, Option<PathBuf>), String> {
-    let not_connected = |host: &str| app.tf("remote_term.not_connected", &[("host", &host)]);
+    spawn_remote_sized(app, place, output, dir, spawn_size(app)).map_err(|e| match e {
+        Spawned::NotConnected(text) | Spawned::Failed(text) => text,
+    })
+}
+
+/// Why a server shell did not start.
+#[derive(Debug)]
+enum Spawned {
+    /// The place has no link now; the panel's "not connected" text.
+    NotConnected(String),
+    /// The server refused or the PTY failed; the notice to show.
+    Failed(String),
+}
+
+/// [`spawn_remote`] at `(cols, rows)`, telling "not connected" apart from other failures.
+fn spawn_remote_sized(
+    app: &App,
+    place: PlaceId,
+    output: &Arc<AtomicBool>,
+    dir: Option<&At>,
+    (cols, rows): (u16, u16),
+) -> Result<(Terminal, PathBuf, Option<PathBuf>), Spawned> {
+    let not_connected =
+        |host: &str| Spawned::NotConnected(app.tf("remote_term.not_connected", &[("host", &host)]));
     let Some(ssh) = app.places.ssh(place) else {
         return Err(not_connected("?"));
     };
@@ -1511,7 +1742,6 @@ fn spawn_remote(
     let p = &app.terminal;
     let mut env = child_env(&p.env, crate::theme::ColorDepth::detect());
     env.extend(vr_remote::pty::local_env());
-    let (cols, rows) = spawn_size(app);
     let start = remote::Start {
         program: vr_remote::pty::Program::Shell,
         dir: dir.clone(),
@@ -1526,7 +1756,9 @@ fn spawn_remote(
     match remote::start(r, start) {
         Ok(term) => Ok((term, r.info().shell.clone(), dir)),
         Err(remote::StartError::NotConnected) => Err(not_connected(&host)),
-        Err(remote::StartError::Term(e)) => Err(app.tf("terminal.error", &[("error", &e)])),
+        Err(remote::StartError::Term(e)) => {
+            Err(Spawned::Failed(app.tf("terminal.error", &[("error", &e)])))
+        }
     }
 }
 
@@ -1577,7 +1809,7 @@ fn spawn_size(app: &App) -> (u16, u16) {
 /// to it. True when the panel must be redrawn.
 pub fn refresh(app: &mut App) -> bool {
     let mut changed = false;
-    let view = view_slot(app);
+    let view = sel_slot(app);
     let shown = shown_editor(app);
     let p = &mut app.terminal;
     // Editor-strip terminals: the one in the editor area is snapshot by the next frame; the
@@ -1586,7 +1818,7 @@ pub fn refresh(app: &mut App) -> bool {
         if !tab.output.swap(false, Ordering::AcqRel) {
             continue;
         }
-        let viewed = view == Slot::Editor(k);
+        let viewed = view == Some(Slot::Editor(k));
         if viewed && !(p.selection.is_some() && tab.refresh_holds_view()) {
             p.selection = None;
         }
@@ -1601,7 +1833,7 @@ pub fn refresh(app: &mut App) -> bool {
         }
         // A selection in a scrolled-back view stays while the view keeps its lines (AC-F2);
         // following the output, the text moves under it, so it is dropped.
-        let viewed = view == Slot::Panel(i);
+        let viewed = view == Some(Slot::Panel(i));
         if viewed && !(p.visible && p.selection.is_some() && tab.refresh_holds_view()) {
             p.selection = None;
         }
@@ -1671,6 +1903,7 @@ fn reset_view(p: &mut TerminalPanel) {
     p.selection = None;
     p.selecting = false;
     p.captured = false;
+    p.sel_on = None;
     p.resizing = false;
     p.tab_drag = None;
 }
@@ -1810,7 +2043,7 @@ pub fn handle_key(app: &mut App, key: &KeyEvent) -> bool {
         return true;
     }
     // The selection is on the grid in view; a key for another terminal leaves it.
-    if view_slot(app) == slot {
+    if sel_slot(app) == Some(slot) {
         app.terminal.selection = None;
     }
     if let Some(tab) = app.terminal.tab_mut(slot) {
@@ -1861,7 +2094,7 @@ pub fn handle_key(app: &mut App, key: &KeyEvent) -> bool {
 /// Copies the selection for ctrl+shift+c; the key never reaches the program. The selection
 /// belongs to the grid in view.
 fn copy_chord_selection(app: &mut App, slot: Slot) {
-    let tab = (view_slot(app) == slot)
+    let tab = (sel_slot(app) == Some(slot))
         .then(|| app.terminal.tab(slot))
         .flatten();
     let text = match (app.terminal.selection, tab) {
@@ -1959,7 +2192,7 @@ pub fn paste(app: &mut App, text: &str) {
         return;
     }
     // The view returns to the bottom: a selection made on a scrolled view no longer applies.
-    if view_slot(app) == slot {
+    if sel_slot(app) == Some(slot) {
         app.terminal.selection = None;
     }
     send_to(app, slot, &bytes);
@@ -1988,7 +2221,7 @@ pub fn type_line(app: &mut App, line: &str, target: LineTarget) -> Result<(), St
     // a `sudo` prompt) would take the line as its own input (D269).
     let busy = target == LineTarget::Active && active.is_some_and(|t| !t.shell_in_foreground());
     let reuse = target == LineTarget::Active && active.is_some() && !busy;
-    if !reuse && !add_tab(app) {
+    if !reuse && !add_placed_tab(app) {
         return Err(app.t("terminal.none_started").into());
     }
     if busy {
@@ -2105,20 +2338,33 @@ pub fn handle_mouse(app: &mut App, ev: &MouseEvent) -> bool {
     );
     // A press the program got owns the mouse until its release, wherever that happens: drags
     // and the release reach the program clamped to its grid, as in any terminal emulator. A
-    // new press ends it (the release was let go where vr-ide could not see it).
+    // new press ends it (the release was let go where vr-ide could not see it). The grid that
+    // got the press: the editor-area one ([`editor_mouse`]), else the one in view.
     if matches!(ev.kind, MK::Down(_)) {
         app.terminal.captured = false;
     }
+    let (held, held_area) = match app.terminal.sel_on {
+        None => (slot, grid_area),
+        Some(_) => match editor_grab(app) {
+            Some(grab) => grab,
+            None => {
+                // The editor-area terminal that got the press is hidden: its drag ends.
+                app.terminal.captured = false;
+                app.terminal.selecting = false;
+                (slot, grid_area)
+            }
+        },
+    };
     if app.terminal.captured && matches!(ev.kind, MK::Drag(_) | MK::Up(_)) {
-        let (row, col) = clamp_cell(grid_area, ev.column, ev.row);
+        let (row, col) = clamp_cell(held_area, ev.column, ev.row);
         if matches!(ev.kind, MK::Up(_)) {
             app.terminal.captured = false;
         }
-        forward_mouse(app, slot, ev, col as u16, row as u16);
+        forward_mouse(app, held, ev, col as u16, row as u16);
         return true;
     }
     if app.terminal.selecting && matches!(ev.kind, MK::Drag(MB::Left) | MK::Up(MB::Left)) {
-        let cell = clamp_cell(grid_area, ev.column, ev.row);
+        let cell = clamp_cell(held_area, ev.column, ev.row);
         if let Some(sel) = &mut app.terminal.selection {
             sel.head = cell;
         }
@@ -2143,6 +2389,12 @@ pub fn handle_mouse(app: &mut App, ev: &MouseEvent) -> bool {
     if !(app.terminal.visible || full) || !inside(area) {
         return false;
     }
+    // A press here leaves a selection the editor-area grid took.
+    if matches!(ev.kind, MK::Down(_)) && app.terminal.sel_on.is_some() {
+        app.terminal.selection = None;
+        app.terminal.selecting = false;
+        app.terminal.sel_on = None;
+    }
     if !full && ev.row == area.y {
         if ev.kind == MK::Down(MB::Left) {
             match bar_hit(app, ev.column - area.x) {
@@ -2162,11 +2414,26 @@ pub fn handle_mouse(app: &mut App, ev: &MouseEvent) -> bool {
         }
         return true;
     }
+    grid_mouse(app, ev, slot, grid_area, None);
+    true
+}
+
+/// The mouse in the grid of the terminal in `slot` drawn at `grid_area` (the event is inside
+/// it): links, the focus, the program's mouse, selection by drag, the wheel. `owner`: the
+/// [`TerminalPanel::sel_on`] of this grid (the editor-area terminal's id, else `None`); a press
+/// makes the selection this grid's, and a selection another grid owns is left alone.
+fn grid_mouse(app: &mut App, ev: &MouseEvent, slot: Slot, grid_area: Rect, owner: Option<TermId>) {
+    if matches!(ev.kind, MK::Down(_)) && app.terminal.sel_on != owner {
+        app.terminal.selection = None;
+        app.terminal.selecting = false;
+        app.terminal.sel_on = owner;
+    }
+    let mine = app.terminal.sel_on == owner;
     // Links of the panel's grid only (an editor-strip terminal opens no local path, SEC-S2-24).
     if matches!(slot, Slot::Panel(_))
         && crate::links::mouse(app, crate::links::Pane::Terminal, ev, grid_area)
     {
-        return true;
+        return;
     }
     if matches!(ev.kind, MK::Down(_)) {
         app.focus = match slot {
@@ -2174,9 +2441,9 @@ pub fn handle_mouse(app: &mut App, ev: &MouseEvent) -> bool {
             Slot::Editor(_) => Focus::Editor,
         };
     }
-    let has_selection = app.terminal.selection.is_some();
+    let has_selection = mine && app.terminal.selection.is_some();
     let Some(tab) = app.terminal.tab_mut(slot) else {
-        return true;
+        return;
     };
     // A hover is a snapshot too: one that sees the slid screen would hide the slide from the
     // next wake, so a selection whose view slid is dropped here.
@@ -2191,7 +2458,7 @@ pub fn handle_mouse(app: &mut App, ev: &MouseEvent) -> bool {
         app.terminal.selection = None;
     }
     let Some(tab) = app.terminal.tab_mut(slot) else {
-        return true;
+        return;
     };
     let modes = tab.grid.modes;
     let (col, row) = (ev.column - grid_area.x, ev.row - grid_area.y);
@@ -2201,7 +2468,7 @@ pub fn handle_mouse(app: &mut App, ev: &MouseEvent) -> bool {
             app.terminal.captured = true;
         }
         forward_mouse(app, slot, ev, col, row);
-        return true;
+        return;
     }
     match ev.kind {
         MK::Down(MB::Left) => {
@@ -2223,12 +2490,13 @@ pub fn handle_mouse(app: &mut App, ev: &MouseEvent) -> bool {
             } else {
                 let lines = WHEEL_LINES as isize;
                 tab.scroll_by(if up { lines } else { -lines });
-                app.terminal.selection = None;
+                if mine {
+                    app.terminal.selection = None;
+                }
             }
         }
         _ => {}
     }
-    true
 }
 
 /// Sends a mouse event at grid cell (`col`, `row`) to the program of the terminal in `slot`,
@@ -2388,7 +2656,9 @@ fn resize_to(app: &mut App, column: u16, row: u16) {
 /// Copies the selected cells of the active terminal: lines joined by `\n`, trailing blanks
 /// dropped, wide-character spacers skipped.
 fn copy_selection(app: &mut App) {
-    let slot = view_slot(app);
+    let Some(slot) = sel_slot(app) else {
+        return;
+    };
     let (Some(sel), Some(tab)) = (app.terminal.selection, app.terminal.tab(slot)) else {
         return;
     };

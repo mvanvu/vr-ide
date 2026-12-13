@@ -2467,6 +2467,88 @@ fn keys_in_an_ssh_tab_never_reach_the_document_or_open_a_local_shell() {
     assert_eq!(app.terminal.editor.len(), 1);
 }
 
+/// D-SSH2-36: in the editor-area grid of an SSH tab (not full screen) a drag selects and copies,
+/// ctrl+shift+c copies the same text, the selection is drawn there only; a press in the panel
+/// takes the selection back to the panel's grid.
+#[test]
+fn a_drag_in_the_editor_area_grid_selects_and_copies() {
+    let (_d, _, mut app, mut clip) = app_with_file("one\n");
+    app.keyboard_enhanced = true;
+    app.terminal.tabs.push(fake_tab("sh", TermStatus::Running));
+    let id = open_ssh(&mut app, "web-prod", TermStatus::Running);
+    f11(&mut app);
+    draw(&mut app, 80, 24);
+    let area = app.layout.editor;
+    let mouse = |kind, column, row| MouseEvent {
+        kind,
+        column,
+        row,
+        modifiers: KeyModifiers::NONE,
+    };
+    app.handle_mouse(mouse(
+        MouseEventKind::Down(MouseButton::Left),
+        area.x + 2,
+        area.y,
+    ));
+    assert!(term::editor_has_keys(&app));
+    app.handle_mouse(mouse(
+        MouseEventKind::Drag(MouseButton::Left),
+        area.x + 3,
+        area.y + 1,
+    ));
+    app.handle_mouse(mouse(
+        MouseEventKind::Up(MouseButton::Left),
+        area.x + 3,
+        area.y + 1,
+    ));
+    assert_eq!(clip.contents().as_deref(), Some("ls --color\ndocs"));
+    let panel = app.terminal.tabs[0].id();
+    assert!(term::selection_for(&app, id, true).is_some());
+    assert!(term::selection_for(&app, panel, false).is_none());
+    clip.set("other").unwrap();
+    key(
+        &mut app,
+        KeyCode::Char('C'),
+        KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+    );
+    assert_eq!(clip.contents().as_deref(), Some("ls --color\ndocs"));
+    assert_eq!(app.docs[0].buffer.text().to_string(), "one\n");
+
+    // A press in the panel's grid: the editor-area selection is gone.
+    app.terminal.visible = true;
+    draw(&mut app, 80, 24);
+    let p = app.layout.terminal;
+    app.handle_mouse(mouse(
+        MouseEventKind::Down(MouseButton::Left),
+        p.x + 1,
+        p.y + 1,
+    ));
+    assert_eq!(app.focus, Focus::Terminal);
+    assert!(term::selection_for(&app, id, true).is_none());
+    assert!(term::selection_for(&app, panel, false).is_some());
+}
+
+/// SEC-S2-25: while an SSH tab is shown in the editor area, commands (also from the palette)
+/// act on its connection's place, never on LOCAL or the document under it, even once that
+/// place is gone.
+#[test]
+fn an_ssh_tab_shown_is_the_place_commands_act_on() {
+    let (_d, mut app) = strip_app();
+    assert_eq!(app.active_place(), PlaceId::LOCAL);
+    open_ssh(&mut app, "web-prod", TermStatus::Running);
+    assert_eq!(app.active_place(), CONN_PLACE);
+    f11(&mut app);
+    assert_eq!(app.active_place(), CONN_PLACE);
+    key(&mut app, KeyCode::F(1), KeyModifiers::NONE);
+    assert!(app.palette.is_some());
+    assert_eq!(app.active_place(), CONN_PLACE);
+    assert!(!app.place_allows(crate::place_table::DISK_CLEANUP));
+    app.palette = None;
+    // The document again: its own place.
+    app.set_active(0);
+    assert_eq!(app.active_place(), PlaceId::LOCAL);
+}
+
 /// ctrl+w in an SSH tab closes that tab only (an exited one at once); the strip shows the
 /// neighbour, then the document.
 #[test]

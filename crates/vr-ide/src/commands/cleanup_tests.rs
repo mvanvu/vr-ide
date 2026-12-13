@@ -2858,3 +2858,28 @@ fn cleanup_view_a_pass_sends_its_last_message_with_the_run_lock_let_go() {
         "the lock is let go before the last message goes out"
     );
 }
+
+/// D-SSH2-36: with the Disk Cleanup view open, an SSH tab shown in the editor area takes the
+/// keys and the editor area; the view is not shown and its keys (c: Clean all) do nothing,
+/// in full screen and in the strip.
+#[test]
+fn cleanup_view_keys_never_act_while_an_ssh_tab_is_shown() {
+    let (mut app, _) = test_app(Path::new(ROOT));
+    let mut v = View::new(seams(Vec::new(), None), 0);
+    v.add_listing(projects_fake().listings[0].clone());
+    v.phase = Phase::Listed;
+    app.cleanup_ui.view = Some(v);
+    app.focus = Focus::Editor;
+    assert!(shown(&app));
+    crate::terminal_tests::open_ssh(&mut app, "web-prod", vr_term::TermStatus::Running);
+    for _ in 0..2 {
+        assert!(!shown(&app));
+        assert!(crate::commands::terminal::editor_has_keys(&app));
+        key(&mut app, KeyCode::Char('c'));
+        assert!(app.dialog.is_none(), "Clean all asked nothing");
+        assert_eq!(phase(&app), Some(Phase::Listed), "nothing runs");
+        assert!(!text(&mut app, 80, 24).contains("Clean all"));
+        // f11: the SSH tab leaves full screen and keeps the keys in the strip.
+        key(&mut app, KeyCode::F(11));
+    }
+}

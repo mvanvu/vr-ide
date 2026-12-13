@@ -497,7 +497,15 @@ impl App {
             // The cursor row's place: a row (or header) of an `SSH: <target>` section is that
             // place's; a row of the window's own tree, or no row, is LOCAL's.
             Focus::Explorer => Some(self.explorer.cursor_place()),
-            Focus::Editor | Focus::FindBar | Focus::Search | Focus::Palette => self.doc_place(),
+            Focus::Editor | Focus::FindBar | Focus::Search | Focus::Palette => {
+                // An SSH tab shown in the editor area is the active tab: its connection's
+                // place, kept even while that place is gone, so it never falls back to LOCAL
+                // (SEC-S2-25).
+                if let Some(k) = crate::commands::terminal::shown_editor(self) {
+                    return self.terminal.editor[k].place();
+                }
+                self.doc_place()
+            }
         };
         found
             .filter(|p| self.places.has(*p))

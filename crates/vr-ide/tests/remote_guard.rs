@@ -2206,9 +2206,9 @@ fn wait_shells_ready(
 }
 
 /// A step of a mixed window whose `setup` makes a place active (it returns that place) and
-/// whose `start` then starts a program: the program runs in that place's own folder (LOCAL's
-/// on this disk, an SSH place's beneath its own server's root), and nothing new runs in a
-/// folder of another place or in the decoy (SEC-S6).
+/// whose `start` then starts a panel terminal: whatever place is active, the program runs in
+/// LOCAL's folder on this disk (A12: the panel holds local terminals only), and nothing new
+/// runs in a folder of an SSH place or in the decoy (SEC-S6, SEC-S2-25).
 fn spawn_case(
     sweep: &Sweep,
     what: &str,
@@ -2231,13 +2231,7 @@ fn spawn_case(
     sweep.step_in(what, None, &make, &|app| {
         let place = setup(app);
         assert_eq!(app.active_place(), place, "{what}: the active place");
-        let want = if place.is_local() {
-            x.local_real.clone()
-        } else if place == place_of(app, TARGET) {
-            first.clone()
-        } else {
-            second.clone()
-        };
+        let want = x.local_real.clone();
         let folders = [&x.local_real, &first, &second, &m.real];
         let others: Vec<&PathBuf> = folders.into_iter().filter(|f| **f != want).collect();
         wait_shells_ready(app, m, &ready, &before.borrow(), &[&first, &second], what);
@@ -2905,10 +2899,9 @@ fn remote_guard_save_all_with_focus_on_other_place() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
-/// SEC-S6, S2/S3: a new terminal (the '+') in a mixed window starts in the folder of the place
-/// it acts on, whatever else is open: LOCAL's shell in LOCAL's folder on this disk, an SSH
-/// place's shell beneath its own server's root in its own folder; never in another place's
-/// folder or the decoy.
+/// SEC-S6, A12: a new panel terminal (the '+') in a mixed window is a LOCAL shell in LOCAL's
+/// folder on this disk whatever place is active or open; never on a server, in an SSH place's
+/// folder or in the decoy.
 #[test]
 fn remote_guard_spawn_cwd_per_place() {
     let _g = serial();
