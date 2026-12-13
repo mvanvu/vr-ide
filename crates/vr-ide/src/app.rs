@@ -1638,13 +1638,17 @@ impl App {
         let modal = self.dialog.is_some()
             || self.folder_picker.is_some()
             || self.focus == Focus::Palette
-            || self.explorer.menu.is_some();
+            || self.explorer.menu.is_some()
+            || commands::ssh_form::is_open(self);
         if modal && enter_ignored {
             return;
         }
         if let Some(d) = &mut self.dialog {
             let outcome = d.widget.handle_key(&key);
             self.answer_dialog(outcome);
+            return;
+        }
+        if commands::ssh_form::handle_key(self, &key, now) {
             return;
         }
         if let Some((p, _)) = &mut self.folder_picker {
@@ -1778,6 +1782,9 @@ impl App {
             d.widget.handle_paste(text);
             return;
         }
+        if commands::ssh_form::handle_paste(self, text) {
+            return;
+        }
         if let Some((p, _)) = &mut self.folder_picker {
             p.handle_paste(text);
             return;
@@ -1846,6 +1853,9 @@ impl App {
         }
         // The picker is modal: a click outside it does nothing.
         let now = self.now();
+        if commands::ssh_form::handle_mouse(self, &ev, now) {
+            return;
+        }
         if let Some((p, _)) = &mut self.folder_picker {
             let outcome = p.handle_mouse_at(&ev, now);
             self.answer_folder_picker(outcome);
