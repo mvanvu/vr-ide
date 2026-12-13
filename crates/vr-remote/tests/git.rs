@@ -259,7 +259,7 @@ mod git {
         );
         assert!(matches!(got, Err(GitError::Io(_))), "{got:?}");
         assert!(started.elapsed() < T);
-        // LT-GITDISC: a lookup the link cannot make is an error, never a missing path.
+        // A lookup the link cannot make is an error, never a missing path.
         let probed = exec.probe(&[Path::new("/repo")]);
         assert!(matches!(probed, Err(GitError::Io(_))), "{probed:?}");
         let canon = exec.canonicalize(Path::new("/repo"));
@@ -522,7 +522,7 @@ mod git {
         assert_eq!(c.join().unwrap(), Ok(None));
     }
 
-    /// LT-GITDISC: the helper's answers that a folder cannot be resolved are `Ok(None)`, as a
+    /// The helper's answers that a folder cannot be resolved are `Ok(None)`, as a
     /// local `canonicalize` failing; a call that could not be made is an error, never `None`,
     /// and nothing is cached or closed for it.
     #[test]
@@ -590,7 +590,7 @@ mod git {
         assert_eq!(c.join().unwrap(), Ok(Some(PathBuf::from("/repo"))));
     }
 
-    /// LT-GITDISC: a probe call that could not be made is an error, never "every path missing";
+    /// A probe call that could not be made is an error, never "every path missing";
     /// no git on the server is an answer (missing).
     #[test]
     fn probe_maps_a_failed_call_to_an_error() {
