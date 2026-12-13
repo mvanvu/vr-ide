@@ -180,14 +180,6 @@ fn place_far_caller_guards_hold_in_a_remote_window() {
     assert_eq!(app.workspace.paths(), before);
     assert!(notices(&app).contains(&refused("Opening a recent workspace")));
 
-    let state = app.state_dir.clone().unwrap_or_else(vr_config::state_dir);
-    let accounts = state.join("accounts");
-    std::fs::create_dir_all(&accounts).unwrap();
-    vr_core::private::protect(&accounts);
-    // S10a2: the window is LOCAL's; a LOCAL path in a private folder is refused whatever
-    // place is active (SEC-16), and a server path is never asked here (SEC-S1).
-    assert!(crate::commands::slash::in_accounts(&app, &accounts));
-
     // S10a2: a LOCAL tab's Save As is LOCAL's own; a tab of the SSH place never writes this
     // disk through the local Save As, whoever calls it (SEC-R8).
     let ssh = app.active_place();

@@ -29,7 +29,6 @@ use rustix::event::{PollFd, PollFlags, poll};
 use rustix::io::Errno;
 
 use crate::alt::{self, Found};
-use crate::attention::{Attention, AttentionScan};
 use crate::link::{AttachOptions, PtyControl, PtyLink, PtySignal};
 use crate::marker::MarkerScan;
 use crate::snapshot;
@@ -160,9 +159,6 @@ impl EventListener for Listener {
     }
 }
 
-/// Events kept for the UI between two takes.
-const MAX_ATTENTION: usize = 64;
-
 struct Shared {
     term: Mutex<Term<Listener>>,
     /// Snapshots waiting for the emulator lock; the reader steps aside while this is non-zero.
@@ -179,10 +175,6 @@ struct Shared {
     waiter_stop: AtomicBool,
     /// The session's marker came through its own output while its child ran (sticky).
     marker_seen: AtomicBool,
-    /// Scan the output for bells and notifications (AI sessions only).
-    watch_attention: bool,
-    /// Bells and notifications since the UI last took them (at most [`MAX_ATTENTION`]).
-    attention: Mutex<Vec<Attention>>,
     /// The alternate screen the program last left (see [`alt`]): an exited program's snapshot
     /// shows it while [`alt::Left::holds`].
     alt_left: Mutex<Option<alt::Left>>,
@@ -192,21 +184,6 @@ struct Shared {
 }
 
 impl Shared {
-    /// Queues events and wakes the UI on the empty to non-empty edge: the output wake is
-    /// coalesced and a hidden panel never takes a snapshot, which re-arms it.
-    fn push_attention(&self, found: &mut Vec<Attention>) {
-        let first = {
-            let mut q = lock(&self.attention);
-            let was_empty = q.is_empty();
-            let room = MAX_ATTENTION.saturating_sub(q.len());
-            q.extend(found.drain(..).take(room));
-            was_empty && !q.is_empty()
-        };
-        if first && !self.closed.load(Ordering::SeqCst) {
-            (self.notify)();
-        }
-    }
-
     fn mark_dirty(&self) {
         if !self.dirty.swap(true, Ordering::SeqCst) && !self.closed.load(Ordering::SeqCst) {
             (self.notify)();
@@ -223,7 +200,7 @@ struct Parts {
 }
 
 impl Parts {
-    fn new(cols: u16, rows: u16, scrollback: usize, attention: bool, notify: Notify) -> Parts {
+    fn new(cols: u16, rows: u16, scrollback: usize, notify: Notify) -> Parts {
         let (input_tx, input_rx) = mpsc::channel();
         let pending = Arc::new(AtomicUsize::new(0));
         let title = Arc::new(Mutex::new(None));
@@ -251,8 +228,6 @@ impl Parts {
             closed: AtomicBool::new(false),
             waiter_stop: AtomicBool::new(false),
             marker_seen: AtomicBool::new(false),
-            watch_attention: attention,
-            attention: Mutex::default(),
             alt_left: Mutex::default(),
             scrollback,
             notify,
@@ -382,13 +357,7 @@ impl Terminal {
             input_tx,
             input_rx,
             pending,
-        } = Parts::new(
-            opts.cols,
-            opts.rows,
-            opts.scrollback,
-            extras.attention,
-            notify,
-        );
+        } = Parts::new(opts.cols, opts.rows, opts.scrollback, notify);
         let (alive_tx, alive) = mpsc::channel::<()>();
         // The waiter goes first: once it runs, dropping the half-built terminal below kills and
         // reaps the child like any other terminal.
@@ -432,7 +401,7 @@ impl Terminal {
 
     /// Runs the emulator over a PTY that lives elsewhere: `link.output` is read as the program's
     /// output, `link.input` gets its input, and the waiter, signals, size and foreground go to
-    /// `link.control`. The PTY was sized by whoever created it. Marker, attention and the
+    /// `link.control`. The PTY was sized by whoever created it. The marker and the
     /// alternate-screen copy work as for [`Terminal::spawn_with`] (`extras.env_remove` has
     /// nothing to act on). Dropping it hangs up (then kills) the program and closes both pipes.
     pub fn attach(
@@ -458,13 +427,7 @@ impl Terminal {
             input_tx,
             input_rx,
             pending,
-        } = Parts::new(
-            opts.cols,
-            opts.rows,
-            opts.scrollback,
-            extras.attention,
-            notify,
-        );
+        } = Parts::new(opts.cols, opts.rows, opts.scrollback, notify);
         let (alive_tx, alive) = mpsc::channel::<()>();
         let waiter_shared = shared.clone();
         let waiter_control = control.clone();
@@ -522,7 +485,7 @@ impl Terminal {
     }
 
     /// The shell itself is the terminal's foreground process group (`tcgetpgrp` on the PTY
-    /// equals its pid): no program it started (an editor, a pager, an agent, `sudo`) holds the
+    /// equals its pid): no program it started (an editor, a pager, `sudo`) holds the
     /// keyboard. False when that cannot be told (exited, closed, no pid).
     pub fn shell_in_foreground(&self) -> bool {
         if let Some(control) = &self.control {
@@ -658,12 +621,6 @@ impl Terminal {
     /// Later occurrences, and any after the child exited, are removed without effect.
     pub fn marker_seen(&self) -> bool {
         self.shared.marker_seen.load(Ordering::SeqCst)
-    }
-
-    /// The bells and notifications (OSC 9 / 777) the program sent since the last call. The
-    /// queue is bounded; a flood keeps its first events.
-    pub fn take_attention(&self) -> Vec<Attention> {
-        std::mem::take(&mut *lock(&self.shared.attention))
     }
 
     /// Running, exited with its code once the child is reaped, or (attached only) the link lost.
@@ -1023,8 +980,6 @@ fn read_loop(
         entered_by_root: None,
     };
     let mut buf = vec![0u8; READ_BUF];
-    let mut seen = AttentionScan::default();
-    let mut found = Vec::new();
     // What is left of a read once the marker scanner took its bytes out.
     let mut kept = Vec::new();
     let mut parse = |bytes: &[u8]| feed.feed(bytes);
@@ -1041,13 +996,6 @@ fn read_loop(
             // EOF, or EIO once every holder of the slave side has gone, or `Drop`'s wake.
             Ok(_) | Err(_) => break,
         };
-        if shared.watch_attention {
-            found.clear();
-            seen.feed(&buf[..n], &mut found);
-            if !found.is_empty() {
-                shared.push_attention(&mut found);
-            }
-        }
         let Some(scan) = &mut scan else {
             parse(&buf[..n]);
             shared.mark_dirty();

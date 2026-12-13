@@ -2,7 +2,7 @@
 //!
 //! Overwrite guarantee: no operation here replaces or truncates an existing
 //! path. Wherever the OS allows it the refusal is atomic (`O_EXCL` create,
-//! `mkdir`, `link`, `renameat2(RENAME_NOREPLACE)`), so a file an AI agent
+//! `mkdir`, `link`, `renameat2(RENAME_NOREPLACE)`), so a file another program
 //! creates between the user's action and the syscall is never lost. Delete
 //! goes to the system trash (D9), never `remove_*`.
 
@@ -1241,7 +1241,7 @@ mod tests {
 
     #[test]
     fn link_move_keeps_a_save_made_during_the_move() {
-        // An editor or agent atomically saves `from` right after the source was
+        // An editor or another program atomically saves `from` right after the source was
         // taken: the new save must survive untouched under `from`.
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();

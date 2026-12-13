@@ -193,8 +193,8 @@ impl OwnWrites {
     /// The file at `resolved` is still our most recent save and nothing has touched it since.
     /// Any write, chmod or replacement changes ctime or the inode, so the stamp must be the
     /// one we wrote (content is re-checked for a racy stamp). The first mismatch drops the
-    /// entry: a later revert to the same bytes (git checkout, an agent undoing itself) is a
-    /// new external change and must be reported.
+    /// entry: a later revert to the same bytes (git checkout, another program undoing its
+    /// edit) is a new external change and must be reported.
     pub fn is_own(&self, resolved: &Path) -> bool {
         let Some(snap) = self.map().get(resolved).copied() else {
             return false;

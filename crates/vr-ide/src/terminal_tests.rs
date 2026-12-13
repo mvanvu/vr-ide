@@ -537,7 +537,7 @@ fn emit(app: &App, fifo: &Path, bytes: &[u8], pushed: usize) {
     }
 }
 
-/// What an Ink-style agent (`claude`) writes: per frame a synchronized update that erases the
+/// What an Ink-style terminal program writes: per frame a synchronized update that erases the
 /// two-line live region (cursor up + erase line), prints one finished line, which scrolls into
 /// the history, and redraws the live region; bracketed paste is toggled on the way.
 fn ink_frames(frames: usize) -> Vec<u8> {
@@ -1256,7 +1256,7 @@ fn a_program_drag_released_outside_the_panel_still_gets_the_release() {
         area.y + 2,
     ));
     let drag = mouse(MouseEventKind::Drag(MouseButton::Left), 32, 3);
-    // Right of the welcome AI button (D77), which a click at the left edge would reach.
+    // Right of the welcome buttons, which a click at the left edge would reach.
     app.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), 30, 3));
     assert_eq!(app.focus, Focus::Editor);
     assert!(!crate::commands::terminal::handle_mouse(&mut app, &drag));
@@ -1334,7 +1334,7 @@ fn mouse_selection_copies_and_a_click_focuses() {
         y + 1,
     ));
     assert_eq!(clip.contents().as_deref(), Some("ls --color\ndocs"));
-    // A click in the editor area (right of the welcome AI button, D77) gives it the keys back.
+    // A click in the editor area (right of the welcome buttons) gives it the keys back.
     app.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), 30, 3));
     assert_eq!(app.focus, Focus::Editor);
 }
@@ -1343,7 +1343,7 @@ fn mouse_selection_copies_and_a_click_focuses() {
 fn long_title_app() -> App {
     let (mut app, _) = test_app(Path::new("/home/user/DEV/shop"));
     for dir in ["alpha", "beta", "gamma", "delta"] {
-        let title = format!("rainy@rainy-Lenovo-IdeaPad-5: ~/DEV/{dir}");
+        let title = format!("user@host-with-a-longer-name: ~/DEV/{dir}");
         app.terminal
             .tabs
             .push(fake_tab(&title, TermStatus::Running));

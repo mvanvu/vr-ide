@@ -11,8 +11,8 @@
 //!   Enter or a click on its header connects with the visible login. The `[remote]` section
 //!   of the old single-place remote window is read as one entry and never written.
 //! - Kept: workspace roots, file tabs (cursor, scroll, read/edit mode), the active tab, the
-//!   explorer's expanded folders, the terminal panel's layout and each terminal's folder. An `[ai]`
-//!   table of an older file is ignored. Never kept: buffer text, terminal input,
+//!   explorer's expanded folders, the terminal panel's layout and each terminal's folder. A table
+//!   this version does not know is ignored. Never kept: buffer text, terminal input,
 //!   commands, ssh lines or anything secret; a restore starts each terminal as a fresh shell
 //!   and runs nothing else.
 //! - An IDE reload (D116, `crate::reload`) hands the same snapshot to the vr-ide it starts in a

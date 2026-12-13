@@ -105,7 +105,7 @@ impl App {
         self.explorer.menu = None;
         let home = crate::session::home_dir().unwrap_or_else(|| PathBuf::from("/"));
         let start = start_dir(&home, self.active_root().and_then(|r| r.local_path()));
-        let picker = FolderPicker::new(&start, &home, Vec::new()).titled(title);
+        let picker = FolderPicker::new(&start, &home).titled(title);
         self.show_folder_picker(picker, why);
     }
 
@@ -268,11 +268,6 @@ impl App {
     /// Add Folder as the user asks for it: the checks that stat run off the UI thread.
     /// `None` while they still run (the result comes as a notice).
     pub fn add_root_checked(&mut self, path: &Path) -> Option<Result<RootId, WorkspaceError>> {
-        // No add path may take a private folder in (SEC-16): the picker does not list it,
-        // but a typed path can name it.
-        if crate::commands::slash::in_accounts(self, path) {
-            return Some(Err(WorkspaceError::Private(path.to_path_buf())));
-        }
         // LOCAL's folders (`App.workspace`); an SSH place's go through `add_server_root`.
         let roots = self.workspace.local_named_paths();
         let target = path.to_path_buf();
@@ -518,13 +513,7 @@ impl App {
         for e in refused {
             self.warn(self.tf("ws.error", &[("error", &e.message(lang))]));
         }
-        // A folder of the accounts store is never taken in (SEC-16): such an entry goes through
-        // the per-folder loop below, which refuses it, instead of being adopted whole.
-        let private = ws
-            .local_paths()
-            .iter()
-            .any(|p| crate::commands::slash::in_accounts(self, p));
-        if self.workspace.is_empty() && !private {
+        if self.workspace.is_empty() {
             self.workspace = ws;
             self.roots_changed();
             self.sync_mode();
@@ -533,11 +522,6 @@ impl App {
         }
         let mut added = Vec::new();
         for path in ws.local_paths() {
-            if crate::commands::slash::in_accounts(self, &path) {
-                let e = WorkspaceError::Private(path);
-                self.warn(self.tf("ws.error", &[("error", &e.message(lang))]));
-                continue;
-            }
             // A folder that is gone is not worth a root in a live window: refused like the
             // other add paths (a window without a folder keeps it, to hold its file whole).
             // place: local (a folder picked on this disk)
@@ -572,10 +556,6 @@ impl App {
     pub fn open_folder_or_workspace(&mut self, file: LocalPath) -> Result<(), WorkspaceError> {
         // LOCAL's folders only: an SSH place's Open goes through its own server picker
         // (`PickFor::OpenServerFolder`).
-        // The picker does not list a private folder; typing its path must not open it (SEC-16).
-        if crate::commands::slash::in_accounts(self, file.as_path()) {
-            return Err(WorkspaceError::Private(file.as_path().to_path_buf()));
-        }
         let what = self.tf("ws.job_open_file", &[("path", &file.as_path().display())]);
         let Some(done) = self.run_ws_job(what, move || {
             JobDone::Open(Workspace::from_folder_or_file(&file))

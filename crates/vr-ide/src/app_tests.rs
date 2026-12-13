@@ -1051,7 +1051,7 @@ fn an_info_notice_is_shown_at_once_and_for_its_whole_ttl_behind_a_warning() {
     let dir = tempfile::tempdir().unwrap();
     let (mut app, _) = test_app(dir.path());
     let t0 = Instant::now();
-    app.warn("claude@work used 91% of its 5-hour limit");
+    app.warn("disk at 91% of its quota");
     app.info("reply one");
     app.info("reply two");
     let shown = |app: &App| notice_text(app).unwrap_or_default();
@@ -1065,11 +1065,7 @@ fn an_info_notice_is_shown_at_once_and_for_its_whole_ttl_behind_a_warning() {
     app.tick(second + INFO_NOTICE_TTL - Duration::from_millis(100));
     assert!(shown(&app).starts_with("reply two"), "{}", shown(&app));
     app.tick(second + INFO_NOTICE_TTL + Duration::from_millis(100));
-    assert!(
-        shown(&app).starts_with("claude@work used 91%"),
-        "{}",
-        shown(&app)
-    );
+    assert!(shown(&app).starts_with("disk at 91%"), "{}", shown(&app));
     assert_eq!(notices(&app).len(), 1);
     // Dismissing the front notice gives the next timed one a whole TTL from then.
     app.info("reply three");

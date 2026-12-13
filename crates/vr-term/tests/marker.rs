@@ -28,7 +28,6 @@ fn spawn_marked(script: &str) -> (Terminal, Arc<Wake>) {
         SpawnExtras {
             marker: Some(marker(NONCE)),
             env_remove: Vec::new(),
-            attention: false,
             hosts_programs: false,
         },
         Arc::new(|| {}),
@@ -138,7 +137,6 @@ fn withheld_variables_do_not_reach_the_child() {
         SpawnExtras {
             marker: None,
             env_remove: vec!["HOME".into()],
-            attention: false,
             hosts_programs: false,
         },
         Arc::new(|| {}),
@@ -154,7 +152,6 @@ fn debug_output_of_the_spawn_extras_hides_the_marker() {
     let extras = SpawnExtras {
         marker: Some(marker(NONCE)),
         env_remove: vec!["VR_IDE_X".into()],
-        attention: false,
         hosts_programs: false,
     };
     let text = format!("{extras:?}");

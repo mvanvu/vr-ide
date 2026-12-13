@@ -285,10 +285,6 @@ pub fn background_pass(app: &mut App, now: Instant) {
             app.dirty = true;
         }
     }
-    // The start's removal of what older versions left answered, or its question is due.
-    if crate::legacy::tick(app) {
-        app.dirty = true;
-    }
 }
 
 /// What [`step`] tells its caller.
@@ -792,6 +788,5 @@ mod tests {
         let mut s = StepState::with_title(app.title());
         step(&mut t, &mut f, &mut s, &mut app, [], Instant::now()).unwrap();
         assert!(f.titles.is_empty());
-        assert_eq!(f.attention, 0);
     }
 }

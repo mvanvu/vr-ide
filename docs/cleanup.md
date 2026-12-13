@@ -30,7 +30,7 @@ Each category has a mode in the `[cleanup]` table of settings.toml:
 | `yarn_cache` | The Yarn cache | ask |
 
 `code_roots` names the folders the project walk starts from (empty: the recent workspace folders
-and their parents). An older `team` key in `[cleanup]` is ignored.
+and their parents).
 
 ## The list
 
@@ -106,5 +106,5 @@ before it runs, followed by its result. Old logs are pruned.
 ## Low free space
 
 When the free space of the disk shown on the welcome screen drops below `cleanup.disk_floor_gb`
-(20 GiB by default; an older `team.disk_floor_gb` is carried over), vr-ide shows one notice per
-session that points to Disk Cleanup… (this machine only).
+(20 GiB by default), vr-ide shows one notice per session that points to Disk Cleanup… (this
+machine only).

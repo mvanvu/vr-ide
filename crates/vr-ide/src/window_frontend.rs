@@ -1,6 +1,6 @@
 //! The native window frontend (feature `window`): vr-window's runner drives
 //! [`crate::event_loop::step`] through [`WindowApp`]; [`WindowFrontend`] turns the step's
-//! title, cursor, IME and attention calls into window operations. The app core does not know
+//! title, cursor and IME calls into window operations. The app core does not know
 //! which frontend shows it.
 
 use std::path::Path;
@@ -67,11 +67,6 @@ impl Frontend for WindowFrontend<'_> {
 
     fn set_ime_area(&mut self, area: Option<Rect>) {
         self.ops.set_ime_cell(area.map(|r| (r.x, r.y)));
-    }
-
-    /// The window decides: only while it is not focused.
-    fn request_attention(&mut self) {
-        self.ops.request_attention();
     }
 
     /// Every chord the OS delivers arrives with full modifiers.

@@ -19,10 +19,6 @@ type Seen = HashMap<(Context, KeyChord), String>;
 /// [`Keymap::validate`] accepts them so the startup notice stays quiet.
 pub const RESERVED_COMMANDS: &[&str] = &["focus.editor"];
 
-/// Contexts of features vr-ide no longer has: a user table or `when` naming one is skipped
-/// without a warning (D-NOAI-5: the AI panel's `ai` context).
-pub const RETIRED_CONTEXTS: &[&str] = &["ai"];
-
 /// Where a binding applies, like VS Code's `when`. Lookup in a context falls back to `Global`,
 /// except `Terminal`: a focused terminal receives every key that it does not bind itself (D8).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -151,9 +147,6 @@ impl Keymap {
                     self.bind(Context::Global, &key, cmd, file, w, &mut seen)
                 }
                 toml::Value::Table(t) => {
-                    if RETIRED_CONTEXTS.contains(&key.as_str()) {
-                        continue;
-                    }
                     if let Some(ctx) = Context::from_name(&key) {
                         self.apply_context(ctx, t, file, w, &mut seen);
                     } else if t.contains_key("command") {
@@ -209,7 +202,6 @@ impl Keymap {
         };
         let ctx = match t.get("when") {
             None => Context::Global,
-            Some(toml::Value::String(name)) if RETIRED_CONTEXTS.contains(&name.as_str()) => return,
             Some(toml::Value::String(name)) => match Context::from_name(name) {
                 Some(c) => c,
                 None => {

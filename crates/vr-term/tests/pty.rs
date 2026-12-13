@@ -422,7 +422,7 @@ fn shell_in_foreground_until_a_job_takes_the_terminal() {
         );
         std::thread::sleep(Duration::from_millis(10));
     }
-    // With job control a program started from it gets the terminal (vim, cat, an agent).
+    // With job control a program started from it gets the terminal (vim, cat, another program).
     let (term, _wake) = spawn("set -m; cat; exit 0");
     let deadline = Instant::now() + T;
     while term.shell_in_foreground() {

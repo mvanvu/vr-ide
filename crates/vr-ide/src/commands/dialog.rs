@@ -150,9 +150,6 @@ pub enum DialogAction {
         all: Vec<crate::cleanup::cat::Item>,
         regenerable: Vec<crate::cleanup::cat::Item>,
     },
-    /// AI tools data older versions left in the state folder `.0` (D-NOAI-2): Remove / Keep,
-    /// Keep first. Esc keeps no answer.
-    RemoveAiLeftovers(PathBuf),
 }
 
 pub fn answer(app: &mut App, dialog: Dialog, outcome: Outcome) {
@@ -256,9 +253,6 @@ pub fn answer(app: &mut App, dialog: Dialog, outcome: Outcome) {
         }
         (DialogAction::RemoteForgetSaved { target }, Outcome::Chosen(0)) => {
             crate::remote::forget::answer_saved(app, &target)
-        }
-        (DialogAction::RemoveAiLeftovers(state), Outcome::Chosen(b)) => {
-            crate::legacy::answer(app, &state, b)
         }
         _ => {}
     }

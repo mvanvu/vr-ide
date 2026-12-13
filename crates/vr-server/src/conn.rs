@@ -52,7 +52,7 @@ pub struct ServeOptions {
     /// Testkit only: the home of the login shells the helper starts, in place of its own `HOME`.
     /// An in-process helper has the test process's environment, and a login shell reads the
     /// profile files of the home it is given: with the account's own home, whatever those start
-    /// (an agent, a daemon) outlives the test.
+    /// (a daemon, another program) outlives the test.
     #[cfg(feature = "testkit")]
     pub shell_home: Option<PathBuf>,
 }

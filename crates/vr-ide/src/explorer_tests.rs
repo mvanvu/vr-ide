@@ -561,7 +561,7 @@ fn explorer_refreshes_on_fs_events() {
     let selected = app.explorer.selected.clone();
     assert_eq!(selected.len(), 2);
 
-    // Created outside the editor (an AI agent): appears; expansion and selection are kept.
+    // Created outside the editor (another program): appears; expansion and selection are kept.
     fs::write(r.join("src/added.rs"), "").unwrap();
     app.handle_fs_event(FsEvent::Created(r.join("src/added.rs")));
     assert!(

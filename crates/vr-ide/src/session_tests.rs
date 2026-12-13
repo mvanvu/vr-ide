@@ -486,8 +486,8 @@ fn tabs_outside_the_roots_or_not_regular_files_are_skipped() {
     close(app);
 }
 
-/// A second window does not save and says so once; its files still come back. An `[ai]` table
-/// of an older file is ignored.
+/// A second window does not save and says so once; its files still come back. An unknown
+/// table is ignored.
 #[test]
 fn a_second_session_window_says_it_is_not_saved() {
     let t = tree();
@@ -495,8 +495,8 @@ fn a_second_session_window_says_it_is_not_saved() {
     write_session(
         &t.state,
         &format!(
-            "roots = [\"{api}\"]\n[ai]\nshown = true\n\
-             [[ai.sessions]]\ntool = \"claude\"\nfolder = \"{api}\"\nlabel = \"fix\"\n"
+            "roots = [\"{api}\"]\n[extra]\nshown = true\n\
+             [[extra.items]]\ntool = \"prog\"\nfolder = \"{api}\"\nlabel = \"fix\"\n"
         ),
     );
     let first = launch(&t.state, &t.home);
@@ -692,24 +692,23 @@ fn the_file_holds_no_buffer_text_and_no_commands() {
     close(app);
 }
 
-/// An old file's `[ai]` table (sessions, width, team tab fields) is read past and never written
-/// back.
+/// An unknown table (items, width, fields of its own) is read past and never written back.
 #[test]
-fn an_old_ai_table_is_ignored_and_never_written_back() {
+fn an_unknown_table_is_ignored_and_never_written_back() {
     let t = tree();
     let api = t.api.display();
     let body = format!(
-        "roots = [\"{api}\"]\n[ai]\nshown = true\nwidth = 35\n\
-         [[ai.sessions]]\ntool = \"claude\"\naccount = \"work\"\nfolder = \"{api}\"\nlabel = \"fix\"\n\
-         [[ai.sessions]]\ntool = \"claude\"\nfolder = \"{api}\"\nlabel = \"\"\nkind = \"team\"\n\
-         plugin_dir = \"/tmp/evil\"\n"
+        "roots = [\"{api}\"]\n[extra]\nshown = true\nwidth = 35\n\
+         [[extra.items]]\ntool = \"prog\"\nuser = \"work\"\nfolder = \"{api}\"\nlabel = \"fix\"\n\
+         [[extra.items]]\ntool = \"prog\"\nfolder = \"{api}\"\nlabel = \"\"\nkind = \"group\"\n\
+         side_dir = \"/tmp/evil\"\n"
     );
     write_session(&t.state, &body);
     let mut app = launch(&t.state, &t.home);
     assert_eq!(app.workspace.paths(), std::slice::from_ref(&t.api));
     session::save_on_quit(&mut app);
     let saved = std::fs::read_to_string(t.state.join(SESSION_FILE)).unwrap();
-    for word in ["[ai]", "claude", "fix", "evil", "plugin", "team"] {
+    for word in ["[extra]", "prog", "fix", "evil", "side_dir", "group"] {
         assert!(!saved.contains(word), "{word}: {saved}");
     }
     close(app);
@@ -1256,13 +1255,13 @@ fn qc_s11_hostile_ssh_entries() {
     assert!(s.ssh.iter().all(|e| !e.target.starts_with('-')));
 }
 
-/// A session file written while vr-ide had an AI panel still loads: its `[view]` and `[ai]`
-/// tables are read past.
+/// A session file with tables this version does not know still loads: its `[view]` and
+/// `[extra]` tables are read past.
 #[test]
-fn a_session_file_with_an_old_ai_table_and_views_still_loads() {
-    let body = "roots = []\nactive_tab = 0\n\n[view]\nkind = \"agent\"\ntask = \"P2-1\"\n\n\
-                [ai]\nshown = true\n\n[[ai.sessions]]\ntool = \"claude\"\naccount = \"work\"\n\
-                folder = \"/w\"\nlabel = \"AI team\"\nkind = \"team\"\n\
+fn a_session_file_with_unknown_tables_still_loads() {
+    let body = "roots = []\nactive_tab = 0\n\n[view]\nkind = \"pane\"\ntask = \"P2-1\"\n\n\
+                [extra]\nshown = true\n\n[[extra.items]]\ntool = \"prog\"\nuser = \"work\"\n\
+                folder = \"/w\"\nlabel = \"group\"\nkind = \"group\"\n\
                 run = \"0f8e2c1a7b3d4e5f\"\nsession_id = \"0f8e2c1a-7b3d-4e5f-9a1b-2c3d4e5f6a7b\"\n";
     let s: Session = toml::from_str(body).unwrap();
     assert_eq!(s.roots.len(), 0);

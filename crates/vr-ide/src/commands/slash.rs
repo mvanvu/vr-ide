@@ -667,14 +667,6 @@ pub struct DirListing {
 }
 
 impl DirListing {
-    fn empty(place: PlaceId, base: &Path) -> DirListing {
-        DirListing {
-            place,
-            base: base.to_path_buf(),
-            entries: Vec::new(),
-        }
-    }
-
     /// Whether this is the listing of `base` on `place`.
     fn is_of(&self, place: PlaceId, base: &Path) -> bool {
         self.place == place && self.base == base
@@ -755,20 +747,12 @@ impl DirListing {
 /// Entries read from one folder at most.
 pub const READ_LIMIT: usize = 1000;
 
-/// `dir` is, or is under, a private folder: nothing in it is listed, not even names (SEC-16).
-pub(crate) fn in_accounts(_app: &App, dir: &Path) -> bool {
-    vr_core::private::is_private(dir)
-}
-
-/// The one way path completion reads a folder `base` of `place`: this disk for LOCAL (never
-/// the private folder), the server for an SSH place through that place's own file system,
-/// never the other place's (SEC-S1).
+/// The one way path completion reads a folder `base` of `place`: this disk for LOCAL, the
+/// server for an SSH place through that place's own file system, never the other place's
+/// (SEC-S1).
 fn read_listing(app: &App, place: PlaceId, base: &Path) -> DirListing {
     if !place.is_local() {
         return DirListing::read_on(app, place, base);
-    }
-    if in_accounts(app, base) {
-        return DirListing::empty(place, base);
     }
     DirListing::read(base)
 }

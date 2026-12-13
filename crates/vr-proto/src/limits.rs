@@ -31,7 +31,7 @@ pub const INITIAL_PTY_CREDIT: u32 = 262_144;
 pub const INITIAL_PTY_INPUT_CREDIT: u32 = 262_144;
 /// Streams open at once per connection (PTY and watch streams count).
 pub const MAX_STREAMS: usize = 64;
-/// PTYs (terminals and agents) open at once.
+/// PTYs (terminals) open at once.
 pub const MAX_PTYS: usize = 16;
 /// Largest file the helper reads or writes (D36 Q8).
 pub const MAX_FILE: u64 = 16 * 1024 * 1024;
@@ -405,7 +405,7 @@ impl Bounded for RpcError {
             | RpcError::Timeout
             | RpcError::NoGit
             | RpcError::GitRefused
-            | RpcError::Retired
+            | RpcError::Reserved
             | RpcError::Proto { .. } => Ok(()),
         }
     }

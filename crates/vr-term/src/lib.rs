@@ -2,7 +2,6 @@
 //! key / paste / mouse encodings. The UI only sees this crate's own types.
 
 mod alt;
-mod attention;
 mod hyperlink;
 mod input;
 mod link;
@@ -11,7 +10,6 @@ mod snapshot;
 mod terminal;
 mod types;
 
-pub use attention::Attention;
 pub use hyperlink::{LinkHit, LinkSpan, LinkTarget, MAX_LINK_LEN, find_links, link_at};
 pub use input::{
     KeyCode, KeyEvent, Modifiers, MouseButton, MouseEvent, MouseKind, encode_key, encode_mouse,

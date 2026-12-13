@@ -405,7 +405,7 @@ fn welcome_colours_meet_contrast_in_every_painted_theme() {
                         } else {
                             4.5
                         };
-                        // A button (AI, D77) is read against its own background.
+                        // A button is read against its own background.
                         let under = to_rgb(c.bg).unwrap_or(bg);
                         let ratio = contrast(to_rgb(c.fg).unwrap(), under);
                         assert!(

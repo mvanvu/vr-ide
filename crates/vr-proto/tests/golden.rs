@@ -96,7 +96,7 @@ fn error_name(e: &RpcError) -> &'static str {
         RpcError::Timeout => "Timeout",
         RpcError::NoGit => "NoGit",
         RpcError::GitRefused => "GitRefused",
-        RpcError::Retired => "Retired",
+        RpcError::Reserved => "Reserved",
         RpcError::Proto { .. } => "Proto",
         RpcError::Io { .. } => "Io",
         RpcError::BadRequest(_) => "BadRequest",
@@ -333,7 +333,7 @@ fn errors() -> Vec<RpcError> {
         RpcError::Timeout,
         RpcError::NoGit,
         RpcError::GitRefused,
-        RpcError::Retired,
+        RpcError::Reserved,
         RpcError::Proto { server: 1 },
         RpcError::Io {
             kind: 28,

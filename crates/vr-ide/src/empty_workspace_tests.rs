@@ -345,28 +345,6 @@ fn a_refused_pick_is_reported_and_changes_nothing() {
     assert!(n.iter().any(|t| t.starts_with("Add workspace:")), "{n:?}");
 }
 
-/// A private folder (and anything under it) is never added as a workspace, even when
-/// its path is typed and picked: the picker refuses to list it, the pick is refused too.
-#[test]
-fn a_pick_at_or_under_the_accounts_folder_is_refused() {
-    let d = tempfile::tempdir().unwrap();
-    let state = d.path().join("state");
-    let accounts = state.join("accounts");
-    std::fs::create_dir_all(accounts.join("work")).unwrap();
-    vr_core::private::protect(&accounts);
-    for target in [accounts.clone(), accounts.join("work")] {
-        let mut app = empty_app();
-        app.state_dir = Some(state.clone());
-        press(&mut app, KeyCode::F(1), KeyModifiers::SHIFT);
-        app.handle_paste(&target.display().to_string());
-        press(&mut app, KeyCode::Char('o'), KeyModifiers::CONTROL);
-        assert!(app.folder_picker.is_none());
-        assert!(app.workspace.is_empty(), "{target:?} was opened");
-        let n = notices(&app);
-        assert!(n.iter().any(|t| t.contains("private folder")), "{n:?}");
-    }
-}
-
 /// Unsaved work (D-WS2-1): the pick adds a root and asks nothing; the edit stays.
 #[test]
 fn a_pick_with_unsaved_work_adds_without_asking() {

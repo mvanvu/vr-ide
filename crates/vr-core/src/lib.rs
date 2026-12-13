@@ -8,7 +8,6 @@ pub mod edit_ops;
 pub mod history;
 pub mod motion;
 pub mod place;
-pub mod private;
 pub mod safe_replace;
 pub mod selection;
 #[cfg(any(test, feature = "test-util"))]

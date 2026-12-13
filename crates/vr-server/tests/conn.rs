@@ -358,16 +358,16 @@ fn conn_proto_mismatch_answers_proto_error_then_closes() {
     assert_eq!(c.end(), End::Dropped(DropReason::Refused));
 }
 
-/// PROTO 3 drops the agent-only requests; a PROTO 2 client may still send them, so it is
-/// refused at the hello instead of having those requests refused one by one later.
+/// PROTO 3 drops two PROTO 2 requests; a PROTO 2 client may still send them, so it is refused
+/// at the hello instead of having those requests refused one by one later.
 #[test]
-fn conn_a_proto_2_client_with_the_agent_requests_is_refused() {
+fn conn_a_proto_2_client_is_refused_at_the_hello() {
     assert_eq!(vr_proto::PROTO, 3);
     let dir = install_dir();
     let mut c = Client::launch(opts(dir.path()));
     let id = c.req(Request::Hello {
         proto: 2,
-        client: "before the agent removal".into(),
+        client: "a PROTO 2 client".into(),
     });
     assert_eq!(c.res(id), Err(RpcError::Proto { server: 3 }));
     c.expect_closed();

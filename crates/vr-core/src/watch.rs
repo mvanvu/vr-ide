@@ -1,7 +1,7 @@
 //! Debounced file watching for open documents and the project tree.
 //!
 //! A watched file is observed through its (canonical) parent directory, because editors and
-//! AI agents usually replace files by renaming a temp file over them, which ends an inotify
+//! other programs usually replace files by renaming a temp file over them, which ends an inotify
 //! watch on the file itself. Events arrive on the debouncer's thread, are coalesced to one
 //! event per path per batch and are sent with the paths the caller passed to `watch`.
 //!
@@ -588,7 +588,7 @@ mod tests {
         let p = dir.path().join("a.txt");
         fs::write(&p, "old").unwrap();
         w.watch(&p).unwrap();
-        // What AI agents and most editors do: write a sibling temp file, rename it over.
+        // What most editors and tools do: write a sibling temp file, rename it over.
         let tmp = dir.path().join("a.txt.agent-tmp");
         fs::write(&tmp, "new").unwrap();
         fs::rename(&tmp, &p).unwrap();
@@ -630,7 +630,7 @@ mod tests {
         fs::write(&p, "agent edit\n").unwrap();
         assert_eq!(events(&rx, 1), vec![FsEvent::Modified(p.clone())]);
         doc.reload().unwrap();
-        // `git checkout` (or the agent undoing itself) puts our earlier save back.
+        // `git checkout` (or another program undoing its edit) puts our earlier save back.
         fs::write(&p, &saved).unwrap();
         assert_eq!(events(&rx, 1), vec![FsEvent::Modified(p.clone())]);
         assert_eq!(doc.check_disk(), crate::document::DiskState::ChangedOnDisk);

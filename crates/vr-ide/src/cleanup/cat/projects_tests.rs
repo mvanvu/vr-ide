@@ -1086,7 +1086,7 @@ fn tampered_or_blocked_items_are_refused_and_nothing_moves() {
         (
             "unknown category",
             Item {
-                category: "team",
+                category: "no_such_category",
                 ..good.clone()
             },
         ),

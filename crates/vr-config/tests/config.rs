@@ -829,61 +829,6 @@ fn terminal_context_keeps_only_its_table() {
     );
 }
 
-/// D-NOAI-5: an old user file with the retired AI settings and an `[ai]` keymap table loads
-/// without a warning and keeps its other settings.
-#[test]
-fn old_ai_settings_and_keymap_context_load_silently() {
-    let (_d, path) = write_user(
-        "tab_width = 2\nai_width_percent = 95\nai_auto_switch = false\nai_auto_switch_prompt = \"go\"\nai_auto_clear = true\nai_auto_clear_context_left = 99\nai_edit_all_workspaces = \"no\"\nshow_hidden = false\n\n[[ai_presets]]\nname = \"claude\"\ncommand = \"claude\"\n\n[[ai_tools]]\nname = \"\"\ncommand = \"x\"\n",
-    );
-    let (s, w) = Settings::load(Some(&path));
-    assert!(w.is_empty(), "{w:?}");
-    assert_eq!(s.tab_width, 2);
-    assert!(!s.show_hidden);
-    let text = vr_config::DEFAULT_SETTINGS;
-    assert!(
-        !text.contains("ai_"),
-        "no AI setting is left in the defaults"
-    );
-
-    let dir = tempfile::tempdir().unwrap();
-    let km_path = dir.path().join("keymap.toml");
-    fs::write(
-        &km_path,
-        "\"f11\" = { command = \"ai.new\", when = \"ai\" }\n\n[ai]\n\"f12\" = \"ai.toggle\"\n\n[editor]\n\"ctrl+9\" = \"edit.redo\"\n",
-    )
-    .unwrap();
-    let (km, w) = Keymap::load(Some(&km_path));
-    assert!(w.is_empty(), "{w:?}");
-    assert_eq!(
-        km.command_for_in(Context::Editor, &chord("ctrl+9")),
-        Some("edit.redo")
-    );
-    assert!(km.bindings().all(|(_, _, c)| !c.starts_with("ai.")));
-    assert!(Context::from_name("ai").is_none());
-}
-
-/// D203: vr-ide has no away mode any more. Its old keys in a user's settings.toml are read
-/// without a warning, no setting of it is left in the defaults, and no key runs `ai.away` or the
-/// ai-dev-team commands (all removed, D-WS2-47).
-#[test]
-fn the_retired_away_settings_and_key_are_gone() {
-    let (_d, path) = write_user("ai_auto_away = false\nai_auto_away_minutes = 1440\n");
-    let (_, w) = Settings::load(Some(&path));
-    assert!(w.is_empty(), "{w:?}");
-    assert!(!vr_config::DEFAULT_SETTINGS.contains("ai_auto_away"));
-    let (km, _) = Keymap::load(None);
-    for cmd in [
-        "ai.away",
-        "ai.team_hangs_up",
-        "ai.team_iam_back",
-        "team.import_board",
-    ] {
-        assert!(km.keys_for(cmd).is_empty(), "{cmd}");
-    }
-    assert!(km.bindings().all(|(_, _, c)| c != "ai.away"));
-}
-
 #[test]
 fn font_settings_defaults_valid_and_invalid() {
     let (s, w) = Settings::load(None);

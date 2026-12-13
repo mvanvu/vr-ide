@@ -8,8 +8,6 @@ use std::time::{Duration, Instant};
 
 /// Two presses on the same tab within this gap are a double click.
 const TAB_DOUBLE_CLICK: Duration = Duration::from_millis(400);
-/// The folder under the state folder where older versions kept OAuth tokens.
-pub const PRIVATE_ACCOUNTS: &str = "accounts";
 
 use crossterm::event::{
     KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
@@ -259,7 +257,7 @@ pub struct App {
     recent_writer: Option<crate::recent_files::RecentWriter>,
     /// The folder of settings.toml and keymap.toml (`/config`, `/keymap`); None in tests.
     pub config_dir: Option<PathBuf>,
-    /// vr-ide's own state folder (`accounts/`, `cleanup/`, session and recent files); `None`: no
+    /// vr-ide's own state folder (`cleanup/`, session and recent files); `None`: no
     /// state is read or written (tests that do not set one never touch the real state folder).
     pub state_dir: Option<PathBuf>,
     /// The integrated terminal panel (M5); no terminal runs until the user opens one (AC-1).
@@ -298,9 +296,6 @@ pub struct App {
     pub reload: Option<crate::reload::Plan>,
     /// The look for a newer vr-ide install (D-WS2-25); on only in a real start.
     pub newer_install: crate::newest::Watch,
-    /// The start's removal of what older versions left in the state folder (D-WS2-47,
-    /// D-NOAI-2), until it has answered and its question was put.
-    pub legacy: Option<crate::legacy::Pending>,
     /// The places of the window (LOCAL and each SSH workspace) and the one last active.
     pub places: crate::places::Places,
     /// The remote overlays and connect state ([`crate::remote`]).
@@ -429,7 +424,6 @@ impl App {
             session: None,
             reload: None,
             newer_install: Default::default(),
-            legacy: None,
             places: Default::default(),
             remote_ui: Default::default(),
             cleanup: Default::default(),
@@ -480,8 +474,6 @@ impl App {
         warnings.extend(app.load_languages(Some(&dir.join(vr_config::LANGUAGES_FILE))));
         app.recovery_dir = Some(state.join("recovery"));
         app.newer_install.enabled = true;
-        // OAuth tokens left in `<state>/accounts` by older versions stay hidden (SEC-16).
-        vr_core::private::protect(&state.join(PRIVATE_ACCOUNTS));
         let recent = state.join(vr_config::RECENT_FILE);
         let (list, w) = vr_config::RecentWorkspaces::load(&recent);
         warnings.extend(w);
@@ -886,12 +878,6 @@ impl App {
     /// `place_jobs::open_at` with its place.
     pub fn open_path(&mut self, path: &Path) -> anyhow::Result<()> {
         let path = self.resolve(path);
-        // Nothing in a private folder opens, whoever asks: Go to File, search, explorer,
-        // a typed path, the command line, a restored session (SEC-16).
-        if commands::slash::in_accounts(self, &path) {
-            let e = crate::workspace::WorkspaceError::Private(path);
-            anyhow::bail!("{}", e.message(self.lang()));
-        }
         // A tab of a server file with the same path is another file (SEC-S1).
         if let Some(i) = self
             .docs

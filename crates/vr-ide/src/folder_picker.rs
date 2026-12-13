@@ -210,19 +210,8 @@ pub fn start_dir(home: &Path, active_root: Option<&Path>) -> PathBuf {
 }
 
 /// The default reader: the sub-folders of `dir` (links to folders included), sorted by name
-/// ignoring case. Nothing under one of `private` is listed, not even names (SEC-16).
-pub fn read_folders(dir: &Path, private: &[PathBuf]) -> ReadResult {
-    if !private.is_empty()
-        // place: guarded (the local picker opens in a local window only)
-        && let Ok(real) = dir.canonicalize()
-        && private.iter().any(|p| {
-            // place: guarded (the local picker opens in a local window only)
-            p.canonicalize()
-                .is_ok_and(|p| real == p || real.starts_with(&p))
-        })
-    {
-        return Err("private folder: not listed".into());
-    }
+/// ignoring case.
+pub fn read_folders(dir: &Path) -> ReadResult {
     // place: guarded (the local picker opens in a local window only)
     let rd = std::fs::read_dir(dir).map_err(|e| describe(&e))?;
     let mut entries = Vec::new();
@@ -286,9 +275,9 @@ fn describe(e: &std::io::Error) -> String {
 
 impl FolderPicker {
     /// A picker showing `start` (see [`start_dir`]); `home` is where `~` points. Folders are
-    /// read with [`read_folders`]; nothing under `private` is listed.
-    pub fn new(start: &Path, home: &Path, private: Vec<PathBuf>) -> FolderPicker {
-        let reader: Reader = Arc::new(move |dir: &Path| read_folders(dir, &private));
+    /// read with [`read_folders`].
+    pub fn new(start: &Path, home: &Path) -> FolderPicker {
+        let reader: Reader = Arc::new(read_folders);
         FolderPicker::with_reader(start, home, reader, LOAD_WAIT)
     }
 
@@ -394,7 +383,6 @@ impl FolderPicker {
     fn error_text(&self, e: &str) -> String {
         let lang = self.lang;
         match e {
-            "private folder: not listed" => t(lang, "picker.err_private").into(),
             "cannot read: permission denied" => t(lang, "picker.err_denied").into(),
             "no such folder" => t(lang, "picker.err_not_found").into(),
             "not a folder" => t(lang, "picker.err_not_dir").into(),
@@ -841,7 +829,7 @@ mod tests {
     }
 
     fn picker(home: &Path, start: &Path) -> FolderPicker {
-        FolderPicker::new(start, home, Vec::new())
+        FolderPicker::new(start, home)
     }
 
     #[test]
@@ -1020,23 +1008,12 @@ mod tests {
     }
 
     #[test]
-    fn folder_picker_lists_links_to_folders_and_hides_private_folders() {
+    fn folder_picker_lists_links_to_folders() {
         let (d, home) = tree();
         std::os::unix::fs::symlink(home.join("DEV/gamma"), home.join("DEV/link")).unwrap();
         std::os::unix::fs::symlink(home.join("DEV/notes.txt"), home.join("DEV/flink")).unwrap();
         let p = picker(&home, &home.join("DEV"));
         assert_eq!(names(&p), ["..", "Alpha", "beta", "gamma", "link"]);
-        // Nothing under a private folder is listed, not even names (SEC-16).
-        let private = home.join("DEV/gamma");
-        let mut p = FolderPicker::new(&home.join("DEV"), &home, vec![private.clone()]);
-        p.handle_paste(&private.display().to_string());
-        p.handle_key(&k(KeyCode::Enter));
-        assert_eq!(names(&p), [".."]);
-        assert_eq!(notices(&p)[0].1, NoticeKind::Error, "{:?}", notices(&p));
-        // The same through a link to it.
-        p.handle_paste(&home.join("DEV/link").display().to_string());
-        p.handle_key(&k(KeyCode::Enter));
-        assert_eq!(names(&p), [".."]);
         drop(d);
     }
 

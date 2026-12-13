@@ -257,42 +257,6 @@ mod tests {
         assert_eq!(s.cleanup.disk_floor_gb, 20);
     }
 
-    /// D-NOAI-5: the retired `cleanup.team` loads without a warning, whatever its value.
-    #[test]
-    fn the_retired_team_key_loads_silently() {
-        for v in ["auto", "off", "ask", "nonsense"] {
-            let text = format!("[cleanup]\nteam = \"{v}\"\nnode_modules = \"auto\"\n");
-            let (s, w) = load(&text);
-            assert!(w.is_empty(), "{v}: {w:?}");
-            assert_eq!(s.cleanup.node_modules, CleanupMode::Auto);
-        }
-    }
-
-    /// D-WS2-47: a settings file of before the `[team]` table was dropped loads without a
-    /// warning; its disk floor goes on as `cleanup.disk_floor_gb` unless that is set too, and is
-    /// checked as one.
-    #[test]
-    fn an_old_team_table_is_dropped_and_its_disk_floor_carried() {
-        let (s, w) = load(
-            "[team]\nplugin_repo = \"https://example.org/x\"\nplugin_branch = \"dev\"\n\
-             plugin_work = \"\"\ndisk_floor_gb = 35\n",
-        );
-        assert!(w.is_empty(), "{w:?}");
-        assert_eq!(s.cleanup.disk_floor_gb, 35);
-        let (s, w) = load("[team]\ndisk_floor_gb = 35\n[cleanup]\ndisk_floor_gb = 40\n");
-        assert!(w.is_empty(), "{w:?}");
-        assert_eq!(s.cleanup.disk_floor_gb, 40, "the new key wins");
-        let (s, w) = load("[team]\nplugin_repo = \"x\"\n");
-        assert!(w.is_empty(), "{w:?}");
-        assert_eq!(s.cleanup.disk_floor_gb, 20);
-        let (s, w) = load("[team]\ndisk_floor_gb = 0\n");
-        assert!(
-            matches!(&w[..], [ConfigWarning::InvalidValue { key, .. }] if key == "cleanup.disk_floor_gb"),
-            "{w:?}"
-        );
-        assert_eq!(s.cleanup.disk_floor_gb, 20);
-    }
-
     #[test]
     fn code_roots_must_be_absolute_plain_folders() {
         for ok in ["/home/u/code", "/srv/x/", "/a"] {
@@ -309,6 +273,6 @@ mod tests {
     fn the_cleanup_keys_are_not_single_value_settings() {
         // `/set` lists only the top-level keys; the tables are edited in the file.
         let names = Settings::names();
-        assert!(!names.iter().any(|n| n.contains("cleanup") || n == "team"));
+        assert!(!names.iter().any(|n| n.contains("cleanup")));
     }
 }

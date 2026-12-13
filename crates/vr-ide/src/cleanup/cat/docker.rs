@@ -2427,7 +2427,7 @@ exit 0
             v.category = "docker_volumes";
             tampered.push(v);
             let mut v = b.clone();
-            v.category = "team";
+            v.category = "no_such_category";
             tampered.push(v);
         }
         // cross-category: tagged key with stopped category shape
@@ -2561,7 +2561,7 @@ exit 0
             ("RUSTC_WRAPPER", std::ffi::OsStr::new("sccache")),
             ("LD_PRELOAD", std::ffi::OsStr::new("/evil.so")),
             ("LD_LIBRARY_PATH", std::ffi::OsStr::new("/evil")),
-            ("ANTHROPIC_API_KEY", std::ffi::OsStr::new("secret")),
+            ("SERVICE_API_KEY", std::ffi::OsStr::new("secret")),
             ("SSH_AUTH_SOCK", std::ffi::OsStr::new("/s")),
             ("TERM", std::ffi::OsStr::new("xterm")),
             ("NO_COLOR", std::ffi::OsStr::new("0")),
@@ -2579,7 +2579,7 @@ exit 0
             "RUSTC_WRAPPER",
             "LD_PRELOAD",
             "LD_LIBRARY_PATH",
-            "ANTHROPIC_API_KEY",
+            "SERVICE_API_KEY",
             "SSH_AUTH_SOCK",
         ] {
             assert!(!has(&env, gone), "{gone} leaked: {env}");

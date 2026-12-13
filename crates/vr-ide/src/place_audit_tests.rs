@@ -106,9 +106,6 @@ const LOCAL_STATE: &[&str] = &[
     // window.
     "supervise/watchdog.rs",
     "supervise/shim.rs",
-    // D-WS2-47, D-NOAI-2: the start's removal of what older versions left in vr-ide's own
-    // state folder (no-follow, owner-checked), run at start before any window or place exists.
-    "legacy/",
     // DC1: the disk cleanup engine's own folder `<state>/cleanup` (0700, owner-checked, opened
     // without following links), `/proc` and `/sys` readings and its low-priority children.
     // `cleanup::tick` returns first in a remote window (no thread, no file, no process); runtime
@@ -212,7 +209,7 @@ const MARKED: &[(&str, &str, usize)] = &[
     ("commands/terminal.rs", "own-place", 2),
     // S13b: the folder picker of an SSH place starts in that place's folder.
     ("commands/workspace.rs", "own-place", 1),
-    ("folder_picker.rs", "guarded", 5),
+    ("folder_picker.rs", "guarded", 3),
     ("git.rs", "guarded", 9),
     ("git.rs", "local-state", 2),
     // S13a: marks, branch and forget asked of the place's own git (SEC-S2); S13b: the folder

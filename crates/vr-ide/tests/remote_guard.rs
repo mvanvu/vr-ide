@@ -109,8 +109,6 @@ const SPIED: &[&str] = &[
     "find",
     "ssh",
     "curl",
-    "claude",
-    "codex",
     "xdg-open",
     "gio",
     "open",
@@ -634,7 +632,7 @@ impl Machine {
                 // One `printf` per line, so the lines of spies started at once never
                 // interleave: up to about 8 KiB (the shell's output buffer) the line is one
                 // write(2) to a file opened O_APPEND, which Linux keeps whole. A longer line
-                // (say a long `claude -p` prompt) is written in parts that may tear; a torn
+                // (say a command with a long argument) is written in parts that may tear; a torn
                 // part parses with no folder or no program and is reported (fail closed).
                 "#!/bin/sh\nl=\"$(pwd -P)\t${{0##*/}}\"\nfor a in \"$@\"; do l=\"$l $a\"; done\nprintf '%s\\n' \"$l\" >> '{}'\nexit 1\n",
                 spy_log.display()
@@ -660,7 +658,7 @@ impl Machine {
         }
 
         // SAFETY: every test of this binary holds LOCK while it sets or reads the environment.
-        // Windows of an earlier test are closed (terminals and agents ended) and its threads
+        // Windows of an earlier test are closed (their terminals ended) and its threads
         // waited for ([`Sweep::finish`]) before it releases LOCK.
         unsafe {
             std::env::set_var("HOME", &home);
@@ -676,8 +674,6 @@ impl Machine {
             // HOME (a real helper's run on the server): their history goes outside the decoy,
             // which in the Home layout is that HOME.
             std::env::set_var("HISTFILE", base.join("history"));
-            std::env::remove_var("CLAUDE_CONFIG_DIR");
-            std::env::remove_var("CODEX_HOME");
         }
         record_violations();
         // A violation nobody read is a test that missed it: say so here instead of dropping it.
@@ -1911,7 +1907,7 @@ impl<'a> Sweep<'a> {
                 wrong.push(format!("{what}: {whose} in a notice: {n}"));
             }
         }
-        // Children are read before `close` ends the window's terminals and agents.
+        // Children are read before `close` ends the window's terminals.
         let ended_remote = ssh_active(&app);
         let mut alarms = self.alarms(what);
         let _ = catch_unwind(AssertUnwindSafe(|| close(app)));
@@ -3602,11 +3598,11 @@ fn remote_guard_alarms_catch_local_writes_spawns_and_children() {
         "{spawn:?}"
     );
 
-    // git in `<state>/team` (the old ai-dev-team plugin folder) is reported from a remote
-    // window and from a local one alike: no folder of the state folder is exempt any more
-    // (D-WS2-49); a local window's git anywhere else is reported too.
+    // git in a folder of the state folder (`<state>/sub`) is reported from a remote window
+    // and from a local one alike: no folder of the state folder is exempt; a local
+    // window's git anywhere else is reported too.
     let state_git = |_: &Machine| {
-        let dir = vr_config::state_dir().join("team");
+        let dir = vr_config::state_dir().join("sub");
         std::fs::create_dir_all(&dir).unwrap();
         let _ = std::process::Command::new("git")
             .arg("fetch")
@@ -3807,26 +3803,26 @@ fn remote_guard_alarms_catch_local_writes_spawns_and_children() {
         ),
         "{only_here:?}"
     );
-    // `<state>/team` (the old ai-dev-team folder) is no folder of vr-ide's own any more
-    // (D-WS2-49): a name a remote window or a local one writes there is reported.
-    let team = m.decoy.join(".local/state/vr-ide/team");
-    let from_remote = sweep.step("team from a remote window", None, &|_| {
-        std::fs::create_dir_all(team.join("r")).unwrap();
+    // A folder of the state folder that is not one of vr-ide's own (`<state>/sub`):
+    // a name a remote window or a local one writes there is reported.
+    let sub = m.decoy.join(".local/state/vr-ide/sub");
+    let from_remote = sweep.step("sub from a remote window", None, &|_| {
+        std::fs::create_dir_all(sub.join("r")).unwrap();
     });
     assert!(
         has(
             &from_remote,
-            &format!("own folder created {}", team.join("r").display())
+            &format!("own folder created {}", sub.join("r").display())
         ),
         "{from_remote:?}"
     );
-    let from_local = sweep.step_in("team from a local window", None, &local_app, &|_| {
-        std::fs::write(team.join("l.txt"), "written here\n").unwrap();
+    let from_local = sweep.step_in("sub from a local window", None, &local_app, &|_| {
+        std::fs::write(sub.join("l.txt"), "written here\n").unwrap();
     });
     assert!(
         has(
             &from_local,
-            &format!("own folder created {}", team.join("l.txt").display())
+            &format!("own folder created {}", sub.join("l.txt").display())
         ),
         "{from_local:?}"
     );

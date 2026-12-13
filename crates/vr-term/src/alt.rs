@@ -1,8 +1,8 @@
 //! The screen a program leaves behind when it leaves the alternate screen as it exits.
 //!
-//! Full-screen programs (claude, codex, vim) draw on the alternate screen and switch back to
+//! Full-screen programs (vim, less, htop) draw on the alternate screen and switch back to
 //! the main screen as they quit, so once they are gone the view would show only the main
-//! screen, which for an agent started in its own terminal is empty. The reader therefore copies
+//! screen, which for a program started in its own terminal is empty. The reader therefore copies
 //! the alternate screen just before a sequence that leaves it, and the snapshot of an exited
 //! program shows that copy, with whatever the program printed on the main screen afterwards
 //! below it, unless a program the terminal's program ran left it and the terminal's program went

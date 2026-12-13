@@ -1804,7 +1804,7 @@ pub enum LineTarget {
     NewTab,
 }
 
-/// Types `line` and Enter into a terminal, shown with the keys on it (`/run`, `/ai`, T20).
+/// Types `line` and Enter into a terminal, shown with the keys on it (`/run`, T20).
 /// The bytes go to the terminal's own shell as if typed: vr-ide adds no shell of its own, so
 /// the shell reads, expands and reports errors as usual. A new shell reads the line once it
 /// starts (the PTY holds it). Err: no terminal could be started (also an error notice).
@@ -1813,7 +1813,7 @@ pub fn type_line(app: &mut App, line: &str, target: LineTarget) -> Result<(), St
         .terminal
         .active_tab()
         .filter(|t| t.term.is_some() && t.running());
-    // Only the shell itself reads a command line: a program it started (an agent, an editor,
+    // Only the shell itself reads a command line: a program it started (an editor, a pager,
     // a `sudo` prompt) would take the line as its own input (D269).
     let busy = target == LineTarget::Active && active.is_some_and(|t| !t.shell_in_foreground());
     let reuse = target == LineTarget::Active && active.is_some() && !busy;
