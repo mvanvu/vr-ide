@@ -421,6 +421,12 @@ pub struct Explorer {
     /// (now in the cache) and is taken as final, even when it comes after the wait again, so a
     /// slow link gets one re-read per announcement, never an endless chain of them.
     announced: HashSet<PathBuf>,
+    /// Folders a watcher event changed (a create, remove or rename in them, a change of a path
+    /// their listing does not know, a rescan) since the last flush. A late listing of one of
+    /// them is never final, announced or not: the listing kept may be older than that change,
+    /// so the folder stays pending until a fresher listing is announced. A set, so the order
+    /// of the events within one drain does not matter.
+    touched: HashSet<PathBuf>,
     /// By-name checks of empty server roots that did not answer within their wait; the root
     /// stays pending meanwhile. [`flush`] takes each answer once it is in and re-reads its
     /// root then ([`Explorer::take_root_answers`]).
@@ -493,6 +499,7 @@ impl Explorer {
             copied_place: None,
             pending: HashSet::new(),
             announced: HashSet::new(),
+            touched: HashSet::new(),
             root_checks: HashMap::new(),
             root_answers: HashMap::new(),
             late_answers: HashMap::new(),
@@ -573,6 +580,7 @@ impl Explorer {
         self.dirty.retain(|p| kept(p));
         self.pending.retain(|p| kept(p));
         self.announced.retain(|p| kept(p));
+        self.touched.retain(|p| kept(p));
         self.root_checks.retain(|p, _| kept(p));
         self.root_answers.retain(|p, _| kept(p));
         self.late_answers.retain(|p, _| kept(p));
@@ -629,7 +637,8 @@ impl Explorer {
             )),
         };
         let late = started.elapsed() >= late_listing();
-        let announced = self.announced.remove(dir);
+        // An announced listing is final unless a watcher event changed the folder since.
+        let fin = self.announced.remove(dir) && !self.touched.contains(dir);
         self.late_answers.remove(dir);
         let check_answer = self
             .root_answers
@@ -654,7 +663,7 @@ impl Explorer {
         };
         let waiting = match &listed {
             Err(e) => e.kind() == io::ErrorKind::WouldBlock,
-            Ok(_) => checking || (self.is_remote() && late && !announced),
+            Ok(_) => checking || (self.is_remote() && late && !fin),
         };
         if waiting {
             self.pending.insert(dir.to_path_buf());
@@ -1931,9 +1940,11 @@ fn note_event(ex: &mut Explorer, ev: &vr_core::FsEvent) {
             && ex.expanded.contains(parent)
         {
             ex.dirty.insert(parent.to_path_buf());
+            ex.touched.insert(parent.to_path_buf());
         }
         if ex.expanded.contains(p) {
             ex.dirty.insert(p.to_path_buf());
+            ex.touched.insert(p.to_path_buf());
         }
     };
     match ev {
@@ -1983,6 +1994,7 @@ fn note_event(ex: &mut Explorer, ev: &vr_core::FsEvent) {
                 .filter(|e| e.starts_with(dir) || dir.starts_with(e))
                 .cloned()
                 .collect();
+            ex.touched.extend(under.iter().cloned());
             ex.dirty.extend(under);
         }
         FsEvent::Error(_) => {}
@@ -2021,6 +2033,7 @@ pub fn flush(app: &mut App) {
             s.tree.flush_dirty();
         } else {
             s.tree.dirty.clear();
+            s.tree.touched.clear();
         }
     }
     ex.rebuild();
@@ -2028,13 +2041,15 @@ pub fn flush(app: &mut App) {
 }
 
 impl Explorer {
-    /// Re-reads this tree's noted folders, parents first.
+    /// Re-reads this tree's noted folders, parents first; the changes noted for them are
+    /// then read (or the folders wait, pending, for a fresher listing).
     fn flush_dirty(&mut self) {
         let mut dirs: Vec<PathBuf> = self.dirty.drain().collect();
         dirs.sort_by_key(|p| p.components().count());
         for d in dirs {
             self.reload(&d);
         }
+        self.touched.clear();
     }
 }
 
@@ -3957,4 +3972,21 @@ fn report_leftovers(app: &mut App, dir: &Path) {
     );
     app.explorer.reported_leftovers.extend(found);
     app.warn(msg);
+}
+
+#[cfg(test)]
+mod touched_tests {
+    use super::*;
+
+    #[test]
+    fn set_roots_keeps_touched_folders_only_under_the_remaining_roots() {
+        let (a, b) = (PathBuf::from("/ws/a"), PathBuf::from("/ws/b"));
+        let mut ex = Explorer::new(&a, false, false);
+        ex.set_roots(&[(a.clone(), "a".into()), (b.clone(), "b".into())]);
+        ex.touched.insert(a.join("src"));
+        ex.touched.insert(b.join("src"));
+        ex.set_roots(&[(a.clone(), "a".into())]);
+        let left: Vec<&PathBuf> = ex.touched.iter().collect();
+        assert_eq!(left, vec![&a.join("src")]);
+    }
 }
