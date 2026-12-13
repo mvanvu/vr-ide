@@ -560,8 +560,33 @@ fn carries_askpass(pid: &str) -> bool {
 }
 
 /// The child `pid` is the askpass re-exec (SEC-S2-11): this binary by its own file, started with
-/// the askpass socket variable, as ssh starts it.
+/// the askpass socket variable by its parent the ssh master, as ssh starts it. This binary
+/// started by anything else with the variable (vr-ide itself: a reload, a new session) is no
+/// re-exec.
 fn askpass_reexec(pid: &str) -> bool {
+    parent_is_ssh_master(pid) && askpass_image(pid)
+}
+
+/// The parent of process `pid` (`/proc/<pid>/stat`) is the ssh master ([`ssh_master`]).
+fn parent_is_ssh_master(pid: &str) -> bool {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+    let Some(ppid) = stat
+        .rsplit_once(") ")
+        .and_then(|(_, rest)| rest.split(' ').nth(1))
+    else {
+        return false;
+    };
+    let cmd = std::fs::read(format!("/proc/{ppid}/cmdline")).unwrap_or_default();
+    let argv: Vec<String> = cmd
+        .split(|b| *b == 0)
+        .filter(|a| !a.is_empty())
+        .map(|a| String::from_utf8_lossy(a).into_owned())
+        .collect();
+    ssh_master(&argv.join(" "))
+}
+
+/// Process `pid` runs this binary's file and carries the askpass socket variable.
+fn askpass_image(pid: &str) -> bool {
     use std::os::unix::fs::MetadataExt;
     let file = |p: &str| std::fs::metadata(p).map(|m| (m.dev(), m.ino()));
     let same = matches!(
@@ -4869,6 +4894,29 @@ fn remote_guard_alarms_catch_askpass_variables_ssh_files_and_keygen() {
         "{kid:?}"
     );
 
+    // This binary started by vr-ide itself (a reload, a new session) with the askpass socket
+    // variable is no askpass re-exec: ssh, not vr-ide, starts that one.
+    let (self_spawn, _) = alarm(&|_| {
+        *lock(&child) = Some(
+            std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--ignored", "--exact", LINGER_TEST, "--test-threads=1"])
+                .env(LINGER_VAR, "1")
+                .env("VR_IDE_ASKPASS_SOCK", "/x")
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+    });
+    if let Some(mut c) = lock(&child).take() {
+        let _ = c.kill();
+        let _ = c.wait();
+    }
+    assert!(
+        has(&self_spawn, "a child process carried an askpass variable"),
+        "{self_spawn:?}"
+    );
+
     let (hosts, _) = alarm(&|m| {
         use std::io::Write;
         let mut f = std::fs::OpenOptions::new()
@@ -4949,6 +4997,21 @@ fn remote_guard_alarms_catch_askpass_variables_ssh_files_and_keygen() {
             fine.is_empty() && end.is_empty(),
             "{mode}: {fine:?} {end:?}"
         );
+    }
+}
+
+/// The test [`remote_guard_alarms_catch_askpass_variables_ssh_files_and_keygen`] runs in a copy
+/// of this binary it starts, and the variable that makes it wait there.
+const LINGER_TEST: &str = "remote_guard_helper_lingers_as_a_self_spawn";
+const LINGER_VAR: &str = "S2_24_GUARD_LINGER";
+
+/// Not a check: in the process the askpass alarm self-test starts (this binary with
+/// [`LINGER_VAR`] set), waits so that the process is alive when the step's children are read.
+#[test]
+#[ignore = "a helper process of the askpass alarm self-test"]
+fn remote_guard_helper_lingers_as_a_self_spawn() {
+    if std::env::var_os(LINGER_VAR).is_some() {
+        std::thread::sleep(ANSWER);
     }
 }
 
