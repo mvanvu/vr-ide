@@ -1697,9 +1697,9 @@ fn remote_file_new_untitled_on_the_server_is_a_server_document() {
     assert_eq!(snapshot(&fx.local), before);
 }
 
-/// The tab bar and the status flags take each tab's own place: a window of one place looks
-/// as before; with tabs of two places the server tab names its place, and a local tab's
-/// changed-on-disk flag is the disk's, not the server's.
+/// The tab bar and the status flags take each tab's own place: a server file tab always names
+/// its place (A8), alone or beside a local tab, and a local tab's changed-on-disk flag is the
+/// disk's, not the server's.
 #[test]
 fn remote_file_tab_label_and_disk_flag_follow_the_tabs_place() {
     let (mut app, fx) = window(&[("a.txt", b"decoy\n")], &[("a.txt", b"server\n")]);
@@ -1710,8 +1710,8 @@ fn remote_file_tab_label_and_disk_flag_follow_the_tabs_place() {
     let mut buf = ratatui::buffer::Buffer::empty(area);
     crate::ui::tabs::render(&mut buf, area, &app, &theme);
     let one = row(&buf, 0);
-    assert!(one.starts_with(" a.txt "), "{one:?}");
     let target = app.places.ssh(server(&app)).unwrap().target.clone();
+    assert!(one.starts_with(&format!(" {target}: a.txt ")), "{one:?}");
     let l = local_tab(&mut app, &fx.local.join("a.txt"));
     let mut buf = ratatui::buffer::Buffer::empty(area);
     crate::ui::tabs::render(&mut buf, area, &app, &theme);
@@ -1731,6 +1731,45 @@ fn remote_file_tab_label_and_disk_flag_follow_the_tabs_place() {
     let status = row(&buf, 0);
     assert!(status.contains(app.t("status.changed")), "{status:?}");
     assert!(!status.contains(app.t("rlife.flag_changed")), "{status:?}");
+}
+
+/// A8 / AC-7: a file tab of a saved connection's place is tagged with the saved name (never the
+/// typed target or anything the server sent), cut to 16 cells with the `:`.
+#[test]
+fn remote_file_tab_of_a_saved_connection_carries_its_name() {
+    use crate::ssh_conn::model::{AuthKind, ConnId, SavedConnection};
+    let (mut app, fx) = window(&[("a.txt", b"decoy\n")], &[("a.txt", b"server\n")]);
+    let theme = crate::theme::Theme::dark();
+    let area = ratatui::layout::Rect::new(0, 0, 60, 1);
+    open(&mut app, &fx.local.join("a.txt"));
+    assert!(settle(&mut app, 10, |a| a.docs.len() == 1));
+    let id = ConnId([4; 16]);
+    let entry = |name: &str| SavedConnection {
+        id,
+        name: name.into(),
+        host: "devbox".into(),
+        port: 22,
+        user: Some("bob".into()),
+        auth: AuthKind::Default,
+        start_folder: None,
+        has_password: false,
+        has_passphrase: false,
+    };
+    app.ssh.registry.set_entries(vec![entry("web-prod")]);
+    let place = server(&app);
+    app.places.ssh_mut(place).unwrap().conn = Some(id);
+    let drawn = |app: &App| {
+        let mut buf = ratatui::buffer::Buffer::empty(area);
+        crate::ui::tabs::render(&mut buf, area, app, &theme);
+        row(&buf, 0)
+    };
+    let one = drawn(&app);
+    assert!(one.starts_with(" web-prod: a.txt "), "{one:?}");
+    app.ssh
+        .registry
+        .set_entries(vec![entry("customer-portal-eu-west")]);
+    let long = drawn(&app);
+    assert!(long.starts_with(" customer-porta…: a.txt "), "{long:?}");
 }
 
 // ---- quick pass 1 (review_S4 minors) ------------------------------------------------------------

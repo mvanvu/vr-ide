@@ -23,40 +23,36 @@ fn close_style(active: bool, base: Style, theme: &Theme) -> Style {
     }
 }
 
-/// Widest place tag, `:` included (D128): a long ssh target never fills the tab bar.
-const TAG_WIDTH: usize = 16;
+/// Widest place tag, `:` included (D128): a long ssh target never fills the tab bar. Also the
+/// cut of an SSH tab's name in its label and its starting line (S6-b).
+pub(crate) const TAG_WIDTH: usize = 16;
 
-/// The place tag in front of each tab's name, from the tab's own place (never the focused
-/// one): `<target>:` for an SSH place's file, shown only while the open file tabs come from
-/// more than one place (so a window of one place, the old single-place window included, looks
-/// as before); a tab without a tag is then this machine's. The target is the validated ssh
-/// target (SEC-S8), made visible like any shown text and cut to [`TAG_WIDTH`] cells with `…`.
-/// One pass over the tabs.
+/// The place tag in front of each file tab's name, from the tab's own place (never the
+/// focused one): every file of an SSH place carries [`place_tag_text`] (A8, AC-7); a tab
+/// without a tag is this machine's. One pass over the tabs.
 fn place_tags(app: &App) -> Vec<Option<String>> {
-    let places: Vec<Option<vr_core::place::PlaceId>> = (0..app.docs.len())
+    (0..app.docs.len())
         .map(|j| {
             let file_tab = app.views.get(j).is_some_and(|v| v.title.is_none());
-            file_tab.then(|| crate::commands::file::doc_place(app, j))
-        })
-        .collect();
-    let mut file_places = places.iter().flatten();
-    let mixed = file_places
-        .next()
-        .is_some_and(|first| file_places.any(|p| p != first));
-    places
-        .iter()
-        .map(|p| match p {
-            Some(place) if mixed => place_tag_text(app, *place),
-            _ => None,
+            file_tab
+                .then(|| place_tag_text(app, crate::commands::file::doc_place(app, j)))
+                .flatten()
         })
         .collect()
 }
 
 /// The text of the place tag of a file of `place`, shared by the tab bar and the search
-/// panel (each decides when to show it): `<target>:` with the validated ssh target
-/// (SEC-S8) made visible and cut to [`TAG_WIDTH`] cells with `…`; `None` for LOCAL.
+/// panel (each decides when to show it): `<name>:` with the name of the saved connection the
+/// place belongs to, else the validated ssh target (SEC-S8), made visible and cut to
+/// [`TAG_WIDTH`] cells with `…`; `None` for LOCAL.
 pub(crate) fn place_tag_text(app: &App, place: vr_core::place::PlaceId) -> Option<String> {
-    let shown = crate::commands::search::place_target(app, place)?;
+    let target = crate::commands::search::place_target(app, place)?;
+    let saved = app.places.ssh(place).and_then(|s| s.conn).and_then(|c| {
+        let list = crate::ssh_conn::registry::list(app);
+        let view = list.iter().find(|v| v.entry.id == c)?;
+        Some(crate::ui::safe_text::sanitize(&view.entry.name))
+    });
+    let shown = saved.unwrap_or(target);
     Some(format!("{}:", truncate(&shown, TAG_WIDTH - 1)))
 }
 
@@ -135,7 +131,8 @@ fn label<'a>(app: &'a App, i: usize, tag: Option<&str>, theme: &Theme) -> Vec<Sp
 
 /// Editor-strip terminal `k`'s label: ` >_ <name> x `, its saved connection name cut to
 /// [`TAG_WIDTH`] cells (never the remote program's title, SEC-S2-24), ` (n)` for the n-th open
-/// tab of the same connection from the second on, and ` [connection lost]` once it is.
+/// tab of the same connection from the second on, ` [starting]` until its shell shows something
+/// (S6-a) and ` [connection lost]` once it is.
 fn term_label<'a>(app: &'a App, k: usize, active: bool, theme: &Theme) -> Vec<Span<'a>> {
     let tab = &app.terminal.editor[k];
     let base = if active {
@@ -155,6 +152,9 @@ fn term_label<'a>(app: &'a App, k: usize, active: bool, theme: &Theme) -> Vec<Sp
         .count();
     if ordinal > 1 {
         spans.push(Span::styled(format!(" ({ordinal})"), base));
+    }
+    if tab.starting() {
+        spans.push(Span::styled(app.t("ssh_conn.tab_starting"), base));
     }
     if tab.status() == TermStatus::ConnectionLost {
         spans.push(Span::styled(

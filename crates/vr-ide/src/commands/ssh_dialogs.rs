@@ -512,7 +512,7 @@ fn secret_word(lang: Lang, kind: SecretKind) -> &'static str {
 }
 
 /// `user@host` or `host` (saved fields).
-fn target(conn: &SavedConnection) -> String {
+pub(crate) fn target(conn: &SavedConnection) -> String {
     let host = sanitize(&conn.host);
     match &conn.user {
         Some(u) => format!("{}@{host}", sanitize(u)),
@@ -1027,7 +1027,7 @@ pub fn note_text(lang: Lang, note: &Note, conn: &SavedConnection) -> (NoticeLeve
             i18n::tf(
                 lang,
                 "ssh_conn.too_many_tabs",
-                &[("name", &name), ("max", &MAX_OPEN)],
+                &[("name", &name), ("max", &super::terminal::MAX_SSH_TABS)],
             ),
         ),
         Note::NotConnected => (

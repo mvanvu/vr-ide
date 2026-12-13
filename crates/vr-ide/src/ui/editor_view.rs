@@ -246,12 +246,13 @@ fn render_terminal(frame: &mut Frame, area: Rect, app: &mut App, k: usize, theme
     term::fit_slot(app, slot, area);
     term::snapshot_slot(app, slot);
     let close = app.key_hint("file.close");
+    let id = app.terminal.editor[k].id();
     let cursor = super::terminal_view::render_tab_grid(
         frame.buffer_mut(),
         area,
         app.terminal.tab(slot),
-        None,
-        None,
+        term::selection_for(app, id, true),
+        Some((&app.links, crate::links::Pane::Ssh)),
         &close,
         app.lang(),
         theme,

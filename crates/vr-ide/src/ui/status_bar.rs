@@ -176,14 +176,22 @@ fn render_bar(buf: &mut Buffer, area: Rect, app: &App, theme: &Theme) {
     if area.width == 0 {
         return;
     }
-    if crate::commands::terminal::has_focus(app) {
+    // A focused terminal, the SSH tab shown in the editor area included: its status, never
+    // that of the document hidden under it (D-SSH2-36).
+    if crate::commands::terminal::focus_slot(app).is_some() {
         crate::ui::terminal_view::render_status(buf, area, app, theme);
         return;
     }
     let width = usize::from(area.width);
     // Branch, ahead/behind and the parent-repo label (M7-4a); sanitized by `git`.
     let git = crate::git::status_label(app);
-    let Some(doc) = app.active_doc() else {
+    // A terminal shown in the editor area without the focus: the workspace line, never the
+    // document hidden under it (D-SSH2-36).
+    let doc = match crate::commands::terminal::shown_editor(app) {
+        Some(_) => None,
+        None => app.active_doc(),
+    };
+    let Some(doc) = doc else {
         let mut root = if app.workspace.is_empty() {
             format!(" {}", app.t("welcome.no_folder"))
         } else {
