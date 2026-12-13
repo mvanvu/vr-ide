@@ -131,8 +131,7 @@ fn set_down(app: &mut App, id: PlaceId, down: bool) -> bool {
 /// reconnect was refused or stopped for the user, or it was closed): its section shows
 /// the place disconnected, and Enter on its header retries ([`retry_place`]).
 pub(crate) fn link_given_up(state: &LinkState) -> bool {
-    matches!(state, LinkState::Failed(_) | LinkState::Closed)| LinkState::Closed
-    )
+    matches!(state, LinkState::Failed(_) | LinkState::Closed)
 }
 
 /// Applies one link event of SSH place `id` to that place only (plan ssh-ws §2 Drop: only its
@@ -759,6 +758,12 @@ fn end_place(app: &mut App, id: PlaceId, then: Option<super::forget::Uninstall>)
             app.close_doc(i);
         }
     }
+    // The editor-strip terminals of the saved connection the place was close with it.
+    if let Some(conn) = ws.conn {
+        for t in app.terminal.editor_ids(conn) {
+            crate::commands::terminal::close_by_id(app, t);
+        }
+    }
     for i in (0..app.terminal.tabs.len()).rev() {
         if app.terminal.tabs[i].place() == id {
             crate::commands::terminal::close_tab(app, i);
@@ -769,7 +774,11 @@ fn end_place(app: &mut App, id: PlaceId, then: Option<super::forget::Uninstall>)
     }
     crate::commands::explorer::forget_section_watches(app, id);
     app.remote_ui.helper_dirs.retain(|(p, _)| *p != id);
-    super::end_place_then(app, ws, then);
+    // That connection's masters, link and lock end last, after the place's helper.
+    let owned = ws
+        .conn
+        .and_then(|c| crate::ssh_conn::lifecycle::take_owned(app, c, id));
+    super::end_place_then(app, ws, then, owned);
     crate::commands::explorer::sync_places(app);
     crate::git::roots_changed(app);
     app.dirty = true;

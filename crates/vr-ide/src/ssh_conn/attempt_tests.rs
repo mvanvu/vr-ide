@@ -1518,8 +1518,7 @@ fn a_connection_that_came_up_becomes_a_place_and_keeps_its_lock() {
     assert!(!has(&w.rig.log, "end"), "the master stays up");
     assert!(!w.lock_free(), "the lock stays with the live connection");
     let live = w.view().take_live().expect("live");
-    live.master.end(&live.link);
-    drop(live.lock);
+    live.end();
     assert!(w.lock_free());
 }
 
@@ -1670,7 +1669,7 @@ fn a_test_and_a_connect_of_one_id_exclude_each_other() {
     assert_eq!(test_done(&w), Some(&Err((Fail::OtherWindow, in_use))));
     assert_eq!(count(&w.rig.log, "spawn"), 1);
     let live = w.view().take_live().expect("live");
-    live.master.end(&live.link);
+    live.end();
 }
 
 #[test]

@@ -17,6 +17,7 @@ use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
 use crate::app::App;
+use crate::ssh_conn::registry::LiveConn;
 use connect::{Backend, Connected, Link, SshBackend};
 use vr_remote::fs::RemoteFs;
 use vr_remote::remote::Remote;
@@ -306,7 +307,7 @@ fn add_place(
         return;
     };
     if let Some(id) = refill {
-        retire_link(app, id);
+        retire_link(app, id, None);
     }
     let helper_dir = h.reconnect.install_dir.clone();
     let connector = app.remote_ui.backend.connector(&h.link, h.reconnect);
@@ -428,6 +429,9 @@ struct Ending {
     /// The clean-up of a removed connection: the helper is removed over the link once it ended,
     /// before the link closes ([`forget`]).
     uninstall: Option<forget::Uninstall>,
+    /// The masters, link and lock of a saved connection the place was: ended last, after the
+    /// helper and its removal ([`crate::ssh_conn::registry::LiveConn::end`]).
+    owned: Option<LiveConn>,
 }
 
 /// Takes the connection of a live place apart for [`end_later`].
@@ -440,15 +444,17 @@ fn ending_of(live: crate::places::Live) -> Ending {
         watch: None,
         git: None,
         uninstall: None,
+        owned: None,
     }
 }
 
 /// Ends a place's connection on a worker (plan ssh-ws §2 Close), in this order: the supervisor
 /// stops, the helper ends every process of the place (`remote.shutdown`), the watches and git
 /// let go (the session is closed: nothing waits on the server), a forgotten target's helper is
-/// removed over the link (its own deadline; its outcome goes back to [`forget::tick`]), and last
+/// removed over the link (its own deadline; its outcome goes back to [`forget::tick`]), then
 /// the backend closes the link, which sends `ssh -O exit` only to a master vr-ide owns (with the
-/// user's own ControlPath nothing is sent, m1). The helper's end is bounded by
+/// user's own ControlPath nothing is sent, m1); last a saved connection's own masters end, newest
+/// first, and its lock goes. The helper's end is bounded by
 /// [`HELPER_END_WAIT`] (by [`CLOSE_WAIT`] once the window closes), each other server step by
 /// [`CLOSE_WAIT`]; the window's close waits for the worker ([`shutdown`]).
 fn end_later(app: &mut App, end: Ending) {
@@ -463,17 +469,22 @@ fn end_later(app: &mut App, end: Ending) {
             watch,
             git,
             uninstall,
+            owned,
         } = end;
         if let Some(sup) = supervisor {
             bounded(move || sup.stop());
         }
         bounded_helper_end(&window_closing, move || remote.shutdown(true));
         bounded(move || drop((watch, git)));
-        if let (Some(u), Some(link)) = (uninstall, link.as_ref()) {
+        let over = link.as_ref().or(owned.as_ref().map(|o| &o.link));
+        if let (Some(u), Some(link)) = (uninstall, over) {
             let _ = u.done.send(backend.uninstall(link, &u.dir).ok());
         }
         if let Some(link) = link {
             close_now(&backend, link);
+        }
+        if let Some(owned) = owned {
+            owned.end();
         }
         let _ = tx.send(());
     });
@@ -484,11 +495,13 @@ fn end_later(app: &mut App, end: Ending) {
 /// worker ([`end_later`]). With `then` (the clean-up of a removed connection,
 /// [`forget::cleanup`]) the place's helper is removed over its link once the helper ended; a
 /// place without a connection has no link to remove it over: `then` is dropped, which its
-/// receiver reads as "not removed".
+/// receiver reads as "not removed". `owned`: the masters, link and lock of the saved connection
+/// the place was, ended last on that worker.
 pub(crate) fn end_place_then(
     app: &mut App,
     ws: crate::places::SshWorkspace,
     then: Option<forget::Uninstall>,
+    owned: Option<LiveConn>,
 ) {
     let mut ws = ws;
     let watch = ws.watch.take();
@@ -503,6 +516,9 @@ pub(crate) fn end_place_then(
         // No connection: only what it still holds goes, off the UI thread all the same.
         crate::places::SshState::Disconnected { .. } => {
             drop_later((watch, git));
+            if let Some(owned) = owned {
+                end_owned_later(app, owned);
+            }
             return;
         }
     };
@@ -512,9 +528,20 @@ pub(crate) fn end_place_then(
             watch,
             git: Some(git),
             uninstall: then,
+            owned,
             ..end
         },
     );
+}
+
+/// Ends a saved connection's masters and lock on a worker the window's close waits for.
+pub(crate) fn end_owned_later(app: &mut App, owned: LiveConn) {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        owned.end();
+        let _ = tx.send(());
+    });
+    app.remote_ui.closing.push(rx);
 }
 
 /// Drops `held` on a thread of its own (a watch release must not hold the UI thread).
@@ -526,8 +553,9 @@ fn drop_later(held: impl Send + 'static) {
 /// (dropped, needing a login, or back by itself) ends, with its watches (released on the
 /// worker, started again on the new link) and its terminal tabs (a server PTY is never
 /// reattached after a drop, D32; the new connection opens the place's tab again), so one place
-/// never has two connections.
-fn retire_link(app: &mut App, id: crate::places::PlaceId) {
+/// never has two connections. `owned`: the masters, link and lock of the saved connection the place
+/// was, ended last.
+fn retire_link(app: &mut App, id: crate::places::PlaceId, owned: Option<LiveConn>) {
     for i in (0..app.terminal.tabs.len()).rev() {
         if app.terminal.tabs[i].place() == id {
             terminal::close_tab(app, i);
@@ -541,6 +569,9 @@ fn retire_link(app: &mut App, id: crate::places::PlaceId) {
         crate::places::SshState::Disconnected { gave_up: false },
     );
     let crate::places::SshState::Live(live) = state else {
+        if let Some(owned) = owned {
+            end_owned_later(app, owned);
+        }
         return;
     };
     let watch = ws.watch.take();
@@ -548,7 +579,25 @@ fn retire_link(app: &mut App, id: crate::places::PlaceId) {
     ws.watch_failed = false;
     crate::commands::explorer::forget_section_watches(app, id);
     let end = ending_of(*live);
-    end_later(app, Ending { watch, ..end });
+    end_later(
+        app,
+        Ending {
+            watch,
+            owned,
+            ..end
+        },
+    );
+}
+
+/// [`retire_link`] of the place a saved connection became, before a new connect of that
+/// connection takes the place again: its editor-strip terminals close too.
+pub(crate) fn retire_owned(app: &mut App, id: crate::places::PlaceId, owned: LiveConn) {
+    if let Some(conn) = app.places.ssh(id).and_then(|s| s.conn) {
+        for t in app.terminal.editor_ids(conn) {
+            terminal::close_by_id(app, t);
+        }
+    }
+    retire_link(app, id, Some(owned));
 }
 
 /// The window closes with SSH places open (plan ssh-ws §2, SEC-R20, SEC-R24): each place's
@@ -583,7 +632,7 @@ fn end_places(app: &mut App) -> Vec<Link> {
 }
 
 /// Waits for the ends of closed places still on their workers, each at most `each`.
-fn wait_closing(app: &mut App, each: Duration) {
+pub(crate) fn wait_closing(app: &mut App, each: Duration) {
     for rx in std::mem::take(&mut app.remote_ui.closing) {
         let _ = rx.recv_timeout(each);
     }
@@ -602,6 +651,8 @@ pub(crate) fn wait_closed(app: &mut App) {
 pub fn shutdown(app: &mut App) {
     app.remote_ui.leaving = None;
     app.remote_ui.window_closing.store(true, Ordering::Release);
+    // The saved connections end first, each in its order (tabs, helper, masters, lock).
+    crate::ssh_conn::lifecycle::disconnect_all(app);
     wait_closing(app, CLOSE_WAIT * 4);
     let backend = Arc::clone(&app.remote_ui.backend);
     // No reconnect may start while the master closes, and none may outlive the window.

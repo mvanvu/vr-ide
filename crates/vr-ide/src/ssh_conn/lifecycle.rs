@@ -1,1 +1,373 @@
+//! The life of a saved connection after its connect (plan ssh2 "Registry / attempt"):
+//! Disconnect, Remove, the end of every connection when the window closes, and the pass that
+//! shows each connection's link as its state.
+//!
+//! End order of a connection that is up (SEC-S2-10, SEC-S2-22): its terminals close, its place
+//! leaves the window, then on a worker its supervisor stops, its helper ends every process of the
+//! place, a removed connection's helper is removed over its link, its masters end newest first
+//! (`-O exit`, then the process group, then the socket folder) and its lock goes last.
 
+use std::path::PathBuf;
+use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use vr_remote::error::ConnectError;
+use vr_remote::remote::{FailReason, LinkState, LoginStop};
+use vr_remote::ssh::scripts::InstallDir;
+
+use super::model::{
+    AuthKind, Busy, ConnEvent, ConnId, ConnState, Fail, NoticeKind, Rejected, SavedConnection,
+    SecretKind, StoreError, StoreKind, TermId,
+};
+use super::registry::{self, LiveConn};
+use super::store::{SaveError, Store};
+use crate::app::App;
+use crate::places::PlaceId;
+
+/// How long the window's close waits for each connection's end ([`disconnect_all`]): its
+/// supervisor, helper and watches (each bounded by [`crate::remote::CLOSE_WAIT`] once the window
+/// closes) and its masters' own end (`-O exit`, 2 s, SIGTERM, 2 s, SIGKILL).
+const END_ALL_WAIT: Duration = Duration::from_secs(10);
+
+/// How often [`disconnect_all`] looks whether the stopped attempts ended.
+const ATTEMPT_CHECK: Duration = Duration::from_millis(20);
+
+/// The lifecycle's own background work, kept on the registry.
+#[derive(Default)]
+pub struct LifeWork {
+    /// The first pass ran (or runs) for this window.
+    started: bool,
+    /// The first pass's worker: stale socket folders swept, pending secret deletions retried.
+    first: Option<Receiver<()>>,
+    /// Secret deletions of removed connections still on their workers.
+    deletes: Vec<(ConnId, Receiver<Deleted>)>,
+}
+
+impl std::fmt::Debug for LifeWork {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LifeWork")
+            .field("started", &self.started)
+            .field("deletes", &self.deletes.len())
+            .finish_non_exhaustive()
+    }
+}
+
+/// How the secret deletion of a removed connection ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Deleted {
+    Done,
+    /// The secret store could not delete a secret the entry had: it stays on `pending_delete`.
+    Failed,
+}
+
+/// Why a removal did nothing.
+#[derive(Debug)]
+pub enum RemoveError {
+    /// vr-ide has no state folder: there is no store to remove the entry from.
+    NoState,
+    /// The store refused the write; the entry, its secrets and its connection are untouched.
+    Store(SaveError),
+}
+
+/// The masters, link and lock of connection `conn`, which was place `place`, taken out for the
+/// place's end; the connection shows Idle. `None` when that connection is not up as that place.
+pub(crate) fn take_owned(app: &mut App, conn: ConnId, place: PlaceId) -> Option<LiveConn> {
+    let reg = &mut app.ssh.registry;
+    let v = reg.get_mut(&conn)?;
+    if v.live.as_ref().map(|l| l.place) != Some(place) {
+        return None;
+    }
+    let live = v.live.take();
+    v.state = ConnState::Idle;
+    v.tabs.clear();
+    reg.events.push(ConnEvent::State(conn));
+    live
+}
+
+/// The install folder of the connect that made connection `conn` up as place `place` (SEC-R1):
+/// what its removal cleans up on the server.
+pub(crate) fn install_dir(app: &App, conn: ConnId, place: PlaceId) -> Option<InstallDir> {
+    let v = app.ssh.registry.list().iter().find(|v| v.entry.id == conn)?;
+    let live = v.live.as_ref().filter(|l| l.place == place)?;
+    Some(live.install_dir.clone())
+}
+
+/// Disconnect of connection `id`: a running attempt is stopped; a connection that is up ends in
+/// the module's order, its place and its terminals with it, and shows Idle with a notice. The
+/// question about running programs and unsaved documents is asked before this (S8).
+pub fn disconnect(app: &mut App, id: ConnId) {
+    if end_conn(app, id) {
+        let reg = &mut app.ssh.registry;
+        reg.events
+            .push(ConnEvent::Notice(NoticeKind::Disconnected, id));
+    }
+}
+
+/// Ends connection `id` without a notice; `true` when it was up.
+fn end_conn(app: &mut App, id: ConnId) -> bool {
+    let Some(v) = app.ssh.registry.get_mut(&id) else {
+        return false;
+    };
+    if v.has_attempt() {
+        registry::stop(app, id);
+        return false;
+    }
+    let Some(place) = v.live.as_ref().map(|l| l.place) else {
+        return false;
+    };
+    if !crate::remote::lifecycle::disconnect_place_then(app, place, None) {
+        // The place left the window by another way: the connection ends on its own.
+        if let Some(owned) = take_owned(app, id, place) {
+            crate::remote::end_owned_later(app, owned);
+        }
+    }
+    true
+}
+
+/// Remove of connection `id`: the entry leaves the store with its id on `pending_delete` (one
+/// write; a refusal changes nothing else), then a running attempt stops, a connection that is up
+/// ends with the forget clean-up (its helper removed over its own link with the install folder
+/// of its own connect, its recovery copies), the secret held in memory goes, and both secrets are
+/// deleted on a worker (a failure keeps the id pending and says so).
+pub fn remove(app: &mut App, id: ConnId) -> Result<(), RemoveError> {
+    let Some(state_dir) = app.state_dir.clone() else {
+        return Err(RemoveError::NoState);
+    };
+    Store::new(&state_dir)
+        .remove(id, true)
+        .map_err(RemoveError::Store)?;
+    let view = app.ssh.registry.get_mut(&id).map(|v| {
+        let place = v.live.as_ref().map(|l| l.place);
+        (v.entry.clone(), v.has_attempt(), place, v.storing())
+    });
+    let (entry, attempt, place, storing) = match view {
+        Some((e, a, p, s)) => (Some(e), a, p, s),
+        None => (None, false, None, false),
+    };
+    if attempt {
+        registry::stop(app, id);
+    }
+    if let Some(place) = place
+        && !crate::remote::forget::cleanup(app, place)
+        && let Some(owned) = take_owned(app, id, place)
+    {
+        crate::remote::end_owned_later(app, owned);
+    }
+    let reg = &mut app.ssh.registry;
+    if let Some(v) = reg.get_mut(&id) {
+        v.drop_held();
+        v.gone = true;
+    }
+    reg.conns.retain(|v| !(v.gone && !v.has_attempt()));
+    let had = entry.is_some_and(|e| e.has_password || e.has_passphrase);
+    let secrets = reg.secrets.clone();
+    let (tx, rx) = mpsc::channel();
+    let spawned = thread::Builder::new()
+        .name("vr-ide-ssh-remove-secrets".into())
+        .spawn(move || {
+            let store = secrets.get_or_init(super::secret_store::open).clone();
+            let failed = [SecretKind::Password, SecretKind::Passphrase]
+                .into_iter()
+                .filter_map(|kind| store.delete(&id, kind).err())
+                .find(|e| had || *e != StoreError::Absent);
+            let end = match failed {
+                Some(_) => Deleted::Failed,
+                None => {
+                    // Only the Secret Service says a secret is gone for good (see
+                    // `retry_pending_deletes`); a secret on its way in while the entry went
+                    // keeps the id pending for the next start.
+                    if store.kind() == StoreKind::SecretService && !storing {
+                        let _ = Store::new(&state_dir).pending_done(id);
+                    }
+                    Deleted::Done
+                }
+            };
+            let _ = tx.send(end);
+        });
+    if spawned.is_ok() {
+        reg.life.deletes.push((id, rx));
+    }
+    reg.events.push(ConnEvent::Notice(NoticeKind::Removed, id));
+    Ok(())
+}
+
+/// The window closes or reloads: every attempt stops and every connection that is up ends in
+/// the module's order; waits for those ends (each at most [`END_ALL_WAIT`]) and for the stopped
+/// attempts' workers (at most [`crate::remote::CLOSE_WAIT`]), which end their own masters.
+pub fn disconnect_all(app: &mut App) {
+    let ids: Vec<ConnId> = (app.ssh.registry.list().iter())
+        .map(|v| v.entry.id)
+        .collect();
+    for id in ids {
+        end_conn(app, id);
+    }
+    crate::remote::wait_closing(app, END_ALL_WAIT);
+    let end = Instant::now() + crate::remote::CLOSE_WAIT;
+    while app.ssh.registry.list().iter().any(|v| v.has_attempt()) && Instant::now() < end {
+        registry::tick(app, Instant::now());
+        thread::sleep(ATTEMPT_CHECK);
+    }
+}
+
+/// One pass: the first one starts the start-up work on a worker (stale socket folders of
+/// windows that are gone, never this window's or a running one's; pending secret deletions);
+/// secret deletions that ended are told; each connection that is up shows its link's state and
+/// its terminals; removed connections whose attempt ended go.
+pub fn tick(app: &mut App, _now: Instant) {
+    first_pass(app);
+    told_deletes(app);
+    follow_links(app);
+    let reg = &mut app.ssh.registry;
+    reg.conns.retain(|v| !(v.gone && !v.has_attempt()));
+}
+
+fn first_pass(app: &mut App) {
+    let reg = &mut app.ssh.registry;
+    if reg.life.started {
+        return;
+    }
+    reg.life.started = true;
+    let Some(state) = app.state_dir.clone() else {
+        return;
+    };
+    let runtime = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
+    let secrets = reg.secrets.clone();
+    let (tx, rx) = mpsc::channel();
+    let spawned = thread::Builder::new()
+        .name("vr-ide-ssh-start".into())
+        .spawn(move || {
+            vr_remote::ssh::control::sweep_stale(&state, runtime.as_deref());
+            let store = Store::new(&state);
+            let pending = store.load().map(|l| l.pending_delete).unwrap_or_default();
+            if !pending.is_empty() {
+                let keyring = secrets.get_or_init(super::secret_store::open).clone();
+                let left = super::secret_store::retry_pending_deletes(&*keyring, &pending);
+                for id in pending.iter().filter(|id| !left.contains(id)) {
+                    let _ = store.pending_done(*id);
+                }
+            }
+            let _ = tx.send(());
+        });
+    if spawned.is_ok() {
+        reg.life.first = Some(rx);
+    }
+}
+
+/// The first pass's worker ended (tests).
+#[cfg(test)]
+pub(crate) fn wait_first_pass(app: &mut App) {
+    if let Some(rx) = app.ssh.registry.life.first.take() {
+        let _ = rx.recv_timeout(Duration::from_secs(10));
+    }
+}
+
+/// Secret deletions that failed are told once.
+fn told_deletes(app: &mut App) {
+    let reg = &mut app.ssh.registry;
+    let mut i = 0;
+    while i < reg.life.deletes.len() {
+        let end = match reg.life.deletes[i].1.try_recv() {
+            Ok(end) => end,
+            Err(TryRecvError::Empty) => {
+                i += 1;
+                continue;
+            }
+            Err(TryRecvError::Disconnected) => Deleted::Failed,
+        };
+        let (id, _) = reg.life.deletes.remove(i);
+        if end == Deleted::Failed {
+            reg.events
+                .push(ConnEvent::Notice(NoticeKind::SecretNotDeleted, id));
+        }
+    }
+}
+
+/// Each connection that is up shows its place's link state and its terminals; one whose place
+/// left the window without its end (not reached: every place end takes the connection) ends.
+fn follow_links(app: &mut App) {
+    let up: Vec<(ConnId, PlaceId)> = (app.ssh.registry.list().iter())
+        .filter_map(|v| v.live.as_ref().map(|l| (v.entry.id, l.place)))
+        .collect();
+    for (id, place) in up {
+        if app.places.ssh(place).is_none() {
+            if let Some(owned) = take_owned(app, id, place) {
+                crate::remote::end_owned_later(app, owned);
+            }
+            continue;
+        }
+        let link = crate::remote::remote_of(app, place).map(vr_remote::remote::Remote::state);
+        let mut tabs: Vec<TermId> = app.terminal.editor_ids(id);
+        let panel = app.terminal.tabs.iter().filter(|t| t.place() == place);
+        tabs.extend(panel.map(|t| t.id()));
+        let reg = &mut app.ssh.registry;
+        let Some(v) = reg.get_mut(&id) else {
+            continue;
+        };
+        v.tabs = tabs;
+        let (state, stops) = state_of(&v.entry, place, link);
+        if stops {
+            v.automation_stopped = true;
+        }
+        if v.state != state {
+            v.state = state;
+            reg.events.push(ConnEvent::State(id));
+        }
+    }
+}
+
+/// The state connection `entry`, up as place `place`, shows for its link state (`None`: the
+/// place has no link any more), and whether it stops automatic connects (SEC-S2-19).
+fn state_of(entry: &SavedConnection, place: PlaceId, link: Option<LinkState>) -> (ConnState, bool) {
+    let failed = |fail: Fail, details: Option<String>| ConnState::Failed { fail, details };
+    let state = match link {
+        Some(LinkState::Connected) => ConnState::Connected { place },
+        Some(LinkState::Stalled) => ConnState::Busy(Busy::Reconnecting { n: 1 }),
+        Some(LinkState::Reconnecting { n }) => {
+            let n = u8::try_from(n.clamp(1, 3)).unwrap_or(3);
+            ConnState::Busy(Busy::Reconnecting { n })
+        }
+        Some(LinkState::Failed(FailReason::Login(stop))) => {
+            return (failed(login_fail(entry, stop), None), true);
+        }
+        // Details are ssh's own words only (D-SSH2-38).
+        Some(LinkState::Failed(FailReason::Connect(ConnectError::Ssh { tail, .. }))) => {
+            let details = super::attempt::text_details(&tail);
+            failed(Fail::Offline, details)
+        }
+        Some(LinkState::Failed(FailReason::Version { .. } | FailReason::Protocol(_))) => {
+            failed(Fail::ServerNotSupported { detail: None }, None)
+        }
+        Some(LinkState::Failed(
+            FailReason::GaveUp
+            | FailReason::Connect(_)
+            | FailReason::DifferentServer
+            | FailReason::DifferentFolder,
+        ))
+        | Some(LinkState::Closed)
+        | None => failed(Fail::Offline, None),
+    };
+    (state, false)
+}
+
+/// The failure a master restart that needs the user shows.
+fn login_fail(entry: &SavedConnection, stop: LoginStop) -> Fail {
+    match stop {
+        LoginStop::AuthFailed => Fail::Rejected(match entry.auth {
+            AuthKind::Password => Rejected::Password,
+            AuthKind::Key { .. } if entry.has_passphrase => Rejected::Passphrase,
+            AuthKind::Key { .. } | AuthKind::Default => Rejected::Key,
+        }),
+        LoginStop::HostKeyUnknown => Fail::HostKeyUnknown,
+        LoginStop::HostKeyChanged => Fail::HostKeyChanged {
+            hint: super::attempt::changed_key_hint(entry, None),
+        },
+        LoginStop::KeyringLocked => Fail::KeyringLocked,
+        LoginStop::NeedsInput => Fail::NeedsInput { jump: false },
+        LoginStop::Other => Fail::HelperFailed { detail: None },
+    }
+}
+
+#[cfg(test)]
+#[path = "lifecycle_tests.rs"]
+mod tests;
