@@ -16,7 +16,9 @@ use crate::app::{App, Focus};
 use crate::app_tests::{app_with_file, test_app};
 use crate::clipboard::{Clipboard, MemoryClipboard};
 use crate::commands::CmdArgs;
+use crate::commands::terminal as term;
 use crate::commands::terminal::TermTab;
+use crate::ssh_conn::model::{ConnId, TermId};
 
 const WAIT: Duration = Duration::from_secs(10);
 
@@ -2093,4 +2095,246 @@ fn ctrl_shift_c_without_a_selection_says_so_and_copies_nothing() {
         "{:?}",
         app.notices
     );
+}
+
+// ---- editor-strip terminals (D1) ------------------------------------------------------------
+
+const CONN: ConnId = ConnId([1; 16]);
+
+/// A fake editor-strip terminal of [`CONN`] named `name`, opened as an SSH tab opens (full
+/// screen with the keys).
+pub(crate) fn open_ssh(app: &mut App, name: &str, status: TermStatus) -> TermId {
+    // The remote title is never shown for an editor-strip tab (SEC-S2-24).
+    term::open_editor_tab(app, fake_tab("remote-title", status), CONN, name)
+}
+
+/// One open document and one running panel tab (fake), the panel hidden, keys in the editor.
+fn strip_app() -> (tempfile::TempDir, App) {
+    let (d, _, mut app, _) = crate::app_tests::app_with_file("one\n");
+    app.keyboard_enhanced = true;
+    app.terminal.tabs.push(fake_tab("sh", TermStatus::Running));
+    (d, app)
+}
+
+/// Leaves full screen with f11: the SSH tab keeps the keys in the strip.
+fn f11(app: &mut App) {
+    key(app, KeyCode::F(11), KeyModifiers::NONE);
+}
+
+/// The strip row of the last drawn frame.
+fn strip_row(app: &mut App) -> String {
+    let t = draw(app, 80, 24);
+    row_text(&t, app.layout.tabs.y)
+}
+
+/// The failure cases of the panel walks: an editor-strip terminal is not in the panel's tab
+/// bar, its f8 cycle, the quit count, the kept terminals or the session's terminal folders.
+#[test]
+fn an_editor_strip_terminal_is_skipped_by_every_panel_walk() {
+    let (_d, mut app) = strip_app();
+    let quit_before = term::running_message(&app);
+    let folders_before = crate::session::snapshot(&app).terminal.folders.len();
+    open_ssh(&mut app, "web-prod", TermStatus::Running);
+    open_ssh(&mut app, "web-prod", TermStatus::Running);
+    assert_eq!(app.terminal.editor.len(), 2);
+    assert_eq!(app.terminal.tabs.len(), 1);
+    // Panel bar.
+    let bar = crate::ui::terminal_view::tab_bar(&app, 80);
+    assert_eq!(bar.tabs.len(), 1);
+    // Quit count.
+    assert_eq!(app.terminal.running(), 1);
+    assert_eq!(term::running_message(&app), quit_before);
+    // Kept terminals and the session.
+    assert_eq!(crate::session::kept_terminals(&app), [0]);
+    assert_eq!(
+        crate::session::snapshot(&app).terminal.folders.len(),
+        folders_before
+    );
+    // f8 cycle in the panel: one tab, the editor tabs never reached.
+    f11(&mut app);
+    app.terminal.visible = true;
+    app.focus = Focus::Terminal;
+    let shown = app.editor_term;
+    app.run_command("terminal.next", CmdArgs::None);
+    assert_eq!(app.terminal.active, 0);
+    app.run_command("terminal.prev", CmdArgs::None);
+    assert_eq!(app.terminal.active, 0);
+    assert_eq!(app.editor_term, shown);
+}
+
+/// S6-b, S6-c: ` >_ <name> x`, `(2)` for the second tab of a connection, the name cut to 16
+/// cells with `…`; the label, hit and close positions match what is drawn.
+#[test]
+fn strip_labels_hit_and_close_line_up_with_long_names() {
+    let (_d, mut app) = strip_app();
+    open_ssh(&mut app, "customer-portal-production", TermStatus::Running);
+    let second = open_ssh(&mut app, "customer-portal-production", TermStatus::Running);
+    f11(&mut app);
+    assert_eq!(app.editor_term, Some(second));
+    assert_eq!(app.focus, Focus::Editor);
+    let row = strip_row(&mut app);
+    assert!(
+        row.contains(" a.txt x  >_ customer-portal… x  >_ customer-portal… (2) x "),
+        "{row}"
+    );
+    assert!(!row.contains("remote-title"), "{row}");
+    let bar = app.layout.tabs;
+    for i in 1..3 {
+        let x = crate::ui::tabs::close_offset(&app, i, bar.width).expect("x drawn");
+        let t = draw(&mut app, 80, 24);
+        let cell = t.backend().buffer()[(bar.x + x, bar.y)]
+            .symbol()
+            .to_string();
+        assert_eq!(cell, "x", "entry {i}");
+        assert_eq!(
+            crate::ui::tabs::hit_part(&app, x, bar.width),
+            Some(crate::ui::tabs::Part::Close(i))
+        );
+        assert_eq!(
+            crate::ui::tabs::hit_part(&app, x - 1, bar.width),
+            Some(crate::ui::tabs::Part::Label(i))
+        );
+    }
+    // The entry after the last label hits nothing.
+    let (_, start, w) = *crate::ui::tabs::positions(&app, bar.width).last().unwrap();
+    assert_eq!(crate::ui::tabs::hit(&app, start + w, bar.width), None);
+}
+
+/// A lost connection is marked after the name (S6-b).
+#[test]
+fn a_lost_ssh_tab_is_marked_in_the_strip() {
+    let (_d, mut app) = strip_app();
+    open_ssh(&mut app, "web-prod", TermStatus::ConnectionLost);
+    f11(&mut app);
+    let row = strip_row(&mut app);
+    let lost = app.t("remote_term.tab_lost").to_string();
+    assert!(row.contains(&format!(">_ web-prod{lost} x")), "{row}");
+}
+
+/// A click on an SSH tab's label shows its grid in the editor area with the keys; a click on
+/// the document's label gives the document back.
+#[test]
+fn a_strip_click_shows_the_terminal_grid_in_the_editor_area() {
+    let (_d, mut app) = strip_app();
+    open_ssh(&mut app, "web-prod", TermStatus::Running);
+    f11(&mut app);
+    // The document first.
+    app.set_active(0);
+    assert_eq!(app.editor_term, None);
+    let t = draw(&mut app, 80, 24);
+    assert!(!frame_text(&t).contains("$ ls --color"));
+    let bar = app.layout.tabs;
+    let (_, x, _) = crate::ui::tabs::positions(&app, bar.width)[1];
+    click(&mut app, bar.x + x + 2, bar.y);
+    assert_eq!(app.editor_term, Some(app.terminal.editor[0].id()));
+    assert_eq!(app.focus, Focus::Editor);
+    assert!(term::editor_has_keys(&app));
+    let t = draw(&mut app, 80, 24);
+    let area = app.layout.editor;
+    assert!(
+        row_text(&t, area.y)[usize::from(area.x)..].starts_with("$ ls --color"),
+        "{}",
+        frame_text(&t)
+    );
+    // A click in the editor area keeps the terminal and never moves the document's cursor.
+    let head = app.docs[0].buffer.selection().primary().head;
+    click(&mut app, area.x + 3, area.y + 2);
+    assert!(term::editor_has_keys(&app));
+    assert_eq!(app.docs[0].buffer.selection().primary().head, head);
+    // The document's label.
+    let (_, x, _) = crate::ui::tabs::positions(&app, bar.width)[0];
+    click(&mut app, bar.x + x + 2, bar.y);
+    assert_eq!(app.editor_term, None);
+    assert!(!term::editor_has_keys(&app));
+}
+
+/// S6-d: f9 from the editor steps into the SSH tab and gives it the keys; there f9 is the
+/// remote program's, so it stays.
+#[test]
+fn f9_steps_from_a_document_into_an_ssh_tab() {
+    let (_d, mut app) = strip_app();
+    let id = open_ssh(&mut app, "web-prod", TermStatus::Running);
+    f11(&mut app);
+    app.set_active(0);
+    key(&mut app, KeyCode::F(9), KeyModifiers::NONE);
+    assert_eq!(app.editor_term, Some(id));
+    assert!(term::editor_has_keys(&app));
+    key(&mut app, KeyCode::F(9), KeyModifiers::NONE);
+    assert_eq!(app.editor_term, Some(id), "f9 went to the program");
+    // From the explorer f9 steps the strip again: SSH tab → document (wrapping).
+    app.focus = Focus::Explorer;
+    app.explorer.visible = true;
+    key(&mut app, KeyCode::F(9), KeyModifiers::NONE);
+    assert_eq!(app.editor_term, None);
+    assert_eq!(app.active, 0);
+}
+
+/// Typed keys and a paste go to the SSH tab with the keys, never into the document under it;
+/// ctrl+n opens no local shell there.
+#[test]
+fn keys_in_an_ssh_tab_never_reach_the_document_or_open_a_local_shell() {
+    let (_d, mut app) = strip_app();
+    open_ssh(&mut app, "web-prod", TermStatus::Running);
+    f11(&mut app);
+    let text = app.docs[0].buffer.text().to_string();
+    typ(&mut app, "abc\n");
+    app.handle_paste("pasted");
+    assert_eq!(app.docs[0].buffer.text().to_string(), text);
+    key(&mut app, KeyCode::Char('n'), KeyModifiers::CONTROL);
+    assert_eq!(app.terminal.tabs.len(), 1);
+    assert_eq!(app.terminal.editor.len(), 1);
+}
+
+/// ctrl+w in an SSH tab closes that tab only (an exited one at once); the strip shows the
+/// neighbour, then the document.
+#[test]
+fn ctrl_w_in_an_ssh_tab_closes_that_tab_only() {
+    let (_d, mut app) = strip_app();
+    let a = open_ssh(&mut app, "web-prod", TermStatus::Exited(0));
+    let b = open_ssh(&mut app, "web-prod", TermStatus::Exited(0));
+    f11(&mut app);
+    assert_eq!(app.editor_term, Some(b));
+    key(&mut app, KeyCode::Char('w'), KeyModifiers::CONTROL);
+    assert_eq!(app.terminal.editor.len(), 1);
+    assert_eq!(app.editor_term, Some(a));
+    assert_eq!(app.docs.len(), 1);
+    assert_eq!(app.terminal.tabs.len(), 1);
+    key(&mut app, KeyCode::Char('w'), KeyModifiers::CONTROL);
+    assert!(app.terminal.editor.is_empty());
+    assert_eq!(app.editor_term, None);
+    assert_eq!(app.docs.len(), 1);
+}
+
+/// The 'x' of a running SSH tab asks first; Close closes that tab by its id (no pid needed).
+#[test]
+fn the_close_question_of_an_ssh_tab_closes_it_by_id() {
+    let (_d, mut app) = strip_app();
+    open_ssh(&mut app, "web-prod", TermStatus::Running);
+    f11(&mut app);
+    term::close_editor_asking(&mut app, 0);
+    assert!(app.dialog.is_some(), "a running program asks");
+    term::answer_close(&mut app, None);
+    assert!(app.terminal.editor.is_empty());
+    assert_eq!(app.terminal.tabs.len(), 1, "the panel tab stays");
+    assert_eq!(app.editor_term, None);
+}
+
+/// A workspace switch closes each editor-strip terminal once; a later close of the same id
+/// finds nothing. Quitting ends both lists.
+#[test]
+fn close_all_and_shutdown_end_each_editor_strip_terminal_once() {
+    let (_d, mut app) = strip_app();
+    let a = open_ssh(&mut app, "web-prod", TermStatus::Running);
+    open_ssh(&mut app, "db", TermStatus::Running);
+    app.close_sessions();
+    assert!(app.terminal.editor.is_empty() && app.terminal.tabs.is_empty());
+    assert_eq!(app.editor_term, None);
+    assert!(!term::close_by_id(&mut app, a), "already closed");
+    assert!(!app.terminal.full);
+
+    let (_d2, mut app) = strip_app();
+    open_ssh(&mut app, "web-prod", TermStatus::Running);
+    term::shutdown(&mut app);
+    assert!(app.terminal.editor.is_empty() && app.terminal.tabs.is_empty());
+    assert_eq!(app.editor_term, None);
 }

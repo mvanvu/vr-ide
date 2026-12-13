@@ -1,13 +1,16 @@
-//! Tab bar: one tab per open document with the modified marker `●`, `!` when the file
-//! changed on disk under unsaved edits and `(deleted)` when it is gone.
+//! Tab bar (the editor strip): one tab per open document with the modified marker `●`, `!`
+//! when the file changed on disk under unsaved edits and `(deleted)` when it is gone, then one
+//! tab per editor-strip terminal (D1).
 
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::Style;
 use ratatui::text::Span;
 use vr_core::DiskState;
+use vr_term::TermStatus;
 
 use crate::app::App;
+use crate::commands::terminal;
 use crate::theme::Theme;
 
 /// The close button's glyph; it sits two cells before the label's end (`x` + a space).
@@ -80,10 +83,15 @@ pub fn truncate(s: &str, w: usize) -> String {
     out
 }
 
-/// The pieces of tab `i`'s label with their styles; `tag` from [`place_tags`].
+/// The pieces of strip entry `i`'s label with their styles: a document's tab, or after the
+/// documents an editor-strip terminal's (D1); `tag` from [`place_tags`].
 fn label<'a>(app: &'a App, i: usize, tag: Option<&str>, theme: &Theme) -> Vec<Span<'a>> {
+    let current = terminal::strip_current(app);
+    if let Some(k) = terminal::strip_terminal(app, i) {
+        return term_label(app, k, current == Some(i), theme);
+    }
     let doc = &app.docs[i];
-    let base = if i == app.active {
+    let base = if current == Some(i) {
         theme.tab_active
     } else {
         theme.tab_inactive
@@ -119,10 +127,55 @@ fn label<'a>(app: &'a App, i: usize, tag: Option<&str>, theme: &Theme) -> Vec<Sp
     spans.push(Span::styled(" ", base));
     spans.push(Span::styled(
         CLOSE,
-        close_style(i == app.active, base, theme),
+        close_style(current == Some(i), base, theme),
     ));
     spans.push(Span::styled(" ", base));
     spans
+}
+
+/// Editor-strip terminal `k`'s label: ` >_ <name> x `, its saved connection name cut to
+/// [`TAG_WIDTH`] cells (never the remote program's title, SEC-S2-24), ` (n)` for the n-th open
+/// tab of the same connection from the second on, and ` [connection lost]` once it is.
+fn term_label<'a>(app: &'a App, k: usize, active: bool, theme: &Theme) -> Vec<Span<'a>> {
+    let tab = &app.terminal.editor[k];
+    let base = if active {
+        theme.tab_active
+    } else {
+        theme.tab_inactive
+    };
+    let mut spans = vec![
+        Span::styled(" ", base),
+        Span::styled(">_", base.patch(theme.dim)),
+        Span::styled(format!(" {}", truncate(&tab.title(), TAG_WIDTH)), base),
+    ];
+    let conn = tab.conn();
+    let ordinal = app.terminal.editor[..=k]
+        .iter()
+        .filter(|t| t.conn() == conn)
+        .count();
+    if ordinal > 1 {
+        spans.push(Span::styled(format!(" ({ordinal})"), base));
+    }
+    if tab.status() == TermStatus::ConnectionLost {
+        spans.push(Span::styled(
+            app.t("remote_term.tab_lost"),
+            base.patch(theme.tab_warning),
+        ));
+    }
+    spans.push(Span::styled(" ", base));
+    spans.push(Span::styled(CLOSE, close_style(active, base, theme)));
+    spans.push(Span::styled(" ", base));
+    spans
+}
+
+/// Number of strip entries: the documents, then the editor-strip terminals.
+fn entries(app: &App) -> usize {
+    app.docs.len() + app.terminal.editor.len()
+}
+
+/// The place tag of strip entry `i` (terminals have none).
+fn tag_of(tags: &[Option<String>], i: usize) -> Option<&str> {
+    tags.get(i).and_then(Option::as_deref)
 }
 
 fn label_width(app: &App, i: usize, tag: Option<&str>) -> u16 {
@@ -133,14 +186,16 @@ fn label_width(app: &App, i: usize, tag: Option<&str>) -> u16 {
     w.min(usize::from(u16::MAX)) as u16
 }
 
-/// Visible tabs as `(index, x offset, width)`: the leftmost start that keeps the active
-/// tab on screen.
+/// Visible strip entries as `(index, x offset, width)`: the leftmost start that keeps the
+/// entry shown in the editor area on screen.
 pub fn positions(app: &App, width: u16) -> Vec<(usize, u16, u16)> {
     let tags = place_tags(app);
-    let widths: Vec<u16> = (0..app.docs.len())
-        .map(|i| label_width(app, i, tags[i].as_deref()))
+    let widths: Vec<u16> = (0..entries(app))
+        .map(|i| label_width(app, i, tag_of(&tags, i)))
         .collect();
-    let active = app.active.min(widths.len().saturating_sub(1));
+    let active = terminal::strip_current(app)
+        .unwrap_or(0)
+        .min(widths.len().saturating_sub(1));
     let mut first = 0;
     while first < active
         && widths[first..=active]
@@ -178,8 +233,8 @@ pub fn close_offset(app: &App, i: usize, width: u16) -> Option<u16> {
         .into_iter()
         .find(|(j, ..)| *j == i)
         .and_then(|(_, start, w)| {
-            let tag = place_tags(app).swap_remove(i);
-            let full = label_width(app, i, tag.as_deref());
+            let tags = place_tags(app);
+            let full = label_width(app, i, tag_of(&tags, i));
             (w == full).then(|| start + full - 2)
         })
 }
@@ -205,7 +260,7 @@ pub fn render(buf: &mut Buffer, area: Rect, app: &App, theme: &Theme) {
         return;
     }
     buf.set_style(area, theme.tab_bar);
-    if app.docs.is_empty() {
+    if entries(app) == 0 {
         // The folders of the active place (no tab: its own place has nothing to say); the old
         // remote window's LOCAL focus has no folders of its own here and keeps the window's.
         let ws = crate::place_jobs::workspace_of(app, app.active_place()).unwrap_or(&app.workspace);
@@ -217,7 +272,7 @@ pub fn render(buf: &mut Buffer, area: Rect, app: &App, theme: &Theme) {
     for (i, x, w) in positions(app, area.width) {
         let mut cx = area.x + x;
         let end = cx + w;
-        for span in label(app, i, tags[i].as_deref(), theme) {
+        for span in label(app, i, tag_of(&tags, i), theme) {
             if cx >= end {
                 break;
             }

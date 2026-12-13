@@ -797,3 +797,37 @@ fn reload_flag_takes_one_pid_and_stands_alone() {
         assert!(reload::take_flag(&mut os(bad)).is_err(), "{bad:?}");
     }
 }
+
+/// An editor-strip terminal (an SSH tab, D1) is never handed over: the command it runs is not
+/// recorded and the reloaded window gets no tab for it.
+#[test]
+fn reload_never_hands_over_an_editor_strip_terminal() {
+    let mut f = fx();
+    first_terminal(&mut f.app);
+    start_job(&mut f.app, "sleep 30", "sleep", 1);
+    f.app.run_command("terminal.new", CmdArgs::None);
+    wait_idle(&f.app);
+    // The tab running sleep becomes an editor-strip terminal; the idle shell stays in the panel.
+    let tab = f.app.terminal.tabs.remove(0);
+    f.app.terminal.active = 0;
+    let conn = crate::ssh_conn::model::ConnId([1; 16]);
+    crate::commands::terminal::open_editor_tab(&mut f.app, tab, conn, "web-prod");
+    assert_eq!(session::kept_terminals(&f.app), [0]);
+
+    reload::request_with(&mut f.app, Ok(f.exe.clone()));
+    assert!(f.app.quit, "{:?}", texts(&f.app));
+    let plan = f.app.reload.clone().expect("a plan");
+    assert_eq!(
+        (plan.commands, plan.skipped),
+        (0, 0),
+        "sleep is not handed over"
+    );
+    crate::commands::terminal::shutdown(&mut f.app);
+
+    let started = session::start_reload(&f.state, plan.pid);
+    let mut app = bare_app(started.workspace);
+    session::restore(&mut app, started.restore);
+    assert_eq!(app.terminal.tabs.len(), 1, "the panel's shell only");
+    assert!(app.terminal.editor.is_empty());
+    crate::commands::terminal::shutdown(&mut app);
+}
