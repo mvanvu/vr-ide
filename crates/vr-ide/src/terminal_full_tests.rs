@@ -452,6 +452,7 @@ fn snapshot_ssh_editor_strip() {
         let (_d, mut app) = ssh_snap_app(lang, "web-prod", up());
         open_snap_tab(&mut app, "web-prod", prompt_grid(), TermStatus::Running);
         open_snap_tab(&mut app, "web-prod", prompt_grid(), TermStatus::Running);
+        app.explorer.visible = true;
         f11(&mut app);
         let t = draw(&mut app, 80, 24);
         let strip = row_text(&t, app.layout.tabs.y);
