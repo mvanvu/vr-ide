@@ -1,0 +1,28 @@
+---
+source: crates/vr-ide/src/ssh_dialogs_tests.rs
+expression: t.backend()
+---
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"        ┌ web-prod: máy chủ hỏi thêm ──────────────────────────────────┐        "
+"        │ host.example hỏi mã dùng một lần hoặc thông tin khác mà      │        "
+"        │ vr-ide không trả lời. Hãy đăng nhập một lần từ cửa sổ dòng   │        "
+"        │ lệnh (ssh deploy@host.example) để xem nó hỏi gì; kết nối đã  │        "
+"        │ lưu hỗ trợ đăng nhập bằng mật khẩu, tệp khóa và agent.       │        "
+"        │                                                              │        "
+"        │ ssh báo: ssh: connect failed                                 │        "
+"        │                                                              │        "
+"        │ [Đóng]                                                       │        "
+"        └──────────────────────────────────────────────────────────────┘        "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "

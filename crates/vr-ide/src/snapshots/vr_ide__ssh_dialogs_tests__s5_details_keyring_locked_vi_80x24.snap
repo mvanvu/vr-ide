@@ -1,0 +1,28 @@
+---
+source: crates/vr-ide/src/ssh_dialogs_tests.rs
+expression: t.backend()
+---
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                        ┌ web-prod: kho khóa bị khóa ──┐                        "
+"                        │ kho khóa bị khóa             │                        "
+"                        │                              │                        "
+"                        │ ssh báo: ssh: connect failed │                        "
+"                        │                              │                        "
+"                        │ [Đóng]                       │                        "
+"                        └──────────────────────────────┘                        "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
