@@ -30,7 +30,9 @@ use vr_remote::testkit::{self, ServerHandle};
 
 use crate::app::App;
 use crate::commands::dialog::DialogAction;
-use crate::commands::explorer_ssh::{SshRequest, SshRowKind, store_refused_text};
+use crate::commands::explorer_ssh::{
+    SshRequest, SshRowKind, pick_status, status_forms, store_refused_text,
+};
 use crate::commands::ssh_dialogs::{self, Note, SshAsk};
 use crate::commands::ssh_form::{self, BTN_CANCEL, BTN_TEST, HOST, Mode, NAME, PASSWORD, USER};
 use crate::i18n::Lang;
@@ -601,6 +603,17 @@ impl World {
             .collect()
     }
 
+    /// The status line of `web-prod` as the sidebar draws it at 80×24: the longest of its forms
+    /// that fits the sidebar's width (UI spec, longest form first), from the i18n texts.
+    fn status_line(&mut self) -> String {
+        let state = self.state().expect("its row");
+        self.screen();
+        let room = usize::from(self.app.explorer.area.width.saturating_sub(1));
+        let forms = status_forms(self.app.lang(), &state);
+        let (text, _) = pick_status(&forms, 2, room).expect("a status line");
+        text.trim().to_string()
+    }
+
     /// The SSH section's connection rows, by name, in order.
     fn rows(&self) -> Vec<String> {
         let ex = &self.app.explorer;
@@ -987,14 +1000,67 @@ fn s8_save_all_and_discard_end_with_disconnected_from_the_name() {
         let said = w.named(Note::Disconnected, "web-prod");
         assert!(w.notices().contains(&said), "{:?}", w.notices());
         let closed = (w.app).tf("rleave.closed", &[("target", &"web-prod")]);
-        assert!(
-            !w.notices()
-                .iter()
-                .any(|n| n.contains("SSH workspace closed")),
-            "{:?} (not {closed})",
-            w.notices()
-        );
+        assert!(!w.notices().contains(&closed), "{:?}", w.notices());
     }
+}
+
+/// Makes a folder and a file writable again when dropped (a test that made them read-only).
+struct Writable(Vec<PathBuf>);
+
+impl Drop for Writable {
+    fn drop(&mut self) {
+        for p in &self.0 {
+            let _ = std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755));
+        }
+    }
+}
+
+/// F11 / S8: a Save All whose server save is refused (the file and its folder read-only on the
+/// server) disconnects nothing: the connection stays up, the place open, the document modified,
+/// and no `Disconnected from web-prod`. A save refused at once tells its own failure; a save
+/// that waited behind another job of that file (D-SSH2-52's waiting queue) tells
+/// `rleave.not_saved` once it ended.
+#[test]
+fn s8_a_save_all_whose_server_save_fails_keeps_the_connection() {
+    for waits in [false, true] {
+        let mut w = World::new();
+        let place = w.connect();
+        w.edit_a(place);
+        let file = w.folder.join("a.txt");
+        let _writable = Writable(vec![w.folder.clone(), file.clone()]);
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o444)).unwrap();
+        std::fs::set_permissions(&w.folder, std::fs::Permissions::from_mode(0o555)).unwrap();
+        if waits {
+            let at = vr_core::place::At::new(place, file.clone());
+            crate::place_jobs::hold(&mut w.app, vec![at]);
+        }
+        w.menu(SshAction::Disconnect);
+        assert!(matches!(w.ask(), Some(SshAsk::Disconnect { .. })));
+        w.choose(0);
+        let told = if waits {
+            w.app.t("rleave.not_saved").to_string()
+        } else {
+            let name = file.display().to_string();
+            let failed = w.notices().into_iter().find(|n| n.contains(&name));
+            failed.expect("the save's failure told")
+        };
+        w.until("the refused save told", |w| w.notices().contains(&told));
+        w.passes(3);
+        check_still_up(&w, place, &file);
+    }
+}
+
+/// The S8 Save All left everything up: the connection, its place, the unsaved edit.
+fn check_still_up(w: &World, place: PlaceId, file: &Path) {
+    assert_eq!(w.state(), Some(ConnState::Connected { place }));
+    assert!(w.app.places.ssh(place).is_some(), "the place stays open");
+    assert!(
+        w.app.active_doc().is_some_and(|d| d.is_modified()),
+        "the edit is still unsaved"
+    );
+    assert_eq!(std::fs::read_to_string(file).unwrap(), "a\n");
+    let said = w.named(Note::Disconnected, "web-prod");
+    assert!(!w.notices().contains(&said), "{:?}", w.notices());
 }
 
 // ---- F12 Remove ----
@@ -1060,10 +1126,11 @@ fn f12_remove_of_a_disconnected_entry_deletes_its_secrets_and_its_own_copies_onl
 
 /// SEC-S2-10 / D-SSH2-51: a saved prefix never deletes another entry's copies. Another saved
 /// entry with the same prefix (the same server), no prefix saved, or a prefix of another shape
-/// in the file: S7 says the copies are kept, and Remove keeps them.
+/// (a wrong text, a number) in the file: S7 says the copies are kept, and Remove keeps them;
+/// the file and the entry still load.
 #[test]
 fn f12_copies_another_entry_may_own_or_no_valid_prefix_names_are_kept() {
-    for case in ["shared", "none", "bad"] {
+    for case in ["shared", "none", "bad", "number"] {
         let mut w = World::new();
         let prefix = crate::recovery::place_prefix("host.example", &[7; 16]);
         let copy = w.copy(&prefix, "a.txt");
@@ -1079,13 +1146,14 @@ fn f12_copies_another_entry_may_own_or_no_valid_prefix_names_are_kept() {
                 let db = w.store().save(None, &d, Path::new("/home/user")).unwrap();
                 w.store().set_recovery_prefix(db.conn.id, &prefix).unwrap();
             }
-            "bad" => {
+            "bad" | "number" => {
                 let file = w.store().path().to_path_buf();
                 let mut text = std::fs::read_to_string(&file).unwrap();
-                text.push_str(&format!("\n[recovery]\n\"{}\" = \"ssh-\"\n", w.id));
+                let value = if case == "bad" { "\"ssh-\"" } else { "5" };
+                text.push_str(&format!("\n[recovery]\n\"{}\" = {value}\n", w.id));
                 std::fs::write(&file, text).unwrap();
-                assert!(w.store().load().is_ok(), "the file loads");
-                assert!(w.saved_prefix().is_none(), "a bad prefix reads as none");
+                assert!(w.store().load().is_ok(), "{case}: the file loads");
+                assert!(w.saved_prefix().is_none(), "{case}: reads as no prefix");
             }
             _ => {}
         }
@@ -1097,6 +1165,45 @@ fn f12_copies_another_entry_may_own_or_no_valid_prefix_names_are_kept() {
         w.choose(0);
         w.until("removed", |w| w.state().is_none());
         assert!(copy.exists(), "{case}: kept, as S7 said");
+    }
+}
+
+/// SEC-S2-10 / S7: an entry connected in another vr-ide window (that window holds its
+/// connection lock) is not up here, but its place there may use the copies: S7 says they are
+/// kept and Remove keeps them. A lock taken after S7 listed them (the other window connected
+/// meanwhile) keeps them too.
+#[test]
+fn f12_copies_of_an_entry_up_in_another_window_are_kept() {
+    for taken in ["before S7", "after S7"] {
+        let mut w = World::new();
+        let prefix = crate::recovery::place_prefix("host.example", &[7; 16]);
+        let copy = w.copy(&prefix, "a.txt");
+        w.store().set_recovery_prefix(w.id, &prefix).unwrap();
+        w.passes(2);
+        let mut other_window = None;
+        let mut lock = |w: &World| {
+            let held = attempt::lock_id(&w.state, &w.id).unwrap();
+            other_window = Some(held.expect("the lock is free"));
+        };
+        if taken == "before S7" {
+            lock(&w);
+        }
+        w.menu(SshAction::Remove);
+        let kept = w.app.tf("ssh_conn.rm_unmatched", &[("name", &"web-prod")]);
+        if taken == "before S7" {
+            assert!(w.message().contains(&kept), "{taken}: {}", w.message());
+            assert!(!w.message().contains("recovery copy"), "{taken}");
+        } else {
+            assert!(w.message().contains("1 recovery copy"), "{}", w.message());
+            lock(&w);
+        }
+        w.choose(0);
+        w.until("removed", |w| w.state().is_none());
+        assert!(copy.exists(), "{taken}: kept while another window holds it");
+        if taken == "after S7" {
+            assert!(w.notices().contains(&kept), "{:?}", w.notices());
+        }
+        drop(other_window);
     }
 }
 
@@ -1232,6 +1339,11 @@ fn f14_a_locked_keyring_asks_and_esc_shows_keyring_locked() {
         "{:?}",
         w.state()
     );
+    let line = w.status_line();
+    let locked = w.app.t("ssh_conn.row_keyring_locked").to_string();
+    assert!(line.starts_with(&locked), "{line}");
+    let screen = w.screen().join("\n");
+    assert!(screen.contains(&line), "{line} not in\n{screen}");
 }
 
 /// F14: a Stop while S9 asks because the keyring is locked ends as Idle, not as a failure.
@@ -1351,4 +1463,14 @@ fn f15_a_secret_bound_to_another_entry_is_deleted_and_the_row_says_so() {
             details: None
         })
     );
+    let line = w.status_line();
+    let password = w.app.t("ssh_conn.row_secret_password").to_string();
+    let long = (w.app).tf("ssh_conn.row_mismatch", &[("secret", &password)]);
+    let short = w.app.t("ssh_conn.row_mismatch_short").to_string();
+    assert!(
+        line.starts_with(&long) || line.starts_with(&short),
+        "{line}"
+    );
+    let screen = w.screen().join("\n");
+    assert!(screen.contains(&line), "{line} not in\n{screen}");
 }

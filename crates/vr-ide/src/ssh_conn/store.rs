@@ -688,9 +688,29 @@ pub(crate) struct FileData {
     pub(crate) pending_delete: Vec<String>,
     #[serde(default, rename = "connection")]
     pub(crate) connections: Vec<FileEntry>,
-    /// Entry id → recovery prefix of the server it last connected to.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    /// Entry id → recovery prefix of the server it last connected to. A value that is not text
+    /// is left out, as a text of another shape is ([`prefix_ok`]): the file still loads.
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        deserialize_with = "text_values"
+    )]
     pub(crate) recovery: BTreeMap<String, String>,
+}
+
+/// The `[recovery]` table's text values; a value of another type (a number, a table) is
+/// dropped, never a reason to refuse the file.
+fn text_values<'de, D>(d: D) -> Result<BTreeMap<String, String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let table = BTreeMap::<String, toml::Value>::deserialize(d)?;
+    Ok((table.into_iter())
+        .filter_map(|(k, v)| match v {
+            toml::Value::String(s) => Some((k, s)),
+            _ => None,
+        })
+        .collect())
 }
 
 impl Default for FileData {

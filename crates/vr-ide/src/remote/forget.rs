@@ -20,6 +20,8 @@ use vr_remote::ssh::scripts::InstallDir;
 
 use crate::app::App;
 use crate::places::PlaceId;
+use crate::ssh_conn::attempt::IdLock;
+use crate::ssh_conn::model::ConnId;
 use crate::ui::safe_text::sanitize;
 
 use super::lifecycle;
@@ -351,7 +353,8 @@ pub(crate) enum SavedCopies {
     /// These copies are its own: Remove deletes them.
     Delete(Vec<PathBuf>),
     /// SSH copies are there that cannot be told apart from another's (no prefix saved, another
-    /// saved entry with the same prefix, an open place whose server is not known yet): kept.
+    /// saved entry with the same prefix, an open place whose server is not known yet), or the
+    /// entry is up in another vr-ide window (that window holds its connection lock): kept.
     Kept,
     /// An open place on the same server (named) may use them: kept.
     Shared(String),
@@ -361,7 +364,12 @@ pub(crate) enum SavedCopies {
 /// recovery prefix is `prefix`; `others` are the prefixes saved with the other entries. A
 /// prefix of another shape is never matched ([`crate::ssh_conn::store::prefix_ok`]); without a
 /// prefix, the folder's SSH copies are kept.
-pub(crate) fn saved_copies(app: &App, prefix: Option<&str>, others: &[String]) -> SavedCopies {
+pub(crate) fn saved_copies(
+    app: &App,
+    id: ConnId,
+    prefix: Option<&str>,
+    others: &[String],
+) -> SavedCopies {
     let Some(dir) = app.recovery_dir.as_deref() else {
         return SavedCopies::None;
     };
@@ -376,7 +384,22 @@ pub(crate) fn saved_copies(app: &App, prefix: Option<&str>, others: &[String]) -
     if files.is_empty() {
         return SavedCopies::None;
     }
-    saved_holder(app, prefix, others).unwrap_or(SavedCopies::Delete(files))
+    if let Some(holder) = saved_holder(app, prefix, others) {
+        return holder;
+    }
+    match entry_lock(app, &id) {
+        Some(_free) => SavedCopies::Delete(files),
+        None => SavedCopies::Kept,
+    }
+}
+
+/// The connection lock of saved entry `id`, held while its copies are looked at or deleted.
+/// `None` when another vr-ide window holds it (the entry is up or connecting there, so its place
+/// may use the copies; an attempt or test of it in this window counts too) or when it cannot be
+/// taken (no state folder, a lock error): the copies are then kept.
+fn entry_lock(app: &App, id: &ConnId) -> Option<IdLock> {
+    let state = app.state_dir.as_deref()?;
+    crate::ssh_conn::attempt::lock_id(state, id).ok().flatten()
 }
 
 /// Who else may use the copies named with `prefix`: an open place on that server, or (kept
@@ -404,11 +427,12 @@ pub(crate) fn copy_names(files: &[PathBuf]) -> Vec<String> {
 
 /// Deletes the copies `files` S7 listed for removed entry `name`, whose saved recovery prefix
 /// was `prefix`, after the entry left the store (SEC-S2-10 order), checked again now: while
-/// another may use them ([`saved_holder`]; `others`: the prefixes still saved) none goes; else
-/// only listed names still this user's regular copies with that prefix go. Notices say what was
-/// done.
+/// another may use them ([`saved_holder`]; `others`: the prefixes still saved; another window
+/// holding the lock of `id`, [`entry_lock`]) none goes; else only listed names still this user's
+/// regular copies with that prefix go, the lock held meanwhile. Notices say what was done.
 pub(crate) fn delete_saved_copies(
     app: &mut App,
+    id: ConnId,
     name: &str,
     prefix: &str,
     files: &[PathBuf],
@@ -435,6 +459,10 @@ pub(crate) fn delete_saved_copies(
         }
         None => {}
     }
+    let Some(_held) = entry_lock(app, &id) else {
+        let text = app.tf("ssh_conn.rm_unmatched", &[("name", &name)]);
+        return app.info(text);
+    };
     let (deleted, failed) = delete_listed(&dir, prefix, files);
     if deleted > 0 {
         let a: [(&str, &dyn std::fmt::Display); 2] = [("name", &name), ("n", &deleted)];

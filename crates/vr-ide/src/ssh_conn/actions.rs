@@ -763,7 +763,7 @@ fn ask_remove(app: &mut App, id: ConnId) {
     let (mut recovery, mut unmatched, mut shared_with) = (Vec::new(), false, shared_with);
     if connected.is_none() {
         let (prefix, others) = saved_prefixes(app, id);
-        match forget::saved_copies(app, prefix.as_deref(), &others) {
+        match forget::saved_copies(app, id, prefix.as_deref(), &others) {
             forget::SavedCopies::None => {}
             forget::SavedCopies::Kept => unmatched = true,
             forget::SavedCopies::Shared(other) => shared_with = shared_with.or(Some(other)),
@@ -890,7 +890,7 @@ fn remove(app: &mut App, id: ConnId) {
             if let Some((_, prefix, files)) = listed {
                 let others = saved_prefixes(app, id).1;
                 let name = entry.as_ref().map(|e| e.name.clone()).unwrap_or_default();
-                forget::delete_saved_copies(app, &name, &prefix, &files, &others);
+                forget::delete_saved_copies(app, id, &name, &prefix, &files, &others);
             }
             if let Some(e) = entry {
                 let gone = &mut app.ssh.actions.gone;
