@@ -9,6 +9,9 @@
 //! the master registered for that token both at accept and when the request is complete. Anything
 //! else is closed without a reply, so the child exits 1. [`AskpassServer::poll`] never blocks: a
 //! slow client only waits for the next poll.
+//!
+//! An admitted prompt is reported only as its [`PromptClass`] (SEC-S2-16, SEC-S2-17): its text
+//! is matched in place and never kept, shown or logged. [`Grants`] decides what each class gets.
 
 use std::ffi::OsString;
 use std::fmt;
@@ -24,7 +27,9 @@ use rustix::net::{AddressFamily, SocketAddrUnix, SocketFlags, SocketType};
 use vr_remote::ssh::argv::ASKPASS_ENV;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
-use super::model::Secret;
+use super::model::{AuthKind, SavedConnection, Secret, SecretKind};
+use crate::cleanup::log::quote_argv;
+use crate::ui::safe_text::sanitize;
 
 /// The variable that puts a vr-ide process in askpass mode: the socket to ask.
 pub const ENV_SOCK: &str = "VR_IDE_ASKPASS_SOCK";
@@ -122,30 +127,296 @@ pub(crate) fn same_token(a: &Token, b: &Token) -> bool {
     std::hint::black_box(diff) == 0
 }
 
-/// What a client that passed every check asks.
-pub enum Asked {
-    /// ssh's prompt (askpass `argv[1]`), valid UTF-8, unchanged.
-    Text(Zeroizing<String>),
-    /// The client is a different vr-ide build than this window (its version line differs): it
-    /// gets no secret, and the attempt fails with a "restart vr-ide" message.
-    OtherBuild,
+/// The names `ssh -G -N` resolved for a saved connection. ssh builds its prompts from these, so
+/// a prompt is matched against them; nothing in a prompt is ever taken as a name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GHost {
+    /// `user`.
+    pub user: String,
+    /// `hostname`.
+    pub hostname: String,
+    /// `hostkeyalias`, when set.
+    pub host_key_alias: Option<String>,
+    /// `port`.
+    pub port: u16,
 }
 
-impl fmt::Debug for Asked {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Asked::Text(t) => write!(f, "Text({} bytes)", t.len()),
-            Asked::OtherBuild => f.write_str("OtherBuild"),
+impl GHost {
+    /// The host in ssh's password and keyboard-interactive prompts.
+    fn prompt_host(&self) -> &str {
+        self.host_key_alias.as_deref().unwrap_or(&self.hostname)
+    }
+
+    /// The host in ssh's unknown-host-key question: the alias as set, else the hostname, as
+    /// `[hostname]:port` for a port other than 22.
+    fn host_key_name(&self) -> String {
+        match &self.host_key_alias {
+            Some(alias) => alias.clone(),
+            None if self.port == 22 => self.hostname.clone(),
+            None => format!("[{}]:{}", self.hostname, self.port),
         }
     }
+}
+
+/// What a prompt asks, decided by [`classify`]. The prompt's text is not kept.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PromptClass {
+    /// ssh's password prompt, or the keyboard-interactive `Password:` prompt, for the
+    /// connection's own user and host.
+    Password,
+    /// ssh's passphrase prompt for the connection's own identity file.
+    Passphrase,
+    /// ssh's unknown-host-key question for the connection's own host, with the key's type
+    /// (`ED25519`) and SHA256 fingerprint as parsed from it.
+    HostKey {
+        key_type: String,
+        fingerprint: String,
+    },
+    /// Anything else: vr-ide refuses it.
+    Other,
+    /// The client is a different vr-ide build than this window (its version line differs): it
+    /// gets no answer, and the attempt fails with a "restart vr-ide" message.
+    OtherBuild,
 }
 
 /// One question from the master of a registered attempt, with the way to answer it.
 #[derive(Debug)]
 pub struct Prompt {
     pub attempt: u64,
-    pub asked: Asked,
+    pub class: PromptClass,
     pub reply: Replier,
+}
+
+const HOST_KEY_LAST: &str = "Are you sure you want to continue connecting (yes/no/[fingerprint])? ";
+const HOST_KEY_DNS_MATCH: &str = "Matching host key fingerprint found in DNS.";
+const HOST_KEY_NO_OTHER_NAMES: &str = "This key is not known by any other names.";
+const HOST_KEY_OTHER_NAMES: &str = "This host key is known by the following other names/addresses:";
+const KEY_TYPE_MAX: usize = 32;
+/// ssh prints at most this many bytes of the identity path in its passphrase prompt (`%.100s`).
+const PASSPHRASE_PATH_MAX: usize = 100;
+const SHA256_LEN: usize = 43;
+
+/// The class of ssh's askpass prompt for the attempt on `entry`, whose names ssh resolved to
+/// `g_host`. Only the exact forms OpenSSH prints are recognized, with no trimming: the password
+/// prompt `<user>@<host>'s password: `, keyboard-interactive `(<user>@<host>) Password: `, the
+/// passphrase prompt for the entry's absolute identity path (cut to 100 bytes as ssh cuts it), and
+/// the unknown-host-key question naming the entry's host and port. Everything else is
+/// [`PromptClass::Other`].
+pub fn classify(prompt: &str, entry: &SavedConnection, g_host: &GHost) -> PromptClass {
+    let (user, host) = (g_host.user.as_str(), g_host.prompt_host());
+    let names_ok =
+        !user.is_empty() && !host.is_empty() && entry.user.as_deref().is_none_or(|u| u == user);
+    if names_ok
+        && (prompt == format!("{user}@{host}'s password: ")
+            || prompt == format!("({user}@{host}) Password: "))
+    {
+        return PromptClass::Password;
+    }
+    if let AuthKind::Key { identity } = &entry.auth
+        && identity.is_absolute()
+        && let Some(path) = identity.to_str()
+        && prompt.as_bytes() == passphrase_prompt(path)
+    {
+        return PromptClass::Passphrase;
+    }
+    host_key_question(prompt, entry, g_host).unwrap_or(PromptClass::Other)
+}
+
+/// ssh's passphrase prompt for `path`, built as ssh's `"Enter passphrase for key '%.100s': "`
+/// builds it: the path cut to its first [`PASSPHRASE_PATH_MAX`] bytes. A cut inside a multibyte
+/// character gives bytes that are not UTF-8, which no prompt text equals.
+fn passphrase_prompt(path: &str) -> Vec<u8> {
+    let cut = &path.as_bytes()[..path.len().min(PASSPHRASE_PATH_MAX)];
+    [&b"Enter passphrase for key '"[..], cut, b"': "].concat()
+}
+
+/// The unknown-host-key question, in this order and nothing else:
+/// `The authenticity of host '<host> (<address>)' can't be established.`,
+/// `<TYPE> key fingerprint is SHA256:<43 characters>.`, at most one
+/// `Matching host key fingerprint found in DNS.`, then either
+/// `This key is not known by any other names.` or the other-names heading followed by one or
+/// more lines indented by four spaces (or neither), and the closing question.
+fn host_key_question(prompt: &str, entry: &SavedConnection, g_host: &GHost) -> Option<PromptClass> {
+    if g_host.port != entry.port || g_host.hostname.is_empty() {
+        return None;
+    }
+    let mut lines = prompt.split('\n');
+    let quoted = lines
+        .next()?
+        .strip_prefix("The authenticity of host '")?
+        .strip_suffix("' can't be established.")?;
+    let address = quoted
+        .strip_prefix(g_host.host_key_name().as_str())?
+        .strip_prefix(" (")?
+        .strip_suffix(')')?;
+    if !is_host_address(address) {
+        return None;
+    }
+    let (key_type, fingerprint) = fingerprint_line(lines.next()?)?;
+    let mut rest: Vec<&str> = lines.collect();
+    if rest.pop()? != HOST_KEY_LAST {
+        return None;
+    }
+    let mut at = usize::from(rest.first() == Some(&HOST_KEY_DNS_MATCH));
+    match rest.get(at).copied() {
+        None => {}
+        Some(HOST_KEY_NO_OTHER_NAMES) => at += 1,
+        Some(HOST_KEY_OTHER_NAMES) => {
+            let names = rest[at + 1..]
+                .iter()
+                .take_while(|l| is_other_name(l))
+                .count();
+            if names == 0 {
+                return None;
+            }
+            at += 1 + names;
+        }
+        Some(_) => return None,
+    }
+    (at == rest.len()).then_some(PromptClass::HostKey {
+        key_type: key_type.to_owned(),
+        fingerprint: fingerprint.to_owned(),
+    })
+}
+
+/// `<TYPE> key fingerprint is SHA256:<43 base64 characters>.` with nothing before or after.
+fn fingerprint_line(line: &str) -> Option<(&str, &str)> {
+    let (key_type, rest) = line.split_once(" key fingerprint is ")?;
+    let type_ok = !key_type.is_empty()
+        && key_type.len() <= KEY_TYPE_MAX
+        && key_type
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'-');
+    let fingerprint = rest.strip_suffix('.')?;
+    let body = fingerprint.strip_prefix("SHA256:")?;
+    let body_ok = body.len() == SHA256_LEN
+        && body
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/');
+    (type_ok && body_ok).then_some((key_type, fingerprint))
+}
+
+/// The address part of the host line: ssh's text for a proxied connection, or an IPv4/IPv6
+/// address (with an optional `%scope`), bare or as `[address]:port`.
+fn is_host_address(text: &str) -> bool {
+    text == "<no hostip for proxy command>"
+        || (!text.is_empty()
+            && text.len() <= 64
+            && text
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b".:%[]-_".contains(&b)))
+}
+
+/// A line of the other-names list: four spaces, then text without control characters.
+fn is_other_name(line: &str) -> bool {
+    line.strip_prefix("    ")
+        .is_some_and(|l| !l.trim().is_empty() && !l.chars().any(char::is_control))
+}
+
+/// What an attempt does with a classified prompt ([`Grants::decide`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Decision {
+    /// Answer with the connection's stored or typed secret of this kind.
+    Secret(SecretKind),
+    /// Show the unknown-host-key dialog (host and port from the saved entry); accept answers
+    /// with [`Replier::confirm`].
+    AskHostKey {
+        key_type: String,
+        fingerprint: String,
+    },
+    /// Answer with [`Replier::refuse`].
+    Refuse(Refusal),
+}
+
+/// Why [`Grants::decide`] refused a prompt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refusal {
+    /// Not a prompt vr-ide answers ([`PromptClass::Other`]).
+    NotAsked,
+    /// A different vr-ide build asked ([`PromptClass::OtherBuild`]).
+    OtherBuild,
+    /// The connection lets ssh choose how to log in: it never gets a secret.
+    DefaultAuth,
+    /// A password prompt on a key connection, or a passphrase prompt on a password connection.
+    WrongSecret,
+    /// The attempt already had a secret prompt.
+    SecondSecret,
+    /// A host-key question in an attempt the user did not start (automatic reconnect).
+    HostKeyNotUserStarted,
+    /// A host-key question after a secret prompt of the same attempt.
+    HostKeyAfterSecret,
+    /// The attempt already asked about the host key.
+    SecondHostKey,
+}
+
+/// The grant policy of one connect attempt (SEC-S2-16, SEC-S2-17, SEC-S2-19): at most one
+/// secret prompt is answered, only with the secret of the connection's own kind, never for a
+/// connection on ssh's own choice; the host-key question only in an attempt the user started,
+/// once, and before any secret prompt.
+#[derive(Debug)]
+pub struct Grants {
+    /// The secret the connection's login uses; `None` for ssh's own choice.
+    secret: Option<SecretKind>,
+    user_started: bool,
+    secret_asked: bool,
+    host_key_asked: bool,
+}
+
+impl Grants {
+    /// A new attempt on a connection that logs in with `auth`; `user_started` for Connect,
+    /// Test connection and Retry, false for automatic reconnects.
+    pub fn new(auth: &AuthKind, user_started: bool) -> Grants {
+        Grants {
+            secret: match auth {
+                AuthKind::Default => None,
+                AuthKind::Password => Some(SecretKind::Password),
+                AuthKind::Key { .. } => Some(SecretKind::Passphrase),
+            },
+            user_started,
+            secret_asked: false,
+            host_key_asked: false,
+        }
+    }
+
+    /// What to do with the next prompt of the attempt. A secret prompt counts as asked even
+    /// when it is refused, so a second one is always refused.
+    pub fn decide(&mut self, class: &PromptClass) -> Decision {
+        match class {
+            PromptClass::Password | PromptClass::Passphrase => {
+                let asked = if *class == PromptClass::Password {
+                    SecretKind::Password
+                } else {
+                    SecretKind::Passphrase
+                };
+                let first = !std::mem::replace(&mut self.secret_asked, true);
+                match self.secret {
+                    None => Decision::Refuse(Refusal::DefaultAuth),
+                    Some(_) if !first => Decision::Refuse(Refusal::SecondSecret),
+                    Some(own) if own != asked => Decision::Refuse(Refusal::WrongSecret),
+                    Some(own) => Decision::Secret(own),
+                }
+            }
+            PromptClass::HostKey {
+                key_type,
+                fingerprint,
+            } => {
+                if !self.user_started {
+                    Decision::Refuse(Refusal::HostKeyNotUserStarted)
+                } else if self.secret_asked {
+                    Decision::Refuse(Refusal::HostKeyAfterSecret)
+                } else if std::mem::replace(&mut self.host_key_asked, true) {
+                    Decision::Refuse(Refusal::SecondHostKey)
+                } else {
+                    Decision::AskHostKey {
+                        key_type: key_type.clone(),
+                        fingerprint: fingerprint.clone(),
+                    }
+                }
+            }
+            PromptClass::Other => Decision::Refuse(Refusal::NotAsked),
+            PromptClass::OtherBuild => Decision::Refuse(Refusal::OtherBuild),
+        }
+    }
 }
 
 /// The answer channel of one [`Prompt`]: each method answers once and closes. Dropping it
@@ -194,6 +465,8 @@ struct Registration {
     token: Token,
     master_pid: i32,
     attempt: u64,
+    entry: SavedConnection,
+    g_host: GHost,
 }
 
 struct Client {
@@ -354,13 +627,23 @@ impl AskpassServer {
     }
 
     /// Allows prompts that carry `token` from a direct child of `master_pid`, reported as
-    /// `attempt`. Registering the same token again replaces its entry.
-    pub fn register(&mut self, token: &Token, master_pid: i32, attempt: u64) {
+    /// `attempt` and classified against `entry` and its `ssh -G -N` names `g_host`.
+    /// Registering the same token again replaces its entry.
+    pub fn register(
+        &mut self,
+        token: &Token,
+        master_pid: i32,
+        attempt: u64,
+        entry: &SavedConnection,
+        g_host: &GHost,
+    ) {
         self.unregister(token);
         self.registrations.push(Registration {
             token: token.clone(),
             master_pid,
             attempt,
+            entry: entry.clone(),
+            g_host: g_host.clone(),
         });
     }
 
@@ -387,10 +670,10 @@ impl AskpassServer {
                 ReadState::Pending | ReadState::Refuse => drop(self.clients.swap_remove(i)),
                 ReadState::Done => {
                     let client = self.clients.swap_remove(i);
-                    if let Some((attempt, asked)) = self.admit(&client) {
+                    if let Some((attempt, class)) = self.admit(&client) {
                         prompts.push(Prompt {
                             attempt,
-                            asked,
+                            class,
                             reply: Replier {
                                 stream: client.stream,
                             },
@@ -439,8 +722,9 @@ impl AskpassServer {
         }
     }
 
-    /// The attempt and question of a complete request, or `None` to close it without a reply.
-    fn admit(&self, client: &Client) -> Option<(u64, Asked)> {
+    /// The attempt and the class of a complete request, or `None` to close it without a reply.
+    /// The prompt is classified in place in the client's zeroized buffer and not copied.
+    fn admit(&self, client: &Client) -> Option<(u64, PromptClass)> {
         let (version, rest) = split_line(&client.buf)?;
         let (token, prompt) = split_line(rest)?;
         let token = Token::from_hex(token)?;
@@ -460,10 +744,10 @@ impl AskpassServer {
             return None;
         }
         if version != WIRE_VERSION.as_bytes() {
-            return Some((reg.attempt, Asked::OtherBuild));
+            return Some((reg.attempt, PromptClass::OtherBuild));
         }
         let text = std::str::from_utf8(prompt).ok()?;
-        Some((reg.attempt, Asked::Text(Zeroizing::new(text.to_owned()))))
+        Some((reg.attempt, classify(text, &reg.entry, &reg.g_host)))
     }
 }
 
@@ -569,18 +853,29 @@ pub struct ExeRefused {
     pub problem: ExeProblem,
 }
 
+/// The path through [`sanitize`]; in the chmod hint also quoted for a shell first, so no
+/// control or direction character reaches the screen or a pasted command.
 impl fmt::Display for ExeRefused {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let p = self.path.display();
+        let p = sanitize(&self.path.to_string_lossy());
+        let quoted = || sanitize(&quote_argv(&[self.path.as_os_str().to_owned()]));
         match self.problem {
             ExeProblem::NotAFile => write!(f, "{p} is not a regular file"),
             ExeProblem::NotAFolder => write!(f, "{p} is not a folder"),
             ExeProblem::OtherOwner => write!(f, "{p} belongs to another account"),
             ExeProblem::GroupWritable => {
-                write!(f, "{p} is writable by its group; run `chmod g-w {p}`")
+                write!(
+                    f,
+                    "{p} is writable by its group; run `chmod g-w {}`",
+                    quoted()
+                )
             }
             ExeProblem::OtherWritable => {
-                write!(f, "{p} is writable by every account; run `chmod go-w {p}`")
+                write!(
+                    f,
+                    "{p} is writable by every account; run `chmod go-w {}`",
+                    quoted()
+                )
             }
         }
     }
