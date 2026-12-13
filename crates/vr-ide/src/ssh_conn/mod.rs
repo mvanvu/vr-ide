@@ -18,7 +18,10 @@ use crate::app::App;
 
 /// The window's saved-connection state (filled by the registry and attempt modules).
 #[derive(Debug, Default)]
-pub struct Ssh {}
+pub struct Ssh {
+    /// The add / edit connection form and its requests to the owner (UI spec S3).
+    pub form: crate::commands::ssh_form::FormState,
+}
 
 /// One pass of the background loop for saved connections.
 pub fn tick(_app: &mut App, _now: Instant) {}
