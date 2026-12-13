@@ -277,16 +277,11 @@ pub(crate) struct NewSsh {
     pub link: Option<crate::remote::connect::Link>,
     pub life: Option<crate::remote::lifecycle::Life>,
     pub folders: Vec<PathBuf>,
-}
-
-impl NewSsh {
-    /// Whether the place gets a server tab in the terminal panel when it comes up: not a saved
-    /// connection's place (a reconnect life without a link of its own: the registry keeps the
-    /// link), whose terminal is its SSH tab in the editor strip, opened by the connection's
-    /// owner once the registry shows it connected (`ssh_conn::actions`, AC-8).
-    fn panel_tab(&self) -> bool {
-        self.link.is_some() || self.life.is_none()
-    }
+    /// Whether the place gets a server tab in the terminal panel when it comes up, set by each
+    /// constructor. Never for a saved connection's place: its terminal is its SSH tab in the
+    /// editor strip, opened by the connection's owner once the registry shows it connected
+    /// (`ssh_conn::actions`, AC-8, SEC-S2-25).
+    pub panel_tab: bool,
 }
 
 impl App {
@@ -309,7 +304,7 @@ impl App {
         };
         let info = new.remote.info();
         let (host, install_id) = (info.host.clone(), info.install_id);
-        let panel_tab = new.panel_tab();
+        let panel_tab = new.panel_tab;
         // The place goes in before it takes the connection, so a refusal hands it back.
         let mut ws = SshWorkspace::new(
             id,
@@ -345,7 +340,8 @@ impl App {
     /// place takes the connection, `new.folders` as its folders and `missing` as the saved
     /// folders the server does not have (shown `name (missing)`, never created); its open
     /// server tabs are watched again, and a server tab starts in the first folder
-    /// (the server home when none opened). `Err`: the place is gone, live again or on another
+    /// (the server home when none opened; not for a saved connection's place, see
+    /// [`NewSsh::panel_tab`]). `Err`: the place is gone, live again or on another
     /// target, or the file system was refused; nothing changed and the connection comes back
     /// whole for the caller to end.
     pub(crate) fn refill_ssh(
@@ -359,7 +355,7 @@ impl App {
         };
         let info = new.remote.info();
         let (host, install_id) = (info.host.clone(), info.install_id);
-        let panel_tab = new.panel_tab();
+        let panel_tab = new.panel_tab;
         let Some(ws) = self
             .places
             .ssh_mut(id)
@@ -448,6 +444,7 @@ impl App {
             link: None,
             life: None,
             folders,
+            panel_tab: true,
         };
         self.add_ssh(new).ok()
     }
@@ -574,5 +571,45 @@ mod tests {
             .unwrap_or_default();
         assert_eq!(why, "SSH place ids used up");
         assert_eq!(p.reserved.len(), 1, "only the id handed out is reserved");
+    }
+
+    /// A place's panel server tab follows the constructor's `panel_tab` alone: a place without
+    /// a link or a supervisor opens none unless its constructor asks for one (SEC-S2-25).
+    #[test]
+    fn places_panel_tab_is_the_constructors_choice() {
+        let install = tempfile::tempdir().unwrap();
+        let (local, folder) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (mut app, _clip) = crate::app_tests::test_app(local.path());
+        let mut handles = Vec::new();
+        let mut new = |target: &str, panel_tab: bool| {
+            let (remote, handle) = vr_remote::testkit::remote(install.path());
+            handles.push(handle);
+            let server = RemoteFs::new(remote.clone());
+            let root = server.open_root(folder.path()).expect("the folder opens");
+            NewSsh {
+                target: target.to_string(),
+                remote,
+                server,
+                link: None,
+                life: None,
+                folders: vec![root],
+                panel_tab,
+            }
+        };
+
+        let quiet = app.add_ssh(new("web-prod", false)).ok().expect("a place");
+        assert!(app.places.ssh(quiet).is_some_and(|s| s.is_live()));
+        assert!(app.terminal.tabs.is_empty(), "no panel server shell");
+
+        let asked = app
+            .add_ssh(new("user@host.example", true))
+            .ok()
+            .expect("a place");
+        let places: Vec<PlaceId> = app.terminal.tabs.iter().map(|t| t.place()).collect();
+        assert_eq!(
+            places,
+            vec![asked],
+            "one panel server tab, of the place that asked"
+        );
     }
 }
