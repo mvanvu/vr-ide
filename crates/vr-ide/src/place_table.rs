@@ -35,7 +35,7 @@ pub const DISK_CLEANUP: Where = LocalOnly("Disk Cleanup");
 pub const COMMANDS: &[(&str, Where)] = &[
     ("app.quit", Any),
     ("app.palette", Any),
-    // D116: restarts the local vr-ide; a remote window comes back as its session restore does.
+    // D116: restarts the local vr-ide.
     ("ide.reload", Any),
     ("file.save", Placed),
     ("file.save_as", Placed),

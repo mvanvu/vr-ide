@@ -536,7 +536,7 @@ fn reload_of_a_plain_window_restores_its_roots_and_ignores_an_unknown_table() {
 }
 
 #[test]
-fn reload_of_a_remote_window_lists_its_workspace_to_reconnect() {
+fn reload_of_an_old_remote_section_restores_no_place() {
     let f = fx();
     let s = Session {
         reload: Some(ReloadSection::default()),

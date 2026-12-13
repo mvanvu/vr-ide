@@ -65,10 +65,7 @@ the terminal is recorded (`npm run dev`, `make`, `cargo watch` with their childr
 pipeline, a redirect, a background job or an interactive shell.
 The new vr-ide (a window started as the desktop launcher starts it, or the terminal UI in the same
 terminal) reopens the folders, files, layout and terminals, types each recorded command into its terminal (the folder it was typed in) and
-says so: "Reloaded: 2 terminals re-ran their command; 1 command not run again (…)". Each SSH place
-comes back as session restore brings it back: a disconnected `SSH: <target>` section with its saved
-server folders, connected only when you press Enter on its header (see "Session restore" in
-[remote.md](remote.md)).
+says so: "Reloaded: 2 terminals re-ran their command; 1 command not run again (…)".
 `/reload-file` (palette: Reload File from Disk) reads the active file from disk again.
 
 `/theme` changes the theme for this session; set `theme` in `settings.toml` to keep it.

@@ -356,7 +356,7 @@ pub struct Opened {
     missing: Vec<(PathBuf, String)>,
 }
 
-/// Reconnects SSH place `id`, which has no connection (restored from a session) or whose link
+/// Reconnects SSH place `id`, which has no connection (not yet connected) or whose link
 /// cannot come back ([`lifecycle::reconnect_place`] decides): a new connect to its target with
 /// its folders (those found missing before too), the visible login first; when it finishes the
 /// same place takes the connection (plan ssh-ws §2 Restore, D118-4). `false`: nothing started
