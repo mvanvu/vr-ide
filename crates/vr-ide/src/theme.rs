@@ -961,6 +961,31 @@ mod tests {
         }
     }
 
+    #[test]
+    fn explorer_ssh_section_colours_read_on_the_explorer_background() {
+        // State glyphs and status lines of the SSH section (`ok`, `warning`, `error`) are text on
+        // the explorer background; the cursor row drops the glyph colour, so only `bg` counts.
+        for depth in BOTH {
+            for t in [Theme::dracula_with(depth), Theme::synthwave_with(depth)] {
+                let bg = t.text.bg.unwrap();
+                for (name, s, floor) in [
+                    ("ok", t.ok, 4.5),
+                    ("warning", t.warning, 4.5),
+                    ("error", t.error, 4.5),
+                    ("dim", t.dim, 3.0),
+                    ("text", t.text, 4.5),
+                ] {
+                    let f = s.fg.unwrap();
+                    assert!(
+                        ratio(f, bg) >= floor,
+                        "{depth:?} {name} on the explorer: {:.2}",
+                        ratio(f, bg)
+                    );
+                }
+            }
+        }
+    }
+
     /// Standard xterm RGB of a terminal-defined colour; indexed colours use the xterm-256 table.
     fn xterm_rgb(c: Color) -> (u8, u8, u8) {
         match c {

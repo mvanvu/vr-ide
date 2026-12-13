@@ -1552,7 +1552,10 @@ fn a_server_without_a_helper_build_fails_as_not_supported_and_ends_everything() 
         w.state()
     );
     assert!(
-        w.status_line().contains("server not supported"),
+        w.status_line().contains(crate::i18n::t(
+            crate::i18n::Lang::En,
+            "ssh_conn.row_unsupported"
+        )),
         "{}",
         w.status_line()
     );
