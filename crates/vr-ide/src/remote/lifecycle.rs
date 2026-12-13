@@ -1,6 +1,6 @@
 //! The life of each SSH place after its connect (plan ssh-ws §2): its link's events become
-//! notices named by that place's target and file re-checks of that place; a link that needs a
-//! new login leaves the place offline in its section. The status row segment shows the active
+//! notices named by that place's target and file re-checks of that place; a link whose
+//! reconnects gave up leaves the place offline in its section. The status row segment shows the active
 //! place's link state. The close of one place (its section's x) asks once when something of it
 //! is still open, then ends only that place: its editors and terminals, its supervisor, its
 //! helper and, when vr-ide owns it, its ssh master.
@@ -128,13 +128,10 @@ fn set_down(app: &mut App, id: PlaceId, down: bool) -> bool {
 }
 
 /// Whether a link in `state` will not come back without the user (its supervisor gave up, the
-/// reconnect was refused, the server needs a new login, or it was closed): its section shows
+/// reconnect was refused or stopped for the user, or it was closed): its section shows
 /// the place disconnected, and Enter on its header retries ([`retry_place`]).
 pub(crate) fn link_given_up(state: &LinkState) -> bool {
-    matches!(
-        state,
-        LinkState::Failed(_) | LinkState::LoginNeeded | LinkState::Closed
-    )
+    matches!(state, LinkState::Failed(_) | LinkState::Closed)
 }
 
 /// Applies one link event of SSH place `id` to that place only (plan ssh-ws §2 Drop: only its
@@ -151,14 +148,6 @@ pub(crate) fn apply(app: &mut App, id: PlaceId, ev: RemoteEvent) {
                 let text = app.tf("rlife.lost", &[("target", &target)]);
                 say(app, id, NoticeLevel::Warning, text);
             }
-        }
-        // The server needs a new login: no tab opens; the place goes offline in
-        // its section with one notice, its documents and held saves kept.
-        RemoteEvent::StateChanged(LinkState::LoginNeeded) => {
-            set_down(app, id, true);
-            let text = app.tf("rlife.login_needed", &[("target", &target)]);
-            say(app, id, NoticeLevel::Warning, text);
-            crate::commands::explorer::sync_places(app);
         }
         RemoteEvent::StateChanged(LinkState::Failed(why)) => {
             set_down(app, id, true);
@@ -286,14 +275,6 @@ pub fn segment_for(app: &App, target: &str, state: &LinkState) -> Segment {
                 Tone::Warning,
             )
         }
-        LinkState::LoginNeeded => (
-            [
-                app.tf("rlife.st_login", &a),
-                app.t("rlife.st_login_short").to_string(),
-                app.t("rlife.st_alert_tiny").to_string(),
-            ],
-            Tone::Warning,
-        ),
         LinkState::Failed(_) => (
             [
                 app.tf("rlife.st_failed", &a),
@@ -392,7 +373,7 @@ fn ask_not_same(app: &mut App, id: PlaceId, why: &FailReason) {
 /// decided by code: one more reconnect cycle of its own link after the tries ran out or a
 /// launch failed, while that link can take one. Another server or folder keeps its question
 /// ([`ask_not_same`]); a link that ended for good (a protocol break, another helper version, no
-/// supervisor to retry) says why again; a link that needs a new login says so; a link that is
+/// supervisor to retry) says why again; a link that is
 /// up or already trying says so; a place not in the window, without a connection or with a
 /// closed link, says it is not connected. Nothing here starts a new connect.
 pub fn retry_place(app: &mut App, id: PlaceId) {
@@ -425,9 +406,6 @@ pub fn retry_place(app: &mut App, id: PlaceId) {
             let reason = fail_text(app, &why);
             let b: [(&str, &dyn std::fmt::Display); 2] = [("target", &target), ("reason", &reason)];
             (NoticeLevel::Error, app.tf("rlife.failed", &b))
-        }
-        Some((LinkState::LoginNeeded, _)) => {
-            (NoticeLevel::Warning, app.tf("rlife.login_needed", &a))
         }
         Some((LinkState::Connected, _)) => {
             (NoticeLevel::Info, app.tf("rleave.retry_connected", &a))
@@ -780,6 +758,12 @@ fn end_place(app: &mut App, id: PlaceId, then: Option<super::forget::Uninstall>)
             app.close_doc(i);
         }
     }
+    // The editor-strip terminals of the saved connection the place was close with it.
+    if let Some(conn) = ws.conn {
+        for t in app.terminal.editor_ids(conn) {
+            crate::commands::terminal::close_by_id(app, t);
+        }
+    }
     for i in (0..app.terminal.tabs.len()).rev() {
         if app.terminal.tabs[i].place() == id {
             crate::commands::terminal::close_tab(app, i);
@@ -790,7 +774,11 @@ fn end_place(app: &mut App, id: PlaceId, then: Option<super::forget::Uninstall>)
     }
     crate::commands::explorer::forget_section_watches(app, id);
     app.remote_ui.helper_dirs.retain(|(p, _)| *p != id);
-    super::end_place_then(app, ws, then);
+    // That connection's masters, link and lock end last, after the place's helper.
+    let owned = ws
+        .conn
+        .and_then(|c| crate::ssh_conn::lifecycle::take_owned(app, c, id));
+    super::end_place_then(app, ws, then, owned);
     crate::commands::explorer::sync_places(app);
     crate::git::roots_changed(app);
     app.dirty = true;

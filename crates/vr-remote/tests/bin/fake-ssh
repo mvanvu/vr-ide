@@ -234,7 +234,7 @@ Are you sure you want to continue connecting (yes/no/[fingerprint])? ")
 fi
 
 if [ $# -eq 0 ]; then
-    # The visible login: become the master until killed.
+    # A master without ControlMaster=yes: becomes the master until killed.
     touch "$here/master"
     exec sleep 600
 fi

@@ -165,12 +165,20 @@ fn helper_plan(app: &App, id: PlaceId) -> Helper {
     {
         return Helper::Shared(crate::remote::host(app, o));
     }
-    let connected = s
-        .live()
-        .is_some_and(|l| l.link.is_some() && l.remote.state() == LinkState::Connected);
-    let dir = (app.remote_ui.helper_dirs.iter())
-        .find(|(p, _)| *p == id)
-        .map(|(_, d)| d.clone());
+    // A saved connection's place: its link and the install folder of its own connect are the
+    // registry's (SEC-R1); another place: the link it holds and its connect's folder.
+    let owned = s
+        .conn
+        .and_then(|c| crate::ssh_conn::lifecycle::install_dir(app, c, id));
+    let connected = s.live().is_some_and(|l| {
+        (l.link.is_some() || owned.is_some()) && l.remote.state() == LinkState::Connected
+    });
+    let dir = match s.conn {
+        Some(_) => owned,
+        None => (app.remote_ui.helper_dirs.iter())
+            .find(|(p, _)| *p == id)
+            .map(|(_, d)| d.clone()),
+    };
     match (connected, dir) {
         (true, Some(dir)) => Helper::Remove(dir),
         _ => Helper::Stays,

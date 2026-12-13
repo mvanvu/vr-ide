@@ -11,9 +11,9 @@ use std::ffi::OsString;
 use std::io;
 use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use vr_remote::builds::HelperOptions;
@@ -497,6 +497,17 @@ pub fn run(
 #[derive(Debug)]
 pub struct IdLock {
     fd: OwnedFd,
+    /// Dropped with the lock's fields, so only after the unlock in [`Drop`]: a [`Weak`] of it
+    /// ([`IdLock::held_mark`]) is alive exactly while this window may still hold the lock.
+    held: Arc<()>,
+}
+
+impl IdLock {
+    /// A handle that tells whether this lock is still held: it upgrades until the lock was let
+    /// go (its strong count is 0 only after the unlock).
+    pub fn held_mark(&self) -> Weak<()> {
+        Arc::downgrade(&self.held)
+    }
 }
 
 impl Drop for IdLock {
@@ -536,7 +547,10 @@ pub fn lock_id(state: &Path, id: &ConnId) -> io::Result<Option<IdLock>> {
     let fd = rustix::fs::open(dir.join(id.to_string()), flags, Mode::RUSR | Mode::WUSR)?;
     // place: local-state (the lock on that file)
     match rustix::fs::flock(&fd, FlockOperation::NonBlockingLockExclusive) {
-        Ok(()) => Ok(Some(IdLock { fd })),
+        Ok(()) => Ok(Some(IdLock {
+            fd,
+            held: Arc::new(()),
+        })),
         Err(rustix::io::Errno::WOULDBLOCK) => Ok(None),
         Err(e) => Err(e.into()),
     }
