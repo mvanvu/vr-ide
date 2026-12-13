@@ -397,6 +397,13 @@ pub struct Guard {
     until: Instant,
 }
 
+impl Guard {
+    /// The button focused at open.
+    pub fn start(&self) -> usize {
+        self.start
+    }
+}
+
 /// A [`ConfirmDialog`] that answers by itself at `at`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Timeout {
@@ -412,6 +419,10 @@ pub struct ConfirmDialog {
     pub selected: usize,
     /// A last line of the message in the secondary colour (what else the answer implies).
     pub note: Option<String>,
+    /// Draws the note in the dim colour instead of the note colour.
+    pub note_dim: bool,
+    /// A row under the buttons in the dim colour (the key hint).
+    pub footer: Option<String>,
     /// First message row shown when the message is taller than the screen allows (Up/Down,
     /// PageUp/PageDown, the wheel); kept in range by the renderer.
     pub scroll: usize,
@@ -431,6 +442,8 @@ impl ConfirmDialog {
             buttons: buttons.iter().map(|b| (*b).to_string()).collect(),
             selected: 0,
             note: None,
+            note_dim: false,
+            footer: None,
             button_areas: Vec::new(),
             scroll: 0,
             guard: None,
@@ -588,25 +601,43 @@ fn contains(r: Rect, x: u16, y: u16) -> bool {
     x >= r.x && x < r.x + r.width && y >= r.y && y < r.y + r.height
 }
 
-/// Word wrap by display width; a word longer than `width` is cut by chars.
+/// Word wrap by display width; a word longer than `width` is cut by chars. A paragraph's
+/// leading spaces stay as an indent on its first line.
 pub fn wrap(text: &str, width: u16) -> Vec<String> {
+    wrap_with(text, width, false)
+}
+
+/// [`wrap`] where a word that does not fit and is wider than half the line (a run such as
+/// `@@@@…`) starts on the current line and fills it, instead of moving to a line of its own.
+fn wrap_fill(text: &str, width: u16) -> Vec<String> {
+    wrap_with(text, width, true)
+}
+
+fn wrap_with(text: &str, width: u16, fill: bool) -> Vec<String> {
     let width = usize::from(width.max(1));
     let w = |s: &str| Span::raw(s.to_string()).width();
     let mut lines = Vec::new();
     for para in text.split('\n') {
-        let mut line = String::new();
-        for word in para.split(' ') {
-            let sep = usize::from(!line.is_empty());
+        let rest = para.trim_start_matches(' ');
+        let indent = (para.len() - rest.len()).min(width / 2);
+        let mut line = " ".repeat(indent);
+        let mut empty = true;
+        for word in rest.split(' ') {
+            let sep = usize::from(!empty);
             if w(&line) + sep + w(word) <= width {
                 if sep == 1 {
                     line.push(' ');
                 }
                 line.push_str(word);
+                empty = false;
                 continue;
             }
-            if !line.is_empty() {
+            if fill && w(word) > width / 2 && !empty && w(&line) + 1 < width {
+                line.push(' ');
+            } else if !empty {
                 lines.push(std::mem::take(&mut line));
             }
+            empty = false;
             for c in word.chars() {
                 if w(&line) + w(c.encode_utf8(&mut [0; 4])) > width {
                     lines.push(std::mem::take(&mut line));
@@ -840,6 +871,7 @@ impl DialogWidget {
                     .max()
                     .into_iter()
                     .chain(d.note.iter().map(|n| Span::raw(n.as_str()).width()))
+                    .chain(d.footer.iter().map(|n| Span::raw(n.as_str()).width()))
                     .max()
                     .unwrap_or(0);
                 (d.title.clone(), msg.max(buttons))
@@ -863,15 +895,28 @@ impl DialogWidget {
                 for l in wrap_text(&d.message, inner_w) {
                     text.push(Row::Text(l, ratatui::style::Style::default()));
                 }
-                if let (Some(note), Some(fg)) = (&d.note, theme.note.fg) {
-                    for l in wrap_text(note, inner_w) {
-                        text.push(Row::Text(l, ratatui::style::Style::default().fg(fg)));
+                let note_style = if d.note_dim {
+                    Some(theme.dim)
+                } else {
+                    theme
+                        .note
+                        .fg
+                        .map(|fg| ratatui::style::Style::default().fg(fg))
+                };
+                if let (Some(note), Some(style)) = (&d.note, note_style) {
+                    for l in wrap_fill(note, inner_w) {
+                        text.push(Row::Text(l, style));
                     }
                 }
                 let buttons = button_rows(&d.buttons, inner_w);
+                let footer = d
+                    .footer
+                    .as_deref()
+                    .map_or_else(Vec::new, |f| wrap_text(f, inner_w));
                 // A message taller than the screen scrolls (never cut unseen): a window of it
-                // and one cue row with the lines shown; the blank row and the buttons stay.
-                let room = max_rows.saturating_sub(1 + buttons.len());
+                // and one cue row with the lines shown; the blank row, the buttons and the
+                // footer stay.
+                let room = max_rows.saturating_sub(1 + buttons.len() + footer.len());
                 let total = text.len();
                 if total > room && room >= 2 {
                     let shown = room - 1;
@@ -888,6 +933,9 @@ impl DialogWidget {
                 rows.push(Row::Text(String::new(), ratatui::style::Style::default()));
                 for r in buttons {
                     rows.push(Row::Buttons(r));
+                }
+                for l in footer {
+                    rows.push(Row::Text(l, theme.dim));
                 }
             }
             DialogWidget::Prompt(d) => {
@@ -1564,19 +1612,20 @@ impl FormDialog {
                 if self.focus == FormFocus::Field(i) {
                     buf.set_string(x0 - 1, y, "›", theme.popup);
                 }
-                // A valid label keeps the last cell of the column as the gap before the input.
-                // An invalid one may take that cell for " !"; the label text is cut with `…`
-                // to leave room for the mark, so the mark is drawn whatever the label length.
-                let (l, lw) = if f.invalid {
-                    let room = usize::from(label_w).saturating_sub(2);
+                // Every label keeps the last cell of the column as the gap before the input. An
+                // invalid one is cut with `…` to leave room for " !" before that gap, so the
+                // mark is drawn whatever the label length.
+                let lw = usize::from(label_w.saturating_sub(1));
+                let l = if f.invalid {
+                    let room = lw.saturating_sub(2);
                     let text = if room == 0 {
                         String::new()
                     } else {
                         crate::ui::explorer::fit(&f.label, room)
                     };
-                    (format!("{text} !"), usize::from(label_w))
+                    format!("{text} !")
                 } else {
-                    (f.label.clone(), usize::from(label_w.saturating_sub(1)))
+                    f.label.clone()
                 };
                 buf.set_stringn(x0, y, l, lw, theme.popup);
             };

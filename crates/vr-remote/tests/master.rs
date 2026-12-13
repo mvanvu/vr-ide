@@ -26,9 +26,9 @@ use vr_remote::ssh::SshEndpoint;
 use vr_remote::ssh::argv::{ASKPASS_ENV, FORBIDDEN, HOST_KEY_WORDS, forbidden_word};
 use vr_remote::ssh::control::{ControlMaster, sweep_stale};
 use vr_remote::ssh::master::{
-    HostKeyCheck, MasterAuth, MasterEnd, MasterError, MasterExit, MasterSpec, SshVersion,
-    classify_exit, master_argv, master_config, parse_master_config, parse_version, spawn_master,
-    ssh_version,
+    HostKeyCheck, MasterAuth, MasterEnd, MasterError, MasterExit, MasterSpec, SshNames,
+    SshNamesError, SshVersion, classify_exit, master_argv, master_config, parse_master_config,
+    parse_version, spawn_master, ssh_version,
 };
 use vr_remote::ssh::process::STDERR_TAIL;
 
@@ -262,7 +262,7 @@ fn master_argv_per_auth_kind_and_ssh_version() {
         (MasterAuth::Password, vec![]),
         (
             MasterAuth::Key(KEY.into()),
-            [words(&["-i", KEY]), off.clone()].concat(),
+            [words(&["-i", KEY, "-o", "IdentitiesOnly=yes"]), off.clone()].concat(),
         ),
         (MasterAuth::Default, off.clone()),
     ];
@@ -292,6 +292,31 @@ fn master_argv_per_auth_kind_and_ssh_version() {
                 assert!(!got.iter().any(|w| w == "StrictHostKeyChecking=no"));
             }
         }
+    }
+}
+
+#[test]
+fn master_argv_offers_only_the_saved_key_on_a_key_login() {
+    let r = Rig::new();
+    let (ep, cm) = (r.ep(), r.cm());
+    for auth in [
+        MasterAuth::Key(KEY.into()),
+        MasterAuth::Password,
+        MasterAuth::Default,
+    ] {
+        let got =
+            master_argv(&cm, &ep, &r.spec(auth.clone()), v(9, 6), HostKeyCheck::Ask).expect("argv");
+        let only = got
+            .windows(2)
+            .filter(|w| w[0] == "-o" && w[1] == "IdentitiesOnly=yes")
+            .count();
+        let want = usize::from(matches!(auth, MasterAuth::Key(_)));
+        assert_eq!(only, want, "{auth:?} {got:?}");
+        assert!(
+            !got.iter()
+                .any(|w| w.to_string_lossy().starts_with("IdentitiesOnly=no")),
+            "{got:?}"
+        );
     }
 }
 
@@ -563,6 +588,303 @@ fn master_host_key_word_comes_from_ssh_g_with_n_and_never_turns_the_check_off() 
     let own = format!("ControlPath={}", cm.socket().unwrap().display());
     assert!(call.contains(&own), "{call:?}");
     assert!(!call.iter().any(|w| w.contains(".ssh/cm-")));
+}
+
+const NAMES: &str = "user deploy\nhostname build.example.org\nport 2222\n";
+
+fn names(out: &str) -> Result<SshNames, SshNamesError> {
+    parse_master_config(out.as_bytes()).names
+}
+
+#[test]
+fn master_config_reads_ssh_s_own_target_names_from_the_same_read() {
+    let want = SshNames {
+        user: "deploy".into(),
+        hostname: "build.example.org".into(),
+        host_key_alias: None,
+        port: 2222,
+    };
+    assert_eq!(names(NAMES), Ok(want.clone()));
+    // Keys are matched case-blind, like the other `ssh -G` keys.
+    assert_eq!(
+        names("User deploy\nHostName build.example.org\nPort 2222\n"),
+        Ok(want.clone())
+    );
+    let alias = |v: &str| names(&format!("{NAMES}hostkeyalias {v}\n"));
+    assert_eq!(
+        alias("pinned-name"),
+        Ok(SshNames {
+            host_key_alias: Some("pinned-name".into()),
+            ..want.clone()
+        })
+    );
+    // `none` is ssh's word for no alias, never an alias named "none".
+    assert_eq!(alias("none"), Ok(want.clone()));
+    assert_eq!(alias("NONE"), Ok(want.clone()));
+    assert_eq!(
+        names(&format!("{NAMES}port 22\n")),
+        Err(SshNamesError::Malformed("port"))
+    );
+    // The whole `ssh -G` read of the live test still carries the names.
+    let full = parse_master_config(
+        format!("{NAMES}stricthostkeychecking yes\nuserknownhostsfile /dev/null\n").as_bytes(),
+    );
+    assert_eq!(full.host_key, HostKeyCheck::Yes);
+    assert_eq!(full.names, Ok(want));
+}
+
+#[test]
+fn master_config_names_are_never_guessed_when_missing_or_malformed() {
+    use SshNamesError::{Malformed, Missing};
+    // A missing value is never defaulted (no port 22, no local user).
+    assert_eq!(names(""), Err(Missing("user")));
+    assert_eq!(names("user deploy\nport 2222\n"), Err(Missing("hostname")));
+    assert_eq!(names("user deploy\nhostname h\n"), Err(Missing("port")));
+    assert_eq!(names("hostname h\nport 22\n"), Err(Missing("user")));
+    // A key with no value is missing its value.
+    assert_eq!(
+        names("user deploy\nhostname h\nport\n"),
+        Err(Malformed("port"))
+    );
+    assert_eq!(names("user\nhostname h\nport 22\n"), Err(Malformed("user")));
+    // Ports outside 1..=65535 or with trailing text.
+    for bad in ["0", "65536", "-1", "22x", "0x16", "+22", "２２", "22 23"] {
+        assert_eq!(
+            names(&format!("user deploy\nhostname h\nport {bad}\n")),
+            Err(Malformed("port")),
+            "{bad:?}"
+        );
+    }
+    // Several words are never cut down to the first one.
+    assert_eq!(
+        names("user deploy x\nhostname h\nport 22\n"),
+        Err(Malformed("user"))
+    );
+    assert_eq!(
+        names("user deploy\nhostname h other\nport 22\n"),
+        Err(Malformed("hostname"))
+    );
+    assert_eq!(
+        names("user deploy\nhostname h\nport 22\nhostkeyalias a b\n"),
+        Err(Malformed("hostkeyalias"))
+    );
+    assert_eq!(
+        names("user deploy\nhostname h\nport 22\nhostkeyalias\n"),
+        Err(Malformed("hostkeyalias"))
+    );
+    // A key printed twice is ambiguous: no pick between the two.
+    assert_eq!(
+        names("user deploy\nhostname h\nhostname other\nport 22\n"),
+        Err(Malformed("hostname"))
+    );
+    assert_eq!(
+        names("user deploy\nhostname h\nport 22\nhostkeyalias a\nhostkeyalias none\n"),
+        Err(Malformed("hostkeyalias"))
+    );
+    // The malformed key is named even when an earlier key is missing.
+    assert_eq!(names("port 22x\n"), Err(Malformed("port")));
+    // The other settings still parse when the names do not.
+    let c = parse_master_config(b"stricthostkeychecking yes\nport x\n");
+    assert_eq!(c.host_key, HostKeyCheck::Yes);
+    assert_eq!(c.names, Err(Malformed("port")));
+}
+
+/// `ssh -G` output whose `key` line holds `value`, the other names plain.
+fn names_with(key: &str, value: &str) -> String {
+    let line = |k: &str, plain: &str| format!("{k} {}\n", if k == key { value } else { plain });
+    line("user", "deploy")
+        + &line("hostname", "build.example.org")
+        + &line("hostkeyalias", "pinned-name")
+        + "port 2222\n"
+}
+
+const NAME_KEYS: [&str; 3] = ["user", "hostname", "hostkeyalias"];
+
+#[test]
+fn master_config_names_refuse_control_bidi_and_invisible_characters() {
+    // These names reach the host-key dialog and the `ssh-keygen -R` hint, so no character
+    // that drives the terminal, reorders the text or hides in it is ever taken.
+    let c0 = [
+        "\0",
+        "\x01",
+        "\x07",
+        "\x08",
+        "\x1b",
+        "\x1b[31m",
+        "\x1b]52;c;eA==\x07",
+        "\x1f",
+    ];
+    let del_c1 = ["\x7f", "\u{80}", "\u{85}", "\u{9b}", "\u{9f}"];
+    let bidi = [
+        "\u{202a}", "\u{202b}", "\u{202c}", "\u{202d}", "\u{202e}", "\u{2066}", "\u{2067}",
+        "\u{2068}", "\u{2069}", "\u{061c}",
+    ];
+    let format = [
+        "\u{200b}", "\u{200c}", "\u{200d}", "\u{200e}", "\u{200f}", "\u{2060}", "\u{2064}",
+        "\u{feff}",
+    ];
+    // ssh splits words on ASCII space, TAB and CR only: any other whitespace is part of
+    // ssh's value, so it is never trimmed away into a different name.
+    let spaces = ["\x0b", "\x0c", "\u{a0}", "\u{2028}", "\u{2029}", "\u{3000}"];
+    let malformed = |key: &'static str, value: String| {
+        assert_eq!(
+            names(&names_with(key, &value)),
+            Err(SshNamesError::Malformed(key)),
+            "{key} {value:?}"
+        );
+    };
+    for key in NAME_KEYS {
+        for bad in c0
+            .iter()
+            .chain(&del_c1)
+            .chain(&bidi)
+            .chain(&format)
+            .chain(&spaces)
+        {
+            malformed(key, format!("a{bad}b"));
+            malformed(key, format!("{bad}ab"));
+            malformed(key, format!("ab{bad}"));
+        }
+        // ssh's own separators inside the value make two words.
+        for bad in [" ", "\t", "\r"] {
+            malformed(key, format!("a{bad}b"));
+        }
+        // Spaces or tabs around the value are not ssh's value: refused, never trimmed.
+        for line in [
+            format!("{key}  ab"),
+            format!("{key} ab "),
+            format!("{key} \tab"),
+            format!("\t{key} ab"),
+            format!(" {key} ab"),
+        ] {
+            let mut padded = names_with(key, "ab").replacen(&format!("{key} ab"), "", 1);
+            padded.push_str(&format!("{line}\r\n"));
+            assert_eq!(
+                names(&padded),
+                Err(SshNamesError::Malformed(key)),
+                "{key} {padded:?}"
+            );
+        }
+        // One separator and a final CR are the whole frame.
+        let mut framed = names_with(key, "ab").replacen(&format!("{key} ab"), "", 1);
+        framed.push_str(&format!("{key} ab\r\n"));
+        assert!(names(&framed).is_ok(), "{key} {framed:?}");
+        // Bytes that are not UTF-8 come out of the lossy read as U+FFFD: not ssh's name.
+        let mut out = names_with(key, "a@b").into_bytes();
+        let at = out.iter().position(|b| *b == b'@').unwrap();
+        out[at] = 0xff;
+        assert_eq!(
+            parse_master_config(&out).names,
+            Err(SshNamesError::Malformed(key)),
+            "{key} 0xff"
+        );
+    }
+}
+
+#[test]
+fn master_config_names_refuse_more_invisible_characters() {
+    let singles = [
+        '\u{00ad}', '\u{034f}', '\u{180e}', '\u{115f}', '\u{1160}', '\u{3164}', '\u{ffa0}',
+    ];
+    let ranges = [
+        ('\u{206a}', '\u{206f}'),
+        ('\u{fff9}', '\u{fffb}'),
+        ('\u{fe00}', '\u{fe0f}'),
+        ('\u{e0100}', '\u{e01ef}'),
+        ('\u{e0000}', '\u{e007f}'),
+    ];
+    let mut bad: Vec<char> = singles.to_vec();
+    for (lo, hi) in ranges {
+        bad.extend([lo, hi]);
+        bad.push(char::from_u32((lo as u32 + hi as u32) / 2).unwrap());
+    }
+    for key in NAME_KEYS {
+        for c in &bad {
+            for v in [format!("a{c}b"), format!("{c}ab"), format!("ab{c}")] {
+                assert_eq!(
+                    names(&names_with(key, &v)),
+                    Err(SshNamesError::Malformed(key)),
+                    "{key} {v:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn master_config_host_names_refuse_shell_metacharacters() {
+    for key in ["hostname", "hostkeyalias"] {
+        let m = Err(SshNamesError::Malformed(key));
+        assert_eq!(names(&names_with(key, "x';id;'")), m, "{key}");
+        for c in "'\"`$\\;&<>|(){}".chars() {
+            for v in [format!("a{c}b"), format!("{c}ab"), format!("ab{c}")] {
+                assert_eq!(names(&names_with(key, &v)), m, "{key} {v:?}");
+            }
+        }
+        for ok in [
+            "a.b-c",
+            "h1",
+            "b\u{fc}cher.example",
+            "fe80::1",
+            "2001:db8::1",
+        ] {
+            assert!(names(&names_with(key, ok)).is_ok(), "{key} {ok}");
+        }
+    }
+    // The login name is not a host name: its characters are ssh's own business.
+    assert!(names(&names_with("user", "o'brien")).is_ok());
+}
+
+#[test]
+fn master_config_names_refuse_a_leading_dash() {
+    // A name shaped like an option never reaches an argv or a hint to run.
+    for key in NAME_KEYS {
+        for value in ["-oProxyCommand=x", "-", "--", "-R"] {
+            assert_eq!(
+                names(&names_with(key, value)),
+                Err(SshNamesError::Malformed(key)),
+                "{key} {value:?}"
+            );
+        }
+    }
+    // Plain names keep their dashes, dots, digits and letters of any script.
+    let n = names(
+        "user d.e-p_l0y\nhostname xn--bcher-kva.example\nhostkeyalias pinned-name.\nport 22\n",
+    )
+    .expect("plain names");
+    assert_eq!(n.user, "d.e-p_l0y");
+    assert_eq!(n.hostname, "xn--bcher-kva.example");
+    assert_eq!(n.host_key_alias.as_deref(), Some("pinned-name."));
+    let n = names("user đặng\nhostname bücher.example\nhostkeyalias 主机\nport 22\n")
+        .expect("non-ASCII names");
+    assert_eq!(
+        (
+            n.user.as_str(),
+            n.hostname.as_str(),
+            n.host_key_alias.as_deref()
+        ),
+        ("đặng", "bücher.example", Some("主机"))
+    );
+}
+
+#[test]
+fn master_config_carries_the_names_from_the_one_ssh_g_run() {
+    let r = Rig::new();
+    let (ep, cm) = (r.ep(), r.cm());
+    r.set(
+        "ssh-g",
+        "user deploy\nhostname build.example.org\nport 2222\nhostkeyalias pinned-name\nuserknownhostsfile /dev/null\n",
+    );
+    let (m, up) = r.start_with(&cm);
+    assert_eq!(up, Ok(()));
+    let n = m.config().names.clone().expect("names");
+    assert_eq!(n.user, "deploy");
+    assert_eq!(n.hostname, "build.example.org");
+    assert_eq!(n.host_key_alias.as_deref(), Some("pinned-name"));
+    assert_eq!(n.port, 2222);
+    let reads = r.calls().iter().filter(|c| c[0] == "-G").count();
+    assert_eq!(reads, 1, "{:?}", r.calls());
+    m.end(&ep, &cm);
 }
 
 // ------------------------------------------------------------------------- the process
@@ -1213,6 +1535,36 @@ fn master_has_no_controlling_terminal_even_when_vr_ide_has_one() {
 }
 
 // ------------------------------------------------------------------ stale folders
+
+/// SEC-S2-14: a connection's own folder goes at its end whatever master list it kept; ssh runs
+/// only when a socket is still there.
+#[test]
+fn master_close_left_removes_the_folder_and_ends_only_a_master_still_on_the_socket() {
+    let r = Rig::new();
+    let ep = r.ep();
+    let empty = r.cm();
+    let empty_dir = empty.socket().unwrap().parent().unwrap().to_path_buf();
+    assert!(empty_dir.is_dir());
+    empty.close_left(&ep);
+    assert!(!empty_dir.exists(), "the empty folder goes");
+    assert!(
+        r.calls().is_empty(),
+        "no ssh without a socket: {:?}",
+        r.calls()
+    );
+
+    let left = r.cm();
+    let sock = left.socket().unwrap().to_path_buf();
+    let dir = sock.parent().unwrap().to_path_buf();
+    let _listener = UnixListener::bind(&sock).expect("a socket left behind");
+    left.close_left(&ep);
+    let ops = r.read("ops.log");
+    assert!(
+        ops.starts_with("exit\n"),
+        "-O exit to the socket left: {ops:?}"
+    );
+    assert!(!sock.exists() && !dir.exists(), "socket and folder go");
+}
 
 #[test]
 fn master_sweep_removes_dead_windows_folders_only() {

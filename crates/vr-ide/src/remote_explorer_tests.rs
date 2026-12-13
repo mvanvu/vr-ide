@@ -149,9 +149,6 @@ fn section(app: &App) -> &crate::commands::explorer::Explorer {
     &app.explorer.sections.first().expect("the SSH section").tree
 }
 
-/// The section's header row as [`rows`] shows it.
-const HEADER: &str = "SSH: devbox";
-
 fn show(app: &mut App) {
     app.run_command("explorer.focus", CmdArgs::None);
 }
@@ -263,7 +260,7 @@ fn remote_explorer_lists_the_servers_folder_not_the_local_decoy() {
     );
     let before = snapshot(&fx.local);
     show_until(&mut app, "  server.txt");
-    assert_eq!(rows(&app), [HEADER, "ws", "  src", "  server.txt"]);
+    assert_eq!(rows(&app), ["ws", "  src", "  server.txt"]);
     // Expanding a folder lists it on the server too.
     select(&mut app, &fx.local.join("src"));
     app.handle_key(key(KeyCode::Right));
@@ -289,10 +286,7 @@ fn remote_explorer_shows_reading_until_the_listing_arrives() {
         "the UI waited {:?} for the server",
         asked.elapsed()
     );
-    assert_eq!(
-        rows(&app),
-        [HEADER, "ws", "  src", "    reading…", "  a.txt"]
-    );
+    assert_eq!(rows(&app), ["ws", "  src", "    reading…", "  a.txt"]);
     assert!(
         notices(&app).is_empty(),
         "no error for a listing on its way: {}",
@@ -306,10 +300,7 @@ fn remote_explorer_shows_reading_until_the_listing_arrives() {
         "{:?}",
         rows(&app)
     );
-    assert_eq!(
-        rows(&app),
-        [HEADER, "ws", "  src", "    main.rs", "  a.txt"]
-    );
+    assert_eq!(rows(&app), ["ws", "  src", "    main.rs", "  a.txt"]);
 }
 
 #[test]
@@ -444,7 +435,7 @@ fn remote_explorer_delete_asks_delete_permanently_on_host_and_deletes_on_the_ser
     assert!(fx.remote.join("stay.txt").exists());
     let n = notices(&app);
     assert!(n.contains("deleted") && n.contains(host), "{n}");
-    assert_eq!(rows(&app), [HEADER, "ws", "  stay.txt"]);
+    assert_eq!(rows(&app), ["ws", "  stay.txt"]);
     assert_eq!(snapshot(&fx.local), before, "the decoy is untouched");
 }
 
@@ -511,7 +502,7 @@ fn remote_explorer_marks_a_missing_root_from_the_server_answer() {
         rows(&app),
         notices(&app)
     );
-    assert_eq!(rows(&app), [HEADER, "ws"]);
+    assert_eq!(rows(&app), ["ws"]);
     assert!(fx.local.join("here.txt").exists());
     // S10a2: `App::active_root` is LOCAL's (the old window's server root rule is gone); the
     // section's own tree holds the server's answer.
@@ -560,7 +551,7 @@ fn remote_explorer_sanitizes_server_names() {
     }
     show(&mut app);
     assert!(
-        wait_for(&mut app, 10, |a| a.explorer.rows.len() == 5),
+        wait_for(&mut app, 10, |a| a.explorer.rows.len() == 4),
         "{:?}",
         rows(&app)
     );
@@ -735,7 +726,7 @@ fn remote_explorer_a_late_root_check_still_marks_the_missing_root() {
         rows(&app)
     );
     assert!(!section(&app).is_pending(&fx.local));
-    assert_eq!(rows(&app), [HEADER, "ws"]);
+    assert_eq!(rows(&app), ["ws"]);
     assert!(fx.local.join("here.txt").exists());
 }
 
@@ -1312,7 +1303,7 @@ fn remote_explorer_new_file_on_a_disconnected_place_is_refused_before_the_prompt
 }
 
 /// A dialog confirmed after its place dropped never falls back to this disk, even when the same
-/// path exists here: one `place_offline` notice, the decoy untouched, the server untouched.
+/// path exists here: one not-connected notice, the decoy untouched, the server untouched.
 fn dropped_place_dialog(command: &str, answer: impl FnOnce(&mut App)) {
     let (mut app, fx) = window(&[("a.txt", b"decoy a")], &[("a.txt", b"server a")]);
     let before = snapshot(&fx.local);

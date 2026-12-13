@@ -1,0 +1,28 @@
+---
+source: crates/vr-ide/src/ssh_form_tests.rs
+expression: t.backend()
+---
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                   ┌ Bỏ thay đổi? ──────────────────────────┐                   "
+"                   │ Biểu mẫu kết nối có thay đổi chưa lưu. │                   "
+"                   │                                        │                   "
+"                   │ [Không lưu] [Sửa tiếp]                 │                   "
+"                   └────────────────────────────────────────┘                   "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "

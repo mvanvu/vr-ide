@@ -461,7 +461,6 @@ fn two_places(
         let live = Live {
             remote: r,
             fs,
-            server: None,
             link: None,
             life: None,
         };

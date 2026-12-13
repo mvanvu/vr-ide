@@ -1,0 +1,11 @@
+# S2-18b: the quit and reload questions while saved SSH connections are open (UI spec S10).
+[ssh_guard]
+quit_one = "1 SSH connection is open ({terminals}); quitting disconnects it."
+quit_many = "{n} SSH connections are open ({terminals}); quitting disconnects them."
+reload_title = "Reload vr-ide"
+reload = "Reload"
+reload_one = "1 SSH connection is open ({terminals}); reloading disconnects it and does not reopen its terminals."
+reload_many = "{n} SSH connections are open ({terminals}); reloading disconnects them and does not reopen their terminals."
+terminals_none = "no terminals"
+terminal_one = "1 terminal"
+terminals_many = "{n} terminals"

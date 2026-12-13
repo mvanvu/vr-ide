@@ -1,10 +1,10 @@
 //! The life of each SSH place (R29 on places, S10a2 and S10b): an SSH place's files after the
 //! connect (the deleted-on-server wording, AC-R8; the loop staying awake for server calls; a
 //! server path never resolved on this disk by the configuration check, SEC-R8, AC-R17), and the
-//! per-place lifecycle: closing one place by its SSH tab, its section
-//! (AC-S3, SEC-S4, SEC-S7), a drop shown only by that place (AC-S4), its login opened again
-//! (AC-R13) and queued behind a connect (plan ssh-ws §2 m3), the next connect of a dropped
-//! place's target filling that place, and the quit naming every place's files.
+//! per-place lifecycle: closing one place by its section (AC-S3, SEC-S4, SEC-S7), a drop shown
+//! only by that place (AC-S4), a retry that never starts a connect (SEC-S2-26), the next started
+//! helper of a dropped place's target filling that place, and the quit naming every place's
+//! files.
 //!
 //! No test runs ssh or touches `~/.ssh`: the connect tests use the fake backend of
 //! `remote_connect_tests`, and the ControlPath case a shim in place of ssh. Every program a
@@ -34,12 +34,12 @@ use crate::app::{App, Focus};
 use crate::app_tests::test_app;
 use crate::commands::CmdArgs;
 use crate::commands::dialog::DialogAction;
-use crate::commands::terminal::{self as term, TermRole, TermTab};
+use crate::commands::terminal::{self as term, TermTab};
 use crate::places::{PlaceId, SshState};
-use crate::remote::connect::{Link, Stage};
+use crate::remote::connect::Link;
 use crate::remote::lifecycle::{self, Leave, Tone};
-use crate::remote_connect_tests::{Script, key, stage_is};
-use crate::remote_connect_wiring_tests::{World, run_until, world};
+use crate::remote_connect_tests::{World, connect_to, run_until, world};
+use crate::slash_tests::key;
 use crate::ui::dialog::{DialogWidget, Outcome};
 
 const TARGET: &str = "bob@h";
@@ -203,6 +203,7 @@ fn remote_lifecycle_closing_a_place_closes_that_place_only() {
         let (app, fx) = window(&[]);
         let mut app = TiedApp(app);
         app.settings.language = lang;
+        close_place_tabs(&mut app, fx.place);
         app.notices.clear();
         lifecycle::close_place_asking(&mut app, fx.place);
         assert!(
@@ -248,7 +249,7 @@ fn remote_lifecycle_close_with_an_unsaved_server_file_asks_and_keeps_it_in_recov
     let (title, message, buttons, selected) = confirm(&app);
     assert_eq!(title, "Disconnect from bob@h");
     assert!(message.contains("1 unsaved file (a.txt)"), "{message}");
-    assert_eq!(buttons, ["Save all", "Discard", "Cancel"]);
+    assert_eq!(buttons, ["Save All", "Discard", "Cancel"]);
     assert_eq!(selected, 2, "Cancel first");
     answer(&mut app, 2);
     assert!(app.places.ssh(fx.place).is_some_and(|s| s.is_live()));
@@ -310,7 +311,8 @@ fn remote_lifecycle_quit_names_the_unsaved_files_of_every_place() {
 }
 
 /// The reconnect of a place reached another server: the question names that place, Keep open
-/// selected; Disconnect closes that place only.
+/// selected; Disconnect closes that place only, with no second question about its running
+/// tabs (D-SSH2-17).
 #[test]
 fn remote_lifecycle_not_the_same_server_asks_about_its_place_only() {
     let (app, fx) = window(&[]);
@@ -332,6 +334,75 @@ fn remote_lifecycle_not_the_same_server_asks_about_its_place_only() {
         "{message}"
     );
     assert_eq!(selected, 1, "Keep open first");
+    // A program runs in a tab of the place: a plain Disconnect would ask about it.
+    let grid = vr_term::Grid {
+        rows: 10,
+        cols: 80,
+        ..vr_term::Grid::default()
+    };
+    let mut tab = TermTab::fake(grid, "top", TermStatus::Running);
+    tab.set_place(fx.place);
+    app.terminal.tabs.push(tab);
+    answer(&mut app, 0);
+    assert!(app.dialog.is_none(), "nothing more is asked");
+    assert!(app.places.ssh(fx.place).is_none());
+    assert!(app.places.ssh(other).is_some());
+}
+
+/// Not the Same Server → Disconnect with an unsaved server file still asks about that file
+/// (Save All / Discard / Cancel), and only about it.
+#[test]
+fn not_the_same_server_disconnect_still_asks_about_unsaved_files() {
+    let (app, fx) = window(&[("a.txt", "a\n")]);
+    let mut app = TiedApp(app);
+    open(&mut app, &fx.local.join("a.txt"));
+    append(&mut app, "server\n");
+    lifecycle::apply(
+        &mut app,
+        fx.place,
+        RemoteEvent::StateChanged(LinkState::Failed(FailReason::DifferentServer)),
+    );
+    answer(&mut app, 0);
+    assert_eq!(leave_asked(&app), Some(Leave::Place(fx.place)));
+    let (_, message, buttons, selected) = confirm(&app);
+    assert!(message.contains("1 unsaved file (a.txt)"), "{message}");
+    assert!(!message.contains("program"), "{message}");
+    assert_eq!(buttons, ["Save All", "Discard", "Cancel"]);
+    assert_eq!(selected, 2);
+}
+
+/// F11: a tab of the place that runs a program other than the shell (or whose foreground
+/// cannot be told) is asked about: Disconnect / Cancel, Cancel selected; a place whose tabs
+/// all show their shell closes at once.
+#[test]
+fn disconnect_asks_only_while_a_program_runs_in_a_tab_of_the_place() {
+    let (app, fx) = window(&[]);
+    let mut app = TiedApp(app);
+    let other = app.places.test_add("alice@h");
+    close_place_tabs(&mut app, fx.place);
+    for (place, title) in [(fx.place, "top"), (other, "vim")] {
+        let grid = vr_term::Grid {
+            rows: 10,
+            cols: 80,
+            ..vr_term::Grid::default()
+        };
+        let mut tab = TermTab::fake(grid, title, TermStatus::Running);
+        tab.set_place(place);
+        app.terminal.tabs.push(tab);
+    }
+    lifecycle::close_place_asking(&mut app, fx.place);
+    assert_eq!(leave_asked(&app), Some(Leave::Place(fx.place)));
+    let (title, message, buttons, selected) = confirm(&app);
+    assert_eq!(title, "Disconnect from bob@h");
+    assert_eq!(
+        message,
+        "Disconnecting bob@h ends:\n- a program running in top\n- 1 terminal"
+    );
+    assert_eq!(buttons, ["Disconnect", "Cancel"]);
+    assert_eq!(selected, 1, "Cancel first");
+    answer(&mut app, 1);
+    assert!(app.places.ssh(fx.place).is_some(), "Cancel keeps it");
+    lifecycle::close_place_asking(&mut app, fx.place);
     answer(&mut app, 0);
     assert!(app.places.ssh(fx.place).is_none());
     assert!(app.places.ssh(other).is_some());
@@ -347,7 +418,7 @@ fn remote_lifecycle_a_given_up_place_shows_disconnected_and_retries() {
         let SshState::Live(live) = &mut app.places.ssh_mut(fx.place).unwrap().state else {
             panic!("live");
         };
-        let fs = live.server.clone().unwrap();
+        let fs = RemoteFs::new(live.remote.clone());
         let sup = Supervisor::start(fs, Box::new(NeverBack), Box::new(NoWait));
         live.life = Some(lifecycle::life_with(&live.remote, Some(sup)));
     }
@@ -442,7 +513,7 @@ fn remote_lifecycle_config_check_refuses_an_ssh_place_before_any_disk_call() {
 
 // ---- harness of the per-place lifecycle --------------------------------------------------------
 
-/// A window whose programs (login stand-ins, server shells, supervisors) end with the test,
+/// A window whose programs (server shells, supervisors) end with the test,
 /// failing or not (COST-39): the window's close runs on drop.
 struct TiedApp(App);
 
@@ -516,6 +587,22 @@ fn answer(app: &mut App, b: usize) {
     crate::commands::dialog::answer(app, d, Outcome::Chosen(b));
 }
 
+/// Closes place `id` as its section's x does, answering Disconnect when its running server
+/// terminals are asked about.
+fn close_place(app: &mut App, id: PlaceId) {
+    lifecycle::close_place_asking(app, id);
+    if leave_asked(app) == Some(Leave::Place(id)) {
+        answer(app, 0);
+    }
+}
+
+/// Closes every terminal tab of place `id`: nothing of the place is open any more.
+fn close_place_tabs(app: &mut App, id: PlaceId) {
+    while let Some(i) = app.terminal.tabs.iter().position(|t| t.place() == id) {
+        term::close_tab(app, i);
+    }
+}
+
 /// Waits up to 10 s for `done`.
 fn wait_until(what: &str, done: impl Fn() -> bool) {
     let end = Instant::now() + Duration::from_secs(10);
@@ -523,11 +610,6 @@ fn wait_until(what: &str, done: impl Fn() -> bool) {
         assert!(Instant::now() < end, "timed out waiting for {what}");
         std::thread::sleep(Duration::from_millis(10));
     }
-}
-
-/// Whether process `pid` still exists (not yet reaped).
-fn alive(pid: u32) -> bool {
-    Path::new(&format!("/proc/{pid}")).exists()
 }
 
 /// Every wait passes at once (the supervisor runs its whole retry ladder).
@@ -538,7 +620,7 @@ impl Clock for NoWait {
 }
 
 /// Passes the first wait when `first`, then holds every wait until the supervisor stops: the
-/// link stays in the state it reached (reconnecting, or waiting for a login).
+/// link stays in the state it reached (reconnecting).
 struct Hold {
     first: bool,
 }
@@ -567,7 +649,7 @@ impl Connector for NeverBack {
     }
 }
 
-/// The ssh master is gone: the supervisor asks for a login.
+/// The ssh master is gone and this connector cannot start it: every try fails and is retried.
 struct NoMaster;
 
 impl Connector for NoMaster {
@@ -587,52 +669,20 @@ fn supervise(app: &mut App, id: PlaceId, clock: Hold) {
     let SshState::Live(live) = &mut app.places.ssh_mut(id).expect("the place").state else {
         panic!("a live place");
     };
-    let fs = live.server.clone().expect("a connected place");
+    let fs = RemoteFs::new(live.remote.clone());
     let sup = Supervisor::start(fs, Box::new(NoMaster), Box::new(clock));
     live.life = Some(lifecycle::life_with(&live.remote, Some(sup)));
 }
 
-/// The login ssh the fake starts in place of ssh: runs until hung up.
-fn sleeping_login(w: &World) {
-    *w.fake.login_cmd.lock().unwrap() = Some((
-        PathBuf::from("/bin/sh"),
-        vec!["-c".into(), "sleep 30".into()],
-    ));
-}
-
-/// Starts a connect to `target` opening `/home/bob/proj`.
-fn connect_to(app: &mut App, target: &str) {
-    let req = crate::remote::request_for(app, target, vec![PathBuf::from("/home/bob/proj")]);
-    crate::remote::start(app, req);
-}
-
-/// A connect to `target` through the fake (the master answers at once), the server
-/// folder `/home/bob/proj` opened; the new place.
+/// A connect to `target` through the fake, the server folder `/home/bob/proj` opened; the new
+/// place.
 fn connect_place(w: &mut World, target: &str) -> PlaceId {
     let before = w.app.places.all().len();
-    connect_to(&mut w.app, target);
+    connect_to(&mut w.app, target).expect("the fake starts a helper");
     run_until(&mut w.app, "the SSH place", |a| {
         a.places.all().len() > before
     });
     w.app.places.all().last().unwrap().id()
-}
-
-/// [`connect_place`] through the visible login: the place keeps that login out of view.
-fn connect_with_login(w: &mut World, target: &str) -> PlaceId {
-    let before = w.app.places.all().len();
-    w.fake.alive.store(false, Ordering::Relaxed);
-    connect_to(&mut w.app, target);
-    run_until(&mut w.app, "the login tab", |a| {
-        stage_is(a, |s| matches!(s, Stage::Login))
-            && a.terminal.tabs.iter().any(|t| t.connect_login.is_some())
-    });
-    w.fake.alive.store(true, Ordering::Relaxed);
-    run_until(&mut w.app, "the SSH place", |a| {
-        a.places.all().len() > before
-    });
-    let id = w.app.places.all().last().unwrap().id();
-    assert!(w.app.places.ssh(id).unwrap().login_tab.is_some());
-    id
 }
 
 fn link_state(app: &App, id: PlaceId) -> Option<LinkState> {
@@ -646,57 +696,34 @@ fn remote_of(app: &App, id: PlaceId) -> vr_remote::remote::Remote {
     app.places.ssh(id).unwrap().live().unwrap().remote.clone()
 }
 
-/// The index of place `id`'s `SSH:` tab.
+/// The index of place `id`'s first server tab (the one opened with the place).
 fn main_tab(app: &App, id: PlaceId) -> usize {
     (app.terminal.tabs.iter())
-        .position(|t| t.role() == TermRole::SshMain(id))
-        .expect("the place's SSH tab")
-}
-
-/// The login tab opened again for place `id`, if one is in the panel.
-fn relogin(app: &App, id: PlaceId) -> Option<&TermTab> {
-    app.terminal.tabs.iter().find(|t| t.login_of == Some(id))
-}
-
-fn login_pid(app: &App, id: PlaceId) -> u32 {
-    (app.places.ssh(id).unwrap().login_tab.as_ref())
-        .and_then(|t| t.pid())
-        .expect("the place's hidden login runs")
+        .position(|t| t.place() == id)
+        .expect("the place's server tab")
 }
 
 // ---- close one place (AC-S3, SEC-S4, SEC-S7) -------------------------------------------------
 
-/// AC-S3: closing the SSH tab asks first while another server terminal of the place runs
-/// (Cancel selected; Cancel keeps all); Disconnect closes the place's tabs, its section and its
-/// link, and the local terminal, folder and recent lists are untouched.
+/// AC-S3, F11: closing a place (its section's x) whose server terminals only show their shell
+/// asks nothing; it closes the place's tabs, its section and its link, and the local terminal,
+/// folder and recent lists are untouched.
 #[test]
-fn close_ssh_tab_disconnects_place_only() {
-    let mut w = Tied(world(true, vec![Script::Ok]));
+fn close_place_disconnects_place_only() {
+    let mut w = Tied(world(true));
     let roots = w.app.workspace.paths();
     w.app.terminal.shell = Some(PathBuf::from("/bin/sh"));
     term::new_terminal(&mut w.app);
     let id = connect_place(&mut w, "bob@h");
-    // A second terminal of the place starts on its server.
+    // A second server terminal of the place (the panel's own new terminal is local, A12).
     w.app.focus = Focus::Terminal;
     w.app.terminal.active = main_tab(&w.app, id);
-    term::new_terminal(&mut w.app);
+    assert!(term::add_place_tab(&mut w.app, id, None));
     let places: Vec<PlaceId> = w.app.terminal.tabs.iter().map(|t| t.place()).collect();
     assert_eq!(places, vec![PlaceId::LOCAL, id, id]);
     let closes = w.fake.closes.load(Ordering::Relaxed);
-    let i = main_tab(&w.app, id);
-    term::close_tab_asking(&mut w.app, i);
-    assert_eq!(leave_asked(&w.app), Some(Leave::Place(id)));
-    let (title, message, buttons, selected) = confirm(&w.app);
-    assert_eq!(title, "Disconnect from bob@h");
-    assert!(message.contains("1 remote terminal"), "{message}");
-    assert_eq!(buttons, ["Disconnect", "Cancel"]);
-    assert_eq!(selected, 1, "Cancel first");
-    answer(&mut w.app, 1);
-    assert!(w.app.places.ssh(id).is_some_and(|s| s.is_live()));
-    assert_eq!(w.app.terminal.tabs.len(), 3, "Cancel closes nothing");
-    let i = main_tab(&w.app, id);
-    term::close_tab_asking(&mut w.app, i);
-    answer(&mut w.app, 0);
+    lifecycle::close_place_asking(&mut w.app, id);
+    assert!(w.app.dialog.is_none(), "only shells run: nothing asked");
     assert!(w.app.places.ssh(id).is_none(), "the place is closed");
     let left: Vec<(PlaceId, bool)> = (w.app.terminal.tabs.iter())
         .map(|t| (t.place(), t.running()))
@@ -718,24 +745,18 @@ fn close_ssh_tab_disconnects_place_only() {
     assert!(notices(&w.app).contains(&closed), "{}", notices(&w.app));
 }
 
-/// SEC-S4, SEC-S7: two hosts connected at once; closing one ends its helper, its link (one
-/// close of the backend) and its own login ssh, while the other host's link, login and tab
-/// run on untouched.
+/// SEC-S4, SEC-S7: two hosts connected at once; closing one ends its helper and its link (one
+/// close of the backend), while the other host's link and tab run on untouched.
 #[test]
 fn disconnect_one_of_two_hosts_leaves_other() {
-    let mut w = Tied(world(false, vec![Script::Ok, Script::Ok]));
-    sleeping_login(&w);
-    let a = connect_with_login(&mut w, "bob@h");
-    let b = connect_with_login(&mut w, "alice@h");
-    let (pid_a, pid_b) = (login_pid(&w.app, a), login_pid(&w.app, b));
+    let mut w = Tied(world(true));
+    let a = connect_place(&mut w, "bob@h");
+    let b = connect_place(&mut w, "alice@h");
     let (remote_a, remote_b) = (remote_of(&w.app, a), remote_of(&w.app, b));
     let closes = w.fake.closes.load(Ordering::Relaxed);
     w.app.notices.clear();
-    lifecycle::close_place_asking(&mut w.app, a);
-    assert!(
-        w.app.dialog.is_none(),
-        "nothing of bob@h is open: nothing is asked"
-    );
+    close_place(&mut w.app, a);
+    assert!(w.app.dialog.is_none());
     crate::remote::wait_closed(&mut w.app);
     assert_eq!(
         w.fake.closes.load(Ordering::Relaxed),
@@ -744,8 +765,6 @@ fn disconnect_one_of_two_hosts_leaves_other() {
     );
     assert_eq!(remote_a.state(), LinkState::Closed, "bob@h's helper ended");
     assert_eq!(remote_b.state(), LinkState::Connected);
-    wait_until("bob@h's login ssh to end", || !alive(pid_a));
-    assert!(alive(pid_b), "alice@h's login runs on");
     let ids: Vec<PlaceId> = w.app.places.all().iter().map(|s| s.id()).collect();
     assert_eq!(ids, vec![b]);
     let sections: Vec<PlaceId> = w.app.explorer.sections.iter().map(|s| s.place).collect();
@@ -759,7 +778,7 @@ fn disconnect_one_of_two_hosts_leaves_other() {
 }
 
 /// m1: with the user's own ControlPath vr-ide sends no `ssh -O exit` (the master is the
-/// user's); only vr-ide's own login ssh of the place ends. With vr-ide's own master the close
+/// user's). With vr-ide's own master the close
 /// sends `-O exit` and its socket folder goes. A shim stands in for ssh and logs each run.
 #[test]
 fn user_controlpath_no_o_exit() {
@@ -788,33 +807,15 @@ fn user_controlpath_no_o_exit() {
                 cwd: state.clone(),
             },
             cm,
-            forward_agent: false,
         };
-        // vr-ide's own login ssh of the place: a stand-in that runs until hung up.
-        let output = Arc::new(AtomicBool::new(false));
-        let login = term::spawn_link_login(
-            &app,
-            &output,
-            Path::new("/bin/sh"),
-            vec!["-c".into(), "sleep 30".into()],
-            &state,
-            Default::default(),
-            vec![("PATH".into(), "/usr/bin:/bin".into())],
-        )
-        .expect("the login stand-in");
-        term::push_tab(&mut app, login, PathBuf::from("/bin/sh"), output, false);
-        let last = app.terminal.tabs.len() - 1;
-        let login = term::take_tab(&mut app, last).unwrap();
-        let pid = login.pid().expect("a pid");
         {
             let ws = app.places.ssh_mut(fx.place).unwrap();
-            ws.login_tab = Some(login);
             let SshState::Live(live) = &mut ws.state else {
                 panic!("live");
             };
             live.link = Some(link);
         }
-        lifecycle::close_place_asking(&mut app, fx.place);
+        close_place(&mut app, fx.place);
         assert!(app.places.ssh(fx.place).is_none(), "owned {owned}: closed");
         crate::remote::wait_closed(&mut app);
         let ran = fs::read_to_string(&log).unwrap_or_default();
@@ -827,7 +828,6 @@ fn user_controlpath_no_o_exit() {
         } else {
             assert_eq!(ran, "", "nothing is sent to the user's master");
         }
-        wait_until("vr-ide's login ssh to end", || !alive(pid));
     }
 }
 
@@ -838,7 +838,7 @@ fn user_controlpath_no_o_exit() {
 /// is not a close).
 #[test]
 fn drop_shows_only_in_own_tabs() {
-    let mut w = Tied(world(true, vec![Script::Ok, Script::Ok]));
+    let mut w = Tied(world(true));
     let a = connect_place(&mut w, "bob@h");
     let b = connect_place(&mut w, "alice@h");
     supervise(&mut w.app, a, Hold { first: false });
@@ -848,7 +848,7 @@ fn drop_shows_only_in_own_tabs() {
     run_until(&mut w.app, "bob@h's drop", |app| {
         link_state(app, a) == Some(LinkState::Reconnecting { n: 1 }) && notices(app).contains(&lost)
     });
-    run_until(&mut w.app, "bob@h's SSH tab to show the drop", |app| {
+    run_until(&mut w.app, "bob@h's server tab to show the drop", |app| {
         app.terminal.tabs[main_tab(app, a)].status() == TermStatus::ConnectionLost
     });
     assert!(w.app.terminal.tabs[main_tab(&w.app, b)].running());
@@ -873,210 +873,91 @@ fn drop_shows_only_in_own_tabs() {
     }
 }
 
-// ---- the login of a place again (AC-R13, m3) --------------------------------------------------
-
-/// The link of a place needs a new login: its login tab opens once, named by its target, on
-/// this machine; once the master answers again the tab leaves the panel and the place keeps it
-/// running, and "reconnected" replaces the place's earlier notices.
-#[test]
-fn login_needed_opens_the_login_tab_of_its_place_once() {
-    let mut w = Tied(world(true, vec![Script::Ok]));
-    sleeping_login(&w);
-    let a = connect_place(&mut w, "bob@h");
-    supervise(&mut w.app, a, Hold { first: true });
-    w.app.notices.clear();
-    w.fake.handles.lock().unwrap()[0].kill();
-    run_until(&mut w.app, "the login tab of bob@h", |app| {
-        relogin(app, a).is_some()
-    });
-    assert_eq!(link_state(&w.app, a), Some(LinkState::LoginNeeded));
-    let tab = relogin(&w.app, a).unwrap();
-    assert_eq!(tab.title(), "SSH login: bob@h");
-    assert!(tab.place().is_local(), "ssh runs on this machine");
-    let opened = w.app.tf("rleave.login_opened", &[("target", &"bob@h")]);
-    assert!(notices(&w.app).contains(&opened), "{}", notices(&w.app));
-    // Asked again in the same cycle: no second tab.
-    lifecycle::apply(
-        &mut w.app,
-        a,
-        RemoteEvent::StateChanged(LinkState::LoginNeeded),
-    );
-    let logins = (w.app.terminal.tabs.iter())
-        .filter(|t| t.login_of == Some(a))
-        .count();
-    assert_eq!(logins, 1);
-    // The master answers again: the login goes out of view, kept by the place.
-    lifecycle::apply(
-        &mut w.app,
-        a,
-        RemoteEvent::StateChanged(LinkState::Reconnecting { n: 2 }),
-    );
-    assert!(relogin(&w.app, a).is_none());
-    let pid = login_pid(&w.app, a);
-    assert!(alive(pid), "the place keeps its login running");
-    lifecycle::apply(&mut w.app, a, RemoteEvent::Reconnected);
-    let reconnected = w.app.tf("rlife.reconnected", &[("target", &"bob@h")]);
-    let said = notices(&w.app);
-    assert!(said.contains(&reconnected), "{said}");
-    assert!(
-        !said.contains(&opened),
-        "the place's older notices go: {said}"
-    );
-}
-
-/// m3: a place's login needed while a connect to another host runs is queued (no second tab
-/// takes the keys); once that connect ends (here cancelled) the place's login tab opens.
-#[test]
-fn reopen_login_queued_behind_connect() {
-    let mut w = Tied(world(true, vec![Script::Ok, Script::UntilCancelled]));
-    sleeping_login(&w);
-    let a = connect_place(&mut w, "bob@h");
-    supervise(&mut w.app, a, Hold { first: true });
-    connect_to(&mut w.app, "alice@h");
-    run_until(&mut w.app, "alice@h's connect", |app| {
-        stage_is(app, |s| matches!(s, Stage::Progress(_)))
-    });
-    w.app.notices.clear();
-    w.fake.handles.lock().unwrap()[0].kill();
-    run_until(&mut w.app, "the queued login", |app| {
-        app.remote_ui.pending_login.contains(&a)
-    });
-    assert!(
-        relogin(&w.app, a).is_none(),
-        "no login takes the keys from the connect"
-    );
-    let needed = w.app.tf("rlife.login_needed", &[("target", &"bob@h")]);
-    assert!(notices(&w.app).contains(&needed), "{}", notices(&w.app));
-    w.app.handle_key(key(KeyCode::Esc));
-    run_until(&mut w.app, "the login after the connect", |app| {
-        app.remote_ui.connect.is_none() && relogin(app, a).is_some()
-    });
-    assert!(w.app.remote_ui.pending_login.is_empty());
-    assert_eq!(relogin(&w.app, a).unwrap().title(), "SSH login: bob@h");
-    let opened = w.app.tf("rleave.login_opened", &[("target", &"bob@h")]);
-    assert!(notices(&w.app).contains(&opened), "{}", notices(&w.app));
-}
-
 // ---- the next connect of a dropped place's target (review S10a) --------------------------------
 
-/// A place whose link needs a login again does not block its target, and the next connect to
-/// it fills that same place: its old link (supervisor, helper) ends and its login tab and old
-/// `SSH:` tab go, so a shared user ControlPath can never leave two live places on one target.
+/// A place whose link is down and still trying does not block its target, and the next started
+/// helper for it fills that same place: its old link (supervisor, helper) ends and its old
+/// server tab goes, so a shared user ControlPath can never leave two live places on one target.
 #[test]
 fn a_dropped_place_is_filled_by_the_next_connect_of_its_target() {
-    let mut w = Tied(world(true, vec![Script::Ok, Script::Ok]));
-    sleeping_login(&w);
+    let mut w = Tied(world(true));
     let a = connect_place(&mut w, "bob@h");
     let old = remote_of(&w.app, a);
     supervise(&mut w.app, a, Hold { first: true });
     w.fake.handles.lock().unwrap()[0].kill();
-    run_until(&mut w.app, "bob@h's login", |app| relogin(app, a).is_some());
-    connect_to(&mut w.app, "bob@h");
-    assert!(
-        w.app.remote_ui.connect.is_some(),
-        "the dropped place does not block its target"
-    );
+    run_until(&mut w.app, "bob@h's second try waiting", |app| {
+        link_state(app, a) == Some(LinkState::Reconnecting { n: 2 })
+    });
+    connect_to(&mut w.app, "bob@h").unwrap();
     run_until(&mut w.app, "the same place connected again", |app| {
         app.remote_ui.handover.is_none() && link_state(app, a) == Some(LinkState::Connected)
     });
     let ids: Vec<PlaceId> = w.app.places.all().iter().map(|s| s.id()).collect();
     assert_eq!(ids, vec![a], "one place on bob@h");
     assert_eq!(w.app.explorer.sections.len(), 1);
-    assert!(relogin(&w.app, a).is_none(), "the old login tab went");
-    let mains = (w.app.terminal.tabs.iter())
-        .filter(|t| t.role() == TermRole::SshMain(a))
+    let tabs = (w.app.terminal.tabs.iter())
+        .filter(|t| t.place() == a)
         .count();
-    assert_eq!(mains, 1, "one SSH tab");
+    assert_eq!(tabs, 1, "one server tab, the old one gone");
     assert!(w.app.terminal.tabs[main_tab(&w.app, a)].running());
     crate::remote::wait_closed(&mut w.app);
     assert_eq!(old.state(), LinkState::Closed, "the old link ended");
 }
 
+/// The place's link `drop`s into `want`, a state it does not come back from by itself; the
+/// next started helper for `bob@h` fills that same place (a dropped place never blocks its
+/// target) and its link is up again.
+fn filled_after(drop: impl FnOnce(&mut World, PlaceId), want: LinkState) {
+    let mut w = Tied(world(true));
+    let a = connect_place(&mut w, "bob@h");
+    drop(&mut w, a);
+    run_until(&mut w.app, "the dropped link", |app| {
+        link_state(app, a).as_ref() == Some(&want)
+    });
+    let connects = w.fake.connects.lock().unwrap().len();
+    connect_to(&mut w.app, "bob@h").unwrap();
+    run_until(&mut w.app, "the same place connected again", |app| {
+        app.remote_ui.handover.is_none() && link_state(app, a) == Some(LinkState::Connected)
+    });
+    assert!(w.fake.connects.lock().unwrap().len() > connects);
+    let ids: Vec<PlaceId> = w.app.places.all().iter().map(|s| s.id()).collect();
+    assert_eq!(ids, vec![a], "one place on bob@h");
+}
+
+#[test]
+fn a_closed_place_is_filled_by_the_next_connect_of_its_target() {
+    filled_after(
+        |w, id| remote_of(&w.app, id).shutdown(false),
+        LinkState::Closed,
+    );
+}
+
+#[test]
+fn a_failed_place_is_filled_by_the_next_connect_of_its_target() {
+    filled_after(
+        |w, id| {
+            let SshState::Live(live) = &mut w.app.places.ssh_mut(id).unwrap().state else {
+                panic!("a live place");
+            };
+            let fs = RemoteFs::new(live.remote.clone());
+            let sup = Supervisor::start(fs, Box::new(NeverBack), Box::new(NoWait));
+            live.life = Some(lifecycle::life_with(&live.remote, Some(sup)));
+            for h in w.fake.handles.lock().unwrap().iter() {
+                h.kill();
+            }
+        },
+        LinkState::Failed(FailReason::GaveUp),
+    );
+}
+
 // ---- fix round 1 (review S10b) ----------------------------------------------------------------
 
-/// The command line of process `pid`, its arguments joined by spaces.
-fn cmdline(pid: u32) -> String {
-    fs::read(format!("/proc/{pid}/cmdline"))
-        .map(|b| String::from_utf8_lossy(&b).replace('\0', " "))
-        .unwrap_or_default()
-}
-
-/// SEC-S4: the place's login ssh (with vr-ide's own master, the master itself) is hung up only
-/// after the helper ended and the link was closed over it: when the backend closes the link
-/// the login still runs and the helper is already gone.
+/// SEC-S4: the place's link is closed only after the helper ended: when the backend closes
+/// the link the helper is already gone.
 #[test]
-fn close_hangs_up_the_login_after_the_helper_and_the_master() {
-    let mut w = Tied(world(false, vec![Script::Ok]));
-    sleeping_login(&w);
-    let a = connect_with_login(&mut w, "bob@h");
-    let pid = login_pid(&w.app, a);
-    let remote = remote_of(&w.app, a);
-    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let spy = Arc::clone(&seen);
-    *w.fake.on_close.lock().unwrap() = Some(Arc::new(move || {
-        spy.lock()
-            .unwrap()
-            .push((alive(pid), remote.state() == LinkState::Closed));
-    }));
-    lifecycle::close_place_asking(&mut w.app, a);
-    assert!(w.app.places.ssh(a).is_none());
-    crate::remote::wait_closed(&mut w.app);
-    assert_eq!(
-        *seen.lock().unwrap(),
-        [(true, true)],
-        "one close, the login still running and the helper already ended"
-    );
-    wait_until("the login ssh to end after the close", || !alive(pid));
-}
-
-/// Makes the place's `SSH:` tab's shell ignore SIGHUP and SIGTERM, so the helper's `Shutdown`
-/// lasts until its SIGKILL (5 s after the hang-up, longer than [`crate::remote::CLOSE_WAIT`]).
-fn hold_the_ssh_tab(w: &mut World, id: PlaceId) {
-    w.app.focus = Focus::Terminal;
-    w.app.terminal.active = main_tab(&w.app, id);
-    term::paste(&mut w.app, "trap '' HUP TERM; echo held-$((2+3))");
-    w.app.handle_key(key(KeyCode::Enter));
-    crate::terminal_tests::wait_text(&w.app, "held-5");
-}
-
-/// SEC-S4 with a helper whose end takes longer than [`crate::remote::CLOSE_WAIT`]: a server
-/// program ignores SIGHUP and SIGTERM, so the helper ends it only by SIGKILL; the link is
-/// still closed only once the helper ended, and the login hung up only after that.
-#[test]
-fn close_waits_for_a_helper_whose_program_ignores_the_hang_up() {
-    let mut w = Tied(world(false, vec![Script::Ok]));
-    sleeping_login(&w);
-    let a = connect_with_login(&mut w, "bob@h");
-    hold_the_ssh_tab(&mut w, a);
-    let pid = login_pid(&w.app, a);
-    let remote = remote_of(&w.app, a);
-    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let spy = Arc::clone(&seen);
-    *w.fake.on_close.lock().unwrap() = Some(Arc::new(move || {
-        spy.lock()
-            .unwrap()
-            .push((alive(pid), remote.state() == LinkState::Closed));
-    }));
-    lifecycle::close_place_asking(&mut w.app, a);
-    assert!(w.app.places.ssh(a).is_none());
-    crate::remote::wait_closed(&mut w.app);
-    assert_eq!(
-        *seen.lock().unwrap(),
-        [(true, true)],
-        "one close, the login still running and the helper already ended"
-    );
-    wait_until("the login ssh to end after the close", || !alive(pid));
-}
-
-/// The window closes right after such a place was closed: its end keeps to the window's own
-/// bound instead of waiting for the helper's SIGKILL, so the link is closed while the helper
-/// still ends its program.
-#[test]
-fn the_window_close_does_not_wait_for_a_slow_helper_end() {
-    let mut w = Tied(world(false, vec![Script::Ok]));
-    sleeping_login(&w);
-    let a = connect_with_login(&mut w, "bob@h");
-    hold_the_ssh_tab(&mut w, a);
+fn close_closes_the_link_after_the_helper() {
+    let mut w = Tied(world(true));
+    let a = connect_place(&mut w, "bob@h");
     let remote = remote_of(&w.app, a);
     let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
     let spy = Arc::clone(&seen);
@@ -1085,7 +966,69 @@ fn the_window_close_does_not_wait_for_a_slow_helper_end() {
             .unwrap()
             .push(remote.state() == LinkState::Closed);
     }));
-    lifecycle::close_place_asking(&mut w.app, a);
+    close_place(&mut w.app, a);
+    assert!(w.app.places.ssh(a).is_none());
+    crate::remote::wait_closed(&mut w.app);
+    assert_eq!(
+        *seen.lock().unwrap(),
+        [true],
+        "one close, the helper already ended"
+    );
+}
+
+/// Makes the place's server tab's shell ignore SIGHUP and SIGTERM, so the helper's `Shutdown`
+/// lasts until its SIGKILL (5 s after the hang-up, longer than [`crate::remote::CLOSE_WAIT`]).
+fn hold_the_server_tab(w: &mut World, id: PlaceId) {
+    w.app.focus = Focus::Terminal;
+    w.app.terminal.active = main_tab(&w.app, id);
+    term::paste(&mut w.app, "trap '' HUP TERM; echo held-$((2+3))");
+    key(&mut w.app, KeyCode::Enter);
+    crate::terminal_tests::wait_text(&w.app, "held-5");
+}
+
+/// SEC-S4 with a helper whose end takes longer than [`crate::remote::CLOSE_WAIT`]: a server
+/// program ignores SIGHUP and SIGTERM, so the helper ends it only by SIGKILL; the link is
+/// still closed only once the helper ended.
+#[test]
+fn close_waits_for_a_helper_whose_program_ignores_the_hang_up() {
+    let mut w = Tied(world(true));
+    let a = connect_place(&mut w, "bob@h");
+    hold_the_server_tab(&mut w, a);
+    let remote = remote_of(&w.app, a);
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let spy = Arc::clone(&seen);
+    *w.fake.on_close.lock().unwrap() = Some(Arc::new(move || {
+        spy.lock()
+            .unwrap()
+            .push(remote.state() == LinkState::Closed);
+    }));
+    close_place(&mut w.app, a);
+    assert!(w.app.places.ssh(a).is_none());
+    crate::remote::wait_closed(&mut w.app);
+    assert_eq!(
+        *seen.lock().unwrap(),
+        [true],
+        "one close, the helper already ended"
+    );
+}
+
+/// The window closes right after such a place was closed: its end keeps to the window's own
+/// bound instead of waiting for the helper's SIGKILL, so the link is closed while the helper
+/// still ends its program.
+#[test]
+fn the_window_close_does_not_wait_for_a_slow_helper_end() {
+    let mut w = Tied(world(true));
+    let a = connect_place(&mut w, "bob@h");
+    hold_the_server_tab(&mut w, a);
+    let remote = remote_of(&w.app, a);
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let spy = Arc::clone(&seen);
+    *w.fake.on_close.lock().unwrap() = Some(Arc::new(move || {
+        spy.lock()
+            .unwrap()
+            .push(remote.state() == LinkState::Closed);
+    }));
+    close_place(&mut w.app, a);
     let started = Instant::now();
     crate::remote::shutdown(&mut w.app);
     let quit = started.elapsed();
@@ -1112,6 +1055,7 @@ fn closing_a_place_on_a_hung_link_does_not_hold_the_window() {
         app.places.ssh(fx.place).is_some_and(|s| s.watch.is_some()),
         "the place watches its file"
     );
+    close_place_tabs(&mut app, fx.place);
     fx.handle.cut();
     let started = Instant::now();
     lifecycle::close_place_asking(&mut app, fx.place);
@@ -1124,90 +1068,6 @@ fn closing_a_place_on_a_hung_link_does_not_hold_the_window() {
         took < crate::remote::CLOSE_WAIT,
         "the close took {took:?} on the UI thread"
     );
-}
-
-/// An ended login tab of a place (wrong password, ctrl+c): Enter opens that place's login
-/// again, never a local shell that would pass for it.
-#[test]
-fn enter_on_an_ended_login_tab_opens_the_place_login_again() {
-    let mut w = Tied(world(true, vec![Script::Ok]));
-    sleeping_login(&w);
-    let a = connect_place(&mut w, "bob@h");
-    supervise(&mut w.app, a, Hold { first: true });
-    w.fake.handles.lock().unwrap()[0].kill();
-    run_until(&mut w.app, "the login tab of bob@h", |app| {
-        relogin(app, a).is_some()
-    });
-    let old = relogin(&w.app, a).unwrap().pid().expect("a pid");
-    relogin(&w.app, a).unwrap().hang_up();
-    run_until(&mut w.app, "the login to end", |app| {
-        relogin(app, a).is_some_and(|t| !t.running())
-    });
-    *w.fake.login_cmd.lock().unwrap() = Some((
-        PathBuf::from("/bin/sh"),
-        vec!["-c".into(), "sleep 31".into()],
-    ));
-    w.app.focus = Focus::Terminal;
-    w.app.terminal.active = (w.app.terminal.tabs.iter())
-        .position(|t| t.login_of == Some(a))
-        .unwrap();
-    w.app.handle_key(key(KeyCode::Enter));
-    let logins: Vec<&TermTab> = (w.app.terminal.tabs.iter())
-        .filter(|t| t.login_of == Some(a))
-        .collect();
-    assert_eq!(logins.len(), 1, "one login tab of bob@h");
-    let tab = logins[0];
-    assert!(tab.running());
-    assert_eq!(tab.title(), "SSH login: bob@h");
-    let pid = tab.pid().expect("a pid");
-    assert_ne!(pid, old);
-    // The login was forked a moment ago: until its exec is done, /proc shows no command line.
-    let end = Instant::now() + Duration::from_secs(10);
-    while !cmdline(pid).contains("sleep 31") && alive(pid) && Instant::now() < end {
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    assert!(
-        cmdline(pid).contains("sleep 31"),
-        "the place's login: {}",
-        cmdline(pid)
-    );
-}
-
-/// D205: an ended login tab of a place whose link waits for no login (it came back by itself,
-/// or it failed): Enter closes the tab and opens nothing, so no `ssh … -N` labelled "SSH
-/// login" is left in the panel for a place that is connected.
-#[test]
-fn enter_on_an_ended_login_tab_of_a_place_not_waiting_only_closes_it() {
-    let mut w = Tied(world(true, vec![Script::Ok]));
-    sleeping_login(&w);
-    let a = connect_place(&mut w, "bob@h");
-    assert_eq!(link_state(&w.app, a), Some(LinkState::Connected));
-    let grid = vr_term::Grid {
-        rows: 10,
-        cols: 80,
-        ..vr_term::Grid::default()
-    };
-    let mut ended = TermTab::fake(grid, "ssh", TermStatus::Exited(255));
-    ended.login_of = Some(a);
-    w.app.terminal.tabs.push(ended);
-    let before = w.app.terminal.tabs.len();
-    w.app.terminal.visible = true;
-    w.app.terminal.active = before - 1;
-    w.app.focus = Focus::Terminal;
-    w.app.handle_key(key(KeyCode::Enter));
-    assert!(
-        relogin(&w.app, a).is_none(),
-        "no login opens for a connected place: {:?}",
-        (w.app.terminal.tabs.iter())
-            .map(|t| t.title())
-            .collect::<Vec<_>>()
-    );
-    assert_eq!(
-        w.app.terminal.tabs.len(),
-        before - 1,
-        "the ended tab is closed"
-    );
-    assert_eq!(link_state(&w.app, a), Some(LinkState::Connected));
 }
 
 /// D205: the window's close takes each place's watches and git out on the worker that ends its
@@ -1278,17 +1138,6 @@ fn closing_a_place_ends_its_terminals_only() {
     }
 }
 
-/// The closed place's queued login goes; another place's stays queued.
-#[test]
-fn closing_a_place_drops_its_queued_login_only() {
-    let (app, fx) = window(&[]);
-    let mut app = TiedApp(app);
-    let other = app.places.test_add("alice@h");
-    app.remote_ui.pending_login = vec![fx.place, other];
-    lifecycle::disconnect_place(&mut app, fx.place);
-    assert_eq!(app.remote_ui.pending_login, vec![other]);
-}
-
 /// The ssh master answers no more and hangs on its check.
 struct Stuck {
     entered: Arc<AtomicBool>,
@@ -1316,7 +1165,7 @@ impl Connector for Stuck {
 /// returns at once) and the window's close waits for them only within its bound.
 #[test]
 fn a_hung_master_and_supervisor_do_not_hold_the_close() {
-    let mut w = Tied(world(true, vec![Script::Ok]));
+    let mut w = Tied(world(true));
     let a = connect_place(&mut w, "bob@h");
     let entered = Arc::new(AtomicBool::new(false));
     let release = Arc::new(AtomicBool::new(false));
@@ -1328,7 +1177,7 @@ fn a_hung_master_and_supervisor_do_not_hold_the_close() {
             entered: Arc::clone(&entered),
             release: Arc::clone(&release),
         };
-        let fs = live.server.clone().unwrap();
+        let fs = RemoteFs::new(live.remote.clone());
         let sup = Supervisor::start(fs, Box::new(stuck), Box::new(Hold { first: true }));
         live.life = Some(lifecycle::life_with(&live.remote, Some(sup)));
     }
@@ -1391,58 +1240,55 @@ fn save_all_closes_the_place_once_its_save_lands() {
     assert!(notices(&app).contains(&closed), "{}", notices(&app));
 }
 
-/// Closing a place while a connect to its target runs (Enter on its header, then its x) ends
-/// that connect too: it would bring the place back.
+/// Closing a place while a started helper for its target is still being handed to the window
+/// ends that handover too: it would bring the place back.
 #[test]
-fn closing_a_place_ends_a_connect_to_its_target() {
-    let mut w = Tied(world(true, vec![Script::Ok, Script::UntilCancelled]));
-    sleeping_login(&w);
+fn closing_a_place_ends_a_handover_to_its_target() {
+    let mut w = Tied(world(true));
     let a = connect_place(&mut w, "bob@h");
     supervise(&mut w.app, a, Hold { first: true });
     w.fake.handles.lock().unwrap()[0].kill();
-    run_until(&mut w.app, "bob@h's login", |app| relogin(app, a).is_some());
-    connect_to(&mut w.app, "bob@h");
-    run_until(&mut w.app, "the connect to bob@h", |app| {
-        stage_is(app, |s| matches!(s, Stage::Progress(_)))
+    run_until(&mut w.app, "bob@h's second try waiting", |app| {
+        link_state(app, a) == Some(LinkState::Reconnecting { n: 2 })
     });
+    connect_to(&mut w.app, "bob@h").unwrap();
+    assert!(w.app.remote_ui.handover.is_some());
     lifecycle::close_place_asking(&mut w.app, a);
     assert!(w.app.places.ssh(a).is_none());
     assert!(
-        w.app.remote_ui.connect.is_none(),
-        "the connect to bob@h ended"
+        w.app.remote_ui.handover.is_none(),
+        "the handover to bob@h ended"
     );
-    assert!(w.app.remote_ui.handover.is_none());
-    let fake = Arc::clone(&w.fake);
-    run_until(&mut w.app, "the connect's worker to stop", |_| {
-        fake.cancelled_seen.load(Ordering::Relaxed)
-    });
+    for _ in 0..20 {
+        w.app.tick(Instant::now());
+        std::thread::sleep(Duration::from_millis(5));
+    }
     assert!(w.app.places.all().is_empty(), "no place came back");
 }
 
-/// USER-13: Retry on a place whose link closed for good connects again by itself (no "disconnect
-/// and connect again") and the same place takes the new link.
+/// SEC-S2-26: Retry on a place whose link closed for good starts no connect: it says the place
+/// is not connected, and the place stays as it is.
 #[test]
-fn retry_on_a_closed_link_connects_again_into_the_same_place() {
-    let mut w = Tied(world(true, vec![Script::Ok, Script::Ok]));
+fn retry_on_a_closed_link_starts_nothing() {
+    let mut w = Tied(world(true));
     let a = connect_place(&mut w, "bob@h");
-    let old = remote_of(&w.app, a);
-    old.shutdown(true);
+    remote_of(&w.app, a).shutdown(true);
     assert_eq!(link_state(&w.app, a), Some(LinkState::Closed));
+    let (plans, connects) = (
+        w.fake.plans.load(Ordering::Relaxed),
+        w.fake.connects.lock().unwrap().len(),
+    );
     w.app.notices.clear();
-    lifecycle::reconnect_place(&mut w.app, a);
-    assert!(w.app.remote_ui.connect.is_some(), "{}", notices(&w.app));
-    let again = w.app.tf("rleave.connecting_again", &[("target", &"bob@h")]);
-    assert_eq!(notices(&w.app), again);
-    // The connect carries the place's own folders (S11): it opens them, no picker asks again.
-    run_until(&mut w.app, "the same place connected again", |app| {
-        assert!(
-            app.folder_picker.is_none(),
-            "the place's folder is asked again"
-        );
-        app.remote_ui.handover.is_none() && link_state(app, a) == Some(LinkState::Connected)
-    });
-    let ids: Vec<PlaceId> = w.app.places.all().iter().map(|s| s.id()).collect();
-    assert_eq!(ids, vec![a], "one place on bob@h");
+    lifecycle::retry_place(&mut w.app, a);
+    assert_eq!(notices(&w.app), w.app.t("rleave.not_remote"));
+    assert!(w.app.remote_ui.handover.is_none());
+    assert_eq!(w.fake.plans.load(Ordering::Relaxed), plans, "no plan");
+    assert_eq!(
+        w.fake.connects.lock().unwrap().len(),
+        connects,
+        "no connect"
+    );
+    assert_eq!(link_state(&w.app, a), Some(LinkState::Closed));
     assert_eq!(
         w.app.places.ssh(a).unwrap().ws.paths(),
         vec![PathBuf::from("/home/bob/proj")],

@@ -91,7 +91,6 @@ fn bare_app(ws: Workspace) -> App {
 fn reloaded_app(state: &Path, pid: u32) -> App {
     let started = session::start_reload(state, pid);
     let mut app = bare_app(started.workspace);
-    app.remote_ui.load(state);
     session::restore(&mut app, started.restore);
     app
 }
@@ -796,5 +795,715 @@ fn reload_flag_takes_one_pid_and_stands_alone() {
         &["--reload", "42", "src"],
     ] {
         assert!(reload::take_flag(&mut os(bad)).is_err(), "{bad:?}");
+    }
+}
+
+/// An editor-strip terminal (an SSH tab, D1) is never handed over: the command it runs is not
+/// recorded and the reloaded window gets no tab for it.
+#[test]
+fn reload_never_hands_over_an_editor_strip_terminal() {
+    let mut f = fx();
+    first_terminal(&mut f.app);
+    start_job(&mut f.app, "sleep 30", "sleep", 1);
+    f.app.run_command("terminal.new", CmdArgs::None);
+    wait_idle(&f.app);
+    // The tab running sleep becomes an editor-strip terminal; the idle shell stays in the panel.
+    let tab = f.app.terminal.tabs.remove(0);
+    f.app.terminal.active = 0;
+    let conn = crate::ssh_conn::model::ConnId([1; 16]);
+    let server = f.app.places.test_add("web-prod");
+    crate::commands::terminal::open_editor_tab(&mut f.app, tab, conn, server, "web-prod");
+    assert_eq!(session::kept_terminals(&f.app), [0]);
+
+    reload::request_with(&mut f.app, Ok(f.exe.clone()));
+    assert!(f.app.quit, "{:?}", texts(&f.app));
+    let plan = f.app.reload.clone().expect("a plan");
+    assert_eq!(
+        (plan.commands, plan.skipped),
+        (0, 0),
+        "sleep is not handed over"
+    );
+    crate::commands::terminal::shutdown(&mut f.app);
+
+    let started = session::start_reload(&f.state, plan.pid);
+    let mut app = bare_app(started.workspace);
+    session::restore(&mut app, started.restore);
+    assert_eq!(app.terminal.tabs.len(), 1, "the panel's shell only");
+    assert!(app.terminal.editor.is_empty());
+    crate::commands::terminal::shutdown(&mut app);
+}
+
+// ---- saved SSH connections: the quit and reload guards, the end before the exec (S2-18b) ----
+
+mod ssh_guards {
+    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::{AtomicI32, Ordering};
+    use std::sync::mpsc::Sender;
+    use std::sync::{Arc, Mutex};
+
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use vr_remote::error::{ConnectError, Step};
+    use vr_remote::remote::{FailReason, Remote};
+    use vr_remote::ssh::argv::SshEndpoint;
+    use vr_remote::ssh::control::ControlMaster;
+    use vr_remote::ssh::install::ConnectOptions;
+    use vr_remote::ssh::master::{MasterError, MasterExit, MasterSpec, SshNamesError};
+    use vr_remote::supervisor::{Attempt as Launch, Connector, RestartFn, Stop};
+
+    use super::*;
+    use crate::commands::dialog::DialogAction;
+    use crate::remote::connect::{Link, PlanRequest};
+    use crate::ssh_conn::askpass::GHost;
+    use crate::ssh_conn::attempt::{Backend, MasterHandle, Question, Questions, lock_id};
+    use crate::ssh_conn::connector::Connectors;
+    use crate::ssh_conn::model::{
+        AuthKind, Busy, ConnId, ConnState, Fail, SavedConnection, Started, StoreKind, TermId,
+    };
+    use crate::ssh_conn::registry;
+    use crate::ssh_conn::secret_store::MemoryStore;
+    use crate::ssh_conn::store::{AuthChoice, Draft, Store};
+    use crate::ui::dialog::{ConfirmDialog, DialogWidget};
+
+    fn entry(n: u8) -> SavedConnection {
+        SavedConnection {
+            id: ConnId([n; 16]),
+            name: format!("box{n}"),
+            host: "box.example".into(),
+            port: 22,
+            user: Some("dev".into()),
+            auth: AuthKind::Default,
+            start_folder: Some(PathBuf::from("/srv/app")),
+            has_password: false,
+            has_passphrase: false,
+        }
+    }
+
+    /// Saved connections whose rows read `rows` (state, terminals), as the registry's pass
+    /// leaves them.
+    fn with_rows(app: &mut App, rows: Vec<(ConnState, usize)>) {
+        let entries = (1..=rows.len()).map(|n| entry(n as u8)).collect();
+        app.ssh.registry.set_entries(entries);
+        let mut next = 0;
+        for (n, (state, tabs)) in rows.into_iter().enumerate() {
+            let v = app
+                .ssh
+                .registry
+                .get_mut(&ConnId([n as u8 + 1; 16]))
+                .unwrap();
+            v.state = state;
+            v.tabs = (0..tabs)
+                .map(|_| {
+                    next += 1;
+                    TermId(next)
+                })
+                .collect();
+        }
+    }
+
+    fn connected(app: &mut App) -> ConnState {
+        ConnState::Connected {
+            place: app.places.test_add("web-prod"),
+        }
+    }
+
+    fn confirm(app: &App) -> &ConfirmDialog {
+        match &app.dialog.as_ref().expect("a dialog").widget {
+            DialogWidget::Confirm(c) => c,
+            DialogWidget::Prompt(_) => panic!("a prompt is open"),
+        }
+    }
+
+    fn action(app: &App) -> Option<&DialogAction> {
+        app.dialog.as_ref().map(|d| &d.action)
+    }
+
+    fn key_at(app: &mut App, code: KeyCode, at: Instant) {
+        app.handle_key_at(KeyEvent::new(code, KeyModifiers::NONE), at);
+    }
+
+    /// Asserts the open question starts on its last button ([Cancel]) behind the 500 ms input
+    /// guard of its first.
+    fn assert_guarded_on_cancel(app: &App) {
+        let d = confirm(app);
+        assert_eq!(d.selected, d.buttons.len() - 1, "{:?}", d.buttons);
+        let g = d.guard.expect("an input guard");
+        assert_eq!((g.accept, g.span), (0, Duration::from_millis(500)));
+        assert_eq!(g.start(), d.buttons.len() - 1);
+    }
+
+    /// SEC-S2-22/23, UI spec S10: the reload and quit questions name the open connections and
+    /// their terminals by count, in plain words, start on Cancel and are guarded. A connect in
+    /// progress or a failed row is not an open connection.
+    #[test]
+    fn reload_and_quit_guards_name_the_open_connections_and_their_terminals() {
+        let (mut app, _) = test_app(Path::new("/p"));
+        let up = connected(&mut app);
+        with_rows(&mut app, vec![(up, 2)]);
+        app.run_command("ide.reload", CmdArgs::None);
+        assert!(matches!(action(&app), Some(DialogAction::Reload)));
+        let d = confirm(&app);
+        assert_eq!(d.title, "Reload vr-ide");
+        assert_eq!(
+            d.message,
+            "1 SSH connection is open (2 terminals); reloading disconnects it and does not \
+             reopen its terminals."
+        );
+        assert_eq!(d.buttons, ["Reload", "Cancel"]);
+        assert_guarded_on_cancel(&app);
+        assert!(
+            app.reload.is_none() && !app.quit,
+            "nothing ends before the answer"
+        );
+
+        let (mut app, _) = test_app(Path::new("/p"));
+        let (a, b) = (connected(&mut app), connected(&mut app));
+        let failed = ConnState::Failed {
+            fail: Fail::Offline,
+            details: None,
+        };
+        with_rows(
+            &mut app,
+            vec![
+                (a, 1),
+                (ConnState::Busy(Busy::Reconnecting { n: 2 }), 2),
+                (ConnState::Busy(Busy::Connecting), 4),
+                (failed, 5),
+                (b, 0),
+            ],
+        );
+        app.run_command("app.quit", CmdArgs::None);
+        assert!(matches!(
+            action(&app),
+            Some(DialogAction::QuitConnections { discard: false })
+        ));
+        let d = confirm(&app);
+        assert_eq!(d.title, "Quit");
+        assert_eq!(
+            d.message,
+            "3 SSH connections are open (3 terminals); quitting disconnects them."
+        );
+        assert_eq!(d.buttons, ["Quit anyway", "Cancel"]);
+        assert_guarded_on_cancel(&app);
+        assert!(!app.quit);
+
+        for (tabs, words) in [(1, "(1 terminal)"), (0, "(no terminals)")] {
+            let (mut app, _) = test_app(Path::new("/p"));
+            let up = connected(&mut app);
+            with_rows(&mut app, vec![(up, tabs)]);
+            app.run_command("app.quit", CmdArgs::None);
+            assert_eq!(
+                confirm(&app).message,
+                format!("1 SSH connection is open {words}; quitting disconnects it.")
+            );
+        }
+    }
+
+    /// A project replace that writes files refuses the reload before the connections question
+    /// opens.
+    #[test]
+    fn reload_with_a_running_replace_shows_the_refusal_and_no_question() {
+        let (mut app, _) = test_app(Path::new("/p"));
+        let up = connected(&mut app);
+        with_rows(&mut app, vec![(up, 1)]);
+        crate::commands::search::tests::stuck_job(
+            &mut app,
+            crate::commands::search::JobKind::Apply,
+        );
+        app.run_command("ide.reload", CmdArgs::None);
+        assert!(app.dialog.is_none(), "no question");
+        assert!(
+            texts(&app)
+                .iter()
+                .any(|t| t.contains("while a project replace writes")),
+            "{:?}",
+            texts(&app)
+        );
+    }
+
+    /// No open connection: neither question appears (rows that connect, failed or idle do not
+    /// count); the reload and the quit go on as before.
+    #[test]
+    fn reload_and_quit_ask_nothing_more_without_an_open_connection() {
+        let rows = || {
+            vec![
+                (ConnState::Idle, 0),
+                (ConnState::Busy(Busy::Connecting), 1),
+                (
+                    ConnState::Failed {
+                        fail: Fail::Offline,
+                        details: None,
+                    },
+                    1,
+                ),
+            ]
+        };
+        let (mut app, _) = test_app(Path::new("/p"));
+        with_rows(&mut app, rows());
+        app.state_dir = None;
+        app.run_command("ide.reload", CmdArgs::None);
+        assert!(app.dialog.is_none());
+        assert!(
+            texts(&app).iter().any(|t| t.contains("no state folder")),
+            "the reload ran: {:?}",
+            texts(&app)
+        );
+
+        let (mut app, _) = test_app(Path::new("/p"));
+        with_rows(&mut app, rows());
+        app.run_command("app.quit", CmdArgs::None);
+        assert!(app.dialog.is_none());
+        assert!(app.quit, "nothing to ask: the quit goes on");
+    }
+
+    /// The reload question's input guard (UI spec, ConfirmDialog input guard): Enter in the
+    /// first 500 ms and Enter on [Cancel] never reload; Left then an early Enter does nothing;
+    /// Enter on [Reload] after the guard runs the reload.
+    #[test]
+    fn reload_guard_enter_inside_the_guard_or_on_cancel_never_reloads() {
+        let (mut app, _) = test_app(Path::new("/p"));
+        app.state_dir = None;
+        let up = connected(&mut app);
+        with_rows(&mut app, vec![(up, 0)]);
+        let reloaded = |app: &App| texts(app).iter().any(|t| t.contains("no state folder"));
+
+        let t0 = Instant::now();
+        app.run_command("ide.reload", CmdArgs::None);
+        let ms = |n| t0 + Duration::from_millis(n);
+        key_at(&mut app, KeyCode::Enter, ms(100));
+        assert!(app.dialog.is_some(), "a key inside the guard is dropped");
+        key_at(&mut app, KeyCode::Enter, ms(700));
+        assert!(app.dialog.is_none(), "Enter on Cancel cancels");
+        assert!(!reloaded(&app));
+
+        let t0 = Instant::now();
+        app.run_command("ide.reload", CmdArgs::None);
+        let ms = |n| t0 + Duration::from_millis(n);
+        key_at(&mut app, KeyCode::Left, ms(700));
+        assert_eq!(confirm(&app).selected, 0);
+        key_at(&mut app, KeyCode::Enter, ms(800));
+        assert!(app.dialog.is_some(), "the focus move restarted the guard");
+        assert!(!reloaded(&app));
+        key_at(&mut app, KeyCode::Enter, ms(1300));
+        assert!(app.dialog.is_none());
+        assert!(reloaded(&app), "Reload runs the reload: {:?}", texts(&app));
+    }
+
+    /// The quit question covers the running terminals too (one question, D199): Quit anyway
+    /// quits without a second question; Esc keeps the window.
+    #[test]
+    fn quit_guard_names_running_local_terminals_once_and_quit_anyway_quits() {
+        let mut f = fx();
+        first_terminal(&mut f.app);
+        let up = connected(&mut f.app);
+        with_rows(&mut f.app, vec![(up, 2)]);
+        let t0 = Instant::now();
+        f.app.run_command("app.quit", CmdArgs::None);
+        assert_eq!(
+            confirm(&f.app).message,
+            "1 SSH connection is open (2 terminals); quitting disconnects it. 1 terminal still \
+             running; quitting ends it."
+        );
+        let ms = |n| t0 + Duration::from_millis(n);
+        key_at(&mut f.app, KeyCode::Esc, ms(700));
+        assert!(f.app.dialog.is_none() && !f.app.quit);
+
+        let t0 = Instant::now();
+        f.app.run_command("app.quit", CmdArgs::None);
+        let ms = |n| t0 + Duration::from_millis(n);
+        key_at(&mut f.app, KeyCode::Left, ms(700));
+        key_at(&mut f.app, KeyCode::Enter, ms(1300));
+        assert!(f.app.dialog.is_none(), "no second question");
+        assert!(f.app.quit);
+        crate::commands::terminal::shutdown(&mut f.app);
+    }
+
+    /// With unsaved files the connections join the one unsaved question, which then starts on
+    /// Cancel behind the guard; `/q!` asks the connections question and then discards.
+    #[test]
+    fn quit_with_unsaved_files_asks_one_question_and_q_bang_still_asks_about_connections() {
+        let mut f = fx();
+        let file = f.project.join("a.txt");
+        std::fs::write(&file, "a").unwrap();
+        f.app.open_path(&file).unwrap();
+        f.app.docs[0].buffer.insert_text("b");
+        let up = connected(&mut f.app);
+        with_rows(&mut f.app, vec![(up, 1)]);
+        f.app.run_command("app.quit", CmdArgs::None);
+        assert!(matches!(action(&f.app), Some(DialogAction::Quit)));
+        let d = confirm(&f.app);
+        assert!(
+            d.message.starts_with(
+                "1 SSH connection is open (1 terminal); quitting disconnects it. 1 unsaved file"
+            ),
+            "{}",
+            d.message
+        );
+        assert_guarded_on_cancel(&f.app);
+        f.app.dialog = None;
+
+        crate::commands::app::quit_discarding(&mut f.app);
+        assert!(matches!(
+            action(&f.app),
+            Some(DialogAction::QuitConnections { discard: true })
+        ));
+        assert_guarded_on_cancel(&f.app);
+        let t0 = Instant::now();
+        let ms = |n| t0 + Duration::from_millis(n);
+        key_at(&mut f.app, KeyCode::Left, ms(700));
+        key_at(&mut f.app, KeyCode::Enter, ms(1300));
+        assert!(
+            f.app.dialog.is_none(),
+            "no unsaved-files question after /q!"
+        );
+        assert!(f.app.quit);
+        assert!(
+            !f.app.exit_messages.is_empty(),
+            "the buffer is kept in recovery"
+        );
+    }
+
+    // ---- the end before the exec, on fake connections ----
+
+    /// What the fakes of one window share.
+    struct Rig {
+        state: PathBuf,
+        next_pid: AtomicI32,
+        /// Pids of the masters started, and of the masters whose end ran.
+        started: Mutex<Vec<i32>>,
+        ended: Mutex<Vec<i32>>,
+        helpers: Mutex<Vec<Remote>>,
+        handles: Mutex<Vec<vr_remote::testkit::ServerHandle>>,
+        install: tempfile::TempDir,
+        /// The supervisor's own end takes this long (a reconnect that does not stop).
+        stuck: Mutex<Option<Duration>>,
+    }
+
+    struct FakeQuestions;
+
+    impl Questions for FakeQuestions {
+        fn master_env(&self, _exe: &Path) -> Vec<(OsString, OsString)> {
+            Vec::new()
+        }
+
+        fn register(&mut self, _: i32, _: u64, _: &SavedConnection, _: &GHost) {}
+
+        fn poll(&mut self) -> Vec<Question> {
+            Vec::new()
+        }
+    }
+
+    /// A master whose end is recorded, then removes the socket folder as a real end does.
+    struct FakeMaster {
+        rig: Arc<Rig>,
+        pid: i32,
+    }
+
+    impl MasterHandle for FakeMaster {
+        fn pid(&self) -> i32 {
+            self.pid
+        }
+
+        fn names(&self) -> Result<GHost, SshNamesError> {
+            Ok(GHost {
+                user: "dev".into(),
+                hostname: "box.example".into(),
+                host_key_alias: None,
+                port: 22,
+            })
+        }
+
+        fn keeps_host_keys(&self) -> bool {
+            true
+        }
+
+        fn wait_up(&self, _: &Link, _: Duration, _: &AtomicBool) -> Result<(), MasterExit> {
+            Ok(())
+        }
+
+        fn exited(&self) -> bool {
+            false
+        }
+
+        fn stderr_tail(&self) -> Vec<u8> {
+            Vec::new()
+        }
+
+        fn end(self: Box<Self>, link: &Link) {
+            self.rig.ended.lock().unwrap().push(self.pid);
+            if let Some(dir) = link.cm.socket().and_then(Path::parent) {
+                crate::ssh_conn::attempt::remove_cm_dir(dir);
+            }
+        }
+    }
+
+    struct FakeBackend(Arc<Rig>);
+
+    impl Backend for FakeBackend {
+        fn askpass_exe(&self) -> io::Result<PathBuf> {
+            Ok(PathBuf::from("/usr/bin/vr-ide"))
+        }
+
+        fn plan(&self, req: &PlanRequest) -> Result<Link, ConnectError> {
+            let cm = ControlMaster::plan_owned(&req.state_dir, None)?;
+            Ok(Link {
+                ep: SshEndpoint {
+                    ssh: PathBuf::from("/usr/bin/ssh"),
+                    target: req.words.clone(),
+                    path_env: req.path_env.clone(),
+                    env_remove: Vec::new(),
+                    cwd: req.state_dir.clone(),
+                },
+                cm,
+            })
+        }
+
+        fn questions(&self, _: &Path) -> io::Result<Box<dyn Questions>> {
+            Ok(Box::new(FakeQuestions))
+        }
+
+        fn spawn_master(
+            &self,
+            _: &Link,
+            _: &MasterSpec,
+            _: &AtomicBool,
+        ) -> Result<Box<dyn MasterHandle>, MasterError> {
+            let pid = self.0.next_pid.fetch_add(1, Ordering::SeqCst);
+            self.0.started.lock().unwrap().push(pid);
+            Ok(Box::new(FakeMaster {
+                rig: self.0.clone(),
+                pid,
+            }))
+        }
+
+        fn start_helper(
+            &self,
+            _: &Link,
+            _: ConnectOptions,
+            _: Sender<Step>,
+            _: Arc<AtomicBool>,
+        ) -> Result<Remote, ConnectError> {
+            self.0
+                .helpers
+                .lock()
+                .unwrap()
+                .pop()
+                .ok_or(ConnectError::MasterGone)
+        }
+
+        fn open_root(&self, _: &Remote, folder: &Path) -> Result<PathBuf, String> {
+            Ok(folder.to_path_buf())
+        }
+    }
+
+    /// The reconnect side of a live connection: its master stays up; its end takes
+    /// [`Rig::stuck`] when set.
+    struct FakeConn(Arc<Rig>);
+
+    impl Connector for FakeConn {
+        fn master_alive(&mut self) -> bool {
+            true
+        }
+
+        fn launch(&mut self, _: bool, _: &Stop) -> Launch {
+            Launch {
+                result: Err(ConnectError::HashMismatch),
+                installed: false,
+            }
+        }
+    }
+
+    impl Drop for FakeConn {
+        fn drop(&mut self) {
+            let stuck = *self.0.stuck.lock().unwrap();
+            if let Some(takes) = stuck {
+                std::thread::sleep(takes);
+            }
+        }
+    }
+
+    struct FakeConnectors(Arc<Rig>);
+
+    impl Connectors for FakeConnectors {
+        fn connector(&self, _: &Link, _: ConnectOptions, _: Box<RestartFn>) -> Box<dyn Connector> {
+            Box::new(FakeConn(self.0.clone()))
+        }
+
+        fn start_master(
+            &self,
+            _: &Link,
+            _: &MasterSpec,
+            _: &Stop,
+            _: &mut dyn FnMut(&dyn MasterHandle),
+        ) -> Result<Box<dyn MasterHandle>, FailReason> {
+            Err(FailReason::Connect(ConnectError::MasterGone))
+        }
+    }
+
+    struct Window {
+        app: App,
+        rig: Arc<Rig>,
+        /// The saved connections, in the order they connected.
+        ids: Vec<ConnId>,
+        _remote: Arc<crate::remote_connect_tests::Fake>,
+        _state: tempfile::TempDir,
+    }
+
+    /// Saves `box{k}` for `k` in `1..=n` in the store file under `state`; their ids.
+    fn save_entries(state: &Path, n: u8) -> Vec<ConnId> {
+        let store = Store::new(state);
+        (1..=n)
+            .map(|k| {
+                let d = Draft {
+                    name: format!("box{k}"),
+                    host: "box.example".into(),
+                    port: "22".into(),
+                    user: "dev".into(),
+                    auth: AuthChoice::Default,
+                    start_folder: "/srv/app".into(),
+                    ..Draft::default()
+                };
+                let saved = store.save(None, &d, Path::new("/home/user")).unwrap();
+                saved.conn.id
+            })
+            .collect()
+    }
+
+    /// A window with saved connections `box1..=boxn` in its store file, read as the window's
+    /// start does, each connected on fakes (no ssh runs).
+    fn window_up(n: u8) -> Window {
+        let mut app = crate::app_tests::empty_app();
+        let state = tempfile::Builder::new().prefix("rl-").tempdir().unwrap();
+        app.state_dir = Some(state.path().to_path_buf());
+        let rig = Arc::new(Rig {
+            state: state.path().to_path_buf(),
+            next_pid: AtomicI32::new(100),
+            started: Mutex::default(),
+            ended: Mutex::default(),
+            helpers: Mutex::default(),
+            handles: Mutex::default(),
+            install: tempfile::tempdir().unwrap(),
+            stuck: Mutex::new(None),
+        });
+        let remote = crate::remote_connect_tests::Fake::new(true);
+        app.remote_ui.backend = remote.clone();
+        let reg = &mut app.ssh.registry;
+        reg.set_backend(Arc::new(FakeBackend(rig.clone())));
+        reg.set_connectors(Arc::new(FakeConnectors(rig.clone())));
+        reg.set_secret_store(Arc::new(MemoryStore::new(StoreKind::SecretService)));
+        let ids = save_entries(state.path(), n);
+        crate::session::load_saved_connections(&mut app);
+        for (k, &id) in (1..).zip(&ids) {
+            let (r, h) = vr_remote::testkit::remote(rig.install.path());
+            rig.helpers.lock().unwrap().push(r);
+            rig.handles.lock().unwrap().push(h);
+            registry::connect(&mut app, id, Started::User);
+            let end = Instant::now() + WAIT;
+            while !matches!(
+                registry::list(&app).iter().find(|v| v.entry.id == id),
+                Some(v) if matches!(v.state, ConnState::Connected { .. })
+            ) {
+                assert!(Instant::now() < end, "box{k} did not connect");
+                crate::ssh_conn::tick(&mut app, Instant::now());
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+        Window {
+            app,
+            rig,
+            ids,
+            _remote: remote,
+            _state: state,
+        }
+    }
+
+    /// At the exec (or the window's start): the masters started, the masters ended and whether
+    /// every connection lock is free, and the per-connection control folders left under `cm`.
+    type Seen = (Vec<i32>, Vec<i32>, bool, Vec<String>);
+
+    struct AtExec {
+        rig: Arc<Rig>,
+        ids: Vec<ConnId>,
+        seen: Option<Seen>,
+    }
+
+    impl AtExec {
+        fn look(&mut self) {
+            let mut started = self.rig.started.lock().unwrap().clone();
+            let mut ended = self.rig.ended.lock().unwrap().clone();
+            started.sort_unstable();
+            ended.sort_unstable();
+            let free = (self.ids.iter()).all(|id| lock_id(&self.rig.state, id).unwrap().is_some());
+            let left = std::fs::read_dir(self.rig.state.join("cm"))
+                .into_iter()
+                .flatten()
+                .flatten()
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect();
+            self.seen = Some((started, ended, free, left));
+        }
+    }
+
+    impl Launcher for AtExec {
+        fn exec(&mut self, _: Command) -> io::Error {
+            self.look();
+            io::Error::other("recorded")
+        }
+
+        fn spawn(&mut self, _: Command) -> io::Result<()> {
+            self.look();
+            Ok(())
+        }
+    }
+
+    /// SEC-S2-22: the exec runs only after every master of every connection ended and every
+    /// connection lock is free (no orphan master, no lock left for the new vr-ide).
+    #[test]
+    fn reload_execs_only_after_every_master_ended_and_the_lock_is_free() {
+        let mut w = window_up(2);
+        assert!(
+            lock_id(&w.rig.state, &w.ids[0]).unwrap().is_none(),
+            "held while up"
+        );
+        w.app.reload = Some(plan("/opt/vr-ide"));
+        let mut at = AtExec {
+            rig: w.rig.clone(),
+            ids: w.ids.clone(),
+            seen: None,
+        };
+        assert!(reload::finish(w.app, Ok(()), Mode::Tui, &mut at).is_err());
+        let (started, ended, free, left) = at.seen.expect("the exec ran");
+        assert_eq!(started, [100, 101]);
+        assert_eq!(ended, started, "every master ended before the exec");
+        assert!(free, "every connection lock is free before the exec");
+        assert!(
+            left.is_empty(),
+            "no control folder left at the exec: {left:?}"
+        );
+    }
+
+    /// A connection whose end does not stop (its reconnect side hangs) holds the reload no
+    /// longer than a quit: the exec still comes within the window's close bound, after the
+    /// masters ended and the lock went.
+    #[test]
+    fn reload_with_a_stuck_supervisor_still_execs_within_the_bound() {
+        let mut w = window_up(1);
+        *w.rig.stuck.lock().unwrap() = Some(Duration::from_secs(15));
+        w.app.reload = Some(plan("/opt/vr-ide"));
+        let mut at = AtExec {
+            rig: w.rig.clone(),
+            ids: w.ids.clone(),
+            seen: None,
+        };
+        let started = Instant::now();
+        assert!(reload::finish(w.app, Ok(()), Mode::Window, &mut at).is_ok());
+        let took = started.elapsed();
+        assert!(took < Duration::from_secs(10), "bounded: {took:?}");
+        let (started, ended, free, left) = at.seen.expect("the window started");
+        assert_eq!(ended, started);
+        assert!(free);
+        assert!(
+            left.is_empty(),
+            "no control folder left at the start: {left:?}"
+        );
     }
 }

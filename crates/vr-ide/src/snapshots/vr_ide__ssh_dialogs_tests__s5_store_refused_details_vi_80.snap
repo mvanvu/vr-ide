@@ -1,0 +1,44 @@
+---
+source: crates/vr-ide/src/ssh_dialogs_tests.rs
+expression: out
+---
+Chưa đọc được danh sách kết nối đã lưu: tệp là một liên kết. Tệp được giữ nguyên
+và không bao giờ bị ghi lại. Hãy sửa tệp rồi khởi động lại vr-ide để dùng lại
+các kết nối đã lưu.  (Esc)
+
+--
+Chưa đọc được danh sách kết nối đã lưu: đó không phải là tệp thường. Tệp được
+giữ nguyên và không bao giờ bị ghi lại. Hãy sửa tệp rồi khởi động lại vr-ide để
+dùng lại các kết nối đã lưu.  (Esc)
+
+--
+Chưa đọc được danh sách kết nối đã lưu: tệp thuộc về người dùng khác. Tệp được
+giữ nguyên và không bao giờ bị ghi lại. Hãy sửa tệp rồi khởi động lại vr-ide để
+dùng lại các kết nối đã lưu.  (Esc)
+
+--
+Chưa đọc được danh sách kết nối đã lưu: người dùng khác có quyền ghi vào tệp.
+Tệp được giữ nguyên và không bao giờ bị ghi lại. Hãy sửa tệp rồi khởi động lại
+vr-ide để dùng lại các kết nối đã lưu.  (Esc)
+
+--
+Chưa đọc được danh sách kết nối đã lưu: tệp lớn hơn 256 KiB. Tệp được giữ nguyên
+và không bao giờ bị ghi lại. Hãy sửa tệp rồi khởi động lại vr-ide để dùng lại
+các kết nối đã lưu.  (Esc)
+
+--
+Chưa đọc được danh sách kết nối đã lưu: tệp có hơn 128 kết nối. Tệp được giữ
+nguyên và không bao giờ bị ghi lại. Hãy sửa tệp rồi khởi động lại vr-ide để dùng
+lại các kết nối đã lưu.  (Esc)
+
+--
+Chưa đọc được danh sách kết nối đã lưu: đây không phải là danh sách kết nối hợp
+lệ. Tệp được giữ nguyên và không bao giờ bị ghi lại. Hãy sửa tệp rồi khởi động
+lại vr-ide để dùng lại các kết nối đã lưu.  (Esc)
+
+--
+Chưa đọc được danh sách kết nối đã lưu: không mở hoặc đọc được tệp. Tệp được giữ
+nguyên và không bao giờ bị ghi lại. Hãy sửa tệp rồi khởi động lại vr-ide để dùng
+lại các kết nối đã lưu.  (Esc)
+
+--

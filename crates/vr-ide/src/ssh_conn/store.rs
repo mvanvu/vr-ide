@@ -15,10 +15,17 @@
 //! start_folder = "/srv/project-a"
 //! has_password = false
 //! has_passphrase = true
+//!
+//! [recovery]
+//! "<32 hex>" = "ssh-host.example-0123456789abcdef"
 //! ```
 //!
 //! The file never holds a secret or an install id: only whether a secret is kept in the secret
-//! store (SEC-S2-2). It is read only when it is the user's own regular file, not writable by
+//! store (SEC-S2-2), and, under `[recovery]`, the recovery prefix of the server each entry last
+//! connected to (the server's host name and a hash of the helper's install id,
+//! [`crate::recovery::place_prefix`]), so that Remove of an entry that is not connected finds its
+//! recovery copies. A file without `[recovery]` loads as before; a prefix of another shape or
+//! of an id the file does not list is ignored. It is read only when it is the user's own regular file, not writable by
 //! group or others, at most 256 KiB and 128 connections; otherwise the whole list is refused
 //! with one [`Refused`] reason and the file is never rewritten (SEC-S2-1). Every change re-reads
 //! the file under an exclusive `flock` and replaces it with a private temp file, synced and
@@ -29,12 +36,16 @@
 //! follow the [`Target`] rules, so what reaches ssh are only the words of a validated `Target`
 //! ([`target`]). An entry that fails at load is kept as it is and shown as an invalid entry.
 
+use std::collections::BTreeMap;
+// place: local-state (vr-ide own state and /proc, never a server path)
 use std::fs::{File, Metadata, OpenOptions};
 use std::io::{self, Read, Write};
+// place: local-state (vr-ide own state and /proc, never a server path)
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+// place: local-state (vr-ide own state and /proc, never a server path)
 use rustix::fs::{FlockOperation, OFlags};
 use rustix::io::Errno;
 use serde::{Deserialize, Serialize};
@@ -289,6 +300,25 @@ pub fn check(
     validate(draft, Mode::Save { home }, Some((list, id))).map(drop)
 }
 
+/// The connection [`Store::save`] writes for `draft` as the entry `id`, read the same way: an
+/// empty port is 22, an empty user is ssh's choice, a key file `~/…` is expanded with `home`
+/// and an empty name is the host (without the ` (n)` suffix a taken name gets from the list).
+/// The draft's problems as [`check`] lists them, apart from a name another entry has.
+pub fn resolve(draft: &Draft, id: ConnId, home: &Path) -> Result<SavedConnection, Vec<Problem>> {
+    let valid = validate(draft, Mode::Save { home }, None)?;
+    Ok(SavedConnection {
+        id,
+        name: valid.name.unwrap_or_else(|| valid.host.clone()),
+        host: valid.host,
+        port: valid.port,
+        user: valid.user,
+        auth: valid.auth,
+        start_folder: valid.start_folder,
+        has_password: valid.has_password,
+        has_passphrase: valid.has_passphrase,
+    })
+}
+
 /// The store of one state folder.
 #[derive(Debug, Clone)]
 pub struct Store {
@@ -356,12 +386,14 @@ impl Store {
         Ok(Saved { conn, list })
     }
 
-    /// Takes the entry `id` out (nothing to do when it is not there). With `pending`, the id
-    /// joins `pending_delete` in the same write: its secrets are still to be deleted.
+    /// Takes the entry `id` and its recovery prefix out (nothing to do when it is not there).
+    /// With `pending`, the id joins `pending_delete` in the same write: its secrets are still to
+    /// be deleted.
     pub fn remove(&self, id: ConnId, pending: bool) -> Result<List, SaveError> {
         let text = id.to_string();
         self.change(|data, _| {
             data.connections.retain(|e| e.id != text);
+            data.recovery.remove(&text);
             if pending && !data.pending_delete.contains(&text) {
                 data.pending_delete.push(text.clone());
             }
@@ -403,6 +435,40 @@ impl Store {
         .map(|((), list)| list)
     }
 
+    /// The recovery prefix saved with each entry of the file: only an entry the file lists,
+    /// only a prefix of the shape [`crate::recovery::place_prefix`] makes ([`prefix_ok`]).
+    /// Empty when the file is missing or refused.
+    pub fn recovery_prefixes(&self) -> Vec<(ConnId, String)> {
+        let Ok(Some((data, list))) = self.read() else {
+            return Vec::new();
+        };
+        (data.recovery.iter())
+            .filter(|(_, p)| prefix_ok(p))
+            .filter_map(|(id, p)| Some((id.parse::<ConnId>().ok()?, p.clone())))
+            .filter(|(id, _)| list.get(id).is_some())
+            .collect()
+    }
+
+    /// Saves `prefix` as the recovery prefix of entry `id` (the server it connected to). No
+    /// write when it is already saved; a prefix of another shape is never written.
+    pub fn set_recovery_prefix(&self, id: ConnId, prefix: &str) -> Result<(), SaveError> {
+        if !prefix_ok(prefix) {
+            return Err(SaveError::Invalid(Vec::new()));
+        }
+        if (self.recovery_prefixes().iter()).any(|(i, p)| *i == id && p == prefix) {
+            return Ok(());
+        }
+        let text = id.to_string();
+        self.change(|data, list| {
+            if list.get(&id).is_none() {
+                return Err(SaveError::Gone);
+            }
+            data.recovery.insert(text, prefix.to_string());
+            Ok(())
+        })
+        .map(drop)
+    }
+
     /// Reads the file, then runs `f` on its content and writes the result, all under the lock,
     /// so a change another window made meanwhile is part of what `f` sees. Nothing is written
     /// when `f` fails, the file is refused or the result would be too large.
@@ -435,6 +501,7 @@ impl Store {
     /// [`Store::read`], running `between` after the first look at the file and before it is
     /// opened (the point a concurrent save can replace the file).
     fn read_with(&self, between: &dyn Fn()) -> Result<Option<(FileData, List)>, Refused> {
+        // place: local-state (vr-ide own state and /proc, never a server path)
         let meta = match std::fs::symlink_metadata(&self.file) {
             Ok(m) => m,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -443,6 +510,7 @@ impl Store {
         refused(&meta)?;
         between();
         let flags = OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+        // place: local-state (vr-ide own state and /proc, never a server path)
         let mut f = match OpenOptions::new()
             .read(true)
             .custom_flags(flags.bits() as i32)
@@ -456,6 +524,7 @@ impl Store {
         };
         // The checks hold for what was opened; a save may have replaced the file since the first
         // look, which is no reason to refuse a valid file.
+        // place: local-state (vr-ide own state and /proc, never a server path)
         let opened = f.metadata().map_err(|_| Refused::Unreadable)?;
         refused(&opened)?;
         let mut bytes = Vec::new();
@@ -483,6 +552,7 @@ impl Store {
     fn write(&self, body: &[u8]) -> io::Result<()> {
         let dir = self.folder()?;
         let tmp = dir.join(TEMP_NAME);
+        // place: local-state (vr-ide own state and /proc, never a server path)
         let _ = std::fs::remove_file(&tmp);
         let done = (|| {
             let mut f = create_private_file(&tmp)?;
@@ -492,12 +562,15 @@ impl Store {
             if FAIL_BEFORE_RENAME.with(std::cell::Cell::get) {
                 return Err(io::Error::other("test: stopped before the rename"));
             }
+            // place: local-state (vr-ide own state and /proc, never a server path)
             std::fs::rename(&tmp, &self.file)
         })();
         if done.is_err() {
+            // place: local-state (vr-ide own state and /proc, never a server path)
             let _ = std::fs::remove_file(&tmp);
         }
         done?;
+        // place: local-state (vr-ide own state and /proc, never a server path)
         if let Ok(d) = File::open(dir) {
             let _ = d.sync_all();
         }
@@ -520,6 +593,7 @@ impl Store {
     /// and by the kernel for a process that dies holding it; the descriptor is close-on-exec.
     fn with_lock<T>(&self, f: impl FnOnce() -> Result<T, SaveError>) -> Result<T, SaveError> {
         self.folder()?;
+        // place: local-state (vr-ide own state and /proc, never a server path)
         let lock = OpenOptions::new()
             .read(true)
             .write(true)
@@ -528,7 +602,9 @@ impl Store {
             .mode(0o600)
             .custom_flags((OFlags::NOFOLLOW | OFlags::CLOEXEC).bits() as i32)
             .open(&self.lock)?;
+        // place: local-state (vr-ide own state and /proc, never a server path)
         let m = lock.metadata()?;
+        // place: local-state (vr-ide own state and /proc, never a server path)
         if !m.file_type().is_file() || m.uid() != own_uid() {
             return Err(SaveError::Io(io::Error::other(
                 "the store's lock file is not your own regular file",
@@ -553,6 +629,7 @@ fn take(lock: &File, wait: Duration) -> Result<(), SaveError> {
     let deadline = Instant::now() + wait;
     let mut sleep = Duration::from_millis(1);
     loop {
+        // place: local-state (vr-ide own state and /proc, never a server path)
         match rustix::fs::flock(lock, FlockOperation::NonBlockingLockExclusive) {
             Ok(()) => return Ok(()),
             Err(Errno::INTR) => {}
@@ -573,6 +650,7 @@ fn refused(m: &Metadata) -> Result<(), Refused> {
     let kind = m.file_type();
     if kind.is_symlink() {
         Err(Refused::Link)
+    // place: local-state (vr-ide own state and /proc, never a server path)
     } else if !kind.is_file() {
         Err(Refused::NotRegular)
     } else if m.uid() != own_uid() {
@@ -610,6 +688,29 @@ pub(crate) struct FileData {
     pub(crate) pending_delete: Vec<String>,
     #[serde(default, rename = "connection")]
     pub(crate) connections: Vec<FileEntry>,
+    /// Entry id → recovery prefix of the server it last connected to. A value that is not text
+    /// is left out, as a text of another shape is ([`prefix_ok`]): the file still loads.
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        deserialize_with = "text_values"
+    )]
+    pub(crate) recovery: BTreeMap<String, String>,
+}
+
+/// The `[recovery]` table's text values; a value of another type (a number, a table) is
+/// dropped, never a reason to refuse the file.
+fn text_values<'de, D>(d: D) -> Result<BTreeMap<String, String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let table = BTreeMap::<String, toml::Value>::deserialize(d)?;
+    Ok((table.into_iter())
+        .filter_map(|(k, v)| match v {
+            toml::Value::String(s) => Some((k, s)),
+            _ => None,
+        })
+        .collect())
 }
 
 impl Default for FileData {
@@ -618,8 +719,28 @@ impl Default for FileData {
             version: VERSION,
             pending_delete: Vec::new(),
             connections: Vec::new(),
+            recovery: BTreeMap::new(),
         }
     }
+}
+
+/// The shape of a recovery prefix ([`crate::recovery::place_prefix`]): `ssh-`, a host of 1 to
+/// 32 bytes of letters, digits, `.`, `-` and `_`, then `-` and 16 lowercase hex digits. Any
+/// other text could match copies that are not this server's, so it is never used.
+pub(crate) fn prefix_ok(p: &str) -> bool {
+    let Some(rest) = p.strip_prefix("ssh-") else {
+        return false;
+    };
+    let Some((host, hash)) = rest.rsplit_once('-') else {
+        return false;
+    };
+    !host.is_empty()
+        && host.len() <= 32
+        && host
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, '.' | '-' | '_'))
+        && hash.len() == 16
+        && hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 /// One `[[connection]]` table. A missing field reads as empty and fails validation, so the
@@ -918,12 +1039,15 @@ fn key_file(text: &str, mode: Mode<'_>) -> Result<PathBuf, Problem> {
 /// A readable regular file (a link to one is followed). It is opened non-blocking only after
 /// it is seen to be a regular file, so a FIFO or a device in its place never hangs the check.
 fn key_on_disk(path: &Path) -> Result<(), Problem> {
+    // place: local-state (vr-ide own state and /proc, never a server path)
     let regular = std::fs::metadata(path).is_ok_and(|m| m.file_type().is_file());
     let readable = regular
+        // place: local-state (vr-ide own state and /proc, never a server path)
         && OpenOptions::new()
             .read(true)
             .custom_flags((OFlags::NONBLOCK | OFlags::CLOEXEC).bits() as i32)
             .open(path)
+            // place: local-state (vr-ide own state and /proc, never a server path)
             .is_ok_and(|f| f.metadata().is_ok_and(|m| m.file_type().is_file()));
     if readable {
         Ok(())

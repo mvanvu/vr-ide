@@ -572,7 +572,6 @@ fn remote_git_watch_held_through_a_replaced_folder_moves_to_its_parent() {
     let state = SshState::Live(Box::new(Live {
         remote: server.remote.clone(),
         fs: place_fs,
-        server: None,
         link: None,
         life: None,
     }));
@@ -680,7 +679,6 @@ fn remote_git_parent_repo_info_is_not_repeated_on_a_reconnect() {
         s.state = SshState::Live(Box::new(Live {
             remote: remote.clone(),
             fs,
-            server: None,
             link: None,
             life: None,
         }));
@@ -1251,7 +1249,6 @@ fn live_place(
     let state = SshState::Live(Box::new(Live {
         remote: server.remote.clone(),
         fs,
-        server: None,
         link: None,
         life: None,
     }));
@@ -1495,7 +1492,6 @@ fn remote_git_place_rebinds_when_its_link_is_replaced() {
         s.state = SshState::Live(Box::new(Live {
             remote: remote.clone(),
             fs,
-            server: None,
             link: None,
             life: None,
         }));

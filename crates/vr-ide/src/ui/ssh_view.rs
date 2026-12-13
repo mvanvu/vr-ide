@@ -1,5 +1,6 @@
 //! A terminal tab in full screen: any tab on f11 (Track F, AC-F1). The tab's grid covers the whole window, drawn by the terminal panel's own
-//! grid renderer (so it has the panel's colours), and vr-ide draws one status row below it.
+//! grid renderer (so it has the panel's colours), and vr-ide draws one status row below it:
+//! the tab's title, or for an SSH tab its saved connection and that connection's state.
 //!
 //! The PTY is sized to the window minus that row, so nothing the program prints can reach it.
 
@@ -7,11 +8,16 @@ use ratatui::Frame;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::text::Span;
+use vr_remote::supervisor::MAX_TRIES;
 
 use super::layout::AppLayout;
 use super::terminal_view;
 use crate::app::App;
+use crate::commands::ssh_dialogs;
 use crate::commands::terminal as term;
+use crate::ssh_conn::model::{Busy, ConnId, ConnState, Fail};
+use crate::ssh_conn::registry;
+use crate::ssh_conn::store::DEFAULT_PORT;
 use crate::theme::Theme;
 
 /// The tab's grid on every row but the last; the status row there. No other part of the
@@ -29,21 +35,46 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App, theme: &Theme) {
     let layout = layout(area);
     app.layout = layout;
     let grid = layout.terminal;
+    // The panel's active tab, or the editor-strip terminal full screen was chosen for.
+    let slot = term::focus_slot(app);
     if grid.width > 0 && grid.height > 0 {
-        term::fit(app, grid);
-        term::snapshot_active(app);
+        match slot {
+            Some(s @ term::Slot::Editor(_)) => {
+                term::fit_slot(app, s, grid);
+                term::snapshot_slot(app, s);
+            }
+            _ => {
+                term::fit(app, grid);
+                term::snapshot_active(app);
+            }
+        }
         let close = app.key_hint("file.close");
-        let cursor = terminal_view::render_grid(
-            frame.buffer_mut(),
-            grid,
-            &app.terminal,
-            &app.links,
-            &close,
-            app.lang(),
-            theme,
-        );
+        let cursor = match slot {
+            Some(s @ term::Slot::Editor(_)) => terminal_view::render_tab_grid(
+                frame.buffer_mut(),
+                grid,
+                app.terminal.tab(s),
+                app.terminal
+                    .tab(s)
+                    .and_then(|t| term::selection_for(app, t.id(), false)),
+                // An SSH tab's links open URLs only (SEC-S2-24).
+                Some((&app.links, crate::links::Pane::Ssh)),
+                &close,
+                app.lang(),
+                theme,
+            ),
+            _ => terminal_view::render_grid(
+                frame.buffer_mut(),
+                grid,
+                &app.terminal,
+                &app.links,
+                &close,
+                app.lang(),
+                theme,
+            ),
+        };
         if let Some(pos) = cursor
-            && term::has_keys(app)
+            && term::key_slot(app).is_some()
         {
             frame.set_cursor_position(pos);
         }
@@ -51,15 +82,18 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App, theme: &Theme) {
     render_status(frame.buffer_mut(), layout.status, app, theme);
 }
 
-/// ` TERM  <title>`, and on the right the key that leaves full screen (`f11 exit`).
+/// The status row: ` TERM  <title>` for a panel tab, ` SSH  <name>  user@host[:port]` and the
+/// connection's reconnect / offline state for an SSH tab ([`ssh_left`]); on the right the
+/// notice count and the key that leaves full screen (`f11 exit`).
 fn render_status(buf: &mut Buffer, area: Rect, app: &App, theme: &Theme) {
     if area.width == 0 || area.height == 0 {
         return;
     }
     let width = usize::from(area.width);
     buf.set_style(area, theme.status);
-    let tab = app.terminal.active_tab();
-    let badge = " TERM ";
+    let tab = term::focus_slot(app).and_then(|s| app.terminal.tab(s));
+    let ssh = tab.and_then(term::TermTab::conn);
+    let badge = if ssh.is_some() { " SSH " } else { " TERM " };
     buf.set_stringn(area.x, area.y, badge, width, theme.mode_term);
     let used = Span::raw(badge).width().min(width);
     let room = width - used;
@@ -87,11 +121,15 @@ fn render_status(buf: &mut Buffer, area: Rect, app: &App, theme: &Theme) {
     } else {
         0
     };
+    let (name, count_w) = match ssh {
+        Some(conn) => ssh_left(app, conn, &target, room - hint_w, count_w),
+        None => {
+            let left = room - hint_w - count_w;
+            let name = super::status_bar::shorten_left(&target, left.saturating_sub(1));
+            (format!(" {name}"), count_w)
+        }
+    };
     let right_w = hint_w + count_w;
-    let name = format!(
-        " {}",
-        super::status_bar::shorten_left(&target, (room - right_w).saturating_sub(1))
-    );
     buf.set_stringn(
         area.x + used as u16,
         area.y,
@@ -117,4 +155,50 @@ fn render_status(buf: &mut Buffer, area: Rect, app: &App, theme: &Theme) {
             theme.status,
         );
     }
+}
+
+/// The left part of an SSH tab's status row in `avail` cells (beside the hint) and the cells
+/// the notice count keeps (`count_w` when it still fits): ` <name>  user@host[:port]` then
+/// ` · reconnecting (n/3)` or ` · offline`. Every part comes from the saved entry and vr-ide's
+/// own connection state, never from the server (S6-a, SEC-S2-24). The name and the state
+/// outrank the count; `user@host` is cut first, keeping its end.
+fn ssh_left(app: &App, conn: ConnId, name: &str, avail: usize, count_w: usize) -> (String, usize) {
+    let w = |s: &str| Span::raw(s).width();
+    let view = registry::list(app).iter().find(|v| v.entry.id == conn);
+    let state = view.and_then(|v| match &v.state {
+        ConnState::Busy(Busy::Reconnecting { n }) => {
+            let a: [(&str, &dyn std::fmt::Display); 2] = [("n", n), ("max", &MAX_TRIES)];
+            Some(app.tf("ssh_conn.term_reconnecting", &a))
+        }
+        ConnState::Failed {
+            fail: Fail::Offline,
+            ..
+        } => Some(app.t("ssh_conn.st_offline").to_string()),
+        _ => None,
+    });
+    let state = state.map(|s| format!(" · {s}")).unwrap_or_default();
+    // The name keeps a few cells before the state gives way.
+    let state = if w(&state) + 5 <= avail {
+        state
+    } else {
+        String::new()
+    };
+    let name = format!(
+        " {}",
+        super::tabs::truncate(name, avail.saturating_sub(w(&state) + 1))
+    );
+    let rest = avail.saturating_sub(w(&name) + w(&state));
+    let count_w = if count_w <= rest { count_w } else { 0 };
+    let rest = rest - count_w;
+    let host = match view {
+        Some(v) if rest > 2 => {
+            let mut at = ssh_dialogs::target(&v.entry);
+            if v.entry.port != DEFAULT_PORT {
+                at.push_str(&format!(":{}", v.entry.port));
+            }
+            format!("  {}", super::status_bar::shorten_left(&at, rest - 2))
+        }
+        _ => String::new(),
+    };
+    (format!("{name}{host}{state}"), count_w)
 }

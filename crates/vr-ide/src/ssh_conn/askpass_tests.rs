@@ -1,11 +1,46 @@
 use std::io::{Read, Write};
 use std::net::Shutdown;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
 use std::time::{Duration, Instant};
 
 use super::*;
 use crate::ssh_conn::askpass_child;
+use crate::ssh_conn::model::ConnId;
+
+/// A saved password connection `u@h:22`.
+fn entry() -> SavedConnection {
+    entry_with(AuthKind::Password, 22)
+}
+
+fn entry_with(auth: AuthKind, port: u16) -> SavedConnection {
+    SavedConnection {
+        id: ConnId([1; 16]),
+        name: String::from("n"),
+        host: String::from("h"),
+        port,
+        user: Some(String::from("u")),
+        auth,
+        start_folder: None,
+        has_password: false,
+        has_passphrase: false,
+    }
+}
+
+/// `ssh -G -N` names of [`entry`]: user `u`, hostname `h`, no alias, port 22.
+fn g_host() -> GHost {
+    g_host_with(None, 22)
+}
+
+fn g_host_with(alias: Option<&str>, port: u16) -> GHost {
+    GHost {
+        user: String::from("u"),
+        hostname: String::from("h"),
+        host_key_alias: alias.map(String::from),
+        port,
+    }
+}
 
 fn private_dir() -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
@@ -43,7 +78,7 @@ fn started() -> (tempfile::TempDir, AskpassServer, Token) {
     let dir = private_dir();
     let mut server = AskpassServer::start(dir.path()).unwrap();
     let token = Token::random().unwrap();
-    server.register(&token, our_parent(), 7);
+    server.register(&token, our_parent(), 7, &entry(), &g_host());
     (dir, server, token)
 }
 
@@ -89,10 +124,7 @@ fn the_registered_masters_child_gets_its_prompt_and_the_secret() {
     assert_eq!(prompts.len(), 1);
     let p = prompts.pop().unwrap();
     assert_eq!(p.attempt, 7);
-    match &p.asked {
-        Asked::Text(t) => assert_eq!(t.as_bytes(), PROMPT),
-        other => panic!("{other:?}"),
-    }
+    assert_eq!(p.class, PromptClass::Password);
     p.reply
         .secret(Secret::new(b"hunter2-canary".to_vec()))
         .unwrap();
@@ -169,7 +201,7 @@ fn a_peer_whose_parent_is_not_the_master_gets_no_reply() {
     let mut server = AskpassServer::start(dir.path()).unwrap();
     let token = Token::random().unwrap();
     let own = rustix::process::getpid().as_raw_nonzero().get();
-    server.register(&token, own, 1);
+    server.register(&token, own, 1, &entry(), &g_host());
     let c = send(&server, &request_bytes(WIRE_VERSION, &token.hex(), PROMPT));
     assert!(server.poll().is_empty());
     assert_eq!(reply_of(c), b"");
@@ -292,7 +324,7 @@ fn another_build_is_reported_without_its_prompt() {
     );
     let prompts = server.poll();
     assert_eq!(prompts.len(), 1);
-    assert!(matches!(prompts[0].asked, Asked::OtherBuild));
+    assert_eq!(prompts[0].class, PromptClass::OtherBuild);
     drop(prompts);
     assert_eq!(reply_of(c), b"");
 }
@@ -314,8 +346,8 @@ fn a_request_without_its_two_lines_is_closed() {
 fn register_replaces_and_unregister_ends_only_its_token() {
     let (_dir, mut server, token) = started();
     let other = Token::random().unwrap();
-    server.register(&other, our_parent(), 9);
-    server.register(&token, our_parent(), 8);
+    server.register(&other, our_parent(), 9, &entry(), &g_host());
+    server.register(&token, our_parent(), 8, &entry(), &g_host());
     server.unregister(&other);
     let c = send(&server, &request_bytes(WIRE_VERSION, &token.hex(), PROMPT));
     let prompts = server.poll();
@@ -445,7 +477,7 @@ fn faked(proc: Box<dyn ProcView>) -> (tempfile::TempDir, AskpassServer, Token) {
     let mut server = AskpassServer::start(dir.path()).unwrap();
     server.set_proc(proc);
     let token = Token::random().unwrap();
-    server.register(&token, MASTER, 5);
+    server.register(&token, MASTER, 5, &entry(), &g_host());
     (dir, server, token)
 }
 
@@ -553,8 +585,9 @@ fn a_folder_and_binary_writable_only_by_the_private_group_are_accepted() {
         assert_eq!(
             r.to_string(),
             format!(
-                "{0} is writable by its group; run `chmod g-w {0}`",
-                exe.display()
+                "{} is writable by its group; run `chmod g-w {}`",
+                exe.display(),
+                quote_argv(&[exe.clone().into_os_string()])
             )
         );
     }
@@ -564,10 +597,10 @@ fn a_folder_and_binary_writable_only_by_the_private_group_are_accepted() {
         (r.path.as_path(), r.problem),
         (bin.as_path(), ExeProblem::GroupWritable)
     );
-    assert!(
-        r.to_string()
-            .ends_with(&format!("run `chmod g-w {}`", bin.display()))
-    );
+    assert!(r.to_string().ends_with(&format!(
+        "run `chmod g-w {}`",
+        quote_argv(&[bin.clone().into_os_string()])
+    )));
     // Write for every account is refused even for the private group.
     fs::set_permissions(&bin, fs::Permissions::from_mode(0o777)).unwrap();
     let r = refusal(Some(gid));
@@ -575,10 +608,10 @@ fn a_folder_and_binary_writable_only_by_the_private_group_are_accepted() {
         (r.path.as_path(), r.problem),
         (bin.as_path(), ExeProblem::OtherWritable)
     );
-    assert!(
-        r.to_string()
-            .ends_with(&format!("run `chmod go-w {}`", bin.display()))
-    );
+    assert!(r.to_string().ends_with(&format!(
+        "run `chmod go-w {}`",
+        quote_argv(&[bin.clone().into_os_string()])
+    )));
 }
 
 #[test]
@@ -599,13 +632,9 @@ fn the_master_env_has_exactly_the_four_askpass_variables() {
 
 #[test]
 fn replies_and_prompts_live_in_zeroized_buffers() {
-    fn holds_zeroizing(_: &Zeroizing<String>) {}
     let _: fn(Replier, Secret) -> io::Result<()> = Replier::secret;
-    let asked = Asked::Text(Zeroizing::new(String::from("x")));
-    if let Asked::Text(t) = &asked {
-        holds_zeroizing(t);
-    }
-    assert_eq!(format!("{asked:?}"), "Text(1 bytes)");
+    // The request (with the prompt) is read into a zeroized buffer and classified there.
+    let _: fn(&Client) -> &Zeroizing<Vec<u8>> = |c| &c.buf;
     let out = askpass_child::output(b"Ysecret").unwrap();
     let _: &Zeroizing<Vec<u8>> = &out;
 }
@@ -688,4 +717,573 @@ fn the_askpass_exe_refuses_files_and_folders_others_can_write() {
         Ok(()) => assert_eq!(askpass_exe().unwrap(), running),
         Err(e) => assert_eq!(askpass_exe().unwrap_err().kind(), e.kind()),
     }
+}
+
+const FP: &str = "SHA256:YcNnzUl2F6WWQ+melgy8XGiXMZxUtUAAw6oUJVtzdT0";
+const ASK: &str = "Are you sure you want to continue connecting (yes/no/[fingerprint])? ";
+
+/// ssh's unknown-host-key question (OpenSSH 9.6p1 shape, spike S2-1 (1)) for `host`, with
+/// `middle` lines between the fingerprint line and the closing question.
+fn host_key_prompt(host: &str, fp_line: &str, middle: &[&str]) -> String {
+    let mut lines = vec![
+        format!("The authenticity of host '{host} (192.0.2.10)' can't be established."),
+        fp_line.to_owned(),
+    ];
+    lines.extend(middle.iter().map(|l| (*l).to_owned()));
+    lines.push(ASK.to_owned());
+    lines.join("\n")
+}
+
+fn fp_line() -> String {
+    format!("ED25519 key fingerprint is {FP}.")
+}
+
+fn host_key_class() -> PromptClass {
+    PromptClass::HostKey {
+        key_type: String::from("ED25519"),
+        fingerprint: String::from(FP),
+    }
+}
+
+const NOT_KNOWN: &str = "This key is not known by any other names.";
+
+#[test]
+fn classify_matches_only_the_exact_spike_forms() {
+    let key = AuthKind::Key {
+        identity: PathBuf::from("/home/u/.ssh/id_example"),
+    };
+    let pw = entry();
+    let k = entry_with(key, 22);
+    let g = g_host();
+    let c = |prompt: &str, e: &SavedConnection| classify(prompt, e, &g);
+    assert_eq!(c("u@h's password: ", &pw), PromptClass::Password);
+    assert_eq!(c("(u@h) Password: ", &pw), PromptClass::Password);
+    assert_eq!(
+        c("Enter passphrase for key '/home/u/.ssh/id_example': ", &k),
+        PromptClass::Passphrase
+    );
+    // Not exactly the form: no trimming, no extra lines, no other names.
+    for other in [
+        "u@h's password:",
+        "u@h's password:  ",
+        " u@h's password: ",
+        "u@h's password: \n",
+        "U@h's password: ",
+        "x@h's password: ",
+        "u@other's password: ",
+        "u@[h]:22's password: ",
+        "(u@h) Password:",
+        "(u@h) Verification code: ",
+        "(u@h) u@h's password: ",
+        "(u@h) Enter passphrase for key '/home/u/.ssh/id_example': ",
+        "Password: ",
+        "",
+    ] {
+        assert_eq!(c(other, &pw), PromptClass::Other, "{other:?}");
+    }
+    for other in [
+        "Enter passphrase for key 'id_example': ",
+        "Enter passphrase for key '/home/u/.ssh/id_other': ",
+        "Enter passphrase for key '/home/u/.ssh/id_example':",
+        "Enter passphrase for key '/home/u/.ssh/id_example': \nx",
+        "Enter PIN for ED25519-SK key /home/u/.ssh/id_example: ",
+    ] {
+        assert_eq!(c(other, &k), PromptClass::Other, "{other:?}");
+    }
+    // A passphrase prompt on a connection without an identity file is not a passphrase.
+    assert_eq!(
+        c("Enter passphrase for key '/home/u/.ssh/id_example': ", &pw),
+        PromptClass::Other
+    );
+    let relative = entry_with(
+        AuthKind::Key {
+            identity: PathBuf::from("id_example"),
+        },
+        22,
+    );
+    assert_eq!(
+        c("Enter passphrase for key 'id_example': ", &relative),
+        PromptClass::Other
+    );
+    // ssh -G names: the alias replaces the hostname; the entry's user must be ssh's user.
+    let alias = g_host_with(Some("aliasx"), 22);
+    assert_eq!(
+        classify("u@aliasx's password: ", &pw, &alias),
+        PromptClass::Password
+    );
+    assert_eq!(
+        classify("u@h's password: ", &pw, &alias),
+        PromptClass::Other
+    );
+    let mut other_user = g_host();
+    other_user.user = String::from("x");
+    assert_eq!(
+        classify("x@h's password: ", &pw, &other_user),
+        PromptClass::Other
+    );
+    let mut no_user = entry();
+    no_user.user = None;
+    assert_eq!(
+        classify("x@h's password: ", &no_user, &other_user),
+        PromptClass::Password
+    );
+    let mut empty = g_host();
+    empty.user = String::new();
+    assert_eq!(
+        classify("@h's password: ", &no_user, &empty),
+        PromptClass::Other
+    );
+}
+
+#[test]
+fn the_host_key_prompt_is_parsed_into_type_and_fingerprint() {
+    let e = entry_with(AuthKind::Password, 2222);
+    let g = g_host_with(None, 2222);
+    let fp = fp_line();
+    assert_eq!(
+        classify(&host_key_prompt("[h]:2222", &fp, &[NOT_KNOWN]), &e, &g),
+        host_key_class()
+    );
+    // Other names: heading plus four-space-indented lines; or no names line at all.
+    let names = [
+        "This host key is known by the following other names/addresses:",
+        "    ~/.ssh/known_hosts:1: myalias",
+        "    ~/.ssh/known_hosts:4: 192.0.2.11",
+    ];
+    assert_eq!(
+        classify(&host_key_prompt("[h]:2222", &fp, &names), &e, &g),
+        host_key_class()
+    );
+    assert_eq!(
+        classify(&host_key_prompt("[h]:2222", &fp, &[]), &e, &g),
+        host_key_class()
+    );
+    let sk = format!("ECDSA-SK key fingerprint is {FP}.");
+    assert_eq!(
+        classify(&host_key_prompt("[h]:2222", &sk, &[NOT_KNOWN]), &e, &g),
+        PromptClass::HostKey {
+            key_type: String::from("ECDSA-SK"),
+            fingerprint: String::from(FP),
+        }
+    );
+    // Malformed around the known parts.
+    for middle in [
+        &["This host key is known by the following other names/addresses:"][..],
+        &[
+            "This host key is known by the following other names/addresses:",
+            "   three spaces",
+        ],
+        &[NOT_KNOWN, NOT_KNOWN],
+        &[NOT_KNOWN, "extra"],
+        &[""],
+        &["+---[ED25519 256]--+"],
+    ] {
+        assert_eq!(
+            classify(&host_key_prompt("[h]:2222", &fp, middle), &e, &g),
+            PromptClass::Other,
+            "{middle:?}"
+        );
+    }
+    let no_question = host_key_prompt("[h]:2222", &fp, &[NOT_KNOWN]);
+    let no_question = no_question.strip_suffix(ASK).unwrap();
+    assert_eq!(classify(no_question, &e, &g), PromptClass::Other);
+    let trailing = format!("{}\n", host_key_prompt("[h]:2222", &fp, &[NOT_KNOWN]));
+    assert_eq!(classify(&trailing, &e, &g), PromptClass::Other);
+    let crlf = host_key_prompt("[h]:2222", &fp, &[NOT_KNOWN]).replace('\n', "\r\n");
+    assert_eq!(classify(&crlf, &e, &g), PromptClass::Other);
+}
+
+#[test]
+fn the_fingerprint_is_sha256_with_exactly_43_characters() {
+    let e = entry();
+    let g = g_host();
+    let body = FP.strip_prefix("SHA256:").unwrap();
+    for line in [
+        format!("ED25519 key fingerprint is {FP}. "),
+        format!("ED25519 key fingerprint is {FP}.x"),
+        format!("ED25519 key fingerprint is {FP}"),
+        format!("ED25519 key fingerprint is {FP}A."),
+        format!("ED25519 key fingerprint is SHA256:{}.", &body[1..]),
+        format!("ED25519 key fingerprint is SHA256:{}=.", &body[1..]),
+        format!("ED25519 key fingerprint is SHA256:{}-.", &body[1..]),
+        format!("ED25519 key fingerprint is sha256:{body}."),
+        String::from(
+            "ED25519 key fingerprint is MD5:8e:63:9f:2a:00:11:22:33:44:55:66:77:88:99:aa:bb.",
+        ),
+        format!("ed25519 key fingerprint is {FP}."),
+        format!(" ED25519 key fingerprint is {FP}."),
+        format!("ED 25519 key fingerprint is {FP}."),
+        format!("{} key fingerprint is {FP}.", "A".repeat(33)),
+        format!("key fingerprint is {FP}."),
+        format!("ED25519 key fingerprint is {FP}. ({FP})."),
+    ] {
+        assert_eq!(
+            classify(&host_key_prompt("h", &line, &[NOT_KNOWN]), &e, &g),
+            PromptClass::Other,
+            "{line:?}"
+        );
+    }
+    assert_eq!(
+        classify(&host_key_prompt("h", &fp_line(), &[NOT_KNOWN]), &e, &g),
+        host_key_class()
+    );
+}
+
+#[test]
+fn the_host_key_prompt_must_name_the_entrys_host() {
+    let fp = fp_line();
+    let q = |host: &str, e: &SavedConnection, g: &GHost| {
+        classify(&host_key_prompt(host, &fp, &[NOT_KNOWN]), e, g)
+    };
+    // Port 22: the bare hostname; another port: [hostname]:port; an alias: the alias as is.
+    assert_eq!(q("h", &entry(), &g_host()), host_key_class());
+    assert_eq!(q("[h]:22", &entry(), &g_host()), PromptClass::Other);
+    let e2222 = entry_with(AuthKind::Password, 2222);
+    assert_eq!(q("h", &e2222, &g_host_with(None, 2222)), PromptClass::Other);
+    assert_eq!(
+        q("[h]:2222", &e2222, &g_host_with(None, 2222)),
+        host_key_class()
+    );
+    assert_eq!(
+        q("aliasx", &e2222, &g_host_with(Some("aliasx"), 2222)),
+        host_key_class()
+    );
+    assert_eq!(
+        q("[h]:2222", &e2222, &g_host_with(Some("aliasx"), 2222)),
+        PromptClass::Other
+    );
+    // Another host, a host with ESC or a BIDI override, a quote in the address part.
+    for host in ["evil", "h\u{1b}[2J", "h\u{202e}", "hh", "h (x) (y"] {
+        assert_eq!(q(host, &entry(), &g_host()), PromptClass::Other, "{host:?}");
+    }
+    let quote = format!(
+        "The authenticity of host 'h (192.0.2.10') can't be established.\n{fp}\n{NOT_KNOWN}\n{ASK}"
+    );
+    assert_eq!(classify(&quote, &entry(), &g_host()), PromptClass::Other);
+    let empty_addr =
+        format!("The authenticity of host 'h ()' can't be established.\n{fp}\n{NOT_KNOWN}\n{ASK}");
+    assert_eq!(
+        classify(&empty_addr, &entry(), &g_host()),
+        PromptClass::Other
+    );
+    // The address part: an IPv6 address with a scope, ssh's text for a proxied connection;
+    // anything with spaces or parentheses is refused.
+    for (address, ok) in [
+        ("[fe80::1%eth0]:2222", true),
+        ("<no hostip for proxy command>", true),
+        ("x) (y", false),
+        ("192.0.2.10 ", false),
+        ("<no hostip>", false),
+    ] {
+        let prompt = format!(
+            "The authenticity of host 'h ({address})' can't be established.\n{fp}\n{NOT_KNOWN}\n{ASK}"
+        );
+        let want = if ok {
+            host_key_class()
+        } else {
+            PromptClass::Other
+        };
+        assert_eq!(classify(&prompt, &entry(), &g_host()), want, "{address:?}");
+    }
+    // ssh -G's port is not the entry's port: the dialog would show a port ssh does not use.
+    assert_eq!(
+        q("[h]:2222", &entry(), &g_host_with(None, 2222)),
+        PromptClass::Other
+    );
+}
+
+#[test]
+fn the_host_key_prompt_allows_one_matching_dns_line_only() {
+    // VerifyHostKeyDNS lines (D-SSH2-10). The wording is OpenSSH's sshconnect.c text, not
+    // captured from a DNS zone with SSHFP records (unverified sample).
+    let fp = fp_line();
+    let dns = "Matching host key fingerprint found in DNS.";
+    let no_dns = "No matching host key fingerprint found in DNS.";
+    let q = |middle: &[&str]| classify(&host_key_prompt("h", &fp, middle), &entry(), &g_host());
+    assert_eq!(q(&[dns, NOT_KNOWN]), host_key_class());
+    assert_eq!(q(&[dns]), host_key_class());
+    assert_eq!(q(&[no_dns, NOT_KNOWN]), PromptClass::Other);
+    assert_eq!(q(&[dns, dns, NOT_KNOWN]), PromptClass::Other);
+    assert_eq!(q(&[NOT_KNOWN, dns]), PromptClass::Other);
+    // Keys of another type are already known for this host → Other. ssh's real shape (OpenSSH
+    // 9.6p1 strings): line 1 ends without a period and the notice is its own line 2.
+    let other_type_line = "but keys of different type are already known for this host.";
+    for middle in [&[NOT_KNOWN][..], &[dns, NOT_KNOWN], &[]] {
+        let mut lines = vec![
+            String::from("The authenticity of host 'h (192.0.2.10)' can't be established"),
+            other_type_line.to_owned(),
+            fp.clone(),
+        ];
+        lines.extend(middle.iter().map(|l| (*l).to_owned()));
+        lines.push(ASK.to_owned());
+        let real = lines.join("\n");
+        assert_eq!(
+            classify(&real, &entry(), &g_host()),
+            PromptClass::Other,
+            "{real:?}"
+        );
+    }
+    // The same notice on line 1 or after the fingerprint line → Other.
+    let one_line = format!(
+        "The authenticity of host 'h (192.0.2.10)' can't be established {other_type_line}\n\
+         {fp}\n{NOT_KNOWN}\n{ASK}"
+    );
+    assert_eq!(classify(&one_line, &entry(), &g_host()), PromptClass::Other);
+    assert_eq!(q(&[other_type_line, NOT_KNOWN]), PromptClass::Other);
+}
+
+#[test]
+fn the_passphrase_prompt_matches_sshs_100_byte_cut_of_the_path() {
+    // ssh prints `Enter passphrase for key '%.100s': `: C's precision cuts the path to its
+    // first 100 bytes, also inside a multibyte character.
+    let g = g_host();
+    let key_at = |path: &str| {
+        entry_with(
+            AuthKind::Key {
+                identity: PathBuf::from(path),
+            },
+            22,
+        )
+    };
+    let ask = |path: &str| format!("Enter passphrase for key '{path}': ");
+    // "/home/u/" (8) + dirs + "/id_example" (11).
+    let at_100 = format!("/home/u/{}/id_example", "d".repeat(81));
+    let at_101 = format!("/home/u/{}/id_example", "d".repeat(82));
+    assert_eq!((at_100.len(), at_101.len()), (100, 101));
+    let e100 = key_at(&at_100);
+    assert_eq!(classify(&ask(&at_100), &e100, &g), PromptClass::Passphrase);
+    assert_eq!(classify(&ask(&at_100[..99]), &e100, &g), PromptClass::Other);
+    let e101 = key_at(&at_101);
+    assert_eq!(
+        classify(&ask(&at_101[..100]), &e101, &g),
+        PromptClass::Passphrase
+    );
+    for other in [
+        ask(&at_101),
+        ask(&at_101[..99]),
+        format!("Enter passphrase for key '{}…': ", &at_101[..100]),
+        format!("Enter passphrase for key '{}': \n", &at_101[..100]),
+    ] {
+        assert_eq!(classify(&other, &e101, &g), PromptClass::Other, "{other:?}");
+    }
+    // A long path whose cut ends on a character boundary: the cut form matches.
+    let boundary = format!("/home/u/{}/id_example", "é".repeat(46));
+    assert!(boundary.is_char_boundary(100));
+    assert_eq!(
+        classify(&ask(&boundary[..100]), &key_at(&boundary), &g),
+        PromptClass::Passphrase
+    );
+    // A cut inside a character: ssh's prompt is not UTF-8, so the server closes it before
+    // classify; no UTF-8 text stands in for it.
+    let split = format!("/home/u/x{}/id_example", "é".repeat(46));
+    assert!(!split.is_char_boundary(100));
+    assert!(std::str::from_utf8(&split.as_bytes()[..100]).is_err());
+    let e_split = key_at(&split);
+    for other in [
+        ask(&split),
+        ask(&split[..99]),
+        ask(&split[..101]),
+        ask(&String::from_utf8_lossy(&split.as_bytes()[..100])),
+    ] {
+        assert_eq!(
+            classify(&other, &e_split, &g),
+            PromptClass::Other,
+            "{other:?}"
+        );
+    }
+}
+
+#[test]
+fn a_polled_prompt_carries_only_its_class() {
+    let (_dir, mut server, token) = started();
+    let secret_like = b"(u@h) Verification code: canary-4711";
+    let c = send(
+        &server,
+        &request_bytes(WIRE_VERSION, &token.hex(), secret_like),
+    );
+    let prompts = server.poll();
+    assert_eq!(prompts.len(), 1);
+    assert_eq!(prompts[0].class, PromptClass::Other);
+    let shown = format!("{prompts:?}");
+    assert!(!shown.contains("canary"), "{shown}");
+    assert!(!shown.contains("Verification"), "{shown}");
+    drop(prompts);
+    drop(c);
+    // The host-key question is classified against the registered entry's names.
+    let fp = fp_line();
+    let c = send(
+        &server,
+        &request_bytes(
+            WIRE_VERSION,
+            &token.hex(),
+            host_key_prompt("h", &fp, &[NOT_KNOWN]).as_bytes(),
+        ),
+    );
+    let prompts = server.poll();
+    assert_eq!(prompts[0].class, host_key_class());
+    drop(prompts);
+    drop(c);
+}
+
+#[test]
+fn grants_give_at_most_one_secret_per_attempt() {
+    let mut g = Grants::new(&AuthKind::Password, true);
+    assert_eq!(
+        g.decide(&PromptClass::Password),
+        Decision::Secret(SecretKind::Password)
+    );
+    assert_eq!(
+        g.decide(&PromptClass::Password),
+        Decision::Refuse(Refusal::SecondSecret)
+    );
+    assert_eq!(
+        g.decide(&PromptClass::Password),
+        Decision::Refuse(Refusal::SecondSecret)
+    );
+    // A refused secret prompt also uses up the attempt's one secret prompt.
+    let key = AuthKind::Key {
+        identity: PathBuf::from("/k"),
+    };
+    let mut g = Grants::new(&key, true);
+    assert_eq!(
+        g.decide(&PromptClass::Password),
+        Decision::Refuse(Refusal::WrongSecret)
+    );
+    assert_eq!(
+        g.decide(&PromptClass::Passphrase),
+        Decision::Refuse(Refusal::SecondSecret)
+    );
+    // A new attempt starts again.
+    let mut g = Grants::new(&key, false);
+    assert_eq!(
+        g.decide(&PromptClass::Passphrase),
+        Decision::Secret(SecretKind::Passphrase)
+    );
+}
+
+#[test]
+fn grants_match_the_secret_to_the_auth_kind() {
+    let key = AuthKind::Key {
+        identity: PathBuf::from("/k"),
+    };
+    let decide = |auth: &AuthKind, class: PromptClass| Grants::new(auth, true).decide(&class);
+    assert_eq!(
+        decide(&AuthKind::Password, PromptClass::Passphrase),
+        Decision::Refuse(Refusal::WrongSecret)
+    );
+    assert_eq!(
+        decide(&key, PromptClass::Password),
+        Decision::Refuse(Refusal::WrongSecret)
+    );
+    assert_eq!(
+        decide(&key, PromptClass::Passphrase),
+        Decision::Secret(SecretKind::Passphrase)
+    );
+    for class in [PromptClass::Password, PromptClass::Passphrase] {
+        assert_eq!(
+            decide(&AuthKind::Default, class),
+            Decision::Refuse(Refusal::DefaultAuth)
+        );
+    }
+    for auth in [AuthKind::Default, AuthKind::Password, key] {
+        assert_eq!(
+            decide(&auth, PromptClass::Other),
+            Decision::Refuse(Refusal::NotAsked)
+        );
+        assert_eq!(
+            decide(&auth, PromptClass::OtherBuild),
+            Decision::Refuse(Refusal::OtherBuild)
+        );
+    }
+}
+
+#[test]
+fn grants_ask_the_host_key_only_for_a_user_started_attempt_before_any_secret() {
+    let ask = Decision::AskHostKey {
+        key_type: String::from("ED25519"),
+        fingerprint: String::from(FP),
+    };
+    // User-started: asked once, then the password.
+    let mut g = Grants::new(&AuthKind::Password, true);
+    assert_eq!(g.decide(&host_key_class()), ask);
+    assert_eq!(
+        g.decide(&host_key_class()),
+        Decision::Refuse(Refusal::SecondHostKey)
+    );
+    assert_eq!(
+        g.decide(&PromptClass::Password),
+        Decision::Secret(SecretKind::Password)
+    );
+    // After a secret prompt: refused.
+    let mut g = Grants::new(&AuthKind::Password, true);
+    g.decide(&PromptClass::Password);
+    assert_eq!(
+        g.decide(&host_key_class()),
+        Decision::Refuse(Refusal::HostKeyAfterSecret)
+    );
+    // Automatic reconnect: never a dialog; Default auth may ask the host key.
+    let mut g = Grants::new(&AuthKind::Password, false);
+    assert_eq!(
+        g.decide(&host_key_class()),
+        Decision::Refuse(Refusal::HostKeyNotUserStarted)
+    );
+    assert_eq!(
+        Grants::new(&AuthKind::Default, true).decide(&host_key_class()),
+        ask
+    );
+}
+
+#[test]
+fn the_chmod_hint_quotes_and_sanitizes_the_path() {
+    let hint = |path: &str, problem| {
+        ExeRefused {
+            path: PathBuf::from(path),
+            problem,
+        }
+        .to_string()
+    };
+    assert_eq!(
+        hint("/opt/my bin", ExeProblem::GroupWritable),
+        "/opt/my bin is writable by its group; run `chmod g-w '/opt/my bin'`"
+    );
+    assert_eq!(
+        hint("/opt/it's", ExeProblem::OtherWritable),
+        "/opt/it's is writable by every account; run `chmod go-w '/opt/it'\\''s'`"
+    );
+    assert_eq!(
+        hint("/opt/bin", ExeProblem::GroupWritable),
+        "/opt/bin is writable by its group; run `chmod g-w /opt/bin`"
+    );
+    let shown = hint(
+        "/opt/a\u{1b}[2J\u{202e}b;rm -rf ~",
+        ExeProblem::GroupWritable,
+    );
+    assert_eq!(
+        shown,
+        "/opt/a^[[2J<U+202E>b;rm -rf ~ is writable by its group; \
+         run `chmod g-w '/opt/a^[[2J<U+202E>b;rm -rf ~'`"
+    );
+    for problem in [
+        ExeProblem::NotAFile,
+        ExeProblem::NotAFolder,
+        ExeProblem::OtherOwner,
+        ExeProblem::GroupWritable,
+        ExeProblem::OtherWritable,
+    ] {
+        let s = hint("/x\u{1b}]52;c;AA\u{7}\u{2066}\ny", problem);
+        assert!(
+            !s.chars().any(crate::ui::safe_text::is_unsafe_char),
+            "{s:?}"
+        );
+    }
+    let bytes = std::ffi::OsStr::from_bytes(b"/x\xff\x1b");
+    let s = ExeRefused {
+        path: PathBuf::from(bytes),
+        problem: ExeProblem::GroupWritable,
+    }
+    .to_string();
+    assert!(
+        !s.chars().any(crate::ui::safe_text::is_unsafe_char),
+        "{s:?}"
+    );
 }

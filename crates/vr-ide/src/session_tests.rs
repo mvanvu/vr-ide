@@ -953,7 +953,12 @@ fn legacy_ssh_and_remote_sections_restore_no_place() {
              expanded = [\"{api}/src\"]\n[remote]\nhost = \"alice@h\"\nfolders = [\"/home/a\"]\n"
         ),
     );
-    let mut app = launch_plain(&t.state);
+    // The fake ssh backend spies on every plan and connect from the restore on (SEC-S2-23).
+    let fake = crate::remote_connect_tests::Fake::new(true);
+    let started = session::start(&t.state);
+    let mut app = app_on(started.workspace);
+    app.remote_ui.backend = fake.clone();
+    session::restore(&mut app, started.restore);
     assert!(app.places.all().is_empty(), "no SSH place");
     assert_eq!(app.workspace.paths(), std::slice::from_ref(&t.web));
     app.explorer.visible = true;
@@ -963,8 +968,16 @@ fn legacy_ssh_and_remote_sections_restore_no_place() {
     for cursor in 0..app.explorer.rows.len() {
         app.explorer.cursor = cursor;
         app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-        assert!(app.remote_ui.connect.is_none() && app.remote_ui.handover.is_none());
     }
+    assert_eq!(
+        fake.plans.load(std::sync::atomic::Ordering::Relaxed),
+        0,
+        "nothing planned"
+    );
+    assert!(
+        fake.connects.lock().unwrap().is_empty(),
+        "nothing connected"
+    );
     session::save_on_quit(&mut app);
     close(app);
     let body = std::fs::read_to_string(t.state.join(SESSION_FILE)).unwrap();
@@ -972,4 +985,609 @@ fn legacy_ssh_and_remote_sections_restore_no_place() {
         !body.contains("ssh") && !body.contains("[remote]"),
         "{body}"
     );
+}
+
+/// Saved SSH connections across a restart (AC-12, A10, A11, SEC-S2-2, SEC-S2-23): the session
+/// keeps the ids of the connections that were open and their expanded server folders; the next
+/// start shows every saved connection disconnected, connects nothing and reads no secret until a
+/// click, and gives the folders back when that connection connects.
+mod ssh_conn_restore {
+    use std::collections::BTreeMap;
+    use std::io;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::mpsc::Sender;
+    use std::time::{Duration, Instant};
+
+    use vr_remote::error::{ConnectError, Step};
+    use vr_remote::remote::Remote;
+    use vr_remote::ssh::install::ConnectOptions;
+    use vr_remote::ssh::master::{MasterError, MasterSpec};
+
+    use super::{app_on, close, texts, tree, write_session};
+    use crate::app::{App, Focus};
+    use crate::commands::explorer_ssh::{SshConn, SshRowKind, SshView};
+    use crate::places::PlaceId;
+    use crate::remote::connect::{Link, PlanRequest};
+    use crate::session::{self, SESSION_FILE, Session, SshConnSection};
+    use crate::ssh_conn::attempt::{Backend, MasterHandle, Questions};
+    use crate::ssh_conn::model::{ConnId, ConnState, SecretKind, Started, StoreKind};
+    use crate::ssh_conn::secret_store::MemoryStore;
+    use crate::ssh_conn::store::{AuthChoice, Draft, FILE_NAME as STORE_FILE, Store};
+    use crate::workspace::Workspace;
+
+    const ROOT: &str = "/home/user/project-a";
+
+    /// Counts every call of the ssh side (askpass program, plan, master, helper) and refuses it.
+    #[derive(Default)]
+    struct Spy {
+        calls: AtomicUsize,
+    }
+
+    impl Spy {
+        fn count(&self) -> usize {
+            self.calls.load(Ordering::SeqCst)
+        }
+
+        fn hit(&self) {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    impl Backend for Spy {
+        fn askpass_exe(&self) -> io::Result<PathBuf> {
+            self.hit();
+            Err(io::Error::other("spy"))
+        }
+
+        fn plan(&self, _: &PlanRequest) -> Result<Link, ConnectError> {
+            self.hit();
+            Err(ConnectError::NoHelperBuild)
+        }
+
+        fn questions(&self, _: &Path) -> io::Result<Box<dyn Questions>> {
+            self.hit();
+            Err(io::Error::other("spy"))
+        }
+
+        fn spawn_master(
+            &self,
+            _: &Link,
+            _: &MasterSpec,
+            _: &AtomicBool,
+        ) -> Result<Box<dyn MasterHandle>, MasterError> {
+            self.hit();
+            Err(MasterError::NoSsh)
+        }
+
+        fn start_helper(
+            &self,
+            _: &Link,
+            _: ConnectOptions,
+            _: Sender<Step>,
+            _: Arc<AtomicBool>,
+        ) -> Result<Remote, ConnectError> {
+            self.hit();
+            Err(ConnectError::NoHelperBuild)
+        }
+
+        fn open_root(&self, _: &Remote, _: &Path) -> Result<PathBuf, String> {
+            self.hit();
+            Err("spy".into())
+        }
+    }
+
+    /// Saves a password connection named `name` on `host` in the store of `state`.
+    fn save_conn(state: &Path, name: &str, host: &str) -> ConnId {
+        session::create_private_dir_for_tests(state);
+        let draft = Draft {
+            name: name.into(),
+            host: host.into(),
+            user: "user".into(),
+            auth: AuthChoice::Password,
+            start_folder: ROOT.into(),
+            has_password: true,
+            ..Draft::default()
+        };
+        let store = Store::new(state);
+        let id = store
+            .save(None, &draft, Path::new("/home/user"))
+            .unwrap()
+            .conn
+            .id;
+        store
+            .set_secret_flag(id, SecretKind::Password, true)
+            .unwrap();
+        id
+    }
+
+    struct Window {
+        app: App,
+        spy: Arc<Spy>,
+        keyring: Arc<MemoryStore>,
+    }
+
+    /// A `--session` window as `main` starts it, with the ssh side and the keyring spied on
+    /// from before the restore; `folder` is the window's own folder when the session has none.
+    fn start(state: &Path, folder: Option<&Path>) -> Window {
+        let mut started = session::start(state);
+        if let Some(f) = folder.filter(|_| started.workspace.is_empty()) {
+            started.workspace = Workspace::single(f.to_path_buf());
+        }
+        let mut app = app_on(started.workspace);
+        app.state_dir = Some(state.to_path_buf());
+        let spy = Arc::new(Spy::default());
+        let keyring = Arc::new(MemoryStore::new(StoreKind::SecretService));
+        app.ssh.registry.set_backend(spy.clone());
+        app.ssh.registry.set_secret_store(keyring.clone());
+        session::restore(&mut app, started.restore);
+        Window { app, spy, keyring }
+    }
+
+    /// Passes of the loop, `step` apart.
+    fn run(app: &mut App, passes: u32, step: Duration) {
+        let mut now = Instant::now();
+        for _ in 0..passes {
+            app.tick(now);
+            now += step;
+        }
+    }
+
+    /// Connection `id` comes up as a new SSH place whose folder is [`ROOT`] (no I/O: the place
+    /// has no link, as the registry's own tests' places).
+    fn connect_fake(app: &mut App, id: ConnId) -> PlaceId {
+        let place = app.places.test_add("host.example");
+        let ws = app.places.ssh_mut(place).unwrap();
+        ws.ws.add_checked(PathBuf::from(ROOT)).unwrap();
+        ws.conn = Some(id);
+        app.ssh.registry.get_mut(&id).unwrap().state = ConnState::Connected { place };
+        crate::commands::explorer::sync_places(app);
+        place
+    }
+
+    /// Connection `id` on place `place` ends: it shows Idle and the place leaves the window.
+    fn disconnect_fake(app: &mut App, id: ConnId, place: PlaceId) {
+        app.ssh.registry.get_mut(&id).unwrap().state = ConnState::Idle;
+        app.places.remove(place);
+        crate::commands::explorer::sync_places(app);
+    }
+
+    fn section_expanded(app: &App, place: PlaceId) -> Vec<PathBuf> {
+        let s = app.explorer.section(place).expect("the place's section");
+        let mut v: Vec<PathBuf> = s.tree.expanded.iter().cloned().collect();
+        v.sort();
+        v
+    }
+
+    fn section_expand(app: &mut App, place: PlaceId, dirs: &[&str]) {
+        let s = (app.explorer.sections.iter_mut())
+            .find(|s| s.place == place)
+            .unwrap();
+        for d in dirs {
+            s.tree.expanded.insert(PathBuf::from(d));
+        }
+    }
+
+    fn paths(v: &[&str]) -> Vec<PathBuf> {
+        v.iter().map(PathBuf::from).collect()
+    }
+
+    fn session_body(id_lines: &str) -> String {
+        format!("roots = []\n{id_lines}")
+    }
+
+    fn open_section(ids: &[ConnId], folders: &[(ConnId, &[&str])]) -> String {
+        let open: Vec<String> = ids.iter().map(|i| format!("\"{i}\"")).collect();
+        let mut s = format!("[ssh_conn]\nopen = [{}]\n", open.join(", "));
+        if !folders.is_empty() {
+            s.push_str("[ssh_conn.expanded]\n");
+            for (id, dirs) in folders {
+                let d: Vec<String> = dirs.iter().map(|d| format!("\"{d}\"")).collect();
+                s.push_str(&format!("\"{id}\" = [{}]\n", d.join(", ")));
+            }
+        }
+        s
+    }
+
+    /// SEC-S2-23: connections that were open before the restart show disconnected; the restore
+    /// and the passes after it run nothing on the ssh side and ask the keyring nothing. A click
+    /// (the user's connect) is the first call the spies see.
+    #[test]
+    fn restored_connections_show_disconnected_with_no_spawn_and_no_keyring_call() {
+        let t = tree();
+        let web = save_conn(&t.state, "web-prod", "host.example");
+        let lab = save_conn(&t.state, "lab", "192.0.2.10");
+        let src = format!("{ROOT}/src");
+        write_session(
+            &t.state,
+            &session_body(&open_section(&[web, lab], &[(web, &[&src])])),
+        );
+        let Window {
+            mut app,
+            spy,
+            keyring,
+        } = start(&t.state, None);
+        run(&mut app, 20, Duration::from_millis(200));
+        let states: Vec<(ConnId, ConnState)> = (app.ssh.registry.list().iter())
+            .map(|v| (v.entry.id, v.state.clone()))
+            .collect();
+        assert_eq!(
+            states,
+            vec![(web, ConnState::Idle), (lab, ConnState::Idle)],
+            "every saved connection shows disconnected"
+        );
+        assert!(app.places.all().is_empty(), "no SSH place");
+        assert_eq!(spy.count(), 0, "nothing on the ssh side before a click");
+        assert!(keyring.calls().is_empty(), "no keyring call before a click");
+        // The spies do see a connect: the user's click.
+        crate::ssh_conn::registry::connect(&mut app, web, Started::User);
+        let end = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < end && app.ssh.registry.list().iter().any(|v| v.busy()) {
+            app.tick(Instant::now());
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(spy.count() > 0, "the click reached the ssh side");
+        close(app);
+    }
+
+    /// SEC-S2-2: the session names a connection by its id and its server folders only: no
+    /// name, host, user or secret flag of the entry is written.
+    #[test]
+    fn the_session_keeps_connection_ids_and_server_folders_only() {
+        let t = tree();
+        let web = save_conn(&t.state, "web-prod", "host.example");
+        let Window { mut app, .. } = start(&t.state, Some(&t.home));
+        let place = connect_fake(&mut app, web);
+        run(&mut app, 1, Duration::ZERO);
+        section_expand(&mut app, place, &[ROOT, &format!("{ROOT}/src")]);
+        session::save_on_quit(&mut app);
+        close(app);
+        let body = std::fs::read_to_string(t.state.join(SESSION_FILE)).unwrap();
+        let s: Session = toml::from_str(&body).unwrap();
+        assert_eq!(s.ssh_conn.open, vec![web.to_string()]);
+        assert_eq!(
+            s.ssh_conn.expanded,
+            BTreeMap::from([(web.to_string(), paths(&["/home/user/project-a/src"]))]),
+            "the connection's own folder is its row, not an expanded folder"
+        );
+        for word in ["web-prod", "host.example", "user@", "password", "secret"] {
+            assert!(!body.contains(word), "{word} in {body}");
+        }
+    }
+
+    /// AC-12: a restored connection's folders come back once it connects (the click), once:
+    /// a folder the user closes afterwards stays closed and is not saved.
+    #[test]
+    fn restored_folders_come_back_when_the_connection_connects() {
+        let t = tree();
+        let web = save_conn(&t.state, "web-prod", "host.example");
+        let (src, docs) = (format!("{ROOT}/src"), format!("{ROOT}/docs"));
+        write_session(
+            &t.state,
+            &session_body(&open_section(&[web], &[(web, &[&src, &docs])])),
+        );
+        let Window { mut app, .. } = start(&t.state, Some(&t.home));
+        run(&mut app, 2, Duration::from_millis(600));
+        let place = connect_fake(&mut app, web);
+        run(&mut app, 1, Duration::ZERO);
+        assert_eq!(section_expanded(&app, place), paths(&[&docs, &src]));
+        (app.explorer.sections.iter_mut())
+            .find(|s| s.place == place)
+            .unwrap()
+            .tree
+            .expanded
+            .remove(Path::new(&src));
+        run(&mut app, 3, Duration::from_millis(600));
+        assert_eq!(section_expanded(&app, place), paths(&[&docs]));
+        let s = session::snapshot(&app);
+        assert_eq!(s.ssh_conn.open, vec![web.to_string()]);
+        assert_eq!(s.ssh_conn.expanded[&web.to_string()], paths(&[&docs]));
+        close(app);
+    }
+
+    /// A10: a connection disconnected during the run gets its folders back at its next connect.
+    #[test]
+    fn a_connection_disconnected_in_the_run_gets_its_folders_back_on_the_next_connect() {
+        let t = tree();
+        let web = save_conn(&t.state, "web-prod", "host.example");
+        let Window { mut app, .. } = start(&t.state, Some(&t.home));
+        let first = connect_fake(&mut app, web);
+        run(&mut app, 1, Duration::ZERO);
+        let src = format!("{ROOT}/src");
+        section_expand(&mut app, first, &[&src]);
+        run(&mut app, 1, Duration::ZERO);
+        disconnect_fake(&mut app, web, first);
+        run(&mut app, 1, Duration::ZERO);
+        let second = connect_fake(&mut app, web);
+        assert_ne!(first, second);
+        run(&mut app, 1, Duration::ZERO);
+        assert_eq!(section_expanded(&app, second), paths(&[&src]));
+        close(app);
+    }
+
+    /// A restart before any click keeps the restored connections open with their folders, and
+    /// the start after that still gives them back.
+    #[test]
+    fn restored_open_connections_are_saved_again_until_they_connect() {
+        let t = tree();
+        let web = save_conn(&t.state, "web-prod", "host.example");
+        let lab = save_conn(&t.state, "lab", "192.0.2.10");
+        let src = format!("{ROOT}/src");
+        write_session(
+            &t.state,
+            &session_body(&open_section(&[web], &[(web, &[&src])])),
+        );
+        let Window { mut app, .. } = start(&t.state, Some(&t.home));
+        run(&mut app, 3, Duration::from_millis(600));
+        session::save_on_quit(&mut app);
+        close(app);
+        let Window { mut app, .. } = start(&t.state, Some(&t.home));
+        let s = session::snapshot(&app);
+        assert_eq!(s.ssh_conn.open, vec![web.to_string()], "lab was not open");
+        assert_eq!(s.ssh_conn.expanded[&web.to_string()], paths(&[&src]));
+        assert!(!s.ssh_conn.expanded.contains_key(&lab.to_string()));
+        let place = connect_fake(&mut app, web);
+        run(&mut app, 1, Duration::ZERO);
+        assert_eq!(section_expanded(&app, place), paths(&[&src]));
+        close(app);
+    }
+
+    /// A connection removed meanwhile (on another window, or by hand in the store) is dropped
+    /// silently with its folders: no notice, no row, nothing saved for it, no crash.
+    #[test]
+    fn a_connection_removed_meanwhile_is_dropped_silently() {
+        let t = tree();
+        let web = save_conn(&t.state, "web-prod", "host.example");
+        let gone = save_conn(&t.state, "db-backup", "192.0.2.10");
+        Store::new(&t.state).remove(gone, false).unwrap();
+        let src = format!("{ROOT}/src");
+        write_session(
+            &t.state,
+            &session_body(&open_section(
+                &[gone, web],
+                &[(gone, &[&src]), (web, &[&src])],
+            )),
+        );
+        let Window { mut app, .. } = start(&t.state, Some(&t.home));
+        run(&mut app, 3, Duration::from_millis(600));
+        assert!(texts(&app).is_empty(), "{:?}", texts(&app));
+        let ids: Vec<ConnId> = app.ssh.registry.list().iter().map(|v| v.entry.id).collect();
+        assert_eq!(ids, vec![web]);
+        let s = session::snapshot(&app);
+        assert_eq!(s.ssh_conn.open, vec![web.to_string()]);
+        assert_eq!(s.ssh_conn.expanded.len(), 1);
+        close(app);
+    }
+
+    /// The `[ssh_conn]` section of the session file in `state`.
+    fn saved_ssh_conn(state: &Path) -> SshConnSection {
+        let body = std::fs::read_to_string(state.join(SESSION_FILE)).unwrap();
+        toml::from_str::<Session>(&body).unwrap().ssh_conn
+    }
+
+    /// AC-12: an entry the store still lists but could not load (a bad port typed by hand) is
+    /// not a removed one: its open id and folders are saved again, and once the entry is fixed
+    /// its folders come back on connect.
+    #[test]
+    fn a_connection_that_failed_to_load_keeps_its_session_lines() {
+        let t = tree();
+        let web = save_conn(&t.state, "web-prod", "host.example");
+        let lab = save_conn(&t.state, "lab", "192.0.2.10");
+        let file = t.state.join(STORE_FILE);
+        let good = std::fs::read_to_string(&file).unwrap();
+        assert_eq!(good.matches("port = 22").count(), 2, "{good}");
+        std::fs::write(&file, good.replacen("port = 22", "port = 70000", 1)).unwrap();
+        let src = format!("{ROOT}/src");
+        write_session(
+            &t.state,
+            &session_body(&open_section(&[web, lab], &[(web, &[&src])])),
+        );
+        let Window { mut app, .. } = start(&t.state, Some(&t.home));
+        let ids: Vec<ConnId> = app.ssh.registry.list().iter().map(|v| v.entry.id).collect();
+        assert_eq!(ids, vec![lab], "web-prod failed to load");
+        run(&mut app, 3, Duration::from_millis(600));
+        session::save_on_quit(&mut app);
+        close(app);
+        let saved = saved_ssh_conn(&t.state);
+        assert_eq!(saved.open, vec![lab.to_string(), web.to_string()]);
+        assert_eq!(
+            saved.expanded,
+            BTreeMap::from([(web.to_string(), paths(&[&src]))])
+        );
+        std::fs::write(&file, &good).unwrap();
+        let Window { mut app, .. } = start(&t.state, Some(&t.home));
+        let place = connect_fake(&mut app, web);
+        run(&mut app, 1, Duration::ZERO);
+        assert_eq!(section_expanded(&app, place), paths(&[&src]));
+        close(app);
+    }
+
+    /// AC-12: a refused store (here: writable by others) lists nothing that can be trusted, so
+    /// every open id and its folders are saved again; once the store loads, they come back.
+    #[test]
+    fn a_refused_store_keeps_every_session_line_until_it_loads_again() {
+        let t = tree();
+        let web = save_conn(&t.state, "web-prod", "host.example");
+        let file = t.state.join(STORE_FILE);
+        let src = format!("{ROOT}/src");
+        write_session(
+            &t.state,
+            &session_body(&open_section(&[web], &[(web, &[&src])])),
+        );
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o666)).unwrap();
+        let Window { mut app, .. } = start(&t.state, Some(&t.home));
+        assert!(app.ssh.registry.list().is_empty(), "the store is refused");
+        run(&mut app, 3, Duration::from_millis(600));
+        session::save_on_quit(&mut app);
+        close(app);
+        let saved = saved_ssh_conn(&t.state);
+        assert_eq!(saved.open, vec![web.to_string()]);
+        assert_eq!(
+            saved.expanded,
+            BTreeMap::from([(web.to_string(), paths(&[&src]))])
+        );
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let Window { mut app, .. } = start(&t.state, Some(&t.home));
+        let place = connect_fake(&mut app, web);
+        run(&mut app, 1, Duration::ZERO);
+        assert_eq!(section_expanded(&app, place), paths(&[&src]));
+        close(app);
+    }
+
+    /// A folder from the session that is not below the connection's start folder (another
+    /// server path, a parent, the start folder itself) is not opened, and not saved again.
+    #[test]
+    fn only_folders_below_the_start_folder_come_back() {
+        let t = tree();
+        let web = save_conn(&t.state, "web-prod", "host.example");
+        let src = format!("{ROOT}/src");
+        write_session(
+            &t.state,
+            &session_body(&open_section(
+                &[web],
+                &[(web, &["/etc", "/home/user", ROOT, &src])],
+            )),
+        );
+        let Window { mut app, .. } = start(&t.state, Some(&t.home));
+        let place = connect_fake(&mut app, web);
+        run(&mut app, 1, Duration::ZERO);
+        assert_eq!(section_expanded(&app, place), paths(&[&src]));
+        let s = session::snapshot(&app);
+        assert_eq!(s.ssh_conn.expanded[&web.to_string()], paths(&[&src]));
+        close(app);
+    }
+
+    /// A session written by an older build has no `[ssh_conn]`: it loads as before and a
+    /// window with no open connection writes no such section.
+    #[test]
+    fn a_session_without_ssh_conn_still_loads_and_writes_none() {
+        let t = tree();
+        save_conn(&t.state, "web-prod", "host.example");
+        write_session(
+            &t.state,
+            &format!(
+                "roots = [\"{}\"]\nactive_tab = 0\nexpanded = []\n",
+                t.web.display()
+            ),
+        );
+        let Window { mut app, spy, .. } = start(&t.state, None);
+        assert_eq!(app.workspace.paths(), std::slice::from_ref(&t.web));
+        assert_eq!(app.ssh.registry.list().len(), 1);
+        assert_eq!(session::snapshot(&app).ssh_conn, SshConnSection::default());
+        session::save_on_quit(&mut app);
+        close(app);
+        assert_eq!(spy.count(), 0);
+        let body = std::fs::read_to_string(t.state.join(SESSION_FILE)).unwrap();
+        assert!(!body.contains("ssh_conn"), "{body}");
+    }
+
+    /// The section is checked like the rest of the file (SEC-6): ids must be connection ids,
+    /// once each, at most the store's 128; folders only for an open id, plain absolute paths, at
+    /// most 256 per connection.
+    #[test]
+    fn ssh_conn_ids_and_folders_are_checked_and_capped() {
+        let id = |n: usize| format!("{n:032x}");
+        let mut open = vec![
+            "not-an-id".to_string(),
+            "ABCDEF00000000000000000000000001".to_string(),
+            id(1),
+            id(1),
+        ];
+        open.extend((2..200).map(id));
+        let mut expanded = BTreeMap::new();
+        let many: Vec<PathBuf> = (0..300)
+            .map(|n| PathBuf::from(format!("{ROOT}/d{n}")))
+            .collect();
+        expanded.insert(id(1), many);
+        expanded.insert(
+            id(2),
+            vec![
+                PathBuf::from("relative/src"),
+                PathBuf::from(format!("{ROOT}/../etc")),
+                PathBuf::from(format!("{ROOT}/src")),
+            ],
+        );
+        expanded.insert(format!("{:032x}", 9999), paths(&["/home/user/project-a/x"]));
+        expanded.insert("bad".into(), paths(&["/home/user/project-a/y"]));
+        let s = session::sanitize(Session {
+            ssh_conn: SshConnSection { open, expanded },
+            ..Session::default()
+        });
+        assert_eq!(s.ssh_conn.open.len(), 128);
+        assert_eq!(s.ssh_conn.open[0], id(1));
+        assert_eq!(s.ssh_conn.open[1], id(2));
+        assert_eq!(
+            s.ssh_conn.expanded.len(),
+            2,
+            "{:?}",
+            s.ssh_conn.expanded.keys()
+        );
+        assert_eq!(s.ssh_conn.expanded[&id(1)].len(), 256);
+        assert_eq!(
+            s.ssh_conn.expanded[&id(2)],
+            paths(&["/home/user/project-a/src"])
+        );
+    }
+
+    fn ssh_view(id: ConnId) -> SshView {
+        SshView {
+            store_refused: None,
+            conns: vec![SshConn {
+                id,
+                name: "web-prod".into(),
+                user: Some("user".into()),
+                host: "host.example".into(),
+                state: ConnState::Idle,
+                place: None,
+            }],
+        }
+    }
+
+    /// A11: no folder and a saved connection: the explorer is shown at start with the keys,
+    /// its cursor on the SSH header.
+    #[test]
+    fn no_folder_and_a_saved_connection_shows_the_explorer_on_the_ssh_header() {
+        let t = tree();
+        let web = save_conn(&t.state, "web-prod", "host.example");
+        let Window {
+            mut app,
+            spy,
+            keyring,
+        } = start(&t.state, None);
+        assert!(app.workspace.is_empty());
+        assert!(app.explorer.visible, "explorer shown");
+        assert_eq!(app.focus, Focus::Explorer, "explorer has the keys");
+        app.explorer.set_ssh(Some(ssh_view(web)));
+        let row = app.explorer.current().expect("a row under the cursor");
+        assert_eq!(row.ssh, Some(SshRowKind::Header));
+        assert_eq!(spy.count(), 0);
+        assert!(keyring.calls().is_empty());
+        close(app);
+    }
+
+    /// A11: no folder and no saved connection: the explorer stays hidden until ctrl+e.
+    #[test]
+    fn no_folder_and_no_saved_connection_keeps_the_explorer_hidden() {
+        let t = tree();
+        session::create_private_dir_for_tests(&t.state);
+        let Window { app, .. } = start(&t.state, None);
+        assert!(app.workspace.is_empty());
+        assert!(!app.explorer.visible);
+        assert_ne!(app.focus, Focus::Explorer);
+        close(app);
+    }
+
+    /// A11: a window with a folder keeps the explorer as it was, saved connections or not.
+    #[test]
+    fn a_folder_keeps_the_explorer_as_it_was() {
+        let t = tree();
+        save_conn(&t.state, "web-prod", "host.example");
+        let Window { app, .. } = start(&t.state, Some(&t.home));
+        assert!(!app.workspace.is_empty());
+        assert!(!app.explorer.visible);
+        assert_ne!(app.focus, Focus::Explorer);
+        close(app);
+    }
 }

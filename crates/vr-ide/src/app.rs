@@ -262,6 +262,9 @@ pub struct App {
     pub state_dir: Option<PathBuf>,
     /// The integrated terminal panel (M5); no terminal runs until the user opens one (AC-1).
     pub terminal: commands::terminal::TerminalPanel,
+    /// The editor-strip terminal shown in the editor area instead of the active document (D1);
+    /// with the editor focused it has the keys. `None`: the active document is shown.
+    pub editor_term: Option<crate::ssh_conn::model::TermId>,
     /// Branch and missing mark of each root for the welcome screen (W-2), read with the
     /// monitor's samples and when the roots change, never while drawing.
     pub root_info: Vec<RootInfo>,
@@ -410,6 +413,7 @@ impl App {
             config_dir: None,
             state_dir: None,
             terminal,
+            editor_term: None,
             root_info: Vec::new(),
             root_files: Default::default(),
             welcome_hits: Vec::new(),
@@ -484,7 +488,6 @@ impl App {
         warnings.extend(w);
         app.recent_files = list;
         app.recent_files_file = Some(files);
-        app.remote_ui.load(&state);
         app.state_dir = Some(state);
         app.config_dir = Some(dir);
         (app, warnings)
@@ -1004,6 +1007,10 @@ impl App {
 
     pub fn set_active(&mut self, i: usize) {
         if i < self.docs.len() {
+            // The document takes the editor area back from an editor-strip terminal.
+            if self.editor_term.take().is_some() {
+                self.dirty = true;
+            }
             if i != self.active
                 && let Some(d) = self.docs.get_mut(self.active)
             {
@@ -1384,8 +1391,8 @@ impl App {
     pub fn tick(&mut self, now: Instant) {
         crate::session::tick(self, now);
         crate::remote::tick(self, now);
-        crate::remote::drain(self);
         crate::ssh_conn::tick(self, now);
+        commands::dialog::tick(self, now);
         crate::place_jobs::drain(self);
         crate::git::tick(self, now);
         crate::newest::tick(self, now);
@@ -1554,8 +1561,9 @@ impl App {
 
     // ---- dialogs -----------------------------------------------------------------------
 
-    /// Opens a modal dialog; it replaces any open one and closes the palette.
+    /// Opens a modal dialog; it replaces any open one (an SSH dialog waits) and closes the palette.
     pub fn open_dialog(&mut self, widget: DialogWidget, action: DialogAction) {
+        commands::ssh_dialogs::hold(self);
         commands::palette::close(self);
         self.explorer.menu = None;
         self.dialog = Some(Dialog { widget, action });
@@ -1637,23 +1645,20 @@ impl App {
         if key.code == KeyCode::Enter {
             self.last_enter = Some(now);
         }
-        let remote_modal = crate::remote::modal(self);
-        let modal = remote_modal
-            || self.dialog.is_some()
+        let modal = self.dialog.is_some()
             || self.folder_picker.is_some()
             || self.focus == Focus::Palette
-            || self.explorer.menu.is_some();
+            || self.explorer.menu.is_some()
+            || commands::ssh_form::is_open(self);
         if modal && enter_ignored {
             return;
         }
-        // A running connect takes every key: nothing else acts meanwhile.
-        if remote_modal {
-            crate::remote::handle_key(self, &key);
+        if self.dialog.is_some() {
+            let outcome = commands::dialog::handle_key(self, &key, now);
+            self.answer_dialog(outcome);
             return;
         }
-        if let Some(d) = &mut self.dialog {
-            let outcome = d.widget.handle_key(&key);
-            self.answer_dialog(outcome);
+        if commands::ssh_form::handle_key(self, &key, now) {
             return;
         }
         if let Some((p, _)) = &mut self.folder_picker {
@@ -1783,11 +1788,11 @@ impl App {
         // A paste is not the second key of a read-mode `space` sequence.
         self.space_pending = false;
         self.explorer_space_pending = false;
-        if crate::remote::handle_paste(self, text) {
-            return;
-        }
         if let Some(d) = &mut self.dialog {
             d.widget.handle_paste(text);
+            return;
+        }
+        if commands::ssh_form::handle_paste(self, text) {
             return;
         }
         if let Some((p, _)) = &mut self.folder_picker {
@@ -1802,6 +1807,10 @@ impl App {
             Focus::Explorer => {}
             // Nothing pastes into the document under the Disk Cleanup view.
             Focus::Editor if commands::cleanup::shown(self) => {}
+            // An editor-strip terminal in the editor area takes the paste, as a focused one.
+            Focus::Editor if commands::terminal::editor_has_keys(self) => {
+                commands::terminal::paste(self, text)
+            }
             Focus::Editor => commands::edit::insert_pasted(self, text),
             Focus::Terminal => commands::terminal::paste(self, text),
         }
@@ -1851,16 +1860,16 @@ impl App {
                 && ev.row < r.y + r.height
         };
         self.dirty = true;
-        if crate::remote::handle_mouse(self, &ev) {
-            return;
-        }
-        if let Some(d) = &mut self.dialog {
-            let outcome = d.widget.handle_mouse(&ev);
+        if self.dialog.is_some() {
+            let outcome = commands::dialog::handle_mouse(self, &ev, self.now());
             self.answer_dialog(outcome);
             return;
         }
         // The picker is modal: a click outside it does nothing.
         let now = self.now();
+        if commands::ssh_form::handle_mouse(self, &ev, now) {
+            return;
+        }
         if let Some((p, _)) = &mut self.folder_picker {
             let outcome = p.handle_mouse_at(&ev, now);
             self.answer_folder_picker(outcome);
@@ -1911,12 +1920,28 @@ impl App {
         if inside(l.editor) && commands::cleanup::handle_mouse(self, &ev) {
             return;
         }
+        // An editor-strip terminal shown in the editor area: the mouse there is its own and never
+        // reaches the document under it.
+        if inside(l.editor) && commands::terminal::editor_mouse(self, &ev) {
+            return;
+        }
         match ev.kind {
             MouseEventKind::Down(MouseButton::Left) => {
                 if inside(l.tabs) {
                     use crate::ui::tabs::Part;
                     let part = crate::ui::tabs::hit_part(self, ev.column - l.tabs.x, l.tabs.width);
-                    if let Some(Part::Close(i)) = part {
+                    // Entries after the documents are editor-strip terminals (D1).
+                    let on_term = part.and_then(|p| {
+                        let (Part::Close(i) | Part::Label(i)) = p;
+                        commands::terminal::strip_terminal(self, i).map(|k| (p, k))
+                    });
+                    if let Some((p, k)) = on_term {
+                        if matches!(p, Part::Close(_)) {
+                            commands::terminal::close_editor_asking(self, k);
+                        } else {
+                            commands::terminal::show_editor_tab(self, k);
+                        }
+                    } else if let Some(Part::Close(i)) = part {
                         commands::file::request_close(self, i);
                     } else if let Some(Part::Label(i)) = part {
                         self.set_active(i);

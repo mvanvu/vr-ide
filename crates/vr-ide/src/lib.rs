@@ -89,8 +89,6 @@ mod reload_tests;
 #[cfg(test)]
 mod remote_connect_tests;
 #[cfg(test)]
-mod remote_connect_wiring_tests;
-#[cfg(test)]
 mod remote_connect_ws_tests;
 #[cfg(test)]
 mod remote_explorer_tests;
@@ -114,6 +112,10 @@ mod session_tests;
 mod slash2_tests;
 #[cfg(test)]
 mod slash_tests;
+#[cfg(test)]
+mod ssh_dialogs_tests;
+#[cfg(test)]
+mod ssh_form_tests;
 #[cfg(test)]
 mod syntax_tests;
 #[cfg(test)]

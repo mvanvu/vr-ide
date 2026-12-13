@@ -1,19 +1,18 @@
 ---
 source: crates/vr-ide/src/explorer_tests.rs
-assertion_line: 2326
 expression: term.backend()
 ---
 "▾ w                          │ a.rs x                                                                                   "
 "  ▸ src                      │  1 src/a.rs                                                                              "
 "    local-only.txt           │                                                                                          "
-"SSH: bob@devbox            x │                                                                                          "
 "▾ w                          │                                                                                          "
 "  ▾ src                      │                                                                                          "
 "      b.rs                   │                                                                                          "
 "    server-only.txt          │                                                                                          "
-"SSH: alice@build-01        x │                                                                                          "
-"  disconnected · Enter       │                                                                                          "
 "✗ old-release (missing)      │                                                                                          "
+"                             │                                                                                          "
+"                             │                                                                                          "
+"                             │                                                                                          "
 "                             │                                                                                          "
 "                             │                                                                                          "
 "                             │                                                                                          "

@@ -2014,6 +2014,43 @@ mod widgets {
     }
 
     #[test]
+    fn footer_is_a_dim_row_under_the_buttons_and_a_dim_note_is_dim() {
+        let theme = Theme::dark();
+        let mut d = ConfirmDialog::new("Trust", "body\n", &["Accept", "Cancel"]);
+        d.note = Some("ssh said: x".into());
+        d.note_dim = true;
+        let hint = "Left, then Enter: Accept · Enter or Esc: Cancel";
+        d.footer = Some(hint.into());
+        let mut w = DialogWidget::Confirm(d);
+        let t = draw_widget(&mut w, 80, 24, Instant::now());
+        let (_, by) = find(&t, "[Accept] [Cancel]").unwrap();
+        let (fx, fy) = find(&t, hint).expect("the footer is shown whole: it sets the width");
+        assert_eq!(fy, by + 1, "the footer is the row under the buttons");
+        let b = t.backend().buffer();
+        assert_eq!(b[(fx, fy)].style().fg, theme.dim.fg, "footer dim");
+        let (nx, ny) = find(&t, "ssh said:").unwrap();
+        assert_eq!(b[(nx, ny)].style().fg, theme.dim.fg, "note dim");
+        assert!(
+            rows(&t)[usize::from(ny) - 1]
+                .trim_matches(|c| c == ' ' || c == '│')
+                .is_empty()
+        );
+        assert_eq!(ny + 2, by, "one blank row between the note and the buttons");
+        // A short screen keeps the buttons and the footer; the message scrolls.
+        let mut d = ConfirmDialog::new(
+            "T",
+            (0..30).map(|i| format!("l{i}\n")).collect::<String>(),
+            &["OK"],
+        );
+        d.footer = Some("hint".into());
+        let mut w = DialogWidget::Confirm(d);
+        let t = draw_widget(&mut w, 40, 12, Instant::now());
+        let (_, by) = find(&t, "[OK]").unwrap();
+        assert_eq!(find(&t, "hint").map(|p| p.1), Some(by + 1));
+        assert!(rows(&t).concat().contains("↑↓"));
+    }
+
+    #[test]
     fn unguarded_confirm_renders_and_answers_as_before() {
         let d = ConfirmDialog::new(
             "Quit",
@@ -2278,14 +2315,19 @@ mod widgets {
                 let t = draw_form(&mut f, cols, 24);
                 let (left, _) = find(&t, "┌").unwrap();
                 let xi = left + 2 + 14;
-                // Name stays valid: its row must not move when other rows are marked.
-                for (label, input, marked) in [
-                    ("Name", "same as host", false),
-                    ("Port", "22", invalid),
-                    (vi_passphrase, "none", invalid),
-                    ("Start folder", "home folder", invalid),
+                // Name stays valid: its row must not move when other rows are marked. A
+                // 12-cell label is cut to 11 cells with its mark, so one gap cell stays.
+                for (label, cut, input, marked) in [
+                    ("Name", "Name", "same as host", false),
+                    ("Port", "Port", "22", invalid),
+                    (vi_passphrase, "C\u{1ee5}m m\u{1ead}t kh…", "none", invalid),
+                    ("Start folder", "Start fold…", "home folder", invalid),
                 ] {
-                    let shown = format!("{label}{}", if marked { " !" } else { "" });
+                    let shown = if marked {
+                        format!("{cut} !")
+                    } else {
+                        label.to_owned()
+                    };
                     let (lx, ly) = find(&t, &shown).unwrap_or_else(|| {
                         panic!("{cols} cols: {shown:?}\n{}", rows(&t).join("\n"))
                     });
@@ -2296,21 +2338,24 @@ mod widgets {
                         at.starts_with(input),
                         "{cols} cols, {shown:?}: the input stays at the 14-cell column: {row}"
                     );
+                    let gap = row.chars().nth(usize::from(xi) - 1);
+                    assert_eq!(gap, Some(' '), "{cols} cols, {shown:?}: gap cell: {row}");
                 }
                 if invalid {
                     assert!(find(&t, "Name !").is_none(), "only invalid rows are marked");
                 }
             }
         }
-        // A narrow form (label column 13): the label is cut with `…`, the mark is kept.
+        // A narrow form (label column 13): the label is cut with `…`, the mark and the gap
+        // cell are kept.
         let mut f = s3_form();
         f.fields[8].invalid = true;
         let t = draw_form(&mut f, 30, 24);
-        assert!(
-            find(&t, "Start fold… !").is_some(),
-            "{}",
-            rows(&t).join("\n")
-        );
+        let (lx, ly) =
+            find(&t, "Start fol… !").unwrap_or_else(|| panic!("{}", rows(&t).join("\n")));
+        let row = &rows(&t)[ly as usize];
+        let after = row.chars().nth(usize::from(lx) + 12);
+        assert_eq!(after, Some(' '), "gap before the input: {row}");
     }
 
     #[test]

@@ -1,0 +1,28 @@
+---
+source: crates/vr-ide/src/ssh_dialogs_tests.rs
+expression: t.backend()
+---
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"        ┌ Xóa web-prod ────────────────────────────────────────────────┐        "
+"        │ vr-ide xóa kết nối này và mật khẩu đã lưu trong kho khóa của │        "
+"        │ hệ thống.                                                    │        "
+"        │ Kết nối đang mở: Xóa sẽ ngắt kết nối trước, việc đó kết      │        "
+"        │ thúc:                                                        │        "
+"        │ - 1 tệp chưa lưu (.env)                                      │        "
+"        │ - một chương trình đang chạy trong >_ web-prod (2)           │        "
+"        │ - 2 cửa sổ dòng lệnh                                         │        "
+"        │ Trình trợ giúp vr-ide đã cài trên máy chủ sẽ bị gỡ sau khi   │        "
+"        │ ngắt kết nối, trừ khi một vr-ide khác vẫn đang chạy nó.      │        "
+"        │ ~/.ssh (khóa, known_hosts, config) không bị đụng tới.        │        "
+"        │ Lưu hết sẽ lưu các tệp trên máy chủ, rồi xóa.                │        "
+"        │                                                              │        "
+"        │ [Lưu hết] [Hủy]                                              │        "
+"        └──────────────────────────────────────────────────────────────┘        "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "

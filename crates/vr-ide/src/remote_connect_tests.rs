@@ -1,12 +1,14 @@
-//! R28c: the connect core without the app wiring — the stage machine over a fake ssh backend,
-//! the login and the failures (AC-R2, AC-R4, AC-R5,
-//! SEC-R1, SEC-R10, SEC-R24). Every test name starts with
+//! The test double of the ssh side of an SSH place and the harness the place tests share: a
+//! [`Fake`] backend, a [`World`] with a fake server, and [`connect_to`], which plans and starts
+//! a helper through the backend and hands it to the window ([`remote::start_handover`]), as a
+//! finished connect does. Also the kept connect texts (AC-R4, SEC-R10), the `[remote]` settings
+//! table, and what a new place leaves alone or brings into view. Every test name starts with
 //! `remote_connect_`.
 //!
 //! No test runs ssh or touches `~/.ssh`: [`Fake`] stands in for vr-remote's bootstrap and
-//! returns real `Remote`s from the in-process testkit helper.
+//! returns real `Remote`s from the in-process testkit helper, whose server paths resolve
+//! beneath a temp folder.
 
-use std::collections::VecDeque;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -14,56 +16,32 @@ use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use vr_remote::builds::HelperOptions;
 use vr_remote::error::{ConnectError, Step};
 use vr_remote::remote::Remote;
 use vr_remote::ssh::argv::SshEndpoint;
 use vr_remote::ssh::control::ControlMaster;
 use vr_remote::ssh::install::{ConnectOptions, Uninstalled};
+use vr_remote::ssh::scripts::InstallDir;
 
 use crate::app::App;
 use crate::app_tests::test_app;
+use crate::commands::CmdArgs;
+use crate::places::PlaceId;
 use crate::remote;
-use crate::remote::connect::{
-    Backend, Event, HelperSource, Link, PlanRequest, Request, Stage, clean_details,
-};
-
-/// What one `connect` call of the fake does.
-pub(crate) enum Script {
-    /// Sends the steps, then answers.
-    Steps(Vec<Step>, Box<Script>),
-    /// A started helper (uid 0 when `root`).
-    Ok,
-    Err(ConnectError),
-    /// `RootRefused` until the call carries the root confirmation, then a root helper.
-    RootUnlessAllowed,
-    /// Waits for the cancel flag, then `Cancelled` (an install that is stopped).
-    UntilCancelled,
-    /// Like `UntilCancelled`, but after seeing the flag waits for `Fake::release` before it
-    /// answers (an install that takes a while to stop).
-    UntilCancelledHeld,
-}
+use crate::remote::connect::{Backend, Connected, Link, PlanRequest, clean_details, error_text};
 
 /// A fake of the ssh bootstrap with spies on every call.
 pub(crate) struct Fake {
     pub(crate) plan_err: Mutex<Option<ConnectError>>,
     /// Whether `ssh -O check` answers.
     pub(crate) alive: AtomicBool,
-    pub(crate) scripts: Mutex<VecDeque<Script>>,
     pub(crate) plans: AtomicUsize,
     pub(crate) closes: AtomicUsize,
     /// `allow_root` and the install dir of each connect call.
     pub(crate) connects: Mutex<Vec<(bool, String)>>,
-    /// Set by a connect that saw its cancel flag.
-    pub(crate) cancelled_seen: AtomicBool,
-    /// `plan` waits while this is set (a slow `ssh -G`).
-    pub(crate) plan_hold: AtomicBool,
-    /// Lets an `UntilCancelledHeld` install answer.
-    pub(crate) release: AtomicBool,
     /// Server paths resolve beneath this local folder (`None`: the real paths).
     pub(crate) prefix: Mutex<Option<PathBuf>>,
-    /// The visible login's program and arguments instead of ssh.
-    pub(crate) login_cmd: Mutex<Option<(PathBuf, Vec<OsString>)>>,
     pub(crate) install: tempfile::TempDir,
     pub(crate) handles: Mutex<Vec<vr_remote::testkit::ServerHandle>>,
     pub(crate) state: tempfile::TempDir,
@@ -84,19 +62,14 @@ pub(crate) struct Fake {
 pub(crate) type CloseHook = Arc<dyn Fn() + Send + Sync>;
 
 impl Fake {
-    pub(crate) fn new(alive: bool, scripts: Vec<Script>) -> Arc<Fake> {
+    pub(crate) fn new(alive: bool) -> Arc<Fake> {
         Arc::new(Fake {
             plan_err: Mutex::new(None),
             alive: AtomicBool::new(alive),
-            scripts: Mutex::new(scripts.into()),
             plans: AtomicUsize::new(0),
             closes: AtomicUsize::new(0),
             connects: Mutex::new(Vec::new()),
-            cancelled_seen: AtomicBool::new(false),
-            plan_hold: AtomicBool::new(false),
-            release: AtomicBool::new(false),
             prefix: Mutex::new(None),
-            login_cmd: Mutex::new(None),
             install: tempfile::tempdir().unwrap(),
             handles: Mutex::new(Vec::new()),
             state: tempfile::tempdir().unwrap(),
@@ -127,55 +100,11 @@ impl Fake {
         self.handles.lock().unwrap().push(h);
         r
     }
-
-    fn run(
-        &self,
-        script: Script,
-        opts: &ConnectOptions,
-        progress: &Sender<Step>,
-        cancel: &AtomicBool,
-    ) -> Result<Remote, ConnectError> {
-        match script {
-            Script::Steps(steps, then) => {
-                for s in steps {
-                    let _ = progress.send(s);
-                }
-                self.run(*then, opts, progress, cancel)
-            }
-            Script::Ok => Ok(self.remote(1000)),
-            Script::Err(e) => Err(e),
-            Script::RootUnlessAllowed if opts.allow_root => Ok(self.remote(0)),
-            Script::RootUnlessAllowed => Err(ConnectError::RootRefused),
-            Script::UntilCancelled => {
-                let end = Instant::now() + Duration::from_secs(10);
-                while !cancel.load(Ordering::Relaxed) && Instant::now() < end {
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-                self.cancelled_seen.store(true, Ordering::Relaxed);
-                Err(ConnectError::Cancelled)
-            }
-            Script::UntilCancelledHeld => {
-                let end = Instant::now() + Duration::from_secs(10);
-                while !cancel.load(Ordering::Relaxed) && Instant::now() < end {
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-                self.cancelled_seen.store(true, Ordering::Relaxed);
-                while !self.release.load(Ordering::Relaxed) && Instant::now() < end {
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-                Err(ConnectError::Cancelled)
-            }
-        }
-    }
 }
 
 impl Backend for Fake {
     fn plan(&self, req: &PlanRequest) -> Result<Link, ConnectError> {
         self.plans.fetch_add(1, Ordering::Relaxed);
-        let end = Instant::now() + Duration::from_secs(10);
-        while self.plan_hold.load(Ordering::Relaxed) && Instant::now() < end {
-            std::thread::sleep(Duration::from_millis(5));
-        }
         if let Some(e) = self.plan_err.lock().unwrap().clone() {
             return Err(e);
         }
@@ -185,20 +114,17 @@ impl Backend for Fake {
                 target: req.words.clone(),
                 path_env: req.path_env.clone(),
                 env_remove: req.env_remove.clone(),
-                cwd: req.state_dir.clone(),
+                cwd: self.state.path().to_path_buf(),
             },
-            // By default the user's own ControlPath: no folder is made.
-            cm: ControlMaster::plan(&req.state_dir, None, !self.owned_cm.load(Ordering::Relaxed))
-                .unwrap(),
-            forward_agent: false,
+            // By default the user's own ControlPath: no folder is made. The fake's own state
+            // folder stands in for vr-ide's.
+            cm: ControlMaster::plan(
+                self.state.path(),
+                None,
+                !self.owned_cm.load(Ordering::Relaxed),
+            )
+            .unwrap(),
         })
-    }
-
-    fn login(&self, link: &Link) -> (PathBuf, Vec<OsString>) {
-        match self.login_cmd.lock().unwrap().clone() {
-            Some(cmd) => cmd,
-            None => (link.ep.ssh.clone(), link.cm.login_argv(&link.ep)),
-        }
     }
 
     fn master_alive(&self, _link: &Link) -> bool {
@@ -209,20 +135,14 @@ impl Backend for Fake {
         &self,
         _link: &Link,
         opts: ConnectOptions,
-        progress: Sender<Step>,
-        cancel: Arc<AtomicBool>,
+        _progress: Sender<Step>,
+        _cancel: Arc<AtomicBool>,
     ) -> Result<Remote, ConnectError> {
         self.connects
             .lock()
             .unwrap()
             .push((opts.allow_root, opts.install_dir.display()));
-        let script = self
-            .scripts
-            .lock()
-            .unwrap()
-            .pop_front()
-            .unwrap_or(Script::Ok);
-        self.run(script, &opts, &progress, &cancel)
+        Ok(self.remote(1000))
     }
 
     fn close(&self, link: &Link) {
@@ -255,10 +175,6 @@ impl Backend for Fake {
     }
 }
 
-pub(crate) fn key(code: KeyCode) -> KeyEvent {
-    KeyEvent::new(code, KeyModifiers::NONE)
-}
-
 pub(crate) fn app_with(fake: &Arc<Fake>) -> (App, tempfile::TempDir) {
     let dir = tempfile::tempdir().unwrap();
     let (mut app, _) = test_app(dir.path());
@@ -266,319 +182,97 @@ pub(crate) fn app_with(fake: &Arc<Fake>) -> (App, tempfile::TempDir) {
     (app, dir)
 }
 
-pub(crate) fn request(fake: &Fake, target: &str, install_dir: &str) -> Request {
-    Request {
-        target: target.to_string(),
-        folders: Vec::new(),
-        install_dir: install_dir.to_string(),
-        helper: HelperSource {
-            exe_dir: PathBuf::from("/nonexistent/bin"),
-            cache_dir: PathBuf::from("/nonexistent/cache"),
-            download: false,
-        },
-        state_dir: fake.state.path().to_path_buf(),
-        runtime_dir: None,
-        path_env: OsString::from("/usr/bin:/bin"),
-        env_remove: vec![OsString::from("VR_IDE_X")],
-    }
-}
-
-/// Ticks the remote side until `done` holds (at most 5 s); the events seen on the way.
-fn pump(app: &mut App, done: impl Fn(&App, &[Event]) -> bool) -> Vec<Event> {
-    let end = Instant::now() + Duration::from_secs(5);
-    let mut events = Vec::new();
-    loop {
-        remote::tick(app, Instant::now());
-        events.extend(remote::take_events(app));
-        if done(app, &events) {
-            return events;
-        }
-        assert!(Instant::now() < end, "timed out; events so far: {events:?}");
-        std::thread::sleep(Duration::from_millis(5));
-    }
-}
-
-pub(crate) fn wait_for(what: impl Fn() -> bool) {
-    let end = Instant::now() + Duration::from_secs(5);
-    while !what() {
-        assert!(Instant::now() < end, "timed out");
-        std::thread::sleep(Duration::from_millis(5));
-    }
-}
-
-pub(crate) fn stage_is(app: &App, f: impl Fn(&Stage) -> bool) -> bool {
-    app.remote_ui.connect.as_ref().is_some_and(|c| f(&c.stage))
-}
-
 pub(crate) fn notices(app: &App) -> Vec<String> {
     app.notices.iter().map(|n| n.text.clone()).collect()
 }
 
-// ---- start checks (SEC-R1, AC-R1, SEC-R17) --------------------------------------------------
-
-#[test]
-fn remote_connect_a_bad_target_starts_nothing() {
-    let fake = Fake::new(true, vec![]);
-    let (mut app, _d) = app_with(&fake);
-    for bad in ["-oProxyCommand=x", "bob@h;rm", "a b", "", "bob@h:0"] {
-        assert!(!remote::start(
-            &mut app,
-            request(&fake, bad, "~/.vr-ide-server")
-        ));
-        assert!(app.remote_ui.connect.is_none());
-    }
-    std::thread::sleep(Duration::from_millis(50));
-    assert_eq!(
-        fake.plans.load(Ordering::Relaxed),
-        0,
-        "no ssh for a bad target"
-    );
-    assert!(notices(&app).iter().all(|n| n == "SSH: not a valid target"));
+/// A fake whose server keeps `/home/bob/proj` (with `main.rs`) and `/home/bob/other` beneath a
+/// temp folder, and an app that uses it. The temp dirs live in the result.
+pub(crate) struct World {
+    pub(crate) fake: Arc<Fake>,
+    pub(crate) app: App,
+    pub(crate) _dir: tempfile::TempDir,
+    pub(crate) srv: tempfile::TempDir,
 }
 
-#[test]
-fn remote_connect_a_bad_install_dir_starts_nothing_and_is_not_echoed() {
-    let fake = Fake::new(true, vec![]);
-    let (mut app, _d) = app_with(&fake);
-    for bad in ["/tmp/x", "~/a/../b", "~/a;b", "/run/user/1/x", "relative"] {
-        assert!(!remote::start(&mut app, request(&fake, "bob@h", bad)));
-        let last = notices(&app).last().cloned().unwrap();
+pub(crate) fn world(alive: bool) -> World {
+    let fake = Fake::new(alive);
+    let srv = tempfile::tempdir().unwrap();
+    let home = srv.path().join("home/bob");
+    std::fs::create_dir_all(home.join("proj/src")).unwrap();
+    std::fs::create_dir_all(home.join("other")).unwrap();
+    std::fs::write(home.join("proj/main.rs"), "fn main() {}\n").unwrap();
+    *fake.prefix.lock().unwrap() = Some(srv.path().canonicalize().unwrap());
+    let (app, dir) = app_with(&fake);
+    World {
+        fake,
+        app,
+        _dir: dir,
+        srv,
+    }
+}
+
+/// Runs the window's tick until `done` holds, at most 10 s.
+pub(crate) fn run_until(app: &mut App, what: &str, done: impl Fn(&App) -> bool) {
+    let end = Instant::now() + Duration::from_secs(10);
+    loop {
+        app.tick(Instant::now());
+        if done(app) {
+            return;
+        }
         assert!(
-            last.starts_with("SSH: remote.install_dir is not allowed"),
-            "{last}"
+            Instant::now() < end,
+            "timed out waiting for {what}; notices {:?}",
+            notices(app)
         );
-        assert!(!last.contains(bad), "the value is never echoed: {last}");
-    }
-    std::thread::sleep(Duration::from_millis(50));
-    assert_eq!(fake.plans.load(Ordering::Relaxed), 0);
-    assert!(fake.connects.lock().unwrap().is_empty());
-}
-
-#[test]
-fn remote_connect_a_second_connect_waits_for_the_first() {
-    let fake = Fake::new(false, vec![]);
-    let (mut app, _d) = app_with(&fake);
-    assert!(remote::start(
-        &mut app,
-        request(&fake, "bob@h", "~/.vr-ide-server")
-    ));
-    assert!(remote::busy(&app));
-    assert!(!remote::start(
-        &mut app,
-        request(&fake, "eve@h", "~/.vr-ide-server")
-    ));
-    assert_eq!(app.remote_ui.connect.as_ref().unwrap().target, "bob@h");
-    remote::abort(&mut app);
-}
-
-// ---- login (AC-R2, SEC-R24) -------------------------------------------------------------------
-
-#[test]
-fn remote_connect_opens_a_visible_login_and_a_cancelled_login_leaves_the_window_unchanged() {
-    let fake = Fake::new(false, vec![]);
-    let (mut app, dir) = app_with(&fake);
-    let roots_before = app.workspace.roots().to_vec();
-    assert!(remote::start(
-        &mut app,
-        request(&fake, "bob@h:2222", "~/.vr-ide-server")
-    ));
-    let events = pump(&mut app, |a, _| stage_is(a, |s| matches!(s, Stage::Login)));
-    let Some(Event::OpenLogin {
-        label,
-        args,
-        cwd,
-        env_remove,
-        ..
-    }) = events.first()
-    else {
-        panic!("no login tab asked for: {events:?}");
-    };
-    assert_eq!(label, "SSH login: bob@h:2222");
-    let args: Vec<String> = args.iter().map(|a| a.to_string_lossy().into()).collect();
-    assert!(args.contains(&"-N".to_string()), "{args:?}");
-    assert!(
-        args.ends_with(&["-p".into(), "2222".into(), "bob@h".into()]),
-        "{args:?}"
-    );
-    assert_eq!(
-        cwd,
-        fake.state.path(),
-        "ssh runs in the state dir, never a workspace"
-    );
-    assert_eq!(env_remove, &vec![OsString::from("VR_IDE_X")]);
-    // The tab asks its own questions: the keys go to it.
-    assert!(!remote::modal(&app));
-    assert!(!remote::handle_key(&mut app, &key(KeyCode::Char('x'))));
-    // ctrl+c in the tab: ssh ends before the master answers.
-    remote::login_exited(&mut app);
-    assert!(app.remote_ui.connect.is_none());
-    assert_eq!(
-        notices(&app),
-        vec!["SSH bob@h:2222: login cancelled or failed; the window is unchanged".to_string()]
-    );
-    wait_for(|| fake.closes.load(Ordering::Relaxed) == 1);
-    assert!(app.places.all().is_empty(), "no SSH place");
-    assert_eq!(app.workspace.roots(), &roots_before[..]);
-    assert!(
-        fake.connects.lock().unwrap().is_empty(),
-        "nothing was installed"
-    );
-    drop(dir);
-}
-
-#[test]
-fn remote_connect_a_master_that_answers_hides_the_login_and_installs() {
-    let fake = Fake::new(false, vec![Script::Ok]);
-    let (mut app, _d) = app_with(&fake);
-    assert!(remote::start(
-        &mut app,
-        request(&fake, "bob@h", "~/.vr-ide-server")
-    ));
-    pump(&mut app, |a, _| stage_is(a, |s| matches!(s, Stage::Login)));
-    fake.alive.store(true, Ordering::Relaxed);
-    let events = pump(&mut app, |a, _| a.remote_ui.connect.is_none());
-    assert!(matches!(events[0], Event::HideLogin), "{events:?}");
-    assert!(
-        matches!(events.last(), Some(Event::Connected(_))),
-        "{events:?}"
-    );
-    assert!(
-        !events.iter().any(|e| matches!(e, Event::CloseLogin)),
-        "the login tab keeps the master alive"
-    );
-    assert_eq!(fake.closes.load(Ordering::Relaxed), 0);
-}
-
-#[test]
-fn remote_connect_an_auth_request_opens_the_login_once_more_then_fails() {
-    let fake = Fake::new(
-        true,
-        vec![
-            Script::Err(ConnectError::AuthNeeded),
-            Script::Err(ConnectError::AuthNeeded),
-        ],
-    );
-    let (mut app, _d) = app_with(&fake);
-    assert!(remote::start(
-        &mut app,
-        request(&fake, "bob@h", "~/.vr-ide-server")
-    ));
-    fake.alive.store(false, Ordering::Relaxed);
-    // Planning saw the master alive; the install then needed a login.
-    let ev = pump(&mut app, |_, ev| {
-        ev.iter().any(|e| matches!(e, Event::OpenLogin { .. }))
-    });
-    assert_eq!(ev.len(), 1, "{ev:?}");
-    fake.alive.store(true, Ordering::Relaxed);
-    pump(&mut app, |a, _| {
-        stage_is(a, |s| matches!(s, Stage::Failed { .. }))
-    });
-    assert_eq!(fake.connects.lock().unwrap().len(), 2);
-    remote::handle_key(&mut app, &key(KeyCode::Esc));
-    let ev = remote::take_events(&mut app);
-    assert!(matches!(ev.as_slice(), [Event::CloseLogin]), "{ev:?}");
-    assert!(app.remote_ui.connect.is_none());
-}
-
-// ---- progress (AC-R3, AC-R21) ------------------------------------------------------------------
-
-#[test]
-fn remote_connect_progress_esc_stops_the_install_before_the_master() {
-    let fake = Fake::new(
-        true,
-        vec![Script::Steps(
-            vec![
-                Step::Probing,
-                Step::Locating,
-                Step::Downloading {
-                    got: 50,
-                    total: 100,
-                },
-                Step::Uploading {
-                    sent: 30,
-                    total: 100,
-                },
-            ],
-            Box::new(Script::UntilCancelledHeld),
-        )],
-    );
-    let (mut app, _d) = app_with(&fake);
-    assert!(remote::start(
-        &mut app,
-        request(&fake, "bob@h", "~/.vr-ide-server")
-    ));
-    let events = pump(&mut app, |a, _| {
-        stage_is(
-            a,
-            |s| matches!(s, Stage::Progress(p) if p.upload == Some(30)),
-        )
-    });
-    assert!(
-        events.is_empty(),
-        "a live master needs no login: {events:?}"
-    );
-    assert_eq!(
-        fake.connects.lock().unwrap().as_slice(),
-        &[(false, "~/.vr-ide-server".to_string())]
-    );
-    // Keys do nothing while it connects; a paste goes nowhere.
-    assert!(remote::handle_key(&mut app, &key(KeyCode::Char('x'))));
-    assert!(remote::handle_paste(&mut app, "pasted"));
-    assert!(remote::busy(&app));
-
-    remote::handle_key(&mut app, &key(KeyCode::Esc));
-    assert!(stage_is(&app, |s| matches!(s, Stage::Cancelling(_))));
-    // The install saw the flag but has not stopped yet: the master stays until it has.
-    wait_for(|| fake.cancelled_seen.load(Ordering::Relaxed));
-    for _ in 0..20 {
-        remote::tick(&mut app, Instant::now());
         std::thread::sleep(Duration::from_millis(5));
     }
-    assert!(stage_is(&app, |s| matches!(s, Stage::Cancelling(_))));
-    assert_eq!(
-        fake.closes.load(Ordering::Relaxed),
-        0,
-        "not closed while cancelling"
-    );
-    fake.release.store(true, Ordering::Relaxed);
-    pump(&mut app, |a, _| a.remote_ui.connect.is_none());
-    wait_for(|| fake.closes.load(Ordering::Relaxed) == 1);
-    assert_eq!(
-        notices(&app),
-        vec!["SSH bob@h: connecting cancelled; the window is unchanged".to_string()]
-    );
 }
 
-// ---- failures (AC-R4, SEC-R10) -------------------------------------------------------------------
-
-#[test]
-fn remote_connect_an_unsupported_system_is_named_and_esc_closes_the_master() {
-    let fake = Fake::new(
-        true,
-        vec![Script::Err(ConnectError::Unsupported {
-            os: "FreeBSD".into(),
-            arch: "amd64".into(),
-        })],
+/// A finished connect to `target` with the server folder `/home/bob/proj`: the backend plans
+/// the link and starts the helper (the fake's next script), and the started helper is handed
+/// to the window ([`remote::start_handover`]), which adds the place (or fills the place already
+/// on `target`) on its next ticks. A failed start is returned and changes nothing.
+pub(crate) fn connect_to(app: &mut App, target: &str) -> Result<(), ConnectError> {
+    let folders = vec![PathBuf::from("/home/bob/proj")];
+    let words = crate::ssh::Target::parse(target)
+        .expect("a valid target")
+        .words();
+    let backend = Arc::clone(&app.remote_ui.backend);
+    let link = backend.plan(&PlanRequest {
+        words: words.into_iter().map(OsString::from).collect(),
+        // The fake plans in its own state folder.
+        state_dir: PathBuf::new(),
+        runtime_dir: None,
+        path_env: OsString::from("/usr/bin:/bin"),
+        env_remove: Vec::new(),
+    })?;
+    let opts = || {
+        ConnectOptions::new(
+            InstallDir::parse("~/.vr-ide-server").unwrap(),
+            HelperOptions {
+                exe_dir: PathBuf::from("/nonexistent/bin"),
+                cache_dir: PathBuf::from("/nonexistent/cache"),
+                download: false,
+            },
+        )
+    };
+    let (progress, _steps) = std::sync::mpsc::channel();
+    let remote = backend.connect(&link, opts(), progress, Arc::default())?;
+    remote::start_handover(
+        app,
+        Connected {
+            target: target.to_string(),
+            link,
+            remote,
+            folders,
+            reconnect: opts(),
+        },
     );
-    let (mut app, _d) = app_with(&fake);
-    assert!(remote::start(
-        &mut app,
-        request(&fake, "bob@h", "~/.vr-ide-server")
-    ));
-    pump(&mut app, |a, _| {
-        stage_is(a, |s| matches!(s, Stage::Failed { .. }))
-    });
-    // Enter does nothing without details.
-    remote::handle_key(&mut app, &key(KeyCode::Enter));
-    assert!(stage_is(&app, |s| matches!(
-        s,
-        Stage::Failed { open: false, .. }
-    )));
-    remote::handle_key(&mut app, &key(KeyCode::Esc));
-    assert!(app.remote_ui.connect.is_none());
-    assert!(notices(&app).is_empty(), "no notice is added");
-    wait_for(|| fake.closes.load(Ordering::Relaxed) == 1);
+    Ok(())
 }
+
+// ---- the kept connect texts (AC-R4, SEC-R10) -----------------------------------------------
 
 #[test]
 fn remote_connect_details_keep_the_newest_lines() {
@@ -588,134 +282,311 @@ fn remote_connect_details_keep_the_newest_lines() {
     assert!(d.ends_with("line 499"));
 }
 
+/// A connection whose master is gone (or whose background call was refused a login) is named
+/// as an ended connection, a passing failure a reconnect handles: no login, no tab.
 #[test]
-fn remote_connect_a_failed_plan_says_why() {
-    let fake = Fake::new(true, vec![]);
-    *fake.plan_err.lock().unwrap() = Some(ConnectError::NoSsh);
-    let (mut app, _d) = app_with(&fake);
-    assert!(remote::start(
-        &mut app,
-        request(&fake, "bob@h", "~/.vr-ide-server")
-    ));
-    pump(&mut app, |a, _| {
-        stage_is(a, |s| matches!(s, Stage::Failed { .. }))
-    });
-    remote::handle_key(&mut app, &key(KeyCode::Esc));
-    assert!(app.remote_ui.connect.is_none());
-    std::thread::sleep(Duration::from_millis(50));
-    assert_eq!(fake.closes.load(Ordering::Relaxed), 0, "no link was made");
+fn remote_connect_a_gone_master_is_named_an_ended_connection() {
+    for lang in [crate::i18n::Lang::En, crate::i18n::Lang::Vi] {
+        let ended = crate::i18n::t(lang, "rconnect.err_master_gone");
+        for e in [ConnectError::AuthNeeded, ConnectError::MasterGone] {
+            let text = error_text(lang, &e);
+            assert_eq!(text, ended);
+            assert_ne!(text, crate::i18n::t(lang, "rlife.st_login_short"));
+            assert!(!text.contains("tab"), "{text}");
+        }
+    }
 }
 
-// ---- root (D36 Q7) and the hand-over (AC-R5) ------------------------------------------------------
-
+/// The start of a helper through the backend becomes a place of the window with the server
+/// folder, and nothing else is opened for it but its server tab.
 #[test]
-fn remote_connect_root_asks_first_and_enter_alone_cancels() {
-    let fake = Fake::new(true, vec![Script::RootUnlessAllowed]);
-    let (mut app, _d) = app_with(&fake);
-    assert!(remote::start(
-        &mut app,
-        request(&fake, "root@h", "~/.vr-ide-server")
-    ));
-    pump(&mut app, |a, _| {
-        stage_is(a, |s| matches!(s, Stage::Root(_)))
-    });
-    remote::handle_key(&mut app, &key(KeyCode::Enter));
-    assert!(app.remote_ui.connect.is_none());
-    assert_eq!(fake.connects.lock().unwrap().len(), 1, "no second install");
-    wait_for(|| fake.closes.load(Ordering::Relaxed) == 1);
-    assert_eq!(notices(&app).len(), 1);
+fn remote_connect_a_started_helper_becomes_a_place() {
+    let mut w = world(true);
+    connect_to(&mut w.app, "bob@h").unwrap();
+    run_until(&mut w.app, "the place", |a| a.places.all().len() == 1);
+    let s = &w.app.places.all()[0];
+    assert_eq!(s.target, "bob@h");
+    assert!(s.is_live());
+    assert!(w.app.remote_ui.handover.is_none());
+    let tabs: Vec<_> = w.app.terminal.tabs.iter().map(|t| t.place()).collect();
+    assert_eq!(tabs, vec![s.id()], "one server tab of the place, no login");
+}
+
+/// Every ConnectError has its own catalog text in both languages (D102).
+#[test]
+fn remote_connect_every_connect_error_has_a_catalog_text() {
+    use crate::i18n::Lang;
+    let all = [
+        ConnectError::NoHelperBuild,
+        ConnectError::HelperFileMismatch,
+        ConnectError::PackageHelperMismatch,
+        ConnectError::ExeReplaced,
+        ConnectError::HelperFileChanged {
+            path: PathBuf::from("/x/vr-server"),
+        },
+        ConnectError::DownloadOff,
+        ConnectError::DownloadFailed { why: "w".into() },
+        ConnectError::DownloadMismatch,
+        ConnectError::NoCurl,
+        ConnectError::StartGarbage {
+            details: String::new(),
+        },
+        ConnectError::Proto { server: 9 },
+        ConnectError::Timeout(Step::Probing),
+        ConnectError::Ssh {
+            code: Some(255),
+            tail: String::new(),
+        },
+        ConnectError::Ssh {
+            code: None,
+            tail: String::new(),
+        },
+        ConnectError::Cancelled,
+        ConnectError::BadInstallDir,
+        ConnectError::NoSsh,
+        ConnectError::LocalDir {
+            dir: PathBuf::from("/s/cm"),
+            why: "is a link",
+        },
+        ConnectError::Unsupported {
+            os: "o".into(),
+            arch: "a".into(),
+        },
+        ConnectError::NoExec { dir: "~/d".into() },
+        ConnectError::BadDir {
+            dir: "~/d".into(),
+            why: "link",
+        },
+        ConnectError::NoParent { dir: "~/d".into() },
+        ConnectError::InstallIdRefused { dir: "~/d".into() },
+        ConnectError::NotWritable { dir: "~/d".into() },
+        ConnectError::NoSpace { dir: "~/d".into() },
+        ConnectError::NoHasher,
+        ConnectError::HashMismatch,
+        ConnectError::AuthNeeded,
+        ConnectError::MasterGone,
+        ConnectError::RootRefused,
+        ConnectError::Elevated,
+    ];
+    for e in &all {
+        let en = error_text(Lang::En, e);
+        let vi = error_text(Lang::Vi, e);
+        assert!(!en.is_empty() && !en.contains('{'), "{e:?}: {en}");
+        assert!(!vi.contains('{'), "{e:?}: {vi}");
+        assert_ne!(en, vi, "{e:?} has a Vietnamese text");
+    }
+}
+
+/// A window left open across an upgrade is told to restart, not to reinstall (PK4); a broken
+/// install keeps reinstall advice that names how vr-ide was installed.
+#[test]
+fn remote_connect_helper_mismatch_texts_say_restart_or_how_to_reinstall() {
+    use crate::i18n::Lang;
+    let restart_en = error_text(Lang::En, &ConnectError::ExeReplaced);
+    assert!(restart_en.contains("restart vr-ide"), "{restart_en}");
+    assert!(restart_en.contains("/reload"), "{restart_en}");
+    assert!(!restart_en.contains("install"), "{restart_en}");
+    let restart_vi = error_text(Lang::Vi, &ConnectError::ExeReplaced);
+    assert!(restart_vi.contains("khởi động lại vr-ide"), "{restart_vi}");
+    assert!(!restart_vi.contains("install"), "{restart_vi}");
+    for lang in [Lang::En, Lang::Vi] {
+        let package = error_text(lang, &ConnectError::PackageHelperMismatch);
+        assert!(
+            package.contains("sudo apt install --reinstall vr-ide"),
+            "{package}"
+        );
+        assert!(!package.contains("scripts/install.sh"), "{package}");
+        let script = error_text(lang, &ConnectError::HelperFileMismatch);
+        assert!(script.contains("scripts/install.sh"), "{script}");
+    }
 }
 
 #[test]
-fn remote_connect_confirmed_root_installs_again_and_hands_over_a_root_helper() {
-    let fake = Fake::new(
-        true,
-        vec![Script::RootUnlessAllowed, Script::RootUnlessAllowed],
-    );
-    let (mut app, _d) = app_with(&fake);
-    assert!(remote::start(
-        &mut app,
-        request(&fake, "root@h", "~/.vr-ide-server")
-    ));
-    pump(&mut app, |a, _| {
-        stage_is(a, |s| matches!(s, Stage::Root(_)))
-    });
-    remote::handle_key(&mut app, &key(KeyCode::Left));
-    remote::handle_key(&mut app, &key(KeyCode::Enter));
-    let events = pump(&mut app, |a, _| a.remote_ui.connect.is_none());
-    let allow: Vec<bool> = fake.connects.lock().unwrap().iter().map(|c| c.0).collect();
-    assert_eq!(allow, vec![false, true]);
-    let Some(Event::Connected(c)) = events.last() else {
-        panic!("{events:?}");
-    };
-    assert!(c.root);
-    assert_eq!(c.remote.info().uid, 0);
-}
-
-#[test]
-fn remote_connect_hands_the_helper_and_the_recent_folders_to_the_window() {
-    let fake = Fake::new(true, vec![Script::Ok]);
-    let (mut app, _d) = app_with(&fake);
-    let mut req = request(&fake, "bob@h", "~/.vr-ide-server");
-    req.folders = vec![PathBuf::from("/srv/app"), PathBuf::from("/srv/lib")];
-    assert!(remote::start(&mut app, req));
-    let events = pump(&mut app, |a, _| a.remote_ui.connect.is_none());
-    let [Event::Connected(c)] = events.as_slice() else {
-        panic!("{events:?}");
-    };
-    assert_eq!(c.target, "bob@h");
+fn remote_connect_saving_a_valid_remote_table_applies_it() {
+    let (d, _p, mut app, _) = crate::app_tests::app_with_file("one\n");
+    let cfg = d.path().join("cfg");
+    std::fs::create_dir(&cfg).unwrap();
+    let file = cfg.join("settings.toml");
+    std::fs::write(&file, "").unwrap();
+    app.config_dir = Some(cfg.clone());
+    app.open_path(&file).unwrap();
+    crate::app_tests::ctrl_i(&mut app);
+    crate::app_tests::press(&mut app, "ctrl+a");
+    app.handle_paste("[remote]\ninstall_dir = \"~/tools/vr\"\nhelper_download = false\n");
+    crate::app_tests::press(&mut app, "ctrl+s");
     assert_eq!(
-        c.folders,
-        vec![PathBuf::from("/srv/app"), PathBuf::from("/srv/lib")]
+        app.settings.remote.install_dir,
+        "~/tools/vr",
+        "{:?}",
+        notices(&app)
     );
-    assert!(!c.root);
-    assert_eq!(c.remote.info().home, Path::new("/home/bob"));
-    assert_eq!(c.link.ep.target, vec![OsString::from("bob@h")]);
-    std::thread::sleep(Duration::from_millis(50));
+    assert!(!app.settings.remote.helper_download);
+    assert!(
+        notices(&app).iter().any(|n| n.contains("remote")),
+        "{:?}",
+        notices(&app)
+    );
+    // A bad value keeps the old table and says why (vr-config's per-key check).
+    crate::app_tests::press(&mut app, "ctrl+a");
+    app.handle_paste("[remote]\ninstall_dir = \"/tmp/x\"\n");
+    crate::app_tests::press(&mut app, "ctrl+s");
+    assert_eq!(app.settings.remote.install_dir, "~/tools/vr");
+}
+
+// ---- the local side stays through a connect (S10a, AC-R2, SEC-R24) ---------------------------
+
+/// A modified local file asks nothing when a place is added: the window stays local and the
+/// edit is kept.
+#[test]
+fn remote_connect_an_unsaved_local_file_asks_nothing_and_stays() {
+    let mut w = world(true);
+    let local = w._dir.path().join("a.txt");
+    std::fs::write(&local, "x\n").unwrap();
+    w.app.open_path(&local).unwrap();
+    crate::app_tests::ctrl_i(&mut w.app);
+    w.app.handle_paste("edit ");
+    assert!(w.app.active_doc().unwrap().is_modified());
+    connect_to(&mut w.app, "bob@h").unwrap();
+    run_until(&mut w.app, "the SSH place", |a| !a.places.all().is_empty());
+    assert!(w.app.dialog.is_none(), "no unsaved question");
+    assert!(w.app.docs[0].is_modified(), "the edit is kept");
+    assert_eq!(w.fake.closes.load(Ordering::Relaxed), 0);
+    remote::shutdown(&mut w.app);
+}
+
+/// A running local terminal stays when a place is added (no sessions question); the window's
+/// folders are unchanged and the place's server tab is added beside the local one.
+#[test]
+fn remote_connect_a_local_terminal_stays_through_the_connect() {
+    let mut w = world(true);
+    w.app.terminal.shell = Some(PathBuf::from("/bin/sh"));
+    crate::commands::terminal::new_terminal(&mut w.app);
+    assert_eq!(w.app.terminal.tabs.len(), 1);
+    let roots = w.app.workspace.paths();
+    connect_to(&mut w.app, "bob@h").unwrap();
+    run_until(&mut w.app, "the SSH place", |a| !a.places.all().is_empty());
+    assert!(w.app.dialog.is_none(), "no sessions question");
+    assert_eq!(w.app.workspace.paths(), roots, "no server path taken");
+    let places: Vec<PlaceId> = w.app.terminal.tabs.iter().map(|t| t.place()).collect();
+    let id = w.app.places.all()[0].id();
+    assert_eq!(places, vec![PlaceId::LOCAL, id]);
+    assert!(w.app.terminal.tabs[0].running(), "the local shell runs on");
+    remote::shutdown(&mut w.app);
+    crate::commands::terminal::shutdown(&mut w.app);
+}
+
+// ---- the new place in view (BUG-SSHSEC: AC-1, AC-4) -----------------------------------------
+
+/// The text of the explorer column of the whole window drawn at `w`×`h` (the component the
+/// screen renders, not the explorer's rows): empty when the explorer is not shown.
+fn explorer_column(app: &mut App, w: u16, h: u16) -> String {
+    let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(w, h)).unwrap();
+    term.draw(|f| crate::ui::render(f, app)).unwrap();
+    let area = app.layout.explorer;
+    let buf = term.backend().buffer();
+    (area.y..area.y + area.height)
+        .map(|y| {
+            (area.x..area.x + area.width)
+                .map(|x| buf[(x, y)].symbol().to_string())
+                .collect::<String>()
+                .trim_end()
+                .to_string()
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+        .trim_end()
+        .to_string()
+}
+
+/// A finished connect to `target` handed to the window, run until its place is there and the
+/// handover is over.
+fn connect_and_open(app: &mut App, target: &str) {
+    connect_to(app, target).unwrap();
+    run_until(app, "the SSH place", |a| !a.places.all().is_empty());
+    assert!(
+        !remote::busy(app),
+        "the handover is over: {:?}",
+        notices(app)
+    );
+}
+
+/// The SSH section's view as the owner of the saved connections will set it: one connection named
+/// `name` whose place is the live `id`, then the handover's reveal runs again over it (no owner
+/// feeds the view yet, so the reveal at the handover found no connection row).
+fn show_connection(app: &mut App, id: crate::places::PlaceId, name: &str) {
+    use crate::commands::explorer_ssh::{SshConn, SshView};
+    use crate::ssh_conn::model::{ConnId, ConnState};
+    app.explorer.set_ssh(Some(SshView {
+        store_refused: None,
+        conns: vec![SshConn {
+            id: ConnId([1; 16]),
+            name: name.to_string(),
+            user: None,
+            host: String::new(),
+            state: ConnState::Connected { place: id },
+            place: Some(id),
+        }],
+    }));
+    crate::commands::explorer::reveal_section(app, id);
+}
+
+/// BUG-SSHSEC (AC-1, AC-4): a window whose own tree is taller than the explorer gains the place
+/// of `user@host`; the new connection row `bob@h` with its folder is in view right after the
+/// connect (not below the local rows), and the place's server tab keeps the keys.
+#[test]
+fn remote_connect_the_new_section_is_in_view_below_a_long_local_tree() {
+    let mut w = world(true);
+    let local_root = w._dir.path().canonicalize().unwrap();
+    for i in 0..60 {
+        std::fs::write(local_root.join(format!("file{i:02}.txt")), "x\n").unwrap();
+    }
+    assert!(w.app.run_command("explorer.focus", CmdArgs::None));
+    assert!(w.app.explorer.visible);
+    let before = explorer_column(&mut w.app, 100, 30);
+    assert!(before.contains("file00.txt"), "{before}");
+    connect_and_open(&mut w.app, "bob@h");
+    let id = w.app.places.all()[0].id();
+    show_connection(&mut w.app, id, "bob@h");
+    let shown = explorer_column(&mut w.app, 100, 30);
+    assert!(
+        shown.contains("bob@h"),
+        "the connection row shows:\n{shown}"
+    );
+    assert!(shown.contains("src"), "with the folder:\n{shown}");
     assert_eq!(
-        fake.closes.load(Ordering::Relaxed),
-        0,
-        "the window owns the master now"
+        w.app.terminal.active_tab().map(|t| t.place()),
+        Some(id),
+        "the place's server tab keeps the keys"
     );
-    assert!(notices(&app).is_empty());
+    remote::shutdown(&mut w.app);
+    crate::commands::terminal::shutdown(&mut w.app);
 }
 
+/// BUG-SSHSEC (AC-1): a window without a folder (the welcome screen, explorer hidden) gains the
+/// place of `user@host`; the explorer comes up with the new connection row `user@host` and its
+/// folder.
 #[test]
-fn remote_connect_closing_the_window_during_the_login_closes_the_tab_and_the_master() {
-    let fake = Fake::new(false, vec![]);
-    let (mut app, _d) = app_with(&fake);
-    assert!(remote::start(
-        &mut app,
-        request(&fake, "bob@h", "~/.vr-ide-server")
-    ));
-    pump(&mut app, |a, _| stage_is(a, |s| matches!(s, Stage::Login)));
-    remote::abort(&mut app);
-    let ev = remote::take_events(&mut app);
-    assert!(matches!(ev.as_slice(), [Event::CloseLogin]), "{ev:?}");
-    wait_for(|| fake.closes.load(Ordering::Relaxed) == 1);
-    assert!(!remote::busy(&app));
-}
-
-// ---- R28c review riders (R28d) ------------------------------------------------------------------
-
-/// Esc while `ssh -G` still runs: the plan that finishes later closes what it made (its control
-/// folder), since nobody is left to take it.
-#[test]
-fn remote_connect_esc_during_planning_closes_the_late_plan() {
-    let fake = Fake::new(true, vec![]);
-    fake.plan_hold.store(true, Ordering::Relaxed);
-    let (mut app, _d) = app_with(&fake);
-    assert!(remote::start(
-        &mut app,
-        request(&fake, "bob@h", "~/.vr-ide-server")
-    ));
-    wait_for(|| fake.plans.load(Ordering::Relaxed) == 1);
-    remote::handle_key(&mut app, &key(KeyCode::Esc));
-    assert!(app.remote_ui.connect.is_none());
-    assert_eq!(fake.closes.load(Ordering::Relaxed), 0, "no link yet");
-    fake.plan_hold.store(false, Ordering::Relaxed);
-    wait_for(|| fake.closes.load(Ordering::Relaxed) == 1);
-    std::thread::sleep(Duration::from_millis(50));
-    assert_eq!(fake.closes.load(Ordering::Relaxed), 1);
-    assert!(fake.connects.lock().unwrap().is_empty());
+fn remote_connect_a_window_without_a_folder_shows_the_new_section() {
+    let mut w = world(true);
+    let mut app = crate::app_tests::empty_app();
+    app.remote_ui.backend = w.fake.clone();
+    w.app = app;
+    assert!(!w.app.explorer.visible);
+    assert_eq!(
+        explorer_column(&mut w.app, 100, 30),
+        "",
+        "no explorer before"
+    );
+    connect_and_open(&mut w.app, "dev@192.0.2.10");
+    let id = w.app.places.all()[0].id();
+    show_connection(&mut w.app, id, "dev@192.0.2.10");
+    let shown = explorer_column(&mut w.app, 100, 30);
+    assert!(
+        shown.contains("dev@192.0.2.10"),
+        "the connection row shows:\n{shown}"
+    );
+    assert!(shown.contains("src"), "with the folder:\n{shown}");
+    assert_eq!(w.app.places.all()[0].target, "dev@192.0.2.10");
+    remote::shutdown(&mut w.app);
+    crate::commands::terminal::shutdown(&mut w.app);
 }

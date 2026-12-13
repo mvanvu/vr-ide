@@ -2,7 +2,9 @@
 //! `App::open_dialog(widget, action)` and get the answer here.
 
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
+use crossterm::event::{KeyEvent, MouseEvent};
 use vr_core::place::PlaceId;
 
 use crate::app::{App, Dialog};
@@ -115,8 +117,14 @@ pub enum DialogAction {
     QuitStuckReplaceDiscard,
     /// `/q!`: [`DialogAction::QuitTerminals`] whose Quit anyway goes on discarding.
     QuitTerminalsDiscard,
-    /// A terminal tab's 'x' while a program holds it (D296): Close / Cancel; the tab's pid.
-    CloseTerminal(Option<u32>),
+    /// Quit while saved SSH connections are open (S10, SEC-S2-23): Quit anyway / Cancel, Cancel
+    /// first, input guard; `discard`: the quit of `/q!`.
+    QuitConnections { discard: bool },
+    /// `ide.reload` while saved SSH connections are open (S10, SEC-S2-22): Reload / Cancel,
+    /// Cancel first, input guard.
+    Reload,
+    /// A terminal tab's 'x' while a program holds it (D296): Close / Cancel; its terminal.
+    CloseTerminal(crate::ssh_conn::model::TermId),
     /// Find box, File scope (D279): Replace: One / All / Cancel.
     ReplaceInFile,
     /// Unsaved files before the roots are replaced (W-1): Save all / Discard / Cancel.
@@ -130,12 +138,6 @@ pub enum DialogAction {
     /// The reconnect of SSH place `.0` reached another server or folder (AC-R18): Disconnect
     /// (that place) / Keep open, Keep open first.
     RemoteNotSame(crate::places::PlaceId),
-    /// Forget SSH target (AC-S7) of SSH place `place`: Forget / Cancel, Cancel first. `files`
-    /// are the place's recovery copies the question listed: only those are deleted.
-    RemoteForget {
-        place: crate::places::PlaceId,
-        files: Vec<std::path::PathBuf>,
-    },
     /// Disk Cleanup's Remove / Cancel, Cancel first (D129): Remove runs exactly the items the
     /// dialog listed.
     CleanupRun(Vec<crate::cleanup::cat::Item>),
@@ -146,12 +148,16 @@ pub enum DialogAction {
         all: Vec<crate::cleanup::cat::Item>,
         regenerable: Vec<crate::cleanup::cat::Item>,
     },
+    /// A saved SSH connection's dialog (S4, S5, S7, S8, S9): every answer, Esc and Cancel
+    /// included, goes to [`super::ssh_dialogs::answer`].
+    Ssh(super::ssh_dialogs::SshAsk),
 }
 
 pub fn answer(app: &mut App, dialog: Dialog, outcome: Outcome) {
     let Dialog { widget, action } = dialog;
     match (action, outcome) {
         (_, Outcome::Pending) => {}
+        (DialogAction::Ssh(ask), o) => super::ssh_dialogs::answer(app, widget, ask, o),
         // Every answer, Esc included, gives the replace row its edit mode back.
         (DialogAction::ReplaceInFile, o) => {
             let button = match o {
@@ -223,8 +229,12 @@ pub fn answer(app: &mut App, dialog: Dialog, outcome: Outcome) {
         (DialogAction::ReplaceInFiles, Outcome::Chosen(0)) => super::search::apply(app),
         (DialogAction::QuitStuckReplace, Outcome::Chosen(0)) => super::app::answer_quit_stuck(app),
         (DialogAction::QuitTerminals, Outcome::Chosen(b)) => super::terminal::answer_quit(app, b),
-        (DialogAction::CloseTerminal(pid), Outcome::Chosen(0)) => {
-            super::terminal::answer_close(app, pid);
+        (DialogAction::QuitConnections { discard }, Outcome::Chosen(0)) => {
+            super::app::answer_quit_connections(app, discard)
+        }
+        (DialogAction::Reload, Outcome::Chosen(0)) => super::app::answer_reload(app),
+        (DialogAction::CloseTerminal(id), Outcome::Chosen(0)) => {
+            super::terminal::answer_close(app, id);
         }
         (DialogAction::QuitStuckReplaceDiscard, Outcome::Chosen(0)) => {
             super::search::allow_quit(app);
@@ -242,13 +252,63 @@ pub fn answer(app: &mut App, dialog: Dialog, outcome: Outcome) {
             crate::remote::lifecycle::answer_leave(app, leave, b)
         }
         (DialogAction::RemoteNotSame(place), Outcome::Chosen(0)) => {
-            crate::remote::lifecycle::close_place_asking(app, place)
-        }
-        (DialogAction::RemoteForget { place, files }, Outcome::Chosen(0)) => {
-            crate::remote::forget::answer(app, place, &files)
+            crate::remote::lifecycle::close_place_after_not_same(app, place)
         }
         _ => {}
     }
+}
+
+/// A key typed at `now` for the open dialog (a guarded dialog judges it by that time). A
+/// refused copy from an SSH dialog's secret field shows why; other owners read the flag
+/// themselves.
+pub fn handle_key(app: &mut App, key: &KeyEvent, now: Instant) -> Outcome {
+    let Some(d) = app.dialog.as_mut() else {
+        return Outcome::Pending;
+    };
+    let outcome = d.widget.handle_key_at(key, now);
+    if matches!(d.action, DialogAction::Ssh(_)) && d.widget.take_copy_refused() {
+        app.info(app.t("ssh_conn.secret_no_copy"));
+    }
+    outcome
+}
+
+/// A mouse event at `now` for the open dialog.
+pub fn handle_mouse(app: &mut App, ev: &MouseEvent, now: Instant) -> Outcome {
+    match app.dialog.as_mut() {
+        Some(d) => d.widget.handle_mouse_at(ev, now),
+        None => Outcome::Pending,
+    }
+}
+
+/// A guarded dialog is drawn on every pass until this long after its guard ends, so a frame
+/// shows the guarded button in its normal colour.
+const GUARD_REDRAW: Duration = Duration::from_millis(250);
+
+/// One pass of the loop: a dialog whose timeout is due answers by itself (an SSH host-key
+/// dialog as Cancel with its notice, open or waiting), a guarded button is redrawn when its
+/// guard ends, and a waiting SSH dialog opens once no dialog is open.
+pub fn tick(app: &mut App, now: Instant) {
+    if let Some(d) = app.dialog.as_mut() {
+        if let DialogWidget::Confirm(c) = &d.widget
+            && c.guard.is_some()
+            && c.guard_running(now.checked_sub(GUARD_REDRAW).unwrap_or(now))
+        {
+            app.dirty = true;
+        }
+        let outcome = d.widget.tick(now);
+        if outcome != Outcome::Pending
+            && let Some(d) = app.dialog.take()
+        {
+            app.dirty = true;
+            let Dialog { widget, action } = d;
+            match action {
+                DialogAction::Ssh(ask) => super::ssh_dialogs::timed_out(app, ask),
+                action => answer(app, Dialog { widget, action }, outcome),
+            }
+        }
+    }
+    super::ssh_dialogs::tick_waiting(app, now);
+    super::ssh_dialogs::open_waiting(app, now);
 }
 
 /// Puts a prompt back with `error` under its input (the typed text is kept).

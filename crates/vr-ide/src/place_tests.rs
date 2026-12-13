@@ -628,14 +628,24 @@ fn place_explorer_cursor_row_decides_the_active_place() {
     assert!(!app.place_allows(place_table::LOCAL_FOLDER));
     assert!(notices(&app).contains(&refused("Opening a local folder")));
     app.notices.clear();
-    // The section's header row is in the place too.
+    // The SSH section's header names no server: the cursor on it is in the window's own place.
+    app.explorer
+        .set_ssh(Some(crate::commands::explorer_ssh::SshView {
+            store_refused: None,
+            conns: Vec::new(),
+        }));
     app.explorer.cursor = app
         .explorer
         .rows
         .iter()
-        .position(|r| r.header && r.place == id)
+        .position(|r| {
+            matches!(
+                r.ssh,
+                Some(crate::commands::explorer_ssh::SshRowKind::Header)
+            )
+        })
         .unwrap();
-    assert_eq!(app.active_place(), id);
+    assert_eq!(app.active_place(), PlaceId::LOCAL);
 
     app.explorer.cursor = row_of(&app, PlaceId::LOCAL);
     app.sync_mode();

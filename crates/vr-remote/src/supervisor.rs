@@ -10,7 +10,7 @@
 //!    question to the user. A restart that needs the user (`FailReason::Login`: auth failed,
 //!    host key unknown or changed, keyring locked, a prompt) ends the cycle at once and nothing
 //!    more runs until the user's Retry; a connector that cannot restart a master reports
-//!    `MasterGone`, which asks for a login (`LoginNeeded`) once per cycle;
+//!    `MasterGone`, a passing failure of that try;
 //! 2. a fresh helper is launched (D32: never a reattach), with at most one reinstall per cycle;
 //! 3. the fence (SEC-R16): `Welcome.install_id` and `uid` must equal the first connection's, and
 //!    every open folder re-opened on the new helper must answer the same path and `(dev, ino)`.
@@ -134,20 +134,18 @@ pub trait Connector: Send {
     /// Starts the ssh master again after it ended, with no question to the user; `Ok` once it
     /// answers. `FailReason::Login` stops the cycle; `FailReason::Connect` is judged like a launch
     /// error (`Cancelled` soon after `stop` is set). This default cannot start a master: it
-    /// reports `MasterGone`, which asks the user for a login.
+    /// reports `MasterGone`, a passing failure of the try.
     fn restart_master(&mut self, _stop: &Stop) -> Result<(), FailReason> {
         Err(FailReason::Connect(ConnectError::MasterGone))
     }
 }
 
-/// The headless master a connection owns, shared between vr-ide (which ends it) and the
-/// [`SshConnector`] that starts it again after a drop.
-///
-/// End order: vr-ide takes the master out of the slot and ends it ([`Master::end`]) only after
-/// [`Supervisor::stop`] returned, so no restart is in flight and none can store a new master
-/// afterwards. Nobody holds the slot's lock while a master stops (that takes up to about 8 s):
-/// take the master out in one statement, then stop it.
-pub type MasterSlot = Arc<Mutex<Option<Master>>>;
+/// One restart of a connection's headless master, run by [`SshConnector::restart_master`] on the
+/// supervisor's thread. The connection's owner builds each restart afresh: a new askpass token
+/// in the spec, the new master's pid admitted before its login is awaited (SEC-S2-15), the
+/// master kept by the owner, which ends it after [`Supervisor::stop`] returned (see
+/// [`start_master`]).
+pub type RestartFn = dyn FnMut(&Stop) -> Result<(), FailReason> + Send;
 
 /// Extra time for a restarted master's login on top of its `ConnectTimeout`.
 pub const MASTER_UP_EXTRA: Duration = Duration::from_secs(30);
@@ -172,6 +170,48 @@ pub fn restart_reason(exit: MasterExit, tail: &[u8]) -> FailReason {
     }
 }
 
+/// Starts a headless master with `spec` in the connection's socket folder and waits for its
+/// login (`spec.connect_timeout` + [`MASTER_UP_EXTRA`]). `spawned` sees the master as soon as it
+/// runs, before the wait: its askpass children are admitted from then on. A master that did not
+/// come up is ended keeping the folder for the next one; `Cancelled` once `stop` is set, else
+/// [`restart_reason`]. Each call needs its own `spec` (a fresh askpass token).
+pub fn start_master(
+    ep: &SshEndpoint,
+    cm: &ControlMaster,
+    spec: &MasterSpec,
+    stop: &Stop,
+    spawned: &mut dyn FnMut(&Master),
+) -> Result<Master, FailReason> {
+    let cancel = stop.flag();
+    let master = spawn_master(ep, cm, spec, &cancel).map_err(|e| match e {
+        MasterError::NoSsh => FailReason::Connect(ConnectError::NoSsh),
+        MasterError::TooOld { .. }
+        | MasterError::Config { .. }
+        | MasterError::NotOwned
+        | MasterError::BadWord(_)
+        | MasterError::Running
+        | MasterError::Spawn => FailReason::Login(LoginStop::Other),
+        MasterError::Cancelled => FailReason::Connect(ConnectError::Cancelled),
+    })?;
+    spawned(&master);
+    let deadline = spec.connect_timeout + MASTER_UP_EXTRA;
+    match master.wait_up(cm, ep, deadline, &cancel) {
+        Ok(()) => Ok(master),
+        Err(exit) => {
+            let tail = if master.exited().is_some() {
+                master.stderr_tail()
+            } else {
+                Vec::new()
+            };
+            master.stop(ep, cm);
+            if stop.is_set() {
+                return Err(FailReason::Connect(ConnectError::Cancelled));
+            }
+            Err(restart_reason(exit, &tail))
+        }
+    }
+}
+
 /// A local helper lookup for [`SshConnector::with_builds`].
 pub type LocateFn =
     dyn Fn(&str, &dyn Fn(u64, u64), &AtomicBool) -> Result<HelperFile, ConnectError> + Send;
@@ -188,7 +228,7 @@ pub struct SshConnector {
     locate: Option<Box<LocateFn>>,
     build: Option<CompiledBuild>,
     /// Set by [`SshConnector::with_master`]: the headless master is started again after a drop.
-    master: Option<(MasterSpec, MasterSlot)>,
+    restart: Option<Box<RestartFn>>,
 }
 
 impl SshConnector {
@@ -200,14 +240,14 @@ impl SshConnector {
             table: builds::compiled_builds().to_vec(),
             locate: None,
             build: None,
-            master: None,
+            restart: None,
         }
     }
 
-    /// Starts the connection's headless master again (with `spec`, into `slot`) when it is gone
-    /// at a reconnect try, instead of asking for a login.
-    pub fn with_master(mut self, spec: MasterSpec, slot: MasterSlot) -> SshConnector {
-        self.master = Some((spec, slot));
+    /// Starts the connection's headless master again with `restart` when it is gone at a
+    /// reconnect try; each call is one restart, built afresh by the connection's owner.
+    pub fn with_master(mut self, restart: Box<RestartFn>) -> SshConnector {
+        self.restart = Some(restart);
         self
     }
 
@@ -226,7 +266,7 @@ impl SshConnector {
             table,
             locate: Some(locate),
             build: None,
-            master: None,
+            restart: None,
         }
     }
 }
@@ -264,44 +304,9 @@ impl Connector for SshConnector {
     }
 
     fn restart_master(&mut self, stop: &Stop) -> Result<(), FailReason> {
-        let Some((spec, slot)) = &self.master else {
-            return Err(FailReason::Connect(ConnectError::MasterGone));
-        };
-        // The ended master is reaped; its folder stays for the new one. The lock is released
-        // before the stop.
-        let old = lock(slot).take();
-        if let Some(old) = old {
-            old.stop(&self.ep, &self.cm);
-        }
-        let cancel = stop.flag();
-        let master = spawn_master(&self.ep, &self.cm, spec, &cancel).map_err(|e| match e {
-            MasterError::NoSsh => FailReason::Connect(ConnectError::NoSsh),
-            MasterError::TooOld { .. }
-            | MasterError::Config { .. }
-            | MasterError::NotOwned
-            | MasterError::BadWord(_)
-            | MasterError::Running
-            | MasterError::Spawn => FailReason::Login(LoginStop::Other),
-            MasterError::Cancelled => FailReason::Connect(ConnectError::Cancelled),
-        })?;
-        let deadline = spec.connect_timeout + MASTER_UP_EXTRA;
-        match master.wait_up(&self.cm, &self.ep, deadline, &cancel) {
-            Ok(()) => {
-                *lock(slot) = Some(master);
-                Ok(())
-            }
-            Err(exit) => {
-                let tail = if master.exited().is_some() {
-                    master.stderr_tail()
-                } else {
-                    Vec::new()
-                };
-                master.stop(&self.ep, &self.cm);
-                if stop.is_set() {
-                    return Err(FailReason::Connect(ConnectError::Cancelled));
-                }
-                Err(restart_reason(exit, &tail))
-            }
+        match &mut self.restart {
+            Some(restart) => restart(stop),
+            None => Err(FailReason::Connect(ConnectError::MasterGone)),
         }
     }
 }
@@ -335,7 +340,6 @@ enum Msg {
 enum Next {
     Done,
     Retry,
-    Login,
     Stop,
     Fail(FailReason),
 }
@@ -344,9 +348,12 @@ enum Next {
 fn judge(e: ConnectError) -> Next {
     match e {
         ConnectError::Cancelled => Next::Stop,
-        ConnectError::AuthNeeded | ConnectError::MasterGone => Next::Login,
-        // Passing: the link, the host or the download may be back on a later try.
-        ConnectError::Timeout(_)
+        // Passing: the link, the host or the download may be back on a later try; a master
+        // that is gone (or a hidden call that asked for a login without one) is started again
+        // by the next try's master check.
+        ConnectError::AuthNeeded
+        | ConnectError::MasterGone
+        | ConnectError::Timeout(_)
         | ConnectError::Ssh { .. }
         | ConnectError::HashMismatch
         | ConnectError::HelperFileChanged { .. }
@@ -485,21 +492,14 @@ impl Worker {
 
     fn cycle(&mut self) {
         let mut installed = false;
-        let mut login_asked = false;
         for (n, wait) in (1..).zip(BACKOFF) {
-            // While a login is asked for, the state stays `LoginNeeded` until the master is back.
-            if self.remote.state() != LinkState::LoginNeeded {
-                self.remote.set_state(LinkState::Reconnecting { n });
-            }
+            self.remote.set_state(LinkState::Reconnecting { n });
             self.clock.wait(wait, &self.stop);
             if self.ended() {
                 return;
             }
             let next = match self.master_ready() {
                 Ok(()) => {
-                    if self.remote.state() == LinkState::LoginNeeded {
-                        self.remote.set_state(LinkState::Reconnecting { n });
-                    }
                     let attempt = self.conn.launch(!installed, &self.stop);
                     installed |= attempt.installed;
                     match attempt.result {
@@ -516,12 +516,6 @@ impl Worker {
             match next {
                 Next::Done | Next::Stop => return,
                 Next::Retry => {}
-                Next::Login => {
-                    if !login_asked {
-                        login_asked = true;
-                        self.remote.set_state(LinkState::LoginNeeded);
-                    }
-                }
                 Next::Fail(reason) => {
                     self.remote.set_state(LinkState::Failed(reason));
                     return;
@@ -598,10 +592,9 @@ impl Worker {
                 return Next::Stop;
             }
             // Dropped again already: its own report starts the next cycle.
-            LinkState::Stalled
-            | LinkState::Reconnecting { .. }
-            | LinkState::LoginNeeded
-            | LinkState::Failed(_) => return Next::Done,
+            LinkState::Stalled | LinkState::Reconnecting { .. } | LinkState::Failed(_) => {
+                return Next::Done;
+            }
         }
         if let Err(e) = self.fs.rearm_watches() {
             tracing::debug!(error = %e, "re-arming the watches failed");
@@ -680,8 +673,8 @@ mod tests {
     #[test]
     fn supervisor_judges_launch_errors() {
         assert_eq!(judge(ConnectError::Cancelled), Next::Stop);
-        assert_eq!(judge(ConnectError::AuthNeeded), Next::Login);
-        assert_eq!(judge(ConnectError::MasterGone), Next::Login);
+        assert_eq!(judge(ConnectError::AuthNeeded), Next::Retry);
+        assert_eq!(judge(ConnectError::MasterGone), Next::Retry);
         assert_eq!(judge(ConnectError::Timeout(Step::Starting)), Next::Retry);
         assert_eq!(judge(ConnectError::HashMismatch), Next::Retry);
         assert_eq!(

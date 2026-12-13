@@ -661,7 +661,7 @@ fn install_login_prompt_on_a_hidden_call_fails_fast() {
     assert!(out.took < Duration::from_secs(10));
     assert_eq!(out.err(), ConnectError::AuthNeeded);
 
-    // ssh failing for another reason while the master is gone: log in again.
+    // ssh failing for another reason while the master is gone reports `MasterGone`.
     let h = Host::new();
     h.mode("fail255");
     assert_eq!(
@@ -822,7 +822,7 @@ fn gone_now(pid: i32) -> bool {
 }
 
 #[test]
-fn install_ssh_control_master_folders_and_argv() {
+fn install_ssh_control_master_folders_check_and_close() {
     let h = Host::new();
     let cm = h.cm();
     let sock = cm.socket().expect("own socket").to_path_buf();
@@ -841,21 +841,6 @@ fn install_ssh_control_master_folders_and_argv() {
     assert!(name.starts_with(&format!("{}-", std::process::id())));
 
     let ep = h.ep();
-    let mut cp = OsString::from("ControlPath=");
-    cp.push(&sock);
-    let want: Vec<OsString> = vec![
-        "-o".into(),
-        "ControlMaster=auto".into(),
-        "-o".into(),
-        cp,
-        "-o".into(),
-        "ControlPersist=no".into(),
-        "-N".into(),
-        TARGET.into(),
-    ];
-    assert_eq!(cm.login_argv(&ep), want);
-    assert_eq!(forbidden_word(&want[..want.len() - 1], true), None);
-
     // check follows the master; close sends -O exit and removes the folder (AC-R16).
     assert!(!cm.check(&ep));
     fs::write(h.bin.join("master"), "").expect("master");
@@ -886,10 +871,6 @@ fn install_ssh_user_control_path_adds_no_option_and_is_never_closed() {
     let cm = ControlMaster::plan(&h.state, None, true).expect("plan");
     assert!(!cm.owned() && cm.socket().is_none());
     let ep = h.ep();
-    assert_eq!(
-        cm.login_argv(&ep),
-        ["-o", "ControlMaster=auto", "-N", TARGET].map(OsString::from)
-    );
     cm.close(&ep);
     assert!(h.calls().is_empty(), "no -O exit to the user's master");
     assert!(!h.state.join("cm").exists());

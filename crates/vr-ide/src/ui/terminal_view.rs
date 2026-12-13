@@ -340,13 +340,47 @@ pub(crate) fn render_grid(
     lang: crate::i18n::Lang,
     theme: &Theme,
 ) -> Option<(u16, u16)> {
-    let Some(tab) = panel.active_tab() else {
+    let hover = Some((links, crate::links::Pane::Terminal));
+    let tab = panel.active_tab();
+    // A selection an editor-area grid took is drawn there, not here.
+    let selection = tab.and_then(|t| panel.selection_on(t.id(), false));
+    render_tab_grid(buf, area, tab, selection, hover, close_key, lang, theme)
+}
+
+/// Draws `tab` (the panel background alone without one) with `selection`, the ctrl+hovered
+/// link of `hover` and, on an ended program, its banner; returns where its cursor is when it
+/// should be shown. The panel, the full-screen view and the editor area draw through it.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_tab_grid(
+    buf: &mut Buffer,
+    area: Rect,
+    tab: Option<&term::TermTab>,
+    selection: Option<term::Selection>,
+    hover: Option<(&crate::links::Links, crate::links::Pane)>,
+    close_key: &str,
+    lang: crate::i18n::Lang,
+    theme: &Theme,
+) -> Option<(u16, u16)> {
+    let Some(tab) = tab else {
         render_cells(buf, area, None, None, None, theme);
         return None;
     };
-    let hover = Some((links, crate::links::Pane::Terminal));
-    let cursor = render_cells(buf, area, Some(tab), panel.selection, hover, theme);
+    let cursor = render_cells(buf, area, Some(tab), selection, hover, theme);
     let w = usize::from(area.width);
+    // An SSH tab whose shell has shown nothing yet says what it waits for (S6-a), dim, on
+    // its first row; the name is the saved connection's, never the server's, cut as the tab
+    // label cuts it (16 cells with `…`).
+    if tab.starting() && tab.conn().is_some() && area.height > 0 {
+        let name = crate::ui::tabs::truncate(&tab.title(), crate::ui::tabs::TAG_WIDTH);
+        let text = crate::i18n::tf(lang, "ssh_conn.term_starting", &[("name", &name)]);
+        // A cut name already ends with `…`; the text's own one is not doubled.
+        let text = match text.strip_suffix('…') {
+            Some(head) if name.ends_with('…') => head.to_string(),
+            _ => text,
+        };
+        buf.set_stringn(area.x, area.y, text, w, theme.dim);
+        return None;
+    }
     let status = tab.status();
     if status != TermStatus::Running {
         let y = area.y + area.height - 1;
@@ -445,7 +479,9 @@ pub(crate) fn render_cells(
 pub fn render_status(buf: &mut Buffer, area: Rect, app: &App, theme: &Theme) {
     let width = usize::from(area.width);
     let p = &app.terminal;
-    let Some(tab) = p.active_tab() else {
+    // The terminal with the keys: the panel's active tab, or the SSH tab shown in the editor area.
+    let slot = term::focus_slot(app);
+    let Some(tab) = slot.and_then(|s| p.tab(s)) else {
         return;
     };
     let badge = if width >= 20 { " TERM " } else { " T " };
@@ -457,15 +493,24 @@ pub fn render_status(buf: &mut Buffer, area: Rect, app: &App, theme: &Theme) {
         TermStatus::Exited(code) => app.tf("terminal.view_exited", &[("code", &code)]),
         TermStatus::ConnectionLost => app.t("terminal.view_lost").to_string(),
     };
-    let (i, n) = (p.active + 1, p.tabs.len());
+    let ((i, n), out) = match slot {
+        // An SSH tab in the strip is left by a click or f1 like the editor (S6-d): no hint.
+        Some(term::Slot::Editor(k)) => ((k + 1, p.editor.len()), None),
+        _ => ((p.active + 1, p.tabs.len()), Some(leave_text(app))),
+    };
     // The way out of a focused terminal outranks its size: the size gives way first.
-    let out = leave_text(app);
-    let rights = [
-        (format!(" {i}/{n} · {cols}×{rows} · {out} "), 6),
-        (format!(" {i}/{n} · {out} "), 2),
-        (format!(" {i}/{n} · {cols}×{rows} "), 6),
-        (format!(" {i}/{n} "), 0),
-    ];
+    let rights: Vec<(String, usize)> = match out {
+        Some(out) => vec![
+            (format!(" {i}/{n} · {cols}×{rows} · {out} "), 6),
+            (format!(" {i}/{n} · {out} "), 2),
+            (format!(" {i}/{n} · {cols}×{rows} "), 6),
+            (format!(" {i}/{n} "), 0),
+        ],
+        None => vec![
+            (format!(" {i}/{n} · {cols}×{rows} "), 6),
+            (format!(" {i}/{n} "), 0),
+        ],
+    };
     let room = width - bw;
     let x = area.x + bw as u16;
     // Which terminal of how many always shows (the size first gives way); the title is cut

@@ -1,0 +1,1378 @@
+//! Disconnect, Remove, the window's close, master restarts and the link-state pass on a fake
+//! attempt backend, fake masters and a fake reconnect connector over an in-process helper.
+
+use std::collections::VecDeque;
+use std::ffi::OsString;
+use std::io;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
+use std::sync::mpsc::Sender;
+use std::sync::{Arc, Mutex};
+
+use vr_remote::error::Step;
+use vr_remote::remote::Remote;
+use vr_remote::ssh::argv::SshEndpoint;
+use vr_remote::ssh::control::ControlMaster;
+use vr_remote::ssh::install::ConnectOptions;
+use vr_remote::ssh::master::{MasterError, MasterExit, MasterSpec, SshNamesError};
+use vr_remote::supervisor::{Attempt as Launch, Connector, RestartFn, Stop};
+
+use super::*;
+use crate::remote::connect::{Link, PlanRequest};
+use crate::ssh_conn::askpass::{GHost, PromptClass};
+use crate::ssh_conn::attempt::{Backend, MasterHandle, Question, Questions, Reply, lock_id};
+use crate::ssh_conn::connector::{Connectors, Masters};
+use crate::ssh_conn::model::{Secret, SecretStore, Started, StoredSecret};
+use crate::ssh_conn::secret_store::{MemOp, MemoryStore};
+
+type Log = Arc<Mutex<Vec<String>>>;
+
+fn push(log: &Log, s: impl Into<String>) {
+    log.lock().unwrap().push(s.into());
+}
+
+fn lines(log: &Log) -> Vec<String> {
+    log.lock().unwrap().clone()
+}
+
+/// Where `line` first is in `log` (panics when it is not there).
+fn at(log: &Log, prefix: &str) -> usize {
+    let all = lines(log);
+    all.iter()
+        .position(|l| l.starts_with(prefix))
+        .unwrap_or_else(|| panic!("no {prefix:?} in {all:?}"))
+}
+
+struct FakeReply {
+    log: Log,
+    tag: String,
+}
+
+impl Reply for FakeReply {
+    fn secret(self: Box<Self>, secret: Secret) -> io::Result<()> {
+        let text = String::from_utf8_lossy(secret.expose()).to_string();
+        push(&self.log, format!("secret:{}:{text}", self.tag));
+        Ok(())
+    }
+
+    fn confirm(self: Box<Self>) -> io::Result<()> {
+        push(&self.log, format!("confirm:{}", self.tag));
+        Ok(())
+    }
+
+    fn refuse(self: Box<Self>) -> io::Result<()> {
+        push(&self.log, format!("refuse:{}", self.tag));
+        Ok(())
+    }
+}
+
+type Inbox = Arc<Mutex<Vec<Question>>>;
+
+/// Shared by every fake of one window.
+struct Rig {
+    log: Log,
+    state: PathBuf,
+    next_pid: AtomicI32,
+    /// Askpass servers made so far (the connect's and each restart's).
+    servers: AtomicUsize,
+    /// The inbox of the newest askpass server.
+    inbox: Mutex<Option<Inbox>>,
+    /// The token of each master a restart started, from its spec.
+    tokens: Mutex<Vec<String>>,
+    /// `(pid, attempt, server)` of each registration.
+    registered: Mutex<Vec<(i32, u64, usize)>>,
+    /// Prompts the next restarted master asks after it runs.
+    prompts: Mutex<VecDeque<PromptClass>>,
+    /// What each restart's login ends with (default: up).
+    outcomes: Mutex<VecDeque<Result<(), FailReason>>>,
+    starts: AtomicUsize,
+    /// The connect's master waits for its login until this is set.
+    hold_login: AtomicBool,
+    /// Every master reads as gone (a drop that took the master with it).
+    all_gone: AtomicBool,
+    /// A restart's master waits for its login until the stop, then takes this long to end.
+    hold_restart: Mutex<Option<Duration>>,
+    /// Cuts that end short (a test lets the held restart go before it ends).
+    release_restart: AtomicBool,
+    restart: Mutex<Option<Box<RestartFn>>>,
+    /// The helper the next connect starts.
+    helpers: Mutex<VecDeque<Remote>>,
+    /// The newest helper: what a master's end looks at.
+    helper_now: Mutex<Option<Remote>>,
+    handles: Mutex<Vec<vr_remote::testkit::ServerHandle>>,
+    /// The connection whose lock a master's end looks at.
+    lock_of: Mutex<Option<ConnId>>,
+    install: tempfile::TempDir,
+}
+
+impl Rig {
+    fn lock_held(&self) -> bool {
+        let id = (*self.lock_of.lock().unwrap()).unwrap_or(ConnId([0; 16]));
+        lock_id(&self.state, &id).unwrap().is_none()
+    }
+
+    fn new_helper(&self) {
+        let (r, h) = vr_remote::testkit::remote(self.install.path());
+        *self.helper_now.lock().unwrap() = Some(r.clone());
+        self.helpers.lock().unwrap().push_back(r);
+        self.handles.lock().unwrap().push(h);
+    }
+}
+
+struct FakeQuestions {
+    rig: Arc<Rig>,
+    server: usize,
+    inbox: Inbox,
+}
+
+impl Questions for FakeQuestions {
+    fn master_env(&self, _exe: &Path) -> Vec<(OsString, OsString)> {
+        vec![(
+            "VR_IDE_ASKPASS_TOKEN".into(),
+            format!("token-{}", self.server).into(),
+        )]
+    }
+
+    fn register(&mut self, pid: i32, attempt: u64, _entry: &SavedConnection, _names: &GHost) {
+        push(&self.rig.log, format!("register:{pid}"));
+        let r = &self.rig.registered;
+        r.lock().unwrap().push((pid, attempt, self.server));
+    }
+
+    fn poll(&mut self) -> Vec<Question> {
+        std::mem::take(&mut *self.inbox.lock().unwrap())
+    }
+}
+
+/// A master: its end records the helper's state and whether the connection's lock is held at
+/// that moment.
+struct FakeMaster {
+    rig: Arc<Rig>,
+    pid: i32,
+    helper: Option<Remote>,
+    gone: Arc<AtomicBool>,
+}
+
+impl MasterHandle for FakeMaster {
+    fn pid(&self) -> i32 {
+        self.pid
+    }
+
+    fn names(&self) -> Result<GHost, SshNamesError> {
+        Ok(GHost {
+            user: "dev".into(),
+            hostname: "box.example".into(),
+            host_key_alias: None,
+            port: 22,
+        })
+    }
+
+    fn keeps_host_keys(&self) -> bool {
+        true
+    }
+
+    fn wait_up(
+        &self,
+        _link: &Link,
+        _deadline: Duration,
+        cancel: &AtomicBool,
+    ) -> Result<(), MasterExit> {
+        while self.rig.hold_login.load(Ordering::SeqCst) {
+            if cancel.load(Ordering::SeqCst) {
+                return Err(MasterExit::Other(None));
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+        Ok(())
+    }
+
+    fn exited(&self) -> bool {
+        self.gone.load(Ordering::SeqCst) || self.rig.all_gone.load(Ordering::SeqCst)
+    }
+
+    fn stderr_tail(&self) -> Vec<u8> {
+        Vec::new()
+    }
+
+    /// Records the end, then removes the socket folder as a real master's end does.
+    fn end(self: Box<Self>, link: &Link) {
+        let helper = self.helper.as_ref().map(Remote::state);
+        let line = format!(
+            "end:{}:helper={helper:?}:locked={}",
+            self.pid,
+            self.rig.lock_held()
+        );
+        push(&self.rig.log, line);
+        if let Some(dir) = link.cm.socket().and_then(Path::parent) {
+            crate::ssh_conn::attempt::remove_cm_dir(dir);
+        }
+    }
+}
+
+struct FakeBackend(Arc<Rig>);
+
+impl FakeBackend {
+    fn questions_of(rig: &Arc<Rig>) -> Box<dyn Questions> {
+        let server = rig.servers.fetch_add(1, Ordering::SeqCst) + 1;
+        let inbox: Inbox = Arc::default();
+        *rig.inbox.lock().unwrap() = Some(inbox.clone());
+        Box::new(FakeQuestions {
+            rig: rig.clone(),
+            server,
+            inbox,
+        })
+    }
+
+    fn master(rig: &Arc<Rig>) -> FakeMaster {
+        FakeMaster {
+            rig: rig.clone(),
+            pid: rig.next_pid.fetch_add(1, Ordering::SeqCst),
+            helper: rig.helper_now.lock().unwrap().clone(),
+            gone: Arc::default(),
+        }
+    }
+}
+
+impl Backend for FakeBackend {
+    fn askpass_exe(&self) -> io::Result<PathBuf> {
+        Ok(PathBuf::from("/usr/bin/vr-ide"))
+    }
+
+    fn plan(&self, req: &PlanRequest) -> Result<Link, ConnectError> {
+        let cm = ControlMaster::plan_owned(&req.state_dir, None)?;
+        Ok(Link {
+            ep: SshEndpoint {
+                ssh: PathBuf::from("/usr/bin/ssh"),
+                target: req.words.clone(),
+                path_env: req.path_env.clone(),
+                env_remove: Vec::new(),
+                cwd: req.state_dir.clone(),
+            },
+            cm,
+        })
+    }
+
+    fn questions(&self, _cm_dir: &Path) -> io::Result<Box<dyn Questions>> {
+        Ok(FakeBackend::questions_of(&self.0))
+    }
+
+    fn spawn_master(
+        &self,
+        _link: &Link,
+        _spec: &MasterSpec,
+        _cancel: &AtomicBool,
+    ) -> Result<Box<dyn MasterHandle>, MasterError> {
+        Ok(Box::new(FakeBackend::master(&self.0)))
+    }
+
+    fn start_helper(
+        &self,
+        _link: &Link,
+        _opts: ConnectOptions,
+        _steps: Sender<Step>,
+        _cancel: Arc<AtomicBool>,
+    ) -> Result<Remote, ConnectError> {
+        (self.0.helpers.lock().unwrap().pop_front()).ok_or(ConnectError::MasterGone)
+    }
+
+    fn open_root(&self, _remote: &Remote, folder: &Path) -> Result<PathBuf, String> {
+        Ok(folder.to_path_buf())
+    }
+}
+
+/// The reconnect connector of a live connection: the master is never there, so every try
+/// restarts it through the connection's restarter; a launch never comes back.
+struct FakeConn(Arc<Rig>);
+
+impl Connector for FakeConn {
+    fn master_alive(&mut self) -> bool {
+        false
+    }
+
+    fn launch(&mut self, _: bool, _: &Stop) -> Launch {
+        Launch {
+            result: Err(ConnectError::HashMismatch),
+            installed: false,
+        }
+    }
+
+    fn restart_master(&mut self, stop: &Stop) -> Result<(), FailReason> {
+        restart(&self.0, stop)
+    }
+}
+
+impl Drop for FakeConn {
+    fn drop(&mut self) {
+        push(&self.0.log, "supervisor-ended");
+    }
+}
+
+/// One restart through the connection's restarter.
+fn restart(rig: &Rig, stop: &Stop) -> Result<(), FailReason> {
+    let mut slot = rig.restart.lock().unwrap();
+    let f = slot.as_mut().expect("a restarter");
+    f(stop)
+}
+
+struct FakeConnectors(Arc<Rig>);
+
+impl Connectors for FakeConnectors {
+    fn connector(
+        &self,
+        _link: &Link,
+        _opts: ConnectOptions,
+        restart: Box<RestartFn>,
+    ) -> Box<dyn Connector> {
+        *self.0.restart.lock().unwrap() = Some(restart);
+        Box::new(FakeConn(self.0.clone()))
+    }
+
+    fn start_master(
+        &self,
+        link: &Link,
+        spec: &MasterSpec,
+        stop: &Stop,
+        spawned: &mut dyn FnMut(&dyn MasterHandle),
+    ) -> Result<Box<dyn MasterHandle>, FailReason> {
+        let rig = &self.0;
+        rig.starts.fetch_add(1, Ordering::SeqCst);
+        let token = (spec.env.iter())
+            .find(|(k, _)| k == "VR_IDE_ASKPASS_TOKEN")
+            .map(|(_, v)| v.to_string_lossy().to_string())
+            .unwrap_or_default();
+        rig.tokens.lock().unwrap().push(token);
+        let m = FakeBackend::master(rig);
+        spawned(&m);
+        push(&rig.log, format!("login:{}", m.pid));
+        let held = *rig.hold_restart.lock().unwrap();
+        if let Some(takes) = held {
+            let end = Instant::now() + Duration::from_secs(10);
+            while !stop.is_set() && Instant::now() < end {
+                thread::sleep(Duration::from_millis(2));
+            }
+            push(&rig.log, format!("restart-stop-seen:{}", m.pid));
+            // The master's own end ladder after the stop (`-O exit`, waits, TERM).
+            let end = Instant::now() + takes;
+            while Instant::now() < end && !rig.release_restart.load(Ordering::SeqCst) {
+                thread::sleep(Duration::from_millis(2));
+            }
+            let folder = (link.cm.socket().and_then(Path::parent)).is_some_and(Path::exists);
+            let line = format!(
+                "restart-stopped:{}:locked={}:folder={folder}",
+                m.pid,
+                rig.lock_held()
+            );
+            push(&rig.log, line);
+            return Err(FailReason::Connect(ConnectError::Cancelled));
+        }
+        let attempt = (rig.registered.lock().unwrap().last()).map_or(0, |r| r.1);
+        let asked: Vec<PromptClass> = rig.prompts.lock().unwrap().drain(..).collect();
+        let inbox = rig.inbox.lock().unwrap().clone().expect("a server");
+        let before = lines(&rig.log).len();
+        for (k, class) in asked.iter().enumerate() {
+            inbox.lock().unwrap().push(Question {
+                attempt,
+                class: class.clone(),
+                reply: Box::new(FakeReply {
+                    log: rig.log.clone(),
+                    tag: m.pid.to_string(),
+                }),
+            });
+            // One at a time, as ssh asks: the next after the answer.
+            let want = before + 1 + k;
+            let end = Instant::now() + Duration::from_secs(5);
+            while lines(&rig.log).len() < want && Instant::now() < end {
+                thread::sleep(Duration::from_millis(2));
+            }
+        }
+        match rig.outcomes.lock().unwrap().pop_front().unwrap_or(Ok(())) {
+            Ok(()) => Ok(Box::new(m)),
+            Err(e) => {
+                m.gone.store(true, Ordering::SeqCst);
+                Err(e)
+            }
+        }
+    }
+}
+
+fn entry_of(id: u8, auth: AuthKind) -> SavedConnection {
+    SavedConnection {
+        id: ConnId([id; 16]),
+        name: format!("box{id}"),
+        host: "box.example".into(),
+        port: 22,
+        user: Some("dev".into()),
+        auth,
+        start_folder: Some(PathBuf::from("/srv/app")),
+        has_password: false,
+        has_passphrase: false,
+    }
+}
+
+const A: ConnId = ConnId([7; 16]);
+
+/// A window with saved connections on the fakes, an in-memory keyring and the fake ssh
+/// bootstrap of the remote side (its `uninstall` and `close` are recorded).
+struct World {
+    app: App,
+    rig: Arc<Rig>,
+    store: Arc<MemoryStore>,
+    remote_fake: Arc<crate::remote_connect_tests::Fake>,
+    events: Vec<ConnEvent>,
+    _state: tempfile::TempDir,
+}
+
+impl World {
+    fn new(entries: Vec<SavedConnection>) -> World {
+        let mut app = crate::app_tests::empty_app();
+        let state = tempfile::Builder::new().prefix("l-").tempdir().unwrap();
+        app.state_dir = Some(state.path().to_path_buf());
+        let rig = Arc::new(Rig {
+            log: Log::default(),
+            state: state.path().to_path_buf(),
+            next_pid: AtomicI32::new(100),
+            servers: AtomicUsize::new(0),
+            inbox: Mutex::new(None),
+            tokens: Mutex::default(),
+            registered: Mutex::default(),
+            prompts: Mutex::default(),
+            outcomes: Mutex::default(),
+            starts: AtomicUsize::new(0),
+            hold_login: AtomicBool::new(false),
+            all_gone: AtomicBool::new(false),
+            hold_restart: Mutex::new(None),
+            release_restart: AtomicBool::new(false),
+            restart: Mutex::new(None),
+            helpers: Mutex::default(),
+            helper_now: Mutex::new(None),
+            handles: Mutex::default(),
+            lock_of: Mutex::new(Some(A)),
+            install: tempfile::tempdir().unwrap(),
+        });
+        let store = Arc::new(MemoryStore::new(StoreKind::SecretService));
+        let remote_fake = crate::remote_connect_tests::Fake::new(true);
+        app.remote_ui.backend = remote_fake.clone();
+        let reg = &mut app.ssh.registry;
+        reg.set_backend(Arc::new(FakeBackend(rig.clone())));
+        reg.set_connectors(Arc::new(FakeConnectors(rig.clone())));
+        reg.set_secret_store(store.clone());
+        reg.set_entries(entries);
+        World {
+            app,
+            rig,
+            store,
+            remote_fake,
+            events: Vec::new(),
+            _state: state,
+        }
+    }
+
+    fn one(auth: AuthKind) -> World {
+        World::new(vec![entry_of(7, auth)])
+    }
+
+    fn tick(&mut self) {
+        let now = Instant::now();
+        registry::tick(&mut self.app, now);
+        super::tick(&mut self.app, now);
+        self.events.extend(registry::take_events(&mut self.app));
+    }
+
+    fn until(&mut self, what: &str, done: impl Fn(&World) -> bool) {
+        let end = Instant::now() + Duration::from_secs(10);
+        loop {
+            self.tick();
+            if done(self) {
+                return;
+            }
+            assert!(Instant::now() < end, "timed out waiting for {what}");
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    fn state(&self, id: ConnId) -> Option<ConnState> {
+        let list = registry::list(&self.app);
+        list.iter()
+            .find(|v| v.entry.id == id)
+            .map(|v| v.state.clone())
+    }
+
+    /// Connects `id` and waits until it is up; its place.
+    fn up(&mut self, id: ConnId) -> PlaceId {
+        self.rig.new_helper();
+        registry::connect(&mut self.app, id, Started::User);
+        self.until("connected", |w| {
+            matches!(w.state(id), Some(ConnState::Connected { .. }))
+        });
+        match self.state(id) {
+            Some(ConnState::Connected { place }) => place,
+            s => panic!("{s:?}"),
+        }
+    }
+
+    fn lock_free(&self, id: ConnId) -> bool {
+        lock_id(&self.rig.state, &id).unwrap().is_some()
+    }
+
+    fn notices(&self, kind: NoticeKind) -> usize {
+        let of = |e: &&ConnEvent| matches!(e, ConnEvent::Notice(k, _) if *k == kind);
+        self.events.iter().filter(of).count()
+    }
+
+    fn masters(&mut self, id: ConnId) -> Masters {
+        let v = self.app.ssh.registry.get_mut(&id).unwrap();
+        v.live.as_ref().expect("up").masters.clone()
+    }
+
+    /// The control socket folder of the live connection `id`.
+    fn cm_dir(&mut self, id: ConnId) -> PathBuf {
+        let v = self.app.ssh.registry.get_mut(&id).unwrap();
+        let link = &v.live.as_ref().expect("up").link;
+        let socket = link.cm.socket().expect("vr-ide's own socket");
+        socket.parent().expect("a folder").to_path_buf()
+    }
+
+    fn put_secret(&self, kind: SecretKind, text: &str) {
+        let e = &registry::list(&self.app)[0].entry;
+        let stored = StoredSecret {
+            binding: super::super::secret_store::binding(e, kind),
+            secret: Secret::new(text.as_bytes().to_vec()),
+        };
+        self.store.set(&e.id, kind, &stored).unwrap();
+    }
+}
+
+fn pids(masters: &Masters) -> Vec<i32> {
+    super::super::connector::lock(masters)
+        .iter()
+        .map(|m| m.pid())
+        .collect()
+}
+
+// ---- end order, locks, notices ----
+
+#[test]
+fn disconnect_ends_tabs_then_helper_then_masters_newest_first_then_lock() {
+    let mut w = World::one(AuthKind::Default);
+    let place = w.up(A);
+    assert!(!w.lock_free(A), "the lock stays with the live connection");
+    let cm_dir = w.cm_dir(A);
+    assert!(cm_dir.is_dir(), "the connection's socket folder");
+    restart(&w.rig, &Stop::default()).expect("a restart");
+    assert_eq!(pids(&w.masters(A)), vec![100, 101]);
+    let mut tab = crate::commands::terminal::TermTab::fake(
+        Default::default(),
+        "sh",
+        vr_term::TermStatus::Running,
+    );
+    tab.set_place(place);
+    let ours = tab.id();
+    w.app.terminal.tabs.push(tab);
+    w.tick();
+    let tabs = registry::list(&w.app)[0].tabs.clone();
+    // This one only: a saved connection's place starts no panel server tab (its SSH tab is
+    // opened by the actions, which this world does not run).
+    assert_eq!(tabs, vec![ours], "the tab is the connection's");
+
+    disconnect(&mut w.app, A);
+    assert!(
+        w.app.terminal.tabs.is_empty(),
+        "tabs close first, on the UI thread"
+    );
+    assert!(
+        w.app.places.ssh(place).is_none(),
+        "the place left the window"
+    );
+    w.tick();
+    assert_eq!(w.state(A), Some(ConnState::Idle));
+    assert_eq!(w.notices(NoticeKind::Disconnected), 1);
+    crate::remote::wait_closed(&mut w.app);
+
+    let log = &w.rig.log;
+    let newest = "end:101:helper=Some(Closed):locked=true";
+    let oldest = "end:100:helper=Some(Closed):locked=true";
+    assert!(
+        at(log, "supervisor-ended") < at(log, newest),
+        "{:?}",
+        lines(log)
+    );
+    assert!(at(log, newest) < at(log, oldest), "newest master first");
+    assert!(
+        w.lock_free(A),
+        "the lock goes last, once every master ended"
+    );
+    assert!(!cm_dir.exists(), "the socket folder goes");
+    assert!(w.app.ssh.registry.list()[0].live.is_none());
+}
+
+/// SEC-S2-14: the master died on a drop and was let go, its restart never came up and the
+/// link stopped: no master is listed, yet the connection's socket folder goes at the end
+/// (GaveUp after three tries ends the same way, after 21 s of backoff).
+#[test]
+fn a_connection_whose_masters_are_all_gone_still_removes_its_socket_folder() {
+    let mut w = World::one(AuthKind::Default);
+    w.up(A);
+    let cm_dir = w.cm_dir(A);
+    let masters = w.masters(A);
+    w.rig.all_gone.store(true, Ordering::SeqCst);
+    let refused = FailReason::Login(LoginStop::AuthFailed);
+    w.rig.outcomes.lock().unwrap().push_back(Err(refused));
+    for h in w.rig.handles.lock().unwrap().iter() {
+        h.kill();
+    }
+    w.until("the stop shows", |w| {
+        matches!(w.state(A), Some(ConnState::Failed { .. }))
+    });
+    assert!(pids(&masters).is_empty(), "the gone master was let go");
+    assert!(cm_dir.is_dir());
+
+    disconnect(&mut w.app, A);
+    crate::remote::wait_closed(&mut w.app);
+    assert!(
+        !cm_dir.exists(),
+        "the socket folder goes with no master listed"
+    );
+    assert!(w.lock_free(A));
+}
+
+/// A Disconnect while a restart's master waits for its login: the lock and the socket folder
+/// stay until that master ended, however long its end takes past [`crate::remote::CLOSE_WAIT`].
+#[test]
+fn a_disconnect_during_a_restart_keeps_the_lock_and_folder_until_that_master_ended() {
+    let mut w = World::one(AuthKind::Default);
+    w.up(A);
+    let cm_dir = w.cm_dir(A);
+    let takes = crate::remote::CLOSE_WAIT + Duration::from_millis(500);
+    *w.rig.hold_restart.lock().unwrap() = Some(takes);
+    for h in w.rig.handles.lock().unwrap().iter() {
+        h.kill();
+    }
+    w.until("a restart master waits for its login", |w| {
+        w.rig.starts.load(Ordering::SeqCst) == 1
+    });
+
+    disconnect(&mut w.app, A);
+    crate::remote::wait_closed(&mut w.app);
+    let end = Instant::now() + Duration::from_secs(10);
+    let stopped = loop {
+        let found = (lines(&w.rig.log).into_iter()).find(|l| l.starts_with("restart-stopped:"));
+        if let Some(line) = found {
+            break line;
+        }
+        assert!(Instant::now() < end, "{:?}", lines(&w.rig.log));
+        thread::sleep(Duration::from_millis(2));
+    };
+    assert!(
+        stopped.ends_with(":locked=true:folder=true"),
+        "the lock and folder outlive the restart master: {stopped}"
+    );
+    assert!(!cm_dir.exists());
+    assert!(w.lock_free(A));
+}
+
+/// Connection A is up, its helper dropped and a restart's master waits for its login; once
+/// stopped, that master takes `takes` to end (until the rig lets it go). Its socket folder.
+fn up_with_a_held_restart(w: &mut World, takes: Duration) -> PathBuf {
+    w.up(A);
+    let cm_dir = w.cm_dir(A);
+    *w.rig.hold_restart.lock().unwrap() = Some(takes);
+    for h in w.rig.handles.lock().unwrap().iter() {
+        h.kill();
+    }
+    w.until("a restart master waits for its login", |w| {
+        w.rig.starts.load(Ordering::SeqCst) == 1
+    });
+    cm_dir
+}
+
+/// The first log line starting with `prefix`, waited for.
+fn wait_line(w: &World, prefix: &str) -> String {
+    let end = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(l) = (lines(&w.rig.log).into_iter()).find(|l| l.starts_with(prefix)) {
+            return l;
+        }
+        assert!(Instant::now() < end, "{prefix}: {:?}", lines(&w.rig.log));
+        thread::sleep(Duration::from_millis(2));
+    }
+}
+
+/// After the window's close: the connect's master ended while the lock was still held, the
+/// socket folder and the lock went, all without waiting for the held restart master.
+fn assert_ended_in_order_without_the_restart(w: &World, cm_dir: &Path) {
+    let log = lines(&w.rig.log);
+    assert!(
+        (log.iter()).any(|l| l.starts_with("end:100:") && l.ends_with(":locked=true")),
+        "the connect's master ended, before the lock: {log:?}"
+    );
+    assert!(!cm_dir.exists(), "the socket folder goes: {log:?}");
+    assert!(w.lock_free(A), "the lock goes last");
+    assert!(
+        !log.iter().any(|l| l.starts_with("restart-stopped:")),
+        "the end did not wait for the held restart master: {log:?}"
+    );
+}
+
+/// SEC-S2-21 at quit: a restart master that ignores its stop for longer than the window's close
+/// waits for one end ([`END_ALL_WAIT`]): the ordered end still runs, the supervisor waited for
+/// at most [`crate::remote::CLOSE_WAIT`] once the window closes.
+#[test]
+fn at_quit_a_stuck_supervisor_does_not_hold_back_the_ordered_end() {
+    let mut w = World::one(AuthKind::Default);
+    let cm_dir = up_with_a_held_restart(&mut w, END_ALL_WAIT + Duration::from_secs(5));
+
+    let started = Instant::now();
+    crate::remote::shutdown(&mut w.app);
+    let took = started.elapsed();
+    assert_ended_in_order_without_the_restart(&w, &cm_dir);
+    assert!(took < END_ALL_WAIT, "within the window's close: {took:?}");
+    w.rig.release_restart.store(true, Ordering::SeqCst);
+    wait_line(&w, "restart-stopped:");
+}
+
+/// A Disconnect's end waits for the supervisor without a bound; the window closing meanwhile
+/// bounds that wait from then on, and the rest of the end runs in order.
+#[test]
+fn a_quit_during_a_disconnect_bounds_the_supervisor_wait_it_started_without_one() {
+    let mut w = World::one(AuthKind::Default);
+    let cm_dir = up_with_a_held_restart(&mut w, END_ALL_WAIT + Duration::from_secs(5));
+    disconnect(&mut w.app, A);
+    wait_line(&w, "restart-stop-seen:");
+    // The end waits for the supervisor past CLOSE_WAIT while the window is open.
+    thread::sleep(crate::remote::CLOSE_WAIT + Duration::from_millis(200));
+    assert!(!w.lock_free(A), "{:?}", lines(&w.rig.log));
+
+    let started = Instant::now();
+    crate::remote::shutdown(&mut w.app);
+    let took = started.elapsed();
+    assert_ended_in_order_without_the_restart(&w, &cm_dir);
+    assert!(took < END_ALL_WAIT, "within the window's close: {took:?}");
+    w.rig.release_restart.store(true, Ordering::SeqCst);
+    wait_line(&w, "restart-stopped:");
+}
+
+/// A Connect right after Disconnect, while this window's own end still holds the lock: the row
+/// shows Connecting (never another window's), a second Connect changes nothing, and the
+/// connect starts once that end let the lock go.
+#[test]
+fn a_connect_right_after_disconnect_waits_for_this_windows_end_then_connects() {
+    let mut w = World::one(AuthKind::Default);
+    up_with_a_held_restart(&mut w, Duration::from_secs(30));
+    disconnect(&mut w.app, A);
+    w.rig.new_helper();
+    registry::connect(&mut w.app, A, Started::User);
+    assert_eq!(
+        w.state(A),
+        Some(ConnState::Busy(Busy::Connecting)),
+        "this window's own end, not another window"
+    );
+    registry::connect(&mut w.app, A, Started::User);
+    w.tick();
+    assert_eq!(w.state(A), Some(ConnState::Busy(Busy::Connecting)));
+    assert!(!w.lock_free(A), "the end still holds the lock");
+    assert_eq!(w.rig.next_pid.load(Ordering::SeqCst), 102, "no master yet");
+
+    w.rig.release_restart.store(true, Ordering::SeqCst);
+    let end = Instant::now() + Duration::from_secs(10);
+    loop {
+        w.tick();
+        let s = w.state(A);
+        assert!(!matches!(s, Some(ConnState::Failed { .. })), "{s:?}");
+        if matches!(s, Some(ConnState::Connected { .. })) {
+            break;
+        }
+        assert!(Instant::now() < end, "{s:?}: {:?}", lines(&w.rig.log));
+        thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(pids(&w.masters(A)), vec![102], "one new connect");
+    assert_eq!(w.rig.next_pid.load(Ordering::SeqCst), 103);
+    assert!(!w.lock_free(A), "the new connection holds the lock");
+}
+
+/// Stop drops a connect that waits for this window's own end: Idle at once, nothing starts
+/// once the end let the lock go.
+#[test]
+fn stopping_a_connect_that_waits_for_this_windows_end_starts_nothing() {
+    let mut w = World::one(AuthKind::Default);
+    up_with_a_held_restart(&mut w, Duration::from_secs(30));
+    disconnect(&mut w.app, A);
+    w.rig.new_helper();
+    registry::connect(&mut w.app, A, Started::User);
+    assert_eq!(w.state(A), Some(ConnState::Busy(Busy::Connecting)));
+    registry::stop(&mut w.app, A);
+    assert_eq!(w.state(A), Some(ConnState::Idle));
+
+    w.rig.release_restart.store(true, Ordering::SeqCst);
+    w.until("the end let the lock go", |w| w.lock_free(A));
+    for _ in 0..5 {
+        w.tick();
+    }
+    assert_eq!(w.state(A), Some(ConnState::Idle));
+    assert_eq!(w.rig.next_pid.load(Ordering::SeqCst), 102, "no new master");
+}
+
+/// The window's close drops a connect that waits for this window's own end of it: no connect
+/// starts once that end let the lock go.
+#[test]
+fn a_quit_drops_a_connect_that_waits_for_this_windows_end() {
+    let mut w = World::one(AuthKind::Default);
+    up_with_a_held_restart(&mut w, Duration::from_secs(30));
+    disconnect(&mut w.app, A);
+    w.rig.new_helper();
+    registry::connect(&mut w.app, A, Started::User);
+    assert_eq!(w.state(A), Some(ConnState::Busy(Busy::Connecting)));
+
+    crate::remote::shutdown(&mut w.app);
+    assert!(w.lock_free(A), "{:?}", lines(&w.rig.log));
+    for _ in 0..5 {
+        w.tick();
+    }
+    assert_eq!(w.state(A), Some(ConnState::Idle));
+    assert_eq!(w.rig.next_pid.load(Ordering::SeqCst), 102, "no new master");
+    w.rig.release_restart.store(true, Ordering::SeqCst);
+    wait_line(&w, "restart-stopped:");
+}
+
+/// A test (form) of a connection this window still ends is refused as in use here, not as
+/// another window's.
+#[test]
+fn a_test_while_this_window_still_ends_the_connection_says_so() {
+    let mut w = World::one(AuthKind::Default);
+    up_with_a_held_restart(&mut w, Duration::from_secs(30));
+    disconnect(&mut w.app, A);
+    let entry = registry::list(&w.app)[0].entry.clone();
+    registry::test(&mut w.app, 9, entry, None);
+    w.tick();
+    let ending = Some(crate::i18n::t(w.app.lang(), "ssh_attempt.ending").to_string());
+    let done = (w.events.iter()).find_map(|e| match e {
+        ConnEvent::TestDone { form: 9, result } => Some(result),
+        _ => None,
+    });
+    assert_eq!(done, Some(&Err((Fail::OtherWindow, ending))));
+    w.rig.release_restart.store(true, Ordering::SeqCst);
+    w.until("the end let the lock go", |w| w.lock_free(A));
+}
+
+#[test]
+fn closing_the_place_by_its_section_ends_the_connection_too() {
+    let mut w = World::one(AuthKind::Default);
+    let place = w.up(A);
+    crate::remote::lifecycle::disconnect_place(&mut w.app, place);
+    w.tick();
+    assert_eq!(w.state(A), Some(ConnState::Idle));
+    crate::remote::wait_closed(&mut w.app);
+    assert_eq!(
+        lines(&w.rig.log)
+            .iter()
+            .filter(|l| l.starts_with("end:100"))
+            .count(),
+        1
+    );
+    assert!(w.lock_free(A));
+}
+
+#[test]
+fn disconnect_of_a_running_attempt_stops_it_and_frees_the_lock() {
+    let mut w = World::one(AuthKind::Default);
+    w.rig.hold_login.store(true, Ordering::SeqCst);
+    registry::connect(&mut w.app, A, Started::User);
+    w.until("the master runs", |w| {
+        !w.rig.registered.lock().unwrap().is_empty()
+    });
+    disconnect(&mut w.app, A);
+    w.until("stopped", |w| w.state(A) == Some(ConnState::Idle));
+    assert!(lines(&w.rig.log).iter().any(|l| l.starts_with("end:100")));
+    assert!(w.lock_free(A));
+    assert_eq!(w.notices(NoticeKind::Disconnected), 0, "nothing was up");
+}
+
+#[test]
+fn disconnect_all_ends_every_connection_and_attempt() {
+    let b = ConnId([8; 16]);
+    let mut w = World::new(vec![
+        entry_of(7, AuthKind::Default),
+        entry_of(8, AuthKind::Default),
+    ]);
+    w.up(A);
+    w.rig.hold_login.store(true, Ordering::SeqCst);
+    registry::connect(&mut w.app, b, Started::User);
+    w.until("b's master runs", |w| {
+        w.rig.registered.lock().unwrap().len() == 2
+    });
+
+    disconnect_all(&mut w.app);
+    let log = lines(&w.rig.log);
+    assert!(log.iter().any(|l| l.starts_with("end:100")), "{log:?}");
+    assert!(log.iter().any(|l| l.starts_with("end:101")), "{log:?}");
+    assert!(w.lock_free(A) && w.lock_free(b));
+    assert!(w.app.places.all().is_empty());
+    assert!(registry::list(&w.app).iter().all(|v| !v.busy()));
+}
+
+#[test]
+fn remote_shutdown_ends_the_saved_connections_first() {
+    let mut w = World::one(AuthKind::Default);
+    w.up(A);
+    crate::remote::shutdown(&mut w.app);
+    assert!(lines(&w.rig.log).iter().any(|l| l.starts_with("end:100")));
+    assert!(w.lock_free(A));
+}
+
+// ---- master restarts ----
+
+#[test]
+fn each_restart_gets_a_fresh_askpass_server_and_token_and_admits_its_own_pid_first() {
+    let mut w = World::one(AuthKind::Default);
+    w.up(A);
+    let masters = w.masters(A);
+    restart(&w.rig, &Stop::default()).expect("first restart");
+    restart(&w.rig, &Stop::default()).expect("second restart");
+    assert_eq!(
+        w.rig.servers.load(Ordering::SeqCst),
+        3,
+        "the connect's and one per restart"
+    );
+    assert_eq!(*w.rig.tokens.lock().unwrap(), vec!["token-2", "token-3"]);
+    let reg = w.rig.registered.lock().unwrap().clone();
+    assert_eq!(
+        reg[1..],
+        [(101, 1, 2), (102, 2, 3)],
+        "each new pid on its own server"
+    );
+    assert!(at(&w.rig.log, "register:101") < at(&w.rig.log, "login:101"));
+    assert!(at(&w.rig.log, "register:102") < at(&w.rig.log, "login:102"));
+    assert_eq!(pids(&masters), vec![100, 101, 102]);
+    disconnect(&mut w.app, A);
+    crate::remote::wait_closed(&mut w.app);
+}
+
+#[test]
+fn a_restart_lets_go_of_masters_that_are_gone() {
+    let mut w = World::one(AuthKind::Default);
+    w.up(A);
+    w.rig
+        .outcomes
+        .lock()
+        .unwrap()
+        .push_back(Err(FailReason::Connect(ConnectError::MasterGone)));
+    assert!(restart(&w.rig, &Stop::default()).is_err());
+    assert_eq!(
+        pids(&w.masters(A)),
+        vec![100],
+        "a failed restart keeps nothing"
+    );
+    disconnect(&mut w.app, A);
+    crate::remote::wait_closed(&mut w.app);
+}
+
+#[test]
+fn a_restart_answers_the_stored_secret_once_and_never_asks_the_user() {
+    let mut w = World::one(AuthKind::Password);
+    w.up(A);
+    w.put_secret(SecretKind::Password, "pw");
+    w.rig
+        .prompts
+        .lock()
+        .unwrap()
+        .extend([PromptClass::Password, PromptClass::Password]);
+    restart(&w.rig, &Stop::default()).expect("up");
+    w.tick();
+    let log = lines(&w.rig.log);
+    assert!(log.contains(&"secret:101:pw".to_string()), "{log:?}");
+    assert!(
+        log.contains(&"refuse:101".to_string()),
+        "one secret per restart"
+    );
+    assert!(
+        !w.events.iter().any(|e| matches!(
+            e,
+            ConnEvent::AskSecret { .. } | ConnEvent::AskHostKey { .. }
+        )),
+        "no question to the user"
+    );
+    disconnect(&mut w.app, A);
+    crate::remote::wait_closed(&mut w.app);
+}
+
+#[test]
+fn a_restart_gives_the_held_secret_when_the_keyring_has_none() {
+    let mut w = World::one(AuthKind::Password);
+    w.app
+        .ssh
+        .registry
+        .get_mut(&A)
+        .unwrap()
+        .hold(SecretKind::Password, Secret::new(b"held".to_vec()));
+    w.up(A);
+    w.rig
+        .prompts
+        .lock()
+        .unwrap()
+        .push_back(PromptClass::Password);
+    restart(&w.rig, &Stop::default()).expect("up");
+    assert!(lines(&w.rig.log).contains(&"secret:101:held".to_string()));
+    assert!(w.store.calls().iter().all(|(op, _, _)| *op != MemOp::Get));
+    disconnect(&mut w.app, A);
+    crate::remote::wait_closed(&mut w.app);
+}
+
+#[test]
+fn a_restart_refuses_a_host_key_question_and_stops_for_the_user() {
+    let mut w = World::one(AuthKind::Default);
+    w.up(A);
+    w.rig
+        .prompts
+        .lock()
+        .unwrap()
+        .push_back(PromptClass::HostKey {
+            key_type: "ED25519".into(),
+            fingerprint: "SHA256:x".into(),
+        });
+    let exit = FailReason::Login(LoginStop::HostKeyUnknown);
+    w.rig.outcomes.lock().unwrap().push_back(Err(exit.clone()));
+    assert_eq!(restart(&w.rig, &Stop::default()), Err(exit));
+    assert!(lines(&w.rig.log).contains(&"refuse:101".to_string()));
+    w.tick();
+    assert!(
+        !w.events
+            .iter()
+            .any(|e| matches!(e, ConnEvent::AskHostKey { .. }))
+    );
+    disconnect(&mut w.app, A);
+    crate::remote::wait_closed(&mut w.app);
+}
+
+#[test]
+fn a_restart_without_a_secret_needs_the_user_whatever_ssh_said() {
+    let mut w = World::one(AuthKind::Password);
+    w.up(A);
+    w.rig
+        .prompts
+        .lock()
+        .unwrap()
+        .push_back(PromptClass::Password);
+    let ssh = FailReason::Login(LoginStop::AuthFailed);
+    w.rig.outcomes.lock().unwrap().push_back(Err(ssh));
+    assert_eq!(
+        restart(&w.rig, &Stop::default()),
+        Err(FailReason::Login(LoginStop::NeedsInput))
+    );
+    disconnect(&mut w.app, A);
+    crate::remote::wait_closed(&mut w.app);
+}
+
+#[test]
+fn a_restart_after_the_stop_ends_its_master_at_once() {
+    let mut w = World::one(AuthKind::Default);
+    w.up(A);
+    let stop = Stop::default();
+    stop.set();
+    assert_eq!(
+        restart(&w.rig, &stop),
+        Err(FailReason::Connect(ConnectError::Cancelled))
+    );
+    assert_eq!(
+        w.rig.starts.load(Ordering::SeqCst),
+        0,
+        "no master starts after the stop"
+    );
+    disconnect(&mut w.app, A);
+    crate::remote::wait_closed(&mut w.app);
+}
+
+#[test]
+fn a_drop_whose_restart_is_refused_stops_after_one_try_and_stops_automation() {
+    let mut w = World::one(AuthKind::Password);
+    w.up(A);
+    w.rig
+        .prompts
+        .lock()
+        .unwrap()
+        .push_back(PromptClass::Password);
+    w.put_secret(SecretKind::Password, "pw");
+    let refused = FailReason::Login(LoginStop::AuthFailed);
+    w.rig.outcomes.lock().unwrap().push_back(Err(refused));
+    for h in w.rig.handles.lock().unwrap().iter() {
+        h.kill();
+    }
+    w.until("the stop shows", |w| {
+        matches!(w.state(A), Some(ConnState::Failed { .. }))
+    });
+    assert_eq!(
+        w.state(A),
+        Some(ConnState::Failed {
+            fail: Fail::Rejected(Rejected::Password),
+            details: None
+        })
+    );
+    assert!(registry::list(&w.app)[0].automation_stopped());
+    thread::sleep(Duration::from_millis(1500));
+    assert_eq!(
+        w.rig.starts.load(Ordering::SeqCst),
+        1,
+        "no second try after an auth failure"
+    );
+    assert!(
+        !w.events
+            .iter()
+            .any(|e| matches!(e, ConnEvent::AskSecret { .. }))
+    );
+    disconnect(&mut w.app, A);
+    crate::remote::wait_closed(&mut w.app);
+    assert!(w.lock_free(A));
+}
+
+#[test]
+fn a_retry_after_a_login_stop_connects_again_into_the_same_place() {
+    let mut w = World::one(AuthKind::Password);
+    let place = w.up(A);
+    w.rig
+        .prompts
+        .lock()
+        .unwrap()
+        .push_back(PromptClass::Password);
+    w.put_secret(SecretKind::Password, "pw");
+    let refused = FailReason::Login(LoginStop::AuthFailed);
+    w.rig.outcomes.lock().unwrap().push_back(Err(refused));
+    for h in w.rig.handles.lock().unwrap().iter() {
+        h.kill();
+    }
+    w.until("the stop shows", |w| {
+        matches!(w.state(A), Some(ConnState::Failed { .. }))
+    });
+
+    w.rig.new_helper();
+    registry::retry(&mut w.app, A);
+    w.until("connected again", |w| {
+        matches!(w.state(A), Some(ConnState::Connected { .. }))
+    });
+    assert_eq!(
+        w.state(A),
+        Some(ConnState::Connected { place }),
+        "the same place"
+    );
+    assert!(!registry::list(&w.app)[0].automation_stopped());
+    let end = Instant::now() + Duration::from_secs(5);
+    while !lines(&w.rig.log).iter().any(|l| l.starts_with("end:100")) {
+        assert!(
+            Instant::now() < end,
+            "the old master ends: {:?}",
+            lines(&w.rig.log)
+        );
+        thread::sleep(Duration::from_millis(2));
+    }
+    assert!(
+        !w.lock_free(A),
+        "the lock stays with the connection across the retry"
+    );
+    disconnect(&mut w.app, A);
+    crate::remote::wait_closed(&mut w.app);
+    assert!(w.lock_free(A));
+}
+
+// ---- the link state pass ----
+
+#[test]
+fn link_states_map_to_connection_states() {
+    let e = entry_of(7, AuthKind::Password);
+    let p = PlaceId::LOCAL;
+    let failed = |fail| ConnState::Failed {
+        fail,
+        details: None,
+    };
+    let cases = [
+        (
+            Some(LinkState::Connected),
+            ConnState::Connected { place: p },
+            false,
+        ),
+        (
+            Some(LinkState::Stalled),
+            ConnState::Busy(Busy::Reconnecting { n: 1 }),
+            false,
+        ),
+        (
+            Some(LinkState::Reconnecting { n: 2 }),
+            ConnState::Busy(Busy::Reconnecting { n: 2 }),
+            false,
+        ),
+        (
+            Some(LinkState::Failed(FailReason::Login(
+                LoginStop::KeyringLocked,
+            ))),
+            failed(Fail::KeyringLocked),
+            true,
+        ),
+        (
+            Some(LinkState::Failed(FailReason::Login(LoginStop::NeedsInput))),
+            failed(Fail::NeedsInput { jump: false }),
+            true,
+        ),
+        (
+            Some(LinkState::Failed(FailReason::Login(
+                LoginStop::HostKeyUnknown,
+            ))),
+            failed(Fail::HostKeyUnknown),
+            true,
+        ),
+        (
+            Some(LinkState::Failed(FailReason::GaveUp)),
+            failed(Fail::Offline),
+            false,
+        ),
+        (
+            Some(LinkState::Failed(FailReason::Version { server: 9 })),
+            failed(Fail::ServerNotSupported { detail: None }),
+            false,
+        ),
+        (
+            Some(LinkState::Failed(FailReason::DifferentServer)),
+            failed(Fail::Offline),
+            false,
+        ),
+        (Some(LinkState::Closed), failed(Fail::Offline), false),
+        (None, failed(Fail::Offline), false),
+    ];
+    for (link, want, stops) in cases {
+        assert_eq!(state_of(&e, p, link.clone()), (want, stops), "{link:?}");
+    }
+    let ssh = FailReason::Connect(ConnectError::Ssh {
+        code: Some(255),
+        tail: "Connection refused".into(),
+    });
+    assert_eq!(
+        state_of(&e, p, Some(LinkState::Failed(ssh))),
+        (
+            ConnState::Failed {
+                fail: Fail::Offline,
+                details: Some("Connection refused".into())
+            },
+            false
+        ),
+        "ssh's own words only"
+    );
+}
+
+// ---- Remove ----
+
+#[test]
+fn remove_ends_the_connection_removes_the_helper_with_its_own_folder_and_both_secrets() {
+    let mut w = World::one(AuthKind::Password);
+    w.put_secret(SecretKind::Password, "pw");
+    w.put_secret(SecretKind::Passphrase, "pp");
+    w.app
+        .ssh
+        .registry
+        .get_mut(&A)
+        .unwrap()
+        .hold(SecretKind::Password, Secret::new(b"held".to_vec()));
+    let own_dir = w.app.settings.remote.install_dir.clone();
+    w.up(A);
+    // A later change of the setting is not what this connection installed into (SEC-R1).
+    w.app.settings.remote.install_dir = "~/elsewhere".into();
+    let log = w.rig.log.clone();
+    let rig = w.rig.clone();
+    *w.remote_fake.on_uninstall.lock().unwrap() = Some(Arc::new(move || {
+        push(&log, format!("uninstall:locked={}", rig.lock_held()));
+    }));
+
+    remove(&mut w.app, A).expect("removed");
+    assert!(
+        registry::list(&w.app).is_empty(),
+        "the view and its held secret are gone"
+    );
+    w.until("the secrets are deleted", |w| {
+        w.app.ssh.registry.life.deletes.is_empty()
+    });
+    crate::remote::wait_closed(&mut w.app);
+    assert_eq!(w.notices(NoticeKind::Removed), 1);
+    assert_eq!(w.notices(NoticeKind::SecretNotDeleted), 0);
+    assert!(!w.store.holds(&A, SecretKind::Password));
+    assert!(!w.store.holds(&A, SecretKind::Passphrase));
+    let uninstalls = w.remote_fake.uninstalls.lock().unwrap().clone();
+    let dir = vr_remote::ssh::scripts::InstallDir::parse(&own_dir).unwrap();
+    assert_eq!(uninstalls.len(), 1);
+    assert_eq!(uninstalls[0].0, dir.display());
+    let l = &w.rig.log;
+    assert!(
+        at(l, "uninstall:locked=true") < at(l, "end:100"),
+        "{:?}",
+        lines(l)
+    );
+    assert!(w.lock_free(A));
+    let list = Store::new(&w.rig.state).load().unwrap();
+    assert!(
+        list.pending_delete.is_empty(),
+        "both secrets deleted: nothing pending"
+    );
+}
+
+#[test]
+fn a_secret_that_could_not_be_deleted_stays_pending_and_is_told() {
+    let mut w = World::one(AuthKind::Password);
+    w.put_secret(SecretKind::Password, "pw");
+    w.store.fail(MemOp::Delete, Some(StoreError::Locked));
+    remove(&mut w.app, A).expect("removed");
+    w.until("told", |w| w.notices(NoticeKind::SecretNotDeleted) == 1);
+    let list = Store::new(&w.rig.state).load().unwrap();
+    assert_eq!(list.pending_delete, vec![A]);
+}
+
+#[test]
+fn a_removal_the_store_refuses_changes_nothing() {
+    let mut w = World::one(AuthKind::Default);
+    let place = w.up(A);
+    let file = Store::new(&w.rig.state).path().to_path_buf();
+    std::fs::write(&file, b"\x00 not toml").unwrap();
+    assert!(matches!(remove(&mut w.app, A), Err(RemoveError::Store(_))));
+    w.tick();
+    assert_eq!(w.state(A), Some(ConnState::Connected { place }));
+    assert_eq!(w.notices(NoticeKind::Removed), 0);
+    assert!(!w.lock_free(A));
+    disconnect(&mut w.app, A);
+    crate::remote::wait_closed(&mut w.app);
+}
+
+// ---- the first pass ----
+
+#[test]
+fn the_first_pass_sweeps_only_folders_of_windows_that_are_gone_and_leaves_pending_deletes() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut w = World::one(AuthKind::Password);
+    let cm = w.rig.state.join("cm");
+    std::fs::create_dir(&cm).unwrap();
+    let dead = {
+        let mut c = std::process::Command::new("true").spawn().unwrap();
+        let pid = c.id();
+        c.wait().unwrap();
+        pid
+    };
+    let own = cm.join(format!("{}-abcdef", std::process::id()));
+    let other = cm.join(format!("{}-abcdef", std::os::unix::process::parent_id()));
+    let gone = cm.join(format!("{dead}-abcdef"));
+    for d in [&cm, &own, &other, &gone] {
+        std::fs::create_dir_all(d).unwrap();
+        std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let old = ConnId([9; 16]);
+    Store::new(&w.rig.state).remove(old, true).unwrap();
+    w.store.put_raw(&old, SecretKind::Password, b"x");
+
+    w.tick();
+    wait_first_pass(&mut w.app);
+    w.tick();
+    assert!(own.is_dir(), "this window's folder stays");
+    assert!(other.is_dir(), "a running window's folder stays");
+    assert!(!gone.exists(), "a gone window's folder goes");
+    // The pending deletion waits for the first user action (SEC-S2-23, D-SSH2-45).
+    assert!(w.store.calls().is_empty(), "{:?}", w.store.calls());
+    assert!(w.store.holds(&old, SecretKind::Password));
+    let list = Store::new(&w.rig.state).load().unwrap();
+    assert_eq!(list.pending_delete, vec![old]);
+
+    retry_pending_deletes(&mut w.app);
+    wait_pending_deletes(&mut w.app);
+    assert!(!w.store.holds(&old, SecretKind::Password));
+    let list = Store::new(&w.rig.state).load().unwrap();
+    assert!(list.pending_delete.is_empty());
+}
