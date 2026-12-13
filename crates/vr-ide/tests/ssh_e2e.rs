@@ -2,21 +2,26 @@
 //! - the canary sweep (SEC-S2-28): Add with Test connection → restart → Connect → drop →
 //!   reconnect → a passphrase-key connection → Disconnect → Remove, with the password canary
 //!   and the passphrase canary, every `tracing` event of this process captured at every level
-//!   (what `RUST_LOG=trace` turns on), and the command line and environment of every ssh,
-//!   askpass and helper process sampled from `/proc` while it runs; then no canary anywhere;
+//!   (what `RUST_LOG=trace` turns on), `session.toml` written while the form holds the password
+//!   and while connected, and every command line and environment of every ssh, askpass, helper
+//!   and server process sampled from `/proc` while it runs; then no canary anywhere; the
+//!   askpass variables only in a master's environment and its askpass child's (SEC-S2-12); the
+//!   SSH tabs close before the helper ends, the helper before the master (AC-9);
 //! - a forced panic on the main thread with the password in the add form (product panic hook);
 //! - no insta snapshot holds a canary (SEC-S2-27);
 //! - unknown host key asks with the fingerprint (Cancel changes nothing, Accept writes
 //!   known_hosts through ssh), a changed host key blocks with the `ssh-keygen -R` hint
 //!   (AC-4, AC-5);
-//! - `kill -9` of `vr-ide --tui` while its master waits on a host key question leaves no ssh
-//!   or askpass process within 2 s (SEC-S2-22).
+//! - `kill -9` of `vr-ide --tui` leaves no ssh or askpass process within 2 s (SEC-S2-22), both
+//!   while its master waits on a host key question and once it is connected (no askpass child:
+//!   only the master's parent-death signal ends it).
 //!
 //! The window runs in this process on vr-ide's real attempt code with three test-only changes
 //! in its backend: ssh is the server's client wrapper (`ssh -F <temp config>`: the user's own
 //! ssh config, keys, agent and known hosts are never read), the askpass program is the built
 //! `vr-ide` binary (same wire version as this build), and the helper comes from a temp copy of
-//! `dist/server` (needs `scripts/build-server.sh`). The keyring is the in-memory store.
+//! `dist/server` (needs `scripts/build-server.sh`). The keyring is the in-memory store; the
+//! session keeper of `vr-ide --session` writes `session.toml` in the window's state folder.
 //!
 //! A case that needs sshd, ssh-keygen, gcc or openssl (password login through the S2-1 getspnam
 //! shim) and does not find them fails naming the cause, unless `VR_REMOTE_E2E_SKIP=1` is set:
@@ -30,7 +35,7 @@ use std::fs;
 use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
@@ -291,112 +296,185 @@ enum Kind {
     Askpass,
     /// The helper on the server.
     Helper,
+    /// Any other process of the server: its session processes, the login and `sh -c` shells
+    /// that run the probe, upload and launch scripts (the launch shell becomes the helper by
+    /// `exec`, so it holds the helper's environment), and the helper's terminal shells.
+    Server,
+}
+
+/// What reading `/proc/<pid>/environ` gave.
+#[derive(Debug, Clone, PartialEq)]
+enum Env {
+    /// Not read yet, or the program changed (an `exec`) since.
+    Unread,
+    Read(Vec<u8>),
+    /// `EACCES`: the process made itself not dumpable (askpass, helper, sshd's own).
+    Denied,
 }
 
 #[derive(Debug, Clone)]
 struct Sample {
     kind: Kind,
     proc: common::Proc,
-    cmdline: Vec<u8>,
-    /// `None` while unreadable (a process that made itself not dumpable).
-    environ: Option<Vec<u8>>,
+    parent: i32,
+    /// Every command line the process had (an `exec` changes it), in order.
+    cmdlines: Vec<Vec<u8>>,
+    /// Of the latest command line.
+    env: Env,
+    /// Read errors other than `EACCES` while the process was still there: never expected.
+    odd: Vec<String>,
+    first_scan: u64,
     last_scan: u64,
 }
 
-fn classify(cmdline: &[u8], askpass: &Path) -> Option<Kind> {
-    let mut words = cmdline.split(|b| *b == 0);
-    let argv0 = Path::new(std::str::from_utf8(words.next()?).ok()?);
+/// What kind of process `cmdline` is; `server` when it descends from the sshd.
+fn classify(cmdline: &[u8], askpass: &Path, server: bool) -> Option<Kind> {
+    let other = server.then_some(Kind::Server);
+    let argv0 = cmdline.split(|b| *b == 0).next().unwrap_or_default();
+    let Ok(argv0) = std::str::from_utf8(argv0).map(Path::new) else {
+        return other;
+    };
     if argv0 == askpass {
         return Some(Kind::Askpass);
     }
-    match argv0.file_name()?.to_str()? {
-        "vr-server" => Some(Kind::Helper),
-        "ssh" if cmdline.windows(17).any(|w| w == b"ControlMaster=yes") => Some(Kind::Master),
-        "ssh" => Some(Kind::Ssh),
-        _ => None,
+    match argv0.file_name().and_then(|n| n.to_str()) {
+        Some("vr-server") => Some(Kind::Helper),
+        Some("ssh") if cmdline.windows(17).any(|w| w == b"ControlMaster=yes") => Some(Kind::Master),
+        Some("ssh") => Some(Kind::Ssh),
+        _ => other,
     }
 }
 
-/// Parent pid (`/proc/<pid>/stat` field 4).
-fn ppid(n: i32) -> Option<i32> {
+/// Parent pid and start time (`/proc/<pid>/stat` fields 4 and 22) of a live, not zombie process.
+fn stat(n: i32) -> Option<(i32, u64)> {
     let s = fs::read_to_string(format!("/proc/{n}/stat")).ok()?;
-    s.rsplit_once(')')?
-        .1
-        .split_whitespace()
-        .nth(1)?
-        .parse()
-        .ok()
-}
-
-fn descends_from(mut n: i32, root: i32) -> bool {
-    for _ in 0..64 {
-        match ppid(n) {
-            Some(p) if p == root => return true,
-            Some(p) if p > 1 => n = p,
-            _ => return false,
-        }
+    let (_, rest) = s.rsplit_once(')')?;
+    let f: Vec<&str> = rest.split_whitespace().collect();
+    if matches!(f.first(), Some(&"Z") | Some(&"X")) {
+        return None;
     }
-    false
+    Some((f.get(1)?.parse().ok()?, f.get(19)?.parse().ok()?))
 }
 
-/// The ssh, askpass and helper processes of this test: descendants of `owner` (ssh and its
-/// askpass children) or a program beneath one of `roots` (the helper, by its installed path).
-fn our_procs(owner: i32, roots: &[PathBuf], askpass: &Path) -> Vec<(Kind, common::Proc, Vec<u8>)> {
-    let mut out = Vec::new();
+/// Every live process with its parent, read once.
+fn table() -> Vec<(common::Proc, i32)> {
     let Ok(rd) = fs::read_dir("/proc") else {
-        return out;
+        return Vec::new();
     };
-    for e in rd.flatten() {
-        let Some(n) = e.file_name().to_str().and_then(|s| s.parse::<i32>().ok()) else {
-            continue;
-        };
-        let Ok(cmd) = fs::read(format!("/proc/{n}/cmdline")) else {
-            continue;
-        };
-        let Some(kind) = classify(&cmd, askpass) else {
-            continue;
-        };
-        let text = String::from_utf8_lossy(&cmd);
-        let beneath = roots
-            .iter()
-            .any(|r| text.starts_with(&format!("{}/", r.display())));
-        if (beneath || descends_from(n, owner))
-            && common::alive(n)
-            && let Some(p) = common::proc_of(n)
-        {
-            out.push((kind, p, cmd));
+    (rd.flatten())
+        .filter_map(|e| e.file_name().to_str()?.parse::<i32>().ok())
+        .filter_map(|n| stat(n).map(|(parent, start)| (common::Proc { pid: n, start }, parent)))
+        .collect()
+}
+
+/// The pids beneath `roots` in `all` (not the roots themselves).
+fn below(all: &[(common::Proc, i32)], roots: &[i32]) -> Vec<i32> {
+    let mut out = Vec::new();
+    let mut parents = roots.to_vec();
+    while let Some(parent) = parents.pop() {
+        for (p, _) in all.iter().filter(|(_, pp)| *pp == parent) {
+            out.push(p.pid);
+            parents.push(p.pid);
         }
     }
     out
 }
 
-/// Samples [`our_procs`] about every millisecond until stopped.
+/// One process [`our_procs`] found.
+struct Found {
+    kind: Kind,
+    proc: common::Proc,
+    parent: i32,
+    cmd: Vec<u8>,
+}
+
+/// The ssh, askpass, helper and server processes of this test: every one descends from this
+/// test process (ssh and its askpass children from the window, the server side from the sshd
+/// in `servers`, which this test started).
+fn our_procs(servers: &[i32], askpass: &Path) -> Vec<Found> {
+    let all = table();
+    let server = below(&all, servers);
+    let mut out = Vec::new();
+    for n in below(&all, &[std::process::id() as i32]) {
+        let Some(&(p, parent)) = all.iter().find(|(p, _)| p.pid == n) else {
+            continue;
+        };
+        let Ok(cmd) = fs::read(format!("/proc/{n}/cmdline")) else {
+            continue;
+        };
+        if cmd.is_empty() {
+            continue;
+        }
+        if let Some(kind) = classify(&cmd, askpass, server.contains(&n)) {
+            out.push(Found {
+                kind,
+                proc: p,
+                parent,
+                cmd,
+            });
+        }
+    }
+    out
+}
+
+/// Reads the environment of `s` (see [`Env`]) when it is not known for its current program.
+fn read_env(s: &mut Sample) {
+    if s.env != Env::Unread {
+        return;
+    }
+    let pid = s.proc.pid;
+    let got = fs::read(format!("/proc/{pid}/environ"));
+    // Still the same process running the same program: otherwise the answer belongs to
+    // another, and the next scan reads again.
+    let same = common::proc_of(pid) == Some(s.proc)
+        && fs::read(format!("/proc/{pid}/cmdline")).ok().as_ref() == s.cmdlines.last();
+    if !same {
+        return;
+    }
+    match got {
+        Ok(b) if !b.is_empty() => s.env = Env::Read(b),
+        // An ending process has no environment left; it is read again while it lives.
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => s.env = Env::Denied,
+        Err(e) => {
+            if common::alive(pid) {
+                s.odd.push(e.to_string());
+            }
+        }
+    }
+}
+
+/// Samples [`our_procs`] about every millisecond until stopped: every command line a process
+/// had, and its environment for its latest program.
 struct Sampler {
     stop: Arc<AtomicBool>,
     seen: Arc<Mutex<Vec<Sample>>>,
+    scan: Arc<AtomicU64>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl Sampler {
-    fn start(roots: Vec<PathBuf>, askpass: PathBuf) -> Sampler {
+    fn start(servers: Vec<i32>, askpass: PathBuf) -> Sampler {
         let stop = Arc::new(AtomicBool::new(false));
         let seen: Arc<Mutex<Vec<Sample>>> = Arc::default();
-        let (s, k) = (stop.clone(), seen.clone());
-        let owner = std::process::id() as i32;
+        let scan = Arc::new(AtomicU64::new(0));
+        let (s, k, n) = (stop.clone(), seen.clone(), scan.clone());
         let thread = std::thread::spawn(move || {
-            let mut scan = 0u64;
             while !s.load(Ordering::SeqCst) {
-                scan += 1;
-                for (kind, p, cmd) in our_procs(owner, &roots, &askpass) {
-                    let mut all = k.lock().unwrap();
-                    let i = match all.iter().position(|x| x.proc == p) {
+                let scan = n.fetch_add(1, Ordering::SeqCst) + 1;
+                for f in our_procs(&servers, &askpass) {
+                    let mut all = k.lock().unwrap_or_else(|p| p.into_inner());
+                    let i = match all.iter().position(|x| x.proc == f.proc) {
                         Some(i) => i,
                         None => {
                             all.push(Sample {
-                                kind,
-                                proc: p,
-                                cmdline: cmd,
-                                environ: None,
+                                kind: f.kind,
+                                proc: f.proc,
+                                parent: f.parent,
+                                cmdlines: Vec::new(),
+                                env: Env::Unread,
+                                odd: Vec::new(),
+                                first_scan: scan,
                                 last_scan: scan,
                             });
                             all.len() - 1
@@ -404,11 +482,12 @@ impl Sampler {
                     };
                     let sample = &mut all[i];
                     sample.last_scan = scan;
-                    if sample.environ.is_none() {
-                        sample.environ = fs::read(format!("/proc/{}/environ", p.pid))
-                            .ok()
-                            .filter(|_| common::proc_of(p.pid) == Some(p));
+                    if sample.cmdlines.last() != Some(&f.cmd) {
+                        sample.cmdlines.push(f.cmd);
+                        sample.kind = f.kind;
+                        sample.env = Env::Unread;
                     }
+                    read_env(sample);
                 }
                 std::thread::sleep(Duration::from_millis(1));
             }
@@ -416,8 +495,14 @@ impl Sampler {
         Sampler {
             stop,
             seen,
+            scan,
             thread: Some(thread),
         }
+    }
+
+    /// The number of the scan running now.
+    fn now(&self) -> u64 {
+        self.scan.load(Ordering::SeqCst)
     }
 
     fn finish(mut self) -> Vec<Sample> {
@@ -425,8 +510,98 @@ impl Sampler {
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
-        self.seen.lock().unwrap().clone()
+        self.seen.lock().unwrap_or_else(|p| p.into_inner()).clone()
     }
+}
+
+/// Everything the sampled processes break of SEC-S2-28 and SEC-S2-12, each as a line:
+/// - no canary in any command line any process had, nor in any environment read;
+/// - the askpass variables only in the environment of a master and of its askpass child (which
+///   inherits it); never in another ssh call, the helper or anything on the server;
+/// - every master's environment read (a master is dumpable); the askpass and helper refuse it
+///   with `EACCES` (not dumpable) or were read before they hardened; no other read error;
+/// - at least `want_askpass` askpass children, four masters, one helper, and the server side
+///   read too (the launch shell's environment is the helper's).
+fn sample_problems(samples: &[Sample], want_askpass: usize) -> Vec<String> {
+    let mut out = Vec::new();
+    let masters: Vec<i32> = (samples.iter())
+        .filter(|s| s.kind == Kind::Master)
+        .map(|s| s.proc.pid)
+        .collect();
+    // A master's fork before it runs the askpass program carries the master's command line.
+    let primary = |s: &Sample| s.kind == Kind::Master && !masters.contains(&s.parent);
+    for s in samples {
+        let shown: Vec<String> = (s.cmdlines.iter())
+            .map(|c| String::from_utf8_lossy(c).replace('\0', " "))
+            .collect();
+        if s.cmdlines.iter().any(|c| canary_in(c).is_some()) {
+            out.push(format!(
+                "{:?} command line holds a canary: {shown:?}",
+                s.kind
+            ));
+        }
+        if let Env::Read(env) = &s.env {
+            if let Some(c) = canary_in(env) {
+                out.push(format!("{:?} environment holds {c}: {shown:?}", s.kind));
+            }
+            let askpass_env = (env.split(|b| *b == 0))
+                .any(|v| v.starts_with(b"VR_IDE_ASKPASS_") || v.starts_with(b"SSH_ASKPASS"));
+            if askpass_env && !matches!(s.kind, Kind::Master | Kind::Askpass) {
+                out.push(format!("{:?} has askpass variables: {shown:?}", s.kind));
+            }
+        }
+        if !s.odd.is_empty() {
+            out.push(format!(
+                "{:?} environment read failed other than EACCES: {:?} {shown:?}",
+                s.kind, s.odd
+            ));
+        }
+        let unread = s.env == Env::Unread;
+        let seen_twice = s.last_scan > s.first_scan;
+        if primary(s) && !matches!(s.env, Env::Read(_)) {
+            out.push(format!(
+                "master environment not read ({:?}): {shown:?}",
+                s.env
+            ));
+        }
+        if unread && (s.kind == Kind::Helper || (s.kind == Kind::Askpass && seen_twice)) {
+            out.push(format!("{:?} environment never tried: {shown:?}", s.kind));
+        }
+    }
+    let count = |k: Kind| samples.iter().filter(|s| s.kind == k).count();
+    let read = |k: Kind| {
+        (samples.iter())
+            .filter(|s| s.kind == k && matches!(s.env, Env::Read(_)))
+            .count()
+    };
+    let primaries = samples.iter().filter(|s| primary(s)).count();
+    if primaries < 4 {
+        out.push(format!(
+            "{primaries} masters sampled, want test, connect, reconnect, key"
+        ));
+    }
+    if count(Kind::Askpass) < want_askpass {
+        out.push(format!(
+            "{} askpass children sampled, want {want_askpass}",
+            count(Kind::Askpass)
+        ));
+    }
+    if count(Kind::Helper) < 1 {
+        out.push("no helper sampled".into());
+    }
+    if read(Kind::Server) < 1 {
+        out.push("no environment of the server side read".into());
+    }
+    let readable = samples
+        .iter()
+        .filter(|s| matches!(s.env, Env::Read(_)))
+        .count();
+    if readable < primaries + 2 {
+        out.push(format!(
+            "{readable} environments read, want the masters' and more"
+        ));
+    }
+    out
 }
 
 impl Drop for Sampler {
@@ -482,6 +657,10 @@ fn window(w: &World) -> App {
         .filter_map(|e| e.conn.ok())
         .collect();
     reg.set_entries(entries);
+    // The session keeper of `vr-ide --session` on the state folder: `session.toml` is written
+    // as the window changes (SEC-S2-28 names it).
+    let started = vr_ide::session::start(&w.state);
+    vr_ide::session::restore(&mut app, started.restore);
     app
 }
 
@@ -523,11 +702,44 @@ impl World {
         w
     }
 
-    /// vr-ide closes and starts again on the same folders and keyring.
+    /// vr-ide closes (saving its session, then letting the session lock go) and starts again
+    /// on the same folders and keyring.
     fn restart(&mut self) {
+        vr_ide::session::save_on_quit(&mut self.app);
         vr_ide::remote::shutdown(&mut self.app);
         vr_ide::commands::terminal::shutdown(&mut self.app);
+        drop(self.app.session.take());
         self.app = window(self);
+        assert!(
+            self.app.session.as_ref().is_some_and(|k| k.saves()),
+            "the restarted window keeps the session"
+        );
+    }
+
+    /// SEC-S2-28: the window writes its session now; `session.toml` and the session it would
+    /// write hold no canary. The file's text.
+    fn session_clean(&mut self, what: &str) -> String {
+        vr_ide::session::save_now(&mut self.app);
+        vr_ide::session::flush(&mut self.app);
+        let file = self.state.join(vr_ide::session::SESSION_FILE);
+        let body = fs::read(&file).unwrap_or_else(|e| panic!("{what}: session.toml written: {e}"));
+        let text = String::from_utf8_lossy(&body).into_owned();
+        assert_eq!(canary_in(&body), None, "{what}: session.toml {text}");
+        let snap = format!("{:?}", vr_ide::session::snapshot(&self.app));
+        assert_eq!(canary_in(snap.as_bytes()), None, "{what}: session {snap}");
+        text
+    }
+
+    /// The terminal tabs of connection `id`: its editor-strip terminals and the panel tabs of
+    /// its place.
+    fn tabs_of(&self, id: ConnId) -> usize {
+        let place = (self.app.places.all().iter())
+            .find(|s| s.conn == Some(id))
+            .map(|s| s.id());
+        let panel = (self.app.terminal.tabs.iter())
+            .filter(|t| t.is_remote() && Some(t.place()) == place)
+            .count();
+        self.app.terminal.editor_ids(id).len() + panel
     }
 
     fn pass(&mut self) {
@@ -786,13 +998,34 @@ fn entry_draft(name: &str, port: u16, auth: AuthChoice, identity: Option<&Path>)
 /// The live headless masters of a window (by their control socket beneath its state folder).
 fn masters_of(state: &Path) -> Vec<common::Proc> {
     let askpass = fs::canonicalize(ASKPASS).unwrap();
-    our_procs(std::process::id() as i32, &[], &askpass)
-        .into_iter()
-        .filter(|(k, _, cmd)| {
-            *k == Kind::Master && String::from_utf8_lossy(cmd).contains(&*state.to_string_lossy())
+    let masters: Vec<Found> = (our_procs(&[], &askpass).into_iter())
+        .filter(|f| {
+            f.kind == Kind::Master
+                && String::from_utf8_lossy(&f.cmd).contains(&*state.to_string_lossy())
         })
-        .map(|(_, p, _)| p)
+        .collect();
+    // Not a master's fork on its way to run the askpass program.
+    (masters.iter())
+        .filter(|f| !masters.iter().any(|m| m.proc.pid == f.parent))
+        .map(|f| f.proc)
         .collect()
+}
+
+/// The live helpers of `sshd`.
+fn helpers_of(sshd: &RealSshd) -> Vec<common::Proc> {
+    let askpass = fs::canonicalize(ASKPASS).unwrap();
+    let helpers: Vec<Found> = (our_procs(&[sshd.pid()], &askpass).into_iter())
+        .filter(|f| f.kind == Kind::Helper)
+        .collect();
+    // Not a helper's fork on its way to run a terminal's shell.
+    (helpers.iter())
+        .filter(|f| !helpers.iter().any(|h| h.proc.pid == f.parent))
+        .map(|f| f.proc)
+        .collect()
+}
+
+fn live(p: common::Proc) -> bool {
+    common::proc_of(p.pid) == Some(p) && common::alive(p.pid)
 }
 
 // --------------------------------------------------------------------------- SEC-S2-28
@@ -822,10 +1055,11 @@ fn sec_s2_28_canary_sweep_add_test_connect_drop_reconnect_disconnect_remove() {
     });
     let mut w = World::new(&sshd, built.as_ref());
     let askpass = fs::canonicalize(ASKPASS).unwrap();
-    let sampler = Sampler::start(vec![w.root.clone(), sshd.dir.clone()], askpass);
+    let sampler = Sampler::start(vec![sshd.pid()], askpass);
 
     // Add → Test connection: the unknown host key asks with ssh's fingerprint, Accept, ✓.
     w.fill_password_form("srv-a", sshd.port, CANARY_PW);
+    w.session_clean("the add form holds the typed password");
     w.focus(FormFocus::Button(BTN_TEST));
     w.enter();
     w.until("the host key question", |w| {
@@ -888,23 +1122,75 @@ fn sec_s2_28_canary_sweep_add_test_connect_drop_reconnect_disconnect_remove() {
     let draft = entry_draft("srv-b", sshd.port, AuthChoice::Key, Some(&key));
     let key_id = w.saved(draft, Some((SecretKind::Passphrase, CANARY_PP)));
     w.connect_quietly(key_id);
+    // SEC-S2-28: with both up the session names them, and neither it nor session.toml holds
+    // a canary.
+    let session = w.session_clean("both connections up");
+    assert!(
+        session.contains(&id.to_string()) && session.contains(&key_id.to_string()),
+        "the session keeps the open connections: {session}"
+    );
     w.disconnect(key_id);
 
-    // AC-9: Disconnect ends the helper, then the master; nothing is left.
-    w.disconnect(id);
-    let installed_under = sshd.home.clone();
+    // AC-9: srv-a has SSH terminal tabs whose shells the helper runs; Disconnect closes every
+    // tab, then the helper ends, then the master; nothing is left.
+    let tabs = w.tabs_of(id);
+    w.menu(SshAction::NewTerminal, id);
+    w.until("one more SSH tab", |w| w.tabs_of(id) > tabs);
+    let helper = match helpers_of(&sshd)[..] {
+        [h] => h,
+        ref other => panic!("one helper: {other:?}"),
+    };
+    let master = match masters_of(&w.state)[..] {
+        [m] => m,
+        ref other => panic!("one master: {other:?}"),
+    };
+    let askpass = w.backend.askpass.clone();
+    let shells = || {
+        (our_procs(&[sshd.pid()], &askpass).into_iter())
+            .filter(|f| f.kind == Kind::Server && f.parent == helper.pid)
+            .count()
+    };
+    assert!(
+        common::wait_for(common::T, || shells() >= 1),
+        "the helper runs the tabs' shells"
+    );
+    let mut order = Vec::new();
+    // The processes first, then the tabs: a tab seen open after a process was seen ended was
+    // open while it ended.
+    let mut check = |w: &World| {
+        let (h, m) = (live(helper), live(master));
+        let open = w.tabs_of(id);
+        if open > 0 && !(h && m) {
+            order.push(format!(
+                "{open} SSH tabs open; helper alive {h}, master alive {m}"
+            ));
+        }
+        if h && !m {
+            order.push("the master ended before the helper".to_string());
+        }
+    };
+    w.menu(SshAction::Disconnect, id);
+    check(&w);
+    if matches!(w.ask(), Some(SshAsk::Disconnect { .. })) {
+        let n = w.button("Disconnect");
+        w.choose(n);
+        check(&w);
+    }
+    w.until_with("idle, helper and master ended", &mut check, |w| {
+        matches!(w.state(id), Some(ConnState::Idle)) && !live(helper) && !live(master)
+    });
+    assert_eq!(w.tabs_of(id), 0, "every SSH tab closed");
+    assert!(order.is_empty(), "AC-9 order: {order:#?}");
     assert!(
         common::wait_for(common::T, || {
             common::procs_under(&w.state).is_empty()
-                && our_procs(
-                    std::process::id() as i32,
-                    std::slice::from_ref(&installed_under),
-                    &w.backend.askpass,
-                )
-                .is_empty()
+                && our_procs(&[sshd.pid()], &askpass).is_empty()
         }),
-        "no ssh, askpass or helper left: {:?}",
-        common::procs_under(&w.state)
+        "no ssh, askpass, helper or server process left: {:?} {:?}",
+        common::procs_under(&w.state),
+        (our_procs(&[sshd.pid()], &askpass).iter())
+            .map(|f| String::from_utf8_lossy(&f.cmd).replace('\0', " "))
+            .collect::<Vec<_>>()
     );
 
     // Remove: the entry and its secret go.
@@ -919,50 +1205,48 @@ fn sec_s2_28_canary_sweep_add_test_connect_drop_reconnect_disconnect_remove() {
 
     let samples = sampler.finish();
     let count = |k: Kind| samples.iter().filter(|s| s.kind == k).count();
-    let environs = samples.iter().filter(|s| s.environ.is_some()).count();
+    let env = |e: fn(&Env) -> bool| samples.iter().filter(|s| e(&s.env)).count();
     eprintln!(
-        "sampled: {} masters, {} other ssh, {} askpass, {} helpers; {environs} environments readable",
+        "sampled: {} masters, {} other ssh, {} askpass, {} helpers, {} server; environments \
+         {} read, {} refused (not dumpable), {} not read",
         count(Kind::Master),
         count(Kind::Ssh),
         count(Kind::Askpass),
-        count(Kind::Helper)
+        count(Kind::Helper),
+        count(Kind::Server),
+        env(|e| matches!(e, Env::Read(_))),
+        env(|e| *e == Env::Denied),
+        env(|e| *e == Env::Unread),
     );
-    assert!(
-        count(Kind::Master) >= 4,
-        "test, connect, restart, key masters: {samples:?}"
-    );
-    assert!(count(Kind::Askpass) >= 1, "an askpass child was sampled");
-    assert!(count(Kind::Helper) >= 1, "a helper was sampled");
-    let last = |k: Kind| {
-        (samples.iter().filter(|s| s.kind == k))
-            .map(|s| s.last_scan)
-            .max()
-    };
-    assert!(
-        last(Kind::Helper) <= last(Kind::Master),
-        "the helper ends before the master (AC-9): {:?} {:?}",
-        last(Kind::Helper),
-        last(Kind::Master)
-    );
-    for s in &samples {
-        let shown = String::from_utf8_lossy(&s.cmdline).replace('\0', " ");
-        assert_eq!(canary_in(&s.cmdline), None, "{:?} cmdline {shown}", s.kind);
-        if let Some(env) = &s.environ {
-            assert_eq!(canary_in(env), None, "{:?} environ of {shown}", s.kind);
-            // SEC-S2-12: only the master carries the askpass variables.
-            let askpass_env = env
-                .split(|b| *b == 0)
-                .any(|v| v.starts_with(b"VR_IDE_ASKPASS_") || v.starts_with(b"SSH_ASKPASS"));
-            if s.kind != Kind::Master {
-                assert!(!askpass_env, "{:?} has askpass variables: {shown}", s.kind);
-            }
+    // Test (host key, password), restart, reconnect, key passphrase: five questions.
+    let mut problems = sample_problems(&samples, 5);
+    // AC-9 as the sampler saw it: the tabs' shells end no later than the helper, the helper no
+    // later than the master.
+    let last = |p: common::Proc| (samples.iter().find(|s| s.proc == p)).map(|s| s.last_scan);
+    let (helper_last, master_last) = (last(helper), last(master));
+    if helper_last.is_none() || master_last.is_none() || helper_last > master_last {
+        problems.push(format!(
+            "AC-9: helper last seen at scan {helper_last:?}, master at {master_last:?}"
+        ));
+    }
+    for s in (samples.iter()).filter(|s| s.kind == Kind::Server && s.parent == helper.pid) {
+        if Some(s.last_scan) > helper_last {
+            problems.push(format!(
+                "AC-9: a shell of the helper outlived it: {:?}",
+                s.cmdlines
+            ));
         }
     }
+    assert!(problems.is_empty(), "sampled processes: {problems:#?}");
     let files: Vec<_> = [&w.root, &sshd.dir]
         .into_iter()
         .flat_map(|d| files_with_canary(d))
         .collect();
     assert!(files.is_empty(), "files holding a canary: {files:?}");
+    assert!(
+        w.state.join(vr_ide::session::SESSION_FILE).is_file(),
+        "the swept state folder holds session.toml"
+    );
     let lines = log.lock().unwrap_or_else(|p| p.into_inner()).clone();
     assert!(!lines.is_empty(), "the log capture saw the run");
     let leaked: Vec<_> = (lines.iter())
@@ -1244,15 +1528,34 @@ fn screen(t: &vr_term::Terminal) -> Vec<String> {
         .collect()
 }
 
-/// SEC-S2-22: `vr-ide --tui` (the built binary in a PTY, private HOME / state / config,
-/// no keyring bus) connects a saved entry by a click on its row; while the master waits on the
-/// unknown host key question (askpass child waiting too), `kill -9` of vr-ide leaves no ssh or
-/// askpass process within 2 s.
+/// SEC-S2-22, while asking: the master waits on the unknown host key question, its askpass
+/// child waits on vr-ide's socket.
 #[test]
-fn kill_9_of_vr_ide_tui_leaves_no_ssh_within_2_s() {
-    let test = "kill_9_of_vr_ide_tui_leaves_no_ssh_within_2_s";
+fn kill_9_of_vr_ide_tui_while_asking_leaves_no_ssh_within_2_s() {
+    kill_9_case(
+        "kill_9_of_vr_ide_tui_while_asking_leaves_no_ssh_within_2_s",
+        false,
+    );
+}
+
+/// SEC-S2-22, while connected: the host key is known and the key signs in, the helper runs; no
+/// askpass child is left, so only the master's parent-death signal ends it.
+#[test]
+fn kill_9_of_vr_ide_tui_while_connected_leaves_no_ssh_within_2_s() {
+    kill_9_case(
+        "kill_9_of_vr_ide_tui_while_connected_leaves_no_ssh_within_2_s",
+        true,
+    );
+}
+
+/// SEC-S2-22: `vr-ide --tui` (the built binary in a PTY, private HOME / state / config,
+/// no keyring bus) connects a saved entry by a click on its row; `kill -9` of vr-ide then leaves
+/// no ssh or askpass process within 2 s. `connected`: the server's host key is trusted first and
+/// vr-ide is killed once the helper runs and no askpass child exists; otherwise while the master
+/// waits on the host key question.
+fn kill_9_case(test: &str, connected: bool) {
     let _one = serial();
-    if can_run(test, false, false).is_none() {
+    if can_run(test, false, connected).is_none() {
         return;
     }
     let keys = tempfile::Builder::new().prefix("e2k-").tempdir().unwrap();
@@ -1263,6 +1566,9 @@ fn kill_9_of_vr_ide_tui_leaves_no_ssh_within_2_s() {
         authorized: vec![key.with_extension("pub")],
         identity: Some(key.clone()),
     });
+    if connected {
+        sshd.trust();
+    }
     let tmp = tempfile::Builder::new().prefix("e2t-").tempdir().unwrap();
     let root = tmp.path().canonicalize().unwrap();
     let [home, state, config, work, runtime, cache] =
@@ -1338,38 +1644,46 @@ fn kill_9_of_vr_ide_tui_leaves_no_ssh_within_2_s() {
     term.write(click('M').as_bytes()).unwrap();
     term.write(click('m').as_bytes()).unwrap();
 
+    let kind_of = |p: &common::Proc| {
+        let cmd = fs::read(format!("/proc/{}/cmdline", p.pid)).unwrap_or_default();
+        classify(&cmd, &exe, false)
+    };
     let ours = || {
         (common::descendants(ide).into_iter())
-            .filter(|p| {
-                classify(
-                    &fs::read(format!("/proc/{}/cmdline", p.pid)).unwrap_or_default(),
-                    &exe,
-                )
-                .is_some()
-            })
+            .filter(|p| kind_of(p).is_some())
             .collect::<Vec<_>>()
     };
-    let kinds = |ps: &[common::Proc]| {
-        (ps.iter())
-            .filter_map(|p| {
-                classify(
-                    &fs::read(format!("/proc/{}/cmdline", p.pid)).unwrap_or_default(),
-                    &exe,
-                )
-            })
-            .collect::<Vec<_>>()
-    };
-    let waiting = common::wait_for(Duration::from_secs(30), || {
+    let kinds = |ps: &[common::Proc]| ps.iter().filter_map(kind_of).collect::<Vec<_>>();
+    let ready = common::wait_for(Duration::from_secs(30), || {
         let k = kinds(&ours());
-        k.contains(&Kind::Master) && k.contains(&Kind::Askpass)
+        if connected {
+            k.contains(&Kind::Master)
+                && !k.contains(&Kind::Askpass)
+                && !helpers_of(&sshd).is_empty()
+        } else {
+            k.contains(&Kind::Master) && k.contains(&Kind::Askpass)
+        }
     });
     let procs = ours();
+    let want = if connected {
+        "a master signed in with the helper running and no askpass child"
+    } else {
+        "a master waiting on the host key question with its askpass child"
+    };
     assert!(
-        waiting,
-        "a master waiting on the host key question with its askpass child: {:?}; screen {:#?}",
+        ready,
+        "{want}: {:?}; helpers {:?}; screen {:#?}",
         kinds(&procs),
+        helpers_of(&sshd),
         screen(&term)
     );
+    let k = kinds(&procs);
+    if connected {
+        assert!(
+            k.contains(&Kind::Master) && !k.contains(&Kind::Askpass),
+            "{want}: {k:?}"
+        );
+    }
 
     let t0 = Instant::now();
     common::signal(ide, rustix::process::Signal::KILL);
@@ -1389,8 +1703,10 @@ fn kill_9_of_vr_ide_tui_leaves_no_ssh_within_2_s() {
         common::procs_under(&state)
     );
     eprintln!(
-        "kill -9 of vr-ide: {} ssh/askpass processes gone in {:?}",
+        "kill -9 of vr-ide ({}): {} ssh/askpass processes {:?} gone in {:?}",
+        if connected { "connected" } else { "asking" },
         procs.len(),
+        k,
         t0.elapsed()
     );
     drop(guard);

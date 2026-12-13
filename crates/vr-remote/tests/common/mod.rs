@@ -804,27 +804,40 @@ pub struct SshdSetup {
     pub identity: Option<PathBuf>,
 }
 
-/// Why a real-sshd case cannot run on this machine (`None`: it can): no sshd, no ssh-keygen,
-/// and for a password login no gcc or openssl.
+/// The first file named `name` in a folder of `PATH`.
+fn on_path(name: &str) -> Option<PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path)
+        .map(|d| d.join(name))
+        .find(|p| p.is_file())
+}
+
+/// The OpenSSH client the real-sshd cases run: `ssh` on `PATH`, the one the client wrapper
+/// of [`RealSshd`] execs.
+pub fn system_ssh() -> Option<PathBuf> {
+    on_path("ssh")
+}
+
+/// Why a real-sshd case cannot run on this machine (`None`: it can): no sshd, no ssh client
+/// ([`system_ssh`]), no ssh-keygen, and for a password login no gcc or openssl.
 pub fn sshd_missing(password: bool) -> Option<String> {
-    let found = |p: &str| {
-        std::env::var_os("PATH")
-            .is_some_and(|path| std::env::split_paths(&path).any(|d| d.join(p).is_file()))
-    };
     if !Path::new(SSHD).exists() {
         return Some(format!("{SSHD} not found"));
     }
-    let mut tools = vec!["ssh", "ssh-keygen"];
+    if system_ssh().is_none() {
+        return Some("ssh not found on PATH".into());
+    }
+    let mut tools = vec!["ssh-keygen"];
     if password {
         tools.extend(["gcc", "openssl"]);
     }
-    (tools.into_iter().find(|t| !found(t))).map(|t| format!("{t} not found on PATH"))
+    (tools.into_iter().find(|t| on_path(t).is_none())).map(|t| format!("{t} not found on PATH"))
 }
 
 /// A user-level sshd on 127.0.0.1 with a temp host key and a high port (the shape of
 /// `e2e_sshd.rs`, made reusable): the session's `HOME` is `home` (`SetEnv`), the client side is
-/// `bin/ssh`, a wrapper running `/usr/bin/ssh -F <own config>` so the user's own ssh config,
-/// keys, agent and known hosts are never read. Killed with its logins on drop.
+/// `bin/ssh`, a wrapper running [`system_ssh`] with `-F <own config>` so the user's own ssh
+/// config, keys, agent and known hosts are never read. Killed with its logins on drop.
 pub struct RealSshd {
     _tmp: tempfile::TempDir,
     pub dir: PathBuf,
@@ -907,16 +920,23 @@ impl RealSshd {
         )
         .unwrap();
         let wrapper = dir.join("ssh-wrapper");
+        let ssh = system_ssh().expect("ssh on PATH (checked by sshd_missing)");
         fs::write(
             &wrapper,
-            format!("#!/bin/sh\nexec /usr/bin/ssh -F {d}/ssh_config \"$@\"\n"),
+            format!(
+                "#!/bin/sh\nexec '{}' -F {d}/ssh_config \"$@\"\n",
+                ssh.display()
+            ),
         )
         .unwrap();
         set_mode(&wrapper, 0o755);
         symlink(&wrapper, bin.join("ssh")).unwrap();
 
         let mut cmd = std::process::Command::new(SSHD);
-        cmd.args(["-D", "-e", "-f"])
+        // The server's own processes carry only what is set here, never the test's environment.
+        cmd.env_clear()
+            .env("PATH", "/usr/sbin:/usr/bin:/bin")
+            .args(["-D", "-e", "-f"])
             .arg(dir.join("sshd_config"))
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
@@ -944,6 +964,11 @@ impl RealSshd {
             s.log()
         );
         s
+    }
+
+    /// The server's process id: every login, shell and helper of it descends from it.
+    pub fn pid(&self) -> i32 {
+        self.child.id() as i32
     }
 
     /// The client wrapper (`ssh -F <own config>`).
