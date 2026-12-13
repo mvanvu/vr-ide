@@ -298,6 +298,8 @@ pub struct App {
     pub places: crate::places::Places,
     /// The remote overlays and connect state ([`crate::remote`]).
     pub remote_ui: crate::remote::RemoteUi,
+    /// Saved SSH connections ([`crate::ssh_conn`]).
+    pub ssh: crate::ssh_conn::Ssh,
     /// Disk cleanup engine (02_plan-cleanup.md): the registry entry and the input stamp.
     pub cleanup: crate::cleanup::Cleanup,
     /// The Disk Cleanup view (DC6) and its once-per-session low space notice.
@@ -423,6 +425,7 @@ impl App {
             newer_install: Default::default(),
             places: Default::default(),
             remote_ui: Default::default(),
+            ssh: Default::default(),
             cleanup: Default::default(),
             cleanup_ui: Default::default(),
         }
@@ -1383,6 +1386,7 @@ impl App {
         crate::session::tick(self, now);
         crate::remote::tick(self, now);
         crate::remote::drain(self);
+        crate::ssh_conn::tick(self, now);
         crate::place_jobs::drain(self);
         crate::git::tick(self, now);
         crate::newest::tick(self, now);

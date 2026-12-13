@@ -475,3 +475,36 @@ fn slash_descriptions_match_the_command_table() {
         );
     }
 }
+
+#[test]
+fn a_key_defined_in_two_catalog_files_is_refused() {
+    let err = i18n::Catalog::parse_all(&["[a]\nx = \"one\"\n", "[a]\nx = \"two\"\n"]).unwrap_err();
+    assert!(err.contains("a.x"), "{err}");
+    // A dotted key in one file and a table in the other name the same key.
+    let err = i18n::Catalog::parse_all(&["\"a.x\" = \"one\"\n", "[a]\nx = \"two\"\n"]).unwrap_err();
+    assert!(err.contains("a.x"), "{err}");
+}
+
+#[test]
+fn a_key_colliding_inside_one_file_is_refused() {
+    let err = i18n::Catalog::parse("\"a.x\" = \"one\"\n[a]\nx = \"two\"\n").unwrap_err();
+    assert!(err.contains("a.x"), "{err}");
+}
+
+#[test]
+fn catalog_files_with_disjoint_keys_or_an_empty_file_load() {
+    let c = i18n::Catalog::parse_all(&["[a]\nx = \"one\"\n", "[a]\ny = \"two\"\n[b]\nz = \"3\"\n"])
+        .unwrap();
+    assert_eq!(i18n::lookup(Some(&c), &c, "a.y"), "two");
+    assert_eq!(i18n::lookup(Some(&c), &c, "b.z"), "3");
+    let c = i18n::Catalog::parse_all(&["[a]\nx = \"one\"\n", ""]).unwrap();
+    assert_eq!(i18n::lookup(Some(&c), &c, "a.x"), "one");
+}
+
+#[test]
+fn the_ssh_catalog_files_load_without_a_duplicate_key() {
+    // Forces both languages through the loader; a key in two files would panic here.
+    for lang in [Lang::En, Lang::Vi] {
+        assert!(!i18n::keys(lang).is_empty());
+    }
+}

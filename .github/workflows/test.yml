@@ -49,10 +49,11 @@ jobs:
 
       # gpg, gpgv, wget, curl: tests/get/run.sh. apt-utils (apt-ftparchive):
       # tests/apt/run.sh. python3 and perl come with the runner image.
+      # libdbus-1-dev, pkg-config: vr-ide links libdbus (secret storage for saved SSH connections).
       - name: Install tools
         run: |
           sudo apt-get update -q
-          sudo apt-get install -y -q --no-install-recommends gpg gpgv shellcheck wget curl apt-utils
+          sudo apt-get install -y -q --no-install-recommends gpg gpgv shellcheck wget curl apt-utils libdbus-1-dev pkg-config
 
       - uses: ./.github/actions/rust-setup
         with:
@@ -88,10 +89,11 @@ jobs:
       # openssh-server: vr-remote's e2e_sshd starts a user-level /usr/sbin/sshd.
       # fontconfig + fonts-*: vr-window's backend tests rasterize CJK, emoji and
       # Vietnamese glyphs, and the bare runner has no font covering them.
+      # libdbus-1-dev, pkg-config: vr-ide links libdbus (secret storage for saved SSH connections).
       - name: Install tools
         run: |
           sudo apt-get update -q
-          sudo apt-get install -y -q --no-install-recommends strace desktop-file-utils openssh-server fontconfig fonts-noto-cjk fonts-noto-color-emoji fonts-dejavu-core
+          sudo apt-get install -y -q --no-install-recommends strace desktop-file-utils openssh-server fontconfig fonts-noto-cjk fonts-noto-color-emoji fonts-dejavu-core libdbus-1-dev pkg-config
 
       - uses: ./.github/actions/rust-setup
         with:
@@ -124,6 +126,12 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
+
+      # libdbus-1-dev, pkg-config: vr-ide links libdbus (secret storage for saved SSH connections).
+      - name: Install tools
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends libdbus-1-dev pkg-config
 
       - uses: ./.github/actions/rust-setup
 
