@@ -229,6 +229,8 @@ const MARKED: &[(&str, &str, usize)] = &[
     ("places.rs", "own-place", 2),
     // S15: Forget lists and deletes the place's copies in vr-ide's own recovery folder.
     ("remote/forget.rs", "local-state", 4),
+    // S2-19a: the SSH actions look at the store file's metadata to see when to read it again.
+    ("ssh_conn/actions.rs", "local-state", 1),
     // S2: the SSH connection store, its secret store and the askpass server read vr-ide's own
     // state files, the user's keyring socket, `/proc` and the account files on this machine.
     ("ssh_conn/askpass.rs", "local-state", 18),
