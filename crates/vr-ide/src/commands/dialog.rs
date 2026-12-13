@@ -2,7 +2,9 @@
 //! `App::open_dialog(widget, action)` and get the answer here.
 
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
+use crossterm::event::{KeyEvent, MouseEvent};
 use vr_core::place::PlaceId;
 
 use crate::app::{App, Dialog};
@@ -140,12 +142,16 @@ pub enum DialogAction {
         all: Vec<crate::cleanup::cat::Item>,
         regenerable: Vec<crate::cleanup::cat::Item>,
     },
+    /// A saved SSH connection's dialog (S4, S5, S7, S8, S9): every answer, Esc and Cancel
+    /// included, goes to [`super::ssh_dialogs::answer`].
+    Ssh(super::ssh_dialogs::SshAsk),
 }
 
 pub fn answer(app: &mut App, dialog: Dialog, outcome: Outcome) {
     let Dialog { widget, action } = dialog;
     match (action, outcome) {
         (_, Outcome::Pending) => {}
+        (DialogAction::Ssh(ask), o) => super::ssh_dialogs::answer(app, widget, ask, o),
         // Every answer, Esc included, gives the replace row its edit mode back.
         (DialogAction::ReplaceInFile, o) => {
             let button = match o {
@@ -236,10 +242,63 @@ pub fn answer(app: &mut App, dialog: Dialog, outcome: Outcome) {
             crate::remote::lifecycle::answer_leave(app, leave, b)
         }
         (DialogAction::RemoteNotSame(place), Outcome::Chosen(0)) => {
-            crate::remote::lifecycle::close_place_asking(app, place)
+            crate::remote::lifecycle::close_place_after_not_same(app, place)
         }
         _ => {}
     }
+}
+
+/// A key typed at `now` for the open dialog (a guarded dialog judges it by that time). A
+/// refused copy from an SSH dialog's secret field shows why; other owners read the flag
+/// themselves.
+pub fn handle_key(app: &mut App, key: &KeyEvent, now: Instant) -> Outcome {
+    let Some(d) = app.dialog.as_mut() else {
+        return Outcome::Pending;
+    };
+    let outcome = d.widget.handle_key_at(key, now);
+    if matches!(d.action, DialogAction::Ssh(_)) && d.widget.take_copy_refused() {
+        app.info(app.t("ssh_conn.secret_no_copy"));
+    }
+    outcome
+}
+
+/// A mouse event at `now` for the open dialog.
+pub fn handle_mouse(app: &mut App, ev: &MouseEvent, now: Instant) -> Outcome {
+    match app.dialog.as_mut() {
+        Some(d) => d.widget.handle_mouse_at(ev, now),
+        None => Outcome::Pending,
+    }
+}
+
+/// A guarded dialog is drawn on every pass until this long after its guard ends, so a frame
+/// shows the guarded button in its normal colour.
+const GUARD_REDRAW: Duration = Duration::from_millis(250);
+
+/// One pass of the loop: a dialog whose timeout is due answers by itself (an SSH host-key
+/// dialog as Cancel with its notice, open or waiting), a guarded button is redrawn when its
+/// guard ends, and a waiting SSH dialog opens once no dialog is open.
+pub fn tick(app: &mut App, now: Instant) {
+    if let Some(d) = app.dialog.as_mut() {
+        if let DialogWidget::Confirm(c) = &d.widget
+            && c.guard.is_some()
+            && c.guard_running(now.checked_sub(GUARD_REDRAW).unwrap_or(now))
+        {
+            app.dirty = true;
+        }
+        let outcome = d.widget.tick(now);
+        if outcome != Outcome::Pending
+            && let Some(d) = app.dialog.take()
+        {
+            app.dirty = true;
+            let Dialog { widget, action } = d;
+            match action {
+                DialogAction::Ssh(ask) => super::ssh_dialogs::timed_out(app, ask),
+                action => answer(app, Dialog { widget, action }, outcome),
+            }
+        }
+    }
+    super::ssh_dialogs::tick_waiting(app, now);
+    super::ssh_dialogs::open_waiting(app, now);
 }
 
 /// Puts a prompt back with `error` under its input (the typed text is kept).
