@@ -142,6 +142,11 @@ pub trait Connector: Send {
 
 /// The headless master a connection owns, shared between vr-ide (which ends it) and the
 /// [`SshConnector`] that starts it again after a drop.
+///
+/// End order: vr-ide takes the master out of the slot and ends it ([`Master::end`]) only after
+/// [`Supervisor::stop`] returned, so no restart is in flight and none can store a new master
+/// afterwards. Nobody holds the slot's lock while a master stops (that takes up to about 8 s):
+/// take the master out in one statement, then stop it.
 pub type MasterSlot = Arc<Mutex<Option<Master>>>;
 
 /// Extra time for a restarted master's login on top of its `ConnectTimeout`.
@@ -262,11 +267,14 @@ impl Connector for SshConnector {
         let Some((spec, slot)) = &self.master else {
             return Err(FailReason::Connect(ConnectError::MasterGone));
         };
-        // The ended master is reaped; its folder stays for the new one.
-        if let Some(old) = lock(slot).take() {
+        // The ended master is reaped; its folder stays for the new one. The lock is released
+        // before the stop.
+        let old = lock(slot).take();
+        if let Some(old) = old {
             old.stop(&self.ep, &self.cm);
         }
-        let master = spawn_master(&self.ep, &self.cm, spec).map_err(|e| match e {
+        let cancel = stop.flag();
+        let master = spawn_master(&self.ep, &self.cm, spec, &cancel).map_err(|e| match e {
             MasterError::NoSsh => FailReason::Connect(ConnectError::NoSsh),
             MasterError::TooOld { .. }
             | MasterError::Config { .. }
@@ -274,8 +282,8 @@ impl Connector for SshConnector {
             | MasterError::BadWord(_)
             | MasterError::Running
             | MasterError::Spawn => FailReason::Login(LoginStop::Other),
+            MasterError::Cancelled => FailReason::Connect(ConnectError::Cancelled),
         })?;
-        let cancel = stop.flag();
         let deadline = spec.connect_timeout + MASTER_UP_EXTRA;
         match master.wait_up(&self.cm, &self.ep, deadline, &cancel) {
             Ok(()) => {

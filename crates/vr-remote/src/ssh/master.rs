@@ -14,10 +14,13 @@
 //!   the leader of a new session: no controlling terminal, stdin `/dev/null`, its own process
 //!   group, SIGTERM when vr-ide dies;
 //! - ends in a fixed order ([`Master::end`]): `-O exit`, up to 2 s, SIGTERM to its group, 2 s,
-//!   SIGKILL, then the socket folder goes.
+//!   SIGKILL, then the socket folder goes; whatever is left in its process group once it exited
+//!   (a `ProxyCommand` that ignores SIGHUP) gets SIGKILL;
+//! - takes no option before the host but `-p <port>` and `-l <user>`.
 //!
 //! Its stderr is kept only as a tail for an explicit Details view and is never logged
-//! (SEC-S2-20); [`MasterExit`] is read from the exit code and ssh's own local lines.
+//! (SEC-S2-20); [`MasterExit`] is read from the exit code and ssh's own local lines, never from
+//! text the server chose.
 
 use std::ffi::OsString;
 use std::io;
@@ -32,8 +35,10 @@ use std::time::{Duration, Instant};
 use rustix::process::Signal;
 
 use super::argv::{self, ASKPASS_ENV, SshEndpoint, forbidden_word};
-use super::control::{CONTROL_TIMEOUT, ControlMaster};
-use super::process::{self, Proc};
+use super::control::{
+    CONTROL_TIMEOUT, ConfigReadError, ControlMaster, UserConfig, parse_config, read_config,
+};
+use super::process::{self, Proc, RunFail};
 
 /// The oldest OpenSSH the master runs with.
 pub const MIN_VERSION: SshVersion = SshVersion { major: 8, minor: 4 };
@@ -74,16 +79,19 @@ pub fn parse_version(out: &[u8]) -> Option<SshVersion> {
 }
 
 /// Runs `ssh -V` (it prints to stderr only) and refuses an OpenSSH older than [`MIN_VERSION`]
-/// or one whose version cannot be read.
-pub fn ssh_version(ep: &SshEndpoint) -> Result<SshVersion, MasterError> {
+/// or one whose version cannot be read; gives up at `cancel`.
+pub fn ssh_version(ep: &SshEndpoint, cancel: &AtomicBool) -> Result<SshVersion, MasterError> {
     let out = process::run(
         ep.command(&["-V".into()]),
         None,
         CONTROL_TIMEOUT,
-        &AtomicBool::new(false),
+        cancel,
         &|_| {},
     )
-    .map_err(|_| MasterError::NoSsh)?;
+    .map_err(|f| match f {
+        RunFail::Cancelled => MasterError::Cancelled,
+        RunFail::Spawn | RunFail::Timeout => MasterError::NoSsh,
+    })?;
     let found = (out.code == Some(0))
         .then(|| parse_version(&out.stderr))
         .flatten();
@@ -133,14 +141,18 @@ pub struct MasterConfig {
     pub host_key: HostKeyCheck,
     /// `userknownhostsfile` as ssh prints it (`/dev/null` when the config keeps no host keys).
     pub known_hosts: Vec<PathBuf>,
+    /// `controlpath` and `forwardagent` from the same read, so a connect runs `ssh -G` once.
+    pub user: UserConfig,
 }
 
-/// Reads `stricthostkeychecking` and `userknownhostsfile` from `ssh -G` output.
+/// Reads `stricthostkeychecking`, `userknownhostsfile`, `controlpath` and `forwardagent` from
+/// `ssh -G` output.
 pub fn parse_master_config(out: &[u8]) -> MasterConfig {
     let text = String::from_utf8_lossy(out);
     let mut cfg = MasterConfig {
         host_key: HostKeyCheck::Ask,
         known_hosts: Vec::new(),
+        user: parse_config(out),
     };
     for line in text.lines() {
         let mut w = line.split_whitespace();
@@ -155,23 +167,14 @@ pub fn parse_master_config(out: &[u8]) -> MasterConfig {
     cfg
 }
 
-/// Runs `ssh -G -N <target>` (local only, no connection).
-pub fn master_config(ep: &SshEndpoint) -> Result<MasterConfig, MasterError> {
-    let out = process::run(
-        ep.command(&argv::config(ep)),
-        None,
-        CONTROL_TIMEOUT,
-        &AtomicBool::new(false),
-        &|_| {},
-    )
-    .map_err(|_| MasterError::NoSsh)?;
-    if out.code != Some(0) {
-        return Err(MasterError::Config {
-            code: out.code,
-            tail: crate::error::details(&out.stderr),
-        });
+/// Runs `ssh -G -N <target>` (local only, no connection); gives up at `cancel`.
+pub fn master_config(ep: &SshEndpoint, cancel: &AtomicBool) -> Result<MasterConfig, MasterError> {
+    match read_config(ep, cancel) {
+        Ok(out) => Ok(parse_master_config(&out)),
+        Err(ConfigReadError::NoSsh) => Err(MasterError::NoSsh),
+        Err(ConfigReadError::Cancelled) => Err(MasterError::Cancelled),
+        Err(ConfigReadError::Failed { code, tail }) => Err(MasterError::Config { code, tail }),
     }
-    Ok(parse_master_config(&out.stdout))
 }
 
 /// How the master logs in.
@@ -216,7 +219,8 @@ impl std::fmt::Debug for MasterSpec {
 /// option the first one wins, so vr-ide's words come before the target words.
 ///
 /// Refused: a control master that is not vr-ide's own, no target, a host word that starts with
-/// `-`, a forbidden word among the target words, a key path that is not absolute.
+/// `-`, any word before the host other than `-p <port>` and `-l <user>` pairs, a key path that
+/// is not absolute.
 pub fn master_argv(
     cm: &ControlMaster,
     ep: &SshEndpoint,
@@ -232,7 +236,7 @@ pub fn master_argv(
     if host.is_empty() || host.as_encoded_bytes().starts_with(b"-") {
         return Err(MasterError::BadWord("the host word starts with -"));
     }
-    if forbidden_word(rest, false).is_some() {
+    if !port_user_pairs(rest) {
         return Err(MasterError::BadWord("a target word is not allowed"));
     }
     let mut v = Vec::new();
@@ -276,13 +280,33 @@ pub fn master_argv(
     Ok(v)
 }
 
+/// The words before the host are only `-p <1..65535>` and `-l <user>` pairs, the user not
+/// empty and not starting with `-` (an allow list: any other option could move the socket,
+/// the config, the log or the login).
+fn port_user_pairs(words: &[OsString]) -> bool {
+    words.chunks(2).all(|pair| match pair {
+        [flag, value] if flag == "-p" => value
+            .to_str()
+            .filter(|v| !v.is_empty() && v.len() <= 5 && v.bytes().all(|b| b.is_ascii_digit()))
+            .and_then(|v| v.parse::<u32>().ok())
+            .is_some_and(|p| (1..=65535).contains(&p)),
+        [flag, value] if flag == "-l" => {
+            let v = value.as_encoded_bytes();
+            !v.is_empty() && !v.starts_with(b"-")
+        }
+        _ => false,
+    })
+}
+
 /// Why a master ended before its socket answered. Only an exit code of 255 is read further, and
-/// only from ssh's own local lines; anything not recognised is `Other`.
+/// the host key classes only from ssh's own local lines ([`classify_exit`]); anything not
+/// recognised is `Other`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MasterExit {
-    /// `REMOTE HOST IDENTIFICATION HAS CHANGED`: blocking, there is no way to accept it.
+    /// ssh's `REMOTE HOST IDENTIFICATION HAS CHANGED` warning, then its refusal: blocking, there
+    /// is no way to accept it.
     HostKeyChanged,
-    /// `Host key verification failed.` without the changed-key marker: an unknown key was
+    /// `Host key verification failed.` without the changed-key warning: an unknown key was
     /// refused (the askpass answer was no, or `StrictHostKeyChecking=yes`).
     HostKeyFailed,
     /// `Permission denied (…)` or too many authentication failures.
@@ -298,7 +322,26 @@ pub enum MasterExit {
     Other(Option<i32>),
 }
 
+/// The start of ssh's own changed-key warning line.
+const CHANGED_KEY_LINE: &str = "@    WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!";
+/// ssh's own line when it refuses a host key.
+const HOST_KEY_FAILED_LINE: &str = "Host key verification failed.";
+/// Words with which ssh introduces text the server chose: a disconnect reason, the server's
+/// method list, its algorithm offer. That text may hold newlines, so a line holding one of these
+/// and every line after it may be the server's.
+const SERVER_TEXT: [&str; 4] = [
+    "Received disconnect from ",
+    "Disconnected from ",
+    "Permission denied (",
+    "Their offer: ",
+];
+
 /// Reads why a master ended from its exit code and the tail of its stderr.
+///
+/// The host key classes (SEC-S2-18) are read only from ssh's own lines: those before the first
+/// line that holds [`SERVER_TEXT`], and none at all from a tail cut at its start (it may have
+/// lost that line). `HostKeyChanged` needs ssh's warning line followed by its refusal line. A
+/// refused login may still be read from server text: a wrong match there only stops automation.
 pub fn classify_exit(code: Option<i32>, tail: &[u8]) -> MasterExit {
     if code != Some(255) {
         return MasterExit::Other(code);
@@ -306,10 +349,23 @@ pub fn classify_exit(code: Option<i32>, tail: &[u8]) -> MasterExit {
     let text = String::from_utf8_lossy(tail);
     let lines: Vec<&str> = text.lines().map(|l| l.trim_end_matches('\r')).collect();
     let has = |needle: &str| lines.iter().any(|l| l.contains(needle));
-    if has("REMOTE HOST IDENTIFICATION HAS CHANGED") {
-        MasterExit::HostKeyChanged
-    } else if lines.contains(&"Host key verification failed.") {
-        MasterExit::HostKeyFailed
+    let own_end = if tail.len() >= super::process::STDERR_TAIL {
+        0
+    } else {
+        lines
+            .iter()
+            .position(|l| SERVER_TEXT.iter().any(|s| l.contains(s)))
+            .unwrap_or(lines.len())
+    };
+    let own = lines.get(..own_end).unwrap_or_default();
+    let refused = own.iter().position(|l| *l == HOST_KEY_FAILED_LINE);
+    if let Some(at) = refused {
+        let before = own.get(..at).unwrap_or_default();
+        if before.iter().any(|l| l.starts_with(CHANGED_KEY_LINE)) {
+            MasterExit::HostKeyChanged
+        } else {
+            MasterExit::HostKeyFailed
+        }
     } else if lines
         .iter()
         .any(|l| l.starts_with("Permission denied (") || l.contains(": Permission denied ("))
@@ -353,6 +409,8 @@ pub enum MasterError {
     Running,
     #[error("the ssh master could not be started")]
     Spawn,
+    #[error("the ssh master start was cancelled")]
+    Cancelled,
 }
 
 fn found_text(v: &Option<String>) -> String {
@@ -377,6 +435,7 @@ impl std::fmt::Debug for MasterError {
             Self::BadWord(why) => f.debug_tuple("BadWord").field(why).finish(),
             Self::Running => f.write_str("Running"),
             Self::Spawn => f.write_str("Spawn"),
+            Self::Cancelled => f.write_str("Cancelled"),
         }
     }
 }
@@ -419,11 +478,13 @@ fn spawn_on_spawner(cmd: Command) -> io::Result<Proc> {
 /// Starts the headless master: `ssh -V` (refused below [`MIN_VERSION`]), `ssh -G -N` for the
 /// host key word, then the [`master_argv`] child with `spec.env` on the spawner thread. A socket
 /// a dead master left at vr-ide's path is removed first; a live one is refused. Returns at once;
-/// [`Master::wait_up`] waits for the login.
+/// [`Master::wait_up`] waits for the login. Each of those runs gives up at `cancel`
+/// (`Cancelled`), and nothing is started once it is set.
 pub fn spawn_master(
     ep: &SshEndpoint,
     cm: &ControlMaster,
     spec: &MasterSpec,
+    cancel: &AtomicBool,
 ) -> Result<Master, MasterError> {
     if spec
         .env
@@ -434,10 +495,18 @@ pub fn spawn_master(
             "an environment variable is not allowed",
         ));
     }
-    let version = ssh_version(ep)?;
-    let config = master_config(ep)?;
+    let cancelled = || cancel.load(Ordering::Relaxed);
+    if cancelled() {
+        return Err(MasterError::Cancelled);
+    }
+    let version = ssh_version(ep, cancel)?;
+    let config = master_config(ep, cancel)?;
     let words = master_argv(cm, ep, spec, version, config.host_key)?;
-    if cm.check(ep) {
+    let running = cm.running_pid(ep, cancel).is_some();
+    if cancelled() {
+        return Err(MasterError::Cancelled);
+    }
+    if running {
         return Err(MasterError::Running);
     }
     cm.remove_stale_socket();

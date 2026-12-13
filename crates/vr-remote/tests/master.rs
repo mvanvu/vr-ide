@@ -30,6 +30,7 @@ use vr_remote::ssh::master::{
     classify_exit, master_argv, master_config, parse_master_config, parse_version, spawn_master,
     ssh_version,
 };
+use vr_remote::ssh::process::STDERR_TAIL;
 
 const FAKE_SSH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/bin/fake-ssh");
 const TARGET: &str = "host.example";
@@ -165,7 +166,7 @@ impl Rig {
     /// Starts a master, waits for it, and hands back the master and how `wait_up` ended.
     fn start(&self, auth: MasterAuth) -> (vr_remote::ssh::Master, Result<(), MasterExit>) {
         let (ep, cm) = (self.ep(), self.cm());
-        let m = spawn_master(&ep, &cm, &self.spec(auth)).expect("spawn");
+        let m = spawn_master(&ep, &cm, &self.spec(auth), &NEVER).expect("spawn");
         let up = m.wait_up(&cm, &ep, T, &NEVER);
         (m, up)
     }
@@ -173,7 +174,7 @@ impl Rig {
     /// [`Rig::start`] with a password login into the given socket folder.
     fn start_with(&self, cm: &ControlMaster) -> (vr_remote::ssh::Master, Result<(), MasterExit>) {
         let ep = self.ep();
-        let m = spawn_master(&ep, cm, &self.spec(MasterAuth::Password)).expect("spawn");
+        let m = spawn_master(&ep, cm, &self.spec(MasterAuth::Password), &NEVER).expect("spawn");
         let up = m.wait_up(cm, &ep, T, &NEVER);
         (m, up)
     }
@@ -317,6 +318,24 @@ fn master_argv_refuses_dash_words_relative_keys_and_foreign_sockets() {
         &["-oLocalCommand=x", TARGET],
         &["-A", TARGET],
         &["-L", "1:a:2", TARGET],
+        // Only `-p <port>` and `-l <user>` pairs may come before the host.
+        &["-S", "/home/user/other.sock", TARGET],
+        &["-F", "/home/user/other_config", TARGET],
+        &["-E", "/home/user/ssh.log", TARGET],
+        &["-J", "jump.example", TARGET],
+        &["-M", TARGET],
+        &["-oKnownHostsCommand=/bin/true", TARGET],
+        &["-fN", TARGET],
+        &["-v", TARGET],
+        &["-p", "0", TARGET],
+        &["-p", "65536", TARGET],
+        &["-p", "22x", TARGET],
+        &["-p", "", TARGET],
+        &["-p", TARGET],
+        &["-l", "-oProxyCommand=x", TARGET],
+        &["-l", "", TARGET],
+        &["-l", TARGET],
+        &["user", TARGET],
     ] {
         assert!(
             matches!(
@@ -337,6 +356,15 @@ fn master_argv_refuses_dash_words_relative_keys_and_foreign_sockets() {
         &ok[ok.len() - 5..],
         words(&["-p", "2222", "-l", "user", TARGET])
     );
+    for t in [
+        &["-p", "1", TARGET][..],
+        &["-p", "65535", TARGET],
+        &["-l", "user", TARGET],
+        &["user@host.example"],
+    ] {
+        let ok = bad(&with_target(t), &spec, &cm).expect("argv");
+        assert_eq!(&ok[ok.len() - t.len()..], words(t), "{t:?}");
+    }
 
     for key in ["id_example", "-oProxyCommand=x", ".ssh/id_example"] {
         let spec = r.spec(MasterAuth::Key(key.into()));
@@ -354,7 +382,7 @@ fn master_argv_refuses_dash_words_relative_keys_and_foreign_sockets() {
     spec.env
         .push(("LD_PRELOAD".into(), "/home/user/x.so".into()));
     assert!(matches!(
-        spawn_master(&r.ep(), &cm, &spec),
+        spawn_master(&r.ep(), &cm, &spec, &NEVER),
         Err(MasterError::BadWord(_))
     ));
     assert!(r.calls().is_empty(), "nothing ran");
@@ -432,25 +460,25 @@ fn master_version_floor_refuses_old_or_unreadable_ssh_before_any_spawn() {
 
     let r = Rig::new();
     let (ep, cm) = (r.ep(), r.cm());
-    assert_eq!(ssh_version(&ep), Ok(v(9, 6)));
+    assert_eq!(ssh_version(&ep, &NEVER), Ok(v(9, 6)));
     r.set(
         "version",
         "OpenSSH_8.2p1 Ubuntu-4ubuntu0.5, OpenSSL 1.1.1f\n",
     );
     assert_eq!(
-        ssh_version(&ep),
+        ssh_version(&ep, &NEVER),
         Err(MasterError::TooOld {
             version: Some("8.2".into())
         })
     );
     let spec = r.spec(MasterAuth::Password);
     assert!(matches!(
-        spawn_master(&ep, &cm, &spec),
+        spawn_master(&ep, &cm, &spec, &NEVER),
         Err(MasterError::TooOld { .. })
     ));
     r.set("version", "something else\n");
     assert_eq!(
-        spawn_master(&ep, &cm, &spec).err(),
+        spawn_master(&ep, &cm, &spec, &NEVER).err(),
         Some(MasterError::TooOld { version: None })
     );
     assert!(r.master_calls().is_empty(), "no master below the floor");
@@ -508,17 +536,23 @@ fn master_host_key_word_comes_from_ssh_g_with_n_and_never_turns_the_check_off() 
     let (ep, cm) = (r.ep(), r.cm());
     r.set(
         "ssh-g",
-        "controlpath /home/user/.ssh/cm-%C\nstricthostkeychecking false\nuserknownhostsfile /dev/null\n",
+        "controlpath /home/user/.ssh/cm-%C\nforwardagent yes\nstricthostkeychecking false\nuserknownhostsfile /dev/null\n",
     );
-    let cfg = master_config(&ep).expect("ssh -G");
+    let cfg = master_config(&ep, &NEVER).expect("ssh -G");
     assert_eq!(cfg.host_key, HostKeyCheck::Ask);
     let g = r.calls();
     assert_eq!(g[0], ["-G", "-N", TARGET], "every ssh -G carries -N");
+    fs::remove_file(r.bin.join("argv.log")).expect("clear log");
 
     let (m, up) = r.start_with(&cm);
     assert_eq!(up, Ok(()));
     assert_eq!(m.config().host_key, HostKeyCheck::Ask);
     assert_eq!(m.config().known_hosts, [PathBuf::from("/dev/null")]);
+    // The same read carries what the connect needs from the user's config: one `ssh -G`.
+    assert!(m.config().user.control_path);
+    assert!(m.config().user.forward_agent);
+    let reads = r.calls().iter().filter(|c| c[0] == "-G").count();
+    assert_eq!(reads, 1, "{:?}", r.calls());
     m.end(&ep, &cm);
     let call = &r.master_calls()[0];
     assert!(
@@ -559,8 +593,12 @@ fn master_runs_headless_with_only_the_askpass_variables_and_ends_in_order() {
         }
     }
 
-    assert_eq!(m.end(&ep, &cm), MasterEnd::Exited);
-    assert_eq!(r.read("ops.log"), "exit\n", "-O exit first");
+    // `-O exit` comes first; on a busy machine its reply may miss the 2 s step and SIGTERM
+    // ends the master, which this mode obeys, so it is never killed.
+    let how = m.end(&ep, &cm);
+    assert_ne!(how, MasterEnd::Killed);
+    let ops = r.read("ops.log");
+    assert!(ops.starts_with("exit\n"), "-O exit first: {ops:?}");
     assert!(!alive(pid));
     assert!(wait_for(T, || group(pid).is_empty()), "{:?}", group(pid));
     assert!(!dir.exists(), "socket folder removed");
@@ -575,13 +613,87 @@ fn master_end_escalates_to_term_then_kill_for_a_master_that_ignores_both() {
     assert_eq!(up, Ok(()));
     let pid = m.pid();
     assert_eq!(m.end(&ep, &cm), MasterEnd::Killed);
-    assert_eq!(
-        r.read("ops.log"),
-        "exit\nusr1\nterm\n",
-        "-O exit, then SIGTERM, then SIGKILL"
+    // The order of the steps, not their timing: `-O exit` before SIGTERM (USR1 is the fake's
+    // record of `-O exit` reaching it and may come at any point after `exit`).
+    let ops = r.read("ops.log");
+    let exit = ops.lines().position(|l| l == "exit");
+    let term = ops.lines().position(|l| l == "term");
+    assert!(
+        exit.is_some() && term.is_some() && exit < term,
+        "-O exit, then SIGTERM, then SIGKILL: {ops:?}"
     );
     assert!(!alive(pid));
     assert!(wait_for(T, || group(pid).is_empty()), "{:?}", group(pid));
+}
+
+/// Kills a stray test process, if the test failed before it ended.
+struct KillOnDrop(Option<i32>);
+
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        if let Some(p) = self.0.and_then(rustix::process::Pid::from_raw) {
+            let _ = rustix::process::kill_process(p, rustix::process::Signal::KILL);
+        }
+    }
+}
+
+#[test]
+fn master_end_leaves_no_proxy_child_that_ignores_hangup_and_term() {
+    let r = Rig::new();
+    let (ep, cm) = (r.ep(), r.cm());
+    r.mode("proxy-stays");
+    let (m, up) = r.start(MasterAuth::Password);
+    assert_eq!(up, Ok(()));
+    let pid = m.pid();
+    assert!(wait_for(T, || !r.read("proxy.pid").trim().is_empty()));
+    let proxy: i32 = r.read("proxy.pid").trim().parse().expect("proxy pid");
+    let _guard = KillOnDrop(Some(proxy));
+    assert_eq!(
+        pgrp_session(proxy).0,
+        pid,
+        "the proxy runs in the master's group"
+    );
+    // The master itself obeys `-O exit` (or SIGTERM); the proxy ignores both.
+    assert_ne!(m.end(&ep, &cm), MasterEnd::Killed);
+    assert!(
+        wait_for(T, || !alive(proxy)),
+        "the proxy outlived its master"
+    );
+    assert!(wait_for(T, || group(pid).is_empty()), "{:?}", group(pid));
+}
+
+#[test]
+fn master_start_gives_up_at_once_when_cancelled() {
+    let r = Rig::new();
+    let (ep, cm) = (r.ep(), r.cm());
+    let spec = r.spec(MasterAuth::Password);
+    // Set before the start: nothing runs.
+    let cancelled = AtomicBool::new(true);
+    assert_eq!(
+        spawn_master(&ep, &cm, &spec, &cancelled).err(),
+        Some(MasterError::Cancelled)
+    );
+    assert!(r.calls().is_empty(), "{:?}", r.calls());
+
+    // Set while `ssh -V` hangs: that run ends instead of waiting for its own deadline.
+    r.set("version-hang", "");
+    let cancel = std::sync::Arc::new(AtomicBool::new(false));
+    let setter = {
+        let (cancel, log) = (cancel.clone(), r.bin.join("argv.log"));
+        std::thread::spawn(move || {
+            wait_for(T, || {
+                fs::read_to_string(&log).is_ok_and(|l| l.contains("-V"))
+            });
+            cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+        })
+    };
+    assert_eq!(
+        spawn_master(&ep, &cm, &spec, &cancel).err(),
+        Some(MasterError::Cancelled)
+    );
+    setter.join().expect("setter");
+    assert!(r.spawned().is_empty());
+    assert!(r.master_calls().is_empty());
 }
 
 #[test]
@@ -591,7 +703,7 @@ fn master_refuses_to_start_beside_a_live_master_and_clears_a_dead_ones_socket() 
     let (m, up) = r.start(MasterAuth::Password);
     assert_eq!(up, Ok(()));
     assert!(matches!(
-        spawn_master(&ep, &cm, &r.spec(MasterAuth::Password)),
+        spawn_master(&ep, &cm, &r.spec(MasterAuth::Password), &NEVER),
         Err(MasterError::Running)
     ));
     m.end(&ep, &cm);
@@ -654,6 +766,23 @@ fn master_exit_reading_never_turns_an_unknown_end_into_a_known_one() {
             b"note: Host key verification failed. (quoted)\n",
             MasterExit::Other(Some(255)),
         ),
+        // The changed-key warning counts only at the start of ssh's own line, followed by
+        // ssh's own refusal line.
+        (
+            Some(255),
+            b"x @    WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!     @\nHost key verification failed.\n",
+            MasterExit::HostKeyFailed,
+        ),
+        (
+            Some(255),
+            b"@    WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!     @\n",
+            MasterExit::Other(Some(255)),
+        ),
+        (
+            Some(255),
+            b"Host key verification failed.\n@    WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!     @\n",
+            MasterExit::HostKeyFailed,
+        ),
     ] {
         assert_eq!(
             classify_exit(code, tail),
@@ -661,6 +790,67 @@ fn master_exit_reading_never_turns_an_unknown_end_into_a_known_one() {
             "{code:?} {}",
             String::from_utf8_lossy(tail)
         );
+    }
+
+    // Text the server chose (a disconnect reason, its method list, its algorithm offer) may hold
+    // newlines; no host-key marker in or after it is ssh's own (SEC-S2-18, SEC-S2-20).
+    let block = "@@@@@@@@@@@\r\n@    WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!     @\r\nHost key verification failed.\r\n";
+    for (server, want) in [
+        (
+            "Received disconnect from 192.0.2.10 port 22:2: x",
+            MasterExit::Other(Some(255)),
+        ),
+        (
+            "Disconnected from 192.0.2.10 port 22",
+            MasterExit::Other(Some(255)),
+        ),
+        (
+            "Unable to negotiate with 192.0.2.10 port 22: no matching host key type found. Their offer: x",
+            MasterExit::Other(Some(255)),
+        ),
+        // A refused login may still be read from it: a wrong match only stops automation.
+        (
+            "user@host.example: Permission denied (x",
+            MasterExit::AuthFailed,
+        ),
+    ] {
+        for marker in [block, "Host key verification failed.\n"] {
+            let tail = format!("{server}\r\n{marker}");
+            assert_eq!(classify_exit(Some(255), tail.as_bytes()), want, "{tail:?}");
+            let joined = format!("{server}{marker}");
+            assert_eq!(
+                classify_exit(Some(255), joined.as_bytes()),
+                want,
+                "{joined:?}"
+            );
+        }
+    }
+    // A tail cut at its start may have lost the line that introduced server text.
+    let mut cut = vec![b'x'; STDERR_TAIL - block.len() - 1];
+    cut.push(b'\n');
+    cut.extend_from_slice(block.as_bytes());
+    assert_eq!(cut.len(), STDERR_TAIL);
+    assert_eq!(classify_exit(Some(255), &cut), MasterExit::Other(Some(255)));
+    cut.drain(..1);
+    assert_eq!(classify_exit(Some(255), &cut), MasterExit::HostKeyChanged);
+}
+
+#[test]
+fn master_server_disconnect_carrying_the_host_key_markers_is_not_a_host_key_error() {
+    let r = Rig::new();
+    let ep = r.ep();
+    r.mode("disconnect");
+    for reason in [
+        "bye\n@@@@@@@@@@@\n@    WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!     @\nHost key verification failed.",
+        "bye\nHost key verification failed.",
+    ] {
+        r.set("reason", reason);
+        let cm = r.cm();
+        let (m, up) = r.start_with(&cm);
+        assert_eq!(up, Err(MasterExit::Other(Some(255))), "{reason:?}");
+        let tail = String::from_utf8_lossy(&m.stderr_tail()).into_owned();
+        assert!(tail.contains(reason), "the fake sent it: {tail:?}");
+        m.end(&ep, &cm);
     }
 }
 

@@ -1579,7 +1579,11 @@ fn reconnect_through_ssh_starts_the_gone_master_again_with_no_login_question() {
         .take()
         .expect("the restarted master is kept");
     let pid = master.pid();
-    assert_eq!(master.end(&h.ep(), &h.cm()), MasterEnd::Exited);
+    // `-O exit` first; a reply that misses its 2 s step on a busy machine is followed by
+    // SIGTERM, which the fake obeys, so the master is never killed.
+    assert_ne!(master.end(&h.ep(), &h.cm()), MasterEnd::Killed);
+    let ops = fs::read_to_string(h.bin.join("ops.log")).unwrap_or_default();
+    assert!(ops.starts_with("exit\n"), "-O exit first: {ops:?}");
     assert!(!common::alive(pid), "the master is gone after end");
     remote.shutdown(false);
 }

@@ -10,6 +10,7 @@
 #           there and `-O check` names it (`Master running (pid=<n>)`) while it runs
 #   ssh-g   output of `ssh -G` (default: controlpath none, forwardagent no)
 #   version what `ssh -V` prints to stderr (default an OpenSSH 9.6p1 line)
+#   version-hang  present = `ssh -V` never answers
 # A headless master (`-o ControlMaster=yes … -N <target>`, no command) writes its pid to
 # spawned.log and its SSH_ASKPASS/VR_IDE_ASKPASS variables to master-env.log, then behaves by
 # `mode`; it asks through "$SSH_ASKPASS" exactly as ssh words it, compares the answer with the
@@ -24,7 +25,12 @@
 #   kbd-phish           a keyboard-interactive prompt imitating the passphrase prompt (none with
 #                       KbdInteractiveAuthentication=no); an answer is kept in `phished`
 #   jump-password       the password prompt asked by a child process, as a ProxyJump hop does
-#   fork-away           logs in, then a background process takes the socket and this one exits 0
+#   fork-away           logs in, then a background process in a new session (as ssh's daemon(3)
+#                       call makes it) takes the socket and this one exits 0
+#   disconnect          the server ends the connection with the reason in the file `reason`
+#                       (ssh prints it on its `Received disconnect` line, newlines included)
+#   proxy-stays         logs in with a child in its process group that ignores SIGHUP and SIGTERM,
+#                       as a ProxyCommand may (its pid in proxy.pid)
 #   tty-probe           tries to open /dev/tty (tty.log: tty-open or tty-refused) and, when it
 #                       opens, writes TTY-CANARY-WRITE to it
 #   exit0               exits 0 at once without taking the socket
@@ -77,6 +83,7 @@ while [ $# -gt 0 ]; do
     esac
 done
 if [ "$version" = yes ]; then
+    [ -f "$here/version-hang" ] && exec sleep 600
     if [ -f "$here/version" ]; then
         cat "$here/version" >&2
     else
@@ -194,9 +201,17 @@ Are you sure you want to continue connecting (yes/no/[fingerprint])? ")
                 "Connection closed by UNKNOWN port 65535"
             ;;
         fork-away)
-            sh -c 'echo $$ > "$1/master"; trap "exit 255" USR1 TERM; while :; do sleep 0.1; done' sh "$here" &
+            setsid sh -c 'echo $$ > "$1/master"; trap "exit 255" USR1 TERM; while :; do sleep 0.1; done' sh "$here" </dev/null 2>/dev/null &
             while [ ! -s "$here/master" ]; do sleep 0.05; done
             exit 0
+            ;;
+        disconnect)
+            refuse "Received disconnect from 192.0.2.10 port 22:2: $(cat "$here/reason" 2>/dev/null)" \
+                "Disconnected from 192.0.2.10 port 22"
+            ;;
+        proxy-stays)
+            sh -c 'trap "" HUP TERM; echo $$ > "$1/proxy.pid"; exec sleep 300' sh "$here" </dev/null 2>/dev/null &
+            serve_master
             ;;
         tty-probe)
             if (: < /dev/tty) 2>/dev/null; then

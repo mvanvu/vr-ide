@@ -57,23 +57,53 @@ pub fn parse_config(out: &[u8]) -> UserConfig {
     cfg
 }
 
-/// Runs `ssh -G <target>` (local only, no connection).
-pub fn user_config(ep: &SshEndpoint) -> Result<UserConfig, ConnectError> {
+/// Why `ssh -G` gave no configuration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ConfigReadError {
+    /// ssh could not be run, or did not answer within [`CONTROL_TIMEOUT`].
+    NoSsh,
+    Cancelled,
+    /// ssh refused; `tail` is its sanitized stderr for Details.
+    Failed {
+        code: Option<i32>,
+        tail: String,
+    },
+}
+
+/// Runs `ssh -G -N <target>` (local only, no connection) and returns what it printed. The one
+/// `ssh -G` run of vr-remote: [`user_config`] and the headless master's read share it.
+pub(crate) fn read_config(
+    ep: &SshEndpoint,
+    cancel: &AtomicBool,
+) -> Result<Vec<u8>, ConfigReadError> {
     let out = process::run(
         ep.command(&argv::config(ep)),
         None,
         CONTROL_TIMEOUT,
-        &AtomicBool::new(false),
+        cancel,
         &|_| {},
     )
-    .map_err(|_| ConnectError::NoSsh)?;
+    .map_err(|f| match f {
+        process::RunFail::Cancelled => ConfigReadError::Cancelled,
+        process::RunFail::Spawn | process::RunFail::Timeout => ConfigReadError::NoSsh,
+    })?;
     if out.code != Some(0) {
-        return Err(ConnectError::Ssh {
+        return Err(ConfigReadError::Failed {
             code: out.code,
             tail: crate::error::details(&out.stderr),
         });
     }
-    Ok(parse_config(&out.stdout))
+    Ok(out.stdout)
+}
+
+/// Runs `ssh -G -N <target>` (local only, no connection).
+pub fn user_config(ep: &SshEndpoint) -> Result<UserConfig, ConnectError> {
+    match read_config(ep, &AtomicBool::new(false)) {
+        Ok(out) => Ok(parse_config(&out)),
+        Err(ConfigReadError::NoSsh) => Err(ConnectError::NoSsh),
+        Err(ConfigReadError::Cancelled) => Err(ConnectError::Cancelled),
+        Err(ConfigReadError::Failed { code, tail }) => Err(ConnectError::Ssh { code, tail }),
+    }
 }
 
 fn local_err(dir: &Path, why: &'static str) -> ConnectError {

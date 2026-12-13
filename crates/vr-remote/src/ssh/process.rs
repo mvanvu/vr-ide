@@ -46,6 +46,8 @@ enum Life {
 
 struct Shared {
     pid: Pid,
+    /// SIGKILL to the whole process group once the child exited, before it is reaped.
+    kill_group_at_exit: bool,
     life: Mutex<Life>,
     cv: Condvar,
     tail: Mutex<Tail>,
@@ -107,7 +109,7 @@ pub fn spawn(mut cmd: Command) -> io::Result<Proc> {
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    start(cmd)
+    start(cmd, false)
 }
 
 /// Starts `cmd` as the leader of a new session, which is also its own process group: it has no
@@ -115,7 +117,9 @@ pub fn spawn(mut cmd: Command) -> io::Result<Proc> {
 /// is discarded, stderr is drained into the tail. The child gets SIGTERM when the thread that
 /// called this ends (`PR_SET_PDEATHSIG` follows the forking thread), so call it from a thread
 /// that lives as long as the process (see `ssh::master`); a parent already gone at that point
-/// makes the start fail.
+/// makes the start fail. When the child exits, whatever is left in its process group (a
+/// `ProxyCommand` that ignores SIGHUP and SIGTERM) gets SIGKILL while the exited leader still
+/// holds the group id.
 pub fn spawn_session(mut cmd: Command) -> io::Result<Proc> {
     use std::os::unix::process::CommandExt;
     let parent = rustix::process::getpid();
@@ -137,10 +141,10 @@ pub fn spawn_session(mut cmd: Command) -> io::Result<Proc> {
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
-    start(cmd)
+    start(cmd, true)
 }
 
-fn start(mut cmd: Command) -> io::Result<Proc> {
+fn start(mut cmd: Command, kill_group_at_exit: bool) -> io::Result<Proc> {
     let mut child = cmd.spawn()?;
     let pid = Pid::from_child(&child);
     let stdin = child.stdin.take();
@@ -148,6 +152,7 @@ fn start(mut cmd: Command) -> io::Result<Proc> {
     let stderr = child.stderr.take();
     let sh = Arc::new(Shared {
         pid,
+        kill_group_at_exit,
         life: Mutex::new(Life::Running),
         cv: Condvar::new(),
         tail: Mutex::new(Tail {
@@ -187,10 +192,20 @@ fn start(mut cmd: Command) -> io::Result<Proc> {
 }
 
 fn reap(sh: &Shared, mut child: Child) {
-    while let Err(rustix::io::Errno::INTR) = waitid(
-        WaitId::Pid(sh.pid),
-        WaitIdOptions::EXITED | WaitIdOptions::NOWAIT,
-    ) {}
+    let exited = loop {
+        match waitid(
+            WaitId::Pid(sh.pid),
+            WaitIdOptions::EXITED | WaitIdOptions::NOWAIT,
+        ) {
+            Err(rustix::io::Errno::INTR) => {}
+            r => break r.is_ok(),
+        }
+    };
+    if exited && sh.kill_group_at_exit {
+        // The exited leader is not reaped yet, so its pid still names this group and no other
+        // process. ESRCH: nothing was left.
+        let _ = kill_process_group(sh.pid, Signal::KILL);
+    }
     let mut life = lock(&sh.life);
     let code = child.wait().ok().and_then(|s| s.code());
     *life = Life::Gone(code);
