@@ -1144,14 +1144,21 @@ struct Sweep<'a> {
     /// The guard of the mixed step running now ([`Sweep::mixed_window`]); `None` for any other
     /// window, and for a mixed step that acts on several places on purpose.
     step: RefCell<Option<StepGuard>>,
+    /// The folder in which the next step may start one local panel shell
+    /// ([`Sweep::panel_step`]); [`Sweep::step_in`] moves it to `panel_now` once the previous
+    /// step's leftovers are read.
+    panel_next: RefCell<Option<PathBuf>>,
+    /// The step running now may start one local panel shell in this folder; `true` once it did.
+    panel_now: RefCell<Option<(PathBuf, bool)>>,
 }
 
 /// What a guarded mixed step leaves alone besides what every step does: the folder of the
 /// place that is neither active nor the second SSH place (LOCAL's with the SSH place active,
 /// the first server's copy of the SSH folder with LOCAL active), compared with how it was when
 /// the window was made; its mark on the screen or in a notice; and with the SSH place active,
-/// every local program but ssh, curl and LOCAL's own background git
-/// ([`Sweep::ssh_step_may_start`]).
+/// every local program but ssh, curl, LOCAL's own background git
+/// ([`Sweep::ssh_step_may_start`]) and the panel shell of a `Local` command in LOCAL's folder
+/// ([`Sweep::panel_step`]).
 struct StepGuard {
     active: Active,
     dir: PathBuf,
@@ -1340,6 +1347,8 @@ impl<'a> Sweep<'a> {
             pristine_server_local: Snapshot::new(),
             pristine_other: Snapshot::new(),
             step: RefCell::new(None),
+            panel_next: RefCell::new(None),
+            panel_now: RefCell::new(None),
         }
     }
 
@@ -1496,7 +1505,7 @@ impl<'a> Sweep<'a> {
         }
         let spawned = self.m.spawned();
         for (cwd, line) in spawned.iter().skip(self.spy_cursor.get()) {
-            if self.m.on_server(cwd) {
+            if self.m.on_server(cwd) || self.panel_shell(cwd, line, true) {
                 continue;
             }
             if self.mixed.is_some() {
@@ -1541,7 +1550,7 @@ impl<'a> Sweep<'a> {
                 continue;
             }
             let cwd = std::fs::read_link(format!("/proc/{pid}/cwd")).unwrap_or_default();
-            if self.m.on_server(&cwd) {
+            if self.m.on_server(&cwd) || self.panel_shell(&cwd, &argv, false) {
                 continue;
             }
             if self.mixed.is_some() {
@@ -1625,6 +1634,58 @@ impl<'a> Sweep<'a> {
         }
         let program = program_name(line);
         ALLOWED_PROGRAMS.contains(&program) || (program == "git" && cwd.starts_with(&x.local_real))
+    }
+
+    /// Whether the local program `line`, started in `cwd`, is the panel shell the step running
+    /// now may start ([`Sweep::panel_step`]): the account's `SHELL` without arguments, in the
+    /// step's panel folder exactly. A spy line (`spawned`) is taken once: a second shell is
+    /// reported; a child still running is that same shell.
+    fn panel_shell(&self, cwd: &Path, line: &str, spawned: bool) -> bool {
+        let mut now = self.panel_now.borrow_mut();
+        let Some((dir, started)) = now.as_mut() else {
+            return false;
+        };
+        let shell = std::env::var("SHELL").unwrap_or_default();
+        let ok = cwd == dir.as_path()
+            && !line.contains(' ')
+            && !shell.is_empty()
+            && program_name(line) == program_name(&shell)
+            && !(spawned && *started);
+        if ok && spawned {
+            *started = true;
+        }
+        ok
+    }
+
+    /// Where a panel terminal of this sweep's windows starts (A12, 02_ui-spec-ssh2.md: the
+    /// panel holds local terminals only): the first local workspace folder (the mixed window's
+    /// `L`), else the home folder (a remote window holds no local folder), links resolved as
+    /// the spy and `/proc` report a folder. In [`Layout::Home`] the home folder is the server
+    /// folder's path: a local shell there is LOCAL's own, which only the plain layout tells
+    /// apart from a server path taken as local.
+    fn panel_folder(&self) -> PathBuf {
+        match &self.mixed {
+            Some(x) => x.local_real.clone(),
+            None => {
+                let home = vr_ide::session::home_dir().expect("HOME is set");
+                home.canonicalize().unwrap_or(home)
+            }
+        }
+    }
+
+    /// [`Sweep::step_in`] for a step that runs a `Local` command (`terminal.new`,
+    /// `terminal.toggle`, A12): it may start one local panel shell, in
+    /// [`Sweep::panel_folder`] only ([`Sweep::panel_shell`]). Any other local program, a
+    /// second shell or a shell in another folder is reported as in every step.
+    fn panel_step(
+        &self,
+        what: &str,
+        expect_notice: Option<&NoticeRule>,
+        make: &dyn Fn() -> App,
+        act: &dyn Fn(&mut App),
+    ) -> Vec<String> {
+        *self.panel_next.borrow_mut() = Some(self.panel_folder());
+        self.step_in(what, expect_notice, make, act)
     }
 
     /// Mixed window: why the local program `line`, started in `cwd`, names the SSH place's
@@ -1789,8 +1850,12 @@ impl<'a> Sweep<'a> {
         // Before the previous step's leftovers are read: what an earlier remote window left
         // running gets its time to end first.
         let mut outlived = self.wait_left(what);
+        // The previous step's leftovers get no panel shell; this step gets the one
+        // [`Sweep::panel_step`] asked for.
+        *self.panel_now.borrow_mut() = None;
         let mut wrong = self.leftovers();
         wrong.append(&mut outlived);
+        *self.panel_now.borrow_mut() = self.panel_next.take().map(|dir| (dir, false));
         // Threads running before the window exists: every later one may be that window's.
         let before = threads();
         let made = catch_unwind(AssertUnwindSafe(make));
@@ -1914,6 +1979,7 @@ impl<'a> Sweep<'a> {
             std::thread::sleep(Duration::from_millis(20));
         }
         let last = self.last.borrow().clone();
+        *self.panel_now.borrow_mut() = None;
         self.alarms(&format!("after the last step ({last})"))
     }
 }
@@ -1930,14 +1996,22 @@ fn sweep_commands(sweep: &Sweep, path: &Path, tab: &Path, dir: &Path) -> Vec<Str
         let id = spec.name;
         let rule = place_table::command(id);
         let expect = move |app: &App| refusal(app, rule);
+        let step = |what: &str, act: &dyn Fn(&mut App)| {
+            let make = || sweep.window();
+            if matches!(rule, Where::Local) {
+                sweep.panel_step(what, Some(&expect), &make, act)
+            } else {
+                sweep.step_in(what, Some(&expect), &make, act)
+            }
+        };
         for args in [CmdArgs::None, CmdArgs::Path(path.to_path_buf())] {
             let what = format!("{id} {args:?}");
-            wrong.extend(sweep.step(&what, Some(&expect), &|app| {
+            wrong.extend(step(&what, &|app| {
                 app.run_command(id, args.clone());
             }));
         }
         let what = format!("{id} (tab {}, cursor on {})", tab.display(), dir.display());
-        wrong.extend(sweep.step(&what, Some(&expect), &|app| {
+        wrong.extend(step(&what, &|app| {
             open_tab(app, tab);
             select(app, dir);
             app.run_command(id, CmdArgs::None);
@@ -2051,15 +2125,22 @@ fn sweep_commands_mixed(sweep: &Sweep) -> Vec<String> {
                     refused.borrow_mut().extend(not_refused(app, rule, what));
                 }
             };
+            let step = |what: &str, act: &dyn Fn(&mut App)| {
+                if matches!(rule, Where::Local) {
+                    sweep.panel_step(what, expect, &make, act)
+                } else {
+                    sweep.step_in(what, expect, &make, act)
+                }
+            };
             for args in [CmdArgs::None, CmdArgs::Path(root.join("a.txt"))] {
                 let what = format!("{id} {args:?} [{name} active]");
-                wrong.extend(sweep.step_in(&what, expect, &make, &|app| {
+                wrong.extend(step(&what, &|app| {
                     app.run_command(id, args.clone());
                     check(app, &what);
                 }));
             }
             let what = format!("{id} [{name} active] (its tab a.txt, cursor on its src)");
-            wrong.extend(sweep.step_in(&what, expect, &make, &|app| {
+            wrong.extend(step(&what, &|app| {
                 let place = mixed_place(app, active);
                 open_on(app, place, &root.join("a.txt"));
                 select_at(app, place, &root.join("src"));
@@ -2261,8 +2342,9 @@ fn spawn_case(
 }
 
 /// AC-R17, SEC-R8: every registered command runs in the remote window holding the server
-/// folder; nothing local is read, written or started, and a `LocalOnly` command shows its
-/// notice.
+/// folder; nothing local is read, written or started but the one local panel shell a `Local`
+/// command may start in the home folder (A12, [`Sweep::panel_step`]), and a `LocalOnly`
+/// command shows its notice.
 #[test]
 fn remote_guard_sweep_every_registered_command() {
     let _g = serial();
@@ -2454,8 +2536,10 @@ fn remote_guard_explorer_actions_reach_the_server_only() {
     );
 }
 
-/// AC-R17, SEC-R8: a save and a save as write the server's copy; a terminal and `/run` start a
-/// server shell in the server folder. Nothing of it starts on this machine.
+/// AC-R17, SEC-R8: a save and a save as write the server's copy; the place's own terminal and
+/// `/run` start a server shell in the server folder. A new panel terminal is a local shell in
+/// the home folder (A12: the panel holds local terminals only), never on the server or in the
+/// server folder's local path; nothing else starts on this machine.
 #[test]
 fn remote_guard_save_and_terminal_start_reach_the_server() {
     let _g = serial();
@@ -2512,16 +2596,44 @@ fn remote_guard_save_and_terminal_start_reach_the_server() {
             notices(app)
         );
     };
-    wrong.extend(sweep.step("terminal start", None, &|app| {
-        app.run_command("terminal.new", CmdArgs::None);
-        started("terminal.new", "", app);
+    let home = sweep.panel_folder();
+    let hm = &home;
+    let window = || sweep.window();
+    wrong.extend(sweep.panel_step("terminal start", None, &window, &|app| {
+        started("the place's terminal", "", app);
         assert!(
-            !app.terminal.tabs.is_empty() && app.terminal.tabs.iter().all(|t| t.is_remote()),
-            "a server PTY: {:?}",
+            app.terminal.tabs.iter().any(|t| t.is_remote()),
+            "the place's server PTY: {:?}",
             notices(app)
         );
+        let before = app.terminal.tabs.len();
+        let from = mm.spawned().len();
+        app.run_command("terminal.new", CmdArgs::None);
+        let came = settle(app, ANSWER, |_| {
+            mm.spawned().iter().skip(from).any(|(cwd, _)| cwd == hm)
+        });
+        assert!(
+            came,
+            "a local shell started in {}: {:?} / {:?}",
+            hm.display(),
+            mm.spawned().get(from..),
+            notices(app)
+        );
+        assert_eq!(
+            app.terminal.tabs.len(),
+            before + 1,
+            "one terminal tab added"
+        );
+        assert!(
+            !app.terminal.tabs[before].is_remote(),
+            "the new panel terminal is a local PTY (A12)"
+        );
+        assert!(
+            app.terminal.tabs[..before].iter().all(|t| t.is_remote()),
+            "the place's server PTY stays the server's"
+        );
     }));
-    wrong.extend(sweep.step("terminal toggle", None, &|app| {
+    wrong.extend(sweep.panel_step("terminal toggle", None, &window, &|app| {
         app.run_command("terminal.toggle", CmdArgs::None);
         started("terminal.toggle", "", app);
     }));
@@ -2547,7 +2659,9 @@ fn remote_guard_save_and_terminal_start_reach_the_server() {
 /// AC-R17 variant: the server folder is the local `HOME`, so its `.config/vr-ide` and
 /// `.local/state/vr-ide` paths are vr-ide's own folders, where it writes its own state. Every
 /// command and slash command runs; the server's `notes.txt` in those folders is edited, saved
-/// and saved as through the window; the local files of the same paths stay as they were.
+/// and saved as through the window; the local files of the same paths stay as they were. A
+/// `Local` command's panel shell starts in the home folder here too (A12), which in this
+/// layout is the server folder's path ([`Sweep::panel_folder`]).
 /// Creating and deleting a file there from a section row is
 /// [`remote_guard_home_overlap_explorer_commands`].
 #[test]
@@ -2679,8 +2793,14 @@ fn session_case() {
         &|app| {
             open_tab(app, &r.join("a.txt"));
             expand(app, &r.join("src"));
-            app.run_command("terminal.new", CmdArgs::None);
-            assert!(settle(app, ANSWER, |a| !a.terminal.tabs.is_empty()));
+            // The window's server terminal is the place's own tab (the connect flow's);
+            // `terminal.new` adds a local panel terminal (A12), not a server one.
+            let server_tab = |a: &App| a.terminal.tabs.iter().any(|t| t.is_remote());
+            assert!(
+                settle(app, ANSWER, server_tab),
+                "the place's server terminal: {:?}",
+                notices(app)
+            );
             vr_ide::session::save_on_quit(app);
             let text = std::fs::read_to_string(&file).expect("session.toml written");
             let saved: vr_ide::session::Session = toml::from_str(&text).unwrap();
@@ -3240,7 +3360,8 @@ fn save_and_terminal_start_mixed(sweep: &Sweep, active: Active) -> Vec<String> {
         Active::Ssh => FIRST_FILES[0].1,
         Active::Local => LOCAL_FILES[0].1,
     };
-    let want = store.canonicalize().unwrap_or(store.clone());
+    // A12: whatever place is active, a new panel terminal is a local shell in LOCAL's folder.
+    let want = sweep.panel_folder();
     let make = || sweep.mixed_window(active);
     let mut wrong = Vec::new();
     wrong.extend(
@@ -3271,7 +3392,7 @@ fn save_and_terminal_start_mixed(sweep: &Sweep, active: Active) -> Vec<String> {
             );
         }),
     );
-    wrong.extend(sweep.step_in(
+    wrong.extend(sweep.panel_step(
         &format!("terminal start [{name} active]"),
         None,
         &make,
@@ -3297,10 +3418,9 @@ fn save_and_terminal_start_mixed(sweep: &Sweep, active: Active) -> Vec<String> {
                 before + 1,
                 "one terminal tab added"
             );
-            assert_eq!(
-                app.terminal.tabs[before].is_remote(),
-                active == Active::Ssh,
-                "the terminal's PTY is the active place's"
+            assert!(
+                !app.terminal.tabs[before].is_remote(),
+                "the new panel terminal is a local PTY (A12)"
             );
         },
     ));
@@ -3322,7 +3442,8 @@ fn remote_guard_mixed_window_explorer_actions() {
 }
 
 /// S13a, plan ssh-ws §6: save, save as and a terminal start in mixed windows, with the first SSH
-/// place active and with LOCAL active, under every mixed guard.
+/// place active and with LOCAL active, under every mixed guard. The save goes to the active
+/// place; the new panel terminal is a local shell in LOCAL's folder either way (A12).
 #[test]
 fn remote_guard_mixed_window_save_and_terminal_start() {
     let _g = serial();
