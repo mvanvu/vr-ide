@@ -774,6 +774,7 @@ err_not_writable = "không ghi được vào thư mục {dir} trên máy chủ (
 err_no_space = "máy chủ hết chỗ trống cho trình trợ giúp trong {dir}"
 err_no_hasher = "máy chủ không có sha256sum, shasum hay openssl để kiểm tra trình trợ giúp; chưa chạy gì"
 err_hash_mismatch = "trình trợ giúp chép lên máy chủ không khớp mã kiểm tra và đã bị xóa"
+err_master_gone = "kết nối ssh tới máy chủ đã kết thúc"
 err_root_refused = "tài khoản trên máy chủ là root: trình trợ giúp không được chạy bằng root"
 err_elevated = "trình trợ giúp từ chối khởi động với quyền được nâng"
 err_worker = "việc kiểm tra thư mục đã dừng bất ngờ"

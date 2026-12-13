@@ -191,8 +191,9 @@ pub struct LiveConn {
 
 impl LiveConn {
     /// Ends every master, newest first (each: `-O exit`, then its process group, then its
-    /// socket folder), then lets the lock go: last, so no other window takes the connection
-    /// while a master of it still runs. Blocking: runs on a worker.
+    /// socket folder), removes the connection's socket folder whatever the list held, then
+    /// lets the lock go: last, so no other window takes the connection while a master of it
+    /// still runs. Blocking: runs on a worker.
     pub fn end(self) {
         let LiveConn {
             masters,
@@ -201,6 +202,7 @@ impl LiveConn {
             ..
         } = self;
         end_masters(&masters, &link);
+        remove_own_folder(&link);
         drop(lock);
     }
 }
@@ -211,6 +213,13 @@ pub(super) fn end_masters(masters: &Masters, link: &Link) {
     for m in all.into_iter().rev() {
         m.end(link);
     }
+}
+
+/// Removes the connection's own control socket folder once its listed masters ended (a master
+/// that died and was let go, or a restart master that never came up, is not in the list and
+/// leaves the folder behind, SEC-S2-14). Blocking: runs on a worker.
+pub(super) fn remove_own_folder(link: &Link) {
+    link.cm.close_left(&link.ep);
 }
 
 struct Held {
@@ -1482,7 +1491,7 @@ fn take_all(masters: &Masters) -> Vec<Box<dyn MasterHandle>> {
 }
 
 /// Ends a connection that came up but is not kept, on a worker: the helper, then the masters
-/// (newest first), then the lock.
+/// (newest first), then its socket folder, then the lock.
 fn end_on_worker(
     remote: Option<vr_remote::remote::Remote>,
     masters: Vec<Box<dyn MasterHandle>>,
@@ -1498,6 +1507,7 @@ fn end_on_worker(
             for m in masters.into_iter().rev() {
                 m.end(&link);
             }
+            remove_own_folder(&link);
             drop(lock);
         });
 }

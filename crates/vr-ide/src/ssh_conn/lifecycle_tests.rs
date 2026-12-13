@@ -88,6 +88,10 @@ struct Rig {
     starts: AtomicUsize,
     /// The connect's master waits for its login until this is set.
     hold_login: AtomicBool,
+    /// Every master reads as gone (a drop that took the master with it).
+    all_gone: AtomicBool,
+    /// A restart's master waits for its login until the stop, then takes this long to end.
+    hold_restart: Mutex<Option<Duration>>,
     restart: Mutex<Option<Box<RestartFn>>>,
     /// The helper the next connect starts.
     helpers: Mutex<VecDeque<Remote>>,
@@ -181,14 +185,15 @@ impl MasterHandle for FakeMaster {
     }
 
     fn exited(&self) -> bool {
-        self.gone.load(Ordering::SeqCst)
+        self.gone.load(Ordering::SeqCst) || self.rig.all_gone.load(Ordering::SeqCst)
     }
 
     fn stderr_tail(&self) -> Vec<u8> {
         Vec::new()
     }
 
-    fn end(self: Box<Self>, _link: &Link) {
+    /// Records the end, then removes the socket folder as a real master's end does.
+    fn end(self: Box<Self>, link: &Link) {
         let helper = self.helper.as_ref().map(Remote::state);
         let line = format!(
             "end:{}:helper={helper:?}:locked={}",
@@ -196,6 +201,9 @@ impl MasterHandle for FakeMaster {
             self.rig.lock_held()
         );
         push(&self.rig.log, line);
+        if let Some(dir) = link.cm.socket().and_then(Path::parent) {
+            crate::ssh_conn::attempt::remove_cm_dir(dir);
+        }
     }
 }
 
@@ -319,9 +327,9 @@ impl Connectors for FakeConnectors {
 
     fn start_master(
         &self,
-        _link: &Link,
+        link: &Link,
         spec: &MasterSpec,
-        _stop: &Stop,
+        stop: &Stop,
         spawned: &mut dyn FnMut(&dyn MasterHandle),
     ) -> Result<Box<dyn MasterHandle>, FailReason> {
         let rig = &self.0;
@@ -334,6 +342,23 @@ impl Connectors for FakeConnectors {
         let m = FakeBackend::master(rig);
         spawned(&m);
         push(&rig.log, format!("login:{}", m.pid));
+        let held = *rig.hold_restart.lock().unwrap();
+        if let Some(takes) = held {
+            let end = Instant::now() + Duration::from_secs(10);
+            while !stop.is_set() && Instant::now() < end {
+                thread::sleep(Duration::from_millis(2));
+            }
+            // The master's own end ladder after the stop (`-O exit`, waits, TERM).
+            thread::sleep(takes);
+            let folder = (link.cm.socket().and_then(Path::parent)).is_some_and(Path::exists);
+            let line = format!(
+                "restart-stopped:{}:locked={}:folder={folder}",
+                m.pid,
+                rig.lock_held()
+            );
+            push(&rig.log, line);
+            return Err(FailReason::Connect(ConnectError::Cancelled));
+        }
         let attempt = (rig.registered.lock().unwrap().last()).map_or(0, |r| r.1);
         let asked: Vec<PromptClass> = rig.prompts.lock().unwrap().drain(..).collect();
         let inbox = rig.inbox.lock().unwrap().clone().expect("a server");
@@ -408,6 +433,8 @@ impl World {
             outcomes: Mutex::default(),
             starts: AtomicUsize::new(0),
             hold_login: AtomicBool::new(false),
+            all_gone: AtomicBool::new(false),
+            hold_restart: Mutex::new(None),
             restart: Mutex::new(None),
             helpers: Mutex::default(),
             helper_now: Mutex::new(None),
@@ -488,6 +515,14 @@ impl World {
         v.live.as_ref().expect("up").masters.clone()
     }
 
+    /// The control socket folder of the live connection `id`.
+    fn cm_dir(&mut self, id: ConnId) -> PathBuf {
+        let v = self.app.ssh.registry.get_mut(&id).unwrap();
+        let link = &v.live.as_ref().expect("up").link;
+        let socket = link.cm.socket().expect("vr-ide's own socket");
+        socket.parent().expect("a folder").to_path_buf()
+    }
+
     fn put_secret(&self, kind: SecretKind, text: &str) {
         let e = &registry::list(&self.app)[0].entry;
         let stored = StoredSecret {
@@ -512,6 +547,8 @@ fn disconnect_ends_tabs_then_helper_then_masters_newest_first_then_lock() {
     let mut w = World::one(AuthKind::Default);
     let place = w.up(A);
     assert!(!w.lock_free(A), "the lock stays with the live connection");
+    let cm_dir = w.cm_dir(A);
+    assert!(cm_dir.is_dir(), "the connection's socket folder");
     restart(&w.rig, &Stop::default()).expect("a restart");
     assert_eq!(pids(&w.masters(A)), vec![100, 101]);
     let mut tab = crate::commands::terminal::TermTab::fake(
@@ -555,7 +592,73 @@ fn disconnect_ends_tabs_then_helper_then_masters_newest_first_then_lock() {
         w.lock_free(A),
         "the lock goes last, once every master ended"
     );
+    assert!(!cm_dir.exists(), "the socket folder goes");
     assert!(w.app.ssh.registry.list()[0].live.is_none());
+}
+
+/// SEC-S2-14: the master died on a drop and was let go, its restart never came up and the
+/// link stopped: no master is listed, yet the connection's socket folder goes at the end
+/// (GaveUp after three tries ends the same way, after 21 s of backoff).
+#[test]
+fn a_connection_whose_masters_are_all_gone_still_removes_its_socket_folder() {
+    let mut w = World::one(AuthKind::Default);
+    w.up(A);
+    let cm_dir = w.cm_dir(A);
+    let masters = w.masters(A);
+    w.rig.all_gone.store(true, Ordering::SeqCst);
+    let refused = FailReason::Login(LoginStop::AuthFailed);
+    w.rig.outcomes.lock().unwrap().push_back(Err(refused));
+    for h in w.rig.handles.lock().unwrap().iter() {
+        h.kill();
+    }
+    w.until("the stop shows", |w| {
+        matches!(w.state(A), Some(ConnState::Failed { .. }))
+    });
+    assert!(pids(&masters).is_empty(), "the gone master was let go");
+    assert!(cm_dir.is_dir());
+
+    disconnect(&mut w.app, A);
+    crate::remote::wait_closed(&mut w.app);
+    assert!(
+        !cm_dir.exists(),
+        "the socket folder goes with no master listed"
+    );
+    assert!(w.lock_free(A));
+}
+
+/// A Disconnect while a restart's master waits for its login: the lock and the socket folder
+/// stay until that master ended, however long its end takes past [`crate::remote::CLOSE_WAIT`].
+#[test]
+fn a_disconnect_during_a_restart_keeps_the_lock_and_folder_until_that_master_ended() {
+    let mut w = World::one(AuthKind::Default);
+    w.up(A);
+    let cm_dir = w.cm_dir(A);
+    let takes = crate::remote::CLOSE_WAIT + Duration::from_millis(500);
+    *w.rig.hold_restart.lock().unwrap() = Some(takes);
+    for h in w.rig.handles.lock().unwrap().iter() {
+        h.kill();
+    }
+    w.until("a restart master waits for its login", |w| {
+        w.rig.starts.load(Ordering::SeqCst) == 1
+    });
+
+    disconnect(&mut w.app, A);
+    crate::remote::wait_closed(&mut w.app);
+    let end = Instant::now() + Duration::from_secs(10);
+    let stopped = loop {
+        let found = (lines(&w.rig.log).into_iter()).find(|l| l.starts_with("restart-stopped:"));
+        if let Some(line) = found {
+            break line;
+        }
+        assert!(Instant::now() < end, "{:?}", lines(&w.rig.log));
+        thread::sleep(Duration::from_millis(2));
+    };
+    assert!(
+        stopped.ends_with(":locked=true:folder=true"),
+        "the lock and folder outlive the restart master: {stopped}"
+    );
+    assert!(!cm_dir.exists());
+    assert!(w.lock_free(A));
 }
 
 #[test]

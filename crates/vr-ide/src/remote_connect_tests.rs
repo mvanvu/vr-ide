@@ -282,16 +282,18 @@ fn remote_connect_details_keep_the_newest_lines() {
     assert!(d.ends_with("line 499"));
 }
 
-/// A link that needs a login again is named as the status row names it; the text names no
-/// tab.
+/// A connection whose master is gone (or whose background call was refused a login) is named
+/// as an ended connection, a passing failure a reconnect handles: no login, no tab.
 #[test]
-fn remote_connect_a_login_failure_names_the_login_without_a_tab() {
-    let lang = crate::i18n::Lang::En;
-    let short = crate::i18n::t(lang, "rlife.st_login_short");
-    for e in [ConnectError::AuthNeeded, ConnectError::MasterGone] {
-        let text = error_text(lang, &e);
-        assert_eq!(text, short);
-        assert!(!text.contains("tab"), "{text}");
+fn remote_connect_a_gone_master_is_named_an_ended_connection() {
+    for lang in [crate::i18n::Lang::En, crate::i18n::Lang::Vi] {
+        let ended = crate::i18n::t(lang, "rconnect.err_master_gone");
+        for e in [ConnectError::AuthNeeded, ConnectError::MasterGone] {
+            let text = error_text(lang, &e);
+            assert_eq!(text, ended);
+            assert_ne!(text, crate::i18n::t(lang, "rlife.st_login_short"));
+            assert!(!text.contains("tab"), "{text}");
+        }
     }
 }
 

@@ -1536,6 +1536,36 @@ fn master_has_no_controlling_terminal_even_when_vr_ide_has_one() {
 
 // ------------------------------------------------------------------ stale folders
 
+/// SEC-S2-14: a connection's own folder goes at its end whatever master list it kept; ssh runs
+/// only when a socket is still there.
+#[test]
+fn master_close_left_removes_the_folder_and_ends_only_a_master_still_on_the_socket() {
+    let r = Rig::new();
+    let ep = r.ep();
+    let empty = r.cm();
+    let empty_dir = empty.socket().unwrap().parent().unwrap().to_path_buf();
+    assert!(empty_dir.is_dir());
+    empty.close_left(&ep);
+    assert!(!empty_dir.exists(), "the empty folder goes");
+    assert!(
+        r.calls().is_empty(),
+        "no ssh without a socket: {:?}",
+        r.calls()
+    );
+
+    let left = r.cm();
+    let sock = left.socket().unwrap().to_path_buf();
+    let dir = sock.parent().unwrap().to_path_buf();
+    let _listener = UnixListener::bind(&sock).expect("a socket left behind");
+    left.close_left(&ep);
+    let ops = r.read("ops.log");
+    assert!(
+        ops.starts_with("exit\n"),
+        "-O exit to the socket left: {ops:?}"
+    );
+    assert!(!sock.exists() && !dir.exists(), "socket and folder go");
+}
+
 #[test]
 fn master_sweep_removes_dead_windows_folders_only() {
     let r = Rig::new();

@@ -236,6 +236,21 @@ impl ControlMaster {
         self.remove_socket_dir();
     }
 
+    /// Removes vr-ide's own socket folder once every master known to use it ended: a socket
+    /// still at the path gets `ssh -O exit` first ([`ControlMaster::close`]), so a master nobody
+    /// tracked does not outlive its folder; with no socket left no ssh runs. Nothing happens with
+    /// the user's `ControlPath`.
+    pub fn close_left(&self, ep: &SshEndpoint) {
+        let Some(sock) = &self.socket else {
+            return;
+        };
+        if fs::symlink_metadata(sock).is_ok() {
+            self.close(ep);
+        } else {
+            self.remove_socket_dir();
+        }
+    }
+
     /// `ssh -O exit` to vr-ide's own master, waiting at most `timeout`; nothing with the user's
     /// `ControlPath`.
     pub(crate) fn send_exit(&self, ep: &SshEndpoint, timeout: Duration) {

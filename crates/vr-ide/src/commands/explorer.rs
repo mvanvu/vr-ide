@@ -1146,8 +1146,8 @@ pub fn sync_places(app: &mut App) {
         .iter()
         .filter(|s| s.id() != primary)
         .map(|s| {
-            // A link whose reconnects gave up (or was closed, or needs a new login) shows its
-            // section disconnected; Enter on the header retries it.
+            // A link whose reconnects gave up (or was closed) shows its section disconnected;
+            // Enter on the header retries it.
             let up = s
                 .live()
                 .filter(|l| !crate::remote::lifecycle::link_given_up(&l.remote.state()));

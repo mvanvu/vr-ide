@@ -454,7 +454,9 @@ fn ending_of(live: crate::places::Live) -> Ending {
 /// removed over the link (its own deadline; its outcome goes back to [`forget::tick`]), then
 /// the backend closes the link, which sends `ssh -O exit` only to a master vr-ide owns (with the
 /// user's own ControlPath nothing is sent, m1); last a saved connection's own masters end, newest
-/// first, and its lock goes. The helper's end is bounded by
+/// first, then its socket folder and its lock go. A saved connection's supervisor is waited for
+/// in full (its restart master ends before the lock goes); any other's for at most
+/// [`CLOSE_WAIT`]. The helper's end is bounded by
 /// [`HELPER_END_WAIT`] (by [`CLOSE_WAIT`] once the window closes), each other server step by
 /// [`CLOSE_WAIT`]; the window's close waits for the worker ([`shutdown`]).
 fn end_later(app: &mut App, end: Ending) {
@@ -471,8 +473,13 @@ fn end_later(app: &mut App, end: Ending) {
             uninstall,
             owned,
         } = end;
-        if let Some(sup) = supervisor {
-            bounded(move || sup.stop());
+        match supervisor {
+            // A saved connection's lock and socket folder must outlive every master of it,
+            // including a restart master the supervisor is still stopping: its thread is waited
+            // for in full (each restart step ends on the stop, by the master's own end ladder).
+            Some(sup) if owned.is_some() => sup.stop(),
+            Some(sup) => bounded(move || sup.stop()),
+            None => {}
         }
         bounded_helper_end(&window_closing, move || remote.shutdown(true));
         bounded(move || drop((watch, git)));

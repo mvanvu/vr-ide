@@ -779,6 +779,7 @@ err_not_writable = "the remote folder {dir} cannot be written (read-only or no p
 err_no_space = "no space left on the remote host for the helper in {dir}"
 err_no_hasher = "the remote host has no sha256sum, shasum or openssl to check the helper; nothing was run"
 err_hash_mismatch = "the helper copied to the remote host did not match its checksum and was removed"
+err_master_gone = "the ssh connection to the remote host has ended"
 err_root_refused = "the remote account is root: the remote helper was not started as root"
 err_elevated = "the remote helper refused to start with raised privileges"
 err_worker = "the folder check stopped unexpectedly"

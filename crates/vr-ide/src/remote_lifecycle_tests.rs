@@ -2,9 +2,9 @@
 //! connect (the deleted-on-server wording, AC-R8; the loop staying awake for server calls; a
 //! server path never resolved on this disk by the configuration check, SEC-R8, AC-R17), and the
 //! per-place lifecycle: closing one place by its section (AC-S3, SEC-S4, SEC-S7), a drop shown
-//! only by that place (AC-S4), a link that needs a new login leaving the place offline without
-//! a tab, a retry that never starts a connect (SEC-S2-26), the next started helper of a dropped
-//! place's target filling that place, and the quit naming every place's files.
+//! only by that place (AC-S4), a retry that never starts a connect (SEC-S2-26), the next started
+//! helper of a dropped place's target filling that place, and the quit naming every place's
+//! files.
 //!
 //! No test runs ssh or touches `~/.ssh`: the connect tests use the fake backend of
 //! `remote_connect_tests`, and the ControlPath case a shim in place of ssh. Every program a
@@ -620,7 +620,7 @@ impl Clock for NoWait {
 }
 
 /// Passes the first wait when `first`, then holds every wait until the supervisor stops: the
-/// link stays in the state it reached (reconnecting, or waiting for a login).
+/// link stays in the state it reached (reconnecting).
 struct Hold {
     first: bool,
 }
