@@ -38,8 +38,12 @@ const ATTEMPT_CHECK: Duration = Duration::from_millis(20);
 pub struct LifeWork {
     /// The first pass ran (or runs) for this window.
     started: bool,
-    /// The first pass's worker: stale socket folders swept, pending secret deletions retried.
+    /// The first pass's worker: stale socket folders swept.
     first: Option<Receiver<()>>,
+    /// The pending secret deletions were retried (or are) in this window.
+    pending_tried: bool,
+    /// The worker of that retry.
+    pending: Option<Receiver<()>>,
     /// Secret deletions of removed connections still on their workers.
     deletes: Vec<(ConnId, Receiver<Deleted>)>,
 }
@@ -218,7 +222,7 @@ pub fn disconnect_all(app: &mut App) {
 }
 
 /// One pass: the first one starts the start-up work on a worker (stale socket folders of
-/// windows that are gone, never this window's or a running one's; pending secret deletions);
+/// windows that are gone, never this window's or a running one's; no keyring call, SEC-S2-23);
 /// secret deletions that ended are told; each connection that is up shows its link's state and
 /// its terminals; removed connections whose attempt ended go.
 pub fn tick(app: &mut App, _now: Instant) {
@@ -239,12 +243,36 @@ fn first_pass(app: &mut App) {
         return;
     };
     let runtime = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
-    let secrets = reg.secrets.clone();
     let (tx, rx) = mpsc::channel();
     let spawned = thread::Builder::new()
         .name("vr-ide-ssh-start".into())
         .spawn(move || {
             vr_remote::ssh::control::sweep_stale(&state, runtime.as_deref());
+            let _ = tx.send(());
+        });
+    if spawned.is_ok() {
+        reg.life.first = Some(rx);
+    }
+}
+
+/// Retries, once per window and on a worker, the secret deletions the store still lists as
+/// pending (SEC-S2-10): an id goes off the list once its secrets are gone. Called at the first
+/// user action on a saved connection (connect, retry, test, form save, remove), never at start,
+/// so no keyring is opened before a click (SEC-S2-23, D-SSH2-45).
+pub(crate) fn retry_pending_deletes(app: &mut App) {
+    let reg = &mut app.ssh.registry;
+    if reg.life.pending_tried {
+        return;
+    }
+    reg.life.pending_tried = true;
+    let Some(state) = app.state_dir.clone() else {
+        return;
+    };
+    let secrets = reg.secrets.clone();
+    let (tx, rx) = mpsc::channel();
+    let spawned = thread::Builder::new()
+        .name("vr-ide-ssh-pending".into())
+        .spawn(move || {
             let store = Store::new(&state);
             let pending = store.load().map(|l| l.pending_delete).unwrap_or_default();
             if !pending.is_empty() {
@@ -257,7 +285,7 @@ fn first_pass(app: &mut App) {
             let _ = tx.send(());
         });
     if spawned.is_ok() {
-        reg.life.first = Some(rx);
+        reg.life.pending = Some(rx);
     }
 }
 
@@ -265,6 +293,14 @@ fn first_pass(app: &mut App) {
 #[cfg(test)]
 pub(crate) fn wait_first_pass(app: &mut App) {
     if let Some(rx) = app.ssh.registry.life.first.take() {
+        let _ = rx.recv_timeout(Duration::from_secs(10));
+    }
+}
+
+/// The pending-deletion retry's worker ended (tests).
+#[cfg(test)]
+pub(crate) fn wait_pending_deletes(app: &mut App) {
+    if let Some(rx) = app.ssh.registry.life.pending.take() {
         let _ = rx.recv_timeout(Duration::from_secs(10));
     }
 }
