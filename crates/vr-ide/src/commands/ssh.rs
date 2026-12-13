@@ -707,7 +707,6 @@ fn open(app: &mut App, launch: Launch, probe: Option<Probe>, keys: KeysAt) {
     let extras = SpawnExtras {
         marker: nonce.as_ref().map(Nonce::marker),
         env_remove: withheld_env(),
-        attention: false,
         hosts_programs: true,
     };
     let env = vec![(OsString::from("PATH"), session_path(app))];

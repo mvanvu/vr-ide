@@ -303,11 +303,11 @@ mod pty {
     }
 
     const CANARIES: [(&str, &str); 9] = [
-        ("CLAUDE_CONFIG_DIR", "/home/me/.claude-canary1"),
-        ("CODEX_HOME", "/home/me/.codex-canary2"),
+        ("TOOL_CONFIG_DIR", "/home/me/.tool-canary1"),
+        ("TOOL_HOME", "/home/me/.toolhome-canary2"),
         ("BROWSER", "canary3"),
         ("SSH_AUTH_SOCK", "/tmp/canary4.sock"),
-        ("ANTHROPIC_API_KEY", "canary5"),
+        ("SERVICE_API_KEY", "canary5"),
         ("GH_TOKEN", "canary6"),
         ("PATH", "/home/me/canary7/bin"),
         ("TERM", "canary8"),

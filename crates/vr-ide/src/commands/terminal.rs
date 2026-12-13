@@ -1804,7 +1804,7 @@ pub enum LineTarget {
     NewTab,
 }
 
-/// Types `line` and Enter into a terminal, shown with the keys on it (`/run`, `/ai`, T20).
+/// Types `line` and Enter into a terminal, shown with the keys on it (`/run`, T20).
 /// The bytes go to the terminal's own shell as if typed: vr-ide adds no shell of its own, so
 /// the shell reads, expands and reports errors as usual. A new shell reads the line once it
 /// starts (the PTY holds it). Err: no terminal could be started (also an error notice).

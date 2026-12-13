@@ -410,9 +410,9 @@ pub enum RpcError {
     Timeout,
     NoGit,
     GitRefused,
-    /// Keeps the wire tag of the retired `NoTool`, so `Proto` and `Io` keep theirs and a helper
-    /// of another PROTO still gets its version refusal read as one. Never sent.
-    Retired,
+    /// Holds a wire tag that PROTO 2 used, so `Proto` and `Io` keep theirs and a helper of
+    /// another PROTO still gets its version refusal read as one. Never sent.
+    Reserved,
     Proto {
         server: u16,
     },

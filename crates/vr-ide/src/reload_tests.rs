@@ -512,9 +512,9 @@ fn reload_types_the_recorded_command_into_its_tab_and_not_into_an_idle_shell() {
 }
 
 /// A window that did not keep the session still restores its roots after its reload; an
-/// `[ai]` table in the reload file is ignored.
+/// unknown table in the reload file is ignored.
 #[test]
-fn reload_of_a_plain_window_restores_its_roots_and_ignores_an_ai_table() {
+fn reload_of_a_plain_window_restores_its_roots_and_ignores_an_unknown_table() {
     let f = fx();
     let s = Session {
         roots: vec![f.project.clone()],
@@ -525,7 +525,7 @@ fn reload_of_a_plain_window_restores_its_roots_and_ignores_an_ai_table() {
     let file = f.state.join(session::reload_file_name(pid));
     session::write_reload(&file, &s).unwrap();
     let mut body = std::fs::read_to_string(&file).unwrap();
-    body.push_str("[ai]\nshown = true\n[[ai.sessions]]\ntool = \"claude\"\n");
+    body.push_str("[extra]\nshown = true\n[[extra.items]]\ntool = \"prog\"\n");
     std::fs::write(&file, body).unwrap();
     let app = reloaded_app(&f.state, pid);
     assert!(
@@ -757,7 +757,7 @@ fn reload_finish_drops_the_app_before_the_launcher_and_names_the_way_back() {
         .unwrap();
     let base = dir.path().canonicalize().unwrap();
     let repo = base.join("repo");
-    std::fs::create_dir_all(repo.join(".ai-dev-team/workspace")).unwrap();
+    std::fs::create_dir_all(repo.join(".tool/workspace")).unwrap();
     let (mut app, _) = test_app(&repo);
     app.reload = Some(plan("/opt/vr-ide"));
     let mut r = Recorder::default();

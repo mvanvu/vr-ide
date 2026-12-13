@@ -1222,7 +1222,7 @@ fn closing_a_place_ends_its_terminals_and_picker_only() {
     }
     let dir = tempfile::tempdir().unwrap();
     let start = dir.path().canonicalize().unwrap();
-    let picker = || crate::folder_picker::FolderPicker::new(&start, &start, Vec::new());
+    let picker = || crate::folder_picker::FolderPicker::new(&start, &start);
     for closed_has_picker in [false, true] {
         let (app, fx) = window(&[]);
         let mut app = TiedApp(app);

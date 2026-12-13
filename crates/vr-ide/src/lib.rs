@@ -17,7 +17,6 @@ pub mod folder_picker;
 pub mod frontend;
 pub mod git;
 pub mod i18n;
-pub mod legacy;
 pub mod links;
 pub mod monitor;
 pub mod newest;
@@ -84,8 +83,6 @@ mod newest_tests;
 mod place_audit_tests;
 #[cfg(test)]
 mod place_tests;
-#[cfg(test)]
-mod private_guard_tests;
 #[cfg(test)]
 mod reload_tests;
 #[cfg(test)]

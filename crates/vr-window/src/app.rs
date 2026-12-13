@@ -1,7 +1,7 @@
 //! The window runner: a winit [`ApplicationHandler`] that owns the main thread, the window, a
 //! softbuffer surface and the ratatui terminal over a [`PixelBackend`]. It knows nothing about
 //! the app: window events become crossterm events, handed in batches to a [`WindowHandler`]
-//! (vr-ide's loop step); title, cursor, IME area and attention come back through [`WindowOps`].
+//! (vr-ide's loop step); title, cursor, IME area and theme come back through [`WindowOps`].
 //!
 //! Frame pacing: one step per event batch (`about_to_wait`), then a wait until the step's next
 //! wake or the cursor's next blink (`ControlFlow::WaitUntil`); no busy loop. Only the damaged
@@ -18,7 +18,7 @@ use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::event::WindowEvent;
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::ModifiersState;
-use winit::window::{CursorIcon, UserAttentionType, Window, WindowId};
+use winit::window::{CursorIcon, Window, WindowId};
 
 use crate::backend::{CursorShape, GridLayout, PixelBackend};
 use crate::canvas::PixelRect;
@@ -73,8 +73,6 @@ pub trait WindowOps {
     fn set_cursor(&mut self, shape: CursorShape, blinking: bool);
     /// The cell where the IME puts its candidate window (`None`: no cursor shown).
     fn set_ime_cell(&mut self, cell: Option<(u16, u16)>);
-    /// Asks the desktop for attention (taskbar hint), only while the window is not focused.
-    fn request_attention(&mut self);
     /// The title bar's light or dark variant (the app's theme changed).
     fn set_theme(&mut self, dark: bool);
 }
@@ -205,13 +203,6 @@ impl WindowOps for Control {
 
     fn set_ime_cell(&mut self, cell: Option<(u16, u16)>) {
         self.ime.set_cell(cell);
-    }
-
-    fn request_attention(&mut self) {
-        if !self.focused {
-            self.window
-                .request_user_attention(Some(UserAttentionType::Informational));
-        }
     }
 
     fn set_theme(&mut self, dark: bool) {

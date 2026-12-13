@@ -9,48 +9,6 @@ use crate::{ConfigWarning, read_user_file, toml_error_message};
 /// The built-in `settings.toml` text.
 pub const DEFAULT_SETTINGS: &str = include_str!("../defaults/settings.toml");
 
-/// Keys of features vr-ide no longer has, read from a user's settings.toml without a warning:
-/// the `ai_*` settings, `ai_tools` and its old name `ai_presets` (the AI tools feature is gone,
-/// D-NOAI-5); the `[team]` table set up vr-ide's own copy of the ai-dev-team plugin (D-WS2-47),
-/// its `disk_floor_gb` is read as `cleanup.disk_floor_gb` ([`carry_disk_floor`]).
-pub const RETIRED_SETTINGS: &[&str] = &[
-    "ai_auto_away",
-    "ai_auto_away_minutes",
-    "ai_width_percent",
-    "ai_auto_switch",
-    "ai_auto_switch_prompt",
-    "ai_auto_clear",
-    "ai_auto_clear_context_left",
-    "ai_edit_all_workspaces",
-    "ai_tools",
-    "ai_presets",
-    "team",
-];
-
-/// Retired keys inside a table, read without a warning: `cleanup.team` served the team janitor
-/// (D-NOAI-5).
-pub const RETIRED_SUBKEYS: &[&str] = &["cleanup.team"];
-
-/// A user file of before D-WS2-47 sets the disk floor as `team.disk_floor_gb`: it goes on as
-/// `cleanup.disk_floor_gb` unless the file sets that too. The rest of `[team]` is dropped.
-fn carry_disk_floor(user: &mut toml::Table) {
-    let Some(floor) = user
-        .get("team")
-        .and_then(toml::Value::as_table)
-        .and_then(|t| t.get("disk_floor_gb"))
-        .cloned()
-    else {
-        return;
-    };
-    // A `cleanup` that is not a table gets its own warning; nothing is carried then.
-    if let toml::Value::Table(c) = user
-        .entry("cleanup")
-        .or_insert_with(|| toml::Value::Table(toml::Table::new()))
-    {
-        c.entry("disk_floor_gb").or_insert(floor);
-    }
-}
-
 /// The language of the interface text (AC-19, D55). Key names, file paths and program output
 /// are never translated.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Deserialize, Serialize)]
@@ -232,12 +190,8 @@ impl Settings {
                     file: path.to_owned(),
                     message: toml_error_message(&text, &e),
                 }),
-                Ok(mut user_table) => {
-                    carry_disk_floor(&mut user_table);
+                Ok(user_table) => {
                     for (key, value) in user_table {
-                        if RETIRED_SETTINGS.contains(&key.as_str()) {
-                            continue;
-                        }
                         if !merged.contains_key(&key) {
                             warnings.push(ConfigWarning::UnknownSetting {
                                 file: path.to_owned(),
@@ -510,9 +464,6 @@ fn apply_table(
 ) {
     for (k, v) in sub {
         let full = format!("{table}.{k}");
-        if RETIRED_SUBKEYS.contains(&full.as_str()) {
-            continue;
-        }
         let known = matches!(merged.get(table), Some(toml::Value::Table(t)) if t.contains_key(&k));
         if !known {
             warnings.push(ConfigWarning::UnknownSetting {

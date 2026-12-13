@@ -1,6 +1,6 @@
 //! The seam between the app and what shows it. The app core takes crossterm event types from
 //! every frontend and draws through a ratatui backend; what differs between a terminal and a
-//! native window (title, cursor shape, the IME candidate window, attention, keyboard reporting)
+//! native window (title, cursor shape, the IME candidate window, keyboard reporting)
 //! goes through [`Frontend`]. [`Crossterm`] is the terminal one, together with the terminal
 //! setup and restore `main` uses.
 
@@ -67,9 +67,6 @@ pub trait Frontend {
     /// The cell area of the text cursor after a draw (`None`: no cursor shown), where an input
     /// method puts its candidate window.
     fn set_ime_area(&mut self, area: Option<Rect>);
-    /// An embedded program rang the bell or sent a notification the user is
-    /// not looking at (a new attention mark).
-    fn request_attention(&mut self);
     /// Whether key events tell apart every modified key (kitty protocol in a terminal);
     /// `App::report_keyboard` takes it, and `chord_from_key` decodes with it.
     fn keyboard_enhanced(&self) -> bool;
@@ -130,9 +127,6 @@ impl<W: Write> Frontend for Crossterm<W> {
     }
 
     fn set_ime_area(&mut self, _area: Option<Rect>) {}
-
-    /// The bell already reached the terminal through the terminal itself.
-    fn request_attention(&mut self) {}
 
     fn keyboard_enhanced(&self) -> bool {
         self.enhanced
@@ -207,7 +201,6 @@ pub(crate) mod tests {
         pub(crate) titles: Vec<String>,
         pub(crate) shapes: Vec<CursorShape>,
         pub(crate) ime: Vec<Option<Rect>>,
-        pub(crate) attention: usize,
         pub(crate) fail_title: bool,
     }
 
@@ -225,9 +218,6 @@ pub(crate) mod tests {
         }
         fn set_ime_area(&mut self, area: Option<Rect>) {
             self.ime.push(area);
-        }
-        fn request_attention(&mut self) {
-            self.attention += 1;
         }
         fn keyboard_enhanced(&self) -> bool {
             true
@@ -257,7 +247,6 @@ pub(crate) mod tests {
         f.set_title("vr-ide — a").unwrap();
         f.set_cursor_shape(CursorShape::BlinkingBar).unwrap();
         f.set_ime_area(Some(Rect::new(1, 1, 1, 1)));
-        f.request_attention();
         assert!(f.keyboard_enhanced());
         let mut want = Vec::new();
         execute!(want, SetTitle("vr-ide — a"), SetCursorStyle::BlinkingBar).unwrap();

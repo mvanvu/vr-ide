@@ -1337,26 +1337,9 @@ fn palette_key_column_shows_the_one_key() {
 }
 
 /// The SSH commands (ctrl+f1, `/remote`, `/ssh`, the SSH sections) are neither listed nor found
-/// by the palette; they stay registered for their keys. The team commands are gone
-/// (D-WS2-47): not registered, not listed.
+/// by the palette; they stay registered for their keys.
 #[test]
 fn palette_hides_every_ssh_command_but_they_stay_registered() {
-    for id in [
-        "team.board",
-        "team.agent",
-        "team.import_board",
-        "team.answer",
-        "team.report",
-        "team.monitor",
-        "team.monitor_toggle",
-        "team.monitor_destination",
-        "ai.start_team",
-        "ai.team_update",
-        "ai.team_hangs_up",
-        "ai.team_iam_back",
-    ] {
-        assert!(crate::commands::find(id).is_none(), "{id} still registered");
-    }
     const SSH: &[&str] = &[
         "remote.connect",
         "remote.disconnect",

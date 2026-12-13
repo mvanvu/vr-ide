@@ -373,7 +373,7 @@ mod session {
                 },
                 PROTO + 1,
             ),
-            // A helper from before the agent removal (PROTO 2) still answers the removed requests.
+            // A PROTO 2 helper still answers the requests PROTO 3 dropped.
             (
                 {
                     let mut w = welcome();

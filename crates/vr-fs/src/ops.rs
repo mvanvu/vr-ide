@@ -2,7 +2,7 @@
 //!
 //! Overwrite guarantee: no operation here replaces or truncates an existing
 //! path. Wherever the OS allows it the refusal is atomic (`O_EXCL` create,
-//! `mkdir`, `link`, `renameat2(RENAME_NOREPLACE)`), so a file an AI agent
+//! `mkdir`, `link`, `renameat2(RENAME_NOREPLACE)`), so a file another program
 //! creates between the user's action and the syscall is never lost. Delete
 //! goes to the system trash (D9), never `remove_*`.
 

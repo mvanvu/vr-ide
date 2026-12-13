@@ -74,7 +74,6 @@ impl Frontend for NullFrontend {
         Ok(())
     }
     fn set_ime_area(&mut self, _: Option<Rect>) {}
-    fn request_attention(&mut self) {}
     fn keyboard_enhanced(&self) -> bool {
         false
     }

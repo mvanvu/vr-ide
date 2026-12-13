@@ -670,11 +670,6 @@ fn run(app: &mut App, open: Open) {
     match open {
         Open::Url(url) => open_url(app, &url),
         Open::File { path, line, col } => {
-            // The W1 guard as well: `resolve` already refused it, this keeps any later caller
-            // of `run` from opening an account's files (SEC-16).
-            if crate::commands::slash::in_accounts(app, &path) {
-                return;
-            }
             if let Err(e) = app.open_path(&path) {
                 app.error(e.to_string());
                 return;

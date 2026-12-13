@@ -6,7 +6,7 @@ replace, project search and a command palette. It opens its own window when a di
 available and runs in the terminal otherwise (see [Window and terminal](#window-and-terminal)).
 
 Contents: [Requirements](#requirements) · [Install](#install) · [Quick start](#quick-start) ·
-[Using vr-ide](#using-vr-ide) · [Disk Cleanup](#disk-cleanup) · [Upgrading](#upgrading) ·
+[Using vr-ide](#using-vr-ide) · [Disk Cleanup](#disk-cleanup) ·
 [Window and terminal](#window-and-terminal) ·
 [Configuration](#configuration) ·
 [Troubleshooting](#troubleshooting) · [Recovery](#recovery) · [Safety model](#safety-model) ·
@@ -869,15 +869,6 @@ terminal puts the text on its own computer's clipboard. Paste then returns the l
 inside vr-ide, because terminals rarely let programs read the clipboard; paste from other programs
 with your terminal's own paste shortcut (bracketed paste is supported).
 
-## Upgrading
-
-Earlier versions had AI tools (an AI panel, accounts, usage limits, change review and a team
-feature) that kept data in vr-ide's state folder (`~/.local/state/vr-ide/`). On the first start
-after upgrading, vr-ide removes the old team folders on its own and asks once whether to remove the AI tools data. Keep is the default and holds
-until another build or install of vr-ide; Esc decides nothing, so the question comes back at the next start. Data an old window still uses is skipped and named. Nothing outside the state folder is touched. Files
-named `.vr-ide-reverted-*` that an old change review left beside your project files are not
-removed; delete them by hand if you do not want them.
-
 ## Window and terminal
 
 vr-ide opens its own window (drawn by vr-ide itself, on X11 or Wayland) when all of these hold:
@@ -899,8 +890,6 @@ vr-ide --tui <dir>  # --tui goes with any of the forms in Quick start
 - **Started from a shell**, the window keeps that shell's foreground until it closes; add `&` to
   get the prompt back. Closing that terminal (`SIGHUP`) leaves the window open, so no work is lost
   when the terminal goes away.
-- **Attention.** While the window is not focused, a bell or desktop notification from an embedded
-  terminal asks the desktop for attention (a taskbar hint).
 - **Keys.** Every chord the operating system delivers reaches vr-ide, so the limits of legacy
   terminals do not apply in the window; see [docs/keymap.md](docs/keymap.md). `super` (`cmd`)
   chords cannot be bound and are ignored: `super+c` never types `c`.

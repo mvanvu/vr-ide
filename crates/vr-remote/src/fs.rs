@@ -123,7 +123,7 @@ fn kind_of(e: &RemoteError) -> io::ErrorKind {
             RpcError::Conflict { .. } | RpcError::ChangedWhileReading => K::Other,
             RpcError::NoGit
             | RpcError::GitRefused
-            | RpcError::Retired
+            | RpcError::Reserved
             | RpcError::Proto { .. }
             | RpcError::Io { .. } => K::Other,
         },

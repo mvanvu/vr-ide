@@ -27,7 +27,6 @@ struct FakeOps {
     titles: Vec<String>,
     cursors: Vec<(Drawn, bool)>,
     ime: Vec<Option<(u16, u16)>>,
-    attention: usize,
     /// `true`: dark title bar.
     themes: Vec<bool>,
 }
@@ -43,10 +42,6 @@ impl WindowOps for FakeOps {
 
     fn set_ime_cell(&mut self, cell: Option<(u16, u16)>) {
         self.ime.push(cell);
-    }
-
-    fn request_attention(&mut self) {
-        self.attention += 1;
     }
 
     fn set_theme(&mut self, dark: bool) {
@@ -86,11 +81,9 @@ fn the_window_frontend_passes_each_call_to_the_window() {
     f.set_cursor_shape(CursorShape::SteadyBlock).unwrap();
     f.set_ime_area(Some(Rect::new(3, 4, 1, 1)));
     f.set_ime_area(None);
-    f.request_attention();
     assert_eq!(ops.titles, ["vr-ide — x"]);
     assert_eq!(ops.cursors, [(Drawn::Bar, true), (Drawn::Block, false)]);
     assert_eq!(ops.ime, [Some((3, 4)), None]);
-    assert_eq!(ops.attention, 1);
 
     let all = [
         (CursorShape::SteadyBlock, (Drawn::Block, false)),

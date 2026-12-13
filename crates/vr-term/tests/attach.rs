@@ -316,24 +316,16 @@ fn attach_hang_up_and_force_kill_signal_through_the_control() {
 }
 
 #[test]
-fn attach_scans_for_the_marker_and_attention() {
+fn attach_scans_for_the_marker() {
     let extras = SpawnExtras {
         marker: Some(b"<<MARK>>".to_vec()),
-        attention: true,
         ..SpawnExtras::default()
     };
     let (term, wake, mut p) = attach_with(extras, Fake::default());
-    p.print(b"a<<MARK>>b\x07\r\n");
+    p.print(b"a<<MARK>>b\r\n");
     let grid = wait_for(&term, &wake, T, |g| has_text(g, "ab"));
     assert!(!has_text(&grid, "MARK"), "{}", screen(&grid));
     assert!(term.marker_seen());
-    let deadline = Instant::now() + T;
-    let mut events = term.take_attention();
-    while events.is_empty() && Instant::now() < deadline {
-        std::thread::yield_now();
-        events = term.take_attention();
-    }
-    assert!(!events.is_empty());
 }
 
 /// The program enters the alternate screen while `fg_shell` is the foreground answer, leaves it,

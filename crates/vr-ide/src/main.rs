@@ -12,12 +12,6 @@ fn main() -> Result<()> {
     let mut argv = std::env::args_os();
     let argv0 = argv.next().unwrap_or_default();
     let mut args: Vec<_> = argv.collect();
-    // A helper an older vr-ide wrote into a still running claude's or codex's settings, or a
-    // login launcher it left (D-NOAI-1): before everything else, silent, exit 0; under those
-    // forms the editor never starts.
-    if let Some(helper) = cli::retired_helper(&argv0, &args) {
-        std::process::exit(cli::answer_retired(helper));
-    }
     // An IDE reload asks the binary it will start whether it takes the reload (D116): the
     // answer only, nothing else starts.
     if let Some(reply) = reload::probe_reply(&args) {
@@ -142,9 +136,6 @@ fn main() -> Result<()> {
         vr_ide::theme::ColorDepth::use_true_color();
     }
     recovery::install_panic_hook(vr_config::state_dir().join("recovery"), restore_if_entered);
-    // D-WS2-47, D-NOAI-2: what older versions left in the state folder, on its own thread (it
-    // reads /proc); its notices and question come once the app is up and it has answered.
-    let legacy = vr_ide::legacy::start(vr_config::state_dir());
 
     let cli::Launch {
         workspace,
@@ -176,7 +167,6 @@ fn main() -> Result<()> {
     for n in notices {
         app.warn(n.message(app.lang()));
     }
-    app.legacy = legacy;
     app.start_watcher();
     if let Some(restore) = restore {
         session::restore(&mut app, restore);

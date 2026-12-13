@@ -256,7 +256,7 @@ fn replace_bytes(original: &[u8], spec: &Spec) -> Result<Replaced, &'static str>
 
 /// Writes the previewed replacement into each confirmed file and reports one result per
 /// confirmed path. Only confirmed files with a preview are touched. A file is skipped with an
-/// error when its preview failed, when it changed on disk after the preview (an AI agent may
+/// error when its preview failed, when it changed on disk after the preview (another program may
 /// have rewritten it), when it now resolves outside the project, when it is read-only or has
 /// other hard links (a rename would silently replace or split it), or when an earlier
 /// confirmed path is the same file (a link and its target). Writes are atomic (temp file in
