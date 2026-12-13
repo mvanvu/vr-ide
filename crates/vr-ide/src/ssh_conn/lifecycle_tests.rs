@@ -439,8 +439,7 @@ impl World {
 
     fn tick(&mut self) {
         crate::ssh_conn::tick(&mut self.app, Instant::now());
-        self.events
-            .extend(registry::take_events(&mut self.app));
+        self.events.extend(registry::take_events(&mut self.app));
     }
 
     fn until(&mut self, what: &str, done: impl Fn(&World) -> bool) {
@@ -521,13 +520,23 @@ fn disconnect_ends_tabs_then_helper_then_masters_newest_first_then_lock() {
         vr_term::TermStatus::Running,
     );
     tab.set_place(place);
+    let ours = tab.id();
     w.app.terminal.tabs.push(tab);
     w.tick();
-    assert_eq!(registry::list(&w.app)[0].tabs.len(), 1, "the tab is the connection's");
+    let tabs = registry::list(&w.app)[0].tabs.clone();
+    // The place's own server tab, started when it came up, and this one.
+    assert_eq!(tabs.len(), 2, "{tabs:?}");
+    assert!(tabs.contains(&ours), "the tab is the connection's");
 
     disconnect(&mut w.app, A);
-    assert!(w.app.terminal.tabs.is_empty(), "tabs close first, on the UI thread");
-    assert!(w.app.places.ssh(place).is_none(), "the place left the window");
+    assert!(
+        w.app.terminal.tabs.is_empty(),
+        "tabs close first, on the UI thread"
+    );
+    assert!(
+        w.app.places.ssh(place).is_none(),
+        "the place left the window"
+    );
     w.tick();
     assert_eq!(w.state(A), Some(ConnState::Idle));
     assert_eq!(w.notices(NoticeKind::Disconnected), 1);
@@ -536,9 +545,16 @@ fn disconnect_ends_tabs_then_helper_then_masters_newest_first_then_lock() {
     let log = &w.rig.log;
     let newest = "end:101:helper=Some(Closed):locked=true";
     let oldest = "end:100:helper=Some(Closed):locked=true";
-    assert!(at(log, "supervisor-ended") < at(log, newest), "{:?}", lines(log));
+    assert!(
+        at(log, "supervisor-ended") < at(log, newest),
+        "{:?}",
+        lines(log)
+    );
     assert!(at(log, newest) < at(log, oldest), "newest master first");
-    assert!(w.lock_free(A), "the lock goes last, once every master ended");
+    assert!(
+        w.lock_free(A),
+        "the lock goes last, once every master ended"
+    );
     assert!(w.app.ssh.registry.list()[0].live.is_none());
 }
 
@@ -565,7 +581,9 @@ fn disconnect_of_a_running_attempt_stops_it_and_frees_the_lock() {
     let mut w = World::one(AuthKind::Default);
     w.rig.hold_login.store(true, Ordering::SeqCst);
     registry::connect(&mut w.app, A, Started::User);
-    w.until("the master runs", |w| !w.rig.registered.lock().unwrap().is_empty());
+    w.until("the master runs", |w| {
+        !w.rig.registered.lock().unwrap().is_empty()
+    });
     disconnect(&mut w.app, A);
     w.until("stopped", |w| w.state(A) == Some(ConnState::Idle));
     assert!(lines(&w.rig.log).iter().any(|l| l.starts_with("end:100")));
@@ -583,7 +601,9 @@ fn disconnect_all_ends_every_connection_and_attempt() {
     w.up(A);
     w.rig.hold_login.store(true, Ordering::SeqCst);
     registry::connect(&mut w.app, b, Started::User);
-    w.until("b's master runs", |w| w.rig.registered.lock().unwrap().len() == 2);
+    w.until("b's master runs", |w| {
+        w.rig.registered.lock().unwrap().len() == 2
+    });
 
     disconnect_all(&mut w.app);
     let log = lines(&w.rig.log);
@@ -612,10 +632,18 @@ fn each_restart_gets_a_fresh_askpass_server_and_token_and_admits_its_own_pid_fir
     let masters = w.masters(A);
     restart(&w.rig, &Stop::default()).expect("first restart");
     restart(&w.rig, &Stop::default()).expect("second restart");
-    assert_eq!(w.rig.servers.load(Ordering::SeqCst), 3, "the connect's and one per restart");
+    assert_eq!(
+        w.rig.servers.load(Ordering::SeqCst),
+        3,
+        "the connect's and one per restart"
+    );
     assert_eq!(*w.rig.tokens.lock().unwrap(), vec!["token-2", "token-3"]);
     let reg = w.rig.registered.lock().unwrap().clone();
-    assert_eq!(reg[1..], [(101, 1, 2), (102, 2, 3)], "each new pid on its own server");
+    assert_eq!(
+        reg[1..],
+        [(101, 1, 2), (102, 2, 3)],
+        "each new pid on its own server"
+    );
     assert!(at(&w.rig.log, "register:101") < at(&w.rig.log, "login:101"));
     assert!(at(&w.rig.log, "register:102") < at(&w.rig.log, "login:102"));
     assert_eq!(pids(&masters), vec![100, 101, 102]);
@@ -627,11 +655,17 @@ fn each_restart_gets_a_fresh_askpass_server_and_token_and_admits_its_own_pid_fir
 fn a_restart_lets_go_of_masters_that_are_gone() {
     let mut w = World::one(AuthKind::Default);
     w.up(A);
-    w.rig.outcomes.lock().unwrap().push_back(Err(FailReason::Connect(
-        ConnectError::MasterGone,
-    )));
+    w.rig
+        .outcomes
+        .lock()
+        .unwrap()
+        .push_back(Err(FailReason::Connect(ConnectError::MasterGone)));
     assert!(restart(&w.rig, &Stop::default()).is_err());
-    assert_eq!(pids(&w.masters(A)), vec![100], "a failed restart keeps nothing");
+    assert_eq!(
+        pids(&w.masters(A)),
+        vec![100],
+        "a failed restart keeps nothing"
+    );
     disconnect(&mut w.app, A);
     crate::remote::wait_closed(&mut w.app);
 }
@@ -641,12 +675,19 @@ fn a_restart_answers_the_stored_secret_once_and_never_asks_the_user() {
     let mut w = World::one(AuthKind::Password);
     w.up(A);
     w.put_secret(SecretKind::Password, "pw");
-    w.rig.prompts.lock().unwrap().extend([PromptClass::Password, PromptClass::Password]);
+    w.rig
+        .prompts
+        .lock()
+        .unwrap()
+        .extend([PromptClass::Password, PromptClass::Password]);
     restart(&w.rig, &Stop::default()).expect("up");
     w.tick();
     let log = lines(&w.rig.log);
     assert!(log.contains(&"secret:101:pw".to_string()), "{log:?}");
-    assert!(log.contains(&"refuse:101".to_string()), "one secret per restart");
+    assert!(
+        log.contains(&"refuse:101".to_string()),
+        "one secret per restart"
+    );
     assert!(
         !w.events.iter().any(|e| matches!(
             e,
@@ -661,12 +702,18 @@ fn a_restart_answers_the_stored_secret_once_and_never_asks_the_user() {
 #[test]
 fn a_restart_gives_the_held_secret_when_the_keyring_has_none() {
     let mut w = World::one(AuthKind::Password);
-    w.app.ssh.registry.get_mut(&A).unwrap().hold(
-        SecretKind::Password,
-        Secret::new(b"held".to_vec()),
-    );
+    w.app
+        .ssh
+        .registry
+        .get_mut(&A)
+        .unwrap()
+        .hold(SecretKind::Password, Secret::new(b"held".to_vec()));
     w.up(A);
-    w.rig.prompts.lock().unwrap().push_back(PromptClass::Password);
+    w.rig
+        .prompts
+        .lock()
+        .unwrap()
+        .push_back(PromptClass::Password);
     restart(&w.rig, &Stop::default()).expect("up");
     assert!(lines(&w.rig.log).contains(&"secret:101:held".to_string()));
     assert!(w.store.calls().iter().all(|(op, _, _)| *op != MemOp::Get));
@@ -678,16 +725,24 @@ fn a_restart_gives_the_held_secret_when_the_keyring_has_none() {
 fn a_restart_refuses_a_host_key_question_and_stops_for_the_user() {
     let mut w = World::one(AuthKind::Default);
     w.up(A);
-    w.rig.prompts.lock().unwrap().push_back(PromptClass::HostKey {
-        key_type: "ED25519".into(),
-        fingerprint: "SHA256:x".into(),
-    });
+    w.rig
+        .prompts
+        .lock()
+        .unwrap()
+        .push_back(PromptClass::HostKey {
+            key_type: "ED25519".into(),
+            fingerprint: "SHA256:x".into(),
+        });
     let exit = FailReason::Login(LoginStop::HostKeyUnknown);
     w.rig.outcomes.lock().unwrap().push_back(Err(exit.clone()));
     assert_eq!(restart(&w.rig, &Stop::default()), Err(exit));
     assert!(lines(&w.rig.log).contains(&"refuse:101".to_string()));
     w.tick();
-    assert!(!w.events.iter().any(|e| matches!(e, ConnEvent::AskHostKey { .. })));
+    assert!(
+        !w.events
+            .iter()
+            .any(|e| matches!(e, ConnEvent::AskHostKey { .. }))
+    );
     disconnect(&mut w.app, A);
     crate::remote::wait_closed(&mut w.app);
 }
@@ -696,7 +751,11 @@ fn a_restart_refuses_a_host_key_question_and_stops_for_the_user() {
 fn a_restart_without_a_secret_needs_the_user_whatever_ssh_said() {
     let mut w = World::one(AuthKind::Password);
     w.up(A);
-    w.rig.prompts.lock().unwrap().push_back(PromptClass::Password);
+    w.rig
+        .prompts
+        .lock()
+        .unwrap()
+        .push_back(PromptClass::Password);
     let ssh = FailReason::Login(LoginStop::AuthFailed);
     w.rig.outcomes.lock().unwrap().push_back(Err(ssh));
     assert_eq!(
@@ -717,7 +776,11 @@ fn a_restart_after_the_stop_ends_its_master_at_once() {
         restart(&w.rig, &stop),
         Err(FailReason::Connect(ConnectError::Cancelled))
     );
-    assert_eq!(w.rig.starts.load(Ordering::SeqCst), 0, "no master starts after the stop");
+    assert_eq!(
+        w.rig.starts.load(Ordering::SeqCst),
+        0,
+        "no master starts after the stop"
+    );
     disconnect(&mut w.app, A);
     crate::remote::wait_closed(&mut w.app);
 }
@@ -726,7 +789,11 @@ fn a_restart_after_the_stop_ends_its_master_at_once() {
 fn a_drop_whose_restart_is_refused_stops_after_one_try_and_stops_automation() {
     let mut w = World::one(AuthKind::Password);
     w.up(A);
-    w.rig.prompts.lock().unwrap().push_back(PromptClass::Password);
+    w.rig
+        .prompts
+        .lock()
+        .unwrap()
+        .push_back(PromptClass::Password);
     w.put_secret(SecretKind::Password, "pw");
     let refused = FailReason::Login(LoginStop::AuthFailed);
     w.rig.outcomes.lock().unwrap().push_back(Err(refused));
@@ -745,8 +812,64 @@ fn a_drop_whose_restart_is_refused_stops_after_one_try_and_stops_automation() {
     );
     assert!(registry::list(&w.app)[0].automation_stopped());
     thread::sleep(Duration::from_millis(1500));
-    assert_eq!(w.rig.starts.load(Ordering::SeqCst), 1, "no second try after an auth failure");
-    assert!(!w.events.iter().any(|e| matches!(e, ConnEvent::AskSecret { .. })));
+    assert_eq!(
+        w.rig.starts.load(Ordering::SeqCst),
+        1,
+        "no second try after an auth failure"
+    );
+    assert!(
+        !w.events
+            .iter()
+            .any(|e| matches!(e, ConnEvent::AskSecret { .. }))
+    );
+    disconnect(&mut w.app, A);
+    crate::remote::wait_closed(&mut w.app);
+    assert!(w.lock_free(A));
+}
+
+#[test]
+fn a_retry_after_a_login_stop_connects_again_into_the_same_place() {
+    let mut w = World::one(AuthKind::Password);
+    let place = w.up(A);
+    w.rig
+        .prompts
+        .lock()
+        .unwrap()
+        .push_back(PromptClass::Password);
+    w.put_secret(SecretKind::Password, "pw");
+    let refused = FailReason::Login(LoginStop::AuthFailed);
+    w.rig.outcomes.lock().unwrap().push_back(Err(refused));
+    for h in w.rig.handles.lock().unwrap().iter() {
+        h.kill();
+    }
+    w.until("the stop shows", |w| {
+        matches!(w.state(A), Some(ConnState::Failed { .. }))
+    });
+
+    w.rig.new_helper();
+    registry::retry(&mut w.app, A);
+    w.until("connected again", |w| {
+        matches!(w.state(A), Some(ConnState::Connected { .. }))
+    });
+    assert_eq!(
+        w.state(A),
+        Some(ConnState::Connected { place }),
+        "the same place"
+    );
+    assert!(!registry::list(&w.app)[0].automation_stopped());
+    let end = Instant::now() + Duration::from_secs(5);
+    while !lines(&w.rig.log).iter().any(|l| l.starts_with("end:100")) {
+        assert!(
+            Instant::now() < end,
+            "the old master ends: {:?}",
+            lines(&w.rig.log)
+        );
+        thread::sleep(Duration::from_millis(2));
+    }
+    assert!(
+        !w.lock_free(A),
+        "the lock stays with the connection across the retry"
+    );
     disconnect(&mut w.app, A);
     crate::remote::wait_closed(&mut w.app);
     assert!(w.lock_free(A));
@@ -763,7 +886,11 @@ fn link_states_map_to_connection_states() {
         details: None,
     };
     let cases = [
-        (Some(LinkState::Connected), ConnState::Connected { place: p }, false),
+        (
+            Some(LinkState::Connected),
+            ConnState::Connected { place: p },
+            false,
+        ),
         (
             Some(LinkState::Stalled),
             ConnState::Busy(Busy::Reconnecting { n: 1 }),
@@ -775,7 +902,9 @@ fn link_states_map_to_connection_states() {
             false,
         ),
         (
-            Some(LinkState::Failed(FailReason::Login(LoginStop::KeyringLocked))),
+            Some(LinkState::Failed(FailReason::Login(
+                LoginStop::KeyringLocked,
+            ))),
             failed(Fail::KeyringLocked),
             true,
         ),
@@ -785,11 +914,17 @@ fn link_states_map_to_connection_states() {
             true,
         ),
         (
-            Some(LinkState::Failed(FailReason::Login(LoginStop::HostKeyUnknown))),
+            Some(LinkState::Failed(FailReason::Login(
+                LoginStop::HostKeyUnknown,
+            ))),
             failed(Fail::HostKeyUnknown),
             true,
         ),
-        (Some(LinkState::Failed(FailReason::GaveUp)), failed(Fail::Offline), false),
+        (
+            Some(LinkState::Failed(FailReason::GaveUp)),
+            failed(Fail::Offline),
+            false,
+        ),
         (
             Some(LinkState::Failed(FailReason::Version { server: 9 })),
             failed(Fail::ServerNotSupported { detail: None }),
@@ -830,10 +965,12 @@ fn remove_ends_the_connection_removes_the_helper_with_its_own_folder_and_both_se
     let mut w = World::one(AuthKind::Password);
     w.put_secret(SecretKind::Password, "pw");
     w.put_secret(SecretKind::Passphrase, "pp");
-    w.app.ssh.registry.get_mut(&A).unwrap().hold(
-        SecretKind::Password,
-        Secret::new(b"held".to_vec()),
-    );
+    w.app
+        .ssh
+        .registry
+        .get_mut(&A)
+        .unwrap()
+        .hold(SecretKind::Password, Secret::new(b"held".to_vec()));
     let own_dir = w.app.settings.remote.install_dir.clone();
     w.up(A);
     // A later change of the setting is not what this connection installed into (SEC-R1).
@@ -845,8 +982,13 @@ fn remove_ends_the_connection_removes_the_helper_with_its_own_folder_and_both_se
     }));
 
     remove(&mut w.app, A).expect("removed");
-    assert!(registry::list(&w.app).is_empty(), "the view and its held secret are gone");
-    w.until("the secrets are deleted", |w| w.app.ssh.registry.life.deletes.is_empty());
+    assert!(
+        registry::list(&w.app).is_empty(),
+        "the view and its held secret are gone"
+    );
+    w.until("the secrets are deleted", |w| {
+        w.app.ssh.registry.life.deletes.is_empty()
+    });
     crate::remote::wait_closed(&mut w.app);
     assert_eq!(w.notices(NoticeKind::Removed), 1);
     assert_eq!(w.notices(NoticeKind::SecretNotDeleted), 0);
@@ -857,10 +999,17 @@ fn remove_ends_the_connection_removes_the_helper_with_its_own_folder_and_both_se
     assert_eq!(uninstalls.len(), 1);
     assert_eq!(uninstalls[0].0, dir.display());
     let l = &w.rig.log;
-    assert!(at(l, "uninstall:locked=true") < at(l, "end:100"), "{:?}", lines(l));
+    assert!(
+        at(l, "uninstall:locked=true") < at(l, "end:100"),
+        "{:?}",
+        lines(l)
+    );
     assert!(w.lock_free(A));
     let list = Store::new(&w.rig.state).load().unwrap();
-    assert!(list.pending_delete.is_empty(), "both secrets deleted: nothing pending");
+    assert!(
+        list.pending_delete.is_empty(),
+        "both secrets deleted: nothing pending"
+    );
 }
 
 #[test]

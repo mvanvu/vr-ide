@@ -246,9 +246,9 @@ fn answer(ctx: &AnswerCtx<'_>, grants: &mut Grants, q: Question) {
             ctx.answers.set(LoginStop::NeedsInput);
         }
         Refusal::DefaultAuth | Refusal::WrongSecret | Refusal::SecondSecret => {}
-        Refusal::HostKeyNotUserStarted
-        | Refusal::HostKeyAfterSecret
-        | Refusal::SecondHostKey => ctx.answers.set(LoginStop::HostKeyUnknown),
+        Refusal::HostKeyNotUserStarted | Refusal::HostKeyAfterSecret | Refusal::SecondHostKey => {
+            ctx.answers.set(LoginStop::HostKeyUnknown)
+        }
     }
     let _ = q.reply.refuse();
 }

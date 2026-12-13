@@ -88,7 +88,12 @@ pub(crate) fn take_owned(app: &mut App, conn: ConnId, place: PlaceId) -> Option<
 /// The install folder of the connect that made connection `conn` up as place `place` (SEC-R1):
 /// what its removal cleans up on the server.
 pub(crate) fn install_dir(app: &App, conn: ConnId, place: PlaceId) -> Option<InstallDir> {
-    let v = app.ssh.registry.list().iter().find(|v| v.entry.id == conn)?;
+    let v = app
+        .ssh
+        .registry
+        .list()
+        .iter()
+        .find(|v| v.entry.id == conn)?;
     let live = v.live.as_ref().filter(|l| l.place == place)?;
     Some(live.install_dir.clone())
 }

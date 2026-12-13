@@ -20,11 +20,11 @@ use vr_remote::fs::RemoteFs;
 use vr_remote::ssh::master::{MasterAuth, MasterExit};
 
 use super::askpass::{Decision, GHost, Grants, Refusal};
-use super::connector::{Connectors, HeldCopy, Masters, Restarter, SshConnectors};
 use super::attempt::{
     self, Backend, Ended, IdLock, Job, MasterBackend, MasterHandle, Msg, Question, Questions,
     Reached, Reply,
 };
+use super::connector::{Connectors, HeldCopy, Masters, Restarter, SshConnectors};
 use super::model::{
     AskWhy, AuthKind, Busy, ConnEvent, ConnId, ConnState, Fail, NoticeKind, Rejected,
     SavedConnection, Secret, SecretKind, SecretStore, Started, StoreError, StoreKind, StoredSecret,
@@ -1045,6 +1045,13 @@ fn fail_view(app: &mut App, id: ConnId, fail: Fail, details: Option<String>) {
 /// or for an automatic connect after automation stopped; the 17th live connection is refused
 /// with a notice (SEC-S2-30).
 pub fn connect(app: &mut App, id: ConnId, started: Started) {
+    connect_with(app, id, started, &mut None);
+}
+
+/// [`connect`] with `kept`: the lock of `id` this window already holds (a retry of a live
+/// connection whose masters still end), used instead of taking it again; it is left in `kept`
+/// when no attempt starts.
+fn connect_with(app: &mut App, id: ConnId, started: Started, kept: &mut Option<IdLock>) {
     let lang = app.lang();
     let install_dir = app.settings.remote.install_dir.clone();
     let download = app.settings.remote.helper_download;
@@ -1082,17 +1089,21 @@ pub fn connect(app: &mut App, id: ConnId, started: Started) {
     let Some(state_dir) = state_dir else {
         return fail_view(app, id, Fail::HelperFailed { detail: None }, None);
     };
-    let lock = match attempt::lock_id(&state_dir, &id) {
-        Ok(Some(lock)) => lock,
-        Ok(None) => return fail_view(app, id, Fail::OtherWindow, None),
-        Err(e) => {
-            let d = attempt::text_details(&e.to_string());
-            return fail_view(app, id, Fail::HelperFailed { detail: d }, None);
-        }
+    let lock = match kept.take() {
+        Some(lock) => lock,
+        None => match attempt::lock_id(&state_dir, &id) {
+            Ok(Some(lock)) => lock,
+            Ok(None) => return fail_view(app, id, Fail::OtherWindow, None),
+            Err(e) => {
+                let d = attempt::text_details(&e.to_string());
+                return fail_view(app, id, Fail::HelperFailed { detail: d }, None);
+            }
+        },
     };
     let opts = match attempt::connect_options(&install_dir, download) {
         Ok(o) => o,
         Err(e) => {
+            *kept = Some(lock);
             let d = attempt::text_details(&crate::remote::connect::error_text(lang, &e));
             return fail_view(app, id, Fail::HelperFailed { detail: d }, None);
         }
@@ -1108,7 +1119,7 @@ pub fn connect(app: &mut App, id: ConnId, started: Started) {
         opts: Some(opts),
         folder: entry.start_folder.clone(),
     }) else {
-        drop(lock);
+        *kept = Some(lock);
         return fail_view(app, id, Fail::HelperFailed { detail: None }, None);
     };
     let a = new_attempt(
@@ -1159,13 +1170,17 @@ pub fn retry(app: &mut App, id: ConnId) {
     let Some(v) = reg.get_mut(&id) else {
         return;
     };
-    let Some(live) = v.live.take() else {
+    let Some(mut live) = v.live.take() else {
         return;
     };
     v.refill = Some(place);
     v.state = ConnState::Idle;
+    // The new connect keeps this window's lock while the old masters end; a connect that does
+    // not start hands it back, to go after those masters.
+    let mut kept = live.lock.take();
+    connect_with(app, id, Started::User, &mut kept);
+    live.lock = kept;
     crate::remote::retire_owned(app, place, live);
-    connect(app, id, Started::User);
 }
 
 /// Stops the attempt of `id`: open questions are refused and the worker ends the master; the
