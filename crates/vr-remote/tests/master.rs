@@ -26,9 +26,9 @@ use vr_remote::ssh::SshEndpoint;
 use vr_remote::ssh::argv::{ASKPASS_ENV, FORBIDDEN, HOST_KEY_WORDS, forbidden_word};
 use vr_remote::ssh::control::{ControlMaster, sweep_stale};
 use vr_remote::ssh::master::{
-    HostKeyCheck, MasterAuth, MasterEnd, MasterError, MasterExit, MasterSpec, SshVersion,
-    classify_exit, master_argv, master_config, parse_master_config, parse_version, spawn_master,
-    ssh_version,
+    HostKeyCheck, MasterAuth, MasterEnd, MasterError, MasterExit, MasterSpec, SshNames,
+    SshNamesError, SshVersion, classify_exit, master_argv, master_config, parse_master_config,
+    parse_version, spawn_master, ssh_version,
 };
 use vr_remote::ssh::process::STDERR_TAIL;
 
@@ -563,6 +563,125 @@ fn master_host_key_word_comes_from_ssh_g_with_n_and_never_turns_the_check_off() 
     let own = format!("ControlPath={}", cm.socket().unwrap().display());
     assert!(call.contains(&own), "{call:?}");
     assert!(!call.iter().any(|w| w.contains(".ssh/cm-")));
+}
+
+const NAMES: &str = "user deploy\nhostname build.example.org\nport 2222\n";
+
+fn names(out: &str) -> Result<SshNames, SshNamesError> {
+    parse_master_config(out.as_bytes()).names
+}
+
+#[test]
+fn master_config_reads_ssh_s_own_target_names_from_the_same_read() {
+    let want = SshNames {
+        user: "deploy".into(),
+        hostname: "build.example.org".into(),
+        host_key_alias: None,
+        port: 2222,
+    };
+    assert_eq!(names(NAMES), Ok(want.clone()));
+    // Keys are matched case-blind, like the other `ssh -G` keys.
+    assert_eq!(
+        names("User deploy\nHostName build.example.org\nPort 2222\n"),
+        Ok(want.clone())
+    );
+    let alias = |v: &str| names(&format!("{NAMES}hostkeyalias {v}\n"));
+    assert_eq!(
+        alias("pinned-name"),
+        Ok(SshNames {
+            host_key_alias: Some("pinned-name".into()),
+            ..want.clone()
+        })
+    );
+    // `none` is ssh's word for no alias, never an alias named "none".
+    assert_eq!(alias("none"), Ok(want.clone()));
+    assert_eq!(alias("NONE"), Ok(want.clone()));
+    assert_eq!(
+        names(&format!("{NAMES}port 22\n")),
+        Err(SshNamesError::Malformed("port"))
+    );
+    // The whole `ssh -G` read of the live test still carries the names.
+    let full = parse_master_config(
+        format!("{NAMES}stricthostkeychecking yes\nuserknownhostsfile /dev/null\n").as_bytes(),
+    );
+    assert_eq!(full.host_key, HostKeyCheck::Yes);
+    assert_eq!(full.names, Ok(want));
+}
+
+#[test]
+fn master_config_names_are_never_guessed_when_missing_or_malformed() {
+    use SshNamesError::{Malformed, Missing};
+    // A missing value is never defaulted (no port 22, no local user).
+    assert_eq!(names(""), Err(Missing("user")));
+    assert_eq!(names("user deploy\nport 2222\n"), Err(Missing("hostname")));
+    assert_eq!(names("user deploy\nhostname h\n"), Err(Missing("port")));
+    assert_eq!(names("hostname h\nport 22\n"), Err(Missing("user")));
+    // A key with no value is missing its value.
+    assert_eq!(
+        names("user deploy\nhostname h\nport\n"),
+        Err(Malformed("port"))
+    );
+    assert_eq!(names("user\nhostname h\nport 22\n"), Err(Malformed("user")));
+    // Ports outside 1..=65535 or with trailing text.
+    for bad in ["0", "65536", "-1", "22x", "0x16", "+22", "２２", "22 23"] {
+        assert_eq!(
+            names(&format!("user deploy\nhostname h\nport {bad}\n")),
+            Err(Malformed("port")),
+            "{bad:?}"
+        );
+    }
+    // Several words are never cut down to the first one.
+    assert_eq!(
+        names("user deploy x\nhostname h\nport 22\n"),
+        Err(Malformed("user"))
+    );
+    assert_eq!(
+        names("user deploy\nhostname h other\nport 22\n"),
+        Err(Malformed("hostname"))
+    );
+    assert_eq!(
+        names("user deploy\nhostname h\nport 22\nhostkeyalias a b\n"),
+        Err(Malformed("hostkeyalias"))
+    );
+    assert_eq!(
+        names("user deploy\nhostname h\nport 22\nhostkeyalias\n"),
+        Err(Malformed("hostkeyalias"))
+    );
+    // A key printed twice is ambiguous: no pick between the two.
+    assert_eq!(
+        names("user deploy\nhostname h\nhostname other\nport 22\n"),
+        Err(Malformed("hostname"))
+    );
+    assert_eq!(
+        names("user deploy\nhostname h\nport 22\nhostkeyalias a\nhostkeyalias none\n"),
+        Err(Malformed("hostkeyalias"))
+    );
+    // The malformed key is named even when an earlier key is missing.
+    assert_eq!(names("port 22x\n"), Err(Malformed("port")));
+    // The other settings still parse when the names do not.
+    let c = parse_master_config(b"stricthostkeychecking yes\nport x\n");
+    assert_eq!(c.host_key, HostKeyCheck::Yes);
+    assert_eq!(c.names, Err(Malformed("port")));
+}
+
+#[test]
+fn master_config_carries_the_names_from_the_one_ssh_g_run() {
+    let r = Rig::new();
+    let (ep, cm) = (r.ep(), r.cm());
+    r.set(
+        "ssh-g",
+        "user deploy\nhostname build.example.org\nport 2222\nhostkeyalias pinned-name\nuserknownhostsfile /dev/null\n",
+    );
+    let (m, up) = r.start_with(&cm);
+    assert_eq!(up, Ok(()));
+    let n = m.config().names.clone().expect("names");
+    assert_eq!(n.user, "deploy");
+    assert_eq!(n.hostname, "build.example.org");
+    assert_eq!(n.host_key_alias.as_deref(), Some("pinned-name"));
+    assert_eq!(n.port, 2222);
+    let reads = r.calls().iter().filter(|c| c[0] == "-G").count();
+    assert_eq!(reads, 1, "{:?}", r.calls());
+    m.end(&ep, &cm);
 }
 
 // ------------------------------------------------------------------------- the process
