@@ -341,8 +341,7 @@ session, when the saved session had none, or when `session.toml` cannot be read.
 `vr-ide <dir>`, `vr-ide <file>` and `vr-ide <workspace file>` always open what you name (or the
 current directory). With no folder:
 
-- The welcome screen says `No folder open` and shows two buttons, each with its key beside it:
-  `+ Add workspace` (`shift+f1`) and `SSH: Connect to Host…` (`ctrl+f1`). A click, or the key, runs it.
+- The welcome screen says `No folder open` and shows a `+ Add workspace` button (`shift+f1`); a click, or the key, runs it.
   The explorer says `No folder open` / `shift+f1: add one`, the status bar says `No folder open`
   and the window title is `vr-ide`.
 - **Add workspace** opens the in-IDE folder picker (below), titled `Add Workspace`. The folder you
