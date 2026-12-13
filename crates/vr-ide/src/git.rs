@@ -626,6 +626,16 @@ impl GitState {
         for b in self.file_blames.values_mut().filter(|b| b.serial == serial) {
             b.stale = true;
         }
+        self.drop_text_retries(|s, _| s == serial);
+    }
+
+    /// Drops the marks and inline-blame tries `hit(serial, path)` picks: what they read
+    /// changed, so the next read of it starts with all its tries.
+    fn drop_text_retries(&mut self, hit: impl Fn(u64, &Path) -> bool) {
+        self.retries.retain(|k, _| match k {
+            ReadKey::Marks(s, p, _) | ReadKey::Blame(s, p, _) => !hit(*s, p),
+            ReadKey::Head(_) | ReadKey::AheadBehind(_) => true,
+        });
     }
 
     /// A document on `path` was opened or closed: a new document starts at version 0 again,
@@ -645,6 +655,7 @@ impl GitState {
         }
         self.file_blames.remove(path);
         self.asked_file_blame.remove(path);
+        self.drop_text_retries(|_, p| p == path);
         // Answers still on their way describe the earlier document: never kept.
         for e in &mut self.repos {
             e.pending.retain(|id, p| {
@@ -670,6 +681,7 @@ impl GitState {
         if let Some(m) = self.marks.get_mut(path) {
             m.fresh = false;
         }
+        self.drop_text_retries(|_, p| p == path);
     }
 }
 
@@ -1547,6 +1559,7 @@ fn drain_git_events(git: &mut GitState) {
         } else {
             git.roots[i].state = discover(git, &root);
             git.roots[i].tries = 0;
+            git.roots[i].retry_at = None;
         }
     }
     let mut changed: Vec<u64> = Vec::new();
@@ -1736,8 +1749,10 @@ fn retry_later(git: &mut GitState, key: ReadKey, now: Instant) {
 
 /// Asks again what failed and is due: a root's discovery, a repo's HEAD and ahead/behind, and
 /// the marks and inline blame of a text still asked about (dropping their asked mark makes
-/// [`schedule`] ask for them, this same tick when the file is shown). A try for something that
-/// went (a root, a repo, a newer text) is dropped.
+/// [`schedule`] ask for them when the file is shown). A released marks or blame try keeps its
+/// count while nothing is asked for its path, so the bound holds whichever of the two runs
+/// first and however long the file stays hidden. A try for something that went (a root, a
+/// repo, a newer text) is dropped.
 fn retry_due(git: &mut GitState, now: Instant) {
     let roots: Vec<PathBuf> = git
         .roots
@@ -1761,12 +1776,19 @@ fn retry_due(git: &mut GitState, now: Instant) {
         }
     }
     let (repos, asked_marks, asked_blame) = (&git.repos, &git.asked_marks, &git.asked_blame);
+    let live = |s: u64| repos.iter().any(|e| e.serial == s);
     git.retries.retain(|k, _| match k {
-        ReadKey::Head(s) | ReadKey::AheadBehind(s) => repos.iter().any(|e| e.serial == *s),
-        ReadKey::Marks(s, p, v) => asked_marks.get(p) == Some(&(*s, *v)),
-        ReadKey::Blame(s, p, v) => asked_blame
-            .as_ref()
-            .is_some_and(|(bs, bp, bv)| bs == s && bp == p && bv == v),
+        ReadKey::Head(s) | ReadKey::AheadBehind(s) => live(*s),
+        // No asked mark: released below and not asked again yet. The `forget_*` calls drop
+        // the tries of a text that changed.
+        ReadKey::Marks(s, p, v) => match asked_marks.get(p) {
+            Some(a) => *a == (*s, *v),
+            None => live(*s),
+        },
+        ReadKey::Blame(s, p, v) => match asked_blame {
+            Some((bs, bp, bv)) => bs == s && bp == p && bv == v,
+            None => live(*s),
+        },
     });
     let due: Vec<ReadKey> = git
         .retries
