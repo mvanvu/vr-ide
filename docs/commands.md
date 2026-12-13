@@ -7,21 +7,18 @@ The list shows the matching slash commands with their arguments and a short desc
 
 - `Tab` completes the command name, then the argument: paths for `/save-as`, `/ws add`
   (folders), `/ws save` and `/ws open` (folders and `.vr-workspace` files), relative to the
-  project folder (`~` is your home folder); the file arguments of `/run` (after the program);
-  for `/ssh` the files of `-i`, `-F`, `-E`, `-S` and `-o IdentityFile=` (relative to the
-  workspace folder of the active file, as ssh resolves them) and, in the destination position,
-  the recent targets and the hosts of `~/.ssh/config`; the theme names, the workspace folders of
+  project folder (`~` is your home folder); the file arguments of `/run` (after the program); the theme names, the workspace folders of
   `/ws remove`, the numbers of `/ws recent` and `/recent`, the values of `/indent` and `/eol`,
   `en` / `vi` and the language ids of `/lang`, and for `/set` the setting names (with their value now), then
   `true` / `false`, the theme names or `en` / `vi` (for `language`). Hidden files are offered only when what you typed starts
   with `.`; a folder is read up to 1000 entries and at most 100 are offered.
-- One match is completed (a folder ends with `/`; a finished `/ssh` or `/run` word gets a
+- One match is completed (a folder ends with `/`; a finished `/run` word gets a
   space). Several: `Tab` fills in what they share and the input shows `tab: list (N)`; the next
   `Tab` (or the first, when nothing is shared) turns the list into the candidates with `i/N` beside
   the input. There `Tab` / `shift+tab` (or `up` / `down`) step through them, `Enter` takes the
   candidate without running it, `Esc` goes back to the text from before the list (a second `Esc`
   closes the window) and typing closes the list and edits. A row highlighted with `up` / `down`
-  before `Tab` is taken as it is (not in `/ssh`, where `Tab` completes the word being typed).
+  before `Tab` is taken as it is.
 - `Enter` runs the command. On a partial name it takes the highlighted command (a command that
   needs an argument is completed instead).
 - A command that does not exist, or a missing or wrong argument, shows an error under the input
@@ -82,17 +79,9 @@ or `ctrl+f8` / `ctrl+f9`, to change it) and falls back to the bottom while the e
 under 60 columns wide. A new terminal and closing one: the `+` and the `x` of each tab in the
 panel's tab bar, or `ctrl+n` / `ctrl+w` in a focused terminal (no slash command).
 
-`/ssh` (also: `ssh` and a space in the command window) lists the open SSH
-sessions, the recently used lines and the `Host` names of `~/.ssh/config`; type what you would
-type after `ssh ` in a terminal (`-i credentials/key user@host`, `-p 2222 user@host`,
-`-J jump host`; quotes and `\` work, no shell runs it) and press Enter on its row. Relative paths
-resolve in the workspace folder of the active file; the window shows `runs: ssh …` with them
-resolved. The session starts in a terminal tab and takes the whole window once the login
-succeeded; see "SSH sessions" in the README.
-
 `/remote` (also: `ctrl+f1`) adds a folder of an SSH
-host to this window as one more place, beside the local folders. The list shows the recent remote workspaces (`#1`, `#2`, …)
-and the `Host` names of `~/.ssh/config`; a typed `user@host`, `host` or `user@host:port` is
+host to this window as one more place, beside the local folders. The list shows the recent remote workspaces (`#1`, `#2`, …);
+a typed `user@host`, `host` or `user@host:port` is
 checked first ("SSH: not a valid target"). ssh logs in in a terminal tab that asks its own
 questions; a popup then shows the helper steps (`esc` cancels), and a folder picker lists the
 server's folders, starting in its home folder (`ctrl+o` opens the folder shown, `esc` cancels;
@@ -108,9 +97,9 @@ when connected, the helper vr-ide installed on the server. `~/.ssh` is never tou
 "Forget an SSH target" in docs/remote.md.
 
 `/remote forget [host]` forgets a saved target that has no section: with no word it lists every
-target the recent lists save (`remote-recent`, `ssh-recent`), once, and says where each is saved;
+target the recent lists save (`remote-recent`), once, and says where it is saved;
 after one question (Cancel selected) that names this window's rows of it, every entry of that
-target goes from both lists and both files, and nothing of any other target. Typed text that is
+target goes from the list and its file, and nothing of any other target. Typed text that is
 no saved target is the first row and Enter on it says nothing is saved (no question). A target
 with an open section gets the SSH: Forget Target… question instead. `~/.ssh` is never touched.
 `/remote fo` lists the `forget` word first (last when the typed text is a known host); a host
@@ -191,7 +180,6 @@ protocol does not send are marked).
 | `/term right` | Terminal panel on the right, for this session |
 | `/term bottom` | Terminal panel at the bottom, for this session |
 | `/run <command>` | Type the command and Enter into the terminal (opens one) |
-| `/ssh [ssh args]` | Open an SSH session, args as after ssh (none: list hosts) |
 | `/remote [host\|#n]` | Open a folder of an SSH host as this window's workspace (none: list hosts) |
 | `/remote forget [host]` | Forget a saved SSH target: its recent entries, after a question (none: list them); ~/.ssh is not touched |
 | `/ws add <folder>` | Add a folder to the workspace |

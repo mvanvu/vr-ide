@@ -604,8 +604,6 @@ fn remote_terminal_while_disconnected_no_tab_is_started() {
     assert!(app.terminal.tabs.is_empty());
 }
 
-// ---- AC-R19: no plain ssh from a remote window ----------------------------------------------
-
 // ---- SEC-R8: no local program, no local path ------------------------------------------------
 
 #[test]

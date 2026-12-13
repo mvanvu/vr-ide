@@ -179,7 +179,6 @@ const MARKED: &[(&str, &str, usize)] = &[
     // to its own recent list and helper (`Workspace::on`).
     ("app_workspace.rs", "local", 7),
     ("app_workspace.rs", "own-place", 2),
-    ("commands/completion.rs", "guarded", 1),
     // S10a2: per-section watches of an SSH place (its own section's folders); S13a: the two
     // `Tree::new` lines (no I/O; listings go through the place's file system).
     ("commands/explorer.rs", "guarded", 11),
@@ -200,7 +199,6 @@ const MARKED: &[(&str, &str, usize)] = &[
     ("commands/slash.rs", "local-state", 3),
     // S13b: a place's folder as the base, rename root and relative path of its own files.
     ("commands/slash.rs", "own-place", 3),
-    ("commands/ssh.rs", "guarded", 1),
     ("commands/terminal.rs", "guarded", 2),
     // The new local shell's folder is a `LocalPath` (S5, SEC-S6).
     ("commands/terminal.rs", "local", 2),

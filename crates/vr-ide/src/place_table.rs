@@ -27,10 +27,6 @@ const WORKSPACE_FILE: Where = LocalOnly("Saving a workspace file");
 pub const RECENT_WORKSPACES: Where = LocalOnly("Opening a recent workspace");
 /// SEC-R8: the folder picker lists the local disk, so a remote window never opens it.
 pub const LOCAL_FOLDER: Where = LocalOnly("Opening a local folder");
-/// A plain `ssh` tab runs `ssh` on this machine and its folder is LOCAL (`commands::ssh`
-/// `active_base`), whatever place is active: with the old remote window gone (AC-R19 was
-/// about that window) it runs from every place.
-const PLAIN_SSH: Where = Any;
 /// DC6 (02_plan-cleanup.md §3): the Disk Cleanup view scans and cleans this machine only (its
 /// docker, tool caches and LOCAL's build output); never while an SSH place is active.
 pub const DISK_CLEANUP: Where = LocalOnly("Disk Cleanup");
@@ -116,7 +112,6 @@ pub const COMMANDS: &[(&str, Where)] = &[
     ("workspace.open", Placed),
     ("workspace.save_as", WORKSPACE_FILE),
     ("workspace.open_recent", RECENT_WORKSPACES),
-    ("ssh.connect", PLAIN_SSH),
     // Refused by the command itself in a remote window ("already connected"), with the target.
     ("remote.connect", Any),
     // Act on the window's own link; a local window gets "not connected".
@@ -152,7 +147,6 @@ pub const SLASH: &[(&str, Where)] = &[
     ("term right", Any),
     ("term bottom", Any),
     ("run", Placed),
-    ("ssh", PLAIN_SSH),
     ("remote", Any),
     // FT-FORGET: rewrites only vr-ide's own recent lists in the local state folder (an open
     // place of the target gets the `remote.forget` question); no workspace path is touched.

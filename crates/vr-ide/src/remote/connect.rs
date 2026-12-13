@@ -32,7 +32,6 @@ use vr_remote::supervisor::{Connector, SshConnector};
 
 use crate::i18n::{self, Lang};
 use crate::ssh::Target;
-use crate::ssh::args::Line;
 use crate::ui::dialog::ConfirmDialog;
 
 /// How often the login watch asks whether the master answers.
@@ -430,11 +429,10 @@ impl Connect {
         lang: Lang,
     ) -> Result<Connect, StartError> {
         let target = Target::parse(req.target.trim()).ok_or(StartError::NotValid)?;
-        let line = Line::parse(target.as_str(), None).map_err(|_| StartError::NotValid)?;
         let install_dir =
             InstallDir::parse(&req.install_dir).map_err(|_| StartError::BadInstallDir)?;
         let plan = PlanRequest {
-            words: line.words().iter().map(OsString::from).collect(),
+            words: target.words().iter().map(OsString::from).collect(),
             state_dir: req.state_dir,
             runtime_dir: req.runtime_dir,
             path_env: req.path_env,

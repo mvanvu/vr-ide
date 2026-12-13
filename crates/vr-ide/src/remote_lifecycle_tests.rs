@@ -819,14 +819,7 @@ fn user_controlpath_no_o_exit() {
             vec![("PATH".into(), "/usr/bin:/bin".into())],
         )
         .expect("the login stand-in");
-        term::push_tab(
-            &mut app,
-            login,
-            PathBuf::from("/bin/sh"),
-            output,
-            None,
-            false,
-        );
+        term::push_tab(&mut app, login, PathBuf::from("/bin/sh"), output, false);
         let last = app.terminal.tabs.len() - 1;
         let login = term::take_tab(&mut app, last).unwrap();
         let pid = login.pid().expect("a pid");

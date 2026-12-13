@@ -6,17 +6,22 @@
 //! validator ([`super::Target::parse`]) and the folders must be absolute, one-line and free of
 //! control and direction characters, both when written and when read back: another program of
 //! the same user may have written the file, and a file that others could have written is
-//! ignored (same rules as `ssh-recent`). The file names hosts and server paths, so it is
+//! ignored. The file names hosts and server paths, so it is
 //! private (0600 in a 0700 folder) and replaced atomically. Every change reads, changes and
-//! writes the list under its own `remote-recent.lock` ([`super::recent::with_lock`]), so two
+//! writes the list under its own `remote-recent.lock` ([`with_lock`]), so two
 //! windows changing it at the same moment both keep their change.
 
-use std::io;
-use std::os::unix::fs::MetadataExt;
+use std::fs::{File, OpenOptions};
+use std::io::{self, Write};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use rustix::fs::{FlockOperation, OFlags};
+use rustix::io::Errno;
 
 use super::Target;
-use super::recent::{LOCK_WAIT, with_lock, write_records};
+use crate::recovery::{create_private_dir, create_private_file};
 
 /// Entries kept at most (plan: at most 20).
 pub const MAX: usize = 20;
@@ -161,4 +166,114 @@ fn store(path: &Path, list: Vec<Entry>) -> io::Result<Vec<Entry>> {
         list.pop();
     }
     write_records(path, &records).map(|()| list)
+}
+
+/// How long a change waits for another window's change of the same list. A change holds the
+/// lock for one read and one small write, so a longer wait means a stuck holder: the change
+/// then fails rather than freezing the window.
+pub(super) const LOCK_WAIT: Duration = Duration::from_secs(2);
+/// Longest sleep between two tries of a held lock.
+const LOCK_POLL_MAX: Duration = Duration::from_millis(8);
+
+/// The lock file of the list at `path`: `<list>.lock` beside it. The list itself is replaced
+/// by a rename on every change, so the lock lives on a file that is never replaced.
+pub(super) fn lock_path(path: &Path) -> io::Result<PathBuf> {
+    let name = path
+        .file_name()
+        .ok_or_else(|| io::Error::other("the recent file has no name"))?;
+    let mut lock = name.to_owned();
+    lock.push(".lock");
+    Ok(path.with_file_name(lock))
+}
+
+/// Runs `f` while holding the exclusive lock of the list at `path` ([`lock_path`]), waiting at
+/// most `wait` for another holder. `f` only reads and writes this one list: it never takes
+/// another list's lock, waits for the user or calls out, so no two locks are ever held at once
+/// and the lock is held for one read and one small write.
+///
+/// The lock is released when the lock file is closed: when this returns, when `f` panics
+/// (unwinding drops it) and, for a process that dies holding it, by the kernel. The descriptor
+/// is close-on-exec, so a child started meanwhile keeps it only until its exec. A lock file
+/// that is not the user's own regular file (a link is not followed) is refused, and so is a
+/// lock held longer than `wait` (`ErrorKind::WouldBlock`); `f` does not run then, so nothing
+/// is written.
+pub(super) fn with_lock<T>(
+    path: &Path,
+    wait: Duration,
+    f: impl FnOnce() -> io::Result<T>,
+) -> io::Result<T> {
+    let lock_file = lock_path(path)?;
+    let dir = path
+        .parent()
+        .ok_or_else(|| io::Error::other("the recent file has no folder"))?;
+    create_private_dir(dir)?;
+    let lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags((OFlags::NOFOLLOW | OFlags::CLOEXEC).bits() as i32)
+        .open(&lock_file)?;
+    let m = lock.metadata()?;
+    if !m.file_type().is_file() || m.uid() != rustix::process::getuid().as_raw() {
+        return Err(io::Error::other(
+            "the recent list's lock file is not your own regular file",
+        ));
+    }
+    take(&lock, wait)?;
+    let out = f();
+    // Closing the file releases the lock.
+    drop(lock);
+    out
+}
+
+/// Takes the exclusive `flock` of `lock`, trying again with a growing sleep until `wait` ends.
+fn take(lock: &File, wait: Duration) -> io::Result<()> {
+    let deadline = Instant::now() + wait;
+    let mut sleep = Duration::from_millis(1);
+    loop {
+        match rustix::fs::flock(lock, FlockOperation::NonBlockingLockExclusive) {
+            Ok(()) => return Ok(()),
+            Err(Errno::INTR) => {}
+            Err(Errno::WOULDBLOCK) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WouldBlock,
+                        "another window is changing the recent list",
+                    ));
+                }
+                std::thread::sleep(sleep.min(deadline - now));
+                sleep = (sleep * 2).min(LOCK_POLL_MAX);
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+}
+
+/// Replaces the file at `path` with `records`, one per line: written to a private temp file in
+/// the same folder (so the rename never crosses file systems), synced, then renamed over it.
+/// Called under the list's lock only ([`with_lock`]), which makes this the only writer: one temp
+/// name serves, and a temp left by a run that died before its rename is removed first.
+pub(super) fn write_records(path: &Path, records: &[String]) -> io::Result<()> {
+    let dir = path
+        .parent()
+        .ok_or_else(|| io::Error::other("the recent file has no folder"))?;
+    create_private_dir(dir)?;
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let tmp = dir.join(format!(".{name}.tmp"));
+    let _ = std::fs::remove_file(&tmp);
+    let written = (|| {
+        let mut f = create_private_file(&tmp)?;
+        for r in records {
+            writeln!(f, "{r}")?;
+        }
+        f.sync_all()?;
+        std::fs::rename(&tmp, path)
+    })();
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    written
 }

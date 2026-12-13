@@ -1336,7 +1336,7 @@ fn palette_key_column_shows_the_one_key() {
     }
 }
 
-/// The SSH commands (ctrl+f1, `/remote`, `/ssh`, the SSH sections) are neither listed nor found
+/// The SSH commands (ctrl+f1, `/remote`, the SSH sections) are neither listed nor found
 /// by the palette; they stay registered for their keys.
 #[test]
 fn palette_hides_every_ssh_command_but_they_stay_registered() {
@@ -1345,7 +1345,6 @@ fn palette_hides_every_ssh_command_but_they_stay_registered() {
         "remote.disconnect",
         "remote.retry",
         "remote.forget",
-        "ssh.connect",
     ];
     let (mut app, _) = test_app(Path::new("/p"));
     app.run_command("app.palette", CmdArgs::None);

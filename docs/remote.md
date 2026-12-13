@@ -56,7 +56,6 @@ dropped, or was restored from the session, is filled again by connecting it.
 - Some features work on the local disk only. While an SSH place is the active one they say
   "<feature> is not available in an SSH workspace yet" (list in
   [Not available yet](#not-available-yet)); with the local place active they work as always.
-  A plain `/ssh` tab runs `ssh` on this machine whichever place is active.
 - The window title names the local workspace only. A server is shown by its explorer section,
   its tabs and the status row.
 
@@ -71,10 +70,10 @@ Three ways, in any window (with or without a folder):
 
 Steps:
 
-1. **Host list.** It shows the recent remote workspaces (`#1`, `#2`, …, newest first) and the
-   `Host` names of `~/.ssh/config`. Typing filters the list; a typed `host`, `user@host` or
+1. **Host list.** It shows the recent remote workspaces (`#1`, `#2`, …, newest first).
+   Typing filters the list; a typed `host`, `user@host` or
    `user@host:port` names a new host. A target that does not parse shows "SSH: not a valid
-   target". Free ssh options are not accepted here (they stay with plain `/ssh` tabs). With no
+   target". Free ssh options are not accepted here. With no
    hosts configured the list says "no hosts in ~/.ssh/config; type user@host".
 2. **Login tab.** A terminal tab "SSH login: host" opens and runs ssh. ssh asks every question
    itself there (host key, password, passphrase, 2FA). vr-ide never reads, stores or logs what you
@@ -200,8 +199,7 @@ longer offers it. One question names what goes, with **Cancel** selected:
 
 - the SSH place and its section; a connected place is disconnected first, and its terminals
   and open files close (unsaved changes are not kept, the question names them);
-- its entry in the saved session (written at once) and its rows in `remote-recent` and
-  `ssh-recent`;
+- its entry in the saved session (written at once) and its rows in `remote-recent`;
 - the recovery copies of its unsaved server files that the question lists (count and names).
   The saved session keeps the server's host name and helper install id once the place has
   connected, so the copies are found even before it connects again. An entry saved before vr-ide
@@ -229,11 +227,11 @@ Connecting again later is a new connect: a typed target or a `Host` of `~/.ssh/c
 ### A saved target without a section
 
 `/remote forget [host]`, typed in the command window, reaches a target that has no section in
-the window, for example one you connected to with `/remote` or `/ssh` earlier. With no word the list shows every target that
-`remote-recent` and `ssh-recent` save, once (`ssh://bob@H`, `-l bob h` and `bob@h` are one
-target), and says how many entries of each list it has. Enter asks one question with **Cancel**
+the window, for example one you connected to with `/remote` earlier. With no word the list shows every target that
+`remote-recent` saves, once (`ssh://bob@H`, `-l bob h` and `bob@h` are one
+target), and says how many entries it has. Enter asks one question with **Cancel**
 selected that names this window's entries of that target; **Forget** removes every entry of that
-target from this window's lists and from both files, also one another window wrote since this
+target from this window's list and from its file, also one another window wrote since this
 window read them (each file rewritten atomically, only when it held one). Nothing else changes:
 `~/.ssh`, recovery copies and the helper on a server stay. A typed target goes through the same
 target check as `/remote` ("SSH: not a valid target"). Typed text that is no saved target is the
@@ -244,8 +242,7 @@ another vr-ide window are its own and are read again from the files when it next
 target.
 
 In the `/remote` list, a typed start of `forget` (`/remote fo`) lists the word `forget` first, so
-Enter puts `/remote forget ` in the input; when the typed text is itself a host of `~/.ssh/config`
-or of a recent remote workspace, that host stays first and the word comes last. A host literally
+Enter puts `/remote forget ` in the input; when the typed text is itself a host of a recent remote workspace, that host stays first and the word comes last. A host literally
 named `forget` is listed as `ssh://forget` and opens with Enter; typed, it is `/remote ssh://forget`.
 
 ## Session restore

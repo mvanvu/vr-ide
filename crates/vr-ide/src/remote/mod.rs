@@ -658,7 +658,7 @@ fn open_login(
     let env = vec![(std::ffi::OsString::from("PATH"), path_env)];
     match terminal::spawn_link_login(app, &output, &program, args, cwd, extras, env) {
         Ok(term) => {
-            terminal::push_tab(app, term, program, output, None, true);
+            terminal::push_tab(app, term, program, output, true);
             if let Some(tab) = app.terminal.tabs.last_mut() {
                 tab.connect_login = Some(label);
             }

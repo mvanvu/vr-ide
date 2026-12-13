@@ -529,8 +529,8 @@ impl App {
         (self.active < self.docs.len() && view.title.is_none()).then_some(view.place)
     }
 
-    /// The place a terminal tab runs in: its own ([`TermTab::place`]); a shell, an `/ssh`
-    /// session and a login are programs on this machine (LOCAL).
+    /// The place a terminal tab runs in: its own ([`TermTab::place`]); a shell
+    /// and a login are programs on this machine (LOCAL).
     pub fn tab_place(&self, tab: &TermTab) -> PlaceId {
         tab.place()
     }

@@ -9,9 +9,8 @@ use ratatui::backend::TestBackend;
 
 use crate::app::{App, Focus};
 use crate::app_tests::test_app;
-use crate::commands::completion::{self, Phase, SshSlot};
+use crate::commands::completion::Phase;
 use crate::slash_tests::{input, key, slash, titles, typ};
-use crate::ssh::recent::Entry;
 
 fn back_tab(app: &mut App) {
     app.handle_key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT));
@@ -62,17 +61,6 @@ impl Fx {
         std::fs::write(project.join("README.md"), "").unwrap();
         let (mut app, _) = test_app(&project);
         app.open_path(&project.join("session.rs")).unwrap();
-        // The temp folder is the home: the base folder shows as `~/DEV/…` (S5).
-        let home = dir.path().to_path_buf();
-        std::fs::create_dir_all(home.join(".ssh")).unwrap();
-        std::fs::write(
-            home.join(".ssh/config"),
-            "Host app.example.vn\nHost app-staging\nHost bastion\nHost git.example.com\n",
-        )
-        .unwrap();
-        app.ssh.home = Some(home);
-        app.ssh.recent =
-            vec![Entry::new("-i credentials/id_example root@app.example.vn", None).unwrap()];
         Fx { dir, app }
     }
 
@@ -227,123 +215,6 @@ fn listing_is_bounded_and_unsafe_names_are_skipped() {
     assert!(titles(app).iter().all(|t| !t.contains('\u{1b}')));
 }
 
-// ---- /ssh -----------------------------------------------------------------------------------
-
-#[test]
-fn ssh_classifier_positions() {
-    use SshSlot::*;
-    assert_eq!(completion::ssh_slot_at_end(""), Host(0));
-    assert_eq!(completion::ssh_slot_at_end("ro"), Host(0));
-    assert_eq!(completion::ssh_slot_at_end("-i "), Path(3));
-    assert_eq!(completion::ssh_slot_at_end("-i cred"), Path(3));
-    assert_eq!(completion::ssh_slot_at_end("-icred"), Path(2));
-    assert_eq!(completion::ssh_slot_at_end("-F c"), Path(3));
-    assert_eq!(completion::ssh_slot_at_end("-o IdentityFile=c"), Path(16));
-    assert_eq!(completion::ssh_slot_at_end("-oidentityfile=c"), Path(15));
-    assert_eq!(completion::ssh_slot_at_end("-o Port=2"), Other);
-    assert_eq!(completion::ssh_slot_at_end("-p 22"), Other);
-    assert_eq!(completion::ssh_slot_at_end("-p 22 h"), Host(6));
-    assert_eq!(completion::ssh_slot_at_end("-i k -A ro"), Host(8));
-    assert_eq!(
-        completion::ssh_slot_at_end("host ls"),
-        Other,
-        "remote command"
-    );
-    assert_eq!(completion::ssh_slot_at_end("-v"), Other);
-    assert_eq!(
-        completion::ssh_slot_at_end("-i"),
-        Other,
-        "the option itself"
-    );
-    assert_eq!(completion::ssh_slot_at_end("-i my\\ k"), Path(3));
-}
-
-#[test]
-fn ssh_identity_completes_files_of_the_active_files_root() {
-    let mut f = Fx::new("example");
-    let app = &mut f.app;
-    slash(app, "/ssh -i cred");
-    key(app, KeyCode::Tab);
-    assert_eq!(input(app), "/ssh -i credentials/");
-    key(app, KeyCode::Tab);
-    assert_eq!(
-        input(app),
-        "/ssh -i credentials/id_example",
-        "the common part"
-    );
-    key(app, KeyCode::Tab);
-    assert_eq!(
-        titles(app),
-        [
-            "credentials/id_example",
-            "credentials/id_example.pub",
-            "credentials/id_example_deploy"
-        ]
-    );
-    key(app, KeyCode::Esc);
-    crate::slash_tests::set(app, "/ssh -i credentials/id_example.");
-    key(app, KeyCode::Tab);
-    assert_eq!(
-        input(app),
-        "/ssh -i credentials/id_example.pub ",
-        "a finished argument gets a space"
-    );
-    crate::slash_tests::set(app, "/ssh -o IdentityFile=credentials/id_example_");
-    key(app, KeyCode::Tab);
-    assert_eq!(
-        input(app),
-        "/ssh -o IdentityFile=credentials/id_example_deploy "
-    );
-}
-
-#[test]
-fn ssh_path_names_with_spaces_are_escaped() {
-    let mut f = Fx::new("example");
-    std::fs::write(f.dev().join("example/my key"), "").unwrap();
-    let app = &mut f.app;
-    slash(app, "/ssh -i my");
-    key(app, KeyCode::Tab);
-    assert_eq!(input(app), "/ssh -i my\\ key ");
-}
-
-#[test]
-fn ssh_destination_completes_config_hosts_and_recent_targets() {
-    let mut f = Fx::new("example");
-    let app = &mut f.app;
-    slash(app, "/ssh -i credentials/id_example b");
-    key(app, KeyCode::Tab);
-    assert_eq!(input(app), "/ssh -i credentials/id_example bastion ");
-    crate::slash_tests::set(app, "/ssh -i credentials/id_example ");
-    key(app, KeyCode::Tab);
-    assert_eq!(phase(app), Some(Phase::List(0)));
-    assert_eq!(
-        titles(app),
-        [
-            "root@app.example.vn",
-            "app.example.vn",
-            "app-staging",
-            "bastion",
-            "git.example.com"
-        ]
-    );
-    let keys: Vec<String> = app
-        .palette
-        .as_ref()
-        .unwrap()
-        .items
-        .iter()
-        .map(|i| i.keys.clone())
-        .collect();
-    assert_eq!(keys[0], "recent");
-    assert_eq!(keys[1], "~/.ssh/config");
-    // Past the destination (the remote command) nothing is completed.
-    key(app, KeyCode::Esc);
-    crate::slash_tests::set(app, "/ssh bastion ls ");
-    key(app, KeyCode::Tab);
-    assert_eq!(input(app), "/ssh bastion ls ");
-    assert_eq!(phase(app), None);
-}
-
 // ---- /run ----------------------------------------------------------------------------------------
 
 #[test]
@@ -421,60 +292,5 @@ fn renders_common_part_and_lists() {
             row(&t, area.y + 1)
         );
         insta::assert_snapshot!(format!("palette_tab_list_{w}x{h}"), frame(&t, &tmp));
-    }
-}
-
-#[test]
-fn renders_ssh_path_and_host_lists() {
-    for (w, h) in [(120, 40), (80, 24)] {
-        let mut f = Fx::new("example");
-        let tmp = f.dir.path().to_path_buf();
-        let app = &mut f.app;
-        slash(app, "/ssh -i credentials/id_example");
-        key(app, KeyCode::Tab);
-        let t = draw(app, w, h);
-        let text = frame(&t, &tmp);
-        assert!(
-            text.contains("files in ~/DEV/example (workspace folder of the active file)"),
-            "{text}"
-        );
-        insta::assert_snapshot!(format!("palette_ssh_path_{w}x{h}"), text);
-        key(app, KeyCode::Esc);
-        crate::slash_tests::set(app, "/ssh -i credentials/id_example ");
-        key(app, KeyCode::Tab);
-        let t = draw(app, w, h);
-        let text = frame(&t, &tmp);
-        assert!(text.contains("runs: ssh -i /tmp/vrT4"), "{text}");
-        insta::assert_snapshot!(format!("palette_ssh_host_{w}x{h}"), text);
-    }
-}
-
-#[test]
-fn a_completed_destination_gets_a_space_and_shows_what_runs() {
-    let mut f = Fx::new("example");
-    let tmp = f.dir.path().to_path_buf();
-    let app = &mut f.app;
-    slash(app, "/ssh git");
-    key(app, KeyCode::Tab);
-    assert_eq!(input(app), "/ssh git.example.com ");
-    let t = draw(app, 80, 24);
-    let text = frame(&t, &tmp);
-    assert!(text.contains("runs: ssh git.example.com"), "{text}");
-    // The list is not open: Enter acts as usual and the next edit drops the line.
-    assert!(!completion::list_open(app));
-    typ(app, "x");
-    assert_eq!(phase(app), None);
-}
-
-/// Tab with nothing to complete leaves what was typed in `/ssh`.
-#[test]
-fn tab_with_no_candidates_keeps_the_typed_ssh_line() {
-    let mut f = Fx::new("vr-ide");
-    let app = &mut f.app;
-    for typed in ["/ssh -i /nonexistent-zz/", "/ssh -o Foo=bar"] {
-        key(app, KeyCode::Esc);
-        slash(app, typed);
-        key(app, KeyCode::Tab);
-        assert_eq!(input(app), typed);
     }
 }

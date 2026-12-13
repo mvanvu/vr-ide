@@ -173,7 +173,6 @@ A `ctrl+space` binding you add to `[terminal]` wins over the NUL rule.
 | `edit.indent` | Indent (`tab` in edit mode) |
 | `focus.cycle` | Focus Next Part (`tab` in read mode) |
 | `workspace.add_folder` | Workspace: Add Folder… (opens `/ws add `) |
-| `ssh.connect` | SSH: Connect to Host (not in the palette, run it as `/ssh `: opens `/ssh `: open sessions, recent lines, `~/.ssh/config` hosts) |
 | `workspace.remove_folder` | Workspace: Remove Folder (the root row under the explorer cursor, else `/ws remove `; also on a root row's right-click menu as "Remove Folder from Workspace"; files on disk are never touched) |
 | `workspace.save_as` | Workspace: Save As… (opens `/ws save `) |
 | `workspace.open` | Workspace: Open… (opens `/ws open `: a folder or a `.vr-workspace` file) |
