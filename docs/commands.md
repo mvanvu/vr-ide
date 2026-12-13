@@ -65,10 +65,7 @@ the terminal is recorded (`npm run dev`, `make`, `cargo watch` with their childr
 pipeline, a redirect, a background job or an interactive shell.
 The new vr-ide (a window started as the desktop launcher starts it, or the terminal UI in the same
 terminal) reopens the folders, files, layout and terminals, types each recorded command into its terminal (the folder it was typed in) and
-says so: "Reloaded: 2 terminals re-ran their command; 1 command not run again (…)". Each SSH place
-comes back as session restore brings it back: a disconnected `SSH: <target>` section with its saved
-server folders, connected only when you press Enter on its header (see "Session restore" in
-[remote.md](remote.md)).
+says so: "Reloaded: 2 terminals re-ran their command; 1 command not run again (…)".
 `/reload-file` (palette: Reload File from Disk) reads the active file from disk again.
 
 `/theme` changes the theme for this session; set `theme` in `settings.toml` to keep it.
@@ -78,32 +75,6 @@ On the right the panel takes `terminal_width_percent` of the editor column (drag
 or `ctrl+f8` / `ctrl+f9`, to change it) and falls back to the bottom while the editor column is
 under 60 columns wide. A new terminal and closing one: the `+` and the `x` of each tab in the
 panel's tab bar, or `ctrl+n` / `ctrl+w` in a focused terminal (no slash command).
-
-`/remote` (also: `ctrl+f1`) adds a folder of an SSH
-host to this window as one more place, beside the local folders. The list shows the recent remote workspaces (`#1`, `#2`, …);
-a typed `user@host`, `host` or `user@host:port` is
-checked first ("SSH: not a valid target"). ssh logs in in a terminal tab that asks its own
-questions; a popup then shows the helper steps (`esc` cancels), and a folder picker lists the
-server's folders, starting in its home folder (`ctrl+o` opens the folder shown, `esc` cancels;
-a recent row opens its folders directly). Nothing local is closed: the window gains the section
-`SSH: <target>` with that folder and a terminal tab `SSH: <host>` on the server; `remote.install_dir` and
-`remote.helper_download` in settings.toml say where the helper goes and whether it may be
-downloaded.
-
-SSH: Forget Target… (`remote.forget`, not in the command palette: the right-click menu of an `SSH: <target>` section
-header) removes everything vr-ide keeps for that target after one question (Cancel selected):
-the section, its session entry, its recent entries, the recovery copies the question lists and,
-when connected, the helper vr-ide installed on the server. `~/.ssh` is never touched; see
-"Forget an SSH target" in docs/remote.md.
-
-`/remote forget [host]` forgets a saved target that has no section: with no word it lists every
-target the recent lists save (`remote-recent`), once, and says where it is saved;
-after one question (Cancel selected) that names this window's rows of it, every entry of that
-target goes from the list and its file, and nothing of any other target. Typed text that is
-no saved target is the first row and Enter on it says nothing is saved (no question). A target
-with an open section gets the SSH: Forget Target… question instead. `~/.ssh` is never touched.
-`/remote fo` lists the `forget` word first (last when the typed text is a known host); a host
-literally named `forget` is listed and typed as `ssh://forget`.
 
 Git (read only): in a folder that is a git repository (or inside one) the gutter marks the lines
 of the active file that differ from the git index, unsaved changes included: a bar for added and
@@ -180,8 +151,6 @@ protocol does not send are marked).
 | `/term right` | Terminal panel on the right, for this session |
 | `/term bottom` | Terminal panel at the bottom, for this session |
 | `/run <command>` | Type the command and Enter into the terminal (opens one) |
-| `/remote [host\|#n]` | Open a folder of an SSH host as this window's workspace (none: list hosts) |
-| `/remote forget [host]` | Forget a saved SSH target: its recent entries, after a question (none: list them); ~/.ssh is not touched |
 | `/ws add <folder>` | Add a folder to the workspace |
 | `/ws remove [root]` | Remove a workspace folder (default: the active file's) |
 | `/ws save [file]` | Save the workspace folders to a .vr-workspace file |

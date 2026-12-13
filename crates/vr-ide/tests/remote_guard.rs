@@ -77,11 +77,6 @@ const ALLOWED_PROGRAMS: &[&str] = &["ssh", "curl"];
 /// server that landed on this disk, which only this check sees in [`Layout::Home`] (review R35
 /// F2).
 const OWN_STATE: &[&str] = &[
-    // The recent remote rows a remote window keeps (ssh/remote_recent.rs), and the lock every
-    // change of them holds (ssh/remote_recent.rs `with_lock`); its temp file is renamed away before
-    // any snapshot.
-    "remote-recent",
-    "remote-recent.lock",
     // session.toml, the recent workspaces and the recent files (vr-ide's own state).
     "session.toml",
     "recent.toml",
@@ -879,7 +874,7 @@ fn alive(h: &Host) -> bool {
 
 /// The self-tests' turn to local within a step: the user leaves the SSH place for LOCAL (the
 /// editor focused with no server tab, LOCAL the place last used), the place staying open. The
-/// sweep's `remote.disconnect` closes the place for real since S10b (its tabs, its section and
+/// sweep's close of a place is real since S10b (its tabs, its section and
 /// its connection end, so the next step gets a spare connection, [`Sweep::with_host`]); this
 /// turn closes nothing.
 fn leave_place(app: &mut App) {
@@ -1669,8 +1664,7 @@ impl<'a> Sweep<'a> {
     }
 
     /// `f` with the (first) server on a live connection: the sweep's own, or a spare one once
-    /// a step ended that connection (a command that ends a link, `remote.disconnect`, does so
-    /// by design).
+    /// a step ended that connection (a step that ends a link does so by design).
     fn with_host<R>(&self, f: impl FnOnce(&Host) -> R) -> R {
         let mut spare = self.spare.borrow_mut();
         if spare.is_none() && alive(self.host) {
@@ -2659,29 +2653,17 @@ fn remote_guard_home_overlap_explorer_commands() {
     assert!(!local.join("probe.txt").exists());
 }
 
-/// AC-R20, SEC-R9, SEC-S5 (rider of R25's QC): a `--session` window that holds an SSH place
-/// with the server folder, a tab, an expanded folder and a server terminal
-/// saves session.toml with `roots`, tabs, expanded folders and terminal folders
-/// empty, and the server paths nowhere but in the place's own `[[ssh]]` entry. The recent files
-/// hold nothing of it. Started again, the session opens no folder and nothing local, and
-/// connects nothing. The `[[ssh]]` entry, the restored disconnected section and the recent
-/// remote row are [`remote_guard_session_saves_the_server_folder_in_remote`] (S11).
+/// AC-R20, SEC-R9, SEC-S5: a `--session` window that holds an SSH place with the server folder,
+/// a tab, an expanded folder and a server terminal saves session.toml with `roots`, tabs,
+/// expanded folders and terminal folders empty and the server folder nowhere in it. The recent
+/// files hold nothing of it. Started again, the session opens no folder, no SSH place and
+/// nothing local, and connects nothing.
 #[test]
 fn remote_guard_session_keeps_the_server_folder_out_of_roots() {
-    session_case(false);
+    session_case();
 }
 
-/// The S11 half of [`remote_guard_session_keeps_the_server_folder_out_of_roots`]: the saved
-/// session holds the server folder and its expanded folder in the place's `[[ssh]]` entry for
-/// its target, and the session started again shows the place as a disconnected section with
-/// that folder and lists it as a recent remote row.
-#[test]
-fn remote_guard_session_saves_the_server_folder_in_remote() {
-    session_case(true);
-}
-
-/// The session case; `remote_rows` adds the `[[ssh]]`, section and recent-row checks (S11).
-fn session_case(remote_rows: bool) {
+fn session_case() {
     let _g = serial();
     let m = Machine::new(Layout::Plain);
     let host = Host::serving(&m);
@@ -2711,25 +2693,14 @@ fn session_case(remote_rows: bool) {
             assert!(saved.roots.is_empty(), "no local root: {text}");
             assert!(saved.tabs.is_empty() && saved.expanded.is_empty(), "{text}");
             assert!(saved.terminal.folders.is_empty(), "{text}");
-            // A server path is written only in an `[[ssh]]` entry: the text names the server
-            // folder exactly as often as those entries' folders and expanded folders do.
-            let in_entries = (saved.ssh.iter())
-                .flat_map(|e| e.folders.iter().chain(&e.expanded))
-                .filter(|p| p.starts_with(r))
-                .count();
-            assert_eq!(
-                text.matches(r.to_str().unwrap()).count(),
-                in_entries,
-                "the server folder in [[ssh]] only: {text}"
+            assert!(
+                !text.contains(r.to_str().unwrap()),
+                "the server folder is not saved: {text}"
             );
-            assert!(!text.contains("[remote]"), "{text}");
-            if remote_rows {
-                let entry = saved.ssh.first().expect("[[ssh]]");
-                assert_eq!(saved.ssh.len(), 1, "{text}");
-                assert_eq!(entry.target, TARGET);
-                assert_eq!(entry.folders, vec![r.clone()]);
-                assert_eq!(entry.expanded, vec![r.join("src")]);
-            }
+            assert!(
+                !text.contains("[[ssh]]") && !text.contains("[remote]"),
+                "{text}"
+            );
             // The other stores AC-R20 names (review R35 F6): the recent files, in memory and
             // on disk, and the recent workspaces hold nothing of the server.
             assert!(app.recent.is_empty(), "recent files: {:?}", app.recent);
@@ -2747,19 +2718,9 @@ fn session_case(remote_rows: bool) {
             assert!(!ssh_active(app), "no automatic connection (D36 Q3)");
             assert!(app.workspace.is_empty(), "no root from a remote session");
             assert!(app.docs.is_empty(), "the decoy file is not opened");
-            if remote_rows {
-                // SEC-S5: the place is back as a disconnected section, nothing spawned for it.
-                let place = app.places.all().first().expect("the SSH place restored");
-                assert_eq!(app.places.all().len(), 1);
-                assert_eq!(place.target, TARGET);
-                assert!(!place.is_live(), "restored disconnected");
-                assert_eq!(place.ws.on(place.id()), vec![r.clone()]);
-                assert!(app.terminal.tabs.is_empty(), "nothing spawned");
-                assert!(app.remote_ui.connect.is_none(), "no connect started");
-                let first = app.remote_ui.recent.first().expect("a recent remote row");
-                assert_eq!(first.host, TARGET);
-                assert_eq!(first.folders, vec![r.clone()]);
-            }
+            assert!(app.places.all().is_empty(), "no SSH place restored");
+            assert!(app.terminal.tabs.is_empty(), "nothing spawned");
+            assert!(app.remote_ui.connect.is_none(), "no connect started");
         }),
     );
     wrong.extend(sweep.finish());

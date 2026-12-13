@@ -1,7 +1,7 @@
 //! The life of each SSH place (R29 on places, S10a2 and S10b): an SSH place's files after the
 //! connect (the deleted-on-server wording, AC-R8; the loop staying awake for server calls; a
 //! server path never resolved on this disk by the configuration check, SEC-R8, AC-R17), and the
-//! per-place lifecycle: closing one place by its SSH tab, its section or `remote.disconnect`
+//! per-place lifecycle: closing one place by its SSH tab, its section
 //! (AC-S3, SEC-S4, SEC-S7), a drop shown only by that place (AC-S4), its login opened again
 //! (AC-R13) and queued behind a connect (plan ssh-ws §2 m3), the next connect of a dropped
 //! place's target filling that place, and the quit naming every place's files.
@@ -39,7 +39,7 @@ use crate::places::{PlaceId, SshState};
 use crate::remote::connect::{Link, Stage};
 use crate::remote::lifecycle::{self, Leave, Tone};
 use crate::remote_connect_tests::{Script, key, stage_is};
-use crate::remote_connect_wiring_tests::{World, pick, run_until, world};
+use crate::remote_connect_wiring_tests::{World, run_until, world};
 use crate::ui::dialog::{DialogWidget, Outcome};
 
 const TARGET: &str = "bob@h";
@@ -193,19 +193,18 @@ fn remote_lifecycle_kept_notices_name_the_place_and_stay_unchanged_locally() {
     assert!(lifecycle::deleted_wording(&app, PlaceId::LOCAL, "a.txt").is_none());
 }
 
-// ---- remote.disconnect and the close question per place (AC-S3, AC-R16) ------------------------
+// ---- closing a place and the close question per place (AC-S3, AC-R16) ------------------------
 
-/// `remote.disconnect` closes the active SSH place (nothing of it open: nothing is asked) and
-/// names it, in en and vi; LOCAL stays. With LOCAL active it takes the window's only SSH place;
-/// with several it closes none and names them; a window with none says it is not connected.
+/// Closing an SSH place (nothing of it open: nothing is asked) names it, in en and vi; another
+/// place stays.
 #[test]
-fn remote_lifecycle_disconnect_closes_the_command_place_only() {
+fn remote_lifecycle_closing_a_place_closes_that_place_only() {
     for lang in [crate::i18n::Lang::En, crate::i18n::Lang::Vi] {
         let (app, fx) = window(&[]);
         let mut app = TiedApp(app);
         app.settings.language = lang;
         app.notices.clear();
-        app.run_command("remote.disconnect", CmdArgs::None);
+        lifecycle::close_place_asking(&mut app, fx.place);
         assert!(
             app.dialog.is_none(),
             "{lang:?}: nothing of the place is open"
@@ -218,30 +217,12 @@ fn remote_lifecycle_disconnect_closes_the_command_place_only() {
             "{lang:?}: {}",
             notices(&app)
         );
-        let mut local = crate::app_tests::empty_app();
-        local.settings.language = lang;
-        local.run_command("remote.disconnect", CmdArgs::None);
-        assert!(
-            notices(&local).contains(local.t("rleave.not_remote")),
-            "{lang:?}: {}",
-            notices(&local)
-        );
     }
-    // LOCAL active and two SSH places: none is picked for the user; both stay.
     let (app, fx) = window(&[]);
     let mut app = TiedApp(app);
     let other = app.places.test_add("alice@h");
     crate::commands::explorer::sync_places(&mut app);
-    app.places.last = PlaceId::LOCAL;
-    app.focus = Focus::Editor;
-    app.notices.clear();
-    app.run_command("remote.disconnect", CmdArgs::None);
-    let pick_one = app.tf("rleave.pick_place", &[("targets", &"bob@h, alice@h")]);
-    assert_eq!(notices(&app), pick_one);
-    assert!(app.places.ssh(fx.place).is_some() && app.places.ssh(other).is_some());
-    // The disconnected one active: it closes alone, the live one stays connected.
-    app.places.last = other;
-    app.run_command("remote.disconnect", CmdArgs::None);
+    lifecycle::close_place_asking(&mut app, other);
     assert!(app.places.ssh(other).is_none());
     assert!(app.places.ssh(fx.place).is_some_and(|s| s.is_live()));
 }
@@ -357,7 +338,7 @@ fn remote_lifecycle_not_the_same_server_asks_about_its_place_only() {
 }
 
 /// A place whose supervisor gave up shows its section disconnected (its link and documents
-/// stay); `remote.retry` starts one more cycle of that link.
+/// stay); retrying starts one more cycle of that link.
 #[test]
 fn remote_lifecycle_a_given_up_place_shows_disconnected_and_retries() {
     let (app, fx) = window(&[]);
@@ -388,7 +369,7 @@ fn remote_lifecycle_a_given_up_place_shows_disconnected_and_retries() {
         "the link stays"
     );
     app.notices.clear();
-    app.run_command("remote.retry", CmdArgs::None);
+    lifecycle::retry_place(&mut app, fx.place);
     let retrying = app.tf("rleave.retrying", &[("target", &TARGET)]);
     assert!(notices(&app).contains(&retrying), "{}", notices(&app));
 }
@@ -619,13 +600,17 @@ fn sleeping_login(w: &World) {
     ));
 }
 
-/// A connect to `target` through the fake (the master answers at once), the picked server
-/// folder `/home/bob/proj`; the new place.
+/// Starts a connect to `target` opening `/home/bob/proj`.
+fn connect_to(app: &mut App, target: &str) {
+    let req = crate::remote::request_for(app, target, vec![PathBuf::from("/home/bob/proj")]);
+    crate::remote::start(app, req);
+}
+
+/// A connect to `target` through the fake (the master answers at once), the server
+/// folder `/home/bob/proj` opened; the new place.
 fn connect_place(w: &mut World, target: &str) -> PlaceId {
     let before = w.app.places.all().len();
-    crate::commands::remote::slash(&mut w.app, target).unwrap();
-    run_until(&mut w.app, "the picker", |a| a.folder_picker.is_some());
-    pick(&mut w.app, "/home/bob/proj");
+    connect_to(&mut w.app, target);
     run_until(&mut w.app, "the SSH place", |a| {
         a.places.all().len() > before
     });
@@ -636,14 +621,12 @@ fn connect_place(w: &mut World, target: &str) -> PlaceId {
 fn connect_with_login(w: &mut World, target: &str) -> PlaceId {
     let before = w.app.places.all().len();
     w.fake.alive.store(false, Ordering::Relaxed);
-    crate::commands::remote::slash(&mut w.app, target).unwrap();
+    connect_to(&mut w.app, target);
     run_until(&mut w.app, "the login tab", |a| {
         stage_is(a, |s| matches!(s, Stage::Login))
             && a.terminal.tabs.iter().any(|t| t.connect_login.is_some())
     });
     w.fake.alive.store(true, Ordering::Relaxed);
-    run_until(&mut w.app, "the picker", |a| a.folder_picker.is_some());
-    pick(&mut w.app, "/home/bob/proj");
     run_until(&mut w.app, "the SSH place", |a| {
         a.places.all().len() > before
     });
@@ -949,7 +932,7 @@ fn reopen_login_queued_behind_connect() {
     sleeping_login(&w);
     let a = connect_place(&mut w, "bob@h");
     supervise(&mut w.app, a, Hold { first: true });
-    crate::commands::remote::slash(&mut w.app, "alice@h").unwrap();
+    connect_to(&mut w.app, "alice@h");
     run_until(&mut w.app, "alice@h's connect", |app| {
         stage_is(app, |s| matches!(s, Stage::Progress(_)))
     });
@@ -988,13 +971,11 @@ fn a_dropped_place_is_filled_by_the_next_connect_of_its_target() {
     supervise(&mut w.app, a, Hold { first: true });
     w.fake.handles.lock().unwrap()[0].kill();
     run_until(&mut w.app, "bob@h's login", |app| relogin(app, a).is_some());
-    crate::commands::remote::slash(&mut w.app, "bob@h").unwrap();
+    connect_to(&mut w.app, "bob@h");
     assert!(
         w.app.remote_ui.connect.is_some(),
         "the dropped place does not block its target"
     );
-    run_until(&mut w.app, "the picker", |app| app.folder_picker.is_some());
-    pick(&mut w.app, "/home/bob/proj");
     run_until(&mut w.app, "the same place connected again", |app| {
         app.remote_ui.handover.is_none() && link_state(app, a) == Some(LinkState::Connected)
     });
@@ -1271,9 +1252,9 @@ fn window_close_on_a_hung_link_lets_go_of_watches_and_git_off_the_ui_thread() {
     );
 }
 
-/// Closing a place ends its terminals and its folder picker; another place's and LOCAL's stay.
+/// Closing a place ends its terminals; another place's and LOCAL's stay.
 #[test]
-fn closing_a_place_ends_its_terminals_and_picker_only() {
+fn closing_a_place_ends_its_terminals_only() {
     fn terminal(app: &mut App, place: PlaceId) {
         let grid = vr_term::Grid {
             rows: 10,
@@ -1284,25 +1265,16 @@ fn closing_a_place_ends_its_terminals_and_picker_only() {
         tab.set_place(place);
         app.terminal.tabs.push(tab);
     }
-    let dir = tempfile::tempdir().unwrap();
-    let start = dir.path().canonicalize().unwrap();
-    let picker = || crate::folder_picker::FolderPicker::new(&start, &start);
-    for closed_has_picker in [false, true] {
+    {
         let (app, fx) = window(&[]);
         let mut app = TiedApp(app);
         let other = app.places.test_add("alice@h");
         for place in [fx.place, other, PlaceId::LOCAL] {
             terminal(&mut app, place);
         }
-        let picked_on = if closed_has_picker { fx.place } else { other };
-        app.folder_picker = Some((
-            picker(),
-            crate::folder_picker::PickFor::AddFolder(picked_on),
-        ));
         lifecycle::disconnect_place(&mut app, fx.place);
         let left: Vec<PlaceId> = (app.terminal.tabs.iter()).map(|t| t.place()).collect();
-        assert_eq!(left, vec![other, PlaceId::LOCAL], "{closed_has_picker}");
-        assert_eq!(app.folder_picker.is_some(), !closed_has_picker);
+        assert_eq!(left, vec![other, PlaceId::LOCAL]);
     }
 }
 
@@ -1429,7 +1401,7 @@ fn closing_a_place_ends_a_connect_to_its_target() {
     supervise(&mut w.app, a, Hold { first: true });
     w.fake.handles.lock().unwrap()[0].kill();
     run_until(&mut w.app, "bob@h's login", |app| relogin(app, a).is_some());
-    crate::commands::remote::slash(&mut w.app, "bob@h").unwrap();
+    connect_to(&mut w.app, "bob@h");
     run_until(&mut w.app, "the connect to bob@h", |app| {
         stage_is(app, |s| matches!(s, Stage::Progress(_)))
     });

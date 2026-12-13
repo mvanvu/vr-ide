@@ -54,7 +54,7 @@ line_height = 1.2
 # /lang en|vi switches it at once and writes this line.
 language = "en"
 
-# SSH workspaces (remote.connect, /remote).
+# SSH workspaces.
 #   install_dir      where the remote helper is kept on the server: ~/<folder> or an absolute path of
 #                    letters, digits and . _ / - without a .. part, outside /tmp, /var/tmp, /dev/shm
 #                    and /run/user (each folder up to the home folder must be the user's own)

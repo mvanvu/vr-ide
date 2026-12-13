@@ -536,7 +536,7 @@ fn reload_of_a_plain_window_restores_its_roots_and_ignores_an_unknown_table() {
 }
 
 #[test]
-fn reload_of_a_remote_window_lists_its_workspace_to_reconnect() {
+fn reload_of_an_old_remote_section_restores_no_place() {
     let f = fx();
     let s = Session {
         reload: Some(ReloadSection::default()),
@@ -550,13 +550,11 @@ fn reload_of_a_remote_window_lists_its_workspace_to_reconnect() {
     body.push_str("[remote]\nhost = \"bob@h\"\nfolders = [\"/home/bob/proj\"]\n");
     std::fs::write(&file, body).unwrap();
     let app = reloaded_app(&f.state, pid);
-    // S11: the old `[remote]` comes back as one disconnected place.
-    assert_eq!(app.places.all().len(), 1);
-    assert!(!app.places.all()[0].is_live(), "nothing connects by itself");
+    assert!(
+        app.places.all().is_empty(),
+        "the old section restores no place"
+    );
     assert!(app.workspace.is_empty());
-    let first = app.remote_ui.recent.first().expect("a recent remote row");
-    assert_eq!(first.host, "bob@h");
-    assert_eq!(first.folders, vec![PathBuf::from("/home/bob/proj")]);
     assert!(
         texts(&app).iter().any(|t| t.starts_with("Reloaded")),
         "{:?}",

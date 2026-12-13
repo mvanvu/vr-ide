@@ -1,7 +1,6 @@
 //! The explorer's right-click menu (T23, D262): the explorer key actions for the row under
 //! the pointer. An item only runs the `explorer.*` command its key runs, on the row the
-//! right click selected, so the menu and the keys can never act differently. The header of an
-//! SSH place's section has its own menu: `remote.forget` on that place (S15). Drawn by
+//! right click selected, so the menu and the keys can never act differently. Drawn by
 //! `ui::explorer_menu`.
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, MouseButton, MouseEvent, MouseEventKind};
@@ -137,16 +136,6 @@ fn screen(app: &App) -> Rect {
 pub fn open(app: &mut App, column: u16, row: u16) {
     let ex = &app.explorer;
     if ex.current().is_some_and(|r| r.header) {
-        // The section menu of an SSH place: its x button and a click stay its other actions.
-        if !ex.cursor_place().is_local() {
-            let items = vec![Item {
-                label: app.t("rforget.menu"),
-                command: "remote.forget",
-                key: app.display_key("remote.forget").unwrap_or_default(),
-                enabled: true,
-            }];
-            show(app, items, column, row);
-        }
         return;
     }
     // Every file command acts on the row's own place; the rows of a disconnected section
