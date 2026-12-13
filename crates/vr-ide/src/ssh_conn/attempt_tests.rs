@@ -1826,6 +1826,31 @@ impl Backend for RealButExe {
     fn open_root(&self, remote: &Remote, folder: &Path) -> Result<PathBuf, String> {
         MasterBackend.open_root(remote, folder)
     }
+    fn open_root_in(&self, fs: &RemoteFs, folder: &Path) -> Result<PathBuf, String> {
+        MasterBackend.open_root_in(fs, folder)
+    }
+}
+
+/// The real backend opens the start folder in the place's own file system (AC-7): afterwards
+/// that `RemoteFs` holds the resolved folder as its root, so the place's reads, watches and
+/// saves under it pass its root check. A throwaway file system would leave it with no root.
+#[test]
+fn the_real_backend_opens_the_start_folder_in_the_places_own_file_system() {
+    let install = tempfile::tempdir().unwrap();
+    let folder = tempfile::tempdir().unwrap();
+    let (remote, _handle) = vr_remote::testkit::remote(install.path());
+    let fs = RemoteFs::new(remote);
+    assert!(fs.roots().is_empty(), "a new file system has no root");
+    let resolved = MasterBackend
+        .open_root_in(&fs, folder.path())
+        .expect("the folder opens");
+    assert_eq!(resolved, folder.path().canonicalize().unwrap());
+    let roots: Vec<PathBuf> = fs.roots().into_iter().map(|r| r.path).collect();
+    assert_eq!(
+        roots,
+        vec![resolved],
+        "the place's own file system holds the root"
+    );
 }
 
 fn drain(rx: &Receiver<Msg>) -> Vec<String> {

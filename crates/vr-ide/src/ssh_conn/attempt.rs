@@ -270,9 +270,11 @@ impl Backend for MasterBackend {
     }
 
     fn open_root(&self, remote: &Remote, folder: &Path) -> Result<PathBuf, String> {
-        self.open_root_in(&RemoteFs::new(remote.clone()), folder)
+        (RemoteFs::new(remote.clone()).open_root(folder)).map_err(|e| e.to_string())
     }
 
+    /// Opens the folder in `fs` itself, so the place's reads, watches and saves under it pass
+    /// the file system's root check (AC-7).
     fn open_root_in(&self, fs: &RemoteFs, folder: &Path) -> Result<PathBuf, String> {
         fs.open_root(folder).map_err(|e| e.to_string())
     }
