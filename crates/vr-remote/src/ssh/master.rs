@@ -143,28 +143,133 @@ pub struct MasterConfig {
     pub known_hosts: Vec<PathBuf>,
     /// `controlpath` and `forwardagent` from the same read, so a connect runs `ssh -G` once.
     pub user: UserConfig,
+    /// The login, host and host-key names ssh itself resolved, from the same read; an error
+    /// when ssh's output does not state them plainly, so no name is ever guessed.
+    pub names: Result<SshNames, SshNamesError>,
 }
 
-/// Reads `stricthostkeychecking`, `userknownhostsfile`, `controlpath` and `forwardagent` from
-/// `ssh -G` output.
+/// The names ssh uses for the target after applying the user's config (`ssh -G`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SshNames {
+    /// `user`: the remote login name.
+    pub user: String,
+    /// `hostname`: the host ssh connects to.
+    pub hostname: String,
+    /// `hostkeyalias`: the name ssh looks the host key up under instead of `hostname`;
+    /// `None` when ssh prints no alias or `none`.
+    pub host_key_alias: Option<String>,
+    /// `port`: 1..=65535.
+    pub port: u16,
+}
+
+/// Why the `ssh -G` output gave no [`SshNames`]; carries the `ssh -G` key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SshNamesError {
+    /// The key is not in the output (`user`, `hostname` or `port`).
+    Missing(&'static str),
+    /// The key has no value, more than one word, is printed twice, or (`port`) is not a
+    /// plain decimal number in 1..=65535.
+    Malformed(&'static str),
+}
+
+/// The single word after the key, or `None` for no word or several words.
+fn one_word<'a>(mut w: impl Iterator<Item = &'a str>) -> Option<&'a str> {
+    let v = w.next()?;
+    w.next().is_none().then_some(v)
+}
+
+/// Plain decimal digits only (no sign, no prefix), 1..=65535.
+fn port_number(v: &str) -> Option<u16> {
+    if v.is_empty() || !v.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    v.parse::<u16>().ok().filter(|p| *p != 0)
+}
+
+/// Collects `user`, `hostname`, `hostkeyalias` and `port`; a malformed key wins over a
+/// missing one, so the error names the line that is wrong.
+#[derive(Default)]
+struct NamesReader {
+    user: Option<String>,
+    hostname: Option<String>,
+    alias: Option<Option<String>>,
+    port: Option<u16>,
+    malformed: Option<&'static str>,
+}
+
+impl NamesReader {
+    fn read<'a>(&mut self, key: &'static str, words: impl Iterator<Item = &'a str>) {
+        let value = one_word(words);
+        let seen = match key {
+            "user" => self.user.is_some(),
+            "hostname" => self.hostname.is_some(),
+            "hostkeyalias" => self.alias.is_some(),
+            // The remaining key is `port`.
+            _ => self.port.is_some(),
+        };
+        let ok = !seen
+            && match (key, value) {
+                (_, None) => false,
+                ("user", Some(v)) => {
+                    self.user = Some(v.to_owned());
+                    true
+                }
+                ("hostname", Some(v)) => {
+                    self.hostname = Some(v.to_owned());
+                    true
+                }
+                ("hostkeyalias", Some(v)) => {
+                    self.alias = Some((!v.eq_ignore_ascii_case("none")).then(|| v.to_owned()));
+                    true
+                }
+                // `port`
+                (_, Some(v)) => port_number(v).map(|p| self.port = Some(p)).is_some(),
+            };
+        if !ok && self.malformed.is_none() {
+            self.malformed = Some(key);
+        }
+    }
+
+    fn finish(self) -> Result<SshNames, SshNamesError> {
+        if let Some(key) = self.malformed {
+            return Err(SshNamesError::Malformed(key));
+        }
+        Ok(SshNames {
+            user: self.user.ok_or(SshNamesError::Missing("user"))?,
+            hostname: self.hostname.ok_or(SshNamesError::Missing("hostname"))?,
+            host_key_alias: self.alias.flatten(),
+            port: self.port.ok_or(SshNamesError::Missing("port"))?,
+        })
+    }
+}
+
+/// Reads `stricthostkeychecking`, `userknownhostsfile`, `user`, `hostname`, `hostkeyalias`,
+/// `port`, `controlpath` and `forwardagent` from `ssh -G` output.
 pub fn parse_master_config(out: &[u8]) -> MasterConfig {
     let text = String::from_utf8_lossy(out);
-    let mut cfg = MasterConfig {
-        host_key: HostKeyCheck::Ask,
-        known_hosts: Vec::new(),
-        user: parse_config(out),
-    };
+    let mut host_key = HostKeyCheck::Ask;
+    let mut known_hosts = Vec::new();
+    let mut names = NamesReader::default();
     for line in text.lines() {
         let mut w = line.split_whitespace();
         match w.next().map(str::to_ascii_lowercase).as_deref() {
             Some("stricthostkeychecking") => {
-                cfg.host_key = HostKeyCheck::from_config(w.next().unwrap_or_default());
+                host_key = HostKeyCheck::from_config(w.next().unwrap_or_default());
             }
-            Some("userknownhostsfile") => cfg.known_hosts = w.map(PathBuf::from).collect(),
+            Some("userknownhostsfile") => known_hosts = w.map(PathBuf::from).collect(),
+            Some("user") => names.read("user", w),
+            Some("hostname") => names.read("hostname", w),
+            Some("hostkeyalias") => names.read("hostkeyalias", w),
+            Some("port") => names.read("port", w),
             _ => {}
         }
     }
-    cfg
+    MasterConfig {
+        host_key,
+        known_hosts,
+        user: parse_config(out),
+        names: names.finish(),
+    }
 }
 
 /// Runs `ssh -G -N <target>` (local only, no connection); gives up at `cancel`.
