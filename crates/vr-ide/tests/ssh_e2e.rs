@@ -35,7 +35,7 @@ use std::fs;
 use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
@@ -43,6 +43,7 @@ use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use vr_config::{Keymap, Settings};
+use vr_core::place::PlaceId;
 use vr_ide::app::App;
 use vr_ide::clipboard::MemoryClipboard;
 use vr_ide::commands::dialog::DialogAction;
@@ -356,15 +357,37 @@ fn stat(n: i32) -> Option<(i32, u64)> {
     Some((f.get(1)?.parse().ok()?, f.get(19)?.parse().ok()?))
 }
 
-/// Every live process with its parent, read once.
-fn table() -> Vec<(common::Proc, i32)> {
-    let Ok(rd) = fs::read_dir("/proc") else {
+/// The children of process `n`: every thread's `/proc/<n>/task/<tid>/children`.
+fn children(n: i32) -> Vec<i32> {
+    let Ok(rd) = fs::read_dir(format!("/proc/{n}/task")) else {
         return Vec::new();
     };
-    (rd.flatten())
-        .filter_map(|e| e.file_name().to_str()?.parse::<i32>().ok())
-        .filter_map(|n| stat(n).map(|(parent, start)| (common::Proc { pid: n, start }, parent)))
-        .collect()
+    let mut out = Vec::new();
+    for t in rd.flatten() {
+        if let Ok(s) = fs::read_to_string(t.path().join("children")) {
+            out.extend(s.split_whitespace().filter_map(|c| c.parse::<i32>().ok()));
+        }
+    }
+    out
+}
+
+/// Every live process beneath `root` (not `root` itself) with its parent, walked through the
+/// children lists: a few reads per process of this test instead of one per process of the
+/// machine, so a scan is short enough to see an askpass child that lives a few milliseconds.
+fn tree(root: i32) -> Vec<(common::Proc, i32)> {
+    let mut out = Vec::new();
+    let mut parents = vec![root];
+    while let Some(parent) = parents.pop() {
+        for n in children(parent) {
+            if let Some((pp, start)) = stat(n)
+                && pp == parent
+            {
+                out.push((common::Proc { pid: n, start }, parent));
+                parents.push(n);
+            }
+        }
+    }
+    out
 }
 
 /// The pids beneath `roots` in `all` (not the roots themselves).
@@ -392,7 +415,7 @@ struct Found {
 /// test process (ssh and its askpass children from the window, the server side from the sshd
 /// in `servers`, which this test started).
 fn our_procs(servers: &[i32], askpass: &Path) -> Vec<Found> {
-    let all = table();
+    let all = tree(std::process::id() as i32);
     let server = below(&all, servers);
     let mut out = Vec::new();
     for n in below(&all, &[std::process::id() as i32]) {
@@ -449,7 +472,6 @@ fn read_env(s: &mut Sample) {
 struct Sampler {
     stop: Arc<AtomicBool>,
     seen: Arc<Mutex<Vec<Sample>>>,
-    scan: Arc<AtomicU64>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -457,11 +479,11 @@ impl Sampler {
     fn start(servers: Vec<i32>, askpass: PathBuf) -> Sampler {
         let stop = Arc::new(AtomicBool::new(false));
         let seen: Arc<Mutex<Vec<Sample>>> = Arc::default();
-        let scan = Arc::new(AtomicU64::new(0));
-        let (s, k, n) = (stop.clone(), seen.clone(), scan.clone());
+        let (s, k) = (stop.clone(), seen.clone());
         let thread = std::thread::spawn(move || {
+            let mut scan = 0u64;
             while !s.load(Ordering::SeqCst) {
-                let scan = n.fetch_add(1, Ordering::SeqCst) + 1;
+                scan += 1;
                 for f in our_procs(&servers, &askpass) {
                     let mut all = k.lock().unwrap_or_else(|p| p.into_inner());
                     let i = match all.iter().position(|x| x.proc == f.proc) {
@@ -495,14 +517,8 @@ impl Sampler {
         Sampler {
             stop,
             seen,
-            scan,
             thread: Some(thread),
         }
-    }
-
-    /// The number of the scan running now.
-    fn now(&self) -> u64 {
-        self.scan.load(Ordering::SeqCst)
     }
 
     fn finish(mut self) -> Vec<Sample> {
@@ -520,8 +536,8 @@ impl Sampler {
 ///   inherits it); never in another ssh call, the helper or anything on the server;
 /// - every master's environment read (a master is dumpable); the askpass and helper refuse it
 ///   with `EACCES` (not dumpable) or were read before they hardened; no other read error;
-/// - at least `want_askpass` askpass children, four masters, one helper, and the server side
-///   read too (the launch shell's environment is the helper's).
+/// - exactly `want_askpass` askpass children (one per question), at least four masters, one
+///   helper, and the server side read too (the launch shell's environment is the helper's).
 fn sample_problems(samples: &[Sample], want_askpass: usize) -> Vec<String> {
     let mut out = Vec::new();
     let masters: Vec<i32> = (samples.iter())
@@ -580,9 +596,18 @@ fn sample_problems(samples: &[Sample], want_askpass: usize) -> Vec<String> {
             "{primaries} masters sampled, want test, connect, reconnect, key"
         ));
     }
-    if count(Kind::Askpass) < want_askpass {
+    if count(Kind::Askpass) != want_askpass {
+        let seen: Vec<String> = (samples.iter())
+            .filter(|s| matches!(s.kind, Kind::Master | Kind::Askpass))
+            .map(|s| {
+                format!(
+                    "{:?} pid {} parent {} scans {}..{}",
+                    s.kind, s.proc.pid, s.parent, s.first_scan, s.last_scan
+                )
+            })
+            .collect();
         out.push(format!(
-            "{} askpass children sampled, want {want_askpass}",
+            "{} askpass children sampled, want {want_askpass}: {seen:#?}",
             count(Kind::Askpass)
         ));
     }
@@ -608,6 +633,43 @@ impl Drop for Sampler {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
     }
+}
+
+/// The sampler follows an `exec`: a process first seen as a master (a master's fork) that then
+/// runs the askpass program is kept as askpass, with both command lines and the environment of
+/// its latest program. Here `<temp>/ssh` is a link to `/bin/sh` and `/usr/bin/sleep` plays the
+/// askpass program.
+#[test]
+fn sampler_follows_an_exec_from_master_to_askpass() {
+    let _one = serial();
+    let tmp = tempfile::Builder::new().prefix("e2s-").tempdir().unwrap();
+    let ssh = tmp.path().join("ssh");
+    std::os::unix::fs::symlink("/bin/sh", &ssh).unwrap();
+    let askpass = PathBuf::from("/usr/bin/sleep");
+    let sampler = Sampler::start(Vec::new(), askpass.clone());
+    let mut child = std::process::Command::new(&ssh)
+        .args([
+            "-c",
+            "sleep 0.3; exec /usr/bin/sleep 0.3",
+            "ControlMaster=yes",
+        ])
+        .env("E2E_SAMPLER_MARK", "1")
+        .spawn()
+        .unwrap();
+    let pid = child.id() as i32;
+    child.wait().unwrap();
+    let samples = sampler.finish();
+    let s = (samples.iter())
+        .find(|s| s.proc.pid == pid)
+        .expect("the process was sampled");
+    assert_eq!(s.kind, Kind::Askpass, "{s:?}");
+    assert_eq!(s.cmdlines.len(), 2, "both programs' command lines: {s:?}");
+    assert!(
+        matches!(&s.env, Env::Read(e) if e.windows(16).any(|w| w == b"E2E_SAMPLER_MARK")),
+        "the latest program's environment read: {:?}",
+        s.env
+    );
+    assert!(s.odd.is_empty(), "{s:?}");
 }
 
 // --------------------------------------------------------------------------- the window
@@ -730,12 +792,16 @@ impl World {
         text
     }
 
-    /// The terminal tabs of connection `id`: its editor-strip terminals and the panel tabs of
-    /// its place.
-    fn tabs_of(&self, id: ConnId) -> usize {
-        let place = (self.app.places.all().iter())
+    /// The place of connection `id` while it is open.
+    fn place_of(&self, id: ConnId) -> Option<PlaceId> {
+        (self.app.places.all().iter())
             .find(|s| s.conn == Some(id))
-            .map(|s| s.id());
+            .map(|s| s.id())
+    }
+
+    /// The terminal tabs of connection `id`: its editor-strip terminals and the panel tabs of
+    /// `place` (its place, taken while it was open: a tab left behind still names it).
+    fn tabs_of(&self, id: ConnId, place: Option<PlaceId>) -> usize {
         let panel = (self.app.terminal.tabs.iter())
             .filter(|t| t.is_remote() && Some(t.place()) == place)
             .count();
@@ -1056,6 +1122,7 @@ fn sec_s2_28_canary_sweep_add_test_connect_drop_reconnect_disconnect_remove() {
     let mut w = World::new(&sshd, built.as_ref());
     let askpass = fs::canonicalize(ASKPASS).unwrap();
     let sampler = Sampler::start(vec![sshd.pid()], askpass);
+    let sampled_from = Instant::now();
 
     // Add → Test connection: the unknown host key asks with ssh's fingerprint, Accept, ✓.
     w.fill_password_form("srv-a", sshd.port, CANARY_PW);
@@ -1133,17 +1200,26 @@ fn sec_s2_28_canary_sweep_add_test_connect_drop_reconnect_disconnect_remove() {
 
     // AC-9: srv-a has SSH terminal tabs whose shells the helper runs; Disconnect closes every
     // tab, then the helper ends, then the master; nothing is left.
-    let tabs = w.tabs_of(id);
+    let place = w.place_of(id);
+    assert!(place.is_some(), "srv-a has its place");
+    let tabs = w.tabs_of(id, place);
     w.menu(SshAction::NewTerminal, id);
-    w.until("one more SSH tab", |w| w.tabs_of(id) > tabs);
-    let helper = match helpers_of(&sshd)[..] {
-        [h] => h,
-        ref other => panic!("one helper: {other:?}"),
-    };
-    let master = match masters_of(&w.state)[..] {
-        [m] => m,
-        ref other => panic!("one master: {other:?}"),
-    };
+    w.until("one more SSH tab", |w| w.tabs_of(id, place) > tabs);
+    // srv-b's helper and master end shortly after its Disconnect (the helper within its
+    // grace); srv-a's stay.
+    let one_each = || helpers_of(&sshd).len() == 1 && masters_of(&w.state).len() == 1;
+    assert!(
+        common::wait_for(common::T, one_each),
+        "one helper and one master left: {:?} {:?}",
+        (helpers_of(&sshd).iter())
+            .map(|h| (h.pid, common::cmdline(h.pid)))
+            .collect::<Vec<_>>(),
+        (masters_of(&w.state).iter())
+            .map(|m| (m.pid, common::cmdline(m.pid)))
+            .collect::<Vec<_>>()
+    );
+    let helper = helpers_of(&sshd)[0];
+    let master = masters_of(&w.state)[0];
     let askpass = w.backend.askpass.clone();
     let shells = || {
         (our_procs(&[sshd.pid()], &askpass).into_iter())
@@ -1159,7 +1235,7 @@ fn sec_s2_28_canary_sweep_add_test_connect_drop_reconnect_disconnect_remove() {
     // open while it ended.
     let mut check = |w: &World| {
         let (h, m) = (live(helper), live(master));
-        let open = w.tabs_of(id);
+        let open = w.tabs_of(id, place);
         if open > 0 && !(h && m) {
             order.push(format!(
                 "{open} SSH tabs open; helper alive {h}, master alive {m}"
@@ -1179,8 +1255,8 @@ fn sec_s2_28_canary_sweep_add_test_connect_drop_reconnect_disconnect_remove() {
     w.until_with("idle, helper and master ended", &mut check, |w| {
         matches!(w.state(id), Some(ConnState::Idle)) && !live(helper) && !live(master)
     });
-    assert_eq!(w.tabs_of(id), 0, "every SSH tab closed");
     assert!(order.is_empty(), "AC-9 order: {order:#?}");
+    assert_eq!(w.tabs_of(id, place), 0, "every SSH tab closed");
     assert!(
         common::wait_for(common::T, || {
             common::procs_under(&w.state).is_empty()
@@ -1208,7 +1284,7 @@ fn sec_s2_28_canary_sweep_add_test_connect_drop_reconnect_disconnect_remove() {
     let env = |e: fn(&Env) -> bool| samples.iter().filter(|s| e(&s.env)).count();
     eprintln!(
         "sampled: {} masters, {} other ssh, {} askpass, {} helpers, {} server; environments \
-         {} read, {} refused (not dumpable), {} not read",
+         {} read, {} refused (not dumpable), {} not read; {} scans in {:?}",
         count(Kind::Master),
         count(Kind::Ssh),
         count(Kind::Askpass),
@@ -1217,6 +1293,8 @@ fn sec_s2_28_canary_sweep_add_test_connect_drop_reconnect_disconnect_remove() {
         env(|e| matches!(e, Env::Read(_))),
         env(|e| *e == Env::Denied),
         env(|e| *e == Env::Unread),
+        samples.iter().map(|s| s.last_scan).max().unwrap_or(0),
+        sampled_from.elapsed(),
     );
     // Test (host key, password), restart, reconnect, key passphrase: five questions.
     let mut problems = sample_problems(&samples, 5);
