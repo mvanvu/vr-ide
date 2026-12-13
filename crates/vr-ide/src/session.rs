@@ -1439,7 +1439,7 @@ fn take_lock(dir: &Path) -> io::Result<Option<File>> {
 /// The session's folder: created 0700 when missing. An existing one must be a real folder
 /// (a link there is refused, never followed) owned by the user; group and other bits are
 /// removed (other state files may have created it with the umask's mode).
-fn private_dir(dir: &Path) -> io::Result<()> {
+pub(crate) fn private_dir(dir: &Path) -> io::Result<()> {
     create_private_dir(dir)?;
     let check = || -> io::Result<u32> {
         let m = std::fs::symlink_metadata(dir)?;
