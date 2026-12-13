@@ -21,7 +21,7 @@ use vr_remote::testkit;
 use crate::app::App;
 use crate::commands::terminal as term;
 use crate::places::PlaceId;
-use crate::remote_connect_tests::{Script, World, connect_to, run_until, world};
+use crate::remote_connect_tests::{World, connect_to, run_until, world};
 
 /// A window of the fake connect backend whose programs end with the test (COST-39).
 struct Tied(World);
@@ -108,7 +108,7 @@ fn tree(root: &Path) -> Vec<(PathBuf, u32, u64, i64, i64, Vec<u8>)> {
 /// and its helper uninstalled; LOCAL's recovery copy and another server's copy stay.
 #[test]
 fn forget_removes_every_vr_ide_record_of_the_target() {
-    let mut w = Tied(world(true, vec![Script::Ok]));
+    let mut w = Tied(world(true));
     // vr-ide owns its master: the plan makes its control folder under `<state>/cm/`.
     w.fake.owned_cm.store(true, Ordering::Relaxed);
     let bob = connect_place(&mut w, "bob@h");
@@ -157,7 +157,7 @@ fn forget_removes_every_vr_ide_record_of_the_target() {
 /// No file of vr-ide's forget code names `~/.ssh` or a home folder at all.
 #[test]
 fn forget_leaves_dot_ssh_untouched() {
-    let mut w = Tied(world(true, vec![Script::Ok]));
+    let mut w = Tied(world(true));
     let tmp = tempfile::tempdir().unwrap();
     let home = tmp.path().canonicalize().unwrap();
     let dot = home.join(".ssh");
@@ -258,7 +258,7 @@ fn forget_in_use_notice_names_both_reasons() {
 /// in the window is not cleaned up (nothing happens).
 #[test]
 fn forget_cleanup_deletes_the_place_recovery_copies() {
-    let mut w = Tied(world(true, vec![Script::Ok]));
+    let mut w = Tied(world(true));
     let rec = w.fake.state.path().join("recovery");
     fs::create_dir_all(&rec).unwrap();
     w.app.recovery_dir = Some(rec.clone());
@@ -281,7 +281,7 @@ fn forget_cleanup_deletes_the_place_recovery_copies() {
 /// connect installed into, and only then the link closes.
 #[test]
 fn forget_live_place_disconnects_first_and_removes_helper() {
-    let mut w = Tied(world(true, vec![Script::Ok]));
+    let mut w = Tied(world(true));
     let id = connect_place(&mut w, "bob@h");
     let remote = w.app.places.ssh(id).unwrap().live().unwrap().remote.clone();
     let seen: Arc<Mutex<Option<LinkState>>> = Arc::new(Mutex::new(None));
@@ -341,7 +341,7 @@ fn forget_says_when_the_helper_is_in_use_or_not_removed() {
         ),
     ];
     for (outcome, in_use) in cases {
-        let mut w = Tied(world(true, vec![Script::Ok]));
+        let mut w = Tied(world(true));
         *w.fake.uninstall_answer.lock().unwrap() = Some(outcome);
         let id = connect_place(&mut w, "bob@h");
         assert!(crate::remote::forget::cleanup(&mut w.app, id));
@@ -376,7 +376,7 @@ fn forget_leaves_the_other_place_untouched() {
     let folder = folder.path().canonicalize().unwrap();
     let (r, _handle) =
         testkit::remote_with_info(install.path(), None, testkit::session_options(), |_| {});
-    let mut w = Tied(world(true, vec![Script::Ok]));
+    let mut w = Tied(world(true));
     let rec = w.fake.state.path().join("recovery");
     fs::create_dir_all(&rec).unwrap();
     w.app.recovery_dir = Some(rec.clone());
@@ -403,7 +403,7 @@ fn forget_leaves_the_other_place_untouched() {
 /// notice says why.
 #[test]
 fn forget_keeps_the_helper_a_place_on_the_same_server_uses() {
-    let mut w = Tied(world(true, vec![Script::Ok, Script::Ok]));
+    let mut w = Tied(world(true));
     let rec = w.fake.state.path().join("recovery");
     fs::create_dir_all(&rec).unwrap();
     w.app.recovery_dir = Some(rec.clone());

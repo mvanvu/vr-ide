@@ -19,6 +19,7 @@ use crate::app::App;
 /// The window's saved-connection state (filled by the registry and attempt modules).
 #[derive(Debug, Default)]
 pub struct Ssh {
+    pub registry: registry::Registry,
     /// The add / edit connection form and its requests to the owner (UI spec S3).
     pub form: crate::commands::ssh_form::FormState,
     /// The SSH dialogs' answers and the dialogs waiting for the screen (S4, S5, S7, S8, S9).
@@ -26,4 +27,6 @@ pub struct Ssh {
 }
 
 /// One pass of the background loop for saved connections.
-pub fn tick(_app: &mut App, _now: Instant) {}
+pub fn tick(app: &mut App, now: Instant) {
+    registry::tick(app, now);
+}

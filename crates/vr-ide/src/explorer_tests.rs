@@ -2229,7 +2229,7 @@ fn section_header_x_closes_and_enter_retries_its_place() {
     // Enter on the header retries its link; the window's own place is never the one acted on.
     // A place without a connection has no link to retry: one notice says so and nothing
     // connects (the fake ssh backend counts every plan and connect).
-    let fake = crate::remote_connect_tests::Fake::new(true, Vec::new());
+    let fake = crate::remote_connect_tests::Fake::new(true);
     app.remote_ui.backend = fake.clone();
     let nothing_connects = |what: &str| {
         let plans = fake.plans.load(std::sync::atomic::Ordering::Relaxed);

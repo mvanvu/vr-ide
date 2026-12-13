@@ -24,19 +24,21 @@ const VI_TOML: &str = include_str!("vi.toml");
 
 /// The files of the saved-SSH feature, one set per language, loaded after the main file. A key in
 /// two files of one language is a load error (it would silently override).
-const EN_SSH: [&str; 5] = [
+const EN_SSH: [&str; 6] = [
     include_str!("ssh/en_explorer.toml"),
     include_str!("ssh/en_form.toml"),
     include_str!("ssh/en_dialogs.toml"),
     include_str!("ssh/en_tab.toml"),
     include_str!("ssh/en_session.toml"),
+    include_str!("ssh/en_attempt.toml"),
 ];
-const VI_SSH: [&str; 5] = [
+const VI_SSH: [&str; 6] = [
     include_str!("ssh/vi_explorer.toml"),
     include_str!("ssh/vi_form.toml"),
     include_str!("ssh/vi_dialogs.toml"),
     include_str!("ssh/vi_tab.toml"),
     include_str!("ssh/vi_session.toml"),
+    include_str!("ssh/vi_attempt.toml"),
 ];
 
 /// One language's text by key (`[area]` tables flattened to `area.name`).

@@ -9,13 +9,13 @@ use std::time::{Duration, Instant};
 
 use crate::commands::registry::CmdArgs;
 use crate::places::PlaceId;
-use crate::remote_connect_tests::{Script, connect_to, run_until, world};
+use crate::remote_connect_tests::{connect_to, run_until, world};
 
 // ---- a local window ----------------------------------------------------------------------
 
 #[test]
 fn remote_connect_ws_local_window_keeps_the_slash_path() {
-    let w = world(true, vec![Script::Ok]);
+    let w = world(true);
     let mut app = w.app;
     assert_eq!(app.active_place(), PlaceId::LOCAL);
     app.run_command("workspace.add_folder", CmdArgs::None);
@@ -53,7 +53,7 @@ fn remote_connect_ws_window_close_ends_each_place() {
     use std::sync::atomic::Ordering;
     use vr_remote::remote::LinkState;
 
-    let mut w = world(true, vec![Script::Ok, Script::Ok]);
+    let mut w = world(true);
     let srv = w.srv.path().canonicalize().unwrap();
     let local_roots = w.app.workspace.paths();
     connect_to(&mut w.app, "bob@h").unwrap();

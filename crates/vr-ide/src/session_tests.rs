@@ -954,7 +954,7 @@ fn legacy_ssh_and_remote_sections_restore_no_place() {
         ),
     );
     // The fake ssh backend spies on every plan and connect from the restore on (SEC-S2-23).
-    let fake = crate::remote_connect_tests::Fake::new(true, Vec::new());
+    let fake = crate::remote_connect_tests::Fake::new(true);
     let started = session::start(&t.state);
     let mut app = app_on(started.workspace);
     app.remote_ui.backend = fake.clone();

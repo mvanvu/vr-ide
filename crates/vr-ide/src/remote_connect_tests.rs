@@ -9,7 +9,6 @@
 //! returns real `Remote`s from the in-process testkit helper, whose server paths resolve
 //! beneath a temp folder.
 
-use std::collections::VecDeque;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -32,18 +31,11 @@ use crate::places::PlaceId;
 use crate::remote;
 use crate::remote::connect::{Backend, Connected, Link, PlanRequest, clean_details, error_text};
 
-/// What one `connect` call of the fake does.
-pub(crate) enum Script {
-    /// A started helper.
-    Ok,
-}
-
 /// A fake of the ssh bootstrap with spies on every call.
 pub(crate) struct Fake {
     pub(crate) plan_err: Mutex<Option<ConnectError>>,
     /// Whether `ssh -O check` answers.
     pub(crate) alive: AtomicBool,
-    pub(crate) scripts: Mutex<VecDeque<Script>>,
     pub(crate) plans: AtomicUsize,
     pub(crate) closes: AtomicUsize,
     /// `allow_root` and the install dir of each connect call.
@@ -70,11 +62,10 @@ pub(crate) struct Fake {
 pub(crate) type CloseHook = Arc<dyn Fn() + Send + Sync>;
 
 impl Fake {
-    pub(crate) fn new(alive: bool, scripts: Vec<Script>) -> Arc<Fake> {
+    pub(crate) fn new(alive: bool) -> Arc<Fake> {
         Arc::new(Fake {
             plan_err: Mutex::new(None),
             alive: AtomicBool::new(alive),
-            scripts: Mutex::new(scripts.into()),
             plans: AtomicUsize::new(0),
             closes: AtomicUsize::new(0),
             connects: Mutex::new(Vec::new()),
@@ -151,15 +142,7 @@ impl Backend for Fake {
             .lock()
             .unwrap()
             .push((opts.allow_root, opts.install_dir.display()));
-        let script = self
-            .scripts
-            .lock()
-            .unwrap()
-            .pop_front()
-            .unwrap_or(Script::Ok);
-        match script {
-            Script::Ok => Ok(self.remote(1000)),
-        }
+        Ok(self.remote(1000))
     }
 
     fn close(&self, link: &Link) {
@@ -212,8 +195,8 @@ pub(crate) struct World {
     pub(crate) srv: tempfile::TempDir,
 }
 
-pub(crate) fn world(alive: bool, scripts: Vec<Script>) -> World {
-    let fake = Fake::new(alive, scripts);
+pub(crate) fn world(alive: bool) -> World {
+    let fake = Fake::new(alive);
     let srv = tempfile::tempdir().unwrap();
     let home = srv.path().join("home/bob");
     std::fs::create_dir_all(home.join("proj/src")).unwrap();
@@ -316,7 +299,7 @@ fn remote_connect_a_login_failure_names_the_login_without_a_tab() {
 /// folder, and nothing else is opened for it but its server tab.
 #[test]
 fn remote_connect_a_started_helper_becomes_a_place() {
-    let mut w = world(true, vec![Script::Ok]);
+    let mut w = world(true);
     connect_to(&mut w.app, "bob@h").unwrap();
     run_until(&mut w.app, "the place", |a| a.places.all().len() == 1);
     let s = &w.app.places.all()[0];
@@ -454,7 +437,7 @@ fn remote_connect_saving_a_valid_remote_table_applies_it() {
 /// edit is kept.
 #[test]
 fn remote_connect_an_unsaved_local_file_asks_nothing_and_stays() {
-    let mut w = world(true, vec![Script::Ok]);
+    let mut w = world(true);
     let local = w._dir.path().join("a.txt");
     std::fs::write(&local, "x\n").unwrap();
     w.app.open_path(&local).unwrap();
@@ -473,7 +456,7 @@ fn remote_connect_an_unsaved_local_file_asks_nothing_and_stays() {
 /// folders are unchanged and the place's server tab is added beside the local one.
 #[test]
 fn remote_connect_a_local_terminal_stays_through_the_connect() {
-    let mut w = world(true, vec![Script::Ok]);
+    let mut w = world(true);
     w.app.terminal.shell = Some(PathBuf::from("/bin/sh"));
     crate::commands::terminal::new_terminal(&mut w.app);
     assert_eq!(w.app.terminal.tabs.len(), 1);
@@ -530,7 +513,7 @@ fn connect_and_open(app: &mut App, target: &str) {
 /// connect (not below the local rows), and the place's server tab keeps the keys.
 #[test]
 fn remote_connect_the_new_section_is_in_view_below_a_long_local_tree() {
-    let mut w = world(true, vec![Script::Ok]);
+    let mut w = world(true);
     let local_root = w._dir.path().canonicalize().unwrap();
     for i in 0..60 {
         std::fs::write(local_root.join(format!("file{i:02}.txt")), "x\n").unwrap();
@@ -561,7 +544,7 @@ fn remote_connect_the_new_section_is_in_view_below_a_long_local_tree() {
 /// folder.
 #[test]
 fn remote_connect_a_window_without_a_folder_shows_the_new_section() {
-    let mut w = world(true, vec![Script::Ok]);
+    let mut w = world(true);
     let mut app = crate::app_tests::empty_app();
     app.remote_ui.backend = w.fake.clone();
     w.app = app;

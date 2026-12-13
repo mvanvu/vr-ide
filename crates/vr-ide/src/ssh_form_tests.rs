@@ -764,8 +764,8 @@ fn every_failure_has_a_fixed_text() {
         Fail::NeedsInput { jump: false },
         Fail::Unreachable,
         Fail::NoKeyring,
-        Fail::ServerNotSupported,
-        Fail::HelperFailed,
+        Fail::ServerNotSupported { detail: None },
+        Fail::HelperFailed { detail: None },
     ];
     for lang in [Lang::En, Lang::Vi] {
         for f in &fails {

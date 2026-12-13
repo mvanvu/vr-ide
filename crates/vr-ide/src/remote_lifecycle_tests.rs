@@ -38,7 +38,7 @@ use crate::commands::terminal::{self as term, TermTab};
 use crate::places::{PlaceId, SshState};
 use crate::remote::connect::Link;
 use crate::remote::lifecycle::{self, Leave, Tone};
-use crate::remote_connect_tests::{Script, World, connect_to, run_until, world};
+use crate::remote_connect_tests::{World, connect_to, run_until, world};
 use crate::slash_tests::key;
 use crate::ui::dialog::{DialogWidget, Outcome};
 
@@ -710,7 +710,7 @@ fn main_tab(app: &App, id: PlaceId) -> usize {
 /// folder and recent lists are untouched.
 #[test]
 fn close_place_disconnects_place_only() {
-    let mut w = Tied(world(true, vec![Script::Ok]));
+    let mut w = Tied(world(true));
     let roots = w.app.workspace.paths();
     w.app.terminal.shell = Some(PathBuf::from("/bin/sh"));
     term::new_terminal(&mut w.app);
@@ -749,7 +749,7 @@ fn close_place_disconnects_place_only() {
 /// close of the backend), while the other host's link and tab run on untouched.
 #[test]
 fn disconnect_one_of_two_hosts_leaves_other() {
-    let mut w = Tied(world(true, vec![Script::Ok, Script::Ok]));
+    let mut w = Tied(world(true));
     let a = connect_place(&mut w, "bob@h");
     let b = connect_place(&mut w, "alice@h");
     let (remote_a, remote_b) = (remote_of(&w.app, a), remote_of(&w.app, b));
@@ -838,7 +838,7 @@ fn user_controlpath_no_o_exit() {
 /// is not a close).
 #[test]
 fn drop_shows_only_in_own_tabs() {
-    let mut w = Tied(world(true, vec![Script::Ok, Script::Ok]));
+    let mut w = Tied(world(true));
     let a = connect_place(&mut w, "bob@h");
     let b = connect_place(&mut w, "alice@h");
     supervise(&mut w.app, a, Hold { first: false });
@@ -880,7 +880,7 @@ fn drop_shows_only_in_own_tabs() {
 /// login and starts nothing; "reconnected" later says the link came back.
 #[test]
 fn login_needed_leaves_the_place_offline_without_a_tab() {
-    let mut w = Tied(world(true, vec![Script::Ok]));
+    let mut w = Tied(world(true));
     let a = connect_place(&mut w, "bob@h");
     let tabs = w.app.terminal.tabs.len();
     supervise(&mut w.app, a, Hold { first: true });
@@ -917,7 +917,7 @@ fn login_needed_leaves_the_place_offline_without_a_tab() {
 /// server tab goes, so a shared user ControlPath can never leave two live places on one target.
 #[test]
 fn a_dropped_place_is_filled_by_the_next_connect_of_its_target() {
-    let mut w = Tied(world(true, vec![Script::Ok, Script::Ok]));
+    let mut w = Tied(world(true));
     let a = connect_place(&mut w, "bob@h");
     let old = remote_of(&w.app, a);
     supervise(&mut w.app, a, Hold { first: true });
@@ -945,7 +945,7 @@ fn a_dropped_place_is_filled_by_the_next_connect_of_its_target() {
 /// next started helper for `bob@h` fills that same place (a dropped place never blocks its
 /// target) and its link is up again.
 fn filled_after(drop: impl FnOnce(&mut World, PlaceId), want: LinkState) {
-    let mut w = Tied(world(true, vec![Script::Ok, Script::Ok]));
+    let mut w = Tied(world(true));
     let a = connect_place(&mut w, "bob@h");
     drop(&mut w, a);
     run_until(&mut w.app, "the dropped link", |app| {
@@ -993,7 +993,7 @@ fn a_failed_place_is_filled_by_the_next_connect_of_its_target() {
 /// the link the helper is already gone.
 #[test]
 fn close_closes_the_link_after_the_helper() {
-    let mut w = Tied(world(true, vec![Script::Ok]));
+    let mut w = Tied(world(true));
     let a = connect_place(&mut w, "bob@h");
     let remote = remote_of(&w.app, a);
     let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -1028,7 +1028,7 @@ fn hold_the_server_tab(w: &mut World, id: PlaceId) {
 /// still closed only once the helper ended.
 #[test]
 fn close_waits_for_a_helper_whose_program_ignores_the_hang_up() {
-    let mut w = Tied(world(true, vec![Script::Ok]));
+    let mut w = Tied(world(true));
     let a = connect_place(&mut w, "bob@h");
     hold_the_server_tab(&mut w, a);
     let remote = remote_of(&w.app, a);
@@ -1054,7 +1054,7 @@ fn close_waits_for_a_helper_whose_program_ignores_the_hang_up() {
 /// still ends its program.
 #[test]
 fn the_window_close_does_not_wait_for_a_slow_helper_end() {
-    let mut w = Tied(world(true, vec![Script::Ok]));
+    let mut w = Tied(world(true));
     let a = connect_place(&mut w, "bob@h");
     hold_the_server_tab(&mut w, a);
     let remote = remote_of(&w.app, a);
@@ -1202,7 +1202,7 @@ impl Connector for Stuck {
 /// returns at once) and the window's close waits for them only within its bound.
 #[test]
 fn a_hung_master_and_supervisor_do_not_hold_the_close() {
-    let mut w = Tied(world(true, vec![Script::Ok]));
+    let mut w = Tied(world(true));
     let a = connect_place(&mut w, "bob@h");
     let entered = Arc::new(AtomicBool::new(false));
     let release = Arc::new(AtomicBool::new(false));
@@ -1281,7 +1281,7 @@ fn save_all_closes_the_place_once_its_save_lands() {
 /// ends that handover too: it would bring the place back.
 #[test]
 fn closing_a_place_ends_a_handover_to_its_target() {
-    let mut w = Tied(world(true, vec![Script::Ok, Script::Ok]));
+    let mut w = Tied(world(true));
     let a = connect_place(&mut w, "bob@h");
     supervise(&mut w.app, a, Hold { first: true });
     w.fake.handles.lock().unwrap()[0].kill();
@@ -1307,7 +1307,7 @@ fn closing_a_place_ends_a_handover_to_its_target() {
 /// is not connected, and the place stays as it is.
 #[test]
 fn retry_on_a_closed_link_starts_nothing() {
-    let mut w = Tied(world(true, vec![Script::Ok]));
+    let mut w = Tied(world(true));
     let a = connect_place(&mut w, "bob@h");
     remote_of(&w.app, a).shutdown(true);
     assert_eq!(link_state(&w.app, a), Some(LinkState::Closed));
