@@ -251,7 +251,7 @@ fn ssh_line(buf: &mut Buffer, p: &Paint, ex: &Explorer, row: &Row, kind: &SshRow
             forms_line(buf, p, &es::status_forms(p.lang, &c.state), p.tone(tone));
         }
         SshRowKind::FolderError => {
-            let reason = row.label.clone().unwrap_or_default();
+            let reason = crate::ui::safe_text::sanitize(row.label.as_deref().unwrap_or_default());
             let long = crate::i18n::tf(p.lang, "ssh_conn.row_folder_error", &[("reason", &reason)]);
             let indent = " ".repeat(INDENT * row.depth);
             let text = if Span::raw(format!("{indent}{long}")).width() <= inner {

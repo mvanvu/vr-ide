@@ -481,7 +481,7 @@ pub struct Explorer {
     pub ssh_requests: Vec<SshRequest>,
     /// Folders of a section whose listing failed: the reason (made visible) shown as an error
     /// row under the open folder until it is read again.
-    list_errors: HashMap<PathBuf, String>,
+    pub(crate) list_errors: HashMap<PathBuf, String>,
 }
 
 impl Explorer {

@@ -3111,33 +3111,88 @@ mod ssh_rows {
 
     #[test]
     fn file_keys_do_nothing_on_ssh_rows() {
-        let (_d, mut app) = with_view(vec![conn(1, "idle", ConnState::Idle)], None);
-        for kind in [
-            SshRowKind::Header,
-            SshRowKind::AddRow,
-            SshRowKind::Connection(cid(1)),
-        ] {
-            let Some(i) = app
+        fn check(app: &mut App) -> usize {
+            let kinds: Vec<(usize, SshRowKind)> = app
                 .explorer
                 .rows
                 .iter()
-                .position(|r| r.ssh.as_ref() == Some(&kind))
-            else {
-                continue;
-            };
-            app.explorer.cursor = i;
-            for cmd in [
-                "explorer.new",
-                "explorer.rename",
-                "explorer.delete",
-                "explorer.paste",
-            ] {
-                app.notices.clear();
-                app.run_command(cmd, crate::commands::CmdArgs::None);
-                assert!(app.dialog.is_none(), "{cmd} on {kind:?}");
-                assert_eq!(app.notices.len(), 1, "{cmd} on {kind:?}: one notice");
+                .enumerate()
+                .filter(|(_, r)| r.header || !matches!(r.ssh, Some(SshRowKind::Connection(_))))
+                .filter_map(|(i, r)| r.ssh.clone().map(|k| (i, k)))
+                .collect();
+            for (i, kind) in &kinds {
+                app.explorer.cursor = *i;
+                for cmd in [
+                    "explorer.new",
+                    "explorer.rename",
+                    "explorer.delete",
+                    "explorer.paste",
+                    "explorer.copy",
+                    "explorer.cut",
+                    "explorer.open",
+                ] {
+                    app.notices.clear();
+                    app.run_command(cmd, crate::commands::CmdArgs::None);
+                    assert!(app.dialog.is_none(), "{cmd} on {kind:?}");
+                    if cmd.ends_with("new")
+                        || cmd.ends_with("rename")
+                        || cmd.ends_with("delete")
+                        || cmd.ends_with("paste")
+                    {
+                        assert_eq!(app.notices.len(), 1, "{cmd} on {kind:?}: one notice");
+                    }
+                    assert!(app.notices.len() <= 1, "{cmd} on {kind:?}");
+                    assert!(
+                        app.explorer.take_ssh_requests().is_empty(),
+                        "{cmd} on {kind:?}"
+                    );
+                }
             }
+            kinds.len()
         }
+        let (_d, mut app) = with_view(vec![conn(1, "idle", ConnState::Idle)], None);
+        check(&mut app);
+        let (_d, mut app) = with_view(
+            vec![
+                conn(1, "busy", ConnState::Busy(Busy::Connecting)),
+                conn(2, "off", failed(Fail::Offline)),
+            ],
+            None,
+        );
+        let n = check(&mut app);
+        assert!(n >= 5, "Header, 2 Connection, Status rows: {n}");
+        let (_d, mut app) = with_view(Vec::new(), Some(Refused::WritableByOthers));
+        check(&mut app);
+        // A live section: its connection row is the server root and takes file commands, so only
+        // the folder error row is checked here.
+        use std::os::unix::fs::PermissionsExt;
+        let mut t = two_places("bob@devbox", "devbox");
+        let denied = t.server.join("src");
+        fs::set_permissions(&denied, fs::Permissions::from_mode(0o000)).unwrap();
+        let (app, ssh, local) = (&mut t.app, t.ssh, t.local.clone());
+        show_ssh(app);
+        app.focus = Focus::Explorer;
+        let src = local.join("src");
+        app.explorer.cursor = app
+            .explorer
+            .rows
+            .iter()
+            .position(|r| r.place == ssh && !r.header && r.path == src)
+            .unwrap();
+        app.handle_key(key(KeyCode::Right));
+        let has = |app: &App, f: fn(&SshRowKind) -> bool| {
+            app.explorer
+                .rows
+                .iter()
+                .any(|r| r.ssh.as_ref().is_some_and(f))
+        };
+        let ok = has(app, |k| matches!(k, SshRowKind::FolderError))
+            && has(app, |k| matches!(k, SshRowKind::Connection(_)));
+        if ok {
+            check(app);
+        }
+        fs::set_permissions(&denied, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(ok, "folder error and connected connection rows present");
     }
 
     #[test]
@@ -3308,16 +3363,54 @@ mod ssh_rows {
 
     #[test]
     fn name_and_host_are_sanitised_in_the_drawn_row() {
-        let mut c = conn(1, "la\u{1b}[2Jb\u{202e}x", ConnState::Idle);
-        c.host = "ho\u{1b}[31mst.example".into();
-        let (_d, mut app) = with_view(vec![c], None);
+        let mut c = conn(1, "n", ConnState::Idle);
+        c.host = "\u{1b}\u{202e}".into();
+        c.user = None;
+        let mut d = conn(2, "a\u{1b}[b\u{202e}", ConnState::Idle);
+        d.user = None;
+        let (_d, mut app) = with_view(vec![c, d], None);
         let lines = panel_lines(&mut app, 80, 24);
         let text = lines.join("\n");
-        assert!(text.contains("lab") || text.contains("la"), "{text}");
+        assert!(text.contains("a^[[b<U+202E>"), "{text:?}");
+        assert!(text.contains("^[<U+202E>"), "{text:?}");
         assert!(
             !text.contains('\u{1b}') && !text.contains('\u{202e}'),
             "{text:?}"
         );
+    }
+
+    #[test]
+    fn folder_error_reason_with_control_characters_is_drawn_visibly() {
+        use std::os::unix::fs::PermissionsExt;
+        let mut t = two_places("bob@devbox", "devbox");
+        let (app, ssh, server) = (&mut t.app, t.ssh, t.local.clone());
+        let denied = t.server.join("src");
+        fs::set_permissions(&denied, fs::Permissions::from_mode(0o000)).unwrap();
+        show_ssh(app);
+        app.focus = Focus::Explorer;
+        let dir = server.join("src");
+        let i = app
+            .explorer
+            .rows
+            .iter()
+            .position(|r| r.place == ssh && !r.header && r.path == dir)
+            .unwrap();
+        app.explorer.cursor = i;
+        app.handle_key(key(KeyCode::Right));
+        for s in app.explorer.sections.iter_mut() {
+            for reason in s.tree.list_errors.values_mut() {
+                *reason = "a\u{1b}[2Jb\u{202e}".into();
+            }
+            s.tree.rebuild();
+        }
+        app.explorer.rebuild();
+        let lines = panel_lines(app, 400, 24);
+        fs::set_permissions(&denied, fs::Permissions::from_mode(0o755)).unwrap();
+        let text = lines.join("\n");
+        assert!(text.contains("! cannot read"), "{text:?}");
+        let line = lines.iter().find(|l| l.contains("! cannot read")).unwrap();
+        assert!(line.contains("a^[[2Jb<U+202E>"), "{line:?}");
+        assert!(!text.contains('\u{1b}'), "{text:?}");
     }
 
     #[test]
