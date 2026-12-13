@@ -994,6 +994,7 @@ fn legacy_ssh_and_remote_sections_restore_no_place() {
 mod ssh_conn_restore {
     use std::collections::BTreeMap;
     use std::io;
+    use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -1014,7 +1015,7 @@ mod ssh_conn_restore {
     use crate::ssh_conn::attempt::{Backend, MasterHandle, Questions};
     use crate::ssh_conn::model::{ConnId, ConnState, SecretKind, Started, StoreKind};
     use crate::ssh_conn::secret_store::MemoryStore;
-    use crate::ssh_conn::store::{AuthChoice, Draft, Store};
+    use crate::ssh_conn::store::{AuthChoice, Draft, FILE_NAME as STORE_FILE, Store};
     use crate::workspace::Workspace;
 
     const ROOT: &str = "/home/user/project-a";
@@ -1357,6 +1358,104 @@ mod ssh_conn_restore {
         let s = session::snapshot(&app);
         assert_eq!(s.ssh_conn.open, vec![web.to_string()]);
         assert_eq!(s.ssh_conn.expanded.len(), 1);
+        close(app);
+    }
+
+    /// The `[ssh_conn]` section of the session file in `state`.
+    fn saved_ssh_conn(state: &Path) -> SshConnSection {
+        let body = std::fs::read_to_string(state.join(SESSION_FILE)).unwrap();
+        toml::from_str::<Session>(&body).unwrap().ssh_conn
+    }
+
+    /// AC-12: an entry the store still lists but could not load (a bad port typed by hand) is
+    /// not a removed one: its open id and folders are saved again, and once the entry is fixed
+    /// its folders come back on connect.
+    #[test]
+    fn a_connection_that_failed_to_load_keeps_its_session_lines() {
+        let t = tree();
+        let web = save_conn(&t.state, "web-prod", "host.example");
+        let lab = save_conn(&t.state, "lab", "192.0.2.10");
+        let file = t.state.join(STORE_FILE);
+        let good = std::fs::read_to_string(&file).unwrap();
+        assert_eq!(good.matches("port = 22").count(), 2, "{good}");
+        std::fs::write(&file, good.replacen("port = 22", "port = 70000", 1)).unwrap();
+        let src = format!("{ROOT}/src");
+        write_session(
+            &t.state,
+            &session_body(&open_section(&[web, lab], &[(web, &[&src])])),
+        );
+        let Window { mut app, .. } = start(&t.state, Some(&t.home));
+        let ids: Vec<ConnId> = app.ssh.registry.list().iter().map(|v| v.entry.id).collect();
+        assert_eq!(ids, vec![lab], "web-prod failed to load");
+        run(&mut app, 3, Duration::from_millis(600));
+        session::save_on_quit(&mut app);
+        close(app);
+        let saved = saved_ssh_conn(&t.state);
+        assert_eq!(saved.open, vec![lab.to_string(), web.to_string()]);
+        assert_eq!(
+            saved.expanded,
+            BTreeMap::from([(web.to_string(), paths(&[&src]))])
+        );
+        std::fs::write(&file, &good).unwrap();
+        let Window { mut app, .. } = start(&t.state, Some(&t.home));
+        let place = connect_fake(&mut app, web);
+        run(&mut app, 1, Duration::ZERO);
+        assert_eq!(section_expanded(&app, place), paths(&[&src]));
+        close(app);
+    }
+
+    /// AC-12: a refused store (here: writable by others) lists nothing that can be trusted, so
+    /// every open id and its folders are saved again; once the store loads, they come back.
+    #[test]
+    fn a_refused_store_keeps_every_session_line_until_it_loads_again() {
+        let t = tree();
+        let web = save_conn(&t.state, "web-prod", "host.example");
+        let file = t.state.join(STORE_FILE);
+        let src = format!("{ROOT}/src");
+        write_session(
+            &t.state,
+            &session_body(&open_section(&[web], &[(web, &[&src])])),
+        );
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o666)).unwrap();
+        let Window { mut app, .. } = start(&t.state, Some(&t.home));
+        assert!(app.ssh.registry.list().is_empty(), "the store is refused");
+        run(&mut app, 3, Duration::from_millis(600));
+        session::save_on_quit(&mut app);
+        close(app);
+        let saved = saved_ssh_conn(&t.state);
+        assert_eq!(saved.open, vec![web.to_string()]);
+        assert_eq!(
+            saved.expanded,
+            BTreeMap::from([(web.to_string(), paths(&[&src]))])
+        );
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let Window { mut app, .. } = start(&t.state, Some(&t.home));
+        let place = connect_fake(&mut app, web);
+        run(&mut app, 1, Duration::ZERO);
+        assert_eq!(section_expanded(&app, place), paths(&[&src]));
+        close(app);
+    }
+
+    /// A folder from the session that is not below the connection's start folder (another
+    /// server path, a parent, the start folder itself) is not opened, and not saved again.
+    #[test]
+    fn only_folders_below_the_start_folder_come_back() {
+        let t = tree();
+        let web = save_conn(&t.state, "web-prod", "host.example");
+        let src = format!("{ROOT}/src");
+        write_session(
+            &t.state,
+            &session_body(&open_section(
+                &[web],
+                &[(web, &["/etc", "/home/user", ROOT, &src])],
+            )),
+        );
+        let Window { mut app, .. } = start(&t.state, Some(&t.home));
+        let place = connect_fake(&mut app, web);
+        run(&mut app, 1, Duration::ZERO);
+        assert_eq!(section_expanded(&app, place), paths(&[&src]));
+        let s = session::snapshot(&app);
+        assert_eq!(s.ssh_conn.expanded[&web.to_string()], paths(&[&src]));
         close(app);
     }
 

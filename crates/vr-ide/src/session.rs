@@ -1139,31 +1139,75 @@ struct SshMemory {
     folders: BTreeMap<ConnId, Vec<PathBuf>>,
     /// Per connection: the place its folders were last given to (a place id is never reused).
     given: BTreeMap<ConnId, PlaceId>,
+    /// What the last store read says of the ids it could not put into the registry.
+    store: StoreSeen,
+}
+
+/// The connection ids the last store read listed but could not put into the registry. Their
+/// open state and folders are kept (and saved) as they are until a read lists them no more.
+#[derive(Debug)]
+enum StoreSeen {
+    /// The store loaded: these entries are listed but failed to load (e.g. a bad port).
+    Loaded { failed: BTreeSet<ConnId> },
+    /// The store was refused, or there is no state folder: it lists nothing that can be
+    /// trusted, so no remembered id is dropped.
+    Unread,
+}
+
+impl Default for StoreSeen {
+    fn default() -> Self {
+        StoreSeen::Loaded {
+            failed: BTreeSet::new(),
+        }
+    }
+}
+
+impl StoreSeen {
+    /// The store still lists `id` (or could not be read), though the registry has no row for it.
+    fn holds(&self, id: &ConnId) -> bool {
+        match self {
+            StoreSeen::Loaded { failed } => failed.contains(id),
+            StoreSeen::Unread => true,
+        }
+    }
 }
 
 /// Reads the connection store (one file read: no ssh, no keyring) and puts its valid entries
-/// into the registry, each Idle. Returns how many entries the store lists (an entry that failed
-/// at load counts: its row shows why). A refused store counts none; the explorer's store row
-/// says why once it is shown.
+/// into the registry, each Idle; the ids of its entries that failed, or a refused store, are
+/// noted so that their `[ssh_conn]` lines are kept. Returns how many entries the store lists
+/// (an entry that failed at load counts: its row shows why). A refused store counts none; the
+/// explorer's store row says why once it is shown.
 fn load_saved_connections(app: &mut App) -> usize {
-    let Some(state) = app.state_dir.clone() else {
-        return 0;
+    let list = app
+        .state_dir
+        .as_ref()
+        .and_then(|s| Store::new(s).load().ok());
+    let (count, seen) = match list {
+        None => (0, StoreSeen::Unread),
+        Some(list) => {
+            let count = list.entries.len();
+            let mut failed = BTreeSet::new();
+            let mut valid = Vec::new();
+            for e in list.entries {
+                match e.conn {
+                    Ok(c) => valid.push(c),
+                    Err(_) => {
+                        failed.insert(e.id);
+                    }
+                }
+            }
+            app.ssh.registry.set_entries(valid);
+            (count, StoreSeen::Loaded { failed })
+        }
     };
-    let Ok(list) = Store::new(&state).load() else {
-        return 0;
-    };
-    let count = list.entries.len();
-    let valid = list
-        .entries
-        .into_iter()
-        .filter_map(|e| e.conn.ok())
-        .collect();
-    app.ssh.registry.set_entries(valid);
+    if let Some(k) = app.session.as_mut() {
+        k.ssh.store = seen;
+    }
     count
 }
 
 /// Keeps the connections the session names as open, with their folders, for their next
-/// connect; an id the store does not list is dropped silently.
+/// connect; an id a store that loaded does not list is dropped silently.
 fn remember_open(app: &mut App, section: &SshConnSection) {
     let saved: BTreeSet<ConnId> = (app.ssh.registry.list().iter())
         .map(|v| v.entry.id)
@@ -1172,7 +1216,9 @@ fn remember_open(app: &mut App, section: &SshConnSection) {
         return;
     };
     for text in &section.open {
-        let Some(id) = text.parse::<ConnId>().ok().filter(|id| saved.contains(id)) else {
+        let Some(id) =
+            (text.parse::<ConnId>().ok()).filter(|id| saved.contains(id) || k.ssh.store.holds(id))
+        else {
             continue;
         };
         k.ssh.open.insert(id);
@@ -1209,8 +1255,8 @@ fn place_of(app: &App, id: ConnId) -> Option<PlaceId> {
 
 /// One pass: a connection whose place is new gets its remembered folders back in that place's
 /// section (AC-12, A10); a connection whose place has them has its section's folders remembered,
-/// so a disconnect keeps them for the next connect; a connection the registry does not list is
-/// forgotten.
+/// so a disconnect keeps them for the next connect; a connection neither the registry nor the
+/// last store read ([`StoreSeen`]) lists is forgotten.
 fn follow_ssh(app: &mut App) {
     let conns: Vec<(ConnId, Option<PlaceId>)> = (app.ssh.registry.list().iter())
         .map(|v| (v.entry.id, place_of(app, v.entry.id)))
@@ -1219,7 +1265,8 @@ fn follow_ssh(app: &mut App) {
         return;
     };
     let mem = &mut k.ssh;
-    let known = |id: &ConnId| conns.iter().any(|(c, _)| c == id);
+    let store = &mem.store;
+    let known = |id: &ConnId| conns.iter().any(|(c, _)| c == id) || store.holds(id);
     mem.open.retain(known);
     mem.folders.retain(|id, _| known(id));
     mem.given.retain(|id, _| known(id));
@@ -1285,13 +1332,17 @@ fn section_folders(tree: &crate::commands::explorer::Explorer) -> Vec<PathBuf> {
 }
 
 /// `[ssh_conn]` as it would be saved: each saved connection with a place in the window, and
-/// each one restored as open that got none since, with its folders.
+/// each one restored as open that got none since, with its folders. A restored one with no
+/// registry row (its entry failed at load, or the store was refused) is kept as it was read.
 fn ssh_snapshot(app: &App) -> SshConnSection {
     let mem = app.session.as_ref().map(|k| &k.ssh);
     let remembered = |id: &ConnId| mem.and_then(|m| m.folders.get(id)).cloned();
+    let listed: Vec<ConnId> = app.ssh.registry.list().iter().map(|v| v.entry.id).collect();
+    let unlisted = (mem.iter().flat_map(|m| m.open.iter()))
+        .filter(|id| !listed.contains(id))
+        .copied();
     let mut out = SshConnSection::default();
-    for v in app.ssh.registry.list() {
-        let id = v.entry.id;
+    for id in listed.iter().copied().chain(unlisted) {
         let dirs = match place_of(app, id) {
             Some(place) if mem.and_then(|m| m.given.get(&id)) == Some(&place) => app
                 .explorer
