@@ -580,6 +580,7 @@ impl Explorer {
         self.dirty.retain(|p| kept(p));
         self.pending.retain(|p| kept(p));
         self.announced.retain(|p| kept(p));
+        self.touched.retain(|p| kept(p));
         self.root_checks.retain(|p, _| kept(p));
         self.root_answers.retain(|p, _| kept(p));
         self.late_answers.retain(|p, _| kept(p));
@@ -3971,4 +3972,21 @@ fn report_leftovers(app: &mut App, dir: &Path) {
     );
     app.explorer.reported_leftovers.extend(found);
     app.warn(msg);
+}
+
+#[cfg(test)]
+mod touched_tests {
+    use super::*;
+
+    #[test]
+    fn set_roots_keeps_touched_folders_only_under_the_remaining_roots() {
+        let (a, b) = (PathBuf::from("/ws/a"), PathBuf::from("/ws/b"));
+        let mut ex = Explorer::new(&a, false, false);
+        ex.set_roots(&[(a.clone(), "a".into()), (b.clone(), "b".into())]);
+        ex.touched.insert(a.join("src"));
+        ex.touched.insert(b.join("src"));
+        ex.set_roots(&[(a.clone(), "a".into())]);
+        let left: Vec<&PathBuf> = ex.touched.iter().collect();
+        assert_eq!(left, vec![&a.join("src")]);
+    }
 }
