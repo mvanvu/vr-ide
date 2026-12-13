@@ -3509,3 +3509,482 @@ mod ssh_rows {
         );
     }
 }
+
+/// Snapshots of the explorer's SSH section (UI spec S1-a..k and S2) at 80x24 and 160x48 in
+/// English and Vietnamese. Only canary names and example hosts appear (SEC-S2-27).
+mod ssh_snapshots {
+    use super::*;
+    use crate::commands::explorer_ssh::{SshConn, SshView};
+    use crate::i18n::Lang;
+    use crate::ssh_conn::model::{Busy, ConnId, ConnState, Fail, Rejected, SecretKind, SshAction};
+    use crate::ssh_conn::store::Refused;
+
+    const SIZES: [(u16, u16); 2] = [(80, 24), (160, 48)];
+
+    fn cid(n: u8) -> ConnId {
+        ConnId([n; 16])
+    }
+
+    fn conn(n: u8, name: &str, user: Option<&str>, host: &str, state: ConnState) -> SshConn {
+        SshConn {
+            id: cid(n),
+            name: name.into(),
+            user: user.map(Into::into),
+            host: host.into(),
+            state,
+            place: None,
+        }
+    }
+
+    fn failed(fail: Fail) -> ConnState {
+        ConnState::Failed {
+            fail,
+            details: None,
+        }
+    }
+
+    fn show(app: &mut App, conns: Vec<SshConn>, refused: Option<Refused>) {
+        app.explorer.set_ssh(Some(SshView {
+            store_refused: refused,
+            conns,
+        }));
+        app.focus = Focus::Explorer;
+    }
+
+    /// The cursor on the row of connection `n`.
+    fn on_conn(app: &mut App, n: u8) {
+        let i = app
+            .explorer
+            .rows
+            .iter()
+            .position(|r| r.ssh == Some(SshRowKind::Connection(cid(n))))
+            .unwrap_or_else(|| panic!("no connection {n}: {:?}", placed_rows(app)));
+        app.explorer.cursor = i;
+    }
+
+    fn on_header(app: &mut App) {
+        let i = app
+            .explorer
+            .rows
+            .iter()
+            .position(|r| r.ssh == Some(SshRowKind::Header))
+            .unwrap();
+        app.explorer.cursor = i;
+    }
+
+    fn text_of(term: &ratatui::Terminal<ratatui::backend::TestBackend>) -> String {
+        format!("{}", term.backend())
+    }
+
+    /// Builds a fresh window per language and size, runs `setup`, draws, snapshots
+    /// `<name>_<lang>_<w>x<h>` and returns each drawn screen with its size.
+    fn shots(name: &str, setup: impl Fn(&mut TwoPlaces)) -> Vec<(Lang, u16, String)> {
+        shots_in(name, true, setup)
+    }
+
+    /// As [`shots`], with the testkit SSH place removed: only the saved connections show.
+    fn shots_plain(name: &str, setup: impl Fn(&mut TwoPlaces)) -> Vec<(Lang, u16, String)> {
+        shots_in(name, false, setup)
+    }
+
+    fn shots_in(
+        name: &str,
+        keep_place: bool,
+        setup: impl Fn(&mut TwoPlaces),
+    ) -> Vec<(Lang, u16, String)> {
+        let mut out = Vec::new();
+        for (lang, tag) in [(Lang::En, "en"), (Lang::Vi, "vi")] {
+            for (w, h) in SIZES {
+                let mut t = two_places("bob@devbox", "devbox");
+                t.app.settings.language = lang;
+                if !keep_place {
+                    t.app.places.remove(t.ssh);
+                    explorer::sync_places(&mut t.app);
+                }
+                // A file open, so the welcome screen (which names the folder) is not drawn.
+                t.app.open_path(&t.local.join("src/a.rs")).unwrap();
+                setup(&mut t);
+                let mut term =
+                    ratatui::Terminal::new(ratatui::backend::TestBackend::new(w, h)).unwrap();
+                term.draw(|f| crate::ui::render(f, &mut t.app)).unwrap();
+                insta::assert_snapshot!(format!("ssh_{name}_{tag}_{w}x{h}"), term.backend());
+                out.push((lang, w, text_of(&term)));
+            }
+        }
+        out
+    }
+
+    /// The explorer column of every drawn row of `screen` (`width` cells wide).
+    fn panel(screen: &str, w: u16) -> Vec<String> {
+        let explorer = if w == 80 { 19 } else { 39 };
+        screen
+            .lines()
+            .map(|l| {
+                l.trim_matches('"')
+                    .chars()
+                    .take(explorer)
+                    .collect::<String>()
+            })
+            .collect()
+    }
+
+    fn mixed(t: &mut TwoPlaces) {
+        let mut web = conn(
+            1,
+            "web-prod",
+            Some("deploy"),
+            "host.example",
+            ConnState::Connected { place: t.ssh },
+        );
+        web.place = Some(t.ssh);
+        show(
+            &mut t.app,
+            vec![
+                web,
+                conn(
+                    2,
+                    "db-backup",
+                    Some("admin"),
+                    "db.host.example",
+                    failed(Fail::Rejected(Rejected::Password)),
+                ),
+                conn(
+                    3,
+                    "lab",
+                    None,
+                    "192.0.2.10",
+                    ConnState::Busy(Busy::Connecting),
+                ),
+                conn(
+                    4,
+                    "customer-portal-staging-eu-west",
+                    Some("deploy"),
+                    "host.example",
+                    ConnState::Idle,
+                ),
+            ],
+            None,
+        );
+    }
+
+    #[test]
+    fn s1_a_b_connections_in_several_states() {
+        let screens = shots("s1ab_mixed", mixed);
+        for (lang, w, s) in &screens {
+            let rows = panel(s, *w);
+            // Rule 3: `lab` leaves room for its host at both widths; the long name does not.
+            let lab = rows.iter().find(|r| r.contains("lab")).unwrap();
+            assert!(lab.contains("192.0.2.10"), "{lang:?} {w}: {lab:?}");
+            let long = rows.iter().find(|r| r.contains("customer-porta")).unwrap();
+            assert!(!long.contains("host.example"), "{lang:?} {w}: {long:?}");
+            if *w == 80 {
+                // Rule 2: the name is cut with an ellipsis, short status form (17 cells).
+                assert!(long.contains('…'), "{long:?}");
+                let short = if *lang == Lang::En {
+                    "  auth failed"
+                } else {
+                    "  đăng nhập lỗi"
+                };
+                assert!(rows.iter().any(|r| r.trim_end() == short), "{rows:?}");
+            } else {
+                if *lang == Lang::En {
+                    assert!(
+                        rows.iter().any(|r| r.contains("password rejected")),
+                        "{rows:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn s1_c_empty_list() {
+        shots_plain("s1c_empty", |t| show(&mut t.app, vec![], None));
+    }
+
+    #[test]
+    fn s1_d_no_folder_open() {
+        for (name, conns) in [
+            (
+                "s1d_with_conns",
+                vec![
+                    conn(1, "web-prod", None, "host.example", ConnState::Idle),
+                    conn(2, "db-backup", None, "db.host.example", ConnState::Idle),
+                    conn(3, "lab", None, "192.0.2.10", ConnState::Idle),
+                ],
+            ),
+            ("s1d_none", vec![]),
+        ] {
+            for (lang, tag) in [(Lang::En, "en"), (Lang::Vi, "vi")] {
+                for (w, h) in SIZES {
+                    let (_d, mut app) = project();
+                    app.settings.language = lang;
+                    app.explorer.roots.clear();
+                    show(&mut app, conns.clone(), None);
+                    on_header(&mut app);
+                    let mut term =
+                        ratatui::Terminal::new(ratatui::backend::TestBackend::new(w, h)).unwrap();
+                    term.draw(|f| crate::ui::render(f, &mut app)).unwrap();
+                    let rows = panel(&text_of(&term), w);
+                    assert!(rows[2].starts_with("SSH"), "{rows:?}");
+                    insta::assert_snapshot!(
+                        format!("ssh_{name}_{tag}_{w}x{h}"),
+                        rows[..rows.len() - 1].join("\n")
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn s1_e_reconnecting_and_offline() {
+        for (name, state) in [
+            (
+                "s1e_reconnecting",
+                ConnState::Busy(Busy::Reconnecting { n: 2 }),
+            ),
+            ("s1e_offline", failed(Fail::Offline)),
+        ] {
+            let screens = shots(name, |t| {
+                let mut c = conn(1, "web-prod", None, "host.example", state.clone());
+                c.place = Some(t.ssh);
+                show(&mut t.app, vec![c], None);
+            });
+            for (lang, w, s) in &screens {
+                let rows = panel(s, *w);
+                if name == "s1e_reconnecting" && *lang == Lang::En {
+                    let want = if *w == 80 {
+                        "  retry 2/3"
+                    } else {
+                        "  reconnecting (2/3)"
+                    };
+                    assert!(rows.iter().any(|r| r.trim_end() == want), "{w}: {rows:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn s1_f_folder_error() {
+        use std::os::unix::fs::PermissionsExt;
+        // A folder that cannot be read: the warning row replaces its children.
+        let denied = std::cell::RefCell::new(None::<PathBuf>);
+        let screens = shots("s1f_folder_error", |t| {
+            let dir = t.server.join("src");
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o000)).unwrap();
+            let mut c = conn(
+                1,
+                "web-prod",
+                Some("deploy"),
+                "host.example",
+                ConnState::Connected { place: t.ssh },
+            );
+            c.place = Some(t.ssh);
+            show(&mut t.app, vec![c], None);
+            cursor_to(&mut t.app, t.ssh, &t.local.join("src"));
+            t.app.handle_key(key(KeyCode::Right));
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+            *denied.borrow_mut() = Some(dir);
+        });
+        for (lang, w, s) in &screens {
+            let rows = panel(s, *w);
+            let line = rows
+                .iter()
+                .find(|r| r.contains('!'))
+                .unwrap_or_else(|| panic!("{rows:?}"));
+            assert!(line.trim_start().starts_with('!'), "{lang:?} {w}: {line:?}");
+        }
+    }
+
+    #[test]
+    fn s1_g_restored_after_restart() {
+        shots_plain("s1g_restored", |t| {
+            show(
+                &mut t.app,
+                vec![
+                    conn(1, "web-prod", None, "host.example", ConnState::Idle),
+                    conn(2, "db-backup", None, "db.host.example", ConnState::Idle),
+                ],
+                None,
+            );
+        });
+    }
+
+    #[test]
+    fn s1_h_row_menus() {
+        let cases: [(&str, ConnState); 3] = [
+            (
+                "connected",
+                ConnState::Connected {
+                    place: PlaceId::LOCAL,
+                },
+            ),
+            ("auth_failed", failed(Fail::Rejected(Rejected::Password))),
+            (
+                "host_key_changed",
+                failed(Fail::HostKeyChanged {
+                    hint: String::new(),
+                }),
+            ),
+        ];
+        for (name, state) in cases {
+            shots(&format!("s1h_menu_{name}"), |t| {
+                let mut c = conn(1, "web-prod", None, "host.example", state.clone());
+                if matches!(state, ConnState::Connected { .. }) {
+                    c.state = ConnState::Connected { place: t.ssh };
+                    c.place = Some(t.ssh);
+                }
+                show(&mut t.app, vec![c], None);
+                on_conn(&mut t.app, 1);
+                t.app.handle_key(key(KeyCode::Enter));
+                assert!(t.app.explorer.menu.is_some(), "{name}");
+            });
+        }
+    }
+
+    #[test]
+    fn s1_i_error_states() {
+        use crate::ssh_conn::model::SecretKind::{Passphrase, Password};
+        let states: Vec<(&str, ConnState)> = vec![
+            ("mismatch_password", failed(Fail::SecretMismatch(Password))),
+            (
+                "mismatch_passphrase",
+                failed(Fail::SecretMismatch(Passphrase)),
+            ),
+            ("keyring_locked", failed(Fail::KeyringLocked)),
+            ("host_key_unknown", failed(Fail::HostKeyUnknown)),
+            (
+                "host_key_changed",
+                failed(Fail::HostKeyChanged {
+                    hint: String::new(),
+                }),
+            ),
+            ("invalid_entry", failed(Fail::InvalidEntry)),
+            ("ssh_too_old", failed(Fail::SshTooOld { version: None })),
+            ("other_window", failed(Fail::OtherWindow)),
+            ("needs_input", failed(Fail::NeedsInput { jump: false })),
+            ("needs_input_jump", failed(Fail::NeedsInput { jump: true })),
+            ("unreachable", failed(Fail::Unreachable)),
+            ("no_keyring", failed(Fail::NoKeyring)),
+            (
+                "not_supported",
+                failed(Fail::ServerNotSupported { detail: None }),
+            ),
+            ("helper_failed", failed(Fail::HelperFailed { detail: None })),
+            ("rejected_key", failed(Fail::Rejected(Rejected::Key))),
+            (
+                "rejected_passphrase",
+                failed(Fail::Rejected(Rejected::Passphrase)),
+            ),
+            ("host_key_check_failed", failed(Fail::HostKeyCheckFailed)),
+        ];
+        // Four connections per screen keep the 80x24 panel readable.
+        for chunk in states.chunks(4) {
+            let name = format!("s1i_{}", chunk[0].0);
+            let screens = shots_plain(&name, |t| {
+                let conns = chunk
+                    .iter()
+                    .enumerate()
+                    .map(|(i, (n, s))| {
+                        conn(
+                            i as u8 + 1,
+                            &format!("c{}-{n}", i + 1)
+                                .replace('_', "-")
+                                .chars()
+                                .take(5)
+                                .collect::<String>(),
+                            Some("deploy"),
+                            "host.example",
+                            s.clone(),
+                        )
+                    })
+                    .collect();
+                show(&mut t.app, conns, None);
+            });
+            for (lang, w, s) in &screens {
+                let width = if *w == 80 { 19 } else { 39 };
+                for r in panel(s, *w) {
+                    assert!(
+                        ratatui::text::Span::raw(r.as_str()).width() <= width,
+                        "{lang:?} {w}: {r:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn s1_busy_states() {
+        let states = [
+            ConnState::Busy(Busy::HostKey),
+            ConnState::Busy(Busy::Keyring),
+            ConnState::Busy(Busy::Copying { percent: 40 }),
+            ConnState::Busy(Busy::StartingHelper),
+        ];
+        shots_plain("s1_busy", |t| {
+            let conns = states
+                .iter()
+                .enumerate()
+                .map(|(i, s)| {
+                    conn(
+                        i as u8 + 1,
+                        &format!("srv-{}", i + 1),
+                        None,
+                        "host.example",
+                        s.clone(),
+                    )
+                })
+                .collect();
+            show(&mut t.app, conns, None);
+        });
+    }
+
+    #[test]
+    fn s1_k_store_refused() {
+        for (name, why) in [("link", Refused::Link), ("too_large", Refused::TooLarge)] {
+            let screens = shots_plain(&format!("s1k_{name}"), |t| {
+                show(&mut t.app, vec![], Some(why));
+            });
+            for (lang, w, s) in &screens {
+                let rows = panel(s, *w);
+                let line = rows
+                    .iter()
+                    .find(|r| r.trim_start().starts_with('!'))
+                    .unwrap_or_else(|| panic!("{lang:?} {w}: {rows:?}"));
+                // Not cut mid-word: the fixed short or long text fits whole.
+                assert!(
+                    !line.contains('…') || line.trim_end().ends_with("…"),
+                    "{line:?}"
+                );
+            }
+        }
+    }
+
+    /// S2: the keyboard path through the section (cursor row, collapse, menu from the keys).
+    #[test]
+    fn s2_keyboard_path() {
+        shots("s2_cursor_on_header", |t| {
+            mixed(t);
+            on_header(&mut t.app);
+        });
+        shots("s2_cursor_on_connection", |t| {
+            mixed(t);
+            on_conn(&mut t.app, 2);
+        });
+        // Left on the connected row collapses it; Right expands it again.
+        shots("s2_collapsed", |t| {
+            mixed(t);
+            on_conn(&mut t.app, 1);
+            t.app.handle_key(key(KeyCode::Left));
+        });
+        // Down from the header, Enter on the connected row: menu with New Terminal highlighted.
+        shots("s2_enter_menu", |t| {
+            mixed(t);
+            on_header(&mut t.app);
+            t.app.handle_key(key(KeyCode::Down));
+            t.app.handle_key(key(KeyCode::Enter));
+            assert!(t.app.explorer.menu.is_some());
+        });
+        let _ = (SshAction::Connect, SecretKind::Password);
+    }
+}

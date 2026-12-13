@@ -1,0 +1,28 @@
+---
+source: crates/vr-ide/src/explorer_tests.rs
+expression: term.backend()
+---
+"▾ w                │ a.rs x                                                     "
+"  ▸ src            │  1 src/a.rs                                                "
+"    local-only.txt │                                                            "
+"SSH              + │                                                            "
+"▸ ! c1-no  deploy@…│                                                            "
+"  máy chủ không hỗ…│                                                            "
+"▸ ! c2-he  deploy@…│                                                            "
+"  trình trợ giúp l…│                                                            "
+"▸ ! c3-re  deploy@…│                                                            "
+"  đăng nhập lỗi    │                                                            "
+"▸ ! c4-re  deploy@…│                                                            "
+"  đăng nhập lỗi    │                                                            "
+"                   │                                                            "
+"                   │                                                            "
+"                   │                                                            "
+"                   │                                                            "
+"                   │                                                            "
+"                   │                                                            "
+"                   │                                                            "
+"                   │                                                            "
+"                   │                                                            "
+"                   │                                                            "
+"                   │                                                            "
+" ĐỌC src/a.rs · Dòng 1, Cột 1 · LF · UTF-8                                      "
