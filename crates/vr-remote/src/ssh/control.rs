@@ -57,23 +57,53 @@ pub fn parse_config(out: &[u8]) -> UserConfig {
     cfg
 }
 
-/// Runs `ssh -G <target>` (local only, no connection).
-pub fn user_config(ep: &SshEndpoint) -> Result<UserConfig, ConnectError> {
+/// Why `ssh -G` gave no configuration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ConfigReadError {
+    /// ssh could not be run, or did not answer within [`CONTROL_TIMEOUT`].
+    NoSsh,
+    Cancelled,
+    /// ssh refused; `tail` is its sanitized stderr for Details.
+    Failed {
+        code: Option<i32>,
+        tail: String,
+    },
+}
+
+/// Runs `ssh -G -N <target>` (local only, no connection) and returns what it printed. The one
+/// `ssh -G` run of vr-remote: [`user_config`] and the headless master's read share it.
+pub(crate) fn read_config(
+    ep: &SshEndpoint,
+    cancel: &AtomicBool,
+) -> Result<Vec<u8>, ConfigReadError> {
     let out = process::run(
         ep.command(&argv::config(ep)),
         None,
         CONTROL_TIMEOUT,
-        &AtomicBool::new(false),
+        cancel,
         &|_| {},
     )
-    .map_err(|_| ConnectError::NoSsh)?;
+    .map_err(|f| match f {
+        process::RunFail::Cancelled => ConfigReadError::Cancelled,
+        process::RunFail::Spawn | process::RunFail::Timeout => ConfigReadError::NoSsh,
+    })?;
     if out.code != Some(0) {
-        return Err(ConnectError::Ssh {
+        return Err(ConfigReadError::Failed {
             code: out.code,
             tail: crate::error::details(&out.stderr),
         });
     }
-    Ok(parse_config(&out.stdout))
+    Ok(out.stdout)
+}
+
+/// Runs `ssh -G -N <target>` (local only, no connection).
+pub fn user_config(ep: &SshEndpoint) -> Result<UserConfig, ConnectError> {
+    match read_config(ep, &AtomicBool::new(false)) {
+        Ok(out) => Ok(parse_config(&out)),
+        Err(ConfigReadError::NoSsh) => Err(ConnectError::NoSsh),
+        Err(ConfigReadError::Cancelled) => Err(ConnectError::Cancelled),
+        Err(ConfigReadError::Failed { code, tail }) => Err(ConnectError::Ssh { code, tail }),
+    }
 }
 
 fn local_err(dir: &Path, why: &'static str) -> ConnectError {
@@ -156,6 +186,12 @@ impl ControlMaster {
         })
     }
 
+    /// The socket folder of a saved connection's headless master: always vr-ide's own, whatever
+    /// `ControlPath` the user's config sets (SEC-S2-14).
+    pub fn plan_owned(state_dir: &Path, runtime_dir: Option<&Path>) -> Result<Self, ConnectError> {
+        ControlMaster::plan(state_dir, runtime_dir, false)
+    }
+
     /// vr-ide's control socket, `None` with the user's own `ControlPath`.
     pub fn socket(&self) -> Option<&Path> {
         self.socket.as_deref()
@@ -185,23 +221,148 @@ impl ControlMaster {
         .is_ok_and(|o| o.code == Some(0))
     }
 
+    /// `ssh -O check` with the pid the answering master names: `None` when no master answers,
+    /// `Some(None)` when one answers without a readable pid. Gives up at `cancel`.
+    pub fn running_pid(&self, ep: &SshEndpoint, cancel: &AtomicBool) -> Option<Option<i32>> {
+        let out = process::run(
+            ep.command(&argv::control(self, ep, "check")),
+            None,
+            CONTROL_TIMEOUT,
+            cancel,
+            &|_| {},
+        )
+        .ok()
+        .filter(|o| o.code == Some(0))?;
+        Some(parse_master_pid(&out.stderr))
+    }
+
     /// Ends vr-ide's own master (`ssh -O exit`) and removes its socket and folder. With the
     /// user's `ControlPath` nothing is sent; vr-ide only ends its own login ssh (D36 Q10).
     pub fn close(&self, ep: &SshEndpoint) {
-        let Some(sock) = &self.socket else { return };
+        self.send_exit(ep, CONTROL_TIMEOUT);
+        self.remove_socket_dir();
+    }
+
+    /// `ssh -O exit` to vr-ide's own master, waiting at most `timeout`; nothing with the user's
+    /// `ControlPath`.
+    pub(crate) fn send_exit(&self, ep: &SshEndpoint, timeout: Duration) {
+        if self.socket.is_none() {
+            return;
+        }
         let _ = process::run(
             ep.command(&argv::control(self, ep, "exit")),
             None,
-            CONTROL_TIMEOUT,
+            timeout,
             &AtomicBool::new(false),
             &|_| {},
         );
-        // ssh removes the socket when the master ends; a leftover (a killed master) goes here.
-        if fs::symlink_metadata(sock).is_ok_and(|m| m.file_type().is_socket()) {
+    }
+
+    /// Removes a socket left at vr-ide's own path (ssh removes it when its master ends; a killed
+    /// master leaves it). Anything else at that path stays.
+    pub(crate) fn remove_stale_socket(&self) {
+        if let Some(sock) = &self.socket
+            && fs::symlink_metadata(sock).is_ok_and(|m| m.file_type().is_socket())
+        {
             let _ = fs::remove_file(sock);
         }
-        if let Some(dir) = sock.parent() {
+    }
+
+    /// Removes a leftover socket and the window's socket folder once it is empty.
+    pub(crate) fn remove_socket_dir(&self) {
+        self.remove_stale_socket();
+        if let Some(dir) = self.socket.as_deref().and_then(Path::parent) {
             let _ = fs::remove_dir(dir);
         }
     }
+}
+
+/// The pid in ssh's `-O check` answer `Master running (pid=<n>)`.
+fn parse_master_pid(stderr: &[u8]) -> Option<i32> {
+    let text = String::from_utf8_lossy(stderr);
+    text.lines().find_map(|l| {
+        l.trim_end()
+            .strip_prefix("Master running (pid=")?
+            .strip_suffix(')')?
+            .parse()
+            .ok()
+    })
+}
+
+/// Files a window's socket folder may hold: the control socket and the askpass socket.
+const SOCKET_FILES: [&str; 2] = [SOCKET_NAME, "askpass"];
+
+/// Removes the socket folders `<pid>-<6 hex>` of windows whose process is gone, under
+/// `<state>/cm` and the runtime fallback (SEC-S2-14, SEC-S2-22). A base folder that fails the
+/// private-folder checks is left alone; so is an entry that is not a private folder of this
+/// uid, one whose pid runs (or cannot be told dead), and one holding anything but sockets named
+/// like vr-ide's. Returns the folders removed.
+pub fn sweep_stale(state_dir: &Path, runtime_dir: Option<&Path>) -> Vec<PathBuf> {
+    let mut bases = vec![state_dir.join("cm")];
+    if let Some(rt) =
+        runtime_dir.filter(|rt| rt.is_absolute() && !REFUSED.iter().any(|r| rt.starts_with(r)))
+    {
+        bases.push(rt.join("vr-ide-cm"));
+    }
+    let mut removed = Vec::new();
+    for base in bases {
+        if check_private(&base).is_err() {
+            continue;
+        }
+        let Ok(entries) = fs::read_dir(&base) else {
+            continue;
+        };
+        for e in entries.flatten() {
+            let dir = e.path();
+            if let Some(pid) = window_pid(&e.file_name())
+                && !pid_alive(pid)
+                && check_private(&dir).is_ok()
+                && clear_sockets(&dir)
+                && fs::remove_dir(&dir).is_ok()
+            {
+                removed.push(dir);
+            }
+        }
+    }
+    removed
+}
+
+/// The pid of a folder named `<pid>-<6 lowercase hex>`.
+fn window_pid(name: &std::ffi::OsStr) -> Option<i32> {
+    let (pid, hex) = name.to_str()?.split_once('-')?;
+    let hex_ok = hex.len() == 6
+        && hex
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+    let pid_ok = !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit());
+    (hex_ok && pid_ok).then(|| pid.parse().ok()).flatten()
+}
+
+/// `false` only when the kernel says no such process.
+fn pid_alive(pid: i32) -> bool {
+    let Some(p) = rustix::process::Pid::from_raw(pid) else {
+        return true;
+    };
+    !matches!(
+        rustix::process::test_kill_process(p),
+        Err(rustix::io::Errno::SRCH)
+    )
+}
+
+/// Removes the sockets of a dead window's folder; `false` (nothing removed) when it holds
+/// anything else.
+fn clear_sockets(dir: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    let mut sockets = Vec::new();
+    for e in entries.flatten() {
+        let ok = SOCKET_FILES.iter().any(|n| e.file_name() == *n)
+            && fs::symlink_metadata(e.path()).is_ok_and(|m| m.file_type().is_socket());
+        if !ok {
+            return false;
+        }
+        sockets.push(e.path());
+    }
+    sockets.iter().all(|s| fs::remove_file(s).is_ok())
 }

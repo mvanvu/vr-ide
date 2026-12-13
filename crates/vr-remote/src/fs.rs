@@ -11,6 +11,7 @@
 //!   bytes ([`RemoteFs::resend_lost_saves`], SEC-R15).
 //! - `children` answers within [`fs_cache::LIST_WAIT`] or from the last listing, else
 //!   `WouldBlock`, and announces the late answer as a synthetic `FsEvent::Modified(dir)`.
+//!   Which of the first two it was is kept for the calling thread ([`take_listed`]).
 //! - A read through a link that leaves the root needs the user's yes for that link path in this
 //!   session ([`RemoteFs::allow_outside`]); the target the helper names is consent text for that
 //!   prompt only and never reaches a log (SEC-R26).
@@ -97,6 +98,30 @@ pub fn doc_failure(e: &DocError) -> Option<&FsFailure> {
         DocError::Io(e) => failure(e),
         _ => None,
     }
+}
+
+/// What a listing [`RemoteFs`] gave from `children` is: one read for that call, or the last
+/// one kept while a fresher one is on its way.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Listed {
+    /// Read for this call, within the wait: nothing is announced for it.
+    Fresh,
+    /// The last listing kept: the fresher one is announced as `FsEvent::Modified(dir)` once it
+    /// is in. `early`: an earlier late call's announcement was still to come (the two now share
+    /// it), so whatever made this call, it was not that announcement.
+    Stale { early: bool },
+}
+
+thread_local! {
+    /// What the last `children` call on this thread gave ([`take_listed`]).
+    static LISTED: std::cell::Cell<Option<Listed>> = const { std::cell::Cell::new(None) };
+}
+
+/// What the last [`RemoteFs`] `children` call on this thread gave, and forgets it: `None`
+/// when that call returned an error (`WouldBlock` included) or no call was made since the last
+/// take. The answer is decided on the calling thread, so no other thread changes it.
+pub fn take_listed() -> Option<Listed> {
+    LISTED.with(std::cell::Cell::take)
 }
 
 fn kind_of(e: &RemoteError) -> io::ErrorKind {
@@ -1204,6 +1229,7 @@ impl WorkspaceFs for RemoteFs {
         hidden: bool,
         ignored: bool,
     ) -> io::Result<Vec<Node>> {
+        LISTED.with(|l| l.set(None));
         if dir.components().any(|c| matches!(c, Component::ParentDir)) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -1239,7 +1265,14 @@ impl WorkspaceFs for RemoteFs {
             .cache
             .list(&session, key, fs_cache::LIST_WAIT, notify)
         {
-            Ok(Answer::Fresh(l) | Answer::Stale(l)) => l,
+            Ok(Answer::Fresh(l)) => {
+                LISTED.with(|c| c.set(Some(Listed::Fresh)));
+                l
+            }
+            Ok(Answer::Stale { listing, early }) => {
+                LISTED.with(|c| c.set(Some(Listed::Stale { early })));
+                listing
+            }
             Ok(Answer::Pending) => {
                 return Err(io::Error::new(
                     io::ErrorKind::WouldBlock,
@@ -1503,6 +1536,52 @@ mod tests {
         assert!(
             matches!(failure(&e), Some(FsFailure::OutsideRoot { target, .. }) if target.ends_with(b"id_x"))
         );
+    }
+
+    /// `children` tells a listing read for the call from the last one kept: in time on a
+    /// healthy link, the kept one while the link is held (early when asked again before the
+    /// first late call's announcement); a failed call and a second take give nothing.
+    #[cfg(feature = "testkit")]
+    #[test]
+    fn fs_children_tells_a_listing_read_for_the_call_from_the_last_one_kept() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        let (local, prefix) = (base.join("ws"), base.join("srv"));
+        let served = prefix.join(local.strip_prefix("/").unwrap());
+        std::fs::create_dir_all(served.join("src")).unwrap();
+        std::fs::write(served.join("src/a.txt"), b"a").unwrap();
+        let install = tempfile::tempdir().unwrap();
+        let (r, handle) = crate::testkit::remote_at(install.path(), &prefix);
+        let rfs = RemoteFs::new(r);
+        assert_eq!(rfs.open_root(&local).unwrap(), local);
+        let src = local.join("src");
+        let names =
+            |nodes: Vec<Node>| -> Vec<PathBuf> { nodes.into_iter().map(|n| n.path).collect() };
+
+        assert_eq!(
+            names(rfs.children(&local, &src, true, true).unwrap()),
+            [src.join("a.txt")]
+        );
+        assert_eq!(take_listed(), Some(Listed::Fresh));
+        assert_eq!(take_listed(), None, "taken once");
+
+        handle.cut();
+        assert_eq!(
+            names(rfs.children(&local, &src, true, true).unwrap()),
+            [src.join("a.txt")]
+        );
+        assert_eq!(take_listed(), Some(Listed::Stale { early: false }));
+        // Asked again before that call's announcement came: not made on it.
+        rfs.children(&local, &src, true, true).unwrap();
+        assert_eq!(take_listed(), Some(Listed::Stale { early: true }));
+        handle.heal();
+
+        rfs.children(&local, &src, true, true).unwrap();
+        assert!(
+            rfs.children(&local, &local.join("../x"), true, true)
+                .is_err()
+        );
+        assert_eq!(take_listed(), None, "a failed call gives nothing");
     }
 
     #[test]
