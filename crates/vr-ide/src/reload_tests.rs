@@ -811,7 +811,8 @@ fn reload_never_hands_over_an_editor_strip_terminal() {
     let tab = f.app.terminal.tabs.remove(0);
     f.app.terminal.active = 0;
     let conn = crate::ssh_conn::model::ConnId([1; 16]);
-    crate::commands::terminal::open_editor_tab(&mut f.app, tab, conn, "web-prod");
+    let server = f.app.places.test_add("web-prod");
+    crate::commands::terminal::open_editor_tab(&mut f.app, tab, conn, server, "web-prod");
     assert_eq!(session::kept_terminals(&f.app), [0]);
 
     reload::request_with(&mut f.app, Ok(f.exe.clone()));

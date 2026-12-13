@@ -18,6 +18,7 @@ use crate::clipboard::{Clipboard, MemoryClipboard};
 use crate::commands::CmdArgs;
 use crate::commands::terminal as term;
 use crate::commands::terminal::TermTab;
+use crate::places::PlaceId;
 use crate::ssh_conn::model::{ConnId, TermId};
 
 const WAIT: Duration = Duration::from_secs(10);
@@ -876,13 +877,14 @@ fn x_asks_while_a_program_holds_the_terminal() {
     let (_d, mut app, _) = term_app();
     start_cat(&mut app);
     let pid = tab(&app).pid().unwrap();
+    let id = tab(&app).id();
     assert_eq!(tab(&app).foreground_name().as_deref(), Some("cat"));
     draw(&mut app, 80, 24);
     click_close(&mut app, 0);
     let d = app.dialog.as_ref().expect("the question");
     assert!(matches!(
         d.action,
-        crate::commands::dialog::DialogAction::CloseTerminal(Some(p)) if p == pid
+        crate::commands::dialog::DialogAction::CloseTerminal(i) if i == id
     ));
     assert_eq!(app.terminal.tabs.len(), 1);
     let t = draw(&mut app, 80, 24);
@@ -1937,12 +1939,12 @@ fn ctrl_w_in_a_focused_terminal_closes_it_like_the_x() {
 fn ctrl_w_with_a_foreground_program_asks_first() {
     let (_d, mut app, _) = term_app();
     start_cat(&mut app);
-    let pid = tab(&app).pid().unwrap();
+    let id = tab(&app).id();
     key(&mut app, KeyCode::Char('w'), KeyModifiers::CONTROL);
     let d = app.dialog.as_ref().expect("the question");
     assert!(matches!(
         d.action,
-        crate::commands::dialog::DialogAction::CloseTerminal(Some(p)) if p == pid
+        crate::commands::dialog::DialogAction::CloseTerminal(i) if i == id
     ));
     assert_eq!(app.terminal.tabs.len(), 1);
     key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
@@ -2101,11 +2103,15 @@ fn ctrl_shift_c_without_a_selection_says_so_and_copies_nothing() {
 
 const CONN: ConnId = ConnId([1; 16]);
 
+/// The place of [`CONN`] while it is connected.
+const CONN_PLACE: PlaceId = PlaceId(7);
+
 /// A fake editor-strip terminal of [`CONN`] named `name`, opened as an SSH tab opens (full
 /// screen with the keys).
 pub(crate) fn open_ssh(app: &mut App, name: &str, status: TermStatus) -> TermId {
     // The remote title is never shown for an editor-strip tab (SEC-S2-24).
-    term::open_editor_tab(app, fake_tab("remote-title", status), CONN, name)
+    let tab = fake_tab("remote-title", status);
+    term::open_editor_tab(app, tab, CONN, CONN_PLACE, name)
 }
 
 /// One open document and one running panel tab (fake), the panel hidden, keys in the editor.
@@ -2198,6 +2204,182 @@ fn strip_labels_hit_and_close_line_up_with_long_names() {
     // The entry after the last label hits nothing.
     let (_, start, w) = *crate::ui::tabs::positions(&app, bar.width).last().unwrap();
     assert_eq!(crate::ui::tabs::hit(&app, start + w, bar.width), None);
+}
+
+/// Row `y` as it reads on screen: the cell hidden behind a wide character is skipped.
+fn screen_row(t: &Terminal<TestBackend>, y: u16) -> String {
+    let buf = t.backend().buffer();
+    let mut out = String::new();
+    let mut x = 0;
+    while x < buf.area.width {
+        let symbol = buf[(x, y)].symbol();
+        out.push_str(symbol);
+        x += u16::try_from(ratatui::text::Span::raw(symbol).width().max(1)).unwrap();
+    }
+    out
+}
+
+/// S6-b, S6-c with wide names: a CJK name is cut to 16 cells (`…` on the 16th) and an emoji
+/// name to 15 when the next character would cross the 16th; each label's start, its `x` and
+/// the cell before the `x` hit the right entry and part.
+#[test]
+fn strip_labels_hit_and_close_line_up_with_wide_names() {
+    let (_d, mut app) = strip_app();
+    let cjk = "生产服务器-客户门户-主机";
+    open_ssh(&mut app, cjk, TermStatus::Running);
+    open_ssh(&mut app, cjk, TermStatus::Running);
+    term::open_editor_tab(
+        &mut app,
+        fake_tab("remote-title", TermStatus::Running),
+        ConnId([2; 16]),
+        CONN_PLACE,
+        "deploy🚀🚀🚀🚀🚀🚀🚀",
+    );
+    f11(&mut app);
+    let t = draw(&mut app, 120, 24);
+    let bar = app.layout.tabs;
+    let row = screen_row(&t, bar.y);
+    let want = concat!(
+        " a.txt x  >_ 生产服务器-客户… x ",
+        " >_ 生产服务器-客户… (2) x  >_ deploy🚀🚀🚀🚀… x ",
+    );
+    assert!(row.contains(want), "{row}");
+    let positions = crate::ui::tabs::positions(&app, bar.width);
+    // ` >_ ` + the cut name + ` x `, and ` (2)` on the second tab of the connection.
+    let widths: Vec<u16> = positions[1..].iter().map(|p| p.2).collect();
+    assert_eq!(widths, [4 + 16 + 3, 4 + 16 + 4 + 3, 4 + 15 + 3]);
+    for (i, start, w) in positions.iter().copied().skip(1) {
+        assert_eq!(
+            crate::ui::tabs::hit_part(&app, start, bar.width),
+            Some(crate::ui::tabs::Part::Label(i)),
+            "start of entry {i}"
+        );
+        assert_eq!(
+            crate::ui::tabs::hit(&app, start - 1, bar.width),
+            Some(i - 1),
+            "cell before entry {i}"
+        );
+        let x = crate::ui::tabs::close_offset(&app, i, bar.width).expect("x drawn");
+        assert_eq!(x, start + w - 2, "entry {i}: ` x ` ends the label");
+        let cell = t.backend().buffer()[(bar.x + x, bar.y)]
+            .symbol()
+            .to_string();
+        assert_eq!(cell, "x", "entry {i}");
+        assert_eq!(
+            crate::ui::tabs::hit_part(&app, x, bar.width),
+            Some(crate::ui::tabs::Part::Close(i))
+        );
+        assert_eq!(
+            crate::ui::tabs::hit_part(&app, x - 1, bar.width),
+            Some(crate::ui::tabs::Part::Label(i))
+        );
+    }
+}
+
+/// At 60 columns, an SSH tab the bar's right edge cuts to 1–3 cells is not drawn as a sliver:
+/// the bar ends before it, blank and hitting nothing. Cut to 4 cells it is drawn, with no `x`.
+#[test]
+fn a_strip_entry_cut_to_a_sliver_at_60_columns_is_left_out() {
+    const NAME: &str = "abcdefghijklmnop";
+    for left in 1..=4u16 {
+        let (_d, mut app) = strip_app();
+        draw(&mut app, 60, 24);
+        let width = app.layout.tabs.width;
+        let doc = crate::ui::tabs::positions(&app, width)[0].2;
+        // Full labels (` >_ <name> x `, 8 to 23 cells) fill all but `left` cells.
+        let mut fill = width - doc - left;
+        let mut lens = Vec::new();
+        while fill > 23 + 8 {
+            lens.push(16);
+            fill -= 23;
+        }
+        if fill > 23 {
+            lens.push(1);
+            fill -= 8;
+        }
+        lens.push(usize::from(fill - 7));
+        for (k, len) in lens.iter().enumerate() {
+            let conn = ConnId([10 + u8::try_from(k).unwrap(); 16]);
+            let tab = fake_tab("remote-title", TermStatus::Running);
+            term::open_editor_tab(&mut app, tab, conn, CONN_PLACE, &NAME[..*len]);
+        }
+        open_ssh(&mut app, "web-prod", TermStatus::Running);
+        app.set_active(0);
+        let t = draw(&mut app, 60, 24);
+        let bar = app.layout.tabs;
+        let last = app.docs.len() + app.terminal.editor.len() - 1;
+        let positions = crate::ui::tabs::positions(&app, bar.width);
+        let row = row_text(&t, bar.y);
+        let tail: String = (bar.x + bar.width - left..bar.x + bar.width)
+            .map(|x| t.backend().buffer()[(x, bar.y)].symbol().to_string())
+            .collect();
+        if left < 4 {
+            assert!(positions.iter().all(|p| p.0 != last), "{left}: {row}");
+            assert_eq!(tail.trim(), "", "{left}: {row}");
+            assert_eq!(crate::ui::tabs::hit(&app, bar.width - 1, bar.width), None);
+        } else {
+            assert_eq!(*positions.last().unwrap(), (last, bar.width - 4, 4));
+            assert_eq!(tail, " >_ ", "{row}");
+            assert_eq!(crate::ui::tabs::close_offset(&app, last, bar.width), None);
+        }
+    }
+}
+
+/// SEC-S2-24: an editor-strip terminal is a server PTY, so nothing about its program is read
+/// from this machine, even when its group id names a local process (here a real local `cat`
+/// stands for the server's group id) and even when the opener passed LOCAL as its place: no
+/// foreground program or group, nothing handed over by a reload, the close question names no
+/// local program and carries the tab's id, and a paste keeps the server terminal's cap.
+#[test]
+fn an_ssh_tab_never_reads_this_machine_for_its_program() {
+    for place in [CONN_PLACE, PlaceId::LOCAL] {
+        let (_d, mut app, _) = term_app();
+        start_cat(&mut app);
+        assert_eq!(tab(&app).foreground_name().as_deref(), Some("cat"));
+        let moved = app.terminal.tabs.remove(0);
+        let id = term::open_editor_tab(&mut app, moved, CONN, place, "web-prod");
+        let ssh = &app.terminal.editor[0];
+        assert!(ssh.is_remote(), "{place:?}");
+        assert_eq!(ssh.foreground_name(), None, "{place:?}: local /proc read");
+        assert_eq!(ssh.foreground_pgid(), None, "{place:?}");
+        assert_eq!(
+            crate::reload::foreground_command(ssh),
+            crate::reload::Foreground::Idle,
+            "{place:?}: a server program is never read nor run again"
+        );
+        if place == CONN_PLACE {
+            assert_eq!(app.tab_place(ssh), CONN_PLACE, "the connection's place");
+        }
+
+        // A paste over the server cap is refused, as for any server PTY.
+        let big = "a".repeat(term::REMOTE_PASTE_MAX + 1);
+        term::paste(&mut app, &big);
+        let kib = term::REMOTE_PASTE_MAX / 1024;
+        let refused = app.tf("remote_term.paste_too_big", &[("kib", &kib)]);
+        assert!(
+            app.notices.iter().any(|n| n.text == refused),
+            "{place:?}: paste not capped"
+        );
+
+        // The close question: "A program", never the local name; Close ends that tab by id.
+        term::close_editor_asking(&mut app, 0);
+        let action = app.dialog.as_ref().map(|d| d.action.clone());
+        assert!(
+            matches!(action, Some(crate::commands::dialog::DialogAction::CloseTerminal(i)) if i == id),
+            "{action:?}"
+        );
+        let text = frame_text(&draw(&mut app, 80, 24));
+        assert!(
+            text.contains("Close terminal?")
+                && text.contains("A program is running")
+                && !text.contains("cat is running"),
+            "{place:?}: {text}"
+        );
+        key(&mut app, KeyCode::Left, KeyModifiers::NONE);
+        key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(app.terminal.editor.is_empty(), "{place:?}");
+        term::shutdown(&mut app);
+    }
 }
 
 /// A lost connection is marked after the name (S6-b).
@@ -2311,9 +2493,14 @@ fn the_close_question_of_an_ssh_tab_closes_it_by_id() {
     let (_d, mut app) = strip_app();
     open_ssh(&mut app, "web-prod", TermStatus::Running);
     f11(&mut app);
+    let id = app.terminal.editor[0].id();
     term::close_editor_asking(&mut app, 0);
-    assert!(app.dialog.is_some(), "a running program asks");
-    term::answer_close(&mut app, None);
+    let d = app.dialog.as_ref().expect("a running program asks");
+    assert!(matches!(
+        d.action,
+        crate::commands::dialog::DialogAction::CloseTerminal(i) if i == id
+    ));
+    term::answer_close(&mut app, id);
     assert!(app.terminal.editor.is_empty());
     assert_eq!(app.terminal.tabs.len(), 1, "the panel tab stays");
     assert_eq!(app.editor_term, None);

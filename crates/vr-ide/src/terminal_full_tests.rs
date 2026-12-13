@@ -277,6 +277,28 @@ fn closing_full_screen_ssh_tabs_moves_to_the_next_then_ends() {
     assert_eq!(app.terminal.tabs.len(), 2, "the panel tabs stay");
 }
 
+/// Closing the panel's last tab while an SSH tab is full screen (a place walk, close_by_id)
+/// leaves the SSH tab full screen with the keys; f11 then gives it the strip with the panel
+/// hidden.
+#[test]
+fn closing_the_panels_last_tab_keeps_an_ssh_tab_full_screen() {
+    let mut app = two_tabs(true);
+    let id = crate::terminal_tests::open_ssh(&mut app, "web-prod", TermStatus::Running);
+    let panel: Vec<_> = app.terminal.tabs.iter().map(term::TermTab::id).collect();
+    for p in panel {
+        assert!(term::close_by_id(&mut app, p));
+    }
+    assert!(app.terminal.tabs.is_empty());
+    assert!(term::full_screen(&app), "the SSH tab's full screen stays");
+    assert_eq!(app.editor_term, Some(id));
+    assert!(term::editor_has_keys(&app));
+    f11(&mut app);
+    assert!(!term::full_screen(&app));
+    assert!(!app.terminal.visible);
+    assert_eq!(app.editor_term, Some(id));
+    assert!(term::editor_has_keys(&app));
+}
+
 /// ctrl+` while an SSH tab has the keys in the strip shows the panel with the keys; hiding it
 /// again leaves the editor showing the SSH tab, which has the keys back (S6-d). From full
 /// screen ctrl+` ends it.

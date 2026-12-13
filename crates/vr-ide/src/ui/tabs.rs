@@ -186,8 +186,14 @@ fn label_width(app: &App, i: usize, tag: Option<&str>) -> u16 {
     w.min(usize::from(u16::MAX)) as u16
 }
 
+/// Fewest cells an entry cut by the bar's right edge is drawn with (its leading space and three
+/// label cells); a narrower cut would be a sliver nobody can read or aim at, so the bar ends
+/// before it.
+const MIN_CUT: u16 = 4;
+
 /// Visible strip entries as `(index, x offset, width)`: the leftmost start that keeps the
-/// entry shown in the editor area on screen.
+/// entry shown in the editor area on screen. An entry cut to fewer than [`MIN_CUT`] cells is
+/// left out (never the shown entry).
 pub fn positions(app: &App, width: u16) -> Vec<(usize, u16, u16)> {
     let tags = place_tags(app);
     let widths: Vec<u16> = (0..entries(app))
@@ -212,7 +218,11 @@ pub fn positions(app: &App, width: u16) -> Vec<(usize, u16, u16)> {
         if x >= width {
             break;
         }
-        out.push((i, x, (*w).min(width - x)));
+        let shown = (*w).min(width - x);
+        if shown < *w && shown < MIN_CUT && i != active {
+            break;
+        }
+        out.push((i, x, shown));
         x = x.saturating_add(*w);
     }
     out

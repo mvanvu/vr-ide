@@ -203,9 +203,11 @@ impl TermTab {
         self.place
     }
 
-    /// The program runs on a server (any SSH place), not on this machine.
+    /// The program runs on a server (any SSH place), not on this machine. An editor-strip tab
+    /// is always a server PTY of its connection, whatever place it was given (SEC-S2-24): its
+    /// pid, group and folder are never looked up on this disk.
     pub fn is_remote(&self) -> bool {
-        !self.place.is_local()
+        !self.place.is_local() || matches!(self.placement, Placement::Editor(_))
     }
 
     /// Marks the program in this tab as started on `place` (tests): its pid and folder are then
@@ -443,8 +445,6 @@ pub struct TerminalPanel {
     /// "Quit anyway" was chosen; the next quit does not ask about terminals
     /// again (one shot).
     quit_confirmed: bool,
-    /// The terminal the open "Close terminal?" question is about.
-    asked_close: Option<TermId>,
     /// Set by any terminal's `Notify`.
     wake: Arc<AtomicBool>,
 }
@@ -478,7 +478,6 @@ impl TerminalPanel {
             resizing: false,
             tab_drag: None,
             quit_confirmed: false,
-            asked_close: None,
             wake: Arc::default(),
         }
     }
@@ -620,11 +619,18 @@ pub fn show_editor_tab(app: &mut App, k: usize) {
     app.dirty = true;
 }
 
-/// Opens `tab` as an editor-strip terminal of saved connection `conn`, named `name` (the
-/// saved, validated name), shown full screen with the keys (S6-a). f11 then leaves full screen
-/// and the tab keeps the keys in the strip.
-pub fn open_editor_tab(app: &mut App, mut tab: TermTab, conn: ConnId, name: &str) -> TermId {
+/// Opens `tab` as an editor-strip terminal of saved connection `conn` on that connection's
+/// place `place`, named `name` (the saved, validated name), shown full screen with the keys
+/// (S6-a). f11 then leaves full screen and the tab keeps the keys in the strip.
+pub fn open_editor_tab(
+    app: &mut App,
+    mut tab: TermTab,
+    conn: ConnId,
+    place: PlaceId,
+    name: &str,
+) -> TermId {
     tab.placement = Placement::Editor(conn);
+    tab.place = place;
     tab.name = name.to_string();
     let id = tab.id;
     app.terminal.editor.push(tab);
@@ -642,12 +648,19 @@ pub fn open_editor_tab(app: &mut App, mut tab: TermTab, conn: ConnId, name: &str
 pub fn open_editor_term(
     app: &mut App,
     conn: ConnId,
+    place: PlaceId,
     name: &str,
     term: Terminal,
     shell: PathBuf,
     output: Arc<AtomicBool>,
 ) -> TermId {
-    open_editor_tab(app, TermTab::started(term, shell, output), conn, name)
+    open_editor_tab(
+        app,
+        TermTab::started(term, shell, output),
+        conn,
+        place,
+        name,
+    )
 }
 
 /// Closes terminal `id`, panel or editor strip, without asking (its process group is hung up
@@ -675,9 +688,6 @@ pub fn close_by_id(app: &mut App, id: TermId) -> bool {
                 None => p.end_full(),
             }
         }
-    }
-    if app.terminal.asked_close == Some(id) {
-        app.terminal.asked_close = None;
     }
     app.dirty = true;
     drop_later(tab.term);
@@ -894,7 +904,7 @@ pub fn close_tab_asking(app: &mut App, i: usize) {
     ask_close(app, Slot::Panel(i));
 }
 
-/// [`close_tab_asking`] for the terminal in `slot`; the question remembers that terminal.
+/// [`close_tab_asking`] for the terminal in `slot`; the question carries that terminal's id.
 fn ask_close(app: &mut App, slot: Slot) {
     let Some(tab) = app.terminal.tab(slot) else {
         return;
@@ -914,20 +924,16 @@ fn ask_close(app: &mut App, slot: Slot) {
         &[app.t("terminal.close_button"), app.t("dialog.cancel")],
     );
     dialog.selected = 1;
-    let pid = tab.pid();
-    app.terminal.asked_close = Some(id);
     app.open_dialog(
         DialogWidget::Confirm(dialog),
-        DialogAction::CloseTerminal(pid),
+        DialogAction::CloseTerminal(id),
     );
 }
 
-/// Close was chosen: the terminal asked about goes, found by its id (a server or helper PTY
-/// may have no local pid to tell it by); already gone = nothing.
-pub fn answer_close(app: &mut App, _pid: Option<u32>) {
-    if let Some(id) = app.terminal.asked_close.take() {
-        close_by_id(app, id);
-    }
+/// Close was chosen: terminal `id` goes (a server or helper PTY may have no local pid to tell
+/// it by); already gone = nothing.
+pub fn answer_close(app: &mut App, id: TermId) {
+    close_by_id(app, id);
 }
 
 /// Closes terminal `i` without asking: its process group is hung up; the last one hides the
@@ -947,13 +953,21 @@ fn take_tab(app: &mut App, i: usize) -> Option<TermTab> {
     }
     let tab = p.tabs.remove(i);
     // f11 full screen goes on with the tab that becomes active (AC-F3); the last tab's close
-    // ends it below (hide).
+    // ends it below (hide). An editor-strip terminal's full screen is not the panel's: it stays,
+    // and leaving it later finds the panel hidden.
     p.selection = None;
     p.captured = false;
     p.tab_drag = None;
     if p.tabs.is_empty() {
         p.active = 0;
+        let editor_full = p.full_editor.filter(|_| p.full);
         hide(app);
+        if let Some(id) = editor_full {
+            let p = &mut app.terminal;
+            p.full = true;
+            p.full_from = Some((false, Focus::Editor));
+            p.full_editor = Some(id);
+        }
     } else if i < p.active || p.active >= p.tabs.len() {
         p.active = p.active.saturating_sub(1).min(p.tabs.len() - 1);
     }
@@ -1934,8 +1948,7 @@ pub fn paste(app: &mut App, text: &str) {
     if !tab.running() {
         return;
     }
-    // An editor-strip terminal is a server PTY too.
-    let remote = tab.is_remote() || tab.conn().is_some();
+    let remote = tab.is_remote();
     tab.scroll_to_bottom();
     let bytes = encode_paste(text, tab.grid.modes);
     if remote && bytes.len() > REMOTE_PASTE_MAX {
