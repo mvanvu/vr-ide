@@ -19,6 +19,7 @@ use vr_remote::supervisor::{Connector, Supervisor, SystemClock};
 use crate::app::{App, NoticeLevel};
 use crate::commands::dialog::DialogAction;
 use crate::commands::file::{SaveOutcome, save_doc};
+use crate::commands::ssh_dialogs::{self, LeaveFacts};
 use crate::places::{PlaceId, SshState};
 use crate::ui::dialog::{ConfirmDialog, DialogWidget};
 use crate::ui::safe_text::sanitize;
@@ -151,8 +152,8 @@ pub(crate) fn apply(app: &mut App, id: PlaceId, ev: RemoteEvent) {
                 say(app, id, NoticeLevel::Warning, text);
             }
         }
-        // The server needs a new login: no login tab opens; the place goes offline
-        // in its section with one notice, its documents and held saves kept.
+        // The server needs a new login: no tab opens; the place goes offline in
+        // its section with one notice, its documents and held saves kept.
         RemoteEvent::StateChanged(LinkState::LoginNeeded) => {
             set_down(app, id, true);
             let text = app.tf("rlife.login_needed", &[("target", &target)]);
@@ -552,38 +553,63 @@ pub fn counts_text(app: &App, c: &Counts) -> String {
     parts.join(", ")
 }
 
+/// What disconnecting place `id` ends (UI spec S8): its unsaved files, its running terminals
+/// and, when `programs`, the names of its running tabs whose foreground is not the shell (or
+/// cannot be told).
+fn leave_facts(app: &App, id: PlaceId, programs: bool) -> LeaveFacts {
+    let c = counts(app, Leave::Place(id));
+    let running = if programs {
+        (app.terminal.tabs.iter())
+            .filter(|t| t.place() == id && t.running() && !t.shell_in_foreground())
+            .map(|t| t.title())
+            .collect()
+    } else {
+        Vec::new()
+    };
+    LeaveFacts {
+        unsaved: c.unsaved,
+        running,
+        terminals: c.remote_terminals,
+    }
+}
+
+/// The Disconnect question of place `id` (UI spec F11, S8): asked only when a file of it is
+/// unsaved or, when `programs`, one of its tabs runs a program other than the shell. `true`:
+/// nothing to ask, the caller disconnects at once.
+fn ask_disconnect_place(app: &mut App, id: PlaceId, programs: bool) -> bool {
+    let facts = leave_facts(app, id, programs);
+    if !facts.needs_dialog() {
+        return true;
+    }
+    let dialog = ssh_dialogs::disconnect_dialog(app, &host(app, id), &facts);
+    app.open_dialog(
+        DialogWidget::Confirm(dialog),
+        DialogAction::RemoteLeave(Leave::Place(id)),
+    );
+    false
+}
+
 /// The one question before `leave`, naming what ends (AC-R16, SEC-R20): Save all / Discard /
-/// Cancel with unsaved files, else Close (Disconnect) / Cancel; Cancel selected. `true`:
-/// nothing to ask, the caller goes on at once.
+/// Cancel with unsaved files, else Close (Disconnect) / Cancel; Cancel selected. A place's
+/// Disconnect asks as [`ask_disconnect_place`] says. `true`: nothing to ask, the caller goes on
+/// at once.
 pub fn ask_leave(app: &mut App, leave: Leave) -> bool {
+    if let Leave::Place(id) = leave {
+        return ask_disconnect_place(app, id, true);
+    }
     let c = counts(app, leave);
     if c.is_empty() {
         return true;
     }
-    let target = match leave {
-        Leave::Place(id) => host(app, id),
-        Leave::Quit => {
-            let ids: Vec<PlaceId> = app.places.all().iter().map(|s| s.id()).collect();
-            let names: Vec<String> = ids.into_iter().map(|id| host(app, id)).collect();
-            names.join(", ")
-        }
-    };
+    let ids: Vec<PlaceId> = app.places.all().iter().map(|s| s.id()).collect();
+    let names: Vec<String> = ids.into_iter().map(|id| host(app, id)).collect();
+    let target = names.join(", ");
     let what = counts_text(app, &c);
     let a: [(&str, &dyn std::fmt::Display); 2] = [("target", &target), ("what", &what)];
-    let (title, mut message, go) = match leave {
-        Leave::Quit => (
-            app.tf("rleave.close_title", &a),
-            app.tf("rleave.close_ask", &a),
-            app.t("rleave.close"),
-        ),
-        Leave::Place(_) => (
-            app.tf("rleave.disconnect_title", &a),
-            app.tf("rleave.disconnect_ask", &a),
-            app.t("rleave.disconnect"),
-        ),
-    };
+    let title = app.tf("rleave.close_title", &a);
+    let mut message = app.tf("rleave.close_ask", &a);
     let buttons: Vec<&str> = if c.unsaved.is_empty() {
-        vec![go, app.t("dialog.cancel")]
+        vec![app.t("rleave.close"), app.t("dialog.cancel")]
     } else {
         message.push(' ');
         message.push_str(app.t("rleave.discard_note"));
@@ -682,13 +708,24 @@ fn go(app: &mut App, leave: Leave) {
     }
 }
 
-/// Closes SSH place `id` (plan ssh-ws §2 Close: its section's x), asking first
-/// only when it has unsaved files, or other running server terminals.
+/// Closes SSH place `id` (plan ssh-ws §2 Close: its section's x), asking first only when a
+/// file of it is unsaved or one of its tabs runs a program other than the shell (F11).
 pub fn close_place_asking(app: &mut App, id: PlaceId) {
     if app.places.ssh(id).is_none() {
         return;
     }
     if ask_leave(app, Leave::Place(id)) {
+        disconnect_place(app, id);
+    }
+}
+
+/// Disconnect chosen in the Not the Same Server / Folder question: the user already chose to
+/// end the place, so only its unsaved files are asked about.
+pub fn close_place_after_not_same(app: &mut App, id: PlaceId) {
+    if app.places.ssh(id).is_none() {
+        return;
+    }
+    if ask_disconnect_place(app, id, false) {
         disconnect_place(app, id);
     }
 }
@@ -710,9 +747,10 @@ pub fn disconnect_place(app: &mut App, id: PlaceId) {
     }
 }
 
-/// [`disconnect_place`] for Forget SSH target: the same close of the place, its helper removed
-/// over its link after it ended (`then`), and no notice of its own (the forget says what it
-/// did). `false`: the place was not in the window.
+/// [`disconnect_place`] for the clean-up of a removed connection ([`super::forget::cleanup`]):
+/// the same close of the place, its helper removed over its link after it ended (`then`), and
+/// no notice of its own (the clean-up says what it did). `false`: the place was not in the
+/// window.
 pub(crate) fn disconnect_place_then(
     app: &mut App,
     id: PlaceId,

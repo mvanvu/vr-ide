@@ -321,7 +321,10 @@ impl StepState {
 fn handle_event(app: &mut App, event: Event) {
     match event {
         Event::Key(k) => app.handle_key(k),
-        Event::Paste(s) => app.handle_paste(&s),
+        Event::Paste(mut s) => {
+            app.handle_paste(&s);
+            zeroize::Zeroize::zeroize(&mut s);
+        }
         Event::Mouse(m) => app.handle_mouse(m),
         Event::Resize(..) => app.on_resize(),
         _ => {}

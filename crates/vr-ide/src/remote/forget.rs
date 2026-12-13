@@ -110,13 +110,13 @@ pub fn cleanup(app: &mut App, id: PlaceId) -> bool {
     match helper {
         Helper::Remove(_) => {}
         Helper::Stays => {
-            let text = app.tf("rforget.helper_stays", &[("target", &target)]);
+            let text = app.tf("ssh_conn.rm_helper_stays_notice", &[("name", &target)]);
             app.info(text);
         }
         Helper::Shared(other) => {
             let text = app.tf(
-                "rforget.helper_shared",
-                &[("target", &target), ("other", &other)],
+                "ssh_conn.rm_helper_shared",
+                &[("name", &target), ("other", &other)],
             );
             app.info(text);
         }
@@ -124,29 +124,29 @@ pub fn cleanup(app: &mut App, id: PlaceId) -> bool {
     let (deleted, failed, kept_for) = delete_recovery(app, id, server.as_ref(), &files);
     if let Some(other) = kept_for.or(other_unmatched) {
         let text = app.tf(
-            "rforget.recovery_kept",
-            &[("target", &target), ("other", &other)],
+            "ssh_conn.rm_recovery_kept",
+            &[("name", &target), ("other", &other)],
         );
         app.info(text);
     }
     if deleted > 0 {
-        let a: [(&str, &dyn std::fmt::Display); 2] = [("target", &target), ("n", &deleted)];
+        let a: [(&str, &dyn std::fmt::Display); 2] = [("name", &target), ("n", &deleted)];
         let text = crate::i18n::pick(
             deleted,
-            app.tf("rforget.recovery_done_one", &a),
-            app.tf("rforget.recovery_done_many", &a),
+            app.tf("ssh_conn.rm_recovery_done_one", &a),
+            app.tf("ssh_conn.rm_recovery_done_many", &a),
         );
         app.info(text);
     }
     if !failed.is_empty() {
         let text = app.tf(
-            "rforget.recovery_failed",
-            &[("target", &target), ("files", &failed.join(", "))],
+            "ssh_conn.rm_recovery_failed",
+            &[("name", &target), ("files", &failed.join(", "))],
         );
         app.warn(text);
     }
     if copies_unmatched {
-        let text = app.tf("rforget.recovery_unmatched", &[("target", &target)]);
+        let text = app.tf("ssh_conn.rm_recovery_unmatched", &[("name", &target)]);
         app.warn(text);
     }
     true
@@ -342,20 +342,20 @@ pub fn tick(app: &mut App) {
     for (target, dir, outcome) in ended {
         match outcome {
             Some(Uninstalled::Removed) => {
-                let text = app.tf("rforget.helper_removed", &[("target", &target)]);
+                let text = app.tf("ssh_conn.rm_helper_removed", &[("name", &target)]);
                 app.info(text);
             }
             Some(Uninstalled::InUse) => {
                 let text = app.tf(
-                    "rforget.helper_in_use",
-                    &[("target", &target), ("dir", &dir)],
+                    "ssh_conn.rm_helper_in_use",
+                    &[("name", &target), ("dir", &dir)],
                 );
                 app.info(text);
             }
             None => {
                 let text = app.tf(
-                    "rforget.helper_failed",
-                    &[("target", &target), ("dir", &dir)],
+                    "ssh_conn.rm_helper_failed",
+                    &[("name", &target), ("dir", &dir)],
                 );
                 app.warn(text);
             }
