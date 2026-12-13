@@ -202,10 +202,10 @@ pub enum ConnectError {
     #[error("the helper copied to the remote host did not match its checksum and was removed")]
     HashMismatch,
     /// A background ssh call asked for a login (BatchMode refused it).
-    #[error("ssh needs a login for this host: log in again in the terminal tab")]
+    #[error("ssh asked for a login on a background call to this host")]
     AuthNeeded,
     /// The control master of this window is gone.
-    #[error("the ssh login of this window has ended: log in again")]
+    #[error("the ssh connection of this window has ended")]
     MasterGone,
     /// The remote account is root and the helper was started without the root confirmation.
     #[error("the remote account is root: confirm to start the remote helper as root")]

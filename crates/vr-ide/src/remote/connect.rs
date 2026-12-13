@@ -359,7 +359,7 @@ pub fn error_text(lang: Lang, e: &ConnectError) -> String {
         E::NoSpace { dir } => tf(lang, "rconnect.err_no_space", &[("dir", dir)]),
         E::NoHasher => t(lang, "rconnect.err_no_hasher").into(),
         E::HashMismatch => t(lang, "rconnect.err_hash_mismatch").into(),
-        // Both mean the host needs a login again (the supervisor shows it as LoginNeeded).
+        // Both mean the connection's master is gone; a reconnect starts it again.
         E::AuthNeeded | E::MasterGone => t(lang, "rlife.st_login_short").into(),
         E::RootRefused => t(lang, "rconnect.err_root_refused").into(),
         E::Elevated => t(lang, "rconnect.err_elevated").into(),

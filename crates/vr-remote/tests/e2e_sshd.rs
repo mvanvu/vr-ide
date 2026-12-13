@@ -1,8 +1,8 @@
 //! End to end through a real OpenSSH (D33): a user-level `sshd` on 127.0.0.1 with a temp host
-//! key, its own `authorized_keys` and a high port, stopped after the test. The visible login
-//! (vr-ide's own ControlMaster) runs in a PTY, the helper from `dist/server` is installed and
-//! started through the master, the master is killed (the helper's session ends, no process of
-//! it is left), and a second login reuses the installed helper (AC-R3, AC-R13, AC-R15, AC-R16,
+//! key, its own `authorized_keys` and a high port, stopped after the test. vr-ide's headless
+//! master logs in with the key, the helper from `dist/server` is installed and started through
+//! the master, the master is killed (the helper's session ends, no process of it is left), and
+//! a second master reuses the installed helper (AC-R3, AC-R13, AC-R15, AC-R16,
 //! SEC-R2, SEC-R20, SEC-R25).
 //!
 //! Without `/usr/sbin/sshd` the test fails like a missing build (`common::cannot_run`), unless
@@ -30,12 +30,15 @@ use vr_remote::fs::RemoteFs;
 use vr_remote::remote::{LinkState, Remote};
 use vr_remote::ssh::argv::forbidden_word;
 use vr_remote::ssh::install::connect_with;
+use vr_remote::ssh::master::{MasterEnd, master_argv};
 use vr_remote::ssh::scripts::InstallDir;
-use vr_remote::ssh::{ConnectOptions, ControlMaster, SshEndpoint};
-use vr_term::{SpawnOptions, Terminal};
+use vr_remote::ssh::{
+    ConnectOptions, ControlMaster, Master, MasterAuth, MasterSpec, SshEndpoint, spawn_master,
+};
 
 const SSHD: &str = "/usr/sbin/sshd";
 const HOST: &str = "e2e";
+static NEVER: AtomicBool = AtomicBool::new(false);
 
 /// The user-level sshd and the client files that reach it; the server is killed on drop.
 struct Sshd {
@@ -174,28 +177,26 @@ impl Sshd {
     }
 }
 
-/// vr-ide's visible login: the master's ssh in a PTY, as the login tab runs it.
-fn login(s: &Sshd, cm: &ControlMaster) -> Terminal {
+/// vr-ide's headless master: a key login (the client key has no passphrase, so no askpass).
+fn master_spec() -> MasterSpec {
+    MasterSpec {
+        auth: MasterAuth::Default,
+        connect_timeout: Duration::from_secs(10),
+        env: Vec::new(),
+    }
+}
+
+/// Starts the headless master and waits until it answers on vr-ide's socket.
+fn start_master(s: &Sshd, cm: &ControlMaster) -> Master {
     let ep = s.ep();
-    let t = Terminal::spawn(
-        SpawnOptions {
-            shell: ep.ssh.clone(),
-            args: cm.login_argv(&ep),
-            cwd: s.state.clone(),
-            env: Vec::new(),
-            cols: 80,
-            rows: 24,
-            scrollback: 100,
-        },
-        Arc::new(|| {}),
-    )
-    .expect("login PTY");
+    let master = spawn_master(&ep, cm, &master_spec(), &NEVER).expect("spawn the master");
+    let up = master.wait_up(cm, &ep, T, &NEVER);
     assert!(
-        common::wait_for(T, || cm.check(&ep)),
-        "the master answers: {}",
+        up.is_ok(),
+        "the master answers: {up:?}; sshd log: {}",
         fs::read_to_string(s.dir.join("sshd.log")).unwrap_or_default()
     );
-    t
+    master
 }
 
 /// Processes running the installed helper.
@@ -260,26 +261,33 @@ fn connect(s: &Sshd, cm: &ControlMaster, b: &common::Built) -> (Remote, Vec<Step
 }
 
 #[test]
-fn e2e_sshd_login_install_kill_of_the_master_and_relogin() {
+fn e2e_sshd_master_install_kill_of_the_master_and_a_second_master() {
     if !Path::new(SSHD).exists() {
         common::cannot_run(
-            "e2e_sshd_login_install_kill_of_the_master_and_relogin",
+            "e2e_sshd_master_install_kill_of_the_master_and_a_second_master",
             &format!("{SSHD} not found (D33)"),
         );
         return;
     }
-    let Some(b) = need!("e2e_sshd_login_install_kill_of_the_master_and_relogin") else {
+    let Some(b) = need!("e2e_sshd_master_install_kill_of_the_master_and_a_second_master") else {
         return;
     };
     let s = Sshd::start();
     let cm = ControlMaster::plan(&s.state, None, false).expect("control master");
     let ep = s.ep();
+    let master = start_master(&s, &cm);
     // vr-ide's own words never widen ssh (SEC-R25).
-    let words: Vec<OsString> = cm.login_argv(&ep);
+    let words: Vec<OsString> = master_argv(
+        &cm,
+        &ep,
+        &master_spec(),
+        master.version(),
+        master.config().host_key,
+    )
+    .expect("master argv");
     let own: Vec<OsString> = words.iter().take_while(|w| *w != HOST).cloned().collect();
     assert_eq!(forbidden_word(&own, true), None, "{words:?}");
 
-    let master = login(&s, &cm);
     // Safety before any install: the session's HOME is the temp home, not the user's.
     let out = ep
         .command(&[
@@ -320,7 +328,8 @@ fn e2e_sshd_login_install_kill_of_the_master_and_relogin() {
     assert_eq!(running.len(), 1, "one helper: {running:?}");
 
     // The master dies: the channel goes with it, the helper sees the end and exits.
-    master.kill();
+    let pid = rustix::process::Pid::from_raw(master.pid()).expect("master pid");
+    rustix::process::kill_process(pid, rustix::process::Signal::KILL).expect("kill the master");
     assert!(
         common::wait_for(T, || remote.state() != LinkState::Connected),
         "the client sees the drop"
@@ -329,12 +338,16 @@ fn e2e_sshd_login_install_kill_of_the_master_and_relogin() {
         common::wait_for(common::AFTER_DROP, || helpers(&installed).is_empty()),
         "no helper left after the grace"
     );
+    assert!(
+        common::wait_for(T, || master.exited().is_some()),
+        "the killed master is reaped"
+    );
     drop(master);
     remote.shutdown(true);
 
-    // Log in again: the installed helper is reused.
+    // A second master: the installed helper is reused.
     let ino = fs::metadata(&installed).unwrap().ino();
-    let master = login(&s, &cm);
+    let master = start_master(&s, &cm);
     let (remote, steps) = connect(&s, &cm, &b);
     assert!(
         !steps.iter().any(|st| matches!(st, Step::Uploading { .. })),
@@ -344,9 +357,10 @@ fn e2e_sshd_login_install_kill_of_the_master_and_relogin() {
     let place = RemoteFs::new(remote.clone());
     assert!(place.open_root(&w).is_ok());
 
-    // Disconnect: helper exits, `-O exit` closes the master, its socket is gone (AC-R16).
+    // Disconnect: helper exits, the master ends with `-O exit` first (it never needs SIGKILL),
+    // its socket and socket folder are gone (AC-R16).
     remote.shutdown(true);
-    cm.close(&ep);
+    assert_ne!(master.end(&ep, &cm), MasterEnd::Killed);
     assert!(
         common::wait_for(T, || helpers(&installed).is_empty()),
         "the helper exits on shutdown"
@@ -357,5 +371,4 @@ fn e2e_sshd_login_install_kill_of_the_master_and_relogin() {
         "no local ssh left: {:?}",
         common::procs_under(&s.state)
     );
-    drop(master);
 }

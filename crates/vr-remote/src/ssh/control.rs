@@ -6,7 +6,6 @@
 //! When the user's own config sets a `ControlPath` (`ssh -G`), vr-ide adds no control option,
 //! uses the user's master and never sends `-O exit` to it.
 
-use std::ffi::OsString;
 use std::fs;
 use std::io;
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt};
@@ -200,12 +199,6 @@ impl ControlMaster {
     /// Whether vr-ide owns the master (and may send `-O exit`).
     pub fn owned(&self) -> bool {
         self.socket.is_some()
-    }
-
-    /// Arguments of the visible login (the program is `ep.ssh`): `-o ControlMaster=auto
-    /// [-o ControlPath=<p> -o ControlPersist=no] -N <target>`.
-    pub fn login_argv(&self, ep: &SshEndpoint) -> Vec<OsString> {
-        argv::login(self, ep)
     }
 
     /// `ssh -O check`: whether the master answers. Blocks up to [`CONTROL_TIMEOUT`]; call it off

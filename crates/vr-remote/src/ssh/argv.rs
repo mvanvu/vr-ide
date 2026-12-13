@@ -25,7 +25,7 @@ pub struct SshEndpoint {
     /// Variables removed from the ssh child's environment.
     pub env_remove: Vec<OsString>,
     /// vr-ide's state folder: the working folder of every ssh child, never a workspace path, so
-    /// the login tab and the channels can start while the remote fence is armed.
+    /// the master and the channels can start while the remote fence is armed.
     pub cwd: PathBuf,
 }
 
@@ -120,20 +120,6 @@ pub(crate) fn control_path_value(p: &Path) -> OsString {
     let mut s = OsString::from("ControlPath=");
     s.push(p);
     s
-}
-
-/// The visible login: `-o ControlMaster=auto [-o ControlPath=<p> -o ControlPersist=no] -N
-/// <target>`. `ControlPersist=no` ties the master to that ssh process, so it ends with the tab.
-pub(crate) fn login(cm: &ControlMaster, ep: &SshEndpoint) -> Vec<OsString> {
-    let mut v = Vec::new();
-    opt(&mut v, "ControlMaster=auto");
-    if let Some(p) = cm.socket() {
-        opt(&mut v, control_path_value(p));
-        opt(&mut v, "ControlPersist=no");
-    }
-    v.push("-N".into());
-    v.extend(ep.target_words());
-    v
 }
 
 /// A hidden channel through the master: `[-o ControlPath=<p>] -o ControlMaster=no -o
