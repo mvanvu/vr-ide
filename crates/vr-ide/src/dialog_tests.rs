@@ -1389,6 +1389,7 @@ mod widgets {
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
     use ratatui::layout::Position;
+    use ratatui::text::Span;
 
     use crate::app_tests::test_app;
     use crate::commands::dialog::DialogAction;
@@ -1858,6 +1859,65 @@ mod widgets {
     }
 
     #[test]
+    fn host_key_guard_start_ignores_builder_order() {
+        let t0 = Instant::now();
+        let buttons = &["Accept", "Cancel"];
+        // Each script: (key, ms after open); the outcomes and the focus after each key.
+        let run = |mut d: ConfirmDialog, script: &[(KeyCode, u64)]| {
+            script
+                .iter()
+                .map(|(k, at)| (d.handle_key_at(&key(*k), ms(t0, *at)), d.selected))
+                .collect::<Vec<_>>()
+        };
+        let scripts: &[&[(KeyCode, u64)]] = &[
+            &[(KeyCode::Enter, 100), (KeyCode::Enter, 600)],
+            &[
+                (KeyCode::Left, 600),
+                (KeyCode::Enter, 800),
+                (KeyCode::Enter, 1100),
+            ],
+        ];
+        for (start, want) in [
+            (1, [Outcome::Chosen(1), Outcome::Chosen(0)]),
+            (0, [Outcome::Pending, Outcome::Pending]),
+        ] {
+            for script in scripts {
+                let before = ConfirmDialog::new("Unknown Host Key", "x", buttons)
+                    .starting_on(start)
+                    .guarded(0, GUARD, t0);
+                let after = ConfirmDialog::new("Unknown Host Key", "x", buttons)
+                    .guarded(0, GUARD, t0)
+                    .starting_on(start);
+                // Started on the other button before the guard and moved after it: the last
+                // `starting_on` is the start in both orders.
+                let twice = ConfirmDialog::new("Unknown Host Key", "x", buttons)
+                    .starting_on(1 - start)
+                    .guarded(0, GUARD, t0)
+                    .starting_on(start);
+                let expected = run(before, script);
+                assert_eq!(run(after, script), expected, "start {start}, {script:?}");
+                assert_eq!(run(twice, script), expected, "start {start}, {script:?}");
+            }
+            // The last key of each script: Enter after the guard on the focused button.
+            let last = |script: &[(KeyCode, u64)]| {
+                let d = ConfirmDialog::new("Unknown Host Key", "x", buttons)
+                    .guarded(0, GUARD, t0)
+                    .starting_on(start);
+                run(d, script).pop().unwrap().0
+            };
+            let got = [last(scripts[0]), last(scripts[1])];
+            if start == 1 {
+                assert_eq!(
+                    got, want,
+                    "from Cancel: Enter cancels, Left then Enter accepts"
+                );
+            } else {
+                assert_eq!(got[0], want[0], "Enter on the start button never accepts");
+            }
+        }
+    }
+
+    #[test]
     fn host_key_input_in_the_guard_is_dropped() {
         let t0 = Instant::now();
         let mut d = host_key(t0);
@@ -2240,6 +2300,57 @@ mod widgets {
             f.fields[3].messages.len(),
             1,
             "a warning stays for the owner"
+        );
+    }
+
+    #[test]
+    fn form_mark_shows_after_every_label_length() {
+        // 12-cell labels: "Start folder" (en f_start) and "Cụm mật khẩu" (vi f_passphrase).
+        let vi_passphrase = "C\u{1ee5}m m\u{1ead}t kh\u{1ea9}u";
+        assert_eq!(Span::raw(vi_passphrase).width(), 12);
+        for cols in [80, 60] {
+            for invalid in [false, true] {
+                let mut f = s3_form();
+                f.fields[7].hidden = false;
+                f.fields[7].label = vi_passphrase.into();
+                f.fields[2].invalid = invalid;
+                f.fields[7].invalid = invalid;
+                f.fields[8].invalid = invalid;
+                let t = draw_form(&mut f, cols, 24);
+                let (left, _) = find(&t, "┌").unwrap();
+                let xi = left + 2 + 14;
+                // Name stays valid: its row must not move when other rows are marked.
+                for (label, input, marked) in [
+                    ("Name", "same as host", false),
+                    ("Port", "22", invalid),
+                    (vi_passphrase, "none", invalid),
+                    ("Start folder", "home folder", invalid),
+                ] {
+                    let shown = format!("{label}{}", if marked { " !" } else { "" });
+                    let (lx, ly) = find(&t, &shown).unwrap_or_else(|| {
+                        panic!("{cols} cols: {shown:?}\n{}", rows(&t).join("\n"))
+                    });
+                    assert_eq!(lx, left + 2, "{shown:?} at the label column");
+                    let row = &rows(&t)[ly as usize];
+                    let at = row.chars().skip(usize::from(xi)).collect::<String>();
+                    assert!(
+                        at.starts_with(input),
+                        "{cols} cols, {shown:?}: the input stays at the 14-cell column: {row}"
+                    );
+                }
+                if invalid {
+                    assert!(find(&t, "Name !").is_none(), "only invalid rows are marked");
+                }
+            }
+        }
+        // A narrow form (label column 13): the label is cut with `…`, the mark is kept.
+        let mut f = s3_form();
+        f.fields[8].invalid = true;
+        let t = draw_form(&mut f, 30, 24);
+        assert!(
+            find(&t, "Start fold… !").is_some(),
+            "{}",
+            rows(&t).join("\n")
         );
     }
 

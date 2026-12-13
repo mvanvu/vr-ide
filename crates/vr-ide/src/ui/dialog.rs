@@ -438,9 +438,13 @@ impl ConfirmDialog {
         }
     }
 
-    /// Starts with button `i` focused (the default Enter answers).
+    /// Starts with button `i` focused (the default Enter answers). With a guard, `i` is also
+    /// the guard's start button, whether [`ConfirmDialog::guarded`] came before or after.
     pub fn starting_on(mut self, i: usize) -> Self {
         self.selected = i.min(self.buttons.len().saturating_sub(1));
+        if let Some(g) = self.guard.as_mut() {
+            g.start = self.selected;
+        }
         self
     }
 
@@ -1560,11 +1564,20 @@ impl FormDialog {
                 if self.focus == FormFocus::Field(i) {
                     buf.set_string(x0 - 1, y, "›", theme.popup);
                 }
-                let mut l = f.label.clone();
-                if f.invalid {
-                    l.push_str(" !");
-                }
-                let lw = usize::from(label_w.saturating_sub(1));
+                // A valid label keeps the last cell of the column as the gap before the input.
+                // An invalid one may take that cell for " !"; the label text is cut with `…`
+                // to leave room for the mark, so the mark is drawn whatever the label length.
+                let (l, lw) = if f.invalid {
+                    let room = usize::from(label_w).saturating_sub(2);
+                    let text = if room == 0 {
+                        String::new()
+                    } else {
+                        crate::ui::explorer::fit(&f.label, room)
+                    };
+                    (format!("{text} !"), usize::from(label_w))
+                } else {
+                    (f.label.clone(), usize::from(label_w.saturating_sub(1)))
+                };
                 buf.set_stringn(x0, y, l, lw, theme.popup);
             };
             match row {
