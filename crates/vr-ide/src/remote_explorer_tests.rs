@@ -896,7 +896,11 @@ fn remote_explorer_a_check_answer_re_reads_a_late_root_listing_once() {
     assert!(!section(&app).is_pending(&root), "{:?}", rows(&app));
     // That late re-read's own announcement starts no chain of re-reads.
     fx.handle.heal();
-    drain_for(&mut app, 500);
+    let late = held_until_announced(&app, &root);
+    for ev in late {
+        app.apply_place_event(place, ev);
+    }
+    app.drain_fs_events();
     assert_eq!(
         crate::commands::explorer::reload_count() - before,
         1,
