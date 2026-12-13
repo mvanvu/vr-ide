@@ -135,8 +135,14 @@ pub(crate) fn wait_screen(app: &App, what: &str, ok: impl Fn(&str) -> bool) -> S
     }
 }
 
+/// The screen with its rows joined: a line longer than the terminal is wrapped onto the next row,
+/// so a long path (a long temp folder) in the output is split by a newline.
+pub(crate) fn unwrapped(screen: &str) -> String {
+    screen.replace('\n', "")
+}
+
 pub(crate) fn wait_text(app: &App, needle: &str) -> String {
-    wait_screen(app, needle, |s| s.contains(needle))
+    wait_screen(app, needle, |s| unwrapped(s).contains(needle))
 }
 
 fn wait_status(app: &App, want: TermStatus) {

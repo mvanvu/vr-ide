@@ -718,6 +718,7 @@ fn shell_pwd(app: &mut App, tag: &str) -> String {
     // Waits for this command's own output: an earlier one on the same screen also ends in `:42`,
     // and the echoed command line holds neither `{tag}:/` nor `:42`.
     let printed = |s: &str| -> Option<String> {
+        let s = crate::terminal_tests::unwrapped(s);
         let start = s.rfind(&format!("{tag}:/"))? + tag.len() + 1;
         let rest = &s[start..];
         Some(rest[..rest.find(":42")?].to_string())
@@ -970,7 +971,7 @@ fn wait_ssh(app: &App, needle: &str) -> String {
     let deadline = Instant::now() + WAIT;
     loop {
         let s = ssh_tab(app).screen_text();
-        if s.contains(needle) {
+        if crate::terminal_tests::unwrapped(&s).contains(needle) {
             return s;
         }
         assert!(
