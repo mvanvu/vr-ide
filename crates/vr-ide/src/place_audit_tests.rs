@@ -91,7 +91,7 @@ const LOCAL_STATE: &[&str] = &[
     "config_reload.rs",
     "recovery.rs",
     // IDE reload (D116): vr-ide's own binary and reload file, and the `/proc` entries of
-    // local terminals only (a server or login tab returns before any is read).
+    // local terminals only (a server tab returns before any is read).
     "reload.rs",
     "session.rs",
     "theme.rs",
@@ -229,8 +229,11 @@ const MARKED: &[(&str, &str, usize)] = &[
     ("places.rs", "own-place", 2),
     // S15: Forget lists and deletes the place's copies in vr-ide's own recovery folder.
     ("remote/forget.rs", "local-state", 4),
-    // S13c: the folders a place reconnects to on its own server.
-    ("remote/mod.rs", "own-place", 1),
+    // S2: the SSH connection store, its secret store and the askpass server read vr-ide's own
+    // state files, the user's keyring socket, `/proc` and the account files on this machine.
+    ("ssh_conn/askpass.rs", "local-state", 18),
+    ("ssh_conn/secret_store.rs", "local-state", 2),
+    ("ssh_conn/store.rs", "local-state", 18),
     ("workspace.rs", "guarded", 5),
     // S13c: a workspace file and `/ws open`'s path read as a `LocalPath`.
     ("workspace.rs", "local", 3),
