@@ -11,8 +11,8 @@ use std::time::{Duration, Instant};
 
 use super::lifecycle::{self, RemoveError};
 use super::model::{
-    AuthKind, ConnEvent, ConnId, ConnState, Fail, SavedConnection, SecretStore, SshAction, Started,
-    TestOk,
+    AuthKind, ConnEvent, ConnId, ConnState, Fail, NoticeKind, SavedConnection, SecretStore,
+    SshAction, Started, TestOk,
 };
 use super::store::{DEFAULT_PORT, Draft, Refused, SaveError, Store};
 use super::{registry, secret_store};
@@ -47,6 +47,9 @@ pub struct Work {
     user: Vec<ConnId>,
     /// The host-key and secret questions shown, by connection and attempt.
     asked: Vec<(ConnId, u64)>,
+    /// Connections whose host-key dialog told its refusal itself (Cancel, Esc, its timeout), so
+    /// that the registry's notice of the same refusal is not told again.
+    hk_told: Vec<ConnId>,
     /// The last state told of each connection.
     seen: Vec<(ConnId, ConnState)>,
     /// Entries removed in this run, so that their last notices can name them.
@@ -109,7 +112,14 @@ pub fn run(app: &mut App, action: SshAction, id: ConnId) {
         SshAction::Add => open_form(app, Mode::Add),
         SshAction::Connect => {
             user_started(app, id);
-            registry::connect(app, id, Started::User);
+            // A connection that keeps its place after a stopped reconnect (host key, input) is
+            // tried again as a new user attempt that takes that place back.
+            let stopped = matches!(state_of(app, id), Some(ConnState::Failed { .. }));
+            if stopped && place_of(app, id).is_some() {
+                registry::retry(app, id);
+            } else {
+                registry::connect(app, id, Started::User);
+            }
         }
         SshAction::Retry => {
             user_started(app, id);
@@ -151,10 +161,14 @@ pub fn tick(app: &mut App, now: Instant) {
     for r in ssh_form::take_requests(app) {
         form_request(app, r);
     }
+    // The answers given so far are marked before the events: an event may already carry the
+    // registry's notice of a refusal whose dialog told it (its timeout ends with the registry's).
+    let answers = ssh_dialogs::take_answers(app);
+    mark_told(app, &answers);
     for e in registry::take_events(app) {
         route(app, e);
     }
-    for a in ssh_dialogs::take_answers(app) {
+    for a in answers.into_iter().chain(ssh_dialogs::take_answers(app)) {
         answered(app, a);
     }
     finish_removing(app);
@@ -397,6 +411,8 @@ fn user_started(app: &mut App, id: ConnId) {
     if !w.user.contains(&id) {
         w.user.push(id);
     }
+    // A new attempt: a refusal mark whose notice never came goes.
+    w.hk_told.retain(|i| *i != id);
 }
 
 /// The running attempt or test of `id` was started by the user (SEC-S2-17).
@@ -579,6 +595,11 @@ fn route(app: &mut App, e: ConnEvent) {
             app.ssh.actions.asked.push((id, attempt));
         }
         ConnEvent::TestDone { form, result } => test_done(app, form, result),
+        ConnEvent::Notice(NoticeKind::HostKeyCancelled | NoticeKind::HostKeyTimeout, id)
+            if app.ssh.actions.hk_told.contains(&id) =>
+        {
+            app.ssh.actions.hk_told.retain(|i| *i != id);
+        }
         ConnEvent::Notice(kind, id) => notice(app, Note::from(kind), id),
     }
 }
@@ -615,6 +636,24 @@ fn state_changed(app: &mut App, id: ConnId) {
         | Fail::HelperFailed { .. } => return,
     };
     notice(app, note, id);
+}
+
+/// Marks the host-key refusals among `answers` whose dialog was shown (Cancel, Esc, its
+/// timeout): that dialog told the refusal, so the registry's notice of it is skipped once.
+fn mark_told(app: &mut App, answers: &[Answer]) {
+    let w = &mut app.ssh.actions;
+    for a in answers {
+        if let Answer::HostKey {
+            id,
+            attempt,
+            accept: false,
+        } = a
+            && w.asked.contains(&(*id, *attempt))
+            && !w.hk_told.contains(id)
+        {
+            w.hk_told.push(*id);
+        }
+    }
 }
 
 fn answered(app: &mut App, a: Answer) {
@@ -944,6 +983,7 @@ fn forget_ended(app: &mut App) {
     w.user = user;
     let reg = &app.ssh.registry;
     (w.seen).retain(|(id, _)| reg.list().iter().any(|v| v.entry.id == *id));
+    (w.hk_told).retain(|id| reg.list().iter().any(|v| v.entry.id == *id));
 }
 
 #[cfg(test)]
