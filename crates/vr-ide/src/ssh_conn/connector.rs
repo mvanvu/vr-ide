@@ -241,7 +241,7 @@ fn answer(ctx: &AnswerCtx<'_>, grants: &mut Grants, q: Question) {
     let granted = ctx.answers.granted.load(Ordering::SeqCst);
     match why {
         Refusal::OtherBuild => ctx.answers.set(LoginStop::Other),
-        Refusal::NotAsked => ctx.answers.set(LoginStop::NeedsInput),
+        Refusal::NotAsked | Refusal::JumpHost => ctx.answers.set(LoginStop::NeedsInput),
         Refusal::DefaultAuth | Refusal::WrongSecret if !granted => {
             ctx.answers.set(LoginStop::NeedsInput);
         }

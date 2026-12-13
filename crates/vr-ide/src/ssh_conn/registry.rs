@@ -757,6 +757,8 @@ fn on_question(a: &mut Attempt, ctx: &mut Ctx<'_>, q: Question, now: Instant) {
         // A prompt the IDE cannot answer (a one-time code after the password, a menu): the
         // attempt needs the user's terminal, also after a granted secret.
         Refusal::NotAsked => a.set_verdict(Fail::NeedsInput { jump: false }, None),
+        // A jump host's prompt: only the saved host's own prompts are answered (SEC-S2-19).
+        Refusal::JumpHost => a.set_verdict(Fail::NeedsInput { jump: true }, None),
         // A secret prompt the connection's sign-in never answers: unless a secret was given,
         // whose rejection is then the failure shown, it needs the user's terminal.
         Refusal::DefaultAuth | Refusal::WrongSecret => {

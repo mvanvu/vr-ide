@@ -1403,8 +1403,6 @@ fn a_connection_held_by_another_window_is_refused_until_it_is_free() {
 /// F16 / SEC-S2-16: a prompt vr-ide does not answer (a one-time code, an unknown question) is
 /// refused, also after the one granted password, and the row shows `server asked for input ·
 /// Details`, whose S5 says to sign in from a terminal; no further secret is given.
-// FR-JUMP: a jump host's prompt (`Fail::NeedsInput { jump: true }` and its S5 body) is not
-// classified yet; its flow test belongs to that task.
 #[test]
 fn a_server_prompt_vr_ide_does_not_answer_needs_the_terminal() {
     for auth in [AuthChoice::Default, AuthChoice::Password] {
@@ -1439,6 +1437,41 @@ fn a_server_prompt_vr_ide_does_not_answer_needs_the_terminal() {
             "{body}"
         );
         assert!(body.contains("ssh user@host.example"), "{body}");
+        assert_eq!(buttons, ["Close"]);
+        w.passes(20);
+        assert_eq!(w.rig.plans.load(Ordering::SeqCst), 1, "{auth:?}: no retry");
+    }
+}
+
+/// F16 / SEC-S2-19: a jump host's password prompt (ProxyJump in ~/.ssh/config) gets no secret,
+/// not even the stored one; the row shows `server asked for input · Details`, whose S5 names the
+/// jump host and says to use a key or agent for it or a terminal.
+#[test]
+fn a_jump_hosts_prompt_is_refused_and_the_row_says_why() {
+    for auth in [AuthChoice::Default, AuthChoice::Password] {
+        let mut w = World::signing_in(auth);
+        w.keep_secret(SecretKind::Password, b"stored");
+        w.connect_held();
+        w.rig.ask(PromptClass::JumpHost, "jump");
+        w.until("the jump prompt refused", |w| w.rig.has("refuse:jump"));
+        // ssh's ProxyJump connection closes, and the master with it.
+        w.rig.end_next(Err(MasterExit::Other(Some(255))));
+        w.until_ended();
+        assert_eq!(w.fail(), Some(Fail::NeedsInput { jump: true }), "{auth:?}");
+        assert_eq!(w.rig.count("secret:"), 0, "{auth:?}");
+        assert!(
+            w.status_line().contains("server asked for input"),
+            "{}",
+            w.status_line()
+        );
+        w.menu(SshAction::Details);
+        let (_, body, buttons, _) = w.confirm();
+        assert!(
+            body.contains("A jump host set in ~/.ssh/config asked for a password")
+                && body.contains("use a key or agent for the jump host"),
+            "{body}"
+        );
+        assert!(!body.contains("one-time code"), "{body}");
         assert_eq!(buttons, ["Close"]);
         w.passes(20);
         assert_eq!(w.rig.plans.load(Ordering::SeqCst), 1, "{auth:?}: no retry");
