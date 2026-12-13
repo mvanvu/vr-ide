@@ -611,6 +611,29 @@ fn explorer_refreshes_on_fs_events() {
     );
 }
 
+/// A folder replaced by another renamed over it is reported by the watcher as a change of the
+/// folder itself, `Modified(folder)`, and as nothing else: an open folder is read again.
+#[test]
+fn explorer_rereads_an_open_folder_reported_changed_itself() {
+    use vr_core::FsEvent;
+    let (d, mut app) = project();
+    let r = d.path().to_path_buf();
+    app.explorer.expand(&r.join("tests")).unwrap();
+    fs::create_dir(r.join("incoming")).unwrap();
+    fs::write(r.join("incoming/t2.rs"), "").unwrap();
+    fs::rename(r.join("incoming"), r.join("tests")).unwrap();
+    app.handle_fs_event(FsEvent::Modified(r.join("tests")));
+    assert!(
+        rows(&app).contains(&"    t2.rs".to_string()),
+        "{:?}",
+        rows(&app)
+    );
+    // A folder that is not open costs nothing.
+    let before = explorer::reload_count();
+    app.handle_fs_event(FsEvent::Modified(r.join("src")));
+    assert_eq!(explorer::reload_count() - before, 0);
+}
+
 #[test]
 fn explorer_follows_the_real_watcher() {
     let (d, mut app) = project();

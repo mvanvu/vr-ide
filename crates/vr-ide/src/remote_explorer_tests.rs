@@ -873,20 +873,29 @@ fn remote_explorer_a_check_answer_re_reads_a_late_root_listing_once() {
         "the root's check is not on its way: {:?}",
         rows(&app)
     );
+    // The link holds the listings from now on: the re-read with the check's answer gets the
+    // listing kept from before, while the fresher one is on its way.
+    fx.handle.cut();
     assert_eq!(crate::commands::explorer::answer_held_root_checks(false), 1);
     assert!(
         wait_for(&mut app, 10, |a| !section(a).is_pending(&root)),
         "the check's answer was not taken: {:?}",
         rows(&app)
     );
-    // The listing that re-read took was late: the root's announcements come (given here, as
-    // the cache sends them), each taken by the loop's drain at once.
+    // The listing that re-read took was late: its announcement comes once the link answers,
+    // and the re-read it starts is late again (the link holds it once more).
     let before = crate::commands::explorer::reload_count();
     let place = app.places.all()[0].id();
-    for _ in 0..2 {
-        app.apply_place_event(place, vr_core::FsEvent::Modified(root.clone()));
-        app.drain_fs_events();
+    fx.handle.heal();
+    let held = held_until_announced(&app, &root);
+    fx.handle.cut();
+    for ev in held {
+        app.apply_place_event(place, ev);
     }
+    app.drain_fs_events();
+    assert!(!section(&app).is_pending(&root), "{:?}", rows(&app));
+    // That late re-read's own announcement starts no chain of re-reads.
+    fx.handle.heal();
     drain_for(&mut app, 500);
     assert_eq!(
         crate::commands::explorer::reload_count() - before,
@@ -1002,6 +1011,134 @@ fn remote_explorer_a_late_announced_listing_never_drops_a_rescan() {
         |srv| fs::write(srv.join("y.txt"), b"y").unwrap(),
         |src| vr_core::FsEvent::Rescan(src.to_path_buf()),
         true,
+    );
+}
+
+/// The server's watcher reports a folder replaced (renamed over, or made again) as a change of
+/// the folder itself, `Modified(folder)`, and as nothing else.
+#[test]
+fn remote_explorer_a_late_announced_listing_never_drops_a_change_of_the_folder_itself() {
+    late_announcement_with(
+        |srv| fs::write(srv.join("y.txt"), b"y").unwrap(),
+        |src| vr_core::FsEvent::Modified(src.to_path_buf()),
+        true,
+    );
+}
+
+#[test]
+fn remote_explorer_a_change_of_the_folder_itself_before_its_announcement_is_never_dropped() {
+    late_announcement_with(
+        |srv| fs::write(srv.join("y.txt"), b"y").unwrap(),
+        |src| vr_core::FsEvent::Modified(src.to_path_buf()),
+        false,
+    );
+}
+
+/// A change of the folder itself reported while the folder waits for its fresher listing, in a
+/// drain of its own: its re-read, late again, is the cache's older listing and not the
+/// announced one, so the folder keeps waiting and the announcement still re-reads it.
+#[test]
+fn remote_explorer_a_change_of_the_folder_itself_while_it_waits_is_never_dropped() {
+    let (mut app, fx) = window(&[], &[("src/main.rs", b"x"), ("a.txt", b"a")]);
+    show_until(&mut app, "  src");
+    let src = fx.local.join("src");
+    select(&mut app, &src);
+    app.handle_key(key(KeyCode::Right));
+    assert!(
+        wait_for(&mut app, 10, |a| has_row(a, "    main.rs")
+            && !section(a).is_pending(&src)),
+        "{:?}",
+        rows(&app)
+    );
+    // The link holds every answer: the re-read is late and src waits for its fresher listing.
+    fx.handle.cut();
+    app.explorer.sections[0].tree.reload_all();
+    assert!(section(&app).is_pending(&src), "{:?}", rows(&app));
+    fs::write(fx.remote.join("src/y.txt"), b"y").unwrap();
+    let place = app.places.all()[0].id();
+    app.apply_place_event(place, vr_core::FsEvent::Modified(src.clone()));
+    // Its re-read is late again (the link is still held): the listing from before the change.
+    app.drain_fs_events();
+    assert!(
+        section(&app).is_pending(&src),
+        "the re-read of an unannounced change was taken as final: {:?}",
+        rows(&app)
+    );
+    fx.handle.heal();
+    let root = fx.local.clone();
+    assert!(
+        wait_for(&mut app, 10, |a| has_row(a, "    y.txt")
+            && !section(a).is_pending(&src)
+            && !section(a).is_pending(&root)),
+        "the change in src was lost: {:?}",
+        rows(&app)
+    );
+    let before = crate::commands::explorer::reload_count();
+    drain_for(&mut app, 1000);
+    assert_eq!(
+        crate::commands::explorer::reload_count() - before,
+        0,
+        "a settled folder is not read again on its own"
+    );
+}
+
+/// A listing read for its own ask has no announcement to wait for, however long it took
+/// (every listing measured late, as on a loaded machine): neither the folder nor its root is
+/// left pending.
+#[test]
+fn remote_explorer_a_listing_read_for_its_ask_is_not_pending_however_long_it_took() {
+    crate::commands::explorer::act_loaded(false, true);
+    let (mut app, fx) = window(&[], &[("src/main.rs", b"x"), ("a.txt", b"a")]);
+    show_until(&mut app, "  src");
+    let (root, src) = (fx.local.clone(), fx.local.join("src"));
+    select(&mut app, &src);
+    app.handle_key(key(KeyCode::Right));
+    assert!(
+        wait_for(&mut app, 10, |a| has_row(a, "    main.rs")
+            && !section(a).is_pending(&src)
+            && !section(a).is_pending(&root)),
+        "waiting for an announcement that never comes: src {} root {} {:?}",
+        section(&app).is_pending(&src),
+        section(&app).is_pending(&root),
+        rows(&app)
+    );
+}
+
+/// An open folder replaced on the server after its listing was read (every listing measured
+/// late, as on a loaded machine): the watcher's `Modified(folder)` re-reads it, and while the
+/// link holds that re-read the folder waits for the fresher listing instead of keeping the
+/// old one; nothing is read again on its own afterwards.
+#[test]
+fn remote_explorer_a_folder_replaced_on_the_server_is_read_again() {
+    crate::commands::explorer::act_loaded(false, true);
+    let (mut app, fx) = window(&[], &[("a.txt", b"a")]);
+    fs::create_dir_all(fx.remote.join("box")).unwrap();
+    show_until(&mut app, "  box");
+    let boxed = fx.local.join("box");
+    select(&mut app, &boxed);
+    app.handle_key(key(KeyCode::Right));
+    assert!(wait_for(&mut app, 10, |a| section(a)
+        .expanded
+        .contains(&boxed)));
+    write_all(&fx.remote.join("incoming"), &[("y.txt", b"y")]);
+    fs::rename(fx.remote.join("incoming"), fx.remote.join("box")).unwrap();
+    fx.handle.cut();
+    let place = app.places.all()[0].id();
+    app.apply_place_event(place, vr_core::FsEvent::Modified(boxed.clone()));
+    app.drain_fs_events();
+    fx.handle.heal();
+    assert!(
+        wait_for(&mut app, 10, |a| has_row(a, "    y.txt")
+            && !section(a).is_pending(&boxed)),
+        "the replaced folder kept its old listing: {:?}",
+        rows(&app)
+    );
+    let before = crate::commands::explorer::reload_count();
+    drain_for(&mut app, 1000);
+    assert_eq!(
+        crate::commands::explorer::reload_count() - before,
+        0,
+        "a settled folder is not read again on its own"
     );
 }
 
