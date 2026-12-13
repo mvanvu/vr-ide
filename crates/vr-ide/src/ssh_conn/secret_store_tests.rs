@@ -396,6 +396,17 @@ fn not_supported_from_the_service_is_never_absent() {
     ));
 }
 
+#[test]
+fn an_unusable_bus_address_is_absent() {
+    // libdbus raises BadAddress while it parses or opens the address, before any bus answers.
+    assert_eq!(
+        map_ss_error(&SsError::Dbus(
+            "org.freedesktop.DBus.Error.BadAddress".into()
+        )),
+        StoreError::Absent
+    );
+}
+
 // ---------------------------------------------------------------------------------------------
 // Session bus pre-check (libdbus must never autolaunch a bus)
 
@@ -503,6 +514,69 @@ fn a_setuid_process_never_reaches_the_client() {
     );
 }
 
+#[test]
+fn an_autolaunch_only_address_without_display_is_no_session_bus() {
+    let addr = "DBUS_SESSION_BUS_ADDRESS";
+    let os = std::ffi::OsStr::new;
+    let cases: [(&str, Vec<(&str, &std::ffi::OsStr)>); 4] = [
+        ("autolaunch, no DISPLAY", vec![(addr, os("autolaunch:"))]),
+        (
+            "autolaunch, empty DISPLAY",
+            vec![(addr, os("autolaunch:")), ("DISPLAY", os(""))],
+        ),
+        (
+            "two autolaunch entries",
+            vec![(addr, os("autolaunch:scope=*user;autolaunch:;"))],
+        ),
+        ("only separators", vec![(addr, os(";;"))]),
+    ];
+    for (name, vars) in cases {
+        assert_eq!(
+            session_bus_check(env_of(&vars), uid(), false),
+            Err(SsError::Unavailable),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn other_set_addresses_go_to_the_client() {
+    // These are left to the client: `/dev/null` and `disabled:` come back at once as BadAddress
+    // (Absent); an autolaunch entry with DISPLAY, or after another entry, is libdbus's to try,
+    // bounded by the worker deadline.
+    let addr = "DBUS_SESSION_BUS_ADDRESS";
+    let os = std::ffi::OsStr::new;
+    let cases: [(&str, Vec<(&str, &std::ffi::OsStr)>); 4] = [
+        ("/dev/null", vec![(addr, os("/dev/null"))]),
+        ("disabled:", vec![(addr, os("disabled:"))]),
+        (
+            "autolaunch with DISPLAY",
+            vec![(addr, os("autolaunch:")), ("DISPLAY", os(":0"))],
+        ),
+        (
+            "autolaunch after a socket",
+            vec![(addr, os("unix:path=/nonexistent/bus;autolaunch:"))],
+        ),
+    ];
+    for (name, vars) in cases {
+        assert_eq!(
+            session_bus_check(env_of(&vars), uid(), false),
+            Ok(()),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn a_secure_exec_counts_as_setuid() {
+    assert!(!secure_exec(0, (1000, 1000), (1000, 1000)));
+    assert!(secure_exec(1, (1000, 1000), (1000, 1000)), "AT_SECURE");
+    assert!(secure_exec(0, (1000, 0), (1000, 1000)), "uid");
+    assert!(secure_exec(0, (1000, 1000), (1000, 0)), "gid");
+    // The test process is a plain exec.
+    assert!(!is_setuid());
+}
+
 const NO_BUS_CHILD: &str = "VR_IDE_SECRET_STORE_NO_BUS";
 
 /// Runs `test` again in a child process whose environment has no session bus: only `PATH`, an
@@ -591,6 +665,21 @@ fn a_dead_bus_address_opens_keyutils_at_once() {
     if in_no_bus_env(
         "a_dead_bus_address_opens_keyutils_at_once",
         &[("DBUS_SESSION_BUS_ADDRESS", std::ffi::OsStr::new(&address))],
+    ) {
+        return;
+    }
+    assert_no_bus_opens_keyutils_at_once();
+}
+
+#[test]
+fn a_disabled_bus_address_opens_keyutils_at_once() {
+    // Containers set it to silence D-Bus clients; libdbus answers BadAddress.
+    if in_no_bus_env(
+        "a_disabled_bus_address_opens_keyutils_at_once",
+        &[(
+            "DBUS_SESSION_BUS_ADDRESS",
+            std::ffi::OsStr::new("/dev/null"),
+        )],
     ) {
         return;
     }

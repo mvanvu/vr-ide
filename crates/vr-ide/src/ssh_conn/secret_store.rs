@@ -55,7 +55,9 @@ const CONTENT_TYPE: &str = "application/octet-stream";
 const IS_LOCKED: &str = "org.freedesktop.Secret.Error.IsLocked";
 const NO_REPLY: &str = "org.freedesktop.DBus.Error.NoReply";
 /// D-Bus error names that mean nobody provides the Secret Service.
-const ABSENT_NAMES: [&str; 6] = [
+const ABSENT_NAMES: [&str; 7] = [
+    // libdbus could not parse or open the bus address; no bus was contacted.
+    "org.freedesktop.DBus.Error.BadAddress",
     "org.freedesktop.DBus.Error.ServiceUnknown",
     "org.freedesktop.DBus.Error.NameHasNoOwner",
     "org.freedesktop.DBus.Error.FileNotFound",
@@ -576,8 +578,10 @@ fn attributes(account: &str) -> HashMap<&str, &str> {
 /// socket owned by `uid` at `$XDG_RUNTIME_DIR/bus` (the lookup the D-Bus client makes before
 /// it falls back to libdbus's built-in default). Without either, the answer is
 /// [`SsError::Unavailable`] and the client is never called: its default would autolaunch a bus
-/// (an error without `DISPLAY`, an unbounded `dbus-launch` with it). A `setuid` process is
-/// always [`SsError::Unavailable`]: libdbus ignores its environment and uses only that default.
+/// (an error without `DISPLAY`, an unbounded `dbus-launch` with it). An address whose every
+/// `;` entry is `autolaunch:` is no bus either while `DISPLAY` is unset or empty (libdbus
+/// refuses to autolaunch then). A `setuid` process is always [`SsError::Unavailable`]: libdbus
+/// ignores its environment and uses only that default.
 pub(crate) fn session_bus_check(
     getenv: impl Fn(&str) -> Option<OsString>,
     uid: u32,
@@ -588,8 +592,18 @@ pub(crate) fn session_bus_check(
     if setuid {
         return Err(SsError::Unavailable);
     }
-    if getenv("DBUS_SESSION_BUS_ADDRESS").is_some_and(|a| !a.is_empty()) {
-        return Ok(());
+    if let Some(address) = getenv("DBUS_SESSION_BUS_ADDRESS").filter(|a| !a.is_empty()) {
+        let only_autolaunch = address
+            .as_bytes()
+            .split(|&b| b == b';')
+            .filter(|entry| !entry.is_empty())
+            .all(|entry| entry.starts_with(b"autolaunch:"));
+        let no_display = getenv("DISPLAY").is_none_or(|d| d.is_empty());
+        return if only_autolaunch && no_display {
+            Err(SsError::Unavailable)
+        } else {
+            Ok(())
+        };
     }
     let user_bus = getenv("XDG_RUNTIME_DIR")
         .filter(|dir| !dir.is_empty())
@@ -600,6 +614,25 @@ pub(crate) fn session_bus_check(
     } else {
         Err(SsError::Unavailable)
     }
+}
+
+/// Whether libdbus treats this process as setuid and ignores its environment: a secure exec
+/// (setuid, setgid or file capabilities, `AT_SECURE`) or real and effective ids that differ.
+fn is_setuid() -> bool {
+    use rustix::process::{getegid, geteuid, getgid, getuid};
+    // SAFETY: getauxval only reads the auxiliary vector; it has no preconditions.
+    let at_secure = unsafe { libc::getauxval(libc::AT_SECURE) };
+    secure_exec(
+        at_secure,
+        (getuid().as_raw(), geteuid().as_raw()),
+        (getgid().as_raw(), getegid().as_raw()),
+    )
+}
+
+/// [`is_setuid`] from its inputs: the `AT_SECURE` value and the (real, effective) user and
+/// group ids.
+pub(crate) fn secure_exec(at_secure: libc::c_ulong, uids: (u32, u32), gids: (u32, u32)) -> bool {
+    at_secure != 0 || uids.0 != uids.1 || gids.0 != gids.1
 }
 
 /// An item's label and attributes.
@@ -663,9 +696,11 @@ impl DbusService {
 impl Service for DbusService {
     fn connect(&mut self) -> Result<(), SsError> {
         self.close();
-        use rustix::process::{getegid, geteuid, getgid, getuid};
-        let setuid = getuid() != geteuid() || getgid() != getegid();
-        session_bus_check(|name| std::env::var_os(name), getuid().as_raw(), setuid)?;
+        session_bus_check(
+            |name| std::env::var_os(name),
+            rustix::process::getuid().as_raw(),
+            is_setuid(),
+        )?;
         let start = Instant::now();
         loop {
             let left = ACTIVATION_TIMEOUT.saturating_sub(start.elapsed());
