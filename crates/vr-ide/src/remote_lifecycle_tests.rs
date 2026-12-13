@@ -1055,6 +1055,77 @@ fn close_hangs_up_the_login_after_the_helper_and_the_master() {
     wait_until("the login ssh to end after the close", || !alive(pid));
 }
 
+/// Makes the place's `SSH:` tab's shell ignore SIGHUP and SIGTERM, so the helper's `Shutdown`
+/// lasts until its SIGKILL (5 s after the hang-up, longer than [`crate::remote::CLOSE_WAIT`]).
+fn hold_the_ssh_tab(w: &mut World, id: PlaceId) {
+    w.app.focus = Focus::Terminal;
+    w.app.terminal.active = main_tab(&w.app, id);
+    term::paste(&mut w.app, "trap '' HUP TERM; echo held-$((2+3))");
+    w.app.handle_key(key(KeyCode::Enter));
+    crate::terminal_tests::wait_text(&w.app, "held-5");
+}
+
+/// SEC-S4 with a helper whose end takes longer than [`crate::remote::CLOSE_WAIT`]: a server
+/// program ignores SIGHUP and SIGTERM, so the helper ends it only by SIGKILL; the link is
+/// still closed only once the helper ended, and the login hung up only after that.
+#[test]
+fn close_waits_for_a_helper_whose_program_ignores_the_hang_up() {
+    let mut w = Tied(world(false, vec![Script::Ok]));
+    sleeping_login(&w);
+    let a = connect_with_login(&mut w, "bob@h");
+    hold_the_ssh_tab(&mut w, a);
+    let pid = login_pid(&w.app, a);
+    let remote = remote_of(&w.app, a);
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let spy = Arc::clone(&seen);
+    *w.fake.on_close.lock().unwrap() = Some(Arc::new(move || {
+        spy.lock()
+            .unwrap()
+            .push((alive(pid), remote.state() == LinkState::Closed));
+    }));
+    lifecycle::close_place_asking(&mut w.app, a);
+    assert!(w.app.places.ssh(a).is_none());
+    crate::remote::wait_closed(&mut w.app);
+    assert_eq!(
+        *seen.lock().unwrap(),
+        [(true, true)],
+        "one close, the login still running and the helper already ended"
+    );
+    wait_until("the login ssh to end after the close", || !alive(pid));
+}
+
+/// The window closes right after such a place was closed: its end keeps to the window's own
+/// bound instead of waiting for the helper's SIGKILL, so the link is closed while the helper
+/// still ends its program.
+#[test]
+fn the_window_close_does_not_wait_for_a_slow_helper_end() {
+    let mut w = Tied(world(false, vec![Script::Ok]));
+    sleeping_login(&w);
+    let a = connect_with_login(&mut w, "bob@h");
+    hold_the_ssh_tab(&mut w, a);
+    let remote = remote_of(&w.app, a);
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let spy = Arc::clone(&seen);
+    *w.fake.on_close.lock().unwrap() = Some(Arc::new(move || {
+        spy.lock()
+            .unwrap()
+            .push(remote.state() == LinkState::Closed);
+    }));
+    lifecycle::close_place_asking(&mut w.app, a);
+    let started = Instant::now();
+    crate::remote::shutdown(&mut w.app);
+    let quit = started.elapsed();
+    assert_eq!(
+        *seen.lock().unwrap(),
+        [false],
+        "the link closed before the helper's SIGKILL"
+    );
+    assert!(
+        quit <= crate::remote::CLOSE_WAIT * 4,
+        "the window's close took {quit:?}"
+    );
+}
+
 /// Closing a place whose link hangs never waits on the server from the UI thread: its open
 /// file's watch and the place's watches go with the place, released on the worker once the
 /// helper is gone.

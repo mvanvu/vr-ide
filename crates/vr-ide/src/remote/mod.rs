@@ -13,7 +13,7 @@ pub mod lifecycle;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
@@ -61,6 +61,9 @@ pub struct RemoteUi {
     /// The ends of closed places still running on their workers ([`end_place_then`]): the
     /// window's close waits for them, so no `ssh -O exit` is cut off by the exit.
     closing: Vec<Receiver<()>>,
+    /// Set when the window closes: the ends still running stop waiting for their helpers past
+    /// [`CLOSE_WAIT`] ([`end_later`]).
+    window_closing: Arc<AtomicBool>,
     /// The install folder each SSH place's helper was started from (its connect's
     /// `remote.install_dir`): what Forget SSH target removes on the server ([`forget`]).
     pub(crate) helper_dirs: Vec<(crate::places::PlaceId, InstallDir)>,
@@ -82,6 +85,7 @@ impl Default for RemoteUi {
             leaving: None,
             pending_login: Vec::new(),
             closing: Vec::new(),
+            window_closing: Arc::new(AtomicBool::new(false)),
             helper_dirs: Vec::new(),
             removals: Vec::new(),
         }
@@ -1050,6 +1054,47 @@ fn bounded(f: impl FnOnce() + Send + 'static) {
     let _ = rx.recv_timeout(CLOSE_WAIT);
 }
 
+/// How long a closed place's end waits for its helper to end every process of the place
+/// (`Shutdown`): the call's own deadline, which covers the helper's whole kill ladder (SIGKILL
+/// 5 s after the hang-up, SEC-R20), so the link closes, a forgotten helper is removed and the
+/// login is hung up only once the helper ended (SEC-S4).
+const HELPER_END_WAIT: Duration = vr_remote::session::SHUTDOWN_DEADLINE;
+
+/// How often the wait for a helper's end looks whether the window closes.
+const WINDOW_CHECK: Duration = Duration::from_millis(50);
+
+/// The longest a closed place's end runs on its worker ([`end_later`]): its supervisor's stop,
+/// its helper's end, its watches and its link's close.
+#[cfg(test)]
+const END_WAIT: Duration = HELPER_END_WAIT.saturating_add(CLOSE_WAIT.saturating_mul(3));
+
+/// Runs the helper's end `f` on a thread and waits for it at most [`HELPER_END_WAIT`]; once
+/// `window_closing` is set, at most [`CLOSE_WAIT`] from the start, like every other step of the
+/// window's close.
+fn bounded_helper_end(window_closing: &AtomicBool, f: impl FnOnce() + Send + 'static) {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        f();
+        let _ = tx.send(());
+    });
+    let started = Instant::now();
+    loop {
+        let limit = if window_closing.load(Ordering::Acquire) {
+            CLOSE_WAIT
+        } else {
+            HELPER_END_WAIT
+        };
+        let left = limit.saturating_sub(started.elapsed());
+        if left.is_zero() {
+            return;
+        }
+        match rx.recv_timeout(left.min(WINDOW_CHECK)) {
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => return,
+        }
+    }
+}
+
 /// Runs `backend.close(link)` and waits for it at most [`CLOSE_WAIT`].
 fn close_now(backend: &Arc<dyn Backend>, link: Link) {
     let backend = Arc::clone(backend);
@@ -1092,11 +1137,13 @@ fn ending_of(live: crate::places::Live) -> Ending {
 /// let go (the session is closed: nothing waits on the server), a forgotten target's helper is
 /// removed over the link (its own deadline; its outcome goes back to [`forget::tick`]), the
 /// backend closes the link, which sends `ssh -O exit` only to a master vr-ide owns (with the
-/// user's own ControlPath nothing is sent, m1), and last vr-ide's login ssh is hung up. Each
-/// other server step is bounded by [`CLOSE_WAIT`]; the window's close waits for the worker
+/// user's own ControlPath nothing is sent, m1), and last vr-ide's login ssh is hung up. The
+/// helper's end is bounded by [`HELPER_END_WAIT`] (by [`CLOSE_WAIT`] once the window closes),
+/// each other server step by [`CLOSE_WAIT`]; the window's close waits for the worker
 /// ([`shutdown`]).
 fn end_later(app: &mut App, end: Ending) {
     let backend = Arc::clone(&app.remote_ui.backend);
+    let window_closing = Arc::clone(&app.remote_ui.window_closing);
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
         let Ending {
@@ -1111,7 +1158,7 @@ fn end_later(app: &mut App, end: Ending) {
         if let Some(sup) = supervisor {
             bounded(move || sup.stop());
         }
-        bounded(move || remote.shutdown(true));
+        bounded_helper_end(&window_closing, move || remote.shutdown(true));
         bounded(move || drop((watch, git)));
         if let (Some(u), Some(link)) = (uninstall, link.as_ref()) {
             let _ = u.done.send(backend.uninstall(link, &u.dir).ok());
@@ -1235,29 +1282,30 @@ fn end_places(app: &mut App) -> Vec<Link> {
     links
 }
 
-/// Waits for the ends of closed places still on their workers, each bounded (its own steps
-/// are bounded by [`CLOSE_WAIT`] each).
-fn wait_closing(app: &mut App) {
+/// Waits for the ends of closed places still on their workers, each at most `each`.
+fn wait_closing(app: &mut App, each: Duration) {
     for rx in std::mem::take(&mut app.remote_ui.closing) {
-        let _ = rx.recv_timeout(CLOSE_WAIT * 4);
+        let _ = rx.recv_timeout(each);
     }
 }
 
 /// The ends of the places closed so far have run (tests: their spies are read after this).
 #[cfg(test)]
 pub(crate) fn wait_closed(app: &mut App) {
-    wait_closing(app);
+    wait_closing(app, END_WAIT);
 }
 
 /// The window closes: the master of a connect in progress, of a handover or of an SSH place is
 /// closed before the process goes (`-O exit`, which also removes the control folder, each
 /// bounded by [`CLOSE_WAIT`]); every login tab, shown or kept out of view, is put in the panel
 /// so the terminal shutdown hangs it up and reaps it. Places closed earlier finish their own
-/// ends first.
+/// ends first, their helpers' ends now bounded by [`CLOSE_WAIT`] like each of their other
+/// steps.
 pub fn shutdown(app: &mut App) {
     app.remote_ui.leaving = None;
     app.remote_ui.pending_login.clear();
-    wait_closing(app);
+    app.remote_ui.window_closing.store(true, Ordering::Release);
+    wait_closing(app, CLOSE_WAIT * 4);
     let backend = Arc::clone(&app.remote_ui.backend);
     // No reconnect may start while the master closes, and none may outlive the window.
     let mut links = end_places(app);
