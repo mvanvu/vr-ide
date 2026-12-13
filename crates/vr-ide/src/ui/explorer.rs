@@ -4,11 +4,15 @@
 
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
-use ratatui::style::Modifier;
+use ratatui::style::{Modifier, Style};
+use ratatui::text::Span;
 use vr_fs::{NodeKind, SymlinkTarget};
 
 use crate::app::{App, Focus};
-use crate::commands::explorer::Row;
+use crate::commands::explorer::{Explorer, Row};
+use crate::commands::explorer_ssh::{self as es, SshRowKind};
+use crate::i18n::Lang;
+use crate::ssh_conn::model::ConnState;
 use crate::theme::{ExplorerKind, Theme};
 
 /// Cells of indentation per tree level.
@@ -20,14 +24,8 @@ const IGNORED_MARK: &str = " ·";
 /// After the name of a workspace root whose folder is gone (W-2).
 const MISSING_MARK: &str = " (missing)";
 
-/// Before the state line of a disconnected SSH section: under the title, as a child row.
-const STATUS_INDENT: &str = "  ";
-
-/// The close button of an SSH section header.
-const CLOSE: &str = "x";
-
-/// The column of a section header's x button: two cells left of the separator, so a space
-/// keeps it off the border; `None` when the panel is too narrow to hold a title and the button.
+/// The column of the SSH header's + button: two cells left of the separator, so a space keeps
+/// it off the border; `None` when the panel is too narrow to hold the title and the button.
 pub(crate) fn close_x(area: Rect) -> Option<u16> {
     (area.width >= 8).then(|| area.x + area.width - 3)
 }
@@ -40,14 +38,10 @@ pub fn render(buf: &mut Buffer, area: Rect, app: &mut App, theme: &Theme) {
     let focused = app.focus == Focus::Explorer;
     // Fetched before the explorer is borrowed for the rows.
     let reading = app.t("rexplorer.reading");
-    let offline = (
-        app.t("explorer.disconnected").to_string(),
-        app.t("explorer.disconnected_short").to_string(),
-        app.t("explorer.reconnect_hint").to_string(),
-        app.t("explorer.reconnect_short").to_string(),
-    );
+    let lang = app.lang();
     let ex = &mut app.explorer;
-    let height = usize::from(area.height);
+    let hint = ex.hint_rows();
+    let height = usize::from(area.height).saturating_sub(hint).max(1);
     // Keep the cursor visible, unless the wheel moved the view away from it.
     if ex.follow_cursor {
         if ex.cursor < ex.top {
@@ -60,7 +54,7 @@ pub fn render(buf: &mut Buffer, area: Rect, app: &mut App, theme: &Theme) {
     ex.drawn_top = ex.top;
     let inner = area.width - 1;
     buf.set_style(Rect::new(area.x, area.y, inner, area.height), theme.text);
-    if ex.roots.is_empty() && ex.sections.is_empty() {
+    if ex.roots.is_empty() && ex.sections.is_empty() && ex.ssh.is_none() {
         // No folder (AC-1): a short hint and the key of the welcome screen's button.
         let key = app
             .display_key(crate::ui::welcome::ADD_WORKSPACE_COMMAND)
@@ -86,6 +80,27 @@ pub fn render(buf: &mut Buffer, area: Rect, app: &mut App, theme: &Theme) {
         }
         return;
     }
+    if hint > 0 {
+        let key = app
+            .display_key(crate::ui::welcome::ADD_WORKSPACE_COMMAND)
+            .map_or_else(
+                || "/ws open".to_string(),
+                |k| app.tf("explorer.add_one", &[("key", &k)]),
+            );
+        for (dy, text) in [app.t("welcome.no_folder"), key.as_str()]
+            .into_iter()
+            .enumerate()
+        {
+            buf.set_stringn(
+                area.x + 1,
+                area.y + dy as u16,
+                text,
+                usize::from(inner.saturating_sub(1)),
+                theme.dim,
+            );
+        }
+    }
+    let ex = &mut app.explorer;
     for (row_y, (i, row)) in ex
         .rows
         .iter()
@@ -94,7 +109,7 @@ pub fn render(buf: &mut Buffer, area: Rect, app: &mut App, theme: &Theme) {
         .take(height)
         .enumerate()
     {
-        let y = area.y + row_y as u16;
+        let y = area.y + (hint + row_y) as u16;
         let mut style = if ex.cursor == i && focused {
             theme.list_selected
         } else if ex.cursor == i || ex.is_selected(row) {
@@ -103,16 +118,16 @@ pub fn render(buf: &mut Buffer, area: Rect, app: &mut App, theme: &Theme) {
             theme.text
         };
         buf.set_style(Rect::new(area.x, y, inner, 1), style);
-        if row.status {
-            // The cursor row keeps the selection's text colours (focused or not: the warning
-            // colour is too faint on the light selection); elsewhere the state takes the
-            // warning colour, readable on both themes' backgrounds.
-            let plain = ex.cursor != i;
-            status_line(buf, area, y, &offline, style, plain, theme);
-            continue;
-        }
-        if row.header {
-            header(buf, area, y, row, style);
+        if let Some(kind) = &row.ssh {
+            let paint = Paint {
+                area,
+                y,
+                style,
+                on_cursor: ex.cursor == i,
+                theme,
+                lang,
+            };
+            ssh_line(buf, &paint, ex, row, kind);
             continue;
         }
         // The focused row keeps the selected-row foreground: the kind colours are only checked
@@ -168,55 +183,122 @@ pub fn render(buf: &mut Buffer, area: Rect, app: &mut App, theme: &Theme) {
     }
 }
 
-/// An SSH section's header: `SSH: <target>` in the row's text colour, bold, connected or not
-/// (the state has its own line, [`status_line`]), then its x button at [`close_x`]. The title
-/// was made visible when the section took it (SEC-S8); it is made visible again here, as
-/// every drawn name is.
-fn header(buf: &mut Buffer, area: Rect, y: u16, row: &Row, style: ratatui::style::Style) {
-    let inner = area.width - 1;
-    let style = style.add_modifier(Modifier::BOLD);
-    let close = close_x(area);
-    // The title leaves room for " x " when the button is drawn.
-    let room = usize::from(match close {
-        Some(x) => x.saturating_sub(area.x + 1),
-        None => inner,
-    });
-    buf.set_stringn(area.x, y, fit(&display_name(row), room), room, style);
-    if let Some(x) = close {
-        buf.set_string(x, y, CLOSE, style);
+/// What one SSH row is painted with.
+struct Paint<'a> {
+    area: Rect,
+    y: u16,
+    /// The row's base style (cursor, selection or plain).
+    style: Style,
+    on_cursor: bool,
+    theme: &'a Theme,
+    lang: Lang,
+}
+
+impl Paint<'_> {
+    /// `tone` on a plain row; the cursor row keeps the selection's own colours (focused or
+    /// not: the state colours are too faint on the selection), the shape of the glyph stays.
+    fn tone(&self, tone: Style) -> Style {
+        if self.on_cursor {
+            self.style
+        } else {
+            self.style.patch(tone)
+        }
     }
 }
 
-/// The line under a disconnected section's header (plan ssh-ws §2, D131): the state always
-/// (cut only on a panel too narrow for the word itself) and how to reconnect: in full on a
-/// wide panel, as the key alone on the default one (with the state's short word on the
-/// narrow 80x24 panel). In words, so it shows without colours
-/// and never reads as a missing folder's `✗`.
-fn status_line(
-    buf: &mut Buffer,
-    area: Rect,
-    y: u16,
-    (state, state_short, hint, short): &(String, String, String, String),
-    style: ratatui::style::Style,
-    plain: bool,
-    theme: &Theme,
-) {
-    let inner = usize::from(area.width - 1);
-    let style = if plain {
-        style.patch(theme.warning)
-    } else {
-        style
-    };
-    let fits = |s: &String| ratatui::text::Span::raw(s.as_str()).width() <= inner;
-    let text = [
-        format!("{STATUS_INDENT}{state} — {hint}"),
-        format!("{STATUS_INDENT}{state} · {short}"),
-        format!("{STATUS_INDENT}{state_short} · {short}"),
-    ]
-    .into_iter()
-    .find(fits)
-    .unwrap_or_else(|| fit(&format!("{STATUS_INDENT}{state}"), inner));
-    buf.set_stringn(area.x, y, text, inner, style);
+/// A status-like line (`forms`, longest first): the first that fits after the indent is
+/// drawn; when none does, the shortest is cut.
+fn forms_line(buf: &mut Buffer, p: &Paint, forms: &[Vec<es::Piece>], style: Style) {
+    let inner = usize::from(p.area.width - 1);
+    if let Some((text, _)) = es::pick_status(forms, 2, inner) {
+        buf.set_stringn(p.area.x, p.y, fit(&text, inner), inner, style);
+    }
+}
+
+/// One row of the SSH section (UI spec S1).
+fn ssh_line(buf: &mut Buffer, p: &Paint, ex: &Explorer, row: &Row, kind: &SshRowKind) {
+    let theme = p.theme;
+    let inner = usize::from(p.area.width - 1);
+    match kind {
+        SshRowKind::Header => {
+            let refused = ex.ssh.as_ref().is_some_and(|v| v.store_refused.is_some());
+            let room = match close_x(p.area) {
+                Some(x) => usize::from(x.saturating_sub(p.area.x + 1)),
+                None => inner,
+            };
+            let name = crate::i18n::t(p.lang, "ssh_conn.section");
+            let title = p.tone(theme.dim).add_modifier(Modifier::BOLD);
+            buf.set_stringn(p.area.x, p.y, fit(name, room), room, title);
+            if let Some(x) = close_x(p.area) {
+                let plus = if refused { theme.dim } else { theme.text };
+                buf.set_string(x, p.y, "+", p.tone(plus));
+            }
+        }
+        SshRowKind::AddRow => {
+            let text = format!("  {}", crate::i18n::t(p.lang, "ssh_conn.add_row"));
+            buf.set_stringn(p.area.x, p.y, fit(&text, inner), inner, p.tone(theme.dim));
+        }
+        SshRowKind::StoreError => {
+            forms_line(buf, p, &es::store_error_forms(p.lang), p.tone(theme.error));
+        }
+        SshRowKind::Status(id) => {
+            let Some(c) = ex.conn(*id) else { return };
+            let tone = if matches!(c.state, ConnState::Busy(_)) {
+                theme.warning
+            } else {
+                theme.error
+            };
+            forms_line(buf, p, &es::status_forms(p.lang, &c.state), p.tone(tone));
+        }
+        SshRowKind::FolderError => {
+            let reason = crate::ui::safe_text::sanitize(row.label.as_deref().unwrap_or_default());
+            let long = crate::i18n::tf(p.lang, "ssh_conn.row_folder_error", &[("reason", &reason)]);
+            let indent = " ".repeat(INDENT * row.depth);
+            let text = if Span::raw(format!("{indent}{long}")).width() <= inner {
+                format!("{indent}{long}")
+            } else {
+                let short = crate::i18n::t(p.lang, "ssh_conn.row_folder_error_short");
+                format!("{indent}{short}")
+            };
+            buf.set_stringn(
+                p.area.x,
+                p.y,
+                fit(&text, inner),
+                inner,
+                p.tone(theme.warning),
+            );
+        }
+        SshRowKind::Connection(id) => {
+            let Some(c) = ex.conn(*id) else { return };
+            let (glyph, tone) = match &c.state {
+                ConnState::Idle => ("○", theme.dim),
+                ConnState::Busy(_) => ("◌", theme.warning),
+                ConnState::Connected { .. } => ("●", theme.ok),
+                ConnState::Failed { .. } => ("!", theme.error),
+            };
+            let chevron = if !row.header && ex.is_expanded(row) {
+                "▾"
+            } else {
+                "▸"
+            };
+            let name = crate::ui::safe_text::sanitize(&c.name);
+            let target = crate::ui::safe_text::sanitize(&c.target());
+            let w = |s: &str| Span::raw(s).width();
+            let (name_w, target_w) = es::row_layout(inner, w(&name), w(&target));
+            let mut x = p.area.x;
+            buf.set_string(x, p.y, format!("{chevron} "), p.style);
+            x += 2;
+            buf.set_string(x, p.y, format!("{glyph} "), p.tone(tone));
+            x += 2;
+            let shown = fit(&name, name_w);
+            let bold = p.style.add_modifier(Modifier::BOLD);
+            buf.set_stringn(x, p.y, &shown, name_w, bold);
+            if let Some(tw) = target_w {
+                let tx = x + w(&shown) as u16 + 2;
+                buf.set_stringn(tx, p.y, fit(&target, tw), tw, p.tone(theme.dim));
+            }
+        }
+    }
 }
 
 /// A row's name as drawn: names may come from a server, so control and direction characters
