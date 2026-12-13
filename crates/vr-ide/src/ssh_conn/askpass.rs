@@ -15,6 +15,7 @@
 
 use std::ffi::OsString;
 use std::fmt;
+// place: local-state (vr-ide own state and /proc, never a server path)
 use std::fs;
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, OwnedFd};
@@ -493,12 +494,15 @@ struct SystemProc;
 
 impl ProcView for SystemProc {
     fn stat(&self, pid: i32) -> Option<Vec<u8>> {
+        // place: local-state (vr-ide own state and /proc, never a server path)
         fs::read(format!("/proc/{pid}/stat")).ok()
     }
 
     fn children(&self, pid: i32) -> Option<Vec<i32>> {
         let mut all: Option<Vec<i32>> = None;
+        // place: local-state (vr-ide own state and /proc, never a server path)
         for task in fs::read_dir(format!("/proc/{pid}/task")).ok()?.flatten() {
+            // place: local-state (vr-ide own state and /proc, never a server path)
             let Ok(text) = fs::read(task.path().join("children")) else {
                 continue;
             };
@@ -568,7 +572,9 @@ impl AskpassServer {
     /// set to 0600 before it listens.
     pub fn start(cm_dir: &Path) -> io::Result<AskpassServer> {
         let uid = rustix::process::getuid().as_raw();
+        // place: local-state (vr-ide own state and /proc, never a server path)
         let meta = fs::symlink_metadata(cm_dir)?;
+        // place: local-state (vr-ide own state and /proc, never a server path)
         if !meta.file_type().is_dir() || meta.uid() != uid || meta.mode() & 0o777 != 0o700 {
             return Err(refused(
                 "the askpass folder is not a private folder of this user",
@@ -582,12 +588,15 @@ impl AskpassServer {
             None,
         )?;
         rustix::net::bind(&fd, &SocketAddrUnix::new(&path)?)?;
+        // place: local-state (vr-ide own state and /proc, never a server path)
         let ready = fs::set_permissions(&path, fs::Permissions::from_mode(0o600))
             .and_then(|()| Ok(rustix::net::listen(&fd, MAX_CLIENTS as i32)?))
+            // place: local-state (vr-ide own state and /proc, never a server path)
             .and_then(|()| fs::symlink_metadata(&path));
         let meta = match ready {
             Ok(m) => m,
             Err(e) => {
+                // place: local-state (vr-ide own state and /proc, never a server path)
                 let _ = fs::remove_file(&path);
                 return Err(e);
             }
@@ -753,9 +762,11 @@ impl AskpassServer {
 
 impl Drop for AskpassServer {
     fn drop(&mut self) {
+        // place: local-state (vr-ide own state and /proc, never a server path)
         if let Ok(m) = fs::symlink_metadata(&self.path)
             && (m.dev(), m.ino()) == self.file_id
         {
+            // place: local-state (vr-ide own state and /proc, never a server path)
             let _ = fs::remove_file(&self.path);
         }
     }
@@ -822,10 +833,13 @@ pub(crate) fn parse_stat_ppid(stat: &[u8]) -> Option<i32> {
 /// attempt; an error (the running binary's file is gone, or another account could replace it)
 /// means saved connections refuse to connect. A refusal's inner error is an [`ExeRefused`].
 pub fn askpass_exe() -> io::Result<PathBuf> {
+    // place: local-state (vr-ide own state and /proc, never a server path)
     let exe = fs::canonicalize(std::env::current_exe()?)?;
     let uid = rustix::process::getuid().as_raw();
     let gid = rustix::process::getgid().as_raw();
+    // place: local-state (vr-ide own state and /proc, never a server path)
     let passwd = fs::read_to_string("/etc/passwd").unwrap_or_default();
+    // place: local-state (vr-ide own state and /proc, never a server path)
     let group = fs::read_to_string("/etc/group").unwrap_or_default();
     check_exe(&exe, uid, private_group(uid, gid, &passwd, &group))?;
     Ok(exe)
@@ -919,10 +933,13 @@ pub(crate) fn private_group(uid: u32, gid: u32, passwd: &str, group: &str) -> Op
 /// root or `uid`, not writable by others (a root-owned sticky folder excepted) and not writable
 /// by a group other than `private_gid` (see [`private_group`]).
 pub fn check_exe(exe: &Path, uid: u32, private_gid: Option<u32>) -> io::Result<()> {
+    // place: local-state (vr-ide own state and /proc, never a server path)
     let verdict = |m: &fs::Metadata, is_file: bool| -> Option<ExeProblem> {
         let kind_ok = if is_file {
+            // place: local-state (vr-ide own state and /proc, never a server path)
             m.file_type().is_file()
         } else {
+            // place: local-state (vr-ide own state and /proc, never a server path)
             m.file_type().is_dir()
         };
         let shared_sticky = !is_file && m.uid() == 0 && m.mode() & 0o1000 != 0;
@@ -946,6 +963,7 @@ pub fn check_exe(exe: &Path, uid: u32, private_gid: Option<u32>) -> io::Result<(
     };
     let ancestors = exe.ancestors().filter(|d| !d.as_os_str().is_empty());
     for (i, path) in ancestors.enumerate() {
+        // place: local-state (vr-ide own state and /proc, never a server path)
         let m = fs::symlink_metadata(path)?;
         if let Some(problem) = verdict(&m, i == 0) {
             let refusal = ExeRefused {
