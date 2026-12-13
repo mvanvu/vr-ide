@@ -192,13 +192,16 @@ const HOST_KEY_DNS_MATCH: &str = "Matching host key fingerprint found in DNS.";
 const HOST_KEY_NO_OTHER_NAMES: &str = "This key is not known by any other names.";
 const HOST_KEY_OTHER_NAMES: &str = "This host key is known by the following other names/addresses:";
 const KEY_TYPE_MAX: usize = 32;
+/// ssh prints at most this many bytes of the identity path in its passphrase prompt (`%.100s`).
+const PASSPHRASE_PATH_MAX: usize = 100;
 const SHA256_LEN: usize = 43;
 
 /// The class of ssh's askpass prompt for the attempt on `entry`, whose names ssh resolved to
 /// `g_host`. Only the exact forms OpenSSH prints are recognized, with no trimming: the password
 /// prompt `<user>@<host>'s password: `, keyboard-interactive `(<user>@<host>) Password: `, the
-/// passphrase prompt for the entry's absolute identity path, and the unknown-host-key question
-/// naming the entry's host and port. Everything else is [`PromptClass::Other`].
+/// passphrase prompt for the entry's absolute identity path (cut to 100 bytes as ssh cuts it), and
+/// the unknown-host-key question naming the entry's host and port. Everything else is
+/// [`PromptClass::Other`].
 pub fn classify(prompt: &str, entry: &SavedConnection, g_host: &GHost) -> PromptClass {
     let (user, host) = (g_host.user.as_str(), g_host.prompt_host());
     let names_ok =
@@ -212,11 +215,19 @@ pub fn classify(prompt: &str, entry: &SavedConnection, g_host: &GHost) -> Prompt
     if let AuthKind::Key { identity } = &entry.auth
         && identity.is_absolute()
         && let Some(path) = identity.to_str()
-        && prompt == format!("Enter passphrase for key '{path}': ")
+        && prompt.as_bytes() == passphrase_prompt(path)
     {
         return PromptClass::Passphrase;
     }
     host_key_question(prompt, entry, g_host).unwrap_or(PromptClass::Other)
+}
+
+/// ssh's passphrase prompt for `path`, built as ssh's `"Enter passphrase for key '%.100s': "`
+/// builds it: the path cut to its first [`PASSPHRASE_PATH_MAX`] bytes. A cut inside a multibyte
+/// character gives bytes that are not UTF-8, which no prompt text equals.
+fn passphrase_prompt(path: &str) -> Vec<u8> {
+    let cut = &path.as_bytes()[..path.len().min(PASSPHRASE_PATH_MAX)];
+    [&b"Enter passphrase for key '"[..], cut, b"': "].concat()
 }
 
 /// The unknown-host-key question, in this order and nothing else:

@@ -1005,15 +1005,92 @@ fn the_host_key_prompt_allows_one_matching_dns_line_only() {
     assert_eq!(q(&[no_dns, NOT_KNOWN]), PromptClass::Other);
     assert_eq!(q(&[dns, dns, NOT_KNOWN]), PromptClass::Other);
     assert_eq!(q(&[NOT_KNOWN, dns]), PromptClass::Other);
-    // "keys of different type are already known for this host" → Other.
-    let other_type = format!(
-        "The authenticity of host 'h (192.0.2.10)' can't be established but keys of different \
-         type are already known for this host.\n{fp}\n{NOT_KNOWN}\n{ASK}"
+    // Keys of another type are already known for this host → Other. ssh's real shape (OpenSSH
+    // 9.6p1 strings): line 1 ends without a period and the notice is its own line 2.
+    let other_type_line = "but keys of different type are already known for this host.";
+    for middle in [&[NOT_KNOWN][..], &[dns, NOT_KNOWN], &[]] {
+        let mut lines = vec![
+            String::from("The authenticity of host 'h (192.0.2.10)' can't be established"),
+            other_type_line.to_owned(),
+            fp.clone(),
+        ];
+        lines.extend(middle.iter().map(|l| (*l).to_owned()));
+        lines.push(ASK.to_owned());
+        let real = lines.join("\n");
+        assert_eq!(
+            classify(&real, &entry(), &g_host()),
+            PromptClass::Other,
+            "{real:?}"
+        );
+    }
+    // The same notice on line 1 or after the fingerprint line → Other.
+    let one_line = format!(
+        "The authenticity of host 'h (192.0.2.10)' can't be established {other_type_line}\n\
+         {fp}\n{NOT_KNOWN}\n{ASK}"
     );
+    assert_eq!(classify(&one_line, &entry(), &g_host()), PromptClass::Other);
+    assert_eq!(q(&[other_type_line, NOT_KNOWN]), PromptClass::Other);
+}
+
+#[test]
+fn the_passphrase_prompt_matches_sshs_100_byte_cut_of_the_path() {
+    // ssh prints `Enter passphrase for key '%.100s': `: C's precision cuts the path to its
+    // first 100 bytes, also inside a multibyte character.
+    let g = g_host();
+    let key_at = |path: &str| {
+        entry_with(
+            AuthKind::Key {
+                identity: PathBuf::from(path),
+            },
+            22,
+        )
+    };
+    let ask = |path: &str| format!("Enter passphrase for key '{path}': ");
+    // "/home/u/" (8) + dirs + "/id_example" (11).
+    let at_100 = format!("/home/u/{}/id_example", "d".repeat(81));
+    let at_101 = format!("/home/u/{}/id_example", "d".repeat(82));
+    assert_eq!((at_100.len(), at_101.len()), (100, 101));
+    let e100 = key_at(&at_100);
+    assert_eq!(classify(&ask(&at_100), &e100, &g), PromptClass::Passphrase);
+    assert_eq!(classify(&ask(&at_100[..99]), &e100, &g), PromptClass::Other);
+    let e101 = key_at(&at_101);
     assert_eq!(
-        classify(&other_type, &entry(), &g_host()),
-        PromptClass::Other
+        classify(&ask(&at_101[..100]), &e101, &g),
+        PromptClass::Passphrase
     );
+    for other in [
+        ask(&at_101),
+        ask(&at_101[..99]),
+        format!("Enter passphrase for key '{}…': ", &at_101[..100]),
+        format!("Enter passphrase for key '{}': \n", &at_101[..100]),
+    ] {
+        assert_eq!(classify(&other, &e101, &g), PromptClass::Other, "{other:?}");
+    }
+    // A long path whose cut ends on a character boundary: the cut form matches.
+    let boundary = format!("/home/u/{}/id_example", "é".repeat(46));
+    assert!(boundary.is_char_boundary(100));
+    assert_eq!(
+        classify(&ask(&boundary[..100]), &key_at(&boundary), &g),
+        PromptClass::Passphrase
+    );
+    // A cut inside a character: ssh's prompt is not UTF-8, so the server closes it before
+    // classify; no UTF-8 text stands in for it.
+    let split = format!("/home/u/x{}/id_example", "é".repeat(46));
+    assert!(!split.is_char_boundary(100));
+    assert!(std::str::from_utf8(&split.as_bytes()[..100]).is_err());
+    let e_split = key_at(&split);
+    for other in [
+        ask(&split),
+        ask(&split[..99]),
+        ask(&split[..101]),
+        ask(&String::from_utf8_lossy(&split.as_bytes()[..100])),
+    ] {
+        assert_eq!(
+            classify(&other, &e_split, &g),
+            PromptClass::Other,
+            "{other:?}"
+        );
+    }
 }
 
 #[test]
