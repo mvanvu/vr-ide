@@ -34,10 +34,10 @@ Contents: [Requirements](#requirements) · [Install](#install) · [Quick start](
   [Quit guard](#quit-guard), [Recovery](#recovery), [Safety model](#safety-model)).
 - **Terminal panel** (``ctrl+` ``): several tabs, every key reaches the shell; `ctrl+click` opens a
   URL, an OSC 8 link or `path:line` ([Terminal](#terminal), [Links](#links-in-terminal-tabs)).
-- **SSH places:** one window with LOCAL and several servers, each with its own link; files,
-  explorer, search and terminal follow the active place; copy between places is refused; local-only
-  features are locked in an SSH place; recent servers; Forget SSH Target ([Remote workspace over SSH](#remote-workspace-over-ssh)).
-- **Git:** gutter marks, branch with `↑n ↓n`, inline blame and a blame column, also in SSH places
+- **SSH connections:** the explorer lists saved servers; click one to connect, browse and edit its files,
+  and work in full-screen terminals on it; the password or passphrase is kept in the system keyring
+  ([SSH connections in the explorer](#ssh-connections-in-the-explorer)).
+- **Git:** gutter marks, branch with `↑n ↓n`, inline blame and a blame column, also on a connected server
   ([Git](#git)).
 - **Welcome screen:** the Vietnamese solar/lunar almanac card with a bordered month grid, CPU, RAM
   and disk meters, recent files and workspaces; adding a workspace never asks and
@@ -109,7 +109,7 @@ release page and `packaging/apt/vr-ide.asc` from this repository, then run
 
 The package installs `/usr/bin/vr-ide`, `/usr/bin/vr-ide-update`, the remote helpers under
 `/usr/share/vr-ide/server/` (uploaded to a server when you open an
-[SSH workspace](#remote-workspace-over-ssh)), an app-menu entry and icon, this README under
+[SSH connection](#ssh-connections-in-the-explorer)), an app-menu entry and icon, this README under
 `/usr/share/doc/vr-ide/`, the release key as `/usr/share/keyrings/vr-ide.gpg` and the apt source
 `/etc/apt/sources.list.d/vr-ide.sources` (see Update). It starts no service. Everything vr-ide
 itself needs is in the package (the helpers for x86_64 and aarch64 servers, the syntax grammars
@@ -132,7 +132,7 @@ latest one only), and apt checks it with the release key above, used for this so
 `sudo apt update` right before `sudo apt upgrade`, as above: once a newer release is out, package
 lists read before it can make the download fail (`404 Not Found` or a hash mismatch), and another
 `sudo apt update` fixes that. The upgrade does not touch a vr-ide that is running: restart open
-vr-ide windows afterwards, since until then they cannot connect to an SSH workspace (the helper
+vr-ide windows afterwards, since until then they cannot connect to a server (the helper
 beside them changed).
 
 To stop apt from updating vr-ide, add the line `Enabled: no` to
@@ -162,7 +162,7 @@ stay; delete them yourself if you want them gone.
 Needs Rust and git ([Requirements](#requirements)), `curl` or `wget`, `dpkg-deb` or `ar`
 (binutils), and `tar` with `xz` (all present on Ubuntu with Rust installed). You do not need zig,
 `cargo-zigbuild` or any musl target. `scripts/install.sh` installs the app together with the
-remote helpers for SSH workspaces (`vr-server` for x86_64 and aarch64 servers): the prebuilt
+remote helpers for SSH connections (`vr-server` for x86_64 and aarch64 servers): the prebuilt
 helpers of this version's GitHub release, fetched over HTTPS before the build and kept only when
 their size and SHA-256 equal the values pinned in `crates/vr-remote/server-release.toml`. It
 downloads the release's `.deb` (checked against the release's `SHA256SUMS`) and reads the helpers
@@ -173,7 +173,7 @@ anything is installed, with the reason.
 Each release records its helpers' pins on `master`, so a checkout of `master` taken after a
 release and before the next version bump has them; the release tag itself and an unreleased
 version do not, and the script then stops and names the choices (see
-[Remote workspace over SSH](#remote-workspace-over-ssh)):
+[SSH connections in the explorer](#ssh-connections-in-the-explorer)):
 
 ```
 git clone https://github.com/mvanvu/vr-ide.git
@@ -202,7 +202,7 @@ Options:
 - `--without-helpers` installs the app alone. On the first SSH connect the app then tries to
   download the release file `vr-server-<triple>` of its version (setting
   `remote.helper_download`); a release without those files (v0.1.0 has the helpers only in its
-  `.deb`) and an unreleased version leave SSH workspaces unable to connect.
+  `.deb`) and an unreleased version leave SSH connections unable to connect.
 
 Build without installing:
 
@@ -699,41 +699,29 @@ of a `ctrl+click` on a link reaches the program, also when the program asked for
   it, the next one opens it.
 - Other schemes do nothing, and neither does a link with a control or invisible character (bidi
   override, zero-width) in it.
-- A terminal on an SSH place, or one running `ssh`, `mosh`, `docker` or `kubectl`, opens
+- A terminal running ssh (an SSH tab, or `ssh`, `mosh`, `docker` or `kubectl` typed in it), opens
   URLs only, never a path on this machine.
 
-### Remote workspace over SSH
+### SSH connections in the explorer
 
-A vr-ide window can add the folders of a remote Linux server (x86_64 or aarch64) next to its
-local folders and work on them like local ones: explorer, editing, terminals, search
-and git all run on the server. It uses your system `ssh`, so `~/.ssh/config`, keys and known
-hosts apply.
+The explorer's **SSH** section lists your saved connections to remote Linux servers (x86_64 or
+aarch64). Click `+` on its header to add one (host, user, password or key file, start folder),
+then click its row to connect: the server's folder fills the explorer and a terminal on the server
+opens full screen. Editing, search and git of that folder run on the server. vr-ide uses your
+system `ssh`, so `~/.ssh/config`, keys and known hosts apply; a first-time host key is confirmed
+in a dialog that starts on Cancel.
 
-Connect with `ctrl+f1` (**SSH: Connect to Host…**), `/remote host`, or the **SSH: Connect to
-Host…** entry on the welcome screen. Pick or type a host, answer ssh's questions once in the login
-tab, then pick a folder of the server. The window stays local and gains a section `SSH: host` in
-the explorer (a **place**) and a terminal tab on the server; one window can hold several servers.
-The status row shows `SSH: host` while that place is the active one. Each place has its own
-connection: if one drops, its tabs keep their text and vr-ide reconnects on its own, and
-terminals on that server end and restart with Enter. The x of a section header
-(or **SSH: Disconnect**) closes one place; **SSH: Forget Target…** (the section's right-click menu)
-removes everything vr-ide keeps for a target and never touches `~/.ssh` (`/remote forget host` does the
-same for a target with no section: only its recent entries go, after one question); recovery copies that
-another place on the same server may still use are kept and the question says so. `vr-ide --session`
-brings the places back disconnected; Enter on a header reconnects.
-
-What runs where: the editor and its screen run on your machine; files, terminals,
-search and git of a place run on that server, with the
-server's own logins. A path of one place never reaches another: same-named files in two places
-are separate tabs, and copying between places is refused.
+A password or key passphrase is kept in the system keyring (Secret Service, else the kernel
+keyring) and read silently on connect. After a restart the rows come back disconnected and
+nothing connects until you click one. **New Terminal**, **Disconnect**, **Edit** and **Remove…**
+are in the row's menu; `ctrl+n` in an SSH tab opens another terminal on the same connection.
 
 What is installed on the server: one static helper under `~/.vr-ide-server` (setting
-`remote.install_dir`) and nothing else. It runs only while you are connected. Forget the target or
-delete that folder to remove it. The helper comes with vr-ide or is downloaded once over HTTPS and
+`remote.install_dir`) and nothing else. It runs only while you are connected. **Remove…** or
+deleting that folder removes it. The helper comes with vr-ide or is downloaded once over HTTPS and
 checked by sha256.
 
-Full description, settings, security notes and what is not available yet:
-[docs/remote.md](docs/remote.md).
+Full description, secret stores and the helper: [docs/remote.md](docs/remote.md).
 
 ### Git
 
@@ -991,7 +979,7 @@ Built now:
 - The terminal panel ([Terminal](#terminal)); links that open on `ctrl+click`
   ([Links](#links-in-terminal-tabs)).
 - Git: gutter, branch, inline blame and the blame column ([Git](#git)).
-- SSH places: a remote workspace next to the local folders ([Remote workspace over SSH](#remote-workspace-over-ssh)).
+- SSH connections: saved servers in the explorer ([SSH connections in the explorer](#ssh-connections-in-the-explorer)).
 - [Disk Cleanup](#disk-cleanup).
 
 Not yet:
