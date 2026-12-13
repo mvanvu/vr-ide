@@ -85,12 +85,13 @@ jobs:
 
       # gpg, gpgv, wget, curl: tests/get/run.sh. apt-utils (apt-ftparchive):
       # tests/apt/run.sh. desktop-file-utils, shellcheck: tests/deb/run.sh.
+      # libdbus-1-dev, pkg-config: vr-ide links libdbus (secret storage for saved SSH connections).
       - name: Install tools
         run: |
           set -euo pipefail
           sudo apt-get update -q
           sudo apt-get install -y -q --no-install-recommends gpg gpgv shellcheck wget curl apt-utils \
-            desktop-file-utils xz-utils
+            desktop-file-utils xz-utils libdbus-1-dev pkg-config
 
       # The pinned toolchain, and zig (sha256-checked) + cargo-zigbuild + the
       # musl targets for scripts/build-server.sh.

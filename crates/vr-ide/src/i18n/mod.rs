@@ -86,7 +86,9 @@ fn flatten(
         };
         match v {
             toml::Value::String(s) => {
-                out.insert(key, s.clone());
+                if out.insert(key.clone(), s.clone()).is_some() {
+                    return Err(format!("{key}: defined twice"));
+                }
             }
             toml::Value::Table(t) => flatten(&key, t, out)?,
             other => return Err(format!("{key}: {} is not text", other.type_str())),

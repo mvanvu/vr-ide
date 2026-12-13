@@ -25,6 +25,15 @@
 //! fn needs_clone<T: Clone>() {}
 //! needs_clone::<vr_ide::ssh_conn::model::Secret>();
 //! ```
+//!
+//! The same probe passes for a type of this module, and a `Secret` is built through the same path:
+//!
+//! ```
+//! fn needs_clone<T: Clone>() {}
+//! needs_clone::<vr_ide::ssh_conn::model::ConnId>();
+//! let s = vr_ide::ssh_conn::model::Secret::new(b"x".to_vec());
+//! assert_eq!(format!("{s:?}"), "Secret(***)");
+//! ```
 
 use std::fmt;
 use std::path::PathBuf;

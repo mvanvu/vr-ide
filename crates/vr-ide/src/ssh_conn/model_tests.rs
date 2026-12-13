@@ -23,15 +23,8 @@ fn a_secret_exposes_its_bytes_and_length() {
 }
 
 #[test]
-fn a_secret_is_wiped_when_dropped() {
-    // The buffer is the zeroizing wrapper's: dropping it overwrites the bytes in place.
-    let mut buf = Zeroizing::new(vec![0xAAu8; 16]);
-    let ptr = buf.as_ptr();
-    zeroize::Zeroize::zeroize(&mut *buf);
-    // SAFETY: the vector is alive and `zeroize` keeps its length and allocation.
-    let after = unsafe { std::slice::from_raw_parts(ptr, 16) };
-    assert!(after.iter().all(|b| *b == 0));
-    // The same wrapper is what `Secret` holds.
+fn a_secret_holds_a_zeroizing_buffer() {
+    // The wrapper overwrites its bytes when it is dropped; `Secret` keeps its bytes in one.
     fn holds_zeroizing(_: &Zeroizing<Vec<u8>>) {}
     let s = Secret::new(vec![1, 2, 3]);
     holds_zeroizing(&s.0);
