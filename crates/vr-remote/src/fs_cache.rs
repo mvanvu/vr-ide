@@ -57,8 +57,10 @@ pub(crate) struct Listing {
 pub(crate) enum Answer {
     /// The listing fetched for this ask.
     Fresh(Arc<Listing>),
-    /// The last listing of the folder; a fresher one is on its way.
-    Stale(Arc<Listing>),
+    /// The last listing of the folder; a fresher one is on its way and announced. `early`: an
+    /// earlier ask's announcement was still to come when this ask stopped waiting (the two now
+    /// share one), so this ask was not made on that announcement.
+    Stale { listing: Arc<Listing>, early: bool },
     /// Nothing yet; the notice runs when the answer is in.
     Pending,
 }
@@ -217,7 +219,9 @@ impl Cache {
         if let Some(r) = &*lock(&fetch.result) {
             return r.clone().map(Answer::Fresh);
         }
+        let mut early = false;
         if let Some(slot) = st.slots.get_mut(&key) {
+            early = slot.notice.is_some();
             let need = slot
                 .notice
                 .as_ref()
@@ -225,7 +229,7 @@ impl Cache {
             slot.notice = Some((need, notice));
         }
         Ok(match st.recall(&key) {
-            Some(l) => Answer::Stale(l),
+            Some(listing) => Answer::Stale { listing, early },
             None => Answer::Pending,
         })
     }
@@ -554,7 +558,7 @@ mod tests {
         answerer.join().unwrap();
         match answer {
             Ok(Answer::Fresh(l)) => assert_eq!(names(&l), ["a.txt", "saved.txt"]),
-            Ok(Answer::Stale(_) | Answer::Pending) => panic!("not answered in time"),
+            Ok(Answer::Stale { .. } | Answer::Pending) => panic!("not answered in time"),
             Err(e) => panic!("{e}"),
         }
         assert!(idle(&cache));
@@ -599,14 +603,55 @@ mod tests {
             "the asks behind a stream share the next one"
         );
         assert_eq!(folder.most_running(), 1, "one stream per folder at a time");
-        // The announced re-read, late again, takes the listing read after the write.
+        // The announced re-read, late again, takes the listing read after the write, and is
+        // made on that announcement.
         match cache.list(&folder, k, Duration::ZERO, no_notice()) {
-            Ok(Answer::Stale(l) | Answer::Fresh(l)) => {
-                assert_eq!(names(&l), ["a.txt", "saved.txt"]);
+            Ok(Answer::Stale { listing, early }) => {
+                assert_eq!(names(&listing), ["a.txt", "saved.txt"]);
+                assert!(!early, "made after the announcement ran");
             }
+            Ok(Answer::Fresh(l)) => assert_eq!(names(&l), ["a.txt", "saved.txt"]),
             Ok(Answer::Pending) => panic!("pending with a last listing"),
             Err(e) => panic!("{e}"),
         }
+        assert!(idle(&cache));
+    }
+
+    /// A late ask made while an earlier late ask's announcement is still to come is told so
+    /// (`early`): whatever made it, it was not that announcement. Both share one announcement;
+    /// a late ask made after it ran is not early.
+    #[test]
+    fn fs_cache_a_late_ask_before_an_earlier_ones_announcement_is_early() {
+        let cache = Cache::default();
+        let folder = Folder::with(&["a.txt"]);
+        let k = key(0, "");
+        let ran: Arc<Mutex<usize>> = Arc::default();
+        let notice = || -> Notice {
+            let ran = ran.clone();
+            Box::new(move || *lock(&ran) += 1)
+        };
+        // A last listing to answer from: only the first stream answers.
+        lock(&folder.0.0).let_go = 1;
+        assert!(matches!(
+            cache.list(&folder, k.clone(), SETTLE, no_notice()),
+            Ok(Answer::Fresh(_))
+        ));
+        assert!(idle(&cache));
+        assert!(matches!(
+            cache.list(&folder, k.clone(), Duration::ZERO, notice()),
+            Ok(Answer::Stale { early: false, .. })
+        ));
+        assert!(matches!(
+            cache.list(&folder, k.clone(), Duration::ZERO, notice()),
+            Ok(Answer::Stale { early: true, .. })
+        ));
+        folder.let_go_all();
+        assert!(idle(&cache));
+        assert_eq!(*lock(&ran), 1, "one announcement for both");
+        assert!(matches!(
+            cache.list(&folder, k, Duration::ZERO, no_notice()),
+            Ok(Answer::Fresh(_) | Answer::Stale { early: false, .. })
+        ));
         assert!(idle(&cache));
     }
 }

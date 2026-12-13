@@ -252,6 +252,7 @@ pub fn fail_text(app: &App, why: &FailReason) -> String {
             "rlife.why_gave_up",
             &[("n", &vr_remote::supervisor::MAX_TRIES)],
         ),
+        FailReason::Login(_) => app.t("rlife.st_login_short").to_string(),
     }
 }
 
