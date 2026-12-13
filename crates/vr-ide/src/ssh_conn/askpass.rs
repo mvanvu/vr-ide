@@ -10,6 +10,12 @@
 //! else is closed without a reply, so the child exits 1. [`AskpassServer::poll`] never blocks: a
 //! slow client only waits for the next poll.
 //!
+//! One shape gets no reply and is still reported: a peer whose parent, the same at accept and
+//! when the request is complete, runs below that master (the ProxyJump ssh the master starts
+//! asks the jump host's questions through its own askpass child). It is reported as
+//! [`PromptClass::JumpHost`] with a [`Replier`] that can send nothing and only closes, so the
+//! attempt can say a jump host asked for input; its text is not read.
+//!
 //! An admitted prompt is reported only as its [`PromptClass`] (SEC-S2-16, SEC-S2-17): its text
 //! is matched in place and never kept, shown or logged. [`Grants`] decides what each class gets.
 
@@ -167,6 +173,9 @@ pub enum PromptClass {
     /// The client is a different vr-ide build than this window (its version line differs): it
     /// gets no answer, and the attempt fails with a "restart vr-ide" message.
     OtherBuild,
+    /// A prompt of a jump host: the client's parent is a process below the master, not the
+    /// master. Its replier never sends anything: it only closes, and the child exits 1.
+    JumpHost,
 }
 
 /// One question from the master of a registered attempt, with the way to answer it.
@@ -337,6 +346,8 @@ pub enum Refusal {
     HostKeyAfterSecret,
     /// The attempt already asked about the host key.
     SecondHostKey,
+    /// A jump host asked ([`PromptClass::JumpHost`]): vr-ide answers only the saved host.
+    JumpHost,
 }
 
 /// The grant policy of one connect attempt (SEC-S2-16, SEC-S2-17, SEC-S2-19): at most one
@@ -405,14 +416,20 @@ impl Grants {
             }
             PromptClass::Other => Decision::Refuse(Refusal::NotAsked),
             PromptClass::OtherBuild => Decision::Refuse(Refusal::OtherBuild),
+            PromptClass::JumpHost => Decision::Refuse(Refusal::JumpHost),
         }
     }
 }
 
 /// The answer channel of one [`Prompt`]: each method answers once and closes. Dropping it
-/// without an answer closes the connection, which the child takes as a refusal.
+/// without an answer closes the connection, which the child takes as a refusal. A
+/// [`PromptClass::JumpHost`] prompt's replier is never written to: `secret` and `confirm` fail
+/// with `NotConnected` and `refuse` only closes; its connection stays open until then, so the
+/// attempt records its verdict before the child exits.
 pub struct Replier {
     stream: UnixStream,
+    /// A jump host's prompt: nothing is ever sent on `stream`.
+    jump: bool,
 }
 
 impl fmt::Debug for Replier {
@@ -437,12 +454,19 @@ impl Replier {
         self.send(b"Yyes")
     }
 
-    /// Refuses: the child exits 1 without output.
+    /// Refuses: the child exits 1 without output. A jump host's prompt is closed without a byte.
     pub fn refuse(self) -> io::Result<()> {
+        if self.jump {
+            return self.stream.shutdown(std::net::Shutdown::Both);
+        }
         self.send(b"N")
     }
 
+    /// The only write to a client; a jump host's prompt gets none (SEC-S2-19).
     fn send(self, msg: &[u8]) -> io::Result<()> {
+        if self.jump {
+            return Err(io::Error::from(io::ErrorKind::NotConnected));
+        }
         let mut stream = self.stream;
         stream.set_nonblocking(false)?;
         stream.set_write_timeout(Some(WRITE_LIMIT))?;
@@ -502,9 +526,16 @@ impl ProcView for SystemProc {
     }
 }
 
-/// The parent of `peer`: field 4 of its stat or, when the stat cannot be read, the one of
-/// `masters` whose children list holds `peer` (the master is our own dumpable child, so its list
-/// stays readable under `hidepid`).
+/// How far below its master a jump host's askpass child may run: its parent is the ProxyJump ssh
+/// the master started, or one more ssh per further hop of a `-J a,b,…` chain.
+const MAX_HOPS: usize = 8;
+/// The most children lists one search below a master reads.
+const MAX_VISITS: usize = 256;
+
+/// The parent of `peer`: field 4 of its stat or, when the stat cannot be read, the process whose
+/// children list holds `peer`, searched for below each of `masters` ([`parent_below`]; the
+/// master and the ssh processes it starts are our own dumpable descendants, so their lists stay
+/// readable under `hidepid`).
 pub(crate) fn parent_of(
     proc: &dyn ProcView,
     peer: i32,
@@ -512,8 +543,56 @@ pub(crate) fn parent_of(
 ) -> Option<i32> {
     match proc.stat(peer) {
         Some(stat) => parse_stat_ppid(&stat),
-        None => masters.find(|&m| proc.children(m).is_some_and(|c| c.contains(&peer))),
+        None => masters.find_map(|m| parent_below(proc, m, peer)),
     }
+}
+
+/// The process whose children list holds `pid`, among `master` and the processes at most
+/// [`MAX_HOPS`] - 1 levels below it, reading at most [`MAX_VISITS`] lists.
+fn parent_below(proc: &dyn ProcView, master: i32, pid: i32) -> Option<i32> {
+    let mut level = vec![master];
+    let mut visits = 0;
+    for _ in 0..MAX_HOPS {
+        let mut next = Vec::new();
+        for p in level {
+            visits += 1;
+            if visits > MAX_VISITS {
+                return None;
+            }
+            let Some(kids) = proc.children(p) else {
+                continue;
+            };
+            if kids.contains(&pid) {
+                return Some(p);
+            }
+            next.extend(kids);
+        }
+        if next.is_empty() {
+            return None;
+        }
+        level = next;
+    }
+    None
+}
+
+/// Whether `pid` runs below `master`, at most [`MAX_HOPS`] levels down: its stat parents are
+/// followed up to `master`, or, when a stat cannot be read, `pid` is searched for in the children
+/// lists below `master`.
+pub(crate) fn runs_below(proc: &dyn ProcView, pid: i32, master: i32) -> bool {
+    let mut cur = pid;
+    for _ in 0..MAX_HOPS {
+        let Some(parent) = proc.stat(cur).and_then(|s| parse_stat_ppid(&s)) else {
+            return parent_below(proc, master, pid).is_some();
+        };
+        if parent == master {
+            return true;
+        }
+        if parent <= 1 {
+            return false;
+        }
+        cur = parent;
+    }
+    false
 }
 
 /// The pids of a `children` file: decimal numbers separated by spaces.
@@ -625,7 +704,8 @@ impl AskpassServer {
     }
 
     /// Allows prompts that carry `token` from a direct child of `master_pid`, reported as
-    /// `attempt` and classified against `entry` and its `ssh -G -N` names `g_host`.
+    /// `attempt` and classified against `entry` and its `ssh -G -N` names `g_host`; a prompt
+    /// with `token` from deeper below `master_pid` is reported as [`PromptClass::JumpHost`].
     /// Registering the same token again replaces its entry.
     pub fn register(
         &mut self,
@@ -669,11 +749,13 @@ impl AskpassServer {
                 ReadState::Done => {
                     let client = self.clients.swap_remove(i);
                     if let Some((attempt, class)) = self.admit(&client) {
+                        let jump = class == PromptClass::JumpHost;
                         prompts.push(Prompt {
                             attempt,
                             class,
                             reply: Replier {
                                 stream: client.stream,
+                                jump,
                             },
                         });
                     }
@@ -721,7 +803,9 @@ impl AskpassServer {
     }
 
     /// The attempt and the class of a complete request, or `None` to close it without a reply.
-    /// The prompt is classified in place in the client's zeroized buffer and not copied.
+    /// The prompt is classified in place in the client's zeroized buffer and not copied. A peer
+    /// whose parent runs below the master is [`PromptClass::JumpHost`], whatever it sent after
+    /// the token.
     fn admit(&self, client: &Client) -> Option<(u64, PromptClass)> {
         let (version, rest) = split_line(&client.buf)?;
         let (token, prompt) = split_line(rest)?;
@@ -733,13 +817,17 @@ impl AskpassServer {
             }
         }
         let reg = found?;
-        let parent_now = parent_of(
+        let parent = parent_of(
             self.proc.as_ref(),
             client.pid,
             std::iter::once(reg.master_pid),
-        );
-        if parent_now != Some(reg.master_pid) || client.parent_at_accept != parent_now {
+        )?;
+        if client.parent_at_accept != Some(parent) {
             return None;
+        }
+        if parent != reg.master_pid {
+            return runs_below(self.proc.as_ref(), parent, reg.master_pid)
+                .then_some((reg.attempt, PromptClass::JumpHost));
         }
         if version != WIRE_VERSION.as_bytes() {
             return Some((reg.attempt, PromptClass::OtherBuild));

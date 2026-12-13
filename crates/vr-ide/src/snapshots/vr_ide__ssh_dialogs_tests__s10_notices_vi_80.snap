@@ -1,0 +1,92 @@
+---
+source: crates/vr-ide/src/ssh_dialogs_tests.rs
+expression: out
+---
+Đã lưu web-prod
+
+
+--
+Đã xóa web-prod
+
+
+--
+Đã ngắt kết nối web-prod
+
+
+--
+web-prod: chưa chấp nhận khóa máy chủ; không lưu gì  (Esc)
+
+
+--
+web-prod: không có trả lời về khóa máy chủ trong 2 phút; không lưu gì  (Esc)
+
+
+--
+web-prod: chưa biết khóa của máy chủ; chọn Kết nối để kiểm tra  (Esc)
+
+
+--
+web-prod: khóa của host.example đã đổi; chưa kết nối (xem Chi tiết trong menu
+của nó ở thanh khám phá)  (Esc)
+
+--
+web-prod: host.example báo sai mật khẩu; không thử lại cho tới khi bạn chọn Thử
+lại hoặc Sửa  (Esc)
+
+--
+web-prod: host.example báo khóa bị từ chối; không thử lại cho tới khi bạn chọn
+Thử lại hoặc Sửa  (Esc)
+
+--
+web-prod: host.example báo sai cụm mật khẩu; không thử lại cho tới khi bạn chọn
+Thử lại hoặc Sửa  (Esc)
+
+--
+web-prod: kho khóa vẫn bị khóa; không đọc hay lưu ở nơi khác. Hãy mở khóa rồi
+chọn Thử lại  (Esc)
+
+--
+web-prod: mật khẩu đã lưu không còn khớp với kết nối này và đã bị xóa; chọn Sửa
+để nhập lại  (Esc)
+
+--
+web-prod: cụm mật khẩu đã lưu không còn khớp với kết nối này và đã bị xóa; chọn
+Sửa để nhập lại  (Esc)
+
+--
+web-prod vẫn đang kết nối; Ngắt kết nối nằm trong menu của nó ở thanh khám phá
+
+
+--
+Đang mở 16 kết nối; hãy ngắt một kết nối trước  (Esc)
+
+
+--
+web-prod đã mở 16 cửa sổ dòng lệnh; hãy đóng một cái trước  (Esc)
+
+
+--
+web-prod chưa kết nối; hãy mở nó từ thanh khám phá trước  (Esc)
+
+
+--
+Chưa xóa web-prod: vẫn còn tệp chưa lưu  (Esc)
+
+
+--
+Đã xóa web-prod; chưa xóa được mật khẩu đã lưu khỏi kho khóa
+(org.freedesktop.Secret.…), sẽ xóa ở lần khởi động sau  (Esc)
+
+--
+Đã xóa web-prod; chưa xóa được mật khẩu đã lưu khỏi kho khóa, sẽ xóa ở lần khởi
+động sau  (Esc)
+
+--
+Không chép được mật khẩu hay cụm mật khẩu từ biểu mẫu.
+
+
+--
+Chưa đọc được các kết nối đã lưu; chưa thêm được cho tới khi tệp được sửa (xem
+Chi tiết ở mục SSH)  (Esc)
+
+--

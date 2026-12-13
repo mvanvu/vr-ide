@@ -1,0 +1,28 @@
+---
+source: crates/vr-ide/src/terminal_full_tests.rs
+expression: t.backend()
+---
+"Starting the shell on web-prod…                                                 "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+" SSH  web-prod  deploy@host.example                                    f11 exit "

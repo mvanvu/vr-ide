@@ -1,0 +1,10 @@
+---
+source: crates/vr-ide/src/explorer_tests.rs
+expression: "rows[..rows.len() - 1].join(\"\\n\")"
+---
+ No folder open    
+ shift+f1: add one 
+SSH              + 
+▸ ○ web-prod       
+▸ ○ db-backup      
+▸ ○ lab  192.0.2.10

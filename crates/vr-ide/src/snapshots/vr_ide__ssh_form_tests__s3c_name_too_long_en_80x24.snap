@@ -1,0 +1,28 @@
+---
+source: crates/vr-ide/src/ssh_form_tests.rs
+expression: t.backend()
+---
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"        ┌ Add SSH Connection ──────────────────────────────────────────┐        "
+"        │                                                              │        "
+"        │›Name !        nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn  │        "
+"        │               Name: up to 64 characters, no control or       │        "
+"        │               invisible characters.                          │        "
+"        │ Host          host1.example                                  │        "
+"        │ Port          22                                             │        "
+"        │ User          from ssh config                                │        "
+"        │ Sign in       (•) Default  ( ) Password  ( ) Key file        │        "
+"        │ Start folder  home folder                                    │        "
+"        │                                                              │        "
+"        │ Uses your ssh agent and ~/.ssh/config; nothing is stored.    │        "
+"        │                                                              │        "
+"        │ [Test connection]                            [Save] [Cancel] │        "
+"        │ Tab: next field · Enter: Save · Esc: Cancel                  │        "
+"        └──────────────────────────────────────────────────────────────┘        "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
