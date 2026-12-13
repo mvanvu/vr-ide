@@ -340,12 +340,39 @@ pub(crate) fn render_grid(
     lang: crate::i18n::Lang,
     theme: &Theme,
 ) -> Option<(u16, u16)> {
-    let Some(tab) = panel.active_tab() else {
+    let hover = Some((links, crate::links::Pane::Terminal));
+    let tab = panel.active_tab();
+    render_tab_grid(
+        buf,
+        area,
+        tab,
+        panel.selection,
+        hover,
+        close_key,
+        lang,
+        theme,
+    )
+}
+
+/// Draws `tab` (the panel background alone without one) with `selection`, the ctrl+hovered
+/// link of `hover` and, on an ended program, its banner; returns where its cursor is when it
+/// should be shown. The panel, the full-screen view and the editor area draw through it.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_tab_grid(
+    buf: &mut Buffer,
+    area: Rect,
+    tab: Option<&term::TermTab>,
+    selection: Option<term::Selection>,
+    hover: Option<(&crate::links::Links, crate::links::Pane)>,
+    close_key: &str,
+    lang: crate::i18n::Lang,
+    theme: &Theme,
+) -> Option<(u16, u16)> {
+    let Some(tab) = tab else {
         render_cells(buf, area, None, None, None, theme);
         return None;
     };
-    let hover = Some((links, crate::links::Pane::Terminal));
-    let cursor = render_cells(buf, area, Some(tab), panel.selection, hover, theme);
+    let cursor = render_cells(buf, area, Some(tab), selection, hover, theme);
     let w = usize::from(area.width);
     let status = tab.status();
     if status != TermStatus::Running {

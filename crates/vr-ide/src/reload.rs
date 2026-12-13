@@ -266,8 +266,8 @@ pub enum Foreground {
 /// What runs in the foreground of `tab` (see [`Foreground`]).
 pub fn foreground_command(tab: &TermTab) -> Foreground {
     // Only a program of this machine is read and run again: a tab on any SSH place has a
-    // server pid.
-    let local = tab.place().is_local();
+    // server pid, and so has every editor-strip tab.
+    let local = !tab.is_remote();
     if !local || !tab.running() {
         return Foreground::Idle;
     }
