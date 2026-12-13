@@ -9,6 +9,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::Instant;
 
 use crossterm::event::{KeyEvent, MouseEvent};
@@ -16,7 +17,7 @@ use crossterm::event::{KeyEvent, MouseEvent};
 use crate::app::App;
 use crate::i18n::{self, Lang};
 use crate::ssh_conn::model::{
-    AuthKind, ConnId, Fail, Rejected, SavedConnection, Secret, SecretKind, SecretStore, StoreError,
+    ConnId, Fail, Rejected, SavedConnection, Secret, SecretKind, SecretStore, StoreError,
     StoreKind, StoredSecret, TestOk,
 };
 use crate::ssh_conn::secret_store::binding;
@@ -91,6 +92,8 @@ pub struct FormState {
     pub open: Option<Form>,
     /// Requests the owner has not taken yet ([`take_requests`]).
     pub requests: Vec<FormRequest>,
+    /// The Save that runs now; it outlives a form that is replaced meanwhile.
+    pub saving: Option<Saving>,
 }
 
 /// One open form.
@@ -135,9 +138,6 @@ pub fn is_open(app: &App) -> bool {
 pub fn take_requests(app: &mut App) -> Vec<FormRequest> {
     std::mem::take(&mut app.ssh.form.requests)
 }
-
-/// One pass of the background loop for the form (nothing runs in the background).
-pub fn poll(_app: &mut App) {}
 
 /// Opens the form. `secrets` is the window's secret store (its kind picks the store line).
 /// False when nothing opened: no state folder, the store file is refused, or the entry is gone.
@@ -272,48 +272,13 @@ fn build_dialog(lang: Lang, mode: Mode, d: &Draft, name: Option<&str>) -> FormDi
     dialog
 }
 
-/// The port as the store reads it (empty = 22).
-fn port_of(text: &str) -> Option<u16> {
-    if text.is_empty() {
-        return Some(22);
-    }
-    if text.len() > 5 || !text.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    text.parse::<u16>().ok().filter(|&p| p > 0)
-}
-
-/// The key file as the store saves it (`~/` expanded with `home`).
-fn identity_of(text: &str, home: &Path) -> PathBuf {
+/// The key file path named in the missing / public key messages: the typed text with `~/`
+/// shown as the home folder. Text only; what is saved and compared comes from
+/// [`store::resolve`].
+fn shown_key_path(text: &str, home: &Path) -> String {
     match text.strip_prefix("~/") {
-        Some(rest) => home.join(rest),
-        None => PathBuf::from(text),
-    }
-}
-
-/// The connection `draft` is saved as, once [`store::check`] passed (same reading as the store).
-fn conn_of(draft: &Draft, id: ConnId, home: &Path) -> SavedConnection {
-    let auth = match draft.auth {
-        AuthChoice::Default => AuthKind::Default,
-        AuthChoice::Password => AuthKind::Password,
-        AuthChoice::Key => AuthKind::Key {
-            identity: identity_of(&draft.identity_file, home),
-        },
-    };
-    SavedConnection {
-        id,
-        name: if draft.name.is_empty() {
-            draft.host.clone()
-        } else {
-            draft.name.clone()
-        },
-        host: draft.host.clone(),
-        port: port_of(&draft.port).unwrap_or(22),
-        user: (!draft.user.is_empty()).then(|| draft.user.clone()),
-        start_folder: (!draft.start_folder.is_empty()).then(|| PathBuf::from(&draft.start_folder)),
-        has_password: draft.has_password,
-        has_passphrase: draft.has_passphrase,
-        auth,
+        Some(rest) => home.join(rest).display().to_string(),
+        None => text.to_owned(),
     }
 }
 
@@ -385,31 +350,31 @@ impl Form {
             .is_some_and(|s| !s.is_empty())
     }
 
-    /// The values the secret of `kind` is bound to differ from the saved entry (SEC-S2-9):
-    /// host, port, user, sign-in, and for a passphrase the key file. An entry that failed at
-    /// load has no binding to keep.
+    /// The values the secret of `kind` is bound to differ from the saved entry (SEC-S2-9): the
+    /// binding digest of the form's values, read as the store saves them, is not the saved
+    /// entry's (host, port, user, sign-in, and for a passphrase the key file). An entry that
+    /// failed at load has no binding to keep; bound values that are not valid differ too.
     pub fn binding_differs(&self, kind: SecretKind) -> bool {
         let Some(old) = &self.old else {
             return true;
         };
-        let d = self.draft();
-        let auth_same = matches!(
-            (&old.auth, d.auth),
-            (AuthKind::Default, AuthChoice::Default)
-                | (AuthKind::Password, AuthChoice::Password)
-                | (AuthKind::Key { .. }, AuthChoice::Key)
-        );
-        let user = (!d.user.is_empty()).then_some(d.user.as_str());
-        let mut differs = d.host != old.host
-            || port_of(&d.port) != Some(old.port)
-            || user != old.user.as_deref()
-            || !auth_same;
-        if kind == SecretKind::Passphrase
-            && let AuthKind::Key { identity } = &old.auth
-        {
-            differs |= identity_of(&d.identity_file, &self.home) != *identity;
+        // Name and start folder are not bound: left out, their problems do not count.
+        let bound = |d: Draft| Draft {
+            name: String::new(),
+            start_folder: String::new(),
+            has_password: false,
+            has_passphrase: false,
+            ..d
+        };
+        let draft = bound(self.draft());
+        // The saved text unchanged keeps the binding, even when its key file is gone now.
+        if draft == bound(self.initial.clone()) {
+            return false;
         }
-        differs
+        match store::resolve(&draft, old.id, &self.home) {
+            Ok(new) => binding(&new, kind) != binding(old, kind),
+            Err(_) => true,
+        }
     }
 
     /// The stored secret of `kind` stays as it is on Save: it exists, its sign-in is chosen,
@@ -562,11 +527,7 @@ impl Form {
     }
 
     fn message(&self, lang: Lang, p: Problem, draft: &Draft) -> String {
-        let path = || {
-            identity_of(&draft.identity_file, &self.home)
-                .display()
-                .to_string()
-        };
+        let path = || shown_key_path(&draft.identity_file, &self.home);
         match p {
             Problem::NameBad => i18n::t(lang, "ssh_conn.v_name_bad").to_owned(),
             Problem::NameTaken => {
@@ -612,6 +573,10 @@ pub fn handle_key(app: &mut App, key: &KeyEvent, now: Instant) -> bool {
     let Some(form) = app.ssh.form.open.as_mut() else {
         return false;
     };
+    // While a Save runs the form takes no input (its buttons are off, "Saving…" shows).
+    if app.ssh.form.saving.is_some() {
+        return true;
+    }
     if let Some(d) = form.discard.as_mut() {
         let outcome = d.handle_key_at(key, now);
         answer_discard(app, outcome);
@@ -627,7 +592,7 @@ pub fn handle_paste(app: &mut App, text: &str) -> bool {
     let Some(form) = app.ssh.form.open.as_mut() else {
         return false;
     };
-    if form.discard.is_some() {
+    if form.discard.is_some() || app.ssh.form.saving.is_some() {
         return true;
     }
     let event = form.dialog.handle_paste(text);
@@ -640,6 +605,9 @@ pub fn handle_mouse(app: &mut App, ev: &MouseEvent, now: Instant) -> bool {
     let Some(form) = app.ssh.form.open.as_mut() else {
         return false;
     };
+    if app.ssh.form.saving.is_some() {
+        return true;
+    }
     if let Some(d) = form.discard.as_mut() {
         let outcome = d.handle_mouse_at(ev, now);
         answer_discard(app, outcome);
@@ -750,7 +718,14 @@ fn test(app: &mut App) {
             Err(_) => return,
         },
     };
-    let entry = conn_of(&draft, id, &form.home);
+    let entry = match store::resolve(&draft, id, &form.home) {
+        Ok(entry) => entry,
+        // `validate` passed the same draft just now: only a key file removed since then.
+        Err(_) => {
+            form.validate(lang, &draft, false);
+            return;
+        }
+    };
     let typed = match draft.auth {
         AuthChoice::Password => copy_secret(&mut form.dialog, PASSWORD),
         AuthChoice::Key => copy_secret(&mut form.dialog, PASSPHRASE),
@@ -792,16 +767,20 @@ pub fn show_test_result(app: &mut App, form: u64, result: Result<TestOk, (Fail, 
         return;
     }
     f.testing = false;
-    f.dialog.disabled.clear();
+    let saving = app.ssh.form.saving.is_some();
+    f.dialog.disabled = buttons_off(f.testing, saving);
     f.dialog.result = match result {
         Ok(ok) => {
+            // The user can come from the ssh_config `User`: never trusted as screen text.
+            let user = crate::ui::safe_text::sanitize(&ok.user);
+            let host = crate::ui::safe_text::sanitize(&ok.host);
             let mut lines = vec![FormLine::new(
                 format!(
                     "✓ {}",
                     i18n::tf(
                         lang,
                         "ssh_conn.test_ok",
-                        &[("user", &ok.user), ("host", &ok.host)]
+                        &[("user", &user), ("host", &host)]
                     )
                 ),
                 Tone::Ok,
@@ -878,16 +857,129 @@ fn store_error_text(lang: Lang, e: &StoreError) -> &'static str {
     }
 }
 
-/// [Save]: validate; delete every stored secret that will not stay valid (before the entry is
-/// rewritten, SEC-S2-9); write the entry; store the typed secret; close.
+/// The buttons that are off: all of them while a Save runs, [Test connection] while a test runs.
+fn buttons_off(testing: bool, saving: bool) -> Vec<usize> {
+    if saving {
+        vec![BTN_TEST, BTN_SAVE, BTN_CANCEL]
+    } else if testing {
+        vec![BTN_TEST]
+    } else {
+        Vec::new()
+    }
+}
+
+/// A Save running on its worker thread (keyring and store calls can wait for an unlock prompt
+/// or a busy lock); [`poll`] applies its outcome.
+#[derive(Debug)]
+pub struct Saving {
+    /// The form that asked for it.
+    form: u64,
+    binding_changed: bool,
+    done: Receiver<SaveOutcome>,
+}
+
+/// What the worker of a Save did.
+#[derive(Debug)]
+enum SaveOutcome {
+    /// A stored secret could not be deleted: nothing was written.
+    DeleteFailed(SecretKind, StoreError),
+    /// The entry was not written.
+    NotWritten(SaveError),
+    /// The entry and its typed secret, if any, are written.
+    Written { conn: SavedConnection },
+    /// The entry is written, its typed secret is not. `held`: the store may still hold it (its
+    /// answer was unsure and the delete that followed failed too), so the entry's flag stays on.
+    SecretFailed {
+        conn: SavedConnection,
+        list: List,
+        kind: SecretKind,
+        error: StoreError,
+        held: bool,
+    },
+}
+
+/// The work of one Save, moved to its worker.
+struct SaveJob {
+    id: Option<ConnId>,
+    draft: Draft,
+    /// Stored secrets that will not stay valid, deleted before the entry is rewritten.
+    delete: Vec<SecretKind>,
+    /// The typed secret of the chosen sign-in.
+    typed: Option<(SecretKind, Secret)>,
+    store: Store,
+    secrets: Arc<dyn SecretStore>,
+    home: PathBuf,
+}
+
+/// The Save itself, in the S3-b order: delete each secret that will not stay valid, write the
+/// entry, store the typed secret. The written entry already flags the typed secret, so no
+/// failure after the rewrite can leave a stored secret under a flag that says there is none
+/// (SEC-S2-9): a refused `set` turns the flag off, and an unsure one (no answer in time) first
+/// deletes what may have been stored, keeping the flag on when that fails too.
+fn run_save(job: SaveJob) -> SaveOutcome {
+    if let Some(id) = job.id {
+        for kind in job.delete {
+            if let Err(e) = job.secrets.delete(&id, kind) {
+                return SaveOutcome::DeleteFailed(kind, e);
+            }
+        }
+    }
+    let saved = match job.store.save(job.id, &job.draft, &job.home) {
+        Ok(saved) => saved,
+        Err(e) => return SaveOutcome::NotWritten(e),
+    };
+    let (conn, list) = (saved.conn, saved.list);
+    let Some((kind, secret)) = job.typed else {
+        return SaveOutcome::Written { conn };
+    };
+    let stored = StoredSecret {
+        binding: binding(&conn, kind),
+        secret,
+    };
+    let put = job.secrets.set(&conn.id, kind, &stored);
+    drop(stored);
+    let Err(error) = put else {
+        return SaveOutcome::Written { conn };
+    };
+    let unsure = matches!(error, StoreError::Timeout | StoreError::Other(_));
+    let gone = !unsure || job.secrets.delete(&conn.id, kind).is_ok();
+    let (held, list) = if gone {
+        match job.store.set_secret_flag(conn.id, kind, false) {
+            Ok(list) => (false, list),
+            // The flag stays on with no secret behind it: the safe side (a later Save or a
+            // connect finds nothing stored).
+            Err(_) => (false, job.store.load().unwrap_or(list)),
+        }
+    } else {
+        (true, list)
+    };
+    SaveOutcome::SecretFailed {
+        conn,
+        list,
+        kind,
+        error,
+        held,
+    }
+}
+
+/// [Save]: validates, then hands the deletes, the rewrite and the secret to a worker; the form
+/// shows "Saving…" with its buttons off and takes no input until [`poll`] applies the outcome.
 fn save(app: &mut App) {
     let lang = app.lang();
+    if app.ssh.form.saving.is_some() {
+        return;
+    }
     let Some(form) = app.ssh.form.open.as_mut() else {
         return;
     };
+    let typed_kind = [SecretKind::Password, SecretKind::Passphrase]
+        .into_iter()
+        .find(|k| form.uses(*k) && form.typed(*k));
     let mut draft = form.draft();
-    draft.has_password = form.kept(SecretKind::Password);
-    draft.has_passphrase = form.kept(SecretKind::Passphrase);
+    draft.has_password =
+        form.kept(SecretKind::Password) || typed_kind == Some(SecretKind::Password);
+    draft.has_passphrase =
+        form.kept(SecretKind::Passphrase) || typed_kind == Some(SecretKind::Passphrase);
     form.root_warning(lang);
     if !form.validate(lang, &draft, true) {
         return;
@@ -896,33 +988,122 @@ fn save(app: &mut App) {
     let binding_changed = id.is_some()
         && (form.binding_differs(SecretKind::Password)
             || (draft.auth == AuthChoice::Key && form.binding_differs(SecretKind::Passphrase)));
-    if let Some(id) = id {
-        for kind in [SecretKind::Password, SecretKind::Passphrase] {
-            let overwritten = form.uses(kind) && form.typed(kind) && !form.binding_differs(kind);
-            if form.had(kind)
-                && !form.kept(kind)
-                && !overwritten
-                && let Err(e) = form.secrets.delete(&id, kind)
-            {
-                let text = i18n::tf(
-                    lang,
-                    "ssh_conn.save_delete_failed",
-                    &[
-                        ("secret", &secret_word(lang, kind)),
-                        ("reason", &store_error_text(lang, &e)),
-                    ],
-                );
-                form.result_error(text);
-                return;
-            }
-        }
+    let delete = [SecretKind::Password, SecretKind::Passphrase]
+        .into_iter()
+        .filter(|k| id.is_some() && form.had(*k) && !form.kept(*k))
+        .collect();
+    // A copy: the field keeps the typed secret until the outcome says it is stored.
+    let typed =
+        typed_kind.and_then(|k| copy_secret(&mut form.dialog, secret_field(k)).map(|s| (k, s)));
+    let job = SaveJob {
+        id,
+        draft,
+        delete,
+        typed,
+        store: form.store.clone(),
+        secrets: form.secrets.clone(),
+        home: form.home.clone(),
+    };
+    let (tx, done) = mpsc::channel();
+    let started = std::thread::Builder::new()
+        .name("ssh-form-save".into())
+        .spawn(move || {
+            let _ = tx.send(run_save(job));
+        });
+    if started.is_err() {
+        form.result_error(i18n::t(lang, "ssh_conn.save_failed").to_owned());
+        return;
     }
-    let saved = match form.store.save(id, &draft, &form.home) {
-        Ok(saved) => saved,
-        Err(SaveError::Invalid(problems)) => {
+    form.dialog.disabled = buttons_off(form.testing, true);
+    form.dialog.result = vec![FormLine::new(i18n::t(lang, "ssh_conn.saving"), Tone::Dim)];
+    app.ssh.form.saving = Some(Saving {
+        form: form.id,
+        binding_changed,
+        done,
+    });
+}
+
+/// One pass of the background loop for the form: applies the outcome of a finished Save.
+pub fn poll(app: &mut App) {
+    let Some(saving) = &app.ssh.form.saving else {
+        return;
+    };
+    let outcome = match saving.done.try_recv() {
+        Ok(outcome) => outcome,
+        Err(TryRecvError::Empty) => return,
+        // The worker ended without an answer: what it wrote is unknown, so the form says the
+        // Save failed and stays open for another try.
+        Err(TryRecvError::Disconnected) => SaveOutcome::NotWritten(SaveError::Io(
+            std::io::Error::other("the save worker stopped"),
+        )),
+    };
+    if let Some(saving) = app.ssh.form.saving.take() {
+        apply_save(app, saving.form, saving.binding_changed, outcome);
+    }
+}
+
+/// Waits for a running Save and applies its outcome (tests).
+#[cfg(test)]
+pub(crate) fn finish_save(app: &mut App) {
+    let Some(saving) = app.ssh.form.saving.take() else {
+        return;
+    };
+    let outcome = saving
+        .done
+        .recv_timeout(std::time::Duration::from_secs(20))
+        .expect("the save worker answers");
+    apply_save(app, saving.form, saving.binding_changed, outcome);
+}
+
+/// True while a Save runs.
+pub fn is_saving(app: &App) -> bool {
+    app.ssh.form.saving.is_some()
+}
+
+/// Applies the outcome of the Save of form `form_id`. A written entry is always reported to
+/// the owner; the form itself is updated only when it is still the one that saved.
+fn apply_save(app: &mut App, form_id: u64, binding_changed: bool, outcome: SaveOutcome) {
+    let lang = app.lang();
+    app.dirty = true;
+    let written = match &outcome {
+        SaveOutcome::Written { conn, .. } | SaveOutcome::SecretFailed { conn, .. } => Some(conn.id),
+        SaveOutcome::DeleteFailed(..) | SaveOutcome::NotWritten(_) => None,
+    };
+    if let Some(id) = written {
+        app.ssh.form.requests.push(FormRequest::Saved {
+            id,
+            binding_changed,
+        });
+    }
+    if app.ssh.form.open.as_ref().map(|f| f.id) != Some(form_id) {
+        return;
+    }
+    if let SaveOutcome::Written { .. } = outcome {
+        close(app);
+        return;
+    }
+    let Some(form) = app.ssh.form.open.as_mut() else {
+        return;
+    };
+    form.dialog.disabled = buttons_off(form.testing, false);
+    form.dialog.result.clear();
+    match outcome {
+        SaveOutcome::Written { .. } => {}
+        SaveOutcome::DeleteFailed(kind, e) => {
+            let text = i18n::tf(
+                lang,
+                "ssh_conn.save_delete_failed",
+                &[
+                    ("secret", &secret_word(lang, kind)),
+                    ("reason", &store_error_text(lang, &e)),
+                ],
+            );
+            form.result_error(text);
+        }
+        SaveOutcome::NotWritten(SaveError::Invalid(problems)) => {
             form.list = form.store.load().unwrap_or_default();
-            let first = problems.first().copied();
-            if let Some(p) = first {
+            let draft = form.draft();
+            if let Some(&p) = problems.first() {
                 let text = form.message(lang, p, &draft);
                 let i = field_index(p.field());
                 for p in &problems {
@@ -933,9 +1114,8 @@ fn save(app: &mut App) {
                     .push(FormLine::new(text, Tone::Error));
                 form.dialog.set_focus(FormFocus::Field(i));
             }
-            return;
         }
-        Err(e) => {
+        SaveOutcome::NotWritten(e) => {
             let text = match e {
                 SaveError::Busy => i18n::t(lang, "ssh_conn.save_busy"),
                 SaveError::Gone => i18n::t(lang, "ssh_conn.save_gone"),
@@ -943,67 +1123,41 @@ fn save(app: &mut App) {
                 _ => i18n::t(lang, "ssh_conn.save_failed"),
             };
             form.result_error(text.to_owned());
-            return;
         }
-    };
-    let conn = saved.conn;
-    let typed = [SecretKind::Password, SecretKind::Passphrase]
-        .into_iter()
-        .find(|k| form.uses(*k) && form.typed(*k));
-    if let Some(kind) = typed
-        && let Some(secret) = form.dialog.take_secret(secret_field(kind))
-    {
-        let stored = StoredSecret {
-            binding: binding(&conn, kind),
-            secret,
-        };
-        let put = form.secrets.set(&conn.id, kind, &stored);
-        drop(stored);
-        let flagged = put
-            .as_ref()
-            .ok()
-            .map(|()| form.store.set_secret_flag(conn.id, kind, true));
-        if let Err(e) = put {
-            // The entry is written without the secret: the form stays open on it as an Edit.
+        SaveOutcome::SecretFailed {
+            conn,
+            list,
+            kind,
+            error,
+            held,
+        } => {
+            // The entry is written without the secret: the form stays open on it as an Edit,
+            // its secret field emptied for the secret to be typed again.
             let text = i18n::tf(
                 lang,
                 "ssh_conn.save_secret_failed",
                 &[
                     ("secret", &secret_word(lang, kind)),
-                    ("reason", &store_error_text(lang, &e)),
+                    ("reason", &store_error_text(lang, &error)),
                 ],
             );
-            reopen_as_edit(form, &conn, saved.list);
+            reopen_as_edit(form, &conn, list, lang);
+            match kind {
+                SecretKind::Password => form.initial.has_password = held,
+                SecretKind::Passphrase => form.initial.has_passphrase = held,
+            }
+            if let Some(s) = form.dialog.secret_mut(secret_field(kind)) {
+                s.clear();
+            }
             form.result_error(text);
             form.sync(lang);
-            app.ssh.form.requests.push(FormRequest::Saved {
-                id: conn.id,
-                binding_changed,
-            });
-            return;
-        }
-        if let Some(Err(_)) = flagged {
-            let text = i18n::t(lang, "ssh_conn.save_failed").to_owned();
-            let list = form.store.load().unwrap_or_default();
-            reopen_as_edit(form, &conn, list);
-            form.result_error(text);
-            form.sync(lang);
-            app.ssh.form.requests.push(FormRequest::Saved {
-                id: conn.id,
-                binding_changed,
-            });
-            return;
         }
     }
-    app.ssh.form.requests.push(FormRequest::Saved {
-        id: conn.id,
-        binding_changed,
-    });
-    close(app);
 }
 
-/// After a partial Save: the form becomes the Edit form of the written entry.
-fn reopen_as_edit(form: &mut Form, conn: &SavedConnection, list: List) {
+/// After a partial Save: the form becomes the Edit form of the written entry, titled with its
+/// saved name.
+fn reopen_as_edit(form: &mut Form, conn: &SavedConnection, list: List, lang: Lang) {
     let connected = matches!(
         form.mode,
         Mode::Edit {
@@ -1022,4 +1176,6 @@ fn reopen_as_edit(form: &mut Form, conn: &SavedConnection, list: List) {
     form.list = list;
     form.touched_password = false;
     form.touched_passphrase = false;
+    let name = crate::ui::safe_text::sanitize(&conn.name);
+    form.dialog.title = i18n::tf(lang, "ssh_conn.form_edit_title", &[("name", &name)]);
 }

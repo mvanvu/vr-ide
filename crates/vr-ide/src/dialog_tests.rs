@@ -2278,14 +2278,19 @@ mod widgets {
                 let t = draw_form(&mut f, cols, 24);
                 let (left, _) = find(&t, "┌").unwrap();
                 let xi = left + 2 + 14;
-                // Name stays valid: its row must not move when other rows are marked.
-                for (label, input, marked) in [
-                    ("Name", "same as host", false),
-                    ("Port", "22", invalid),
-                    (vi_passphrase, "none", invalid),
-                    ("Start folder", "home folder", invalid),
+                // Name stays valid: its row must not move when other rows are marked. A
+                // 12-cell label is cut to 11 cells with its mark, so one gap cell stays.
+                for (label, cut, input, marked) in [
+                    ("Name", "Name", "same as host", false),
+                    ("Port", "Port", "22", invalid),
+                    (vi_passphrase, "C\u{1ee5}m m\u{1ead}t kh…", "none", invalid),
+                    ("Start folder", "Start fold…", "home folder", invalid),
                 ] {
-                    let shown = format!("{label}{}", if marked { " !" } else { "" });
+                    let shown = if marked {
+                        format!("{cut} !")
+                    } else {
+                        label.to_owned()
+                    };
                     let (lx, ly) = find(&t, &shown).unwrap_or_else(|| {
                         panic!("{cols} cols: {shown:?}\n{}", rows(&t).join("\n"))
                     });
@@ -2296,21 +2301,24 @@ mod widgets {
                         at.starts_with(input),
                         "{cols} cols, {shown:?}: the input stays at the 14-cell column: {row}"
                     );
+                    let gap = row.chars().nth(usize::from(xi) - 1);
+                    assert_eq!(gap, Some(' '), "{cols} cols, {shown:?}: gap cell: {row}");
                 }
                 if invalid {
                     assert!(find(&t, "Name !").is_none(), "only invalid rows are marked");
                 }
             }
         }
-        // A narrow form (label column 13): the label is cut with `…`, the mark is kept.
+        // A narrow form (label column 13): the label is cut with `…`, the mark and the gap
+        // cell are kept.
         let mut f = s3_form();
         f.fields[8].invalid = true;
         let t = draw_form(&mut f, 30, 24);
-        assert!(
-            find(&t, "Start fold… !").is_some(),
-            "{}",
-            rows(&t).join("\n")
-        );
+        let (lx, ly) =
+            find(&t, "Start fol… !").unwrap_or_else(|| panic!("{}", rows(&t).join("\n")));
+        let row = &rows(&t)[ly as usize];
+        let after = row.chars().nth(usize::from(lx) + 12);
+        assert_eq!(after, Some(' '), "gap before the input: {row}");
     }
 
     #[test]

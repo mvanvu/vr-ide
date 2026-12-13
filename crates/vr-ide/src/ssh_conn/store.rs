@@ -289,6 +289,25 @@ pub fn check(
     validate(draft, Mode::Save { home }, Some((list, id))).map(drop)
 }
 
+/// The connection [`Store::save`] writes for `draft` as the entry `id`, read the same way: an
+/// empty port is 22, an empty user is ssh's choice, a key file `~/…` is expanded with `home`
+/// and an empty name is the host (without the ` (n)` suffix a taken name gets from the list).
+/// The draft's problems as [`check`] lists them, apart from a name another entry has.
+pub fn resolve(draft: &Draft, id: ConnId, home: &Path) -> Result<SavedConnection, Vec<Problem>> {
+    let valid = validate(draft, Mode::Save { home }, None)?;
+    Ok(SavedConnection {
+        id,
+        name: valid.name.unwrap_or_else(|| valid.host.clone()),
+        host: valid.host,
+        port: valid.port,
+        user: valid.user,
+        auth: valid.auth,
+        start_folder: valid.start_folder,
+        has_password: valid.has_password,
+        has_passphrase: valid.has_passphrase,
+    })
+}
+
 /// The store of one state folder.
 #[derive(Debug, Clone)]
 pub struct Store {

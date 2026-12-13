@@ -171,6 +171,37 @@ fn empty_port_and_user_take_their_defaults() {
 }
 
 #[test]
+fn resolve_reads_a_draft_as_save_writes_it() {
+    let env = Env::new();
+    let password = Draft {
+        port: String::new(),
+        auth: AuthChoice::Password,
+        has_password: true,
+        has_passphrase: true,
+        ..draft("192.0.2.10")
+    };
+    let mut key = full_draft();
+    key.name.clear();
+    for d in [full_draft(), key, password, draft("h2.example")] {
+        let saved = env.store().save(None, &d, &env.home).unwrap().conn;
+        let resolved = resolve(&d, saved.id, &env.home).unwrap();
+        assert_eq!(resolved, saved, "{d:?}");
+    }
+    // An invalid draft gives the problems `check` gives.
+    let mut bad = full_draft();
+    bad.name = "web-other".into();
+    bad.host = "-oProxyCommand=x".into();
+    bad.port = "0".into();
+    bad.identity_file = "~/.ssh/missing".into();
+    let id = ConnId::random().unwrap();
+    let list = env.store().load().unwrap();
+    assert_eq!(
+        resolve(&bad, id, &env.home).unwrap_err(),
+        check(&bad, None, &list, &env.home).unwrap_err()
+    );
+}
+
+#[test]
 fn a_missing_file_is_an_empty_list() {
     let env = Env::new();
     assert_eq!(env.store().load().unwrap(), List::default());
