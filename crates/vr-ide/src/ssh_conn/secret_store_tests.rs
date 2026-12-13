@@ -384,6 +384,219 @@ fn error_names_map_to_store_errors() {
     ));
 }
 
+#[test]
+fn not_supported_from_the_service_is_never_absent() {
+    // A Secret Service answers NotSupported for an unknown session algorithm: that service is
+    // there, so it must never become a downgrade to keyutils.
+    assert!(matches!(
+        map_ss_error(&SsError::Dbus(
+            "org.freedesktop.DBus.Error.NotSupported".into()
+        )),
+        StoreError::Other(_)
+    ));
+}
+
+// ---------------------------------------------------------------------------------------------
+// Session bus pre-check (libdbus must never autolaunch a bus)
+
+/// An environment holding only `vars`.
+fn env_of(vars: &[(&str, &std::ffi::OsStr)]) -> impl Fn(&str) -> Option<OsString> + use<> {
+    let vars: Vec<(String, OsString)> = vars
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_os_string()))
+        .collect();
+    move |name| vars.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone())
+}
+
+fn uid() -> u32 {
+    rustix::process::getuid().as_raw()
+}
+
+#[test]
+fn no_session_bus_is_absent() {
+    let empty_run = tempfile::tempdir().unwrap();
+    let file_run = tempfile::tempdir().unwrap();
+    std::fs::write(file_run.path().join("bus"), b"").unwrap();
+    let dir_run = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir_run.path().join("bus")).unwrap();
+    let addr = "DBUS_SESSION_BUS_ADDRESS";
+    let run = "XDG_RUNTIME_DIR";
+    let empty = std::ffi::OsStr::new("");
+    let cases: [(&str, Vec<(&str, &std::ffi::OsStr)>); 6] = [
+        ("nothing set", vec![]),
+        ("empty address, no runtime dir", vec![(addr, empty)]),
+        ("empty runtime dir", vec![(run, empty)]),
+        (
+            "runtime dir without bus",
+            vec![(addr, empty), (run, empty_run.path().as_os_str())],
+        ),
+        (
+            "regular file at bus",
+            vec![(run, file_run.path().as_os_str())],
+        ),
+        ("directory at bus", vec![(run, dir_run.path().as_os_str())]),
+    ];
+    for (name, vars) in cases {
+        let got = session_bus_check(env_of(&vars), uid(), false);
+        assert_eq!(got, Err(SsError::Unavailable), "{name}");
+        assert_eq!(
+            map_ss_error(&got.unwrap_err()),
+            StoreError::Absent,
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn a_bus_socket_of_another_user_is_no_session_bus() {
+    let run = tempfile::tempdir().unwrap();
+    let _listener = std::os::unix::net::UnixListener::bind(run.path().join("bus")).unwrap();
+    let vars = [("XDG_RUNTIME_DIR", run.path().as_os_str())];
+    assert_eq!(
+        session_bus_check(env_of(&vars), uid().wrapping_add(1), false),
+        Err(SsError::Unavailable)
+    );
+}
+
+#[test]
+fn a_bus_address_or_the_users_bus_socket_lets_the_client_connect() {
+    let run = tempfile::tempdir().unwrap();
+    let _listener = std::os::unix::net::UnixListener::bind(run.path().join("bus")).unwrap();
+    let addr = "DBUS_SESSION_BUS_ADDRESS";
+    let set = std::ffi::OsStr::new("unix:path=/nonexistent/bus");
+    let empty = std::ffi::OsStr::new("");
+    let cases: [(&str, Vec<(&str, &std::ffi::OsStr)>); 3] = [
+        ("address set", vec![(addr, set)]),
+        (
+            "user's bus socket",
+            vec![("XDG_RUNTIME_DIR", run.path().as_os_str())],
+        ),
+        (
+            "empty address, user's bus socket",
+            vec![(addr, empty), ("XDG_RUNTIME_DIR", run.path().as_os_str())],
+        ),
+    ];
+    for (name, vars) in cases {
+        assert_eq!(
+            session_bus_check(env_of(&vars), uid(), false),
+            Ok(()),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn a_setuid_process_never_reaches_the_client() {
+    // libdbus would ignore the address and autolaunch, so even a set address is no bus here.
+    let run = tempfile::tempdir().unwrap();
+    let _listener = std::os::unix::net::UnixListener::bind(run.path().join("bus")).unwrap();
+    let vars = [
+        (
+            "DBUS_SESSION_BUS_ADDRESS",
+            std::ffi::OsStr::new("unix:path=/nonexistent/bus"),
+        ),
+        ("XDG_RUNTIME_DIR", run.path().as_os_str()),
+    ];
+    assert_eq!(
+        session_bus_check(env_of(&vars), uid(), true),
+        Err(SsError::Unavailable)
+    );
+}
+
+const NO_BUS_CHILD: &str = "VR_IDE_SECRET_STORE_NO_BUS";
+
+/// Runs `test` again in a child process whose environment has no session bus: only `PATH`, an
+/// empty `HOME` and `XDG_RUNTIME_DIR`, no `DISPLAY`, plus `extra`. Tests share one environment
+/// and never call `set_var`, and the child never sees the user's session bus. True in the
+/// parent, after the child passed within the time limit; false in the child.
+fn in_no_bus_env(test: &str, extra: &[(&str, &std::ffi::OsStr)]) -> bool {
+    if std::env::var_os(NO_BUS_CHILD).is_some() {
+        return false;
+    }
+    let home = tempfile::tempdir().unwrap();
+    let run = tempfile::tempdir().unwrap();
+    let log = tempfile::NamedTempFile::new().unwrap();
+    // One open file for both streams, so they share one offset and never overwrite each other.
+    let out = log.reopen().unwrap();
+    let err = out.try_clone().unwrap();
+    let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+    cmd.args([
+        "--exact",
+        &format!("ssh_conn::secret_store::tests::{test}"),
+        "--nocapture",
+        "--test-threads=1",
+    ])
+    .env_clear()
+    .env("PATH", "/usr/bin:/bin")
+    .env("HOME", home.path())
+    .env("XDG_RUNTIME_DIR", run.path())
+    .env(NO_BUS_CHILD, "1")
+    .stdin(std::process::Stdio::null())
+    .stdout(out)
+    .stderr(err);
+    for (name, value) in extra {
+        cmd.env(name, value);
+    }
+    let mut child = cmd.spawn().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break Some(status);
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            break None;
+        }
+        thread::sleep(Duration::from_millis(20));
+    };
+    let text = std::fs::read_to_string(log.path()).unwrap();
+    assert!(
+        status.is_some(),
+        "the child did not end within 60 s: {text}"
+    );
+    assert!(status.unwrap().success(), "{text}");
+    assert!(text.contains("1 passed"), "{text}");
+    true
+}
+
+/// The probe in an environment with no session bus: the keyutils store, at once.
+fn assert_no_bus_opens_keyutils_at_once() {
+    let start = Instant::now();
+    let store = open();
+    let took = start.elapsed();
+    assert!(
+        matches!(
+            store.kind(),
+            StoreKind::SessionKeyring | StoreKind::RunKeyring
+        ),
+        "{:?}",
+        store.kind()
+    );
+    assert!(took < Duration::from_secs(2), "{took:?}");
+}
+
+#[test]
+fn no_session_bus_opens_keyutils_at_once() {
+    if in_no_bus_env("no_session_bus_opens_keyutils_at_once", &[]) {
+        return;
+    }
+    assert_no_bus_opens_keyutils_at_once();
+}
+
+#[test]
+fn a_dead_bus_address_opens_keyutils_at_once() {
+    let gone = tempfile::tempdir().unwrap();
+    let address = format!("unix:path={}/bus", gone.path().display());
+    if in_no_bus_env(
+        "a_dead_bus_address_opens_keyutils_at_once",
+        &[("DBUS_SESSION_BUS_ADDRESS", std::ffi::OsStr::new(&address))],
+    ) {
+        return;
+    }
+    assert_no_bus_opens_keyutils_at_once();
+}
+
 // ---------------------------------------------------------------------------------------------
 // Secret Service worker (scripted service)
 

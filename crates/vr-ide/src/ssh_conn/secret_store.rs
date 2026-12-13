@@ -7,8 +7,9 @@
 //!   [`ACTIVATION_TIMEOUT`] plus a call margin, or [`UNLOCK_TIMEOUT`] plus that margin when the
 //!   keyring may show an unlock prompt. A locked keyring whose prompt is dismissed or runs out is
 //!   [`StoreError::Locked`], never [`StoreError::Absent`].
-//! - keyutils, only when the Secret Service is absent (no owner of its bus name and no activation
-//!   within [`ACTIVATION_TIMEOUT`]): a `user` key `vr-ide:<id>:<kind>` with possessor-only
+//! - keyutils, only when the Secret Service is absent (no session bus at all, see
+//!   [`session_bus_check`], or no owner of its bus name and no activation within
+//!   [`ACTIVATION_TIMEOUT`]): a `user` key `vr-ide:<id>:<kind>` with possessor-only
 //!   permissions in the login session keyring, or in the process keyring (gone when vr-ide ends)
 //!   when the process has only the shared user-session keyring. A new session keyring is never
 //!   joined: every child (terminals, ssh) would inherit it and possess the keys.
@@ -18,6 +19,7 @@
 //! not match. Every buffer that holds a value is zeroized when dropped.
 
 use std::collections::HashMap;
+use std::ffi::OsString;
 use std::fmt;
 use std::os::unix::ffi::OsStrExt;
 use std::sync::Arc;
@@ -570,6 +572,36 @@ fn attributes(account: &str) -> HashMap<&str, &str> {
     HashMap::from([("service", SERVICE), ("account", account)])
 }
 
+/// Whether a session bus is there to connect to: a non-empty `DBUS_SESSION_BUS_ADDRESS`, or a
+/// socket owned by `uid` at `$XDG_RUNTIME_DIR/bus` (the lookup the D-Bus client makes before
+/// it falls back to libdbus's built-in default). Without either, the answer is
+/// [`SsError::Unavailable`] and the client is never called: its default would autolaunch a bus
+/// (an error without `DISPLAY`, an unbounded `dbus-launch` with it). A `setuid` process is
+/// always [`SsError::Unavailable`]: libdbus ignores its environment and uses only that default.
+pub(crate) fn session_bus_check(
+    getenv: impl Fn(&str) -> Option<OsString>,
+    uid: u32,
+    setuid: bool,
+) -> Result<(), SsError> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+
+    if setuid {
+        return Err(SsError::Unavailable);
+    }
+    if getenv("DBUS_SESSION_BUS_ADDRESS").is_some_and(|a| !a.is_empty()) {
+        return Ok(());
+    }
+    let user_bus = getenv("XDG_RUNTIME_DIR")
+        .filter(|dir| !dir.is_empty())
+        .and_then(|dir| std::fs::symlink_metadata(std::path::Path::new(&dir).join("bus")).ok())
+        .is_some_and(|meta| meta.uid() == uid && meta.file_type().is_socket());
+    if user_bus {
+        Ok(())
+    } else {
+        Err(SsError::Unavailable)
+    }
+}
+
 /// An item's label and attributes.
 #[cfg(test)]
 pub(crate) type ItemDetails = (String, HashMap<String, String>);
@@ -631,6 +663,9 @@ impl DbusService {
 impl Service for DbusService {
     fn connect(&mut self) -> Result<(), SsError> {
         self.close();
+        use rustix::process::{getegid, geteuid, getgid, getuid};
+        let setuid = getuid() != geteuid() || getgid() != getegid();
+        session_bus_check(|name| std::env::var_os(name), getuid().as_raw(), setuid)?;
         let start = Instant::now();
         loop {
             let left = ACTIVATION_TIMEOUT.saturating_sub(start.elapsed());
