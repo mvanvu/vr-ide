@@ -43,9 +43,7 @@ fn g_host_with(alias: Option<&str>, port: u16) -> GHost {
 }
 
 fn private_dir() -> tempfile::TempDir {
-    let dir = tempfile::tempdir().unwrap();
-    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
-    dir
+    crate::tmp_tests::short_dir(".tmp")
 }
 
 /// The test process's own parent: an in-process client passes the ppid check for it.

@@ -126,6 +126,8 @@ mod terminal_right_tests;
 mod terminal_tab_drag_tests;
 #[cfg(test)]
 mod terminal_tests;
+#[cfg(test)]
+mod tmp_tests;
 #[cfg(all(test, feature = "window"))]
 mod window_frontend_tests;
 #[cfg(test)]

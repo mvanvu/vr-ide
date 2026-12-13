@@ -357,7 +357,7 @@ impl World {
     }
 
     fn with(secrets: Secrets) -> World {
-        let dir = tempfile::Builder::new().prefix("ff-").tempdir().unwrap();
+        let dir = crate::tmp_tests::short_dir("ff-");
         let base = dir.path().canonicalize().unwrap();
         let state = base.join("state");
         let folder = base.join("project-a");

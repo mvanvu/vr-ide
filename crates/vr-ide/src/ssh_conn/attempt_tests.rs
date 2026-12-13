@@ -297,7 +297,7 @@ impl World {
 
     fn with(entries: Vec<SavedConnection>) -> World {
         let mut app = crate::app_tests::empty_app();
-        let state = tempfile::Builder::new().prefix("a-").tempdir().unwrap();
+        let state = crate::tmp_tests::short_dir("a-");
         app.state_dir = Some(state.path().to_path_buf());
         let rig = Rig::new();
         let store = Arc::new(MemoryStore::new(StoreKind::SecretService));
@@ -645,7 +645,10 @@ fn each_askpass_channel_has_its_own_token() {
             .map(|(_, v)| v.clone())
             .unwrap()
     };
-    let (d1, d2) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (d1, d2) = (
+        crate::tmp_tests::short_dir(".tmp"),
+        crate::tmp_tests::short_dir(".tmp"),
+    );
     let a = AskpassQuestions::start(d1.path()).unwrap();
     let b = AskpassQuestions::start(d2.path()).unwrap();
     assert_eq!(token(&a).len(), token(&b).len());
@@ -683,7 +686,7 @@ fn the_master_is_registered_with_its_pid_entry_and_ssh_s_names() {
 #[test]
 fn askpass_questions_classify_against_the_registered_entry_and_names() {
     use std::io::Write;
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::tmp_tests::short_dir(".tmp");
     let mut q = AskpassQuestions::start(dir.path()).unwrap();
     // The test process's parent stands in for the master: an in-process client is its child.
     let parent = rustix::process::getppid().map_or(0, |p| p.as_raw_nonzero().get());
@@ -979,7 +982,7 @@ fn the_masters_own_unknown_prompt_is_not_a_jump_hosts() {
 #[test]
 fn askpass_questions_report_a_prompt_from_below_the_masters_child_as_a_jump_hosts() {
     use std::io::{Read, Write};
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::tmp_tests::short_dir(".tmp");
     let mut q = AskpassQuestions::start(dir.path()).unwrap();
     // The test process's grandparent stands in for the master: an in-process client is then
     // below the master's child, as a ProxyJump ssh's askpass child is.
@@ -1990,7 +1993,7 @@ fn drain(rx: &Receiver<Msg>) -> Vec<String> {
 #[test]
 fn one_ssh_g_per_connect_through_the_real_backend() {
     use std::os::unix::fs::{PermissionsExt, symlink};
-    let root = tempfile::Builder::new().prefix("g-").tempdir().unwrap();
+    let root = crate::tmp_tests::short_dir("g-");
     let (bin, state) = (root.path().join("bin"), root.path().join("state"));
     for d in [&bin, &state] {
         std::fs::create_dir(d).unwrap();
@@ -2049,7 +2052,7 @@ fn write_executable(path: &Path, contents: &str) {
 #[test]
 fn stop_during_the_real_login_reports_stopped() {
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-    let root = tempfile::Builder::new().prefix("s-").tempdir().unwrap();
+    let root = crate::tmp_tests::short_dir("s-");
     let (bin, state) = (root.path().join("bin"), root.path().join("state"));
     for d in [&bin, &state] {
         std::fs::create_dir(d).unwrap();

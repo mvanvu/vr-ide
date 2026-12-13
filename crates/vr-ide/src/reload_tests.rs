@@ -748,10 +748,7 @@ fn reload_restart_goes_through_the_launcher() {
 
 #[test]
 fn reload_finish_drops_the_app_before_the_launcher_and_names_the_way_back() {
-    let dir = tempfile::Builder::new()
-        .prefix("rl1")
-        .tempdir_in("/tmp")
-        .unwrap();
+    let dir = crate::tmp_tests::short_dir("rl1");
     let base = dir.path().canonicalize().unwrap();
     let repo = base.join("repo");
     std::fs::create_dir_all(repo.join(".tool/workspace")).unwrap();
@@ -1372,7 +1369,7 @@ mod ssh_guards {
     /// start does, each connected on fakes (no ssh runs).
     fn window_up(n: u8) -> Window {
         let mut app = crate::app_tests::empty_app();
-        let state = tempfile::Builder::new().prefix("rl-").tempdir().unwrap();
+        let state = crate::tmp_tests::short_dir("rl-");
         app.state_dir = Some(state.path().to_path_buf());
         let rig = Arc::new(Rig {
             state: state.path().to_path_buf(),

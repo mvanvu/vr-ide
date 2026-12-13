@@ -425,7 +425,7 @@ struct World {
 impl World {
     fn new(entries: Vec<SavedConnection>) -> World {
         let mut app = crate::app_tests::empty_app();
-        let state = tempfile::Builder::new().prefix("l-").tempdir().unwrap();
+        let state = crate::tmp_tests::short_dir("l-");
         app.state_dir = Some(state.path().to_path_buf());
         let rig = Arc::new(Rig {
             log: Log::default(),

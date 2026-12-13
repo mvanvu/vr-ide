@@ -555,7 +555,7 @@ impl World {
     /// [`World::new`] whose `web-prod` signs in with `auth` (a key: `id_example` in the test
     /// folder).
     fn signing_in(auth: AuthChoice) -> World {
-        let dir = tempfile::Builder::new().prefix("fe-").tempdir().unwrap();
+        let dir = crate::tmp_tests::short_dir("fe-");
         let base = dir.path().canonicalize().unwrap();
         let state = base.join("state");
         let folder = base.join("project-a");
