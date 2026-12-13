@@ -404,8 +404,8 @@ pub(crate) fn host(app: &App, place: crate::places::PlaceId) -> String {
 
 /// The host list for `typed`: `#n` alone is the n-th recent remote workspace (or says there is
 /// none with that number); otherwise a typed valid target first (or the "not a valid target"
-/// row when it names no listed host), then recent remote workspaces, then the hosts of the ssh
-/// config, each filtered by the typed text. With nothing to list: the empty-state row.
+/// row when it names no listed host), then recent remote workspaces, then the given config
+/// hosts, each filtered by the typed text. With nothing to list: the empty-state row.
 pub fn host_rows(app: &App, config_hosts: &[String], typed: &str) -> Vec<HostRow> {
     let typed = typed.trim();
     let needle = typed.to_lowercase();
@@ -653,12 +653,11 @@ fn open_login(
     let extras = vr_term::SpawnExtras {
         env_remove,
         hosts_programs: true,
-        ..Default::default()
     };
     let env = vec![(std::ffi::OsString::from("PATH"), path_env)];
     match terminal::spawn_link_login(app, &output, &program, args, cwd, extras, env) {
         Ok(term) => {
-            terminal::push_tab(app, term, program, output, None, true);
+            terminal::push_tab(app, term, program, output, true);
             if let Some(tab) = app.terminal.tabs.last_mut() {
                 tab.connect_login = Some(label);
             }

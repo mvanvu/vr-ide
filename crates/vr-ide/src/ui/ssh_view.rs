@@ -1,10 +1,7 @@
-//! A terminal tab in full screen: any tab on f11 (Track F, AC-F1) and a logged-in SSH session
-//! (FR-25, AC-S3). The tab's grid covers the whole window, drawn by the terminal panel's own
+//! A terminal tab in full screen: any tab on f11 (Track F, AC-F1). The tab's grid covers the whole window, drawn by the terminal panel's own
 //! grid renderer (so it has the panel's colours), and vr-ide draws one status row below it.
 //!
 //! The PTY is sized to the window minus that row, so nothing the program prints can reach it.
-//! For an SSH session its text comes from the validated target only (SEC-S12): it is the one
-//! part of the screen the remote side cannot imitate.
 
 use ratatui::Frame;
 use ratatui::buffer::Buffer;
@@ -17,8 +14,8 @@ use crate::app::App;
 use crate::commands::terminal as term;
 use crate::theme::Theme;
 
-/// The session's grid on every row but the last; the status row there. No other part of the
-/// IDE is laid out, so the mouse reaches only the session.
+/// The tab's grid on every row but the last; the status row there. No other part of the
+/// IDE is laid out, so the mouse reaches only the tab.
 pub fn layout(area: Rect) -> AppLayout {
     let rows = area.height.saturating_sub(1);
     AppLayout {
@@ -54,8 +51,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App, theme: &Theme) {
     render_status(frame.buffer_mut(), layout.status, app, theme);
 }
 
-/// ` SSH  <target>` for an SSH session, ` TERM  <title>` for any other tab, and on the right
-/// the key that leaves full screen (`f11 exit`).
+/// ` TERM  <title>`, and on the right the key that leaves full screen (`f11 exit`).
 fn render_status(buf: &mut Buffer, area: Rect, app: &App, theme: &Theme) {
     if area.width == 0 || area.height == 0 {
         return;
@@ -63,16 +59,11 @@ fn render_status(buf: &mut Buffer, area: Rect, app: &App, theme: &Theme) {
     let width = usize::from(area.width);
     buf.set_style(area, theme.status);
     let tab = app.terminal.active_tab();
-    let session = tab.and_then(|t| t.ssh.as_ref());
-    let badge = if session.is_some() { " SSH " } else { " TERM " };
+    let badge = " TERM ";
     buf.set_stringn(area.x, area.y, badge, width, theme.mode_term);
     let used = Span::raw(badge).width().min(width);
     let room = width - used;
-    let target = match (session, tab) {
-        (Some(s), _) => s.target.to_string(),
-        (None, Some(t)) => t.title().to_string(),
-        (None, None) => String::new(),
-    };
+    let target = tab.map(|t| t.title()).unwrap_or_default();
     // The way out outranks a long title: the title is cut first.
     let hint = format!(
         " {} ",

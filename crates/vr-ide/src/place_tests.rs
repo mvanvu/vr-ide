@@ -310,32 +310,6 @@ fn place_remote_window_refuses_local_only_commands_with_the_notice() {
         "{}",
         notices(&app)
     );
-    // S10a3: a plain ssh tab runs `ssh` on this machine in a LOCAL folder, so it is offered
-    // whatever place is active (the list opens; nothing starts before a line is chosen).
-    let tabs = app.terminal.tabs.len();
-    app.run_command("ssh.connect", CmdArgs::None);
-    assert!(app.ran.iter().any(|n| n == "ssh.connect"));
-    assert_eq!(app.terminal.tabs.len(), tabs);
-    assert!(
-        !notices(&app).contains("SSH tab"),
-        "not refused: {}",
-        notices(&app)
-    );
-}
-
-/// S10a3: the plain ssh rows are `Any` (they were the old remote window's AC-R19 rule).
-#[test]
-fn place_plain_ssh_runs_from_every_place() {
-    use crate::place_table::{COMMANDS, SLASH, Where};
-    let row = |table: &[(&str, Where)], name: &str| {
-        table
-            .iter()
-            .find(|(n, _)| *n == name)
-            .map(|(_, w)| *w)
-            .expect("a row")
-    };
-    assert_eq!(row(COMMANDS, "ssh.connect"), Where::Any);
-    assert_eq!(row(SLASH, "ssh"), Where::Any);
 }
 
 #[test]
@@ -377,9 +351,6 @@ fn place_remote_window_refuses_local_only_slash_commands() {
     assert!(app.palette.is_none(), "the notice replaces the window");
     assert_eq!(app.docs.len(), docs, "settings.toml is not opened");
     assert!(notices(&app).contains(&refused("Editing settings.toml")));
-
-    // (`/ssh` is `Any` since S10a3: `place_plain_ssh_runs_from_every_place`; it is not typed
-    // here, where it would start ssh.)
 }
 
 #[test]

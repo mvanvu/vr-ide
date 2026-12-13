@@ -242,7 +242,7 @@ pub struct App {
     /// the folder, D-WS2-12).
     pub(crate) explorer_space_pending: bool,
     /// Keys, pastes and mouse presses handled so far: tells whether the user did anything
-    /// between two moments (an SSH session whose probe answers late takes the keys only if not).
+    /// between two moments.
     pub(crate) input_count: u64,
     /// Syntax highlighting of the open documents (M4).
     pub syntax: crate::syntax::Syntax,
@@ -262,8 +262,6 @@ pub struct App {
     pub state_dir: Option<PathBuf>,
     /// The integrated terminal panel (M5); no terminal runs until the user opens one (AC-1).
     pub terminal: commands::terminal::TerminalPanel,
-    /// SSH sessions (FR-25): the recent targets and the session being started.
-    pub ssh: commands::ssh::SshState,
     /// Branch and missing mark of each root for the welcome screen (W-2), read with the
     /// monitor's samples and when the roots change, never while drawing.
     pub root_info: Vec<RootInfo>,
@@ -410,7 +408,6 @@ impl App {
             config_dir: None,
             state_dir: None,
             terminal,
-            ssh: Default::default(),
             root_info: Vec::new(),
             root_files: Default::default(),
             welcome_hits: Vec::new(),
@@ -484,7 +481,6 @@ impl App {
         warnings.extend(w);
         app.recent_files = list;
         app.recent_files_file = Some(files);
-        app.ssh = commands::ssh::SshState::load(&state);
         // Read only: a recent remote row connects when the user picks it (SEC-R17, D36 Q3).
         app.remote_ui.load(&state);
         app.state_dir = Some(state);
@@ -1425,7 +1421,7 @@ impl App {
         // Disk Cleanup: the view's pass results and the low free space notice (after the
         // monitor's sample, which that notice reads).
         commands::cleanup::poll(self);
-        // Terminal full screen (f11, SSH) draws no notice row (D325). The row shows the front notice, so a timed
+        // Terminal full screen (f11) draws no notice row (D325). The row shows the front notice, so a timed
         // notice at place k keeps k+1 whole TTLs: once the IDE layout is back, each one is in
         // front for at least a TTL before it goes.
         if commands::terminal::full_screen(self) {

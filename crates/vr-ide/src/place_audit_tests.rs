@@ -91,7 +91,7 @@ const LOCAL_STATE: &[&str] = &[
     "config_reload.rs",
     "recovery.rs",
     // IDE reload (D116): vr-ide's own binary and reload file, and the `/proc` entries of
-    // local terminals only (a server or SSH tab returns before any is read).
+    // local terminals only (a server or login tab returns before any is read).
     "reload.rs",
     "session.rs",
     "theme.rs",
@@ -179,7 +179,6 @@ const MARKED: &[(&str, &str, usize)] = &[
     // to its own recent list and helper (`Workspace::on`).
     ("app_workspace.rs", "local", 7),
     ("app_workspace.rs", "own-place", 2),
-    ("commands/completion.rs", "guarded", 1),
     // S10a2: per-section watches of an SSH place (its own section's folders); S13a: the two
     // `Tree::new` lines (no I/O; listings go through the place's file system).
     ("commands/explorer.rs", "guarded", 11),
@@ -200,7 +199,6 @@ const MARKED: &[(&str, &str, usize)] = &[
     ("commands/slash.rs", "local-state", 3),
     // S13b: a place's folder as the base, rename root and relative path of its own files.
     ("commands/slash.rs", "own-place", 3),
-    ("commands/ssh.rs", "guarded", 1),
     ("commands/terminal.rs", "guarded", 2),
     // The new local shell's folder is a `LocalPath` (S5, SEC-S6).
     ("commands/terminal.rs", "local", 2),
@@ -216,8 +214,8 @@ const MARKED: &[(&str, &str, usize)] = &[
     // that git shows for an SSH place; S13c: the folders of a place's own git.
     ("git.rs", "own-place", 6),
     // L1 (D-WS2-4): a clicked path is checked on this disk only for a pane whose program runs
-    // here (a server session or an ssh tab returns before), and `/proc` gives the foreground
-    // program's folder and this machine's name.
+    // here (a server session returns before), and `/proc` gives the foreground program's
+    // folder and this machine's name.
     ("links.rs", "local", 7),
     // The system opener's program is started on this machine.
     ("links.rs", "local-state", 1),
@@ -1172,7 +1170,7 @@ fn place_audit_classifies_test_and_local_state_files() {
     assert!(is_test_file("ssh/tests.rs"));
     assert!(is_test_file("ui/tests/preview.rs"));
     assert!(!is_test_file("app.rs"));
-    assert!(is_local_state("ssh/config.rs"));
+    assert!(is_local_state("ssh/remote_recent.rs"));
     assert!(is_local_state("theme/ansi.rs"));
     assert!(is_local_state("cleanup/mod.rs"));
     assert!(!is_local_state("commands/terminal.rs"));

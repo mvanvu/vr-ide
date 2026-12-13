@@ -903,7 +903,7 @@ fn remote_connect_host_rows_empty_state() {
     let (app, _d) = app_with(&fake);
     let rows = remote::host_rows(&app, &[], "");
     assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0].hint, "no hosts in ~/.ssh/config; type user@host");
+    assert_eq!(rows[0].hint, "no recent remote workspaces; type user@host");
     assert_eq!(rows[0].pick, HostPick::None);
 }
 

@@ -254,7 +254,7 @@ fn capture_commands(app: &App) -> (Vec<TerminalCommand>, usize) {
 /// What a terminal runs in its foreground, as a reload sees it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Foreground {
-    /// The tab's own shell (or nothing: an exited, SSH or server tab).
+    /// The tab's own shell (or nothing: an exited, login or server tab).
     Idle,
     /// A command that is run again: one process, on the terminal, read in full.
     Recorded(TerminalCommand),
@@ -268,7 +268,7 @@ pub fn foreground_command(tab: &TermTab) -> Foreground {
     // Only a program of this machine is read and run again: a tab on any SSH place has a
     // server pid.
     let local = tab.place().is_local();
-    if !local || tab.ssh.is_some() || tab.connect_login.is_some() || !tab.running() {
+    if !local || tab.connect_login.is_some() || !tab.running() {
         return Foreground::Idle;
     }
     let (Some(shell), Some(pgid)) = (tab.pid(), tab.foreground_pgid()) else {
@@ -398,10 +398,10 @@ pub fn command_line(c: &TerminalCommand, shell_dir: &Path) -> Option<String> {
             return None;
         }
         line.push_str("cd -- ");
-        line.push_str(&crate::ssh::args::quote(c.cwd.to_str()?));
+        line.push_str(&shell_quote(c.cwd.to_str()?));
         line.push_str(" && ");
     }
-    let words: Vec<String> = c.argv.iter().map(|a| crate::ssh::args::quote(a)).collect();
+    let words: Vec<String> = c.argv.iter().map(|a| shell_quote(a)).collect();
     line.push_str(&words.join(" "));
     line.push('\r');
     Some(line)
@@ -486,12 +486,27 @@ pub fn restart(plan: &Plan, mode: Mode, launcher: &mut dyn Launcher) -> io::Resu
     }
 }
 
+/// A word as it would be typed into a shell to mean itself: bare when it holds only safe
+/// characters, else in single quotes.
+fn shell_quote(word: &str) -> String {
+    let safe = !word.is_empty()
+        && word.chars().all(|c| {
+            c.is_alphanumeric()
+                || matches!(c, '-' | '_' | '.' | '/' | '@' | ':' | ',' | '=' | '+' | '%')
+        });
+    if safe {
+        word.to_string()
+    } else {
+        format!("'{}'", word.replace('\'', "'\\''"))
+    }
+}
+
 /// The command line that starts the reload by hand, quoted for a shell.
 pub fn recovery_command(plan: &Plan, mode: Mode) -> String {
     let cmd = command(plan, mode);
     std::iter::once(cmd.get_program())
         .chain(cmd.get_args())
-        .map(|a| crate::ssh::args::quote(&a.to_string_lossy()))
+        .map(|a| shell_quote(&a.to_string_lossy()))
         .collect::<Vec<_>>()
         .join(" ")
 }

@@ -205,8 +205,8 @@ fn every_command_runs_without_a_folder() {
 #[test]
 fn every_slash_command_runs_without_a_folder() {
     for c in SLASH_COMMANDS {
-        // Commands that would end the test process or wait on a real network.
-        if matches!(c.name, "q" | "q!" | "ssh") {
+        // Commands that would end the test process.
+        if matches!(c.name, "q" | "q!") {
             continue;
         }
         let sample = match c.arg {

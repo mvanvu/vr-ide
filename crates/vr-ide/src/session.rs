@@ -13,7 +13,7 @@
 //! - Kept: workspace roots, file tabs (cursor, scroll, read/edit mode), the active tab, the
 //!   explorer's expanded folders, the terminal panel's layout and each terminal's folder. A table
 //!   this version does not know is ignored. Never kept: buffer text, terminal input,
-//!   commands, ssh lines or anything secret; a restore starts each terminal as a fresh shell
+//!   commands or anything secret; a restore starts each terminal as a fresh shell
 //!   and runs nothing else.
 //! - An IDE reload (D116, `crate::reload`) hands the same snapshot to the vr-ide it starts in a
 //!   one-shot file of its own (`reload/<pid>.toml`, written like this one, removed once restored),
@@ -1229,7 +1229,7 @@ fn ssh_sections(app: &App) -> Vec<SshSection> {
 }
 
 /// The terminal tabs the session keeps, in order (their places in
-/// [`TerminalLayout::folders`]). SSH sessions are not reopened (nothing is replayed). A server
+/// [`TerminalLayout::folders`]). Terminal programs are not reopened (nothing is replayed). A server
 /// PTY's folder is a server path and its pid a server pid: neither is read nor kept (R24,
 /// SEC-R9). An SSH workspace connect's login runs in vr-ide's state folder and belongs to that
 /// connect only.
@@ -1238,7 +1238,7 @@ pub(crate) fn kept_terminals(app: &App) -> Vec<usize> {
         .tabs
         .iter()
         .enumerate()
-        .filter(|(_, t)| t.ssh.is_none() && !t.is_remote() && t.connect_login.is_none())
+        .filter(|(_, t)| !t.is_remote() && t.connect_login.is_none())
         .map(|(i, _)| i)
         .take(MAX_TERMINALS)
         .collect()

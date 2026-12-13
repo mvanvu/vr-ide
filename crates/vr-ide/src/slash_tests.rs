@@ -94,7 +94,6 @@ fn registry_has_the_phase_1_commands_once() {
         "config",
         "keymap",
         "keys",
-        "ssh",
         // R28d.
         "remote",
         // FT-FORGET.

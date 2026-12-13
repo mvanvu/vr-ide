@@ -123,8 +123,6 @@ pub struct TermTab {
     output: Arc<AtomicBool>,
     fake_status: TermStatus,
     fake_title: String,
-    /// The SSH session this tab runs instead of a shell (FR-25).
-    pub ssh: Option<super::ssh::Session>,
     /// The folder the shell was started in (a restored session reopens an exited one there).
     pub cwd: Option<PathBuf>,
     /// The place the program runs on (plan ssh-ws §1): LOCAL, or an SSH place whose server
@@ -156,7 +154,6 @@ impl TermTab {
             output: Arc::default(),
             fake_status: status,
             fake_title: title.to_string(),
-            ssh: None,
             cwd: None,
             place: PlaceId::LOCAL,
             role: TermRole::Plain,
@@ -201,14 +198,11 @@ impl TermTab {
         self.term.as_ref().and_then(Terminal::pid)
     }
 
-    /// See [`Terminal::shell_in_foreground`]; false for a fake tab and for an SSH session:
-    /// what is typed there goes to the remote side, so it never counts as an idle local shell.
+    /// See [`Terminal::shell_in_foreground`]; false for a fake tab.
     pub fn shell_in_foreground(&self) -> bool {
-        self.ssh.is_none()
-            && self
-                .term
-                .as_ref()
-                .is_some_and(Terminal::shell_in_foreground)
+        self.term
+            .as_ref()
+            .is_some_and(Terminal::shell_in_foreground)
     }
 
     /// Name of the program holding the terminal's foreground (`/proc/<pgid>/comm`); `None` for a
@@ -310,15 +304,11 @@ impl TermTab {
             .join("\n")
     }
 
-    /// The tab's label text: `ssh <target>` for an SSH session (built from the validated target,
-    /// never from what the remote side sends, SEC-S12); else the program's title (OSC 0/2)
+    /// The tab's label text: the program's title (OSC 0/2)
     /// with control and direction-changing characters made visible, else the shell's name.
     pub fn title(&self) -> String {
         if let Some(label) = self.connect_login.as_ref().or(self.main_label.as_ref()) {
             return label.clone();
-        }
-        if let Some(session) = &self.ssh {
-            return format!("ssh {}", session.target);
         }
         if self.term.is_none() {
             return self.fake_title.clone();
@@ -346,12 +336,6 @@ impl TermTab {
     /// Bytes queued for the program and not yet read by it.
     pub fn pending_input(&self) -> usize {
         self.term.as_ref().map_or(0, Terminal::pending_input)
-    }
-
-    /// Writes to this tab whether or not it is the active one (tests).
-    #[cfg(test)]
-    pub(crate) fn type_bytes(&self, bytes: &[u8]) -> Result<(), TermError> {
-        self.write(bytes)
     }
 
     /// The PTY's grid and cell size in pixels, as last given (`None` for a fake tab).
@@ -385,11 +369,6 @@ impl TermTab {
     /// Ends the program and waits for it (quit); `None` for a fake tab.
     pub(crate) fn into_terminal(self) -> Option<Terminal> {
         self.term
-    }
-
-    /// See [`Terminal::marker_seen`]; false for a fake tab.
-    pub(crate) fn marker_seen(&self) -> bool {
-        self.term.as_ref().is_some_and(Terminal::marker_seen)
     }
 }
 
@@ -436,12 +415,9 @@ pub struct TerminalPanel {
     /// Extra environment for new terminals (tests).
     pub env: Vec<(OsString, OsString)>,
     pub scrollback: usize,
-    /// The active tab takes the whole window: chosen with f11 for any tab (Track F), or given
-    /// by an SSH login (FR-25); see [`full_screen`] for when that is drawn.
+    /// The active tab takes the whole window (f11, Track F); see [`full_screen`] for when that
+    /// is drawn.
     pub full: bool,
-    /// The full screen was given by an SSH login or a click on a logged-in SSH tab (FR-25): it
-    /// lasts only while the active tab is that live session. f11 full screen lasts for any tab.
-    full_ssh: bool,
     /// Whether the panel was shown, and what had the keys, before f11 gave the active tab the
     /// window: f11 again gives that layout back.
     full_from: Option<(bool, Focus)>,
@@ -453,9 +429,6 @@ pub struct TerminalPanel {
     resizing: bool,
     /// The tab of terminal `i` is being dragged along the bar to a new place (FR-19).
     tab_drag: Option<usize>,
-    /// Cell (column, row) of the press on a logged-in SSH tab: its release there, with no move
-    /// in between, gives the session the window (a drag reorders it instead).
-    full_on_release: Option<(u16, u16)>,
     /// "Quit anyway" was chosen; the next quit does not ask about terminals
     /// again (one shot).
     quit_confirmed: bool,
@@ -483,14 +456,12 @@ impl TerminalPanel {
             env: Vec::new(),
             scrollback,
             full: false,
-            full_ssh: false,
             full_from: None,
             selection: None,
             selecting: false,
             captured: false,
             resizing: false,
             tab_drag: None,
-            full_on_release: None,
             quit_confirmed: false,
             wake: Arc::default(),
         }
@@ -499,11 +470,6 @@ impl TerminalPanel {
     /// A terminal had something new since the last call.
     pub fn take_wake(&self) -> bool {
         self.wake.swap(false, Ordering::AcqRel)
-    }
-
-    /// The flag a background job sets to have the event loop look at the panel again.
-    pub(crate) fn wake_handle(&self) -> Arc<AtomicBool> {
-        self.wake.clone()
     }
 
     pub fn active_tab(&self) -> Option<&TermTab> {
@@ -522,16 +488,7 @@ impl TerminalPanel {
     /// Leaves full screen, whichever way it came.
     fn end_full(&mut self) {
         self.full = false;
-        self.full_ssh = false;
         self.full_from = None;
-    }
-
-    /// Another tab becomes active: an SSH login's full screen belonged to that session and
-    /// ends (FR-25); f11 full screen shows the new active tab full (AC-F3).
-    fn end_ssh_full(&mut self) {
-        if self.full_ssh {
-            self.end_full();
-        }
     }
 }
 
@@ -722,7 +679,6 @@ pub(crate) fn take_tab(app: &mut App, i: usize) -> Option<TermTab> {
     let tab = p.tabs.remove(i);
     // f11 full screen goes on with the tab that becomes active (AC-F3); the last tab's close
     // ends it below (hide).
-    p.end_ssh_full();
     p.selection = None;
     p.captured = false;
     p.tab_drag = None;
@@ -976,7 +932,6 @@ fn step(app: &mut App, forward: bool) {
     } else {
         (p.active + n - 1) % n
     };
-    p.end_ssh_full();
     p.selection = None;
     // A release now would reach another program.
     p.captured = false;
@@ -1006,7 +961,7 @@ fn add_local_tab(app: &mut App, cwd: &LocalPath) -> bool {
     let output = Arc::new(AtomicBool::new(false));
     match spawn(app, &output, cwd) {
         Ok((term, shell)) => {
-            push_tab(app, term, shell, output, None, true);
+            push_tab(app, term, shell, output, true);
             if let Some(t) = app.terminal.tabs.last_mut() {
                 t.cwd = Some(cwd.as_path().to_path_buf());
             }
@@ -1025,7 +980,7 @@ fn add_server_tab(app: &mut App, place: PlaceId, dir: Option<At>) -> bool {
     let output = Arc::new(AtomicBool::new(false));
     match spawn_remote(app, place, &output, dir.as_ref()) {
         Ok((term, shell, dir)) => {
-            push_tab(app, term, shell, output, None, true);
+            push_tab(app, term, shell, output, true);
             if let Some(t) = app.terminal.tabs.last_mut() {
                 t.cwd = dir;
                 t.place = place;
@@ -1066,7 +1021,6 @@ pub(crate) fn push_tab(
     term: Terminal,
     shell: PathBuf,
     output: Arc<AtomicBool>,
-    ssh: Option<super::ssh::Session>,
     activate: bool,
 ) {
     let p = &mut app.terminal;
@@ -1078,7 +1032,6 @@ pub(crate) fn push_tab(
         output,
         fake_status: TermStatus::Running,
         fake_title: String::new(),
-        ssh,
         cwd: None,
         place: PlaceId::LOCAL,
         role: TermRole::Plain,
@@ -1090,7 +1043,6 @@ pub(crate) fn push_tab(
         return;
     }
     p.active = p.tabs.len() - 1;
-    p.end_ssh_full();
     p.selection = None;
     p.captured = false;
 }
@@ -1202,21 +1154,6 @@ pub(crate) fn spawn_program(
 ) -> Result<Terminal, TermError> {
     let size = spawn_size(app);
     spawn_sized(app, output, program, args, cwd, extras, Vec::new(), size)
-}
-
-/// [`spawn_program`] with variables set after the terminal's own (they win over the user's
-/// `terminal_env`): the ssh session's cleaned `PATH`.
-pub(crate) fn spawn_program_env(
-    app: &App,
-    output: &Arc<AtomicBool>,
-    program: &Path,
-    args: Vec<OsString>,
-    cwd: &Path,
-    extras: SpawnExtras,
-    env: Vec<(OsString, OsString)>,
-) -> Result<Terminal, TermError> {
-    let size = spawn_size(app);
-    spawn_sized(app, output, program, args, cwd, extras, env, size)
 }
 
 /// [`spawn_program`] at `(cols, rows)` with `env` added after the terminal environment.
@@ -1394,7 +1331,7 @@ fn spawn_size(app: &App) -> (u16, u16) {
 /// scrolled-back view where it is (AC-F2): only a key, a paste or a scroll to the bottom returns
 /// to it. True when the panel must be redrawn.
 pub fn refresh(app: &mut App) -> bool {
-    let mut changed = super::ssh::poll(app);
+    let mut changed = false;
     let p = &mut app.terminal;
     for (i, tab) in p.tabs.iter_mut().enumerate() {
         if !tab.output.swap(false, Ordering::AcqRel) {
@@ -1443,30 +1380,16 @@ pub fn snapshot_active(app: &mut App) {
     }
 }
 
-/// The active tab is an SSH session that logged in and still runs.
-fn active_session_live(app: &App) -> bool {
-    app.terminal
-        .active_tab()
-        .is_some_and(|t| t.ssh.as_ref().is_some_and(|s| s.logged_in) && t.running())
-}
-
-/// Full screen still applies to the active tab: any tab for f11 (Track F); for an SSH login's
-/// full screen (FR-25) only while that tab is a logged-in session that still runs.
-fn full_applies(app: &App) -> bool {
-    has_focus(app) && (!app.terminal.full_ssh || active_session_live(app))
-}
-
-/// The active tab is drawn full screen (FR-25, AC-S3, AC-F1): it was chosen for it, the
-/// terminal is where keys go, and no dialog needs the screen (a quit or close question must
-/// be seen, SEC-S17).
+/// The active tab is drawn full screen (AC-F1): it was chosen for it, the terminal is where keys
+/// go, and no dialog needs the screen (a quit or close question must be seen, SEC-S17).
 pub fn full_screen(app: &App) -> bool {
-    app.terminal.full && app.dialog.is_none() && full_applies(app)
+    app.terminal.full && app.dialog.is_none() && has_focus(app)
 }
 
-/// Ends full screen for good once an SSH login's session ended or something else took the
+/// Ends full screen for good once something else took the
 /// keys (a dialog only suspends it). Called before keys are routed and before each frame.
 pub fn sync_full(app: &mut App) {
-    if app.terminal.full && !full_applies(app) {
+    if app.terminal.full && !has_focus(app) {
         app.terminal.end_full();
     }
 }
@@ -1478,22 +1401,6 @@ fn reset_view(p: &mut TerminalPanel) {
     p.captured = false;
     p.resizing = false;
     p.tab_drag = None;
-}
-
-/// Gives the active tab the whole window when it is a logged-in SSH session (FR-25); a no-op
-/// for every other tab. f11 full screen already on stays f11's (it outlives the session).
-pub(crate) fn enter_full(app: &mut App) {
-    if !active_session_live(app) {
-        return;
-    }
-    let p = &mut app.terminal;
-    if !p.full {
-        p.full_ssh = true;
-        p.full_from = None;
-    }
-    p.full = true;
-    reset_view(p);
-    app.dirty = true;
 }
 
 /// f11 (`terminal.full_screen`, AC-F1..F4): the active terminal tab, whatever runs in it,
@@ -1517,15 +1424,13 @@ fn toggle_full(app: &mut App, _: CmdArgs) -> CmdResult {
     reveal(app);
     let p = &mut app.terminal;
     p.full = true;
-    p.full_ssh = false;
     p.full_from = Some(from);
     reset_view(p);
     app.dirty = true;
     Ok(())
 }
 
-/// f11 in full screen: the IDE layout of before full screen. An SSH login's full screen had
-/// none: the panel stays shown with the keys.
+/// f11 in full screen: the IDE layout of before full screen.
 fn leave_full(app: &mut App) {
     let from = app.terminal.full_from;
     let p = &mut app.terminal;
@@ -1540,29 +1445,9 @@ fn leave_full(app: &mut App) {
     }
 }
 
-/// Shows the panel with the keys on terminal `i` (an SSH session chosen from the list).
-pub(crate) fn select_tab(app: &mut App, i: usize) {
-    if i >= app.terminal.tabs.len() {
-        return;
-    }
-    let p = &mut app.terminal;
-    p.active = i;
-    p.end_ssh_full();
-    p.selection = None;
-    p.captured = false;
-    reveal(app);
-}
-
 /// Shows the panel with the keys on its active terminal.
 pub(crate) fn reveal_panel(app: &mut App) {
     reveal(app);
-}
-
-/// Shows the panel but leaves the keys where they are.
-pub(crate) fn show_panel(app: &mut App) {
-    let focus = app.focus;
-    reveal(app);
-    app.focus = focus;
 }
 
 /// The terminal has the keys: focused, shown, no dialog or palette over it.
@@ -1656,10 +1541,6 @@ pub fn handle_key(app: &mut App, key: &KeyEvent) -> bool {
                 if crate::remote::waits_for_login(app, place) {
                     crate::remote::reopen_login(app, place);
                 }
-            } else if tab.ssh.is_some() {
-                // A plain ssh tab is a LOCAL program (`ssh` on this machine): it reconnects
-                // from every place.
-                super::ssh::reconnect(app, app.terminal.active);
             } else {
                 restart(app);
             }
@@ -1902,33 +1783,21 @@ pub fn handle_mouse(app: &mut App, ev: &MouseEvent) -> bool {
     if app.terminal.tab_drag.is_some() {
         match ev.kind {
             MK::Drag(MB::Left) => {
-                // Any move off the pressed cell, or a move of the tab, makes it a drag.
-                if app.terminal.full_on_release != Some((ev.column, ev.row)) {
-                    app.terminal.full_on_release = None;
-                }
-                if drag_tab_to(app, ev.column) {
-                    app.terminal.full_on_release = None;
-                }
+                drag_tab_to(app, ev.column);
                 return true;
             }
             MK::Up(MB::Left) => {
                 app.terminal.tab_drag = None;
-                // A click, not a drag: the session takes the window after the release, so no
-                // part of the click reaches the program.
-                if app.terminal.full_on_release.take() == Some((ev.column, ev.row)) {
-                    enter_full(app);
-                }
                 return true;
             }
             // The release was let go where vr-ide could not see it.
             MK::Down(_) => {
                 app.terminal.tab_drag = None;
-                app.terminal.full_on_release = None;
             }
             _ => {}
         }
     }
-    // A full-screen session has no tab bar row: the grid starts at the top.
+    // A full-screen tab has no tab bar row: the grid starts at the top.
     let full = full_screen(app);
     let bar = u16::from(!full);
     let grid_area = Rect::new(
@@ -1987,10 +1856,6 @@ pub fn handle_mouse(app: &mut App, ev: &MouseEvent) -> bool {
                     app.terminal.captured = false;
                     app.terminal.tab_drag = Some(i);
                     app.focus = Focus::Terminal;
-                    // Clicking a logged-in session's tab gives it the whole window again, on
-                    // the release: entering on the press would end a drag of the tab (FR-19).
-                    app.terminal.full_on_release =
-                        active_session_live(app).then_some((ev.column, ev.row));
                 }
                 // At the bottom the tab bar is the top edge; on the right the separator is.
                 None if app.layout.terminal_sep.width == 0 => app.terminal.resizing = true,
@@ -2141,20 +2006,20 @@ fn bar_hit(app: &App, x: u16) -> Option<BarHit> {
 /// when it already is that tab, which carries it past tabs hidden behind `+N`. Mirrored on the
 /// left: on the first drawn tab's leading cells (its space and number) or left of the panel, it
 /// moves one place toward the front, past tabs hidden before it (only a bar that draws the
-/// active tab alone has hidden tabs before its first drawn one). Returns whether it moved.
-fn drag_tab_to(app: &mut App, column: u16) -> bool {
+/// active tab alone has hidden tabs before its first drawn one).
+fn drag_tab_to(app: &mut App, column: u16) {
     let Some(cur) = app.terminal.tab_drag else {
-        return false;
+        return;
     };
     let n = app.terminal.tabs.len();
     if cur >= n {
         app.terminal.tab_drag = None;
-        return false;
+        return;
     }
     let area = app.layout.terminal;
     let bar = crate::ui::terminal_view::tab_bar(app, area.width);
     let (Some(me), Some(last)) = (bar.tabs.iter().find(|t| t.index == cur), bar.tabs.last()) else {
-        return false;
+        return;
     };
     // Left of the panel (the separator, the editor) counts as its first column.
     let x = column.saturating_sub(area.x);
@@ -2177,7 +2042,7 @@ fn drag_tab_to(app: &mut App, column: u16) -> bool {
             })
     };
     let Some(to) = to else {
-        return false;
+        return;
     };
     let p = &mut app.terminal;
     let tab = p.tabs.remove(cur);
@@ -2185,7 +2050,6 @@ fn drag_tab_to(app: &mut App, column: u16) -> bool {
     p.active = to;
     p.tab_drag = Some(to);
     app.dirty = true;
-    true
 }
 
 /// Dragging the edge: at the bottom the panel reaches from the mouse row to its bottom; on the

@@ -1,6 +1,6 @@
 //! Terminal full screen on f11 (phase 4 Track F, AC-F1..F4): any terminal tab takes the whole
 //! window with one status row, f11 again gives the previous layout back; tab switches, closing
-//! the last tab, window resizes and the no-terminal case. The FR-25 path (`ssh_view`) draws it.
+//! the last tab, window resizes and the no-terminal case. `ui::ssh_view` draws it.
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use vr_config::{Context, KeyChord};

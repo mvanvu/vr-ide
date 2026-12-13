@@ -78,7 +78,7 @@ const ALLOWED_PROGRAMS: &[&str] = &["ssh", "curl"];
 /// F2).
 const OWN_STATE: &[&str] = &[
     // The recent remote rows a remote window keeps (ssh/remote_recent.rs), and the lock every
-    // change of them holds (ssh/recent.rs `with_lock`); its temp file is renamed away before
+    // change of them holds (ssh/remote_recent.rs `with_lock`); its temp file is renamed away before
     // any snapshot.
     "remote-recent",
     "remote-recent.lock",
@@ -740,15 +740,6 @@ impl Machine {
     /// an allowed ssh or curl started there would be a server folder taken as local).
     fn local_server_folder(&self, cwd: &Path) -> bool {
         cwd.starts_with(&self.real) && !self.own_real.iter().any(|o| cwd.starts_with(o))
-    }
-
-    /// [`Layout::Home`]: `line`, started in `cwd`, is a plain ssh tab of LOCAL in the local home.
-    /// With no LOCAL folder its base is the home (`commands::ssh::active_base`, AC-3), which
-    /// this layout makes the server folder's path too, so the two cannot be told apart here.
-    /// The [`Layout::Plain`] sweeps keep the check: there a server folder taken as the base is
-    /// not the home.
-    fn home_ssh(&self, cwd: &Path, line: &str) -> bool {
-        self.layout == Layout::Home && cwd == self.real && program_name(line) == "ssh"
     }
 
     /// Programs the helper started, as `(folder, program and arguments)`: those found through
@@ -1540,7 +1531,7 @@ impl<'a> Sweep<'a> {
                     "{label}: started a local program: {line} (in {})",
                     cwd.display()
                 ));
-            } else if self.m.local_server_folder(cwd) && !self.m.home_ssh(cwd, line) {
+            } else if self.m.local_server_folder(cwd) {
                 wrong.push(format!(
                     "{label}: started {line} in the server folder's local path {}",
                     cwd.display()
@@ -1574,7 +1565,7 @@ impl<'a> Sweep<'a> {
             }
             if !ALLOWED_PROGRAMS.contains(&program_name(&argv)) {
                 wrong.push(format!("{label}: a local child process: pid {pid}: {argv}"));
-            } else if self.m.local_server_folder(&cwd) && !self.m.home_ssh(&cwd, &argv) {
+            } else if self.m.local_server_folder(&cwd) {
                 wrong.push(format!(
                     "{label}: a local child process in the server folder's local path {}: pid \
                      {pid}: {argv}",
@@ -3768,15 +3759,15 @@ fn remote_guard_alarms_catch_local_writes_spawns_and_children() {
         has(&overlap, "local file of vr-ide's own folder changed"),
         "{overlap:?}"
     );
-    // The local home is the server folder's path here: LOCAL's plain ssh tab runs in it and
-    // passes ([`Machine::home_ssh`]); ssh in a folder beneath it, and curl in it, are reported.
+    // The local home is the server folder's path here: a program started in it, or in a folder
+    // beneath it, is reported.
     let home = sweep.step("ssh in the home", None, &|_| {
         run_in(&m.decoy, "ssh", &["-V"]);
         run_in(&m.decoy.join("src"), "ssh", &["-G", "x"]);
         run_in(&m.decoy, "curl", &["-V"]);
     });
-    assert!(!has(&home, "started ssh -V"), "{home:?}");
     for want in [
+        "started ssh -V in the server folder's local path",
         "started ssh -G x in the server folder's local path",
         "started curl -V in the server folder's local path",
     ] {

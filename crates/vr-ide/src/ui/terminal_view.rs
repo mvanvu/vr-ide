@@ -384,7 +384,7 @@ pub(crate) fn render_grid(
 
 /// Draws `tab`'s grid (the panel background alone without a tab) with `selection` and the
 /// scrollback indicator; returns where the program's cursor is when it is shown. The terminal
-/// panel and the SSH full screen both draw through it. `hover` underlines the
+/// panel and the full-screen view both draw through it. `hover` underlines the
 /// ctrl+hovered link of that pane, under the indicator and any banner drawn after.
 pub(crate) fn render_cells(
     buf: &mut Buffer,
@@ -496,7 +496,7 @@ pub fn render_status(buf: &mut Buffer, area: Rect, app: &App, theme: &Theme) {
 /// Style of one terminal cell: ANSI 0-15 and the default colours through the theme (FR-26:
 /// default-coloured cells take `terminal_fg` / `terminal_bg` in every theme, `dark` and `light`
 /// included), 256-colour values as they are, true-colour values at the depth of vr-ide's own
-/// terminal. Every terminal view (the panel, the SSH full screen) draws through this.
+/// terminal. Every terminal view (the panel, the full-screen view) draws through this.
 pub fn theme_cell_style(cell: &Cell, theme: &Theme, depth: ColorDepth) -> Style {
     style_with(
         cell,

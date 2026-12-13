@@ -34,14 +34,11 @@ pub enum ArgKind {
     Language,
     /// A setting name, then its value.
     Setting,
-    /// Optional: an ssh argument line, the words that would follow `ssh ` in a terminal; the
-    /// list shows open sessions, recently used lines and the aliases of the ssh config.
-    Ssh,
     /// Optional: an ssh target to open as an SSH workspace, or `#n` for a recent remote
-    /// workspace; the list shows those and the hosts of the ssh config (R28, AC-R1).
+    /// workspace; the list shows those (R28, AC-R1).
     Remote,
-    /// Optional: a saved ssh target to forget; the list shows every target the recent lists
-    /// save, once (FT-FORGET).
+    /// Optional: a saved ssh target to forget; the list shows every target the recent list
+    /// saves, once (FT-FORGET).
     RemoteForget,
 }
 
@@ -66,7 +63,6 @@ impl ArgKind {
                 | ArgKind::Recent
                 | ArgKind::RecentFile
                 | ArgKind::Language
-                | ArgKind::Ssh
                 | ArgKind::Remote
                 | ArgKind::RemoteForget
         )
@@ -249,13 +245,6 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
         ArgKind::Text,
         "Type the command and Enter into the terminal (opens one)",
         run,
-    ),
-    cmd(
-        "ssh",
-        "[ssh args]",
-        ArgKind::Ssh,
-        "Open an SSH session, args as after ssh (none: list hosts)",
-        ssh,
     ),
     cmd(
         "remote",
@@ -494,14 +483,11 @@ pub enum Submit {
 /// Enter: a complete command runs; a partial name takes the highlighted command (run when it
 /// needs no argument); an empty choice takes the highlighted value.
 pub fn submit(lang: crate::i18n::Lang, input: &str, rows: &[Row], selected: usize) -> Submit {
-    // A listed choice with nothing typed yet ("/ws recent "): the highlighted value. The ssh
-    // list always runs its highlighted row: what was typed is its first row when it is a target.
+    // A listed choice with nothing typed yet ("/ws recent "): the highlighted value. The
+    // remote lists always run their highlighted row: what was typed is its first row when it is
+    // a target.
     if let Some((c, typed)) = in_argument(input)
-        && (typed.is_empty()
-            || matches!(
-                c.arg,
-                ArgKind::Ssh | ArgKind::Remote | ArgKind::RemoteForget
-            ))
+        && (typed.is_empty() || matches!(c.arg, ArgKind::Remote | ArgKind::RemoteForget))
         && c.arg.picks_from_list()
         && let Some(row) = rows.get(selected)
         && let Ok((listed, arg)) = parse(lang, &row.fill)
@@ -509,18 +495,6 @@ pub fn submit(lang: crate::i18n::Lang, input: &str, rows: &[Row], selected: usiz
         // A listed word naming another command (`/remote forget`) goes in the input: Enter on
         // it never runs what was typed as the first command's argument.
         if listed.name != c.name {
-            return Submit::Fill(row.fill.clone());
-        }
-        // A listed ssh line that makes ssh run a local program is put in the input to be
-        // read first; Enter on it then runs it (SEC-5).
-        if !arg.is_empty()
-            && c.arg == ArgKind::Ssh
-            && arg != typed.trim()
-            && crate::ssh::args::split(&arg, None)
-                .ok()
-                .and_then(|w| crate::ssh::args::local_command_word(&w))
-                .is_some()
-        {
             return Submit::Fill(row.fill.clone());
         }
         if !arg.is_empty() {
@@ -602,14 +576,7 @@ fn candidates(app: &App, c: &SlashCommand, arg: &str) -> Vec<(String, String)> {
             )
             .collect(),
         ArgKind::Setting => setting_candidates(app, arg),
-        ArgKind::Ssh => {
-            let held = app.palette.as_ref().and_then(|p| p.ssh_hosts.as_deref());
-            super::ssh::rows(app, arg, held.unwrap_or_default())
-        }
-        ArgKind::Remote => {
-            let held = app.palette.as_ref().and_then(|p| p.ssh_hosts.as_deref());
-            super::remote::rows(app, arg, held.unwrap_or_default())
-        }
+        ArgKind::Remote => super::remote::rows(app, arg, &[]),
         ArgKind::RemoteForget => super::remote::forget_rows(app, arg),
     }
 }
@@ -928,28 +895,10 @@ fn split_path_arg<'a>(app: &App, place: PlaceId, arg: &'a str) -> (&'a str, &'a 
 /// Reads the folder a path argument in `input` completes from, unless the window already
 /// holds that folder's listing. Called before the rows are built.
 pub fn prepare(app: &mut App, input: &str) {
-    // An edited line is a typed line: the folder of the listed line it came from is dropped.
-    if let Some(p) = &mut app.palette
-        && p.ssh_listed.as_ref().is_some_and(|(t, _)| t != input)
-    {
-        p.ssh_listed = None;
-    }
     let Some((c, arg)) = in_argument(input) else {
         return;
     };
-    // The ssh config is read once per window, not per key (and `ssh -G` never, SEC-S4).
-    if matches!(c.arg, ArgKind::Ssh | ArgKind::Remote) {
-        if app.palette.as_ref().is_some_and(|p| p.ssh_hosts.is_none()) {
-            let hosts = app
-                .ssh
-                .home
-                .as_deref()
-                .map(crate::ssh::config::hosts)
-                .unwrap_or_default();
-            if let Some(p) = &mut app.palette {
-                p.ssh_hosts = Some(hosts);
-            }
-        }
+    if c.arg == ArgKind::Remote {
         return;
     }
     if !matches!(c.arg, ArgKind::Path { .. }) {
@@ -1030,16 +979,6 @@ pub(crate) fn set_input(app: &mut App, text: &str) {
     palette::refilter(app);
 }
 
-/// A listed ssh line put in the input keeps the folder it brings until the input is edited
-/// (SEC-4, SEC-5).
-pub(crate) fn remember_listed(app: &mut App, input: &str, picked: Option<(String, PathBuf)>) {
-    if let (Some((line, base)), Some(p)) = (picked, &mut app.palette)
-        && input.strip_prefix(super::ssh::SLASH) == Some(line.as_str())
-    {
-        p.ssh_listed = Some((input.to_string(), base));
-    }
-}
-
 /// Enter in slash mode: runs the command after closing the window; a refused input or a
 /// command that fails leaves the window open with the text and the message under it.
 pub fn enter(app: &mut App) {
@@ -1047,7 +986,6 @@ pub fn enter(app: &mut App) {
         return;
     };
     prepare(app, &text);
-    let picked = super::ssh::picked(app);
     match submit(app.lang(), &text, &rows(app, &text), selected) {
         Submit::Run(c, arg) => {
             palette::close(app);
@@ -1056,18 +994,13 @@ pub fn enter(app: &mut App) {
                 app.dirty = true;
                 return;
             }
-            app.ssh.picked = picked.clone().filter(|_| c.arg == ArgKind::Ssh);
-            let ran = (c.run)(app, &arg);
-            app.ssh.picked = None;
-            if let Err(e) = ran {
+            if let Err(e) = (c.run)(app, &arg) {
                 reopen(app, &text, e);
-                remember_listed(app, &text, picked);
             }
             app.dirty = true;
         }
         Submit::Fill(fill) => {
             set_input(app, &fill);
-            remember_listed(app, &fill, picked);
         }
         Submit::Error(e) => show_error(app, e),
     }
@@ -1144,16 +1077,6 @@ fn reload_file(app: &mut App, _: &str) -> Result<(), String> {
 fn reload_ide(app: &mut App, _: &str) -> Result<(), String> {
     app.run_command("ide.reload", CmdArgs::None);
     Ok(())
-}
-
-/// `/ssh [ssh args]`: no argument shows the list.
-fn ssh(app: &mut App, arg: &str) -> Result<(), String> {
-    if arg.is_empty() {
-        palette::open(app);
-        set_input(app, super::ssh::SLASH);
-        return Ok(());
-    }
-    super::ssh::connect(app, arg)
 }
 
 fn remote(app: &mut App, arg: &str) -> Result<(), String> {

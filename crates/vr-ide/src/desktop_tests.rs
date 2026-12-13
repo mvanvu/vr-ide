@@ -268,6 +268,25 @@ fn icon_is_self_contained_svg() {
     assert!(!svg.contains("href") && !svg.contains("<text"));
 }
 
+/// Writes an executable script that can be started at once. Written in this process, its
+/// write descriptor is inherited by every child another test thread forks until that child
+/// execs, and starting the script in that window fails with ETXTBSY. `install` copies it from a
+/// plain file in its own process instead, so this process never holds the script open for
+/// writing.
+fn write_executable(path: &Path, contents: &str) {
+    let src = path.with_extension("src");
+    fs::write(&src, contents).unwrap();
+    let st = Command::new("install")
+        .arg("-m")
+        .arg("0755")
+        .arg(&src)
+        .arg(path)
+        .status()
+        .unwrap();
+    assert!(st.success(), "install {}", path.display());
+    fs::remove_file(&src).unwrap();
+}
+
 /// A `.` (relative) PATH entry never supplies the program: the resolved absolute path is run.
 #[test]
 fn update_desktop_database_runs_the_resolved_absolute_path() {
@@ -275,7 +294,7 @@ fn update_desktop_database_runs_the_resolved_absolute_path() {
     let bin = tmp.path().join("bin");
     std::fs::create_dir(&bin).unwrap();
     let mark = tmp.path().join("ran");
-    crate::ssh_tests::write_executable(
+    write_executable(
         &bin.join("update-desktop-database"),
         &format!("#!/bin/sh\necho \"$0\" > {}\n", mark.display()),
     );

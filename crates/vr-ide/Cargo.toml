@@ -78,7 +78,7 @@ recommends = "git, openssh-client, fonts-dejavu-core, xdg-utils"
 extended-description = """\
 A lightweight, non-modal IDE written in Rust: a tabbed editor next to a file \
 explorer, find and replace, project search, a command palette, an integrated \
-terminal, Git, SSH sessions and remote workspaces. It opens its own window on \
+terminal, Git and SSH remote workspaces. It opens its own window on \
 X11 or Wayland and runs in the terminal otherwise (vr-ide --tui).
 .
 The package adds an apt source for the project's signed release repository, \

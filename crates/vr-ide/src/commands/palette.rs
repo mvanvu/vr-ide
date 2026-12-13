@@ -65,16 +65,11 @@ pub struct Palette {
     /// Slash commands: the folder path completion read last (read again only for another
     /// folder; dropped with the window).
     pub dir_cache: Option<super::slash::DirListing>,
-    /// The `ssh` list: the aliases of the ssh config, read once per window (FR-25).
-    pub ssh_hosts: Option<Vec<String>>,
     /// Tab completion in progress (D6): the common part shown, or the candidate list open.
     pub completion: Option<super::completion::Completion>,
     /// The highlight was moved with the arrows, page keys or the wheel since the list was
     /// last built: Tab takes the highlighted row.
     pub moved: bool,
-    /// The `ssh` list: the input text put there from a listed session or recent line, with the
-    /// folder that line runs in; forgotten at the first edit (SEC-4, SEC-5).
-    pub ssh_listed: Option<(String, std::path::PathBuf)>,
     /// Files mode: list only the files under this folder (the explorer's Go to File in Folder).
     pub files_folder: Option<std::path::PathBuf>,
 }
@@ -83,13 +78,12 @@ pub struct Palette {
 const PALETTE_HIDDEN: &[&str] = &[
     "terminal.new",
     "terminal.close",
-    // The SSH commands run from `ctrl+f1`, `/remote`, `/ssh`, the welcome screen and the
+    // The SSH commands run from `ctrl+f1`, `/remote`, the welcome screen and the
     // explorer's SSH sections (header x, Enter, the section menu), not from the palette.
     "remote.connect",
     "remote.disconnect",
     "remote.retry",
     "remote.forget",
-    "ssh.connect",
 ];
 
 /// Commands the palette offers: every registered one except itself, the placeholders of later
@@ -121,10 +115,8 @@ pub fn open(app: &mut App) {
         prev_focus,
         error: None,
         dir_cache: None,
-        ssh_hosts: None,
         completion: None,
         moved: false,
-        ssh_listed: None,
         files_folder: None,
     });
     app.modal_since = Some(app.now());
@@ -338,10 +330,6 @@ pub fn handle_key(app: &mut App, key: &KeyEvent) -> bool {
             };
             if p.input.text() != before {
                 p.error = None;
-                // `ssh` and a space is the ssh list (AC-S1): the same window as `/ssh `.
-                if p.mode == PaletteMode::Commands && p.input.text() == "ssh " {
-                    p.input.set(super::ssh::SLASH);
-                }
                 refilter(app);
             }
         }

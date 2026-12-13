@@ -114,8 +114,6 @@ mod slash2_tests;
 #[cfg(test)]
 mod slash_tests;
 #[cfg(test)]
-mod ssh_tests;
-#[cfg(test)]
 mod syntax_tests;
 #[cfg(test)]
 mod terminal_full_tests;

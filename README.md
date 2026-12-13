@@ -36,8 +36,7 @@ Contents: [Requirements](#requirements) · [Install](#install) · [Quick start](
   URL, an OSC 8 link or `path:line` ([Terminal](#terminal), [Links](#links-in-terminal-tabs)).
 - **SSH places:** one window with LOCAL and several servers, each with its own link; files,
   explorer, search and terminal follow the active place; copy between places is refused; local-only
-  features are locked in an SSH place; recent servers; Forget SSH Target ([SSH sessions](#ssh-sessions),
-  [Remote workspace over SSH](#remote-workspace-over-ssh)).
+  features are locked in an SSH place; recent servers; Forget SSH Target ([Remote workspace over SSH](#remote-workspace-over-ssh)).
 - **Git:** gutter marks, branch with `↑n ↓n`, inline blame and a blame column, also in SSH places
   ([Git](#git)).
 - **Welcome screen:** the Vietnamese solar/lunar almanac card with a bordered month grid, CPU, RAM
@@ -422,8 +421,7 @@ a different byte). The complete list, with command names, is in
 Commands without a default key can be run from the palette (`F1`).
 Typing `/` in the palette runs slash commands (`/run`, `/ws add`, `/theme`, `/help`, ...);
 the list is in [docs/commands.md](docs/commands.md).
-`tab` completes there: command names, paths (`/ws add`, `/ws open`, `/run` file arguments, the
-files of `/ssh -i`) and `/ssh` hosts; a second `tab` lists the candidates, `tab` /
+`tab` completes there: command names, paths (`/ws add`, `/ws open`, `/run` file arguments); a second `tab` lists the candidates, `tab` /
 `shift+tab` step through them, `enter` takes one and `esc` closes only the list.
 
 ### Files and tabs
@@ -704,80 +702,6 @@ of a `ctrl+click` on a link reaches the program, also when the program asked for
 - A terminal on an SSH place, or one running `ssh`, `mosh`, `docker` or `kubectl`, opens
   URLs only, never a path on this machine.
 
-### SSH sessions
-
-vr-ide opens SSH sessions with your system `ssh` (OpenSSH), so your `~/.ssh/config`, keys, agent
-and known hosts apply as they do in a terminal.
-
-- Open the command window (`F1`) and type `ssh` and a space (or `/ssh `; SSH: Connect to Host is not
-  listed in the palette). The list shows the open sessions first, then recently used lines, then the `Host` names
-  of `~/.ssh/config` and the files it includes (patterns such as `*` are left out). Type what you
-  would type after `ssh ` in a terminal: `/ssh -i credentials/id_example root@app.example.vn`,
-  `/ssh -p 2222 user@host`, `/ssh -J jump host`. The first row is what you typed; under the list
-  the window shows `runs: ssh …`, the exact command with relative paths shown resolved. Enter
-  starts the highlighted row.
-- The line is split like a shell splits it, but no shell runs it: `'…'` keeps everything,
-  `"…"` keeps everything but `\"`, `\\`, `` \` `` and `\$`, `\` keeps the next character, and
-  `~` / `~/…` at the start of a word is your home folder. `$VAR`, backticks, `*`, `;`, `|` and
-  redirections are ordinary characters. A line with an unclosed quote, a trailing `\`, a control
-  character, more than 4 KiB or 128 words, an option ssh does not know or no valid destination is
-  refused (the notice never repeats what you typed) and nothing is run. An old `user@host:port`
-  still works and means `-p port user@host`.
-- ssh runs on this machine, whichever place is active, in the local workspace folder of the active
-  local file (else the first local folder, else your home folder; a file or folder of an SSH
-  place never picks it), so relative paths
-  such as `-i credentials/key`, `-F config` or `-o IdentityFile=…` resolve as in a terminal
-  opened there; if that folder is gone nothing is started. ssh is found on the absolute entries
-  of `PATH` only, and the session gets a `PATH` without empty or relative entries.
-- The session starts in a new tab of the terminal panel, titled `ssh <destination>` (the host
-  word ssh connects to, found with ssh's own option rules). Host-key questions, passwords and
-  passphrases are asked by ssh and answered there. vr-ide does not read, store or log what you
-  type into a terminal.
-- When the login succeeded the tab takes the whole window: only the last row stays vr-ide's
-  (`SSH <destination>` and `f11 exit`). Every key goes to the session except the keys a focused
-  terminal keeps: `F11` (the IDE layout with the panel), ``ctrl+` `` (back to the editor; the session keeps running), `F1`, `ctrl+f7`,
-  `ctrl+f8`, `ctrl+f9` (these three change the panel only in the IDE layout; in full screen they
-  just say so). `shift+pageup` / `shift+pagedown` scroll back as in any terminal tab. Notices
-  raised meanwhile wait for the IDE layout (the last row counts them) and are shown when it is
-  back.
-- To return to a session: click its tab in the terminal panel (dragging the tab moves it along
-  the bar instead), or choose it in the ssh list. Several sessions can be open, one tab each (at
-  most 16).
-- When ssh ends (logout, a dropped connection, a failed login) the editor comes back and the tab
-  shows `[process exited N]`; Enter there runs the same line again in the same folder. Quitting
-  vr-ide or closing the tab of a live session asks first.
-- Recently used lines (at most 20, recorded after a successful login, or after a clean exit when
-  `ssh_fullscreen = false`) are kept with the folder they ran in, in
-  `~/.local/state/vr-ide/ssh-recent`, readable by you only (a file others can write is ignored).
-  A recent line chosen from the list (or put in the input from it and not edited) runs again in
-  that folder, and the window shows `in <folder>`; the same line typed by hand runs in the
-  workspace folder of the active file. A long row is cut in the middle so its first option
-  and its destination stay visible. Choosing a row whose line makes ssh run a local program
-  (`ProxyCommand`, `LocalCommand`, other `…Command`, `PKCS11Provider`, `SecurityKeyProvider`,
-  `-I`, bundled or not) or read a config file of its own (`-F` other than `-F none`) only puts
-  it in the input with a warning; Enter then runs it. No password or key is ever
-  stored, but a remote command you typed is part of the line.
-
-How the login is detected: vr-ide starts ssh as
-`ssh -o ControlMaster=no -o PermitLocalCommand=yes -o LocalCommand=<prints a one-time marker>
-<your words>`. ssh runs `LocalCommand` on your machine only after a successful login; the marker
-is random per start and never shown, so nothing the remote side prints can fake it. vr-ide adds
-nothing after your words and passes no other option: host-key checking and everything else stay
-as you configured them. The session stays an ordinary panel tab (a notice says why) when
-
-- your words set `LocalCommand`, `PermitLocalCommand` or connection sharing (`ControlMaster`,
-  `ControlPath`, `ControlPersist`, `-M`, `-S`, `-O`), or use `-G`, `-V`, `-Q` or `-f` (vr-ide
-  then adds none of its options, since ssh keeps the first value it is given),
-- your ssh config sets a `LocalCommand` of its own for that host (vr-ide then adds none; it asks
-  `ssh -G <your words>` in the same folder, at most 5 s),
-- ssh reuses a shared connection (`ControlMaster` / `ControlPath`; such a session runs no
-  `LocalCommand`), or
-- `ssh_fullscreen = false` is set in `settings.toml` (ssh is then started without the two
-  `LocalCommand` options).
-
-The remote side can draw anything inside the session, including something that looks like
-vr-ide. The last row (`SSH <target>`) is drawn by vr-ide and cannot be written by the session.
-
 ### Remote workspace over SSH
 
 A vr-ide window can add the folders of a remote Linux server (x86_64 or aarch64) next to its
@@ -909,7 +833,7 @@ vr-ide --tui <dir>  # --tui goes with any of the forms in Quick start
 
 | File | Purpose |
 |---|---|
-| `~/.config/vr-ide/settings.toml` | Tab width, spaces vs tabs, theme (`synthwave` by default, `dracula` also paints its own colours; `dark` and `light` share a neutral terminal palette; the terminal panel uses the theme's own background, text and selection colours), hidden/ignored files in the explorer, highlight size limit, terminal scrollback (`scrollback`), panel height, position and width (`terminal_height_percent`, `terminal_position`, `terminal_width_percent`) and whether NUL reaches terminal programs in a terminal without the kitty protocol (`terminal_pass_nul`, off), whether a logged-in SSH session takes the whole window (`ssh_fullscreen`, on), and the inline git blame of the cursor line (`git_inline_blame`, off), whether the most recently installed vr-ide runs (`prefer_newest_install`, on; see [Which vr-ide runs](#which-vr-ide-runs)), the interface language (`language`, `"en"` or `"vi"`; `/lang en` or `/lang vi` switches it at once and writes it here), and, for the window only, the font (`font_family`, `font_size`, `line_height`, see below). Built-in values: `crates/vr-config/defaults/settings.toml` |
+| `~/.config/vr-ide/settings.toml` | Tab width, spaces vs tabs, theme (`synthwave` by default, `dracula` also paints its own colours; `dark` and `light` share a neutral terminal palette; the terminal panel uses the theme's own background, text and selection colours), hidden/ignored files in the explorer, highlight size limit, terminal scrollback (`scrollback`), panel height, position and width (`terminal_height_percent`, `terminal_position`, `terminal_width_percent`) and whether NUL reaches terminal programs in a terminal without the kitty protocol (`terminal_pass_nul`, off), and the inline git blame of the cursor line (`git_inline_blame`, off), whether the most recently installed vr-ide runs (`prefer_newest_install`, on; see [Which vr-ide runs](#which-vr-ide-runs)), the interface language (`language`, `"en"` or `"vi"`; `/lang en` or `/lang vi` switches it at once and writes it here), and, for the window only, the font (`font_family`, `font_size`, `line_height`, see below). Built-in values: `crates/vr-config/defaults/settings.toml` |
 | `~/.config/vr-ide/keymap.toml` | Key overrides on top of the defaults; see [docs/keymap.md](docs/keymap.md) |
 | `~/.config/vr-ide/languages.toml` | File patterns → language for syntax highlighting; see [Syntax highlighting](#syntax-highlighting). Built-in table: `crates/vr-config/defaults/languages.toml` |
 

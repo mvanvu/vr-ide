@@ -5,7 +5,6 @@ mod alt;
 mod hyperlink;
 mod input;
 mod link;
-mod marker;
 mod snapshot;
 mod terminal;
 mod types;

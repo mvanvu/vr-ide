@@ -11,7 +11,7 @@
 //!   in the editor at that line, only when the path is an existing regular file under the
 //!   session's folder (a terminal: the workspace folders and the folder it started in) on this
 //!   machine; relative paths start in the folder of the foreground program of the terminal (the
-//!   shell, or the program it runs); a session on an SSH place, a terminal running an ssh session, or a
+//!   shell, or the program it runs); a session on an SSH place, or a
 //!   terminal whose foreground program is a remote login (`ssh`, `mosh`, ...) never opens a path
 //!   locally (AC-L3, AC-L4).
 //!
@@ -209,7 +209,7 @@ pub fn mouse(app: &mut App, pane: Pane, ev: &MouseEvent, grid: Rect) -> bool {
 /// and when it is an OSC 8 link whose target is not its text, draws " → <target>" in `label`
 /// style over the grid's bottom row (its top row when the link is on the bottom one), as VTE
 /// does: the click never opens an address the user did not see. Inside the grid, not in a
-/// status row: an SSH session's status row shows only what vr-ide validated (SEC-S12).
+/// status row: a terminal's status row shows only what vr-ide validated (SEC-S12).
 /// Called by the grid renderer before anything is drawn over the cells (the exited banner,
 /// the scrollback indicator), so every view of a terminal shows it; whether the target stayed
 /// visible is decided by [`frame_end`] once the whole frame is drawn.
@@ -453,7 +453,7 @@ fn local_of(app: &App, pane: Pane) -> Option<Local> {
     match pane {
         Pane::Terminal => {
             let tab = app.terminal.active_tab()?;
-            if tab.is_remote() || tab.ssh.is_some() {
+            if tab.is_remote() {
                 return None;
             }
             let mut roots = app.workspace.local_paths();
@@ -468,12 +468,12 @@ fn local_of(app: &App, pane: Pane) -> Option<Local> {
                     if REMOTE_PROGRAMS.contains(&name.as_str()) {
                         return None;
                     }
-                    // place: local (a program here: remote and ssh tabs returned above)
+                    // place: local (a program here: remote tabs returned above)
                     std::fs::read_link(format!("/proc/{pgid}/cwd")).ok()?
                 }
                 // The shell's folder now, as `cd` left it; the folder it started in otherwise.
                 pid => pid
-                    // place: local (a shell on this machine: remote and ssh tabs returned above)
+                    // place: local (a shell on this machine: remote tabs returned above)
                     .and_then(|pid| std::fs::read_link(format!("/proc/{pid}/cwd")).ok())
                     .or_else(|| tab.cwd.clone())
                     .or_else(|| roots.first().cloned())?,
