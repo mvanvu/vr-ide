@@ -1515,6 +1515,7 @@ fn place(app: &mut App, up: Up) {
         link: None,
         life: Some(life),
         folders: vec![folder],
+        panel_tab: false,
     };
     let refill = refill.filter(|p| {
         app.places

@@ -319,6 +319,7 @@ fn add_place(
         link: Some(h.link.clone()),
         life: Some(life),
         folders: folders.clone(),
+        panel_tab: true,
     };
     let added = match refill {
         Some(id) => app.refill_ssh(id, new, missing),
