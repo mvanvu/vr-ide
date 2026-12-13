@@ -1610,10 +1610,6 @@ fn test_dones(w: &World) -> usize {
         .count()
 }
 
-fn text(w: &World, key: &'static str) -> Option<String> {
-    Some(i18n::t(w.app.lang(), key).to_string())
-}
-
 #[test]
 fn a_test_and_a_connect_of_one_id_exclude_each_other() {
     let e = entry(AuthKind::Default);
@@ -1624,7 +1620,7 @@ fn a_test_and_a_connect_of_one_id_exclude_each_other() {
     w.connect(Started::User);
     registry::test(&mut w.app, 9, e.clone(), None);
     w.tick_at(Instant::now());
-    let in_use = text(&w, "ssh_attempt.in_use");
+    let in_use = Some(i18n::t(w.app.lang(), "ssh_attempt.in_use").to_string());
     assert_eq!(
         test_done(&w),
         Some(&Err((Fail::OtherWindow, in_use.clone())))
@@ -1638,7 +1634,7 @@ fn a_test_and_a_connect_of_one_id_exclude_each_other() {
     registry::test(&mut w.app, 9, e.clone(), None);
     w.until("test registration", |w| !w.rig.attempts().is_empty());
     registry::connect(&mut w.app, id, Started::User);
-    let testing = text(&w, "ssh_attempt.testing");
+    let testing = Some(i18n::t(w.app.lang(), "ssh_attempt.testing").to_string());
     assert_eq!(
         w.state(),
         ConnState::Failed {
@@ -1693,7 +1689,7 @@ fn a_test_refused_at_the_connection_cap_ends_with_one_result() {
     let new_form = entry(AuthKind::Default);
     registry::test(&mut w.app, 9, new_form.clone(), None);
     w.tick_at(Instant::now());
-    let too_many = text(&w, "ssh_attempt.too_many");
+    let too_many = Some(i18n::t(w.app.lang(), "ssh_attempt.too_many").to_string());
     assert_eq!(test_dones(&w), 1);
     assert_eq!(
         test_done(&w),
