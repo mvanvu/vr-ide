@@ -238,8 +238,37 @@ pub fn gutter_width(rope: &Rope) -> u16 {
     digits.max(3) + 1
 }
 
+/// Editor-strip terminal `k` in the editor area (S6-b): its grid at the area's size, the cursor
+/// while it has the keys; no links (SEC-S2-24) and no panel selection.
+fn render_terminal(frame: &mut Frame, area: Rect, app: &mut App, k: usize, theme: &Theme) {
+    use crate::commands::terminal as term;
+    let slot = term::Slot::Editor(k);
+    term::fit_slot(app, slot, area);
+    term::snapshot_slot(app, slot);
+    let close = app.key_hint("file.close");
+    let cursor = super::terminal_view::render_tab_grid(
+        frame.buffer_mut(),
+        area,
+        app.terminal.tab(slot),
+        None,
+        None,
+        &close,
+        app.lang(),
+        theme,
+    );
+    if let Some(pos) = cursor
+        && term::editor_has_keys(app)
+    {
+        frame.set_cursor_position(pos);
+    }
+}
+
 pub fn render(frame: &mut Frame, area: Rect, app: &mut App, theme: &Theme) {
     if area.width == 0 || area.height == 0 {
+        return;
+    }
+    if let Some(k) = crate::commands::terminal::shown_editor(app) {
+        render_terminal(frame, area, app, k, theme);
         return;
     }
     if app.docs.is_empty() {

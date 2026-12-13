@@ -7,7 +7,7 @@
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crossterm::cursor::SetCursorStyle;
 use crossterm::event::{
@@ -27,6 +27,7 @@ use super::dialog::DialogAction;
 use super::registry::{CmdArgs, CmdResult, CommandSpec};
 use crate::app::{App, Focus, WHEEL_LINES};
 use crate::event_loop::chord_from_key;
+use crate::ssh_conn::model::{ConnId, Placement, TermId};
 use crate::ui::dialog::{ConfirmDialog, DialogWidget};
 
 pub const COMMANDS: &[CommandSpec] = &[
@@ -119,6 +120,19 @@ pub struct TermTab {
     /// PTY it is (R24): then its pid is a server pid and its folder a server path, never looked
     /// up on the local disk. Fixed when the program starts; a restart starts it there again.
     place: PlaceId,
+    /// Unique among every terminal of the process.
+    id: TermId,
+    /// The panel's tab bar, or the editor strip as a tab of a saved connection (D1).
+    placement: Placement,
+    /// An editor-strip tab's saved connection name, its only title (SEC-S2-24).
+    name: String,
+}
+
+/// The next [`TermId`]; ids are never reused while the process runs.
+static NEXT_TERM_ID: AtomicU64 = AtomicU64::new(1);
+
+fn next_term_id() -> TermId {
+    TermId(NEXT_TERM_ID.fetch_add(1, Ordering::Relaxed))
 }
 
 impl TermTab {
@@ -134,6 +148,43 @@ impl TermTab {
             fake_title: title.to_string(),
             cwd: None,
             place: PlaceId::LOCAL,
+            id: next_term_id(),
+            placement: Placement::Panel,
+            name: String::new(),
+        }
+    }
+
+    /// A panel tab for a started program.
+    fn started(term: Terminal, shell: PathBuf, output: Arc<AtomicBool>) -> TermTab {
+        TermTab {
+            term: Some(term),
+            shell,
+            scroll: 0,
+            grid: Grid::default(),
+            output,
+            fake_status: TermStatus::Running,
+            fake_title: String::new(),
+            cwd: None,
+            place: PlaceId::LOCAL,
+            id: next_term_id(),
+            placement: Placement::Panel,
+            name: String::new(),
+        }
+    }
+
+    pub fn id(&self) -> TermId {
+        self.id
+    }
+
+    pub fn placement(&self) -> Placement {
+        self.placement
+    }
+
+    /// The saved connection of an editor-strip tab.
+    pub fn conn(&self) -> Option<ConnId> {
+        match self.placement {
+            Placement::Editor(c) => Some(c),
+            Placement::Panel => None,
         }
     }
 
@@ -152,9 +203,11 @@ impl TermTab {
         self.place
     }
 
-    /// The program runs on a server (any SSH place), not on this machine.
+    /// The program runs on a server (any SSH place), not on this machine. An editor-strip tab
+    /// is always a server PTY of its connection, whatever place it was given (SEC-S2-24): its
+    /// pid, group and folder are never looked up on this disk.
     pub fn is_remote(&self) -> bool {
-        !self.place.is_local()
+        !self.place.is_local() || matches!(self.placement, Placement::Editor(_))
     }
 
     /// Marks the program in this tab as started on `place` (tests): its pid and folder are then
@@ -277,6 +330,11 @@ impl TermTab {
     /// The tab's label text: the program's title (OSC 0/2)
     /// with control and direction-changing characters made visible, else the shell's name.
     pub fn title(&self) -> String {
+        // An editor-strip tab is named by its saved connection only, never by the remote
+        // program (SEC-S2-24).
+        if let Placement::Editor(_) = self.placement {
+            return crate::ui::safe_text::sanitize(&self.name);
+        }
         if self.term.is_none() {
             return self.fake_title.clone();
         }
@@ -345,7 +403,12 @@ impl Selection {
 
 /// State of the terminal panel.
 pub struct TerminalPanel {
+    /// The panel's own terminals: the tab bar, f8, the quit question, the session and a reload
+    /// see these only.
     pub tabs: Vec<TermTab>,
+    /// Terminals shown as editor-strip tabs, in open order (D1): owned here, never in the
+    /// panel's bar, cycle, quit count, session or reload handover.
+    pub editor: Vec<TermTab>,
     pub active: usize,
     pub visible: bool,
     /// Panel height in percent of the screen (setting `terminal_height_percent`).
@@ -369,6 +432,8 @@ pub struct TerminalPanel {
     /// Whether the panel was shown, and what had the keys, before f11 gave the active tab the
     /// window: f11 again gives that layout back.
     full_from: Option<(bool, Focus)>,
+    /// Full screen shows this editor-strip terminal (`None`: the panel's active tab).
+    full_editor: Option<TermId>,
     pub selection: Option<Selection>,
     selecting: bool,
     /// The program got a mouse press; drags and the release go to it until that release.
@@ -388,6 +453,7 @@ impl TerminalPanel {
     pub fn new(height_percent: u16, scrollback: usize) -> TerminalPanel {
         TerminalPanel {
             tabs: Vec::new(),
+            editor: Vec::new(),
             active: 0,
             visible: false,
             height_percent: height_percent.clamp(HEIGHT_MIN, HEIGHT_MAX),
@@ -405,6 +471,7 @@ impl TerminalPanel {
             scrollback,
             full: false,
             full_from: None,
+            full_editor: None,
             selection: None,
             selecting: false,
             captured: false,
@@ -413,6 +480,31 @@ impl TerminalPanel {
             quit_confirmed: false,
             wake: Arc::default(),
         }
+    }
+
+    pub fn tab(&self, slot: Slot) -> Option<&TermTab> {
+        match slot {
+            Slot::Panel(i) => self.tabs.get(i),
+            Slot::Editor(i) => self.editor.get(i),
+        }
+    }
+
+    fn tab_mut(&mut self, slot: Slot) -> Option<&mut TermTab> {
+        match slot {
+            Slot::Panel(i) => self.tabs.get_mut(i),
+            Slot::Editor(i) => self.editor.get_mut(i),
+        }
+    }
+
+    /// Where editor-strip terminal `id` is in [`TerminalPanel::editor`].
+    pub fn editor_index(&self, id: TermId) -> Option<usize> {
+        self.editor.iter().position(|t| t.id == id)
+    }
+
+    /// The editor-strip terminals of saved connection `conn`, in open order.
+    pub fn editor_ids(&self, conn: ConnId) -> Vec<TermId> {
+        let of_conn = self.editor.iter().filter(|t| t.conn() == Some(conn));
+        of_conn.map(|t| t.id).collect()
     }
 
     /// A terminal had something new since the last call.
@@ -437,6 +529,235 @@ impl TerminalPanel {
     fn end_full(&mut self) {
         self.full = false;
         self.full_from = None;
+        self.full_editor = None;
+    }
+}
+
+/// One terminal: a panel tab or an editor-strip tab, by its index in that list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Slot {
+    Panel(usize),
+    Editor(usize),
+}
+
+// ---- editor strip (D1) -----------------------------------------------------------------------
+
+/// The editor-strip terminal shown in the editor area ([`App::editor_term`]), by its index.
+pub fn shown_editor(app: &App) -> Option<usize> {
+    app.terminal.editor_index(app.editor_term?)
+}
+
+/// The terminal `focus` gives the keys to: the panel's active tab while the panel is shown,
+/// the shown editor-strip terminal while the editor has the focus.
+fn slot_for(app: &App, focus: Focus) -> Option<Slot> {
+    let p = &app.terminal;
+    match focus {
+        Focus::Terminal if p.visible && p.active < p.tabs.len() => Some(Slot::Panel(p.active)),
+        Focus::Editor => shown_editor(app).map(Slot::Editor),
+        _ => None,
+    }
+}
+
+/// The terminal that has the keys: no dialog or palette over it.
+pub fn key_slot(app: &App) -> Option<Slot> {
+    if app.dialog.is_some() || app.palette.is_some() {
+        return None;
+    }
+    slot_for(app, app.focus)
+}
+
+/// The terminal keys go to, also while the palette is open over it.
+pub fn focus_slot(app: &App) -> Option<Slot> {
+    let focus = app.palette.as_ref().map_or(app.focus, |p| p.prev_focus);
+    slot_for(app, focus)
+}
+
+/// The shown editor-strip terminal has the keys (the editor is focused on it).
+pub fn editor_has_keys(app: &App) -> bool {
+    matches!(key_slot(app), Some(Slot::Editor(_)))
+}
+
+/// Full screen shows an editor-strip terminal.
+fn full_is_editor(app: &App) -> bool {
+    app.terminal.full && app.terminal.full_editor.is_some()
+}
+
+/// The terminal whose grid the mouse and the selection work on: the full-screen one, else the
+/// panel's active tab.
+fn view_slot(app: &App) -> Slot {
+    match full_screen(app).then(|| focus_slot(app)).flatten() {
+        Some(slot) => slot,
+        None => Slot::Panel(app.terminal.active),
+    }
+}
+
+/// The editor-strip terminal at strip entry `i` (entries after the documents, D1).
+pub fn strip_terminal(app: &App, i: usize) -> Option<usize> {
+    i.checked_sub(app.docs.len())
+        .filter(|k| *k < app.terminal.editor.len())
+}
+
+/// The strip entry shown in the editor area: the editor-strip terminal, else the active
+/// document; `None` with neither.
+pub fn strip_current(app: &App) -> Option<usize> {
+    match shown_editor(app) {
+        Some(k) => Some(app.docs.len() + k),
+        None => (app.active < app.docs.len()).then_some(app.active),
+    }
+}
+
+/// Shows editor-strip terminal `k` in the editor area and gives it the keys.
+pub fn show_editor_tab(app: &mut App, k: usize) {
+    let Some(id) = app.terminal.editor.get(k).map(TermTab::id) else {
+        return;
+    };
+    if let Some(d) = app.docs.get_mut(app.active) {
+        d.buffer.break_undo_group();
+    }
+    app.editor_term = Some(id);
+    app.focus = Focus::Editor;
+    app.dirty = true;
+}
+
+/// Opens `tab` as an editor-strip terminal of saved connection `conn` on that connection's
+/// place `place`, named `name` (the saved, validated name), shown full screen with the keys
+/// (S6-a). f11 then leaves full screen and the tab keeps the keys in the strip.
+pub fn open_editor_tab(
+    app: &mut App,
+    mut tab: TermTab,
+    conn: ConnId,
+    place: PlaceId,
+    name: &str,
+) -> TermId {
+    tab.placement = Placement::Editor(conn);
+    tab.place = place;
+    tab.name = name.to_string();
+    let id = tab.id;
+    app.terminal.editor.push(tab);
+    let k = app.terminal.editor.len() - 1;
+    show_editor_tab(app, k);
+    let p = &mut app.terminal;
+    p.full = true;
+    p.full_from = Some((p.visible, Focus::Editor));
+    p.full_editor = Some(id);
+    reset_view(p);
+    id
+}
+
+/// [`open_editor_tab`] for a started program whose `Notify` came from [`notify_for`].
+pub fn open_editor_term(
+    app: &mut App,
+    conn: ConnId,
+    place: PlaceId,
+    name: &str,
+    term: Terminal,
+    shell: PathBuf,
+    output: Arc<AtomicBool>,
+) -> TermId {
+    open_editor_tab(
+        app,
+        TermTab::started(term, shell, output),
+        conn,
+        place,
+        name,
+    )
+}
+
+/// Closes terminal `id`, panel or editor strip, without asking (its process group is hung up
+/// off the UI thread). Closing the shown editor-strip terminal shows its neighbour in the
+/// strip, else the active document; full screen of the last one ends with it. False when no
+/// terminal has that id.
+pub fn close_by_id(app: &mut App, id: TermId) -> bool {
+    if let Some(i) = app.terminal.tabs.iter().position(|t| t.id == id) {
+        close_tab(app, i);
+        return true;
+    }
+    let Some(k) = app.terminal.editor_index(id) else {
+        return false;
+    };
+    let tab = app.terminal.editor.remove(k);
+    if app.editor_term == Some(id) {
+        let p = &mut app.terminal;
+        let next = p.editor.get(k.min(p.editor.len().saturating_sub(1)));
+        app.editor_term = next.map(TermTab::id);
+        // Full screen goes on with the terminal shown next (as AC-F3 in the panel).
+        if p.full_editor == Some(id) {
+            reset_view(p);
+            match app.editor_term {
+                Some(next) => p.full_editor = Some(next),
+                None => p.end_full(),
+            }
+        }
+    }
+    app.dirty = true;
+    drop_later(tab.term);
+    true
+}
+
+/// The 'x' of editor-strip terminal `k` (and ctrl+w in it): as a panel tab's 'x', asking first
+/// while a program other than the shell runs.
+pub fn close_editor_asking(app: &mut App, k: usize) {
+    ask_close(app, Slot::Editor(k));
+}
+
+/// Closes every editor-strip terminal once (a workspace switch).
+pub fn close_editor_tabs(app: &mut App) {
+    let ids: Vec<TermId> = app.terminal.editor.iter().map(TermTab::id).collect();
+    for id in ids {
+        close_by_id(app, id);
+    }
+}
+
+/// The mouse over the editor area while it shows an editor-strip terminal: a press gives it the
+/// keys, the wheel scrolls it back (arrow keys on the alternate screen, as in the panel); the
+/// document under it is never reached. False when the editor area shows a document.
+pub fn editor_mouse(app: &mut App, ev: &MouseEvent) -> bool {
+    let Some(k) = shown_editor(app) else {
+        return false;
+    };
+    match ev.kind {
+        MK::Down(_) => {
+            app.focus = Focus::Editor;
+            app.dirty = true;
+        }
+        MK::ScrollUp | MK::ScrollDown => {
+            let up = ev.kind == MK::ScrollUp;
+            let slot = Slot::Editor(k);
+            let Some(tab) = app.terminal.tab_mut(slot) else {
+                return true;
+            };
+            tab.refresh();
+            if tab.grid.modes.alt_screen {
+                if tab.running() {
+                    let key = vr_term::KeyEvent::plain(if up { T::Up } else { T::Down });
+                    let bytes = encode_key(key, tab.grid.modes).repeat(WHEEL_LINES);
+                    send_to(app, slot, &bytes);
+                }
+            } else {
+                let lines = WHEEL_LINES as isize;
+                tab.scroll_by(if up { lines } else { -lines });
+            }
+            app.dirty = true;
+        }
+        _ => {}
+    }
+    true
+}
+
+/// Gives the terminal in `slot` a grid of `area` (a no-op when equal).
+pub fn fit_slot(app: &App, slot: Slot, area: Rect) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    if let Some(t) = app.terminal.tab(slot).and_then(|t| t.term.as_ref()) {
+        fit_term(t, area.width, area.height, app.cell_px);
+    }
+}
+
+/// Snapshot of the terminal in `slot` for this frame.
+pub fn snapshot_slot(app: &mut App, slot: Slot) {
+    if let Some(tab) = app.terminal.tab_mut(slot) {
+        tab.refresh();
     }
 }
 
@@ -472,14 +793,25 @@ pub fn new_terminal(app: &mut App) {
 /// ctrl+n in a focused terminal (D330): the same as the '+'. Bound in `[terminal]` only; the
 /// palette does not list it (D291).
 fn new_cmd(app: &mut App, _: CmdArgs) -> CmdResult {
+    // An editor-strip terminal never opens a local shell (S6-d): its new tab belongs to its
+    // connection.
+    if editor_has_keys(app) {
+        return Ok(());
+    }
     new_terminal(app);
     Ok(())
 }
 
-/// ctrl+w in a focused terminal (D330): the same as the active tab's 'x', question included.
+/// ctrl+w in a focused terminal (D330): the same as that tab's 'x', question included; in an
+/// editor-strip terminal it closes that tab only.
 fn close_cmd(app: &mut App, _: CmdArgs) -> CmdResult {
-    let i = app.terminal.active;
-    close_tab_asking(app, i);
+    match key_slot(app) {
+        Some(slot @ Slot::Editor(_)) => ask_close(app, slot),
+        _ => {
+            let i = app.terminal.active;
+            close_tab_asking(app, i);
+        }
+    }
     Ok(())
 }
 
@@ -569,11 +901,17 @@ pub(crate) fn server_root(app: &App, place: PlaceId) -> Option<&crate::workspace
 /// terminal?" asks first, Cancel selected. When the foreground cannot be told on a running
 /// terminal it asks too, naming "A program"; an exited terminal closes at once.
 pub fn close_tab_asking(app: &mut App, i: usize) {
-    let Some(tab) = app.terminal.tabs.get(i) else {
+    ask_close(app, Slot::Panel(i));
+}
+
+/// [`close_tab_asking`] for the terminal in `slot`; the question carries that terminal's id.
+fn ask_close(app: &mut App, slot: Slot) {
+    let Some(tab) = app.terminal.tab(slot) else {
         return;
     };
+    let id = tab.id;
     if !tab.running() || tab.shell_in_foreground() {
-        close_tab(app, i);
+        close_by_id(app, id);
         return;
     }
     let program = tab
@@ -586,18 +924,16 @@ pub fn close_tab_asking(app: &mut App, i: usize) {
         &[app.t("terminal.close_button"), app.t("dialog.cancel")],
     );
     dialog.selected = 1;
-    let pid = tab.pid();
     app.open_dialog(
         DialogWidget::Confirm(dialog),
-        DialogAction::CloseTerminal(pid),
+        DialogAction::CloseTerminal(id),
     );
 }
 
-/// Close was chosen: the terminal asked about goes (found by pid; already gone = nothing).
-pub fn answer_close(app: &mut App, pid: Option<u32>) {
-    if let Some(i) = app.terminal.tabs.iter().position(|t| t.pid() == pid) {
-        close_tab(app, i);
-    }
+/// Close was chosen: terminal `id` goes (a server or helper PTY may have no local pid to tell
+/// it by); already gone = nothing.
+pub fn answer_close(app: &mut App, id: TermId) {
+    close_by_id(app, id);
 }
 
 /// Closes terminal `i` without asking: its process group is hung up; the last one hides the
@@ -617,13 +953,21 @@ fn take_tab(app: &mut App, i: usize) -> Option<TermTab> {
     }
     let tab = p.tabs.remove(i);
     // f11 full screen goes on with the tab that becomes active (AC-F3); the last tab's close
-    // ends it below (hide).
+    // ends it below (hide). An editor-strip terminal's full screen is not the panel's: it stays,
+    // and leaving it later finds the panel hidden.
     p.selection = None;
     p.captured = false;
     p.tab_drag = None;
     if p.tabs.is_empty() {
         p.active = 0;
+        let editor_full = p.full_editor.filter(|_| p.full);
         hide(app);
+        if let Some(id) = editor_full {
+            let p = &mut app.terminal;
+            p.full = true;
+            p.full_from = Some((false, Focus::Editor));
+            p.full_editor = Some(id);
+        }
     } else if i < p.active || p.active >= p.tabs.len() {
         p.active = p.active.saturating_sub(1).min(p.tabs.len() - 1);
     }
@@ -790,6 +1134,11 @@ fn right_now(app: &App) -> bool {
 
 /// The editor gets the keys; the panel stays (`focus.editor`, also what a click on the editor does).
 fn focus_editor(app: &mut App, _: CmdArgs) -> CmdResult {
+    // An editor-strip terminal in full screen goes back to the strip, keeping the keys.
+    if full_screen(app) && full_is_editor(app) {
+        leave_full(app);
+        return Ok(());
+    }
     // Full screen lays out no editor, which is not a covered one: leave it as ctrl+` does.
     if full_screen(app) {
         hide(app);
@@ -818,6 +1167,12 @@ fn show(app: &mut App) {
 }
 
 pub(crate) fn reveal(app: &mut App) {
+    // Full screen of an editor-strip terminal ends: the panel and its keys are shown instead.
+    if full_is_editor(app) {
+        let p = &mut app.terminal;
+        p.end_full();
+        reset_view(p);
+    }
     if !app.terminal.visible {
         // While hidden, tabs were not snapshot after a wake (their Notify stays disarmed until
         // the next snapshot): take one of each so titles and exit markers are current, which
@@ -947,17 +1302,7 @@ pub(crate) fn add_place_tab(app: &mut App, place: PlaceId, dir: Option<At>) -> b
 /// Adds a tab for a started program and makes it the active tab.
 fn push_tab(app: &mut App, term: Terminal, shell: PathBuf, output: Arc<AtomicBool>) {
     let p = &mut app.terminal;
-    p.tabs.push(TermTab {
-        term: Some(term),
-        shell,
-        scroll: 0,
-        grid: Grid::default(),
-        output,
-        fake_status: TermStatus::Running,
-        fake_title: String::new(),
-        cwd: None,
-        place: PlaceId::LOCAL,
-    });
+    p.tabs.push(TermTab::started(term, shell, output));
     p.active = p.tabs.len() - 1;
     p.selection = None;
     p.captured = false;
@@ -980,9 +1325,12 @@ pub(crate) fn replace_term(
     drop_later(old);
 }
 
-/// Enter on an exited terminal: a new shell in the same tab.
-fn restart(app: &mut App) {
-    let i = app.terminal.active;
+/// Enter on an exited terminal: a new shell in the same tab. An editor-strip terminal restarts
+/// through its own connection only, never as a local shell (S6-d): nothing here.
+fn restart(app: &mut App, slot: Slot) {
+    let Slot::Panel(i) = slot else {
+        return;
+    };
     let Some(tab) = app.terminal.tabs.get(i) else {
         return;
     };
@@ -1011,11 +1359,9 @@ fn restart(app: &mut App) {
     }
 }
 
-/// Closes the active terminal as its tab's x does ([`close_tab_asking`]): an `SSH:` tab closes
-/// its place, running or exited.
-fn close_active(app: &mut App) {
-    let i = app.terminal.active;
-    close_tab_asking(app, i);
+/// Closes the terminal in `slot` as its tab's x does ([`close_tab_asking`]).
+fn close_active(app: &mut App, slot: Slot) {
+    ask_close(app, slot);
 }
 
 /// Drops a terminal off the UI thread: vr-term's Drop waits up to a grace period for a child
@@ -1231,14 +1577,32 @@ fn spawn_size(app: &App) -> (u16, u16) {
 /// to it. True when the panel must be redrawn.
 pub fn refresh(app: &mut App) -> bool {
     let mut changed = false;
+    let view = view_slot(app);
+    let shown = shown_editor(app);
     let p = &mut app.terminal;
+    // Editor-strip terminals: the one in the editor area is snapshot by the next frame; the
+    // others are refreshed so their strip labels stay current.
+    for (k, tab) in p.editor.iter_mut().enumerate() {
+        if !tab.output.swap(false, Ordering::AcqRel) {
+            continue;
+        }
+        let viewed = view == Slot::Editor(k);
+        if viewed && !(p.selection.is_some() && tab.refresh_holds_view()) {
+            p.selection = None;
+        }
+        if shown != Some(k) {
+            tab.refresh();
+        }
+        changed = true;
+    }
     for (i, tab) in p.tabs.iter_mut().enumerate() {
         if !tab.output.swap(false, Ordering::AcqRel) {
             continue;
         }
         // A selection in a scrolled-back view stays while the view keeps its lines (AC-F2);
         // following the output, the text moves under it, so it is dropped.
-        if i == p.active && !(p.visible && p.selection.is_some() && tab.refresh_holds_view()) {
+        let viewed = view == Slot::Panel(i);
+        if viewed && !(p.visible && p.selection.is_some() && tab.refresh_holds_view()) {
             p.selection = None;
         }
         // The active tab is snapshot by the next frame; a hidden panel draws nothing, and not
@@ -1282,13 +1646,22 @@ pub fn snapshot_active(app: &mut App) {
 /// The active tab is drawn full screen (AC-F1): it was chosen for it, the terminal is where keys
 /// go, and no dialog needs the screen (a quit or close question must be seen, SEC-S17).
 pub fn full_screen(app: &App) -> bool {
-    app.terminal.full && app.dialog.is_none() && has_focus(app)
+    app.terminal.full && app.dialog.is_none() && full_keeps_focus(app)
+}
+
+/// The terminal full screen was chosen for is still where keys go: the panel's tab while the
+/// panel is focused, or that same editor-strip terminal while the editor shows it.
+fn full_keeps_focus(app: &App) -> bool {
+    match app.terminal.full_editor {
+        Some(id) => matches!(focus_slot(app), Some(Slot::Editor(_))) && app.editor_term == Some(id),
+        None => has_focus(app),
+    }
 }
 
 /// Ends full screen for good once something else took the
 /// keys (a dialog only suspends it). Called before keys are routed and before each frame.
 pub fn sync_full(app: &mut App) {
-    if app.terminal.full && !has_focus(app) {
+    if app.terminal.full && !full_keeps_focus(app) {
         app.terminal.end_full();
     }
 }
@@ -1309,6 +1682,16 @@ fn toggle_full(app: &mut App, _: CmdArgs) -> CmdResult {
     sync_full(app);
     if app.terminal.full {
         leave_full(app);
+        return Ok(());
+    }
+    // An editor-strip terminal with the keys takes the window itself; the panel stays as it is.
+    if let Some(Slot::Editor(k)) = focus_slot(app) {
+        let p = &mut app.terminal;
+        p.full = true;
+        p.full_from = Some((p.visible, Focus::Editor));
+        p.full_editor = Some(p.editor[k].id);
+        reset_view(p);
+        app.dirty = true;
         return Ok(());
     }
     if app.terminal.tabs.is_empty() {
@@ -1361,10 +1744,7 @@ pub fn has_focus(app: &App) -> bool {
 /// The cursor shape the focused terminal's program asked for; `None` when the terminal does not
 /// have the keys (the editor's own shapes apply then).
 pub fn cursor_style(app: &App) -> Option<SetCursorStyle> {
-    if !has_keys(app) {
-        return None;
-    }
-    let tab = app.terminal.active_tab()?;
+    let tab = app.terminal.tab(key_slot(app)?)?;
     Some(match tab.grid.cursor.shape {
         CursorShape::Block | CursorShape::HollowBlock => SetCursorStyle::SteadyBlock,
         CursorShape::Underline => SetCursorStyle::SteadyUnderScore,
@@ -1379,19 +1759,33 @@ pub fn cursor_style(app: &App) -> Option<SetCursorStyle> {
 /// ctrl+shift+c copies the selection, ctrl+shift+v pastes; on an exited terminal Enter restarts it and the close-file keys close
 /// it. Returns false when the terminal does not have the focus.
 pub fn handle_key(app: &mut App, key: &KeyEvent) -> bool {
-    if app.focus != Focus::Terminal || app.dialog.is_some() {
+    if app.dialog.is_some() {
         return false;
     }
-    if !app.terminal.visible || app.terminal.tabs.is_empty() {
+    if app.focus == Focus::Terminal {
+        let shown = app.terminal.visible && !app.terminal.tabs.is_empty();
+        if shown {
+            sync_full(app);
+        }
         // Keys never go to a terminal that is not shown.
-        super::search::focus_editor(app);
-        return false;
+        if !shown || covered(app) {
+            super::search::focus_editor(app);
+            // The editor area may show an editor-strip terminal: it takes the key then.
+            if shown_editor(app).is_none() {
+                return false;
+            }
+        }
     }
+    // An editor-strip terminal shown in the editor area has the keys while the editor does.
+    let slot = match app.focus {
+        Focus::Terminal => Slot::Panel(app.terminal.active),
+        Focus::Editor => match shown_editor(app) {
+            Some(k) => Slot::Editor(k),
+            None => return false,
+        },
+        _ => return false,
+    };
     sync_full(app);
-    if covered(app) {
-        super::search::focus_editor(app);
-        return false;
-    }
     let chord = chord_from_key(key, app.keyboard_enhanced);
     if let Some(cmd) = chord
         .as_ref()
@@ -1412,14 +1806,17 @@ pub fn handle_key(app: &mut App, key: &KeyEvent) -> bool {
         return true;
     }
     if chord.as_ref() == Some(&copy_chord()) {
-        copy_chord_selection(app);
+        copy_chord_selection(app, slot);
         return true;
     }
-    app.terminal.selection = None;
-    if let Some(tab) = app.terminal.active_mut() {
+    // The selection is on the grid in view; a key for another terminal leaves it.
+    if view_slot(app) == slot {
+        app.terminal.selection = None;
+    }
+    if let Some(tab) = app.terminal.tab_mut(slot) {
         tab.refresh();
     }
-    let Some(tab) = app.terminal.active_tab() else {
+    let Some(tab) = app.terminal.tab(slot) else {
         return true;
     };
     if !tab.running() {
@@ -1427,9 +1824,9 @@ pub fn handle_key(app: &mut App, key: &KeyEvent) -> bool {
             .as_ref()
             .is_some_and(|c| app.keymap.keys_for("file.close").contains(c));
         if key.code == K::Enter && key.modifiers.is_empty() {
-            restart(app);
+            restart(app, slot);
         } else if closes {
-            close_active(app);
+            close_active(app, slot);
         }
         return true;
     }
@@ -1439,7 +1836,7 @@ pub fn handle_key(app: &mut App, key: &KeyEvent) -> bool {
         let page = tab.grid.rows.saturating_sub(1).max(1);
         let lines = page as isize;
         let up = key.code == K::PageUp;
-        if let Some(tab) = app.terminal.active_mut() {
+        if let Some(tab) = app.terminal.tab_mut(slot) {
             tab.scroll_by(if up { lines } else { -lines });
         }
         return true;
@@ -1453,17 +1850,21 @@ pub fn handle_key(app: &mut App, key: &KeyEvent) -> bool {
     }
     if let Some(k) = term_key(key) {
         let bytes = encode_key(k, modes);
-        if let Some(tab) = app.terminal.active_mut() {
+        if let Some(tab) = app.terminal.tab_mut(slot) {
             tab.scroll_to_bottom();
         }
-        send(app, &bytes);
+        send_to(app, slot, &bytes);
     }
     true
 }
 
-/// Copies the selection for ctrl+shift+c; the key never reaches the program.
-fn copy_chord_selection(app: &mut App) {
-    let text = match (app.terminal.selection, app.terminal.active_tab()) {
+/// Copies the selection for ctrl+shift+c; the key never reaches the program. The selection
+/// belongs to the grid in view.
+fn copy_chord_selection(app: &mut App, slot: Slot) {
+    let tab = (view_slot(app) == slot)
+        .then(|| app.terminal.tab(slot))
+        .flatten();
+    let text = match (app.terminal.selection, tab) {
         (Some(sel), Some(tab)) if sel.anchor != sel.head => selected_text(&tab.grid, sel),
         _ => String::new(),
     };
@@ -1537,7 +1938,10 @@ pub fn legacy_toggle(app: &mut App, key: &KeyEvent) -> bool {
 
 /// Pasted text for the focused terminal, bracketed when the program enabled it.
 pub fn paste(app: &mut App, text: &str) {
-    let Some(tab) = app.terminal.active_mut() else {
+    let Some(slot) = key_slot(app) else {
+        return;
+    };
+    let Some(tab) = app.terminal.tab_mut(slot) else {
         return;
     };
     tab.refresh();
@@ -1555,8 +1959,10 @@ pub fn paste(app: &mut App, text: &str) {
         return;
     }
     // The view returns to the bottom: a selection made on a scrolled view no longer applies.
-    app.terminal.selection = None;
-    send(app, &bytes);
+    if view_slot(app) == slot {
+        app.terminal.selection = None;
+    }
+    send_to(app, slot, &bytes);
 }
 
 /// Where [`type_line`] types.
@@ -1598,9 +2004,14 @@ pub fn type_line(app: &mut App, line: &str, target: LineTarget) -> Result<(), St
     Ok(())
 }
 
-/// Writes to the active terminal; a program that stopped reading its input gets one warning.
+/// Writes to the active panel terminal.
 fn send(app: &mut App, bytes: &[u8]) {
-    let Some(tab) = app.terminal.active_tab() else {
+    send_to(app, Slot::Panel(app.terminal.active), bytes);
+}
+
+/// Writes to the terminal in `slot`; a program that stopped reading its input gets one warning.
+fn send_to(app: &mut App, slot: Slot, bytes: &[u8]) {
+    let Some(tab) = app.terminal.tab(slot) else {
         return;
     };
     match tab.write(bytes) {
@@ -1684,6 +2095,8 @@ pub fn handle_mouse(app: &mut App, ev: &MouseEvent) -> bool {
     // A full-screen tab has no tab bar row: the grid starts at the top.
     let full = full_screen(app);
     let bar = u16::from(!full);
+    // The grid under the mouse: the full-screen terminal, else the panel's active tab.
+    let slot = view_slot(app);
     let grid_area = Rect::new(
         area.x,
         area.y + bar,
@@ -1701,7 +2114,7 @@ pub fn handle_mouse(app: &mut App, ev: &MouseEvent) -> bool {
         if matches!(ev.kind, MK::Up(_)) {
             app.terminal.captured = false;
         }
-        forward_mouse(app, ev, col as u16, row as u16);
+        forward_mouse(app, slot, ev, col as u16, row as u16);
         return true;
     }
     if app.terminal.selecting && matches!(ev.kind, MK::Drag(MB::Left) | MK::Up(MB::Left)) {
@@ -1726,7 +2139,8 @@ pub fn handle_mouse(app: &mut App, ev: &MouseEvent) -> bool {
         }
         return true;
     }
-    if !app.terminal.visible || !inside(area) {
+    // An editor-strip terminal in full screen is drawn with the panel hidden.
+    if !(app.terminal.visible || full) || !inside(area) {
         return false;
     }
     if !full && ev.row == area.y {
@@ -1748,14 +2162,20 @@ pub fn handle_mouse(app: &mut App, ev: &MouseEvent) -> bool {
         }
         return true;
     }
-    if crate::links::mouse(app, crate::links::Pane::Terminal, ev, grid_area) {
+    // Links of the panel's grid only (an editor-strip terminal opens no local path, SEC-S2-24).
+    if matches!(slot, Slot::Panel(_))
+        && crate::links::mouse(app, crate::links::Pane::Terminal, ev, grid_area)
+    {
         return true;
     }
     if matches!(ev.kind, MK::Down(_)) {
-        app.focus = Focus::Terminal;
+        app.focus = match slot {
+            Slot::Panel(_) => Focus::Terminal,
+            Slot::Editor(_) => Focus::Editor,
+        };
     }
     let has_selection = app.terminal.selection.is_some();
-    let Some(tab) = app.terminal.active_mut() else {
+    let Some(tab) = app.terminal.tab_mut(slot) else {
         return true;
     };
     // A hover is a snapshot too: one that sees the slid screen would hide the slide from the
@@ -1770,7 +2190,7 @@ pub fn handle_mouse(app: &mut App, ev: &MouseEvent) -> bool {
     if slid {
         app.terminal.selection = None;
     }
-    let Some(tab) = app.terminal.active_mut() else {
+    let Some(tab) = app.terminal.tab_mut(slot) else {
         return true;
     };
     let modes = tab.grid.modes;
@@ -1780,7 +2200,7 @@ pub fn handle_mouse(app: &mut App, ev: &MouseEvent) -> bool {
         if matches!(ev.kind, MK::Down(_)) {
             app.terminal.captured = true;
         }
-        forward_mouse(app, ev, col, row);
+        forward_mouse(app, slot, ev, col, row);
         return true;
     }
     match ev.kind {
@@ -1798,7 +2218,7 @@ pub fn handle_mouse(app: &mut App, ev: &MouseEvent) -> bool {
                 if tab.running() {
                     let k = vr_term::KeyEvent::plain(if up { T::Up } else { T::Down });
                     let bytes = encode_key(k, modes).repeat(WHEEL_LINES);
-                    send(app, &bytes);
+                    send_to(app, slot, &bytes);
                 }
             } else {
                 let lines = WHEEL_LINES as isize;
@@ -1811,10 +2231,10 @@ pub fn handle_mouse(app: &mut App, ev: &MouseEvent) -> bool {
     true
 }
 
-/// Sends a mouse event at grid cell (`col`, `row`) to the active terminal's program, encoded
-/// for the mouse mode it asked for.
-fn forward_mouse(app: &mut App, ev: &MouseEvent, col: u16, row: u16) {
-    let (Some(kind), Some(tab)) = (mouse_kind(ev.kind), app.terminal.active_tab()) else {
+/// Sends a mouse event at grid cell (`col`, `row`) to the program of the terminal in `slot`,
+/// encoded for the mouse mode it asked for.
+fn forward_mouse(app: &mut App, slot: Slot, ev: &MouseEvent, col: u16, row: u16) {
+    let (Some(kind), Some(tab)) = (mouse_kind(ev.kind), app.terminal.tab(slot)) else {
         return;
     };
     let m = vr_term::MouseEvent {
@@ -1828,7 +2248,7 @@ fn forward_mouse(app: &mut App, ev: &MouseEvent, col: u16, row: u16) {
         },
     };
     let bytes = encode_mouse(m, tab.grid.modes);
-    send(app, &bytes);
+    send_to(app, slot, &bytes);
 }
 
 pub(crate) fn mouse_kind(kind: MK) -> Option<MouseKind> {
@@ -1968,7 +2388,8 @@ fn resize_to(app: &mut App, column: u16, row: u16) {
 /// Copies the selected cells of the active terminal: lines joined by `\n`, trailing blanks
 /// dropped, wide-character spacers skipped.
 fn copy_selection(app: &mut App) {
-    let (Some(sel), Some(tab)) = (app.terminal.selection, app.terminal.active_tab()) else {
+    let slot = view_slot(app);
+    let (Some(sel), Some(tab)) = (app.terminal.selection, app.terminal.tab(slot)) else {
         return;
     };
     // A click (press and release on one cell) only gives the focus: it selects nothing and
@@ -2094,7 +2515,10 @@ pub fn answer_quit(app: &mut App, button: usize) {
 /// Ends every terminal (SIGHUP to each process group, SIGKILL after the grace period) and waits
 /// for them, in parallel so the exit waits for the slowest one only.
 pub fn shutdown(app: &mut App) {
-    let tabs = std::mem::take(&mut app.terminal.tabs);
+    let mut tabs = std::mem::take(&mut app.terminal.tabs);
+    // The editor-strip terminals end with them, each once.
+    tabs.append(&mut app.terminal.editor);
+    app.editor_term = None;
     app.terminal.visible = false;
     let handles: Vec<_> = tabs
         .into_iter()

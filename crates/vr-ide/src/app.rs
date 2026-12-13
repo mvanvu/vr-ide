@@ -262,6 +262,9 @@ pub struct App {
     pub state_dir: Option<PathBuf>,
     /// The integrated terminal panel (M5); no terminal runs until the user opens one (AC-1).
     pub terminal: commands::terminal::TerminalPanel,
+    /// The editor-strip terminal shown in the editor area instead of the active document (D1);
+    /// with the editor focused it has the keys. `None`: the active document is shown.
+    pub editor_term: Option<crate::ssh_conn::model::TermId>,
     /// Branch and missing mark of each root for the welcome screen (W-2), read with the
     /// monitor's samples and when the roots change, never while drawing.
     pub root_info: Vec<RootInfo>,
@@ -410,6 +413,7 @@ impl App {
             config_dir: None,
             state_dir: None,
             terminal,
+            editor_term: None,
             root_info: Vec::new(),
             root_files: Default::default(),
             welcome_hits: Vec::new(),
@@ -1003,6 +1007,10 @@ impl App {
 
     pub fn set_active(&mut self, i: usize) {
         if i < self.docs.len() {
+            // The document takes the editor area back from an editor-strip terminal.
+            if self.editor_term.take().is_some() {
+                self.dirty = true;
+            }
             if i != self.active
                 && let Some(d) = self.docs.get_mut(self.active)
             {
@@ -1799,6 +1807,10 @@ impl App {
             Focus::Explorer => {}
             // Nothing pastes into the document under the Disk Cleanup view.
             Focus::Editor if commands::cleanup::shown(self) => {}
+            // An editor-strip terminal in the editor area takes the paste, as a focused one.
+            Focus::Editor if commands::terminal::editor_has_keys(self) => {
+                commands::terminal::paste(self, text)
+            }
             Focus::Editor => commands::edit::insert_pasted(self, text),
             Focus::Terminal => commands::terminal::paste(self, text),
         }
@@ -1908,12 +1920,28 @@ impl App {
         if inside(l.editor) && commands::cleanup::handle_mouse(self, &ev) {
             return;
         }
+        // An editor-strip terminal shown in the editor area: the mouse there is its own and never
+        // reaches the document under it.
+        if inside(l.editor) && commands::terminal::editor_mouse(self, &ev) {
+            return;
+        }
         match ev.kind {
             MouseEventKind::Down(MouseButton::Left) => {
                 if inside(l.tabs) {
                     use crate::ui::tabs::Part;
                     let part = crate::ui::tabs::hit_part(self, ev.column - l.tabs.x, l.tabs.width);
-                    if let Some(Part::Close(i)) = part {
+                    // Entries after the documents are editor-strip terminals (D1).
+                    let on_term = part.and_then(|p| {
+                        let (Part::Close(i) | Part::Label(i)) = p;
+                        commands::terminal::strip_terminal(self, i).map(|k| (p, k))
+                    });
+                    if let Some((p, k)) = on_term {
+                        if matches!(p, Part::Close(_)) {
+                            commands::terminal::close_editor_asking(self, k);
+                        } else {
+                            commands::terminal::show_editor_tab(self, k);
+                        }
+                    } else if let Some(Part::Close(i)) = part {
                         commands::file::request_close(self, i);
                     } else if let Some(Part::Label(i)) = part {
                         self.set_active(i);

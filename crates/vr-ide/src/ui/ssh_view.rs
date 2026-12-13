@@ -29,21 +29,44 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App, theme: &Theme) {
     let layout = layout(area);
     app.layout = layout;
     let grid = layout.terminal;
+    // The panel's active tab, or the editor-strip terminal full screen was chosen for.
+    let slot = term::focus_slot(app);
     if grid.width > 0 && grid.height > 0 {
-        term::fit(app, grid);
-        term::snapshot_active(app);
+        match slot {
+            Some(s @ term::Slot::Editor(_)) => {
+                term::fit_slot(app, s, grid);
+                term::snapshot_slot(app, s);
+            }
+            _ => {
+                term::fit(app, grid);
+                term::snapshot_active(app);
+            }
+        }
         let close = app.key_hint("file.close");
-        let cursor = terminal_view::render_grid(
-            frame.buffer_mut(),
-            grid,
-            &app.terminal,
-            &app.links,
-            &close,
-            app.lang(),
-            theme,
-        );
+        let cursor = match slot {
+            Some(s @ term::Slot::Editor(_)) => terminal_view::render_tab_grid(
+                frame.buffer_mut(),
+                grid,
+                app.terminal.tab(s),
+                app.terminal.selection,
+                // An editor-strip terminal's links are not the panel's (SEC-S2-24).
+                None,
+                &close,
+                app.lang(),
+                theme,
+            ),
+            _ => terminal_view::render_grid(
+                frame.buffer_mut(),
+                grid,
+                &app.terminal,
+                &app.links,
+                &close,
+                app.lang(),
+                theme,
+            ),
+        };
         if let Some(pos) = cursor
-            && term::has_keys(app)
+            && term::key_slot(app).is_some()
         {
             frame.set_cursor_position(pos);
         }
@@ -58,7 +81,7 @@ fn render_status(buf: &mut Buffer, area: Rect, app: &App, theme: &Theme) {
     }
     let width = usize::from(area.width);
     buf.set_style(area, theme.status);
-    let tab = app.terminal.active_tab();
+    let tab = term::focus_slot(app).and_then(|s| app.terminal.tab(s));
     let badge = " TERM ";
     buf.set_stringn(area.x, area.y, badge, width, theme.mode_term);
     let used = Span::raw(badge).width().min(width);
