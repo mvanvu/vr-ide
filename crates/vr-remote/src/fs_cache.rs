@@ -1,10 +1,13 @@
 //! Folder listings of [`RemoteFs`](crate::fs::RemoteFs) with a time budget.
 //!
 //! The explorer asks for a folder's children on the UI thread. Each ask fetches the listing
-//! afresh (one `List` stream per folder and flag set at a time; a second ask joins the one in
-//! flight) and waits at most [`LIST_WAIT`] for it. A late answer is kept and announced with the
-//! caller's notice (a synthetic `Modified(dir)`); meanwhile the ask is answered with the last
-//! listing of that folder or, without one, "pending" (`WouldBlock`).
+//! afresh and waits at most [`LIST_WAIT`] for it. One `List` stream per folder and flag set runs
+//! at a time: an ask that comes while one runs never takes that stream's answer (the helper may
+//! have read the folder before a write of ours or a change the watcher reported, which is why
+//! the folder is asked again); it shares the next fetch, which starts when the running one ends.
+//! A late answer is kept and announced with the caller's notice (a synthetic `Modified(dir)`),
+//! only once the fetch the latest late ask waits for is in; meanwhile the ask is answered with
+//! the last listing of that folder or, without one, "pending" (`WouldBlock`).
 //!
 //! Client caps mirror the helper's (SEC-R29): a page holds at most [`BATCH_MAX`] entries and a
 //! listing at most [`ENTRIES_MAX`]; more ends the stream and marks the listing truncated, so a
@@ -61,18 +64,46 @@ pub(crate) enum Answer {
 }
 
 type Notice = Box<dyn FnOnce() + Send>;
+/// One fetch's work: runs its stream to the end on the fetch thread.
+type Run = Box<dyn FnOnce() -> Result<Listing, RemoteError> + Send>;
 
-#[derive(Default)]
-struct FetchState {
-    result: Option<Result<Arc<Listing>, RemoteError>>,
-    /// Set by an ask that stopped waiting; run once the result is in.
-    notice: Option<Notice>,
+/// Where listings come from: the helper through a session, or a stand-in in tests.
+pub(crate) trait Source: Clone + Send + 'static {
+    /// Runs one `List` stream to its end.
+    fn list(&self, req: Request) -> Result<Listing, RemoteError>;
 }
 
-#[derive(Default)]
+impl Source for Session {
+    fn list(&self, req: Request) -> Result<Listing, RemoteError> {
+        fetch(self, req)
+    }
+}
+
+/// One fetch of a folder: its order among all fetches, and its result once in.
 struct Fetch {
-    st: Mutex<FetchState>,
+    seq: u64,
+    result: Mutex<Option<Result<Arc<Listing>, RemoteError>>>,
     cv: Condvar,
+}
+
+impl Fetch {
+    fn new(seq: u64) -> Arc<Fetch> {
+        Arc::new(Fetch {
+            seq,
+            result: Mutex::new(None),
+            cv: Condvar::new(),
+        })
+    }
+}
+
+/// The fetches of one folder and flag set while one runs.
+#[derive(Default)]
+struct Slot {
+    /// The fetch asks share while one runs; it starts when the running one ends.
+    next: Option<(Arc<Fetch>, Run)>,
+    /// The notice of the latest ask that stopped waiting, with the order of the fetch it waits
+    /// for: an earlier fetch that ends does not run it, as its answer may predate that ask.
+    notice: Option<(u64, Notice)>,
 }
 
 #[derive(Default)]
@@ -80,7 +111,10 @@ struct State {
     /// The last listing per folder and flags, with the tick it was last used at.
     last: HashMap<Key, (u64, Arc<Listing>)>,
     tick: u64,
-    inflight: HashMap<Key, Arc<Fetch>>,
+    /// Order of the fetches made so far.
+    seq: u64,
+    /// The folders with a fetch running.
+    slots: HashMap<Key, Slot>,
 }
 
 impl State {
@@ -118,49 +152,79 @@ pub(crate) struct Cache {
 impl Cache {
     /// The listing of `key`, waiting at most `wait` (see the module text). `notice` runs on the
     /// fetch thread when an answer this ask did not wait for arrives.
-    pub(crate) fn list(
+    pub(crate) fn list<S: Source>(
         &self,
-        session: &Session,
+        source: &S,
         key: Key,
         wait: Duration,
         notice: Notice,
     ) -> Result<Answer, RemoteError> {
-        let fetch = {
+        let run: Run = {
+            let source = source.clone();
+            let req = Request::List {
+                root: key.root,
+                rel: key.rel.clone(),
+                hidden: key.hidden,
+                ignored: key.ignored,
+            };
+            Box::new(move || source.list(req))
+        };
+        let (fetch, start) = {
             let mut st = lock(&self.st);
-            match st.inflight.get(&key) {
-                Some(f) => f.clone(),
+            st.seq += 1;
+            let seq = st.seq;
+            match st.slots.get_mut(&key) {
+                // A stream runs: its answer may predate this ask, which shares the next one.
+                Some(slot) => match &slot.next {
+                    Some((f, _)) => (f.clone(), None),
+                    None => {
+                        let f = Fetch::new(seq);
+                        slot.next = Some((f.clone(), run));
+                        (f, None)
+                    }
+                },
                 None => {
-                    let f = Arc::new(Fetch::default());
-                    st.inflight.insert(key.clone(), f.clone());
-                    drop(st);
-                    self.spawn(session.clone(), key.clone(), f.clone())?;
-                    f
+                    st.slots.insert(key.clone(), Slot::default());
+                    let f = Fetch::new(seq);
+                    (f.clone(), Some((f, run)))
                 }
             }
         };
-        let until = Instant::now() + wait;
-        let mut fs = lock(&fetch.st);
-        while fs.result.is_none() {
-            let left = until.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                break;
-            }
-            fs = fetch
-                .cv
-                .wait_timeout(fs, left)
-                .unwrap_or_else(|p| p.into_inner())
-                .0;
+        if let Some((f, run)) = start {
+            self.spawn(key.clone(), f, run)?;
         }
-        if let Some(r) = &fs.result {
+        let until = Instant::now() + wait;
+        {
+            let mut r = lock(&fetch.result);
+            while r.is_none() {
+                let left = until.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    break;
+                }
+                r = fetch
+                    .cv
+                    .wait_timeout(r, left)
+                    .unwrap_or_else(|p| p.into_inner())
+                    .0;
+            }
+            if let Some(r) = &*r {
+                return r.clone().map(Answer::Fresh);
+            }
+        }
+        let mut st = lock(&self.st);
+        // Under the state lock, where the fetch thread stores its result and takes the notice:
+        // either the result is in now or that thread finds this notice.
+        if let Some(r) = &*lock(&fetch.result) {
             return r.clone().map(Answer::Fresh);
         }
-        // Under the fetch lock, so the fetch thread either sees this notice or has not yet
-        // stored its result.
-        if fs.notice.is_none() {
-            fs.notice = Some(notice);
+        if let Some(slot) = st.slots.get_mut(&key) {
+            let need = slot
+                .notice
+                .as_ref()
+                .map_or(fetch.seq, |(n, _)| (*n).max(fetch.seq));
+            slot.notice = Some((need, notice));
         }
-        drop(fs);
-        Ok(match lock(&self.st).recall(&key) {
+        Ok(match st.recall(&key) {
             Some(l) => Answer::Stale(l),
             None => Answer::Pending,
         })
@@ -172,50 +236,65 @@ impl Cache {
         lock(&self.st).last.retain(|k, _| k.root != root);
     }
 
-    fn spawn(&self, session: Session, key: Key, job: Arc<Fetch>) -> Result<(), RemoteError> {
+    /// Runs `first` on a thread of its own, then each fetch queued behind it, one stream at a
+    /// time, until no ask waits for a newer one.
+    fn spawn(&self, key: Key, first: Arc<Fetch>, run: Run) -> Result<(), RemoteError> {
         let state = self.st.clone();
         let k = key.clone();
-        let f = job.clone();
+        let job = first.clone();
         let started = thread::Builder::new()
             .name("vr-remote-list".into())
             .spawn(move || {
-                let req = Request::List {
-                    root: k.root,
-                    rel: k.rel.clone(),
-                    hidden: k.hidden,
-                    ignored: k.ignored,
-                };
-                let r = fetch(&session, req).map(Arc::new);
-                {
-                    let mut st = lock(&state);
-                    match &r {
-                        Ok(l) => {
-                            st.remember(k.clone(), l.clone());
+                let (mut fetch, mut run) = (job, run);
+                loop {
+                    let r = run().map(Arc::new);
+                    let (notice, next) = {
+                        let mut st = lock(&state);
+                        match &r {
+                            Ok(l) => st.remember(k.clone(), l.clone()),
+                            // A folder that is gone or not a folder has no last listing.
+                            Err(RemoteError::Rpc(_)) => {
+                                st.last.remove(&k);
+                            }
+                            Err(_) => {}
                         }
-                        // A folder that is gone or no longer a folder has no last listing.
-                        Err(RemoteError::Rpc(_)) => {
-                            st.last.remove(&k);
+                        *lock(&fetch.result) = Some(r);
+                        let mut slot = st.slots.remove(&k).unwrap_or_default();
+                        let next = slot.next.take();
+                        // A notice waiting for a newer fetch stays for it; with none queued
+                        // (never the case for a newer one) it runs rather than being lost.
+                        let notice = match slot.notice.take() {
+                            Some((need, n)) if need <= fetch.seq || next.is_none() => Some(n),
+                            other => {
+                                slot.notice = other;
+                                None
+                            }
+                        };
+                        if next.is_some() {
+                            st.slots.insert(k.clone(), slot);
                         }
-                        Err(_) => {}
+                        (notice, next)
+                    };
+                    fetch.cv.notify_all();
+                    if let Some(n) = notice {
+                        n();
                     }
-                    if st.inflight.get(&k).is_some_and(|x| Arc::ptr_eq(x, &f)) {
-                        st.inflight.remove(&k);
+                    match next {
+                        Some((f, r)) => (fetch, run) = (f, r),
+                        None => break,
                     }
-                }
-                let notice = {
-                    let mut fs = lock(&f.st);
-                    fs.result = Some(r);
-                    fs.notice.take()
-                };
-                f.cv.notify_all();
-                if let Some(n) = notice {
-                    n();
                 }
             });
         if started.is_err() {
-            let mut st = lock(&self.st);
-            if st.inflight.get(&key).is_some_and(|x| Arc::ptr_eq(x, &job)) {
-                st.inflight.remove(&key);
+            // No thread: every ask waiting on this folder gets the error at once, and one that
+            // stopped waiting is told, so its folder is asked again.
+            let slot = lock(&self.st).slots.remove(&key).unwrap_or_default();
+            for f in std::iter::once(first).chain(slot.next.map(|(f, _)| f)) {
+                *lock(&f.result) = Some(Err(RemoteError::Busy));
+                f.cv.notify_all();
+            }
+            if let Some((_, n)) = slot.notice {
+                n();
             }
             return Err(RemoteError::Busy);
         }
@@ -316,5 +395,207 @@ mod tests {
         let mut st = lock(&cache.st);
         assert!(st.recall(&key(0, "a")).is_none());
         assert!(st.recall(&key(1, "a")).is_some());
+    }
+
+    /// How long a test waits for something that comes at once on an idle machine.
+    const SETTLE: Duration = Duration::from_secs(10);
+
+    #[derive(Default)]
+    struct FolderState {
+        names: Vec<&'static str>,
+        /// Streams sent so far.
+        sent: usize,
+        /// Streams that may answer: the first `let_go` sent.
+        let_go: usize,
+        running: usize,
+        most_running: usize,
+    }
+
+    /// A server folder a test changes, listed by streams it holds: each stream reads the folder
+    /// when it is sent and answers only once the test lets it go.
+    #[derive(Clone, Default)]
+    struct Folder(Arc<(Mutex<FolderState>, Condvar)>);
+
+    impl Folder {
+        fn with(names: &[&'static str]) -> Folder {
+            let f = Folder::default();
+            lock(&f.0.0).names = names.to_vec();
+            f
+        }
+
+        fn write(&self, name: &'static str) {
+            lock(&self.0.0).names.push(name);
+        }
+
+        fn let_go_all(&self) {
+            lock(&self.0.0).let_go = usize::MAX;
+            self.0.1.notify_all();
+        }
+
+        /// Waits until `n` streams were sent.
+        fn wait_sent(&self, n: usize) -> bool {
+            self.wait(|s| s.sent >= n)
+        }
+
+        fn wait(&self, done: impl Fn(&FolderState) -> bool) -> bool {
+            let until = Instant::now() + SETTLE;
+            let mut s = lock(&self.0.0);
+            while !done(&s) {
+                let left = until.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    return false;
+                }
+                s = self.0.1.wait_timeout(s, left).unwrap().0;
+            }
+            true
+        }
+
+        fn sent(&self) -> usize {
+            lock(&self.0.0).sent
+        }
+
+        fn most_running(&self) -> usize {
+            lock(&self.0.0).most_running
+        }
+    }
+
+    impl Source for Folder {
+        fn list(&self, _req: Request) -> Result<Listing, RemoteError> {
+            let (st, cv) = &*self.0;
+            let mut s = lock(st);
+            let n = s.sent;
+            s.sent += 1;
+            s.running += 1;
+            s.most_running = s.most_running.max(s.running);
+            let names = s.names.clone();
+            cv.notify_all();
+            while s.let_go <= n {
+                s = cv.wait(s).unwrap();
+            }
+            s.running -= 1;
+            cv.notify_all();
+            Ok(Listing {
+                entries: names
+                    .iter()
+                    .map(|n| DirEntry {
+                        name: n.as_bytes().to_vec(),
+                        kind: vr_proto::msg::EntryKind::File,
+                        ignored: false,
+                    })
+                    .collect(),
+                truncated: false,
+            })
+        }
+    }
+
+    fn names(l: &Listing) -> Vec<String> {
+        l.entries
+            .iter()
+            .map(|e| String::from_utf8_lossy(&e.name).into_owned())
+            .collect()
+    }
+
+    fn no_notice() -> Notice {
+        Box::new(|| {})
+    }
+
+    /// Waits until no fetch of the cache runs.
+    fn idle(cache: &Cache) -> bool {
+        let until = Instant::now() + SETTLE;
+        while !lock(&cache.st).slots.is_empty() {
+            if Instant::now() > until {
+                return false;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        true
+    }
+
+    /// LOST-UPDATE: a re-read asked after a write whose answer comes in time is read by a
+    /// stream sent after the write, never by the one that read the folder before it.
+    #[test]
+    fn fs_cache_a_re_read_after_a_write_never_takes_a_stream_sent_before_it() {
+        let cache = Cache::default();
+        let folder = Folder::with(&["a.txt"]);
+        let k = key(0, "");
+        // An earlier ask leaves its stream on its way; that stream read the folder already.
+        assert!(matches!(
+            cache.list(&folder, k.clone(), Duration::ZERO, no_notice()),
+            Ok(Answer::Pending)
+        ));
+        assert!(folder.wait_sent(1));
+        folder.write("saved.txt");
+        // The earlier stream answers while the re-read waits: once the re-read is queued, or
+        // after SETTLE for a cache that queues nothing.
+        let answerer = {
+            let (folder, st, k) = (folder.clone(), cache.st.clone(), k.clone());
+            thread::spawn(move || {
+                let until = Instant::now() + SETTLE;
+                while !lock(&st).slots.get(&k).is_some_and(|s| s.next.is_some())
+                    && Instant::now() < until
+                {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                folder.let_go_all();
+            })
+        };
+        let answer = cache.list(&folder, k.clone(), 2 * SETTLE, no_notice());
+        answerer.join().unwrap();
+        match answer {
+            Ok(Answer::Fresh(l)) => assert_eq!(names(&l), ["a.txt", "saved.txt"]),
+            Ok(Answer::Stale(_) | Answer::Pending) => panic!("not answered in time"),
+            Err(e) => panic!("{e}"),
+        }
+        assert!(idle(&cache));
+        assert_eq!(folder.most_running(), 1, "one stream per folder at a time");
+    }
+
+    /// LOST-UPDATE on the late path: asks that stopped waiting are announced once, and only
+    /// when a listing read after the latest of them is in, so the re-read the announcement
+    /// starts gets it (even when that re-read is late again and takes the last listing).
+    #[test]
+    fn fs_cache_a_late_answer_is_announced_with_a_listing_read_after_the_latest_late_ask() {
+        let cache = Cache::default();
+        let folder = Folder::with(&["a.txt"]);
+        let k = key(0, "");
+        let seen: Arc<Mutex<Vec<Vec<String>>>> = Arc::default();
+        let notice = || -> Notice {
+            let (st, seen, k) = (cache.st.clone(), seen.clone(), k.clone());
+            Box::new(move || {
+                let last = lock(&st).recall(&k).map(|l| names(&l)).unwrap_or_default();
+                lock(&seen).push(last);
+            })
+        };
+        assert!(matches!(
+            cache.list(&folder, k.clone(), Duration::ZERO, notice()),
+            Ok(Answer::Pending)
+        ));
+        assert!(folder.wait_sent(1));
+        folder.write("saved.txt");
+        // Two asks after the write while the first stream runs: both stop waiting.
+        for _ in 0..2 {
+            assert!(matches!(
+                cache.list(&folder, k.clone(), Duration::ZERO, notice()),
+                Ok(Answer::Pending)
+            ));
+        }
+        folder.let_go_all();
+        assert!(idle(&cache));
+        assert_eq!(*lock(&seen), [vec!["a.txt", "saved.txt"]]);
+        assert_eq!(
+            folder.sent(),
+            2,
+            "the asks behind a stream share the next one"
+        );
+        assert_eq!(folder.most_running(), 1, "one stream per folder at a time");
+        // The announced re-read, late again, takes the listing read after the write.
+        match cache.list(&folder, k, Duration::ZERO, no_notice()) {
+            Ok(Answer::Stale(l) | Answer::Fresh(l)) => {
+                assert_eq!(names(&l), ["a.txt", "saved.txt"]);
+            }
+            Ok(Answer::Pending) => panic!("pending with a last listing"),
+            Err(e) => panic!("{e}"),
+        }
+        assert!(idle(&cache));
     }
 }
