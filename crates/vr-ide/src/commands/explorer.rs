@@ -1958,6 +1958,8 @@ fn note_event(ex: &mut Explorer, ev: &vr_core::FsEvent) {
             if let Some(gone) = ex.late_answers.remove(p)
                 && ex.expanded.contains(p)
             {
+                #[cfg(test)]
+                LATE_ANSWERS.with(|c| c.set(c.get() + 1));
                 ex.root_answers
                     .insert(p.clone(), RootAnswer { gone, last: true });
                 ex.announced.insert(p.clone());
@@ -2039,12 +2041,20 @@ impl Explorer {
 #[cfg(test)]
 thread_local! {
     static RELOADS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static LATE_ANSWERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Folder re-reads done by this thread so far (tests count them).
 #[cfg(test)]
 pub fn reload_count() -> usize {
     RELOADS.with(std::cell::Cell::get)
+}
+
+/// Announcements of a root listing that outlasted its check's re-read, each taken by
+/// [`note_event`] to re-read the root once more, on this thread so far (tests count them).
+#[cfg(test)]
+pub fn late_answer_count() -> usize {
+    LATE_ANSWERS.with(std::cell::Cell::get)
 }
 
 /// A save of ours wrote `path`. The watcher drops events of our own writes (folder watches

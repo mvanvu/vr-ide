@@ -790,41 +790,18 @@ fn remote_explorer_a_late_check_of_an_empty_root_settles_with_one_re_read() {
     );
     assert!(!section(&app).roots[0].missing);
     let before = crate::commands::explorer::reload_count();
-    let announced = drain_counting(&mut app, &root, 1000);
+    let taken = crate::commands::explorer::late_answer_count();
+    drain_for(&mut app, 1000);
     let reads = crate::commands::explorer::reload_count() - before;
+    let announced = crate::commands::explorer::late_answer_count() - taken;
     // On a loaded machine the listing the check's re-read took may really be late: the
-    // fresher one still on its way is announced and re-read once (see the next test).
+    // fresher one still on its way is announced and re-read once (see the next tests).
     assert!(
         reads == 0 || (announced > 0 && reads == 1),
         "a settled root is read again only on its listing's late answer, once: {reads} re-reads, \
          {announced} announcements"
     );
     assert!(!section(&app).is_pending(&root) && !section(&app).roots[0].missing);
-}
-
-/// Lets events in for `ms` milliseconds as the event loop does; how many of the SSH place's
-/// events announced a late listing of `dir`.
-fn drain_counting(app: &mut App, dir: &Path, ms: u64) -> usize {
-    let until = Instant::now() + Duration::from_millis(ms);
-    let place = app.places.all()[0].id();
-    let mut announced = 0;
-    while Instant::now() < until {
-        let events: Vec<vr_core::FsEvent> = app.places.all()[0]
-            .watch_rx
-            .as_ref()
-            .map(|rx| rx.try_iter().collect())
-            .unwrap_or_default();
-        announced += events
-            .iter()
-            .filter(|ev| matches!(ev, vr_core::FsEvent::Modified(p) if p == dir))
-            .count();
-        for ev in events {
-            app.apply_place_event(place, ev);
-        }
-        crate::commands::explorer::flush(app);
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    announced
 }
 
 /// The by-name check of an empty root answers before the root's own listing (the helper runs
@@ -878,6 +855,46 @@ fn remote_explorer_a_listing_that_outlasts_the_root_check_still_shows_its_files(
         "a settled root is not read again on its own"
     );
     assert!(!section(&app).roots[0].missing);
+}
+
+/// On a slow link every listing is late, the re-read with the check's answer included: the
+/// root listing's announcement re-reads the root once more with that answer, and that re-read
+/// is the check's last, so further announcements of the root start no chain of re-reads.
+#[test]
+fn remote_explorer_a_check_answer_re_reads_a_late_root_listing_once() {
+    crate::commands::explorer::act_loaded(true, true);
+    crate::commands::explorer::hold_root_checks();
+    let (mut app, fx) = window(&[("decoy.txt", b"d")], &[]);
+    show(&mut app);
+    let root = fx.local.clone();
+    assert!(
+        wait_for(&mut app, 10, |a| crate::commands::explorer::checks_root(a)
+            && section(a).is_pending(&root)),
+        "the root's check is not on its way: {:?}",
+        rows(&app)
+    );
+    assert_eq!(crate::commands::explorer::answer_held_root_checks(false), 1);
+    assert!(
+        wait_for(&mut app, 10, |a| !section(a).is_pending(&root)),
+        "the check's answer was not taken: {:?}",
+        rows(&app)
+    );
+    // The listing that re-read took was late: the root's announcements come (given here, as
+    // the cache sends them), each taken by the loop's drain at once.
+    let before = crate::commands::explorer::reload_count();
+    let place = app.places.all()[0].id();
+    for _ in 0..2 {
+        app.apply_place_event(place, vr_core::FsEvent::Modified(root.clone()));
+        app.drain_fs_events();
+    }
+    drain_for(&mut app, 500);
+    assert_eq!(
+        crate::commands::explorer::reload_count() - before,
+        1,
+        "the check's answer re-reads a late root listing once, never again"
+    );
+    assert!(!section(&app).is_pending(&root) && !section(&app).roots[0].missing);
+    assert!(fx.local.join("decoy.txt").exists());
 }
 
 #[test]
