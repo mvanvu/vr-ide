@@ -575,9 +575,13 @@ pub fn category_name(lang: Lang, id: &str) -> String {
 
 // ---- the command and the view's life ---------------------------------------------------------
 
-/// The view is open and may show: LOCAL is the active place.
+/// The view is open and may show: LOCAL is the active place and the editor area shows no SSH
+/// tab, whatever has the focus, so the view drawn there is the one that takes its clicks and
+/// keys and none reaches a server program under it.
 pub fn shown(app: &App) -> bool {
-    app.cleanup_ui.view.is_some() && app.active_place().is_local()
+    let ssh_shown = crate::commands::terminal::shown_editor(app)
+        .is_some_and(|k| !app.terminal.editor[k].place().is_local());
+    app.cleanup_ui.view.is_some() && !ssh_shown && app.active_place().is_local()
 }
 
 /// `Disk Cleanup…`: opens the view over the editor and starts the scan; an open view is
@@ -585,6 +589,14 @@ pub fn shown(app: &App) -> bool {
 fn open(app: &mut App, _: CmdArgs) -> CmdResult {
     // The place table refused it with its notice while an SSH place is active (LocalOnly).
     if !app.active_place().is_local() {
+        return Ok(());
+    }
+    // An SSH tab shown in the editor area would hide the view while the focus is elsewhere:
+    // refused with the same notice, so the user sees a result.
+    if crate::commands::terminal::shown_editor(app)
+        .is_some_and(|k| !app.terminal.editor[k].place().is_local())
+    {
+        app.warn(crate::place::not_available(app.lang(), "Disk Cleanup"));
         return Ok(());
     }
     app.focus = Focus::Editor;

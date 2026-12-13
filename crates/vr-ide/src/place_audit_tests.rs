@@ -200,7 +200,7 @@ const MARKED: &[(&str, &str, usize)] = &[
     ("commands/slash.rs", "own-place", 3),
     ("commands/terminal.rs", "guarded", 2),
     // The new local shell's folder is a `LocalPath` (S5, SEC-S6).
-    ("commands/terminal.rs", "local", 2),
+    ("commands/terminal.rs", "local", 3),
     // S13a: `spawn_remote` sends the place's own folder to that place's server (SEC-S6);
     // S13b: a place's missing folders are matched with that place's roots.
     ("commands/terminal.rs", "own-place", 2),
