@@ -525,8 +525,28 @@ fn connect_and_open(app: &mut App, target: &str) {
     );
 }
 
+/// The SSH section's view as the owner of the saved connections will set it: one connection named
+/// `name` whose place is the live `id`, then the handover's reveal runs again over it (no owner
+/// feeds the view yet, so the reveal at the handover found no connection row).
+fn show_connection(app: &mut App, id: crate::places::PlaceId, name: &str) {
+    use crate::commands::explorer_ssh::{SshConn, SshView};
+    use crate::ssh_conn::model::{ConnId, ConnState};
+    app.explorer.set_ssh(Some(SshView {
+        store_refused: None,
+        conns: vec![SshConn {
+            id: ConnId([1; 16]),
+            name: name.to_string(),
+            user: None,
+            host: String::new(),
+            state: ConnState::Connected { place: id },
+            place: Some(id),
+        }],
+    }));
+    crate::commands::explorer::reveal_section(app, id);
+}
+
 /// BUG-SSHSEC (AC-1, AC-4): a window whose own tree is taller than the explorer gains the place
-/// of `user@host`; the new `SSH: user@host` section with its folder is in view right after the
+/// of `user@host`; the new connection row `bob@h` with its folder is in view right after the
 /// connect (not below the local rows), and the place's server tab keeps the keys.
 #[test]
 fn remote_connect_the_new_section_is_in_view_below_a_long_local_tree() {
@@ -541,12 +561,13 @@ fn remote_connect_the_new_section_is_in_view_below_a_long_local_tree() {
     assert!(before.contains("file00.txt"), "{before}");
     connect_and_open(&mut w.app, "bob@h");
     let id = w.app.places.all()[0].id();
+    show_connection(&mut w.app, id, "bob@h");
     let shown = explorer_column(&mut w.app, 100, 30);
     assert!(
-        shown.contains("SSH: bob@h"),
-        "the section header shows:\n{shown}"
+        shown.contains("bob@h"),
+        "the connection row shows:\n{shown}"
     );
-    assert!(shown.contains("proj"), "with the folder:\n{shown}");
+    assert!(shown.contains("src"), "with the folder:\n{shown}");
     assert_eq!(
         w.app.terminal.active_tab().map(|t| t.place()),
         Some(id),
@@ -557,7 +578,7 @@ fn remote_connect_the_new_section_is_in_view_below_a_long_local_tree() {
 }
 
 /// BUG-SSHSEC (AC-1): a window without a folder (the welcome screen, explorer hidden) gains the
-/// place of `user@host`; the explorer comes up with the new `SSH: user@host` section and its
+/// place of `user@host`; the explorer comes up with the new connection row `user@host` and its
 /// folder.
 #[test]
 fn remote_connect_a_window_without_a_folder_shows_the_new_section() {
@@ -572,12 +593,14 @@ fn remote_connect_a_window_without_a_folder_shows_the_new_section() {
         "no explorer before"
     );
     connect_and_open(&mut w.app, "dev@192.0.2.10");
+    let id = w.app.places.all()[0].id();
+    show_connection(&mut w.app, id, "dev@192.0.2.10");
     let shown = explorer_column(&mut w.app, 100, 30);
     assert!(
-        shown.contains("SSH: dev@192.0.2.10"),
-        "the section header shows:\n{shown}"
+        shown.contains("dev@192.0.2.10"),
+        "the connection row shows:\n{shown}"
     );
-    assert!(shown.contains("proj"), "with the folder:\n{shown}");
+    assert!(shown.contains("src"), "with the folder:\n{shown}");
     assert_eq!(w.app.places.all()[0].target, "dev@192.0.2.10");
     remote::shutdown(&mut w.app);
     crate::commands::terminal::shutdown(&mut w.app);

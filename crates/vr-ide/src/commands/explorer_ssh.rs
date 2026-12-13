@@ -139,18 +139,17 @@ fn only(word: &str) -> Vec<Piece> {
 /// for the states without a line (not connected, connected).
 pub fn status_forms(lang: Lang, state: &ConnState) -> Vec<Vec<Piece>> {
     use SshAction::*;
-    let t = |k: &'static str| i18n::t(lang, k);
     match state {
         ConnState::Idle | ConnState::Connected { .. } => Vec::new(),
         ConnState::Busy(b) => match b {
-            Busy::Connecting => vec![only(t("ssh_conn.row_connecting"))],
+            Busy::Connecting => vec![only(i18n::t(lang, "ssh_conn.row_connecting"))],
             Busy::HostKey => vec![
-                only(t("ssh_conn.row_host_key")),
-                only(t("ssh_conn.row_host_key_short")),
+                only(i18n::t(lang, "ssh_conn.row_host_key")),
+                only(i18n::t(lang, "ssh_conn.row_host_key_short")),
             ],
             Busy::Keyring => vec![
-                only(t("ssh_conn.row_keyring")),
-                only(t("ssh_conn.row_keyring_short")),
+                only(i18n::t(lang, "ssh_conn.row_keyring")),
+                only(i18n::t(lang, "ssh_conn.row_keyring_short")),
             ],
             Busy::Copying { percent } => {
                 let args: [(&str, &dyn std::fmt::Display); 1] = [("pct", percent)];
@@ -160,8 +159,8 @@ pub fn status_forms(lang: Lang, state: &ConnState) -> Vec<Vec<Piece>> {
                 ]
             }
             Busy::StartingHelper => vec![
-                only(t("ssh_conn.row_starting")),
-                only(t("ssh_conn.row_starting_short")),
+                only(i18n::t(lang, "ssh_conn.row_starting")),
+                only(i18n::t(lang, "ssh_conn.row_starting_short")),
             ],
             Busy::Reconnecting { n } => {
                 let args: [(&str, &dyn std::fmt::Display); 2] = [("n", n), ("max", &3u8)];
@@ -173,40 +172,44 @@ pub fn status_forms(lang: Lang, state: &ConnState) -> Vec<Vec<Piece>> {
         },
         ConnState::Failed { fail, .. } => match fail {
             Fail::Offline => {
-                let w = t("ssh_conn.row_offline");
+                let w = i18n::t(lang, "ssh_conn.row_offline");
                 vec![with(lang, w, &[Retry]), only(w)]
             }
             Fail::Rejected(r) => {
                 let word = match r {
-                    Rejected::Password => t("ssh_conn.row_password_rejected"),
-                    Rejected::Key => t("ssh_conn.row_key_rejected"),
-                    Rejected::Passphrase => t("ssh_conn.row_passphrase_wrong"),
+                    Rejected::Password => i18n::t(lang, "ssh_conn.row_password_rejected"),
+                    Rejected::Key => i18n::t(lang, "ssh_conn.row_key_rejected"),
+                    Rejected::Passphrase => i18n::t(lang, "ssh_conn.row_passphrase_wrong"),
                 };
                 vec![
                     with(lang, word, &[Edit, Retry]),
                     with(lang, word, &[Edit]),
-                    only(t("ssh_conn.row_auth_failed")),
+                    only(i18n::t(lang, "ssh_conn.row_auth_failed")),
                 ]
             }
             Fail::HostKeyUnknown => {
-                let w = t("ssh_conn.row_hk_unknown");
+                let w = i18n::t(lang, "ssh_conn.row_hk_unknown");
                 vec![with(lang, w, &[Connect]), only(w)]
             }
             Fail::HostKeyChanged { .. } => vec![
-                with(lang, t("ssh_conn.row_host_key_changed"), &[Details]),
-                only(t("ssh_conn.row_host_key_changed_short")),
+                with(
+                    lang,
+                    i18n::t(lang, "ssh_conn.row_host_key_changed"),
+                    &[Details],
+                ),
+                only(i18n::t(lang, "ssh_conn.row_host_key_changed_short")),
             ],
             Fail::KeyringLocked => {
-                let w = t("ssh_conn.row_keyring_locked");
+                let w = i18n::t(lang, "ssh_conn.row_keyring_locked");
                 vec![with(lang, w, &[Retry]), only(w)]
             }
             Fail::SecretMismatch(kind) => {
                 let secret = match kind {
-                    SecretKind::Password => t("ssh_conn.row_secret_password"),
-                    SecretKind::Passphrase => t("ssh_conn.row_secret_passphrase"),
+                    SecretKind::Password => i18n::t(lang, "ssh_conn.row_secret_password"),
+                    SecretKind::Passphrase => i18n::t(lang, "ssh_conn.row_secret_passphrase"),
                 };
                 let long = i18n::tf(lang, "ssh_conn.row_mismatch", &[("secret", &secret)]);
-                let short = t("ssh_conn.row_mismatch_short");
+                let short = i18n::t(lang, "ssh_conn.row_mismatch_short");
                 vec![
                     with(lang, &long, &[Edit]),
                     with(lang, short, &[Edit]),
@@ -214,34 +217,48 @@ pub fn status_forms(lang: Lang, state: &ConnState) -> Vec<Vec<Piece>> {
                 ]
             }
             Fail::InvalidEntry => {
-                let w = t("ssh_conn.row_invalid");
+                let w = i18n::t(lang, "ssh_conn.row_invalid");
                 vec![with(lang, w, &[Edit]), only(w)]
             }
             Fail::SshTooOld { .. } => vec![
-                with(lang, t("ssh_conn.row_ssh_old"), &[Details]),
-                only(t("ssh_conn.row_ssh_old_short")),
+                with(lang, i18n::t(lang, "ssh_conn.row_ssh_old"), &[Details]),
+                only(i18n::t(lang, "ssh_conn.row_ssh_old_short")),
             ],
             Fail::OtherWindow => vec![
-                with(lang, t("ssh_conn.row_other_window"), &[Retry]),
-                with(lang, t("ssh_conn.row_other_window_mid"), &[Retry]),
-                only(t("ssh_conn.row_other_window_short")),
+                with(lang, i18n::t(lang, "ssh_conn.row_other_window"), &[Retry]),
+                with(
+                    lang,
+                    i18n::t(lang, "ssh_conn.row_other_window_mid"),
+                    &[Retry],
+                ),
+                only(i18n::t(lang, "ssh_conn.row_other_window_short")),
             ],
             Fail::NeedsInput { .. } => vec![
-                with(lang, t("ssh_conn.row_needs_input"), &[Details]),
-                with(lang, t("ssh_conn.row_needs_input_short"), &[Details]),
-                only(t("ssh_conn.row_needs_input_short")),
+                with(lang, i18n::t(lang, "ssh_conn.row_needs_input"), &[Details]),
+                with(
+                    lang,
+                    i18n::t(lang, "ssh_conn.row_needs_input_short"),
+                    &[Details],
+                ),
+                only(i18n::t(lang, "ssh_conn.row_needs_input_short")),
             ],
             Fail::Unreachable => vec![
-                with(lang, t("ssh_conn.row_unreachable"), &[Retry]),
-                only(t("ssh_conn.row_unreachable_short")),
+                with(lang, i18n::t(lang, "ssh_conn.row_unreachable"), &[Retry]),
+                only(i18n::t(lang, "ssh_conn.row_unreachable_short")),
             ],
             Fail::HostKeyCheckFailed => vec![
-                with(lang, t("ssh_conn.row_hk_check_failed"), &[Details]),
-                only(t("ssh_conn.row_hk_check_failed_short")),
+                with(
+                    lang,
+                    i18n::t(lang, "ssh_conn.row_hk_check_failed"),
+                    &[Details],
+                ),
+                only(i18n::t(lang, "ssh_conn.row_hk_check_failed_short")),
             ],
-            Fail::NoKeyring => detail_class(lang, t("ssh_conn.row_no_keyring")),
-            Fail::ServerNotSupported => detail_class(lang, t("ssh_conn.row_unsupported")),
-            Fail::HelperFailed => detail_class(lang, t("ssh_conn.row_helper_failed")),
+            Fail::NoKeyring => detail_class(lang, i18n::t(lang, "ssh_conn.row_no_keyring")),
+            Fail::ServerNotSupported => {
+                detail_class(lang, i18n::t(lang, "ssh_conn.row_unsupported"))
+            }
+            Fail::HelperFailed => detail_class(lang, i18n::t(lang, "ssh_conn.row_helper_failed")),
         },
     }
 }
@@ -308,19 +325,16 @@ pub fn row_layout(room: usize, name_width: usize, target_width: usize) -> (usize
 /// The title and body of the Details of a refused store file: one fixed reason, never the
 /// file's own words (SEC-S2-1).
 pub fn store_refused_text(lang: Lang, why: Refused) -> (String, String) {
-    let reason = i18n::t(
-        lang,
-        match why {
-            Refused::Link => "ssh_conn.store_refused_link",
-            Refused::NotRegular => "ssh_conn.store_refused_not_regular",
-            Refused::OtherOwner => "ssh_conn.store_refused_other_owner",
-            Refused::WritableByOthers => "ssh_conn.store_refused_writable",
-            Refused::TooLarge => "ssh_conn.store_refused_too_large",
-            Refused::TooMany => "ssh_conn.store_refused_too_many",
-            Refused::NotValid => "ssh_conn.store_refused_not_valid",
-            Refused::Unreadable => "ssh_conn.store_refused_unreadable",
-        },
-    );
+    let reason = match why {
+        Refused::Link => i18n::t(lang, "ssh_conn.store_refused_link"),
+        Refused::NotRegular => i18n::t(lang, "ssh_conn.store_refused_not_regular"),
+        Refused::OtherOwner => i18n::t(lang, "ssh_conn.store_refused_other_owner"),
+        Refused::WritableByOthers => i18n::t(lang, "ssh_conn.store_refused_writable"),
+        Refused::TooLarge => i18n::t(lang, "ssh_conn.store_refused_too_large"),
+        Refused::TooMany => i18n::t(lang, "ssh_conn.store_refused_too_many"),
+        Refused::NotValid => i18n::t(lang, "ssh_conn.store_refused_not_valid"),
+        Refused::Unreadable => i18n::t(lang, "ssh_conn.store_refused_unreadable"),
+    };
     (
         i18n::t(lang, "ssh_conn.store_refused_title").to_string(),
         i18n::tf(lang, "ssh_conn.store_refused_body", &[("reason", &reason)]),
