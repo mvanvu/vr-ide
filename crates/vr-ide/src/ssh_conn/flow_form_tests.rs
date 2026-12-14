@@ -348,6 +348,11 @@ impl Drop for World {
         self.rig.hold.store(false, Ordering::SeqCst);
         crate::remote::shutdown(&mut self.app);
         crate::commands::terminal::shutdown(&mut self.app);
+        // A Remove's secret deletion writes the store last; the state folder goes after it.
+        let hung = crate::ssh_conn::lifecycle::wait_workers(&mut self.app, Duration::from_secs(10));
+        if !std::thread::panicking() {
+            assert!(hung.is_empty(), "lifecycle workers still running: {hung:?}");
+        }
     }
 }
 
