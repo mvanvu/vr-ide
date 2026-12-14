@@ -1,0 +1,44 @@
+{
+  "findings": [
+    {
+      "title": "An Edit saved while the connection is connecting is silently dropped from the registry; the next Connect/Retry uses the old host, user, port or auth",
+      "file": "crates/vr-ide/src/ssh_conn/registry.rs",
+      "line": 415,
+      "severity": "major",
+      "scenario": "The row is Busy (Connecting, host-key dialog, keyring wait). The menu keeps Edit enabled, so the user opens S3, fixes the host (for example a typo that makes the connect hang until ConnectTimeout) and saves. FormRequest::Saved -> actions::reload_store -> session::load_saved_connections -> Registry::set_entries, which skips any view with a running attempt (`Some(_) => {}`). actions::check_store then stores the new file stamp, so the store is never read again until some other write changes the file. set_recovery_prefix does not write when the prefix is unchanged, and on_up's set_secret_flag runs only for a typed secret. The attempt fails as Unreachable, and Retry -> registry::connect builds the target from the stale v.entry, so it connects to the old host again. This repeats on every Retry until vr-ide restarts or another store write happens. The form still shows the new values because it reads the file. If the edit changed host or user, the form has already deleted the stored secret (AC-11), so the stale-entry connect asks for the password again and stores it bound to the old entry. No test covers an edit during an attempt (attempt_tests only calls set_entries on an idle view).",
+      "fix": "Keep the newest entry for a busy view (for example `pending: Option<SavedConnection>` set in set_entries' `Some(_)` arm) and apply it in finish_conn, in the dismissed or failed arms of pump and in place() once the attempt ends (dropping `held` on a binding change, as the idle arm does). The simpler alternative is to clear `app.ssh.actions.stamp` whenever an attempt ends, so check_store reloads. Add a flow test: Edit the host while Busy, the attempt fails, Retry, then assert that the attempt's target is the new host."
+    },
+    {
+      "title": "Connect/Retry after a login stop on a connection whose host, user or port was edited while connected tears down the new connection as 'helper failed' and orphans the old place",
+      "file": "crates/vr-ide/src/ssh_conn/registry.rs",
+      "line": 1561,
+      "severity": "major",
+      "scenario": "set_entries updates v.entry while the connection is live (Edit applies on next connect). After a drop, the Restarter still uses its own clone of the old entry, and a login stop follows (for example NeedsInput, because the host/user edit deleted the secret). The row offers Connect, and actions::run calls registry::retry, which retires the old link, sets v.refill = place and runs connect_with with the NEW entry. The login and helper start succeed. place() keeps refill because it filters only on `conn == Some(id) && live().is_none()`. App::refill_ssh then refuses because `s.target != new.target` (places.rs:362). The Err arm ends the new remote, masters and lock, and the row shows Failed{HelperFailed{detail:None}} with no explanation. refill has already been taken, so the old place stays in the window Disconnected with conn = Some(id) and its documents. The next Connect calls add_ssh and creates a second place with the same conn, and session::place_of / ssh_snapshot then pick the orphan place first.",
+      "fix": "In place(), keep refill only when the place's target equals the new target (`app.places.ssh(*p).is_some_and(|s| s.conn == Some(id) && s.live().is_none() && s.target == target)`). Otherwise add a new place and close the old one through remote::lifecycle::disconnect_place, or at least clear its `conn`, after the S8-style save/keep of its unsaved documents. Add a test: edit the host while connected, force a login stop, run Connect, and assert Connected plus a single place for the id."
+    },
+    {
+      "title": "A connection whose reconnects gave up (Offline or ServerNotSupported with its place kept) has no Disconnect, and Retry only reruns the old link: an Edit never applies and Retry can be a permanent no-op",
+      "file": "crates/vr-ide/src/commands/explorer_ssh.rs",
+      "line": 90,
+      "severity": "major",
+      "scenario": "After a drop the supervisor gives up (Failed(GaveUp)), or the link fails with Protocol or Version. lifecycle::state_of shows Failed{Offline} or Failed{ServerNotSupported} while `live` and the place remain. plan() gives these states Retry as item 1, and explorer_menu::open_ssh adds Disconnect only for Connected. registry::retry sees a non-login link state and calls retry_place: for GaveUp it runs supervisor.retry() with the Restarter's entry captured at connect time, and for Protocol/Version (not retryable) it only repeats the 'failed' notice. Connect from the menu takes the same registry::retry path. Example: the server moved, so the user edits the host and presses Retry, and it keeps dialing the old address. Test connection in the form is refused as 'in use' because live is Some. The lock stays held, so another window gets OtherWindow. The only ways out are Remove, which deletes the entry, or quitting. remote::lifecycle::close_place_asking has no non-test caller, so the old section 'x' path is gone too.",
+      "fix": "When the view keeps a place, give its Failed states a Disconnect item (plan() needs to know that a place is kept; the item is wired to actions::disconnect, which already handles S8). In registry::retry, take the login-stop path (retire_owned, then a fresh user connect that refills the place) when the link is not retryable (Protocol/Version), or when the entry's target or auth differs from the one the connection was made with."
+    },
+    {
+      "title": "A place left behind by a failed login-stop retry is not tracked by the registry: Disconnect and Remove never close it",
+      "file": "crates/vr-ide/src/ssh_conn/lifecycle.rs",
+      "line": 150,
+      "severity": "medium",
+      "scenario": "registry::retry on a login stop takes v.live, sets v.refill = place and retires the link, but the place stays in the window (conn = Some(id), Disconnected, documents open). If the new attempt then fails or is cancelled (the host-key dialog refused, the secret dialog Esc), the view has live = None. actions::disconnect and lifecycle::end_conn find no place (place_of reads live), and lifecycle::remove reads `v.live` to find the place to clean up. Remove therefore deletes the entry and its secrets but leaves the place, its server-file tabs and its plain-folder explorer rows open for a connection that no longer exists, with no forget clean-up of that place. These stay until quit.",
+      "fix": "Have place_of, end_conn and remove fall back to `v.refill` (or to `app.places` with `s.conn == Some(id)`) when live is None: Disconnect closes that place through remote::lifecycle::disconnect_place, and Remove runs forget::cleanup on it."
+    },
+    {
+      "title": "Remove during a connect can store the typed secret in the keyring after the removal deleted it",
+      "file": "crates/vr-ide/src/ssh_conn/registry.rs",
+      "line": 655,
+      "severity": "minor",
+      "scenario": "The user types the password in S9 and the login succeeds. Before the pass that reads Msg::Up, Remove is confirmed: lifecycle::remove writes the store (id pending), calls registry::stop (dismissed = true), marks the view gone and starts the secret-delete worker with storing = false. With the Secret Service this worker also calls pending_done. On the next pump, step() still handles the queued Msg::Up, and on_up has no dismissed or gone check, so it spawns vr-ide-keyring-store, which sets the secret for the removed id after (or racing) the delete. The removed connection's password stays in the keyring, and its id is no longer on pending_delete, so no later start retries the deletion (AC-11, SEC-S2-10). The window is narrow (Up processed in the same pass as the Remove answer).",
+      "fix": "In on_up, return early when `a.dismissed` is set. In lifecycle::remove, keep the id on pending_delete whenever the view still had an attempt (`attempt == true`), not only when `storing` was already set."
+    }
+  ]
+}

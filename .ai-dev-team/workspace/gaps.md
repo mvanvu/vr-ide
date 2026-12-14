@@ -19,3 +19,4 @@ Held for the user: plugin_src commits 219220c, 6865b5b, e60af2f not pushed; ques
 - FR-12 merged; its test-gap quick pass is still open.
 - 14:27 usage limit reached during the SSH2 run; see the board's last note for agents running at the cut and the resume steps.
 - 16:33 usage limit reached (leader session); board resume note has the next steps. No agent running.
+- 22:53 usage limit reached (account mvanvu) during P5 fix tasks. Agents possibly cut: P5-A continue developer (opus, worktree p5-a, uncommitted), P5-UI round-1 developer (sonnet, worktree p5-ui-r1, uncommitted).

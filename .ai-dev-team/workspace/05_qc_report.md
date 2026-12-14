@@ -6035,3 +6035,150 @@ Runs (CARGO_TARGET_DIR qa-artifacts/FR-OSSH10b/target, logs in qc1/r2_*.log), HE
 | Red replay (BASE-3/51) | mutation 1 (any SSHFP-or-changed -> DnsMismatch): red at master.rs:1228 (left HostKeyDnsMismatch, right HostKeyChanged); mutation 2 (old order, SSHFP checked first): red at master.rs:1244, the combined case (left HostKeyDnsMismatch, right HostKeyChanged); file restored, cmp identical |
 | USER-21 | git grep -i -f private terms over diff files: no hits |
 Round-1 30-run loop dropped by coordinator.
+
+## FR-HKDHINT (Verify)
+Commit 5560a994 (worktree .worktrees/fr-hkdhint). Files: en/vi_dialogs.toml (hkd_notice), 2 snapshots (s10_notices_en_80, s10_notices_vi_80), ssh_dialogs_tests.rs (en assert).
+Commands: `cargo test -p vr-ide ssh_dialogs` -> 52 passed, 0 failed; `cargo test -p vr-ide i18n` -> 34 passed, 0 failed. Red replay: en hkd_notice reverted to the old text -> `the_notices_read_as_the_spec_says` FAILED at ssh_dialogs_tests.rs:1089; restored, cmp identical. (First replay attempt ran from the wrong cwd and failed to compile for unrelated reasons; discarded and redone in the worktree.)
+Findings: none blocking. Diff touches only the intended lines; no .snap.new; no ssh-keygen -R in the notice; vi/en say the same (check DNS / ask admin, see Details); snapshots show en and vi wrap to 2 rows at 80 columns, same as the other notices.
+Note (info): vi hint says "hỏi quản trị viên" where en says "ask admin"; equivalent.
+## Rule check FR-HKDHINT
+| rule | result | evidence |
+| BASE-3 | pass | en text assert in the_notices_read_as_the_spec_says; goes red on revert |
+| GOLDEN | pass | only the hkd lines changed in 2 snaps; no .snap.new |
+| USER-21 | pass | diff uses only host.example / web-prod placeholders |
+| Copy quality | pass | en/vi natural, same meaning, fit at 80 cols (snaps), tests green; no ssh-keygen -R |
+
+## GUARD-FLAKE (finish)
+Commit 4ac9a7f3 (worktree .worktrees/guard-flake, test code only). Artifacts: $TEAM_WS/qa-artifacts/GUARD-FLAKE/qc/.
+- Build: cargo test -p vr-ide --test remote_guard --no-run (CARGO_TARGET_DIR=qc/target, via run-heavy.sh); binary copied to qc/bin/remote_guard.
+- Load loop: filter remote_guard_child (4 tests), 8 "yes > /dev/null" started by qc/load.sh and killed by PID on exit. Runs 1-13, then 14-20 (run-heavy timeout 124 cut the first script after run 13; resumed with the same binary and load). Result 20/20 ok (4 passed, 0 failed each), 81-193 s per run. See qc/load.log.
+- Red replay: cmdline helper changed to std::fs::read(...), built into qc/target_red, remote_guard_child_list_reads_an_exec_in_one_step run 2 times: both FAILED (rc=101, 0 passed 1 failed). See qc/red.log, red_run1.out, red_run2.out. File restored with cp, cmp equal to qc/remote_guard.rs.orig; git status shows only the untracked dist link.
+
+## Rule check GUARD-FLAKE
+| Rule | Result | Evidence |
+|---|---|---|
+| BASE-3 | pass | green 20/20 under load on the fix; new test red 2/2 on the reverted multi-read helper |
+| BASE-51 | pass | file copied to qc/remote_guard.rs.orig first, cp back, cmp equal (red.log, re-checked after) |
+| USER-13 | n-a | not re-checked by me; one test file changed, nothing seen in my steps that conflicts |
+| USER-21 | pass | previous qc: 0 hits (not redone) |
+
+## FR-BANNER (QC)
+Commit 8ae8dc3a (worktree .worktrees/fr-banner, team/fr-banner). Logs: qa-artifacts/FR-BANNER/qc/run1.log, run2.log.
+
+| AC | Status | Evidence |
+|---|---|---|
+| Jump banner holding SSHFP / changed-key line no longer turns a first-connection dialog into the refusal | pass | `cargo test -p vr-ide --test ssh_e2e real_sshd` x3: 4/4 ok each (jump-banner case + 3 host-key cases), 10.6s / 10.2s / 10.8s, no flake |
+| Real SSHFP mismatch, changed key, combined still refused with their classes | pass | same 3 runs (sshfp_mismatch, unknown_host_key_asks_and_changed_key_blocks, verify_host_key_dns ok); `cargo test -p vr-remote --test master`: 44 passed, 0 failed |
+
+### Red replay (BASE-3)
+master.rs copied to qc/master.rs.orig. Mutation in `Master::gone`: classify_exit given the raw stderr as the "own" source (own file as stderr), i.e. host-key classification reads stderr again. Result: master tests `master_jump_banner_holding_ssh_s_warning_lines_is_not_ssh_s_own` and `master_ssh_s_own_host_key_warnings_keep_their_class_after_any_jump_banner` FAILED (left Err(Other(255)), right HostKeyFailed / HostKeyDnsMismatch); e2e `real_sshd_jump_banner_holding_ssh_s_warning_lines_still_asks` FAILED (timed out, 61.6s, no dialog, Failed state). Restored with cp, `cmp` identical, worktree status shows only the untracked `dist`.
+Note: the mutation swaps the arguments (red by wrong class), it is not a literal revert to the pre-fix merged-read; the developer's red.log (pre-fix code, HostKeyDnsMismatch instead of HostKeyFailed) covers that form.
+
+### Socket folder leftover
+No /tmp/e2s-* state dir remains after the e2e runs; master test `master_own_log_starts_empty_for_each_master` asserts the folder and its log are gone after end (passed in the 44). No leftover.
+
+### Defects
+None.
+
+### Rule check FR-BANNER
+| Rule | Result | Evidence |
+|---|---|---|
+| AC (board row) | pass | 3x e2e + master suite above |
+| BASE-3 | pass | red replay above; developer red.log/mutation.log |
+| USER-21 | pass | fixture/test text uses only placeholders (jump.example, host.example, 192.0.2.10, localhost); my report names none else |
+| BASE-51 | pass | cp before mutation, cp back, cmp identical |
+| BASE-54 | pass | builds/logs only in qa-artifacts/FR-BANNER/ |
+| BASE-46 | pass | all runs on 8ae8dc3a |
+
+## TEST-PROC (QC round 1, 0aa96896)
+
+Logs: `$TEAM_WS/qa-artifacts/TEST-PROC/qc-r1/` (`load.sh`, `load.log`, `red.log`).
+
+| Check | Command | Result |
+|---|---|---|
+| Oracle diff | `git diff 0b06ce9b..0aa96896` and `5077869d..0aa96896`, assert/expect/panic/return lines | Nothing weaker. `carries_askpass` now returns `Result<bool,String>`: timeout and PermissionDenied are `Err` (were `true`, fail closed); `assert!(!carries)` became `assert_eq!(carries, Ok(false))`; new `assert!(own)` and a denied-environ test; the new `left_this_image` waits only for the exec to start and adds a torn-round push on timeout. |
+| Load (8 `yes`) askpass x5 | `run-heavy cargo test -p vr-ide --test remote_guard askpass` | 5/5 runs: 5 passed, 0 failed (65-76 s each) |
+| Load procfs x3 | `... -p vr-core --features test-util procfs` | 3/3: 2 passed, 0 failed |
+| Load cmdline exec x3 | `... --test ssh_e2e a_command_line_read_across_an_exec` | 3/3: 1 passed (about 2.7 s) |
+| Unloaded session | `-p vr-remote --test session` | 50 passed |
+| Unloaded leak | `-p vr-term --test leak` | 1 passed |
+| Unloaded ssh_e2e | `-p vr-ide --test ssh_e2e` | 15 passed (33.7 s) |
+| Red replay | one line added to `carries_askpass`: `Ok(_) => return Ok(false)` on an empty environ (the old fail-open); askpass tests once | `remote_guard_askpass_carry_check_reads_through_an_exec` FAILED, 4 passed 1 failed; file restored, `cmp` equal to the copy |
+
+No defects. Load PIDs were killed by PID and waited.
+
+Note: `git status --porcelain` in the worktree shows `?? dist`, a symlink to the main repo's `dist` (dated before my run; I created nothing in the tree). Every tracked file is byte-equal to HEAD.
+
+## Rule check TEST-PROC
+
+| Rule | Result |
+|---|---|
+| BASE-3 (runtime) | PASS: green 11/11 loaded runs, red on the fail-open mutation |
+| Oracles not loosened | PASS: see oracle row |
+| BASE-51 | PASS: mutation restored, `cmp` equal; only the pre-existing untracked `dist` symlink shows |
+| USER-21 | PASS: no personal names, home paths, hosts or key files in added lines or commit messages (grep) |
+
+## P5-UI (QC, 9f15a9a7)
+- Related tests: `cargo test -p vr-ide --lib -- ssh explorer status_bar remote_lifecycle i18n terminal_tests terminal_full tabs flow_tab` -> 871 passed, 0 failed, 2 ignored (qa-artifacts/P5-UI/qc/t1.log). No .snap.new; `git status` clean except dist.
+- Red replay (U1): leave_facts editor naming reverted to `t.title()` on the worktree file (original copied to qc/actions.rs.orig, restored, cmp clean): `the_disconnect_question_names_running_tabs_as_the_strip_does` FAILED (qc/red.log).
+- m5: no "thanh khám phá" in any vi toml/src (only in older team notes/ui-spec under .ai-dev-team). m6/m7/l8 goldens and keys present (tests green).
+- USER-21: added lines use example.com/host.example/web-prod; no foreign names found.
+- DEFECT (low, l9 partial): docs/remote.md still has `!` in status examples at lines 73 (`! host key changed · Details`), 88 (`! offline · Retry`), 138 (`! keyring locked · Retry`); the offline golden status line reads `offline · Retry` with no `!`. Line 79 was fixed.
+
+## Rule check P5-UI
+| Rule | Result |
+|---|---|
+| Findings U1-U4, m5-m7, l8 at runtime | pass |
+| l9 | partial (3 residual `!` examples, low) |
+| BASE-3 runtime half | pass (U1 replay red); U2-U4 red proofs per dev red.log not replayed |
+| no .snap.new / git clean | pass |
+| USER-21 | pass |
+
+## P5-UI round 1 re-check (3581b260)
+- Tests (worktree p5-ui-r1): `cargo test -p vr-ide --lib -- ssh_dialogs explorer remote_lifecycle status_bar i18n` -> 330 passed, 0 failed (qa-artifacts/P5-UI/qc/r1_t.log).
+- Red replay: en_dialogs.toml hkd_notice set back to 9f15a9a7 text (copy in qc/en_dialogs.toml.r1orig, restored, cmp clean): `the_sshfp_notice_carries_a_remedy_hint` FAILED (qc/r1_red.log).
+- docs/remote.md: the only `!` left in a backticked span is line 79, which names the row glyph (not a status example); status examples at 73/88/138 now carry no `!` and match goldens (`offline · Retry`, `keyring locked`/`host key changed · Details` forms). No .snap.new; git status clean except dist.
+- l9 defect from round 0: closed.
+
+## P5-A (QC, 4ce627a1)
+Logs in `$TEAM_WS/qa-artifacts/P5-A/qc/`. Worktree `.worktrees/p5-a`; `git status` at the end: only `dist` untracked.
+1. `cargo test -p vr-ide --lib ssh_conn` -> 345 passed, 0 failed, 2 ignored (c1a.log). `-- remote_lifecycle places session remote::` -> 121 passed, 0 failed (c1b.log).
+2. The 9 new tests x3 under load (8 `yes` for 200 s via xargs, timed out by itself): 9 passed / 0 failed each time (load1-3.log), ~2.1 s each; no timing oracle seen (waits are polling with 5-10 s ceilings).
+3. Red replays (copy at qc/registry.rs.orig, restored with cp, cmp identical):
+   - S3: only dropping `a.dismissed` in on_up stays GREEN (defense in depth: `stop` also clears `a.typed`); dropping both the on_up guard and the `a.typed = None` in `stop` -> RED `nothing stored for the removed id` left 1 right 0 (red_s3.log).
+   - C2: place()'s refill target-comparison arm disabled -> RED `timed out waiting for connected` (red_c2.log).
+4. `cargo test -p vr-ide --test ssh_e2e` -> 15 passed, 0 failed, no skips (e2e.log), real sshd ran. AC-9/10/11 lifecycle (disconnect closes all, drop/Retry, Edit/Remove secret deletion) are covered by the lib lifecycle tests above plus sec_s2_28 canary sweep e2e.
+5. SEC-S2-10: S3 test asserts no keyring set, no keyring holding, id stays in pending_delete: pass.
+6. USER-21: added test hosts only `box.example`, `moved.example`: pass.
+Defects: none. Note: the on_up guard alone is not covered independently of `stop`'s clear (low; belt and braces).
+
+## Rule check P5-A
+| Rule | Result |
+|---|---|
+| Finding acceptance at runtime (C1,C2,C3-part,S1,S2,S3,M4) | pass (9 tests green, 3x under load) |
+| BASE-3 runtime | pass (green 3x load; red on S3 and C2 mutations) |
+| AC-9/10/11 | pass |
+| SEC-S2-10 | pass |
+| git status clean except dist | pass |
+| USER-21 | pass |
+
+## QC P5-A round 1 (9d595189)
+Artifacts: $TEAM_WS/qa-artifacts/P5-A/qc-r1/ (load*.log, red.log, ssh.log, rel.log, e2e.log).
+- Loaded runs (8 `yes` stopped by own pids), 3x, 5 round-1 tests + AC-9 test: each run exit 0, `6 passed; 0 failed` (2.1-2.2s). No flake.
+- Red replay (BASE-3/51): registry.rs on_keyring `edited_since` refusal removed, CWE-451 test `an_edit_saved_while_the_keyring_answers_asks_nobody_and_gives_nothing` FAILED (`timed out waiting for refusal`, attempt_tests.rs:359); cp back, `cmp` equal; worktree clean.
+- `cargo test -p vr-ide --lib ssh_conn`: exit 0, 350 passed / 0 failed / 2 ignored.
+- `-- remote_lifecycle places session remote::`: exit 0, 121 passed / 0 failed.
+- `--test ssh_e2e` (real sshd): exit 0, 15 passed / 0 failed.
+- USER-21: added lines of 4ce627a1..9d595189 name only host.example / moved.example (+ generic `/home/user` path). Clean.
+- Findings: none.
+
+## Rule check
+| Rule | Status | Evidence |
+|---|---|---|
+| AC-9 | pass | a_place_left_by_a_failed_login_stop_retry_is_closed_by_disconnect_and_remove ok 3x loaded + in ssh run |
+| AC-11 | pass | an_edit_of_a_binding_field_drops_the_held_secret_from_the_restarts in ssh_conn run (350/0) |
+| SEC-S2-9 | pass | CWE-451 tests green; red when on_keyring check removed; dialog test names attempt host |
+| SEC-S2-10 | pass | a_remove_during_the_login_stores_no_typed_secret... in ssh_conn run green |
+| BASE-3 | pass | red replay on on_keyring guard; developer's red logs for others |
+| BASE-51 | pass | copy in qc-r1/registry.rs.orig, cmp equal |
+| USER-21 | pass | grep above |
