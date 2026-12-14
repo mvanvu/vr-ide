@@ -1861,3 +1861,32 @@ fn remove_drops_the_held_secret_the_restarts_read() {
     );
     crate::remote::wait_closed(&mut w.app);
 }
+
+/// FR-DISC: a failed retry leaves its place for the next connect with no live link; the row's
+/// menu offers Disconnect after item 1 and Disconnect ends that place (no orphan).
+#[test]
+fn a_failed_retry_place_without_a_link_offers_disconnect_in_the_row_menu() {
+    use crate::commands::explorer_menu::{MenuAction, open_ssh};
+    use crate::ssh_conn::model::SshAction;
+    let mut w = World::one(AuthKind::Password);
+    let place = w.up(A);
+    login_stop(&mut w);
+    registry::retry(&mut w.app, A);
+    w.until("the retry failed", |w| {
+        !registry::list(&w.app)[0].busy() && matches!(w.state(A), Some(ConnState::Failed { .. }))
+    });
+    assert!(w.app.places.ssh(place).is_some(), "kept");
+    assert!(
+        registry::list(&w.app)[0].live.is_none(),
+        "the kept place has no live link"
+    );
+    crate::ssh_conn::actions::show_section(&mut w.app);
+    open_ssh(&mut w.app, A, false, 1, 1);
+    let items = &w.app.explorer.menu.as_ref().expect("menu").items;
+    assert_eq!(items[1].action, MenuAction::Ssh(SshAction::Disconnect, A));
+    assert!(items[1].enabled);
+    w.app.explorer.menu = None;
+    crate::ssh_conn::actions::run(&mut w.app, SshAction::Disconnect, A);
+    assert!(w.app.places.ssh(place).is_none(), "no orphan place");
+    crate::remote::wait_closed(&mut w.app);
+}
