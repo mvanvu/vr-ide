@@ -469,21 +469,19 @@ fn in_leave(app: &App, i: usize, leave: Leave) -> bool {
     }
 }
 
-/// What `leave` would end now.
-pub fn counts(app: &App, leave: Leave) -> Counts {
+/// What disconnecting place `id` would end now.
+pub fn counts(app: &App, id: PlaceId) -> Counts {
     // One pass: a tab's status is set by its reader thread and may change between reads.
     let mut remote_terminals = 0;
     for t in app.terminal.tabs.iter().filter(|t| t.running()) {
-        if let Leave::Place(id) = leave
-            && t.place() == id
-        {
+        if t.place() == id {
             remote_terminals += 1;
         }
     }
     Counts {
         unsaved: (0..app.docs.len())
-            .filter(|&i| in_leave(app, i, leave) && app.docs[i].is_modified())
-            .map(|i| doc_name(app, i, leave == Leave::Quit))
+            .filter(|&i| in_leave(app, i, Leave::Place(id)) && app.docs[i].is_modified())
+            .map(|i| doc_name(app, i, false))
             .collect(),
         remote_terminals,
     }
@@ -493,7 +491,7 @@ pub fn counts(app: &App, leave: Leave) -> Counts {
 /// and, when `programs`, the names of its running tabs whose foreground is not the shell (or
 /// cannot be told).
 fn leave_facts(app: &App, id: PlaceId, programs: bool) -> LeaveFacts {
-    let c = counts(app, Leave::Place(id));
+    let c = counts(app, id);
     let running = if programs {
         (app.terminal.tabs.iter())
             .filter(|t| t.place() == id && t.running() && !t.shell_in_foreground())
@@ -558,10 +556,7 @@ pub fn answer_leave(app: &mut App, leave: Leave, button: usize) {
                 if !files.is_empty() {
                     let list: Vec<String> = files.iter().map(|f| f.display().to_string()).collect();
                     let text = app.tf("quit.kept", &[("files", &list.join(", "))]);
-                    match leave {
-                        Leave::Quit => app.exit_messages.push(text),
-                        Leave::Place(_) => app.info(text),
-                    }
+                    app.info(text);
                 }
                 go(app, leave);
             }

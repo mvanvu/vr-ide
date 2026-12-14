@@ -688,7 +688,7 @@ fn answered(app: &mut App, a: Answer) {
 /// What disconnecting `id` (up as `place`) ends: its unsaved files, its tabs running a program
 /// other than the shell, its terminals.
 fn leave_facts(app: &App, id: ConnId, place: PlaceId) -> LeaveFacts {
-    let unsaved = rlife::counts(app, rlife::Leave::Place(place)).unsaved;
+    let unsaved = rlife::counts(app, place).unsaved;
     let t = &app.terminal;
     let running = (t.editor.iter().filter(|t| t.conn() == Some(id)))
         .chain(t.tabs.iter().filter(|t| t.place() == place))
@@ -902,9 +902,7 @@ fn finish_waiting(
     let jobs = crate::place_jobs::pending(app);
     let mut kept = Vec::new();
     for (id, place) in waiting {
-        let unsaved = !rlife::counts(app, rlife::Leave::Place(place))
-            .unsaved
-            .is_empty();
+        let unsaved = !rlife::counts(app, place).unsaved.is_empty();
         if !unsaved {
             done(app, id);
         } else if jobs == 0 {
