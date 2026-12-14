@@ -1088,7 +1088,7 @@ fn the_notices_read_as_the_spec_says() {
     );
     assert_eq!(
         en(Note::HostKeyDnsMismatch),
-        "web-prod: the host key of host.example does not match its SSHFP record; not connected (Details in its explorer menu)"
+        "web-prod: the host key of host.example does not match its SSHFP record; not connected. Check DNS or ask admin (see Details)"
     );
     assert_eq!(
         en(Note::Mismatch(SecretKind::Password)),
