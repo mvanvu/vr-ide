@@ -72,7 +72,7 @@ impl Fake {
             prefix: Mutex::new(None),
             install: tempfile::tempdir().unwrap(),
             handles: Mutex::new(Vec::new()),
-            state: tempfile::tempdir().unwrap(),
+            state: crate::tmp_tests::short_dir(".tmp"),
             on_close: Mutex::new(None),
             uninstalls: Mutex::new(Vec::new()),
             on_uninstall: Mutex::new(None),

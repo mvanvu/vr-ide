@@ -103,7 +103,7 @@ fn term_fake_app(root: &Path, g: Grid) -> App {
 
 /// A project folder with `src/x.rs` of 60 numbered lines.
 fn project() -> tempfile::TempDir {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::tmp_tests::short_dir(".tmp");
     std::fs::create_dir(dir.path().join("src")).unwrap();
     let text: String = (1..=60).map(|n| format!("line {n}\n")).collect();
     std::fs::write(dir.path().join("src/x.rs"), text).unwrap();

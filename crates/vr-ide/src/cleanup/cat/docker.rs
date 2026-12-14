@@ -928,7 +928,7 @@ exit 0
 
     impl Rig {
         fn new() -> Rig {
-            let tmp = tempfile::tempdir().unwrap();
+            let tmp = crate::tmp_tests::short_dir(".tmp");
             let (bin, rec, utils, run) = (
                 tmp.path().join("bin"),
                 tmp.path().join("rec"),

@@ -348,6 +348,11 @@ impl Drop for World {
         self.rig.hold.store(false, Ordering::SeqCst);
         crate::remote::shutdown(&mut self.app);
         crate::commands::terminal::shutdown(&mut self.app);
+        // A Remove's secret deletion writes the store last; the state folder goes after it.
+        let hung = crate::ssh_conn::lifecycle::wait_workers(&mut self.app, Duration::from_secs(10));
+        if !std::thread::panicking() {
+            assert!(hung.is_empty(), "lifecycle workers still running: {hung:?}");
+        }
     }
 }
 
@@ -357,7 +362,7 @@ impl World {
     }
 
     fn with(secrets: Secrets) -> World {
-        let dir = tempfile::Builder::new().prefix("ff-").tempdir().unwrap();
+        let dir = crate::tmp_tests::short_dir("ff-");
         let base = dir.path().canonicalize().unwrap();
         let state = base.join("state");
         let folder = base.join("project-a");

@@ -249,7 +249,7 @@ mod tests {
 
     #[test]
     fn cli_resolves_root() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::tmp_tests::short_dir(".tmp");
         let base = tmp.path().canonicalize().unwrap();
 
         // no arg -> cwd
@@ -291,7 +291,7 @@ mod tests {
 
     #[test]
     fn cli_opens_each_folder_as_a_root() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::tmp_tests::short_dir(".tmp");
         let base = tmp.path().canonicalize().unwrap();
         for d in ["api/src", "web", "lib"] {
             std::fs::create_dir_all(base.join(d)).unwrap();

@@ -305,6 +305,35 @@ pub(crate) fn wait_pending_deletes(app: &mut App) {
     }
 }
 
+/// Waits, at most `limit` in all, for every lifecycle worker of the window: the first pass, the
+/// pending-deletion retry and each removed connection's secret deletion, whose last step writes
+/// the store (tests: the state folder goes only after its last write). Returns the workers still
+/// running at the limit; a worker that ended without a word counts as ended.
+#[cfg(test)]
+pub(crate) fn wait_workers(app: &mut App, limit: Duration) -> Vec<String> {
+    use std::sync::mpsc::RecvTimeoutError;
+    let end = Instant::now() + limit;
+    let life = &mut app.ssh.registry.life;
+    let mut hung = Vec::new();
+    let left = || end.saturating_duration_since(Instant::now());
+    if let Some(rx) = life.first.take()
+        && rx.recv_timeout(left()) == Err(RecvTimeoutError::Timeout)
+    {
+        hung.push("first pass".to_string());
+    }
+    if let Some(rx) = life.pending.take()
+        && rx.recv_timeout(left()) == Err(RecvTimeoutError::Timeout)
+    {
+        hung.push("pending-deletion retry".to_string());
+    }
+    for (id, rx) in std::mem::take(&mut life.deletes) {
+        if let Err(RecvTimeoutError::Timeout) = rx.recv_timeout(left()) {
+            hung.push(format!("secret deletion of {id:?}"));
+        }
+    }
+    hung
+}
+
 /// Secret deletions that failed are told once.
 fn told_deletes(app: &mut App) {
     let reg = &mut app.ssh.registry;
