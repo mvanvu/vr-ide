@@ -318,7 +318,7 @@ const SOCKET_FILES: [&str; 2] = [SOCKET_NAME, "askpass"];
 /// `<state>/cm` and the runtime fallback (SEC-S2-14, SEC-S2-22). A base folder that fails the
 /// private-folder checks is left alone; so is an entry that is not a private folder of this
 /// uid, one whose pid runs (or cannot be told dead), and one holding anything but sockets named
-/// like vr-ide's. Returns the folders removed.
+/// like vr-ide's and the master's own log file [`LOG_NAME`]. Returns the folders removed.
 pub fn sweep_stale(state_dir: &Path, runtime_dir: Option<&Path>) -> Vec<PathBuf> {
     let mut bases = vec![state_dir.join("cm")];
     if let Some(rt) =

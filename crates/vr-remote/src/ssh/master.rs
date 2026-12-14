@@ -8,7 +8,7 @@
 //!   `ForkAfterAuthentication=no`, so a config that forks cannot move it out of reach;
 //! - always carries `LogLevel=ERROR`, `VisualHostKey=no`, `FingerprintHash=sha256` and an
 //!   explicit `StrictHostKeyChecking` mapped from `ssh -G -N` ([`HostKeyCheck`]): the
-//!   changed-key marker stays on stderr, the host key prompt keeps one shape, and no config
+//!   changed-key marker goes to ssh's own log, the host key prompt keeps one shape, and no config
 //!   block can turn the host key check off;
 //! - always carries `-E <socket folder>/log` ([`OwnLines`]): ssh writes its own lines (its
 //!   warnings, its refusal, its errors) to that file, apart from the stderr it shares with a
@@ -739,6 +739,20 @@ fn spawn_on_spawner(cmd: Command) -> io::Result<Proc> {
         .map_err(|_| io::Error::other("spawner thread gone"))?
 }
 
+/// Makes the log file new, then runs `start`; when it fails the file goes again, so the socket
+/// folder can still be removed.
+fn with_fresh_log<T>(
+    log: &Path,
+    start: impl FnOnce() -> io::Result<T>,
+) -> Result<(OwnLines, T), MasterError> {
+    let own = OwnLines::fresh(log).map_err(|_| MasterError::Spawn)?;
+    let Ok(started) = start() else {
+        let _ = fs::remove_file(log);
+        return Err(MasterError::Spawn);
+    };
+    Ok((own, started))
+}
+
 /// Starts the headless master: `ssh -V` (refused below [`MIN_VERSION`]), `ssh -G -N` for the
 /// host key word, then the [`master_argv`] child with `spec.env` on the spawner thread. A socket
 /// a dead master left at vr-ide's path is removed first; a live one is refused. Returns at once;
@@ -775,12 +789,11 @@ pub fn spawn_master(
     }
     cm.remove_stale_socket();
     let log = cm.log_path().ok_or(MasterError::NotOwned)?;
-    let own = OwnLines::fresh(&log).map_err(|_| MasterError::Spawn)?;
     let mut cmd = ep.command(&words);
     for (k, v) in &spec.env {
         cmd.env(k, v);
     }
-    let proc = spawn_on_spawner(cmd).map_err(|_| MasterError::Spawn)?;
+    let (own, proc) = with_fresh_log(&log, || spawn_on_spawner(cmd))?;
     Ok(Master {
         proc,
         own,
@@ -891,11 +904,18 @@ impl Master {
 
     /// What the master printed, for an explicit Details view through `error::details`; never
     /// logged: the last bytes of its stderr (a ProxyJump or `ProxyCommand` child's output, a jump
-    /// host's banner included), then the last bytes of ssh's own lines ([`OwnLines`]). Waits up
+    /// host's banner included, trimmed from its front so that ssh's own lines fit in Details), then the
+    /// last bytes of ssh's own lines ([`OwnLines`]). Waits up
     /// to 2 s for stderr to end, so call it once the master is gone.
     pub fn stderr_tail(&self) -> Vec<u8> {
         let mut out = self.proc.stderr_tail();
         let own = self.own.read();
+        // Details keeps only its first DETAILS_MAX bytes: stderr gives way so that ssh's own
+        // lines, which come last, always fit.
+        let room = crate::error::DETAILS_MAX.saturating_sub(own.len() + 1);
+        if out.len() > room {
+            out.drain(..out.len() - room);
+        }
         if !own.is_empty() && !out.is_empty() && !out.ends_with(b"\n") {
             out.push(b'\n');
         }
@@ -922,6 +942,17 @@ mod tests {
     use std::io::Write;
 
     use super::*;
+
+    #[test]
+    fn a_failed_start_leaves_no_log_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("log");
+        let got = with_fresh_log(&log, || Err::<(), _>(io::Error::other("no ssh")));
+        assert!(matches!(got, Err(MasterError::Spawn)));
+        assert!(!log.exists(), "the log goes with the failed start");
+        let ok = with_fresh_log(&log, || Ok(7));
+        assert!(ok.is_ok() && log.exists());
+    }
 
     #[test]
     fn own_lines_read_keeps_the_last_tail_bytes() {

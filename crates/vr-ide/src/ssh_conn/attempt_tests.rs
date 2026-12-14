@@ -1346,7 +1346,7 @@ fn host_key_question_after_a_secret_is_refused() {
 /// OpenSSH 10.2p1's stderr (`LogLevel=ERROR`) when the host's SSHFP record in DNS does not match
 /// the key it sent, written before its unknown-host-key question; the fingerprint is a
 /// placeholder.
-const SSHFP_MISMATCH_STDERR: &str = "\
+const SSHFP_MISMATCH_LINES: &str = "\
 @@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@\r\n\
 @    WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!     @\r\n\
 @@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@\r\n\
@@ -1367,7 +1367,7 @@ fn host_key_question_after_ssh_s_sshfp_mismatch_warning_is_refused() {
     for exit in [MasterExit::HostKeyFailed, MasterExit::HostKeyDnsMismatch] {
         let mut w = World::new(AuthKind::Default);
         let n = w.connect(Started::User);
-        *w.rig.own.lock().unwrap() = SSHFP_MISMATCH_STDERR.as_bytes().to_vec();
+        *w.rig.own.lock().unwrap() = SSHFP_MISMATCH_LINES.as_bytes().to_vec();
         w.rig.ask(
             n,
             PromptClass::HostKey {
@@ -1457,7 +1457,7 @@ fn host_key_question_after_a_jump_banner_with_ssh_s_warning_lines_opens_the_dial
     let mut w = World::new(AuthKind::Default);
     let n = w.connect(Started::User);
     *w.rig.tail.lock().unwrap() = banner.as_bytes().to_vec();
-    *w.rig.own.lock().unwrap() = SSHFP_MISMATCH_STDERR.as_bytes().to_vec();
+    *w.rig.own.lock().unwrap() = SSHFP_MISMATCH_LINES.as_bytes().to_vec();
     w.rig.ask(n, question(), "h");
     w.until("refusal", |w| has(&w.rig.log, "refuse:h"));
     assert!(!w.asked_host_key());
