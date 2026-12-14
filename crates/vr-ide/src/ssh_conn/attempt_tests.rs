@@ -69,7 +69,10 @@ struct Rig {
     waits: Mutex<VecDeque<Result<(), MasterExit>>>,
     master_err: Mutex<Option<MasterError>>,
     exe_err: Mutex<Option<io::ErrorKind>>,
+    /// What the master printed (its stderr, then ssh's own lines).
     tail: Mutex<Vec<u8>>,
+    /// ssh's own lines while the master runs.
+    own: Mutex<Vec<u8>>,
     keeps_host_keys: Mutex<bool>,
     helper: Mutex<Option<Result<Remote, ConnectError>>>,
     root: Mutex<Option<Result<PathBuf, String>>>,
@@ -174,9 +177,9 @@ impl MasterHandle for FakeMaster {
         self.0.tail.lock().unwrap().clone()
     }
 
-    fn stderr_now(&self) -> StderrNow {
+    fn own_lines_now(&self) -> OwnLinesNow {
         let rig = self.0.clone();
-        Arc::new(move || rig.tail.lock().unwrap().clone())
+        Arc::new(move || rig.own.lock().unwrap().clone())
     }
 
     fn end(self: Box<Self>, _link: &Link) {
@@ -1356,7 +1359,7 @@ Please contact your system administrator.\r\n\
 Update the SSHFP RR in DNS with the new host key to get rid of this message.\r\n";
 
 /// D-SSH2-79: the question ssh asks after a non-matching SSHFP record is the same as with no
-/// record; only ssh's stderr before it differs. It is read when the question arrives: no dialog,
+/// record; only ssh's own lines before it differ. They are read when the question arrives: no dialog,
 /// the question refused, and the attempt ends blocking with its own reason, both when the
 /// master's end is read as a plain refusal and when it is read as the SSHFP mismatch.
 #[test]
@@ -1364,7 +1367,7 @@ fn host_key_question_after_ssh_s_sshfp_mismatch_warning_is_refused() {
     for exit in [MasterExit::HostKeyFailed, MasterExit::HostKeyDnsMismatch] {
         let mut w = World::new(AuthKind::Default);
         let n = w.connect(Started::User);
-        *w.rig.tail.lock().unwrap() = SSHFP_MISMATCH_STDERR.as_bytes().to_vec();
+        *w.rig.own.lock().unwrap() = SSHFP_MISMATCH_STDERR.as_bytes().to_vec();
         w.rig.ask(
             n,
             PromptClass::HostKey {
@@ -1390,14 +1393,14 @@ fn host_key_question_after_ssh_s_sshfp_mismatch_warning_is_refused() {
     }
 }
 
-/// With no warning on ssh's stderr (no SSHFP record, VerifyHostKeyDNS off) the question opens
+/// With no warning in ssh's own lines (no SSHFP record, VerifyHostKeyDNS off) the question opens
 /// the dialog (AC-4). An automatic connect refuses every host key question; a master that then
 /// ended with ssh's SSHFP line ends blocking with that reason, not "host key unknown".
 #[test]
 fn host_key_question_without_ssh_s_warning_opens_the_dialog() {
     let mut w = World::new(AuthKind::Default);
     let n = w.connect(Started::User);
-    *w.rig.tail.lock().unwrap() = b"Warning: something else\r\n".to_vec();
+    *w.rig.own.lock().unwrap() = b"Warning: something else\r\n".to_vec();
     w.rig.ask(
         n,
         PromptClass::HostKey {
@@ -1427,6 +1430,40 @@ fn host_key_question_without_ssh_s_warning_opens_the_dialog() {
     assert!(!w.asked_host_key());
     assert_eq!(w.failed(), Some(Fail::HostKeyDnsMismatch));
     assert!(w.view().automation_stopped());
+}
+
+/// FR-BANNER: a jump host's banner on the master's stderr holding ssh's SSHFP line and its
+/// changed-key line is not read when the question arrives: the dialog opens. ssh's own warning
+/// beside the same banner still refuses.
+#[test]
+fn host_key_question_after_a_jump_banner_with_ssh_s_warning_lines_opens_the_dialog() {
+    let banner = "Welcome to jump.example\r\n\
+        @    WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!     @\r\n\
+        Update the SSHFP RR in DNS with the new host key to get rid of this message.\r\n";
+    let question = || PromptClass::HostKey {
+        key_type: "ED25519".into(),
+        fingerprint: format!("SHA256:{}", "A".repeat(43)),
+    };
+    let mut w = World::new(AuthKind::Default);
+    let n = w.connect(Started::User);
+    *w.rig.tail.lock().unwrap() = banner.as_bytes().to_vec();
+    w.rig.ask(n, question(), "h");
+    w.until("question", |w| w.asked_host_key());
+    assert!(!has(&w.rig.log, "refuse:h"));
+    let id = w.id();
+    registry::stop(&mut w.app, id);
+    w.settle("stop");
+
+    let mut w = World::new(AuthKind::Default);
+    let n = w.connect(Started::User);
+    *w.rig.tail.lock().unwrap() = banner.as_bytes().to_vec();
+    *w.rig.own.lock().unwrap() = SSHFP_MISMATCH_STDERR.as_bytes().to_vec();
+    w.rig.ask(n, question(), "h");
+    w.until("refusal", |w| has(&w.rig.log, "refuse:h"));
+    assert!(!w.asked_host_key());
+    w.rig.wait_result(Err(MasterExit::HostKeyDnsMismatch));
+    w.settle("end");
+    assert_eq!(w.failed(), Some(Fail::HostKeyDnsMismatch));
 }
 
 #[test]

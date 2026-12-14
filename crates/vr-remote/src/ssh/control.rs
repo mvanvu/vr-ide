@@ -23,6 +23,8 @@ pub const SOCKET_PATH_MAX: usize = 90;
 /// Deadline of `-O check`, `-O exit` and `-G`: all three stay on the local machine.
 pub const CONTROL_TIMEOUT: Duration = Duration::from_secs(10);
 const SOCKET_NAME: &str = "m";
+/// ssh's own log lines of the master (`ssh -E`), beside its socket.
+const LOG_NAME: &str = "log";
 /// Folders a runtime folder must not be under.
 const REFUSED: [&str; 3] = ["/tmp", "/var/tmp", "/dev/shm"];
 
@@ -198,6 +200,12 @@ impl ControlMaster {
         self.socket.as_deref()
     }
 
+    /// The file the headless master writes ssh's own log lines to (`ssh -E`), beside vr-ide's
+    /// socket; `None` with the user's `ControlPath`.
+    pub fn log_path(&self) -> Option<PathBuf> {
+        self.socket.as_deref().map(|s| s.with_file_name(LOG_NAME))
+    }
+
     /// Whether vr-ide owns the master (and may send `-O exit`).
     pub fn owned(&self) -> bool {
         self.socket.is_some()
@@ -281,6 +289,9 @@ impl ControlMaster {
     /// Removes a leftover socket and the window's socket folder once it is empty.
     pub(crate) fn remove_socket_dir(&self) {
         self.remove_stale_socket();
+        if let Some(log) = self.log_path() {
+            let _ = fs::remove_file(log);
+        }
         if let Some(dir) = self.socket.as_deref().and_then(Path::parent) {
             let _ = fs::remove_dir(dir);
         }
@@ -299,7 +310,8 @@ fn parse_master_pid(stderr: &[u8]) -> Option<i32> {
     })
 }
 
-/// Files a window's socket folder may hold: the control socket and the askpass socket.
+/// Sockets a window's socket folder may hold: the control socket and the askpass socket. Beside
+/// them it may hold the master's log file [`LOG_NAME`].
 const SOCKET_FILES: [&str; 2] = [SOCKET_NAME, "askpass"];
 
 /// Removes the socket folders `<pid>-<6 hex>` of windows whose process is gone, under
@@ -359,16 +371,19 @@ fn pid_alive(pid: i32) -> bool {
     )
 }
 
-/// Removes the sockets of a dead window's folder; `false` (nothing removed) when it holds
-/// anything else.
+/// Removes the sockets and the master's log file of a dead window's folder; `false` (nothing
+/// removed) when it holds anything else.
 fn clear_sockets(dir: &Path) -> bool {
     let Ok(entries) = fs::read_dir(dir) else {
         return false;
     };
     let mut sockets = Vec::new();
     for e in entries.flatten() {
-        let ok = SOCKET_FILES.iter().any(|n| e.file_name() == *n)
-            && fs::symlink_metadata(e.path()).is_ok_and(|m| m.file_type().is_socket());
+        let name = e.file_name();
+        let ok = fs::symlink_metadata(e.path()).is_ok_and(|m| {
+            (SOCKET_FILES.iter().any(|n| name == *n) && m.file_type().is_socket())
+                || (name == LOG_NAME && m.file_type().is_file())
+        });
         if !ok {
             return false;
         }

@@ -27,8 +27,8 @@ use vr_remote::ssh::argv::{ASKPASS_ENV, FORBIDDEN, HOST_KEY_WORDS, forbidden_wor
 use vr_remote::ssh::control::{ControlMaster, sweep_stale};
 use vr_remote::ssh::master::{
     HostKeyCheck, MasterAuth, MasterEnd, MasterError, MasterExit, MasterSpec, SshNames,
-    SshNamesError, SshVersion, classify_exit, master_argv, master_config, parse_master_config,
-    parse_version, spawn_master, ssh_version,
+    SshNamesError, SshVersion, classify_exit, host_key_dns_mismatch, master_argv, master_config,
+    parse_master_config, parse_version, spawn_master, ssh_version,
 };
 use vr_remote::ssh::process::STDERR_TAIL;
 
@@ -224,6 +224,9 @@ fn master_argv_per_auth_kind_and_ssh_version() {
     let sock = cm.socket().expect("own socket").to_path_buf();
     let mut cp = String::from("ControlPath=");
     cp.push_str(sock.to_str().expect("utf-8"));
+    let log = cm.log_path().expect("own log");
+    assert_eq!(log, sock.with_file_name("log"), "beside the socket");
+    let log = log.to_str().expect("utf-8").to_string();
     let head = |fork: bool| {
         let mut w = vec![
             "-o",
@@ -245,6 +248,8 @@ fn master_argv_per_auth_kind_and_ssh_version() {
             "ConnectTimeout=5",
             "-o",
             "LogLevel=ERROR",
+            "-E",
+            &log,
             "-o",
             "VisualHostKey=no",
             "-o",
@@ -1120,7 +1125,7 @@ fn master_exit_reading_never_turns_an_unknown_end_into_a_known_one() {
         ),
     ] {
         assert_eq!(
-            classify_exit(code, tail),
+            classify_exit(code, tail, b""),
             want,
             "{code:?} {}",
             String::from_utf8_lossy(tail)
@@ -1151,10 +1156,14 @@ fn master_exit_reading_never_turns_an_unknown_end_into_a_known_one() {
     ] {
         for marker in [block, "Host key verification failed.\n"] {
             let tail = format!("{server}\r\n{marker}");
-            assert_eq!(classify_exit(Some(255), tail.as_bytes()), want, "{tail:?}");
+            assert_eq!(
+                classify_exit(Some(255), tail.as_bytes(), b""),
+                want,
+                "{tail:?}"
+            );
             let joined = format!("{server}{marker}");
             assert_eq!(
-                classify_exit(Some(255), joined.as_bytes()),
+                classify_exit(Some(255), joined.as_bytes(), b""),
                 want,
                 "{joined:?}"
             );
@@ -1165,9 +1174,15 @@ fn master_exit_reading_never_turns_an_unknown_end_into_a_known_one() {
     cut.push(b'\n');
     cut.extend_from_slice(block.as_bytes());
     assert_eq!(cut.len(), STDERR_TAIL);
-    assert_eq!(classify_exit(Some(255), &cut), MasterExit::Other(Some(255)));
+    assert_eq!(
+        classify_exit(Some(255), &cut, b""),
+        MasterExit::Other(Some(255))
+    );
     cut.drain(..1);
-    assert_eq!(classify_exit(Some(255), &cut), MasterExit::HostKeyChanged);
+    assert_eq!(
+        classify_exit(Some(255), &cut, b""),
+        MasterExit::HostKeyChanged
+    );
 }
 
 /// OpenSSH 10.2p1's stderr (`LogLevel=ERROR`) when a host's SSHFP record in DNS does not match
@@ -1186,7 +1201,6 @@ Update the SSHFP RR in DNS with the new host key to get rid of this message.\r\n
 
 #[test]
 fn master_sshfp_mismatch_is_read_from_ssh_s_own_lines() {
-    use vr_remote::ssh::master::host_key_dns_mismatch;
     assert!(host_key_dns_mismatch(SSHFP_MISMATCH_STDERR.as_bytes()));
     // No SSHFP record, or a matching one: ssh prints nothing before its question.
     assert!(!host_key_dns_mismatch(b""));
@@ -1220,13 +1234,13 @@ fn master_sshfp_mismatch_is_read_from_ssh_s_own_lines() {
     // `ssh-keygen -R` hint has no known_hosts line to remove.
     let ended = format!("{SSHFP_MISMATCH_STDERR}Host key verification failed.\r\n");
     assert_eq!(
-        classify_exit(Some(255), ended.as_bytes()),
+        classify_exit(Some(255), ended.as_bytes(), b""),
         MasterExit::HostKeyDnsMismatch
     );
     // A changed known_hosts key without the SSHFP line stays a changed key.
     let changed_only = ended.replace(&format!("{update}\r\n"), "");
     assert_eq!(
-        classify_exit(Some(255), changed_only.as_bytes()),
+        classify_exit(Some(255), changed_only.as_bytes(), b""),
         MasterExit::HostKeyChanged
     );
     // known_hosts holds another key and the SSHFP record does not match either (10.2p1 with
@@ -1242,19 +1256,19 @@ fn master_sshfp_mismatch_is_read_from_ssh_s_own_lines() {
          Host key verification failed.\r\n"
     );
     assert_eq!(
-        classify_exit(Some(255), both.as_bytes()),
+        classify_exit(Some(255), both.as_bytes(), b""),
         MasterExit::HostKeyChanged
     );
     assert!(host_key_dns_mismatch(both.as_bytes()));
     // The SSHFP line after ssh's refusal, or only in text the server chose, is not read.
     let after = format!("Host key verification failed.\r\n{update}\r\n");
     assert_eq!(
-        classify_exit(Some(255), after.as_bytes()),
+        classify_exit(Some(255), after.as_bytes(), b""),
         MasterExit::HostKeyFailed
     );
     let served = format!("Received disconnect from 192.0.2.10 port 22:2: x\r\n{ended}");
     assert_eq!(
-        classify_exit(Some(255), served.as_bytes()),
+        classify_exit(Some(255), served.as_bytes(), b""),
         MasterExit::Other(Some(255))
     );
 }
@@ -1330,6 +1344,176 @@ fn master_changed_host_key_is_read_from_stderr_without_any_prompt() {
     assert!(tail.contains("REMOTE HOST IDENTIFICATION HAS CHANGED"));
     m.end(&ep, &cm);
     assert!(!r.bin.join("known_hosts").exists());
+}
+
+/// ssh's SSHFP line and its changed-key line, as a jump host's userauth banner may carry them.
+const BANNER_LINES: [&str; 2] = [
+    "Update the SSHFP RR in DNS with the new host key to get rid of this message.",
+    "@    WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!     @",
+];
+
+/// A jump host's banner reaches the master's stderr through the ProxyJump child; holding ssh's
+/// exact warning lines, it still never makes a refused unknown key a changed or SSHFP-mismatched
+/// one (FR-BANNER).
+#[test]
+fn master_jump_banner_holding_ssh_s_warning_lines_is_not_ssh_s_own() {
+    for line in BANNER_LINES {
+        let r = Rig::new();
+        let (ep, cm) = (r.ep(), r.cm());
+        r.mode("hostkey-new");
+        r.set(
+            "jump-banner",
+            &format!(
+                "Welcome to jump.example\r\n{}\r\n{line}\r\n",
+                BANNER_LINES[1]
+            ),
+        );
+        let (m, up) = r.start(MasterAuth::Password);
+        assert_eq!(up, Err(MasterExit::HostKeyFailed), "{line}");
+        assert_eq!(r.prompts().len(), 1, "the question was asked");
+        let own = m.own_lines_now().read();
+        assert!(
+            !host_key_dns_mismatch(&own),
+            "read at the question: {own:?}"
+        );
+        let shown = String::from_utf8_lossy(&m.stderr_tail()).into_owned();
+        assert!(
+            shown.contains(line) && shown.contains("Host key verification failed."),
+            "Details keep both: {shown:?}"
+        );
+        m.end(&ep, &cm);
+    }
+}
+
+/// ssh's own warnings keep their classes whatever a jump host's banner holds before them: text
+/// that introduces server text, ssh's refusal line or its warning lines in the banner neither
+/// hide nor change them (no fail-open).
+#[test]
+fn master_ssh_s_own_host_key_warnings_keep_their_class_after_any_jump_banner() {
+    let banners = [
+        String::new(),
+        format!("{}\r\n{}\r\n", BANNER_LINES[0], BANNER_LINES[1]),
+        String::from(
+            "Received disconnect from 192.0.2.10 port 22:2: x\r\nHost key verification failed.\r\n",
+        ),
+        format!("{}\r\nHost key verification failed.\r\n", BANNER_LINES[0]),
+    ];
+    for banner in &banners {
+        for (mode, want) in [
+            ("hostkey-sshfp", MasterExit::HostKeyDnsMismatch),
+            ("hostkey-changed", MasterExit::HostKeyChanged),
+        ] {
+            let r = Rig::new();
+            let (ep, cm) = (r.ep(), r.cm());
+            r.mode(mode);
+            r.set("jump-banner", banner);
+            let (m, up) = r.start(MasterAuth::Password);
+            assert_eq!(up, Err(want), "{mode} after {banner:?}");
+            assert!(
+                host_key_dns_mismatch(&m.own_lines_now().read()),
+                "read at the question: {mode} after {banner:?}"
+            );
+            m.end(&ep, &cm);
+        }
+    }
+}
+
+/// The host key classes come from ssh's own lines only; the stderr a ProxyJump child shares
+/// (a jump host's banner) neither makes nor hides one. Other classes may still come from it.
+#[test]
+fn master_exit_host_key_classes_read_only_ssh_s_own_lines() {
+    let refused = b"Host key verification failed.\r\n";
+    for line in BANNER_LINES {
+        let banner = format!("Welcome\r\n{line}\r\nHost key verification failed.\r\n");
+        assert_eq!(
+            classify_exit(Some(255), refused, banner.as_bytes()),
+            MasterExit::HostKeyFailed,
+            "{line}"
+        );
+        assert_eq!(
+            classify_exit(Some(255), b"", banner.as_bytes()),
+            MasterExit::Other(Some(255)),
+            "{line}"
+        );
+    }
+    let update = format!("{}\r\n", BANNER_LINES[0]);
+    let sshfp = format!("{SSHFP_MISMATCH_STDERR}Host key verification failed.\r\n");
+    let changed = sshfp.replace(&update, "");
+    let both = format!("{SSHFP_MISMATCH_STDERR}{changed}");
+    for stderr in [
+        String::new(),
+        String::from("Received disconnect from 192.0.2.10 port 22:2: x\r\n"),
+        format!("{update}Host key verification failed.\r\n"),
+        format!("{}\r\n{}\r\n", BANNER_LINES[1], BANNER_LINES[0]),
+        "x".repeat(STDERR_TAIL),
+    ] {
+        let s = stderr.as_bytes();
+        assert_eq!(
+            classify_exit(Some(255), sshfp.as_bytes(), s),
+            MasterExit::HostKeyDnsMismatch
+        );
+        assert_eq!(
+            classify_exit(Some(255), changed.as_bytes(), s),
+            MasterExit::HostKeyChanged
+        );
+        assert_eq!(
+            classify_exit(Some(255), both.as_bytes(), s),
+            MasterExit::HostKeyChanged
+        );
+    }
+    // A jump host's refused login, printed by the ProxyJump child, still stops automation.
+    assert_eq!(
+        classify_exit(
+            Some(255),
+            b"Connection closed by UNKNOWN port 65535\r\n",
+            b"user@jump.example: Permission denied (publickey).\r\n"
+        ),
+        MasterExit::AuthFailed
+    );
+}
+
+/// Each master gets a new log file in its socket folder: a master started again in the same
+/// folder never reads the earlier one's lines, and the folder still goes at the end.
+#[test]
+fn master_own_log_starts_empty_for_each_master() {
+    let r = Rig::new();
+    let (ep, cm) = (r.ep(), r.cm());
+    let dir = cm.socket().unwrap().parent().unwrap().to_path_buf();
+    r.mode("hostkey-changed");
+    let (m, up) = r.start_with(&cm);
+    assert_eq!(up, Err(MasterExit::HostKeyChanged));
+    assert!(host_key_dns_mismatch(&m.own_lines_now().read()));
+    let log = cm.log_path().unwrap();
+    let meta = fs::symlink_metadata(&log).expect("the log");
+    assert!(
+        meta.is_file() && meta.permissions().mode() & 0o077 == 0,
+        "{meta:?}"
+    );
+    drop(m);
+    assert!(log.exists(), "the folder is kept for the next master");
+    r.mode("hostkey-new");
+    let (m, up) = r.start_with(&cm);
+    assert_eq!(
+        up,
+        Err(MasterExit::HostKeyFailed),
+        "not the earlier changed key"
+    );
+    assert!(!host_key_dns_mismatch(&m.own_lines_now().read()));
+    m.end(&ep, &cm);
+    assert!(!dir.exists(), "the folder and its log are gone");
+}
+
+/// No log file, no master: a folder in its place stops the start before any ssh runs.
+#[test]
+fn master_own_log_that_cannot_be_made_starts_no_master() {
+    let r = Rig::new();
+    let (ep, cm) = (r.ep(), r.cm());
+    fs::create_dir(cm.log_path().unwrap()).expect("mkdir");
+    assert!(matches!(
+        spawn_master(&ep, &cm, &r.spec(MasterAuth::Password), &NEVER),
+        Err(MasterError::Spawn)
+    ));
+    assert_eq!(r.read("spawned.log"), "", "no master was started");
 }
 
 #[test]
@@ -1717,6 +1901,7 @@ fn master_sweep_removes_dead_windows_folders_only() {
     let gone = make(&format!("{dead}-a1b2c3"), 0o700);
     drop(UnixListener::bind(gone.join("m")).expect("socket"));
     drop(UnixListener::bind(gone.join("askpass")).expect("socket"));
+    fs::write(gone.join("log"), "ssh's own lines\n").expect("log");
     let empty = make(&format!("{dead}-000000"), 0o700);
     let odd_file = make(&format!("{dead}-0000ff"), 0o700);
     fs::write(odd_file.join("m"), "not a socket").expect("file");
