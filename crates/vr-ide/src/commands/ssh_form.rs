@@ -829,6 +829,7 @@ pub fn fail_text(lang: Lang, fail: &Fail) -> String {
             }
         }
         Fail::HostKeyCheckFailed => i18n::t(lang, "ssh_conn.st_hk_check_failed"),
+        Fail::HostKeyDnsMismatch => i18n::t(lang, "ssh_conn.st_hk_dns_mismatch"),
         Fail::KeyringLocked => i18n::t(lang, "ssh_conn.st_keyring_locked"),
         Fail::SecretMismatch(kind) => {
             return i18n::tf(

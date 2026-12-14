@@ -1010,7 +1010,8 @@ fn reconnect_stops_the_cycle_at_once_when_the_master_restart_needs_the_user() {
         LoginStop::HostKeyUnknown,
         LoginStop::HostKeyChanged,
         LoginStop::KeyringLocked,
-        LoginStop::NeedsInput,
+        LoginStop::NeedsInput { jump: false },
+        LoginStop::NeedsInput { jump: true },
         LoginStop::Other,
     ] {
         let w = Window::new();
@@ -1313,13 +1314,13 @@ impl Host {
     }
 
     fn ep(&self) -> SshEndpoint {
-        SshEndpoint {
-            ssh: self.bin.join("ssh"),
-            target: vec![TARGET.into()],
-            path_env: std::env::var_os("PATH").unwrap_or_default(),
-            env_remove: vec!["VR_REMOTE_FAKE_INSTALL".into()],
-            cwd: self.state.clone(),
-        }
+        SshEndpoint::new(
+            self.bin.join("ssh"),
+            vec![TARGET.into()],
+            std::env::var_os("PATH").unwrap_or_default(),
+            vec!["VR_REMOTE_FAKE_INSTALL".into()],
+            self.state.clone(),
+        )
     }
 
     fn cm(&self) -> ControlMaster {

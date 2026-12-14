@@ -12,6 +12,8 @@ use crate::{GitError, Result};
 #[derive(Clone)]
 pub struct Repo {
     workdir: PathBuf,
+    /// The canonical folder discovery started from (the path, or its parent for a file).
+    start: PathBuf,
     git_dir: PathBuf,
     common_dir: PathBuf,
     pub(crate) git: Git,
@@ -112,6 +114,7 @@ impl Repo {
         git.watch_config(&git_dir, &common_dir);
         Ok(Some(Repo {
             workdir: top,
+            start,
             git_dir,
             common_dir,
             git,
@@ -138,17 +141,12 @@ impl Repo {
         self.git.shutdown();
     }
 
-    /// True when this repo was found above `root` (e.g. a dotfiles repo at `$HOME` for a
-    /// workspace root without its own `.git`); the UI labels it "parent repo".
-    pub fn is_parent_repo_of(&self, root: &Path) -> bool {
-        // A root that cannot be resolved (or whose lookup failed) is compared as given.
-        let root = self
-            .git
-            .canonicalize(root)
-            .ok()
-            .flatten()
-            .unwrap_or_else(|| root.to_path_buf());
-        root != self.workdir && root.starts_with(&self.workdir)
+    /// True when this repo was found above the folder discovery started from (e.g. a dotfiles
+    /// repo at `$HOME` for a workspace root without its own `.git`); the UI labels it "parent
+    /// repo". Discovery resolved that folder already, so no lookup is made here.
+    pub fn is_parent_repo(&self) -> bool {
+        // Discovery keeps only repos whose work tree holds the start folder.
+        self.start != self.workdir
     }
 
     /// The repo-relative form of `path` (absolute, or relative to the work tree). An error when
@@ -209,11 +207,10 @@ impl Repo {
     }
 
     /// Ahead/behind of the current branch against its upstream; `None` when detached, unborn or
-    /// without an upstream (or the upstream ref is missing).
+    /// without an upstream (or the upstream ref is missing). HEAD is not read here: git fails
+    /// `@{upstream}` on a detached HEAD and `rev-list` on an unborn branch, so a `.git` change
+    /// that asks [`Repo::head`] as well runs HEAD's reads once.
     pub fn ahead_behind(&self) -> Result<Option<AheadBehind>> {
-        if !matches!(self.head()?, Head::Branch { oid: Some(_), .. }) {
-            return Ok(None);
-        }
         let up = self.run_code(
             &[
                 "rev-parse",

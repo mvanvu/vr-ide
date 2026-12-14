@@ -188,6 +188,7 @@ pub struct Prompt {
 
 const HOST_KEY_LAST: &str = "Are you sure you want to continue connecting (yes/no/[fingerprint])? ";
 const HOST_KEY_DNS_MATCH: &str = "Matching host key fingerprint found in DNS.";
+const HOST_KEY_DNS_NO_MATCH: &str = "No matching host key fingerprint found in DNS.";
 const HOST_KEY_NO_OTHER_NAMES: &str = "This key is not known by any other names.";
 const HOST_KEY_OTHER_NAMES: &str = "This host key is known by the following other names/addresses:";
 const KEY_TYPE_MAX: usize = 32;
@@ -231,8 +232,9 @@ fn passphrase_prompt(path: &str) -> Vec<u8> {
 
 /// The unknown-host-key question, in this order and nothing else:
 /// `The authenticity of host '<host> (<address>)' can't be established.`,
-/// `<TYPE> key fingerprint is SHA256:<43 characters>.`, at most one
-/// `Matching host key fingerprint found in DNS.`, then either
+/// ssh's fingerprint line ([`fingerprint_line`]), at most one VerifyHostKeyDNS line
+/// (`Matching host key fingerprint found in DNS.` or `No matching host key fingerprint found
+/// in DNS.`), then either
 /// `This key is not known by any other names.` or the other-names heading followed by one or
 /// more lines indented by four spaces (or neither), and the closing question.
 fn host_key_question(prompt: &str, entry: &SavedConnection, g_host: &GHost) -> Option<PromptClass> {
@@ -256,7 +258,10 @@ fn host_key_question(prompt: &str, entry: &SavedConnection, g_host: &GHost) -> O
     if rest.pop()? != HOST_KEY_LAST {
         return None;
     }
-    let mut at = usize::from(rest.first() == Some(&HOST_KEY_DNS_MATCH));
+    let mut at = usize::from(matches!(
+        rest.first().copied(),
+        Some(HOST_KEY_DNS_MATCH | HOST_KEY_DNS_NO_MATCH)
+    ));
     match rest.get(at).copied() {
         None => {}
         Some(HOST_KEY_NO_OTHER_NAMES) => at += 1,
@@ -278,15 +283,21 @@ fn host_key_question(prompt: &str, entry: &SavedConnection, g_host: &GHost) -> O
     })
 }
 
-/// `<TYPE> key fingerprint is SHA256:<43 base64 characters>.` with nothing before or after.
+/// ssh's fingerprint line in one of its two fixed forms, with nothing before or after:
+/// `<TYPE> key fingerprint is SHA256:<43 base64 characters>.` (OpenSSH 9.x, `"%s key
+/// fingerprint is %s."`) or `<TYPE> key fingerprint is: SHA256:<43 base64 characters>`
+/// (OpenSSH 10.x, `"%s key fingerprint is: %s"`).
 fn fingerprint_line(line: &str) -> Option<(&str, &str)> {
-    let (key_type, rest) = line.split_once(" key fingerprint is ")?;
+    let (key_type, rest) = line.split_once(" key fingerprint is")?;
     let type_ok = !key_type.is_empty()
         && key_type.len() <= KEY_TYPE_MAX
         && key_type
             .bytes()
             .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'-');
-    let fingerprint = rest.strip_suffix('.')?;
+    let fingerprint = match rest.strip_prefix(": ") {
+        Some(fingerprint) => fingerprint,
+        None => rest.strip_prefix(' ')?.strip_suffix('.')?,
+    };
     let body = fingerprint.strip_prefix("SHA256:")?;
     let body_ok = body.len() == SHA256_LEN
         && body

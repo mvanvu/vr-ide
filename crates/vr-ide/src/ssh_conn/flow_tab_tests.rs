@@ -215,13 +215,13 @@ impl Backend for FakeBackend {
         self.0.plans.fetch_add(1, Ordering::SeqCst);
         let cm = ControlMaster::plan_owned(&req.state_dir, None)?;
         Ok(Link {
-            ep: SshEndpoint {
-                ssh: PathBuf::from("/usr/bin/ssh"),
-                target: req.words.clone(),
-                path_env: req.path_env.clone(),
-                env_remove: Vec::new(),
-                cwd: req.state_dir.clone(),
-            },
+            ep: SshEndpoint::new(
+                PathBuf::from("/usr/bin/ssh"),
+                req.words.clone(),
+                req.path_env.clone(),
+                Vec::new(),
+                req.state_dir.clone(),
+            ),
             cm,
         })
     }
@@ -390,7 +390,7 @@ impl World {
 
     /// [`World::new`] with `local` as the window's own folder.
     fn with_local(local: Option<&Path>) -> World {
-        let dir = tempfile::Builder::new().prefix("f-").tempdir().unwrap();
+        let dir = crate::tmp_tests::short_dir("f-");
         let base = dir.path().canonicalize().unwrap();
         let state = base.join("state");
         let folder = base.join("project-a");
@@ -908,7 +908,7 @@ fn remove_and_a_disconnect_after_a_give_up_close_every_tab() {
 /// click connects and opens the one tab of that connect.
 #[test]
 fn a_restore_opens_nothing_until_the_click_which_opens_one_tab() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::tmp_tests::short_dir("f-");
     let base = dir.path().canonicalize().unwrap();
     let state = base.join("state");
     let folder = base.join("project-a");

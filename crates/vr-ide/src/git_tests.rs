@@ -48,7 +48,7 @@ impl Fixture {
 
     /// A temp folder `<tmp>/<name>` with a hermetic home and no repo.
     pub fn bare_dir(name: &str) -> Fixture {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::tmp_tests::short_dir(".tmp");
         let base = tmp.path().canonicalize().unwrap();
         let home = base.join("home");
         let dir = base.join(name);

@@ -8,8 +8,11 @@
 //!   `ForkAfterAuthentication=no`, so a config that forks cannot move it out of reach;
 //! - always carries `LogLevel=ERROR`, `VisualHostKey=no`, `FingerprintHash=sha256` and an
 //!   explicit `StrictHostKeyChecking` mapped from `ssh -G -N` ([`HostKeyCheck`]): the
-//!   changed-key marker stays on stderr, the host key prompt keeps one shape, and no config
+//!   changed-key marker goes to ssh's own log, the host key prompt keeps one shape, and no config
 //!   block can turn the host key check off;
+//! - always carries `-E <socket folder>/log` ([`OwnLines`]): ssh writes its own lines (its
+//!   warnings, its refusal, its errors) to that file, apart from the stderr it shares with a
+//!   ProxyJump or `ProxyCommand` child, where a jump host's banner lands;
 //! - is started from one long-lived thread (`PR_SET_PDEATHSIG` follows the forking thread) as
 //!   the leader of a new session: no controlling terminal, stdin `/dev/null`, its own process
 //!   group, SIGTERM when vr-ide dies;
@@ -18,17 +21,19 @@
 //!   (a `ProxyCommand` that ignores SIGHUP) gets SIGKILL;
 //! - takes no option before the host but `-p <port>` and `-l <user>`.
 //!
-//! Its stderr is kept only as a tail for an explicit Details view and is never logged
-//! (SEC-S2-20); [`MasterExit`] is read from the exit code and ssh's own local lines, never from
-//! text the server chose.
+//! Its stderr and its own lines are kept only as tails for an explicit Details view and are never
+//! logged (SEC-S2-20); [`MasterExit`] is read from the exit code and ssh's own local lines, never
+//! from text the server chose.
 
 use std::ffi::OsString;
+use std::fs;
 use std::io;
-use std::path::PathBuf;
+use std::os::unix::fs::{FileExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender};
+use std::sync::{Arc, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -169,7 +174,8 @@ pub enum SshNamesError {
     Missing(&'static str),
     /// The key has no value, more than one word, is printed twice, (`port`) is not a plain
     /// decimal number in 1..=65535, or (the names) holds a control, BIDI or invisible format
-    /// character or starts with `-`.
+    /// character, a shell metacharacter that OpenSSH refuses in a host name (`hostname` and
+    /// `hostkeyalias`), or starts with `-`.
     Malformed(&'static str),
 }
 
@@ -178,7 +184,9 @@ const SSH_SPACE: [char; 3] = [' ', '\t', '\r'];
 
 /// The text after the key and exactly one separator on an `ssh -G` line, minus a final `\r`.
 /// Nothing else is trimmed: a space or tab around the value stays in it, so [`one_word`]
-/// refuses it. A line that does not start with the key gives a value that is never a word.
+/// refuses it. The key is not checked here (the caller matched it with `split_whitespace`):
+/// a line led by other whitespace, such as `\x0b`, gives the text after its first space or tab
+/// and no text when it has none.
 fn after_key(line: &str) -> &str {
     let line = line.strip_suffix('\r').unwrap_or(line);
     match line.split_once(SSH_SPACE) {
@@ -343,7 +351,8 @@ pub enum MasterAuth {
     /// ssh's password prompt, answered through askpass.
     Password,
     /// This key file only (absolute), its passphrase through askpass; password and
-    /// keyboard-interactive are off.
+    /// keyboard-interactive are off. A relative path is refused with
+    /// [`MasterError::BadWord`].
     Key(PathBuf),
 }
 
@@ -369,11 +378,12 @@ impl std::fmt::Debug for MasterSpec {
     }
 }
 
-/// The master's arguments (the program is `ep.ssh`):
+/// The master's arguments (the program is the endpoint's ssh, run by `SshEndpoint::command`):
 /// `-o ControlMaster=yes -o ControlPath=<own> -o ControlPersist=no -o BatchMode=no
 /// -o NumberOfPasswordPrompts=1 [-o ForkAfterAuthentication=no] -o ConnectTimeout=<n>
-/// -o LogLevel=ERROR -o VisualHostKey=no -o FingerprintHash=sha256 -o StrictHostKeyChecking=<v>
-/// <auth words> -N <target>`. Command-line words win over every config file, and for a repeated
+/// -o LogLevel=ERROR -E <log> -o VisualHostKey=no -o FingerprintHash=sha256
+/// -o StrictHostKeyChecking=<v> <auth words> -N <target>`, `<log>` being
+/// [`ControlMaster::log_path`]. Command-line words win over every config file, and for a repeated
 /// option the first one wins, so vr-ide's words come before the target words.
 ///
 /// Refused: a control master that is not vr-ide's own, no target, a host word that starts with
@@ -387,6 +397,7 @@ pub fn master_argv(
     host_key: HostKeyCheck,
 ) -> Result<Vec<OsString>, MasterError> {
     let sock = cm.socket().ok_or(MasterError::NotOwned)?;
+    let log = cm.log_path().ok_or(MasterError::NotOwned)?;
     let target: Vec<OsString> = ep.target_words().collect();
     let (host, rest) = target
         .split_last()
@@ -411,6 +422,8 @@ pub fn master_argv(
         format!("ConnectTimeout={}", spec.connect_timeout.as_secs().max(1)),
     );
     argv::opt(&mut v, "LogLevel=ERROR");
+    v.push("-E".into());
+    v.push(log.into());
     argv::opt(&mut v, "VisualHostKey=no");
     argv::opt(&mut v, "FingerprintHash=sha256");
     argv::opt(&mut v, host_key.word());
@@ -458,13 +471,18 @@ fn port_user_pairs(words: &[OsString]) -> bool {
 }
 
 /// Why a master ended before its socket answered. Only an exit code of 255 is read further, and
-/// the host key classes only from ssh's own local lines ([`classify_exit`]); anything not
-/// recognised is `Other`.
+/// the host key classes only from ssh's own local lines ([`OwnLines`], [`classify_exit`]);
+/// anything not recognised is `Other`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MasterExit {
     /// ssh's `REMOTE HOST IDENTIFICATION HAS CHANGED` warning, then its refusal: blocking, there
-    /// is no way to accept it.
+    /// is no way to accept it. Also when an SSHFP warning came before it: known_hosts holds
+    /// another key for the host.
     HostKeyChanged,
+    /// `Host key verification failed.` after ssh's line that the host's SSHFP record in DNS does
+    /// not match the key it sent (`VerifyHostKeyDNS`), with no changed-key warning after it:
+    /// blocking, like a changed key, but known_hosts has no line to remove.
+    HostKeyDnsMismatch,
     /// `Host key verification failed.` without the changed-key warning: an unknown key was
     /// refused (the askpass answer was no, or `StrictHostKeyChecking=yes`).
     HostKeyFailed,
@@ -485,6 +503,23 @@ pub enum MasterExit {
 const CHANGED_KEY_LINE: &str = "@    WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!";
 /// ssh's own line when it refuses a host key.
 const HOST_KEY_FAILED_LINE: &str = "Host key verification failed.";
+/// ssh's own last line of its changed-key warning when the host's SSHFP record in DNS does not
+/// match the key the host sent.
+const SSHFP_UPDATE_LINE: &str =
+    "Update the SSHFP RR in DNS with the new host key to get rid of this message.";
+
+/// Whether ssh's own lines ([`OwnLines`]), read when its unknown-host-key question arrives, hold
+/// ssh's warning that the host's SSHFP record in DNS does not match the key: a whole line equal
+/// to ssh's SSHFP line, or one starting with its changed-key line. ssh writes that warning before
+/// it starts askpass, and the question itself is the same as with no SSHFP record at all. A
+/// match only ever refuses, so no line is skipped as possibly the server's. Never given the
+/// master's stderr: a jump host's banner there may hold the same lines.
+pub fn host_key_dns_mismatch(own: &[u8]) -> bool {
+    String::from_utf8_lossy(own)
+        .lines()
+        .map(|l| l.trim_end_matches('\r'))
+        .any(|l| l == SSHFP_UPDATE_LINE || l.starts_with(CHANGED_KEY_LINE))
+}
 /// Words with which ssh introduces text the server chose: a disconnect reason, the server's
 /// method list, its algorithm offer. That text may hold newlines, so a line holding one of these
 /// and every line after it may be the server's.
@@ -495,35 +530,50 @@ const SERVER_TEXT: [&str; 4] = [
     "Their offer: ",
 ];
 
-/// Reads why a master ended from its exit code and the tail of its stderr.
+/// Reads why a master ended from its exit code, the tail of ssh's own lines ([`OwnLines`]) and
+/// the tail of its stderr.
 ///
-/// The host key classes (SEC-S2-18) are read only from ssh's own lines: those before the first
-/// line that holds [`SERVER_TEXT`], and none at all from a tail cut at its start (it may have
-/// lost that line). `HostKeyChanged` needs ssh's warning line followed by its refusal line. A
-/// refused login may still be read from server text: a wrong match there only stops automation.
-pub fn classify_exit(code: Option<i32>, tail: &[u8]) -> MasterExit {
+/// The host key classes (SEC-S2-18) are read only from `own`, never from `stderr`, where a
+/// ProxyJump child prints a jump host's banner: from the lines before the first one that holds
+/// [`SERVER_TEXT`] (the target's logged disconnect reason), and none at all from a tail cut at
+/// its start (it may have lost that line). Before ssh's refusal line, the last of its warning
+/// lines names the class: its changed-key line `HostKeyChanged`, its SSHFP line
+/// `HostKeyDnsMismatch`. A refused login may still be read from either, server text included: a
+/// wrong match there only stops automation.
+pub fn classify_exit(code: Option<i32>, own: &[u8], stderr: &[u8]) -> MasterExit {
     if code != Some(255) {
         return MasterExit::Other(code);
     }
-    let text = String::from_utf8_lossy(tail);
-    let lines: Vec<&str> = text.lines().map(|l| l.trim_end_matches('\r')).collect();
+    let own_text = String::from_utf8_lossy(own);
+    let own_lines: Vec<&str> = own_text.lines().map(|l| l.trim_end_matches('\r')).collect();
+    let stderr_text = String::from_utf8_lossy(stderr);
+    let lines: Vec<&str> = (own_lines.iter().copied())
+        .chain(stderr_text.lines().map(|l| l.trim_end_matches('\r')))
+        .collect();
     let has = |needle: &str| lines.iter().any(|l| l.contains(needle));
-    let own_end = if tail.len() >= super::process::STDERR_TAIL {
+    let own_end = if own.len() >= super::process::STDERR_TAIL {
         0
     } else {
-        lines
+        own_lines
             .iter()
             .position(|l| SERVER_TEXT.iter().any(|s| l.contains(s)))
-            .unwrap_or(lines.len())
+            .unwrap_or(own_lines.len())
     };
-    let own = lines.get(..own_end).unwrap_or_default();
+    let own = own_lines.get(..own_end).unwrap_or_default();
     let refused = own.iter().position(|l| *l == HOST_KEY_FAILED_LINE);
     if let Some(at) = refused {
         let before = own.get(..at).unwrap_or_default();
-        if before.iter().any(|l| l.starts_with(CHANGED_KEY_LINE)) {
-            MasterExit::HostKeyChanged
-        } else {
-            MasterExit::HostKeyFailed
+        // ssh prints its SSHFP block before it checks known_hosts, so a changed known_hosts
+        // key's block comes after it: the last warning line decides.
+        let last = before
+            .iter()
+            .rev()
+            .copied()
+            .find(|l| *l == SSHFP_UPDATE_LINE || l.starts_with(CHANGED_KEY_LINE));
+        match last {
+            Some(SSHFP_UPDATE_LINE) => MasterExit::HostKeyDnsMismatch,
+            Some(_) => MasterExit::HostKeyChanged,
+            None => MasterExit::HostKeyFailed,
         }
     } else if lines
         .iter()
@@ -537,6 +587,61 @@ pub fn classify_exit(code: Option<i32>, tail: &[u8]) -> MasterExit {
         MasterExit::Timeout
     } else {
         MasterExit::Other(code)
+    }
+}
+
+/// ssh's own lines of a master: the file [`ControlMaster::log_path`] it writes them to (`-E`).
+///
+/// ssh sends every line it prints itself (its warnings, its refusal, its errors) there instead of
+/// to stderr. A ProxyJump child is not given `-E` and keeps the stderr it shares with the master,
+/// so a jump host's banner, which a jump ssh prints straight to its stderr, never lands in this
+/// file; nor can a config or a server choose the file. Read only for the host key classes and an
+/// explicit Details view; never logged.
+#[derive(Clone)]
+pub struct OwnLines {
+    file: Arc<fs::File>,
+}
+
+impl OwnLines {
+    /// Removes the file an earlier master left at `path` and makes it new (0600), so ssh appends
+    /// to vr-ide's own file and this master never reads another master's lines.
+    fn fresh(path: &Path) -> io::Result<Self> {
+        match fs::remove_file(path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .append(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)?;
+        Ok(Self {
+            file: Arc::new(file),
+        })
+    }
+
+    /// The last [`process::STDERR_TAIL`] bytes ssh wrote to the file up to this call. ssh
+    /// writes each line with its own write(2), so a line written before ssh started askpass is
+    /// there when its question arrives.
+    pub fn read(&self) -> Vec<u8> {
+        let len = self.file.metadata().map_or(0, |m| m.len());
+        let keep = u64::try_from(process::STDERR_TAIL).unwrap_or(u64::MAX);
+        let start = len.saturating_sub(keep);
+        let mut buf = vec![0u8; usize::try_from(len - start).unwrap_or(0)];
+        let mut got = 0;
+        while let Some(rest) = buf.get_mut(got..).filter(|r| !r.is_empty()) {
+            let at = start + u64::try_from(got).unwrap_or(0);
+            match self.file.read_at(rest, at) {
+                Ok(0) => break,
+                Ok(n) => got += n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(_) => break,
+            }
+        }
+        buf.truncate(got);
+        buf
     }
 }
 
@@ -634,6 +739,20 @@ fn spawn_on_spawner(cmd: Command) -> io::Result<Proc> {
         .map_err(|_| io::Error::other("spawner thread gone"))?
 }
 
+/// Makes the log file new, then runs `start`; when it fails the file goes again, so the socket
+/// folder can still be removed.
+fn with_fresh_log<T>(
+    log: &Path,
+    start: impl FnOnce() -> io::Result<T>,
+) -> Result<(OwnLines, T), MasterError> {
+    let own = OwnLines::fresh(log).map_err(|_| MasterError::Spawn)?;
+    let Ok(started) = start() else {
+        let _ = fs::remove_file(log);
+        return Err(MasterError::Spawn);
+    };
+    Ok((own, started))
+}
+
 /// Starts the headless master: `ssh -V` (refused below [`MIN_VERSION`]), `ssh -G -N` for the
 /// host key word, then the [`master_argv`] child with `spec.env` on the spawner thread. A socket
 /// a dead master left at vr-ide's path is removed first; a live one is refused. Returns at once;
@@ -669,13 +788,15 @@ pub fn spawn_master(
         return Err(MasterError::Running);
     }
     cm.remove_stale_socket();
+    let log = cm.log_path().ok_or(MasterError::NotOwned)?;
     let mut cmd = ep.command(&words);
     for (k, v) in &spec.env {
         cmd.env(k, v);
     }
-    let proc = spawn_on_spawner(cmd).map_err(|_| MasterError::Spawn)?;
+    let (own, proc) = with_fresh_log(&log, || spawn_on_spawner(cmd))?;
     Ok(Master {
         proc,
+        own,
         config,
         version,
     })
@@ -685,6 +806,7 @@ pub fn spawn_master(
 /// is the orderly way.
 pub struct Master {
     proc: Proc,
+    own: OwnLines,
     config: MasterConfig,
     version: SshVersion,
 }
@@ -750,7 +872,7 @@ impl Master {
             }
             return MasterExit::Other(code);
         }
-        classify_exit(code, &self.proc.stderr_tail())
+        classify_exit(code, &self.own.read(), &self.proc.stderr_tail())
     }
 
     /// Ends the master in order: `-O exit`, up to [`END_STEP`], SIGTERM to its process group,
@@ -780,11 +902,32 @@ impl Master {
         MasterEnd::Killed
     }
 
-    /// The last bytes the master wrote to stderr, for an explicit Details view through
-    /// `error::details`; never logged. Waits up to 2 s for stderr to end, so call it once the
-    /// master is gone.
+    /// What the master printed, for an explicit Details view through `error::details`; never
+    /// logged: the last bytes of its stderr (a ProxyJump or `ProxyCommand` child's output, a jump
+    /// host's banner included, trimmed from its front so that ssh's own lines fit in Details), then the
+    /// last bytes of ssh's own lines ([`OwnLines`]). Waits up
+    /// to 2 s for stderr to end, so call it once the master is gone.
     pub fn stderr_tail(&self) -> Vec<u8> {
-        self.proc.stderr_tail()
+        let mut out = self.proc.stderr_tail();
+        let own = self.own.read();
+        // Details keeps only its first DETAILS_MAX bytes, measured after sanitizing, which grows a
+        // raw byte up to 4x (a C1 character becomes `<U+XXXX>`): stderr gives way so that ssh's own
+        // lines, which come last, always fit.
+        let room = crate::error::DETAILS_MAX.saturating_sub(own.len() + 1) / 4;
+        if out.len() > room {
+            out.drain(..out.len() - room);
+        }
+        if !own.is_empty() && !out.is_empty() && !out.ends_with(b"\n") {
+            out.push(b'\n');
+        }
+        out.extend_from_slice(&own);
+        out
+    }
+
+    /// ssh's own lines while the master runs, for [`host_key_dns_mismatch`] when its host key
+    /// question arrives; never logged.
+    pub fn own_lines_now(&self) -> OwnLines {
+        self.own.clone()
     }
 }
 
@@ -792,5 +935,47 @@ impl Drop for Master {
     fn drop(&mut self) {
         // A no-op once the master was reaped (ended, or exited by itself).
         self.proc.signal_group(Signal::TERM);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write;
+
+    use super::*;
+
+    #[test]
+    fn a_failed_start_leaves_no_log_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("log");
+        let got = with_fresh_log(&log, || Err::<(), _>(io::Error::other("no ssh")));
+        assert!(matches!(got, Err(MasterError::Spawn)));
+        assert!(!log.exists(), "the log goes with the failed start");
+        let ok = with_fresh_log(&log, || Ok(7));
+        assert!(ok.is_ok() && log.exists());
+    }
+
+    #[test]
+    fn own_lines_read_keeps_the_last_tail_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("log");
+        fs::write(&path, "an earlier master's line\n").unwrap();
+        let own = OwnLines::fresh(&path).unwrap();
+        assert!(own.read().is_empty(), "an earlier master's lines are gone");
+        let mut ssh = fs::OpenOptions::new().append(true).open(&path).unwrap();
+        ssh.write_all(b"first\r\n").unwrap();
+        assert_eq!(own.read(), b"first\r\n");
+        ssh.write_all(&vec![b'x'; process::STDERR_TAIL]).unwrap();
+        let got = own.read();
+        assert_eq!(got.len(), process::STDERR_TAIL);
+        assert!(got.iter().all(|b| *b == b'x'));
+        // The next master's file starts empty; this handle keeps reading its own.
+        let next = OwnLines::fresh(&path).unwrap();
+        assert!(next.read().is_empty());
+        assert_eq!(own.read().len(), process::STDERR_TAIL);
+        // A folder in its place: no file, so no master.
+        let blocked = dir.path().join("blocked");
+        fs::create_dir(&blocked).unwrap();
+        assert!(OwnLines::fresh(&blocked).is_err());
     }
 }

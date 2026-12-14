@@ -17,7 +17,7 @@ use vr_remote::ssh::install::ConnectOptions;
 use vr_remote::ssh::master::{Master, MasterSpec};
 use vr_remote::supervisor::{Connector, RestartFn, SshConnector, Stop};
 
-use super::askpass::{Decision, Grants, Refusal};
+use super::askpass::{Decision, Grants, PromptClass, Refusal};
 use super::attempt::{self, Backend, MasterHandle, Question, Questions};
 use super::model::{AuthKind, SavedConnection, Secret, SecretKind, SecretStore, StoreError};
 use super::secret_store::{self, GrantError};
@@ -106,6 +106,8 @@ pub struct Restarter {
 /// What a restart's answers decided, shared with its answer thread.
 #[derive(Default)]
 struct Answers {
+    /// The first stop decided wins, except a jump host's, which a later prompt of the master
+    /// itself replaces ([`answer`]).
     verdict: Mutex<Option<LoginStop>>,
     granted: AtomicBool,
 }
@@ -119,7 +121,7 @@ impl Answers {
 impl Restarter {
     /// One restart (see the module text). Masters that are gone are let go first; the new one
     /// joins [`Masters`] once its login succeeded. A refusal decided by the answers wins over
-    /// how the master ended.
+    /// how the master ended, except an end read as an SSHFP mismatch.
     pub fn restart(&mut self, stop: &Stop) -> Result<(), FailReason> {
         lock(&self.masters).retain(|m| !m.exited());
         if stop.is_set() {
@@ -167,6 +169,9 @@ impl Restarter {
                 Ok(())
             }
             Err(e @ FailReason::Connect(ConnectError::Cancelled)) => Err(e),
+            // ssh's own SSHFP line before its refusal is the reason; the answers only refused
+            // the host key question, as every restart does.
+            Err(e @ FailReason::Login(LoginStop::HostKeyDnsMismatch)) => Err(e),
             Err(e) => match lock(&answers.verdict).take() {
                 Some(stop) => Err(FailReason::Login(stop)),
                 None => Err(e),
@@ -233,6 +238,14 @@ fn answer(ctx: &AnswerCtx<'_>, grants: &mut Grants, q: Question) {
         let _ = q.reply.refuse();
         return;
     }
+    // A prompt of the master itself shows that the jump connection is up: a jump host's refused
+    // prompt is then not why the restart ends, and the master's own failure is the one shown.
+    if q.class != PromptClass::JumpHost {
+        let mut verdict = lock(&ctx.answers.verdict);
+        if *verdict == Some(LoginStop::NeedsInput { jump: true }) {
+            *verdict = None;
+        }
+    }
     let why = match grants.decide(&q.class) {
         Decision::Secret(kind) => return give_secret(ctx, kind, q),
         Decision::AskHostKey { .. } => Refusal::HostKeyNotUserStarted,
@@ -241,9 +254,11 @@ fn answer(ctx: &AnswerCtx<'_>, grants: &mut Grants, q: Question) {
     let granted = ctx.answers.granted.load(Ordering::SeqCst);
     match why {
         Refusal::OtherBuild => ctx.answers.set(LoginStop::Other),
-        Refusal::NotAsked | Refusal::JumpHost => ctx.answers.set(LoginStop::NeedsInput),
+        Refusal::NotAsked => ctx.answers.set(LoginStop::NeedsInput { jump: false }),
+        // A jump host's prompt: only the saved host's own prompts are answered (SEC-S2-19).
+        Refusal::JumpHost => ctx.answers.set(LoginStop::NeedsInput { jump: true }),
         Refusal::DefaultAuth | Refusal::WrongSecret if !granted => {
-            ctx.answers.set(LoginStop::NeedsInput);
+            ctx.answers.set(LoginStop::NeedsInput { jump: false });
         }
         Refusal::DefaultAuth | Refusal::WrongSecret | Refusal::SecondSecret => {}
         Refusal::HostKeyNotUserStarted | Refusal::HostKeyAfterSecret | Refusal::SecondHostKey => {
@@ -262,7 +277,7 @@ fn give_secret(ctx: &AnswerCtx<'_>, kind: SecretKind, q: Question) {
         AuthKind::Key { .. } => Some(SecretKind::Passphrase),
     };
     if expected != Some(kind) {
-        ctx.answers.set(LoginStop::NeedsInput);
+        ctx.answers.set(LoginStop::NeedsInput { jump: false });
         let _ = q.reply.refuse();
         return;
     }
@@ -282,7 +297,7 @@ fn give_secret(ctx: &AnswerCtx<'_>, kind: SecretKind, q: Question) {
             let _ = q.reply.secret(s);
         }
         Ok(None) | Err(GrantError::Mismatch { .. } | GrantError::Store(StoreError::Absent)) => {
-            ctx.answers.set(LoginStop::NeedsInput);
+            ctx.answers.set(LoginStop::NeedsInput { jump: false });
             let _ = q.reply.refuse();
         }
         Err(GrantError::Store(_)) => {

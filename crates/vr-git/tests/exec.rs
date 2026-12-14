@@ -253,7 +253,11 @@ fn discover_resolve_and_stamps_go_through_the_exec() {
         PathBuf::from("a.txt")
     );
     std::fs::create_dir(f.dir.join("subdir")).unwrap();
-    assert!(repo.is_parent_repo_of(&fake.join("subdir")));
+    assert!(!repo.is_parent_repo(), "found from a file at the top");
+    let sub = Repo::discover_with(&fake.join("subdir"), with_exec(&f, rec.clone()))
+        .unwrap()
+        .expect("a folder only the exec knows is discovered");
+    assert!(sub.is_parent_repo());
 
     let (tx, rx) = mpsc::channel();
     let w = GitWorker::start(repo, move || {
@@ -379,6 +383,99 @@ fn a_failed_lookup_of_a_file_folder_is_an_error_not_a_path_outside_the_repo() {
     );
     let again = ask();
     assert!(again.is_ok(), "{again:?}");
+}
+
+/// The subcommand words (`rev-parse`, `rev-list`, ...) of the runs recorded since `from`.
+fn runs_since(rec: &Recorder, from: usize) -> Vec<String> {
+    rec.calls()[from..]
+        .iter()
+        .map(|args| {
+            args.iter()
+                .map(|a| String::from_utf8_lossy(a).into_owned())
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .collect()
+}
+
+/// A `.git` change asks HEAD and ahead/behind together: ahead/behind runs only its own two
+/// gits (upstream name, counts), never HEAD's reads again, and still answers `None` when HEAD
+/// is detached, unborn or without an upstream (or the upstream ref is missing).
+#[test]
+fn ahead_behind_runs_two_gits_and_is_none_when_detached_unborn_or_without_upstream() {
+    let f = rich_repo();
+    let rec = Recorder::new(&f, None);
+    let repo = Repo::discover_with(&f.dir, with_exec(&f, rec.clone()))
+        .unwrap()
+        .unwrap();
+    let ask = |what: &str| {
+        let from = rec.calls().len();
+        let ab = repo.ahead_behind().unwrap();
+        let runs = runs_since(&rec, from);
+        assert!(
+            runs.len() <= 2 && !runs.iter().any(|r| r.contains("symbolic-ref")),
+            "{what}: {runs:?}"
+        );
+        ab
+    };
+    let ab = ask("on a branch").expect("an upstream");
+    assert_eq!(
+        (ab.upstream.as_str(), ab.ahead, ab.behind),
+        ("origin/main", 1, 0)
+    );
+
+    // HEAD and ahead/behind together: the four reads of a `.git` change.
+    let from = rec.calls().len();
+    repo.head().unwrap();
+    repo.ahead_behind().unwrap();
+    let runs = runs_since(&rec, from);
+    assert_eq!(runs.len(), 4, "{runs:?}");
+
+    f.git(&["switch", "-q", "--detach", "HEAD"]);
+    assert_eq!(ask("detached"), None);
+    f.git(&["switch", "-q", "main"]);
+
+    f.git(&["config", "branch.main.merge", "refs/heads/gone"]);
+    assert_eq!(ask("upstream ref missing"), None);
+    f.git(&["config", "--unset", "branch.main.merge"]);
+    f.git(&["config", "--unset", "branch.main.remote"]);
+    assert_eq!(ask("no upstream"), None);
+
+    // Unborn, with an upstream whose ref exists.
+    f.git(&["switch", "-q", "--orphan", "fresh"]);
+    f.git(&["config", "branch.fresh.remote", "origin"]);
+    f.git(&["config", "branch.fresh.merge", "refs/heads/main"]);
+    assert_eq!(ask("unborn with an upstream"), None);
+}
+
+/// The "parent repo" label compares the folder discovery started from, which discovery
+/// already resolved: a lookup of the root that fails after discovery (a link that went down)
+/// never turns the label off.
+#[test]
+fn the_parent_repo_label_needs_no_lookup_after_discovery() {
+    let f = rich_repo();
+    std::fs::create_dir(f.dir.join("subdir")).unwrap();
+    let fake = PathBuf::from(format!("/vr-git-parent-not-on-disk-{}", std::process::id()));
+    assert!(!fake.exists());
+    // Discovery makes canonicalize calls 0 (the start) and 1 (the work tree); any later lookup
+    // fails.
+    let rec = Recorder::failing(&f, Some((fake.clone(), f.dir.clone())), Some(("canon", 2)));
+    let sub = Repo::discover_with(&fake.join("subdir"), with_exec(&f, rec.clone()))
+        .unwrap()
+        .unwrap();
+    let looked_up = rec.canon.lock().unwrap().len();
+    assert!(sub.is_parent_repo());
+    assert_eq!(
+        rec.canon.lock().unwrap().len(),
+        looked_up,
+        "no second lookup"
+    );
+
+    let rec = Recorder::failing(&f, Some((fake.clone(), f.dir.clone())), Some(("canon", 2)));
+    let top = Repo::discover_with(&fake, with_exec(&f, rec))
+        .unwrap()
+        .unwrap();
+    assert!(!top.is_parent_repo());
 }
 
 #[test]

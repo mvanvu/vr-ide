@@ -460,7 +460,7 @@ fn no_session_bus_is_absent() {
 
 #[test]
 fn a_bus_socket_of_another_user_is_no_session_bus() {
-    let run = tempfile::tempdir().unwrap();
+    let run = crate::tmp_tests::short_dir(".tmp");
     let _listener = std::os::unix::net::UnixListener::bind(run.path().join("bus")).unwrap();
     let vars = [("XDG_RUNTIME_DIR", run.path().as_os_str())];
     assert_eq!(
@@ -471,7 +471,7 @@ fn a_bus_socket_of_another_user_is_no_session_bus() {
 
 #[test]
 fn a_bus_address_or_the_users_bus_socket_lets_the_client_connect() {
-    let run = tempfile::tempdir().unwrap();
+    let run = crate::tmp_tests::short_dir(".tmp");
     let _listener = std::os::unix::net::UnixListener::bind(run.path().join("bus")).unwrap();
     let addr = "DBUS_SESSION_BUS_ADDRESS";
     let set = std::ffi::OsStr::new("unix:path=/nonexistent/bus");
@@ -499,7 +499,7 @@ fn a_bus_address_or_the_users_bus_socket_lets_the_client_connect() {
 #[test]
 fn a_setuid_process_never_reaches_the_client() {
     // libdbus would ignore the address and autolaunch, so even a set address is no bus here.
-    let run = tempfile::tempdir().unwrap();
+    let run = crate::tmp_tests::short_dir(".tmp");
     let _listener = std::os::unix::net::UnixListener::bind(run.path().join("bus")).unwrap();
     let vars = [
         (

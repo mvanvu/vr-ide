@@ -44,6 +44,7 @@ use std::time::{Duration, Instant};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use vr_config::{Keymap, Settings};
 use vr_core::place::PlaceId;
+use vr_core::testutil::procfs::{left_this_image, read_once, settled_listing};
 use vr_ide::app::App;
 use vr_ide::clipboard::MemoryClipboard;
 use vr_ide::commands::dialog::DialogAction;
@@ -247,13 +248,13 @@ impl Backend for E2eBackend {
 
     fn plan(&self, req: &PlanRequest) -> Result<Link, ConnectError> {
         Ok(Link {
-            ep: SshEndpoint {
-                ssh: self.ssh.clone(),
-                target: req.words.clone(),
-                path_env: clean_path(&req.path_env),
-                env_remove: req.env_remove.clone(),
-                cwd: req.state_dir.clone(),
-            },
+            ep: SshEndpoint::new(
+                self.ssh.clone(),
+                req.words.clone(),
+                clean_path(&req.path_env),
+                req.env_remove.clone(),
+                req.state_dir.clone(),
+            ),
             cm: ControlMaster::plan_owned(&req.state_dir, None)?,
         })
     }
@@ -397,18 +398,26 @@ fn stat(n: i32) -> Option<(i32, u64)> {
     Some((f.get(1)?.parse().ok()?, f.get(19)?.parse().ok()?))
 }
 
-/// The children of process `n`: every thread's `/proc/<n>/task/<tid>/children`.
+/// Process `n`'s command line, taken in one `read` call (`read_once`): a read in several calls
+/// that spans an exec joins the start of the old command line to the end of the new one, a
+/// command line no program had.
+fn cmdline_of(n: i32) -> io::Result<Vec<u8>> {
+    read_once(Path::new(&format!("/proc/{n}/cmdline")))
+}
+
+/// The bound of one settled listing of a process's threads ([`children`]).
+const SETTLE: Duration = Duration::from_millis(200);
+
+/// The children of process `n`: every thread's `/proc/<n>/task/<tid>/children`, read until two
+/// reads agree (`settled_listing`: a one-shot walk can skip a live thread, and its children,
+/// while another thread of `n` ends). Empty when `n` is gone; any other read error panics (fail
+/// closed: [`Sampler::finish`] passes a sampler thread's panic on).
 fn children(n: i32) -> Vec<i32> {
-    let Ok(rd) = fs::read_dir(format!("/proc/{n}/task")) else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    for t in rd.flatten() {
-        if let Ok(s) = fs::read_to_string(t.path().join("children")) {
-            out.extend(s.split_whitespace().filter_map(|c| c.parse::<i32>().ok()));
-        }
+    match settled_listing(Path::new(&format!("/proc/{n}/task")), true, SETTLE) {
+        Ok(l) => l.pids.iter().filter_map(|c| c.parse().ok()).collect(),
+        Err(_) if !common::alive(n) => Vec::new(),
+        Err(e) => panic!("sampler: the children of {n}: {e}"),
     }
-    out
 }
 
 /// Every live process beneath `root` (not `root` itself) with its parent, walked through the
@@ -451,8 +460,8 @@ struct Found {
     cmd: Vec<u8>,
     /// When `cmd` was read.
     at: Instant,
-    /// The sampler's scan count right after `cmd` was read, when the scan is slow enough for
-    /// the count to move meanwhile; `None` takes the scan's own number.
+    /// The sampler's scan count right before the process was read, when the scan is slow enough
+    /// for the count to move meanwhile; `None` takes the scan's own number.
     scan: Option<u64>,
 }
 
@@ -467,7 +476,7 @@ fn our_procs(servers: &[i32], askpass: &Path) -> Vec<Found> {
         let Some(&(p, parent)) = all.iter().find(|(p, _)| p.pid == n) else {
             continue;
         };
-        let Ok(cmd) = fs::read(format!("/proc/{n}/cmdline")) else {
+        let Ok(cmd) = cmdline_of(n) else {
             continue;
         };
         if cmd.is_empty() {
@@ -496,10 +505,13 @@ fn procs_in(dirs: &[(PathBuf, bool)], askpass: &Path, scans: Option<&AtomicU64>)
     let mut out = Vec::new();
     for (dir, server) in dirs {
         for p in common::procs_under_ids(dir) {
+            // Taken before the process is read: a thread stalled after the reads cannot label
+            // a process with a count that moved while it was alive.
+            let scan = scans.map(|s| s.load(Ordering::SeqCst));
             let Some((parent, start)) = stat(p.pid) else {
                 continue;
             };
-            let Ok(cmd) = fs::read(format!("/proc/{}/cmdline", p.pid)) else {
+            let Ok(cmd) = cmdline_of(p.pid) else {
                 continue;
             };
             if start != p.start || cmd.is_empty() {
@@ -512,7 +524,7 @@ fn procs_in(dirs: &[(PathBuf, bool)], askpass: &Path, scans: Option<&AtomicU64>)
                     parent,
                     cmd,
                     at: Instant::now(),
-                    scan: scans.map(|s| s.load(Ordering::SeqCst)),
+                    scan,
                 });
             }
         }
@@ -526,11 +538,15 @@ fn read_env(s: &mut Sample) {
         return;
     }
     let pid = s.proc.pid;
-    let got = fs::read(format!("/proc/{pid}/environ"));
+    // In one call (`read_once`): a read in several calls that spans an exec stops short in the
+    // old program's environment. It comes first and the process is checked after it: exec only
+    // moves forward, so a command line still equal to the latest recorded one means the
+    // environment was that program's (or reads empty, opened before an exec and read after it).
+    let got = read_once(Path::new(&format!("/proc/{pid}/environ")));
     // Still the same process running the same program: otherwise the answer belongs to
     // another, and the next scan reads again.
-    let same = common::proc_of(pid) == Some(s.proc)
-        && fs::read(format!("/proc/{pid}/cmdline")).ok().as_ref() == s.cmdlines.last();
+    let same =
+        common::proc_of(pid) == Some(s.proc) && cmdline_of(pid).ok().as_ref() == s.cmdlines.last();
     if !same {
         return;
     }
@@ -607,7 +623,7 @@ fn outlived(last: u64, helper_last: Option<u64>) -> bool {
 /// ([`our_procs`]) about every millisecond, short enough to see an askpass child that lives a
 /// few milliseconds; another scans the whole machine by folder ([`procs_in`] over `dirs`), so a
 /// process that left the tree is sampled too. Both number their finds with the tree walk's
-/// scan count (the machine scan reads it per find, right after reading its command line).
+/// scan count (the machine scan reads it per find, right before reading the process).
 struct Sampler {
     stop: Arc<AtomicBool>,
     seen: Arc<Mutex<Vec<Sample>>>,
@@ -658,10 +674,14 @@ impl Sampler {
             .count()
     }
 
+    /// Stops the sampling threads and returns what they saw; a sampling thread that panicked
+    /// (a `/proc` read it cannot judge) fails the caller with that panic.
     fn finish(mut self) -> Vec<Sample> {
         self.stop.store(true, Ordering::SeqCst);
         for t in self.threads.drain(..) {
-            let _ = t.join();
+            if let Err(why) = t.join() {
+                std::panic::resume_unwind(why);
+            }
         }
         self.seen.lock().unwrap_or_else(|p| p.into_inner()).clone()
     }
@@ -1776,6 +1796,482 @@ fn real_sshd_unknown_host_key_asks_and_changed_key_blocks() {
     );
 }
 
+/// AC-4 with `VerifyHostKeyDNS yes` in the client config: ssh adds its `No matching host key
+/// fingerprint found in DNS.` line to the question (no DNS query for the numeric 127.0.0.1),
+/// and the question still opens the dialog.
+#[test]
+fn real_sshd_unknown_host_key_asks_with_verify_host_key_dns() {
+    let test = "real_sshd_unknown_host_key_asks_with_verify_host_key_dns";
+    let _one = serial();
+    let Some(built) = can_run(test, false, true) else {
+        return;
+    };
+    let keys = tempfile::Builder::new().prefix("e2k-").tempdir().unwrap();
+    let key = keys.path().canonicalize().unwrap().join("id_example");
+    common::keygen(&key, "");
+    let sshd = RealSshd::start(&SshdSetup {
+        password: None,
+        authorized: vec![key.with_extension("pub")],
+        identity: Some(key.clone()),
+    });
+    let config = sshd.dir.join("ssh_config");
+    let mut text = fs::read_to_string(&config).unwrap();
+    text.push_str("  VerifyHostKeyDNS yes\n");
+    fs::write(&config, text).unwrap();
+    let mut w = World::new(&sshd, built.as_ref());
+    let id = w.saved(
+        entry_draft("srv-dns", sshd.port, AuthChoice::Default, None),
+        None,
+    );
+
+    w.menu(SshAction::Connect, id);
+    w.until("the host key question", |w| {
+        matches!(w.ask(), Some(SshAsk::HostKey { .. }))
+    });
+    let shown = w.message().unwrap();
+    assert!(
+        shown.contains(&common::fingerprint(&sshd.host_pub)) && shown.contains("127.0.0.1"),
+        "{shown}"
+    );
+    w.choose(0);
+    w.until("connected", |w| {
+        matches!(w.state(id), Some(ConnState::Connected { .. }))
+    });
+    assert!(sshd.known(), "ssh remembered the accepted key");
+    w.disconnect(id);
+    assert!(
+        common::wait_for(common::T, || masters_of(&w.state).is_empty()),
+        "no master left"
+    );
+}
+
+/// Test-only resolver stub, preloaded into the test's own ssh: answers the SSHFP query (type 44)
+/// for any name with one Ed25519 SHA256 record whose digest is the hex in `SHIM_SSHFP`; any
+/// other query, or no `SHIM_SSHFP`, is "not found". No query leaves the machine.
+const SSHFP_SHIM: &str = r#"
+#include <stdlib.h>
+#include <string.h>
+#include <netdb.h>
+
+static int hexval(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    return -1;
+}
+
+int res_query(const char *dname, int class, int type, unsigned char *answer, int anslen) {
+    const char *hex = getenv("SHIM_SSHFP");
+    unsigned char *p = answer;
+    if (type != 44 || hex == NULL || strlen(hex) != 64 || anslen < 512 || strlen(dname) > 200) {
+        h_errno = HOST_NOT_FOUND;
+        return -1;
+    }
+    memset(answer, 0, 12);
+    p[2] = 0x81; p[3] = 0x80; p[5] = 1; p[7] = 1;
+    p += 12;
+    const char *s = dname;
+    while (*s) {
+        const char *dot = strchr(s, '.');
+        size_t n = dot ? (size_t)(dot - s) : strlen(s);
+        *p++ = (unsigned char)n; memcpy(p, s, n); p += n;
+        s += n; if (*s == '.') s++;
+    }
+    *p++ = 0;
+    *p++ = 0; *p++ = 44; *p++ = 0; *p++ = (unsigned char)class;
+    *p++ = 0xc0; *p++ = 12;
+    *p++ = 0; *p++ = 44; *p++ = 0; *p++ = (unsigned char)class;
+    *p++ = 0; *p++ = 0; *p++ = 1; *p++ = 44;
+    *p++ = 0; *p++ = 34;
+    *p++ = 4; *p++ = 2;
+    for (int i = 0; i < 32; i++)
+        *p++ = (unsigned char)(hexval(hex[2 * i]) << 4 | hexval(hex[2 * i + 1]));
+    return (int)(p - answer);
+}
+"#;
+
+/// Makes the server's `bin/ssh` wrapper preload [`SSHFP_SHIM`], with `sshfp` as the record's
+/// digest (`None`: no record).
+fn ssh_with_sshfp(sshd: &RealSshd, sshfp: Option<&str>) {
+    let so = sshd.dir.join("sshfp_shim.so");
+    if !so.exists() {
+        let src = sshd.dir.join("sshfp_shim.c");
+        fs::write(&src, SSHFP_SHIM).unwrap();
+        let ok = std::process::Command::new("gcc")
+            .args(["-shared", "-fPIC", "-O1", "-o"])
+            .arg(&so)
+            .arg(&src)
+            .status()
+            .expect("gcc")
+            .success();
+        assert!(ok, "gcc builds the SSHFP shim");
+    }
+    let wrapper = sshd.dir.join("ssh-wrapper");
+    let text = fs::read_to_string(&wrapper).unwrap();
+    let exec = text.lines().find(|l| l.starts_with("exec ")).unwrap();
+    let record = sshfp.map_or(String::new(), |hex| {
+        format!("SHIM_SSHFP={hex}\nexport SHIM_SSHFP\n")
+    });
+    fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\nLD_PRELOAD='{}'\nexport LD_PRELOAD\n{record}{exec}\n",
+            so.display()
+        ),
+    )
+    .unwrap();
+}
+
+/// D-SSH2-79 with `VerifyHostKeyDNS yes` and a host name ssh looks up: an SSHFP record that does
+/// not match the server's key → no dialog, the row shows its own blocking reason, known_hosts
+/// untouched, no master left. Then with no SSHFP record the same question opens the dialog
+/// (AC-4). Last, with another key in known_hosts and the record still not matching, the end is
+/// a changed key (F6).
+#[test]
+fn real_sshd_sshfp_mismatch_is_refused_without_a_dialog() {
+    let test = "real_sshd_sshfp_mismatch_is_refused_without_a_dialog";
+    let _one = serial();
+    let Some(built) = can_run(test, false, true) else {
+        return;
+    };
+    if std::process::Command::new("gcc")
+        .arg("--version")
+        .output()
+        .is_err()
+    {
+        common::cannot_run(test, "gcc is not installed");
+        return;
+    }
+    let keys = tempfile::Builder::new().prefix("e2k-").tempdir().unwrap();
+    let key = keys.path().canonicalize().unwrap().join("id_example");
+    common::keygen(&key, "");
+    let sshd = RealSshd::start(&SshdSetup {
+        password: None,
+        authorized: vec![key.with_extension("pub")],
+        identity: Some(key.clone()),
+    });
+    let config = sshd.dir.join("ssh_config");
+    let mut text = fs::read_to_string(&config).unwrap();
+    text.push_str("  VerifyHostKeyDNS yes\n");
+    fs::write(&config, text).unwrap();
+    ssh_with_sshfp(&sshd, Some(&"0".repeat(64)));
+    let mut w = World::new(&sshd, built.as_ref());
+    let draft = Draft {
+        host: "localhost".into(),
+        ..entry_draft("srv-sshfp", sshd.port, AuthChoice::Default, None)
+    };
+    let id = w.saved(draft, None);
+
+    w.menu(SshAction::Connect, id);
+    w.until_with(
+        "the SSHFP mismatch",
+        |w| {
+            assert!(
+                w.ask().is_none(),
+                "a mismatch never asks: {:?}",
+                w.message()
+            )
+        },
+        |w| matches!(w.state(id), Some(ConnState::Failed { .. })),
+    );
+    match w.state(id) {
+        Some(ConnState::Failed {
+            fail: Fail::HostKeyDnsMismatch,
+            ..
+        }) => {}
+        other => panic!("not an SSHFP mismatch: {other:?}; sshd log {}", sshd.log()),
+    }
+    assert_eq!(
+        fs::read(&sshd.known_hosts).unwrap(),
+        b"",
+        "known_hosts untouched"
+    );
+    assert!(
+        common::wait_for(common::T, || masters_of(&w.state).is_empty()),
+        "no master left"
+    );
+
+    ssh_with_sshfp(&sshd, None);
+    w.menu(SshAction::Connect, id);
+    w.until("the host key question", |w| {
+        matches!(w.ask(), Some(SshAsk::HostKey { .. }))
+    });
+    let shown = w.message().unwrap();
+    assert!(
+        shown.contains(&common::fingerprint(&sshd.host_pub)) && shown.contains("localhost"),
+        "{shown}"
+    );
+    let cancel = w.button("Cancel");
+    w.choose(cancel);
+    w.until("the connect ends", |w| {
+        !matches!(w.state(id), Some(ConnState::Busy(_)))
+    });
+    assert_eq!(
+        fs::read(&sshd.known_hosts).unwrap(),
+        b"",
+        "Cancel wrote nothing"
+    );
+    assert!(
+        common::wait_for(common::T, || masters_of(&w.state).is_empty()),
+        "no master left"
+    );
+
+    // known_hosts holds another key for the host and the SSHFP record does not match either:
+    // ssh prints its SSHFP block, then its changed-key block. That is a changed key (F6) with
+    // the `ssh-keygen -R` hint, still without a dialog.
+    let other = sshd.dir.join("other_host_key");
+    common::keygen(&other, "");
+    let key = fs::read_to_string(other.with_extension("pub")).unwrap();
+    fs::write(
+        &sshd.known_hosts,
+        format!("[localhost]:{} {key}", sshd.port),
+    )
+    .unwrap();
+    let before = fs::read(&sshd.known_hosts).unwrap();
+    ssh_with_sshfp(&sshd, Some(&"0".repeat(64)));
+    w.menu(SshAction::Connect, id);
+    w.until_with(
+        "the changed key",
+        |w| {
+            assert!(
+                w.ask().is_none(),
+                "a changed key never asks: {:?}",
+                w.message()
+            )
+        },
+        |w| {
+            matches!(
+                w.state(id),
+                Some(ConnState::Failed {
+                    fail: Fail::HostKeyChanged { .. } | Fail::HostKeyDnsMismatch,
+                    ..
+                })
+            )
+        },
+    );
+    match w.state(id) {
+        Some(ConnState::Failed {
+            fail: Fail::HostKeyChanged { hint },
+            ..
+        }) => assert!(hint.contains("ssh-keygen -R"), "{hint}"),
+        other => panic!("not host key changed: {other:?}; sshd log {}", sshd.log()),
+    }
+    assert_eq!(
+        fs::read(&sshd.known_hosts).unwrap(),
+        before,
+        "known_hosts untouched"
+    );
+    assert!(
+        common::wait_for(common::T, || masters_of(&w.state).is_empty()),
+        "no master left"
+    );
+}
+
+/// Makes the server a jump host: it forwards a client's stdio to a local port (`ssh -W`, as
+/// ProxyJump runs it) and sends the userauth banner read from `banner.txt` beside it (sshd reads
+/// the file at each login, its config words only at its start). sshd restarts itself on SIGHUP
+/// with the same arguments and writes its pid file again once it listens.
+fn sshd_as_jump_host(sshd: &RealSshd) {
+    let config = sshd.dir.join("sshd_config");
+    let mut text = fs::read_to_string(&config)
+        .unwrap()
+        .replace("AllowTcpForwarding no\n", "AllowTcpForwarding local\n");
+    text.push_str(&format!(
+        "Banner {}\n",
+        sshd.dir.join("banner.txt").display()
+    ));
+    fs::write(&config, text).unwrap();
+    let pid_file = sshd.dir.join("sshd.pid");
+    let _ = fs::remove_file(&pid_file);
+    let ok = std::process::Command::new("kill")
+        .args(["-HUP", &sshd.pid().to_string()])
+        .status()
+        .expect("kill")
+        .success();
+    assert!(ok, "SIGHUP sent to sshd");
+    assert!(
+        common::wait_for(common::T, || pid_file.exists()),
+        "sshd listens again: {}",
+        sshd.log()
+    );
+}
+
+/// FR-BANNER: the saved host is reached through a ProxyJump host (the same server under another
+/// name, its key known in the jump's own known_hosts) whose userauth banner the jump ssh prints
+/// on the master's stderr. A banner holding ssh's SSHFP line or its changed-key line still opens
+/// the first-connection dialog. With the same banner, ssh's own changed-key warning still blocks
+/// with the `ssh-keygen -R` hint, and ssh's own SSHFP mismatch (resolver stub, needs gcc) is still
+/// refused with its own reason.
+#[test]
+fn real_sshd_jump_banner_holding_ssh_s_warning_lines_still_asks() {
+    let test = "real_sshd_jump_banner_holding_ssh_s_warning_lines_still_asks";
+    let _one = serial();
+    let Some(built) = can_run(test, false, true) else {
+        return;
+    };
+    let keys = tempfile::Builder::new().prefix("e2k-").tempdir().unwrap();
+    let key = keys.path().canonicalize().unwrap().join("id_example");
+    common::keygen(&key, "");
+    let sshd = RealSshd::start(&SshdSetup {
+        password: None,
+        authorized: vec![key.with_extension("pub")],
+        identity: Some(key.clone()),
+    });
+    let banner = sshd.dir.join("banner.txt");
+    let update = "Update the SSHFP RR in DNS with the new host key to get rid of this message.";
+    let changed = "@    WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!     @";
+    fs::write(&banner, "Welcome to jump.example\n").unwrap();
+    sshd_as_jump_host(&sshd);
+    let d = sshd.dir.display();
+    let jump_known = sshd.dir.join("known_hosts_jump");
+    let host_key = fs::read_to_string(&sshd.host_pub).unwrap();
+    fs::write(&jump_known, format!("[127.0.0.1]:{} {host_key}", sshd.port)).unwrap();
+    let config = sshd.dir.join("ssh_config");
+    let rest = fs::read_to_string(&config).unwrap();
+    fs::write(
+        &config,
+        format!(
+            "Host jumpbox\n  HostName 127.0.0.1\n  Port {port}\n  LogLevel INFO\n  \
+             UserKnownHostsFile {d}/known_hosts_jump\nHost localhost\n  ProxyJump jumpbox\n{rest}",
+            port = sshd.port
+        ),
+    )
+    .unwrap();
+    let mut w = World::new(&sshd, built.as_ref());
+    let draft = Draft {
+        host: "localhost".into(),
+        ..entry_draft("srv-jump", sshd.port, AuthChoice::Default, None)
+    };
+    let id = w.saved(draft, None);
+    let fp = common::fingerprint(&sshd.host_pub);
+    let ended = |w: &World| !matches!(w.state(id), Some(ConnState::Busy(_)));
+    let again = |w: &World| match w.state(id) {
+        Some(ConnState::Failed { .. }) => SshAction::Retry,
+        _ => SshAction::Connect,
+    };
+
+    for line in [update, changed] {
+        fs::write(&banner, format!("Welcome to jump.example\n{line}\n")).unwrap();
+        let action = again(&w);
+        w.menu(action, id);
+        w.until("the host key question", |w| {
+            matches!(w.ask(), Some(SshAsk::HostKey { .. })) || ended(w)
+        });
+        let shown = w.message().unwrap_or_else(|| {
+            panic!(
+                "no dialog with {line:?} in the jump banner: {:?}; sshd log {}",
+                w.state(id),
+                sshd.log()
+            )
+        });
+        assert!(
+            shown.contains(&fp) && shown.contains("localhost"),
+            "{shown}"
+        );
+        let cancel = w.button("Cancel");
+        w.choose(cancel);
+        w.until("the connect ends", ended);
+        assert_eq!(
+            fs::read(&sshd.known_hosts).unwrap(),
+            b"",
+            "Cancel wrote nothing"
+        );
+        assert!(
+            common::wait_for(common::T, || masters_of(&w.state).is_empty()),
+            "the cancelled master ended"
+        );
+    }
+
+    // ssh's own changed-key warning after the same banner: blocking, with the hint, no dialog.
+    fs::write(
+        &banner,
+        format!("Welcome to jump.example\n{changed}\n{update}\n"),
+    )
+    .unwrap();
+    let other = sshd.dir.join("other_host_key");
+    common::keygen(&other, "");
+    let other_key = fs::read_to_string(other.with_extension("pub")).unwrap();
+    fs::write(
+        &sshd.known_hosts,
+        format!("[localhost]:{} {other_key}", sshd.port),
+    )
+    .unwrap();
+    let before = fs::read(&sshd.known_hosts).unwrap();
+    let action = again(&w);
+    w.menu(action, id);
+    w.until_with(
+        "the changed key",
+        |w| {
+            assert!(
+                w.ask().is_none(),
+                "a changed key never asks: {:?}",
+                w.message()
+            )
+        },
+        |w| {
+            matches!(
+                w.state(id),
+                Some(ConnState::Failed {
+                    fail: Fail::HostKeyChanged { .. },
+                    ..
+                })
+            )
+        },
+    );
+    assert_eq!(
+        fs::read(&sshd.known_hosts).unwrap(),
+        before,
+        "known_hosts untouched"
+    );
+    assert!(
+        common::wait_for(common::T, || masters_of(&w.state).is_empty()),
+        "no master left"
+    );
+
+    // ssh's own SSHFP mismatch after the same banner: refused with its own reason, no dialog.
+    if std::process::Command::new("gcc")
+        .arg("--version")
+        .output()
+        .is_err()
+    {
+        common::cannot_run(test, "gcc is not installed (SSHFP part)");
+        return;
+    }
+    fs::write(&sshd.known_hosts, "").unwrap();
+    let mut text = fs::read_to_string(&config).unwrap();
+    text.push_str("  VerifyHostKeyDNS yes\n");
+    fs::write(&config, text).unwrap();
+    ssh_with_sshfp(&sshd, Some(&"0".repeat(64)));
+    let action = again(&w);
+    w.menu(action, id);
+    w.until_with(
+        "the SSHFP mismatch",
+        |w| {
+            assert!(
+                w.ask().is_none(),
+                "a mismatch never asks: {:?}",
+                w.message()
+            )
+        },
+        |w| matches!(w.state(id), Some(ConnState::Failed { .. })),
+    );
+    match w.state(id) {
+        Some(ConnState::Failed {
+            fail: Fail::HostKeyDnsMismatch,
+            ..
+        }) => {}
+        other => panic!("not an SSHFP mismatch: {other:?}; sshd log {}", sshd.log()),
+    }
+    assert_eq!(
+        fs::read(&sshd.known_hosts).unwrap(),
+        b"",
+        "known_hosts untouched"
+    );
+    assert!(
+        common::wait_for(common::T, || masters_of(&w.state).is_empty()),
+        "no master left"
+    );
+}
+
 // --------------------------------------------------------------------------- SEC-S2-22
 
 /// The screen of a vr-term terminal, line by line.
@@ -1907,7 +2403,7 @@ fn kill_9_case(test: &str, connected: bool) {
     term.write(click('m').as_bytes()).unwrap();
 
     let kind_of = |p: &common::Proc| {
-        let cmd = fs::read(format!("/proc/{}/cmdline", p.pid)).unwrap_or_default();
+        let cmd = cmdline_of(p.pid).unwrap_or_default();
         classify(&cmd, &exe, false)
     };
     let ours = || {
@@ -2024,5 +2520,131 @@ mod sampler_bookkeeping {
         assert!(!outlived(11, Some(10)));
         assert!(outlived(12, Some(10)));
         assert!(!outlived(12, None));
+    }
+
+    /// The first of `names` that exists, for a program run by absolute path.
+    fn program(names: &[&'static str]) -> &'static str {
+        names
+            .iter()
+            .copied()
+            .find(|p| Path::new(p).exists())
+            .expect("program")
+    }
+
+    /// The tree walk keeps a child of this process's newest thread while older threads end
+    /// during the walk (a one-shot walk of the task folder skips the entry after one that ends).
+    #[test]
+    fn the_children_walk_keeps_a_child_while_threads_end() {
+        const ROUNDS: u64 = 5000;
+        let _g = serial();
+        let sleep = program(&["/bin/sleep", "/usr/bin/sleep"]);
+        let me = std::process::id() as i32;
+        let mut missed = Vec::new();
+        for round in 0..ROUNDS {
+            let (enders, gos): (Vec<_>, Vec<_>) = (0..8u64)
+                .map(|i| {
+                    let (go, wait) = std::sync::mpsc::channel::<()>();
+                    let after = Duration::from_micros((round * 8 + i) * 37 % 300);
+                    let ender = std::thread::spawn(move || {
+                        let _ = wait.recv();
+                        std::thread::sleep(after);
+                    });
+                    (ender, go)
+                })
+                .unzip();
+            let (to_test, from_holder) = std::sync::mpsc::channel();
+            let (release, held) = std::sync::mpsc::channel::<()>();
+            let holder = std::thread::spawn(move || {
+                let kid = std::process::Command::new(sleep).arg("30").spawn().unwrap();
+                to_test.send(kid.id() as i32).unwrap();
+                let _ = held.recv();
+                kid
+            });
+            let pid = from_holder.recv().unwrap();
+            for go in gos {
+                let _ = go.send(());
+            }
+            let listed = children(me).contains(&pid);
+            let _ = release.send(());
+            let mut kid = holder.join().unwrap();
+            let _ = kid.kill();
+            let _ = kid.wait();
+            for e in enders {
+                e.join().unwrap();
+            }
+            if !listed {
+                missed.push(round);
+            }
+        }
+        assert!(
+            missed.is_empty(),
+            "{} of {ROUNDS} rounds missed the child: {missed:?}",
+            missed.len()
+        );
+    }
+
+    /// A command line read while the process execs is the old one or the new one whole (or
+    /// empty while the new program is set up), never the start of one joined to the rest of the
+    /// other: a shell with a long command line execs `sleep` with a long one, read over and over
+    /// across that exec from the moment the shell runs its own image ([`left_this_image`]).
+    #[test]
+    fn a_command_line_read_across_an_exec_is_one_program_s() {
+        use std::os::unix::fs::MetadataExt;
+        const ROUNDS: usize = 300;
+        let _g = serial();
+        let sh = program(&["/bin/sh", "/usr/bin/sh"]);
+        let sleep = program(&["/bin/sleep", "/usr/bin/sleep"]);
+        // GNU sleep adds its arguments up: `30 0 0 ...` is 30 s with a long command line.
+        let zeros = vec!["0"; 60].join(" ");
+        let script = format!("exec {sleep} 30 {zeros}");
+        let pad = "p".repeat(200);
+        let line = |words: &[&str]| -> Vec<u8> {
+            words.iter().flat_map(|w| w.bytes().chain([0])).collect()
+        };
+        let old = line(&[sh, "-c", &script, &pad]);
+        let mut words = vec![sleep, "30"];
+        words.extend(["0"; 60]);
+        let new = line(&words);
+        let file = |p: &str| fs::metadata(p).map(|m| (m.dev(), m.ino())).ok();
+        let slept = file(sleep);
+        let mut torn = Vec::new();
+        for round in 0..ROUNDS {
+            let mut kid = std::process::Command::new(sh)
+                .args(["-c", &script, &pad])
+                .spawn()
+                .unwrap();
+            let pid = kid.id() as i32;
+            let exe = format!("/proc/{pid}/exe");
+            let until = Instant::now() + Duration::from_secs(5);
+            let mut reads = 0;
+            if !left_this_image(&pid.to_string(), Duration::from_secs(5)) {
+                torn.push(format!("round {round}: still this image after 5 s"));
+            }
+            loop {
+                let cmd = cmdline_of(pid).unwrap_or_default();
+                reads += 1;
+                if !cmd.is_empty() && cmd != old && cmd != new {
+                    torn.push(format!(
+                        "round {round} read {reads}: {}",
+                        String::from_utf8_lossy(&cmd[..cmd.len().min(80)])
+                    ));
+                }
+                if file(&exe) == slept {
+                    break;
+                }
+                if Instant::now() >= until {
+                    torn.push(format!("round {round}: no exec within 5 s"));
+                    break;
+                }
+            }
+            let _ = kid.kill();
+            let _ = kid.wait();
+        }
+        assert!(
+            torn.is_empty(),
+            "{} torn reads: {:?}",
+            torn.len(),
+            &torn[..torn.len().min(5)]
+        );
     }
 }

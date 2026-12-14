@@ -15,13 +15,16 @@
 # spawned.log and its SSH_ASKPASS/VR_IDE_ASKPASS variables to master-env.log, then behaves by
 # `mode`; it asks through "$SSH_ASKPASS" exactly as ssh words it, compares the answer with the
 # file `secret`, and ends with 255 and ssh's own lines on refusal (plus the bytes of the file
-# `stderr-extra`, if present). Its modes:
+# `stderr-extra`, if present, on stderr). Like ssh it writes its own lines to the `-E` file when
+# one is given, else to stderr. The file `jump-banner`, if present, goes to stderr first, as the
+# output of a ProxyJump child does (the jump host's userauth banner). Its modes:
 #   askpass-password    ssh's password prompt (refused at once with PasswordAuthentication=no)
 #   askpass-passphrase  the passphrase prompt for the `-i` key
 #   hostkey-new         unknown host key, by StrictHostKeyChecking: asks with the 4-line prompt
 #                       (ask), adds it silently (accept-new) or refuses (yes); an accepted key is
 #                       appended to known_hosts
-#   hostkey-changed     the changed-key marker on stderr, no prompt
+#   hostkey-sshfp       ssh's SSHFP-mismatch warning in its own lines, then as hostkey-new
+#   hostkey-changed     the changed-key marker in ssh's own lines, no prompt
 #   kbd-phish           a keyboard-interactive prompt imitating the passphrase prompt (none with
 #                       KbdInteractiveAuthentication=no); an answer is kept in `phished`
 #   jump-password       the password prompt asked by a child process, as a ProxyJump hop does
@@ -55,7 +58,7 @@ fi
 pwd >> "$here/cwd.log"
 mode=$(cat "$here/mode" 2>/dev/null)
 
-batch=no; op=; config=no; target=; cmaster=no; shk=; kbd=yes; pw=yes; ident=; version=no
+elog=; batch=no; op=; config=no; target=; cmaster=no; shk=; kbd=yes; pw=yes; ident=; version=no
 while [ $# -gt 0 ]; do
     case "$1" in
         -o)
@@ -70,6 +73,7 @@ while [ $# -gt 0 ]; do
             ;;
         -O) op=$2; shift 2 ;;
         -i) ident=$2; shift 2 ;;
+        -E) elog=$2; shift 2 ;;
         -G) config=yes; shift ;;
         -V) version=yes; shift ;;
         -T|-N) shift ;;
@@ -123,9 +127,20 @@ case "$op" in
     *) echo "fake-ssh: unknown -O $op" >&2; exit 254 ;;
 esac
 
-# Ends with 255 and the given lines (plus stderr-extra) on stderr.
+# Writes ssh's own lines with the printf format $1: to the -E file when given, else to stderr.
+own() {
+    fmt=$1
+    shift
+    if [ -n "$elog" ]; then
+        printf "$fmt" "$@" >> "$elog"
+    else
+        printf "$fmt" "$@" >&2
+    fi
+}
+
+# Ends with 255 and the given lines as ssh's own (plus stderr-extra on stderr).
 refuse() {
-    printf '%s\n' "$@" >&2
+    own '%s\n' "$@"
     [ -f "$here/stderr-extra" ] && cat "$here/stderr-extra" >&2
     exit 255
 }
@@ -149,6 +164,16 @@ if [ $# -eq 0 ] && [ "$cmaster" = yes ]; then
     echo $$ >> "$here/spawned.log"
     env | grep -E '^(SSH_ASKPASS|VR_IDE_ASKPASS)' | sort >> "$here/master-env.log"
     echo -- >> "$here/master-env.log"
+    [ -f "$here/jump-banner" ] && cat "$here/jump-banner" >&2
+    if [ "$mode" = hostkey-sshfp ]; then
+        own '%s\r\n' \
+            '@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@' \
+            '@    WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!     @' \
+            '@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@' \
+            'Please contact your system administrator.' \
+            'Update the SSHFP RR in DNS with the new host key to get rid of this message.'
+        mode=hostkey-new
+    fi
     case "$mode" in
         askpass-password)
             [ "$pw" = no ] && refuse "user@$target: Permission denied (publickey)."
@@ -180,11 +205,11 @@ Are you sure you want to continue connecting (yes/no/[fingerprint])? ")
             serve_master
             ;;
         hostkey-changed)
-            printf '%s\r\n' \
+            own '%s\r\n' \
                 '@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@' \
                 '@    WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!     @' \
                 '@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@' \
-                "Host key for $target has changed and you have requested strict checking." >&2
+                "Host key for $target has changed and you have requested strict checking."
             refuse "Host key verification failed."
             ;;
         kbd-phish)
@@ -197,8 +222,8 @@ Are you sure you want to continue connecting (yes/no/[fingerprint])? ")
         jump-password)
             reply=$(sh -c '"$0" "$1" </dev/null; status=$?; exit $status' "$SSH_ASKPASS" "user@jump's password: ") \
                 && [ "$reply" = "$(secret)" ] && serve_master
-            refuse "user@jump: Permission denied (publickey,password)." \
-                "Connection closed by UNKNOWN port 65535"
+            echo "user@jump: Permission denied (publickey,password)." >&2
+            refuse "Connection closed by UNKNOWN port 65535"
             ;;
         fork-away)
             setsid sh -c 'echo $$ > "$1/master"; trap "exit 255" USR1 TERM; while :; do sleep 0.1; done' sh "$here" </dev/null 2>/dev/null &

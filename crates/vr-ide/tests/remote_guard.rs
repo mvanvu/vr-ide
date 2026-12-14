@@ -64,6 +64,9 @@ use ratatui::backend::TestBackend;
 use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::Sender;
 use vr_core::place::{At, PlaceId};
+use vr_core::testutil::procfs::{
+    Listing, cmdline, environ, left_this_image, read_once, settled_listing,
+};
 use vr_core::{Document, motion};
 use vr_fs::place::PlaceSave;
 use vr_ide::app::App;
@@ -392,18 +395,7 @@ fn children_at(tasks: &Path) -> Vec<(String, String)> {
 /// read spread over a wait could miss it.
 fn children_within(tasks: &Path, exec_wait: Duration) -> Vec<(String, String)> {
     let until = Instant::now() + exec_wait;
-    let list = std::fs::read_dir(tasks)
-        .unwrap_or_else(|e| panic!("children: cannot list {}: {e}", tasks.display()));
-    let mut pids = Vec::new();
-    for t in list.flatten() {
-        let file = t.path().join("children");
-        match std::fs::read_to_string(&file) {
-            Ok(s) => pids.extend(s.split_whitespace().map(str::to_string)),
-            // The thread ended between the listing and the read.
-            Err(_) if !t.path().exists() => continue,
-            Err(e) => panic!("children: cannot read {}: {e}", file.display()),
-        }
-    }
+    let pids = settled(tasks, true).pids;
     let argv_of = |cmd: &[u8]| -> String {
         let argv: Vec<String> = cmd
             .split(|b| *b == 0)
@@ -414,15 +406,15 @@ fn children_within(tasks: &Path, exec_wait: Duration) -> Vec<(String, String)> {
     };
     let mut out = Vec::new();
     for pid in pids {
-        let read = || std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
-        let unsettled =
-            |cmd: &[u8]| not_execed(&pid, cmd) || (argv_of(cmd).is_empty() && !exited(&pid));
-        let mut cmd = read();
-        while unsettled(&cmd) && Instant::now() < until {
+        let unsettled = |(cmd, waiting): &(Vec<u8>, bool)| {
+            *waiting || (argv_of(cmd).is_empty() && !exited(&pid))
+        };
+        let mut look = not_execed(&pid);
+        while unsettled(&look) && Instant::now() < until {
             std::thread::sleep(Duration::from_millis(1));
-            cmd = read();
+            look = not_execed(&pid);
         }
-        let mut argv = argv_of(&cmd);
+        let mut argv = argv_of(&look.0);
         if argv.is_empty() && !exited(&pid) {
             argv = match std::fs::read_link(format!("/proc/{pid}/exe")) {
                 Ok(exe) => exe.display().to_string(),
@@ -434,23 +426,41 @@ fn children_within(tasks: &Path, exec_wait: Duration) -> Vec<(String, String)> {
     out
 }
 
-/// The child `pid`, whose command line reads `cmd`, has not exec'd yet: it runs this binary's
+/// [`settled_listing`] of `tasks` within the [`ANSWER`] bound. With `children`, it fails closed:
+/// a folder that cannot be listed, or a live thread's `children` file that cannot be read,
+/// panics; without, an unlistable folder reads as empty.
+fn settled(tasks: &Path, children: bool) -> Listing {
+    match settled_listing(tasks, children, ANSWER) {
+        Ok(l) => l,
+        Err(e) if children => panic!("children: {e}"),
+        Err(_) => Listing::default(),
+    }
+}
+
+/// The child `pid`'s command line, and whether it has not exec'd yet: it runs this binary's
 /// image (`/proc/<pid>/exe` is this binary's file) with this process's own command line, as a
 /// forked child does until its exec. A child that exits instead has an empty command line.
-fn not_execed(pid: &str, cmd: &[u8]) -> bool {
+///
+/// Exec swaps a child's program file and command line together, and only forward. The program
+/// file is checked first and the command line read after it in one `read` ([`cmdline`]), so a
+/// command line still equal to this process's own was read while the program file was this
+/// binary's too. Read the other way round, an exec between the two reads pairs the old command
+/// line with the new program file, and the child would count as exec'd with this binary's
+/// command line.
+fn not_execed(pid: &str) -> (Vec<u8>, bool) {
     use std::os::unix::fs::MetadataExt;
     static OWN: OnceLock<Vec<u8>> = OnceLock::new();
-    let own = OWN.get_or_init(|| std::fs::read("/proc/self/cmdline").unwrap_or_default());
-    if cmd.is_empty() || cmd != own.as_slice() {
-        return false;
-    }
     let file = |p: &str| std::fs::metadata(p).map(|m| (m.dev(), m.ino()));
-    match (file("/proc/self/exe"), file(&format!("/proc/{pid}/exe"))) {
+    let image = match (file("/proc/self/exe"), file(&format!("/proc/{pid}/exe"))) {
         (Ok(me), Ok(kid)) => me == kid,
         // Gone meanwhile (the next read finds no command line) or unreadable: read it again;
         // at the bound the caller reports it as it stands.
         _ => true,
-    }
+    };
+    let cmd = cmdline(pid);
+    let own = OWN.get_or_init(|| cmdline("self"));
+    let waiting = image && !cmd.is_empty() && cmd == *own;
+    (cmd, waiting)
 }
 
 /// The child `pid` has ended: reaped (gone) or a zombie (its spy line, if any, is written).
@@ -529,17 +539,14 @@ fn thread_named(tid: &OsString, names: &[&str]) -> bool {
         .is_ok_and(|c| names.contains(&c.trim_end()))
 }
 
-/// Thread ids of this process now, but the test threads of [`TEST_THREADS`].
+/// Thread ids of this process now ([`settled`]), but the test threads of [`TEST_THREADS`].
 fn threads() -> HashSet<OsString> {
     let tests = lock(&TEST_THREADS).clone();
-    std::fs::read_dir("/proc/self/task")
-        .map(|l| {
-            l.flatten()
-                .map(|e| e.file_name())
-                .filter(|t| !tests.contains(t))
-                .collect()
-        })
-        .unwrap_or_default()
+    let now = settled(Path::new("/proc/self/task"), false);
+    now.tids
+        .into_iter()
+        .filter(|t| !tests.contains(t))
+        .collect()
 }
 
 fn program_name(line: &str) -> &str {
@@ -549,14 +556,57 @@ fn program_name(line: &str) -> &str {
     name.strip_prefix('-').unwrap_or(name)
 }
 
-/// The child `pid` carries an askpass variable in its environment.
-fn carries_askpass(pid: &str) -> bool {
-    let env = std::fs::read(format!("/proc/{pid}/environ")).unwrap_or_default();
-    env.split(|b| *b == 0).any(|var| {
+/// Whether the exec'd child `pid` carries an askpass variable in its environment, read in one
+/// call ([`read_once`]: a read in several calls across an exec stops short and can drop the
+/// variable). An empty read proves nothing while the child lives: opened before an exec and
+/// read after it, or read while the new program is set up, the file reads empty. It is read
+/// again until it has text, the child has ended, or its `stat` shows a program that is set up
+/// whole with an empty environment ([`set_up_empty`]). It fails closed with an error, never
+/// `Ok(false)`: a live child whose environment cannot be read (not dumpable), or one still read
+/// empty and not set up at the [`ANSWER`] bound.
+fn carries_askpass(pid: &str) -> Result<bool, String> {
+    let until = Instant::now() + ANSWER;
+    let env = loop {
+        let read = read_once(Path::new(&format!("/proc/{pid}/environ")));
+        match read {
+            Ok(env) if !env.is_empty() => break env,
+            _ if exited(pid) => return Ok(false),
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                return Err(format!("its environment cannot be read: {e}"));
+            }
+            _ if set_up_empty(pid) => return Ok(false),
+            _ if Instant::now() >= until => {
+                return Err(format!("its environment read empty for {ANSWER:?}"));
+            }
+            _ => {}
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    };
+    Ok(env.split(|b| *b == 0).any(|var| {
         ASKPASS_VARS
             .iter()
             .any(|v| var.starts_with(v.as_bytes()) && var.contains(&b'='))
-    })
+    }))
+}
+
+/// Process `pid` runs a program that is set up whole and has an empty environment, by
+/// `/proc/<pid>/stat`: `start_code` (field 26) is not 0, and `env_start` and `env_end` (fields
+/// 50 and 51) are equal and not 0. An exec gives the process a new memory image with all three
+/// at 0, and the ELF loader (`load_elf_binary`) fills `env_start` and `env_end` while it copies
+/// the environment in (equal until the copy is done, `env_end` set last), then `start_code`
+/// after that copy has returned. So a non-zero `start_code` means the environment bounds are
+/// final. `stat` prints `start_code` before the environment bounds, and a process this one may
+/// not inspect shows the bounds as 0.
+fn set_up_empty(pid: &str) -> bool {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+    // Fields after the command name: the state (field 3) is the first.
+    let Some((_, rest)) = stat.rsplit_once(") ") else {
+        return false;
+    };
+    let f: Vec<&str> = rest.split_whitespace().collect();
+    let loaded = f.get(23).is_some_and(|code| *code != "0");
+    loaded
+        && matches!((f.get(47), f.get(48)), (Some(start), Some(end)) if *end != "0" && start == end)
 }
 
 /// The child `pid` is the askpass re-exec (SEC-S2-11): this binary by its own file, started with
@@ -576,7 +626,7 @@ fn parent_is_ssh_master(pid: &str) -> bool {
     else {
         return false;
     };
-    let cmd = std::fs::read(format!("/proc/{ppid}/cmdline")).unwrap_or_default();
+    let cmd = cmdline(ppid);
     let argv: Vec<String> = cmd
         .split(|b| *b == 0)
         .filter(|a| !a.is_empty())
@@ -586,14 +636,21 @@ fn parent_is_ssh_master(pid: &str) -> bool {
 }
 
 /// Process `pid` runs this binary's file and carries the askpass socket variable.
+///
+/// Exec swaps a process's environment and program file together, and only forward. The
+/// environment is read first, in one `read` ([`environ`]), and the program file checked after
+/// it, so a "this binary" answer was true at or after the environment's image: a child of this
+/// binary that execs another program carrying the variable never passes. Read the other way
+/// round, an exec between the two reads pairs this binary's file with the new program's
+/// environment, and that program would be exempted as the re-exec.
 fn askpass_image(pid: &str) -> bool {
     use std::os::unix::fs::MetadataExt;
+    let env = environ(pid);
     let file = |p: &str| std::fs::metadata(p).map(|m| (m.dev(), m.ino()));
     let same = matches!(
         (file("/proc/self/exe"), file(&format!("/proc/{pid}/exe"))),
         (Ok(me), Ok(kid)) if me == kid
     );
-    let env = std::fs::read(format!("/proc/{pid}/environ")).unwrap_or_default();
     same && env
         .split(|b| *b == 0)
         .any(|var| var.starts_with(b"VR_IDE_ASKPASS_SOCK="))
@@ -1146,13 +1203,13 @@ impl Backend for GuardBackend {
     fn plan(&self, req: &PlanRequest) -> Result<Link, ConnectError> {
         let cm = ControlMaster::plan_owned(&req.state_dir, None)?;
         Ok(Link {
-            ep: SshEndpoint {
-                ssh: find_ssh(&req.path_env).unwrap_or_else(|| PathBuf::from("ssh")),
-                target: req.words.clone(),
-                path_env: req.path_env.clone(),
-                env_remove: req.env_remove.clone(),
-                cwd: req.state_dir.clone(),
-            },
+            ep: SshEndpoint::new(
+                find_ssh(&req.path_env).unwrap_or_else(|| PathBuf::from("ssh")),
+                req.words.clone(),
+                req.path_env.clone(),
+                req.env_remove.clone(),
+                req.state_dir.clone(),
+            ),
             cm,
         })
     }
@@ -2095,10 +2152,17 @@ impl<'a> Sweep<'a> {
                 continue;
             }
             let reexec = askpass_reexec(&pid);
-            if carries_askpass(&pid) && !ssh_master(&argv) && !reexec {
-                wrong.push(format!(
-                    "{label}: a child process carried an askpass variable: pid {pid}: {argv}"
-                ));
+            let carry = carries_askpass(&pid);
+            if carry != Ok(false) && !ssh_master(&argv) && !reexec {
+                wrong.push(match carry {
+                    Ok(_) => format!(
+                        "{label}: a child process carried an askpass variable: pid {pid}: {argv}"
+                    ),
+                    Err(why) => format!(
+                        "{label}: a child process's askpass variables cannot be checked ({why}): \
+                         pid {pid}: {argv}"
+                    ),
+                });
             }
             if let Some(why) = never_allowed(&argv) {
                 wrong.push(format!(
@@ -5510,13 +5574,284 @@ fn remote_guard_children_check_fails_closed_without_proc_children() {
     children_at(tasks.path());
 }
 
+/// `sleep 30` started on a thread, its forked child waiting `hold` before its exec, with the pid
+/// the child sent before that wait. The pid comes from the child itself, so no other child of
+/// this process is taken for it. `spawn` returns after the exec, so it runs on the thread while
+/// the test reads the child list; [`end_held`] takes the child back from it.
+fn held_sleep(
+    sleep: &'static str,
+    hold: Duration,
+) -> (String, std::thread::JoinHandle<std::process::Child>) {
+    held_sleep_env(sleep, hold, &[])
+}
+
+/// [`held_sleep`] with `envs` added to the environment `sleep` gets at its exec; until then the
+/// forked child shows this process's own.
+fn held_sleep_env(
+    sleep: &'static str,
+    hold: Duration,
+    envs: &'static [(&'static str, &'static str)],
+) -> (String, std::thread::JoinHandle<std::process::Child>) {
+    use std::io::{Read, Write};
+    use std::os::unix::process::CommandExt;
+    let (mut from_kid, to_test) = std::io::pipe().unwrap();
+    let spawner = std::thread::spawn(move || {
+        let mut c = std::process::Command::new(sleep);
+        c.arg("30").envs(envs.iter().copied());
+        // SAFETY: only getpid, one write to a pipe and nanosleep run in the forked child;
+        // nothing is allocated.
+        unsafe {
+            c.pre_exec(move || {
+                (&to_test).write_all(&std::process::id().to_le_bytes())?;
+                std::thread::sleep(hold);
+                Ok(())
+            });
+        }
+        c.spawn().unwrap()
+    });
+    let mut pid = [0u8; 4];
+    from_kid
+        .read_exact(&mut pid)
+        .expect("the forked child sends its pid");
+    (u32::from_le_bytes(pid).to_string(), spawner)
+}
+
+/// Kills and reaps the child of [`held_sleep`].
+fn end_held(spawner: std::thread::JoinHandle<std::process::Child>) {
+    let mut kid = spawner.join().unwrap();
+    let _ = kid.kill();
+    let _ = kid.wait();
+}
+
+/// The command line `list` reports for `pid` (empty when it is not listed).
+fn argv_in(list: Vec<(String, String)>, pid: &str) -> String {
+    list.into_iter()
+        .find(|(p, _)| p == pid)
+        .map(|(_, a)| a)
+        .unwrap_or_default()
+}
+
+/// A child that execs while the child list reads it is reported by the program it then runs,
+/// never by this binary's command line: exec changes a child's command line and program file at
+/// once, and a read of the two around that moment must not pair the old command line with the
+/// new program file. Each round's child execs after a different hold, so its exec lands at
+/// spread points of the list's read loop.
+#[test]
+fn remote_guard_child_list_reads_an_exec_in_one_step() {
+    const ROUNDS: u64 = 3000;
+    let _g = serial();
+    let sleep = ["/bin/sleep", "/usr/bin/sleep"]
+        .into_iter()
+        .find(|p| Path::new(p).exists())
+        .expect("sleep");
+    let tasks = Path::new("/proc/self/task");
+    let want = format!("{sleep} 30");
+    let mut wrong = Vec::new();
+    for round in 0..ROUNDS {
+        let hold = Duration::from_micros(200 + round * 7919 % 1500);
+        let (pid, spawner) = held_sleep(sleep, hold);
+        let argv = argv_in(children_at(tasks), &pid);
+        end_held(spawner);
+        if argv != want {
+            wrong.push(format!("round {round}: {argv}"));
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} of {ROUNDS} rounds: {:?}",
+        wrong.len(),
+        &wrong[..wrong.len().min(5)]
+    );
+}
+
+/// A child of this binary that execs another program with the askpass socket variable is never
+/// taken for the askpass re-exec ([`askpass_image`]): its environment and program file are read
+/// around the exec in an order that cannot pair this binary's file with the new program's
+/// environment. Each round's child execs after a different hold, and it is looked at over and
+/// over until its exec is done.
+#[test]
+fn remote_guard_askpass_image_reads_an_exec_in_one_step() {
+    use std::os::unix::fs::MetadataExt;
+    const ROUNDS: u64 = 3000;
+    const SOCK: &[(&str, &str)] = &[("VR_IDE_ASKPASS_SOCK", "/nonexistent/askpass.sock")];
+    let _g = serial();
+    let sleep = ["/bin/sleep", "/usr/bin/sleep"]
+        .into_iter()
+        .find(|p| Path::new(p).exists())
+        .expect("sleep");
+    let has_sock = |env: &[u8]| {
+        env.split(|b| *b == 0)
+            .any(|v| v.starts_with(b"VR_IDE_ASKPASS_SOCK="))
+    };
+    assert!(
+        !has_sock(&environ("self")),
+        "this binary must start without the askpass socket variable"
+    );
+    let file = |p: &str| std::fs::metadata(p).map(|m| (m.dev(), m.ino())).ok();
+    let slept = file(sleep);
+    let mut wrong = Vec::new();
+    for round in 0..ROUNDS {
+        let hold = Duration::from_micros(round * 7919 % 1500);
+        let (pid, spawner) = held_sleep_env(sleep, hold, SOCK);
+        let exe = format!("/proc/{pid}/exe");
+        let until = Instant::now() + ANSWER;
+        let mut taken = 0;
+        let execed = loop {
+            taken += usize::from(askpass_image(&pid));
+            if file(&exe) == slept {
+                break true;
+            }
+            if Instant::now() >= until {
+                break false;
+            }
+        };
+        // Right after the program file changes, the new image's environment may not be set up
+        // yet (it reads empty for a moment).
+        let carried = loop {
+            let env = environ(&pid);
+            if !env.is_empty() || Instant::now() >= until {
+                break has_sock(&env);
+            }
+        };
+        end_held(spawner);
+        if taken > 0 || !execed || !carried {
+            wrong.push(format!(
+                "round {round}: taken for the re-exec {taken} times, exec'd {execed}, \
+                 variable after the exec {carried}"
+            ));
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} of {ROUNDS} rounds: {:?}",
+        wrong.len(),
+        &wrong[..wrong.len().min(5)]
+    );
+}
+
+/// A child whose program before and after an exec both carry the askpass socket variable is
+/// found carrying it at every look across that exec ([`carries_askpass`]): an environment that
+/// reads empty because the read spans the exec, or lands while the new program is set up, is
+/// never taken for one without the variable. The looks start once the child runs its own image
+/// ([`left_this_image`]), as the child list's do ([`not_execed`]).
+#[test]
+fn remote_guard_askpass_carry_check_reads_through_an_exec() {
+    use std::os::unix::fs::MetadataExt;
+    const ROUNDS: u64 = 300;
+    let _g = serial();
+    let find = |names: [&'static str; 2]| {
+        names
+            .into_iter()
+            .find(|p| Path::new(p).exists())
+            .expect("program")
+    };
+    let (sh, sleep) = (
+        find(["/bin/sh", "/usr/bin/sh"]),
+        find(["/bin/sleep", "/usr/bin/sleep"]),
+    );
+    let file = |p: &str| std::fs::metadata(p).map(|m| (m.dev(), m.ino())).ok();
+    let slept = file(sleep);
+    let mut wrong = Vec::new();
+    for round in 0..ROUNDS {
+        let mut kid = std::process::Command::new(sh)
+            .args(["-c", &format!("exec {sleep} 30")])
+            .env("VR_IDE_ASKPASS_SOCK", "/nonexistent/askpass.sock")
+            .spawn()
+            .unwrap();
+        let pid = kid.id().to_string();
+        let exe = format!("/proc/{pid}/exe");
+        let own = left_this_image(&pid, ANSWER);
+        let until = Instant::now() + ANSWER;
+        let mut missed = Vec::new();
+        let execed = loop {
+            let carry = carries_askpass(&pid);
+            if carry != Ok(true) {
+                missed.push(carry);
+            }
+            if file(&exe) == slept {
+                break true;
+            }
+            if Instant::now() >= until {
+                break false;
+            }
+        };
+        let _ = kid.kill();
+        let _ = kid.wait();
+        if !missed.is_empty() || !own || !execed {
+            wrong.push(format!(
+                "round {round}: looks without the variable {missed:?}, own image {own}, \
+                 exec'd {execed}"
+            ));
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} of {ROUNDS} rounds: {:?}",
+        wrong.len(),
+        &wrong[..wrong.len().min(5)]
+    );
+}
+
+/// A child started with an empty environment carries no askpass variable, and the check says
+/// so at once rather than reading it again until the bound ([`set_up_empty`]). It is looked at
+/// once it runs its own image ([`left_this_image`]), as the child list's checks are.
+#[test]
+fn remote_guard_askpass_carry_check_takes_an_empty_environment_as_none() {
+    let _g = serial();
+    let sleep = ["/bin/sleep", "/usr/bin/sleep"]
+        .into_iter()
+        .find(|p| Path::new(p).exists())
+        .expect("sleep");
+    let mut kid = std::process::Command::new(sleep)
+        .arg("30")
+        .env_clear()
+        .spawn()
+        .unwrap();
+    let pid = kid.id().to_string();
+    let own = left_this_image(&pid, ANSWER);
+    let t0 = Instant::now();
+    let carries = carries_askpass(&pid);
+    let took = t0.elapsed();
+    let env = environ(&pid);
+    let _ = kid.kill();
+    let _ = kid.wait();
+    assert!(own, "the child still runs this image after {ANSWER:?}");
+    assert!(env.is_empty(), "the child's environment: {env:?}");
+    assert_eq!(
+        carries,
+        Ok(false),
+        "an empty environment carries no variable"
+    );
+    assert!(took < Duration::from_secs(1), "took {took:?}");
+}
+
+/// A live process whose environment this one may not read (pid 1, another user's) is never
+/// taken for one without an askpass variable, and the check says the environment cannot be
+/// read rather than that it carried one.
+#[test]
+fn remote_guard_askpass_carry_check_fails_closed_on_an_unreadable_environment() {
+    match read_once(Path::new("/proc/1/environ")) {
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {}
+        other => {
+            eprintln!("skipped: /proc/1/environ is not denied here ({other:?})");
+            return;
+        }
+    }
+    let carry = carries_askpass("1");
+    assert!(
+        carry
+            .as_ref()
+            .is_err_and(|why| why.starts_with("its environment cannot be read")),
+        "{carry:?}"
+    );
+}
+
 /// A child caught between fork and exec still shows this binary's command line and folder: the
 /// child list waits for its exec and reports the program it then runs, and reports one that has
 /// not exec'd at the bound as it stands (fail closed). A running child without a command line
 /// (as one inside its exec reads) is waited for too, then reported by its program file.
 #[test]
 fn remote_guard_children_wait_for_a_forked_child_to_exec() {
-    use std::io::{Read, Write};
     use std::os::unix::process::CommandExt;
     let _g = serial();
     let sleep = ["/bin/sleep", "/usr/bin/sleep"]
@@ -5529,42 +5864,9 @@ fn remote_guard_children_wait_for_a_forked_child_to_exec() {
         .collect::<Vec<_>>()
         .join(" ");
     let tasks = Path::new("/proc/self/task");
-    // A child that sends its pid, then waits `hold` in the forked child before its exec. The pid
-    // comes from the child itself, so no other child of this process is taken for it. `spawn`
-    // returns after the exec, so it runs on a thread while the test reads the child list.
-    let start = |hold: Duration| {
-        let (mut from_kid, to_test) = std::io::pipe().unwrap();
-        let spawner = std::thread::spawn(move || {
-            let mut c = std::process::Command::new(sleep);
-            c.arg("30");
-            // SAFETY: only getpid, one write to a pipe and nanosleep run in the forked child;
-            // nothing is allocated.
-            unsafe {
-                c.pre_exec(move || {
-                    (&to_test).write_all(&std::process::id().to_le_bytes())?;
-                    std::thread::sleep(hold);
-                    Ok(())
-                });
-            }
-            c.spawn().unwrap()
-        });
-        let mut pid = [0u8; 4];
-        from_kid
-            .read_exact(&mut pid)
-            .expect("the forked child sends its pid");
-        (u32::from_le_bytes(pid).to_string(), spawner)
-    };
-    let argv_of = |list: Vec<(String, String)>, pid: &str| {
-        list.into_iter()
-            .find(|(p, _)| p == pid)
-            .map(|(_, a)| a)
-            .unwrap_or_default()
-    };
-    let end = |spawner: std::thread::JoinHandle<std::process::Child>| {
-        let mut kid = spawner.join().unwrap();
-        let _ = kid.kill();
-        let _ = kid.wait();
-    };
+    let start = |hold: Duration| held_sleep(sleep, hold);
+    let argv_of = argv_in;
+    let end = end_held;
 
     let (pid, spawner) = start(Duration::from_millis(500));
     let execed = argv_of(children_at(tasks), &pid);
@@ -5597,6 +5899,68 @@ fn remote_guard_children_wait_for_a_forked_child_to_exec() {
         "named by its program file"
     );
     assert!(took >= wait, "read again until the bound: {took:?}");
+}
+
+/// Threads that end while the lists are read hide no live thread and no live child: each round
+/// starts threads that wait, then a newer one that starts a program and stays, and reads
+/// [`children_within`] and [`threads`] while the older ones end (the kernel lists threads by
+/// position, so an older one ending during a read can leave out a newer one).
+#[test]
+fn remote_guard_child_list_keeps_children_while_threads_end() {
+    const ROUNDS: u64 = 5000;
+    let _g = serial();
+    let sleep = ["/bin/sleep", "/usr/bin/sleep"]
+        .into_iter()
+        .find(|p| Path::new(p).exists())
+        .expect("sleep");
+    let tasks = Path::new("/proc/self/task");
+    let mut missed = Vec::new();
+    for round in 0..ROUNDS {
+        let (enders, gos): (Vec<_>, Vec<_>) = (0..8u64)
+            .map(|i| {
+                let (go, wait) = std::sync::mpsc::channel::<()>();
+                let after = Duration::from_micros((round * 8 + i) * 37 % 300);
+                let ender = std::thread::spawn(move || {
+                    let _ = wait.recv();
+                    std::thread::sleep(after);
+                });
+                (ender, go)
+            })
+            .unzip();
+        let (to_test, from_holder) = std::sync::mpsc::channel();
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let holder = std::thread::spawn(move || {
+            let kid = std::process::Command::new(sleep).arg("30").spawn().unwrap();
+            to_test.send((own_tid(), kid.id().to_string())).unwrap();
+            let _ = held.recv();
+            kid
+        });
+        let (tid, pid) = from_holder.recv().unwrap();
+        for go in gos {
+            let _ = go.send(());
+        }
+        let listed = children_within(tasks, Duration::ZERO)
+            .iter()
+            .any(|(p, _)| *p == pid);
+        let seen = threads().contains(&tid);
+        let _ = release.send(());
+        let mut kid = holder.join().unwrap();
+        let _ = kid.kill();
+        let _ = kid.wait();
+        for e in enders {
+            e.join().unwrap();
+        }
+        if !listed || !seen {
+            missed.push(format!(
+                "round {round}: child listed {listed}, thread listed {seen}"
+            ));
+        }
+    }
+    assert!(
+        missed.is_empty(),
+        "{} of {ROUNDS} rounds: {missed:?}",
+        missed.len()
+    );
 }
 
 /// Spies started at once write whole lines: one per spawn, each with its own folder, so no

@@ -50,8 +50,8 @@ fn parent_repo_is_reported() {
     let r = Repo::discover_with(&f.path("sub"), f.options())
         .unwrap()
         .unwrap();
-    assert!(r.is_parent_repo_of(&f.path("sub")));
-    assert!(!r.is_parent_repo_of(&f.dir));
+    assert!(r.is_parent_repo());
+    assert!(!f.repo().is_parent_repo());
 }
 
 #[test]

@@ -130,6 +130,10 @@ impl Questions for AskpassQuestions {
     }
 }
 
+/// Reads ssh's own lines of a running master so far, up to the call
+/// ([`vr_remote::ssh::master::OwnLines`]): never its stderr, where a jump host's banner lands.
+pub type OwnLinesNow = Arc<dyn Fn() -> Vec<u8> + Send + Sync>;
+
 /// A started headless master.
 pub trait MasterHandle: Send {
     fn pid(&self) -> i32;
@@ -147,8 +151,14 @@ pub trait MasterHandle: Send {
     ) -> Result<(), MasterExit>;
     /// The master is gone.
     fn exited(&self) -> bool;
-    /// The master's last stderr bytes; call once it is gone.
+    /// What the master printed (its stderr, then ssh's own lines), for Details; call once it is
+    /// gone.
     fn stderr_tail(&self) -> Vec<u8>;
+    /// Reads ssh's own lines of the master so far while it runs. The default reads nothing; only
+    /// test fakes keep it.
+    fn own_lines_now(&self) -> OwnLinesNow {
+        Arc::new(Vec::new)
+    }
     /// Ends the master in order and removes its socket folder.
     fn end(self: Box<Self>, link: &Link);
 }
@@ -184,6 +194,11 @@ impl MasterHandle for Master {
 
     fn stderr_tail(&self) -> Vec<u8> {
         Master::stderr_tail(self)
+    }
+
+    fn own_lines_now(&self) -> OwnLinesNow {
+        let now = Master::own_lines_now(self);
+        Arc::new(move || now.read())
     }
 
     fn end(self: Box<Self>, link: &Link) {
@@ -234,13 +249,13 @@ impl Backend for MasterBackend {
 
     fn plan(&self, req: &PlanRequest) -> Result<Link, ConnectError> {
         let ssh = find_ssh(&req.path_env).ok_or(ConnectError::NoSsh)?;
-        let ep = SshEndpoint {
+        let ep = SshEndpoint::new(
             ssh,
-            target: req.words.clone(),
-            path_env: clean_path(&req.path_env),
-            env_remove: req.env_remove.clone(),
-            cwd: req.state_dir.clone(),
-        };
+            req.words.clone(),
+            clean_path(&req.path_env),
+            req.env_remove.clone(),
+            req.state_dir.clone(),
+        );
         let cm = ControlMaster::plan_owned(&req.state_dir, req.runtime_dir.as_deref())?;
         Ok(Link { ep, cm })
     }
@@ -347,11 +362,13 @@ pub enum Msg {
     },
     /// The askpass server listens; it is the registry's from now on.
     Questions(Box<dyn Questions>),
-    /// The master runs; `names` are ssh's own names for the target from its config read.
+    /// The master runs; `names` are ssh's own names for the target from its config read;
+    /// `own_lines` reads ssh's own lines so far.
     Spawned {
         pid: i32,
         keeps_host_keys: bool,
         names: GHost,
+        own_lines: OwnLinesNow,
     },
     /// The login succeeded.
     Up,
@@ -446,6 +463,7 @@ pub fn run(
         pid: master.pid(),
         keeps_host_keys: master.keeps_host_keys(),
         names,
+        own_lines: master.own_lines_now(),
     });
     if let Err(exit) = master.wait_up(&link, UP_DEADLINE, cancel) {
         // A stop makes wait_up give up with `Other(None)`: read the flag before the result.
@@ -704,6 +722,7 @@ pub fn fail_of(
                     },
                     d,
                 ),
+                MasterExit::HostKeyDnsMismatch => (Fail::HostKeyDnsMismatch, d),
                 MasterExit::HostKeyFailed => (Fail::HostKeyUnknown, d),
                 MasterExit::AuthFailed => (Fail::Rejected(rejected), d),
                 MasterExit::Refused | MasterExit::Timeout | MasterExit::Other(_) => {

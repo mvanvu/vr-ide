@@ -225,13 +225,13 @@ impl Backend for FakeBackend {
     fn plan(&self, req: &PlanRequest) -> Result<Link, ConnectError> {
         let cm = ControlMaster::plan_owned(&req.state_dir, None)?;
         Ok(Link {
-            ep: SshEndpoint {
-                ssh: PathBuf::from("/usr/bin/ssh"),
-                target: req.words.clone(),
-                path_env: req.path_env.clone(),
-                env_remove: Vec::new(),
-                cwd: req.state_dir.clone(),
-            },
+            ep: SshEndpoint::new(
+                PathBuf::from("/usr/bin/ssh"),
+                req.words.clone(),
+                req.path_env.clone(),
+                Vec::new(),
+                req.state_dir.clone(),
+            ),
             cm,
         })
     }
@@ -348,6 +348,11 @@ impl Drop for World {
         self.rig.hold.store(false, Ordering::SeqCst);
         crate::remote::shutdown(&mut self.app);
         crate::commands::terminal::shutdown(&mut self.app);
+        // A Remove's secret deletion writes the store last; the state folder goes after it.
+        let hung = crate::ssh_conn::lifecycle::wait_workers(&mut self.app, Duration::from_secs(10));
+        if !std::thread::panicking() {
+            assert!(hung.is_empty(), "lifecycle workers still running: {hung:?}");
+        }
     }
 }
 
@@ -357,7 +362,7 @@ impl World {
     }
 
     fn with(secrets: Secrets) -> World {
-        let dir = tempfile::Builder::new().prefix("ff-").tempdir().unwrap();
+        let dir = crate::tmp_tests::short_dir("ff-");
         let base = dir.path().canonicalize().unwrap();
         let state = base.join("state");
         let folder = base.join("project-a");

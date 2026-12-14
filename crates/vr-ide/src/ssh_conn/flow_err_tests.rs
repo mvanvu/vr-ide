@@ -288,13 +288,13 @@ impl Backend for FakeBackend {
         self.0.plans.fetch_add(1, Ordering::SeqCst);
         let cm = ControlMaster::plan_owned(&req.state_dir, None)?;
         Ok(Link {
-            ep: SshEndpoint {
-                ssh: PathBuf::from("/usr/bin/ssh"),
-                target: req.words.clone(),
-                path_env: req.path_env.clone(),
-                env_remove: Vec::new(),
-                cwd: req.state_dir.clone(),
-            },
+            ep: SshEndpoint::new(
+                PathBuf::from("/usr/bin/ssh"),
+                req.words.clone(),
+                req.path_env.clone(),
+                Vec::new(),
+                req.state_dir.clone(),
+            ),
             cm,
         })
     }
@@ -555,7 +555,7 @@ impl World {
     /// [`World::new`] whose `web-prod` signs in with `auth` (a key: `id_example` in the test
     /// folder).
     fn signing_in(auth: AuthChoice) -> World {
-        let dir = tempfile::Builder::new().prefix("fe-").tempdir().unwrap();
+        let dir = crate::tmp_tests::short_dir("fe-");
         let base = dir.path().canonicalize().unwrap();
         let state = base.join("state");
         let folder = base.join("project-a");
@@ -1478,6 +1478,46 @@ fn a_jump_hosts_prompt_is_refused_and_the_row_says_why() {
         assert_eq!(buttons, ["Close"]);
         w.passes(20);
         assert_eq!(w.rig.plans.load(Ordering::SeqCst), 1, "{auth:?}: no retry");
+    }
+}
+
+/// F16 on an automatic reconnect (D-SSH2-63): a jump host's prompt met by the restart gets no
+/// secret and asks the user nothing; the reconnect stops at once and the row and its Details show
+/// the same jump-host text as the user's own Connect.
+#[test]
+fn an_automatic_reconnect_meeting_a_jump_hosts_prompt_shows_the_jump_text() {
+    for auth in [AuthChoice::Default, AuthChoice::Password] {
+        let mut w = World::signing_in(auth);
+        w.keep_secret(SecretKind::Password, b"stored");
+        w.connect();
+        w.rig.hold.store(true, Ordering::SeqCst);
+        w.drop_link();
+        w.until("the restart's master registered", |w| {
+            w.rig.attempts.lock().unwrap().len() == 2
+        });
+        w.rig.ask(PromptClass::JumpHost, "jump");
+        w.until("the jump prompt refused", |w| w.rig.has("refuse:jump"));
+        // ssh's ProxyJump connection closes, and the master with it.
+        w.rig.end_next(Err(MasterExit::Other(Some(255))));
+        w.until("the stop", |w| w.fail().is_some());
+        assert_eq!(w.fail(), Some(Fail::NeedsInput { jump: true }), "{auth:?}");
+        assert_eq!(w.rig.count("secret:"), 0, "{auth:?}");
+        assert!(w.app.dialog.is_none(), "{auth:?}: nothing asks the user");
+        assert!(
+            crate::ssh_conn::registry::list(&w.app)[0].automation_stopped(),
+            "{auth:?}"
+        );
+        assert!(
+            w.status_line().contains("server asked for input"),
+            "{}",
+            w.status_line()
+        );
+        w.menu(SshAction::Details);
+        let (_, body, buttons, _) = w.confirm();
+        assert_eq!(body, w.app.t("ssh_conn.jump_body"), "{auth:?}");
+        assert_eq!(buttons, ["Close"]);
+        assert_eq!(w.rig.restarts.load(Ordering::SeqCst), 1, "{auth:?}");
+        assert_eq!(w.rig.plans.load(Ordering::SeqCst), 1, "{auth:?}");
     }
 }
 

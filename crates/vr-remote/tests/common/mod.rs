@@ -247,13 +247,13 @@ impl Host {
         let mut p = OsString::from(self.shim.as_os_str());
         p.push(":");
         p.push(path);
-        SshEndpoint {
-            ssh: self.bin.join("ssh"),
-            target: vec![TARGET.into()],
-            path_env: p,
-            env_remove: Vec::new(),
-            cwd: self.state.clone(),
-        }
+        SshEndpoint::new(
+            self.bin.join("ssh"),
+            vec![TARGET.into()],
+            p,
+            Vec::new(),
+            self.state.clone(),
+        )
     }
 
     pub fn cm(&self) -> ControlMaster {

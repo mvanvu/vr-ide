@@ -175,7 +175,7 @@ fn none_open() -> OpenRoots {
 
 impl Rig {
     fn new() -> Rig {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::tmp_tests::short_dir(".tmp");
         let base = tmp.path().canonicalize().unwrap();
         let code = base.join("code");
         std::fs::create_dir_all(base.join(HOME)).unwrap();

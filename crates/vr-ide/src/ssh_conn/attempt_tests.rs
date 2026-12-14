@@ -69,7 +69,10 @@ struct Rig {
     waits: Mutex<VecDeque<Result<(), MasterExit>>>,
     master_err: Mutex<Option<MasterError>>,
     exe_err: Mutex<Option<io::ErrorKind>>,
+    /// What the master printed (its stderr, then ssh's own lines).
     tail: Mutex<Vec<u8>>,
+    /// ssh's own lines while the master runs.
+    own: Mutex<Vec<u8>>,
     keeps_host_keys: Mutex<bool>,
     helper: Mutex<Option<Result<Remote, ConnectError>>>,
     root: Mutex<Option<Result<PathBuf, String>>>,
@@ -174,6 +177,11 @@ impl MasterHandle for FakeMaster {
         self.0.tail.lock().unwrap().clone()
     }
 
+    fn own_lines_now(&self) -> OwnLinesNow {
+        let rig = self.0.clone();
+        Arc::new(move || rig.own.lock().unwrap().clone())
+    }
+
     fn end(self: Box<Self>, _link: &Link) {
         push(&self.0.log, "end");
     }
@@ -193,13 +201,13 @@ impl Backend for FakeBackend {
         push(&self.0.log, "plan");
         let cm = ControlMaster::plan_owned(&req.state_dir, None)?;
         Ok(Link {
-            ep: SshEndpoint {
-                ssh: PathBuf::from("/usr/bin/ssh"),
-                target: req.words.clone(),
-                path_env: req.path_env.clone(),
-                env_remove: Vec::new(),
-                cwd: req.state_dir.clone(),
-            },
+            ep: SshEndpoint::new(
+                PathBuf::from("/usr/bin/ssh"),
+                req.words.clone(),
+                req.path_env.clone(),
+                Vec::new(),
+                req.state_dir.clone(),
+            ),
             cm,
         })
     }
@@ -297,7 +305,7 @@ impl World {
 
     fn with(entries: Vec<SavedConnection>) -> World {
         let mut app = crate::app_tests::empty_app();
-        let state = tempfile::Builder::new().prefix("a-").tempdir().unwrap();
+        let state = crate::tmp_tests::short_dir("a-");
         app.state_dir = Some(state.path().to_path_buf());
         let rig = Rig::new();
         let store = Arc::new(MemoryStore::new(StoreKind::SecretService));
@@ -645,7 +653,10 @@ fn each_askpass_channel_has_its_own_token() {
             .map(|(_, v)| v.clone())
             .unwrap()
     };
-    let (d1, d2) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (d1, d2) = (
+        crate::tmp_tests::short_dir(".tmp"),
+        crate::tmp_tests::short_dir(".tmp"),
+    );
     let a = AskpassQuestions::start(d1.path()).unwrap();
     let b = AskpassQuestions::start(d2.path()).unwrap();
     assert_eq!(token(&a).len(), token(&b).len());
@@ -683,7 +694,7 @@ fn the_master_is_registered_with_its_pid_entry_and_ssh_s_names() {
 #[test]
 fn askpass_questions_classify_against_the_registered_entry_and_names() {
     use std::io::Write;
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::tmp_tests::short_dir(".tmp");
     let mut q = AskpassQuestions::start(dir.path()).unwrap();
     // The test process's parent stands in for the master: an in-process client is its child.
     let parent = rustix::process::getppid().map_or(0, |p| p.as_raw_nonzero().get());
@@ -979,7 +990,7 @@ fn the_masters_own_unknown_prompt_is_not_a_jump_hosts() {
 #[test]
 fn askpass_questions_report_a_prompt_from_below_the_masters_child_as_a_jump_hosts() {
     use std::io::{Read, Write};
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::tmp_tests::short_dir(".tmp");
     let mut q = AskpassQuestions::start(dir.path()).unwrap();
     // The test process's grandparent stands in for the master: an in-process client is then
     // below the master's child, as a ProxyJump ssh's askpass child is.
@@ -1330,6 +1341,129 @@ fn host_key_question_after_a_secret_is_refused() {
     w.settle("end");
     assert!(!w.asked_host_key());
     assert_eq!(w.failed(), Some(Fail::HostKeyCheckFailed));
+}
+
+/// OpenSSH 10.2p1's stderr (`LogLevel=ERROR`) when the host's SSHFP record in DNS does not match
+/// the key it sent, written before its unknown-host-key question; the fingerprint is a
+/// placeholder.
+const SSHFP_MISMATCH_LINES: &str = "\
+@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@\r\n\
+@    WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!     @\r\n\
+@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@\r\n\
+IT IS POSSIBLE THAT SOMEONE IS DOING SOMETHING NASTY!\r\n\
+Someone could be eavesdropping on you right now (man-in-the-middle attack)!\r\n\
+It is also possible that a host key has just been changed.\r\n\
+The fingerprint for the ED25519 key sent by the remote host is\n\
+SHA256:YcNnzUl2F6WWQ+melgy8XGiXMZxUtUAAw6oUJVtzdT0.\r\n\
+Please contact your system administrator.\r\n\
+Update the SSHFP RR in DNS with the new host key to get rid of this message.\r\n";
+
+/// D-SSH2-79: the question ssh asks after a non-matching SSHFP record is the same as with no
+/// record; only ssh's own lines before it differ. They are read when the question arrives: no dialog,
+/// the question refused, and the attempt ends blocking with its own reason, both when the
+/// master's end is read as a plain refusal and when it is read as the SSHFP mismatch.
+#[test]
+fn host_key_question_after_ssh_s_sshfp_mismatch_warning_is_refused() {
+    for exit in [MasterExit::HostKeyFailed, MasterExit::HostKeyDnsMismatch] {
+        let mut w = World::new(AuthKind::Default);
+        let n = w.connect(Started::User);
+        *w.rig.own.lock().unwrap() = SSHFP_MISMATCH_LINES.as_bytes().to_vec();
+        w.rig.ask(
+            n,
+            PromptClass::HostKey {
+                key_type: "ED25519".into(),
+                fingerprint: format!("SHA256:{}", "A".repeat(43)),
+            },
+            "h",
+        );
+        w.until("refusal", |w| has(&w.rig.log, "refuse:h"));
+        assert!(!w.asked_host_key(), "{exit:?}");
+        assert_ne!(w.state(), ConnState::Busy(Busy::HostKey), "{exit:?}");
+        w.rig.wait_result(Err(exit));
+        w.settle("end");
+        assert_eq!(w.failed(), Some(Fail::HostKeyDnsMismatch), "{exit:?}");
+        let id = w.id();
+        assert!(
+            !w.events
+                .iter()
+                .any(|e| matches!(e, ConnEvent::Notice(_, i) if *i == id)),
+            "{exit:?}: {:?}",
+            w.events
+        );
+    }
+}
+
+/// With no warning in ssh's own lines (no SSHFP record, VerifyHostKeyDNS off) the question opens
+/// the dialog (AC-4). An automatic connect refuses every host key question; a master that then
+/// ended with ssh's SSHFP line ends blocking with that reason, not "host key unknown".
+#[test]
+fn host_key_question_without_ssh_s_warning_opens_the_dialog() {
+    let mut w = World::new(AuthKind::Default);
+    let n = w.connect(Started::User);
+    *w.rig.own.lock().unwrap() = b"Warning: something else\r\n".to_vec();
+    w.rig.ask(
+        n,
+        PromptClass::HostKey {
+            key_type: "ED25519".into(),
+            fingerprint: format!("SHA256:{}", "A".repeat(43)),
+        },
+        "h",
+    );
+    w.until("question", |w| w.asked_host_key());
+    let id = w.id();
+    registry::stop(&mut w.app, id);
+    w.settle("stop");
+
+    let mut w = World::new(AuthKind::Default);
+    let n = w.connect(Started::Automatic);
+    w.rig.ask(
+        n,
+        PromptClass::HostKey {
+            key_type: "ED25519".into(),
+            fingerprint: format!("SHA256:{}", "A".repeat(43)),
+        },
+        "h",
+    );
+    w.until("refusal", |w| has(&w.rig.log, "refuse:h"));
+    w.rig.wait_result(Err(MasterExit::HostKeyDnsMismatch));
+    w.settle("end");
+    assert!(!w.asked_host_key());
+    assert_eq!(w.failed(), Some(Fail::HostKeyDnsMismatch));
+    assert!(w.view().automation_stopped());
+}
+
+/// FR-BANNER: a jump host's banner on the master's stderr holding ssh's SSHFP line and its
+/// changed-key line is not read when the question arrives: the dialog opens. ssh's own warning
+/// beside the same banner still refuses.
+#[test]
+fn host_key_question_after_a_jump_banner_with_ssh_s_warning_lines_opens_the_dialog() {
+    let banner = "Welcome to jump.example\r\n\
+        @    WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!     @\r\n\
+        Update the SSHFP RR in DNS with the new host key to get rid of this message.\r\n";
+    let question = || PromptClass::HostKey {
+        key_type: "ED25519".into(),
+        fingerprint: format!("SHA256:{}", "A".repeat(43)),
+    };
+    let mut w = World::new(AuthKind::Default);
+    let n = w.connect(Started::User);
+    *w.rig.tail.lock().unwrap() = banner.as_bytes().to_vec();
+    w.rig.ask(n, question(), "h");
+    w.until("question", |w| w.asked_host_key());
+    assert!(!has(&w.rig.log, "refuse:h"));
+    let id = w.id();
+    registry::stop(&mut w.app, id);
+    w.settle("stop");
+
+    let mut w = World::new(AuthKind::Default);
+    let n = w.connect(Started::User);
+    *w.rig.tail.lock().unwrap() = banner.as_bytes().to_vec();
+    *w.rig.own.lock().unwrap() = SSHFP_MISMATCH_LINES.as_bytes().to_vec();
+    w.rig.ask(n, question(), "h");
+    w.until("refusal", |w| has(&w.rig.log, "refuse:h"));
+    assert!(!w.asked_host_key());
+    w.rig.wait_result(Err(MasterExit::HostKeyDnsMismatch));
+    w.settle("end");
+    assert_eq!(w.failed(), Some(Fail::HostKeyDnsMismatch));
 }
 
 #[test]
@@ -1990,7 +2124,7 @@ fn drain(rx: &Receiver<Msg>) -> Vec<String> {
 #[test]
 fn one_ssh_g_per_connect_through_the_real_backend() {
     use std::os::unix::fs::{PermissionsExt, symlink};
-    let root = tempfile::Builder::new().prefix("g-").tempdir().unwrap();
+    let root = crate::tmp_tests::short_dir("g-");
     let (bin, state) = (root.path().join("bin"), root.path().join("state"));
     for d in [&bin, &state] {
         std::fs::create_dir(d).unwrap();
@@ -2049,7 +2183,7 @@ fn write_executable(path: &Path, contents: &str) {
 #[test]
 fn stop_during_the_real_login_reports_stopped() {
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-    let root = tempfile::Builder::new().prefix("s-").tempdir().unwrap();
+    let root = crate::tmp_tests::short_dir("s-");
     let (bin, state) = (root.path().join("bin"), root.path().join("state"));
     for d in [&bin, &state] {
         std::fs::create_dir(d).unwrap();

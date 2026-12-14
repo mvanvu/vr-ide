@@ -571,6 +571,45 @@ fn host_key_changed_details_has_no_accept_and_copies_the_checked_command() {
     assert!(fx.answers().is_empty(), "Details answers nothing");
 }
 
+/// D-SSH2-79: the SSHFP mismatch has no known_hosts line to remove, so its Details never offers
+/// `ssh-keygen -R`; it names the saved host, says vr-ide does not connect and how to check the
+/// key out of band, in both languages, with Close only.
+#[test]
+fn sshfp_mismatch_details_never_hint_ssh_keygen() {
+    let c = conn(1);
+    for lang in LANGS {
+        let mut fx = Fx::for_lang(lang);
+        let said = "Update the SSHFP RR in DNS with the new host key to get rid of this message.";
+        ssh_dialogs::show_details(&mut fx.app, &c, &Fail::HostKeyDnsMismatch, Some(said));
+        assert_eq!(
+            fx.buttons(),
+            [crate::i18n::t(lang, "ssh_conn.close")],
+            "{lang:?}"
+        );
+        let msg = fx.message();
+        assert!(!msg.contains("ssh-keygen"), "{lang:?}: {msg}");
+        assert!(!msg.contains("known_hosts"), "{lang:?}: {msg}");
+        assert!(msg.contains("host.example"), "{lang:?}: {msg}");
+        assert!(msg.contains("SSHFP"), "{lang:?}: {msg}");
+        assert!(fx.clip.contents().is_none(), "{lang:?}");
+        // Its S10 notice (D-SSH2-82) is a warning like the changed key's, without the hint.
+        let (level, note) = ssh_dialogs::note_text(lang, &Note::HostKeyDnsMismatch, &c);
+        assert_eq!(level, NoticeLevel::Warning, "{lang:?}");
+        assert!(
+            note.contains("web-prod") && note.contains("host.example") && note.contains("SSHFP"),
+            "{lang:?}: {note}"
+        );
+        assert!(!note.contains("ssh-keygen"), "{lang:?}: {note}");
+    }
+    let mut fx = Fx::new();
+    ssh_dialogs::show_details(&mut fx.app, &c, &Fail::HostKeyDnsMismatch, None);
+    assert!(
+        fx.message().contains("vr-ide does not connect"),
+        "{}",
+        fx.message()
+    );
+}
+
 #[test]
 fn a_hint_that_is_not_a_checked_command_gives_the_saved_host() {
     let c = conn(1);
@@ -1016,6 +1055,7 @@ fn every_note() -> Vec<Note> {
         Note::HostKeyTimeout,
         Note::HostKeyUnknown,
         Note::HostKeyChanged,
+        Note::HostKeyDnsMismatch,
         Note::Rejected(Rejected::Password),
         Note::Rejected(Rejected::Key),
         Note::Rejected(Rejected::Passphrase),
@@ -1045,6 +1085,10 @@ fn the_notices_read_as_the_spec_says() {
     assert_eq!(
         en(Note::HostKeyChanged),
         "web-prod: the host key of host.example changed; not connected (Details in its explorer menu)"
+    );
+    assert_eq!(
+        en(Note::HostKeyDnsMismatch),
+        "web-prod: the host key of host.example does not match its SSHFP record; not connected. Check DNS or ask admin (see Details)"
     );
     assert_eq!(
         en(Note::Mismatch(SecretKind::Password)),
@@ -1267,6 +1311,7 @@ fn snapshot_details_every_class() {
         ("rejected_passphrase", Fail::Rejected(Rejected::Passphrase)),
         ("host_key_unknown", Fail::HostKeyUnknown),
         ("host_key_check_failed", Fail::HostKeyCheckFailed),
+        ("host_key_dns_mismatch", Fail::HostKeyDnsMismatch),
         ("keyring_locked", Fail::KeyringLocked),
         (
             "mismatch_password",

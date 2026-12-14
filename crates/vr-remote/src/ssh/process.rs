@@ -9,6 +9,7 @@
 //! [`crate::error::details`] in a "Details" view and never logged (SEC-R26).
 
 use std::io::{self, Read, Write};
+use std::os::fd::OwnedFd;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
@@ -16,6 +17,8 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use rustix::event::{PollFd, PollFlags, poll};
+use rustix::io::Errno;
 use rustix::process::{Pid, Signal, WaitId, WaitIdOptions, kill_process_group, waitid};
 
 use crate::transport::{Killer, Transport};
@@ -52,6 +55,8 @@ struct Shared {
     cv: Condvar,
     tail: Mutex<Tail>,
     tail_cv: Condvar,
+    /// The read end of the child's stderr, non-blocking. It is read only under the `tail` lock.
+    stderr: Option<OwnedFd>,
 }
 
 #[derive(Default)]
@@ -61,7 +66,61 @@ struct Tail {
     done: bool,
 }
 
+impl Tail {
+    fn push(&mut self, bytes: &[u8]) {
+        self.buf.extend_from_slice(bytes);
+        if self.buf.len() > STDERR_TAIL {
+            let cut = self.buf.len() - STDERR_TAIL;
+            self.buf.drain(..cut);
+        }
+    }
+}
+
 impl Shared {
+    /// Moves what stderr holds now into `t`, the locked tail, until the pipe is empty or ends.
+    ///
+    /// Trap: a byte leaves the pipe only here, under the tail lock, and lands in the tail before
+    /// the lock is let go. So whoever takes the lock sees every byte written before it did,
+    /// either in the tail already or read now; a reader that took bytes out of the pipe before
+    /// taking the lock could hide them for a moment (ssh writes its host key warning to stderr
+    /// before it starts askpass, and the question must not overtake the warning).
+    fn drain(&self, t: &mut Tail) {
+        let Some(fd) = &self.stderr else { return };
+        let mut buf = [0u8; 4096];
+        while !t.done {
+            match rustix::io::read(fd, &mut buf) {
+                Ok(0) => t.done = true,
+                Ok(n) => t.push(buf.get(..n).unwrap_or_default()),
+                Err(Errno::INTR) => {}
+                Err(Errno::AGAIN) => return,
+                Err(_) => t.done = true,
+            }
+        }
+        self.tail_cv.notify_all();
+    }
+
+    /// The reader thread: waits for stderr outside the lock and drains it under the lock, until
+    /// stderr ends.
+    fn read_stderr(&self) {
+        let Some(fd) = &self.stderr else { return };
+        loop {
+            let mut fds = [PollFd::new(fd, PollFlags::IN)];
+            match poll(&mut fds, None) {
+                Ok(_) | Err(Errno::INTR) => {}
+                Err(_) => {
+                    lock(&self.tail).done = true;
+                    self.tail_cv.notify_all();
+                    return;
+                }
+            }
+            let mut t = lock(&self.tail);
+            self.drain(&mut t);
+            if t.done {
+                return;
+            }
+        }
+    }
+
     /// The stderr tail once stderr ended, or what is there after `STDERR_WAIT`.
     fn tail(&self) -> Vec<u8> {
         let deadline = Instant::now() + STDERR_WAIT;
@@ -149,7 +208,14 @@ fn start(mut cmd: Command, kill_group_at_exit: bool) -> io::Result<Proc> {
     let pid = Pid::from_child(&child);
     let stdin = child.stdin.take();
     let stdout = child.stdout.take();
-    let stderr = child.stderr.take();
+    let stderr = child.stderr.take().map(OwnedFd::from);
+    if let Some(fd) = &stderr
+        && let Err(e) = rustix::io::ioctl_fionbio(fd, true)
+    {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(e.into());
+    }
     let sh = Arc::new(Shared {
         pid,
         kill_group_at_exit,
@@ -160,27 +226,13 @@ fn start(mut cmd: Command, kill_group_at_exit: bool) -> io::Result<Proc> {
             done: stderr.is_none(),
         }),
         tail_cv: Condvar::new(),
+        stderr,
     });
-    if let Some(mut err) = stderr {
+    if sh.stderr.is_some() {
         let sh = sh.clone();
         thread::Builder::new()
             .name("vr-remote-ssh-stderr".into())
-            .spawn(move || {
-                let mut buf = [0u8; 4096];
-                while let Ok(n) = err.read(&mut buf) {
-                    if n == 0 {
-                        break;
-                    }
-                    let t = &mut lock(&sh.tail).buf;
-                    t.extend_from_slice(buf.get(..n).unwrap_or_default());
-                    if t.len() > STDERR_TAIL {
-                        let cut = t.len() - STDERR_TAIL;
-                        t.drain(..cut);
-                    }
-                }
-                lock(&sh.tail).done = true;
-                sh.tail_cv.notify_all();
-            })?;
+            .spawn(move || sh.read_stderr())?;
     }
     {
         let sh = sh.clone();

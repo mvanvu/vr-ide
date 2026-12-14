@@ -193,7 +193,7 @@ fn only_trusted_executable_files_are_candidates() {
         uid,
         private_gid: None,
     };
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = crate::tmp_tests::short_dir(".tmp");
     // The temp folder's mode follows the umask (0775 under 0002); every folder above a candidate
     // is checked, so pin it to one only its owner may write.
     fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o755)).unwrap();

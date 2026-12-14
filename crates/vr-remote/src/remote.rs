@@ -110,10 +110,14 @@ pub enum LoginStop {
     HostKeyUnknown,
     /// ssh found another host key than the one it knows.
     HostKeyChanged,
+    /// ssh found that the host's SSHFP record in DNS does not match the key it sent.
+    HostKeyDnsMismatch,
     /// The secret store is locked.
     KeyringLocked,
     /// A question only the user can answer (a secret that is not stored, another prompt).
-    NeedsInput,
+    /// `jump`: the question came from the ssh that reaches a jump host (ProxyJump), as the
+    /// caller that answers the questions knows from where that ssh runs, never from its text.
+    NeedsInput { jump: bool },
     /// Anything else that will not pass by itself.
     Other,
 }

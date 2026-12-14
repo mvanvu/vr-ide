@@ -756,6 +756,7 @@ fn every_failure_has_a_fixed_text() {
             hint: "ssh-keygen -R host.example".into(),
         },
         Fail::HostKeyCheckFailed,
+        Fail::HostKeyDnsMismatch,
         Fail::KeyringLocked,
         Fail::SecretMismatch(SecretKind::Password),
         Fail::InvalidEntry,
@@ -1335,20 +1336,13 @@ fn snapshot_validation() {
         fx.save();
         snap(&mut fx, "s3c_key_missing", lang, S80);
         let mut fx = Fx::new(StoreKind::SecretService).lang(lang);
-        let public = fx.dir.path().join("id_test.pub");
-        std::fs::write(&public, "k").unwrap();
         fx.open(Mode::Add);
         fx.set(HOST, "host1.example");
         fx.choose(2);
-        fx.set(KEY_FILE, &public.display().to_string());
+        fx.set(KEY_FILE, "/home/user/.ssh/id_test.pub");
         fx.save();
-        // The temp folder name is random: shown as a fixed path of the same length.
-        let shown = fx
-            .shot(80, 24)
-            .backend()
-            .to_string()
-            .replace(&fx.dir.path().display().to_string(), "/home/user/.ssh");
-        insta::assert_snapshot!(format!("s3c_key_public_{}_80x24", tag(lang)), shown);
+        // A `.pub` name is refused before the disk is read, so no file and no temp path is involved.
+        snap(&mut fx, "s3c_key_public", lang, S80);
         let mut fx = Fx::new(StoreKind::SecretService).lang(lang);
         fx.open(Mode::Add);
         fx.set(HOST, "host1.example");

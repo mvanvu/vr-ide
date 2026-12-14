@@ -241,13 +241,13 @@ impl Backend for FakeBackend {
     fn plan(&self, req: &PlanRequest) -> Result<Link, ConnectError> {
         let cm = ControlMaster::plan_owned(&req.state_dir, None)?;
         Ok(Link {
-            ep: SshEndpoint {
-                ssh: PathBuf::from("/usr/bin/ssh"),
-                target: req.words.clone(),
-                path_env: req.path_env.clone(),
-                env_remove: Vec::new(),
-                cwd: req.state_dir.clone(),
-            },
+            ep: SshEndpoint::new(
+                PathBuf::from("/usr/bin/ssh"),
+                req.words.clone(),
+                req.path_env.clone(),
+                Vec::new(),
+                req.state_dir.clone(),
+            ),
             cm,
         })
     }
@@ -425,7 +425,7 @@ struct World {
 impl World {
     fn new(entries: Vec<SavedConnection>) -> World {
         let mut app = crate::app_tests::empty_app();
-        let state = tempfile::Builder::new().prefix("l-").tempdir().unwrap();
+        let state = crate::tmp_tests::short_dir("l-");
         app.state_dir = Some(state.path().to_path_buf());
         let rig = Arc::new(Rig {
             log: Log::default(),
@@ -1042,6 +1042,34 @@ fn a_restart_refuses_a_host_key_question_and_stops_for_the_user() {
     crate::remote::wait_closed(&mut w.app);
 }
 
+/// D-SSH2-79: a restart refuses the host key question as always; when ssh's own lines then say
+/// the SSHFP record does not match, that reason is the stop, not "host key unknown".
+#[test]
+fn a_restart_ended_by_an_sshfp_mismatch_stops_with_that_reason() {
+    let mut w = World::one(AuthKind::Default);
+    w.up(A);
+    w.rig
+        .prompts
+        .lock()
+        .unwrap()
+        .push_back(PromptClass::HostKey {
+            key_type: "ED25519".into(),
+            fingerprint: "SHA256:x".into(),
+        });
+    let exit = FailReason::Login(LoginStop::HostKeyDnsMismatch);
+    w.rig.outcomes.lock().unwrap().push_back(Err(exit.clone()));
+    assert_eq!(restart(&w.rig, &Stop::default()), Err(exit));
+    assert!(lines(&w.rig.log).contains(&"refuse:101".to_string()));
+    w.tick();
+    assert!(
+        !w.events
+            .iter()
+            .any(|e| matches!(e, ConnEvent::AskHostKey { .. }))
+    );
+    disconnect(&mut w.app, A);
+    crate::remote::wait_closed(&mut w.app);
+}
+
 #[test]
 fn a_restart_without_a_secret_needs_the_user_whatever_ssh_said() {
     let mut w = World::one(AuthKind::Password);
@@ -1055,7 +1083,81 @@ fn a_restart_without_a_secret_needs_the_user_whatever_ssh_said() {
     w.rig.outcomes.lock().unwrap().push_back(Err(ssh));
     assert_eq!(
         restart(&w.rig, &Stop::default()),
-        Err(FailReason::Login(LoginStop::NeedsInput))
+        Err(FailReason::Login(LoginStop::NeedsInput { jump: false }))
+    );
+    disconnect(&mut w.app, A);
+    crate::remote::wait_closed(&mut w.app);
+}
+
+/// D-SSH2-63: a jump host's prompt (its askpass client runs below the master) gets no secret, not
+/// even the stored one, and the restart stops for the user with the jump flag, whatever ssh said.
+#[test]
+fn a_restart_meeting_a_jump_hosts_prompt_stops_with_the_jump_flag() {
+    for auth in [AuthKind::Default, AuthKind::Password] {
+        let mut w = World::one(auth.clone());
+        w.up(A);
+        w.put_secret(SecretKind::Password, "pw");
+        w.rig
+            .prompts
+            .lock()
+            .unwrap()
+            .push_back(PromptClass::JumpHost);
+        let ssh = FailReason::Login(LoginStop::Other);
+        w.rig.outcomes.lock().unwrap().push_back(Err(ssh));
+        assert_eq!(
+            restart(&w.rig, &Stop::default()),
+            Err(FailReason::Login(LoginStop::NeedsInput { jump: true })),
+            "{auth:?}"
+        );
+        let log = lines(&w.rig.log);
+        assert!(log.contains(&"refuse:101".to_string()), "{auth:?}: {log:?}");
+        assert!(!log.iter().any(|l| l.starts_with("secret:")), "{log:?}");
+        disconnect(&mut w.app, A);
+        crate::remote::wait_closed(&mut w.app);
+    }
+}
+
+/// As on the user's own Connect: a prompt of the master itself after a jump host's refused one
+/// shows that the jump connection is up, so the master's own failure is the one the restart
+/// stops with; the jump flag never comes from a prompt of the master.
+#[test]
+fn a_jump_refusal_gives_way_to_the_masters_own_failure_on_a_restart() {
+    let rejected = FailReason::Login(LoginStop::AuthFailed);
+    let cases = [
+        (PromptClass::Password, rejected.clone(), rejected),
+        (
+            PromptClass::Other,
+            FailReason::Login(LoginStop::Other),
+            FailReason::Login(LoginStop::NeedsInput { jump: false }),
+        ),
+    ];
+    for (own, ssh, want) in cases {
+        let mut w = World::one(AuthKind::Password);
+        w.up(A);
+        w.put_secret(SecretKind::Password, "pw");
+        w.rig
+            .prompts
+            .lock()
+            .unwrap()
+            .extend([PromptClass::JumpHost, own.clone()]);
+        w.rig.outcomes.lock().unwrap().push_back(Err(ssh));
+        assert_eq!(restart(&w.rig, &Stop::default()), Err(want), "{own:?}");
+        disconnect(&mut w.app, A);
+        crate::remote::wait_closed(&mut w.app);
+    }
+}
+
+/// The master's own unknown question alone stops a restart without the jump flag.
+#[test]
+fn a_restart_whose_master_asks_an_unknown_question_needs_the_user_without_the_jump_text() {
+    let mut w = World::one(AuthKind::Default);
+    w.up(A);
+    w.rig.prompts.lock().unwrap().push_back(PromptClass::Other);
+    let ssh = FailReason::Login(LoginStop::Other);
+    w.rig.outcomes.lock().unwrap().push_back(Err(ssh));
+    assert_eq!(
+        restart(&w.rig, &Stop::default()),
+        Err(FailReason::Login(LoginStop::NeedsInput { jump: false }))
     );
     disconnect(&mut w.app, A);
     crate::remote::wait_closed(&mut w.app);
@@ -1204,8 +1306,17 @@ fn link_states_map_to_connection_states() {
             true,
         ),
         (
-            Some(LinkState::Failed(FailReason::Login(LoginStop::NeedsInput))),
+            Some(LinkState::Failed(FailReason::Login(
+                LoginStop::NeedsInput { jump: false },
+            ))),
             failed(Fail::NeedsInput { jump: false }),
+            true,
+        ),
+        (
+            Some(LinkState::Failed(FailReason::Login(
+                LoginStop::NeedsInput { jump: true },
+            ))),
+            failed(Fail::NeedsInput { jump: true }),
             true,
         ),
         (
@@ -1213,6 +1324,13 @@ fn link_states_map_to_connection_states() {
                 LoginStop::HostKeyUnknown,
             ))),
             failed(Fail::HostKeyUnknown),
+            true,
+        ),
+        (
+            Some(LinkState::Failed(FailReason::Login(
+                LoginStop::HostKeyDnsMismatch,
+            ))),
+            failed(Fail::HostKeyDnsMismatch),
             true,
         ),
         (

@@ -121,7 +121,7 @@ pub fn uninstall(
     cm: &ControlMaster,
     dir: &InstallDir,
 ) -> Result<Uninstalled, ConnectError> {
-    if !ep.ssh.is_absolute() {
+    if !ep.has_absolute_ssh() {
         return Err(ConnectError::NoSsh);
     }
     let cancel = Arc::new(AtomicBool::new(false));
@@ -170,7 +170,7 @@ pub(crate) fn start_helper(
     installed: &mut bool,
 ) -> Result<Started, ConnectError> {
     let first = *table.first().ok_or(ConnectError::NoHelperBuild)?;
-    if !ep.ssh.is_absolute() {
+    if !ep.has_absolute_ssh() {
         return Err(ConnectError::NoSsh);
     }
     let run = Runner {
@@ -539,14 +539,14 @@ mod tests {
     use super::*;
 
     fn runner_parts() -> (SshEndpoint, ControlMaster, InstallDir, Arc<AtomicBool>) {
-        let ep = SshEndpoint {
+        let ep = SshEndpoint::new(
             // `false` exits 1 at once: `-O check` reports the master as gone.
-            ssh: "/bin/false".into(),
-            target: vec!["h".into()],
-            path_env: "/usr/bin:/bin".into(),
-            env_remove: vec![],
-            cwd: "/".into(),
-        };
+            "/bin/false".into(),
+            vec!["h".into()],
+            "/usr/bin:/bin".into(),
+            vec![],
+            "/".into(),
+        );
         let cm = ControlMaster::plan(Path::new("/nonexistent"), None, true).unwrap();
         (
             ep,
