@@ -32,10 +32,7 @@ struct Fx {
 
 impl Fx {
     fn new(root: &str) -> Fx {
-        let dir = tempfile::Builder::new()
-            .prefix("vrT4")
-            .tempdir_in("/tmp")
-            .unwrap();
+        let dir = crate::tmp_tests::short_dir("vrT4");
         let dev = dir.path().join("DEV");
         for f in [
             "api-gateway",
