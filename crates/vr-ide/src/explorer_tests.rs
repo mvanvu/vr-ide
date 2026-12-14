@@ -3835,7 +3835,8 @@ mod ssh_snapshots {
 
     #[test]
     fn s1_h_row_menus() {
-        let cases: [(&str, ConnState); 3] = [
+        let cases: [(&str, ConnState); 4] = [
+            ("offline_kept", failed(Fail::Offline)),
             (
                 "connected",
                 ConnState::Connected {
@@ -3856,6 +3857,29 @@ mod ssh_snapshots {
                 if matches!(state, ConnState::Connected { .. }) {
                     c.state = ConnState::Connected { place: t.ssh };
                     c.place = Some(t.ssh);
+                }
+                if name == "offline_kept" {
+                    c.place = Some(t.ssh);
+                    show(&mut t.app, vec![c.clone()], None);
+                    on_conn(&mut t.app, 1);
+                    t.app.handle_key(key(KeyCode::Enter));
+                    let items = &t.app.explorer.menu.as_ref().unwrap().items;
+                    assert_eq!(
+                        items[0].action,
+                        crate::commands::explorer_menu::MenuAction::Ssh(
+                            crate::ssh_conn::model::SshAction::Retry,
+                            c.id,
+                        )
+                    );
+                    assert_eq!(
+                        items[1].action,
+                        crate::commands::explorer_menu::MenuAction::Ssh(
+                            crate::ssh_conn::model::SshAction::Disconnect,
+                            c.id,
+                        )
+                    );
+                    assert!(items[1].enabled);
+                    t.app.explorer.menu = None;
                 }
                 show(&mut t.app, vec![c], None);
                 on_conn(&mut t.app, 1);

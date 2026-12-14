@@ -299,7 +299,7 @@ fn show_section(app: &mut App) {
             state: v.state.clone(),
             place: match v.state {
                 ConnState::Connected { place } => Some(place),
-                _ => v.live.as_ref().map(|l| l.place),
+                _ => registry::kept_place(app, v.entry.id),
             },
         })
         .collect();

@@ -993,3 +993,48 @@ fn the_status_bar_names_the_connection_not_its_target() {
     let seg = crate::remote::lifecycle::segment(&w.app).expect("an SSH segment");
     assert_eq!(seg.tiers[0], "SSH: web-prod");
 }
+
+/// FR-DISC: the menu of a kept Failed row offers Disconnect right after item 1; it ends the
+/// kept place and its tabs and leaves the row Idle.
+#[test]
+fn a_kept_failed_row_menu_offers_disconnect_which_ends_the_place() {
+    let mut w = World::new();
+    let place = w.connect();
+    w.menu(SshAction::NewTerminal);
+    {
+        let ws = w.app.places.ssh_mut(place).unwrap();
+        let crate::places::SshState::Live(live) = &mut ws.state else {
+            panic!("live");
+        };
+        let fs = RemoteFs::new(live.remote.clone());
+        let sup = Supervisor::start(fs, Box::new(NeverBack), Box::new(NoWait));
+        live.life = Some(crate::remote::lifecycle::life_with(&live.remote, Some(sup)));
+    }
+    w.rig.helpers.lock().unwrap()[0].1.kill();
+    w.until("offline", |w| {
+        matches!(
+            w.state(),
+            Some(ConnState::Failed {
+                fail: Fail::Offline,
+                ..
+            })
+        )
+    });
+    let id = w.id;
+    crate::commands::explorer_menu::open_ssh(&mut w.app, id, false, 1, 1);
+    let items: Vec<_> = (w.app.explorer.menu.as_ref().unwrap().items.iter())
+        .map(|i| (i.label, i.enabled))
+        .collect();
+    assert_eq!(items[0], ("Retry", true));
+    assert_eq!(items[1], ("Disconnect", true));
+    w.app.explorer.menu = None;
+    w.menu(SshAction::Disconnect);
+    assert!(w.app.terminal.editor.is_empty(), "every SSH tab closed");
+    assert!(w.app.places.ssh(place).is_none(), "no orphan place");
+    w.until("Idle", |w| w.state() == Some(ConnState::Idle));
+    crate::commands::explorer_menu::open_ssh(&mut w.app, id, false, 1, 1);
+    let items: Vec<_> = (w.app.explorer.menu.as_ref().unwrap().items.iter())
+        .map(|i| i.label)
+        .collect();
+    assert!(!items.contains(&"Disconnect"), "{items:?}");
+}
