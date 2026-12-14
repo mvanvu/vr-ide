@@ -31,7 +31,7 @@ explorer menu)  (Esc)
 
 --
 web-prod: the host key of host.example does not match its SSHFP record; not
-connected. Check DNS or ask admin (see Details)  (Esc)
+connected (Details in its explorer menu)  (Esc)
 
 --
 web-prod: password rejected by host.example; nothing is tried again until you
@@ -42,8 +42,8 @@ web-prod: key not accepted by host.example; nothing is tried again until you
 Retry or Edit  (Esc)
 
 --
-web-prod: wrong passphrase by host.example; nothing is tried again until you
-Retry or Edit  (Esc)
+web-prod: the key file's passphrase was wrong (checked on this machine); nothing
+is tried again until you Retry or Edit  (Esc)
 
 --
 web-prod: the keyring stayed locked; nothing was read or stored elsewhere.

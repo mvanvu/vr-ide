@@ -1023,13 +1023,14 @@ impl Explorer {
                         SshRowKind::Status(c.id),
                     )
                 });
-                let tree = c
-                    .place
-                    .filter(|_| super::explorer_ssh::lists_tree(&c.state))
-                    .and_then(|p| self.section(p))
-                    .filter(|s| s.live);
-                if let Some(s) = tree {
+                // A place of the connection is never a section of its own, whatever its state; its
+                // tree shows only while the state lists it (S1-e, A10).
+                let section = c.place.and_then(|p| self.section(p)).filter(|s| s.live);
+                if let Some(s) = section {
                     owned.insert(s.place);
+                }
+                let tree = section.filter(|_| super::explorer_ssh::lists_tree(&c.state));
+                if let Some(s) = tree {
                     let mut srows = s.tree.own_rows().into_iter();
                     let first = srows.next();
                     match first {

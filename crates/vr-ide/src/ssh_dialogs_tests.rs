@@ -1083,12 +1083,16 @@ fn the_notices_read_as_the_spec_says() {
         "web-prod: password rejected by host.example; nothing is tried again until you Retry or Edit"
     );
     assert_eq!(
+        en(Note::Rejected(Rejected::Passphrase)),
+        "web-prod: the key file's passphrase was wrong (checked on this machine); nothing is tried again until you Retry or Edit"
+    );
+    assert_eq!(
         en(Note::HostKeyChanged),
         "web-prod: the host key of host.example changed; not connected (Details in its explorer menu)"
     );
     assert_eq!(
         en(Note::HostKeyDnsMismatch),
-        "web-prod: the host key of host.example does not match its SSHFP record; not connected. Check DNS or ask admin (see Details)"
+        "web-prod: the host key of host.example does not match its SSHFP record; not connected (Details in its explorer menu)"
     );
     assert_eq!(
         en(Note::Mismatch(SecretKind::Password)),
@@ -1352,6 +1356,47 @@ fn snapshot_details_every_class() {
             let mut fx = Fx::for_lang(lang);
             ssh_dialogs::show_details(&mut fx.app, &conn(1), fail, Some("ssh: connect failed"));
             snap(&mut fx, &format!("s5_details_{name}"), &[(80, 24)]);
+        }
+    }
+}
+
+/// S5: a Details body gives the class's fix, never its title's reason again, and an automatic
+/// attempt's unknown host key is not worded as a refusal.
+#[test]
+fn a_details_body_is_never_its_title_reason_again() {
+    let fails = [
+        Fail::Offline,
+        Fail::Unreachable,
+        Fail::Rejected(Rejected::Password),
+        Fail::Rejected(Rejected::Key),
+        Fail::Rejected(Rejected::Passphrase),
+        Fail::HostKeyUnknown,
+        Fail::HostKeyCheckFailed,
+        Fail::KeyringLocked,
+        Fail::SecretMismatch(SecretKind::Password),
+        Fail::InvalidEntry,
+        Fail::OtherWindow,
+        Fail::ServerNotSupported { detail: None },
+        Fail::HelperFailed { detail: None },
+    ];
+    for lang in LANGS {
+        for fail in &fails {
+            let mut fx = Fx::for_lang(lang);
+            ssh_dialogs::show_details(&mut fx.app, &conn(1), fail, None);
+            let Some(DialogWidget::Confirm(d)) = fx.app.dialog.as_ref().map(|d| &d.widget) else {
+                panic!("no Details dialog for {fail:?}");
+            };
+            let reason = d.title.split_once(": ").map(|(_, r)| r).unwrap_or("");
+            assert_ne!(d.message.trim(), reason, "{lang:?} {fail:?}");
+            assert!(d.message.len() > reason.len() + 20, "{lang:?} {fail:?}");
+            assert!(!d.message.contains('{'), "{lang:?} {fail:?}: {}", d.message);
+            if matches!(fail, Fail::HostKeyUnknown) {
+                assert!(
+                    !d.title.contains(fx.app.t("ssh_conn.test_hk_cancelled")),
+                    "{}",
+                    d.title
+                );
+            }
         }
     }
 }

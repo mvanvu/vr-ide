@@ -1258,9 +1258,13 @@ fn a_rejected_password_gets_one_attempt_and_waits_for_retry() {
             (plan.enter, plan.first),
             (SshAction::Edit, SshAction::Retry)
         );
-        let notice = format!(
-            "web-prod: {word} by host.example; nothing is tried again until you Retry or Edit"
-        );
+        let notice = if rejected == Rejected::Passphrase {
+            "web-prod: the key file's passphrase was wrong (checked on this machine); nothing is tried again until you Retry or Edit".to_string()
+        } else {
+            format!(
+                "web-prod: {word} by host.example; nothing is tried again until you Retry or Edit"
+            )
+        };
         assert_eq!(w.told(&notice), 1, "{:?}", w.notices());
         assert_eq!(
             w.rig.plans.load(Ordering::SeqCst),

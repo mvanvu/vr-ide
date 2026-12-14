@@ -863,7 +863,10 @@ fn drop_shows_only_in_own_tabs() {
     assert_eq!(seg.tone, Tone::Normal);
     w.app.terminal.active = main_tab(&w.app, a);
     let seg = lifecycle::segment(&w.app).expect("bob@h's segment");
-    assert_eq!(seg.tiers[0], "SSH: bob@h — disconnected, reconnecting (1)");
+    assert_eq!(
+        seg.tiers[0],
+        "SSH: bob@h — disconnected, reconnecting (1/3)"
+    );
     assert_eq!(seg.tone, Tone::Warning);
     for id in [a, b] {
         assert!(

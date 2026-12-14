@@ -76,8 +76,9 @@ accept button for a changed key: fix `known_hosts` yourself and connect again.
 
 ## Details and failures
 
-A problem shows as a status line under the row, for example `! password rejected · Edit · Retry`,
-`! offline · Retry`, `! keyring locked · Retry` or `! server asked for input · Details`. Click
+A problem shows as a status line under the row (the row itself carries the `!`), for example
+`password rejected · Edit · Retry`, `offline · Retry`, `keyring locked · Retry` or
+`server asked for input · Details`. Click
 the line (or put the cursor on it and press `enter`) to run its main action. **Details** opens a
 dialog with the full text. A failed sign-in is tried once only; nothing is tried again until you
 Retry or Edit.
@@ -115,8 +116,8 @@ Reloading or quitting with live connections asks the same way and disconnects al
 
 ## Remove
 
-**Remove…** in the row's menu deletes the entry and its stored secret, and cleans up the helper
-folder on the server. A connected entry also lists its unsaved files and running programs; the
+**Remove…** in the row's menu deletes the entry and its stored secret. It also deletes the helper folder on
+the server when the connection is connected in this window; otherwise the helper stays there. A connected entry also lists its unsaved files and running programs; the
 dialog starts on Cancel. vr-ide never touches `~/.ssh`.
 
 ## Secret store
@@ -153,7 +154,7 @@ over your ssh connection. It is the only thing installed on the server:
 - Nothing else: no service, no cron entry, no shell profile edit, no listening socket, nothing in
   `/tmp`, no sudo.
 - It runs only while you are connected: it ends when the connection ends.
-- To remove it, use **Remove…** on the connection or delete the folder (`rm -r ~/.vr-ide-server`). The
+- To remove it, use **Remove…** on a connected connection or delete the folder (`rm -r ~/.vr-ide-server`). The
   next connect installs it again.
 
 The connect copies the helper only when the same version is not installed there or its checksum

@@ -512,6 +512,14 @@ fn secret_word(lang: Lang, kind: SecretKind) -> &'static str {
     }
 }
 
+/// The word of the secret a mismatch names (empty for any other failure).
+fn mismatch_word(lang: Lang, fail: &Fail) -> String {
+    match fail {
+        Fail::SecretMismatch(kind) => secret_word(lang, *kind).to_string(),
+        _ => String::new(),
+    }
+}
+
 /// `user@host` or `host` (saved fields).
 pub(crate) fn target(conn: &SavedConnection) -> String {
     let host = sanitize(&conn.host);
@@ -553,11 +561,21 @@ pub fn show_details_with(
             (app.t("ssh_conn.hkc_title").to_string(), body, Some(cmd))
         }
         other => {
-            let reason = super::ssh_form::fail_text(lang, other);
+            // An automatic attempt that met a new key asked nothing, so nothing was refused.
+            let reason = if matches!(other, Fail::HostKeyUnknown) {
+                app.t("ssh_conn.row_hk_unknown").to_string()
+            } else {
+                super::ssh_form::fail_text(lang, other)
+            };
             let title = app.tf(
                 "ssh_conn.details_title",
                 &[("name", &name), ("reason", &reason)],
             );
+            let h: [(&str, &dyn std::fmt::Display); 3] = [
+                ("host", &host),
+                ("target", &target(conn)),
+                ("secret", &mismatch_word(lang, other)),
+            ];
             let body = match other {
                 Fail::NoKeyring => app.t("ssh_conn.store_none").to_string(),
                 Fail::SshTooOld { version } => {
@@ -573,7 +591,20 @@ pub fn show_details_with(
                     "ssh_conn.input_body",
                     &[("host", &host), ("target", &target(conn))],
                 ),
-                _ => reason,
+                Fail::Offline => app.tf("ssh_conn.b_offline", &h),
+                Fail::Unreachable => app.tf("ssh_conn.b_unreachable", &h),
+                Fail::Rejected(Rejected::Password) => app.tf("ssh_conn.b_password", &h),
+                Fail::Rejected(Rejected::Key) => app.tf("ssh_conn.b_key", &h),
+                Fail::Rejected(Rejected::Passphrase) => app.tf("ssh_conn.b_passphrase", &h),
+                Fail::HostKeyUnknown => app.tf("ssh_conn.b_hk_unknown", &h),
+                Fail::HostKeyCheckFailed => app.tf("ssh_conn.b_hk_check", &h),
+                Fail::KeyringLocked => app.tf("ssh_conn.b_locked", &h),
+                Fail::SecretMismatch(_) => app.tf("ssh_conn.b_mismatch", &h),
+                Fail::InvalidEntry => app.tf("ssh_conn.b_invalid", &h),
+                Fail::OtherWindow => app.tf("ssh_conn.b_other_window", &h),
+                Fail::HelperFailed { .. } => app.tf("ssh_conn.b_helper", &h),
+                Fail::ServerNotSupported { .. } => app.tf("ssh_conn.b_unsupported", &h),
+                Fail::HostKeyChanged { .. } => reason,
             };
             (title, body, None)
         }
@@ -1044,10 +1075,12 @@ pub fn note_text(lang: Lang, note: &Note, conn: &SavedConnection) -> (NoticeLeve
             let reason = super::ssh_form::fail_text(lang, &Fail::Rejected(*r));
             let a: [(&str, &dyn std::fmt::Display); 3] =
                 [("name", &name), ("host", &host), ("reason", &reason)];
-            (
-                NoticeLevel::Warning,
-                i18n::tf(lang, "ssh_conn.auth_notice", &a),
-            )
+            let text = if matches!(r, Rejected::Passphrase) {
+                i18n::tf(lang, "ssh_conn.auth_notice_passphrase", &a)
+            } else {
+                i18n::tf(lang, "ssh_conn.auth_notice", &a)
+            };
+            (NoticeLevel::Warning, text)
         }
         Note::KeyringLocked => (
             NoticeLevel::Warning,
