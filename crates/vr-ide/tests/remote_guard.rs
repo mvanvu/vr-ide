@@ -49,7 +49,7 @@
 //! and sets the environment under it.
 
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::ffi::OsString;
 use std::hash::{Hash, Hasher};
 use std::os::unix::fs::PermissionsExt;
@@ -392,18 +392,7 @@ fn children_at(tasks: &Path) -> Vec<(String, String)> {
 /// read spread over a wait could miss it.
 fn children_within(tasks: &Path, exec_wait: Duration) -> Vec<(String, String)> {
     let until = Instant::now() + exec_wait;
-    let list = std::fs::read_dir(tasks)
-        .unwrap_or_else(|e| panic!("children: cannot list {}: {e}", tasks.display()));
-    let mut pids = Vec::new();
-    for t in list.flatten() {
-        let file = t.path().join("children");
-        match std::fs::read_to_string(&file) {
-            Ok(s) => pids.extend(s.split_whitespace().map(str::to_string)),
-            // The thread ended between the listing and the read.
-            Err(_) if !t.path().exists() => continue,
-            Err(e) => panic!("children: cannot read {}: {e}", file.display()),
-        }
-    }
+    let pids = settled_listing(tasks, true).pids;
     let argv_of = |cmd: &[u8]| -> String {
         let argv: Vec<String> = cmd
             .split(|b| *b == 0)
@@ -414,15 +403,15 @@ fn children_within(tasks: &Path, exec_wait: Duration) -> Vec<(String, String)> {
     };
     let mut out = Vec::new();
     for pid in pids {
-        let read = || std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
-        let unsettled =
-            |cmd: &[u8]| not_execed(&pid, cmd) || (argv_of(cmd).is_empty() && !exited(&pid));
-        let mut cmd = read();
-        while unsettled(&cmd) && Instant::now() < until {
+        let unsettled = |(cmd, waiting): &(Vec<u8>, bool)| {
+            *waiting || (argv_of(cmd).is_empty() && !exited(&pid))
+        };
+        let mut look = not_execed(&pid);
+        while unsettled(&look) && Instant::now() < until {
             std::thread::sleep(Duration::from_millis(1));
-            cmd = read();
+            look = not_execed(&pid);
         }
-        let mut argv = argv_of(&cmd);
+        let mut argv = argv_of(&look.0);
         if argv.is_empty() && !exited(&pid) {
             argv = match std::fs::read_link(format!("/proc/{pid}/exe")) {
                 Ok(exe) => exe.display().to_string(),
@@ -434,22 +423,111 @@ fn children_within(tasks: &Path, exec_wait: Duration) -> Vec<(String, String)> {
     out
 }
 
-/// The child `pid`, whose command line reads `cmd`, has not exec'd yet: it runs this binary's
+/// One read of a `/proc/<pid>/task` folder: its thread ids and, when asked, the pids in every
+/// thread's `children` file.
+#[derive(Clone, Default, PartialEq)]
+struct Listing {
+    tids: BTreeSet<OsString>,
+    pids: BTreeSet<String>,
+}
+
+/// One [`Listing`] of `tasks`. With `children`, it fails closed: a folder that cannot be listed,
+/// or a live thread's `children` file that cannot be read, panics; without, an unlistable
+/// folder reads as empty.
+fn listing(tasks: &Path, children: bool) -> Listing {
+    let mut out = Listing::default();
+    let list = match std::fs::read_dir(tasks) {
+        Ok(l) => l,
+        Err(e) if children => panic!("children: cannot list {}: {e}", tasks.display()),
+        Err(_) => return out,
+    };
+    for t in list.flatten() {
+        out.tids.insert(t.file_name());
+        if !children {
+            continue;
+        }
+        let file = t.path().join("children");
+        match std::fs::read_to_string(&file) {
+            Ok(s) => out.pids.extend(s.split_whitespace().map(str::to_string)),
+            // The thread ended between the listing and the read.
+            Err(_) if !t.path().exists() => continue,
+            Err(e) => panic!("children: cannot read {}: {e}", file.display()),
+        }
+    }
+    out
+}
+
+/// [`listing`] of `tasks`, read again until two reads in a row agree. The kernel walks threads
+/// (and a thread's children) by position, so a thread that ends (or a child that is reaped)
+/// during a read can leave a live entry after it out of that read, and a child whose thread
+/// ends moves to a thread whose file may be read already. Each of these needs an entry that is
+/// in that read and gone from every later one (the thread that ended, the child reaped), so a
+/// read equal to the next misses nothing that lived through both. Still changing at the
+/// [`ANSWER`] bound: every read merged, threads that ended meanwhile left out (fail closed: a
+/// live thread or child is never missed; a child that ended is reported as ended).
+fn settled_listing(tasks: &Path, children: bool) -> Listing {
+    let until = Instant::now() + ANSWER;
+    let mut last = listing(tasks, children);
+    let mut all = last.clone();
+    loop {
+        let next = listing(tasks, children);
+        if next == last {
+            return next;
+        }
+        all.tids.extend(next.tids.iter().cloned());
+        all.pids.extend(next.pids.iter().cloned());
+        if Instant::now() >= until {
+            all.tids.retain(|t| tasks.join(t).exists());
+            return all;
+        }
+        last = next;
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// The child `pid`'s command line, and whether it has not exec'd yet: it runs this binary's
 /// image (`/proc/<pid>/exe` is this binary's file) with this process's own command line, as a
 /// forked child does until its exec. A child that exits instead has an empty command line.
-fn not_execed(pid: &str, cmd: &[u8]) -> bool {
+///
+/// Exec swaps a child's program file and command line together, and only forward. The program
+/// file is checked first and the command line read after it in one `read` ([`cmdline`]), so a
+/// command line still equal to this process's own was read while the program file was this
+/// binary's too. Read the other way round, an exec between the two reads pairs the old command
+/// line with the new program file, and the child would count as exec'd with this binary's
+/// command line.
+fn not_execed(pid: &str) -> (Vec<u8>, bool) {
     use std::os::unix::fs::MetadataExt;
     static OWN: OnceLock<Vec<u8>> = OnceLock::new();
-    let own = OWN.get_or_init(|| std::fs::read("/proc/self/cmdline").unwrap_or_default());
-    if cmd.is_empty() || cmd != own.as_slice() {
-        return false;
-    }
     let file = |p: &str| std::fs::metadata(p).map(|m| (m.dev(), m.ino()));
-    match (file("/proc/self/exe"), file(&format!("/proc/{pid}/exe"))) {
+    let image = match (file("/proc/self/exe"), file(&format!("/proc/{pid}/exe"))) {
         (Ok(me), Ok(kid)) => me == kid,
         // Gone meanwhile (the next read finds no command line) or unreadable: read it again;
         // at the bound the caller reports it as it stands.
         _ => true,
+    };
+    let cmd = cmdline(pid);
+    let own = OWN.get_or_init(|| cmdline("self"));
+    let waiting = image && !cmd.is_empty() && cmd == *own;
+    (cmd, waiting)
+}
+
+/// Process `pid`'s command line (empty when it cannot be read), taken in one `read` call: the
+/// kernel serves one call from one memory image, while a read in several calls that spans an
+/// exec joins the start of the old command line to the end of the new one.
+fn cmdline(pid: &str) -> Vec<u8> {
+    use std::io::Read;
+    let mut size = 1 << 16;
+    loop {
+        let Ok(mut f) = std::fs::File::open(format!("/proc/{pid}/cmdline")) else {
+            return Vec::new();
+        };
+        let mut buf = vec![0; size];
+        let n = f.read(&mut buf).unwrap_or(0);
+        if n < size {
+            buf.truncate(n);
+            return buf;
+        }
+        size *= 2;
     }
 }
 
@@ -529,17 +607,15 @@ fn thread_named(tid: &OsString, names: &[&str]) -> bool {
         .is_ok_and(|c| names.contains(&c.trim_end()))
 }
 
-/// Thread ids of this process now, but the test threads of [`TEST_THREADS`].
+/// Thread ids of this process now ([`settled_listing`]), but the test threads of
+/// [`TEST_THREADS`].
 fn threads() -> HashSet<OsString> {
     let tests = lock(&TEST_THREADS).clone();
-    std::fs::read_dir("/proc/self/task")
-        .map(|l| {
-            l.flatten()
-                .map(|e| e.file_name())
-                .filter(|t| !tests.contains(t))
-                .collect()
-        })
-        .unwrap_or_default()
+    let now = settled_listing(Path::new("/proc/self/task"), false);
+    now.tids
+        .into_iter()
+        .filter(|t| !tests.contains(t))
+        .collect()
 }
 
 fn program_name(line: &str) -> &str {
@@ -5510,13 +5586,92 @@ fn remote_guard_children_check_fails_closed_without_proc_children() {
     children_at(tasks.path());
 }
 
+/// `sleep 30` started on a thread, its forked child waiting `hold` before its exec, with the pid
+/// the child sent before that wait. The pid comes from the child itself, so no other child of
+/// this process is taken for it. `spawn` returns after the exec, so it runs on the thread while
+/// the test reads the child list; [`end_held`] takes the child back from it.
+fn held_sleep(
+    sleep: &'static str,
+    hold: Duration,
+) -> (String, std::thread::JoinHandle<std::process::Child>) {
+    use std::io::{Read, Write};
+    use std::os::unix::process::CommandExt;
+    let (mut from_kid, to_test) = std::io::pipe().unwrap();
+    let spawner = std::thread::spawn(move || {
+        let mut c = std::process::Command::new(sleep);
+        c.arg("30");
+        // SAFETY: only getpid, one write to a pipe and nanosleep run in the forked child;
+        // nothing is allocated.
+        unsafe {
+            c.pre_exec(move || {
+                (&to_test).write_all(&std::process::id().to_le_bytes())?;
+                std::thread::sleep(hold);
+                Ok(())
+            });
+        }
+        c.spawn().unwrap()
+    });
+    let mut pid = [0u8; 4];
+    from_kid
+        .read_exact(&mut pid)
+        .expect("the forked child sends its pid");
+    (u32::from_le_bytes(pid).to_string(), spawner)
+}
+
+/// Kills and reaps the child of [`held_sleep`].
+fn end_held(spawner: std::thread::JoinHandle<std::process::Child>) {
+    let mut kid = spawner.join().unwrap();
+    let _ = kid.kill();
+    let _ = kid.wait();
+}
+
+/// The command line `list` reports for `pid` (empty when it is not listed).
+fn argv_in(list: Vec<(String, String)>, pid: &str) -> String {
+    list.into_iter()
+        .find(|(p, _)| p == pid)
+        .map(|(_, a)| a)
+        .unwrap_or_default()
+}
+
+/// A child that execs while the child list reads it is reported by the program it then runs,
+/// never by this binary's command line: exec changes a child's command line and program file at
+/// once, and a read of the two around that moment must not pair the old command line with the
+/// new program file. Each round's child execs after a different hold, so its exec lands at
+/// spread points of the list's read loop.
+#[test]
+fn remote_guard_child_list_reads_an_exec_in_one_step() {
+    const ROUNDS: u64 = 3000;
+    let _g = serial();
+    let sleep = ["/bin/sleep", "/usr/bin/sleep"]
+        .into_iter()
+        .find(|p| Path::new(p).exists())
+        .expect("sleep");
+    let tasks = Path::new("/proc/self/task");
+    let want = format!("{sleep} 30");
+    let mut wrong = Vec::new();
+    for round in 0..ROUNDS {
+        let hold = Duration::from_micros(200 + round * 7919 % 1500);
+        let (pid, spawner) = held_sleep(sleep, hold);
+        let argv = argv_in(children_at(tasks), &pid);
+        end_held(spawner);
+        if argv != want {
+            wrong.push(format!("round {round}: {argv}"));
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} of {ROUNDS} rounds: {:?}",
+        wrong.len(),
+        &wrong[..wrong.len().min(5)]
+    );
+}
+
 /// A child caught between fork and exec still shows this binary's command line and folder: the
 /// child list waits for its exec and reports the program it then runs, and reports one that has
 /// not exec'd at the bound as it stands (fail closed). A running child without a command line
 /// (as one inside its exec reads) is waited for too, then reported by its program file.
 #[test]
 fn remote_guard_children_wait_for_a_forked_child_to_exec() {
-    use std::io::{Read, Write};
     use std::os::unix::process::CommandExt;
     let _g = serial();
     let sleep = ["/bin/sleep", "/usr/bin/sleep"]
@@ -5529,42 +5684,9 @@ fn remote_guard_children_wait_for_a_forked_child_to_exec() {
         .collect::<Vec<_>>()
         .join(" ");
     let tasks = Path::new("/proc/self/task");
-    // A child that sends its pid, then waits `hold` in the forked child before its exec. The pid
-    // comes from the child itself, so no other child of this process is taken for it. `spawn`
-    // returns after the exec, so it runs on a thread while the test reads the child list.
-    let start = |hold: Duration| {
-        let (mut from_kid, to_test) = std::io::pipe().unwrap();
-        let spawner = std::thread::spawn(move || {
-            let mut c = std::process::Command::new(sleep);
-            c.arg("30");
-            // SAFETY: only getpid, one write to a pipe and nanosleep run in the forked child;
-            // nothing is allocated.
-            unsafe {
-                c.pre_exec(move || {
-                    (&to_test).write_all(&std::process::id().to_le_bytes())?;
-                    std::thread::sleep(hold);
-                    Ok(())
-                });
-            }
-            c.spawn().unwrap()
-        });
-        let mut pid = [0u8; 4];
-        from_kid
-            .read_exact(&mut pid)
-            .expect("the forked child sends its pid");
-        (u32::from_le_bytes(pid).to_string(), spawner)
-    };
-    let argv_of = |list: Vec<(String, String)>, pid: &str| {
-        list.into_iter()
-            .find(|(p, _)| p == pid)
-            .map(|(_, a)| a)
-            .unwrap_or_default()
-    };
-    let end = |spawner: std::thread::JoinHandle<std::process::Child>| {
-        let mut kid = spawner.join().unwrap();
-        let _ = kid.kill();
-        let _ = kid.wait();
-    };
+    let start = |hold: Duration| held_sleep(sleep, hold);
+    let argv_of = argv_in;
+    let end = end_held;
 
     let (pid, spawner) = start(Duration::from_millis(500));
     let execed = argv_of(children_at(tasks), &pid);
@@ -5597,6 +5719,68 @@ fn remote_guard_children_wait_for_a_forked_child_to_exec() {
         "named by its program file"
     );
     assert!(took >= wait, "read again until the bound: {took:?}");
+}
+
+/// Threads that end while the lists are read hide no live thread and no live child: each round
+/// starts threads that wait, then a newer one that starts a program and stays, and reads
+/// [`children_within`] and [`threads`] while the older ones end (the kernel lists threads by
+/// position, so an older one ending during a read can leave out a newer one).
+#[test]
+fn remote_guard_child_list_keeps_children_while_threads_end() {
+    const ROUNDS: u64 = 5000;
+    let _g = serial();
+    let sleep = ["/bin/sleep", "/usr/bin/sleep"]
+        .into_iter()
+        .find(|p| Path::new(p).exists())
+        .expect("sleep");
+    let tasks = Path::new("/proc/self/task");
+    let mut missed = Vec::new();
+    for round in 0..ROUNDS {
+        let (enders, gos): (Vec<_>, Vec<_>) = (0..8u64)
+            .map(|i| {
+                let (go, wait) = std::sync::mpsc::channel::<()>();
+                let after = Duration::from_micros((round * 8 + i) * 37 % 300);
+                let ender = std::thread::spawn(move || {
+                    let _ = wait.recv();
+                    std::thread::sleep(after);
+                });
+                (ender, go)
+            })
+            .unzip();
+        let (to_test, from_holder) = std::sync::mpsc::channel();
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let holder = std::thread::spawn(move || {
+            let kid = std::process::Command::new(sleep).arg("30").spawn().unwrap();
+            to_test.send((own_tid(), kid.id().to_string())).unwrap();
+            let _ = held.recv();
+            kid
+        });
+        let (tid, pid) = from_holder.recv().unwrap();
+        for go in gos {
+            let _ = go.send(());
+        }
+        let listed = children_within(tasks, Duration::ZERO)
+            .iter()
+            .any(|(p, _)| *p == pid);
+        let seen = threads().contains(&tid);
+        let _ = release.send(());
+        let mut kid = holder.join().unwrap();
+        let _ = kid.kill();
+        let _ = kid.wait();
+        for e in enders {
+            e.join().unwrap();
+        }
+        if !listed || !seen {
+            missed.push(format!(
+                "round {round}: child listed {listed}, thread listed {seen}"
+            ));
+        }
+    }
+    assert!(
+        missed.is_empty(),
+        "{} of {ROUNDS} rounds: {missed:?}",
+        missed.len()
+    );
 }
 
 /// Spies started at once write whole lines: one per spawn, each with its own folder, so no
