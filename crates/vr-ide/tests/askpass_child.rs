@@ -186,10 +186,22 @@ fn a_wrong_or_expired_token_exits_1_without_output() {
 
 #[test]
 fn a_child_of_another_process_than_the_master_exits_1_without_output() {
-    // Jump-host shape: the registered master is not the asking process's parent.
-    let mut r = rig(1);
+    // The registered master is a live sibling of the asking process: neither its parent nor any
+    // of its ancestors, so the refusal holds however few processes run between the test and
+    // init. (Init itself is an ancestor of every process: a peer up to MAX_HOPS below it is a
+    // jump-host prompt, not a refusal.)
+    let mut master = Command::new("sleep").arg("30").spawn().unwrap();
+    let mut r = rig(i32::try_from(master.id()).unwrap());
     let child = spawn(r.server.socket_path(), &r.token.hex(), &[PROMPT]);
-    assert_refused(&finish(&mut r.server, child));
+    let out = finish(&mut r.server, child);
+    let master_ran = master.try_wait().unwrap().is_none();
+    let _ = master.kill();
+    let _ = master.wait();
+    assert!(
+        master_ran,
+        "the registered master exited before the request was refused"
+    );
+    assert_refused(&out);
 }
 
 #[test]
