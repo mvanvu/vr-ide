@@ -935,11 +935,11 @@ fn install_ssh_control_folder_checks() {
     assert!(sock.as_os_str().len() <= SOCKET_PATH_MAX);
     assert!(matches!(
         ControlMaster::plan(&long, Some(Path::new("/tmp")), false),
-        Err(ConnectError::LocalDir { .. })
+        Err(ConnectError::ControlPathTooLong { .. })
     ));
     assert!(matches!(
         ControlMaster::plan(&long, None, false),
-        Err(ConnectError::LocalDir { .. })
+        Err(ConnectError::ControlPathTooLong { .. })
     ));
 }
 

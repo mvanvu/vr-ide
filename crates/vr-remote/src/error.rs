@@ -157,6 +157,13 @@ pub enum ConnectError {
     /// A local control socket folder failed its checks (SEC-R24). `why` is a fixed text.
     #[error("vr-ide's ssh control folder {} {why}", dir.display())]
     LocalDir { dir: PathBuf, why: &'static str },
+    /// The state folder makes the control socket path longer than a socket path may be and no
+    /// runtime folder offers a shorter one.
+    #[error(
+        "the state folder {} makes the ssh control socket path too long: set XDG_RUNTIME_DIR or use a shorter state folder",
+        dir.display()
+    )]
+    ControlPathTooLong { dir: PathBuf },
     /// The probe named another system than Linux on x86_64 / aarch64; nothing was uploaded.
     /// `os` and `arch` are the remote's words, sanitized and capped when built.
     #[error(
@@ -351,6 +358,7 @@ impl std::fmt::Debug for ConnectError {
             Self::BadInstallDir => f.write_str("BadInstallDir"),
             Self::NoSsh => f.write_str("NoSsh"),
             Self::LocalDir { why, .. } => f.debug_struct("LocalDir").field("why", why).finish(),
+            Self::ControlPathTooLong { .. } => f.write_str("ControlPathTooLong"),
             Self::Unsupported { os, arch } => f
                 .debug_struct("Unsupported")
                 .field("os_len", &os.len())

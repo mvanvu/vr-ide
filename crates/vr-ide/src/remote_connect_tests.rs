@@ -348,6 +348,9 @@ fn remote_connect_every_connect_error_has_a_catalog_text() {
             dir: PathBuf::from("/s/cm"),
             why: "is a link",
         },
+        ConnectError::ControlPathTooLong {
+            dir: PathBuf::from("/s"),
+        },
         ConnectError::Unsupported {
             os: "o".into(),
             arch: "a".into(),
@@ -589,4 +592,21 @@ fn remote_connect_a_window_without_a_folder_shows_the_new_section() {
     assert_eq!(w.app.places.all()[0].target, "dev@192.0.2.10");
     remote::shutdown(&mut w.app);
     crate::commands::terminal::shutdown(&mut w.app);
+}
+
+/// A refused control socket path names the remedy (XDG_RUNTIME_DIR or a shorter state folder)
+/// in both languages.
+#[test]
+fn remote_connect_control_path_too_long_names_the_remedy() {
+    use crate::i18n::Lang;
+    let e = ConnectError::ControlPathTooLong {
+        dir: PathBuf::from("/s/state"),
+    };
+    for lang in [Lang::En, Lang::Vi] {
+        let text = error_text(lang, &e);
+        assert!(text.contains("XDG_RUNTIME_DIR"), "{text}");
+        assert!(text.contains("/s/state"), "{text}");
+        assert!(!text.contains('{'), "{text}");
+    }
+    assert_ne!(error_text(Lang::En, &e), error_text(Lang::Vi, &e));
 }

@@ -176,7 +176,9 @@ impl ControlMaster {
         let base = bases
             .iter()
             .find(|b| b.join(&name).join(SOCKET_NAME).as_os_str().len() <= SOCKET_PATH_MAX)
-            .ok_or_else(|| local_err(state_dir, "makes the control socket path too long"))?;
+            .ok_or_else(|| ConnectError::ControlPathTooLong {
+                dir: state_dir.to_path_buf(),
+            })?;
         private_dir(base, false)?;
         let dir = base.join(&name);
         private_dir(&dir, true)?;
