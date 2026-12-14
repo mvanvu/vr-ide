@@ -158,6 +158,17 @@ impl TermTab {
         }
     }
 
+    /// An editor-strip tab of connection `conn` named `name` that shows a running program
+    /// (no process behind it; flow tests).
+    #[cfg(test)]
+    pub fn fake_editor(conn: ConnId, name: &str, place: PlaceId) -> TermTab {
+        let mut t = TermTab::fake(Grid::default(), "vim", TermStatus::Running);
+        t.placement = Placement::Editor(conn);
+        t.name = name.to_string();
+        t.place = place;
+        t
+    }
+
     /// A panel tab for a started program.
     fn started(term: Terminal, shell: PathBuf, output: Arc<AtomicBool>) -> TermTab {
         TermTab {

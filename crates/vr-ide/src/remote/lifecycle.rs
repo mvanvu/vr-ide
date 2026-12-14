@@ -236,12 +236,24 @@ pub fn segment(app: &App) -> Option<Segment> {
         return None;
     }
     let remote = &s.live()?.remote;
-    let shown = if remote.info().uid == 0 && !s.target.contains('@') {
-        format!("root@{}", s.target)
+    // A saved connection is named as everywhere else (its name); a place made without one by
+    // its target.
+    let saved = s.conn.and_then(|c| {
+        let list = crate::ssh_conn::registry::list(app);
+        let view = list.iter().find(|v| v.entry.id == c)?;
+        Some(crate::ui::tabs::truncate(
+            &sanitize(&view.entry.name),
+            crate::ui::tabs::TAG_WIDTH,
+        ))
+    });
+    let shown = if let Some(name) = saved {
+        name
+    } else if remote.info().uid == 0 && !s.target.contains('@') {
+        sanitize(&format!("root@{}", s.target))
     } else {
-        s.target.clone()
+        sanitize(&s.target)
     };
-    Some(segment_for(app, &sanitize(&shown), &remote.state()))
+    Some(segment_for(app, &shown, &remote.state()))
 }
 
 /// The segment for `state` (also used by the tests for every state).
@@ -265,7 +277,11 @@ pub fn segment_for(app: &App, target: &str, state: &LinkState) -> Segment {
             Tone::Warning,
         ),
         LinkState::Reconnecting { n } => {
-            let b: [(&str, &dyn std::fmt::Display); 2] = [("target", &target), ("n", n)];
+            let b: [(&str, &dyn std::fmt::Display); 3] = [
+                ("target", &target),
+                ("n", n),
+                ("max", &vr_remote::supervisor::MAX_TRIES),
+            ];
             (
                 [
                     app.tf("rlife.st_reconnecting", &b),

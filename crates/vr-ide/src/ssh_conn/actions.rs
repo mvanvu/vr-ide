@@ -698,11 +698,15 @@ fn answered(app: &mut App, a: Answer) {
 fn leave_facts(app: &App, id: ConnId, place: PlaceId) -> LeaveFacts {
     let unsaved = rlife::counts(app, place).unsaved;
     let t = &app.terminal;
-    let running = (t.editor.iter().filter(|t| t.conn() == Some(id)))
-        .chain(t.tabs.iter().filter(|t| t.place() == place))
-        .filter(|t| t.running() && !t.shell_in_foreground())
-        .map(|t| t.title())
-        .collect();
+    let live = |t: &crate::commands::terminal::TermTab| t.running() && !t.shell_in_foreground();
+    // An editor tab is named as the strip shows it (`>_ web-prod (2)`), a panel tab by its title.
+    let editor = (t.editor.iter().enumerate())
+        .filter(|(_, t)| t.conn() == Some(id) && live(t))
+        .map(|(k, _)| crate::ui::tabs::term_text(app, k));
+    let panel = (t.tabs.iter())
+        .filter(|t| t.place() == place && live(t))
+        .map(|t| t.title());
+    let running = editor.chain(panel).collect();
     let terminals = (app.ssh.registry.list().iter())
         .find(|v| v.entry.id == id)
         .map_or(0, |v| v.tabs.len());

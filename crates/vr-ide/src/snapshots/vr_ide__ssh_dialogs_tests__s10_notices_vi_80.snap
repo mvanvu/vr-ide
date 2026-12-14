@@ -27,11 +27,11 @@ web-prod: chưa biết khóa của máy chủ; chọn Kết nối để kiểm t
 
 --
 web-prod: khóa của host.example đã đổi; chưa kết nối (xem Chi tiết trong menu
-của nó ở thanh khám phá)  (Esc)
+của nó ở Cây thư mục)  (Esc)
 
 --
 web-prod: khóa của host.example không khớp bản ghi SSHFP; chưa kết nối. Hãy kiểm
-tra DNS hoặc hỏi quản trị viên (xem Chi tiết)  (Esc)
+tra DNS (xem Chi tiết)  (Esc)
 
 --
 web-prod: host.example báo sai mật khẩu; không thử lại cho tới khi bạn chọn Thử
@@ -42,8 +42,8 @@ web-prod: host.example báo khóa bị từ chối; không thử lại cho tới
 Thử lại hoặc Sửa  (Esc)
 
 --
-web-prod: host.example báo sai cụm mật khẩu; không thử lại cho tới khi bạn chọn
-Thử lại hoặc Sửa  (Esc)
+web-prod: cụm mật khẩu của tệp khóa sai (kiểm tra ngay trên máy này); không thử
+lại cho tới khi bạn chọn Thử lại hoặc Sửa  (Esc)
 
 --
 web-prod: kho khóa vẫn bị khóa; không đọc hay lưu ở nơi khác. Hãy mở khóa rồi
@@ -58,7 +58,7 @@ web-prod: cụm mật khẩu đã lưu không còn khớp với kết nối này
 Sửa để nhập lại  (Esc)
 
 --
-web-prod vẫn đang kết nối; Ngắt kết nối nằm trong menu của nó ở thanh khám phá
+web-prod vẫn đang kết nối; Ngắt kết nối nằm trong menu của nó ở Cây thư mục
 
 
 --
@@ -70,7 +70,7 @@ web-prod đã mở 16 cửa sổ dòng lệnh; hãy đóng một cái trước  
 
 
 --
-web-prod chưa kết nối; hãy mở nó từ thanh khám phá trước  (Esc)
+web-prod chưa kết nối; hãy mở nó từ Cây thư mục trước  (Esc)
 
 
 --

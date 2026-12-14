@@ -3764,6 +3764,13 @@ mod ssh_snapshots {
             });
             for (lang, w, s) in &screens {
                 let rows = panel(s, *w);
+                // An offline row draws no server tree, neither under it nor as a section.
+                if name == "s1e_offline" {
+                    assert!(
+                        !rows.iter().any(|r| r.contains("server-only.txt")),
+                        "{lang:?} {w}: {rows:?}"
+                    );
+                }
                 if name == "s1e_reconnecting" && *lang == Lang::En {
                     let want = if *w == 80 {
                         "  retry 2/3"

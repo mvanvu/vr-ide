@@ -965,3 +965,31 @@ fn a_restore_opens_nothing_until_the_click_which_opens_one_tab() {
         (w.app.explorer.section(place)).is_some_and(|s| s.tree.expanded.contains(&src))
     });
 }
+
+/// S8: the programs running in two tabs are named as the strip names them (`>_ web-prod (2)`),
+/// not by the bare connection name.
+#[test]
+fn the_disconnect_question_names_running_tabs_as_the_strip_does() {
+    let mut w = World::new();
+    let place = w.connect();
+    for _ in 0..2 {
+        let tab = crate::commands::terminal::TermTab::fake_editor(w.id, "web-prod", place);
+        w.app.terminal.editor.push(tab);
+    }
+    w.menu(SshAction::Disconnect);
+    let (_, message, _, _) = w.confirm();
+    let message = message.replace('\u{a0}', " ");
+    assert!(
+        message.contains("programs running in >_ web-prod (2), >_ web-prod (3)"),
+        "{message}"
+    );
+}
+
+/// S1-a / AC-7: the status bar names a saved connection by its name, not its ssh target.
+#[test]
+fn the_status_bar_names_the_connection_not_its_target() {
+    let mut w = World::new();
+    w.connect();
+    let seg = crate::remote::lifecycle::segment(&w.app).expect("an SSH segment");
+    assert_eq!(seg.tiers[0], "SSH: web-prod");
+}

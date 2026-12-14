@@ -164,7 +164,8 @@ pub fn status_forms(lang: Lang, state: &ConnState) -> Vec<Vec<Piece>> {
                 only(i18n::t(lang, "ssh_conn.row_starting_short")),
             ],
             Busy::Reconnecting { n } => {
-                let args: [(&str, &dyn std::fmt::Display); 2] = [("n", n), ("max", &3u8)];
+                let args: [(&str, &dyn std::fmt::Display); 2] =
+                    [("n", n), ("max", &vr_remote::supervisor::MAX_TRIES)];
                 vec![
                     only(&i18n::tf(lang, "ssh_conn.row_reconnecting", &args)),
                     only(&i18n::tf(lang, "ssh_conn.row_reconnecting_short", &args)),
@@ -201,7 +202,8 @@ pub fn status_forms(lang: Lang, state: &ConnState) -> Vec<Vec<Piece>> {
                 only(i18n::t(lang, "ssh_conn.row_host_key_changed_short")),
             ],
             Fail::HostKeyDnsMismatch => {
-                detail_class(lang, i18n::t(lang, "ssh_conn.row_hk_dns_mismatch"))
+                let w = i18n::t(lang, "ssh_conn.row_hk_dns_mismatch");
+                detail_class(lang, w, w)
             }
             Fail::KeyringLocked => {
                 let w = i18n::t(lang, "ssh_conn.row_keyring_locked");
@@ -250,27 +252,45 @@ pub fn status_forms(lang: Lang, state: &ConnState) -> Vec<Vec<Piece>> {
                 with(lang, i18n::t(lang, "ssh_conn.row_unreachable"), &[Retry]),
                 only(i18n::t(lang, "ssh_conn.row_unreachable_short")),
             ],
-            Fail::HostKeyCheckFailed => vec![
-                with(
-                    lang,
-                    i18n::t(lang, "ssh_conn.row_hk_check_failed"),
-                    &[Details],
-                ),
-                only(i18n::t(lang, "ssh_conn.row_hk_check_failed_short")),
-            ],
-            Fail::NoKeyring => detail_class(lang, i18n::t(lang, "ssh_conn.row_no_keyring")),
-            Fail::ServerNotSupported { .. } => {
-                detail_class(lang, i18n::t(lang, "ssh_conn.row_unsupported"))
+            Fail::HostKeyCheckFailed => {
+                let short = i18n::t(lang, "ssh_conn.row_hk_check_failed_short");
+                vec![
+                    with(
+                        lang,
+                        i18n::t(lang, "ssh_conn.row_hk_check_failed"),
+                        &[Details],
+                    ),
+                    with(lang, short, &[Details]),
+                    only(short),
+                ]
             }
-            Fail::HelperFailed { .. } => {
-                detail_class(lang, i18n::t(lang, "ssh_conn.row_helper_failed"))
+            Fail::NoKeyring => {
+                let w = i18n::t(lang, "ssh_conn.row_no_keyring");
+                detail_class(lang, w, w)
             }
+            Fail::ServerNotSupported { .. } => detail_class(
+                lang,
+                i18n::t(lang, "ssh_conn.st_unsupported"),
+                i18n::t(lang, "ssh_conn.row_unsupported"),
+            ),
+            Fail::HelperFailed { .. } => detail_class(
+                lang,
+                i18n::t(lang, "ssh_conn.st_helper_failed"),
+                i18n::t(lang, "ssh_conn.row_helper_failed"),
+            ),
         },
     }
 }
 
-fn detail_class(lang: Lang, reason: &str) -> Vec<Vec<Piece>> {
-    vec![with(lang, reason, &[SshAction::Details]), only(reason)]
+/// The forms of a class whose only action is Details: the long text, the short text with the
+/// action, the short text alone.
+fn detail_class(lang: Lang, long: &str, short: &str) -> Vec<Vec<Piece>> {
+    let mut forms = vec![with(lang, long, &[SshAction::Details])];
+    if short != long {
+        forms.push(with(lang, short, &[SshAction::Details]));
+    }
+    forms.push(only(short));
+    forms
 }
 
 /// The separator between the pieces of a status line.

@@ -7,7 +7,7 @@ expression: term.backend()
 "    local-only.txt                     │                                                                                                                        "
 "SSH                                  + │                                                                                                                        "
 "▸ ! c1-ho  deploy@host.example         │                                                                                                                        "
-"  khóa máy chủ lỗi                     │                                                                                                                        "
+"  khóa máy chủ lỗi · Chi tiết          │                                                                                                                        "
 "▸ ! c2-ho  deploy@host.example         │                                                                                                                        "
 "  SSHFP không khớp · Chi tiết          │                                                                                                                        "
 "                                       │                                                                                                                        "

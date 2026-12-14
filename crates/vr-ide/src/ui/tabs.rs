@@ -129,6 +129,25 @@ fn label<'a>(app: &'a App, i: usize, tag: Option<&str>, theme: &Theme) -> Vec<Sp
     spans
 }
 
+/// The n-th open editor-strip tab of terminal `k`'s connection (1 for the first).
+pub fn term_ordinal(app: &App, k: usize) -> usize {
+    let conn = app.terminal.editor[k].conn();
+    app.terminal.editor[..=k]
+        .iter()
+        .filter(|t| t.conn() == conn)
+        .count()
+}
+
+/// Editor-strip terminal `k` as the strip shows it, in plain text: `>_ <name>` and ` (n)` from
+/// the second tab of the connection on (the strip's own name and ordinal, for dialogs).
+pub fn term_text(app: &App, k: usize) -> String {
+    let name = truncate(&app.terminal.editor[k].title(), TAG_WIDTH);
+    match term_ordinal(app, k) {
+        1 => format!(">_ {name}"),
+        n => format!(">_ {name} ({n})"),
+    }
+}
+
 /// Editor-strip terminal `k`'s label: ` >_ <name> x `, its saved connection name cut to
 /// [`TAG_WIDTH`] cells (never the remote program's title, SEC-S2-24), ` (n)` for the n-th open
 /// tab of the same connection from the second on, ` [starting]` until its shell shows something
@@ -145,11 +164,7 @@ fn term_label<'a>(app: &'a App, k: usize, active: bool, theme: &Theme) -> Vec<Sp
         Span::styled(">_", base.patch(theme.dim)),
         Span::styled(format!(" {}", truncate(&tab.title(), TAG_WIDTH)), base),
     ];
-    let conn = tab.conn();
-    let ordinal = app.terminal.editor[..=k]
-        .iter()
-        .filter(|t| t.conn() == conn)
-        .count();
+    let ordinal = term_ordinal(app, k);
     if ordinal > 1 {
         spans.push(Span::styled(format!(" ({ordinal})"), base));
     }
