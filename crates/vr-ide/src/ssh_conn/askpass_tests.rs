@@ -1187,6 +1187,36 @@ fn the_openssh_10_host_key_question_is_recognized() {
 }
 
 #[test]
+fn the_openssh_10_question_with_verify_host_key_dns_is_recognized() {
+    let e = entry_with(AuthKind::Password, 2222);
+    let g = g_host_with(None, 2222);
+    // OpenSSH 10.2p1 with VerifyHostKeyDNS yes (and ask, the same bytes) and no SSHFP record,
+    // byte for byte as ssh hands it to askpass, host and address replaced by placeholders.
+    let captured = format!(
+        "The authenticity of host '[h]:2222 ([192.0.2.10]:2222)' can't be established.\n\
+         ED25519 key fingerprint is: {FP}\n\
+         No matching host key fingerprint found in DNS.\n\
+         This key is not known by any other names.\n\
+         Are you sure you want to continue connecting (yes/no/[fingerprint])? "
+    );
+    assert_eq!(classify(&captured, &e, &g), host_key_class());
+    // The same text from a server, behind ssh's keyboard-interactive `(<user>@<host>) ` prefix.
+    assert_eq!(
+        classify(&format!("(u@h) {captured}"), &e, &g),
+        PromptClass::Other
+    );
+    let other = captured.replace("'[h]:2222 ", "'[h2]:2222 ");
+    assert_eq!(classify(&other, &e, &g), PromptClass::Other);
+    // A key type already known for the host turns the question into ssh's different-type
+    // form, which stays refused.
+    let new_type = captured.replace(
+        "can't be established.\n",
+        "can't be established\nbut keys of different type are already known for this host.\n",
+    );
+    assert_eq!(classify(&new_type, &e, &g), PromptClass::Other);
+}
+
+#[test]
 fn the_openssh_10_fingerprint_line_is_exact() {
     let e = entry();
     let g = g_host();
@@ -1289,18 +1319,43 @@ fn the_host_key_prompt_must_name_the_entrys_host() {
 }
 
 #[test]
-fn the_host_key_prompt_allows_one_matching_dns_line_only() {
-    // VerifyHostKeyDNS lines (D-SSH2-10). The wording is OpenSSH's sshconnect.c text, not
-    // captured from a DNS zone with SSHFP records (unverified sample).
+fn the_host_key_prompt_allows_one_dns_line_only() {
+    // VerifyHostKeyDNS lines (D-SSH2-10, D-SSH2-77): ssh's `"%s host key fingerprint found in
+    // DNS."` with `Matching` or `No matching`. The `No matching` form is captured from OpenSSH
+    // 10.2p1; the `Matching` form needs an SSHFP zone and is the sshconnect.c text.
     let fp = fp_line();
     let dns = "Matching host key fingerprint found in DNS.";
     let no_dns = "No matching host key fingerprint found in DNS.";
     let q = |middle: &[&str]| classify(&host_key_prompt("h", &fp, middle), &entry(), &g_host());
     assert_eq!(q(&[dns, NOT_KNOWN]), host_key_class());
     assert_eq!(q(&[dns]), host_key_class());
-    assert_eq!(q(&[no_dns, NOT_KNOWN]), PromptClass::Other);
-    assert_eq!(q(&[dns, dns, NOT_KNOWN]), PromptClass::Other);
-    assert_eq!(q(&[NOT_KNOWN, dns]), PromptClass::Other);
+    assert_eq!(q(&[no_dns, NOT_KNOWN]), host_key_class());
+    assert_eq!(q(&[no_dns]), host_key_class());
+    for middle in [
+        &[dns, dns, NOT_KNOWN][..],
+        &[no_dns, no_dns, NOT_KNOWN],
+        &[dns, no_dns, NOT_KNOWN],
+        &[no_dns, dns, NOT_KNOWN],
+        &[NOT_KNOWN, dns],
+        &[NOT_KNOWN, no_dns],
+        &["No Matching host key fingerprint found in DNS.", NOT_KNOWN],
+        &["no matching host key fingerprint found in DNS.", NOT_KNOWN],
+        &["No matching host key fingerprint found in DNS", NOT_KNOWN],
+        &["No matching host key fingerprint found in DNS. ", NOT_KNOWN],
+        &[" No matching host key fingerprint found in DNS.", NOT_KNOWN],
+        &["No  matching host key fingerprint found in DNS.", NOT_KNOWN],
+        &["Not matching host key fingerprint found in DNS.", NOT_KNOWN],
+        &[
+            "No matching host key fingerprint found in DNS.\r",
+            NOT_KNOWN,
+        ],
+        &[
+            "No matching host key fingerprint found in DNS. Matching",
+            NOT_KNOWN,
+        ],
+    ] {
+        assert_eq!(q(middle), PromptClass::Other, "{middle:?}");
+    }
     // Keys of another type are already known for this host → Other. ssh's real shape (OpenSSH
     // 9.6p1 strings): line 1 ends without a period and the notice is its own line 2.
     let other_type_line = "but keys of different type are already known for this host.";

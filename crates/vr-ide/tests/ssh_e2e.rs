@@ -1779,6 +1779,55 @@ fn real_sshd_unknown_host_key_asks_and_changed_key_blocks() {
     );
 }
 
+/// AC-4 with `VerifyHostKeyDNS yes` in the client config: ssh adds its `No matching host key
+/// fingerprint found in DNS.` line to the question (no DNS query for the numeric 127.0.0.1),
+/// and the question still opens the dialog.
+#[test]
+fn real_sshd_unknown_host_key_asks_with_verify_host_key_dns() {
+    let test = "real_sshd_unknown_host_key_asks_with_verify_host_key_dns";
+    let _one = serial();
+    let Some(built) = can_run(test, false, true) else {
+        return;
+    };
+    let keys = tempfile::Builder::new().prefix("e2k-").tempdir().unwrap();
+    let key = keys.path().canonicalize().unwrap().join("id_example");
+    common::keygen(&key, "");
+    let sshd = RealSshd::start(&SshdSetup {
+        password: None,
+        authorized: vec![key.with_extension("pub")],
+        identity: Some(key.clone()),
+    });
+    let config = sshd.dir.join("ssh_config");
+    let mut text = fs::read_to_string(&config).unwrap();
+    text.push_str("  VerifyHostKeyDNS yes\n");
+    fs::write(&config, text).unwrap();
+    let mut w = World::new(&sshd, built.as_ref());
+    let id = w.saved(
+        entry_draft("srv-dns", sshd.port, AuthChoice::Default, None),
+        None,
+    );
+
+    w.menu(SshAction::Connect, id);
+    w.until("the host key question", |w| {
+        matches!(w.ask(), Some(SshAsk::HostKey { .. }))
+    });
+    let shown = w.message().unwrap();
+    assert!(
+        shown.contains(&common::fingerprint(&sshd.host_pub)) && shown.contains("127.0.0.1"),
+        "{shown}"
+    );
+    w.choose(0);
+    w.until("connected", |w| {
+        matches!(w.state(id), Some(ConnState::Connected { .. }))
+    });
+    assert!(sshd.known(), "ssh remembered the accepted key");
+    w.disconnect(id);
+    assert!(
+        common::wait_for(common::T, || masters_of(&w.state).is_empty()),
+        "no master left"
+    );
+}
+
 // --------------------------------------------------------------------------- SEC-S2-22
 
 /// The screen of a vr-term terminal, line by line.
