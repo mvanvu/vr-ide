@@ -132,7 +132,8 @@ pub fn run(app: &mut App, action: SshAction, id: ConnId) {
             let _ = crate::commands::terminal::open_ssh_tab(app, id);
         }
         SshAction::Edit => {
-            let connected = place_of(app, id).is_some();
+            let connected =
+                (app.ssh.registry.list().iter()).any(|v| v.entry.id == id && v.live.is_some());
             open_form(app, Mode::Edit { id, connected });
         }
         SshAction::Details => details(app, id),
@@ -379,11 +380,10 @@ fn state_of(app: &App, id: ConnId) -> Option<ConnState> {
         .map(|v| v.state.clone())
 }
 
-/// The place of connection `id` while it is up.
+/// The place of connection `id` while it is up, or while a retry keeps it for its next connect
+/// ([`registry::kept_place`]).
 fn place_of(app: &App, id: ConnId) -> Option<PlaceId> {
-    (app.ssh.registry.list().iter())
-        .find(|v| v.entry.id == id)
-        .and_then(|v| v.live.as_ref().map(|l| l.place))
+    registry::kept_place(app, id)
 }
 
 /// An S10 notice about `id`; an entry no list knows any more is named by nothing rather than
@@ -754,7 +754,7 @@ fn leave(app: &mut App, id: ConnId, choice: Leave) {
 }
 
 /// The open documents of place `place`.
-fn place_docs(app: &App, place: PlaceId) -> Vec<usize> {
+pub(super) fn place_docs(app: &App, place: PlaceId) -> Vec<usize> {
     (0..app.docs.len())
         .filter(|&i| app.views.get(i).is_some_and(|v| v.place == place))
         .collect()

@@ -2259,3 +2259,64 @@ fn stop_during_the_real_login_reports_stopped() {
     }
     assert_eq!(rest.last().map(String::as_str), Some("Stopped"), "{rest:?}");
 }
+
+// ---- an Edit or a Remove while the attempt runs ----
+
+/// Spec edge case "editing a connection while it is connected (apply on next connect)": an Edit
+/// saved while an attempt runs is what the next Retry connects with; the running attempt gives
+/// no secret for a binding the saved entry does not have.
+#[test]
+fn an_edit_saved_while_connecting_is_used_by_the_next_retry() {
+    let mut w = World::new(AuthKind::Password);
+    let n = w.connect(Started::User);
+    let mut moved = entry(AuthKind::Password);
+    moved.host = "moved.example".into();
+    w.app.ssh.registry.set_entries(vec![moved]);
+    w.rig.ask(n, PromptClass::Password, "p");
+    w.until("refusal", |w| has(&w.rig.log, "refuse:p"));
+    assert!(w.asked_secret().is_none(), "nobody is asked");
+    w.rig.wait_result(Err(MasterExit::Refused));
+    w.settle("failure");
+
+    let id = w.id();
+    registry::retry(&mut w.app, id);
+    w.until("registration", |w| w.rig.attempts().len() == 2);
+    let hosts: Vec<String> = (w.rig.registered.lock().unwrap().iter())
+        .map(|(_, _, e, _)| e.host.clone())
+        .collect();
+    assert_eq!(hosts, ["box.example", "moved.example"]);
+    registry::stop(&mut w.app, id);
+    w.settle("stop");
+}
+
+/// SEC-S2-10: Remove while the login of a typed secret succeeds stores nothing for the removed
+/// id, and its secret deletion stays pending for the next start.
+#[test]
+fn a_remove_during_the_login_stores_no_typed_secret_and_keeps_the_id_pending() {
+    let mut w = World::new(AuthKind::Password);
+    let n = w.connect(Started::User);
+    w.rig.ask(n, PromptClass::Password, "p");
+    w.until("ask", |w| w.asked_secret().is_some());
+    let id = w.id();
+    registry::answer_secret(&mut w.app, id, n, Some(Secret::new(b"typed".to_vec())));
+    w.rig.wait_result(Ok(()));
+    // The worker sends Up before it starts the helper: Up waits for the next pass.
+    let end = Instant::now() + Duration::from_secs(5);
+    while !has(&w.rig.log, "helper") {
+        assert!(Instant::now() < end, "the login never succeeded");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    crate::ssh_conn::lifecycle::remove(&mut w.app, id).expect("removed");
+    w.until("ended", |w| {
+        let v = &w.app.ssh.registry.list()[0];
+        !v.busy() && !v.storing()
+    });
+    let hung = crate::ssh_conn::lifecycle::wait_workers(&mut w.app, Duration::from_secs(10));
+    assert!(hung.is_empty(), "{hung:?}");
+    assert_eq!(sets(&w.store), 0, "nothing stored for the removed id");
+    assert!(!w.store.holds(&id, SecretKind::Password));
+    let list = super::super::store::Store::new(w.state.path())
+        .load()
+        .unwrap();
+    assert_eq!(list.pending_delete, vec![id]);
+}

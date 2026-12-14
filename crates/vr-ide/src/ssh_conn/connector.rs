@@ -90,6 +90,11 @@ pub struct HeldCopy {
     pub secret: Secret,
 }
 
+/// The held secret of one live connection, shared by the registry (which drops it on an auth
+/// failure, a binding Edit or a removal) and the connection's restarts (which read it at each
+/// prompt).
+pub type SharedHeld = Arc<Mutex<Option<HeldCopy>>>;
+
 /// The IDE side of one live connection's master restarts, run on its supervisor's thread.
 pub struct Restarter {
     pub link: Link,
@@ -98,7 +103,10 @@ pub struct Restarter {
     pub connectors: Arc<dyn Connectors>,
     pub masters: Masters,
     pub secrets: Arc<OnceLock<Arc<dyn SecretStore>>>,
-    pub held: Option<HeldCopy>,
+    pub held: SharedHeld,
+    /// The state folder of the saved-connection store: a binding mismatch is checked against the
+    /// entry saved there now before a secret is deleted (SEC-S2-9).
+    pub state_dir: Option<std::path::PathBuf>,
     /// Restarts so far; each one's questions carry its number.
     pub n: u64,
 }
@@ -191,11 +199,8 @@ impl Restarter {
     ) {
         let (questions, answers, done) = (questions.clone(), answers.clone(), done.clone());
         let entry = self.entry.clone();
-        let held = (self.held.as_ref()).map(|h| HeldCopy {
-            kind: h.kind,
-            binding: h.binding,
-            secret: Secret::new(h.secret.expose().to_vec()),
-        });
+        let held = self.held.clone();
+        let state_dir = self.state_dir.clone();
         let secrets = self.secrets.clone();
         let _ = thread::Builder::new()
             .name("vr-ide-ssh-restart-askpass".into())
@@ -208,7 +213,8 @@ impl Restarter {
                         let ctx = AnswerCtx {
                             n,
                             entry: &entry,
-                            held: held.as_ref(),
+                            held: &held,
+                            state_dir: state_dir.as_deref(),
                             secrets: &secrets,
                             answers: &answers,
                         };
@@ -226,7 +232,8 @@ impl Restarter {
 struct AnswerCtx<'a> {
     n: u64,
     entry: &'a SavedConnection,
-    held: Option<&'a HeldCopy>,
+    held: &'a SharedHeld,
+    state_dir: Option<&'a std::path::Path>,
     secrets: &'a Arc<OnceLock<Arc<dyn SecretStore>>>,
     answers: &'a Answers,
 }
@@ -268,8 +275,10 @@ fn answer(ctx: &AnswerCtx<'_>, grants: &mut Grants, q: Question) {
     let _ = q.reply.refuse();
 }
 
-/// The secret for a password or passphrase prompt: the held copy when its binding matches the
-/// entry, else the keyring's ([`secret_store::grant`]); without one the restart needs the user.
+/// The secret for a password or passphrase prompt: the held copy (as the registry has it now)
+/// when its binding matches the entry, else the keyring's ([`secret_store::grant_current`]: a
+/// secret bound to a newer saved entry is neither given nor deleted); without one the restart
+/// needs the user.
 fn give_secret(ctx: &AnswerCtx<'_>, kind: SecretKind, q: Question) {
     let expected = match ctx.entry.auth {
         AuthKind::Default => None,
@@ -282,13 +291,14 @@ fn give_secret(ctx: &AnswerCtx<'_>, kind: SecretKind, q: Question) {
         return;
     }
     let binding = secret_store::binding(ctx.entry, kind);
-    let secret = match ctx.held {
-        Some(h) if h.kind == kind && h.binding == binding => {
-            Ok(Some(Secret::new(h.secret.expose().to_vec())))
-        }
-        _ => {
+    let held = (lock(ctx.held).as_ref())
+        .filter(|h| h.kind == kind && h.binding == binding)
+        .map(|h| Secret::new(h.secret.expose().to_vec()));
+    let secret = match held {
+        Some(s) => Ok(Some(s)),
+        None => {
             let store = ctx.secrets.get_or_init(secret_store::open).clone();
-            secret_store::grant(&*store, ctx.entry, kind)
+            secret_store::grant_current(&*store, ctx.entry, kind, ctx.state_dir)
         }
     };
     match secret {
@@ -296,7 +306,12 @@ fn give_secret(ctx: &AnswerCtx<'_>, kind: SecretKind, q: Question) {
             ctx.answers.granted.store(true, Ordering::SeqCst);
             let _ = q.reply.secret(s);
         }
-        Ok(None) | Err(GrantError::Mismatch { .. } | GrantError::Store(StoreError::Absent)) => {
+        Ok(None)
+        | Err(
+            GrantError::Mismatch { .. }
+            | GrantError::Newer { .. }
+            | GrantError::Store(StoreError::Absent),
+        ) => {
             ctx.answers.set(LoginStop::NeedsInput { jump: false });
             let _ = q.reply.refuse();
         }

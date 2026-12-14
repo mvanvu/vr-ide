@@ -23,7 +23,7 @@ use super::attempt::{
     self, Backend, Ended, IdLock, Job, MasterBackend, MasterHandle, Msg, OwnLinesNow, Question,
     Questions, Reached, Reply,
 };
-use super::connector::{Connectors, HeldCopy, Masters, Restarter, SshConnectors};
+use super::connector::{Connectors, HeldCopy, Masters, Restarter, SharedHeld, SshConnectors};
 use super::model::{
     AskWhy, AuthKind, Busy, ConnEvent, ConnId, ConnState, Fail, NoticeKind, Rejected,
     SavedConnection, Secret, SecretKind, SecretStore, Started, StoreError, StoreKind, StoredSecret,
@@ -100,7 +100,8 @@ pub struct ConnView {
     storing: Option<Storing>,
     /// Removed while an attempt still ran: the view goes once the attempt ended.
     pub(super) gone: bool,
-    /// The place the next connection of this id takes again (a retry after a login stop).
+    /// The place the next connection of this id takes again (a retry after a login stop, or after
+    /// an Edit of a connection whose place was kept).
     refill: Option<PlaceId>,
     /// A connect that waits for this window's own end of the connection to let the lock go
     /// (a Connect right after Disconnect): it shows Connecting and starts at the [`tick`] after.
@@ -159,9 +160,18 @@ impl ConnView {
         self.live.take()
     }
 
-    /// Drops the in-memory secret (an edit of the entry's binding fields, a removal).
+    /// Drops the in-memory secret (an edit of the entry's binding fields, a removal, a rejected
+    /// login), also the copy the live connection's restarts read.
     pub fn drop_held(&mut self) {
         self.held = None;
+        if let Some(live) = &self.live {
+            *super::connector::lock(&live.held) = None;
+        }
+    }
+
+    /// Forgets the place a new connect would take again (that place leaves the window).
+    pub(super) fn take_refill(&mut self) -> Option<PlaceId> {
+        self.refill.take()
     }
 
     /// An attempt runs (internal: [`ConnView::busy`] for the screen).
@@ -193,13 +203,16 @@ impl ConnView {
 /// What a connection that is up owns besides its place: its masters (the current one last, one
 /// more after each restart), how to reach them, the lock that keeps the connection in this
 /// window, the install folder of its own connect (what a removal cleans up on the server,
-/// SEC-R1) and the place it became.
+/// SEC-R1), the place it became, the entry it was made with (an Edit applies at the next
+/// connect) and the held secret its restarts read.
 pub struct LiveConn {
     pub masters: Masters,
     pub link: Link,
     pub lock: Option<IdLock>,
     pub install_dir: InstallDir,
     pub place: PlaceId,
+    pub entry: SavedConnection,
+    pub held: SharedHeld,
 }
 
 impl LiveConn {
@@ -269,6 +282,8 @@ struct KeyAnswer {
 /// The UI side of one running attempt.
 struct Attempt {
     n: u64,
+    /// The entry this attempt connects with; the view's entry takes an Edit saved meanwhile.
+    entry: Arc<SavedConnection>,
     started: Started,
     test: bool,
     lock: Option<IdLock>,
@@ -349,7 +364,10 @@ enum Done {
 
 /// What a step of an attempt may change outside it.
 struct Ctx<'a> {
+    /// The entry the attempt connects with.
     entry: &'a SavedConnection,
+    /// The entry as it is saved now (an Edit saved while the attempt runs).
+    current: &'a SavedConnection,
     state: Option<&'a mut ConnState>,
     held: Option<&'a mut Option<Held>>,
     storing: Option<&'a mut Option<Storing>>,
@@ -396,23 +414,28 @@ impl Registry {
     }
 
     /// The saved connections as the store lists them: a view whose id is not in `entries` and
-    /// that is not in use goes, a new id comes in Idle, an entry not in use takes its new
-    /// fields (a change of its binding fields drops the in-memory secret).
+    /// that is not in use goes, a new id comes in Idle, an entry takes its new fields, also while
+    /// it connects or is up (a running attempt and a live connection keep the entry they were
+    /// started with; the next connect uses the new one). A change of its binding fields drops
+    /// the in-memory secret, the live connection's copy included.
     pub fn set_entries(&mut self, entries: Vec<SavedConnection>) {
         self.conns.retain(|v| {
             entries.iter().any(|e| e.id == v.entry.id) || v.attempt.is_some() || v.live.is_some()
         });
         for entry in entries {
             match self.conns.iter_mut().find(|v| v.entry.id == entry.id) {
-                Some(v) if v.attempt.is_none() => {
-                    if let Some(h) = &v.held
-                        && secret_store::binding(&entry, h.kind) != h.binding
-                    {
-                        v.held = None;
+                Some(v) => {
+                    let stale =
+                        |kind: SecretKind, b: [u8; 32]| secret_store::binding(&entry, kind) != b;
+                    let live_stale = v.live.as_ref().is_some_and(|l| {
+                        let held = super::connector::lock(&l.held);
+                        held.as_ref().is_some_and(|h| stale(h.kind, h.binding))
+                    });
+                    if live_stale || v.held.as_ref().is_some_and(|h| stale(h.kind, h.binding)) {
+                        v.drop_held();
                     }
                     v.entry = entry;
                 }
-                Some(_) => {}
                 None => self.conns.push(ConnView::new(entry)),
             }
         }
@@ -494,6 +517,7 @@ impl Registry {
             let Some(mut a) = view.attempt.take() else {
                 continue;
             };
+            let used = a.entry.clone();
             let ConnView {
                 entry,
                 state,
@@ -502,7 +526,8 @@ impl Registry {
                 ..
             } = &mut *view;
             let mut ctx = Ctx {
-                entry,
+                entry: &used,
+                current: entry,
                 state: Some(state),
                 held: Some(held),
                 storing: Some(storing),
@@ -529,6 +554,7 @@ impl Registry {
                     a.close(false);
                     reached.push(Up {
                         id: view.entry.id,
+                        entry: used,
                         reached: r,
                         lock: a.lock.take(),
                         opts: a.reconnect.take(),
@@ -542,6 +568,7 @@ impl Registry {
             let run = &mut tests[i];
             let mut ctx = Ctx {
                 entry: &run.entry,
+                current: &run.entry,
                 state: None,
                 held: None,
                 storing: None,
@@ -651,19 +678,26 @@ fn step(a: &mut Attempt, ctx: &mut Ctx<'_>, now: Instant) -> Option<Done> {
     None
 }
 
-/// The login succeeded: a secret the user typed goes into the keyring, on a worker.
+/// The login succeeded: a secret the user typed goes into the keyring, on a worker. An attempt
+/// the user stopped (Stop, Disconnect, Remove) stores nothing, nor one whose entry was edited
+/// since in a binding field: the secret belongs to neither the saved entry nor a connection
+/// that stays (SEC-S2-9, SEC-S2-10).
 fn on_up(a: &mut Attempt, ctx: &mut Ctx<'_>) {
-    if a.test {
+    if a.test || a.dismissed {
+        a.typed = None;
         return;
     }
     ctx.busy(Busy::StartingHelper);
     let (Some(secret), Some(kind)) = (a.typed.take(), a.granted) else {
         return;
     };
+    let binding = secret_store::binding(ctx.entry, kind);
+    if binding != secret_store::binding(ctx.current, kind) {
+        return;
+    }
     let Some(storing) = ctx.storing.as_deref_mut() else {
         return;
     };
-    let binding = secret_store::binding(ctx.entry, kind);
     let (tx, rx) = mpsc::channel();
     let secrets = ctx.secrets.clone();
     let id = ctx.entry.id;
@@ -687,7 +721,8 @@ fn on_up(a: &mut Attempt, ctx: &mut Ctx<'_>) {
     }
 }
 
-/// A typed secret's trip into the keyring ended: stored, or kept in memory for this run.
+/// A typed secret's trip into the keyring ended: stored, or kept in memory for this run while
+/// the entry still has the binding it was typed for.
 fn pump_storing(view: &mut ConnView) {
     let Some(st) = &view.storing else {
         return;
@@ -701,11 +736,13 @@ fn pump_storing(view: &mut ConnView) {
             view.storing = None;
         }
         Ok(Some(secret)) => {
-            view.held = Some(Held {
-                kind: st.kind,
-                binding: st.binding,
-                secret,
-            });
+            if st.binding == secret_store::binding(&view.entry, st.kind) {
+                view.held = Some(Held {
+                    kind: st.kind,
+                    binding: st.binding,
+                    secret,
+                });
+            }
             view.storing = None;
         }
         Err(TryRecvError::Empty) => {}
@@ -799,10 +836,13 @@ fn on_question(a: &mut Attempt, ctx: &mut Ctx<'_>, q: Question, now: Instant) {
 }
 
 /// The secret [`Grants`] allowed for a password or passphrase prompt: the form's, a held one
-/// with the entry's binding, else the keyring's. A kind other than the one the entry's current
-/// sign-in expects (the entry was edited while the attempt runs) gets nothing.
+/// with the entry's binding, else the keyring's. A kind other than the one the saved entry's
+/// sign-in expects, or a binding of the attempt's entry that differs from the saved entry's
+/// (an Edit saved while the attempt runs), gets nothing.
 fn on_secret_question(a: &mut Attempt, ctx: &mut Ctx<'_>, kind: SecretKind, reply: Box<dyn Reply>) {
-    if expected_kind(&ctx.entry.auth) != Some(kind) {
+    if expected_kind(&ctx.current.auth) != Some(kind)
+        || secret_store::binding(ctx.entry, kind) != secret_store::binding(ctx.current, kind)
+    {
         let _ = reply.refuse();
         a.set_verdict(Fail::NeedsInput { jump: false }, None);
         return;
@@ -825,12 +865,14 @@ fn on_secret_question(a: &mut Attempt, ctx: &mut Ctx<'_>, kind: SecretKind, repl
 }
 
 /// Looks the secret up on a keyring worker. A test never deletes a mismatched secret: the
-/// form's entry may not be saved yet.
+/// form's entry may not be saved yet. A connect never deletes one bound to the entry saved now
+/// (another window's Edit not read yet, [`secret_store::grant_current`]).
 fn ask_keyring(a: &mut Attempt, ctx: &mut Ctx<'_>, kind: SecretKind, reply: Box<dyn Reply>) {
     let (tx, rx) = mpsc::channel();
     let secrets = ctx.secrets.clone();
     let entry = ctx.entry.clone();
     let test = a.test;
+    let state_dir = a.state_dir.clone();
     let spawned = thread::Builder::new()
         .name("vr-ide-keyring-grant".into())
         .spawn(move || {
@@ -838,7 +880,7 @@ fn ask_keyring(a: &mut Attempt, ctx: &mut Ctx<'_>, kind: SecretKind, reply: Box<
             let result = if test {
                 peek(&*store, &entry, kind)
             } else {
-                secret_store::grant(&*store, &entry, kind)
+                secret_store::grant_current(&*store, &entry, kind, Some(&state_dir))
             };
             let _ = tx.send(KeyAnswer {
                 store: store.kind(),
@@ -872,11 +914,17 @@ fn peek(
 }
 
 /// The keyring answered: its secret goes to the master; without one, the user is asked, and
-/// an automatic connect refuses and stops.
+/// an automatic connect refuses and stops. A secret bound to a newer saved entry means this
+/// attempt's entry was edited: nothing is given and nobody is asked.
 fn on_keyring(a: &mut Attempt, ctx: &mut Ctx<'_>, ans: KeyAnswer) {
     let Some((kind, reply)) = a.secret_wait.take() else {
         return;
     };
+    if let Err(GrantError::Newer { .. }) = ans.result {
+        let _ = reply.refuse();
+        a.set_verdict(Fail::NeedsInput { jump: false }, None);
+        return ctx.busy(Busy::Connecting);
+    }
     let why = match (&ans.result, ans.store) {
         (Err(GrantError::Mismatch { .. }), _) => AskWhy::KeyringAfterMismatch,
         (Err(GrantError::Store(StoreError::Locked)), _) => AskWhy::Locked,
@@ -887,6 +935,7 @@ fn on_keyring(a: &mut Attempt, ctx: &mut Ctx<'_>, ans: KeyAnswer) {
         Ok(Some(_)) => None,
         Ok(None) => Some(Fail::NeedsInput { jump: false }),
         Err(GrantError::Mismatch { kind, .. }) => Some(Fail::SecretMismatch(*kind)),
+        Err(GrantError::Newer { .. }) => Some(Fail::NeedsInput { jump: false }),
         Err(GrantError::Store(StoreError::Absent)) => Some(Fail::NoKeyring),
         Err(GrantError::Store(_)) => Some(Fail::KeyringLocked),
     };
@@ -991,7 +1040,8 @@ fn finish_conn(
         view.held = None;
         a.typed = None;
     }
-    let (fail, notice) = outcome(&mut a, &done, &view.entry, lang);
+    let used = a.entry.clone();
+    let (fail, notice) = outcome(&mut a, &done, &used, lang);
     view.state = match fail {
         None => ConnState::Idle,
         Some((fail, details)) => {
@@ -1061,6 +1111,7 @@ pub(super) fn master_auth(auth: &AuthKind) -> MasterAuth {
 }
 
 struct NewAttempt {
+    entry: Arc<SavedConnection>,
     started: Started,
     grants: Grants,
     test: bool,
@@ -1073,6 +1124,7 @@ struct NewAttempt {
 fn new_attempt(n: u64, sp: Spawned, new: NewAttempt) -> Attempt {
     Attempt {
         n,
+        entry: new.entry,
         started: new.started,
         test: new.test,
         lock: new.lock,
@@ -1201,8 +1253,9 @@ fn connect_with(app: &mut App, id: ConnId, started: Started, kept: &mut Option<I
         n,
         sp,
         NewAttempt {
-            started,
             grants: Grants::new(&entry.auth, started == Started::User),
+            entry: Arc::new(entry),
+            started,
             test: false,
             lock: Some(lock),
             reconnect,
@@ -1250,26 +1303,31 @@ fn start_queued(app: &mut App) {
 
 /// Connects again after a failure. A connection whose reconnects gave up keeps its place: after
 /// a passing failure its supervisor runs one more cycle; after a stop that needs the user (a
-/// login, a host key, the keyring) its link ends, the place stays with its documents, and a new
-/// connect started by the user takes that place again.
+/// login, a host key, the keyring), an end its reconnects cannot get past (the server's helper
+/// version or protocol), or an Edit of its target or sign-in since it was made, its link ends,
+/// the place stays with its documents, and a new connect started by the user with the saved
+/// entry takes that place again.
 pub fn retry(app: &mut App, id: ConnId) {
-    let place = app
-        .ssh
-        .registry
-        .get_mut(&id)
-        .and_then(|v| v.live.as_ref())
-        .map(|l| l.place);
-    let Some(place) = place else {
+    let found = app.ssh.registry.get_mut(&id).and_then(|v| {
+        let live = v.live.as_ref()?;
+        Some((live.place, !same_link(&live.entry, &v.entry)))
+    });
+    let Some((place, edited)) = found else {
         return connect(app, id, Started::User);
     };
+    use vr_remote::remote::{FailReason, LinkState};
     let state = crate::remote::remote_of(app, place).map(vr_remote::remote::Remote::state);
-    let login = matches!(
-        state,
-        Some(vr_remote::remote::LinkState::Failed(
-            vr_remote::remote::FailReason::Login(_)
-        ))
-    );
-    if !login {
+    let rebuild = match state {
+        Some(LinkState::Failed(why)) => {
+            edited
+                || matches!(
+                    why,
+                    FailReason::Login(_) | FailReason::Version { .. } | FailReason::Protocol(_)
+                )
+        }
+        _ => false,
+    };
+    if !rebuild {
         return crate::remote::lifecycle::retry_place(app, place);
     }
     let reg = &mut app.ssh.registry;
@@ -1289,6 +1347,24 @@ pub fn retry(app: &mut App, id: ConnId) {
     crate::remote::retire_owned(app, place, live);
 }
 
+/// Two entries reach the same server the same way: target (user, host, port) and sign-in.
+fn same_link(a: &SavedConnection, b: &SavedConnection) -> bool {
+    let target = |e: &SavedConnection| super::store::target(e).map(|t| t.as_str().to_string());
+    target(a) == target(b) && a.auth == b.auth
+}
+
+/// The place connection `id` has in this window: the place of the connection that is up, else
+/// the place a new connect of it takes again (left by a retry whose connect has not come up)
+/// while that place is still in the window as this connection's.
+pub(crate) fn kept_place(app: &App, id: ConnId) -> Option<PlaceId> {
+    let v = app.ssh.registry.list().iter().find(|v| v.entry.id == id)?;
+    if let Some(live) = &v.live {
+        return Some(live.place);
+    }
+    v.refill
+        .filter(|p| (app.places.ssh(*p)).is_some_and(|s| s.conn == Some(id) && s.live().is_none()))
+}
+
 /// Stops the attempt of `id`: open questions are refused and the worker ends the master; the
 /// connection stays busy until the worker is done, then shows Idle. A connect that waits for
 /// this window's own end of the connection is dropped: Idle at once.
@@ -1303,6 +1379,7 @@ pub fn stop(app: &mut App, id: ConnId) {
     if let Some(a) = reg.get_mut(&id).and_then(|v| v.attempt.as_mut()) {
         a.dismissed = true;
         a.cancelled_as = None;
+        a.typed = None;
         a.refuse_open();
         a.cancel.store(true, Ordering::SeqCst);
     }
@@ -1371,6 +1448,7 @@ pub fn test(app: &mut App, form: u64, entry: SavedConnection, typed: Option<Secr
         n,
         sp,
         NewAttempt {
+            entry: Arc::new(entry.clone()),
             started: Started::User,
             grants: Grants::new(&entry.auth, true),
             test: true,
@@ -1480,6 +1558,8 @@ pub fn list(app: &App) -> &[ConnView] {
 /// A connection that came up, for [`tick`] to place.
 struct Up {
     id: ConnId,
+    /// The entry the attempt connected with.
+    entry: Arc<SavedConnection>,
     reached: Box<Reached>,
     lock: Option<IdLock>,
     opts: Option<ConnectOptions>,
@@ -1497,13 +1577,15 @@ pub fn tick(app: &mut App, now: Instant) {
 }
 
 /// A connection that came up becomes an SSH place with its first folder (the place a retry
-/// after a login stop left behind takes it again); the place records the connection's id, the
+/// after a login stop left behind takes it again when it is on the same target, see
+/// [`leave_old_place`]); the place records the connection's id, the
 /// registry keeps the masters, the link and the lock, and the place's supervisor reconnects it
 /// after a drop through a [`Restarter`] (with the options of its own connect). A refused place
 /// ends the supervisor, the helper and the master on a worker and shows the failure.
 fn place(app: &mut App, up: Up) {
     let Up {
         id,
+        entry,
         reached,
         lock,
         opts,
@@ -1516,18 +1598,20 @@ fn place(app: &mut App, up: Up) {
         folder,
     } = *reached;
     let masters: Masters = Arc::new(std::sync::Mutex::new(vec![master]));
+    let state_dir = app.state_dir.clone();
     let reg = &mut app.ssh.registry;
     let Some(v) = reg.conns.iter_mut().find(|v| v.entry.id == id) else {
         remote.shutdown(true);
         return end_on_worker(None, take_all(&masters), link, lock);
     };
-    let target = super::store::target(&v.entry).map(|t| t.as_str().to_string());
+    let target = super::store::target(&entry).map(|t| t.as_str().to_string());
     let refill = v.refill.take();
     let held = (v.held.as_ref()).map(|h| HeldCopy {
         kind: h.kind,
         binding: h.binding,
         secret: Secret::new(h.secret.expose().to_vec()),
     });
+    let held: SharedHeld = Arc::new(std::sync::Mutex::new(held));
     let Some(target) = target else {
         remote.shutdown(true);
         end_on_worker(None, take_all(&masters), link, lock);
@@ -1537,12 +1621,13 @@ fn place(app: &mut App, up: Up) {
     let connector = opts.map(|opts| {
         let mut restarter = Restarter {
             link: link.clone(),
-            entry: v.entry.clone(),
+            entry: (*entry).clone(),
             backend: reg.backend.clone(),
             connectors: reg.connectors.clone(),
             masters: masters.clone(),
             secrets: reg.secrets.clone(),
-            held,
+            held: held.clone(),
+            state_dir: state_dir.clone(),
             n: 0,
         };
         let restart = Box::new(move |s: &vr_remote::supervisor::Stop| restarter.restart(s));
@@ -1563,6 +1648,13 @@ fn place(app: &mut App, up: Up) {
             .ssh(*p)
             .is_some_and(|s| s.conn == Some(id) && s.live().is_none())
     });
+    let refill = match refill {
+        Some(p) if app.places.ssh(p).is_some_and(|s| s.target != new.target) => {
+            leave_old_place(app, p, id);
+            None
+        }
+        other => other,
+    };
     let placed = match refill {
         Some(p) => app.refill_ssh(p, new, Vec::new()),
         None => app.add_ssh(new),
@@ -1597,9 +1689,36 @@ fn place(app: &mut App, up: Up) {
             lock,
             install_dir,
             place,
+            entry: Arc::unwrap_or_clone(entry),
+            held,
         });
     }
     reg.events.push(ConnEvent::State(id));
+}
+
+/// The place a retry left for connection `id` is on another target than its new connection (an
+/// Edit of host, user or port): a document of one server never shows as the other's, so that
+/// place does not take the connection. Its unsaved text is kept in the recovery folder as S8's
+/// Discard keeps it, then the place leaves the window; when the text cannot be kept the place
+/// stays, no longer tied to the connection, and the error shows.
+fn leave_old_place(app: &mut App, place: PlaceId, id: ConnId) {
+    let docs = super::actions::place_docs(app, place);
+    match app.keep_discarded(&docs) {
+        Ok(files) => {
+            if !files.is_empty() {
+                let list: Vec<String> = files.iter().map(|f| f.display().to_string()).collect();
+                let text = app.tf("quit.kept", &[("files", &list.join(", "))]);
+                app.info(text);
+            }
+            crate::remote::lifecycle::disconnect_place_then(app, place, None);
+        }
+        Err(e) => {
+            if let Some(ws) = app.places.ssh_mut(place).filter(|s| s.conn == Some(id)) {
+                ws.conn = None;
+            }
+            app.error(e);
+        }
+    }
 }
 
 /// Every master of `masters`, taken out.

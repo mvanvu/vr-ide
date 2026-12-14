@@ -114,7 +114,8 @@ pub fn disconnect(app: &mut App, id: ConnId) {
     }
 }
 
-/// Ends connection `id` without a notice; `true` when it was up.
+/// Ends connection `id` without a notice; `true` when it was up or had a place (the one a retry
+/// keeps for the next connect leaves the window too).
 fn end_conn(app: &mut App, id: ConnId) -> bool {
     let Some(v) = app.ssh.registry.get_mut(&id) else {
         return false;
@@ -123,9 +124,12 @@ fn end_conn(app: &mut App, id: ConnId) -> bool {
         registry::stop(app, id);
         return false;
     }
-    let Some(place) = v.live.as_ref().map(|l| l.place) else {
+    let Some(place) = registry::kept_place(app, id) else {
         return false;
     };
+    if let Some(v) = app.ssh.registry.get_mut(&id) {
+        v.take_refill();
+    }
     if !crate::remote::lifecycle::disconnect_place_then(app, place, None) {
         // The place left the window by another way: the connection ends on its own.
         if let Some(owned) = take_owned(app, id, place) {
@@ -147,8 +151,9 @@ pub fn remove(app: &mut App, id: ConnId) -> Result<(), RemoveError> {
     Store::new(&state_dir)
         .remove(id, true)
         .map_err(RemoveError::Store)?;
+    let place = registry::kept_place(app, id);
     let view = app.ssh.registry.get_mut(&id).map(|v| {
-        let place = v.live.as_ref().map(|l| l.place);
+        v.take_refill();
         (v.entry.clone(), v.has_attempt(), place, v.storing())
     });
     let (entry, attempt, place, storing) = match view {
@@ -185,9 +190,9 @@ pub fn remove(app: &mut App, id: ConnId) -> Result<(), RemoveError> {
                 Some(_) => Deleted::Failed,
                 None => {
                     // Only the Secret Service says a secret is gone for good (see
-                    // `retry_pending_deletes`); a secret on its way in while the entry went
-                    // keeps the id pending for the next start.
-                    if store.kind() == StoreKind::SecretService && !storing {
+                    // `retry_pending_deletes`); a secret on its way in, or an attempt that ran,
+                    // while the entry went keeps the id pending for the next start.
+                    if store.kind() == StoreKind::SecretService && !storing && !attempt {
                         let _ = Store::new(&state_dir).pending_done(id);
                     }
                     Deleted::Done
@@ -377,6 +382,13 @@ fn follow_links(app: &mut App) {
             continue;
         };
         v.tabs = tabs;
+        // D-SSH2-5: a held secret ssh rejected on a reconnect is never sent again.
+        if matches!(
+            link,
+            Some(LinkState::Failed(FailReason::Login(LoginStop::AuthFailed)))
+        ) {
+            v.drop_held();
+        }
         let (state, stops) = state_of(&v.entry, place, link);
         if stops {
             v.automation_stopped = true;
