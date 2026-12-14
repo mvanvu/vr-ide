@@ -130,9 +130,9 @@ impl Questions for AskpassQuestions {
     }
 }
 
-/// Reads what a running master wrote to stderr so far, up to the call
-/// ([`vr_remote::ssh::process::StderrNow`]).
-pub type StderrNow = Arc<dyn Fn() -> Vec<u8> + Send + Sync>;
+/// Reads ssh's own lines of a running master so far, up to the call
+/// ([`vr_remote::ssh::master::OwnLines`]): never its stderr, where a jump host's banner lands.
+pub type OwnLinesNow = Arc<dyn Fn() -> Vec<u8> + Send + Sync>;
 
 /// A started headless master.
 pub trait MasterHandle: Send {
@@ -151,11 +151,12 @@ pub trait MasterHandle: Send {
     ) -> Result<(), MasterExit>;
     /// The master is gone.
     fn exited(&self) -> bool;
-    /// The master's last stderr bytes; call once it is gone.
+    /// What the master printed (its stderr, then ssh's own lines), for Details; call once it is
+    /// gone.
     fn stderr_tail(&self) -> Vec<u8>;
-    /// Reads the master's stderr so far while it runs. The default reads nothing; only test
-    /// fakes keep it.
-    fn stderr_now(&self) -> StderrNow {
+    /// Reads ssh's own lines of the master so far while it runs. The default reads nothing; only
+    /// test fakes keep it.
+    fn own_lines_now(&self) -> OwnLinesNow {
         Arc::new(Vec::new)
     }
     /// Ends the master in order and removes its socket folder.
@@ -195,8 +196,8 @@ impl MasterHandle for Master {
         Master::stderr_tail(self)
     }
 
-    fn stderr_now(&self) -> StderrNow {
-        let now = Master::stderr_now(self);
+    fn own_lines_now(&self) -> OwnLinesNow {
+        let now = Master::own_lines_now(self);
         Arc::new(move || now.read())
     }
 
@@ -362,12 +363,12 @@ pub enum Msg {
     /// The askpass server listens; it is the registry's from now on.
     Questions(Box<dyn Questions>),
     /// The master runs; `names` are ssh's own names for the target from its config read;
-    /// `stderr` reads what it wrote to stderr so far.
+    /// `own_lines` reads ssh's own lines so far.
     Spawned {
         pid: i32,
         keeps_host_keys: bool,
         names: GHost,
-        stderr: StderrNow,
+        own_lines: OwnLinesNow,
     },
     /// The login succeeded.
     Up,
@@ -462,7 +463,7 @@ pub fn run(
         pid: master.pid(),
         keeps_host_keys: master.keeps_host_keys(),
         names,
-        stderr: master.stderr_now(),
+        own_lines: master.own_lines_now(),
     });
     if let Err(exit) = master.wait_up(&link, UP_DEADLINE, cancel) {
         // A stop makes wait_up give up with `Other(None)`: read the flag before the result.

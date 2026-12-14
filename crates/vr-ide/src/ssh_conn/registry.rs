@@ -20,8 +20,8 @@ use vr_remote::ssh::master::{MasterAuth, MasterExit, host_key_dns_mismatch};
 
 use super::askpass::{Decision, GHost, Grants, PromptClass, Refusal};
 use super::attempt::{
-    self, Backend, Ended, IdLock, Job, MasterBackend, MasterHandle, Msg, Question, Questions,
-    Reached, Reply, StderrNow,
+    self, Backend, Ended, IdLock, Job, MasterBackend, MasterHandle, Msg, OwnLinesNow, Question,
+    Questions, Reached, Reply,
 };
 use super::connector::{Connectors, HeldCopy, Masters, Restarter, SshConnectors};
 use super::model::{
@@ -285,8 +285,8 @@ struct Attempt {
     grants: Grants,
     /// ssh's own names for the target, once the master read its config.
     names: Option<GHost>,
-    /// Reads the master's stderr so far, once it runs.
-    stderr: Option<StderrNow>,
+    /// Reads ssh's own lines of the master so far, once it runs.
+    own_lines: Option<OwnLinesNow>,
     /// The secret given to this attempt's master (at most one).
     granted: Option<SecretKind>,
     /// A copy of the secret the user typed, stored once the login succeeds.
@@ -597,10 +597,10 @@ fn step(a: &mut Attempt, ctx: &mut Ctx<'_>, now: Instant) -> Option<Done> {
                 pid,
                 keeps_host_keys,
                 names,
-                stderr,
+                own_lines,
             }) => {
                 a.keeps_host_keys = keeps_host_keys;
-                a.stderr = Some(stderr);
+                a.own_lines = Some(own_lines);
                 if let Some(q) = a.questions.as_mut() {
                     q.register(pid, a.n, ctx.entry, &names);
                     a.registered = true;
@@ -748,10 +748,10 @@ fn on_question(a: &mut Attempt, ctx: &mut Ctx<'_>, q: Question, now: Instant) {
             key_type,
             fingerprint,
         } => {
-            // A non-matching SSHFP record gives the same question as no record; ssh's warning
-            // went to stderr before askpass started, and reading stderr now drains the pipe, so
-            // the warning is seen even when the stderr thread has not read it yet (D-SSH2-79).
-            if a.stderr
+            // A non-matching SSHFP record gives the same question as no record; ssh wrote its
+            // warning to its own lines before askpass started (D-SSH2-79). Only those are read:
+            // the master's stderr may hold a jump host's banner with the same lines (FR-BANNER).
+            if a.own_lines
                 .as_ref()
                 .is_some_and(|read| host_key_dns_mismatch(&read()))
             {
@@ -1086,7 +1086,7 @@ fn new_attempt(n: u64, sp: Spawned, new: NewAttempt) -> Attempt {
         registered: false,
         grants: new.grants,
         names: None,
-        stderr: None,
+        own_lines: None,
         granted: None,
         typed: None,
         given: new.given,

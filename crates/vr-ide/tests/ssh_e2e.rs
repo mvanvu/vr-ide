@@ -2049,6 +2049,212 @@ fn real_sshd_sshfp_mismatch_is_refused_without_a_dialog() {
     );
 }
 
+/// Makes the server a jump host: it forwards a client's stdio to a local port (`ssh -W`, as
+/// ProxyJump runs it) and sends the userauth banner read from `banner.txt` beside it (sshd reads
+/// the file at each login, its config words only at its start). sshd restarts itself on SIGHUP
+/// with the same arguments and writes its pid file again once it listens.
+fn sshd_as_jump_host(sshd: &RealSshd) {
+    let config = sshd.dir.join("sshd_config");
+    let mut text = fs::read_to_string(&config)
+        .unwrap()
+        .replace("AllowTcpForwarding no\n", "AllowTcpForwarding local\n");
+    text.push_str(&format!(
+        "Banner {}\n",
+        sshd.dir.join("banner.txt").display()
+    ));
+    fs::write(&config, text).unwrap();
+    let pid_file = sshd.dir.join("sshd.pid");
+    let _ = fs::remove_file(&pid_file);
+    let ok = std::process::Command::new("kill")
+        .args(["-HUP", &sshd.pid().to_string()])
+        .status()
+        .expect("kill")
+        .success();
+    assert!(ok, "SIGHUP sent to sshd");
+    assert!(
+        common::wait_for(common::T, || pid_file.exists()),
+        "sshd listens again: {}",
+        sshd.log()
+    );
+}
+
+/// FR-BANNER: the saved host is reached through a ProxyJump host (the same server under another
+/// name, its key known in the jump's own known_hosts) whose userauth banner the jump ssh prints
+/// on the master's stderr. A banner holding ssh's SSHFP line or its changed-key line still opens
+/// the first-connection dialog. With the same banner, ssh's own changed-key warning still blocks
+/// with the `ssh-keygen -R` hint, and ssh's own SSHFP mismatch (resolver stub, needs gcc) is still
+/// refused with its own reason.
+#[test]
+fn real_sshd_jump_banner_holding_ssh_s_warning_lines_still_asks() {
+    let test = "real_sshd_jump_banner_holding_ssh_s_warning_lines_still_asks";
+    let _one = serial();
+    let Some(built) = can_run(test, false, true) else {
+        return;
+    };
+    let keys = tempfile::Builder::new().prefix("e2k-").tempdir().unwrap();
+    let key = keys.path().canonicalize().unwrap().join("id_example");
+    common::keygen(&key, "");
+    let sshd = RealSshd::start(&SshdSetup {
+        password: None,
+        authorized: vec![key.with_extension("pub")],
+        identity: Some(key.clone()),
+    });
+    let banner = sshd.dir.join("banner.txt");
+    let update = "Update the SSHFP RR in DNS with the new host key to get rid of this message.";
+    let changed = "@    WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!     @";
+    fs::write(&banner, "Welcome to jump.example\n").unwrap();
+    sshd_as_jump_host(&sshd);
+    let d = sshd.dir.display();
+    let jump_known = sshd.dir.join("known_hosts_jump");
+    let host_key = fs::read_to_string(&sshd.host_pub).unwrap();
+    fs::write(&jump_known, format!("[127.0.0.1]:{} {host_key}", sshd.port)).unwrap();
+    let config = sshd.dir.join("ssh_config");
+    let rest = fs::read_to_string(&config).unwrap();
+    fs::write(
+        &config,
+        format!(
+            "Host jumpbox\n  HostName 127.0.0.1\n  Port {port}\n  LogLevel INFO\n  \
+             UserKnownHostsFile {d}/known_hosts_jump\nHost localhost\n  ProxyJump jumpbox\n{rest}",
+            port = sshd.port
+        ),
+    )
+    .unwrap();
+    let mut w = World::new(&sshd, built.as_ref());
+    let draft = Draft {
+        host: "localhost".into(),
+        ..entry_draft("srv-jump", sshd.port, AuthChoice::Default, None)
+    };
+    let id = w.saved(draft, None);
+    let fp = common::fingerprint(&sshd.host_pub);
+    let ended = |w: &World| !matches!(w.state(id), Some(ConnState::Busy(_)));
+    let again = |w: &World| match w.state(id) {
+        Some(ConnState::Failed { .. }) => SshAction::Retry,
+        _ => SshAction::Connect,
+    };
+
+    for line in [update, changed] {
+        fs::write(&banner, format!("Welcome to jump.example\n{line}\n")).unwrap();
+        let action = again(&w);
+        w.menu(action, id);
+        w.until("the host key question", |w| {
+            matches!(w.ask(), Some(SshAsk::HostKey { .. })) || ended(w)
+        });
+        let shown = w.message().unwrap_or_else(|| {
+            panic!(
+                "no dialog with {line:?} in the jump banner: {:?}; sshd log {}",
+                w.state(id),
+                sshd.log()
+            )
+        });
+        assert!(
+            shown.contains(&fp) && shown.contains("localhost"),
+            "{shown}"
+        );
+        let cancel = w.button("Cancel");
+        w.choose(cancel);
+        w.until("the connect ends", ended);
+        assert_eq!(
+            fs::read(&sshd.known_hosts).unwrap(),
+            b"",
+            "Cancel wrote nothing"
+        );
+        assert!(
+            common::wait_for(common::T, || masters_of(&w.state).is_empty()),
+            "the cancelled master ended"
+        );
+    }
+
+    // ssh's own changed-key warning after the same banner: blocking, with the hint, no dialog.
+    fs::write(
+        &banner,
+        format!("Welcome to jump.example\n{changed}\n{update}\n"),
+    )
+    .unwrap();
+    let other = sshd.dir.join("other_host_key");
+    common::keygen(&other, "");
+    let other_key = fs::read_to_string(other.with_extension("pub")).unwrap();
+    fs::write(
+        &sshd.known_hosts,
+        format!("[localhost]:{} {other_key}", sshd.port),
+    )
+    .unwrap();
+    let before = fs::read(&sshd.known_hosts).unwrap();
+    let action = again(&w);
+    w.menu(action, id);
+    w.until_with(
+        "the changed key",
+        |w| {
+            assert!(
+                w.ask().is_none(),
+                "a changed key never asks: {:?}",
+                w.message()
+            )
+        },
+        |w| {
+            matches!(
+                w.state(id),
+                Some(ConnState::Failed {
+                    fail: Fail::HostKeyChanged { .. },
+                    ..
+                })
+            )
+        },
+    );
+    assert_eq!(
+        fs::read(&sshd.known_hosts).unwrap(),
+        before,
+        "known_hosts untouched"
+    );
+    assert!(
+        common::wait_for(common::T, || masters_of(&w.state).is_empty()),
+        "no master left"
+    );
+
+    // ssh's own SSHFP mismatch after the same banner: refused with its own reason, no dialog.
+    if std::process::Command::new("gcc")
+        .arg("--version")
+        .output()
+        .is_err()
+    {
+        common::cannot_run(test, "gcc is not installed (SSHFP part)");
+        return;
+    }
+    fs::write(&sshd.known_hosts, "").unwrap();
+    let mut text = fs::read_to_string(&config).unwrap();
+    text.push_str("  VerifyHostKeyDNS yes\n");
+    fs::write(&config, text).unwrap();
+    ssh_with_sshfp(&sshd, Some(&"0".repeat(64)));
+    let action = again(&w);
+    w.menu(action, id);
+    w.until_with(
+        "the SSHFP mismatch",
+        |w| {
+            assert!(
+                w.ask().is_none(),
+                "a mismatch never asks: {:?}",
+                w.message()
+            )
+        },
+        |w| matches!(w.state(id), Some(ConnState::Failed { .. })),
+    );
+    match w.state(id) {
+        Some(ConnState::Failed {
+            fail: Fail::HostKeyDnsMismatch,
+            ..
+        }) => {}
+        other => panic!("not an SSHFP mismatch: {other:?}; sshd log {}", sshd.log()),
+    }
+    assert_eq!(
+        fs::read(&sshd.known_hosts).unwrap(),
+        b"",
+        "known_hosts untouched"
+    );
+    assert!(
+        common::wait_for(common::T, || masters_of(&w.state).is_empty()),
+        "no master left"
+    );
+}
+
 // --------------------------------------------------------------------------- SEC-S2-22
 
 /// The screen of a vr-term terminal, line by line.
