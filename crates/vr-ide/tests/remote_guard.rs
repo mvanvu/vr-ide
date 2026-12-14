@@ -64,7 +64,7 @@ use ratatui::backend::TestBackend;
 use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::Sender;
 use vr_core::place::{At, PlaceId};
-use vr_core::testutil::procfs::{Listing, cmdline, environ, settled_listing};
+use vr_core::testutil::procfs::{Listing, cmdline, environ, read_once, settled_listing};
 use vr_core::{Document, motion};
 use vr_fs::place::PlaceSave;
 use vr_ide::app::App;
@@ -554,15 +554,54 @@ fn program_name(line: &str) -> &str {
     name.strip_prefix('-').unwrap_or(name)
 }
 
-/// The child `pid` carries an askpass variable in its environment (read in one call,
-/// [`environ`]: a read in several calls across an exec stops short and can drop the variable).
+/// The child `pid` carries an askpass variable in its environment, read in one call
+/// ([`read_once`]: a read in several calls across an exec stops short and can drop the
+/// variable). An empty read proves nothing while the child lives: opened before an exec and
+/// read after it, or read while the new program is set up, the file reads empty. It is read
+/// again until it has text, the child has ended, or its `stat` has shown an environment that is
+/// set up and empty ([`set_up_empty`]) at every look for 10 ms: an exec shows that state for a
+/// moment too, while it copies the new environment in. It fails closed (counted as carrying
+/// one): a live child whose environment cannot be read (not dumpable), or one still read empty
+/// at the [`ANSWER`] bound.
 fn carries_askpass(pid: &str) -> bool {
-    let env = environ(pid);
+    const EMPTY_FOR: Duration = Duration::from_millis(10);
+    let until = Instant::now() + ANSWER;
+    let mut empty_since: Option<Instant> = None;
+    let env = loop {
+        let read = read_once(Path::new(&format!("/proc/{pid}/environ")));
+        match read {
+            Ok(env) if !env.is_empty() => break env,
+            _ if exited(pid) => return false,
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => return true,
+            _ if Instant::now() >= until => return true,
+            _ if set_up_empty(pid) => {
+                if empty_since.get_or_insert_with(Instant::now).elapsed() >= EMPTY_FOR {
+                    return false;
+                }
+            }
+            _ => empty_since = None,
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    };
     env.split(|b| *b == 0).any(|var| {
         ASKPASS_VARS
             .iter()
             .any(|v| var.starts_with(v.as_bytes()) && var.contains(&b'='))
     })
+}
+
+/// Process `pid`'s environment is set up and empty: `/proc/<pid>/stat` fields 50 and 51
+/// (`env_start`, `env_end`) are equal and not 0. They read 0 until an exec has set the new
+/// program up, once the process ends, and for a process this one may not inspect; and they are
+/// equal for a moment while an exec copies the new environment in (callers look again).
+fn set_up_empty(pid: &str) -> bool {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+    // Fields after the command name: the state (field 3) is the first.
+    let Some((_, rest)) = stat.rsplit_once(") ") else {
+        return false;
+    };
+    let f: Vec<&str> = rest.split_whitespace().collect();
+    matches!((f.get(47), f.get(48)), (Some(start), Some(end)) if *end != "0" && start == end)
 }
 
 /// The child `pid` is the askpass re-exec (SEC-S2-11): this binary by its own file, started with
@@ -5676,6 +5715,89 @@ fn remote_guard_askpass_image_reads_an_exec_in_one_step() {
         wrong.len(),
         &wrong[..wrong.len().min(5)]
     );
+}
+
+/// A child whose program before and after an exec both carry the askpass socket variable is
+/// found carrying it at every look across that exec ([`carries_askpass`]): an environment that
+/// reads empty because the read spans the exec, or lands while the new program is set up, is
+/// never taken for one without the variable.
+#[test]
+fn remote_guard_askpass_carry_check_reads_through_an_exec() {
+    use std::os::unix::fs::MetadataExt;
+    const ROUNDS: u64 = 300;
+    let _g = serial();
+    let find = |names: [&'static str; 2]| {
+        names
+            .into_iter()
+            .find(|p| Path::new(p).exists())
+            .expect("program")
+    };
+    let (sh, sleep) = (
+        find(["/bin/sh", "/usr/bin/sh"]),
+        find(["/bin/sleep", "/usr/bin/sleep"]),
+    );
+    let file = |p: &str| std::fs::metadata(p).map(|m| (m.dev(), m.ino())).ok();
+    let slept = file(sleep);
+    let mut wrong = Vec::new();
+    for round in 0..ROUNDS {
+        let mut kid = std::process::Command::new(sh)
+            .args(["-c", &format!("exec {sleep} 30")])
+            .env("VR_IDE_ASKPASS_SOCK", "/nonexistent/askpass.sock")
+            .spawn()
+            .unwrap();
+        let pid = kid.id().to_string();
+        let exe = format!("/proc/{pid}/exe");
+        let until = Instant::now() + ANSWER;
+        let mut missed = 0;
+        let execed = loop {
+            missed += usize::from(!carries_askpass(&pid));
+            if file(&exe) == slept {
+                break true;
+            }
+            if Instant::now() >= until {
+                break false;
+            }
+        };
+        let _ = kid.kill();
+        let _ = kid.wait();
+        if missed > 0 || !execed {
+            wrong.push(format!(
+                "round {round}: looks without the variable {missed}, exec'd {execed}"
+            ));
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} of {ROUNDS} rounds: {:?}",
+        wrong.len(),
+        &wrong[..wrong.len().min(5)]
+    );
+}
+
+/// A child started with an empty environment carries no askpass variable, and the check says
+/// so at once rather than reading it again until the bound ([`set_up_empty`]).
+#[test]
+fn remote_guard_askpass_carry_check_takes_an_empty_environment_as_none() {
+    let _g = serial();
+    let sleep = ["/bin/sleep", "/usr/bin/sleep"]
+        .into_iter()
+        .find(|p| Path::new(p).exists())
+        .expect("sleep");
+    let mut kid = std::process::Command::new(sleep)
+        .arg("30")
+        .env_clear()
+        .spawn()
+        .unwrap();
+    let pid = kid.id().to_string();
+    let t0 = Instant::now();
+    let carries = carries_askpass(&pid);
+    let took = t0.elapsed();
+    let env = environ(&pid);
+    let _ = kid.kill();
+    let _ = kid.wait();
+    assert!(env.is_empty(), "the child's environment: {env:?}");
+    assert!(!carries, "an empty environment carries no variable");
+    assert!(took < Duration::from_secs(1), "took {took:?}");
 }
 
 /// A child caught between fork and exec still shows this binary's command line and folder: the
