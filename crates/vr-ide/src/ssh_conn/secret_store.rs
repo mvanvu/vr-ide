@@ -145,6 +145,10 @@ pub enum GrantError {
         kind: SecretKind,
         delete_error: Option<StoreError>,
     },
+    /// The stored secret is bound to the entry as it is saved now, which is newer than the copy
+    /// asked for (the entry was edited since that copy was taken): it is not given out and is
+    /// kept (SEC-S2-9).
+    Newer { kind: SecretKind },
 }
 
 /// The stored secret of `entry`, if its binding digest matches the entry as it is. A mismatch
@@ -153,6 +157,35 @@ pub fn grant(
     store: &dyn SecretStore,
     entry: &SavedConnection,
     kind: SecretKind,
+) -> Result<Option<Secret>, GrantError> {
+    grant_unless(store, entry, kind, |_| false)
+}
+
+/// [`grant`] for a copy of the entry that may be older than the saved one (a running attempt's,
+/// a live connection's restarts): on a mismatch the entry is read again from the store in
+/// `state_dir`, and a secret bound to that saved entry is refused but kept
+/// ([`GrantError::Newer`]). Only a secret that matches neither is deleted; an unreadable store
+/// leaves [`grant`]'s rule.
+pub fn grant_current(
+    store: &dyn SecretStore,
+    entry: &SavedConnection,
+    kind: SecretKind,
+    state_dir: Option<&std::path::Path>,
+) -> Result<Option<Secret>, GrantError> {
+    grant_unless(store, entry, kind, |found| {
+        let saved = state_dir.and_then(|dir| super::store::Store::new(dir).load().ok());
+        let now = saved.as_ref().and_then(|l| l.get(&entry.id));
+        now.and_then(|e| e.conn.as_ref().ok())
+            .is_some_and(|c| binding(c, kind) == *found)
+    })
+}
+
+/// [`grant`], where `newer` says whether a mismatched digest is that of a newer saved entry.
+fn grant_unless(
+    store: &dyn SecretStore,
+    entry: &SavedConnection,
+    kind: SecretKind,
+    newer: impl FnOnce(&[u8; 32]) -> bool,
 ) -> Result<Option<Secret>, GrantError> {
     let Some(stored) = store.get(&entry.id, kind).map_err(GrantError::Store)? else {
         return Ok(None);
@@ -165,6 +198,9 @@ pub fn grant(
         return Ok(Some(secret));
     }
     drop(secret);
+    if newer(&found) {
+        return Err(GrantError::Newer { kind });
+    }
     Err(GrantError::Mismatch {
         kind,
         delete_error: store.delete(&entry.id, kind).err(),
@@ -986,6 +1022,8 @@ pub enum MemOp {
 pub struct MemoryStore {
     kind: StoreKind,
     state: std::sync::Mutex<MemState>,
+    /// Every `get` waits here after it is recorded (see [`MemoryStore::hold_gets`]).
+    gets: std::sync::Mutex<()>,
 }
 
 #[cfg(test)]
@@ -1002,6 +1040,7 @@ impl MemoryStore {
         MemoryStore {
             kind,
             state: Default::default(),
+            gets: Default::default(),
         }
     }
 
@@ -1012,6 +1051,12 @@ impl MemoryStore {
             Some(err) => state.fail.insert(op, err),
             None => state.fail.remove(&op),
         };
+    }
+
+    /// Holds every `get` after it is recorded until the guard drops, as a keyring waits on its
+    /// unlock prompt.
+    pub fn hold_gets(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.gets.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Every call so far, in order.
@@ -1061,7 +1106,9 @@ impl SecretStore for MemoryStore {
     }
 
     fn get(&self, id: &ConnId, kind: SecretKind) -> Result<Option<StoredSecret>, StoreError> {
-        self.begin(MemOp::Get, id, kind)?;
+        let begun = self.begin(MemOp::Get, id, kind);
+        drop(self.hold_gets());
+        begun?;
         Ok(self.lock().values.get(&(*id, kind)).map(|v| decode(v)))
     }
 
