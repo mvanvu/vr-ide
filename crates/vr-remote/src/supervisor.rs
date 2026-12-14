@@ -373,6 +373,7 @@ fn judge(e: ConnectError) -> Next {
         | ConnectError::BadInstallDir
         | ConnectError::NoSsh
         | ConnectError::LocalDir { .. }
+        | ConnectError::ControlPathTooLong { .. }
         | ConnectError::Unsupported { .. }
         | ConnectError::NoExec { .. }
         | ConnectError::BadDir { .. }

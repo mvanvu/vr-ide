@@ -341,6 +341,11 @@ pub fn error_text(lang: Lang, e: &ConnectError) -> String {
         E::Cancelled => t(lang, "rconnect.err_cancelled").into(),
         E::BadInstallDir => t(lang, "rconnect.bad_install_dir").into(),
         E::NoSsh => t(lang, "rconnect.err_no_ssh").into(),
+        E::ControlPathTooLong { dir } => tf(
+            lang,
+            "rconnect.err_control_path_too_long",
+            &[("dir", &dir.display())],
+        ),
         E::LocalDir { dir, why } => tf(
             lang,
             "rconnect.err_local_dir",
