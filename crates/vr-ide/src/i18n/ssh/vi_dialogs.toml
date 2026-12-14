@@ -15,6 +15,7 @@ hkc_body = "Khóa của máy chủ {host} khác khóa đã lưu trong ~/.ssh/kno
 hkc_fix = "Nếu bạn biết vì sao khóa đổi, hãy xóa khóa cũ trong cửa sổ dòng lệnh rồi kết nối lại:"
 hkc_copy = "Chép lệnh"
 hkc_notice = "{name}: khóa của {host} đã đổi; chưa kết nối (xem Chi tiết trong menu của nó ở thanh khám phá)"
+hk_dns_body = "Khóa mà máy chủ {host} gửi không khớp bản ghi SSHFP công bố cho nó trong DNS. Có thể có người đang chặn kết nối, hoặc bản ghi đã cũ. vr-ide không kết nối. Hãy kiểm tra dấu vân tay của khóa với quản trị viên máy chủ qua một kênh khác; nếu khóa của máy chủ thật sự đã đổi, hãy cập nhật bản ghi SSHFP trong DNS rồi kết nối lại."
 ssh_said = "ssh báo: {text}"
 details_title = "{name}: {reason}"
 old_body = "vr-ide cần OpenSSH 8.4 trở lên cho các kết nối đã lưu; máy này có {version}."

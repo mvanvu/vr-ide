@@ -566,6 +566,7 @@ pub fn show_details_with(
                         .unwrap_or_else(|| app.t("ssh_conn.old_unknown").to_string());
                     app.tf("ssh_conn.old_body", &[("version", &v)])
                 }
+                Fail::HostKeyDnsMismatch => app.tf("ssh_conn.hk_dns_body", &[("host", &host)]),
                 Fail::NeedsInput { jump: true } => app.t("ssh_conn.jump_body").to_string(),
                 Fail::NeedsInput { jump: false } => app.tf(
                     "ssh_conn.input_body",

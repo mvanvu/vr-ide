@@ -16,12 +16,12 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use vr_remote::error::Step;
-use vr_remote::ssh::master::{MasterAuth, MasterExit};
+use vr_remote::ssh::master::{MasterAuth, MasterExit, host_key_dns_mismatch};
 
 use super::askpass::{Decision, GHost, Grants, PromptClass, Refusal};
 use super::attempt::{
     self, Backend, Ended, IdLock, Job, MasterBackend, MasterHandle, Msg, Question, Questions,
-    Reached, Reply,
+    Reached, Reply, StderrNow,
 };
 use super::connector::{Connectors, HeldCopy, Masters, Restarter, SshConnectors};
 use super::model::{
@@ -285,6 +285,8 @@ struct Attempt {
     grants: Grants,
     /// ssh's own names for the target, once the master read its config.
     names: Option<GHost>,
+    /// Reads the master's stderr so far, once it runs.
+    stderr: Option<StderrNow>,
     /// The secret given to this attempt's master (at most one).
     granted: Option<SecretKind>,
     /// A copy of the secret the user typed, stored once the login succeeds.
@@ -595,8 +597,10 @@ fn step(a: &mut Attempt, ctx: &mut Ctx<'_>, now: Instant) -> Option<Done> {
                 pid,
                 keeps_host_keys,
                 names,
+                stderr,
             }) => {
                 a.keeps_host_keys = keeps_host_keys;
+                a.stderr = Some(stderr);
                 if let Some(q) = a.questions.as_mut() {
                     q.register(pid, a.n, ctx.entry, &names);
                     a.registered = true;
@@ -744,6 +748,17 @@ fn on_question(a: &mut Attempt, ctx: &mut Ctx<'_>, q: Question, now: Instant) {
             key_type,
             fingerprint,
         } => {
+            // A non-matching SSHFP record gives the same question as no record; ssh's warning
+            // went to stderr before askpass started, and reading stderr now drains the pipe, so
+            // the warning is seen even when the stderr thread has not read it yet (D-SSH2-79).
+            if a.stderr
+                .as_ref()
+                .is_some_and(|read| host_key_dns_mismatch(&read()))
+            {
+                let _ = q.reply.refuse();
+                a.set_verdict(Fail::HostKeyDnsMismatch, None);
+                return;
+            }
             a.host_key = Some((q.reply, now));
             ctx.busy(Busy::HostKey);
             ctx.events.push(ConnEvent::AskHostKey {
@@ -931,7 +946,7 @@ fn outcome(
         (None, _) => Rejected::Key,
     };
     let (mut fail, mut details) = attempt::fail_of(lang, ended, entry, rejected, a.names.as_ref());
-    let blocking = matches!(fail, Fail::HostKeyChanged { .. });
+    let blocking = matches!(fail, Fail::HostKeyChanged { .. } | Fail::HostKeyDnsMismatch);
     if exit.is_some()
         && !blocking
         && let Some((f, d)) = a.verdict.take()
@@ -1071,6 +1086,7 @@ fn new_attempt(n: u64, sp: Spawned, new: NewAttempt) -> Attempt {
         registered: false,
         grants: new.grants,
         names: None,
+        stderr: None,
         granted: None,
         typed: None,
         given: new.given,

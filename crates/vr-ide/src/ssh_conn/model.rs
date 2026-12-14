@@ -251,6 +251,9 @@ pub enum Fail {
     HostKeyChanged {
         hint: String,
     },
+    /// The host's SSHFP record in DNS does not match the key it sent (ssh's own warning):
+    /// blocking, with no known_hosts line to remove.
+    HostKeyDnsMismatch,
     HostKeyCheckFailed,
     KeyringLocked,
     SecretMismatch(SecretKind),

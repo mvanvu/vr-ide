@@ -92,9 +92,10 @@ pub fn plan(state: &ConnState) -> Plan {
             }
             Fail::Rejected(_) => p(Some(Edit), Edit, Retry, true),
             Fail::HostKeyUnknown => p(Some(Connect), Connect, Connect, true),
-            Fail::HostKeyChanged { .. } | Fail::SshTooOld { .. } | Fail::NeedsInput { .. } => {
-                p(Some(Details), Details, Connect, true)
-            }
+            Fail::HostKeyChanged { .. }
+            | Fail::HostKeyDnsMismatch
+            | Fail::SshTooOld { .. }
+            | Fail::NeedsInput { .. } => p(Some(Details), Details, Connect, true),
             Fail::SecretMismatch(_) => p(Some(Edit), Edit, Connect, true),
             Fail::InvalidEntry => Plan {
                 first_enabled: false,
@@ -198,6 +199,14 @@ pub fn status_forms(lang: Lang, state: &ConnState) -> Vec<Vec<Piece>> {
                     &[Details],
                 ),
                 only(i18n::t(lang, "ssh_conn.row_host_key_changed_short")),
+            ],
+            Fail::HostKeyDnsMismatch => vec![
+                with(
+                    lang,
+                    i18n::t(lang, "ssh_conn.row_hk_dns_mismatch"),
+                    &[Details],
+                ),
+                only(i18n::t(lang, "ssh_conn.row_hk_dns_mismatch_short")),
             ],
             Fail::KeyringLocked => {
                 let w = i18n::t(lang, "ssh_conn.row_keyring_locked");

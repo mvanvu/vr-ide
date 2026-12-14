@@ -121,7 +121,7 @@ impl Answers {
 impl Restarter {
     /// One restart (see the module text). Masters that are gone are let go first; the new one
     /// joins [`Masters`] once its login succeeded. A refusal decided by the answers wins over
-    /// how the master ended.
+    /// how the master ended, except an end read as an SSHFP mismatch.
     pub fn restart(&mut self, stop: &Stop) -> Result<(), FailReason> {
         lock(&self.masters).retain(|m| !m.exited());
         if stop.is_set() {
@@ -169,6 +169,9 @@ impl Restarter {
                 Ok(())
             }
             Err(e @ FailReason::Connect(ConnectError::Cancelled)) => Err(e),
+            // ssh's own SSHFP line before its refusal is the reason; the answers only refused
+            // the host key question, as every restart does.
+            Err(e @ FailReason::Login(LoginStop::HostKeyDnsMismatch)) => Err(e),
             Err(e) => match lock(&answers.verdict).take() {
                 Some(stop) => Err(FailReason::Login(stop)),
                 None => Err(e),

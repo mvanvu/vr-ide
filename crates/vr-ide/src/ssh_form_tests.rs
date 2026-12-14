@@ -756,6 +756,7 @@ fn every_failure_has_a_fixed_text() {
             hint: "ssh-keygen -R host.example".into(),
         },
         Fail::HostKeyCheckFailed,
+        Fail::HostKeyDnsMismatch,
         Fail::KeyringLocked,
         Fail::SecretMismatch(SecretKind::Password),
         Fail::InvalidEntry,

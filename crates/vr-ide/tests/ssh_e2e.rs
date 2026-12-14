@@ -1828,6 +1828,176 @@ fn real_sshd_unknown_host_key_asks_with_verify_host_key_dns() {
     );
 }
 
+/// Test-only resolver stub, preloaded into the test's own ssh: answers the SSHFP query (type 44)
+/// for any name with one Ed25519 SHA256 record whose digest is the hex in `SHIM_SSHFP`; any
+/// other query, or no `SHIM_SSHFP`, is "not found". No query leaves the machine.
+const SSHFP_SHIM: &str = r#"
+#include <stdlib.h>
+#include <string.h>
+#include <netdb.h>
+
+static int hexval(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    return -1;
+}
+
+int res_query(const char *dname, int class, int type, unsigned char *answer, int anslen) {
+    const char *hex = getenv("SHIM_SSHFP");
+    unsigned char *p = answer;
+    if (type != 44 || hex == NULL || strlen(hex) != 64 || anslen < 512 || strlen(dname) > 200) {
+        h_errno = HOST_NOT_FOUND;
+        return -1;
+    }
+    memset(answer, 0, 12);
+    p[2] = 0x81; p[3] = 0x80; p[5] = 1; p[7] = 1;
+    p += 12;
+    const char *s = dname;
+    while (*s) {
+        const char *dot = strchr(s, '.');
+        size_t n = dot ? (size_t)(dot - s) : strlen(s);
+        *p++ = (unsigned char)n; memcpy(p, s, n); p += n;
+        s += n; if (*s == '.') s++;
+    }
+    *p++ = 0;
+    *p++ = 0; *p++ = 44; *p++ = 0; *p++ = (unsigned char)class;
+    *p++ = 0xc0; *p++ = 12;
+    *p++ = 0; *p++ = 44; *p++ = 0; *p++ = (unsigned char)class;
+    *p++ = 0; *p++ = 0; *p++ = 1; *p++ = 44;
+    *p++ = 0; *p++ = 34;
+    *p++ = 4; *p++ = 2;
+    for (int i = 0; i < 32; i++)
+        *p++ = (unsigned char)(hexval(hex[2 * i]) << 4 | hexval(hex[2 * i + 1]));
+    return (int)(p - answer);
+}
+"#;
+
+/// Makes the server's `bin/ssh` wrapper preload [`SSHFP_SHIM`], with `sshfp` as the record's
+/// digest (`None`: no record).
+fn ssh_with_sshfp(sshd: &RealSshd, sshfp: Option<&str>) {
+    let so = sshd.dir.join("sshfp_shim.so");
+    if !so.exists() {
+        let src = sshd.dir.join("sshfp_shim.c");
+        fs::write(&src, SSHFP_SHIM).unwrap();
+        let ok = std::process::Command::new("gcc")
+            .args(["-shared", "-fPIC", "-O1", "-o"])
+            .arg(&so)
+            .arg(&src)
+            .status()
+            .expect("gcc")
+            .success();
+        assert!(ok, "gcc builds the SSHFP shim");
+    }
+    let wrapper = sshd.dir.join("ssh-wrapper");
+    let text = fs::read_to_string(&wrapper).unwrap();
+    let exec = text.lines().find(|l| l.starts_with("exec ")).unwrap();
+    let record = sshfp.map_or(String::new(), |hex| {
+        format!("SHIM_SSHFP={hex}\nexport SHIM_SSHFP\n")
+    });
+    fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\nLD_PRELOAD='{}'\nexport LD_PRELOAD\n{record}{exec}\n",
+            so.display()
+        ),
+    )
+    .unwrap();
+}
+
+/// D-SSH2-79 with `VerifyHostKeyDNS yes` and a host name ssh looks up: an SSHFP record that does
+/// not match the server's key → no dialog, the row shows its own blocking reason, known_hosts
+/// untouched, no master left. Then with no SSHFP record the same question opens the dialog
+/// (AC-4).
+#[test]
+fn real_sshd_sshfp_mismatch_is_refused_without_a_dialog() {
+    let test = "real_sshd_sshfp_mismatch_is_refused_without_a_dialog";
+    let _one = serial();
+    let Some(built) = can_run(test, false, true) else {
+        return;
+    };
+    if std::process::Command::new("gcc")
+        .arg("--version")
+        .output()
+        .is_err()
+    {
+        common::cannot_run(test, "gcc is not installed");
+        return;
+    }
+    let keys = tempfile::Builder::new().prefix("e2k-").tempdir().unwrap();
+    let key = keys.path().canonicalize().unwrap().join("id_example");
+    common::keygen(&key, "");
+    let sshd = RealSshd::start(&SshdSetup {
+        password: None,
+        authorized: vec![key.with_extension("pub")],
+        identity: Some(key.clone()),
+    });
+    let config = sshd.dir.join("ssh_config");
+    let mut text = fs::read_to_string(&config).unwrap();
+    text.push_str("  VerifyHostKeyDNS yes\n");
+    fs::write(&config, text).unwrap();
+    ssh_with_sshfp(&sshd, Some(&"0".repeat(64)));
+    let mut w = World::new(&sshd, built.as_ref());
+    let draft = Draft {
+        host: "localhost".into(),
+        ..entry_draft("srv-sshfp", sshd.port, AuthChoice::Default, None)
+    };
+    let id = w.saved(draft, None);
+
+    w.menu(SshAction::Connect, id);
+    w.until_with(
+        "the SSHFP mismatch",
+        |w| {
+            assert!(
+                w.ask().is_none(),
+                "a mismatch never asks: {:?}",
+                w.message()
+            )
+        },
+        |w| matches!(w.state(id), Some(ConnState::Failed { .. })),
+    );
+    match w.state(id) {
+        Some(ConnState::Failed {
+            fail: Fail::HostKeyDnsMismatch,
+            ..
+        }) => {}
+        other => panic!("not an SSHFP mismatch: {other:?}; sshd log {}", sshd.log()),
+    }
+    assert_eq!(
+        fs::read(&sshd.known_hosts).unwrap(),
+        b"",
+        "known_hosts untouched"
+    );
+    assert!(
+        common::wait_for(common::T, || masters_of(&w.state).is_empty()),
+        "no master left"
+    );
+
+    ssh_with_sshfp(&sshd, None);
+    w.menu(SshAction::Connect, id);
+    w.until("the host key question", |w| {
+        matches!(w.ask(), Some(SshAsk::HostKey { .. }))
+    });
+    let shown = w.message().unwrap();
+    assert!(
+        shown.contains(&common::fingerprint(&sshd.host_pub)) && shown.contains("localhost"),
+        "{shown}"
+    );
+    let cancel = w.button("Cancel");
+    w.choose(cancel);
+    w.until("the connect ends", |w| {
+        !matches!(w.state(id), Some(ConnState::Busy(_)))
+    });
+    assert_eq!(
+        fs::read(&sshd.known_hosts).unwrap(),
+        b"",
+        "Cancel wrote nothing"
+    );
+    assert!(
+        common::wait_for(common::T, || masters_of(&w.state).is_empty()),
+        "no master left"
+    );
+}
+
 // --------------------------------------------------------------------------- SEC-S2-22
 
 /// The screen of a vr-term terminal, line by line.

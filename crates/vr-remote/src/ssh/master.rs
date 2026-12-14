@@ -465,6 +465,10 @@ pub enum MasterExit {
     /// ssh's `REMOTE HOST IDENTIFICATION HAS CHANGED` warning, then its refusal: blocking, there
     /// is no way to accept it.
     HostKeyChanged,
+    /// `Host key verification failed.` after ssh's line that the host's SSHFP record in DNS does
+    /// not match the key it sent (`VerifyHostKeyDNS`): blocking, like a changed key, but no
+    /// known_hosts line is involved.
+    HostKeyDnsMismatch,
     /// `Host key verification failed.` without the changed-key warning: an unknown key was
     /// refused (the askpass answer was no, or `StrictHostKeyChecking=yes`).
     HostKeyFailed,
@@ -485,6 +489,22 @@ pub enum MasterExit {
 const CHANGED_KEY_LINE: &str = "@    WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!";
 /// ssh's own line when it refuses a host key.
 const HOST_KEY_FAILED_LINE: &str = "Host key verification failed.";
+/// ssh's own last line of its changed-key warning when the host's SSHFP record in DNS does not
+/// match the key the host sent.
+const SSHFP_UPDATE_LINE: &str =
+    "Update the SSHFP RR in DNS with the new host key to get rid of this message.";
+
+/// Whether ssh's stderr, read when its unknown-host-key question arrives, holds ssh's warning
+/// that the host's SSHFP record in DNS does not match the key: a whole line equal to ssh's
+/// SSHFP line, or one starting with its changed-key line. ssh prints that warning only to
+/// stderr, before it starts askpass, and the question itself is the same as with no SSHFP
+/// record at all. A match only ever refuses, so no line is skipped as possibly the server's.
+pub fn host_key_dns_mismatch(stderr: &[u8]) -> bool {
+    String::from_utf8_lossy(stderr)
+        .lines()
+        .map(|l| l.trim_end_matches('\r'))
+        .any(|l| l == SSHFP_UPDATE_LINE || l.starts_with(CHANGED_KEY_LINE))
+}
 /// Words with which ssh introduces text the server chose: a disconnect reason, the server's
 /// method list, its algorithm offer. That text may hold newlines, so a line holding one of these
 /// and every line after it may be the server's.
@@ -499,7 +519,8 @@ const SERVER_TEXT: [&str; 4] = [
 ///
 /// The host key classes (SEC-S2-18) are read only from ssh's own lines: those before the first
 /// line that holds [`SERVER_TEXT`], and none at all from a tail cut at its start (it may have
-/// lost that line). `HostKeyChanged` needs ssh's warning line followed by its refusal line. A
+/// lost that line). `HostKeyChanged` needs ssh's warning line followed by its refusal line,
+/// `HostKeyDnsMismatch` ssh's SSHFP line followed by its refusal line. A
 /// refused login may still be read from server text: a wrong match there only stops automation.
 pub fn classify_exit(code: Option<i32>, tail: &[u8]) -> MasterExit {
     if code != Some(255) {
@@ -520,7 +541,9 @@ pub fn classify_exit(code: Option<i32>, tail: &[u8]) -> MasterExit {
     let refused = own.iter().position(|l| *l == HOST_KEY_FAILED_LINE);
     if let Some(at) = refused {
         let before = own.get(..at).unwrap_or_default();
-        if before.iter().any(|l| l.starts_with(CHANGED_KEY_LINE)) {
+        if before.contains(&SSHFP_UPDATE_LINE) {
+            MasterExit::HostKeyDnsMismatch
+        } else if before.iter().any(|l| l.starts_with(CHANGED_KEY_LINE)) {
             MasterExit::HostKeyChanged
         } else {
             MasterExit::HostKeyFailed
@@ -785,6 +808,12 @@ impl Master {
     /// master is gone.
     pub fn stderr_tail(&self) -> Vec<u8> {
         self.proc.stderr_tail()
+    }
+
+    /// Reads what the master wrote to stderr so far while it runs, for [`host_key_dns_mismatch`]
+    /// when its host key question arrives; never logged.
+    pub fn stderr_now(&self) -> process::StderrNow {
+        self.proc.stderr_now()
     }
 }
 
