@@ -1126,6 +1126,105 @@ fn the_fingerprint_is_sha256_with_exactly_43_characters() {
     );
 }
 
+/// ssh's fingerprint line as OpenSSH 10.x prints it: `"%s key fingerprint is: %s"`, a colon
+/// after `is` and no final period (9.x: `"%s key fingerprint is %s."`).
+fn fp_line_10() -> String {
+    format!("ED25519 key fingerprint is: {FP}")
+}
+
+#[test]
+fn the_openssh_10_host_key_question_is_recognized() {
+    let e = entry_with(AuthKind::Password, 2222);
+    let g = g_host_with(None, 2222);
+    // The OpenSSH 10.2p1 question byte for byte as ssh hands it to askpass (argv[1],
+    // SSH_ASKPASS_PROMPT unset), host and address replaced by placeholders.
+    let captured = format!(
+        "The authenticity of host '[h]:2222 ([192.0.2.10]:2222)' can't be established.\n\
+         ED25519 key fingerprint is: {FP}\n\
+         This key is not known by any other names.\n\
+         Are you sure you want to continue connecting (yes/no/[fingerprint])? "
+    );
+    assert_eq!(classify(&captured, &e, &g), host_key_class());
+    // The OpenSSH 9.6p1 question for the same host still matches.
+    assert_eq!(
+        classify(
+            &host_key_prompt("[h]:2222", &fp_line(), &[NOT_KNOWN]),
+            &e,
+            &g
+        ),
+        host_key_class()
+    );
+    // The other optional lines keep their 9.x rules around the 10.x fingerprint line.
+    let names = [
+        "This host key is known by the following other names/addresses:",
+        "    ~/.ssh/known_hosts:1: myalias",
+    ];
+    let dns = ["Matching host key fingerprint found in DNS.", NOT_KNOWN];
+    for middle in [&[NOT_KNOWN][..], &names[..], &dns[..], &[][..]] {
+        assert_eq!(
+            classify(&host_key_prompt("[h]:2222", &fp_line_10(), middle), &e, &g),
+            host_key_class(),
+            "{middle:?}"
+        );
+    }
+    let sk = format!("ECDSA-SK key fingerprint is: {FP}");
+    assert_eq!(
+        classify(&host_key_prompt("[h]:2222", &sk, &[NOT_KNOWN]), &e, &g),
+        PromptClass::HostKey {
+            key_type: String::from("ECDSA-SK"),
+            fingerprint: String::from(FP),
+        }
+    );
+    // A server's keyboard-interactive prompt reaches askpass behind ssh's `(<user>@<host>) `
+    // prefix, so the same text from a server is never the host key question.
+    assert_eq!(
+        classify(&format!("(u@h) {captured}"), &e, &g),
+        PromptClass::Other
+    );
+    // Another host's 10.x question is not this entry's.
+    let other = captured.replace("'[h]:2222 ", "'[h2]:2222 ");
+    assert_eq!(classify(&other, &e, &g), PromptClass::Other);
+}
+
+#[test]
+fn the_openssh_10_fingerprint_line_is_exact() {
+    let e = entry();
+    let g = g_host();
+    let body = FP.strip_prefix("SHA256:").unwrap();
+    for line in [
+        // The two forms mixed: colon and period, or neither.
+        format!("ED25519 key fingerprint is: {FP}."),
+        format!("ED25519 key fingerprint is {FP}"),
+        format!("ED25519 key fingerprint is:{FP}"),
+        format!("ED25519 key fingerprint is:  {FP}"),
+        format!("ED25519 key fingerprint is : {FP}"),
+        format!("ED25519 key fingerprint is:: {FP}"),
+        format!("ED25519 key fingerprint is: {FP} "),
+        format!("ED25519 key fingerprint is: {FP}A"),
+        format!("ED25519 key fingerprint is: SHA256:{}", &body[1..]),
+        format!("ED25519 key fingerprint is: SHA256:{}=", &body[1..]),
+        format!("ED25519 key fingerprint is: sha256:{body}"),
+        String::from(
+            "ED25519 key fingerprint is: MD5:8e:63:9f:2a:00:11:22:33:44:55:66:77:88:99:aa:bb",
+        ),
+        format!("ed25519 key fingerprint is: {FP}"),
+        format!(" ED25519 key fingerprint is: {FP}"),
+        format!("{} key fingerprint is: {FP}", "A".repeat(33)),
+        format!("key fingerprint is: {FP}"),
+        format!("ED25519 key fingerprint is: {FP} ({FP})"),
+    ] {
+        assert_eq!(
+            classify(&host_key_prompt("h", &line, &[NOT_KNOWN]), &e, &g),
+            PromptClass::Other,
+            "{line:?}"
+        );
+    }
+    assert_eq!(
+        classify(&host_key_prompt("h", &fp_line_10(), &[NOT_KNOWN]), &e, &g),
+        host_key_class()
+    );
+}
+
 #[test]
 fn the_host_key_prompt_must_name_the_entrys_host() {
     let fp = fp_line();
