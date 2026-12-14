@@ -110,6 +110,8 @@ pub enum LoginStop {
     HostKeyUnknown,
     /// ssh found another host key than the one it knows.
     HostKeyChanged,
+    /// ssh found that the host's SSHFP record in DNS does not match the key it sent.
+    HostKeyDnsMismatch,
     /// The secret store is locked.
     KeyringLocked,
     /// A question only the user can answer (a secret that is not stored, another prompt).

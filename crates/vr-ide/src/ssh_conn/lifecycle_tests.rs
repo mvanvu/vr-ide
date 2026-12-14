@@ -1042,6 +1042,34 @@ fn a_restart_refuses_a_host_key_question_and_stops_for_the_user() {
     crate::remote::wait_closed(&mut w.app);
 }
 
+/// D-SSH2-79: a restart refuses the host key question as always; when ssh's own lines then say
+/// the SSHFP record does not match, that reason is the stop, not "host key unknown".
+#[test]
+fn a_restart_ended_by_an_sshfp_mismatch_stops_with_that_reason() {
+    let mut w = World::one(AuthKind::Default);
+    w.up(A);
+    w.rig
+        .prompts
+        .lock()
+        .unwrap()
+        .push_back(PromptClass::HostKey {
+            key_type: "ED25519".into(),
+            fingerprint: "SHA256:x".into(),
+        });
+    let exit = FailReason::Login(LoginStop::HostKeyDnsMismatch);
+    w.rig.outcomes.lock().unwrap().push_back(Err(exit.clone()));
+    assert_eq!(restart(&w.rig, &Stop::default()), Err(exit));
+    assert!(lines(&w.rig.log).contains(&"refuse:101".to_string()));
+    w.tick();
+    assert!(
+        !w.events
+            .iter()
+            .any(|e| matches!(e, ConnEvent::AskHostKey { .. }))
+    );
+    disconnect(&mut w.app, A);
+    crate::remote::wait_closed(&mut w.app);
+}
+
 #[test]
 fn a_restart_without_a_secret_needs_the_user_whatever_ssh_said() {
     let mut w = World::one(AuthKind::Password);
@@ -1296,6 +1324,13 @@ fn link_states_map_to_connection_states() {
                 LoginStop::HostKeyUnknown,
             ))),
             failed(Fail::HostKeyUnknown),
+            true,
+        ),
+        (
+            Some(LinkState::Failed(FailReason::Login(
+                LoginStop::HostKeyDnsMismatch,
+            ))),
+            failed(Fail::HostKeyDnsMismatch),
             true,
         ),
         (

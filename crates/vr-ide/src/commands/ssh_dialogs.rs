@@ -180,6 +180,7 @@ pub enum Note {
     HostKeyTimeout,
     HostKeyUnknown,
     HostKeyChanged,
+    HostKeyDnsMismatch,
     Rejected(Rejected),
     KeyringLocked,
     Mismatch(SecretKind),
@@ -566,6 +567,7 @@ pub fn show_details_with(
                         .unwrap_or_else(|| app.t("ssh_conn.old_unknown").to_string());
                     app.tf("ssh_conn.old_body", &[("version", &v)])
                 }
+                Fail::HostKeyDnsMismatch => app.tf("ssh_conn.hk_dns_body", &[("host", &host)]),
                 Fail::NeedsInput { jump: true } => app.t("ssh_conn.jump_body").to_string(),
                 Fail::NeedsInput { jump: false } => app.tf(
                     "ssh_conn.input_body",
@@ -1033,6 +1035,10 @@ pub fn note_text(lang: Lang, note: &Note, conn: &SavedConnection) -> (NoticeLeve
         Note::HostKeyChanged => (
             NoticeLevel::Warning,
             i18n::tf(lang, "ssh_conn.hkc_notice", &nh),
+        ),
+        Note::HostKeyDnsMismatch => (
+            NoticeLevel::Warning,
+            i18n::tf(lang, "ssh_conn.hkd_notice", &nh),
         ),
         Note::Rejected(r) => {
             let reason = super::ssh_form::fail_text(lang, &Fail::Rejected(*r));

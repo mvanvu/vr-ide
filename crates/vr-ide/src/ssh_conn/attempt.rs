@@ -130,6 +130,10 @@ impl Questions for AskpassQuestions {
     }
 }
 
+/// Reads what a running master wrote to stderr so far, up to the call
+/// ([`vr_remote::ssh::process::StderrNow`]).
+pub type StderrNow = Arc<dyn Fn() -> Vec<u8> + Send + Sync>;
+
 /// A started headless master.
 pub trait MasterHandle: Send {
     fn pid(&self) -> i32;
@@ -149,6 +153,11 @@ pub trait MasterHandle: Send {
     fn exited(&self) -> bool;
     /// The master's last stderr bytes; call once it is gone.
     fn stderr_tail(&self) -> Vec<u8>;
+    /// Reads the master's stderr so far while it runs. The default reads nothing; only test
+    /// fakes keep it.
+    fn stderr_now(&self) -> StderrNow {
+        Arc::new(Vec::new)
+    }
     /// Ends the master in order and removes its socket folder.
     fn end(self: Box<Self>, link: &Link);
 }
@@ -184,6 +193,11 @@ impl MasterHandle for Master {
 
     fn stderr_tail(&self) -> Vec<u8> {
         Master::stderr_tail(self)
+    }
+
+    fn stderr_now(&self) -> StderrNow {
+        let now = Master::stderr_now(self);
+        Arc::new(move || now.read())
     }
 
     fn end(self: Box<Self>, link: &Link) {
@@ -347,11 +361,13 @@ pub enum Msg {
     },
     /// The askpass server listens; it is the registry's from now on.
     Questions(Box<dyn Questions>),
-    /// The master runs; `names` are ssh's own names for the target from its config read.
+    /// The master runs; `names` are ssh's own names for the target from its config read;
+    /// `stderr` reads what it wrote to stderr so far.
     Spawned {
         pid: i32,
         keeps_host_keys: bool,
         names: GHost,
+        stderr: StderrNow,
     },
     /// The login succeeded.
     Up,
@@ -446,6 +462,7 @@ pub fn run(
         pid: master.pid(),
         keeps_host_keys: master.keeps_host_keys(),
         names,
+        stderr: master.stderr_now(),
     });
     if let Err(exit) = master.wait_up(&link, UP_DEADLINE, cancel) {
         // A stop makes wait_up give up with `Other(None)`: read the flag before the result.
@@ -704,6 +721,7 @@ pub fn fail_of(
                     },
                     d,
                 ),
+                MasterExit::HostKeyDnsMismatch => (Fail::HostKeyDnsMismatch, d),
                 MasterExit::HostKeyFailed => (Fail::HostKeyUnknown, d),
                 MasterExit::AuthFailed => (Fail::Rejected(rejected), d),
                 MasterExit::Refused | MasterExit::Timeout | MasterExit::Other(_) => {

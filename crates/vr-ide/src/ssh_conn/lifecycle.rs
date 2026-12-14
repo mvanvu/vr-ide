@@ -434,6 +434,7 @@ fn login_fail(entry: &SavedConnection, stop: LoginStop) -> Fail {
         LoginStop::HostKeyChanged => Fail::HostKeyChanged {
             hint: super::attempt::changed_key_hint(entry, None),
         },
+        LoginStop::HostKeyDnsMismatch => Fail::HostKeyDnsMismatch,
         LoginStop::KeyringLocked => Fail::KeyringLocked,
         LoginStop::NeedsInput { jump } => Fail::NeedsInput { jump },
         LoginStop::Other => Fail::HelperFailed { detail: None },

@@ -188,6 +188,7 @@ pub struct Prompt {
 
 const HOST_KEY_LAST: &str = "Are you sure you want to continue connecting (yes/no/[fingerprint])? ";
 const HOST_KEY_DNS_MATCH: &str = "Matching host key fingerprint found in DNS.";
+const HOST_KEY_DNS_NO_MATCH: &str = "No matching host key fingerprint found in DNS.";
 const HOST_KEY_NO_OTHER_NAMES: &str = "This key is not known by any other names.";
 const HOST_KEY_OTHER_NAMES: &str = "This host key is known by the following other names/addresses:";
 const KEY_TYPE_MAX: usize = 32;
@@ -231,8 +232,9 @@ fn passphrase_prompt(path: &str) -> Vec<u8> {
 
 /// The unknown-host-key question, in this order and nothing else:
 /// `The authenticity of host '<host> (<address>)' can't be established.`,
-/// ssh's fingerprint line ([`fingerprint_line`]), at most one
-/// `Matching host key fingerprint found in DNS.`, then either
+/// ssh's fingerprint line ([`fingerprint_line`]), at most one VerifyHostKeyDNS line
+/// (`Matching host key fingerprint found in DNS.` or `No matching host key fingerprint found
+/// in DNS.`), then either
 /// `This key is not known by any other names.` or the other-names heading followed by one or
 /// more lines indented by four spaces (or neither), and the closing question.
 fn host_key_question(prompt: &str, entry: &SavedConnection, g_host: &GHost) -> Option<PromptClass> {
@@ -256,7 +258,10 @@ fn host_key_question(prompt: &str, entry: &SavedConnection, g_host: &GHost) -> O
     if rest.pop()? != HOST_KEY_LAST {
         return None;
     }
-    let mut at = usize::from(rest.first() == Some(&HOST_KEY_DNS_MATCH));
+    let mut at = usize::from(matches!(
+        rest.first().copied(),
+        Some(HOST_KEY_DNS_MATCH | HOST_KEY_DNS_NO_MATCH)
+    ));
     match rest.get(at).copied() {
         None => {}
         Some(HOST_KEY_NO_OTHER_NAMES) => at += 1,

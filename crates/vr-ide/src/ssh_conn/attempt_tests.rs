@@ -174,6 +174,11 @@ impl MasterHandle for FakeMaster {
         self.0.tail.lock().unwrap().clone()
     }
 
+    fn stderr_now(&self) -> StderrNow {
+        let rig = self.0.clone();
+        Arc::new(move || rig.tail.lock().unwrap().clone())
+    }
+
     fn end(self: Box<Self>, _link: &Link) {
         push(&self.0.log, "end");
     }
@@ -1333,6 +1338,95 @@ fn host_key_question_after_a_secret_is_refused() {
     w.settle("end");
     assert!(!w.asked_host_key());
     assert_eq!(w.failed(), Some(Fail::HostKeyCheckFailed));
+}
+
+/// OpenSSH 10.2p1's stderr (`LogLevel=ERROR`) when the host's SSHFP record in DNS does not match
+/// the key it sent, written before its unknown-host-key question; the fingerprint is a
+/// placeholder.
+const SSHFP_MISMATCH_STDERR: &str = "\
+@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@\r\n\
+@    WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!     @\r\n\
+@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@\r\n\
+IT IS POSSIBLE THAT SOMEONE IS DOING SOMETHING NASTY!\r\n\
+Someone could be eavesdropping on you right now (man-in-the-middle attack)!\r\n\
+It is also possible that a host key has just been changed.\r\n\
+The fingerprint for the ED25519 key sent by the remote host is\n\
+SHA256:YcNnzUl2F6WWQ+melgy8XGiXMZxUtUAAw6oUJVtzdT0.\r\n\
+Please contact your system administrator.\r\n\
+Update the SSHFP RR in DNS with the new host key to get rid of this message.\r\n";
+
+/// D-SSH2-79: the question ssh asks after a non-matching SSHFP record is the same as with no
+/// record; only ssh's stderr before it differs. It is read when the question arrives: no dialog,
+/// the question refused, and the attempt ends blocking with its own reason, both when the
+/// master's end is read as a plain refusal and when it is read as the SSHFP mismatch.
+#[test]
+fn host_key_question_after_ssh_s_sshfp_mismatch_warning_is_refused() {
+    for exit in [MasterExit::HostKeyFailed, MasterExit::HostKeyDnsMismatch] {
+        let mut w = World::new(AuthKind::Default);
+        let n = w.connect(Started::User);
+        *w.rig.tail.lock().unwrap() = SSHFP_MISMATCH_STDERR.as_bytes().to_vec();
+        w.rig.ask(
+            n,
+            PromptClass::HostKey {
+                key_type: "ED25519".into(),
+                fingerprint: format!("SHA256:{}", "A".repeat(43)),
+            },
+            "h",
+        );
+        w.until("refusal", |w| has(&w.rig.log, "refuse:h"));
+        assert!(!w.asked_host_key(), "{exit:?}");
+        assert_ne!(w.state(), ConnState::Busy(Busy::HostKey), "{exit:?}");
+        w.rig.wait_result(Err(exit));
+        w.settle("end");
+        assert_eq!(w.failed(), Some(Fail::HostKeyDnsMismatch), "{exit:?}");
+        let id = w.id();
+        assert!(
+            !w.events
+                .iter()
+                .any(|e| matches!(e, ConnEvent::Notice(_, i) if *i == id)),
+            "{exit:?}: {:?}",
+            w.events
+        );
+    }
+}
+
+/// With no warning on ssh's stderr (no SSHFP record, VerifyHostKeyDNS off) the question opens
+/// the dialog (AC-4). An automatic connect refuses every host key question; a master that then
+/// ended with ssh's SSHFP line ends blocking with that reason, not "host key unknown".
+#[test]
+fn host_key_question_without_ssh_s_warning_opens_the_dialog() {
+    let mut w = World::new(AuthKind::Default);
+    let n = w.connect(Started::User);
+    *w.rig.tail.lock().unwrap() = b"Warning: something else\r\n".to_vec();
+    w.rig.ask(
+        n,
+        PromptClass::HostKey {
+            key_type: "ED25519".into(),
+            fingerprint: format!("SHA256:{}", "A".repeat(43)),
+        },
+        "h",
+    );
+    w.until("question", |w| w.asked_host_key());
+    let id = w.id();
+    registry::stop(&mut w.app, id);
+    w.settle("stop");
+
+    let mut w = World::new(AuthKind::Default);
+    let n = w.connect(Started::Automatic);
+    w.rig.ask(
+        n,
+        PromptClass::HostKey {
+            key_type: "ED25519".into(),
+            fingerprint: format!("SHA256:{}", "A".repeat(43)),
+        },
+        "h",
+    );
+    w.until("refusal", |w| has(&w.rig.log, "refuse:h"));
+    w.rig.wait_result(Err(MasterExit::HostKeyDnsMismatch));
+    w.settle("end");
+    assert!(!w.asked_host_key());
+    assert_eq!(w.failed(), Some(Fail::HostKeyDnsMismatch));
+    assert!(w.view().automation_stopped());
 }
 
 #[test]

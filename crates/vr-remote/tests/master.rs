@@ -1170,6 +1170,124 @@ fn master_exit_reading_never_turns_an_unknown_end_into_a_known_one() {
     assert_eq!(classify_exit(Some(255), &cut), MasterExit::HostKeyChanged);
 }
 
+/// OpenSSH 10.2p1's stderr (`LogLevel=ERROR`) when a host's SSHFP record in DNS does not match
+/// the key it sent, up to its unknown-host-key question; the fingerprint is a placeholder.
+const SSHFP_MISMATCH_STDERR: &str = "\
+@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@\r\n\
+@    WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!     @\r\n\
+@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@\r\n\
+IT IS POSSIBLE THAT SOMEONE IS DOING SOMETHING NASTY!\r\n\
+Someone could be eavesdropping on you right now (man-in-the-middle attack)!\r\n\
+It is also possible that a host key has just been changed.\r\n\
+The fingerprint for the ED25519 key sent by the remote host is\n\
+SHA256:YcNnzUl2F6WWQ+melgy8XGiXMZxUtUAAw6oUJVtzdT0.\r\n\
+Please contact your system administrator.\r\n\
+Update the SSHFP RR in DNS with the new host key to get rid of this message.\r\n";
+
+#[test]
+fn master_sshfp_mismatch_is_read_from_ssh_s_own_lines() {
+    use vr_remote::ssh::master::host_key_dns_mismatch;
+    assert!(host_key_dns_mismatch(SSHFP_MISMATCH_STDERR.as_bytes()));
+    // No SSHFP record, or a matching one: ssh prints nothing before its question.
+    assert!(!host_key_dns_mismatch(b""));
+    // Either of ssh's own lines alone, at the start of a line.
+    let update = "Update the SSHFP RR in DNS with the new host key to get rid of this message.";
+    let changed = "@    WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!     @";
+    for own in [update, changed] {
+        assert!(
+            host_key_dns_mismatch(format!("{own}\r\n").as_bytes()),
+            "{own}"
+        );
+        assert!(
+            host_key_dns_mismatch(format!("x\n{own}").as_bytes()),
+            "{own}"
+        );
+    }
+    for other in [
+        format!("x {update}\r\n"),
+        format!("x {changed}\r\n"),
+        format!("{update} x\r\n"),
+        String::from("Update the SSHFP RR in DNS\r\n"),
+        String::from("Host key verification failed.\r\n"),
+        String::from(
+            "Warning: Permanently added '[h]:2222' (ED25519) to the list of known hosts.\r\n",
+        ),
+    ] {
+        assert!(!host_key_dns_mismatch(other.as_bytes()), "{other:?}");
+    }
+
+    // The master's end after the question was refused: its own class, not a changed key whose
+    // `ssh-keygen -R` hint has no known_hosts line to remove.
+    let ended = format!("{SSHFP_MISMATCH_STDERR}Host key verification failed.\r\n");
+    assert_eq!(
+        classify_exit(Some(255), ended.as_bytes()),
+        MasterExit::HostKeyDnsMismatch
+    );
+    // A changed known_hosts key without the SSHFP line stays a changed key.
+    let changed_only = ended.replace(&format!("{update}\r\n"), "");
+    assert_eq!(
+        classify_exit(Some(255), changed_only.as_bytes()),
+        MasterExit::HostKeyChanged
+    );
+    // known_hosts holds another key and the SSHFP record does not match either (10.2p1 with
+    // VerifyHostKeyDNS yes or ask): ssh's changed-key block follows its SSHFP block, so this is
+    // a changed key whose known_hosts line must go. Read at question time it still refuses.
+    let warning = SSHFP_MISMATCH_STDERR.replace(&format!("{update}\r\n"), "");
+    let both = format!(
+        "{SSHFP_MISMATCH_STDERR}{warning}\
+         Add correct host key in /home/user/.ssh/known_hosts to get rid of this message.\r\n\
+         Offending ED25519 key in /home/user/.ssh/known_hosts:1\r\n  remove with:\r\n  \
+         ssh-keygen -f '/home/user/.ssh/known_hosts' -R '[host.example]:2222'\r\n\
+         Host key for [host.example]:2222 has changed and you have requested strict checking.\r\n\
+         Host key verification failed.\r\n"
+    );
+    assert_eq!(
+        classify_exit(Some(255), both.as_bytes()),
+        MasterExit::HostKeyChanged
+    );
+    assert!(host_key_dns_mismatch(both.as_bytes()));
+    // The SSHFP line after ssh's refusal, or only in text the server chose, is not read.
+    let after = format!("Host key verification failed.\r\n{update}\r\n");
+    assert_eq!(
+        classify_exit(Some(255), after.as_bytes()),
+        MasterExit::HostKeyFailed
+    );
+    let served = format!("Received disconnect from 192.0.2.10 port 22:2: x\r\n{ended}");
+    assert_eq!(
+        classify_exit(Some(255), served.as_bytes()),
+        MasterExit::Other(Some(255))
+    );
+}
+
+/// The stderr a running child wrote before it said so elsewhere is all there at once, without
+/// waiting for stderr's end: the askpass question of a master comes after ssh's own warning.
+#[test]
+fn process_stderr_now_holds_everything_written_before_a_later_signal() {
+    use vr_remote::ssh::process;
+    let dir = tempfile::tempdir().unwrap();
+    for round in 0..50 {
+        let ready = dir.path().join(format!("ready-{round}"));
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args([
+            "-c",
+            "i=0; while [ $i -lt 40 ]; do echo \"line $i\" >&2; i=$((i+1)); done; \
+             : > \"$1\"; exec sleep 30",
+            "sh",
+        ])
+        .arg(&ready);
+        let p = process::spawn(cmd).expect("spawn sh");
+        // Looks without sleeping, so the reader thread gets no head start.
+        let end = std::time::Instant::now() + T;
+        while !ready.exists() && std::time::Instant::now() < end {}
+        let now = p.stderr_now().read();
+        p.kill();
+        assert!(p.wait_timeout(T).is_some(), "round {round}: child ended");
+        assert!(ready.exists(), "round {round}: ready");
+        let text = String::from_utf8_lossy(&now);
+        assert!(text.ends_with("line 39\n"), "round {round}: {text:?}");
+    }
+}
+
 #[test]
 fn master_server_disconnect_carrying_the_host_key_markers_is_not_a_host_key_error() {
     let r = Rig::new();

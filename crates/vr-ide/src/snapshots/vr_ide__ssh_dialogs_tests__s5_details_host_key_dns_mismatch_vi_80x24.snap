@@ -1,0 +1,28 @@
+---
+source: crates/vr-ide/src/ssh_dialogs_tests.rs
+expression: t.backend()
+---
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"        ┌ web-prod: khóa máy chủ không khớp bản ghi SSHFP trong DNS ───┐        "
+"        │ Khóa mà máy chủ host.example gửi không khớp bản ghi SSHFP    │        "
+"        │ công bố cho nó trong DNS. Có thể có người đang chặn kết nối, │        "
+"        │ hoặc bản ghi đã cũ. vr-ide không kết nối. Hãy kiểm tra dấu   │        "
+"        │ vân tay của khóa với quản trị viên máy chủ qua một kênh      │        "
+"        │ khác; nếu khóa của máy chủ thật sự đã đổi, hãy cập nhật bản  │        "
+"        │ ghi SSHFP trong DNS rồi kết nối lại.                         │        "
+"        │                                                              │        "
+"        │ ssh báo: ssh: connect failed                                 │        "
+"        │                                                              │        "
+"        │ [Đóng]                                                       │        "
+"        └──────────────────────────────────────────────────────────────┘        "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "

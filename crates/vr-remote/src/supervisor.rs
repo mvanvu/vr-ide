@@ -163,6 +163,7 @@ pub fn restart_reason(exit: MasterExit, tail: &[u8]) -> FailReason {
     match exit {
         MasterExit::AuthFailed => FailReason::Login(LoginStop::AuthFailed),
         MasterExit::HostKeyChanged => FailReason::Login(LoginStop::HostKeyChanged),
+        MasterExit::HostKeyDnsMismatch => FailReason::Login(LoginStop::HostKeyDnsMismatch),
         MasterExit::HostKeyFailed => FailReason::Login(LoginStop::HostKeyUnknown),
         MasterExit::ForkedAway => FailReason::Login(LoginStop::Other),
         MasterExit::Refused | MasterExit::Timeout => passing(Some(255)),
@@ -708,6 +709,10 @@ mod tests {
         assert_eq!(
             restart_reason(MasterExit::HostKeyChanged, b""),
             login(LoginStop::HostKeyChanged)
+        );
+        assert_eq!(
+            restart_reason(MasterExit::HostKeyDnsMismatch, b""),
+            login(LoginStop::HostKeyDnsMismatch)
         );
         assert_eq!(
             restart_reason(MasterExit::HostKeyFailed, b""),

@@ -18,7 +18,7 @@ vr-git.workspace = true
 vr-search.workspace = true
 vr-server = { workspace = true, optional = true }
 sha2.workspace = true
-rustix = { workspace = true, features = ["fs", "process", "rand"] }
+rustix = { workspace = true, features = ["event", "fs", "process", "rand"] }
 thiserror.workspace = true
 tracing.workspace = true
 

@@ -30,6 +30,10 @@ web-prod: the host key of host.example changed; not connected (Details in its
 explorer menu)  (Esc)
 
 --
+web-prod: the host key of host.example does not match its SSHFP record; not
+connected (Details in its explorer menu)  (Esc)
+
+--
 web-prod: password rejected by host.example; nothing is tried again until you
 Retry or Edit  (Esc)
 
