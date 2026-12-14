@@ -354,10 +354,11 @@ pub fn open_ssh(app: &mut App, id: ConnId, enter: bool, column: u16, row: u16) {
         .ssh
         .as_ref()
         .and_then(|v| v.conns.iter().find(|c| c.id == id))
-        .map(|c| c.state.clone())
+        .map(|c| (c.state.clone(), c.place.is_some()))
     else {
         return;
     };
+    let (state, keeps_place) = state;
     let p = plan(&state);
     let connected = matches!(state, crate::ssh_conn::model::ConnState::Connected { .. });
     let item = |label: &'static str, a: SshAction, enabled: bool| Item {
@@ -372,15 +373,23 @@ pub fn open_ssh(app: &mut App, id: ConnId, enter: bool, column: u16, row: u16) {
         SshAction::Retry => app.t("ssh_conn.menu_retry"),
         _ => app.t("ssh_conn.menu_connect"),
     };
-    let mut items = vec![
-        item(first_label, p.first, p.first_enabled),
+    let mut items = vec![item(first_label, p.first, p.first_enabled)];
+    // A failed row that keeps its place and tabs can still be ended (AC-9).
+    if keeps_place && matches!(state, crate::ssh_conn::model::ConnState::Failed { .. }) {
+        items.push(item(
+            app.t("ssh_conn.menu_disconnect"),
+            SshAction::Disconnect,
+            true,
+        ));
+    }
+    items.extend([
         item(
             app.t("ssh_conn.menu_new_terminal"),
             SshAction::NewTerminal,
             connected,
         ),
         item(app.t("ssh_conn.menu_edit"), SshAction::Edit, true),
-    ];
+    ]);
     if p.details {
         items.push(item(
             app.t("ssh_conn.menu_details"),

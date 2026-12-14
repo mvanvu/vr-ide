@@ -87,6 +87,9 @@ When a connection drops, the row shows `◌ reconnecting (1/3)` to `(3/3)` and t
 show a lost banner; after a reconnect the tabs offer `enter` to restart their shell, and when it
 gives up the row shows `offline · Retry`. An automatic reconnect that meets a failed sign-in,
 a locked keyring or an unknown host key stops at once and shows the matching status line.
+A row that keeps its place and tabs after a failure (offline, server not supported) also offers
+**Disconnect** in its menu, right after Retry; it closes the place and its tabs and leaves the row
+not connected.
 
 A server or jump host that asks for input vr-ide does not answer (a one-time code, an unknown
 prompt, a jump-host password) is refused. For a jump host set in `~/.ssh/config` the Details text
