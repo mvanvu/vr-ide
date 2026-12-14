@@ -435,7 +435,7 @@ fn login_fail(entry: &SavedConnection, stop: LoginStop) -> Fail {
             hint: super::attempt::changed_key_hint(entry, None),
         },
         LoginStop::KeyringLocked => Fail::KeyringLocked,
-        LoginStop::NeedsInput => Fail::NeedsInput { jump: false },
+        LoginStop::NeedsInput { jump } => Fail::NeedsInput { jump },
         LoginStop::Other => Fail::HelperFailed { detail: None },
     }
 }

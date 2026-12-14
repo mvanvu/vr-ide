@@ -1055,7 +1055,81 @@ fn a_restart_without_a_secret_needs_the_user_whatever_ssh_said() {
     w.rig.outcomes.lock().unwrap().push_back(Err(ssh));
     assert_eq!(
         restart(&w.rig, &Stop::default()),
-        Err(FailReason::Login(LoginStop::NeedsInput))
+        Err(FailReason::Login(LoginStop::NeedsInput { jump: false }))
+    );
+    disconnect(&mut w.app, A);
+    crate::remote::wait_closed(&mut w.app);
+}
+
+/// D-SSH2-63: a jump host's prompt (its askpass client runs below the master) gets no secret, not
+/// even the stored one, and the restart stops for the user with the jump flag, whatever ssh said.
+#[test]
+fn a_restart_meeting_a_jump_hosts_prompt_stops_with_the_jump_flag() {
+    for auth in [AuthKind::Default, AuthKind::Password] {
+        let mut w = World::one(auth.clone());
+        w.up(A);
+        w.put_secret(SecretKind::Password, "pw");
+        w.rig
+            .prompts
+            .lock()
+            .unwrap()
+            .push_back(PromptClass::JumpHost);
+        let ssh = FailReason::Login(LoginStop::Other);
+        w.rig.outcomes.lock().unwrap().push_back(Err(ssh));
+        assert_eq!(
+            restart(&w.rig, &Stop::default()),
+            Err(FailReason::Login(LoginStop::NeedsInput { jump: true })),
+            "{auth:?}"
+        );
+        let log = lines(&w.rig.log);
+        assert!(log.contains(&"refuse:101".to_string()), "{auth:?}: {log:?}");
+        assert!(!log.iter().any(|l| l.starts_with("secret:")), "{log:?}");
+        disconnect(&mut w.app, A);
+        crate::remote::wait_closed(&mut w.app);
+    }
+}
+
+/// As on the user's own Connect: a prompt of the master itself after a jump host's refused one
+/// shows that the jump connection is up, so the master's own failure is the one the restart
+/// stops with; the jump flag never comes from a prompt of the master.
+#[test]
+fn a_jump_refusal_gives_way_to_the_masters_own_failure_on_a_restart() {
+    let rejected = FailReason::Login(LoginStop::AuthFailed);
+    let cases = [
+        (PromptClass::Password, rejected.clone(), rejected),
+        (
+            PromptClass::Other,
+            FailReason::Login(LoginStop::Other),
+            FailReason::Login(LoginStop::NeedsInput { jump: false }),
+        ),
+    ];
+    for (own, ssh, want) in cases {
+        let mut w = World::one(AuthKind::Password);
+        w.up(A);
+        w.put_secret(SecretKind::Password, "pw");
+        w.rig
+            .prompts
+            .lock()
+            .unwrap()
+            .extend([PromptClass::JumpHost, own.clone()]);
+        w.rig.outcomes.lock().unwrap().push_back(Err(ssh));
+        assert_eq!(restart(&w.rig, &Stop::default()), Err(want), "{own:?}");
+        disconnect(&mut w.app, A);
+        crate::remote::wait_closed(&mut w.app);
+    }
+}
+
+/// The master's own unknown question alone stops a restart without the jump flag.
+#[test]
+fn a_restart_whose_master_asks_an_unknown_question_needs_the_user_without_the_jump_text() {
+    let mut w = World::one(AuthKind::Default);
+    w.up(A);
+    w.rig.prompts.lock().unwrap().push_back(PromptClass::Other);
+    let ssh = FailReason::Login(LoginStop::Other);
+    w.rig.outcomes.lock().unwrap().push_back(Err(ssh));
+    assert_eq!(
+        restart(&w.rig, &Stop::default()),
+        Err(FailReason::Login(LoginStop::NeedsInput { jump: false }))
     );
     disconnect(&mut w.app, A);
     crate::remote::wait_closed(&mut w.app);
@@ -1204,8 +1278,17 @@ fn link_states_map_to_connection_states() {
             true,
         ),
         (
-            Some(LinkState::Failed(FailReason::Login(LoginStop::NeedsInput))),
+            Some(LinkState::Failed(FailReason::Login(
+                LoginStop::NeedsInput { jump: false },
+            ))),
             failed(Fail::NeedsInput { jump: false }),
+            true,
+        ),
+        (
+            Some(LinkState::Failed(FailReason::Login(
+                LoginStop::NeedsInput { jump: true },
+            ))),
+            failed(Fail::NeedsInput { jump: true }),
             true,
         ),
         (

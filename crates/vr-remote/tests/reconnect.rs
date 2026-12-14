@@ -1010,7 +1010,8 @@ fn reconnect_stops_the_cycle_at_once_when_the_master_restart_needs_the_user() {
         LoginStop::HostKeyUnknown,
         LoginStop::HostKeyChanged,
         LoginStop::KeyringLocked,
-        LoginStop::NeedsInput,
+        LoginStop::NeedsInput { jump: false },
+        LoginStop::NeedsInput { jump: true },
         LoginStop::Other,
     ] {
         let w = Window::new();
