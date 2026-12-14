@@ -2769,6 +2769,13 @@ pub fn unconfirmed_running_message(app: &App) -> Option<String> {
 /// Disk Cleanup run (also while an SSH place hides its view); `None` when nothing runs.
 /// Shared by the terminals-only question and the one that also covers unsaved files (D199).
 pub fn running_message(app: &App) -> Option<String> {
+    let parts = running_parts(app, true);
+    (!parts.is_empty()).then(|| parts.join(" "))
+}
+
+/// The sentences of [`running_message`]; without `with_remote` the server terminals are left out
+/// (a question that names them itself).
+pub fn running_parts(app: &App, with_remote: bool) -> Vec<String> {
     // Local tabs left from before the window turned remote are named as local terminals.
     let remote = (app.terminal.tabs.iter())
         .filter(|t| t.is_remote() && t.running())
@@ -2777,6 +2784,7 @@ pub fn running_message(app: &App) -> Option<String> {
     let mut parts = Vec::new();
     match remote {
         0 => {}
+        _ if !with_remote => {}
         1 => parts.push(app.t("remote_term.quit_one").to_string()),
         n => parts.push(app.tf("remote_term.quit_many", &[("n", &n)])),
     }
@@ -2789,7 +2797,7 @@ pub fn running_message(app: &App) -> Option<String> {
     if super::cleanup::running(app) {
         parts.push(app.t("quit.cleanup_running").to_string());
     }
-    (!parts.is_empty()).then(|| parts.join(" "))
+    parts
 }
 
 /// Quit anyway was chosen: the next quit does not ask about the terminals

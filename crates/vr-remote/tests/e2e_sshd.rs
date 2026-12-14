@@ -14,15 +14,14 @@ mod common;
 
 use std::ffi::OsString;
 use std::fs;
-use std::net::{TcpListener, TcpStream};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
-use common::{GRACE_MS, T, set_mode, sha};
+use common::{RealSshd, SshdSetup, T, set_mode, sha};
 use vr_fs::place::WorkspaceFs;
 use vr_remote::builds::{CompiledBuild, HelperFile, HelperOptions, version_id};
 use vr_remote::error::Step;
@@ -36,140 +35,59 @@ use vr_remote::ssh::{
     ConnectOptions, ControlMaster, Master, MasterAuth, MasterSpec, SshEndpoint, spawn_master,
 };
 
-const SSHD: &str = "/usr/sbin/sshd";
-const HOST: &str = "e2e";
 static NEVER: AtomicBool = AtomicBool::new(false);
 
-/// The user-level sshd and the client files that reach it; the server is killed on drop.
-struct Sshd {
-    _tmp: tempfile::TempDir,
-    dir: PathBuf,
-    home: PathBuf,
+/// The shared user-level sshd, the client key it accepts and vr-ide's state folder.
+struct Rig {
+    sshd: RealSshd,
     state: PathBuf,
-    child: Child,
+    _work: tempfile::TempDir,
 }
 
-/// On success and on panic: the server, its per-login processes (taken before the server goes,
-/// while they are still its descendants, each with its start time) and anything left beneath the
-/// temp folder (the master, the helper by its installed path). Each login is signalled through
-/// `common::signal_same`, which re-checks that the pid still names the process taken earlier.
-impl Drop for Sshd {
-    fn drop(&mut self) {
-        let logins = common::descendants(self.child.id() as i32);
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        for p in logins {
-            common::signal_same(p, rustix::process::Signal::KILL);
-        }
-        common::reap(&self.dir, None, None);
+impl std::ops::Deref for Rig {
+    type Target = RealSshd;
+
+    fn deref(&self) -> &RealSshd {
+        &self.sshd
     }
 }
 
-fn keygen(p: &Path) {
-    let ok = Command::new("ssh-keygen")
-        .args(["-q", "-t", "ed25519", "-N", "", "-f"])
-        .arg(p)
-        .stdin(Stdio::null())
-        .status()
-        .expect("ssh-keygen")
-        .success();
-    assert!(ok, "ssh-keygen");
-}
-
-fn user() -> String {
-    let out = Command::new("id").arg("-un").output().expect("id");
-    String::from_utf8_lossy(&out.stdout).trim().to_string()
-}
-
-impl Sshd {
-    fn start() -> Sshd {
-        let tmp = tempfile::Builder::new().prefix("r30s-").tempdir().unwrap();
-        let dir = tmp.path().to_path_buf();
+impl Rig {
+    fn start() -> Rig {
+        let work = tempfile::Builder::new().prefix("r30s-").tempdir().unwrap();
+        let dir = work.path().canonicalize().unwrap();
         set_mode(&dir, 0o700);
-        let (home, state, bin) = (dir.join("home"), dir.join("state"), dir.join("bin"));
-        for d in [&home, &state, &bin] {
-            fs::create_dir(d).unwrap();
-            set_mode(d, 0o700);
-        }
-        keygen(&dir.join("host_key"));
-        keygen(&dir.join("client_key"));
-        fs::copy(dir.join("client_key.pub"), dir.join("authorized_keys")).unwrap();
-        // A free port at this moment; sshd binds it right after.
-        let port = TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
-        let d = dir.display();
-        fs::write(
-            dir.join("sshd_config"),
-            format!(
-                "Port {port}\nListenAddress 127.0.0.1\nHostKey {d}/host_key\n\
-                 AuthorizedKeysFile {d}/authorized_keys\nPidFile {d}/sshd.pid\n\
-                 AllowUsers {u}\nStrictModes no\nUsePAM no\nPubkeyAuthentication yes\n\
-                 PasswordAuthentication no\nKbdInteractiveAuthentication no\n\
-                 AllowTcpForwarding no\nAllowAgentForwarding no\nX11Forwarding no\n\
-                 PrintMotd no\nPermitUserRC no\nSetEnv HOME={h} VR_SERVER_GRACE_MS={GRACE_MS}\nLogLevel ERROR\n",
-                u = user(),
-                h = home.display(),
-            ),
-        )
-        .unwrap();
-        let host_pub = fs::read_to_string(dir.join("host_key.pub")).unwrap();
-        fs::write(
-            dir.join("known_hosts"),
-            format!("[127.0.0.1]:{port} {host_pub}"),
-        )
-        .unwrap();
-        // The user's own ssh config stands in for ~/.ssh/config: vr-ide adds no option of its
-        // own for the port, key or known hosts.
-        fs::write(
-            dir.join("ssh_config"),
-            format!(
-                "Host {HOST}\n  HostName 127.0.0.1\n  Port {port}\n  User {u}\n\
-                 IdentityFile {d}/client_key\n  IdentitiesOnly yes\n\
-                 UserKnownHostsFile {d}/known_hosts\n  GlobalKnownHostsFile /dev/null\n\
-                 StrictHostKeyChecking yes\n  LogLevel ERROR\n",
-                u = user(),
-            ),
-        )
-        .unwrap();
-        let wrapper = dir.join("ssh-wrapper");
-        fs::write(
-            &wrapper,
-            format!("#!/bin/sh\nexec /usr/bin/ssh -F {d}/ssh_config \"$@\"\n"),
-        )
-        .unwrap();
-        set_mode(&wrapper, 0o755);
-        std::os::unix::fs::symlink(&wrapper, bin.join("ssh")).unwrap();
-
-        let child = Command::new(SSHD)
-            .args(["-D", "-e", "-f"])
-            .arg(dir.join("sshd_config"))
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(fs::File::create(dir.join("sshd.log")).unwrap())
-            .spawn()
-            .expect("start sshd");
-        let s = Sshd {
-            _tmp: tmp,
-            dir,
-            home,
+        let state = dir.join("state");
+        fs::create_dir(&state).unwrap();
+        set_mode(&state, 0o700);
+        let key = dir.join("client_key");
+        common::keygen(&key, "");
+        let sshd = RealSshd::start(&SshdSetup {
+            authorized: vec![dir.join("client_key.pub")],
+            identity: Some(key),
+            ..SshdSetup::default()
+        });
+        sshd.trust();
+        Rig {
+            sshd,
             state,
-            child,
-        };
-        assert!(
-            common::wait_for(T, || TcpStream::connect(("127.0.0.1", port)).is_ok()),
-            "sshd listens: {}",
-            fs::read_to_string(s.dir.join("sshd.log")).unwrap_or_default()
-        );
-        s
+            _work: work,
+        }
+    }
+
+    /// The words that name the server to ssh.
+    fn target(&self) -> Vec<OsString> {
+        vec![
+            "-p".into(),
+            self.port.to_string().into(),
+            "127.0.0.1".into(),
+        ]
     }
 
     fn ep(&self) -> SshEndpoint {
         SshEndpoint::new(
-            self.dir.join("bin/ssh"),
-            vec![HOST.into()],
+            self.ssh(),
+            self.target(),
             std::env::var_os("PATH").unwrap_or_default(),
             Vec::new(),
             self.state.clone(),
@@ -187,7 +105,7 @@ fn master_spec() -> MasterSpec {
 }
 
 /// Starts the headless master and waits until it answers on vr-ide's socket.
-fn start_master(s: &Sshd, cm: &ControlMaster) -> Master {
+fn start_master(s: &Rig, cm: &ControlMaster) -> Master {
     let ep = s.ep();
     let master = spawn_master(&ep, cm, &master_spec(), &NEVER).expect("spawn the master");
     let up = master.wait_up(cm, &ep, T, &NEVER);
@@ -216,7 +134,7 @@ fn helpers(installed: &Path) -> Vec<i32> {
     out
 }
 
-fn connect(s: &Sshd, cm: &ControlMaster, b: &common::Built) -> (Remote, Vec<Step>) {
+fn connect(s: &Rig, cm: &ControlMaster, b: &common::Built) -> (Remote, Vec<Step>) {
     let mut opts = ConnectOptions::new(
         InstallDir::default(),
         HelperOptions {
@@ -262,17 +180,17 @@ fn connect(s: &Sshd, cm: &ControlMaster, b: &common::Built) -> (Remote, Vec<Step
 
 #[test]
 fn e2e_sshd_master_install_kill_of_the_master_and_a_second_master() {
-    if !Path::new(SSHD).exists() {
+    if let Some(why) = common::sshd_missing(false) {
         common::cannot_run(
             "e2e_sshd_master_install_kill_of_the_master_and_a_second_master",
-            &format!("{SSHD} not found (D33)"),
+            &why,
         );
         return;
     }
     let Some(b) = need!("e2e_sshd_master_install_kill_of_the_master_and_a_second_master") else {
         return;
     };
-    let s = Sshd::start();
+    let s = Rig::start();
     let cm = ControlMaster::plan(&s.state, None, false).expect("control master");
     let ep = s.ep();
     let master = start_master(&s, &cm);
@@ -285,19 +203,20 @@ fn e2e_sshd_master_install_kill_of_the_master_and_a_second_master() {
         master.config().host_key,
     )
     .expect("master argv");
-    let own: Vec<OsString> = words.iter().take_while(|w| *w != HOST).cloned().collect();
+    let own: Vec<OsString> = words[..words.len() - s.target().len()].to_vec();
     assert_eq!(forbidden_word(&own, true), None, "{words:?}");
 
     // Safety before any install: the session's HOME is the temp home, not the user's.
+    let mut probe: Vec<OsString> = vec![
+        "-o".into(),
+        format!("ControlPath={}", cm.socket().unwrap().display()).into(),
+        "-o".into(),
+        "BatchMode=yes".into(),
+    ];
+    probe.extend(s.target());
+    probe.push("printf %s \"$HOME\"".into());
     let out = ep
-        .command(&[
-            "-o".into(),
-            format!("ControlPath={}", cm.socket().unwrap().display()).into(),
-            "-o".into(),
-            "BatchMode=yes".into(),
-            HOST.into(),
-            "printf %s \"$HOME\"".into(),
-        ])
+        .command(&probe)
         .stdin(Stdio::null())
         .output()
         .expect("probe HOME");

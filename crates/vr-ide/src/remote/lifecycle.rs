@@ -434,14 +434,6 @@ pub struct Counts {
     pub unsaved: Vec<String>,
     /// Running terminals on a server.
     pub remote_terminals: usize,
-    /// Running terminals on this machine.
-    pub local_terminals: usize,
-}
-
-impl Counts {
-    pub fn is_empty(&self) -> bool {
-        *self == Counts::default()
-    }
 }
 
 /// The name of document `i` in a question: its path relative to its own place's folders, made
@@ -480,13 +472,12 @@ fn in_leave(app: &App, i: usize, leave: Leave) -> bool {
 /// What `leave` would end now.
 pub fn counts(app: &App, leave: Leave) -> Counts {
     // One pass: a tab's status is set by its reader thread and may change between reads.
-    let (mut remote_terminals, mut local_terminals) = (0, 0);
+    let mut remote_terminals = 0;
     for t in app.terminal.tabs.iter().filter(|t| t.running()) {
-        match leave {
-            Leave::Quit if t.is_remote() => remote_terminals += 1,
-            Leave::Quit => local_terminals += 1,
-            Leave::Place(id) if t.place() == id => remote_terminals += 1,
-            Leave::Place(_) => {}
+        if let Leave::Place(id) = leave
+            && t.place() == id
+        {
+            remote_terminals += 1;
         }
     }
     Counts {
@@ -495,40 +486,7 @@ pub fn counts(app: &App, leave: Leave) -> Counts {
             .map(|i| doc_name(app, i, leave == Leave::Quit))
             .collect(),
         remote_terminals,
-        local_terminals,
     }
-}
-
-/// "1 unsaved file (a.txt), 2 remote terminals".
-pub fn counts_text(app: &App, c: &Counts) -> String {
-    let mut parts = Vec::new();
-    let n = c.unsaved.len();
-    if n > 0 {
-        let a: [(&str, &dyn std::fmt::Display); 2] = [("n", &n), ("files", &c.unsaved.join(", "))];
-        parts.push(crate::i18n::pick(
-            n,
-            app.tf("rleave.unsaved_one", &a),
-            app.tf("rleave.unsaved_many", &a),
-        ));
-    }
-    let (r, l) = (c.remote_terminals, c.local_terminals);
-    if r > 0 {
-        let a: [(&str, &dyn std::fmt::Display); 1] = [("n", &r)];
-        parts.push(crate::i18n::pick(
-            r,
-            app.tf("rleave.remote_terminal_one", &a),
-            app.tf("rleave.remote_terminals", &a),
-        ));
-    }
-    if l > 0 {
-        let a: [(&str, &dyn std::fmt::Display); 1] = [("n", &l)];
-        parts.push(crate::i18n::pick(
-            l,
-            app.tf("rleave.local_terminal_one", &a),
-            app.tf("rleave.local_terminals", &a),
-        ));
-    }
-    parts.join(", ")
 }
 
 /// What disconnecting place `id` ends (UI spec S8): its unsaved files, its running terminals
@@ -567,43 +525,10 @@ fn ask_disconnect_place(app: &mut App, id: PlaceId, programs: bool) -> bool {
     false
 }
 
-/// The one question before `leave`, naming what ends (AC-R16, SEC-R20): Save all / Discard /
-/// Cancel with unsaved files, else Close (Disconnect) / Cancel; Cancel selected. A place's
-/// Disconnect asks as [`ask_disconnect_place`] says. `true`: nothing to ask, the caller goes on
-/// at once.
-pub fn ask_leave(app: &mut App, leave: Leave) -> bool {
-    if let Leave::Place(id) = leave {
-        return ask_disconnect_place(app, id, true);
-    }
-    let c = counts(app, leave);
-    if c.is_empty() {
-        return true;
-    }
-    let ids: Vec<PlaceId> = app.places.all().iter().map(|s| s.id()).collect();
-    let names: Vec<String> = ids.into_iter().map(|id| host(app, id)).collect();
-    let target = names.join(", ");
-    let what = counts_text(app, &c);
-    let a: [(&str, &dyn std::fmt::Display); 2] = [("target", &target), ("what", &what)];
-    let title = app.tf("rleave.close_title", &a);
-    let mut message = app.tf("rleave.close_ask", &a);
-    let buttons: Vec<&str> = if c.unsaved.is_empty() {
-        vec![app.t("rleave.close"), app.t("dialog.cancel")]
-    } else {
-        message.push(' ');
-        message.push_str(app.t("rleave.discard_note"));
-        vec![
-            app.t("quit.save_all"),
-            app.t("dialog.discard"),
-            app.t("dialog.cancel"),
-        ]
-    };
-    let mut dialog = ConfirmDialog::new(title, message, &buttons);
-    dialog.selected = buttons.len() - 1;
-    app.open_dialog(
-        DialogWidget::Confirm(dialog),
-        DialogAction::RemoteLeave(leave),
-    );
-    false
+/// The Disconnect question of place `id` (AC-R16, SEC-R20), asked as [`ask_disconnect_place`]
+/// says. `true`: nothing to ask, the caller disconnects at once.
+pub fn ask_leave(app: &mut App, id: PlaceId) -> bool {
+    ask_disconnect_place(app, id, true)
 }
 
 /// The answer to [`ask_leave`]. With unsaved files of `leave`: Save all saves them (a server
@@ -711,7 +636,7 @@ pub fn close_place_asking(app: &mut App, id: PlaceId) {
     if app.places.ssh(id).is_none() {
         return;
     }
-    if ask_leave(app, Leave::Place(id)) {
+    if ask_leave(app, id) {
         disconnect_place(app, id);
     }
 }

@@ -169,7 +169,8 @@ pub enum SshNamesError {
     Missing(&'static str),
     /// The key has no value, more than one word, is printed twice, (`port`) is not a plain
     /// decimal number in 1..=65535, or (the names) holds a control, BIDI or invisible format
-    /// character or starts with `-`.
+    /// character, a shell metacharacter that OpenSSH refuses in a host name (`hostname` and
+    /// `hostkeyalias`), or starts with `-`.
     Malformed(&'static str),
 }
 
@@ -178,7 +179,9 @@ const SSH_SPACE: [char; 3] = [' ', '\t', '\r'];
 
 /// The text after the key and exactly one separator on an `ssh -G` line, minus a final `\r`.
 /// Nothing else is trimmed: a space or tab around the value stays in it, so [`one_word`]
-/// refuses it. A line that does not start with the key gives a value that is never a word.
+/// refuses it. The key is not checked here (the caller matched it with `split_whitespace`):
+/// a line led by other whitespace, such as `\x0b`, gives the text after its first space or tab
+/// and no text when it has none.
 fn after_key(line: &str) -> &str {
     let line = line.strip_suffix('\r').unwrap_or(line);
     match line.split_once(SSH_SPACE) {
@@ -343,7 +346,8 @@ pub enum MasterAuth {
     /// ssh's password prompt, answered through askpass.
     Password,
     /// This key file only (absolute), its passphrase through askpass; password and
-    /// keyboard-interactive are off.
+    /// keyboard-interactive are off. A relative path is refused with
+    /// [`MasterError::BadWord`].
     Key(PathBuf),
 }
 
