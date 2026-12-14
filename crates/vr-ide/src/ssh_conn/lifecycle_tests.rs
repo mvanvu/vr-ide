@@ -21,7 +21,7 @@ use super::*;
 use crate::remote::connect::{Link, PlanRequest};
 use crate::ssh_conn::askpass::{GHost, PromptClass};
 use crate::ssh_conn::attempt::{Backend, MasterHandle, Question, Questions, Reply, lock_id};
-use crate::ssh_conn::connector::{Connectors, Masters};
+use crate::ssh_conn::connector::{Connectors, Masters, SharedHeld};
 use crate::ssh_conn::model::{Secret, SecretStore, Started, StoredSecret};
 use crate::ssh_conn::secret_store::{MemOp, MemoryStore};
 
@@ -103,6 +103,8 @@ struct Rig {
     /// The connection whose lock a master's end looks at.
     lock_of: Mutex<Option<ConnId>>,
     install: tempfile::TempDir,
+    /// A connect starts its helper only while this is free (a helper start that outlasts a stop).
+    helper_gate: Mutex<()>,
 }
 
 impl Rig {
@@ -272,6 +274,7 @@ impl Backend for FakeBackend {
         _steps: Sender<Step>,
         _cancel: Arc<AtomicBool>,
     ) -> Result<Remote, ConnectError> {
+        drop(self.0.helper_gate.lock().unwrap_or_else(|e| e.into_inner()));
         (self.0.helpers.lock().unwrap().pop_front()).ok_or(ConnectError::MasterGone)
     }
 
@@ -448,6 +451,7 @@ impl World {
             handles: Mutex::default(),
             lock_of: Mutex::new(Some(A)),
             install: tempfile::tempdir().unwrap(),
+            helper_gate: Mutex::new(()),
         });
         let store = Arc::new(MemoryStore::new(StoreKind::SecretService));
         let remote_fake = crate::remote_connect_tests::Fake::new(true);
@@ -1859,5 +1863,318 @@ fn remove_drops_the_held_secret_the_restarts_read() {
         crate::ssh_conn::connector::lock(&cell).is_none(),
         "the restarts' copy is gone"
     );
+    crate::remote::wait_closed(&mut w.app);
+}
+
+// ---- D-SSH2-88: the typed secret the keyring refused reaches the reconnects ----
+
+/// The in-memory keyring whose writes wait at a gate the test holds (a keyring busy on its
+/// unlock prompt) before the inner store answers them.
+struct GatedSets {
+    inner: Arc<MemoryStore>,
+    gate: Mutex<()>,
+}
+
+impl SecretStore for GatedSets {
+    fn kind(&self) -> StoreKind {
+        self.inner.kind()
+    }
+
+    fn get(&self, id: &ConnId, kind: SecretKind) -> Result<Option<StoredSecret>, StoreError> {
+        self.inner.get(id, kind)
+    }
+
+    fn set(&self, id: &ConnId, kind: SecretKind, secret: &StoredSecret) -> Result<(), StoreError> {
+        drop(self.gate.lock().unwrap_or_else(|e| e.into_inner()));
+        self.inner.set(id, kind, secret)
+    }
+
+    fn delete(&self, id: &ConnId, kind: SecretKind) -> Result<(), StoreError> {
+        self.inner.delete(id, kind)
+    }
+}
+
+/// A window with connection `A` (password sign-in on host.example) whose keyring refuses every
+/// write, each one only after the test lets the returned gate go.
+fn refusing_world() -> (World, Arc<GatedSets>) {
+    let mut entry = entry_of(7, AuthKind::Password);
+    entry.host = "host.example".into();
+    let mut w = World::new(vec![entry]);
+    w.store.fail(MemOp::Set, Some(StoreError::Locked));
+    let sets = Arc::new(GatedSets {
+        inner: w.store.clone(),
+        gate: Mutex::new(()),
+    });
+    w.app.ssh.registry.set_secret_store(sets.clone());
+    (w, sets)
+}
+
+/// The user connects `A` and types `typed` at its password prompt; with `helper` the connection
+/// comes up, else it fails after the login.
+fn connect_typed(w: &mut World, typed: &str, helper: bool) {
+    if helper {
+        w.rig.new_helper();
+    }
+    w.rig.hold_login.store(true, Ordering::SeqCst);
+    registry::connect(&mut w.app, A, Started::User);
+    w.until("registered", |w| {
+        !w.rig.registered.lock().unwrap().is_empty()
+    });
+    ask_connect(w, PromptClass::Password, "c");
+    let asked = |e: &ConnEvent| match e {
+        ConnEvent::AskSecret { attempt, .. } => Some(*attempt),
+        _ => None,
+    };
+    w.until("asked", |w| w.events.iter().any(|e| asked(e).is_some()));
+    let n = w.events.iter().find_map(asked).unwrap();
+    let secret = Secret::new(typed.as_bytes().to_vec());
+    registry::answer_secret(&mut w.app, A, n, Some(secret));
+    assert!(lines(&w.rig.log).contains(&format!("secret:c:{typed}")));
+    w.rig.hold_login.store(false, Ordering::SeqCst);
+    if helper {
+        w.until("connected", |w| {
+            matches!(w.state(A), Some(ConnState::Connected { .. }))
+        });
+    } else {
+        w.until("failed after the login", |w| {
+            !registry::list(&w.app)[0].busy()
+                && matches!(w.state(A), Some(ConnState::Failed { .. }))
+        });
+    }
+}
+
+/// The held-secret cell the live connection's restarts read.
+fn restarts_cell(w: &mut World) -> SharedHeld {
+    let v = w.app.ssh.registry.get_mut(&A).unwrap();
+    v.live.as_ref().expect("up").held.clone()
+}
+
+fn cell_text(cell: &SharedHeld) -> Option<String> {
+    let held = crate::ssh_conn::connector::lock(cell);
+    held.as_ref()
+        .map(|h| String::from_utf8_lossy(h.secret.expose()).to_string())
+}
+
+fn holds(w: &World) -> bool {
+    registry::list(&w.app)
+        .first()
+        .is_some_and(|v| v.holds_secret())
+}
+
+/// D-SSH2-88: a password the user typed, which the keyring refused only after the connection
+/// became a place, is given by the connection's reconnects without asking anyone.
+#[test]
+fn a_typed_secret_the_keyring_refused_after_the_place_reaches_the_reconnects() {
+    let (mut w, sets) = refusing_world();
+    let gate = sets.gate.lock().unwrap();
+    connect_typed(&mut w, "typed", true);
+    let cell = restarts_cell(&mut w);
+    assert_eq!(cell_text(&cell), None, "the place came before the refusal");
+    drop(gate);
+    w.until("held", holds);
+    assert_eq!(cell_text(&cell).as_deref(), Some("typed"));
+    w.rig
+        .prompts
+        .lock()
+        .unwrap()
+        .push_back(PromptClass::Password);
+    restart(&w.rig, &Stop::default()).expect("up");
+    let log = lines(&w.rig.log);
+    assert!(log.contains(&"secret:101:typed".to_string()), "{log:?}");
+    disconnect(&mut w.app, A);
+    crate::remote::wait_closed(&mut w.app);
+}
+
+/// D-SSH2-88: the reconnects' copy goes as the held secret goes: when ssh rejects it on a
+/// reconnect, on an Edit of a binding field, on Disconnect and on Remove; when the place
+/// closes, the restarts of the ending connection get nothing either.
+#[test]
+fn the_reconnects_copy_goes_on_rejection_edit_disconnect_remove_and_place_close() {
+    for how in ["rejected", "edit", "disconnect", "remove", "close"] {
+        let (mut w, sets) = refusing_world();
+        let gate = sets.gate.lock().unwrap();
+        connect_typed(&mut w, "typed", true);
+        let cell = restarts_cell(&mut w);
+        drop(gate);
+        w.until("held", holds);
+        assert!(cell_text(&cell).is_some(), "{how}: the restarts' copy");
+        match how {
+            "rejected" => {
+                let p = PromptClass::Password;
+                w.rig.prompts.lock().unwrap().push_back(p);
+                let refused = FailReason::Login(LoginStop::AuthFailed);
+                w.rig.outcomes.lock().unwrap().push_back(Err(refused));
+                for h in w.rig.handles.lock().unwrap().iter() {
+                    h.kill();
+                }
+                w.until("the stop shows", |w| {
+                    matches!(w.state(A), Some(ConnState::Failed { .. }))
+                });
+                assert!(lines(&w.rig.log).contains(&"secret:101:typed".to_string()));
+            }
+            "edit" => {
+                let mut moved = registry::list(&w.app)[0].entry.clone();
+                moved.host = "moved.example".into();
+                w.app.ssh.registry.set_entries(vec![moved]);
+            }
+            "disconnect" => disconnect(&mut w.app, A),
+            "remove" => remove(&mut w.app, A).expect("removed"),
+            _ => {
+                let Some(ConnState::Connected { place }) = w.state(A) else {
+                    panic!("up");
+                };
+                crate::remote::lifecycle::disconnect_place(&mut w.app, place);
+            }
+        }
+        assert_eq!(cell_text(&cell), None, "{how}: the restarts' copy is gone");
+        if how != "close" {
+            assert!(!holds(&w), "{how}: the held secret is gone");
+        }
+        if matches!(how, "rejected" | "edit") {
+            disconnect(&mut w.app, A);
+        }
+        crate::remote::wait_closed(&mut w.app);
+    }
+}
+
+/// SEC-S2-9: a password typed for one binding, refused by the keyring after a connection made
+/// with another binding came up, is held for the saved entry it matches but never reaches that
+/// connection's reconnects.
+#[test]
+fn a_late_held_secret_of_another_binding_never_reaches_the_reconnects() {
+    let (mut w, sets) = refusing_world();
+    let gate = sets.gate.lock().unwrap();
+    connect_typed(&mut w, "typed", false);
+    let saved = registry::list(&w.app)[0].entry.clone();
+    let mut moved = saved.clone();
+    moved.host = "moved.example".into();
+    w.app.ssh.registry.set_entries(vec![moved]);
+    w.up(A);
+    w.app.ssh.registry.set_entries(vec![saved]);
+    let cell = restarts_cell(&mut w);
+    drop(gate);
+    w.until("held", holds);
+    assert_eq!(cell_text(&cell), None, "bound to another entry");
+    w.rig
+        .prompts
+        .lock()
+        .unwrap()
+        .push_back(PromptClass::Password);
+    let ssh = FailReason::Login(LoginStop::AuthFailed);
+    w.rig.outcomes.lock().unwrap().push_back(Err(ssh));
+    assert_eq!(
+        restart(&w.rig, &Stop::default()),
+        Err(FailReason::Login(LoginStop::NeedsInput { jump: false }))
+    );
+    let log = lines(&w.rig.log);
+    let given: Vec<&String> = log.iter().filter(|l| l.starts_with("secret:")).collect();
+    assert_eq!(given, vec!["secret:c:typed"], "only the connect's own");
+    disconnect(&mut w.app, A);
+    crate::remote::wait_closed(&mut w.app);
+}
+
+/// AC-11: an Edit of a binding field saved while the keyring write runs leaves nothing held,
+/// for the user's connects and for the reconnects.
+#[test]
+fn an_edit_while_the_keyring_write_runs_holds_nothing_for_the_reconnects() {
+    let (mut w, sets) = refusing_world();
+    let gate = sets.gate.lock().unwrap();
+    connect_typed(&mut w, "typed", true);
+    let cell = restarts_cell(&mut w);
+    let mut moved = registry::list(&w.app)[0].entry.clone();
+    moved.host = "moved.example".into();
+    w.app.ssh.registry.set_entries(vec![moved]);
+    drop(gate);
+    w.until("the write ended", |w| !registry::list(&w.app)[0].storing());
+    assert!(!holds(&w));
+    assert_eq!(cell_text(&cell), None);
+    disconnect(&mut w.app, A);
+    crate::remote::wait_closed(&mut w.app);
+}
+
+// ---- D-SSH2-89: a held secret dropped while the keyring write runs stays dropped ----
+
+fn asks(w: &World) -> usize {
+    let asked = |e: &&ConnEvent| matches!(e, ConnEvent::AskSecret { .. });
+    w.events.iter().filter(asked).count()
+}
+
+/// D-SSH2-89: Disconnect while the keyring write of the typed password still runs; the keyring
+/// refuses it after: nothing is held, the restarts' cell stays empty and the next Connect asks.
+#[test]
+fn a_disconnect_while_the_keyring_write_runs_leaves_nothing_held_and_the_next_connect_asks() {
+    let (mut w, sets) = refusing_world();
+    let gate = sets.gate.lock().unwrap();
+    connect_typed(&mut w, "typed", true);
+    let cell = restarts_cell(&mut w);
+    disconnect(&mut w.app, A);
+    drop(gate);
+    w.until("the write ended", |w| !registry::list(&w.app)[0].storing());
+    assert!(!holds(&w), "dropped by the Disconnect");
+    assert_eq!(cell_text(&cell), None);
+    crate::remote::wait_closed(&mut w.app);
+
+    w.rig.hold_login.store(true, Ordering::SeqCst);
+    let before = w.rig.registered.lock().unwrap().len();
+    let asked = asks(&w);
+    registry::connect(&mut w.app, A, Started::User);
+    w.until("registered", |w| {
+        w.rig.registered.lock().unwrap().len() > before
+    });
+    ask_connect(&w, PromptClass::Password, "u");
+    w.until("asked", |w| asks(w) > asked);
+    assert!(!lines(&w.rig.log).contains(&"secret:u:typed".to_string()));
+    registry::stop(&mut w.app, A);
+    w.until("stopped", |w| !registry::list(&w.app)[0].busy());
+}
+
+/// SEC-S2-10: Remove while an attempt still runs keeps the view until that attempt ends; a
+/// keyring write of a typed password refused meanwhile holds nothing.
+#[test]
+fn a_remove_whose_view_stays_for_an_attempt_holds_nothing_when_the_write_is_refused_later() {
+    let (mut w, sets) = refusing_world();
+    let gate = sets.gate.lock().unwrap();
+    connect_typed(&mut w, "typed", false);
+    let rig = w.rig.clone();
+    let helper = rig.helper_gate.lock().unwrap();
+    w.rig.new_helper();
+    registry::connect(&mut w.app, A, Started::User);
+    w.until("starting the helper", |w| {
+        matches!(w.state(A), Some(ConnState::Busy(Busy::StartingHelper)))
+    });
+    remove(&mut w.app, A).expect("removed");
+    assert_eq!(registry::list(&w.app).len(), 1, "kept for its attempt");
+    drop(gate);
+    w.until("the write ended", |w| !registry::list(&w.app)[0].storing());
+    assert!(!holds(&w), "dropped by the Remove");
+    drop(helper);
+    w.until("the view is gone", |w| registry::list(&w.app).is_empty());
+    crate::remote::wait_closed(&mut w.app);
+}
+
+/// A retry that builds the link again takes the old connection out: its restarts get no held
+/// secret while it retires; the view keeps it for the new connect.
+#[test]
+fn a_retry_that_rebuilds_the_link_empties_the_old_restarts_cell() {
+    let mut w = World::one(AuthKind::Password);
+    w.app
+        .ssh
+        .registry
+        .get_mut(&A)
+        .unwrap()
+        .hold(SecretKind::Password, Secret::new(b"held".to_vec()));
+    let old = w.up(A);
+    let cell = restarts_cell(&mut w);
+    assert_eq!(cell_text(&cell).as_deref(), Some("held"));
+    ends_with(&mut w, old, || ConnectError::Proto { server: 9 });
+    w.rig.new_helper();
+    registry::retry(&mut w.app, A);
+    assert!(registry::list(&w.app)[0].busy(), "a new connect");
+    assert_eq!(cell_text(&cell), None, "the old restarts' copy");
+    assert!(holds(&w), "kept for the new connect");
+    w.until("connected again", |w| {
+        matches!(w.state(A), Some(ConnState::Connected { .. }))
+    });
+    disconnect(&mut w.app, A);
     crate::remote::wait_closed(&mut w.app);
 }
