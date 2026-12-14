@@ -595,6 +595,13 @@ fn snapshot_ssh_starting_and_first_line() {
                 "{strip:?}"
             );
             s.snap("ssh_starting_strip", tag);
+            // The same tab's shell draws its first line: the marker goes away.
+            let first = s.prompt();
+            s.app.terminal.editor[k].show_grid(first);
+            assert!(!s.app.terminal.editor[k].starting());
+            let strip = s.strip_row();
+            assert!(!strip.contains(want), "{strip:?}");
+            s.app.terminal.editor[k].set_starting();
             // The second tab's shell has drawn its first line: only the first tab is starting.
             let k2 = s.open_prompt("web-prod");
             assert!(!s.app.terminal.editor[k2].starting());
