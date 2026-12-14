@@ -44,7 +44,7 @@ use std::time::{Duration, Instant};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use vr_config::{Keymap, Settings};
 use vr_core::place::PlaceId;
-use vr_core::testutil::procfs::{read_once, settled_listing};
+use vr_core::testutil::procfs::{left_this_image, read_once, settled_listing};
 use vr_ide::app::App;
 use vr_ide::clipboard::MemoryClipboard;
 use vr_ide::commands::dialog::DialogAction;
@@ -2586,7 +2586,7 @@ mod sampler_bookkeeping {
     /// A command line read while the process execs is the old one or the new one whole (or
     /// empty while the new program is set up), never the start of one joined to the rest of the
     /// other: a shell with a long command line execs `sleep` with a long one, read over and over
-    /// across that exec.
+    /// across that exec from the moment the shell runs its own image ([`left_this_image`]).
     #[test]
     fn a_command_line_read_across_an_exec_is_one_program_s() {
         use std::os::unix::fs::MetadataExt;
@@ -2617,6 +2617,9 @@ mod sampler_bookkeeping {
             let exe = format!("/proc/{pid}/exe");
             let until = Instant::now() + Duration::from_secs(5);
             let mut reads = 0;
+            if !left_this_image(&pid.to_string(), Duration::from_secs(5)) {
+                torn.push(format!("round {round}: still this image after 5 s"));
+            }
             loop {
                 let cmd = cmdline_of(pid).unwrap_or_default();
                 reads += 1;

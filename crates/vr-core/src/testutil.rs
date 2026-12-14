@@ -689,6 +689,30 @@ pub mod procfs {
         read_once(Path::new(&format!("/proc/{pid}/environ"))).unwrap_or_default()
     }
 
+    /// Waits up to `bound` until the child `pid` runs a memory image of its own, for a child
+    /// started to exec another program: true once its program file (`/proc/<pid>/exe`) is no
+    /// longer this process's, false at the bound. `Command::spawn` without a `pre_exec` hook
+    /// starts the child with `posix_spawn`, which shares this process's memory until the exec
+    /// switches the child to its new image, and `spawn` returns before that switch: until then
+    /// the child's `cmdline`, `environ` and `stat` show this process's own. The program file
+    /// belongs to the image, so a different one means the switch is done.
+    pub fn left_this_image(pid: &str, bound: Duration) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        let file = |p: &str| std::fs::metadata(p).map(|m| (m.dev(), m.ino())).ok();
+        let me = file("/proc/self/exe");
+        let until = Instant::now() + bound;
+        loop {
+            let kid = file(&format!("/proc/{pid}/exe"));
+            if kid.is_some() && kid != me {
+                return true;
+            }
+            if Instant::now() >= until {
+                return false;
+            }
+            std::thread::sleep(Duration::from_micros(100));
+        }
+    }
+
     /// One read of a `/proc/<pid>/task` folder: its thread ids and, when asked, the pids in
     /// every thread's `children` file.
     #[derive(Clone, Debug, Default, PartialEq)]
@@ -826,7 +850,8 @@ pub mod procfs {
 
         /// An environment read while the process execs is whole or empty, never cut short:
         /// a shell started with a 64 KiB variable and a last variable execs `sleep`, and its
-        /// `environ` is read over and over across that exec.
+        /// `environ` is read over and over across that exec, from the moment the shell runs its
+        /// own image ([`left_this_image`]).
         #[test]
         fn read_once_takes_an_environment_whole_across_an_exec() {
             use std::os::unix::fs::MetadataExt;
@@ -852,6 +877,9 @@ pub mod procfs {
                 let exe = format!("/proc/{pid}/exe");
                 let until = Instant::now() + Duration::from_secs(5);
                 let mut reads = 0;
+                if !left_this_image(&pid, Duration::from_secs(5)) {
+                    torn.push(format!("round {round}: still this image after 5 s"));
+                }
                 loop {
                     let env = environ(&pid);
                     reads += 1;
