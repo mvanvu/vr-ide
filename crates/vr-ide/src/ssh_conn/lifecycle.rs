@@ -82,11 +82,7 @@ pub(crate) fn take_owned(app: &mut App, conn: ConnId, place: PlaceId) -> Option<
     if v.live.as_ref().map(|l| l.place) != Some(place) {
         return None;
     }
-    let live = v.live.take();
-    // The connection ends: a restart still running gets no held secret.
-    if let Some(l) = &live {
-        *super::connector::lock(&l.held) = None;
-    }
+    let live = v.take_live();
     v.state = ConnState::Idle;
     v.tabs.clear();
     reg.events.push(ConnEvent::State(conn));

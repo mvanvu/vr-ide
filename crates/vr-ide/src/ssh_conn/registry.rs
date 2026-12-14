@@ -155,15 +155,24 @@ impl ConnView {
         self.held.is_some()
     }
 
-    /// The masters, link and lock of a connection that is up; the lifecycle ends them.
+    /// The masters, link and lock of a connection that is up, taken out to be ended: its restarts
+    /// get no held secret from then on.
     pub fn take_live(&mut self) -> Option<LiveConn> {
-        self.live.take()
+        let live = self.live.take();
+        if let Some(l) = &live {
+            *super::connector::lock(&l.held) = None;
+        }
+        live
     }
 
     /// Drops the in-memory secret (an edit of the entry's binding fields, a removal, a rejected
-    /// login), also the copy the live connection's restarts read.
+    /// login, a Disconnect), also the copy the live connection's restarts read; a typed secret
+    /// whose keyring write still runs is not held when the keyring refuses it.
     pub fn drop_held(&mut self) {
         self.held = None;
+        if let Some(st) = &mut self.storing {
+            st.hold = false;
+        }
         if let Some(live) = &self.live {
             *super::connector::lock(&live.held) = None;
         }
@@ -270,6 +279,9 @@ struct Storing {
     binding: [u8; 32],
     /// `None`: stored; `Some`: the keyring refused it and the secret comes back.
     rx: Receiver<Option<Secret>>,
+    /// A refused secret is held for this run; `false` once the held secret was dropped while the
+    /// write ran ([`ConnView::drop_held`]).
+    hold: bool,
 }
 
 struct TestRun {
@@ -728,14 +740,20 @@ fn on_up(a: &mut Attempt, ctx: &mut Ctx<'_>) {
             let _ = tx.send(back);
         });
     if spawned.is_ok() {
-        *storing = Some(Storing { kind, binding, rx });
+        *storing = Some(Storing {
+            kind,
+            binding,
+            rx,
+            hold: true,
+        });
     }
 }
 
 /// A typed secret's trip into the keyring ended: stored, or kept in memory for this run while
-/// the entry still has the binding it was typed for. A kept secret also goes to the restarts of
-/// the live connection when that connection was made with the same binding (D-SSH2-88); one of
-/// another binding never reaches them (SEC-S2-9).
+/// the entry still has the binding it was typed for and the held secret was not dropped while
+/// the write ran (Disconnect, Remove, a rejection, a binding Edit). A kept secret also goes to
+/// the restarts of the live connection when that connection was made with the same binding
+/// (D-SSH2-88); one of another binding never reaches them (SEC-S2-9).
 fn pump_storing(view: &mut ConnView) {
     let Some(st) = &view.storing else {
         return;
@@ -749,7 +767,7 @@ fn pump_storing(view: &mut ConnView) {
             view.storing = None;
         }
         Ok(Some(secret)) => {
-            if st.binding == secret_store::binding(&view.entry, st.kind) {
+            if st.hold && st.binding == secret_store::binding(&view.entry, st.kind) {
                 let held = Held {
                     kind: st.kind,
                     binding: st.binding,
@@ -1359,7 +1377,7 @@ pub fn retry(app: &mut App, id: ConnId) {
     let Some(v) = reg.get_mut(&id) else {
         return;
     };
-    let Some(mut live) = v.live.take() else {
+    let Some(mut live) = v.take_live() else {
         return;
     };
     v.refill = Some(place);

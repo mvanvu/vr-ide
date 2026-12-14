@@ -103,6 +103,8 @@ struct Rig {
     /// The connection whose lock a master's end looks at.
     lock_of: Mutex<Option<ConnId>>,
     install: tempfile::TempDir,
+    /// A connect starts its helper only while this is free (a helper start that outlasts a stop).
+    helper_gate: Mutex<()>,
 }
 
 impl Rig {
@@ -272,6 +274,7 @@ impl Backend for FakeBackend {
         _steps: Sender<Step>,
         _cancel: Arc<AtomicBool>,
     ) -> Result<Remote, ConnectError> {
+        drop(self.0.helper_gate.lock().unwrap_or_else(|e| e.into_inner()));
         (self.0.helpers.lock().unwrap().pop_front()).ok_or(ConnectError::MasterGone)
     }
 
@@ -448,6 +451,7 @@ impl World {
             handles: Mutex::default(),
             lock_of: Mutex::new(Some(A)),
             install: tempfile::tempdir().unwrap(),
+            helper_gate: Mutex::new(()),
         });
         let store = Arc::new(MemoryStore::new(StoreKind::SecretService));
         let remote_fake = crate::remote_connect_tests::Fake::new(true);
@@ -2084,6 +2088,93 @@ fn an_edit_while_the_keyring_write_runs_holds_nothing_for_the_reconnects() {
     w.until("the write ended", |w| !registry::list(&w.app)[0].storing());
     assert!(!holds(&w));
     assert_eq!(cell_text(&cell), None);
+    disconnect(&mut w.app, A);
+    crate::remote::wait_closed(&mut w.app);
+}
+
+// ---- D-SSH2-89: a held secret dropped while the keyring write runs stays dropped ----
+
+fn asks(w: &World) -> usize {
+    let asked = |e: &&ConnEvent| matches!(e, ConnEvent::AskSecret { .. });
+    w.events.iter().filter(asked).count()
+}
+
+/// D-SSH2-89: Disconnect while the keyring write of the typed password still runs; the keyring
+/// refuses it after: nothing is held, the restarts' cell stays empty and the next Connect asks.
+#[test]
+fn a_disconnect_while_the_keyring_write_runs_leaves_nothing_held_and_the_next_connect_asks() {
+    let (mut w, sets) = refusing_world();
+    let gate = sets.gate.lock().unwrap();
+    connect_typed(&mut w, "typed", true);
+    let cell = restarts_cell(&mut w);
+    disconnect(&mut w.app, A);
+    drop(gate);
+    w.until("the write ended", |w| !registry::list(&w.app)[0].storing());
+    assert!(!holds(&w), "dropped by the Disconnect");
+    assert_eq!(cell_text(&cell), None);
+    crate::remote::wait_closed(&mut w.app);
+
+    w.rig.hold_login.store(true, Ordering::SeqCst);
+    let before = w.rig.registered.lock().unwrap().len();
+    let asked = asks(&w);
+    registry::connect(&mut w.app, A, Started::User);
+    w.until("registered", |w| {
+        w.rig.registered.lock().unwrap().len() > before
+    });
+    ask_connect(&w, PromptClass::Password, "u");
+    w.until("asked", |w| asks(w) > asked);
+    assert!(!lines(&w.rig.log).contains(&"secret:u:typed".to_string()));
+    registry::stop(&mut w.app, A);
+    w.until("stopped", |w| !registry::list(&w.app)[0].busy());
+}
+
+/// SEC-S2-10: Remove while an attempt still runs keeps the view until that attempt ends; a
+/// keyring write of a typed password refused meanwhile holds nothing.
+#[test]
+fn a_remove_whose_view_stays_for_an_attempt_holds_nothing_when_the_write_is_refused_later() {
+    let (mut w, sets) = refusing_world();
+    let gate = sets.gate.lock().unwrap();
+    connect_typed(&mut w, "typed", false);
+    let rig = w.rig.clone();
+    let helper = rig.helper_gate.lock().unwrap();
+    w.rig.new_helper();
+    registry::connect(&mut w.app, A, Started::User);
+    w.until("starting the helper", |w| {
+        matches!(w.state(A), Some(ConnState::Busy(Busy::StartingHelper)))
+    });
+    remove(&mut w.app, A).expect("removed");
+    assert_eq!(registry::list(&w.app).len(), 1, "kept for its attempt");
+    drop(gate);
+    w.until("the write ended", |w| !registry::list(&w.app)[0].storing());
+    assert!(!holds(&w), "dropped by the Remove");
+    drop(helper);
+    w.until("the view is gone", |w| registry::list(&w.app).is_empty());
+    crate::remote::wait_closed(&mut w.app);
+}
+
+/// A retry that builds the link again takes the old connection out: its restarts get no held
+/// secret while it retires; the view keeps it for the new connect.
+#[test]
+fn a_retry_that_rebuilds_the_link_empties_the_old_restarts_cell() {
+    let mut w = World::one(AuthKind::Password);
+    w.app
+        .ssh
+        .registry
+        .get_mut(&A)
+        .unwrap()
+        .hold(SecretKind::Password, Secret::new(b"held".to_vec()));
+    let old = w.up(A);
+    let cell = restarts_cell(&mut w);
+    assert_eq!(cell_text(&cell).as_deref(), Some("held"));
+    ends_with(&mut w, old, || ConnectError::Proto { server: 9 });
+    w.rig.new_helper();
+    registry::retry(&mut w.app, A);
+    assert!(registry::list(&w.app)[0].busy(), "a new connect");
+    assert_eq!(cell_text(&cell), None, "the old restarts' copy");
+    assert!(holds(&w), "kept for the new connect");
+    w.until("connected again", |w| {
+        matches!(w.state(A), Some(ConnState::Connected { .. }))
+    });
     disconnect(&mut w.app, A);
     crate::remote::wait_closed(&mut w.app);
 }
