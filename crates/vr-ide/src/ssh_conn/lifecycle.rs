@@ -140,10 +140,10 @@ fn end_conn(app: &mut App, id: ConnId) -> bool {
 }
 
 /// Remove of connection `id`: the entry leaves the store with its id on `pending_delete` (one
-/// write; a refusal changes nothing else), then a running attempt stops, a connection that is up
-/// ends with the forget clean-up (its helper removed over its own link with the install folder
-/// of its own connect, its recovery copies), the secret held in memory goes, and both secrets are
-/// deleted on a worker (a failure keeps the id pending and says so).
+/// write; a refusal changes nothing else), then the secret held in memory goes (the restarts'
+/// copy too), a running attempt stops, a connection that is up ends with the forget clean-up
+/// (its helper removed over its own link with the install folder of its own connect, its
+/// recovery copies), and both secrets are deleted on a worker (a failure keeps the id pending and says so).
 pub fn remove(app: &mut App, id: ConnId) -> Result<(), RemoveError> {
     let Some(state_dir) = app.state_dir.clone() else {
         return Err(RemoveError::NoState);
@@ -153,6 +153,8 @@ pub fn remove(app: &mut App, id: ConnId) -> Result<(), RemoveError> {
         .map_err(RemoveError::Store)?;
     let place = registry::kept_place(app, id);
     let view = app.ssh.registry.get_mut(&id).map(|v| {
+        // D-SSH2-5: the held secret goes first, also the copy the connection's restarts read.
+        v.drop_held();
         v.take_refill();
         (v.entry.clone(), v.has_attempt(), place, v.storing())
     });
@@ -171,7 +173,6 @@ pub fn remove(app: &mut App, id: ConnId) -> Result<(), RemoveError> {
     }
     let reg = &mut app.ssh.registry;
     if let Some(v) = reg.get_mut(&id) {
-        v.drop_held();
         v.gone = true;
     }
     reg.conns.retain(|v| !(v.gone && !v.has_attempt()));

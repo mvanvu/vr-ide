@@ -358,6 +358,12 @@ fn draft_entry(id: ConnId, d: &Draft) -> SavedConnection {
     }
 }
 
+/// The entry a question of `attempt` names: the one that attempt contacts, not an Edit saved
+/// while it runs (CWE-451).
+fn asked_entry(app: &App, id: ConnId, attempt: u64) -> Option<SavedConnection> {
+    registry::attempt_entry(app, id, attempt).or_else(|| entry_of(app, id))
+}
+
 /// The entry of `id`: a test's (newest first), the registry's, an entry that failed at load,
 /// or one removed in this run.
 fn entry_of(app: &App, id: ConnId) -> Option<SavedConnection> {
@@ -572,7 +578,7 @@ fn route(app: &mut App, e: ConnEvent) {
             fingerprint,
         } => {
             let user = asked_by_user(app, id);
-            let Some(entry) = entry_of(app, id) else {
+            let Some(entry) = asked_entry(app, id, attempt) else {
                 return registry::answer_host_key(app, id, attempt, false);
             };
             // A refusal (automatic attempt, unparsed prompt) answers through the dialogs.
@@ -588,7 +594,7 @@ fn route(app: &mut App, e: ConnEvent) {
             kind,
             why,
         } => {
-            let entry = entry_of(app, id).filter(|_| asked_by_user(app, id));
+            let entry = asked_entry(app, id, attempt).filter(|_| asked_by_user(app, id));
             let Some(entry) = entry else {
                 return registry::answer_secret(app, id, attempt, None);
             };
@@ -738,19 +744,24 @@ fn leave(app: &mut App, id: ConnId, choice: Leave) {
             }
             rlife::Saving::Stopped => {}
         },
-        Leave::Discard if unsaved => match app.keep_discarded(&docs) {
-            Ok(files) => {
-                if !files.is_empty() {
-                    let list: Vec<String> = files.iter().map(|f| f.display().to_string()).collect();
-                    let text = app.tf("quit.kept", &[("files", &list.join(", "))]);
-                    app.info(text);
-                }
-                lifecycle::disconnect(app, id);
-            }
+        Leave::Discard if unsaved => match keep_and_tell(app, &docs) {
+            Ok(()) => lifecycle::disconnect(app, id),
             Err(e) => app.error(e),
         },
         Leave::SaveAll | Leave::Discard | Leave::Disconnect => lifecycle::disconnect(app, id),
     }
+}
+
+/// Keeps the unsaved text of documents `docs` in the recovery folder and names the copies in
+/// the `quit.kept` notice (no notice when nothing was kept); the error when it could not be kept.
+pub(super) fn keep_and_tell(app: &mut App, docs: &[usize]) -> Result<(), String> {
+    let files = app.keep_discarded(docs)?;
+    if !files.is_empty() {
+        let list: Vec<String> = files.iter().map(|f| f.display().to_string()).collect();
+        let text = app.tf("quit.kept", &[("files", &list.join(", "))]);
+        app.info(text);
+    }
+    Ok(())
 }
 
 /// The open documents of place `place`.

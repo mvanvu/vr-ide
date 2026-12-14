@@ -1022,6 +1022,8 @@ pub enum MemOp {
 pub struct MemoryStore {
     kind: StoreKind,
     state: std::sync::Mutex<MemState>,
+    /// Every `get` waits here after it is recorded (see [`MemoryStore::hold_gets`]).
+    gets: std::sync::Mutex<()>,
 }
 
 #[cfg(test)]
@@ -1038,6 +1040,7 @@ impl MemoryStore {
         MemoryStore {
             kind,
             state: Default::default(),
+            gets: Default::default(),
         }
     }
 
@@ -1048,6 +1051,12 @@ impl MemoryStore {
             Some(err) => state.fail.insert(op, err),
             None => state.fail.remove(&op),
         };
+    }
+
+    /// Holds every `get` after it is recorded until the guard drops, as a keyring waits on its
+    /// unlock prompt.
+    pub fn hold_gets(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.gets.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Every call so far, in order.
@@ -1097,7 +1106,9 @@ impl SecretStore for MemoryStore {
     }
 
     fn get(&self, id: &ConnId, kind: SecretKind) -> Result<Option<StoredSecret>, StoreError> {
-        self.begin(MemOp::Get, id, kind)?;
+        let begun = self.begin(MemOp::Get, id, kind);
+        drop(self.hold_gets());
+        begun?;
         Ok(self.lock().values.get(&(*id, kind)).map(|v| decode(v)))
     }
 

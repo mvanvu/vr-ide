@@ -840,9 +840,7 @@ fn on_question(a: &mut Attempt, ctx: &mut Ctx<'_>, q: Question, now: Instant) {
 /// sign-in expects, or a binding of the attempt's entry that differs from the saved entry's
 /// (an Edit saved while the attempt runs), gets nothing.
 fn on_secret_question(a: &mut Attempt, ctx: &mut Ctx<'_>, kind: SecretKind, reply: Box<dyn Reply>) {
-    if expected_kind(&ctx.current.auth) != Some(kind)
-        || secret_store::binding(ctx.entry, kind) != secret_store::binding(ctx.current, kind)
-    {
+    if expected_kind(&ctx.current.auth) != Some(kind) || edited_since(ctx, kind) {
         let _ = reply.refuse();
         a.set_verdict(Fail::NeedsInput { jump: false }, None);
         return;
@@ -862,6 +860,13 @@ fn on_secret_question(a: &mut Attempt, ctx: &mut Ctx<'_>, kind: SecretKind, repl
         }
     }
     ask_keyring(a, ctx, kind, reply);
+}
+
+/// The saved entry was edited since the attempt started in a field the `kind` secret is bound to
+/// (an Edit saved while it runs): the attempt gets no secret and nobody is asked for one, so no
+/// dialog names a host the attempt does not contact (CWE-451, SEC-S2-9).
+fn edited_since(ctx: &Ctx<'_>, kind: SecretKind) -> bool {
+    secret_store::binding(ctx.entry, kind) != secret_store::binding(ctx.current, kind)
 }
 
 /// Looks the secret up on a keyring worker. A test never deletes a mismatched secret: the
@@ -914,13 +919,14 @@ fn peek(
 }
 
 /// The keyring answered: its secret goes to the master; without one, the user is asked, and
-/// an automatic connect refuses and stops. A secret bound to a newer saved entry means this
-/// attempt's entry was edited: nothing is given and nobody is asked.
+/// an automatic connect refuses and stops. A secret bound to a newer saved entry, or an Edit of a
+/// binding field saved while the keyring answered, means this attempt's entry is not the saved
+/// one any more: nothing is given and nobody is asked.
 fn on_keyring(a: &mut Attempt, ctx: &mut Ctx<'_>, ans: KeyAnswer) {
     let Some((kind, reply)) = a.secret_wait.take() else {
         return;
     };
-    if let Err(GrantError::Newer { .. }) = ans.result {
+    if edited_since(ctx, kind) || matches!(ans.result, Err(GrantError::Newer { .. })) {
         let _ = reply.refuse();
         a.set_verdict(Fail::NeedsInput { jump: false }, None);
         return ctx.busy(Busy::Connecting);
@@ -1515,16 +1521,28 @@ pub fn answer_host_key(app: &mut App, id: ConnId, attempt: u64, accept: bool) {
 
 /// The user's answer to the secret question of `attempt`: `None` (cancelled) refuses it and
 /// stops the attempt, which ends as Idle, or as the locked keyring or mismatched secret that
-/// made a connect ask (F14, F15). A typed secret is stored once the login succeeds.
+/// made a connect ask (F14, F15). A typed secret is stored once the login succeeds. A secret
+/// typed after an Edit of a binding field was saved is not given: the dialog named the entry the
+/// attempt contacts, which is not the saved one any more (CWE-451, SEC-S2-9).
 pub fn answer_secret(app: &mut App, id: ConnId, attempt: u64, secret: Option<Secret>) {
     let reg = &mut app.ssh.registry;
+    let current = reg.get_mut(&id).map(|v| v.entry.clone());
     let Some((a, test)) = attempt_of(reg, id, attempt) else {
         return;
     };
     let Some((kind, reply)) = a.secret_wait.take() else {
         return;
     };
+    let edited = !test
+        && current.is_some_and(|c| {
+            secret_store::binding(&a.entry, kind) != secret_store::binding(&c, kind)
+        });
     match secret {
+        Some(_) if edited => {
+            let _ = reply.refuse();
+            a.cancelled_as = None;
+            a.set_verdict(Fail::NeedsInput { jump: false }, None);
+        }
         Some(secret) => {
             if !test {
                 a.typed = Some(Secret::new(secret.expose().to_vec()));
@@ -1543,6 +1561,20 @@ pub fn answer_secret(app: &mut App, id: ConnId, attempt: u64, secret: Option<Sec
             a.cancel.store(true, Ordering::SeqCst);
         }
     }
+}
+
+/// The entry running attempt `attempt` of connection `id` contacts (a test's: the form's entry),
+/// which an Edit saved meanwhile does not change; its questions name this entry.
+pub fn attempt_entry(app: &App, id: ConnId, attempt: u64) -> Option<SavedConnection> {
+    let reg = &app.ssh.registry;
+    let conn = (reg.conns.iter().filter(|v| v.entry.id == id))
+        .find_map(|v| v.attempt.as_ref().filter(|a| a.n == attempt));
+    if let Some(a) = conn {
+        return Some(SavedConnection::clone(&a.entry));
+    }
+    (reg.tests.iter())
+        .find(|r| r.entry.id == id && r.attempt.n == attempt)
+        .map(|r| r.entry.clone())
 }
 
 /// The events since the last call.
@@ -1703,13 +1735,8 @@ fn place(app: &mut App, up: Up) {
 /// stays, no longer tied to the connection, and the error shows.
 fn leave_old_place(app: &mut App, place: PlaceId, id: ConnId) {
     let docs = super::actions::place_docs(app, place);
-    match app.keep_discarded(&docs) {
-        Ok(files) => {
-            if !files.is_empty() {
-                let list: Vec<String> = files.iter().map(|f| f.display().to_string()).collect();
-                let text = app.tf("quit.kept", &[("files", &list.join(", "))]);
-                app.info(text);
-            }
+    match super::actions::keep_and_tell(app, &docs) {
+        Ok(()) => {
             crate::remote::lifecycle::disconnect_place_then(app, place, None);
         }
         Err(e) => {

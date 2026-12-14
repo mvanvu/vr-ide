@@ -1839,3 +1839,25 @@ fn a_place_left_by_a_failed_login_stop_retry_is_closed_by_disconnect_and_remove(
         crate::remote::wait_closed(&mut w.app);
     }
 }
+
+/// D-SSH2-5: Remove drops the held secret first, also the copy the connection's restarts read.
+#[test]
+fn remove_drops_the_held_secret_the_restarts_read() {
+    let mut w = World::one(AuthKind::Password);
+    w.app
+        .ssh
+        .registry
+        .get_mut(&A)
+        .unwrap()
+        .hold(SecretKind::Password, Secret::new(b"held".to_vec()));
+    w.up(A);
+    let live = w.app.ssh.registry.get_mut(&A).unwrap().live.as_ref();
+    let cell = live.expect("up").held.clone();
+    assert!(crate::ssh_conn::connector::lock(&cell).is_some());
+    remove(&mut w.app, A).expect("removed");
+    assert!(
+        crate::ssh_conn::connector::lock(&cell).is_none(),
+        "the restarts' copy is gone"
+    );
+    crate::remote::wait_closed(&mut w.app);
+}
