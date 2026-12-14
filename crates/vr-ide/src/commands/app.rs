@@ -122,19 +122,8 @@ fn quit_work_text(app: &App, ssh: String) -> String {
     if super::terminal::unconfirmed_running_message(app).is_none() {
         return ssh;
     }
-    let remote = (app.terminal.tabs.iter())
-        .filter(|t| t.is_remote() && t.running())
-        .count();
-    let local = app.terminal.running() - remote;
     let mut parts = vec![ssh];
-    match local {
-        0 => {}
-        1 => parts.push(app.t("terminal.quit_one").to_string()),
-        n => parts.push(app.tf("terminal.quit_many", &[("n", &n)])),
-    }
-    if super::cleanup::running(app) {
-        parts.push(app.t("quit.cleanup_running").to_string());
-    }
+    parts.extend(super::terminal::running_parts(app, false));
     parts.join(" ")
 }
 

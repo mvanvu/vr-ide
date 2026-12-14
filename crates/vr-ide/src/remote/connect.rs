@@ -1,7 +1,6 @@
 //! The ssh side of an SSH place's connection (02_plan-remote.md "vr-remote client"): the
-//! [`Backend`] that runs ssh, the [`Link`] it plans, the helper source and options of a
-//! [`Request`], the started helper handed to the window ([`Connected`]), and the texts of a
-//! connect failure.
+//! [`Backend`] that runs ssh, the [`Link`] it plans, the helper source, the started helper handed to the window
+//! ([`Connected`]), and the texts of a connect failure.
 //!
 //! Every [`Backend`] method may block for seconds: callers run them on worker threads only, and
 //! tests replace ssh with a fake.
@@ -188,47 +187,6 @@ pub fn internal_vars(vars: impl Iterator<Item = (OsString, OsString)>) -> Vec<Os
     vars.map(|(k, _)| k)
         .filter(|k| k.as_bytes().starts_with(b"VR_IDE_"))
         .collect()
-}
-
-/// A connect to one target: the target, its folders, the install folder and the process
-/// environment ssh runs with.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Request {
-    /// As the user gave it; checked by [`crate::ssh::Target::parse`] before anything runs.
-    pub target: String,
-    /// The server folders to open.
-    pub folders: Vec<PathBuf>,
-    /// `remote.install_dir` (vr-config validates it too; a connect parses it again before use,
-    /// SEC-R1).
-    pub install_dir: String,
-    pub helper: HelperSource,
-    pub state_dir: PathBuf,
-    pub runtime_dir: Option<PathBuf>,
-    pub path_env: OsString,
-    pub env_remove: Vec<OsString>,
-}
-
-impl Request {
-    /// A request with the process environment: `PATH`, `$XDG_RUNTIME_DIR`, vr-ide's own
-    /// variables withheld, the helper beside this binary or in the user's cache.
-    pub fn from_env(
-        target: &str,
-        folders: Vec<PathBuf>,
-        install_dir: &str,
-        helper_download: bool,
-        state_dir: PathBuf,
-    ) -> Request {
-        Request {
-            target: target.to_string(),
-            folders,
-            install_dir: install_dir.to_string(),
-            helper: HelperSource::from_env(helper_download),
-            state_dir,
-            runtime_dir: std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from),
-            path_env: std::env::var_os("PATH").unwrap_or_default(),
-            env_remove: internal_vars(std::env::vars_os()),
-        }
-    }
 }
 
 /// A started helper, handed to the window ([`super::start_handover`]).
