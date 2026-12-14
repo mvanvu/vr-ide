@@ -1907,7 +1907,8 @@ fn ssh_with_sshfp(sshd: &RealSshd, sshfp: Option<&str>) {
 /// D-SSH2-79 with `VerifyHostKeyDNS yes` and a host name ssh looks up: an SSHFP record that does
 /// not match the server's key → no dialog, the row shows its own blocking reason, known_hosts
 /// untouched, no master left. Then with no SSHFP record the same question opens the dialog
-/// (AC-4).
+/// (AC-4). Last, with another key in known_hosts and the record still not matching, the end is
+/// a changed key (F6).
 #[test]
 fn real_sshd_sshfp_mismatch_is_refused_without_a_dialog() {
     let test = "real_sshd_sshfp_mismatch_is_refused_without_a_dialog";
@@ -1991,6 +1992,56 @@ fn real_sshd_sshfp_mismatch_is_refused_without_a_dialog() {
         fs::read(&sshd.known_hosts).unwrap(),
         b"",
         "Cancel wrote nothing"
+    );
+    assert!(
+        common::wait_for(common::T, || masters_of(&w.state).is_empty()),
+        "no master left"
+    );
+
+    // known_hosts holds another key for the host and the SSHFP record does not match either:
+    // ssh prints its SSHFP block, then its changed-key block. That is a changed key (F6) with
+    // the `ssh-keygen -R` hint, still without a dialog.
+    let other = sshd.dir.join("other_host_key");
+    common::keygen(&other, "");
+    let key = fs::read_to_string(other.with_extension("pub")).unwrap();
+    fs::write(
+        &sshd.known_hosts,
+        format!("[localhost]:{} {key}", sshd.port),
+    )
+    .unwrap();
+    let before = fs::read(&sshd.known_hosts).unwrap();
+    ssh_with_sshfp(&sshd, Some(&"0".repeat(64)));
+    w.menu(SshAction::Connect, id);
+    w.until_with(
+        "the changed key",
+        |w| {
+            assert!(
+                w.ask().is_none(),
+                "a changed key never asks: {:?}",
+                w.message()
+            )
+        },
+        |w| {
+            matches!(
+                w.state(id),
+                Some(ConnState::Failed {
+                    fail: Fail::HostKeyChanged { .. } | Fail::HostKeyDnsMismatch,
+                    ..
+                })
+            )
+        },
+    );
+    match w.state(id) {
+        Some(ConnState::Failed {
+            fail: Fail::HostKeyChanged { hint },
+            ..
+        }) => assert!(hint.contains("ssh-keygen -R"), "{hint}"),
+        other => panic!("not host key changed: {other:?}; sshd log {}", sshd.log()),
+    }
+    assert_eq!(
+        fs::read(&sshd.known_hosts).unwrap(),
+        before,
+        "known_hosts untouched"
     );
     assert!(
         common::wait_for(common::T, || masters_of(&w.state).is_empty()),

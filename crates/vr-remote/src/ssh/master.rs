@@ -463,11 +463,12 @@ fn port_user_pairs(words: &[OsString]) -> bool {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MasterExit {
     /// ssh's `REMOTE HOST IDENTIFICATION HAS CHANGED` warning, then its refusal: blocking, there
-    /// is no way to accept it.
+    /// is no way to accept it. Also when an SSHFP warning came before it: known_hosts holds
+    /// another key for the host.
     HostKeyChanged,
     /// `Host key verification failed.` after ssh's line that the host's SSHFP record in DNS does
-    /// not match the key it sent (`VerifyHostKeyDNS`): blocking, like a changed key, but no
-    /// known_hosts line is involved.
+    /// not match the key it sent (`VerifyHostKeyDNS`), with no changed-key warning after it:
+    /// blocking, like a changed key, but known_hosts has no line to remove.
     HostKeyDnsMismatch,
     /// `Host key verification failed.` without the changed-key warning: an unknown key was
     /// refused (the askpass answer was no, or `StrictHostKeyChecking=yes`).
@@ -519,8 +520,8 @@ const SERVER_TEXT: [&str; 4] = [
 ///
 /// The host key classes (SEC-S2-18) are read only from ssh's own lines: those before the first
 /// line that holds [`SERVER_TEXT`], and none at all from a tail cut at its start (it may have
-/// lost that line). `HostKeyChanged` needs ssh's warning line followed by its refusal line,
-/// `HostKeyDnsMismatch` ssh's SSHFP line followed by its refusal line. A
+/// lost that line). Before ssh's refusal line, the last of its warning lines names the class:
+/// its changed-key line `HostKeyChanged`, its SSHFP line `HostKeyDnsMismatch`. A
 /// refused login may still be read from server text: a wrong match there only stops automation.
 pub fn classify_exit(code: Option<i32>, tail: &[u8]) -> MasterExit {
     if code != Some(255) {
@@ -541,12 +542,17 @@ pub fn classify_exit(code: Option<i32>, tail: &[u8]) -> MasterExit {
     let refused = own.iter().position(|l| *l == HOST_KEY_FAILED_LINE);
     if let Some(at) = refused {
         let before = own.get(..at).unwrap_or_default();
-        if before.contains(&SSHFP_UPDATE_LINE) {
-            MasterExit::HostKeyDnsMismatch
-        } else if before.iter().any(|l| l.starts_with(CHANGED_KEY_LINE)) {
-            MasterExit::HostKeyChanged
-        } else {
-            MasterExit::HostKeyFailed
+        // ssh prints its SSHFP block before it checks known_hosts, so a changed known_hosts
+        // key's block comes after it: the last warning line decides.
+        let last = before
+            .iter()
+            .rev()
+            .copied()
+            .find(|l| *l == SSHFP_UPDATE_LINE || l.starts_with(CHANGED_KEY_LINE));
+        match last {
+            Some(SSHFP_UPDATE_LINE) => MasterExit::HostKeyDnsMismatch,
+            Some(_) => MasterExit::HostKeyChanged,
+            None => MasterExit::HostKeyFailed,
         }
     } else if lines
         .iter()

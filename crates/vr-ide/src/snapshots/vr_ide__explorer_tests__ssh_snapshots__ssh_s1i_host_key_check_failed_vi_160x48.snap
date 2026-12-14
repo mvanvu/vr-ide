@@ -9,7 +9,7 @@ expression: term.backend()
 "▸ ! c1-ho  deploy@host.example         │                                                                                                                        "
 "  khóa máy chủ lỗi                     │                                                                                                                        "
 "▸ ! c2-ho  deploy@host.example         │                                                                                                                        "
-"  SSHFP không khớp                     │                                                                                                                        "
+"  SSHFP không khớp · Chi tiết          │                                                                                                                        "
 "                                       │                                                                                                                        "
 "                                       │                                                                                                                        "
 "                                       │                                                                                                                        "

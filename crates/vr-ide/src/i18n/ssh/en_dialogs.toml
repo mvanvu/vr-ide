@@ -15,6 +15,7 @@ hkc_body = "The host key of {host} is not the one saved in ~/.ssh/known_hosts. T
 hkc_fix = "If you know why it changed, remove the old key in a terminal, then connect again:"
 hkc_copy = "Copy Command"
 hkc_notice = "{name}: the host key of {host} changed; not connected (Details in its explorer menu)"
+hkd_notice = "{name}: the host key of {host} does not match its SSHFP record; not connected (Details in its explorer menu)"
 hk_dns_body = "The host key {host} sent does not match the SSHFP record published for it in DNS. Someone may be intercepting the connection, or the record is out of date. vr-ide does not connect. Check the key's fingerprint with the server's administrator over another channel; if the server's key really changed, update its SSHFP record in DNS, then connect again."
 ssh_said = "ssh said: {text}"
 details_title = "{name}: {reason}"

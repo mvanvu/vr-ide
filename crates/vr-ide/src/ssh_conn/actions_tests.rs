@@ -550,6 +550,29 @@ fn a_failure_is_told_once_per_state() {
     assert_eq!(w.app.notices.iter().filter(|n| n.text == text).count(), 1);
 }
 
+/// D-SSH2-82: an SSHFP mismatch (an automatic reconnect included) is told as a warning, like a
+/// changed key, once per state.
+#[test]
+fn an_sshfp_mismatch_is_told_once_as_a_warning() {
+    let mut w = W::new();
+    let a = w.add("web-prod");
+    w.tick();
+    w.set_state(
+        a,
+        ConnState::Failed {
+            fail: Fail::HostKeyDnsMismatch,
+            details: None,
+        },
+    );
+    w.event(ConnEvent::State(a));
+    w.event(ConnEvent::State(a));
+    w.tick();
+    let text = w.note(Note::HostKeyDnsMismatch, a);
+    let told: Vec<_> = w.app.notices.iter().filter(|n| n.text == text).collect();
+    assert_eq!(told.len(), 1, "{:?}", w.app.notices);
+    assert_eq!(told[0].level, crate::app::NoticeLevel::Warning);
+}
+
 // ---- store, rows, form ----
 
 #[test]

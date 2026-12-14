@@ -200,14 +200,9 @@ pub fn status_forms(lang: Lang, state: &ConnState) -> Vec<Vec<Piece>> {
                 ),
                 only(i18n::t(lang, "ssh_conn.row_host_key_changed_short")),
             ],
-            Fail::HostKeyDnsMismatch => vec![
-                with(
-                    lang,
-                    i18n::t(lang, "ssh_conn.row_hk_dns_mismatch"),
-                    &[Details],
-                ),
-                only(i18n::t(lang, "ssh_conn.row_hk_dns_mismatch_short")),
-            ],
+            Fail::HostKeyDnsMismatch => {
+                detail_class(lang, i18n::t(lang, "ssh_conn.row_hk_dns_mismatch"))
+            }
             Fail::KeyringLocked => {
                 let w = i18n::t(lang, "ssh_conn.row_keyring_locked");
                 vec![with(lang, w, &[Retry]), only(w)]

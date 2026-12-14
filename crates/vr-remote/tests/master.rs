@@ -1229,6 +1229,23 @@ fn master_sshfp_mismatch_is_read_from_ssh_s_own_lines() {
         classify_exit(Some(255), changed_only.as_bytes()),
         MasterExit::HostKeyChanged
     );
+    // known_hosts holds another key and the SSHFP record does not match either (10.2p1 with
+    // VerifyHostKeyDNS yes or ask): ssh's changed-key block follows its SSHFP block, so this is
+    // a changed key whose known_hosts line must go. Read at question time it still refuses.
+    let warning = SSHFP_MISMATCH_STDERR.replace(&format!("{update}\r\n"), "");
+    let both = format!(
+        "{SSHFP_MISMATCH_STDERR}{warning}\
+         Add correct host key in /home/user/.ssh/known_hosts to get rid of this message.\r\n\
+         Offending ED25519 key in /home/user/.ssh/known_hosts:1\r\n  remove with:\r\n  \
+         ssh-keygen -f '/home/user/.ssh/known_hosts' -R '[host.example]:2222'\r\n\
+         Host key for [host.example]:2222 has changed and you have requested strict checking.\r\n\
+         Host key verification failed.\r\n"
+    );
+    assert_eq!(
+        classify_exit(Some(255), both.as_bytes()),
+        MasterExit::HostKeyChanged
+    );
+    assert!(host_key_dns_mismatch(both.as_bytes()));
     // The SSHFP line after ssh's refusal, or only in text the server chose, is not read.
     let after = format!("Host key verification failed.\r\n{update}\r\n");
     assert_eq!(

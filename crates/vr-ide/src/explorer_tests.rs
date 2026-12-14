@@ -2991,6 +2991,15 @@ mod ssh_rows {
             widest(Lang::En, &other, narrow).unwrap().trim(),
             "other window"
         );
+        // The SSHFP mismatch offers Details in the wide room, like the changed key beside it.
+        let dns = failed(Fail::HostKeyDnsMismatch);
+        for (lang, wide_text, narrow_text) in [
+            (Lang::En, "SSHFP mismatch · Details", "SSHFP mismatch"),
+            (Lang::Vi, "SSHFP không khớp · Chi tiết", "SSHFP không khớp"),
+        ] {
+            assert_eq!(widest(lang, &dns, wide).unwrap().trim(), wide_text);
+            assert_eq!(widest(lang, &dns, narrow).unwrap().trim(), narrow_text);
+        }
         assert!(status_forms(Lang::En, &ConnState::Idle).is_empty());
         assert!(!es::has_status(&ConnState::Idle));
     }

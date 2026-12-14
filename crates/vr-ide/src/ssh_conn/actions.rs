@@ -622,11 +622,11 @@ fn state_changed(app: &mut App, id: ConnId) {
     let note = match fail {
         Fail::HostKeyUnknown => Note::HostKeyUnknown,
         Fail::HostKeyChanged { .. } => Note::HostKeyChanged,
+        Fail::HostKeyDnsMismatch => Note::HostKeyDnsMismatch,
         Fail::Rejected(r) => Note::Rejected(r),
         Fail::KeyringLocked => Note::KeyringLocked,
         Fail::SecretMismatch(k) => Note::Mismatch(k),
         Fail::Offline
-        | Fail::HostKeyDnsMismatch
         | Fail::HostKeyCheckFailed
         | Fail::InvalidEntry
         | Fail::SshTooOld { .. }

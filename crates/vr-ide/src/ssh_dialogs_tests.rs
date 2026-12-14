@@ -592,6 +592,14 @@ fn sshfp_mismatch_details_never_hint_ssh_keygen() {
         assert!(msg.contains("host.example"), "{lang:?}: {msg}");
         assert!(msg.contains("SSHFP"), "{lang:?}: {msg}");
         assert!(fx.clip.contents().is_none(), "{lang:?}");
+        // Its S10 notice (D-SSH2-82) is a warning like the changed key's, without the hint.
+        let (level, note) = ssh_dialogs::note_text(lang, &Note::HostKeyDnsMismatch, &c);
+        assert_eq!(level, NoticeLevel::Warning, "{lang:?}");
+        assert!(
+            note.contains("web-prod") && note.contains("host.example") && note.contains("SSHFP"),
+            "{lang:?}: {note}"
+        );
+        assert!(!note.contains("ssh-keygen"), "{lang:?}: {note}");
     }
     let mut fx = Fx::new();
     ssh_dialogs::show_details(&mut fx.app, &c, &Fail::HostKeyDnsMismatch, None);
@@ -1047,6 +1055,7 @@ fn every_note() -> Vec<Note> {
         Note::HostKeyTimeout,
         Note::HostKeyUnknown,
         Note::HostKeyChanged,
+        Note::HostKeyDnsMismatch,
         Note::Rejected(Rejected::Password),
         Note::Rejected(Rejected::Key),
         Note::Rejected(Rejected::Passphrase),
@@ -1076,6 +1085,10 @@ fn the_notices_read_as_the_spec_says() {
     assert_eq!(
         en(Note::HostKeyChanged),
         "web-prod: the host key of host.example changed; not connected (Details in its explorer menu)"
+    );
+    assert_eq!(
+        en(Note::HostKeyDnsMismatch),
+        "web-prod: the host key of host.example does not match its SSHFP record; not connected (Details in its explorer menu)"
     );
     assert_eq!(
         en(Note::Mismatch(SecretKind::Password)),

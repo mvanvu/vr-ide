@@ -180,6 +180,7 @@ pub enum Note {
     HostKeyTimeout,
     HostKeyUnknown,
     HostKeyChanged,
+    HostKeyDnsMismatch,
     Rejected(Rejected),
     KeyringLocked,
     Mismatch(SecretKind),
@@ -1034,6 +1035,10 @@ pub fn note_text(lang: Lang, note: &Note, conn: &SavedConnection) -> (NoticeLeve
         Note::HostKeyChanged => (
             NoticeLevel::Warning,
             i18n::tf(lang, "ssh_conn.hkc_notice", &nh),
+        ),
+        Note::HostKeyDnsMismatch => (
+            NoticeLevel::Warning,
+            i18n::tf(lang, "ssh_conn.hkd_notice", &nh),
         ),
         Note::Rejected(r) => {
             let reason = super::ssh_form::fail_text(lang, &Fail::Rejected(*r));
