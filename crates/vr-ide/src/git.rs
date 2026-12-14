@@ -1077,13 +1077,13 @@ fn spawn_discovery(git: &mut GitState, root: &Path, generation: u64) -> bool {
                 Err(GitError::GitNotFound) => (None, true, false),
                 Err(e) => (None, false, retryable(&e)),
             };
-            let parent =
-                repo.as_ref()
-                    .filter(|r| r.is_parent_repo_of(&root))
-                    .map(|r| match &home {
-                        Some(h) => home_relative_to(r.workdir(), Some(h)),
-                        None => home_relative(r.workdir()),
-                    });
+            let parent = repo
+                .as_ref()
+                .filter(|r| r.is_parent_repo())
+                .map(|r| match &home {
+                    Some(h) => home_relative_to(r.workdir(), Some(h)),
+                    None => home_relative(r.workdir()),
+                });
             // Asked here, off the UI thread: on the server it is a round trip.
             let (dot_git_dir, retry) = match (&remote, &repo) {
                 (Some(exec), None) if !no_git => match exec.probe(&[&root.join(".git")]) {
