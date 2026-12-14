@@ -192,19 +192,13 @@ fn render_bar(buf: &mut Buffer, area: Rect, app: &App, theme: &Theme) {
         None => app.active_doc(),
     };
     let Some(doc) = doc else {
-        let mut root = if app.workspace.is_empty() {
-            format!(" {}", app.t("welcome.no_folder"))
+        let root = if app.workspace.is_empty() {
+            app.t("welcome.no_folder").to_string()
         } else {
-            format!(" {}", app.workspace.label())
+            app.workspace.label()
         };
-        if let Some(g) = &git {
-            let full = format!("{root} · {}", g.full);
-            root = if width_of(&full) <= width {
-                full
-            } else {
-                format!("{root} · {}", g.short)
-            };
-        }
+        let branch = git.as_ref().map(|g| (g.full.as_str(), g.short.as_str()));
+        let root = workspace_line(&root, branch, width);
         buf.set_stringn(area.x, area.y, root, width, theme.status);
         return;
     };
@@ -331,6 +325,30 @@ fn width_of(s: &str) -> usize {
     Span::raw(s).width()
 }
 
+/// The workspace line ` root · branch`. The branch is never cut: a line too wide first drops
+/// the branch label to its short form, then the root is shortened from the left (its last
+/// folder stays); only when even that leaves no room does the root stay whole.
+fn workspace_line(root: &str, git: Option<(&str, &str)>, width: usize) -> String {
+    let Some((full, short)) = git else {
+        return format!(" {root}");
+    };
+    let line = |r: &str, b: &str| format!(" {r} · {b}");
+    for b in [full, short] {
+        let l = line(root, b);
+        if width_of(&l) <= width {
+            return l;
+        }
+    }
+    for b in [full, short] {
+        let room = width.saturating_sub(width_of(&line("", b)));
+        // The cut mark plus at least one more cell must stay for the root.
+        if room >= 2 {
+            return line(&shorten_left(root, room), b);
+        }
+    }
+    line(root, short)
+}
+
 /// Keeps the end of `s` (the file name) within `room` cells, marking the cut with `…`.
 pub(crate) fn shorten_left(s: &str, room: usize) -> String {
     if Span::raw(s).width() <= room {
@@ -350,4 +368,73 @@ pub(crate) fn shorten_left(s: &str, room: usize) -> String {
         kept.push(c);
     }
     std::iter::once('…').chain(kept.into_iter().rev()).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{width_of, workspace_line};
+
+    const BRANCH: (&str, &str) = ("feature/x", "feature/x");
+
+    #[test]
+    fn long_root_is_shortened_from_the_left_and_the_branch_stays_whole() {
+        let root = "/home/user/project-a/some/very/long/nested/directory/path/to/workspace-root";
+        let line = workspace_line(root, Some(BRANCH), 60);
+        assert!(line.ends_with("workspace-root · feature/x"), "{line}");
+        assert!(line.starts_with(" …"), "{line}");
+        assert_eq!(width_of(&line), 60, "{line}");
+    }
+
+    #[test]
+    fn eighty_and_one_twenty_columns_keep_the_branch() {
+        let root = format!("/home/user/{}workspace-root", "deep-folder/".repeat(12));
+        for w in [80, 120] {
+            let line = workspace_line(&root, Some(BRANCH), w);
+            assert!(line.ends_with(" · feature/x"), "{w}: {line}");
+            assert!(line.contains("workspace-root"), "{w}: {line}");
+            assert_eq!(width_of(&line), w, "{w}: {line}");
+        }
+    }
+
+    #[test]
+    fn a_root_that_fits_is_unchanged() {
+        let want = " /home/user/project-a · feature/x";
+        assert_eq!(
+            workspace_line("/home/user/project-a", Some(BRANCH), 80),
+            want
+        );
+        assert_eq!(
+            workspace_line("/home/user/project-a", Some(BRANCH), 33),
+            want
+        );
+        let no_git = workspace_line("/home/user/project-a", None, 10);
+        assert_eq!(no_git, " /home/user/project-a");
+    }
+
+    #[test]
+    fn a_path_one_cell_too_wide_gets_one_ellipsis() {
+        let line = workspace_line("/home/user/project-a", Some(BRANCH), 32);
+        assert_eq!(line, " …ome/user/project-a · feature/x");
+    }
+
+    #[test]
+    fn wide_characters_count_by_display_width() {
+        let root = "/home/user/项目项目项目项目项目/工作区";
+        let line = workspace_line(root, Some(BRANCH), 30);
+        assert!(line.ends_with("工作区 · feature/x"), "{line}");
+        assert!(width_of(&line) <= 30, "{line}");
+    }
+
+    #[test]
+    fn parent_repo_label_gives_way_to_the_short_form_before_the_root() {
+        let git = Some(("main · parent repo: /x/repo", "main"));
+        let line = workspace_line("/home/user/project-a", git, 30);
+        assert_eq!(line, " /home/user/project-a · main");
+    }
+
+    #[test]
+    fn no_room_for_the_root_keeps_the_old_layout() {
+        let line = workspace_line("/home/user/project-a", Some(BRANCH), 12);
+        assert_eq!(line, " /home/user/project-a · feature/x");
+    }
 }
