@@ -5,7 +5,7 @@ server folder appears in the explorer and a terminal on the server opens full sc
 editing and saving, project search, go to file and the git views all work on the server like on a
 local folder. vr-ide uses your system `ssh` (OpenSSH), so your `~/.ssh/config`, keys, agent and
 known hosts apply as in a terminal. This page is the full description; the short version is in the
-[README](../README.md#ssh-connections-in-the-explorer).
+[README](usage.md#ssh-connections-in-the-explorer).
 
 - [Requirements](#requirements)
 - [Add or edit a connection](#add-or-edit-a-connection)

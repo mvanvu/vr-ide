@@ -243,7 +243,7 @@ A user binding for a plain key in a context wins over that context's built-in ke
 
 ## Keys in the window
 
-vr-ide opens its own window when a display is available (see the README, "Window and terminal");
+vr-ide opens its own window when a display is available (see [usage.md](usage.md#window-and-terminal));
 `--tui` runs it in a terminal instead. In the window every chord the operating system delivers
 reaches vr-ide, so the limits of legacy terminals described in this file (no `ctrl+shift` chords,
 `ctrl+i` as `tab`, `shift+enter` as `enter`, `ctrl+[` as `esc`, the NUL rule for ``ctrl+` ``) do
