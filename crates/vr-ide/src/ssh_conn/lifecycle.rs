@@ -83,6 +83,10 @@ pub(crate) fn take_owned(app: &mut App, conn: ConnId, place: PlaceId) -> Option<
         return None;
     }
     let live = v.live.take();
+    // The connection ends: a restart still running gets no held secret.
+    if let Some(l) = &live {
+        *super::connector::lock(&l.held) = None;
+    }
     v.state = ConnState::Idle;
     v.tabs.clear();
     reg.events.push(ConnEvent::State(conn));
@@ -104,9 +108,13 @@ pub(crate) fn install_dir(app: &App, conn: ConnId, place: PlaceId) -> Option<Ins
 
 /// Disconnect of connection `id`: a running attempt is stopped, a waiting connect dropped; a
 /// connection that is up ends in the module's order, its place and its terminals with it, and
-/// shows Idle with a notice. The question about running programs and unsaved documents is asked
-/// before this (S8).
+/// shows Idle with a notice; the secret held in memory goes, the restarts' copy too
+/// (D-SSH2-88). The question about running programs and unsaved documents is asked before this
+/// (S8).
 pub fn disconnect(app: &mut App, id: ConnId) {
+    if let Some(v) = app.ssh.registry.get_mut(&id) {
+        v.drop_held();
+    }
     if end_conn(app, id) {
         let reg = &mut app.ssh.registry;
         reg.events

@@ -254,6 +254,17 @@ struct Held {
     secret: Secret,
 }
 
+impl Held {
+    /// The copy a live connection's restarts read.
+    fn copy(&self) -> HeldCopy {
+        HeldCopy {
+            kind: self.kind,
+            binding: self.binding,
+            secret: Secret::new(self.secret.expose().to_vec()),
+        }
+    }
+}
+
 struct Storing {
     kind: SecretKind,
     binding: [u8; 32],
@@ -722,7 +733,9 @@ fn on_up(a: &mut Attempt, ctx: &mut Ctx<'_>) {
 }
 
 /// A typed secret's trip into the keyring ended: stored, or kept in memory for this run while
-/// the entry still has the binding it was typed for.
+/// the entry still has the binding it was typed for. A kept secret also goes to the restarts of
+/// the live connection when that connection was made with the same binding (D-SSH2-88); one of
+/// another binding never reaches them (SEC-S2-9).
 fn pump_storing(view: &mut ConnView) {
     let Some(st) = &view.storing else {
         return;
@@ -737,11 +750,17 @@ fn pump_storing(view: &mut ConnView) {
         }
         Ok(Some(secret)) => {
             if st.binding == secret_store::binding(&view.entry, st.kind) {
-                view.held = Some(Held {
+                let held = Held {
                     kind: st.kind,
                     binding: st.binding,
                     secret,
-                });
+                };
+                if let Some(live) = &view.live
+                    && secret_store::binding(&live.entry, held.kind) == held.binding
+                {
+                    *super::connector::lock(&live.held) = Some(held.copy());
+                }
+                view.held = Some(held);
             }
             view.storing = None;
         }
@@ -1638,11 +1657,7 @@ fn place(app: &mut App, up: Up) {
     };
     let target = super::store::target(&entry).map(|t| t.as_str().to_string());
     let refill = v.refill.take();
-    let held = (v.held.as_ref()).map(|h| HeldCopy {
-        kind: h.kind,
-        binding: h.binding,
-        secret: Secret::new(h.secret.expose().to_vec()),
-    });
+    let held = v.held.as_ref().map(Held::copy);
     let held: SharedHeld = Arc::new(std::sync::Mutex::new(held));
     let Some(target) = target else {
         remote.shutdown(true);
