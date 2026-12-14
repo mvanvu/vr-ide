@@ -234,13 +234,13 @@ impl Backend for MasterBackend {
 
     fn plan(&self, req: &PlanRequest) -> Result<Link, ConnectError> {
         let ssh = find_ssh(&req.path_env).ok_or(ConnectError::NoSsh)?;
-        let ep = SshEndpoint {
+        let ep = SshEndpoint::new(
             ssh,
-            target: req.words.clone(),
-            path_env: clean_path(&req.path_env),
-            env_remove: req.env_remove.clone(),
-            cwd: req.state_dir.clone(),
-        };
+            req.words.clone(),
+            clean_path(&req.path_env),
+            req.env_remove.clone(),
+            req.state_dir.clone(),
+        );
         let cm = ControlMaster::plan_owned(&req.state_dir, req.runtime_dir.as_deref())?;
         Ok(Link { ep, cm })
     }

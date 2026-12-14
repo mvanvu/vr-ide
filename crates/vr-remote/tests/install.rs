@@ -141,13 +141,13 @@ impl Host {
     }
 
     fn ep(&self) -> SshEndpoint {
-        SshEndpoint {
-            ssh: self.bin.join("ssh"),
-            target: vec![TARGET.into()],
-            path_env: std::env::var_os("PATH").unwrap_or_default(),
-            env_remove: vec!["VR_REMOTE_FAKE_INSTALL".into()],
-            cwd: self.state.clone(),
-        }
+        SshEndpoint::new(
+            self.bin.join("ssh"),
+            vec![TARGET.into()],
+            std::env::var_os("PATH").unwrap_or_default(),
+            vec!["VR_REMOTE_FAKE_INSTALL".into()],
+            self.state.clone(),
+        )
     }
 
     fn cm(&self) -> ControlMaster {
@@ -795,8 +795,14 @@ fn install_no_build_or_relative_ssh_spawns_nothing() {
     let opts = h.options(InstallDir::default());
     let err = connect_with(&h.ep(), &h.cm(), &opts, &[], &locate, &tx, &cancel).err();
     assert_eq!(err, Some(ConnectError::NoHelperBuild));
-    let mut ep = h.ep();
-    ep.ssh = "ssh".into();
+    let base = h.ep();
+    let ep = SshEndpoint::new(
+        "ssh".into(),
+        base.target,
+        base.path_env,
+        base.env_remove,
+        base.cwd,
+    );
     let err = connect_with(&ep, &h.cm(), &opts, &h.table(), &locate, &tx, &cancel).err();
     assert_eq!(err, Some(ConnectError::NoSsh));
     assert!(h.calls().is_empty());

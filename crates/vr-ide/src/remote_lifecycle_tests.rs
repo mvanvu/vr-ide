@@ -799,13 +799,13 @@ fn user_controlpath_no_o_exit() {
         assert_eq!(cm.owned(), owned);
         let socket_dir = cm.socket().and_then(|s| s.parent()).map(Path::to_path_buf);
         let link = Link {
-            ep: SshEndpoint {
-                ssh: shim.clone(),
-                target: vec!["bob@h".into()],
-                path_env: "/usr/bin:/bin".into(),
-                env_remove: Vec::new(),
-                cwd: state.clone(),
-            },
+            ep: SshEndpoint::new(
+                shim.clone(),
+                vec!["bob@h".into()],
+                "/usr/bin:/bin".into(),
+                Vec::new(),
+                state.clone(),
+            ),
             cm,
         };
         {

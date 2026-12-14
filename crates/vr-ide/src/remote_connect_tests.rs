@@ -109,13 +109,13 @@ impl Backend for Fake {
             return Err(e);
         }
         Ok(Link {
-            ep: SshEndpoint {
-                ssh: PathBuf::from("/usr/bin/ssh"),
-                target: req.words.clone(),
-                path_env: req.path_env.clone(),
-                env_remove: req.env_remove.clone(),
-                cwd: self.state.path().to_path_buf(),
-            },
+            ep: SshEndpoint::new(
+                PathBuf::from("/usr/bin/ssh"),
+                req.words.clone(),
+                req.path_env.clone(),
+                req.env_remove.clone(),
+                self.state.path().to_path_buf(),
+            ),
             // By default the user's own ControlPath: no folder is made. The fake's own state
             // folder stands in for vr-ide's.
             cm: ControlMaster::plan(

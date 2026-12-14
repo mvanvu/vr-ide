@@ -167,13 +167,13 @@ impl Sshd {
     }
 
     fn ep(&self) -> SshEndpoint {
-        SshEndpoint {
-            ssh: self.dir.join("bin/ssh"),
-            target: vec![HOST.into()],
-            path_env: std::env::var_os("PATH").unwrap_or_default(),
-            env_remove: Vec::new(),
-            cwd: self.state.clone(),
-        }
+        SshEndpoint::new(
+            self.dir.join("bin/ssh"),
+            vec![HOST.into()],
+            std::env::var_os("PATH").unwrap_or_default(),
+            Vec::new(),
+            self.state.clone(),
+        )
     }
 }
 

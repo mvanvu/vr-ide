@@ -84,13 +84,13 @@ impl Rig {
     }
 
     fn ep(&self) -> SshEndpoint {
-        SshEndpoint {
-            ssh: self.bin.join("ssh"),
-            target: vec![TARGET.into()],
-            path_env: std::env::var_os("PATH").unwrap_or_default(),
-            env_remove: vec![CHILD_ENV.into()],
-            cwd: self.state.clone(),
-        }
+        SshEndpoint::new(
+            self.bin.join("ssh"),
+            vec![TARGET.into()],
+            std::env::var_os("PATH").unwrap_or_default(),
+            vec![CHILD_ENV.into()],
+            self.state.clone(),
+        )
     }
 
     fn cm(&self) -> ControlMaster {
@@ -320,14 +320,27 @@ fn master_argv_offers_only_the_saved_key_on_a_key_login() {
     }
 }
 
+/// `{:?}` of an endpoint shows its other fields but never the ssh path, which only
+/// `SshEndpoint::command` reads (SEC-S2-26).
+#[test]
+fn endpoint_debug_leaves_the_ssh_path_out() {
+    let r = Rig::new();
+    let shown = format!("{:?}", r.ep());
+    assert!(shown.contains(TARGET), "{shown}");
+    assert!(shown.contains(CHILD_ENV), "{shown}");
+    let ssh = r.bin.join("ssh");
+    assert!(!shown.contains(&*ssh.to_string_lossy()), "{shown}");
+}
+
 #[test]
 fn master_argv_refuses_dash_words_relative_keys_and_foreign_sockets() {
     let r = Rig::new();
     let cm = r.cm();
     let spec = r.spec(MasterAuth::Password);
-    let with_target = |t: &[&str]| SshEndpoint {
-        target: words(t),
-        ..r.ep()
+    let with_target = |t: &[&str]| {
+        let mut ep = r.ep();
+        ep.target = words(t);
+        ep
     };
     let bad = |ep: &SshEndpoint, spec: &MasterSpec, cm: &ControlMaster| {
         master_argv(cm, ep, spec, v(9, 6), HostKeyCheck::Ask)
