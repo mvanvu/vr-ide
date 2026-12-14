@@ -30,8 +30,8 @@ web-prod: khóa của host.example đã đổi; chưa kết nối (xem Chi tiế
 của nó ở thanh khám phá)  (Esc)
 
 --
-web-prod: khóa của host.example không khớp bản ghi SSHFP; chưa kết nối (xem Chi
-tiết trong menu của nó ở thanh khám phá)  (Esc)
+web-prod: khóa của host.example không khớp bản ghi SSHFP; chưa kết nối. Hãy kiểm
+tra DNS hoặc hỏi quản trị viên (xem Chi tiết)  (Esc)
 
 --
 web-prod: host.example báo sai mật khẩu; không thử lại cho tới khi bạn chọn Thử
