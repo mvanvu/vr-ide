@@ -44,6 +44,7 @@ use std::time::{Duration, Instant};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use vr_config::{Keymap, Settings};
 use vr_core::place::PlaceId;
+use vr_core::testutil::procfs::{left_this_image, read_once, settled_listing};
 use vr_ide::app::App;
 use vr_ide::clipboard::MemoryClipboard;
 use vr_ide::commands::dialog::DialogAction;
@@ -397,18 +398,26 @@ fn stat(n: i32) -> Option<(i32, u64)> {
     Some((f.get(1)?.parse().ok()?, f.get(19)?.parse().ok()?))
 }
 
-/// The children of process `n`: every thread's `/proc/<n>/task/<tid>/children`.
+/// Process `n`'s command line, taken in one `read` call (`read_once`): a read in several calls
+/// that spans an exec joins the start of the old command line to the end of the new one, a
+/// command line no program had.
+fn cmdline_of(n: i32) -> io::Result<Vec<u8>> {
+    read_once(Path::new(&format!("/proc/{n}/cmdline")))
+}
+
+/// The bound of one settled listing of a process's threads ([`children`]).
+const SETTLE: Duration = Duration::from_millis(200);
+
+/// The children of process `n`: every thread's `/proc/<n>/task/<tid>/children`, read until two
+/// reads agree (`settled_listing`: a one-shot walk can skip a live thread, and its children,
+/// while another thread of `n` ends). Empty when `n` is gone; any other read error panics (fail
+/// closed: [`Sampler::finish`] passes a sampler thread's panic on).
 fn children(n: i32) -> Vec<i32> {
-    let Ok(rd) = fs::read_dir(format!("/proc/{n}/task")) else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    for t in rd.flatten() {
-        if let Ok(s) = fs::read_to_string(t.path().join("children")) {
-            out.extend(s.split_whitespace().filter_map(|c| c.parse::<i32>().ok()));
-        }
+    match settled_listing(Path::new(&format!("/proc/{n}/task")), true, SETTLE) {
+        Ok(l) => l.pids.iter().filter_map(|c| c.parse().ok()).collect(),
+        Err(_) if !common::alive(n) => Vec::new(),
+        Err(e) => panic!("sampler: the children of {n}: {e}"),
     }
-    out
 }
 
 /// Every live process beneath `root` (not `root` itself) with its parent, walked through the
@@ -467,7 +476,7 @@ fn our_procs(servers: &[i32], askpass: &Path) -> Vec<Found> {
         let Some(&(p, parent)) = all.iter().find(|(p, _)| p.pid == n) else {
             continue;
         };
-        let Ok(cmd) = fs::read(format!("/proc/{n}/cmdline")) else {
+        let Ok(cmd) = cmdline_of(n) else {
             continue;
         };
         if cmd.is_empty() {
@@ -502,7 +511,7 @@ fn procs_in(dirs: &[(PathBuf, bool)], askpass: &Path, scans: Option<&AtomicU64>)
             let Some((parent, start)) = stat(p.pid) else {
                 continue;
             };
-            let Ok(cmd) = fs::read(format!("/proc/{}/cmdline", p.pid)) else {
+            let Ok(cmd) = cmdline_of(p.pid) else {
                 continue;
             };
             if start != p.start || cmd.is_empty() {
@@ -529,11 +538,15 @@ fn read_env(s: &mut Sample) {
         return;
     }
     let pid = s.proc.pid;
-    let got = fs::read(format!("/proc/{pid}/environ"));
+    // In one call (`read_once`): a read in several calls that spans an exec stops short in the
+    // old program's environment. It comes first and the process is checked after it: exec only
+    // moves forward, so a command line still equal to the latest recorded one means the
+    // environment was that program's (or reads empty, opened before an exec and read after it).
+    let got = read_once(Path::new(&format!("/proc/{pid}/environ")));
     // Still the same process running the same program: otherwise the answer belongs to
     // another, and the next scan reads again.
-    let same = common::proc_of(pid) == Some(s.proc)
-        && fs::read(format!("/proc/{pid}/cmdline")).ok().as_ref() == s.cmdlines.last();
+    let same =
+        common::proc_of(pid) == Some(s.proc) && cmdline_of(pid).ok().as_ref() == s.cmdlines.last();
     if !same {
         return;
     }
@@ -661,10 +674,14 @@ impl Sampler {
             .count()
     }
 
+    /// Stops the sampling threads and returns what they saw; a sampling thread that panicked
+    /// (a `/proc` read it cannot judge) fails the caller with that panic.
     fn finish(mut self) -> Vec<Sample> {
         self.stop.store(true, Ordering::SeqCst);
         for t in self.threads.drain(..) {
-            let _ = t.join();
+            if let Err(why) = t.join() {
+                std::panic::resume_unwind(why);
+            }
         }
         self.seen.lock().unwrap_or_else(|p| p.into_inner()).clone()
     }
@@ -2386,7 +2403,7 @@ fn kill_9_case(test: &str, connected: bool) {
     term.write(click('m').as_bytes()).unwrap();
 
     let kind_of = |p: &common::Proc| {
-        let cmd = fs::read(format!("/proc/{}/cmdline", p.pid)).unwrap_or_default();
+        let cmd = cmdline_of(p.pid).unwrap_or_default();
         classify(&cmd, &exe, false)
     };
     let ours = || {
@@ -2503,5 +2520,131 @@ mod sampler_bookkeeping {
         assert!(!outlived(11, Some(10)));
         assert!(outlived(12, Some(10)));
         assert!(!outlived(12, None));
+    }
+
+    /// The first of `names` that exists, for a program run by absolute path.
+    fn program(names: &[&'static str]) -> &'static str {
+        names
+            .iter()
+            .copied()
+            .find(|p| Path::new(p).exists())
+            .expect("program")
+    }
+
+    /// The tree walk keeps a child of this process's newest thread while older threads end
+    /// during the walk (a one-shot walk of the task folder skips the entry after one that ends).
+    #[test]
+    fn the_children_walk_keeps_a_child_while_threads_end() {
+        const ROUNDS: u64 = 5000;
+        let _g = serial();
+        let sleep = program(&["/bin/sleep", "/usr/bin/sleep"]);
+        let me = std::process::id() as i32;
+        let mut missed = Vec::new();
+        for round in 0..ROUNDS {
+            let (enders, gos): (Vec<_>, Vec<_>) = (0..8u64)
+                .map(|i| {
+                    let (go, wait) = std::sync::mpsc::channel::<()>();
+                    let after = Duration::from_micros((round * 8 + i) * 37 % 300);
+                    let ender = std::thread::spawn(move || {
+                        let _ = wait.recv();
+                        std::thread::sleep(after);
+                    });
+                    (ender, go)
+                })
+                .unzip();
+            let (to_test, from_holder) = std::sync::mpsc::channel();
+            let (release, held) = std::sync::mpsc::channel::<()>();
+            let holder = std::thread::spawn(move || {
+                let kid = std::process::Command::new(sleep).arg("30").spawn().unwrap();
+                to_test.send(kid.id() as i32).unwrap();
+                let _ = held.recv();
+                kid
+            });
+            let pid = from_holder.recv().unwrap();
+            for go in gos {
+                let _ = go.send(());
+            }
+            let listed = children(me).contains(&pid);
+            let _ = release.send(());
+            let mut kid = holder.join().unwrap();
+            let _ = kid.kill();
+            let _ = kid.wait();
+            for e in enders {
+                e.join().unwrap();
+            }
+            if !listed {
+                missed.push(round);
+            }
+        }
+        assert!(
+            missed.is_empty(),
+            "{} of {ROUNDS} rounds missed the child: {missed:?}",
+            missed.len()
+        );
+    }
+
+    /// A command line read while the process execs is the old one or the new one whole (or
+    /// empty while the new program is set up), never the start of one joined to the rest of the
+    /// other: a shell with a long command line execs `sleep` with a long one, read over and over
+    /// across that exec from the moment the shell runs its own image ([`left_this_image`]).
+    #[test]
+    fn a_command_line_read_across_an_exec_is_one_program_s() {
+        use std::os::unix::fs::MetadataExt;
+        const ROUNDS: usize = 300;
+        let _g = serial();
+        let sh = program(&["/bin/sh", "/usr/bin/sh"]);
+        let sleep = program(&["/bin/sleep", "/usr/bin/sleep"]);
+        // GNU sleep adds its arguments up: `30 0 0 ...` is 30 s with a long command line.
+        let zeros = vec!["0"; 60].join(" ");
+        let script = format!("exec {sleep} 30 {zeros}");
+        let pad = "p".repeat(200);
+        let line = |words: &[&str]| -> Vec<u8> {
+            words.iter().flat_map(|w| w.bytes().chain([0])).collect()
+        };
+        let old = line(&[sh, "-c", &script, &pad]);
+        let mut words = vec![sleep, "30"];
+        words.extend(["0"; 60]);
+        let new = line(&words);
+        let file = |p: &str| fs::metadata(p).map(|m| (m.dev(), m.ino())).ok();
+        let slept = file(sleep);
+        let mut torn = Vec::new();
+        for round in 0..ROUNDS {
+            let mut kid = std::process::Command::new(sh)
+                .args(["-c", &script, &pad])
+                .spawn()
+                .unwrap();
+            let pid = kid.id() as i32;
+            let exe = format!("/proc/{pid}/exe");
+            let until = Instant::now() + Duration::from_secs(5);
+            let mut reads = 0;
+            if !left_this_image(&pid.to_string(), Duration::from_secs(5)) {
+                torn.push(format!("round {round}: still this image after 5 s"));
+            }
+            loop {
+                let cmd = cmdline_of(pid).unwrap_or_default();
+                reads += 1;
+                if !cmd.is_empty() && cmd != old && cmd != new {
+                    torn.push(format!(
+                        "round {round} read {reads}: {}",
+                        String::from_utf8_lossy(&cmd[..cmd.len().min(80)])
+                    ));
+                }
+                if file(&exe) == slept {
+                    break;
+                }
+                if Instant::now() >= until {
+                    torn.push(format!("round {round}: no exec within 5 s"));
+                    break;
+                }
+            }
+            let _ = kid.kill();
+            let _ = kid.wait();
+        }
+        assert!(
+            torn.is_empty(),
+            "{} torn reads: {:?}",
+            torn.len(),
+            &torn[..torn.len().min(5)]
+        );
     }
 }

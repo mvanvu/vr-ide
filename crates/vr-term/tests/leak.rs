@@ -4,19 +4,25 @@
 mod common;
 
 use std::ffi::OsString;
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use common::*;
+use vr_core::testutil::procfs::settled_listing;
 use vr_term::{SpawnOptions, TermStatus};
 
 const T: Duration = Duration::from_secs(10);
 
+/// This process's threads named `vr-term-*`, from a listing read until two reads agree
+/// (`settled_listing`: a one-shot walk can skip a live thread while another ends).
 fn vr_term_threads() -> usize {
-    std::fs::read_dir("/proc/self/task")
-        .unwrap()
-        .flatten()
+    let tasks = Path::new("/proc/self/task");
+    let listed = settled_listing(tasks, false, T).unwrap();
+    listed
+        .tids
+        .iter()
         .filter(|t| {
-            std::fs::read_to_string(t.path().join("comm"))
+            std::fs::read_to_string(tasks.join(t).join("comm"))
                 .is_ok_and(|comm| comm.starts_with("vr-term-"))
         })
         .count()
