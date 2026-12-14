@@ -6269,3 +6269,18 @@ Findings: none.
 | USER-21 | pass | grep clean |
 
 QC_PASS
+
+## FR-CI (Verify, 8dcda3dd)
+Verdict: QC_PASS. Parent was 8dcda3dd^ (259a4038): e92bf068 resolves to a tree, not a commit.
+- Shallow tree (`systemd-run --user --pipe --wait <bin>`, 3 runs each): parent test FAILED at askpass_child.rs:96 each time; 8dcda3dd test ok 8 passed each time. Direct run ok. `--test askpass_child` and `--lib askpass` (57) green.
+- Mutation (`runs_below` returns true for master>0) on the new test: FAILED at line 96, so it is red against a product that accepts a non-tree peer.
+- Product diff: only crates/vr-ide/tests/askpass_child.rs.
+
+## Rule check
+| Rule | Result | Evidence |
+|---|---|---|
+| BASE-3 | pass | mutation red, real product green |
+| BASE-37 | pass | systemd-run shallow tree: parent 3/3 red, 8dcda3dd 3/3 green |
+| SEC | pass | finish/assert_refused unchanged; sibling sleep as master is a real non-ancestor, depth independent; liveness assert added. Judgement: at least as strong. |
+| BASE-16 | pass | same sleep spawn/kill/wait pattern as askpass_tests.rs |
+| leftover processes | pass | kill+wait in test; pgrep showed no stray sleep |
