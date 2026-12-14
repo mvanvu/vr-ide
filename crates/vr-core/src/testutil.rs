@@ -648,6 +648,238 @@ pub fn tie_to_pid(script: &str, pid: u32) -> String {
     out
 }
 
+/// `/proc` reads for test guards that stay whole across an exec, and thread and child listings
+/// that miss no live entry while other threads end (Linux).
+pub mod procfs {
+    use std::collections::BTreeSet;
+    use std::ffi::OsString;
+    use std::io::{self, Read};
+    use std::path::Path;
+    use std::time::{Duration, Instant};
+
+    /// The file at `path`, taken in one `read` call. The kernel serves one call of a
+    /// `/proc/<pid>/cmdline` or `environ` from one memory image, while `std::fs::read` reads in
+    /// several calls: one that spans an exec joins the start of the old command line to the end
+    /// of the new one, or stops an environment short in the old image. A buffer that fills is
+    /// read again from a new open with twice the room, so the text is never cut.
+    pub fn read_once(path: &Path) -> io::Result<Vec<u8>> {
+        let mut size = 1 << 16;
+        loop {
+            let mut f = std::fs::File::open(path)?;
+            let mut buf = vec![0; size];
+            let n = f.read(&mut buf)?;
+            if n < size {
+                buf.truncate(n);
+                return Ok(buf);
+            }
+            size *= 2;
+        }
+    }
+
+    /// Process `pid`'s command line ([`read_once`]; empty when it cannot be read). `pid` may be
+    /// `self`.
+    pub fn cmdline(pid: &str) -> Vec<u8> {
+        read_once(Path::new(&format!("/proc/{pid}/cmdline"))).unwrap_or_default()
+    }
+
+    /// The environment process `pid`'s program started with ([`read_once`]; empty when it cannot
+    /// be read). The file reads the memory image it was opened on: opened before an exec and
+    /// read after it, it reads empty, never as another image's text. `pid` may be `self`.
+    pub fn environ(pid: &str) -> Vec<u8> {
+        read_once(Path::new(&format!("/proc/{pid}/environ"))).unwrap_or_default()
+    }
+
+    /// One read of a `/proc/<pid>/task` folder: its thread ids and, when asked, the pids in
+    /// every thread's `children` file.
+    #[derive(Clone, Debug, Default, PartialEq)]
+    pub struct Listing {
+        pub tids: BTreeSet<OsString>,
+        pub pids: BTreeSet<String>,
+    }
+
+    /// One [`Listing`] of `tasks`. A folder that cannot be listed is an error, and so is, with
+    /// `children`, the `children` file of a thread that still exists and cannot be read.
+    pub fn listing(tasks: &Path, children: bool) -> io::Result<Listing> {
+        let mut out = Listing::default();
+        let list = std::fs::read_dir(tasks).map_err(|e| {
+            io::Error::new(e.kind(), format!("cannot list {}: {e}", tasks.display()))
+        })?;
+        for t in list.flatten() {
+            out.tids.insert(t.file_name());
+            if !children {
+                continue;
+            }
+            let file = t.path().join("children");
+            match std::fs::read_to_string(&file) {
+                Ok(s) => out.pids.extend(s.split_whitespace().map(str::to_string)),
+                // The thread ended between the listing and the read.
+                Err(_) if !t.path().exists() => continue,
+                Err(e) => {
+                    let why = format!("cannot read {}: {e}", file.display());
+                    return Err(io::Error::new(e.kind(), why));
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// [`listing`] of `tasks`, read again until two reads in a row agree. The kernel walks
+    /// threads (and a thread's children) by position, so a thread that ends (or a child that
+    /// is reaped) during a read can leave a live entry after it out of that read, and a child
+    /// whose thread ends moves to a thread whose file may be read already. Each of these shows
+    /// as a difference between that read and the next: an entry the read lists and the next
+    /// does not (the thread that ended, the child reaped), or, when the folder takes more than
+    /// one `getdents` call (over about a thousand threads with a 32 KiB buffer), the moved child
+    /// itself, missing from the read and listed in the next. So a read equal to the next misses
+    /// nothing that lived through both, except in a folder that large, where two such moves in
+    /// a row could hide the same child from both reads. Still changing at `bound`: every read
+    /// merged, threads that ended meanwhile left out (fail closed: a live thread or child is
+    /// never missed; a child that ended is listed and reads as ended).
+    pub fn settled_listing(tasks: &Path, children: bool, bound: Duration) -> io::Result<Listing> {
+        let until = Instant::now() + bound;
+        let mut last = listing(tasks, children)?;
+        let mut all = last.clone();
+        loop {
+            let next = listing(tasks, children)?;
+            if next == last {
+                return Ok(next);
+            }
+            all.tids.extend(next.tids.iter().cloned());
+            all.pids.extend(next.pids.iter().cloned());
+            if Instant::now() >= until {
+                all.tids.retain(|t| tasks.join(t).exists());
+                return Ok(all);
+            }
+            last = next;
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::process::Command;
+        use std::sync::mpsc;
+
+        /// This thread's id (`/proc/thread-self` links to `<pid>/task/<tid>`).
+        fn own_tid() -> OsString {
+            let link = std::fs::read_link("/proc/thread-self").unwrap();
+            link.file_name().unwrap().to_os_string()
+        }
+
+        /// A settled listing keeps the newest thread and its child while older threads end
+        /// during the read (a one-shot walk of the folder skips the entry after one that ends).
+        #[test]
+        fn settled_listing_keeps_the_newest_thread_and_its_child_while_older_threads_end() {
+            const ROUNDS: u64 = 5000;
+            let sleep = super::super::coreutil("sleep");
+            let tasks = Path::new("/proc/self/task");
+            let mut missed = Vec::new();
+            for round in 0..ROUNDS {
+                let (enders, gos): (Vec<_>, Vec<_>) = (0..8u64)
+                    .map(|i| {
+                        let (go, wait) = mpsc::channel::<()>();
+                        let after = Duration::from_micros((round * 8 + i) * 37 % 300);
+                        let ender = std::thread::spawn(move || {
+                            let _ = wait.recv();
+                            std::thread::sleep(after);
+                        });
+                        (ender, go)
+                    })
+                    .unzip();
+                let (to_test, from_holder) = mpsc::channel();
+                let (release, held) = mpsc::channel::<()>();
+                let sleep = sleep.clone();
+                let holder = std::thread::spawn(move || {
+                    let kid = Command::new(sleep).arg("30").spawn().unwrap();
+                    to_test.send((own_tid(), kid.id().to_string())).unwrap();
+                    let _ = held.recv();
+                    kid
+                });
+                let (tid, pid) = from_holder.recv().unwrap();
+                for go in gos {
+                    let _ = go.send(());
+                }
+                let bound = Duration::from_secs(5);
+                let with = settled_listing(tasks, true, bound).unwrap();
+                let bare = settled_listing(tasks, false, bound).unwrap();
+                let _ = release.send(());
+                let mut kid = holder.join().unwrap();
+                let _ = kid.kill();
+                let _ = kid.wait();
+                for e in enders {
+                    e.join().unwrap();
+                }
+                let (child, thread) = (with.pids.contains(&pid), bare.tids.contains(&tid));
+                if !child || !thread {
+                    missed.push(format!(
+                        "round {round}: child listed {child}, thread listed {thread}"
+                    ));
+                }
+            }
+            assert!(
+                missed.is_empty(),
+                "{} of {ROUNDS} rounds: {missed:?}",
+                missed.len()
+            );
+        }
+
+        /// An environment read while the process execs is whole or empty, never cut short:
+        /// a shell started with a 64 KiB variable and a last variable execs `sleep`, and its
+        /// `environ` is read over and over across that exec.
+        #[test]
+        fn read_once_takes_an_environment_whole_across_an_exec() {
+            use std::os::unix::fs::MetadataExt;
+            const ROUNDS: usize = 300;
+            let (sh, sleep) = (
+                super::super::coreutil("sh"),
+                super::super::coreutil("sleep"),
+            );
+            let pad = "x".repeat(1 << 16);
+            let file = |p: &str| std::fs::metadata(p).map(|m| (m.dev(), m.ino())).ok();
+            let slept = file(&sleep);
+            assert!(slept.is_some(), "{sleep}");
+            let mut torn = Vec::new();
+            for round in 0..ROUNDS {
+                let mut kid = Command::new(&sh)
+                    .args(["-c", &format!("exec {sleep} 30")])
+                    .env_clear()
+                    .env("A_PAD", &pad)
+                    .env("Z_MARK", "1")
+                    .spawn()
+                    .unwrap();
+                let pid = kid.id().to_string();
+                let exe = format!("/proc/{pid}/exe");
+                let until = Instant::now() + Duration::from_secs(5);
+                let mut reads = 0;
+                loop {
+                    let env = environ(&pid);
+                    reads += 1;
+                    let last = env.split(|b| *b == 0).any(|v| v == b"Z_MARK=1");
+                    if !env.is_empty() && !last {
+                        torn.push(format!("round {round} read {reads}: {} bytes", env.len()));
+                    }
+                    if file(&exe) == slept {
+                        break;
+                    }
+                    if Instant::now() >= until {
+                        torn.push(format!("round {round}: no exec within 5 s"));
+                        break;
+                    }
+                }
+                let _ = kid.kill();
+                let _ = kid.wait();
+            }
+            assert!(
+                torn.is_empty(),
+                "{} cut reads: {:?}",
+                torn.len(),
+                &torn[..torn.len().min(5)]
+            );
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

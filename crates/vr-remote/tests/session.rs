@@ -877,16 +877,15 @@ mod session {
         assert_eq!(child_count(), children_before, "no local process spawned");
     }
 
+    /// This process's children: every thread's `children` file, read until two reads agree
+    /// (`settled_listing`: a one-shot walk can skip a live thread, and its children, while
+    /// another thread ends). A file that cannot be read fails the test.
     fn child_count() -> usize {
-        let mut n = 0;
-        for t in std::fs::read_dir("/proc/self/task").unwrap() {
-            let p = t.unwrap().path().join("children");
-            n += std::fs::read_to_string(p)
-                .unwrap_or_default()
-                .split_whitespace()
-                .count();
-        }
-        n
+        let tasks = std::path::Path::new("/proc/self/task");
+        vr_core::testutil::procfs::settled_listing(tasks, true, Duration::from_secs(5))
+            .expect("this process's children")
+            .pids
+            .len()
     }
 
     #[test]
