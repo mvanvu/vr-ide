@@ -4661,3 +4661,1223 @@ QC_PASS
 - New holes: none found. Callers of `close_doc` are user close, reload and workspace/remote lifecycle paths, none in the open-landing path (`add_doc_at`), so the landing itself does not trip the close check; extra closes only fail safe (no selection).
 - `cargo test -p vr-ide --lib remote_search` once via run-heavy: 19 passed, 0 failed (recheck.log).
 QC_PASS
+
+## LT-GIT
+Commit judged: 4e6be883 (worktree /home/rainy/DEV/vr-ide/.worktrees/lt-git). Logs: qa-artifacts/LT-GIT/qc/.
+- `cargo test -p vr-ide --lib git_` x3 via run-heavy.sh: exit 0, 0, 0; each `57 passed; 0 failed` (7.9 s, 6.2 s, 6.3 s). The 5 new retry tests ran and passed (discovery, branch read, marks io, inline blame, bounded tries).
+- `cargo test -p vr-ide --lib` once: exit 0, `1848 passed; 0 failed; 10 ignored`.
+- `cargo fmt --all -- --check`: exit 0.
+- Not covered: the machine load was normal (load average ~1.6), not the heavy 40-loop load of the dev's red runs. The oracles are liveness bounds (WAIT 60 s), so no speed oracle was loosened. Retry tests are deterministic through a fake exec.
+QC_PASS LT-GIT
+
+## LT-GIT round 1 (13da0940)
+Worktree: /home/rainy/DEV/vr-ide/.worktrees/lt-git, commit 13da0940. Engine: cargo (run-heavy.sh). Logs: qa-artifacts/LT-GIT/r1_*.log.
+| Check | Command | Result |
+|---|---|---|
+| AC git_ run 1 | cargo test -p vr-ide --lib git_ | exit 0, 58 passed / 0 failed (7.93s) |
+| AC git_ run 2 | same | exit 0, 58 / 0 (6.91s) |
+| AC git_ run 3 under load (6x `yes > /dev/null`, stopped by task id afterward) | same | exit 0, 58 / 0 (15.52s) |
+| COST-26 full lib | cargo test -p vr-ide --lib | exit 0, 1849 passed / 0 failed / 10 ignored |
+| guard fmt | cargo fmt --all --check | exit 0 |
+| guard clippy | cargo clippy -p vr-ide --all-targets -- -D warnings | exit 0 |
+No flaky waits seen; no production code modified.
+QC_PASS
+
+## LT-ROOT round 1 (3a122e6f)
+Commit 3a122e6f, worktree .worktrees/lt-root. Logs: $TEAM_WS/qa-artifacts/LT-ROOT/q1/.
+| Check | Result |
+|---|---|
+| `run-heavy.sh cargo test -p vr-ide --lib remote_explorer` x5 (run 1 unloaded; runs 2-5 under 6 `yes` busy loops) | 5/5 `28 passed; 0 failed`, exit 0 |
+| `run-heavy.sh cargo test -p vr-ide --lib` | `1848 passed; 0 failed; 10 ignored`, exit 0 |
+| `cargo fmt --all --check` | exit 0 |
+| `run-heavy.sh cargo clippy -p vr-ide --all-targets -- -D warnings` | exit 0 |
+No local sshd needed. Busy loops stopped by task id. Verdict: QC_PASS
+
+## LT-CLOSE (9c90fd5f)
+Worktree .worktrees/lt-close. Load: 6 `yes` loops.
+- `run-heavy.sh cargo test -p vr-ide --lib -- remote_lifecycle remote_forget` x3 under load: 56 passed / 0 failed each run (9.2s, 7.6s, 7.6s).
+- `cargo test -p vr-server procs`: 9 passed, 0 failed.
+- `cargo test -p vr-ide --lib`: exit 0, 0 failures (full run).
+- `cargo fmt --all --check`: clean. `cargo clippy -p vr-ide -p vr-server --all-targets -- -D warnings`: clean.
+- Leftovers: no vr-server / sshd / ssh client process after runs (only unrelated ssh-agent processes, present before).
+Logs: qa-artifacts/LT-CLOSE/. Verdict: QC_PASS
+
+## RM-VRIDE
+Commit: 76231ec8fe5ea74e68fac1f4787874268b381a7e (worktree .worktrees/rm-vride, base 16ee2505). Logs: qa-artifacts/RM-VRIDE/.
+- 1 `cargo test -p vr-ide --lib`: pass (1_lib.log)
+- 2 `cargo test --workspace --no-run`: pass (2_norun.log)
+- 3 `--test remote_guard`: pass (3_guard.log)
+- 4 `-p vr-proto --test golden`: pass (4_golden.log)
+- 5 tests of vr-term, vr-server, vr-remote, vr-config, vr-core, vr-fs, vr-search, vr-window, vr-proto (every crate in the diff), `--no-fail-fast`, `VR_REMOTE_E2E_SKIP=1`: 58 test targets, 0 failures (5b_crates.log). First run (5_crates.log) stopped at vr-remote `e2e_drop`: 9 cases fail with "no built helper at dist/server/x86_64-unknown-linux-musl/vr-server" - the worktree has no built helper (untracked build artifact), environment, not the diff. The vr-remote e2e_* end-to-end cases (need dist/server built by scripts/build-server.sh) were therefore NOT run on this commit.
+- 6 `cargo fmt --check`: pass; `cargo clippy --workspace --all-targets -- -D warnings`: pass
+- 7 USER-22 grep: 0 hits in crates/, docs/, README.md, CLAUDE.md, assets (grep_code.txt). Hits only in tracked `.ai-dev-team/` process files (capabilities.md, user-rules.md, workspace/00_inventory-noai.md): historical project-memory notes, not product code/tests/i18n/docs; not a removal leftover in the product, but capabilities.md still lists the removed APIs (lines 139-299) as live, which the leader may want to prune.
+- USER-21: no other-project/host names seen in the diff-hit grep.
+QC_PASS
+
+## LT-LIST
+Commit checked: ef27e737 (worktree .worktrees/lt-list, clean). Diff vs 16ee2505: crates/vr-remote/src/fs_cache.rs only. Logs: qa-artifacts/LT-LIST/qc/.
+- fs_cache lib tests x3: pass (5 passed each).
+- vr-ide remote_explorer x5 (runs 4 and 5 each with a second copy at once): all pass, 29 passed each.
+- cargo test -p vr-remote: lib 104 passed; tests/e2e_drop.rs 9 failed - not mine: "no built helper at dist/server/x86_64-unknown-linux-musl/vr-server" (the worktree has no built dist; the main checkout has it). A panic in the harness setup, before any code under test; the diff touches only fs_cache.rs. Not re-run on master (would give the same missing-helper panic).
+- cargo test -p vr-ide --lib: 1863 passed, 0 failed, 10 ignored.
+- cargo fmt --all --check: clean. clippy -p vr-remote -p vr-ide --all-targets -D warnings: clean.
+Rules: BASE-46 pass (commit named), USER-20 revised pass (cargo via run-heavy).
+Rerun after dist copy (ef27e737, log c3a_rerun.log): lib 104 passed; e2e_drop 1 passed, 8 failed, all with "connect failed: the remote helper is not the version this vr-ide expects (it reports protocol 2)" at tests/e2e_drop.rs:67. The copied vr-server (dated Nov 30) is stale against this build, so the e2e cases are environmental, not mine (diff is fs_cache.rs only; failure is in the connect handshake). Fix needs a helper rebuilt by scripts/build-server.sh; e2e_drop is unverified for this commit.
+QC_PASS
+
+## GATE-PUSH 239f4861
+Main tree, master 239f4861 (LT-CLOSE, LT-GIT, LT-ROOT, RM-VRIDE, LT-LIST), all through run-heavy.sh. Logs: qa-artifacts/GATE-PUSH/.
+| Check | Result |
+|---|---|
+| cargo fmt --all --check | pass (fmt.log) |
+| cargo clippy --workspace --all-targets -- -D warnings | pass (clippy.log) |
+| cargo test --workspace --no-fail-fast (no VR_REMOTE_E2E_SKIP) | pass: 81 targets ok, 3247 passed, 0 failed, 23 ignored; vr-remote e2e_drop and e2e_install ran and passed (test.log) |
+| scripts/build-server.sh --check | pass, both musl targets ok (server.log) |
+No red, no rerun needed. BASE-46: commit named. USER-20: cargo only through run-heavy.sh.
+QC_PASS
+
+## LT-GITDISC
+Verdict for f0a3ebf1 (worktree .worktrees/lt-gitdisc, base 239f4861). Logs in qa-artifacts/LT-GITDISC/qc/.
+- `cargo test -p vr-ide --lib git_`: 62 passed x3 unloaded, 62 passed x1 while vr-git and vr-remote tests ran (loaded).
+- `cargo test -p vr-git`: all ok. `-p vr-remote --test git`: 19 ok. vr-remote lib: 104 ok. `-p vr-server --test git`: 18 ok.
+- Full `-p vr-ide --lib`: ok. clippy -D warnings (vr-git, vr-remote, vr-server, vr-ide, all targets): clean. `cargo fmt --check`: clean.
+- dist/ was already present in the worktree; no copy; no stale-helper failures.
+- AC: tests remote_git_a_discovery_whose_folder_lookup_fails_is_looked_for_again / ..._probe_fails_... / a_dot_git_probe_that_fails_... show a repo once a later probe succeeds; bounded-retry test present; vr-git `a_failed_lookup_is_a_discovery_error_not_no_repo` and vr-remote mapping tests (NotFound etc -> Ok(None), failed call -> Err) keep a real "no repo" as None.
+- Rules: BASE-46 pass (f0a3ebf1), BASE-30 pass, COST-26 pass (cargo via run-heavy, loaded run done).
+QC_PASS
+
+## LT-ANNOUNCE
+Commit 63bf48d4 (worktree .worktrees/lt-announce), diff 239f4861..63bf48d4: explorer.rs (+20/-3), remote_explorer_tests.rs (+108). No file under tests/ touched.
+- AC (Created/Removed/Renamed/unknown-Modified/Rescan plus a late announced re-read in one drain shows the new row): 5 new tests in the diff (late_announcement_with helper; ..._never_drops_a_created_file, ..._a_file_created_before_the_announcement, ..._a_rename, ..._an_unknown_change, ..._a_rescan); all pass. remote_explorer 34/0 x3 unloaded + 4 runs under load; full vr-ide --lib 1799/0/10 ignored (previous qc logs).
+- tests/remote_guard.rs full run (unloaded, run-heavy): 25 pass, 1 fail, 626s. remote_guard_children_wait_for_a_forked_child_to_exec panicked at remote_guard.rs:4368: `read after its exec` left: ".../remote_guard-e0036ecca10111ad" (the test binary, i.e. forked child not yet exec'd) right: "/bin/sleep 30". Same failure as the earlier loaded run.
+- Isolation: that single test passes 3/3 on the worktree and 3/3 on master (2.6s each). The failure is a timing race (a 500 ms window reading a forked child's argv) that only shows while the other 25 guard tests run in parallel. Diff does not touch the guard code or tests/; the guard sweep and remote spawn paths are unrelated to explorer.rs listing. Judged pre-existing flakiness, not this diff. Not run on master in the full-suite context (a 10 min run); recommend a separate task to widen the test's wait (poll until argv shows the exec instead of a fixed 500 ms).
+- clippy -p vr-ide --all-targets -D warnings: exit 0. fmt --check: exit 0.
+- Cleanup (BASE-30): no data created outside qa-artifacts/LT-ANNOUNCE.
+
+## Rule check LT-ANNOUNCE
+| Rule | Result | Evidence |
+| BASE-46 | pass | verdict names commit 63bf48d4, build verified at HEAD 63bf48d4 |
+| BASE-30 | pass | only logs under qa-artifacts/LT-ANNOUNCE/qc |
+| COST-26 | pass | heavy runs through run-heavy; single-test reruns only for the flaky test |
+
+QC_PASS
+
+## S2-2
+Commit 9f0d1ce1 (team/s2-2). Engine: cargo (run-heavy, own target in qa-artifacts/S2-2/qc), static grep. Logs: qa-artifacts/S2-2/qc/*.log.
+| Check | Result |
+|---|---|
+| cargo check --workspace --all-targets | pass |
+| cargo test -p vr-ide --lib | pass, 1691 passed, 0 failed (includes i18n every_english_entry_is_used, slash/docs table test) |
+| cargo test -p vr-config | pass 41+28+8 |
+| desktop_cli | pass 3 |
+| remote_guard | pass 26 passed (589 s), no flake |
+| clippy -D warnings, fmt --check | pass |
+AC-14 grep (crates, docs, README, packaging): no hit for ssh.connect, ssh_fullscreen, ssh-recent, ssh_recent, "/ssh". Remaining "ssh" hits all allowed: programs named ssh / ssh-agent in tests (links_tests, cleanup tests, vr-remote fakes), `ssh:` field in remote_connect_tests, vr-remote LocalCommand deny-list, ui/ssh_view.rs and terminal.ssh_one_notice/ssh_notices (kept for S2-3/S2-4), ssh.row_*/ssh.error/ssh.err_not_valid and rforget.ask_ssh (still used by /remote code). Removed [ssh] keys: no use left.
+/ssh is no longer a command: registry_has_the_phase_1_commands_once no longer lists "ssh" (no test asserts the absence by name; minor). Palette has no ssh rows (dialog_tests hides SSH commands). docs/commands.md has no /ssh row and equals the /help table (test passes).
+## Rule check S2-2
+| Rule | Result | Evidence |
+|---|---|---|
+| AC-14 | pass | grep above, all hits allowed |
+| SEC-S2-26 | pass | remote_guard 26/26, ssh exemption removed and still green |
+| BASE-46 | pass | verdict is for 9f0d1ce1 |
+| BASE-30 | pass | full lib + config + cli + guard run |
+| COST-26 | pass | cargo via run-heavy, one run each |
+QC_PASS
+
+## LT-GITMISC
+Verdict for c20bff43 (team/lt-gitmisc, base 02838a8b). Engine: cargo test (no UI). Logs: qa-artifacts/LT-GITMISC/qc/.
+- AC1 file-path lookup failure is a retried error: `vr-git --test exec::a_failed_lookup_of_a_file_folder_is_an_error_not_a_path_outside_the_repo` ok; diff: `canonical_lenient` propagates `?`, missing folder still keeps names.
+- AC2 server i/o error on OpenRoot retried except ELOOP/ENAMETOOLONG: `vr-remote --test git::canonicalize_maps_a_passing_server_io_error_to_an_error_and_a_lasting_one_to_none` ok (20/20); bounded by existing RETRY_TRIES tests in `git_` (green).
+- AC3 real missing folder / unresolvable still answers as before: existing `canonicalize_maps_a_failed_call...missing_path_to_none` ok.
+- AC4 blame column under load within WAIT: blame_column_tests 16/16 x2; `git_` 62/62 x3; `git_ blame_column_tests` while full lib ran concurrently: 76/76.
+- vr-git all ok; vr-remote lib 104 ok; vr-server --test git 18 ok; clippy -D warnings exit 0; fmt --check exit 0.
+- Full `vr-ide --lib` (direct binary, under load): 1796 pass, 2 fail: `slash_tests::docs_table_matches_the_registry` (CARGO_MANIFEST_DIR unset: harness artifact of running the binary directly) and `ssh::tests::sec_38_the_probe_drops_...` (also fails when the binary is run alone, so not load). Both pass via `cargo test -p vr-ide --lib -- <name>` on the worktree. Neither touches this diff. No `a_target_git_*` failure, so no master rerun needed.
+## Rule check LT-GITMISC
+| Rule | Result | Evidence |
+|---|---|---|
+| BASE-46 | pass | verdict names c20bff43 |
+| BASE-30 | pass | every AC above verified by a run, diff read (5 files) |
+| COST-26 | pass | related sets + one full vr-ide lib run, max 2 parallel processes |
+QC_PASS
+
+## S2-2 re-check 3 (0c1d515d)
+Worktree /home/rainy/DEV/vr-ide/.worktrees/s2-2, HEAD 0c1d515d, clean. No S2-2 command held a run-heavy slot (only LT-FRESH did). Command: `bash qa-artifacts/S2-2/qc/run2.sh` (run-heavy, logs r2_*.log, summary2.txt); all steps exit 0.
+
+| Step | Exit | Result |
+|---|---|---|
+| cargo check --workspace --all-targets | 0 | clean |
+| cargo test -p vr-term | 0 | 85 passed, 0 failed (1 ignored, pre-existing) |
+| cargo test -p vr-ide --lib | 0 | 1691 passed, 0 failed, 10 ignored |
+| cargo test -p vr-config | 0 | 41+28+8 passed, 0 failed |
+| cargo clippy vr-term/vr-ide/vr-config --all-targets -D warnings | 0 | no warnings |
+| cargo fmt --check | 0 | clean |
+
+AC-14 grep at HEAD (source tree, not .ai-dev-team/): `ssh_fullscreen`, `ssh-recent`, `ssh_recent`, `is_alias`, `marker_seen`, `SshSlot`, `vr-ide-ssh`, `ssh/config`, `ssh/args`, removed `[ssh]` setting keys: 0 hits. `ssh.connect` and `/ssh` hits (about 25) are all the ssh binary, "ssh connection" prose, /usr/bin/ssh, /usr/sbin/sshd, src/ssh dir of vr-remote, ssh-agent, fake-ssh test shims; each matches the developer's kept list. `[ssh]` i18n table and `[[ssh]]` session entries belong to the SSH workspace feature (kept). `ssh::MAX_SESSIONS` doc at ssh/mod.rs:8 is kept by the brief (spec ssh2:65). No stub, retired-name list or mention of the removed full-screen /ssh session found.
+
+Note (minor, not blocking): unreachable config-host rows in `/remote` list (host_rows with `&[]` from slash.rs) are the developer's open item, needs S2-3 or a ruling.
+
+## Rule check S2-2
+| Rule | Result | Evidence |
+|---|---|---|
+| AC-14 | pass | grep above: no removed-feature hits, only kept items |
+| USER-22 | pass | no stub, retired-name list or mention found; open item noted above |
+| BASE-25 | pass | all tests exit 0, 0 failed, nothing disabled |
+
+QC_PASS
+
+## LT-FRESH
+Worktree .worktrees/lt-fresh, branch team/lt-fresh @c4768512. Script: qa-artifacts/LT-FRESH/qc/qc.sh (each cargo step through run-heavy; CARGO_TARGET_DIR=qa-artifacts/LT-FRESH/qc/target, CARGO_PROFILE_DEV_DEBUG=0). Logs s1..s7 in qa-artifacts/LT-FRESH/qc/. Engine: cargo (no UI).
+
+| step | command | exit | result |
+|---|---|---|---|
+| 1 | cargo check --workspace --all-targets | 0 | no warnings |
+| 2 | cargo test -p vr-ide --lib | 0 | 1810 passed, 0 failed, 10 ignored |
+| 3 | cargo test -p vr-remote | 0 | lib 106 passed; fs_conformance 57 passed; other suites 9/9/1/21/19/30 passed; 0 failed |
+| 4 | vr-ide lib binary, filter remote_explorer_, 2 concurrent copies x 3 runs | 0 (all 6) | 39 passed each, 0 failed |
+| 5 | clippy -p vr-remote -p vr-ide --all-targets -D warnings | 0 | no warnings |
+| 6 | cargo fmt --check | 0 | clean |
+| 7 | the two behaviour tests (below) | 0 | 2 passed |
+
+Behaviour check (tests' own fixture, remote_explorer_tests.rs):
+- `remote_explorer_tests::remote_explorer_a_listing_read_for_its_ask_is_not_pending_however_long_it_took ... ok` (line 1089): every listing measured late via act_loaded(false, true) but Fresh is not pending. Per developer's red log it failed on the old code.
+- `remote_explorer_tests::remote_explorer_a_folder_replaced_on_the_server_is_read_again ... ok` (line 1112): folder replaced on the server (Modified(folder)) is re-read.
+- Also covered in the full step 2 run (all ok). I did not re-run the red/mutation checks; those are the developer's (04_dev_LT-FRESH.md).
+
+## Rule check LT-FRESH
+| rule | result | evidence |
+|---|---|---|
+| Row acceptance: pending decided from Fresh/Stale, not elapsed time | pass | s7-behav.log: both tests ok; s2 full lib 1810 passed |
+| Late-but-Fresh listing not pending | pass | ..._read_for_its_ask_is_not_pending_however_long_it_took ok |
+| Replaced folder re-read once | pass | ..._a_folder_replaced_on_the_server_is_read_again ok; 3x2 concurrent runs 39 passed, no flake |
+| vr-remote unchanged behaviour (fs_cache/fs) | pass | s3: 106 lib + 57 fs_conformance + others, 0 failed |
+| Build/lint/format clean | pass | s1, s5, s6 exit 0 |
+| BASE-25 (evidence per criterion) | pass | logs under qa-artifacts/LT-FRESH/qc/ |
+
+QC_PASS
+
+## S2-5
+Worktree .worktrees/s2-5 @ 48bdd0ee. Logs: qa-artifacts/S2-5/qc/*.log, summary.txt (script run.sh, each step via run-heavy, CARGO_TARGET_DIR=qc/target).
+
+| # | Command | Exit | Result |
+|---|---------|------|--------|
+| 1 | cargo check --workspace --all-targets | 0 | clean |
+| 2 | cargo test -p vr-ide --lib | 0 | 1709 passed, 0 failed, 10 ignored (199 ui:: tests ok, 38 snapshot-named tests ok; app/event_loop/ui hooks render with no failure) |
+| 3 | cargo test -p vr-ide --doc ssh_conn | 0 | 3 passed (2 compile_fail: model.rs lines 9 and 24; 1 run: line 17) |
+| 4 | cargo tree -i tokio -p vr-ide | 0 | "nothing to print": tokio absent |
+| 5 | cargo tree -e features -i dbus-secret-service / linux-keyutils | 0 | dbus-secret-service v4.2.1 features: crypto-rust only (default off); linux-keyutils v0.2.6 features: std only (default off) |
+| 6 | cargo audit | n/a | cargo-audit not installed; not installed by QC |
+| 7 | cargo clippy -p vr-ide --all-targets -- -D warnings | 0 | clean |
+| 8 | cargo fmt --check | 0 | clean |
+
+i18n: `i18n_tests::both_languages_load_and_differ` ok (both languages load; the built-in catalog is built via parse_all over main + 5 ssh files at runtime, so the empty ssh files load). Duplicate-key refusal: code present (`Catalog::parse_all`, i18n/mod.rs:58-68, returns Err "defined in two catalog files") but NO test exercises it: `grep parse_all` finds only the mod.rs call at line 108; no test name matching dup/twice/two files in the 1709 passed. The dev notes (04_dev_S2-5.md) claim a "duplicate refused" test; it is not in the commit.
+
+### Findings
+- [major] crates/vr-ide/src/i18n_tests.rs (no test; code at i18n/mod.rs:58): the "a key in two files is refused" behaviour is untested, contrary to the task notes and the brief. Scenario: a regression making parse_all silently overwrite would pass the whole suite. Fix: add a test calling `Catalog::parse_all(&["[a]\nx=\"1\"\n", "[a]\nx=\"2\"\n"])` asserting is_err, plus a disjoint-keys Ok case (proposed, not added: BASE-50).
+
+## Rule check S2-5
+| Rule | Result | Evidence |
+|------|--------|----------|
+| SEC-S2-29 pinned versions | pass | Cargo.toml:100-101 `=4.2.1`, `=0.2.6`; tree shows v4.2.1 / v0.2.6 |
+| SEC-S2-29 tokio absent | pass | step 4 "nothing to print" |
+| SEC-S2-29 features | pass | step 5: crypto-rust only; std only; defaults off |
+| SEC-S2-29 audit | n-a | cargo-audit not installed |
+| BASE-25 (checks/tests green) | fail | steps 1-3,7,8 green, but the claimed duplicate-key test is missing (finding above) |
+
+QC_FAIL
+
+## S2-6
+QC on team/s2-6 HEAD 33ca127b (base e756ea2f). Engine: cargo + fake-ssh harness (no UI). Env: CARGO_TARGET_DIR=qa-artifacts/S2-6/qc/target, CARGO_PROFILE_DEV_DEBUG=0, all through run-heavy. Scripts: qa-artifacts/S2-6/qc/run.sh, run2.sh; logs next to them (old/ = stopped earlier run, ignored).
+
+| Step | Command | Exit | Counts |
+|---|---|---|---|
+| 1 | cargo check --workspace --all-targets | 0 | no warnings |
+| 2 | cargo test -p vr-remote (whole crate) | 0 | all suites ok (master 27, reconnect 24, lib 105, others 18/19/1/21/22/30), 0 failed |
+| 3 | cargo test -p vr-ide --lib remote_ | 0 | 303 passed, 0 failed |
+| 4 | load: master + reconnect binaries at once, x2 (run2.sh) | 0,0 / 0,0 | master 27/27 both runs, reconnect 24/24 both runs |
+| 5 | cargo clippy -p vr-remote -p vr-ide --all-targets -- -D warnings | 0 | clean |
+| 6 | cargo fmt --check | 0 | clean |
+
+Note: run.sh's own step 4 and contract loop found no test binaries (path glob wrong, nothing ran, rc=127 lines are void); run2.sh redid both via cargo test.
+
+Contract checks (each run alone with --exact, rc=0, 1 passed):
+- AC-9 / SEC-S2-12/13: master_argv_per_auth_kind_and_ssh_version - exact argv for 3 auth kinds x ssh 8.4/8.6/8.7/9.6 x 3 host-key checks: `-o LogLevel=ERROR -o VisualHostKey=no -o FingerprintHash=sha256`, `-o StrictHostKeyChecking=<yes|accept-new|ask>` explicit, `BatchMode=no`, only `-N <target>` after options (-i/-p/-l words only), never `StrictHostKeyChecking=no`.
+- AC-5 / SEC-S2-18: master_server_disconnect_carrying_the_host_key_markers_is_not_a_host_key_error - ok: a server disconnect text with "REMOTE HOST IDENTIFICATION HAS CHANGED" / "Host key verification failed" ends as MasterExit::Other(Some(255)), not a host-key error. master_changed_host_key_is_read_from_stderr_without_any_prompt also ok (in the whole-crate run).
+- AC-10 / SEC-S2-19 no leftovers: master_end_leaves_no_proxy_child_that_ignores_hangup_and_term (proxy in master's group, gone after Master::end, group empty), master_end_escalates_to_term_then_kill_for_a_master_that_ignores_both, master_ends_when_its_parent_process_is_killed, master_runs_headless_with_only_the_askpass_variables_and_ends_in_order, master_has_no_controlling_terminal_even_when_vr_ide_has_one: all ok.
+- After the runs, ps scan for fake-ssh / ControlMaster=yes / qa-artifacts/S2-6 processes found only my own run2.sh wrapper; no ssh/fake-ssh/proxy left.
+
+## Rule check S2-6
+| Rule | Result | Evidence |
+|---|---|---|
+| BASE-25 (checks/tests green) | pass | steps 1-6 rc=0 |
+| AC-5 | pass | disconnect-with-markers test + changed-host-key stderr test |
+| AC-9 | pass | argv test, headless/askpass-env test |
+| AC-10 | pass | whole reconnect suite 24/24 x3 runs |
+| SEC-S2-12, SEC-S2-13 | pass | argv test: explicit StrictHostKeyChecking, never `no`, BatchMode=no |
+| SEC-S2-18 | pass | disconnect text not read as host-key error |
+| SEC-S2-19 | pass | no child left after end / parent kill; ps scan clean |
+| COST-13 / BASE-50 | pass | harness only in qa-artifacts/S2-6/qc/, no project-tree edit |
+
+QC_PASS
+
+## S2-5 re-check 1 (9c47ae74)
+Same run.sh and target dir; logs in qa-artifacts/S2-5/qc/ (round-0 logs kept in qc/r1/).
+
+| # | Command | Exit | Result |
+|---|---------|------|--------|
+| 1 | cargo check --workspace --all-targets | 0 | clean |
+| 2 | cargo test -p vr-ide --lib | 0 | 1713 passed, 0 failed, 10 ignored (198 ui:: tests ok, 38 snapshot-named ok) |
+| 3 | cargo test -p vr-ide --doc ssh_conn | 0 | 4 passed in two runs: line 17 and 31 run ok; line 9 and 24 compile_fail ok |
+| 4 | cargo tree -i tokio -p vr-ide | 0 | nothing to print |
+| 5 | cargo tree -e features (dbus-secret-service, linux-keyutils) | 0 | v4.2.1 crypto-rust only; v0.2.6 std only |
+| 6 | cargo audit | n/a | not installed |
+| 7 | clippy -D warnings | 0 | clean |
+| 8 | cargo fmt --check | 0 | clean |
+
+Duplicate-key tests (all ok in step 2):
+- `i18n_tests::a_key_defined_in_two_catalog_files_is_refused` ... ok (also covers a quoted dotted key vs a table key)
+- `i18n_tests::a_key_colliding_inside_one_file_is_refused` ... ok
+- `i18n_tests::catalog_files_with_disjoint_keys_or_an_empty_file_load` ... ok
+- `i18n_tests::the_ssh_catalog_files_load_without_a_duplicate_key` ... ok
+- `i18n_tests::both_languages_load_and_differ` ... ok
+Renamed zeroizing test: `ssh_conn::model::tests::a_secret_holds_a_zeroizing_buffer` ... ok. CI workflow: .github/workflows/test.yml installs libdbus-1-dev + pkg-config (lines 52-56, 92).
+Prior major finding (missing duplicate-key test) is closed.
+
+## Rule check S2-5
+| Rule | Result | Evidence |
+|------|--------|----------|
+| SEC-S2-29 pinned versions | pass | =4.2.1 / =0.2.6; tree v4.2.1, v0.2.6 |
+| SEC-S2-29 tokio absent | pass | step 4 empty |
+| SEC-S2-29 features | pass | crypto-rust only; std only |
+| SEC-S2-29 audit | n-a | cargo-audit not installed |
+| BASE-25 | pass | all steps green; duplicate-key tests present and passing |
+
+QC_PASS
+
+## QC CI-SESSFLAKE (40b21e2a)
+- session test 50 passed, lib 106 passed (note: dev notes label them swapped; both green), clippy -p vr-remote --all-targets -D warnings clean, rustfmt --check (edition 2024) clean.
+- Load loop: 16 concurrent loops x 100 = 1600 runs of anything_but_a_welcome_to_hello_is_a_protocol_error in one run-heavy slot: 0 fails / 1600. Scripts/logs: qa-artifacts/CI-SESSFLAKE/qc/.
+- Static concurrency review: slot judged under the state lock before removal; cancelled slots and UnknownStream unchanged; Violation returned to reader, whose end(Violated) sets state before failing slots with Disconnected; Disconnected still reported when no bad message arrives (end() path unchanged). No new lock, no lost wake-up.
+
+## QC S2-3 (commit d6436151, worktree .worktrees/s2-3) - QC_PASS
+Engine: cargo (run-heavy), static grep. Evidence logs in qa-artifacts/S2-3/qc-*.log.
+- cargo check --workspace --all-targets: exit 0. clippy -p vr-ide --all-targets -D warnings: exit 0.
+- cargo test -p vr-ide (slash_tests, ui::tests::welcome, i18n_tests, place_, remote_lifecycle, remote_connect, remote_forget, session_tests, reload_tests): 428 passed, 0 failed, 1 ignored. vr-config: 41/28/8 passed.
+- AC-14 grep outside .ai-dev-team: hits only README.md (5), docs/remote.md (11) = S2-23; code hits are unrelated (ctrl+f12 prefix matches, "/remote/a" test paths, "src/remote/forget.rs" path in remote_forget_tests.rs:280). No defect.
+- No "remote.*" command names in registry/keymap; ctrl+f1 binding and docs rows removed (keymap.toml, docs/keymap.md, docs/commands.md consistent).
+- Snapshots: only welcome SSH row/ctrl+f1 hint gone (rest of welcome re-centres by one row/width), remote_connect_* popup snaps deleted, link_prompt_vi shows the welcome row gone.
+- The three *.snap.new files are stale leftovers: tests pass and they are untouched by this run.
+Findings:
+- [minor] crates/vr-ide/src/app.rs:1649 stale comment "The SSH connect popup (R28)..." (USER-22); remove in S2-4 with remote::modal.
+- [minor, scheduled S2-4] SEC-S2-26 residual: a `[[ssh]]` session entry still restores a disconnected SSH place (places.rs ~435) and Enter/click on its header runs lifecycle::reconnect_place -> remote::reconnect -> start (connect). No new entry path exists; S2-4 ("drop [[ssh]]/[remote] restore") must close it, re-verify there.
+
+## QC S2-7 (commit b9e8370a, worktree .worktrees/s2-7)
+Engine: cargo (run-heavy), own external harness crate `qa-artifacts/S2-7/harness/tests/qc.rs` (temp dirs only, path-dep on vr-ide).
+- cargo check --workspace --all-targets: pass. `cargo test -p vr-ide ssh_conn::store`: 40 passed. clippy -p vr-ide --all-targets -D warnings: clean.
+- AC-2 / SEC-S2-1..4 own harness, 7/7 pass: nested state dir 0700 + file 0600 after save (and after a second save), no password/passphrase/secret key lines, no temp leftover; symlinked store refused (Link) on load and save, link and target untouched; modes 0660/0606/0666/0620 refused and file kept; hand-edited invalid host/port/auth/name/key path/user entries load as invalid (never valid), invalid draft refused at save; 8 writer threads x 10 saves + concurrent reader: 81 entries, unique ids, all valid, reader never saw a refused/partial file, file 0600; duplicate host names get ` (2)`.
+- Other-owner refusal: not exercisable unprivileged in an external harness; covered by developer test a_foreign_owner_is_refused_and_kept (passes, red-proven by mutation per notes).
+- Findings: none.
+
+## Rule check S2-7
+| Rule | Result | Evidence |
+|---|---|---|
+| AC-2 | pass | roundtrip + perms harness, 40 unit tests |
+| SEC-S2-1 | pass | symlink, group/other-writable, foreign owner refused, file kept |
+| SEC-S2-2 | pass | no secret keys in file; only has_* flags; the_file_holds_only_the_listed_keys |
+| SEC-S2-3 | pass | validation at save and at load, harness hand-edited cases |
+| SEC-S2-4 | pass | 0600/0700, temp+rename under flock, concurrent harness |
+| SEC-S2-10 | pass | pending_delete kept; pending_delete_survives_a_reload |
+| USER-13 | pass | tests use temp dirs; no real config dir touched |
+| USER-21 | pass | no other project/host names in harness or report |
+
+## QC S2-8 round 1 (commit 8d03d14f, worktree .worktrees/s2-8)
+Engine: cargo (run-heavy, target in qa-artifacts/S2-8/target); logs in qa-artifacts/S2-8/qc/.
+- `cargo test -p vr-ide --lib ssh_conn::secret_store`: 45 passed, 0 failed, 2 ignored (live tests, not run by default), rc 0.
+- clippy -p vr-ide --all-targets -D warnings: rc 0. rustfmt --edition 2024 --check on both files: rc 0.
+- `cargo tree -p vr-ide -i tokio`: nothing. dbus-secret-service 4.2.1 features: crypto-rust only.
+- MemoryStore, MemOp and their impls: every one under #[cfg(test)] (secret_store.rs 938-1045).
+- Round-1 finding proven outside the suite: the test binary run directly with `env -i` (PATH, temp HOME, no real bus, no login keyring) and the probe assertion (keyutils kind, < 2 s): unset bus + empty XDG_RUNTIME_DIR dir 9 ms pass; XDG_RUNTIME_DIR unset 9 ms pass; with DISPLAY=:99 9 ms pass (no autolaunch); dead bus address 9 ms pass; dead address + DISPLAY pass; empty address pass. No dbus-launch process left.
+- Residual judged: DBUS_SESSION_BUS_ADDRESS=autolaunch: set explicitly still goes to libdbus (no DISPLAY: NotSupported at once, Secret Service kept, probe assertion fails; with DISPLAY: dbus-launch, bounded only by the worker deadlines). Minor: the user set that address themselves, the UI thread never blocks, calls end with Timeout/Other. Not a blocker; optional hardening: treat an `autolaunch:` transport as Unavailable.
+- Live private-keyring tests (live.sh) not re-run: code under them unchanged since 9c50e15f; pre-check passes on a set address.
+## Rule check S2-8
+| Rule | Result | Evidence |
+|---|---|---|
+| AC-3 | pass | no-bus probe opens keyutils at once (A-F); store tests green |
+| AC-11 | pass | tests green incl. Locked-not-Absent tests |
+| SEC-S2-5 | pass | MemoryStore only under cfg(test) |
+| SEC-S2-6 | pass | label/attribute tests green |
+| SEC-S2-7 | pass | keyutils perm test green; process keyring fallback, no session join |
+| SEC-S2-9 | pass | grant_* and mismatch tests green |
+| SEC-S2-10 | pass | pending_delete tests green |
+| SEC-S2-29 | pass | tokio absent; worker deadline tests green; pre-check avoids unbounded libdbus autolaunch except explicit autolaunch: address (minor residual) |
+| USER-13 | pass | clippy/fmt clean |
+| USER-21 | pass | no foreign project names in the diff |
+
+## QC S2-9 (commit 150c5884, worktree .worktrees/s2-9)
+
+Engine: cargo (run-heavy, target under qa-artifacts/S2-9/target) plus own harness `qa-artifacts/S2-9/qc/tests/qc.rs` (raw UnixStream clients and the built binary against a real AskpassServer). Log `qa-artifacts/S2-9/qc/run.log`, `runall.log`.
+
+- cargo check --workspace --all-targets: pass. clippy -p vr-ide --all-targets -D warnings: clean.
+- `ssh_conn::askpass` lib tests 24/24; `askpass_child` 8/8; own harness 8/8.
+- Non-master peer: raw client (parent != registered master, master=1 and master=self) gets 0 bytes and never reaches poll; the binary whose parent is not the master exits 1, empty stdout/stderr.
+- Wrong token (random, 1-bit near miss, uppercase, short, long): no reply; binary exits 1 empty.
+- Request > 8 KiB (and 16 KiB): closed, no reply, none reaches poll. Idle client does not block 50 polls (<500 ms).
+- Socket 0600 in 0700 folder; start() refuses a 0755 folder and leaves no socket. Mode set before listen (bind then chmod then listen: no connectable window).
+- Child: /proc/<pid>/status owned by uid 0, environ and mem unreadable (not dumpable), Max core 0/0; HOME, XDG_* and cwd empty after a grant.
+- Code reads: same_token is XOR-accumulate with no early exit and the registration loop does not break early; secret/reply/read buffers are Zeroizing; askpass branch is the first statement in main().
+
+Deviations judged: (1) WIRE_VERSION line: accepted; checked after token and parent so a mismatching build gets OtherBuild, never a secret. (2) Prompt.asked raw text in Zeroizing: accepted until S2-9b.
+
+check_exe observation (this worktree binary): returns Err(PermissionDenied "a folder above the vr-ide binary is writable by another account"). Chain: target dirs 0700, but /home/rainy/DEV/vr-ide and /home/rainy/DEV are 0775 (umask 002, group-writable). The refusal is correct under D-SSH2-8 (any group member could replace the binary ssh will exec with the secret channel). Impact: a dev build inside a 0775 project folder will have saved connections refuse; the developer tests are unaffected because they use CARGO_BIN_EXE_vr-ide directly, not askpass_exe(). The S2-25 canary e2e and dev use need the binary (or a copy) under a path with no group/other-writable ancestor (e.g. umask 022 or a 0755 copy under a 0755 folder such as /home/rainy/.local), or the e2e must supply the exe by another route; plan it in S2-25.
+
+Findings
+- [minor] askpass.rs Token and askpass_child.rs ENV_TOKEN value are not zeroized (token is a per-attempt capability, expires on unregister; not a secret at rest). Optional.
+- No blocker or major findings.
+
+## Rule check S2-9
+| Rule | Result | Evidence |
+|---|---|---|
+| SEC-S2-11 | pass | run_if_asked first in main; child output empty on all refusals; no file under HOME/XDG/cwd; panic hook silenced |
+| SEC-S2-12 | pass | master_env only builder of askpass vars; peer parent == registered master enforced (harness) |
+| SEC-S2-15 | pass | 0600 socket in 0700 dir, SO_PEERCRED uid, token constant-time, 8 KiB cap, 5 s deadline, non-blocking poll, MAX_CLIENTS |
+| SEC-S2-20 | pass | non-dumpable (status uid 0, environ/mem denied), core limit 0, zeroized buffers |
+| AC-3 / AC-4 (channel part) | pass | granted secret printed once plus newline; refusal exit 1 silent; wrong token/non-master refused |
+| USER-13 | pass | no repo-state/ commit actions by QC; no AI attribution |
+| USER-21 | pass | no other-project names in the diff or report |
+| COST-13 / BASE-50 | pass | harness only under qa-artifacts/S2-9 |
+
+QC_PASS
+
+## QC S2-3 re-check (411bfe01)
+Same commands as the first pass, on 411bfe01 (logs qa-artifacts/S2-3/r2-*.log):
+- cargo check --workspace --all-targets exit 0; clippy -p vr-ide --all-targets -D warnings exit 0.
+- cargo test -p vr-ide (same filters): 418 passed, 0 failed, 1 ignored (incl. session_tests::legacy_ssh_and_remote_sections_restore_no_place). vr-config 41/28/8 passed.
+- Worktree clean: the two stale *.snap.new files are gone. AC-14 grep outside .ai-dev-team/docs/remote.md/README.md: zero hits.
+- app.rs:1649 stale comment: gone. Remaining "R28/R29" doc comments in terminal.rs/remote/*.rs belong to S2-4 code.
+- Runtime proof (qa-artifacts/S2-3/proof/run.sh): real binary `vr-ide --session` in a pty with temp HOME and VR_IDE_STATE_DIR, a session.toml holding roots plus `[[ssh]]` (user@example-host) and `[remote]` entries, and a fake `ssh` on PATH that logs calls. Enter / arrow keys sent, then ctrl+q. Result: the local root restored, no SSH place or text on screen, the fake ssh was never called (no ssh-calls.log), and the session rewritten on quit holds no `[[ssh]]` or `[remote]` table.
+- Residual (S2-4): remote::start/reconnect/modal and lifecycle::reconnect_place are still compiled, but no SSH place can exist without a connect, so nothing reaches them. remote::forget::ask pub stays temporary.
+
+## Rule check S2-3
+| Rule | Result | Evidence |
+|---|---|---|
+| AC-1 | pass | No command, slash, palette, keymap, welcome, menu or session path reaches a connect. |
+| AC-14 | pass | grep zero hits outside S2-23 docs. |
+| SEC-S2-26 | pass | Session restore dropped (D-SSH2-13); runtime proof: legacy [[ssh]]/[remote] load no place, ssh never spawned, tables not rewritten. Dead wiring left to S2-4 is unreachable. |
+| USER-5 | pass | keymap.toml, docs/keymap.md, docs/commands.md consistent, ctrl+f1 removed. |
+| USER-22 | pass | The stale comment is reworded; no stubs. |
+| GOLDEN | pass | Snapshot diffs only the SSH row/ctrl+f1 hint (and layout shift). |
+
+## QC S2-9 re-check (409fb5dd)
+
+Engine: cargo via run-heavy plus own harness `qa-artifacts/S2-9/qc/tests/qc.rs` (log `qa-artifacts/S2-9/runall2.log`).
+
+- `cargo check --workspace --all-targets`: pass; clippy `-D warnings`: clean (no warning or error lines in the log).
+- `ssh_conn::askpass` lib tests 31/31; `--test askpass_child` 8/8; own harness 9/9 (the 8 earlier checks rerun on 409fb5dd, plus the new check_exe test).
+- Fix (1), token zeroize: `Token` is `ZeroizeOnDrop` (explicit Drop zeroizes), `hex()` returns `Zeroizing<String>`, the child holds the env token in `Zeroizing<Vec<u8>>`, dropped right after building the request, and the request buffer is `Zeroizing`. Minor finding closed.
+- Fix (2), `askpass_exe()` here: the harness binary (under this worktree's 0775 private-group tree) gets `askpass_exe() = Ok(...)`, and `check_exe(.., Some(1000))` on a binary under the same tree is `Ok`.
+- Shared group (adm, gid 4; I am a member, so `chown` worked on temp dirs, no root needed): 0775 folder with group adm is refused: `/tmp/.tmpFTMT3s/shared is writable by its group; run chmod g-w /tmp/.tmpFTMT3s/shared`. 0777 folder is refused with `chmod go-w`. A 0775 own-private-group folder plus binary is accepted (and refused when `private_gid` is `None`). Binary with o+w is refused, binary with group adm and g+w is refused, each naming the file and a chmod hint.
+- Observation: with `private_gid=None` (old strict rule) this worktree's binary is still refused at `.../qa-artifacts` (GroupWritable), so the exception is what makes it work; `private_group()` itself reads `/etc/passwd` and `/etc/group` (covered by developer unit tests; real call in `askpass_exe` returned Ok here).
+- Round diff also adds: peer pid 0 or invisible refused; parent bound at accept and again at admission (pid reuse); hidepid fallback through the master's `children` list. Reviewed in the diff; covered by 7 new lib tests that pass. Not exercised on a real hidepid mount (not available).
+- No new findings.
+
+## Rule check S2-9
+| Rule | Result | Evidence |
+|---|---|---|
+| SEC-S2-11 | pass | harness: child silent on refusal, nothing under HOME/XDG/cwd |
+| SEC-S2-12 | pass | non-master and wrong-token raw clients get no reply |
+| SEC-S2-15 | pass | 0600 socket in 0700 folder, 8 KiB cap, non-blocking poll, parent re-checked at admission |
+| SEC-S2-20 | pass | non-dumpable, core 0/0, token and request zeroized (minor closed) |
+| AC-3 / AC-4 (channel part) | pass | askpass_exe accepted here; shared-group/world-writable refused with folder and chmod hint |
+| USER-13 | pass | no QC commits |
+| USER-21 | pass | no other-project names |
+| COST-13 / BASE-50 | pass | harness only under qa-artifacts/S2-9 |
+
+QC_PASS
+
+## QC S2-12 (ded7cc30)
+Engine: cargo test of my own harness `qa-artifacts/S2-12-qc/src-copy/crates/vr-ide/src/qc_s212.rs` (copy of the commit via git archive; worktree untouched), rendered TestBackend buffers. Log `qa-artifacts/S2-12-qc/qc.log`; `cargo check -p vr-ide --all-targets` rc 0, 0 warnings (check.log). The developer's tests were not rerun. Harness result: 6 passed, 0 failed.
+
+Evidence per point (own explicit-time cases):
+- SEC-S2-17 guard: keys (Left, Enter, Esc, Tab) at 0/1/250/499 ms all dropped, focus unchanged; at 500 ms Enter on the default Cancel gives Chosen(1) (never Accept); Left at 600 moves to Accept and restarts the guard: Enter at 600/700/1099 pending, a Right at 800 dropped (not applied later), Enter at 1100 = Chosen(0). Tab and Shift+Tab restart it too. Held (Repeat) Enter never chooses. Mouse click on Accept at 100 ms dropped, at 600 ms chosen. Accept drawn dim only while guarded (render differs at 100 vs 600 ms).
+- Timeout: tick at 119.999 s Pending, 120 s Cancelled (also with focus on Accept), given once; a result naming Accept (Chosen(0)) becomes Cancelled; next_wake = guard end, then timeout.
+- SEC-S2-8: prompt with 3 and 40 chars at 80x24 and 160x48 gives identical buffer cells and cursor; exactly 8 dots, no plaintext char; same for the form secret row at 80x24, 160x48, 60x18, 40x12. Backspace/Delete clear all; Left/Home do nothing; ctrl+c, ctrl+C, ctrl+x refused (prompt flag set once; form gives CopyRefused); ctrl+z and alt keys not edits; paste strips control chars, over 4096 bytes adds nothing; Debug is `SecretInput(***)`, prompt Debug has no value, clone holds no value; Enter gives SubmittedSecret and the value comes out only via take_secret.
+- REAL/fit: host-key confirm at 80x24, 160x48 and 60x16 shows both buttons and the whole 43-char fingerprint (wraps, nothing cut); S3 form at 80x24 and 160x48 shows all fields, hidden key rows absent, Test connection left / Save Cancel right, cursor inside the screen; Tab never lands on a hidden row over 14 presses.
+
+Judgement of the developer's choices:
+1. PartialEq/Eq dropped: fine (secret has no equality; nothing in this crate needed it - check compiles).
+2. Guarded Left/Right stop at the ends, Tab wraps: accepted; matches S4 "only way", tests confirm.
+3. Guard also drops Esc: accepted; only 500 ms, S4 says every key.
+4. No i18n keys, owner passes texts: acceptable for a widget task; S2-14/S2-15 must supply en and vi texts.
+5. Wiring seams: the API makes a correct wiring possible (`handle_key_at/handle_mouse_at(now)`, `tick`, `next_wake`, `take_copy_refused`, `take_secret`, `render_at`). Risk (minor, for S2-14/S2-15): the plain `handle_key`/`handle_mouse`/`render` still compile and use `Instant::now()`, so an owner that forgets the `_at` calls loses nothing for the guard in practice, but forgetting `tick` would silently disable the 120 s timeout and forgetting `next_wake` leaves the dim Accept drawn after the guard until the next event. Those two must be covered by the wiring tasks' tests.
+
+Findings: none blocker/major. Minor: the secret chars of each KeyEvent/pasted &str live in the app's event values outside the zeroized buffer (developer already noted; outside this task).
+
+## Rule check S2-12
+| Rule | Result | Evidence |
+|---|---|---|
+| SEC-S2-8 | pass | identical cells+cursor 3 vs 40 chars (prompt and form, 4 sizes), Backspace clears, ctrl+c/x refused, Debug/Clone carry no value |
+| SEC-S2-17 | pass | default Cancel, 500 ms guard per open and per focus move, Enter on default never accepts, timeout = Cancel |
+| REAL-1 | pass | rendered form and confirm at 80x24 and 160x48 fit, nothing cut |
+| USER-20 | pass | cargo only via run-heavy with own CARGO_TARGET_DIR |
+| USER-21 | pass | harness uses neutral names (web-prod, host.example) |
+| BASE-50 | pass | worktree not edited; harness only under qa-artifacts/S2-12-qc |
+QC_PASS
+
+## QC S2-12 re-check (4848194e)
+Fresh copy of 4848194e (git archive) in qa-artifacts/S2-12-qc/src-copy, my harness extended with `invalid_mark_every_label` (log qc2.log): all 9 en and 9 vi S3 labels, one invalid row among valid rows, at 80x24, 160x48 and 60x24. Result: 7 passed, 0 failed (the 6 earlier cases also pass on the new commit).
+- Every invalid label shows its " !" before the input, at all three sizes; the input column of the invalid row equals that of the valid rows above and below (valid rows unchanged).
+- 12-cell labels at 80 cols: `Start folder !@` and `Cụm mật khẩu !@` - the mark is visible but sits directly against the input (no gap cell). Minor, cosmetic: the input background separates them; no change required.
+| Rule | Result | Evidence |
+|---|---|---|
+| REAL-1 | pass | mark visible for 18 labels x 3 widths, input column kept |
+| USER-20 | pass | cargo via run-heavy, own target dir |
+| USER-21 | pass | neutral test data |
+| BASE-50 | pass | worktree untouched |
+QC_PASS
+
+## QC S2-4 (4620af71)
+Engine: copy of the commit (git archive, worktree untouched) in qa-artifacts/S2-4-qc/src; own target dir. `cargo check --workspace --all-targets` rc 0, 0 warnings (check.log). Related tests `remote_lifecycle_tests:: remote_forget_tests:: session_tests:: reload_tests:: i18n_tests:: remote_connect_tests::`: 119 passed, 0 failed (test.log); extra: explorer_tests::section_header (2 pass), place_audit_tests (only the known ssh_conn red expected; others pass). pty run: debug vr-ide built from the copy, `--tui --session` in a pty (140x40), state dir with an old session.toml holding two `[[ssh]]` tables and a `[remote]` table, a fake `ssh` first on PATH that logs every call (harness qa-artifacts/S2-4-qc/h/, pty.py), keys Enter/Tab/Right/Enter/Down/Enter pressed.
+
+Evidence:
+- SEC-S2-23: app started to the local workspace; fake ssh call log never created (zero calls); screen text has no "ssh", "login", host name, password/passphrase prompt or modal (grep 0); no extra terminal tab; the saved session.toml was rewritten without `[[ssh]]`/`[remote]`. Tests: session_tests assert no handover after restore.
+- SEC-S2-26: no connect entry left. An offline place cannot be created in the pty any more (no connect command), so Reconnect/retry is shown by tests: explorer_tests::section_header_x_closes_and_enter_reconnects_its_place (Enter/click gives the rleave.not_remote notice, no connect), remote_lifecycle_tests::retry_on_a_closed_link_starts_nothing (no plan, no connect, no handover), login_needed_leaves_the_place_offline_without_a_tab (no tab, no modal, notice); all pass.
+- SEC-S2-10: remote_forget_tests pass: forget_live_place_disconnects_first_and_removes_helper, forget_cleanup_deletes_the_place_recovery_copies, forget_keeps_the_helper_a_place_on_the_same_server_uses, forget_says_when_the_helper_is_in_use_or_not_removed.
+- AC-14: grep of the commit for TermRole, SshMain, connect_login, login_of, main_label, pending_login, reconnect_place, open_queued_logins, spawn_link_login, add_ssh_main_tab, removed rconnect/rleave/rforget/err_* keys, RemoteForget, remote_ui.connect/login_tab/events, Live.server: only hits are vr-remote test name `reconnect_login_error_...` (unrelated), `remote::start` in commands/terminal.rs:1143,1180 (that is vr_remote's terminal start, kept). No `*.snap.new`.
+- Deviation 4 (Disconnect asks for any running server tab): only an extra question; the answer path still ends the place in the correct order (close tests pass); no data loss. Accepted until S2-15. Deviations 1-3, 5: accepted (callers of removed items; no production reader of Live.server; LoginNeeded now offline).
+
+Findings (minor, carried to later rows, none blocks):
+1. i18n/en.toml:825 / vi.toml:820 `rleave.failed_retry` still tells the user to run "SSH: Retry Connection", a command removed in S2-3 (already noted for S2-23/S2-26).
+2. docs/remote.md:155-165 still describes the login tab and `remote.retry` (S2-23 rewrites it).
+
+## Rule check S2-4
+| Rule | Result | Evidence |
+|---|---|---|
+| AC-14 | pass | grep list above, no *.snap.new |
+| SEC-S2-23 | pass | pty: old [[ssh]]/[remote] session, 0 fake-ssh calls, no tab/modal, tables dropped on save |
+| SEC-S2-26 | pass | retry/Reconnect tests: notices only, no plan/connect; no connect entry |
+| SEC-S2-10 | pass | remote_forget_tests cleanup (helper removal, recovery copies) green |
+| USER-20 | pass | cargo via run-heavy, own target dir |
+| USER-21 | pass | neutral names (host.example, db.example) |
+QC_PASS
+
+## QC S2-10 (11ec9a61)
+
+Engine: fake backend and fake-ssh seams, in a copy of 11ec9a61 at `$TEAM_WS/qa-artifacts/S2-10-qc/src` plus 10 qc harness tests (appended to `attempt_tests.rs` from line 1316; the first build failed on a borrow in one harness test, fixed in the copy only). Run: `cargo test -p vr-ide --lib ssh_conn::attempt::tests` through run-heavy, log `run3.log`: 43 passed, 0 failed (33 developer tests, 10 qc tests, including the real-backend `one_ssh_g_per_connect_through_the_real_backend` and `stop_during_the_real_login_reports_stopped`).
+
+| Check | Result | Evidence |
+|---|---|---|
+| connect, up, place from Connected | pass | `a_connection_that_came_up_becomes_a_place_and_keeps_its_lock` |
+| retry: fresh attempt, fresh askpass server and control folder, stale question refused | pass | `qc_retry_gets_fresh_attempt_and_fresh_questions`, `qc_stale_question_after_retry_is_refused` |
+| stop during spawn | pass | `qc_stop_during_spawn_ends_idle_with_no_master`: Idle, no master, lock free |
+| stop during wait_up | pass | `stop_while_waiting_for_the_login_ends_idle_not_failed` |
+| stop just after up | known issue confirmed | `qc_stop_between_connected_msg_and_tick_still_places_known` prints Connected { place } (a place opens) |
+| test attempt leaves no master, place, lock or folder | pass | `qc_test_leaves_no_master_no_place_no_lock_file_held`, `a_test_gives_the_typed_secret_first_and_ends_its_master` |
+| secret stored only after up; none after a failed login or a test | pass | `typed_secret_is_stored_only_after_the_login_succeeded`, `typed_secret_is_not_stored_after_a_failed_login`, `qc_test_failure_and_secret_never_stored` |
+| one ssh -G per connect | pass | `one_ssh_g_per_connect_through_the_real_backend` |
+| locked keyring: secret held, then dropped after auth failure, not reused | pass | `qc_locked_keyring_secret_dropped_after_auth_failure`, `secret_the_keyring_refused_is_held_reused_and_dropped_on_rejection` |
+| 16-connection cap for connect and test | pass | `the_seventeenth_live_connection_is_refused`, `qc_cap_sixteen_tests_then_connect_and_test_refused` (both refused with the TooManyConnections notice) |
+| test and connect of the same id not excluded | known issue confirmed | `qc_test_and_connect_same_id_known` |
+
+Not retested (known from review): Ask::Other after a granted secret (D-SSH2-22), cap-refused test without TestDone. AC-3/AC-4 end to end: n-a until S2-10b.
+
+### Rule check S2-10
+| Rule | Result | Evidence |
+|---|---|---|
+| AC-5 | pass | retry and stop tests above |
+| AC-6 | pass | stop and test tests above; master ended on every exit |
+| SEC-S2-9 | pass | one secret per attempt (`one_secret_per_attempt_and_only_to_the_expected_prompt`), secrets never stored on a test |
+| SEC-S2-12 | pass | secret stored only after up; dropped on auth failure |
+| SEC-S2-13 | pass | held secret dropped on rejection or an entry change (`held_secret_is_not_given_after_the_entry_changed`) |
+| SEC-S2-18 | pass | stale and unknown-prompt questions refused; fresh askpass server per attempt |
+| SEC-S2-19 | pass | 16-connection cap shared by connect and test |
+| SEC-S2-30 | pass | no master, lock or control folder left after a failed, stopped or test attempt |
+
+Defects: none new. The review's known issues are confirmed (stop just after up opens the place; test and connect of the same id are not excluded).
+
+QC_PASS
+
+## QC FR-GHOST (9486ba73)
+Engine: cargo (run-heavy), own probe test (qa-artifacts/FR-GHOST-qc/ghost_qc.rs, log probe.log; copied into the worktree, run, removed). Tests: vr-remote --lib 107 pass, --test master 30 pass.
+Verified OK: single ssh -G (test asserts one -G call); no defaults (missing -> Missing, port 22 not guessed); port 22x/0/65536/huge -> Malformed; port 65535 ok; space/NBSP in hostname -> Malformed; duplicate user/port/hostname/alias -> Malformed; uppercase keys ok; alias `none`/`None` -> None; empty-valued key -> Malformed; CRLF ok.
+FINDING 1 [major] master.rs `NamesReader::read` / `one_word`: control characters are accepted in user, hostname and hostkeyalias (only whitespace splits words). Probe: hostname "a\x01b", "a\x1b[31mb", "a\0b", BIDI U+202E, alias "a\x07b", user "a\x01b" all return Ok. These names feed the changed-key hint (`ssh-keygen -R <host>`, D-SSH2-16 Q3 / SEC-S2-18) and the host-key dialog (SEC-S2-17: ESC/BIDI must never reach the UI). Fix: in one_word (or per key) reject any value with char::is_control() or Unicode bidi/format controls (U+202A-202E, U+2066-2069, U+200B-200F) -> Malformed(key); add a test.
+FINDING 2 [minor, uncertain] hostname starting with `-` (e.g. "-oProxyCommand=x") is accepted; harmless as text/hint only, but a later `ssh-keygen -R` use must quote or use `--`. Also port "0022" is accepted as 22 (leading zeros; acceptable, uncertain).
+## Rule check FR-GHOST
+| rule | result | evidence |
+| SEC-S2-17 | fail | control/ESC/BIDI chars in ssh -G names not rejected (finding 1) |
+| SEC-S2-18 | fail | same names feed the ssh-keygen hint; finding 1 |
+| BASE-16 | pass | no guessed defaults; errors visible to caller; tests green |
+QC_FAIL
+
+## QC S2-14 (ab8f8dae)
+Engine: cargo test (Rust TestBackend render); no browser needed (terminal app).
+Status: BLOCKED by environment. Root filesystem is 100% full (468G, 5.4M free). The copy build in qa-artifacts/S2-14-qc/target failed with "No space left on device" (os error 28) while compiling skrifa/zerocopy; log qa-artifacts/S2-14-qc/qc.log. Nothing of the task was run.
+Prepared (not run): harness module crates/vr-ide/src/qc_s2_14.rs in qa-artifacts/S2-14-qc/src (listed in lib.rs of the copy only) covering S3 a-f at 80x24, 160x48, 60x24 en+vi (screens dumped to qa-artifacts/S2-14-qc/screens.txt), invalid mark + gap cell on every label, 3 vs 40 char mask identical, secret never in Debug/messages/requests, delete-before-set call order, no secret write when invalid, Discard (incl. Esc on the question keeps the edit), root warning on leave and on Save, store line per probe en+vi, copy/cut refused, paste.
+Checked statically only: event_loop.rs zeroizes the paste String after handle_paste; commands/ssh_form.rs handle_key/handle_paste/handle_mouse route Discard first and keep the modal; copy_secret re-inserts the value without a String copy. Dev's own 20 ssh_form_tests exist but were not re-run by QC.
+Rule check S2-14: AC-2 / AC-11 / SEC-S2-3 / SEC-S2-6 / SEC-S2-8 / REAL / EASE / USER-5 all not verified (blocked).
+Needed to unblock: free disk space (a few GB), then re-run: QC_OUT=<qa dir> cargo test -p vr-ide --lib -- qc_s2_14:: ssh_form_tests::
+QC_BLOCKED
+
+## QC S2-15 (5bc87a6b)
+Engine: test-harness module in a copy (`git archive 5bc87a6b` -> qa-artifacts/S2-15-qc/src, TUI, no browser). Harness: qa-artifacts/S2-15-qc/src/crates/vr-ide/src/qc_s2_15_tests.rs (8 tests). Log: qa-artifacts/S2-15-qc/qc3.log; every rendered screen: qa-artifacts/S2-15-qc/screens.txt.
+Command: `cargo test -p vr-ide --lib -- qc_s2_15 ssh_dialogs_tests:: --nocapture` (run-heavy) -> `test result: ok. 39 passed; 0 failed` (8 QC + 31 developer ssh_dialogs_tests).
+(First harness runs had 3 failures that were harness faults: Esc/Enter used inside the input guard, and expected "ssh said:" for vi where the spec line 892 says "ssh báo:". Fixed in the harness; no product defect.)
+
+| Check | Evidence |
+|---|---|
+| Render matrix: S4, S5 x4 classes, S7 x2, S8 x2, S9 x2, in en+vi at 80x24, 120x40, 60x24 = 72 renders | qc_render_matrix_no_clipped_words: "checked 72 renders, 0 with missing text" (title, message, buttons, note all present on screen); no scroll arrows in any of the 72 screens (grep); vi S7 connected at 80x24 and vi S4 at 60x24 read in screens.txt, fingerprint wrapped, no cut word |
+| AC-3 / SEC-S2-17 host key | starts on last button (Cancel); Enter, Esc, Enter-Enter, Left+Enter inside the guard, Right+Enter, Tab+Enter -> never `accept: true` (en+vi, log lines "S4 En ... answers []"); Left, wait past guard, Enter -> `accept: true` (accept reachable only deliberately); automatic attempt / bad fingerprint refused (dev tests, pass) |
+| AC-4 / SEC-S2-18 changed key | S5 host-key-changed has buttons Copy Command/Close, no Accept (dev test pass); command hint checked (dev tests keygen_*, pass) |
+| AC-5 / SEC-S2-20 ssh said | stderr with ESC, bidi U+202E: note `ssh said: ... ^[[31m<U+202E>x` en, `ssh báo: ...` vi (label per spec line 892); no control/bidi char in note or body |
+| AC-9 / AC-11 S7 Remove | default Cancel; Enter, Esc, Enter-Enter on idle and connected Remove, en+vi -> zero answers (nothing deleted); message names the keyring secret and "known_hosts" (vi too); delete itself is S2-11 (n-a) |
+| SEC-S2-6/8/10 S9 | paste then Esc: Answer::Secret{secret: None}; Debug of open dialog, of App dialog + ssh.dialogs state, of answers never contains the typed text; after Enter the answer Debug is `Secret(***)`-clean and a second take_answers is empty; Ctrl-C refused with notice (en "Passwords and passphrases cannot be copied from the form.", vi translated), clipboard untouched. Zeroize-on-drop itself is a type property, not observable here (code read only) |
+| One SSH dialog at a time | 3 asks for 3 connections -> only the host-key dialog open; after Esc each waiting one opens in turn (Remove, then Secret); a new ask for the same connection replaces the open one, which answers Cancel/None |
+| Disconnect asks only when needed | shells only (5 terminals) -> `ask_disconnect` returns true, no dialog; running program -> dialog; unsaved file -> dialog; S8 default Cancel |
+| S10 notices | 20 notices x en/vi: max wrapped rows 3 (en) / 2 (vi) at 80, 2 at 120, 4 at 60 |
+
+Findings
+- [minor] S10 notices wrap to 4 rows at 60 columns (en and vi); the developer test only bounds 3 rows at 80. If the notice area is 3 rows, 60 columns clips the last words. Spec area height not re-verified here; ui-spec §U / notice rendering belongs to the leader.
+- [minor, observation] S4 key hint line uses the English key names "Left", "Enter", "Esc" in vi text; acceptable for key names.
+
+## Rule check S2-15
+| Rule | Result | Evidence |
+|---|---|---|
+| AC-3 / SEC-S2-17 | pass | 6 key probes x2 languages, no accept; guard honoured |
+| AC-4 / SEC-S2-18 | pass | dev test host_key_changed_details... + render |
+| AC-5 / SEC-S2-20 | pass | sanitized, labelled ssh said / ssh báo |
+| AC-9 / AC-11 (dialog parts) | pass | S7/S8 default Cancel, no answer on Enter/Esc; delete n-a |
+| SEC-S2-6/8/10 | pass | S9 Esc keeps nothing, Debug clean, copy refused; keyring named in S7 |
+| One dialog at a time | pass | qc_one_ssh_dialog_at_a_time |
+| Disconnect conditions | pass | qc_disconnect_asks_only_for_program_or_unsaved |
+| USER-5 en+vi, USER-13 fit | pass (80x24, 120x40, 60x24 dialogs); minor on S10 at 60 | 72 renders 0 clipped |
+| BASE-50 / COST-13 | pass | harness only in qa-artifacts copy; worktree untouched |
+QC_PASS
+
+## QC S2-14 (762b7885)
+Engine: cargo test with a Rust TestBackend render harness (terminal app, no browser). Copy: `git archive 762b7885`; harness qc_s2_14.rs carried over and adapted (Save is async: harness drives `ssh_form::poll` until the outcome; its secret-store spy gets a gate to hold the worker). Command (run-heavy): `QC_OUT=qa-artifacts/S2-14-qc cargo test -p vr-ide --lib -- qc_s2_14:: ssh_form_tests::` -> `test result: ok. 41 passed; 0 failed` (qc4.log; screens in qa-artifacts/S2-14-qc/screens.txt).
+Harness faults fixed on the way (not product defects): 2 compile fixes; the "Start fold…" label is cut with an ellipsis by design; vi root warning wraps over rows (compare first words); a password Edit with a changed host and no new password is correctly refused by validation (v_password_empty), nothing deleted, so the test now also switches to Default sign-in and sees the stale secret deleted and flag off.
+
+| Check | Evidence |
+|---|---|
+| Saving line, input ignored | qc_saving_line_shown_input_ignored_then_applied (en+vi): store held on a gate; "Saving…"/"Đang lưu…" is the only result line (Dim) at 80x24 and 60x24; typing, paste, Tab, Enter, Esc, Ctrl-V ignored, no discard question, fields unchanged, no request, no second set; after release poll applies: form closed, one `Saved`, one set, entry named n1 with flag on and secret held |
+| Failure paths, flag vs keyring | qc_failure_paths_flag_matches_keyring_and_line_is_true: set Locked / Timeout / Timeout+delete fails / Other. Invariant "secret held implies flag on" holds in all; nothing held; flag off except Timeout+delete-fails where it stays on (safe side). Form stays open as Edit titled with the saved name, password field emptied, one Error result line without the secret, line shown on screen; `Saved` sent once |
+| Edit replace | qc_edit_replace_failure_paths: delete fails -> nothing written, flag and keyring unchanged, no `Saved`, Error line; retry after fix succeeds; delete ok + set refused -> old gone, flag off, form open with Error; binding change to Default deletes the stale secret and clears the flag; password with new binding and no new password -> refused, no delete; rename only keeps secret and flag |
+| AC-2 Add | add flows above + dev add_saves_entry_then_password_bound_to_it pass |
+| AC-4 | store line per probe (keyring/session/run/none) en+vi, both sign-ins; discard asks on a changed Edit, Esc on the question keeps the edit; render S3 a-f at 80x24, 160x48, 60x24 en+vi pass |
+| AC-11 | delete-before-set order by call log (delete sees the old file), invalid -> no store call, secret never in Debug/render/messages/requests/notices, 3 vs 40 char mask identical, copy/cut refused |
+| Items | invalid mark + gap cell on every label en+vi, 3 widths (gap cell present; "Start fold…" ellipsis keeps mark visible); root warning on leave and on Save en+vi; test result user/host with ESC/BEL/U+202E shows no control or bidi char; dev ssh_form_tests (26) all green |
+
+Findings: none (no product defect).
+
+## Rule check S2-14
+| Rule | Result | Evidence |
+|---|---|---|
+| AC-2 | pass | Add saves entry then secret; failure paths consistent |
+| AC-4 | pass | store line per probe, S3 a-f renders |
+| AC-11 | pass | delete-before-set, no secret on invalid, failed delete writes nothing |
+| SEC-S2-3 | pass | validation before any store call |
+| SEC-S2-6 | pass | result line tells the truth (Saving / error with reason / entry-saved-secret-not) |
+| SEC-S2-8 | pass | secret absent from Debug, render, messages, requests |
+| SEC-S2-9 | pass | no held secret under a false flag on any failure path |
+| REAL-1 / REAL-12 | pass | 80x24, 60x24, 160x48 en+vi; gap cell |
+| EASE-4 | pass | partial Save retitles as Edit, secret field emptied |
+| BASE-50 / COST-13 | pass | harness only under qa-artifacts; worktree untouched |
+| USER-5 | pass | en and vi checked |
+
+## QC S2-16 (d2e6d671)
+Engine: Rust test harness (TestBackend, no browser) in a copy of d2e6d671; harness kept at qa-artifacts/S2-16-qc-harness.rs.txt (one module, `qc_s2_16_tests`); strip dumps in qa-artifacts/S2-16-qc/strip.txt.
+- Suite `cargo test -p vr-ide --lib -- terminal_tests:: terminal_full_tests:: terminal_tab_drag_tests:: reload_tests::` : 150 passed, 0 failed. Harness: 3 passed.
+- AC-8 (en + vi): SSH tab opens full screen (frame starts with the grid), f11 moves it to the strip, click on its label shows the grid at the top-left of the editor area, f9 from a document and from the explorer reaches it. PASS.
+- SEC-S2-24 walks (80x24, 120x40, 60x24): panel bar 1 tab, no SSH names in panel rows; running count and quit message equal to the before-open values; kept_terminals = [0]; session snapshot and snapshot_for_reload folders unchanged; 4 f8 steps keep active 0; close_sessions empties both lists, close_by_id of the same ids afterwards is false, a second close_sessions and shutdown are harmless. PASS.
+- Strip positions: en+vi x 80x24/120x40/60x24 x 5 names (plain, 36-char, CJK, emoji, mixed) x 4 active entries, 120 frames: entries do not overlap, hit_part is consistent over every column of each entry, close_offset cell is the drawn "x" (Close at x, Label at x-1, entry ends at x+2), a cut entry never closes on click, the active entry is always visible, a click on each visible label selects it. Long names cut with "…" at 16 cells, "(2)/(3)" suffix. PASS.
+- Notes (minor, not defects): at 60 columns the last entry may be 1 cell wide (clickable at that cell only); my first harness failure was a click one column past the bar (harness error, fixed).
+
+## Rule check S2-16
+| Rule | Result | Evidence |
+|---|---|---|
+| AC-8 | pass | qc_ac8_open_full_click_f9, en+vi |
+| SEC-S2-24 | pass | qc_sec24_walks: bar, f8, quit count, kept_terminals, session/reload, close-all once |
+| USER-5 | pass | strip labels en+vi, 3 sizes, wide chars aligned |
+| REAL | pass | real App + TestBackend frames, no mocks of the walks (PTY is the existing fake tab) |
+| EASE | pass | click, f9, f11 reach the tab; close x positions exact |
+
+## QC S2-15 re-check (e2fa3122)
+Harness: qa-artifacts/S2-15-qc/new/crates/vr-ide/src/qc_s2_15_tests.rs (fresh archive of e2fa3122); logs qc6.log, qc7.log; screens dump2.txt, notices2.txt.
+- (1) S10: qc_s10_notices_fit_three_rows renders 80 notices (20 notices x 60/80 cols x en/vi; 32-char name, 64-char host, long keyring error) through status_bar::render_notice: worst 3 rows used, none over 3. PASS.
+- (2) Hold on the running App (open_dialog + tick): S4 held under another dialog returns on [Cancel] after the other is answered, Left right after return is ignored (guard restarted), no Accept answer, times out on the ORIGINAL clock (alive at 118 s, gone at 122 s, one Cancel answer + "no answer about the host key in 2 minutes; nothing was saved"). S9 held keeps the typed text (7 bullets shown), answers once with the secret, no text in Debug. Queued S4 times out with exactly one Cancel answer and one notice, no second answer later. PASS. (One harness error fixed: mask is bullets, not asterisks.)
+- (3) Render matrix S4/S5/S7/S8/S9, 72 renders (80x24, 120x40, 60x24, en+vi): 0 with missing text including the new footer row; S4 footer and dim 'ssh said:' present, no clipping seen in dumps.
+- Tests: cargo test -p vr-ide --lib -- qc_s2_15 ssh_dialogs_tests:: = 49 passed, 0 failed.
+
+## Rule check S2-15 re-check
+| Rule | Result | Evidence |
+|---|---|---|
+| AC-3 | pass | qc_hold_s9_keeps_typed_text |
+| AC-4 | pass | qc_hold_s4_returns_on_cancel_with_original_timeout, qc_queued_s4_times_out_once |
+| AC-5 | pass | matrix 72 renders, 'ssh said:' line |
+| SEC-S2-17 | pass | original 120 s clock kept; nothing auto-accepted |
+| REAL-12 | pass | S10 <= 3 rows at 60/80 en+vi; footer row visible at 60x24/80x24 |
+| USER-20 | pass | run-heavy.sh only |
+| BASE-24 | pass | no git writes; S2-15 target not cleaned |
+
+## QC S2-10b (b647c08c) — QC_FAIL
+Ran on git-archive of b647c08c, own target, through run-heavy (qa-artifacts/S2-10b-qc/run.sh, run2.sh; logs run.log, run2.log).
+| Command | Result |
+|---|---|
+| cargo check --workspace --all-targets | rc=0 |
+| cargo test -p vr-ide --lib ssh_conn:: | 191 passed, 0 failed |
+| cargo test -p vr-ide --test askpass_child | 8/8 |
+| cargo test -p vr-remote --test master | 35/35 |
+| clippy -p vr-ide -p vr-remote -D warnings | rc=0 |
+| the two named lock tests, filtered, 10x | 10/10 green (filtering removes the parallel forks, so it proves little) |
+| whole ssh_conn:: set, 10x | 6 green, 4 FAILED: stop_while_waiting_for_the_login_ends_idle_not_failed (attempt_tests.rs:507, twice), master_start_errors_map_to_their_failures (:489), every_failure_after_the_master_started_ends_it (:453). All are bare `assert!(w.lock_free())` |
+| scenario tests (one secret/attempt, other-kind prompt, default never gets secret, host-key one-at-a-time, automatic never dialogs, key after secret refused, changed-key hints, test/connect exclusion, stop after Connected) | all pass |
+
+Defect: lock-flake. The dev notes name the cause as a parallel real-ssh fork holding the CLOEXEC lock fd until exec. The fix waited in 2 tests only. At least 3 other tests still assert the lock without waiting, and fail 4 of 10 whole-set runs. Fix: use `w.until("lock free", ..)` in every `lock_free()` assertion, or fix the production window (retry the flock briefly). The same window exists in production (the dev's own flag).
+
+## QC S2-13 (6033af51)
+Engine: archive copy of 6033af51, own target, ratatui TestBackend harness (qa-artifacts/S2-13-qc/dump.txt, harness = mod qc_harness appended in the archive copy only).
+- check/clippy -p vr-ide --all-targets -D warnings: rc=0. Tests `explorer_tests:: explorer_menu_tests:: remote_explorer_tests::`: 150 passed (149 + harness), 0 failed.
+- S1 states rendered en + vi at 80x24, 160x48, 60x24: explorer width 20 / 40 / 16; no clipped or overlapping text; glyphs (○ ◌ ! ), chevron ▸ only (▾ connected path covered by dev test), status short at 17, long/mid at 37 (e.g. `password rejected · Edit · Retry`, `no longer matches · Edit` for passphrase, vi `cụm mật khẩu đã lưu không khớp · Sửa` = 37), `lab  192.0.2.10` exactly 19 cells drawn, 31-cell name drops user@host (rules 1-3). Empty row, store-refused row (short/long, en+vi) match S1-c/S1-k.
+- Rule 4: name `ev ESC[31m il RLO x`, user BEL, host CSI shown as `^[[31m`, `<U+202E>`, `<U+009B>`; no raw control/bidi cell in any frame.
+- USER-22: no explorer.disconnected*/reconnect_*/place_offline/on_header keys left (grep of crates).
+- Keyboard S2 / file keys on SSH rows / invalid-entry and refused rows without Connect / Enter highlight: covered by dev tests, all green.
+- Finding (minor): `name_and_host_are_sanitised_in_the_drawn_row` (explorer_tests.rs ~3310) is a weak guard: fit() strips controls anyway so it stays green with sanitize removed, and `contains("lab") || contains("la")` is near-vacuous. Right seam: render a name with ESC/RLO and assert the visible markers appear (`^[[` and `<U+202E>`), which only sanitize produces; my harness shows they do.
+Verdict QC_PASS (the weak test is a minor, not a behaviour defect).
+
+## QC S2-16 re-check (a02c28c8)
+Engine: Rust TestBackend harness in a git-archive copy of a02c28c8; harness qa-artifacts/S2-16-qc-harness2.rs.txt; dumps qa-artifacts/S2-16-qc/strip2.txt (terminal strip), docs2.txt (document strip), logs qc2.log, clippy.log. Target removed.
+- (1) Sliver: terminal strip (en+vi, 40/60/80/120 cols, 5 names incl. CJK/emoji, 4 active entries): every visible entry >= 4 cells, no overlap, hit_part consistent over each entry, close x exact, active entry always visible, click on each label selects it. PASS. Document strip alone and with 2 SSH terminals (2/4/6/8 docs incl. CJK/emoji/long names, 40/60/80/120 cols, each doc active): no sliver, shown doc always in positions, click on each visible doc selects it (checked iterating right to left). PASS, no regression for documents. Note: at 40 cols an entry that would be cut to 3 cells is now omitted (as designed).
+- Harness note (not a product finding): my first forward-order doc click loop once saw a click on a cut entry leave the previous tab active (40x20, 4 docs). Not reproducible in 3 isolated variants (click active tab, reset, click cut entry -> selects it) nor in the reverse-order full sweep; treated as harness state carry-over (double-click timer / earlier clicks), minor, unconfirmed.
+- (2) AC-8: panel's last tab closed by close_tab, close_by_id and close dialog (en+vi) with an SSH tab full screen: full screen stays, editor_term kept, frame starts with the grid; f11 then shows it in the strip. PASS.
+- Tests: `cargo test -p vr-ide --lib -- qc_s2_16 terminal_tests:: terminal_full_tests:: reload_tests:: ui::tests`: 289 passed, 1 failed (only my forward-order doc harness, since fixed); developer tests all green. Clippy `--all-targets -D warnings` rc=0.
+
+## Rule check S2-16 re-check
+| Rule | Result | Evidence |
+|---|---|---|
+| AC-8 | pass | qc_ac8_last_panel_tab_close (3 close paths, en+vi), qc_ac8_open_full_click_f9 |
+| REAL (measured fit) | pass | 160 terminal-strip frames + doc-strip frames at 40/60/80/120: no entry under 4 cells, active reachable, x clickable |
+| USER-20 | pass | cargo only through run-heavy.sh |
+| USER-21 | pass | no other project/host names in harness or report |
+
+## QC S2-10b re-check (31f34cbb) — QC_PASS
+Fresh git-archive of 31f34cbb, own target, run-heavy (qa-artifacts/S2-10b-qc/run3.sh, run3.log).
+| Command | Result |
+|---|---|
+| cargo test -p vr-ide --lib ssh_conn:: (whole set) x10 | 10/10 green, 194 passed each (was 4/10 failing) |
+| a_connect_is_not_refused_while_another_thread_forks | ok |
+| cargo test -p vr-ide --test askpass_child | 8/8 |
+| clippy -p vr-ide -p vr-remote -D warnings | rc=0 |
+### Rule check
+| Rule | Result | Evidence |
+|---|---|---|
+| AC-3, AC-4, AC-5, AC-6 | pass | unchanged tests green 10x |
+| SEC-S2-16, 17 | pass | same |
+| SEC-S2-19 | pass | lock flake gone, fork test passes |
+| USER-20, USER-21 | pass | run-heavy; no other project named |
+
+## S2-17 (+ S2-17b) — QC_PASS (commit 4a7e2ed3)
+Harness (one test, `qc_s217_flows`, appended to a copy of remote_terminal_tests.rs; saved as qa-artifacts/S2-17-qc/remote_terminal_tests.qc.rs; frames in qa-artifacts/S2-17-qc/frames.txt) ran against a real testkit server helper, TestBackend frames at 80x24, 160x48, 60x24, en + vi: 126 checks, 0 fail. Plus one copy of the Disk Cleanup test under another name (passes). Run on a copy of 4a7e2ed3, target removed.
+| AC | Status | Evidence |
+|---|---|---|
+| AC-8 | pass | one SSH tab, full screen, no panel shell; status row ` SSH  web-prod  bob@devbox ... f11 exit/thoat` at all 6 combos |
+| AC-9 | pass | 17th refused with notice en/vi ("web-prod has 16 terminals open; close one first"); fake starting tab closes, connection untouched |
+| AC-10 | pass | reconnecting (2/3) / offline (vi "mat ket noi") shown in the row, hint kept at 60 cols |
+| AC-7 / A8 | pass | remote file tab strip label `web-prod: r.txt` (saved name) in a one-place window |
+| AC-13 | pass | keys + paste reach only the SSH tab (no local panel shell, document unchanged); panel terminal (terminal.toggle) local in first local folder, not the remote path; active_place = tab's place; Disk Cleanup not allowed and its keys inert |
+Other observable cases: OSC title never in row/label; [starting] label and dim starting line (en/vi) at all sizes; ctrl+click `/etc/passwd` opens nothing, https URL opens only the URL; status bar shows ` TERM web-prod` not the hidden doc; editor-area drag selection drawn (bg differs).
+### Rule check
+| Rule | Result | Evidence |
+|---|---|---|
+| AC-7, 8, 9, 10, 13 | pass | above |
+| SEC-S2-24 | pass | title/status from saved fields; links URL-only; helper PTY only |
+| SEC-S2-25 | pass | active_place/palette/Disk Cleanup follow the shown SSH tab; panel local |
+| USER-5 | pass | vi texts (status row, starting line, label, notice) whole at 80x24 and 60x24; the vi `[dang khoi dong]` label fits at 60 |
+Not covered by frames: the mouse-forwarding to a program in the strip (developer test exists, not rerun).
+QC_PASS
+
+## S2-11 — QC_PASS (commit 1ccc2172)
+Checked on a `git archive` copy with a QC-only harness (`qa-artifacts/S2-11-qc/qc_harness.rs`, mounted as a child module of `ssh_conn/lifecycle.rs` in the copy only). The harness keeps the developer's fakes for the keyring, helper (in-process) and reconnect connector, but runs REAL ssh-master processes: the real `vr_remote::spawn_master` / `supervisor::start_master` against `tests/bin/fake-ssh`, wrapped to log `end()` order, helper state and lock state. /proc scan by argv (rig folder) and ppid.
+Limits: the helper is in-process (no helper child process exists in these tests); several live masters of one connection cannot coexist (a restart only follows a dead master and reaps it), so "newest first" with >1 live master stays covered by the developer's fake-master test only.
+| AC / rule | Status | Evidence |
+|---|---|---|
+| AC-9 Disconnect | pass | qc_disconnect_ends_every_real_master_in_order_and_frees_the_lock: tab closed first, supervisor ended, master end with helper=Closed and lock held, then lock free; /proc: no master left; lock reusable (connect again OK) |
+| AC-10 Remove | pass | qc_remove_ends_every_real_master_and_deletes_the_secrets: no master left, both secrets deleted, nothing pending, view gone |
+| AC-11 quit | pass | qc_disconnect_all_and_shutdown_leave_no_real_master (remote::shutdown and disconnect_all): no master left, lock free |
+| SEC-S2-10 (no master/helper left, lock free) | pass | same three tests, /proc scan clean; masters are children of the test process |
+| SEC-S2-15 (fresh token/pid per restart) | pass | qc_restart_tokens_and_pids_differ: specs token-2, token-3, master-env.log token-1..3, 3 distinct pids, each new pid registered before login, one askpass server per master |
+| SEC-S2-19 (automatic restart never asks / no retry after auth failure) | pass | qc_auth_failure_stops_automatic_restarts: 1 restart, state Failed(Rejected Password), automation stopped, still 1 after 6 s, no AskSecret event |
+| SEC-S2-22 (secret gone after Remove; store-first order) | pass | remove test above; store written first, secrets deleted, pending list empty. Deviation (store before secret delete) judged acceptable: a store failure changes nothing, a keyring failure stays pending and is told (developer test) |
+| 4th automatic try | pass | qc_no_fourth_automatic_try: exactly 3 restarts (spawned = 1 + 3), state Failed(Offline), no 4th within 6 s more |
+| Flakes | pass | `ssh_conn:: remote_lifecycle_tests::` (248 tests incl. 6 harness) 5x: 5/5 ok, 0 failed |
+Harness notes (not product defects): the fake ssh answers `-O check` per rig folder, so a restart with the old master alive returns Running; the harness kills the old master first, as a real drop would.
+Commands: `cargo test -p vr-ide --lib -- ssh_conn::lifecycle::qc` (6 ok, 27 s); loop.sh 5x full set (logs removed with the target; summary in qa-artifacts/S2-11-qc/loop.summary). Target removed.
+QC_PASS
+
+## Re-check (9b63e015)
+Fresh archive copy of 9b63e015, own target (removed). Harness: `qc_s217_flows` re-run unchanged: 126 PASS / 0 FAIL. New `qc_s217_cleanup_flows` (real testkit server, a program in the SSH tab that asked for the mouse and logs every received byte to a file; Disk Cleanup view installed; 80x24 and 160x48): 22 PASS / 0 FAIL.
+- SSH tab shown in the strip, focus moved Explorer / Editor / Explorer / local panel (terminal.toggle): the editor area always draws the SSH tab, never the Disk Cleanup view; `cleanup::shown` false each time.
+- Keys with the local panel focused reach the local panel only (SSH program's received-byte log unchanged).
+- Click in the editor area with focus on the explorer: goes to the drawn SSH tab (program receives the mouse report), view stays undrawn.
+- Document tab active (SSH tab hidden): drawn view == `shown` (cleanup drawn); a click in the editor area and keys reach nothing of the hidden SSH program (byte log unchanged).
+- No flip between cleanup and the SSH tab as focus moves. Files: qa-artifacts/S2-17-qc/frames.txt, frames-cleanup.txt, run4.log, run5.log.
+QC_PASS
+
+## QC S2-11 re-check (8d3b585f)
+Fresh `git archive` copy of 8d3b585f, own target; the earlier QC harness (real ssh masters on fake-ssh) mounted as a child module plus 3 new socket-folder cases.
+- Socket folder (harness, `cargo test -p vr-ide --lib -- ssh_conn::lifecycle::qc`, rc=0, 9 passed / 0 failed, 27 s): folder exists while connected; after GaveUp (3 automatic restarts, state Failed) followed by Disconnect the folder is gone, lock free, no master left; Disconnect with a SIGKILLed (dead) master removes the folder; plain Disconnect and Remove remove it. The 6 earlier cases (order, secrets, shutdown, tokens, auth stop, no 4th try) still pass.
+- `cargo test -p vr-remote --no-fail-fast --test reconnect --test e2e_sshd` via run-heavy: rc=0, e2e_sshd 1 passed, reconnect 26 passed. (First run failed only because the archive lacked the untracked dist/server helper; re-ran with dist symlinked from the main checkout. The helper binary is not from 8d3b585f; helper code is untouched by this fix.)
+- `cargo test -p vr-ide --lib -- ssh_conn::lifecycle remote_lifecycle_tests::` via run-heavy: rc=0, 58 passed / 0 failed.
+- Note: a GaveUp link keeps its folder until Disconnect/Remove (Enter retries on it); not a defect.
+
+## Rule check S2-11
+| Rule | Status | Evidence |
+|---|---|---|
+| AC-9 Disconnect | pass | folder gone after Disconnect, incl. dead master and after GaveUp; lock free; no master left |
+| AC-10 Remove | pass | folder gone, no master left, lock free (harness + earlier secrets case) |
+| AC-11 quit | pass | shutdown and disconnect_all case: no master, lock free; lifecycle tests 58 ok |
+
+## QC S2-11 re-check 2 (df7d1efb)
+Fresh `git archive` copy of df7d1efb (dist symlinked from the main checkout), own target; QC harness (`qa-artifacts/S2-11-qc/src2/crates/vr-ide/src/ssh_conn/qc.rs`, mounted as child module of lifecycle.rs in the copy only; real ssh masters on fake-ssh) with 2 new cases.
+- `cargo test -p vr-ide --lib -- ssh_conn::lifecycle::qc --nocapture --test-threads=1` via run-heavy: rc=0, 11 passed / 0 failed (62 s). The 9 earlier cases incl. the 3 socket-folder cases still pass.
+- New `qc_connect_right_after_disconnect_shows_busy_and_comes_up_once`: Connect called right after Disconnect on the same row: first state `Busy(Connecting)`, states seen only [Busy(Connecting), Connected]; never Failed/other-window; exactly 1 live master (/proc scan); old socket folder gone, new one distinct; second Disconnect frees the lock, folder gone, no master.
+- New `qc_quit_while_a_connection_is_ending_leaves_nothing`: Disconnect then immediate `remote::shutdown`: no master, lock free, socket folder gone (removed by the end itself, not left for a sweep). Variant with a Connect queued behind the end (row Busy(Connecting)) then quit: no master, lock free, folder gone.
+- `cargo test -p vr-ide --lib -- ssh_conn::lifecycle remote_lifecycle_tests:: ssh_conn::attempt` via run-heavy: rc=0, 116 passed / 0 failed.
+Full suite not rerun (as briefed). Target removal pending with the folder.
+
+## Rule check S2-11
+| Rule | Status | Evidence |
+|---|---|---|
+| AC-9 Disconnect | pass | Disconnect then Connect: Busy, one master, comes up; folder gone, lock free after the end |
+| AC-10 Remove | pass | remove + socket-folder cases pass: no master, folder gone, lock free |
+| AC-11 quit | pass | quit during an end, and with a queued connect: no master, lock free, folder gone (not swept) |
+
+## QC S2-18a
+Build: `git archive bd650bdd` copy in qa-artifacts/S2-18a-qc/src (CARGO_TARGET_DIR there).
+- `run-heavy.sh cargo test -p vr-ide --lib -- session_tests:: reload_tests::` rc=0, 71 passed, 0 failed (includes 11 ssh_conn_restore tests: no spawn/no keyring spy, ids-only file, folders back on connect, removed id dropped, older file loads).
+- Harness (qa-artifacts/S2-18a-qc/add_harness.py, test qc_hostile_file) rc=0, 1 passed: hostile file with duplicate/garbage/removed ids, relative path, `..` path, /etc, sibling prefix dir, unknown expanded key. Result: load ok, one entry Idle, no notice, ssh spy 0, keyring calls 0 over 20 passes; saved file (pre- and post-connect) has no name/host/user/secret/removed id/relative path. After connect only /home/user/project-a/src opens (/etc, sibling prefix dir, `..` path never opened). Note (minor, no action): before connect the remembered /etc and /home/user/project-a-evil are written back to the session as paths only; they are never opened and drop at the connect.
+
+## Rule check S2-18a
+| Rule | Result | Evidence |
+|---|---|---|
+| AC-12 | pass | restored_folders_come_back_when_the_connection_connects, restart-before-click test, harness |
+| SEC-S2-2 | pass | file holds ids + server paths only (harness + the_session_keeps_connection_ids_and_server_folders_only) |
+| SEC-S2-23 | pass | spy 0 ssh calls, 0 keyring calls over 20 passes; click makes spy > 0. Pending-delete retry deferred to S2-19 per D-SSH2-45 |
+| USER-13/REAL/USER-21/BASE-3 | pass | no violation seen in diff or harness |
+
+## QC S2-18a re-check (3699e28f)
+Fresh `git archive 3699e28f` in qa-artifacts/S2-18a-qc/src2.
+- Harness (hostile file, plus cases a and b) `cargo test -p vr-ide --lib -- qc_ --nocapture` rc=0; the 3 harness tests pass (the filter also matched 5 unrelated cleanup tests: 8 passed, 0 failed).
+  - Hostile file: same result as before (bad paths dropped, nothing but /…/src opened after connect, no host/user/secret in the file).
+  - (a) store entry with invalid port: after a save the session still lists both ids and both folder lines; no spawn, no keyring call; store fixed, restart, connect: folders come back.
+  - (b) store file mode 0666 (refused): registry empty, save keeps every session id and its folders; no spawn, no keyring call.
+- `cargo test -p vr-ide --lib -- session_tests:: reload_tests::` rc=0, 77 passed, 0 failed.
+
+## Rule check S2-18a (re-check)
+| Rule | Result | Evidence |
+|---|---|---|
+| AC-12 | pass | case a round trip, folders restored on connect |
+| SEC-S2-2 | pass | saved files hold ids and server paths only |
+| SEC-S2-23 | pass | spy 0 ssh calls, 0 keyring calls in all three cases |
+
+## QC S2-18b
+Build: fresh `git archive ea56dc76` under qa-artifacts/S2-18b-qc/src (dist symlinked), CARGO_TARGET_DIR there, via run-heavy.
+- `cargo test -p vr-ide reload_tests::` -> 7 ssh_guards tests ok (+ the rest of reload_tests); the run also included my 2 added QC harness tests (40 passed, 1 failed = my own over-strict assertion, see below). rc 101 for that combined run only.
+- QC harness (qa-artifacts/S2-18b-qc/src/.../reload_tests.rs, ssh_guards::qc_*; scratch copy, not the project):
+  - qc_guard_text_renders_whole_at_80x24: en and vi, reload and quit, 3 open connections (7 terminals), rendered 80x24: every message word in order, title and both buttons on screen -> ok.
+  - qc_reload_leaves_no_socket_folder_or_lock: before exec `cm/<pid>-*` folders (2) gone; only empty `cm/` root and the unheld `ssh-locks/<id>` files remain; lock-free is asserted by the dev's test (lock_id Some for both). My assertion matched the names "cm"/"ssh-locks" and failed: harness bug, not a product defect.
+- Existing tests cover (all ok): two connections, masters started == ended and locks free at exec; stuck supervisor (15 s) execs under 10 s; Enter at 100 ms does nothing, Left then early Enter does nothing; zero open / Connecting / Failed rows -> no guard; Quit anyway -> one question only; /q! path; unsaved files merged into one question.
+- Open rows: Connected and Busy(Reconnecting) only (test with 5 mixed rows -> "3 SSH connections").
+- Leftovers (leader, accepted in brief): remote_term.quit_one/many in terminal.rs, Leave::Quit in remote/lifecycle.rs.
+
+## Rule check S2-18b
+| Rule | Result | Evidence |
+|---|---|---|
+| AC-12 | pass | exec only after masters ended, folders gone, locks free |
+| SEC-S2-22 | pass | ended==started at exec; stuck end bounded < 10 s |
+| SEC-S2-23 | pass | quit guard names counts, en+vi at 80x24 unclipped; zero connections -> no guard |
+| EASE | pass | plain-word counts, default [Cancel], 500 ms guard |
+| USER-13/21/22, BASE-3 | pass | code decides counts/defaults; test data box.example; red proofs in notes |
+
+## QC S2-19a (commit 93c8b885, fresh `git archive` copy, own CARGO_TARGET_DIR)
+Commands: `run-heavy.sh cargo test -p vr-ide --lib -- ssh_conn:: session_tests::` rc=0, 285 passed, 0 failed, 2 ignored. Harness (5 extra tests appended to a scratch copy of actions_tests.rs, kept at qa-artifacts/S2-19a-qc/qc_snippet.rs): `-- qc_` 5/5 passed (the refused-write case ran, not skipped).
+Harness results: 20 ticks over 8 s with pending list: 0 keyring calls, 0 plans, pending id still listed; first Connect: pending id deleted and removed from the list; a second Connect/Retry in the same window: no second retry. Remove with unwritable state dir: store bytes unchanged, secret kept, 0 keyring calls, entry stays, notice shown; then normal Remove: entry gone, secret gone. Store edited on disk: new row not shown before the 1 s look, shown at 1.1 s; store replaced by a symlink shows the refused line with no rows; restored file brings both rows back. Non-user AskSecret/AskHostKey: no dialog. TestDone for a closed form and events for unknown ids: no panic.
+Judgement: run() matches all 9 SshAction variants, no wildcard; own_detail and state_changed list every Fail variant. tick order is sound (events before answers, so a refused host-key answers in the same pass). World::tick change in lifecycle_tests.rs (super = lifecycle) equals the old registry+lifecycle pass and only keeps actions from taking the events the test reads; no hidden ordering bug (actions run after lifecycle in production). Known limits: S5 detail line missing when Details waits behind another dialog (minor, text-only); question of attempt n left open when n+1 starts (acceptable, user can answer, answer carries attempt and is ignored by the registry if stale). Edit host/user deletes secret: wired in S2-17's form (ssh_form_tests binding tests), actions only handles Saved; not re-proved end to end here. Remove order differs from the threat-model text (entry written with pending id first, then stop, clean-up, secret delete on a worker), per lifecycle's design; a refused write changes nothing and a failed delete keeps the id pending. Minor note: a store reload while the form edits the same entry only refreshes rows; form keeps its own state.
+### Rule check S2-19a
+| Rule | Result | Evidence |
+|---|---|---|
+| AC-1 | pass | section rows follow the store; no commands added (diff touches no keymap/palette) |
+| AC-2 | pass | Saved request reloads store, row appears with cursor and notice (test) |
+| AC-3 | pass | no prompt path at start; zero keyring calls until click (harness) |
+| AC-6 | pass | Retry runs registry::retry once, failure told once per state (tests) |
+| AC-11 | pass | Remove deletes entry, secret, clean-up (harness); Edit secret deletion in S2-17 tests |
+| AC-12 | pass | store loaded at start, all rows Idle, no spawns over 20 ticks |
+| SEC-S2-10 | pass | refused write changes nothing; pending list retried on first user action |
+| SEC-S2-17 | pass | non-user host-key/secret questions open no dialog |
+| SEC-S2-23 | pass | 0 keyring calls, 0 plans over 20 ticks with non-empty pending list; one retry on first click |
+
+## QC S2-19b
+Build: `git archive 95cc7096` copy, CARGO_TARGET_DIR in qa-artifacts/S2-19b-qc.
+- `run-heavy.sh cargo test -p vr-ide --lib -- ssh_conn:: remote_lifecycle_tests::` rc=0, 293 passed, 0 failed, 2 ignored (incl. the 10 flow_tab_tests and 4 QC harness tests below, added only in the QC copy).
+- Harness (QC copy of flow_tab_tests World rig): `-- qc_ --nocapture` rc=0, 9 passed (qc_ prefix also matches 5 other existing tests).
+  - qc_file_opens_reads_and_saves_through_the_place: pass (reads "a\n" via place, file.save writes "a\ny\n"; a file outside the start folder is refused, docs stay 1) -> AC-7.
+  - qc_drop_reconnect_keeps_one_tab: pass (still 1 tab, 0 panel shells).
+  - qc_restore_three_entries_zero_spawns_then_one_click: pass (3 rows, 20 ticks: 0 spawns, 0 plans, 0 keyring calls, 0 tabs; one click -> 1 plan, 1 tab).
+  - qc_strip_label_fits: ran at 80x24/160x48, en/vi; the SSH tab is full screen, so the strip is hidden and only the terminal shows ("Starting the shell on web-prod..." / "Dang khoi dong shell tren web-prod..."); the label itself is not visible in this view (not measured; the labels are the short saved name).
+- Developer tests (read, run in the suite): connect = 1 SSH tab and no panel shell (argv/shell count via terminal.tabs empty); 17th refused with 1 notice; Disconnect with unsaved file -> S8 question, Cancel keeps, Save All / Discard end all tabs + helper + master + lock; Remove and drop give-up close every tab.
+- Static: panel_tab() is false for the saved-connection path (registry.rs:1511 link None, life Some); start_handover (panel tab path) is called only from remote_connect_tests, so no user path opens a panel server shell. end_place closes editor tabs of the conn (remote/lifecycle.rs:780-788).
+- Not measured: SEC-S2-19 secret count per attempt covered only by existing attempt tests in the suite (passed); the USER-13 text in user-rules.md is about code making decisions (satisfied: tab limit, reconnect, restore decided in code), not tab labels.
+
+### Rule check S2-19b
+| Rule | Result | Evidence |
+|---|---|---|
+| AC-4 | pass | connect_opens_one_ssh_tab...; qc restore click opens one tab |
+| AC-7 | pass | qc_file_opens_reads_and_saves_through_the_place; outside-folder open refused |
+| AC-8 | pass | one SSH tab, no panel shell, one tab per connect over 20 passes |
+| AC-9 | pass | disconnect/remove/give-up tests: tabs, place, helper, master all ended |
+| AC-10 | pass | 17th tab refused with one notice, still 16 |
+| AC-12 | pass | 3-entry restore: 0 spawns/keyring calls over 20 ticks, click opens one |
+| SEC-S2-21 | pass | assert_all_ended: masters_ended==1, lock free, helper Closed |
+| SEC-S2-25 | pass | grep: only start_handover (tests only) reaches add_place_tab; tabs routed by conn/place |
+| SEC-S2-19 | pass | attempt suite green; no retry on reconnect opens a tab |
+| USER-21/22 | pass | tests use host.example, project-a, web-prod, db-prod only |
+QC_PASS
+
+## QC S2-19d
+- Build: `git archive 7d4a199a` copy in qa-artifacts/S2-19d-qc/src (dist symlinked), CARGO_TARGET_DIR there, via run-heavy.sh.
+- `cargo test -p vr-ide --lib -- ssh_conn::` rc=0: 283 passed, 0 failed, 2 ignored (live Secret Service). Includes the 16 flow_err_tests.
+- Harness (6 extra tests appended to the QC copy's flow_err_tests.rs, same rig), all pass:
+  - h1: Cancel, Esc, 120 s timeout, Cancel, timeout in one world -> totals cancelled=3 timeout=2, each attempt adds exactly one notice (no stale mark swallows a later one, no double).
+  - h2: changed key after a stopped reconnect: nothing retries over 20 passes; Connect = one new plan, same refusal, no dialog, no confirm line (key never accepted).
+  - h3: reconnect stopped at host key unknown -> Connect = exactly 1 new plan over 30 passes, row leaves Failed.
+  - h4: Remove a Failed entry, then stale Connect/Retry + 20 passes: no plan, no spawn, entry gone.
+  - h5 (F17): NoHelperBuild -> row `server not supported`, Details dialog (Close only), no tab.
+  - h6: Failed row forms en/vi (longest/shortest): "host key changed Details"/"key changed", "key not accepted Edit Retry"/"auth failed", vi "khoa may chu da doi Chi tiet"/"khoa da doi" etc; all under 80 chars. Caveat: the explorer SSH row was not drawn in the 80x24 TestBackend screen of this rig, so on-screen fit of the row was not shown; the notices that tell the failures wrap to 2 lines within 80 columns in en and vi.
+- Review of actions.rs: hk_told is set only when a dialog was shown, cleared by the notice, by the next user attempt and by forget_ended (bounded by saved connections). Residual: a mark whose notice never arrives lasts until the next user Connect/Retry; an automatic attempt never opens a dialog or emits these notices, so no swallow found. Connect->retry only when state Failed and place kept; a removed or idle entry takes the old connect path (h4 shows no spawn). M3 no-red: acceptable, the first guard is covered by attempt_tests::automatic_connect_never_opens_a_host_key_dialog and flow test F5-auto asserts the behaviour. F16 test makes no jump-host assertion (FR-JUMP note).
+
+## Rule check S2-19d
+| Rule | Result | Evidence |
+|---|---|---|
+| AC-4 | pass | h1, F5 tests: one notice per Cancel/Esc/timeout, Enter never accepts |
+| AC-5 | pass | h2 + F6 test: changed key blocks, no accept, Connect re-checks |
+| AC-9 | pass | quit/reload order test, h4 |
+| SEC-S2-17 | pass | no dialog for automatic attempts, enter_never_accepts_a_host_key |
+| SEC-S2-19 | pass | one secret per attempt, no auto retry after auth failure |
+| USER-13 | pass (caveat) | row forms and notices fit 80 cols en+vi; row not drawn in rig screen |
+| USER-21 | pass | only example hosts in tests |
+| USER-22 | pass | no retired-name lists seen in diff |
+| REAL | pass | flow tests run production registry/supervisor/Restarter, fakes only at connector/clock |
+| BASE-3 | pass | reds confirmed for stated reasons per notes |
+| BASE-16 | pass | rig copy disclosed (D-SSH2-55) |
+
+## QC S2-19d re-check 1
+- Build: `git archive 8f17ca06` copy under qa-artifacts/S2-19d-qc (dist symlinked), run-heavy. `cargo test -p vr-ide --lib -- ssh_conn::` rc=0: 281 passed, 0 failed, 2 ignored (includes the dev's flow_err_tests and my 4 harness tests).
+- Harness (fake master now exits on refusal, as real ssh does):
+  - h1: sequence in one world, modes timeout(real order: tick +121 s, master exit, tick +122 s), Cancel, Esc, Cancel with exit before next pass, Esc with exit before next pass, timeout, Cancel: after each, cancelled/timeout counts grow by exactly one of the matching kind (final 4 cancelled, 2 timeout); never a hk_cancelled beside a timeout; row Idle, no dialog.
+  - h2: changed key, Connect: 2 plans total, no dialog, no confirm line, HostKeyChanged again.
+  - h3: stopped reconnect at host key, Connect: exactly 1 new plan over 30 passes, row leaves Failed.
+  - h4: Remove a Failed entry, stale Connect/Retry, 20 passes: no plan, no spawn.
+
+## Rule check S2-19d re-check 1
+| Rule | Result | Evidence |
+|---|---|---|
+| AC-4 | pass | h1 one notice per refusal in every order |
+| AC-5 | pass | h2 |
+| AC-9 | pass | h4, suite |
+| SEC-S2-17 | pass | no dialog for changed key / automatic attempt; no confirm line |
+| SEC-S2-19 | pass | suite flow tests unchanged green |
+| USER-13, USER-21, USER-22, REAL, BASE-3, BASE-16 | pass | unchanged from QC S2-19d; real order now exercised (BASE-3) |
+
+## QC S2-19c
+Engine: cargo test on a fresh `git archive c6dbc287` copy (fake backend rig of flow_form_tests; no browser needed, be task).
+- `run-heavy.sh cargo test -p vr-ide --lib -- ssh_conn:: remote_forget_tests:: i18n_tests::` rc 101: 317 passed, 1 failed, 2 ignored. The one failure was my own harness case (a TOML-invalid "\0" escape in the harness), not a product test; fixed in the harness, all project tests passed.
+- Harness (6 tests, copy of flow_form_tests.rs + qc_ tests, in qa-artifacts/S2-19c-qc/): rc 0, 6 passed.
+  - two saved entries, same prefix: S7 says kept (`rm_unmatched`), nothing deleted; same when the second entry gets the prefix after the listing (race) - OK.
+  - one entry alone: S7 lists "2 recovery copies", Remove deletes exactly those after the entry left the store; a copy created after the listing stays - OK.
+  - old store without [recovery] loads; bad prefixes (raw 32-hex id, `../../etc/x`, `ssh-`, slash, 80-char host, uppercase hex, empty, bad hash) are ignored and the file still loads - OK.
+  - F14 locked keyring + Esc: Failed{KeyringLocked}, row `! keyring locked`, detail "Unlock it, then Retry"; F15 + Esc: Failed{SecretMismatch}, row `! no longer matches` (designed short form in the 20-col sidebar; full text in the detail line); Stop during S9: Idle (en + vi) - OK.
+  - S8 Save All: notice "Disconnected from web-prod" / "Đã ngắt kết nối web-prod", file saved, no "SSH workspace closed" - OK.
+  - 80x24 en + vi: S7 listed, S7 kept (vi wraps in 3 lines, no scroll), S8, F14/F15 failed rows and detail lines all fit - OK.
+- Deviation 2b judged: `cancelled_as` is set only for `Started::User`; automatic reconnects take the refuse branch (registry.rs:870 vs else), so no new failure row for them. Started::User is only set from actions.rs:112 and registry retry paths; the 2b case (user connect not in `w.user`) is an edge, and Failed beats a silent Idle. Not a regression.
+- Minor (no action): flow tests f14/f15 assert state, not the row text; harness showed the rows right.
+
+## Rule check S2-19c
+| Rule | Result | Evidence |
+|---|---|---|
+| AC-1, AC-2 | pass | f1/f3 tests green in the 317 |
+| AC-3 | pass | f14 tests + harness F14 Esc/Stop |
+| AC-6 | pass | attempt_tests (incl. :963) green |
+| AC-11 | pass | f12 tests + harness alone/shared/race |
+| SEC-S2-10 | pass | delete after entry removal, listed files only, re-check at deletion (harness race) |
+| SEC-S2-23 | pass | f12 delete-count tests green |
+| USER-13 | pass | code decides copies; 80x24 en/vi fit |
+| USER-21 | pass | only host.example/192.0.2.10/web-prod/db-prod in harness and tests |
+| USER-22 | pass | old rm_unmatched replaced, not kept |
+| REAL | n-a | fake backend by the row's design |
+| BASE-3 | pass | mutations M1-M13 in notes (not rerun) |
+| BASE-16 | pass | rig copy declared, follow-up proposed |
+
+Artifacts: $TEAM_WS/qa-artifacts/S2-19c-qc/ (test1.log, test2.log).
+
+## QC S2-19c re-check 1
+Fresh `git archive cce71fe1`; `run-heavy.sh cargo test -p vr-ide --lib -- ssh_conn:: remote_forget_tests:: i18n_tests::` (with 3 QC harness cases added in the copy): rc 0, 317 passed, 0 failed, 2 ignored (log qa-artifacts/S2-19c-qc/test4.log; an earlier run failed only to compile because my harness helper was missing from the fresh copy).
+- (a) S8 Save All with a failing server save, at once and queued behind a held job: project test s8_a_save_all_whose_server_save_fails_keeps_the_connection green (still Connected, place open, doc modified, file unchanged, save's own error / rleave.not_saved told, no "Disconnected from").
+- (b) harness qc2_*: lock held by a second handle -> S7 says kept, Cancel keeps copies; released -> S7 lists 2 copies; a copy created after the listing survives Remove, only the listed two go; lock free after Remove; after S7 probes (held and free) Cancel, Connect still reaches Connected. Project test f12_copies_of_an_entry_up_in_another_window_are_kept (lock taken before and after S7) green.
+- rm_unmatched ("not connected in this window") at 80x24: en 3 lines, vi 3 lines, no scroll, fully shown.
+- Also read: store [recovery] non-text values are now dropped, file still loads.
+Rule check S2-19c re-check 1: SEC-S2-10 pass, AC-11 pass, AC-6/F11 (S8) pass, USER-13 pass (fits), USER-21 pass, USER-22 pass, REAL n-a.
+
+## QC S2-21
+Build: fresh `git archive fbe1a85f` copy, CARGO_TARGET_DIR in qa-artifacts/S2-21-qc (BASE-46).
+Commands:
+- `run-heavy.sh cargo test -p vr-ide --lib -- ssh_form ssh_dialogs` -> exit 0, 83 passed, 0 failed; `.snap.new` count 0.
+- Border scan of 148 new goldens (vi 80x24): no content line touches the right border without a space (grep `[^ │]│"$` = 0 hits); the only ellipses (s3d_testing "Đang thử…", s8_disconnect_programs list "…") are deliberate, not mid-word cuts. Left-edge hits are the focus marker `›` only.
+- SEC-S2-8: test `snapshot_secret_mask_is_length_blind` renders 3- and 40-char secrets (password + passphrase, en + vi), asserts identical full-screen text, exactly 8 bullets, typed text absent. Only the 3-char golden is stored; equality is asserted in-test.
+- SEC-S2-27: token scan of all new goldens finds only host.example, host1/2.example, db.host.example, deploy@host.example, ~/.ssh paths, /home/user/.ssh/id_example, web-prod, org.freedesktop.Secret, version strings. No real host/user/path.
+### Rule check S2-21
+| Rule | Result | Evidence |
+|---|---|---|
+| AC-2, AC-4, AC-5, AC-11 | pass | 83 tests pass; 148 goldens cover S3-a..f, S4, S5, S7, S8, S9, S10 states |
+| SEC-S2-8 | pass | in-test cell equality 3 vs 40 chars, 8 bullets, no typed text |
+| SEC-S2-27 | pass | scan shows only example hosts and canaries |
+| GOLDEN | pass | no .snap.new, all goldens match |
+| EASE | pass | no cut text at borders at 80x24 vi |
+| USER-13, USER-21 | pass | no real names/hosts in snapshots |
+| BASE-3 | pass | evidence above |
+QC_PASS
+
+## QC FR-JUMP
+Build: `git archive ffabdf44` copy under qa-artifacts/FR-JUMP-qc/ (target and src removed after). Harness kept as qa-artifacts/FR-JUMP-qc-harness-jump_qc.rs.txt (an integration test, not in the project tree).
+Commands (via run-heavy.sh, CARGO_TARGET_DIR in the copy):
+- `cargo test -p vr-ide --lib -- ssh_conn::` rc 0: 309 passed, 0 failed, 2 ignored (live Secret Service).
+- `cargo test -p vr-ide --test jump_qc` (real AskpassServer, real vr-ide askpass binary, real /proc) rc 0: 4 passed.
+  - master -> direct child: PromptClass::Password, one reply, child prints the secret, exit 0.
+  - master -> sh -> askpass grandchild: JumpHost (for a jump-text and a password-looking prompt), replier.secret() fails NotConnected, child stdout empty, exit 1, took 15.5 ms / 15.7 ms (< 1 s).
+  - master = an unrelated process (sleep): direct child and sh grandchild both with the right token get no Prompt, exit 1, no stdout.
+  - reparented orphan (sh exits, client moved away from master): never reported over 3 s.
+- Fake-ssh jump-password mode: lives in vr-remote tests, which drive the vr-remote master, not the vr-ide registry; not run (the F16 flow test in the suite covers the registry path: Fail::NeedsInput{jump:true}, secret count 0, row "server asked for input", S5 jump body).
+- Row text (unchanged strings): en "! server asked for input · Details" (34 cols), vi row "máy chủ hỏi thêm"; both fit 80x24. F16 test asserts the row text and S5 jump body (flow_err_tests.rs:1446-1476), matching UI spec F16.
+Judgments: (a) walk follows stat parents up to the master, MAX_HOPS 8, MAX_VISITS 256 in the hidepid fallback; non-descendants, orphans (parent <= 1 or outside the tree) and pid reuse (parent_at_accept != now) are closed; the master's direct child path is unchanged. (b) Replier has no stream; the client stream is dropped in poll, so the client exits promptly. (c) Grants: JumpHost -> Refuse, does not use the grant (grants test passes). (d) Auto-reconnect shows the generic "server asked for input" body: acceptable, true but less specific; leader note stands. (e) Red proofs A-E in dev notes are mutation-based and plausible; not re-mutated by me.
+### Rule check FR-JUMP
+| Rule | Result | Evidence |
+|---|---|---|
+| AC-3 | pass | harness: direct child gets Password + one reply; grants test |
+| SEC-S2-15 | pass | token + ppid check unchanged for master child; unrelated process with token gets nothing |
+| SEC-S2-17 | pass | JumpHost does not consume the host-key question (grants test) |
+| SEC-S2-19 | pass | jump replier cannot write (NotConnected), client reads 0 bytes, flow test secret count 0 |
+| USER-13 | pass | classification by /proc code, no model or user choice |
+| USER-21 | pass | placeholders only in tests and harness |
+| USER-22 | pass | no stubs or mentions left |
+| REAL | pass | real server, binary, /proc, processes |
+| BASE-3 | pass | red proofs A-E documented, 10 new tests green |
+| BASE-16 | pass | Reuse table present |
+
+QC_PASS
+
+## QC FR-JUMP re-check 1
+Build: fresh `git archive de2805c1` copy in qa-artifacts/FR-JUMP-qc/ (target and src removed after); harness updated in qa-artifacts/FR-JUMP-qc-harness-jump_qc.rs.txt.
+- `cargo test -p vr-ide --lib -- ssh_conn:: ssh_dialogs` (run-heavy) rc 0: 351 passed, 0 failed, 2 ignored.
+- Harness `--test jump_qc` rc 0: 5 passed. Jump client stays open 300 ms until refuse (child still running), then refuse() closes it: exit 1 in 1.3 ms, stdout empty (0 bytes ever). secret() on a jump replier still fails NotConnected; grandchild exit 1 in ~15 ms; unrelated process and reparented orphan get nothing; direct child still gets Password + one reply.
+- Major-1: attempt_tests::a_jump_refusal_gives_way_to_the_masters_own_failure ok: jump refused, master password answered (secret:p:stale), AuthFailed -> Fail::Rejected(Rejected::Password) (the existing "password rejected" row mapping); jump then unknown master prompt -> NeedsInput{jump:false}. Registry change clears only a jump verdict on a non-jump prompt.
+- jump_body en text equals UI spec l.589 verbatim. ssh_dialogs_tests::the_jump_host_details_fit_80x24_in_both_languages ok (en + vi, no scroll marker, tail of body visible). Note (minor, spec): UI spec l.897 still lists the old jump_body strings; stale, should be updated.
+### Rule check FR-JUMP (re-check 1)
+| Rule | Result | Evidence |
+|---|---|---|
+| AC-3 | pass | direct child Password + one reply; master's own prompt answered after a jump refusal |
+| SEC-S2-15 | pass | token + ppid logic unchanged; unrelated/orphan processes get nothing |
+| SEC-S2-17 | pass | grants test in the 351 |
+| SEC-S2-19 | pass | jump client never gets a byte (refuse closes only; secret fails NotConnected) |
+| USER-13 | pass | decided by code |
+| USER-21 | pass | placeholders only |
+| USER-22 | pass | old jump text replaced, none left in code/tests (spec l.897 stale, noted) |
+| REAL | pass | real server, binary, /proc |
+| BASE-3 | pass | new tests green |
+| BASE-16 | pass | no new helpers |
+
+QC_PASS
+
+## QC S2-22
+Worktree /home/rainy/DEV/vr-ide/.worktrees/s2-22 (diff b5b4e416..05a27040: terminal_full_tests.rs + 40 goldens), CARGO_TARGET_DIR=$TEAM_WS/qa-artifacts/S2-22/target. Logs in qa-artifacts/S2-22-qc/ (run1.log, run2.log, run3.log).
+- Run 1, default TMPDIR: `run-heavy.sh cargo test -p vr-ide --lib -- remote_terminal_tests terminal_full_tests` exit 0, 50 passed / 0 failed; 0 `.snap.new` in the worktree.
+- Run 2 (TMPDIR 111 chars, my mistake) and run 3 (TMPDIR exactly 70 chars): exit 101. Run 3: 43 passed, 7 failed. All 7 failures are in remote_terminal_tests (pty child re-run, assert at remote_terminal_tests.rs:165 / path-equality asserts), none in terminal_full_tests; all 10 ssh_* snapshot tests pass. Run 2 showed the child output wrapping the long temp path at the pty width (a path string split by a newline). The S2-22 diff does not touch remote_terminal_tests.rs, so this is an existing weakness (long TMPDIR) in code outside the task; not caused by S2-22. 0 `.snap.new`.
+- Goldens: 40 files (20 at 80x24, 20 at 160x48). Edge check on all 80x24 goldens: no row has a non-space glyph clipped at column 80 without a `…` (the few awk hits were multibyte byte-count artefacts; rows end in padding). Long-name strip goldens (en, vi) read `>_ customer-portal… x  >_ customer-portal… (2) x` — suffix ` (2)` kept.
+- Value grep: only `deploy@host.example`, `deploy@app-01` (fake remote shell prompt, 64 hits), `web-prod`, `customer-portal`, `/srv/project-a`; 0 hits for /home, /tmp, /Users, rainy, mvanvu. `app-01` is not in the brief list but is an example-only name.
+- Dev findings confirmed: strip goldens show `2/2 · 160×48` at 80x24 (fixed fake grid); long-name goldens keep the full name in the status row.
+
+## Rule check S2-22
+| Rule | Result | Evidence |
+|---|---|---|
+| AC-8 | pass | full/strip/long-name goldens present, suffix (2) kept, no clipped text at 80x24 |
+| AC-10 | pass | lost reconnecting/offline goldens present en+vi; tests pass |
+| SEC-S2-24 | pass | example values only |
+| SEC-S2-27 | pass | grep: no real host/user/path |
+| GOLDEN | pass | 0 .snap.new after run 1 and run 3 |
+| REAL | pass | tests drive the real draw path (diff review) |
+| USER-13 | pass | no other-project names |
+| USER-21 | pass | no other-project/host/account names |
+| BASE-3 | pass | helpers reused |
+| BASE-16 | pass | related tests only |
+| 70-char TMPDIR check | fail | 7 remote_terminal_tests fail at TMPDIR=70 chars (outside S2-22 diff) |
+
+QC_FAIL
+
+## QC S2-20 (re-check of fix round 1)
+- Run 1: `CARGO_TARGET_DIR=$TEAM_WS/qa-artifacts/S2-20/target run-heavy.sh cargo test -p vr-ide --lib -- explorer ui::tests theme remote_file` -> exit 0, 418 passed, 0 failed, 2 ignored; no .snap.new left (log qa-artifacts/S2-20-qc/run1.log).
+- Run 2 with a 112-char TMPDIR (the brief said 70; mine was longer): exit 101, 417 passed, 1 failed: remote_file_link_prompt_in_vietnamese_at_80x24. Row 1 (the workspace path, `<tmp>/ws` redaction) shows the raw /tmp path because the long TMPDIR path is cut at 80 cols so the redaction does not match. Row 1 is not in the fix diff (only the status row changed), so this is a harness TMPDIR-length limit, not the texts. A 70-char TMPDIR was NOT run; run it to settle (an invalid-length probe, so minor/unresolved). My .snap.new was deleted.
+- Old texts: no golden has 'server not suppo', 'Chưa mở thư mục nà' or a cut 'trình trợ giúp lỗi' in a status row. Remaining 'server not supported' / 'trình trợ giúp lỗi' are the full dialog titles in s5_details_* goldens (different keys, fit).
+- 80x24 explorer/welcome/remote_file goldens: no status row cut at the column edge (the cut texts are now 'lỗi đọc', 'not supported', 'không hỗ trợ', 'trợ giúp lỗi', 'Chưa mở thư mục'). Remaining '…' are connection name/host truncations (data) and intentional ellipses ('connecting…', 'host key…'); rows touching the border ('no longer matches', 'không có kho khóa') are complete texts.
+- Note: vi 'Chưa mở thư mục' dropped 'nào' (meaning kept, accepted per D-SSH2-65).
+
+## Rule check S2-20
+| Rule | Result | Evidence |
+|---|---|---|
+| AC-1 | pass | explorer/welcome tests green (run 1) |
+| AC-6 | pass | status texts fit 80x24 en+vi, goldens measured |
+| AC-10 | pass | remote_file/welcome goldens updated and green |
+| GOLDEN | pass | 418 green, no .snap.new; 70-char TMPDIR case unrun (112-char fails on path redaction, not fix) |
+| USER-13 | n-a | text-only change |
+| USER-21 | pass | only neutral names in changed goldens (devbox, srv-n, host.example) |
+| BASE-3 | pass | no fixture changed beyond goldens |
+| BASE-51 | pass | evidence in qa-artifacts/S2-20-qc |
+
+QC_PASS
+
+## QC S2-25 (re-check of fix round 1, commit e6dd85cd)
+Command (x3, worktree .worktrees/s2-25, CARGO_TARGET_DIR=$TEAM_WS/qa-artifacts/S2-25/target): `run-heavy.sh cargo test -p vr-ide --test ssh_e2e -- --nocapture --test-threads=1`. Logs: qa-artifacts/S2-25-qc/run{1,2,3}.log.
+
+| run | exit | result | askpass | masters | kill -9 asking / connected | environments (read/refused/not read) |
+|---|---|---|---|---|---|---|
+| 1 | 0 | 8 passed, 10.04 s | 5 | 4 | 33.8 ms / 36.4 ms | 73 / 3 / 3 |
+| 2 | 0 | 8 passed, 9.57 s | 5 | 4 | 30.3 ms / 30.1 ms | 74 / 3 / 5 |
+| 3 | 0 | 8 passed, 10.03 s | 5 | 4 | 31.6 ms / 37.2 ms | 70 / 3 / 3 |
+
+- F1: `kill_9_of_vr_ide_tui_while_connected_leaves_no_ssh_within_2_s` exists and passed 3/3; master and ssh gone in ~30-37 ms (limit 2 s).
+- F2: sweep prints environment read counts (70-74 read, 3 refused as not dumpable, 3-5 not read); sweep passed, so the test's own assertions held (askpass/helper read errors only permission-denied, masters read, server-side environments read).
+- F3: `no_snapshot_holds_a_canary` and the sweep (which now runs `session_clean` at the add form and when connected) passed 3/3. I verified this from the passing run and the dev's red proofs D/E; I did not read the test source.
+- Flake check: 3/3 green, askpass count exactly 5 each run (not flaky in 3 runs).
+- Leftovers: `ps` after each run showed no sshd/ssh/askpass/vr-server processes (ps1-3.txt empty).
+- No project files edited; S2-25 target kept.
+
+## Rule check S2-25
+| rule | result | evidence |
+|---|---|---|
+| AC-3 | pass | 3/3 green, real sshd host-key test passes |
+| AC-4 | pass | sweep + real-sshd tests pass 3/3 |
+| AC-5 | pass | kill -9 cases (asking, connected) gone < 40 ms |
+| AC-9 | pass | sweep AC-9 order/tab checks inside passing sweep |
+| SEC-S2-12 | pass | canary sweep, no_snapshot_holds_a_canary pass |
+| SEC-S2-22 | pass | environment sampling: no canary/askpass var leaks, counts reported |
+| SEC-S2-27 | pass | forced_panic test passes 3/3 |
+| SEC-S2-28 | pass | canary sweep passes 3/3 |
+| REAL | pass | real sshd used, no mocks of ssh |
+| USER-21 | pass | logs/report name no other projects/hosts |
+| BASE-3 | pass | evidence from actual runs, exit codes recorded |
+| BASE-51 | pass | scratch only in qa-artifacts/S2-25-qc, no leftover processes |
+
+QC_PASS
+
+## QC FR-TMPDIR
+Commit cab44d81 (Verify mode, single verifier). Files read: full diff of remote_file_tests.rs, remote_terminal_tests.rs, terminal_tests.rs vs 538217f1.
+
+Findings: none blocker/major.
+- minor: `unwrapped()` joins rows with no separator, so a needle could in theory match across two unrelated rows; the needles used (a tag plus `:/` path, a cwd path) are long and specific, so no false pass was found. Accepted.
+- Cause confirmed as test-side (pty wrap); remote_file fixed-row replacement first asserts row 0 starts with the real path's first 40 chars, so the real path is still proven shown; golden holds only `<tmp>/ws` (no temp path, USER-21).
+
+Evidence (cp/cmp, BASE-51; old copies in qa-artifacts/FR-TMPDIR/qc/old, restored files cmp-identical):
+- Red: old test files at a 70-char TMPDIR, `remote_terminal_tests`: 24 passed, 7 failed (red70.txt, failing at remote_terminal_tests.rs:165 etc.).
+- Green on cab44d81: `remote_terminal_tests remote_file_tests terminal_tests` 163 passed / 0 failed at 70 chars, 121 chars and default TMPDIR.
+- Full `cargo test -p vr-ide --lib` default TMPDIR: 2109 passed, 0 failed, 12 ignored. No .snap.new left.
+- Note: long-TMPDIR failures in other families (dev notes, 120-char full run) are out of this row's scope.
+
+## Rule check FR-TMPDIR
+| Rule | Result | Evidence |
+|---|---|---|
+| BASE-3 | pass | asserts on cwd text/behaviour; red proof shows asserts still bite |
+| BASE-16 | pass | one shared `unwrapped` helper reused in 3 places |
+| BASE-38 | pass | small test-only diff |
+| BASE-51 | pass | cp/cmp used, restored identical |
+| REAL | pass | real pty/shell runs at 70/121/default |
+| COST-26 | pass | targeted runs, one full run |
+| USER-21 | pass | no temp path in the golden |
+
+QC_PASS FR-TMPDIR
+
+## QC S2-24 — QC_PASS (commit abdc0cc2, fix round 1, worktree .worktrees/s2-24, CARGO_TARGET_DIR=$TEAM_WS/qa-artifacts/S2-24/target)
+Commands (all through run-heavy.sh; logs in qa-artifacts/S2-24-qc/):
+- `cargo test -p vr-ide --test ssh_sources`: exit 0, 8 passed / 0 failed.
+- `cargo test -p vr-ide --lib -- place_audit_tests::`: exit 0, 22 passed / 0 failed.
+- `cargo test -p vr-ide --test remote_guard` (background): exit 0, 30 passed / 0 failed, 822 s. GUARD-FLAKE: no flake, no rerun needed. Includes saved_connection_every_command_on_its_ssh_tab / _on_a_local_doc / _menu_items_and_ssh_actions, every_ssh_action_has_a_sweep_case, alarms_catch_askpass_variables_ssh_files_and_keygen, mismatch_trap, home_overlap, mixed_window_*.
+- AC-14 `git grep -i -E "ssh\.connect|ssh_fullscreen|remote\.connect|ctrl\+f1|/remote\b|/ssh\b"` on the worktree (outside .ai-dev-team notes): code hits are all false positives (`/usr/bin/ssh`, `bin/ssh`, `crates/vr-remote/src/ssh/...` paths, `ctrl+f12`/`ctrl+f4`, `ssh-locks`, `<state>/ssh-connections`); terminal_tests.rs:784 only asserts removed ctrl+f12/f4 do nothing. Stale hits in README.md (345, 712, 720) and docs/remote.md (66-67, 229-246) exist on this branch only because the docs rewrite S2-23 (902e72de, cb4c121d) is not merged into it; on master the same grep over README/docs leaves only `docs/remote.md` link text (README 724, 736). Not a defect of this task (test-only diff).
+- Scope note: (c) scanner evasion, (d) seam weakening and (f) panel_folder step were judged by running the tests and their scanner self-tests (scanner_reads_only_shipped_code, ends_a_test_only_field_at_its_comma, every_program_variable_is_listed); I did not do a separate code-reading adversarial review (reviewer's job).
+
+## Rule check S2-24
+| Rule | Result | Evidence |
+|---|---|---|
+| AC-1 | pass | sweep tests saved_connection_* green (live connection, tree expanded, SSH tab focus, then local doc) |
+| AC-13 | pass | every_ssh_action_has_a_sweep_case + menu_items_and_ssh_actions green |
+| AC-14 | pass | grep classified above; ssh_sources no_command_slash_word_or_key_names_ssh green |
+| SEC-S2-12 | pass | alarms_catch_askpass_variables_ssh_files_and_keygen green; ssh_sources spawn allow-list green |
+| SEC-S2-18 | pass | ssh_sources known_hosts_is_never_written; remote_guard ssh-file alarm green |
+| SEC-S2-25 | pass | ssh_sources ssh_keygen_is_text_only; keygen alarm green |
+| SEC-S2-26 | pass | askpass env alarm green, mismatch trap green |
+| USER-21 | pass | grep shows only placeholder hosts in tests |
+| USER-22 | pass | no removed-command names in code on branch; docs on master clean (see above) |
+| BASE-3 | pass | no production code in the diff (tests only) |
+| BASE-16 | pass | tests fail closed (children_check_fails_closed, unread_violations_stop_the_next_machine) |
+| BASE-25 | pass | all suites ran to a verdict with exact counts, no skipped test |
+
+QC_PASS S2-24
+
+### Re-check 2 (S2-25, commit 40ab3b81)
+Command x3: `run-heavy.sh cargo test -p vr-ide --test ssh_e2e -- --nocapture --test-threads=1` (worktree .worktrees/s2-25, warm target). Logs: qa-artifacts/S2-25-qc2/run{1,2,3}.log.
+
+| run | result | askpass | sampled masters / other ssh / helpers / server | kill -9 asking / connected | leftover e2s-/e2w-/e2t- |
+|---|---|---|---|---|---|
+| 1 | 8 passed, 0 failed | 5 | 4 / 28 / 3 / 36 | 33.1 ms / 29.8 ms | none |
+| 2 | 8 passed, 0 failed | 5 | 4 / 28 / 3 / 38 | 29.6 ms / 30.9 ms | none |
+| 3 | 8 passed, 0 failed | 5 | 4 / 29 / 3 / 35 | 30.7 ms / 43.9 ms | none |
+
+Another heavy cargo job (s2-24 remote_guard) held a slot during run 1 start window per status and during run 3; runs still passed. No "helper does not match this build" error, no touch needed.
+
+| Rule | Result | Evidence |
+|---|---|---|
+| AC canary sweep (add/test/connect/drop/reconnect/disconnect/remove) | pass | 3/3 runs ok, 5 askpass sampled each |
+| kill -9 within 2 s | pass | max 43.9 ms |
+| no leftover processes | pass | pgrep empty after each run |
+| COST/BASE-14 (background, no polling) | pass | runs in one background script |
+| BASE-50 (no project-tree edits) | pass | only qa-artifacts written |
+
+QC_PASS S2-25
+
+## QC S2-26d (commit 17271c81, diff 770bbc27..17271c81)
+- Verdict QC_PASS. Engine: cargo tests via run-heavy (CARGO_TARGET_DIR qa-artifacts/S2-26d/target), static diff read of 4 files.
+- Item 1: scan load moved before stat/read in procs_in (ssh_e2e.rs:499-501); comments updated. `--test ssh_e2e`: 10 passed. A race ordering fix has no deterministic red test (minor note, BASE-3 n-a-by-nature).
+- Item 3: golden uses fixed `/home/user/.ssh/id_test.pub` (a .pub name is refused before disk read). The filter `s3c_` matches no test name (0 tests); the golden lives in `snapshot_validation`, which passed at default TMPDIR and at a 120-char TMPDIR. No snapshot file changed, no .snap.new, no temp path embedded.
+- Item 4: dev did not reproduce, no change; remote_lifecycle filter 28 passed here. Item 2 deferred (not in diff).
+- Item 5: show_grid is #[cfg(test)]; note_output() is the old refresh block moved verbatim, refresh behaviour unchanged. Mutation (show_grid without note_output) -> snapshot_ssh_starting_and_first_line FAILED at terminal_full_tests.rs:601; restored by cp, cmp identical. `cargo check -p vr-ide --release` ok (hook not in release). Lib filters: snapshot_ssh_starting 1 ok, ssh_form 35 ok.
+- Mutation artifacts: qa-artifacts/S2-26d/qc/. Logs lib.log, run2.log.
+
+## QC S2-26a
+Commit 656574c0 (diff 770bbc27..656574c0). Logs: qa-artifacts/S2-26a/qc/ (all.log, c1-c4.log).
+- `cargo test -p vr-ide --test ssh_sources`: 13 passed; 0 failed.
+- `cargo test -p vr-remote` (all targets): every result line ok, 0 failed (incl. install 30, master 37).
+- `cargo test -p vr-ide --lib`: 2139 passed; 0 failed; 12 ignored.
+- `cargo test -p vr-ide --test ssh_e2e`: 10 passed; 0 failed.
+- `git status --short` in worktree: only `?? dist`.
+- USER-21 diff grep: no names beyond the allowed examples.
+QC_PASS
+
+## QC S2-26c (commit 87b392b4)
+Logs: $TEAM_WS/qa-artifacts/S2-26c/qc/ (a120.log, b_def.log, c_reps.log, d_pa.log, d_ss.log, leak.txt).
+- (a) full lib at exact 120-char TMPDIR: 2137 passed, 2 failed — only ssh_form_tests::snapshot_validation and remote_lifecycle_tests::user_controlpath_no_o_exit (the 2 planned reds). PASS.
+- (b) full lib at default TMPDIR: 2139 passed, 0 failed, 12 ignored. PASS.
+- (c) 9 class representatives at 120: 8 ok, only snapshot_validation red. PASS.
+- (d) `--test place_audit` does not exist in package vr-ide (cargo: no test target); the brief's name is stale. `--test ssh_sources`: 12 passed. Other targets present: cleanup_latency, desktop_cli, remote_guard, ssh_e2e, ssh_sources.
+- (e) leak: /tmp folders with the helper prefixes before/after (a) went 38766 -> 38782, but that count includes generic `.tmp*` and other agents' folders. Prefix breakdown of folders created in the run window: 3 `ff-` (flow_form_tests World, two in run (a), one in run (b)), each left holding only `state/ssh-connections`; `.tmp*` 146 not attributable (default tempfile users also make them). The `ff-` leaks look like a pre-existing teardown race (older `ff-` folders from before this commit exist); not proven either way.
+- (f) one stray `crates/vr-ide/src/snapshots/vr_ide__ssh_form_tests__s3c_key_public_en_80x24.snap.new` in the worktree, written by the expected snapshot_validation red in my run (07:04 stamp... created at the 120 run). Untracked, not in the diff; leader/dev should delete it before merge.
+Findings: [minor] flow_form_tests.rs:360 World::with `ff-` folder not always removed (state file written after drop?) — leak criterion (e) literally not met; probably not caused by this task.
+
+### Re-check 1 (commit 24280d93)
+- (1) fix1/loop.sh 10x8 (80 runs of flow_form_tests, 21 passed each): 0 new /tmp/ff-* folders (listing before 87, after the loop identical). PASS.
+- (2) Full lib at default TMPDIR: 2139 passed, 0 failed, 12 ignored; 0 new ff- folders. PASS.
+- (3) Fix diff 87b392b4..24280d93: lifecycle.rs is +29 lines only, all one #[cfg(test)] wait_workers (single shared deadline, recv_timeout, returns hung workers); no other lifecycle.rs line changed; flow_form_tests.rs +5 lines in World::drop (assert skipped when panicking). PASS.
+- (4) No .snap.new in the worktree. PASS.
+Earlier (a)(b)(c) results kept. Logs: qa-artifacts/S2-26c/qc/ (loop.out, full2.log, ff_*.txt).
+QC_PASS

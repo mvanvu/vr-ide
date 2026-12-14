@@ -50,3 +50,7 @@ Toolchain: rustup stable (1.100.0 on 2026-11-24); `PATH` needs `$HOME/.cargo/bin
 | `crates/<c>/**` | `cargo test -p <c>` + `cargo clippy -p <c> --all-targets -- -D warnings` |
 | `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml` | full guard + `cargo build --workspace` |
 | `crates/vr-ide/**` (merge check of a row only, D173) | `cargo test -p vr-ide --test remote_guard` (meta test: no local-state call in an SSH-only window) |
+
+## Environment issues
+- Per-user inotify instance limit is 128 on this machine; the user's other programs hold ~40. More than 2 parallel 32-thread vr-ide test processes can exhaust it and show "cannot watch .git (Too many open files)" (EMFILE, not an fd leak — LT-GITMISC measurement). Load runs: at most 2 parallel test processes.
+- vr-remote e2e tests (e2e_drop, e2e_install, e2e_sshd) need the built helper under the git-ignored dist/server/; a worktree has no dist/, so a merge check in a worktree first links it: `ln -s <repo>/dist <worktree>/dist` (or build with scripts/build-server.sh).

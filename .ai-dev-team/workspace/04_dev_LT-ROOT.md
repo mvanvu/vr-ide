@@ -88,24 +88,7 @@ greena/run2: FAILED 26 passed; 1 failed: change_on_the_server_shows_within_two_s
 - Nothing left running: every background run ended (burners are `timeout`-bounded and killed by pid by load.sh); bin-measure / bin-mutA / bin-mutB / bin-fixed copies removed from qa-artifacts/LT-ROOT.
 - Intended commit message: "Re-read an empty server root when its late by-name check answers"
 
-## Rule compliance
-| Rule | Status | Evidence |
-|---|---|---|
-| BASE-1 | pass | 3 files: the root-check code, one app.rs condition, the remote_explorer tests; LT-LISTWAIT / LT-LISTJOIN only written up |
-| BASE-3 | pass | red-mutA.log 4/4 red, red-mutB.log 3/4 red for the named reasons; measure2/measure3 reds on HEAD |
-| BASE-6 | pass | comments state current behaviour (guard hook passed) |
-| BASE-14 | pass | builds and runs as background tasks, no polling |
-| BASE-16 | pass | Reuse table |
-| BASE-19 | pass | notes from the start, progress per step |
-| BASE-24 | pass | nothing staged or committed |
-| BASE-25 | pass | guard run as written: fmt --all --check exit 0, clippy -D warnings exit 0 |
-| BASE-38 | pass | rustfmt only on explorer.rs (the one file it changed) |
-| BASE-51 | pass | copies in qa-artifacts/LT-ROOT; measurement lines and mutations undone with cp, cmp identical |
-| BASE-54 | pass | logs, copies, scripts only in qa-artifacts/LT-ROOT; shared CARGO_TARGET_DIR |
-| COST-5 | pass | nothing left running |
-| COST-8 | pass | batched reads and edits |
-| COST-26 | pass | related set only (remote_explorer), no full suite |
-| COST-31 | pass | Failure cases section, each with a test or n-a |
+Rule compliance (round 0): its rows are merged, with their evidence marked `r0`, into the one `## Rule compliance` table at the end of this file (the notes-table check allows each rule once per file).
 
 # Fix round 1 (fresh developer, worktree HEAD 0fa93e28)
 Findings (review_LT-ROOT.md): 1 major (the check-answer re-read is flagged `announced`, so the root listing's own late answer is dropped), 2 minor (`root_answer` between `list_on`'s doc and `list_on`; `under_missing` cleanup misses `root_checks` / `root_answers`).
@@ -119,3 +102,134 @@ Copies before any change (BASE-51): `qa-artifacts/LT-ROOT/r1/{explorer.rs,remote
 ## Progress (round 1)
 - read review, round-0 notes, the diff 0ac123e6..0fa93e28 of explorer.rs / app.rs, the tests and the testkit relay (cut/heal hold every stream alike: a check cannot beat the listing through the relay, so the test holds the check instead).
 - plan: cfg(test) seam `hold_root_checks` / `answer_held_root_checks` (checks started on the test thread ask nothing and answer when the test says) + new test; red build first, then the fix: `late_answers` (answer re-read with a late listing records the answer; the listing's `Modified(root)` re-reads once more with it, `announced` = final); `take_root_answers` no longer flags `announced`.
+- (round 1, continued by a second developer after the hand-off) state found: seam + new test written, minor 1 (doc of `list_on`) already fixed in the diff, red build had been cut off (r1/build-red.log). Test changed: the new file is moved in whole from outside the root (one event), so no later Modified(new.txt) re-reads the root and turns the red run green by luck.
+- plan kept, refined: `take_root_answers` keeps `announced` (the answer re-read stays final, so the H2 Fresh-but-late case still settles); new `late_answers` (root -> answer) recorded when a re-read that took a check's answer got a late, settled listing; `note_event` takes `Modified(root)` for such a root like an announcement and re-reads once with the same answer marked last (no new check, never recorded again: bounded).
+- red build running (r1/build-red.log, test binary without the fix).
+- red run 1 (r1/red{1..3}.log, first binary): the test waited for a server watcher event that never comes (no `watch_root` in this test, so no server watch) -> test changed to apply the watcher event `Created(root/new.txt)` itself after cutting the link; `held_until` refactor of round 1 undone (`held_until_announced` is as at 0fa93e28).
+- red run 2 (r1/build-red2.log, r1/red{1..3}.log, no fix): 3/3 FAILED at remote_explorer_tests.rs:840 "the listing's late answer was lost: [\"SSH: devbox\", \"ws\"]" - the right reason (the answer re-read is final, the listing's announcement hits the known-path arm).
+- fix written (explorer.rs: `RootAnswer {gone, last}`, `late_answers`, `note_event` arm, cleanups incl. `under_missing`); rustfmt on the two files. Green build r1/build-green.log (no warnings), bin copied to r1/bin-fixed: new test 3/3 ok; `remote_explorer_` no load `28 passed; 0 failed` (r1/green-quiet.log).
+- load run started: `par.sh r1/load 3 24 r1/bin-fixed remote_explorer_ --test-threads 16`.
+- load run 1 (r1/load{a,b,c}.txt, 3 loops x 3 runs, 24 busy loops, 16 threads, load avg 16): 7/9 `28 passed`; loada/run2 and loadc/run2 (same moment, two loops) failed `a_late_check_of_an_empty_root_settles_with_one_re_read` :794 "a settled root is not read again on its own" left 1 right 0.
+- measurement (r1/explorer.rs.fixed + remote_explorer_tests.rs.fixed copied first; LTR eprintln in `list` and in the new `note_event` arm; r1/bin-measure; explorer.rs restored with cp, cmp ok, 0 LTR lines left): par.sh measure 4 24 (12 runs) ok, measure2 (30 single runs --nocapture beside a 6-run load loop) ok, measure3 par.sh 5 48 (15 runs, load avg 48) ok, measure4 (8 parallel loops x 10 single runs, 24 busy loops on 8 cores, load avg 31) 80/80 ok, no `late-answer announced` line in any. Every traced listing of the root took 19-27 ms; `late` came from the test knob only. Not reproduced in 137 runs.
+- cause by code (only path left): in that test no server watch runs, so the only event that can re-read a settled section root is `Modified(root)`, a cache announcement. Round 0 dropped it (root not pending -> known-path arm): the lost update of the review. With the fix it hits `late_answers` (the answer re-read counted as late) and re-reads once, the behavior the new test demands. A real announcement comes when a fetch of the root outlasted LIST_WAIT under the load spike (both failures at the same moment in two loops).
+- test change (oracle, flagged for the reviewer): `a_late_check_of_an_empty_root_settles_with_one_re_read` counts the root's announcements in the 1 s window (`drain_counting`: takes the place's events, applies them, flushes) and asserts `reads == 0 || (announced > 0 && reads == 1)`: no re-read without an announcement (the old oracle's case, unchanged), never more than one (no chain).
+- green 2 (r1/build-green2.log, no warnings): `remote_explorer_` no load `28 passed; 0 failed` (r1/green-quiet2.log); under load par.sh load2 3 24 (3 loops x 3 runs, 24 busy loops, 16 threads, load avg 22): 9/9 `28 passed; 0 failed` (r1/load2{a,b,c}.txt). Check + guard exit 0.
+
+## Round 1 summary
+- Files changed (round diff = `git diff 0fa93e28`, +178/-9): crates/vr-ide/src/commands/explorer.rs, crates/vr-ide/src/remote_explorer_tests.rs.
+- explorer.rs: `RootAnswer { gone, last }` replaces the bare bool in `root_answers`; new `late_answers` (root -> answer): `list` records it when a re-read that took a check's (non-last) answer got a late, settled, Ok listing; `note_event` takes `Modified(root)` of such a root like an announcement (answer kept with `last: true`, `announced`, `dirty`); `list` drops the entry on every listing of the root; cleared with the other sets in `set_roots`, `collapse`, `sync_places` (live change and `under_missing`, which now also drops `root_checks` / `root_answers`); `list_on` doc moved back above `list_on`; cfg(test) seam `hold_root_checks` / `answer_held_root_checks` (thread-local; checks started on the test thread ask nothing and answer when the test says).
+- remote_explorer_tests.rs: new `remote_explorer_a_listing_that_outlasts_the_root_check_still_shows_its_files`; `a_late_check_of_an_empty_root_settles_with_one_re_read` counts announcements (`drain_counting`) - oracle change, see the progress lines above.
+
+## Findings (round 1)
+- [major] explorer.rs:689 check-answer re-read swallows the listing's late answer: fixed - `late_answers` + `note_event` arm; red 3/3 without the fix (r1/red{1..3}.log, :840 "the listing's late answer was lost"), green 3/3 + in every load run.
+- [minor] `root_answer` between `list_on`'s doc and `list_on`: fixed - `list_on`'s doc block sits on `list_on` again, `root_answer` keeps its own `///` line.
+- [minor] `under_missing` cleanup misses `root_checks` / `root_answers`: fixed - both retained out, plus the new `late_answers`. n-a test: reaching it needs a `WouldBlock` answer re-read followed by the root going on the saved missing list, a sync_places from a dropped connection; its effect is a stale missing mark, no data change.
+
+## New states (round 1)
+`late_answers` entry (root -> check answer, waiting for the announcement of the listing still on its way):
+- quit: in-memory only, nothing persisted.
+- cancel / collapse: `collapse` drops it; `set_roots` drops it for a removed root; live/offline change clears it.
+- error halfway: recorded only for an Ok listing; an errored or `WouldBlock` listing records nothing (WouldBlock leaves the root pending: the normal announcement path).
+- input changing: any later listing of the root drops it first (`list`), so a stale answer is never reused after a fresher read.
+- second request: one entry per root; the announced re-read uses the answer with `last: true` and never records again -> at most one extra re-read per check answer (no chain), proven by the 0-re-read window of the new test.
+- concurrent writer: the announcement re-reads the cache's newest listing; a later server change comes as its own event.
+- call that never returns: a listing that never answers leaves the entry until collapse / set_roots / the next listing; it waits for nothing and blocks nothing (no UI wait added: `remote_explorer_empty_root_check_never_waits_on_a_hung_link` green).
+
+## Failure cases (round 1, final)
+- lost update (check answers before the root's listing): test remote_explorer_tests.rs::remote_explorer_a_listing_that_outlasts_the_root_check_still_shows_its_files.
+- unbounded re-read chain: same test (0 re-reads in 1 s after the row shows) and remote_explorer_tests.rs::remote_explorer_a_late_check_of_an_empty_root_settles_with_one_re_read (no re-read without an announcement, never more than one).
+- UI-thread waits: test remote_explorer_tests.rs::remote_explorer_empty_root_check_never_waits_on_a_hung_link (< 2 s); the seam waits zero; no new wait in the fix.
+
+## Self-review (round 1)
+- The extra re-read also follows when the answer re-read was late but got a Fresh listing whose fetch an earlier ask had left a notice on (the explorer cannot tell Fresh from Stale through `children`): one harmless extra re-read, bounded by `last`. Telling them apart needs a vr-remote API change (outside this task's files).
+- Oracle change in `a_late_check_of_an_empty_root_settles_with_one_re_read`: the old `== 0` still holds whenever no announcement of the root came; it allows exactly one re-read only when one did (the behavior the review asked for). Not reproduced in 137 traced runs, so the cause is argued from code (the only event that can re-read a settled section root in that test). Reviewer to agree or reject.
+- The `last` bound is not proven by a red mutation: making the announced re-read record again needs a second, real announcement in the window, which the tests cannot force without another seam in vr-remote.
+- Nothing names the user's projects, hosts or accounts (test data `devbox`, `ws`, `decoy.txt`, `new.txt`).
+
+Rule compliance (round 1): its rows are merged, with their evidence marked `r1`, into the one `## Rule compliance` table at the end of this file.
+
+## Commands (round 1, in the worktree, CARGO_TARGET_DIR=$TEAM_WS/qa-artifacts/LT-ROOT/target)
+- `run-heavy.sh cargo test -p vr-ide --lib --no-run` (red2, without fix) exit 0; new test x3 exit 101 x3.
+- `run-heavy.sh cargo test -p vr-ide --lib --no-run` (green2) exit 0, no warnings; `<bin> remote_explorer_` exit 0 `28 passed; 0 failed`.
+- `par.sh r1/load2 3 24 <bin> remote_explorer_ --test-threads 16` 9/9 `28 passed; 0 failed`.
+- `run-heavy.sh cargo check --workspace --all-targets` exit 0, 0 warnings.
+- `run-heavy.sh sh -c 'cargo fmt --all --check && cargo clippy --workspace --all-targets -- -D warnings'` exit 0.
+
+DONE LT-ROOT
+
+## Round 2
+Fix round 2 (worktree HEAD 3a122e6f). Findings (review_LT-ROOT.md, "Round 1 re-check (3a122e6f)"): 1 major (the `last` bound at explorer.rs:637 has no red test), 1 minor (`drain_counting` is not the event loop's drain).
+Copies before any change (BASE-51): `qa-artifacts/LT-ROOT/r2/{explorer.rs,remote_explorer_tests.rs}` (= 3a122e6f). CARGO_TARGET_DIR `qa-artifacts/LT-ROOT/target`.
+
+### Failure cases (round 2)
+- unbounded re-read chain on a slow link (every listing late, the root's listing announced again and again): test remote_explorer_tests.rs::remote_explorer_a_check_answer_re_reads_a_late_root_listing_once (2 announcements -> exactly 1 re-read; 2 without the `last` filter).
+- a test helper that diverges from the real loop: `drain_counting` removed; remote_explorer_tests.rs::remote_explorer_a_late_check_of_an_empty_root_settles_with_one_re_read drains through `drain_for` (= `App::drain_fs_events`, the loop's own drain) and counts the announcements the late-answer arm of `note_event` takes (cfg(test) counter).
+
+### Progress (round 2)
+- 08:38 read the review re-check, the round-1 notes, `list` / `empty_root` / `take_root_answers` / `note_event` / `flush`, `App::drain_fs_events` / `apply_place_event`, `event_loop::background_pass` (calls `drain_fs_events` first; the explorer re-reads only through it), the root-check tests. Plan: new test as the reviewer shaped it (held check, every listing late, two injected `Modified(root)`, explicit `drain_fs_events` after each so the red does not depend on timing); cfg(test) counter `late_answer_count` in the `late_answers` arm; `drain_counting` replaced by `drain_for` + the counter.
+- 08:39 changes written: explorer.rs cfg(test) `LATE_ANSWERS` counter (incremented in the `late_answers` arm of `note_event` when it re-reads) + `late_answer_count()`; tests: new `remote_explorer_a_check_answer_re_reads_a_late_root_listing_once`, `drain_counting` removed, the settles test drains with `drain_for` and counts with `late_answer_count`. `rustfmt --edition 2024 --check` on the two files exit 0. Running `r2/redgreen.sh` (background): green build -> r2/bin-green, mutation (`.filter(|a| !a.last)` removed with perl) -> r2/bin-mut, explorer.rs restored from r2/explorer.rs.fixed + cmp, new test x3 on each binary, remote_explorer set on bin-green.
+- 08:42 r2/redgreen.txt: green build exit 0, mutation build exit 0 (0 `a.last)` lines left), explorer.rs restored from r2/explorer.rs.fixed, `cmp` identical; tests file `cmp` identical to its .fixed copy. Red (bin-mut, no `last` filter) 3/3 `FAILED` at remote_explorer_tests.rs:891 `left: 2 right: 1` "the check's answer re-reads a late root listing once, never again" - the right reason (the second announcement re-reads again). Green (bin-green) new test 3/3 ok; `remote_explorer` set no load `29 passed; 0 failed`.
+- 08:42 running r2/verify.sh (background): `run-heavy.sh cargo test -p vr-ide --lib remote_explorer` x3 (run 3 under 24 busy loops), `par.sh r2/load 3 24 bin-green remote_explorer --test-threads 16`, `cargo fmt --all --check`, `run-heavy.sh cargo clippy -p vr-ide --all-targets -- -D warnings`.
+- 08:44 r2/verify.txt: related run 3/3 `29 passed; 0 failed` (run 3 under 24 busy loops); par.sh load 9/9 `29 passed; 0 failed`; `cargo fmt --all --check` exit 0; clippy exit 0, 0 warnings. `ps`: no burner or test binary left. Worktree files `cmp` identical to the tested r2/*.fixed copies; r2/bin-green and r2/bin-mut removed. The notes-table check of the plugin now runs and refused one table per round (each rule once per file): the round-0 and round-1 tables are merged into the one table below.
+
+### Findings (round 2)
+- [major] explorer.rs:637 the `last` bound has no red test: fixed - new test `remote_explorer_a_check_answer_re_reads_a_late_root_listing_once` (remote_explorer_tests.rs, after `a_listing_that_outlasts_the_root_check_still_shows_its_files`), the reviewer's shape: `act_loaded(true, true)` + `hold_root_checks()`, empty server root; waits until the check is on its way (`checks_root`) and the root is pending (not only pending: a first listing that came `WouldBlock` is pending with no check yet), answers it (`false`), waits until not pending; then applies `FsEvent::Modified(root)` twice through `apply_place_event`, each followed by one `App::drain_fs_events()` (so the re-read of the first is done before the second comes, whatever the load), then `drain_for(500)`; asserts exactly 1 re-read, root neither pending nor missing, decoy untouched. Red without `.filter(|a| !a.last)`: 3/3 `left: 2 right: 1` (r2/red{1..3}.log); green 3/3 and in every run below.
+- [minor] remote_explorer_tests.rs:805-826 `drain_counting` is not the loop's drain: fixed - `drain_counting` removed; the settles test drains with `drain_for` (`App::drain_fs_events`, which `event_loop::background_pass` runs first: local `fs_rx`, the places' events, `flush`, `sync_explorer_watches`, `sync_mode`, and the same early return) and counts with the new cfg(test) `late_answer_count()` (incremented in the `late_answers` arm of `note_event` when it re-reads the root).
+
+### Oracle note (round 2)
+The expression of `a_late_check_of_an_empty_root_settles_with_one_re_read` is unchanged (`reads == 0 || (announced > 0 && reads == 1)`), but what `announced` counts changed: before, every `Modified(root)` taken off the SSH place's channel in the window (whatever arm it hit, a re-read or not); now only the announcements the `late_answers` arm took to re-read the root. So `reads == 1` now passes only when that one re-read is the late-answer re-read; a re-read from any other arm or path fails where it passed before. Narrower, never looser.
+
+### New states (round 2)
+None in the app: `LATE_ANSWERS` is a cfg(test) thread-local counter like `RELOADS`; no production state, thread or path added.
+
+### Self-review (round 2)
+- Correction of the round-1 self-review line "the `last` bound is not proven by a red mutation ... needs another seam in vr-remote": wrong, injecting `Modified(root)` through `apply_place_event` is enough (the reviewer's point); now proven red.
+- The new test does not depend on real announcements: with the filter a real `Modified(root)` from a slow fetch in the window hits the known-path arm (root not pending, no `late_answers` entry left) and re-reads nothing, so the count stays 1 under load (9/9 load runs).
+- The explicit `drain_fs_events()` after each injection keeps the red deterministic: with only `drain_for`, a thread descheduled past the window could leave the first re-read undone when the second event comes, and the mutation would then count 1 (a false green of the red proof, not of the test).
+- Nothing names the user's projects, hosts or accounts (test data `devbox`, `ws`, `decoy.txt`).
+- Out of scope, unchanged: LT-LISTWAIT, LT-LISTJOIN (round-0 table).
+
+### Commands (round 2, in the worktree, CARGO_TARGET_DIR=$TEAM_WS/qa-artifacts/LT-ROOT/target)
+```
+# r2/redgreen.sh
+run-heavy.sh cargo test -p vr-ide --lib --no-run        exit 0 (green), exit 0 (mutation: `last` filter removed)
+bin-mut  remote_explorer_a_check_answer_re_reads_a_late_root_listing_once x3: FAILED 0 passed; 1 failed (:891 left: 2 right: 1)
+bin-green same test x3: ok. 1 passed; 0 failed
+bin-green remote_explorer: ok. 29 passed; 0 failed; 1830 filtered out; finished in 1.86s
+# r2/verify.sh
+run-heavy.sh cargo test -p vr-ide --lib remote_explorer  test1 ok. 29 passed; 0 failed (2.72s)
+                                                         test2 ok. 29 passed; 0 failed (2.70s)
+                                                         test3 (24 busy loops) ok. 29 passed; 0 failed (3.68s)
+par.sh r2/load 3 24 bin-green remote_explorer --test-threads 16: 9/9 ok. 29 passed; 0 failed (2.64-3.89s, load avg 18)
+cargo fmt --all --check                                  exit 0
+run-heavy.sh cargo clippy -p vr-ide --all-targets -- -D warnings   exit 0, Finished, 0 warnings
+```
+
+### Round 2 summary
+- Files changed (round diff = `git diff 3a122e6f`, +54/-27): crates/vr-ide/src/commands/explorer.rs (cfg(test) counter, 10 lines), crates/vr-ide/src/remote_explorer_tests.rs (new test, `drain_counting` removed, settles test drains with `drain_for`).
+- Tests added: remote_explorer_a_check_answer_re_reads_a_late_root_listing_once; changed: remote_explorer_a_late_check_of_an_empty_root_settles_with_one_re_read (count source, see the oracle note).
+- Deviations: none; only the two files of the brief.
+- Nothing left running.
+- Intended commit message: "Prove the one late-answer re-read per root check, and count announcements in the loop's own drain"
+
+## Rule compliance
+| Rule | Status | Evidence |
+|---|---|---|
+| BASE-1 | pass | r0: root-check code, one app.rs condition, the remote_explorer tests; r1: explorer.rs + tests; r2: explorer.rs (cfg(test) counter only) + remote_explorer_tests.rs; LT-LISTWAIT / LT-LISTJOIN only written up |
+| BASE-3 | pass | r0: red-mutA 4/4, red-mutB 3/4; r1: new test red 3/3 (:840); r2: new test red 3/3 without the `last` filter (r2/red{1..3}.log, :891 left 2 right 1) |
+| BASE-6 | pass | comments say what the code does (r2: counter doc, new test doc) |
+| BASE-14 | pass | builds, red/green and load runs as background tasks, no polling (r2/redgreen.sh, r2/verify.sh) |
+| BASE-16 | pass | Reuse table (r0); r1: `act_loaded` pattern for the seam; r2: `RELOADS` pattern for `LATE_ANSWERS`, `drain_for` instead of a test-only drain |
+| BASE-19 | pass | notes from the start, progress lines per step in every round |
+| BASE-24 | pass | nothing staged or committed |
+| BASE-25 | pass | r0/r1: fmt --all --check + clippy --workspace -D warnings exit 0; r2: `cargo fmt --all --check` exit 0, `run-heavy.sh cargo clippy -p vr-ide --all-targets -- -D warnings` exit 0 (r2/fmt.log, r2/clippy.log) |
+| BASE-38 | pass | rustfmt only on the changed files (r2: `--check` on the two files, nothing to change) |
+| BASE-51 | pass | r0/r1: measurement lines and mutations undone with cp, cmp identical; r2: r2/*.fixed copied before the mutation, restored with cp, cmp identical; worktree = tested copies (cmp) |
+| BASE-54 | pass | logs, scripts, binaries only in qa-artifacts/LT-ROOT (r1/, r2/); CARGO_TARGET_DIR qa-artifacts/LT-ROOT/target; binary copies removed |
+| COST-5 | pass | nothing left running (burners `timeout`-bounded and killed by pid; r2: `ps` shows no burner or test binary) |
+| COST-8 | pass | batched reads and edits |
+| COST-26 | pass | related set `remote_explorer` only, no full suite |
+| COST-31 | pass | Failure cases per round, each with a test or n-a; r2: the re-read chain bound has its red test |
+n-a: LIFE-1, LIFE-2, LIFE-3, LIFE-4, LIFE-5, LIFE-6, LIFE-7, LIFE-8, LIFE-9, LIFE-10, LIFE-11 (no CRUD entity, trash, API or database; explorer listing state only)
+
+DONE LT-ROOT

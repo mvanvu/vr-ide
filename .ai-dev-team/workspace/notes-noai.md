@@ -1,0 +1,1 @@
+- 07:16 presence: present (/iam-back, 07:16) · correction: AI_DEV_TEAM_NATIVE is unset (leader misread an echo where only LAUNCHER=1 printed); prose path applies, run not blocked · installed ~/.cargo/bin/vr-ide is from 2026-12-01 22:12 (484 master commits behind); install not run (held for user)

@@ -17,3 +17,5 @@ Held for the user: plugin_src commits 219220c, 6865b5b, e60af2f not pushed; ques
 - Pending: FR-12 quick pass (test gaps) after QC; A4 after A2; R22, R28 (welcome.rs vs A4 ordering); reinstall after A2 (D89); plugin commit a2372ad (notes-table check) landed in /home/rainy/DEV/ai-dev-team, not pushed (monitor_push auto → push at the next stop point).
 - Next: /ai-dev-team:dev-team continue → Phase 0, fresh agents from notes.
 - FR-12 merged; its test-gap quick pass is still open.
+- 14:27 usage limit reached during the SSH2 run; see the board's last note for agents running at the cut and the resume steps.
+- 16:33 usage limit reached (leader session); board resume note has the next steps. No agent running.
