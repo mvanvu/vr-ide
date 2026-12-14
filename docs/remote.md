@@ -70,7 +70,7 @@ after it opens and after each focus move; only `left` (or `tab`) to **Accept**, 
 accepts. Cancel, `esc` or 2 minutes without an answer cancels the attempt. Accepting lets `ssh`
 write the key to your `known_hosts`.
 
-When the key of a known server **changed**, the row shows `! host key changed · Details`.
+When the key of a known server **changed**, the row's status line shows `host key changed · Details`.
 Details explains it and offers a `ssh-keygen -R host.example` command to copy. There is no
 accept button for a changed key: fix `known_hosts` yourself and connect again.
 
@@ -85,7 +85,7 @@ Retry or Edit.
 
 When a connection drops, the row shows `◌ reconnecting (1/3)` to `(3/3)` and the open SSH tabs
 show a lost banner; after a reconnect the tabs offer `enter` to restart their shell, and when it
-gives up the row shows `! offline · Retry`. An automatic reconnect that meets a failed sign-in,
+gives up the row shows `offline · Retry`. An automatic reconnect that meets a failed sign-in,
 a locked keyring or an unknown host key stops at once and shows the matching status line.
 
 A server or jump host that asks for input vr-ide does not answer (a one-time code, an unknown
@@ -135,7 +135,7 @@ typing. vr-ide never writes it to a file and never shows it.
 
 When the secret is gone (reboot, a new run), a user-started connect asks once and then connects.
 When the keyring is locked, vr-ide waits up to 30 seconds for you to unlock it; then a
-user-started connect asks once, and an automatic one stops with `! keyring locked · Retry`.
+user-started connect asks once, and an automatic one stops with `keyring locked · Retry`.
 
 ## After a restart
 

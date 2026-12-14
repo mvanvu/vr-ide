@@ -164,7 +164,8 @@ pub fn status_forms(lang: Lang, state: &ConnState) -> Vec<Vec<Piece>> {
                 only(i18n::t(lang, "ssh_conn.row_starting_short")),
             ],
             Busy::Reconnecting { n } => {
-                let args: [(&str, &dyn std::fmt::Display); 2] = [("n", n), ("max", &3u8)];
+                let args: [(&str, &dyn std::fmt::Display); 2] =
+                    [("n", n), ("max", &vr_remote::supervisor::MAX_TRIES)];
                 vec![
                     only(&i18n::tf(lang, "ssh_conn.row_reconnecting", &args)),
                     only(&i18n::tf(lang, "ssh_conn.row_reconnecting_short", &args)),

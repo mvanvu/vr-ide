@@ -571,7 +571,8 @@ pub fn show_details_with(
                 "ssh_conn.details_title",
                 &[("name", &name), ("reason", &reason)],
             );
-            let h: [(&str, &dyn std::fmt::Display); 3] = [
+            let h: [(&str, &dyn std::fmt::Display); 4] = [
+                ("max", &vr_remote::supervisor::MAX_TRIES),
                 ("host", &host),
                 ("target", &target(conn)),
                 ("secret", &mismatch_word(lang, other)),

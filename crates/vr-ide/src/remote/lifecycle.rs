@@ -277,8 +277,11 @@ pub fn segment_for(app: &App, target: &str, state: &LinkState) -> Segment {
             Tone::Warning,
         ),
         LinkState::Reconnecting { n } => {
-            let b: [(&str, &dyn std::fmt::Display); 3] =
-                [("target", &target), ("n", n), ("max", &3u8)];
+            let b: [(&str, &dyn std::fmt::Display); 3] = [
+                ("target", &target),
+                ("n", n),
+                ("max", &vr_remote::supervisor::MAX_TRIES),
+            ];
             (
                 [
                     app.tf("rlife.st_reconnecting", &b),

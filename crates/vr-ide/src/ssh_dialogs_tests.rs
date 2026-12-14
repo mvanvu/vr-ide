@@ -1092,7 +1092,7 @@ fn the_notices_read_as_the_spec_says() {
     );
     assert_eq!(
         en(Note::HostKeyDnsMismatch),
-        "web-prod: the host key of host.example does not match its SSHFP record; not connected (Details in its explorer menu)"
+        "web-prod: the host key of host.example does not match its SSHFP record; not connected. Check DNS (see Details)"
     );
     assert_eq!(
         en(Note::Mismatch(SecretKind::Password)),
@@ -1617,5 +1617,19 @@ fn snapshot_store_refused_details() {
             out.push_str("--\n");
         }
         insta::assert_snapshot!(format!("s5_store_refused_details_{}_80", tag(lang)), out);
+    }
+}
+
+/// The SSHFP-mismatch notice carries a remedy hint (check DNS) in both languages, and still
+/// points to Details.
+#[test]
+fn the_sshfp_notice_carries_a_remedy_hint() {
+    for (lang, hint, details) in [
+        (Lang::En, "Check DNS", "Details"),
+        (Lang::Vi, "kiểm tra DNS", "Chi tiết"),
+    ] {
+        let text = i18n::t(lang, "ssh_conn.hkd_notice");
+        assert!(text.contains(hint) && text.contains(details), "{text}");
+        assert!(!text.contains("ssh-keygen"), "{text}");
     }
 }
