@@ -877,16 +877,79 @@ fn endpoint_file_macros(code: &str) -> Vec<String> {
             continue;
         }
         let name: String = (code[..at].chars().rev())
-            .take_while(|c| ident(*c))
+            .take_while(|c| ident(*c) || *c == ':')
             .collect::<Vec<_>>()
             .into_iter()
             .rev()
             .collect();
-        if !name.is_empty() && !ENDPOINT_MACROS.contains(&name.as_str()) {
+        let last = name.rsplit("::").next().unwrap_or_default();
+        let prefix = &name[..name.len() - last.len()];
+        let listed = ENDPOINT_MACROS.contains(&last) && matches!(prefix, "" | "std::" | "core::");
+        if !last.is_empty() && !listed {
             out.push(name);
         }
     }
     out
+}
+
+/// The attribute lines `SshEndpoint` may carry: a derive that builds no value from outside text
+/// (`Deserialize`) and hands no field out (`Serialize`).
+const ENDPOINT_ATTRS: &[&str] = &["#[derive(Clone, PartialEq, Eq)]"];
+
+/// The attribute lines right above `pub struct SshEndpoint {` in `lines` (comments already gone)
+/// that are not exactly [`ENDPOINT_ATTRS`], or `None` when the struct is not there.
+fn endpoint_attr_problem(lines: &[&str]) -> Option<String> {
+    let at = lines
+        .iter()
+        .position(|l| l.trim() == "pub struct SshEndpoint {")?;
+    let attrs: Vec<&str> = (lines[..at].iter().rev())
+        .map(|l| l.trim())
+        .take_while(|l| l.starts_with("#["))
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    (attrs != ENDPOINT_ATTRS).then(|| format!("attributes {attrs:?} are not {ENDPOINT_ATTRS:?}"))
+}
+
+/// The attribute check on the struct's lines.
+#[test]
+fn ssh_sources_endpoint_attr_forms() {
+    let ok = [
+        "use a;",
+        "#[derive(Clone, PartialEq, Eq)]",
+        "pub struct SshEndpoint {",
+    ];
+    assert_eq!(endpoint_attr_problem(&ok), None);
+    for bad in [
+        vec![
+            "#[derive(Clone, PartialEq, Eq, Deserialize)]",
+            "pub struct SshEndpoint {",
+        ],
+        vec![
+            "#[derive(Clone, PartialEq, Eq, Serialize)]",
+            "pub struct SshEndpoint {",
+        ],
+        vec![
+            "#[derive(Clone, PartialEq, Eq)]",
+            "#[serde(default)]",
+            "pub struct SshEndpoint {",
+        ],
+        vec![
+            "#[derive(Clone, PartialEq, Eq)]",
+            "#[derive(Deserialize)]",
+            "pub struct SshEndpoint {",
+        ],
+        vec![
+            "#[my_attr]",
+            "#[derive(Clone, PartialEq, Eq)]",
+            "pub struct SshEndpoint {",
+        ],
+        vec!["pub struct SshEndpoint {"],
+    ] {
+        assert!(endpoint_attr_problem(&bad).is_some(), "{bad:?}");
+    }
+    assert!(endpoint_attr_problem(&["fn x() {}"]).is_none());
 }
 
 /// The macro calls [`endpoint_file_macros`] flags and the text it leaves.
@@ -898,6 +961,8 @@ fn ssh_sources_endpoint_file_macro_forms() {
         ("    if a != b {}", 0),
         ("    macro_rules! rd { ($e:expr) => { $e.ssh }; }", 0),
         ("    let p = rd!(ep);", 1),
+        ("    let s = crate::format!(\"{a}\");", 1),
+        ("    let s = core::write!(f, \"x\");", 0),
         ("    let p = rd![ep];", 1),
         ("    rd! { ep }", 1),
         ("    let p = crate::rd!(ep);", 1),
@@ -977,6 +1042,10 @@ fn ssh_sources_every_endpoint_path_read_is_listed() {
                 l.code.trim()
             ));
         }
+    }
+    let lines: Vec<&str> = own.iter().map(|l| l.code.as_str()).collect();
+    if let Some(why) = endpoint_attr_problem(&lines) {
+        wrong.push(format!("{ENDPOINT_FILE}: SshEndpoint: {why}"));
     }
     for l in &own {
         for m in endpoint_file_macros(&l.code) {
