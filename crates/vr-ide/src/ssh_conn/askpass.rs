@@ -231,7 +231,7 @@ fn passphrase_prompt(path: &str) -> Vec<u8> {
 
 /// The unknown-host-key question, in this order and nothing else:
 /// `The authenticity of host '<host> (<address>)' can't be established.`,
-/// `<TYPE> key fingerprint is SHA256:<43 characters>.`, at most one
+/// ssh's fingerprint line ([`fingerprint_line`]), at most one
 /// `Matching host key fingerprint found in DNS.`, then either
 /// `This key is not known by any other names.` or the other-names heading followed by one or
 /// more lines indented by four spaces (or neither), and the closing question.
@@ -278,15 +278,21 @@ fn host_key_question(prompt: &str, entry: &SavedConnection, g_host: &GHost) -> O
     })
 }
 
-/// `<TYPE> key fingerprint is SHA256:<43 base64 characters>.` with nothing before or after.
+/// ssh's fingerprint line in one of its two fixed forms, with nothing before or after:
+/// `<TYPE> key fingerprint is SHA256:<43 base64 characters>.` (OpenSSH 9.x, `"%s key
+/// fingerprint is %s."`) or `<TYPE> key fingerprint is: SHA256:<43 base64 characters>`
+/// (OpenSSH 10.x, `"%s key fingerprint is: %s"`).
 fn fingerprint_line(line: &str) -> Option<(&str, &str)> {
-    let (key_type, rest) = line.split_once(" key fingerprint is ")?;
+    let (key_type, rest) = line.split_once(" key fingerprint is")?;
     let type_ok = !key_type.is_empty()
         && key_type.len() <= KEY_TYPE_MAX
         && key_type
             .bytes()
             .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'-');
-    let fingerprint = rest.strip_suffix('.')?;
+    let fingerprint = match rest.strip_prefix(": ") {
+        Some(fingerprint) => fingerprint,
+        None => rest.strip_prefix(' ')?.strip_suffix('.')?,
+    };
     let body = fingerprint.strip_prefix("SHA256:")?;
     let body_ok = body.len() == SHA256_LEN
         && body
