@@ -873,7 +873,7 @@ fn remote_git_a_discovery_that_times_out_is_looked_for_again() {
 fn remote_git_a_branch_read_that_times_out_is_asked_again() {
     let f = Fixture::new();
     f.commit("a.txt", "1\n", "c1");
-    // HEAD's and ahead/behind's first `symbolic-ref` both fail, whichever runs first.
+    // HEAD's first two `symbolic-ref` runs fail.
     let (mut app, _server, seen, _) = failing_place(&f, "symbolic-ref", 2, GitError::Timeout);
     wait(&mut app, "branch", |a| status_text(a) == "main");
     assert!(seen.load(Ordering::SeqCst) > 2);
@@ -930,15 +930,18 @@ fn remote_git_a_git_that_keeps_timing_out_is_tried_a_bounded_number_of_times() {
     assert_eq!(place_git(&app, id).repo_count(), 0);
     assert_eq!(status_text(&app), "");
 
-    // HEAD and ahead/behind each run `symbolic-ref` first, each tried `tries` times.
-    let (mut app, _server, seen, id) =
-        failing_place(&f, "symbolic-ref", usize::MAX, GitError::Timeout);
-    wait(&mut app, "the last reads", |a| {
-        seen.load(Ordering::SeqCst) >= 2 * tries && place_git(a, id).repo_count() == 1
-    });
-    tick_for(&mut app, Duration::from_millis(500));
-    assert_eq!(seen.load(Ordering::SeqCst), 2 * tries);
-    assert_eq!(status_text(&app), "");
+    // HEAD runs `symbolic-ref` first and ahead/behind `@{upstream}` first (and only those
+    // reads run them), each tried `tries` times. Without HEAD nothing is shown; without
+    // ahead/behind the branch shows alone.
+    for (marker, shown) in [("symbolic-ref", ""), ("@{upstream}", "main")] {
+        let (mut app, _server, seen, id) = failing_place(&f, marker, usize::MAX, GitError::Timeout);
+        wait(&mut app, "the last reads", |a| {
+            seen.load(Ordering::SeqCst) >= tries && place_git(a, id).repo_count() == 1
+        });
+        tick_for(&mut app, Duration::from_millis(500));
+        assert_eq!(seen.load(Ordering::SeqCst), tries, "{marker}");
+        assert_eq!(status_text(&app), shown, "{marker}");
+    }
 
     // The marks and the inline blame of a file that stays shown.
     let p = f.dir.join("a.txt");
