@@ -5881,3 +5881,157 @@ Findings: [minor] flow_form_tests.rs:360 World::with `ff-` folder not always rem
 - (4) No .snap.new in the worktree. PASS.
 Earlier (a)(b)(c) results kept. Logs: qa-artifacts/S2-26c/qc/ (loop.out, full2.log, ff_*.txt).
 QC_PASS
+
+## QC S2-26c2 (Verify)
+Ran on commit 9c08a159 (base 2b24769e), worktree .worktrees/s2-26c2. Diff read in full: crates/vr-ide/src/completion_tests.rs (Fx::new), crates/vr-ide/src/remote_lifecycle_tests.rs (user_controlpath_no_o_exit); both now use tmp_tests::short_dir. The completion_tests.rs:256 mask still matches `/tmp/vrT4`; nothing else depends on the `.tmp` prefix. ssh_form_tests.rs is not in the diff. Artifacts: $TEAM_WS/qa-artifacts/S2-26c2/qc/ (red.log, green.log, snap120.log, snapdef.log, full120.log, tmp_before/after.txt).
+
+Results at a 120-char TMPDIR:
+- Base file versions: user_controlpath_no_o_exit RED (`LocalDir { why: "makes the control socket path too long" }`), completion_tests 10/10 ok (11 run, 1 failed). Files restored with cp + cmp; worktree clean.
+- 9c08a159: user_controlpath_no_o_exit + completion_tests 11 passed, 0 failed.
+- ssh_form_tests::snapshot_validation: ok at 120-char and at default TMPDIR.
+- Full `cargo test -p vr-ide --lib` at 120-char TMPDIR: 2139 passed, 0 failed, 12 ignored.
+- No *.snap.new left. No vrT4*/.tmp* folders left in /tmp.
+- Side note (not caused by this diff): /tmp gained vr-testkit-home-<pid>-N folders (vr-remote testkit.rs:84, unchanged by this task) and a-*/remember-* folders from other tools; they are not from the changed tests.
+
+## Rule check S2-26c2
+| Rule | Result |
+|---|---|
+| BASE-3 | pass: red at 120-char TMPDIR for the right reason ("control socket path too long"), green after |
+| BASE-16 | pass: reuses tmp_tests::short_dir, no second helper |
+| BASE-37 | n-a |
+| GOLDEN | pass: no snapshot changed, no *.snap.new |
+| USER-21 | pass: 0 hits of the private terms in the diff |
+
+## QC S2-26g (Verify)
+Commit 084dad3 (base 2b24769e), worktree .worktrees/s2-26g. Engine: cargo unit tests (terminal bar, dark only; widths 80 and 120 covered by test).
+
+Result: QC_PASS. Tests: `cargo test -p vr-ide --lib -- status_bar git_tests::status_bar welcome remote_file_tests` -> 196 passed, 0 failed.
+Mutation re-run (room >= 2 changed to >= 9999 on a backed-up copy, restored with cp + cmp): 4 of 7 new tests failed with the expected assertion (branch still cut off / no ellipsis). Matches red.log.
+Correctness read: branch never cut (branch full, then short, then shorten root; widths via Span width); fitting root unchanged (first loop returns the old text); one ellipsis (single shorten_left call); CJK counted by display width and never split; width 0..10 and room < 2 fall back to old layout via saturating_sub, no panic. Gap: emoji root and widths 0, 1, 5 not directly tested (CJK test and the 12-column test cover the same code paths); no defect.
+
+## Rule check S2-26g
+| Rule | Result | Evidence |
+|---|---|---|
+| BASE-3 | pass | red.log fails for the right reason; own mutation re-run fails 4 tests |
+| BASE-16 | pass | workspace_line calls the existing shorten_left, no new truncation helper |
+| GOLDEN | pass | diff touches only status_bar.rs; no snapshot changed, no *.snap.new |
+| USER-21 | pass | diff grepped with the Private terms regexes: no match |
+
+## Files read
+| File | Scope |
+|---|---|
+| crates/vr-ide/src/ui/status_bar.rs | whole diff 2b24769e..084dad3 and shorten_left |
+| qa-artifacts/S2-26g/red.log | tail |
+
+## QC S2-26b
+Commit 7e79746 (worktree .worktrees/s2-26b, base 2b24769e). Logs: qa-artifacts/S2-26b/qc/.
+| AC | Status | Evidence |
+|---|---|---|
+| AC-5 (HostKeyChanged mapping) | pass | `cargo test -p vr-ide --lib -- ssh_conn::` 314 passed / 0 failed / 2 ignored (lib.log); link_states_map_to_connection_states ok |
+| AC-9 (tab close keeps connection, disconnect order) | pass | same ssh_conn:: set, lifecycle disconnect-order tests ok |
+### Rule check S2-26b
+| Rule | Result | Evidence |
+|---|---|---|
+| AC-5 | pass | ssh_conn:: set green; the jump verdict yields to the master's own failure (a_jump_refusal_gives_way_to_the_masters_own_failure_on_a_restart ok) |
+| AC-9 | pass | ssh_conn:: set green |
+| SEC-S2-16 | pass | a_restart_meeting_a_jump_hosts_prompt_stops_with_the_jump_flag ok (refuse:, no secret:); the unknown-question test ok (master's own prompt jump:false); flag comes only from Refusal::JumpHost |
+| BASE-3 | pass | M3 (`Refusal::JumpHost => NeedsInput { jump: false }`): 3 FAILED (flow_err an_automatic_reconnect..., lifecycle a_jump_refusal_gives_way..., a_restart_meeting_a_jump_hosts_prompt...; left jump:false); restored with cp + cmp (identical), rerun 48 passed / 0 failed |
+| Contract LoginStop::NeedsInput { jump } | pass | vr-remote `--test reconnect` 26 passed; reconnect_stops_the_cycle_at_once_when_the_master_restart_needs_the_user ok |
+| BASE-54 / BASE-51 | pass | builds in S2-26b target; the project tree only had the backed-up M3 edit, restored (git status: only untracked dist symlink) |
+Commands: ssh_conn:: lib set; vr-remote reconnect; M3 mutation + green rerun (filter ssh_conn::lifecycle ssh_conn::flow_err).
+QC_PASS S2-26b
+
+## GIT-AB
+All checks ran on commit 7dd44c3 (worktree .worktrees/git-ab, tree clean before and after), CARGO_TARGET_DIR and logs in qa-artifacts/GIT-AB/qc/.
+- (1) `cargo test -p vr-git` (c1.log): lib 30, exec 10, place 3, read 14, security 29, worker 9 passed; 0 failed (bench 1 ignored).
+- (2) `cargo test -p vr-ide --lib git` (c2a.log): `68 passed; 0 failed`; `--lib remote_git` (c2b.log): `29 passed; 0 failed`.
+- (3) Red replay (BASE-3): copy repo.rs.orig, re-added the `head()` guard at the top of `ahead_behind`; `cargo test -p vr-git --test exec ahead_behind_runs_two` FAILED at exec.rs:415 (red.log): `on a branch: ["symbolic-ref -q HEAD", "rev-parse --verify -q HEAD^{commit}", "rev-parse --abbrev-ref --symbolic-full-name @{upstream}", "rev-list --left-right --count HEAD...@{upstream} --"]`. Restored with cp, `cmp` ok, `git status` clean.
+- (4) Behaviour 1, git runs per refresh (the test's Recorder exec counts git processes): before (guard present, = base behaviour) ahead/behind = 4 runs; after (7dd44c3) = 2 runs, none `symbolic-ref`; Head + ahead/behind together (a .git change) = exactly 4 runs (asserted `assert_eq!(runs.len(), 4)`, green in c1.log) vs 6 at base. Values after: branch (origin/main, 1, 0); detached, upstream ref missing, no upstream, unborn with upstream -> None; each asked after a real ref/config change in the same Repo, so no stale value.
+- Behaviour 2: `the_parent_repo_label_needs_no_lookup_after_discovery` green (c1.log, exec 10 passed); API `is_parent_repo()` = `start != workdir`, no lookup. Not mutation-replayed (one red allowed).
+- Leftovers: no cargo/test process of mine left; /tmp holds many `.tmp*` folders, not attributable to my runs (shared with other agents), I did not delete them.
+
+## Rule check GIT-AB
+| Rule | Result | Evidence |
+|---|---|---|
+| Behaviour 1 | pass | 4 -> 2 runs for ahead/behind, 6 -> 4 per .git change; values unchanged for the four None cases, red.log |
+| Behaviour 2 | pass | exec.rs the_parent_repo_label_needs_no_lookup_after_discovery green, c1.log |
+| BASE-3 | pass | red.log: new test fails with the reverted guard, restored, cmp ok |
+| BASE-46 | pass | all runs on 7dd44c3 |
+| BASE-50/51/54 | pass | project tree untouched (git status clean), mutation from backup with cmp, builds in qc/target |
+
+## FR-OSSH10
+Commit 897213d (worktree .worktrees/fr-ossh10). Logs: $TEAM_WS/qa-artifacts/FR-OSSH10/qc/{e2e,lib,red}.log
+1. `ssh -V`: OpenSSH_10.2p1 Ubuntu-2ubuntu3.8, OpenSSL 3.5.5
+2. `cargo test -p vr-ide --test ssh_e2e`: 10 passed; 0 failed (real_sshd_unknown_host_key_asks_and_changed_key_blocks ok, sec_s2_28_canary_sweep_add_test_connect_drop_reconnect_disconnect_remove ok, kill_9_of_vr_ide_tui_while_asking_leaves_no_ssh_within_2_s ok, no_snapshot_holds_a_canary ok, forced_panic_with_a_secret_in_the_form_leaks_no_canary ok)
+3. `cargo test -p vr-ide --lib ssh_conn::`: 312 passed; 0 failed; 2 ignored
+4. Red replay: askpass.rs replaced by HEAD~1 version -> the_openssh_10_host_key_question_is_recognized FAILED, the_openssh_10_fingerprint_line_is_exact FAILED (0 passed; 2 failed, exit 101). Restored with cp, `cmp` identical, git status clean (only untracked dist).
+5. Leftovers: no sshd processes; only ssh-agent processes (not from e2e, no ssh/sshd children).
+
+## Rule check FR-OSSH10
+| Rule | Result | Evidence |
+|---|---|---|
+| AC-4 unknown host key dialog | PASS | real_sshd_unknown_host_key_asks_and_changed_key_blocks, OpenSSH 10.2p1 |
+| AC-5 changed key blocks | PASS | same test |
+| AC-3 saved password after restart | PASS | ssh_e2e 10/0 |
+| SEC-S2-16 canary sweep | PASS | sec_s2_28 canary sweep + no_snapshot_holds_a_canary + forced_panic ok |
+| BASE-3 red evidence | PASS | 2 tests fail on old askpass.rs, pass on 897213d |
+| BASE-46 evidence on 897213d | PASS | outputs above |
+| BASE-50/51/54 | PASS | mutation on copy-backed file, cmp restored; builds in qc/target |
+
+## S2-26f
+Commit 64a237f (worktree .worktrees/s2-26f). Mode Verify; engine: cargo tests through run-heavy.sh.
+
+Code review (files read: all 8 of the diff): no findings. ControlPathTooLong { dir } is typed (error.rs:160-166, Debug arm :361); control.rs:176-181 keeps the length check and SOCKET_PATH_MAX, only the error changed; supervisor.rs:376 puts it in the Fail branch (not Retry); connect.rs error_text has the arm. Readers of ConnectError: the only exhaustive matches are supervisor::judge and connect::error_text (both handle it); fetch.rs error_kind has a `_` arm unrelated to this case; no match arm on LocalDir caught this case elsewhere (grep LocalDir: error.rs, control.rs, supervisor, connect, tests only). No text matching on "too long". Other LocalDir uses remain, so no key retired.
+vi text: "thư mục trạng thái {dir} làm đường dẫn socket điều khiển ssh quá dài: hãy đặt XDG_RUNTIME_DIR hoặc dùng thư mục trạng thái ngắn hơn" - natural, same tone as neighbours (err_local_dir, err_noexec).
+
+Checks
+1. cargo test -p vr-remote: lib 107 passed; install 30 passed; e2e_drop 9, e2e_install 9, e2e_sshd 1, fetch 21, fs_conformance 57, git 20, master 37, pty 22, reconnect 26, search 18, session 50, testkit 6; 0 failed.
+2. cargo test -p vr-ide --lib -- remote_connect i18n: `remote_connect_control_path_too_long_names_the_remedy ... ok`; 47 passed, 0 failed (includes the catalog test with the new variant and the en/vi key parity tests).
+3. Red replay: connect.rs copied to qc/connect.rs.orig, new arm pointed at "rconnect.err_cancelled": test FAILED at remote_connect_tests.rs:607 with text `cancelled`; restored with cp, cmp identical, git status shows only the pre-existing untracked dist link.
+4. Real refusal: install.rs `install_ssh_control_folder_checks` (passes) feeds a long state folder to ControlMaster::plan (with and without XDG runtime dir) and gets ControlPathTooLong. Rendered text is asserted by the new test for both languages (contains XDG_RUNTIME_DIR and the dir, no leftover `{`, en != vi). Text users see for dir=/s/state:
+   en: the state folder /s/state makes the ssh control socket path too long: set XDG_RUNTIME_DIR or use a shorter state folder
+   vi: thư mục trạng thái /s/state làm đường dẫn socket điều khiển ssh quá dài: hãy đặt XDG_RUNTIME_DIR hoặc dùng thư mục trạng thái ngắn hơn
+   (rendered by substituting {dir} in the toml; the test proves the substitution works.)
+
+## Rule check S2-26f
+| Rule | Status | Evidence |
+|---|---|---|
+| Goal TMPDIR-1 | pass | checks 3-4; refusal check/limit unchanged (control.rs:176-181) |
+| BASE-1 | pass | 8 files, every line on the goal |
+| BASE-3 | pass | red replay failed with `cancelled`, green after restore |
+| BASE-6 | pass | doc comment states what, no history |
+| BASE-16 | pass | Reuse table in notes; extends error_text and plan |
+| BASE-47 | pass | judge + error_text handle it; no LocalDir arm covers this case |
+| BASE-56 | pass | one variant, one key pair, one arm |
+| USER-13 | pass | typed variant |
+| USER-21 | pass | only /s/state, /s placeholders |
+| USER-22 | n-a | no key retired |
+| vi tone | pass | reads naturally |
+
+## S2-26e
+Commit d33c132 (task 10f7ef0 merged with the integration branch); QC, worktree .worktrees/s2-26e; logs in qa-artifacts/S2-26e/qc/.
+- ssh_e2e: `test result: ok. 10 passed; 0 failed` (16.26s); sampler_follows_an_exec_from_master_to_askpass passed first run, no rerun needed.
+- vr-remote --test e2e_sshd: 1 passed (e2e_sshd_master_install_kill_of_the_master_and_a_second_master, on the shared common::RealSshd); vr-remote --lib: 107 passed, 0 failed.
+- vr-ide --lib -- i18n terminal remote_lifecycle quit: 304 passed, 0 failed (the i18n completeness tests pass with the 10 rleave.* keys gone; grep of rleave.* in crates shows only keys still defined: failed_retry, not_same_*, disconnect, keep_open, not_remote, retrying, retry_*).
+- Text comparison vs base 64a237f (git diff): en.toml/vi.toml only drop the unused keys rleave.close, unsaved_*, remote_terminal*, local_terminal*, close_title, close_ask, discard_note; no kept text changed. running_message now = running_parts(app, true).join(" "), same parts and order as before. quit_work_text now uses running_parts(app, false): same local terminals (terminal.quit_one/many), cleanup_running, remote excluded; identical to the removed inline code. ask_leave(Place) path unchanged (ask_disconnect_place); only the unreachable Leave::Quit branch with its dead texts was removed.
+- Leftovers: no sshd processes, no ssh /tmp folders after the runs.
+
+## Rule check S2-26e
+| Rule | Result | Evidence |
+|---|---|---|
+| Behaviour unchanged (quit/close-place/running texts en+vi) | pass | diff and helper reading above; lib tests terminal 220/quit 31 class green |
+| e2e sshd fixture merge keeps tests green | pass | ssh_e2e 10/0, e2e_sshd 1/0 |
+| BASE-20 runtime (i18n, no missing key) | pass | i18n + remote_lifecycle + quit lib tests 304/0 |
+| BASE-46 | pass | all runs on d33c132 |
+
+## FR-OSSH10b round 2 (commit e95dc32) — QC_PASS
+Runs (CARGO_TARGET_DIR qa-artifacts/FR-OSSH10b/target, logs in qc1/r2_*.log), HEAD e95dc32, OpenSSH 10.2p1:
+| Check | Result |
+|---|---|
+| vr-ide --test ssh_e2e | 12 passed (incl. real_sshd_sshfp_mismatch_is_refused_without_a_dialog, real_sshd_unknown_host_key_asks_and_changed_key_blocks, ..._with_verify_host_key_dns) |
+| vr-ide --lib | 2158 passed, 0 failed; no .snap.new in tree (s10_notices, s1i 160x48 included) |
+| vr-remote --lib | 108 passed |
+| vr-remote --test master | 39 passed (master_sshfp_mismatch_is_read_from_ssh_s_own_lines incl. combined case) |
+| Red replay (BASE-3/51) | mutation 1 (any SSHFP-or-changed -> DnsMismatch): red at master.rs:1228 (left HostKeyDnsMismatch, right HostKeyChanged); mutation 2 (old order, SSHFP checked first): red at master.rs:1244, the combined case (left HostKeyDnsMismatch, right HostKeyChanged); file restored, cmp identical |
+| USER-21 | git grep -i -f private terms over diff files: no hits |
+Round-1 30-run loop dropped by coordinator.
