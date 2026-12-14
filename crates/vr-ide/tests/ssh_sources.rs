@@ -688,12 +688,7 @@ fn names_ident(code: &str, word: &str) -> bool {
 /// argument, so the path moves into the endpoint and no other use of it compiles
 /// ([`ssh_sources_find_ssh_feeds_only_the_endpoints`]).
 const FIND_SSH: &[Allowed] = &[
-    (
-        "crates/vr-remote/src/ssh/argv.rs",
-        "pub fn find_ssh(",
-        1,
-        "the definition",
-    ),
+    (ENDPOINT_FILE, "pub fn find_ssh(", 1, "the definition"),
     (
         "crates/vr-ide/src/ssh_conn/attempt.rs",
         "find_ssh",
@@ -713,31 +708,31 @@ const FIND_SSH: &[Allowed] = &[
 /// field is private), so each caller is listed with where its program comes from.
 const ENDPOINTS: &[Allowed] = &[
     (
-        "crates/vr-remote/src/ssh/argv.rs",
+        ENDPOINT_FILE,
         "pub struct SshEndpoint {",
         1,
         "the declaration",
     ),
     (
-        "crates/vr-remote/src/ssh/argv.rs",
+        ENDPOINT_FILE,
         "impl SshEndpoint {",
         1,
         "its methods (the reads of `self.ssh` are held by PATH_READS)",
     ),
     (
-        "crates/vr-remote/src/ssh/argv.rs",
+        ENDPOINT_FILE,
         "impl fmt::Debug for SshEndpoint {",
         1,
         "Debug without the ssh path",
     ),
     (
-        "crates/vr-remote/src/ssh/argv.rs",
+        ENDPOINT_FILE,
         ") -> Self {",
         1,
         "SshEndpoint::new's signature",
     ),
     (
-        "crates/vr-remote/src/ssh/argv.rs",
+        ENDPOINT_FILE,
         "Self {",
         1,
         "SshEndpoint::new: the one literal, `ssh` as given",
@@ -757,7 +752,7 @@ const ENDPOINTS: &[Allowed] = &[
 ];
 
 /// `code` builds an `SshEndpoint` or names one other than as a type: `SshEndpoint` followed by
-/// ` {` (a literal, a pattern, a declaration or an impl), `::` (`new` or another associated
+/// ` {` (a literal, a pattern, a declaration or an impl), `<SshEndpoint>::`, `for SshEndpoint` (any impl of a trait for it), `::` (`new` or another associated
 /// item, also as a function value) or ` as ` (a rename), or after `=` (a type alias); in the
 /// endpoint's own file also `Self {` and `Self::`.
 fn endpoint_builds(file: &str, code: &str) -> bool {
@@ -767,6 +762,8 @@ fn endpoint_builds(file: &str, code: &str) -> bool {
         !before.ends_with(ident)
             && !rest.starts_with(ident)
             && (rest.trim_start().starts_with('{')
+                || (before.trim_end().ends_with('<') && rest.starts_with(">::"))
+                || before.trim_end().ends_with(" for")
                 || rest.starts_with("::")
                 || rest.starts_with(" as ")
                 || before.trim_end().ends_with('='))
@@ -831,6 +828,9 @@ fn ssh_sources_endpoint_build_forms() {
         (other, "    let SshEndpoint { target, .. } = ep;"),
         (other, "use vr_remote::ssh::argv::SshEndpoint as Ep;"),
         (other, "type Ep = SshEndpoint;"),
+        (other, "    let ep = <SshEndpoint>::new(p, t, e, r, c);"),
+        (other, "impl<T: AsRef<Path>> From<T> for SshEndpoint {"),
+        (other, "impl<T> From<T> for SshEndpoint"),
         (ENDPOINT_FILE, "        Self {"),
         (ENDPOINT_FILE, "        Self::new(p, t, e, r, c)"),
     ] {
@@ -841,6 +841,8 @@ fn ssh_sources_endpoint_build_forms() {
         "    ep: &SshEndpoint,",
         "pub fn new(ep: SshEndpoint, cm: ControlMaster) -> SshConnector {",
         "    pub ep: SshEndpoint,",
+        "    let v: Vec<Option<SshEndpoint>> = Vec::new();",
+        "    let k = Box<dyn Fn() -> SshEndpoint>;",
         "    let x = MySshEndpoint { a };",
         "        Self { a }",
     ] {
@@ -850,6 +852,61 @@ fn ssh_sources_endpoint_build_forms() {
 
 /// The one file that can see the private `SshEndpoint::ssh` field (it declares no child module).
 const ENDPOINT_FILE: &str = "crates/vr-remote/src/ssh/argv.rs";
+
+/// Macros [`ENDPOINT_FILE`] may call: none of them can expand to a read of `.ssh` written elsewhere.
+const ENDPOINT_MACROS: &[&str] = &[
+    "vec",
+    "format",
+    "write",
+    "writeln",
+    "matches",
+    "assert",
+    "assert_eq",
+    "debug_assert",
+    "panic",
+    "unreachable",
+];
+
+/// The macro calls in `code` that are not on [`ENDPOINT_MACROS`] (`include!` is never on it).
+fn endpoint_file_macros(code: &str) -> Vec<String> {
+    let ident = |c: char| c.is_alphanumeric() || c == '_';
+    let mut out = Vec::new();
+    for (at, _) in code.match_indices('!') {
+        let rest = code[at + 1..].trim_start();
+        if !rest.starts_with(['(', '[', '{']) {
+            continue;
+        }
+        let name: String = (code[..at].chars().rev())
+            .take_while(|c| ident(*c))
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        if !name.is_empty() && !ENDPOINT_MACROS.contains(&name.as_str()) {
+            out.push(name);
+        }
+    }
+    out
+}
+
+/// The macro calls [`endpoint_file_macros`] flags and the text it leaves.
+#[test]
+fn ssh_sources_endpoint_file_macro_forms() {
+    for (code, want) in [
+        ("    let v = vec![1];", 0),
+        ("    let s = std::format!(\"{a}\");", 0),
+        ("    if a != b {}", 0),
+        ("    macro_rules! rd { ($e:expr) => { $e.ssh }; }", 0),
+        ("    let p = rd!(ep);", 1),
+        ("    let p = rd![ep];", 1),
+        ("    rd! { ep }", 1),
+        ("    let p = crate::rd!(ep);", 1),
+        ("include!(\"read.rs\");", 1),
+        ("    let n = vec![include!(\"x\")];", 1),
+    ] {
+        assert_eq!(endpoint_file_macros(code).len(), want, "{code}");
+    }
+}
 
 /// How many times `code` reads a field named `ssh`: `.ssh` after a receiver (a name, `)`, `]`,
 /// `?`, `}`, or a chain broken before `.ssh`). `.ssh(` is a method call, and `".ssh"` /
@@ -918,6 +975,14 @@ fn ssh_sources_every_endpoint_path_read_is_listed() {
                 l.file,
                 l.no,
                 l.code.trim()
+            ));
+        }
+    }
+    for l in &own {
+        for m in endpoint_file_macros(&l.code) {
+            wrong.push(format!(
+                "{}:{}: macro call `{m}!` can expand to a read of the ssh field",
+                l.file, l.no
             ));
         }
     }
