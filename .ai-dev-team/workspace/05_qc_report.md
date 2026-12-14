@@ -6182,3 +6182,90 @@ Artifacts: $TEAM_WS/qa-artifacts/P5-A/qc-r1/ (load*.log, red.log, ssh.log, rel.l
 | BASE-3 | pass | red replay on on_keyring guard; developer's red logs for others |
 | BASE-51 | pass | copy in qc-r1/registry.rs.orig, cmp equal |
 | USER-21 | pass | grep above |
+
+## QC FR-DISC Verify (db9b81a3)
+
+Code review (whole diff 400e0239..db9b81a3 read: explorer_menu.rs, actions.rs, flow_tab_tests.rs, explorer_tests.rs, 4 snapshots, docs/remote.md)
+- MEDIUM actions.rs:302 / flow_tab_tests.rs: the `place` -> `registry::kept_place` change has no test that needs it. Red replay (revert to `v.live.as_ref().map(|l| l.place)`): both new tests stay green. The one case it adds (Failed row after a retry whose connect did not come up: place kept via `refill`, no live link) is untested, so "Disconnect on that row" is unproven. Needs a test: retry that fails leaving a refill place, menu offers Disconnect, Disconnect ends the place.
+- Readers of the row `place` checked OK: explorer.rs:1028 (section filtered by `s.live`, so a non-live kept place is not listed or owned; tree listing unchanged), menu (`is_some()` only on Failed), Disconnect dispatch (`place_of` = same `kept_place`, so menu and action agree; no enabled-but-no-op item), S7 facts via `place_of` unchanged. Busy rows with a refill place get Some but the menu adds Disconnect only for Failed. Idle after Disconnect: None.
+- No second disconnect path (dispatches SshAction::Disconnect -> actions::disconnect -> S7 dialog -> lifecycle::disconnect). Code decides item visibility (USER-13). Added lines contain no names of other projects/hosts/keys (host.example, web-prod neutral).
+- Low: ui-spec row 1b lists "too old" as kept-failed; the menu gates on place only (consistent with the state-independent rule); no defect.
+
+Commands
+- `cargo test -p vr-ide --lib -- ssh_conn explorer ssh_snapshots remote_lifecycle`: 575 passed, 0 failed, 2 ignored (qc/green.log).
+- Red 1 (item condition made `if false && ...`): s1_h_row_menus FAILED (explorer_tests.rs:3874) and the flow test FAILED (flow_tab_tests.rs:1029); restored, cmp ok (qc/red1.log).
+- Red 2 (actions.rs place reverted): both tests PASS, so not red (qc/red2.log); restored, cmp ok. git status clean except untracked `dist` (not mine).
+- Snapshots en+vi, 80x24 and 160x48 read correctly: Retry, Disconnect, New Terminal, Edit, Details, Remove; labels fit (vi box widens). Dimming of New Terminal is not visible in text snapshots; the flow/explorer tests assert Disconnect enabled.
+
+## Rule check
+| Rule | Status | Evidence |
+|---|---|---|
+| AC-9 | pass | flow test: tabs closed, place gone, row Idle (green) |
+| AC-10 | pass | Retry item 1; Disconnect only on Failed with kept place, absent after Idle (test) |
+| BASE-3 | partial | red 1 real red for the menu item; red 2 (actions.rs change) not covered by any test |
+| BASE-16 | pass | existing Disconnect action and S7 path |
+| USER-13 | pass | code gates the item |
+| USER-21 | pass | grep of added lines clean |
+| UI spec row 1b | pass | order and snapshots match |
+
+QC_FAIL: BASE-3 gap, the `place` -> `kept_place` change is not covered. Add a test for a Failed row that keeps a place without a live link (refill place); behaviour itself reviewed as correct.
+
+## QC FR-HELD (0be01a47)
+Commands (run-heavy, target qa-artifacts/FR-HELD/target; logs in qa-artifacts/FR-HELD/qc/):
+- 4 new tests 3x under 8 `yes` (own pids, all stopped): load1-3.log each `4 passed; 0 failed` (1.7-1.9s), no flake.
+- `--lib ssh_conn`: 356 passed / 0 failed / 2 ignored. `--lib -- remote_lifecycle places session remote::`: 121/0. `--test ssh_e2e`: 15/0.
+- Red replay: registry.rs copied to qc/registry.rs.orig, live-binding check in pump_storing forced to `true`; `a_late_held_secret_of_another_binding_never_reaches_the_reconnects` FAILED (`bound to another entry left: Some("typed") right: None`, red.log). cp back, `cmp` equal.
+- USER-21: added lines name only host.example, moved.example; no key files/accounts/other names.
+- Diff read (registry.rs, lifecycle.rs): copy only on exact binding match with LiveConn.entry; Disconnect drop_held; take_owned empties cell. Note: untracked `dist` in the worktree (not part of the diff).
+Findings: none.
+
+| Rule | Status | Evidence |
+|---|---|---|
+| SEC-S2-9 | pass | binding check in pump_storing; red replay red, restored green |
+| SEC-S2-10 | pass | Remove case of the 5-case test green (view + cell empty) |
+| AC-11 | pass | an_edit_while_the_keyring_write_runs test green 3x under load |
+| D-SSH2-88 rev / 89 | pass | late-refusal test + drop test (AuthFailed, Edit, Disconnect, Remove) green |
+| BASE-3 | pass | developer mut*.log + own replay red |
+| BASE-51 | pass | cp copy, cmp equal |
+| USER-21 | pass | grep of added lines |
+
+QC_PASS
+
+## QC FR-DISC round 1 re-check (691b23f5)
+
+- Diff db9b81a3..691b23f5 read: actions.rs `show_section` made pub(super) (no behaviour change); new test `a_failed_retry_place_without_a_link_offers_disconnect_in_the_row_menu` in lifecycle_tests.rs.
+- Test coverage of the named case: login-stop, retry fails, asserts the place is kept, `live.is_none()` (refill place, no link), refreshes the row view via show_section, asserts menu item 2 is an enabled Disconnect, runs Disconnect, asserts the place is gone (no orphan) and wait_closed. Covers the case.
+- Red replay (actions.rs reverted to `v.live.as_ref().map(|l| l.place)`): the new test FAILED at lifecycle_tests.rs:1886 (item 2 not Disconnect) (qc/red3.log). Restored by cp, cmp ok; git status shows only untracked `dist`.
+- Green: new test + `ssh_conn explorer ssh_snapshots remote_lifecycle`: 576 passed, 0 failed, 2 ignored (qc/green2.log).
+
+## Rule check
+| Rule | Status | Evidence |
+|---|---|---|
+| BASE-3 | pass | red 1 (menu item) and red 3 (kept_place change) both red, green restored |
+| AC-9 | pass | new test: kept place ended, no orphan |
+| AC-10 | pass | Disconnect item 2 only on kept Failed rows |
+| BASE-16 | pass | existing SshAction::Disconnect path |
+| USER-13 | pass | unchanged |
+| USER-21 | pass | no new names beyond neutral test constants |
+
+QC_PASS
+
+## QC FR-HELD round 1 (d7336c25)
+- 3 round-1 tests x3 under 8 `yes` (stopped by pid): r1-load1-3.log each `3 passed; 0 failed`.
+- `--lib ssh_conn`: 359 passed / 0 failed / 2 ignored. Related filter: 121/0. e2e not rerun (change only in registry/lifecycle/tests).
+- Red replay: `st.hold &&` removed in pump_storing; Disconnect test FAILED (`dropped by the Disconnect`, r1-red.log); cp back, `cmp` equal, worktree diff clean.
+- Diff read: `Storing.hold` set false by drop_held, gates hold and copy; `take_live` empties the cell and is used by take_owned and retry.
+- USER-21: no new host or name in added lines.
+Findings: none.
+
+| Rule | Status | Evidence |
+|---|---|---|
+| SEC-S2-9 | pass | binding checks kept; round-0 replay stands |
+| SEC-S2-10 | pass | Remove-with-view-kept test green, nothing held after late refusal |
+| AC-11 | pass | Edit test green; drop_held clears hold |
+| D-SSH2-88 rev / 89 | pass | Disconnect/Remove while write pending hold nothing; retry empties old cell |
+| BASE-3 | pass | own red replay red |
+| BASE-51 | pass | cp copy, cmp equal |
+| USER-21 | pass | grep clean |
+
+QC_PASS

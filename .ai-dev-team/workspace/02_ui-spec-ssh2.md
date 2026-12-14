@@ -184,6 +184,7 @@ Menu of a connection row (fixed order; disabled items dimmed and skipped, as the
 | Item | en | Enabled when |
 |---|---|---|
 | 1 | `Connect` (not connected, host key unknown / changed, mismatch, invalid entry, too old, needs input) / `Retry` (offline, auth failed, keyring locked, other window, unreachable, Details-class errors) / `Stop Connecting` (busy) / `Disconnect` (connected) | always; `Connect` dimmed for an invalid entry |
+| 1b | `Disconnect` | a failed row that keeps its place and tabs (offline gave up, server not supported, too old); not shown elsewhere |
 | 2 | `New Terminal` | connected |
 | 3 | `Edit…` | always |
 | 4 | `Details…` | shown only in an error state |
