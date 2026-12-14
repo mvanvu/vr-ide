@@ -785,7 +785,7 @@ fn user_controlpath_no_o_exit() {
     for owned in [false, true] {
         let (app, fx) = window(&[]);
         let mut app = TiedApp(app);
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::tmp_tests::short_dir(".tmp");
         let state = tmp.path().canonicalize().unwrap();
         let log = state.join("ssh.log");
         let shim = state.join("ssh");
