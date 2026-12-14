@@ -910,9 +910,10 @@ impl Master {
     pub fn stderr_tail(&self) -> Vec<u8> {
         let mut out = self.proc.stderr_tail();
         let own = self.own.read();
-        // Details keeps only its first DETAILS_MAX bytes: stderr gives way so that ssh's own
+        // Details keeps only its first DETAILS_MAX bytes, measured after sanitizing, which grows a
+        // raw byte up to 4x (a C1 character becomes `<U+XXXX>`): stderr gives way so that ssh's own
         // lines, which come last, always fit.
-        let room = crate::error::DETAILS_MAX.saturating_sub(own.len() + 1);
+        let room = crate::error::DETAILS_MAX.saturating_sub(own.len() + 1) / 4;
         if out.len() > room {
             out.drain(..out.len() - room);
         }

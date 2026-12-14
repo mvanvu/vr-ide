@@ -1928,3 +1928,24 @@ fn master_big_jump_banner_leaves_ssh_s_own_lines_in_details() {
     assert!(raw.len() <= vr_remote::error::DETAILS_MAX);
     m.end(&ep, &cm);
 }
+
+/// A jump banner whose bytes grow when sanitized (a control byte to `^X`, a C1 or BIDI
+/// character to `<U+XXXX>`) still leaves ssh's own lines in the Details text.
+#[test]
+fn master_expanding_jump_banner_leaves_ssh_s_own_lines_in_details() {
+    for unit in ["\u{1}", "\u{85}", "\u{202e}"] {
+        let r = Rig::new();
+        let (ep, cm) = (r.ep(), r.cm());
+        r.mode("hostkey-new");
+        r.set("jump-banner", &format!("{}\r\n", unit.repeat(8192)));
+        let (m, up) = r.start(MasterAuth::Password);
+        assert_eq!(up, Err(MasterExit::HostKeyFailed));
+        let shown = vr_remote::error::details(&m.stderr_tail());
+        assert!(
+            shown.contains("Host key verification failed."),
+            "ssh's own line is in Details after {unit:?}: {} bytes",
+            shown.len()
+        );
+        m.end(&ep, &cm);
+    }
+}
