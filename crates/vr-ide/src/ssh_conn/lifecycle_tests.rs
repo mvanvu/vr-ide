@@ -1494,3 +1494,370 @@ fn the_first_pass_sweeps_only_folders_of_windows_that_are_gone_and_leaves_pendin
     let list = Store::new(&w.rig.state).load().unwrap();
     assert!(list.pending_delete.is_empty());
 }
+
+// ---- saved-entry copies: Edit, retry, held and stored secrets ----
+
+/// A window whose one connection (`auth`) is saved in its store file, as the form saves it.
+fn saved(auth: AuthKind) -> (World, SavedConnection) {
+    let mut w = World::new(Vec::new());
+    let draft = crate::ssh_conn::store::Draft::of(&entry_of(7, auth));
+    let store = Store::new(&w.rig.state);
+    let conn = store.save(None, &draft, w.rig.install.path()).unwrap().conn;
+    *w.rig.lock_of.lock().unwrap() = Some(conn.id);
+    w.app.ssh.registry.set_entries(vec![conn.clone()]);
+    (w, conn)
+}
+
+/// Saves `conn` over its entry in the store file (an Edit in this window or in another).
+fn save_edit(w: &World, conn: &SavedConnection) -> SavedConnection {
+    let draft = crate::ssh_conn::store::Draft::of(conn);
+    let store = Store::new(&w.rig.state);
+    store
+        .save(Some(conn.id), &draft, w.rig.install.path())
+        .unwrap()
+        .conn
+}
+
+/// Stores `text` as the password of `conn`, bound to `conn` as it is.
+fn store_password(w: &World, conn: &SavedConnection, text: &str) {
+    let stored = StoredSecret {
+        binding: super::super::secret_store::binding(conn, SecretKind::Password),
+        secret: Secret::new(text.as_bytes().to_vec()),
+    };
+    w.store
+        .set(&conn.id, SecretKind::Password, &stored)
+        .unwrap();
+}
+
+/// The connection's link drops and its master restart stops for a rejected password.
+fn login_stop(w: &mut World) {
+    let p = PromptClass::Password;
+    w.rig.prompts.lock().unwrap().push_back(p);
+    w.put_secret(SecretKind::Password, "pw");
+    let refused = FailReason::Login(LoginStop::AuthFailed);
+    w.rig.outcomes.lock().unwrap().push_back(Err(refused));
+    for h in w.rig.handles.lock().unwrap().iter() {
+        h.kill();
+    }
+    w.until("the stop shows", |w| {
+        matches!(w.state(A), Some(ConnState::Failed { .. }))
+    });
+}
+
+/// The places of the window that are connection `id`'s.
+fn places_of(w: &World, id: ConnId) -> Vec<PlaceId> {
+    let places = &w.app.places;
+    (places.ids().into_iter())
+        .filter(|p| places.ssh(*p).is_some_and(|s| s.conn == Some(id)))
+        .collect()
+}
+
+/// A question of the running connect attempt of `id`, answered into the log as `tag`.
+fn ask_connect(w: &World, class: PromptClass, tag: &str) {
+    let attempt = (w.rig.registered.lock().unwrap().last()).map_or(0, |r| r.1);
+    let inbox = w.rig.inbox.lock().unwrap().clone().expect("a server");
+    inbox.lock().unwrap().push(Question {
+        attempt,
+        class,
+        reply: Box::new(FakeReply {
+            log: w.rig.log.clone(),
+            tag: tag.into(),
+        }),
+    });
+}
+
+/// SEC-S2-9: a restart whose entry copy is older than the saved entry (an Edit while the
+/// connection is up) neither gives nor deletes the secret bound to the saved entry.
+#[test]
+fn a_restart_neither_gives_nor_deletes_a_secret_bound_to_the_entry_saved_since() {
+    let (mut w, conn) = saved(AuthKind::Password);
+    let id = conn.id;
+    w.up(id);
+    let mut edited = conn.clone();
+    edited.port = 2200;
+    let edited = save_edit(&w, &edited);
+    w.app.ssh.registry.set_entries(vec![edited.clone()]);
+    store_password(&w, &edited, "new");
+    w.rig
+        .prompts
+        .lock()
+        .unwrap()
+        .push_back(PromptClass::Password);
+    let ssh = FailReason::Login(LoginStop::AuthFailed);
+    w.rig.outcomes.lock().unwrap().push_back(Err(ssh));
+    assert_eq!(
+        restart(&w.rig, &Stop::default()),
+        Err(FailReason::Login(LoginStop::NeedsInput { jump: false }))
+    );
+    let log = lines(&w.rig.log);
+    assert!(!log.iter().any(|l| l.starts_with("secret:")), "{log:?}");
+    assert!(
+        w.store.holds(&id, SecretKind::Password),
+        "the secret of the saved entry is kept"
+    );
+    disconnect(&mut w.app, id);
+    crate::remote::wait_closed(&mut w.app);
+}
+
+/// SEC-S2-9: a connect that meets a secret bound to the entry another window saved since (not
+/// read here yet) gives it to nobody, keeps it and asks nobody.
+#[test]
+fn a_connect_keeps_a_secret_bound_to_an_entry_saved_by_another_window() {
+    let (mut w, conn) = saved(AuthKind::Password);
+    let id = conn.id;
+    let mut edited = conn.clone();
+    edited.port = 2200;
+    let edited = save_edit(&w, &edited);
+    store_password(&w, &edited, "new");
+    w.rig.hold_login.store(true, Ordering::SeqCst);
+    registry::connect(&mut w.app, id, Started::User);
+    w.until("registered", |w| {
+        !w.rig.registered.lock().unwrap().is_empty()
+    });
+    ask_connect(&w, PromptClass::Password, "c");
+    w.until("refused", |w| {
+        lines(&w.rig.log).contains(&"refuse:c".into())
+    });
+    let log = lines(&w.rig.log);
+    assert!(!log.iter().any(|l| l.starts_with("secret:")), "{log:?}");
+    assert!(w.store.holds(&id, SecretKind::Password), "kept");
+    let asked = |e: &ConnEvent| matches!(e, ConnEvent::AskSecret { .. });
+    assert!(!w.events.iter().any(asked));
+    registry::stop(&mut w.app, id);
+    w.until("stopped", |w| !registry::list(&w.app)[0].busy());
+}
+
+/// D-SSH2-5: the held secret a reconnect sent and ssh rejected is dropped; the user's Retry
+/// asks instead of sending it again.
+#[test]
+fn a_held_secret_rejected_on_a_reconnect_is_dropped_and_never_sent_again() {
+    let mut w = World::one(AuthKind::Password);
+    w.app
+        .ssh
+        .registry
+        .get_mut(&A)
+        .unwrap()
+        .hold(SecretKind::Password, Secret::new(b"held".to_vec()));
+    w.up(A);
+    w.rig
+        .prompts
+        .lock()
+        .unwrap()
+        .push_back(PromptClass::Password);
+    let refused = FailReason::Login(LoginStop::AuthFailed);
+    w.rig.outcomes.lock().unwrap().push_back(Err(refused));
+    for h in w.rig.handles.lock().unwrap().iter() {
+        h.kill();
+    }
+    w.until("the stop shows", |w| {
+        matches!(w.state(A), Some(ConnState::Failed { .. }))
+    });
+    assert!(lines(&w.rig.log).contains(&"secret:101:held".to_string()));
+    assert!(!registry::list(&w.app)[0].holds_secret(), "dropped");
+
+    w.rig.hold_login.store(true, Ordering::SeqCst);
+    let before = w.rig.registered.lock().unwrap().len();
+    registry::retry(&mut w.app, A);
+    w.until("registered", |w| {
+        w.rig.registered.lock().unwrap().len() > before
+    });
+    ask_connect(&w, PromptClass::Password, "u");
+    let asked = |e: &ConnEvent| matches!(e, ConnEvent::AskSecret { .. });
+    w.until("asked", |w| w.events.iter().any(asked));
+    assert!(!lines(&w.rig.log).contains(&"secret:u:held".to_string()));
+    registry::stop(&mut w.app, A);
+    w.until("stopped", |w| !registry::list(&w.app)[0].busy());
+    disconnect(&mut w.app, A);
+    crate::remote::wait_closed(&mut w.app);
+}
+
+/// D-SSH2-5: an Edit of a binding field drops the held secret for the connection's restarts too.
+#[test]
+fn an_edit_of_a_binding_field_drops_the_held_secret_from_the_restarts() {
+    let mut w = World::one(AuthKind::Password);
+    w.app
+        .ssh
+        .registry
+        .get_mut(&A)
+        .unwrap()
+        .hold(SecretKind::Password, Secret::new(b"held".to_vec()));
+    w.up(A);
+    let mut edited = entry_of(7, AuthKind::Password);
+    edited.port = 2200;
+    w.app.ssh.registry.set_entries(vec![edited]);
+    w.rig
+        .prompts
+        .lock()
+        .unwrap()
+        .push_back(PromptClass::Password);
+    let ssh = FailReason::Login(LoginStop::AuthFailed);
+    w.rig.outcomes.lock().unwrap().push_back(Err(ssh));
+    assert_eq!(
+        restart(&w.rig, &Stop::default()),
+        Err(FailReason::Login(LoginStop::NeedsInput { jump: false }))
+    );
+    let log = lines(&w.rig.log);
+    assert!(!log.iter().any(|l| l.starts_with("secret:")), "{log:?}");
+    disconnect(&mut w.app, A);
+    crate::remote::wait_closed(&mut w.app);
+}
+
+/// Spec edge case "editing a connection while it is connected (apply on next connect)": the
+/// user's Connect after a login stop on a connection whose host was edited reaches the new
+/// host, and the connection keeps one place (the old host's leaves).
+#[test]
+fn a_retry_after_a_login_stop_with_an_edited_host_connects_there_in_one_place() {
+    let mut w = World::one(AuthKind::Password);
+    let old = w.up(A);
+    login_stop(&mut w);
+    let mut moved = entry_of(7, AuthKind::Password);
+    moved.host = "moved.example".into();
+    w.app.ssh.registry.set_entries(vec![moved]);
+    w.rig.new_helper();
+    registry::retry(&mut w.app, A);
+    w.until("connected", |w| {
+        matches!(w.state(A), Some(ConnState::Connected { .. }))
+    });
+    let Some(ConnState::Connected { place }) = w.state(A) else {
+        unreachable!()
+    };
+    assert!(w.app.places.ssh(old).is_none(), "the old host's place left");
+    assert_eq!(places_of(&w, A), vec![place], "one place");
+    let target = w.app.places.ssh(place).unwrap().target.clone();
+    assert!(target.contains("moved.example"), "{target}");
+    disconnect(&mut w.app, A);
+    crate::remote::wait_closed(&mut w.app);
+}
+
+/// A reconnect connector whose every launch ends with the error `err` makes.
+struct LaunchFails(fn() -> ConnectError);
+
+impl Connector for LaunchFails {
+    fn master_alive(&mut self) -> bool {
+        true
+    }
+
+    fn launch(&mut self, _: bool, _: &Stop) -> Launch {
+        Launch {
+            result: Err((self.0)()),
+            installed: false,
+        }
+    }
+}
+
+struct NoWait;
+
+impl vr_remote::supervisor::Clock for NoWait {
+    fn wait(&mut self, _: Duration, _: &Stop) {}
+}
+
+/// The link of `place` drops and its reconnects end with `err` (retried until they give up, or
+/// at once when not worth retrying).
+fn ends_with(w: &mut World, place: PlaceId, err: fn() -> ConnectError) {
+    let crate::places::SshState::Live(live) = &mut w.app.places.ssh_mut(place).unwrap().state
+    else {
+        panic!("a live place");
+    };
+    let fs = vr_remote::fs::RemoteFs::new(live.remote.clone());
+    let sup =
+        vr_remote::supervisor::Supervisor::start(fs, Box::new(LaunchFails(err)), Box::new(NoWait));
+    live.life = Some(crate::remote::lifecycle::life_with(&live.remote, Some(sup)));
+    for h in w.rig.handles.lock().unwrap().iter() {
+        h.kill();
+    }
+    w.until("the end shows", |w| {
+        matches!(w.state(A), Some(ConnState::Failed { .. }))
+    });
+}
+
+/// Retry on a connection that kept its place after its reconnects ended: after an Edit of its
+/// target, or after an end its reconnects cannot get past (the server's helper version), the
+/// link is built again from the saved entry; a passing failure of an unedited entry only runs
+/// its reconnects once more.
+#[test]
+fn a_retry_of_a_kept_place_rebuilds_the_link_after_an_edit_or_a_version_end() {
+    let gave_up: fn() -> ConnectError = || ConnectError::HashMismatch;
+    let version: fn() -> ConnectError = || ConnectError::Proto { server: 9 };
+    for (end, edit, rebuilds) in [
+        (gave_up, true, true),
+        (version, false, true),
+        (gave_up, false, false),
+    ] {
+        let mut w = World::one(AuthKind::Default);
+        let old = w.up(A);
+        ends_with(&mut w, old, end);
+        if edit {
+            let mut edited = entry_of(7, AuthKind::Default);
+            edited.port = 2200;
+            w.app.ssh.registry.set_entries(vec![edited]);
+        }
+        w.rig.new_helper();
+        registry::retry(&mut w.app, A);
+        let busy = registry::list(&w.app)[0].busy();
+        assert_eq!(busy, rebuilds, "a new connect: edit {edit}");
+        if rebuilds {
+            w.until("connected again", |w| {
+                matches!(w.state(A), Some(ConnState::Connected { .. }))
+            });
+            let Some(ConnState::Connected { place }) = w.state(A) else {
+                unreachable!()
+            };
+            assert_eq!(places_of(&w, A), vec![place], "one place: edit {edit}");
+            let target = w.app.places.ssh(place).unwrap().target.clone();
+            assert_eq!(target.contains(":2200"), edit, "{target}");
+            assert_eq!(place == old, !edit, "the same target takes its place again");
+        }
+        disconnect(&mut w.app, A);
+        crate::remote::wait_closed(&mut w.app);
+    }
+}
+
+/// The place a login-stop retry left behind, whose new connect failed, is closed by Disconnect
+/// and by Remove.
+#[test]
+fn a_place_left_by_a_failed_login_stop_retry_is_closed_by_disconnect_and_remove() {
+    for removing in [false, true] {
+        let mut w = World::one(AuthKind::Password);
+        let place = w.up(A);
+        login_stop(&mut w);
+        // No helper for the new connect: it fails after the login.
+        registry::retry(&mut w.app, A);
+        w.until("the retry failed", |w| {
+            !registry::list(&w.app)[0].busy()
+                && matches!(w.state(A), Some(ConnState::Failed { .. }))
+        });
+        assert!(
+            w.app.places.ssh(place).is_some(),
+            "kept for the next connect"
+        );
+        if removing {
+            remove(&mut w.app, A).expect("removed");
+        } else {
+            disconnect(&mut w.app, A);
+        }
+        assert!(w.app.places.ssh(place).is_none(), "removing {removing}");
+        crate::remote::wait_closed(&mut w.app);
+    }
+}
+
+/// D-SSH2-5: Remove drops the held secret first, also the copy the connection's restarts read.
+#[test]
+fn remove_drops_the_held_secret_the_restarts_read() {
+    let mut w = World::one(AuthKind::Password);
+    w.app
+        .ssh
+        .registry
+        .get_mut(&A)
+        .unwrap()
+        .hold(SecretKind::Password, Secret::new(b"held".to_vec()));
+    w.up(A);
+    let live = w.app.ssh.registry.get_mut(&A).unwrap().live.as_ref();
+    let cell = live.expect("up").held.clone();
+    assert!(crate::ssh_conn::connector::lock(&cell).is_some());
+    remove(&mut w.app, A).expect("removed");
+    assert!(
+        crate::ssh_conn::connector::lock(&cell).is_none(),
+        "the restarts' copy is gone"
+    );
+    crate::remote::wait_closed(&mut w.app);
+}

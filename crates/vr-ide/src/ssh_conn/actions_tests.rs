@@ -966,3 +966,28 @@ fn a_save_all_removal_whose_save_fails_removes_nothing_and_says_so() {
     let texts: Vec<String> = w.app.notices.iter().map(|n| n.text.clone()).collect();
     assert!(texts.contains(&text), "{texts:?}");
 }
+
+/// CWE-451: the host key question of an attempt whose entry was edited since it started names
+/// the host that attempt contacts, not the edited one.
+#[test]
+fn a_host_key_question_names_the_host_its_attempt_contacts_after_an_edit() {
+    let mut w = W::new();
+    let a = w.add("web-prod");
+    run(&mut w.app, SshAction::Connect, a);
+    let mut d = Draft::of(&w.entry(a));
+    d.host = "moved.example".into();
+    let saved = w
+        .store()
+        .save(Some(a), &d, Path::new("/home/user"))
+        .unwrap();
+    w.app.ssh.registry.set_entries(vec![saved.conn]);
+    assert_eq!(w.entry(a).host, "moved.example", "the row has the edit");
+    w.host_key(a, 1);
+    w.tick();
+    assert!(matches!(w.ask(), Some(SshAsk::HostKey { id, .. }) if *id == a));
+    let m = w.message();
+    assert!(
+        m.contains("host.example") && !m.contains("moved.example"),
+        "{m}"
+    );
+}
