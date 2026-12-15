@@ -1079,13 +1079,21 @@ impl MemoryStore {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn begin(&self, op: MemOp, id: &ConnId, kind: SecretKind) -> Result<(), StoreError> {
+    /// Records the call and answers its configured failure, else hands back the still-held
+    /// lock so the caller's change shows together with the record: a test that sees the call
+    /// also sees its effect.
+    fn begin(
+        &self,
+        op: MemOp,
+        id: &ConnId,
+        kind: SecretKind,
+    ) -> Result<std::sync::MutexGuard<'_, MemState>, StoreError> {
         let mut state = self.lock();
         state.calls.push((op, *id, kind));
-        match state.fail.get(&op) {
-            Some(err) => Err(err.clone()),
-            None => Ok(()),
+        if let Some(err) = state.fail.get(&op).cloned() {
+            return Err(err);
         }
+        Ok(state)
     }
 }
 
@@ -1106,22 +1114,23 @@ impl SecretStore for MemoryStore {
     }
 
     fn get(&self, id: &ConnId, kind: SecretKind) -> Result<Option<StoredSecret>, StoreError> {
-        let begun = self.begin(MemOp::Get, id, kind);
+        // The lock is let go before the hold, so a test can read the calls while a get waits.
+        let begun = self.begin(MemOp::Get, id, kind).map(drop);
         drop(self.hold_gets());
         begun?;
         Ok(self.lock().values.get(&(*id, kind)).map(|v| decode(v)))
     }
 
     fn set(&self, id: &ConnId, kind: SecretKind, secret: &StoredSecret) -> Result<(), StoreError> {
-        self.begin(MemOp::Set, id, kind)?;
+        let mut state = self.begin(MemOp::Set, id, kind)?;
         let value = encode(secret)?;
-        self.lock().values.insert((*id, kind), value);
+        state.values.insert((*id, kind), value);
         Ok(())
     }
 
     fn delete(&self, id: &ConnId, kind: SecretKind) -> Result<(), StoreError> {
-        self.begin(MemOp::Delete, id, kind)?;
-        self.lock().values.remove(&(*id, kind));
+        let mut state = self.begin(MemOp::Delete, id, kind)?;
+        state.values.remove(&(*id, kind));
         Ok(())
     }
 }
