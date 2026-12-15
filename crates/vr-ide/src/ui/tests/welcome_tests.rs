@@ -352,9 +352,9 @@ fn the_welcome_is_hidden_by_an_editor_strip_terminal_tab() {
     }
 }
 
-/// AC-W2: a terminal tab in the right panel hides the welcome like one at the bottom.
+/// AC-W2 (D-UI3-15): a terminal tab in the right panel does not hide the welcome.
 #[test]
-fn the_welcome_is_hidden_by_a_terminal_tab_in_the_right_panel() {
+fn the_welcome_stays_with_a_terminal_tab_in_the_right_panel() {
     use vr_config::TerminalPosition;
     let (_dir, mut app, _) = crate::terminal_tests::term_app();
     app.keyboard_enhanced = true;
@@ -366,11 +366,7 @@ fn the_welcome_is_hidden_by_a_terminal_tab_in_the_right_panel() {
     ));
     assert!(!app.terminal.tabs.is_empty());
     let screen = lines(&mut app, 200, 60).join("\n");
-    assert!(
-        !screen.contains("START") && !screen.contains("SYSTEM"),
-        "{screen}"
-    );
-    assert!(app.welcome_hits.is_empty());
+    assert!(screen.contains("START"), "{screen}");
 }
 
 /// A section whose rows do not fit is skipped whole: a START or SYSTEM header always has a row
@@ -451,9 +447,9 @@ fn several_roots_show_the_folder_count() {
     assert!(!screen.contains(ROOT), "{screen}");
 }
 
-/// AC-W2: a file tab hides the welcome; so does a terminal tab in the panel.
+/// AC-W2 (D-UI3-15): a file tab hides the welcome; a terminal tab in the panel does not.
 #[test]
-fn the_welcome_is_hidden_while_any_tab_is_open() {
+fn the_welcome_is_hidden_by_a_file_tab_not_by_a_panel_tab() {
     let mut app = welcome_app();
     assert!(lines(&mut app, 120, 40).join("\n").contains("START"));
 
@@ -477,11 +473,7 @@ fn the_welcome_is_hidden_while_any_tab_is_open() {
     ));
     assert!(!app.terminal.tabs.is_empty());
     let screen = lines(&mut app, 120, 40).join("\n");
-    assert!(
-        !screen.contains("START") && !screen.contains("SYSTEM"),
-        "{screen}"
-    );
-    assert!(app.welcome_hits.is_empty());
+    assert!(screen.contains("START"), "{screen}");
 }
 
 #[test]
@@ -556,4 +548,39 @@ fn render_ans_files() {
         }
         std::fs::write(format!("{dir}/welcome_{w}x{h}.ans"), out).unwrap();
     }
+}
+
+/// BUG-WEL: a terminal tab whose panel is hidden (restored from a session with the panel closed,
+/// or toggled away) shows nothing, so the welcome is drawn instead of a blank page.
+#[test]
+fn the_welcome_is_drawn_while_the_panel_with_its_terminal_tab_is_hidden() {
+    let (_dir, mut app, _) = crate::terminal_tests::term_app();
+    app.keyboard_enhanced = true;
+    draw(&mut app, 120, 40);
+    let toggle = || {
+        crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Char('`'),
+            crossterm::event::KeyModifiers::CONTROL,
+        )
+    };
+    app.handle_key(toggle());
+    assert!(!app.terminal.tabs.is_empty() && app.terminal.visible);
+    app.handle_key(toggle());
+    assert!(!app.terminal.tabs.is_empty() && !app.terminal.visible);
+    assert!(crate::ui::welcome::visible(&app));
+    let screen = lines(&mut app, 120, 40).join("\n");
+    assert!(screen.contains("START"), "{screen}");
+}
+
+/// AC-W4: a fresh launch opens no terminal panel tab by itself and shows the welcome.
+#[test]
+fn a_fresh_launch_opens_no_terminal_tab_and_shows_the_welcome() {
+    let mut app = welcome_app();
+    assert!(app.terminal.tabs.is_empty() && app.terminal.editor.is_empty());
+    assert!(!app.terminal.visible);
+    for (w, h) in SIZES {
+        let screen = lines(&mut app, w, h).join("\n");
+        assert!(screen.contains("START"), "{w}x{h}:\n{screen}");
+    }
+    assert!(app.terminal.tabs.is_empty());
 }

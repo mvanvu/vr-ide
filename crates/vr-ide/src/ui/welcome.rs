@@ -55,10 +55,10 @@ pub enum WelcomeHit {
     AddWorkspace,
 }
 
-/// The welcome is drawn only while no tab is open: no file tab, no editor-strip terminal tab
-/// and no terminal tab in the bottom or right panel.
+/// The welcome is drawn only while no tab occupies the main editor area: no file tab and no
+/// editor-strip terminal tab. A terminal tab in the bottom or right panel does not hide it.
 pub fn visible(app: &App) -> bool {
-    app.docs.is_empty() && app.terminal.tabs.is_empty() && app.terminal.editor.is_empty()
+    app.docs.is_empty() && app.terminal.editor.is_empty()
 }
 
 struct Palette {
