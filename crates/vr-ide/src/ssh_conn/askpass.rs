@@ -35,7 +35,6 @@ use vr_remote::ssh::argv::ASKPASS_ENV;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use super::model::{AuthKind, SavedConnection, Secret, SecretKind};
-use crate::cleanup::log::quote_argv;
 use crate::ui::safe_text::sanitize;
 
 /// The variable that puts a vr-ide process in askpass mode: the socket to ask.
@@ -1066,6 +1065,24 @@ pub fn check_exe(exe: &Path, uid: u32, private_gid: Option<u32>) -> io::Result<(
 
 fn refused(why: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::PermissionDenied, why)
+}
+
+/// A shell-like quoted argv (`'a b' c`), display only.
+fn quote_argv(argv: &[std::ffi::OsString]) -> String {
+    argv.iter()
+        .map(|a| {
+            let s = a.to_string_lossy();
+            if !s.is_empty()
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-_./=:@%+,".contains(&b))
+            {
+                s.into_owned()
+            } else {
+                format!("'{}'", s.replace('\'', "'\\''"))
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 #[cfg(test)]

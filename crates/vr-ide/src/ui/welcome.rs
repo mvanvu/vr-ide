@@ -18,32 +18,6 @@ use crate::i18n::{self, Lang};
 use crate::monitor::{HISTORY, MemInfo, Monitor, Ring};
 use crate::theme::Theme;
 
-#[path = "welcome_calendar.rs"]
-mod calendar;
-
-pub use calendar::{CalHit, CalView, Date, Shown, local_date};
-#[cfg(test)]
-pub use calendar::{TEST_TODAY, set_today};
-
-/// The local date the calendar card counts from (a fixed date in unit tests, `set_today`).
-pub fn calendar_today() -> Date {
-    calendar::today()
-}
-
-/// The first and the last month (year, month) the calendar card can show: the almanac's range.
-pub fn calendar_range() -> ((i32, u32), (i32, u32)) {
-    calendar::month_range()
-}
-
-/// What the calendar card shows now: the session's view (`App::cal_view`) on today's date.
-fn calendar_shown(app: &App) -> Shown {
-    Shown {
-        // Only the window (it knows its cell size) draws the meet colour of the grid's lines.
-        meet: app.cell_px != (0, 0),
-        ..app.cal_view.shown(calendar::today())
-    }
-}
-
 const BLOCKS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
 /// Rows of the CPU history graph in the full layout.
 const GRAPH_ROWS: u16 = 6;
@@ -52,9 +26,6 @@ const CRIT_AT: f32 = 85.0;
 
 /// The command the welcome screen's Add workspace button runs (AC-2, D2).
 pub const ADD_WORKSPACE_COMMAND: &str = "workspace.add_workspace";
-
-/// The command the welcome screen's Disk Cleanup button runs (02_plan-cleanup.md §3).
-pub const DISK_CLEANUP_COMMAND: &str = crate::commands::cleanup::OPEN;
 
 /// One button of the welcome screen's action list: its face, the command whose key is shown
 /// beside it, and what a click on it reaches.
@@ -86,11 +57,6 @@ pub enum WelcomeHit {
     Recent(usize),
     /// The Add workspace button.
     AddWorkspace,
-    /// The Disk Cleanup button beside the free space (`cleanup.open`); never shown while an
-    /// SSH place is active (LocalOnly).
-    DiskCleanup,
-    /// A target of the calendar card or strip (D-WS2-24).
-    Cal(CalHit),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -123,26 +89,8 @@ struct Palette {
     line: Style,
     ok: Style,
     warn: Style,
-    /// The card's orange (bad day values) and the hour boxes' time range: the ANSI Yellow / Red
-    /// and the dim grey of the plain themes fall under 4.5:1 there, so they get 256-colour
-    /// stand-ins; palettes that set their own colours keep them.
-    orange: Style,
-    hour_span: Style,
     crit: Style,
     button: Style,
-    /// The card's hot pink (Sunday, CN, big numeral, Kiêng) as a text colour: never the header's
-    /// colour, as in the image.
-    pink: Style,
-    /// The today block: the button's text on the card's pink.
-    today: Style,
-    /// The card's purple accent (moon marks, legend marks, the proverb).
-    accent: Style,
-    /// The picked day of the calendar (D-WS2-24) when it is not today: the accent filling its
-    /// cell ([`picked_fill`]), the today block's text colour on it, so it is filled like today in
-    /// another tone.
-    picked: Style,
-    /// Fill of the card's hour boxes: the popup surface, a step above the screen.
-    surface: Style,
 }
 
 /// The theme's dim, except where it is too pale for the labels and day numbers drawn in it: the
@@ -158,16 +106,6 @@ fn welcome_dim(t: &Theme) -> Style {
     }
 }
 
-/// The picked day's fill: the accent, unless the theme's accent is also its today pink (dracula
-/// fills the selected button, and so today, with its purple accent); then the header's colour,
-/// so the picked square never looks like today.
-fn picked_fill(t: &Theme, today: Option<Color>) -> Option<Color> {
-    [t.syntax(Capture::VariableBuiltin).fg, t.info.fg, t.error.fg]
-        .into_iter()
-        .flatten()
-        .find(|&c| Some(c) != today)
-}
-
 fn fg_only(s: Style) -> Style {
     Style {
         fg: s.fg,
@@ -178,28 +116,6 @@ fn fg_only(s: Style) -> Style {
 impl Palette {
     fn new(t: &Theme) -> Palette {
         let bold = Modifier::BOLD;
-        // The image's pink differs from its cyan header (and Nên): the selected button's fill,
-        // unless the theme fills that button with the header's colour (dark, light); then the
-        // error colour.
-        let pink = t
-            .button_selected
-            .bg
-            .filter(|&c| Some(c) != t.info.fg)
-            .or(t.error.fg);
-        let dark_ansi = t.dim.fg == Some(Color::DarkGray);
-        let pink = match pink {
-            Some(Color::Red) if dark_ansi => Some(Color::Indexed(205)),
-            other => other,
-        };
-        let orange = match t.warning.fg {
-            Some(Color::Yellow) if dark_ansi => Style::default().fg(Color::Indexed(208)),
-            _ => fg_only(t.warning),
-        };
-        let hour_span = match t.dim.fg {
-            Some(Color::DarkGray) => Style::default().fg(Color::Indexed(248)),
-            Some(Color::Gray) => Style::default().fg(Color::Indexed(240)),
-            _ => welcome_dim(t),
-        };
         Palette {
             name: fg_only(t.tab_active).add_modifier(bold),
             text: fg_only(t.text),
@@ -217,28 +133,8 @@ impl Palette {
             },
             ok: fg_only(t.ok),
             warn: fg_only(t.warning),
-            orange,
-            hour_span,
             crit: fg_only(t.error),
             button: t.button_selected.add_modifier(bold),
-            pink: pink.map_or(fg_only(t.error), |c| Style::default().fg(c)),
-            today: Style {
-                fg: t.button_selected.fg,
-                bg: pink,
-                ..Style::default()
-            }
-            .add_modifier(bold),
-            accent: fg_only(t.syntax(Capture::VariableBuiltin)),
-            picked: Style {
-                fg: t.button_selected.fg,
-                bg: picked_fill(t, pink),
-                ..Style::default()
-            }
-            .add_modifier(bold),
-            surface: Style {
-                bg: t.popup.bg,
-                ..Style::default()
-            },
         }
     }
 
@@ -613,34 +509,6 @@ fn key_rows(pen: &mut Pen, row: u16, hints: &[Hint], p: &Palette) {
     }
 }
 
-/// Where the second column of the hints starts when they go two to a row (row by row in display
-/// order, keys aligned); `None` when two do not fit `width`.
-fn paired_keys_x(hints: &[Hint], width: u16) -> Option<u16> {
-    let kw = hints.iter().map(|h| text_width(&h.key)).max().unwrap_or(0);
-    let col = |odd: usize| {
-        hints
-            .iter()
-            .skip(odd)
-            .step_by(2)
-            .map(|h| kw + 2 + text_width(h.title))
-            .max()
-            .unwrap_or(0)
-    };
-    let x = col(0) + 3;
-    (x + col(1) <= width).then_some(x)
-}
-
-/// The hints two to a row, the second column at `x`; returns the rows used.
-fn key_rows_paired(pen: &mut Pen, row: u16, hints: &[Hint], x: u16, p: &Palette) -> u16 {
-    let kw = hints.iter().map(|h| text_width(&h.key)).max().unwrap_or(0);
-    for (i, h) in hints.iter().enumerate() {
-        let (r, hx) = (row + (i / 2) as u16, if i % 2 == 0 { 0 } else { x });
-        pen.put(hx, r, &h.key, p.head);
-        pen.put(hx + kw + 2, r, h.title, p.text);
-    }
-    hints.len().div_ceil(2) as u16
-}
-
 /// The version the welcome shows. Tests render a fixed one so a version bump leaves the
 /// snapshots alone.
 fn version() -> &'static str {
@@ -897,12 +765,6 @@ fn compact(buf: &mut Buffer, area: Rect, app: &App, p: &Palette) -> Vec<(Rect, W
     } else if let Some(b) = &m.branch {
         pen.put(head + 2, 0, b, p.ok);
     }
-    // The blank row under the name takes the one date line (AC-18 "date lines only"): every
-    // other row is spoken for by the actions, the meters and the hints.
-    let date = calendar::today();
-    if let Some(line) = calendar::date_line(date, calendar::almanac_day(date).as_ref(), pen.width) {
-        pen.put(0, 1, &line, p.dim);
-    }
     // The root is in the status bar; its row goes to the hints. The action list comes first:
     // every action without a folder (AC-2), none with folders.
     let actions = if app.workspace.is_empty() {
@@ -933,22 +795,7 @@ fn compact(buf: &mut Buffer, area: Rect, app: &App, p: &Palette) -> Vec<(Rect, W
         pen.put(0, row + 1, app.t("welcome.disk_na"), p.dim);
         row += 2;
     }
-    let mut hits = hits;
     let all_hints = hints(app);
-    // The Disk Cleanup button (LOCAL only) goes under DSK only when every hint still keeps its
-    // row; the hints give way to nothing here.
-    if m.supported()
-        && app.active_place().is_local()
-        && usize::from(pen.rows().saturating_sub(row)) > all_hints.len()
-    {
-        let face = format!(" {} ", app.t("cleanup.welcome_button"));
-        let end = pen.put(0, row, &face, p.button);
-        hits.push((
-            Rect::new(pen.left, pen.top + row, end, 1),
-            WelcomeHit::DiskCleanup,
-        ));
-        row += 1;
-    }
     let free = usize::from(pen.rows().saturating_sub(row));
     key_rows(&mut pen, row, &keep(all_hints, free), p);
     hits
@@ -977,11 +824,7 @@ fn columns(
         top: area.y + 1,
         bottom,
     };
-    let (mut hits, left_end) = left_column(&mut left, app, p, mode);
-    // The month grid and the day's page go under the left column's last block when that has the
-    // rows (D91); else a week strip goes under the monitor on the right.
-    let shown = calendar_shown(app);
-    let page = calendar::left_bottom(&mut left, left_end, shown, app.lang(), p, &mut hits);
+    let hits = left_column(&mut left, app, p, mode);
     let rx = divider + 2;
     let width = area.width.saturating_sub(rx + 2).min(64);
     let mut right = Pen {
@@ -991,18 +834,12 @@ fn columns(
         top: area.y + 1,
         bottom,
     };
-    right_column(&mut right, app, p, mode, !page, &mut hits);
+    right_column(&mut right, app, p, mode);
     hits
 }
 
-/// Draws the left column; returns the clickable rows and the row where it ends (a blank row
-/// after its last block).
-fn left_column(
-    pen: &mut Pen,
-    app: &App,
-    p: &Palette,
-    mode: Mode,
-) -> (Vec<(Rect, WelcomeHit)>, u16) {
+/// Draws the left column; returns its clickable rows.
+fn left_column(pen: &mut Pen, app: &App, p: &Palette, mode: Mode) -> Vec<(Rect, WelcomeHit)> {
     name_line(pen, 0, p);
     let full = mode == Mode::Full;
     let mut hits = Vec::new();
@@ -1029,23 +866,9 @@ fn left_column(
     let n = keys.len() as u16;
     pen.rule(row, app.t("welcome.section_start"), p.head, p.line);
     let start = row + 1;
-    // D183: when the whole card does not fit under the START block, its hints go two to a row
-    // (every key stays) so the card shows as far down as it can;
-    // not when the card cannot show under them either (the strip goes right instead).
-    let (least, whole) = calendar::page_reserve(pen.width, calendar_shown(app), p);
     let rows = pen.rows();
-    let paired =
-        (least > 0 && rows < start + n + 1 + whole && rows >= start + n.div_ceil(2) + 1 + least)
-            .then(|| paired_keys_x(&keys, pen.width))
-            .flatten();
-    let key_n = match paired {
-        Some(x) => key_rows_paired(pen, start, &keys, x, p),
-        None => {
-            key_rows(pen, start, &keys, p);
-            n
-        }
-    };
-    row = start + key_n + 1;
+    key_rows(pen, start, &keys, p);
+    row = start + n + 1;
     let workspaces = other_workspaces(app);
     let recent = app.recent.len();
     // Where the lists end for the given caps: (recent shown, workspaces shown, end row). Rows
@@ -1070,28 +893,9 @@ fn left_column(
         (r, w, end + 1 + w as u16 + 1)
     };
     let cap = if full { 5 } else { 3 };
-    // The month grid and the day's page need `reserve` rows under the lists: the lists shrink
-    // (workspaces first, then recent files, down to two recent files and one workspace) before the calendar gives way to the week strip.
     // The hidden entries stay reachable: `/ws recent` and the open-recent command list every
     // workspace (the numbers shown are its numbers); ctrl+p and ctrl+o reach every file.
-    // D177: the page has priority over the recent files. The lists stay only when the whole page
-    // still fits under them; else the recent files give way, as long as the page then fits at all.
-    let fits = |end: u16, need: u16| rows.saturating_sub(end) >= need;
-    let (shown_r, shown_w, end) = if least == 0 {
-        place(cap, cap)
-    } else {
-        [(cap, cap), (cap, 3), (cap, 2), (3, 2), (2, 2), (2, 1)]
-            .into_iter()
-            .map(|(r, w)| place(r.min(cap), w.min(cap)))
-            .find(|&(_, _, end)| fits(end, whole))
-            .unwrap_or_else(|| {
-                // The recent files go; one other workspace stays (its row is clickable).
-                [place(0, 1), place(0, 0)]
-                    .into_iter()
-                    .find(|&(_, _, end)| fits(end, least))
-                    .unwrap_or_else(|| place(cap, cap))
-            })
-    };
+    let (shown_r, shown_w, _) = place(cap, cap);
     // No rule over an empty block.
     if shown_r > 0 {
         let hidden = recent.saturating_sub(shown_r);
@@ -1100,7 +904,7 @@ fn left_column(
         row += 1 + shown_r as u16 + 1;
     }
     if workspaces == 0 || shown_w == 0 || row + 1 >= rows {
-        return (hits, row);
+        return hits;
     }
     let hidden = workspaces.saturating_sub(shown_w);
     section_rule(
@@ -1112,7 +916,7 @@ fn left_column(
         p,
     );
     hits.extend(workspace_rows(pen, row + 1, app, shown_w, p));
-    (hits, end)
+    hits
 }
 
 /// A section rule; when entries are left out it says how many (`WORKSPACES · +4 more`) so the
@@ -1126,24 +930,14 @@ fn section_rule(pen: &mut Pen, row: u16, app: &App, label: &str, hidden: usize, 
     }
 }
 
-/// Draws the right column; returns the row after its last line.
-fn right_column(
-    pen: &mut Pen,
-    app: &App,
-    p: &Palette,
-    mode: Mode,
-    strip: bool,
-    hits: &mut Vec<(Rect, WelcomeHit)>,
-) -> u16 {
+/// Draws the right column.
+fn right_column(pen: &mut Pen, app: &App, p: &Palette, mode: Mode) {
     pen.rule(0, app.t("welcome.section_system"), p.head, p.line);
     let m = &app.monitor;
     if !m.supported() {
         pen.put(0, 1, app.t("welcome.monitor_linux_only"), p.dim);
         pen.put(0, 2, app.t("welcome.disk_na"), p.dim);
-        if strip {
-            calendar::strip(pen, 3, calendar_shown(app), app.lang(), p, hits);
-        }
-        return 3;
+        return;
     }
     let r = &m.reading;
     let mem_w = mem_widths(&r.mem);
@@ -1189,23 +983,12 @@ fn right_column(
         mem_w.max(text_width(&figures)),
         p,
     );
-    // The row under the disk meter: the Disk Cleanup button on the left (LOCAL only), the free
-    // space on the right when both fit.
-    let free = d.map(|_| free_text(app.lang(), d));
-    let mut free_room = pen.width;
-    if app.active_place().is_local() && row + 3 < pen.rows() {
-        let face = format!(" {} ", app.t("cleanup.welcome_button"));
-        let end = pen.put(0, row + 3, &face, p.button);
-        hits.push((
-            Rect::new(pen.left, pen.top + row + 3, end, 1),
-            WelcomeHit::DiskCleanup,
-        ));
-        free_room = pen.width.saturating_sub(end + 1);
-    }
-    if let Some(free) = free
-        && text_width(&free) <= free_room
-    {
-        pen.put_right(row + 3, &free, disk_style(d, p));
+    // The row under the disk meter: the free space on the right.
+    if d.is_some() {
+        let free = free_text(app.lang(), d);
+        if text_width(&free) <= pen.width {
+            pen.put_right(row + 3, &free, disk_style(d, p));
+        }
     }
     row += 4;
     let load = match r.load {
@@ -1265,10 +1048,6 @@ fn right_column(
     } else {
         pen.put_right(row + 1, &rss, p.text);
     }
-    if strip {
-        calendar::strip(pen, row + 2, calendar_shown(app), app.lang(), p, hits);
-    }
-    row + 2
 }
 
 /// CPU history as stacked blocks, one column per sample, newest at the right.

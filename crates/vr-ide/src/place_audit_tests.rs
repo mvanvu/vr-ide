@@ -101,36 +101,6 @@ const LOCAL_STATE: &[&str] = &[
     // The system zone file read for local clock times (`TZ`, `/etc/localtime`).
     "time.rs",
     "place.rs",
-    // The process-group watchdog and the `orch-shim` supervisor of the children Disk Cleanup
-    // starts on this machine; reached only from a cleanup pass, which never runs for a remote
-    // window.
-    "supervise/watchdog.rs",
-    "supervise/shim.rs",
-    // DC1: the disk cleanup engine's own folder `<state>/cleanup` (0700, owner-checked, opened
-    // without following links), `/proc` and `/sys` readings and its low-priority children.
-    // `cleanup::tick` returns first in a remote window (no thread, no file, no process); runtime
-    // check: tests/remote_guard.rs sweeps run the event loop's background pass in remote windows.
-    // Listed file by file: later cleanup rows (tool children, code-root walks) add their own.
-    "cleanup/mod.rs",
-    "cleanup/fsx.rs",
-    "cleanup/lock.rs",
-    "cleanup/log.rs",
-    "cleanup/prio.rs",
-    "cleanup/probe.rs",
-    "cleanup/procscan.rs",
-    "cleanup/registry.rs",
-    "cleanup/throttle.rs",
-    // DC3: the category layer resolves tool programs on PATH (metadata, canonicalize) and runs
-    // them through `prio`; docker checks its local socket. Reached only from a cleanup pass.
-    "cleanup/cat/mod.rs",
-    "cleanup/cat/docker.rs",
-    // DC5: the project search walks the LOCAL start folders (`cleanup.code_roots`, the recent
-    // workspace folders of `<state>/recent.toml` and this window's LOCAL roots) and removes
-    // confirmed items through `fsx`. Reached only from a cleanup pass.
-    "cleanup/cat/projects.rs",
-    // DC4: the tool caches size the folder each tool names (walk, canonicalize) and read the
-    // user's `/proc` entries for the busy check. Reached only from a cleanup pass.
-    "cleanup/cat/tools.rs",
 ];
 
 /// A line whose `//` comment (never a string literal), or the comment block right above it,
@@ -1174,7 +1144,7 @@ fn place_audit_classifies_test_and_local_state_files() {
     assert!(!is_test_file("app.rs"));
     assert!(is_local_state("ssh/mod.rs"));
     assert!(is_local_state("theme/ansi.rs"));
-    assert!(is_local_state("cleanup/mod.rs"));
+    assert!(is_local_state("monitor.rs"));
     assert!(!is_local_state("commands/terminal.rs"));
     assert!(!is_local_state("sessions.rs"));
 }

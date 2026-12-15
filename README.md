@@ -14,7 +14,6 @@ It opens its own window, or runs in the terminal over SSH.
 - **SSH:** open, edit and search folders on a remote server.
 - **Git:** changed-line marks, branch, and blame.
 - **Safe saves:** never overwrites changes made elsewhere, and recovers unsaved text after a crash.
-- **Disk Cleanup:** find and remove leftovers from Docker, Cargo, Node and other caches.
 - **Window:** X11 and Wayland, Vietnamese input, custom font and themes.
 - **Not yet:** LSP.
 
@@ -84,7 +83,6 @@ To change a key, add it to `~/.config/vr-ide/keymap.toml`:
 - [Slash commands](docs/commands.md)
 - [Languages](docs/languages.md)
 - [SSH connections](docs/remote.md)
-- [Disk Cleanup](docs/cleanup.md)
 - [Troubleshooting, recovery and safety](docs/troubleshooting.md)
 - [Roadmap and benchmark](docs/roadmap.md)
 

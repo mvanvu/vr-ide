@@ -4,7 +4,7 @@ expression: t.backend()
 ---
 " /home/user/DEV/shop                    "
 " v┌ Command Palette ─────────────────┐  "
-" T│> /                               │  "
+"  │> /                               │  "
 " C│ /save-as [path]  Save under ano… │— "
 " R│ /reload-file  Reload the file f… │— "
 " D│ /rename <name>  Rename the file… │— "

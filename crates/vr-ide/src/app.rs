@@ -257,7 +257,7 @@ pub struct App {
     recent_writer: Option<crate::recent_files::RecentWriter>,
     /// The folder of settings.toml and keymap.toml (`/config`, `/keymap`); None in tests.
     pub config_dir: Option<PathBuf>,
-    /// vr-ide's own state folder (`cleanup/`, session and recent files); `None`: no
+    /// vr-ide's own state folder (session and recent files); `None`: no
     /// state is read or written (tests that do not set one never touch the real state folder).
     pub state_dir: Option<PathBuf>,
     /// The integrated terminal panel (M5); no terminal runs until the user opens one (AC-1).
@@ -274,9 +274,6 @@ pub struct App {
     /// What a click on the welcome screen reaches (a recent workspace row, the Add workspace
     /// button), from the last frame.
     pub welcome_hits: Vec<(ratatui::layout::Rect, crate::ui::welcome::WelcomeHit)>,
-    /// The welcome calendar card's shown month, picked day and month picker (D-WS2-24); this
-    /// session only, never saved.
-    pub cal_view: crate::ui::welcome::CalView,
     /// Add Folder / Open Workspace checks running off the UI thread (W-2).
     pub(crate) ws_job: Option<crate::app_workspace::WsJob>,
     /// How long the UI thread waits for such a check before it goes on and the result comes
@@ -303,10 +300,6 @@ pub struct App {
     pub remote_ui: crate::remote::RemoteUi,
     /// Saved SSH connections ([`crate::ssh_conn`]).
     pub ssh: crate::ssh_conn::Ssh,
-    /// Disk cleanup engine (02_plan-cleanup.md): the registry entry and the input stamp.
-    pub cleanup: crate::cleanup::Cleanup,
-    /// The Disk Cleanup view (DC6) and its once-per-session low space notice.
-    pub cleanup_ui: commands::cleanup::CleanupUi,
 }
 
 /// What the welcome screen shows of one root besides its name.
@@ -417,7 +410,6 @@ impl App {
             root_info: Vec::new(),
             root_files: Default::default(),
             welcome_hits: Vec::new(),
-            cal_view: Default::default(),
             ws_job: None,
             ws_job_wait: crate::app_workspace::JOB_WAIT,
             place_jobs: Default::default(),
@@ -430,8 +422,6 @@ impl App {
             places: Default::default(),
             remote_ui: Default::default(),
             ssh: Default::default(),
-            cleanup: Default::default(),
-            cleanup_ui: Default::default(),
         }
     }
 
@@ -1428,9 +1418,6 @@ impl App {
             }
             self.dirty = true;
         }
-        // Disk Cleanup: the view's pass results and the low free space notice (after the
-        // monitor's sample, which that notice reads).
-        commands::cleanup::poll(self);
         // Terminal full screen (f11) draws no notice row (D325). The row shows the front notice, so a timed
         // notice at place k keeps k+1 whole TTLs: once the IDE layout is back, each one is in
         // front for at least a TTL before it goes.
@@ -1697,20 +1684,6 @@ impl App {
         if self.focus == Focus::Search && commands::search::handle_key(self, &key) {
             return;
         }
-        // The Disk Cleanup view over the editor takes its keys (ctrl/alt chords and F-keys go on
-        // to the keymap).
-        if commands::cleanup::handle_key(self, &key) {
-            return;
-        }
-        // Esc closes the welcome calendar's month picker before it dismisses a notice.
-        if key.code == KeyCode::Esc
-            && key.modifiers.is_empty()
-            && self.focus == Focus::Editor
-            && self.docs.is_empty()
-            && commands::calendar::escape(self)
-        {
-            return;
-        }
         // The key that leaves edit mode (Esc) does that before it dismisses a notice: the
         // user is typing, the notice can wait for the next press.
         if self.focus == Focus::Editor && self.edit_mode() {
@@ -1805,8 +1778,6 @@ impl App {
             Focus::Search => commands::search::paste(self, text),
             // Nothing in the explorer takes text.
             Focus::Explorer => {}
-            // Nothing pastes into the document under the Disk Cleanup view.
-            Focus::Editor if commands::cleanup::shown(self) => {}
             // An editor-strip terminal in the editor area takes the paste, as a focused one.
             Focus::Editor if commands::terminal::editor_has_keys(self) => {
                 commands::terminal::paste(self, text)
@@ -1916,10 +1887,6 @@ impl App {
         {
             self.focus = Focus::Editor;
         }
-        // The Disk Cleanup view covers the editor area: clicks and the wheel there are its own.
-        if inside(l.editor) && commands::cleanup::handle_mouse(self, &ev) {
-            return;
-        }
         // An editor-strip terminal shown in the editor area: the mouse there is its own and never
         // reaches the document under it.
         if inside(l.editor) && commands::terminal::editor_mouse(self, &ev) {
@@ -1973,20 +1940,8 @@ impl App {
                                 && ev.row < r.y + r.height
                         })
                         .map(|(_, h)| *h);
-                    // The open month picker closes on a click off the calendar card (D-WS2-24).
-                    if commands::calendar::click_outside(self, hit) {
-                        return;
-                    }
                     match hit {
-                        Some(WelcomeHit::Cal(h)) => commands::calendar::click(self, h),
                         Some(WelcomeHit::AddWorkspace) => self.add_workspace_action(),
-                        // The same command as the palette entry, through the place guard.
-                        Some(WelcomeHit::DiskCleanup) => {
-                            self.run_command(
-                                crate::ui::welcome::DISK_CLEANUP_COMMAND,
-                                CmdArgs::None,
-                            );
-                        }
                         // A remote window opens no local workspace (SEC-R8): the same guard as
                         // `/ws recent`, with its notice.
                         Some(WelcomeHit::Recent(_))

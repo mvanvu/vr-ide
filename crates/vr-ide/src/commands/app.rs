@@ -29,15 +29,9 @@ pub const COMMANDS: &[CommandSpec] = &[
 ];
 
 /// D116: closes this vr-ide and starts the installed one again on the same window state.
-/// Refused while a Disk Cleanup run removes files: a reload asks nothing, so it would stop
-/// the run unseen; Stop in the view, then reload. With saved SSH connections open it asks
-/// first (UI spec S10, SEC-S2-22): the reload disconnects them and does not reopen their
+/// With saved SSH connections open it asks first (UI spec S10, SEC-S2-22): the reload disconnects them and does not reopen their
 /// terminals.
 fn reload_ide(app: &mut App, _: CmdArgs) -> CmdResult {
-    if super::cleanup::running(app) {
-        app.warn(app.t("reload.cleanup_running"));
-        return Ok(());
-    }
     if super::search::quit_block(app).is_some() {
         app.warn(app.t("reload.replace_running"));
         return Ok(());
@@ -55,13 +49,8 @@ fn reload_ide(app: &mut App, _: CmdArgs) -> CmdResult {
     Ok(())
 }
 
-/// [Reload] of the SSH reload question: the reload runs as without the question (a Disk
-/// Cleanup run started meanwhile still refuses it).
+/// [Reload] of the SSH reload question: the reload runs as without the question.
 pub fn answer_reload(app: &mut App) {
-    if super::cleanup::running(app) {
-        app.warn(app.t("reload.cleanup_running"));
-        return;
-    }
     crate::reload::request(app);
 }
 
@@ -116,7 +105,7 @@ fn connections_text(app: &App, ends: Ends) -> Option<String> {
 }
 
 /// The quit's SSH sentence, then what else the quit ends that the terminals question names:
-/// running terminals of this machine and a Disk Cleanup run, unless the terminals were agreed
+/// running terminals of this machine, unless the terminals were agreed
 /// to already. The connections' own terminals are counted once, in the SSH sentence.
 fn quit_work_text(app: &App, ssh: String) -> String {
     if super::terminal::unconfirmed_running_message(app).is_none() {
@@ -211,7 +200,7 @@ fn quit_asking(app: &mut App, ask_ssh: bool) {
         "quit.unsaved",
         &[("n", &unsaved.len()), ("files", &unsaved.join(", "))],
     );
-    // USER-13: a question that ends running work (terminals, a cleanup run, SSH connections)
+    // USER-13: a question that ends running work (terminals, SSH connections)
     // starts on Cancel, so one Enter never saves, quits and stops them.
     let guarded = work.is_some();
     let ends_work = guarded || running.is_some();

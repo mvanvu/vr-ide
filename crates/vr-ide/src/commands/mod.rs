@@ -1,8 +1,6 @@
 //! Named commands, one file per group; the registry joins them.
 
 pub mod app;
-pub mod calendar;
-pub mod cleanup;
 pub mod completion;
 pub mod dialog;
 pub mod edit;

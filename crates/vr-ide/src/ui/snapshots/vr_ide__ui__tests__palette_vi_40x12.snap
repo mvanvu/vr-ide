@@ -4,7 +4,7 @@ expression: t.backend()
 ---
 " /home/user/DEV/shop                    "
 " v┌ Bảng lệnh ───────────────────────┐  "
-" T│>                                 │  "
+"  │>                                 │  "
 " C│ Bật/tắt chú thích blame          │% "
 " R│ Bật/tắt chú thích dòng    ctrl+/ │% "
 " D│ Cắt  edit.cut             ctrl+x │% "

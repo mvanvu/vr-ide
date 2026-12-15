@@ -32,9 +32,6 @@ const WORKSPACE_FILE: Where = LocalOnly("Saving a workspace file");
 pub const RECENT_WORKSPACES: Where = LocalOnly("Opening a recent workspace");
 /// SEC-R8: the folder picker lists the local disk, so a remote window never opens it.
 pub const LOCAL_FOLDER: Where = LocalOnly("Opening a local folder");
-/// DC6 (02_plan-cleanup.md §3): the Disk Cleanup view scans and cleans this machine only (its
-/// docker, tool caches and LOCAL's build output); never while an SSH place is active.
-pub const DISK_CLEANUP: Where = LocalOnly("Disk Cleanup");
 
 /// Every registered command id.
 pub const COMMANDS: &[(&str, Where)] = &[
@@ -116,12 +113,6 @@ pub const COMMANDS: &[(&str, Where)] = &[
     ("workspace.open", Placed),
     ("workspace.save_as", WORKSPACE_FILE),
     ("workspace.open_recent", RECENT_WORKSPACES),
-    ("cleanup.open", DISK_CLEANUP),
-    // D-WS2-24: the welcome calendar card's view, held in memory; no workspace path.
-    ("calendar.prev_month", Any),
-    ("calendar.next_month", Any),
-    ("calendar.choose_month", Any),
-    ("calendar.today", Any),
 ];
 
 /// Every slash command name (without the slash).

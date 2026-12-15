@@ -593,23 +593,6 @@ pub(crate) fn child_paused_before_exec_of(
     child
 }
 
-/// `cond` holds within 2 s. A child another test forks in the meantime holds a copy of every
-/// open fd (a flock included) until its exec closes the CLOEXEC ones, so a lock let go by a
-/// test can stay held for a moment in the full parallel run; a lock really kept stays held
-/// past the wait.
-pub(crate) fn eventually(cond: impl Fn() -> bool) -> bool {
-    let until = std::time::Instant::now() + Duration::from_secs(2);
-    loop {
-        if cond() {
-            return true;
-        }
-        if std::time::Instant::now() >= until {
-            return false;
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
-}
-
 /// The lock is free as soon as its window quits, even while a child forked before that (by
 /// another window's terminal, say) has not started its program yet.
 #[test]
