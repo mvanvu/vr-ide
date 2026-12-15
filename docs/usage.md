@@ -1,50 +1,32 @@
 # Using vr-ide
 
-Keys: [keymap.md](keymap.md). Slash commands: [commands.md](commands.md). Press `F1` for the command palette, which lists every command with its key.
+Keys: [keymap.md](keymap.md). Slash commands: [commands.md](commands.md). `F1` opens the command palette with every command and its key.
 
 ## Quick start
 
-```sh
-vr-ide              # open the current directory as the project root
-vr-ide <dir>        # open <dir>
-vr-ide <file>       # open <file>; the project root is its enclosing git root
-vr-ide --session    # reopen the last session
-vr-ide --tui        # always run in the terminal
-```
+Commands and basic keys are in the [README](../README.md#quick-start). Also:
 
-- The explorer starts hidden. `ctrl+e` shows it; arrows move, `enter` opens.
-- A file opens in **read mode** (`READ` in the status bar): you can move, select, copy, find and
-  save, but typing does nothing. `ctrl+i` switches to edit mode (`EDIT`); `esc` goes back.
-  A file made with `ctrl+n` opens ready to type.
-- `space` `space` in read mode opens Go to File. `tab` moves focus to the next part.
-- `ctrl+q` quits. Closing the window does the same. Unsaved files are asked about first.
-- vr-ide needs an interactive terminal in `--tui`; the window does not.
+- `vr-ide <file>` makes the file's git root the project root.
+- Files open in **read mode** (`READ`): you can move, select, copy, find and save. `ctrl+i` edits (`EDIT`); `esc` goes back. A file from `ctrl+n` opens ready to type.
+- `space` `space` in read mode opens Go to File. `tab` moves focus.
+- Unsaved files are asked about before quitting.
 - A missing path prints a message and exits with status 2.
 
-The **project root** is the folder the explorer shows. Project search and Go to File work inside it.
+The **project root** is the folder the explorer shows. Search and Go to File work inside it.
 
-`vr-ide --session` reopens the workspace folders, open tabs (cursor, scroll, mode), explorer state
-and terminal panel. Terminals start as fresh shells; nothing is re-run. The session is saved on quit
-and after changes to `~/.local/state/vr-ide/session.toml`. Plain `vr-ide <path>` never reads or
-writes it.
+`vr-ide --session` restores folders, tabs, explorer and terminal panel (terminals start fresh). It is saved in `~/.local/state/vr-ide/session.toml`. Plain `vr-ide <path>` never touches it.
 
 ### Welcome screen
 
-With no file open, the welcome screen shows your project, recent files and workspaces, a
-resource monitor (CPU, RAM, swap, disk), a **Disk Cleanup** button and a Vietnamese solar/lunar
-calendar. `‹` and `›` change the month; a click on a day shows its almanac
-([details](commands.md#calendar)). The monitor runs only while the screen is visible. The disk meter
-turns to a warning colour under 15 % free and an error colour under 5 %.
+With no file open you see your project, recent files and workspaces, a resource monitor, a **Disk Cleanup** button and a Vietnamese solar/lunar calendar (`‹` `›` change the month; click a day for its almanac, [details](commands.md#calendar)).
 
 ## Starting without a folder
 
-`vr-ide --session` starts with no folder when there is no saved session. Then:
+`vr-ide --session` with no saved session starts with no folder.
 
-- The welcome screen shows `No folder open` and a `+ Add workspace` button (`shift+f1`).
-- **Add workspace** opens a folder picker. The folder is added like `/ws add <folder>` does. Nothing
-  already open is closed.
-- Terminals start in your home folder. Project search, replace, New File and New Folder ask you to
-  add a folder first (`/ws open` or `/ws add`).
+- Click `+ Add workspace` (`shift+f1`) to pick a folder.
+- Terminals start in your home folder.
+- Search, replace, New File and New Folder ask you to add a folder first (`/ws open` or `/ws add`).
 
 ### Folder picker
 
@@ -53,7 +35,7 @@ turns to a warning colour under 15 % free and an error colour under 5 %.
 | Move | `up` / `down` / `pageup` / `pagedown`, or the wheel |
 | Go into the folder | `enter`, or double click |
 | Go up one level | `backspace` with the input empty, or `enter` on `..` |
-| Filter | type part of a name; a typed `.` shows hidden folders |
+| Filter | type part of a name |
 | Type a path | text with `/` or `~`, then `enter` |
 | Choose the folder shown | `ctrl+o`, or `[Open this folder]` |
 | Show / hide hidden folders | `ctrl+t` |
@@ -62,65 +44,31 @@ turns to a warning colour under 15 % free and an error colour under 5 %.
 ## Workspace (several folders)
 
 - `vr-ide dir1 dir2 …` opens each folder as a root of one workspace.
-- `vr-ide team.vr-workspace` opens the folders listed in that file (give it alone).
-- The explorer shows one node per folder. A folder that is gone is marked `(missing)`.
-- Copy and paste work across folders. Moving between workspace folders is refused.
-- `/ws add`, `/ws remove`, `/ws save`, `/ws open` and `/ws recent` change the folders
-  ([commands.md](commands.md)).
-- `/ws open` switches the window to other folders. It asks before closing open terminals, then about
-  unsaved files.
-- A folder inside a workspace folder (or one that contains one) cannot be added, and neither can a
-  folder that is already there.
+- `vr-ide team.vr-workspace` opens the folders listed in that file.
+- A missing folder is marked `(missing)`.
+- Copy and paste work across folders. Moving between them is refused.
+- `/ws add`, `/ws remove`, `/ws save`, `/ws open`, `/ws recent` change the folders ([commands.md](commands.md)).
+- `/ws open` asks before closing terminals and unsaved files.
 
-## Files and tabs
+## Files, editing and explorer
+
+All keys are in [keymap.md](keymap.md); the palette (`F1`) lists them too. The main ones:
 
 | Task | Keys |
 |---|---|
-| Open a file by path | `ctrl+o` |
-| Go to File (fuzzy) | `ctrl+p`, or `space` `space` in read mode |
-| New file (created on disk at once) | `ctrl+n` |
-| Save / Save As | `ctrl+s` / `ctrl+shift+s` |
-| Reload the file from disk | palette: Reload File from Disk |
-| Restart vr-ide on the same files | palette: IDE: Reload |
-| Close the tab | `ctrl+w`, or click its `x` |
-| Next / previous tab | `f9` / `shift+f9` |
-| Show the file in the explorer | `ctrl+k`, or double click its tab |
-
-Closing a tab with unsaved changes asks: Save, Discard or Cancel. Discard keeps a copy in the
-[recovery folder](troubleshooting.md#recovery).
-
-## Editing
-
-Files open in read mode so a stray key never changes them. `ctrl+i` edits, `esc` goes back to
-reading. In edit mode `tab` / `shift+tab` indent and outdent.
-
-| Task | Keys |
-|---|---|
+| Open a file by path / Go to File | `ctrl+o` / `ctrl+p` |
+| New file / Save / Save As | `ctrl+n` / `ctrl+s` / `ctrl+shift+s` |
+| Close tab / next / previous | `ctrl+w` / `f9` / `shift+f9` |
 | Edit mode / read mode | `ctrl+i` / `esc` |
-| Undo / redo | `ctrl+z` / `ctrl+y` |
-| Copy / cut / paste | `ctrl+c` / `ctrl+x` / `ctrl+v` |
-| Select all | `ctrl+a` |
-| Extend the selection | `shift` with the arrows, `home`, `end`, `pageup`, `pagedown` |
-| Move by word / to file start or end | `ctrl+left` `ctrl+right` / `ctrl+home` `ctrl+end` |
-| Delete line / duplicate line | `ctrl+d` / `ctrl+l` |
-| Move line up / down | `ctrl+up` / `ctrl+down` |
-| Toggle line comment | `ctrl+/` |
 | Go to Line (`42` or `42:7`) | `ctrl+g` |
+| Show the explorer / reveal the active file | `ctrl+e` / `ctrl+k` |
+| Rename / delete (to the system trash) | `f2` / `delete` |
+
+Closing a tab with unsaved changes asks Save, Discard or Cancel. Discard keeps a copy in the [recovery folder](troubleshooting.md#recovery). Explorer copy, move and rename never overwrite. A right click in the explorer opens a menu; folders also have **Search in Folder** and **Replace in Folder**.
 
 ## Find and replace
 
-`ctrl+f` opens one find box. Its scope is **File** (default) or **Project**; press `ctrl+f` again
-in the box to switch. Matches are highlighted in the editor.
-
-| Task | Keys |
-|---|---|
-| Next / previous match | `f4` / `shift+f4` |
-| Move in the result list | `up` / `down` / `pageup` / `pagedown` |
-| Go to the selected match | `enter` |
-| Replace in the box's scope | `ctrl+r` |
-| Search / replace in the active workspace folder | `ctrl+shift+f` / `ctrl+shift+r` |
-| Switch between find and replace fields | `tab` / `shift+tab` |
-| Close the box | `esc` |
+`ctrl+f` opens the find box. Scope is **File** (default) or **Project**; press `ctrl+f` again to switch. `f4` / `shift+f4` jump between matches. More keys: [keymap.md](keymap.md#the-find-box).
 
 | Query | Searches for |
 |---|---|
@@ -130,137 +78,82 @@ in the box to switch. Matches are highlighted in the editor.
 | `/fo+/i` | the regular expression, ignoring case |
 | `a\/b` | the text `a/b` |
 
-In Project scope press `enter` to search. Results appear grouped by file. Files matched by
-`.gitignore` are skipped; hidden files are searched.
+In Project scope press `enter` to search. Files matched by `.gitignore` are skipped.
 
-Replacing across files is always previewed first:
+Replacing across files is previewed first:
 
-1. Fill in the search and the replace field, then press `enter` in the replace field.
+1. Fill in both fields, then press `enter` in the replace field.
 2. The box lists a preview per file. Nothing is written yet. `space` checks or unchecks a file.
-3. Press `enter`, then choose Replace (Cancel is the default). `esc` closes the preview.
+3. Press `enter`, then choose Replace. `esc` closes the preview.
 
-Open files change in their buffer as one undoable edit and are not saved for you. A file that
-changed on disk after the preview is left alone.
-
-## Explorer
-
-| Task | Keys |
-|---|---|
-| Show and focus / hide | `ctrl+e` |
-| Focus the explorer | `ctrl+b` |
-| Reveal the active file | `ctrl+k` |
-| Back to the editor | `esc` |
-| Open a file / toggle a folder | `enter` |
-| New file or folder | `ctrl+n` |
-| Rename | `f2` |
-| Delete (asks, moves to the system trash) | `delete` |
-| Copy / cut / paste | `ctrl+c` / `ctrl+x` / `ctrl+v` |
-| Show / hide hidden files, ignored files | `ctrl+h` / `ctrl+f6` |
-| Search / replace in the folder under the cursor | `ctrl+shift+s` / `ctrl+shift+r` |
-| Go to File in that folder | `space` `space` |
-
-Copy, move and rename never overwrite an existing item. Ignored files are shown dimmed; set
-`show_ignored = false` to hide them. Names are coloured by kind.
-
-A right click opens a menu with New, Rename, Copy, Cut, Paste and Delete. On a folder it also has
-**Search in Folder** and **Replace in Folder**. With several workspace folders, a root row has
-**Remove Folder from Workspace** (your files stay).
+Open files change in their buffer as one undoable edit and are not saved for you.
 
 ## External changes
 
 If an open file changes on disk:
 
-- No unsaved changes in the tab: it reloads by itself.
-- Unsaved changes: a prompt asks **Reload** (your text is copied to the recovery folder first) or
-  **Keep mine**.
-- When you save a file that changed on disk, vr-ide asks **Keep mine**, **Reload** or **Cancel**
-  (default). It never overwrites someone else's version silently.
+- No unsaved changes: it reloads by itself.
+- Unsaved changes: a prompt asks **Reload** (your text is copied to the recovery folder) or **Keep mine**.
+- Saving over a changed file asks **Keep mine**, **Reload** or **Cancel**.
 
 ## Quit guard
 
-`ctrl+q` quits at once when everything is saved. Otherwise it lists unsaved files and offers Save
-all, Discard or Cancel. It is always one question: running terminals and a running
-[Disk Cleanup](cleanup.md) are named in the same dialog. When the dialog names running work, it
-starts on **Cancel**. Quitting hangs up every terminal's program.
+`ctrl+q` quits at once when everything is saved. Otherwise one dialog lists unsaved files, running terminals and a running [Disk Cleanup](cleanup.md), and offers Save all, Discard or Cancel.
 
 ## Terminal
 
-``ctrl+` `` opens a terminal panel under the editor, running your `$SHELL` in the project root.
-Press it again to hide the panel; the shells keep running. Switching workspace closes terminals
-(it asks first).
+``ctrl+` `` opens a terminal panel running your `$SHELL` in the project root. Press it again to hide the panel; shells keep running.
 
-- A focused terminal gets every key, so `vim` or `htop` work as usual. vr-ide keeps only
-  ``ctrl+` ``, `F1`, `ctrl+f7` (panel position), `ctrl+f8` / `ctrl+f9` (panel size), `F11` (full screen),
-  `ctrl+n` (new terminal) and `ctrl+w` (close terminal).
-- `+` after the tabs opens a terminal; `x` closes one. `f8` / `shift+f8` switch tabs. Drag a tab to
-  reorder, drag the tab bar to resize.
-- `ctrl+f7` or `/term right` / `/term bottom` moves the panel. `terminal_position = "right"` keeps it.
-- `F11` gives the active terminal the whole window; `F11` again restores the layout.
-- When a program exits: "[process exited N] — Enter to restart, ctrl+w to close".
+- A focused terminal gets every key. vr-ide keeps only ``ctrl+` ``, `F1`, `ctrl+f7` (panel position), `ctrl+f8` / `ctrl+f9` (size), `F11` (full screen), `ctrl+n` (new terminal) and `ctrl+w` (close).
+- `+` after the tabs opens a terminal; `x` closes one. `f8` / `shift+f8` switch tabs. Drag a tab to reorder.
+- `/term right` / `/term bottom` move the panel. `terminal_position = "right"` keeps it.
+- `F11` gives the terminal the whole window; press it again to restore.
+- After a program exits: `Enter` restarts, `ctrl+w` closes.
 - `shift+pageup` / `shift+pagedown` and the wheel scroll back (`scrollback`, 10 000 lines).
-  Hold `shift` to select text in programs that use the mouse.
-- Drag to select and copy. `ctrl+shift+c` copies, `ctrl+shift+v` pastes.
-- The panel follows the theme colours.
-- Without the kitty protocol, ``ctrl+` `` arrives as NUL, the same as `ctrl+space`, so programs
-  never see `ctrl+space`. Set `terminal_pass_nul = true` if a program needs it.
+- Drag to select. `ctrl+shift+c` copies, `ctrl+shift+v` pastes. Hold `shift` to select in programs that use the mouse.
+- In a plain terminal, ``ctrl+` `` arrives as `ctrl+space`. Set `terminal_pass_nul = true` if a program needs `ctrl+space`.
 
 ### Links in terminal tabs
 
-`ctrl+click` opens the link under the pointer. A plain click behaves as usual.
+`ctrl+click` opens the link under the pointer.
 
 | What you click | What happens |
 |---|---|
 | An `http` / `https` URL | opens in the browser |
-| An OSC 8 link (`http`, `https`, `file`) | the same; the first click shows the target, the next opens it |
-| `path`, `path:line` or `path:line:col` | opens the file in the editor at that line |
+| An OSC 8 link (`http`, `https`, `file`) | first click shows the target, the next opens it |
+| `path`, `path:line` or `path:line:col` | opens the file at that line |
 
-Other schemes do nothing. In a terminal running `ssh`, `mosh`, `docker` or `kubectl`, only URLs
-open.
+In `ssh`, `mosh`, `docker` or `kubectl` sessions only URLs open.
 
 ## SSH connections in the explorer
 
-The explorer's **SSH** section lists saved connections to Linux servers. Click `+` to add one
-(host, user, password or key file, start folder), then click its row to connect. The server's
-folder fills the explorer and a terminal on the server opens. Editing, search and git run on the
-server. vr-ide uses your system `ssh`, so `~/.ssh/config`, keys and known hosts apply. A new host
-key is confirmed in a dialog.
+The explorer's **SSH** section lists saved connections to Linux servers.
 
-Passwords and passphrases are kept in the system keyring. After a restart the rows come back
-disconnected. The row menu has New Terminal, Disconnect, Edit and Remove.
+1. Click `+` and enter host, user, password or key file, and start folder.
+2. Click the row to connect. The server's folder fills the explorer and a terminal opens.
 
-vr-ide installs one small helper in `~/.vr-ide-server` on the server and nothing else. Remove it
-with **Remove…** or by deleting the folder. More: [remote.md](remote.md).
+Editing, search and git run on the server. vr-ide uses your system `ssh`, so `~/.ssh/config`, keys and known hosts apply. Passwords go in the system keyring. The row menu has New Terminal, Disconnect, Edit and Remove.
+
+vr-ide installs one small helper in `~/.vr-ide-server` on the server. Remove it with **Remove…** or by deleting the folder. More: [remote.md](remote.md).
 
 ## Git
 
-In a git repository the gutter marks changed lines and the status bar shows the branch with
-`↑n ↓n`. Set `git_inline_blame = true` for blame on the cursor line. `shift+f2` shows or hides a blame
-column. On a server, git runs there. vr-ide only reads the repository; use a terminal tab to
-stage, commit, push or pull.
+The gutter marks changed lines and the status bar shows the branch with `↑n ↓n`. `git_inline_blame = true` shows blame on the cursor line. `shift+f2` shows or hides a blame column. vr-ide only reads the repository; use a terminal to stage, commit, push or pull.
 
 ## Disk Cleanup
 
-Open it with **Disk Cleanup…** in the palette or the welcome-screen button. It lists what builds
-and tools leave on disk and removes nothing until you confirm. This machine only. See
-[cleanup.md](cleanup.md).
+Open it from the palette (**Disk Cleanup…**) or the welcome-screen button. It lists what builds and tools leave on disk and removes nothing until you confirm. See [cleanup.md](cleanup.md).
 
 ## Clipboard
 
-Copy and paste use the system clipboard. In the terminal without a display (SSH, console), copying
-uses OSC 52, so the text goes to your local terminal's clipboard. Paste there returns the last text
-copied inside vr-ide; use your terminal's own paste for text from other programs.
+Copy and paste use the system clipboard. Without a display (SSH, console), copying uses OSC 52 and goes to your local terminal's clipboard. Use your terminal's own paste for text from other programs.
 
 ## Window and terminal
 
-vr-ide opens its own window (X11 or Wayland) when a display is available and `--tui` is not given.
-Otherwise it runs in the terminal (SSH, a console, or a build without the window). If the window
-cannot open, it prints why and runs in the terminal.
+vr-ide opens its own window (X11 or Wayland) when a display is available and `--tui` is not given. Otherwise it runs in the terminal. If the window cannot open, it says why and runs in the terminal.
 
-- Closing the window is the same as `ctrl+q`. `SIGTERM` and `ctrl+c` in the starting shell do the
-  same. Closing the starting terminal leaves the window open.
+- Closing the window is the same as `ctrl+q`.
 - Started from a shell, the window keeps that shell busy; add `&` to get the prompt back.
-- Every key your system delivers reaches the window ([keymap.md](keymap.md)). `super` (`cmd`)
-  chords cannot be bound.
-- Vietnamese and other input methods (IBus, Fcitx) work; the text being composed shows at the cursor.
-- The window font is set with `font_family`, `font_size` and `line_height`
-  ([configuration.md](configuration.md#window-font)).
+- `super` (`cmd`) chords cannot be bound ([keymap.md](keymap.md)).
+- Input methods (IBus, Fcitx) work, including Vietnamese.
+- Set the font with `font_family`, `font_size` and `line_height` ([configuration.md](configuration.md#window-font)).

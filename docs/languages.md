@@ -1,9 +1,6 @@
 # Languages
 
-vr-ide colours files with [tree-sitter](https://tree-sitter.github.io/) grammars compiled into the
-binary. The table below lists every language, the file names it is picked for by default (the
-built-in table is `crates/vr-config/defaults/languages.toml`), where its grammar comes from and
-under which licence. Every grammar is MIT-licensed.
+vr-ide colours files with [tree-sitter](https://tree-sitter.github.io/) grammars built into the binary. The table lists each language, the files it is used for by default, and where its grammar comes from. Every grammar is MIT-licensed.
 
 | Language id | Extensions | File names / globs | Grammar source | Version |
 |---|---|---|---|---|
@@ -32,25 +29,15 @@ under which licence. Every grammar is MIT-licensed.
 
 Notes:
 
-- `php_only` and `markdown_inline` are the halves that other languages embed (Blade directives,
-  Markdown paragraphs). They have no extension of their own: a `.php` file is `php`, which
-  handles HTML around `<?php ... ?>`, so a snippet without `<?php` shows as HTML. To open a file
-  as one of them, name it in `languages.toml` (see below).
-- A longer extension wins over a shorter one (`blade.php` before `php`), and a file name or glob
-  wins over an extension.
-- Embedded code is coloured in its own language: `<script>` and `<style>` in HTML and Vue, HTML
-  around PHP, fenced code in Markdown (by its info string or an alias such as `js`, `ts`, `py`).
-- A file with an unknown extension opens as plain text, with no notice.
-- The grammars are linked into the binary (they account for about 14.7 MB of the release size) and each is
-  loaded on first use, so a session that opens no source file pays nothing at startup. A build
-  can leave groups out with `--no-default-features --features <list>` (one cargo feature per
-  grammar group, see `crates/vr-syntax/Cargo.toml`); a language in `languages.toml` whose grammar
-  is missing is named in a startup notice and its files open plain.
+- `php_only` and `markdown_inline` are halves that other languages embed. They have no extension of their own. To use one for a file, name it in `languages.toml` (see below).
+- A longer extension wins over a shorter one (`blade.php` before `php`). A file name or glob wins over an extension.
+- Embedded code is coloured in its own language: `<script>` and `<style>` in HTML and Vue, HTML around PHP, fenced code in Markdown.
+- An unknown extension opens as plain text.
+- A build can leave grammars out with `--no-default-features --features <list>` (see `crates/vr-syntax/Cargo.toml`).
 
 ## Changing the mapping: `languages.toml`
 
-`~/.config/vr-ide/languages.toml` (or `$VR_IDE_CONFIG_DIR/languages.toml`) overrides the built-in
-table field by field; a new `[id]` table adds a language that uses a compiled-in grammar.
+Create `~/.config/vr-ide/languages.toml` (or `$VR_IDE_CONFIG_DIR/languages.toml`) to override the built-in table. A new `[id]` table adds a language that uses a built-in grammar.
 
 ```toml
 # Colour .es6 files as JavaScript (extensions replaces the built-in list, so repeat it).
@@ -74,24 +61,13 @@ extensions = ["j2", "jinja"]
 Fields: `extensions` (without the dot), `files` (exact names or `*` / `?` globs), `aliases` (names
 used by embedded code), `grammar` (defaults to the id).
 
-A table you write takes its extensions, file names and aliases away from every other language (a `[jsonc]` with `extensions = ["json"]` removes `json` from the built-in `json`). A bad table or field is reported at startup and skipped; the built-in value stays.
+A table you write takes its extensions, file names and aliases away from every other language. A bad table is reported at startup and skipped.
 
 ## Large files: `max_highlight_bytes`
 
-`max_highlight_bytes` in `~/.config/vr-ide/settings.toml` (default 10 MiB) is the largest file
-that is highlighted. A larger file opens as plain text with a one-line notice, so the 100 MB
-case stays fast. Smaller files are parsed in the background: the first frame is plain and the
-colours arrive when the parse lands.
+`max_highlight_bytes` in `~/.config/vr-ide/settings.toml` (default 10 MiB) is the largest file that is highlighted. A larger file opens as plain text.
 
 ```toml
 # ~/.config/vr-ide/settings.toml
 max_highlight_bytes = 2097152   # 2 MiB
 ```
-
-## Tests
-
-`crates/vr-ide/src/language_snapshot_tests.rs` opens each sample of
-`crates/vr-syntax/tests/samples/` at 80x24 in the synthwave theme and snapshots a class map
-(`k` keyword, `s` string, `c` comment, `f` function, `t` type, `n` number, `C` constant,
-`v` builtin variable, `p` property, `g` tag, `a` attribute, `o` operator, `u` punctuation,
-`e` escape, `.` plain) under `crates/vr-ide/src/snapshots/`.
