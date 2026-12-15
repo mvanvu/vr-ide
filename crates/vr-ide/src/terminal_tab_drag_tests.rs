@@ -790,3 +790,38 @@ fn an_editor_strip_terminal_tab_is_renamed_from_its_menu() {
     let t = draw(&mut app, 80, 24);
     assert!(row_text(&t, app.layout.tabs.y).contains(">_ db x"));
 }
+
+/// A panel tab whose shell changed folder while an editor-strip terminal is full screen (the
+/// bar is drawn, the panel is not) shows the new folder on the bar, read only on new output.
+#[test]
+fn a_panel_tab_label_follows_its_folder_under_a_strip_full_screen() {
+    let (_d, mut app, _) = crate::terminal_tests::term_app();
+    app.keyboard_enhanced = true;
+    draw(&mut app, 80, 24);
+    crate::terminal_tests::ctrl_backtick(&mut app);
+    crate::terminal_tests::wait_text(&app, "$");
+    draw(&mut app, 80, 24);
+    crate::terminal_tests::typ(&mut app, "mkdir eps; sleep 0.3; cd eps; echo in-$((2+3))\n");
+    crate::terminal_tests::open_ssh(&mut app, "web-prod", TermStatus::Running);
+    draw(&mut app, 80, 24);
+    assert!(term::full_screen(&app));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while app.terminal.label(0) != "eps" {
+        term::refresh(&mut app);
+        assert!(
+            std::time::Instant::now() < deadline,
+            "label {}",
+            app.terminal.label(0)
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let reads = app.terminal.tabs[0].folder_reads;
+    for _ in 0..20 {
+        term::refresh(&mut app);
+        draw(&mut app, 80, 24);
+    }
+    assert_eq!(
+        app.terminal.tabs[0].folder_reads, reads,
+        "no read without new output"
+    );
+}

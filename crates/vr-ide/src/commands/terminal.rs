@@ -1294,12 +1294,13 @@ fn ask_close(app: &mut App, slot: Slot) {
         .foreground_name()
         .unwrap_or_else(|| app.t("terminal.a_program").into());
     let message = app.tf("terminal.close_running", &[("program", &program)]);
-    let mut dialog = ConfirmDialog::new(
+    // Close is the default (Enter, or y); Cancel answers Esc and n (D-UI3-14).
+    let dialog = ConfirmDialog::new(
         app.t("terminal.close_title"),
         message,
         &[app.t("terminal.close_button"), app.t("dialog.cancel")],
-    );
-    dialog.selected = 1;
+    )
+    .with_yes_no(0);
     app.open_dialog(
         DialogWidget::Confirm(dialog),
         DialogAction::CloseTerminal(id),
@@ -2024,6 +2025,9 @@ pub fn refresh(app: &mut App) -> bool {
     let mut changed = false;
     let view = sel_slot(app);
     let shown = shown_editor(app);
+    // An editor-strip terminal in full screen draws the tab bar with the panel hidden: the
+    // panel tabs' labels are kept current there too.
+    let bar_only = full_is_editor(app);
     let p = &mut app.terminal;
     // Editor-strip terminals: the one in the editor area is snapshot by the next frame; the
     // others are refreshed so their strip labels stay current.
@@ -2060,10 +2064,10 @@ pub fn refresh(app: &mut App) -> bool {
         }
         // The active tab is snapshot by the next frame; a hidden panel draws nothing, and not
         // re-arming its Notify keeps a busy background program from waking the loop.
-        if p.visible && i != p.active {
+        if (p.visible && i != p.active) || bar_only {
             tab.refresh();
         }
-        changed |= p.visible;
+        changed |= p.visible || bar_only;
     }
     changed
 }

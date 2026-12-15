@@ -432,6 +432,8 @@ pub struct ConfirmDialog {
     pub guard: Option<Guard>,
     /// Answer given when nobody answers in time ([`ConfirmDialog::timing_out`]).
     pub timeout: Option<Timeout>,
+    /// Button answered by 'y'; 'n' cancels ([`ConfirmDialog::with_yes_no`]).
+    pub yes: Option<usize>,
 }
 
 impl ConfirmDialog {
@@ -448,7 +450,14 @@ impl ConfirmDialog {
             scroll: 0,
             guard: None,
             timeout: None,
+            yes: None,
         }
+    }
+
+    /// 'y' chooses button `yes`, 'n' cancels; `yes` is also the default button (Enter).
+    pub fn with_yes_no(mut self, yes: usize) -> Self {
+        self.yes = Some(yes.min(self.buttons.len().saturating_sub(1)));
+        self.starting_on(yes)
     }
 
     /// Starts with button `i` focused (the default Enter answers). With a guard, `i` is also
@@ -528,6 +537,10 @@ impl ConfirmDialog {
         let before = self.selected;
         match key.code {
             KeyCode::Esc => return Outcome::Cancelled,
+            KeyCode::Char('n' | 'N') if self.yes.is_some() => return Outcome::Cancelled,
+            KeyCode::Char('y' | 'Y') if self.yes.is_some() && key.kind != KeyEventKind::Repeat => {
+                return Outcome::Chosen(self.yes.unwrap_or(0));
+            }
             KeyCode::Enter if key.kind == KeyEventKind::Repeat => {}
             KeyCode::Enter if !self.buttons.is_empty() => {
                 return match self.guard {

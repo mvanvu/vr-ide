@@ -906,19 +906,18 @@ fn x_asks_while_a_program_holds_the_terminal() {
         text.contains("Close terminal?") && text.contains("cat is running"),
         "{text}"
     );
-    // Enter on the default button is Cancel.
-    key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    // Esc and n cancel.
+    key(&mut app, KeyCode::Esc, KeyModifiers::NONE);
     assert!(app.dialog.is_none());
     assert_eq!(app.terminal.tabs.len(), 1);
     assert!(proc_alive(pid));
-    // Esc is Cancel too.
     click_close(&mut app, 0);
     assert!(app.dialog.is_some());
-    key(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    key(&mut app, KeyCode::Char('n'), KeyModifiers::NONE);
+    assert!(app.dialog.is_none());
     assert_eq!(app.terminal.tabs.len(), 1);
-    // Close: Left to the first button, Enter.
+    // Enter on the default button closes.
     click_close(&mut app, 0);
-    key(&mut app, KeyCode::Left, KeyModifiers::NONE);
     key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
     assert!(app.terminal.tabs.is_empty());
     assert!(!app.terminal.visible);
@@ -1963,11 +1962,10 @@ fn ctrl_w_with_a_foreground_program_asks_first() {
         crate::commands::dialog::DialogAction::CloseTerminal(i) if i == id
     ));
     assert_eq!(app.terminal.tabs.len(), 1);
-    key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
-    assert_eq!(app.terminal.tabs.len(), 1, "Cancel is the default");
+    key(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    assert_eq!(app.terminal.tabs.len(), 1, "Esc cancels");
     key(&mut app, KeyCode::Char('w'), KeyModifiers::CONTROL);
-    key(&mut app, KeyCode::Left, KeyModifiers::NONE);
-    key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    key(&mut app, KeyCode::Char('y'), KeyModifiers::NONE);
     assert!(app.terminal.tabs.is_empty());
 }
 
@@ -2395,7 +2393,6 @@ fn an_ssh_tab_never_reads_this_machine_for_its_program() {
                 && !text.contains("cat is running"),
             "{place:?}: {text}"
         );
-        key(&mut app, KeyCode::Left, KeyModifiers::NONE);
         key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
         assert!(app.terminal.editor.is_empty(), "{place:?}");
         term::shutdown(&mut app);
