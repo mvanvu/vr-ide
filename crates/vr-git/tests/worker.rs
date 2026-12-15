@@ -2,7 +2,6 @@
 
 mod common;
 
-use std::os::unix::fs::PermissionsExt;
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
@@ -50,15 +49,13 @@ fn slow_for(f: &Fixture, word: &str, secs: u32) -> Repo {
         .find(|p| p.is_file())
         .unwrap();
     let shim = dir.join("git");
-    std::fs::write(
+    common::write_executable(
         &shim,
-        format!(
+        &format!(
             "#!/bin/sh\ncase \"$*\" in *{word}*) sleep {secs};; esac\nexec '{}' \"$@\"\n",
             real.display()
         ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
     let mut env = f.env();
     for (k, v) in env.iter_mut() {
         if k == "PATH" {

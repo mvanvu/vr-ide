@@ -551,12 +551,7 @@ fn the_driver_list_read_honours_the_call_timeout() {
     let bin = f.tmp.path().join("bin");
     std::fs::create_dir(&bin).unwrap();
     let git = bin.join("git");
-    std::fs::write(&git, "#!/bin/sh\nsleep 5\n").unwrap();
-    std::fs::set_permissions(
-        &git,
-        <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o755),
-    )
-    .unwrap();
+    common::write_executable(&git, "#!/bin/sh\nsleep 5\n");
     let mut path = bin.into_os_string();
     path.push(":/usr/bin:/bin");
     let runner = LocalRunner::new(Options {

@@ -4,7 +4,6 @@
 mod common;
 
 use std::ffi::OsString;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -255,15 +254,13 @@ fn shim_dir(f: &Fixture, body: &str) -> PathBuf {
     let dir = f.tmp.path().join("shim");
     std::fs::create_dir_all(&dir).unwrap();
     let shim = dir.join("git");
-    std::fs::write(
+    common::write_executable(
         &shim,
-        format!(
+        &format!(
             "#!/bin/sh\nREAL='{}'\n{body}\nexec \"$REAL\" \"$@\"\n",
             real_git().display()
         ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
     dir
 }
 
@@ -359,12 +356,10 @@ fn git_in_the_repo_is_never_run_from_a_relative_path_entry() {
     f.commit_all("c");
     let marker = f.tmp.path().join("dotgit.ran");
     let planted = f.dir.join("git");
-    std::fs::write(
+    common::write_executable(
         &planted,
-        format!("#!/bin/sh\ntouch '{}'\n", marker.display()),
-    )
-    .unwrap();
-    std::fs::set_permissions(&planted, std::fs::Permissions::from_mode(0o755)).unwrap();
+        &format!("#!/bin/sh\ntouch '{}'\n", marker.display()),
+    );
     let env = env_with_path(&f, Path::new("."));
     let r = Repo::discover_with(
         &f.dir,

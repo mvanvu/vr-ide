@@ -132,12 +132,41 @@ impl Fixture {
     pub fn marker_script(&self, name: &str) -> (PathBuf, PathBuf) {
         let marker = self.tmp.path().join(format!("{name}.ran"));
         let script = self.tmp.path().join(format!("{name}.sh"));
-        std::fs::write(
+        write_executable(
             &script,
-            format!("#!/bin/sh\ntouch '{}'\ncat\n", marker.display()),
-        )
-        .unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+            &format!("#!/bin/sh\ntouch '{}'\ncat\n", marker.display()),
+        );
         (script, marker)
     }
+}
+
+/// Create `path` as an executable (mode 0755) holding `text`, without this process ever opening
+/// it for writing.
+///
+/// Test threads fork git all the time. A child forked while this process holds a file open for
+/// writing keeps a copy of that descriptor until its own exec, and the kernel refuses to exec a
+/// file that is open for writing anywhere (ETXTBSY). Close-on-exec cannot close that window and a
+/// rename keeps the same inode, so the text goes to a sibling file and a `cp` child process writes
+/// the executable: its write descriptor lives only in that child, which has exited when this
+/// returns.
+pub fn write_executable(path: &Path, text: &str) {
+    let mut src = path.as_os_str().to_owned();
+    src.push(".src");
+    let src = PathBuf::from(src);
+    std::fs::write(&src, text).unwrap();
+    let status = Command::new("cp")
+        .arg("--")
+        .arg(&src)
+        .arg(path)
+        .stdin(std::process::Stdio::null())
+        .status()
+        .unwrap();
+    assert!(
+        status.success(),
+        "cp {} {}: {status}",
+        src.display(),
+        path.display()
+    );
+    std::fs::remove_file(&src).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
 }

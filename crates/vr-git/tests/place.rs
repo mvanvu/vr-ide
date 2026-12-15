@@ -11,7 +11,6 @@ use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
@@ -145,16 +144,14 @@ fn twin() -> Twin {
     fs::create_dir_all(&shim_dir).unwrap();
     let spawned = root.join("spawned.log");
     let shim = shim_dir.join("git");
-    fs::write(
+    common::write_executable(
         &shim,
-        format!(
+        &format!(
             "#!/bin/sh\necho run >> '{}'\nexec '{}' \"$@\"\n",
             spawned.display(),
             real_git().display()
         ),
-    )
-    .unwrap();
-    fs::set_permissions(&shim, fs::Permissions::from_mode(0o755)).unwrap();
+    );
     Twin {
         local,
         server,
