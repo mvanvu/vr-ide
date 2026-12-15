@@ -737,4 +737,70 @@ mod tests {
             }
         }
     }
+
+    fn spread(c: Color) -> i32 {
+        let (r, g, b) = rgb(c);
+        let (r, g, b) = (i32::from(r), i32::from(g), i32::from(b));
+        r.max(g).max(b) - r.min(g).min(b)
+    }
+
+    fn blue_dominant(c: Color) -> bool {
+        let (r, g, b) = rgb(c);
+        b >= r.saturating_add(30) && b >= g.saturating_add(30)
+    }
+
+    /// In 256-colour mode text, dim text and the surfaces stay neutral grey, and the selection and
+    /// the accent stay blue: the contrast fitting must not drift hues (D-UI3-2).
+    #[test]
+    fn the_256_colour_palette_keeps_neutral_greys_and_a_blue_accent() {
+        let t = Theme::with_depth(ColorDepth::Indexed256);
+        let neutral = [
+            ("text fg", t.text.fg),
+            ("text bg", t.text.bg),
+            ("dim", t.dim.fg),
+            ("tab_inactive", t.tab_inactive.fg),
+            ("bar", t.tab_bar.bg),
+            ("popup", t.popup.bg),
+            ("input", t.input.bg),
+            ("tab_active bg", t.tab_active.bg),
+        ];
+        for (name, c) in neutral {
+            let c = c.unwrap();
+            assert!(
+                spread(c) <= 20,
+                "{name} drifted from grey: {c:?} {:?}",
+                rgb(c)
+            );
+        }
+        let blue = [
+            ("selection", t.selection.bg),
+            ("list_selected", t.list_selected.bg),
+            ("accent", t.info.fg),
+            ("button_selected", t.button_selected.bg),
+        ];
+        for (name, c) in blue {
+            let c = c.unwrap();
+            assert!(blue_dominant(c), "{name} is not blue: {c:?} {:?}", rgb(c));
+        }
+    }
+
+    /// The status bar badges use the one accent or neutral tones, never a second hue.
+    #[test]
+    fn mode_badges_use_the_accent_or_neutral_tones_only() {
+        for depth in BOTH {
+            let t = Theme::with_depth(depth);
+            for (name, s) in [
+                ("read", t.mode_read),
+                ("edit", t.mode_edit),
+                ("term", t.mode_term),
+            ] {
+                let bg = s.bg.unwrap();
+                assert!(
+                    spread(bg) <= 20 || blue_dominant(bg),
+                    "{depth:?} {name} badge {bg:?} {:?}",
+                    rgb(bg)
+                );
+            }
+        }
+    }
 }

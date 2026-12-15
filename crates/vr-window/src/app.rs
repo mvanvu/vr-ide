@@ -73,8 +73,6 @@ pub trait WindowOps {
     fn set_cursor(&mut self, shape: CursorShape, blinking: bool);
     /// The cell where the IME puts its candidate window (`None`: no cursor shown).
     fn set_ime_cell(&mut self, cell: Option<(u16, u16)>);
-    /// The title bar's light or dark variant (the app's theme changed).
-    fn set_theme(&mut self, dark: bool);
 }
 
 /// The app side of the window: vr-ide's loop.
@@ -203,10 +201,6 @@ impl WindowOps for Control {
 
     fn set_ime_cell(&mut self, cell: Option<(u16, u16)>) {
         self.ime.set_cell(cell);
-    }
-
-    fn set_theme(&mut self, dark: bool) {
-        self.window.set_theme(Some(window_theme(dark)));
     }
 }
 

@@ -18,9 +18,9 @@ const BAR: Surface = (0x181a1f, 233);
 const RAISED: Surface = (0x262a31, 235);
 const INPUT: Surface = (0x1b1d22, 233);
 /// Selected text and terminal selection.
-const SELECTION: Surface = (0x2c4462, 60);
+const SELECTION: Surface = (0x2c4462, 24);
 /// Selected list row.
-const PICKED: Surface = (0x34506f, 61);
+const PICKED: Surface = (0x34506f, 25);
 const FOUND: Surface = (0x4a3d1c, 58);
 const DIFF_ADDED: Surface = (0x1f3526, 22);
 const DIFF_REMOVED: Surface = (0x3b2225, 52);
@@ -34,9 +34,9 @@ const OK: u32 = 0x6fae73;
 const WARNING: u32 = 0xd9aa5a;
 const ERROR: u32 = 0xe07a7b;
 const MATCHED: u32 = 0xecc87a;
-const READ: u32 = 0x7ba3cf;
-const EDIT: u32 = 0x7fb083;
-const TERM: u32 = 0xcfa86a;
+const READ: u32 = ACCENT;
+const EDIT: u32 = 0xd0d4da;
+const TERM: u32 = 0x9aa1ab;
 
 /// Neutral terminal tones: black, red, green, yellow, blue, magenta, cyan, white, then the
 /// bright eight, a step lighter.

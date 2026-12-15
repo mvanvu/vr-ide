@@ -27,8 +27,6 @@ struct FakeOps {
     titles: Vec<String>,
     cursors: Vec<(Drawn, bool)>,
     ime: Vec<Option<(u16, u16)>>,
-    /// `true`: dark title bar.
-    themes: Vec<bool>,
 }
 
 impl WindowOps for FakeOps {
@@ -42,10 +40,6 @@ impl WindowOps for FakeOps {
 
     fn set_ime_cell(&mut self, cell: Option<(u16, u16)>) {
         self.ime.push(cell);
-    }
-
-    fn set_theme(&mut self, dark: bool) {
-        self.themes.push(dark);
     }
 }
 
