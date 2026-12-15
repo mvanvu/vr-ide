@@ -34,3 +34,6 @@ tracing.workspace = true
 tempfile.workspace = true
 # Fakes tied to the test process (`testutil::tie_to_test`).
 vr-core = { workspace = true, features = ["test-util"] }
+# Turns the testkit feature on for this package's own tests, so the helper binary they start
+# runs a plain `/bin/sh` in place of the account's login shell (`ServeOptions.shell`).
+vr-server = { path = ".", features = ["testkit"] }

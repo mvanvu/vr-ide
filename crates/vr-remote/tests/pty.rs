@@ -949,6 +949,28 @@ mod pty {
         assert!(!home.exists(), "{} is left behind", home.display());
     }
 
+    /// A testkit server's terminal runs a plain `/bin/sh` (argv[0] `sh`, no login start-up
+    /// files) with the server's own home, never the account's login shell or home.
+    #[test]
+    fn a_testkit_shell_is_plain_sh_with_the_home_of_its_server() {
+        let (_d, remote, _h) = fixture();
+        let mut l = split(remote.spawn_pty(req(Program::Shell)).unwrap());
+        let pid = l.control.pid().unwrap();
+        let home = started_with(pid, "HOME").expect("the shell has a HOME");
+        type_in(&mut l, "echo \"Z[$0|$HOME]\"$((2+3))\n");
+        let text = l.out.until("]5", T);
+        assert!(
+            text.contains(&format!("Z[sh|{}]5", home.display())),
+            "{text}"
+        );
+        assert_ne!(
+            Some(&home),
+            std::env::var_os("HOME").map(PathBuf::from).as_ref()
+        );
+        let exe = std::fs::canonicalize(format!("/proc/{pid}/exe")).unwrap();
+        assert_eq!(exe, std::fs::canonicalize("/bin/sh").unwrap());
+    }
+
     #[test]
     fn kill_signal_ends_the_program_and_closing_the_tab_ends_its_process_on_the_server() {
         let (_d, remote, _h) = fixture();

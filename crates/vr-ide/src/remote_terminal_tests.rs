@@ -223,9 +223,9 @@ impl Clock for NoWait {
 // ---- AC-R9: the shell runs on the server -----------------------------------------------------
 
 #[test]
-fn remote_terminal_new_tab_runs_the_hosts_login_shell_in_the_workspace_folder() {
+fn remote_terminal_new_tab_runs_the_servers_shell_in_the_workspace_folder() {
     let (_d, root) = project();
-    let (mut app, s) = remote_app(&root);
+    let (mut app, _s) = remote_app(&root);
     new_terminal(&mut app);
     let t = tab(&app);
     assert!(
@@ -239,13 +239,13 @@ fn remote_terminal_new_tab_runs_the_hosts_login_shell_in_the_workspace_folder() 
     );
     line(&mut app, "echo R24:$PWD:$((6*7))");
     wait_text(&app, &format!("R24:{}:42", root.display()));
-    // The server's login shell, not vr-ide's local `$SHELL` override.
-    line(&mut app, "echo R24shell:$0");
-    let screen = wait_text(&app, "R24shell:-");
-    let shell = s.remote.info().shell.file_name().unwrap().to_string_lossy();
+    // The server's shell, not vr-ide's local `$SHELL` override: a test server starts a plain
+    // `/bin/sh` in place of the account's login shell (vr_server::pty::TestShell).
+    line(&mut app, "echo R24shell:$0:$((3*3))");
+    let screen = wait_text(&app, "R24shell:sh:9");
     assert!(
-        screen.contains(&format!("R24shell:-{shell}")),
-        "a login shell of the host ({shell}):\n{screen}"
+        !screen.contains("R24shell:-"),
+        "not a login shell:\n{screen}"
     );
 }
 

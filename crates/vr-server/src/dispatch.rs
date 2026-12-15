@@ -31,6 +31,7 @@ pub struct Ctx {
     log: Log,
     fs_prefix: Option<std::path::PathBuf>,
     shell_home: Option<std::path::PathBuf>,
+    test_shell: Option<pty::TestShell>,
     pub fs_read: fs_read::State,
     pub fs_write: fs_write::State,
     pub watch: watch::State,
@@ -47,6 +48,7 @@ impl Ctx {
             log,
             fs_prefix,
             shell_home: None,
+            test_shell: None,
             fs_read: fs_read::State::default(),
             fs_write: fs_write::State::default(),
             watch: watch::State::default(),
@@ -77,6 +79,19 @@ impl Ctx {
     /// `None` in a release build: the shell then has the helper's own `HOME`.
     pub fn shell_home(&self) -> Option<&Path> {
         self.shell_home.as_deref()
+    }
+
+    /// This context with `shell` started in place of the account's login shell
+    /// (`ServeOptions.shell`).
+    pub(crate) fn with_test_shell(mut self, shell: Option<pty::TestShell>) -> Ctx {
+        self.test_shell = shell;
+        self
+    }
+
+    /// Testkit only (`ServeOptions.shell`): the shell a terminal starts in place of the
+    /// account's login shell. Always `None` in a release build.
+    pub fn test_shell(&self) -> Option<&pty::TestShell> {
+        self.test_shell.as_ref()
     }
 
     /// Whether the connection still accepts frames (false after a drop or shutdown).
