@@ -6284,3 +6284,17 @@ Verdict: QC_PASS. Parent was 8dcda3dd^ (259a4038): e92bf068 resolves to a tree, 
 | SEC | pass | finish/assert_refused unchanged; sibling sleep as master is a real non-ancestor, depth independent; liveness assert added. Judgement: at least as strong. |
 | BASE-16 | pass | same sleep spawn/kill/wait pattern as askpass_tests.rs |
 | leftover processes | pass | kill+wait in test; pgrep showed no stray sleep |
+
+## FR-CI2
+Verify (single verifier), commit cf5348bf, test-only (+21 lines, 3 files, no deletions, no assertion/timeout touched).
+Evidence (worktree, forced-interleaving mutation of supervisor.rs: worker thread sleeps 300 ms, +200 ms if not halted): `cargo test -p vr-ide --lib ssh_conn` on cf5348bf = 361 pass / 0 fail; with the ssh_conn test files of cf5348bf^ = 5 FAILED (same timeouts: "waiting for the end shows" lifecycle_tests.rs:492, "Reconnecting{n:1}" stuck in flow tests).
+Findings: none blocking. Note: old supervisor is stopped via Life::take_supervisor + stop (join) - existing helpers, no new helper.
+
+## Rule check
+| Rule | Result |
+|---|---|
+| BASE-3 | pass: 5 tests red on ^ and green on cf5348bf under the mutation |
+| Oracle (SEC) | pass: only additions; no assertion/timeout loosened; restarts-cell, disconnect/remove, reconnecting 1/2/3 -> offline -> retry checks intact |
+| BASE-16 | pass: reuses Life::take_supervisor and Supervisor::stop; same 3-line snippet repeated 4x in tests (minor, could be a helper) |
+| Product defect hidden | none new; only the known latent Worker::run write (FR-SUP) |
+| BASE-50/51/54 | pass: worktree and qc folder removed, project tree untouched |
