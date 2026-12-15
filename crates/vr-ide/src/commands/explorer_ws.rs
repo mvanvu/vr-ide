@@ -256,9 +256,9 @@ pub fn menu_items(app: &App, kind: &SshRowKind) -> Vec<Item> {
     };
     match kind {
         SshRowKind::Workspace(i) => {
-            let (open, missing) = entry(app, *i).map_or((false, false), |e| (e.current, e.missing));
+            let open = entry(app, *i).is_some_and(|e| e.current);
             vec![
-                item(app.t("ws.menu_open"), WsAction::Open(*i), !open && !missing),
+                item(app.t("ws.menu_open"), WsAction::Open(*i), !open),
                 item(
                     app.t("ws.menu_save_as"),
                     WsAction::SaveAs,
@@ -304,6 +304,9 @@ fn open(app: &mut App, i: usize) {
             return;
         }
         app.explorer.ws_sync.missing.retain(|m| m != &e.entry);
+        // The restored folder ends the notice that it was missing.
+        let gone = app.tf("ws.missing_open", &[("name", &e.name)]);
+        app.notices.retain(|n| n.text != gone);
         let v = view(app);
         app.explorer.set_ws(v);
     }
