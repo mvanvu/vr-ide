@@ -127,6 +127,17 @@ pub struct WsSync {
     checked: Vec<RecentWorkspace>,
     /// The answer of the running check.
     rx: Option<std::sync::mpsc::Receiver<Vec<RecentWorkspace>>>,
+    /// The look at one row marked missing, started by its Enter / click / menu Open.
+    recheck: Option<Recheck>,
+}
+
+/// The off-thread look at one entry a user asked to open although it was marked missing.
+#[derive(Debug)]
+struct Recheck {
+    entry: RecentWorkspace,
+    name: String,
+    /// Whether the entry is still missing.
+    rx: std::sync::mpsc::Receiver<bool>,
 }
 
 /// A copy has no running check: its list counts as not checked yet, so the next sync checks it.
@@ -137,6 +148,7 @@ impl Clone for WsSync {
             missing: self.missing.clone(),
             checked: Vec::new(),
             rx: None,
+            recheck: None,
         }
     }
 }
@@ -145,6 +157,11 @@ impl WsSync {
     /// Whether a check of the entries is still running.
     pub fn checking(&self) -> bool {
         self.rx.is_some()
+    }
+
+    /// Whether the look at one row the user asked to open is still running.
+    pub fn rechecking(&self) -> bool {
+        self.recheck.is_some()
     }
 
     /// Test seam: a running check whose thread ended without an answer, for `checked`.
@@ -192,6 +209,9 @@ pub fn sync(app: &mut App) {
         return;
     }
     let mut changed = false;
+    if finish_recheck(app) {
+        changed = true;
+    }
     if let Some(rx) = &app.explorer.ws_sync.rx {
         match rx.try_recv() {
             Ok(missing) => {
@@ -298,21 +318,61 @@ fn open(app: &mut App, i: usize) {
         return;
     }
     if e.missing {
-        // The mark is from the last check: look at this one entry again before refusing.
-        if is_missing(&e.entry) {
-            app.warn(app.tf("ws.missing_open", &[("name", &e.name)]));
-            return;
+        // The mark is from the last check: look at this one entry again, off the UI thread;
+        // `finish_recheck` opens it or says it is missing when the answer comes.
+        if app.explorer.ws_sync.recheck.is_none() {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let entry = e.entry.clone();
+            let looked = entry.clone();
+            std::thread::spawn(move || {
+                let _ = tx.send(is_missing(&looked));
+            });
+            app.explorer.ws_sync.recheck = Some(Recheck {
+                entry,
+                name: e.name.clone(),
+                rx,
+            });
         }
-        app.explorer.ws_sync.missing.retain(|m| m != &e.entry);
-        // The restored folder ends the notice that it was missing.
-        let gone = app.tf("ws.missing_open", &[("name", &e.name)]);
-        app.notices.retain(|n| n.text != gone);
-        let v = view(app);
-        app.explorer.set_ws(v);
+        return;
     }
-    if let Err(msg) = open_entry(app, &e.entry) {
+    open_checked(app, &e.entry);
+}
+
+fn open_checked(app: &mut App, entry: &RecentWorkspace) {
+    if let Err(msg) = open_entry(app, entry) {
         app.warn(app.tf("ws.error", &[("error", &msg)]));
     }
+}
+
+/// Takes the answer of the one-entry look started by `open`, if it has come: a folder that
+/// is back opens and ends its missing notice, otherwise the missing notice shows. Returns
+/// whether it finished.
+fn finish_recheck(app: &mut App) -> bool {
+    let Some(r) = &app.explorer.ws_sync.recheck else {
+        return false;
+    };
+    let missing = match r.rx.try_recv() {
+        Ok(m) => m,
+        Err(std::sync::mpsc::TryRecvError::Empty) => return false,
+        // The look died without an answer: treated as missing, a new Enter looks again.
+        Err(std::sync::mpsc::TryRecvError::Disconnected) => true,
+    };
+    let Some(r) = app.explorer.ws_sync.recheck.take() else {
+        return false;
+    };
+    let gone = app.tf("ws.missing_open", &[("name", &r.name)]);
+    if missing {
+        app.warn(gone);
+        return true;
+    }
+    app.explorer.ws_sync.missing.retain(|m| m != &r.entry);
+    // The restored folder ends the notice that it was missing.
+    app.notices.retain(|n| n.text != gone);
+    let v = view(app);
+    app.explorer.set_ws(v);
+    open_checked(app, &r.entry);
+    app.dirty = true;
+    true
 }
 
 /// Opens a recent-list entry in place of the open workspace; its file or folders are read off

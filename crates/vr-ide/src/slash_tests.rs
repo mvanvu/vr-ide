@@ -841,7 +841,7 @@ fn opening_the_open_workspace_changes_nothing() {
 fn settle_ws(app: &mut App) {
     for _ in 0..500 {
         crate::commands::explorer_ws::sync(app);
-        if !app.explorer.ws_sync.checking() {
+        if !app.explorer.ws_sync.checking() && !app.explorer.ws_sync.rechecking() {
             return;
         }
         std::thread::sleep(Duration::from_millis(10));
@@ -885,6 +885,7 @@ fn a_recent_entry_with_a_missing_folder_is_marked_and_not_opened() {
     let before = root_paths(&app);
     app.notices.clear();
     run(&mut app, WsAction::Open(1));
+    settle_ws(&mut app);
     assert_eq!(root_paths(&app), before, "nothing opened");
     assert!(notices(&app).contains("is missing"), "{}", notices(&app));
     run(&mut app, WsAction::Forget(1));
@@ -903,6 +904,7 @@ fn a_restored_folder_marked_missing_opens() {
     assert!(app.explorer.ws.clone().unwrap().entries[1].missing);
     std::fs::create_dir(d.path().join("other")).unwrap();
     run(&mut app, WsAction::Open(1));
+    settle_ws(&mut app);
     assert_eq!(root_paths(&app), gone.roots, "the restored folder opened");
     assert!(!notices(&app).contains("is missing"), "{}", notices(&app));
 }
@@ -923,9 +925,11 @@ fn the_menu_open_rechecks_a_missing_row_and_ends_its_notice() {
     assert!(matches!(items[0].action, MenuAction::Ws(WsAction::Open(1))));
     assert!(items[0].enabled, "Open is offered on a missing row");
     run(&mut app, WsAction::Open(1));
+    settle_ws(&mut app);
     assert!(notices(&app).contains("is missing"), "{}", notices(&app));
     std::fs::create_dir(d.path().join("other")).unwrap();
     run(&mut app, WsAction::Open(1));
+    settle_ws(&mut app);
     assert_eq!(root_paths(&app), gone.roots, "the restored folder opened");
     assert!(!notices(&app).contains("is missing"), "{}", notices(&app));
 }
@@ -1877,4 +1881,28 @@ mod same_path_decoys {
         let got = f.clip.contents().unwrap();
         assert!(got == "deep.txt" || got == "src/deep.txt", "{got}");
     }
+}
+
+/// Open on a row marked missing returns with its one-entry look still pending: nothing is
+/// decided, shown or opened on the caller's thread; the next syncs deliver the answer.
+#[test]
+fn opening_a_missing_row_leaves_the_look_pending_off_the_ui_thread() {
+    use crate::commands::explorer_ws::{WsAction, run};
+    let (d, mut app) = ws_app();
+    let gone = folder_entry(&d, &["other"]);
+    std::fs::remove_dir(d.path().join("other")).unwrap();
+    app.recent_workspaces.entries = vec![app.workspace.recent_entry(), gone.clone()];
+    settle_ws(&mut app);
+    std::fs::create_dir(d.path().join("other")).unwrap();
+    let before = root_paths(&app);
+    run(&mut app, WsAction::Open(1));
+    assert!(app.explorer.ws_sync.rechecking(), "the look is pending");
+    assert_eq!(
+        root_paths(&app),
+        before,
+        "nothing opened by the call itself"
+    );
+    settle_ws(&mut app);
+    assert!(!app.explorer.ws_sync.rechecking());
+    assert_eq!(root_paths(&app), gone.roots, "the answer opened the folder");
 }
