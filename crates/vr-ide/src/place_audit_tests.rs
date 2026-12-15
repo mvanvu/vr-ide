@@ -154,8 +154,9 @@ const MARKED: &[(&str, &str, usize)] = &[
     // S13a: `list_on` and `OpFs::back` hand a place's answer back to that place; S13b: the
     // first folder of a place for a new file there (`Root::on`); S13c: a section's named folders.
     ("commands/explorer.rs", "own-place", 4),
-    // The save-as of the WORKSPACES section checks its own file on this disk, past the place guard.
-    ("commands/explorer_ws.rs", "guarded", 1),
+    // The save-as of the WORKSPACES section checks its own file on this disk, past the place
+    // guard; the existence check of the recent list (two lines) is this disk's too.
+    ("commands/explorer_ws.rs", "guarded", 3),
     // S13a: the local save of a LOCAL document (`.save()`).
     ("commands/file.rs", "guarded", 8),
     // S13b: Save As of a LOCAL document takes its target as a `LocalPath` (version and write).

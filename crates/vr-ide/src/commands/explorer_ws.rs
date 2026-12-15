@@ -146,6 +146,20 @@ impl WsSync {
     pub fn checking(&self) -> bool {
         self.rx.is_some()
     }
+
+    /// Test seam: a running check whose thread ended without an answer, for `checked`.
+    #[cfg(test)]
+    pub fn fake_dead_check(&mut self, checked: Vec<RecentWorkspace>) {
+        let (_tx, rx) = std::sync::mpsc::channel();
+        self.rx = Some(rx);
+        self.checked = checked;
+    }
+
+    /// Test seam: the list the last check was started for.
+    #[cfg(test)]
+    pub fn checked_len(&self) -> usize {
+        self.checked.len()
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -158,10 +172,12 @@ struct WsKey {
 /// Whether an entry's file, or any of its folders, is gone.
 fn is_missing(e: &RecentWorkspace) -> bool {
     match &e.file {
+        // place: guarded (recent workspaces are this disk's; the section is shown only in a local window)
         Some(f) => std::fs::metadata(f).is_err(),
         None => e
             .roots
             .iter()
+            // place: guarded (same: this disk's recent folders)
             .any(|r| !std::fs::metadata(r).is_ok_and(|m| m.is_dir())),
     }
 }
@@ -183,7 +199,12 @@ pub fn sync(app: &mut App) {
                 app.explorer.ws_sync.rx = None;
                 changed = true;
             }
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => app.explorer.ws_sync.rx = None,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                // The check died without an answer: the list counts as not checked.
+                app.explorer.ws_sync.rx = None;
+                app.explorer.ws_sync.checked = Vec::new();
+                changed = true;
+            }
             Err(std::sync::mpsc::TryRecvError::Empty) => {}
         }
     }
@@ -277,8 +298,14 @@ fn open(app: &mut App, i: usize) {
         return;
     }
     if e.missing {
-        app.warn(app.tf("ws.missing_open", &[("name", &e.name)]));
-        return;
+        // The mark is from the last check: look at this one entry again before refusing.
+        if is_missing(&e.entry) {
+            app.warn(app.tf("ws.missing_open", &[("name", &e.name)]));
+            return;
+        }
+        app.explorer.ws_sync.missing.retain(|m| m != &e.entry);
+        let v = view(app);
+        app.explorer.set_ws(v);
     }
     if let Err(msg) = open_entry(app, &e.entry) {
         app.warn(app.tf("ws.error", &[("error", &msg)]));

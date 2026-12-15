@@ -891,6 +891,40 @@ fn a_recent_entry_with_a_missing_folder_is_marked_and_not_opened() {
     assert_eq!(app.recent_workspaces.entries.len(), 1, "Forget still works");
 }
 
+/// A folder marked missing that is back opens on Enter: the one entry is checked again.
+#[test]
+fn a_restored_folder_marked_missing_opens() {
+    use crate::commands::explorer_ws::{WsAction, run};
+    let (d, mut app) = ws_app();
+    let gone = folder_entry(&d, &["other"]);
+    std::fs::remove_dir(d.path().join("other")).unwrap();
+    app.recent_workspaces.entries = vec![app.workspace.recent_entry(), gone.clone()];
+    settle_ws(&mut app);
+    assert!(app.explorer.ws.clone().unwrap().entries[1].missing);
+    std::fs::create_dir(d.path().join("other")).unwrap();
+    run(&mut app, WsAction::Open(1));
+    assert_eq!(root_paths(&app), gone.roots, "the restored folder opened");
+    assert!(!notices(&app).contains("is missing"), "{}", notices(&app));
+}
+
+/// A check thread that ended without an answer leaves the list not checked, so the next sync
+/// checks it again.
+#[test]
+fn a_dead_check_thread_makes_the_list_checked_again() {
+    use crate::commands::explorer_ws::sync;
+    let (_d, mut app) = ws_app();
+    app.recent_workspaces.entries = vec![app.workspace.recent_entry()];
+    settle_ws(&mut app);
+    app.explorer
+        .ws_sync
+        .fake_dead_check(app.recent_workspaces.entries.clone());
+    // The dead check is noticed and the list re-checked in the same sync.
+    sync(&mut app);
+    assert!(app.explorer.ws_sync.checking(), "a new check was started");
+    settle_ws(&mut app);
+    assert_eq!(app.explorer.ws_sync.checked_len(), 1);
+}
+
 /// Save current as on a folder-only entry leaves one row for those folders: the file's.
 #[test]
 fn saving_the_workspace_replaces_its_folder_only_entry() {
