@@ -433,10 +433,8 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App, theme: &Theme) {
             let capture = spans
                 .get(k)
                 .filter(|(r, _)| r.start <= byte)
-                .filter(|_| theme.syntax_on_highlight || !(sel || found))
                 .map(|&(_, cap)| cap);
-            // Syntax colours stay under the selection and find matches when the theme allows
-            // it; only the background says which one it is.
+            // Syntax colours stay under the selection and find matches; only the background says which one it is.
             let style = match capture {
                 Some(cap) => {
                     // On the row's own background (a diff's added / removed lines).

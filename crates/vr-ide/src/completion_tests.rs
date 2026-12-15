@@ -236,10 +236,10 @@ fn existing_palette_keys_still_work() {
     key(app, KeyCode::Tab);
     assert_eq!(input(app), "/term bottom");
     // Tab outside slash mode does nothing and keeps the palette.
-    crate::slash_tests::set(app, "theme");
+    crate::slash_tests::set(app, "hello");
     key(app, KeyCode::Tab);
     assert_eq!(app.focus, Focus::Palette);
-    assert_eq!(input(app), "theme");
+    assert_eq!(input(app), "hello");
 }
 
 // ---- rendering ------------------------------------------------------------------------------

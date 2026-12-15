@@ -237,7 +237,7 @@ fn panel(app: &mut App, w: u16, h: u16) -> String {
     let area = Rect::new(0, 0, w, h);
     let mut buf = Buffer::empty(area);
     app.explorer.visible = true;
-    crate::ui::explorer::render(&mut buf, area, app, &crate::theme::Theme::dark());
+    crate::ui::explorer::render(&mut buf, area, app, &crate::theme::Theme::default());
     (0..h)
         .map(|y| {
             (0..w)

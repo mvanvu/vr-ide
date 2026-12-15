@@ -572,16 +572,6 @@ impl App {
         for w in self.syntax.take_startup_notices() {
             self.warn(w);
         }
-        if crate::theme::Theme::named(&self.settings.theme).is_none() {
-            let msg = self.tf(
-                "app.unknown_theme",
-                &[
-                    ("theme", &format!("{:?}", self.settings.theme)),
-                    ("default", &crate::theme::DEFAULT_THEME),
-                ],
-            );
-            self.warn(msg);
-        }
     }
 
     /// Records whether the terminal reports keys with the kitty protocol; without it, lists

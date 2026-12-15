@@ -14,7 +14,7 @@ It opens its own window, or runs in the terminal over SSH.
 - **SSH:** open, edit and search folders on a remote server.
 - **Git:** changed-line marks, branch, and blame.
 - **Safe saves:** never overwrites changes made elsewhere, and recovers unsaved text after a crash.
-- **Window:** X11 and Wayland, Vietnamese input, custom font and themes.
+- **Window:** X11 and Wayland, Vietnamese input, custom font.
 - **Not yet:** LSP.
 
 ## Requirements

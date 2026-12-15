@@ -8,7 +8,7 @@
 /// Where a command may run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Where {
-    /// Touches no workspace path (editing the buffer, panels, the theme).
+    /// Touches no workspace path (editing the buffer, panels).
     Any,
     /// Acts on a place's workspace: the place of the object it acts on (a document, a result,
     /// an explorer row) or else the active place (`App::active_place`), through that place's
@@ -139,7 +139,6 @@ pub const SLASH: &[(&str, Where)] = &[
     ("ws save", WORKSPACE_FILE),
     ("ws open", Placed),
     ("ws recent", RECENT_WORKSPACES),
-    ("theme", Any),
     ("hidden", Placed),
     ("ignored", Placed),
     ("set", Any),

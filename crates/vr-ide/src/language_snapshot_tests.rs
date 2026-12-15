@@ -1,5 +1,5 @@
 //! One snapshot per language (M4-4): each sample of `vr-syntax` is opened in the editor, drawn
-//! at 80x24 in the synthwave theme once its highlighter is ready, and the editor's text area is
+//! at 80x24 in the theme once its highlighter is ready, and the editor's text area is
 //! captured as a class map (one letter per cell) instead of colours, so a theme tweak does not
 //! churn the snapshots.
 
@@ -19,7 +19,7 @@ use crate::ui::{editor_view, render_with};
 const WAIT: Duration = Duration::from_secs(20);
 
 fn theme() -> Theme {
-    Theme::synthwave_with(ColorDepth::TrueColor)
+    Theme::with_depth(ColorDepth::TrueColor)
 }
 
 /// The letter of a class in the map; `.` is plain text.
@@ -118,7 +118,7 @@ fn shoot(name: &str, content: &str, languages: Option<&str>) -> Shot {
     let (mut text, mut map) = (Vec::new(), Vec::new());
     for y in 0..lines {
         // The class of a cell comes from the highlighter's spans (several classes share a
-        // synthwave colour, so colours alone are ambiguous); the drawn colour of the same cell
+        // theme colour, so colours alone are ambiguous); the drawn colour of the same cell
         // is then checked against the theme's colour for that class.
         let line = rope.line(y);
         let start = rope.line_to_byte(y);

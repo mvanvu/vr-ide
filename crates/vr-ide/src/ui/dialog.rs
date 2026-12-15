@@ -1800,7 +1800,7 @@ mod tests {
         rows: u16,
     ) -> ratatui::Terminal<ratatui::backend::TestBackend> {
         let mut t = ratatui::Terminal::new(ratatui::backend::TestBackend::new(cols, rows)).unwrap();
-        t.draw(|f| w.render(f, f.area(), &Theme::dark(), Lang::En))
+        t.draw(|f| w.render(f, f.area(), &Theme::default(), Lang::En))
             .unwrap();
         t
     }

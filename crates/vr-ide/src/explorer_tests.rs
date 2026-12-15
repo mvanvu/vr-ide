@@ -1852,7 +1852,7 @@ fn ctrl_e_works_wherever_ctrl_b_does() {
 #[test]
 fn explorer_names_take_their_kind_colour() {
     let (_d, mut app) = project();
-    let theme = crate::theme::Theme::dracula_with(crate::theme::ColorDepth::TrueColor);
+    let theme = crate::theme::Theme::with_depth(crate::theme::ColorDepth::TrueColor);
     let mut t = ratatui::Terminal::new(ratatui::backend::TestBackend::new(60, 12)).unwrap();
     t.draw(|f| crate::ui::render_with(f, &mut app, &theme))
         .unwrap();
@@ -2530,11 +2530,8 @@ fn offline_connection_row_and_state_line_show_at_both_sizes_and_read_in_light() 
             .unwrap();
         let status = conn + 1;
         assert_eq!(app.explorer.rows[status].ssh, Some(SshRowKind::Status(cid)));
-        for (name, theme, on_cursor) in [
-            ("dark", Theme::dark(), false),
-            ("light", Theme::light(), false),
-            ("light", Theme::light(), true),
-        ] {
+        let theme = Theme::default();
+        for on_cursor in [false, true] {
             // The cursor on the state line while the explorer has no focus: selection colours.
             app.explorer.cursor = if on_cursor { status } else { 0 };
             let mut term =
@@ -2549,7 +2546,7 @@ fn offline_connection_row_and_state_line_show_at_both_sizes_and_read_in_light() 
                     .map(|x| buf[(x, y)].symbol())
                     .collect()
             };
-            let at = format!("{name} {w}x{h} cursor={on_cursor}");
+            let at = format!("{w}x{h} cursor={on_cursor}");
             // The row: chevron, the state's glyph and the name (cut to the panel), bold.
             assert!(
                 line(y).starts_with("▸ ! SSH: alice@b"),
@@ -2566,13 +2563,6 @@ fn offline_connection_row_and_state_line_show_at_both_sizes_and_read_in_light() 
                 assert_eq!(Some(cell.bg), theme.selection.bg, "{at}");
             } else {
                 assert_eq!(Some(cell.fg), theme.error.fg, "{at}");
-            }
-            // Readable on the light window's background and on its selection (≥ 4.5:1).
-            if name == "light" {
-                let p = crate::window_frontend::palette_for("light");
-                let c = |v: u32| ((v >> 16) as u8, (v >> 8) as u8, v as u8);
-                let ratio = crate::theme::contrast(c(p.fg(cell.fg)), c(p.bg(cell.bg)));
-                assert!(ratio >= 4.5, "{at}: {ratio}");
             }
         }
     }

@@ -227,7 +227,7 @@ fn no_swap_row_without_swap() {
 #[test]
 fn meter_colours_use_the_three_levels() {
     let mut app = welcome_app();
-    let theme = Theme::from_name(&app.settings.theme);
+    let theme = Theme::default();
     let bar_colour = |app: &mut App, label: &str| {
         let t = draw(app, 120, 40);
         let buf = t.backend().buffer();

@@ -372,7 +372,7 @@ fn gutter_draws_the_three_marks_in_the_theme_colours() {
     app.open_path(&p).unwrap();
     wait_marks(&mut app);
     let t = draw(&mut app, 40, 12);
-    let theme = crate::theme::Theme::from_name(&app.settings.theme);
+    let theme = crate::theme::Theme::default();
     let gutter = crate::ui::editor_view::gutter_width(app.active_doc().unwrap().buffer.text());
     let buf = t.backend().buffer();
     let cell = |y: u16| &buf[(gutter - 1, y)];
@@ -400,15 +400,16 @@ fn gutter_draws_the_three_marks_in_the_theme_colours() {
         rows[0].map(|(s, _)| s),
         Some(crate::ui::editor_view::MARK_DELETED_ABOVE)
     );
-    for name in ["synthwave", "dracula", "dark", "light"] {
-        let th = crate::theme::Theme::named(name).unwrap();
-        let colours = [th.git_added.fg, th.git_modified.fg, th.git_deleted.fg];
-        assert!(colours.iter().all(Option::is_some), "{name}");
-        assert!(
-            colours[0] != colours[1] && colours[1] != colours[2] && colours[0] != colours[2],
-            "{name}: {colours:?}"
-        );
-    }
+    let colours = [
+        theme.git_added.fg,
+        theme.git_modified.fg,
+        theme.git_deleted.fg,
+    ];
+    assert!(colours.iter().all(Option::is_some));
+    assert!(
+        colours[0] != colours[1] && colours[1] != colours[2] && colours[0] != colours[2],
+        "{colours:?}"
+    );
 }
 
 #[test]

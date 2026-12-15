@@ -569,12 +569,15 @@ fn settings_defaults_and_override() {
     assert_eq!(s.terminal_height_percent, 40);
 
     let (_d, path) = write_user(
-        "tab_width = 2\nshow_hidden = false\nbogus = 1\ntheme = 7\n\n[remote]\nhelper_download = false\n",
+        "tab_width = 2\nshow_hidden = false\nbogus = 1\nshow_ignored = 7\n\n[remote]\nhelper_download = false\n",
     );
     let (s2, w2) = Settings::load(Some(&path));
     assert_eq!(s2.tab_width, 2);
     assert!(!s2.show_hidden);
-    assert_eq!(s2.theme, s.theme, "bad value keeps the default");
+    assert_eq!(
+        s2.show_ignored, s.show_ignored,
+        "bad value keeps the default"
+    );
     assert_eq!(s2.insert_spaces, s.insert_spaces);
     assert!(!s2.remote.helper_download);
     assert!(
@@ -583,7 +586,7 @@ fn settings_defaults_and_override() {
     );
     assert!(
         w2.iter()
-            .any(|w| matches!(w, ConfigWarning::InvalidValue { key, .. } if key == "theme"))
+            .any(|w| matches!(w, ConfigWarning::InvalidValue { key, .. } if key == "show_ignored"))
     );
 }
 

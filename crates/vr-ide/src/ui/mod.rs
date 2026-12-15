@@ -23,7 +23,7 @@ use crate::app::App;
 use crate::theme::Theme;
 
 pub fn render(frame: &mut Frame, app: &mut App) {
-    let theme = Theme::from_name(&app.settings.theme);
+    let theme = Theme::default();
     render_with(frame, app, &theme);
 }
 
@@ -199,7 +199,7 @@ mod tests {
         snap("render_file_with_selection", &mut app);
         // Selected cells carry the selection style; the rest do not.
         let t = draw(&mut app, 80, 24);
-        let theme = Theme::from_name(&app.settings.theme);
+        let theme = Theme::default();
         let buf = t.backend().buffer();
         let gutter = editor_view::gutter_width(app.active_doc().unwrap().buffer.text());
         assert_eq!(buf[(gutter, 2)].bg, theme.selection.bg.unwrap());
@@ -517,7 +517,7 @@ mod tests {
         assert_eq!(app.layout.explorer.width, layout::explorer_width(80));
         assert_eq!(app.layout.editor.x, app.layout.explorer.width);
         // Focus in the explorer: the cursor row is highlighted, the editor shows no cursor.
-        let theme = Theme::from_name(&app.settings.theme);
+        let theme = Theme::default();
         let row = app.layout.explorer.y + app.explorer.cursor as u16;
         assert_eq!(
             t.backend().buffer()[(0, row)].bg,
@@ -565,7 +565,7 @@ mod tests {
             let m = app.explorer.menu.as_ref().unwrap().area;
             assert!(m.x + m.width <= w && m.y + m.height <= h, "{w}x{h}: {m:?}");
             // The dimmed item uses the dim colour.
-            let theme = Theme::from_name(&app.settings.theme);
+            let theme = Theme::default();
             let paste_y = m.y + 1 + 4;
             assert_eq!(
                 t.backend().buffer()[(m.x + 2, paste_y)].fg,

@@ -113,20 +113,10 @@ impl App {
 
     fn reload_settings(&mut self, path: &Path, saved: bool) {
         let (file, warnings) = Settings::load(Some(path));
-        let mut problems: Vec<String> = warnings
+        let problems: Vec<String> = warnings
             .iter()
             .map(|w| problem_text(self.lang(), w))
             .collect();
-        if crate::theme::Theme::named(&file.theme).is_none() {
-            problems.push(self.tf(
-                "config.bad_theme",
-                &[
-                    ("path", &path.display()),
-                    ("theme", &format!("{:?}", file.theme)),
-                    ("themes", &crate::commands::slash::THEMES.join(", ")),
-                ],
-            ));
-        }
         if !problems.is_empty() {
             self.error(self.tf(
                 "config.settings_not_applied",

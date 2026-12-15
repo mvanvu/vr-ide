@@ -1,8 +1,7 @@
 //! The colours a program in the integrated terminal (M5) sees: the 16 ANSI colours and the
 //! default foreground / background. The terminal panel takes the active IDE
-//! theme's own background, text and selection; each theme brings an ANSI table that is
-//! fitted to that background (`readable`), so programs match the editor and stay legible in
-//! light and dark themes alike.
+//! theme's own background, text and selection; the theme's ANSI table is
+//! fitted to that background (`readable`), so programs match the editor and stay legible.
 
 use ratatui::style::Color;
 
@@ -18,26 +17,12 @@ pub struct AnsiPalette {
 }
 
 impl Theme {
-    /// The theme's terminal palette: every built-in theme has one; `None` (tests only) leaves
+    /// The theme's terminal palette: the theme has one; `None` (tests only) leaves
     /// programs' colours to the host terminal.
     pub fn ansi_palette(&self) -> Option<&AnsiPalette> {
         self.ansi.as_ref()
     }
 }
-
-/// ANSI table of `dark`: tones for a dark panel; checked against the window's dark palette in the tests.
-pub(super) const NEUTRAL_ANSI: [u32; 16] = [
-    0x767676, 0xff5f5f, 0x5fd75f, 0xd7d75f, 0x5f87ff, 0xd75fd7, 0x5fd7d7, 0xd0d0d0, //
-    0x8a8a8a, 0xff8787, 0x87ff87, 0xffff87, 0x87afff, 0xff87ff, 0x87ffff, 0xffffff,
-];
-
-/// ANSI table of `light` for the window's white background (3:1 or more on it): the same hues in
-/// darker tones, each bright one a visibly different step from its normal one; the greys run
-/// black, bright black, white, bright white from dark to light.
-pub(super) const LIGHT_ANSI: [u32; 16] = [
-    0x3a3a3a, 0xaf0000, 0x005f00, 0x875f00, 0x0000d7, 0x870087, 0x005f87, 0x808080, //
-    0x6c6c6c, 0xd70000, 0x008700, 0xaf8700, 0x005fff, 0xd700d7, 0x0087af, 0x949494,
-];
 
 /// Lowest contrast an ANSI colour keeps against the panel background.
 const ANSI_FLOOR: f64 = 3.0;
@@ -79,15 +64,3 @@ pub(super) fn palette(depth: ColorDepth, fg: Color, bg: Color, table: &[u32; 16]
     };
     AnsiPalette { fg, bg, colors }
 }
-
-/// SynthWave '84 tones from the theme's own palette.
-pub(super) const SYNTHWAVE_ANSI: [u32; 16] = [
-    0x5a4a82, 0xff6e7f, 0x72f1b8, 0xffe66d, 0x82aaff, 0xff7edb, 0x2de2e6, 0xe0d6f0, //
-    0x8068b0, 0xff8a96, 0x9cf6cf, 0xfff09a, 0xa9c4ff, 0xffa3e6, 0x7ef0f2, 0xffffff,
-];
-
-/// The published Dracula terminal colours.
-pub(super) const DRACULA_ANSI: [u32; 16] = [
-    0x44475a, 0xff5555, 0x50fa7b, 0xf1fa8c, 0xbd93f9, 0xff79c6, 0x8be9fd, 0xf8f8f2, //
-    0x6272a4, 0xff6e6e, 0x69ff94, 0xffffa5, 0xd6acff, 0xff92df, 0xa4ffff, 0xffffff,
-];
