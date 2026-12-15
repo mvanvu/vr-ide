@@ -9,7 +9,7 @@ expression: t.backend()
 "        UserCo…│  4 {                   "
 "    ▸ Entity   │  5 }                   "
 "  ▸ tests      │  6                     "
-"  ▸ vendor ·   │                        "
+"  ▸ vendor     │                        "
 "    .gitignore │                        "
 "    composer.j…│                        "
 "    README.md  │                        "
