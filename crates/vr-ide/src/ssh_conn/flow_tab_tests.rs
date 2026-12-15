@@ -874,6 +874,11 @@ fn remove_and_a_disconnect_after_a_give_up_close_every_tab() {
         let crate::places::SshState::Live(live) = &mut ws.state else {
             panic!("live");
         };
+        // The connect's supervisor ends first: only the one below writes the link state after
+        // the drop.
+        if let Some(old) = live.life.as_mut().and_then(|l| l.take_supervisor()) {
+            old.stop();
+        }
         let fs = RemoteFs::new(live.remote.clone());
         let sup = Supervisor::start(fs, Box::new(NeverBack), Box::new(NoWait));
         live.life = Some(crate::remote::lifecycle::life_with(&live.remote, Some(sup)));
@@ -1006,6 +1011,11 @@ fn a_kept_failed_row_menu_offers_disconnect_which_ends_the_place() {
         let crate::places::SshState::Live(live) = &mut ws.state else {
             panic!("live");
         };
+        // The connect's supervisor ends first: only the one below writes the link state after
+        // the drop.
+        if let Some(old) = live.life.as_mut().and_then(|l| l.take_supervisor()) {
+            old.stop();
+        }
         let fs = RemoteFs::new(live.remote.clone());
         let sup = Supervisor::start(fs, Box::new(NeverBack), Box::new(NoWait));
         live.life = Some(crate::remote::lifecycle::life_with(&live.remote, Some(sup)));

@@ -800,6 +800,11 @@ impl World {
         let crate::places::SshState::Live(live) = &mut ws.state else {
             panic!("live");
         };
+        // The connect's supervisor ends first: only the one below writes the link state after
+        // the drop.
+        if let Some(old) = live.life.as_mut().and_then(|l| l.take_supervisor()) {
+            old.stop();
+        }
         let conn = FlowConnector {
             rig: self.rig.clone(),
             restart,

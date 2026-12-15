@@ -1762,6 +1762,12 @@ fn ends_with(w: &mut World, place: PlaceId, err: fn() -> ConnectError) {
     else {
         panic!("a live place");
     };
+    // The connect's supervisor has ended before the drop, so this one alone writes the link
+    // state after it (a halted supervisor whose thread starts after the drop would still mark
+    // the link reconnecting, and this one would take that for a stale drop and start nothing).
+    if let Some(old) = live.life.as_mut().and_then(|l| l.take_supervisor()) {
+        old.stop();
+    }
     let fs = vr_remote::fs::RemoteFs::new(live.remote.clone());
     let sup =
         vr_remote::supervisor::Supervisor::start(fs, Box::new(LaunchFails(err)), Box::new(NoWait));
