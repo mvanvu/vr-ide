@@ -6346,3 +6346,15 @@ Verify mode. Diff: crates/vr-remote/src/builds.rs:1216 (fixture version literal 
 |---|---|---|
 | BASE-3 | pass | fixture fails with old literal against 0.2.0 workspace, passes with new code (71/71) |
 | AC no other test broken by 0.2.0 | pass | every remaining "0.1.0" is a payload fixture or self-contained |
+
+## FR-FLAKE
+Verdict: QC_PASS. Commit 229ee09c reviewed in full (common/mod.rs, exec/place/security/worker call sites, new tests/shim.rs). Ran `cargo test -p vr-git --locked` and `--test shim` x5 via run-heavy.sh: 0 failures (qa-artifacts/FR-FLAKE-qc/loop.log). Developer ci.log: rc=0, 87 result lines, 0 with failures. red_stress10.log 10/10 "Text file busy"; green_stress10.log 10/10 pass.
+
+## Rule check
+| rule | result | evidence |
+|---|---|---|
+| BASE-3 red on old helper | pass | red_stress10.log 10/10 ETXTBSY; rename variant red 5/5 |
+| BASE-3 green on new helper | pass | green 10/10; my 5x loop all ok |
+| Race removed, not masked | pass | writable fd lives only in a cp child that has exited; no retry, no sleep, no new #[ignore] (only pre-existing bench ignore); no assertion changed in worker/place/security/exec |
+| write_executable correctness | pass | content copied by cp, chmod 0755 by path, .src removed, errors propagate via unwrap/assert. No caller rewrites an existing path (cp would overwrite anyway) |
+| security.rs planted script never-run proof | pass | planted script is now exec-able, so an absent marker means not run rather than ETXTBSY/exec failure |
