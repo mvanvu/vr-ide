@@ -6298,3 +6298,22 @@ Findings: none blocking. Note: old supervisor is stopped via Life::take_supervis
 | BASE-16 | pass: reuses Life::take_supervisor and Supervisor::stop; same 3-line snippet repeated 4x in tests (minor, could be a helper) |
 | Product defect hidden | none new; only the known latent Worker::run write (FR-SUP) |
 | BASE-50/51/54 | pass: worktree and qc folder removed, project tree untouched |
+
+## FR-SUP
+Verify mode, commit 18d2743d (crates/vr-remote/src/supervisor.rs). Engine: cargo tests in a worktree; full diff read.
+
+- Red (BASE-3): the 3 new tests on the `18d2743d^` product code with the new test module: all 3 FAILED, the other 5 supervisor tests ok.
+- Green: `cargo test -p vr-remote --no-fail-fast` with `VR_REMOTE_E2E_SKIP=1` (the e2e helper binary is not built in the worktree): all binaries ok, unit 112, reconnect.rs 26.
+- `cargo test -p vr-ide --lib ssh_conn`: 361 passed, 0 failed.
+- Review: stop and link mutexes are never held together (no new lock order); the halt path is unchanged and non-blocking; `Closed` stays final (`set_state`); a live supervisor writes the same states (reconnect.rs green); tests are deterministic (no sleep oracle, 20 s timeout only as an upper bound).
+- Residual race (halt between `ended()` and `set_state`): accepted by the leader, not a defect.
+
+## Rule check
+| Rule | Result |
+|---|---|
+| BASE-3 | pass: 3 new tests red on old code, green on the fix |
+| Lock order / halt non-blocking / Closed final | pass (review) |
+| No regression in the reconnect flow | pass (reconnect.rs 26/26, ssh_conn 361/0) |
+| Tests deterministic | pass |
+| BASE-16 | pass |
+| BASE-50/51/54 | pass: project tree untouched, scratch removed |
