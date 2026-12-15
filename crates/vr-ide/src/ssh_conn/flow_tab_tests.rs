@@ -1006,30 +1006,7 @@ fn a_kept_failed_row_menu_offers_disconnect_which_ends_the_place() {
     let mut w = World::new();
     let place = w.connect();
     w.menu(SshAction::NewTerminal);
-    {
-        let ws = w.app.places.ssh_mut(place).unwrap();
-        let crate::places::SshState::Live(live) = &mut ws.state else {
-            panic!("live");
-        };
-        // The connect's supervisor ends first: only the one below writes the link state after
-        // the drop.
-        if let Some(old) = live.life.as_mut().and_then(|l| l.take_supervisor()) {
-            old.stop();
-        }
-        let fs = RemoteFs::new(live.remote.clone());
-        let sup = Supervisor::start(fs, Box::new(NeverBack), Box::new(NoWait));
-        live.life = Some(crate::remote::lifecycle::life_with(&live.remote, Some(sup)));
-    }
-    w.rig.helpers.lock().unwrap()[0].1.kill();
-    w.until("offline", |w| {
-        matches!(
-            w.state(),
-            Some(ConnState::Failed {
-                fail: Fail::Offline,
-                ..
-            })
-        )
-    });
+    w.drop_link_for_good(place);
     let id = w.id;
     crate::commands::explorer_menu::open_ssh(&mut w.app, id, false, 1, 1);
     let items: Vec<_> = (w.app.explorer.menu.as_ref().unwrap().items.iter())
@@ -1047,4 +1024,57 @@ fn a_kept_failed_row_menu_offers_disconnect_which_ends_the_place() {
         .map(|i| i.label)
         .collect();
     assert!(!items.contains(&"Disconnect"), "{items:?}");
+}
+
+/// FR-FLAKE3: a drop reaches the row (link state) before each tab of the place has seen its
+/// own end (`ConnectionLost` comes from later session watchers, then the tab's waiter thread).
+/// A tab in that window still reads as running a program; Disconnect of the dropped
+/// connection asks nothing about it and closes it, as the drop already ended it.
+#[test]
+fn a_disconnect_after_the_drop_asks_nothing_about_a_tab_whose_end_is_not_seen_yet() {
+    let mut w = World::new();
+    let place = w.connect();
+    w.drop_link_for_good(place);
+    let tab = crate::commands::terminal::TermTab::fake_editor(w.id, "web-prod", place);
+    w.app.terminal.editor.push(tab);
+    assert!(
+        (w.app.terminal.editor.iter()).any(|t| t.running() && !t.shell_in_foreground()),
+        "a tab still reads as running a program"
+    );
+    w.menu(SshAction::Disconnect);
+    let dialog = w.app.dialog.as_ref().map(|d| format!("{:?}", d.widget));
+    assert!(dialog.is_none(), "no S8 question: {dialog:?}");
+    assert!(w.app.terminal.editor.is_empty(), "every SSH tab closed");
+    assert!(w.app.places.ssh(place).is_none(), "no orphan place");
+}
+
+impl World {
+    /// Puts a reconnect supervisor that never gets the link back on `place`, kills the helper
+    /// and waits for the row's `Failed { Offline }`: the place is kept, its link is down.
+    fn drop_link_for_good(&mut self, place: PlaceId) {
+        {
+            let ws = self.app.places.ssh_mut(place).unwrap();
+            let crate::places::SshState::Live(live) = &mut ws.state else {
+                panic!("live");
+            };
+            // The connect's supervisor ends first: only the one below writes the link state
+            // after the drop.
+            if let Some(old) = live.life.as_mut().and_then(|l| l.take_supervisor()) {
+                old.stop();
+            }
+            let fs = RemoteFs::new(live.remote.clone());
+            let sup = Supervisor::start(fs, Box::new(NeverBack), Box::new(NoWait));
+            live.life = Some(crate::remote::lifecycle::life_with(&live.remote, Some(sup)));
+        }
+        self.rig.helpers.lock().unwrap()[0].1.kill();
+        self.until("offline", |w| {
+            matches!(
+                w.state(),
+                Some(ConnState::Failed {
+                    fail: Fail::Offline,
+                    ..
+                })
+            )
+        });
+    }
 }
