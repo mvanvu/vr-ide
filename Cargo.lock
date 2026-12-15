@@ -4219,11 +4219,11 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "vr-almanac"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "vr-config"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "directories",
  "serde",
@@ -4234,7 +4234,7 @@ dependencies = [
 
 [[package]]
 name = "vr-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "notify",
  "notify-debouncer-full",
@@ -4250,7 +4250,7 @@ dependencies = [
 
 [[package]]
 name = "vr-fs"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ignore",
  "nucleo-matcher",
@@ -4263,7 +4263,7 @@ dependencies = [
 
 [[package]]
 name = "vr-git"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "rustix 1.1.6",
  "similar 3.2.1",
@@ -4273,7 +4273,7 @@ dependencies = [
 
 [[package]]
 name = "vr-ide"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "arboard",
@@ -4308,7 +4308,7 @@ dependencies = [
 
 [[package]]
 name = "vr-proto"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "postcard",
  "proptest",
@@ -4318,7 +4318,7 @@ dependencies = [
 
 [[package]]
 name = "vr-remote"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "rustix 1.1.6",
  "sha2",
@@ -4338,7 +4338,7 @@ dependencies = [
 
 [[package]]
 name = "vr-search"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "grep-matcher",
  "grep-regex",
@@ -4354,7 +4354,7 @@ dependencies = [
 
 [[package]]
 name = "vr-server"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ignore",
  "rustix 1.1.6",
@@ -4371,7 +4371,7 @@ dependencies = [
 
 [[package]]
 name = "vr-syntax"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "cc",
  "regex",
@@ -4400,7 +4400,7 @@ dependencies = [
 
 [[package]]
 name = "vr-term"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "alacritty_terminal",
  "portable-pty",
@@ -4412,7 +4412,7 @@ dependencies = [
 
 [[package]]
 name = "vr-window"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "cosmic-text",
  "crossterm",
