@@ -410,18 +410,11 @@ fn write_theme_previews() {
         return;
     };
     std::fs::create_dir_all(&dir).unwrap();
-    let themes = vec![
-        (
-            "synthwave (default)".to_string(),
-            "synthwave",
-            Theme::synthwave_with(ColorDepth::TrueColor),
-        ),
-        (
-            "dracula".to_string(),
-            "dracula",
-            Theme::dracula_with(ColorDepth::TrueColor),
-        ),
-    ];
+    let themes = vec![(
+        "default".to_string(),
+        "default",
+        Theme::with_depth(ColorDepth::TrueColor),
+    )];
     for (label, file, theme) in &themes {
         std::fs::write(format!("{dir}/{file}.html"), page(label, theme)).unwrap();
     }
@@ -431,8 +424,8 @@ fn write_theme_previews() {
 
 /// Every cell of every screen carries the theme background (no terminal-default holes).
 #[test]
-fn dracula_paints_its_background_on_every_cell() {
-    let theme = Theme::dracula_with(ColorDepth::TrueColor);
+fn every_cell_carries_the_theme_background() {
+    let theme = Theme::with_depth(ColorDepth::TrueColor);
     for (name, build) in scenes() {
         for (w, h) in [(120u16, 40u16), (80, 24), (40, 12)] {
             let (_keep, mut app) = build();
@@ -455,7 +448,7 @@ fn dracula_paints_its_background_on_every_cell() {
 /// The focused side panel is marked by its separator, in a style the unfocused one lacks.
 #[test]
 fn focused_panel_separator_differs() {
-    let theme = Theme::dracula_with(ColorDepth::TrueColor);
+    let theme = Theme::with_depth(ColorDepth::TrueColor);
     let (_d, mut app) = explorer_app();
     let fg_at = |focus: Focus, app: &mut App| {
         app.focus = focus;
@@ -468,12 +461,6 @@ fn focused_panel_separator_differs() {
     let other = fg_at(Focus::Editor, &mut app);
     assert_eq!(focused, theme.focus.fg.unwrap());
     assert_eq!(other, theme.dim.fg.unwrap());
-}
-
-#[test]
-fn default_theme_is_synthwave() {
-    let (app, _) = test_app(std::path::Path::new("/tmp"));
-    assert_eq!(app.settings.theme, "synthwave");
 }
 
 fn scene(name: &str) -> (Vec<tempfile::TempDir>, App) {
@@ -505,7 +492,7 @@ fn popup_cells(buf: &Buffer) -> Vec<(u16, u16)> {
 #[test]
 fn popups_never_show_the_editor_background_inside_them() {
     for depth in [ColorDepth::TrueColor, ColorDepth::Indexed256] {
-        let theme = Theme::dracula_with(depth);
+        let theme = Theme::with_depth(depth);
         for name in ["Confirm dialog", "Command palette"] {
             for (w, h) in [(120u16, 40u16), (80, 24)] {
                 let (_keep, mut app) = scene(name);
@@ -528,7 +515,7 @@ fn popups_never_show_the_editor_background_inside_them() {
 
 #[test]
 fn prompt_dialog_body_keeps_the_popup_background() {
-    let theme = Theme::dracula_with(ColorDepth::TrueColor);
+    let theme = Theme::with_depth(ColorDepth::TrueColor);
     let (_d, _p, mut app, _) = app_with_file("one\n");
     app.run_command("file.save_as", crate::commands::CmdArgs::None);
     assert!(app.dialog.is_some());
@@ -542,7 +529,7 @@ fn prompt_dialog_body_keeps_the_popup_background() {
 /// The find box's scope label is drawn like a selected button while the box has the keys.
 #[test]
 fn find_box_scope_label_marks_the_focus() {
-    let theme = Theme::dracula_with(ColorDepth::TrueColor);
+    let theme = Theme::with_depth(ColorDepth::TrueColor);
     let (_d, mut app) = scene("Search panel with results");
     let mut label_bg = |focus| {
         app.focus = focus;
@@ -557,7 +544,7 @@ fn find_box_scope_label_marks_the_focus() {
 
 #[test]
 fn cursor_line_number_is_active_only_with_editor_focus_and_no_dialog() {
-    let theme = Theme::dracula_with(ColorDepth::TrueColor);
+    let theme = Theme::with_depth(ColorDepth::TrueColor);
     let (_d, _p, mut app, _) = app_with_file("one\ntwo\n");
     let digit_fg = |app: &mut App| {
         let t = draw_with(app, &theme, 80, 24);
@@ -573,14 +560,4 @@ fn cursor_line_number_is_active_only_with_editor_focus_and_no_dialog() {
     app.run_command("file.save_as", crate::commands::CmdArgs::None);
     assert!(app.dialog.is_some());
     assert_eq!(digit_fg(&mut app), theme.gutter_current.fg.unwrap());
-}
-
-#[test]
-fn unknown_theme_name_warns_and_names_the_fallback() {
-    let (mut app, _) = test_app(std::path::Path::new("/tmp"));
-    app.settings.theme = "draculaa".into();
-    app.report_config(vec![]);
-    let text = &app.notices.back().unwrap().text;
-    assert!(text.contains("\"draculaa\""), "{text}");
-    assert!(text.contains("using synthwave"), "{text}");
 }

@@ -16,10 +16,10 @@ cccc ee eee d ccccc ee eee
      ggg   cc   cc   cc   cc   cc   
 Tiết Tiểu tuyết · Trực Khai         
 cccc eeee eeeee d cccc eeee         
-a = fg Rgb(45, 226, 230) bg Rgb(26, 16, 40) BOLD
-b = fg Rgb(246, 238, 252) bg Rgb(26, 16, 40) BOLD
-c = fg Rgb(185, 166, 230) bg Rgb(26, 16, 40) NONE
-d = fg Rgb(128, 104, 176) bg Rgb(26, 16, 40) NONE
-e = fg Rgb(246, 238, 252) bg Rgb(26, 16, 40) NONE
-f = fg Rgb(255, 46, 151) bg Rgb(26, 16, 40) NONE
-g = fg Rgb(26, 16, 40) bg Rgb(255, 46, 151) BOLD
+a = fg Rgb(90, 155, 230) bg Rgb(30, 33, 39) BOLD
+b = fg Rgb(208, 212, 218) bg Rgb(30, 33, 39) BOLD
+c = fg Rgb(154, 161, 171) bg Rgb(30, 33, 39) NONE
+d = fg Rgb(111, 118, 129) bg Rgb(30, 33, 39) NONE
+e = fg Rgb(208, 212, 218) bg Rgb(30, 33, 39) NONE
+f = fg Rgb(224, 122, 123) bg Rgb(30, 33, 39) NONE
+g = fg Rgb(30, 33, 39) bg Rgb(224, 122, 123) BOLD

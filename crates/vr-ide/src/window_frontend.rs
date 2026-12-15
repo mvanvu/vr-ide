@@ -158,28 +158,16 @@ pub fn font_notice_in(lang: crate::i18n::Lang, error: &FontError, applied: &Font
     }
 }
 
-/// Whether the window's title bar (client-side decorations, the GTK variant on X11) is dark:
-/// every theme but `light` paints a dark grid.
-pub fn window_dark(theme: &str) -> bool {
-    theme != "light"
-}
-
 /// The window's colours for what the theme leaves to the terminal (`Color::Reset`, named
-/// colours): the theme's own text colours when it has them, light ones for `light`.
-pub fn palette_for(theme: &str) -> Palette {
+/// colours): the theme's own text colours.
+pub fn palette() -> Palette {
     let mut palette = Palette::default();
-    if theme == "light" {
-        palette.foreground = rgb(0x1f, 0x23, 0x28);
-        palette.background = rgb(0xff, 0xff, 0xff);
-        return palette;
+    let t = crate::theme::Theme::with_depth(crate::theme::ColorDepth::TrueColor);
+    if let Some(Color::Rgb(r, g, b)) = t.text.fg {
+        palette.foreground = rgb(r, g, b);
     }
-    if let Some(t) = crate::theme::Theme::named(theme) {
-        if let Some(Color::Rgb(r, g, b)) = t.text.fg {
-            palette.foreground = rgb(r, g, b);
-        }
-        if let Some(Color::Rgb(r, g, b)) = t.text.bg {
-            palette.background = rgb(r, g, b);
-        }
+    if let Some(Color::Rgb(r, g, b)) = t.text.bg {
+        palette.background = rgb(r, g, b);
     }
     palette
 }
@@ -278,7 +266,6 @@ pub struct WindowApp<'a> {
     /// Whether the start registers the signal handlers (the real window; tests opt in).
     signals: bool,
     fonts: FontSettings,
-    theme: String,
     /// Where the first start looks for the menu entry to migrate (`None`: skip).
     menu: Option<(std::path::PathBuf, std::path::PathBuf)>,
     /// Warnings found before the window existed (the font), shown once it does.
@@ -288,7 +275,6 @@ pub struct WindowApp<'a> {
 impl<'a> WindowApp<'a> {
     pub fn new(app: &'a mut App) -> Self {
         let fonts = FontSettings::of(&app.settings);
-        let theme = app.settings.theme.clone();
         Self {
             app,
             state: StepState::default(),
@@ -300,7 +286,6 @@ impl<'a> WindowApp<'a> {
             exit_after_first_frame: false,
             signals: false,
             fonts,
-            theme,
             menu: None,
             start_warnings: Vec::new(),
         }
@@ -367,8 +352,8 @@ impl<'a> WindowApp<'a> {
         }
     }
 
-    /// A settings reload changed the font or the theme: the grid is laid out again.
-    fn follow_settings(&mut self, backend: &mut PixelBackend, ops: &mut dyn WindowOps) {
+    /// A settings reload changed the font: the grid is laid out again.
+    fn follow_settings(&mut self, backend: &mut PixelBackend) {
         let fonts = FontSettings::of(&self.app.settings);
         if fonts != self.fonts {
             self.fonts = fonts;
@@ -376,12 +361,6 @@ impl<'a> WindowApp<'a> {
                 self.app.warn(warning);
             }
             self.app.on_resize();
-            self.app.dirty = true;
-        }
-        if self.app.settings.theme != self.theme {
-            self.theme = self.app.settings.theme.clone();
-            backend.set_palette(palette_for(&self.theme));
-            ops.set_theme(window_dark(&self.theme));
             self.app.dirty = true;
         }
     }
@@ -409,7 +388,7 @@ impl WindowHandler for WindowApp<'_> {
         }
         // Nothing typed after a quit that needs no question reaches the app.
         let events = if self.app.quit { Vec::new() } else { events };
-        self.follow_settings(terminal.backend_mut(), ops);
+        self.follow_settings(terminal.backend_mut());
         self.app.cell_px = cell_px(terminal.backend());
         let mut frontend = WindowFrontend::new(ops);
         let out = event_loop::step(
@@ -490,8 +469,8 @@ pub fn run(
         title: app.title(),
         app_id: APP_ID.to_string(),
         fonts,
-        palette: palette_for(&app.settings.theme),
-        dark: window_dark(&app.settings.theme),
+        palette: palette(),
+        dark: true,
         cols: START_COLS,
         rows: START_ROWS,
     };

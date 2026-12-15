@@ -16,6 +16,8 @@ bbb      ee eeee fffff               d eee    ffff fff
                                                       
      T2     T3     T4     T5     T6     T7     CN     
      ee     ee     ee     ee     ee     ee     gg     
+                                                      
+                                                      
          ╭──────┬──────┬──────┬──────┬──────┬──────╮  
          hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhgggggggg  
          │   1  │   2  │   3  │   4  │   5  │   6  │  
@@ -48,25 +50,60 @@ bbb      ee eeee fffff               d eee    ffff fff
   h  ee  h  ee  h  ee  h  ee  h                       
   ╰──────┴──────┴──────┴──────╯                       
   hhhhhhhhhhhhhhhhhhhhhhhhhhhhh                       
+                                                      
+                                                      
                              ● trăng non  ○ trăng tròn
                              j eeeee eee  j eeeee eeee
+                                                      
+                                                      
 ──────────────────────────────────────────────────────
 dddddddddddddddddddddddddddddddddddddddddddddddddddddd
+                                                      
+                                                      
 Tiết      Tiểu tuyết         Trực      Khai           
 eeee      ffff fffff         eeee      ffff           
 Ngày      Chu Tước Hắc Đạo   Xung tuổi Mão            
 eeee      lll llll lll lll   eeee eeee fff            
 Sao Chủy (xấu) · Hỷ thần Đông Bắc · Tài thần Chính Nam
 eee llll lllll h ee eeee ffff fff h eee eeee fffff fff
-a = fg Rgb(45, 226, 230) bg Rgb(26, 16, 40) BOLD
-b = fg Rgb(255, 46, 151) bg Rgb(26, 16, 40) BOLD
-c = fg Rgb(246, 238, 252) bg Rgb(26, 16, 40) BOLD
-d = fg Rgb(67, 41, 106) bg Rgb(26, 16, 40) NONE
-e = fg Rgb(185, 166, 230) bg Rgb(26, 16, 40) NONE
-f = fg Rgb(246, 238, 252) bg Rgb(26, 16, 40) NONE
-g = fg Rgb(255, 46, 151) bg Rgb(26, 16, 40) NONE
-h = fg Rgb(128, 104, 176) bg Rgb(26, 16, 40) NONE
-i = fg Rgb(26, 16, 40) bg Rgb(255, 46, 151) BOLD
-j = fg Rgb(199, 125, 255) bg Rgb(26, 16, 40) NONE
-k = fg Rgb(185, 166, 230) bg Rgb(26, 16, 40) BOLD
-l = fg Rgb(255, 157, 60) bg Rgb(26, 16, 40) NONE
+Giờ tốt                                               
+eee eee                                               
+▗▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▖ ▗▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▖ ▗▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▖ 
+mmmmmmmmmmmmmmmmm mmmmmmmmmmmmmmmmm mmmmmmmmmmmmmmmmm 
+ Tý         23-1   Dần         3-5   Mão         5-7  
+nnnnnnnnnnnnoooon nnnnnnnnnnnnnooon nnnnnnnnnnnnnooon 
+▝▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▘ ▝▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▘ ▝▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▘ 
+mmmmmmmmmmmmmmmmm mmmmmmmmmmmmmmmmm mmmmmmmmmmmmmmmmm 
+▗▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▖ ▗▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▖ ▗▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▖ 
+mmmmmmmmmmmmmmmmm mmmmmmmmmmmmmmmmm mmmmmmmmmmmmmmmmm 
+ Ngọ       11-13   Mùi       13-15   Dậu       17-19  
+nnnnnnnnnnnooooon nnnnnnnnnnnooooon nnnnnnnnnnnooooon 
+▝▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▘ ▝▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▘ ▝▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▘ 
+mmmmmmmmmmmmmmmmm mmmmmmmmmmmmmmmmm mmmmmmmmmmmmmmmmm 
+Nên       khai trương, động thổ, nhập học, nhậm chức, 
+ppp       ffff fffffff ffff ffff ffff ffff ffff fffff 
+          cưới hỏi                                    
+          ffff fff                                    
+Kiêng     an táng, chôn cất                           
+ggggg     ff fffff ffff fff                           
+──────────────────────────────────────────────────────
+dddddddddddddddddddddddddddddddddddddddddddddddddddddd
+“Ăn cây nào, rào cây ấy.”                             
+qqq qqq qqqq qqq qqq qqqq                             
+a = fg Rgb(90, 155, 230) bg Rgb(30, 33, 39) BOLD
+b = fg Rgb(224, 122, 123) bg Rgb(30, 33, 39) BOLD
+c = fg Rgb(208, 212, 218) bg Rgb(30, 33, 39) BOLD
+d = fg Rgb(44, 68, 98) bg Rgb(30, 33, 39) NONE
+e = fg Rgb(154, 161, 171) bg Rgb(30, 33, 39) NONE
+f = fg Rgb(208, 212, 218) bg Rgb(30, 33, 39) NONE
+g = fg Rgb(224, 122, 123) bg Rgb(30, 33, 39) NONE
+h = fg Rgb(111, 118, 129) bg Rgb(30, 33, 39) NONE
+i = fg Rgb(30, 33, 39) bg Rgb(224, 122, 123) BOLD
+j = fg Rgb(127, 176, 236) bg Rgb(30, 33, 39) NONE
+k = fg Rgb(154, 161, 171) bg Rgb(30, 33, 39) BOLD
+l = fg Rgb(217, 170, 90) bg Rgb(30, 33, 39) NONE
+m = fg Rgb(38, 42, 49) bg Rgb(30, 33, 39) NONE
+n = fg Rgb(208, 212, 218) bg Rgb(38, 42, 49) NONE
+o = fg Rgb(154, 161, 171) bg Rgb(38, 42, 49) NONE
+p = fg Rgb(90, 155, 230) bg Rgb(30, 33, 39) NONE
+q = fg Rgb(127, 176, 236) bg Rgb(30, 33, 39) ITALIC

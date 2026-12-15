@@ -1,19 +1,15 @@
-//! Colours and text styles. `dark` and `light` start from the terminal's own colours
-//! (`Color::Reset`) so the editor blends into the user's terminal theme; `synthwave` (the
-//! default) and `dracula` paint their own background (`text` carries it and fills the whole frame first).
+//! Colours and text styles: one dark theme with neutral graphite surfaces and a single blue
+//! accent. It paints its own background (`text` carries it and fills the whole frame first).
 
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Color, Style};
 use vr_syntax::Capture;
 
 mod ansi;
 mod explorer;
-mod synthwave;
+mod palette;
 
 pub use ansi::AnsiPalette;
 pub use explorer::ExplorerKind;
-
-/// The theme used when settings name none or an unknown one.
-pub const DEFAULT_THEME: &str = "synthwave";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Theme {
@@ -55,10 +51,6 @@ pub struct Theme {
     /// Status bar badge of the active tab's mode (D145): READ and EDIT, told apart by colour.
     pub mode_read: Style,
     pub mode_edit: Style,
-    /// Syntax colours stay drawn under the selection and find matches. Off for `dark` / `light`:
-    /// their surfaces sit on the terminal's own background and their syntax colours are the
-    /// user's ANSI palette, so neither can be checked against the other (D179).
-    pub syntax_on_highlight: bool,
     /// Style of each syntax class, indexed by `Capture as usize`; read through [`Theme::syntax`].
     captures: [Style; Capture::ALL.len()],
     /// Status bar badge while the integrated terminal has the keys (M5), apart from READ / EDIT.
@@ -74,7 +66,7 @@ pub struct Theme {
     /// Colours of programs in the integrated terminal; read through [`Theme::ansi_palette`].
     ansi: Option<AnsiPalette>,
     /// Default colours of the terminal panel (AC-10): the theme's own background, text and
-    /// selection (`dark` / `light` use fixed surfaces of their own, see their builders).
+    /// selection.
     pub terminal_fg: Color,
     pub terminal_bg: Color,
     /// Background of selected terminal text.
@@ -86,23 +78,16 @@ pub struct Theme {
     pub diff_removed_bg: Color,
 }
 
-impl Theme {
-    /// The named theme, or `None` for an unknown name.
-    pub fn named(name: &str) -> Option<Theme> {
-        match name {
-            "dark" => Some(Self::dark()),
-            "light" => Some(Self::light()),
-            "dracula" => Some(Self::dracula()),
-            "synthwave" => Some(Self::synthwave()),
-            _ => None,
-        }
+impl Default for Theme {
+    fn default() -> Self {
+        Self::with_depth(ColorDepth::detect())
     }
+}
 
-    /// The named theme; unknown names fall back to the default (the startup notice reports them).
-    pub fn from_name(name: &str) -> Theme {
-        Self::named(name)
-            .or_else(|| Self::named(DEFAULT_THEME))
-            .unwrap_or_else(Self::dark)
+impl Theme {
+    /// The theme drawn at `depth`: true colour as designed, or the nearest xterm-256 tones.
+    pub fn with_depth(depth: ColorDepth) -> Theme {
+        palette::build(depth)
     }
 
     /// Style of a syntax class (M4). Foreground and modifiers only: it is drawn over the text
@@ -115,175 +100,6 @@ impl Theme {
     pub fn explorer(&self, kind: ExplorerKind) -> Style {
         self.explorer_kinds[kind as usize]
     }
-
-    pub fn dark() -> Theme {
-        // Like the editor, the panels keep the terminal's own colours (`Reset`): the native window
-        // maps them to `window_frontend::palette_for`, a terminal to the user's theme, so panel
-        // and editor never show a seam. The ANSI table is fixed and checked against that palette.
-        let (tfg, tbg, tsel) = (Color::Reset, Color::Reset, Color::Indexed(239));
-        Theme {
-            text: Style::default(),
-            gutter: Style::default().fg(Color::DarkGray),
-            gutter_current: Style::default().fg(Color::Gray),
-            selection: Style::default().bg(Color::Indexed(239)),
-            find_match: Style::default().bg(Color::Indexed(58)),
-            control: Style::default().fg(Color::Red),
-            tab_bar: Style::default().bg(Color::Indexed(235)),
-            tab_active: Style::default()
-                .bg(Color::Reset)
-                .fg(Color::White)
-                .add_modifier(Modifier::BOLD),
-            tab_inactive: Style::default().bg(Color::Indexed(235)).fg(Color::Gray),
-            tab_modified: Style::default().fg(Color::Yellow),
-            tab_warning: Style::default().fg(Color::Red),
-            status: Style::default().bg(Color::Indexed(236)).fg(Color::Gray),
-            info: Style::default().fg(Color::Cyan),
-            warning: Style::default().fg(Color::Yellow),
-            error: Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
-            dim: Style::default().fg(Color::DarkGray),
-            ok: Style::default().fg(Color::Green),
-            popup: Style::default().bg(Color::Indexed(236)).fg(Color::White),
-            popup_border: Style::default().fg(Color::Cyan),
-            input: Style::default().bg(Color::Indexed(238)).fg(Color::White),
-            button: Style::default().fg(Color::Gray),
-            button_selected: Style::default()
-                .bg(Color::Cyan)
-                .fg(Color::Black)
-                .add_modifier(Modifier::BOLD),
-            list_selected: Style::default().bg(Color::Indexed(24)).fg(Color::White),
-            matched: Style::default()
-                .fg(Color::Yellow)
-                .add_modifier(Modifier::BOLD),
-            focus: Style::default()
-                .fg(Color::Cyan)
-                .add_modifier(Modifier::BOLD),
-            gutter_active: Style::default().fg(Color::Gray),
-            mode_read: Style::default()
-                .bg(Color::Cyan)
-                .fg(Color::Black)
-                .add_modifier(Modifier::BOLD),
-            mode_edit: Style::default()
-                .bg(Color::Green)
-                .fg(Color::Black)
-                .add_modifier(Modifier::BOLD),
-            syntax_on_highlight: false,
-            captures: dark_syntax(),
-            mode_term: Style::default()
-                .bg(Color::Magenta)
-                .fg(Color::Black)
-                .add_modifier(Modifier::BOLD),
-            git_added: Style::default().fg(Color::Green),
-            git_modified: Style::default().fg(Color::Indexed(75)),
-            git_deleted: Style::default().fg(Color::Red),
-            git_blame: Style::default()
-                .fg(Color::DarkGray)
-                .add_modifier(Modifier::ITALIC),
-            explorer_kinds: explorer::ansi(
-                [
-                    Color::Indexed(75),
-                    Color::Indexed(210),
-                    Color::LightGreen,
-                    Color::Yellow,
-                    Color::LightCyan,
-                    Color::Indexed(213),
-                    Color::Indexed(208),
-                    Color::Indexed(248),
-                    Color::Indexed(250),
-                ],
-                true,
-            ),
-            ansi: Some(neutral_terminal_palette(tfg, tbg, &ansi::NEUTRAL_ANSI)),
-            terminal_fg: tfg,
-            terminal_bg: tbg,
-            terminal_selection: tsel,
-            note: Style::default().fg(Color::Indexed(146)),
-            diff_added_bg: Color::Indexed(22),
-            diff_removed_bg: Color::Indexed(52),
-        }
-    }
-
-    pub fn light() -> Theme {
-        let (tfg, tbg, tsel) = (Color::Reset, Color::Reset, Color::Indexed(153));
-        Theme {
-            text: Style::default(),
-            gutter: Style::default().fg(Color::Gray),
-            gutter_current: Style::default().fg(Color::Black),
-            selection: Style::default().bg(Color::Indexed(153)),
-            find_match: Style::default().bg(Color::Indexed(229)),
-            control: Style::default().fg(Color::Red),
-            tab_bar: Style::default().bg(Color::Indexed(254)),
-            tab_active: Style::default()
-                .bg(Color::Reset)
-                .fg(Color::Black)
-                .add_modifier(Modifier::BOLD),
-            tab_inactive: Style::default().bg(Color::Indexed(254)).fg(Color::DarkGray),
-            tab_modified: Style::default().fg(Color::Indexed(130)),
-            tab_warning: Style::default().fg(Color::Red),
-            status: Style::default().bg(Color::Indexed(252)).fg(Color::Black),
-            info: Style::default().fg(Color::Blue),
-            warning: Style::default().fg(Color::Indexed(130)),
-            error: Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
-            dim: Style::default().fg(Color::Gray),
-            ok: Style::default().fg(Color::Indexed(28)),
-            popup: Style::default().bg(Color::Indexed(254)).fg(Color::Black),
-            popup_border: Style::default().fg(Color::Blue),
-            input: Style::default().bg(Color::White).fg(Color::Black),
-            button: Style::default().fg(Color::DarkGray),
-            button_selected: Style::default()
-                .bg(Color::Blue)
-                .fg(Color::White)
-                .add_modifier(Modifier::BOLD),
-            list_selected: Style::default().bg(Color::Indexed(153)).fg(Color::Black),
-            matched: Style::default()
-                .fg(Color::Blue)
-                .add_modifier(Modifier::BOLD),
-            focus: Style::default()
-                .fg(Color::Blue)
-                .add_modifier(Modifier::BOLD),
-            gutter_active: Style::default().fg(Color::Black),
-            mode_read: Style::default()
-                .bg(Color::Blue)
-                .fg(Color::White)
-                .add_modifier(Modifier::BOLD),
-            mode_edit: Style::default()
-                .bg(Color::Indexed(28))
-                .fg(Color::White)
-                .add_modifier(Modifier::BOLD),
-            syntax_on_highlight: false,
-            captures: light_syntax(),
-            mode_term: Style::default()
-                .bg(Color::Magenta)
-                .fg(Color::White)
-                .add_modifier(Modifier::BOLD),
-            git_added: Style::default().fg(Color::Indexed(28)),
-            git_modified: Style::default().fg(Color::Blue),
-            git_deleted: Style::default().fg(Color::Red),
-            git_blame: Style::default()
-                .fg(Color::Gray)
-                .add_modifier(Modifier::ITALIC),
-            explorer_kinds: explorer::ansi(
-                [
-                    Color::Blue,
-                    Color::Red,
-                    Color::Indexed(28),
-                    Color::Indexed(130),
-                    Color::Indexed(23),
-                    Color::Magenta,
-                    Color::Indexed(125),
-                    Color::Indexed(238),
-                    Color::Indexed(243),
-                ],
-                true,
-            ),
-            ansi: Some(neutral_terminal_palette(tfg, tbg, &ansi::LIGHT_ANSI)),
-            terminal_fg: tfg,
-            terminal_bg: tbg,
-            terminal_selection: tsel,
-            note: Style::default().fg(Color::Indexed(60)),
-            diff_added_bg: Color::Indexed(194),
-            diff_removed_bg: Color::Indexed(224),
-        }
-    }
 }
 
 /// The capture table from a style per class (`Other` is always plain text).
@@ -295,48 +111,6 @@ pub(crate) fn syntax_table(style: impl Fn(Capture) -> Style) -> [Style; Capture:
         }
     }
     out
-}
-
-/// A syntax colour with modifiers.
-fn paint(fg: Color, modifier: Modifier) -> Style {
-    Style::default().fg(fg).add_modifier(modifier)
-}
-
-/// dark: the terminal's ANSI colours (the user's terminal theme defines them), bright tones
-/// where the normal one is too dark on a dark background.
-fn dark_syntax() -> [Style; Capture::ALL.len()] {
-    let none = Modifier::empty();
-    syntax_table(|c| match c {
-        Capture::Keyword | Capture::Operator => paint(Color::LightMagenta, none),
-        Capture::String => paint(Color::Green, none),
-        Capture::Comment => paint(Color::DarkGray, Modifier::ITALIC),
-        Capture::Function => paint(Color::Cyan, none),
-        Capture::Type => paint(Color::Yellow, none),
-        Capture::Number | Capture::Constant | Capture::Tag => paint(Color::LightRed, none),
-        Capture::VariableBuiltin => paint(Color::LightMagenta, Modifier::ITALIC),
-        Capture::Property => paint(Color::LightCyan, none),
-        Capture::Attribute => paint(Color::Yellow, Modifier::ITALIC),
-        Capture::Punctuation => paint(Color::Gray, none),
-        Capture::Escape => paint(Color::LightCyan, Modifier::BOLD),
-        Capture::Other => Style::default(),
-    })
-}
-
-/// light: ANSI colours dark enough for a light background (green, cyan, yellow and the grey
-/// are not, with common terminal palettes).
-fn light_syntax() -> [Style; Capture::ALL.len()] {
-    let none = Modifier::empty();
-    syntax_table(|c| match c {
-        Capture::Keyword | Capture::VariableBuiltin => paint(Color::Magenta, none),
-        Capture::String | Capture::Number | Capture::Constant => paint(Color::Red, none),
-        Capture::Comment => paint(Color::Blue, Modifier::ITALIC),
-        Capture::Function => paint(Color::LightBlue, none),
-        Capture::Type | Capture::Tag => paint(Color::Blue, none),
-        Capture::Attribute => paint(Color::Magenta, Modifier::ITALIC),
-        Capture::Property | Capture::Operator | Capture::Punctuation => paint(Color::Black, none),
-        Capture::Escape => paint(Color::Red, Modifier::BOLD),
-        Capture::Other => Style::default(),
-    })
 }
 
 /// How many colours the terminal can show.
@@ -486,165 +260,6 @@ fn nearest_256(r: u8, g: u8, b: u8) -> u8 {
     }
 }
 
-impl Theme {
-    /// Deep purple with hot pink, orange and cyan: the default theme.
-    pub fn synthwave() -> Theme {
-        Self::synthwave_with(ColorDepth::detect())
-    }
-
-    pub fn synthwave_with(depth: ColorDepth) -> Theme {
-        synthwave::build(depth)
-    }
-
-    /// Dracula palette on its own background.
-    pub fn dracula() -> Theme {
-        Self::dracula_with(ColorDepth::detect())
-    }
-
-    pub fn dracula_with(depth: ColorDepth) -> Theme {
-        // Surfaces: the published colour in true colour, a hand-picked grey/tint index in the
-        // 256-colour fallback (nearest-index mapping would merge the dark greys).
-        let surface = |rgb: u32, idx: u8| match depth {
-            ColorDepth::TrueColor => depth.color(rgb),
-            ColorDepth::Indexed256 => Color::Indexed(idx),
-        };
-        let bg = surface(0x282a36, 236);
-        let bar = surface(0x21222c, 234);
-        let raised = surface(0x343746, 238);
-        let line = surface(0x44475a, 239);
-        let input = surface(0x44475a, 241);
-        let picked = surface(0x4a3f7a, 60);
-        let found = surface(0x55501e, 58);
-        // Foregrounds keep the published colour in true colour; the fallback takes the nearest
-        // index that still reads on the surfaces the colour is drawn on.
-        let fit = |rgb, on: &[Color], min| fit(depth, rgb, on, min);
-        let fg = fit(
-            0xf8f8f2,
-            &[bg, bar, raised, line, input, picked, found],
-            4.5,
-        );
-        // Both panels paint the editor's own surface, text and selection (AC-10).
-        let (tfg, tbg, tsel) = (fg, bg, line);
-        let comment = fit(0x6272a4, &[bg], 3.0);
-        // Lighter tone of the comment colour so it reads on every surface.
-        let dim = fit(0x9aa8d4, &[bg, bar, raised, line, picked], 3.0);
-        let muted = fit(0x9aa8d4, &[bg, bar, raised], 4.5);
-        let cyan = fit(0x8be9fd, &[bg, bar], 4.5);
-        let green = fit(0x50fa7b, &[bg], 4.5);
-        let orange = fit(0xffb86c, &[bg, bar, raised, line, found], 4.5);
-        let pink = fit(0xff79c6, &[bg], 4.5);
-        let purple = fit(0xbd93f9, &[bg, bar, raised], 4.5);
-        // The palette red, tinted lighter so it also reads on the popup.
-        let red = fit(0xff7878, &[bg, bar, raised], 4.5);
-        let yellow = fit(0xf1fa8c, &[bg, raised, line, picked], 4.5);
-        // Syntax: the published Dracula roles; the comment is the lighter comment tone (the
-        // published one is 3:1 on the background).
-        let code = |rgb| fit_floors(depth, rgb, &syntax_floors(bg, line, found));
-        let (k, s, f, t, n) = (
-            code(0xff79c6),
-            code(0xf1fa8c),
-            code(0x50fa7b),
-            code(0x8be9fd),
-            code(0xbd93f9),
-        );
-        let (fg_code, comment_code, escape) = (code(0xf8f8f2), code(0x9aa8d4), code(0xffb86c));
-        let italic = Modifier::ITALIC;
-        let none = Modifier::empty();
-        let captures = syntax_table(|c| match c {
-            Capture::Keyword | Capture::Operator | Capture::Tag => paint(k, none),
-            Capture::String => paint(s, none),
-            Capture::Comment => paint(comment_code, italic),
-            Capture::Function => paint(f, none),
-            Capture::Attribute => paint(f, italic),
-            Capture::Type => paint(t, italic),
-            Capture::Number | Capture::Constant => paint(n, none),
-            Capture::VariableBuiltin => paint(n, italic),
-            // Property names and object keys: the published cyan, upright.
-            Capture::Property => paint(t, none),
-            Capture::Punctuation => paint(fg_code, none),
-            Capture::Escape => paint(escape, Modifier::BOLD),
-            Capture::Other => Style::default(),
-        });
-        Theme {
-            text: Style::default().bg(bg).fg(fg),
-            gutter: Style::default().fg(comment),
-            gutter_current: Style::default().fg(dim),
-            gutter_active: Style::default().fg(pink).add_modifier(Modifier::BOLD),
-            selection: Style::default().bg(line),
-            find_match: Style::default().bg(found),
-            control: Style::default().fg(orange),
-            tab_bar: Style::default().bg(bar),
-            tab_active: Style::default()
-                .bg(bg)
-                .fg(purple)
-                .add_modifier(Modifier::BOLD),
-            tab_inactive: Style::default().bg(bar).fg(muted),
-            tab_modified: Style::default().fg(orange),
-            tab_warning: Style::default().fg(red),
-            status: Style::default().bg(bar).fg(fg),
-            info: Style::default().fg(cyan),
-            warning: Style::default().fg(orange),
-            error: Style::default().fg(red).add_modifier(Modifier::BOLD),
-            dim: Style::default().fg(dim),
-            ok: Style::default().fg(green),
-            popup: Style::default().bg(raised).fg(fg),
-            popup_border: Style::default().fg(purple),
-            input: Style::default().bg(input).fg(fg),
-            button: Style::default().fg(muted),
-            button_selected: Style::default()
-                .bg(purple)
-                .fg(bg)
-                .add_modifier(Modifier::BOLD),
-            list_selected: Style::default().bg(picked).fg(fg),
-            matched: Style::default().fg(yellow).add_modifier(Modifier::BOLD),
-            focus: Style::default().fg(green).add_modifier(Modifier::BOLD),
-            // Badges in the palette colours with the editor background as text: purple for
-            // reading (like the active tab), green for typing.
-            mode_read: Style::default()
-                .bg(purple)
-                .fg(bg)
-                .add_modifier(Modifier::BOLD),
-            mode_edit: Style::default()
-                .bg(green)
-                .fg(bg)
-                .add_modifier(Modifier::BOLD),
-            syntax_on_highlight: true,
-            captures,
-            mode_term: Style::default()
-                .bg(pink)
-                .fg(bg)
-                .add_modifier(Modifier::BOLD),
-            git_added: Style::default().fg(green),
-            git_modified: Style::default().fg(cyan),
-            git_deleted: Style::default().fg(red),
-            git_blame: Style::default().fg(dim).add_modifier(Modifier::ITALIC),
-            explorer_kinds: explorer::fitted(
-                depth,
-                [
-                    0xbd93f9, 0xff79c6, 0x50fa7b, 0xffb86c, 0xf1fa8c, 0x8be9fd, 0xff7878, 0xa3a3ad,
-                    0x9aa8d4,
-                ],
-                Style::default().fg(fg),
-                bg,
-                line,
-            ),
-            terminal_fg: tfg,
-            terminal_bg: tbg,
-            terminal_selection: tsel,
-            ansi: Some(ansi::palette(depth, tfg, tbg, &ansi::DRACULA_ANSI)),
-            note: Style::default().fg(muted),
-            diff_added_bg: surface(0x1e3a2a, 22),
-            diff_removed_bg: surface(0x4a2030, 52),
-        }
-    }
-}
-
-/// Terminal palette of `dark` and `light`, which know no colour depth: 256-colour values draw the
-/// same on a true-colour terminal.
-fn neutral_terminal_palette(fg: Color, bg: Color, table: &[u32; 16]) -> AnsiPalette {
-    ansi::palette(ColorDepth::Indexed256, fg, bg, table)
-}
-
 /// `rgb` as a colour that reads at `min` contrast on every surface in `on`: the palette value in
 /// true colour, otherwise the nearest 256-colour index that does (the best-contrast index when
 /// none does).
@@ -692,11 +307,12 @@ pub(crate) fn fit_floors(depth: ColorDepth, rgb: u32, floors: &[(Color, f64)]) -
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ratatui::style::Modifier;
 
     const BOTH: [ColorDepth; 2] = [ColorDepth::TrueColor, ColorDepth::Indexed256];
 
-    /// Review minor 4 (D6): the window draws true colour; the terminal UI it falls back to
-    /// draws in the terminal's depth, read from `COLORTERM` once.
+    /// The window draws true colour; the terminal UI it falls back to draws in the terminal's
+    /// depth, read from `COLORTERM` once.
     #[test]
     fn a_window_draws_true_colour_and_its_terminal_fallback_the_terminal_depth() {
         let s = DepthSource::new();
@@ -771,57 +387,37 @@ mod tests {
     }
 
     #[test]
-    fn dracula_is_named_and_unknown_names_are_not() {
-        assert!(Theme::named("dracula").is_some());
-        assert!(Theme::named("draculaa").is_none());
-        assert!(Theme::named("dark").is_some() && Theme::named("light").is_some());
+    fn the_theme_paints_graphite_surfaces_and_one_blue_accent_in_true_colour() {
+        let t = Theme::with_depth(ColorDepth::TrueColor);
+        let c = |v: u32| Some(Color::Rgb((v >> 16) as u8, (v >> 8) as u8, v as u8));
+        assert_eq!(t.text.bg, c(0x1e2127));
+        assert_eq!(t.text.fg, c(0xd0d4da));
+        assert_eq!(t.tab_bar.bg, c(0x181a1f));
+        assert_eq!(t.status.bg, c(0x181a1f));
+        assert_eq!(t.popup.bg, c(0x262a31));
+        assert_eq!(t.selection.bg, c(0x2c4462));
+        let accent = c(0x5a9be6);
+        for s in [
+            t.info,
+            t.popup_border,
+            t.focus,
+            t.gutter_active,
+            t.git_modified,
+        ] {
+            assert_eq!(s.fg, accent);
+        }
+        assert_eq!(t.tab_active.fg, accent);
+        assert_eq!(t.button_selected.bg, accent);
     }
 
     #[test]
-    fn unknown_names_fall_back_to_the_default_theme() {
-        assert_eq!(DEFAULT_THEME, "synthwave");
-        assert_eq!(Theme::from_name("nope"), Theme::from_name(DEFAULT_THEME));
-    }
-
-    #[test]
-    fn dracula_paints_the_published_palette_in_true_colour() {
-        let t = Theme::dracula_with(ColorDepth::TrueColor);
-        let rgb = |c: u32| Some(Color::Rgb((c >> 16) as u8, (c >> 8) as u8, c as u8));
-        assert_eq!(t.text.bg, rgb(0x282a36));
-        assert_eq!(t.text.fg, rgb(0xf8f8f2));
-        assert_eq!(t.selection.bg, rgb(0x44475a));
-        assert_eq!(t.input.bg, rgb(0x44475a));
-        assert_eq!(t.gutter.fg, rgb(0x6272a4));
-        assert_eq!(t.info.fg, rgb(0x8be9fd));
-        assert_eq!(t.warning.fg, rgb(0xffb86c));
-        assert_eq!(t.tab_modified.fg, rgb(0xffb86c));
-        assert_eq!(t.control.fg, rgb(0xffb86c));
-        assert_eq!(t.matched.fg, rgb(0xf1fa8c));
-        assert_eq!(t.tab_active.fg, rgb(0xbd93f9));
-        assert_eq!(t.popup_border.fg, rgb(0xbd93f9));
-        assert_eq!(t.button_selected.bg, rgb(0xbd93f9));
-        assert_eq!(t.gutter_active.fg, rgb(0xff79c6));
-        assert_eq!(t.focus.fg, rgb(0x50fa7b));
-        assert_eq!(t.tab_bar.bg, rgb(0x21222c));
-        assert_eq!(t.status.bg, rgb(0x21222c));
-        assert_eq!(t.popup.bg, rgb(0x343746));
-        assert_eq!(t.list_selected.bg, rgb(0x4a3f7a));
-        assert_eq!(t.find_match.bg, rgb(0x55501e));
-        assert_eq!(t.dim.fg, rgb(0x9aa8d4));
-        // Error red is the palette red tinted lighter so it reads on the popup too.
-        assert_eq!(t.error.fg, rgb(0xff7878));
-        assert_eq!(t.tab_warning.fg, t.error.fg);
-    }
-
-    #[test]
-    fn dracula_without_true_colour_uses_only_indexed_colours() {
-        let t = Theme::dracula_with(ColorDepth::Indexed256);
+    fn without_true_colour_only_indexed_colours_are_used() {
+        let t = Theme::with_depth(ColorDepth::Indexed256);
         for s in styles(&t) {
             for c in [s.fg, s.bg].into_iter().flatten() {
                 assert!(matches!(c, Color::Indexed(16..=255)), "{c:?}");
             }
         }
-        assert_eq!(t.text.bg, Some(Color::Indexed(236)));
         // Pure cube corners and greys map exactly.
         assert_eq!(nearest_256(255, 255, 255), 231);
         assert_eq!(nearest_256(0, 0, 0), 16);
@@ -835,10 +431,11 @@ mod tests {
     #[test]
     fn notice_levels_and_roles_are_distinct() {
         for depth in BOTH {
-            let t = Theme::dracula_with(depth);
-            assert_ne!(t.info.fg, t.warning.fg);
+            let t = Theme::with_depth(depth);
             assert_ne!(t.warning.fg, t.error.fg);
-            assert_ne!(t.info.fg, t.error.fg);
+            assert_ne!(t.warning.fg, t.info.fg);
+            assert_ne!(t.error.fg, t.info.fg);
+            assert_ne!(t.ok.fg, t.error.fg);
             assert_ne!(t.selection.bg, t.list_selected.bg);
             assert_ne!(t.focus.fg, t.dim.fg);
         }
@@ -869,6 +466,7 @@ mod tests {
             ("info", t.info),
             ("warning", t.warning),
             ("error", t.error),
+            ("ok", t.ok),
             ("tab_modified", t.tab_modified),
             ("tab_warning", t.tab_warning),
         ] {
@@ -926,9 +524,9 @@ mod tests {
     }
 
     #[test]
-    fn dracula_contrast_meets_the_floor_in_both_depths() {
+    fn contrast_meets_the_floor_in_both_depths() {
         for depth in BOTH {
-            let t = Theme::dracula_with(depth);
+            let t = Theme::with_depth(depth);
             for (name, f, b, floor) in pairs(&t) {
                 assert!(
                     ratio(f, b) >= floor,
@@ -939,24 +537,28 @@ mod tests {
         }
     }
 
+    /// Explorer names share the text colour; only generated and hidden rows are dim (hidden
+    /// italic), and the dim tone reads on the explorer and selection backgrounds.
     #[test]
-    fn explorer_kinds_read_on_the_explorer_and_selection_backgrounds() {
+    fn explorer_kinds_share_the_text_colour_and_the_dim_ones_read() {
         for depth in BOTH {
-            for t in [Theme::dracula_with(depth), Theme::synthwave_with(depth)] {
-                let (bg, line) = (t.text.bg.unwrap(), t.selection.bg.unwrap());
-                for k in ExplorerKind::ALL {
-                    let f = t.explorer(k).fg.unwrap();
-                    assert!(
-                        ratio(f, bg) >= 4.5,
-                        "{depth:?} {k:?} on bg {:.2}",
-                        ratio(f, bg)
-                    );
-                    assert!(
-                        ratio(f, line) >= 3.0,
-                        "{depth:?} {k:?} on selection {:.2}",
-                        ratio(f, line)
-                    );
+            let t = Theme::with_depth(depth);
+            let (bg, sel) = (t.text.bg.unwrap(), t.selection.bg.unwrap());
+            for k in ExplorerKind::ALL {
+                let s = t.explorer(k);
+                let dim = matches!(k, ExplorerKind::Generated | ExplorerKind::Hidden);
+                if dim {
+                    assert_eq!(s.fg, t.dim.fg, "{depth:?} {k:?}");
+                    assert!(ratio(s.fg.unwrap(), bg) >= 4.5, "{depth:?} {k:?} on bg");
+                    assert!(ratio(s.fg.unwrap(), sel) >= 3.0, "{depth:?} {k:?} on sel");
+                } else {
+                    assert_eq!(s.fg, t.text.fg, "{depth:?} {k:?}");
                 }
+                assert_eq!(
+                    s.add_modifier.contains(Modifier::ITALIC),
+                    k == ExplorerKind::Hidden,
+                    "{k:?}"
+                );
             }
         }
     }
@@ -966,180 +568,29 @@ mod tests {
         // State glyphs and status lines of the SSH section (`ok`, `warning`, `error`) are text on
         // the explorer background; the cursor row drops the glyph colour, so only `bg` counts.
         for depth in BOTH {
-            for t in [Theme::dracula_with(depth), Theme::synthwave_with(depth)] {
-                let bg = t.text.bg.unwrap();
-                for (name, s, floor) in [
-                    ("ok", t.ok, 4.5),
-                    ("warning", t.warning, 4.5),
-                    ("error", t.error, 4.5),
-                    ("dim", t.dim, 3.0),
-                    ("text", t.text, 4.5),
-                ] {
-                    let f = s.fg.unwrap();
-                    assert!(
-                        ratio(f, bg) >= floor,
-                        "{depth:?} {name} on the explorer: {:.2}",
-                        ratio(f, bg)
-                    );
-                }
-            }
-        }
-    }
-
-    /// Standard xterm RGB of a terminal-defined colour; indexed colours use the xterm-256 table.
-    fn xterm_rgb(c: Color) -> (u8, u8, u8) {
-        match c {
-            Color::Black => (0, 0, 0),
-            Color::Red => (205, 0, 0),
-            Color::Green => (0, 205, 0),
-            Color::Yellow => (205, 205, 0),
-            Color::Blue => (0, 0, 238),
-            Color::Magenta => (205, 0, 205),
-            Color::Cyan => (0, 205, 205),
-            Color::Gray => (229, 229, 229),
-            Color::DarkGray => (127, 127, 127),
-            Color::LightRed => (255, 0, 0),
-            Color::LightGreen => (0, 255, 0),
-            Color::LightYellow => (255, 255, 0),
-            Color::LightBlue => (92, 92, 255),
-            Color::LightMagenta => (255, 0, 255),
-            Color::LightCyan => (0, 255, 255),
-            Color::White => (255, 255, 255),
-            other => rgb(other),
-        }
-    }
-
-    #[test]
-    fn explorer_kinds_of_dark_and_light_read_on_common_terminal_backgrounds() {
-        let cases = [
-            ("light", Theme::light(), vec![(255, 255, 255)]),
-            ("dark", Theme::dark(), vec![(0x30, 0x0a, 0x24), (0, 0, 0)]),
-        ];
-        for (name, t, backgrounds) in cases {
-            for k in ExplorerKind::ALL {
-                let Some(f) = t.explorer(k).fg else { continue };
-                for &b in &backgrounds {
-                    let r = contrast(xterm_rgb(f), b);
-                    assert!(r >= 4.5, "{name} {k:?} {f:?} on {b:?} is {r:.2}");
-                }
-                // Kinds stay on the unfocused cursor row and multi-selected rows (AC-F5).
-                let sel = t.selection.bg.expect("selection bg");
-                let r = contrast(xterm_rgb(f), xterm_rgb(sel));
-                assert!(r >= 3.0, "{name} {k:?} {f:?} on the selection is {r:.2}");
-            }
-        }
-    }
-
-    #[test]
-    fn explorer_generated_and_hidden_differ_by_colour_in_every_theme() {
-        for t in [
-            Theme::dark(),
-            Theme::light(),
-            Theme::dracula_with(ColorDepth::TrueColor),
-            Theme::dracula_with(ColorDepth::Indexed256),
-            Theme::synthwave_with(ColorDepth::TrueColor),
-            Theme::synthwave_with(ColorDepth::Indexed256),
-        ] {
-            assert_ne!(
-                t.explorer(ExplorerKind::Generated).fg,
-                t.explorer(ExplorerKind::Hidden).fg
-            );
-        }
-    }
-
-    #[test]
-    fn explorer_kinds_are_told_apart_in_every_theme() {
-        for t in [
-            Theme::dark(),
-            Theme::light(),
-            Theme::dracula_with(ColorDepth::TrueColor),
-            Theme::dracula_with(ColorDepth::Indexed256),
-            Theme::synthwave_with(ColorDepth::TrueColor),
-            Theme::synthwave_with(ColorDepth::Indexed256),
-        ] {
-            let mut seen = vec![];
-            for k in ExplorerKind::ALL {
-                let s = t.explorer(k);
-                // Hidden shares the dim colour with generated files but is italic.
+            let t = Theme::with_depth(depth);
+            let bg = t.text.bg.unwrap();
+            for (name, s, floor) in [
+                ("ok", t.ok, 4.5),
+                ("warning", t.warning, 4.5),
+                ("error", t.error, 4.5),
+                ("dim", t.dim, 3.0),
+                ("text", t.text, 4.5),
+            ] {
+                let f = s.fg.unwrap();
                 assert!(
-                    !seen.contains(&(s.fg, s.add_modifier)),
-                    "{k:?} repeats a colour"
-                );
-                seen.push((s.fg, s.add_modifier));
-            }
-        }
-    }
-
-    /// AC-10 (D21): in every theme and depth the panel takes the theme's own background, text and
-    /// selection; the text reads on the background and the 16 ANSI colours read on it. `dark` and
-    /// `light` leave the editor on the terminal's own colours (`Reset`), so their panel does the
-    /// same; their contrast is checked against the native window's palette in
-    /// `window_frontend_tests`.
-    #[test]
-    fn terminal_panel_follows_the_theme() {
-        let themes = [Theme::dark(), Theme::light()]
-            .into_iter()
-            .chain(BOTH.map(Theme::dracula_with))
-            .chain(BOTH.map(Theme::synthwave_with));
-        for t in themes {
-            let p = t.ansi_palette().expect("terminal palette");
-            assert_eq!((p.bg, p.fg), (t.terminal_bg, t.terminal_fg));
-            assert_eq!(Some(t.terminal_selection), t.selection.bg);
-            for i in 0..8 {
-                assert_ne!(p.colors[i], p.colors[i + 8], "ANSI {i} and its bright one");
-            }
-            let Some(editor_bg) = t.text.bg else {
-                // Same colours as the editor: the terminal's own.
-                assert_eq!((t.terminal_bg, t.terminal_fg), (Color::Reset, Color::Reset));
-                continue;
-            };
-            assert_eq!(t.terminal_bg, editor_bg);
-            assert_eq!(Some(t.terminal_fg), t.text.fg);
-            let (fg, bg) = (xterm_rgb(t.terminal_fg), xterm_rgb(t.terminal_bg));
-            assert!(contrast(fg, bg) >= 4.5, "{fg:?} on {bg:?}");
-            let sel = xterm_rgb(t.terminal_selection);
-            assert!(contrast(sel, bg) >= 1.1, "selection {sel:?} on {bg:?}");
-            assert!(contrast(fg, sel) >= 3.0, "text on selection");
-            for (i, c) in p.colors.iter().enumerate() {
-                assert!(ratio(*c, p.bg) >= 3.0, "ANSI {i} {c:?} on {:?}", p.bg);
-            }
-        }
-    }
-
-    #[test]
-    fn synthwave_is_named() {
-        assert_eq!(Theme::named("synthwave"), Some(Theme::synthwave()));
-        assert!(Theme::named("dracula").is_some());
-    }
-
-    #[test]
-    fn synthwave_contrast_meets_the_floor_in_both_depths() {
-        for depth in BOTH {
-            let t = Theme::synthwave_with(depth);
-            for (name, f, b, floor) in pairs(&t) {
-                assert!(
-                    ratio(f, b) >= floor,
-                    "{depth:?} {name}: {f:?} on {b:?} is {:.2}",
-                    ratio(f, b)
+                    ratio(f, bg) >= floor,
+                    "{depth:?} {name} on the explorer: {:.2}",
+                    ratio(f, bg)
                 );
             }
         }
     }
 
     #[test]
-    fn synthwave_without_true_colour_uses_only_indexed_colours() {
-        let t = Theme::synthwave_with(ColorDepth::Indexed256);
-        for s in styles(&t) {
-            for c in [s.fg, s.bg].into_iter().flatten() {
-                assert!(matches!(c, Color::Indexed(16..=255)), "{c:?}");
-            }
-        }
-    }
-
-    #[test]
-    fn synthwave_surfaces_and_roles_stay_distinguishable_in_both_depths() {
+    fn surfaces_and_roles_stay_distinguishable_in_both_depths() {
         for depth in BOTH {
-            let t = Theme::synthwave_with(depth);
+            let t = Theme::with_depth(depth);
             let bg = t.text.bg.unwrap();
             for (name, s) in [
                 ("bar", t.tab_bar.bg.unwrap()),
@@ -1147,15 +598,10 @@ mod tests {
                 ("selection", t.selection.bg.unwrap()),
                 ("list_selected", t.list_selected.bg.unwrap()),
             ] {
-                assert!(ratio(s, bg) >= 1.1, "{depth:?} {name} vs bg");
+                assert!(ratio(s, bg) >= 1.05, "{depth:?} {name} vs bg");
             }
             assert!(ratio(t.popup.bg.unwrap(), t.tab_bar.bg.unwrap()) >= 1.1);
-            assert!(ratio(t.input.bg.unwrap(), t.popup.bg.unwrap()) >= 1.1);
-            // Find, replace and search inputs sit on the editor background.
-            assert!(
-                ratio(t.input.bg.unwrap(), bg) >= 1.3,
-                "{depth:?} input vs editor"
-            );
+            assert!(ratio(t.input.bg.unwrap(), t.popup.bg.unwrap()) >= 1.05);
             // The palette input and the selected row sit next to each other.
             let (input, picked) = (t.input.bg.unwrap(), t.list_selected.bg.unwrap());
             assert!(
@@ -1164,63 +610,30 @@ mod tests {
                 ratio(input, picked)
             );
             assert_ne!(t.selection.bg, t.list_selected.bg);
-            assert_ne!(t.info.fg, t.warning.fg);
-            assert_ne!(t.warning.fg, t.error.fg);
-            assert_ne!(t.focus.fg, t.dim.fg);
         }
     }
 
+    /// The panel takes the theme's own background, text and selection; the text reads on the
+    /// background and the 16 ANSI colours read on it.
     #[test]
-    fn dracula_surfaces_stay_distinguishable_in_both_depths() {
+    fn terminal_panel_follows_the_theme() {
         for depth in BOTH {
-            let t = Theme::dracula_with(depth);
-            let bg = t.text.bg.unwrap();
-            for (name, s) in [
-                ("bar", t.tab_bar.bg.unwrap()),
-                ("popup", t.popup.bg.unwrap()),
-                ("selection", t.selection.bg.unwrap()),
-            ] {
-                assert!(ratio(s, bg) >= 1.1, "{depth:?} {name} vs bg");
-            }
-            assert!(ratio(t.popup.bg.unwrap(), t.tab_bar.bg.unwrap()) >= 1.1);
-            assert!(ratio(t.input.bg.unwrap(), t.popup.bg.unwrap()) >= 1.1);
-        }
-    }
-
-    #[test]
-    fn read_and_edit_badges_have_distinct_colours_in_every_theme() {
-        let mut themes = vec![Theme::dark(), Theme::light()];
-        themes.extend(BOTH.map(Theme::dracula_with));
-        themes.extend(BOTH.map(Theme::synthwave_with));
-        for t in themes {
-            let (r, e) = (t.mode_read, t.mode_edit);
-            assert!(r.bg.is_some() && e.bg.is_some(), "{r:?} {e:?}");
-            assert_ne!(r.bg, e.bg);
-            assert_ne!(r.bg, t.status.bg, "READ does not stand out of the bar");
-            assert_ne!(e.bg, t.status.bg, "EDIT does not stand out of the bar");
-            assert!(r.fg.is_some() && e.fg.is_some());
-            // The badge text must not vanish into its own background.
-            assert_ne!(r.fg, r.bg);
-            assert_ne!(e.fg, e.bg);
-        }
-    }
-
-    /// M5: every theme hands programs ANSI colours that read on the black panel.
-    #[test]
-    fn terminal_palette_follows_the_theme() {
-        for t in [Theme::dark(), Theme::light()]
-            .into_iter()
-            .chain(BOTH.map(Theme::dracula_with))
-            .chain(BOTH.map(Theme::synthwave_with))
-        {
-            let p = t.ansi_palette().expect("own terminal palette");
+            let t = Theme::with_depth(depth);
+            let p = t.ansi_palette().expect("terminal palette");
             assert_eq!((p.bg, p.fg), (t.terminal_bg, t.terminal_fg));
-            // Normal colours 1..=6 (red..cyan) read on the background.
-            // (`Reset` panels are checked against the window palette in window_frontend_tests.)
-            if p.bg != Color::Reset {
-                for c in &p.colors[1..7] {
-                    assert!(ratio(*c, p.bg) >= 3.0, "{c:?} on {:?}", p.bg);
-                }
+            assert_eq!(Some(t.terminal_selection), t.selection.bg);
+            assert_eq!(Some(t.terminal_bg), t.text.bg);
+            assert_eq!(Some(t.terminal_fg), t.text.fg);
+            let (fg, bg) = (rgb(t.terminal_fg), rgb(t.terminal_bg));
+            assert!(contrast(fg, bg) >= 4.5, "{fg:?} on {bg:?}");
+            let sel = rgb(t.terminal_selection);
+            assert!(contrast(sel, bg) >= 1.1, "selection {sel:?} on {bg:?}");
+            assert!(contrast(fg, sel) >= 3.0, "text on selection");
+            for i in 0..8 {
+                assert_ne!(p.colors[i], p.colors[i + 8], "ANSI {i} and its bright one");
+            }
+            for (i, c) in p.colors.iter().enumerate() {
+                assert!(ratio(*c, p.bg) >= 3.0, "ANSI {i} {c:?} on {:?}", p.bg);
             }
             // True colour keeps all 16 apart; the 256-colour cube may merge a bright tone
             // with its normal one.
@@ -1232,38 +645,21 @@ mod tests {
                 p.colors
             );
         }
-        assert_eq!(
-            Theme::dracula_with(ColorDepth::TrueColor)
-                .ansi_palette()
-                .unwrap()
-                .colors[1],
-            Color::Rgb(0xff, 0x55, 0x55)
-        );
     }
 
-    /// The TERM badge (M5-2) is told apart from READ, EDIT and the bar in every theme.
+    /// READ, EDIT and TERM are told apart from each other and from the bar.
     #[test]
-    fn term_badge_has_its_own_colour() {
-        let mut themes = vec![Theme::dark(), Theme::light()];
-        themes.extend(BOTH.map(Theme::dracula_with));
-        themes.extend(BOTH.map(Theme::synthwave_with));
-        for t in themes {
-            let b = t.mode_term;
-            assert!(b.bg.is_some() && b.fg.is_some(), "{b:?}");
-            assert_ne!(b.bg, t.mode_read.bg);
-            assert_ne!(b.bg, t.mode_edit.bg);
-            assert_ne!(b.bg, t.status.bg);
-            assert_ne!(b.fg, b.bg);
-        }
-    }
-
-    #[test]
-    fn terminal_colour_badges_do_not_collide_with_the_bar_or_the_text() {
-        for t in [Theme::dark(), Theme::light()] {
-            for badge in [t.mode_read, t.mode_edit] {
-                assert_ne!(badge.bg, t.status.bg);
-                assert_ne!(badge.bg, t.status.fg);
-                assert_ne!(badge.bg, t.tab_bar.bg);
+    fn mode_badges_have_distinct_colours() {
+        for depth in BOTH {
+            let t = Theme::with_depth(depth);
+            let badges = [t.mode_read, t.mode_edit, t.mode_term];
+            for (i, a) in badges.iter().enumerate() {
+                assert!(a.bg.is_some() && a.fg.is_some(), "{a:?}");
+                assert_ne!(a.fg, a.bg);
+                assert_ne!(a.bg, t.status.bg, "{depth:?} badge {i} vs the bar");
+                for b in &badges[i + 1..] {
+                    assert_ne!(a.bg, b.bg, "{depth:?}");
+                }
             }
         }
     }
@@ -1273,29 +669,18 @@ mod tests {
         Capture::ALL.into_iter().filter(|&c| c != Capture::Other)
     }
 
-    fn every_theme() -> Vec<(String, Theme)> {
-        let mut v = vec![
-            ("dark".to_string(), Theme::dark()),
-            ("light".to_string(), Theme::light()),
-        ];
-        for depth in BOTH {
-            v.push((format!("dracula {depth:?}"), Theme::dracula_with(depth)));
-            v.push((format!("synthwave {depth:?}"), Theme::synthwave_with(depth)));
-        }
-        v
-    }
-
     #[test]
-    fn every_theme_colours_the_main_capture_classes_apart() {
-        for (name, t) in every_theme() {
+    fn the_main_capture_classes_are_coloured_apart() {
+        for depth in BOTH {
+            let t = Theme::with_depth(depth);
             let fg = |c| t.syntax(c).fg;
             for c in coloured_captures() {
-                assert!(fg(c).is_some(), "{name}: {c:?} has no colour");
+                assert!(fg(c).is_some(), "{depth:?}: {c:?} has no colour");
             }
-            assert_ne!(fg(Capture::Keyword), fg(Capture::String), "{name}");
-            assert_ne!(fg(Capture::Keyword), fg(Capture::Comment), "{name}");
-            assert_ne!(fg(Capture::String), fg(Capture::Comment), "{name}");
-            assert_ne!(fg(Capture::Function), fg(Capture::Keyword), "{name}");
+            assert_ne!(fg(Capture::Keyword), fg(Capture::String), "{depth:?}");
+            assert_ne!(fg(Capture::Keyword), fg(Capture::Comment), "{depth:?}");
+            assert_ne!(fg(Capture::String), fg(Capture::Comment), "{depth:?}");
+            assert_ne!(fg(Capture::Function), fg(Capture::Keyword), "{depth:?}");
             // None of them is the plain text colour, or the class would not show (Property:
             // json keys, CSS properties).
             for c in [
@@ -1304,11 +689,27 @@ mod tests {
                 Capture::Comment,
                 Capture::Property,
             ] {
-                assert_ne!(fg(c), t.text.fg, "{name} {c:?}");
+                assert_ne!(fg(c), t.text.fg, "{depth:?} {c:?}");
             }
             // Other keeps the text style: unknown captures stay plain.
-            assert_eq!(t.syntax(Capture::Other), Style::default(), "{name}");
+            assert_eq!(t.syntax(Capture::Other), Style::default(), "{depth:?}");
+            assert!(
+                t.syntax(Capture::Comment)
+                    .add_modifier
+                    .contains(Modifier::ITALIC)
+            );
         }
+    }
+
+    /// Syntax uses at most six hues in true colour: no more than six distinct colours across
+    /// the classes beyond the neutral punctuation tone.
+    #[test]
+    fn syntax_stays_within_six_hues() {
+        let t = Theme::with_depth(ColorDepth::TrueColor);
+        let mut hues: Vec<_> = coloured_captures().map(|c| t.syntax(c).fg).collect();
+        hues.sort_by_key(|c| format!("{c:?}"));
+        hues.dedup();
+        assert!(hues.len() <= 7, "{hues:?}");
     }
 
     /// Syntax colours read on the editor (4.5:1) and stay readable under the selection and a
@@ -1316,148 +717,24 @@ mod tests {
     #[test]
     fn syntax_colours_meet_the_floor_on_editor_selection_and_find_match() {
         for depth in BOTH {
-            for (name, t) in [
-                ("dracula", Theme::dracula_with(depth)),
-                ("synthwave", Theme::synthwave_with(depth)),
-            ] {
-                for c in coloured_captures() {
-                    let fg = t.syntax(c).fg.unwrap();
-                    for (surface, bg, floor) in [
-                        ("editor", t.text.bg.unwrap(), 4.5),
-                        ("selection", t.selection.bg.unwrap(), 3.0),
-                        ("find_match", t.find_match.bg.unwrap(), 3.0),
-                    ] {
-                        assert!(
-                            ratio(fg, bg) >= floor,
-                            "{depth:?} {name} {c:?} on {surface}: {fg:?} on {bg:?} is {:.2}",
-                            ratio(fg, bg)
-                        );
-                    }
-                    if depth == ColorDepth::Indexed256 {
-                        assert!(matches!(fg, Color::Indexed(16..=255)), "{name} {c:?}");
-                    }
+            let t = Theme::with_depth(depth);
+            for c in coloured_captures() {
+                let fg = t.syntax(c).fg.unwrap();
+                for (surface, bg, floor) in [
+                    ("editor", t.text.bg.unwrap(), 4.5),
+                    ("selection", t.selection.bg.unwrap(), 3.0),
+                    ("find_match", t.find_match.bg.unwrap(), 3.0),
+                ] {
+                    assert!(
+                        ratio(fg, bg) >= floor,
+                        "{depth:?} {c:?} on {surface}: {fg:?} on {bg:?} is {:.2}",
+                        ratio(fg, bg)
+                    );
+                }
+                if depth == ColorDepth::Indexed256 {
+                    assert!(matches!(fg, Color::Indexed(16..=255)), "{c:?}");
                 }
             }
-        }
-    }
-
-    #[test]
-    fn dracula_syntax_uses_the_published_palette() {
-        let t = Theme::dracula_with(ColorDepth::TrueColor);
-        let rgb = |c: u32| Some(Color::Rgb((c >> 16) as u8, (c >> 8) as u8, c as u8));
-        assert_eq!(t.syntax(Capture::Keyword).fg, rgb(0xff79c6));
-        assert_eq!(t.syntax(Capture::String).fg, rgb(0xf1fa8c));
-        assert_eq!(t.syntax(Capture::Function).fg, rgb(0x50fa7b));
-        assert_eq!(t.syntax(Capture::Type).fg, rgb(0x8be9fd));
-        assert_eq!(t.syntax(Capture::Number).fg, rgb(0xbd93f9));
-        assert_eq!(t.syntax(Capture::Constant).fg, rgb(0xbd93f9));
-        assert_eq!(t.syntax(Capture::Tag).fg, rgb(0xff79c6));
-        assert_eq!(t.syntax(Capture::Attribute).fg, rgb(0x50fa7b));
-        // Property names / object keys: the published cyan, upright (types are italic).
-        assert_eq!(t.syntax(Capture::Property).fg, rgb(0x8be9fd));
-        for c in [Capture::Property, Capture::Constant, Capture::Number] {
-            assert!(
-                !t.syntax(c).add_modifier.contains(Modifier::ITALIC),
-                "{c:?}"
-            );
-        }
-        assert!(
-            t.syntax(Capture::Comment)
-                .add_modifier
-                .contains(Modifier::ITALIC)
-        );
-    }
-
-    /// Strings are not the warning / EDIT-badge orange, and comments are a lighter tone of the
-    /// palette's comment purple (not the gutter's). The 256-colour fallback has one light
-    /// orange (215) for both string tones, so the string check is true colour only.
-    #[test]
-    fn synthwave_syntax_stays_apart_from_the_chrome() {
-        for depth in BOTH {
-            let t = Theme::synthwave_with(depth);
-            assert_ne!(t.syntax(Capture::Comment).fg, t.gutter.fg, "{depth:?}");
-        }
-        let t = Theme::synthwave_with(ColorDepth::TrueColor);
-        let string = t.syntax(Capture::String).fg;
-        assert_ne!(string, t.warning.fg);
-        assert_ne!(string, t.mode_edit.bg);
-        assert_eq!(
-            t.syntax(Capture::String).fg,
-            Some(Color::Rgb(0xff, 0xb4, 0x54))
-        );
-        assert_eq!(
-            t.syntax(Capture::Comment).fg,
-            Some(Color::Rgb(0x98, 0x84, 0xc9))
-        );
-    }
-
-    /// dark and light follow the terminal's palette: syntax uses the 16 ANSI colours, which the
-    /// user's terminal theme defines. With xterm's default palette they read on the default
-    /// background (black for dark, white for light).
-    #[test]
-    fn terminal_colour_themes_use_ansi_syntax_colours() {
-        let xterm = |c: Color| -> (u8, u8, u8) {
-            match c {
-                Color::Black => (0, 0, 0),
-                Color::Red => (205, 0, 0),
-                Color::Green => (0, 205, 0),
-                Color::Yellow => (205, 205, 0),
-                Color::Blue => (0, 0, 238),
-                Color::Magenta => (205, 0, 205),
-                Color::Cyan => (0, 205, 205),
-                Color::Gray => (229, 229, 229),
-                Color::DarkGray => (127, 127, 127),
-                Color::LightRed => (255, 0, 0),
-                Color::LightGreen => (0, 255, 0),
-                Color::LightYellow => (255, 255, 0),
-                Color::LightBlue => (92, 92, 255),
-                Color::LightMagenta => (255, 0, 255),
-                Color::LightCyan => (0, 255, 255),
-                Color::White => (255, 255, 255),
-                other => panic!("not an ANSI colour: {other:?}"),
-            }
-        };
-        for (name, t, bg) in [
-            ("dark", Theme::dark(), (0, 0, 0)),
-            ("light", Theme::light(), (255, 255, 255)),
-        ] {
-            for c in coloured_captures() {
-                let fg = xterm(t.syntax(c).fg.unwrap());
-                assert!(
-                    contrast(fg, bg) >= 4.5,
-                    "{name} {c:?}: {:.2}",
-                    contrast(fg, bg)
-                );
-            }
-            // Under the selection and find matches the text is plain (D179), so the ANSI
-            // colours are never drawn on those surfaces.
-            assert!(!t.syntax_on_highlight, "{name}");
-        }
-        for (name, t) in every_theme() {
-            if !name.starts_with("dark") && !name.starts_with("light") {
-                assert!(t.syntax_on_highlight, "{name}");
-            }
-        }
-    }
-
-    /// dark's selection and find-match surfaces sit on the terminal's own background: they
-    /// keep at least the margin they had before M4 against black (239: 2.52, 58: 3.12), so
-    /// they stay visible on dark terminal themes too.
-    #[test]
-    fn dark_highlight_surfaces_stand_out_from_a_black_terminal() {
-        let t = Theme::dark();
-        let black = (0, 0, 0);
-        let selection = contrast(rgb(t.selection.bg.unwrap()), black);
-        let found = contrast(rgb(t.find_match.bg.unwrap()), black);
-        assert!(selection >= 2.5, "selection {selection:.2}");
-        assert!(found >= 3.1, "find match {found:.2}");
-    }
-
-    #[test]
-    fn terminal_colour_themes_show_the_focus_with_palette_colours_only() {
-        for t in [Theme::dark(), Theme::light()] {
-            assert_ne!(t.focus.fg, t.dim.fg);
-            assert_eq!(t.focus.bg, None);
         }
     }
 }

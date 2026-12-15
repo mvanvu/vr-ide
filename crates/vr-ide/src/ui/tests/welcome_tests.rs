@@ -70,7 +70,7 @@ fn disk_row_shows_used_total_and_free_at_every_size() {
 #[test]
 fn disk_row_colours_follow_the_free_space() {
     let mut app = welcome_app();
-    let theme = Theme::from_name(&app.settings.theme);
+    let theme = Theme::default();
     let colour = |app: &mut App| {
         let t = draw(app, 120, 40);
         let buf = t.backend().buffer();
@@ -269,7 +269,7 @@ fn every_row_stays_inside_the_screen_at_odd_sizes() {
 #[test]
 fn meters_use_the_three_thresholds() {
     let mut app = welcome_app();
-    let theme = Theme::from_name(&app.settings.theme);
+    let theme = Theme::default();
     let t = draw(&mut app, 120, 40);
     let buf = t.backend().buffer();
     let colour_of = |text: &str| {
@@ -383,7 +383,7 @@ fn recent_paths_are_relative_and_long_ones_are_cut_from_the_left() {
 #[test]
 fn welcome_colours_meet_contrast_in_every_painted_theme() {
     for depth in [ColorDepth::TrueColor, ColorDepth::Indexed256] {
-        for theme in [Theme::synthwave_with(depth), Theme::dracula_with(depth)] {
+        for theme in [Theme::with_depth(depth), Theme::with_depth(depth)] {
             let mut app = welcome_app();
             let bg = to_rgb(theme.text.bg.unwrap()).unwrap();
             for (w, h) in [(120, 40), (80, 24), (40, 12)] {
@@ -416,18 +416,6 @@ fn welcome_colours_meet_contrast_in_every_painted_theme() {
                     }
                 }
             }
-        }
-    }
-}
-
-#[test]
-fn unpainted_themes_render_without_panicking() {
-    for name in ["dark", "light"] {
-        let mut app = welcome_app();
-        app.settings.theme = name.into();
-        for (w, h) in [(120, 40), (80, 24), (40, 12)] {
-            let screen = lines(&mut app, w, h).join("\n");
-            assert!(screen.contains("RAM "), "{name} {w}x{h}");
         }
     }
 }
@@ -757,10 +745,7 @@ fn welcome_without_a_folder_shows_the_add_workspace_button_and_its_key() {
         let cell = &t.backend().buffer()[(r.x + 1, r.y)];
         assert_eq!(
             cell.bg,
-            Theme::from_name(&app.settings.theme)
-                .button_selected
-                .bg
-                .unwrap(),
+            Theme::default().button_selected.bg.unwrap(),
             "{w}x{h}"
         );
     }
@@ -1368,10 +1353,9 @@ fn several_roots_fill_the_left_so_the_strip_goes_right() {
 
 #[test]
 fn the_today_chip_and_the_light_dim_follow_the_theme() {
-    for (name, dim_floor) in [("light", true), ("dark", false)] {
+    for (name, dim_floor) in [("default", false)] {
         let mut app = on(welcome_app(), NOV_2026, Lang::Vi);
-        app.settings.theme = name.into();
-        let theme = Theme::from_name(name);
+        let theme = Theme::default();
         let mut t = Terminal::new(TestBackend::new(120, 80)).unwrap();
         t.draw(|f| render_with(f, &mut app, &theme)).unwrap();
         let buf = t.backend().buffer();
@@ -1714,12 +1698,9 @@ fn the_page_has_priority_over_the_recent_files() {
 /// 1 Dec 2026, the date of the design image: a Tuesday, lunar 23/10, a five-week month.
 const DEC_2026: (i32, u32, u32) = (2026, 12, 1);
 
-/// The default dark theme (the image's palette) in a fixed depth, or a theme by name.
-fn w1_theme(name: &str) -> Theme {
-    match name {
-        "synthwave" => Theme::synthwave_with(ColorDepth::TrueColor),
-        other => Theme::from_name(other),
-    }
+/// The theme in true colour.
+fn w1_theme() -> Theme {
+    Theme::with_depth(ColorDepth::TrueColor)
 }
 
 fn w1_draw(app: &mut App, theme: &Theme, w: u16, h: u16) -> Terminal<TestBackend> {
@@ -1816,7 +1797,7 @@ fn w1_card_snapshots_at_120x56_120x40_and_80x24() {
     for lang in [Lang::Vi, Lang::En] {
         let mut app = on(welcome_app(), DEC_2026, lang);
         for (w, h) in [(120, 56), (120, 40), (80, 24)] {
-            let t = w1_draw(&mut app, &w1_theme("synthwave"), w, h);
+            let t = w1_draw(&mut app, &w1_theme(), w, h);
             insta::assert_snapshot!(
                 format!("welcome_w1_{}_{w}x{h}", lang_name(lang)),
                 t.backend()
@@ -1824,10 +1805,10 @@ fn w1_card_snapshots_at_120x56_120x40_and_80x24() {
         }
     }
     // Colours per theme: the dark default (the image's palette), the plain dark and the light.
-    for name in ["synthwave", "dark", "light"] {
+    for name in ["default"] {
         let mut app = on(welcome_app(), DEC_2026, Lang::Vi);
         for (w, h) in [(120, 56), (120, 40), (80, 24)] {
-            let t = w1_draw(&mut app, &w1_theme(name), w, h);
+            let t = w1_draw(&mut app, &w1_theme(), w, h);
             insta::assert_snapshot!(
                 format!("welcome_w1_styles_{name}_vi_{w}x{h}"),
                 w1_styles(t.backend().buffer())
@@ -2040,8 +2021,8 @@ fn w1_hour_span(theme: &Theme) -> Option<Color> {
 fn w1_every_element_wears_the_style_of_the_image_in_every_theme() {
     use ratatui::style::Modifier;
     use vr_syntax::Capture;
-    for name in ["synthwave", "dark", "light"] {
-        let theme = w1_theme(name);
+    for name in ["default"] {
+        let theme = w1_theme();
         let mut app = on(welcome_app(), DEC_2026, Lang::Vi);
         let t = w1_draw(&mut app, &theme, 120, W1_WHOLE_HEIGHT);
         let buf = t.backend().buffer();
@@ -2263,7 +2244,7 @@ fn w1_every_element_wears_the_style_of_the_image_in_every_theme() {
 #[test]
 fn w1_the_card_at_120x38_keeps_the_week_gaps_and_drops_from_the_bottom() {
     use ratatui::style::Modifier;
-    let theme = w1_theme("synthwave");
+    let theme = w1_theme();
     let mut app = on(welcome_app(), DEC_2026, Lang::Vi);
     let t = w1_draw(&mut app, &theme, 120, 38);
     let buf = t.backend().buffer();
@@ -2327,7 +2308,7 @@ fn w1_the_card_at_120x38_keeps_the_week_gaps_and_drops_from_the_bottom() {
 #[test]
 fn w1_the_strip_at_80x24_follows_the_page_order_and_styles() {
     use ratatui::style::Modifier;
-    let theme = w1_theme("synthwave");
+    let theme = w1_theme();
     for lang in [Lang::Vi, Lang::En] {
         let mut app = on(welcome_app(), DEC_2026, lang);
         let t = w1_draw(&mut app, &theme, 80, 24);
@@ -2490,9 +2471,9 @@ fn qc_days_in(y: i32, m: u32) -> u32 {
     (crate::time::days_from_civil(ny as i64, nm as i64, 1) - a) as u32
 }
 
-/// The card's region of a synthwave screen as one string per row, cut to the card width.
+/// The card's region of a screen as one string per row, cut to the card width.
 fn qc_card(app: &mut App, w: u16, h: u16) -> Vec<String> {
-    let t = w1_draw(app, &w1_theme("synthwave"), w, h);
+    let t = w1_draw(app, &w1_theme(), w, h);
     let buf = t.backend().buffer();
     let (top, left, width) = w1_region(buf);
     (top..buf.area.height - 1)
@@ -2984,25 +2965,16 @@ mod calendar_nav {
         }
     }
 
-    /// The picked square in each of the four themes: its text reads on its fill and the fill
+    /// The picked square in the theme: its text reads on its fill and the fill
     /// stands out from the page (3:1 at least, like the grid's lines), and today's block is
     /// another colour.
     #[test]
-    fn the_picked_square_meets_contrast_in_all_four_themes() {
-        let themes = [
-            ("dark", Theme::dark(), (0, 0, 0)),
-            ("light", Theme::light(), (255, 255, 255)),
-            (
-                "synthwave",
-                Theme::synthwave_with(ColorDepth::TrueColor),
-                (0, 0, 0),
-            ),
-            (
-                "dracula",
-                Theme::dracula_with(ColorDepth::TrueColor),
-                (0, 0, 0),
-            ),
-        ];
+    fn the_picked_square_meets_contrast() {
+        let themes = [(
+            "default",
+            Theme::with_depth(ColorDepth::TrueColor),
+            (0, 0, 0),
+        )];
         for (name, theme, page) in themes {
             let page = theme.text.bg.map_or(page, |c| rgb(c, page));
             let mut app = on(welcome_app(), DEC_2026, Lang::Vi);

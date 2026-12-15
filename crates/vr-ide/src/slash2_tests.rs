@@ -359,8 +359,6 @@ fn set_changes_a_setting_for_the_session_with_type_checks() {
         !cfg.path().join("settings.toml").exists(),
         "session only: settings.toml is not written"
     );
-    ran(&mut app, "/set theme dracula");
-    assert_eq!(app.settings.theme, "dracula");
     ran(&mut app, "/set show_hidden false");
     assert!(!app.explorer.tree.show_hidden());
     ran(&mut app, "/set terminal_height_percent 30");
@@ -369,7 +367,7 @@ fn set_changes_a_setting_for_the_session_with_type_checks() {
     refused(&mut app, "/set tab_width abc", "tab_width");
     refused(&mut app, "/set tab_width 0", "between 1 and 16");
     refused(&mut app, "/set insert_spaces maybe", "insert_spaces");
-    refused(&mut app, "/set theme pink", "theme: pink is not one of");
+    refused(&mut app, "/set theme pink", "unknown setting theme");
     refused(&mut app, "/set tab_width", "tab_width needs a value");
     refused(&mut app, "/set", "/set needs <name> <value>");
     assert_eq!(app.settings.tab_width, 2, "refused values change nothing");
@@ -384,12 +382,12 @@ fn set_completes_names_then_values() {
     assert_eq!(input(&app), "/set tab_width ");
     set(&mut app, "/set insert_spaces ");
     assert_eq!(titles(&app), ["true", "false"]);
-    set(&mut app, "/set theme d");
-    assert_eq!(titles(&app), ["dracula", "dark"]);
+    set(&mut app, "/set language v");
+    assert_eq!(titles(&app), ["vi"]);
     key(&mut app, KeyCode::Tab);
     assert_eq!(
         input(&app),
-        "/set theme dracula",
+        "/set language vi",
         "nothing more is shared: the highlighted one"
     );
 }
@@ -531,7 +529,6 @@ fn set_of_an_unrelated_key_keeps_the_explorer_toggles_and_terminal_height() {
     let grown = app.terminal.height_percent + 10;
     app.terminal.height_percent = grown;
     ran(&mut app, "/set tab_width 2");
-    ran(&mut app, "/set theme dracula");
     assert_eq!(
         app.explorer.tree.show_hidden(),
         !hidden,

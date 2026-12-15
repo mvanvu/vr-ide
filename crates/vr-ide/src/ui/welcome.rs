@@ -158,7 +158,7 @@ fn welcome_dim(t: &Theme) -> Style {
     }
 }
 
-/// The picked day's fill: the accent, unless the theme's accent is also its today pink (dracula
+/// The picked day's fill: the accent, unless the theme's accent is also its today pink (a theme
 /// fills the selected button, and so today, with its purple accent); then the header's colour,
 /// so the picked square never looks like today.
 fn picked_fill(t: &Theme, today: Option<Color>) -> Option<Color> {

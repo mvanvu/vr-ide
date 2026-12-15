@@ -1432,7 +1432,7 @@ fn cleanup_view_plan_line_shows_tool_text_safely() {
 /// cursor moves down, how many above.
 #[test]
 fn cleanup_view_80x24_keeps_the_key_help_and_says_what_is_out_of_view() {
-    let mut app = shown_view("dark");
+    let mut app = shown_view();
     let v = app.cleanup_ui.view.as_mut().unwrap();
     // Far more rows than 24 lines hold: twenty more items and twenty pending paths.
     v.add_listing(listing(
@@ -1498,7 +1498,7 @@ fn keys_of(items: &[Item]) -> Vec<&str> {
 /// huge sum saturates instead of wrapping.
 #[test]
 fn cleanup_view_total_sums_every_cleanable_item_and_never_a_blocked_row() {
-    let app = shown_view("dark");
+    let app = shown_view();
     let v = view(&app);
     assert_eq!(
         keys_of(&v.cleanable()),
@@ -1528,7 +1528,7 @@ fn cleanup_view_total_sums_every_cleanable_item_and_never_a_blocked_row() {
     );
     assert_eq!(count_text(Lang::En, 1), "1 item");
     assert_eq!(count_text(Lang::En, 6), "6 items");
-    let mut app = shown_view("dark");
+    let mut app = shown_view();
     let screen = text(&mut app, 80, 24);
     let total = screen
         .lines()
@@ -2020,7 +2020,7 @@ fn cleanup_view_a_failed_costly_reading_stops_that_categorys_readings_for_the_ru
 /// buttons in English, on the rule in Vietnamese) and drops it only at 80 columns.
 #[test]
 fn cleanup_view_key_help_keeps_r_rescan_where_it_fits() {
-    let mut app = shown_view("dark");
+    let mut app = shown_view();
     let wide = text(&mut app, 120, 40);
     assert!(
         wide.contains("enter clean · c all · r rescan · esc close"),
@@ -2101,9 +2101,8 @@ fn text(app: &mut App, w: u16, h: u16) -> String {
 }
 
 /// A view with the fakes' listings, no pass running.
-fn shown_view(theme: &str) -> App {
+fn shown_view() -> App {
     let (mut app, _) = test_app(Path::new(ROOT));
-    app.settings.theme = theme.into();
     let mut v = View::new(seams(Vec::new(), None), 0);
     for c in [docker_fake(), projects_fake(), tools_fake()] {
         for l in c.listings.clone() {
@@ -2119,13 +2118,12 @@ fn shown_view(theme: &str) -> App {
 const SNAP_SIZES: [(u16, u16); 2] = [(120, 40), (80, 24)];
 
 /// The list with a blocked project row, a docker row of unknown size, ages (D218), a pending
-/// removal, at 120x40 and 80x24; both themes match one snapshot (the text backend draws no
-/// colours). The cursor is a colour, so it is checked on the buffer: moved to the blocked row,
+/// removal, at 120x40 and 80x24 (the text backend draws no colours). The cursor is a colour, so it is checked on the buffer: moved to the blocked row,
 /// that row (and no other) is drawn in the selection colours.
 #[test]
 fn cleanup_view_snapshots_the_list_and_a_blocked_row() {
-    for theme in ["dark", "light"] {
-        let mut app = shown_view(theme);
+    {
+        let mut app = shown_view();
         let screen_text = text(&mut app, 120, 40);
         assert!(
             screen_text.contains("12 d old · 113.0 MiB"),
@@ -2148,7 +2146,7 @@ fn cleanup_view_snapshots_the_list_and_a_blocked_row() {
         }
         let n = at(&app, "2049:78:/home/user/DEV/shop/target");
         app.cleanup_ui.view.as_mut().unwrap().cursor = n;
-        let selected = crate::theme::Theme::from_name(theme).list_selected.bg;
+        let selected = crate::theme::Theme::default().list_selected.bg;
         let t = screen(&mut app, 120, 40);
         let buf = t.backend().buffer();
         let hot: Vec<String> = (0..buf.area.height)
@@ -2165,10 +2163,10 @@ fn cleanup_view_snapshots_the_list_and_a_blocked_row() {
                     .collect::<String>()
             })
             .collect();
-        assert_eq!(hot.len(), 1, "{theme}: one highlighted row: {hot:?}");
+        assert_eq!(hot.len(), 1, "one highlighted row: {hot:?}");
         assert!(
             hot[0].contains(" -  /home/user/DEV/shop/target"),
-            "{theme}: the cursor is on the blocked row: {hot:?}"
+            "the cursor is on the blocked row: {hot:?}"
         );
     }
 }
@@ -2176,8 +2174,8 @@ fn cleanup_view_snapshots_the_list_and_a_blocked_row() {
 /// The confirm dialog over the view with two default-unchecked items checked.
 #[test]
 fn cleanup_view_snapshots_the_confirm_dialog() {
-    for theme in ["dark", "light"] {
-        let mut app = shown_view(theme);
+    {
+        let mut app = shown_view();
         for k in ["sha256:aa11", "whole"] {
             let n = at(&app, k);
             app.cleanup_ui.view.as_mut().unwrap().toggle(n);
@@ -2195,8 +2193,8 @@ fn cleanup_view_snapshots_the_confirm_dialog() {
 /// "throttled: system busy"), one waiting.
 #[test]
 fn cleanup_view_snapshots_the_running_progress() {
-    for theme in ["dark", "light"] {
-        let mut app = shown_view(theme);
+    {
+        let mut app = shown_view();
         let v = app.cleanup_ui.view.as_mut().unwrap();
         let run: Vec<(usize, usize)> = [
             "dangling",
@@ -2315,7 +2313,7 @@ fn cleanup_view_80x24_progress_keeps_the_freed_size_and_the_throttle_reason() {
         ),
     ];
     for (lang, throttled, running) in cases {
-        let mut app = shown_view("dark");
+        let mut app = shown_view();
         app.settings.language = lang;
         mid_run(&mut app, &RUN, Flow::Slowed);
         let row = title_row(&mut app);
@@ -2335,7 +2333,7 @@ fn cleanup_view_80x24_progress_keeps_the_freed_size_and_the_throttle_reason() {
         );
     }
     // A long action is cut inside itself, the freed size and the reason kept whole.
-    let mut app = shown_view("dark");
+    let mut app = shown_view();
     {
         let v = app.cleanup_ui.view.as_mut().unwrap();
         let n = v
@@ -2393,7 +2391,7 @@ fn cleanup_view_snapshots_measuring_and_the_after_run_report() {
     let t = screen(&mut app, 80, 24);
     insta::assert_snapshot!("cleanup_view_measuring_80x24", t.backend());
 
-    let mut app = shown_view("dark");
+    let mut app = shown_view();
     let v = app.cleanup_ui.view.as_mut().unwrap();
     v.pending.clear();
     let ends = [
@@ -2434,9 +2432,8 @@ fn cleanup_view_snapshots_measuring_and_the_after_run_report() {
 /// Nothing found: the empty state.
 #[test]
 fn cleanup_view_snapshots_the_empty_state() {
-    for theme in ["dark", "light"] {
+    {
         let (mut app, _) = test_app(Path::new(ROOT));
-        app.settings.theme = theme.into();
         let mut v = View::new(seams(Vec::new(), None), 0);
         v.phase = Phase::Listed;
         app.cleanup_ui.view = Some(v);
@@ -2536,7 +2533,7 @@ fn cleanup_view_footer_keeps_close_and_esc_at_narrow_widths() {
         (Lang::Vi, "Đóng", "esc đóng"),
     ] {
         for w in [40u16, 50, 80] {
-            let mut app = shown_view("dark");
+            let mut app = shown_view();
             app.settings.language = match lang {
                 Lang::En => vr_config::UiLanguage::En,
                 Lang::Vi => vr_config::UiLanguage::Vi,
@@ -2546,7 +2543,7 @@ fn cleanup_view_footer_keeps_close_and_esc_at_narrow_widths() {
             assert!(screen.contains(esc), "{lang:?} {w}:\n{screen}");
         }
     }
-    let mut app = shown_view("dark");
+    let mut app = shown_view();
     let screen = text(&mut app, 120, 40);
     assert!(screen.contains("7.4 GiB + unknown"), "{screen}");
     assert!(!screen.contains("up to 7.4 GiB"), "{screen}");
@@ -2556,7 +2553,7 @@ fn cleanup_view_footer_keeps_close_and_esc_at_narrow_widths() {
 #[test]
 fn cleanup_view_clean_all_confirm_fits_narrow_widths() {
     for w in [40u16, 50] {
-        let mut app = shown_view("dark");
+        let mut app = shown_view();
         key(&mut app, KeyCode::Char('c'));
         assert!(app.dialog.is_some());
         let screen = text(&mut app, w, 24);
@@ -2588,7 +2585,7 @@ fn cleanup_view_title_row_never_cuts_the_freed_size() {
                                 if done && flow != Flow::Running {
                                     continue;
                                 }
-                                let mut app = shown_view("dark");
+                                let mut app = shown_view();
                                 app.settings.language = lang;
                                 mid_run(
                                     &mut app,
@@ -2674,7 +2671,7 @@ fn cleanup_view_listed_title_row_never_cuts_the_size() {
     for lang in [Lang::En, Lang::Vi] {
         for bytes in [3u64 << 20, 4 * GIB, 999 * GIB, 1000 * GIB, 5 * 1024 * GIB] {
             for w in 20u16..=120 {
-                let mut app = shown_view("dark");
+                let mut app = shown_view();
                 app.settings.language = lang;
                 let v = app.cleanup_ui.view.as_mut().unwrap();
                 let (g, e) = v.position(0).unwrap();
@@ -2700,7 +2697,7 @@ fn cleanup_view_done_shows_the_whole_sentence_when_the_name_yields() {
     for lang in [Lang::En, Lang::Vi] {
         let mut shown = false;
         for w in 40u16..=120 {
-            let mut app = shown_view("dark");
+            let mut app = shown_view();
             app.settings.language = lang;
             mid_run(&mut app, &["dangling", "sha256:aa11"], Flow::Running);
             let v = app.cleanup_ui.view.as_mut().unwrap();

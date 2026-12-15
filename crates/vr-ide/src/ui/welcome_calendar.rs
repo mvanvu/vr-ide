@@ -2287,7 +2287,7 @@ mod tests {
     use crate::theme::{ColorDepth, Theme};
 
     fn palette() -> Palette {
-        Palette::new(&Theme::synthwave_with(ColorDepth::TrueColor))
+        Palette::new(&Theme::with_depth(ColorDepth::TrueColor))
     }
 
     fn text(l: &CalLine) -> String {

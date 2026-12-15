@@ -18,7 +18,7 @@ use crate::commands::dialog::DialogAction;
 use crate::frontend::{CursorShape, Frontend};
 use crate::window_frontend::{
     WindowApp, WindowFrontend, apply_fonts, drawn_cursor, font_config, font_notice,
-    migrate_menu_entry, palette_for, request_quit, window_dark,
+    migrate_menu_entry, palette, request_quit,
 };
 
 /// Records what the app asks of the window.
@@ -260,56 +260,27 @@ fn a_settings_reload_relays_the_grid_and_warns_for_a_missing_family() {
     assert_eq!(app.cell_px, (after.width as u16, after.height as u16));
     let text = notices(&app);
     assert!(text.contains("Missing Family 42"), "{text}");
-
-    // A theme change gives the window the theme's colours.
-    let mut w = WindowApp::new(&mut app);
-    step(&mut w, &mut t, &mut ops);
-    w.app_mut().settings.theme = "light".into();
-    step(&mut w, &mut t, &mut ops);
-    assert_eq!(t.backend().palette().background, rgb(0xff, 0xff, 0xff));
-    // FR-1 U3: and the title bar the matching light / dark variant.
-    assert_eq!(ops.themes, [false]);
-    w.app_mut().settings.theme = "dracula".into();
-    step(&mut w, &mut t, &mut ops);
-    assert_eq!(ops.themes, [false, true]);
 }
 
 #[test]
-fn the_palette_follows_the_theme() {
-    for (theme, dark) in [
-        ("light", false),
-        ("dark", true),
-        ("dracula", true),
-        ("synthwave", true),
-    ] {
-        assert_eq!(window_dark(theme), dark, "{theme}");
-    }
-    assert_eq!(palette_for("dark"), Palette::default());
-    assert_eq!(palette_for("light").background, rgb(0xff, 0xff, 0xff));
-    // AC-10: the panels of dark / light use `Reset` like the editor, so the window draws them in
-    // `palette_for`, and the text, selection and ANSI colours read on that palette.
-    for name in ["dark", "light"] {
-        use crate::theme::{contrast, indexed_rgb, to_rgb};
-        use ratatui::style::Color;
-        let (p, t) = (palette_for(name), crate::theme::Theme::named(name).unwrap());
-        assert_eq!((t.terminal_bg, t.terminal_fg), (Color::Reset, Color::Reset));
-        let split = |c: u32| ((c >> 16) as u8, (c >> 8) as u8, c as u8);
-        let (fg, bg) = (split(p.foreground), split(p.background));
-        assert!(contrast(fg, bg) >= 4.5, "{name}: text");
-        let sel = to_rgb(t.terminal_selection).expect("selection rgb");
-        assert!(contrast(fg, sel) >= 3.0, "{name}: text on selection");
-        for (i, c) in t.ansi_palette().unwrap().colors.iter().enumerate() {
-            let Color::Indexed(n) = c else {
-                panic!("{name}: ANSI {i} is {c:?}");
-            };
-            assert!(contrast(indexed_rgb(*n), bg) >= 3.0, "{name}: ANSI {i}");
-        }
-    }
-    let dracula = crate::theme::Theme::named("dracula").unwrap();
-    if let Some(ratatui::style::Color::Rgb(r, g, b)) = dracula.text.bg {
-        assert_eq!(palette_for("dracula").background, rgb(r, g, b));
-    }
-    assert_eq!(palette_for("no such theme"), Palette::default());
+fn the_window_palette_is_the_themes_text_colours() {
+    use crate::theme::{ColorDepth, Theme, contrast, to_rgb};
+    use ratatui::style::Color;
+    let t = Theme::with_depth(ColorDepth::TrueColor);
+    let p = palette();
+    let Some(Color::Rgb(r, g, b)) = t.text.bg else {
+        panic!("the theme paints its own background");
+    };
+    assert_eq!(p.background, rgb(r, g, b));
+    let Some(Color::Rgb(r, g, b)) = t.text.fg else {
+        panic!("the theme paints its own text");
+    };
+    assert_eq!(p.foreground, rgb(r, g, b));
+    let split = |c: u32| ((c >> 16) as u8, (c >> 8) as u8, c as u8);
+    let (fg, bg) = (split(p.foreground), split(p.background));
+    assert!(contrast(fg, bg) >= 4.5, "text");
+    let sel = to_rgb(t.terminal_selection).expect("selection rgb");
+    assert!(contrast(fg, sel) >= 3.0, "text on selection");
 }
 
 /// AC-W7: the first window start rewrites a vr-ide menu entry of the GNOME Terminal form and

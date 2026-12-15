@@ -1,8 +1,6 @@
-//! Explorer name colours (AC-F5): one token per kind of entry, told apart at a glance.
+//! Explorer name styles (AC-F5): one token per kind of entry; only generated and hidden rows differ.
 
 use ratatui::style::{Color, Modifier, Style};
-
-use super::{ColorDepth, fit_floors};
 
 /// What an explorer row is, for colouring its name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -54,41 +52,12 @@ pub(super) fn table(style: impl Fn(ExplorerKind) -> Style) -> Table {
     out
 }
 
-/// Colours in `ExplorerKind` order (without `Plain`): 4.5:1 on the explorer background, 3:1 on
-/// the selection row, where the name stays coloured. `Plain` uses `text`; the focused row uses
-/// the selected-row foreground and keeps no kind colour.
-pub(super) fn fitted(
-    depth: ColorDepth,
-    rgb: [u32; 9],
-    text: Style,
-    bg: Color,
-    line: Color,
-) -> Table {
-    let floors = [(bg, 4.5), (line, 3.0)];
+/// Explorer name styles: every kind uses the plain text style; generated files and hidden
+/// entries are dim (`dim` is fitted to the explorer backgrounds by the caller), hidden ones italic.
+pub(super) fn quiet(text: Style, dim: Color) -> Table {
     table(|k| match k {
-        ExplorerKind::Plain => text,
-        _ => {
-            let style = Style::default().fg(fit_floors(depth, rgb[k as usize], &floors));
-            if k == ExplorerKind::Hidden {
-                style.add_modifier(Modifier::ITALIC)
-            } else {
-                style
-            }
-        }
-    })
-}
-
-/// ANSI colours for `dark` / `light`: the user's terminal palette defines them.
-pub(super) fn ansi(colours: [Color; 9], hidden_italic: bool) -> Table {
-    table(|k| match k {
-        ExplorerKind::Plain => Style::default(),
-        _ => {
-            let style = Style::default().fg(colours[k as usize]);
-            if k == ExplorerKind::Hidden && hidden_italic {
-                style.add_modifier(Modifier::ITALIC)
-            } else {
-                style
-            }
-        }
+        ExplorerKind::Generated => text.fg(dim),
+        ExplorerKind::Hidden => text.fg(dim).add_modifier(Modifier::ITALIC),
+        _ => text,
     })
 }

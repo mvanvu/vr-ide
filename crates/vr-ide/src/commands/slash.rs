@@ -92,7 +92,6 @@ impl SlashCommand {
     }
 }
 
-pub const THEMES: &[&str] = &["synthwave", "dracula", "dark", "light"];
 pub const INDENTS: &[&str] = &["2", "4", "tab"];
 pub const EOLS: &[&str] = &["lf", "crlf"];
 
@@ -281,13 +280,6 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
         ArgKind::Recent,
         "Open a recent workspace (no number: list them)",
         ws_recent,
-    ),
-    cmd(
-        "theme",
-        "synthwave|dracula|dark|light",
-        ArgKind::Choice(THEMES),
-        "Switch the colour theme for this session",
-        theme,
     ),
     cmd(
         "hidden",
@@ -550,7 +542,7 @@ fn candidates(app: &App, c: &SlashCommand, arg: &str) -> Vec<(String, String)> {
 }
 
 /// `/set`: setting names (with their value now) until a space, then the values a setting of
-/// a fixed set takes (true / false, theme names).
+/// a fixed set takes (true / false, languages).
 fn setting_candidates(app: &App, arg: &str) -> Vec<(String, String)> {
     let Some((name, value)) = arg.split_once(' ') else {
         return vr_config::Settings::names()
@@ -565,7 +557,6 @@ fn setting_candidates(app: &App, arg: &str) -> Vec<(String, String)> {
     let value = value.trim_start();
     let choices: &[&str] = match app.settings.value_text(name).as_deref() {
         Some("true" | "false") => &["true", "false"],
-        _ if name == "theme" => THEMES,
         _ if name == "language" => &["en", "vi"],
         _ => &[],
     };
@@ -1198,12 +1189,6 @@ pub fn open_recent_workspace(
         .map_err(|e| e.message(lang))
 }
 
-fn theme(app: &mut App, name: &str) -> Result<(), String> {
-    app.settings.theme = name.to_string();
-    app.info(app.tf("slash.theme_session", &[("name", &name)]));
-    Ok(())
-}
-
 fn hidden(app: &mut App, _: &str) -> Result<(), String> {
     app.run_command("explorer.toggle_hidden", CmdArgs::None);
     Ok(())
@@ -1561,12 +1546,6 @@ fn set(app: &mut App, arg: &str) -> Result<(), String> {
         .split_once(char::is_whitespace)
         .map_or((arg, ""), |(n, v)| (n, v.trim()));
     let new = app.settings.with_value(name, value)?;
-    if name == "theme" && !THEMES.contains(&new.theme.as_str()) {
-        return Err(app.tf(
-            "slash.theme_not_one_of",
-            &[("theme", &new.theme), ("themes", &THEMES.join(", "))],
-        ));
-    }
     apply_settings(app, new);
     let now = app.settings.value_text(name).unwrap_or_default();
     app.info(app.tf("slash.set_session", &[("name", &name), ("now", &now)]));

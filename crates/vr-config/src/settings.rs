@@ -64,7 +64,6 @@ pub enum TerminalPosition {
 pub struct Settings {
     pub tab_width: usize,
     pub insert_spaces: bool,
-    pub theme: String,
     pub show_hidden: bool,
     pub show_ignored: bool,
     pub max_highlight_bytes: u64,
@@ -249,7 +248,7 @@ impl Settings {
             .collect()
     }
 
-    /// The value of setting `key` as TOML text (`4`, `true`, `"dark"`); `None` for an unknown
+    /// The value of setting `key` as TOML text (`4`, `true`, `"vi"`); `None` for an unknown
     /// key.
     pub fn value_text(&self, key: &str) -> Option<String> {
         if !Settings::names().iter().any(|n| n == key) {
@@ -274,7 +273,7 @@ impl Settings {
             .and_then(|mut t| t.remove("v"));
         let value = match (table.get(key), typed) {
             (Some(toml::Value::String(_)), Some(v @ toml::Value::String(_))) => v,
-            // Text settings take the word as typed: `/set theme dark`.
+            // Text settings take the word as typed: `/set language vi`.
             (Some(toml::Value::String(_)), _) => toml::Value::String(raw.to_string()),
             (_, Some(v)) => v,
             (_, None) => return Err(format!("{key}: {raw} is not a valid value")),
@@ -523,7 +522,6 @@ mod tests {
     fn names_are_the_single_value_keys_in_file_order() {
         let names = Settings::names();
         assert_eq!(names[0], "tab_width");
-        assert!(names.contains(&"theme".to_string()));
         assert!(names.contains(&"terminal_pass_nul".to_string()));
         assert!(!names.contains(&"remote".to_string()));
     }
@@ -533,7 +531,7 @@ mod tests {
         let s = Settings::default();
         assert_eq!(s.value_text("tab_width").as_deref(), Some("4"));
         assert_eq!(s.value_text("insert_spaces").as_deref(), Some("true"));
-        assert_eq!(s.value_text("theme").as_deref(), Some("\"synthwave\""));
+        assert_eq!(s.value_text("show_hidden").as_deref(), Some("true"));
         assert_eq!(s.value_text("nope"), None);
     }
 
@@ -546,8 +544,7 @@ mod tests {
                 .unwrap()
                 .insert_spaces
         );
-        assert_eq!(s.with_value("theme", "dark").unwrap().theme, "dark");
-        assert_eq!(s.with_value("theme", "\"light\"").unwrap().theme, "light");
+        assert!(!s.with_value("show_hidden", "false").unwrap().show_hidden);
         assert_eq!(
             s.with_value("nope", "1").unwrap_err(),
             "unknown setting nope"

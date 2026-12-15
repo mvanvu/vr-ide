@@ -71,7 +71,6 @@ fn registry_has_the_phase_1_commands_once() {
         "ws save",
         "ws open",
         "ws recent",
-        "theme",
         "hidden",
         "ignored",
         "help",
@@ -115,8 +114,8 @@ fn parse_finds_the_command_and_its_argument() {
     assert_eq!((c.name, a.as_str()), ("q!", ""));
     let (c, _) = parse(crate::i18n::Lang::En, "/q").unwrap();
     assert_eq!(c.name, "q");
-    let (c, a) = parse(crate::i18n::Lang::En, "/theme dracula").unwrap();
-    assert_eq!((c.name, a.as_str()), ("theme", "dracula"));
+    let (c, a) = parse(crate::i18n::Lang::En, "/lang vi").unwrap();
+    assert_eq!((c.name, a.as_str()), ("lang", "vi"));
 }
 
 #[test]
@@ -148,10 +147,6 @@ fn parse_reports_bad_commands_and_arguments() {
     assert_eq!(
         parse(crate::i18n::Lang::En, "/ws add   ").unwrap_err(),
         "/ws add needs <folder>"
-    );
-    assert_eq!(
-        parse(crate::i18n::Lang::En, "/theme pink").unwrap_err(),
-        "/theme: pink is not one of synthwave, dracula, dark, light"
     );
     assert_eq!(
         parse(crate::i18n::Lang::En, "/").unwrap_err(),
@@ -206,14 +201,11 @@ fn unknown_command_shows_an_error_and_keeps_the_text() {
 #[test]
 fn bad_argument_shows_an_error_and_keeps_the_text() {
     let (mut app, _) = test_app(Path::new("/p"));
-    slash(&mut app, "/theme pink");
+    slash(&mut app, "/set tab_width 99");
     key(&mut app, KeyCode::Enter);
-    assert_eq!(input(&app), "/theme pink");
-    assert_eq!(
-        error(&app).as_deref(),
-        Some("/theme: pink is not one of synthwave, dracula, dark, light")
-    );
-    assert_eq!(app.settings.theme, crate::theme::DEFAULT_THEME);
+    assert_eq!(input(&app), "/set tab_width 99");
+    assert!(error(&app).is_some());
+    assert_eq!(app.settings.tab_width, 4);
 }
 
 #[test]
@@ -235,10 +227,10 @@ fn the_palette_key_opens_the_window_for_slash_commands() {
     assert!(!app.edit_mode());
     crate::app_tests::press(&mut app, "f1");
     assert_eq!(app.focus, Focus::Palette);
-    typ(&mut app, "/theme dracula");
+    typ(&mut app, "/set tab_width 2");
     key(&mut app, KeyCode::Enter);
     assert!(app.palette.is_none());
-    assert_eq!(app.settings.theme, "dracula");
+    assert_eq!(app.settings.tab_width, 2);
 }
 
 #[test]
@@ -356,27 +348,6 @@ fn reload_file_reads_the_file_again() {
     slash(&mut app, "/reload-file");
     key(&mut app, KeyCode::Enter);
     assert_eq!(error(&app).as_deref(), Some("no file is open"));
-}
-
-#[test]
-fn theme_switches_every_theme_and_completes_names() {
-    let (mut app, _) = test_app(Path::new("/p"));
-    for t in slash::THEMES {
-        slash(&mut app, &format!("/theme {t}"));
-        key(&mut app, KeyCode::Enter);
-        assert!(app.palette.is_none());
-        assert_eq!(app.settings.theme, *t);
-    }
-    slash(&mut app, "/theme dr");
-    key(&mut app, KeyCode::Tab);
-    assert_eq!(input(&app), "/theme dracula");
-    // An empty choice lists the themes; Enter takes the highlighted one.
-    let (mut app, _) = test_app(Path::new("/p"));
-    slash(&mut app, "/theme ");
-    assert_eq!(titles(&app), slash::THEMES);
-    key(&mut app, KeyCode::Down);
-    key(&mut app, KeyCode::Enter);
-    assert_eq!(app.settings.theme, "dracula");
 }
 
 #[test]
@@ -1071,7 +1042,7 @@ fn render_slash_mode() {
         slash(&mut app, "/");
         let t = draw(&mut app, w, h);
         insta::assert_snapshot!(format!("render_slash_list_{w}x{h}"), t.backend());
-        typ(&mut app, "theme pink");
+        typ(&mut app, "nope pink");
         key(&mut app, KeyCode::Enter);
         let t = draw(&mut app, w, h);
         insta::assert_snapshot!(format!("render_slash_error_{w}x{h}"), t.backend());
@@ -1219,21 +1190,20 @@ pub(crate) fn set_input_and_enter(app: &mut App, text: &str) {
 #[test]
 fn slash_titles_too_wide_end_in_an_ellipsis_and_keep_a_description_tail() {
     let (mut app, _) = test_app(Path::new("/home/user/DEV/shop"));
-    slash(&mut app, "/the");
+    slash(&mut app, "/lan");
     let t = draw(&mut app, 40, 12);
     let list_y = app.palette.as_ref().unwrap().list_area.y;
     let row = row_text(&t, list_y);
-    assert!(row.contains("/theme synthwave"), "{row}");
+    assert!(row.contains("/lang en|vi|<id>"), "{row}");
     assert!(
         row.contains('…'),
         "the title is cut with an ellipsis: {row}"
     );
-    assert!(row.contains("Swi"), "a short description tail: {row}");
     // Wide enough for the title (the window is at most 72 cells): only the description is cut.
     let t = draw(&mut app, 120, 40);
     let row = row_text(&t, app.palette.as_ref().unwrap().list_area.y);
     assert!(
-        row.contains("/theme synthwave|dracula|dark|light  Switch the colour"),
+        row.contains("/lang en|vi|<id>  Interface language"),
         "{row}"
     );
 }

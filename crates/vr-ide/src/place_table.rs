@@ -148,7 +148,6 @@ pub const SLASH: &[(&str, Where)] = &[
     ("ws save", WORKSPACE_FILE),
     ("ws open", Placed),
     ("ws recent", RECENT_WORKSPACES),
-    ("theme", Any),
     ("hidden", Placed),
     ("ignored", Placed),
     ("set", Any),

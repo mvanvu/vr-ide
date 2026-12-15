@@ -5,8 +5,6 @@
 tab_width = 4
 # Tab key inserts spaces instead of a tab character.
 insert_spaces = true
-# "synthwave" (own colours and background), "dracula" (own colours), or "dark" / "light" (the terminal's colours; the terminal panel is black with green text in every theme).
-theme = "synthwave"
 # Explorer shows dotfiles (.env, .github, ...), like VS Code.
 show_hidden = true
 # Explorer shows paths matched by .gitignore, dimmed, like VS Code (toggle: explorer.toggle_ignored).

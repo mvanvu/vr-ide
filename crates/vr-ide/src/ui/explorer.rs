@@ -176,6 +176,16 @@ pub fn render(buf: &mut Buffer, area: Rect, app: &mut App, theme: &Theme) {
         let room = usize::from(inner).saturating_sub(marker.chars().count());
         let shown = format!("{}{marker}", fit(&text, room));
         buf.set_stringn(area.x, y, shown, usize::from(inner), style);
+        // Folders are told apart by their glyph, drawn in the dim tone.
+        if row.expandable() && !(ex.cursor == i && focused) {
+            let x = INDENT * row.depth;
+            let w = icon(row, ex.is_expanded(row)).chars().count();
+            let w = w.min(usize::from(inner).saturating_sub(x));
+            if w > 0 {
+                let r = Rect::new(area.x + x as u16, y, w as u16, 1);
+                buf.set_style(r, Style::default().fg(theme.dim.fg.unwrap_or_default()));
+            }
+        }
     }
     let sep = if focused { theme.focus } else { theme.dim };
     for y in area.y..area.y + area.height {

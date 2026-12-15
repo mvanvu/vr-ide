@@ -126,7 +126,6 @@ fn a_bad_settings_file_keeps_the_old_values_and_shows_the_error() {
             "tab_width = 8\nterminal_height_percent = 300\n",
             "terminal_height_percent",
         ),
-        ("tab_width = 8\ntheme = \"pink\"\n", "pink"),
     ] {
         app.notices.clear();
         rewrite_and_save(&mut app, bad);
@@ -286,18 +285,18 @@ fn a_symlinked_settings_file_opened_by_its_real_path_still_applies() {
 /// moment; a watcher event then must not apply every default. The content that follows applies.
 #[test]
 fn an_empty_settings_file_seen_by_the_watcher_is_not_applied() {
-    let (_d, mut app, cfg) = setup(Some("tab_width = 6\ntheme = \"light\"\n"), None);
+    let (_d, mut app, cfg) = setup(Some("tab_width = 6\nshow_hidden = false\n"), None);
     let settings = cfg.join("settings.toml");
     app.handle_fs_event(FsEvent::Modified(settings.clone()));
     assert_eq!(app.settings.tab_width, 6, "{}", notices(&app));
-    assert_eq!(app.settings.theme, "light");
+    assert!(!app.settings.show_hidden);
     app.notices.clear();
     std::fs::write(&settings, "").unwrap();
     app.handle_fs_event(FsEvent::Modified(settings.clone()));
     assert_eq!(app.settings.tab_width, 6, "not reset: {}", notices(&app));
-    assert_eq!(app.settings.theme, "light");
+    assert!(!app.settings.show_hidden);
     assert!(app.notices.is_empty(), "{}", notices(&app));
-    std::fs::write(&settings, "tab_width = 3\ntheme = \"light\"\n").unwrap();
+    std::fs::write(&settings, "tab_width = 3\nshow_hidden = false\n").unwrap();
     app.handle_fs_event(FsEvent::Modified(settings.clone()));
     assert_eq!(app.settings.tab_width, 3, "{}", notices(&app));
     // A parse error still says so in red.

@@ -2,7 +2,7 @@
 
 | File | What it holds |
 |---|---|
-| `~/.config/vr-ide/settings.toml` | Tab width, theme, explorer, terminal, language, window font. Defaults: `crates/vr-config/defaults/settings.toml` |
+| `~/.config/vr-ide/settings.toml` | Tab width, explorer, terminal, language, window font. Defaults: `crates/vr-config/defaults/settings.toml` |
 | `~/.config/vr-ide/keymap.toml` | Key overrides. See [keymap.md](keymap.md) |
 | `~/.config/vr-ide/languages.toml` | File patterns to language. See [languages.md](languages.md) |
 
@@ -10,7 +10,6 @@ All files are optional. A bad entry shows a notice; the rest still applies. Savi
 
 Common settings:
 
-- `theme`: `synthwave` (default), `dracula`, `dark`, `light`.
 - `language`: `"en"` or `"vi"` (`/lang en`, `/lang vi`).
 - `scrollback`, `terminal_height_percent`, `terminal_position`, `terminal_width_percent`: the terminal panel.
 - `terminal_pass_nul`: send `ctrl+space` to terminal programs (off).

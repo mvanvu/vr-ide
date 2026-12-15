@@ -20,7 +20,7 @@ use crate::ui::{editor_view, render_with};
 const WAIT: Duration = Duration::from_secs(20);
 
 fn theme() -> Theme {
-    Theme::synthwave_with(ColorDepth::TrueColor)
+    Theme::with_depth(ColorDepth::TrueColor)
 }
 
 /// A project with `name` holding `content`, opened in a tab.
@@ -320,53 +320,6 @@ fn read_mode_and_edit_mode_draw_the_same_colours() {
         for x in ed.x..ed.x + ed.width {
             assert_eq!(read[(x, y)].fg, edit[(x, y)].fg, "({x},{y})");
         }
-    }
-}
-
-/// dark and light paint on the terminal's own background, where ANSI syntax colours cannot be
-/// checked against the selection and find-match surfaces (D179): cells there are drawn in the
-/// plain text colour, as before syntax highlighting; the rest of the line keeps its colours.
-#[test]
-fn terminal_colour_themes_draw_plain_text_under_the_selection_and_find_matches() {
-    for (name, t) in [("dark", Theme::dark()), ("light", Theme::light())] {
-        let (_d, _p, mut app) = open("main.rs", RUST);
-        let mut term = Terminal::new(TestBackend::new(60, 12)).unwrap();
-        let mut frame = |app: &mut App| {
-            term.draw(|f| render_with(f, app, &t)).unwrap();
-            term.backend().buffer().clone()
-        };
-        let plain = t.text.fg.unwrap_or(Color::Reset);
-        // Select "fn".
-        key(&mut app, KeyCode::Right, KeyModifiers::SHIFT);
-        key(&mut app, KeyCode::Right, KeyModifiers::SHIFT);
-        frame(&mut app);
-        assert!(app.syntax.wait(0, WAIT), "{name}: parse");
-        let buf = frame(&mut app);
-        let (sym, s) = cell(&app, &buf, 0, 0);
-        assert_eq!(sym, "f", "{name}");
-        assert_eq!(
-            (s.fg, s.bg),
-            (Some(plain), t.selection.bg),
-            "{name}: selection"
-        );
-        assert_eq!(
-            fg(&app, &buf, 0, 3),
-            t.syntax(Capture::Function).fg.unwrap(),
-            "{name}: outside the selection"
-        );
-        // A find match on "let" (the current match is selected, the other one only found).
-        key(&mut app, KeyCode::Left, KeyModifiers::NONE);
-        key(&mut app, KeyCode::Char('f'), KeyModifiers::CONTROL);
-        typ(&mut app, "let");
-        let buf = frame(&mut app);
-        let (sym, s) = cell(&app, &buf, 2, 4);
-        assert_eq!(sym, "l", "{name}");
-        assert_eq!(s.fg, Some(plain), "{name}: find match");
-        let bg = s.bg.unwrap();
-        assert!(
-            Some(bg) == t.find_match.bg || Some(bg) == t.selection.bg,
-            "{name}: {bg:?}"
-        );
     }
 }
 

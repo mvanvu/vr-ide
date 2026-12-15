@@ -1421,14 +1421,14 @@ mod widgets {
 
     fn draw_widget(w: &mut DialogWidget, cols: u16, h: u16, now: Instant) -> Terminal<TestBackend> {
         let mut t = Terminal::new(TestBackend::new(cols, h)).unwrap();
-        t.draw(|f| w.render_at(f, f.area(), &Theme::dark(), Lang::En, now))
+        t.draw(|f| w.render_at(f, f.area(), &Theme::default(), Lang::En, now))
             .unwrap();
         t
     }
 
     fn draw_form(f: &mut FormDialog, cols: u16, h: u16) -> Terminal<TestBackend> {
         let mut t = Terminal::new(TestBackend::new(cols, h)).unwrap();
-        t.draw(|fr| f.render(fr, fr.area(), &Theme::dark()))
+        t.draw(|fr| f.render(fr, fr.area(), &Theme::default()))
             .unwrap();
         t
     }
@@ -1726,7 +1726,7 @@ mod widgets {
         let (x, y) = find(&t, "•••••••• saved (type to replace)").expect("saved mark");
         assert_eq!(cursor(&t), Position::new(x + 8, y));
         let note = t.backend().buffer()[(x + 9, y)].style();
-        assert_eq!(note.fg, Theme::dark().dim.fg, "the suffix is dim");
+        assert_eq!(note.fg, Theme::default().dim.fg, "the suffix is dim");
     }
 
     // ---- Guarded, timed confirm (SEC-S2-17, D-SSH2-4) -------------------------------------
@@ -1985,7 +1985,7 @@ mod widgets {
     #[test]
     fn host_key_accept_is_dim_while_guarded() {
         let t0 = Instant::now();
-        let theme = Theme::dark();
+        let theme = Theme::default();
         let fg_at = |w: &mut DialogWidget, now: Instant| {
             let t = draw_widget(w, 80, 24, now);
             let (x, y) = find(&t, "[Accept]").unwrap();
@@ -2015,7 +2015,7 @@ mod widgets {
 
     #[test]
     fn footer_is_a_dim_row_under_the_buttons_and_a_dim_note_is_dim() {
-        let theme = Theme::dark();
+        let theme = Theme::default();
         let mut d = ConfirmDialog::new("Trust", "body\n", &["Accept", "Cancel"]);
         d.note = Some("ssh said: x".into());
         d.note_dim = true;
@@ -2060,7 +2060,7 @@ mod widgets {
         let mut a = DialogWidget::Confirm(d.clone());
         let mut b = DialogWidget::Confirm(d.clone());
         let mut ta = Terminal::new(TestBackend::new(80, 24)).unwrap();
-        ta.draw(|f| a.render(f, f.area(), &Theme::dark(), Lang::En))
+        ta.draw(|f| a.render(f, f.area(), &Theme::default(), Lang::En))
             .unwrap();
         let tb = draw_widget(&mut b, 80, 24, Instant::now() + Duration::from_secs(3600));
         assert!(ta.backend().buffer() == tb.backend().buffer());
@@ -2100,7 +2100,7 @@ mod widgets {
             let (px, _) = find(&t, "same as host").unwrap();
             assert_eq!(px, x0 + 14, "14-cell label column");
             let input = t.backend().buffer()[(x0 + 14 + 40, ny)].style();
-            assert_eq!(input.bg, Theme::dark().input.bg, "46-cell input");
+            assert_eq!(input.bg, Theme::default().input.bg, "46-cell input");
             for row in [
                 "Host",
                 "Port          22",
@@ -2278,7 +2278,7 @@ mod widgets {
         assert!(find(&t, "\\, not starting").is_some(), "wrapped, not cut");
         assert_eq!(
             t.backend().buffer()[(mx, my)].style().fg,
-            Theme::dark().error.fg
+            Theme::default().error.fg
         );
         assert!(find(&t, "Port !").is_some());
         assert_eq!(
@@ -2380,7 +2380,7 @@ mod widgets {
         assert_eq!((wy, by), (ry + 1, ry + 2), "right above the buttons");
         assert!(find(&t, "third line").is_none());
         let dim = t.backend().buffer()[(bx + 1, by)].style();
-        assert_eq!(dim.fg, Theme::dark().dim.fg, "a disabled button is dim");
+        assert_eq!(dim.fg, Theme::default().dim.fg, "a disabled button is dim");
     }
 
     #[test]
