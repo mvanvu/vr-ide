@@ -526,7 +526,7 @@ fn monitor_block(pen: &mut Pen, row: u16, app: &App, p: &Palette) {
     }
     let rows = meters(app, p);
     let val_w = rows.iter().map(|m| text_width(&m.value)).max().unwrap_or(0);
-    let bar_w = pen.width.saturating_sub(LABEL_W + 2 + val_w).clamp(6, 40);
+    let bar_w = pen.width.saturating_sub(LABEL_W + 2 + val_w).max(6);
     for (i, m) in rows.iter().enumerate() {
         let y = row + 1 + i as u16;
         pen.put(0, y, m.label, p.dim);
@@ -574,15 +574,20 @@ pub fn render(buf: &mut Buffer, area: Rect, app: &App, theme: &Theme) -> Vec<(Re
         2
     };
     row += 1;
-    // START: the hints that fit the rows left after the monitor.
+    // A section whose rows do not fit is skipped whole. START comes first: the monitor is shown
+    // only when it fits with one START row.
     let monitor = monitor_rows(app);
+    let show_monitor = pen.rows() >= row + 3 + monitor;
+    let monitor = if show_monitor { monitor } else { 0 };
     let all = hints(app);
     let cols: usize = if width >= TWO_COLUMNS_FROM { 2 } else { 1 };
     let room = pen.rows().saturating_sub(row + 1 + 1 + monitor);
     let shown = keep(all, usize::from(room) * cols);
-    pen.put(0, row, app.t("welcome.section_start"), p.head);
-    key_rows(&mut pen, row + 1, &shown, &p);
-    row += 1 + hint_rows(width, shown.len()) + 1;
+    if !shown.is_empty() {
+        pen.put(0, row, app.t("welcome.section_start"), p.head);
+        key_rows(&mut pen, row + 1, &shown, &p);
+        row += 1 + hint_rows(width, shown.len()) + 1;
+    }
     // RECENT: what is left after the monitor; the rest is counted on its label.
     let total = app.recent.len();
     let free = usize::from(pen.rows().saturating_sub(row + 1 + 1 + monitor + 1));
@@ -597,6 +602,8 @@ pub fn render(buf: &mut Buffer, area: Rect, app: &App, theme: &Theme) -> Vec<(Re
         hits.extend(recent_rows(&mut pen, row + 1, app, n, &p));
         row += 1 + n as u16 + 1;
     }
-    monitor_block(&mut pen, row, app, &p);
+    if show_monitor {
+        monitor_block(&mut pen, row, app, &p);
+    }
     hits
 }

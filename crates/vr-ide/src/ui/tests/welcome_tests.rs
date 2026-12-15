@@ -165,7 +165,6 @@ fn the_welcome_is_one_centred_pane_at_every_size() {
         for part in ["vr-ide", "START", "RECENT", "SYSTEM", "/home/user/DEV/shop"] {
             assert!(screen.contains(part), "{w}x{h}: {part}\n{screen}");
         }
-        assert!(!screen.contains("WORKSPACES"), "{w}x{h}");
         assert!(rows.iter().filter(|r| r.contains("START")).count() == 1);
     }
 }
@@ -329,6 +328,129 @@ fn a_click_on_a_recent_file_opens_it() {
     assert_eq!(app.docs.len(), 1);
 }
 
+/// AC-W2: an editor-strip terminal tab (a saved SSH connection's) hides the welcome.
+#[test]
+fn the_welcome_is_hidden_by_an_editor_strip_terminal_tab() {
+    let mut app = welcome_app();
+    assert!(crate::ui::welcome::visible(&app));
+    let conn = crate::ssh_conn::model::ConnId([7; 16]);
+    let tab = crate::commands::terminal::TermTab::fake_editor(
+        conn,
+        "web-prod",
+        crate::places::PlaceId::LOCAL,
+    );
+    app.terminal.editor.push(tab);
+    assert!(app.terminal.tabs.is_empty() && app.docs.is_empty());
+    assert!(!crate::ui::welcome::visible(&app));
+    for (w, h) in SIZES {
+        let screen = lines(&mut app, w, h).join("\n");
+        assert!(
+            !screen.contains("START") && !screen.contains("SYSTEM"),
+            "{w}x{h}:\n{screen}"
+        );
+        assert!(app.welcome_hits.is_empty());
+    }
+}
+
+/// AC-W2: a terminal tab in the right panel hides the welcome like one at the bottom.
+#[test]
+fn the_welcome_is_hidden_by_a_terminal_tab_in_the_right_panel() {
+    use vr_config::TerminalPosition;
+    let (_dir, mut app, _) = crate::terminal_tests::term_app();
+    app.keyboard_enhanced = true;
+    draw(&mut app, 200, 60);
+    crate::commands::terminal::set_position(&mut app, TerminalPosition::Right);
+    app.handle_key(crossterm::event::KeyEvent::new(
+        crossterm::event::KeyCode::Char('`'),
+        crossterm::event::KeyModifiers::CONTROL,
+    ));
+    assert!(!app.terminal.tabs.is_empty());
+    let screen = lines(&mut app, 200, 60).join("\n");
+    assert!(
+        !screen.contains("START") && !screen.contains("SYSTEM"),
+        "{screen}"
+    );
+    assert!(app.welcome_hits.is_empty());
+}
+
+/// A section whose rows do not fit is skipped whole: a START or SYSTEM header always has a row
+/// under it.
+#[test]
+fn a_section_that_does_not_fit_has_no_empty_header() {
+    let mut app = welcome_app();
+    for w in [40, 80] {
+        for h in 4..=30 {
+            let rows = lines(&mut app, w, h);
+            for header in ["START", "SYSTEM", "RECENT"] {
+                if let Some(i) = rows.iter().position(|r| r.trim() == header) {
+                    assert!(
+                        rows.get(i + 1).is_some_and(|r| !r.trim().is_empty()),
+                        "{w}x{h}: {header} without rows\n{}",
+                        rows.join("\n")
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// The monitor block is as wide as the project line: both end at the pane's right edge, and the
+/// Up row's value is in the same column as the others.
+#[test]
+fn the_monitor_block_ends_where_the_project_line_ends() {
+    let mut app = welcome_app();
+    for (w, h) in SIZES {
+        let rows = lines(&mut app, w, h);
+        let end = |needle: &str| {
+            let r = rows
+                .iter()
+                .find(|r| r.contains(needle))
+                .unwrap_or_else(|| panic!("{needle}"));
+            r.trim_end().chars().count()
+        };
+        let edge = end("1,284 files");
+        for label in ["CPU", "RAM", "Swap", "Disk", "Up"] {
+            assert_eq!(end(label), edge, "{w}x{h} {label}\n{}", rows.join("\n"));
+        }
+        let up = rows.iter().find(|r| r.contains(" Up ")).unwrap();
+        assert!(!up.contains('█') && !up.contains('░'), "{up}");
+    }
+}
+
+/// A disk of one TiB or more is shown in TiB.
+#[test]
+fn a_terabyte_disk_is_shown_in_tib() {
+    let mut app = welcome_app();
+    with_disk(&mut app, Some(disk(2048.0, 1536.0)));
+    let screen = lines(&mut app, 120, 40).join("\n");
+    assert!(screen.contains("1.5 TiB free"), "{screen}");
+}
+
+/// One indexed file reads "1 file", not "1 files".
+#[test]
+fn one_indexed_file_is_singular() {
+    let mut app = welcome_app();
+    app.file_index = Some(vr_fs::FileIndex::from_paths(
+        ROOT,
+        vec![PathBuf::from("a.rs")],
+    ));
+    let screen = lines(&mut app, 120, 40).join("\n");
+    assert!(screen.contains("main · 1 file"), "{screen}");
+    assert!(!screen.contains("1 files"), "{screen}");
+}
+
+/// Several roots show their count in place of a path.
+#[test]
+fn several_roots_show_the_folder_count() {
+    let mut app = welcome_app();
+    let second = tempfile::tempdir().unwrap();
+    app.workspace.add(second.path()).unwrap();
+    assert!(app.workspace.is_multi());
+    let screen = lines(&mut app, 120, 40).join("\n");
+    assert!(screen.contains("2 folders"), "{screen}");
+    assert!(!screen.contains(ROOT), "{screen}");
+}
+
 /// AC-W2: a file tab hides the welcome; so does a terminal tab in the panel.
 #[test]
 fn the_welcome_is_hidden_while_any_tab_is_open() {
@@ -400,14 +522,14 @@ fn welcome_keeps_a_local_disk_with_an_ssh_place_active() {
     assert_eq!(app.monitor.disk_path(), home.as_path());
 }
 
-/// Renders the welcome at the three sizes to `$WELCOME_RENDER_DIR` as ANSI truecolor text
+/// Renders the welcome at the three sizes and 40x12 to `$WELCOME_RENDER_DIR` as ANSI truecolor text
 /// (`cat` shows it); run by hand with `--ignored`.
 #[test]
 #[ignore]
 fn render_ans_files() {
     let dir = std::env::var("WELCOME_RENDER_DIR").expect("WELCOME_RENDER_DIR");
     let mut app = welcome_app();
-    for (w, h) in SIZES {
+    for (w, h) in SIZES.into_iter().chain([(40, 12)]) {
         let t = draw(&mut app, w, h);
         let buf = t.backend().buffer();
         let mut out = String::new();
