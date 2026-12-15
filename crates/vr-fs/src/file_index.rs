@@ -323,6 +323,12 @@ fn walk_roots(roots: Vec<(PathBuf, String)>, tx: Sender<IndexMsg>) -> usize {
     visited
 }
 
+/// `.env` and `.env.<anything>` (not `.envrc`, not `environment.ts`).
+fn is_dotenv_name(name: &std::ffi::OsStr) -> bool {
+    let Some(n) = name.to_str() else { return false };
+    n == ".env" || n.strip_prefix(".env.").is_some_and(|rest| !rest.is_empty())
+}
+
 /// Adds the files under `root` to `files` (relative, behind `prefix` when given).
 fn walk_one(
     root: &Path,
@@ -335,6 +341,7 @@ fn walk_one(
     // repo), `.git/info/exclude`, global excludes; dotfiles stay findable.
     // `parents(false)`: a root's rules never come from the folders above it, nor from
     // another root.
+    let mut dirs: Vec<PathBuf> = Vec::new();
     let walker = ignore::WalkBuilder::new(root)
         .hidden(false)
         .parents(false)
@@ -358,6 +365,9 @@ fn walk_one(
         let Some(ft) = entry.file_type() else {
             continue;
         };
+        if ft.is_dir() {
+            dirs.push(entry.path().to_path_buf());
+        }
         let is_file = ft.is_file() || (ft.is_symlink() && entry.path().is_file());
         if !is_file {
             continue;
@@ -372,6 +382,35 @@ fn walk_one(
             Some(p) => p.join(rel),
             None => rel.to_path_buf(),
         });
+    }
+
+    // Dotenv files stay findable even when a rule ignores them; only the walked (not ignored)
+    // folders are looked into, so ignored trees are never entered.
+    let have: std::collections::HashSet<PathBuf> = files.iter().cloned().collect();
+    for dir in dirs {
+        let Ok(read) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in read.flatten() {
+            let name = entry.file_name();
+            if !is_dotenv_name(&name) || !entry.path().is_file() {
+                continue;
+            }
+            let Ok(rel) = entry.path().strip_prefix(root).map(Path::to_path_buf) else {
+                continue;
+            };
+            let shown = match prefix {
+                Some(p) => p.join(rel),
+                None => rel,
+            };
+            if have.contains(&shown) {
+                continue;
+            }
+            if files.len() == MAX_FILES {
+                return Walked::Full;
+            }
+            files.push(shown);
+        }
     }
     Walked::Done
 }
@@ -478,6 +517,41 @@ mod tests {
         assert_eq!(files, [".github/ci.yml", ".gitignore", "src/main.rs"]);
         assert!(!index.truncated());
         assert_eq!(index.root(), root);
+    }
+
+    #[test]
+    fn file_index_lists_dotenv_files_even_when_gitignored() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        fs::write(
+            root.join(".gitignore"),
+            ".env\n.env.local\n.envrc\nenvironment.ts\nnode_modules/\n",
+        )
+        .unwrap();
+        for f in [
+            ".env",
+            ".env.local",
+            ".env.example",
+            ".envrc",
+            "environment.ts",
+            "api/.env.test",
+            "node_modules/p/.env",
+        ] {
+            touch(&root.join(f));
+        }
+        let index = build_sync(root);
+        let files: Vec<String> = index
+            .files()
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect();
+        assert!(files.contains(&".env".to_string()));
+        assert!(files.contains(&".env.local".to_string()));
+        assert!(files.contains(&".env.example".to_string()));
+        assert!(files.contains(&"api/.env.test".to_string()));
+        assert!(!files.iter().any(|f| f.starts_with("node_modules")));
+        assert!(!files.contains(&".envrc".to_string()));
+        assert!(!files.contains(&"environment.ts".to_string()));
     }
 
     #[test]

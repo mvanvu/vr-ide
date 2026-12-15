@@ -18,7 +18,7 @@ The **project root** is the folder the explorer shows. Search and Go to File wor
 
 ### Welcome screen
 
-With no file open you see your project, recent files and workspaces, a resource monitor, a **Disk Cleanup** button and a Vietnamese solar/lunar calendar (`‹` `›` change the month; click a day for its almanac, [details](commands.md#calendar)).
+With no file open you see your project, recent files, workspaces and a resource monitor.
 
 ## Starting without a folder
 
@@ -98,7 +98,7 @@ If an open file changes on disk:
 
 ## Quit guard
 
-`ctrl+q` quits at once when everything is saved. Otherwise one dialog lists unsaved files, running terminals and a running [Disk Cleanup](cleanup.md), and offers Save all, Discard or Cancel.
+`ctrl+q` quits at once when everything is saved. Otherwise one dialog lists unsaved files and running terminals, and offers Save all, Discard or Cancel.
 
 ## Terminal
 
@@ -139,10 +139,6 @@ vr-ide installs one small helper in `~/.vr-ide-server` on the server. Remove it 
 ## Git
 
 The gutter marks changed lines and the status bar shows the branch with `↑n ↓n`. `git_inline_blame = true` shows blame on the cursor line. `shift+f2` shows or hides a blame column. vr-ide only reads the repository; use a terminal to stage, commit, push or pull.
-
-## Disk Cleanup
-
-Open it from the palette (**Disk Cleanup…**) or the welcome-screen button. It lists what builds and tools leave on disk and removes nothing until you confirm. See [cleanup.md](cleanup.md).
 
 ## Clipboard
 

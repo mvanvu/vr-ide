@@ -1215,7 +1215,7 @@ fn remote_terminal_beside_an_ssh_tab_the_panel_is_local_and_f1_acts_on_the_tab()
         id,
         "the palette acts on the SSH tab's place"
     );
-    assert!(!app.place_allows(crate::place_table::DISK_CLEANUP));
+    assert!(!app.place_allows(crate::place_table::LOCAL_FOLDER));
     app.palette = None;
     app.notices.clear();
 

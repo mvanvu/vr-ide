@@ -286,8 +286,7 @@ pub struct Monitor {
 impl Default for Monitor {
     fn default() -> Self {
         let m = Monitor::new(Box::new(ProcFs), cfg!(target_os = "linux"));
-        // A test window never reads the build host's free space: what it shows and says (the
-        // low free space notice of Disk Cleanup) must not depend on the machine's disks.
+        // A test window never reads the build host's free space: what it shows must not depend on the machine's disks.
         #[cfg(test)]
         let m = {
             let mut m = m;

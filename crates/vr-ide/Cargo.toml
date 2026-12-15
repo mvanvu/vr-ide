@@ -22,7 +22,6 @@ vr-term.workspace = true
 vr-git.workspace = true
 vr-remote.workspace = true
 vr-proto.workspace = true
-vr-almanac.workspace = true
 rustix = { workspace = true, features = ["event", "fs", "net", "process", "rand", "stdio", "thread"] }
 # Saved SSH connections (ssh_conn): secret storage in the desktop keyring (Secret Service over libdbus,
 # no async runtime) or the login session keyring, and the zeroized secret type.
@@ -34,17 +33,15 @@ crossterm.workspace = true
 arboard.workspace = true
 ropey.workspace = true
 serde.workspace = true
-serde_json.workspace = true
 sha2.workspace = true
 toml.workspace = true
 anyhow.workspace = true
 tracing.workspace = true
-# ioprio_set for the cleanup engine (cleanup/prio.rs): rustix has no wrapper.
 libc = "0.2.191"
 vr-window = { workspace = true, optional = true }
 
 [target.'cfg(unix)'.dependencies]
-# The window's signal flags, and the supervision shim's SIGTERM handler (supervise/shim.rs).
+# The window's signal flags.
 signal-hook = { workspace = true }
 
 [dev-dependencies]
@@ -54,12 +51,6 @@ vr-fs = { workspace = true, features = ["test-util"] }
 vr-core = { workspace = true, features = ["test-util"] }
 insta.workspace = true
 tempfile.workspace = true
-
-# The AC-C4 latency gate has its own main: the cleanup child's supervision shim re-executes the
-# current executable with `orch-shim ...`, which libtest would reject (see the test's docs).
-[[test]]
-name = "cleanup_latency"
-harness = false
 
 # Debian package (`cargo deb -p vr-ide`, cargo-deb 3.8.0); tests/deb/run.sh checks the result.
 # Asset sources are relative to this crate. The helpers come from scripts/build-server.sh, which

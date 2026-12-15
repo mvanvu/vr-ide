@@ -3,14 +3,14 @@ source: crates/vr-ide/src/ui/tests/i18n_view_tests.rs
 expression: t.backend()
 ---
 "                                        "
+"                                        "
 " vr-ide v0.0.0-test                     "
-" Thứ Tư 01/01/2025  ÂL 2/12/2024        "
+" Chưa mở thư mục                        "
 "  + Không gian làm việc   shift+f1      "
 "                                        "
-" CPU ▅▃▃▃▄▂▅▅▅▃▂▅▂▃▂▅▅▃▅▄▄▅▃▅▅▂▃▂▅  37% "
-" RAM ██████████░░░░░░ 9.4/15.5 GiB  61% "
-" DSK ██░░░░░░░ còn trống 345.8 GiB  26% "
+" BẮT ĐẦU                                "
 " ctrl+p  Đi tới tệp                     "
 " f1      Bảng lệnh                      "
 " ctrl+e  Cây thư mục                    "
+"                                        "
 " Chưa mở thư mục                        "

@@ -273,7 +273,10 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App, theme: &Theme) {
         return;
     }
     if app.docs.is_empty() {
-        app.welcome_hits = super::welcome::render(frame.buffer_mut(), area, app, theme);
+        // A terminal tab in the panel leaves this area empty rather than showing the welcome.
+        if super::welcome::visible(app) {
+            app.welcome_hits = super::welcome::render(frame.buffer_mut(), area, app, theme);
+        }
         return;
     }
     crate::git::sync_annotations(app);

@@ -138,16 +138,6 @@ pub enum DialogAction {
     /// The reconnect of SSH place `.0` reached another server or folder (AC-R18): Disconnect
     /// (that place) / Keep open, Keep open first.
     RemoteNotSame(crate::places::PlaceId),
-    /// Disk Cleanup's Remove / Cancel, Cancel first (D129): Remove runs exactly the items the
-    /// dialog listed.
-    CleanupRun(Vec<crate::cleanup::cat::Item>),
-    /// Disk Cleanup's Clean all (D-WS2-7, D129): Remove all runs `all`, "Only the regenerable
-    /// ones" runs `regenerable` (the button is shown exactly when `regenerable` is not empty:
-    /// beside items that may hold data), Cancel (last, selected first) runs nothing.
-    CleanupRunAll {
-        all: Vec<crate::cleanup::cat::Item>,
-        regenerable: Vec<crate::cleanup::cat::Item>,
-    },
     /// A saved SSH connection's dialog (S4, S5, S7, S8, S9): every answer, Esc and Cancel
     /// included, goes to [`super::ssh_dialogs::answer`].
     Ssh(super::ssh_dialogs::SshAsk),
@@ -167,17 +157,6 @@ pub fn answer(app: &mut App, dialog: Dialog, outcome: Outcome) {
             super::find::answer_replace(app, button);
         }
         (_, Outcome::Cancelled) => {}
-        (DialogAction::CleanupRun(items), Outcome::Chosen(0)) => {
-            super::cleanup::confirmed(app, items);
-        }
-        (DialogAction::CleanupRunAll { all, .. }, Outcome::Chosen(0)) => {
-            super::cleanup::confirmed(app, all);
-        }
-        (DialogAction::CleanupRunAll { regenerable, .. }, Outcome::Chosen(1))
-            if !regenerable.is_empty() =>
-        {
-            super::cleanup::confirmed(app, regenerable);
-        }
         (DialogAction::GotoLine, Outcome::Submitted(text)) => {
             if let Err(e) = super::nav::goto(app, &text) {
                 reopen_with_error(app, widget, DialogAction::GotoLine, e);

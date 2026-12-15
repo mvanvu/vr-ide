@@ -1734,10 +1734,10 @@ fn a_zero_row_editor_never_gets_the_keys_or_a_monitor() {
     draw(&mut app, 80, 7);
     app.tick(now);
     assert!(!app.monitor.running());
-    // With rows for the editor the welcome is drawn and sampled.
+    // A panel terminal tab hides the welcome even with rows for the editor: nothing is sampled.
     draw(&mut app, 80, 24);
     app.tick(now + std::time::Duration::from_secs(2));
-    assert_eq!(app.monitor.running(), app.monitor.supported());
+    assert!(!app.monitor.running());
 }
 
 /// terminal_pass_nul = true gives NUL to the program, and a click on the editor leaves the
@@ -2556,7 +2556,7 @@ fn an_ssh_tab_shown_is_the_place_commands_act_on() {
     key(&mut app, KeyCode::F(1), KeyModifiers::NONE);
     assert!(app.palette.is_some());
     assert_eq!(app.active_place(), CONN_PLACE);
-    assert!(!app.place_allows(crate::place_table::DISK_CLEANUP));
+    assert!(!app.place_allows(crate::place_table::LOCAL_FOLDER));
     app.palette = None;
     // The document again: its own place.
     app.set_active(0);
@@ -2851,21 +2851,4 @@ fn vi_ssh_texts_fit_80x24() {
         .take(usize::from(e.width))
         .collect();
     assert_eq!(line.trim_end(), want, "{}", frame_text(&t));
-}
-
-/// Disk Cleanup with an SSH tab shown in the strip is refused with the place notice: no view
-/// opens hidden under the tab and no scan starts.
-#[test]
-fn disk_cleanup_is_refused_with_a_notice_while_an_ssh_tab_is_shown() {
-    let (_d, mut app) = strip_app();
-    open_ssh(&mut app, "web-prod", TermStatus::Running);
-    assert!(term::shown_editor(&app).is_some());
-    // The focus is off the SSH tab, so the active place is LOCAL and the place table lets it by.
-    app.focus = Focus::Explorer;
-    assert!(app.active_place().is_local());
-    app.run_command("cleanup.open", CmdArgs::None);
-    assert!(app.cleanup_ui.view.is_none());
-    let want = crate::place::not_available(app.lang(), "Disk Cleanup");
-    let notices: Vec<String> = app.notices.iter().map(|n| n.text.clone()).collect();
-    assert!(notices.contains(&want), "{notices:?}");
 }

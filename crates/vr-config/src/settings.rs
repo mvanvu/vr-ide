@@ -94,8 +94,6 @@ pub struct Settings {
     pub language: UiLanguage,
     /// SSH workspaces: the helper's folder on the server and the helper download.
     pub remote: RemoteSettings,
-    /// Disk cleanup categories and age limits (02_plan-cleanup.md §3).
-    pub cleanup: crate::cleanup::CleanupSettings,
 }
 
 /// The `[remote]` table (02_plan-remote.md, R28). Missing keys take their defaults.
@@ -198,7 +196,7 @@ impl Settings {
                         }
                         // The [remote] table is applied key by key: a bad or unknown sub-key
                         // warns and only that key keeps its default.
-                        if key == "remote" || key == "cleanup" {
+                        if key == "remote" {
                             match value {
                                 toml::Value::Table(sub) => {
                                     apply_table(&mut merged, &key, sub, path, &mut warnings)
@@ -450,7 +448,7 @@ fn trailing_comment(line: &str) -> &str {
     }
 }
 
-/// Applies the keys of a user `[remote]` or `[cleanup]` table one at a time onto
+/// Applies the keys of a user `[remote]` table one at a time onto
 /// `merged`; the keys the built-in file has in that table are the known ones.
 fn apply_table(
     merged: &mut toml::Table,
@@ -510,7 +508,6 @@ fn parse(table: toml::Table) -> Result<Settings, String> {
     if !valid_install_dir(&s.remote.install_dir) {
         return Err(INSTALL_DIR_RULE.into());
     }
-    crate::cleanup::check(&s.cleanup)?;
     Ok(s)
 }
 

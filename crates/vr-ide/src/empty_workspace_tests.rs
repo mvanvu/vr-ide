@@ -465,19 +465,14 @@ fn an_empty_window_opens_a_workspace_four_ways_without_a_question() {
         close(app);
     }
 
-    // A recent workspace row on the welcome screen.
+    // A recent workspace entry.
     let mut app = empty_app();
-    app.recent_workspaces.push(vr_config::RecentWorkspace {
+    let entry = vr_config::RecentWorkspace {
         file: None,
         roots: vec![web.clone()],
-    });
-    draw(&mut app, 120, 40);
-    let (r, _) = *app
-        .welcome_hits
-        .iter()
-        .find(|(_, hit)| *hit == WelcomeHit::Recent(0))
-        .expect("the recent workspace row");
-    click(&mut app, r.x, r.y);
+    };
+    app.add_recent_workspace(&entry).unwrap();
+    app.tick(Instant::now());
     assert!(app.dialog.is_none());
     assert_eq!(app.workspace.paths(), std::slice::from_ref(&web));
     close(app);

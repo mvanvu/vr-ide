@@ -24,7 +24,6 @@ pub fn not_available(lang: crate::i18n::Lang, feature: &str) -> String {
         "Editing keymap.toml" => t(lang, "place.f_keymap"),
         "The key table" => t(lang, "place.f_keys"),
         "This command" => t(lang, "place.f_command"),
-        "Disk Cleanup" => t(lang, "cleanup.feature"),
         other => other,
     };
     tf(lang, "place.not_available", &[("feature", &name)])

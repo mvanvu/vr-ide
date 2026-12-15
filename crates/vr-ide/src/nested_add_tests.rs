@@ -7,9 +7,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
-use ratatui::Terminal;
-use ratatui::backend::TestBackend;
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use vr_config::{Keymap, Settings};
 use vr_term::TermStatus;
 
@@ -17,7 +15,6 @@ use crate::app::{App, Focus};
 use crate::clipboard::MemoryClipboard;
 use crate::commands::CmdArgs;
 use crate::commands::terminal::TermTab;
-use crate::ui::welcome::WelcomeHit;
 use crate::workspace::Workspace;
 
 /// Folders `names` (each holding `files`) under one temp dir, links resolved.
@@ -93,35 +90,22 @@ fn add_workspace_command(app: &mut App, path: &Path) {
     assert!(app.folder_picker.is_none(), "closed after the pick");
 }
 
-/// A click on the welcome screen's recent workspace row of `roots`.
+/// Adds the recent workspace of `roots` the way the explorer's workspace list does.
 fn add_recent_row(app: &mut App, roots: &[PathBuf]) {
     app.recent_workspaces.push(vr_config::RecentWorkspace {
         file: None,
         roots: roots.to_vec(),
     });
-    let mut t = Terminal::new(TestBackend::new(120, 40)).unwrap();
-    t.draw(|f| crate::ui::render(f, app)).unwrap();
-    let i = app
+    let entry = app
         .recent_workspaces
         .entries
         .iter()
-        .position(|e| e.roots == roots)
+        .find(|e| e.roots == roots)
+        .cloned()
         .expect("the entry is listed");
-    let (r, _) = *app
-        .welcome_hits
-        .iter()
-        .find(|(_, hit)| *hit == WelcomeHit::Recent(i))
-        .expect("the recent workspace row");
-    for kind in [
-        MouseEventKind::Down(MouseButton::Left),
-        MouseEventKind::Up(MouseButton::Left),
-    ] {
-        app.handle_mouse(MouseEvent {
-            kind,
-            column: r.x,
-            row: r.y,
-            modifiers: KeyModifiers::NONE,
-        });
+    if let Err(e) = app.add_recent_workspace(&entry) {
+        let e = e.message(app.lang());
+        app.warn(format!("workspace: {e}"));
     }
 }
 

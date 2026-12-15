@@ -4218,10 +4218,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
-name = "vr-almanac"
-version = "0.2.0"
-
-[[package]]
 name = "vr-config"
 version = "0.2.0"
 dependencies = [
@@ -4286,13 +4282,11 @@ dependencies = [
  "ropey",
  "rustix 1.1.6",
  "serde",
- "serde_json",
  "sha2",
  "signal-hook 0.3.18",
  "tempfile",
  "toml",
  "tracing",
- "vr-almanac",
  "vr-config",
  "vr-core",
  "vr-fs",
