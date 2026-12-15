@@ -329,17 +329,29 @@ fn right_click_inside_a_multi_selection_keeps_it() {
 #[test]
 fn the_menu_stays_on_screen_near_the_edges() {
     let (_d, mut app) = project();
-    draw(&mut app, 40, 12);
+    draw(&mut app, 40, 14);
     let a = app.explorer.area;
+    // (The root menu has nine items since Add Folder to Workspace joined it: 14 rows hold it.)
     // Bottom of the explorer at a narrow, short screen: the menu opens above the pointer's
     // row and stays inside.
     let (px, py) = (a.x + a.width - 1, a.y + a.height - 1);
     right_click(&mut app, px, py);
     let m = app.explorer.menu.as_ref().unwrap().area;
-    assert!(m.x + m.width <= 40 && m.y + m.height <= 12, "{m:?}");
-    assert!(m.y + m.height <= py, "the clicked row stays visible: {m:?}");
+    assert!(m.x + m.width <= 40 && m.y + m.height <= 14, "{m:?}");
+    assert!(
+        m.y + m.height <= py,
+        "the clicked row stays visible: {m:?} {:?}",
+        app.explorer
+            .menu
+            .as_ref()
+            .unwrap()
+            .items
+            .iter()
+            .map(|i| i.label)
+            .collect::<Vec<_>>()
+    );
     assert!(m.height >= 8, "every item fits: {m:?}");
-    draw(&mut app, 40, 12);
+    draw(&mut app, 40, 14);
     let m2 = app.explorer.menu.as_ref().unwrap().area;
     assert_eq!(m, m2, "the drawn menu is where clicks hit it");
 }

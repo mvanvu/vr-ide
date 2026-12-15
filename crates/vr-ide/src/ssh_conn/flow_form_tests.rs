@@ -1239,7 +1239,18 @@ fn s7_kept_copies_line_fits_80x24_in_vietnamese() {
     w.menu(SshAction::Remove);
     let kept = w.app.tf("ssh_conn.rm_unmatched", &[("name", &"web-prod")]);
     assert!(w.message().contains(&kept));
-    let screen = w.screen().concat();
+    // Only the dialog is read: what the welcome draws right of its border is not part of it.
+    let dialog: Vec<String> = w
+        .screen()
+        .into_iter()
+        .map(|row| match row.rmatch_indices('│').next() {
+            Some((i, _)) if row.matches('│').count() >= 2 => {
+                row[..i + '│'.len_utf8()].to_string()
+            }
+            _ => row,
+        })
+        .collect();
+    let screen = dialog.concat();
     assert!(!screen.contains("↑↓"), "scrolls");
     let squeezed: String = (screen.split_whitespace())
         .flat_map(|w| w.chars().filter(|c| *c != '│'))

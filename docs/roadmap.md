@@ -7,7 +7,6 @@
 - Terminal panel with clickable links.
 - Git: gutter, branch, inline blame, blame column.
 - SSH connections in the explorer.
-- Disk Cleanup.
 
 ## Not yet
 

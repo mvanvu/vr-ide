@@ -44,8 +44,8 @@ pub const DEFAULT_TITLE: &str = "Open Folder";
 /// variant per use; add yours and its arm in `App::answer_folder_picker`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PickFor {
-    /// Welcome "Add workspace" (shift+f1): the folder is added as one more root (`/ws add`
-    /// rules, D-WS2-1); nothing is replaced or closed.
+    /// Welcome "Add workspace" and the WORKSPACES `+`: the folder is added as one more root
+    /// (Add Folder rules, D-WS2-1); nothing is replaced or closed.
     AddWorkspace,
 }
 
@@ -64,7 +64,7 @@ pub enum PickOutcome {
     /// Still open (moved, typed, went into a folder, ignored).
     Pending,
     /// "Open this folder": the folder shown (or the typed path). Not checked here; the owner
-    /// applies its own rules (`/ws open`, `/ws add`) and reports what it refuses.
+    /// applies its own rules (Add Folder) and reports what it refuses.
     Picked(PathBuf),
     /// Esc or the Cancel button.
     Cancelled,

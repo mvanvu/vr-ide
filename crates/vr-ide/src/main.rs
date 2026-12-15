@@ -23,10 +23,6 @@ fn main() -> Result<()> {
         println!("{reply}");
         return Ok(());
     }
-    // The supervision shim vr-ide puts in front of the children it supervises (SEC-O8).
-    if let Some(rest) = cli::orch_shim(&args) {
-        std::process::exit(vr_ide::supervise::shim::main(rest));
-    }
     match cli::desktop_action(&args) {
         Ok(Some(action)) => {
             let result = match action {

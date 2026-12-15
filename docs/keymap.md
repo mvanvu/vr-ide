@@ -59,7 +59,6 @@ Without the kitty protocol, use `f1` then Enter Edit Mode.
 | `terminal.new` | Terminal: New Terminal | `ctrl+n` in a focused terminal only |
 | `terminal.close` | Terminal: Close Terminal | `ctrl+w` in a focused terminal only (asks first while a program runs) |
 | `focus.editor` | Focus Editor | `f3` (not taken from a focused terminal) |
-| `workspace.add_workspace` | Workspace: Add Workspace… | `shift+f1` (folder picker; adds a folder, closes nothing) |
 
 The terminal panel on the right takes `terminal_width_percent` (40 % by default) of the editor
 column. Drag its left edge to resize. Under 60 columns it moves to the bottom.
@@ -143,15 +142,6 @@ treats NUL as ``ctrl+` ``. Set `terminal_pass_nul = true` to send it to the prog
 | `explorer.move` | Explorer: Move |
 | `edit.indent` | Indent (`tab` in edit mode) |
 | `focus.cycle` | Focus Next Part (`tab` in read mode) |
-| `workspace.add_folder` | Workspace: Add Folder… (opens `/ws add `) |
-| `workspace.remove_folder` | Workspace: Remove Folder (files on disk are never touched) |
-| `workspace.save_as` | Workspace: Save As… (opens `/ws save `) |
-| `workspace.open` | Workspace: Open… (opens `/ws open `) |
-| `workspace.open_recent` | Workspace: Open Recent (opens `/ws recent `) |
-| `calendar.prev_month` | Calendar: Previous Month |
-| `calendar.next_month` | Calendar: Next Month |
-| `calendar.choose_month` | Calendar: Choose Month… |
-| `calendar.today` | Calendar: Today |
 
 A new terminal has no palette entry: use the panel's `+`, or `ctrl+n` in a focused terminal.
 
@@ -185,7 +175,6 @@ A one-line selection becomes the query when the box opens.
 | Explorer | `up` / `down`, `pageup` / `pagedown`, `home` / `end` move (`shift` extends the selection). `right` expands, `left` collapses. `enter` opens or toggles. `tab` focuses the next part. `esc` returns to the editor. |
 | Explorer menu | Right click a row to open it. `up` / `down` move, `enter` runs, `esc` closes. |
 | Palette | `up` / `down`, `pageup` / `pagedown` move. `enter` runs. `esc` closes. |
-| Welcome calendar | Click to change month or day. See [Calendar](commands.md#calendar). |
 | Dialogs | `left` / `right` / `tab` / `shift+tab` choose a button. `enter` confirms. `esc` cancels. A held `enter` never confirms. The Unknown Host Key dialog starts on Cancel; move to Accept, then `enter`. |
 | Find box, File scope | `up` / `down` move in the list. `enter` goes to the match. `shift+enter` selects the previous match. `tab` switches field. `esc` closes the box. |
 | Find box, Project scope | `tab` switches field. `enter` searches, opens a result, or confirms a replace preview. `space` checks a preview row. `esc` closes the preview, then the box. |

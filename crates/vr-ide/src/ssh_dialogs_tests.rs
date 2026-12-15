@@ -102,8 +102,11 @@ impl Fx {
         let mut t = Terminal::new(TestBackend::new(cols, rows)).unwrap();
         let lang = self.app.lang();
         let d = self.app.dialog.as_mut().unwrap();
-        t.draw(|f| d.widget.render_at(f, f.area(), &Theme::dark(), lang, now))
-            .unwrap();
+        t.draw(|f| {
+            d.widget
+                .render_at(f, f.area(), &Theme::default(), lang, now)
+        })
+        .unwrap();
         let b = t.backend().buffer();
         (0..b.area.height)
             .map(|y| (0..b.area.width).map(|x| b[(x, y)].symbol()).collect())
@@ -476,7 +479,7 @@ fn ssh_said_follows_a_blank_row_in_the_dim_colour() {
         let d = fx.app.dialog.as_mut().unwrap();
         t.draw(|f| {
             d.widget
-                .render_at(f, f.area(), &Theme::dark(), lang, Instant::now())
+                .render_at(f, f.area(), &Theme::default(), lang, Instant::now())
         })
         .unwrap();
         let b = t.backend().buffer();
@@ -497,7 +500,7 @@ fn ssh_said_follows_a_blank_row_in_the_dim_colour() {
         );
         assert!(rows[y - 2].contains("ssh-keygen -R host.example"));
         let x = rows[y][..rows[y].find(label).unwrap()].chars().count() as u16;
-        assert_eq!(b[(x, y as u16)].style().fg, Theme::dark().dim.fg);
+        assert_eq!(b[(x, y as u16)].style().fg, Theme::default().dim.fg);
         assert!(!rows.concat().contains("↑↓"), "{lang:?} fits 80x24");
     }
 }
@@ -1135,7 +1138,7 @@ fn every_notice_fits_the_notice_rows_at_60_and_80_columns_in_both_languages() {
                 // notice rows (the bottom line's own wrap and its `(Esc)` hint included).
                 let area = ratatui::layout::Rect::new(0, 0, cols, 4);
                 let mut buf = ratatui::buffer::Buffer::empty(area);
-                crate::ui::status_bar::render_notice(&mut buf, area, &fx.app, &Theme::dark());
+                crate::ui::status_bar::render_notice(&mut buf, area, &fx.app, &Theme::default());
                 let rows: Vec<String> = (0..4)
                     .map(|y| (0..cols).map(|x| buf[(x, y)].symbol()).collect())
                     .collect();
@@ -1237,8 +1240,11 @@ impl Fx {
         let mut t = Terminal::new(TestBackend::new(cols, rows)).unwrap();
         let lang = self.app.lang();
         let d = self.app.dialog.as_mut().unwrap();
-        t.draw(|f| d.widget.render_at(f, f.area(), &Theme::dark(), lang, now))
-            .unwrap();
+        t.draw(|f| {
+            d.widget
+                .render_at(f, f.area(), &Theme::default(), lang, now)
+        })
+        .unwrap();
         t
     }
 
@@ -1548,7 +1554,7 @@ fn snapshot_notices() {
             }
             let area = ratatui::layout::Rect::new(0, 0, 80, 3);
             let mut buf = ratatui::buffer::Buffer::empty(area);
-            crate::ui::status_bar::render_notice(&mut buf, area, &fx.app, &Theme::dark());
+            crate::ui::status_bar::render_notice(&mut buf, area, &fx.app, &Theme::default());
             for y in 0..3 {
                 let row: String = (0..80).map(|x| buf[(x, y)].symbol()).collect();
                 out.push_str(row.trim_end());
@@ -1608,7 +1614,7 @@ fn snapshot_store_refused_details() {
             fx.app.warn(body);
             let area = ratatui::layout::Rect::new(0, 0, 80, 4);
             let mut buf = ratatui::buffer::Buffer::empty(area);
-            crate::ui::status_bar::render_notice(&mut buf, area, &fx.app, &Theme::dark());
+            crate::ui::status_bar::render_notice(&mut buf, area, &fx.app, &Theme::default());
             for y in 0..4 {
                 let row: String = (0..80).map(|x| buf[(x, y)].symbol()).collect();
                 out.push_str(row.trim_end());

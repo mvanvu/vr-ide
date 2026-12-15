@@ -121,21 +121,6 @@ pub fn desktop_action(args: &[OsString]) -> Result<Option<DesktopAction>, CliErr
     }
 }
 
-/// The arguments after `orch-shim` when the call is the supervision shim (`orch-shim --parent
-/// ...`, started by vr-ide itself for Disk Cleanup runs, SEC-O8); any other form (a folder
-/// named `orch-shim` included) opens the editor. The rest is checked by `supervise::shim::ShimArgs::parse`.
-pub fn orch_shim(args: &[OsString]) -> Option<&[OsString]> {
-    match args {
-        [cmd, rest @ ..]
-            if cmd == crate::supervise::shim::SHIM_CMD
-                && rest.first().is_some_and(|f| f == "--parent") =>
-        {
-            Some(rest)
-        }
-        _ => None,
-    }
-}
-
 /// Resolves launch arguments (without argv[0]) against `cwd`.
 pub fn resolve(args: &[OsString], cwd: &Path) -> Result<Launch, CliError> {
     if args.iter().any(|a| a == SESSION_FLAG) {
@@ -446,20 +431,6 @@ mod tests {
             vec![os("--install-desktop"), os("--uninstall-desktop")],
         ] {
             assert!(matches!(desktop_action(&args), Err(CliError::TooManyArgs)));
-        }
-    }
-
-    #[test]
-    fn orch_shim_needs_its_parent_flag_first() {
-        let args = [os("orch-shim"), os("--parent"), os("12"), os("--")];
-        assert_eq!(orch_shim(&args), Some(&args[1..]));
-        for args in [
-            vec![os("orch-shim")],
-            vec![os("orch-shim"), os("src")],
-            vec![os("src"), os("orch-shim"), os("--parent")],
-            vec![os("--parent"), os("orch-shim")],
-        ] {
-            assert_eq!(orch_shim(&args), None, "{args:?}");
         }
     }
 

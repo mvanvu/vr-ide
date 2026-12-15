@@ -610,7 +610,7 @@ fn folder_and_typed_names_are_made_visible() {
 #[test]
 fn the_active_terminal_tab_is_marked_in_the_accent() {
     let mut app = dirs_app(&["/home/user/DEV/shop", "/srv/api"]);
-    let theme = crate::theme::Theme::from_name(&app.settings.theme);
+    let theme = crate::theme::Theme::default();
     let t = draw(&mut app, 80, 24);
     let buf = t.backend().buffer();
     let y = app.layout.terminal.y;

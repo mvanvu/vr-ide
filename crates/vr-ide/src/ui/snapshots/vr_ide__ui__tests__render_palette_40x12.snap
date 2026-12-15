@@ -8,7 +8,7 @@ expression: t.backend()
 "  │ Save  file.save           ctrl+s │  "
 "  │ Save (overwrite)                 │  "
 "  │ Save As             ctrl+shift+s │  "
-"  │ Workspace: Save As…              │  "
+"  │ Select All                ctrl+a │  "
 "  │ ──────────────────────────────── │  "
 "  │                                  │  "
 "  │                                  │  "

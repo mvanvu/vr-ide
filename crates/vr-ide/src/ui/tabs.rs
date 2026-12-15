@@ -215,7 +215,7 @@ fn tag_of(tags: &[Option<String>], i: usize) -> Option<&str> {
 }
 
 fn label_width(app: &App, i: usize, tag: Option<&str>) -> u16 {
-    let w: usize = label(app, i, tag, &Theme::dark())
+    let w: usize = label(app, i, tag, &Theme::default())
         .iter()
         .map(Span::width)
         .sum();

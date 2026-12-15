@@ -119,7 +119,7 @@ fn file_scope_lists_every_match_enter_jumps_esc_reads() {
     assert_eq!(rows[2], "3  foo(); foo();");
     assert!(rows[3..].iter().all(String::is_empty), "{rows:?}");
     // The match is highlighted in its row, the selected row is the current match.
-    let theme = Theme::from_name(&app.settings.theme);
+    let theme = Theme::default();
     let l = app.find.list_area;
     let buf = t.backend().buffer();
     assert_eq!(

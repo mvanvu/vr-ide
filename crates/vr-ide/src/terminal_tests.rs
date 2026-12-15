@@ -1519,10 +1519,9 @@ fn the_exited_banner_keeps_both_actions_at_40_columns() {
 }
 
 #[test]
-fn concealed_text_is_not_drawn_in_any_theme() {
-    for theme in ["synthwave", "dracula", "dark", "light"] {
+fn concealed_text_is_not_drawn() {
+    {
         let (_d, mut app) = snapshot_app();
-        app.settings.theme = theme.to_string();
         let mut g = fake_grid(80, 9);
         for (i, ch) in "secret".chars().enumerate() {
             g.cells[5 * 80 + i] = Cell {
@@ -1537,7 +1536,7 @@ fn concealed_text_is_not_drawn_in_any_theme() {
         app.terminal.tabs[0] = TermTab::fake(g, "sh", TermStatus::Running);
         let t = draw(&mut app, 80, 24);
         let text = frame_text(&t);
-        assert!(!text.contains("secret"), "{theme}:\n{text}");
+        assert!(!text.contains("secret"), "{text}");
     }
 }
 
@@ -1581,7 +1580,7 @@ fn panel_colours_follow_the_theme() {
     use crate::theme::Theme;
     use crate::ui::terminal_view::cell_style;
     use ratatui::style::{Color, Modifier};
-    let synth = Theme::synthwave_with(crate::theme::ColorDepth::TrueColor);
+    let synth = Theme::with_depth(crate::theme::ColorDepth::TrueColor);
     let p = synth.ansi_palette().copied();
     let red = Cell {
         ch: "x".into(),
@@ -1747,10 +1746,10 @@ fn a_zero_row_editor_never_gets_the_keys_or_a_monitor() {
     draw(&mut app, 80, 7);
     app.tick(now);
     assert!(!app.monitor.running());
-    // With rows for the editor the welcome is drawn and sampled.
+    // A panel terminal tab hides the welcome even with rows for the editor: nothing is sampled.
     draw(&mut app, 80, 24);
     app.tick(now + std::time::Duration::from_secs(2));
-    assert_eq!(app.monitor.running(), app.monitor.supported());
+    assert!(!app.monitor.running());
 }
 
 /// terminal_pass_nul = true gives NUL to the program, and a click on the editor leaves the
@@ -1862,7 +1861,7 @@ fn the_close_x_is_styled_apart_from_the_title() {
     let buf = t.backend().buffer();
     assert_eq!(buf[(close, y)].symbol(), "x");
     assert_eq!(buf[(close - 1, y)].symbol(), " ", "a space before the x");
-    let dim_fg = crate::theme::Theme::from_name(&app.settings.theme).dim.fg;
+    let dim_fg = crate::theme::Theme::default().dim.fg;
     assert_eq!(buf[(close, y)].fg, dim_fg.unwrap(), "x in the muted colour");
     // The tab number keeps the active tab's colour, which is not the muted one.
     assert_ne!(buf[(x0 + 1, y)].fg, buf[(close, y)].fg, "title vs x");
@@ -1871,14 +1870,13 @@ fn the_close_x_is_styled_apart_from_the_title() {
 }
 
 /// FR-26 (AC-T1): cells a program leaves at the default colour, the unused rows and the right
-/// margin all take the theme's terminal background (the editor's own surface in themes that paint one).
+/// margin all take the theme's terminal background (the editor's own surface).
 #[test]
-fn panel_default_background_is_the_terminal_token_in_every_theme() {
+fn panel_default_background_is_the_terminal_token_() {
     use crate::theme::Theme;
     use ratatui::style::Color;
-    for name in ["synthwave", "dracula", "dark", "light"] {
+    {
         let (_d, mut app) = snapshot_app();
-        app.settings.theme = name.to_string();
         let mut g = fake_grid(20, 3);
         g.cells[0] = Cell {
             ch: "$".into(),
@@ -1886,25 +1884,25 @@ fn panel_default_background_is_the_terminal_token_in_every_theme() {
         };
         app.terminal.tabs[0] = TermTab::fake(g, "sh", TermStatus::Running);
         let t = draw(&mut app, 80, 24);
-        let theme = Theme::from_name(name);
+        let theme = Theme::default();
         let editor_bg = theme.text.bg.unwrap_or(Color::Reset);
         let area = app.layout.terminal;
         let buf = t.backend().buffer();
         let (x0, y0) = (area.x, area.y + 1);
         let cell = |x: u16, y: u16| &buf[(x, y)];
-        assert_eq!(cell(x0, y0).bg, theme.terminal_bg, "{name}: text cell");
-        assert_eq!(cell(x0, y0).fg, theme.terminal_fg, "{name}: text colour");
+        assert_eq!(cell(x0, y0).bg, theme.terminal_bg, "text cell");
+        assert_eq!(cell(x0, y0).fg, theme.terminal_fg, "text colour");
         let (far_x, far_y) = (area.x + area.width - 1, area.y + area.height - 1);
         for (x, y, what) in [
             (x0 + 30, y0, "right margin"),
             (x0, y0 + 5, "rows below the last line"),
             (far_x, far_y, "far corner"),
         ] {
-            assert_eq!(cell(x, y).bg, theme.terminal_bg, "{name}: {what}");
+            assert_eq!(cell(x, y).bg, theme.terminal_bg, "{what}");
         }
-        // Both panels share the editor's own surface in themes that paint one (AC-10).
+        // Both panels share the editor's own surface (AC-10).
         if theme.text.bg.is_some() {
-            assert_eq!(theme.terminal_bg, editor_bg, "{name}");
+            assert_eq!(theme.terminal_bg, editor_bg);
         }
     }
 }
@@ -2574,7 +2572,7 @@ fn an_ssh_tab_shown_is_the_place_commands_act_on() {
     key(&mut app, KeyCode::F(1), KeyModifiers::NONE);
     assert!(app.palette.is_some());
     assert_eq!(app.active_place(), CONN_PLACE);
-    assert!(!app.place_allows(crate::place_table::DISK_CLEANUP));
+    assert!(!app.place_allows(crate::place_table::LOCAL_FOLDER));
     app.palette = None;
     // The document again: its own place.
     app.set_active(0);
@@ -2874,23 +2872,6 @@ fn vi_ssh_texts_fit_80x24() {
     assert_eq!(line.trim_end(), want, "{}", frame_text(&t));
 }
 
-/// Disk Cleanup with an SSH tab shown in the strip is refused with the place notice: no view
-/// opens hidden under the tab and no scan starts.
-#[test]
-fn disk_cleanup_is_refused_with_a_notice_while_an_ssh_tab_is_shown() {
-    let (_d, mut app) = strip_app();
-    open_ssh(&mut app, "web-prod", TermStatus::Running);
-    assert!(term::shown_editor(&app).is_some());
-    // The focus is off the SSH tab, so the active place is LOCAL and the place table lets it by.
-    app.focus = Focus::Explorer;
-    assert!(app.active_place().is_local());
-    app.run_command("cleanup.open", CmdArgs::None);
-    assert!(app.cleanup_ui.view.is_none());
-    let want = crate::place::not_available(app.lang(), "Disk Cleanup");
-    let notices: Vec<String> = app.notices.iter().map(|n| n.text.clone()).collect();
-    assert!(notices.contains(&want), "{notices:?}");
-}
-
 // ---- AC-TM1: drag selection while output arrives, AC-TM2: URLs ---------------------------------
 
 /// The panel's grid after a draw, with a program at the bottom (no scrollback view) that
@@ -3051,7 +3032,7 @@ fn urls_are_always_underlined_in_the_link_colour() {
     app.terminal.tabs.push(t);
     app.terminal.visible = true;
     let frame = draw(&mut app, 80, 24);
-    let theme = crate::theme::Theme::from_name(&app.settings.theme);
+    let theme = crate::theme::Theme::default();
     let (x, y) = (app.layout.terminal.x, app.layout.terminal.y + 1 + 6);
     let buf = frame.backend().buffer();
     for c in 4..25 {

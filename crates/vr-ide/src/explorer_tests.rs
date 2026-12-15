@@ -1390,8 +1390,9 @@ fn linked_folder_outside_the_project_refuses_destructive_ops() {
     assert!(outside.path().join("x.txt").is_file());
 }
 
+/// REQ-UI3 (14): an ignored row is only dimmed; no dot or other marker follows its name.
 #[test]
-fn ignored_rows_carry_a_text_marker() {
+fn ignored_rows_are_dimmed_without_a_marker() {
     let (d, mut app) = project();
     fs::write(d.path().join(".gitignore"), "target/\n").unwrap();
     fs::create_dir(d.path().join("target")).unwrap();
@@ -1399,8 +1400,9 @@ fn ignored_rows_carry_a_text_marker() {
     app.run_command("explorer.toggle_ignored", crate::commands::CmdArgs::None);
     app.run_command("explorer.toggle_ignored", crate::commands::CmdArgs::None);
     assert!(
-        notices(&app).contains('·'),
-        "the notice says what the marker means"
+        notices(&app).contains("dimmed"),
+        "the notice says how ignored rows look: {}",
+        notices(&app)
     );
     let mut t = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
     t.draw(|f| crate::ui::render(f, &mut app)).unwrap();
@@ -1416,9 +1418,14 @@ fn ignored_rows_carry_a_text_marker() {
         .iter()
         .find(|l| l.contains("target"))
         .expect("target row");
-    assert!(target.contains("target ·"), "{target:?}");
-    let src = lines.iter().find(|l| l.contains("src")).unwrap();
-    assert!(!src.contains('·'), "{src:?}");
+    let target = target.trim_end_matches(['│', ' ']);
+    assert!(target.ends_with("target"), "{target:?}");
+    assert!(!target.contains('·'), "{target:?}");
+    // The name is drawn in the dim tone.
+    let y = a.y + lines.iter().position(|l| l.contains("target")).unwrap() as u16;
+    let x = a.x + target[..target.find("target").unwrap()].chars().count() as u16;
+    let dim = crate::theme::Theme::default().dim.fg;
+    assert_eq!(buf[(x, y)].fg, dim.unwrap_or_default(), "{target:?}");
 }
 
 #[test]
@@ -1852,7 +1859,7 @@ fn ctrl_e_works_wherever_ctrl_b_does() {
 #[test]
 fn explorer_names_take_their_kind_colour() {
     let (_d, mut app) = project();
-    let theme = crate::theme::Theme::dracula_with(crate::theme::ColorDepth::TrueColor);
+    let theme = crate::theme::Theme::with_depth(crate::theme::ColorDepth::TrueColor);
     let mut t = ratatui::Terminal::new(ratatui::backend::TestBackend::new(60, 12)).unwrap();
     t.draw(|f| crate::ui::render_with(f, &mut app, &theme))
         .unwrap();
@@ -2530,11 +2537,8 @@ fn offline_connection_row_and_state_line_show_at_both_sizes_and_read_in_light() 
             .unwrap();
         let status = conn + 1;
         assert_eq!(app.explorer.rows[status].ssh, Some(SshRowKind::Status(cid)));
-        for (name, theme, on_cursor) in [
-            ("dark", Theme::dark(), false),
-            ("light", Theme::light(), false),
-            ("light", Theme::light(), true),
-        ] {
+        let theme = Theme::default();
+        for on_cursor in [false, true] {
             // The cursor on the state line while the explorer has no focus: selection colours.
             app.explorer.cursor = if on_cursor { status } else { 0 };
             let mut term =
@@ -2549,7 +2553,7 @@ fn offline_connection_row_and_state_line_show_at_both_sizes_and_read_in_light() 
                     .map(|x| buf[(x, y)].symbol())
                     .collect()
             };
-            let at = format!("{name} {w}x{h} cursor={on_cursor}");
+            let at = format!("{w}x{h} cursor={on_cursor}");
             // The row: chevron, the state's glyph and the name (cut to the panel), bold.
             assert!(
                 line(y).starts_with("▸ ! SSH: alice@b"),
@@ -2566,13 +2570,6 @@ fn offline_connection_row_and_state_line_show_at_both_sizes_and_read_in_light() 
                 assert_eq!(Some(cell.bg), theme.selection.bg, "{at}");
             } else {
                 assert_eq!(Some(cell.fg), theme.error.fg, "{at}");
-            }
-            // Readable on the light window's background and on its selection (≥ 4.5:1).
-            if name == "light" {
-                let p = crate::window_frontend::palette_for("light");
-                let c = |v: u32| ((v >> 16) as u8, (v >> 8) as u8, v as u8);
-                let ratio = crate::theme::contrast(c(p.fg(cell.fg)), c(p.bg(cell.bg)));
-                assert!(ratio >= 4.5, "{at}: {ratio}");
             }
         }
     }
@@ -2594,7 +2591,9 @@ fn section_file_click_and_enter_open_the_servers_file_in_its_place() {
         .unwrap();
     click_row_at(app, i);
     assert!(jobs_done(app));
-    assert_eq!(app.explorer.cursor, i);
+    // The WORKSPACES section the tick adds moves the row, the cursor stays on it.
+    let on = app.explorer.current().map(|r| (r.place, r.path.clone()));
+    assert_eq!(on, Some((ssh, file.clone())));
     assert!(notice_texts(app).is_empty());
     assert_eq!(tab_text(app, ssh, &file), "server-only.txt");
     // Enter on it again keeps that one tab of the place: no second tab, no local file.

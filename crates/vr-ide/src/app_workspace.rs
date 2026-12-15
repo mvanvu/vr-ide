@@ -57,9 +57,9 @@ impl WsJob {
 impl App {
     /// What the welcome screen's Add workspace button and its key do (AC-2, D5): the one
     /// entry point both reach. Opens the folder picker popup; the folder picked is added as
-    /// one more root with the `/ws add` rules ([`App::answer_folder_picker`], D-WS2-1).
+    /// one more root with the Add Folder rules ([`App::answer_folder_picker`], D-WS2-1).
     pub fn add_workspace_action(&mut self) {
-        // The key, the palette and the welcome click share this guard (SEC-R8).
+        // The WORKSPACES section and the welcome click share this guard (SEC-R8).
         if !self.place_allows(crate::place_table::LOCAL_FOLDER) {
             return;
         }
@@ -110,7 +110,7 @@ impl App {
             return;
         };
         match why {
-            // The `/ws add` code path (D-WS2-1): one more root, no question, nothing closed.
+            // The Add Folder code path (D-WS2-1): one more root, no question, nothing closed.
             PickFor::AddWorkspace => {
                 if let Some(e) = self.add_root_checked(&path).and_then(Result::err) {
                     self.error(self.tf("ws.add_failed", &[("error", &e.message(self.lang()))]));
@@ -348,7 +348,7 @@ impl App {
     }
 
     /// Adds the folders of a workspace read for [`App::add_recent_workspace`]. A window
-    /// without a folder takes it whole, its `.vr-workspace` file included (so `/ws save`
+    /// without a folder takes it whole, its `.vr-workspace` file included (so Save current as…
     /// writes back to it); otherwise each folder is added as one more root, and one that
     /// repeats, sits in or holds a root is refused with one notice naming that root
     /// (D-WS2-2). Nothing is replaced or closed.
@@ -396,25 +396,6 @@ impl App {
         Ok(())
     }
 
-    /// `/ws open <path>`: a folder becomes the only root, a `.vr-workspace` file opens its
-    /// roots; anything else is refused. Checked off the UI thread like
-    /// [`App::open_workspace_from`]. `file` is already a path of this disk: the caller decides
-    /// its place (`/ws open` by `slash::arg_place`, the Open picker lists LOCAL's folders), so
-    /// nothing here assumes one.
-    pub fn open_folder_or_workspace(&mut self, file: LocalPath) -> Result<(), WorkspaceError> {
-        // LOCAL's folders only.
-        let what = self.tf("ws.job_open_file", &[("path", &file.as_path().display())]);
-        let Some(done) = self.run_ws_job(what, move || {
-            JobDone::Open(Workspace::from_folder_or_file(&file))
-        }) else {
-            return Ok(());
-        };
-        match done {
-            JobDone::Open(r) => self.finish_open(r),
-            JobDone::Add(_) | JobDone::AddAll(_) => Ok(()),
-        }
-    }
-
     fn finish_open(
         &mut self,
         read: Result<(Workspace, Vec<WorkspaceError>), WorkspaceError>,
@@ -424,7 +405,7 @@ impl App {
             self.warn(self.tf("ws.error", &[("error", &e)]));
         }
         // The same folders and no file to read again: switching would only close the tabs.
-        // A workspace file is still reopened, which takes its current version for /ws save.
+        // A workspace file is still reopened, which takes its current version for Save current as….
         if ws.file().is_none() && ws.local_paths() == self.workspace.local_paths() {
             let msg = self.tf("ws.already_open", &[("label", &ws.label())]);
             self.info(msg);
@@ -615,7 +596,7 @@ impl App {
     /// user agreed to replace (take it with `DiskVersion::of_local` when asking); `None`
     /// creates the file and refuses an existing one. A file changed since `seen` is never
     /// overwritten (vr-core's freshness-checked Save As does the write). `local`: the caller
-    /// made it for the place the path was given on (`/ws save`: the active place), so a
+    /// made it for the place the path was given on (Save current as…: the active place), so a
     /// server's path never gets here.
     pub fn save_workspace(
         &mut self,
@@ -643,9 +624,7 @@ impl App {
             None => {
                 // place: local (a LocalPath: the workspace file on this disk)
                 if path.symlink_metadata().is_ok() {
-                    return Err(format!(
-                        "{shown} exists; /ws save does not replace another file"
-                    ));
+                    return Err(format!("{shown} exists; another file is never replaced"));
                 }
                 // place: local (a LocalPath: the workspace file on this disk)
                 // An absent file is a version too: one created meanwhile is refused.

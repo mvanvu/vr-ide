@@ -358,9 +358,9 @@ impl TermTab {
         {
             self.folder_reads += 1;
         }
-        // place: local (a shell on this machine: remote tabs returned above)
         let dir = self
             .pid()
+            // place: local (a shell on this machine: remote tabs returned above)
             .and_then(|pid| std::fs::read_link(format!("/proc/{pid}/cwd")).ok());
         if let Some(dir) = dir {
             self.folder = Some(folder_name(&dir));
@@ -3134,8 +3134,7 @@ pub fn unconfirmed_running_message(app: &App) -> Option<String> {
     }
 }
 
-/// What a quit would end: every place's terminals, named by count, and a
-/// Disk Cleanup run (also while an SSH place hides its view); `None` when nothing runs.
+/// What a quit would end: every place's terminals, named by count; `None` when nothing runs.
 /// Shared by the terminals-only question and the one that also covers unsaved files (D199).
 pub fn running_message(app: &App) -> Option<String> {
     let parts = running_parts(app, true);
@@ -3161,10 +3160,6 @@ pub fn running_parts(app: &App, with_remote: bool) -> Vec<String> {
         0 => {}
         1 => parts.push(app.t("terminal.quit_one").to_string()),
         n => parts.push(app.tf("terminal.quit_many", &[("n", &n)])),
-    }
-    // Quit anyway stops it and waits for its results in the log (exit sequence).
-    if super::cleanup::running(app) {
-        parts.push(app.t("quit.cleanup_running").to_string());
     }
     parts
 }

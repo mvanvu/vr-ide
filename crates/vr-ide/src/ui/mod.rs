@@ -1,6 +1,5 @@
 //! Rendering. `render` draws the whole frame from `App` and records the layout it used.
 
-pub mod cleanup_view;
 pub mod dialog;
 pub mod editor_view;
 pub mod explorer;
@@ -24,7 +23,7 @@ use crate::app::App;
 use crate::theme::Theme;
 
 pub fn render(frame: &mut Frame, app: &mut App) {
-    let theme = Theme::from_name(&app.settings.theme);
+    let theme = Theme::default();
     render_with(frame, app, &theme);
 }
 
@@ -37,12 +36,11 @@ pub fn render_with(frame: &mut Frame, app: &mut App, theme: &Theme) {
 }
 
 /// One frame. The welcome screen's click targets are only those this frame drew, so a frame
-/// without the welcome screen (a file open, the full-screen terminal, Disk Cleanup over it, no
-/// room for the editor) leaves none; then the calendar's month picker closes if it was not drawn.
+/// without the welcome screen (a file open, the full-screen terminal, no
+/// room for the editor) leaves none.
 fn draw_frame(frame: &mut Frame, app: &mut App, theme: &Theme) {
     app.welcome_hits.clear();
     draw_layers(frame, app, theme);
-    crate::commands::calendar::sync_picker(app);
 }
 
 fn draw_layers(frame: &mut Frame, app: &mut App, theme: &Theme) {
@@ -102,12 +100,6 @@ fn draw_layers(frame: &mut Frame, app: &mut App, theme: &Theme) {
     let strip_field = tabs::render(frame.buffer_mut(), layout.tabs, app, theme);
     find_bar::render(frame, layout.find_bar, app, theme);
     editor_view::render(frame, layout.editor, app, theme);
-    // Disk Cleanup covers the editor area while it is open and LOCAL is active (LocalOnly).
-    if crate::commands::cleanup::shown(app) {
-        // A welcome screen under it is covered: none of its targets can be clicked.
-        app.welcome_hits.clear();
-        cleanup_view::render(frame.buffer_mut(), layout.editor, app, theme);
-    }
     terminal_view::render(frame, layout.terminal, app, theme);
     terminal_view::render_separator(frame.buffer_mut(), layout.terminal_sep, app, theme);
     terminal_view::render_top_divider(frame.buffer_mut(), layout.terminal_top, app, theme);
@@ -213,7 +205,7 @@ mod tests {
         snap("render_file_with_selection", &mut app);
         // Selected cells carry the selection style; the rest do not.
         let t = draw(&mut app, 80, 24);
-        let theme = Theme::from_name(&app.settings.theme);
+        let theme = Theme::default();
         let buf = t.backend().buffer();
         let gutter = editor_view::gutter_width(app.active_doc().unwrap().buffer.text());
         assert_eq!(buf[(gutter, 2)].bg, theme.selection.bg.unwrap());
@@ -531,7 +523,7 @@ mod tests {
         assert_eq!(app.layout.explorer.width, layout::explorer_width(80));
         assert_eq!(app.layout.editor.x, app.layout.explorer.width);
         // Focus in the explorer: the cursor row is highlighted, the editor shows no cursor.
-        let theme = Theme::from_name(&app.settings.theme);
+        let theme = Theme::default();
         let row = app.layout.explorer.y + app.explorer.cursor as u16;
         assert_eq!(
             t.backend().buffer()[(0, row)].bg,
@@ -579,7 +571,7 @@ mod tests {
             let m = app.explorer.menu.as_ref().unwrap().area;
             assert!(m.x + m.width <= w && m.y + m.height <= h, "{w}x{h}: {m:?}");
             // The dimmed item uses the dim colour.
-            let theme = Theme::from_name(&app.settings.theme);
+            let theme = Theme::default();
             let paste_y = m.y + 1 + 4;
             assert_eq!(
                 t.backend().buffer()[(m.x + 2, paste_y)].fg,

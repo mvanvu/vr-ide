@@ -101,36 +101,6 @@ const LOCAL_STATE: &[&str] = &[
     // The system zone file read for local clock times (`TZ`, `/etc/localtime`).
     "time.rs",
     "place.rs",
-    // The process-group watchdog and the `orch-shim` supervisor of the children Disk Cleanup
-    // starts on this machine; reached only from a cleanup pass, which never runs for a remote
-    // window.
-    "supervise/watchdog.rs",
-    "supervise/shim.rs",
-    // DC1: the disk cleanup engine's own folder `<state>/cleanup` (0700, owner-checked, opened
-    // without following links), `/proc` and `/sys` readings and its low-priority children.
-    // `cleanup::tick` returns first in a remote window (no thread, no file, no process); runtime
-    // check: tests/remote_guard.rs sweeps run the event loop's background pass in remote windows.
-    // Listed file by file: later cleanup rows (tool children, code-root walks) add their own.
-    "cleanup/mod.rs",
-    "cleanup/fsx.rs",
-    "cleanup/lock.rs",
-    "cleanup/log.rs",
-    "cleanup/prio.rs",
-    "cleanup/probe.rs",
-    "cleanup/procscan.rs",
-    "cleanup/registry.rs",
-    "cleanup/throttle.rs",
-    // DC3: the category layer resolves tool programs on PATH (metadata, canonicalize) and runs
-    // them through `prio`; docker checks its local socket. Reached only from a cleanup pass.
-    "cleanup/cat/mod.rs",
-    "cleanup/cat/docker.rs",
-    // DC5: the project search walks the LOCAL start folders (`cleanup.code_roots`, the recent
-    // workspace folders of `<state>/recent.toml` and this window's LOCAL roots) and removes
-    // confirmed items through `fsx`. Reached only from a cleanup pass.
-    "cleanup/cat/projects.rs",
-    // DC4: the tool caches size the folder each tool names (walk, canonicalize) and read the
-    // user's `/proc` entries for the busy check. Reached only from a cleanup pass.
-    "cleanup/cat/tools.rs",
 ];
 
 /// A line whose `//` comment (never a string literal), or the comment block right above it,
@@ -184,6 +154,8 @@ const MARKED: &[(&str, &str, usize)] = &[
     // S13a: `list_on` and `OpFs::back` hand a place's answer back to that place; S13b: the
     // first folder of a place for a new file there (`Root::on`); S13c: a section's named folders.
     ("commands/explorer.rs", "own-place", 4),
+    // The save-as of the WORKSPACES section checks its own file on this disk, past the place guard.
+    ("commands/explorer_ws.rs", "guarded", 1),
     // S13a: the local save of a LOCAL document (`.save()`).
     ("commands/file.rs", "guarded", 8),
     // S13b: Save As of a LOCAL document takes its target as a `LocalPath` (version and write).
@@ -194,13 +166,13 @@ const MARKED: &[(&str, &str, usize)] = &[
     // S13b: the active workspace folder of a place scopes that place's search; S13c: the
     // lexical scope check against a server place's own folders and the roots its search walks.
     ("commands/search.rs", "own-place", 3),
-    ("commands/slash.rs", "guarded", 5),
+    ("commands/slash.rs", "guarded", 4),
     ("commands/slash.rs", "local-state", 3),
     // S13b: a place's folder as the base, rename root and relative path of its own files.
     ("commands/slash.rs", "own-place", 3),
     ("commands/terminal.rs", "guarded", 2),
     // The new local shell's folder is a `LocalPath` (S5, SEC-S6).
-    ("commands/terminal.rs", "local", 3),
+    ("commands/terminal.rs", "local", 4),
     // S13a: `spawn_remote` sends the place's own folder to that place's server (SEC-S6);
     // S13b: a place's missing folders are matched with that place's roots.
     ("commands/terminal.rs", "own-place", 2),
@@ -239,8 +211,8 @@ const MARKED: &[(&str, &str, usize)] = &[
     ("ssh_conn/secret_store.rs", "local-state", 2),
     ("ssh_conn/store.rs", "local-state", 18),
     ("workspace.rs", "guarded", 5),
-    // S13c: a workspace file and `/ws open`'s path read as a `LocalPath`.
-    ("workspace.rs", "local", 3),
+    // S13c: a workspace file read as a `LocalPath`.
+    ("workspace.rs", "local", 1),
 ];
 
 /// Unmarked lines in a file another running task owns, reviewed as safe and waiting for their
@@ -1174,7 +1146,7 @@ fn place_audit_classifies_test_and_local_state_files() {
     assert!(!is_test_file("app.rs"));
     assert!(is_local_state("ssh/mod.rs"));
     assert!(is_local_state("theme/ansi.rs"));
-    assert!(is_local_state("cleanup/mod.rs"));
+    assert!(is_local_state("monitor.rs"));
     assert!(!is_local_state("commands/terminal.rs"));
     assert!(!is_local_state("sessions.rs"));
 }

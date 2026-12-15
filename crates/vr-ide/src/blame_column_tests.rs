@@ -93,7 +93,7 @@ fn toggle_shows_author_and_date_in_read_and_edit_mode_and_hides_at_once() {
         row(&t, 5)
     );
     // The text is drawn in the theme's blame style.
-    let theme = crate::theme::Theme::from_name(&app.settings.theme);
+    let theme = crate::theme::Theme::default();
     assert_eq!(t.backend().buffer()[(0, 1)].fg, theme.git_blame.fg.unwrap());
 
     // Edit mode keeps the column; inline blame and gutter marks still work beside it.

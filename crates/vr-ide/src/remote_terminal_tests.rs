@@ -171,7 +171,7 @@ fn in_clean_home(test: &str) -> bool {
 fn banner(panel: &term::TerminalPanel, w: u16, lang: Lang) -> String {
     let area = Rect::new(0, 0, w, 4);
     let mut buf = Buffer::empty(area);
-    let theme = crate::theme::Theme::named("dark").unwrap();
+    let theme = crate::theme::Theme::default();
     let links = crate::links::Links::default();
     crate::ui::terminal_view::render_grid(&mut buf, area, panel, &links, "ctrl+w", lang, &theme);
     (0..w).map(|x| buf[(x, 3)].symbol().to_string()).collect()
@@ -1215,7 +1215,7 @@ fn remote_terminal_beside_an_ssh_tab_the_panel_is_local_and_f1_acts_on_the_tab()
         id,
         "the palette acts on the SSH tab's place"
     );
-    assert!(!app.place_allows(crate::place_table::DISK_CLEANUP));
+    assert!(!app.place_allows(crate::place_table::LOCAL_FOLDER));
     app.palette = None;
     app.notices.clear();
 

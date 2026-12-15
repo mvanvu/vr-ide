@@ -327,24 +327,6 @@ fn row_text(item: &PaletteItem) -> String {
         .join("  ")
 }
 
-/// `text` cut to `cells` keeping its end, starting with "…" when cut.
-pub(crate) fn keep_end(text: &str, cells: usize) -> String {
-    if Span::raw(text).width() <= cells {
-        return text.to_string();
-    }
-    let mut tail: Vec<char> = Vec::new();
-    let mut used = 1;
-    for ch in text.chars().rev() {
-        let cw = Span::raw(ch.to_string()).width();
-        if used + cw > cells {
-            break;
-        }
-        tail.push(ch);
-        used += cw;
-    }
-    std::iter::once('…').chain(tail.into_iter().rev()).collect()
-}
-
 /// `text` wrapped on word boundaries to `width` cells, at most `rows` lines; a longer text
 /// ends its last line in "…".
 fn wrap_cut(text: &str, width: u16, rows: usize) -> Vec<String> {

@@ -372,7 +372,7 @@ mod tests {
     }
 
     fn snap(name: &str, p: &mut FolderPicker) {
-        let theme = Theme::from_name(crate::theme::DEFAULT_THEME);
+        let theme = Theme::default();
         for (w, h) in SIZES {
             let t = draw(p, w, h, &theme);
             insta::assert_snapshot!(format!("{name}_{w}x{h}"), t.backend());
@@ -405,7 +405,7 @@ mod tests {
         snap("folder_picker_scrolled", &mut p);
         // The highlighted row is always drawn.
         for (w, h) in SIZES {
-            let t = draw(&mut p, w, h, &Theme::dark());
+            let t = draw(&mut p, w, h, &Theme::default());
             assert!(screen(&t).contains("folder-29/"), "{w}x{h}\n{}", screen(&t));
         }
     }
@@ -416,7 +416,7 @@ mod tests {
         let deep = "/srv/projects/customers/2026/very/deep/nesting/of/folders/the-current-one";
         let mut p = picker(deep);
         for (w, h) in SIZES {
-            let t = draw(&mut p, w, h, &Theme::dark());
+            let t = draw(&mut p, w, h, &Theme::default());
             let s = screen(&t);
             let line = s.lines().nth(2).unwrap();
             assert!(
@@ -426,32 +426,23 @@ mod tests {
         }
     }
 
-    /// Every built-in theme: the popup uses the popup colours, the highlight the list colours.
+    /// The popup uses the popup colours, the highlight the list colours.
     #[test]
     fn folder_picker_render_is_themed() {
-        for name in ["dark", "light", "dracula", "synthwave"] {
-            let theme = Theme::from_name(name);
+        {
+            let theme = Theme::default();
             let mut p = picker("/home/user/DEV");
             let t = draw(&mut p, 80, 24, &theme);
             let b = t.backend().buffer();
             let g = p.geometry;
             // Inside the border, an empty cell carries the popup background.
             let last = g.popup.x + g.popup.width - 2;
-            assert_eq!(
-                b[(last, g.popup.y + 1)].bg,
-                theme.popup.bg.unwrap(),
-                "{name}"
-            );
+            assert_eq!(b[(last, g.popup.y + 1)].bg, theme.popup.bg.unwrap());
             let sel = g.list.y + u16::try_from(p.selected).unwrap();
-            assert_eq!(
-                b[(g.list.x + 3, sel)].bg,
-                theme.list_selected.bg.unwrap(),
-                "{name}"
-            );
+            assert_eq!(b[(g.list.x + 3, sel)].bg, theme.list_selected.bg.unwrap());
             assert_eq!(
                 b[(g.open_button.x, g.open_button.y)].bg,
-                theme.button_selected.bg.unwrap(),
-                "{name}"
+                theme.button_selected.bg.unwrap()
             );
         }
     }
@@ -467,7 +458,7 @@ mod tests {
         };
         for (w, h) in SIZES {
             let mut p = picker("/home/user/DEV");
-            let t = draw(&mut p, w, h, &Theme::dark());
+            let t = draw(&mut p, w, h, &Theme::default());
             let s = screen(&t);
             let g = p.geometry;
             let row: String = s.lines().nth(usize::from(g.open_button.y)).unwrap().into();
@@ -500,7 +491,7 @@ mod tests {
         ] {
             let mut p = picker("/home/user/DEV").adding(true);
             let mut t = Terminal::new(TestBackend::new(80, 24)).unwrap();
-            t.draw(|f| render(f, f.area(), &mut p, &Theme::dark(), lang))
+            t.draw(|f| render(f, f.area(), &mut p, &Theme::default(), lang))
                 .unwrap();
             let s = screen(&t);
             let g = p.geometry;
@@ -515,7 +506,7 @@ mod tests {
     fn folder_picker_tiny_screen_draws_nothing() {
         let mut p = picker("/home/user/DEV");
         for (w, h) in [(10, 5), (15, 24), (80, 6), (1, 1)] {
-            draw(&mut p, w, h, &Theme::dark());
+            draw(&mut p, w, h, &Theme::default());
             assert_eq!(p.geometry, Geometry::default(), "{w}x{h}");
         }
     }
@@ -527,7 +518,7 @@ mod tests {
         p.handle_paste("~/projects/customers/2026/very/deep/nesting/the-current-one");
         snap("folder_picker_typed_path", &mut p);
         for (w, h) in SIZES {
-            let s = screen(&draw(&mut p, w, h, &Theme::dark()));
+            let s = screen(&draw(&mut p, w, h, &Theme::default()));
             let line = s.lines().nth(4).unwrap();
             assert!(
                 line.contains("enter: go to") && line.contains("the-current-one"),
@@ -539,7 +530,7 @@ mod tests {
     #[test]
     fn folder_picker_footer_lists_the_keys() {
         let mut p = picker("/home/user/DEV");
-        let t = draw(&mut p, 120, 40, &Theme::dark());
+        let t = draw(&mut p, 120, 40, &Theme::default());
         let s = screen(&t);
         for (k, w) in keys(Lang::En) {
             assert!(s.contains(&format!("{k} {w}")), "{k} {w}\n{s}");

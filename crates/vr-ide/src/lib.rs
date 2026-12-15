@@ -5,7 +5,6 @@
 
 pub mod app;
 mod app_workspace;
-pub mod cleanup;
 pub mod cli;
 pub mod clipboard;
 pub mod commands;
@@ -31,7 +30,6 @@ pub mod remote;
 pub mod session;
 pub mod ssh;
 pub mod ssh_conn;
-pub mod supervise;
 pub mod syntax;
 pub mod theme;
 pub mod time;

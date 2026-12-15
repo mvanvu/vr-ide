@@ -386,8 +386,7 @@ fn against(hits: &[&Line], table: &[Allowed]) -> Vec<String> {
 }
 
 /// SEC-S2-26: the ssh spawns. `SshEndpoint::command` is the one place that builds the ssh
-/// process; every call of a `.command(` method is one of the allowed kinds (or the supervision
-/// shim, which runs this binary).
+/// process; every call of a `.command(` method is one of the allowed kinds.
 const SPAWNS: &[Allowed] = &[
     (
         "crates/vr-remote/src/ssh/argv.rs",
@@ -430,25 +429,6 @@ const SPAWNS: &[Allowed] = &[
         "self.ep.command(&argv)",
         2,
         "a channel over the master (argv::channel)",
-    ),
-    (
-        "crates/vr-ide/src/supervise/watchdog.rs",
-        "Shim::current().command(",
-        1,
-        "the supervision shim: this binary, not ssh",
-    ),
-    (
-        "crates/vr-ide/src/cleanup/prio.rs",
-        "Watchdog::command(argv, Some(wall), TERM_GRACE)",
-        1,
-        "the cleanup runner: the argv of a cleanup category (no category names ssh: \
-         SSH_WORDS)",
-    ),
-    (
-        "crates/vr-ide/src/cleanup/cat/mod.rs",
-        "prio::command(argv, wall + SHIM_SLACK)",
-        1,
-        "the cleanup runner below the shim (the same argv)",
     ),
     (
         "crates/vr-ide/src/app.rs",
@@ -632,18 +612,6 @@ const PROGRAMS: &[Allowed] = &[
         "Command::new(&plan.exe)",
         1,
         "the new vr-ide binary a reload starts",
-    ),
-    (
-        "crates/vr-ide/src/supervise/shim.rs",
-        "Command::new(SELF_EXE)",
-        1,
-        "the supervision shim: this binary",
-    ),
-    (
-        "crates/vr-ide/src/supervise/shim.rs",
-        "Command::new(&a.argv[0])",
-        1,
-        "the argv the shim was handed by Watchdog::command (callers held to SPAWNS)",
     ),
     (
         "crates/vr-remote/src/fetch.rs",

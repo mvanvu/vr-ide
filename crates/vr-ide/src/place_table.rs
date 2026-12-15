@@ -8,7 +8,7 @@
 /// Where a command may run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Where {
-    /// Touches no workspace path (editing the buffer, panels, the theme).
+    /// Touches no workspace path (editing the buffer, panels).
     Any,
     /// Acts on a place's workspace: the place of the object it acts on (a document, a result,
     /// an explorer row) or else the active place (`App::active_place`), through that place's
@@ -28,13 +28,11 @@ pub enum Where {
 use Where::{Any, Local, LocalOnly, Placed};
 
 pub const REPLACE_FILES: Where = LocalOnly("Replace in files");
-const WORKSPACE_FILE: Where = LocalOnly("Saving a workspace file");
+/// The WORKSPACES section's Save current as… writes a file of this disk.
+pub const WORKSPACE_FILE: Where = LocalOnly("Saving a workspace file");
 pub const RECENT_WORKSPACES: Where = LocalOnly("Opening a recent workspace");
 /// SEC-R8: the folder picker lists the local disk, so a remote window never opens it.
 pub const LOCAL_FOLDER: Where = LocalOnly("Opening a local folder");
-/// DC6 (02_plan-cleanup.md §3): the Disk Cleanup view scans and cleans this machine only (its
-/// docker, tool caches and LOCAL's build output); never while an SSH place is active.
-pub const DISK_CLEANUP: Where = LocalOnly("Disk Cleanup");
 
 /// Every registered command id.
 pub const COMMANDS: &[(&str, Where)] = &[
@@ -110,18 +108,6 @@ pub const COMMANDS: &[(&str, Where)] = &[
     ("terminal.shrink", Any),
     ("terminal.toggle_position", Any),
     ("terminal.full_screen", Any),
-    ("workspace.add_workspace", LOCAL_FOLDER),
-    ("workspace.add_folder", Placed),
-    ("workspace.remove_folder", Placed),
-    ("workspace.open", Placed),
-    ("workspace.save_as", WORKSPACE_FILE),
-    ("workspace.open_recent", RECENT_WORKSPACES),
-    ("cleanup.open", DISK_CLEANUP),
-    // D-WS2-24: the welcome calendar card's view, held in memory; no workspace path.
-    ("calendar.prev_month", Any),
-    ("calendar.next_month", Any),
-    ("calendar.choose_month", Any),
-    ("calendar.today", Any),
 ];
 
 /// Every slash command name (without the slash).
@@ -143,12 +129,6 @@ pub const SLASH: &[(&str, Where)] = &[
     ("term right", Any),
     ("term bottom", Any),
     ("run", Placed),
-    ("ws add", Placed),
-    ("ws remove", Placed),
-    ("ws save", WORKSPACE_FILE),
-    ("ws open", Placed),
-    ("ws recent", RECENT_WORKSPACES),
-    ("theme", Any),
     ("hidden", Placed),
     ("ignored", Placed),
     ("set", Any),

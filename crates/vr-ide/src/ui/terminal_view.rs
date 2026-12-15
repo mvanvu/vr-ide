@@ -654,9 +654,9 @@ pub fn render_status(buf: &mut Buffer, area: Rect, app: &App, theme: &Theme) {
 }
 
 /// Style of one terminal cell: ANSI 0-15 and the default colours through the theme (FR-26:
-/// default-coloured cells take `terminal_fg` / `terminal_bg` in every theme, `dark` and `light`
-/// included), 256-colour values as they are, true-colour values at the depth of vr-ide's own
-/// terminal. Every terminal view (the panel, the full-screen view) draws through this.
+/// default-coloured cells take `terminal_fg` / `terminal_bg`), 256-colour values as they are,
+/// true-colour values at the depth of vr-ide's own terminal. Every terminal view (the panel, the
+/// full-screen view) draws through this.
 pub fn theme_cell_style(cell: &Cell, theme: &Theme, depth: ColorDepth) -> Style {
     style_with(
         cell,

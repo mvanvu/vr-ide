@@ -1,5 +1,5 @@
-//! W1 (spec WS2, D-WS2-1, D-WS2-2, AC-W1, AC-W2): every add path (shift+f1 / the palette's
-//! Add Workspace, `/ws add`, the welcome screen's recent workspace row) adds the folder as one
+//! W1 (spec WS2, D-WS2-1, D-WS2-2, AC-W1, AC-W2): every add path (the WORKSPACES section's add
+//! action, the folder picker, the welcome screen's recent workspace row) adds the folder as one
 //! more root with no question; a terminal or file open on the first root keeps
 //! running untouched. A folder nested in (or holding) a root is refused with one message
 //! naming that root; nothing is asked and nothing changes.
@@ -7,17 +7,13 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
-use ratatui::Terminal;
-use ratatui::backend::TestBackend;
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use vr_config::{Keymap, Settings};
 use vr_term::TermStatus;
 
-use crate::app::{App, Focus};
+use crate::app::App;
 use crate::clipboard::MemoryClipboard;
-use crate::commands::CmdArgs;
 use crate::commands::terminal::TermTab;
-use crate::ui::welcome::WelcomeHit;
 use crate::workspace::Workspace;
 
 /// Folders `names` (each holding `files`) under one temp dir, links resolved.
@@ -68,60 +64,40 @@ fn notices(app: &App) -> String {
         .join(" | ")
 }
 
-/// `/ws add <path>` typed in the F1 window and run.
+/// The folder picker answered with `path` (what a pick does).
 fn ws_add(app: &mut App, path: &Path) {
-    crate::slash_tests::slash(app, &format!("/ws add {}", path.display()));
-    key(app, KeyCode::Enter);
+    app.open_folder_picker("Add Folder", crate::folder_picker::PickFor::AddWorkspace);
+    app.answer_folder_picker(crate::folder_picker::PickOutcome::Picked(
+        path.to_path_buf(),
+    ));
 }
 
-/// shift+f1 (Add Workspace), `path` pasted into the folder picker, ctrl+o picks it.
-fn add_workspace_key(app: &mut App, path: &Path) {
-    app.focus = Focus::Editor;
-    press(app, KeyCode::F(1), KeyModifiers::SHIFT);
-    assert!(app.folder_picker.is_some(), "shift+f1 opens the picker");
-    app.handle_paste(&path.display().to_string());
-    press(app, KeyCode::Char('o'), KeyModifiers::CONTROL);
-    assert!(app.folder_picker.is_none(), "closed after the pick");
-}
-
-/// The palette's "Workspace: Add Workspace…" (the welcome button's command), then the pick.
+/// The WORKSPACES section's add action (the header's `+`, the welcome button), then `path` pasted
+/// into the folder picker and ctrl+o.
 fn add_workspace_command(app: &mut App, path: &Path) {
-    assert!(app.run_command(crate::ui::welcome::ADD_WORKSPACE_COMMAND, CmdArgs::None));
-    assert!(app.folder_picker.is_some(), "the command opens the picker");
+    app.add_workspace_action();
+    assert!(app.folder_picker.is_some(), "the action opens the picker");
     app.handle_paste(&path.display().to_string());
     press(app, KeyCode::Char('o'), KeyModifiers::CONTROL);
     assert!(app.folder_picker.is_none(), "closed after the pick");
 }
 
-/// A click on the welcome screen's recent workspace row of `roots`.
+/// Adds the recent workspace of `roots` the way the explorer's workspace list does.
 fn add_recent_row(app: &mut App, roots: &[PathBuf]) {
     app.recent_workspaces.push(vr_config::RecentWorkspace {
         file: None,
         roots: roots.to_vec(),
     });
-    let mut t = Terminal::new(TestBackend::new(120, 40)).unwrap();
-    t.draw(|f| crate::ui::render(f, app)).unwrap();
-    let i = app
+    let entry = app
         .recent_workspaces
         .entries
         .iter()
-        .position(|e| e.roots == roots)
+        .find(|e| e.roots == roots)
+        .cloned()
         .expect("the entry is listed");
-    let (r, _) = *app
-        .welcome_hits
-        .iter()
-        .find(|(_, hit)| *hit == WelcomeHit::Recent(i))
-        .expect("the recent workspace row");
-    for kind in [
-        MouseEventKind::Down(MouseButton::Left),
-        MouseEventKind::Up(MouseButton::Left),
-    ] {
-        app.handle_mouse(MouseEvent {
-            kind,
-            column: r.x,
-            row: r.y,
-            modifiers: KeyModifiers::NONE,
-        });
+    if let Err(e) = app.add_recent_workspace(&entry) {
+        let e = e.message(app.lang());
+        app.warn(format!("workspace: {e}"));
     }
 }
 
@@ -159,9 +135,8 @@ type AddPath = fn(&mut App, &Path);
 /// The add paths of D-WS2-1 that take one folder (the recent row is checked on its own).
 fn add_paths() -> Vec<(&'static str, AddPath)> {
     vec![
-        ("/ws add", ws_add as AddPath),
-        ("shift+f1", add_workspace_key),
-        ("Workspace: Add Workspace…", add_workspace_command),
+        ("folder picker answer", ws_add as AddPath),
+        ("WORKSPACES add action", add_workspace_command),
     ]
 }
 
@@ -236,7 +211,7 @@ fn an_add_with_unsaved_work_asks_nothing_and_keeps_the_edit() {
     key(&mut app, KeyCode::Esc);
     assert!(app.docs[0].is_modified());
 
-    add_workspace_key(&mut app, &roots[1]);
+    add_workspace_command(&mut app, &roots[1]);
 
     assert!(app.dialog.is_none(), "{}", notices(&app));
     assert_eq!(app.workspace.paths(), roots);
@@ -259,9 +234,10 @@ fn a_nested_folder_is_refused_naming_its_root_on_every_add_path() {
         add(&mut app, &sub);
 
         assert!(app.dialog.is_none(), "{way}: no question");
-        let said = crate::slash_tests::error(&app)
-            .into_iter()
-            .chain(app.notices.iter().map(|n| n.text.clone()))
+        let said = app
+            .notices
+            .iter()
+            .map(|n| n.text.clone())
             .filter(|t| t.contains("is inside the workspace folder"))
             .collect::<Vec<_>>();
         assert_eq!(said.len(), 1, "{way}: one message: {}", notices(&app));
@@ -287,7 +263,7 @@ fn a_folder_holding_a_root_is_refused_naming_it() {
     ws_add(&mut app, &x);
 
     assert!(app.dialog.is_none(), "no question");
-    let err = crate::slash_tests::error(&app).unwrap_or_default();
+    let err = notices(&app);
     assert!(err.contains("contains the workspace folder a"), "{err}");
     assert_eq!(app.workspace.paths(), roots);
     assert_eq!(open_paths(&app), [roots[0].join("a.txt")]);
@@ -318,12 +294,12 @@ fn the_same_folder_is_still_refused() {
     let mut app = ws_app(&roots);
     ws_add(&mut app, &roots[0]);
     assert!(app.dialog.is_none());
-    let err = crate::slash_tests::error(&app).unwrap_or_default();
+    let err = notices(&app);
     assert!(err.contains("already in the workspace"), "{err}");
 }
 
 /// An empty window takes a recent `.vr-workspace` entry whole, its file included, so
-/// `/ws save` writes back to that file.
+/// saving writes back to that file.
 #[test]
 fn an_empty_window_takes_a_recent_workspace_file_whole() {
     let (d, roots) = folders(&[("api", &[]), ("web", &[])]);

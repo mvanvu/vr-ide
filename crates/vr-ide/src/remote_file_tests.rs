@@ -1712,7 +1712,7 @@ fn remote_file_new_untitled_on_the_server_is_a_server_document() {
 #[test]
 fn remote_file_tab_label_and_disk_flag_follow_the_tabs_place() {
     let (mut app, fx) = window(&[("a.txt", b"decoy\n")], &[("a.txt", b"server\n")]);
-    let theme = crate::theme::Theme::dark();
+    let theme = crate::theme::Theme::default();
     let area = ratatui::layout::Rect::new(0, 0, 60, 1);
     open(&mut app, &fx.local.join("a.txt"));
     assert!(settle(&mut app, 10, |a| a.docs.len() == 1));
@@ -1748,7 +1748,7 @@ fn remote_file_tab_label_and_disk_flag_follow_the_tabs_place() {
 fn remote_file_tab_of_a_saved_connection_carries_its_name() {
     use crate::ssh_conn::model::{AuthKind, ConnId, SavedConnection};
     let (mut app, fx) = window(&[("a.txt", b"decoy\n")], &[("a.txt", b"server\n")]);
-    let theme = crate::theme::Theme::dark();
+    let theme = crate::theme::Theme::default();
     let area = ratatui::layout::Rect::new(0, 0, 60, 1);
     open(&mut app, &fx.local.join("a.txt"));
     assert!(settle(&mut app, 10, |a| a.docs.len() == 1));

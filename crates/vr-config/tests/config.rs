@@ -67,8 +67,6 @@ const KEYSET_V2: &[(&str, &str, &str)] = &[
     ("global", "f1", "app.palette"),
     ("global", "ctrl+q", "app.quit"),
     ("global", "f3", "focus.editor"),
-    // The welcome screen's Add workspace button (run 7, D2).
-    ("global", "shift+f1", "workspace.add_workspace"),
     // Explorer focus. ctrl+n there asks File / Folder first (user change to the spec).
     ("explorer", "f2", "explorer.rename"),
     ("explorer", "ctrl+n", "explorer.new"),
@@ -89,7 +87,6 @@ const REMOVED_V2: &[&str] = &[
 
 /// Every command name the plan's registry lists, plus the M5 reserved one.
 const KNOWN: &[&str] = &[
-    "workspace.add_workspace",
     "app.quit",
     "app.palette",
     "file.save",
@@ -569,12 +566,15 @@ fn settings_defaults_and_override() {
     assert_eq!(s.terminal_height_percent, 40);
 
     let (_d, path) = write_user(
-        "tab_width = 2\nshow_hidden = false\nbogus = 1\ntheme = 7\n\n[remote]\nhelper_download = false\n",
+        "tab_width = 2\nshow_hidden = false\nbogus = 1\nshow_ignored = 7\n\n[remote]\nhelper_download = false\n",
     );
     let (s2, w2) = Settings::load(Some(&path));
     assert_eq!(s2.tab_width, 2);
     assert!(!s2.show_hidden);
-    assert_eq!(s2.theme, s.theme, "bad value keeps the default");
+    assert_eq!(
+        s2.show_ignored, s.show_ignored,
+        "bad value keeps the default"
+    );
     assert_eq!(s2.insert_spaces, s.insert_spaces);
     assert!(!s2.remote.helper_download);
     assert!(
@@ -583,7 +583,7 @@ fn settings_defaults_and_override() {
     );
     assert!(
         w2.iter()
-            .any(|w| matches!(w, ConfigWarning::InvalidValue { key, .. } if key == "theme"))
+            .any(|w| matches!(w, ConfigWarning::InvalidValue { key, .. } if key == "show_ignored"))
     );
 }
 

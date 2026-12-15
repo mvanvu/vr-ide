@@ -223,7 +223,7 @@ impl Fx {
     fn draw(&mut self, cols: u16, rows: u16) -> Vec<String> {
         let mut t = Terminal::new(TestBackend::new(cols, rows)).unwrap();
         let app = &mut self.app;
-        t.draw(|f| crate::ui::ssh_form::render(f, f.area(), app, &Theme::dark()))
+        t.draw(|f| crate::ui::ssh_form::render(f, f.area(), app, &Theme::default()))
             .unwrap();
         let b = t.backend().buffer();
         (0..b.area.height)
@@ -1210,7 +1210,7 @@ impl Fx {
     fn shot(&mut self, cols: u16, rows: u16) -> Terminal<TestBackend> {
         let mut t = Terminal::new(TestBackend::new(cols, rows)).unwrap();
         let app = &mut self.app;
-        t.draw(|f| crate::ui::ssh_form::render(f, f.area(), app, &Theme::dark()))
+        t.draw(|f| crate::ui::ssh_form::render(f, f.area(), app, &Theme::default()))
             .unwrap();
         t
     }
