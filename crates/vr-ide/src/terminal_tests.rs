@@ -1745,10 +1745,10 @@ fn a_zero_row_editor_never_gets_the_keys_or_a_monitor() {
     draw(&mut app, 80, 7);
     app.tick(now);
     assert!(!app.monitor.running());
-    // A panel terminal tab hides the welcome even with rows for the editor: nothing is sampled.
+    // A panel terminal tab does not hide the welcome (AC-W2): with editor rows the monitor runs.
     draw(&mut app, 80, 24);
     app.tick(now + std::time::Duration::from_secs(2));
-    assert!(!app.monitor.running());
+    assert!(app.monitor.running());
 }
 
 /// terminal_pass_nul = true gives NUL to the program, and a click on the editor leaves the
