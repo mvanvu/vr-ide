@@ -461,7 +461,9 @@ struct Worker {
 
 impl Worker {
     fn run(&mut self, rx: &Receiver<Msg>) {
-        if self.remote.state() == LinkState::Stalled {
+        // A supervisor halted before its thread ran starts nothing: the drop is left as it is
+        // for the place's owner or the supervisor that replaced this one.
+        if !self.ended() && self.remote.state() == LinkState::Stalled {
             self.cycle();
         }
         while !self.ended() {
@@ -492,10 +494,23 @@ impl Worker {
         self.stop.is_set() || self.remote.state() == LinkState::Closed
     }
 
+    /// Writes the link state unless the supervisor has ended; `false` when it has.
+    fn show(&self, s: LinkState) -> bool {
+        if self.ended() {
+            return false;
+        }
+        self.remote.set_state(s);
+        true
+    }
+
+    /// One reconnect cycle. Once halted it writes no state: each write is preceded by a look at
+    /// the stop.
     fn cycle(&mut self) {
         let mut installed = false;
         for (n, wait) in (1..).zip(BACKOFF) {
-            self.remote.set_state(LinkState::Reconnecting { n });
+            if !self.show(LinkState::Reconnecting { n }) {
+                return;
+            }
             self.clock.wait(wait, &self.stop);
             if self.ended() {
                 return;
@@ -519,12 +534,12 @@ impl Worker {
                 Next::Done | Next::Stop => return,
                 Next::Retry => {}
                 Next::Fail(reason) => {
-                    self.remote.set_state(LinkState::Failed(reason));
+                    self.show(LinkState::Failed(reason));
                     return;
                 }
             }
         }
-        self.remote.set_state(LinkState::Failed(FailReason::GaveUp));
+        self.show(LinkState::Failed(FailReason::GaveUp));
     }
 
     /// The master answers, or was started again; otherwise what the try ends with.
@@ -621,6 +636,166 @@ impl Worker {
 mod tests {
     use super::*;
     use crate::error::{Step, Violation};
+    use crate::testkit;
+    use std::sync::atomic::AtomicUsize;
+
+    /// Upper bound for a state the test waits for; a pass is much faster.
+    const T: Duration = Duration::from_secs(20);
+
+    /// A clock that never waits (tries follow each other at once).
+    struct NoWait;
+
+    impl Clock for NoWait {
+        fn wait(&mut self, _d: Duration, _stop: &Stop) {}
+    }
+
+    /// A connector whose master answers and whose launches fail: try `halt_at` (from 1) halts the
+    /// supervisor, as a window closed during that launch, and answers `last`; every other try
+    /// answers a passing timeout.
+    struct Scripted {
+        halt_at: Option<usize>,
+        last: ConnectError,
+        launches: Arc<AtomicUsize>,
+    }
+
+    impl Scripted {
+        fn new(halt_at: Option<usize>, last: ConnectError) -> (Scripted, Arc<AtomicUsize>) {
+            let launches = Arc::new(AtomicUsize::new(0));
+            let conn = Scripted {
+                halt_at,
+                last,
+                launches: launches.clone(),
+            };
+            (conn, launches)
+        }
+    }
+
+    impl Connector for Scripted {
+        fn master_alive(&mut self) -> bool {
+            true
+        }
+
+        fn launch(&mut self, _may_install: bool, stop: &Stop) -> Attempt {
+            let n = self.launches.fetch_add(1, Ordering::SeqCst) + 1;
+            let e = if self.halt_at == Some(n) {
+                stop.set();
+                self.last.clone()
+            } else {
+                ConnectError::Timeout(Step::Starting)
+            };
+            Attempt {
+                result: Err(e),
+                installed: false,
+            }
+        }
+    }
+
+    /// The link states in the events received so far.
+    fn states(rx: &Receiver<RemoteEvent>) -> Vec<LinkState> {
+        rx.try_iter()
+            .filter_map(|e| match e {
+                RemoteEvent::StateChanged(s) => Some(s),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Collects link states until `want` comes; panics with what came when it does not in time.
+    fn until_state(rx: &Receiver<RemoteEvent>, want: &LinkState) -> Vec<LinkState> {
+        let end = Instant::now() + T;
+        let mut got = Vec::new();
+        while got.last() != Some(want) {
+            let left = end.saturating_duration_since(Instant::now());
+            match rx.recv_timeout(left) {
+                Ok(RemoteEvent::StateChanged(s)) => got.push(s),
+                Ok(_) => {}
+                Err(_) => panic!("no {want:?} in time; got {got:?}"),
+            }
+        }
+        got
+    }
+
+    /// A place on the in-process helper whose link just dropped (`Stalled`).
+    fn dropped() -> (RemoteFs, testkit::ServerHandle, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let (remote, handle) = testkit::remote(dir.path());
+        let events = remote.events();
+        handle.kill();
+        until_state(&events, &LinkState::Stalled);
+        (RemoteFs::new(remote), handle, dir)
+    }
+
+    /// The worker a [`Supervisor`] runs on its thread, here run on the test's own thread.
+    fn worker(fs: &RemoteFs, conn: Scripted, stop: Arc<Stop>) -> Worker {
+        Worker {
+            remote: fs.remote().clone(),
+            fs: fs.clone(),
+            conn: Box::new(conn),
+            clock: Box::new(NoWait),
+            stop,
+        }
+    }
+
+    /// No message will come: the sender is gone.
+    fn no_messages() -> Receiver<Msg> {
+        mpsc::channel().1
+    }
+
+    #[test]
+    fn supervisor_halted_before_its_thread_runs_writes_no_state() {
+        let (fs, _handle, _dir) = dropped();
+        let events = fs.remote().events();
+        let stop = Arc::new(Stop::default());
+        stop.set();
+        let (conn, launches) = Scripted::new(None, ConnectError::NoHasher);
+        worker(&fs, conn, stop).run(&no_messages());
+        assert_eq!(states(&events), Vec::<LinkState>::new());
+        assert_eq!(fs.remote().state(), LinkState::Stalled);
+        assert_eq!(launches.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn supervisor_halted_during_a_try_writes_no_later_state() {
+        let passing = ConnectError::Timeout(Step::Starting);
+        for k in 1..=MAX_TRIES {
+            for last in [passing.clone(), ConnectError::NoHasher] {
+                let (fs, _handle, _dir) = dropped();
+                let events = fs.remote().events();
+                let (conn, launches) = Scripted::new(Some(k), last.clone());
+                worker(&fs, conn, Arc::new(Stop::default())).run(&no_messages());
+                let shown: Vec<_> = (1..=k as u32)
+                    .map(|n| LinkState::Reconnecting { n })
+                    .collect();
+                assert_eq!(states(&events), shown, "halted at try {k} by {last:?}");
+                assert_eq!(launches.load(Ordering::SeqCst), k);
+            }
+        }
+    }
+
+    #[test]
+    fn supervisor_started_after_a_halted_one_still_sees_the_drop() {
+        let (fs, _handle, _dir) = dropped();
+        let events = fs.remote().events();
+        let stop = Arc::new(Stop::default());
+        stop.set();
+        let (old, _) = Scripted::new(None, ConnectError::NoHasher);
+        worker(&fs, old, stop).run(&no_messages());
+
+        let (conn, launches) = Scripted::new(None, ConnectError::NoHasher);
+        let sup = Supervisor::start(fs.clone(), Box::new(conn), Box::new(NoWait));
+        let got = until_state(&events, &LinkState::Failed(FailReason::GaveUp));
+        sup.stop();
+        assert_eq!(
+            got,
+            vec![
+                LinkState::Reconnecting { n: 1 },
+                LinkState::Reconnecting { n: 2 },
+                LinkState::Reconnecting { n: 3 },
+                LinkState::Failed(FailReason::GaveUp),
+            ]
+        );
+        assert_eq!(launches.load(Ordering::SeqCst), MAX_TRIES);
+    }
 
     fn info() -> HostInfo {
         HostInfo {
