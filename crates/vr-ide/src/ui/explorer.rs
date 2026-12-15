@@ -313,11 +313,24 @@ fn ws_row(buf: &mut Buffer, p: &Paint, e: &crate::commands::explorer_ws::WsEntry
     let inner = usize::from(p.area.width - 1);
     let name = crate::ui::safe_text::sanitize(&e.name);
     let mut detail = crate::ui::safe_text::sanitize(&e.detail);
-    if e.missing {
-        detail = format!("{} · {detail}", crate::i18n::t(p.lang, "ws.missing_marker"));
-    }
     let w = |s: &str| Span::raw(s).width();
-    let (name_w, detail_w) = es::row_layout(inner, w(&name), w(&detail));
+    // The missing mark leads the detail and is kept when the row is narrow: the name gives up
+    // cells for it, then the path is cut first.
+    let mut name_cap = usize::MAX;
+    let marker = if e.missing {
+        crate::i18n::t(p.lang, "ws.missing_marker")
+    } else {
+        ""
+    };
+    if e.missing {
+        name_cap = inner.saturating_sub(4 + 2 + w(marker)).max(1);
+        detail = format!("{marker} · {detail}");
+    }
+    let (name_w, mut detail_w) = es::row_layout(inner, w(&name).min(name_cap), w(&detail));
+    if e.missing && detail_w.is_none() {
+        let left = inner.saturating_sub(4 + name_w);
+        detail_w = left.checked_sub(2).filter(|d| *d > 0);
+    }
     let mut x = p.area.x + 2;
     if e.current {
         buf.set_string(x, p.y, "● ", p.tone(theme.focus));
@@ -334,8 +347,27 @@ fn ws_row(buf: &mut Buffer, p: &Paint, e: &crate::commands::explorer_ws::WsEntry
     buf.set_stringn(x, p.y, &shown, name_w, style);
     if let Some(dw) = detail_w {
         let dx = x + w(&shown) as u16 + 2;
-        buf.set_stringn(dx, p.y, fit(&detail, dw), dw, p.tone(theme.dim));
+        buf.set_stringn(
+            dx,
+            p.y,
+            fit_detail(&detail, marker, dw),
+            dw,
+            p.tone(theme.dim),
+        );
     }
+}
+
+/// A missing row's detail (`marker · path`) cut to `width`: the path goes first, the marker whole.
+fn fit_detail(detail: &str, marker: &str, width: usize) -> String {
+    let mw = Span::raw(marker).width();
+    if marker.is_empty() || width >= Span::raw(detail).width() {
+        return fit(detail, width);
+    }
+    if width < mw + 4 {
+        return fit(marker, width);
+    }
+    let rest = detail.strip_prefix(marker).unwrap_or("");
+    format!("{marker}{}", fit(rest, width - mw))
 }
 
 /// A row's name as drawn: names may come from a server, so control and direction characters
