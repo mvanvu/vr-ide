@@ -75,6 +75,42 @@ pub fn child_umask() -> Option<u32> {
     CHILD_UMASK.get().copied()
 }
 
+/// Testkit only (`ServeOptions.shell`): the program a `Program::Shell` terminal starts in place
+/// of the account's login shell, so no test runs the start-up files of the account it runs as.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TestShell {
+    pub program: PathBuf,
+    /// Started as a login shell (argv[0] `-<name>`): it reads `/etc/profile` and its home's
+    /// `.profile`. Otherwise a plain interactive shell that reads no start-up file.
+    pub login: bool,
+}
+
+impl TestShell {
+    /// `/bin/sh`, not a login shell.
+    pub fn plain_sh() -> TestShell {
+        TestShell {
+            program: PathBuf::from("/bin/sh"),
+            login: false,
+        }
+    }
+}
+
+/// Program and argv[0] of a `Program::Shell` terminal: the account's login shell `passwd_shell`
+/// (a leading `-` in argv[0] makes it a login shell), or `test` when a testkit server set one.
+fn shell_program(
+    passwd_shell: impl FnOnce() -> Vec<u8>,
+    test: Option<&TestShell>,
+) -> (PathBuf, OsString) {
+    let (shell, login) = match test {
+        Some(t) => (t.program.clone(), t.login),
+        None => (PathBuf::from(OsString::from_vec(passwd_shell())), true),
+    };
+    let name = shell.file_name().unwrap_or(OsStr::new("sh"));
+    let mut a0 = OsString::from(if login { "-" } else { "" });
+    a0.push(name);
+    (shell, a0)
+}
+
 /// Per-connection state of this module: the open PTYs by the id of their `PtyOpen` stream.
 #[derive(Debug, Default)]
 pub struct State {
@@ -187,10 +223,17 @@ pub fn child_env(
 /// Variables that name a start-up file a shell reads from outside its home.
 const STARTUP_FILE_VARS: [&str; 3] = ["ENV", "BASH_ENV", "ZDOTDIR"];
 
+/// `env` without the variables that point a shell at start-up files outside its home.
+fn without_startup_vars(mut env: Vec<(OsString, OsString)>) -> Vec<(OsString, OsString)> {
+    env.retain(|(k, _)| !STARTUP_FILE_VARS.iter().any(|v| k == *v));
+    env
+}
+
 /// `env` for a login shell that reads the start-up files of `home` and of no other folder:
 /// `HOME` is `home`, and the variables that point a shell at files elsewhere are dropped.
-fn in_home(mut env: Vec<(OsString, OsString)>, home: &Path) -> Vec<(OsString, OsString)> {
-    env.retain(|(k, _)| k != "HOME" && !STARTUP_FILE_VARS.iter().any(|v| k == *v));
+fn in_home(env: Vec<(OsString, OsString)>, home: &Path) -> Vec<(OsString, OsString)> {
+    let mut env = without_startup_vars(env);
+    env.retain(|(k, _)| k != "HOME");
     env.push((OsString::from("HOME"), home.as_os_str().to_os_string()));
     env
 }
@@ -291,10 +334,7 @@ fn launch(
 ) -> Result<Launch, RpcError> {
     let (program, arg0, args) = match program {
         Program::Shell => {
-            let shell = PathBuf::from(OsString::from_vec(hello::host_info(None).shell));
-            // A leading `-` in argv[0] makes it a login shell.
-            let mut a0 = OsString::from("-");
-            a0.push(shell.file_name().unwrap_or(OsStr::new("sh")));
+            let (shell, a0) = shell_program(|| hello::host_info(None).shell, ctx.test_shell());
             (shell, Some(a0), Vec::new())
         }
     };
@@ -305,9 +345,10 @@ fn launch(
     let cwd = dir_beneath(base, rel)?;
     let env = child_env(std::env::vars_os(), client_env);
     // Only a shell reads profile files, so it gets the helper's own start-up home.
-    let env = match ctx.shell_home() {
-        Some(home) => in_home(env, home),
-        None => env,
+    let env = match (ctx.shell_home(), ctx.test_shell()) {
+        (Some(home), _) => in_home(env, home),
+        (None, Some(_)) => without_startup_vars(env),
+        (None, None) => env,
     };
     Ok(Launch {
         program,
@@ -995,6 +1036,45 @@ mod tests {
         assert_eq!(get(&env, "PATH"), Some(OsStr::new("/usr/bin:/bin")));
         assert_eq!(get(&env, "LANG"), Some(OsStr::new("C")));
         assert_eq!(get(&env, "TERM"), Some(OsStr::new(TERM)));
+    }
+
+    #[test]
+    fn pty_shell_is_the_passwd_login_shell_unless_a_test_shell_is_set() {
+        let passwd = || b"/usr/bin/zsh".to_vec();
+        assert_eq!(
+            shell_program(passwd, None),
+            (PathBuf::from("/usr/bin/zsh"), OsString::from("-zsh")),
+            "the account's login shell"
+        );
+        assert_eq!(
+            shell_program(|| panic!("passwd not read"), Some(&TestShell::plain_sh())),
+            (PathBuf::from("/bin/sh"), OsString::from("sh")),
+            "a plain test shell"
+        );
+        let login = TestShell {
+            login: true,
+            ..TestShell::plain_sh()
+        };
+        assert_eq!(
+            shell_program(passwd, Some(&login)),
+            (PathBuf::from("/bin/sh"), OsString::from("-sh"))
+        );
+    }
+
+    #[test]
+    fn pty_test_shell_env_drops_start_up_file_variables_and_keeps_home() {
+        let env = without_startup_vars(child_env(
+            own(&[
+                ("HOME", "/tmp/iso"),
+                ("ENV", "/x/.shrc"),
+                ("BASH_ENV", "/x/.bashrc"),
+            ]),
+            &[],
+        ));
+        assert_eq!(get(&env, "HOME"), Some(OsStr::new("/tmp/iso")));
+        for gone in STARTUP_FILE_VARS {
+            assert_eq!(get(&env, gone), None, "{gone}");
+        }
     }
 
     fn base(d: &Path) -> OwnedFd {

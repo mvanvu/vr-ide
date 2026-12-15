@@ -55,6 +55,11 @@ pub struct ServeOptions {
     /// (a daemon, another program) outlives the test.
     #[cfg(feature = "testkit")]
     pub shell_home: Option<PathBuf>,
+    /// Testkit only: the shell a terminal starts in place of the account's login shell from
+    /// passwd, whose start-up files (system and the account's) would run under `cargo test`.
+    /// A plain `/bin/sh` by default; `None` gives the login shell, as a release build always does.
+    #[cfg(feature = "testkit")]
+    pub shell: Option<crate::pty::TestShell>,
 }
 
 impl Default for ServeOptions {
@@ -70,6 +75,8 @@ impl Default for ServeOptions {
             fs_prefix: None,
             #[cfg(feature = "testkit")]
             shell_home: None,
+            #[cfg(feature = "testkit")]
+            shell: Some(crate::pty::TestShell::plain_sh()),
         }
     }
 }
@@ -679,10 +686,18 @@ where
     log.event("start", 0, 0);
 
     #[cfg(feature = "testkit")]
-    let (fs_prefix, shell_home) = (opts.fs_prefix.clone(), opts.shell_home.clone());
+    let (fs_prefix, shell_home, shell) = (
+        opts.fs_prefix.clone(),
+        opts.shell_home.clone(),
+        opts.shell.clone(),
+    );
     #[cfg(not(feature = "testkit"))]
-    let (fs_prefix, shell_home) = (None, None);
-    let ctx = Arc::new(Ctx::new(out.clone(), log.clone(), fs_prefix).with_shell_home(shell_home));
+    let (fs_prefix, shell_home, shell) = (None, None, None);
+    let ctx = Arc::new(
+        Ctx::new(out.clone(), log.clone(), fs_prefix)
+            .with_shell_home(shell_home)
+            .with_test_shell(shell),
+    );
     let mut conn = Conn {
         ctx: Arc::clone(&ctx),
         out: out.clone(),

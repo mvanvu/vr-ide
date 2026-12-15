@@ -5,8 +5,10 @@
 //! server on the other side and without a process or a socket path.
 //!
 //! The server's programs are this machine's and inherit the test process's environment. Its
-//! login shells get an empty home of the server's own, so no test runs the profile files of the
-//! account the tests run as; [`remote_at_in_process_home`] is the one way around it.
+//! terminals run a plain `/bin/sh` in place of the account's login shell, with an empty home of
+//! the server's own, so no test runs the start-up files of the account the tests run as;
+//! [`remote_at_in_process_home`] is the one way around the home (and starts `/bin/sh` as a login
+//! shell there).
 
 use std::ffi::OsString;
 use std::io::{Read, Write};
@@ -71,7 +73,7 @@ impl Gate {
     }
 }
 
-/// The home of an in-process server's login shells: an empty folder made for that server and
+/// The home of an in-process server's shells: an empty folder made for that server and
 /// removed with its handle. A login shell runs the profile files of its home; in the home of the
 /// account the tests run as, those may start an agent or a daemon per shell that no test ends.
 struct ShellHome(PathBuf);
@@ -173,9 +175,9 @@ pub fn remote_at(server_dir: &Path, path_prefix: &Path) -> (Remote, ServerHandle
     remote_with(server_dir, Some(path_prefix), session_options())
 }
 
-/// Like [`remote_at`], but the server's login shells keep the test process's own `HOME` instead
-/// of an empty one: for a harness that gave the whole process a home of its own and reads what
-/// the shells do with it (its profile files, its history). Refused while `HOME` is unset or the
+/// Like [`remote_at`], but the server's shells keep the test process's own `HOME` instead of an
+/// empty one and start as login shells (`-sh`): for a harness that gave the whole process a home
+/// of its own and reads what the shells do with it (its `.profile`, its history). Refused while `HOME` is unset or the
 /// account's own home, where a shell would run the user's profile files.
 pub fn remote_at_in_process_home(server_dir: &Path, path_prefix: &Path) -> (Remote, ServerHandle) {
     let real = |p: PathBuf| p.canonicalize().unwrap_or(p);
@@ -249,6 +251,12 @@ fn start(
     };
     serve_opts.fs_prefix = path_prefix.map(Path::to_path_buf);
     serve_opts.shell_home = shell_home.as_ref().map(|h| h.0.clone());
+    // `/bin/sh` either way, never the account's login shell; a login shell only in the process's
+    // own home, whose profile files the harness wrote.
+    serve_opts.shell = Some(vr_server::pty::TestShell {
+        login: shell_home.is_none(),
+        ..vr_server::pty::TestShell::plain_sh()
+    });
     let (sr, sw) = (server_side.try_clone().expect("clone"), server_side);
     let server = thread::spawn(move || vr_server::serve(sr, sw, serve_opts));
 

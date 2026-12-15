@@ -3257,7 +3257,7 @@ fn remote_guard_save_and_terminal_start_reach_the_server() {
         settle(app, Duration::from_millis(500), |_| false);
         assert!(!s.join("src").is_file(), "the server's folder stays");
     }));
-    // `name` empty: any program (the server's login shell is the account's own).
+    // `name` empty: any program (the server's test shell is a plain `/bin/sh`).
     let started = |what: &str, name: &str, app: &mut App| {
         let n = name.to_string();
         let ok = settle(app, ANSWER, |_| {

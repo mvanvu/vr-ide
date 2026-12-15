@@ -268,8 +268,8 @@ impl Helper {
         }
     }
 
-    /// Opens a login shell that replaces itself with the fake program in the mode `args` names.
-    /// The marker is set again on the `exec`: a login profile may rewrite locale variables it
+    /// Opens a test shell that replaces itself with the fake program in the mode `args` names.
+    /// The marker is set again on the `exec`: a shell profile may rewrite locale variables it
     /// does not recognise, and the program must still carry the marker its shell got.
     fn prog(&mut self, args: &[&str], marker: &str) -> (u32, u32) {
         let r = self.open(Program::Shell, &[("LC_IDENTIFICATION", marker)]);
@@ -401,7 +401,7 @@ fn path_with_bin(place: &Place) -> String {
 }
 
 #[test]
-fn pty_login_shell_runs_in_home_and_reports_the_exit_code() {
+fn pty_test_shell_runs_in_home_and_reports_the_exit_code() {
     let place = Place::new();
     let mut h = Helper::start(&place, &path_with_bin(&place), place.tmp.path(), &[]);
     let home = match &h.welcome {
@@ -411,13 +411,18 @@ fn pty_login_shell_runs_in_home_and_reports_the_exit_code() {
     let m = marker("shell");
     let (id, _pid) = h.open(Program::Shell, &[("LC_IDENTIFICATION", m.as_str())]);
     // The command echo shows the expressions; only the shell's answers show the sums. One wait
-    // for the last answer: both answers may come in the same frame.
+    // for the last answer: both answers may come in the same frame. A test build's helper starts
+    // a plain `/bin/sh` in place of the account's login shell (`pty::TestShell`).
     h.type_in(
         id,
-        "case $0 in -*) echo LOG$((40+2))IN;; esac; echo \"P[$(pwd)]E$((1+1))\"; exit 7\r",
+        "echo \"S[$0|$HOME]$((40+2))\"; echo \"P[$(pwd)]E$((1+1))\"; exit 7\r",
     );
     let out = h.output_until(id, "]E2", WAIT);
-    assert!(out.contains("LOG42IN"), "login shell: {out:?}");
+    let own_home = place.tmp.path().join("home");
+    assert!(
+        out.contains(&format!("S[sh|{}]42", own_home.display())),
+        "plain sh with the helper's HOME: {out:?}"
+    );
     assert!(
         out.contains(&format!("P[{home}]E2")),
         "cwd is home: {out:?}"
