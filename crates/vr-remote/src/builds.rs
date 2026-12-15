@@ -1213,7 +1213,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let dist = dir.path().join("dist");
         let mut manifest = String::from("# test\n");
-        let mut release = String::from("version = \"0.1.0\"\n");
+        let mut release = format!("version = \"{}\"\n", env!("CARGO_PKG_VERSION"));
         let mut sums = String::new();
         fs::create_dir_all(dist.join("release")).unwrap();
         for (t, body) in [(X86, &b"x86 helper"[..]), (ARM, &b"arm helper!"[..])] {
