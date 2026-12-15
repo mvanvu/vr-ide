@@ -690,3 +690,4 @@ Plan 02_plan-hotup.md rev 2 answers review_plan-hotup.md B1–B10/N1–N16. Each
 - 06:43 D-SSH2-91 (leader, hang-up; confirm-on-return): before each CI-fix push, run the full CI test command with --no-fail-fast under CI-like conditions (systemd-run shallow tree, 4 CPUs) and fix every red found, instead of pushing per single red. The CI workflow itself is not changed.
 - 06:44 USER: "Quyết định cái chó gì, lo fix CI nhanh" → D-SSH2-89/90/91 stay as built; push master after FR-CI2 passes QC without asking again.
 - 06:51 D-SSH2-92 (leader): "README gọn lại" read as a short landing README (≈100–150 lines) with details moved into docs/*.md, not dropped.
+- 07:48 D-SSH2-93 (leader): release version 0.2.0 (minor: new features since v0.1.0, no breaking config change known); user asked to publish.

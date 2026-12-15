@@ -6333,3 +6333,16 @@ Verify (single verifier), commit 627d56a8, secret_store.rs only. QC_PASS.
 | no deadlock | PASS (set/delete hold only state lock, no nested lock; get releases before hold) |
 | no assertion loosened | PASS (no test file changed) |
 | BASE-50/51 | PASS (mutation only in a worktree under qa-artifacts, removed) |
+
+## REL-FIX
+Verify mode. Diff: crates/vr-remote/src/builds.rs:1216 (fixture version literal -> env!("CARGO_PKG_VERSION")). Review: no findings.
+- `cargo test -p vr-remote --locked --lib builds`: 71 passed, 0 failed.
+- ci.log: exactly 1 `test result: FAILED`, vr-git tests/worker.rs `newer_file_blames_of_the_same_file_wait_for_the_running_one` (ETXTBSY flake, not vr-remote).
+- Red proof (by code): scripts/build-server.sh:140-143 compares the release manifest version with workspace_version() of the real repo Cargo.toml (now 0.2.0); the old "0.1.0" literal gives FAIL, the new code gives 0.2.0 and passes.
+- Remaining "0.1.0" in crates/ reviewed: builds.rs:388 (injected pkg_version, paired with good(Some("0.1.0"))), 425-544 (same), 1428 + FakeRepo/tag v0.1.0 + deb name 1455-2069 (fake repo with its own 0.1.0 workspace and tag; self-consistent), scripts.rs 438-517 (directory-name strings), tests/*.rs `vr-server 0.1.0-test`, vr-proto codec/golden (wire payload fixtures). None depend on CARGO_PKG_VERSION.
+
+## Rule check
+| rule | result | evidence |
+|---|---|---|
+| BASE-3 | pass | fixture fails with old literal against 0.2.0 workspace, passes with new code (71/71) |
+| AC no other test broken by 0.2.0 | pass | every remaining "0.1.0" is a payload fixture or self-contained |
