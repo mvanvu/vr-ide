@@ -699,8 +699,7 @@ fn answered(app: &mut App, a: Answer) {
 /// state changes first, each tab's status after it).
 fn leave_facts(app: &App, id: ConnId, place: PlaceId) -> LeaveFacts {
     let unsaved = rlife::counts(app, place).unsaved;
-    let up = (app.places.ssh(place).and_then(|s| s.live()))
-        .is_some_and(|l| l.remote.state() == vr_remote::remote::LinkState::Connected);
+    let up = crate::place_jobs::connected(app, place);
     let t = &app.terminal;
     let live =
         |t: &crate::commands::terminal::TermTab| up && t.running() && !t.shell_in_foreground();

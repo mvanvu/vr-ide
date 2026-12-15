@@ -388,7 +388,7 @@ fn shown_at(app: &App, place: PlaceId, p: &Path) -> String {
 
 /// Whether `place` can take a call now: LOCAL always; an SSH place while it is live and
 /// connected.
-fn connected(app: &App, place: PlaceId) -> bool {
+pub(crate) fn connected(app: &App, place: PlaceId) -> bool {
     if place.is_local() {
         return true;
     }
