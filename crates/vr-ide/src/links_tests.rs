@@ -2,7 +2,6 @@
 //! for the routing, one real shell for "a mouse program gets no part of the click", and the
 //! checks of what may open.
 
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -406,15 +405,13 @@ fn the_opener_gets_the_url_as_its_one_argument_without_a_shell() {
     let dir = tempfile::tempdir().unwrap();
     let out = dir.path().join("args");
     let script = dir.path().join("opener");
-    std::fs::write(
+    crate::test_exec::write_executable(
         &script,
-        format!(
+        &format!(
             "#!/bin/sh\nprintf '%s\\n' \"$#\" \"$1\" \"${{BROWSER-unset}}\" > '{}'\n",
             out.display()
         ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
     let url = "https://example.com/a?b=1&c=$(id);d `id` 'q' x";
     // A fork elsewhere in the test process may still hold the script open for writing.
     let mut tries = 0;
@@ -690,8 +687,7 @@ fn a_path_printed_under_a_typed_ssh_never_opens_locally() {
     // the name `ssh`. The kernel names the process after the script (`comm` = ssh) and it
     // waits on the terminal like a remote login does.
     let ssh = d.path().join("bin/ssh");
-    std::fs::write(&ssh, "#!/bin/sh\nread line\n").unwrap();
-    std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    crate::test_exec::write_executable(&ssh, "#!/bin/sh\nread line\n");
     let at = run_in_foreground(&mut app, "echo x.rs:2; ./bin/ssh\n", "ssh", "x.rs:2");
     let docs = app.docs.len();
     click(&mut app, at, CTRL);

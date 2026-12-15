@@ -1911,14 +1911,13 @@ fn ssh_with_sshfp(sshd: &RealSshd, sshfp: Option<&str>) {
     let record = sshfp.map_or(String::new(), |hex| {
         format!("SHIM_SSHFP={hex}\nexport SHIM_SSHFP\n")
     });
-    fs::write(
+    common::write_executable(
         &wrapper,
-        format!(
+        &format!(
             "#!/bin/sh\nLD_PRELOAD='{}'\nexport LD_PRELOAD\n{record}{exec}\n",
             so.display()
         ),
-    )
-    .unwrap();
+    );
 }
 
 /// D-SSH2-79 with `VerifyHostKeyDNS yes` and a host name ssh looks up: an SSHFP record that does

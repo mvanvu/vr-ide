@@ -1742,11 +1742,7 @@ fn remote_git_unlinked_place_runs_no_git_in_the_decoy() {
         real.trim()
     );
     let sp = shim.path().join("git");
-    std::fs::write(&sp, script).unwrap();
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&sp, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    crate::test_exec::write_executable(&sp, &script);
     let mut opts = local.options();
     let env = opts.env.as_mut().unwrap();
     for kv in env.iter_mut() {

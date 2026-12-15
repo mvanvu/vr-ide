@@ -252,8 +252,7 @@ fn e2e_install_tampered_binary_is_replaced_and_never_run() {
 
     // The installed file swapped for a link to another program.
     let other = h.root.join("other");
-    fs::write(&other, &evil).expect("other");
-    set_mode(&other, 0o755);
+    common::write_executable(&other, &evil);
     fs::remove_file(h.installed()).expect("rm");
     symlink(&other, h.installed()).expect("link");
     let res = h.connect().0;

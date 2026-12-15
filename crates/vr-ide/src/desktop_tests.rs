@@ -8,6 +8,7 @@ use crate::desktop::{
     migrate_on_window_start, path_note, quote_exec_arg, refresh_database_with, uninstall,
     validate_exe,
 };
+use crate::test_exec::write_executable;
 
 /// Undo value-level escaping, then split `Exec` per the Desktop Entry spec.
 fn parse_exec(value: &str) -> Vec<String> {
@@ -266,25 +267,6 @@ fn icon_is_self_contained_svg() {
     let svg = include_str!("../../../assets/vr-ide.svg");
     assert!(svg.contains("<svg") && svg.contains(MARKER));
     assert!(!svg.contains("href") && !svg.contains("<text"));
-}
-
-/// Writes an executable script that can be started at once. Written in this process, its
-/// write descriptor is inherited by every child another test thread forks until that child
-/// execs, and starting the script in that window fails with ETXTBSY. `install` copies it from a
-/// plain file in its own process instead, so this process never holds the script open for
-/// writing.
-fn write_executable(path: &Path, contents: &str) {
-    let src = path.with_extension("src");
-    fs::write(&src, contents).unwrap();
-    let st = Command::new("install")
-        .arg("-m")
-        .arg("0755")
-        .arg(&src)
-        .arg(path)
-        .status()
-        .unwrap();
-    assert!(st.success(), "install {}", path.display());
-    fs::remove_file(&src).unwrap();
 }
 
 /// A `.` (relative) PATH entry never supplies the program: the resolved absolute path is run.

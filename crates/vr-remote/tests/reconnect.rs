@@ -1272,8 +1272,7 @@ impl Host {
             fs::create_dir(d).unwrap();
             fs::set_permissions(d, fs::Permissions::from_mode(0o700)).unwrap();
         }
-        fs::copy(FAKE_SSH, bin.join("ssh")).unwrap();
-        fs::set_permissions(bin.join("ssh"), fs::Permissions::from_mode(0o755)).unwrap();
+        common::write_executable(&bin.join("ssh"), &fs::read_to_string(FAKE_SSH).unwrap());
         fs::write(bin.join("home"), home.as_os_str().as_encoded_bytes()).unwrap();
         fs::write(bin.join("master"), "").unwrap();
         let exe = std::env::current_exe().unwrap();

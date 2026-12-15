@@ -5,6 +5,8 @@
 //! through the allowed `LC_IDENTIFICATION` variable, so tests running side by side never look at
 //! each other's processes, and each test checks that none of its processes is left.
 
+mod common;
+
 use std::collections::HashMap;
 use std::fs;
 use std::io::{Read, Write};
@@ -72,18 +74,13 @@ impl Place {
         fs::create_dir(tmp.path().join("home")).expect("home");
         let bin = tmp.path().join("bin");
         fs::create_dir(&bin).expect("bin");
-        write_exec(&bin.join("fakeprog"), &tie_to_test(FAKE_PROG));
+        common::write_executable(&bin.join("fakeprog"), &tie_to_test(FAKE_PROG));
         Place { tmp, exe }
     }
 
     fn bin(&self) -> PathBuf {
         self.tmp.path().join("bin")
     }
-}
-
-fn write_exec(p: &Path, text: &str) {
-    fs::write(p, text).expect("write");
-    fs::set_permissions(p, fs::Permissions::from_mode(0o755)).expect("chmod");
 }
 
 struct Helper {

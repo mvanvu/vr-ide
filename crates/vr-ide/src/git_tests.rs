@@ -4,7 +4,6 @@
 //! environment (own HOME, no system config), as in vr-git's tests.
 
 use std::ffi::{OsStr, OsString};
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -747,8 +746,7 @@ pub(crate) fn shim_git(f: &Fixture, body: &str) -> vr_git::Options {
     let real = String::from_utf8_lossy(&real.stdout).trim().to_string();
     let shim = bin.join("git");
     let body = body.replace("{git}", &real);
-    std::fs::write(&shim, format!("#!/bin/sh\n{body}")).unwrap();
-    std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+    crate::test_exec::write_executable(&shim, &format!("#!/bin/sh\n{body}"));
     let mut opts = f.options();
     let env = opts.env.as_mut().unwrap();
     let path = std::env::var_os("PATH").unwrap_or_default();

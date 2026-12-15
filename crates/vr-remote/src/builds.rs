@@ -331,8 +331,13 @@ fn load(path: &Path, sha256: &[u8; 32], size: u64) -> Result<Vec<u8>, Bad> {
 mod build_script;
 
 #[cfg(test)]
+#[path = "../tests/common/exec.rs"]
+mod exec;
+
+#[cfg(test)]
 mod tests {
     use super::build_script as bs;
+    use super::exec::write_executable;
     use super::*;
     use std::cell::Cell;
     use std::process::Command;
@@ -1467,9 +1472,7 @@ mod tests {
                 ("dpkg-deb", dpkg_deb),
                 ("pkg-config", "#!/bin/sh\nexit 0\n"),
             ] {
-                fs::write(bin.join(name), body).unwrap();
-                use std::os::unix::fs::PermissionsExt;
-                fs::set_permissions(bin.join(name), fs::Permissions::from_mode(0o755)).unwrap();
+                write_executable(&bin.join(name), body);
             }
             fs::create_dir_all(root.join("serve")).unwrap();
             // An earlier install's helper that the new app may not match.
@@ -1540,9 +1543,7 @@ mod tests {
         }
 
         fn put_exec(&self, path: &Path, body: &str) {
-            use std::os::unix::fs::PermissionsExt;
-            fs::write(path, body).unwrap();
-            fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+            write_executable(path, body);
         }
 
         /// A workspace whose vr-server uses vr-proto and vr-fs (workspace deps, `.workspace` and

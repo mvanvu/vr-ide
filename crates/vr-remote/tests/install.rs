@@ -25,6 +25,11 @@ use vr_remote::ssh::install::connect_with;
 use vr_remote::ssh::scripts::{self, InstallDir};
 use vr_remote::ssh::{ConnectOptions, SshEndpoint};
 
+#[path = "common/exec.rs"]
+mod exec;
+
+use exec::write_executable;
+
 const FAKE_SSH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/bin/fake-ssh");
 const FAKE_UNAME_FREEBSD: &str =
     concat!(env!("CARGO_MANIFEST_DIR"), "/tests/bin/fake-uname-freebsd");
@@ -478,7 +483,7 @@ fn install_tampered_helper_is_replaced_and_never_run() {
         "#!/bin/sh\necho TAMPERED >> {}/exec.log\n",
         h.root.display()
     );
-    fs::write(vd.join("vr-server"), evil).expect("tampered");
+    write_executable(&vd.join("vr-server"), &evil);
     set_mode(&vd.join("vr-server"), 0o700);
 
     let out = h.connect(&h.options(InstallDir::default()));
@@ -539,7 +544,7 @@ fn install_unsafe_folders_are_refused_and_nothing_runs() {
             set_mode(&h.install_dir(), 0o700);
             set_mode(&h.version_dir(), 0o700);
             let real = h.home.join("other-helper");
-            fs::write(&real, &h.bytes).expect("write");
+            write_executable(&real, std::str::from_utf8(&h.bytes).expect("script text"));
             set_mode(&real, 0o700);
             symlink(&real, h.version_dir().join("vr-server")).expect("symlink");
         }),

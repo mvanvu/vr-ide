@@ -12,6 +12,11 @@ use sha2::{Digest, Sha256};
 use vr_remote::builds::{CompiledBuild, ConnectError, cache_path};
 use vr_remote::fetch::{self, FetchOptions};
 
+#[path = "common/exec.rs"]
+mod exec;
+
+use exec::write_executable;
+
 const X86: &str = "x86_64-unknown-linux-musl";
 const URL: &str = "https://example.invalid/vr-server-x86_64-unknown-linux-musl";
 
@@ -31,12 +36,11 @@ impl Fx {
         let bin = root.join("bin");
         fs::create_dir(&bin).unwrap();
         let curl = bin.join("curl");
-        fs::copy(
-            concat!(env!("CARGO_MANIFEST_DIR"), "/tests/bin/fake-curl"),
+        write_executable(
             &curl,
-        )
-        .unwrap();
-        fs::set_permissions(&curl, fs::Permissions::from_mode(0o755)).unwrap();
+            &fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/bin/fake-curl"))
+                .unwrap(),
+        );
         // 4 KiB that never starts with the byte the tampered mode writes.
         let bytes: Vec<u8> = (0..4096u32).map(|i| b'a' + (i % 26) as u8).collect();
         fs::write(bin.join("src"), &bytes).unwrap();

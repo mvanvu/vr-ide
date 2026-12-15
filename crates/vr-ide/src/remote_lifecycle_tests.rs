@@ -12,7 +12,6 @@
 
 use std::fs;
 use std::ops::{Deref, DerefMut};
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -859,12 +858,10 @@ fn user_controlpath_no_o_exit() {
         let state = tmp.path().canonicalize().unwrap();
         let log = state.join("ssh.log");
         let shim = state.join("ssh");
-        fs::write(
+        crate::test_exec::write_executable(
             &shim,
-            format!("#!/bin/sh\necho \"$@\" >> '{}'\n", log.display()),
-        )
-        .unwrap();
-        fs::set_permissions(&shim, fs::Permissions::from_mode(0o755)).unwrap();
+            &format!("#!/bin/sh\necho \"$@\" >> '{}'\n", log.display()),
+        );
         let cm = ControlMaster::plan(&state, None, !owned).unwrap();
         assert_eq!(cm.owned(), owned);
         let socket_dir = cm.socket().and_then(|s| s.parent()).map(Path::to_path_buf);

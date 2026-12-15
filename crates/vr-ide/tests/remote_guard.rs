@@ -48,6 +48,9 @@
 //! The trap and the environment are process-wide: every test takes [`LOCK`] first ([`serial`]),
 //! and sets the environment under it.
 
+#[path = "../src/test_exec.rs"]
+mod test_exec;
+
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashSet};
 use std::ffi::OsString;
@@ -823,9 +826,9 @@ impl Machine {
         // outside the spy folder, so a program called `spy` on the original PATH gets a link
         // too.
         let script = base.join("spy-script");
-        std::fs::write(
+        test_exec::write_executable(
             &script,
-            format!(
+            &format!(
                 // One `printf` per line, so the lines of spies started at once never
                 // interleave: up to about 8 KiB (the shell's output buffer) the line is one
                 // write(2) to a file opened O_APPEND, which Linux keeps whole. A longer line
@@ -837,12 +840,9 @@ impl Machine {
                 spy_log.display(),
                 env_log.display()
             ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         let dummy = probe.join(PROBE);
-        std::fs::write(&dummy, "#!/bin/sh\nexit 0\n").unwrap();
-        std::fs::set_permissions(&dummy, std::fs::Permissions::from_mode(0o755)).unwrap();
+        test_exec::write_executable(&dummy, "#!/bin/sh\nexit 0\n");
         let mut names: Vec<OsString> = programs_on(&original);
         names.extend(programs_on(&probe.clone().into_os_string()));
         for n in SPIED {

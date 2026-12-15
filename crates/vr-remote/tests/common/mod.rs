@@ -12,6 +12,10 @@
 
 #![allow(dead_code)]
 
+mod exec;
+
+pub use exec::write_executable;
+
 use std::ffi::OsString;
 use std::fs;
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
@@ -197,9 +201,7 @@ impl Host {
         fs::create_dir(&scripts).expect("scripts");
         let prog = vr_core::testutil::tie_to_test(FAKE_PROG);
         for (name, body) in [("env", SHIM), ("fakeprog", prog.as_str())] {
-            let p = scripts.join(name);
-            fs::write(&p, body).expect("script");
-            set_mode(&p, 0o755);
+            write_executable(&scripts.join(name), body);
         }
         symlink(scripts.join("env"), shim.join("env")).expect("link shim");
         symlink(scripts.join("fakeprog"), rbin.join("fakeprog")).expect("link prog");
@@ -921,15 +923,13 @@ impl RealSshd {
         .unwrap();
         let wrapper = dir.join("ssh-wrapper");
         let ssh = system_ssh().expect("ssh on PATH (checked by sshd_missing)");
-        fs::write(
+        write_executable(
             &wrapper,
-            format!(
+            &format!(
                 "#!/bin/sh\nexec '{}' -F {d}/ssh_config \"$@\"\n",
                 ssh.display()
             ),
-        )
-        .unwrap();
-        set_mode(&wrapper, 0o755);
+        );
         symlink(&wrapper, bin.join("ssh")).unwrap();
 
         let mut cmd = std::process::Command::new(SSHD);

@@ -2,6 +2,8 @@
 //! shared hardened runner (forced config, hostile repository), limits, `GitProbe` and `NoGit`,
 //! through the module API and over the wire.
 
+mod common;
+
 use std::ffi::OsString;
 use std::fs;
 use std::io::{PipeWriter, Read, Write};
@@ -168,8 +170,7 @@ fn fake() -> Fake {
     let bin = fs::canonicalize(t.path()).expect("canon").join("bin");
     fs::create_dir(&bin).expect("mkdir");
     let git = bin.join("git");
-    fs::write(&git, FAKE_GIT).expect("write");
-    fs::set_permissions(&git, fs::Permissions::from_mode(0o755)).expect("chmod");
+    common::write_executable(&git, FAKE_GIT);
     let work = fs::canonicalize(t.path()).expect("canon").join("work");
     fs::create_dir(&work).expect("mkdir");
     Fake { _t: t, bin, work }
@@ -434,12 +435,8 @@ fn git_hostile_repository_runs_no_program() {
     let (t, w) = repo();
     let marker = t.path().join("MARK");
     let evil = t.path().join("evil");
-    fs::write(
-        &evil,
-        format!("#!/bin/sh\ntouch '{}'\ncat\n", marker.display()),
-    )
-    .expect("write");
-    fs::set_permissions(&evil, fs::Permissions::from_mode(0o755)).expect("chmod");
+    let evil_text = format!("#!/bin/sh\ntouch '{}'\ncat\n", marker.display());
+    common::write_executable(&evil, &evil_text);
     let e = evil.to_str().expect("utf8");
     sh(&w, &["config", "core.fsmonitor", e]);
     sh(&w, &["config", "filter.evil.clean", e]);
@@ -453,7 +450,7 @@ fn git_hostile_repository_runs_no_program() {
         "reference-transaction",
         "post-checkout",
     ] {
-        fs::copy(&evil, hooks.join(h)).expect("hook");
+        common::write_executable(&hooks.join(h), &evil_text);
     }
     fs::write(w.join(".gitattributes"), "* filter=evil diff=evil\n").expect("attrs");
     fs::write(w.join("a.txt"), "one\nchanged\n").expect("touch work tree");

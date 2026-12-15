@@ -5,6 +5,8 @@
 //!
 //! Processes of a test are found by the marker each PTY gets in `LC_IDENTIFICATION`.
 
+mod common;
+
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::fd::OwnedFd;
@@ -69,8 +71,7 @@ impl Helper {
         let bin: PathBuf = tmp.path().join("bin");
         fs::create_dir(&bin).expect("bin");
         let prog = bin.join("fakeprog");
-        fs::write(&prog, tie_to_test(FAKE_PROG)).expect("prog");
-        fs::set_permissions(&prog, fs::Permissions::from_mode(0o755)).expect("chmod");
+        common::write_executable(&prog, &tie_to_test(FAKE_PROG));
 
         let mut cmd = Command::new(&exe);
         cmd.arg("--stdio")
