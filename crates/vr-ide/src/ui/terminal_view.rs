@@ -460,6 +460,18 @@ pub(crate) fn render_cells(
             buf[(x, y)].set_symbol(symbol).set_style(style);
         }
     }
+    // http(s) URLs are always underlined in the link colour (AC-TM2); concealed cells stay
+    // blank. The spans come with the snapshot, so a frame does no text scan.
+    let link = Style::new()
+        .fg(theme.info.fg.unwrap_or(theme.terminal_fg))
+        .add_modifier(Modifier::UNDERLINED);
+    for s in tab.urls().iter().filter(|s| s.row < h) {
+        for c in s.start..s.end.min(w).min(g.cols) {
+            if g.cell(s.row, c).is_some_and(|cell| !cell.flags.hidden) {
+                buf[(area.x + c as u16, area.y + s.row as u16)].set_style(link);
+            }
+        }
+    }
     if let Some((links, pane)) = hover {
         crate::links::underline(buf, area, links, pane, g, theme.popup);
     }

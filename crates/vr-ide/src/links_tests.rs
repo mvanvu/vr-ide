@@ -437,15 +437,13 @@ fn the_opener_gets_the_url_as_its_one_argument_without_a_shell() {
 
 // ---- AC-L5: ctrl+hover underline ----------------------------------------------------------------
 
+/// A file reference: a URL is underlined without ctrl since AC-TM2, so the hover shows on a path.
 #[test]
 fn ctrl_hover_underlines_the_link_and_a_plain_move_takes_it_away() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut app = term_fake_app(
-        dir.path(),
-        grid(80, 9, &["xyzzy https://example.com/x now"]),
-    );
+    let dir = project();
+    let mut app = term_fake_app(dir.path(), grid(80, 9, &["xyzzy src/x.rs:3 now"]));
     let t = draw(&mut app, 80, 24);
-    let at = find(&t, "example.com");
+    let at = find(&t, "x.rs");
     let (sx, sy) = find(&t, "xyzzy");
     let underlined = |t: &Terminal<TestBackend>, p: (u16, u16)| {
         t.backend().buffer()[p]
@@ -466,13 +464,10 @@ fn ctrl_hover_underlines_the_link_and_a_plain_move_takes_it_away() {
 
 #[test]
 fn ctrl_hover_underline_in_a_terminal_goes_when_the_screen_changes() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut app = term_fake_app(
-        dir.path(),
-        grid(100, 9, &["xyzzy https://example.com/x now"]),
-    );
+    let dir = project();
+    let mut app = term_fake_app(dir.path(), grid(100, 9, &["xyzzy src/x.rs:3 now"]));
     let t = draw(&mut app, 120, 40);
-    let at = find(&t, "example.com");
+    let at = find(&t, "x.rs");
     mouse(&mut app, MouseEventKind::Moved, at, CTRL);
     let t = draw(&mut app, 120, 40);
     assert!(
@@ -480,7 +475,7 @@ fn ctrl_hover_underline_in_a_terminal_goes_when_the_screen_changes() {
             .modifier
             .contains(Modifier::UNDERLINED)
     );
-    app.terminal.tabs[0].grid = grid(100, 9, &["something else entirely, no link here"]);
+    app.terminal.tabs[0].show_grid(grid(100, 9, &["something else entirely, no link here"]));
     let t = draw(&mut app, 120, 40);
     assert!(
         !t.backend().buffer()[at]
@@ -846,7 +841,7 @@ fn a_disguised_osc8_link_opens_at_once_only_when_its_shown_target_is_still_its_o
     let t = draw(&mut app, 120, 40);
     assert!(on_screen(&t, &format!("→ {first}")));
     let second = "https://second.example/b";
-    app.terminal.tabs[0].grid = disguised(100, 9, "https://github.com/login", second);
+    app.terminal.tabs[0].show_grid(disguised(100, 9, "https://github.com/login", second));
     click(&mut app, at, CTRL);
     assert!(
         links::take_opened().is_empty(),

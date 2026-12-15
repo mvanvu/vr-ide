@@ -129,6 +129,12 @@ pub struct TermTab {
     /// The program showed something (a non-blank cell) or ended; until then an editor-strip tab
     /// is "starting" (S6-a).
     seen_output: bool,
+    /// A selection drag on this grid holds it from the press to the release (AC-TM1): no new
+    /// snapshot is taken, so output neither drops the selection nor moves the text under it,
+    /// and the release copies what was shown. Cleared by [`TerminalPanel::end_drag`].
+    frozen: bool,
+    /// The cells of the http(s) URLs on `grid`, found when a snapshot brings new text.
+    urls: Vec<vr_term::LinkSpan>,
 }
 
 /// The next [`TermId`]; ids are never reused while the process runs.
@@ -145,7 +151,9 @@ impl TermTab {
             term: None,
             shell: PathBuf::from(title),
             scroll: 0,
+            urls: vr_term::url_spans(&grid),
             grid,
+            frozen: false,
             output: Arc::default(),
             fake_status: status,
             fake_title: title.to_string(),
@@ -176,6 +184,8 @@ impl TermTab {
             shell,
             scroll: 0,
             grid: Grid::default(),
+            frozen: false,
+            urls: Vec::new(),
             output,
             fake_status: TermStatus::Running,
             fake_title: String::new(),
@@ -190,6 +200,11 @@ impl TermTab {
 
     pub fn id(&self) -> TermId {
         self.id
+    }
+
+    /// The cells of the http(s) URLs on [`TermTab::grid`] (AC-TM2), taken once per new snapshot.
+    pub fn urls(&self) -> &[vr_term::LinkSpan] {
+        &self.urls
     }
 
     pub fn placement(&self) -> Placement {
@@ -282,10 +297,27 @@ impl TermTab {
         }
     }
 
+    /// `grid` becomes the stored screen; its URLs are looked for only when its text or shape
+    /// differs from the last one (a frame with no new output costs one comparison).
+    fn set_grid(&mut self, grid: Grid) {
+        let g = &self.grid;
+        if (grid.rows, grid.cols) != (g.rows, g.cols)
+            || grid.cells != g.cells
+            || grid.wrapped != g.wrapped
+        {
+            self.urls = vr_term::url_spans(&grid);
+        }
+        self.grid = grid;
+    }
+
     /// Takes a fresh snapshot into [`TermTab::grid`]; this also re-arms the terminal's `Notify`.
+    /// A grid held by a selection drag ([`TermTab::frozen`]) keeps its snapshot.
     pub fn refresh(&mut self) {
+        if self.frozen {
+            return;
+        }
         if let Some(t) = &self.term {
-            self.grid = t.snapshot();
+            self.set_grid(t.snapshot());
             self.scroll = self.grid.scroll_offset;
             self.note_output();
         }
@@ -305,7 +337,7 @@ impl TermTab {
     /// Stores `grid` as the program's latest screen, as a refresh would (rendering tests).
     #[cfg(test)]
     pub fn show_grid(&mut self, grid: Grid) {
-        self.grid = grid;
+        self.set_grid(grid);
         self.note_output();
     }
 
@@ -562,6 +594,21 @@ impl TerminalPanel {
     pub fn editor_ids(&self, conn: ConnId) -> Vec<TermId> {
         let of_conn = self.editor.iter().filter(|t| t.conn() == Some(conn));
         of_conn.map(|t| t.id).collect()
+    }
+
+    /// Ends a selection drag: every grid a drag held follows its program again, at once (the
+    /// next pass looks at the output held back). Called by the release, by any sign that the
+    /// release was missed (a motion without a button, a press, a key, the window's focus loss)
+    /// and wherever the view changes under the drag.
+    pub fn end_drag(&mut self) {
+        self.selecting = false;
+        let mut held = false;
+        for tab in self.tabs.iter_mut().chain(self.editor.iter_mut()) {
+            held |= std::mem::take(&mut tab.frozen);
+        }
+        if held {
+            self.wake.store(true, Ordering::Release);
+        }
     }
 
     /// A terminal had something new since the last call.
@@ -931,7 +978,7 @@ pub fn editor_mouse(app: &mut App, ev: &MouseEvent) -> bool {
     };
     if matches!(ev.kind, MK::Down(_)) {
         app.terminal.captured = false;
-        app.terminal.selecting = false;
+        app.terminal.end_drag();
     }
     let owner = Some(app.terminal.editor[k].id());
     grid_mouse(app, ev, Slot::Editor(k), app.layout.editor, owner);
@@ -1296,7 +1343,7 @@ pub fn set_position(app: &mut App, to: TerminalPosition) {
     p.position = to;
     // The grid changes shape: a selection or a drag of the old edge no longer applies.
     p.selection = None;
-    p.selecting = false;
+    p.end_drag();
     p.resizing = false;
     p.tab_drag = None;
     app.dirty = true;
@@ -1402,7 +1449,7 @@ fn hide(app: &mut App) {
     p.visible = false;
     p.end_full();
     p.selection = None;
-    p.selecting = false;
+    p.end_drag();
     p.captured = false;
     p.sel_on = None;
     p.resizing = false;
@@ -1561,7 +1608,7 @@ fn replace_slot(
     tab.shell = shell;
     tab.output = output;
     tab.scroll = 0;
-    tab.grid = Grid::default();
+    tab.set_grid(Grid::default());
     tab.seen_output = false;
     drop_later(old);
 }
@@ -1849,6 +1896,10 @@ pub fn refresh(app: &mut App) -> bool {
     // Editor-strip terminals: the one in the editor area is snapshot by the next frame; the
     // others are refreshed so their strip labels stay current.
     for (k, tab) in p.editor.iter_mut().enumerate() {
+        // A grid held by a drag keeps its output pending until the release.
+        if tab.frozen {
+            continue;
+        }
         if !tab.output.swap(false, Ordering::AcqRel) {
             continue;
         }
@@ -1862,6 +1913,10 @@ pub fn refresh(app: &mut App) -> bool {
         changed = true;
     }
     for (i, tab) in p.tabs.iter_mut().enumerate() {
+        // A grid held by a drag keeps its output pending until the release.
+        if tab.frozen {
+            continue;
+        }
         if !tab.output.swap(false, Ordering::AcqRel) {
             continue;
         }
@@ -1935,7 +1990,7 @@ pub fn sync_full(app: &mut App) {
 /// The grid changes shape and the tab bar comes or goes: nothing of the old view applies.
 fn reset_view(p: &mut TerminalPanel) {
     p.selection = None;
-    p.selecting = false;
+    p.end_drag();
     p.captured = false;
     p.sel_on = None;
     p.resizing = false;
@@ -2076,6 +2131,8 @@ pub fn handle_key(app: &mut App, key: &KeyEvent) -> bool {
         copy_chord_selection(app, slot);
         return true;
     }
+    // A key ends a drag whose release was not seen: the program's answer must show.
+    app.terminal.end_drag();
     // The selection is on the grid in view; a key for another terminal leaves it.
     if sel_slot(app) == Some(slot) {
         app.terminal.selection = None;
@@ -2208,6 +2265,7 @@ pub fn paste(app: &mut App, text: &str) {
     let Some(slot) = key_slot(app) else {
         return;
     };
+    app.terminal.end_drag();
     let Some(tab) = app.terminal.tab_mut(slot) else {
         return;
     };
@@ -2384,7 +2442,7 @@ pub fn handle_mouse(app: &mut App, ev: &MouseEvent) -> bool {
             None => {
                 // The editor-area terminal that got the press is hidden: its drag ends.
                 app.terminal.captured = false;
-                app.terminal.selecting = false;
+                app.terminal.end_drag();
                 (slot, grid_area)
             }
         },
@@ -2397,14 +2455,19 @@ pub fn handle_mouse(app: &mut App, ev: &MouseEvent) -> bool {
         forward_mouse(app, held, ev, col as u16, row as u16);
         return true;
     }
+    // Anything but the left button's drag or release during a drag (a motion without a button,
+    // a press, the wheel): its release was let go where vr-ide could not see it.
+    if app.terminal.selecting && !matches!(ev.kind, MK::Drag(MB::Left) | MK::Up(MB::Left)) {
+        app.terminal.end_drag();
+    }
     if app.terminal.selecting && matches!(ev.kind, MK::Drag(MB::Left) | MK::Up(MB::Left)) {
         let cell = clamp_cell(held_area, ev.column, ev.row);
         if let Some(sel) = &mut app.terminal.selection {
             sel.head = cell;
         }
         if matches!(ev.kind, MK::Up(_)) {
-            app.terminal.selecting = false;
             copy_selection(app);
+            app.terminal.end_drag();
         }
         return true;
     }
@@ -2426,7 +2489,7 @@ pub fn handle_mouse(app: &mut App, ev: &MouseEvent) -> bool {
     // A press here leaves a selection the editor-area grid took.
     if matches!(ev.kind, MK::Down(_)) && app.terminal.sel_on.is_some() {
         app.terminal.selection = None;
-        app.terminal.selecting = false;
+        app.terminal.end_drag();
         app.terminal.sel_on = None;
     }
     if !full && ev.row == area.y {
@@ -2459,7 +2522,7 @@ pub fn handle_mouse(app: &mut App, ev: &MouseEvent) -> bool {
 fn grid_mouse(app: &mut App, ev: &MouseEvent, slot: Slot, grid_area: Rect, owner: Option<TermId>) {
     if matches!(ev.kind, MK::Down(_)) && app.terminal.sel_on != owner {
         app.terminal.selection = None;
-        app.terminal.selecting = false;
+        app.terminal.end_drag();
         app.terminal.sel_on = owner;
     }
     let mine = app.terminal.sel_on == owner;
@@ -2509,6 +2572,8 @@ fn grid_mouse(app: &mut App, ev: &MouseEvent, slot: Slot, grid_area: Rect, owner
     match ev.kind {
         MK::Down(MB::Left) => {
             let cell = (usize::from(row), usize::from(col));
+            // The grid in view holds still until the release (AC-TM1).
+            tab.frozen = true;
             app.terminal.selection = Some(Selection {
                 anchor: cell,
                 head: cell,

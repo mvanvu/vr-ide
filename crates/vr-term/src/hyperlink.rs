@@ -111,8 +111,17 @@ pub fn link_at(grid: &Grid, row: usize, col: usize) -> Option<LinkHit> {
     if runs_on || ran_in {
         return None;
     }
+    Some(LinkHit {
+        target,
+        spans: cell_spans(grid, &at[range]),
+    })
+}
+
+/// The cells of `at` (in line order) as one span per screen row; a wide character covers its
+/// spacer too.
+fn cell_spans(grid: &Grid, at: &[(usize, usize)]) -> Vec<LinkSpan> {
     let mut spans: Vec<LinkSpan> = Vec::new();
-    for &(r, c) in &at[range] {
+    for &(r, c) in at {
         let end = c + if grid.cell(r, c).is_some_and(|x| x.flags.wide) {
             2
         } else {
@@ -127,7 +136,40 @@ pub fn link_at(grid: &Grid, row: usize, col: usize) -> Option<LinkHit> {
             }),
         }
     }
-    Some(LinkHit { target, spans })
+    spans
+}
+
+/// The cells of every `http://` / `https://` URL in the text of `grid`, a line that wrapped
+/// over several rows read as one: what a terminal view underlines without a hover. One linear
+/// pass over the screen (no pattern engine), so a view takes it once per new snapshot.
+pub fn url_spans(grid: &Grid) -> Vec<LinkSpan> {
+    let wraps = |r: usize| grid.wrapped.get(r).copied().unwrap_or(false);
+    let mut out = Vec::new();
+    let mut chars = Vec::new();
+    let mut at = Vec::new();
+    for r in 0..grid.rows {
+        for c in 0..grid.cols {
+            let Some(cell) = grid.cell(r, c) else {
+                continue;
+            };
+            if cell.flags.wide_spacer {
+                continue;
+            }
+            for ch in cell.ch.chars() {
+                chars.push(ch);
+                at.push((r, c));
+            }
+        }
+        if wraps(r) && r + 1 < grid.rows {
+            continue;
+        }
+        for (range, _) in urls(&chars) {
+            out.extend(cell_spans(grid, &at[range]));
+        }
+        chars.clear();
+        at.clear();
+    }
+    out
 }
 
 /// The URLs and file references in `text`, with their ranges in characters (not bytes).
@@ -566,5 +608,38 @@ mod tests {
         assert_eq!(found[1].1, url("https://a.io/b"));
         let took = started.elapsed();
         assert!(took < std::time::Duration::from_secs(3), "{took:?}");
+    }
+
+    fn span(row: usize, start: usize, end: usize) -> LinkSpan {
+        LinkSpan { row, start, end }
+    }
+
+    /// AC-TM2: every http(s) URL on the screen, one span per row it covers; a URL wrapped over
+    /// two rows is one URL; file references and bare words are not underlined; a wide
+    /// character before a URL shifts its cells.
+    #[test]
+    fn url_spans_cover_every_url_on_the_screen_and_nothing_else() {
+        let g = grid(
+            12,
+            &[
+                "see http://a",
+                ".io/b, then ",
+                "src/x.rs:3  ",
+                "世 https://c",
+                "x https://d.",
+            ],
+            &[0],
+        );
+        assert_eq!(
+            url_spans(&g),
+            vec![
+                span(0, 4, 12),
+                span(1, 0, 5),
+                span(3, 3, 12),
+                span(4, 2, 11)
+            ]
+        );
+        assert_eq!(url_spans(&grid(8, &["no links"], &[])), vec![]);
+        assert_eq!(url_spans(&Grid::default()), vec![]);
     }
 }
