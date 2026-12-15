@@ -18,7 +18,7 @@ The **project root** is the folder the explorer shows. Search and Go to File wor
 
 ### Welcome screen
 
-With no file open you see your project, recent files, workspaces and a resource monitor.
+With no file open you see your project, recent files and a resource monitor. A terminal in the bottom panel does not hide it.
 
 ## Starting without a folder
 
