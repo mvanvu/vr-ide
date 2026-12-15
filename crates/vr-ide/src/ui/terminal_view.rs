@@ -21,27 +21,40 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App, theme: &Theme) {
     term::fit(app, grid_area);
     term::snapshot_active(app);
     let focused = term::has_keys(app);
-    let bar = tab_bar(app, area.width);
-    let buf = frame.buffer_mut();
-    render_tab_bar(buf, Rect { height: 1, ..area }, &app.terminal, &bar, theme);
-    if grid_area.height == 0 {
-        return;
+    let field = render_bar(frame.buffer_mut(), Rect { height: 1, ..area }, app, theme);
+    if grid_area.height > 0 {
+        let close = first_key(app, "file.close");
+        let cursor = render_grid(
+            frame.buffer_mut(),
+            grid_area,
+            &app.terminal,
+            &app.links,
+            &close,
+            app.lang(),
+            theme,
+        );
+        if let Some(pos) = cursor
+            && focused
+        {
+            frame.set_cursor_position(pos);
+        }
     }
-    let close = first_key(app, "file.close");
-    let cursor = render_grid(
-        buf,
-        grid_area,
-        &app.terminal,
-        &app.links,
-        &close,
-        app.lang(),
-        theme,
-    );
-    if let Some(pos) = cursor
-        && focused
-    {
+    // An open rename field has the keys: the cursor is its own.
+    if let Some(pos) = field {
         frame.set_cursor_position(pos);
     }
+}
+
+/// Draws the panel's tab bar in `row` (the panel's first row, or full screen's, AC-TM3);
+/// returns the cell of the rename field's cursor while a tab's field is open and fully drawn.
+pub(crate) fn render_bar(
+    buf: &mut Buffer,
+    row: Rect,
+    app: &App,
+    theme: &Theme,
+) -> Option<(u16, u16)> {
+    let bar = tab_bar(app, row.width);
+    render_tab_bar(buf, row, &app.terminal, &bar, theme)
 }
 
 /// The column left of a panel on the right (T19), drawn like the explorer's edge: in the focus
@@ -117,11 +130,20 @@ fn hint(app: &App) -> String {
 /// bar's left edge, in cells); `close` is the offset of its 'x' inside the label, `None` when
 /// the label is cut before it.
 pub struct BarTab {
+    /// Its place in the bar's list ([`term::bar_slots`]): a panel tab's index in the panel, as
+    /// the panel tabs come first.
     pub index: usize,
+    /// The terminal: a panel tab or, in full screen, an editor-strip terminal.
+    pub slot: term::Slot,
+    /// The tab of the terminal in view (marked in the accent, AC-TM4).
+    pub active: bool,
     pub label: String,
     pub x: u16,
     pub width: u16,
     pub close: Option<u16>,
+    /// The tab's open rename field (AC-TM6): its offset in the label and the cursor's offset
+    /// in it; `None` when no field is open here or the label is cut through it.
+    pub field: Option<(u16, u16)>,
 }
 
 /// The tab bar laid out for a width: the tabs drawn, a `+N` marker for those left out, the '+'
@@ -140,19 +162,31 @@ pub const PLUS: &str = " + ";
 pub const PLUS_WIDTH: u16 = 3;
 /// The end of each tab label: its close button and a space.
 const CLOSE: &str = "x ";
+/// The mark in front of every terminal tab's title (AC-TM4), as in the editor strip.
+pub const GLYPH: &str = ">_";
 
-/// A label never gets narrower than this while another layout is possible (" 3 …/alpha x ").
+/// A label never gets narrower than this while another layout is possible (" >_ …/alpha x ").
 const MIN_LABEL: usize = 14;
 /// A title alone never takes more than this, so one long title does not fill the bar.
 const TITLE_MAX: usize = 32;
+/// Cells of an open rename field (AC-TM6): fixed, so the tabs do not move while typing.
+pub const FIELD_WIDTH: u16 = 16;
 
-/// " 1 bash x ", " 2 htop [0] x " (exited with code 0; 'x' closes it); the title is cut keeping
-/// its end (the directory of `user@host: dir`) so the label is at most `cap` cells wide.
-fn tab_label(n: usize, title: &str, exit: &str, cap: usize) -> String {
-    let fixed = width_of(&format!(" {n} {exit} {CLOSE}"));
+/// " >_ shop x ", " >_ htop [0] x " (exited with code 0; 'x' closes it); the title is cut
+/// keeping its end (a numbered title keeps its number) so the label is at most `cap` cells wide.
+fn tab_label(title: &str, exit: &str, cap: usize) -> String {
+    let fixed = width_of(&format!(" {GLYPH} {exit} {CLOSE}"));
     let room = cap.saturating_sub(fixed).min(TITLE_MAX);
     let title = crate::ui::status_bar::shorten_left(title, room);
-    format!(" {n} {title}{exit} {CLOSE}")
+    format!(" {GLYPH} {title}{exit} {CLOSE}")
+}
+
+/// What an open rename field shows: the part of the text around the cursor, padded to
+/// [`FIELD_WIDTH`] cells, and the cursor's offset in it.
+pub fn field_view(input: &crate::ui::dialog::LineInput) -> (String, u16) {
+    let (text, cursor) = input.view(FIELD_WIDTH);
+    let pad = usize::from(FIELD_WIDTH).saturating_sub(width_of(&text));
+    (format!("{text}{}", " ".repeat(pad)), cursor)
 }
 
 /// Labels for tabs `range` within `avail` cells, all cut to one common cap (the widest that
@@ -164,7 +198,7 @@ fn fit_labels(
 ) -> Option<Vec<String>> {
     let natural = |i: usize, cap: usize| {
         let (title, exit) = &items[i];
-        tab_label(i + 1, title, exit, cap)
+        tab_label(title, exit, cap)
     };
     let widest = range
         .clone()
@@ -184,24 +218,65 @@ fn fit_labels(
     }
 }
 
+/// Editor-strip terminal `k`'s title as the strip names it: its saved connection name (never
+/// the server's title, SEC-S2-24) cut to the strip's cells with `…`, and ` (n)` from the
+/// connection's second tab on.
+fn strip_title(app: &App, k: usize) -> String {
+    use crate::ui::tabs::{TAG_WIDTH, term_ordinal, truncate};
+    let tab = &app.terminal.editor[k];
+    let name = truncate(&tab.title(), TAG_WIDTH);
+    match term_ordinal(app, k) {
+        n if n > 1 && !tab.renamed() => format!("{name} ({n})"),
+        _ => name,
+    }
+}
+
 pub fn tab_bar(app: &App, width: u16) -> TabBar {
     let panel = &app.terminal;
-    let items: Vec<(String, String)> = panel
-        .tabs
+    let slots = term::bar_slots(app);
+    // The tab whose rename field is open shows the field in place of its title (AC-TM6).
+    let mut field: Option<(usize, String, u16)> = None;
+    let items: Vec<(String, String)> = slots
         .iter()
-        .map(|t| {
-            let exit = match t.status() {
+        .enumerate()
+        .map(|(i, &slot)| {
+            // Every slot names a tab (the list was just read from the panel).
+            let Some(t) = panel.tab(slot) else {
+                return (String::new(), String::new());
+            };
+            if let Some(input) = panel.rename_field(t.id()) {
+                let (text, cursor) = field_view(input);
+                field = Some((i, text.clone(), cursor));
+                return (text, String::new());
+            }
+            let mut exit = match t.status() {
                 TermStatus::Exited(code) => format!(" [{code}]"),
                 TermStatus::ConnectionLost => app.t("remote_term.tab_lost").to_string(),
                 TermStatus::Running => String::new(),
             };
-            (t.title(), exit)
+            let title = match slot {
+                term::Slot::Panel(i) => panel.label(i),
+                term::Slot::Editor(k) => {
+                    // As the strip says it: an SSH shell that has shown nothing yet (S6-a).
+                    if t.starting() {
+                        exit.insert_str(0, app.t("ssh_conn.tab_starting"));
+                    }
+                    strip_title(app, k)
+                }
+            };
+            (title, exit)
         })
         .collect();
     let n = items.len();
     let width = usize::from(width);
-    let active = panel.active.min(n.saturating_sub(1));
-    let hint = hint(app);
+    let shown = term::bar_active(app);
+    let active = slots
+        .iter()
+        .position(|s| *s == shown)
+        .unwrap_or(0)
+        .min(n.saturating_sub(1));
+    // Full screen says its way out on its status row.
+    let hint = (!term::full_screen(app)).then(|| hint(app));
     let plus_w = usize::from(PLUS_WIDTH);
     let build = |range: std::ops::Range<usize>,
                  labels: Vec<String>,
@@ -215,12 +290,25 @@ pub fn tab_bar(app: &App, width: u16) -> TabBar {
                 // The 'x' is clickable only when the whole label is drawn.
                 let close = (label.ends_with(CLOSE) && usize::from(x + w) <= width)
                     .then(|| w - width_of(CLOSE) as u16);
+                let field = field
+                    .as_ref()
+                    .filter(|(i, ..)| *i == index && usize::from(x + w) <= width)
+                    .and_then(|(_, text, cursor)| {
+                        let head = format!(" {GLYPH} ");
+                        let whole = label
+                            .strip_prefix(head.as_str())?
+                            .starts_with(text.as_str());
+                        whole.then(|| (width_of(&head) as u16, *cursor))
+                    });
                 let t = BarTab {
                     index,
+                    slot: slots[index],
+                    active: slots[index] == shown,
                     label,
                     x,
                     width: w,
                     close,
+                    field,
                 };
                 x += w;
                 t
@@ -241,12 +329,12 @@ pub fn tab_bar(app: &App, width: u16) -> TabBar {
     let avail_with = |hint: &Option<String>| {
         width.saturating_sub(plus_w + hint.as_ref().map_or(0, |h| width_of(h) + 1))
     };
-    for hint in [Some(hint.clone()), None] {
+    for hint in [hint.clone(), None] {
         if let Some(labels) = fit_labels(&items, 0..n, avail_with(&hint)) {
             return build(0..n, labels, None, hint);
         }
     }
-    for hint in [Some(hint), None] {
+    for hint in [hint, None] {
         let avail = avail_with(&hint);
         for k in (1..n).rev() {
             let more = format!(" +{} ", n - k);
@@ -263,35 +351,35 @@ pub fn tab_bar(app: &App, width: u16) -> TabBar {
     // when it does not fit after it).
     let labels = items
         .get(active)
-        .map(|(title, exit)| {
-            vec![tab_label(
-                active + 1,
-                title,
-                exit,
-                width.saturating_sub(plus_w),
-            )]
-        })
+        .map(|(title, exit)| vec![tab_label(title, exit, width.saturating_sub(plus_w))])
         .unwrap_or_default();
     build(active..active + labels.len(), labels, None, None)
 }
 
-fn render_tab_bar(buf: &mut Buffer, row: Rect, panel: &TerminalPanel, bar: &TabBar, theme: &Theme) {
+fn render_tab_bar(
+    buf: &mut Buffer,
+    row: Rect,
+    panel: &TerminalPanel,
+    bar: &TabBar,
+    theme: &Theme,
+) -> Option<(u16, u16)> {
     buf.set_style(row, theme.tab_bar);
     let right = row.x + row.width;
     let mut x = row.x;
+    let mut cursor = None;
     for t in &bar.tabs {
         x = row.x + t.x;
         if x >= right {
             break;
         }
-        let style = if t.index == panel.active {
+        let active = t.active;
+        let style = if active {
             theme.tab_active
         } else {
             theme.tab_inactive
         };
         let exited = panel
-            .tabs
-            .get(t.index)
+            .tab(t.slot)
             .is_some_and(|t| matches!(t.status(), TermStatus::Exited(c) if c != 0));
         let style = if exited {
             style.patch(theme.tab_warning)
@@ -299,11 +387,21 @@ fn render_tab_bar(buf: &mut Buffer, row: Rect, panel: &TerminalPanel, bar: &TabB
             style
         };
         let (nx, _) = buf.set_stringn(x, row.y, &t.label, usize::from(right - x), style);
-        // The close button in the muted colour, apart from the title (" 1 tmux x ").
+        // The `>_` mark: in the accent on the active tab (AC-TM4), muted on the others.
+        let mark = if active { theme.focus.fg } else { theme.dim.fg };
+        if let Some(fg) = mark {
+            let w = (width_of(GLYPH) as u16).min(right.saturating_sub(x + 1));
+            buf.set_style(Rect::new(x + 1, row.y, w, 1), Style::default().fg(fg));
+        }
+        // The close button in the muted colour, apart from the title (" >_ tmux x ").
         if let (Some(c), Some(fg)) = (t.close, theme.dim.fg)
             && x + c < right
         {
             buf.set_style(Rect::new(x + c, row.y, 1, 1), Style::default().fg(fg));
+        }
+        if let Some((at, cur)) = t.field {
+            buf.set_style(Rect::new(x + at, row.y, FIELD_WIDTH, 1), theme.input);
+            cursor = Some((x + at + cur, row.y));
         }
         x = nx;
     }
@@ -327,6 +425,7 @@ fn render_tab_bar(buf: &mut Buffer, row: Rect, panel: &TerminalPanel, bar: &TabB
             buf.set_stringn(right - hw, row.y, hint, usize::from(hw), theme.dim);
         }
     }
+    cursor
 }
 
 /// Draws the active terminal, with the ctrl+hovered link of `links` underlined (AC-L5) in the
@@ -460,6 +559,18 @@ pub(crate) fn render_cells(
             buf[(x, y)].set_symbol(symbol).set_style(style);
         }
     }
+    // http(s) URLs are always underlined in the link colour (AC-TM2); concealed cells stay
+    // blank. The spans come with the snapshot, so a frame does no text scan.
+    let link = Style::new()
+        .fg(theme.info.fg.unwrap_or(theme.terminal_fg))
+        .add_modifier(Modifier::UNDERLINED);
+    for s in tab.urls().iter().filter(|s| s.row < h) {
+        for c in s.start..s.end.min(w).min(g.cols) {
+            if g.cell(s.row, c).is_some_and(|cell| !cell.flags.hidden) {
+                buf[(area.x + c as u16, area.y + s.row as u16)].set_style(link);
+            }
+        }
+    }
     if let Some((links, pane)) = hover {
         crate::links::underline(buf, area, links, pane, g, theme.popup);
     }
@@ -493,10 +604,14 @@ pub fn render_status(buf: &mut Buffer, area: Rect, app: &App, theme: &Theme) {
         TermStatus::Exited(code) => app.tf("terminal.view_exited", &[("code", &code)]),
         TermStatus::ConnectionLost => app.t("terminal.view_lost").to_string(),
     };
-    let ((i, n), out) = match slot {
+    let ((i, n), out, label) = match slot {
         // An SSH tab in the strip is left by a click or f1 like the editor (S6-d): no hint.
-        Some(term::Slot::Editor(k)) => ((k + 1, p.editor.len()), None),
-        _ => ((p.active + 1, p.tabs.len()), Some(leave_text(app))),
+        Some(term::Slot::Editor(k)) => ((k + 1, p.editor.len()), None, tab.title()),
+        _ => (
+            (p.active + 1, p.tabs.len()),
+            Some(leave_text(app)),
+            p.label(p.active),
+        ),
     };
     // The way out of a focused terminal outranks its size: the size gives way first.
     let rights: Vec<(String, usize)> = match out {
@@ -521,7 +636,7 @@ pub fn render_status(buf: &mut Buffer, area: Rect, app: &App, theme: &Theme) {
         .or_else(|| rights.iter().find(|(r, _)| width_of(r) <= room))
         .map(|(r, _)| r);
     let rw = right.map_or(0, |r| width_of(r));
-    let title = format!("{}{state}", tab.title());
+    let title = format!("{label}{state}");
     let left = format!(
         " {}",
         crate::ui::status_bar::shorten_left(&title, (room - rw).saturating_sub(1))

@@ -53,6 +53,8 @@ fn draw_layers(frame: &mut Frame, app: &mut App, theme: &Theme) {
     crate::commands::terminal::sync_full(app);
     if area.height >= 2 && crate::commands::terminal::full_screen(app) {
         ssh_view::render(frame, area, app, theme);
+        // A tab's right-click menu on the full-screen tab bar (AC-TM6).
+        explorer_menu::render(frame.buffer_mut(), area, app, theme);
         if app.palette.is_some() {
             palette::render(frame, area, app, theme);
         }
@@ -95,7 +97,7 @@ fn draw_layers(frame: &mut Frame, app: &mut App, theme: &Theme) {
     layout::grow_find_box(&mut layout, list_rows);
     app.layout = layout;
     explorer::render(frame.buffer_mut(), layout.explorer, app, theme);
-    tabs::render(frame.buffer_mut(), layout.tabs, app, theme);
+    let strip_field = tabs::render(frame.buffer_mut(), layout.tabs, app, theme);
     find_bar::render(frame, layout.find_bar, app, theme);
     editor_view::render(frame, layout.editor, app, theme);
     terminal_view::render(frame, layout.terminal, app, theme);
@@ -103,6 +105,10 @@ fn draw_layers(frame: &mut Frame, app: &mut App, theme: &Theme) {
     terminal_view::render_top_divider(frame.buffer_mut(), layout.terminal_top, app, theme);
     status_bar::render_notice(frame.buffer_mut(), layout.notice, app, theme);
     status_bar::render(frame.buffer_mut(), layout.status, app, theme);
+    // An open rename field on an editor-strip terminal's tab has the keys (AC-TM6).
+    if let Some(pos) = strip_field {
+        frame.set_cursor_position(pos);
+    }
     // Overlays last: they draw over the editor and set the cursor.
     explorer_menu::render(frame.buffer_mut(), area, app, theme);
     if app.palette.is_some() {

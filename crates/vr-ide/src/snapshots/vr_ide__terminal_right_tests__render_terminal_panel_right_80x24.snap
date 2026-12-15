@@ -3,7 +3,7 @@ source: crates/vr-ide/src/terminal_right_tests.rs
 expression: t.backend()
 ---
 " /home/user/DEV/shop                                                            "
-"                                               │ 1 sh x  2 htop [0] x  +        "
+"                                               │ >_ sh x  >_ htop [0] x  +      "
 "                                               │$ ls --color                    "
 "                                               │docs  src  README.md  run.sh    "
 "                                               │$ echo 'xin chào 世界'          " Hidden by multi-width symbols: [(66, " "), (68, " ")]

@@ -28,6 +28,7 @@ use super::registry::{CmdArgs, CmdResult, CommandSpec};
 use crate::app::{App, Focus, WHEEL_LINES};
 use crate::event_loop::chord_from_key;
 use crate::ssh_conn::model::{ConnId, ConnState, NoticeKind, Placement, SavedConnection, TermId};
+use crate::ui::dialog::LineInput;
 use crate::ui::dialog::{ConfirmDialog, DialogWidget};
 
 pub const COMMANDS: &[CommandSpec] = &[
@@ -129,6 +130,19 @@ pub struct TermTab {
     /// The program showed something (a non-blank cell) or ended; until then an editor-strip tab
     /// is "starting" (S6-a).
     seen_output: bool,
+    /// A selection drag on this grid holds it from the press to the release (AC-TM1): no new
+    /// snapshot is taken, so output neither drops the selection nor moves the text under it,
+    /// and the release copies what was shown. Cleared by [`TerminalPanel::end_drag`].
+    frozen: bool,
+    /// The cells of the http(s) URLs on `grid`, found when a snapshot brings new text.
+    urls: Vec<vr_term::LinkSpan>,
+    /// The name the user gave the tab (AC-TM6): its title from then on, wherever its shell goes.
+    custom: Option<String>,
+    /// The name of the shell's working folder at the last snapshot (D-UI3-6).
+    folder: Option<String>,
+    /// How many times the shell's folder was looked up (tests: no lookup without new output).
+    #[cfg(test)]
+    pub folder_reads: usize,
 }
 
 /// The next [`TermId`]; ids are never reused while the process runs.
@@ -145,7 +159,9 @@ impl TermTab {
             term: None,
             shell: PathBuf::from(title),
             scroll: 0,
+            urls: vr_term::url_spans(&grid),
             grid,
+            frozen: false,
             output: Arc::default(),
             fake_status: status,
             fake_title: title.to_string(),
@@ -155,6 +171,10 @@ impl TermTab {
             placement: Placement::Panel,
             name: String::new(),
             seen_output: true,
+            custom: None,
+            folder: None,
+            #[cfg(test)]
+            folder_reads: 0,
         }
     }
 
@@ -176,6 +196,8 @@ impl TermTab {
             shell,
             scroll: 0,
             grid: Grid::default(),
+            frozen: false,
+            urls: Vec::new(),
             output,
             fake_status: TermStatus::Running,
             fake_title: String::new(),
@@ -185,11 +207,20 @@ impl TermTab {
             placement: Placement::Panel,
             name: String::new(),
             seen_output: false,
+            custom: None,
+            folder: None,
+            #[cfg(test)]
+            folder_reads: 0,
         }
     }
 
     pub fn id(&self) -> TermId {
         self.id
+    }
+
+    /// The cells of the http(s) URLs on [`TermTab::grid`] (AC-TM2), taken once per new snapshot.
+    pub fn urls(&self) -> &[vr_term::LinkSpan] {
+        &self.urls
     }
 
     pub fn placement(&self) -> Placement {
@@ -282,13 +313,73 @@ impl TermTab {
         }
     }
 
+    /// `grid` becomes the stored screen; its URLs are looked for only when its text or shape
+    /// differs from the last one (a frame with no new output costs one comparison). True when
+    /// the screen differs in anything (text, cursor, history, scroll).
+    fn set_grid(&mut self, grid: Grid) -> bool {
+        let g = &self.grid;
+        let fresh = grid != *g;
+        if fresh
+            && ((grid.rows, grid.cols) != (g.rows, g.cols)
+                || grid.cells != g.cells
+                || grid.wrapped != g.wrapped)
+        {
+            self.urls = vr_term::url_spans(&grid);
+        }
+        self.grid = grid;
+        fresh
+    }
+
     /// Takes a fresh snapshot into [`TermTab::grid`]; this also re-arms the terminal's `Notify`.
+    /// A grid held by a selection drag ([`TermTab::frozen`]) keeps its snapshot.
     pub fn refresh(&mut self) {
+        if self.frozen {
+            return;
+        }
         if let Some(t) = &self.term {
-            self.grid = t.snapshot();
+            let fresh = self.set_grid(t.snapshot());
             self.scroll = self.grid.scroll_offset;
             self.note_output();
+            // A shell changes folder only by running something, which shows on its screen
+            // (a `cd` prints the next prompt): a frame with nothing new reads nothing.
+            if fresh {
+                self.track_folder();
+            }
         }
+    }
+
+    /// Reads the running shell's working folder on this machine (`/proc/<pid>/cwd`), so the
+    /// title follows a `cd` (D-UI3-6). A server PTY's pid is the server's: never looked up here.
+    fn track_folder(&mut self) {
+        if self.is_remote() || self.custom.is_some() || !self.running() {
+            return;
+        }
+        #[cfg(test)]
+        {
+            self.folder_reads += 1;
+        }
+        let dir = self
+            .pid()
+            // place: local (a shell on this machine: remote tabs returned above)
+            .and_then(|pid| std::fs::read_link(format!("/proc/{pid}/cwd")).ok());
+        if let Some(dir) = dir {
+            self.folder = Some(folder_name(&dir));
+        }
+    }
+
+    /// Gives the tab the name `name` (AC-TM6); `None` gives back the folder title. A named tab
+    /// does not follow its shell's folder, so clearing the name reads the folder once, then:
+    /// the title is where the shell is now, without waiting for new output.
+    pub fn rename(&mut self, name: Option<&str>) {
+        self.custom = name.map(str::to_string);
+        if self.custom.is_none() {
+            self.track_folder();
+        }
+    }
+
+    /// The user named this tab.
+    pub fn renamed(&self) -> bool {
+        self.custom.is_some()
     }
 
     /// Records that the program showed something once the stored grid has a non-blank cell,
@@ -305,7 +396,7 @@ impl TermTab {
     /// Stores `grid` as the program's latest screen, as a refresh would (rendering tests).
     #[cfg(test)]
     pub fn show_grid(&mut self, grid: Grid) {
-        self.grid = grid;
+        self.set_grid(grid);
         self.note_output();
     }
 
@@ -373,28 +464,34 @@ impl TermTab {
             .join("\n")
     }
 
-    /// The tab's label text: the program's title (OSC 0/2)
-    /// with control and direction-changing characters made visible, else the shell's name.
+    /// The tab's label text, with control and direction-changing characters made visible: the
+    /// name the user gave it, else the name of its shell's working folder (D-UI3-6: the folder
+    /// it was started in until a snapshot reads where it is now), else the shell's name. The
+    /// program's own title (OSC 0/2) is never the label.
     pub fn title(&self) -> String {
+        use crate::ui::safe_text::sanitize;
+        if let Some(name) = &self.custom {
+            return sanitize(name);
+        }
         // An editor-strip tab is named by its saved connection only, never by the remote
         // program (SEC-S2-24).
         if let Placement::Editor(_) = self.placement {
-            return crate::ui::safe_text::sanitize(&self.name);
+            return sanitize(&self.name);
+        }
+        let folder = self
+            .folder
+            .clone()
+            .or_else(|| self.cwd.as_deref().map(folder_name));
+        if let Some(folder) = folder {
+            return sanitize(&folder);
         }
         if self.term.is_none() {
             return self.fake_title.clone();
         }
-        match self.grid.title.as_deref().map(str::trim) {
-            Some(t) if !t.is_empty() => crate::ui::safe_text::sanitize(t),
-            _ => self
-                .shell
-                .file_name()
-                // A server PTY's shell is named by the server (SEC-R10).
-                .map_or_else(
-                    || "shell".to_string(),
-                    |n| crate::ui::safe_text::sanitize(&n.to_string_lossy()),
-                ),
-        }
+        self.shell
+            .file_name()
+            // A server PTY's shell is named by the server (SEC-R10).
+            .map_or_else(|| "shell".to_string(), |n| sanitize(&n.to_string_lossy()))
     }
 
     pub(crate) fn write(&self, bytes: &[u8]) -> Result<(), TermError> {
@@ -422,6 +519,14 @@ impl TermTab {
             fit_term(t, cols, rows, cell_px);
         }
     }
+}
+
+/// The last part of `dir` (`/` for the root), as a tab title shows a folder.
+fn folder_name(dir: &Path) -> String {
+    dir.file_name().map_or_else(
+        || dir.to_string_lossy().into_owned(),
+        |n| n.to_string_lossy().into_owned(),
+    )
 }
 
 /// A mouse selection in grid cells of the active terminal (row, col), as dragged.
@@ -496,6 +601,9 @@ pub struct TerminalPanel {
     quit_confirmed: bool,
     /// Set by any terminal's `Notify`.
     wake: Arc<AtomicBool>,
+    /// The terminal whose tab label is being renamed in place, with the text typed so far
+    /// (AC-TM6).
+    renaming: Option<(TermId, LineInput)>,
 }
 
 impl TerminalPanel {
@@ -529,7 +637,46 @@ impl TerminalPanel {
             tab_drag: None,
             quit_confirmed: false,
             wake: Arc::default(),
+            renaming: None,
         }
+    }
+
+    /// Panel tab `i`'s label text (D-UI3-6): its title, then ` 2`, ` 3`… when tabs opened
+    /// before it have the same folder title. A name the user gave is shown as typed.
+    pub fn label(&self, i: usize) -> String {
+        let Some(tab) = self.tabs.get(i) else {
+            return String::new();
+        };
+        let title = tab.title();
+        if tab.renamed() {
+            return title;
+        }
+        // Ids grow in open order, whatever order the tabs were dragged into.
+        let earlier = self
+            .tabs
+            .iter()
+            .filter(|t| t.id.0 < tab.id.0 && !t.renamed() && t.title() == title)
+            .count();
+        match earlier {
+            0 => title,
+            n => format!("{title} {}", n + 1),
+        }
+    }
+
+    /// The in-place rename field of terminal `id`'s tab, while it is open.
+    pub fn rename_field(&self, id: TermId) -> Option<&LineInput> {
+        self.renaming
+            .as_ref()
+            .filter(|(r, _)| *r == id)
+            .map(|(_, input)| input)
+    }
+
+    /// Where terminal `id` is: a panel tab or an editor-strip tab.
+    pub fn slot_of(&self, id: TermId) -> Option<Slot> {
+        if let Some(i) = self.tabs.iter().position(|t| t.id == id) {
+            return Some(Slot::Panel(i));
+        }
+        self.editor_index(id).map(Slot::Editor)
     }
 
     /// The selection to draw on terminal `id`: in the editor area (`editor_area`) only when that
@@ -562,6 +709,21 @@ impl TerminalPanel {
     pub fn editor_ids(&self, conn: ConnId) -> Vec<TermId> {
         let of_conn = self.editor.iter().filter(|t| t.conn() == Some(conn));
         of_conn.map(|t| t.id).collect()
+    }
+
+    /// Ends a selection drag: every grid a drag held follows its program again, at once (the
+    /// next pass looks at the output held back). Called by the release, by any sign that the
+    /// release was missed (a motion without a button, a press, a key, the window's focus loss)
+    /// and wherever the view changes under the drag.
+    pub fn end_drag(&mut self) {
+        self.selecting = false;
+        let mut held = false;
+        for tab in self.tabs.iter_mut().chain(self.editor.iter_mut()) {
+            held |= std::mem::take(&mut tab.frozen);
+        }
+        if held {
+            self.wake.store(true, Ordering::Release);
+        }
     }
 
     /// A terminal had something new since the last call.
@@ -646,6 +808,23 @@ fn view_slot(app: &App) -> Slot {
         Some(slot) => slot,
         None => Slot::Panel(app.terminal.active),
     }
+}
+
+/// The terminals the tab bar lists, in order: the panel's tabs; in full screen the editor-strip
+/// terminals after them, so every terminal tab is one click away there (AC-TM3, D-UI3-11).
+pub fn bar_slots(app: &App) -> Vec<Slot> {
+    let p = &app.terminal;
+    let panel = (0..p.tabs.len()).map(Slot::Panel);
+    if full_screen(app) {
+        panel.chain((0..p.editor.len()).map(Slot::Editor)).collect()
+    } else {
+        panel.collect()
+    }
+}
+
+/// The terminal the tab bar marks as active: the one in full screen, else the panel's active tab.
+pub fn bar_active(app: &App) -> Slot {
+    view_slot(app)
 }
 
 /// The editor-strip terminal drawn in the editor area (not full screen) when the selection and
@@ -931,7 +1110,7 @@ pub fn editor_mouse(app: &mut App, ev: &MouseEvent) -> bool {
     };
     if matches!(ev.kind, MK::Down(_)) {
         app.terminal.captured = false;
-        app.terminal.selecting = false;
+        app.terminal.end_drag();
     }
     let owner = Some(app.terminal.editor[k].id());
     grid_mouse(app, ev, Slot::Editor(k), app.layout.editor, owner);
@@ -1296,7 +1475,7 @@ pub fn set_position(app: &mut App, to: TerminalPosition) {
     p.position = to;
     // The grid changes shape: a selection or a drag of the old edge no longer applies.
     p.selection = None;
-    p.selecting = false;
+    p.end_drag();
     p.resizing = false;
     p.tab_drag = None;
     app.dirty = true;
@@ -1402,7 +1581,7 @@ fn hide(app: &mut App) {
     p.visible = false;
     p.end_full();
     p.selection = None;
-    p.selecting = false;
+    p.end_drag();
     p.captured = false;
     p.sel_on = None;
     p.resizing = false;
@@ -1561,7 +1740,7 @@ fn replace_slot(
     tab.shell = shell;
     tab.output = output;
     tab.scroll = 0;
-    tab.grid = Grid::default();
+    tab.set_grid(Grid::default());
     tab.seen_output = false;
     drop_later(old);
 }
@@ -1849,6 +2028,10 @@ pub fn refresh(app: &mut App) -> bool {
     // Editor-strip terminals: the one in the editor area is snapshot by the next frame; the
     // others are refreshed so their strip labels stay current.
     for (k, tab) in p.editor.iter_mut().enumerate() {
+        // A grid held by a drag keeps its output pending until the release.
+        if tab.frozen {
+            continue;
+        }
         if !tab.output.swap(false, Ordering::AcqRel) {
             continue;
         }
@@ -1862,6 +2045,10 @@ pub fn refresh(app: &mut App) -> bool {
         changed = true;
     }
     for (i, tab) in p.tabs.iter_mut().enumerate() {
+        // A grid held by a drag keeps its output pending until the release.
+        if tab.frozen {
+            continue;
+        }
         if !tab.output.swap(false, Ordering::AcqRel) {
             continue;
         }
@@ -1935,7 +2122,7 @@ pub fn sync_full(app: &mut App) {
 /// The grid changes shape and the tab bar comes or goes: nothing of the old view applies.
 fn reset_view(p: &mut TerminalPanel) {
     p.selection = None;
-    p.selecting = false;
+    p.end_drag();
     p.captured = false;
     p.sel_on = None;
     p.resizing = false;
@@ -1992,6 +2179,36 @@ fn leave_full(app: &mut App) {
         Some((true, Focus::Explorer)) if app.explorer.visible => app.focus = Focus::Explorer,
         _ => {}
     }
+}
+
+/// Full screen goes on with panel tab `i` (a click on the full-screen tab bar, AC-TM3); from an
+/// editor-strip terminal's full screen the panel is shown with the keys. f11 still gives back
+/// the layout of before full screen.
+fn full_to_panel(app: &mut App, i: usize) {
+    let from = app.terminal.full_from;
+    reveal(app);
+    let p = &mut app.terminal;
+    p.active = i.min(p.tabs.len().saturating_sub(1));
+    p.full = true;
+    p.full_from = from;
+    reset_view(p);
+    app.dirty = true;
+}
+
+/// Full screen goes on with editor-strip terminal `k` (a click on the full-screen tab bar,
+/// AC-TM3), which gets the keys; f11 still gives back the layout of before full screen.
+fn full_to_editor(app: &mut App, k: usize) {
+    let from = app.terminal.full_from;
+    show_editor_tab(app, k);
+    let Some(id) = app.terminal.editor.get(k).map(TermTab::id) else {
+        return;
+    };
+    let p = &mut app.terminal;
+    p.full = true;
+    p.full_from = from;
+    p.full_editor = Some(id);
+    reset_view(p);
+    app.dirty = true;
 }
 
 /// The terminal has the keys: focused, shown, no dialog or palette over it.
@@ -2076,6 +2293,8 @@ pub fn handle_key(app: &mut App, key: &KeyEvent) -> bool {
         copy_chord_selection(app, slot);
         return true;
     }
+    // A key ends a drag whose release was not seen: the program's answer must show.
+    app.terminal.end_drag();
     // The selection is on the grid in view; a key for another terminal leaves it.
     if sel_slot(app) == Some(slot) {
         app.terminal.selection = None;
@@ -2208,6 +2427,7 @@ pub fn paste(app: &mut App, text: &str) {
     let Some(slot) = key_slot(app) else {
         return;
     };
+    app.terminal.end_drag();
     let Some(tab) = app.terminal.tab_mut(slot) else {
         return;
     };
@@ -2359,16 +2579,16 @@ pub fn handle_mouse(app: &mut App, ev: &MouseEvent) -> bool {
             _ => {}
         }
     }
-    // A full-screen tab has no tab bar row: the grid starts at the top.
+    // The tab bar is the first row: the panel's, and in full screen the one of every terminal
+    // tab (AC-TM3); the grid is under it.
     let full = full_screen(app);
-    let bar = u16::from(!full);
     // The grid under the mouse: the full-screen terminal, else the panel's active tab.
     let slot = view_slot(app);
     let grid_area = Rect::new(
         area.x,
-        area.y + bar,
+        area.y + 1,
         area.width,
-        area.height.saturating_sub(bar),
+        area.height.saturating_sub(1),
     );
     // A press the program got owns the mouse until its release, wherever that happens: drags
     // and the release reach the program clamped to its grid, as in any terminal emulator. A
@@ -2384,7 +2604,7 @@ pub fn handle_mouse(app: &mut App, ev: &MouseEvent) -> bool {
             None => {
                 // The editor-area terminal that got the press is hidden: its drag ends.
                 app.terminal.captured = false;
-                app.terminal.selecting = false;
+                app.terminal.end_drag();
                 (slot, grid_area)
             }
         },
@@ -2397,14 +2617,19 @@ pub fn handle_mouse(app: &mut App, ev: &MouseEvent) -> bool {
         forward_mouse(app, held, ev, col as u16, row as u16);
         return true;
     }
+    // Anything but the left button's drag or release during a drag (a motion without a button,
+    // a press, the wheel): its release was let go where vr-ide could not see it.
+    if app.terminal.selecting && !matches!(ev.kind, MK::Drag(MB::Left) | MK::Up(MB::Left)) {
+        app.terminal.end_drag();
+    }
     if app.terminal.selecting && matches!(ev.kind, MK::Drag(MB::Left) | MK::Up(MB::Left)) {
         let cell = clamp_cell(held_area, ev.column, ev.row);
         if let Some(sel) = &mut app.terminal.selection {
             sel.head = cell;
         }
         if matches!(ev.kind, MK::Up(_)) {
-            app.terminal.selecting = false;
             copy_selection(app);
+            app.terminal.end_drag();
         }
         return true;
     }
@@ -2426,25 +2651,50 @@ pub fn handle_mouse(app: &mut App, ev: &MouseEvent) -> bool {
     // A press here leaves a selection the editor-area grid took.
     if matches!(ev.kind, MK::Down(_)) && app.terminal.sel_on.is_some() {
         app.terminal.selection = None;
-        app.terminal.selecting = false;
+        app.terminal.end_drag();
         app.terminal.sel_on = None;
     }
-    if !full && ev.row == area.y {
-        if ev.kind == MK::Down(MB::Left) {
-            match bar_hit(app, ev.column - area.x) {
+    if ev.row == area.y {
+        match ev.kind {
+            MK::Down(MB::Left) => match bar_hit(app, ev.column - area.x) {
+                // An editor-strip terminal's full screen goes on with the new panel shell.
+                Some(BarHit::New) if full_is_editor(app) => {
+                    if add_tab(app) {
+                        let i = app.terminal.active;
+                        full_to_panel(app, i);
+                    }
+                }
                 Some(BarHit::New) => new_terminal(app),
-                Some(BarHit::Close(i)) => close_tab_asking(app, i),
-                Some(BarHit::Tab(i)) => {
+                Some(BarHit::Close(Slot::Panel(i))) => close_tab_asking(app, i),
+                Some(BarHit::Close(Slot::Editor(k))) => close_editor_asking(app, k),
+                Some(BarHit::Tab(Slot::Editor(k))) => full_to_editor(app, k),
+                Some(BarHit::Tab(Slot::Panel(i))) => {
+                    if full_is_editor(app) {
+                        full_to_panel(app, i);
+                    }
                     app.terminal.active = i;
                     app.terminal.selection = None;
                     app.terminal.captured = false;
                     app.terminal.tab_drag = Some(i);
                     app.focus = Focus::Terminal;
                 }
-                // At the bottom the tab bar is the top edge; on the right the separator is.
-                None if app.layout.terminal_sep.width == 0 => app.terminal.resizing = true,
+                // At the bottom the tab bar is the top edge; on the right the separator is. Full
+                // screen has no panel edge to drag.
+                None if !full && app.layout.terminal_sep.width == 0 => {
+                    app.terminal.resizing = true;
+                }
                 None => {}
+            },
+            // The tab's menu: Rename and Close (AC-TM6).
+            MK::Down(MB::Right) => {
+                if let Some(BarHit::Tab(slot) | BarHit::Close(slot)) =
+                    bar_hit(app, ev.column - area.x)
+                    && let Some(id) = app.terminal.tab(slot).map(TermTab::id)
+                {
+                    super::explorer_menu::open_terminal(app, id, ev.column, ev.row);
+                }
             }
+            _ => {}
         }
         return true;
     }
@@ -2459,7 +2709,7 @@ pub fn handle_mouse(app: &mut App, ev: &MouseEvent) -> bool {
 fn grid_mouse(app: &mut App, ev: &MouseEvent, slot: Slot, grid_area: Rect, owner: Option<TermId>) {
     if matches!(ev.kind, MK::Down(_)) && app.terminal.sel_on != owner {
         app.terminal.selection = None;
-        app.terminal.selecting = false;
+        app.terminal.end_drag();
         app.terminal.sel_on = owner;
     }
     let mine = app.terminal.sel_on == owner;
@@ -2509,6 +2759,8 @@ fn grid_mouse(app: &mut App, ev: &MouseEvent, slot: Slot, grid_area: Rect, owner
     match ev.kind {
         MK::Down(MB::Left) => {
             let cell = (usize::from(row), usize::from(col));
+            // The grid in view holds still until the release (AC-TM1).
+            tab.frozen = true;
             app.terminal.selection = Some(Selection {
                 anchor: cell,
                 head: cell,
@@ -2578,18 +2830,20 @@ pub(crate) fn clamp_cell(grid: Rect, column: u16, row: u16) -> (usize, usize) {
     (usize::from(r), usize::from(c))
 }
 
-/// What a click on the tab bar hits.
+/// What a click on the tab bar hits: a panel tab or, in full screen, an editor-strip terminal's
+/// tab, by its [`Slot`] (never by its place in the bar).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BarHit {
     /// The '+' after the tabs: a new terminal.
     New,
-    /// The 'x' of terminal `i`'s tab.
-    Close(usize),
-    /// The rest of terminal `i`'s tab.
-    Tab(usize),
+    /// The 'x' of the terminal's tab.
+    Close(Slot),
+    /// The rest of the terminal's tab.
+    Tab(Slot),
 }
 
-/// What column `x` of the tab bar holds, as the bar is drawn at the panel's width.
+/// What column `x` of the tab bar holds, as the bar is drawn at the panel's (or full
+/// screen's) width.
 fn bar_hit(app: &App, x: u16) -> Option<BarHit> {
     let bar = crate::ui::terminal_view::tab_bar(app, app.layout.terminal.width);
     if bar
@@ -2602,8 +2856,8 @@ fn bar_hit(app: &App, x: u16) -> Option<BarHit> {
         .iter()
         .find(|t| x >= t.x && x < t.x + t.width)
         .map(|t| match t.close {
-            Some(c) if x == t.x + c => BarHit::Close(t.index),
-            _ => BarHit::Tab(t.index),
+            Some(c) if x == t.x + c => BarHit::Close(t.slot),
+            _ => BarHit::Tab(t.slot),
         })
 }
 
@@ -2612,7 +2866,7 @@ fn bar_hit(app: &App, x: u16) -> Option<BarHit> {
 /// wide label dragged over a narrow one does not swap back on the next cell. Past the last drawn
 /// tab (the `+N` marker, the '+', the empty bar) it moves after that tab, or one place further
 /// when it already is that tab, which carries it past tabs hidden behind `+N`. Mirrored on the
-/// left: on the first drawn tab's leading cells (its space and number) or left of the panel, it
+/// left: on the first drawn tab's leading cells (its space and `>`) or left of the panel, it
 /// moves one place toward the front, past tabs hidden before it (only a bar that draws the
 /// active tab alone has hidden tabs before its first drawn one).
 fn drag_tab_to(app: &mut App, column: u16) {
@@ -2625,7 +2879,9 @@ fn drag_tab_to(app: &mut App, column: u16) {
         return;
     }
     let area = app.layout.terminal;
-    let bar = crate::ui::terminal_view::tab_bar(app, area.width);
+    let mut bar = crate::ui::terminal_view::tab_bar(app, area.width);
+    // Panel tabs move among panel tabs only; editor-strip tabs after them (full screen) stay.
+    bar.tabs.retain(|t| matches!(t.slot, Slot::Panel(_)));
     let (Some(me), Some(last)) = (bar.tabs.iter().find(|t| t.index == cur), bar.tabs.last()) else {
         return;
     };
@@ -2658,6 +2914,108 @@ fn drag_tab_to(app: &mut App, column: u16) {
     p.active = to;
     p.tab_drag = Some(to);
     app.dirty = true;
+}
+
+// ---- tab rename (AC-TM6) ---------------------------------------------------------------------
+
+/// The label terminal `id`'s tab shows now: a panel tab's numbered label, an editor-strip tab's
+/// title.
+fn shown_label(app: &App, id: TermId) -> Option<String> {
+    match app.terminal.slot_of(id)? {
+        Slot::Panel(i) => Some(app.terminal.label(i)),
+        Slot::Editor(k) => Some(app.terminal.editor[k].title()),
+    }
+}
+
+/// Opens the in-place rename field on terminal `id`'s tab, holding the label it shows.
+pub fn start_rename(app: &mut App, id: TermId) {
+    let Some(label) = shown_label(app, id) else {
+        return;
+    };
+    app.terminal.renaming = Some((id, LineInput::new(&label)));
+    app.dirty = true;
+}
+
+/// Closes the rename field; `save` gives the tab the typed name. An empty name gives back the
+/// folder title; the label left as it was changes nothing.
+fn finish_rename(app: &mut App, save: bool) {
+    let Some((id, input)) = app.terminal.renaming.take() else {
+        return;
+    };
+    app.dirty = true;
+    let shown = shown_label(app, id);
+    let Some(slot) = app.terminal.slot_of(id) else {
+        return;
+    };
+    let text = input.text().trim();
+    if !save || shown.as_deref() == Some(text) {
+        return;
+    }
+    if let Some(tab) = app.terminal.tab_mut(slot) {
+        tab.rename((!text.is_empty()).then_some(text));
+    }
+}
+
+/// Keys while a tab's rename field is open (before any other owner of the keys): Enter saves,
+/// Esc cancels, the editing keys edit. Any other key closes the field unsaved and goes on as
+/// usual (false), as with the right-click menu.
+pub fn rename_key(app: &mut App, key: &KeyEvent) -> bool {
+    // A tab that went away while its field was open took the field with it.
+    if let Some((id, _)) = &app.terminal.renaming
+        && app.terminal.slot_of(*id).is_none()
+    {
+        app.terminal.renaming = None;
+    }
+    let Some((_, input)) = &mut app.terminal.renaming else {
+        return false;
+    };
+    let plain = !key
+        .modifiers
+        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+    let used = match key.code {
+        K::Enter if plain => {
+            // A held Enter never saves.
+            if key.kind != crossterm::event::KeyEventKind::Repeat {
+                finish_rename(app, true);
+            }
+            true
+        }
+        K::Esc if plain => {
+            finish_rename(app, false);
+            true
+        }
+        _ => input.handle_key(key),
+    };
+    if !used {
+        app.terminal.renaming = None;
+    }
+    app.dirty = true;
+    used
+}
+
+/// A paste while the rename field is open goes into it (line breaks become spaces).
+pub fn rename_paste(app: &mut App, text: &str) -> bool {
+    let Some((_, input)) = &mut app.terminal.renaming else {
+        return false;
+    };
+    input.insert_str(text);
+    app.dirty = true;
+    true
+}
+
+/// A mouse press anywhere while the rename field is open saves the typed name first; the press
+/// then does what it does.
+pub fn rename_press(app: &mut App, ev: &MouseEvent) {
+    if matches!(ev.kind, MK::Down(_)) && app.terminal.renaming.is_some() {
+        finish_rename(app, true);
+    }
+}
+
+/// The tab menu's Close (AC-TM6): as the tab's 'x', asking first while a program runs.
+pub fn close_asking(app: &mut App, id: TermId) {
+    if let Some(slot) = app.terminal.slot_of(id) {
+        ask_close(app, slot);
+    }
 }
 
 /// Dragging the edge: at the bottom the panel reaches from the mouse row to its bottom; on the

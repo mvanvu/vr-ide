@@ -2,8 +2,8 @@
 source: crates/vr-ide/src/terminal_full_tests.rs
 expression: t.backend()
 ---
+" >_ web-prod [đang khởi động] x  +                                              "
 "Đang khởi động shell trên web-prod…                                             "
-"                                                                                "
 "                                                                                "
 "                                                                                "
 "                                                                                "

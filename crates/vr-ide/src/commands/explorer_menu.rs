@@ -10,7 +10,7 @@ use ratatui::text::Span;
 use super::explorer_ssh::{SshRequest, SshRowKind};
 use super::registry::CmdArgs;
 use crate::app::App;
-use crate::ssh_conn::model::{ConnId, SshAction};
+use crate::ssh_conn::model::{ConnId, SshAction, TermId};
 
 /// Label and command of each item, in menu order.
 const ITEMS: [(&str, &str); 6] = [
@@ -49,6 +49,15 @@ pub enum MenuAction {
     Ssh(SshAction, ConnId),
     /// Add Connection: a request for the add form.
     AddConnection,
+    /// An action of a terminal tab's menu (AC-TM6).
+    Terminal(TermAction, TermId),
+}
+
+/// The items of a terminal tab's right-click menu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TermAction {
+    Rename,
+    Close,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -108,6 +117,14 @@ impl Menu {
         let inside =
             column > a.x && column + 1 < a.x + a.width && row > a.y && row + 1 < a.y + a.height;
         inside.then(|| usize::from(row - a.y - 1))
+    }
+
+    /// A terminal tab's menu: it belongs to the tab bars, not to the explorer, so it stays
+    /// open whatever has the focus and whether the explorer is shown.
+    pub fn is_terminal(&self) -> bool {
+        self.items
+            .iter()
+            .any(|i| matches!(i.action, MenuAction::Terminal(..)))
     }
 
     fn contains(&self, column: u16, row: u16) -> bool {
@@ -265,6 +282,8 @@ fn choose(app: &mut App, i: usize) {
         MenuAction::Ws(a) => super::explorer_ws::run(app, a),
         MenuAction::Ssh(a, id) => app.explorer.ssh_requests.push(SshRequest::Do(a, id)),
         MenuAction::AddConnection => app.explorer.ssh_requests.push(SshRequest::Add),
+        MenuAction::Terminal(TermAction::Rename, id) => super::terminal::start_rename(app, id),
+        MenuAction::Terminal(TermAction::Close, id) => super::terminal::close_asking(app, id),
     }
     app.dirty = true;
 }
@@ -341,6 +360,22 @@ pub fn handle_mouse(app: &mut App, ev: &MouseEvent) -> bool {
         _ => {}
     }
     true
+}
+
+/// The menu of terminal `id`'s tab, in the panel's tab bar or the editor strip (AC-TM6):
+/// Rename, then Close.
+pub fn open_terminal(app: &mut App, id: TermId, column: u16, row: u16) {
+    let item = |label: &'static str, a: TermAction| Item {
+        label,
+        action: MenuAction::Terminal(a, id),
+        key: String::new(),
+        enabled: true,
+    };
+    let items = vec![
+        item(app.t("terminal.menu_rename"), TermAction::Rename),
+        item(app.t("terminal.menu_close"), TermAction::Close),
+    ];
+    show(app, items, column, row);
 }
 
 /// The menu of the SSH header and the add row: Add Connection… (dimmed while the store file

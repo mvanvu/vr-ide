@@ -9,7 +9,7 @@ mod snapshot;
 mod terminal;
 mod types;
 
-pub use hyperlink::{LinkHit, LinkSpan, LinkTarget, MAX_LINK_LEN, find_links, link_at};
+pub use hyperlink::{LinkHit, LinkSpan, LinkTarget, MAX_LINK_LEN, find_links, link_at, url_spans};
 pub use input::{
     KeyCode, KeyEvent, Modifiers, MouseButton, MouseEvent, MouseKind, encode_key, encode_mouse,
     encode_paste,

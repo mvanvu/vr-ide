@@ -1645,12 +1645,17 @@ impl App {
             return;
         }
         // The explorer's right-click menu takes the keys it uses (T23).
-        if self.explorer.menu.is_some() {
-            if self.focus != Focus::Explorer || !self.explorer.visible {
+        if let Some(menu) = &self.explorer.menu {
+            // A terminal tab's menu (AC-TM6) is not the explorer's: it keeps the keys anywhere.
+            if !menu.is_terminal() && (self.focus != Focus::Explorer || !self.explorer.visible) {
                 self.explorer.menu = None;
             } else if commands::explorer_menu::handle_key(self, &key) {
                 return;
             }
+        }
+        // A terminal tab's rename field takes the keys it uses (AC-TM6).
+        if commands::terminal::rename_key(self, &key) {
+            return;
         }
         let palette_esc = key.code == KeyCode::Esc;
         if self.focus == Focus::Palette && commands::palette::handle_key(self, &key) {
@@ -1763,6 +1768,9 @@ impl App {
             p.handle_paste(text);
             return;
         }
+        if commands::terminal::rename_paste(self, text) {
+            return;
+        }
         match self.focus {
             Focus::Palette => commands::palette::paste(self, text),
             Focus::FindBar => commands::find::paste(self, text),
@@ -1837,6 +1845,8 @@ impl App {
             self.answer_folder_picker(outcome);
             return;
         }
+        // A press anywhere saves an open tab rename (AC-TM6), then does what it does.
+        commands::terminal::rename_press(self, &ev);
         // An open explorer menu sees every mouse event first (T23).
         if commands::explorer_menu::handle_mouse(self, &ev) {
             return;
@@ -1884,6 +1894,17 @@ impl App {
             return;
         }
         match ev.kind {
+            // An editor-strip terminal's tab menu: Rename and Close (AC-TM6).
+            MouseEventKind::Down(MouseButton::Right) if inside(l.tabs) => {
+                use crate::ui::tabs::Part;
+                let part = crate::ui::tabs::hit_part(self, ev.column - l.tabs.x, l.tabs.width);
+                if let Some(Part::Close(i) | Part::Label(i)) = part
+                    && let Some(k) = commands::terminal::strip_terminal(self, i)
+                {
+                    let id = self.terminal.editor[k].id();
+                    commands::explorer_menu::open_terminal(self, id, ev.column, ev.row);
+                }
+            }
             MouseEventKind::Down(MouseButton::Left) => {
                 if inside(l.tabs) {
                     use crate::ui::tabs::Part;

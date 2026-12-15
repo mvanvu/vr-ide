@@ -10,7 +10,7 @@ use crate::app::App;
 use crate::theme::Theme;
 
 pub fn render(buf: &mut Buffer, screen: Rect, app: &mut App, theme: &Theme) {
-    if !app.explorer.visible {
+    if !app.explorer.visible && !app.explorer.menu.as_ref().is_some_and(|m| m.is_terminal()) {
         app.explorer.menu = None;
     }
     let Some(menu) = &mut app.explorer.menu else {

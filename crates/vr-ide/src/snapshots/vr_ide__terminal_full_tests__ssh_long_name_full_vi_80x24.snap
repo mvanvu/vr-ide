@@ -2,10 +2,10 @@
 source: crates/vr-ide/src/terminal_full_tests.rs
 expression: t.backend()
 ---
+" >_ customer-portal… x  >_ customer-portal… (2) x  +                            "
 "deploy@app-01:/srv/project-a$ ls                                                "
 "app  docker-compose.yml  logs                                                   "
 "deploy@app-01:/srv/project-a$                                                   "
-"                                                                                "
 "                                                                                "
 "                                                                                "
 "                                                                                "

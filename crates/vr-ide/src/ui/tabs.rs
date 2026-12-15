@@ -159,13 +159,27 @@ fn term_label<'a>(app: &'a App, k: usize, active: bool, theme: &Theme) -> Vec<Sp
     } else {
         theme.tab_inactive
     };
-    let mut spans = vec![
-        Span::styled(" ", base),
-        Span::styled(">_", base.patch(theme.dim)),
-        Span::styled(format!(" {}", truncate(&tab.title(), TAG_WIDTH)), base),
-    ];
+    // The mark in the accent on the shown terminal (AC-TM4), muted on the others.
+    let mark = match (active, theme.focus.fg) {
+        (true, Some(fg)) => base.fg(fg),
+        _ => base.patch(theme.dim),
+    };
+    let mut spans = vec![Span::styled(" ", base), Span::styled(">_", mark)];
+    // An open rename field takes the name's place (AC-TM6).
+    if let Some(input) = app.terminal.rename_field(tab.id()) {
+        let (text, _) = super::terminal_view::field_view(input);
+        spans.push(Span::styled(" ", base));
+        spans.push(Span::styled(text, theme.input));
+        spans.extend(close_spans(active, base, theme));
+        return spans;
+    }
+    spans.push(Span::styled(
+        format!(" {}", truncate(&tab.title(), TAG_WIDTH)),
+        base,
+    ));
     let ordinal = term_ordinal(app, k);
-    if ordinal > 1 {
+    // A name the user gave is shown as typed.
+    if ordinal > 1 && !tab.renamed() {
         spans.push(Span::styled(format!(" ({ordinal})"), base));
     }
     if tab.starting() {
@@ -177,10 +191,17 @@ fn term_label<'a>(app: &'a App, k: usize, active: bool, theme: &Theme) -> Vec<Sp
             base.patch(theme.tab_warning),
         ));
     }
-    spans.push(Span::styled(" ", base));
-    spans.push(Span::styled(CLOSE, close_style(active, base, theme)));
-    spans.push(Span::styled(" ", base));
+    spans.extend(close_spans(active, base, theme));
     spans
+}
+
+/// The end of a terminal tab's label: ` x `.
+fn close_spans<'a>(active: bool, base: Style, theme: &Theme) -> [Span<'a>; 3] {
+    [
+        Span::styled(" ", base),
+        Span::styled(CLOSE, close_style(active, base, theme)),
+        Span::styled(" ", base),
+    ]
 }
 
 /// Number of strip entries: the documents, then the editor-strip terminals.
@@ -280,9 +301,11 @@ pub fn hit_part(app: &App, x: u16, width: u16) -> Option<Part> {
     })
 }
 
-pub fn render(buf: &mut Buffer, area: Rect, app: &App, theme: &Theme) {
+/// Draws the strip; returns the cell of the cursor of an editor-strip terminal's open rename
+/// field (AC-TM6) when its tab is drawn whole.
+pub fn render(buf: &mut Buffer, area: Rect, app: &App, theme: &Theme) -> Option<(u16, u16)> {
     if area.height == 0 {
-        return;
+        return None;
     }
     buf.set_style(area, theme.tab_bar);
     if entries(app) == 0 {
@@ -291,10 +314,19 @@ pub fn render(buf: &mut Buffer, area: Rect, app: &App, theme: &Theme) {
         let ws = crate::place_jobs::workspace_of(app, app.active_place()).unwrap_or(&app.workspace);
         let root = format!(" {}", ws.label());
         buf.set_stringn(area.x, area.y, root, usize::from(area.width), theme.dim);
-        return;
+        return None;
     }
     let tags = place_tags(app);
+    let mut cursor = None;
     for (i, x, w) in positions(app, area.width) {
+        // ` >_ ` comes before the field.
+        if let Some(k) = terminal::strip_terminal(app, i)
+            && let Some(input) = app.terminal.rename_field(app.terminal.editor[k].id())
+            && w == label_width(app, i, None)
+        {
+            let (_, at) = super::terminal_view::field_view(input);
+            cursor = Some((area.x + x + 4 + at, area.y));
+        }
         let mut cx = area.x + x;
         let end = cx + w;
         for span in label(app, i, tag_of(&tags, i), theme) {
@@ -306,4 +338,5 @@ pub fn render(buf: &mut Buffer, area: Rect, app: &App, theme: &Theme) {
             cx = nx;
         }
     }
+    cursor
 }

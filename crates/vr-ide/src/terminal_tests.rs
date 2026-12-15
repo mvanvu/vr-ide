@@ -510,7 +510,7 @@ fn shift_pageup_scrolls_back_and_a_key_returns_to_the_bottom() {
 
 /// Starts a shell loop in the active terminal that copies whatever the test writes into a FIFO
 /// to the screen, so the test controls the program's output byte for byte. Returns the FIFO.
-fn fifo_program(app: &mut App, dir: &Path, history: usize) -> PathBuf {
+pub(crate) fn fifo_program(app: &mut App, dir: &Path, history: usize) -> PathBuf {
     let fifo = dir.join("out.fifo");
     let made = std::process::Command::new("mkfifo")
         .arg(&fifo)
@@ -533,7 +533,7 @@ fn fifo_program(app: &mut App, dir: &Path, history: usize) -> PathBuf {
 
 /// Writes `bytes` as the program's output and waits until the emulator has pushed at least
 /// `pushed` more lines into the history.
-fn emit(app: &App, fifo: &Path, bytes: &[u8], pushed: usize) {
+pub(crate) fn emit(app: &App, fifo: &Path, bytes: &[u8], pushed: usize) {
     use std::io::Write;
     let before = tab(app).grid_now().scrollback_len;
     let mut f = std::fs::OpenOptions::new().write(true).open(fifo).unwrap();
@@ -784,7 +784,7 @@ fn selection_is_dropped_at_the_cap_even_when_a_hover_saw_the_slide_first() {
 /// hung up, no question); f8 / shift+f8 step; ctrl+f12 and ctrl+f4 do nothing any more.
 #[test]
 fn plus_and_x_open_and_close_terminals_and_f8_steps() {
-    let (_d, mut app, _) = term_app();
+    let (d, mut app, _) = term_app();
     app.keyboard_enhanced = true;
     draw(&mut app, 80, 24);
     for gone in ["ctrl+f12", "ctrl+f4"] {
@@ -795,7 +795,11 @@ fn plus_and_x_open_and_close_terminals_and_f8_steps() {
     ctrl_backtick(&mut app);
     assert_eq!(app.terminal.tabs.len(), 1);
     let bar = panel_bar(&mut app);
-    assert!(bar.contains(" 1 sh x ") && bar.contains(" + "), "{bar}");
+    let folder = d.path().file_name().unwrap().to_string_lossy().into_owned();
+    assert!(
+        bar.contains(&format!(" >_ {folder} x ")) && bar.contains(" + "),
+        "{bar}"
+    );
     // '+' from the editor too: a second terminal, active, with the keys.
     leave(&mut app);
     click_plus(&mut app);
@@ -806,8 +810,11 @@ fn plus_and_x_open_and_close_terminals_and_f8_steps() {
     assert_eq!(app.terminal.tabs.len(), 3);
     assert_eq!(app.terminal.active, 2);
     let bar = panel_bar(&mut app);
+    // D-UI3-6: three shells in one folder read `<folder>`, `<folder> 2`, `<folder> 3`.
     assert!(
-        bar.contains("1 sh") && bar.contains("2 sh") && bar.contains("3 sh"),
+        bar.contains(&format!(" >_ {folder} x "))
+            && bar.contains(&format!(" >_ {folder} 2 x "))
+            && bar.contains(&format!(" >_ {folder} 3 x ")),
         "{bar}"
     );
     app.run_command("terminal.prev", CmdArgs::None);
@@ -990,22 +997,27 @@ fn inactive_tab_titles_are_fresh_when_the_panel_is_shown_again() {
     draw(&mut app, 80, 24);
     ctrl_backtick(&mut app);
     wait_text(&app, "$");
-    // Tab 1 sets its title a moment later, while tab 2 is active and the panel is hidden.
-    typ(&mut app, "sleep 0.3; printf '\\033]2;late-title\\007'\n");
+    // Tab 1 changes its folder a moment later, while tab 2 is active and the panel is hidden
+    // (its title is that folder's name, D-UI3-6).
+    typ(
+        &mut app,
+        "sleep 0.3; mkdir late-dir; cd late-dir; echo moved\n",
+    );
     crate::commands::terminal::new_terminal(&mut app);
     leave(&mut app);
     hide_panel(&mut app);
     assert!(!app.terminal.visible);
+    let pid = app.terminal.tabs[0].pid().expect("a shell");
     let deadline = Instant::now() + WAIT;
-    while app.terminal.tabs[0].grid_now().title.as_deref() != Some("late-title") {
-        assert!(Instant::now() < deadline, "title never set");
+    while !std::fs::read_link(format!("/proc/{pid}/cwd")).is_ok_and(|d| d.ends_with("late-dir")) {
+        assert!(Instant::now() < deadline, "folder never changed");
         std::thread::sleep(Duration::from_millis(10));
     }
     // The loop saw the wake while hidden (no snapshot then).
     crate::commands::terminal::refresh(&mut app);
     ctrl_backtick(&mut app);
     let bar = panel_bar(&mut app);
-    assert!(bar.contains("1 late-title"), "{bar}");
+    assert!(bar.contains(" >_ late-dir x "), "{bar}");
 }
 
 #[test]
@@ -1390,7 +1402,7 @@ fn long_titles_keep_the_active_tab_the_hint_and_the_status_in_view() {
     app.terminal.active = 3;
     let t = draw(&mut app, 40, 12);
     let bar = row_text(&t, app.layout.terminal.y);
-    assert!(bar.contains(" 4 ") && bar.contains("delta"), "{bar}");
+    assert!(bar.contains(" >_ ") && bar.contains("delta"), "{bar}");
     assert!(bar.contains("+"), "no marker for hidden tabs: {bar}");
     let status = row_text(&t, 11);
     assert!(status.contains("4/4"), "{status}");
@@ -2148,9 +2160,10 @@ fn an_editor_strip_terminal_is_skipped_by_every_panel_walk() {
     open_ssh(&mut app, "web-prod", TermStatus::Running);
     assert_eq!(app.terminal.editor.len(), 2);
     assert_eq!(app.terminal.tabs.len(), 1);
-    // Panel bar.
+    // The bar of full screen (an SSH tab is in it now) lists every terminal tab (AC-TM3); the
+    // panel's bar is checked below, out of full screen.
     let bar = crate::ui::terminal_view::tab_bar(&app, 80);
-    assert_eq!(bar.tabs.len(), 1);
+    assert_eq!(bar.tabs.len(), 3);
     // Quit count.
     assert_eq!(app.terminal.running(), 1);
     assert_eq!(term::running_message(&app), quit_before);
@@ -2164,6 +2177,9 @@ fn an_editor_strip_terminal_is_skipped_by_every_panel_walk() {
     f11(&mut app);
     app.terminal.visible = true;
     app.focus = Focus::Terminal;
+    // Panel bar: the panel tab only.
+    let bar = crate::ui::terminal_view::tab_bar(&app, 80);
+    assert_eq!(bar.tabs.len(), 1);
     let shown = app.editor_term;
     app.run_command("terminal.next", CmdArgs::None);
     assert_eq!(app.terminal.active, 0);
@@ -2780,7 +2796,7 @@ fn a_starting_ssh_tab_says_so_in_its_label_and_grid() {
     app.terminal.editor[k].set_starting();
     let t = draw(&mut app, 80, 24);
     assert!(
-        row_text(&t, 0).starts_with("Starting the shell on web-prod… "),
+        row_text(&t, 1).starts_with("Starting the shell on web-prod… "),
         "{}",
         frame_text(&t)
     );
@@ -2824,7 +2840,7 @@ fn vi_ssh_texts_fit_80x24() {
     );
     assert!(row.trim_end().ends_with("f11 thoát"), "{row:?}");
     assert!(
-        row_text(&t, 0).starts_with("Đang khởi động shell trên web-prod… "),
+        row_text(&t, 1).starts_with("Đang khởi động shell trên web-prod… "),
         "{}",
         frame_text(&t)
     );
@@ -2841,7 +2857,10 @@ fn vi_ssh_texts_fit_80x24() {
     app.terminal.editor[k].set_starting();
     let want = format!("Đang khởi động shell trên {}…", &long[..15]);
     let t = draw(&mut app, 80, 24);
-    assert_eq!(row_text(&t, 0).trim_end(), want, "{}", frame_text(&t));
+    // Row 0 is the full-screen tab bar (AC-TM3): every tab fits, a cut name keeps its number.
+    let bar = row_text(&t, 0);
+    assert!(bar.contains("… (2) [đang khởi động] x  + "), "{bar}");
+    assert_eq!(row_text(&t, 1).trim_end(), want, "{}", frame_text(&t));
     f11(&mut app);
     let t = draw(&mut app, 80, 24);
     let e = app.layout.editor;
@@ -2851,4 +2870,182 @@ fn vi_ssh_texts_fit_80x24() {
         .take(usize::from(e.width))
         .collect();
     assert_eq!(line.trim_end(), want, "{}", frame_text(&t));
+}
+
+// ---- AC-TM1: drag selection while output arrives, AC-TM2: URLs ---------------------------------
+
+/// The panel's grid after a draw, with a program at the bottom (no scrollback view) that
+/// prints whatever is written to the returned fifo; `history` lines are on screen first.
+fn bottom_fifo_app(app: &mut App, dir: &Path) -> PathBuf {
+    app.keyboard_enhanced = true;
+    draw(app, 80, 24);
+    ctrl_backtick(app);
+    draw(app, 80, 24);
+    let fifo = fifo_program(app, dir, 30);
+    crate::commands::terminal::refresh(app);
+    draw(app, 80, 24);
+    assert_eq!(tab(app).scroll, 0);
+    fifo
+}
+
+/// One turn of the loop after `lines` more lines of output: the wake pass, then a frame.
+fn output_turn(app: &mut App, fifo: &Path, lines: usize) -> Terminal<TestBackend> {
+    let text: String = (0..lines).map(|i| format!("more {i}\n")).collect();
+    emit(app, fifo, text.as_bytes(), lines);
+    crate::commands::terminal::refresh(app);
+    draw(app, 80, 24)
+}
+
+fn shifted(kind: fn(MouseButton) -> MouseEventKind, column: u16, row: u16) -> MouseEvent {
+    MouseEvent {
+        modifiers: KeyModifiers::SHIFT,
+        ..left(kind, column, row)
+    }
+}
+
+/// AC-TM1 (user report: a drag never selected): output arriving while the button is held
+/// dropped the selection, and the rest of the drag selected nothing. The grid in view now
+/// holds still from the press to the release, the selection stays drawn on it through new
+/// output, and the release copies exactly what was shown (no trailing blanks). Afterwards the
+/// grid follows the program again.
+#[test]
+fn a_drag_selection_holds_while_output_streams_and_copies_what_it_showed() {
+    let (d, mut app, mut clip) = term_app();
+    let fifo = bottom_fifo_app(&mut app, d.path());
+    let (x, y) = (app.layout.terminal.x, app.layout.terminal.y + 1);
+    app.handle_mouse(left(MouseEventKind::Down, x, y + 1));
+    let held = tab(&app).grid.clone();
+    output_turn(&mut app, &fifo, 3);
+    app.handle_mouse(left(MouseEventKind::Drag, x + 3, y + 2));
+    output_turn(&mut app, &fifo, 3);
+    app.handle_mouse(left(MouseEventKind::Drag, x + 1, y + 3));
+    let t = output_turn(&mut app, &fifo, 3);
+    assert!(
+        app.terminal.selection.is_some(),
+        "kept while the button is held"
+    );
+    assert!(
+        tab(&app).grid == held,
+        "the grid holds still while dragging"
+    );
+    let bg = |x: u16, y: u16| t.backend().buffer()[(x, y)].bg;
+    assert_ne!(
+        bg(x + 1, y + 2),
+        bg(x + 30, y + 5),
+        "the selection is drawn"
+    );
+    app.handle_mouse(left(MouseEventKind::Up, x + 1, y + 3));
+    let want = term::selected_text(
+        &held,
+        term::Selection {
+            anchor: (1, 0),
+            head: (3, 1),
+        },
+    );
+    assert!(want.lines().count() == 3 && want.contains('\n'), "{want:?}");
+    assert!(want.lines().all(|l| l == l.trim_end()), "{want:?}");
+    assert_eq!(clip.contents().as_deref(), Some(want.as_str()));
+
+    // Released: the grid follows the program again (the output held back shows at once).
+    crate::commands::terminal::refresh(&mut app);
+    draw(&mut app, 80, 24);
+    assert!(tab(&app).grid != held, "follows again");
+    assert!(app.terminal.selection.is_none(), "the text moved under it");
+
+    // A click still only focuses: nothing copied, nothing held.
+    clip.set("kept").unwrap();
+    app.handle_mouse(left(MouseEventKind::Down, x + 2, y + 2));
+    app.handle_mouse(left(MouseEventKind::Up, x + 2, y + 2));
+    assert_eq!(clip.contents().as_deref(), Some("kept"));
+    let before = tab(&app).grid.clone();
+    output_turn(&mut app, &fifo, 2);
+    assert!(tab(&app).grid != before, "a click holds nothing");
+    term::shutdown(&mut app);
+}
+
+/// AC-TM1: in a program that took the mouse, shift+drag selects (the program gets nothing)
+/// and holds through the program's output as a plain drag does.
+#[test]
+fn shift_drag_selects_in_a_mouse_program_while_it_streams() {
+    let (d, mut app, clip) = term_app();
+    let fifo = bottom_fifo_app(&mut app, d.path());
+    emit(&app, &fifo, b"\x1b[?1000h\x1b[?1006hready\n", 1);
+    crate::commands::terminal::refresh(&mut app);
+    draw(&mut app, 80, 24);
+    assert!(tab(&app).grid.modes.mouse_reporting);
+    let (x, y) = (app.layout.terminal.x, app.layout.terminal.y + 1);
+    app.handle_mouse(shifted(MouseEventKind::Down, x, y));
+    let held = tab(&app).grid.clone();
+    output_turn(&mut app, &fifo, 2);
+    app.handle_mouse(shifted(MouseEventKind::Drag, x + 4, y + 1));
+    output_turn(&mut app, &fifo, 2);
+    app.handle_mouse(shifted(MouseEventKind::Up, x + 4, y + 1));
+    let want = term::selected_text(
+        &held,
+        term::Selection {
+            anchor: (0, 0),
+            head: (1, 4),
+        },
+    );
+    assert!(!want.is_empty());
+    assert_eq!(clip.contents().as_deref(), Some(want.as_str()));
+    term::shutdown(&mut app);
+}
+
+/// AC-TM1 failure case: a release vr-ide never saw (let go over another window) must not
+/// leave the grid held: the next motion without a button, or a press, ends the drag.
+#[test]
+fn a_drag_whose_release_was_never_seen_lets_the_grid_follow_again() {
+    let (d, mut app, clip) = term_app();
+    let fifo = bottom_fifo_app(&mut app, d.path());
+    let (x, y) = (app.layout.terminal.x, app.layout.terminal.y + 1);
+    app.handle_mouse(left(MouseEventKind::Down, x, y));
+    app.handle_mouse(left(MouseEventKind::Drag, x + 3, y + 1));
+    let held = tab(&app).grid.clone();
+    output_turn(&mut app, &fifo, 2);
+    assert!(tab(&app).grid == held, "held while dragging");
+    app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Moved,
+        column: x + 5,
+        row: y + 2,
+        modifiers: KeyModifiers::NONE,
+    });
+    output_turn(&mut app, &fifo, 2);
+    assert!(tab(&app).grid != held, "no longer held");
+    assert_eq!(clip.contents(), None, "a lost release copies nothing");
+    term::shutdown(&mut app);
+}
+
+/// AC-TM2: http(s) URLs on the screen are underlined in the link colour (`theme.info`)
+/// without ctrl or a hover; other text is not. The spans are taken once per new snapshot.
+#[test]
+fn urls_are_always_underlined_in_the_link_colour() {
+    use ratatui::style::Modifier;
+    let (_d, mut app, _) = term_app();
+    let mut grid = fake_grid(80, 9);
+    for (i, ch) in "see https://example.com/a.".chars().enumerate() {
+        grid.cells[6 * 80 + i].ch = ch.to_string();
+    }
+    let mut t = fake_tab("sh", TermStatus::Running);
+    t.show_grid(grid.clone());
+    assert_eq!(t.urls(), vr_term::url_spans(&grid).as_slice());
+    app.terminal.tabs.push(t);
+    app.terminal.visible = true;
+    let frame = draw(&mut app, 80, 24);
+    let theme = crate::theme::Theme::default();
+    let (x, y) = (app.layout.terminal.x, app.layout.terminal.y + 1 + 6);
+    let buf = frame.backend().buffer();
+    for c in 4..25 {
+        let cell = &buf[(x + c, y)];
+        assert!(cell.modifier.contains(Modifier::UNDERLINED), "col {c}");
+        assert_eq!(Some(cell.fg), theme.info.fg, "col {c}");
+    }
+    for c in [0, 3, 25, 26] {
+        assert!(
+            !buf[(x + c, y)].modifier.contains(Modifier::UNDERLINED),
+            "col {c}"
+        );
+    }
+    let docs = &buf[(x, y - 5)];
+    assert!(!docs.modifier.contains(Modifier::UNDERLINED));
 }

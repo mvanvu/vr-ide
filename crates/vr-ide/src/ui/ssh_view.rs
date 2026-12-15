@@ -1,8 +1,11 @@
-//! A terminal tab in full screen: any tab on f11 (Track F, AC-F1). The tab's grid covers the whole window, drawn by the terminal panel's own
-//! grid renderer (so it has the panel's colours), and vr-ide draws one status row below it:
-//! the tab's title, or for an SSH tab its saved connection and that connection's state.
+//! A terminal tab in full screen: any tab on f11 (Track F, AC-F1). The first row is the tab bar
+//! of every terminal tab, the panel's and the editor strip's (AC-TM3, D-UI3-11). The tab's grid
+//! covers the rest of the window, drawn by the terminal panel's own grid renderer (so it has the
+//! panel's colours), and vr-ide draws one status row below it: the tab's title, or for an SSH
+//! tab its saved connection and that connection's state.
 //!
-//! The PTY is sized to the window minus that row, so nothing the program prints can reach it.
+//! The PTY is sized to the window minus those two rows, so nothing the program prints can reach
+//! them.
 
 use ratatui::Frame;
 use ratatui::buffer::Buffer;
@@ -34,9 +37,19 @@ pub fn layout(area: Rect) -> AppLayout {
 pub fn render(frame: &mut Frame, area: Rect, app: &mut App, theme: &Theme) {
     let layout = layout(area);
     app.layout = layout;
-    let grid = layout.terminal;
     // The panel's active tab, or the editor-strip terminal full screen was chosen for.
     let slot = term::focus_slot(app);
+    // The tab bar of every terminal tab above the grid (AC-TM3): each panel tab and each
+    // editor-strip terminal stays one click away, whichever of them is in full screen.
+    let mut grid = layout.terminal;
+    let bar = (grid.height > 1).then(|| {
+        grid.y += 1;
+        grid.height -= 1;
+        Rect {
+            height: 1,
+            ..layout.terminal
+        }
+    });
     if grid.width > 0 && grid.height > 0 {
         match slot {
             Some(s @ term::Slot::Editor(_)) => {
@@ -79,6 +92,13 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App, theme: &Theme) {
             frame.set_cursor_position(pos);
         }
     }
+    // Drawn after the snapshot, so the labels show the folders it read.
+    if let Some(bar) = bar
+        && let Some(pos) = terminal_view::render_bar(frame.buffer_mut(), bar, app, theme)
+    {
+        // An open rename field has the keys: the cursor is its own.
+        frame.set_cursor_position(pos);
+    }
     render_status(frame.buffer_mut(), layout.status, app, theme);
 }
 
@@ -97,7 +117,11 @@ fn render_status(buf: &mut Buffer, area: Rect, app: &App, theme: &Theme) {
     buf.set_stringn(area.x, area.y, badge, width, theme.mode_term);
     let used = Span::raw(badge).width().min(width);
     let room = width - used;
-    let target = tab.map(|t| t.title()).unwrap_or_default();
+    let target = match term::focus_slot(app) {
+        // A panel tab as its tab bar names it (a numbered folder title, D-UI3-6).
+        Some(term::Slot::Panel(i)) => app.terminal.label(i),
+        _ => tab.map(|t| t.title()).unwrap_or_default(),
+    };
     // The way out outranks a long title: the title is cut first.
     let hint = format!(
         " {} ",

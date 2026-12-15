@@ -9,7 +9,7 @@ expression: t.backend()
 "                                        "
 "                                        "
 "────────────────────────────────────────"
-" 1 sh x  2 htop [3] x  +    ctrl+` hide "
+" >_ sh x  >_ htop [3] x  +  ctrl+` hide "
 "$ ls --color                            "
 "docs  src  README.md  run.sh            "
 " exited 3 · Enter restart · ctrl+w close"

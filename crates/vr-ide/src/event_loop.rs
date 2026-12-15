@@ -309,6 +309,8 @@ fn handle_event(app: &mut App, event: Event) {
         }
         Event::Mouse(m) => app.handle_mouse(m),
         Event::Resize(..) => app.on_resize(),
+        // A button let go over another window never reports its release: a drag ends here.
+        Event::FocusLost => app.terminal.end_drag(),
         _ => {}
     }
 }
