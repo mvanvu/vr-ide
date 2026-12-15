@@ -28,6 +28,7 @@ const DIFF_REMOVED: Surface = (0x3b2225, 52);
 const TEXT: u32 = 0xd0d4da;
 const DIM: u32 = 0x9aa1ab;
 const GUTTER: u32 = 0x6f7681;
+const METER_TRACK: u32 = 0x3a3f47;
 const NOTE: u32 = 0xaab1bb;
 const ACCENT: u32 = 0x5a9be6;
 const OK: u32 = 0x6fae73;
@@ -122,6 +123,7 @@ pub(super) fn build(depth: ColorDepth) -> Theme {
         error: Style::default().fg(error).add_modifier(bold),
         dim: Style::default().fg(dim),
         ok: Style::default().fg(ok),
+        meter_track: Style::default().fg(depth.color(METER_TRACK)),
         popup: Style::default().bg(raised).fg(fg),
         popup_border: Style::default().fg(accent),
         input: Style::default().bg(input).fg(fg),

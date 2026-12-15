@@ -20,7 +20,7 @@ more = "+{n} more"
 folders = "{n} folders"
 files_one = "{n} file"
 files_other = "{n} files"
-free = "{size} free"
+free = "free {size}"
 monitor_linux_only = "monitor: Linux only"
 
 [status]

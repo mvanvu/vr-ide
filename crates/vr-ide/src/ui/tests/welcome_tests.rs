@@ -4,6 +4,8 @@
 
 use std::path::{Path, PathBuf};
 
+use ratatui::style::Color;
+
 use super::*;
 use crate::monitor::{DiskUsage, MemInfo, Monitor, Reading};
 
@@ -169,47 +171,165 @@ fn the_welcome_is_one_centred_pane_at_every_size() {
     }
 }
 
-/// AC-W3: one row per metric, labels, bars and values in the same columns, a blank row above.
+/// The five monitor rows under SYSTEM; the row above SYSTEM is blank.
+fn monitor_block(rows: &[String]) -> Vec<&String> {
+    let sys = rows.iter().position(|r| r.contains("SYSTEM")).unwrap();
+    assert!(rows[sys - 1].trim().is_empty(), "no blank row above");
+    rows[sys + 1..sys + 6].iter().collect()
+}
+
+fn is_meter_glyph(c: char) -> bool {
+    matches!(c, '━' | '╸' | '─')
+}
+
+/// AC-W3 (option 2): one aligned row per metric, fixed label column, value right-aligned, then a
+/// 12-cell thin meter; no block bars; a blank row above.
 #[test]
 fn monitor_rows_are_aligned_and_separated() {
     let mut app = welcome_app();
     for (w, h) in SIZES {
         let rows = lines(&mut app, w, h);
-        let sys = rows.iter().position(|r| r.contains("SYSTEM")).unwrap();
-        assert!(
-            rows[sys - 1].trim().is_empty(),
-            "{w}x{h}: no blank row above"
-        );
-        let block: Vec<&String> = rows[sys + 1..sys + 6].iter().collect();
-        let labels = ["CPU", "RAM", "Swap", "Disk", "Up"];
-        for (row, label) in block.iter().zip(labels) {
+        let block = monitor_block(&rows);
+        for (row, label) in block.iter().zip(["CPU", "RAM", "Swap", "Disk", "Up"]) {
             assert_eq!(
                 col_of(row, label),
                 col_of(block[0], "CPU"),
                 "{w}x{h} {label}"
             );
         }
-        // Bars start in one column and are equally wide.
-        let bar_start = |r: &str| r.chars().position(|c| c == '█' || c == '░').unwrap();
-        let bar_end = |r: &str| {
-            let v: Vec<char> = r.chars().collect();
-            v.iter().rposition(|c| *c == '█' || *c == '░').unwrap()
-        };
-        for r in &block[..4] {
-            assert_eq!(bar_start(r), bar_start(block[0]), "{w}x{h}: {r}");
-            assert_eq!(bar_end(r), bar_end(block[0]), "{w}x{h}: {r}");
+        let screen = rows.join("\n");
+        assert!(!screen.contains('█') && !screen.contains('░'), "{screen}");
+        // Values end in one column; a meter of exactly 12 cells follows after two spaces.
+        let mut ends = Vec::new();
+        for r in &block {
+            let cells: Vec<char> = r.chars().collect();
+            match cells.iter().position(|c| is_meter_glyph(*c)) {
+                Some(m) => {
+                    assert_eq!(&cells[m - 2..m], &[' ', ' '], "{w}x{h}: {r}");
+                    assert!(cells[m..m + 12].iter().all(|c| is_meter_glyph(*c)), "{r}");
+                    assert!(cells[m + 12..].iter().all(|c| *c == ' '), "{r}");
+                    ends.push(m - 2);
+                }
+                None => ends.push(r.trim_end().chars().count()),
+            }
         }
-        // Values end in one column, one space group after the bar, never touching it.
-        let ends: Vec<usize> = block.iter().map(|r| r.trim_end().chars().count()).collect();
         assert!(ends.iter().all(|e| *e == ends[0]), "{w}x{h}: {ends:?}");
-        for r in &block[..4] {
-            let after: String = r.chars().skip(bar_end(r) + 1).collect();
-            assert!(after.starts_with("  "), "{w}x{h}: bar touches value: {r}");
+        assert!(!block[4].contains(is_meter_glyph), "{}", block[4]);
+        assert!(block[0].contains("37%  ━━━━╸───────"), "{}", block[0]);
+        assert!(
+            block[1].contains("9.4 / 15.5 GiB  ━━━━━━━╸────"),
+            "{}",
+            block[1]
+        );
+        assert!(
+            block[2].contains("0.3 /  2.0 GiB  ━━──────────"),
+            "{}",
+            block[2]
+        );
+        assert!(
+            block[3].contains("free 345.8 GiB  ━━━─────────"),
+            "{}",
+            block[3]
+        );
+        assert!(block[4].trim_end().ends_with("3d 4h"), "{}", block[4]);
+    }
+}
+
+/// The block is 34 cells wide (label, value, meter) at the pane's left edge, not stretched to the
+/// project line's right edge.
+#[test]
+fn the_monitor_block_is_compact_and_left_aligned() {
+    let mut app = welcome_app();
+    for (w, h) in SIZES {
+        let rows = lines(&mut app, w, h);
+        let sys = rows.iter().position(|r| r.contains("SYSTEM")).unwrap();
+        let left = col_of(&rows[sys], "SYSTEM");
+        for r in monitor_block(&rows) {
+            assert!(r.trim_end().chars().count() <= left + 34, "{w}x{h}: {r}");
         }
-        assert!(block[0].contains("37%"), "{}", block[0]);
-        assert!(block[1].contains("9.4/15.5 GiB"), "{}", block[1]);
-        assert!(block[3].contains("345.8 GiB free"), "{}", block[3]);
-        assert!(block[4].contains("3d 4h"), "{}", block[4]);
+    }
+}
+
+/// Colour of the first cell of the row starting with `label` that shows one of `glyphs`.
+fn glyph_colour(app: &mut App, (w, h): (u16, u16), label: &str, glyphs: &str) -> Color {
+    let t = draw(app, w, h);
+    let buf = t.backend().buffer();
+    for y in 0..buf.area.height {
+        let row: Vec<&str> = (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect();
+        if row.concat().trim_start().starts_with(label) {
+            let x = row
+                .iter()
+                .position(|s| s.chars().next().is_some_and(|c| glyphs.contains(c)))
+                .unwrap();
+            return buf[(x as u16, y)].fg;
+        }
+    }
+    panic!("no {label} row");
+}
+
+/// The meter fill is grey below 70 %, amber from 70 %, red from 90 %; the number follows the same
+/// levels (text colour below 70 %); the track has its own token.
+#[test]
+fn meter_colours_use_the_three_levels() {
+    let mut app = welcome_app();
+    let theme = Theme::default();
+    for (cpu, fill, num) in [
+        (37.0, theme.dim, theme.text),
+        (69.0, theme.dim, theme.text),
+        (70.0, theme.warning, theme.warning),
+        (89.0, theme.warning, theme.warning),
+        (90.0, theme.error, theme.error),
+    ] {
+        let mut r = reading();
+        r.cpu = Some(cpu);
+        app.monitor = Monitor::fixed(r, &history(0), &history(5));
+        let got = glyph_colour(&mut app, (120, 40), "CPU", "━╸");
+        assert_eq!(got, fill.fg.unwrap(), "{cpu} fill");
+        let got = glyph_colour(&mut app, (120, 40), "CPU", "0123456789");
+        assert_eq!(got, num.fg.unwrap(), "{cpu} number");
+    }
+    assert_ne!(theme.meter_track.fg, theme.dim.fg);
+    let track = glyph_colour(&mut app, (120, 40), "CPU", "─");
+    assert_eq!(track, theme.meter_track.fg.unwrap());
+    // The disk number warns on low free space, not on high use.
+    with_disk(&mut app, Some(disk(100.0, 2.0)));
+    let got = glyph_colour(&mut app, (120, 40), "Disk", "2");
+    assert_eq!(got, theme.error.fg.unwrap());
+    // The disk meter fill follows the same level as the number: 80 % used is still healthy,
+    // 90 % used (10 % free) warns, 98 % used errors; the length shows the used share.
+    for (free, want) in [(20.0, theme.dim), (10.0, theme.warning), (2.0, theme.error)] {
+        with_disk(&mut app, Some(disk(100.0, free)));
+        let got = glyph_colour(&mut app, (120, 40), "Disk", "━╸");
+        assert_eq!(got, want.fg.unwrap(), "free {free}");
+    }
+}
+
+/// A pane too narrow for label, value and a 12-cell meter keeps the rows and drops the meters;
+/// 50x20 keeps them and nothing runs past the pane.
+#[test]
+fn a_narrow_pane_drops_the_meters_and_keeps_the_rows() {
+    let mut app = welcome_app();
+    let narrow = lines(&mut app, 34, 30);
+    let want = [
+        "37%",
+        "9.4 / 15.5 GiB",
+        "0.3 /  2.0 GiB",
+        "free 345.8 GiB",
+        "3d 4h",
+    ];
+    for (row, want) in monitor_block(&narrow).iter().zip(want) {
+        assert!(row.contains(want), "34x30: {row}");
+        assert!(!row.contains(is_meter_glyph), "34x30: {row}");
+    }
+    let rows = lines(&mut app, 50, 20);
+    for r in &monitor_block(&rows)[..4] {
+        assert!(r.contains('━') || r.contains('─'), "50x20: {r}");
+    }
+    for r in &rows[1..19] {
+        assert!(
+            r.chars().count() <= 50 && r.chars().skip(49).all(|c| c == ' '),
+            "{r}"
+        );
     }
 }
 
@@ -222,32 +342,6 @@ fn no_swap_row_without_swap() {
     let screen = lines(&mut app, 80, 24).join("\n");
     assert!(!screen.contains("Swap"), "{screen}");
     assert!(screen.contains("Disk") && screen.contains("Up"), "{screen}");
-}
-
-#[test]
-fn meter_colours_use_the_three_levels() {
-    let mut app = welcome_app();
-    let theme = Theme::default();
-    let bar_colour = |app: &mut App, label: &str| {
-        let t = draw(app, 120, 40);
-        let buf = t.backend().buffer();
-        for y in 0..buf.area.height {
-            let row: String = (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect();
-            if row.trim_start().starts_with(label) {
-                let x = row.chars().position(|c| c == '█').unwrap() as u16;
-                return buf[(x, y)].fg;
-            }
-        }
-        panic!("no {label} row");
-    };
-    for (cpu, want) in [(37.0, theme.ok), (75.0, theme.warning), (95.0, theme.error)] {
-        let mut r = reading();
-        r.cpu = Some(cpu);
-        app.monitor = Monitor::fixed(r, &history(0), &history(5));
-        assert_eq!(bar_colour(&mut app, "CPU"), want.fg.unwrap(), "{cpu}");
-    }
-    with_disk(&mut app, Some(disk(100.0, 2.0)));
-    assert_eq!(bar_colour(&mut app, "Disk"), theme.error.fg.unwrap());
 }
 
 #[test]
@@ -390,36 +484,13 @@ fn a_section_that_does_not_fit_has_no_empty_header() {
     }
 }
 
-/// The monitor block is as wide as the project line: both end at the pane's right edge, and the
-/// Up row's value is in the same column as the others.
-#[test]
-fn the_monitor_block_ends_where_the_project_line_ends() {
-    let mut app = welcome_app();
-    for (w, h) in SIZES {
-        let rows = lines(&mut app, w, h);
-        let end = |needle: &str| {
-            let r = rows
-                .iter()
-                .find(|r| r.contains(needle))
-                .unwrap_or_else(|| panic!("{needle}"));
-            r.trim_end().chars().count()
-        };
-        let edge = end("1,284 files");
-        for label in ["CPU", "RAM", "Swap", "Disk", "Up"] {
-            assert_eq!(end(label), edge, "{w}x{h} {label}\n{}", rows.join("\n"));
-        }
-        let up = rows.iter().find(|r| r.contains(" Up ")).unwrap();
-        assert!(!up.contains('█') && !up.contains('░'), "{up}");
-    }
-}
-
 /// A disk of one TiB or more is shown in TiB.
 #[test]
 fn a_terabyte_disk_is_shown_in_tib() {
     let mut app = welcome_app();
     with_disk(&mut app, Some(disk(2048.0, 1536.0)));
     let screen = lines(&mut app, 120, 40).join("\n");
-    assert!(screen.contains("1.5 TiB free"), "{screen}");
+    assert!(screen.contains("free 1.5 TiB"), "{screen}");
 }
 
 /// One indexed file reads "1 file", not "1 files".
@@ -515,12 +586,15 @@ fn welcome_keeps_a_local_disk_with_an_ssh_place_active() {
 }
 
 /// Renders the welcome at the three sizes and 40x12 to `$WELCOME_RENDER_DIR` as ANSI truecolor text
-/// (`cat` shows it); run by hand with `--ignored`.
+/// (`cat` shows it); run by hand with `--ignored`; `WELCOME_RENDER_LANG=vi` renders Vietnamese.
 #[test]
 #[ignore]
 fn render_ans_files() {
     let dir = std::env::var("WELCOME_RENDER_DIR").expect("WELCOME_RENDER_DIR");
     let mut app = welcome_app();
+    if std::env::var("WELCOME_RENDER_LANG").as_deref() == Ok("vi") {
+        app.settings.language = vr_config::UiLanguage::Vi;
+    }
     for (w, h) in SIZES.into_iter().chain([(40, 12)]) {
         let t = draw(&mut app, w, h);
         let buf = t.backend().buffer();

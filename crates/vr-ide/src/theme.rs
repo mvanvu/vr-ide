@@ -32,6 +32,9 @@ pub struct Theme {
     /// Healthy level of a meter (the welcome screen's resource monitor); `warning` and `error`
     /// are the next two.
     pub ok: Style,
+    /// Unfilled part of a meter (the welcome monitor): decoration only, the number beside it carries
+    /// the reading.
+    pub meter_track: Style,
     /// Dialogs and the palette.
     pub popup: Style,
     pub popup_border: Style,
@@ -359,6 +362,7 @@ mod tests {
             t.warning,
             t.error,
             t.dim,
+            t.meter_track,
             t.popup,
             t.popup_border,
             t.input,

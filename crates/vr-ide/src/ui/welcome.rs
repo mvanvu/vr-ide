@@ -21,8 +21,10 @@ const MAX_WIDTH: u16 = 72;
 const TWO_COLUMNS_FROM: u16 = 56;
 /// Recent files listed at most.
 const RECENT_MAX: usize = 5;
-/// Monitor label column: the longest label plus one space.
-const LABEL_W: u16 = 5;
+/// Monitor label column: the longest label plus two spaces.
+const LABEL_W: u16 = 6;
+/// Cells of a monitor meter.
+const METER_W: u16 = 12;
 const WARN_AT: f32 = 70.0;
 const CRIT_AT: f32 = 90.0;
 
@@ -69,6 +71,7 @@ struct Palette {
     ok: Style,
     warn: Style,
     crit: Style,
+    track: Style,
     button: Style,
 }
 
@@ -90,27 +93,28 @@ impl Palette {
             ok: fg_only(t.ok),
             warn: fg_only(t.warning),
             crit: fg_only(t.error),
+            track: fg_only(t.meter_track),
             button: t.button_selected.add_modifier(bold),
         }
     }
 
-    /// Colour of a meter: normal below 70 %, warning to 89 %, error from 90 %.
-    fn level(&self, pct: f32) -> Style {
+    /// Colour of a number: the text colour below 70 %, warning to 89 %, error from 90 %.
+    fn number(&self, pct: f32) -> Style {
+        self.level(pct, self.text)
+    }
+
+    /// Colour of a meter fill: dim below 70 %, warning to 89 %, error from 90 %.
+    fn fill(&self, pct: f32) -> Style {
+        self.level(pct, self.dim)
+    }
+
+    fn level(&self, pct: f32, normal: Style) -> Style {
         if pct >= CRIT_AT {
             self.crit
         } else if pct >= WARN_AT {
             self.warn
         } else {
-            self.ok
-        }
-    }
-
-    /// Colour of the disk row: it warns on low free space, not on high use.
-    fn disk(&self, d: &DiskUsage) -> Style {
-        match d.level() {
-            DiskLevel::Ok => self.ok,
-            DiskLevel::Warning => self.warn,
-            DiskLevel::Error => self.crit,
+            normal
         }
     }
 }
@@ -167,13 +171,6 @@ fn clip_left(s: &str, w: u16) -> String {
 
 fn gib(kib: u64) -> f64 {
     kib as f64 / (1024.0 * 1024.0)
-}
-
-fn mem_text(used: Option<u64>, total: Option<u64>) -> String {
-    match (used, total) {
-        (Some(u), Some(t)) => format!("{:.1}/{:.1} GiB", gib(u), gib(t)),
-        _ => "—".to_string(),
-    }
 }
 
 fn mem_pct(used: Option<u64>, total: Option<u64>) -> Option<f32> {
@@ -433,66 +430,120 @@ fn recent_rows(
     hits
 }
 
-/// One monitor row: label, bar (when `pct` is given; the track stays for a meter without a
-/// reading), value right-aligned in a column of `val_w`.
+/// One monitor row: label, value in coloured pieces (the number in its level colour, units dim),
+/// and a meter when `pct` is the share to show (`None` for a row without a meter).
 struct Meter {
     label: &'static str,
-    pct: Option<f32>,
-    bar: bool,
-    value: String,
-    style: Style,
+    meter: Option<Option<f32>>,
+    /// Fill colour when it is not the one of the used share (the disk follows its free space).
+    fill: Option<Style>,
+    value: Vec<(String, Style)>,
+}
+
+fn value_width(value: &[(String, Style)]) -> u16 {
+    value.iter().map(|(s, _)| text_width(s)).sum()
+}
+
+/// `used / total GiB` pieces, both numbers padded to the given widths so rows line up.
+fn mem_value(
+    used: Option<u64>,
+    total: Option<u64>,
+    widths: (usize, usize),
+    number: Style,
+    p: &Palette,
+) -> Vec<(String, Style)> {
+    match (used, total) {
+        (Some(u), Some(t)) => vec![
+            (format!("{:>1$.1}", gib(u), widths.0), number),
+            (format!(" / {:>1$.1} GiB", gib(t), widths.1), p.dim),
+        ],
+        _ => vec![("—".to_string(), p.dim)],
+    }
+}
+
+/// `free 12.3 GiB`: the number in the level colour of the free space, the rest dim.
+fn disk_value(lang: Lang, d: Option<&DiskUsage>, p: &Palette) -> Vec<(String, Style)> {
+    let Some(d) = d else {
+        return vec![("—".to_string(), p.dim)];
+    };
+    let tib = d.total >= 1 << 40;
+    let number = size_text(d.free, tib);
+    let text = free_text(lang, Some(d));
+    let style = match d.level() {
+        DiskLevel::Ok => p.text,
+        DiskLevel::Warning => p.warn,
+        DiskLevel::Error => p.crit,
+    };
+    match text.find(&number) {
+        Some(i) => vec![
+            (text[..i].to_string(), p.dim),
+            (number.clone(), style),
+            (text[i + number.len()..].to_string(), p.dim),
+        ],
+        None => vec![(text, p.dim)],
+    }
 }
 
 fn meters(app: &App, p: &Palette) -> Vec<Meter> {
     let r = &app.monitor.reading;
-    let level = |v: Option<f32>| v.map_or(p.dim, |v| p.level(v));
+    let (ru, rt) = (r.mem.used(), r.mem.total);
+    let has_swap = r.mem.swap_total.is_some_and(|t| t > 0);
+    let (su, st) = (r.mem.swap_used(), r.mem.swap_total);
+    // RAM and Swap pad their numbers to the same widths so the slash and unit line up.
+    let digits = |v: Option<u64>| v.map_or(0, |v| format!("{:.1}", gib(v)).len());
+    let widths = if has_swap {
+        (digits(ru).max(digits(su)), digits(rt).max(digits(st)))
+    } else {
+        (digits(ru), digits(rt))
+    };
     let mut rows = vec![
         Meter {
             label: "CPU",
-            pct: r.cpu,
-            bar: true,
-            value: r
-                .cpu
-                .map_or("—".into(), |v| format!("{}%", v.round() as u32)),
-            style: level(r.cpu),
+            meter: Some(r.cpu),
+            fill: None,
+            value: match r.cpu {
+                Some(v) => vec![
+                    (format!("{}", v.round() as u32), p.number(v)),
+                    ("%".to_string(), p.dim),
+                ],
+                None => vec![("—".to_string(), p.dim)],
+            },
         },
         {
-            let (u, t) = (r.mem.used(), r.mem.total);
-            let pct = mem_pct(u, t);
+            let pct = mem_pct(ru, rt);
             Meter {
                 label: "RAM",
-                pct,
-                bar: true,
-                value: mem_text(u, t),
-                style: level(pct),
+                meter: Some(pct),
+                fill: None,
+                value: mem_value(ru, rt, widths, pct.map_or(p.dim, |v| p.number(v)), p),
             }
         },
     ];
-    if r.mem.swap_total.is_some_and(|t| t > 0) {
-        let (u, t) = (r.mem.swap_used(), r.mem.swap_total);
-        let pct = mem_pct(u, t);
+    if has_swap {
+        let pct = mem_pct(su, st);
         rows.push(Meter {
             label: "Swap",
-            pct,
-            bar: true,
-            value: mem_text(u, t),
-            style: level(pct),
+            meter: Some(pct),
+            fill: None,
+            value: mem_value(su, st, widths, pct.map_or(p.dim, |v| p.number(v)), p),
         });
     }
     let d = r.disk.as_ref();
     rows.push(Meter {
         label: "Disk",
-        pct: d.and_then(|d| d.used_pct()),
-        bar: true,
-        value: free_text(app.lang(), d),
-        style: d.map_or(p.dim, |d| p.disk(d)),
+        meter: Some(d.and_then(|d| d.used_pct())),
+        fill: Some(d.map_or(p.dim, |d| match d.level() {
+            DiskLevel::Ok => p.dim,
+            DiskLevel::Warning => p.warn,
+            DiskLevel::Error => p.crit,
+        })),
+        value: disk_value(app.lang(), d, p),
     });
     rows.push(Meter {
         label: "Up",
-        pct: None,
-        bar: false,
-        value: uptime_text(r.uptime),
-        style: p.text,
+        meter: None,
+        fill: None,
+        value: vec![(uptime_text(r.uptime), p.text)],
     });
     rows
 }
@@ -507,8 +558,32 @@ fn monitor_rows(app: &App) -> u16 {
     1 + 3 + u16::from(swap) + 1
 }
 
-/// The SYSTEM label and the meters from `row`; label column, bars and value column line up on
-/// every row.
+/// A thin meter of `METER_W` cells at `x`: `━` filled, a `╸` for a half cell, `─` track.
+fn draw_meter(
+    pen: &mut Pen,
+    (x, y): (u16, u16),
+    pct: Option<f32>,
+    fill: Option<Style>,
+    p: &Palette,
+) {
+    let halves = pct.map_or(0, |v| {
+        (v.clamp(0.0, 100.0) / 100.0 * f32::from(METER_W) * 2.0).round() as u16
+    });
+    let (full, half) = (halves / 2, halves % 2);
+    let fill = fill.unwrap_or_else(|| pct.map_or(p.dim, |v| p.fill(v)));
+    let x = pen.put(x, y, &"━".repeat(usize::from(full)), fill);
+    let x = pen.put(x, y, if half == 1 { "╸" } else { "" }, fill);
+    pen.put(
+        x,
+        y,
+        &"─".repeat(usize::from(METER_W - full - half)),
+        p.track,
+    );
+}
+
+/// The SYSTEM label and one row per metric from `row`: a fixed label column, the value
+/// right-aligned in one column, then a thin meter; the meters are left out when the pane is
+/// too narrow for them.
 fn monitor_block(pen: &mut Pen, row: u16, app: &App, p: &Palette) {
     pen.put(0, row, app.t("welcome.section_system"), p.head);
     if !app.monitor.supported() {
@@ -516,25 +591,22 @@ fn monitor_block(pen: &mut Pen, row: u16, app: &App, p: &Palette) {
         return;
     }
     let rows = meters(app, p);
-    let val_w = rows.iter().map(|m| text_width(&m.value)).max().unwrap_or(0);
-    let bar_w = pen.width.saturating_sub(LABEL_W + 2 + val_w).max(6);
+    let val_w = rows
+        .iter()
+        .map(|m| value_width(&m.value))
+        .max()
+        .unwrap_or(0);
+    let with_meter = pen.width >= LABEL_W + val_w + 2 + METER_W;
     for (i, m) in rows.iter().enumerate() {
         let y = row + 1 + i as u16;
         pen.put(0, y, m.label, p.dim);
-        if m.bar {
-            let filled = m.pct.map_or(0, |v| {
-                ((v.clamp(0.0, 100.0) / 100.0 * f32::from(bar_w)).round() as u16).min(bar_w)
-            });
-            pen.put(LABEL_W, y, &"█".repeat(usize::from(filled)), m.style);
-            pen.put(
-                LABEL_W + filled,
-                y,
-                &"░".repeat(usize::from(bar_w - filled)),
-                p.dim,
-            );
+        let mut x = LABEL_W + val_w - value_width(&m.value);
+        for (text, style) in &m.value {
+            x = pen.put(x, y, text, *style);
         }
-        let vx = LABEL_W + bar_w + 2 + val_w - text_width(&m.value);
-        pen.put(vx, y, &m.value, m.style);
+        if let (true, Some(pct)) = (with_meter, m.meter) {
+            draw_meter(pen, (LABEL_W + val_w + 2, y), pct, m.fill, p);
+        }
     }
 }
 
