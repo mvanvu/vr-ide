@@ -6317,3 +6317,19 @@ Verify mode, commit 18d2743d (crates/vr-remote/src/supervisor.rs). Engine: cargo
 | Tests deterministic | pass |
 | BASE-16 | pass |
 | BASE-50/51/54 | pass: project tree untouched, scratch removed |
+
+## FR-MEM
+Verify (single verifier), commit 627d56a8, secret_store.rs only. QC_PASS.
+- `cargo test -p vr-ide --lib ssh_conn --locked`: 361 passed, 0 failed, 2 ignored.
+- Sleep (300 ms) injected between record and insert in `set`: old MemoryStore fails `typed_secret_is_stored_only_after_the_login_succeeded` at attempt_tests.rs:1155; fixed store passes (sleep inside the locked section).
+- Diff read: whole file diff (secret_store.rs lines 1079-1135). All in `#[cfg(test)]` MemoryStore. `begin` records, answers the configured failure (error order unchanged), else returns the held guard. `get` drops the state guard before `hold_gets` (separate mutex), so `calls()` works while a get is held; no lock across a blocking hold. No test file touched.
+
+## Rule check
+| Rule | Result |
+|---|---|
+| BASE-3 (fails before, passes after, with sleep) | PASS, evidence above |
+| cfg(test)-only, no production store code | PASS |
+| failure injection, error order, hold_gets ordering | PASS |
+| no deadlock | PASS (set/delete hold only state lock, no nested lock; get releases before hold) |
+| no assertion loosened | PASS (no test file changed) |
+| BASE-50/51 | PASS (mutation only in a worktree under qa-artifacts, removed) |
