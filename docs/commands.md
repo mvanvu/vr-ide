@@ -19,14 +19,8 @@ The list shows matching commands with their arguments.
 - A new terminal: the `+` in the panel, or `ctrl+n` in a focused terminal. Close it with its `x`
   or `ctrl+w`.
 
-## Workspaces
+## Quit
 
-- `/ws open <folder>` opens that folder alone. `/ws open <file>.vr-workspace` opens the folders
-  the file lists.
-- Opening asks before it closes terminals or drops unsaved files. Cancel leaves everything as it was.
-- `/ws add <folder>` adds a folder and closes nothing. Nested or duplicate folders are refused.
-- `/ws save` saves to the workspace's own file. It refuses if that file changed since you opened it.
-- `/ws recent <n>` opens a recent workspace.
 - `/q!` quits without asking about unsaved files. A copy goes to the recovery folder.
 
 ## Restart
@@ -84,11 +78,6 @@ It keeps your files, layout and terminals, and runs each simple terminal command
 | `/term right` | Terminal panel on the right, for this session |
 | `/term bottom` | Terminal panel at the bottom, for this session |
 | `/run <command>` | Type the command and Enter into the terminal (opens one) |
-| `/ws add <folder>` | Add a folder to the workspace |
-| `/ws remove [root]` | Remove a workspace folder (default: the active file's) |
-| `/ws save [file]` | Save the workspace folders to a .vr-workspace file |
-| `/ws open <folder\|file>` | Open a folder or a .vr-workspace file as the workspace |
-| `/ws recent [n]` | Open a recent workspace (no number: list them) |
 | `/hidden` | Show or hide hidden files in the explorer |
 | `/ignored` | Show or hide ignored files in the explorer |
 | `/set <name> <value>` | Change a setting for this session |

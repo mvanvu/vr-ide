@@ -67,8 +67,6 @@ const KEYSET_V2: &[(&str, &str, &str)] = &[
     ("global", "f1", "app.palette"),
     ("global", "ctrl+q", "app.quit"),
     ("global", "f3", "focus.editor"),
-    // The welcome screen's Add workspace button (run 7, D2).
-    ("global", "shift+f1", "workspace.add_workspace"),
     // Explorer focus. ctrl+n there asks File / Folder first (user change to the spec).
     ("explorer", "f2", "explorer.rename"),
     ("explorer", "ctrl+n", "explorer.new"),
@@ -89,7 +87,6 @@ const REMOVED_V2: &[&str] = &[
 
 /// Every command name the plan's registry lists, plus the M5 reserved one.
 const KNOWN: &[&str] = &[
-    "workspace.add_workspace",
     "app.quit",
     "app.palette",
     "file.save",

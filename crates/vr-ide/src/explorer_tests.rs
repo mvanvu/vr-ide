@@ -1390,8 +1390,9 @@ fn linked_folder_outside_the_project_refuses_destructive_ops() {
     assert!(outside.path().join("x.txt").is_file());
 }
 
+/// REQ-UI3 (14): an ignored row is only dimmed; no dot or other marker follows its name.
 #[test]
-fn ignored_rows_carry_a_text_marker() {
+fn ignored_rows_are_dimmed_without_a_marker() {
     let (d, mut app) = project();
     fs::write(d.path().join(".gitignore"), "target/\n").unwrap();
     fs::create_dir(d.path().join("target")).unwrap();
@@ -1399,8 +1400,9 @@ fn ignored_rows_carry_a_text_marker() {
     app.run_command("explorer.toggle_ignored", crate::commands::CmdArgs::None);
     app.run_command("explorer.toggle_ignored", crate::commands::CmdArgs::None);
     assert!(
-        notices(&app).contains('·'),
-        "the notice says what the marker means"
+        notices(&app).contains("dimmed"),
+        "the notice says how ignored rows look: {}",
+        notices(&app)
     );
     let mut t = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
     t.draw(|f| crate::ui::render(f, &mut app)).unwrap();
@@ -1416,9 +1418,14 @@ fn ignored_rows_carry_a_text_marker() {
         .iter()
         .find(|l| l.contains("target"))
         .expect("target row");
-    assert!(target.contains("target ·"), "{target:?}");
-    let src = lines.iter().find(|l| l.contains("src")).unwrap();
-    assert!(!src.contains('·'), "{src:?}");
+    let target = target.trim_end_matches(['│', ' ']);
+    assert!(target.ends_with("target"), "{target:?}");
+    assert!(!target.contains('·'), "{target:?}");
+    // The name is drawn in the dim tone.
+    let y = a.y + lines.iter().position(|l| l.contains("target")).unwrap() as u16;
+    let x = a.x + target[..target.find("target").unwrap()].chars().count() as u16;
+    let dim = crate::theme::Theme::default().dim.fg;
+    assert_eq!(buf[(x, y)].fg, dim.unwrap_or_default(), "{target:?}");
 }
 
 #[test]
@@ -2584,7 +2591,9 @@ fn section_file_click_and_enter_open_the_servers_file_in_its_place() {
         .unwrap();
     click_row_at(app, i);
     assert!(jobs_done(app));
-    assert_eq!(app.explorer.cursor, i);
+    // The WORKSPACES section the tick adds moves the row, the cursor stays on it.
+    let on = app.explorer.current().map(|r| (r.place, r.path.clone()));
+    assert_eq!(on, Some((ssh, file.clone())));
     assert!(notice_texts(app).is_empty());
     assert_eq!(tab_text(app, ssh, &file), "server-only.txt");
     // Enter on it again keeps that one tab of the place: no second tab, no local file.

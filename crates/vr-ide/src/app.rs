@@ -112,7 +112,7 @@ pub const WHEEL_LINES: usize = 3;
 /// What a feature that needs a project folder says while the workspace has none (AC-3): the
 /// English text of the catalog entry `app.no_folder` (`i18n_tests` checks they agree).
 #[cfg(test)]
-pub const NO_FOLDER: &str = "add a workspace folder first (/ws open or /ws add)";
+pub const NO_FOLDER: &str = "add a workspace folder first (+ in WORKSPACES)";
 
 /// Per-tab scroll state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1372,6 +1372,7 @@ impl App {
         crate::session::tick(self, now);
         crate::remote::tick(self, now);
         crate::ssh_conn::tick(self, now);
+        commands::explorer_ws::sync(self);
         commands::dialog::tick(self, now);
         crate::place_jobs::drain(self);
         crate::git::tick(self, now);

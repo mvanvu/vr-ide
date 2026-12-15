@@ -114,8 +114,8 @@ fn a_cut_file_name_is_readable_in_full() {
 
 #[test]
 fn a_cut_slash_title_is_readable_in_full() {
-    let title = "/ws remove <a very long workspace folder name> ENDMARK";
-    let mut app = palette_with(vec![item(title, "Remove it")], "/");
+    let title = "/save-as <a very long workspace folder name> ENDMARK";
+    let mut app = palette_with(vec![item(title, "Save it")], "/");
     let all = screen(&draw(&mut app, 40, 12), 40, 12).join("\n");
     assert!(all.contains("ENDMARK"), "{all}");
 }

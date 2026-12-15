@@ -1,7 +1,7 @@
 //! Tab completion in the palette input (D6, AC-7, 02_ui-spec.md S5).
 //!
-//! Sources: after `/` the command names; path arguments (`/ws add|open|save`, `/save-as`,
-//! `/run` file arguments); the other slash arguments complete from the
+//! Sources: after `/` the command names; path arguments (`/save-as`, `/run` file
+//! arguments); the other slash arguments complete from the
 //! values the slash list already offers.
 //!
 //! One candidate completes; several insert their common part (phase [`Phase::Common`]); a Tab
@@ -203,19 +203,10 @@ fn resolve_from(base: &Path, p: &str, home: Option<PathBuf>) -> PathBuf {
     crate::workspace::normalize(&base.join(expanded))
 }
 
-/// Which entries a path argument offers.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Filter {
-    All,
-    Dirs,
-    /// Folders and `.vr-workspace` files (`/ws open`).
-    Workspaces,
-}
-
 /// How a completed path word is written.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Style {
-    /// The whole rest of a one-argument command, as typed (`/ws add my dir/`).
+    /// The whole rest of a one-argument command, as typed (`/save-as my dir/`).
     Plain,
     /// One word of a shell-like line: special characters escaped, a finished file gets a space.
     Word,
@@ -230,7 +221,6 @@ fn path_cands(
     base: &Path,
     lead: &str,
     word: &str,
-    filter: Filter,
     style: Style,
 ) -> Vec<Cand> {
     let typed = match style {
@@ -249,17 +239,10 @@ fn path_cands(
     let entries = slash::cached_listing(app, place, &dir);
     entries
         .iter()
-        .filter(|(name, is_dir)| {
+        .filter(|(name, _)| {
             name.starts_with(prefix)
                 && (!name.starts_with('.') || prefix.starts_with('.'))
                 && !name.chars().any(safe_text::is_unsafe_char)
-                && match filter {
-                    Filter::All => true,
-                    Filter::Dirs => *is_dir,
-                    Filter::Workspaces => {
-                        *is_dir || vr_config::is_workspace_file(Path::new(name.as_str()))
-                    }
-                }
         })
         .take(SHOWN_LIMIT)
         .map(|(name, is_dir)| {
@@ -325,18 +308,13 @@ fn find(app: &mut App, input: &str) -> Option<Found> {
             let place = slash::arg_place(app, "run");
             let base = slash::place_base(app, place);
             let lead = format!("{head}{}", &arg[..start]);
-            let cands = path_cands(app, place, &base, &lead, word, Filter::All, Style::Word);
+            let cands = path_cands(app, place, &base, &lead, word, Style::Word);
             Some(found(cands, word))
         }
-        (name, ArgKind::Path { dirs, .. }) => {
-            let filter = match (dirs, name) {
-                (true, _) => Filter::Dirs,
-                (false, "ws open") => Filter::Workspaces,
-                _ => Filter::All,
-            };
+        (name, ArgKind::Path { .. }) => {
             let place = slash::arg_place(app, name);
             let base = slash::place_base(app, place);
-            let cands = path_cands(app, place, &base, head, arg, filter, Style::Plain);
+            let cands = path_cands(app, place, &base, head, arg, Style::Plain);
             Some(found(cands, arg))
         }
         (_, ArgKind::None | ArgKind::Text) => None,

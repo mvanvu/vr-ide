@@ -226,11 +226,11 @@ fn every_slash_command_runs_without_a_folder() {
     }
 }
 
-/// AC-2 (D5): a click on the button and its key both open the folder picker popup titled
+/// AC-2 (D5): a click on the button and the WORKSPACES add action both open the folder picker popup titled
 /// "Add Workspace"; both go through `App::add_workspace_action`. Esc closes it and changes
 /// nothing.
 #[test]
-fn the_add_workspace_button_and_its_key_open_the_folder_picker() {
+fn the_add_workspace_button_and_the_section_action_open_the_folder_picker() {
     for (w, h) in SIZES {
         let mut app = empty_app();
         draw(&mut app, w, h);
@@ -262,11 +262,11 @@ fn the_add_workspace_button_and_its_key_open_the_folder_picker() {
         );
     }
     let mut app = empty_app();
-    press(&mut app, KeyCode::F(1), KeyModifiers::SHIFT);
+    app.add_workspace_action();
     let (p, _) = app
         .folder_picker
         .as_ref()
-        .expect("the key opens the picker");
+        .expect("the section action opens the picker");
     // No folder yet: the home folder.
     let home = crate::session::home_dir().unwrap_or_else(|| PathBuf::from("/"));
     assert_eq!(p.dir(), crate::workspace::normalize(&home));
@@ -277,7 +277,7 @@ fn the_add_workspace_button_and_its_key_open_the_folder_picker() {
     assert!(app.folder_picker.is_none());
 }
 
-/// AC-2 / AC-8, D-WS2-1: the picked folder is added as a root through the `/ws add` code path,
+/// AC-2 / AC-8, D-WS2-1: the picked folder is added as a root through the Add Folder code path,
 /// by ctrl+o and by the Add button.
 #[test]
 fn a_folder_picked_in_the_popup_is_added_as_a_root() {
@@ -287,7 +287,7 @@ fn a_folder_picked_in_the_popup_is_added_as_a_root() {
     folder(&base, "web");
     for by_button in [false, true] {
         let mut app = empty_app();
-        press(&mut app, KeyCode::F(1), KeyModifiers::SHIFT);
+        app.add_workspace_action();
         // A pasted path, Enter to go there: the list shows its sub-folders.
         app.handle_paste(&base.display().to_string());
         key(&mut app, KeyCode::Enter);
@@ -314,7 +314,7 @@ fn a_folder_picked_in_the_popup_is_added_as_a_root() {
         assert_eq!(app.explorer.roots.len(), 1);
         // With a folder, the picker starts in its parent; the same folder again is refused
         // as a repeat.
-        press(&mut app, KeyCode::F(1), KeyModifiers::SHIFT);
+        app.add_workspace_action();
         assert_eq!(app.folder_picker.as_ref().unwrap().0.dir(), base);
         app.handle_paste(&api.display().to_string());
         press(&mut app, KeyCode::Char('o'), KeyModifiers::CONTROL);
@@ -329,14 +329,14 @@ fn a_folder_picked_in_the_popup_is_added_as_a_root() {
     }
 }
 
-/// A pick that `/ws add` refuses is reported, and the workspace stays as it was.
+/// A pick that Add Folder refuses is reported, and the workspace stays as it was.
 #[test]
 fn a_refused_pick_is_reported_and_changes_nothing() {
     let d = tempfile::tempdir().unwrap();
     let file = d.path().join("notes.txt");
     std::fs::write(&file, "x").unwrap();
     let mut app = empty_app();
-    press(&mut app, KeyCode::F(1), KeyModifiers::SHIFT);
+    app.add_workspace_action();
     app.handle_paste(&file.display().to_string());
     press(&mut app, KeyCode::Char('o'), KeyModifiers::CONTROL);
     assert!(app.folder_picker.is_none());
@@ -351,7 +351,7 @@ fn a_pick_with_unsaved_work_adds_without_asking() {
     let (_d, _p, mut app, _) = crate::app_tests::app_with_file("a\n");
     typ(&mut app, "x");
     let other = tempfile::tempdir().unwrap();
-    press(&mut app, KeyCode::F(1), KeyModifiers::SHIFT);
+    app.add_workspace_action();
     assert!(app.folder_picker.is_some());
     app.handle_paste(&other.path().display().to_string());
     press(&mut app, KeyCode::Char('o'), KeyModifiers::CONTROL);
@@ -368,7 +368,7 @@ fn a_pick_with_unsaved_work_adds_without_asking() {
 fn the_folder_picker_is_modal() {
     let mut app = empty_app();
     draw(&mut app, 80, 24);
-    press(&mut app, KeyCode::F(1), KeyModifiers::SHIFT);
+    app.add_workspace_action();
     key(&mut app, KeyCode::F(1));
     assert!(app.palette.is_none(), "F1 does not open the command line");
     typ(&mut app, "zz");
@@ -383,13 +383,6 @@ fn the_folder_picker_is_modal() {
     }
     assert!(app.folder_picker.is_some() && app.palette.is_none());
     assert!(app.docs.is_empty());
-    // Run from the command line, the popup replaces it.
-    key(&mut app, KeyCode::Esc);
-    crate::commands::palette::open(&mut app);
-    assert!(app.palette.is_some());
-    app.run_command(crate::ui::welcome::ADD_WORKSPACE_COMMAND, CmdArgs::None);
-    assert!(app.palette.is_none());
-    assert!(app.folder_picker.is_some());
 }
 
 /// A slow folder is picked up by the event loop's background pass, which asks for a redraw.
@@ -426,8 +419,8 @@ fn the_background_pass_picks_up_a_slow_folder() {
     assert!(screen(&mut app, 80, 24).contains("late/"));
 }
 
-/// AC-3: `/ws open <dir>`, `/ws open <x>.vr-workspace`, `/ws add <dir>` and a recent workspace
-/// row each give a working workspace, without the open-sessions question.
+/// AC-3: opening a folder entry, opening a `.vr-workspace` entry, Add Folder and a recent
+/// workspace row each give a working workspace, without the open-sessions question.
 #[test]
 fn an_empty_window_opens_a_workspace_four_ways_without_a_question() {
     let d = tempfile::tempdir().unwrap();
@@ -443,20 +436,37 @@ fn an_empty_window_opens_a_workspace_four_ways_without_a_question() {
     )
     .unwrap();
 
-    let ways: Vec<(&str, Vec<PathBuf>)> = vec![
-        ("/ws open {api}", vec![api.clone()]),
-        ("/ws open {file}", vec![api.clone(), web.clone()]),
-        ("/ws add {web}", vec![web.clone()]),
+    let open = |roots: Vec<PathBuf>, file: Option<PathBuf>| {
+        move |app: &mut App| {
+            let entry = vr_config::RecentWorkspace { file, roots };
+            crate::commands::explorer_ws::open_entry(app, &entry).unwrap();
+        }
+    };
+    type Way = Box<dyn FnOnce(&mut App)>;
+    let web_add = web.clone();
+    let ways: Vec<(&str, Way, Vec<PathBuf>)> = vec![
+        (
+            "open a folder",
+            Box::new(open(vec![api.clone()], None)),
+            vec![api.clone()],
+        ),
+        (
+            "open a workspace file",
+            Box::new(open(Vec::new(), Some(file.clone()))),
+            vec![api.clone(), web.clone()],
+        ),
+        (
+            "add a folder",
+            Box::new(move |app: &mut App| {
+                assert!(app.add_root_checked(&web_add).unwrap().is_ok());
+            }),
+            vec![web.clone()],
+        ),
     ];
-    for (line, want) in ways {
+    for (line, run, want) in ways {
         let mut app = empty_app();
-        let line = line
-            .replace("{api}", &api.display().to_string())
-            .replace("{web}", &web.display().to_string())
-            .replace("{file}", &file.display().to_string());
-        key(&mut app, KeyCode::F(1));
-        typ(&mut app, &line);
-        key(&mut app, KeyCode::Enter);
+        app.ws_job_wait = Duration::from_secs(30);
+        run(&mut app);
         assert!(app.dialog.is_none(), "{line}: no question");
         assert_eq!(app.workspace.paths(), want, "{line}: {:?}", notices(&app));
         assert_eq!(app.explorer.roots.len(), want.len(), "{line}");
@@ -560,9 +570,8 @@ fn the_first_folder_fills_the_explorer_and_the_recent_list() {
     assert!(app.recent_workspaces.entries.is_empty());
     app.run_command("explorer.focus", CmdArgs::None);
     draw(&mut app, 80, 24);
-    key(&mut app, KeyCode::F(1));
-    typ(&mut app, &format!("/ws add {}", api.display()));
-    key(&mut app, KeyCode::Enter);
+    app.ws_job_wait = Duration::from_secs(30);
+    assert!(app.add_root_checked(&api).unwrap().is_ok());
     let rows: Vec<PathBuf> = app.explorer.rows.iter().map(|r| r.path.clone()).collect();
     assert_eq!(rows, [api.clone(), api.join("a.txt")]);
     assert_eq!(

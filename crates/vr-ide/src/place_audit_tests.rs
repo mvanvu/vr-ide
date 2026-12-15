@@ -154,6 +154,8 @@ const MARKED: &[(&str, &str, usize)] = &[
     // S13a: `list_on` and `OpFs::back` hand a place's answer back to that place; S13b: the
     // first folder of a place for a new file there (`Root::on`); S13c: a section's named folders.
     ("commands/explorer.rs", "own-place", 4),
+    // The save-as of the WORKSPACES section checks its own file on this disk, past the place guard.
+    ("commands/explorer_ws.rs", "guarded", 1),
     // S13a: the local save of a LOCAL document (`.save()`).
     ("commands/file.rs", "guarded", 8),
     // S13b: Save As of a LOCAL document takes its target as a `LocalPath` (version and write).
@@ -164,7 +166,7 @@ const MARKED: &[(&str, &str, usize)] = &[
     // S13b: the active workspace folder of a place scopes that place's search; S13c: the
     // lexical scope check against a server place's own folders and the roots its search walks.
     ("commands/search.rs", "own-place", 3),
-    ("commands/slash.rs", "guarded", 5),
+    ("commands/slash.rs", "guarded", 4),
     ("commands/slash.rs", "local-state", 3),
     // S13b: a place's folder as the base, rename root and relative path of its own files.
     ("commands/slash.rs", "own-place", 3),
@@ -209,8 +211,8 @@ const MARKED: &[(&str, &str, usize)] = &[
     ("ssh_conn/secret_store.rs", "local-state", 2),
     ("ssh_conn/store.rs", "local-state", 18),
     ("workspace.rs", "guarded", 5),
-    // S13c: a workspace file and `/ws open`'s path read as a `LocalPath`.
-    ("workspace.rs", "local", 3),
+    // S13c: a workspace file read as a `LocalPath`.
+    ("workspace.rs", "local", 1),
 ];
 
 /// Unmarked lines in a file another running task owns, reviewed as safe and waiting for their

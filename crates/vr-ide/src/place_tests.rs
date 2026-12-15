@@ -5,7 +5,6 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use crossterm::event::KeyCode;
 use vr_fs::PlaceKind;
 
 use crate::app::App;
@@ -15,7 +14,7 @@ use crate::commands::registry;
 use crate::commands::slash::SLASH_COMMANDS;
 use crate::place;
 use crate::place_table::{self, Where};
-use crate::slash_tests::{input, key, notices, set_input_and_enter, slash};
+use crate::slash_tests::{notices, set_input_and_enter};
 
 /// A connected in-process server; the handle must outlive the window's use of the link.
 struct Server {
@@ -98,14 +97,13 @@ fn place_table_phase_one_local_only_rows() {
         "search.replace_project",
         "search.replace_workspace_folder",
         "explorer.replace_folder",
-        "workspace.save_as",
     ] {
         assert!(
             matches!(place_table::command(id), Where::LocalOnly(_)),
             "{id}"
         );
     }
-    for name in ["config", "keymap", "keys", "recent", "ws save"] {
+    for name in ["config", "keymap", "keys", "recent"] {
         assert!(
             matches!(place_table::slash(name, ""), Where::LocalOnly(_)),
             "/{name}"
@@ -131,6 +129,10 @@ fn place_every_local_only_feature_is_translated() {
         .chain(place_table::SLASH)
         .map(|(_, w)| *w)
         .chain([
+            // The guards of the WORKSPACES section and the folder picker name theirs directly.
+            place_table::WORKSPACE_FILE,
+            place_table::RECENT_WORKSPACES,
+            place_table::LOCAL_FOLDER,
             place_table::command("no.such"),
             place_table::slash("nope", ""),
         ])
@@ -173,7 +175,7 @@ fn place_far_caller_guards_hold_in_a_remote_window() {
         roots: vec![other.clone()],
     };
     assert_eq!(
-        crate::commands::slash::open_recent_workspace(&mut app, &entry),
+        crate::commands::explorer_ws::open_entry(&mut app, &entry),
         Ok(())
     );
     assert_eq!(app.open_workspace_from(None, vec![other.clone()]), Ok(()));
@@ -213,7 +215,7 @@ fn place_far_caller_guards_hold_in_a_remote_window() {
     );
 }
 
-/// S13c (S13b review m1): `/ws save` and the read of a recent workspace make their
+/// S13c (S13b review m1): the save-as of a workspace file and the read of a recent workspace make their
 /// `LocalPath` for the active place, so past the command guard an SSH place's path is
 /// `NotLocal`: nothing is written or read, the workspace and its file stay as they were.
 #[test]
@@ -229,7 +231,8 @@ fn place_workspace_file_past_the_guard_is_not_local_on_an_ssh_place() {
     let file = app.workspace.file().map(Path::to_path_buf);
 
     let target = dir.path().join("team.vr-workspace");
-    let err = crate::commands::slash::ws_save(&mut app, target.to_str().unwrap()).unwrap_err();
+    let err =
+        crate::commands::explorer_ws::save_current(&mut app, target.to_str().unwrap()).unwrap_err();
     assert!(err.contains(&not_local), "{err}");
     assert!(!target.exists(), "nothing written");
     assert_eq!(app.workspace.file().map(Path::to_path_buf), file);
@@ -368,23 +371,6 @@ fn place_remote_window_runs_slash_commands_on_the_buffer() {
 
 // ---- completion, recents, the welcome monitor -----------------------------------------------
 
-/// USER-13 (S10a2): `/ws add` takes a LOCAL folder by code, so with an SSH place active it
-/// still completes this disk's names, never the server's (the server's folders are added
-/// through the place's own picker).
-#[test]
-fn place_ws_add_completes_local_paths_with_an_ssh_place_active() {
-    let dir = tempfile::tempdir().unwrap();
-    for f in ["alpha", "alps"] {
-        std::fs::create_dir_all(dir.path().join(f)).unwrap();
-    }
-    let project = dir.path().join("proj");
-    std::fs::create_dir_all(&project).unwrap();
-    let (mut app, _server) = remote_app(&project);
-    slash(&mut app, "/ws add ../al");
-    key(&mut app, KeyCode::Tab);
-    assert_eq!(input(&app), "/ws add ../alp", "LOCAL's common part");
-}
-
 /// SEC-R27 per place: a server file opened in an SSH place's tab never enters this machine's
 /// recent-files list; a LOCAL file opened beside it does.
 #[test]
@@ -505,7 +491,7 @@ fn local_only_refused_when_ssh_active() {
 
     // Through the command itself: refused with one notice, nothing opened.
     app.notices.clear();
-    assert!(app.run_command("workspace.add_workspace", CmdArgs::None));
+    app.add_workspace_action();
     assert!(app.folder_picker.is_none());
     assert_eq!(
         notices(&app)

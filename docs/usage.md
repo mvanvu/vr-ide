@@ -24,9 +24,9 @@ With no file open you see your project, recent files, workspaces and a resource 
 
 `vr-ide --session` with no saved session starts with no folder.
 
-- Click `+ Add workspace` (`shift+f1`) to pick a folder.
+- Click `+ Add workspace`, or the `+` of the explorer's **WORKSPACES** section, to pick a folder.
 - Terminals start in your home folder.
-- Search, replace, New File and New Folder ask you to add a folder first (`/ws open` or `/ws add`).
+- Search, replace, New File and New Folder ask you to add a folder first (`+` in **WORKSPACES**).
 
 ### Folder picker
 
@@ -47,8 +47,25 @@ With no file open you see your project, recent files, workspaces and a resource 
 - `vr-ide team.vr-workspace` opens the folders listed in that file.
 - A missing folder is marked `(missing)`.
 - Copy and paste work across folders. Moving between them is refused.
-- `/ws add`, `/ws remove`, `/ws save`, `/ws open`, `/ws recent` change the folders ([commands.md](commands.md)).
-- `/ws open` asks before closing terminals and unsaved files.
+- Right-click a folder at the top of the tree: **Add Folder to Workspace…** picks one more folder;
+  **Remove Folder from Workspace** takes that folder out (nothing on disk changes; the last folder
+  stays).
+
+### WORKSPACES section
+
+The explorer's **WORKSPACES** section, below the tree, lists your recent workspaces. The open one
+is marked `●`.
+
+| Task | Mouse or key |
+|---|---|
+| Add a folder to the workspace | the header's `+` (folder picker) |
+| Open a workspace | click its row, or `enter` on it |
+| Save the open workspace to a `.vr-workspace` file | right-click a row → **Save current as…** |
+| Take a workspace off the list | right-click its row → **Remove from list** (nothing on disk changes) |
+
+Opening another workspace asks before it closes terminals or drops unsaved files. Cancel leaves
+everything as it was. Saving to the workspace's own file refuses if that file changed since you
+opened it; another existing file is never replaced.
 
 ## Files, editing and explorer
 

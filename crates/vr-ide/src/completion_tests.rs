@@ -72,29 +72,29 @@ impl Fx {
 fn command_names_common_part_then_list_then_step() {
     let mut f = Fx::new("vr-ide");
     let app = &mut f.app;
-    slash(app, "/w");
+    slash(app, "/ter");
     key(app, KeyCode::Tab);
-    assert_eq!(input(app), "/ws ", "several: the common part");
+    assert_eq!(input(app), "/term ", "several: the common part");
     assert_eq!(phase(app), Some(Phase::Common));
     key(app, KeyCode::Tab);
     assert_eq!(phase(app), Some(Phase::List(0)), "second tab: the list");
     let listed = titles(app);
-    assert_eq!(listed.len(), 5, "{listed:?}");
-    assert!(listed[0].starts_with("/ws add"), "{listed:?}");
+    assert_eq!(listed.len(), 2, "{listed:?}");
+    assert!(listed[0].starts_with("/term right"), "{listed:?}");
     assert_eq!(
         input(app),
-        "/ws add ",
+        "/term right",
         "the input shows the selected candidate"
     );
     key(app, KeyCode::Tab);
     assert_eq!(phase(app), Some(Phase::List(1)));
     back_tab(app);
     back_tab(app);
-    assert_eq!(phase(app), Some(Phase::List(4)), "shift+tab wraps");
+    assert_eq!(phase(app), Some(Phase::List(1)), "shift+tab wraps");
     // Esc closes the list, not the palette, and restores the text from before it.
     key(app, KeyCode::Esc);
     assert_eq!(app.focus, Focus::Palette);
-    assert_eq!(input(app), "/ws ");
+    assert_eq!(input(app), "/term ");
     assert_eq!(phase(app), None);
     key(app, KeyCode::Esc);
     assert!(app.palette.is_none(), "a second esc closes the palette");
@@ -116,25 +116,25 @@ fn one_match_completes_and_a_bare_slash_opens_the_list_at_once() {
 // ---- paths ----------------------------------------------------------------------------------
 
 #[test]
-fn ws_add_folders_common_list_take() {
+fn save_as_folders_common_list_take() {
     let mut f = Fx::new("vr-ide");
     let roots_before = f.app.workspace.roots().len();
     let app = &mut f.app;
-    slash(app, "/ws add ../ex");
+    slash(app, "/save-as ../ex");
     key(app, KeyCode::Tab);
-    assert_eq!(input(app), "/ws add ../example");
+    assert_eq!(input(app), "/save-as ../example");
     assert_eq!(phase(app), Some(Phase::Common));
     // While the common part shows, the row is the command's and the input says how many.
-    assert_eq!(titles(app), ["/ws add <folder>"]);
+    assert_eq!(titles(app), ["/save-as [path]"]);
     key(app, KeyCode::Tab);
     assert_eq!(titles(app), ["../example/", "../example-admin/"]);
     key(app, KeyCode::Down);
-    assert_eq!(input(app), "/ws add ../example-admin/", "down steps too");
+    assert_eq!(input(app), "/save-as ../example-admin/", "down steps too");
     // Enter takes it and closes the list; nothing runs.
     key(app, KeyCode::Enter);
     assert_eq!(app.focus, Focus::Palette);
     assert_eq!(phase(app), None);
-    assert_eq!(input(app), "/ws add ../example-admin/");
+    assert_eq!(input(app), "/save-as ../example-admin/");
     assert_eq!(app.workspace.roots().len(), roots_before);
 }
 
@@ -142,46 +142,33 @@ fn ws_add_folders_common_list_take() {
 fn one_folder_ends_with_a_slash_hidden_only_after_a_dot() {
     let mut f = Fx::new("vr-ide");
     let app = &mut f.app;
-    slash(app, "/ws add ../sh");
+    slash(app, "/save-as ../sh");
     key(app, KeyCode::Tab);
     assert_eq!(
         input(app),
-        "/ws add ../shop/",
+        "/save-as ../shop/",
         "a folder gets a slash, no space"
     );
-    crate::slash_tests::set(app, "/ws add ../");
+    crate::slash_tests::set(app, "/save-as ../");
     key(app, KeyCode::Tab);
     assert_eq!(phase(app), Some(Phase::List(0)));
-    assert_eq!(titles(app).len(), 7, "no .hidden: {:?}", titles(app));
+    assert_eq!(titles(app).len(), 9, "no .hidden: {:?}", titles(app));
     key(app, KeyCode::Esc);
-    crate::slash_tests::set(app, "/ws add ../.h");
+    crate::slash_tests::set(app, "/save-as ../.h");
     key(app, KeyCode::Tab);
-    assert_eq!(input(app), "/ws add ../.hidden/");
-}
-
-#[test]
-fn ws_open_lists_folders_and_workspace_files_only() {
-    let mut f = Fx::new("vr-ide");
-    let app = &mut f.app;
-    slash(app, "/ws open ../t");
-    key(app, KeyCode::Tab);
-    assert_eq!(
-        input(app),
-        "/ws open ../team.vr-workspace",
-        "todo.txt is not offered"
-    );
+    assert_eq!(input(app), "/save-as ../.hidden/");
 }
 
 #[test]
 fn typing_closes_the_list_and_edits() {
     let mut f = Fx::new("vr-ide");
     let app = &mut f.app;
-    slash(app, "/ws add ../");
+    slash(app, "/save-as ../");
     key(app, KeyCode::Tab);
     assert_eq!(phase(app), Some(Phase::List(0)));
     typ(app, "x");
     assert_eq!(phase(app), None);
-    assert_eq!(input(app), "/ws add ../api-gateway/x");
+    assert_eq!(input(app), "/save-as ../api-gateway/x");
 }
 
 #[test]
@@ -268,23 +255,23 @@ fn renders_common_part_and_lists() {
         let mut f = Fx::new("vr-ide");
         let tmp = f.dir.path().to_path_buf();
         let app = &mut f.app;
-        slash(app, "/ws add ../ex");
+        slash(app, "/save-as ../ex");
         key(app, KeyCode::Tab);
         let t = draw(app, w, h);
         let area = app.palette.as_ref().unwrap().area;
         let input_row = row(&t, area.y + 1);
         // The typed command stays readable; a narrow box shortens the tag.
-        assert!(input_row.contains("> /ws add ../example"), "{input_row}");
+        assert!(input_row.contains("> /save-as ../example"), "{input_row}");
         let tag = if w < 60 { "tab (2)" } else { "tab: list (2)" };
         assert!(input_row.contains(tag), "{input_row}");
         insta::assert_snapshot!(format!("palette_tab_prefix_{w}x{h}"), frame(&t, &tmp));
-        crate::slash_tests::set(app, "/ws add ../");
+        crate::slash_tests::set(app, "/save-as ../");
         key(app, KeyCode::Tab);
         key(app, KeyCode::Tab);
         key(app, KeyCode::Tab);
         let t = draw(app, w, h);
         assert!(
-            row(&t, area.y + 1).contains("3/7"),
+            row(&t, area.y + 1).contains("3/9"),
             "{}",
             row(&t, area.y + 1)
         );

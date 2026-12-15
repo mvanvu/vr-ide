@@ -26,14 +26,10 @@ const LABEL_W: u16 = 5;
 const WARN_AT: f32 = 70.0;
 const CRIT_AT: f32 = 90.0;
 
-/// The command the welcome screen's Add workspace button runs.
-pub const ADD_WORKSPACE_COMMAND: &str = "workspace.add_workspace";
-
-/// One button of the welcome screen's action list: its face, the command whose key is shown
-/// beside it, and what a click on it reaches.
+/// One button of the welcome screen's action list: its face and what a click on it reaches (the
+/// WORKSPACES section's add action, the folder picker).
 pub struct Action {
     pub face: String,
-    pub command: &'static str,
     pub hit: WelcomeHit,
 }
 
@@ -46,7 +42,6 @@ pub fn add_workspace_face(app: &App) -> String {
 fn actions(app: &App) -> Vec<Action> {
     vec![Action {
         face: add_workspace_face(app),
-        command: ADD_WORKSPACE_COMMAND,
         hit: WelcomeHit::AddWorkspace,
     }]
 }
@@ -361,12 +356,11 @@ fn project_line(pen: &mut Pen, row: u16, app: &App, p: &Palette) {
 }
 
 /// The action list from `row`: each button in the theme's button colours, padded to the
-/// widest face, then the key that does the same when the keymap has one. Returns the buttons'
-/// screen areas (rows drawn only) and the rows the list takes.
+/// widest face. Returns the buttons' screen areas (rows drawn only) and the rows the list
+/// takes.
 fn action_rows(
     pen: &mut Pen,
     row: u16,
-    app: &App,
     p: &Palette,
     actions: &[Action],
 ) -> (Vec<(Rect, WelcomeHit)>, u16) {
@@ -383,9 +377,6 @@ fn action_rows(
         }
         let pad = usize::from(face_w - text_width(&a.face));
         let end = pen.put(0, y, &format!("{}{}", a.face, " ".repeat(pad)), p.button);
-        if let Some(key) = app.display_key(a.command) {
-            pen.put(end + 2, y, &key, p.head);
-        }
         hits.push((Rect::new(pen.left, pen.top + y, end, 1), a.hit));
     }
     (hits, actions.len() as u16)
@@ -566,7 +557,7 @@ pub fn render(buf: &mut Buffer, area: Rect, app: &App, theme: &Theme) -> Vec<(Re
     name_line(&mut pen, 0, &p);
     let mut row = if app.workspace.is_empty() {
         pen.put(0, 1, app.t("welcome.no_folder"), p.dim);
-        let (buttons, rows) = action_rows(&mut pen, 2, app, &p, &actions(app));
+        let (buttons, rows) = action_rows(&mut pen, 2, &p, &actions(app));
         hits = buttons;
         2 + rows
     } else {

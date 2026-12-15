@@ -4,7 +4,7 @@ expression: "frame(&t, &tmp)"
 ---
 " session.rs x                           "
 "  ┌ Command Palette ─────────────────┐  "
-"  │> /ws add ../example/         3/7 │  "
+"  │> /save-as ../example/        3/9 │  "
 "  │ ../api-gateway/                  │  "
 "  │ ../dotfiles/                     │  "
 "  │ ../example/                      │  "

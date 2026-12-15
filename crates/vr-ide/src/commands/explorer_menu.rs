@@ -28,9 +28,12 @@ const FOLDER_ITEMS: [(&str, &str); 2] = [
     ("Replace in Folder", "explorer.replace_folder"),
 ];
 
-/// The extra item of a root row (W-2): runs `workspace.remove_folder` on that root; files on
-/// disk are never touched.
+/// The extra item of a root row of a workspace with several roots (W-2): takes that root out of
+/// the workspace; files on disk are never touched.
 pub const REMOVE_ROOT: &str = "Remove Folder from Workspace";
+
+/// The item of a root row that adds one more root through the folder picker.
+pub const ADD_ROOT: &str = "Add Folder to Workspace…";
 
 /// Cells between the longest label and the key column.
 const KEY_GAP: u16 = 3;
@@ -38,8 +41,10 @@ const KEY_GAP: u16 = 3;
 /// What an item does when chosen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MenuAction {
-    /// Runs the `explorer.*` (or workspace) command its key runs.
+    /// Runs the `explorer.*` command its key runs.
     Command(&'static str),
+    /// A WORKSPACES row's or a root row's workspace action.
+    Ws(super::explorer_ws::WsAction),
     /// An action of a saved connection: a request to the owner of the SSH section.
     Ssh(SshAction, ConnId),
     /// Add Connection: a request for the add form.
@@ -149,6 +154,10 @@ fn screen(app: &App) -> Rect {
 pub fn open(app: &mut App, column: u16, row: u16) {
     if let Some(kind) = app.explorer.current().and_then(|r| r.ssh.clone()) {
         match kind {
+            SshRowKind::WsHeader | SshRowKind::WsAddRow | SshRowKind::Workspace(_) => {
+                let items = super::explorer_ws::menu_items(app, &kind);
+                show(app, items, column, row);
+            }
             SshRowKind::Header | SshRowKind::AddRow => open_add(app, column, row),
             SshRowKind::Connection(id) | SshRowKind::Status(id) => {
                 open_ssh(app, id, false, column, row);
@@ -166,10 +175,11 @@ pub fn open(app: &mut App, column: u16, row: u16) {
     let rename = live && ex.current().is_some_and(|r| r.depth > 0);
     let (paths, _) = super::explorer::targets(app);
     let paste = live && !ex.copied.is_empty();
-    // A root row of a workspace with several roots also takes that root out of the
-    // workspace (W-2); the last root stays (D241), so one root never offers it. Only the
-    // window's own roots: a section's folders are its place's.
-    let remove_root = here && ex.is_multi() && ex.current().is_some_and(|r| r.depth == 0);
+    // A root row of the window's own tree adds one more root; with several roots it also
+    // takes that root out of the workspace (W-2); the last root stays (D241), so one root never
+    // offers it. Only the window's own roots: a section's folders are its place's.
+    let own_root = here && ex.current().is_some_and(|r| r.depth == 0);
+    let remove_root = own_root && ex.is_multi();
     let mut items: Vec<Item> = ITEMS
         .iter()
         .map(|&(label, command)| Item {
@@ -198,15 +208,20 @@ pub fn open(app: &mut App, column: u16, row: u16) {
             });
         }
     }
-    if remove_root {
-        items.push(Item {
-            label: REMOVE_ROOT,
-            action: MenuAction::Command("workspace.remove_folder"),
-            key: app
-                .display_key("workspace.remove_folder")
-                .unwrap_or_default(),
-            enabled: true,
-        });
+    use super::explorer_ws::WsAction;
+    let root_items = [
+        (ADD_ROOT, WsAction::AddFolder, own_root),
+        (REMOVE_ROOT, WsAction::RemoveRoot, remove_root),
+    ];
+    for (label, a, shown) in root_items {
+        if shown {
+            items.push(Item {
+                label,
+                action: MenuAction::Ws(a),
+                key: String::new(),
+                enabled: true,
+            });
+        }
     }
     show(app, items, column, row);
 }
@@ -247,6 +262,7 @@ fn choose(app: &mut App, i: usize) {
         MenuAction::Command(command) => {
             app.run_command(command, CmdArgs::None);
         }
+        MenuAction::Ws(a) => super::explorer_ws::run(app, a),
         MenuAction::Ssh(a, id) => app.explorer.ssh_requests.push(SshRequest::Do(a, id)),
         MenuAction::AddConnection => app.explorer.ssh_requests.push(SshRequest::Add),
     }

@@ -1,5 +1,4 @@
-//! A window with SSH places (AC-R5, SEC-R20, SEC-R24): a local window's Add Folder and Open keep
-//! the path completion, and closing the window ends each place.
+//! A window with SSH places (AC-R5, SEC-R20, SEC-R24): closing the window ends each place.
 //!
 //! No test runs ssh: the fake backend of `remote_connect_tests` serves the in-process helper,
 //! whose server paths (`/home/bob/...`) lie beneath a temp folder.
@@ -7,31 +6,7 @@
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use crate::commands::registry::CmdArgs;
-use crate::places::PlaceId;
 use crate::remote_connect_tests::{connect_to, run_until, world};
-
-// ---- a local window ----------------------------------------------------------------------
-
-#[test]
-fn remote_connect_ws_local_window_keeps_the_slash_path() {
-    let w = world(true);
-    let mut app = w.app;
-    assert_eq!(app.active_place(), PlaceId::LOCAL);
-    app.run_command("workspace.add_folder", CmdArgs::None);
-    assert!(app.folder_picker.is_none(), "no server picker");
-    assert_eq!(
-        app.palette.as_ref().map(|p| p.input.text().to_string()),
-        Some("/ws add ".to_string())
-    );
-    app.palette = None;
-    app.run_command("workspace.open", CmdArgs::None);
-    assert!(app.folder_picker.is_none());
-    assert_eq!(
-        app.palette.as_ref().map(|p| p.input.text().to_string()),
-        Some("/ws open ".to_string())
-    );
-}
 
 /// The processes (but this one) whose folder lies beneath `cwd_under`.
 fn procs_in(cwd_under: &Path) -> Vec<u32> {

@@ -28,7 +28,8 @@ pub enum Where {
 use Where::{Any, Local, LocalOnly, Placed};
 
 pub const REPLACE_FILES: Where = LocalOnly("Replace in files");
-const WORKSPACE_FILE: Where = LocalOnly("Saving a workspace file");
+/// The WORKSPACES section's Save current as… writes a file of this disk.
+pub const WORKSPACE_FILE: Where = LocalOnly("Saving a workspace file");
 pub const RECENT_WORKSPACES: Where = LocalOnly("Opening a recent workspace");
 /// SEC-R8: the folder picker lists the local disk, so a remote window never opens it.
 pub const LOCAL_FOLDER: Where = LocalOnly("Opening a local folder");
@@ -107,12 +108,6 @@ pub const COMMANDS: &[(&str, Where)] = &[
     ("terminal.shrink", Any),
     ("terminal.toggle_position", Any),
     ("terminal.full_screen", Any),
-    ("workspace.add_workspace", LOCAL_FOLDER),
-    ("workspace.add_folder", Placed),
-    ("workspace.remove_folder", Placed),
-    ("workspace.open", Placed),
-    ("workspace.save_as", WORKSPACE_FILE),
-    ("workspace.open_recent", RECENT_WORKSPACES),
 ];
 
 /// Every slash command name (without the slash).
@@ -134,11 +129,6 @@ pub const SLASH: &[(&str, Where)] = &[
     ("term right", Any),
     ("term bottom", Any),
     ("run", Placed),
-    ("ws add", Placed),
-    ("ws remove", Placed),
-    ("ws save", WORKSPACE_FILE),
-    ("ws open", Placed),
-    ("ws recent", RECENT_WORKSPACES),
     ("hidden", Placed),
     ("ignored", Placed),
     ("set", Any),

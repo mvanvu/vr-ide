@@ -59,7 +59,6 @@ Without the kitty protocol, use `f1` then Enter Edit Mode.
 | `terminal.new` | Terminal: New Terminal | `ctrl+n` in a focused terminal only |
 | `terminal.close` | Terminal: Close Terminal | `ctrl+w` in a focused terminal only (asks first while a program runs) |
 | `focus.editor` | Focus Editor | `f3` (not taken from a focused terminal) |
-| `workspace.add_workspace` | Workspace: Add Workspace… | `shift+f1` (folder picker; adds a folder, closes nothing) |
 
 The terminal panel on the right takes `terminal_width_percent` (40 % by default) of the editor
 column. Drag its left edge to resize. Under 60 columns it moves to the bottom.
@@ -143,11 +142,6 @@ treats NUL as ``ctrl+` ``. Set `terminal_pass_nul = true` to send it to the prog
 | `explorer.move` | Explorer: Move |
 | `edit.indent` | Indent (`tab` in edit mode) |
 | `focus.cycle` | Focus Next Part (`tab` in read mode) |
-| `workspace.add_folder` | Workspace: Add Folder… (opens `/ws add `) |
-| `workspace.remove_folder` | Workspace: Remove Folder (files on disk are never touched) |
-| `workspace.save_as` | Workspace: Save As… (opens `/ws save `) |
-| `workspace.open` | Workspace: Open… (opens `/ws open `) |
-| `workspace.open_recent` | Workspace: Open Recent (opens `/ws recent `) |
 
 A new terminal has no palette entry: use the panel's `+`, or `ctrl+n` in a focused terminal.
 

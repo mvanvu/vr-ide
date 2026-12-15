@@ -485,12 +485,12 @@ fn the_welcome_is_hidden_while_any_tab_is_open() {
 }
 
 #[test]
-fn without_a_folder_the_button_and_its_key_are_shown_with_a_click_area() {
+fn without_a_folder_the_button_is_shown_with_a_click_area() {
     for (w, h) in SIZES {
         let mut app = empty_welcome_app();
         let screen = lines(&mut app, w, h).join("\n");
         assert!(
-            screen.contains("+ Add workspace") && screen.contains("shift+f1"),
+            screen.contains("+ Add workspace") && !screen.contains("shift+f1"),
             "{w}x{h}:\n{screen}"
         );
         assert!(!screen.contains("files"), "{w}x{h}:\n{screen}");

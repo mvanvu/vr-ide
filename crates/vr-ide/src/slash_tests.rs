@@ -66,11 +66,6 @@ fn registry_has_the_phase_1_commands_once() {
         "term right",
         "term bottom",
         "run",
-        "ws add",
-        "ws remove",
-        "ws save",
-        "ws open",
-        "ws recent",
         "hidden",
         "ignored",
         "help",
@@ -108,8 +103,6 @@ fn registry_has_the_phase_1_commands_once() {
 fn parse_finds_the_command_and_its_argument() {
     let (c, a) = parse(crate::i18n::Lang::En, "/run  echo hi ").unwrap();
     assert_eq!((c.name, a.as_str()), ("run", "echo hi"));
-    let (c, a) = parse(crate::i18n::Lang::En, "/ws add ../x").unwrap();
-    assert_eq!((c.name, a.as_str()), ("ws add", "../x"));
     let (c, a) = parse(crate::i18n::Lang::En, "/q!").unwrap();
     assert_eq!((c.name, a.as_str()), ("q!", ""));
     let (c, _) = parse(crate::i18n::Lang::En, "/q").unwrap();
@@ -143,10 +136,6 @@ fn parse_reports_bad_commands_and_arguments() {
     assert_eq!(
         parse(crate::i18n::Lang::En, "/run").unwrap_err(),
         "/run needs <command>"
-    );
-    assert_eq!(
-        parse(crate::i18n::Lang::En, "/ws add   ").unwrap_err(),
-        "/ws add needs <folder>"
     );
     assert_eq!(
         parse(crate::i18n::Lang::En, "/").unwrap_err(),
@@ -236,11 +225,11 @@ fn the_palette_key_opens_the_window_for_slash_commands() {
 #[test]
 fn tab_completes_the_command_name() {
     let (mut app, _) = test_app(Path::new("/p"));
-    slash(&mut app, "/ws a");
+    slash(&mut app, "/save-a");
     key(&mut app, KeyCode::Tab);
     assert_eq!(
         input(&app),
-        "/ws add ",
+        "/save-as ",
         "a command with an argument gets a space"
     );
     let (mut app, _) = test_app(Path::new("/p"));
@@ -632,14 +621,25 @@ fn ws_app() -> (tempfile::TempDir, App) {
     std::fs::write(d.path().join("file.txt"), "x").unwrap();
     let (mut app, _) = test_app(&d.path().join("main"));
     app.recent_workspaces_file = Some(d.path().join("recent.toml"));
-    // A slash command shows its refusal in the palette only when the check answers in time;
-    // a loaded machine must not turn that into the late notice path.
+    // A refusal shows in the notices only when the check answers in time; a loaded machine
+    // must not turn that into the late notice path.
     app.ws_job_wait = Duration::from_secs(30);
     (d, app)
 }
 
 fn root_paths(app: &App) -> Vec<PathBuf> {
     app.workspace.paths()
+}
+
+/// A recent-list entry of the folders `names` (under the temp parent).
+fn folder_entry(d: &tempfile::TempDir, names: &[&str]) -> vr_config::RecentWorkspace {
+    vr_config::RecentWorkspace {
+        file: None,
+        roots: names
+            .iter()
+            .map(|n| d.path().join(n).canonicalize().unwrap())
+            .collect(),
+    }
 }
 
 /// The refusal notices a picker Add Folder of a folder already open leaves, as (level, text).
@@ -672,59 +672,37 @@ fn picker_add_refusal(wait: Duration) -> Vec<(crate::app::NoticeLevel, String)> 
 
 /// A refusal that came late reads and ranks like the one that came in time.
 #[test]
-fn ws_add_from_the_picker_refuses_late_as_it_does_in_time() {
+fn picker_add_refuses_late_as_it_does_in_time() {
     let in_time = picker_add_refusal(Duration::from_secs(30));
     assert_eq!(in_time.len(), 1, "{in_time:?}");
     assert_eq!(in_time[0].0, crate::app::NoticeLevel::Error);
     assert_eq!(picker_add_refusal(Duration::ZERO), in_time);
 }
 
+/// The Add Folder checks (the folder picker's code path): a folder is added, a repeat, a
+/// missing folder and a file are refused with their reason.
 #[test]
-fn ws_add_adds_a_folder_and_refuses_bad_ones() {
+fn add_folder_adds_a_folder_and_refuses_bad_ones() {
+    use crate::folder_picker::{PickFor, PickOutcome};
     let (d, mut app) = ws_app();
-    slash(&mut app, "/ws add ../other");
-    key(&mut app, KeyCode::Enter);
-    assert!(app.palette.is_none(), "{:?}", error(&app));
+    let add = |app: &mut App, name: &str| {
+        app.open_folder_picker("Add Folder", PickFor::AddWorkspace);
+        app.answer_folder_picker(PickOutcome::Picked(d.path().join(name)));
+    };
+    add(&mut app, "other");
     let other = d.path().join("other").canonicalize().unwrap();
-    assert_eq!(root_paths(&app).len(), 2);
+    assert_eq!(root_paths(&app).len(), 2, "{}", notices(&app));
     assert_eq!(root_paths(&app)[1], other);
-    // The W-1 checks: a repeat, a missing folder, a file.
-    for (arg, want) in [
-        ("../other", "is already in the workspace"),
-        ("../missing", "does not exist"),
-        ("../file.txt", "is not a folder"),
+    for (name, want) in [
+        ("other", "is already in the workspace"),
+        ("missing", "does not exist"),
+        ("file.txt", "is not a folder"),
     ] {
-        slash(&mut app, &format!("/ws add {arg}"));
-        key(&mut app, KeyCode::Enter);
-        let e = error(&app).unwrap_or_default();
-        assert!(e.contains(want), "{arg}: {e}");
-        assert_eq!(input(&app), format!("/ws add {arg}"));
-        key(&mut app, KeyCode::Esc);
+        app.notices.clear();
+        add(&mut app, name);
+        assert!(notices(&app).contains(want), "{name}: {}", notices(&app));
     }
     assert_eq!(root_paths(&app).len(), 2);
-}
-
-#[test]
-fn ws_add_tab_completes_folders() {
-    let (_d, mut app) = ws_app();
-    slash(&mut app, "/ws add ../oth");
-    assert_eq!(
-        titles(&app),
-        ["../other/", "../other2/"],
-        "folders only, no file.txt"
-    );
-    key(&mut app, KeyCode::Tab);
-    assert_eq!(input(&app), "/ws add ../other", "the shared prefix first");
-    // D6: a second Tab opens the candidate list, the next one steps to the second.
-    key(&mut app, KeyCode::Tab);
-    assert_eq!(input(&app), "/ws add ../other/");
-    key(&mut app, KeyCode::Tab);
-    assert_eq!(input(&app), "/ws add ../other2/");
-    // Hidden folders only when the name starts with a dot.
-    set(&mut app, "/ws add ../");
-    assert!(!titles(&app).iter().any(|t| t.contains(".hid")));
-    set(&mut app, "/ws add ../.h");
-    assert_eq!(titles(&app), ["../.hid/"]);
 }
 
 pub(crate) fn set(app: &mut App, text: &str) {
@@ -745,118 +723,87 @@ fn save_as_tab_completes_paths() {
     assert_eq!(input(&app), "/save-as src/main.rs");
 }
 
+/// Puts the explorer cursor on the root row of `path`.
+fn cursor_on_root(app: &mut App, path: &Path) {
+    app.tick(Instant::now());
+    app.explorer.cursor = app
+        .explorer
+        .rows
+        .iter()
+        .position(|r| r.depth == 0 && r.path == path)
+        .unwrap_or_else(|| panic!("no root row {}", path.display()));
+}
+
 #[test]
-fn ws_remove_removes_the_named_or_active_root() {
+fn remove_folder_removes_the_root_under_the_cursor_and_the_last_stays() {
+    use crate::commands::explorer_ws::{WsAction, run};
     let (d, mut app) = ws_app();
+    let main = d.path().join("main").canonicalize().unwrap();
     app.add_root(&d.path().join("other")).unwrap();
     app.add_root(&d.path().join("other2")).unwrap();
-    slash(&mut app, "/ws remove ");
-    assert_eq!(titles(&app).len(), 3, "the roots are listed");
-    set(&mut app, "/ws remove other2");
-    key(&mut app, KeyCode::Enter);
-    assert!(app.palette.is_none(), "{:?}", error(&app));
-    assert_eq!(root_paths(&app).len(), 2);
-    slash(&mut app, "/ws remove nope");
-    key(&mut app, KeyCode::Enter);
-    assert_eq!(
-        error(&app).as_deref(),
-        Some("/ws remove: no workspace folder named nope")
-    );
-    key(&mut app, KeyCode::Esc);
-    // No name: the root of the active file.
-    std::fs::write(d.path().join("other/f.txt"), "").unwrap();
-    app.open_path(&d.path().join("other/f.txt")).unwrap();
-    slash(&mut app, "/ws remove");
-    key(&mut app, KeyCode::Enter);
-    assert_eq!(
-        root_paths(&app),
-        [d.path().join("main").canonicalize().unwrap()]
-    );
+    let other2 = d.path().join("other2").canonicalize().unwrap();
+    cursor_on_root(&mut app, &other2);
+    run(&mut app, WsAction::RemoveRoot);
+    assert_eq!(root_paths(&app).len(), 2, "{}", notices(&app));
+    assert!(!root_paths(&app).contains(&other2));
+    let other = d.path().join("other").canonicalize().unwrap();
+    cursor_on_root(&mut app, &other);
+    run(&mut app, WsAction::RemoveRoot);
+    assert_eq!(root_paths(&app), std::slice::from_ref(&main));
     // The last root stays.
-    slash(&mut app, "/ws remove");
-    key(&mut app, KeyCode::Enter);
-    assert_eq!(
-        error(&app).as_deref(),
-        Some("the last folder of the workspace cannot be removed")
+    cursor_on_root(&mut app, &main);
+    app.notices.clear();
+    run(&mut app, WsAction::RemoveRoot);
+    assert_eq!(root_paths(&app), [main]);
+    assert!(
+        notices(&app).contains("the last folder of the workspace cannot be removed"),
+        "{}",
+        notices(&app)
     );
 }
 
 #[test]
-fn ws_save_and_open_round_trip() {
+fn save_current_and_open_entry_round_trip() {
+    use crate::commands::explorer_ws::{open_entry, save_current};
     let (d, mut app) = ws_app();
     app.add_root(&d.path().join("other")).unwrap();
-    slash(&mut app, "/ws save");
-    key(&mut app, KeyCode::Enter);
-    assert_eq!(
-        error(&app).as_deref(),
-        Some("the workspace has no file yet: /ws save <file>")
-    );
-    set(&mut app, "/ws save ../team");
-    key(&mut app, KeyCode::Enter);
-    assert!(app.palette.is_none(), "{:?}", error(&app));
+    let err = save_current(&mut app, "").unwrap_err();
+    assert!(err.contains("type the file"), "{err}");
+    save_current(&mut app, d.path().join("team").to_str().unwrap()).unwrap();
     let file = d.path().join("team.vr-workspace");
     assert!(file.is_file(), "the extension is added");
     // Saving again to the workspace's own file.
-    slash(&mut app, "/ws save");
-    key(&mut app, KeyCode::Enter);
-    assert!(app.palette.is_none(), "{:?}", error(&app));
+    save_current(&mut app, file.to_str().unwrap()).unwrap();
     // An existing other file is not replaced.
-    std::fs::write(d.path().join("keep.vr-workspace"), "roots = []\n").unwrap();
-    slash(&mut app, "/ws save ../keep.vr-workspace");
-    key(&mut app, KeyCode::Enter);
-    assert!(
-        error(&app).unwrap_or_default().contains("exists"),
-        "{:?}",
-        error(&app)
-    );
-    assert_eq!(
-        std::fs::read_to_string(d.path().join("keep.vr-workspace")).unwrap(),
-        "roots = []\n"
-    );
-    key(&mut app, KeyCode::Esc);
+    let keep = d.path().join("keep.vr-workspace");
+    std::fs::write(&keep, "roots = []\n").unwrap();
+    let err = save_current(&mut app, keep.to_str().unwrap()).unwrap_err();
+    assert!(err.contains("exists"), "{err}");
+    assert_eq!(std::fs::read_to_string(&keep).unwrap(), "roots = []\n");
     // Open it from a one-root app.
     let (mut app2, _) = test_app(&d.path().join("other2"));
-    app2.recent_workspaces_file = Some(d.path().join("recent.toml"));
-    slash(&mut app2, "/ws open ../team.vr-workspace");
-    key(&mut app2, KeyCode::Enter);
-    assert!(app2.palette.is_none(), "{:?}", error(&app2));
-    assert_eq!(root_paths(&app2).len(), 2);
-    slash(&mut app2, "/ws open ../nope.vr-workspace");
-    key(&mut app2, KeyCode::Enter);
-    assert!(error(&app2).is_some());
+    app2.ws_job_wait = Duration::from_secs(30);
+    let entry = vr_config::RecentWorkspace {
+        file: Some(file.canonicalize().unwrap()),
+        roots: Vec::new(),
+    };
+    open_entry(&mut app2, &entry).unwrap();
+    assert_eq!(root_paths(&app2).len(), 2, "{}", notices(&app2));
+    assert!(app2.workspace.file().is_some());
+    // A file that is gone is refused.
+    let gone = vr_config::RecentWorkspace {
+        file: Some(d.path().join("nope.vr-workspace")),
+        roots: Vec::new(),
+    };
+    assert!(open_entry(&mut app2, &gone).is_err());
 }
 
 #[test]
-fn ws_recent_lists_and_opens_by_number() {
+fn open_entry_of_a_folder_replaces_the_workspace_with_it() {
     let (d, mut app) = ws_app();
     app.add_root(&d.path().join("other")).unwrap();
-    app.remember_workspace();
-    let (mut app2, _) = test_app(&d.path().join("other2"));
-    app2.recent_workspaces_file = Some(d.path().join("recent.toml"));
-    app2.recent_workspaces = app.recent_workspaces.clone();
-    slash(&mut app2, "/ws recent");
-    key(&mut app2, KeyCode::Enter);
-    assert_eq!(app2.focus, Focus::Palette, "no number: the list");
-    assert_eq!(input(&app2), "/ws recent ");
-    assert_eq!(titles(&app2).len(), 1, "{:?}", titles(&app2));
-    assert!(titles(&app2)[0].starts_with("1  "));
-    key(&mut app2, KeyCode::Enter);
-    assert!(app2.palette.is_none(), "{:?}", error(&app2));
-    assert_eq!(root_paths(&app2).len(), 2);
-    slash(&mut app2, "/ws recent 9");
-    key(&mut app2, KeyCode::Enter);
-    assert_eq!(
-        error(&app2).as_deref(),
-        Some("/ws recent: no recent workspace 9")
-    );
-}
-
-#[test]
-fn ws_open_a_folder_replaces_the_workspace_with_it() {
-    let (d, mut app) = ws_app();
-    app.add_root(&d.path().join("other")).unwrap();
-    set_input_and_enter(&mut app, "/ws open ../other2");
-    assert!(app.palette.is_none(), "{:?}", error(&app));
+    let entry = folder_entry(&d, &["other2"]);
+    crate::commands::explorer_ws::open_entry(&mut app, &entry).unwrap();
     let other2 = d.path().join("other2").canonicalize().unwrap();
     assert_eq!(
         root_paths(&app),
@@ -872,46 +819,16 @@ fn ws_open_a_folder_replaces_the_workspace_with_it() {
     );
 }
 
+/// Opening the open workspace from its row changes nothing: the tab stays, a notice says so.
 #[test]
-fn ws_open_still_opens_a_workspace_file_after_a_folder() {
-    let (d, mut app) = ws_app();
-    app.add_root(&d.path().join("other")).unwrap();
-    set_input_and_enter(&mut app, "/ws save ../team");
-    set_input_and_enter(&mut app, "/ws open ../other2");
-    assert_eq!(root_paths(&app).len(), 1, "{:?}", error(&app));
-    set_input_and_enter(&mut app, "/ws open ../team.vr-workspace");
-    assert!(app.palette.is_none(), "{:?}", error(&app));
-    assert_eq!(root_paths(&app).len(), 2);
-    assert!(app.workspace.file().is_some());
-}
-
-#[test]
-fn ws_open_refuses_a_file_that_is_not_a_workspace() {
-    let (d, mut app) = ws_app();
-    let before = root_paths(&app);
-    set_input_and_enter(&mut app, "/ws open ../file.txt");
-    let e = error(&app).unwrap_or_default();
-    assert!(
-        e.contains("file.txt is not a folder or a .vr-workspace file"),
-        "{e}"
-    );
-    assert_eq!(input(&app), "/ws open ../file.txt", "the text is kept");
-    key(&mut app, KeyCode::Esc);
-    set_input_and_enter(&mut app, "/ws open ../missing");
-    let e = error(&app).unwrap_or_default();
-    assert!(e.contains("does not exist"), "{e}");
-    key(&mut app, KeyCode::Esc);
-    assert_eq!(root_paths(&app), before);
-    let _ = d;
-}
-
-#[test]
-fn ws_open_of_the_open_folder_changes_nothing() {
+fn opening_the_open_workspace_changes_nothing() {
+    use crate::commands::explorer_ws::{WsAction, run, sync};
     let (d, mut app) = ws_app();
     std::fs::write(d.path().join("main/a.txt"), "a\n").unwrap();
     app.open_path(&d.path().join("main/a.txt")).unwrap();
-    set_input_and_enter(&mut app, "/ws open .");
-    assert!(app.palette.is_none(), "{:?}", error(&app));
+    app.recent_workspaces.entries = vec![app.workspace.recent_entry()];
+    sync(&mut app);
+    run(&mut app, WsAction::Open(0));
     assert_eq!(app.docs.len(), 1, "the tab stays open");
     assert!(
         notices(&app).contains("is already the open workspace"),
@@ -921,7 +838,7 @@ fn ws_open_of_the_open_folder_changes_nothing() {
 }
 
 #[test]
-fn ws_open_a_folder_asks_about_unsaved_files_first() {
+fn open_entry_asks_about_unsaved_files_first() {
     let (d, mut app) = ws_app();
     std::fs::write(d.path().join("main/a.txt"), "a\n").unwrap();
     app.recovery_dir = Some(d.path().join("recovery"));
@@ -930,7 +847,7 @@ fn ws_open_a_folder_asks_about_unsaved_files_first() {
     typ(&mut app, "x");
     key(&mut app, KeyCode::Esc);
     let before = root_paths(&app);
-    set_input_and_enter(&mut app, "/ws open ../other");
+    crate::commands::explorer_ws::open_entry(&mut app, &folder_entry(&d, &["other"])).unwrap();
     let Some(crate::ui::dialog::DialogWidget::Confirm(c)) = app.dialog.as_ref().map(|d| &d.widget)
     else {
         panic!("unsaved files are asked about: {}", notices(&app));
@@ -940,14 +857,16 @@ fn ws_open_a_folder_asks_about_unsaved_files_first() {
     assert!(app.docs[0].is_modified(), "the edit is still there");
 }
 
-/// A terminal still runs in the old folder: `/ws open` asks before closing it (Cancel keeps it).
+/// A terminal still runs in the old folder: opening another workspace asks before closing it
+/// (Cancel keeps it).
 #[test]
-fn ws_open_a_folder_asks_before_closing_terminals() {
+fn open_entry_asks_before_closing_terminals() {
     let (d, mut app) = ws_app();
     app.terminal.shell = Some(PathBuf::from("/bin/sh"));
     crate::commands::terminal::new_terminal(&mut app);
     let before = root_paths(&app);
-    set_input_and_enter(&mut app, "/ws open ../other");
+    let entry = folder_entry(&d, &["other"]);
+    crate::commands::explorer_ws::open_entry(&mut app, &entry).unwrap();
     let Some(crate::ui::dialog::DialogWidget::Confirm(c)) = app.dialog.as_ref().map(|d| &d.widget)
     else {
         panic!("the open terminal is asked about: {}", notices(&app));
@@ -958,24 +877,12 @@ fn ws_open_a_folder_asks_before_closing_terminals() {
     key(&mut app, KeyCode::Enter);
     assert_eq!(root_paths(&app), before);
     assert_eq!(app.terminal.tabs.len(), 1);
-    set_input_and_enter(&mut app, "/ws open ../other");
+    crate::commands::explorer_ws::open_entry(&mut app, &entry).unwrap();
     key(&mut app, KeyCode::Left);
     key(&mut app, KeyCode::Enter);
     let other = d.path().join("other").canonicalize().unwrap();
     assert_eq!(root_paths(&app), [other]);
     assert!(app.terminal.tabs.is_empty());
-}
-
-#[test]
-fn ws_open_tab_offers_folders_and_workspace_files() {
-    let (d, mut app) = ws_app();
-    std::fs::write(d.path().join("team.vr-workspace"), "roots = []\n").unwrap();
-    slash(&mut app, "/ws open ../");
-    let t = titles(&app);
-    for want in ["../other/", "../other2/", "../team.vr-workspace"] {
-        assert!(t.iter().any(|x| x == want), "{want} in {t:?}");
-    }
-    assert!(!t.iter().any(|x| x.contains("file.txt")), "{t:?}");
 }
 
 // ---- docs, snapshots --------------------------------------------------------------------------
@@ -1148,36 +1055,38 @@ fn run_opens_a_new_tab_when_a_program_holds_the_active_terminal() {
 }
 
 #[test]
-fn ws_save_refuses_a_workspace_file_changed_since_it_was_opened() {
+fn save_current_refuses_a_workspace_file_changed_since_it_was_opened() {
+    use crate::commands::explorer_ws::{open_entry, save_current};
     let (d, mut app) = ws_app();
     app.add_root(&d.path().join("other")).unwrap();
-    set_input_and_enter(&mut app, "/ws save ../team");
-    let file = d.path().join("team.vr-workspace");
+    let name = d.path().join("team.vr-workspace");
+    let name = name.to_str().unwrap();
+    save_current(&mut app, name).unwrap();
+    let file = d.path().join("team.vr-workspace").canonicalize().unwrap();
+    let entry = vr_config::RecentWorkspace {
+        file: Some(file.clone()),
+        roots: Vec::new(),
+    };
     // Opened from the file, then the file is edited by hand (or by another window).
     let (mut app2, _) = test_app(&d.path().join("other2"));
     app2.recent_workspaces_file = Some(d.path().join("recent.toml"));
     app2.ws_job_wait = Duration::from_secs(30);
-    set_input_and_enter(&mut app2, "/ws open ../team.vr-workspace");
-    assert!(app2.palette.is_none(), "{:?}", error(&app2));
+    open_entry(&mut app2, &entry).unwrap();
+    assert!(app2.workspace.file().is_some(), "{}", notices(&app2));
     let edited = format!("{}# hand edit\n", std::fs::read_to_string(&file).unwrap());
     std::fs::write(&file, &edited).unwrap();
-    set_input_and_enter(&mut app2, "/ws save");
-    let e = error(&app2).unwrap_or_default();
+    let e = save_current(&mut app2, name).unwrap_err();
     assert!(e.contains("changed on disk"), "{e}");
     assert_eq!(std::fs::read_to_string(&file).unwrap(), edited, "kept");
-    key(&mut app2, KeyCode::Esc);
     // The first window saved it last; its own save is refused the same way.
-    set_input_and_enter(&mut app, "/ws save");
-    assert!(error(&app).unwrap_or_default().contains("changed on disk"));
+    let e = save_current(&mut app, name).unwrap_err();
+    assert!(e.contains("changed on disk"), "{e}");
     assert_eq!(std::fs::read_to_string(&file).unwrap(), edited);
-    key(&mut app, KeyCode::Esc);
     // Opened again: the version is the one shown, so the save goes through.
-    set_input_and_enter(&mut app2, "/ws open ../team.vr-workspace");
-    set_input_and_enter(&mut app2, "/ws save");
-    assert!(app2.palette.is_none(), "{:?}", error(&app2));
+    open_entry(&mut app2, &entry).unwrap();
+    save_current(&mut app2, name).unwrap();
     // And a second save onto its own last save needs no reopen.
-    set_input_and_enter(&mut app2, "/ws save");
-    assert!(app2.palette.is_none(), "{:?}", error(&app2));
+    save_current(&mut app2, name).unwrap();
 }
 
 /// F1 (or the palette command when a terminal has the keys), `text`, Enter.
@@ -1359,8 +1268,7 @@ fn save_as_completion_of_a_server_file_lists_no_local_folder() {
 
 /// AC-S2, SEC-S1, SEC-S2: a live SSH place's file completes from that server's folder of the
 /// same path, through the place's own file system; this disk's names never show. A LOCAL
-/// listing of the same folder held by the window (`/ws add` is the window's own workspace)
-/// is never served for the server folder.
+/// listing of the same folder is never served for the server folder.
 #[test]
 fn save_as_completion_lists_the_server_folder_of_a_live_place() {
     let mut f = placed();
@@ -1369,9 +1277,7 @@ fn save_as_completion_lists_the_server_folder_of_a_live_place() {
     assert_eq!(titles(app), ["local-only.txt"], "a LOCAL file: this disk");
     key(app, KeyCode::Esc);
     on_place(app, f.ssh);
-    slash(app, "/ws add ");
-    assert_eq!(titles(app), ["src/"], "/ws: the window's own folder");
-    set(app, "/save-as s");
+    slash(app, "/save-as s");
     assert_eq!(titles(app), ["server-only.txt", "src/"]);
     set(app, "/save-as l");
     assert_eq!(titles(app), ["/save-as [path]"], "no candidate");
@@ -1382,24 +1288,7 @@ fn save_as_completion_lists_the_server_folder_of_a_live_place() {
     assert!(at(app, "~alice/x").is_err());
 }
 
-/// SEC-S2: `/ws remove` without a name removes the active file's root only when that file is
-/// the window's own: a server file of the same path is refused, every root kept.
-#[test]
-fn ws_remove_without_a_name_never_follows_a_server_file() {
-    let mut f = placed();
-    let app = &mut f.app;
-    on_place(app, f.ssh);
-    slash(app, "/ws remove");
-    key(app, KeyCode::Enter);
-    let want = app.tf(
-        "slash.ws_remove_other_place",
-        &[("place", &"SSH: bob@devbox")],
-    );
-    assert_eq!(error(app), Some(want));
-    assert_eq!(root_paths(app), [f.w.clone(), f.other.clone()]);
-}
-
-/// SEC-S2: Workspace: Remove Folder on the root row of an SSH section whose folder has the path
+/// SEC-S2: Remove Folder from Workspace on the root row of an SSH section whose folder has the path
 /// of a local root removes nothing: one notice names the section. On the window's own root
 /// row it removes that root.
 #[test]
@@ -1415,7 +1304,7 @@ fn remove_folder_on_a_section_root_keeps_the_local_root_of_the_same_path() {
     app.explorer.cursor = row;
     app.focus = Focus::Explorer;
     app.notices.clear();
-    assert!(app.run_command("workspace.remove_folder", crate::commands::CmdArgs::None));
+    crate::commands::explorer_ws::run(app, crate::commands::explorer_ws::WsAction::RemoveRoot);
     assert_eq!(root_paths(app), [f.w.clone(), f.other.clone()]);
     let want = app.tf("explorer.other_place", &[("place", &"SSH: bob@devbox")]);
     assert_eq!(notices(app), want);
@@ -1426,7 +1315,7 @@ fn remove_folder_on_a_section_root_keeps_the_local_root_of_the_same_path() {
         .position(|r| r.place == app.explorer.place && r.depth == 0 && r.path == f.w)
         .expect("the window's root row");
     app.explorer.cursor = own;
-    assert!(app.run_command("workspace.remove_folder", crate::commands::CmdArgs::None));
+    crate::commands::explorer_ws::run(app, crate::commands::explorer_ws::WsAction::RemoveRoot);
     assert_eq!(root_paths(app), [f.other.clone()]);
 }
 
@@ -1823,18 +1712,5 @@ mod same_path_decoys {
         key(&mut f.app, KeyCode::Enter);
         let got = f.clip.contents().unwrap();
         assert!(got == "deep.txt" || got == "src/deep.txt", "{got}");
-    }
-
-    #[test]
-    fn ws_remove_no_name_with_server_file_keeps_roots_and_disks() {
-        let mut f = decoyed();
-        let server = server_dir_of(&f.w);
-        open_dup_on_server(&mut f);
-        let before = snap(&[&f.w, &f.other, &server]);
-        slash(&mut f.app, "/ws remove");
-        key(&mut f.app, KeyCode::Enter);
-        assert!(error(&f.app).is_some());
-        assert_eq!(root_paths(&f.app), [f.w.clone(), f.other.clone()]);
-        assert_eq!(snap(&[&f.w, &f.other, &server]), before);
     }
 }

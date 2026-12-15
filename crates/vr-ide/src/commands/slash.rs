@@ -18,16 +18,12 @@ use vr_core::place::{At, PlaceId};
 pub enum ArgKind {
     /// Nothing; any text after the name is an error.
     None,
-    /// A path, completed from the disk with Tab. `dirs`: only folders are offered.
-    Path { required: bool, dirs: bool },
+    /// A path, completed from the disk with Tab.
+    Path { required: bool },
     /// Free text, sent as typed (`/run`).
     Text,
     /// One of a fixed list.
     Choice(&'static [&'static str]),
-    /// Optional: a root of the workspace by name (default: the root of the active file).
-    Root,
-    /// Optional: the number of a recent workspace (no number: the list is shown).
-    Recent,
     /// Optional: the number (or part of the path) of a recently opened file.
     RecentFile,
     /// A language id with a compiled-in grammar.
@@ -40,7 +36,7 @@ impl ArgKind {
     pub fn required(self) -> bool {
         matches!(
             self,
-            ArgKind::Path { required: true, .. }
+            ArgKind::Path { required: true }
                 | ArgKind::Text
                 | ArgKind::Choice(_)
                 | ArgKind::Language
@@ -52,11 +48,7 @@ impl ArgKind {
     fn picks_from_list(self) -> bool {
         matches!(
             self,
-            ArgKind::Choice(_)
-                | ArgKind::Root
-                | ArgKind::Recent
-                | ArgKind::RecentFile
-                | ArgKind::Language
+            ArgKind::Choice(_) | ArgKind::RecentFile | ArgKind::Language
         )
     }
 }
@@ -64,9 +56,9 @@ impl ArgKind {
 /// One slash command.
 #[derive(Debug, Clone, Copy)]
 pub struct SlashCommand {
-    /// Without the slash; may hold a space ("ws add").
+    /// Without the slash; may hold a space ("term right").
     pub name: &'static str,
-    /// Argument hint shown after the name ("<folder>", "[path]"), "" for none.
+    /// Argument hint shown after the name ("<command>", "[path]"), "" for none.
     pub args: &'static str,
     pub arg: ArgKind,
     pub description: &'static str,
@@ -118,10 +110,7 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
     cmd(
         "save-as",
         "[path]",
-        ArgKind::Path {
-            required: false,
-            dirs: false,
-        },
+        ArgKind::Path { required: false },
         "Save under another name (no path: the Save As prompt)",
         save_as,
     ),
@@ -236,50 +225,6 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
         ArgKind::Text,
         "Type the command and Enter into the terminal (opens one)",
         run,
-    ),
-    cmd(
-        "ws add",
-        "<folder>",
-        ArgKind::Path {
-            required: true,
-            dirs: true,
-        },
-        "Add a folder to the workspace",
-        ws_add,
-    ),
-    cmd(
-        "ws remove",
-        "[root]",
-        ArgKind::Root,
-        "Remove a workspace folder (default: the active file's)",
-        ws_remove,
-    ),
-    cmd(
-        "ws save",
-        "[file]",
-        ArgKind::Path {
-            required: false,
-            dirs: false,
-        },
-        "Save the workspace folders to a .vr-workspace file",
-        ws_save,
-    ),
-    cmd(
-        "ws open",
-        "<folder|file>",
-        ArgKind::Path {
-            required: true,
-            dirs: false,
-        },
-        "Open a folder or a .vr-workspace file as the workspace",
-        ws_open,
-    ),
-    cmd(
-        "ws recent",
-        "[n]",
-        ArgKind::Recent,
-        "Open a recent workspace (no number: list them)",
-        ws_recent,
     ),
     cmd(
         "hidden",
@@ -453,7 +398,7 @@ pub enum Submit {
 /// Enter: a complete command runs; a partial name takes the highlighted command (run when it
 /// needs no argument); an empty choice takes the highlighted value.
 pub fn submit(lang: crate::i18n::Lang, input: &str, rows: &[Row], selected: usize) -> Submit {
-    // A listed choice with nothing typed yet ("/ws recent "): the highlighted value.
+    // A listed choice with nothing typed yet ("/recent "): the highlighted value.
     if let Some((c, typed)) = in_argument(input)
         && typed.is_empty()
         && c.arg.picks_from_list()
@@ -485,29 +430,11 @@ pub fn submit(lang: crate::i18n::Lang, input: &str, rows: &[Row], selected: usiz
 fn candidates(app: &App, c: &SlashCommand, arg: &str) -> Vec<(String, String)> {
     match c.arg {
         ArgKind::None | ArgKind::Text => Vec::new(),
-        ArgKind::Path { dirs, .. } => path_candidates(app, c, arg, dirs),
+        ArgKind::Path { .. } => path_candidates(app, c, arg),
         ArgKind::Choice(list) => list
             .iter()
             .filter(|v| v.starts_with(arg))
             .map(|v| (v.to_string(), v.to_string()))
-            .collect(),
-        ArgKind::Root => app
-            .workspace
-            .roots()
-            .iter()
-            .filter(|r| r.name.starts_with(arg))
-            .filter_map(|r| {
-                let label = format!("{}  {}", r.name, r.local_path()?.display());
-                Some((r.name.clone(), label))
-            })
-            .collect(),
-        ArgKind::Recent => app
-            .recent_workspaces
-            .entries
-            .iter()
-            .enumerate()
-            .map(|(i, e)| ((i + 1).to_string(), recent_label(i, e)))
-            .filter(|(v, _)| v.starts_with(arg))
             .collect(),
         ArgKind::RecentFile => app
             .recent_files
@@ -565,19 +492,6 @@ fn setting_candidates(app: &App, arg: &str) -> Vec<(String, String)> {
         .filter(|v| v.starts_with(value))
         .map(|v| (format!("{name} {v}"), v.to_string()))
         .collect()
-}
-
-fn recent_label(i: usize, e: &vr_config::RecentWorkspace) -> String {
-    let what = match &e.file {
-        Some(f) => f.display().to_string(),
-        None => e
-            .roots
-            .iter()
-            .map(|r| r.display().to_string())
-            .collect::<Vec<_>>()
-            .join(", "),
-    };
-    format!("{}  {what}", i + 1)
 }
 
 /// One folder's entries as path completion needs them: (name, is a folder), sorted by name.
@@ -727,16 +641,10 @@ fn expand_home(arg: &str) -> PathBuf {
     }
 }
 
-/// The folder `/ws add` and `/ws open` take: a path of the place `/ws` names
-/// ([`arg_place`]: the window's own workspace, LOCAL).
-fn ws_path(app: &App, arg: &str) -> Result<PathBuf, String> {
-    resolve_arg_at(app, arg_place(app, "ws"), arg)
-}
-
 /// The place the path argument of slash command `name` names, decided by code (USER-13):
 /// `/save-as` the active document's ([`super::file::typed_place`]), `/run` the place its
-/// line runs on (the active terminal it types into, else a new one's), every other path
-/// (`/ws …`) the window's own workspace.
+/// line runs on (the active terminal it types into, else a new one's), every other
+/// path the window's own workspace.
 pub(crate) fn arg_place(app: &App, name: &str) -> PlaceId {
     match name {
         "save-as" => super::file::typed_place(app),
@@ -763,12 +671,6 @@ fn active_file_place(app: &App) -> Option<PlaceId> {
     let view = app.views.get(app.active)?;
     (app.active < app.docs.len() && view.title.is_none())
         .then(|| super::file::doc_place(app, app.active))
-}
-
-/// The shown name of SSH place `place`: `SSH: <target>`, the validated target (SEC-S8).
-fn place_name(app: &App, place: PlaceId) -> String {
-    let target = app.places.ssh(place).map_or("", |s| s.target.as_str());
-    super::explorer::section_title(target)
 }
 
 /// The folder a relative path of `place` starts from: the root of the active file when that
@@ -877,14 +779,7 @@ pub fn prepare(app: &mut App, input: &str) {
 
 /// Entries of the folder part of `arg` whose name starts with the rest; folders end in `/`.
 /// Hidden entries only when the typed name starts with a dot.
-/// `workspaces`: folders and `.vr-workspace` files only (`/ws open`, as Tab offers them).
-fn path_candidates(
-    app: &App,
-    c: &SlashCommand,
-    arg: &str,
-    dirs_only: bool,
-) -> Vec<(String, String)> {
-    let workspaces = c.name == "ws open";
+fn path_candidates(app: &App, c: &SlashCommand, arg: &str) -> Vec<(String, String)> {
     let place = arg_place(app, c.name);
     let (dir_part, prefix, base) = split_path_arg(app, place, arg);
     let held = app
@@ -903,12 +798,10 @@ fn path_candidates(
     listing
         .entries
         .iter()
-        .filter(|(name, is_dir)| {
+        .filter(|(name, _)| {
             name.starts_with(prefix)
                 && (!name.starts_with('.') || prefix.starts_with('.'))
                 && !name.chars().any(crate::ui::safe_text::is_unsafe_char)
-                && (*is_dir
-                    || !dirs_only && (!workspaces || vr_config::is_workspace_file(Path::new(name))))
         })
         .take(PATH_LIMIT)
         .map(|(name, is_dir)| {
@@ -1049,144 +942,6 @@ fn term_bottom(app: &mut App, _: &str) -> Result<(), String> {
 fn run(app: &mut App, line: &str) -> Result<(), String> {
     one_line(app, "run", line)?;
     super::terminal::type_line(app, line, LineTarget::Active)
-}
-
-/// The W-1 checks apply: a missing folder, a file, a repeat or a folder nested in (or
-/// holding) a root is refused with one message naming that root (D-WS2-2); nothing asks.
-fn ws_add(app: &mut App, arg: &str) -> Result<(), String> {
-    let path = ws_path(app, arg)?;
-    // The checks run off the UI thread (W-2); a slow answer comes later as a notice.
-    match app.add_root_checked(&path) {
-        Some(Err(e)) => Err(e.message(app.lang())),
-        Some(Ok(_)) | None => Ok(()),
-    }
-}
-
-/// Nothing on disk is touched and no tab is closed (W-1).
-fn ws_remove(app: &mut App, arg: &str) -> Result<(), String> {
-    let id = if arg.is_empty() {
-        // The active file's root only when the file is the window's own: a server file's
-        // path never picks a local folder of the same path (SEC-S2).
-        if let Some(p) = active_file_place(app).filter(|p| !p.is_local()) {
-            return Err(app.tf(
-                "slash.ws_remove_other_place",
-                &[("place", &place_name(app, p))],
-            ));
-        }
-        app.active_root()
-            .ok_or_else(|| app.t("slash.ws_no_folder").to_string())?
-            .id
-    } else {
-        let path = resolve_arg(app, arg);
-        app.workspace
-            .roots()
-            .iter()
-            .find(|r| r.name == arg || r.local_path() == Some(path.as_path()))
-            .map(|r| r.id)
-            .ok_or_else(|| app.tf("slash.ws_remove_none", &[("arg", &arg)]))?
-    };
-    let root = app.remove_root(id).map_err(|e| e.message(app.lang()))?;
-    app.info(app.tf("ws.removed_short", &[("name", &root.name)]));
-    Ok(())
-}
-
-/// No name: the workspace's own file, replacing only the version opened or saved last (a
-/// later change is refused). A name gets the `.vr-workspace` extension when it has none;
-/// another existing file is never replaced. `pub(crate)` for the place test past the command
-/// guard.
-pub(crate) fn ws_save(app: &mut App, arg: &str) -> Result<(), String> {
-    let own = app.workspace.file().map(Path::to_path_buf);
-    let path = if arg.is_empty() {
-        own.clone().ok_or(app.t("slash.ws_no_file"))?
-    } else {
-        let p = resolve_arg(app, arg);
-        if vr_config::is_workspace_file(&p) {
-            p
-        } else {
-            let mut s = p.into_os_string();
-            s.push(format!(".{}", vr_config::WORKSPACE_EXT));
-            PathBuf::from(s)
-        }
-    };
-    // The file is on the active place's disk: a server's is `NotLocal` before any I/O, also
-    // when this runs past the command guard (`/ws save` is local-only).
-    let local = At::new(app.active_place(), &path)
-        .local()
-        .ok_or_else(|| format!("{}: {}", path.display(), vr_core::DocError::NotLocal))?;
-    // place: guarded (/ws save is LocalOnly)
-    let is_own = own.is_some_and(|f| f == path || path.canonicalize().is_ok_and(|p| p == f));
-    // Its own file: only the version read or written last is replaced (D244); a hand edit or
-    // another window's save since then is refused, never overwritten.
-    let changed = changed_on_disk(app, &path);
-    let seen = if is_own {
-        Some(
-            *app.workspace
-                .file_version()
-                .ok_or_else(|| changed.clone())?,
-        )
-    } else {
-        None
-    };
-    app.save_workspace(&local, seen.as_ref()).map_err(|e| {
-        if is_own && e.ends_with(&vr_core::DocError::ChangedOnDisk.to_string()) {
-            changed
-        } else {
-            e
-        }
-    })?;
-    app.info(app.tf("slash.ws_saved", &[("path", &path.display())]));
-    Ok(())
-}
-
-fn changed_on_disk(app: &App, path: &Path) -> String {
-    app.tf("slash.ws_changed_on_disk", &[("path", &path.display())])
-}
-
-/// A folder replaces the workspace as its only root, a `.vr-workspace` file opens its roots.
-/// Open terminals, then unsaved files, ask first ([`App::open_workspace`]).
-fn ws_open(app: &mut App, arg: &str) -> Result<(), String> {
-    let path = ws_path(app, arg)?;
-    // A path of the place `/ws` names: if that is ever a server's, it is `NotLocal` before any
-    // read, never opened as a path of this disk.
-    let file = At::new(arg_place(app, "ws"), &path)
-        .local()
-        .ok_or_else(|| format!("{}: {}", path.display(), vr_core::DocError::NotLocal))?;
-    // Checked and read off the UI thread (W-2): a FIFO or a dead mount never hangs the window.
-    let lang = app.lang();
-    app.open_folder_or_workspace(file)
-        .map_err(|e| e.message(lang))
-}
-
-fn ws_recent(app: &mut App, arg: &str) -> Result<(), String> {
-    if arg.is_empty() {
-        palette::open(app);
-        set_input(app, "/ws recent ");
-        return Ok(());
-    }
-    let entry = arg
-        .parse::<usize>()
-        .ok()
-        .and_then(|n| n.checked_sub(1))
-        .and_then(|i| app.recent_workspaces.entries.get(i))
-        .cloned()
-        .ok_or_else(|| app.tf("slash.ws_recent_none", &[("arg", &arg)]))?;
-    open_recent_workspace(app, &entry)
-}
-
-/// Opens a recent-list entry (`/ws recent n`) in place of the open workspace; its file or
-/// folders are read off the UI thread. The welcome screen's row adds them instead
-/// ([`App::add_recent_workspace`]).
-pub fn open_recent_workspace(
-    app: &mut App,
-    entry: &vr_config::RecentWorkspace,
-) -> Result<(), String> {
-    // Recent workspaces are folders of this disk (SEC-R8): refused in a remote window here too.
-    if !app.place_allows(crate::place_table::RECENT_WORKSPACES) {
-        return Ok(());
-    }
-    let lang = app.lang();
-    app.open_workspace_from(entry.file.clone(), entry.roots.clone())
-        .map_err(|e| e.message(lang))
 }
 
 fn hidden(app: &mut App, _: &str) -> Result<(), String> {

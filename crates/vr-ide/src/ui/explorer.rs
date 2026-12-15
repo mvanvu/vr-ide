@@ -18,9 +18,6 @@ use crate::theme::{ExplorerKind, Theme};
 /// Cells of indentation per tree level.
 const INDENT: usize = 2;
 
-/// After the name of a row matched by .gitignore (shown with explorer.toggle_ignored).
-const IGNORED_MARK: &str = " ·";
-
 /// After the name of a workspace root whose folder is gone (W-2).
 const MISSING_MARK: &str = " (missing)";
 
@@ -54,43 +51,26 @@ pub fn render(buf: &mut Buffer, area: Rect, app: &mut App, theme: &Theme) {
     ex.drawn_top = ex.top;
     let inner = area.width - 1;
     buf.set_style(Rect::new(area.x, area.y, inner, area.height), theme.text);
-    if ex.roots.is_empty() && ex.sections.is_empty() && ex.ssh.is_none() {
-        // No folder (AC-1): a short hint and the key of the welcome screen's button.
-        let key = app
-            .display_key(crate::ui::welcome::ADD_WORKSPACE_COMMAND)
-            .map_or_else(
-                || "/ws open".to_string(),
-                |k| app.tf("explorer.add_one", &[("key", &k)]),
-            );
-        for (dy, (text, style)) in [
-            (app.t("welcome.no_folder"), theme.dim),
-            (key.as_str(), theme.dim),
-        ]
-        .into_iter()
-        .enumerate()
-        .take(height)
-        {
-            buf.set_stringn(
-                area.x + 1,
-                area.y + dy as u16,
-                text,
-                usize::from(inner.saturating_sub(1)),
-                style,
-            );
-        }
+    let no_section = ex.ssh.is_none() && ex.ws.is_none();
+    if ex.roots.is_empty() && ex.sections.is_empty() && no_section {
+        // No folder and no section (AC-1): the short hint alone.
+        buf.set_stringn(
+            area.x + 1,
+            area.y,
+            app.t("welcome.no_folder"),
+            usize::from(inner.saturating_sub(1)),
+            theme.dim,
+        );
         return;
     }
     if hint > 0 {
-        let key = app
-            .display_key(crate::ui::welcome::ADD_WORKSPACE_COMMAND)
-            .map_or_else(
-                || "/ws open".to_string(),
-                |k| app.tf("explorer.add_one", &[("key", &k)]),
-            );
-        for (dy, text) in [app.t("welcome.no_folder"), key.as_str()]
-            .into_iter()
-            .enumerate()
-        {
+        // No folder: the hint names the WORKSPACES section's `+` when it is drawn.
+        let add = if ex.ws.is_some() {
+            app.t("explorer.add_one")
+        } else {
+            ""
+        };
+        for (dy, text) in [app.t("welcome.no_folder"), add].into_iter().enumerate() {
             buf.set_stringn(
                 area.x + 1,
                 area.y + dy as u16,
@@ -164,15 +144,9 @@ pub fn render(buf: &mut Buffer, area: Rect, app: &mut App, theme: &Theme) {
                 display_name(row)
             }
         );
-        // Ignored rows and missing roots are also marked in text, so the flag shows without
-        // colours; the marker is kept when a long name is cut.
-        let marker = if row.missing {
-            MISSING_MARK
-        } else if row.ignored {
-            IGNORED_MARK
-        } else {
-            ""
-        };
+        // A missing root is also marked in text, so the flag shows without colours; the marker
+        // is kept when a long name is cut. Ignored rows are only dimmed (REQ-UI3 14).
+        let marker = if row.missing { MISSING_MARK } else { "" };
         let room = usize::from(inner).saturating_sub(marker.chars().count());
         let shown = format!("{}{marker}", fit(&text, room));
         buf.set_stringn(area.x, y, shown, usize::from(inner), style);
@@ -232,17 +206,21 @@ fn ssh_line(buf: &mut Buffer, p: &Paint, ex: &Explorer, row: &Row, kind: &SshRow
     match kind {
         SshRowKind::Header => {
             let refused = ex.ssh.as_ref().is_some_and(|v| v.store_refused.is_some());
-            let room = match close_x(p.area) {
-                Some(x) => usize::from(x.saturating_sub(p.area.x + 1)),
-                None => inner,
-            };
             let name = crate::i18n::t(p.lang, "ssh_conn.section");
-            let title = p.tone(theme.dim).add_modifier(Modifier::BOLD);
-            buf.set_stringn(p.area.x, p.y, fit(name, room), room, title);
-            if let Some(x) = close_x(p.area) {
-                let plus = if refused { theme.dim } else { theme.text };
-                buf.set_string(x, p.y, "+", p.tone(plus));
-            }
+            section_header(buf, p, name, !refused);
+        }
+        SshRowKind::WsHeader => {
+            section_header(buf, p, crate::i18n::t(p.lang, "ws.section"), true);
+        }
+        SshRowKind::WsAddRow => {
+            let text = format!("  {}", crate::i18n::t(p.lang, "ws.add_row"));
+            buf.set_stringn(p.area.x, p.y, fit(&text, inner), inner, p.tone(theme.dim));
+        }
+        SshRowKind::Workspace(i) => {
+            let Some(e) = ex.ws.as_ref().and_then(|v| v.entries.get(*i)) else {
+                return;
+            };
+            ws_row(buf, p, e);
         }
         SshRowKind::AddRow => {
             let text = format!("  {}", crate::i18n::t(p.lang, "ssh_conn.add_row"));
@@ -308,6 +286,50 @@ fn ssh_line(buf: &mut Buffer, p: &Paint, ex: &Explorer, row: &Row, kind: &SshRow
                 buf.set_stringn(tx, p.y, fit(&target, tw), tw, p.tone(theme.dim));
             }
         }
+    }
+}
+
+/// A section header: its title in the dim tone, bold, and the `+` two cells left of the
+/// separator (`plus_on`: drawn in the text tone, else dimmed).
+fn section_header(buf: &mut Buffer, p: &Paint, name: &str, plus_on: bool) {
+    let theme = p.theme;
+    let room = match close_x(p.area) {
+        Some(x) => usize::from(x.saturating_sub(p.area.x + 1)),
+        None => usize::from(p.area.width - 1),
+    };
+    let title = p.tone(theme.dim).add_modifier(Modifier::BOLD);
+    buf.set_stringn(p.area.x, p.y, fit(name, room), room, title);
+    if let Some(x) = close_x(p.area) {
+        let plus = if plus_on { theme.text } else { theme.dim };
+        buf.set_string(x, p.y, "+", p.tone(plus));
+    }
+}
+
+/// One row of the WORKSPACES section: the open one marked `●` in the accent tone with its
+/// name bold; the file or folder after the name in the dim tone while it fits (the SSH row's
+/// truncation rules).
+fn ws_row(buf: &mut Buffer, p: &Paint, e: &crate::commands::explorer_ws::WsEntry) {
+    let theme = p.theme;
+    let inner = usize::from(p.area.width - 1);
+    let name = crate::ui::safe_text::sanitize(&e.name);
+    let detail = crate::ui::safe_text::sanitize(&e.detail);
+    let w = |s: &str| Span::raw(s).width();
+    let (name_w, detail_w) = es::row_layout(inner, w(&name), w(&detail));
+    let mut x = p.area.x + 2;
+    if e.current {
+        buf.set_string(x, p.y, "● ", p.tone(theme.focus));
+    }
+    x += 2;
+    let shown = fit(&name, name_w);
+    let style = if e.current {
+        p.style.add_modifier(Modifier::BOLD)
+    } else {
+        p.style
+    };
+    buf.set_stringn(x, p.y, &shown, name_w, style);
+    if let Some(dw) = detail_w {
+        let dx = x + w(&shown) as u16 + 2;
+        buf.set_stringn(dx, p.y, fit(&detail, dw), dw, p.tone(theme.dim));
     }
 }
 
