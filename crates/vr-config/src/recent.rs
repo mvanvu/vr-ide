@@ -92,6 +92,16 @@ impl RecentWorkspaces {
     /// newest [`RECENT_WORKSPACES_MAX`].
     pub fn push(&mut self, entry: RecentWorkspace) {
         self.entries.retain(|e| !e.same(&entry));
+        // A saved workspace file takes the place of the folder-only entry of its folders.
+        if entry.file.is_some() {
+            let mut roots = entry.roots.clone();
+            roots.sort();
+            self.entries.retain(|e| {
+                let mut r = e.roots.clone();
+                r.sort();
+                e.file.is_some() || r != roots
+            });
+        }
         self.entries.insert(0, entry);
         self.entries.truncate(RECENT_WORKSPACES_MAX);
     }
@@ -148,6 +158,20 @@ mod tests {
             file: None,
             roots: roots.iter().map(PathBuf::from).collect(),
         }
+    }
+
+    #[test]
+    fn a_workspace_file_replaces_the_folder_only_entry_of_its_folders() {
+        let mut list = RecentWorkspaces::default();
+        list.push(ws(&["/a", "/b"]));
+        list.push(ws(&["/c"]));
+        list.push(RecentWorkspace {
+            file: Some(PathBuf::from("/w/shop.vr-workspace")),
+            ..ws(&["/b", "/a"])
+        });
+        assert_eq!(list.entries.len(), 2, "{:?}", list.entries);
+        assert!(list.entries[0].file.is_some());
+        assert_eq!(list.entries[1], ws(&["/c"]));
     }
 
     #[test]

@@ -722,6 +722,9 @@ impl App {
     }
 
     fn switch_workspace(&mut self, ws: Workspace) {
+        // The notice that the workspace asked for was already open ends with the switch.
+        let already = self.tf("ws.already_open", &[("label", &self.workspace.label())]);
+        self.notices.retain(|n| n.text != already);
         self.close_sessions();
         for i in (0..self.docs.len()).rev() {
             self.close_doc(i);

@@ -837,6 +837,96 @@ fn opening_the_open_workspace_changes_nothing() {
     );
 }
 
+/// Runs the section's sync until the off-thread check of the list's entries has answered.
+fn settle_ws(app: &mut App) {
+    for _ in 0..500 {
+        crate::commands::explorer_ws::sync(app);
+        if !app.explorer.ws_sync.checking() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    panic!("the check of the recent list never answered");
+}
+
+/// A tick with nothing changed does not build the section's view again.
+#[test]
+fn sync_does_not_rebuild_the_view_when_nothing_changed() {
+    let (_d, mut app) = ws_app();
+    app.recent_workspaces.entries = vec![app.workspace.recent_entry()];
+    settle_ws(&mut app);
+    assert!(app.explorer.ws.is_some());
+    app.explorer.ws = None;
+    crate::commands::explorer_ws::sync(&mut app);
+    assert!(
+        app.explorer.ws.is_none(),
+        "an unchanged list is not rebuilt"
+    );
+    app.recent_workspaces.entries.clear();
+    crate::commands::explorer_ws::sync(&mut app);
+    assert!(app.explorer.ws.is_some(), "a changed list is");
+}
+
+/// An entry whose folder is gone is marked; Enter gives a notice and opens nothing; Forget works.
+#[test]
+fn a_recent_entry_with_a_missing_folder_is_marked_and_not_opened() {
+    use crate::commands::explorer_ws::{WsAction, run};
+    let (d, mut app) = ws_app();
+    let gone = folder_entry(&d, &["other"]);
+    std::fs::remove_dir(d.path().join("other")).unwrap();
+    app.recent_workspaces.entries = vec![app.workspace.recent_entry(), gone.clone()];
+    app.recent_workspaces
+        .save(app.recent_workspaces_file.as_ref().unwrap())
+        .unwrap();
+    settle_ws(&mut app);
+    let view = app.explorer.ws.clone().unwrap();
+    assert!(!view.entries[0].missing);
+    assert!(view.entries[1].missing, "the gone folder is marked");
+    let before = root_paths(&app);
+    app.notices.clear();
+    run(&mut app, WsAction::Open(1));
+    assert_eq!(root_paths(&app), before, "nothing opened");
+    assert!(notices(&app).contains("is missing"), "{}", notices(&app));
+    run(&mut app, WsAction::Forget(1));
+    assert_eq!(app.recent_workspaces.entries.len(), 1, "Forget still works");
+}
+
+/// Save current as on a folder-only entry leaves one row for those folders: the file's.
+#[test]
+fn saving_the_workspace_replaces_its_folder_only_entry() {
+    let (d, mut app) = ws_app();
+    app.recent_workspaces.entries = vec![app.workspace.recent_entry()];
+    app.recent_workspaces
+        .save(app.recent_workspaces_file.as_ref().unwrap())
+        .unwrap();
+    crate::commands::explorer_ws::save_current(&mut app, d.path().join("shop").to_str().unwrap())
+        .unwrap();
+    let entries = &app.recent_workspaces.entries;
+    assert_eq!(entries.len(), 1, "{entries:?}");
+    assert!(entries[0].file.is_some());
+}
+
+/// The "already the open workspace" notice ends when another workspace opens.
+#[test]
+fn a_successful_open_clears_the_already_open_notice() {
+    use crate::commands::explorer_ws::{WsAction, run, sync};
+    let (d, mut app) = ws_app();
+    app.recent_workspaces.entries = vec![app.workspace.recent_entry()];
+    sync(&mut app);
+    run(&mut app, WsAction::Open(0));
+    assert!(
+        notices(&app).contains("already the open"),
+        "{}",
+        notices(&app)
+    );
+    crate::commands::explorer_ws::open_entry(&mut app, &folder_entry(&d, &["other"])).unwrap();
+    assert!(
+        !notices(&app).contains("already the open"),
+        "{}",
+        notices(&app)
+    );
+}
+
 #[test]
 fn open_entry_asks_about_unsaved_files_first() {
     let (d, mut app) = ws_app();

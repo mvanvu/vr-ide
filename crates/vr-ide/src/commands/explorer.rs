@@ -481,6 +481,8 @@ pub struct Explorer {
     pub ssh_requests: Vec<SshRequest>,
     /// The WORKSPACES section as [`super::explorer_ws::sync`] last set it (`None`: not drawn).
     pub ws: Option<super::explorer_ws::WsView>,
+    /// What [`super::explorer_ws::sync`] compared the section with last, and the missing-folder check.
+    pub ws_sync: super::explorer_ws::WsSync,
     /// Folders of a section whose listing failed: the reason (made visible) shown as an error
     /// row under the open folder until it is read again.
     pub(crate) list_errors: HashMap<PathBuf, String>,
@@ -537,6 +539,7 @@ impl Explorer {
             ssh: None,
             ssh_requests: Vec::new(),
             ws: None,
+            ws_sync: Default::default(),
             list_errors: HashMap::new(),
         }
     }

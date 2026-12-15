@@ -312,7 +312,10 @@ fn ws_row(buf: &mut Buffer, p: &Paint, e: &crate::commands::explorer_ws::WsEntry
     let theme = p.theme;
     let inner = usize::from(p.area.width - 1);
     let name = crate::ui::safe_text::sanitize(&e.name);
-    let detail = crate::ui::safe_text::sanitize(&e.detail);
+    let mut detail = crate::ui::safe_text::sanitize(&e.detail);
+    if e.missing {
+        detail = format!("{} · {detail}", crate::i18n::t(p.lang, "ws.missing_marker"));
+    }
     let w = |s: &str| Span::raw(s).width();
     let (name_w, detail_w) = es::row_layout(inner, w(&name), w(&detail));
     let mut x = p.area.x + 2;
@@ -323,6 +326,8 @@ fn ws_row(buf: &mut Buffer, p: &Paint, e: &crate::commands::explorer_ws::WsEntry
     let shown = fit(&name, name_w);
     let style = if e.current {
         p.style.add_modifier(Modifier::BOLD)
+    } else if e.missing {
+        p.tone(theme.dim)
     } else {
         p.style
     };

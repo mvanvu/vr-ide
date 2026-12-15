@@ -26,6 +26,8 @@ pub struct WsEntry {
     pub detail: String,
     /// It is the open workspace.
     pub current: bool,
+    /// Its file or one of its folders is gone (known from the last check of the list).
+    pub missing: bool,
 }
 
 /// What the explorer's WORKSPACES section shows, in recent-list order.
@@ -90,7 +92,8 @@ pub fn view(app: &App) -> Option<WsView> {
         return None;
     }
     let home = crate::session::home_dir();
-    let open = (!app.workspace.is_empty()).then(|| app.workspace.recent_entry());
+    let open = open_entry_of(app);
+    let missing = &app.explorer.ws_sync.missing;
     let entries = app
         .recent_workspaces
         .entries
@@ -102,15 +105,109 @@ pub fn view(app: &App) -> Option<WsView> {
                 name,
                 detail,
                 current: open.as_ref().is_some_and(|o| o.same(e)),
+                missing: missing.iter().any(|m| m == e),
             }
         })
         .collect();
     Some(WsView { entries })
 }
 
-/// Brings the section in step with the recent list and the open workspace (rows follow only
-/// when something changed).
+fn open_entry_of(app: &App) -> Option<RecentWorkspace> {
+    (!app.workspace.is_empty()).then(|| app.workspace.recent_entry())
+}
+
+/// What the section was last built from, and the off-thread check of its entries on disk.
+#[derive(Debug, Default)]
+pub struct WsSync {
+    /// The inputs of the view last built (`None`: none yet).
+    key: Option<WsKey>,
+    /// The entries the last finished check found missing.
+    missing: Vec<RecentWorkspace>,
+    /// The recent list the running or last check was started for.
+    checked: Vec<RecentWorkspace>,
+    /// The answer of the running check.
+    rx: Option<std::sync::mpsc::Receiver<Vec<RecentWorkspace>>>,
+}
+
+/// A copy has no running check: its list counts as not checked yet, so the next sync checks it.
+impl Clone for WsSync {
+    fn clone(&self) -> Self {
+        WsSync {
+            key: None,
+            missing: self.missing.clone(),
+            checked: Vec::new(),
+            rx: None,
+        }
+    }
+}
+
+impl WsSync {
+    /// Whether a check of the entries is still running.
+    pub fn checking(&self) -> bool {
+        self.rx.is_some()
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct WsKey {
+    recent: Vec<RecentWorkspace>,
+    open: Option<RecentWorkspace>,
+    lang: crate::i18n::Lang,
+}
+
+/// Whether an entry's file, or any of its folders, is gone.
+fn is_missing(e: &RecentWorkspace) -> bool {
+    match &e.file {
+        Some(f) => std::fs::metadata(f).is_err(),
+        None => e
+            .roots
+            .iter()
+            .any(|r| !std::fs::metadata(r).is_ok_and(|m| m.is_dir())),
+    }
+}
+
+/// Brings the section in step with the recent list and the open workspace. The view is built
+/// only when one of its inputs changed (not on every tick), and the entries are looked up on
+/// disk off the UI thread only when the list itself changed.
 pub fn sync(app: &mut App) {
+    if !app.explorer.place.is_local() {
+        app.explorer.ws_sync = WsSync::default();
+        app.explorer.set_ws(None);
+        return;
+    }
+    let mut changed = false;
+    if let Some(rx) = &app.explorer.ws_sync.rx {
+        match rx.try_recv() {
+            Ok(missing) => {
+                app.explorer.ws_sync.missing = missing;
+                app.explorer.ws_sync.rx = None;
+                changed = true;
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => app.explorer.ws_sync.rx = None,
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+        }
+    }
+    let open = open_entry_of(app);
+    let same_inputs = app.explorer.ws_sync.key.as_ref().is_some_and(|k| {
+        k.recent == app.recent_workspaces.entries && k.open == open && k.lang == app.lang()
+    });
+    if same_inputs && !changed {
+        return;
+    }
+    if app.explorer.ws_sync.checked != app.recent_workspaces.entries {
+        let list = app.recent_workspaces.entries.clone();
+        app.explorer.ws_sync.checked = list.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        app.explorer.ws_sync.rx = Some(rx);
+        std::thread::spawn(move || {
+            let _ = tx.send(list.into_iter().filter(is_missing).collect());
+        });
+    }
+    app.explorer.ws_sync.key = Some(WsKey {
+        recent: app.recent_workspaces.entries.clone(),
+        open,
+        lang: app.lang(),
+    });
     let v = view(app);
     app.explorer.set_ws(v);
 }
@@ -138,9 +235,9 @@ pub fn menu_items(app: &App, kind: &SshRowKind) -> Vec<Item> {
     };
     match kind {
         SshRowKind::Workspace(i) => {
-            let open = entry(app, *i).is_some_and(|e| e.current);
+            let (open, missing) = entry(app, *i).map_or((false, false), |e| (e.current, e.missing));
             vec![
-                item(app.t("ws.menu_open"), WsAction::Open(*i), !open),
+                item(app.t("ws.menu_open"), WsAction::Open(*i), !open && !missing),
                 item(
                     app.t("ws.menu_save_as"),
                     WsAction::SaveAs,
@@ -176,7 +273,11 @@ fn open(app: &mut App, i: usize) {
         return;
     };
     if e.current {
-        app.info(app.tf("ws.already_open", &[("label", &e.name)]));
+        app.info(app.tf("ws.already_open", &[("label", &app.workspace.label())]));
+        return;
+    }
+    if e.missing {
+        app.warn(app.tf("ws.missing_open", &[("name", &e.name)]));
         return;
     }
     if let Err(msg) = open_entry(app, &e.entry) {
