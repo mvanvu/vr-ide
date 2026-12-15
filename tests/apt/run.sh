@@ -26,6 +26,10 @@
 #   VR_IDE_APT_KEEP=1   keep the temp dir (path printed at the end)
 set -euo pipefail
 
+# dpkg-deb refuses a control directory that is not 0755-0775, so a 077 shell
+# umask would break the stand-in .deb builds below.
+umask 022
+
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
 REPO=$(cd "$HERE/../.." && pwd -P)
 BUILD="$REPO/packaging/apt/build-flat-repo.sh"
