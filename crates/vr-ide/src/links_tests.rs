@@ -413,18 +413,7 @@ fn the_opener_gets_the_url_as_its_one_argument_without_a_shell() {
         ),
     );
     let url = "https://example.com/a?b=1&c=$(id);d `id` 'q' x";
-    // A fork elsewhere in the test process may still hold the script open for writing.
-    let mut tries = 0;
-    let handle = loop {
-        match links::spawn_opener(script.to_str().unwrap(), url) {
-            Ok(h) => break h,
-            Err(e) if e.raw_os_error() == Some(libc::ETXTBSY) && tries < 50 => {
-                tries += 1;
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            Err(e) => panic!("spawn: {e}"),
-        }
-    };
+    let handle = links::spawn_opener(script.to_str().unwrap(), url).expect("spawn");
     handle.join().unwrap();
     assert_eq!(
         std::fs::read_to_string(&out).unwrap(),
