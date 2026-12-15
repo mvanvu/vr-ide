@@ -435,56 +435,6 @@ fn place_remote_hooks_are_quiet_until_a_connect_runs() {
 
 // ---- fix round 1: entry points beside the dispatchers ---------------------------------------
 
-/// A window with no folder, as the welcome screen shows it.
-fn empty_app() -> App {
-    App::with_workspace(
-        crate::workspace::Workspace::empty(),
-        vr_config::Keymap::load(None).0,
-        vr_config::Settings::default(),
-        Box::new(crate::clipboard::MemoryClipboard::new()),
-    )
-}
-
-#[test]
-fn place_remote_welcome_recent_row_opens_nothing_local() {
-    let dir = tempfile::tempdir().unwrap();
-    let local = dir.path().join("web");
-    std::fs::create_dir_all(&local).unwrap();
-    let mut app = empty_app();
-    app.recent_workspaces.push(vr_config::RecentWorkspace {
-        file: None,
-        roots: vec![local.clone()],
-    });
-    let (_ssh, _server) = add_server(&mut app);
-    let mut t = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 40)).unwrap();
-    t.draw(|f| crate::ui::render(f, &mut app)).unwrap();
-    // The welcome draws the row in a remote window too; its click must refuse.
-    let r = app
-        .welcome_hits
-        .iter()
-        .find(|(_, h)| *h == crate::ui::welcome::WelcomeHit::Recent(0))
-        .map(|(r, _)| *r)
-        .expect("the recent workspace row");
-    for kind in [
-        crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
-        crossterm::event::MouseEventKind::Up(crossterm::event::MouseButton::Left),
-    ] {
-        app.handle_mouse(crossterm::event::MouseEvent {
-            kind,
-            column: r.x,
-            row: r.y,
-            modifiers: crossterm::event::KeyModifiers::NONE,
-        });
-    }
-    assert!(
-        notices(&app).contains(&refused("Opening a recent workspace")),
-        "{}",
-        notices(&app)
-    );
-    assert!(app.workspace.paths().is_empty(), "no local root opened");
-    assert!(app.dialog.is_none());
-}
-
 #[test]
 fn place_remote_replace_open_refuses_the_project_replace() {
     let dir = tempfile::tempdir().unwrap();

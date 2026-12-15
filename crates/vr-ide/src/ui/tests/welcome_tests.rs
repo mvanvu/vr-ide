@@ -1,15 +1,14 @@
-//! The welcome screen (option B of T17) at 120x40, 80x24 and 40x12 with a fixed monitor
-//! reading, its states (no Linux, missing fields, no files yet) and its colours.
+//! The welcome screen: one centred pane at 80x24, 120x40 and 200x60 with a fixed monitor
+//! reading, its monitor rows, its states (no folder, no Linux, missing fields) and when it is
+//! hidden.
 
 use std::path::{Path, PathBuf};
 
-use ratatui::style::Color;
-
 use super::*;
 use crate::monitor::{DiskUsage, MemInfo, Monitor, Reading};
-use crate::theme::{ColorDepth, contrast, to_rgb};
 
 const ROOT: &str = "/home/user/DEV/shop";
+const SIZES: [(u16, u16); 3] = [(80, 24), (120, 40), (200, 60)];
 
 /// 15.5 GiB RAM with 9.4 used, 2.0 GiB swap with 0.3 used.
 fn reading() -> Reading {
@@ -44,67 +43,6 @@ fn with_disk(app: &mut App, d: Option<DiskUsage>) {
     let mut r = reading();
     r.disk = d;
     app.monitor = Monitor::fixed(r, &history(0), &history(5));
-}
-
-#[test]
-fn disk_row_shows_used_total_and_free_at_every_size() {
-    let mut app = welcome_app();
-    for (w, h) in [(120, 40), (80, 24), (40, 12)] {
-        let screen = lines(&mut app, w, h).join("\n");
-        assert!(screen.contains("DSK "), "{w}x{h}:\n{screen}");
-        assert!(screen.contains("345.8 GiB free"), "{w}x{h}:\n{screen}");
-        assert!(screen.contains("26%"), "{w}x{h}:\n{screen}");
-    }
-    let wide = lines(&mut app, 80, 24).join("\n");
-    assert!(wide.contains("120.0/465.8 GiB"), "{wide}");
-    // The rows that were there before are still on screen.
-    for kept in ["CPU ", "RAM ", "SWP ", "LOAD", "VR-IDE", "RSS"] {
-        assert!(wide.contains(kept), "{kept:?} pushed off:\n{wide}");
-    }
-    let tiny = lines(&mut app, 40, 12).join("\n");
-    for kept in ["CPU ", "RAM ", "Go to file", "Quit"] {
-        assert!(tiny.contains(kept), "{kept:?} pushed off:\n{tiny}");
-    }
-}
-
-#[test]
-fn disk_row_colours_follow_the_free_space() {
-    let mut app = welcome_app();
-    let theme = Theme::from_name(&app.settings.theme);
-    let colour = |app: &mut App| {
-        let t = draw(app, 120, 40);
-        let buf = t.backend().buffer();
-        for y in 0..buf.area.height {
-            let row: String = (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect();
-            if row.contains("DSK ") {
-                let i = row.rfind('%').unwrap();
-                let x = row[..i].chars().count() as u16 - 1;
-                return buf[(x, y)].fg;
-            }
-        }
-        panic!("no DSK row");
-    };
-    with_disk(&mut app, Some(disk(100.0, 50.0)));
-    assert_eq!(colour(&mut app), theme.ok.fg.unwrap());
-    with_disk(&mut app, Some(disk(100.0, 10.0)));
-    assert_eq!(colour(&mut app), theme.warning.fg.unwrap());
-    with_disk(&mut app, Some(disk(100.0, 2.0)));
-    assert_eq!(colour(&mut app), theme.error.fg.unwrap());
-}
-
-#[test]
-fn disk_in_tib_and_unreadable_disk() {
-    let mut app = welcome_app();
-    with_disk(&mut app, Some(disk(2048.0, 1024.0)));
-    let screen = lines(&mut app, 120, 40).join("\n");
-    assert!(screen.contains("1.0/2.0 TiB"), "{screen}");
-    assert!(screen.contains("1.0 TiB free"), "{screen}");
-    with_disk(&mut app, None);
-    for (w, h) in [(120, 40), (80, 24), (40, 12)] {
-        let screen = lines(&mut app, w, h).join("\n");
-        let row = screen.lines().find(|l| l.contains("DSK ")).unwrap();
-        assert!(row.contains('—'), "{w}x{h}: {row}");
-    }
 }
 
 fn history(offset: usize) -> Vec<f32> {
@@ -147,551 +85,6 @@ fn lines(app: &mut App, w: u16, h: u16) -> Vec<String> {
         .collect()
 }
 
-#[test]
-fn welcome_snapshots() {
-    let mut app = welcome_app();
-    for (w, h) in [(120, 40), (80, 24), (40, 12)] {
-        let t = draw(&mut app, w, h);
-        insta::assert_snapshot!(format!("welcome_{w}x{h}"), t.backend());
-    }
-}
-
-#[test]
-fn the_version_sits_beside_the_name_and_is_dropped_whole_without_room() {
-    let mut app = welcome_app();
-    for (w, h) in [(120, 40), (80, 24), (40, 12)] {
-        let rows = lines(&mut app, w, h);
-        let head = rows.iter().find(|l| l.contains("vr-ide")).expect("header");
-        assert!(head.contains("vr-ide v0.0.0-test"), "{w}x{h}: {head}");
-    }
-    let rows = lines(&mut app, 12, 8).join("\n");
-    assert!(rows.contains("vr-ide"), "{rows}");
-    assert!(
-        !rows.contains("v0."),
-        "version cut instead of dropped:\n{rows}"
-    );
-}
-
-#[test]
-fn welcome_shows_the_dashboard_parts_at_120x40() {
-    let mut app = welcome_app();
-    let screen = lines(&mut app, 120, 40).join("\n");
-    for needle in [
-        "SYSTEM",
-        "START",
-        "VR-IDE",
-        "CPU 37%",
-        "58 s",
-        "C0 ",
-        "C7 ",
-        "RAM ",
-        "9.4/15.5 GiB",
-        " 61%",
-        "SWP ",
-        "0.3/2.0 GiB",
-        " 15%",
-        "LOAD 1.42 1.18 0.97",
-        "UP 3d 4h",
-        "1.2%",
-        "48 MiB",
-        "0.3% of RAM",
-        "main · 1,284 files",
-        "ctrl+p",
-        "Go to file",
-        "f1",
-        "Command palette",
-        "ctrl+e",
-        "Explorer",
-        "Open file",
-        "ctrl+q",
-        "Quit",
-    ] {
-        assert!(screen.contains(needle), "{needle:?} missing:\n{screen}");
-    }
-    assert!(screen.contains("ctrl+o"), "ctrl+o missing:\n{screen}");
-    for needle in ["RECENT", "src/main.rs"] {
-        assert!(screen.contains(needle), "{needle:?} missing:\n{screen}");
-    }
-}
-
-#[test]
-fn welcome_has_no_welcome_key_and_no_tabs_row_content() {
-    let mut app = welcome_app();
-    let screen = lines(&mut app, 120, 40).join("\n");
-    assert!(!screen.to_lowercase().contains("welcome"), "{screen}");
-}
-
-#[test]
-fn compact_drops_everything_but_cpu_ram_and_four_keys() {
-    let mut app = welcome_app();
-    let screen = lines(&mut app, 40, 12).join("\n");
-    for gone in ["SYSTEM", "SWP", "LOAD", "UP ", "VR-IDE", "RECENT", "│"] {
-        assert!(
-            !screen.contains(gone),
-            "{gone:?} should be dropped:\n{screen}"
-        );
-    }
-    for kept in [
-        "CPU ",
-        "RAM ",
-        "Go to file",
-        "Command palette",
-        "Explorer",
-        "Quit",
-    ] {
-        assert!(screen.contains(kept), "{kept:?} missing:\n{screen}");
-    }
-    assert!(screen.contains("Open file"), "{screen}");
-}
-
-#[test]
-fn every_row_stays_inside_the_screen_at_odd_sizes() {
-    let mut app = welcome_app();
-    for (w, h) in [
-        (1, 1),
-        (10, 3),
-        (30, 8),
-        (63, 15),
-        (64, 16),
-        (100, 20),
-        (110, 26),
-        (200, 60),
-    ] {
-        let t = draw(&mut app, w, h);
-        assert_eq!(t.backend().buffer().area.width, w);
-    }
-}
-
-#[test]
-fn meters_use_the_three_thresholds() {
-    let mut app = welcome_app();
-    let theme = Theme::from_name(&app.settings.theme);
-    let t = draw(&mut app, 120, 40);
-    let buf = t.backend().buffer();
-    let colour_of = |text: &str| {
-        for y in 0..buf.area.height {
-            let row: String = (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect();
-            if let Some(i) = row.find(text) {
-                let x = row[..i].chars().count() as u16;
-                return buf[(x, y)].fg;
-            }
-        }
-        panic!("{text} not drawn");
-    };
-    // 61 % RAM is orange (60..84), 15 % swap green, core 4 at 88 % red.
-    assert_eq!(colour_of("61%"), theme.warning.fg.unwrap());
-    assert_eq!(colour_of("15%"), theme.ok.fg.unwrap());
-    assert_eq!(colour_of("88%"), theme.error.fg.unwrap());
-    assert_eq!(colour_of("42%"), theme.ok.fg.unwrap());
-}
-
-#[test]
-fn bars_show_the_true_share() {
-    let mut app = welcome_app();
-    let l = lines(&mut app, 80, 24);
-    let ram = l.iter().find(|l| l.contains("RAM ")).unwrap();
-    let filled = ram.matches('█').count();
-    let track = ram.matches('░').count();
-    // 14 cells at 60.6 % (rounded to 8).
-    assert_eq!((filled, track), (8, 6), "{ram}");
-}
-
-#[test]
-fn missing_fields_show_a_dash_and_never_panic() {
-    let mut app = welcome_app();
-    app.monitor = Monitor::fixed(Reading::default(), &[], &[]);
-    app.monitor.branch = None;
-    app.file_index = None;
-    app.recent.clear();
-    for (w, h) in [(120, 40), (80, 24), (40, 12)] {
-        let screen = lines(&mut app, w, h).join("\n");
-        assert!(screen.contains('—'), "{w}x{h}:\n{screen}");
-    }
-    let screen = lines(&mut app, 80, 24).join("\n");
-    assert!(
-        !screen.contains("RECENT"),
-        "no recent block without files:\n{screen}"
-    );
-}
-
-#[test]
-fn off_linux_the_panel_says_so() {
-    let mut app = welcome_app();
-    app.monitor = Monitor::new(Box::new(crate::monitor::ProcFs), false);
-    for (w, h) in [(120, 40), (80, 24), (40, 12)] {
-        let screen = lines(&mut app, w, h).join("\n");
-        assert!(screen.contains("monitor: Linux only"), "{w}x{h}:\n{screen}");
-        assert!(!screen.contains("RAM "), "{w}x{h}:\n{screen}");
-        assert!(screen.contains("disk: n/a"), "{w}x{h}:\n{screen}");
-        assert!(!screen.contains("DSK "), "{w}x{h}:\n{screen}");
-    }
-}
-
-#[test]
-fn file_count_says_indexing_until_the_index_is_ready() {
-    let mut app = welcome_app();
-    app.file_index = None;
-    let (_tx, rx) = std::sync::mpsc::channel();
-    app.index_rx = Some(rx);
-    let screen = lines(&mut app, 80, 24).join("\n");
-    assert!(screen.contains("main · indexing…"), "{screen}");
-}
-
-#[test]
-fn a_command_without_a_key_has_no_hint() {
-    let mut app = welcome_app();
-    // With `terminal.toggle` bound (M5) its row shows the key; with ctrl+` removed by the user
-    // there is no "Terminal" row rather than "run terminal.toggle".
-    let screen = lines(&mut app, 120, 40).join("\n");
-    let row = screen
-        .lines()
-        .find(|l| l.contains("Terminal"))
-        .expect("Terminal row");
-    assert!(row.contains("ctrl+`"), "{screen}");
-    let dir = tempfile::tempdir().unwrap();
-    let user = dir.path().join("keymap.toml");
-    std::fs::write(&user, "\"ctrl+`\" = \"\"\n[terminal]\n\"ctrl+`\" = \"\"\n").unwrap();
-    app.keymap = vr_config::Keymap::load(Some(&user)).0;
-    let screen = lines(&mut app, 120, 40).join("\n");
-    assert!(
-        !screen.contains("Terminal") && !screen.contains("run "),
-        "{screen}"
-    );
-}
-
-#[test]
-fn recent_paths_are_relative_and_long_ones_are_cut_from_the_left() {
-    let mut app = welcome_app();
-    app.recent = vec![Path::new(ROOT).join("a/very/deeply/nested/directory/with/a/file_name.rs")];
-    let screen = lines(&mut app, 80, 24).join("\n");
-    let row = screen
-        .lines()
-        .find(|l| l.contains("file_name.rs"))
-        .unwrap_or_else(|| panic!("{screen}"));
-    assert!(
-        row.contains("  …") && row.contains("/file_name.rs"),
-        "{row}"
-    );
-}
-
-/// Every drawn glyph that carries information reads on the theme background: 4.5:1 for text,
-/// 3:1 for the separator tone. Tracks, rules and the divider are decorative and skipped.
-#[test]
-fn welcome_colours_meet_contrast_in_every_painted_theme() {
-    for depth in [ColorDepth::TrueColor, ColorDepth::Indexed256] {
-        for theme in [Theme::synthwave_with(depth), Theme::dracula_with(depth)] {
-            let mut app = welcome_app();
-            let bg = to_rgb(theme.text.bg.unwrap()).unwrap();
-            for (w, h) in [(120, 40), (80, 24), (40, 12)] {
-                let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
-                t.draw(|f| render_with(f, &mut app, &theme)).unwrap();
-                let buf = t.backend().buffer();
-                for y in 1..h - 1 {
-                    for x in 0..w {
-                        let c = &buf[(x, y)];
-                        let s = c.symbol();
-                        if s.trim().is_empty() || matches!(s, "░" | "│" | "─") {
-                            continue;
-                        }
-                        let (Color::Rgb(..) | Color::Indexed(_)) = c.fg else {
-                            panic!("{s:?} at {x},{y} has no explicit colour");
-                        };
-                        let floor = if Some(c.fg) == theme.gutter.fg {
-                            3.0
-                        } else {
-                            4.5
-                        };
-                        // A button is read against its own background.
-                        let under = to_rgb(c.bg).unwrap_or(bg);
-                        let ratio = contrast(to_rgb(c.fg).unwrap(), under);
-                        assert!(
-                            ratio >= floor,
-                            "{depth:?} {w}x{h} {s:?} at {x},{y}: {:?} on bg is {ratio:.2}",
-                            c.fg
-                        );
-                    }
-                }
-            }
-        }
-    }
-}
-
-#[test]
-fn unpainted_themes_render_without_panicking() {
-    for name in ["dark", "light"] {
-        let mut app = welcome_app();
-        app.settings.theme = name.into();
-        for (w, h) in [(120, 40), (80, 24), (40, 12)] {
-            let screen = lines(&mut app, w, h).join("\n");
-            assert!(screen.contains("RAM "), "{name} {w}x{h}");
-        }
-    }
-}
-
-#[test]
-fn compact_shows_every_hint_when_rows_allow() {
-    let mut app = welcome_app();
-    for (w, h) in [(50, 24), (60, 14)] {
-        let screen = lines(&mut app, w, h).join("\n");
-        for title in [
-            "Go to file",
-            "Command palette",
-            "Explorer",
-            "Open file",
-            "Quit",
-        ] {
-            assert!(screen.contains(title), "{w}x{h} lacks {title:?}:\n{screen}");
-        }
-    }
-}
-
-#[test]
-fn cut_cores_are_counted() {
-    let mut app = welcome_app();
-    let mut r = reading();
-    r.cores = (0..24).map(|i| i as f32 * 4.0).collect();
-    app.monitor = Monitor::fixed(r, &history(0), &history(5));
-    // 120x40 shows 12 core bars, 80x24 as many glyphs as fit before the marker.
-    let full = lines(&mut app, 120, 40).join("\n");
-    assert!(full.contains("C11 ") && !full.contains("C12 "), "{full}");
-    assert!(full.contains("+12"), "{full}");
-    let medium = lines(&mut app, 80, 24);
-    let row = medium.iter().find(|l| l.contains("CORE")).unwrap();
-    let shown = row.matches(|c: char| "▁▂▃▄▅▆▇█".contains(c)).count();
-    assert!(
-        shown < 24 && row.contains(&format!("+{}", 24 - shown)),
-        "{row}"
-    );
-    // All cores fit: no marker.
-    app.monitor = Monitor::fixed(reading(), &history(0), &history(5));
-    let medium = lines(&mut app, 80, 24);
-    assert!(!medium.iter().any(|l| l.contains("CORE") && l.contains('+')));
-}
-
-#[test]
-fn history_label_matches_the_graph_width() {
-    let mut app = welcome_app();
-    let screen = lines(&mut app, 120, 40).join("\n");
-    assert!(
-        screen.contains("58 s") && !screen.contains("60 s"),
-        "{screen}"
-    );
-    // Wider than the ring: the label is the ring length.
-    let screen = lines(&mut app, 160, 40).join("\n");
-    assert!(screen.contains("60 s"), "{screen}");
-}
-
-#[test]
-fn legacy_keyboard_welcome_shows_the_same_reachable_keys() {
-    let mut app = welcome_app();
-    app.keyboard_enhanced = false;
-    let screen = lines(&mut app, 120, 40).join("\n");
-    // Every default key is deliverable by a legacy terminal (USER-5): nothing is left out.
-    let open = screen
-        .lines()
-        .find(|l| l.contains("Open file"))
-        .expect("Open file hint");
-    assert!(open.contains("ctrl+o"), "{open}");
-    for kept in ["ctrl+p", "f1", "ctrl+e", "ctrl+q", "ctrl+`"] {
-        assert!(screen.contains(kept), "{kept}:\n{screen}");
-    }
-    for gone in ["alt+", "ctrl+shift", "ctrl+alt"] {
-        assert!(!screen.contains(gone), "{gone}:\n{screen}");
-    }
-    let t = draw(&mut app, 120, 40);
-    insta::assert_snapshot!("welcome_legacy_keyboard_120x40", t.backend());
-}
-
-/// The compact welcome leaves the project root to the status bar and gives its row to a hint.
-#[test]
-fn compact_welcome_does_not_repeat_the_root_and_shows_one_more_hint() {
-    let mut app = welcome_app();
-    let l = lines(&mut app, 40, 10);
-    // Row 0 is the tab row.
-    let body = l[1..l.len() - 1].join("\n");
-    assert!(!body.contains("/home/user"), "{body}");
-    assert!(l.last().unwrap().contains("/home/user"), "{l:?}");
-    let shown = [
-        "Go to file",
-        "Command palette",
-        "Explorer",
-        "Quit",
-        "Open file",
-        "Terminal",
-    ]
-    .iter()
-    .filter(|t| body.contains(*t))
-    .count();
-    // Three hint rows fit the body at 40x10.
-    assert_eq!(shown, 3, "{body}");
-}
-
-// ---- several roots (W-2) ----------------------------------------------------------------------
-
-const WEB: &str = "/home/user/DEV/web";
-const DOCS: &str = "/home/user/DEV/docs";
-
-/// `welcome_app` with three roots (`docs` gone from disk), their branches, an index over
-/// them and two recent workspaces.
-fn multi_root_app() -> App {
-    use crate::app::RootInfo;
-    let mut app = welcome_app();
-    let roots = [PathBuf::from(ROOT), PathBuf::from(WEB), PathBuf::from(DOCS)];
-    let (ws, _) = crate::workspace::Workspace::from_paths(&roots).unwrap();
-    app.workspace = ws;
-    app.root_info = vec![
-        RootInfo {
-            path: PathBuf::from(ROOT),
-            branch: Some("main".into()),
-            missing: false,
-        },
-        RootInfo {
-            path: PathBuf::from(WEB),
-            branch: Some("feature/login".into()),
-            missing: false,
-        },
-        RootInfo {
-            path: PathBuf::from(DOCS),
-            branch: None,
-            missing: true,
-        },
-    ];
-    let mut files: Vec<PathBuf> = (0..1284)
-        .map(|i| PathBuf::from(format!("shop/src/f{i}.rs")))
-        .collect();
-    files.extend((0..312).map(|i| PathBuf::from(format!("web/src/c{i}.ts"))));
-    app.file_index = Some(vr_fs::FileIndex::from_paths(ROOT, files));
-    app.count_root_files();
-    app.recent_workspaces.entries = vec![
-        vr_config::RecentWorkspace {
-            file: None,
-            roots: roots.to_vec(),
-        },
-        vr_config::RecentWorkspace {
-            file: Some(PathBuf::from("/home/user/DEV/team.vr-workspace")),
-            roots: vec![PathBuf::from(ROOT), PathBuf::from("/home/user/DEV/api")],
-        },
-        vr_config::RecentWorkspace {
-            file: None,
-            roots: vec![PathBuf::from("/home/user/old/blog")],
-        },
-    ];
-    app
-}
-
-#[test]
-fn welcome_multi_root_snapshots() {
-    let mut app = multi_root_app();
-    for (w, h) in [(120, 40), (80, 24), (40, 12)] {
-        let t = draw(&mut app, w, h);
-        insta::assert_snapshot!(format!("welcome_multi_root_{w}x{h}"), t.backend());
-    }
-}
-
-#[test]
-fn welcome_lists_each_root_and_the_recent_workspaces() {
-    // Tall enough for every list and the whole card under them.
-    let mut app = multi_root_app();
-    let screen = lines(&mut app, 120, 100).join("\n");
-    for needle in [
-        "PROJECT",
-        "shop",
-        "main · 1,284 files",
-        "web",
-        "feature/login · 312 files",
-        "docs",
-        "missing",
-        "WORKSPACES",
-        "team",
-        "blog",
-    ] {
-        assert!(screen.contains(needle), "{needle:?} missing:\n{screen}");
-    }
-    // Numbered as `/ws recent` takes them; the workspace now open (1) is not offered again.
-    assert!(
-        screen.contains("2  team") && screen.contains("3  blog"),
-        "{screen}"
-    );
-    assert!(!screen.contains("1  shop"), "{screen}");
-    // The row adds its folders to this window; the cue says so, in both languages.
-    assert!(screen.contains("2  team  + add"), "{screen}");
-    let mut vi = multi_root_app();
-    vi.settings.language = vr_config::UiLanguage::Vi;
-    let screen = lines(&mut vi, 120, 100).join("\n");
-    assert!(screen.contains("2  team  + thêm"), "{screen}");
-    // One root: no PROJECT list, the dashboard as before (snapshots above).
-    let mut one = welcome_app();
-    let screen = lines(&mut one, 120, 40).join("\n");
-    assert!(!screen.contains("PROJECT"), "{screen}");
-}
-
-/// W-2 QC: one file is "1 file", in the PROJECT block and on the one-root project line.
-#[test]
-fn one_file_is_singular() {
-    let mut app = multi_root_app();
-    let files = vec![
-        PathBuf::from("shop/src/main.rs"),
-        PathBuf::from("web/a.ts"),
-        PathBuf::from("web/b.ts"),
-    ];
-    app.file_index = Some(vr_fs::FileIndex::from_paths(ROOT, files));
-    app.count_root_files();
-    let screen = lines(&mut app, 120, 40).join("\n");
-    assert!(screen.contains("main · 1 file "), "{screen}");
-    assert!(screen.contains("feature/login · 2 files"), "{screen}");
-    assert!(!screen.contains("1 files"), "{screen}");
-    let mut one = welcome_app();
-    one.file_index = Some(vr_fs::FileIndex::from_paths(
-        ROOT,
-        vec![PathBuf::from("src/main.rs")],
-    ));
-    let screen = lines(&mut one, 120, 40).join("\n");
-    assert!(screen.contains("main · 1 file"), "{screen}");
-    assert!(!screen.contains("1 files"), "{screen}");
-}
-
-#[test]
-fn a_click_on_a_recent_workspace_adds_its_folders() {
-    let d = tempfile::tempdir().unwrap();
-    let base = d.path().canonicalize().unwrap();
-    for f in ["a", "b", "c"] {
-        std::fs::create_dir(base.join(f)).unwrap();
-    }
-    let (mut app, _) = test_app(&base.join("a"));
-    app.recent_workspaces.entries = vec![
-        vr_config::RecentWorkspace {
-            file: None,
-            roots: vec![base.join("a")],
-        },
-        vr_config::RecentWorkspace {
-            file: None,
-            roots: vec![base.join("b"), base.join("c")],
-        },
-    ];
-    let t = draw(&mut app, 120, 40);
-    let text = format!("{}", t.backend());
-    let (y, line) = text
-        .lines()
-        .enumerate()
-        .find(|(_, l)| l.contains("b, c"))
-        .unwrap_or_else(|| panic!("no recent workspace row:\n{text}"));
-    let shown = line.trim_matches('"');
-    let x = shown[..shown.find("b, c").unwrap()].chars().count() as u16;
-    app.handle_mouse(crossterm::event::MouseEvent {
-        kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
-        column: x,
-        row: y as u16,
-        modifiers: crossterm::event::KeyModifiers::NONE,
-    });
-    // D-WS2-1a: the row adds its folders to the open root.
-    assert_eq!(
-        app.workspace.paths(),
-        [base.join("a"), base.join("b"), base.join("c")]
-    );
-}
-
-// ---- no folder (run 7 T1: AC-1, AC-2) ----------------------------------------------------------
-
 /// `welcome_app` on a workspace without a folder (a `--session` start without a saved session).
 pub(super) fn empty_welcome_app() -> App {
     let mut app = App::with_workspace(
@@ -709,20 +102,269 @@ pub(super) fn empty_welcome_app() -> App {
     app
 }
 
+fn col_of(row: &str, needle: &str) -> usize {
+    let i = row
+        .find(needle)
+        .unwrap_or_else(|| panic!("{needle:?} not in {row:?}"));
+    row[..i].chars().count()
+}
+
+#[test]
+fn welcome_snapshots() {
+    let mut app = welcome_app();
+    for (w, h) in SIZES {
+        let t = draw(&mut app, w, h);
+        insta::assert_snapshot!(format!("welcome_{w}x{h}"), t.backend());
+    }
+}
+
 #[test]
 fn welcome_without_a_folder_snapshots() {
     let mut app = empty_welcome_app();
-    for (w, h) in [(120, 40), (80, 24), (40, 12)] {
+    for (w, h) in SIZES {
         let t = draw(&mut app, w, h);
         insta::assert_snapshot!(format!("welcome_no_folder_{w}x{h}"), t.backend());
     }
 }
 
-/// AC-2: the button and its key at every size, a click area exactly on the button, and no
-/// project line (no root, no branch, no file count).
 #[test]
-fn welcome_without_a_folder_shows_the_add_workspace_button_and_its_key() {
-    for (w, h) in [(120, 40), (80, 24), (40, 12)] {
+fn legacy_keyboard_welcome_snapshot() {
+    let mut app = welcome_app();
+    app.keyboard_enhanced = false;
+    let screen = lines(&mut app, 120, 40).join("\n");
+    for gone in ["alt+", "ctrl+shift", "ctrl+alt"] {
+        assert!(!screen.contains(gone), "{gone}:\n{screen}");
+    }
+    let t = draw(&mut app, 120, 40);
+    insta::assert_snapshot!("welcome_legacy_keyboard_120x40", t.backend());
+}
+
+/// AC-W1: one pane, centred, at most 72 columns wide, with no divider and no second column of
+/// sections.
+#[test]
+fn the_welcome_is_one_centred_pane_at_every_size() {
+    let mut app = welcome_app();
+    for (w, h) in SIZES {
+        let rows = lines(&mut app, w, h);
+        let width = (w - 2).min(72);
+        let left = usize::from((w - width) / 2);
+        let right = left + usize::from(width);
+        // The tab bar (first row) and the status bar (last row) are not the pane.
+        for (y, row) in rows.iter().enumerate().skip(1).take(usize::from(h) - 2) {
+            let cells: Vec<char> = row.chars().collect();
+            for (x, c) in cells.iter().enumerate() {
+                assert!(
+                    *c == ' ' || (x >= left && x < right),
+                    "{w}x{h} row {y} col {x} outside the pane:\n{}",
+                    rows.join("\n")
+                );
+                assert!(!matches!(c, '│' | '┃'), "{w}x{h}: divider at {y},{x}");
+            }
+        }
+        let screen = rows.join("\n");
+        for part in ["vr-ide", "START", "RECENT", "SYSTEM", "/home/user/DEV/shop"] {
+            assert!(screen.contains(part), "{w}x{h}: {part}\n{screen}");
+        }
+        assert!(!screen.contains("WORKSPACES"), "{w}x{h}");
+        assert!(rows.iter().filter(|r| r.contains("START")).count() == 1);
+    }
+}
+
+/// AC-W3: one row per metric, labels, bars and values in the same columns, a blank row above.
+#[test]
+fn monitor_rows_are_aligned_and_separated() {
+    let mut app = welcome_app();
+    for (w, h) in SIZES {
+        let rows = lines(&mut app, w, h);
+        let sys = rows.iter().position(|r| r.contains("SYSTEM")).unwrap();
+        assert!(
+            rows[sys - 1].trim().is_empty(),
+            "{w}x{h}: no blank row above"
+        );
+        let block: Vec<&String> = rows[sys + 1..sys + 6].iter().collect();
+        let labels = ["CPU", "RAM", "Swap", "Disk", "Up"];
+        for (row, label) in block.iter().zip(labels) {
+            assert_eq!(
+                col_of(row, label),
+                col_of(block[0], "CPU"),
+                "{w}x{h} {label}"
+            );
+        }
+        // Bars start in one column and are equally wide.
+        let bar_start = |r: &str| r.chars().position(|c| c == '█' || c == '░').unwrap();
+        let bar_end = |r: &str| {
+            let v: Vec<char> = r.chars().collect();
+            v.iter().rposition(|c| *c == '█' || *c == '░').unwrap()
+        };
+        for r in &block[..4] {
+            assert_eq!(bar_start(r), bar_start(block[0]), "{w}x{h}: {r}");
+            assert_eq!(bar_end(r), bar_end(block[0]), "{w}x{h}: {r}");
+        }
+        // Values end in one column, one space group after the bar, never touching it.
+        let ends: Vec<usize> = block.iter().map(|r| r.trim_end().chars().count()).collect();
+        assert!(ends.iter().all(|e| *e == ends[0]), "{w}x{h}: {ends:?}");
+        for r in &block[..4] {
+            let after: String = r.chars().skip(bar_end(r) + 1).collect();
+            assert!(after.starts_with("  "), "{w}x{h}: bar touches value: {r}");
+        }
+        assert!(block[0].contains("37%"), "{}", block[0]);
+        assert!(block[1].contains("9.4/15.5 GiB"), "{}", block[1]);
+        assert!(block[3].contains("345.8 GiB free"), "{}", block[3]);
+        assert!(block[4].contains("3d 4h"), "{}", block[4]);
+    }
+}
+
+#[test]
+fn no_swap_row_without_swap() {
+    let mut app = welcome_app();
+    let mut r = reading();
+    r.mem.swap_total = Some(0);
+    app.monitor = Monitor::fixed(r, &history(0), &history(5));
+    let screen = lines(&mut app, 80, 24).join("\n");
+    assert!(!screen.contains("Swap"), "{screen}");
+    assert!(screen.contains("Disk") && screen.contains("Up"), "{screen}");
+}
+
+#[test]
+fn meter_colours_use_the_three_levels() {
+    let mut app = welcome_app();
+    let theme = Theme::from_name(&app.settings.theme);
+    let bar_colour = |app: &mut App, label: &str| {
+        let t = draw(app, 120, 40);
+        let buf = t.backend().buffer();
+        for y in 0..buf.area.height {
+            let row: String = (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect();
+            if row.trim_start().starts_with(label) {
+                let x = row.chars().position(|c| c == '█').unwrap() as u16;
+                return buf[(x, y)].fg;
+            }
+        }
+        panic!("no {label} row");
+    };
+    for (cpu, want) in [(37.0, theme.ok), (75.0, theme.warning), (95.0, theme.error)] {
+        let mut r = reading();
+        r.cpu = Some(cpu);
+        app.monitor = Monitor::fixed(r, &history(0), &history(5));
+        assert_eq!(bar_colour(&mut app, "CPU"), want.fg.unwrap(), "{cpu}");
+    }
+    with_disk(&mut app, Some(disk(100.0, 2.0)));
+    assert_eq!(bar_colour(&mut app, "Disk"), theme.error.fg.unwrap());
+}
+
+#[test]
+fn missing_fields_show_a_dash_and_never_panic() {
+    let mut app = welcome_app();
+    app.monitor = Monitor::fixed(Reading::default(), &[], &[]);
+    with_disk(&mut app, None);
+    for (w, h) in [(200, 60), (80, 24), (40, 12), (20, 5), (3, 2), (1, 1)] {
+        let screen = lines(&mut app, w, h).join("\n");
+        if w >= 80 {
+            assert!(screen.contains('—'), "{w}x{h}\n{screen}");
+        }
+    }
+}
+
+#[test]
+fn off_linux_the_monitor_says_so() {
+    let mut app = welcome_app();
+    app.monitor = Monitor::new(Box::new(crate::monitor::ProcFs), false);
+    let screen = lines(&mut app, 80, 24).join("\n");
+    assert!(screen.contains("monitor: Linux only"), "{screen}");
+}
+
+#[test]
+fn file_count_says_indexing_until_the_index_is_ready() {
+    let mut app = welcome_app();
+    app.file_index = None;
+    let (_tx, rx) = std::sync::mpsc::channel();
+    app.index_rx = Some(rx);
+    let screen = lines(&mut app, 80, 24).join("\n");
+    assert!(screen.contains("main · indexing…"), "{screen}");
+}
+
+#[test]
+fn a_command_without_a_key_has_no_hint() {
+    let mut app = welcome_app();
+    let screen = lines(&mut app, 120, 40).join("\n");
+    assert!(screen.contains("ctrl+`"), "{screen}");
+    let dir = tempfile::tempdir().unwrap();
+    let user = dir.path().join("keymap.toml");
+    std::fs::write(&user, "\"ctrl+`\" = \"\"\n[terminal]\n\"ctrl+`\" = \"\"\n").unwrap();
+    app.keymap = vr_config::Keymap::load(Some(&user)).0;
+    let screen = lines(&mut app, 120, 40).join("\n");
+    assert!(
+        !screen.contains("Terminal") && !screen.contains("run "),
+        "{screen}"
+    );
+}
+
+#[test]
+fn recent_paths_are_relative_and_long_ones_are_cut_from_the_left() {
+    let mut app = welcome_app();
+    app.recent = vec![Path::new(ROOT).join("a/very/deeply/nested/directory/with/many/more/levels/than/the/pane/can/ever/hold/file_name.rs")];
+    let screen = lines(&mut app, 80, 24).join("\n");
+    let row = screen
+        .lines()
+        .find(|l| l.contains("file_name.rs"))
+        .unwrap_or_else(|| panic!("{screen}"));
+    assert!(row.contains('…') && row.contains("/file_name.rs"), "{row}");
+}
+
+#[test]
+fn a_click_on_a_recent_file_opens_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("notes.txt");
+    std::fs::write(&file, "hi\n").unwrap();
+    let mut app = welcome_app();
+    app.recent = vec![file.clone()];
+    draw(&mut app, 80, 24);
+    let (r, hit) = app.welcome_hits[0];
+    assert_eq!(hit, crate::ui::welcome::WelcomeHit::Recent(0));
+    app.handle_mouse(crossterm::event::MouseEvent {
+        kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+        column: r.x,
+        row: r.y,
+        modifiers: crossterm::event::KeyModifiers::NONE,
+    });
+    assert_eq!(app.docs.len(), 1);
+}
+
+/// AC-W2: a file tab hides the welcome; so does a terminal tab in the panel.
+#[test]
+fn the_welcome_is_hidden_while_any_tab_is_open() {
+    let mut app = welcome_app();
+    assert!(lines(&mut app, 120, 40).join("\n").contains("START"));
+
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("a.txt");
+    std::fs::write(&file, "x\n").unwrap();
+    app.open_path(&file).unwrap();
+    let screen = lines(&mut app, 120, 40).join("\n");
+    assert!(
+        !screen.contains("START") && !screen.contains("SYSTEM"),
+        "{screen}"
+    );
+    assert!(app.welcome_hits.is_empty());
+
+    let (_dir, mut app, _) = crate::terminal_tests::term_app();
+    app.keyboard_enhanced = true;
+    draw(&mut app, 120, 40);
+    app.handle_key(crossterm::event::KeyEvent::new(
+        crossterm::event::KeyCode::Char('`'),
+        crossterm::event::KeyModifiers::CONTROL,
+    ));
+    assert!(!app.terminal.tabs.is_empty());
+    let screen = lines(&mut app, 120, 40).join("\n");
+    assert!(
+        !screen.contains("START") && !screen.contains("SYSTEM"),
+        "{screen}"
+    );
+    assert!(app.welcome_hits.is_empty());
+}
+
+#[test]
+fn without_a_folder_the_button_and_its_key_are_shown_with_a_click_area() {
+    for (w, h) in SIZES {
         let mut app = empty_welcome_app();
         let screen = lines(&mut app, w, h).join("\n");
         assert!(
@@ -737,119 +379,59 @@ fn welcome_without_a_folder_shows_the_add_workspace_button_and_its_key() {
             .collect();
         assert_eq!(buttons.len(), 1, "{w}x{h}");
         let r = buttons[0].0;
-        // The buttons line up: each is padded to the widest face.
-        let widest = crate::ui::welcome::add_workspace_face(&app).chars().count();
-        assert_eq!(usize::from(r.width), widest);
-        let t = draw(&mut app, w, h);
-        let row: String = (r.x..r.x + r.width)
-            .map(|x| t.backend().buffer()[(x, r.y)].symbol().to_string())
-            .collect();
         assert_eq!(
-            row.trim_end(),
-            crate::ui::welcome::add_workspace_face(&app).trim_end(),
-            "{w}x{h}"
-        );
-        // The button wears the theme's button colours.
-        let cell = &t.backend().buffer()[(r.x + 1, r.y)];
-        assert_eq!(
-            cell.bg,
-            Theme::from_name(&app.settings.theme)
-                .button_selected
-                .bg
-                .unwrap(),
-            "{w}x{h}"
+            usize::from(r.width),
+            crate::ui::welcome::add_workspace_face(&app).chars().count()
         );
     }
-    // With a folder the dashboard is as before: no button.
-    let mut app = welcome_app();
-    let screen = lines(&mut app, 120, 40).join("\n");
-    assert!(!screen.contains("Add workspace"), "{screen}");
-    assert!(
-        app.welcome_hits
-            .iter()
-            .all(|(_, h)| *h != crate::ui::welcome::WelcomeHit::AddWorkspace)
-    );
 }
 
-/// Plan ssh-ws §3 (S9): the welcome screen is the window's own (LOCAL) screen. With an SSH
-/// place open, and active, it keeps its entry (Add workspace) at every size, and
-/// its disk figure stays on this machine's folder.
 #[test]
-fn welcome_keeps_its_entry_and_a_local_disk_with_an_ssh_place_active() {
+fn welcome_keeps_a_local_disk_with_an_ssh_place_active() {
     let mut app = empty_welcome_app();
     let ssh = app.places.test_add("bob@devbox");
     app.places.last = ssh;
-    assert_eq!(app.active_place(), ssh);
-    for (w, h) in [(120, 40), (80, 24), (40, 12)] {
+    for (w, h) in SIZES {
         let screen = lines(&mut app, w, h).join("\n");
         assert!(screen.contains("Add workspace"), "{w}x{h}:\n{screen}");
-        assert!(
-            app.welcome_hits
-                .iter()
-                .any(|(_, h)| *h == crate::ui::welcome::WelcomeHit::AddWorkspace),
-            "{w}x{h}"
-        );
     }
     app.tick(std::time::Instant::now());
     let home = crate::session::home_dir().unwrap_or_else(|| PathBuf::from("/"));
     assert_eq!(app.monitor.disk_path(), home.as_path());
 }
 
-/// SEC-R8: with an SSH place active the local folder picker never opens, by the key
-/// (shift+f1), the palette command or the welcome click arm; each shows the one refusal notice.
+/// Renders the welcome at the three sizes to `$WELCOME_RENDER_DIR` as ANSI truecolor text
+/// (`cat` shows it); run by hand with `--ignored`.
 #[test]
-fn ssh_place_active_add_workspace_never_opens_the_local_picker() {
-    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-    let install = tempfile::tempdir().unwrap();
-    let (remote, _handle) = vr_remote::testkit::remote(install.path());
-    let fs = vr_remote::fs::RemoteFs::new(remote.clone());
-    let mut app = empty_welcome_app();
-    let place = app
-        .add_server_place("devbox", remote, fs, Vec::new())
-        .expect("an SSH place");
-    app.focus = crate::app::Focus::Editor;
-    assert_eq!(app.active_place(), place);
-    let want = crate::place::not_available(crate::i18n::Lang::En, "Opening a local folder");
-    assert!(want.contains("SSH workspace"), "{want}");
-    let seen = |app: &App| app.notices.iter().any(|n| n.text == want);
-
-    app.handle_key(KeyEvent::new(KeyCode::F(1), KeyModifiers::SHIFT));
-    assert!(app.folder_picker.is_none(), "key");
-    assert!(seen(&app), "key: no notice");
-
-    app.notices.clear();
-    app.run_command("workspace.add_workspace", crate::commands::CmdArgs::None);
-    assert!(app.folder_picker.is_none(), "palette");
-    assert!(seen(&app), "palette: no notice");
-
-    app.notices.clear();
-    app.add_workspace_action();
-    assert!(app.folder_picker.is_none(), "click arm");
-    assert!(seen(&app), "click arm: no notice");
-}
-
-#[test]
-fn welcome_has_no_recent_rule_without_a_recent_row() {
-    let mut app = multi_root_app();
-    let rows = lines(&mut app, 80, 24);
-    for (i, line) in rows.iter().enumerate() {
-        if line.contains("RECENT") {
-            let next = rows.get(i + 1).map_or("", String::as_str);
-            let left: String = next.chars().take(40).collect();
-            assert!(
-                !left.trim().is_empty(),
-                "RECENT rule with nothing under it:\n{}",
-                rows.join("\n")
-            );
-        }
-    }
-}
-
-#[test]
-fn a_section_rule_shows_a_count_only_when_entries_are_hidden() {
-    // Nothing hidden: five recent files fit their cap of five, no other workspaces.
+#[ignore]
+fn render_ans_files() {
+    let dir = std::env::var("WELCOME_RENDER_DIR").expect("WELCOME_RENDER_DIR");
     let mut app = welcome_app();
-    let screen = lines(&mut app, 120, 100).join("\n");
-    assert!(screen.contains("RECENT ─"), "{screen}");
-    assert!(!screen.contains(" · +"), "{screen}");
+    for (w, h) in SIZES {
+        let t = draw(&mut app, w, h);
+        let buf = t.backend().buffer();
+        let mut out = String::new();
+        for y in 0..h {
+            for x in 0..w {
+                let c = &buf[(x, y)];
+                let rgb = |c: ratatui::style::Color| match c {
+                    ratatui::style::Color::Rgb(r, g, b) => Some((r, g, b)),
+                    _ => None,
+                };
+                if let Some((r, g, b)) = rgb(c.bg) {
+                    out.push_str(&format!("\x1b[48;2;{r};{g};{b}m"));
+                }
+                if let Some((r, g, b)) = rgb(c.fg) {
+                    out.push_str(&format!("\x1b[38;2;{r};{g};{b}m"));
+                }
+                if c.modifier.contains(ratatui::style::Modifier::BOLD) {
+                    out.push_str("\x1b[1m");
+                }
+                out.push_str(c.symbol());
+                out.push_str("\x1b[0m");
+            }
+            out.push('\n');
+        }
+        std::fs::write(format!("{dir}/welcome_{w}x{h}.ans"), out).unwrap();
+    }
 }

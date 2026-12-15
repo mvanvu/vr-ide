@@ -1391,7 +1391,7 @@ impl App {
         // Before the first frame nothing is known: sample as usual.
         let covered = self.layout.status.height > 0 && self.layout.editor.height == 0;
         // The root sampled is LOCAL's (`active_root` never names a server folder, AC-R17).
-        let welcome_drawn = self.docs.is_empty() && !covered;
+        let welcome_drawn = crate::ui::welcome::visible(self) && !covered;
         // No folder open (empty workspace): the home folder's filesystem.
         // Only while the welcome is drawn: nothing reads the figure otherwise.
         if welcome_drawn {
@@ -1926,9 +1926,9 @@ impl App {
                             self.last_tab_click = Some((i, now));
                         }
                     }
-                } else if self.docs.is_empty() && inside(l.editor) {
-                    // The welcome screen: a recent workspace row adds its folders (D-WS2-1); the
-                    // Add workspace button runs its command (AC-2).
+                } else if crate::ui::welcome::visible(self) && inside(l.editor) {
+                    // The welcome screen: a recent file row opens it; the Add workspace
+                    // button runs its command.
                     use crate::ui::welcome::WelcomeHit;
                     let hit = self
                         .welcome_hits
@@ -1942,17 +1942,11 @@ impl App {
                         .map(|(_, h)| *h);
                     match hit {
                         Some(WelcomeHit::AddWorkspace) => self.add_workspace_action(),
-                        // A remote window opens no local workspace (SEC-R8): the same guard as
-                        // `/ws recent`, with its notice.
-                        Some(WelcomeHit::Recent(_))
-                            if !self.place_allows(crate::place_table::RECENT_WORKSPACES) => {}
-                        // Added to the open folders, never switched to (D-WS2-1).
                         Some(WelcomeHit::Recent(i)) => {
-                            if let Some(entry) = self.recent_workspaces.entries.get(i).cloned()
-                                && let Err(e) = self.add_recent_workspace(&entry)
+                            if let Some(path) = self.recent.get(i).cloned()
+                                && let Err(e) = self.open_path(&path)
                             {
-                                let e = e.message(self.lang());
-                                self.warn(self.tf("ws.recent_open_failed", &[("error", &e)]));
+                                self.warn(e.to_string());
                             }
                         }
                         None => {}

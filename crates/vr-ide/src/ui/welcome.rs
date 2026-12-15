@@ -1,30 +1,32 @@
-//! The welcome screen (no file open): project facts, the keys to start with and a live
-//! resource monitor. Wide terminals get a two-column dashboard, narrow ones a short single
-//! column; what does not fit is dropped, never wrapped.
+//! The welcome screen (no tab open): one centred single-column pane with the project line, the
+//! keys to start with, the recent files and a compact resource monitor. What does not fit is
+//! dropped from the bottom, never wrapped.
 //!
 //! Drawing only reads what the app already holds (`App::monitor`, the file index, the recent
 //! list); nothing here touches the file system or `/proc`.
 
-use std::path::Path;
-
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Modifier, Style};
 use ratatui::text::Span;
-use vr_syntax::Capture;
 
 use crate::app::App;
 use crate::i18n::{self, Lang};
-use crate::monitor::{HISTORY, MemInfo, Monitor, Ring};
+use crate::monitor::{DiskLevel, DiskUsage, Monitor};
 use crate::theme::Theme;
 
-const BLOCKS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
-/// Rows of the CPU history graph in the full layout.
-const GRAPH_ROWS: u16 = 6;
-const WARN_AT: f32 = 60.0;
-const CRIT_AT: f32 = 85.0;
+/// Widest the pane gets; wider screens centre it.
+const MAX_WIDTH: u16 = 72;
+/// Two key columns need at least this pane width.
+const TWO_COLUMNS_FROM: u16 = 56;
+/// Recent files listed at most.
+const RECENT_MAX: usize = 5;
+/// Monitor label column: the longest label plus one space.
+const LABEL_W: u16 = 5;
+const WARN_AT: f32 = 70.0;
+const CRIT_AT: f32 = 90.0;
 
-/// The command the welcome screen's Add workspace button runs (AC-2, D2).
+/// The command the welcome screen's Add workspace button runs.
 pub const ADD_WORKSPACE_COMMAND: &str = "workspace.add_workspace";
 
 /// One button of the welcome screen's action list: its face, the command whose key is shown
@@ -40,8 +42,7 @@ pub fn add_workspace_face(app: &App) -> String {
     format!(" {} ", app.t("welcome.add_workspace"))
 }
 
-/// The action list shown without a folder, one button per row in this order. Rows suit any
-/// width (40 columns too); the layout below fits them at 80x24 and 40x12.
+/// The action list shown without a folder, one button per row in this order.
 fn actions(app: &App) -> Vec<Action> {
     vec![Action {
         face: add_workspace_face(app),
@@ -53,30 +54,16 @@ fn actions(app: &App) -> Vec<Action> {
 /// What a click on the welcome screen reaches.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WelcomeHit {
-    /// A recent workspace row (index into `recent_workspaces.entries`).
+    /// A recent file row (index into `App::recent`).
     Recent(usize),
     /// The Add workspace button.
     AddWorkspace,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Mode {
-    /// One column: name, root, CPU and RAM lines, a few keys.
-    Compact,
-    /// Two columns, one-row CPU history, per-core glyph row.
-    Medium,
-    /// Two columns with the history graph and per-core bars.
-    Full,
-}
-
-fn mode_for(area: Rect) -> Mode {
-    if area.width < 64 || area.height < 16 {
-        Mode::Compact
-    } else if area.width >= 110 && area.height >= 26 {
-        Mode::Full
-    } else {
-        Mode::Medium
-    }
+/// The welcome is drawn only while no tab is open: no file tab, no editor-strip terminal tab
+/// and no terminal tab in the bottom or right panel.
+pub fn visible(app: &App) -> bool {
+    app.docs.is_empty() && app.terminal.tabs.is_empty() && app.terminal.editor.is_empty()
 }
 
 struct Palette {
@@ -84,26 +71,10 @@ struct Palette {
     text: Style,
     dim: Style,
     head: Style,
-    own_head: Style,
-    sep: Style,
-    line: Style,
     ok: Style,
     warn: Style,
     crit: Style,
     button: Style,
-}
-
-/// The theme's dim, except where it is too pale for the labels and day numbers drawn in it: the
-/// light theme's grey is 3.95:1 on white, so the welcome uses #767676 (4.54:1). Only this screen
-/// is changed, not the shared token.
-fn welcome_dim(t: &Theme) -> Style {
-    match t.dim.fg {
-        Some(Color::Gray) => Style {
-            fg: Some(Color::Indexed(243)),
-            ..Style::default()
-        },
-        _ => fg_only(t.dim),
-    }
 }
 
 fn fg_only(s: Style) -> Style {
@@ -119,18 +90,8 @@ impl Palette {
         Palette {
             name: fg_only(t.tab_active).add_modifier(bold),
             text: fg_only(t.text),
-            dim: welcome_dim(t),
+            dim: fg_only(t.dim),
             head: fg_only(t.info).add_modifier(bold),
-            own_head: fg_only(t.syntax(Capture::VariableBuiltin)).add_modifier(bold),
-            sep: match t.gutter.fg {
-                // Index 7 is ~1.2:1 on the light page; the welcome's dim is 4.5:1.
-                Some(Color::Gray) => welcome_dim(t),
-                _ => fg_only(t.gutter),
-            },
-            line: Style {
-                fg: t.selection.bg,
-                ..Style::default()
-            },
             ok: fg_only(t.ok),
             warn: fg_only(t.warning),
             crit: fg_only(t.error),
@@ -138,7 +99,7 @@ impl Palette {
         }
     }
 
-    /// Colour of a meter value: green below 60 %, orange to 84 %, red from 85 %.
+    /// Colour of a meter: normal below 70 %, warning to 89 %, error from 90 %.
     fn level(&self, pct: f32) -> Style {
         if pct >= CRIT_AT {
             self.crit
@@ -149,19 +110,17 @@ impl Palette {
         }
     }
 
-    /// Colour of a history glyph: the normal tone, then the two warning levels.
-    fn trace(&self, pct: f32) -> Style {
-        if pct >= CRIT_AT {
-            self.crit
-        } else if pct >= WARN_AT {
-            self.warn
-        } else {
-            self.head
+    /// Colour of the disk row: it warns on low free space, not on high use.
+    fn disk(&self, d: &DiskUsage) -> Style {
+        match d.level() {
+            DiskLevel::Ok => self.ok,
+            DiskLevel::Warning => self.warn,
+            DiskLevel::Error => self.crit,
         }
     }
 }
 
-/// Draws inside one column; everything is clipped to its right edge and the bottom.
+/// Draws inside the pane; everything is clipped to its right edge and the bottom.
 struct Pen<'a> {
     buf: &'a mut Buffer,
     left: u16,
@@ -171,7 +130,7 @@ struct Pen<'a> {
 }
 
 impl Pen<'_> {
-    /// Writes `s` at column `x` (relative to the column) of row `row`; returns the next x.
+    /// Writes `s` at column `x` (relative to the pane) of row `row`; returns the next x.
     fn put(&mut self, x: u16, row: u16, s: &str, style: Style) -> u16 {
         let y = self.top + row;
         if y >= self.bottom || x >= self.width {
@@ -181,18 +140,6 @@ impl Pen<'_> {
             .buf
             .set_stringn(self.left + x, y, s, usize::from(self.width - x), style);
         nx - self.left
-    }
-
-    /// Writes `s` ending at the right edge of the column.
-    fn put_right(&mut self, row: u16, s: &str, style: Style) {
-        let w = text_width(s);
-        self.put(self.width.saturating_sub(w), row, s, style);
-    }
-
-    fn rule(&mut self, row: u16, label: &str, label_style: Style, line: Style) {
-        let x = self.put(0, row, label, label_style) + 1;
-        let fill = "─".repeat(usize::from(self.width.saturating_sub(x)));
-        self.put(x, row, &fill, line);
     }
 
     fn rows(&self) -> u16 {
@@ -223,13 +170,6 @@ fn clip_left(s: &str, w: u16) -> String {
     kept.iter().rev().collect()
 }
 
-fn pct_cell(p: Option<f32>) -> String {
-    match p {
-        Some(v) => format!("{:>3}%", v.round() as u32),
-        None => format!("{:>4}", "—"),
-    }
-}
-
 fn gib(kib: u64) -> f64 {
     kib as f64 / (1024.0 * 1024.0)
 }
@@ -244,14 +184,6 @@ fn mem_text(used: Option<u64>, total: Option<u64>) -> String {
 fn mem_pct(used: Option<u64>, total: Option<u64>) -> Option<f32> {
     let t = total.filter(|&t| t > 0)?;
     Some(used? as f32 * 100.0 / t as f32)
-}
-
-fn rss_text(kib: Option<u64>) -> String {
-    match kib {
-        Some(k) if k >= 1024 * 1024 => format!("{:.1} GiB", gib(k)),
-        Some(k) => format!("{} MiB", k / 1024),
-        None => "—".to_string(),
-    }
 }
 
 fn uptime_text(secs: Option<u64>) -> String {
@@ -293,85 +225,6 @@ fn files_text(lang: Lang, n: usize, more: bool) -> String {
     }
 }
 
-fn block_for(pct: f32) -> char {
-    BLOCKS[((pct.clamp(0.0, 100.0) / 100.0 * 7.0).round() as usize).min(7)]
-}
-
-/// One glyph per sample, newest at the right edge; older samples fall off the left.
-fn spark(pen: &mut Pen, x: u16, row: u16, w: u16, ring: &Ring, scale: f32, p: &Palette) {
-    let n = ring.len().min(usize::from(w));
-    let skip = ring.len() - n;
-    let start = w - n as u16;
-    for (i, v) in ring.iter().skip(skip).enumerate() {
-        pen.put(
-            x + start + i as u16,
-            row,
-            block_for(v * 100.0 / scale).encode_utf8(&mut [0; 4]),
-            p.trace(v),
-        );
-    }
-}
-
-/// A true percentage: filled cells in the level colour, the rest as a track.
-fn bar(pen: &mut Pen, x: u16, row: u16, w: u16, pct: Option<f32>, p: &Palette) {
-    let style = pct.map_or(p.dim, |v| p.level(v));
-    bar_styled(pen, x, row, w, pct, style, p);
-}
-
-fn bar_styled(
-    pen: &mut Pen,
-    x: u16,
-    row: u16,
-    w: u16,
-    pct: Option<f32>,
-    style: Style,
-    p: &Palette,
-) {
-    let filled = pct.map_or(0, |v| {
-        ((v.clamp(0.0, 100.0) / 100.0 * f32::from(w)).round() as u16).min(w)
-    });
-    pen.put(x, row, &"█".repeat(usize::from(filled)), style);
-    pen.put(
-        x + filled,
-        row,
-        &"░".repeat(usize::from(w - filled)),
-        p.line,
-    );
-}
-
-fn pct_value(pen: &mut Pen, x: u16, row: u16, v: Option<f32>, p: &Palette) {
-    let style = v.map_or(p.dim, |v| p.level(v));
-    pen.put(x, row, &pct_cell(v), style);
-}
-
-/// `LABEL spark  pct` over the column width.
-fn cpu_trace_row(pen: &mut Pen, row: u16, m: &Monitor, p: &Palette) {
-    pen.put(0, row, "CPU ", p.dim);
-    let w = pen.width.saturating_sub(4 + 1 + 4);
-    spark(pen, 4, row, w, &m.cpu_history, 100.0, p);
-    pct_value(pen, pen.width.saturating_sub(4), row, m.reading.cpu, p);
-}
-
-/// `LABEL bar used/total  pct`; `mem_w` is the width of the figures column.
-fn mem_row(
-    pen: &mut Pen,
-    row: u16,
-    label: &str,
-    used: Option<u64>,
-    total: Option<u64>,
-    mem_w: u16,
-    p: &Palette,
-) {
-    let pct = mem_pct(used, total);
-    pen.put(0, row, label, p.dim);
-    let bar_w = pen.width.saturating_sub(4 + 1 + mem_w + 1 + 4);
-    bar(pen, 4, row, bar_w, pct, p);
-    let text = mem_text(used, total);
-    let tx = 4 + bar_w + 1 + mem_w.saturating_sub(text_width(&text));
-    pen.put(tx, row, &text, p.text);
-    pct_value(pen, pen.width.saturating_sub(4), row, pct, p);
-}
-
 /// Bytes as GiB, or TiB from one TiB up.
 fn size_text(bytes: u64, tib: bool) -> String {
     if tib {
@@ -381,71 +234,17 @@ fn size_text(bytes: u64, tib: bool) -> String {
     }
 }
 
-fn disk_unit(d: &crate::monitor::DiskUsage) -> &'static str {
-    if d.total >= 1 << 40 { "TiB" } else { "GiB" }
-}
-
-/// `used/total GiB`.
-fn disk_text(d: Option<&crate::monitor::DiskUsage>) -> String {
+/// `12.3 GiB free`.
+fn free_text(lang: Lang, d: Option<&DiskUsage>) -> String {
     match d {
         Some(d) => {
             let tib = d.total >= 1 << 40;
-            format!(
-                "{}/{} {}",
-                size_text(d.used, tib),
-                size_text(d.total, tib),
-                disk_unit(d)
-            )
-        }
-        None => "—".to_string(),
-    }
-}
-
-/// `12.3 GiB free`.
-fn free_text(lang: Lang, d: Option<&crate::monitor::DiskUsage>) -> String {
-    match d {
-        Some(d) => {
-            let size = format!("{} {}", size_text(d.free, d.total >= 1 << 40), disk_unit(d));
+            let unit = if tib { "TiB" } else { "GiB" };
+            let size = format!("{} {unit}", size_text(d.free, tib));
             i18n::tf(lang, "welcome.free", &[("size", &size)])
         }
         None => "—".to_string(),
     }
-}
-
-/// Colour of the disk row: it warns on low free space, not on high use (D52).
-fn disk_style(d: Option<&crate::monitor::DiskUsage>, p: &Palette) -> Style {
-    use crate::monitor::DiskLevel;
-    match d.map(|d| d.level()) {
-        None => p.dim,
-        Some(DiskLevel::Ok) => p.ok,
-        Some(DiskLevel::Warning) => p.warn,
-        Some(DiskLevel::Error) => p.crit,
-    }
-}
-
-/// `DSK bar figures  pct`, the bar and percentage coloured by free space. `figures` is the
-/// text and `fig_w` its column width.
-fn disk_row(
-    pen: &mut Pen,
-    row: u16,
-    d: Option<&crate::monitor::DiskUsage>,
-    figures: &str,
-    fig_w: u16,
-    p: &Palette,
-) {
-    let pct = d.and_then(|d| d.used_pct());
-    let style = disk_style(d, p);
-    pen.put(0, row, "DSK ", p.dim);
-    let bar_w = pen.width.saturating_sub(4 + 1 + fig_w + 1 + 4);
-    bar_styled(pen, 4, row, bar_w, pct, style, p);
-    let tx = 4 + bar_w + 1 + fig_w.saturating_sub(text_width(figures));
-    pen.put(tx, row, figures, p.text);
-    pen.put(pen.width.saturating_sub(4), row, &pct_cell(pct), style);
-}
-
-fn mem_widths(mem: &MemInfo) -> u16 {
-    text_width(&mem_text(mem.used(), mem.total))
-        .max(text_width(&mem_text(mem.swap_used(), mem.swap_total)))
 }
 
 struct Hint {
@@ -455,7 +254,7 @@ struct Hint {
     priority: u8,
 }
 
-/// The keys that start things, from the keymap (USER-5); a command without a key is left out.
+/// The keys that start things, from the keymap; a command without a key is left out.
 fn hints(app: &App) -> Vec<Hint> {
     let all: [(&str, &'static str, u8); 6] = [
         ("file.goto", app.t("welcome.hint_goto"), 0),
@@ -467,9 +266,8 @@ fn hints(app: &App) -> Vec<Hint> {
     ];
     all.iter()
         .filter_map(|&(cmd, title, priority)| {
-            // The display key (D261); without the kitty protocol a key the terminal cannot send
-            // is not recommended, so a command with only such keys is left out (D223).
             let key = app.display_key(cmd)?;
+            // Without the kitty protocol a key the terminal cannot send is not recommended.
             if !app.keyboard_enhanced
                 && key
                     .parse::<vr_config::KeyChord>()
@@ -500,15 +298,6 @@ fn keep(hints: Vec<Hint>, n: usize) -> Vec<Hint> {
         .collect()
 }
 
-fn key_rows(pen: &mut Pen, row: u16, hints: &[Hint], p: &Palette) {
-    let kw = hints.iter().map(|h| text_width(&h.key)).max().unwrap_or(0);
-    for (i, h) in hints.iter().enumerate() {
-        let r = row + i as u16;
-        pen.put(0, r, &h.key, p.head);
-        pen.put(kw + 2, r, h.title, p.text);
-    }
-}
-
 /// The version the welcome shows. Tests render a fixed one so a version bump leaves the
 /// snapshots alone.
 fn version() -> &'static str {
@@ -519,66 +308,61 @@ fn version() -> &'static str {
     }
 }
 
-/// The header is the name plus the dim version; the version is dropped whole when it does
-/// not fit, never cut. Returns the header's width.
-fn name_line(pen: &mut Pen, row: u16, p: &Palette) -> u16 {
+/// The name plus the dim version; the version is dropped whole when it does not fit.
+fn name_line(pen: &mut Pen, row: u16, p: &Palette) {
     let x = pen.put(0, row, "vr-ide", p.name);
     let v = format!(" v{}", version());
-    if x + text_width(&v) > pen.width {
-        return x;
+    if x + text_width(&v) <= pen.width {
+        pen.put(x, row, &v, p.dim);
     }
-    pen.put(x, row, &v, p.dim)
 }
 
-fn root_line(pen: &mut Pen, row: u16, root: &Path, p: &Palette) {
-    let s = clip_left(&root.display().to_string(), pen.width);
-    pen.put(0, row, &s, p.dim);
-}
-
-/// `branch · N files` (either part may be missing).
+/// The root (or the folder count) on the left, `branch · N files` right-aligned.
 fn project_line(pen: &mut Pen, row: u16, app: &App, p: &Palette) {
     let files = match &app.file_index {
         Some(i) => Some(files_text(app.lang(), i.len(), i.truncated())),
         None if app.index_rx.is_some() => Some(app.t("welcome.indexing").to_string()),
         None => None,
     };
-    let mut x = 0;
-    if let Some(b) = &app.monitor.branch {
-        x = pen.put(x, row, b, p.ok);
-        if files.is_some() {
-            x = pen.put(x, row, " · ", p.sep);
-        }
-    }
-    if let Some(f) = files {
-        pen.put(x, row, &f, p.dim);
-    }
-}
-
-fn recent_rows(pen: &mut Pen, row: u16, app: &App, n: usize, p: &Palette) {
-    for (i, path) in app.recent.iter().take(n).enumerate() {
-        let shown = clip_left(&app.display_path(path), pen.width);
-        let cut = shown.rfind('/').map_or(0, |i| i + 1);
-        let r = row + i as u16;
-        pen.put(0, r, &shown[..cut], p.dim);
-        pen.put(text_width(&shown[..cut]), r, &shown[cut..], p.text);
-    }
-}
-
-/// Draws the screen; returns what a click reaches (screen area, target): the recent
-/// workspace rows and, without a folder, the Add workspace button.
-pub fn render(buf: &mut Buffer, area: Rect, app: &App, theme: &Theme) -> Vec<(Rect, WelcomeHit)> {
-    let p = Palette::new(theme);
-    let mode = mode_for(area);
-    if mode == Mode::Compact {
-        compact(buf, area, app, &p)
+    let branch = app.monitor.branch.as_deref();
+    let sep = if branch.is_some() && files.is_some() {
+        " · "
     } else {
-        columns(buf, area, app, &p, mode)
+        ""
+    };
+    let info_w =
+        branch.map_or(0, text_width) + text_width(sep) + files.as_deref().map_or(0, text_width);
+    // The info is dropped whole when it would crowd the root.
+    let info_w = if info_w * 2 > pen.width { 0 } else { info_w };
+    let left_w = if info_w > 0 {
+        pen.width - info_w - 2
+    } else {
+        pen.width
+    };
+    let left = if app.workspace.is_multi() {
+        app.tf("welcome.folders", &[("n", &app.workspace.len())])
+    } else {
+        app.root()
+            .map(|r| r.display().to_string())
+            .unwrap_or_default()
+    };
+    pen.put(0, row, &clip_left(&left, left_w), p.dim);
+    if info_w == 0 {
+        return;
+    }
+    let mut x = pen.width - info_w;
+    if let Some(b) = branch {
+        x = pen.put(x, row, b, p.ok);
+    }
+    x = pen.put(x, row, sep, p.dim);
+    if let Some(f) = &files {
+        pen.put(x, row, f, p.dim);
     }
 }
 
-/// The action list from `row` (AC-2): each button in the theme's button colours, padded to
-/// the widest face so they line up, then the key that does the same when the keymap has one.
-/// Returns the buttons' screen areas (rows drawn only) and the rows the list takes.
+/// The action list from `row`: each button in the theme's button colours, padded to the
+/// widest face, then the key that does the same when the keymap has one. Returns the buttons'
+/// screen areas (rows drawn only) and the rows the list takes.
 fn action_rows(
     pen: &mut Pen,
     row: u16,
@@ -591,25 +375,13 @@ fn action_rows(
         .map(|a| text_width(&a.face))
         .max()
         .unwrap_or(0);
-    // Faces line up only while every key still fits beside the widest one.
-    let key_w = actions
-        .iter()
-        .filter_map(|a| app.display_key(a.command))
-        .map(|k| text_width(&k))
-        .max()
-        .unwrap_or(0);
-    let aligned = usize::from(face_w) + 2 + usize::from(key_w) <= usize::from(pen.width);
     let mut hits = Vec::new();
     for (i, a) in actions.iter().enumerate() {
         let y = row + i as u16;
         if pen.top + y >= pen.bottom || pen.width == 0 {
             break;
         }
-        let pad = if aligned {
-            usize::from(face_w - text_width(&a.face))
-        } else {
-            0
-        };
+        let pad = usize::from(face_w - text_width(&a.face));
         let end = pen.put(0, y, &format!("{}{}", a.face, " ".repeat(pad)), p.button);
         if let Some(key) = app.display_key(a.command) {
             pen.put(end + 2, y, &key, p.head);
@@ -619,511 +391,212 @@ fn action_rows(
     (hits, actions.len() as u16)
 }
 
-/// `name  branch · N files` per root (several roots, W-2), at most `cap` of them; the rest
-/// as `+N more`. Returns the rows used.
-fn root_rows(pen: &mut Pen, row: u16, app: &App, cap: usize, p: &Palette) -> u16 {
-    let roots = app.workspace.roots();
-    let shown = if roots.len() > cap {
-        cap.saturating_sub(1)
+/// The START block's rows for `n` hints.
+fn hint_rows(width: u16, n: usize) -> u16 {
+    if width >= TWO_COLUMNS_FROM {
+        n.div_ceil(2) as u16
     } else {
-        roots.len()
-    };
-    let name_w = roots
-        .iter()
-        .take(shown)
-        .map(|r| text_width(&r.name))
-        .max()
-        .unwrap_or(0)
-        .min(pen.width / 2);
-    for (i, r) in roots.iter().take(shown).enumerate() {
-        let y = row + i as u16;
-        let name = clip_left(&r.name, name_w);
-        pen.put(0, y, &name, p.text);
-        let mut x = name_w + 2;
-        let info = app
-            .root_info
-            .iter()
-            .find(|i| r.local_path() == Some(i.path.as_path()));
-        if info.is_some_and(|i| i.missing) {
-            pen.put(x, y, app.t("welcome.missing"), p.warn);
-            continue;
-        }
-        let files = match app.root_files.get(&r.name) {
-            Some(n) => Some(files_text(app.lang(), *n, false)),
-            None if app.index_rx.is_some() => Some(app.t("welcome.indexing").to_string()),
-            None => None,
-        };
-        if let Some(b) = info.and_then(|i| i.branch.as_deref()) {
-            x = pen.put(x, y, b, p.ok);
-            if files.is_some() {
-                x = pen.put(x, y, " · ", p.sep);
-            }
-        }
-        if let Some(f) = files {
-            pen.put(x, y, &f, p.dim);
-        }
+        n as u16
     }
-    let mut used = shown as u16;
-    if shown < roots.len() {
-        pen.put(
-            0,
-            row + used,
-            &app.tf("welcome.more", &[("n", &(roots.len() - shown))]),
-            p.dim,
+}
+
+/// Key/label pairs, column-major, in two columns when the pane is wide enough.
+fn key_rows(pen: &mut Pen, row: u16, hints: &[Hint], p: &Palette) {
+    let kw = hints.iter().map(|h| text_width(&h.key)).max().unwrap_or(0);
+    let rows = usize::from(hint_rows(pen.width, hints.len()));
+    for (i, h) in hints.iter().enumerate() {
+        let (col, r) = (
+            i.checked_div(rows).unwrap_or(0),
+            i.checked_rem(rows).unwrap_or(0),
         );
-        used += 1;
+        let x = if col == 0 { 0 } else { pen.width / 2 };
+        let y = row + r as u16;
+        let end = pen.put(x, y, &h.key, p.head);
+        pen.put(end + (kw - text_width(&h.key)) + 2, y, h.title, p.text);
     }
-    used
 }
 
-/// What a recent workspace is called on the welcome screen: its file's name, else its
-/// folder names.
-fn recent_workspace_label(e: &vr_config::RecentWorkspace) -> String {
-    if let Some(stem) = e.file.as_deref().and_then(Path::file_stem) {
-        return stem.to_string_lossy().into_owned();
-    }
-    e.roots
-        .iter()
-        .map(|r| {
-            r.file_name().map_or_else(
-                || r.display().to_string(),
-                |n| n.to_string_lossy().into_owned(),
-            )
-        })
-        .collect::<Vec<_>>()
-        .join(", ")
-}
-
-/// `n  label` for up to `n` recent workspaces other than the one open (the number is the
-/// one `/ws recent` takes); returns the clickable rows.
-fn workspace_rows(
+/// One recent file per row, its folder dim and its name in the text colour; returns the
+/// clickable rows.
+fn recent_rows(
     pen: &mut Pen,
     row: u16,
     app: &App,
     n: usize,
     p: &Palette,
 ) -> Vec<(Rect, WelcomeHit)> {
-    let current = app.workspace.recent_entry();
     let mut hits = Vec::new();
-    let others = app
-        .recent_workspaces
-        .entries
-        .iter()
-        .enumerate()
-        .filter(|(_, e)| !e.same(&current))
-        .take(n);
-    for (k, (i, e)) in others.enumerate() {
-        let y = row + k as u16;
-        if pen.top + y >= pen.bottom {
-            break;
+    for (i, path) in app.recent.iter().take(n).enumerate() {
+        let shown = clip_left(&app.display_path(path), pen.width);
+        let cut = shown.rfind('/').map_or(0, |i| i + 1);
+        let r = row + i as u16;
+        pen.put(0, r, &shown[..cut], p.dim);
+        let end = pen.put(text_width(&shown[..cut]), r, &shown[cut..], p.text);
+        if pen.top + r < pen.bottom {
+            hits.push((
+                Rect::new(pen.left, pen.top + r, end, 1),
+                WelcomeHit::Recent(i),
+            ));
         }
-        let num = format!("{}", i + 1);
-        pen.put(0, y, &num, p.head);
-        let x = text_width(&num) + 2;
-        let label = recent_workspace_label(e);
-        let end = pen.put(x, y, &label, p.text);
-        // The row adds the folders to this window (D-WS2-1a); "Open Recent" opens or switches.
-        let cue = format!("  {}", app.t("welcome.recent_add"));
-        let end = pen.put(end, y, &cue, p.dim);
-        hits.push((
-            Rect::new(pen.left, pen.top + y, end.max(x), 1),
-            WelcomeHit::Recent(i),
-        ));
     }
     hits
 }
 
-/// Recent workspaces other than the one open.
-fn other_workspaces(app: &App) -> usize {
-    let current = app.workspace.recent_entry();
-    app.recent_workspaces
-        .entries
-        .iter()
-        .filter(|e| !e.same(&current))
-        .count()
+/// One monitor row: label, bar (when `pct` is given; the track stays for a meter without a
+/// reading), value right-aligned in a column of `val_w`.
+struct Meter {
+    label: &'static str,
+    pct: Option<f32>,
+    bar: bool,
+    value: String,
+    style: Style,
 }
 
-fn compact(buf: &mut Buffer, area: Rect, app: &App, p: &Palette) -> Vec<(Rect, WelcomeHit)> {
-    let pad = if area.width < 50 { 1 } else { 2 };
-    let mut pen = Pen {
-        buf,
-        left: area.x + pad,
-        width: area.width.saturating_sub(2 * pad),
-        top: area.y,
-        bottom: area.y + area.height,
-    };
-    let m = &app.monitor;
-    let head = name_line(&mut pen, 0, p);
-    if app.workspace.is_multi() {
-        // Several roots: their count instead of one branch (the list needs a wider screen).
-        pen.put(
-            head + 2,
-            0,
-            &app.tf("welcome.folders", &[("n", &app.workspace.len())]),
-            p.dim,
-        );
-    } else if let Some(b) = &m.branch {
-        pen.put(head + 2, 0, b, p.ok);
-    }
-    // The root is in the status bar; its row goes to the hints. The action list comes first:
-    // every action without a folder (AC-2), none with folders.
-    let actions = if app.workspace.is_empty() {
-        actions(app)
-    } else {
-        Vec::new()
-    };
-    let (hits, rows) = action_rows(&mut pen, 2, app, p, &actions);
-    let mut row = 2 + rows + u16::from(app.workspace.is_empty());
-    if m.supported() {
-        cpu_trace_row(&mut pen, row, m, p);
-        let (used, total) = (m.reading.mem.used(), m.reading.mem.total);
-        mem_row(
-            &mut pen,
-            row + 1,
-            "RAM ",
-            used,
-            total,
-            text_width(&mem_text(used, total)),
-            p,
-        );
-        let d = m.reading.disk.as_ref();
-        let free = free_text(app.lang(), d);
-        disk_row(&mut pen, row + 2, d, &free, text_width(&free), p);
-        row += 3;
-    } else {
-        pen.put(0, row, app.t("welcome.monitor_linux_only"), p.dim);
-        pen.put(0, row + 1, app.t("welcome.disk_na"), p.dim);
-        row += 2;
-    }
-    let all_hints = hints(app);
-    let free = usize::from(pen.rows().saturating_sub(row));
-    key_rows(&mut pen, row, &keep(all_hints, free), p);
-    hits
-}
-
-fn columns(
-    buf: &mut Buffer,
-    area: Rect,
-    app: &App,
-    p: &Palette,
-    mode: Mode,
-) -> Vec<(Rect, WelcomeHit)> {
-    let divider = if area.width >= 110 {
-        58
-    } else {
-        area.width / 2
-    };
-    let bottom = area.y + area.height;
-    for y in area.y..bottom {
-        buf.set_stringn(area.x + divider, y, "│", 1, p.line);
-    }
-    let mut left = Pen {
-        buf,
-        left: area.x + 2,
-        width: divider.saturating_sub(4),
-        top: area.y + 1,
-        bottom,
-    };
-    let hits = left_column(&mut left, app, p, mode);
-    let rx = divider + 2;
-    let width = area.width.saturating_sub(rx + 2).min(64);
-    let mut right = Pen {
-        buf,
-        left: area.x + rx,
-        width,
-        top: area.y + 1,
-        bottom,
-    };
-    right_column(&mut right, app, p, mode);
-    hits
-}
-
-/// Draws the left column; returns its clickable rows.
-fn left_column(pen: &mut Pen, app: &App, p: &Palette, mode: Mode) -> Vec<(Rect, WelcomeHit)> {
-    name_line(pen, 0, p);
-    let full = mode == Mode::Full;
-    let mut hits = Vec::new();
-    let mut row = if app.workspace.is_empty() {
-        // No folder (AC-1, AC-2): the action list in place of the root path and its branch
-        // line.
-        pen.put(0, 1, app.t("welcome.no_folder"), p.dim);
-        let (buttons, rows) = action_rows(pen, 2, app, p, &actions(app));
-        hits = buttons;
-        2 + rows + 1
-    } else if app.workspace.is_multi() {
-        // Several roots (W-2): one row each instead of the root path and its branch line.
-        pen.rule(2, app.t("welcome.section_project"), p.head, p.line);
-        let cap = if full { 6 } else { 3 };
-        3 + root_rows(pen, 3, app, cap, p) + 1
-    } else {
-        if let Some(root) = app.root() {
-            root_line(pen, 1, root, p);
-        }
-        project_line(pen, 2, app, p);
-        4
-    };
-    let keys = hints(app);
-    let n = keys.len() as u16;
-    pen.rule(row, app.t("welcome.section_start"), p.head, p.line);
-    let start = row + 1;
-    let rows = pen.rows();
-    key_rows(pen, start, &keys, p);
-    row = start + n + 1;
-    let workspaces = other_workspaces(app);
-    let recent = app.recent.len();
-    // Where the lists end for the given caps: (recent shown, workspaces shown, end row). Rows
-    // the workspaces block needs (rule, one entry, blank) stay free of the recent files.
-    let place = |rcap: usize, wcap: usize| {
-        let keep = if workspaces > 0 { 3 } else { 0 };
-        let room = usize::from(rows.saturating_sub(row + 1 + keep));
-        let r = rcap.min(room).min(recent);
-        let mut end = row;
-        if r > 0 {
-            end += 1 + r as u16 + 1;
-        }
-        if workspaces == 0 || end + 1 >= rows {
-            return (r, 0, end);
-        }
-        let room = usize::from(rows.saturating_sub(end + 1));
-        let w = wcap.min(room).min(workspaces);
-        // A block that is never drawn reserves no rule and no blank row.
-        if w == 0 {
-            return (r, 0, end);
-        }
-        (r, w, end + 1 + w as u16 + 1)
-    };
-    let cap = if full { 5 } else { 3 };
-    // The hidden entries stay reachable: `/ws recent` and the open-recent command list every
-    // workspace (the numbers shown are its numbers); ctrl+p and ctrl+o reach every file.
-    let (shown_r, shown_w, _) = place(cap, cap);
-    // No rule over an empty block.
-    if shown_r > 0 {
-        let hidden = recent.saturating_sub(shown_r);
-        section_rule(pen, row, app, app.t("welcome.section_recent"), hidden, p);
-        recent_rows(pen, row + 1, app, shown_r, p);
-        row += 1 + shown_r as u16 + 1;
-    }
-    if workspaces == 0 || shown_w == 0 || row + 1 >= rows {
-        return hits;
-    }
-    let hidden = workspaces.saturating_sub(shown_w);
-    section_rule(
-        pen,
-        row,
-        app,
-        app.t("welcome.section_workspaces"),
-        hidden,
-        p,
-    );
-    hits.extend(workspace_rows(pen, row + 1, app, shown_w, p));
-    hits
-}
-
-/// A section rule; when entries are left out it says how many (`WORKSPACES · +4 more`) so the
-/// rest can be found (`/ws recent`), without costing a row.
-fn section_rule(pen: &mut Pen, row: u16, app: &App, label: &str, hidden: usize, p: &Palette) {
-    if hidden == 0 {
-        pen.rule(row, label, p.head, p.line);
-    } else {
-        let more = app.tf("welcome.more", &[("n", &hidden)]);
-        pen.rule(row, &format!("{label} · {more}"), p.head, p.line);
-    }
-}
-
-/// Draws the right column.
-fn right_column(pen: &mut Pen, app: &App, p: &Palette, mode: Mode) {
-    pen.rule(0, app.t("welcome.section_system"), p.head, p.line);
-    let m = &app.monitor;
-    if !m.supported() {
-        pen.put(0, 1, app.t("welcome.monitor_linux_only"), p.dim);
-        pen.put(0, 2, app.t("welcome.disk_na"), p.dim);
-        return;
-    }
-    let r = &m.reading;
-    let mem_w = mem_widths(&r.mem);
-    let mut row = 1;
-    if mode == Mode::Full {
-        pen.put(0, row, "CPU ", p.dim);
-        let now = r
-            .cpu
-            .map_or("—".to_string(), |v| format!("{}%", v.round() as u32));
-        pen.put(4, row, &now, r.cpu.map_or(p.dim, |v| p.level(v)));
-        pen.put_right(
-            row,
-            &format!("{} s", HISTORY.min(usize::from(pen.width))),
-            p.dim,
-        );
-        row += 1;
-        graph(pen, row, m, p);
-        row += GRAPH_ROWS + 1;
-        row += core_bars(pen, row, &r.cores, p);
-    } else {
-        cpu_trace_row(pen, row, m, p);
-        row += 1;
-        core_glyphs(pen, row, &r.cores, p);
-        row += 1;
-    }
-    mem_row(pen, row, "RAM ", r.mem.used(), r.mem.total, mem_w, p);
-    mem_row(
-        pen,
-        row + 1,
-        "SWP ",
-        r.mem.swap_used(),
-        r.mem.swap_total,
-        mem_w,
-        p,
-    );
-    let d = r.disk.as_ref();
-    let figures = disk_text(d);
-    disk_row(
-        pen,
-        row + 2,
-        d,
-        &figures,
-        mem_w.max(text_width(&figures)),
-        p,
-    );
-    // The row under the disk meter: the free space on the right.
-    if d.is_some() {
-        let free = free_text(app.lang(), d);
-        if text_width(&free) <= pen.width {
-            pen.put_right(row + 3, &free, disk_style(d, p));
-        }
-    }
-    row += 4;
-    let load = match r.load {
-        Some([a, b, c]) => format!("{a:.2} {b:.2} {c:.2}"),
-        None => "—".to_string(),
-    };
-    let up = uptime_text(r.uptime);
-    if mode == Mode::Full {
-        row += 1;
-        pen.put(0, row, "LOAD ", p.dim);
-        pen.put(5, row, &load, p.text);
-        pen.put_right(row, &up, p.text);
-        pen.put(
-            pen.width.saturating_sub(text_width(&up) + 3),
-            row,
-            "UP",
-            p.dim,
-        );
-        row += 2;
-    } else {
-        pen.put(0, row, "LOAD", p.dim);
-        pen.put_right(row, &load, p.text);
-        pen.put(0, row + 1, "UP", p.dim);
-        pen.put_right(row + 1, &up, p.text);
-        row += 3;
-    }
-    pen.rule(row, "VR-IDE", p.own_head, p.line);
-    row += 1;
-    let own = r.own_cpu.map_or("—".to_string(), |v| format!("{v:.1}%"));
-    let own_style = r.own_cpu.map_or(p.dim, |v| p.level(v));
-    if mode == Mode::Full {
-        pen.put(0, row, "CPU ", p.dim);
-        let w = pen.width.saturating_sub(4 + 1 + 5);
-        // Own load is a few percent: scaled to its recent peak (at least 5 %) so the trace shows.
-        let peak = m.own_history.iter().fold(5.0_f32, f32::max);
-        spark(pen, 4, row, w, &m.own_history, peak, p);
-        pen.put_right(row, &format!("{own:>5}"), own_style);
-    } else {
-        pen.put(0, row, "CPU", p.dim);
-        pen.put_right(row, &own, own_style);
-    }
-    pen.put(0, row + 1, "RSS", p.dim);
-    let rss = rss_text(r.own_rss);
-    if mode == Mode::Full {
-        let share = mem_pct(r.own_rss, r.mem.total).map_or(String::new(), |v| {
-            app.tf("welcome.of_ram", &[("pct", &format!("{v:.1}"))])
-        });
-        let sw = text_width(&share);
-        pen.put_right(row + 1, &share, p.dim);
-        let gap = if sw > 0 { sw + 2 } else { 0 };
-        pen.put(
-            pen.width.saturating_sub(gap + text_width(&rss)),
-            row + 1,
-            &rss,
-            p.text,
-        );
-    } else {
-        pen.put_right(row + 1, &rss, p.text);
-    }
-}
-
-/// CPU history as stacked blocks, one column per sample, newest at the right.
-fn graph(pen: &mut Pen, row: u16, m: &Monitor, p: &Palette) {
-    let units_total = f32::from(GRAPH_ROWS) * 8.0;
-    let n = m.cpu_history.len().min(usize::from(pen.width));
-    let skip = m.cpu_history.len() - n;
-    let start = pen.width - n as u16;
-    for (i, v) in m.cpu_history.iter().skip(skip).enumerate() {
-        let mut units = (v.clamp(0.0, 100.0) / 100.0 * units_total).round() as i32;
-        if v > 0.0 {
-            units = units.max(1);
-        }
-        for r in 0..GRAPH_ROWS {
-            let cell = (units - i32::from(r) * 8).clamp(0, 8);
-            if cell == 0 {
-                break;
+fn meters(app: &App, p: &Palette) -> Vec<Meter> {
+    let r = &app.monitor.reading;
+    let level = |v: Option<f32>| v.map_or(p.dim, |v| p.level(v));
+    let mut rows = vec![
+        Meter {
+            label: "CPU",
+            pct: r.cpu,
+            bar: true,
+            value: r
+                .cpu
+                .map_or("—".into(), |v| format!("{}%", v.round() as u32)),
+            style: level(r.cpu),
+        },
+        {
+            let (u, t) = (r.mem.used(), r.mem.total);
+            let pct = mem_pct(u, t);
+            Meter {
+                label: "RAM",
+                pct,
+                bar: true,
+                value: mem_text(u, t),
+                style: level(pct),
             }
-            let y = row + GRAPH_ROWS - 1 - r;
-            pen.put(
-                start + i as u16,
-                y,
-                BLOCKS[cell as usize - 1].encode_utf8(&mut [0; 4]),
-                p.trace(v),
-            );
-        }
+        },
+    ];
+    if r.mem.swap_total.is_some_and(|t| t > 0) {
+        let (u, t) = (r.mem.swap_used(), r.mem.swap_total);
+        let pct = mem_pct(u, t);
+        rows.push(Meter {
+            label: "Swap",
+            pct,
+            bar: true,
+            value: mem_text(u, t),
+            style: level(pct),
+        });
     }
+    let d = r.disk.as_ref();
+    rows.push(Meter {
+        label: "Disk",
+        pct: d.and_then(|d| d.used_pct()),
+        bar: true,
+        value: free_text(app.lang(), d),
+        style: d.map_or(p.dim, |d| p.disk(d)),
+    });
+    rows.push(Meter {
+        label: "Up",
+        pct: None,
+        bar: false,
+        value: uptime_text(r.uptime),
+        style: p.text,
+    });
+    rows
 }
 
-/// Two columns of `Cn bar  pct`; returns the rows used (a blank row follows).
-fn core_bars(pen: &mut Pen, row: u16, cores: &[f32], p: &Palette) -> u16 {
-    if cores.is_empty() {
-        pen.put(0, row, "CORE —", p.dim);
+/// Rows the monitor block takes below its blank row: the SYSTEM label and one per meter.
+fn monitor_rows(app: &App) -> u16 {
+    let m: &Monitor = &app.monitor;
+    if !m.supported() {
         return 2;
     }
-    let cell = pen.width.saturating_sub(2) / 2;
-    // "C0 " or, from ten cores on, "C10 ".
-    let label_w = 1 + (cores.len() - 1).to_string().len() as u16 + 1;
-    let bar_w = cell.saturating_sub(label_w + 1 + 4);
-    let rows = (cores.len() as u16).div_ceil(2).min(6);
-    for (i, &v) in cores.iter().take(usize::from(rows) * 2).enumerate() {
-        let (r, c) = (row + i as u16 / 2, i as u16 % 2);
-        let x = c * (cell + 2);
-        pen.put(x, r, &format!("C{i}"), p.dim);
-        bar(pen, x + label_w, r, bar_w, Some(v), p);
-        pct_value(pen, x + label_w + bar_w + 1, r, Some(v), p);
-    }
-    let drawn = usize::from(rows) * 2;
-    if cores.len() > drawn {
-        pen.put(0, row + rows, &format!("+{}", cores.len() - drawn), p.dim);
-    }
-    rows + 1
+    let swap = m.reading.mem.swap_total.is_some_and(|t| t > 0);
+    1 + 3 + u16::from(swap) + 1
 }
 
-/// `CORE 0▄ 1▂ …`: one glyph per core, cut at the last whole entry that fits.
-fn core_glyphs(pen: &mut Pen, row: u16, cores: &[f32], p: &Palette) {
-    let mut x = pen.put(0, row, "CORE", p.dim);
-    if cores.is_empty() {
-        pen.put(x + 1, row, "—", p.dim);
+/// The SYSTEM label and the meters from `row`; label column, bars and value column line up on
+/// every row.
+fn monitor_block(pen: &mut Pen, row: u16, app: &App, p: &Palette) {
+    pen.put(0, row, app.t("welcome.section_system"), p.head);
+    if !app.monitor.supported() {
+        pen.put(0, row + 1, app.t("welcome.monitor_linux_only"), p.dim);
         return;
     }
-    // Room for a trailing " +NN" is kept back whenever some cores will not fit.
-    let marker = 4;
-    let mut shown = 0;
-    for (i, &v) in cores.iter().enumerate() {
-        let idx = i.to_string();
-        let need = 1 + text_width(&idx) + 1;
-        let reserve = if i + 1 < cores.len() { marker } else { 0 };
-        if x + need + reserve > pen.width {
-            break;
+    let rows = meters(app, p);
+    let val_w = rows.iter().map(|m| text_width(&m.value)).max().unwrap_or(0);
+    let bar_w = pen.width.saturating_sub(LABEL_W + 2 + val_w).clamp(6, 40);
+    for (i, m) in rows.iter().enumerate() {
+        let y = row + 1 + i as u16;
+        pen.put(0, y, m.label, p.dim);
+        if m.bar {
+            let filled = m.pct.map_or(0, |v| {
+                ((v.clamp(0.0, 100.0) / 100.0 * f32::from(bar_w)).round() as u16).min(bar_w)
+            });
+            pen.put(LABEL_W, y, &"█".repeat(usize::from(filled)), m.style);
+            pen.put(
+                LABEL_W + filled,
+                y,
+                &"░".repeat(usize::from(bar_w - filled)),
+                p.dim,
+            );
         }
-        x = pen.put(x + 1, row, &idx, p.dim);
-        x = pen.put(x, row, block_for(v).encode_utf8(&mut [0; 4]), p.trace(v));
-        shown += 1;
+        let vx = LABEL_W + bar_w + 2 + val_w - text_width(&m.value);
+        pen.put(vx, y, &m.value, m.style);
     }
-    if shown < cores.len() {
-        pen.put(x + 1, row, &format!("+{}", cores.len() - shown), p.dim);
+}
+
+/// Draws the screen; returns what a click reaches (screen area, target): the recent file rows
+/// and, without a folder, the Add workspace button.
+pub fn render(buf: &mut Buffer, area: Rect, app: &App, theme: &Theme) -> Vec<(Rect, WelcomeHit)> {
+    let p = Palette::new(theme);
+    let width = area.width.saturating_sub(2).min(MAX_WIDTH);
+    if width == 0 || area.height == 0 {
+        return Vec::new();
     }
+    let mut pen = Pen {
+        buf,
+        left: area.x + (area.width - width) / 2,
+        width,
+        top: area.y + u16::from(area.height > 1),
+        bottom: area.y + area.height,
+    };
+    let mut hits = Vec::new();
+    name_line(&mut pen, 0, &p);
+    let mut row = if app.workspace.is_empty() {
+        pen.put(0, 1, app.t("welcome.no_folder"), p.dim);
+        let (buttons, rows) = action_rows(&mut pen, 2, app, &p, &actions(app));
+        hits = buttons;
+        2 + rows
+    } else {
+        project_line(&mut pen, 1, app, &p);
+        2
+    };
+    row += 1;
+    // START: the hints that fit the rows left after the monitor.
+    let monitor = monitor_rows(app);
+    let all = hints(app);
+    let cols: usize = if width >= TWO_COLUMNS_FROM { 2 } else { 1 };
+    let room = pen.rows().saturating_sub(row + 1 + 1 + monitor);
+    let shown = keep(all, usize::from(room) * cols);
+    pen.put(0, row, app.t("welcome.section_start"), p.head);
+    key_rows(&mut pen, row + 1, &shown, &p);
+    row += 1 + hint_rows(width, shown.len()) + 1;
+    // RECENT: what is left after the monitor; the rest is counted on its label.
+    let total = app.recent.len();
+    let free = usize::from(pen.rows().saturating_sub(row + 1 + 1 + monitor + 1));
+    let n = RECENT_MAX.min(total).min(free);
+    if n > 0 {
+        let label = app.t("welcome.section_recent");
+        pen.put(0, row, label, p.head);
+        if total > n {
+            let more = app.tf("welcome.more", &[("n", &(total - n))]);
+            pen.put(text_width(label) + 2, row, &more, p.dim);
+        }
+        hits.extend(recent_rows(&mut pen, row + 1, app, n, &p));
+        row += 1 + n as u16 + 1;
+    }
+    monitor_block(&mut pen, row, app, &p);
+    hits
 }

@@ -98,7 +98,7 @@ If an open file changes on disk:
 
 ## Quit guard
 
-`ctrl+q` quits at once when everything is saved. Otherwise one dialog lists unsaved files, running terminals and offers Save all, Discard or Cancel.
+`ctrl+q` quits at once when everything is saved. Otherwise one dialog lists unsaved files and running terminals, and offers Save all, Discard or Cancel.
 
 ## Terminal
 
