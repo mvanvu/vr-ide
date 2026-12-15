@@ -746,7 +746,7 @@ pub(crate) fn shim_git(f: &Fixture, body: &str) -> vr_git::Options {
     let real = String::from_utf8_lossy(&real.stdout).trim().to_string();
     let shim = bin.join("git");
     let body = body.replace("{git}", &real);
-    crate::test_exec::write_executable(&shim, &format!("#!/bin/sh\n{body}"));
+    crate::exec_tests::write_executable(&shim, &format!("#!/bin/sh\n{body}"));
     let mut opts = f.options();
     let env = opts.env.as_mut().unwrap();
     let path = std::env::var_os("PATH").unwrap_or_default();

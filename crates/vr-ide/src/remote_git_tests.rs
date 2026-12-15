@@ -1742,7 +1742,7 @@ fn remote_git_unlinked_place_runs_no_git_in_the_decoy() {
         real.trim()
     );
     let sp = shim.path().join("git");
-    crate::test_exec::write_executable(&sp, &script);
+    crate::exec_tests::write_executable(&sp, &script);
     let mut opts = local.options();
     let env = opts.env.as_mut().unwrap();
     for kv in env.iter_mut() {

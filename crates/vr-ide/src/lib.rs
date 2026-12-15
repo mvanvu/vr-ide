@@ -57,6 +57,8 @@ mod dialog_tests;
 #[cfg(test)]
 mod empty_workspace_tests;
 #[cfg(test)]
+mod exec_tests;
+#[cfg(test)]
 mod explorer_menu_tests;
 #[cfg(test)]
 mod explorer_tests;
@@ -124,8 +126,6 @@ mod terminal_right_tests;
 mod terminal_tab_drag_tests;
 #[cfg(test)]
 mod terminal_tests;
-#[cfg(test)]
-mod test_exec;
 #[cfg(test)]
 mod tmp_tests;
 #[cfg(all(test, feature = "window"))]

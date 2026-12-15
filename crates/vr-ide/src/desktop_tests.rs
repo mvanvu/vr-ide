@@ -8,7 +8,7 @@ use crate::desktop::{
     migrate_on_window_start, path_note, quote_exec_arg, refresh_database_with, uninstall,
     validate_exe,
 };
-use crate::test_exec::write_executable;
+use crate::exec_tests::write_executable;
 
 /// Undo value-level escaping, then split `Exec` per the Desktop Entry spec.
 fn parse_exec(value: &str) -> Vec<String> {

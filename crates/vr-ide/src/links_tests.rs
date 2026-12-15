@@ -405,7 +405,7 @@ fn the_opener_gets_the_url_as_its_one_argument_without_a_shell() {
     let dir = tempfile::tempdir().unwrap();
     let out = dir.path().join("args");
     let script = dir.path().join("opener");
-    crate::test_exec::write_executable(
+    crate::exec_tests::write_executable(
         &script,
         &format!(
             "#!/bin/sh\nprintf '%s\\n' \"$#\" \"$1\" \"${{BROWSER-unset}}\" > '{}'\n",
@@ -687,7 +687,7 @@ fn a_path_printed_under_a_typed_ssh_never_opens_locally() {
     // the name `ssh`. The kernel names the process after the script (`comm` = ssh) and it
     // waits on the terminal like a remote login does.
     let ssh = d.path().join("bin/ssh");
-    crate::test_exec::write_executable(&ssh, "#!/bin/sh\nread line\n");
+    crate::exec_tests::write_executable(&ssh, "#!/bin/sh\nread line\n");
     let at = run_in_foreground(&mut app, "echo x.rs:2; ./bin/ssh\n", "ssh", "x.rs:2");
     let docs = app.docs.len();
     click(&mut app, at, CTRL);

@@ -3,8 +3,8 @@
 //! kernel refuses to exec a file open for writing (ETXTBSY). A binary of its own, so the fork
 //! load does not disturb the timing of other tests.
 
-#[path = "../src/test_exec.rs"]
-mod test_exec;
+#[path = "../src/exec_tests.rs"]
+mod exec_tests;
 
 use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
@@ -51,7 +51,7 @@ fn executables_written_while_other_threads_fork_always_run() {
     let mut failure = None;
     for round in 0..ROUNDS {
         let script = tmp.path().join(format!("run{round}.sh"));
-        test_exec::write_executable(&script, "#!/bin/sh\nexit 0\n");
+        exec_tests::write_executable(&script, "#!/bin/sh\nexit 0\n");
         match Command::new(&script).status() {
             Ok(s) if s.success() => {}
             other => {

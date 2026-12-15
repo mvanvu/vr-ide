@@ -48,8 +48,8 @@
 //! The trap and the environment are process-wide: every test takes [`LOCK`] first ([`serial`]),
 //! and sets the environment under it.
 
-#[path = "../src/test_exec.rs"]
-mod test_exec;
+#[path = "../src/exec_tests.rs"]
+mod exec_tests;
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashSet};
@@ -826,7 +826,7 @@ impl Machine {
         // outside the spy folder, so a program called `spy` on the original PATH gets a link
         // too.
         let script = base.join("spy-script");
-        test_exec::write_executable(
+        exec_tests::write_executable(
             &script,
             &format!(
                 // One `printf` per line, so the lines of spies started at once never
@@ -842,7 +842,7 @@ impl Machine {
             ),
         );
         let dummy = probe.join(PROBE);
-        test_exec::write_executable(&dummy, "#!/bin/sh\nexit 0\n");
+        exec_tests::write_executable(&dummy, "#!/bin/sh\nexit 0\n");
         let mut names: Vec<OsString> = programs_on(&original);
         names.extend(programs_on(&probe.clone().into_os_string()));
         for n in SPIED {

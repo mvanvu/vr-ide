@@ -858,7 +858,7 @@ fn user_controlpath_no_o_exit() {
         let state = tmp.path().canonicalize().unwrap();
         let log = state.join("ssh.log");
         let shim = state.join("ssh");
-        crate::test_exec::write_executable(
+        crate::exec_tests::write_executable(
             &shim,
             &format!("#!/bin/sh\necho \"$@\" >> '{}'\n", log.display()),
         );

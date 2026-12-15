@@ -63,7 +63,7 @@ fn good_answer() -> String {
 /// A shell script named `name` in `dir` that runs `body` (any arguments).
 fn probe_script(dir: &Path, name: &str, body: &str) -> PathBuf {
     let p = dir.join(name);
-    crate::test_exec::write_executable(&p, &format!("#!/bin/sh\n{body}\n"));
+    crate::exec_tests::write_executable(&p, &format!("#!/bin/sh\n{body}\n"));
     p
 }
 
