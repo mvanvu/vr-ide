@@ -462,6 +462,95 @@ fn a_terminal_tab_follows_its_shells_folder_until_renamed() {
     assert!(row_text(&t, app.layout.terminal.y).starts_with(" >_ build x "));
 }
 
+/// Gives the tab `id` an empty name from its rename field: back to the automatic title.
+fn clear_name(app: &mut App, id: crate::ssh_conn::model::TermId) {
+    term::start_rename(app, id);
+    let typed = app.terminal.rename_field(id).expect("field open").text();
+    for _ in 0..typed.chars().count() {
+        key(app, KeyCode::Backspace);
+    }
+    key(app, KeyCode::Enter);
+    assert!(app.terminal.rename_field(id).is_none());
+}
+
+/// AC-TM6: a renamed tab whose shell moved, then cleared, is titled by the folder the shell is
+/// in now straight away (one folder read), not by its start folder until new output.
+#[test]
+fn clearing_a_rename_titles_the_tab_by_the_shells_folder_now() {
+    let (_d, mut app, _) = term_app();
+    app.keyboard_enhanced = true;
+    draw(&mut app, 80, 24);
+    ctrl_backtick(&mut app);
+    wait_text(&app, "$");
+    draw(&mut app, 80, 24);
+    let id = app.terminal.tabs[0].id();
+    app.terminal.tabs[0].rename(Some("build"));
+    typ(&mut app, "mkdir beta; cd beta; echo in-$((2+3))\n");
+    wait_text(&app, "in-5");
+    draw(&mut app, 80, 24);
+    assert_eq!(app.terminal.label(0), "build");
+    let reads = app.terminal.tabs[0].folder_reads;
+    clear_name(&mut app, id);
+    assert_eq!(app.terminal.label(0), "beta");
+    assert_eq!(app.terminal.tabs[0].folder_reads, reads + 1);
+    let t = draw(&mut app, 80, 24);
+    assert!(
+        row_text(&t, app.layout.terminal.y).starts_with(" >_ beta x "),
+        "{}",
+        row_text(&t, app.layout.terminal.y)
+    );
+    // Redraws with nothing new read nothing more.
+    for _ in 0..5 {
+        draw(&mut app, 80, 24);
+    }
+    assert_eq!(app.terminal.tabs[0].folder_reads, reads + 1);
+
+    // The same for a tab in the background: renamed, moved, a second tab made active, cleared.
+    typ(&mut app, "mkdir gamma; cd gamma; echo in-$((3+4))\n");
+    wait_text(&app, "in-7");
+    draw(&mut app, 80, 24);
+    app.terminal.tabs[0].rename(Some("db"));
+    typ(&mut app, "cd ..; echo out-$((4+5))\n");
+    wait_text(&app, "out-9");
+    app.run_command("terminal.new", CmdArgs::None);
+    assert_eq!(app.terminal.active, 1);
+    draw(&mut app, 80, 24);
+    clear_name(&mut app, id);
+    assert_eq!(app.terminal.label(0), "beta");
+    assert_eq!(app.terminal.active, 1);
+}
+
+/// A tab whose shell changed folder while the panel was hidden shows that folder once the
+/// panel is shown again.
+#[test]
+fn a_folder_change_while_the_panel_is_hidden_shows_when_it_is_shown() {
+    let (_d, mut app, _) = term_app();
+    app.keyboard_enhanced = true;
+    draw(&mut app, 80, 24);
+    ctrl_backtick(&mut app);
+    wait_text(&app, "$");
+    draw(&mut app, 80, 24);
+    typ(
+        &mut app,
+        "mkdir delta; sleep 0.3; cd delta; echo in-$((5+6))\n",
+    );
+    ctrl_backtick(&mut app);
+    assert!(!app.terminal.visible);
+    wait_text(&app, "in-11");
+    for _ in 0..3 {
+        draw(&mut app, 80, 24);
+    }
+    ctrl_backtick(&mut app);
+    assert!(app.terminal.visible);
+    let t = draw(&mut app, 80, 24);
+    assert_eq!(app.terminal.label(0), "delta");
+    assert!(
+        row_text(&t, app.layout.terminal.y).starts_with(" >_ delta x "),
+        "{}",
+        row_text(&t, app.layout.terminal.y)
+    );
+}
+
 /// A redraw with nothing new on the shell's screen looks up no folder (no syscall per frame);
 /// new output does.
 #[test]

@@ -367,9 +367,14 @@ impl TermTab {
         }
     }
 
-    /// Gives the tab the name `name` (AC-TM6); `None` gives back the folder title.
+    /// Gives the tab the name `name` (AC-TM6); `None` gives back the folder title. A named tab
+    /// does not follow its shell's folder, so clearing the name reads the folder once, then:
+    /// the title is where the shell is now, without waiting for new output.
     pub fn rename(&mut self, name: Option<&str>) {
         self.custom = name.map(str::to_string);
+        if self.custom.is_none() {
+            self.track_folder();
+        }
     }
 
     /// The user named this tab.
