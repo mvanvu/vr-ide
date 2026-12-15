@@ -1483,7 +1483,7 @@ fn remote_file_link_prompt_in_vietnamese_at_80x24() {
     lines[0] = format!("\" <tmp>/ws{}\"", " ".repeat(61));
     // The terminal body below the tab bar is this machine's shell output (a login hint, a
     // prompt): blank it so the frame holds only what the app draws.
-    let bar = lines.iter().position(|l| l.contains(" 1 bash ")).unwrap();
+    let bar = lines.iter().position(|l| l.contains(" >_ ")).unwrap();
     let status = lines.iter().rposition(|l| l.contains("SSH: ")).unwrap();
     for l in &mut lines[bar + 1..status] {
         *l = format!("\"{}\"", " ".repeat(80));

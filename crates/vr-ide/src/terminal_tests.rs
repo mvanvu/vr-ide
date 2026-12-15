@@ -784,7 +784,7 @@ fn selection_is_dropped_at_the_cap_even_when_a_hover_saw_the_slide_first() {
 /// hung up, no question); f8 / shift+f8 step; ctrl+f12 and ctrl+f4 do nothing any more.
 #[test]
 fn plus_and_x_open_and_close_terminals_and_f8_steps() {
-    let (_d, mut app, _) = term_app();
+    let (d, mut app, _) = term_app();
     app.keyboard_enhanced = true;
     draw(&mut app, 80, 24);
     for gone in ["ctrl+f12", "ctrl+f4"] {
@@ -795,7 +795,11 @@ fn plus_and_x_open_and_close_terminals_and_f8_steps() {
     ctrl_backtick(&mut app);
     assert_eq!(app.terminal.tabs.len(), 1);
     let bar = panel_bar(&mut app);
-    assert!(bar.contains(" 1 sh x ") && bar.contains(" + "), "{bar}");
+    let folder = d.path().file_name().unwrap().to_string_lossy().into_owned();
+    assert!(
+        bar.contains(&format!(" >_ {folder} x ")) && bar.contains(" + "),
+        "{bar}"
+    );
     // '+' from the editor too: a second terminal, active, with the keys.
     leave(&mut app);
     click_plus(&mut app);
@@ -806,8 +810,11 @@ fn plus_and_x_open_and_close_terminals_and_f8_steps() {
     assert_eq!(app.terminal.tabs.len(), 3);
     assert_eq!(app.terminal.active, 2);
     let bar = panel_bar(&mut app);
+    // D-UI3-6: three shells in one folder read `<folder>`, `<folder> 2`, `<folder> 3`.
     assert!(
-        bar.contains("1 sh") && bar.contains("2 sh") && bar.contains("3 sh"),
+        bar.contains(&format!(" >_ {folder} x "))
+            && bar.contains(&format!(" >_ {folder} 2 x "))
+            && bar.contains(&format!(" >_ {folder} 3 x ")),
         "{bar}"
     );
     app.run_command("terminal.prev", CmdArgs::None);
@@ -990,22 +997,27 @@ fn inactive_tab_titles_are_fresh_when_the_panel_is_shown_again() {
     draw(&mut app, 80, 24);
     ctrl_backtick(&mut app);
     wait_text(&app, "$");
-    // Tab 1 sets its title a moment later, while tab 2 is active and the panel is hidden.
-    typ(&mut app, "sleep 0.3; printf '\\033]2;late-title\\007'\n");
+    // Tab 1 changes its folder a moment later, while tab 2 is active and the panel is hidden
+    // (its title is that folder's name, D-UI3-6).
+    typ(
+        &mut app,
+        "sleep 0.3; mkdir late-dir; cd late-dir; echo moved\n",
+    );
     crate::commands::terminal::new_terminal(&mut app);
     leave(&mut app);
     hide_panel(&mut app);
     assert!(!app.terminal.visible);
+    let pid = app.terminal.tabs[0].pid().expect("a shell");
     let deadline = Instant::now() + WAIT;
-    while app.terminal.tabs[0].grid_now().title.as_deref() != Some("late-title") {
-        assert!(Instant::now() < deadline, "title never set");
+    while !std::fs::read_link(format!("/proc/{pid}/cwd")).is_ok_and(|d| d.ends_with("late-dir")) {
+        assert!(Instant::now() < deadline, "folder never changed");
         std::thread::sleep(Duration::from_millis(10));
     }
     // The loop saw the wake while hidden (no snapshot then).
     crate::commands::terminal::refresh(&mut app);
     ctrl_backtick(&mut app);
     let bar = panel_bar(&mut app);
-    assert!(bar.contains("1 late-title"), "{bar}");
+    assert!(bar.contains(" >_ late-dir x "), "{bar}");
 }
 
 #[test]
@@ -1390,7 +1402,7 @@ fn long_titles_keep_the_active_tab_the_hint_and_the_status_in_view() {
     app.terminal.active = 3;
     let t = draw(&mut app, 40, 12);
     let bar = row_text(&t, app.layout.terminal.y);
-    assert!(bar.contains(" 4 ") && bar.contains("delta"), "{bar}");
+    assert!(bar.contains(" >_ ") && bar.contains("delta"), "{bar}");
     assert!(bar.contains("+"), "no marker for hidden tabs: {bar}");
     let status = row_text(&t, 11);
     assert!(status.contains("4/4"), "{status}");

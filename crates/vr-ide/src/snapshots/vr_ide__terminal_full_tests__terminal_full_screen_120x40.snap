@@ -2,12 +2,12 @@
 source: crates/vr-ide/src/terminal_full_tests.rs
 expression: t.backend()
 ---
+" >_ sh x  >_ htop x  +                                                                                                  "
 "$ ls --color                                                                                                            "
 "docs  src  README.md  run.sh                                                                                            "
 "$ echo 'xin chào 世界'                                                                                                  " Hidden by multi-width symbols: [(18, " "), (20, " ")]
 "xin chào 世界                                                                                                           " Hidden by multi-width symbols: [(10, " "), (12, " ")]
 "$                                                                                                                       "
-"                                                                                                                        "
 "                                                                                                                        "
 "                                                                                                                        "
 "                                                                                                                        "

@@ -16,7 +16,7 @@ expression: t.backend()
 "  ctrl+`  Terminal                                                              "
 "  ctrl+q  Quit                                                                  "
 "────────────────────────────────────────────────────────────────────────────────"
-" 1 sh x  2 htop [0] x  +                                            ctrl+` hide "
+" >_ sh x  >_ htop [0] x  +                                          ctrl+` hide "
 "$ ls --color                                                                    "
 "docs  src  README.md  run.sh                                                    "
 "$ echo 'xin chào 世界'                                                          " Hidden by multi-width symbols: [(18, " "), (20, " ")]

@@ -71,9 +71,14 @@ fn ac_f1_f11_toggles_full_screen_of_a_plain_tab_and_restores_the_layout() {
     let status = row_text(&t2, 23);
     assert!(status.starts_with(" TERM  sh "), "{status}");
     assert!(status.trim_end().ends_with("f11 exit"), "{status}");
-    // No tab bar, no editor: the grid starts on the first row.
+    // No editor: the panel's tab bar on the first row (AC-TM3), the grid right under it.
     assert!(
-        frame_text(&t2).starts_with("$ ls --color"),
+        row_text(&t2, 0).starts_with(" >_ sh x "),
+        "{}",
+        frame_text(&t2)
+    );
+    assert!(
+        row_text(&t2, 1).starts_with("$ ls --color"),
         "{}",
         frame_text(&t2)
     );
@@ -159,8 +164,8 @@ fn ac_f4_f11_without_a_terminal_is_a_no_op_with_one_notice() {
     );
 }
 
-/// AC-F3: a window resize while full resizes the PTY (every row but the status row); back in
-/// the panel the PTY takes the panel's grid again.
+/// AC-F3: a window resize while full resizes the PTY (every row but the tab bar and the status
+/// row); back in the panel the PTY takes the panel's grid again.
 #[test]
 fn ac_f3_resize_while_full_resizes_the_pty() {
     let (_d, mut app, _) = term_app();
@@ -171,9 +176,9 @@ fn ac_f3_resize_while_full_resizes_the_pty() {
     for (w, h) in [(100, 30), (120, 40)] {
         draw(&mut app, w, h);
         let tab = &app.terminal.tabs[0];
-        assert_eq!(tab.size(), (w, h - 1), "{w}x{h}");
+        assert_eq!(tab.size(), (w, h - 2), "{w}x{h}");
         typ(&mut app, "clear; stty size\n");
-        wait_text(&app, &format!("{} {w}", h - 1));
+        wait_text(&app, &format!("{} {w}", h - 2));
     }
     f11(&mut app);
     draw(&mut app, 120, 40);
@@ -666,4 +671,215 @@ fn snapshot_ssh_lost_banner_and_reconnect_status() {
             s.snap("ssh_lost_strip", tag);
         }
     }
+}
+
+// ---- U6: the tab bar in full screen (AC-TM3), snapshots and terminal renders -----------------
+
+/// Three fake panel tabs started in `shop`, `shop` and `api` (the first two share a folder), the
+/// second one active, the panel shown with the keys.
+fn three_tabs() -> App {
+    let (mut app, _) = test_app(std::path::Path::new("/home/user/DEV/shop"));
+    for dir in [
+        "/home/user/DEV/shop",
+        "/home/user/DEV/shop",
+        "/home/user/DEV/api",
+    ] {
+        let mut tab = fake_tab("sh", TermStatus::Running);
+        tab.cwd = Some(std::path::PathBuf::from(dir));
+        app.terminal.tabs.push(tab);
+    }
+    app.terminal.active = 1;
+    app.terminal.visible = true;
+    app.focus = Focus::Terminal;
+    app.keyboard_enhanced = true;
+    app
+}
+
+fn mouse_at(app: &mut App, kind: crossterm::event::MouseEventKind, column: u16, row: u16) {
+    app.handle_mouse(crossterm::event::MouseEvent {
+        kind,
+        column,
+        row,
+        modifiers: KeyModifiers::NONE,
+    });
+}
+
+/// Screen column of the middle of panel tab `i`'s label as the bar is laid out now.
+fn tab_col(app: &App, i: usize) -> u16 {
+    let bar = crate::ui::terminal_view::tab_bar(app, app.layout.terminal.width);
+    let t = bar.tabs.iter().find(|t| t.index == i).expect("tab drawn");
+    app.layout.terminal.x + t.x + 4
+}
+
+/// AC-TM3: f11 on a panel tab keeps every panel tab in a bar on the first row, above the grid;
+/// a click there switches tabs and stays full screen; a press on the empty bar resizes nothing;
+/// the right-click menu opens there too.
+#[test]
+fn f11_shows_the_tab_bar_and_its_tabs_are_clickable() {
+    use crossterm::event::{MouseButton, MouseEventKind};
+    let mut app = three_tabs();
+    f11(&mut app);
+    assert!(term::full_screen(&app));
+    let t = draw(&mut app, 80, 24);
+    let bar = row_text(&t, 0);
+    assert!(
+        bar.starts_with(" >_ shop x  >_ shop 2 x  >_ api x  + "),
+        "{bar}"
+    );
+    // The way out is on the status row; the panel's hide hint is not repeated in the bar.
+    assert!(!bar.contains("hide"), "{bar}");
+    assert!(row_text(&t, 23).trim_end().ends_with("f11 exit"));
+    // The grid starts under the bar.
+    assert!(
+        row_text(&t, 1).starts_with("$ ls --color"),
+        "{}",
+        frame_text(&t)
+    );
+    let col = tab_col(&app, 2);
+    crate::terminal_tests::click(&mut app, col, 0);
+    assert_eq!(app.terminal.active, 2);
+    assert!(term::full_screen(&app), "a tab click keeps full screen");
+    let t = draw(&mut app, 80, 24);
+    assert!(
+        row_text(&t, 23).starts_with(" TERM  api "),
+        "{}",
+        row_text(&t, 23)
+    );
+    // The empty part of the bar is no panel edge in full screen.
+    let height = app.terminal.height_percent;
+    mouse_at(&mut app, MouseEventKind::Down(MouseButton::Left), 70, 0);
+    mouse_at(&mut app, MouseEventKind::Drag(MouseButton::Left), 70, 5);
+    mouse_at(&mut app, MouseEventKind::Up(MouseButton::Left), 70, 5);
+    assert_eq!(app.terminal.height_percent, height);
+    assert!(term::full_screen(&app));
+    // Right-click on a tab: its menu, drawn over full screen.
+    let col = tab_col(&app, 0);
+    mouse_at(&mut app, MouseEventKind::Down(MouseButton::Right), col, 0);
+    let t = draw(&mut app, 80, 24);
+    assert!(frame_text(&t).contains("Rename"), "{}", frame_text(&t));
+    assert!(term::full_screen(&app));
+}
+
+/// An SSH tab's full screen keeps its own layout: no panel bar (its siblings are in the strip).
+#[test]
+fn an_ssh_tab_full_screen_has_no_panel_bar() {
+    let (mut app, _) = test_app(std::path::Path::new("/home/user/DEV/shop"));
+    app.terminal.tabs.push(fake_tab("sh", TermStatus::Running));
+    crate::terminal_tests::open_ssh(&mut app, "web-prod", TermStatus::Running);
+    assert!(term::full_screen(&app));
+    let t = draw(&mut app, 80, 24);
+    assert!(!row_text(&t, 0).contains(">_"), "{}", row_text(&t, 0));
+}
+
+/// The terminal tab bar with three tabs (two in one folder) in the panel and in full screen.
+#[test]
+fn snapshot_terminal_tab_bar_normal_and_full() {
+    for (w, h) in [(80, 24), (120, 40)] {
+        let mut app = three_tabs();
+        let t = draw(&mut app, w, h);
+        insta::assert_snapshot!(format!("terminal_tab_bar_normal_{w}x{h}"), t.backend());
+        f11(&mut app);
+        let t = draw(&mut app, w, h);
+        insta::assert_snapshot!(format!("terminal_tab_bar_full_{w}x{h}"), t.backend());
+    }
+}
+
+/// SGR colour parameters of `c` as foreground (`fg`) or background.
+fn sgr_colour(c: ratatui::style::Color, fg: bool) -> String {
+    use ratatui::style::Color as C;
+    let base = if fg { 30 } else { 40 };
+    let named = |n: u8, bright: bool| (if bright { base + 60 } else { base } + n).to_string();
+    match c {
+        C::Reset => (base + 9).to_string(),
+        C::Black => named(0, false),
+        C::Red => named(1, false),
+        C::Green => named(2, false),
+        C::Yellow => named(3, false),
+        C::Blue => named(4, false),
+        C::Magenta => named(5, false),
+        C::Cyan => named(6, false),
+        C::Gray => named(7, false),
+        C::DarkGray => named(0, true),
+        C::LightRed => named(1, true),
+        C::LightGreen => named(2, true),
+        C::LightYellow => named(3, true),
+        C::LightBlue => named(4, true),
+        C::LightMagenta => named(5, true),
+        C::LightCyan => named(6, true),
+        C::White => named(7, true),
+        C::Indexed(i) => format!("{};5;{i}", base + 8),
+        C::Rgb(r, g, b) => format!("{};2;{r};{g};{b}", base + 8),
+    }
+}
+
+/// The frame as ANSI text (USER-2: printed with `cat` in a truecolor terminal).
+fn ansi(t: &ratatui::Terminal<ratatui::backend::TestBackend>) -> String {
+    use ratatui::style::Modifier;
+    let buf = t.backend().buffer();
+    let mut out = String::new();
+    for y in 0..buf.area.height {
+        // Cells covered by the previous wide symbol are not printed.
+        let mut hidden = 0;
+        for x in 0..buf.area.width {
+            let c = &buf[(x, y)];
+            if hidden > 0 {
+                hidden -= 1;
+                continue;
+            }
+            hidden = ratatui::text::Span::raw(c.symbol())
+                .width()
+                .saturating_sub(1);
+            let mut sgr = vec![
+                "0".to_string(),
+                sgr_colour(c.fg, true),
+                sgr_colour(c.bg, false),
+            ];
+            for (m, code) in [
+                (Modifier::BOLD, "1"),
+                (Modifier::DIM, "2"),
+                (Modifier::ITALIC, "3"),
+                (Modifier::UNDERLINED, "4"),
+                (Modifier::REVERSED, "7"),
+            ] {
+                if c.modifier.contains(m) {
+                    sgr.push(code.to_string());
+                }
+            }
+            out.push_str(&format!("\x1b[{}m{}", sgr.join(";"), c.symbol()));
+        }
+        out.push_str("\x1b[0m\n");
+    }
+    out
+}
+
+/// Writes the U6 renders (tab bar, full screen, right-click menu, rename in progress) as
+/// `.ans` files into `$TERMINAL_TABS_RENDER_DIR`.
+#[test]
+#[ignore = "writes review renders; run with TERMINAL_TABS_RENDER_DIR set"]
+fn render_terminal_tab_ans_files() {
+    use crossterm::event::{MouseButton, MouseEventKind};
+    let dir = std::path::PathBuf::from(
+        std::env::var("TERMINAL_TABS_RENDER_DIR").expect("TERMINAL_TABS_RENDER_DIR"),
+    );
+    let (w, h) = (100, 30);
+    let write = |name: &str, t: &ratatui::Terminal<ratatui::backend::TestBackend>| {
+        std::fs::write(dir.join(format!("{name}_{w}x{h}.ans")), ansi(t)).unwrap();
+    };
+    let mut app = three_tabs();
+    write("tab_bar_three_tabs", &draw(&mut app, w, h));
+    let col = tab_col(&app, 0);
+    let y = app.layout.terminal.y;
+    mouse_at(&mut app, MouseEventKind::Down(MouseButton::Right), col, y);
+    write("tab_menu", &draw(&mut app, w, h));
+    let id = app.terminal.tabs[0].id();
+    crate::commands::explorer_menu::close(&mut app);
+    term::start_rename(&mut app, id);
+    for _ in 0..4 {
+        app.handle_key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE));
+    }
+    crate::terminal_tests::typ(&mut app, "build");
+    write("tab_rename_in_progress", &draw(&mut app, w, h));
+    app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    f11(&mut app);
+    write("full_screen_tab_bar", &draw(&mut app, w, h));
 }
