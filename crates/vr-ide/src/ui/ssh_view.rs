@@ -1,9 +1,11 @@
-//! A terminal tab in full screen: any tab on f11 (Track F, AC-F1). A panel tab keeps the panel's
-//! tab bar on the first row (AC-TM3). The tab's grid covers the rest of the window, drawn by the terminal panel's own
-//! grid renderer (so it has the panel's colours), and vr-ide draws one status row below it:
-//! the tab's title, or for an SSH tab its saved connection and that connection's state.
+//! A terminal tab in full screen: any tab on f11 (Track F, AC-F1). The first row is the tab bar
+//! of every terminal tab, the panel's and the editor strip's (AC-TM3, D-UI3-11). The tab's grid
+//! covers the rest of the window, drawn by the terminal panel's own grid renderer (so it has the
+//! panel's colours), and vr-ide draws one status row below it: the tab's title, or for an SSH
+//! tab its saved connection and that connection's state.
 //!
-//! The PTY is sized to the window minus that row, so nothing the program prints can reach it.
+//! The PTY is sized to the window minus those two rows, so nothing the program prints can reach
+//! them.
 
 use ratatui::Frame;
 use ratatui::buffer::Buffer;
@@ -37,10 +39,10 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App, theme: &Theme) {
     app.layout = layout;
     // The panel's active tab, or the editor-strip terminal full screen was chosen for.
     let slot = term::focus_slot(app);
-    // A panel tab keeps the panel's tab bar above its grid (AC-TM3): every panel tab stays one
-    // click away. An editor-strip terminal's siblings are in the strip: its grid starts at the top.
+    // The tab bar of every terminal tab above the grid (AC-TM3): each panel tab and each
+    // editor-strip terminal stays one click away, whichever of them is in full screen.
     let mut grid = layout.terminal;
-    let bar = (!matches!(slot, Some(term::Slot::Editor(_))) && grid.height > 1).then(|| {
+    let bar = (grid.height > 1).then(|| {
         grid.y += 1;
         grid.height -= 1;
         Rect {

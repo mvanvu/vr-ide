@@ -130,7 +130,13 @@ fn hint(app: &App) -> String {
 /// bar's left edge, in cells); `close` is the offset of its 'x' inside the label, `None` when
 /// the label is cut before it.
 pub struct BarTab {
+    /// Its place in the bar's list ([`term::bar_slots`]): a panel tab's index in the panel, as
+    /// the panel tabs come first.
     pub index: usize,
+    /// The terminal: a panel tab or, in full screen, an editor-strip terminal.
+    pub slot: term::Slot,
+    /// The tab of the terminal in view (marked in the accent, AC-TM4).
+    pub active: bool,
     pub label: String,
     pub x: u16,
     pub width: u16,
@@ -212,31 +218,63 @@ fn fit_labels(
     }
 }
 
+/// Editor-strip terminal `k`'s title as the strip names it: its saved connection name (never
+/// the server's title, SEC-S2-24) cut to the strip's cells with `…`, and ` (n)` from the
+/// connection's second tab on.
+fn strip_title(app: &App, k: usize) -> String {
+    use crate::ui::tabs::{TAG_WIDTH, term_ordinal, truncate};
+    let tab = &app.terminal.editor[k];
+    let name = truncate(&tab.title(), TAG_WIDTH);
+    match term_ordinal(app, k) {
+        n if n > 1 && !tab.renamed() => format!("{name} ({n})"),
+        _ => name,
+    }
+}
+
 pub fn tab_bar(app: &App, width: u16) -> TabBar {
     let panel = &app.terminal;
+    let slots = term::bar_slots(app);
     // The tab whose rename field is open shows the field in place of its title (AC-TM6).
     let mut field: Option<(usize, String, u16)> = None;
-    let items: Vec<(String, String)> = panel
-        .tabs
+    let items: Vec<(String, String)> = slots
         .iter()
         .enumerate()
-        .map(|(i, t)| {
+        .map(|(i, &slot)| {
+            // Every slot names a tab (the list was just read from the panel).
+            let Some(t) = panel.tab(slot) else {
+                return (String::new(), String::new());
+            };
             if let Some(input) = panel.rename_field(t.id()) {
                 let (text, cursor) = field_view(input);
                 field = Some((i, text.clone(), cursor));
                 return (text, String::new());
             }
-            let exit = match t.status() {
+            let mut exit = match t.status() {
                 TermStatus::Exited(code) => format!(" [{code}]"),
                 TermStatus::ConnectionLost => app.t("remote_term.tab_lost").to_string(),
                 TermStatus::Running => String::new(),
             };
-            (panel.label(i), exit)
+            let title = match slot {
+                term::Slot::Panel(i) => panel.label(i),
+                term::Slot::Editor(k) => {
+                    // As the strip says it: an SSH shell that has shown nothing yet (S6-a).
+                    if t.starting() {
+                        exit.insert_str(0, app.t("ssh_conn.tab_starting"));
+                    }
+                    strip_title(app, k)
+                }
+            };
+            (title, exit)
         })
         .collect();
     let n = items.len();
     let width = usize::from(width);
-    let active = panel.active.min(n.saturating_sub(1));
+    let shown = term::bar_active(app);
+    let active = slots
+        .iter()
+        .position(|s| *s == shown)
+        .unwrap_or(0)
+        .min(n.saturating_sub(1));
     // Full screen says its way out on its status row.
     let hint = (!term::full_screen(app)).then(|| hint(app));
     let plus_w = usize::from(PLUS_WIDTH);
@@ -264,6 +302,8 @@ pub fn tab_bar(app: &App, width: u16) -> TabBar {
                     });
                 let t = BarTab {
                     index,
+                    slot: slots[index],
+                    active: slots[index] == shown,
                     label,
                     x,
                     width: w,
@@ -332,15 +372,14 @@ fn render_tab_bar(
         if x >= right {
             break;
         }
-        let active = t.index == panel.active;
+        let active = t.active;
         let style = if active {
             theme.tab_active
         } else {
             theme.tab_inactive
         };
         let exited = panel
-            .tabs
-            .get(t.index)
+            .tab(t.slot)
             .is_some_and(|t| matches!(t.status(), TermStatus::Exited(c) if c != 0));
         let style = if exited {
             style.patch(theme.tab_warning)

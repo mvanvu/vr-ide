@@ -249,8 +249,9 @@ fn an_ssh_tab_opens_full_screen_and_f11_moves_it_to_the_strip_with_the_keys() {
     assert!(term::full_screen(&app));
     assert!(term::editor_has_keys(&app));
     let t = draw(&mut app, 80, 24);
+    // Row 0 is the tab bar of every terminal tab (AC-TM3); the grid is under it.
     assert!(
-        frame_text(&t).starts_with("$ ls --color"),
+        row_text(&t, 1).starts_with("$ ls --color"),
         "{}",
         frame_text(&t)
     );
@@ -328,7 +329,7 @@ fn ctrl_backtick_from_an_ssh_tab_shows_the_panel_and_gives_the_tab_back() {
 use crate::commands::explorer_ssh::{SshConn, SshView};
 use crate::i18n::Lang;
 use crate::places::PlaceId;
-use crate::ssh_conn::model::{AuthKind, Busy, ConnId, ConnState, Fail, SavedConnection};
+use crate::ssh_conn::model::{AuthKind, Busy, ConnId, ConnState, Fail, SavedConnection, TermId};
 use vr_term::{Cell, Cursor, CursorShape, Grid};
 
 const SSH_CONN: ConnId = ConnId([5; 16]);
@@ -760,15 +761,169 @@ fn f11_shows_the_tab_bar_and_its_tabs_are_clickable() {
     assert!(term::full_screen(&app));
 }
 
-/// An SSH tab's full screen keeps its own layout: no panel bar (its siblings are in the strip).
-#[test]
-fn an_ssh_tab_full_screen_has_no_panel_bar() {
-    let (mut app, _) = test_app(std::path::Path::new("/home/user/DEV/shop"));
-    app.terminal.tabs.push(fake_tab("sh", TermStatus::Running));
-    crate::terminal_tests::open_ssh(&mut app, "web-prod", TermStatus::Running);
+/// The full-screen bar's tab of `slot`: its offset and its 'x' offset, as laid out now.
+fn slot_tab(app: &App, slot: term::Slot) -> (u16, Option<u16>) {
+    let bar = crate::ui::terminal_view::tab_bar(app, app.layout.terminal.width);
+    let t = bar.tabs.iter().find(|t| t.slot == slot).expect("tab drawn");
+    (app.layout.terminal.x + t.x, t.close)
+}
+
+/// Screen column of the middle of `slot`'s tab label in the bar.
+fn slot_col(app: &App, slot: term::Slot) -> u16 {
+    slot_tab(app, slot).0 + 4
+}
+
+/// [`three_tabs`] with the panel hidden and the keys in the editor, then two SSH tabs of one
+/// connection opened from the explorer (full screen on the second); `exited`: the second SSH
+/// tab's program has ended (its 'x' closes it without a question).
+fn panel_and_ssh_tabs(exited: bool) -> (App, TermId, TermId) {
+    let mut app = three_tabs();
+    app.terminal.visible = false;
+    app.focus = Focus::Editor;
+    let a = crate::terminal_tests::open_ssh(&mut app, "web-prod", TermStatus::Running);
+    let status = if exited {
+        TermStatus::Exited(0)
+    } else {
+        TermStatus::Running
+    };
+    let b = crate::terminal_tests::open_ssh(&mut app, "web-prod", status);
     assert!(term::full_screen(&app));
-    let t = draw(&mut app, 80, 24);
-    assert!(!row_text(&t, 0).contains(">_"), "{}", row_text(&t, 0));
+    (app, a, b)
+}
+
+/// AC-TM3, D-UI3-11: f11 on an SSH (editor-strip) tab shows the bar of every terminal tab, the
+/// panel's then the strip's, with the SSH tab in view marked; a click moves full screen to the
+/// clicked tab (a panel tab gets the panel and its keys, an SSH tab the editor's), and f11 then
+/// gives back the layout of before full screen.
+#[test]
+fn f11_on_an_ssh_tab_shows_every_terminal_tab_and_switches() {
+    use term::Slot;
+    let (mut app, a, b) = panel_and_ssh_tabs(false);
+    let t = draw(&mut app, 100, 24);
+    let bar = row_text(&t, 0);
+    assert!(
+        bar.starts_with(" >_ shop x  >_ shop 2 x  >_ api x  >_ web-prod x  >_ web-prod (2) x  + "),
+        "{bar}"
+    );
+    let marked: Vec<Slot> = crate::ui::terminal_view::tab_bar(&app, 100)
+        .tabs
+        .iter()
+        .filter(|t| t.active)
+        .map(|t| t.slot)
+        .collect();
+    assert_eq!(marked, [Slot::Editor(1)]);
+    // The SSH tab's grid is under the bar, its status row last.
+    assert!(
+        row_text(&t, 1).starts_with("$ ls --color"),
+        "{}",
+        frame_text(&t)
+    );
+    assert!(row_text(&t, 23).starts_with(" SSH  web-prod"));
+    // The other SSH tab.
+    let col = slot_col(&app, Slot::Editor(0));
+    crate::terminal_tests::click(&mut app, col, 0);
+    assert!(term::full_screen(&app));
+    assert_eq!(app.editor_term, Some(a));
+    assert!(term::editor_has_keys(&app));
+    // A panel tab: the panel and its keys, still full screen; the bar still lists the SSH tabs.
+    draw(&mut app, 100, 24);
+    let col = slot_col(&app, Slot::Panel(2));
+    crate::terminal_tests::click(&mut app, col, 0);
+    assert!(
+        term::full_screen(&app),
+        "a panel tab click keeps full screen"
+    );
+    assert_eq!(app.terminal.active, 2);
+    assert_eq!(app.focus, Focus::Terminal);
+    assert!(app.terminal.visible);
+    let t = draw(&mut app, 100, 24);
+    assert!(
+        row_text(&t, 23).starts_with(" TERM  api "),
+        "{}",
+        row_text(&t, 23)
+    );
+    assert!(row_text(&t, 0).contains(">_ web-prod (2) x"));
+    // Back to an SSH tab from the panel tab's full screen.
+    let col = slot_col(&app, Slot::Editor(1));
+    crate::terminal_tests::click(&mut app, col, 0);
+    assert!(term::full_screen(&app));
+    assert_eq!(app.editor_term, Some(b));
+    assert!(term::editor_has_keys(&app));
+    // f11: the layout of before full screen (the panel hidden, the SSH tab in the strip with
+    // the keys).
+    f11(&mut app);
+    assert!(!term::full_screen(&app));
+    assert!(!app.terminal.visible);
+    assert_eq!(app.editor_term, Some(b));
+    assert!(term::editor_has_keys(&app));
+}
+
+/// The full-screen bar maps each click to the tab drawn there, panel and SSH tabs alike: the
+/// right-click menu's Rename opens on the clicked SSH tab; an SSH tab's 'x' closes that SSH tab
+/// (full screen goes on with the other one); a panel tab's 'x' closes that panel tab; the '+'
+/// adds a panel shell and full screen goes on with it.
+#[test]
+fn the_full_screen_bar_hits_map_to_the_right_tab_kind() {
+    use crossterm::event::{MouseButton, MouseEventKind};
+    use term::Slot;
+    let (mut app, a, b) = panel_and_ssh_tabs(true);
+    // Panel tab 1 has ended too: its 'x' closes it without a question.
+    let mut ended = fake_tab("sh", TermStatus::Exited(0));
+    ended.cwd = Some(std::path::PathBuf::from("/home/user/DEV/shop"));
+    app.terminal.tabs[1] = ended;
+    draw(&mut app, 100, 24);
+    // Right-click on the first SSH tab (bar place 3): its own menu.
+    let col = slot_col(&app, Slot::Editor(0));
+    mouse_at(&mut app, MouseEventKind::Down(MouseButton::Right), col, 0);
+    draw(&mut app, 100, 24);
+    let area = app.explorer.menu.as_ref().expect("the tab menu").area;
+    mouse_at(
+        &mut app,
+        MouseEventKind::Down(MouseButton::Left),
+        area.x + 2,
+        area.y + 1,
+    );
+    assert!(
+        app.terminal.rename_field(a).is_some(),
+        "Rename on SSH tab a"
+    );
+    for i in 0..3 {
+        let id = app.terminal.tabs[i].id();
+        assert!(app.terminal.rename_field(id).is_none());
+    }
+    app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(term::full_screen(&app));
+    // The 'x' of SSH tab b (in view, ended): b closes, full screen goes on with a.
+    draw(&mut app, 100, 24);
+    let (x, close) = slot_tab(&app, Slot::Editor(1));
+    crate::terminal_tests::click(&mut app, x + close.expect("x drawn"), 0);
+    assert!(app.terminal.editor_index(b).is_none());
+    assert_eq!(app.terminal.tabs.len(), 3, "no panel tab closed");
+    assert!(term::full_screen(&app));
+    assert_eq!(app.editor_term, Some(a));
+    // The 'x' of panel tab 1 (ended): that panel tab closes; the SSH tab stays in full screen.
+    draw(&mut app, 100, 24);
+    let gone = app.terminal.tabs[1].id();
+    let (x, close) = slot_tab(&app, Slot::Panel(1));
+    crate::terminal_tests::click(&mut app, x + close.expect("x drawn"), 0);
+    assert!(app.terminal.slot_of(gone).is_none());
+    assert_eq!(app.terminal.tabs.len(), 2);
+    assert!(app.terminal.editor_index(a).is_some(), "the SSH tab stays");
+    assert!(term::full_screen(&app));
+    assert_eq!(app.editor_term, Some(a));
+    // The '+': a new panel shell, which full screen goes on with, keys on it.
+    let t = draw(&mut app, 100, 24);
+    let plus = row_text(&t, 0).find(" + ").expect("the '+'") as u16 + 1;
+    crate::terminal_tests::click(&mut app, plus, 0);
+    assert_eq!(app.terminal.tabs.len(), 3);
+    assert_eq!(app.terminal.active, 2);
+    assert!(term::full_screen(&app));
+    assert_eq!(app.focus, Focus::Terminal);
+    assert!(!term::editor_has_keys(&app));
+    // f11: the panel is hidden again, as before full screen.
+    f11(&mut app);
+    assert!(!term::full_screen(&app));
+    assert!(!app.terminal.visible);
 }
 
 /// The terminal tab bar with three tabs (two in one folder) in the panel and in full screen.
@@ -882,4 +1037,11 @@ fn render_terminal_tab_ans_files() {
     app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
     f11(&mut app);
     write("full_screen_tab_bar", &draw(&mut app, w, h));
+    // An SSH tab in full screen: the bar of every terminal tab (AC-TM3, D-UI3-11), then the
+    // same full screen after a click on a panel tab.
+    let (mut app, _, _) = panel_and_ssh_tabs(false);
+    write("ssh_full_screen_tab_bar", &draw(&mut app, w, h));
+    let col = slot_col(&app, term::Slot::Panel(2));
+    crate::terminal_tests::click(&mut app, col, 0);
+    write("ssh_full_screen_to_panel_tab", &draw(&mut app, w, h));
 }

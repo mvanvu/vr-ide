@@ -2,8 +2,8 @@
 source: crates/vr-ide/src/terminal_full_tests.rs
 expression: t.backend()
 ---
+" >_ web-prod [starting] x  +                                                                                                                                    "
 "Starting the shell on web-prod…                                                                                                                                 "
-"                                                                                                                                                                "
 "                                                                                                                                                                "
 "                                                                                                                                                                "
 "                                                                                                                                                                "

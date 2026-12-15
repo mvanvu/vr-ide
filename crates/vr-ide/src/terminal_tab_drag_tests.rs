@@ -462,6 +462,30 @@ fn a_terminal_tab_follows_its_shells_folder_until_renamed() {
     assert!(row_text(&t, app.layout.terminal.y).starts_with(" >_ build x "));
 }
 
+/// A redraw with nothing new on the shell's screen looks up no folder (no syscall per frame);
+/// new output does.
+#[test]
+fn the_folder_is_read_only_after_new_output() {
+    let (_d, mut app, _) = term_app();
+    app.keyboard_enhanced = true;
+    draw(&mut app, 80, 24);
+    ctrl_backtick(&mut app);
+    wait_text(&app, "$");
+    draw(&mut app, 80, 24);
+    std::thread::sleep(std::time::Duration::from_millis(150));
+    draw(&mut app, 80, 24);
+    let reads = app.terminal.tabs[0].folder_reads;
+    assert!(reads > 0, "the first screen reads the folder");
+    for _ in 0..5 {
+        draw(&mut app, 80, 24);
+    }
+    assert_eq!(app.terminal.tabs[0].folder_reads, reads);
+    typ(&mut app, "echo more-$((1+1))\n");
+    wait_text(&app, "more-2");
+    draw(&mut app, 80, 24);
+    assert!(app.terminal.tabs[0].folder_reads > reads);
+}
+
 /// A server PTY in the panel is titled by the folder it was started in; its pid and folder are
 /// the server's and are never looked up on this disk.
 #[test]

@@ -140,6 +140,9 @@ pub struct TermTab {
     custom: Option<String>,
     /// The name of the shell's working folder at the last snapshot (D-UI3-6).
     folder: Option<String>,
+    /// How many times the shell's folder was looked up (tests: no lookup without new output).
+    #[cfg(test)]
+    pub folder_reads: usize,
 }
 
 /// The next [`TermId`]; ids are never reused while the process runs.
@@ -170,6 +173,8 @@ impl TermTab {
             seen_output: true,
             custom: None,
             folder: None,
+            #[cfg(test)]
+            folder_reads: 0,
         }
     }
 
@@ -204,6 +209,8 @@ impl TermTab {
             seen_output: false,
             custom: None,
             folder: None,
+            #[cfg(test)]
+            folder_reads: 0,
         }
     }
 
@@ -307,16 +314,20 @@ impl TermTab {
     }
 
     /// `grid` becomes the stored screen; its URLs are looked for only when its text or shape
-    /// differs from the last one (a frame with no new output costs one comparison).
-    fn set_grid(&mut self, grid: Grid) {
+    /// differs from the last one (a frame with no new output costs one comparison). True when
+    /// the screen differs in anything (text, cursor, history, scroll).
+    fn set_grid(&mut self, grid: Grid) -> bool {
         let g = &self.grid;
-        if (grid.rows, grid.cols) != (g.rows, g.cols)
-            || grid.cells != g.cells
-            || grid.wrapped != g.wrapped
+        let fresh = grid != *g;
+        if fresh
+            && ((grid.rows, grid.cols) != (g.rows, g.cols)
+                || grid.cells != g.cells
+                || grid.wrapped != g.wrapped)
         {
             self.urls = vr_term::url_spans(&grid);
         }
         self.grid = grid;
+        fresh
     }
 
     /// Takes a fresh snapshot into [`TermTab::grid`]; this also re-arms the terminal's `Notify`.
@@ -326,10 +337,14 @@ impl TermTab {
             return;
         }
         if let Some(t) = &self.term {
-            self.set_grid(t.snapshot());
+            let fresh = self.set_grid(t.snapshot());
             self.scroll = self.grid.scroll_offset;
             self.note_output();
-            self.track_folder();
+            // A shell changes folder only by running something, which shows on its screen
+            // (a `cd` prints the next prompt): a frame with nothing new reads nothing.
+            if fresh {
+                self.track_folder();
+            }
         }
     }
 
@@ -338,6 +353,10 @@ impl TermTab {
     fn track_folder(&mut self) {
         if self.is_remote() || self.custom.is_some() || !self.running() {
             return;
+        }
+        #[cfg(test)]
+        {
+            self.folder_reads += 1;
         }
         // place: local (a shell on this machine: remote tabs returned above)
         let dir = self
@@ -784,6 +803,23 @@ fn view_slot(app: &App) -> Slot {
         Some(slot) => slot,
         None => Slot::Panel(app.terminal.active),
     }
+}
+
+/// The terminals the tab bar lists, in order: the panel's tabs; in full screen the editor-strip
+/// terminals after them, so every terminal tab is one click away there (AC-TM3, D-UI3-11).
+pub fn bar_slots(app: &App) -> Vec<Slot> {
+    let p = &app.terminal;
+    let panel = (0..p.tabs.len()).map(Slot::Panel);
+    if full_screen(app) {
+        panel.chain((0..p.editor.len()).map(Slot::Editor)).collect()
+    } else {
+        panel.collect()
+    }
+}
+
+/// The terminal the tab bar marks as active: the one in full screen, else the panel's active tab.
+pub fn bar_active(app: &App) -> Slot {
+    view_slot(app)
 }
 
 /// The editor-strip terminal drawn in the editor area (not full screen) when the selection and
@@ -2140,6 +2176,36 @@ fn leave_full(app: &mut App) {
     }
 }
 
+/// Full screen goes on with panel tab `i` (a click on the full-screen tab bar, AC-TM3); from an
+/// editor-strip terminal's full screen the panel is shown with the keys. f11 still gives back
+/// the layout of before full screen.
+fn full_to_panel(app: &mut App, i: usize) {
+    let from = app.terminal.full_from;
+    reveal(app);
+    let p = &mut app.terminal;
+    p.active = i.min(p.tabs.len().saturating_sub(1));
+    p.full = true;
+    p.full_from = from;
+    reset_view(p);
+    app.dirty = true;
+}
+
+/// Full screen goes on with editor-strip terminal `k` (a click on the full-screen tab bar,
+/// AC-TM3), which gets the keys; f11 still gives back the layout of before full screen.
+fn full_to_editor(app: &mut App, k: usize) {
+    let from = app.terminal.full_from;
+    show_editor_tab(app, k);
+    let Some(id) = app.terminal.editor.get(k).map(TermTab::id) else {
+        return;
+    };
+    let p = &mut app.terminal;
+    p.full = true;
+    p.full_from = from;
+    p.full_editor = Some(id);
+    reset_view(p);
+    app.dirty = true;
+}
+
 /// The terminal has the keys: focused, shown, no dialog or palette over it.
 pub fn has_keys(app: &App) -> bool {
     app.focus == Focus::Terminal
@@ -2508,17 +2574,16 @@ pub fn handle_mouse(app: &mut App, ev: &MouseEvent) -> bool {
             _ => {}
         }
     }
-    // A panel tab in full screen keeps the panel's tab bar on its first row (AC-TM3); an
-    // editor-strip terminal in full screen has none: its grid starts at the top.
+    // The tab bar is the first row: the panel's, and in full screen the one of every terminal
+    // tab (AC-TM3); the grid is under it.
     let full = full_screen(app);
-    let bar = u16::from(!(full && full_is_editor(app)));
     // The grid under the mouse: the full-screen terminal, else the panel's active tab.
     let slot = view_slot(app);
     let grid_area = Rect::new(
         area.x,
-        area.y + bar,
+        area.y + 1,
         area.width,
-        area.height.saturating_sub(bar),
+        area.height.saturating_sub(1),
     );
     // A press the program got owns the mouse until its release, wherever that happens: drags
     // and the release reach the program clamped to its grid, as in any terminal emulator. A
@@ -2584,12 +2649,24 @@ pub fn handle_mouse(app: &mut App, ev: &MouseEvent) -> bool {
         app.terminal.end_drag();
         app.terminal.sel_on = None;
     }
-    if bar == 1 && ev.row == area.y {
+    if ev.row == area.y {
         match ev.kind {
             MK::Down(MB::Left) => match bar_hit(app, ev.column - area.x) {
+                // An editor-strip terminal's full screen goes on with the new panel shell.
+                Some(BarHit::New) if full_is_editor(app) => {
+                    if add_tab(app) {
+                        let i = app.terminal.active;
+                        full_to_panel(app, i);
+                    }
+                }
                 Some(BarHit::New) => new_terminal(app),
-                Some(BarHit::Close(i)) => close_tab_asking(app, i),
-                Some(BarHit::Tab(i)) => {
+                Some(BarHit::Close(Slot::Panel(i))) => close_tab_asking(app, i),
+                Some(BarHit::Close(Slot::Editor(k))) => close_editor_asking(app, k),
+                Some(BarHit::Tab(Slot::Editor(k))) => full_to_editor(app, k),
+                Some(BarHit::Tab(Slot::Panel(i))) => {
+                    if full_is_editor(app) {
+                        full_to_panel(app, i);
+                    }
                     app.terminal.active = i;
                     app.terminal.selection = None;
                     app.terminal.captured = false;
@@ -2605,8 +2682,10 @@ pub fn handle_mouse(app: &mut App, ev: &MouseEvent) -> bool {
             },
             // The tab's menu: Rename and Close (AC-TM6).
             MK::Down(MB::Right) => {
-                if let Some(BarHit::Tab(i) | BarHit::Close(i)) = bar_hit(app, ev.column - area.x) {
-                    let id = app.terminal.tabs[i].id;
+                if let Some(BarHit::Tab(slot) | BarHit::Close(slot)) =
+                    bar_hit(app, ev.column - area.x)
+                    && let Some(id) = app.terminal.tab(slot).map(TermTab::id)
+                {
                     super::explorer_menu::open_terminal(app, id, ev.column, ev.row);
                 }
             }
@@ -2746,18 +2825,20 @@ pub(crate) fn clamp_cell(grid: Rect, column: u16, row: u16) -> (usize, usize) {
     (usize::from(r), usize::from(c))
 }
 
-/// What a click on the tab bar hits.
+/// What a click on the tab bar hits: a panel tab or, in full screen, an editor-strip terminal's
+/// tab, by its [`Slot`] (never by its place in the bar).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BarHit {
     /// The '+' after the tabs: a new terminal.
     New,
-    /// The 'x' of terminal `i`'s tab.
-    Close(usize),
-    /// The rest of terminal `i`'s tab.
-    Tab(usize),
+    /// The 'x' of the terminal's tab.
+    Close(Slot),
+    /// The rest of the terminal's tab.
+    Tab(Slot),
 }
 
-/// What column `x` of the tab bar holds, as the bar is drawn at the panel's width.
+/// What column `x` of the tab bar holds, as the bar is drawn at the panel's (or full
+/// screen's) width.
 fn bar_hit(app: &App, x: u16) -> Option<BarHit> {
     let bar = crate::ui::terminal_view::tab_bar(app, app.layout.terminal.width);
     if bar
@@ -2770,8 +2851,8 @@ fn bar_hit(app: &App, x: u16) -> Option<BarHit> {
         .iter()
         .find(|t| x >= t.x && x < t.x + t.width)
         .map(|t| match t.close {
-            Some(c) if x == t.x + c => BarHit::Close(t.index),
-            _ => BarHit::Tab(t.index),
+            Some(c) if x == t.x + c => BarHit::Close(t.slot),
+            _ => BarHit::Tab(t.slot),
         })
 }
 
@@ -2793,7 +2874,9 @@ fn drag_tab_to(app: &mut App, column: u16) {
         return;
     }
     let area = app.layout.terminal;
-    let bar = crate::ui::terminal_view::tab_bar(app, area.width);
+    let mut bar = crate::ui::terminal_view::tab_bar(app, area.width);
+    // Panel tabs move among panel tabs only; editor-strip tabs after them (full screen) stay.
+    bar.tabs.retain(|t| matches!(t.slot, Slot::Panel(_)));
     let (Some(me), Some(last)) = (bar.tabs.iter().find(|t| t.index == cur), bar.tabs.last()) else {
         return;
     };

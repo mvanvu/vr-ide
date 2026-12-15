@@ -2162,9 +2162,10 @@ fn an_editor_strip_terminal_is_skipped_by_every_panel_walk() {
     open_ssh(&mut app, "web-prod", TermStatus::Running);
     assert_eq!(app.terminal.editor.len(), 2);
     assert_eq!(app.terminal.tabs.len(), 1);
-    // Panel bar.
+    // The bar of full screen (an SSH tab is in it now) lists every terminal tab (AC-TM3); the
+    // panel's bar is checked below, out of full screen.
     let bar = crate::ui::terminal_view::tab_bar(&app, 80);
-    assert_eq!(bar.tabs.len(), 1);
+    assert_eq!(bar.tabs.len(), 3);
     // Quit count.
     assert_eq!(app.terminal.running(), 1);
     assert_eq!(term::running_message(&app), quit_before);
@@ -2178,6 +2179,9 @@ fn an_editor_strip_terminal_is_skipped_by_every_panel_walk() {
     f11(&mut app);
     app.terminal.visible = true;
     app.focus = Focus::Terminal;
+    // Panel bar: the panel tab only.
+    let bar = crate::ui::terminal_view::tab_bar(&app, 80);
+    assert_eq!(bar.tabs.len(), 1);
     let shown = app.editor_term;
     app.run_command("terminal.next", CmdArgs::None);
     assert_eq!(app.terminal.active, 0);
@@ -2794,7 +2798,7 @@ fn a_starting_ssh_tab_says_so_in_its_label_and_grid() {
     app.terminal.editor[k].set_starting();
     let t = draw(&mut app, 80, 24);
     assert!(
-        row_text(&t, 0).starts_with("Starting the shell on web-prod… "),
+        row_text(&t, 1).starts_with("Starting the shell on web-prod… "),
         "{}",
         frame_text(&t)
     );
@@ -2838,7 +2842,7 @@ fn vi_ssh_texts_fit_80x24() {
     );
     assert!(row.trim_end().ends_with("f11 thoát"), "{row:?}");
     assert!(
-        row_text(&t, 0).starts_with("Đang khởi động shell trên web-prod… "),
+        row_text(&t, 1).starts_with("Đang khởi động shell trên web-prod… "),
         "{}",
         frame_text(&t)
     );
@@ -2855,7 +2859,10 @@ fn vi_ssh_texts_fit_80x24() {
     app.terminal.editor[k].set_starting();
     let want = format!("Đang khởi động shell trên {}…", &long[..15]);
     let t = draw(&mut app, 80, 24);
-    assert_eq!(row_text(&t, 0).trim_end(), want, "{}", frame_text(&t));
+    // Row 0 is the full-screen tab bar (AC-TM3): every tab fits, a cut name keeps its number.
+    let bar = row_text(&t, 0);
+    assert!(bar.contains("… (2) [đang khởi động] x  + "), "{bar}");
+    assert_eq!(row_text(&t, 1).trim_end(), want, "{}", frame_text(&t));
     f11(&mut app);
     let t = draw(&mut app, 80, 24);
     let e = app.layout.editor;
