@@ -907,6 +907,46 @@ fn a_restored_folder_marked_missing_opens() {
     assert!(!notices(&app).contains("is missing"), "{}", notices(&app));
 }
 
+/// The menu's Open on a missing row is offered, looks at the entry again and opens a restored
+/// folder; the notice that it was missing ends with that open.
+#[test]
+fn the_menu_open_rechecks_a_missing_row_and_ends_its_notice() {
+    use crate::commands::explorer_menu::MenuAction;
+    use crate::commands::explorer_ssh::SshRowKind;
+    use crate::commands::explorer_ws::{WsAction, menu_items, run};
+    let (d, mut app) = ws_app();
+    let gone = folder_entry(&d, &["other"]);
+    std::fs::remove_dir(d.path().join("other")).unwrap();
+    app.recent_workspaces.entries = vec![app.workspace.recent_entry(), gone.clone()];
+    settle_ws(&mut app);
+    let items = menu_items(&app, &SshRowKind::Workspace(1));
+    assert!(matches!(items[0].action, MenuAction::Ws(WsAction::Open(1))));
+    assert!(items[0].enabled, "Open is offered on a missing row");
+    run(&mut app, WsAction::Open(1));
+    assert!(notices(&app).contains("is missing"), "{}", notices(&app));
+    std::fs::create_dir(d.path().join("other")).unwrap();
+    run(&mut app, WsAction::Open(1));
+    assert_eq!(root_paths(&app), gone.roots, "the restored folder opened");
+    assert!(!notices(&app).contains("is missing"), "{}", notices(&app));
+}
+
+/// A narrow explorer keeps the `missing` tag on a missing row: the path is cut first.
+#[test]
+fn a_narrow_explorer_keeps_the_missing_tag() {
+    let (d, mut app) = ws_app();
+    std::fs::create_dir(d.path().join("a-rather-long-folder-name")).unwrap();
+    let gone = folder_entry(&d, &["a-rather-long-folder-name"]);
+    std::fs::remove_dir(d.path().join("a-rather-long-folder-name")).unwrap();
+    app.recent_workspaces.entries = vec![app.workspace.recent_entry(), gone];
+    app.run_command("explorer.focus", crate::commands::CmdArgs::None);
+    settle_ws(&mut app);
+    for (w, h) in [(80, 24), (120, 40)] {
+        let t = draw(&mut app, w, h);
+        let screen = format!("{}", t.backend());
+        assert!(screen.contains("missing"), "{w}x{h}\n{screen}");
+    }
+}
+
 /// A check thread that ended without an answer leaves the list not checked, so the next sync
 /// checks it again.
 #[test]
