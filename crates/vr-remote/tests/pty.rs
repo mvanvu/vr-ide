@@ -1,6 +1,6 @@
 //! Remote PTYs (R18): `Remote::spawn_pty` as a `vr_term::PtyLink` (pipe pumps, credit,
 //! `PtyControl`), the client's env allow-list, `ConnectionLost` at a drop, against a
-//! scripted fake helper and the in-process testkit server (real login shells).
+//! scripted fake helper and the in-process testkit server (real shells).
 
 mod pty {
     use std::fs::File;
@@ -925,7 +925,7 @@ mod pty {
         assert!(l.out.until_eof(T));
     }
 
-    /// A login shell of the testkit server never starts in the test process's home, whose
+    /// A shell of the testkit server never starts in the test process's home, whose
     /// profile files it would run: it gets an empty home of its server, gone with the handle.
     #[test]
     fn a_testkit_shell_starts_in_a_home_of_its_server_that_the_handle_removes() {

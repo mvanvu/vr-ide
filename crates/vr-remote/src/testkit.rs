@@ -73,7 +73,7 @@ impl Gate {
     }
 }
 
-/// The home of an in-process server's login shells: an empty folder made for that server and
+/// The home of an in-process server's shells: an empty folder made for that server and
 /// removed with its handle. A login shell runs the profile files of its home; in the home of the
 /// account the tests run as, those may start an agent or a daemon per shell that no test ends.
 struct ShellHome(PathBuf);

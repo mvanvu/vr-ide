@@ -268,8 +268,8 @@ impl Helper {
         }
     }
 
-    /// Opens a login shell that replaces itself with the fake program in the mode `args` names.
-    /// The marker is set again on the `exec`: a login profile may rewrite locale variables it
+    /// Opens a test shell that replaces itself with the fake program in the mode `args` names.
+    /// The marker is set again on the `exec`: a shell profile may rewrite locale variables it
     /// does not recognise, and the program must still carry the marker its shell got.
     fn prog(&mut self, args: &[&str], marker: &str) -> (u32, u32) {
         let r = self.open(Program::Shell, &[("LC_IDENTIFICATION", marker)]);

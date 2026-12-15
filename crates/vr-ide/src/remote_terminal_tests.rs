@@ -239,8 +239,8 @@ fn remote_terminal_new_tab_runs_the_servers_shell_in_the_workspace_folder() {
     );
     line(&mut app, "echo R24:$PWD:$((6*7))");
     wait_text(&app, &format!("R24:{}:42", root.display()));
-    // The server's shell, not vr-ide's local `$SHELL` override: a test server starts a plain
-    // `/bin/sh` in place of the account's login shell (vr_server::pty::TestShell).
+    // A test server starts a plain `/bin/sh` (vr_server::pty::TestShell). With SHELL=/bin/sh
+    // `$0` cannot tell it from vr-ide's local shell; the `t.is_remote()` check does.
     line(&mut app, "echo R24shell:$0:$((3*3))");
     let screen = wait_text(&app, "R24shell:sh:9");
     assert!(
