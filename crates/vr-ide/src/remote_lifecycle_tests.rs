@@ -408,6 +408,76 @@ fn disconnect_asks_only_while_a_program_runs_in_a_tab_of_the_place() {
     assert!(app.places.ssh(other).is_some());
 }
 
+/// A tab of place `id` that still reads "running, foreground not the shell": a server tab whose
+/// `ConnectionLost` has not reached it yet.
+fn lagging_tab(app: &mut App, id: PlaceId) {
+    let grid = vr_term::Grid {
+        rows: 10,
+        cols: 80,
+        ..vr_term::Grid::default()
+    };
+    let mut tab = TermTab::fake(grid, "top", TermStatus::Running);
+    tab.set_place(id);
+    app.terminal.tabs.push(tab);
+    assert!(
+        (app.terminal.tabs.iter())
+            .any(|t| t.place() == id && t.running() && !t.shell_in_foreground()),
+        "a tab still reads as running a program"
+    );
+}
+
+/// Puts a reconnect supervisor that never gets the link back on place `id`, kills its helper
+/// and waits for the give-up: the place is kept, its link is down.
+fn drop_link_for_good(app: &mut App, id: PlaceId, handle: &ServerHandle) {
+    {
+        let SshState::Live(live) = &mut app.places.ssh_mut(id).unwrap().state else {
+            panic!("live");
+        };
+        let fs = RemoteFs::new(live.remote.clone());
+        let sup = Supervisor::start(fs, Box::new(NeverBack), Box::new(NoWait));
+        live.life = Some(lifecycle::life_with(&live.remote, Some(sup)));
+    }
+    handle.kill();
+    settle(app, "the give-up", |a| {
+        matches!(link_state(a, id), Some(LinkState::Failed(_)))
+    });
+}
+
+/// S8, D32: closing a place from its section right after its link dropped asks nothing about a
+/// tab that has not seen its own end yet (the drop already ended every PTY of the place); the
+/// place closes at once.
+#[test]
+fn close_after_the_drop_asks_nothing_about_a_tab_whose_end_is_not_seen_yet() {
+    let (app, fx) = window(&[]);
+    let mut app = TiedApp(app);
+    close_place_tabs(&mut app, fx.place);
+    drop_link_for_good(&mut app, fx.place, &fx.handle);
+    lagging_tab(&mut app, fx.place);
+    lifecycle::close_place_asking(&mut app, fx.place);
+    let dialog = app.dialog.as_ref().map(|d| format!("{:?}", d.widget));
+    assert!(dialog.is_none(), "no S8 question: {dialog:?}");
+    assert!(app.places.ssh(fx.place).is_none(), "the place closed");
+}
+
+/// S8 on a dropped link: an unsaved server file is still asked about; a tab that has not seen
+/// its own end yet is not named as a running program.
+#[test]
+fn close_after_the_drop_still_asks_about_an_unsaved_file_but_names_no_program() {
+    let (app, fx) = window(&[("a.txt", "a\n")]);
+    let mut app = TiedApp(app);
+    close_place_tabs(&mut app, fx.place);
+    open(&mut app, &fx.local.join("a.txt"));
+    append(&mut app, "server\n");
+    drop_link_for_good(&mut app, fx.place, &fx.handle);
+    lagging_tab(&mut app, fx.place);
+    lifecycle::close_place_asking(&mut app, fx.place);
+    assert_eq!(leave_asked(&app), Some(Leave::Place(fx.place)));
+    let (_, message, buttons, _) = confirm(&app);
+    assert!(message.contains("1 unsaved file (a.txt)"), "{message}");
+    assert!(!message.contains("a program running"), "{message}");
+    assert_eq!(buttons, ["Save All", "Discard", "Cancel"]);
+}
+
 /// A place whose supervisor gave up shows its section disconnected (its link and documents
 /// stay); retrying starts one more cycle of that link.
 #[test]

@@ -694,11 +694,15 @@ fn answered(app: &mut App, a: Answer) {
 // ---- disconnect ----
 
 /// What disconnecting `id` (up as `place`) ends: its unsaved files, its tabs running a program
-/// other than the shell, its terminals.
+/// other than the shell, its terminals. A place whose link is not up runs no program: the drop
+/// already ended every PTY of it (D32), even when a tab has not seen its own end yet (the link
+/// state changes first, each tab's status after it).
 fn leave_facts(app: &App, id: ConnId, place: PlaceId) -> LeaveFacts {
     let unsaved = rlife::counts(app, place).unsaved;
+    let up = crate::place_jobs::connected(app, place);
     let t = &app.terminal;
-    let live = |t: &crate::commands::terminal::TermTab| t.running() && !t.shell_in_foreground();
+    let live =
+        |t: &crate::commands::terminal::TermTab| up && t.running() && !t.shell_in_foreground();
     // An editor tab is named as the strip shows it (`>_ web-prod (2)`), a panel tab by its title.
     let editor = (t.editor.iter().enumerate())
         .filter(|(_, t)| t.conn() == Some(id) && live(t))

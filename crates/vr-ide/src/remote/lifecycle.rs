@@ -505,10 +505,12 @@ pub fn counts(app: &App, id: PlaceId) -> Counts {
 
 /// What disconnecting place `id` ends (UI spec S8): its unsaved files, its running terminals
 /// and, when `programs`, the names of its running tabs whose foreground is not the shell (or
-/// cannot be told).
+/// cannot be told). A place whose link is not up runs no program: the drop already ended every
+/// PTY of it (D32), even when a tab has not seen its own end yet (the link state changes first,
+/// each tab's status after it).
 fn leave_facts(app: &App, id: PlaceId, programs: bool) -> LeaveFacts {
     let c = counts(app, id);
-    let running = if programs {
+    let running = if programs && crate::place_jobs::connected(app, id) {
         (app.terminal.tabs.iter())
             .filter(|t| t.place() == id && t.running() && !t.shell_in_foreground())
             .map(|t| t.title())
