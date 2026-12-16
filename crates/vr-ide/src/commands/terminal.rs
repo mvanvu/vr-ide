@@ -2265,11 +2265,23 @@ fn scroll_to_next_command(app: &mut App, _: CmdArgs) -> CmdResult {
     Ok(())
 }
 
+/// The commands that only act on command marks: their keys belong to the program in a terminal
+/// whose shell marks none.
+fn needs_marks(cmd: &str) -> bool {
+    matches!(
+        cmd,
+        "terminal.scroll_to_prev_command" | "terminal.scroll_to_next_command"
+    )
+}
+
 /// Moves the view of the terminal with the keys (else the panel's active tab) to the command
-/// before or after the one in view; a terminal whose shell marks no commands stays as it is.
+/// before or after the one in view; a terminal whose shell marks no commands stays as it is
+/// (its keys go to the program, see [`handle_key`]).
 fn scroll_to_command(app: &mut App, up: bool) {
     let slot = focus_slot(app).unwrap_or(Slot::Panel(app.terminal.active));
-    if let Some(tab) = app.terminal.tab_mut(slot) {
+    if let Some(tab) = app.terminal.tab_mut(slot)
+        && tab.marks
+    {
         tab.scroll_to_command(up);
     }
     app.dirty = true;
@@ -2385,7 +2397,8 @@ pub fn cursor_style(app: &App) -> Option<SetCursorStyle> {
 // ---- keys, paste ------------------------------------------------------------------------------
 
 /// Keys while the terminal has the focus (D8): the `[terminal]` table runs its commands; every
-/// other key goes to the program. Built in: shift+pageup/pagedown scroll back (main screen),
+/// other key goes to the program, and so do the keys of the commands that need command marks in
+/// a terminal whose shell marks none (D-UX4-28). Built in: shift+pageup/pagedown scroll back (main screen),
 /// ctrl+shift+c copies the selection, ctrl+shift+v pastes; on an exited terminal Enter restarts it and the close-file keys close
 /// it. Returns false when the terminal does not have the focus.
 pub fn handle_key(app: &mut App, key: &KeyEvent) -> bool {
@@ -2420,6 +2433,7 @@ pub fn handle_key(app: &mut App, key: &KeyEvent) -> bool {
     if let Some(cmd) = chord
         .as_ref()
         .and_then(|c| app.keymap.command_for_in(Context::Terminal, c))
+        .filter(|cmd| !needs_marks(cmd) || app.terminal.tab(slot).is_some_and(|t| t.marks))
     {
         let cmd = cmd.to_owned();
         app.run_command(&cmd, CmdArgs::None);

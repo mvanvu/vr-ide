@@ -495,15 +495,17 @@ pub(crate) fn render_tab_grid(
         use crate::i18n::tf;
         let forms = if status == TermStatus::ConnectionLost {
             // A server PTY whose link dropped (AC-R15, D32).
-            [
+            vec![
                 tf(lang, "remote_term.lost_long", &args),
                 tf(lang, "remote_term.lost_mid", &args),
                 tf(lang, "remote_term.lost_short", &args),
             ]
         } else {
-            [
+            // The verbs stay while a form with them fits (D-UX4-29).
+            vec![
                 tf(lang, "terminal.exit_long", &args),
                 tf(lang, "terminal.exit_mid", &args),
+                tf(lang, "terminal.exit_tight", &args),
                 tf(lang, "terminal.exit_short", &args),
             ]
         };
@@ -511,7 +513,8 @@ pub(crate) fn render_tab_grid(
         let text = forms
             .iter()
             .find(|t| width_of(t) <= room)
-            .unwrap_or(&forms[2]);
+            .or(forms.last())
+            .expect("forms");
         let badge = Style::new().fg(theme.terminal_bg).bg(theme.terminal_fg);
         let (x, _) = buf.set_stringn(area.x, y, BADGE, w, badge);
         buf.set_stringn(x, y, text, room, plain);

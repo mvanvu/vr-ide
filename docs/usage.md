@@ -130,7 +130,7 @@ If an open file changes on disk:
 - `/term right` / `/term bottom` move the panel. `terminal_position = "right"` keeps it.
 - `F11` gives the terminal the whole window; press it again to restore.
 - In bash and zsh, a mark left of each prompt shows how the command ended: blue dot for success, red `×` for an error, a ring while it runs. Point at a mark to see when it ran, how long it took and its exit code.
-- `ctrl+up` / `ctrl+down` scroll to the previous / next command.
+- `ctrl+up` / `ctrl+down` scroll to the previous / next command. In a terminal without command marks (sh, fish, SSH) the keys go to the program.
 - After a program exits: `Enter` restarts, `ctrl+w` closes.
 - `shift+pageup` / `shift+pagedown` and the wheel scroll back (`scrollback`, 10 000 lines).
 - Drag to select. The selection is copied when you let go, also for middle-click paste.

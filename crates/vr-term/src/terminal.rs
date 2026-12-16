@@ -399,6 +399,10 @@ impl Terminal {
         for key in OUTER_TERMINAL_ENV {
             cmd.env_remove(key);
         }
+        // A shell started from a vr-ide terminal does not hand on what the integration set there.
+        for key in integration::ENV {
+            cmd.env_remove(key);
+        }
         for key in &extras.env_remove {
             cmd.env_remove(key);
         }

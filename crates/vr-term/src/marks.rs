@@ -208,13 +208,27 @@ impl Log {
 }
 
 /// Applies `mark` to the emulator and the log (on the reader, under the emulator lock).
+/// A prompt lasts from its `A` until its command's `D`, as in VS Code's
+/// `CommandDetectionCapability` (`handlePromptStart` moves the start of the current command;
+/// only `handleCommandFinished` begins a new one): an `A` with no `B` since the last `A` (a PS1
+/// wrapped twice, such as a venv's `(venv) $PS1` on top of the marked one) goes on stamping the
+/// same prompt; an `A` after a prompt that never ran a command (readline drawing it again below
+/// a completion list) starts a new one and leaves the old one without a mark.
 pub(crate) fn apply<T: EventListener>(term: &mut Term<T>, log: &mut Log, mark: Mark, now: Instant) {
+    if mark == Mark::PromptStart && log.stamping {
+        return;
+    }
     if log.stamping {
         term.set_hyperlink(None);
         log.stamping = false;
     }
     match mark {
         Mark::PromptStart => {
+            if let Some(old) = log.current_mut()
+                && !old.ran
+            {
+                old.empty = true;
+            }
             let seq = log.next;
             log.next += 1;
             if log.records.len() >= MAX_RECORDS {
@@ -420,12 +434,56 @@ mod tests {
     }
 
     #[test]
-    fn nested_and_stray_marks_change_only_the_newest_prompt() {
+    fn an_a_inside_a_prompt_is_the_same_prompt() {
         use Mark::*;
-        // A inside A (a prompt redrawn, or a program printing marks): each A is its own prompt.
-        let log = log_after(&[PromptStart, PromptStart, Executed, Finished(Some(0))]);
-        assert_eq!(log.shown(0).unwrap().state, CommandState::Pending);
+        // A PS1 wrapped twice (a venv's `(venv) $PS1` on top of the marked one): one command.
+        for marks in [
+            &[
+                PromptStart,
+                PromptStart,
+                CommandStart,
+                Executed,
+                Finished(Some(0)),
+            ][..],
+            &[
+                PromptStart,
+                PromptStart,
+                CommandStart,
+                CommandStart,
+                Executed,
+                Finished(Some(0)),
+            ],
+        ] {
+            let log = log_after(marks);
+            assert_eq!(
+                log.shown(0).unwrap().state,
+                CommandState::Success,
+                "{marks:?}"
+            );
+            assert_eq!(log.shown(1), None, "{marks:?}");
+            assert_eq!(log.records.len(), 1, "{marks:?}");
+        }
+    }
+
+    #[test]
+    fn a_prompt_drawn_again_leaves_no_mark_on_the_old_one() {
+        use Mark::*;
+        // readline draws the prompt again below a completion list: the old one never ran.
+        let log = log_after(&[
+            PromptStart,
+            CommandStart,
+            PromptStart,
+            CommandStart,
+            Executed,
+            Finished(Some(0)),
+        ]);
+        assert_eq!(log.shown(0), None, "the old prompt shows no mark");
         assert_eq!(log.shown(1).unwrap().state, CommandState::Success);
+    }
+
+    #[test]
+    fn stray_marks_change_only_the_newest_prompt() {
+        use Mark::*;
         // C and D with no prompt, or a second D: nothing to change.
         let log = log_after(&[Executed, Finished(Some(3))]);
         assert_eq!(log.shown(0), None);
@@ -435,7 +493,9 @@ mod tests {
 
     #[test]
     fn the_log_keeps_at_most_its_cap() {
-        let marks = vec![Mark::PromptStart; MAX_RECORDS + 5];
+        let marks: Vec<Mark> = (0..MAX_RECORDS + 5)
+            .flat_map(|_| [Mark::PromptStart, Mark::Executed])
+            .collect();
         let log = log_after(&marks);
         assert_eq!(log.records.len(), MAX_RECORDS);
         assert_eq!(log.shown(4), None, "the oldest went first");

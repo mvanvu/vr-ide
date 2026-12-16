@@ -443,10 +443,46 @@ fn the_exited_line_starts_with_vs_codes_badge() {
         let line = &line[area.x as usize..];
         assert!(line.starts_with(" *  "), "{line:?}");
         assert!(line.contains("exited 3") && line.contains("Enter") && line.contains("ctrl+w"));
+        // D-UX4-29: the verbs stay while a form with them fits.
+        assert!(line.contains("restart"), "{w}: {line:?}");
         let buf = t.backend().buffer();
         let badge = &buf[(area.x + 1, y)];
         assert_eq!((badge.fg, badge.bg), (theme.terminal_bg, theme.terminal_fg));
         let text = &buf[(area.x + 5, y)];
         assert_eq!((text.fg, text.bg), (theme.terminal_fg, theme.terminal_bg));
     }
+}
+
+/// D-UX4-28: in a tab whose shell marks no commands (sh, fish, SSH) ctrl+up / ctrl+down go to
+/// the program, and the palette commands leave the view where it is.
+#[test]
+fn without_marks_ctrl_up_and_ctrl_down_go_to_the_program() {
+    use crate::terminal_tests::{ctrl_backtick, typ, wait_text};
+    let (_d, mut app, _) = term_app();
+    draw(&mut app, 80, 24);
+    ctrl_backtick(&mut app);
+    wait_text(&app, "$");
+    assert_eq!(app.terminal.tabs[0].gutter(), 0, "/bin/sh marks nothing");
+    // Lines in the history: a jump to its top would move the view.
+    typ(&mut app, "seq 1 60\n");
+    wait_text(&app, "59");
+    app.run_command(
+        "terminal.scroll_to_prev_command",
+        crate::commands::CmdArgs::None,
+    );
+    draw(&mut app, 80, 24);
+    assert_eq!(app.terminal.tabs[0].scroll, 0, "the view stays");
+    typ(&mut app, "cat -v\n");
+    wait_text(&app, "cat -v");
+    app.ran.clear();
+    let ctrl = |code| KeyEvent::new(code, KeyModifiers::CONTROL);
+    app.handle_key(ctrl(KeyCode::Up));
+    app.handle_key(ctrl(KeyCode::Down));
+    typ(&mut app, "x\n");
+    wait_text(&app, "^[[1;5A^[[1;5Bx");
+    assert!(
+        !app.ran.iter().any(|c| c.contains("command")),
+        "{:?}",
+        app.ran
+    );
 }

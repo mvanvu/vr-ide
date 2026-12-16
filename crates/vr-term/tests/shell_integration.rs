@@ -259,3 +259,207 @@ fn zsh_runs_the_users_rc_and_marks_each_command_where_installed() {
     let pc = std::fs::read_to_string(home.path().join("pc.log")).unwrap();
     assert!(pc.contains("pc1"), "{pc}");
 }
+
+/// Waits for the row that starts with `text` the `n`-th time (from 1) and returns its index.
+fn nth_row(term: &Terminal, wake: &Wake, text: &str, n: usize) -> (Grid, Vec<CommandMark>, usize) {
+    let (g, m) = until(term, wake, |g, _| rows_with(g, text).len() >= n);
+    let row = rows_with(&g, text)[n - 1];
+    (g, m, row)
+}
+
+#[test]
+fn bash_marks_commands_under_a_venv_style_prompt_and_a_redrawn_prompt() {
+    let Some(bash) = shell("bash") else {
+        eprintln!("bash not installed: skipped");
+        return;
+    };
+    let home = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(home.path().join(".bashrc"), "PS1='x> '\n").unwrap();
+    for f in ["a1", "a2"] {
+        std::fs::write(home.path().join(f), "").unwrap();
+    }
+    let (term, wake) = start(&bash, &[], home.path(), dir.path());
+    until(&term, &wake, |g, m| g.row_text(0) == "x>" && !m.is_empty());
+    // What a venv's or conda's `activate` does: a prefix on top of the marked PS1.
+    term.write(b"PS1=\"(venv) $PS1\"\n").unwrap();
+    let (g, m, venv) = nth_row(&term, &wake, "(venv) x>", 1);
+    assert_eq!(
+        state_at(&m, 0),
+        Some(CommandState::Success),
+        "\n{}",
+        screen(&g)
+    );
+    assert_eq!(
+        state_at(&m, venv),
+        Some(CommandState::Pending),
+        "{m:?}\n{}",
+        screen(&g)
+    );
+    term.write(b"false\n").unwrap();
+    let (g, m, _) = nth_row(&term, &wake, "(venv) x>", 2);
+    assert_eq!(
+        state_at(&m, venv),
+        Some(CommandState::Failed(1)),
+        "{m:?}\n{}",
+        screen(&g)
+    );
+    // The command is a jump target.
+    term.scroll_to_command(true);
+    let (_, m) = term.snapshot_marked();
+    assert_eq!(
+        m.iter().find(|m| m.current).map(|m| m.row),
+        Some(venv),
+        "{m:?}"
+    );
+
+    // A completion list makes readline draw the prompt again below it.
+    term.write(b"ls a\t\t").unwrap();
+    let (g, m, redrawn) = nth_row(&term, &wake, "(venv) x> ls a", 2);
+    let old = rows_with(&g, "(venv) x> ls a")[0];
+    assert_eq!(
+        state_at(&m, old),
+        None,
+        "the old prompt: {m:?}\n{}",
+        screen(&g)
+    );
+    assert_eq!(
+        state_at(&m, redrawn),
+        Some(CommandState::Pending),
+        "{m:?}\n{}",
+        screen(&g)
+    );
+    term.write(b"\x15true\n").unwrap();
+    let (_, _, ran) = nth_row(&term, &wake, "(venv) x> true", 1);
+    let (g, m) = until(&term, &wake, |_, m| {
+        state_at(m, ran) == Some(CommandState::Success)
+    });
+    let old = rows_with(&g, "(venv) x> ls a");
+    assert!(
+        old.iter().all(|&r| state_at(&m, r).is_none()),
+        "{m:?}\n{}",
+        screen(&g)
+    );
+}
+
+/// The vendored bash-preexec (tests/fixtures/bash-preexec, official master, MIT) as a user's
+/// rc loads it (atuin and others do): vr-ide's hooks go into its arrays, as VS Code's
+/// shellIntegration-bash.sh does; PROMPT_COMMAND and the DEBUG trap stay bash-preexec's.
+/// bash-preexec picks its PROMPT_COMMAND form by the bash version (5.3+ here); the older form
+/// cannot run on this machine.
+#[test]
+fn bash_with_bash_preexec_marks_only_the_users_commands() {
+    let Some(bash) = shell("bash") else {
+        eprintln!("bash not installed: skipped");
+        return;
+    };
+    let home = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let fixture =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/bash-preexec/bash-preexec.sh");
+    std::fs::copy(&fixture, home.path().join("bash-preexec.sh")).unwrap();
+    std::fs::write(
+        home.path().join(".bashrc"),
+        "PS1='[$?]> '\n. \"$HOME/bash-preexec.sh\"\n\
+         __u_pre() { printf e >> \"$HOME/hooks.log\"; }\n\
+         __u_cmd() { printf p >> \"$HOME/hooks.log\"; }\n\
+         preexec_functions+=(__u_pre)\nprecmd_functions+=(__u_cmd)\n",
+    )
+    .unwrap();
+    let (term, wake) = start(&bash, &[], home.path(), dir.path());
+    until(&term, &wake, |g, m| {
+        g.row_text(0) == "[0]>" && !m.is_empty()
+    });
+    // Empty lines are no commands, from the second prompt on too.
+    for n in 2..=4 {
+        term.write(b"\n").unwrap();
+        nth_row(&term, &wake, "[0]>", n);
+    }
+    term.write(b"false\n").unwrap();
+    let (g, m, _) = nth_row(&term, &wake, "[1]>", 1);
+    let prompts = rows_with(&g, "[0]>");
+    for &r in &prompts[..3] {
+        assert_eq!(
+            state_at(&m, r),
+            None,
+            "empty line at {r}: {m:?}\n{}",
+            screen(&g)
+        );
+    }
+    assert_eq!(
+        state_at(&m, prompts[3]),
+        Some(CommandState::Failed(1)),
+        "{m:?}\n{}",
+        screen(&g)
+    );
+    term.write(b"(exit 3)\n").unwrap();
+    let (g, m, _) = nth_row(&term, &wake, "[3]>", 1);
+    let sub = rows_with(&g, "[1]>")[0];
+    assert_eq!(
+        state_at(&m, sub),
+        Some(CommandState::Failed(3)),
+        "{m:?}\n{}",
+        screen(&g)
+    );
+    term.write(b"[[ \"${PROMPT_COMMAND[*]}\" == *__vr_ide* || \"$(trap -p DEBUG)\" == *__vr_ide* ]] && echo TOUCH''ED || echo KEPT''AS-IS\n")
+        .unwrap();
+    // Its D comes before the next prompt.
+    let (g, m) = until(&term, &wake, |g, _| {
+        has_text(g, "TOUCHED") || rows_with(g, "[0]>").len() >= 5
+    });
+    assert!(has_text(&g, "KEPTAS-IS"), "\n{}", screen(&g));
+    let echo = rows_with(&g, "[3]>")[0];
+    assert_eq!(
+        state_at(&m, echo),
+        Some(CommandState::Success),
+        "{m:?}\n{}",
+        screen(&g)
+    );
+    let hooks = std::fs::read_to_string(home.path().join("hooks.log")).unwrap();
+    assert!(
+        hooks.contains('e') && hooks.contains('p'),
+        "the user's hooks run: {hooks}"
+    );
+}
+
+/// A tool that puts its own entry in front of PROMPT_COMMAND after start-up (as bash-preexec
+/// does at the first prompt): that entry is not the user's command.
+#[test]
+fn bash_ignores_prompt_command_entries_added_later() {
+    let Some(bash) = shell("bash") else {
+        eprintln!("bash not installed: skipped");
+        return;
+    };
+    let home = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        home.path().join(".bashrc"),
+        "PS1='p> '\n__late_hook() { :; }\n\
+         __late_add() { if [[ -z ${__added:-} ]]; then __added=1; PROMPT_COMMAND=('__late_hook' \"${PROMPT_COMMAND[@]}\"); fi; }\n\
+         PROMPT_COMMAND=__late_add\n",
+    )
+    .unwrap();
+    let (term, wake) = start(&bash, &[], home.path(), dir.path());
+    until(&term, &wake, |g, m| g.row_text(0) == "p>" && !m.is_empty());
+    for n in 2..=4 {
+        term.write(b"\n").unwrap();
+        nth_row(&term, &wake, "p>", n);
+    }
+    term.write(b"false\n").unwrap();
+    let (g, m, _) = nth_row(&term, &wake, "p>", 5);
+    let prompts = rows_with(&g, "p>");
+    for &r in &prompts[..3] {
+        assert_eq!(
+            state_at(&m, r),
+            None,
+            "empty line at {r}: {m:?}\n{}",
+            screen(&g)
+        );
+    }
+    assert_eq!(
+        state_at(&m, prompts[3]),
+        Some(CommandState::Failed(1)),
+        "{m:?}\n{}",
+        screen(&g)
+    );
+}

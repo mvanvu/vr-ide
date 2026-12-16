@@ -1,4 +1,5 @@
-//! Variables describing the outer terminal do not reach the shell. Its own test binary because it
+//! Variables describing the outer terminal, and those vr-ide's shell integration sets in a shell
+//! vr-ide started, do not reach the shell. Its own test binary because it
 //! changes this process's environment.
 
 mod common;
@@ -27,10 +28,19 @@ const OUTER: &[&str] = &[
     "WT_SESSION",
     "ITERM_SESSION_ID",
     "LC_TERMINAL",
+    // Set by the integration scripts in a vr-ide terminal; a vr-ide started from there must
+    // not hand them on (a login zsh would skip the user's .zprofile and .zlogin).
+    "VR_IDE_INJECTION",
+    "VR_IDE_SHELL_LOGIN",
+    "VR_IDE_USER_ZDOTDIR",
+    "VR_IDE_ZDOTDIR",
+    "VR_IDE_PROFILE_INITIALIZED",
+    "VR_IDE_LOGIN_INITIALIZED",
+    "VR_IDE_SHELL_INTEGRATION",
 ];
 
 #[test]
-fn outer_terminal_variables_are_removed_but_explicit_ones_win() {
+fn outer_terminal_and_integration_variables_are_removed_but_explicit_ones_win() {
     for key in OUTER {
         // SAFETY: the only test in this binary; no other thread reads the environment now.
         unsafe { std::env::set_var(key, "outer") };
