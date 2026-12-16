@@ -7,7 +7,6 @@ pub mod edit;
 pub mod explorer;
 pub mod explorer_menu;
 pub mod explorer_ssh;
-pub mod welcome_ws;
 pub mod file;
 pub mod find;
 pub mod nav;
@@ -19,5 +18,6 @@ pub mod ssh_dialogs;
 pub mod ssh_form;
 pub mod tab;
 pub mod terminal;
+pub mod welcome_ws;
 
 pub use registry::{CmdArgs, CmdResult, CommandSpec, all_commands, command_names, find};

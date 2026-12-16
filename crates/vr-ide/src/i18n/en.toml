@@ -286,6 +286,7 @@ w_skipped = "skipped: {why}"
 
 [explorer]
 cannot_read = "explorer: cannot read {path}: {error}"
+menu_add_workspace = "Add Workspace…"
 broken_link = "{path} is a broken or looping link; it cannot be opened"
 cannot_open_folder = "cannot open folder {path}: {error}"
 in_project = "in the project folder"
