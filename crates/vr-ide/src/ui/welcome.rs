@@ -819,6 +819,7 @@ fn monitor_block(pen: &mut Pen, row: u16, app: &App, p: &Palette) {
 /// and, without a folder, the Add workspace button.
 pub fn render(buf: &mut Buffer, area: Rect, app: &App, theme: &Theme) -> Vec<(Rect, WelcomeHit)> {
     let p = Palette::new(theme);
+    app.welcome_drawn.set((false, false));
     let width = area.width.saturating_sub(2).min(MAX_WIDTH);
     if width == 0 || area.height == 0 {
         return Vec::new();
@@ -866,8 +867,10 @@ pub fn render(buf: &mut Buffer, area: Rect, app: &App, theme: &Theme) -> Vec<(Re
     let ssh_sel = sel.and_then(|i| i.checked_sub(total));
     let free = usize::from(pen.rows().saturating_sub(row + 1 + 1 + monitor + 1));
     let n = WS_MAX.min(total).min(free);
+    let mut drawn = (false, false);
     if n > 0 {
         let label = app.t("welcome.section_workspaces");
+        drawn.0 = true;
         pen.put(0, row, label, p.head);
         if total > n {
             let more = app.tf("welcome.more", &[("n", &(total - n))]);
@@ -882,6 +885,7 @@ pub fn render(buf: &mut Buffer, area: Rect, app: &App, theme: &Theme) -> Vec<(Re
     let n = SSH_MAX.min(total).min(free);
     if n > 0 {
         let label = app.t("welcome.section_ssh");
+        drawn.1 = true;
         pen.put(0, row, label, p.head);
         if total > n {
             let more = app.tf("welcome.more", &[("n", &(total - n))]);
@@ -890,6 +894,7 @@ pub fn render(buf: &mut Buffer, area: Rect, app: &App, theme: &Theme) -> Vec<(Re
         hits.extend(ssh_rows(&mut pen, row + 1, &ssh, (n, ssh_sel), &p));
         row += 1 + n as u16 + 1;
     }
+    app.welcome_drawn.set(drawn);
     // RECENT: what is left after the monitor; the rest is counted on its label.
     let total = app.recent.len();
     let free = usize::from(pen.rows().saturating_sub(row + 1 + 1 + monitor + 1));

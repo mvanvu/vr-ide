@@ -933,3 +933,59 @@ fn the_tip_gives_way_before_the_start_block() {
     let s = lines(&mut app, 120, 40).join("\n");
     assert!(s.contains("START") && s.contains("Tip"), "{s}");
 }
+
+fn current_workspace_only(app: &mut App) {
+    app.ws_list.entries = vec![crate::commands::welcome_ws::WsEntry {
+        entry: vr_config::RecentWorkspace {
+            file: None,
+            roots: vec![PathBuf::from(ROOT)],
+        },
+        name: "shop".into(),
+        detail: ROOT.into(),
+        current: true,
+        missing: false,
+    }];
+}
+
+#[test]
+fn the_keyboard_reaches_drawn_lines_that_have_no_click_target() {
+    // The open workspace is drawn without a hit; the host after it is still reachable.
+    let mut app = welcome_app();
+    current_workspace_only(&mut app);
+    with_hosts(&mut app, vec![conn(1, "build", None, "build.example.test")]);
+    let s = lines(&mut app, 120, 40).join("\n");
+    assert!(s.contains("build"), "{s}");
+    for _ in 0..2 {
+        key_press(&mut app, crossterm::event::KeyCode::Down);
+    }
+    assert_eq!(app.welcome_sel, Some(1));
+    key_press(&mut app, crossterm::event::KeyCode::Enter);
+    assert_eq!(
+        app.explorer.take_ssh_requests(),
+        vec![SshRequest::Do(SshAction::Connect, ConnId([1; 16]))]
+    );
+}
+
+#[test]
+fn the_keyboard_walks_hosts_that_are_all_connected() {
+    let mut app = welcome_app();
+    current_workspace_only(&mut app);
+    let mut up = vec![
+        conn(1, "build", None, "build.example.test"),
+        conn(2, "edge", None, "edge.example.test"),
+    ];
+    for c in &mut up {
+        c.state = ConnState::Connected {
+            place: vr_core::place::PlaceId(u32::from(c.id.0[0])),
+        };
+    }
+    with_hosts(&mut app, up);
+    let s = lines(&mut app, 120, 40).join("\n");
+    assert!(s.contains("edge"), "{s}");
+    for _ in 0..5 {
+        key_press(&mut app, crossterm::event::KeyCode::Down);
+    }
+    assert_eq!(app.welcome_sel, Some(2));
+    key_press(&mut app, crossterm::event::KeyCode::Enter);
+    assert!(app.explorer.take_ssh_requests().is_empty());
+}

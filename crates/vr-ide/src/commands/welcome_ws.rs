@@ -366,18 +366,12 @@ pub fn ssh_entries(app: &App) -> Vec<SshEntry> {
 /// Lines the keyboard can reach: the recent workspaces, then the saved hosts, each list only
 /// while the last draw showed it (a section dropped for lack of rows is not reachable).
 fn reachable_lines(app: &App) -> usize {
-    use crate::ui::welcome::WelcomeHit;
-    let drawn = |f: fn(&WelcomeHit) -> bool| app.welcome_hits.iter().any(|(_, h)| f(h));
+    let (ws_drawn, ssh_drawn) = app.welcome_drawn.get();
     let ws = app.ws_list.entries.len();
-    let ws_drawn = ws == 0 || drawn(|h| matches!(h, WelcomeHit::Workspace(_)));
-    if !ws_drawn {
+    if ws > 0 && !ws_drawn {
         return 0;
     }
-    let ssh = if drawn(|h| matches!(h, WelcomeHit::Ssh(_))) {
-        ssh_entries(app).len()
-    } else {
-        0
-    };
+    let ssh = if ssh_drawn { ssh_entries(app).len() } else { 0 };
     ws + ssh
 }
 

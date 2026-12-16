@@ -160,6 +160,8 @@ pub struct App {
     pub ws_sync: commands::welcome_ws::WsSync,
     /// The welcome line the keyboard selected (workspaces first, then SSH hosts).
     pub welcome_sel: Option<usize>,
+    /// Whether the last welcome draw showed the workspace lines and the host lines.
+    pub welcome_drawn: std::cell::Cell<(bool, bool)>,
     /// Picks the key tip of this launch.
     pub tip_seed: usize,
     /// Open documents, one per tab; `views[i]` belongs to `docs[i]`.
@@ -357,6 +359,7 @@ impl App {
             ws_list: Default::default(),
             ws_sync: Default::default(),
             welcome_sel: None,
+            welcome_drawn: std::cell::Cell::new((false, false)),
             tip_seed: launch_seed(),
             docs: Vec::new(),
             views: Vec::new(),
