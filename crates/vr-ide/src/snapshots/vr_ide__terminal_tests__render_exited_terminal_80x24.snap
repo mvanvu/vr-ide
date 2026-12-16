@@ -15,7 +15,7 @@ expression: t.backend()
 "    RAM   —  ────────────                                                       "
 "    Disk  —  ────────────                                                       "
 "    Up    —                                                                     "
-"────────────────────────────────────────────────────────────────────────────────"
+"                                                                                "
 " >_ sh x  >_ htop [0] x  +                                          ctrl+` hide "
 "$ ls --color                                                                    "
 "docs  src  README.md  run.sh                                                    "

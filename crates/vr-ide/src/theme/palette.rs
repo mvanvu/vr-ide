@@ -11,9 +11,14 @@ use super::{ColorDepth, Theme, fit, fit_floors, syntax_floors, syntax_table};
 /// A surface: the true-colour value and a hand-picked xterm-256 index for the fallback.
 type Surface = (u32, u8);
 
-const BG: Surface = (0x1e2127, 234);
-/// Tab bar, status bar and explorer.
-const BAR: Surface = (0x181a1f, 233);
+/// The editor: VS Code Dark Modern `editor.background`.
+const BG: Surface = (0x1f1f1f, 234);
+/// Tab bar, status bar, explorer and terminal panel: Dark Modern `sideBar.background`,
+/// `panel.background`, `statusBar.background` and `editorGroupHeader.tabsBackground`.
+const BAR: Surface = (0x181818, 233);
+/// A divider under the pointer or dragged: Dark Modern `focusBorder`, which `sash.hoverBorder`
+/// takes by default.
+const SASH: Surface = (0x0078d4, 32);
 /// Popups, dialogs and the active tab.
 const RAISED: Surface = (0x262a31, 235);
 const INPUT: Surface = (0x1b1d22, 233);
@@ -74,6 +79,7 @@ pub(super) fn build(depth: ColorDepth) -> Theme {
         ColorDepth::Indexed256 => Color::Indexed(s.1),
     };
     let (bg, bar, raised) = (surface(BG), surface(BAR), surface(RAISED));
+    let sash = surface(SASH);
     let (input, selection) = (surface(INPUT), surface(SELECTION));
     let (picked, found) = (surface(PICKED), surface(FOUND));
     let fit = |rgb, on: &[Color], min| fit(depth, rgb, on, min);
@@ -82,8 +88,8 @@ pub(super) fn build(depth: ColorDepth) -> Theme {
         &[bg, bar, raised, input, selection, picked, found],
         4.5,
     );
-    // Both panels paint the editor's own surface, text and selection (AC-10).
-    let (tfg, tbg, tsel) = (fg, bg, selection);
+    // The terminal paints the panel surface (the sidebar's and the status bar's), the editor's text and selection.
+    let (tfg, tbg, tsel) = (fg, bar, selection);
     let dim = fit(DIM, &[bg, bar, raised, selection, picked], 3.0);
     let muted = fit(DIM, &[bg, bar, raised], 4.5);
     let gutter = fit(GUTTER, &[bg], 3.0);
@@ -143,6 +149,8 @@ pub(super) fn build(depth: ColorDepth) -> Theme {
         list_selected: Style::default().bg(picked).fg(fg),
         matched: Style::default().fg(matched).add_modifier(bold),
         focus: Style::default().fg(accent).add_modifier(bold),
+        sash: Style::default().fg(sash),
+        panel_bg: bar,
         mode_term: badge(TERM),
         captures,
         git_added: Style::default().fg(ok),

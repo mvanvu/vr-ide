@@ -15,7 +15,7 @@ expression: screen
 "        │ gian làm việc trên devbox. Mở từ đó? Lưu qua liên kết này    │        "
 "    Mẹo │ vẫn bị từ chối.                                              │        "
 "        │                                                              │        "
-"────────│ [Mở] [Hủy]                                                   │────────"
+"        │ [Mở] [Hủy]                                                   │        "
 " >_ ws x└──────────────────────────────────────────────────────────────┘rl+` ẩn "
 "                                                                                "
 "                                                                                "

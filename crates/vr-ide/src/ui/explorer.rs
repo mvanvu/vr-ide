@@ -1,6 +1,6 @@
 //! Explorer panel: the project tree with folders expanded in place (AC-1). Each workspace
 //! root is a top-level row (W-2; a missing one is marked), under the WORKSPACES header when
-//! the sections are drawn; a column on the right separates the panel from the editor.
+//! the sections are drawn; a blank gap column on the right sets the panel apart from the editor.
 
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
@@ -23,11 +23,11 @@ const INDENT: usize = 2;
 const MISSING_MARK: &str = " (missing)";
 
 /// Cells the git badge takes at the right edge of a row: a blank, the letter or dot, a blank
-/// before the separator.
+/// before the gap column.
 const BADGE_CELLS: usize = 3;
 
-/// The column of a section header's + button: two cells left of the separator, so a space keeps
-/// it off the border; `None` when the panel is too narrow to hold the title and the button.
+/// The column of a section header's + button: two cells left of the gap column, so a space keeps
+/// it off the panel edge; `None` when the panel is too narrow to hold the title and the button.
 pub(crate) fn close_x(area: Rect) -> Option<u16> {
     (area.width >= 8).then(|| area.x + area.width - 3)
 }
@@ -177,10 +177,6 @@ pub fn render(buf: &mut Buffer, area: Rect, app: &mut App, theme: &Theme) {
                 buf.set_style(r, Style::default().fg(theme.dim.fg.unwrap_or_default()));
             }
         }
-    }
-    let sep = if focused { theme.focus } else { theme.dim };
-    for y in area.y..area.y + area.height {
-        buf.set_string(area.x + inner, y, "│", sep);
     }
 }
 

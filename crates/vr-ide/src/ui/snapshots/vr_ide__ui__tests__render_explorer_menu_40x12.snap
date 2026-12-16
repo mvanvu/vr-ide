@@ -2,7 +2,7 @@
 source: crates/vr-ide/src/ui/mod.rs
 expression: t.backend()
 ---
-"▾ shop         │ OrderController.php x  "
+"▾ shop           OrderController.php x  "
 "  ▾ ┌──────────────────┐p               "
 "    │ New…      ctrl+n │                "
 "    │ Rename…       f2 │s OrderControlle"
@@ -11,6 +11,6 @@ expression: t.backend()
 "  ▸ │ Paste     ctrl+v │                "
 "  ▸ │ Delete    delete │                "
 "    └──────────────────┘                "
-"    composer.j…│                        "
-"    README.md  │                        "
+"    composer.j…                         "
+"    README.md                           "
 " …ler/OrderController.php · Ln 1, Col 1 "

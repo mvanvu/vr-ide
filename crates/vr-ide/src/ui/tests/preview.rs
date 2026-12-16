@@ -199,22 +199,26 @@ fn every_cell_carries_the_theme_background() {
     }
 }
 
-/// The focused side panel is marked by its separator, in a style the unfocused one lacks.
+/// The explorer's last column is the gap to the editor part: a blank cell of the window's
+/// background whichever panel has the keys (SP1, D-UX4-27).
 #[test]
-fn focused_panel_separator_differs() {
+fn the_explorer_gap_column_is_blank_in_the_window_background() {
     let theme = Theme::with_depth(ColorDepth::TrueColor);
     let (_d, mut app) = explorer_app();
-    let fg_at = |focus: Focus, app: &mut App| {
+    for focus in [Focus::Explorer, Focus::Editor] {
         app.focus = focus;
         let mut t = Terminal::new(TestBackend::new(80, 24)).unwrap();
-        t.draw(|f| render_with(f, app, &theme)).unwrap();
+        t.draw(|f| render_with(f, &mut app, &theme)).unwrap();
         let x = app.layout.explorer.width - 1;
-        t.backend().buffer()[(x, 3)].fg
-    };
-    let focused = fg_at(Focus::Explorer, &mut app);
-    let other = fg_at(Focus::Editor, &mut app);
-    assert_eq!(focused, theme.focus.fg.unwrap());
-    assert_eq!(other, theme.dim.fg.unwrap());
+        for y in 0..app.layout.explorer.height {
+            let cell = &t.backend().buffer()[(x, y)];
+            assert_eq!(
+                (cell.symbol(), Some(cell.bg)),
+                (" ", theme.text.bg),
+                "row {y}"
+            );
+        }
+    }
 }
 
 fn scene(name: &str) -> (Vec<tempfile::TempDir>, App) {

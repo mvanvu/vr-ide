@@ -42,6 +42,7 @@ pub fn render_with(frame: &mut Frame, app: &mut App, theme: &Theme) {
 /// room for the editor) leaves none.
 fn draw_frame(frame: &mut Frame, app: &mut App, theme: &Theme) {
     app.welcome_hits.clear();
+    app.cards.clear();
     draw_layers(frame, app, theme);
 }
 
@@ -100,12 +101,15 @@ fn draw_layers(frame: &mut Frame, app: &mut App, theme: &Theme) {
     );
     layout::grow_find_box(&mut layout, list_rows);
     app.layout = layout;
+    app.cards = layout::cards(&layout);
     if app.changes.shown {
         changes_view::render(frame.buffer_mut(), layout.explorer, app, theme);
     } else {
         explorer::render(frame.buffer_mut(), layout.explorer, app, theme);
     }
-    let strip_field = tabs::render(frame.buffer_mut(), layout.tabs, app, theme);
+    explorer_surface(frame.buffer_mut(), layout.explorer, theme);
+    // The tab bar belongs to the editor part: with a panel on the right it ends at the gap.
+    let strip_field = tabs::render(frame.buffer_mut(), layout.tabs_strip(), app, theme);
     find_bar::render(frame, layout.find_bar, app, theme);
     editor_view::render(frame, layout.editor, app, theme);
     terminal_view::render(frame, layout.terminal, app, theme);
@@ -786,6 +790,30 @@ mod tests {
             }
             eprintln!("render_large_file_fast {label}: median frame (worst position) {worst:?}");
             assert!(worst < Duration::from_millis(5), "{label}: {worst:?}");
+        }
+    }
+}
+
+/// The explorer is a panel a step darker than the editor (the sidebar surface of the theme): its
+/// cells that took the editor's background take the panel's; selected and tinted rows keep theirs.
+/// Its last column is the gap to the editor part: blanked here (the explorer draws its edge there)
+/// and left the window's background.
+fn explorer_surface(buf: &mut ratatui::buffer::Buffer, area: ratatui::layout::Rect, theme: &Theme) {
+    let (Some(editor), panel) = (theme.text.bg, theme.panel_bg) else {
+        return;
+    };
+    let gap = (area.width > 1).then(|| area.x + area.width - 1);
+    for y in area.y..area.y + area.height {
+        if let Some(x) = gap {
+            let cell = &mut buf[(x, y)];
+            cell.reset();
+            cell.set_style(theme.text);
+        }
+        for x in area.x..area.x + area.width - u16::from(gap.is_some()) {
+            let cell = &mut buf[(x, y)];
+            if cell.bg == editor {
+                cell.bg = panel;
+            }
         }
     }
 }
