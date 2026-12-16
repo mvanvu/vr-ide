@@ -353,6 +353,8 @@ fn folders(app: &App) -> Vec<(RootList, Option<Repo>, Option<PlaceFs>)> {
         let fs = app.places.fs(place);
         let host = crate::commands::explorer::host(app, place);
         for root in ws.roots() {
+            // place: own-place (the folder goes to this place's own git and stays paired with
+            // `place` in its row)
             let Some(path) = root.on(place) else {
                 continue;
             };
@@ -692,17 +694,20 @@ fn read_current(
     let failed = |e: &dyn std::fmt::Display| Refusal::Failed(sanitize(&e.to_string()));
     if let Some(p) = at.local() {
         let p = p.as_path();
+        // place: local (a `LocalPath`: `at.local()` above, LOCAL only)
         let meta = match std::fs::symlink_metadata(p) {
             Ok(m) => m,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(failed(&e)),
         };
+        // place: local (the metadata of that `LocalPath`, already read)
         if !meta.is_file() {
             return Err(Refusal::LeftToGit);
         }
         if meta.len() > max as u64 {
             return Err(Refusal::TooLarge);
         }
+        // place: local (a `LocalPath`: `at.local()` above, LOCAL only)
         let bytes = std::fs::read(p).map_err(|e| failed(&e))?;
         if bytes.len() > max {
             return Err(Refusal::TooLarge);
@@ -1347,8 +1352,10 @@ fn kind_of(fs: &PlaceFs, c: &Change, p: &Path) -> Result<Kind, Refusal> {
     let failed = |e: &dyn std::fmt::Display| Refusal::Failed(sanitize(&e.to_string()));
     let at = At::new(c.place, p);
     if let Some(l) = at.local() {
+        // place: local (a `LocalPath`: `at.local()` above, LOCAL only)
         return match std::fs::symlink_metadata(l.as_path()) {
             Ok(m) if m.file_type().is_symlink() => Ok(Kind::Link),
+            // place: local (the metadata of that `LocalPath`, already read)
             Ok(m) if m.is_dir() => Ok(Kind::Dir),
             Ok(_) => Ok(Kind::File),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Kind::Absent),
@@ -1399,13 +1406,16 @@ fn make_dirs(fs: &PlaceFs, c: &Change, dirs: &[PathBuf]) -> Result<(), Refusal> 
 /// (`mkdirat`). A folder swapped for a link after `inside` is refused here; one swapped after
 /// this does not move a write into `dir`.
 struct Held {
+    // place: guarded (made only by `Held::open`, which `apply` calls after `at.local()`)
     dir: std::fs::File,
     /// The folders made on the way, outermost first: the folder each was made in and its name.
     made: Vec<(std::os::fd::OwnedFd, std::ffi::OsString)>,
 }
 
 impl Held {
+    /// Called only for a file of this machine: `apply` checks `at.local()` first.
     fn open(c: &Change, abs: &Path) -> Result<Held, Refusal> {
+        // place: guarded (the caller's `at.local()` keeps a server work tree away)
         use rustix::fs::{AtFlags, CWD, FileType, Mode, OFlags, mkdirat, openat, statat};
         use rustix::io::Errno;
         let failed = |e: &dyn std::fmt::Display| Refusal::Failed(sanitize(&e.to_string()));
@@ -1429,6 +1439,7 @@ impl Held {
         };
         for &name in folders {
             let below =
+                // place: guarded (a folder held by `Held::open`, LOCAL only)
                 |dir: &std::fs::File| openat(dir, name, flags | OFlags::NOFOLLOW, Mode::empty());
             let opened = match below(&held.dir) {
                 Err(Errno::NOENT) => {
@@ -1479,6 +1490,7 @@ impl Held {
     /// removed from the folder it was made in, so no link on the path can redirect it.
     fn remove_made(self) {
         for (parent, name) in self.made.iter().rev() {
+            // place: guarded (folders `Held::open` made on this machine, LOCAL only)
             let _ = rustix::fs::unlinkat(parent, name.as_os_str(), rustix::fs::AtFlags::REMOVEDIR);
         }
     }
@@ -1601,6 +1613,7 @@ fn trash_if_seen(app: &mut App, place: PlaceId, p: &Path, seen: &Seen) -> Result
     let Some(local) = At::new(place, p).local() else {
         return Err(Refusal::LeftToGit);
     };
+    // place: local (a `LocalPath`: `At::local` above, LOCAL only)
     let now = vr_core::DiskVersion::of_local(&local).map_err(|e| failed(&e))?;
     if Seen::local(now) != *seen {
         return Err(Refusal::ChangedMeanwhile);
