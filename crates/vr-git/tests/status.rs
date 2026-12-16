@@ -152,6 +152,35 @@ fn a_parent_repo_status_stays_in_the_opened_folder() {
 }
 
 #[test]
+fn a_parent_repo_status_of_many_folders_never_widens_past_them() {
+    let f = Fixture::new();
+    f.write(".profile", "p\n");
+    f.write("work/foo/tracked.txt", "t\n");
+    f.commit_all("c1");
+    f.write(".profile", "changed\n");
+    f.write("secret/notes.txt", "outside\n");
+    let mut folders = Vec::new();
+    for i in 0..33 {
+        f.write(&format!("work/d{i}/new.txt"), "n\n");
+        folders.push(f.path(&format!("work/d{i}")));
+    }
+    let repo = vr_git::Repo::discover_with(&f.path("work/foo"), f.options())
+        .unwrap()
+        .unwrap();
+    assert!(repo.is_parent_repo());
+    let s = repo.status_in(&folders).unwrap();
+    assert_eq!(of(&s, "work/d0/new.txt"), Some(FileStatus::Untracked));
+    assert_eq!(of(&s, "work/d32/new.txt"), Some(FileStatus::Untracked));
+    let listed: Vec<PathBuf> = s.entries().iter().map(|e| e.path.clone()).collect();
+    assert!(
+        listed
+            .iter()
+            .all(|p| p.to_string_lossy().starts_with("work/d")),
+        "a path outside the opened folders was listed: {listed:?}"
+    );
+}
+
+#[test]
 fn a_renamed_file_removed_from_the_work_tree_keeps_its_old_path() {
     let f = Fixture::new();
     f.write("a/x.txt", "x\n");
