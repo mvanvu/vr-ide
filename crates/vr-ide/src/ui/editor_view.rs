@@ -239,19 +239,17 @@ pub fn gutter_width(rope: &Rope) -> u16 {
 }
 
 /// Editor-strip terminal `k` in the editor area (S6-b): its grid at the area's size, the cursor
-/// while it has the keys; no links (SEC-S2-24) and no panel selection.
+/// while it has the keys, its selection; links open URLs only (SEC-S2-24).
 fn render_terminal(frame: &mut Frame, area: Rect, app: &mut App, k: usize, theme: &Theme) {
     use crate::commands::terminal as term;
     let slot = term::Slot::Editor(k);
     term::fit_slot(app, slot, area);
     term::snapshot_slot(app, slot);
     let close = app.key_hint("file.close");
-    let id = app.terminal.editor[k].id();
     let cursor = super::terminal_view::render_tab_grid(
         frame.buffer_mut(),
         area,
         app.terminal.tab(slot),
-        term::selection_for(app, id, true),
         Some((&app.links, crate::links::Pane::Ssh)),
         &close,
         app.lang(),

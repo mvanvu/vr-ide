@@ -127,7 +127,10 @@ If an open file changes on disk:
 - `F11` gives the terminal the whole window; press it again to restore.
 - After a program exits: `Enter` restarts, `ctrl+w` closes.
 - `shift+pageup` / `shift+pagedown` and the wheel scroll back (`scrollback`, 10 000 lines).
-- Drag to select. `ctrl+shift+c` copies, `ctrl+shift+v` pastes. Hold `shift` to select in programs that use the mouse.
+- Drag to select. The selection is copied when you let go, also for middle-click paste.
+- Double click selects a word, triple click a line. The selection stays put while output scrolls.
+- `ctrl+shift+c` copies, `ctrl+shift+v` pastes.
+- In programs that use the mouse, a drag goes to the program. Hold `shift` to select instead.
 - In a plain terminal, ``ctrl+` `` arrives as `ctrl+space`. Set `terminal_pass_nul = true` if a program needs `ctrl+space`.
 
 ### Links in terminal tabs

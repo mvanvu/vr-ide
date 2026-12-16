@@ -67,9 +67,6 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App, theme: &Theme) {
                 frame.buffer_mut(),
                 grid,
                 app.terminal.tab(s),
-                app.terminal
-                    .tab(s)
-                    .and_then(|t| term::selection_for(app, t.id(), false)),
                 // An SSH tab's links open URLs only (SEC-S2-24).
                 Some((&app.links, crate::links::Pane::Ssh)),
                 &close,
