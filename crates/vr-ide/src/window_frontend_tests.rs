@@ -532,8 +532,9 @@ fn the_start_font_notice_names_the_setting_and_the_size_used() {
 /// the mouse events the window makes of a press, a motion with the button held and the release
 /// (`vr_window::input::MouseInput`, its `motion_reports_only_cell_changes_and_drag_while_a_button_is_held`)
 /// go through the window handler's step, its wake pass and its frames, while a shell program
-/// streams output. The selection survives the output and the release copies what was shown.
-/// A focus loss mid-drag (the release goes to another window) lets the grid follow again.
+/// streams output. The selection follows its text through the output and the release copies it
+/// to the clipboard and the primary selection. A focus loss mid-drag (the release goes to
+/// another window) ends the drag.
 #[test]
 fn a_window_drag_selects_and_copies_while_a_shell_streams() {
     use crate::terminal_tests::{ctrl_backtick, emit, fifo_program, tab};
@@ -575,7 +576,6 @@ fn a_window_drag_selects_and_copies_while_a_shell_streams() {
         vec![ev(MouseEventKind::Down(left), x, y)],
         now(),
     );
-    let held = tab(w.app_mut()).grid.clone();
     output(&mut w, &mut t, &mut ops);
     w.step(
         &mut t,
@@ -583,25 +583,29 @@ fn a_window_drag_selects_and_copies_while_a_shell_streams() {
         vec![ev(MouseEventKind::Drag(left), x + 2, y + 1)],
         now(),
     );
+    assert!(tab(w.app_mut()).grid.selection.is_some());
+    let dragged = tab(w.app_mut()).selection_text();
+    assert!(dragged.is_some());
     output(&mut w, &mut t, &mut ops);
-    assert!(w.app_mut().terminal.selection.is_some());
+    assert_eq!(
+        tab(w.app_mut()).selection_text(),
+        dragged,
+        "the selection keeps its text while output scrolls it"
+    );
     w.step(
         &mut t,
         &mut ops,
         vec![ev(MouseEventKind::Up(left), x + 2, y + 1)],
         now(),
     );
-    let want = crate::commands::terminal::selected_text(
-        &held,
-        crate::commands::terminal::Selection {
-            anchor: (0, 0),
-            head: (1, 2),
-        },
-    );
+    let want = tab(w.app_mut())
+        .selection_text()
+        .expect("a selection after the release");
     assert!(want.contains('\n'), "{want:?}");
     assert_eq!(clip.contents().as_deref(), Some(want.as_str()));
+    assert_eq!(clip.primary().as_deref(), Some(want.as_str()));
 
-    // The window loses the focus mid-drag: the release never comes, the grid is not held.
+    // The window loses the focus mid-drag: the release never comes, the drag ends.
     w.step(
         &mut t,
         &mut ops,
@@ -614,12 +618,12 @@ fn a_window_drag_selects_and_copies_while_a_shell_streams() {
         vec![ev(MouseEventKind::Drag(left), x + 3, y)],
         now(),
     );
-    let held = tab(w.app_mut()).grid.clone();
+    assert!(w.app_mut().terminal.selecting());
     w.step(&mut t, &mut ops, vec![Event::FocusLost], now());
     output(&mut w, &mut t, &mut ops);
     assert!(
-        tab(w.app_mut()).grid != held,
-        "no longer held after the focus loss"
+        !w.app_mut().terminal.selecting(),
+        "no drag left after the focus loss"
     );
     crate::commands::terminal::shutdown(w.app_mut());
 }

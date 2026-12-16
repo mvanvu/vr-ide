@@ -8,6 +8,7 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Instant;
 
 use crossterm::cursor::SetCursorStyle;
 use crossterm::event::{
@@ -17,8 +18,8 @@ use ratatui::layout::Rect;
 use vr_config::{Context, KeyChord, TerminalPosition};
 use vr_core::place::{At, LocalPath, PlaceId};
 use vr_term::{
-    CursorShape, Grid, KeyCode as T, Modifiers, MouseButton, MouseKind, SpawnExtras, SpawnOptions,
-    TermError, TermStatus, Terminal, encode_key, encode_mouse, encode_paste,
+    CursorShape, Grid, KeyCode as T, Modifiers, MouseButton, MouseKind, SelectionKind, SpawnExtras,
+    SpawnOptions, TermError, TermStatus, Terminal, encode_key, encode_mouse, encode_paste,
 };
 
 pub(crate) mod remote;
@@ -27,6 +28,7 @@ use super::dialog::DialogAction;
 use super::registry::{CmdArgs, CmdResult, CommandSpec};
 use crate::app::{App, Focus, WHEEL_LINES};
 use crate::event_loop::chord_from_key;
+use crate::folder_picker::DOUBLE_CLICK;
 use crate::ssh_conn::model::{ConnId, ConnState, NoticeKind, Placement, SavedConnection, TermId};
 use crate::ui::dialog::LineInput;
 use crate::ui::dialog::{ConfirmDialog, DialogWidget};
@@ -109,7 +111,7 @@ pub struct TermTab {
     shell: PathBuf,
     /// Lines scrolled back into the history; 0 follows the output.
     pub scroll: usize,
-    /// The last snapshot: what the panel draws and what a selection copies.
+    /// The last snapshot: what the panel draws.
     pub grid: Grid,
     /// Set by this terminal's `Notify` (new output, title or exit) until the loop looks.
     output: Arc<AtomicBool>,
@@ -130,10 +132,6 @@ pub struct TermTab {
     /// The program showed something (a non-blank cell) or ended; until then an editor-strip tab
     /// is "starting" (S6-a).
     seen_output: bool,
-    /// A selection drag on this grid holds it from the press to the release (AC-TM1): no new
-    /// snapshot is taken, so output neither drops the selection nor moves the text under it,
-    /// and the release copies what was shown. Cleared by [`TerminalPanel::end_drag`].
-    frozen: bool,
     /// The cells of the http(s) URLs on `grid`, found when a snapshot brings new text.
     urls: Vec<vr_term::LinkSpan>,
     /// The name the user gave the tab (AC-TM6): its title from then on, wherever its shell goes.
@@ -161,7 +159,6 @@ impl TermTab {
             scroll: 0,
             urls: vr_term::url_spans(&grid),
             grid,
-            frozen: false,
             output: Arc::default(),
             fake_status: status,
             fake_title: title.to_string(),
@@ -196,7 +193,6 @@ impl TermTab {
             shell,
             scroll: 0,
             grid: Grid::default(),
-            frozen: false,
             urls: Vec::new(),
             output,
             fake_status: TermStatus::Running,
@@ -331,11 +327,7 @@ impl TermTab {
     }
 
     /// Takes a fresh snapshot into [`TermTab::grid`]; this also re-arms the terminal's `Notify`.
-    /// A grid held by a selection drag ([`TermTab::frozen`]) keeps its snapshot.
     pub fn refresh(&mut self) {
-        if self.frozen {
-            return;
-        }
         if let Some(t) = &self.term {
             let fresh = self.set_grid(t.snapshot());
             self.scroll = self.grid.scroll_offset;
@@ -411,28 +403,41 @@ impl TermTab {
         self.seen_output = false;
     }
 
-    /// Takes a fresh snapshot; true when the view was scrolled back, in step with the last
-    /// snapshot, and still shows the same lines in the same rows, so a selection on it still
-    /// covers its text. Below the top of the history the emulator moves the offset by exactly
-    /// the lines pushed, so nothing slides; at the top the scrollback cap may have dropped lines
-    /// under the view, which only a changed screen tells.
-    pub fn refresh_holds_view(&mut self) -> bool {
-        let (in_step, holds) = self.refresh_checking_view();
-        in_step && holds
+    /// Starts a selection of `kind` at cell (`row`, `col`) of the view, in place of the one
+    /// this terminal had ([`Terminal::select_start`]). A tab without a program has none.
+    pub fn select_start(&mut self, kind: SelectionKind, row: usize, col: usize) {
+        if let Some(t) = &self.term {
+            t.select_start(kind, row, col);
+            self.refresh();
+        }
     }
 
-    /// Takes a fresh snapshot; returns (the view was scrolled back and in step with the last
-    /// snapshot, the view still shows the same lines). A view in step that no longer holds has
-    /// slid under whatever was selected on it.
-    pub fn refresh_checking_view(&mut self) -> (bool, bool) {
-        let old = self.grid.clone();
-        let in_step = old.scroll_offset > 0 && old.scroll_offset == self.scroll;
+    /// Moves the selection's end to cell (`row`, `col`) of the view ([`Terminal::select_to`]).
+    pub fn select_to(&mut self, row: usize, col: usize) {
+        if let Some(t) = &self.term {
+            t.select_to(row, col);
+            self.refresh();
+        }
+    }
+
+    /// Drops this terminal's selection; the next snapshot shows it gone.
+    pub fn clear_selection(&self) {
+        if let Some(t) = &self.term {
+            t.clear_selection();
+        }
+    }
+
+    /// The selected text as the emulator reads it; `None` when nothing is selected.
+    pub fn selection_text(&self) -> Option<String> {
+        self.term.as_ref().and_then(Terminal::selection_text)
+    }
+
+    /// Puts `term` behind a tab made by [`TermTab::fake`], which keeps its placement and name
+    /// (tests that select on an editor-strip terminal).
+    #[cfg(test)]
+    pub(crate) fn set_term(&mut self, term: Terminal) {
+        self.term = Some(term);
         self.refresh();
-        let g = &self.grid;
-        let holds = g.scroll_offset >= old.scroll_offset
-            && (g.rows, g.cols) == (old.rows, old.cols)
-            && (g.scroll_offset < g.scrollback_len || g.cells == old.cells);
-        (in_step, holds)
     }
 
     /// Moves the view `lines` up into the history (negative: down), clamped. A real
@@ -455,7 +460,7 @@ impl TermTab {
         self.scroll = 0;
     }
 
-    /// The screen as text, one line per row (tests and selection).
+    /// The screen as text, one line per row (tests).
     pub fn screen_text(&self) -> String {
         let g = self.grid_now();
         (0..g.rows)
@@ -529,27 +534,14 @@ fn folder_name(dir: &Path) -> String {
     )
 }
 
-/// A mouse selection in grid cells of the active terminal (row, col), as dragged.
+/// A left press that started a selection: where and when, and how many presses on that cell
+/// came one after another (1 to 3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Selection {
-    pub anchor: (usize, usize),
-    pub head: (usize, usize),
-}
-
-impl Selection {
-    /// Start and end in reading order.
-    pub fn ordered(&self) -> ((usize, usize), (usize, usize)) {
-        if self.anchor <= self.head {
-            (self.anchor, self.head)
-        } else {
-            (self.head, self.anchor)
-        }
-    }
-
-    pub fn contains(&self, row: usize, col: usize) -> bool {
-        let (s, e) = self.ordered();
-        (row, col) >= s && (row, col) <= e
-    }
+struct Click {
+    at: Instant,
+    term: TermId,
+    cell: (usize, usize),
+    count: u8,
 }
 
 /// State of the terminal panel.
@@ -585,12 +577,15 @@ pub struct TerminalPanel {
     full_from: Option<(bool, Focus)>,
     /// Full screen shows this editor-strip terminal (`None`: the panel's active tab).
     full_editor: Option<TermId>,
-    pub selection: Option<Selection>,
+    /// A left press started a selection: drags and the release move its end, the release
+    /// copies it.
     selecting: bool,
+    /// The last left press that started a selection (double and triple clicks).
+    last_click: Option<Click>,
     /// The program got a mouse press; drags and the release go to it until that release.
     captured: bool,
-    /// The editor-strip terminal drawn in the editor area whose grid the selection and a
-    /// captured press belong to; `None`: the panel's grid or the full-screen one.
+    /// The editor-strip terminal drawn in the editor area whose grid the last press went to,
+    /// so its drag and release go there too; `None`: the panel's grid or the full-screen one.
     sel_on: Option<TermId>,
     /// The panel's edge is being dragged: its tab bar at the bottom, the separator on the right.
     resizing: bool,
@@ -629,8 +624,8 @@ impl TerminalPanel {
             full: false,
             full_from: None,
             full_editor: None,
-            selection: None,
             selecting: false,
+            last_click: None,
             captured: false,
             sel_on: None,
             resizing: false,
@@ -679,13 +674,6 @@ impl TerminalPanel {
         self.editor_index(id).map(Slot::Editor)
     }
 
-    /// The selection to draw on terminal `id`: in the editor area (`editor_area`) only when that
-    /// grid took it, in the panel or full screen only when no editor-area grid did.
-    pub fn selection_on(&self, id: TermId, editor_area: bool) -> Option<Selection> {
-        let owner = editor_area.then_some(id);
-        (self.sel_on == owner).then_some(self.selection).flatten()
-    }
-
     pub fn tab(&self, slot: Slot) -> Option<&TermTab> {
         match slot {
             Slot::Panel(i) => self.tabs.get(i),
@@ -711,19 +699,40 @@ impl TerminalPanel {
         of_conn.map(|t| t.id).collect()
     }
 
-    /// Ends a selection drag: every grid a drag held follows its program again, at once (the
-    /// next pass looks at the output held back). Called by the release, by any sign that the
+    /// Ends a selection drag; the selection stays. Called by the release, by any sign that the
     /// release was missed (a motion without a button, a press, a key, the window's focus loss)
     /// and wherever the view changes under the drag.
     pub fn end_drag(&mut self) {
         self.selecting = false;
-        let mut held = false;
-        for tab in self.tabs.iter_mut().chain(self.editor.iter_mut()) {
-            held |= std::mem::take(&mut tab.frozen);
-        }
-        if held {
-            self.wake.store(true, Ordering::Release);
-        }
+    }
+
+    /// A selection drag is going on (tests).
+    #[cfg(test)]
+    pub(crate) fn selecting(&self) -> bool {
+        self.selecting
+    }
+
+    /// How many left presses in a row cell `cell` of terminal `term` got with this one at
+    /// `now`: 1, then 2 and 3 for presses within [`DOUBLE_CLICK`] of the one before on the
+    /// same cell, then 1 again.
+    fn click_count(&mut self, term: TermId, cell: (usize, usize), now: Instant) -> u8 {
+        let count = match self.last_click {
+            Some(c)
+                if c.term == term
+                    && c.cell == cell
+                    && now.saturating_duration_since(c.at) <= DOUBLE_CLICK =>
+            {
+                c.count % 3 + 1
+            }
+            _ => 1,
+        };
+        self.last_click = Some(Click {
+            at: now,
+            term,
+            cell,
+            count,
+        });
+        count
     }
 
     /// A terminal had something new since the last call.
@@ -827,8 +836,8 @@ pub fn bar_active(app: &App) -> Slot {
     view_slot(app)
 }
 
-/// The editor-strip terminal drawn in the editor area (not full screen) when the selection and
-/// a captured press belong to its grid, with that grid's area.
+/// The editor-strip terminal drawn in the editor area (not full screen) when the last press
+/// went to its grid, with that grid's area.
 fn editor_grab(app: &App) -> Option<(Slot, Rect)> {
     if full_screen(app) {
         return None;
@@ -836,20 +845,6 @@ fn editor_grab(app: &App) -> Option<(Slot, Rect)> {
     let k = shown_editor(app)?;
     (app.terminal.sel_on == Some(app.terminal.editor[k].id()))
         .then_some((Slot::Editor(k), app.layout.editor))
-}
-
-/// The terminal the selection belongs to: the editor-area grid that took it, else the grid in
-/// view ([`view_slot`]); `None` while the editor-area terminal that took it is not shown.
-fn sel_slot(app: &App) -> Option<Slot> {
-    match app.terminal.sel_on {
-        Some(_) => editor_grab(app).map(|(slot, _)| slot),
-        None => Some(view_slot(app)),
-    }
-}
-
-/// [`TerminalPanel::selection_on`] of the window.
-pub fn selection_for(app: &App, id: TermId, editor_area: bool) -> Option<Selection> {
-    app.terminal.selection_on(id, editor_area)
 }
 
 /// The editor-strip terminal at strip entry `i` (entries after the documents, D1).
@@ -1332,7 +1327,7 @@ fn take_tab(app: &mut App, i: usize) -> Option<TermTab> {
     // f11 full screen goes on with the tab that becomes active (AC-F3); the last tab's close
     // ends it below (hide). An editor-strip terminal's full screen is not the panel's: it stays,
     // and leaving it later finds the panel hidden.
-    p.selection = None;
+    p.end_drag();
     p.captured = false;
     p.tab_drag = None;
     if p.tabs.is_empty() {
@@ -1474,8 +1469,7 @@ pub fn set_position(app: &mut App, to: TerminalPosition) {
     }
     let p = &mut app.terminal;
     p.position = to;
-    // The grid changes shape: a selection or a drag of the old edge no longer applies.
-    p.selection = None;
+    // The grid changes shape: a drag of a selection or of the old edge no longer applies.
     p.end_drag();
     p.resizing = false;
     p.tab_drag = None;
@@ -1581,7 +1575,6 @@ fn hide(app: &mut App) {
     let p = &mut app.terminal;
     p.visible = false;
     p.end_full();
-    p.selection = None;
     p.end_drag();
     p.captured = false;
     p.sel_on = None;
@@ -1604,7 +1597,7 @@ fn step(app: &mut App, forward: bool) {
     } else {
         (p.active + n - 1) % n
     };
-    p.selection = None;
+    p.end_drag();
     // A release now would reach another program.
     p.captured = false;
     reveal(app);
@@ -1709,7 +1702,7 @@ fn push_tab(app: &mut App, term: Terminal, shell: PathBuf, output: Arc<AtomicBoo
     let p = &mut app.terminal;
     p.tabs.push(TermTab::started(term, shell, output));
     p.active = p.tabs.len() - 1;
-    p.selection = None;
+    p.end_drag();
     p.captured = false;
 }
 
@@ -2020,10 +2013,10 @@ fn spawn_size(app: &App) -> (u16, u16) {
 
 /// After a wake: the tab bar's titles of the other tabs are refreshed. Output leaves a
 /// scrolled-back view where it is (AC-F2): only a key, a paste or a scroll to the bottom returns
-/// to it. True when the panel must be redrawn.
+/// to it. A selection lives in the emulator and moves with its text. True when the panel must
+/// be redrawn.
 pub fn refresh(app: &mut App) -> bool {
     let mut changed = false;
-    let view = sel_slot(app);
     let shown = shown_editor(app);
     // An editor-strip terminal in full screen draws the tab bar with the panel hidden: the
     // panel tabs' labels are kept current there too.
@@ -2032,16 +2025,8 @@ pub fn refresh(app: &mut App) -> bool {
     // Editor-strip terminals: the one in the editor area is snapshot by the next frame; the
     // others are refreshed so their strip labels stay current.
     for (k, tab) in p.editor.iter_mut().enumerate() {
-        // A grid held by a drag keeps its output pending until the release.
-        if tab.frozen {
-            continue;
-        }
         if !tab.output.swap(false, Ordering::AcqRel) {
             continue;
-        }
-        let viewed = view == Some(Slot::Editor(k));
-        if viewed && !(p.selection.is_some() && tab.refresh_holds_view()) {
-            p.selection = None;
         }
         if shown != Some(k) {
             tab.refresh();
@@ -2049,18 +2034,8 @@ pub fn refresh(app: &mut App) -> bool {
         changed = true;
     }
     for (i, tab) in p.tabs.iter_mut().enumerate() {
-        // A grid held by a drag keeps its output pending until the release.
-        if tab.frozen {
-            continue;
-        }
         if !tab.output.swap(false, Ordering::AcqRel) {
             continue;
-        }
-        // A selection in a scrolled-back view stays while the view keeps its lines (AC-F2);
-        // following the output, the text moves under it, so it is dropped.
-        let viewed = view == Some(Slot::Panel(i));
-        if viewed && !(p.visible && p.selection.is_some() && tab.refresh_holds_view()) {
-            p.selection = None;
         }
         // The active tab is snapshot by the next frame; a hidden panel draws nothing, and not
         // re-arming its Notify keeps a busy background program from waking the loop.
@@ -2125,7 +2100,6 @@ pub fn sync_full(app: &mut App) {
 
 /// The grid changes shape and the tab bar comes or goes: nothing of the old view applies.
 fn reset_view(p: &mut TerminalPanel) {
-    p.selection = None;
     p.end_drag();
     p.captured = false;
     p.sel_on = None;
@@ -2299,11 +2273,9 @@ pub fn handle_key(app: &mut App, key: &KeyEvent) -> bool {
     }
     // A key ends a drag whose release was not seen: the program's answer must show.
     app.terminal.end_drag();
-    // The selection is on the grid in view; a key for another terminal leaves it.
-    if sel_slot(app) == Some(slot) {
-        app.terminal.selection = None;
-    }
+    // Typing drops the terminal's selection, as in other terminals.
     if let Some(tab) = app.terminal.tab_mut(slot) {
+        tab.clear_selection();
         tab.refresh();
     }
     let Some(tab) = app.terminal.tab(slot) else {
@@ -2348,19 +2320,15 @@ pub fn handle_key(app: &mut App, key: &KeyEvent) -> bool {
     true
 }
 
-/// Copies the selection for ctrl+shift+c; the key never reaches the program. The selection
-/// belongs to the grid in view.
+/// Copies the selection of the terminal in `slot` for ctrl+shift+c; the key never reaches the
+/// program.
 fn copy_chord_selection(app: &mut App, slot: Slot) {
-    let tab = (sel_slot(app) == Some(slot))
-        .then(|| app.terminal.tab(slot))
-        .flatten();
-    let text = match (app.terminal.selection, tab) {
-        (Some(sel), Some(tab)) if sel.anchor != sel.head => selected_text(&tab.grid, sel),
-        _ => String::new(),
-    };
-    if text.is_empty() {
+    let text = app.terminal.tab(slot).and_then(TermTab::selection_text);
+    let Some(text) = text else {
         app.info(app.t("terminal.nothing_to_copy"));
-    } else if let Err(e) = app.clipboard.set(&text) {
+        return;
+    };
+    if let Err(e) = app.clipboard.set(&text) {
         app.error(app.tf(
             "terminal.copy_failed",
             &[("error", &crate::clipboard::error_text(app.lang(), &e))],
@@ -2449,9 +2417,10 @@ pub fn paste(app: &mut App, text: &str) {
         app.warn(app.tf("remote_term.paste_too_big", &[("kib", &kib)]));
         return;
     }
-    // The view returns to the bottom: a selection made on a scrolled view no longer applies.
-    if sel_slot(app) == Some(slot) {
-        app.terminal.selection = None;
+    // A paste is typing: it drops the terminal's selection.
+    if let Some(tab) = app.terminal.tab_mut(slot) {
+        tab.clear_selection();
+        tab.refresh();
     }
     send_to(app, slot, &bytes);
 }
@@ -2551,10 +2520,11 @@ pub(crate) fn term_key(key: &KeyEvent) -> Option<vr_term::KeyEvent> {
 // ---- mouse ----------------------------------------------------------------------------------
 
 /// Mouse on the panel: a click on a tab activates it and dragging it moves it along the bar, a
-/// drag of the rest of the tab bar (at the bottom) resizes the panel;
-/// in the grid the mouse goes to the program when it asked for it (shift bypasses that, as in
-/// xterm), otherwise a drag selects and copies, the wheel scrolls back (on the alternate screen
-/// it sends arrow keys, as terminals do). Returns false for events outside the panel.
+/// drag of the rest of the tab bar (at the bottom) resizes the panel; in the grid the mouse goes
+/// to the program when it asked for it (shift bypasses that, as in xterm), otherwise a drag
+/// selects and its release copies (a double click a word, a triple click a line), the wheel
+/// scrolls back (on the alternate screen it sends arrow keys, as terminals do). Returns false
+/// for events outside the panel.
 pub fn handle_mouse(app: &mut App, ev: &MouseEvent) -> bool {
     let area = app.layout.terminal;
     if app.terminal.resizing {
@@ -2627,12 +2597,12 @@ pub fn handle_mouse(app: &mut App, ev: &MouseEvent) -> bool {
         app.terminal.end_drag();
     }
     if app.terminal.selecting && matches!(ev.kind, MK::Drag(MB::Left) | MK::Up(MB::Left)) {
-        let cell = clamp_cell(held_area, ev.column, ev.row);
-        if let Some(sel) = &mut app.terminal.selection {
-            sel.head = cell;
+        let (row, col) = clamp_cell(held_area, ev.column, ev.row);
+        if let Some(tab) = app.terminal.tab_mut(held) {
+            tab.select_to(row, col);
         }
         if matches!(ev.kind, MK::Up(_)) {
-            copy_selection(app);
+            copy_selection(app, held);
             app.terminal.end_drag();
         }
         return true;
@@ -2652,9 +2622,8 @@ pub fn handle_mouse(app: &mut App, ev: &MouseEvent) -> bool {
     if !(app.terminal.visible || full) || !inside(area) {
         return false;
     }
-    // A press here leaves a selection the editor-area grid took.
+    // A press here: its drag belongs to this grid, not to the editor-area one.
     if matches!(ev.kind, MK::Down(_)) && app.terminal.sel_on.is_some() {
-        app.terminal.selection = None;
         app.terminal.end_drag();
         app.terminal.sel_on = None;
     }
@@ -2677,7 +2646,6 @@ pub fn handle_mouse(app: &mut App, ev: &MouseEvent) -> bool {
                         full_to_panel(app, i);
                     }
                     app.terminal.active = i;
-                    app.terminal.selection = None;
                     app.terminal.captured = false;
                     app.terminal.tab_drag = Some(i);
                     app.focus = Focus::Terminal;
@@ -2707,16 +2675,16 @@ pub fn handle_mouse(app: &mut App, ev: &MouseEvent) -> bool {
 }
 
 /// The mouse in the grid of the terminal in `slot` drawn at `grid_area` (the event is inside
-/// it): links, the focus, the program's mouse, selection by drag, the wheel. `owner`: the
-/// [`TerminalPanel::sel_on`] of this grid (the editor-area terminal's id, else `None`); a press
-/// makes the selection this grid's, and a selection another grid owns is left alone.
+/// it): links, the focus, the program's mouse, selection, the wheel. A program that asked for
+/// the mouse gets plain presses, drags and the wheel; with shift held a press selects there too.
+/// Otherwise a left press starts a selection: one press by cells, a second on the same cell a
+/// word, a third a line; drags and the release ([`handle_mouse`]) move its end. `owner`: the
+/// [`TerminalPanel::sel_on`] of this grid (the editor-area terminal's id, else `None`).
 fn grid_mouse(app: &mut App, ev: &MouseEvent, slot: Slot, grid_area: Rect, owner: Option<TermId>) {
-    if matches!(ev.kind, MK::Down(_)) && app.terminal.sel_on != owner {
-        app.terminal.selection = None;
+    if matches!(ev.kind, MK::Down(_)) {
         app.terminal.end_drag();
         app.terminal.sel_on = owner;
     }
-    let mine = app.terminal.sel_on == owner;
     // An editor-strip terminal's links open URLs only, never a path (SEC-S2-24).
     let pane = match slot {
         Slot::Panel(_) => crate::links::Pane::Terminal,
@@ -2731,25 +2699,11 @@ fn grid_mouse(app: &mut App, ev: &MouseEvent, slot: Slot, grid_area: Rect, owner
             Slot::Editor(_) => Focus::Editor,
         };
     }
-    let has_selection = mine && app.terminal.selection.is_some();
+    let now = app.now();
     let Some(tab) = app.terminal.tab_mut(slot) else {
         return;
     };
-    // A hover is a snapshot too: one that sees the slid screen would hide the slide from the
-    // next wake, so a selection whose view slid is dropped here.
-    let slid = if has_selection {
-        let (in_step, holds) = tab.refresh_checking_view();
-        in_step && !holds
-    } else {
-        tab.refresh();
-        false
-    };
-    if slid {
-        app.terminal.selection = None;
-    }
-    let Some(tab) = app.terminal.tab_mut(slot) else {
-        return;
-    };
+    tab.refresh();
     let modes = tab.grid.modes;
     let (col, row) = (ev.column - grid_area.x, ev.row - grid_area.y);
     let reporting = modes.mouse_reporting && tab.scroll == 0 && tab.running();
@@ -2762,13 +2716,16 @@ fn grid_mouse(app: &mut App, ev: &MouseEvent, slot: Slot, grid_area: Rect, owner
     }
     match ev.kind {
         MK::Down(MB::Left) => {
-            let cell = (usize::from(row), usize::from(col));
-            // The grid in view holds still until the release (AC-TM1).
-            tab.frozen = true;
-            app.terminal.selection = Some(Selection {
-                anchor: cell,
-                head: cell,
-            });
+            let (row, col) = (usize::from(row), usize::from(col));
+            let id = tab.id();
+            let kind = match app.terminal.click_count(id, (row, col), now) {
+                2 => SelectionKind::Word,
+                3 => SelectionKind::Line,
+                _ => SelectionKind::Simple,
+            };
+            if let Some(tab) = app.terminal.tab_mut(slot) {
+                tab.select_start(kind, row, col);
+            }
             app.terminal.selecting = true;
         }
         MK::ScrollUp | MK::ScrollDown => {
@@ -2782,9 +2739,6 @@ fn grid_mouse(app: &mut App, ev: &MouseEvent, slot: Slot, grid_area: Rect, owner
             } else {
                 let lines = WHEEL_LINES as isize;
                 tab.scroll_by(if up { lines } else { -lines });
-                if mine {
-                    app.terminal.selection = None;
-                }
             }
         }
         _ => {}
@@ -3051,56 +3005,20 @@ fn resize_to(app: &mut App, column: u16, row: u16) {
     app.terminal.height_percent = (percent as u16).clamp(HEIGHT_MIN, HEIGHT_MAX);
 }
 
-/// Copies the selected cells of the active terminal: lines joined by `\n`, trailing blanks
-/// dropped, wide-character spacers skipped.
-fn copy_selection(app: &mut App) {
-    let Some(slot) = sel_slot(app) else {
+/// Copies the selection of the terminal in `slot` as a drag's release ends it: to the clipboard
+/// and to the primary selection (a middle click pastes it). A click selects nothing and
+/// leaves what the user copied elsewhere on the clipboard (AC-P3).
+fn copy_selection(app: &mut App, slot: Slot) {
+    let Some(text) = app.terminal.tab(slot).and_then(TermTab::selection_text) else {
         return;
     };
-    let (Some(sel), Some(tab)) = (app.terminal.selection, app.terminal.tab(slot)) else {
-        return;
-    };
-    // A click (press and release on one cell) only gives the focus: it selects nothing and
-    // leaves what the user copied elsewhere on the clipboard (AC-P3).
-    if sel.anchor == sel.head {
-        app.terminal.selection = None;
-        return;
-    }
-    let text = selected_text(&tab.grid, sel);
-    if text.is_empty() {
-        app.terminal.selection = None;
-        return;
-    }
+    app.clipboard.set_primary(&text);
     if let Err(e) = app.clipboard.set(&text) {
         app.error(app.tf(
             "terminal.copy_failed",
             &[("error", &crate::clipboard::error_text(app.lang(), &e))],
         ));
     }
-}
-
-pub fn selected_text(grid: &Grid, sel: Selection) -> String {
-    let ((r0, c0), (r1, c1)) = sel.ordered();
-    let mut lines = Vec::new();
-    for r in r0..=r1.min(grid.rows.saturating_sub(1)) {
-        let from = if r == r0 { c0 } else { 0 };
-        let to = if r == r1 {
-            c1
-        } else {
-            grid.cols.saturating_sub(1)
-        };
-        let mut line = String::new();
-        for c in from..=to.min(grid.cols.saturating_sub(1)) {
-            if let Some(cell) = grid.cell(r, c)
-                && !cell.flags.wide_spacer
-            {
-                line.push_str(if cell.ch.is_empty() { " " } else { &cell.ch });
-            }
-        }
-        line.truncate(line.trim_end().len());
-        lines.push(line);
-    }
-    lines.join("\n")
 }
 
 // ---- quit -----------------------------------------------------------------------------------

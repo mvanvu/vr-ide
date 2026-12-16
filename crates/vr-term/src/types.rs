@@ -108,6 +108,35 @@ pub struct Grid {
     pub wrapped: Vec<bool>,
     /// The OSC 8 hyperlinks on the screen, as runs of cells in one row.
     pub hyperlinks: Vec<HyperlinkRun>,
+    /// The emulator's selection where it crosses the view; `None` without one.
+    pub selection: Option<SelectionSpan>,
+}
+
+/// How a selection grows from the cell it starts on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SelectionKind {
+    /// Cell by cell, from the press to the pointer.
+    Simple,
+    /// Whole words (a double click).
+    Word,
+    /// Whole lines, a wrapped line as one (a triple click).
+    Line,
+}
+
+/// The selected cells of a view in reading order, from `start` to `end` (both included), as
+/// (row, col). Rows of the selection above or below the view are cut off at its edges; a wide
+/// character is in it with both halves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct SelectionSpan {
+    pub start: (usize, usize),
+    pub end: (usize, usize),
+}
+
+impl SelectionSpan {
+    /// Cell `row`, `col` is selected.
+    pub fn contains(&self, row: usize, col: usize) -> bool {
+        (row, col) >= self.start && (row, col) <= self.end
+    }
 }
 
 /// Cells `start..end` of `row` carry the OSC 8 hyperlink `uri` (as the program sent it).

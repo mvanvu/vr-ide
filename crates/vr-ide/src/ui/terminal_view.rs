@@ -440,31 +440,26 @@ pub(crate) fn render_grid(
     theme: &Theme,
 ) -> Option<(u16, u16)> {
     let hover = Some((links, crate::links::Pane::Terminal));
-    let tab = panel.active_tab();
-    // A selection an editor-area grid took is drawn there, not here.
-    let selection = tab.and_then(|t| panel.selection_on(t.id(), false));
-    render_tab_grid(buf, area, tab, selection, hover, close_key, lang, theme)
+    render_tab_grid(buf, area, panel.active_tab(), hover, close_key, lang, theme)
 }
 
-/// Draws `tab` (the panel background alone without one) with `selection`, the ctrl+hovered
+/// Draws `tab` (the panel background alone without one) with its selection, the ctrl+hovered
 /// link of `hover` and, on an ended program, its banner; returns where its cursor is when it
 /// should be shown. The panel, the full-screen view and the editor area draw through it.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn render_tab_grid(
     buf: &mut Buffer,
     area: Rect,
     tab: Option<&term::TermTab>,
-    selection: Option<term::Selection>,
     hover: Option<(&crate::links::Links, crate::links::Pane)>,
     close_key: &str,
     lang: crate::i18n::Lang,
     theme: &Theme,
 ) -> Option<(u16, u16)> {
     let Some(tab) = tab else {
-        render_cells(buf, area, None, None, None, theme);
+        render_cells(buf, area, None, None, theme);
         return None;
     };
-    let cursor = render_cells(buf, area, Some(tab), selection, hover, theme);
+    let cursor = render_cells(buf, area, Some(tab), hover, theme);
     let w = usize::from(area.width);
     // An SSH tab whose shell has shown nothing yet says what it waits for (S6-a), dim, on
     // its first row; the name is the saved connection's, never the server's, cut as the tab
@@ -515,7 +510,7 @@ pub(crate) fn render_tab_grid(
     cursor
 }
 
-/// Draws `tab`'s grid (the panel background alone without a tab) with `selection` and the
+/// Draws `tab`'s grid (the panel background alone without a tab) with its selection and the
 /// scrollback indicator; returns where the program's cursor is when it is shown. The terminal
 /// panel and the full-screen view both draw through it. `hover` underlines the
 /// ctrl+hovered link of that pane, under the indicator and any banner drawn after.
@@ -523,7 +518,6 @@ pub(crate) fn render_cells(
     buf: &mut Buffer,
     area: Rect,
     tab: Option<&term::TermTab>,
-    selection: Option<term::Selection>,
     hover: Option<(&crate::links::Links, crate::links::Pane)>,
     theme: &Theme,
 ) -> Option<(u16, u16)> {
@@ -544,7 +538,7 @@ pub(crate) fn render_cells(
             };
             let x = area.x + c as u16;
             let mut style = theme_cell_style(cell, theme, depth);
-            if selection.is_some_and(|s| s.contains(r, c)) {
+            if g.selection.is_some_and(|s| s.contains(r, c)) {
                 style = style.bg(theme.terminal_selection);
             }
             // The spacer of a wide character is covered by it; a wide character that would

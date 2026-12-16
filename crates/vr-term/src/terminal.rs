@@ -22,6 +22,8 @@ use std::time::{Duration, Instant};
 
 use alacritty_terminal::event::{Event, EventListener};
 use alacritty_terminal::grid::{Dimensions, Scroll};
+use alacritty_terminal::index::{Column, Line, Point, Side};
+use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::term::{Config, Osc52, Term, TermMode};
 use alacritty_terminal::vte::ansi::Processor;
 use portable_pty::{CommandBuilder, MasterPty, PtySize, native_pty_system};
@@ -31,7 +33,7 @@ use rustix::io::Errno;
 use crate::alt::{self, Found};
 use crate::link::{AttachOptions, PtyControl, PtyLink, PtySignal};
 use crate::snapshot;
-use crate::types::{Grid, Notify, SpawnExtras, SpawnOptions, TermError, TermStatus};
+use crate::types::{Grid, Notify, SelectionKind, SpawnExtras, SpawnOptions, TermError, TermStatus};
 
 /// How long a child gets to exit after SIGHUP before the group gets SIGKILL, and again after it.
 pub const KILL_GRACE: Duration = Duration::from_millis(300);
@@ -175,6 +177,9 @@ struct Shared {
     /// The alternate screen the program last left (see [`alt`]): an exited program's snapshot
     /// shows it while [`alt::Left::holds`].
     alt_left: Mutex<Option<alt::Left>>,
+    /// The last snapshot showed the kept alternate screen in place of the emulator's rows, so
+    /// no selection can be made on it.
+    composed: AtomicBool,
     /// The history's cap (`SpawnOptions::scrollback`).
     scrollback: usize,
     notify: Notify,
@@ -225,6 +230,7 @@ impl Parts {
             closed: AtomicBool::new(false),
             waiter_stop: AtomicBool::new(false),
             alt_left: Mutex::default(),
+            composed: AtomicBool::new(false),
             scrollback,
             notify,
         });
@@ -733,11 +739,88 @@ impl Terminal {
         } else {
             None
         };
+        self.shared.composed.store(left.is_some(), Ordering::SeqCst);
         match left {
             Some(left) => alt::compose(&left, grid),
             None => grid,
         }
     }
+
+    /// Starts a selection of `kind` at cell (`row`, `col`) of the view (clamped to it), in
+    /// place of any other. A simple one selects nothing until [`Terminal::select_to`] reaches
+    /// another cell; a word or line one holds its word or line at once. The emulator keeps it
+    /// on its text while output scrolls the screen or the view moves through the history; a
+    /// width change or a clear of the screen drops it. Nothing is selected on the kept screen
+    /// of an exited program (see [`alt`]).
+    pub fn select_start(&self, kind: SelectionKind, row: usize, col: usize) {
+        let mut term = self.term();
+        if self.shared.composed.load(Ordering::SeqCst) {
+            term.selection = None;
+            return;
+        }
+        let point = view_point(&term, row, col);
+        let ty = match kind {
+            SelectionKind::Simple => SelectionType::Simple,
+            SelectionKind::Word => SelectionType::Semantic,
+            SelectionKind::Line => SelectionType::Lines,
+        };
+        term.selection = Some(Selection::new(ty, point, Side::Left));
+        self.shared.mark_dirty();
+    }
+
+    /// Moves the selection's end to cell (`row`, `col`) of the view (clamped to it): the cells
+    /// from its start to there are selected, both ends included, whichever way it goes. A
+    /// simple selection back on its first cell selects nothing again. No-op without one.
+    pub fn select_to(&self, row: usize, col: usize) {
+        let mut term = self.term();
+        let point = view_point(&term, row, col);
+        let Some(mut sel) = term.selection.take() else {
+            return;
+        };
+        sel.update(point, Side::Right);
+        sel.include_all();
+        let one_cell = sel.ty == SelectionType::Simple
+            && sel.to_range(&term).is_some_and(|r| r.start == r.end);
+        if one_cell {
+            sel = Selection::new(SelectionType::Simple, point, Side::Left);
+        }
+        term.selection = Some(sel);
+        self.shared.mark_dirty();
+    }
+
+    /// Drops the selection.
+    pub fn clear_selection(&self) {
+        let mut term = self.term();
+        if term.selection.take().is_some() {
+            self.shared.mark_dirty();
+        }
+    }
+
+    /// The selected text as the emulator reads it: a line that wrapped at the edge joins the
+    /// next without a newline, a wide character comes once, trailing blanks of a line are
+    /// left out. A line selection comes without its final newline, so pasting it never runs it.
+    /// `None` when nothing is selected.
+    pub fn selection_text(&self) -> Option<String> {
+        let term = self.term();
+        let mut text = term.selection_to_string()?;
+        let is_line = term
+            .selection
+            .as_ref()
+            .is_some_and(|sel| sel.ty == SelectionType::Lines);
+        if is_line && text.ends_with('\n') {
+            text.pop();
+        }
+        Some(text).filter(|text| !text.is_empty())
+    }
+}
+
+/// The emulator's point for cell (`row`, `col`) of the view, clamped to the screen.
+fn view_point(term: &Term<Listener>, row: usize, col: usize) -> Point {
+    let g = term.grid();
+    let row = row.min(g.screen_lines().saturating_sub(1));
+    let col = col.min(g.columns().saturating_sub(1));
+    let line = i64::try_from(row).unwrap_or(0) - g.display_offset() as i64;
+    Point::new(Line(line as i32), Column(col))
 }
 
 impl Drop for Terminal {

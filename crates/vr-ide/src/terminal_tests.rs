@@ -673,6 +673,24 @@ fn left(kind: fn(MouseButton) -> MouseEventKind, column: u16, row: u16) -> Mouse
     }
 }
 
+/// The text from cell `from` to cell `to` of `grid` (rows that end in a newline, both cells
+/// included, trailing blanks of each row left out): what copying those cells must give.
+pub(crate) fn cells_text(grid: &Grid, from: (usize, usize), to: (usize, usize)) -> String {
+    (from.0..=to.0)
+        .map(|r| {
+            let first = if r == from.0 { from.1 } else { 0 };
+            let last = if r == to.0 { to.1 } else { grid.cols - 1 };
+            let line: String = (first..=last)
+                .filter_map(|c| grid.cell(r, c))
+                .filter(|c| !c.flags.wide_spacer)
+                .map(|c| c.ch.as_str())
+                .collect();
+            line.trim_end().to_string()
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// FR-18 QP1: a selection dragged in a scrolled-back view while a program streams stays on its
 /// lines and copies them; it stays through later output, and a paste (back to the bottom)
 /// drops it.
@@ -680,17 +698,11 @@ fn left(kind: fn(MouseButton) -> MouseEventKind, column: u16, row: u16) -> Mouse
 fn selection_in_a_scrolled_view_survives_streaming_output() {
     let (d, mut app, clip) = term_app();
     let fifo = scrolled_fifo_app(&mut app, d.path(), 10_000);
-    let held = tab(&app).grid.clone();
+    let shown = tab(&app).grid.clone();
     // Grid row 0 starts below the panel's tab bar.
     let (x, y) = (app.layout.terminal.x, app.layout.terminal.y + 1);
-    let want = crate::commands::terminal::selected_text(
-        &held,
-        crate::commands::terminal::Selection {
-            anchor: (2, 0),
-            head: (4, 4),
-        },
-    );
-    assert!(!want.is_empty());
+    let want = cells_text(&shown, (2, 0), (4, 4));
+    assert!(want.lines().count() == 3, "{want:?}");
 
     app.handle_mouse(left(MouseEventKind::Down, x, y + 2));
     emit(&app, &fifo, &ink_frames(10), 10);
@@ -702,26 +714,25 @@ fn selection_in_a_scrolled_view_survives_streaming_output() {
     draw(&mut app, 80, 24);
     app.handle_mouse(left(MouseEventKind::Up, x + 4, y + 4));
     assert_eq!(clip.contents().as_deref(), Some(want.as_str()));
+    assert_eq!(clip.primary().as_deref(), Some(want.as_str()));
 
     emit(&app, &fifo, &ink_frames(10), 10);
     crate::commands::terminal::refresh(&mut app);
     draw(&mut app, 80, 24);
-    let sel = app
-        .terminal
-        .selection
-        .expect("selection kept through output");
-    assert_eq!(
-        crate::commands::terminal::selected_text(&tab(&app).grid, sel),
-        want
-    );
+    let span = vr_term::SelectionSpan {
+        start: (2, 0),
+        end: (4, 4),
+    };
+    assert_eq!(tab(&app).grid.selection, Some(span), "drawn on its lines");
+    assert_eq!(tab(&app).selection_text().as_deref(), Some(want.as_str()));
 
     crate::commands::terminal::paste(&mut app, "z");
     assert_eq!(tab(&app).scroll, 0);
-    assert!(app.terminal.selection.is_none());
+    assert_eq!(tab(&app).selection_text(), None);
 }
 
-/// FR-18 QP1: at the scrollback cap the oldest lines drop out under the view, so a selection
-/// there is dropped instead of pointing at other text.
+/// FR-18 QP1: at the scrollback cap the oldest lines drop out under the view; a selection whose
+/// lines all dropped out is gone instead of covering other text.
 #[test]
 fn selection_is_dropped_when_its_lines_leave_the_scrollback() {
     let (d, mut app, _clip) = term_app();
@@ -729,50 +740,18 @@ fn selection_is_dropped_when_its_lines_leave_the_scrollback() {
     let (x, y) = (app.layout.terminal.x, app.layout.terminal.y + 1);
     app.handle_mouse(left(MouseEventKind::Down, x, y + 2));
     app.handle_mouse(left(MouseEventKind::Up, x + 4, y + 4));
-    assert!(app.terminal.selection.is_some());
+    assert!(tab(&app).selection_text().is_some());
     let flood: String = (0..600).map(|i| format!("flood {i}\n")).collect();
     emit(&app, &fifo, flood.as_bytes(), 0);
     let deadline = Instant::now() + WAIT;
-    while tab(&app).grid_now().scroll_offset < 400 {
-        assert!(Instant::now() < deadline, "the view never reached the cap");
+    while !tab(&app).grid_now().row_text(0).starts_with("flood") {
+        assert!(Instant::now() < deadline, "the old lines never dropped out");
         std::thread::sleep(Duration::from_millis(10));
     }
     crate::commands::terminal::refresh(&mut app);
     draw(&mut app, 80, 24);
-    assert!(app.terminal.selection.is_none());
-}
-
-/// COR-1: a mouse move over the grid between the output and the wake takes a snapshot of the
-/// slid screen at the top of a full scrollback; the selection is still dropped.
-#[test]
-fn selection_is_dropped_at_the_cap_even_when_a_hover_saw_the_slide_first() {
-    let (d, mut app, _clip) = term_app();
-    let fifo = scrolled_fifo_app(&mut app, d.path(), 400);
-    let (x, y) = (app.layout.terminal.x, app.layout.terminal.y + 1);
-    app.handle_mouse(left(MouseEventKind::Down, x, y + 2));
-    app.handle_mouse(left(MouseEventKind::Up, x + 4, y + 4));
-    assert!(app.terminal.selection.is_some());
-    let flood: String = (0..600).map(|i| format!("flood {i}\n")).collect();
-    emit(&app, &fifo, flood.as_bytes(), 0);
-    let deadline = Instant::now() + WAIT;
-    while tab(&app).grid_now().scroll_offset < 400 {
-        assert!(Instant::now() < deadline, "the view never reached the cap");
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    let held = tab(&app).grid.cells.clone();
-    while tab(&app).grid_now().cells == held {
-        assert!(Instant::now() < deadline, "the screen never slid");
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    app.handle_mouse(MouseEvent {
-        kind: MouseEventKind::Moved,
-        column: x + 1,
-        row: y + 1,
-        modifiers: KeyModifiers::NONE,
-    });
-    crate::commands::terminal::refresh(&mut app);
-    draw(&mut app, 80, 24);
-    assert!(app.terminal.selection.is_none());
+    assert_eq!(tab(&app).selection_text(), None);
+    assert_eq!(tab(&app).grid.selection, None);
 }
 
 // ---- tabs, exited state ----------------------------------------------------------------------
@@ -1319,10 +1298,45 @@ pub(crate) fn fake_tab(title: &str, status: TermStatus) -> TermTab {
     TermTab::fake(fake_grid(80, 9), title, status)
 }
 
+/// A real terminal in which `/bin/sh` printed `printf` (a printf format) and waits; returned
+/// once its screen shows `until`.
+pub(crate) fn printed_term(printf: &str, until: &str) -> vr_term::Terminal {
+    let opts = vr_term::SpawnOptions {
+        shell: PathBuf::from("/bin/sh"),
+        args: vec![
+            OsString::from("-c"),
+            OsString::from(format!("printf '{printf}'; exec sleep 600")),
+        ],
+        cwd: PathBuf::from("/"),
+        env: Vec::new(),
+        cols: 80,
+        rows: 9,
+        scrollback: 100,
+    };
+    let t = vr_term::Terminal::spawn(opts, std::sync::Arc::new(|| {})).expect("spawn /bin/sh");
+    let deadline = Instant::now() + WAIT;
+    while !(0..9).any(|r| t.snapshot().row_text(r).contains(until)) {
+        assert!(Instant::now() < deadline, "{until:?} never shown");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    t
+}
+
+/// [`fake_tab`] with a real emulator behind it showing the first two rows of [`fake_grid`],
+/// so a selection can be made on it.
+pub(crate) fn printed_tab(title: &str) -> TermTab {
+    let mut t = fake_tab(title, TermStatus::Running);
+    t.set_term(printed_term(
+        "$ ls --color\\ndocs  src  README.md  run.sh\\n",
+        "run.sh",
+    ));
+    t
+}
+
 #[test]
 fn mouse_selection_copies_and_a_click_focuses() {
     let (_d, mut app, clip) = term_app();
-    app.terminal.tabs.push(fake_tab("sh", TermStatus::Running));
+    app.terminal.tabs.push(printed_tab("sh"));
     app.terminal.visible = true;
     draw(&mut app, 80, 24);
     let area = app.layout.terminal;
@@ -1351,9 +1365,52 @@ fn mouse_selection_copies_and_a_click_focuses() {
         y + 1,
     ));
     assert_eq!(clip.contents().as_deref(), Some("ls --color\ndocs"));
+    assert_eq!(clip.primary().as_deref(), Some("ls --color\ndocs"));
     // A click in the editor area (right of the welcome buttons) gives it the keys back.
     app.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), 30, 3));
     assert_eq!(app.focus, Focus::Editor);
+}
+
+/// A second click on the same cell selects its word, a third its line, each copied on its
+/// release; a second click that comes too late, or on another cell, is a new single click.
+#[test]
+fn double_and_triple_click_select_a_word_and_a_line() {
+    let (_d, mut app, mut clip) = term_app();
+    app.terminal.tabs.push(printed_tab("sh"));
+    app.terminal.visible = true;
+    draw(&mut app, 80, 24);
+    let area = app.layout.terminal;
+    // `README.md` on grid row 1 (below the tab bar).
+    let (x, y) = (area.x + 13, area.y + 2);
+    let t0 = Instant::now();
+    let click = |app: &mut App, x: u16, ms: u64| {
+        let kinds: [fn(MouseButton) -> MouseEventKind; 2] =
+            [MouseEventKind::Down, MouseEventKind::Up];
+        for kind in kinds {
+            let ev = left(kind, x, y);
+            app.handle_mouse_at(ev, t0 + Duration::from_millis(ms));
+        }
+    };
+    click(&mut app, x, 0);
+    assert_eq!(clip.contents(), None, "one click copies nothing");
+    click(&mut app, x, 150);
+    assert_eq!(clip.contents().as_deref(), Some("README.md"));
+    click(&mut app, x, 300);
+    assert_eq!(
+        clip.contents().as_deref(),
+        Some("docs  src  README.md  run.sh")
+    );
+    // A fourth click starts over: a single click, nothing new copied.
+    clip.set("kept").unwrap();
+    click(&mut app, x, 450);
+    assert_eq!(clip.contents().as_deref(), Some("kept"));
+    // Too slow for a double click.
+    click(&mut app, x, 450 + 1000);
+    assert_eq!(clip.contents().as_deref(), Some("kept"));
+    // Another cell.
+    click(&mut app, x + 1, 450 + 1100);
+    assert_eq!(clip.contents().as_deref(), Some("kept"));
+    assert_eq!(tab(&app).selection_text(), None);
 }
 
 /// Four tabs titled as Ubuntu's bash sets them (`user@host: dir`), the last one active.
@@ -2077,17 +2134,20 @@ fn ctrl_shift_c(app: &mut App) {
 fn ctrl_shift_c_copies_the_selection_and_never_reaches_the_program() {
     let (_d, mut app, clip) = term_app();
     app.keyboard_enhanced = true;
-    app.terminal.tabs.push(fake_tab("sh", TermStatus::Running));
+    app.terminal.tabs.push(printed_tab("sh"));
     app.terminal.visible = true;
     app.focus = Focus::Terminal;
     draw(&mut app, 80, 24);
-    app.terminal.selection = Some(crate::commands::terminal::Selection {
-        anchor: (0, 2),
-        head: (1, 3),
-    });
+    let t = &mut app.terminal.tabs[0];
+    t.select_start(vr_term::SelectionKind::Simple, 0, 2);
+    t.select_to(1, 3);
     ctrl_shift_c(&mut app);
     assert_eq!(clip.contents().as_deref(), Some("ls --color\ndocs"));
-    assert!(app.terminal.selection.is_some(), "the selection stays");
+    assert_eq!(
+        tab(&app).selection_text().as_deref(),
+        Some("ls --color\ndocs"),
+        "the selection stays"
+    );
 }
 
 #[test]
@@ -2481,14 +2541,20 @@ fn keys_in_an_ssh_tab_never_reach_the_document_or_open_a_local_shell() {
 }
 
 /// D-SSH2-36: in the editor-area grid of an SSH tab (not full screen) a drag selects and copies,
-/// ctrl+shift+c copies the same text, the selection is drawn there only; a press in the panel
-/// takes the selection back to the panel's grid.
+/// ctrl+shift+c copies the same text, the selection is drawn there; a press in the panel makes
+/// the next drag the panel grid's, and each terminal keeps its own selection.
 #[test]
 fn a_drag_in_the_editor_area_grid_selects_and_copies() {
     let (_d, _, mut app, mut clip) = app_with_file("one\n");
     app.keyboard_enhanced = true;
-    app.terminal.tabs.push(fake_tab("sh", TermStatus::Running));
-    let id = open_ssh(&mut app, "web-prod", TermStatus::Running);
+    app.terminal.tabs.push(printed_tab("sh"));
+    term::open_editor_tab(
+        &mut app,
+        printed_tab("remote-title"),
+        CONN,
+        CONN_PLACE,
+        "web-prod",
+    );
     f11(&mut app);
     draw(&mut app, 80, 24);
     let area = app.layout.editor;
@@ -2515,9 +2581,7 @@ fn a_drag_in_the_editor_area_grid_selects_and_copies() {
         area.y + 1,
     ));
     assert_eq!(clip.contents().as_deref(), Some("ls --color\ndocs"));
-    let panel = app.terminal.tabs[0].id();
-    assert!(term::selection_for(&app, id, true).is_some());
-    assert!(term::selection_for(&app, panel, false).is_none());
+    assert_eq!(app.terminal.tabs[0].selection_text(), None);
     // The selection is drawn on the editor-area grid: a selected cell's background differs from
     // an unselected one's on the same grid.
     let t = draw(&mut app, 80, 24);
@@ -2534,18 +2598,32 @@ fn a_drag_in_the_editor_area_grid_selects_and_copies() {
     assert_eq!(clip.contents().as_deref(), Some("ls --color\ndocs"));
     assert_eq!(app.docs[0].buffer.text().to_string(), "one\n");
 
-    // A press in the panel's grid: the editor-area selection is gone.
+    // A press in the panel's grid: the drag that follows selects there.
     app.terminal.visible = true;
     draw(&mut app, 80, 24);
     let p = app.layout.terminal;
     app.handle_mouse(mouse(
         MouseEventKind::Down(MouseButton::Left),
-        p.x + 1,
+        p.x + 2,
         p.y + 1,
     ));
     assert_eq!(app.focus, Focus::Terminal);
-    assert!(term::selection_for(&app, id, true).is_none());
-    assert!(term::selection_for(&app, panel, false).is_some());
+    app.handle_mouse(mouse(
+        MouseEventKind::Drag(MouseButton::Left),
+        p.x + 3,
+        p.y + 1,
+    ));
+    app.handle_mouse(mouse(
+        MouseEventKind::Up(MouseButton::Left),
+        p.x + 3,
+        p.y + 1,
+    ));
+    assert_eq!(clip.contents().as_deref(), Some("ls"));
+    assert_eq!(app.terminal.tabs[0].selection_text().as_deref(), Some("ls"));
+    assert_eq!(
+        app.terminal.editor[0].selection_text().as_deref(),
+        Some("ls --color\ndocs")
+    );
 }
 
 /// SEC-S2-25: while an SSH tab is shown in the editor area, commands (also from the palette)
@@ -2896,115 +2974,136 @@ fn shifted(kind: fn(MouseButton) -> MouseEventKind, column: u16, row: u16) -> Mo
     }
 }
 
-/// AC-TM1 (user report: a drag never selected): output arriving while the button is held
-/// dropped the selection, and the rest of the drag selected nothing. The grid in view now
-/// holds still from the press to the release, the selection stays drawn on it through new
-/// output, and the release copies exactly what was shown (no trailing blanks). Afterwards the
-/// grid follows the program again.
+/// AC-TM1 (user report: a drag never selected, and could not select over a full-screen
+/// program): the selection lives in the emulator, so output arriving while the button is held
+/// moves it with its text, row for row, while the grid follows the program. The release copies
+/// the text from the press to the pointer to the clipboard and the primary selection; later
+/// output keeps it on its text. A click only gives the focus.
 #[test]
-fn a_drag_selection_holds_while_output_streams_and_copies_what_it_showed() {
+fn a_drag_selection_survives_streaming_output_and_copies_its_text() {
     let (d, mut app, mut clip) = term_app();
     let fifo = bottom_fifo_app(&mut app, d.path());
     let (x, y) = (app.layout.terminal.x, app.layout.terminal.y + 1);
-    app.handle_mouse(left(MouseEventKind::Down, x, y + 1));
-    let held = tab(&app).grid.clone();
-    output_turn(&mut app, &fifo, 3);
-    app.handle_mouse(left(MouseEventKind::Drag, x + 3, y + 2));
-    output_turn(&mut app, &fifo, 3);
-    app.handle_mouse(left(MouseEventKind::Drag, x + 1, y + 3));
-    let t = output_turn(&mut app, &fifo, 3);
-    assert!(
-        app.terminal.selection.is_some(),
-        "kept while the button is held"
-    );
-    assert!(
-        tab(&app).grid == held,
-        "the grid holds still while dragging"
-    );
-    let bg = |x: u16, y: u16| t.backend().buffer()[(x, y)].bg;
-    assert_ne!(
-        bg(x + 1, y + 2),
-        bg(x + 30, y + 5),
-        "the selection is drawn"
-    );
+    app.handle_mouse(left(MouseEventKind::Down, x, y + 2));
+    let anchor = tab(&app).grid.row_text(2);
+    let before = tab(&app).grid.clone();
+    output_turn(&mut app, &fifo, 1);
+    assert!(tab(&app).grid != before, "the grid follows while dragging");
+    app.handle_mouse(left(MouseEventKind::Drag, x + 3, y + 3));
+    output_turn(&mut app, &fifo, 1);
     app.handle_mouse(left(MouseEventKind::Up, x + 1, y + 3));
-    let want = term::selected_text(
-        &held,
-        term::Selection {
-            anchor: (1, 0),
-            head: (3, 1),
-        },
+    let g = tab(&app).grid.clone();
+    assert_eq!(
+        g.row_text(0),
+        anchor,
+        "two lines moved the press row up two"
     );
-    assert!(want.lines().count() == 3 && want.contains('\n'), "{want:?}");
+    let want = cells_text(&g, (0, 0), (3, 1));
+    assert_eq!(want.lines().count(), 4, "{want:?}");
     assert!(want.lines().all(|l| l == l.trim_end()), "{want:?}");
     assert_eq!(clip.contents().as_deref(), Some(want.as_str()));
+    assert_eq!(clip.primary().as_deref(), Some(want.as_str()));
+    let span = |start, end| Some(vr_term::SelectionSpan { start, end });
+    assert_eq!(g.selection, span((0, 0), (3, 1)));
 
-    // Released: the grid follows the program again (the output held back shows at once).
-    crate::commands::terminal::refresh(&mut app);
-    draw(&mut app, 80, 24);
-    assert!(tab(&app).grid != held, "follows again");
-    assert!(app.terminal.selection.is_none(), "the text moved under it");
+    // More output: the selection moves up with its text by exactly one row.
+    output_turn(&mut app, &fifo, 1);
+    assert_eq!(tab(&app).grid.selection, span((0, 0), (2, 1)));
+    assert_eq!(tab(&app).selection_text().as_deref(), Some(want.as_str()));
 
-    // A click still only focuses: nothing copied, nothing held.
+    // A click only gives the focus: nothing copied, the selection is gone.
     clip.set("kept").unwrap();
     app.handle_mouse(left(MouseEventKind::Down, x + 2, y + 2));
     app.handle_mouse(left(MouseEventKind::Up, x + 2, y + 2));
     assert_eq!(clip.contents().as_deref(), Some("kept"));
-    let before = tab(&app).grid.clone();
-    output_turn(&mut app, &fifo, 2);
-    assert!(tab(&app).grid != before, "a click holds nothing");
+    assert_eq!(tab(&app).selection_text(), None);
     term::shutdown(&mut app);
 }
 
-/// AC-TM1: in a program that took the mouse, shift+drag selects (the program gets nothing)
-/// and holds through the program's output as a plain drag does.
+/// D-UX4-3: in a program that took the mouse, shift+drag selects and copies while it streams
+/// (the program gets no report), and shift+double click selects a word.
 #[test]
 fn shift_drag_selects_in_a_mouse_program_while_it_streams() {
-    let (d, mut app, clip) = term_app();
+    let (d, mut app, mut clip) = term_app();
     let fifo = bottom_fifo_app(&mut app, d.path());
-    emit(&app, &fifo, b"\x1b[?1000h\x1b[?1006hready\n", 1);
+    emit(&app, &fifo, b"\x1b[?1000h\x1b[?1002h\x1b[?1006hready\n", 1);
     crate::commands::terminal::refresh(&mut app);
     draw(&mut app, 80, 24);
     assert!(tab(&app).grid.modes.mouse_reporting);
     let (x, y) = (app.layout.terminal.x, app.layout.terminal.y + 1);
-    app.handle_mouse(shifted(MouseEventKind::Down, x, y));
-    let held = tab(&app).grid.clone();
-    output_turn(&mut app, &fifo, 2);
-    app.handle_mouse(shifted(MouseEventKind::Drag, x + 4, y + 1));
-    output_turn(&mut app, &fifo, 2);
-    app.handle_mouse(shifted(MouseEventKind::Up, x + 4, y + 1));
-    let want = term::selected_text(
-        &held,
-        term::Selection {
-            anchor: (0, 0),
-            head: (1, 4),
-        },
-    );
-    assert!(!want.is_empty());
+    app.handle_mouse(shifted(MouseEventKind::Down, x, y + 2));
+    let anchor = tab(&app).grid.row_text(2);
+    output_turn(&mut app, &fifo, 1);
+    app.handle_mouse(shifted(MouseEventKind::Drag, x + 4, y + 3));
+    output_turn(&mut app, &fifo, 1);
+    app.handle_mouse(shifted(MouseEventKind::Up, x + 4, y + 3));
+    let g = tab(&app).grid.clone();
+    assert_eq!(g.row_text(0), anchor);
+    let want = cells_text(&g, (0, 0), (3, 4));
+    assert!(want.contains('\n'), "{want:?}");
     assert_eq!(clip.contents().as_deref(), Some(want.as_str()));
+
+    // A seq number on its own row is one word.
+    let word = g.row_text(1);
+    clip.set("kept").unwrap();
+    let t0 = Instant::now();
+    let kinds: [fn(MouseButton) -> MouseEventKind; 2] = [MouseEventKind::Down, MouseEventKind::Up];
+    for _ in 0..2 {
+        for kind in kinds {
+            app.handle_mouse_at(shifted(kind, x, y + 1), t0);
+        }
+    }
+    assert_eq!(clip.contents().as_deref(), Some(word.as_str()));
+    assert!(
+        !tab(&app).screen_text().contains("[<"),
+        "the program got no mouse report"
+    );
     term::shutdown(&mut app);
 }
 
-/// AC-TM1 failure case: a release vr-ide never saw (let go over another window) must not
-/// leave the grid held: the next motion without a button, or a press, ends the drag.
+/// D-UX4-3: without shift, a program that took the mouse gets the press, the drag and the
+/// release (shown here by the line discipline's echo); nothing is selected or copied.
 #[test]
-fn a_drag_whose_release_was_never_seen_lets_the_grid_follow_again() {
+fn a_plain_drag_in_a_mouse_program_goes_to_the_program() {
+    let (d, mut app, clip) = term_app();
+    let fifo = bottom_fifo_app(&mut app, d.path());
+    emit(&app, &fifo, b"\x1b[?1000h\x1b[?1002h\x1b[?1006hready\n", 1);
+    crate::commands::terminal::refresh(&mut app);
+    draw(&mut app, 80, 24);
+    let (x, y) = (app.layout.terminal.x, app.layout.terminal.y + 1);
+    app.handle_mouse(left(MouseEventKind::Down, x, y + 2));
+    app.handle_mouse(left(MouseEventKind::Drag, x + 3, y + 3));
+    app.handle_mouse(left(MouseEventKind::Up, x + 3, y + 3));
+    assert!(!app.terminal.selecting());
+    assert_eq!(tab(&app).selection_text(), None);
+    assert_eq!(clip.contents(), None);
+    wait_screen(&app, "the mouse reports", |s| {
+        s.contains("[<0;1;3M") && s.contains("[<32;4;4M") && s.contains("[<0;4;4m")
+    });
+    term::shutdown(&mut app);
+}
+
+/// AC-TM1 failure case: a release vr-ide never saw (let go over another window) leaves
+/// nothing held: the grid follows the program during the drag, and the next motion without a
+/// button ends the drag, so a stray release later copies nothing.
+#[test]
+fn a_drag_whose_release_was_never_seen_holds_nothing() {
     let (d, mut app, clip) = term_app();
     let fifo = bottom_fifo_app(&mut app, d.path());
     let (x, y) = (app.layout.terminal.x, app.layout.terminal.y + 1);
-    app.handle_mouse(left(MouseEventKind::Down, x, y));
-    app.handle_mouse(left(MouseEventKind::Drag, x + 3, y + 1));
-    let held = tab(&app).grid.clone();
+    app.handle_mouse(left(MouseEventKind::Down, x, y + 2));
+    app.handle_mouse(left(MouseEventKind::Drag, x + 3, y + 3));
+    let before = tab(&app).grid.clone();
     output_turn(&mut app, &fifo, 2);
-    assert!(tab(&app).grid == held, "held while dragging");
+    assert!(tab(&app).grid != before, "nothing held while dragging");
     app.handle_mouse(MouseEvent {
         kind: MouseEventKind::Moved,
         column: x + 5,
-        row: y + 2,
+        row: y + 4,
         modifiers: KeyModifiers::NONE,
     });
-    output_turn(&mut app, &fifo, 2);
-    assert!(tab(&app).grid != held, "no longer held");
+    assert!(!app.terminal.selecting());
+    app.handle_mouse(left(MouseEventKind::Up, x + 5, y + 4));
     assert_eq!(clip.contents(), None, "a lost release copies nothing");
     term::shutdown(&mut app);
 }

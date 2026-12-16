@@ -17,6 +17,6 @@ pub use input::{
 pub use link::{AttachOptions, Foreground, PtyControl, PtyLink, PtySignal};
 pub use terminal::{KILL_GRACE, MAX_PENDING_INPUT, Terminal};
 pub use types::{
-    Cell, CellFlags, Color, Cursor, CursorShape, Grid, HyperlinkRun, Modes, Notify, SpawnExtras,
-    SpawnOptions, TermError, TermStatus,
+    Cell, CellFlags, Color, Cursor, CursorShape, Grid, HyperlinkRun, Modes, Notify, SelectionKind,
+    SelectionSpan, SpawnExtras, SpawnOptions, TermError, TermStatus,
 };
