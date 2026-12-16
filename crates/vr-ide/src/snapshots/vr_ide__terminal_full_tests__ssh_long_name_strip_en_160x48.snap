@@ -1,12 +1,13 @@
 ---
 source: crates/vr-ide/src/terminal_full_tests.rs
+assertion_line: 449
 expression: t.backend()
 ---
-"▾ project-a                            │ main.rs x  >_ customer-portal… x  >_ customer-portal… (2) x                                                            "
-"    main.rs                            │deploy@app-01:/srv/project-a$ ls                                                                                        "
-"SSH                                  + │app  docker-compose.yml  logs                                                                                           "
-"▸ ● customer-portal-production         │deploy@app-01:/srv/project-a$                                                                                           "
-"                                       │                                                                                                                        "
+"WORKSPACES                           + │ main.rs x  >_ customer-portal… x  >_ customer-portal… (2) x                                                            "
+"▾ project-a                            │deploy@app-01:/srv/project-a$ ls                                                                                        "
+"    main.rs                            │app  docker-compose.yml  logs                                                                                           "
+"SSH                                  + │deploy@app-01:/srv/project-a$                                                                                           "
+"▸ ● customer-portal-production         │                                                                                                                        "
 "                                       │                                                                                                                        "
 "                                       │                                                                                                                        "
 "                                       │                                                                                                                        "

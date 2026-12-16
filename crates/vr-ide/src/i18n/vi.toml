@@ -296,6 +296,7 @@ w_skipped = "đã bỏ qua: {why}"
 
 [explorer]
 cannot_read = "cây thư mục: không đọc được {path}: {error}"
+menu_add_workspace = "Thêm không gian làm việc…"
 broken_link = "{path} là liên kết hỏng hoặc lặp vô hạn; không mở được"
 cannot_open_folder = "không mở được thư mục {path}: {error}"
 in_project = "trong thư mục dự án"

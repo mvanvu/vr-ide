@@ -145,11 +145,11 @@ pub struct Row {
     /// The place the row's path is on (plan ssh-ws §1): the same path in two sections is two
     /// rows of two places, never one.
     pub place: PlaceId,
-    /// A row of the SSH section that names no file (its header, add row, store error, a
-    /// connection that is not connected, a status line, a folder error): its `path` is a
-    /// NUL-marked name and file commands refuse it.
+    /// A section row that names no file (the WORKSPACES header and add row; the SSH header,
+    /// add row, store error, a connection that is not connected, a status line, a folder
+    /// error): its `path` is a NUL-marked name and file commands refuse it.
     pub header: bool,
-    /// The row's kind in the SSH section; also set on a connected connection's row, which
+    /// The row's kind in its section; also set on a connected connection's row, which
     /// is its start folder's root (`header` is false there).
     pub ssh: Option<SshRowKind>,
 }
@@ -887,11 +887,9 @@ impl Explorer {
         Ok(())
     }
 
-    /// Collapses `dir` (never the only root); folders below it are read again when shown.
+    /// Collapses `dir` (a root too, like a connection's row); folders below it are read again
+    /// when shown.
     pub fn collapse(&mut self, dir: &Path) {
-        if self.section.is_none() && !self.is_multi() && dir == self.root() {
-            return;
-        }
         self.list_errors.retain(|p, _| !p.starts_with(dir));
         self.expanded.retain(|p| !p.starts_with(dir));
         self.children.retain(|p, _| !p.starts_with(dir));
@@ -951,22 +949,25 @@ impl Explorer {
         self.rebuild();
     }
 
-    /// Flattens the expanded tree into rows, then the SSH section. The cursor stays on its
-    /// row (or near its old place when that row is gone); selected paths that are gone are
-    /// dropped.
+    /// Flattens the expanded tree into rows under the WORKSPACES header, then the SSH section.
+    /// The cursor stays on its row (or near its old place when that row is gone); selected
+    /// paths that are gone are dropped.
     pub fn rebuild(&mut self) {
         let keep = self.current().map(|r| (r.place, r.header, r.path.clone()));
-        let mut rows = self.own_rows();
+        let mut rows = Vec::new();
+        self.push_workspace_rows(&mut rows);
         self.push_ssh_rows(&mut rows);
         let old = self.cursor;
         self.rows = rows;
-        self.cursor = keep
-            .and_then(|(place, header, p)| {
-                self.rows
-                    .iter()
-                    .position(|r| r.place == place && r.header == header && r.path == p)
-            })
-            .unwrap_or(old.min(self.rows.len().saturating_sub(1)));
+        let kept = keep.and_then(|(place, header, p)| {
+            self.rows
+                .iter()
+                .position(|r| r.place == place && r.header == header && r.path == p)
+        });
+        self.cursor = kept.unwrap_or(old.min(self.rows.len().saturating_sub(1)));
+        if kept.is_none() {
+            self.leave_section_row();
+        }
         let sel = self.sel_place.unwrap_or(self.place);
         let shown: HashSet<&PathBuf> = self
             .rows
@@ -978,6 +979,43 @@ impl Explorer {
         if self.selected.is_empty() {
             self.sel_place = None;
         }
+    }
+
+    /// With a folder open, moves a cursor that sits on a section row (header or add row) to
+    /// the first folder row, the root of the open folder.
+    fn leave_section_row(&mut self) {
+        if self.roots.is_empty() || self.rows.get(self.cursor).is_none_or(|r| r.ssh.is_none()) {
+            return;
+        }
+        if let Some(i) = self.rows.iter().position(|r| r.ssh.is_none()) {
+            self.cursor = i;
+        }
+    }
+
+    /// The WORKSPACES section's rows, drawn with the SSH section (a window that has one): its
+    /// header, then the add row while there is no folder, else each workspace root with its
+    /// tree. Without the sections, the roots and their trees alone.
+    fn push_workspace_rows(&self, rows: &mut Vec<Row>) {
+        if self.ssh.is_some() {
+            let own = self.place;
+            rows.push(ssh_row(
+                "ws-header".into(),
+                0,
+                own,
+                String::new(),
+                SshRowKind::WorkspacesHeader,
+            ));
+            if self.roots.is_empty() {
+                rows.push(ssh_row(
+                    "ws-add".into(),
+                    1,
+                    own,
+                    String::new(),
+                    SshRowKind::WorkspacesAdd,
+                ));
+            }
+        }
+        rows.extend(self.own_rows());
     }
 
     /// The SSH section's rows: its header, then the add row, the store error or each saved
@@ -1497,6 +1535,7 @@ pub fn ensure_loaded(app: &mut App) {
     // The sections read their folders now too.
     sync_places(app);
     app.explorer.rebuild();
+    app.explorer.leave_section_row();
 }
 
 /// Reads a root's own folder and shows it expanded; a folder that cannot be read stays
@@ -1821,19 +1860,9 @@ impl Explorer {
         std::mem::take(&mut self.ssh_requests)
     }
 
-    /// Lines the panel draws above the rows: the no-folder hint and a blank line, when the sections are all
-    /// there is (spec S1-d).
-    pub fn hint_rows(&self) -> usize {
-        if self.roots.is_empty() && self.ssh.is_some() {
-            2
-        } else {
-            0
-        }
-    }
-
-    /// The row index drawn at screen line `y`; `None` on a hint line or above the panel.
+    /// The row index drawn at screen line `y`; `None` above the panel.
     pub fn row_at(&self, y: u16) -> Option<usize> {
-        let line = usize::from(y.checked_sub(self.area.y)?).checked_sub(self.hint_rows())?;
+        let line = usize::from(y.checked_sub(self.area.y)?);
         Some(self.drawn_top + line)
     }
 
@@ -1889,13 +1918,14 @@ fn reread_folder(app: &mut App, row: &Row) {
 /// The screen cell of the cursor row (where a menu opened with Enter hangs).
 fn cursor_cell(app: &App) -> (u16, u16) {
     let ex = &app.explorer;
-    let line = ex.cursor.saturating_sub(ex.drawn_top) + ex.hint_rows();
+    let line = ex.cursor.saturating_sub(ex.drawn_top);
     (ex.area.x + 2, ex.area.y + line as u16)
 }
 
-/// Enter on a row of the SSH section (USER-13: code picks the action from the state).
+/// Enter on a section row (USER-13: code picks the action from the state).
 fn ssh_enter(app: &mut App, row: &Row, kind: &SshRowKind) {
     match kind {
+        SshRowKind::WorkspacesHeader | SshRowKind::WorkspacesAdd => app.add_workspace_action(),
         SshRowKind::Header | SshRowKind::AddRow => ssh_add(app),
         SshRowKind::StoreError => store_details(app),
         SshRowKind::Connection(id) => {
@@ -1912,7 +1942,7 @@ fn ssh_enter(app: &mut App, row: &Row, kind: &SshRowKind) {
     }
 }
 
-/// A left click at `column` on a row of the SSH section.
+/// A left click at `column` on a section row.
 fn ssh_click(app: &mut App, row: &Row, kind: &SshRowKind, column: u16) {
     use super::explorer_ssh as es;
     let area = app.explorer.area;
@@ -1920,6 +1950,7 @@ fn ssh_click(app: &mut App, row: &Row, kind: &SshRowKind, column: u16) {
     let room = usize::from(area.width.saturating_sub(1));
     let lang = app.lang();
     match kind {
+        SshRowKind::WorkspacesHeader | SshRowKind::WorkspacesAdd => app.add_workspace_action(),
         SshRowKind::Header | SshRowKind::AddRow => ssh_add(app),
         SshRowKind::StoreError => store_details(app),
         SshRowKind::FolderError => reread_folder(app, row),
@@ -2000,14 +2031,7 @@ pub fn handle_builtin_key(app: &mut App, key: &KeyEvent) -> bool {
             let Some(row) = app.explorer.current().cloned() else {
                 return true;
             };
-            let multi = match app.explorer.section(row.place) {
-                Some(s) => s.tree.is_multi(),
-                None => app.explorer.is_multi(),
-            };
-            if (row.depth > 0 || multi || row.ssh.is_some())
-                && row.expandable()
-                && app.explorer.is_expanded(&row)
-            {
+            if row.expandable() && app.explorer.is_expanded(&row) {
                 collapse_row(app, &row);
             } else if let Some(parent) = row.path.parent().filter(|_| !row.header)
                 && let Some(i) = app

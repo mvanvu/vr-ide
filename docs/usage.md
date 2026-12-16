@@ -23,7 +23,7 @@ With no file open you see your project, the keys to start with, your recent work
 
 `vr-ide --session` with no saved session starts with no folder.
 
-- Click `+ Add workspace` to pick a folder.
+- Click `+ Add workspace` (welcome screen or explorer) to pick a folder.
 - Terminals start in your home folder.
 - Search, replace, New File and New Folder ask you to add a folder first (`+ Add workspace` on the welcome screen).
 
@@ -44,6 +44,8 @@ With no file open you see your project, the keys to start with, your recent work
 
 - `vr-ide dir1 dir2 …` opens each folder as a root of one workspace.
 - `vr-ide team.vr-workspace` opens the folders listed in that file.
+- The explorer's **WORKSPACES** section shows each folder with its tree. Click a folder to fold or unfold it.
+- Click `+` on the WORKSPACES line to add a folder.
 - A missing folder is marked `(missing)`.
 - Copy and paste work across folders. Moving between them is refused.
 - Right-click a folder at the top of the tree: **Add Folder to Workspace…** picks one more folder;

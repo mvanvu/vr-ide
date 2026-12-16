@@ -1,0 +1,11 @@
+---
+source: crates/vr-ide/src/workspaces_section_tests.rs
+assertion_line: 159
+expression: "lines.join(\"\\n\").trim_end()"
+---
+KHÔNG GIAN LÀM … +
+▾ shop
+  ▸ src
+    README.md
+SSH              +
+▸ ○ web-prod

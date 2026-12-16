@@ -1,8 +1,9 @@
 ---
 source: crates/vr-ide/src/explorer_tests.rs
+assertion_line: 3743
 expression: "rows[..rows.len() - 1].join(\"\\n\")"
 ---
- No folder open                        
-                                       
+WORKSPACES                           + 
+  + Add workspace                      
 SSH                                  + 
   + Add connection

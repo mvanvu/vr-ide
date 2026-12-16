@@ -162,11 +162,13 @@ fn explorer_shows_one_expandable_node_per_root() {
     app.explorer.cursor = i;
     key(&mut app, KeyCode::Left);
     assert_eq!(app.explorer.current().unwrap().path, roots[1]);
-    // One root: the root row stays open (as before W-2).
+    // One root collapses and expands the same way.
     let (_d1, one) = folders(&[("solo", &[("a.txt", "")])]);
     let mut app = explorer_app(&one);
     key(&mut app, KeyCode::Home);
     key(&mut app, KeyCode::Left);
+    assert_eq!(tree(&app), ["solo"]);
+    key(&mut app, KeyCode::Right);
     assert_eq!(tree(&app), ["solo", "  a.txt"]);
 }
 

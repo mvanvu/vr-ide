@@ -1,6 +1,6 @@
 //! Explorer panel: the project tree with folders expanded in place (AC-1). Each workspace
-//! root is a top-level row (W-2; a missing one is marked); a column on the right separates
-//! the panel from the editor.
+//! root is a top-level row (W-2; a missing one is marked), under the WORKSPACES header when
+//! the sections are drawn; a column on the right separates the panel from the editor.
 
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
@@ -26,7 +26,7 @@ const MISSING_MARK: &str = " (missing)";
 /// before the separator.
 const BADGE_CELLS: usize = 3;
 
-/// The column of the SSH header's + button: two cells left of the separator, so a space keeps
+/// The column of a section header's + button: two cells left of the separator, so a space keeps
 /// it off the border; `None` when the panel is too narrow to hold the title and the button.
 pub(crate) fn close_x(area: Rect) -> Option<u16> {
     (area.width >= 8).then(|| area.x + area.width - 3)
@@ -42,8 +42,7 @@ pub fn render(buf: &mut Buffer, area: Rect, app: &mut App, theme: &Theme) {
     let reading = app.t("rexplorer.reading");
     let lang = app.lang();
     let ex = &mut app.explorer;
-    let hint = ex.hint_rows();
-    let height = usize::from(area.height).saturating_sub(hint).max(1);
+    let height = usize::from(area.height).max(1);
     // Keep the cursor visible, unless the wheel moved the view away from it.
     if ex.follow_cursor {
         if ex.cursor < ex.top {
@@ -67,15 +66,6 @@ pub fn render(buf: &mut Buffer, area: Rect, app: &mut App, theme: &Theme) {
         );
         return;
     }
-    if hint > 0 {
-        buf.set_stringn(
-            area.x + 1,
-            area.y,
-            app.t("welcome.no_folder"),
-            usize::from(inner.saturating_sub(1)),
-            theme.dim,
-        );
-    }
     // Git decorations of the drawn rows, read before the explorer is borrowed for drawing.
     let marks: Vec<Option<RowGit>> = {
         let ex = &app.explorer;
@@ -96,7 +86,7 @@ pub fn render(buf: &mut Buffer, area: Rect, app: &mut App, theme: &Theme) {
         .enumerate()
         .zip(marks)
     {
-        let y = area.y + (hint + row_y) as u16;
+        let y = area.y + row_y as u16;
         let mut style = if ex.cursor == i && focused {
             theme.list_selected
         } else if ex.cursor == i || ex.is_selected(row) {
@@ -255,11 +245,19 @@ fn forms_line(buf: &mut Buffer, p: &Paint, forms: &[Vec<es::Piece>], style: Styl
     }
 }
 
-/// One row of the SSH section (UI spec S1).
+/// One section row: the WORKSPACES header and add row, the SSH section's rows (UI spec S1).
 fn ssh_line(buf: &mut Buffer, p: &Paint, ex: &Explorer, row: &Row, kind: &SshRowKind) {
     let theme = p.theme;
     let inner = usize::from(p.area.width - 1);
     match kind {
+        SshRowKind::WorkspacesHeader => {
+            let name = crate::i18n::t(p.lang, "welcome.section_workspaces");
+            section_header(buf, p, name, !ex.is_remote());
+        }
+        SshRowKind::WorkspacesAdd => {
+            let text = format!("  {}", crate::i18n::t(p.lang, "welcome.add_workspace"));
+            buf.set_stringn(p.area.x, p.y, fit(&text, inner), inner, p.tone(theme.dim));
+        }
         SshRowKind::Header => {
             let refused = ex.ssh.as_ref().is_some_and(|v| v.store_refused.is_some());
             let name = crate::i18n::t(p.lang, "ssh_conn.section");

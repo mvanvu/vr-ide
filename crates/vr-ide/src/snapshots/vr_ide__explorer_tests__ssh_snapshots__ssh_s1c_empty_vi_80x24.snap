@@ -1,13 +1,14 @@
 ---
 source: crates/vr-ide/src/explorer_tests.rs
+assertion_line: 3617
 expression: term.backend()
 ---
-"▾ w                │ a.rs x                                                     "
-"  ▸ src            │  1 src/a.rs                                                "
+"KHÔNG GIAN LÀM … + │ a.rs x                                                     "
+"▾ w                │  1 src/a.rs                                                "
+"  ▸ src            │                                                            "
 "    local-only.txt │                                                            "
 "SSH              + │                                                            "
 "  + Thêm kết nối   │                                                            "
-"                   │                                                            "
 "                   │                                                            "
 "                   │                                                            "
 "                   │                                                            "
