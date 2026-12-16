@@ -59,6 +59,8 @@ mod empty_workspace_tests;
 #[cfg(test)]
 mod exec_tests;
 #[cfg(test)]
+mod explorer_git_tests;
+#[cfg(test)]
 mod explorer_menu_tests;
 #[cfg(test)]
 mod explorer_tests;

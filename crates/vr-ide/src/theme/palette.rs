@@ -149,6 +149,12 @@ pub(super) fn build(depth: ColorDepth) -> Theme {
         git_modified: Style::default().fg(accent),
         git_deleted: Style::default().fg(error),
         git_blame: Style::default().fg(dim).add_modifier(Modifier::ITALIC),
+        git_name_ok: Style::default().fg(fit_floors(depth, OK, &[(bg, 4.5), (selection, 3.0)])),
+        git_name_error: Style::default().fg(fit_floors(
+            depth,
+            ERROR,
+            &[(bg, 4.5), (selection, 3.0)],
+        )),
         explorer_kinds: super::explorer::quiet(Style::default().fg(fg), dim),
         terminal_fg: tfg,
         terminal_bg: tbg,

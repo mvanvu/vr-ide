@@ -178,8 +178,9 @@ const MARKED: &[(&str, &str, usize)] = &[
     ("git.rs", "guarded", 9),
     ("git.rs", "local-state", 2),
     // S13a: marks, branch and forget asked of the place's own git (SEC-S2); S13b: the folder
-    // that git shows for an SSH place; S13c: the folders of a place's own git.
-    ("git.rs", "own-place", 6),
+    // that git shows for an SSH place; S13c: the folders of a place's own git; X1: an
+    // explorer row's git status from its place's own git.
+    ("git.rs", "own-place", 7),
     // L1 (D-WS2-4): a clicked path is checked on this disk only for a pane whose program runs
     // here (a server session returns before), and `/proc` gives the foreground program's
     // folder and this machine's name.
