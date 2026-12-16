@@ -153,6 +153,32 @@ fn a_root_never_merges_with_its_only_folder_and_files_never_join_a_chain() {
     assert_eq!(names(&app), ["one", "  only/deep", "    file.txt"]);
 }
 
+/// Two folders that each hold only a link to the other: a chain that followed links would
+/// read them back and forth up to its limit and show one row of dozens of segments.
+#[cfg(unix)]
+#[test]
+fn a_symlinked_folder_never_joins_a_chain() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap().join("one");
+    fs::create_dir_all(root.join("a")).unwrap();
+    fs::create_dir_all(root.join("b")).unwrap();
+    std::os::unix::fs::symlink(root.join("b"), root.join("a/x")).unwrap();
+    std::os::unix::fs::symlink(root.join("a"), root.join("b/y")).unwrap();
+    let (mut app, _) = test_app(&root);
+    app.explorer.visible = true;
+    explorer::ensure_loaded(&mut app);
+    app.focus = Focus::Explorer;
+    cursor_on(&mut app, &root.join("a"));
+    app.handle_key(key(KeyCode::Right));
+    // The link is a row of its own, closed; nothing below it was read.
+    assert_eq!(names(&app), ["one", "  a", "    x", "  b"]);
+    assert!(!app.explorer.expanded.contains(&root.join("a/x")));
+    // Opened by hand it shows the linked folder's entry, again closed.
+    cursor_on(&mut app, &root.join("a/x"));
+    app.handle_key(key(KeyCode::Right));
+    assert_eq!(names(&app), ["one", "  a", "    x", "      y", "  b"]);
+}
+
 #[test]
 fn closing_a_compact_row_keeps_the_chain_and_reopens_it() {
     let (_d, root, mut app) = shop();

@@ -531,6 +531,9 @@ pub struct Explorer {
     /// The active file the explorer last revealed by itself (setting `explorer_auto_reveal`):
     /// it is revealed again only when another file becomes active or the panel is shown again.
     pub revealed: Option<At>,
+    /// The folder of the [`Explorer::revealed`] file's tree whose late listing the reveal waits
+    /// for: once its answer is in, the reveal carries on from there; closed meanwhile, it stops.
+    pub reveal_wait: Option<PathBuf>,
 }
 
 impl Explorer {
@@ -586,6 +589,7 @@ impl Explorer {
             list_errors: HashMap::new(),
             compact: true,
             revealed: None,
+            reveal_wait: None,
         }
     }
 
@@ -942,20 +946,15 @@ impl Explorer {
     /// With compact folders, opens the chain of folders below the just opened `dir` that each
     /// hold only the next folder, so the compact row shows the last one's content at once. A
     /// root's only child starts a chain of its own and stays closed (a root never merges).
+    /// A linked folder never joins a chain: it is a row of its own, read when opened.
     fn read_chain(&mut self, dir: &Path) {
         if !self.compact || self.is_root(dir) {
             return;
         }
-        let remote = self.is_remote();
         let mut cur = dir.to_path_buf();
         for _ in 0..MAX_CHAIN {
             let next = match self.children.get(&cur).map(Vec::as_slice) {
-                Some([only])
-                    if only.kind.is_expandable()
-                        && !(remote && matches!(only.kind, NodeKind::Symlink(_))) =>
-                {
-                    only.path.clone()
-                }
+                Some([only]) if only.kind == NodeKind::Dir => only.path.clone(),
                 _ => return,
             };
             match self.list(&next) {
@@ -1339,11 +1338,11 @@ impl Explorer {
 
     /// With compact folders, makes the folder row `row` stand for the chain of open folders
     /// below it that each hold only the next folder: its path becomes the chain's last folder.
+    /// Linked folders are left out, so links that lead back to each other never repeat.
     fn compact_chain(&self, row: &mut Row) {
         if !self.compact {
             return;
         }
-        let remote = self.is_remote();
         for _ in 0..MAX_CHAIN {
             if !self.expanded.contains(&row.path) {
                 return;
@@ -1351,8 +1350,7 @@ impl Explorer {
             let Some([only]) = self.children.get(&row.path).map(Vec::as_slice) else {
                 return;
             };
-            let link = remote && matches!(only.kind, NodeKind::Symlink(_));
-            if !only.kind.is_expandable() || link {
+            if only.kind != NodeKind::Dir {
                 return;
             }
             row.compact.get_or_insert_with(|| row.path.clone());
@@ -4249,7 +4247,9 @@ const REVEAL_EXCLUDE: [&str; 2] = ["node_modules", "bower_components"];
 /// Reveals and selects the active file in the tree when it changed (setting
 /// `explorer_auto_reveal`, VS Code's `explorer.autoReveal`), and again each time the panel is
 /// shown. The keys stay where they are. Runs every loop turn: it does nothing while the same
-/// file stays active, so a folder the user closes stays closed.
+/// file stays active, so a folder the user closes stays closed. A folder whose listing is late
+/// is waited for: once its answer is in, the reveal carries on (nothing is read meanwhile);
+/// closed by the user meanwhile, it stays closed.
 pub fn auto_reveal(app: &mut App) {
     if !app.settings.explorer_auto_reveal {
         return;
@@ -4264,9 +4264,23 @@ pub fn auto_reveal(app: &mut App) {
     let place = super::file::doc_place(app, app.active);
     let at = At::new(place, path.clone());
     if app.explorer.revealed.as_ref() == Some(&at) {
-        return;
+        let Some(dir) = app.explorer.reveal_wait.clone() else {
+            return;
+        };
+        let (open, waiting) = tree_of(app, place).map_or((false, false), |t| {
+            (t.expanded.contains(&dir), t.is_pending(&dir))
+        });
+        if open && waiting {
+            return;
+        }
+        app.explorer.reveal_wait = None;
+        if !open {
+            return;
+        }
+    } else {
+        app.explorer.revealed = Some(at);
+        app.explorer.reveal_wait = None;
     }
-    app.explorer.revealed = Some(at);
     let live = place == app.explorer.place
         || (app.explorer.section(place).is_some_and(|s| s.live) && app.places.fs(place).is_some());
     if !live
@@ -4277,16 +4291,17 @@ pub fn auto_reveal(app: &mut App) {
     {
         return;
     }
-    reveal_quiet(app, place, &path);
+    app.explorer.reveal_wait = reveal_quiet(app, place, &path);
 }
 
 /// [`reveal_at`] without notices, for the automatic reveal: it stops at a folder that cannot
 /// be read, a path the tree does not list (hidden, filtered), a gitignored folder or a folder
-/// of [`REVEAL_EXCLUDE`], and never opens one of those.
-fn reveal_quiet(app: &mut App, place: PlaceId, path: &Path) {
+/// of [`REVEAL_EXCLUDE`], and never opens one of those. Returns the folder whose listing is
+/// still on its way when the path is not listed yet ([`auto_reveal`] waits for its answer).
+fn reveal_quiet(app: &mut App, place: PlaceId, path: &Path) -> Option<PathBuf> {
     let root = root_for(app, place, path);
     if !path.starts_with(&root) || path == root {
-        return;
+        return None;
     }
     let mut steps: Vec<PathBuf> = path
         .ancestors()
@@ -4296,9 +4311,7 @@ fn reveal_quiet(app: &mut App, place: PlaceId, path: &Path) {
     steps.reverse();
     attach(app);
     for step in steps {
-        let Some(parent) = step.parent() else {
-            return;
-        };
+        let parent = step.parent()?;
         let open = |app: &App| tree_of(app, place).is_some_and(|t| t.expanded.contains(parent));
         if !open(app) {
             if let Some(tree) = tree_of_mut(app, place) {
@@ -4306,24 +4319,25 @@ fn reveal_quiet(app: &mut App, place: PlaceId, path: &Path) {
             }
             app.explorer.rebuild();
             if !open(app) {
-                return;
+                return None;
             }
         }
-        let node = tree_of(app, place)
-            .and_then(|t| t.children.get(parent))
-            .and_then(|nodes| nodes.iter().find(|n| n.path == step));
+        let tree = tree_of(app, place)?;
+        let node =
+            (tree.children.get(parent)).and_then(|nodes| nodes.iter().find(|n| n.path == step));
         let Some(node) = node else {
-            return;
+            return tree.is_pending(parent).then(|| parent.to_path_buf());
         };
         let excluded = step
             .file_name()
             .is_some_and(|n| REVEAL_EXCLUDE.iter().any(|x| n == *x));
         if step != path && (node.ignored || excluded) {
-            return;
+            return None;
         }
     }
     select_path(app, place, path);
     app.dirty = true;
+    None
 }
 
 /// Turns compact folders on or off in every tree (setting `explorer_compact_folders`); the
