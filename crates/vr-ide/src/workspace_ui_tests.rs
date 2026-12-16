@@ -934,8 +934,12 @@ fn a_root_with_a_non_utf8_name_is_refused_for_files_and_lists() {
 fn add_folder_checks_run_off_the_ui_thread() {
     let (d, roots) = folders(&[("api", &[]), ("web", &[])]);
     let mut app = ws_app(&roots[..1]);
+    // The gate holds the worker until released, so the check outlasts the zero wait on every run.
+    let (hold, first_gate) = std::sync::mpsc::channel();
+    app.ws_check_gate = Some(first_gate);
     app.ws_job_wait = Duration::ZERO;
     assert!(app.add_root_checked(&roots[1]).is_none(), "answered later");
+    hold.send(()).unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
     while app.workspace.len() < 2 {
         assert!(Instant::now() < deadline, "{}", notices(&app));

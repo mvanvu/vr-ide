@@ -647,10 +647,19 @@ fn picker_add_refusal(wait: Duration) -> Vec<(crate::app::NoticeLevel, String)> 
     use crate::folder_picker::{PickFor, PickOutcome};
     let (d, mut app) = ws_app();
     app.ws_job_wait = wait;
+    // A zero wait is held open by the gate so the answer cannot beat it.
+    let hold = wait.is_zero().then(|| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        app.ws_check_gate = Some(rx);
+        tx
+    });
     app.open_folder_picker("Add Folder", PickFor::AddWorkspace);
     app.answer_folder_picker(PickOutcome::Picked(d.path().join("main")));
     if wait.is_zero() {
         assert!(app.ws_job.is_some(), "the late path did not run");
+    }
+    if let Some(h) = hold {
+        h.send(()).unwrap();
     }
     let end = Instant::now() + Duration::from_secs(10);
     while app.ws_job.is_some() {
