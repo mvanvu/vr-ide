@@ -109,6 +109,8 @@ pub const COMMANDS: &[(&str, Where)] = &[
     ("terminal.shrink", Any),
     ("terminal.toggle_position", Any),
     ("terminal.full_screen", Any),
+    ("terminal.scroll_to_prev_command", Any),
+    ("terminal.scroll_to_next_command", Any),
 ];
 
 /// Every slash command name (without the slash).

@@ -1,5 +1,6 @@
 ---
 source: crates/vr-ide/src/terminal_tests.rs
+assertion_line: 1570
 expression: t.backend()
 ---
 " /home/user/DEV/shop                    "
@@ -7,10 +8,10 @@ expression: t.backend()
 " vr-ide v0.0.0-test                     "
 " /home/user/DEV/shop                    "
 "                                        "
-" Tip  ctrl+f  Find in file or project   "
+"                                        "
 "────────────────────────────────────────"
 " >_ sh x  >_ htop [3] x  +  ctrl+` hide "
 "$ ls --color                            "
 "docs  src  README.md  run.sh            "
-" exited 3 · Enter restart · ctrl+w close"
+" *  exited 3 · Enter · ctrl+w           "
 " TERM  …ted 3] 2/2 · 80×9 · ctrl+` hide "

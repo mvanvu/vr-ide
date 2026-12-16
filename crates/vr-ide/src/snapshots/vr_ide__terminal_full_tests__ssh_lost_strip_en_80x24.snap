@@ -1,5 +1,6 @@
 ---
 source: crates/vr-ide/src/terminal_full_tests.rs
+assertion_line: 449
 expression: t.backend()
 ---
 "▾ project-a        │ main.rs x  >_ web-prod [connection lost] x                 "
@@ -24,5 +25,5 @@ expression: t.backend()
 "                   │                                                            "
 "                   │                                                            "
 "                   │                                                            "
-"                   │ connection lost · Enter restart · ctrl+w close             "
+"                   │ *  connection lost · Enter restart · ctrl+w close          "
 " TERM  web-prod [ended: connection lost]                            1/1 · 60×22 "

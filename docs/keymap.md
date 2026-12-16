@@ -1,3 +1,5 @@
+| `terminal.scroll_to_prev_command` | Terminal: Scroll to Previous Command | `ctrl+up` in a focused terminal only (bash and zsh mark each command) |
+| `terminal.scroll_to_next_command` | Terminal: Scroll to Next Command | `ctrl+down` in a focused terminal only |
 # Keymap
 
 Each command has one key. No default uses `alt`. Most defaults are `ctrl` plus a letter, or an F key.

@@ -40,6 +40,15 @@ const WARNING: u32 = 0xd9aa5a;
 const ERROR: u32 = 0xe07a7b;
 const MATCHED: u32 = 0xecc87a;
 const TERM: u32 = 0x9aa1ab;
+/// Terminal command marks, VS Code's dark `terminalCommandDecoration.successBackground` and
+/// `.errorBackground` (terminalColorRegistry.ts).
+const MARK_SUCCESS: u32 = 0x1b81a8;
+const MARK_ERROR: u32 = 0xf14c4c;
+/// VS Code's dark `terminalCommandDecoration.defaultBackground` `#ffffff40`: white at this alpha
+/// over the terminal background.
+const MARK_DEFAULT_ALPHA: u8 = 0x40;
+/// Non-text contrast floor of the marks (WCAG 1.4.11).
+const MARK_FLOOR: f64 = 3.0;
 
 /// Terminal colours with clear accents (the VS Code Dark+ terminal values): black, red, green,
 /// yellow, blue, magenta, cyan, white, then the bright eight. `ansi::palette` moves only the
@@ -66,6 +75,25 @@ fn syntax_colour(c: Capture) -> (u32, Modifier) {
         Capture::Escape => (0xd9a066, Modifier::BOLD),
         Capture::Other => (TEXT, none),
     }
+}
+
+/// `over` drawn at `alpha` (0-255) over `under`.
+fn blend(over: u32, alpha: u8, under: u32) -> u32 {
+    let a = u32::from(alpha);
+    [16, 8, 0].iter().fold(0, |out, shift| {
+        let (o, u) = (over >> shift & 0xff, under >> shift & 0xff);
+        out | ((o * a + u * (255 - a) + 127) / 255) << shift
+    })
+}
+
+/// The default mark: white at VS Code's alpha over `bg`, the alpha raised until the mark keeps
+/// [`MARK_FLOOR`] on `bg`.
+fn mark_default(bg: u32) -> u32 {
+    let rgb = |c: u32| ((c >> 16) as u8, (c >> 8) as u8, c as u8);
+    (MARK_DEFAULT_ALPHA..=u8::MAX)
+        .map(|a| blend(0xffffff, a, bg))
+        .find(|&c| super::contrast(rgb(c), rgb(bg)) >= MARK_FLOOR)
+        .unwrap_or(0xffffff)
 }
 
 pub(super) fn build(depth: ColorDepth) -> Theme {
@@ -162,6 +190,9 @@ pub(super) fn build(depth: ColorDepth) -> Theme {
         note: Style::default().fg(fit(NOTE, &base, 4.5)),
         diff_added_bg: surface(DIFF_ADDED),
         diff_removed_bg: surface(DIFF_REMOVED),
+        term_mark_default: fit(mark_default(BG.0), &[tbg], MARK_FLOOR),
+        term_mark_success: fit(MARK_SUCCESS, &[tbg], MARK_FLOOR),
+        term_mark_error: fit(MARK_ERROR, &[tbg], MARK_FLOOR),
         ansi: Some(super::ansi::palette(depth, tfg, tbg, &ANSI)),
     }
 }

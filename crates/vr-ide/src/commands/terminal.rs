@@ -18,8 +18,9 @@ use ratatui::layout::Rect;
 use vr_config::{Context, KeyChord, TerminalPosition};
 use vr_core::place::{At, LocalPath, PlaceId};
 use vr_term::{
-    CursorShape, Grid, KeyCode as T, Modifiers, MouseButton, MouseKind, SelectionKind, SpawnExtras,
-    SpawnOptions, TermError, TermStatus, Terminal, encode_key, encode_mouse, encode_paste,
+    CommandMark, CursorShape, Grid, KeyCode as T, Modifiers, MouseButton, MouseKind, SelectionKind,
+    SpawnExtras, SpawnOptions, TermError, TermStatus, Terminal, encode_key, encode_mouse,
+    encode_paste,
 };
 
 pub(crate) mod remote;
@@ -90,6 +91,16 @@ pub const COMMANDS: &[CommandSpec] = &[
         run: toggle_full,
     },
     CommandSpec {
+        name: "terminal.scroll_to_prev_command",
+        title: "Terminal: Scroll to Previous Command",
+        run: scroll_to_prev_command,
+    },
+    CommandSpec {
+        name: "terminal.scroll_to_next_command",
+        title: "Terminal: Scroll to Next Command",
+        run: scroll_to_next_command,
+    },
+    CommandSpec {
         name: "focus.editor",
         title: "Focus Editor",
         run: focus_editor,
@@ -148,6 +159,13 @@ pub struct TermTab {
     folder: Option<String>,
     /// Set on an agent tab (`terminal.agent`): the first word of the command, the tab's title.
     agent: Option<String>,
+    /// The shell started through the shell integration scripts: its commands are marked in a
+    /// one-column gutter left of the grid.
+    marks: bool,
+    /// The commands whose prompt starts on the view, from the last snapshot.
+    pub commands: Vec<CommandMark>,
+    /// The view row of the command mark under the mouse pointer (its hover shows).
+    pub mark_hover: Option<usize>,
     /// How many times the shell's folder was looked up (tests: no lookup without new output).
     #[cfg(test)]
     pub folder_reads: usize,
@@ -181,6 +199,9 @@ impl TermTab {
             custom: None,
             folder: None,
             agent: None,
+            marks: false,
+            commands: Vec::new(),
+            mark_hover: None,
             #[cfg(test)]
             folder_reads: 0,
         }
@@ -199,6 +220,7 @@ impl TermTab {
 
     /// A panel tab for a started program.
     fn started(term: Terminal, shell: PathBuf, output: Arc<AtomicBool>) -> TermTab {
+        let marks = term.shell_integration();
         TermTab {
             term: Some(term),
             shell,
@@ -217,6 +239,9 @@ impl TermTab {
             custom: None,
             folder: None,
             agent: None,
+            marks,
+            commands: Vec::new(),
+            mark_hover: None,
             #[cfg(test)]
             folder_reads: 0,
         }
@@ -341,7 +366,11 @@ impl TermTab {
     /// Takes a fresh snapshot into [`TermTab::grid`]; this also re-arms the terminal's `Notify`.
     pub fn refresh(&mut self) {
         if let Some(t) = &self.term {
-            let fresh = self.set_grid(t.snapshot());
+            let (grid, commands) = t.snapshot_marked();
+            let fresh = self.set_grid(grid);
+            if self.marks {
+                self.commands = commands;
+            }
             self.scroll = self.grid.scroll_offset;
             self.note_output();
             // A shell changes folder only by running something, which shows on its screen
@@ -462,6 +491,27 @@ impl TermTab {
                 .saturating_add_signed(lines)
                 .min(self.grid.scrollback_len),
         };
+    }
+
+    /// Scrolls to the command before (`up`) or after the one in view, as VS Code's "Scroll to
+    /// Previous / Next Command" does ([`Terminal::scroll_to_command`]).
+    pub fn scroll_to_command(&mut self, up: bool) {
+        if let Some(t) = &self.term {
+            t.scroll_to_command(up);
+            self.refresh();
+        }
+    }
+
+    /// Columns left of the grid for the command marks: one when the shell marks its commands.
+    pub fn gutter(&self) -> u16 {
+        u16::from(self.marks)
+    }
+
+    /// Shows `commands` in the gutter as if the shell had marked them (rendering tests).
+    #[cfg(test)]
+    pub fn show_commands(&mut self, commands: Vec<CommandMark>) {
+        self.marks = true;
+        self.commands = commands;
     }
 
     /// Back to the bottom: the view follows the output again.
@@ -719,6 +769,14 @@ impl TerminalPanel {
     /// and wherever the view changes under the drag.
     pub fn end_drag(&mut self) {
         self.selecting = false;
+    }
+
+    /// Hides every command-mark hover; the mouse event being routed shows it again while the
+    /// pointer stays on a mark.
+    pub fn clear_mark_hover(&mut self) {
+        for tab in self.tabs.iter_mut().chain(self.editor.iter_mut()) {
+            tab.mark_hover = None;
+        }
     }
 
     /// A selection drag is going on (tests).
@@ -1133,7 +1191,10 @@ pub fn fit_slot(app: &App, slot: Slot, area: Rect) {
     if area.width == 0 || area.height == 0 {
         return;
     }
-    if let Some(t) = app.terminal.tab(slot).and_then(|t| t.term.as_ref()) {
+    if let Some(tab) = app.terminal.tab(slot)
+        && let Some(t) = &tab.term
+    {
+        let area = cells_area(Some(tab), area);
         fit_term(t, area.width, area.height, app.cell_px);
     }
 }
@@ -2124,8 +2185,23 @@ pub fn fit(app: &mut App, grid: Rect) {
     }
     for tab in &app.terminal.tabs {
         if let Some(t) = &tab.term {
-            fit_term(t, grid.width, grid.height, app.cell_px);
+            let cells = cells_area(Some(tab), grid);
+            fit_term(t, cells.width, cells.height, app.cell_px);
         }
+    }
+}
+
+/// Where `tab`'s cells are drawn in `area`: right of its command gutter, when it has one and
+/// the area is wide enough to keep a column of cells beside it.
+pub fn cells_area(tab: Option<&TermTab>, area: Rect) -> Rect {
+    let gutter = tab.map_or(0, TermTab::gutter);
+    if area.width <= gutter {
+        return area;
+    }
+    Rect {
+        x: area.x + gutter,
+        width: area.width - gutter,
+        ..area
     }
 }
 
@@ -2175,6 +2251,28 @@ fn reset_view(p: &mut TerminalPanel) {
     p.sel_on = None;
     p.resizing = false;
     p.tab_drag = None;
+}
+
+/// ctrl+up (`terminal.scroll_to_prev_command`, VS Code's "Scroll to Previous Command").
+fn scroll_to_prev_command(app: &mut App, _: CmdArgs) -> CmdResult {
+    scroll_to_command(app, true);
+    Ok(())
+}
+
+/// ctrl+down (`terminal.scroll_to_next_command`, VS Code's "Scroll to Next Command").
+fn scroll_to_next_command(app: &mut App, _: CmdArgs) -> CmdResult {
+    scroll_to_command(app, false);
+    Ok(())
+}
+
+/// Moves the view of the terminal with the keys (else the panel's active tab) to the command
+/// before or after the one in view; a terminal whose shell marks no commands stays as it is.
+fn scroll_to_command(app: &mut App, up: bool) {
+    let slot = focus_slot(app).unwrap_or(Slot::Panel(app.terminal.active));
+    if let Some(tab) = app.terminal.tab_mut(slot) {
+        tab.scroll_to_command(up);
+    }
+    app.dirty = true;
 }
 
 /// f11 (`terminal.full_screen`, AC-F1..F4): the active terminal tab, whatever runs in it,
@@ -2653,6 +2751,8 @@ pub fn handle_mouse(app: &mut App, ev: &MouseEvent) -> bool {
             }
         },
     };
+    // Drags and releases land on the cells of that grid, right of its command gutter.
+    let held_area = cells_area(app.terminal.tab(held), held_area);
     if app.terminal.captured && matches!(ev.kind, MK::Drag(_) | MK::Up(_)) {
         let (row, col) = clamp_cell(held_area, ev.column, ev.row);
         if matches!(ev.kind, MK::Up(_)) {
@@ -2751,6 +2851,24 @@ pub fn handle_mouse(app: &mut App, ev: &MouseEvent) -> bool {
 /// word, a third a line; drags and the release ([`handle_mouse`]) move its end. `owner`: the
 /// [`TerminalPanel::sel_on`] of this grid (the editor-area terminal's id, else `None`).
 fn grid_mouse(app: &mut App, ev: &MouseEvent, slot: Slot, grid_area: Rect, owner: Option<TermId>) {
+    // The command gutter left of the cells: the pointer over a mark shows its hover; any other
+    // event there acts on the first column of cells.
+    let grid_area = cells_area(app.terminal.tab(slot), grid_area);
+    if ev.column < grid_area.x {
+        if ev.kind == MK::Moved {
+            let row = usize::from(ev.row - grid_area.y);
+            if let Some(tab) = app.terminal.tab_mut(slot)
+                && tab.commands.iter().any(|m| m.row == row)
+            {
+                tab.mark_hover = Some(row);
+            }
+            return;
+        }
+    }
+    let ev = &MouseEvent {
+        column: ev.column.max(grid_area.x),
+        ..*ev
+    };
     if matches!(ev.kind, MK::Down(_)) {
         app.terminal.end_drag();
         app.terminal.sel_on = owner;

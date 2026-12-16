@@ -1,5 +1,6 @@
 ---
 source: crates/vr-ide/src/terminal_tests.rs
+assertion_line: 1611
 expression: t.backend()
 ---
 " /p                                                                             "
@@ -10,12 +11,12 @@ expression: t.backend()
 "    │ Terminal: Focus Previous Terminal  terminal.prev            shift+f8 │    "
 "    │ Terminal: Hide Terminal  terminal.hide                     shift+f12 │    "
 "    │ Terminal: Increase Panel Size  terminal.grow                 ctrl+f8 │    "
+"    │ Terminal: Scroll to Next Command                           ctrl+down │    "
+"    │ Terminal: Scroll to Previous Command                         ctrl+up │    "
 "    │ Terminal: Toggle Full Screen  terminal.full_screen               f11 │    "
 "    │ Terminal: Toggle Panel Position  terminal.toggle_position    ctrl+f7 │    "
 "    │ Terminal: Toggle Terminal  terminal.toggle                    ctrl+` │    "
 "    └──────────────────────────────────────────────────────────────────────┘    "
-"    SYSTEM                                                                      "
-"    CPU   —  ────────────                                                       "
 "    RAM   —  ────────────                                                       "
 "    Disk  —  ────────────                                                       "
 "    Up    —                                                                     "

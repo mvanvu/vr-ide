@@ -1,5 +1,6 @@
 ---
 source: crates/vr-ide/src/terminal_full_tests.rs
+assertion_line: 449
 expression: t.backend()
 ---
 " >_ web-prod [connection lost] x  +                                                                                                                             "
@@ -48,5 +49,5 @@ expression: t.backend()
 "                                                                                                                                                                "
 "                                                                                                                                                                "
 "                                                                                                                                                                "
-" [ended: connection lost] — Enter to restart, ctrl+w to close                                                                                                   "
+" *  [ended: connection lost] — Enter to restart, ctrl+w to close                                                                                                "
 " SSH  web-prod  deploy@host.example · reconnecting (2/3)                                                                                               f11 exit "
