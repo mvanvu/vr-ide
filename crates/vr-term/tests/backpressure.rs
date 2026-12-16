@@ -10,6 +10,8 @@
 mod common;
 
 use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use common::*;
@@ -220,25 +222,94 @@ fn reader_threads_run_below_the_priority_of_the_thread_that_started_them() {
     let (term, wake) = spawn("printf ready; read x");
     wait_for(&term, &wake, T, |g| has_text(g, "ready"));
     let ui = nice_of("thread-self");
-    let readers: Vec<i32> = std::fs::read_dir("/proc/self/task")
-        .unwrap()
-        .flatten()
-        .filter(|t| {
-            std::fs::read_to_string(t.path().join("comm"))
-                .is_ok_and(|c| c.trim() == "vr-term-reader")
-        })
-        .map(|t| nice_of(&format!("self/task/{}", t.file_name().to_string_lossy())))
-        .collect();
+    let lowered = |n: i32| n > ui || n == 19;
+    // Another test's reader may be named but not yet lowered: scan again for up to a second.
+    let deadline = Instant::now() + Duration::from_secs(1);
+    let readers = loop {
+        let readers: Vec<i32> = std::fs::read_dir("/proc/self/task")
+            .unwrap()
+            .flatten()
+            .filter(|t| {
+                std::fs::read_to_string(t.path().join("comm"))
+                    .is_ok_and(|c| c.trim() == "vr-term-reader")
+            })
+            .filter_map(|t| nice_of_opt(&format!("self/task/{}", t.file_name().to_string_lossy())))
+            .collect();
+        if readers.iter().all(|&n| lowered(n)) || Instant::now() >= deadline {
+            break readers;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
     assert!(!readers.is_empty(), "no reader thread found");
     assert!(
-        readers.iter().all(|&n| n > ui || n == 19),
+        readers.iter().all(|&n| lowered(n)),
         "UI nice {ui}, readers {readers:?}"
     );
+    // The program keeps the priority of the thread that started it: the reader's lower one
+    // never reaches it.
+    let child = term.pid().expect("child pid").to_string();
+    assert_eq!(nice_of(&child), ui, "the shell's nice value");
+}
+
+/// A `Notify` that panics on its first call: that call comes from the reader thread, with the
+/// first output.
+fn notify_that_panics_once() -> vr_term::Notify {
+    let fired = Arc::new(AtomicBool::new(false));
+    Arc::new(move || {
+        if !fired.swap(true, Ordering::SeqCst) {
+            panic!("a panic on the reader thread (expected by this test)");
+        }
+    })
+}
+
+/// After a panic on the reader thread: the tab has ended, every call on it returns, and the
+/// program's process group is gone.
+fn assert_ended_after_a_reader_panic(term: &Terminal, expected: Option<i32>) {
+    let status = term.wait_exit(Duration::from_secs(10));
+    match expected {
+        Some(code) => assert_eq!(status, TermStatus::Exited(code)),
+        None => assert!(
+            matches!(status, TermStatus::Exited(_)),
+            "the tab still runs after its reader panicked: {status:?}"
+        ),
+    }
+    let _ = term.snapshot();
+    term.resize(100, 30).expect("resize after the panic");
+    let _ = term.snapshot();
+    assert!(term.write(b"x").is_err(), "write to an ended tab");
+    term.scroll(-3);
+    term.select_start(SelectionKind::Line, 0, 0);
+    let _ = term.selection_text();
+    let pgid = term.pid().expect("child pid");
+    let left = wait_group_gone(pgid, Duration::from_secs(5));
+    assert!(
+        left.is_empty(),
+        "the program's group is still there: {left:?}"
+    );
+}
+
+#[test]
+fn a_panic_on_the_reader_thread_ends_the_tab_and_never_leaves_the_program_blocked() {
+    // `yes` fills the PTY at once: with no reader it would block in write and run on for good.
+    let term = Terminal::spawn(opts("exec yes", 80, 24), notify_that_panics_once()).unwrap();
+    assert_ended_after_a_reader_panic(&term, None);
+}
+
+#[test]
+fn a_panic_on_the_reader_thread_kills_a_program_that_ignores_the_hang_up() {
+    let script = "trap '' HUP; exec yes";
+    let term = Terminal::spawn(opts(script, 80, 24), notify_that_panics_once()).unwrap();
+    assert_ended_after_a_reader_panic(&term, Some(128 + 9));
 }
 
 /// The nice value of `/proc/<who>` (field 19 of `stat`).
 fn nice_of(who: &str) -> i32 {
-    let stat = std::fs::read_to_string(format!("/proc/{who}/stat")).unwrap();
-    let rest = &stat[stat.rfind(')').unwrap() + 2..];
-    rest.split_whitespace().nth(16).unwrap().parse().unwrap()
+    nice_of_opt(who).unwrap_or_else(|| panic!("no /proc/{who}/stat"))
+}
+
+/// [`nice_of`], `None` once the thread or process has gone.
+fn nice_of_opt(who: &str) -> Option<i32> {
+    let stat = std::fs::read_to_string(format!("/proc/{who}/stat")).ok()?;
+    let rest = &stat[stat.rfind(')')? + 2..];
+    rest.split_whitespace().nth(16)?.parse().ok()
 }
