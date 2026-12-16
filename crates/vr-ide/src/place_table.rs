@@ -97,6 +97,7 @@ pub const COMMANDS: &[(&str, Where)] = &[
     ("terminal.new", Local),
     ("terminal.toggle", Local),
     ("terminal.close", Any),
+    ("terminal.agent", Placed),
     ("terminal.hide", Any),
     ("terminal.next", Any),
     ("terminal.prev", Any),

@@ -59,6 +59,7 @@ const KEYSET_V2: &[(&str, &str, &str)] = &[
     ("global", "ctrl+f9", "terminal.shrink"),
     ("global", "ctrl+f7", "terminal.toggle_position"),
     ("global", "f11", "terminal.full_screen"),
+    ("global", "ctrl+shift+a", "terminal.agent"),
     ("global", "shift+f2", "editor.toggle_blame"),
     ("global", "f1", "app.palette"),
     ("global", "ctrl+q", "app.quit"),
@@ -149,6 +150,7 @@ const KNOWN: &[&str] = &[
     "terminal.full_screen",
     "terminal.new",
     "terminal.close",
+    "terminal.agent",
     "editor.toggle_blame",
 ];
 
@@ -302,6 +304,7 @@ fn defaults_load_without_user_file() {
                 ("f11", "terminal.full_screen"),
                 ("ctrl+n", "terminal.new"),
                 ("ctrl+w", "terminal.close"),
+                ("ctrl+shift+a", "terminal.agent"),
             ]
             .iter()
             .any(|&(key, command)| chord(key) == *k && command == cmd);

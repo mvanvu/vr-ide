@@ -94,6 +94,24 @@ pub struct Settings {
     pub language: UiLanguage,
     /// SSH workspaces: the helper's folder on the server and the helper download.
     pub remote: RemoteSettings,
+    /// The agent terminal tab.
+    pub agent: AgentSettings,
+}
+
+/// The `[agent]` table: the command the agent terminal tab runs.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct AgentSettings {
+    /// Run through the user's shell in the workspace folder; its first word names the tab.
+    pub command: String,
+}
+
+impl Default for AgentSettings {
+    fn default() -> Self {
+        AgentSettings {
+            command: "claude".to_string(),
+        }
+    }
 }
 
 /// The `[remote]` table (02_plan-remote.md, R28). Missing keys take their defaults.
@@ -196,7 +214,7 @@ impl Settings {
                         }
                         // The [remote] table is applied key by key: a bad or unknown sub-key
                         // warns and only that key keeps its default.
-                        if key == "remote" {
+                        if key == "remote" || key == "agent" {
                             match value {
                                 toml::Value::Table(sub) => {
                                     apply_table(&mut merged, &key, sub, path, &mut warnings)
@@ -504,6 +522,11 @@ fn parse(table: toml::Table) -> Result<Settings, String> {
     }
     if !(1.0..=2.0).contains(&s.line_height) {
         return Err("line_height must be between 1.0 and 2.0".into());
+    }
+    let command = s.agent.command.trim();
+    if command.is_empty() || command.chars().count() > 200 || command.chars().any(char::is_control)
+    {
+        return Err("agent.command must be one line of 1 to 200 characters".into());
     }
     if !valid_install_dir(&s.remote.install_dir) {
         return Err(INSTALL_DIR_RULE.into());
@@ -876,5 +899,54 @@ mod remote_keys_tests {
         let (s, w) = load("remote = 3\n");
         assert_eq!(s.remote, RemoteSettings::default());
         assert_eq!(w.len(), 1, "{w:?}");
+    }
+}
+
+#[cfg(test)]
+mod agent_tests {
+    use super::*;
+
+    fn load(text: &str) -> (Settings, Vec<ConfigWarning>) {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("settings.toml");
+        std::fs::write(&p, text).unwrap();
+        Settings::load(Some(&p))
+    }
+
+    #[test]
+    fn agent_command_defaults_to_claude() {
+        assert_eq!(Settings::default().agent.command, "claude");
+        assert_eq!(AgentSettings::default().command, "claude");
+        assert!(!Settings::names().iter().any(|n| n.starts_with("agent")));
+    }
+
+    #[test]
+    fn agent_command_is_read_from_the_user_table() {
+        let (s, w) = load("[agent]\ncommand = \"claude --resume\"\n");
+        assert_eq!(s.agent.command, "claude --resume");
+        assert!(w.is_empty(), "{w:?}");
+    }
+
+    #[test]
+    fn agent_command_refuses_empty_and_multi_line_values() {
+        for bad in ["", "   ", "a\nb"] {
+            let text = format!("[agent]\ncommand = {}\n", toml::Value::from(bad));
+            let (s, w) = load(&text);
+            assert_eq!(s.agent.command, "claude", "{bad:?}");
+            assert!(
+                matches!(&w[..], [ConfigWarning::InvalidValue { key, .. }] if key == "agent.command"),
+                "{w:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn agent_unknown_key_warns() {
+        let (s, w) = load("[agent]\ncmd = \"x\"\n");
+        assert_eq!(s.agent, AgentSettings::default());
+        assert!(
+            matches!(&w[..], [ConfigWarning::UnknownSetting { key, .. }] if key == "agent.cmd"),
+            "{w:?}"
+        );
     }
 }

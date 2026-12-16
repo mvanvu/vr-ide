@@ -112,8 +112,9 @@ If an open file changes on disk:
 
 ``ctrl+` `` opens a terminal panel running your `$SHELL` in the project root. Press it again to hide the panel; shells keep running.
 
-- A focused terminal gets every key. vr-ide keeps only ``ctrl+` ``, `F1`, `ctrl+f7` (panel position), `ctrl+f8` / `ctrl+f9` (size), `F11` (full screen), `ctrl+n` (new terminal) and `ctrl+w` (close).
+- A focused terminal gets every key. vr-ide keeps only ``ctrl+` ``, `F1`, `ctrl+f7` (panel position), `ctrl+f8` / `ctrl+f9` (size), `F11` (full screen), `ctrl+n` (new terminal), `ctrl+w` (close) and `ctrl+shift+a` (agent tab).
 - `+` after the tabs opens a terminal; `x` closes one. `f8` / `shift+f8` switch tabs. Drag a tab to reorder.
+- `ctrl+shift+a` opens your coding agent (setting `agent.command`, default `claude`) in its own tab in the project folder. Press it again to come back to that tab. In an SSH workspace the agent runs on the server. The tab is named after the command's first word. If the command is not found, the tab shows your shell's own message.
 - `/term right` / `/term bottom` move the panel. `terminal_position = "right"` keeps it.
 - `F11` gives the terminal the whole window; press it again to restore.
 - After a program exits: `Enter` restarts, `ctrl+w` closes.

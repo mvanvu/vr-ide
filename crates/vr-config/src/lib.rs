@@ -23,7 +23,7 @@ pub use recent::{
 };
 pub use recent_files::{RECENT_FILES_FILE, RECENT_FILES_MAX, RecentFiles};
 pub use settings::{
-    DEFAULT_INSTALL_DIR, DEFAULT_SETTINGS, INSTALL_DIR_RULE, RemoteSettings, SaveError, Settings,
+    AgentSettings, DEFAULT_INSTALL_DIR, DEFAULT_SETTINGS, INSTALL_DIR_RULE, RemoteSettings, SaveError, Settings,
     TerminalPosition, UiLanguage, valid_install_dir,
 };
 pub use workspace_file::{

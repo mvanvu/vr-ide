@@ -171,7 +171,7 @@ const MARKED: &[(&str, &str, usize)] = &[
     ("commands/terminal.rs", "local", 4),
     // S13a: `spawn_remote` sends the place's own folder to that place's server (SEC-S6);
     // S13b: a place's missing folders are matched with that place's roots.
-    ("commands/terminal.rs", "own-place", 2),
+    ("commands/terminal.rs", "own-place", 3),
     // The existence check of the recent list (two lines) is this disk's: past the place guard.
     ("commands/welcome_ws.rs", "guarded", 2),
     ("folder_picker.rs", "guarded", 3),

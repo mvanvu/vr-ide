@@ -686,7 +686,12 @@ fn default_keymap_obeys_user_5() {
         "ctrl+alt+tab",
         "ctrl+alt+escape",
     ];
-    const WINDOW_ONLY: [&str; 3] = ["ctrl+shift+f", "ctrl+shift+r", "ctrl+shift+s"];
+    const WINDOW_ONLY: [&str; 4] = [
+        "ctrl+shift+f",
+        "ctrl+shift+r",
+        "ctrl+shift+s",
+        "ctrl+shift+a",
+    ];
     let check_first = |k: &KeyChord, what: &str| {
         let s = k.to_string();
         let desktop = DESKTOP.iter().any(|d| d.parse::<KeyChord>().unwrap() == *k);

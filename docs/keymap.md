@@ -5,7 +5,7 @@ Press `f1` to open the palette, which lists every command with its key. Slash co
 [commands.md](commands.md).
 
 A terminal without the kitty keyboard protocol (`--tui`) cannot send `ctrl+shift+f`,
-`ctrl+shift+r` and `ctrl+shift+s`. A startup notice lists them, and the palette runs
+`ctrl+shift+r`, `ctrl+shift+s` and `ctrl+shift+a`. A startup notice lists them, and the palette runs
 their commands. The window sends every key (see [Keys in the window](#keys-in-the-window)).
 
 ## Editing
@@ -43,6 +43,7 @@ Every file opens ready to type. `tab` and `shift+tab` indent and outdent.
 | `terminal.shrink` | Terminal: Decrease Panel Size | `ctrl+f9` |
 | `terminal.toggle_position` | Terminal: Toggle Panel Position | `ctrl+f7` (bottom or right, this session; `terminal_position` in settings keeps it) |
 | `terminal.full_screen` | Terminal: Toggle Full Screen | `f11` (the active terminal or SSH tab fills the window; `f11` again goes back. In `--tui`, use `f1` if your terminal keeps F11) |
+| `terminal.agent` | Agent: Open Agent Terminal | `ctrl+shift+a` (also in a focused terminal). Runs the `agent.command` setting (default `claude`) in a new terminal tab in the active workspace folder. If that folder's agent tab is already running, it takes the focus instead |
 | `editor.toggle_blame` | Toggle Blame Annotations | `shift+f2` |
 | `terminal.new` | Terminal: New Terminal | `ctrl+n` in a focused terminal only |
 | `terminal.close` | Terminal: Close Terminal | `ctrl+w` in a focused terminal only (asks first while a program runs) |
