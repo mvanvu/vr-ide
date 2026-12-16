@@ -71,8 +71,8 @@ pub fn chord_from_key(key: &KeyEvent, enhanced: bool) -> Option<KeyChord> {
 
 /// Chords a terminal without keyboard enhancement cannot deliver as themselves.
 /// Legacy encoding has one control byte per letter (shift is lost), only `[ \ ] /` and space
-/// among the other keys (ctrl+[ is Escape itself), and no modified Enter or Tab. ctrl+i and
-/// ctrl+m send the bytes of Tab and Enter, so they arrive as those keys.
+/// among the other keys (ctrl+[ is Escape itself), and no modified Enter or Tab.
+/// ctrl+m sends the byte of Enter, so it arrives as that key.
 pub fn legacy_unreachable(chord: &KeyChord) -> bool {
     use vr_config::KeyCode as C;
     let m = chord.mods;
@@ -200,16 +200,11 @@ pub(crate) fn poll_interval(app: &App) -> Duration {
     }
 }
 
-/// The focused terminal's program picks its cursor shape (M5); otherwise block cursor in read
-/// mode, bar where typing goes into text (D145).
+/// The focused terminal's program picks its cursor shape (M5); otherwise a bar, where typing goes into text.
 fn cursor_style(app: &App) -> CursorShape {
     crate::commands::terminal::cursor_style(app)
         .map(CursorShape::from_crossterm)
-        .unwrap_or(if app.wants_bar_cursor() {
-            CursorShape::BlinkingBar
-        } else {
-            CursorShape::SteadyBlock
-        })
+        .unwrap_or(CursorShape::BlinkingBar)
 }
 
 /// Sets the cursor shape only when it changes.
@@ -635,7 +630,7 @@ mod tests {
         // ctrl+` arrives as NUL, which stands for it outside a focused terminal (D185).
         assert!(!u("ctrl+`") && u("ctrl+shift+`") && u("ctrl+alt+`") && !u("ctrl+alt+f"));
         // Tab and Enter bytes.
-        assert!(u("ctrl+i") && u("ctrl+m") && u("ctrl+shift+s") && u("ctrl+shift+r"));
+        assert!(u("ctrl+m") && u("ctrl+shift+s") && u("ctrl+shift+r"));
         assert!(u("ctrl+shift+f"));
     }
 
@@ -727,7 +722,7 @@ mod tests {
         assert_eq!(
             f.shapes,
             [CursorShape::BlinkingBar],
-            "edit mode types into text"
+            "typing goes into text"
         );
         let cursor = t
             .backend()

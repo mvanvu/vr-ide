@@ -27,6 +27,7 @@ fn read_everything(r: &Repo, file: &str) {
     let _ = r.inline_blame(p, "x\ny\n");
     let _ = r.file_blame(p, "x\ny\n");
     let _ = r.line_changes(p, "x\ny\n");
+    let _ = r.status();
 }
 
 /// Plain git with the fixture env; its exit status does not matter.
@@ -85,10 +86,58 @@ fn check_key(key: &str, attrs: Option<&str>, control: &[&[&str]]) {
     }
 }
 
-// No current read consults the fsmonitor; this guards future reads.
+// `Repo::status` is the read that would consult the fsmonitor.
 #[test]
 fn core_fsmonitor_never_runs() {
     check_key("core.fsmonitor", None, &[&["status"]]);
+}
+
+/// A submodule whose own config names a clean filter, and a parent that asks for dirty
+/// submodule checks (`submodule.<name>.ignore=none`): plain `git status` runs `status` inside
+/// the submodule with that config; `Repo::status` never does.
+#[test]
+fn status_never_runs_a_submodule_s_own_filter() {
+    let f = Fixture::new();
+    f.write("top.txt", "t\n");
+    f.commit_all("c1");
+    let sub = f.path("sub");
+    std::fs::create_dir_all(&sub).unwrap();
+    f.git_in(&sub, &["init", "-q", "-b", "main"]);
+    std::fs::write(sub.join("s.txt"), "same\n").unwrap();
+    f.git_in(&sub, &["add", "s.txt"]);
+    f.git_in(&sub, &["commit", "-q", "-m", "s1"]);
+    f.git(&["add", "sub"]);
+    f.write(
+        ".gitmodules",
+        "[submodule \"sub\"]\n\tpath = sub\n\turl = ./sub\n\tignore = none\n",
+    );
+    f.git(&["add", ".gitmodules"]);
+    f.git(&["commit", "-q", "-m", "subs"]);
+    f.git(&["config", "submodule.sub.ignore", "none"]);
+    let (script, marker) = f.marker_script("sub_clean");
+    f.git_in(
+        &sub,
+        &["config", "filter.sx.clean", script.to_str().unwrap()],
+    );
+    std::fs::write(sub.join(".git/info/attributes"), "* filter=sx\n").unwrap();
+    let stale = || {
+        // Same bytes, new mtime: git has to read (and clean) the file to compare it.
+        std::thread::sleep(Duration::from_millis(20));
+        std::fs::write(sub.join("s.txt"), "same\n").unwrap();
+    };
+    stale();
+    plain(&f, &["status"]);
+    assert!(
+        marker.exists(),
+        "control: plain git status must run the filter"
+    );
+    std::fs::remove_file(&marker).unwrap();
+    stale();
+    f.repo().status().unwrap();
+    assert!(
+        !marker.exists(),
+        "the submodule's filter ran during a status read"
+    );
 }
 
 #[test]

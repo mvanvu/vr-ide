@@ -247,28 +247,8 @@ fn unique_upper_lower_trim() {
 }
 
 #[test]
-fn text_commands_need_edit_mode_and_a_file() {
-    let (d, path, _app, _) = app_with_file("b\na\n");
-    let (mut app, _) = test_app(d.path());
-    app.open_path(&path).unwrap();
-    assert!(!app.edit_mode(), "a file opens in read mode");
-    for cmd in [
-        "/sort",
-        "/unique",
-        "/upper",
-        "/lower",
-        "/trim",
-        "/indent 2",
-        "/eol crlf",
-    ] {
-        run(&mut app, cmd);
-        assert_eq!(text(&app), "b\na\n", "{cmd}");
-        assert!(
-            notices(&app).contains("Read mode"),
-            "{cmd}: {}",
-            notices(&app)
-        );
-    }
+fn text_commands_need_a_file() {
+    let (d, _path, _app, _) = app_with_file("b\na\n");
     let (mut app, _) = test_app(d.path());
     refused(&mut app, "/sort", "no file is open");
 }
@@ -339,8 +319,6 @@ fn lang_overrides_the_language_and_completes_ids() {
     run(&mut app, "/lang");
     assert_eq!((input(&app), error(&app)), ("/lang ".to_string(), None));
     key(&mut app, KeyCode::Esc);
-    // Works in read mode too: it does not change the text.
-    app.enter_read_mode();
     ran(&mut app, "/lang python");
     app.sync_syntax();
     assert_eq!(app.syntax.language(app.active), Some("python"));
@@ -469,19 +447,6 @@ fn keys_opens_a_read_only_table_from_the_keymap() {
     app.run_command("file.close", crate::commands::CmdArgs::None);
     assert_eq!(app.docs.len(), 1);
     assert!(app.dialog.is_none());
-}
-
-#[test]
-fn save_current_onto_another_existing_file_says_it_is_not_replaced() {
-    let d = tempfile::tempdir().unwrap();
-    let (mut app, _) = test_app(d.path());
-    std::fs::write(d.path().join("x.vr-workspace"), "keep").unwrap();
-    let err = crate::commands::explorer_ws::save_current(&mut app, "x").unwrap_err();
-    assert!(err.contains("another file is never replaced"), "{err}");
-    assert_eq!(
-        std::fs::read_to_string(d.path().join("x.vr-workspace")).unwrap(),
-        "keep"
-    );
 }
 
 // ---- review round 1 (05_review_T20b.md) -----------------------------------------------------

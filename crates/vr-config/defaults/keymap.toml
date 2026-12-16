@@ -21,19 +21,16 @@
 # Built in, not listed here:
 #   - cursor movement and typing (arrows, home/end, pageup/pagedown, shift+ to extend,
 #     ctrl+left/right, backspace/delete/enter in the editor);
-#   - read (normal) mode in the editor: space then space opens Go to File, space then another
-#     key only shows a hint; tab moves the focus to the next part (editor, explorer, terminal;
-#     ctrl+f reaches the find box). Edit mode is ctrl+i (see [editor]);
 #   - the explorer: space then space opens Go to File limited to the folder under the cursor
 #     (explorer.goto_file; f1 reaches it without the keys);
-#   - edit mode: tab indents (shift+tab outdents, below), escape goes back to read mode.
+#   - tab in the editor indents (shift+tab outdents, below).
 # Unknown command names are reported in a startup notice; the rest of the file still applies.
 #
 # vr-ide's own window is the key reference (USER-5): one key per command, no fallback keys, and
 # no key the desktop takes before the app sees it (super chords, alt+tab, alt+f4,
-# ctrl+alt+arrows, ...; see docs/keymap.md). ctrl+shift+letter and ctrl+i are fine there.
+# ctrl+alt+arrows, ...; see docs/keymap.md). ctrl+shift+letter is fine there.
 # In --tui a terminal without the kitty protocol cannot send ctrl+shift+f, ctrl+shift+r,
-# ctrl+shift+s or ctrl+i (it sends ctrl+i as tab): run those commands from the command palette
+# or ctrl+shift+s: run those commands from the command palette
 # (f1) instead.
 # Commands without a key run from the command palette (f1): project search over every folder
 # (also ctrl+f twice) and its result stepping, replace one / all, new folder, reload from disk,
@@ -82,17 +79,12 @@
 # The active terminal tab takes the whole window (one status row: its title, "f11 exit"); f11
 # again gives the layout of before back. Any tab; with no terminal tab, a notice.
 "f11" = "terminal.full_screen"
-# Blame annotations: author and date of each line left of the line numbers, every editor tab,
-# read and edit mode (FR-27).
+# Blame annotations: author and date of each line left of the line numbers, every editor tab (FR-27).
 "shift+f2" = "editor.toggle_blame"
 # The editor gets the keys; the panels stay shown.
 "f3" = "focus.editor"
 
 [editor]
-# Read mode / edit mode (D145): a file opens in read mode; ctrl+i edits, escape goes back to
-# reading. Edit keys in read mode show the hint "Read mode: ctrl+i to edit".
-"ctrl+i" = "editor.edit_mode"
-"escape" = "editor.read_mode"
 "ctrl+z" = "edit.undo"
 "ctrl+y" = "edit.redo"
 "ctrl+c" = "edit.copy"
@@ -113,7 +105,7 @@
 # f4 / shift+f4: without the kitty protocol shift+f3 never reaches vr-ide (D279).
 "f4" = "find.next"
 "shift+f4" = "find.prev"
-# The replace row of the find box in its scope; in the file it switches to edit mode: Enter in
+# The replace row of the find box in its scope; Enter in
 # the replace field asks Replace: One / All / Cancel.
 "ctrl+r" = "find.replace_open"
 

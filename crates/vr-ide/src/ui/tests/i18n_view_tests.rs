@@ -190,9 +190,8 @@ fn set_language_offers_both_ids() {
 fn the_status_bar_speaks_vietnamese() {
     let (_d, _p, mut app, _) = app_with_file("fn main() {}\n");
     app.settings.language = UiLanguage::Vi;
-    app.enter_read_mode();
     let s = screen(&mut app, 80, 24);
-    assert!(s.contains(" ĐỌC "), "{s}");
+    assert!(s.contains(" a.txt"), "{s}");
     assert!(s.contains("Dòng 1, Cột 1"), "{s}");
     app.info("one");
     app.info("two");

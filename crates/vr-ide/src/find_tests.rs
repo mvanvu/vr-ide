@@ -1,6 +1,6 @@
 //! The find box through the `App` (AC-10, T22 AC-22a..e): File scope (in-file find /
 //! replace and its match list), the scope switch, Project scope from the box, the query
-//! syntax, f4 / shift+f4 and Esc back to read mode.
+//! syntax, f4 / shift+f4.
 
 use std::time::{Duration, Instant};
 
@@ -98,7 +98,7 @@ fn finish_search(app: &mut App) {
 }
 
 /// AC-22a: ctrl+f in a file lists every matching line; the list follows the editor's
-/// selection; Enter jumps to the match in read mode; Esc closes the box in read mode.
+/// selection; Enter jumps to the match; Esc closes the box.
 #[test]
 fn file_scope_lists_every_match_enter_jumps_esc_reads() {
     let body = "fn foo() {}\nlet x = 1;\n    foo(); foo();\nbar\n";
@@ -142,10 +142,9 @@ fn file_scope_lists_every_match_enter_jumps_esc_reads() {
     assert_eq!(app.focus, Focus::FindBar);
     assert_eq!(text(&app), body, "the file is not touched");
 
-    // Enter: the editor gets the keys in read mode on the match; the box stays open.
+    // Enter: the editor gets the keys on the match; the box stays open.
     app.handle_key(key(KeyCode::Enter));
     assert_eq!(app.focus, Focus::Editor);
-    assert!(!app.edit_mode());
     assert_eq!(selection(&app), app.find.matches[1]);
     assert!(app.find.open, "matches stay highlighted");
     let t = draw(&mut app, 80, 24);
@@ -158,7 +157,7 @@ fn file_scope_lists_every_match_enter_jumps_esc_reads() {
         "other matches stay highlighted"
     );
 
-    // Esc in the box: closed, read mode, the selection on the match is kept.
+    // Esc in the box: closed, the selection on the match is kept.
     app.handle_key(ctrl('f'));
     assert_eq!(app.focus, Focus::FindBar);
     assert_eq!(
@@ -169,7 +168,6 @@ fn file_scope_lists_every_match_enter_jumps_esc_reads() {
     app.handle_key(key(KeyCode::Esc));
     assert!(!app.find.open);
     assert_eq!(app.focus, Focus::Editor);
-    assert!(!app.edit_mode());
     let t = draw(&mut app, 80, 24);
     assert_eq!(app.layout.find_bar.height, 0);
     let ed = app.layout.editor;
@@ -347,9 +345,8 @@ fn replace_dialog(app: &App) -> Option<(String, String, Vec<String>, usize)> {
     }
 }
 
-/// AC-22d (File scope): ctrl+r opens the replace row in edit mode; Enter in the replace field
-/// asks Replace: One / All / Cancel (D279, One first), each replacement one undo step; Esc
-/// returns to read mode.
+/// AC-22d (File scope): ctrl+r opens the replace row; Enter in the replace field
+/// asks Replace: One / All / Cancel (D279, One first), each replacement one undo step.
 #[test]
 fn replace_one_and_all_single_undo() {
     const ORIGINAL: &str = "fn alpha() {}\nfn beta() {}\nfn gamma() {}\n";
@@ -357,7 +354,6 @@ fn replace_one_and_all_single_undo() {
     let (_d, _p, mut app, _) = app_with_file(ORIGINAL);
     app.handle_key(ctrl('r'));
     assert!(app.find.open && app.find.replace_mode);
-    assert!(app.edit_mode());
     assert_eq!(app.find.field, Field::Find);
     typ(&mut app, r"/fn (\w+)/");
     assert_eq!(app.find.matches.len(), 3);
@@ -397,8 +393,6 @@ fn replace_one_and_all_single_undo() {
     // "fn new_alpha" matches the regex too: the cursor moved on to "fn beta", the second.
     assert_eq!(count_text(&app), "2/3");
     app.handle_key(key(KeyCode::Esc));
-    assert!(!app.edit_mode(), "Esc returns to read mode");
-    crate::app_tests::ctrl_i(&mut app);
     app.handle_key(ctrl('z'));
     assert_eq!(text(&app), ORIGINAL, "replace one is one undo step");
     assert!(!app.active_doc().unwrap().buffer.history().can_undo());
@@ -412,7 +406,6 @@ fn replace_one_and_all_single_undo() {
     assert_eq!(text(&app), ALL);
     assert!(app.notices.iter().any(|n| n.text.contains('3')));
     app.handle_key(key(KeyCode::Esc));
-    crate::app_tests::ctrl_i(&mut app);
     app.handle_key(ctrl('z'));
     assert_eq!(text(&app), ORIGINAL, "replace all is one undo step");
     assert!(!app.active_doc().unwrap().buffer.history().can_undo());
@@ -576,7 +569,7 @@ fn project_app() -> (tempfile::TempDir, App) {
 }
 
 /// AC-22b: ctrl+f in the box switches to Project scope (text kept, searched at once);
-/// results are grouped by file; Enter opens the file at the match in read mode; ctrl+f
+/// results are grouped by file; Enter opens the file at the match; ctrl+f
 /// switches back to File scope.
 #[test]
 fn ctrl_f_switches_scope_project_results_open_at_the_match() {
@@ -603,13 +596,12 @@ fn ctrl_f_switches_scope_project_results_open_at_the_match() {
     // The open file keeps its highlights while the project is searched.
     assert_eq!(app.find.matches.len(), 1);
 
-    // Down into the list, Enter on "needle two": b.txt opens there, read mode.
+    // Down into the list, Enter on "needle two": b.txt opens there.
     for _ in 0..3 {
         app.handle_key(key(KeyCode::Down));
     }
     app.handle_key(key(KeyCode::Enter));
     assert_eq!(app.focus, Focus::Editor);
-    assert!(!app.edit_mode());
     let doc = app.active_doc().unwrap();
     assert!(doc.path.as_ref().unwrap().ends_with("b.txt"));
     assert_eq!(selection(&app), (13, 19), "line 3, the match");
@@ -642,12 +634,11 @@ fn ctrl_f_switches_scope_project_results_open_at_the_match() {
     app.handle_key(ctrl('f'));
     assert_eq!(app.find.scope, Scope::File);
     assert_eq!(app.find.input.text(), "needle/i");
-    // Esc from either scope: closed, read mode.
+    // Esc from either scope: closed.
     app.handle_key(ctrl('f'));
     app.handle_key(key(KeyCode::Esc));
     assert!(!app.find.open && !app.search.visible);
     assert_eq!(app.focus, Focus::Editor);
-    assert!(!app.edit_mode());
 }
 
 /// The scope switch also works with the bytes a terminal without the kitty protocol sends
@@ -754,7 +745,7 @@ fn ctrl_r_from_the_editor_keeps_the_project_scope() {
     assert!(app.search.replace_mode);
     assert_eq!(app.focus, Focus::Search);
     assert!(
-        !app.edit_mode(),
+        !app.active_doc().unwrap().is_modified(),
         "project replace does not edit the open tab"
     );
 }

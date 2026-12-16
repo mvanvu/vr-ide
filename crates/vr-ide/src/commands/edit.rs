@@ -5,7 +5,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use vr_core::{Selection, edit_ops, motion};
 
 use super::registry::{CmdArgs, CmdResult, CommandSpec};
-use crate::app::{App, Focus};
+use crate::app::App;
 
 macro_rules! cmd {
     ($name:literal, $title:literal, $run:expr) => {
@@ -31,8 +31,6 @@ pub const COMMANDS: &[CommandSpec] = &[
     cmd!("edit.indent", "Indent", indent),
     cmd!("edit.outdent", "Outdent", outdent),
     cmd!("edit.toggle_comment", "Toggle Line Comment", toggle_comment),
-    cmd!("editor.edit_mode", "Enter Edit Mode", edit_mode),
-    cmd!("editor.read_mode", "Enter Read Mode", read_mode),
     cmd!(
         "editor.toggle_blame",
         "Toggle Blame Annotations",
@@ -40,31 +38,9 @@ pub const COMMANDS: &[CommandSpec] = &[
     ),
 ];
 
-/// Edit mode on the active tab (D145). From the palette or a side panel the editor also
-/// gets the keys, so the mode is not dropped again on the way back.
-fn edit_mode(app: &mut App, _: CmdArgs) -> CmdResult {
-    if app.active_doc().is_none() {
-        return Ok(());
-    }
-    if !matches!(app.focus, Focus::Editor | Focus::FindBar) {
-        app.focus = Focus::Editor;
-    }
-    app.enter_edit_mode();
-    Ok(())
-}
-
-/// The blame column on or off for every editor tab (FR-27, D321); the mode stays as it is.
+/// The blame column on or off for every editor tab (FR-27, D321).
 fn toggle_blame(app: &mut App, _: CmdArgs) -> CmdResult {
     crate::git::toggle_annotations(app);
-    Ok(())
-}
-
-/// Read mode on the active tab; the selection goes too (D145).
-fn read_mode(app: &mut App, _: CmdArgs) -> CmdResult {
-    if app.active_doc().is_some() {
-        app.enter_read_mode();
-        app.cursor_moved();
-    }
     Ok(())
 }
 
@@ -266,7 +242,7 @@ pub fn handle_builtin_key(app: &mut App, key: &KeyEvent) -> bool {
             }
         }
         KeyCode::Enter if !ctrl => insert_newline(app),
-        // Edit mode: Tab indents. Read mode's Tab (focus cycle) is taken before this (T21).
+        // Tab indents.
         KeyCode::Tab if !ctrl && !shift => insert_tab(app),
         KeyCode::Backspace if !ctrl => {
             if let Some(doc) = app.editable_doc() {

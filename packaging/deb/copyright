@@ -11,6 +11,13 @@ Comment: The vr-ide binary and the vr-server helpers statically link Rust
  Apache-2.0, BSD, Zlib, Unicode-3.0 and similar; Cargo.lock in the source
  tree lists them).
 
+Files: assets/fonts/VrIdeIcons.ttf
+Copyright: 2014 Ryan L McIntyre (Nerd Fonts; glyphs from Seti-UI, Devicons and others, each MIT)
+License: MIT
+Comment: Subset of Symbols Nerd Font Mono (https://github.com/ryanoasis/nerd-fonts),
+ embedded in the vr-ide binary for the window's file-type icons; licence text in
+ assets/fonts/VrIdeIcons-LICENSE.txt.
+
 Files: crates/vr-syntax/vendor/blade/*
 Copyright: 2023 Emran Mashhadi Ramezan
 License: MIT

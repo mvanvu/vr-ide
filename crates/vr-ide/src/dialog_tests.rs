@@ -210,7 +210,6 @@ fn two_modified() -> (tempfile::TempDir, App) {
     std::fs::write(d.path().join("b.txt"), "b\n").unwrap();
     typ(&mut app, "1");
     app.open_path(Path::new("b.txt")).unwrap();
-    crate::app_tests::ctrl_i(&mut app);
     typ(&mut app, "2");
     (d, app)
 }
@@ -362,7 +361,6 @@ fn save_as_prompt() {
     assert_eq!(app.active_name(), "sub/copy.txt");
     // An existing file is replaced only after a confirmation.
     std::fs::write(d.path().join("other.txt"), "keep\n").unwrap();
-    crate::app_tests::ctrl_i(&mut app);
     typ(&mut app, "y");
     app.run_command("file.save_as", CmdArgs::None);
     submit(&mut app, "other.txt");
@@ -417,7 +415,6 @@ fn modified_doc_changed_on_disk_prompts() {
     choose(&mut app, "Reload");
     assert_eq!(text(&app), "theirs\n");
     assert!(!app.active_doc().unwrap().is_modified());
-    crate::app_tests::ctrl_i(&mut app);
     app.handle_key(ctrl('z'));
     assert_eq!(text(&app), "mine old\n");
 
@@ -1001,7 +998,6 @@ fn save_as_onto_a_file_open_in_another_tab() {
     std::fs::write(&b, "b\n").unwrap();
     app.open_path(&b).unwrap();
     app.set_active(0);
-    crate::app_tests::ctrl_i(&mut app);
     typ(&mut app, "x");
     app.run_command("file.save_as", CmdArgs::None);
     submit(&mut app, "b.txt");
@@ -1016,10 +1012,8 @@ fn save_as_onto_a_file_open_in_another_tab() {
     let b = d.path().join("b.txt");
     std::fs::write(&b, "b\n").unwrap();
     app.open_path(&b).unwrap();
-    crate::app_tests::ctrl_i(&mut app);
     typ(&mut app, "y");
     app.set_active(0);
-    crate::app_tests::ctrl_i(&mut app);
     typ(&mut app, "x");
     app.run_command("file.save_as", CmdArgs::None);
     submit(&mut app, "b.txt");
@@ -1301,7 +1295,7 @@ fn keep_mine_recreating_a_deleted_file_brings_its_row_back() {
 }
 
 /// T21: the palette's key column shows each command's one key, in both keyboard modes;
-/// palette-only commands show none; the read-mode built-ins show theirs.
+/// palette-only commands show none.
 #[test]
 fn palette_key_column_shows_the_one_key() {
     for enhanced in [true, false] {
@@ -1317,10 +1311,10 @@ fn palette_key_column_shows_the_one_key() {
         {
             assert_eq!(keys(cmd), k, "{cmd} {enhanced}");
         }
-        assert_eq!(keys("editor.edit_mode"), "ctrl+i", "{enhanced}");
-        assert_eq!(keys("focus.cycle"), "tab", "{enhanced}");
+        assert_eq!(keys("edit.indent"), "tab", "{enhanced}");
         for cmd in [
             "search.project",
+            "focus.cycle",
             "search.replace_project",
             "file.reload",
             "explorer.new_folder",

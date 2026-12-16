@@ -141,6 +141,11 @@ impl Repo {
         self.git.shutdown();
     }
 
+    /// The canonical folder discovery started from.
+    pub(crate) fn start(&self) -> &Path {
+        &self.start
+    }
+
     /// True when this repo was found above the folder discovery started from (e.g. a dotfiles
     /// repo at `$HOME` for a workspace root without its own `.git`); the UI labels it "parent
     /// repo". Discovery resolved that folder already, so no lookup is made here.

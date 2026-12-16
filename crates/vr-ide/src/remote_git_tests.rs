@@ -248,7 +248,6 @@ fn remote_git_gutter_and_blame_come_from_the_server() {
         Some("Ann Author, 2 days ago • Add alpha")
     );
     // An edit: the server diffs the unsaved text against its index.
-    crate::app_tests::ctrl_i(&mut app);
     for c in "x".chars() {
         app.handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
     }
@@ -1366,7 +1365,6 @@ fn git_scopes_to_active_place() {
         status_text(a) == "on-server"
     });
     let local_asked = app.git.requests_sent();
-    crate::app_tests::ctrl_i(&mut app);
     app.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
     let on_srv = At::new(id, ps.clone());
     wait(&mut app, "the server marks", |a| {
@@ -1682,7 +1680,6 @@ fn remote_git_same_path_two_places_follow_their_own_place() {
     wait(&mut app, "local branch again", |a| status_text(a) == "main");
     assert_eq!(app.active_place(), PlaceId::LOCAL);
     // Edit the LOCAL doc: a mark appears for LOCAL only, the place's marks are unchanged.
-    crate::app_tests::ctrl_i(&mut app);
     app.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
     wait(&mut app, "local marks", |a| {
         crate::git::shown_marks_at(a, &k_loc).is_some_and(|m| m.len() == 1)

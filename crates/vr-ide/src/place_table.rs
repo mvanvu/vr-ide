@@ -28,8 +28,6 @@ pub enum Where {
 use Where::{Any, Local, LocalOnly, Placed};
 
 pub const REPLACE_FILES: Where = LocalOnly("Replace in files");
-/// The WORKSPACES section's Save current as… writes a file of this disk.
-pub const WORKSPACE_FILE: Where = LocalOnly("Saving a workspace file");
 pub const RECENT_WORKSPACES: Where = LocalOnly("Opening a recent workspace");
 /// SEC-R8: the folder picker lists the local disk, so a remote window never opens it.
 pub const LOCAL_FOLDER: Where = LocalOnly("Opening a local folder");
@@ -60,8 +58,6 @@ pub const COMMANDS: &[(&str, Where)] = &[
     ("edit.indent", Any),
     ("edit.outdent", Any),
     ("edit.toggle_comment", Any),
-    ("editor.edit_mode", Any),
-    ("editor.read_mode", Any),
     ("editor.toggle_blame", Placed),
     ("tab.next", Any),
     ("tab.prev", Any),

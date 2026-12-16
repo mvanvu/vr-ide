@@ -579,8 +579,8 @@ pub(crate) fn render_cells(
         .then(|| (area.x + cur.col as u16, area.y + cur.row as u16))
 }
 
-/// Status bar while the terminal has the focus: the TERM badge (read / edit mode do not apply
-/// inside a terminal), its title, and which terminal of how many at what size.
+/// Status bar while the terminal has the focus: the TERM badge, its title, and which terminal of
+/// how many at what size.
 pub fn render_status(buf: &mut Buffer, area: Rect, app: &App, theme: &Theme) {
     let width = usize::from(area.width);
     let p = &app.terminal;

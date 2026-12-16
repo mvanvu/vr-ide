@@ -7,7 +7,7 @@ pub mod edit;
 pub mod explorer;
 pub mod explorer_menu;
 pub mod explorer_ssh;
-pub mod explorer_ws;
+pub mod welcome_ws;
 pub mod file;
 pub mod find;
 pub mod nav;

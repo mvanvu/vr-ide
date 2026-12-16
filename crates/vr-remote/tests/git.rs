@@ -725,4 +725,74 @@ mod git {
         drop(r);
         server.end();
     }
+
+    #[test]
+    fn testkit_status_runs_on_the_server_and_truncates_at_the_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let repo = work.path().canonicalize().unwrap();
+        let git = |args: &[&str]| {
+            let ok = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&repo)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_AUTHOR_NAME", "t")
+                .env("GIT_AUTHOR_EMAIL", "t@e")
+                .env("GIT_COMMITTER_NAME", "t")
+                .env("GIT_COMMITTER_EMAIL", "t@e")
+                .status()
+                .unwrap()
+                .success();
+            assert!(ok, "git {args:?}");
+        };
+        git(&["init", "-q", "-b", "trunk"]);
+        std::fs::write(repo.join(".gitignore"), "build/\n").unwrap();
+        std::fs::write(repo.join("a.txt"), "one\n").unwrap();
+        git(&["add", "a.txt", ".gitignore"]);
+        git(&["commit", "-q", "-m", "c1"]);
+        std::fs::write(repo.join("a.txt"), "two\n").unwrap();
+        std::fs::create_dir_all(repo.join("src dir")).unwrap();
+        std::fs::write(repo.join("src dir/new file.rs"), "n\n").unwrap();
+        std::fs::create_dir_all(repo.join("build")).unwrap();
+        std::fs::write(repo.join("build/out"), "o\n").unwrap();
+        let (r, server) = vr_remote::testkit::remote(dir.path());
+        r.call(
+            Request::OpenRoot {
+                path: repo.as_os_str().as_encoded_bytes().to_vec(),
+            },
+            T,
+        )
+        .unwrap();
+        let opts = |max_output| vr_git::Options {
+            exec: Some(r.git_exec()),
+            max_output,
+            ..vr_git::Options::default()
+        };
+        let found = vr_git::Repo::discover_with(&repo, opts(64 << 20))
+            .unwrap()
+            .unwrap();
+        let s = found.status().unwrap();
+        assert!(!s.truncated());
+        let of = |p: &str| s.get(Path::new(p)).cloned();
+        assert_eq!(of("a.txt"), Some(vr_git::FileStatus::Modified));
+        assert_eq!(
+            of("src dir/new file.rs"),
+            Some(vr_git::FileStatus::Untracked)
+        );
+        assert_eq!(of("build/out"), Some(vr_git::FileStatus::Ignored));
+        assert!(s.folder_changed(Path::new("src dir")));
+        assert!(!s.folder_changed(Path::new("build")));
+        // The server's output cap reads as a truncated status, not an error (the cap still
+        // fits discovery's answer).
+        for i in 0..100 {
+            std::fs::write(repo.join(format!("untracked-file-{i:03}.txt")), "u\n").unwrap();
+        }
+        let small = vr_git::Repo::discover_with(&repo, opts(1024))
+            .unwrap()
+            .unwrap();
+        let s = small.status().unwrap();
+        assert!(s.truncated() && s.entries().is_empty());
+        drop(r);
+        server.end();
+    }
 }

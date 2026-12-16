@@ -1,6 +1,6 @@
 # Slash commands
 
-Open the command window with `F1` (anywhere) or `space` `space` (read mode), then type `/`.
+Open the command window with `F1` (anywhere), then type `/`.
 The list shows matching commands with their arguments.
 
 - `Tab` completes the command name, then its argument (paths, settings, and so on).
@@ -46,7 +46,7 @@ It keeps your files, layout and terminals, and runs each simple terminal command
   newest match.
 - `/sort`, `/unique`, `/trim`, `/indent` work on the selected lines. `/upper` and `/lower` work on
   the selection. With no selection they use the whole file.
-- These need edit mode (`ctrl+i`) and are one undo step.
+- These are one undo step.
 - `/indent 2|4|tab` re-indents the file. `/eol lf|crlf` converts line breaks.
 
 ## Git (read only)
