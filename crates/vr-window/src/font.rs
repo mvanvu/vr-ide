@@ -50,8 +50,9 @@ const PROBE: &str = "ấầẩẫậắằẳẵặếềểễệốồổỗ�
 /// Largest font size accepted, in points.
 const MAX_SIZE_PT: f32 = 200.0;
 
-/// Size of an icon glyph as a fraction of the cell height.
-const ICON_HEIGHT: f32 = 1.0;
+/// Largest ink height of an icon as a fraction of the cell height, leaving a margin above and
+/// below so the ink never meets the cell clip.
+const ICON_HEIGHT: f32 = 0.9;
 
 /// Pixels per point at scale 1 (96 dpi).
 const PX_PER_PT: f32 = 96.0 / 72.0;
@@ -454,39 +455,55 @@ impl FontSet {
         fit_height(images, height).into()
     }
 
-    /// An icon drawn from the bundled icon font at a size taken from the cell height, centred in
-    /// the cell and narrowed to the cell width when wider, so it stays inside one cell whatever
-    /// the primary family is.
+    /// An icon drawn from the bundled icon font, whatever the primary family is. The outline is
+    /// scaled uniformly by min(box width / ink width, [`ICON_HEIGHT`] × cell height / ink height),
+    /// so it keeps its shape and reaches either the box width or that share of the cell height,
+    /// then centred both ways. `box_width` is one cell or two.
     fn icon(&mut self, cluster: &str, box_width: i32) -> Option<Vec<GlyphImage>> {
+        let height = self.metrics.height as i32;
+        let max_height = (ICON_HEIGHT * height as f32).floor() as i32;
         let line_px = (self.font_px * self.config.line_height).round().max(1.0);
-        let px = (self.metrics.height as f32 * ICON_HEIGHT).max(1.0);
+        let mut px = height.max(1) as f32;
+        let mut images = self.icon_at(cluster, px)?;
+        let (left, top, right, bottom) = ink_box(&images);
+        let (ink_w, ink_h) = ((right - left).max(1), (bottom - top).max(1));
+        px *= (box_width as f32 / ink_w as f32).min(max_height as f32 / ink_h as f32);
+        // Rasterising can round the ink a pixel past the exact scale: shrink until it fits.
+        for _ in 0..8 {
+            images = self.icon_at(cluster, px.max(1.0))?;
+            let (left, top, right, bottom) = ink_box(&images);
+            if (right - left <= box_width && bottom - top <= max_height) || px <= 1.0 {
+                break;
+            }
+            px -= 1.0;
+        }
+        self.shaper.set_metrics(Metrics::new(self.font_px, line_px));
+        let (left, top, right, bottom) = ink_box(&images);
+        let dx = (box_width - (right - left)) / 2 - left;
+        let dy = (height - (bottom - top)) / 2 - top;
+        Some(
+            images
+                .into_iter()
+                .filter_map(|mut image| {
+                    image.left += dx;
+                    image.top += dy;
+                    crop(image, box_width, height)
+                })
+                .collect(),
+        )
+    }
+
+    /// The icon cluster shaped from the bundled face at `px` pixels per em; `None` when the face
+    /// does not hold it.
+    fn icon_at(&mut self, cluster: &str, px: f32) -> Option<Vec<GlyphImage>> {
         self.shaper.set_metrics(Metrics::new(px, px));
         let (images, own) = self.shape(cluster, crate::icons::FAMILY, GlyphStyle::default());
+        if own && !images.is_empty() {
+            return Some(images);
+        }
+        let line_px = (self.font_px * self.config.line_height).round().max(1.0);
         self.shaper.set_metrics(Metrics::new(self.font_px, line_px));
-        if !own || images.is_empty() {
-            return None;
-        }
-        let (top, bottom) = vertical_ink(&images);
-        let dy = (self.metrics.height as i32 - (bottom - top)) / 2 - top;
-        let moved = images
-            .into_iter()
-            .map(|mut i| {
-                i.top += dy;
-                i
-            })
-            .collect();
-        let mut fitted = fit_height(fit_width(moved, box_width), self.metrics.height as i32);
-        let left = fitted.iter().map(|i| i.left).min().unwrap_or(0);
-        let right = fitted
-            .iter()
-            .map(|i| i.left + i.width as i32)
-            .max()
-            .unwrap_or(0);
-        let dx = (box_width - (right - left)) / 2 - left;
-        for image in &mut fitted {
-            image.left += dx;
-        }
-        Some(fitted)
+        None
     }
 
     /// The images of `cluster` shaped in `family`, and whether every glyph came from that family
@@ -762,6 +779,77 @@ fn narrow(data: &[u8], from: usize, to: usize, channels: usize) -> Vec<u8> {
         .take(data.len().checked_div(stride).unwrap_or(0))
         .flat_map(|row| resample(row, from, to, channels))
         .collect()
+}
+
+/// The part of `image` inside a `width` × `height` box at the origin, so an empty border of the
+/// rasterised image does not reach past the cell; `None` when nothing is left.
+fn crop(image: GlyphImage, width: i32, height: i32) -> Option<GlyphImage> {
+    let (x0, y0) = (image.left.max(0), image.top.max(0));
+    let x1 = (image.left + image.width as i32).min(width);
+    let y1 = (image.top + image.height as i32).min(height);
+    if x1 <= x0 || y1 <= y0 {
+        return None;
+    }
+    if (x0, y0, x1, y1)
+        == (
+            image.left,
+            image.top,
+            image.left + image.width as i32,
+            image.top + image.height as i32,
+        )
+    {
+        return Some(image);
+    }
+    let unit = if image.color { 4 } else { 1 };
+    let stride = image.width as usize * unit;
+    let (from, to) = (
+        (x0 - image.left) as usize * unit,
+        (x1 - image.left) as usize * unit,
+    );
+    let data = (y0 - image.top..y1 - image.top)
+        .flat_map(|row| {
+            let start = row as usize * stride;
+            image.data[start + from..start + to].iter().copied()
+        })
+        .collect();
+    Some(GlyphImage {
+        left: x0,
+        top: y0,
+        width: (x1 - x0) as u32,
+        height: (y1 - y0) as u32,
+        color: image.color,
+        data,
+    })
+}
+
+/// (left, top, right, bottom) of the pixels with any coverage, right and bottom exclusive; the
+/// image boxes when nothing is inked.
+fn ink_box(images: &[GlyphImage]) -> (i32, i32, i32, i32) {
+    let mut found: Option<(i32, i32, i32, i32)> = None;
+    for image in images {
+        let channels = if image.color { 4 } else { 1 };
+        let width = image.width as usize;
+        for (i, px) in image.data.chunks_exact(channels).enumerate() {
+            if px[channels - 1] == 0 {
+                continue;
+            }
+            let x = image.left + (i % width) as i32;
+            let y = image.top + (i / width) as i32;
+            found = Some(found.map_or((x, y, x + 1, y + 1), |(l, t, r, b)| {
+                (l.min(x), t.min(y), r.max(x + 1), b.max(y + 1))
+            }));
+        }
+    }
+    found.unwrap_or_else(|| {
+        let (top, bottom) = vertical_ink(images);
+        let left = images.iter().map(|i| i.left).min().unwrap_or(0);
+        let right = images
+            .iter()
+            .map(|i| i.left + i.width as i32)
+            .max()
+            .unwrap_or(0);
+        (left, top, right, bottom)
+    })
 }
 
 /// (top, bottom) of the ink of some images, in their own coordinates.
@@ -1438,14 +1526,61 @@ mod icon_tests {
         }));
     }
 
-    #[test]
-    fn every_icon_draws_ink_inside_one_cell() {
-        for scale in [1.0, 1.5, 2.0] {
-            let (mut set, err) = FontSet::with_font_system(
+    /// [`ink_box`] of some images; `None` when nothing is inked.
+    fn inked_box(images: &[GlyphImage]) -> Option<(i32, i32, i32, i32)> {
+        images
+            .iter()
+            .any(|i| i.data.iter().any(|&a| a > 0))
+            .then(|| ink_box(images))
+    }
+
+    /// Width over height of the ink as the spread of its coverage, sqrt(var x / var y). Coverage is
+    /// the outline convolved with a one-pixel box, which keeps the centre and adds 1/12 px² to each
+    /// variance whatever the subpixel phase; taking that off leaves the outline's own spread, so a
+    /// glyph a few pixels tall is measured as truly as a large one.
+    fn aspect(images: &[GlyphImage]) -> f32 {
+        let (mut sum, mut sx, mut sy, mut sxx, mut syy) = (0.0f64, 0.0, 0.0, 0.0, 0.0);
+        for image in images {
+            let width = image.width as usize;
+            for (i, &a) in image.data.iter().enumerate() {
+                let a = f64::from(a);
+                let x = f64::from(image.left) + (i % width) as f64 + 0.5;
+                let y = f64::from(image.top) + (i / width) as f64 + 0.5;
+                sum += a;
+                sx += a * x;
+                sy += a * y;
+                sxx += a * x * x;
+                syy += a * y * y;
+            }
+        }
+        let var = |s: f64, ss: f64| ss / sum - (s / sum).powi(2) - 1.0 / 12.0;
+        (var(sx, sxx) / var(sy, syy)).sqrt() as f32
+    }
+
+    /// Width over height of the icon's outline, shaped large enough that pixels do not matter.
+    fn outline_aspect(set: &mut FontSet, cluster: &str) -> f32 {
+        set.shaper.set_metrics(Metrics::new(400.0, 400.0));
+        let (images, own) = set.shape(cluster, icons::FAMILY, GlyphStyle::default());
+        assert!(own, "{cluster:?} is not drawn from the icon face");
+        let line_px = (set.font_px * set.config.line_height).round().max(1.0);
+        set.shaper.set_metrics(Metrics::new(set.font_px, line_px));
+        aspect(&images)
+    }
+
+    fn icon_sets() -> impl Iterator<Item = FontSet> {
+        [1.0, 1.5, 2.0].into_iter().map(|scale| {
+            let (set, err) = FontSet::with_font_system(
                 without_installed_icons(true),
                 &FontConfig { scale, ..config() },
             );
             assert_eq!(err, None);
+            set
+        })
+    }
+
+    #[test]
+    fn every_icon_draws_ink_inside_one_cell() {
+        for mut set in icon_sets() {
             let m = set.metrics();
             for (name, ch) in icons::ALL {
                 let images = set.glyph(&ch.to_string(), GlyphStyle::default());
@@ -1467,19 +1602,70 @@ mod icon_tests {
                     "{name}: y {top}..{bottom} in {}",
                     m.height
                 );
+                let (l, t, r, b) = inked_box(images).unwrap_or_else(|| panic!("{name} is blank"));
                 assert!(
-                    images.iter().any(|i| i.data.iter().any(|&a| a > 0)),
-                    "{name} is blank"
-                );
-                assert!(
-                    (left + right - m.width as i32).abs() <= 1,
-                    "{name}: ink x {left}..{right} is not centred in {}",
+                    (l + r - m.width as i32).abs() <= 1,
+                    "{name}: ink x {l}..{r} is not centred in {}",
                     m.width
                 );
                 assert!(
-                    (bottom - top) * 10 >= m.height as i32 * 6,
-                    "{name}: ink height {} of {}",
-                    bottom - top,
+                    (t + b - m.height as i32).abs() <= 1,
+                    "{name}: ink y {t}..{b} is not centred in {}",
+                    m.height
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn every_icon_keeps_the_aspect_of_its_outline() {
+        for mut set in icon_sets() {
+            for (name, ch) in icons::ALL {
+                let cluster = ch.to_string();
+                let drawn = aspect(set.glyph(&cluster, GlyphStyle::default()));
+                let own = outline_aspect(&mut set, &cluster);
+                assert!(
+                    (drawn / own - 1.0).abs() <= 0.15,
+                    "{name}: ink aspect {drawn:.2}, outline {own:.2}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn no_icon_inks_the_top_or_bottom_row_of_its_cell() {
+        for mut set in icon_sets() {
+            let m = set.metrics();
+            for (name, ch) in icons::ALL {
+                let (_, t, _, b) = inked_box(set.glyph(&ch.to_string(), GlyphStyle::default()))
+                    .unwrap_or_else(|| panic!("{name} is blank"));
+                assert!(
+                    t >= 1 && b < m.height as i32,
+                    "{name}: ink rows {t}..{b} touch the clip of a {} px cell",
+                    m.height
+                );
+            }
+        }
+    }
+
+    /// Scaling keeps the outline's aspect, so an icon reaches only one side of its box: the cell
+    /// width for a wide glyph, 0.9 of the cell height for a tall one. A pixel of slack covers
+    /// rounding and the antialiased edge.
+    #[test]
+    fn every_icon_fills_the_cell_side_that_limits_a_uniform_scale() {
+        for mut set in icon_sets() {
+            let m = set.metrics();
+            for (name, ch) in icons::ALL {
+                let (l, t, r, b) = inked_box(set.glyph(&ch.to_string(), GlyphStyle::default()))
+                    .unwrap_or_else(|| panic!("{name} is blank"));
+                let full_width = r - l >= m.width as i32 - 2;
+                let full_height = (b - t) as f32 >= ICON_HEIGHT * m.height as f32 - 2.0;
+                assert!(
+                    full_width || full_height,
+                    "{name}: ink {}x{} in a {}x{} cell",
+                    r - l,
+                    b - t,
+                    m.width,
                     m.height
                 );
             }
