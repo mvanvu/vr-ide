@@ -54,10 +54,8 @@ pub struct Theme {
     pub indent_guide_active: Style,
     /// Matched characters in palette rows.
     pub matched: Style,
-    /// Where the keys go: the explorer separator and the terminal panel edge while focused.
+    /// Where the keys go: the tab marks of the document and terminal in use.
     pub focus: Style,
-    /// The 1 px line between panels at rest.
-    pub border: Style,
     /// A divider under the pointer or being dragged.
     pub sash: Style,
     /// The surface of the explorer and the terminal panel, a step darker than the editor.
@@ -392,7 +390,6 @@ mod tests {
             t.indent_guide_active,
             t.matched,
             t.focus,
-            t.border,
             t.sash,
             t.gutter_active,
             t.mode_term,
@@ -520,7 +517,10 @@ mod tests {
         // Not text: the sash must be seen on both surfaces it touches (3:1).
         // The explorer and terminal panel sit on the panel surface: its git tints, kind colours and
         // dim text keep the floors there.
-        for (name, s) in [("git_name_ok", t.git_name_ok), ("git_name_error", t.git_name_error)] {
+        for (name, s) in [
+            ("git_name_ok", t.git_name_ok),
+            ("git_name_error", t.git_name_error),
+        ] {
             v.push((name, fg(s), t.panel_bg, 4.5));
         }
         v.push(("dim/panel", fg(t.dim), t.panel_bg, 3.0));

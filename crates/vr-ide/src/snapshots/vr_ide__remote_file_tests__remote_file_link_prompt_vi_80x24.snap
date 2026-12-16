@@ -13,7 +13,7 @@ expression: screen
 "    f1  ┌ Liên kết ra ngoài không gian làm việc ───────────────────────┐        "
 "    ctrl│ k là liên kết tới ../outside.txt, nằm ngoài thư mục không    │        "
 "        │ gian làm việc trên devbox. Mở từ đó? Lưu qua liên kết này    │        "
-"        │ vẫn bị từ chối.                                              │        "
+"    Mẹo │ vẫn bị từ chối.                                              │        "
 "        │                                                              │        "
 "        │ [Mở] [Hủy]                                                   │        "
 " >_ ws x└──────────────────────────────────────────────────────────────┘rl+` ẩn "

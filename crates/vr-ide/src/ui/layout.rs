@@ -24,6 +24,18 @@ pub struct AppLayout {
     pub status: Rect,
 }
 
+impl AppLayout {
+    /// The part of the tab row that is drawn and hit-tested: the tab bar belongs to the editor
+    /// part, so with a panel on the right it ends at the gap. `tabs` itself stays as is for the
+    /// drag maths.
+    pub fn tabs_strip(&self) -> Rect {
+        Rect {
+            width: self.tabs.width.min(self.editor.width),
+            ..self.tabs
+        }
+    }
+}
+
 /// What the side column shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Side {

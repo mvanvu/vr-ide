@@ -519,7 +519,6 @@ impl PixelBackend {
                 self.canvas.draw_glyph(image, ox, oy, rect, fg);
             }
         }
-        self.decorate(rect);
         let line = |offset: i32| {
             PixelRect::new(
                 rect.x,
@@ -560,6 +559,8 @@ impl PixelBackend {
             }
             Some(CursorShape::Block) | None => {}
         }
+        // Last, so the cursor and the text decorations stay inside the card's border.
+        self.decorate(rect);
         self.damage(row, rect);
     }
 
@@ -579,7 +580,8 @@ impl PixelBackend {
         let Some(style) = self.card_style else {
             return;
         };
-        for card in self.cards.clone() {
+        for i in 0..self.cards.len() {
+            let card = self.cards[i];
             let g = Geometry::new(&card, &self.layout);
             let area = g.outer.intersect(&clip);
             let calm = g.untouched();
@@ -638,11 +640,15 @@ impl PixelBackend {
     /// (the part grown into the gap) is that cell's colour.
     fn repaint_card_neighbours(&mut self, col: u16, row: u16) {
         let (cols, rows) = (i32::from(self.layout.cols), i32::from(self.layout.rows));
-        for card in self.cards.clone() {
+        for i in 0..self.cards.len() {
+            let card = self.cards[i];
             let (c0, r0) = (i32::from(card.col), i32::from(card.row));
             let (c1, r1) = (c0 + i32::from(card.cols), r0 + i32::from(card.rows));
             let (c, r) = (i32::from(col), i32::from(row));
-            let edge = c >= c0 && c < c1 && r >= r0 && r < r1
+            let edge = c >= c0
+                && c < c1
+                && r >= r0
+                && r < r1
                 && (c == c0 || c == c1 - 1 || r == r0 || r == r1 - 1);
             if !edge {
                 continue;

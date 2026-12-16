@@ -360,6 +360,10 @@ mod place_fs {
             self.hit(p);
             Ok(Seen::remote(vec![1]))
         }
+        fn read_bytes(&self, p: &Path, _: u64) -> Result<(Vec<u8>, Seen), DocError> {
+            self.hit(p);
+            Ok((b"remote\n".to_vec(), Seen::remote(vec![1])))
+        }
         fn reload_doc(&self, doc: &mut Document) -> Result<(), DocError> {
             self.hit(doc.path.as_deref().unwrap_or(Path::new("")));
             Ok(())
@@ -430,6 +434,7 @@ mod place_fs {
     fn refuses_all(fs: &PlaceFs, foreign: &At, own: &At, doc: &mut Document) {
         unsupported_doc(fs.open_doc(foreign, 1 << 20, true));
         unsupported_doc(fs.seen(foreign));
+        unsupported_doc(fs.read_bytes(foreign, 1 << 20));
         unsupported_doc(fs.save_doc(doc, PlaceSave::Checked(foreign)));
         unsupported_doc(fs.save_doc(doc, PlaceSave::As(&foreign.join("new.txt"))));
         let seen = Seen::remote(vec![9]);
@@ -632,6 +637,23 @@ mod place_fs {
     }
 
     #[test]
+    fn local_read_bytes_reads_a_file_and_refuses_a_link_at_the_path() {
+        let (_d, root) = local_tree();
+        let outside = tempfile::tempdir().unwrap();
+        let secret = outside.path().join("secret.txt");
+        fs::write(&secret, "secret\n").unwrap();
+        std::os::unix::fs::symlink(&secret, root.join("link.txt")).unwrap();
+        let local = LocalFs::new();
+        let (bytes, seen) = local.read_bytes(&root.join("a.txt"), 1 << 20).unwrap();
+        assert_eq!(bytes, b"a\n");
+        assert_eq!(seen, local.seen(&root.join("a.txt")).unwrap());
+        match local.read_bytes(&root.join("link.txt"), 1 << 20) {
+            Err(DocError::Io(e)) => assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput),
+            other => panic!("a link at the path was read: {other:?}"),
+        }
+    }
+
+    #[test]
     fn placefs_remote_refuses_the_local_id_and_a_local_file_system() {
         let spy: Arc<dyn WorkspaceFs> = Arc::new(Spy::default());
         assert!(PlaceFs::remote(PlaceId::LOCAL, spy.clone()).is_none());
@@ -734,6 +756,7 @@ mod place_fs {
         unsupported_doc(fs.open_doc(server, 1 << 20, false));
         unsupported_doc(fs.open_doc(server, 1 << 20, true));
         unsupported_doc(fs.seen(server));
+        unsupported_doc(fs.read_bytes(server, 1 << 20));
         let err = fs.children(&dir, &dir, true, true).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::Unsupported);
         let own_dir = own.parent().unwrap();

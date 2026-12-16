@@ -2,11 +2,11 @@
 source: crates/vr-ide/src/terminal_full_tests.rs
 expression: t.backend()
 ---
-"▾ project-a          main.rs x  >_ web-prod [starting] x                        "
-"    main.rs         Starting the shell on web-prod…                             "
+"WORKSPACES       +   main.rs x  >_ web-prod [starting] x                        "
+"▾ project-a         Starting the shell on web-prod…                             "
+"    main.rs                                                                     "
 "SSH              +                                                              "
 "▸ ● web-prod                                                                    "
-"                                                                                "
 "                                                                                "
 "                                                                                "
 "                                                                                "

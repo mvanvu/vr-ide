@@ -2,8 +2,9 @@
 source: crates/vr-ide/src/explorer_tests.rs
 expression: term.backend()
 ---
-"▾ w                  a.rs x                                                     "
-"  ▸ src               1 src/a.rs                                                "
+"KHÔNG GIAN LÀM … +   a.rs x                                                     "
+"▾ w                   1 src/a.rs                                                "
+"  ▸ src                                                                         "
 "    local-only.txt                                                              "
 "SSH              +                                                              "
 "▸ ◌ srv-1  host.ex…                                                             "
@@ -14,7 +15,6 @@ expression: term.backend()
 "  40 %                                                                          "
 "▸ ◌ srv-4  host.ex…                                                             "
 "  đang khởi động…                                                               "
-"                                                                                "
 "                                                                                "
 "                                                                                "
 "                                                                                "

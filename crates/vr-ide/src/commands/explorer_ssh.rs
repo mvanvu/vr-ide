@@ -10,10 +10,14 @@ use crate::i18n::{self, Lang};
 use crate::ssh_conn::model::{Busy, ConnId, ConnState, Fail, Rejected, SecretKind, SshAction};
 use crate::ssh_conn::store::Refused;
 
-/// The kind of a section row of the explorer: the SSH section's rows (no selection, no file
-/// command, their own Enter, click and menu).
+/// The kind of a section row of the explorer: the WORKSPACES section's header and add row and
+/// the SSH section's rows (no selection, no file command, their own Enter, click and menu).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SshRowKind {
+    /// The WORKSPACES header (its `+` adds a workspace folder).
+    WorkspacesHeader,
+    /// The WORKSPACES add row, shown while the window has no folder.
+    WorkspacesAdd,
     Header,
     AddRow,
     StoreError,

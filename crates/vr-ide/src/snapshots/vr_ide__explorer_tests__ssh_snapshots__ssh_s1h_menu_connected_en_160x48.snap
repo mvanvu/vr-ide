@@ -2,8 +2,9 @@
 source: crates/vr-ide/src/explorer_tests.rs
 expression: term.backend()
 ---
-"▾ w                                      a.rs x                                                                                                                 "
-"  ▸ src                                   1 src/a.rs                                                                                                            "
+"WORKSPACES                           +   a.rs x                                                                                                                 "
+"▾ w                                       1 src/a.rs                                                                                                            "
+"  ▸ src                                                                                                                                                         "
 "    local-only.txt                                                                                                                                              "
 "SSH                                  +                                                                                                                          "
 "▾ ● web-prod  host.example                                                                                                                                      "
@@ -13,7 +14,6 @@ expression: term.backend()
 "  │ Edit…           │                                                                                                                                           "
 "  │ Remove…         │                                                                                                                                           "
 "  └─────────────────┘                                                                                                                                           "
-"                                                                                                                                                                "
 "                                                                                                                                                                "
 "                                                                                                                                                                "
 "                                                                                                                                                                "

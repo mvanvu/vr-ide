@@ -25,9 +25,7 @@ pub(crate) const HOT_V: char = '\u{2590}';
 pub(crate) const HOT_H: char = '\u{2584}';
 
 #[cfg(feature = "window")]
-const _: () = assert!(
-    HOT_V == vr_window::DIVIDER_V_HOT && HOT_H == vr_window::DIVIDER_H_HOT
-);
+const _: () = assert!(HOT_V == vr_window::DIVIDER_V_HOT && HOT_H == vr_window::DIVIDER_H_HOT);
 
 /// How long the pointer rests on a divider before it is drawn in the sash colour: VS Code's
 /// `globalHoverDelay` (`sash.ts`). A drag lights it at once and the pointer shape needs no delay.

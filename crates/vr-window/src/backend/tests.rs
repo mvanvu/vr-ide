@@ -1164,3 +1164,24 @@ fn removing_the_cards_gives_back_square_corners() {
     b.set_cards(Vec::new(), card_style());
     assert_eq!(b.canvas().pixel(left.x, left.y), 0x18_1818);
 }
+
+#[test]
+fn a_bar_or_outline_cursor_in_an_edge_cell_keeps_the_card_border_visible() {
+    let mut b = two_cards();
+    let mut p = palette();
+    p.cursor = Some(0x00_ff00);
+    b.set_palette(p);
+    b.show_cursor().unwrap();
+    b.set_cursor_position((0, 2)).unwrap();
+    let rect = b.layout().cell_rect(0, 2, 1);
+    let mid = rect.y + rect.height / 2;
+    for shape in [CursorShape::Bar, CursorShape::HollowBlock] {
+        b.set_cursor_shape(shape);
+        b.flush().unwrap();
+        assert_eq!(
+            b.canvas().pixel(rect.x, mid),
+            blend(0x00_ff00, 0xcc_cccc, BORDER_ALPHA),
+            "{shape:?}: the border is drawn over the cursor"
+        );
+    }
+}

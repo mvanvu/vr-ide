@@ -2,11 +2,11 @@
 source: crates/vr-ide/src/terminal_full_tests.rs
 expression: t.backend()
 ---
-"▾ project-a          >_ customer-portal… x  >_ customer-portal… (2) x           "
-"    main.rs         deploy@app-01:/srv/project-a$ ls                            "
-"SSH              +  app  docker-compose.yml  logs                               "
-"▸ ● customer-porta… deploy@app-01:/srv/project-a$                               "
-"                                                                                "
+"KHÔNG GIAN LÀM … +   >_ customer-portal… x  >_ customer-portal… (2) x           "
+"▾ project-a         deploy@app-01:/srv/project-a$ ls                            "
+"    main.rs         app  docker-compose.yml  logs                               "
+"SSH              +  deploy@app-01:/srv/project-a$                               "
+"▸ ● customer-porta…                                                             "
 "                                                                                "
 "                                                                                "
 "                                                                                "

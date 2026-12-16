@@ -1,5 +1,6 @@
 //! Rendering. `render` draws the whole frame from `App` and records the layout it used.
 
+pub mod changes_view;
 pub mod dialog;
 pub mod editor_marks;
 pub mod editor_view;
@@ -19,7 +20,6 @@ pub mod terminal_view;
 pub mod welcome;
 
 use ratatui::Frame;
-use ratatui::layout::Rect;
 
 use crate::app::App;
 use crate::theme::Theme;
@@ -69,7 +69,9 @@ fn draw_layers(frame: &mut Frame, app: &mut App, theme: &Theme) {
         return;
     }
     let notice_rows = status_bar::notice_rows(app, area.width);
-    let side = if app.explorer.visible {
+    let side = if app.changes.shown {
+        layout::Side::Explorer
+    } else if app.explorer.visible {
         crate::commands::explorer::ensure_loaded(app);
         layout::Side::Explorer
     } else {
@@ -100,14 +102,14 @@ fn draw_layers(frame: &mut Frame, app: &mut App, theme: &Theme) {
     layout::grow_find_box(&mut layout, list_rows);
     app.layout = layout;
     app.cards = layout::cards(&layout);
-    explorer::render(frame.buffer_mut(), layout.explorer, app, theme);
+    if app.changes.shown {
+        changes_view::render(frame.buffer_mut(), layout.explorer, app, theme);
+    } else {
+        explorer::render(frame.buffer_mut(), layout.explorer, app, theme);
+    }
     explorer_surface(frame.buffer_mut(), layout.explorer, theme);
     // The tab bar belongs to the editor part: with a panel on the right it ends at the gap.
-    let tabs_area = Rect {
-        width: layout.tabs.width.min(layout.editor.width),
-        ..layout.tabs
-    };
-    let strip_field = tabs::render(frame.buffer_mut(), tabs_area, app, theme);
+    let strip_field = tabs::render(frame.buffer_mut(), layout.tabs_strip(), app, theme);
     find_bar::render(frame, layout.find_bar, app, theme);
     editor_view::render(frame, layout.editor, app, theme);
     terminal_view::render(frame, layout.terminal, app, theme);

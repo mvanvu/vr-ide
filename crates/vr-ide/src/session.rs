@@ -1191,14 +1191,17 @@ fn remember_open(app: &mut App, section: &SshConnSection) {
 }
 
 /// A11: a window with no folder and at least one saved connection starts with the explorer
-/// shown and focused, its cursor on the SSH header (the first row without a folder). Any other
-/// window keeps the explorer as it was.
+/// shown and focused, its cursor on the SSH header (below the WORKSPACES header and add row).
+/// Any other window keeps the explorer as it was.
 fn show_ssh_at_start(app: &mut App, saved: usize) {
     if saved == 0 || !app.workspace.is_empty() {
         return;
     }
     app.explorer.visible = true;
     crate::commands::explorer::ensure_loaded(app);
+    // The sections are drawn now, so the cursor lands on the SSH header; the first tick's view
+    // keeps it there (the header's row is the same).
+    crate::ssh_conn::actions::show_section(app);
     app.focus = Focus::Explorer;
     let ex = &mut app.explorer;
     ex.cursor = (ex.rows.iter())

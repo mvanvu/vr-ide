@@ -511,6 +511,12 @@ impl App {
             // The cursor row's place: a row (or header) of an `SSH: <target>` section is that
             // place's; a row of the window's own tree, or no row, is LOCAL's.
             Focus::Explorer => Some(self.explorer.cursor_place()),
+            // The changes list: the cursor row's place; no file row, the active document's.
+            Focus::Changes => self
+                .changes
+                .selected()
+                .map(|c| c.place)
+                .or_else(|| self.doc_place()),
             Focus::Editor | Focus::FindBar | Focus::Search | Focus::Palette => {
                 // An SSH tab shown in the editor area is the active tab: its connection's
                 // place, kept even while that place is gone, so it never falls back to LOCAL

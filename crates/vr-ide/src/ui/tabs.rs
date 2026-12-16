@@ -93,6 +93,16 @@ fn label<'a>(app: &'a App, i: usize, tag: Option<&str>, theme: &Theme) -> Vec<Sp
         theme.tab_inactive
     };
     let name = match app.views.get(i).and_then(|v| v.title) {
+        // The diff tab is named after the file it shows.
+        Some(title) if title == crate::changes::DIFF_TITLE => app
+            .changes
+            .diff
+            .as_ref()
+            .and_then(|d| d.change.rel.file_name())
+            .map_or_else(
+                || title.into(),
+                |n| format!("± {}", n.to_string_lossy()).into(),
+            ),
         Some(title) => title.into(),
         None => doc
             .path

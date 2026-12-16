@@ -83,12 +83,31 @@ impl Geometry {
             u32::from(card.rows) * m.height,
         );
         let line = m.line.max(1);
-        let grow = |cell: u32| cell.saturating_sub(GAP * line) / 2;
-        let (gx, gy) = (grow(m.width), grow(m.height));
-        let left = if card.gaps.left { gx } else { 0 };
-        let right = if card.gaps.right { gx } else { 0 };
-        let top = if card.gaps.top { gy } else { 0 };
-        let bottom = if card.gaps.bottom { gy } else { 0 };
+        // The card before a gap takes the odd pixel, so exactly GAP px stay between two cards.
+        let share = |cell: u32, first: bool| {
+            let free = cell.saturating_sub(GAP * line);
+            if first { free - free / 2 } else { free / 2 }
+        };
+        let left = if card.gaps.left {
+            share(m.width, false)
+        } else {
+            0
+        };
+        let right = if card.gaps.right {
+            share(m.width, true)
+        } else {
+            0
+        };
+        let top = if card.gaps.top {
+            share(m.height, false)
+        } else {
+            0
+        };
+        let bottom = if card.gaps.bottom {
+            share(m.height, true)
+        } else {
+            0
+        };
         let outer = PixelRect::new(
             cells.x.saturating_sub(left),
             cells.y.saturating_sub(top),
@@ -215,6 +234,42 @@ mod tests {
         };
         let h = Geometry::new(&right, &grid());
         assert_eq!(h.outer.x - g.outer.right(), GAP);
+    }
+
+    #[test]
+    fn an_odd_cell_still_leaves_exactly_four_px_between_two_cards() {
+        let mut odd = grid();
+        odd.cell.width = 11;
+        odd.cell.height = 21;
+        let before = Card {
+            gaps: Gaps {
+                right: true,
+                bottom: true,
+                ..Gaps::default()
+            },
+            ..card(Gaps::default())
+        };
+        let after_right = Card {
+            col: 13,
+            gaps: Gaps {
+                left: true,
+                ..Gaps::default()
+            },
+            ..card(Gaps::default())
+        };
+        let after_below = Card {
+            row: 7,
+            gaps: Gaps {
+                top: true,
+                ..Gaps::default()
+            },
+            ..card(Gaps::default())
+        };
+        let a = Geometry::new(&before, &odd);
+        let r = Geometry::new(&after_right, &odd);
+        let b = Geometry::new(&after_below, &odd);
+        assert_eq!(r.outer.x - a.outer.right(), GAP);
+        assert_eq!(b.outer.y - a.outer.bottom(), GAP);
     }
 
     #[test]

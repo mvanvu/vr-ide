@@ -23,7 +23,7 @@ With no file open you see your project, the keys to start with, your recent work
 
 `vr-ide --session` with no saved session starts with no folder.
 
-- Click `+ Add workspace` to pick a folder.
+- Click `+ Add workspace` (welcome screen or explorer) to pick a folder.
 - Terminals start in your home folder.
 - Search, replace, New File and New Folder ask you to add a folder first (`+ Add workspace` on the welcome screen).
 
@@ -44,11 +44,25 @@ With no file open you see your project, the keys to start with, your recent work
 
 - `vr-ide dir1 dir2 …` opens each folder as a root of one workspace.
 - `vr-ide team.vr-workspace` opens the folders listed in that file.
+- The explorer's **WORKSPACES** section shows each folder with its tree. Click a folder to fold or unfold it.
+- Click `+` on the WORKSPACES line to add a folder.
 - A missing folder is marked `(missing)`.
 - Copy and paste work across folders. Moving between them is refused.
 - Right-click a folder at the top of the tree: **Add Folder to Workspace…** picks one more folder;
   **Remove Folder from Workspace** takes that folder out (nothing on disk changes; the last folder
   stays).
+
+### SSH hosts and tips
+
+The welcome screen lists your saved SSH hosts under the recent workspaces, one per line. A connected host is marked `●`.
+
+- Click a host line to connect to it.
+- Click `Connect SSH…` (next to `+ Add workspace`, with no folder open) to add a connection.
+- One tip line shows a key from your keymap; it changes on each start.
+
+### Moving with the keyboard
+
+With no file open, `up` and `down` move through the workspace and host lines and `enter` opens the selected one. A list longer than the screen scrolls as you move.
 
 ### Recent workspaces
 
@@ -151,6 +165,13 @@ vr-ide installs one small helper in `~/.vr-ide-server` on the server. Remove it 
 ## Git
 
 The gutter marks changed lines and the status bar shows the branch with `↑n ↓n`. `git_inline_blame = true` shows blame on the cursor line. `shift+f2` shows or hides a blame column. vr-ide only reads the repository; use a terminal to stage, commit, push or pull.
+
+- `ctrl+shift+g` lists the changed files of every open folder in the side column. Press it again to go back.
+- `enter` or a click on a file opens its diff in a tab: added lines green, removed lines red.
+- `k` keeps a change: the file leaves the list until it changes again.
+- `r` puts the file back to the last commit after you confirm. A file not in the last commit goes to the trash.
+- Before a revert, your current text is saved as a recovery copy. The notice names it.
+- Revert never touches the staging area: a staged change stays staged.
 
 ## Clipboard
 

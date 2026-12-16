@@ -2,12 +2,12 @@
 source: crates/vr-ide/src/terminal_full_tests.rs
 expression: t.backend()
 ---
-"▾ project-a          main.rs x  >_ web-prod [mất kết nối] x                     "
-"    main.rs         deploy@app-01:/srv/project-a$ ls                            "
-"SSH              +  app  docker-compose.yml  logs                               "
-"▸ ! web-prod        deploy@app-01:/srv/project-a$                               "
+"KHÔNG GIAN LÀM … +   main.rs x  >_ web-prod [mất kết nối] x                     "
+"▾ project-a         deploy@app-01:/srv/project-a$ ls                            "
+"    main.rs         app  docker-compose.yml  logs                               "
+"SSH              +  deploy@app-01:/srv/project-a$                               "
+"▸ ! web-prod                                                                    "
 "  mất kết nối                                                                   "
-"                                                                                "
 "                                                                                "
 "                                                                                "
 "                                                                                "

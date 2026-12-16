@@ -5,18 +5,19 @@
 
 pub mod app;
 mod app_workspace;
+pub mod changes;
 pub mod cli;
 pub mod clipboard;
 pub mod commands;
 mod config_reload;
 pub mod desktop;
 pub mod detach;
+pub mod divider;
 pub mod event_loop;
 pub mod folder_picker;
 pub mod frontend;
 pub mod git;
 pub mod i18n;
-pub mod divider;
 pub mod links;
 pub mod monitor;
 pub mod newest;
@@ -44,6 +45,8 @@ mod app_tests;
 #[cfg(test)]
 mod blame_column_tests;
 #[cfg(test)]
+mod changes_tests;
+#[cfg(test)]
 mod completion_tests;
 #[cfg(test)]
 mod config_reload_tests;
@@ -55,6 +58,8 @@ mod desktop_tests;
 mod detach_tests;
 #[cfg(test)]
 mod dialog_tests;
+#[cfg(test)]
+mod divider_tests;
 #[cfg(test)]
 mod empty_workspace_tests;
 #[cfg(test)]
@@ -130,14 +135,14 @@ mod terminal_tab_drag_tests;
 mod terminal_tests;
 #[cfg(test)]
 mod tmp_tests;
-#[cfg(test)]
-mod divider_tests;
 #[cfg(all(test, feature = "window"))]
 mod window_frontend_tests;
 #[cfg(test)]
 mod workspace_tests;
 #[cfg(test)]
 mod workspace_ui_tests;
+#[cfg(test)]
+mod workspaces_section_tests;
 
 #[cfg(test)]
 mod remote_setting_tests;

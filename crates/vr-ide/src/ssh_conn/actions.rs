@@ -280,7 +280,7 @@ fn reload_store(app: &mut App) {
 /// per id), by name. While the store file is refused, its reason row, and of the connections
 /// only those that are up or connecting, so they can still be reached (a refusal read during the
 /// run). A window without a state folder has no store, so its section is left as it is.
-pub(super) fn show_section(app: &mut App) {
+pub(crate) fn show_section(app: &mut App) {
     if app.state_dir.is_none() {
         return;
     }

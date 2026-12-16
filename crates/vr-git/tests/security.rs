@@ -28,6 +28,8 @@ fn read_everything(r: &Repo, file: &str) {
     let _ = r.file_blame(p, "x\ny\n");
     let _ = r.line_changes(p, "x\ny\n");
     let _ = r.status();
+    let _ = r.head_blob(p);
+    let _ = r.has_filter(p);
 }
 
 /// Plain git with the fixture env; its exit status does not matter.

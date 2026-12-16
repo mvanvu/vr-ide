@@ -81,7 +81,11 @@ fn a_bottom_panels_line_grabs_with_the_empty_tab_bar_but_not_the_text_around_it(
     let empty = |off: u16| off >= 20;
     let at = |c, r| divider::hit(&layout, c, r, empty);
     assert_eq!(at(5, 21), Some(Divider::Horizontal), "on the line");
-    assert_eq!(at(60, 22), Some(Divider::Horizontal), "empty tab bar, one cell under");
+    assert_eq!(
+        at(60, 22),
+        Some(Divider::Horizontal),
+        "empty tab bar, one cell under"
+    );
     assert_eq!(at(5, 22), None, "a tab is not a grab");
     assert_eq!(at(5, 20), None, "editor text above the line");
     assert_eq!(at(60, 23), None, "terminal text under the bar");
@@ -97,7 +101,11 @@ fn hover_is_set_on_the_line_and_cleared_when_the_pointer_leaves_it() {
     assert_eq!(app.divider_active(), None);
     assert_eq!(app.pointer(), Pointer::Text);
     mv(&mut app, sep.x, 10);
-    assert_eq!(app.pointer(), Pointer::EwResize, "the pointer shape needs no delay");
+    assert_eq!(
+        app.pointer(),
+        Pointer::EwResize,
+        "the pointer shape needs no delay"
+    );
     assert_eq!(app.divider_active(), None, "the accent waits for the delay");
     rest(&mut app);
     assert_eq!(app.divider_active(), Some(Divider::Vertical));
@@ -125,7 +133,11 @@ fn a_drag_keeps_the_accent_and_the_pointer_wherever_it_goes_and_the_release_ends
     mouse(&mut app, MK::Down(MB::Left), sep.x, 10);
     assert_eq!(app.divider_active(), Some(Divider::Vertical));
     mouse(&mut app, MK::Drag(MB::Left), sep.x - 20, 12);
-    assert_eq!(app.divider_active(), Some(Divider::Vertical), "dragged far off the line");
+    assert_eq!(
+        app.divider_active(),
+        Some(Divider::Vertical),
+        "dragged far off the line"
+    );
     assert_eq!(app.pointer(), Pointer::EwResize);
     // The release lands away from the new line: no accent is left behind.
     mouse(&mut app, MK::Up(MB::Left), 5, 12);
@@ -237,8 +249,15 @@ fn step_asks_for_a_pointer_shape_only_when_it_changes() {
         })
     };
     let mut go = |events: Vec<Event>| {
-        crate::event_loop::step(&mut t, &mut f, &mut s, &mut app, events, std::time::Instant::now())
-            .unwrap();
+        crate::event_loop::step(
+            &mut t,
+            &mut f,
+            &mut s,
+            &mut app,
+            events,
+            std::time::Instant::now(),
+        )
+        .unwrap();
     };
     go(vec![]);
     go(vec![ev(MK::Moved, sep.x, 10)]);
@@ -246,7 +265,10 @@ fn step_asks_for_a_pointer_shape_only_when_it_changes() {
     go(vec![ev(MK::Moved, sep.x, 12)]);
     go(vec![ev(MK::Moved, 3, 12)]);
     go(vec![ev(MK::Moved, 4, 12)]);
-    assert_eq!(f.pointers, [Pointer::Text, Pointer::EwResize, Pointer::Text]);
+    assert_eq!(
+        f.pointers,
+        [Pointer::Text, Pointer::EwResize, Pointer::Text]
+    );
 }
 
 // ---- terminal pointer shapes (OSC 22) -----------------------------------------------------
@@ -266,7 +288,10 @@ fn osc22_is_sent_only_to_terminals_that_take_it() {
     assert!(osc22_supported(env(&[("TERM_PROGRAM", "ghostty")])));
     assert!(osc22_supported(env(&[("XTERM_VERSION", "XTerm(390)")])));
     assert!(!osc22_supported(env(&[("TERM", "xterm-256color")])));
-    assert!(!osc22_supported(env(&[("TERM", "screen"), ("TERM_PROGRAM", "tmux")])));
+    assert!(!osc22_supported(env(&[
+        ("TERM", "screen"),
+        ("TERM_PROGRAM", "tmux")
+    ])));
     assert!(!osc22_supported(env(&[("KITTY_WINDOW_ID", "")])));
     assert!(!osc22_supported(env(&[])));
 }
@@ -332,4 +357,78 @@ fn render_hovered_divider_snapshots() {
         let t = draw(&mut app, w, h);
         insta::assert_snapshot!(format!("divider_hover_right_{w}x{h}"), t.backend());
     }
+}
+
+// ---- tab bar beside a right panel -----------------------------------------------------------
+
+/// Many documents open, a panel on the right: the tab bar is drawn only as wide as the editor.
+fn overflowing_tabs_app() -> (tempfile::TempDir, App) {
+    let (d, mut app, _) = term_app();
+    for i in 0..14 {
+        let path = d.path().join(format!("d{i}.txt"));
+        std::fs::write(&path, "x\n").unwrap();
+        app.open_path(&path).unwrap();
+    }
+    app.terminal.tabs.push(fake_tab("sh", TermStatus::Running));
+    app.terminal.visible = true;
+    app.terminal.position = TerminalPosition::Right;
+    app.explorer.visible = false;
+    draw(&mut app, 120, 30);
+    (d, app)
+}
+
+#[test]
+fn a_tab_click_hits_the_tab_drawn_under_the_pointer_beside_a_right_panel() {
+    let (_d, mut app) = overflowing_tabs_app();
+    let strip = app.layout.tabs_strip();
+    assert!(strip.width < app.layout.tabs.width, "the bar is narrowed");
+    assert!(
+        crate::ui::tabs::positions(&app, strip.width).len() < 14,
+        "the bar scrolls"
+    );
+    // Clicking a tab moves the bar, so the drawn tabs are read again before every click.
+    for round in 0..6 {
+        let t = draw(&mut app, 120, 30);
+        let others: Vec<_> = crate::ui::tabs::positions(&app, strip.width)
+            .into_iter()
+            .filter(|p| p.0 != app.active)
+            .collect();
+        let (i, start, _) = others[round % others.len()];
+        let x = strip.x + start + 1;
+        let first = t.backend().buffer()[(x, strip.y)].symbol().to_string();
+        assert!(!first.trim().is_empty(), "a label is drawn at tab {i}");
+        mouse(&mut app, MK::Down(MB::Left), x, strip.y);
+        mouse(&mut app, MK::Up(MB::Left), x, strip.y);
+        assert_eq!(app.active, i, "clicked the drawn tab {i}");
+    }
+}
+
+#[test]
+fn a_click_on_a_drawn_close_mark_closes_that_tab_beside_a_right_panel() {
+    let (_d, mut app) = overflowing_tabs_app();
+    let strip = app.layout.tabs_strip();
+    let (i, ..) = *crate::ui::tabs::positions(&app, strip.width)
+        .iter()
+        .find(|(i, ..)| {
+            crate::ui::tabs::close_offset(&app, *i, strip.width).is_some() && *i != app.active
+        })
+        .unwrap();
+    let x = crate::ui::tabs::close_offset(&app, i, strip.width).unwrap();
+    let name = app.docs[i].path.clone();
+    mouse(&mut app, MK::Down(MB::Left), strip.x + x, strip.y);
+    assert!(app.docs.iter().all(|d| d.path != name), "tab {i} closed");
+    assert_eq!(app.docs.len(), 13);
+}
+
+#[test]
+fn the_accent_lights_after_exactly_the_sash_delay() {
+    let (_d, mut app) = right_app(120, 40);
+    let sep = app.layout.terminal_sep;
+    mv(&mut app, sep.x, 10);
+    let since = app.divider_since.expect("hover started");
+    let ms = std::time::Duration::from_millis;
+    app.tick_divider_hover(since + ms(299));
+    assert_eq!(app.divider_active(), None, "299 ms: still waiting");
+    app.tick_divider_hover(since + ms(300));
+    assert_eq!(app.divider_active(), Some(Divider::Vertical), "300 ms: lit");
 }

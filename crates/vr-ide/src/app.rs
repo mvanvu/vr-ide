@@ -38,6 +38,8 @@ pub enum Focus {
     Search,
     /// The integrated terminal panel (M5): every key but the `[terminal]` ones goes to it (D8).
     Terminal,
+    /// The changed-file list (`crate::changes`): its own keys, then the global ones.
+    Changes,
 }
 
 impl Focus {
@@ -49,7 +51,7 @@ impl Focus {
             Focus::Editor | Focus::FindBar => Context::Editor,
             Focus::Explorer => Context::Explorer,
             Focus::Palette => Context::Palette,
-            Focus::Search => Context::Global,
+            Focus::Search | Focus::Changes => Context::Global,
             Focus::Terminal => Context::Terminal,
         }
     }
@@ -109,6 +111,17 @@ pub const WHEEL_LINES: usize = 3;
 #[cfg(test)]
 pub const NO_FOLDER: &str = "add a workspace folder first (+ Add workspace on the welcome screen)";
 
+/// Which welcome tip this launch shows: the start time in seconds (a fixed one in tests, so
+/// screens do not change between runs).
+fn launch_seed() -> usize {
+    if cfg!(test) {
+        return 0;
+    }
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as usize)
+}
+
 /// Per-tab scroll state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct View {
@@ -147,6 +160,12 @@ pub struct App {
     /// The recent workspaces as the welcome screen lists them, and the check of their folders.
     pub ws_list: commands::welcome_ws::WsView,
     pub ws_sync: commands::welcome_ws::WsSync,
+    /// The welcome line the keyboard selected (workspaces first, then SSH hosts).
+    pub welcome_sel: Option<usize>,
+    /// Whether the last welcome draw showed the workspace lines and the host lines.
+    pub welcome_drawn: std::cell::Cell<(bool, bool)>,
+    /// Picks the key tip of this launch.
+    pub tip_seed: usize,
     /// Open documents, one per tab; `views[i]` belongs to `docs[i]`.
     pub docs: Vec<Document>,
     pub views: Vec<View>,
@@ -217,6 +236,8 @@ pub struct App {
     pub(crate) links: crate::links::Links,
     /// The project tree panel (AC-1, AC-8).
     pub explorer: Explorer,
+    /// The changed-file list and its diff tab (`crate::changes`).
+    pub changes: crate::changes::ChangesView,
     /// Where `explorer.delete` sends paths (D9); tests swap in `vr_fs::FakeTrash`.
     pub trash: Box<dyn vr_fs::Trash>,
     /// Go-to-file index (built in the background) and its build in progress.
@@ -348,6 +369,9 @@ impl App {
             recent_workspaces_file: None,
             ws_list: Default::default(),
             ws_sync: Default::default(),
+            welcome_sel: None,
+            welcome_drawn: std::cell::Cell::new((false, false)),
+            tip_seed: launch_seed(),
             docs: Vec::new(),
             views: Vec::new(),
             active: 0,
@@ -387,6 +411,7 @@ impl App {
             last_tab_click: None,
             links: crate::links::Links::default(),
             explorer,
+            changes: crate::changes::ChangesView::default(),
             trash: Box::new(vr_fs::SystemTrash),
             file_index: None,
             index_rx: None,
@@ -1219,6 +1244,7 @@ impl App {
         commands::dialog::tick(self, now);
         crate::place_jobs::drain(self);
         crate::git::tick(self, now);
+        crate::changes::tick(self, now);
         crate::newest::tick(self, now);
         commands::find::poll(self, now);
         // The welcome screen is the only reader of the monitor: nothing is read behind a file or a panel that covers it.
@@ -1521,6 +1547,9 @@ impl App {
             self.dismiss_notice();
             return;
         }
+        if self.focus == Focus::Changes && crate::changes::handle_key(self, &key) {
+            return;
+        }
         // The explorer's navigation keys are built in like the editor's cursor keys, but a
         // chord the keymap binds for the explorer is the user's (USER-1) and goes to it.
         if self.focus == Focus::Explorer {
@@ -1541,7 +1570,13 @@ impl App {
                 return;
             }
         }
+        if commands::welcome_ws::handle_key(self, &key) {
+            return;
+        }
         // Built-in cursor and typing keys come first: the plan keeps them out of the keymap.
+        if self.focus == Focus::Editor && crate::changes::handle_diff_key(self, &key) {
+            return;
+        }
         if self.focus == Focus::Editor && commands::edit::handle_builtin_key(self, &key) {
             return;
         }
@@ -1596,8 +1631,8 @@ impl App {
             Focus::Palette => commands::palette::paste(self, text),
             Focus::FindBar => commands::find::paste(self, text),
             Focus::Search => commands::search::paste(self, text),
-            // Nothing in the explorer takes text.
-            Focus::Explorer => {}
+            // Nothing in the explorer or the changes list takes text.
+            Focus::Explorer | Focus::Changes => {}
             // An editor-strip terminal in the editor area takes the paste, as a focused one.
             Focus::Editor if commands::terminal::editor_has_keys(self) => {
                 commands::terminal::paste(self, text)
@@ -1693,6 +1728,10 @@ impl App {
         }
         let l = self.layout;
         if inside(l.explorer) {
+            if self.changes.shown {
+                crate::changes::handle_mouse(self, &ev);
+                return;
+            }
             commands::explorer::handle_mouse(self, &ev);
             return;
         }
@@ -1703,7 +1742,7 @@ impl App {
         if matches!(ev.kind, MouseEventKind::Down(_))
             && matches!(
                 self.focus,
-                Focus::Explorer | Focus::Search | Focus::FindBar | Focus::Terminal
+                Focus::Explorer | Focus::Changes | Focus::Search | Focus::FindBar | Focus::Terminal
             )
         {
             self.focus = Focus::Editor;
@@ -1717,7 +1756,8 @@ impl App {
             // An editor-strip terminal's tab menu: Rename and Close (AC-TM6).
             MouseEventKind::Down(MouseButton::Right) if inside(l.tabs) => {
                 use crate::ui::tabs::Part;
-                let part = crate::ui::tabs::hit_part(self, ev.column - l.tabs.x, l.tabs.width);
+                let part =
+                    crate::ui::tabs::hit_part(self, ev.column - l.tabs.x, l.tabs_strip().width);
                 if let Some(Part::Close(i) | Part::Label(i)) = part
                     && let Some(k) = commands::terminal::strip_terminal(self, i)
                 {
@@ -1728,7 +1768,8 @@ impl App {
             MouseEventKind::Down(MouseButton::Left) => {
                 if inside(l.tabs) {
                     use crate::ui::tabs::Part;
-                    let part = crate::ui::tabs::hit_part(self, ev.column - l.tabs.x, l.tabs.width);
+                    let part =
+                        crate::ui::tabs::hit_part(self, ev.column - l.tabs.x, l.tabs_strip().width);
                     // Entries after the documents are editor-strip terminals (D1).
                     let on_term = part.and_then(|p| {
                         let (Part::Close(i) | Part::Label(i)) = p;
@@ -1774,6 +1815,8 @@ impl App {
                         .map(|(_, h)| h.clone());
                     match hit {
                         Some(WelcomeHit::AddWorkspace) => self.add_workspace_action(),
+                        Some(WelcomeHit::ConnectSsh) => commands::welcome_ws::connect_ssh(self),
+                        Some(WelcomeHit::Ssh(id)) => commands::welcome_ws::open_ssh(self, id),
                         Some(WelcomeHit::Workspace(entry)) => {
                             commands::welcome_ws::open(self, &entry)
                         }

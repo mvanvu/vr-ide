@@ -16,8 +16,6 @@ const BG: Surface = (0x1f1f1f, 234);
 /// Tab bar, status bar, explorer and terminal panel: Dark Modern `sideBar.background`,
 /// `panel.background`, `statusBar.background` and `editorGroupHeader.tabsBackground`.
 const BAR: Surface = (0x181818, 233);
-/// The 1 px border between panels: Dark Modern `sideBar.border`, `panel.border`, `statusBar.border`.
-const BORDER: Surface = (0x2b2b2b, 235);
 /// A divider under the pointer or dragged: Dark Modern `focusBorder`, which `sash.hoverBorder`
 /// takes by default.
 const SASH: Surface = (0x0078d4, 32);
@@ -81,7 +79,7 @@ pub(super) fn build(depth: ColorDepth) -> Theme {
         ColorDepth::Indexed256 => Color::Indexed(s.1),
     };
     let (bg, bar, raised) = (surface(BG), surface(BAR), surface(RAISED));
-    let (border, sash) = (surface(BORDER), surface(SASH));
+    let sash = surface(SASH);
     let (input, selection) = (surface(INPUT), surface(SELECTION));
     let (picked, found) = (surface(PICKED), surface(FOUND));
     let fit = |rgb, on: &[Color], min| fit(depth, rgb, on, min);
@@ -151,7 +149,6 @@ pub(super) fn build(depth: ColorDepth) -> Theme {
         list_selected: Style::default().bg(picked).fg(fg),
         matched: Style::default().fg(matched).add_modifier(bold),
         focus: Style::default().fg(accent).add_modifier(bold),
-        border: Style::default().fg(border),
         sash: Style::default().fg(sash),
         panel_bg: bar,
         mode_term: badge(TERM),

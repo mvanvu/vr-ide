@@ -106,9 +106,9 @@ pub trait WindowOps {
     fn set_title(&mut self, title: &str);
     /// The text cursor the backend draws.
     fn set_cursor(&mut self, shape: CursorShape, blinking: bool);
-    /// The cell where the IME puts its candidate window (`None`: no cursor shown).
     /// The mouse pointer shape over the window.
     fn set_pointer(&mut self, pointer: Pointer);
+    /// The cell where the IME puts its candidate window (`None`: no cursor shown).
     fn set_ime_cell(&mut self, cell: Option<(u16, u16)>);
 }
 

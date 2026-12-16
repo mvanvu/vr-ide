@@ -2,10 +2,10 @@
 source: crates/vr-ide/src/divider_tests.rs
 expression: t.backend()
 ---
-" /tmp/.tmpgojLOY                                                                "
+" /tmp/.tmpXA88SJ                                                                "
 "                                               ┃ >_ sh x  +         ctrl+` hide "
 " vr-ide v0.0.0-test                            ┃$ ls --color                    "
-" /tmp/.tmpgojLOY                               ┃docs  src  README.md  run.sh    "
+" /tmp/.tmpXA88SJ                               ┃docs  src  README.md  run.sh    "
 "                                               ┃$ echo 'xin chào 世界'          " Hidden by multi-width symbols: [(66, " "), (68, " ")]
 " START                                         ┃xin chào 世界                   " Hidden by multi-width symbols: [(58, " "), (60, " ")]
 " ctrl+p  Go to file                            ┃$                               "
@@ -15,6 +15,8 @@ expression: t.backend()
 " ctrl+`  Terminal                              ┃                                "
 " ctrl+q  Quit                                  ┃                                "
 "                                               ┃                                "
+" Tip  ctrl+f  Find in file or project          ┃                                "
+"                                               ┃                                "
 " SYSTEM                                        ┃                                "
 " CPU   —  ────────────                         ┃                                "
 " RAM   —  ────────────                         ┃                                "
@@ -23,6 +25,4 @@ expression: t.backend()
 "                                               ┃                                "
 "                                               ┃                                "
 "                                               ┃                                "
-"                                               ┃                                "
-"                                               ┃                                "
-" /tmp/.tmpgojLOY                                                                "
+" /tmp/.tmpXA88SJ                                                                "
