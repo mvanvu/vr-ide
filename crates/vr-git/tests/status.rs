@@ -181,6 +181,35 @@ fn a_parent_repo_status_of_many_folders_never_widens_past_them() {
 }
 
 #[test]
+fn a_chunked_parent_repo_read_keeps_both_rows_of_a_path() {
+    let f = Fixture::new();
+    f.write("work/foo/tracked.txt", "t\n");
+    f.write("work/d0/f.txt", "f\n");
+    f.commit_all("c1");
+    f.git(&["rm", "--cached", "work/d0/f.txt"]);
+    let mut folders = Vec::new();
+    for i in 0..33 {
+        f.write(&format!("work/d{i}/new.txt"), "n\n");
+        folders.push(f.path(&format!("work/d{i}")));
+    }
+    let rows = |s: &vr_git::Status| -> Vec<vr_git::StatusEntry> {
+        s.entries()
+            .iter()
+            .filter(|e| e.path == PathBuf::from("work/d0/f.txt"))
+            .cloned()
+            .collect()
+    };
+    let parent = vr_git::Repo::discover_with(&f.path("work/foo"), f.options())
+        .unwrap()
+        .unwrap();
+    assert!(parent.is_parent_repo());
+    let chunked = rows(&parent.status_in(&folders).unwrap());
+    let single = rows(&parent.status_in(&folders[..1]).unwrap());
+    assert_eq!(single.len(), 2, "git gives two rows: {single:?}");
+    assert_eq!(chunked, single);
+}
+
+#[test]
 fn a_renamed_file_removed_from_the_work_tree_keeps_its_old_path() {
     let f = Fixture::new();
     f.write("a/x.txt", "x\n");

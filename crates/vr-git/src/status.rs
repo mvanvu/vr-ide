@@ -62,7 +62,10 @@ pub struct StatusEntry {
 }
 
 /// The status of one work tree. Entries keep git's order: tracked changes by path, then
-/// untracked paths, then ignored ones.
+/// untracked paths, then ignored ones. A parent-repo read of more than [`STATUS_MAX_FOLDERS`]
+/// folders is made in groups: git's order holds within each group (groups follow one another,
+/// a path already listed by an earlier group is skipped), and the automatic-read timeout
+/// applies to each group on its own.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Status {
     entries: Vec<StatusEntry>,
@@ -110,7 +113,8 @@ impl Status {
         &self.entries
     }
 
-    /// The changed entries (all but [`FileStatus::Ignored`]) in git's order.
+    /// The changed entries (all but [`FileStatus::Ignored`]) in git's order (within each group
+    /// of a chunked parent-repo read, see [`Status`]).
     pub fn changes(&self) -> impl Iterator<Item = &StatusEntry> {
         self.entries
             .iter()
@@ -200,8 +204,10 @@ impl Repo {
             if part.truncated() {
                 return Ok(Status::new(Vec::new(), true));
             }
+            let earlier = seen.clone();
             for e in part.entries() {
-                if seen.insert(e.path.clone()) {
+                if !earlier.contains(&e.path) {
+                    seen.insert(e.path.clone());
                     entries.push(e.clone());
                 }
             }
