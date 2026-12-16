@@ -419,6 +419,11 @@ impl FontSet {
         let family = self.family.clone();
         let (images, _) = self.shape(cluster, &family, style);
         let box_width = self.metrics.width as i32 * i32::from(cells.clamp(1, 2));
+        if crate::icons::is_icon(cluster) {
+            if let Some(icon) = self.icon(cluster, box_width) {
+                return icon.into();
+            }
+        }
         if !has_strays(&images, box_width) {
             return self.reach_cell_edges(cluster, images).into();
         }
@@ -444,6 +449,32 @@ impl FontSet {
             |(_, images)| fit_width(images, box_width),
         );
         fit_height(images, height).into()
+    }
+
+    /// An icon drawn from the bundled icon font at the size whose advance is `box_width`, centred
+    /// vertically in the cell, so it stays inside one cell whatever the primary family is.
+    fn icon(&mut self, cluster: &str, box_width: i32) -> Option<Vec<GlyphImage>> {
+        let line_px = (self.font_px * self.config.line_height).round().max(1.0);
+        let px = box_width.max(1) as f32;
+        self.shaper.set_metrics(Metrics::new(px, px));
+        let (images, own) = self.shape(cluster, crate::icons::FAMILY, GlyphStyle::default());
+        self.shaper.set_metrics(Metrics::new(self.font_px, line_px));
+        if !own || images.is_empty() {
+            return None;
+        }
+        let (top, bottom) = vertical_ink(&images);
+        let dy = (self.metrics.height as i32 - (bottom - top)) / 2 - top;
+        let moved = images
+            .into_iter()
+            .map(|mut i| {
+                i.top += dy;
+                i
+            })
+            .collect();
+        Some(fit_height(
+            fit_width(moved, box_width),
+            self.metrics.height as i32,
+        ))
     }
 
     /// The images of `cluster` shaped in `family`, and whether every glyph came from that family
@@ -570,6 +601,7 @@ impl FontSet {
         let monospaced = db
             .faces()
             .filter(|f| f.monospaced)
+            .filter(|f| !f.families.iter().any(|(n, _)| n == crate::icons::FAMILY))
             .filter_map(|f| f.families.first().map(|(n, _)| n.clone()));
         order_fallbacks(&self.family, &installed, monospaced)
     }
@@ -816,6 +848,7 @@ pub fn system_font_system() -> FontSystem {
 pub(crate) fn system_database() -> fontdb::Database {
     let mut db = fontdb::Database::new();
     db.load_system_fonts();
+    db.load_font_data(crate::icons::FONT.to_vec());
     #[cfg(all(unix, not(any(target_os = "macos", target_os = "android"))))]
     if let Some(family) = fontconfig_monospace(&db) {
         db.set_monospace_family(family);
@@ -1355,5 +1388,110 @@ mod tests {
         assert_eq!(fitted[0].data.len(), 11 * 3);
         // Area averaging: two columns into one keeps the mean.
         assert_eq!(narrow(&[0, 255, 255, 255], 4, 2, 1), vec![128, 255]);
+    }
+}
+
+#[cfg(test)]
+mod icon_tests {
+    use super::*;
+    use crate::icons;
+
+    fn config() -> FontConfig {
+        FontConfig {
+            scale: 1.0,
+            ..FontConfig::default()
+        }
+    }
+
+    /// The installed fonts without any copy of the icon family, plus the bundled face when asked.
+    fn without_installed_icons(bundled: bool) -> FontSystem {
+        let mut db = fontdb::Database::new();
+        for face in system_database().faces() {
+            if !face.families.iter().any(|(n, _)| n == icons::FAMILY) {
+                db.load_font_source(face.source.clone());
+            }
+        }
+        if bundled {
+            db.load_font_data(icons::FONT.to_vec());
+        }
+        FontSystem::new_with_locale_and_db("en-US".into(), db)
+    }
+
+    #[test]
+    fn the_window_loads_the_bundled_icon_face() {
+        let db = system_database();
+        assert!(db.faces().any(|f| {
+            matches!(f.source, fontdb::Source::Binary(_))
+                && f.families.iter().any(|(n, _)| n == icons::FAMILY)
+        }));
+    }
+
+    #[test]
+    fn every_icon_draws_ink_inside_one_cell() {
+        for scale in [1.0, 1.5, 2.0] {
+            let (mut set, err) = FontSet::with_font_system(
+                without_installed_icons(true),
+                &FontConfig { scale, ..config() },
+            );
+            assert_eq!(err, None);
+            let m = set.metrics();
+            for (name, ch) in icons::ALL {
+                let images = set.glyph(&ch.to_string(), GlyphStyle::default());
+                assert!(!images.is_empty(), "{name} draws nothing");
+                let (top, bottom) = vertical_ink(images);
+                let left = images.iter().map(|i| i.left).min().unwrap();
+                let right = images
+                    .iter()
+                    .map(|i| i.left + i.width as i32)
+                    .max()
+                    .unwrap();
+                assert!(
+                    left >= 0 && right <= m.width as i32,
+                    "{name}: x {left}..{right} in {}",
+                    m.width
+                );
+                assert!(
+                    top >= 0 && bottom <= m.height as i32,
+                    "{name}: y {top}..{bottom} in {}",
+                    m.height
+                );
+                assert!(
+                    images.iter().any(|i| i.data.iter().any(|&a| a > 0)),
+                    "{name} is blank"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_icon_face_does_not_change_how_text_is_drawn() {
+        let (mut with, _) = FontSet::new(&config());
+        let family = with.family().to_owned();
+        let mut db = fontdb::Database::new();
+        for face in system_database().faces() {
+            if !face.families.iter().any(|(n, _)| n == icons::FAMILY) {
+                db.load_font_source(face.source.clone());
+            }
+        }
+        db.set_monospace_family(family.clone());
+        let (mut without, _) = FontSet::with_font_system(
+            FontSystem::new_with_locale_and_db("en-US".into(), db),
+            &FontConfig {
+                family: Some(family),
+                ..config()
+            },
+        );
+        assert_eq!(with.metrics(), without.metrics());
+        for text in ["a", "M", "g", "ấ", "→", "你"] {
+            let key = |images: &[GlyphImage]| -> Vec<_> {
+                images
+                    .iter()
+                    .map(|i| (i.left, i.top, i.width, i.height, i.data.clone()))
+                    .collect()
+            };
+            let a = key(with.glyph(text, GlyphStyle::default()));
+            let b = key(without.glyph(text, GlyphStyle::default()));
+            assert_eq!(a, b, "{text}");
+        }
     }
 }

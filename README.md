@@ -89,3 +89,7 @@ To change a key, add it to `~/.config/vr-ide/keymap.toml`:
 ## License
 
 [MIT](LICENSE), Copyright (c) 2026 Mai Vu. The vendored Blade, Twig and Vue grammars are MIT too (see `packaging/deb/copyright`).
+
+The window's file-type icons come from a 24-glyph subset of Symbols Nerd Font Mono (MIT, Ryan L
+McIntyre and the Nerd Fonts contributors) embedded in the binary: `assets/fonts/VrIdeIcons.ttf`,
+licence in `assets/fonts/VrIdeIcons-LICENSE.txt`.
