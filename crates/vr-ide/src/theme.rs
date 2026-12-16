@@ -51,12 +51,9 @@ pub struct Theme {
     pub focus: Style,
     /// Line number of the cursor line while the editor has the focus.
     pub gutter_active: Style,
-    /// Status bar badge of the active tab's mode (D145): READ and EDIT, told apart by colour.
-    pub mode_read: Style,
-    pub mode_edit: Style,
     /// Style of each syntax class, indexed by `Capture as usize`; read through [`Theme::syntax`].
     captures: [Style; Capture::ALL.len()],
-    /// Status bar badge while the integrated terminal has the keys (M5), apart from READ / EDIT.
+    /// Status bar badge while the integrated terminal has the keys (M5).
     pub mode_term: Style,
     /// Gutter marks of lines added / changed / removed against the git index (M7-4a).
     pub git_added: Style,
@@ -373,8 +370,6 @@ mod tests {
             t.matched,
             t.focus,
             t.gutter_active,
-            t.mode_read,
-            t.mode_edit,
             t.mode_term,
             t.note,
         ]
@@ -496,8 +491,6 @@ mod tests {
         ));
         v.push(("focus", fg(t.focus), editor, 4.5));
         v.push(("gutter_active", fg(t.gutter_active), editor, 4.5));
-        v.push(("mode_read", fg(t.mode_read), bg(t.mode_read), 4.5));
-        v.push(("mode_edit", fg(t.mode_edit), bg(t.mode_edit), 4.5));
         v.push(("mode_term", fg(t.mode_term), bg(t.mode_term), 4.5));
         for surface in [editor, bg(t.tab_bar), bg(t.popup)] {
             v.push(("note", fg(t.note), surface, 4.5));
@@ -651,12 +644,12 @@ mod tests {
         }
     }
 
-    /// READ, EDIT and TERM are told apart from each other and from the bar.
+    /// The TERM badge is told apart from the bar.
     #[test]
-    fn mode_badges_have_distinct_colours() {
+    fn the_term_badge_has_its_own_colours() {
         for depth in BOTH {
             let t = Theme::with_depth(depth);
-            let badges = [t.mode_read, t.mode_edit, t.mode_term];
+            let badges = [t.mode_term];
             for (i, a) in badges.iter().enumerate() {
                 assert!(a.bg.is_some() && a.fg.is_some(), "{a:?}");
                 assert_ne!(a.fg, a.bg);
@@ -793,11 +786,7 @@ mod tests {
     fn mode_badges_use_the_accent_or_neutral_tones_only() {
         for depth in BOTH {
             let t = Theme::with_depth(depth);
-            for (name, s) in [
-                ("read", t.mode_read),
-                ("edit", t.mode_edit),
-                ("term", t.mode_term),
-            ] {
+            for (name, s) in [("term", t.mode_term)] {
                 let bg = s.bg.unwrap();
                 assert!(
                     spread(bg) <= 20 || blue_dominant(bg),

@@ -150,7 +150,6 @@ pub fn answer(app: &mut App, dialog: Dialog, outcome: Outcome) {
     match (action, outcome) {
         (_, Outcome::Pending) => {}
         (DialogAction::Ssh(ask), o) => super::ssh_dialogs::answer(app, widget, ask, o),
-        // Every answer, Esc included, gives the replace row its edit mode back.
         (DialogAction::ReplaceInFile, o) => {
             let button = match o {
                 Outcome::Chosen(b) => Some(b),

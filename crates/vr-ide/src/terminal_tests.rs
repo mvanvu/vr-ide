@@ -394,7 +394,6 @@ fn keys_typed_into_a_focused_terminal_never_reach_the_editor() {
     use_sh(&mut app);
     app.keyboard_enhanced = true;
     draw(&mut app, 80, 24);
-    assert!(app.edit_mode());
     ctrl_backtick(&mut app);
     typ(&mut app, "echo vr-$((6*7))\n");
     wait_text(&app, "vr-42");
@@ -410,9 +409,7 @@ fn keys_typed_into_a_focused_terminal_never_reach_the_editor() {
     assert_eq!(doc.buffer.text().to_string(), "abc\n");
     assert!(!doc.is_modified());
     assert_eq!(std::fs::read_to_string(path).unwrap(), "abc\n");
-    // Read mode (T14) does not apply inside the terminal: back in the editor the tab is read.
     leave(&mut app);
-    assert!(!app.edit_mode());
 }
 
 #[test]
@@ -1204,10 +1201,9 @@ fn the_status_bar_shows_term_while_the_terminal_has_the_keys() {
     let t = draw(&mut app, 80, 24);
     let status = row_text(&t, 23);
     assert!(status.starts_with(" TERM "), "{status}");
-    assert!(!status.contains("READ") && !status.contains("EDIT"));
     leave(&mut app);
     let t = draw(&mut app, 80, 24);
-    assert!(row_text(&t, 23).starts_with(" READ "));
+    assert!(!row_text(&t, 23).starts_with(" TERM "));
 }
 
 #[test]

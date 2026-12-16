@@ -60,8 +60,6 @@ pub const COMMANDS: &[(&str, Where)] = &[
     ("edit.indent", Any),
     ("edit.outdent", Any),
     ("edit.toggle_comment", Any),
-    ("editor.edit_mode", Any),
-    ("editor.read_mode", Any),
     ("editor.toggle_blame", Placed),
     ("tab.next", Any),
     ("tab.prev", Any),

@@ -14,7 +14,7 @@ use ratatui::backend::TestBackend;
 use vr_git::{ChangeKind, LineChange};
 
 use crate::app::{App, NoticeLevel};
-use crate::app_tests::{ctrl_i, test_app};
+use crate::app_tests::test_app;
 use crate::commands::CmdArgs;
 use crate::workspace::Workspace;
 
@@ -303,7 +303,6 @@ fn marks_match_git_diff_for_saved_and_unsaved_edits() {
     assert_eq!(saved.len(), 2, "{saved:?}");
 
     // Unsaved: type on line 1, delete line 5 (the worktree is not touched).
-    ctrl_i(&mut app);
     typ(&mut app, "X");
     for _ in 0..4 {
         key(&mut app, KeyCode::Down, KeyModifiers::NONE);
@@ -345,7 +344,6 @@ fn marks_follow_git_line_ending_conversion() {
         "a\r\nb\r\nc\r\n"
     );
     assert_eq!(wait_marks(&mut app), vec![]);
-    ctrl_i(&mut app);
     key(&mut app, KeyCode::Down, KeyModifiers::NONE);
     typ(&mut app, "X");
     let marks = wait_marks(&mut app);
@@ -435,7 +433,6 @@ fn edits_are_debounced_before_the_marks_are_asked_for() {
     app.open_path(&p).unwrap();
     // A newly shown file is asked for at once.
     assert_eq!(wait_marks(&mut app), vec![]);
-    ctrl_i(&mut app);
     typ(&mut app, "X");
     let t0 = Instant::now();
     app.tick(t0);
@@ -906,7 +903,6 @@ fn blame_line_shows_author_age_and_subject_after_a_rest() {
         Some("Bob Builder, 3 days ago • Add beta")
     );
     // Typing hides it; after the pause the line is the user's own.
-    ctrl_i(&mut app);
     typ(&mut app, "x");
     app.tick(t0 + Duration::from_millis(800));
     assert_eq!(crate::git::inline_text(&app), None, "shown while typing");

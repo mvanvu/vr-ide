@@ -355,7 +355,6 @@ fn place_remote_window_runs_slash_commands_on_the_buffer() {
     std::fs::write(&path, "b\na\n").unwrap();
     let (mut app, _) = test_app(dir.path());
     app.open_path(&path).unwrap();
-    crate::app_tests::ctrl_i(&mut app);
     let (_ssh, _server) = add_server(&mut app);
     set_input_and_enter(&mut app, "/sort");
     assert_eq!(
@@ -553,7 +552,7 @@ fn place_explorer_cursor_row_decides_the_active_place() {
     app.focus = Focus::Explorer;
 
     app.explorer.cursor = row_of(&app, id);
-    app.sync_mode();
+    app.sync_place();
     assert_eq!(app.active_place(), id);
     assert_eq!(
         app.places.last, id,
@@ -584,7 +583,7 @@ fn place_explorer_cursor_row_decides_the_active_place() {
     assert_eq!(app.active_place(), PlaceId::LOCAL);
 
     app.explorer.cursor = row_of(&app, PlaceId::LOCAL);
-    app.sync_mode();
+    app.sync_place();
     assert_eq!(app.active_place(), PlaceId::LOCAL);
     assert_eq!(app.places.last, PlaceId::LOCAL);
     assert_eq!(
@@ -670,7 +669,7 @@ fn place_active_place_follows_the_table() {
     assert_eq!(app.places.last, PlaceId::LOCAL);
     app.views[0].place = ssh;
     assert_eq!(app.active_place(), ssh);
-    app.sync_mode();
+    app.sync_place();
     assert_eq!(app.places.last, ssh);
     // The palette answers for the focus it was opened from.
     app.run_command("app.palette", CmdArgs::None);

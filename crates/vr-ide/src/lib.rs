@@ -75,7 +75,6 @@ mod language_snapshot_tests;
 #[cfg(test)]
 mod links_tests;
 #[cfg(test)]
-mod mode_tests;
 #[cfg(test)]
 mod nested_add_tests;
 #[cfg(test)]

@@ -7,8 +7,7 @@ Keys: [keymap.md](keymap.md). Slash commands: [commands.md](commands.md). `F1` o
 Commands and basic keys are in the [README](../README.md#quick-start). Also:
 
 - `vr-ide <file>` makes the file's git root the project root.
-- Files open in **read mode** (`READ`): you can move, select, copy, find and save. `ctrl+i` edits (`EDIT`); `esc` goes back. A file from `ctrl+n` opens ready to type.
-- `space` `space` in read mode opens Go to File. `tab` moves focus.
+- Every file opens ready to type.
 - Unsaved files are asked about before quitting.
 - A missing path prints a message and exits with status 2.
 
@@ -76,7 +75,6 @@ All keys are in [keymap.md](keymap.md); the palette (`F1`) lists them too. The m
 | Open a file by path / Go to File | `ctrl+o` / `ctrl+p` |
 | New file / Save / Save As | `ctrl+n` / `ctrl+s` / `ctrl+shift+s` |
 | Close tab / next / previous | `ctrl+w` / `f9` / `shift+f9` |
-| Edit mode / read mode | `ctrl+i` / `esc` |
 | Go to Line (`42` or `42:7`) | `ctrl+g` |
 | Show the explorer / reveal the active file | `ctrl+e` / `ctrl+k` |
 | Rename / delete (to the system trash) | `f2` / `delete` |

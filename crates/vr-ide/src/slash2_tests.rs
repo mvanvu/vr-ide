@@ -247,28 +247,8 @@ fn unique_upper_lower_trim() {
 }
 
 #[test]
-fn text_commands_need_edit_mode_and_a_file() {
-    let (d, path, _app, _) = app_with_file("b\na\n");
-    let (mut app, _) = test_app(d.path());
-    app.open_path(&path).unwrap();
-    assert!(!app.edit_mode(), "a file opens in read mode");
-    for cmd in [
-        "/sort",
-        "/unique",
-        "/upper",
-        "/lower",
-        "/trim",
-        "/indent 2",
-        "/eol crlf",
-    ] {
-        run(&mut app, cmd);
-        assert_eq!(text(&app), "b\na\n", "{cmd}");
-        assert!(
-            notices(&app).contains("Read mode"),
-            "{cmd}: {}",
-            notices(&app)
-        );
-    }
+fn text_commands_need_a_file() {
+    let (d, _path, _app, _) = app_with_file("b\na\n");
     let (mut app, _) = test_app(d.path());
     refused(&mut app, "/sort", "no file is open");
 }
@@ -339,8 +319,6 @@ fn lang_overrides_the_language_and_completes_ids() {
     run(&mut app, "/lang");
     assert_eq!((input(&app), error(&app)), ("/lang ".to_string(), None));
     key(&mut app, KeyCode::Esc);
-    // Works in read mode too: it does not change the text.
-    app.enter_read_mode();
     ran(&mut app, "/lang python");
     app.sync_syntax();
     assert_eq!(app.syntax.language(app.active), Some("python"));

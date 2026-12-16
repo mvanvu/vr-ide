@@ -450,7 +450,6 @@ fn command_titles_match_the_registry() {
 #[test]
 fn test_reference_constants_equal_their_catalog_entries() {
     assert_eq!(i18n::t(Lang::En, "app.no_folder"), crate::app::NO_FOLDER);
-    assert_eq!(i18n::t(Lang::En, "app.space_hint"), crate::app::SPACE_HINT);
 }
 
 /// Slash command descriptions are catalog entries by command name, like the palette titles.

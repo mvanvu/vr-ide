@@ -11,10 +11,10 @@
 //! Built-in keys while the box has the keys in File scope (like the palette's, not in the
 //! keymap): typing and line editing, Up/Down/PageUp/PageDown move in the list (the editor
 //! shows the match), Enter in the find field goes to the match and gives the editor the keys
-//! in read mode, shift+Enter there selects the previous match (D116), Enter in the replace
+//! in the editor, shift+Enter there selects the previous match (D116), Enter in the replace
 //! field asks Replace: One / All / Cancel (D279, [`ask_replace`]), Tab / shift+Tab switch
-//! between the fields, Esc closes the box and returns to read
-//! mode. A key the keymap binds for the editor runs its command first (ctrl+f, f4, ctrl+r,
+//! between the fields, Esc closes the box and returns to the editor.
+//! A key the keymap binds for the editor runs its command first (ctrl+f, f4, ctrl+r,
 //! D111), except the `edit.*` commands, which would change the file behind the box: there
 //! ctrl+v pastes into the field and the others do nothing.
 
@@ -456,7 +456,7 @@ fn switch_scope(app: &mut App) {
                 Field::Find
             };
             app.focus = Focus::FindBar;
-            if replace && !enter_edit_for_replace(app) {
+            if replace && !replace_allowed(app) {
                 app.find.replace_mode = false;
                 app.find.field = Field::Find;
             }
@@ -469,14 +469,12 @@ fn switch_scope(app: &mut App) {
     app.dirty = true;
 }
 
-/// In-file replace needs edit mode; a read-only file warns and stays in read mode (false).
-fn enter_edit_for_replace(app: &mut App) -> bool {
+/// In-file replace needs a writable file; a read-only one warns (false).
+fn replace_allowed(app: &mut App) -> bool {
     if app.active_doc().is_some_and(|d| d.read_only) {
-        // Warns and keeps read mode.
-        app.enter_edit_mode();
+        app.read_only_warning();
         return false;
     }
-    app.enter_edit_mode();
     true
 }
 
@@ -489,14 +487,7 @@ fn box_focused(app: &App) -> bool {
         }
 }
 
-/// The active tab back in read mode, its selection (the match) kept.
-fn read_mode_keeping_selection(app: &mut App) {
-    if let Some(v) = app.views.get_mut(app.active) {
-        v.edit = false;
-    }
-}
-
-/// Esc in the box (either scope): closes it; the editor gets the keys in read mode.
+/// Esc in the box (either scope): closes it; the editor gets the keys.
 pub fn close_box(app: &mut App) {
     app.find.pending = None;
     app.find.open = false;
@@ -504,7 +495,6 @@ pub fn close_box(app: &mut App) {
     super::search::set_folder(app, None);
     if matches!(app.focus, Focus::FindBar | Focus::Search) {
         app.focus = Focus::Editor;
-        read_mode_keeping_selection(app);
     }
     app.dirty = true;
 }
@@ -523,15 +513,14 @@ fn open(app: &mut App, _: CmdArgs) -> CmdResult {
     Ok(())
 }
 
-/// ctrl+r in the editor (T21): the replace field of the box in its scope. File scope: in
-/// edit mode; a read-only file only warns and keeps read mode, with no replace row. Project
+/// ctrl+r in the editor (T21): the replace field of the box in its scope. File scope: a read-only file only warns, with no replace row. Project
 /// scope (the box open on the project, or no file open): the project replace.
 fn replace_open(app: &mut App, _: CmdArgs) -> CmdResult {
     if app.find.project() || app.active_doc().is_none() {
         open_project(app, true);
         return Ok(());
     }
-    if !enter_edit_for_replace(app) {
+    if !replace_allowed(app) {
         return Ok(());
     }
     open_bar(app, true);
@@ -612,7 +601,7 @@ fn move_in_list(app: &mut App, delta: isize) {
     select(app, i);
 }
 
-/// Enter in the find field: the editor gets the keys in read mode on the selected match.
+/// Enter in the find field: the editor gets the keys on the selected match.
 fn jump(app: &mut App) {
     refresh_now(app);
     if let Some(e) = app.find.error.clone() {
@@ -632,7 +621,6 @@ fn jump(app: &mut App) {
     let i = selected_row(app);
     select(app, i);
     app.focus = Focus::Editor;
-    read_mode_keeping_selection(app);
 }
 
 /// Replaces the match under the selection (one undo step) and selects the next one; with
@@ -751,11 +739,7 @@ pub fn handle_key(app: &mut App, key: &KeyEvent) -> bool {
             .command_for_in(Context::Editor, &c)
             .map(str::to_owned)
     });
-    // Esc keeps closing the box although the editor table binds it to editor.read_mode.
-    if bound
-        .as_deref()
-        .is_some_and(|c| !c.starts_with("edit.") && c != "editor.read_mode")
-    {
+    if bound.as_deref().is_some_and(|c| !c.starts_with("edit.")) {
         // The keymap runs it (find.open, find.next, find.replace_open, ...).
         return false;
     }
@@ -847,12 +831,8 @@ fn ask_replace(app: &mut App) {
 }
 
 /// The Replace dialog's answer: `Some(0)` = One, `Some(1)` = All; Cancel and Esc replace
-/// nothing. The dialog took the keys and with them edit mode: the replace row gets it back
-/// whatever the answer, as the box was before the question.
+/// nothing.
 pub fn answer_replace(app: &mut App, button: Option<usize>) {
-    if app.find.open && app.focus == Focus::FindBar && app.active_doc().is_some() {
-        app.enter_edit_mode();
-    }
     match button {
         Some(0) => {
             let _ = run(app, replace_one);

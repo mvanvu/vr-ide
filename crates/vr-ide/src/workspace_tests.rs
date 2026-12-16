@@ -247,8 +247,7 @@ fn add_and_remove_root_update_index_search_and_watches_live() {
     // A tab from the root survives its removal and keeps working.
     let two = roots[1].join("two.txt");
     app.open_path(&two).unwrap();
-    app.refocus_editor_in_read_mode();
-    crate::app_tests::ctrl_i(&mut app);
+    app.focus = crate::app::Focus::Editor;
     typ(&mut app, "x");
     let removed = app.remove_root(id).unwrap();
     assert_eq!(removed.local_path(), Some(roots[1].as_path()));
@@ -323,7 +322,6 @@ fn open_workspace_asks_for_unsaved_files_then_replaces_the_roots() {
     app.recovery_dir = Some(state.path().join("recovery"));
     app.recent_workspaces_file = Some(state.path().join("recent.toml"));
     app.open_path(&roots[0].join("one.txt")).unwrap();
-    crate::app_tests::ctrl_i(&mut app);
     typ(&mut app, "x");
 
     let target = Workspace::from_paths(&roots[1..]).unwrap().0;
@@ -365,7 +363,6 @@ fn open_workspace_asks_for_unsaved_files_then_replaces_the_roots() {
     assert!(app.dialog.is_none());
     assert_eq!(app.workspace.paths(), roots[..1]);
     app.open_path(&roots[0].join("one.txt")).unwrap();
-    crate::app_tests::ctrl_i(&mut app);
     typ(&mut app, "y");
     app.open_workspace(target);
     choose(&mut app, "Save all");
@@ -430,7 +427,6 @@ fn recovery_entries_record_the_root_of_each_file() {
     app.recovery_dir = Some(state.path().join("recovery"));
     for r in &roots {
         app.open_path(&r.join("x.txt")).unwrap();
-        crate::app_tests::ctrl_i(&mut app);
         typ(&mut app, "z");
     }
     let written = app.keep_discarded(&[0, 1]).unwrap();
@@ -457,7 +453,6 @@ fn open_workspace_switches_nothing_when_unsaved_work_cannot_be_kept() {
     let blocker = tempfile::NamedTempFile::new().unwrap();
     app.recovery_dir = Some(blocker.path().join("recovery"));
     app.open_path(&roots[0].join("one.txt")).unwrap();
-    crate::app_tests::ctrl_i(&mut app);
     typ(&mut app, "x");
     app.open_workspace(Workspace::single(roots[1].clone()));
     choose(&mut app, "Discard");

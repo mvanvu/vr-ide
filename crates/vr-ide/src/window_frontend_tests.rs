@@ -103,11 +103,7 @@ fn the_window_gets_only_changed_values_and_no_terminal_key_notice() {
     let mut w = WindowApp::new(&mut app);
     assert!(!step(&mut w, &mut t, &mut ops));
     assert_eq!(ops.titles.len(), 1);
-    assert_eq!(
-        ops.cursors,
-        [(Drawn::Bar, true)],
-        "edit mode types into text"
-    );
+    assert_eq!(ops.cursors, [(Drawn::Bar, true)], "typing goes into text");
     let cursor = t.backend().cursor_position();
     assert_eq!(ops.ime, [Some((cursor.x, cursor.y))]);
 

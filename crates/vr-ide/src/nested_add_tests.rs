@@ -206,7 +206,6 @@ fn an_add_with_unsaved_work_asks_nothing_and_keeps_the_edit() {
     let (_d, roots) = folders(&[("api", &[("a.txt", "1\n")]), ("web", &[])]);
     let mut app = ws_app(&roots[..1]);
     app.open_path(&roots[0].join("a.txt")).unwrap();
-    crate::app_tests::ctrl_i(&mut app);
     crate::slash_tests::typ(&mut app, "x");
     key(&mut app, KeyCode::Esc);
     assert!(app.docs[0].is_modified());

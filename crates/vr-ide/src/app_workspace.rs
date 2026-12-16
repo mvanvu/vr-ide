@@ -364,7 +364,7 @@ impl App {
         if self.workspace.is_empty() {
             self.workspace = ws;
             self.roots_changed();
-            self.sync_mode();
+            self.sync_place();
             self.remember_workspace();
             return Ok(());
         }
@@ -735,7 +735,7 @@ impl App {
         self.roots_changed();
         // Results of the old workspace that were not searched again over the new one.
         commands::search::clear_stale(self);
-        self.sync_mode();
+        self.sync_place();
         self.remember_workspace();
     }
 

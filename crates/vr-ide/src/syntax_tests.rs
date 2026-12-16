@@ -74,11 +74,6 @@ fn typ(app: &mut App, s: &str) {
     }
 }
 
-fn edit_mode(app: &mut App) {
-    crate::app_tests::ctrl_i(app);
-    assert!(app.edit_mode());
-}
-
 const RUST: &str = "fn main() {\n    // note\n    let s = \"hi\";\n}\n";
 
 #[test]
@@ -131,7 +126,6 @@ fn the_first_frame_does_not_wait_for_the_parse() {
 #[test]
 fn typing_recolours_and_undo_restores() {
     let (_d, _p, mut app) = open("a.rs", "fn a() {}\nx\n");
-    edit_mode(&mut app);
     draw_settled(&mut app);
     // "x" on line 2 becomes a comment.
     key(&mut app, KeyCode::Down, KeyModifiers::NONE);
@@ -161,7 +155,6 @@ fn typing_recolours_and_undo_restores() {
 #[test]
 fn replace_all_hands_its_changes_to_the_highlighter() {
     let (_d, _p, mut app) = open("a.rs", "fn a() { b(); }\nfn b() {}\nfn c() { b(); }\n");
-    edit_mode(&mut app);
     draw_settled(&mut app);
     crate::app_tests::run(&mut app, "find.replace_open");
     typ(&mut app, "fn");
@@ -252,7 +245,6 @@ fn a_disabled_document_is_neither_diffed_nor_scanned() {
     app.open_path(&path).unwrap();
     app.focus = Focus::Editor;
     draw_settled(&mut app);
-    edit_mode(&mut app);
     typ(&mut app, "xy");
     draw(&mut app);
     key(&mut app, KeyCode::Char('z'), KeyModifiers::CONTROL);
@@ -305,22 +297,6 @@ fn a_language_without_a_compiled_grammar_is_a_startup_notice() {
     draw(&mut app);
     assert_eq!(app.syntax.language(0), None, "opens plain");
     assert_eq!(app.notices.len(), before, "{:?}", notices(&app));
-}
-
-#[test]
-fn read_mode_and_edit_mode_draw_the_same_colours() {
-    let (_d, _p, mut app) = open("main.rs", RUST);
-    let read = draw_settled(&mut app);
-    // Colours are there to compare.
-    assert_eq!(fg(&app, &read, 0, 0), colour(Capture::Keyword));
-    edit_mode(&mut app);
-    let edit = draw(&mut app);
-    let ed = app.layout.editor;
-    for y in ed.y..ed.y + 4 {
-        for x in ed.x..ed.x + ed.width {
-            assert_eq!(read[(x, y)].fg, edit[(x, y)].fg, "({x},{y})");
-        }
-    }
 }
 
 #[test]
@@ -519,7 +495,6 @@ fn highlighted_keystroke_to_frame_fast() {
             app.syntax.wait(0, Duration::from_secs(120)),
             "{label}: parse"
         );
-        edit_mode(&mut app);
         // The middle of the text (end of the line for the single-line file).
         let rope = app.docs[0].buffer.text().clone();
         let mid = if rope.len_lines() > 3 {

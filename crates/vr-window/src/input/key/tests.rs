@@ -175,12 +175,6 @@ fn key_table() {
             Some((K::Backspace, KN)),
         ),
         row(
-            "ctrl+i",
-            press(ch("i"), Code::KeyI, Some("\t")),
-            C,
-            Some((K::Char('i'), KC)),
-        ),
-        row(
             "tab",
             press(Key::Named(N::Tab), Code::Tab, Some("\t")),
             NONE,
@@ -595,9 +589,8 @@ fn modifiers_map_one_to_one() {
     );
 }
 
-/// Run 7 T8 (D22, D30, D44): the keys bound for the window only arrive as distinct chords.
-/// ctrl+shift+f / ctrl+shift+r / ctrl+shift+s keep shift (the layout may report the letter in either case),
-/// and ctrl+i never becomes Tab, whatever text the platform puts on it.
+/// Run 7 T8 (D22, D44): the keys bound for the window only arrive as distinct chords.
+/// ctrl+shift+f / ctrl+shift+r / ctrl+shift+s keep shift (the layout may report the letter in either case).
 #[test]
 fn window_only_chords_stay_distinct() {
     let t = |input: &KeyInput, mods| translate_key(input, mods).map(|e| (e.code, e.modifiers));
@@ -613,13 +606,6 @@ fn window_only_chords_stay_distinct() {
             t(&press(ch(logical), code, None), C | S),
             Some((KeyCode::Char(want), KC | KS)),
             "ctrl+shift+{logical}"
-        );
-    }
-    for text in [Some("\t"), None] {
-        assert_eq!(
-            t(&press(ch("i"), Code::KeyI, text), C),
-            Some((KeyCode::Char('i'), KC)),
-            "ctrl+i with text {text:?}"
         );
     }
     // Plain ctrl+s stays without shift (save).

@@ -2080,7 +2080,7 @@ pub fn handle_builtin_key(app: &mut App, key: &KeyEvent) -> bool {
             }
         }
         KeyCode::Esc => app.focus = Focus::Editor,
-        // Tab moves the focus on, as in the reading editor (T21).
+        // Tab moves the focus on to the next explorer control.
         KeyCode::Tab if m.is_empty() => {
             app.run_command("focus.cycle", CmdArgs::None);
             return true;
@@ -2918,7 +2918,7 @@ fn op_job(app: &App, place: PlaceId) -> String {
 }
 
 /// After a new entry was made on `place`: shown and selected; a new file opens (through its
-/// place) in edit mode.
+/// place).
 fn created(app: &mut App, place: PlaceId, dir: &Path, path: &Path, folder: bool) {
     let (dir, path) = (dir.to_path_buf(), path.to_path_buf());
     expand_in(app, place, &dir);
@@ -2927,18 +2927,13 @@ fn created(app: &mut App, place: PlaceId, dir: &Path, path: &Path, folder: bool)
         app.focus = Focus::Explorer;
     } else if place.is_local() {
         match app.open_path(&path) {
-            // A new file is made to be written: it opens in edit mode (D145, ctrl+n).
-            Ok(()) => {
-                app.focus = Focus::Editor;
-                app.enter_edit_mode();
-            }
+            Ok(()) => app.focus = Focus::Editor,
             Err(e) => super::search::report_open_error(app, &e),
         }
     } else {
         let opened = crate::place_jobs::open_at_then(app, place, path, false, |app, open| {
             if open {
                 app.focus = Focus::Editor;
-                app.enter_edit_mode();
             }
         });
         if let Some(Err(e)) = opened {

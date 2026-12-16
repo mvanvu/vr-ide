@@ -35,8 +35,6 @@ const OK: u32 = 0x6fae73;
 const WARNING: u32 = 0xd9aa5a;
 const ERROR: u32 = 0xe07a7b;
 const MATCHED: u32 = 0xecc87a;
-const READ: u32 = ACCENT;
-const EDIT: u32 = 0xd0d4da;
 const TERM: u32 = 0x9aa1ab;
 
 /// Neutral terminal tones: black, red, green, yellow, blue, magenta, cyan, white, then the
@@ -132,8 +130,6 @@ pub(super) fn build(depth: ColorDepth) -> Theme {
         list_selected: Style::default().bg(picked).fg(fg),
         matched: Style::default().fg(matched).add_modifier(bold),
         focus: Style::default().fg(accent).add_modifier(bold),
-        mode_read: badge(READ),
-        mode_edit: badge(EDIT),
         mode_term: badge(TERM),
         captures,
         git_added: Style::default().fg(ok),
