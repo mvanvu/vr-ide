@@ -1118,6 +1118,81 @@ pub(crate) fn write_bytes_if_seen_path(
     }
 }
 
+/// [`write_bytes_if_seen`] into the folder `dir` holds open, under the plain file name
+/// `name`, no link followed. The temp file, the swap and any conflict copy all land in that
+/// folder even when a folder on `dir_path` (the path it was opened by, used for messages) is
+/// replaced by a link meanwhile; a link at `name` is replaced, never written through, or the
+/// write is refused.
+pub fn write_bytes_if_seen_in(
+    dir: &File,
+    dir_path: &Path,
+    name: &std::ffi::OsStr,
+    bytes: &[u8],
+    seen: &DiskVersion,
+    exec: bool,
+) -> Result<(), DocError> {
+    let shown = dir_path.join(name);
+    let mut parts = Path::new(name).components();
+    if !matches!(
+        (parts.next(), parts.next()),
+        (Some(std::path::Component::Normal(_)), None)
+    ) {
+        return Err(DocError::Io(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "not a plain file name",
+        )));
+    }
+    let held = held_dir(dir, dir_path).map_err(|e| io_error(e, &shown))?;
+    let target = held.join(name);
+    if fs::symlink_metadata(&target).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err(DocError::ChangedOnDisk);
+    }
+    if !still_fresh(&target, &seen.0).map_err(|e| io_error(e, &shown))? {
+        return Err(DocError::ChangedOnDisk);
+    }
+    match write_atomic(&target, [bytes], Some(seen.0), Some(exec))
+        .map_err(|e| io_error(e, &shown))?
+    {
+        Written::Done { .. } => Ok(()),
+        Written::ChangedOnDisk => Err(DocError::ChangedOnDisk),
+        Written::Kept(e) => {
+            // The conflict copy is named by the folder's own path, not the held one.
+            let text = e
+                .to_string()
+                .replace(&*held.to_string_lossy(), &dir_path.to_string_lossy());
+            Err(DocError::Io(io::Error::new(e.kind(), text)))
+        }
+    }
+}
+
+/// A path that reaches the folder `dir` holds open whatever is done to the names above it:
+/// its `/proc/self/fd` entry where the system has one. Elsewhere `dir_path`, while it still
+/// names that folder; the folder must not be moved between this check and the write there.
+fn held_dir(dir: &File, dir_path: &Path) -> io::Result<PathBuf> {
+    let own = dir.metadata()?;
+    if !own.is_dir() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a folder"));
+    }
+    let same = |p: &Path| {
+        fs::metadata(p).is_ok_and(|m| m.is_dir() && m.dev() == own.dev() && m.ino() == own.ino())
+    };
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        use std::os::fd::AsRawFd;
+        let p = PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()));
+        if same(&p) {
+            return Ok(p);
+        }
+    }
+    if same(dir_path) {
+        return Ok(dir_path.to_path_buf());
+    }
+    Err(io::Error::new(
+        io::ErrorKind::NotFound,
+        "the folder is no longer at its path",
+    ))
+}
+
 /// What the caller's changed-on-disk check saw: the target's stamp (`None`: absent) and the
 /// hash of the content it holds.
 #[derive(Debug, Clone, Copy)]
@@ -1506,6 +1581,59 @@ mod tests {
             Err(DocError::ChangedOnDisk)
         ));
         assert_eq!(fs::read(&p).unwrap(), b"head\n");
+    }
+
+    #[test]
+    fn write_bytes_if_seen_in_stays_in_the_held_folder_when_its_path_becomes_a_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("sub");
+        fs::create_dir(&sub).unwrap();
+        fs::write(sub.join("a.txt"), b"mine\n").unwrap();
+        let outside = dir.path().join("outside");
+        fs::create_dir(&outside).unwrap();
+        let seen_a = DiskVersion::of_path(&sub.join("a.txt")).unwrap();
+        let seen_new = DiskVersion::of_path(&sub.join("new.txt")).unwrap();
+        let held = File::open(&sub).unwrap();
+        // The folder is swapped for a link to another folder after it was opened.
+        let moved = dir.path().join("moved");
+        fs::rename(&sub, &moved).unwrap();
+        symlink(&outside, &sub).unwrap();
+        write_bytes_if_seen_in(&held, &sub, "a.txt".as_ref(), b"head\n", &seen_a, false).unwrap();
+        write_bytes_if_seen_in(&held, &sub, "new.txt".as_ref(), b"new\n", &seen_new, false)
+            .unwrap();
+        assert_eq!(fs::read(moved.join("a.txt")).unwrap(), b"head\n");
+        assert_eq!(fs::read(moved.join("new.txt")).unwrap(), b"new\n");
+        assert!(
+            dir_names(&outside).is_empty(),
+            "nothing written through the link"
+        );
+        assert_eq!(dir_names(&moved), ["a.txt", "new.txt"], "no temp file left");
+    }
+
+    #[test]
+    fn write_bytes_if_seen_in_never_writes_through_a_link_at_the_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let p = dir.path().join("gone.txt");
+        let seen = DiskVersion::of_path(&p).unwrap();
+        // A dangling link is put at the absent name after its version was taken.
+        symlink(outside.path().join("made.txt"), &p).unwrap();
+        let held = File::open(dir.path()).unwrap();
+        let r = write_bytes_if_seen_in(
+            &held,
+            dir.path(),
+            "gone.txt".as_ref(),
+            b"head\n",
+            &seen,
+            false,
+        );
+        assert!(matches!(r, Err(DocError::ChangedOnDisk)), "{r:?}");
+        assert!(!outside.path().join("made.txt").exists());
+        assert!(fs::symlink_metadata(&p).unwrap().file_type().is_symlink());
+        // Only a plain name is taken.
+        let r = write_bytes_if_seen_in(&held, dir.path(), "../x".as_ref(), b"head\n", &seen, false);
+        assert!(matches!(&r, Err(DocError::Io(e)) if e.kind() == io::ErrorKind::InvalidInput));
+        assert_eq!(dir_names(dir.path()), ["gone.txt"]);
     }
 
     #[test]

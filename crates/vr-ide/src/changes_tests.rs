@@ -604,6 +604,29 @@ fn symlinked_folder_of_a_rename_is_never_written_through() {
 }
 
 #[test]
+fn folder_swapped_for_a_link_after_the_check_is_never_written_through() {
+    let f = Fixture::new();
+    f.commit("sub/a.txt", "head\n", "sub");
+    std::fs::remove_file(f.dir.join("sub/a.txt")).unwrap();
+    let outside = f.base.join("outside");
+    std::fs::create_dir(&outside).unwrap();
+    let mut app = review_app(&f);
+    let (sub, moved, out) = (f.dir.join("sub"), f.base.join("moved"), outside.clone());
+    // After every check passed, `sub` becomes a link to a folder out of the work tree.
+    app.changes.before_write = Some(Arc::new(move |_: &Path| {
+        std::fs::rename(&sub, &moved).unwrap();
+        std::os::unix::fs::symlink(&out, &sub).unwrap();
+    }));
+    revert_row(&mut app, "sub/a.txt");
+    assert!(
+        std::fs::read_dir(&outside).unwrap().next().is_none(),
+        "nothing made outside, not even a temp file"
+    );
+    assert!(!f.base.join("moved/a.txt").exists());
+    assert_eq!(texts(&app, NoticeLevel::Warning).len(), 1);
+}
+
+#[test]
 fn file_of_a_deleted_folder_comes_back() {
     let f = Fixture::new();
     f.commit("d/e/a.txt", "deep\n", "deep");

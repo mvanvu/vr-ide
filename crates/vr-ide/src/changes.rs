@@ -1172,30 +1172,40 @@ impl RevertJob {
                 ..
             } => {
                 let at = At::new(c.place, &abs);
-                let made = make_dirs(fs, c, &missing)?;
-                let written = match at.local() {
-                    Some(p) => match seen.as_local() {
-                        Some(version) => vr_core::write_bytes_if_seen(&p, &head, version, exec),
-                        None => Err(DocError::NotLocal),
-                    },
+                let written = if at.local().is_some() {
+                    // The folder is held open from here on: the write lands in it whatever
+                    // is done to the names on its path meanwhile.
+                    let held = Held::open(c, &abs)?;
+                    let written = match (seen.as_local(), abs.parent(), abs.file_name()) {
+                        (Some(version), Some(dir), Some(name)) => vr_core::write_bytes_if_seen_in(
+                            &held.dir, dir, name, &head, version, exec,
+                        ),
+                        _ => Err(DocError::NotLocal),
+                    };
+                    if written.is_err() {
+                        held.remove_made();
+                    }
+                    written
+                } else {
+                    make_dirs(fs, c, &missing)?;
                     // A document without a path of its own: the server compares `seen` with
                     // the version at `at` only.
-                    None => Document::from_bytes(Path::new(""), head, 0).and_then(|mut doc| {
+                    Document::from_bytes(Path::new(""), head, 0).and_then(|mut doc| {
                         fs.save_doc(&mut doc, PlaceSave::AsSeen(&at, &seen))
                             .map(|_| ())
-                    }),
+                    })
                 };
-                let refusal = match written {
+                match written {
                     Ok(()) => {
                         done.written.push(abs);
-                        return Ok(());
+                        Ok(())
                     }
-                    Err(DocError::ChangedOnDisk) => Refusal::ChangedMeanwhile,
-                    Err(DocError::Binary | DocError::NotUtf8ReadOnly) => Refusal::BinaryOnServer,
-                    Err(e) => Refusal::Failed(sanitize(&e.to_string())),
-                };
-                remove_made_dirs(c.place, &made);
-                Err(refusal)
+                    Err(DocError::ChangedOnDisk) => Err(Refusal::ChangedMeanwhile),
+                    Err(DocError::Binary | DocError::NotUtf8ReadOnly) => {
+                        Err(Refusal::BinaryOnServer)
+                    }
+                    Err(e) => Err(Refusal::Failed(sanitize(&e.to_string()))),
+                }
             }
             Step::Remove {
                 abs, seen, current, ..
@@ -1344,39 +1354,101 @@ fn kind_of(fs: &PlaceFs, c: &Change, p: &Path) -> Result<Kind, Refusal> {
     })
 }
 
-/// Makes the absent folders `dirs`, outermost first, each proved a real folder once made.
-/// Returns the folders it made.
-fn make_dirs(fs: &PlaceFs, c: &Change, dirs: &[PathBuf]) -> Result<Vec<PathBuf>, Refusal> {
-    let mut made = Vec::new();
+/// Makes the absent server folders `dirs`, outermost first, each proved a real folder once
+/// made. Folders made for a write that is refused afterwards stay: they hold nothing, and the
+/// helper has no remove-if-empty call.
+fn make_dirs(fs: &PlaceFs, c: &Change, dirs: &[PathBuf]) -> Result<(), Refusal> {
     for d in dirs {
-        let at = At::new(c.place, d);
-        let r = match at.local() {
-            Some(l) => std::fs::create_dir(l.as_path()).map_err(|e| e.to_string()),
-            None => fs.create_dir(&at).map_err(|e| e.to_string()),
-        };
+        let r = fs.create_dir(&At::new(c.place, d));
         // A folder made by another writer meanwhile does as well, if it is a real one.
-        let kind = kind_of(fs, c, d);
-        if r.is_ok() {
-            made.push(d.clone());
+        match (r, kind_of(fs, c, d)) {
+            (_, Ok(Kind::Dir)) => {}
+            (Err(e), _) => return Err(Refusal::Failed(sanitize(&e.to_string()))),
+            (Ok(()), Ok(_)) => return Err(Refusal::Outside),
+            (Ok(()), Err(r)) => return Err(r),
         }
-        let refusal = match (r, kind) {
-            (_, Ok(Kind::Dir)) => continue,
-            (Err(e), _) => Refusal::Failed(sanitize(&e)),
-            (Ok(()), Ok(_)) => Refusal::Outside,
-            (Ok(()), Err(r)) => r,
-        };
-        remove_made_dirs(c.place, &made);
-        return Err(refusal);
     }
-    Ok(made)
+    Ok(())
 }
 
-/// Takes back the folders a refused write made, innermost first, while they are empty. A
-/// server place keeps them: they hold nothing.
-fn remove_made_dirs(place: PlaceId, made: &[PathBuf]) {
-    for d in made.iter().rev() {
-        if let Some(l) = At::new(place, d).local() {
-            let _ = std::fs::remove_dir(l.as_path());
+/// The folder of a file of this machine, held open: reached from the work tree one plain
+/// name at a time with no link followed (`O_NOFOLLOW`), absent folders made on the way
+/// (`mkdirat`). A folder swapped for a link after `inside` is refused here; one swapped after
+/// this does not move a write into `dir`.
+struct Held {
+    dir: std::fs::File,
+    /// The folders made on the way, outermost first: the folder each was made in and its name.
+    made: Vec<(std::os::fd::OwnedFd, std::ffi::OsString)>,
+}
+
+impl Held {
+    fn open(c: &Change, abs: &Path) -> Result<Held, Refusal> {
+        use rustix::fs::{CWD, Mode, OFlags, mkdirat, openat};
+        use rustix::io::Errno;
+        let failed = |e: &dyn std::fmt::Display| Refusal::Failed(sanitize(&e.to_string()));
+        let rel = abs.strip_prefix(&c.workdir).map_err(|_| Refusal::Outside)?;
+        let mut names = Vec::new();
+        for part in rel.components() {
+            match part {
+                Component::Normal(n) => names.push(n),
+                _ => return Err(Refusal::Outside),
+            }
+        }
+        let Some((_, folders)) = names.split_last() else {
+            return Err(Refusal::Outside);
+        };
+        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
+        let mut held = Held {
+            dir: openat(CWD, c.workdir.as_path(), flags, Mode::empty())
+                .map_err(|e| failed(&e))?
+                .into(),
+            made: Vec::new(),
+        };
+        for &name in folders {
+            let below =
+                |dir: &std::fs::File| openat(dir, name, flags | OFlags::NOFOLLOW, Mode::empty());
+            let opened = match below(&held.dir) {
+                Err(Errno::NOENT) => {
+                    match mkdirat(&held.dir, name, Mode::from_raw_mode(0o777)) {
+                        Ok(()) => match held.dir.try_clone() {
+                            Ok(parent) => held.made.push((parent.into(), name.to_owned())),
+                            Err(e) => {
+                                held.remove_made();
+                                return Err(failed(&e));
+                            }
+                        },
+                        // Made by another writer meanwhile: it does as well if it is a real
+                        // folder, which the no-follow open below proves.
+                        Err(Errno::EXIST) => {}
+                        Err(e) => {
+                            held.remove_made();
+                            return Err(failed(&e));
+                        }
+                    }
+                    below(&held.dir)
+                }
+                r => r,
+            };
+            let refusal = match opened {
+                Ok(fd) => {
+                    held.dir = fd.into();
+                    continue;
+                }
+                Err(Errno::LOOP) => Refusal::Outside,
+                Err(Errno::NOTDIR) => Refusal::LeftToGit,
+                Err(e) => failed(&e),
+            };
+            held.remove_made();
+            return Err(refusal);
+        }
+        Ok(held)
+    }
+
+    /// Takes back the folders made on the way, innermost first, while they are empty; each is
+    /// removed from the folder it was made in, so no link on the path can redirect it.
+    fn remove_made(self) {
+        for (parent, name) in self.made.iter().rev() {
+            let _ = rustix::fs::unlinkat(parent, name.as_os_str(), rustix::fs::AtFlags::REMOVEDIR);
         }
     }
 }
