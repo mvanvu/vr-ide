@@ -9,8 +9,12 @@
 //! wins over a `submodule.<name>.ignore` a repository sets.
 
 use std::collections::{HashMap, HashSet};
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
+use crate::cmd::Limits;
 use crate::parse::{fields, os, parse_err, path_from};
 use crate::repo::Repo;
 use crate::{GitError, Result};
@@ -22,6 +26,13 @@ pub const STATUS_MAX_ENTRIES: usize = 100_000;
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum FileStatus {
     /// Changed content or type, staged or not.
+    ///
+    /// Known limit: clean filters (git-lfs, git-crypt) are blanked on every read and the index is
+    /// never refreshed (`GIT_OPTIONAL_LOCKS=0`), so a file whose stat changed but whose content
+    /// did not (an edit undone and saved, racily clean entries after a clone) is compared raw
+    /// against the cleaned blob and reads `Modified` until the user's own git refreshes the
+    /// index. Shown as a mark it is harmless; an action that discards changes must not rely on
+    /// it alone.
     Modified,
     /// New in the index (staged).
     Added,
@@ -30,7 +41,8 @@ pub enum FileStatus {
     Untracked,
     /// Gone from the index or from the work tree.
     Deleted,
-    /// Renamed (or copied) in the index; `from` is the repo-relative path it came from.
+    /// Renamed (or copied) in the index; `from` is the repo-relative path it came from (also
+    /// when the new path is then removed from the work tree: see [`StatusEntry::missing`]).
     Renamed { from: PathBuf },
     /// Unmerged: both sides changed it in a merge, rebase or cherry-pick.
     Conflict,
@@ -45,6 +57,8 @@ pub enum FileStatus {
 pub struct StatusEntry {
     pub path: PathBuf,
     pub status: FileStatus,
+    /// The work tree no longer has the path the index has (git's work-tree letter `D`).
+    pub missing: bool,
 }
 
 /// The status of one work tree. Entries keep git's order: tracked changes by path, then
@@ -140,12 +154,41 @@ impl Status {
     }
 }
 
+/// Most folders one status names after `--`; more read the whole work tree.
+pub const STATUS_MAX_FOLDERS: usize = 32;
+
 impl Repo {
-    /// The status of every changed, untracked and ignored path of the work tree (an automatic
-    /// read: short timeout, output cap). Output over the cap answers an empty [`Status`] with
-    /// [`Status::truncated`] set, never an error.
+    /// [`Repo::status_in`] with no folders: the folder discovery started from for a parent
+    /// repo, else the whole work tree.
     pub fn status(&self) -> Result<Status> {
-        let args = [
+        self.status_in(&[])
+    }
+
+    /// The status of every changed, untracked and ignored path under `folders` (absolute, or
+    /// relative to the work tree), an automatic read: short timeout, output cap. Output over the
+    /// cap answers an empty [`Status`] with [`Status::truncated`] set, never an error.
+    ///
+    /// No folders means the folder discovery started from when this is a parent repo (a
+    /// dotfiles repo at `$HOME` must not be walked, nor its names listed, beyond the opened
+    /// folder), else the whole work tree. A folder that is the work tree root, or more than
+    /// [`STATUS_MAX_FOLDERS`] folders, read the whole work tree; a folder outside it is
+    /// [`GitError::OutsideRepo`]. Paths in the answer stay relative to the work tree root.
+    pub fn status_in(&self, folders: &[PathBuf]) -> Result<Status> {
+        self.status_with(folders, self.git.auto())
+    }
+
+    /// [`Repo::status_in`], stopped (answered [`GitError::Superseded`]) once `cancel` is set.
+    pub fn status_in_cancellable(
+        &self,
+        folders: &[PathBuf],
+        cancel: Arc<AtomicBool>,
+    ) -> Result<Status> {
+        self.status_with(folders, self.git.auto_cancellable(cancel))
+    }
+
+    fn status_with(&self, folders: &[PathBuf], lim: Limits) -> Result<Status> {
+        let scope = self.status_scope(folders)?;
+        let mut args: Vec<&OsStr> = [
             "status",
             "--porcelain=v2",
             "-z",
@@ -153,12 +196,49 @@ impl Repo {
             "--ignored=matching",
             "--ignore-submodules=dirty",
         ]
-        .map(os);
-        match self.run(&args) {
+        .map(os)
+        .to_vec();
+        if !scope.is_empty() {
+            args.push(os("--"));
+            args.extend(scope.iter().map(|p| p.as_os_str()));
+        }
+        match self.git.run_ok(self.workdir(), &args, None, lim) {
             Ok(out) => parse_status(&out, STATUS_MAX_ENTRIES),
             Err(GitError::TooLarge { .. }) => Ok(Status::new(Vec::new(), true)),
             Err(e) => Err(e),
         }
+    }
+
+    /// The repo-relative folders a status names after `--`; empty = the whole work tree.
+    fn status_scope(&self, folders: &[PathBuf]) -> Result<Vec<PathBuf>> {
+        let start;
+        let folders = if folders.is_empty() && self.is_parent_repo() {
+            start = [self.start().to_path_buf()];
+            &start[..]
+        } else {
+            folders
+        };
+        if folders.len() > STATUS_MAX_FOLDERS {
+            return Ok(Vec::new());
+        }
+        let mut scope: Vec<PathBuf> = Vec::new();
+        for f in folders {
+            let abs = if f.is_absolute() {
+                f.clone()
+            } else {
+                self.workdir().join(f)
+            };
+            if abs == self.workdir()
+                || self.git.canonicalize(&abs)?.as_deref() == Some(self.workdir())
+            {
+                return Ok(Vec::new());
+            }
+            let rel = self.relative(&abs)?;
+            if !scope.contains(&rel) {
+                scope.push(rel);
+            }
+        }
+        Ok(scope)
     }
 }
 
@@ -180,6 +260,7 @@ pub(crate) fn parse_status(out: &[u8], max: usize) -> Result<Status> {
                 StatusEntry {
                     path: path_of(f[8])?,
                     status: ordinary(xy, sub),
+                    missing: xy[1] == b'D',
                 }
             }
             b'2' => {
@@ -189,15 +270,12 @@ pub(crate) fn parse_status(out: &[u8], max: usize) -> Result<Status> {
                 let from = recs
                     .next()
                     .ok_or_else(|| bad("rename without its old path"))?;
-                let from = path_of(from)?;
-                let status = if xy[1] == b'D' {
-                    FileStatus::Deleted
-                } else {
-                    FileStatus::Renamed { from }
-                };
                 StatusEntry {
                     path: path_of(f[9])?,
-                    status,
+                    status: FileStatus::Renamed {
+                        from: path_of(from)?,
+                    },
+                    missing: xy[1] == b'D',
                 }
             }
             b'u' => {
@@ -207,6 +285,7 @@ pub(crate) fn parse_status(out: &[u8], max: usize) -> Result<Status> {
                 StatusEntry {
                     path: path_of(f[10])?,
                     status: FileStatus::Conflict,
+                    missing: false,
                 }
             }
             b'?' | b'!' => {
@@ -222,6 +301,7 @@ pub(crate) fn parse_status(out: &[u8], max: usize) -> Result<Status> {
                     } else {
                         FileStatus::Ignored
                     },
+                    missing: false,
                 }
             }
             _ => return Err(bad("unknown record type")),
@@ -354,6 +434,25 @@ mod tests {
         // Both folders the file moved between roll up.
         assert!(s.folder_changed(Path::new("new dir")));
         assert!(s.folder_changed(Path::new("old dir")));
+    }
+
+    #[test]
+    fn a_rename_gone_from_the_work_tree_keeps_its_old_path() {
+        let out = format!("2 RD N... 100644 100644 000000 {H} {H} R100 b/x\0a/x\0");
+        let s = parse(out.as_bytes());
+        let e = &s.entries()[0];
+        assert_eq!(
+            e.status,
+            FileStatus::Renamed {
+                from: PathBuf::from("a/x")
+            }
+        );
+        assert!(e.missing);
+        assert!(s.folder_changed(Path::new("a")));
+        assert!(s.folder_changed(Path::new("b")));
+        let plain = parse(one(".D", "N...", "gone").as_bytes());
+        assert!(plain.entries()[0].missing);
+        assert!(!parse(one(".M", "N...", "m").as_bytes()).entries()[0].missing);
     }
 
     #[test]

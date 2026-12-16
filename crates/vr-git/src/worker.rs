@@ -19,9 +19,12 @@ use crate::{GitError, Result};
 pub enum Request {
     Head,
     AheadBehind,
-    /// Per-file status of the work tree ([`Repo::status`]); dropped from the cache on any file
-    /// change, like the other repo-wide kinds.
-    Status,
+    /// Per-file status ([`Repo::status_in`]) of `folders` (absolute, or relative to the work
+    /// tree); empty = the folder discovery started from for a parent repo, else the whole work
+    /// tree. Runs on its own lane, uncached: a slow status never holds back the other reads.
+    Status {
+        folders: Vec<PathBuf>,
+    },
     /// Inline blame of the cursor line (automatic read: short timeout).
     InlineBlame {
         path: PathBuf,
@@ -76,7 +79,7 @@ impl Request {
         match self {
             Request::Head => k(0, None),
             Request::AheadBehind => k(1, None),
-            Request::Status => k(2, None),
+            Request::Status { .. } => k(2, None),
             Request::InlineBlame { path, .. } => k(3, Some(path)),
             Request::LineChanges { path, .. } => k(4, Some(path)),
             Request::FileBlame { path, .. } => k(5, Some(path)),
@@ -89,6 +92,14 @@ impl Request {
             | Request::LineChanges { text, .. }
             | Request::FileBlame { text, .. } => Some(text),
             _ => None,
+        }
+    }
+
+    /// What a lane compares to decide whether a newer request kills the running one.
+    fn lane_target(&self) -> Vec<PathBuf> {
+        match self {
+            Request::Status { folders } => folders.clone(),
+            other => other.path().map(Path::to_path_buf).into_iter().collect(),
         }
     }
 
@@ -107,12 +118,13 @@ enum Msg {
     Invalidate(Option<PathBuf>),
 }
 
-/// Runs the queries of one repo on its own thread, and whole-file blames on a second one (the
-/// lane), so a blame that takes many seconds never holds back the automatic reads; no method
-/// blocks.
+/// Runs the queries of one repo on its own thread, whole-file blames on a second one and status
+/// on a third (the lanes), so a blame or a status that takes many seconds never holds back the
+/// automatic reads; no method blocks.
 pub struct GitWorker {
     tx: Sender<Msg>,
     lane: Arc<Lane>,
+    status_lane: Arc<Lane>,
     rx: Receiver<Response>,
     next_id: std::cell::Cell<u64>,
     workdir: PathBuf,
@@ -133,6 +145,8 @@ impl GitWorker {
         });
         let lane = Arc::new(Lane::default());
         let (lane_repo, lane_out, lane_in) = (repo.clone(), out.clone(), lane.clone());
+        let status_lane = Arc::new(Lane::default());
+        let (st_repo, st_out, st_in) = (repo.clone(), out.clone(), status_lane.clone());
         std::thread::Builder::new()
             .name("vr-git".into())
             .spawn(move || run(repo, req_rx, out))
@@ -141,9 +155,14 @@ impl GitWorker {
             .name("vr-git-blame".into())
             .spawn(move || run_lane(lane_repo, lane_in, lane_out))
             .expect("spawn git blame lane");
+        std::thread::Builder::new()
+            .name("vr-git-status".into())
+            .spawn(move || run_lane(st_repo, st_in, st_out))
+            .expect("spawn git status lane");
         GitWorker {
             tx,
             lane,
+            status_lane,
             rx,
             next_id: std::cell::Cell::new(0),
             workdir,
@@ -162,6 +181,8 @@ impl GitWorker {
         if matches!(req, Request::FileBlame { .. }) {
             // One file blame waiting and one running per repo, never more.
             self.lane.submit(id, req);
+        } else if matches!(req, Request::Status { .. }) {
+            self.status_lane.submit(id, req);
         } else {
             let _ = self.tx.send(Msg::Req(id, req));
         }
@@ -200,6 +221,7 @@ impl GitWorker {
 impl Drop for GitWorker {
     fn drop(&mut self) {
         self.lane.close();
+        self.status_lane.close();
         self.shutdown();
     }
 }
@@ -272,7 +294,7 @@ fn execute(repo: &Repo, req: &Request) -> Result<Reply> {
     Ok(match req {
         Request::Head => Reply::Head(repo.head()?),
         Request::AheadBehind => Reply::AheadBehind(repo.ahead_behind()?),
-        Request::Status => Reply::Status(repo.status()?),
+        Request::Status { folders } => Reply::Status(repo.status_in(folders)?),
         Request::InlineBlame { path, text } => Reply::Blame(repo.inline_blame(path, text)?),
         Request::LineChanges { path, text } => Reply::LineChanges(repo.line_changes(path, text)?),
         Request::FileBlame { path, text } => Reply::Blame(repo.file_blame(path, text)?),
@@ -294,15 +316,16 @@ impl Out {
     }
 }
 
-/// The file blame lane: at most one blame waiting and one running. A newer request replaces
-/// the waiting one; for another file it also kills the running one, so switching tabs never
-/// stacks blames up. A newer request for the running file waits for it: killing it would let a
-/// busy `.git` (asking again faster than the blame takes) keep the answer from ever arriving.
+/// A lane (file blames, status): at most one request waiting and one running. A newer request
+/// replaces the waiting one; for another target (file, status folders) it also kills the
+/// running one, so switching tabs or roots never stacks reads up. A newer request for the
+/// running target waits for it: killing it would let a busy work tree (asking again faster than
+/// the read takes) keep the answer from ever arriving.
 #[derive(Default)]
 struct LaneState {
     queued: Option<(u64, Request)>,
-    /// Id, file and cancel flag of the blame that runs.
-    running: Option<(u64, PathBuf, Arc<AtomicBool>)>,
+    /// Id, target and cancel flag of the request that runs.
+    running: Option<(u64, Vec<PathBuf>, Arc<AtomicBool>)>,
     /// Requests replaced or cancelled before they ran, still to be answered.
     dropped: Vec<(u64, Request)>,
     closed: bool,
@@ -318,7 +341,7 @@ impl Lane {
     fn submit(&self, id: u64, req: Request) {
         let mut s = self.state.lock().unwrap();
         if let Some((_, running, cancel)) = &s.running
-            && req.path() != Some(running.as_path())
+            && req.lane_target() != *running
         {
             cancel.store(true, Ordering::SeqCst);
         }
@@ -351,7 +374,8 @@ impl Lane {
     }
 }
 
-/// Whole-file blames, one at a time, uncached: the column asks once per saved state of a file.
+/// The requests of one lane, one at a time, uncached: the blame column asks once per saved state
+/// of a file, and status once per settled change of the work tree.
 fn run_lane(repo: Repo, lane: Arc<Lane>, out: Arc<Out>) {
     loop {
         let (dropped, next, closed) = {
@@ -361,8 +385,7 @@ fn run_lane(repo: Repo, lane: Arc<Lane>, out: Arc<Out>) {
             }
             let next = s.queued.take().map(|(id, req)| {
                 let cancel = Arc::new(AtomicBool::new(false));
-                let path = req.path().map(Path::to_path_buf).unwrap_or_default();
-                s.running = Some((id, path, cancel.clone()));
+                s.running = Some((id, req.lane_target(), cancel.clone()));
                 (id, req, cancel)
             });
             (std::mem::take(&mut s.dropped), next, s.closed)
@@ -390,6 +413,9 @@ fn run_lane(repo: Repo, lane: Arc<Lane>, out: Arc<Out>) {
                 Request::FileBlame { path, text } => repo
                     .file_blame_cancellable(path, text, cancel)
                     .map(|b| Arc::new(Reply::Blame(b))),
+                Request::Status { folders } => repo
+                    .status_in_cancellable(folders, cancel)
+                    .map(|s| Arc::new(Reply::Status(s))),
                 other => execute(&repo, other).map(Arc::new),
             }
         };

@@ -30,7 +30,7 @@ pub use exec::{GitExec, HEAD_MAX, PathProbe};
 pub use read_commands::{GitRefused, MAX_ARGS, OID, READ_COMMANDS, check_args};
 pub use repo::{AheadBehind, Head, Repo};
 pub use sanitize::sanitize_line;
-pub use status::{FileStatus, STATUS_MAX_ENTRIES, Status, StatusEntry};
+pub use status::{FileStatus, STATUS_MAX_ENTRIES, STATUS_MAX_FOLDERS, Status, StatusEntry};
 pub use worker::{GitWorker, Reply, Request, Response};
 
 use std::path::PathBuf;

@@ -110,6 +110,73 @@ fn an_unmerged_path_is_a_conflict() {
 }
 
 #[test]
+fn a_parent_repo_status_stays_in_the_opened_folder() {
+    // A dotfiles-style repo above the opened folder `work/foo`, which has no repo of its own.
+    let f = Fixture::new();
+    f.write(".profile", "p\n");
+    f.write("work/foo/tracked.txt", "t\n");
+    f.commit_all("c1");
+    f.write(".profile", "changed\n");
+    f.write("secret/notes.txt", "outside\n");
+    f.write("work/other.txt", "outside\n");
+    f.write("work/foo/tracked.txt", "t2\n");
+    f.write("work/foo/new.txt", "n\n");
+    let repo = vr_git::Repo::discover_with(&f.path("work/foo"), f.options())
+        .unwrap()
+        .unwrap();
+    assert!(repo.is_parent_repo());
+    let s = repo.status().unwrap();
+    assert_eq!(of(&s, "work/foo/tracked.txt"), Some(FileStatus::Modified));
+    assert_eq!(of(&s, "work/foo/new.txt"), Some(FileStatus::Untracked));
+    let listed: Vec<PathBuf> = s.entries().iter().map(|e| e.path.clone()).collect();
+    assert!(
+        listed.iter().all(|p| p.starts_with("work/foo")),
+        "a path outside the opened folder was listed: {listed:?}"
+    );
+    // Explicit folders: the root reads the whole work tree, a folder outside is refused.
+    let all = repo.status_in(&[f.dir.clone()]).unwrap();
+    assert_eq!(of(&all, "secret/notes.txt"), Some(FileStatus::Untracked));
+    assert_eq!(of(&all, ".profile"), Some(FileStatus::Modified));
+    let both = repo
+        .status_in(&[f.path("work/foo"), PathBuf::from("secret")])
+        .unwrap();
+    assert_eq!(of(&both, "secret/notes.txt"), Some(FileStatus::Untracked));
+    assert_eq!(of(&both, "work/other.txt"), None);
+    assert!(matches!(
+        repo.status_in(&[f.tmp.path().join("home")]),
+        Err(vr_git::GitError::OutsideRepo(_))
+    ));
+    // A repo found at its own root reads everything.
+    let own = f.repo().status().unwrap();
+    assert_eq!(of(&own, "secret/notes.txt"), Some(FileStatus::Untracked));
+}
+
+#[test]
+fn a_renamed_file_removed_from_the_work_tree_keeps_its_old_path() {
+    let f = Fixture::new();
+    f.write("a/x.txt", "x\n");
+    f.commit_all("c1");
+    std::fs::create_dir_all(f.path("b")).unwrap();
+    f.git(&["mv", "a/x.txt", "b/x.txt"]);
+    std::fs::remove_file(f.path("b/x.txt")).unwrap();
+    let s = f.repo().status().unwrap();
+    let e = s
+        .entries()
+        .iter()
+        .find(|e| e.path == Path::new("b/x.txt"))
+        .expect("entry");
+    assert_eq!(
+        e.status,
+        FileStatus::Renamed {
+            from: PathBuf::from("a/x.txt")
+        }
+    );
+    assert!(e.missing);
+    assert!(s.folder_changed(Path::new("a")));
+    assert!(s.folder_changed(Path::new("b")));
+}
+
+#[test]
 fn nested_repositories_and_submodules() {
     let f = Fixture::new();
     f.write("top.txt", "t\n");
@@ -200,7 +267,7 @@ fn the_worker_answers_status_off_the_calling_thread() {
             let _ = rx.recv_timeout(left);
         }
     };
-    let r = wait(w.request(Request::Status));
+    let r = wait(w.request(Request::Status { folders: vec![] }));
     let Reply::Status(s) = r.result.unwrap().as_ref().clone() else {
         panic!("not a status reply");
     };
@@ -208,7 +275,7 @@ fn the_worker_answers_status_off_the_calling_thread() {
     // A file event drops the cached status: a new file shows on the next request.
     f.write("c.txt", "c\n");
     w.invalidate_path(&f.path("c.txt"));
-    let r = wait(w.request(Request::Status));
+    let r = wait(w.request(Request::Status { folders: vec![] }));
     let Reply::Status(s) = r.result.unwrap().as_ref().clone() else {
         panic!("not a status reply");
     };

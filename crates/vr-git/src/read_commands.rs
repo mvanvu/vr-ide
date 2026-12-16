@@ -46,8 +46,8 @@ pub const READ_COMMANDS: &[(&str, &[&str])] = &[
     ("check-attr", &["-z", "text", "crlf", "eol", "--"]),
     // Only reads: `--get` is required, so two plain words can never set a key.
     ("config", &["--get", "--type=bool", "core.autocrlf"]),
-    // `Repo::status`; `--porcelain=v2`, `-z` and `--ignore-submodules=dirty` are required (see
-    // `check_args`).
+    // `Repo::status_in`; `--porcelain=v2`, `-z` and `--ignore-submodules=dirty` are required
+    // (see `check_args`); the folders it reads follow `--`.
     (
         "status",
         &[
@@ -56,6 +56,7 @@ pub const READ_COMMANDS: &[(&str, &[&str])] = &[
             "--untracked-files=all",
             "--ignored=matching",
             "--ignore-submodules=dirty",
+            "--",
         ],
     ),
 ];
@@ -235,6 +236,8 @@ mod tests {
                 "--untracked-files=all",
                 "--ignored=matching",
                 "--ignore-submodules=dirty",
+                "--",
+                "home dir/work",
             ],
         ] {
             assert_eq!(check(words), Ok(()), "{words:?}");
@@ -305,8 +308,9 @@ mod tests {
                 "-z",
                 "--ignore-submodules=dirty",
                 "--",
+                "../outside",
             ],
-            4,
+            5,
         );
         refused_at(
             &["status", "--porcelain", "-z", "--ignore-submodules=dirty"],
