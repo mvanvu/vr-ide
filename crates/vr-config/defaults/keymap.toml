@@ -33,8 +33,8 @@
 # no key the desktop takes before the app sees it (super chords, alt+tab, alt+f4,
 # ctrl+alt+arrows, ...; see docs/keymap.md). ctrl+shift+letter and ctrl+i are fine there.
 # In --tui a terminal without the kitty protocol cannot send ctrl+shift+f, ctrl+shift+r,
-# ctrl+shift+s or ctrl+i (it sends ctrl+i as tab): run those commands from the command palette
-# (f1) instead.
+# ctrl+shift+s, ctrl+shift+g or ctrl+i (it sends ctrl+i as tab): run those commands from the
+# command palette (f1) instead.
 # Commands without a key run from the command palette (f1): project search over every folder
 # (also ctrl+f twice) and its result stepping, replace one / all, new folder, reload from disk,
 # indent, focus cycle, and others.
@@ -58,6 +58,8 @@
 "ctrl+e" = "explorer.toggle_focus"
 "ctrl+b" = "explorer.focus"
 "ctrl+k" = "explorer.reveal"
+# The changed-file list in the side column; again while it has the keys: back.
+"ctrl+shift+g" = "changes.review"
 "ctrl+h" = "explorer.toggle_hidden"
 "ctrl+f6" = "explorer.toggle_ignored"
 # Search / replace in the active workspace folder (the folder of the active file, else of the

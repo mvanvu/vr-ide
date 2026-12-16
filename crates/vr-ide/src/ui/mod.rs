@@ -1,5 +1,6 @@
 //! Rendering. `render` draws the whole frame from `App` and records the layout it used.
 
+pub mod changes_view;
 pub mod dialog;
 pub mod editor_view;
 pub mod explorer;
@@ -66,7 +67,9 @@ fn draw_layers(frame: &mut Frame, app: &mut App, theme: &Theme) {
         return;
     }
     let notice_rows = status_bar::notice_rows(app, area.width);
-    let side = if app.explorer.visible {
+    let side = if app.changes.shown {
+        layout::Side::Explorer
+    } else if app.explorer.visible {
         crate::commands::explorer::ensure_loaded(app);
         layout::Side::Explorer
     } else {
@@ -96,7 +99,11 @@ fn draw_layers(frame: &mut Frame, app: &mut App, theme: &Theme) {
     );
     layout::grow_find_box(&mut layout, list_rows);
     app.layout = layout;
-    explorer::render(frame.buffer_mut(), layout.explorer, app, theme);
+    if app.changes.shown {
+        changes_view::render(frame.buffer_mut(), layout.explorer, app, theme);
+    } else {
+        explorer::render(frame.buffer_mut(), layout.explorer, app, theme);
+    }
     let strip_field = tabs::render(frame.buffer_mut(), layout.tabs, app, theme);
     find_bar::render(frame, layout.find_bar, app, theme);
     editor_view::render(frame, layout.editor, app, theme);

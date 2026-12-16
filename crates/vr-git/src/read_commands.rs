@@ -43,7 +43,7 @@ pub const READ_COMMANDS: &[(&str, &[&str])] = &[
     ("ls-tree", &["-z", "--name-only", "HEAD", "--"]),
     // `--contents` must be followed by `-` (stdin); see `check_args`.
     ("blame", &["--porcelain", "--contents", "-", "--"]),
-    ("check-attr", &["-z", "text", "crlf", "eol", "--"]),
+    ("check-attr", &["-z", "text", "crlf", "eol", "filter", "--"]),
     // Only reads: `--get` is required, so two plain words can never set a key.
     ("config", &["--get", "--type=bool", "core.autocrlf"]),
     // `Repo::status_in`; `--porcelain=v2`, `-z` and `--ignore-submodules=dirty` are required
@@ -227,6 +227,8 @@ mod tests {
             &["blame", "--porcelain", "--contents", "-", "--", "a.txt"],
             &["ls-tree", "-z", "--name-only", "HEAD", "--", "-odd name"],
             &["check-attr", "-z", "text", "crlf", "eol", "--", "x/y"],
+            &["check-attr", "-z", "filter", "--", "x/y"],
+            &["ls-tree", "-z", "HEAD", "--", "a"],
             &["config", "--get", "core.autocrlf"],
             &["config", "--type=bool", "--get", "core.autocrlf"],
             &[

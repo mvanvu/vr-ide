@@ -15,8 +15,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime};
 
-use ropey::Rope;
-
 use crate::place::LocalPath;
 use crate::safe_replace;
 use crate::text::Buffer;
@@ -754,9 +752,13 @@ impl Document {
 
     fn write_to(&mut self, path: &Path, expect: Option<Expected>) -> Result<Saved, DocError> {
         let target = resolve_links(path).map_err(|e| io_error(e, path))?;
-        let bom = self.encoding == Encoding::Utf8Bom;
-        let written = write_atomic(&target, bom, self.buffer.text(), expect)
-            .map_err(|e| io_error(e, path))?;
+        let bom: &[u8] = if self.encoding == Encoding::Utf8Bom {
+            UTF8_BOM
+        } else {
+            &[]
+        };
+        let chunks = std::iter::once(bom).chain(self.buffer.text().chunks().map(str::as_bytes));
+        let written = write_atomic(&target, chunks, expect).map_err(|e| io_error(e, path))?;
         // A refused Save As to another file says nothing about the document's own file.
         let own = self.path.as_deref() == Some(path);
         let (snapshot, saved) = match written {
@@ -1074,6 +1076,35 @@ impl DiskVersion {
     }
 }
 
+/// Writes exactly `bytes` to `p` (links followed) only while it still is the version `seen`
+/// ([`DiskVersion::of_local`]; an absent file is created and never replaces one made
+/// meanwhile). Same commit as a document save: temp file, fsync, then a swap that never
+/// replaces another writer's version; `Err(ChangedOnDisk)` leaves the file as it is.
+pub fn write_bytes_if_seen(
+    p: &LocalPath,
+    bytes: &[u8],
+    seen: &DiskVersion,
+) -> Result<(), DocError> {
+    write_bytes_if_seen_path(p.as_path(), bytes, seen)
+}
+
+pub(crate) fn write_bytes_if_seen_path(
+    path: &Path,
+    bytes: &[u8],
+    seen: &DiskVersion,
+) -> Result<(), DocError> {
+    // Refuse before the temp file is written; the commit checks again.
+    if !still_fresh(path, &seen.0).map_err(|e| io_error(e, path))? {
+        return Err(DocError::ChangedOnDisk);
+    }
+    let target = resolve_links(path).map_err(|e| io_error(e, path))?;
+    match write_atomic(&target, [bytes], Some(seen.0)).map_err(|e| io_error(e, path))? {
+        Written::Done { .. } => Ok(()),
+        Written::ChangedOnDisk => Err(DocError::ChangedOnDisk),
+        Written::Kept(e) => Err(DocError::Io(e)),
+    }
+}
+
 /// What the caller's changed-on-disk check saw: the target's stamp (`None`: absent) and the
 /// hash of the content it holds.
 #[derive(Debug, Clone, Copy)]
@@ -1136,10 +1167,9 @@ enum Written {
 /// if unchanged (`safe_replace`) → fsync dir. The target's data is never written, so a crash leaves either the old
 /// or the new file. `expect`: the target's stamp (or absence) seen by the caller's
 /// changed-on-disk check; `None` skips the re-check (overwrite chosen by the user).
-fn write_atomic(
+fn write_atomic<'a>(
     target: &Path,
-    bom: bool,
-    text: &Rope,
+    content: impl IntoIterator<Item = &'a [u8]>,
     expect: Option<Expected>,
 ) -> io::Result<Written> {
     let dir = match target.parent() {
@@ -1172,14 +1202,9 @@ fn write_atomic(
     let mut hasher = DefaultHasher::new();
     let mut written_len = 0u64;
     let mut w = BufWriter::with_capacity(64 * 1024, &file);
-    if bom {
-        w.write_all(UTF8_BOM)?;
-        hasher.write(UTF8_BOM);
-        written_len += UTF8_BOM.len() as u64;
-    }
-    for chunk in text.chunks() {
-        w.write_all(chunk.as_bytes())?;
-        hasher.write(chunk.as_bytes());
+    for chunk in content {
+        w.write_all(chunk)?;
+        hasher.write(chunk);
         written_len += chunk.len() as u64;
     }
     w.flush()?;
@@ -1389,6 +1414,62 @@ mod tests {
         late.push(0);
         fs::write(&p, &late).unwrap();
         assert!(Document::open_path(&p, 1 << 20).is_ok());
+    }
+
+    #[test]
+    fn write_bytes_if_seen_writes_exact_bytes_over_the_seen_version() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("a.bin");
+        fs::write(&p, b"mine\n").unwrap();
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o750)).unwrap();
+        let seen = DiskVersion::of_path(&p).unwrap();
+        let head = b"\xef\xbb\xbfhead\r\n\x00\xff".to_vec();
+        write_bytes_if_seen_path(&p, &head, &seen).unwrap();
+        assert_eq!(fs::read(&p).unwrap(), head);
+        assert_eq!(fs::metadata(&p).unwrap().mode() & 0o777, 0o750);
+        // No temp file left behind.
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn write_bytes_if_seen_refuses_a_version_written_after_it_was_seen() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("a.txt");
+        fs::write(&p, b"mine\n").unwrap();
+        let seen = DiskVersion::of_path(&p).unwrap();
+        fs::write(&p, b"theirs, longer\n").unwrap();
+        assert!(matches!(
+            write_bytes_if_seen_path(&p, b"head\n", &seen),
+            Err(DocError::ChangedOnDisk)
+        ));
+        assert_eq!(fs::read(&p).unwrap(), b"theirs, longer\n");
+        // A write after the last check, while the swap is prepared, survives too.
+        let seen = DiskVersion::of_path(&p).unwrap();
+        let at = p.clone();
+        hook::set(hook::Stage::BeforeSwap, move || {
+            fs::write(&at, b"raced\n").unwrap()
+        });
+        let result = write_bytes_if_seen_path(&p, b"head\n", &seen);
+        hook::fire(hook::Stage::BeforeSwap);
+        assert!(result.is_err(), "{result:?}");
+        assert_eq!(fs::read(&p).unwrap(), b"raced\n");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn write_bytes_if_seen_of_an_absent_file_creates_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("gone.txt");
+        let seen = DiskVersion::of_path(&p).unwrap();
+        write_bytes_if_seen_path(&p, b"head\n", &seen).unwrap();
+        assert_eq!(fs::read(&p).unwrap(), b"head\n");
+        // The same absent version again: a file is there now, so nothing is replaced.
+        assert!(matches!(
+            write_bytes_if_seen_path(&p, b"other\n", &seen),
+            Err(DocError::ChangedOnDisk)
+        ));
+        assert_eq!(fs::read(&p).unwrap(), b"head\n");
     }
 
     #[test]

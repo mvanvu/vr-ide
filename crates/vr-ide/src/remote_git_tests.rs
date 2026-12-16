@@ -84,7 +84,7 @@ impl GitExec for NoGit {
 }
 
 /// The in-process helper; it must outlive the window's use of the link.
-struct Server {
+pub(crate) struct Server {
     _install: tempfile::TempDir,
     _handle: vr_remote::testkit::ServerHandle,
     remote: Remote,
@@ -153,7 +153,7 @@ fn server_exec(
 
 /// An SSH place on `root`, git started through the helper, LOCAL without a folder. Also
 /// returns the git commands sent to the helper.
-fn remote_single(root: &Path) -> (App, Server, Arc<AtomicUsize>, PlaceId) {
+pub(crate) fn remote_single(root: &Path) -> (App, Server, Arc<AtomicUsize>, PlaceId) {
     let (mut app, server) = window(Workspace::single(root.to_path_buf()));
     let runs = Arc::new(AtomicUsize::new(0));
     let id = go_remote(&mut app, &server, server_exec(&server, &runs));

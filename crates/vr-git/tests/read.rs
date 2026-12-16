@@ -7,7 +7,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 use common::Fixture;
-use vr_git::{ChangeKind, Head, LineChange, Repo};
+use vr_git::{ChangeKind, Head, HeadBlob, HeadKind, LineChange, Repo};
 
 #[test]
 fn no_repo_bare_and_git_dir_discover_none() {
@@ -472,4 +472,49 @@ fn file_blame_matches_porcelain_and_marks_unsaved_lines() {
     f.git(&["add", "new.txt"]);
     let staged = r.file_blame(Path::new("new.txt"), "x\n").unwrap().unwrap();
     assert!(staged.commit_of(0).unwrap().uncommitted);
+}
+
+#[test]
+fn head_blob_reads_the_committed_entry_raw() {
+    let f = Fixture::new();
+    let r = f.repo();
+    // No commit yet: nothing in HEAD.
+    f.write("a.txt", "one\r\n");
+    assert_eq!(r.head_blob(Path::new("a.txt")).unwrap(), None);
+    f.write("bin", [0u8, 159, 146, 150]);
+    std::os::unix::fs::symlink("a.txt", f.path("link")).unwrap();
+    std::fs::create_dir_all(f.path("dir")).unwrap();
+    common::write_executable(&f.path("dir/x.sh"), "#!/bin/sh\n");
+    f.commit_all("one");
+    f.write("a.txt", "changed\n");
+    let blob = |p: &str| r.head_blob(Path::new(p)).unwrap();
+    assert_eq!(
+        blob("a.txt"),
+        Some(HeadBlob {
+            kind: HeadKind::File,
+            bytes: b"one\r\n".to_vec()
+        })
+    );
+    assert_eq!(blob("bin").unwrap().bytes, vec![0u8, 159, 146, 150]);
+    assert_eq!(blob("dir/x.sh").unwrap().kind, HeadKind::Executable);
+    assert_eq!(
+        blob("link"),
+        Some(HeadBlob {
+            kind: HeadKind::Symlink,
+            bytes: b"a.txt".to_vec()
+        })
+    );
+    assert_eq!(blob("dir").unwrap().kind, HeadKind::Folder);
+    assert_eq!(blob("untracked.txt"), None);
+    assert_eq!(blob("dir/x"), None);
+}
+
+#[test]
+fn has_filter_reads_the_attribute_only() {
+    let f = Fixture::new();
+    f.write(".gitattributes", "*.lfs filter=lfs\n*.plain -filter\n");
+    let r = f.repo();
+    assert!(r.has_filter(Path::new("a.lfs")).unwrap());
+    assert!(!r.has_filter(Path::new("a.plain")).unwrap());
+    assert!(!r.has_filter(Path::new("a.txt")).unwrap());
 }

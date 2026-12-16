@@ -44,6 +44,8 @@ impl DocRef {
 /// [`answer`].
 #[derive(Debug, Clone)]
 pub enum DialogAction {
+    /// Revert of one changed file to its committed version (`crate::changes`).
+    ChangesRevert(Box<crate::changes::Change>),
     /// Unsaved files on quit: Save all / Discard / Cancel.
     Quit,
     /// Unsaved file on close: Save / Discard / Cancel.
@@ -211,6 +213,9 @@ pub fn answer(app: &mut App, dialog: Dialog, outcome: Outcome) {
             super::explorer::answer_trash_at(app, place, &paths);
         }
         (DialogAction::ReplaceInFiles, Outcome::Chosen(0)) => super::search::apply(app),
+        (DialogAction::ChangesRevert(change), Outcome::Chosen(0)) => {
+            crate::changes::answer_revert(app, *change)
+        }
         (DialogAction::QuitStuckReplace, Outcome::Chosen(0)) => super::app::answer_quit_stuck(app),
         (DialogAction::QuitTerminals, Outcome::Chosen(b)) => super::terminal::answer_quit(app, b),
         (DialogAction::QuitConnections { discard }, Outcome::Chosen(0)) => {

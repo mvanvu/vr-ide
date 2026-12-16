@@ -5,8 +5,8 @@ Press `f1` to open the palette, which lists every command with its key. Slash co
 [commands.md](commands.md).
 
 A terminal without the kitty keyboard protocol (`--tui`) cannot send `ctrl+shift+f`,
-`ctrl+shift+r`, `ctrl+shift+s` and `ctrl+i`. A startup notice lists them, and the palette runs
-their commands. The window sends every key (see [Keys in the window](#keys-in-the-window)).
+`ctrl+shift+r`, `ctrl+shift+s`, `ctrl+shift+g` and `ctrl+i`. A startup notice lists them, and
+the palette runs their commands. The window sends every key (see [Keys in the window](#keys-in-the-window)).
 
 ## Read mode and edit mode
 
@@ -43,6 +43,7 @@ Without the kitty protocol, use `f1` then Enter Edit Mode.
 | `explorer.toggle_focus` | Explorer: Toggle and Focus | `ctrl+e` |
 | `explorer.focus` | Explorer: Focus | `ctrl+b` |
 | `explorer.reveal` | Explorer: Reveal Active File | `ctrl+k` |
+| `changes.review` | Changes: Review | `ctrl+shift+g` (again while the list has the keys: back) |
 | `explorer.toggle_hidden` | Explorer: Toggle Hidden Files | `ctrl+h` |
 | `explorer.toggle_ignored` | Explorer: Toggle Ignored Files | `ctrl+f6` |
 | `search.workspace_folder` | Search in Workspace Folder | `ctrl+shift+f` (project search limited to the active file's workspace folder) |

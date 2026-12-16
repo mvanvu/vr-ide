@@ -157,6 +157,13 @@ vr-ide installs one small helper in `~/.vr-ide-server` on the server. Remove it 
 
 The gutter marks changed lines and the status bar shows the branch with `↑n ↓n`. `git_inline_blame = true` shows blame on the cursor line. `shift+f2` shows or hides a blame column. vr-ide only reads the repository; use a terminal to stage, commit, push or pull.
 
+- `ctrl+shift+g` lists the changed files of every open folder in the side column. Press it again to go back.
+- `enter` or a click on a file opens its diff in a tab: added lines green, removed lines red.
+- `k` keeps a change: the file leaves the list until it changes again.
+- `r` puts the file back to the last commit after you confirm. A file not in the last commit goes to the trash.
+- Before a revert, your current text is saved as a recovery copy. The notice names it.
+- Revert never touches the staging area: a staged change stays staged.
+
 ## Clipboard
 
 Copy and paste use the system clipboard. Without a display (SSH, console), copying uses OSC 52 and goes to your local terminal's clipboard. Use your terminal's own paste for text from other programs.

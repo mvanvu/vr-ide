@@ -1606,8 +1606,13 @@ pub fn sync_roots(app: &mut App) {
 
 /// Shows or hides the panel; hiding it while focused gives the editor the keys.
 fn toggle(app: &mut App, _: CmdArgs) -> CmdResult {
-    app.explorer.visible = !app.explorer.visible;
+    // The changes list shares the side column: the explorer replaces it there.
+    app.explorer.visible = !app.explorer.visible || app.changes.shown;
+    app.changes.shown = false;
     app.explorer.menu = None;
+    if app.focus == Focus::Changes {
+        app.focus = Focus::Editor;
+    }
     if app.explorer.visible {
         ensure_loaded(app);
     } else if app.focus == Focus::Explorer {
@@ -1619,7 +1624,7 @@ fn toggle(app: &mut App, _: CmdArgs) -> CmdResult {
 /// Shown explorer: hides it and the editor gets the keys. Hidden: shows it and gives it the
 /// keys, so the arrows move in the tree at once.
 fn toggle_focus(app: &mut App, _: CmdArgs) -> CmdResult {
-    if app.explorer.visible {
+    if app.explorer.visible && !app.changes.shown {
         app.explorer.visible = false;
         app.explorer.menu = None;
         app.focus = Focus::Editor;
@@ -1637,6 +1642,7 @@ fn focus(app: &mut App, _: CmdArgs) -> CmdResult {
 
 fn show_and_focus(app: &mut App) {
     app.explorer.visible = true;
+    app.changes.shown = false;
     ensure_loaded(app);
     app.focus = Focus::Explorer;
     app.dirty = true;

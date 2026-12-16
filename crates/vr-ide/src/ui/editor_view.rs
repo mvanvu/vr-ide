@@ -356,6 +356,13 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App, theme: &Theme) {
     } else {
         Vec::new()
     };
+    // The kind of each line of the diff tab (`crate::changes`), for its line backgrounds.
+    let diff_kinds = app
+        .views
+        .get(active)
+        .filter(|v| v.title == Some(crate::changes::DIFF_TITLE))
+        .and(app.changes.diff.as_ref())
+        .map(|d| d.kinds.as_slice());
     for row in 0..rows {
         let ln = top + row;
         if ln > last_line {
@@ -374,7 +381,17 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App, theme: &Theme) {
             // Sanitized when the blame arrived (SEC-15).
             buf.set_stringn(area.x, y, label, usize::from(blame_w), theme.git_blame);
         }
-        let base = theme.text;
+        let base = match diff_kinds.map(|k| k.get(ln).copied().flatten()) {
+            None => theme.text,
+            Some(Some(vr_git::DiffKind::Added)) => theme.text.bg(theme.diff_added_bg),
+            Some(Some(vr_git::DiffKind::Removed)) => theme.text.bg(theme.diff_removed_bg),
+            Some(Some(vr_git::DiffKind::Context)) => theme.text,
+            // Line 0 (the header), hunk headers and no-newline marks.
+            Some(_) => theme.text.patch(theme.dim),
+        };
+        if base != theme.text {
+            buf.set_style(Rect::new(x0, y, text_w as u16, 1), base);
+        }
         buf.set_stringn(gx, y, num, usize::from(gutter), num_style);
         if let Some(Some((sym, kind))) = marks.get(row)
             && gutter > 1

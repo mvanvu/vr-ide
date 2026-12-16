@@ -399,6 +399,9 @@ pub struct GitState {
     /// (`git.parent_not_watched`): once per place and repo, carried to the place's git made
     /// again on a reconnect ([`sync_places`]).
     parent_noticed: HashSet<PathBuf>,
+    /// Counts what may have changed a work tree's status: file events under a repo, `.git`
+    /// changes and discoveries. The changes list refreshes when it moves.
+    changes: u64,
     /// Tests: the exec a remote window uses instead of `Remote::git_exec`.
     #[cfg(test)]
     pub(crate) test_exec: Option<ExecFactory>,
@@ -445,6 +448,7 @@ impl Default for GitState {
             server: None,
             no_git_noticed: false,
             parent_noticed: HashSet::new(),
+            changes: 0,
             #[cfg(test)]
             test_exec: None,
         }
@@ -452,6 +456,11 @@ impl Default for GitState {
 }
 
 impl GitState {
+    /// See the `changes` field: a number that moves whenever a status may have changed.
+    pub fn change_count(&self) -> u64 {
+        self.changes
+    }
+
     /// The place this git serves.
     pub fn place(&self) -> PlaceId {
         self.place
@@ -889,7 +898,7 @@ fn with_git<R>(
 }
 
 /// The places with a git: `App.git`'s first, then each bound SSH place's.
-fn git_places(app: &App) -> Vec<PlaceId> {
+pub(crate) fn git_places(app: &App) -> Vec<PlaceId> {
     std::iter::once(app.git.place)
         .chain(
             app.places
@@ -1223,6 +1232,9 @@ fn drop_unused_repos(git: &mut GitState) {
 
 fn drain_discovered(app: &mut App, git: &mut GitState, now: Instant) {
     let found: Vec<Discovered> = git.rx.try_iter().collect();
+    if !found.is_empty() {
+        git.changes += 1;
+    }
     for d in found {
         let Some(i) = git
             .roots
@@ -1493,6 +1505,7 @@ fn fs_event(git: &mut GitState, ev: &FsEvent) {
         FsEvent::Renamed(a, b) => vec![a.clone(), b.clone()],
         // Events were lost: every file may have changed.
         FsEvent::Rescan(_) => {
+            git.changes += 1;
             for serial in git.repos.iter().map(|e| e.serial).collect::<Vec<_>>() {
                 if let Some(e) = git.entry(serial) {
                     e.worker.invalidate();
@@ -1505,6 +1518,7 @@ fn fs_event(git: &mut GitState, ev: &FsEvent) {
     };
     for p in &paths {
         if let Some(serial) = git.serial_for(p) {
+            git.changes += 1;
             if let Some(e) = git.entry(serial) {
                 e.worker.invalidate_path(p);
             }
@@ -1600,6 +1614,9 @@ fn drain_git_events(git: &mut GitState) {
                 changed.push(e.serial);
             }
         }
+    }
+    if !changed.is_empty() {
+        git.changes += 1;
     }
     for serial in changed {
         if let Some(e) = git.entry(serial) {
