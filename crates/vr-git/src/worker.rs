@@ -11,6 +11,7 @@ use crate::blame::Blame;
 use crate::diff::LineChange;
 use crate::exec::PathProbe;
 use crate::repo::{AheadBehind, Head, Repo};
+use crate::status::Status;
 use crate::{GitError, Result};
 
 /// A query for the worker. Buffer texts are shared, not copied, between the editor and the worker.
@@ -18,6 +19,9 @@ use crate::{GitError, Result};
 pub enum Request {
     Head,
     AheadBehind,
+    /// Per-file status of the work tree ([`Repo::status`]); dropped from the cache on any file
+    /// change, like the other repo-wide kinds.
+    Status,
     /// Inline blame of the cursor line (automatic read: short timeout).
     InlineBlame {
         path: PathBuf,
@@ -40,6 +44,7 @@ pub enum Reply {
     AheadBehind(Option<AheadBehind>),
     Blame(Option<Blame>),
     LineChanges(Option<Vec<LineChange>>),
+    Status(Status),
 }
 
 /// The answer to request `id`. A request replaced by a newer one of the same kind and path
@@ -60,7 +65,7 @@ struct Key {
 
 /// Kinds below this are repo-wide: a change of any file drops them, while per-file replies of
 /// other files stay cached.
-const REPO_WIDE_KINDS: u8 = 2;
+const REPO_WIDE_KINDS: u8 = 3;
 
 impl Request {
     fn key(&self) -> Key {
@@ -71,9 +76,10 @@ impl Request {
         match self {
             Request::Head => k(0, None),
             Request::AheadBehind => k(1, None),
-            Request::InlineBlame { path, .. } => k(2, Some(path)),
-            Request::LineChanges { path, .. } => k(3, Some(path)),
-            Request::FileBlame { path, .. } => k(4, Some(path)),
+            Request::Status => k(2, None),
+            Request::InlineBlame { path, .. } => k(3, Some(path)),
+            Request::LineChanges { path, .. } => k(4, Some(path)),
+            Request::FileBlame { path, .. } => k(5, Some(path)),
         }
     }
 
@@ -266,6 +272,7 @@ fn execute(repo: &Repo, req: &Request) -> Result<Reply> {
     Ok(match req {
         Request::Head => Reply::Head(repo.head()?),
         Request::AheadBehind => Reply::AheadBehind(repo.ahead_behind()?),
+        Request::Status => Reply::Status(repo.status()?),
         Request::InlineBlame { path, text } => Reply::Blame(repo.inline_blame(path, text)?),
         Request::LineChanges { path, text } => Reply::LineChanges(repo.line_changes(path, text)?),
         Request::FileBlame { path, text } => Reply::Blame(repo.file_blame(path, text)?),

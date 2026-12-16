@@ -1,0 +1,216 @@
+//! `Repo::status` against real git repos: every status kind, odd names, nested repositories,
+//! submodules, the output cap and the worker request.
+
+mod common;
+
+use std::ffi::OsStr;
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+use common::Fixture;
+use vr_git::{FileStatus, GitWorker, Options, Reply, Request};
+
+/// git with the fixture env whose exit status does not matter (a merge that conflicts).
+fn git_any(f: &Fixture, args: &[&str]) {
+    let _ = Command::new("git")
+        .current_dir(&f.dir)
+        .env_clear()
+        .envs(f.env())
+        .env("GIT_AUTHOR_NAME", "a")
+        .env("GIT_AUTHOR_EMAIL", "a@e")
+        .env("GIT_COMMITTER_NAME", "a")
+        .env("GIT_COMMITTER_EMAIL", "a@e")
+        .args(args)
+        .output()
+        .unwrap();
+}
+
+fn of(s: &vr_git::Status, p: &str) -> Option<FileStatus> {
+    s.get(Path::new(p)).cloned()
+}
+
+#[test]
+fn every_kind_of_change_is_reported_per_file() {
+    let f = Fixture::new();
+    f.write(".gitignore", "target/\n*.log\n");
+    f.write("keep.txt", "k\n");
+    f.write("mod.txt", "m\n");
+    f.write("gone.txt", "g\n");
+    f.write("old name.txt", "r\n");
+    f.write("src/deep/a.rs", "a\n");
+    f.commit_all("c1");
+    f.write("mod.txt", "m2\n");
+    std::fs::remove_file(f.path("gone.txt")).unwrap();
+    std::fs::create_dir_all(f.path("new dir")).unwrap();
+    f.git(&["mv", "old name.txt", "new dir/new name.txt"]);
+    f.write("added.txt", "a\n");
+    f.git(&["add", "added.txt"]);
+    f.write("src/deep/b.rs", "b\n");
+    f.write("with\nnewline .txt", "n\n");
+    f.write(OsStr::from_bytes(b"caf\xe9.txt"), "x\n");
+    f.write("target/debug/out.bin", "o\n");
+    f.write("x.log", "l\n");
+    let s = f.repo().status().unwrap();
+    assert!(!s.truncated());
+    use FileStatus::*;
+    assert_eq!(of(&s, "keep.txt"), None);
+    assert_eq!(of(&s, "mod.txt"), Some(Modified));
+    assert_eq!(of(&s, "gone.txt"), Some(Deleted));
+    assert_eq!(
+        of(&s, "new dir/new name.txt"),
+        Some(Renamed {
+            from: PathBuf::from("old name.txt")
+        })
+    );
+    assert_eq!(of(&s, "added.txt"), Some(Added));
+    assert_eq!(of(&s, "src/deep/b.rs"), Some(Untracked));
+    assert_eq!(of(&s, "with\nnewline .txt"), Some(Untracked));
+    assert_eq!(
+        s.get(Path::new(OsStr::from_bytes(b"caf\xe9.txt"))),
+        Some(&Untracked)
+    );
+    // An ignored folder is one row; what is under it reads ignored without being listed.
+    assert_eq!(of(&s, "target"), Some(Ignored));
+    assert_eq!(of(&s, "target/debug/out.bin"), Some(Ignored));
+    assert!(
+        !s.entries()
+            .iter()
+            .any(|e| e.path.starts_with("target") && e.path != Path::new("target"))
+    );
+    assert_eq!(of(&s, "x.log"), Some(Ignored));
+    // Roll-up: folders holding a change, never one holding only ignored paths.
+    assert!(s.folder_changed(Path::new("")));
+    assert!(s.folder_changed(Path::new("src")));
+    assert!(s.folder_changed(Path::new("src/deep")));
+    assert!(s.folder_changed(Path::new("new dir")));
+    assert!(!s.folder_changed(Path::new("target")));
+    // The changed-files list keeps git's order and leaves ignored rows out.
+    let changed: Vec<PathBuf> = s.changes().map(|e| e.path.clone()).collect();
+    assert_eq!(changed.len(), 7, "{changed:?}");
+    assert_eq!(changed[0], PathBuf::from("added.txt"));
+}
+
+#[test]
+fn an_unmerged_path_is_a_conflict() {
+    let f = Fixture::new();
+    f.write("c.txt", "base\n");
+    f.commit_all("base");
+    f.git(&["checkout", "-q", "-b", "other"]);
+    f.write("c.txt", "theirs\n");
+    f.commit_all("theirs");
+    f.git(&["checkout", "-q", "main"]);
+    f.write("c.txt", "ours\n");
+    f.commit_all("ours");
+    git_any(&f, &["merge", "-q", "other"]);
+    let s = f.repo().status().unwrap();
+    assert_eq!(of(&s, "c.txt"), Some(FileStatus::Conflict));
+}
+
+#[test]
+fn nested_repositories_and_submodules() {
+    let f = Fixture::new();
+    f.write("top.txt", "t\n");
+    f.commit_all("c1");
+    // A submodule (gitlink) whose checked-out commit moves, and one that is only dirty.
+    for name in ["sub", "dirty"] {
+        let sub = f.path(name);
+        std::fs::create_dir_all(&sub).unwrap();
+        f.git_in(&sub, &["init", "-q", "-b", "main"]);
+        std::fs::write(sub.join("s.txt"), "s\n").unwrap();
+        f.git_in(&sub, &["add", "s.txt"]);
+        f.git_in(&sub, &["commit", "-q", "-m", "s1"]);
+        f.git(&["add", name]);
+    }
+    f.git(&["commit", "-q", "-m", "subs"]);
+    std::fs::write(f.path("sub/s.txt"), "s2\n").unwrap();
+    f.git_in(&f.path("sub"), &["commit", "-q", "-am", "s2"]);
+    std::fs::write(f.path("dirty/s.txt"), "changed, not committed\n").unwrap();
+    // A nested repository that is not a submodule.
+    let nested = f.path("vendor/nested");
+    std::fs::create_dir_all(&nested).unwrap();
+    f.git_in(&nested, &["init", "-q"]);
+    std::fs::write(nested.join("n.txt"), "n\n").unwrap();
+    let s = f.repo().status().unwrap();
+    assert_eq!(of(&s, "sub"), Some(FileStatus::SubmoduleChanged));
+    assert!(s.folder_changed(Path::new("sub")));
+    // Dirty submodule content is never looked at (`--ignore-submodules=dirty`).
+    assert_eq!(of(&s, "dirty"), None);
+    // The nested repository is one untracked folder; git does not list inside it.
+    assert_eq!(of(&s, "vendor/nested"), Some(FileStatus::Untracked));
+    assert_eq!(of(&s, "vendor/nested/n.txt"), None);
+    assert!(s.folder_changed(Path::new("vendor")));
+    assert!(s.folder_changed(Path::new("vendor/nested")));
+}
+
+#[test]
+fn a_clean_and_an_unborn_repo_report_nothing() {
+    let f = Fixture::new();
+    let s = f.repo().status().unwrap();
+    assert!(s.entries().is_empty() && !s.truncated());
+    f.write("a", "a\n");
+    f.commit_all("c");
+    let s = f.repo().status().unwrap();
+    assert!(s.entries().is_empty());
+    assert!(!s.folder_changed(Path::new("")));
+}
+
+#[test]
+fn output_over_the_cap_answers_truncated_not_an_error() {
+    let f = Fixture::new();
+    for i in 0..50 {
+        f.write(format!("untracked-{i:03}.txt"), "u\n");
+    }
+    let repo = vr_git::Repo::discover_with(
+        &f.dir,
+        Options {
+            max_output: 512,
+            ..f.options()
+        },
+    )
+    .unwrap()
+    .unwrap();
+    let s = repo.status().unwrap();
+    assert!(s.truncated());
+    assert!(s.entries().is_empty());
+}
+
+#[test]
+fn the_worker_answers_status_off_the_calling_thread() {
+    let f = Fixture::new();
+    f.write("a.txt", "a\n");
+    f.commit_all("c");
+    f.write("b.txt", "b\n");
+    let (tx, rx) = mpsc::channel();
+    let w = GitWorker::start(f.repo(), move || {
+        let _ = tx.send(());
+    });
+    let wait = |id: u64| {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            while let Some(r) = w.try_recv() {
+                if r.id == id {
+                    return r;
+                }
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            assert!(!left.is_zero(), "no response to {id}");
+            let _ = rx.recv_timeout(left);
+        }
+    };
+    let r = wait(w.request(Request::Status));
+    let Reply::Status(s) = r.result.unwrap().as_ref().clone() else {
+        panic!("not a status reply");
+    };
+    assert_eq!(of(&s, "b.txt"), Some(FileStatus::Untracked));
+    // A file event drops the cached status: a new file shows on the next request.
+    f.write("c.txt", "c\n");
+    w.invalidate_path(&f.path("c.txt"));
+    let r = wait(w.request(Request::Status));
+    let Reply::Status(s) = r.result.unwrap().as_ref().clone() else {
+        panic!("not a status reply");
+    };
+    assert_eq!(of(&s, "c.txt"), Some(FileStatus::Untracked));
+}
