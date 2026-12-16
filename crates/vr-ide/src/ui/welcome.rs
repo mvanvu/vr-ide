@@ -21,6 +21,8 @@ const MAX_WIDTH: u16 = 72;
 const TWO_COLUMNS_FROM: u16 = 56;
 /// Recent files listed at most.
 const RECENT_MAX: usize = 5;
+/// Recent workspaces listed at most.
+const WS_MAX: usize = 5;
 /// Monitor label column: the longest label plus two spaces.
 const LABEL_W: u16 = 6;
 /// Cells of a monitor meter.
@@ -29,7 +31,7 @@ const WARN_AT: f32 = 70.0;
 const CRIT_AT: f32 = 90.0;
 
 /// One button of the welcome screen's action list: its face and what a click on it reaches (the
-/// WORKSPACES section's add action, the folder picker).
+/// add action, the folder picker).
 pub struct Action {
     pub face: String,
     pub hit: WelcomeHit,
@@ -49,8 +51,10 @@ fn actions(app: &App) -> Vec<Action> {
 }
 
 /// What a click on the welcome screen reaches.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WelcomeHit {
+    /// A recent workspace line: the entry itself, not its place in a list that may change.
+    Workspace(vr_config::RecentWorkspace),
     /// A recent file row (index into `App::recent`).
     Recent(usize),
     /// The Add workspace button.
@@ -69,6 +73,7 @@ struct Palette {
     dim: Style,
     head: Style,
     ok: Style,
+    accent: Style,
     warn: Style,
     crit: Style,
     track: Style,
@@ -91,6 +96,7 @@ impl Palette {
             dim: fg_only(t.dim),
             head: fg_only(t.info).add_modifier(bold),
             ok: fg_only(t.ok),
+            accent: fg_only(t.focus),
             warn: fg_only(t.warning),
             crit: fg_only(t.error),
             track: fg_only(t.meter_track),
@@ -374,7 +380,7 @@ fn action_rows(
         }
         let pad = usize::from(face_w - text_width(&a.face));
         let end = pen.put(0, y, &format!("{}{}", a.face, " ".repeat(pad)), p.button);
-        hits.push((Rect::new(pen.left, pen.top + y, end, 1), a.hit));
+        hits.push((Rect::new(pen.left, pen.top + y, end, 1), a.hit.clone()));
     }
     (hits, actions.len() as u16)
 }
@@ -424,6 +430,49 @@ fn recent_rows(
             hits.push((
                 Rect::new(pen.left, pen.top + r, end, 1),
                 WelcomeHit::Recent(i),
+            ));
+        }
+    }
+    hits
+}
+
+/// One recent workspace per line: `●` (accent) or two blanks, its name, then its folder dim and
+/// cut from the left when narrow. The open one is not clickable; a missing one is dim and
+/// marked. Returns the clickable lines.
+fn workspace_rows(
+    pen: &mut Pen,
+    row: u16,
+    app: &App,
+    n: usize,
+    p: &Palette,
+) -> Vec<(Rect, WelcomeHit)> {
+    let mut hits = Vec::new();
+    for (i, e) in app.ws_list.entries.iter().take(n).enumerate() {
+        let r = row + i as u16;
+        if e.current {
+            pen.put(0, r, "●", p.accent);
+        }
+        let name = crate::ui::safe_text::sanitize(&e.name);
+        let name_style = if e.current {
+            p.name
+        } else if e.missing {
+            p.dim
+        } else {
+            p.text
+        };
+        let mut x = pen.put(2, r, &name, name_style);
+        if e.missing {
+            x = pen.put(x + 1, r, app.t("welcome.missing"), p.dim);
+        }
+        let room = pen.width.saturating_sub(x + 2);
+        if room >= 4 {
+            let detail = crate::ui::safe_text::sanitize(&e.detail);
+            x = pen.put(x + 2, r, &clip_left(&detail, room), p.dim);
+        }
+        if !e.current && pen.top + r < pen.bottom {
+            hits.push((
+                Rect::new(pen.left, pen.top + r, x, 1),
+                WelcomeHit::Workspace(e.entry.clone()),
             ));
         }
     }
@@ -650,6 +699,20 @@ pub fn render(buf: &mut Buffer, area: Rect, app: &App, theme: &Theme) -> Vec<(Re
         pen.put(0, row, app.t("welcome.section_start"), p.head);
         key_rows(&mut pen, row + 1, &shown, &p);
         row += 1 + hint_rows(width, shown.len()) + 1;
+    }
+    // WORKSPACES: the recent workspaces, before the files; the rest is counted on the label.
+    let total = app.ws_list.entries.len();
+    let free = usize::from(pen.rows().saturating_sub(row + 1 + 1 + monitor + 1));
+    let n = WS_MAX.min(total).min(free);
+    if n > 0 {
+        let label = app.t("welcome.section_workspaces");
+        pen.put(0, row, label, p.head);
+        if total > n {
+            let more = app.tf("welcome.more", &[("n", &(total - n))]);
+            pen.put(text_width(label) + 2, row, &more, p.dim);
+        }
+        hits.extend(workspace_rows(&mut pen, row + 1, app, n, &p));
+        row += 1 + n as u16 + 1;
     }
     // RECENT: what is left after the monitor; the rest is counted on its label.
     let total = app.recent.len();

@@ -59,7 +59,7 @@ impl App {
     /// entry point both reach. Opens the folder picker popup; the folder picked is added as
     /// one more root with the Add Folder rules ([`App::answer_folder_picker`], D-WS2-1).
     pub fn add_workspace_action(&mut self) {
-        // The WORKSPACES section and the welcome click share this guard (SEC-R8).
+        // The welcome button and the root menu share this guard (SEC-R8).
         if !self.place_allows(crate::place_table::LOCAL_FOLDER) {
             return;
         }
@@ -113,7 +113,7 @@ impl App {
             // The Add Folder code path (D-WS2-1): one more root, no question, nothing closed.
             PickFor::AddWorkspace => {
                 if let Some(e) = self.add_root_checked(&path).and_then(Result::err) {
-                    self.error(self.tf("ws.add_failed", &[("error", &e.message(self.lang()))]));
+                    self.report_add_failure(&e);
                 }
             }
         }
@@ -196,14 +196,24 @@ impl App {
             JobDone::AddAll(r) => (self.finish_add_all(r), false),
         };
         if let Err(e) = result {
-            let error = e.message(self.lang());
             if adds {
-                self.error(self.tf("ws.add_failed", &[("error", &error)]));
+                self.report_add_failure(&e);
             } else {
-                self.warn(self.tf("ws.error", &[("error", &error)]));
+                self.warn(self.tf("ws.error", &[("error", &e.message(self.lang()))]));
             }
         }
         self.dirty = true;
+    }
+
+    /// Says why a folder was not added. A folder that is already a root is only named in an
+    /// info notice: nothing changes, so it is no error.
+    fn report_add_failure(&mut self, e: &WorkspaceError) {
+        let msg = e.message(self.lang());
+        if matches!(e, WorkspaceError::Duplicate { .. }) {
+            self.info(msg);
+        } else {
+            self.error(self.tf("ws.add_failed", &[("error", &msg)]));
+        }
     }
 
     /// Add Folder as the user asks for it: the checks that stat run off the UI thread.
@@ -348,8 +358,8 @@ impl App {
     }
 
     /// Adds the folders of a workspace read for [`App::add_recent_workspace`]. A window
-    /// without a folder takes it whole, its `.vr-workspace` file included (so Save current as…
-    /// writes back to it); otherwise each folder is added as one more root, and one that
+    /// without a folder takes it whole, its `.vr-workspace` file included
+    /// (so the file stays the workspace's own); otherwise each folder is added as one more root, and one that
     /// repeats, sits in or holds a root is refused with one notice naming that root
     /// (D-WS2-2). Nothing is replaced or closed.
     fn finish_add_all(
@@ -405,7 +415,7 @@ impl App {
             self.warn(self.tf("ws.error", &[("error", &e)]));
         }
         // The same folders and no file to read again: switching would only close the tabs.
-        // A workspace file is still reopened, which takes its current version for Save current as….
+        // A workspace file is still reopened, which takes its current version.
         if ws.file().is_none() && ws.local_paths() == self.workspace.local_paths() {
             let msg = self.tf("ws.already_open", &[("label", &ws.label())]);
             self.info(msg);
@@ -596,7 +606,7 @@ impl App {
     /// user agreed to replace (take it with `DiskVersion::of_local` when asking); `None`
     /// creates the file and refuses an existing one. A file changed since `seen` is never
     /// overwritten (vr-core's freshness-checked Save As does the write). `local`: the caller
-    /// made it for the place the path was given on (Save current as…: the active place), so a
+    /// made it for the place the path was given on (the active place), so a
     /// server's path never gets here.
     pub fn save_workspace(
         &mut self,

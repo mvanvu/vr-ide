@@ -1,4 +1,4 @@
-//! W1 (spec WS2, D-WS2-1, D-WS2-2, AC-W1, AC-W2): every add path (the WORKSPACES section's add
+//! W1 (spec WS2, D-WS2-1, D-WS2-2, AC-W1, AC-W2): every add path (the folder picker's add
 //! action, the folder picker, the welcome screen's recent workspace row) adds the folder as one
 //! more root with no question; a terminal or file open on the first root keeps
 //! running untouched. A folder nested in (or holding) a root is refused with one message
@@ -72,7 +72,7 @@ fn ws_add(app: &mut App, path: &Path) {
     ));
 }
 
-/// The WORKSPACES section's add action (the header's `+`, the welcome button), then `path` pasted
+/// The welcome button's add action, then `path` pasted
 /// into the folder picker and ctrl+o.
 fn add_workspace_command(app: &mut App, path: &Path) {
     app.add_workspace_action();
@@ -136,7 +136,7 @@ type AddPath = fn(&mut App, &Path);
 fn add_paths() -> Vec<(&'static str, AddPath)> {
     vec![
         ("folder picker answer", ws_add as AddPath),
-        ("WORKSPACES add action", add_workspace_command),
+        ("welcome add action", add_workspace_command),
     ]
 }
 

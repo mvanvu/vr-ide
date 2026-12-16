@@ -449,19 +449,6 @@ fn keys_opens_a_read_only_table_from_the_keymap() {
     assert!(app.dialog.is_none());
 }
 
-#[test]
-fn save_current_onto_another_existing_file_says_it_is_not_replaced() {
-    let d = tempfile::tempdir().unwrap();
-    let (mut app, _) = test_app(d.path());
-    std::fs::write(d.path().join("x.vr-workspace"), "keep").unwrap();
-    let err = crate::commands::explorer_ws::save_current(&mut app, "x").unwrap_err();
-    assert!(err.contains("another file is never replaced"), "{err}");
-    assert_eq!(
-        std::fs::read_to_string(d.path().join("x.vr-workspace")).unwrap(),
-        "keep"
-    );
-}
-
 // ---- review round 1 (05_review_T20b.md) -----------------------------------------------------
 
 #[test]

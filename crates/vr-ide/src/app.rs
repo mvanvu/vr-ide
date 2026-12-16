@@ -107,7 +107,7 @@ pub const WHEEL_LINES: usize = 3;
 /// What a feature that needs a project folder says while the workspace has none (AC-3): the
 /// English text of the catalog entry `app.no_folder` (`i18n_tests` checks they agree).
 #[cfg(test)]
-pub const NO_FOLDER: &str = "add a workspace folder first (+ in WORKSPACES)";
+pub const NO_FOLDER: &str = "add a workspace folder first (+ Add workspace on the welcome screen)";
 
 /// Per-tab scroll state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -144,6 +144,9 @@ pub struct App {
     /// Recently opened workspaces and the file they are kept in (None: not kept, tests).
     pub recent_workspaces: vr_config::RecentWorkspaces,
     pub recent_workspaces_file: Option<PathBuf>,
+    /// The recent workspaces as the welcome screen lists them, and the check of their folders.
+    pub ws_list: commands::welcome_ws::WsView,
+    pub ws_sync: commands::welcome_ws::WsSync,
     /// Open documents, one per tab; `views[i]` belongs to `docs[i]`.
     pub docs: Vec<Document>,
     pub views: Vec<View>,
@@ -336,6 +339,8 @@ impl App {
             workspace,
             recent_workspaces: Default::default(),
             recent_workspaces_file: None,
+            ws_list: Default::default(),
+            ws_sync: Default::default(),
             docs: Vec::new(),
             views: Vec::new(),
             active: 0,
@@ -1199,7 +1204,7 @@ impl App {
         crate::session::tick(self, now);
         crate::remote::tick(self, now);
         crate::ssh_conn::tick(self, now);
-        commands::explorer_ws::sync(self);
+        commands::welcome_ws::sync(self);
         commands::dialog::tick(self, now);
         crate::place_jobs::drain(self);
         crate::git::tick(self, now);
@@ -1738,8 +1743,8 @@ impl App {
                         }
                     }
                 } else if crate::ui::welcome::visible(self) && inside(l.editor) {
-                    // The welcome screen: a recent file row opens it; the Add workspace
-                    // button runs its command.
+                    // The welcome screen: a recent file row opens it; a recent workspace line opens it; the
+                    // Add workspace button runs its command.
                     use crate::ui::welcome::WelcomeHit;
                     let hit = self
                         .welcome_hits
@@ -1750,9 +1755,12 @@ impl App {
                                 && ev.row >= r.y
                                 && ev.row < r.y + r.height
                         })
-                        .map(|(_, h)| *h);
+                        .map(|(_, h)| h.clone());
                     match hit {
                         Some(WelcomeHit::AddWorkspace) => self.add_workspace_action(),
+                        Some(WelcomeHit::Workspace(entry)) => {
+                            commands::welcome_ws::open(self, &entry)
+                        }
                         Some(WelcomeHit::Recent(i)) => {
                             if let Some(path) = self.recent.get(i).cloned()
                                 && let Err(e) = self.open_path(&path)

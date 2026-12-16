@@ -2587,7 +2587,7 @@ fn section_file_click_and_enter_open_the_servers_file_in_its_place() {
         .unwrap();
     click_row_at(app, i);
     assert!(jobs_done(app));
-    // The WORKSPACES section the tick adds moves the row, the cursor stays on it.
+    // The cursor stays on the row it was on.
     let on = app.explorer.current().map(|r| (r.place, r.path.clone()));
     assert_eq!(on, Some((ssh, file.clone())));
     assert!(notice_texts(app).is_empty());

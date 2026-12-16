@@ -43,8 +43,10 @@ const KEY_GAP: u16 = 3;
 pub enum MenuAction {
     /// Runs the `explorer.*` command its key runs.
     Command(&'static str),
-    /// A WORKSPACES row's or a root row's workspace action.
-    Ws(super::explorer_ws::WsAction),
+    /// A root row's Add Folder: the folder picker.
+    AddRoot,
+    /// A root row's Remove Folder.
+    RemoveRoot,
     /// An action of a saved connection: a request to the owner of the SSH section.
     Ssh(SshAction, ConnId),
     /// Add Connection: a request for the add form.
@@ -171,10 +173,6 @@ fn screen(app: &App) -> Rect {
 pub fn open(app: &mut App, column: u16, row: u16) {
     if let Some(kind) = app.explorer.current().and_then(|r| r.ssh.clone()) {
         match kind {
-            SshRowKind::WsHeader | SshRowKind::WsAddRow | SshRowKind::Workspace(_) => {
-                let items = super::explorer_ws::menu_items(app, &kind);
-                show(app, items, column, row);
-            }
             SshRowKind::Header | SshRowKind::AddRow => open_add(app, column, row),
             SshRowKind::Connection(id) | SshRowKind::Status(id) => {
                 open_ssh(app, id, false, column, row);
@@ -225,16 +223,15 @@ pub fn open(app: &mut App, column: u16, row: u16) {
             });
         }
     }
-    use super::explorer_ws::WsAction;
     let root_items = [
-        (ADD_ROOT, WsAction::AddFolder, own_root),
-        (REMOVE_ROOT, WsAction::RemoveRoot, remove_root),
+        (ADD_ROOT, MenuAction::AddRoot, own_root),
+        (REMOVE_ROOT, MenuAction::RemoveRoot, remove_root),
     ];
     for (label, a, shown) in root_items {
         if shown {
             items.push(Item {
                 label,
-                action: MenuAction::Ws(a),
+                action: a,
                 key: String::new(),
                 enabled: true,
             });
@@ -279,7 +276,8 @@ fn choose(app: &mut App, i: usize) {
         MenuAction::Command(command) => {
             app.run_command(command, CmdArgs::None);
         }
-        MenuAction::Ws(a) => super::explorer_ws::run(app, a),
+        MenuAction::AddRoot => app.add_workspace_action(),
+        MenuAction::RemoveRoot => remove_root(app),
         MenuAction::Ssh(a, id) => app.explorer.ssh_requests.push(SshRequest::Do(a, id)),
         MenuAction::AddConnection => app.explorer.ssh_requests.push(SshRequest::Add),
         MenuAction::Terminal(TermAction::Rename, id) => super::terminal::start_rename(app, id),
@@ -459,5 +457,32 @@ pub fn open_ssh(app: &mut App, id: ConnId, enter: bool, column: u16, row: u16) {
         && let Some(m) = &mut app.explorer.menu
     {
         m.selected = i;
+    }
+}
+
+/// The root under the explorer cursor leaves the workspace; nothing on disk is touched and no
+/// tab closes (W-1). Only a row of the window's own tree names one of its roots: a folder row
+/// of another place's section is refused with one notice naming that place, so a server folder
+/// never removes the local root of the same path (SEC-S2).
+pub(crate) fn remove_root(app: &mut App) {
+    let Some(r) = app.explorer.current().filter(|r| r.depth == 0).cloned() else {
+        return;
+    };
+    if r.place != app.explorer.place {
+        super::explorer::refuse_other_place(app, r.place);
+        return;
+    }
+    let Some(id) = app
+        .workspace
+        .roots()
+        .iter()
+        .find(|root| root.local_path() == Some(r.path.as_path()))
+        .map(|root| root.id)
+    else {
+        return;
+    };
+    match app.remove_root(id) {
+        Ok(root) => app.info(app.tf("ws.removed", &[("name", &root.name)])),
+        Err(e) => app.warn(e.message(app.lang())),
     }
 }
