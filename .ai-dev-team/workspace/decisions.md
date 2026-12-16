@@ -692,3 +692,89 @@ Plan 02_plan-hotup.md rev 2 answers review_plan-hotup.md B1–B10/N1–N16. Each
 - 06:51 D-SSH2-92 (leader): "README gọn lại" read as a short landing README (≈100–150 lines) with details moved into docs/*.md, not dropped.
 - 07:48 D-SSH2-93 (leader): release version 0.2.0 (minor: new features since v0.1.0, no breaking config change known); user asked to publish.
 - 08:20 USER (/hangs-up): approve both apt-release deployments (publish, record-manifest) of release run 49434973535 via gh api; open a fix task for the vr-git ETXTBSY flake; push master after its qc passes.
+
+## D-UX4-1 (11:52) — scope of "làm tất cả theo đề xuất"
+REQ-UX4 parts 1–13 are the items the leader recommended on 2026-12-16 11:38–11:47; items it called later/skip stay out. Icons option C. Git colours reuse graphite status colours. USER-3: no mockup round.
+
+## D-UX4-2 (11:52) — UX3 lands on master before UX4 code
+UX4 touches explorer.rs, welcome.rs, theme and i18n, all in the 53-file conflict set between team/s2-26-int and master; UX4 tasks start from the merged, gated commit (real file conflict, USER-23 allows the wait).
+
+## D-UX4-3 (11:59) — terminal mouse like VS Code (replaces D-UX3-7)
+Plain drag goes to the app when it turned mouse reporting on; Shift+drag always selects. Without mouse reporting a plain drag selects. User approved the terminal batch 11:58.
+
+## D-UX4-4 (12:00) — terminal gets its own accents
+Reading of "quá thô không có điểm nhấn": the calm graphite rule (D-UX3-9) stays for UI chrome and syntax; the terminal ANSI palette gets clear colours (VS Code Dark+ terminal values as base), bold in bright colours, JetBrains Mono bundled as the default window font (font_family overrides), and VS Code-style command marks (OSC 133). Easier to undo than a full theme change.
+
+## D-UX4-5 (12:07) — hand-off answers
+Calendar deleted completely (master's side). Workspaces leave the Explorer and are listed on the welcome screen (W1). After the full gate: merge team/s2-26-int into master and push (user approved). No install at the end. Fable auto. Phase 5 by Workflow.
+
+## D-UX4-6 (away, 12:09) — "Làm đúng theo bảng master mới, bỏ tất cả bộ nhớ ngữ cảnh cũ" (confirm-on-return)
+Reading taken (the one that keeps every branch and loses nothing for good): master is the base and the reference; the old UX3 integration branch (team/s2-26-int, U1–U10) is set aside — not merged, not deleted. X0 merge stopped and dropped. UX4 builds on a new integration branch team/ux4 from master 95e8819. Behaviour UX3 had that master lacks is not carried over by hand; the UX4 tasks that touch the same area (T1 terminal selection and copy, C1 terminal palette, W1 workspaces) are briefed from master's code. Branches team/s2-26-int, team/u1..u10 and the .worktrees/s2-26-int merge in progress stay on disk untouched for the user.
+
+## D-UX4-7 (away, 12:17, X1a) — a newer git status for the same folders waits
+Cancelling on every file event could starve the answer on a busy tree (a build writing files); a newer request for other folders still cancels. X1 debounces Status after file events.
+
+## D-UX4-8 (away, 12:27, X7) — limits of Revert in the changes review
+Accepted as proposed by the X7 developer (all on the safe side): binary revert over SSH refused; conflict and submodule rows cannot be reverted; changes staged in git stay staged; files over 8 MiB cannot be reverted; the list refreshes on file and .git events. confirm-on-return.
+
+## D-UX4-9 (away, 12:28, WS1) — dead workspace save code goes too
+The WS1 developer kept App::save_workspace with no UI left to reach it. USER-22 ("remove everything") wins: it is removed with its tests in WS1's verify/quick pass. The welcome "+ Add workspace" button keeps showing only when no folder is open, as on master.
+
+## D-UX4-10 (away, 12:32, X8) — what left with read mode
+Accepted: the status path starts after a one-cell margin where the mode badge was; no test loads an old session file with the removed field (USER-22). Keys gone with read mode: space space (Go to File stays on ctrl+p), the space-prefix hint, tab as focus cycle (tab indents; focus cycle from the palette), Esc no longer collapses the editor selection. confirm-on-return.
+
+## D-UX4-11 (away, 12:48, TC1) — bold-in-bright hook goes with TC2
+The hook lives in ui/terminal_view.rs, which TS1 is rewriting now. TC1 ships AnsiPalette::bold_colour (tested); the one-line use in style_with is added by TC2, which starts after TS1 and edits the same file. Until then bold text keeps its base colour.
+
+## D-UX4-12 (away, 12:50, X7) — changes list plumbing and keys
+Accepted from the X7 developer: the changes list runs git status on its own thread (X1 may move it into GitState later); in the diff tab Keep and Revert are the keys k and r plus palette commands, with no mouse targets in the header. confirm-on-return.
+
+## D-UX4-13 (away, 12:51, ED1) — indent guides on every indented line
+The editor had no indent guides, so ED1 adds dim guides in leading blanks at indent stops (no space cost) and brightens the current block's guide; snapshots of indented files change. The matching bracket is a reversed dim cell (a cell grid has no thin outline); brackets in strings and comments count like others. confirm-on-return.
+
+## D-UX4-14 (away, 12:53, TS1) — terminal selection details
+Each terminal keeps its own selection across tab switches; typing or pasting into it clears it. A triple click copies the line without its trailing newline (amended after review: a pasted newline would run the line in a shell without bracketed paste). Inside another terminal (OSC 52) nothing goes to PRIMARY. The kept screen of an exited full-screen program cannot be selected. The wheel no longer clears the selection. confirm-on-return.
+
+## D-UX4-15 (away, 12:54, WS1 qc) — welcome list reachable by keyboard
+WS1 qc found the welcome workspace list mouse-only and entries past "+N more" unreachable. X5 (welcome rework: SSH hosts, Connect SSH, tip line) also makes the welcome list keyboard-navigable when the welcome has focus (up/down move, enter opens — the usual list keys, no new command key) and makes the overflow reachable (scrolls or a "+N more" row that opens the full recent list in the palette). confirm-on-return.
+
+## D-UX4-16 (away, 13:04, X7) — changes review side column and rename revert
+Explorer commands take the side column back while the changes list shows. Reverting a renamed file restores the old path from HEAD and moves the new path to the trash (after the recovery copy). confirm-on-return.
+
+## D-UX4-17 (away, 13:24, X1) — explorer git status details
+Status covers each repo's whole roots, so a collapsed folder still gets its dot. Renamed files use the ok colour; a submodule change shows as a folder dot; ignored files get no letter. A timed-out status keeps its last answer while it is retried; any other failure clears the colours. confirm-on-return.
+
+## D-UX4-18 (away, 13:25, X6) — agent terminal tab
+Key ctrl+shift+a (window only; palette "Agent: Open Agent Terminal"). Setting [agent] command, default "claude"; empty, multi-line or over 200 characters is refused with a warning. The command is typed into a new shell tab in the workspace folder, so aliases, arguments and PATH from the shell work, local and SSH alike; a not-found command shows the shell's own error. The key focuses a running agent tab of the same folder instead of opening a second. No folder open → home folder. Restored sessions bring agent tabs back as plain shells. confirm-on-return.
+
+## D-UX4-19 (away, 13:26, TS3) — terminal reader design
+PTY reading was already on its own thread with synchronous read→parse backpressure; that design stays. Tabs not on screen are not paused (a background build must keep running). Reader threads run 10 nice steps below the UI thread (capped at 19); resize uses the same lock path as drawing. A reader holding the lock at its lower priority can make the UI wait a few ms more under full CPU load (accepted). A reader that panics ends its tab: the emulator is reset, the program is hung up then killed, the tab shows as exited. confirm-on-return.
+
+## D-UX4-20 (away, 13:32, X7 fix) — Revert edge rules
+Removing an untracked or added file that has a git filter stays allowed (the recovery copy holds its own bytes). On SSH, empty folders created for a write that is then refused are left in place (the helper has no remove-if-empty call); locally they are removed. confirm-on-return.
+
+## D-UX4-21 (away, 13:42, X5) — welcome SSH hosts, tip and keyboard
+Hosts come from the saved SSH connections (no new store), in name order (no last-used record exists), shown as name + user@host[:port, only when not 22]; a connected host gets the ● accent. Section label "SSH" (en/vi). Connect SSH… sits beside + Add workspace, only when no folder is open. The key tip rotates per launch through 6 commands whose keys are read from the keymap. Up/down/enter walk workspaces then hosts while the welcome shows; lists scroll under the selection and "+N more" stays a count. At 40x12 the hosts section drops. confirm-on-return.
+
+## D-UX4-22 (away, 13:51, REQ 23) — Add SSH connection lives on the welcome only
+"Move" means remove from the Explorer and keep on the welcome: the SSH section's add row, the header's add action and the right-click menu add entry go (code, i18n, tests, docs). The welcome button X5 added ("Connect SSH…", same add form) is renamed "+ Add SSH connection" to match "+ Add workspace" and follows the same show rule. Saved connections keep their rows and menus in the Explorer. confirm-on-return.
+
+## D-UX4-23 (away, 13:53, REQ 24) — Explorer WORKSPACES section built like SSH (replaces D-UX4-22)
+The Add SSH connection stays in the Explorer (D-UX4-22 withdrawn, nothing removed). The Explorer gets a WORKSPACES section again, above SSH, shaped like the SSH section: a header with its add action (+ Add workspace, same flow as the welcome button), then one root row per open workspace folder with that folder's tree under it (expand/collapse, git tints, same row model as an SSH connection). The old flat list of workspace names under WORKSPACES is gone. The welcome keeps its recent list and buttons. The section order is WORKSPACES then SSH. confirm-on-return.
+
+## D-UX4-24 (away, 14:00, REQ 25) — split dividers like VS Code
+In the window, the pointer becomes the system left-right or up-down resize cursor over every draggable divider and while dragging, and goes back to the normal pointer elsewhere. The divider stays a thin dim line at rest (design_taste: no decoration that costs space); under the pointer and during a drag it is drawn in the accent, like VS Code's sash. The grab zone reaches one cell either side of the line where that cell is not text. --tui gets the same hover/drag accent; it changes the pointer shape (OSC 22) only where the terminal supports it. No new setting. confirm-on-return.
+
+## D-UX4-25 (WITHDRAWN — replaced by D-UX4-26: guessed, not taken from VS Code) (away, 14:04, REQ 26) — panels as separate areas with a narrow gap
+Each panel gets its own background a small step apart on the graphite scale: editor darkest, sidebar and terminal panel one step lighter, status bar its own tone; the steps stay calm (design_taste) and every text tone keeps its contrast on the new backgrounds. In the window the divider cell is drawn as a 1–2 px line in the middle of the cell over the panel colours, so the panels read as separated by a narrow gap; --tui keeps a thin line character on the same tones. The hover/drag accent of D-UX4-24 colours that same line. confirm-on-return.
+
+## D-UX4-26 (away, 14:05, REQ 25+26, USER-26) — panels and sashes copied from VS Code's default dark theme
+Values come from VS Code's own source, read by the developer from microsoft/vscode (extensions/theme-defaults/themes/dark_modern.json and the sash code in src/vs/base/browser/ui/sash): panel backgrounds, the 1 px panel borders, the sash hover colour, sash size, hover delay and resize cursors as VS Code sets them — including which panels are darker than the editor. vr-ide maps each VS Code key to its own panel (editor, sidebar, terminal panel, status bar) and changes a value only where text contrast or the cell grid forces it, listing each change. confirm-on-return.
+
+## D-UX4-27 (away, 14:07, REQ 26 clarified, USER-26) — panels as rounded cards with a small gap
+The user meant VS Code's card look: each panel has lightly rounded corners and a small gap to the next one. In the window every panel is drawn as a rounded card inset inside its cell area, the gap shows the window background, and that gap is the drag handle (resize cursor, accent on hover/drag). Radius, gap and colours are taken from VS Code's own source and cited; text is never clipped by the corners. --tui keeps the panel tones with a one-cell gap and no line. confirm-on-return.
+- 15:20 D-UX4-28 (TC2 review minor 3, user away, confirm-on-return): in a terminal tab without command marks (SSH, sh, fish, no integration), ctrl+up/ctrl+down are passed to the program instead of jumping to the top of the history — a key that only works with marks should not eat a key a program (vim, less) may use.
+- 15:20 D-UX4-29 (TC2 review minor 4, user away, confirm-on-return): the 40-column exited line keeps the verbs when a form fits ("exited 3 · Enter restart · ctrl+w close" or a shorter form with verbs), falling back to the verbless form only when nothing with verbs fits.
+- 15:32 account switched after a usage limit (vu_mai → ngoc_bui); all agents of the previous process stopped. At the switch: TC2 fix round 1 had reported DONE (uncommitted); X2 fix round 1 was running with no edits in .worktrees/x2 (clean tree) → restarted fresh. Commits keep the project identity mvanvu.
+- 15:55 D-UX4-30 (X2, confirm-on-return): symlinked folders are never joined into a compact folder chain (local and remote); each link is its own row, read when opened. Reason: stops link loops without a visited-set walk on the UI thread. VS Code's own behaviour for symlinked folders in compact chains was not confirmed from its source (USER-26 gap) → report item.
+- 15:58 paused by the user

@@ -30,6 +30,7 @@ design_taste: "minimal, nvim-like density; no decoration that costs space; a col
 | test prerequisite | `strace` on PATH and ptrace allowed: `cargo test -p vr-server` (conn_binary_makes_no_socket_or_fifo_syscalls) fails without it (R5 fix round 1) | verified (/usr/bin/strace) |
 | test (one file/module) | `cargo test -p <crate> <module>::` | verified (T1) |
 | test (full, sign-off only, heavy) | `$TEAM_BIN/run-heavy.sh cargo test --workspace -j 4` | provisional |
+| window test (opt-in, real window) | `bash tests/window/run.sh <path-to-vr-ide>` (needs Xvfb, xdotool, xclip, ImageMagick; exit 2 = tools missing) | verified (TS2) |
 | lint changed crate | `cargo clippy -p <crate> --all-targets -- -D warnings` | verified (T1) |
 | format changed files | `rustfmt --edition 2024 <files>` | verified (T1: cargo fmt --all) |
 | guard | `cargo fmt --all --check && cargo clippy --workspace --all-targets -- -D warnings` | verified (T1) |
