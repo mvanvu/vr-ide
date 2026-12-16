@@ -21,7 +21,7 @@ Xvfb, xdotool, xclip, ImageMagick and x11-utils. If one is missing, the script p
 - The mouse wheel scrolls back and forth.
 - Ctrl+click on a link opens it.
 
-Each check prints one line, `ok` or `FAIL`. The exit status is 1 when any check fails.
+Each check prints one line, `ok` or `FAIL`. The exit status is 0 when all checks passed and 1 when any failed.
 
 ## Useful settings
 

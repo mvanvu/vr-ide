@@ -56,15 +56,21 @@ DISPLAY_NUM=
 CURRENT=setup
 LAST_GOT=
 
+stop_proc() { # stop_proc <pid>: TERM, check for up to 3 s, then KILL (vr-ide may ignore TERM while idle)
+    local pid=$1 i
+    kill "$pid" 2>/dev/null || return 0
+    for i in $(seq 30); do
+        kill -0 "$pid" 2>/dev/null || break
+        sleep 0.1
+    done
+    if kill -0 "$pid" 2>/dev/null; then kill -KILL "$pid" 2>/dev/null; fi
+    wait "$pid" 2>/dev/null
+    return 0
+}
+
 cleanup() {
-    if [ -n "$IDE_PID" ]; then
-        kill "$IDE_PID" 2>/dev/null
-        wait "$IDE_PID" 2>/dev/null
-    fi
-    if [ -n "$XVFB_PID" ]; then
-        kill "$XVFB_PID" 2>/dev/null
-        wait "$XVFB_PID" 2>/dev/null
-    fi
+    if [ -n "$IDE_PID" ]; then stop_proc "$IDE_PID"; fi
+    if [ -n "$XVFB_PID" ]; then stop_proc "$XVFB_PID"; fi
     if [ -n "${VR_IDE_WINDOW_KEEP:-}" ]; then
         printf 'kept %s\n' "$TMP"
     elif [ -n "$(ls -A "$ART" 2>/dev/null)" ]; then
@@ -305,7 +311,7 @@ fi
 if wait_clip primary "$want" && [ "$got_c" = 1 ]; then
     ok "a1 drag across two lines copies both lines to CLIPBOARD and PRIMARY"
 else
-    fail "a1 drag across two lines: clipboard '${msg_c:-ok}', primary '$LAST_GOT'"
+    fail "a1 drag across two lines: clipboard '${msg_c:-as expected}', primary '$LAST_GOT'"
 fi
 
 # ---- a2: wrapped long line ---------------------------------------------------------------
