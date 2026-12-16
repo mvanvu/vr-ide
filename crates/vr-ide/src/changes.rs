@@ -845,7 +845,30 @@ fn keep_change(app: &mut App, change: Change) {
         });
     }
     app.changes.rebuild();
+    close_diff_of(app, &change);
     app.dirty = true;
+}
+
+/// Closes the diff tab when it shows `change`. When that tab had the keys and the list is
+/// shown, the list gets them back, its cursor on the row that took the file's place.
+fn close_diff_of(app: &mut App, change: &Change) {
+    let shows = app
+        .changes
+        .diff
+        .as_ref()
+        .is_some_and(|d| d.change.key() == change.key());
+    let Some(i) = app.views.iter().position(|v| v.title == Some(DIFF_TITLE)) else {
+        return;
+    };
+    if !shows {
+        return;
+    }
+    let had_keys = diff_active(app);
+    app.close_doc(i);
+    app.changes.diff = None;
+    if had_keys && app.changes.shown {
+        app.focus = Focus::Changes;
+    }
 }
 
 fn poll_keeps(app: &mut App) {
@@ -1383,7 +1406,7 @@ struct Held {
 
 impl Held {
     fn open(c: &Change, abs: &Path) -> Result<Held, Refusal> {
-        use rustix::fs::{CWD, Mode, OFlags, mkdirat, openat};
+        use rustix::fs::{AtFlags, CWD, FileType, Mode, OFlags, mkdirat, openat, statat};
         use rustix::io::Errno;
         let failed = |e: &dyn std::fmt::Display| Refusal::Failed(sanitize(&e.to_string()));
         let rel = abs.strip_prefix(&c.workdir).map_err(|_| Refusal::Outside)?;
@@ -1435,7 +1458,15 @@ impl Held {
                     continue;
                 }
                 Err(Errno::LOOP) => Refusal::Outside,
-                Err(Errno::NOTDIR) => Refusal::LeftToGit,
+                // A no-follow folder open of a link fails as "not a folder" too: the entry
+                // itself tells a link (outside) from a plain file (left to git).
+                Err(Errno::NOTDIR) => match statat(&held.dir, name, AtFlags::SYMLINK_NOFOLLOW) {
+                    Ok(st) if FileType::from_raw_mode(st.st_mode) == FileType::Symlink => {
+                        Refusal::Outside
+                    }
+                    Ok(_) => Refusal::LeftToGit,
+                    Err(e) => failed(&e),
+                },
                 Err(e) => failed(&e),
             };
             held.remove_made();
@@ -1525,16 +1556,7 @@ fn finish_revert(app: &mut App, change: Change, outcome: Outcome) {
                     app.close_doc(i);
                 }
             }
-            if app
-                .changes
-                .diff
-                .as_ref()
-                .is_some_and(|d| d.change.key() == change.key())
-                && let Some(i) = app.views.iter().position(|v| v.title == Some(DIFF_TITLE))
-            {
-                app.close_doc(i);
-                app.changes.diff = None;
-            }
+            close_diff_of(app, &change);
             let file = copies
                 .first()
                 .map_or_else(String::new, |f| f.display().to_string());

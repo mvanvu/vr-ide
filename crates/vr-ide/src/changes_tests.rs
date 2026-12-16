@@ -623,7 +623,34 @@ fn folder_swapped_for_a_link_after_the_check_is_never_written_through() {
         "nothing made outside, not even a temp file"
     );
     assert!(!f.base.join("moved/a.txt").exists());
-    assert_eq!(texts(&app, NoticeLevel::Warning).len(), 1);
+    let warned = texts(&app, NoticeLevel::Warning);
+    assert_eq!(warned.len(), 1);
+    assert!(
+        warned[0].contains("is under a linked folder or outside the repository"),
+        "{warned:?}"
+    );
+}
+
+#[test]
+fn folder_swapped_for_a_file_after_the_check_is_left_to_git() {
+    let f = Fixture::new();
+    f.commit("sub/a.txt", "head\n", "sub");
+    std::fs::remove_file(f.dir.join("sub/a.txt")).unwrap();
+    let mut app = review_app(&f);
+    let sub = f.dir.join("sub");
+    // After every check passed, a plain file takes the folder's place.
+    app.changes.before_write = Some(Arc::new(move |_: &Path| {
+        std::fs::remove_dir(&sub).unwrap();
+        std::fs::write(&sub, "a file\n").unwrap();
+    }));
+    revert_row(&mut app, "sub/a.txt");
+    assert_eq!(
+        std::fs::read_to_string(f.dir.join("sub")).unwrap(),
+        "a file\n"
+    );
+    let warned = texts(&app, NoticeLevel::Warning);
+    assert_eq!(warned.len(), 1);
+    assert!(warned[0].contains("cannot be reverted here"), "{warned:?}");
 }
 
 #[test]
@@ -849,4 +876,109 @@ fn ssh_symlinked_folder_is_refused() {
     revert_row(&mut app, "sub/a.txt");
     assert!(!f.dir.join("other/a.txt").exists());
     assert_eq!(texts(&app, NoticeLevel::Warning).len(), 1);
+}
+
+/// A repo with `a.txt`, `b.txt` and `c.txt` committed, each then edited.
+fn three_edited() -> Fixture {
+    let f = Fixture::new();
+    for name in ["a.txt", "b.txt", "c.txt"] {
+        f.commit(name, "head\n", name);
+        f.write(name, "edited\n");
+    }
+    f
+}
+
+fn diff_tabs(app: &App) -> usize {
+    app.views
+        .iter()
+        .filter(|v| v.title == Some(DIFF_TITLE))
+        .count()
+}
+
+/// Opens the diff of `label` from the list: the diff tab gets the keys.
+fn open_diff_of(app: &mut App, label: &str) {
+    app.focus = Focus::Changes;
+    select(app, label);
+    press(app, KeyCode::Enter);
+    settle(app);
+    assert!(changes::diff_active(app));
+}
+
+/// `r` in the diff tab, then the dialog's Revert button, then waits for the answer.
+fn revert_from_diff(app: &mut App) {
+    press(app, KeyCode::Char('r'));
+    assert!(app.dialog.is_some(), "r asks first");
+    press(app, KeyCode::Left);
+    press(app, KeyCode::Enter);
+    settle(app);
+}
+
+fn selected_label(app: &App) -> Option<String> {
+    app.changes.selected().map(changes::Change::label)
+}
+
+#[test]
+fn revert_from_the_diff_tab_gives_the_keys_back_to_the_list() {
+    let f = three_edited();
+    let mut app = review_app(&f);
+    open_diff_of(&mut app, "b.txt");
+    revert_from_diff(&mut app);
+    assert_eq!(rows(&app), ["M a.txt", "M c.txt"]);
+    assert_eq!(diff_tabs(&app), 0);
+    assert_eq!(app.focus, Focus::Changes);
+    assert_eq!(
+        selected_label(&app).as_deref(),
+        Some("c.txt"),
+        "the next row"
+    );
+    press(&mut app, KeyCode::Up);
+    assert_eq!(selected_label(&app).as_deref(), Some("a.txt"));
+    press(&mut app, KeyCode::Char('r'));
+    assert!(app.dialog.is_some(), "r works on the list again");
+}
+
+#[test]
+fn revert_of_the_last_row_from_the_diff_tab_selects_the_row_before() {
+    let f = three_edited();
+    let mut app = review_app(&f);
+    open_diff_of(&mut app, "c.txt");
+    revert_from_diff(&mut app);
+    assert_eq!(app.focus, Focus::Changes);
+    assert_eq!(selected_label(&app).as_deref(), Some("b.txt"));
+}
+
+#[test]
+fn keep_closes_the_diff_tab_of_the_kept_file() {
+    let f = three_edited();
+    let mut app = review_app(&f);
+    // From the diff tab: the tab closes and the list gets the keys, on the next row.
+    open_diff_of(&mut app, "a.txt");
+    press(&mut app, KeyCode::Char('k'));
+    settle(&mut app);
+    assert_eq!(rows(&app), ["M b.txt", "M c.txt"]);
+    assert_eq!(diff_tabs(&app), 0);
+    assert!(app.changes.diff.is_none());
+    assert_eq!(app.focus, Focus::Changes);
+    assert_eq!(selected_label(&app).as_deref(), Some("b.txt"));
+    // From the list, with that file's diff open behind it.
+    open_diff_of(&mut app, "b.txt");
+    app.focus = Focus::Changes;
+    press(&mut app, KeyCode::Char('k'));
+    settle(&mut app);
+    assert_eq!(diff_tabs(&app), 0);
+    assert_eq!(app.focus, Focus::Changes);
+}
+
+#[test]
+fn keep_of_another_file_leaves_the_diff_tab_open() {
+    let f = three_edited();
+    let mut app = review_app(&f);
+    open_diff_of(&mut app, "a.txt");
+    app.focus = Focus::Changes;
+    select(&mut app, "c.txt");
+    press(&mut app, KeyCode::Char('k'));
+    settle(&mut app);
+    assert_eq!(rows(&app), ["M a.txt", "M b.txt"]);
+    assert_eq!(diff_tabs(&app), 1);
+    assert_eq!(app.focus, Focus::Changes);
 }
