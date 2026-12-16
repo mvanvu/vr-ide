@@ -50,9 +50,8 @@ const PROBE: &str = "ấầẩẫậắằẳẵặếềểễệốồổỗ�
 /// Largest font size accepted, in points.
 const MAX_SIZE_PT: f32 = 200.0;
 
-/// Largest ink height of an icon as a fraction of the cell height, leaving a margin above and
-/// below so the ink never meets the cell clip.
-const ICON_HEIGHT: f32 = 0.9;
+/// Size of an icon glyph as a fraction of the cell height.
+const ICON_HEIGHT: f32 = 1.0;
 
 /// Pixels per point at scale 1 (96 dpi).
 const PX_PER_PT: f32 = 96.0 / 72.0;
@@ -455,55 +454,40 @@ impl FontSet {
         fit_height(images, height).into()
     }
 
-    /// An icon drawn from the bundled icon font, whatever the primary family is. The outline is
-    /// scaled uniformly by min(box width / ink width, [`ICON_HEIGHT`] × cell height / ink height),
-    /// so it keeps its shape and reaches either the box width or that share of the cell height,
-    /// then centred both ways. `box_width` is one cell or two.
+    /// An icon drawn from the bundled icon font at a size taken from the cell height, centred in
+    /// the cell and narrowed to the cell width when wider, so it stays inside one cell whatever
+    /// the primary family is.
     fn icon(&mut self, cluster: &str, box_width: i32) -> Option<Vec<GlyphImage>> {
         let height = self.metrics.height as i32;
         let max_height = (ICON_HEIGHT * height as f32).floor() as i32;
         let line_px = (self.font_px * self.config.line_height).round().max(1.0);
-        let mut px = height.max(1) as f32;
-        let mut images = self.icon_at(cluster, px)?;
-        let (left, top, right, bottom) = ink_box(&images);
-        let (ink_w, ink_h) = ((right - left).max(1), (bottom - top).max(1));
-        px *= (box_width as f32 / ink_w as f32).min(max_height as f32 / ink_h as f32);
-        // Rasterising can round the ink a pixel past the exact scale: shrink until it fits.
-        for _ in 0..8 {
-            images = self.icon_at(cluster, px.max(1.0))?;
-            let (left, top, right, bottom) = ink_box(&images);
-            if (right - left <= box_width && bottom - top <= max_height) || px <= 1.0 {
-                break;
-            }
-            px -= 1.0;
-        }
-        self.shaper.set_metrics(Metrics::new(self.font_px, line_px));
-        let (left, top, right, bottom) = ink_box(&images);
-        let dx = (box_width - (right - left)) / 2 - left;
-        let dy = (height - (bottom - top)) / 2 - top;
-        Some(
-            images
-                .into_iter()
-                .filter_map(|mut image| {
-                    image.left += dx;
-                    image.top += dy;
-                    crop(image, box_width, height)
-                })
-                .collect(),
-        )
-    }
-
-    /// The icon cluster shaped from the bundled face at `px` pixels per em; `None` when the face
-    /// does not hold it.
-    fn icon_at(&mut self, cluster: &str, px: f32) -> Option<Vec<GlyphImage>> {
+        let px = (self.metrics.height as f32 * ICON_HEIGHT).max(1.0);
         self.shaper.set_metrics(Metrics::new(px, px));
         let (images, own) = self.shape(cluster, crate::icons::FAMILY, GlyphStyle::default());
         if own && !images.is_empty() {
             return Some(images);
         }
-        let line_px = (self.font_px * self.config.line_height).round().max(1.0);
-        self.shaper.set_metrics(Metrics::new(self.font_px, line_px));
-        None
+        let (top, bottom) = vertical_ink(&images);
+        let dy = (self.metrics.height as i32 - (bottom - top)) / 2 - top;
+        let moved = images
+            .into_iter()
+            .map(|mut i| {
+                i.top += dy;
+                i
+            })
+            .collect();
+        let mut fitted = fit_height(fit_width(moved, box_width), self.metrics.height as i32);
+        let left = fitted.iter().map(|i| i.left).min().unwrap_or(0);
+        let right = fitted
+            .iter()
+            .map(|i| i.left + i.width as i32)
+            .max()
+            .unwrap_or(0);
+        let dx = (box_width - (right - left)) / 2 - left;
+        for image in &mut fitted {
+            image.left += dx;
+        }
+        Some(fitted)
     }
 
     /// The images of `cluster` shaped in `family`, and whether every glyph came from that family
@@ -1666,6 +1650,17 @@ mod icon_tests {
                     r - l,
                     b - t,
                     m.width,
+                    m.height
+                );
+                assert!(
+                    (left + right - m.width as i32).abs() <= 1,
+                    "{name}: ink x {left}..{right} is not centred in {}",
+                    m.width
+                );
+                assert!(
+                    (bottom - top) * 10 >= m.height as i32 * 6,
+                    "{name}: ink height {} of {}",
+                    bottom - top,
                     m.height
                 );
             }
