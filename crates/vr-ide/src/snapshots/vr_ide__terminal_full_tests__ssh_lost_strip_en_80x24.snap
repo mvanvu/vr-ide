@@ -24,5 +24,5 @@ expression: t.backend()
 "                                                                                "
 "                                                                                "
 "                                                                                "
-"                     connection lost · Enter restart · ctrl+w close             "
+"                     *  connection lost · Enter restart · ctrl+w close          "
 " TERM  web-prod [ended: connection lost]                            1/1 · 60×22 "

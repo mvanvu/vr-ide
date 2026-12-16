@@ -1,0 +1,15 @@
+# vr-ide shell integration for zsh, `.zshenv` of the folder ZDOTDIR points at: runs the
+# user's own `.zshenv`. Modelled on VS Code's shellIntegration-env.zsh.
+if [[ -f $VR_IDE_USER_ZDOTDIR/.zshenv ]]; then
+	VR_IDE_ZDOTDIR=$ZDOTDIR
+	ZDOTDIR=$VR_IDE_USER_ZDOTDIR
+
+	# Never this file again.
+	if [[ $VR_IDE_USER_ZDOTDIR != $VR_IDE_ZDOTDIR ]]; then
+		. $VR_IDE_USER_ZDOTDIR/.zshenv
+	fi
+
+	# The user's `.zshenv` may set ZDOTDIR: their other files are read from there.
+	VR_IDE_USER_ZDOTDIR=$ZDOTDIR
+	ZDOTDIR=$VR_IDE_ZDOTDIR
+fi

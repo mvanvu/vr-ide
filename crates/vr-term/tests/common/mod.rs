@@ -19,7 +19,7 @@ impl Wake {
         *self.count.lock().unwrap()
     }
 
-    fn wait(&self, seen: usize, timeout: Duration) {
+    pub fn wait(&self, seen: usize, timeout: Duration) {
         let guard = self.count.lock().unwrap();
         let _ = self
             .cv

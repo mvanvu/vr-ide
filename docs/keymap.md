@@ -48,6 +48,8 @@ Every file opens ready to type. `tab` and `shift+tab` indent and outdent.
 | `editor.toggle_blame` | Toggle Blame Annotations | `shift+f2` |
 | `terminal.new` | Terminal: New Terminal | `ctrl+n` in a focused terminal only |
 | `terminal.close` | Terminal: Close Terminal | `ctrl+w` in a focused terminal only (asks first while a program runs) |
+| `terminal.scroll_to_prev_command` | Terminal: Scroll to Previous Command | `ctrl+up` in a focused terminal only (bash and zsh mark each command; elsewhere the key goes to the program) |
+| `terminal.scroll_to_next_command` | Terminal: Scroll to Next Command | `ctrl+down` in a focused terminal only (elsewhere the key goes to the program) |
 | `focus.editor` | Focus Editor | `f3` (not taken from a focused terminal) |
 
 The terminal panel on the right takes `terminal_width_percent` (40 % by default) of the editor
@@ -96,7 +98,8 @@ No keymap entries. Its keys are built in (see below).
 ### `[terminal]`
 
 A focused terminal sends every key to its program except eight: ``ctrl+` ``, `f1`, `ctrl+f7`,
-`ctrl+f8`, `ctrl+f9`, `f11`, `ctrl+n` (new terminal) and `ctrl+w` (close this terminal). Keys such
+`ctrl+f8`, `ctrl+f9`, `f11`, `ctrl+n` (new terminal) and `ctrl+w` (close this terminal), plus
+`ctrl+up` / `ctrl+down` (previous / next command) where bash or zsh marks its commands. Keys such
 as `ctrl+s`, `ctrl+p` or `f8` go to the program. Add your own keys to `[terminal]` to take them.
 
 An SSH tab follows the same rules. `ctrl+n` opens another SSH tab on the connection. `ctrl+w`

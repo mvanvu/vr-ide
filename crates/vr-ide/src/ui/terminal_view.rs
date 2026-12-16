@@ -7,7 +7,7 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::Span;
-use vr_term::{Cell, Color as TermColor, TermStatus};
+use vr_term::{Cell, Color as TermColor, CommandMark, CommandState, TermStatus};
 
 use crate::app::App;
 use crate::commands::terminal::{self as term, TerminalPanel};
@@ -470,6 +470,7 @@ pub(crate) fn render_tab_grid(
         return None;
     };
     let cursor = render_cells(buf, area, Some(tab), hover, theme);
+    render_mark_hover(buf, area, tab, lang, theme);
     let w = usize::from(area.width);
     // An SSH tab whose shell has shown nothing yet says what it waits for (S6-a), dim, on
     // its first row; the name is the saved connection's, never the server's, cut as the tab
@@ -489,8 +490,11 @@ pub(crate) fn render_tab_grid(
     if status != TermStatus::Running {
         let y = area.y + area.height - 1;
         let row = Rect::new(area.x, y, area.width, 1);
-        // The banner covers a hovered link on this row: its underline goes with it.
-        buf.set_style(row, theme.popup.remove_modifier(Modifier::UNDERLINED));
+        // VS Code's `formatMessageForTerminal`: a reversed ` * ` badge, then the message in the
+        // terminal's own colours. The banner covers a hovered link on this row: its underline
+        // goes with it.
+        let plain = Style::new().fg(theme.terminal_fg).bg(theme.terminal_bg);
+        buf.set_style(row, plain.remove_modifier(Modifier::UNDERLINED));
         // Both actions stay visible: the wording shortens before anything is cut.
         let code = match status {
             TermStatus::Exited(code) => code,
@@ -501,20 +505,29 @@ pub(crate) fn render_tab_grid(
         use crate::i18n::tf;
         let forms = if status == TermStatus::ConnectionLost {
             // A server PTY whose link dropped (AC-R15, D32).
-            [
+            vec![
                 tf(lang, "remote_term.lost_long", &args),
                 tf(lang, "remote_term.lost_mid", &args),
                 tf(lang, "remote_term.lost_short", &args),
             ]
         } else {
-            [
+            // The verbs stay while a form with them fits (D-UX4-29).
+            vec![
                 tf(lang, "terminal.exit_long", &args),
                 tf(lang, "terminal.exit_mid", &args),
+                tf(lang, "terminal.exit_tight", &args),
                 tf(lang, "terminal.exit_short", &args),
             ]
         };
-        let text = forms.iter().find(|t| width_of(t) <= w).unwrap_or(&forms[2]);
-        buf.set_stringn(area.x, y, text, w, theme.popup);
+        let room = w.saturating_sub(BADGE_WIDTH);
+        let text = forms
+            .iter()
+            .find(|t| width_of(t) <= room)
+            .or(forms.last())
+            .expect("forms");
+        let badge = Style::new().fg(theme.terminal_bg).bg(theme.terminal_fg);
+        let (x, _) = buf.set_stringn(area.x, y, BADGE, w, badge);
+        buf.set_stringn(x, y, text, room, plain);
         return None;
     }
     cursor
@@ -538,6 +551,8 @@ pub(crate) fn render_cells(
     };
     buf.set_style(area, theme_cell_style(&blank, theme, depth));
     let tab = tab?;
+    render_marks(buf, area, tab, theme);
+    let area = term::cells_area(Some(tab), area);
     let g = &tab.grid;
     let (w, h) = (usize::from(area.width), usize::from(area.height));
     for r in 0..g.rows.min(h) {
@@ -587,6 +602,216 @@ pub(crate) fn render_cells(
     let cur = g.cursor;
     (tab.scroll == 0 && cur.visible && cur.row < h && cur.col < w)
         .then(|| (area.x + cur.col as u16, area.y + cur.row as u16))
+}
+
+/// The badge in front of the exited line (VS Code's `formatMessageForTerminal`).
+const BADGE: &str = " * ";
+const BADGE_WIDTH: usize = 3;
+
+/// Mark of a command whose prompt is shown and whose end is not known (VS Code's `circle`).
+pub const MARK_PENDING: &str = "○";
+/// Mark of a command that ended with exit code 0 (VS Code's `circle-filled`).
+pub const MARK_SUCCESS: &str = "●";
+/// Mark of a command that failed (VS Code's `error-small`).
+pub const MARK_ERROR: &str = "×";
+
+/// The command marks in `tab`'s gutter, the first column of `area`: one on the first row of each
+/// prompt, in VS Code's decoration colours; the target of the last jump in the focus colour.
+fn render_marks(buf: &mut Buffer, area: Rect, tab: &term::TermTab, theme: &Theme) {
+    if tab.gutter() == 0 || area.width <= tab.gutter() {
+        return;
+    }
+    for m in tab
+        .commands
+        .iter()
+        .filter(|m| m.row < usize::from(area.height))
+    {
+        let (symbol, colour) = match m.state {
+            CommandState::Pending | CommandState::Running => {
+                (MARK_PENDING, theme.term_mark_default)
+            }
+            CommandState::Success => (MARK_SUCCESS, theme.term_mark_success),
+            CommandState::Failed(_) => (MARK_ERROR, theme.term_mark_error),
+        };
+        let style = match (m.current, theme.focus.fg) {
+            (true, Some(focus)) => Style::new().fg(theme.terminal_bg).bg(focus),
+            _ => Style::new().fg(colour).bg(theme.terminal_bg),
+        };
+        buf[(area.x, area.y + m.row as u16)]
+            .set_symbol(symbol)
+            .set_style(style);
+    }
+}
+
+/// The hover of the command mark under the pointer: one row under the mark (over it on the
+/// last row), right of the gutter, cut to the area's width.
+fn render_mark_hover(
+    buf: &mut Buffer,
+    area: Rect,
+    tab: &term::TermTab,
+    lang: crate::i18n::Lang,
+    theme: &Theme,
+) {
+    let Some(row) = tab.mark_hover else {
+        return;
+    };
+    let Some(mark) = tab.commands.iter().find(|m| m.row == row) else {
+        return;
+    };
+    let Some(text) = command_hover(lang, mark, std::time::Instant::now()) else {
+        return;
+    };
+    let cells = term::cells_area(Some(tab), area);
+    let h = usize::from(area.height);
+    let y = if row + 1 < h {
+        row + 1
+    } else {
+        row.saturating_sub(1)
+    };
+    if cells.width == 0 || y >= h {
+        return;
+    }
+    let text = format!(" {text} ");
+    let w = width_of(&text).min(usize::from(cells.width)) as u16;
+    let y = area.y + y as u16;
+    buf.set_style(Rect::new(cells.x, y, w, 1), theme.popup);
+    buf.set_stringn(cells.x, y, &text, usize::from(w), theme.popup);
+}
+
+/// What a command mark's hover says (VS Code's `getTerminalDecorationHoverContent`): when the
+/// command ran, how long it took and how it failed; nothing while it runs or before it ran.
+pub fn command_hover(
+    lang: crate::i18n::Lang,
+    mark: &CommandMark,
+    now: std::time::Instant,
+) -> Option<String> {
+    use crate::i18n::tf;
+    let code = match mark.state {
+        CommandState::Success => None,
+        CommandState::Failed(code) => Some(code),
+        CommandState::Pending | CommandState::Running => return None,
+    };
+    let ago = from_now(lang, now.saturating_duration_since(mark.started?));
+    let took = mark.took.map(|d| duration_text(lang, d));
+    Some(match (took, code) {
+        (Some(took), Some(-1)) => tf(
+            lang,
+            "terminal.cmd_failed_took",
+            &[("ago", &ago), ("took", &took)],
+        ),
+        (Some(took), Some(code)) => tf(
+            lang,
+            "terminal.cmd_failed_code_took",
+            &[("ago", &ago), ("took", &took), ("code", &code)],
+        ),
+        (Some(took), None) => tf(
+            lang,
+            "terminal.cmd_success_took",
+            &[("ago", &ago), ("took", &took)],
+        ),
+        (None, Some(-1)) => tf(lang, "terminal.cmd_failed", &[("ago", &ago)]),
+        (None, Some(code)) => tf(
+            lang,
+            "terminal.cmd_failed_code",
+            &[("ago", &ago), ("code", &code)],
+        ),
+        (None, None) => tf(lang, "terminal.cmd_success", &[("ago", &ago)]),
+    })
+}
+
+/// JavaScript's `Math.round` of a non-negative value.
+fn round(v: f64) -> u64 {
+    (v + 0.5).floor() as u64
+}
+
+/// How long ago, as VS Code's `fromNow(date, true)` (src/vs/base/common/date.ts) words it.
+pub fn from_now(lang: crate::i18n::Lang, elapsed: std::time::Duration) -> String {
+    use crate::i18n::{pick, tf};
+    const MINUTE: u64 = 60;
+    const HOUR: u64 = MINUTE * 60;
+    const DAY: u64 = HOUR * 24;
+    const WEEK: u64 = DAY * 7;
+    const MONTH: u64 = DAY * 30;
+    const YEAR: u64 = DAY * 365;
+    let seconds = round(elapsed.as_millis() as f64 / 1000.0);
+    if seconds < 30 {
+        return crate::i18n::t(lang, "terminal.ago_now").to_string();
+    }
+    let per = |unit: u64| round(seconds as f64 / unit as f64);
+    let n = match seconds {
+        s if s < MINUTE => s,
+        s if s < HOUR => per(MINUTE),
+        s if s < DAY => per(HOUR),
+        s if s < WEEK => per(DAY),
+        s if s < MONTH => per(WEEK),
+        s if s < YEAR => per(MONTH),
+        _ => per(YEAR),
+    };
+    let a: [(&str, &dyn std::fmt::Display); 1] = [("n", &n)];
+    let c = n as usize;
+    match seconds {
+        s if s < MINUTE => pick(
+            c,
+            tf(lang, "terminal.ago_sec", &a),
+            tf(lang, "terminal.ago_secs", &a),
+        ),
+        s if s < HOUR => pick(
+            c,
+            tf(lang, "terminal.ago_min", &a),
+            tf(lang, "terminal.ago_mins", &a),
+        ),
+        s if s < DAY => pick(
+            c,
+            tf(lang, "terminal.ago_hr", &a),
+            tf(lang, "terminal.ago_hrs", &a),
+        ),
+        s if s < WEEK => pick(
+            c,
+            tf(lang, "terminal.ago_day", &a),
+            tf(lang, "terminal.ago_days", &a),
+        ),
+        s if s < MONTH => pick(
+            c,
+            tf(lang, "terminal.ago_wk", &a),
+            tf(lang, "terminal.ago_wks", &a),
+        ),
+        s if s < YEAR => pick(
+            c,
+            tf(lang, "terminal.ago_mo", &a),
+            tf(lang, "terminal.ago_mos", &a),
+        ),
+        _ => pick(
+            c,
+            tf(lang, "terminal.ago_yr", &a),
+            tf(lang, "terminal.ago_yrs", &a),
+        ),
+    }
+}
+
+/// A duration as VS Code's `getDurationString(ms)` (src/vs/base/common/date.ts) words it.
+pub fn duration_text(lang: crate::i18n::Lang, took: std::time::Duration) -> String {
+    use crate::i18n::tf;
+    let ms = took.as_millis() as u64;
+    let seconds = ms as f64 / 1000.0;
+    if seconds < 1.0 {
+        tf(lang, "terminal.took_ms", &[("n", &ms)])
+    } else if seconds < 60.0 {
+        tf(lang, "terminal.took_s", &[("n", &seconds)])
+    } else if seconds < 3600.0 {
+        tf(lang, "terminal.took_mins", &[("n", &round(seconds / 60.0))])
+    } else if seconds < 86400.0 {
+        tf(
+            lang,
+            "terminal.took_hrs",
+            &[("n", &round(seconds / 3600.0))],
+        )
+    } else {
+        tf(
+            lang,
+            "terminal.took_days",
+            &[("n", &round(seconds / 86400.0))],
+        )
+    }
 }
 
 /// Status bar while the terminal has the focus: the TERM badge, its title, and which terminal of
@@ -697,8 +922,15 @@ fn style_with(
             depth.color(u32::from(r) << 16 | u32::from(g) << 8 | u32::from(b))
         }
     };
-    let (mut fg, mut bg) = (resolve(cell.fg, true), resolve(cell.bg, false));
     let f = cell.flags;
+    // Bold text in a base colour (0-7) draws in its bright pair, as VS Code does by default
+    // (`terminal.integrated.drawBoldTextInBrightColors`): xterm.js brightens the colour the text
+    // is drawn in, so under inverse that is the cell's background colour.
+    let bright = |c: TermColor, fg: bool| match (c, palette) {
+        (TermColor::Indexed(i), Some(p)) if f.bold && i < 8 && fg != f.inverse => p.bold_colour(i),
+        _ => resolve(c, fg),
+    };
+    let (mut fg, mut bg) = (bright(cell.fg, true), bright(cell.bg, false));
     let mut m = Modifier::empty();
     if f.inverse {
         // The terminal's own default colours are unknown here; it swaps them itself.

@@ -34,9 +34,13 @@ use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::io::Errno;
 
 use crate::alt::{self, Found};
+use crate::integration;
 use crate::link::{AttachOptions, PtyControl, PtyLink, PtySignal};
+use crate::marks::{self, Mark};
 use crate::snapshot;
-use crate::types::{Grid, Notify, SelectionKind, SpawnExtras, SpawnOptions, TermError, TermStatus};
+use crate::types::{
+    CommandMark, Grid, Notify, SelectionKind, SpawnExtras, SpawnOptions, TermError, TermStatus,
+};
 
 /// How long a child gets to exit after SIGHUP before the group gets SIGKILL, and again after it.
 pub const KILL_GRACE: Duration = Duration::from_millis(300);
@@ -121,6 +125,11 @@ pub(crate) struct Size {
     pub rows: usize,
 }
 
+#[cfg(test)]
+pub(crate) fn test_size(cols: usize, rows: usize) -> Size {
+    Size { cols, rows }
+}
+
 impl Dimensions for Size {
     fn total_lines(&self) -> usize {
         self.rows
@@ -133,6 +142,15 @@ impl Dimensions for Size {
     fn columns(&self) -> usize {
         self.cols
     }
+}
+
+/// The place the jumps between commands go on from (VS Code's `markNavigationAddon`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Nav {
+    Top,
+    Bottom,
+    /// The prompt of this number.
+    Command(u64),
 }
 
 enum Input {
@@ -187,6 +205,10 @@ struct Shared {
     /// The last snapshot showed the kept alternate screen in place of the emulator's rows, so
     /// no selection can be made on it.
     composed: AtomicBool,
+    /// The shell integration marks seen (see [`marks`]); locked after the emulator, never before.
+    marks: Mutex<marks::Log>,
+    /// Where the last jump to a previous / next command went (VS Code's mark navigation).
+    nav: Mutex<Nav>,
     /// The history's cap (`SpawnOptions::scrollback`).
     scrollback: usize,
     /// The listener every emulator of this terminal gets (see [`Shared::empty_term`]).
@@ -270,6 +292,8 @@ impl Parts {
             waiter_stop: AtomicBool::new(false),
             alt_left: Mutex::default(),
             composed: AtomicBool::new(false),
+            marks: Mutex::default(),
+            nav: Mutex::new(Nav::Bottom),
             scrollback,
             listener,
             notify,
@@ -320,6 +344,8 @@ pub struct Terminal {
     /// Made readable by `Drop` so the reader and writer leave their polls and close their
     /// master fds even when something outside our process group still holds the slave.
     wake: Arc<OwnedFd>,
+    /// The shell started through vr-ide's shell integration scripts.
+    integrated: bool,
 }
 
 impl std::fmt::Debug for Terminal {
@@ -357,10 +383,24 @@ impl Terminal {
         let pair = native_pty_system()
             .openpty(pty_size(opts.cols, opts.rows, 0, 0))
             .map_err(|e| TermError::Pty(e.to_string()))?;
+        let injection = extras.shell_integration.as_deref().and_then(|dir| {
+            integration::inject(dir, &opts.shell, &opts.args, &opts.env, |key| {
+                (!extras.env_remove.iter().any(|k| k == key))
+                    .then(|| std::env::var_os(key))
+                    .flatten()
+            })
+        });
         let mut cmd = CommandBuilder::new(&opts.shell);
-        cmd.args(&opts.args);
+        match &injection {
+            Some(i) => cmd.args(&i.args),
+            None => cmd.args(&opts.args),
+        }
         cmd.cwd(&opts.cwd);
         for key in OUTER_TERMINAL_ENV {
+            cmd.env_remove(key);
+        }
+        // A shell started from a vr-ide terminal does not hand on what the integration set there.
+        for key in integration::ENV {
             cmd.env_remove(key);
         }
         for key in &extras.env_remove {
@@ -368,6 +408,9 @@ impl Terminal {
         }
         cmd.env("TERM", "xterm-256color");
         for (key, value) in &opts.env {
+            cmd.env(key, value);
+        }
+        for (key, value) in injection.iter().flat_map(|i| &i.env) {
             cmd.env(key, value);
         }
         let mut child = pair
@@ -430,6 +473,7 @@ impl Terminal {
             threads: vec![waiter],
             alive,
             wake,
+            integrated: injection.is_some(),
         };
         // A host (ssh) is never the program that left: what its group shows is the remote side.
         let root = match pid {
@@ -487,6 +531,7 @@ impl Terminal {
             threads: vec![waiter],
             alive,
             wake,
+            integrated: false,
         };
         let root = if extras.hosts_programs {
             Root::None
@@ -551,6 +596,12 @@ impl Terminal {
         u32::try_from(pgid).ok().filter(|p| *p > 0)
     }
 
+    /// The shell started through vr-ide's shell integration scripts ([`SpawnExtras::shell_integration`]),
+    /// so its prompts and commands are marked.
+    pub fn shell_integration(&self) -> bool {
+        self.integrated
+    }
+
     /// The child's pid (also its process group id).
     pub fn pid(&self) -> Option<u32> {
         if let Some(control) = &self.control {
@@ -588,6 +639,8 @@ impl Terminal {
         if let Some(left) = lock(&self.shared.alt_left).as_mut() {
             left.input = true;
         }
+        // Input starts the jumps between commands from the bottom again.
+        *lock(&self.shared.nav) = Nav::Bottom;
         reserve(&self.pending, bytes.len()).map_err(TermError::InputBacklog)?;
         self.input.send(Input::Bytes(bytes.to_vec())).map_err(|_| {
             self.pending.fetch_sub(bytes.len(), Ordering::SeqCst);
@@ -747,6 +800,12 @@ impl Terminal {
     /// cursor, title and modes. Also re-arms `Notify`. A program that exited right after
     /// leaving the alternate screen shows that screen at the bottom of the view (see [`alt`]).
     pub fn snapshot(&self) -> Grid {
+        self.snapshot_marked().0
+    }
+
+    /// [`Terminal::snapshot`] with the commands shell integration marked on it (OSC 133, see
+    /// [`marks`]): one per prompt that starts on the view, empty command lines left out.
+    pub fn snapshot_marked(&self) -> (Grid, Vec<CommandMark>) {
         let exited = self.status() != TermStatus::Running;
         let term = self.term();
         self.shared.dirty.store(false, Ordering::SeqCst);
@@ -755,6 +814,26 @@ impl Terminal {
             term.grid().display_offset() == 0 && !term.mode().contains(TermMode::ALT_SCREEN);
         // The title lives beside the emulator but is written under its lock (by the listener).
         let title = lock(&self.shared.title).clone();
+        let prompts = captured.prompt_rows();
+        let commands = if prompts.is_empty() {
+            Vec::new()
+        } else {
+            let log = lock(&self.shared.marks);
+            let nav = *lock(&self.shared.nav);
+            prompts
+                .into_iter()
+                .filter_map(|(row, seq)| {
+                    let s = log.shown(seq)?;
+                    Some(CommandMark {
+                        row,
+                        state: s.state,
+                        started: s.started,
+                        took: s.took,
+                        current: nav == Nav::Command(seq),
+                    })
+                })
+                .collect()
+        };
         drop(term);
         let grid = captured.into_grid(title);
         let left = if exited && at_bottom {
@@ -767,9 +846,87 @@ impl Terminal {
         };
         self.shared.composed.store(left.is_some(), Ordering::SeqCst);
         match left {
-            Some(left) => alt::compose(&left, grid),
-            None => grid,
+            // The kept screen covers the rows the marks were found on.
+            Some(left) => (alt::compose(&left, grid), Vec::new()),
+            None => (grid, commands),
         }
+    }
+
+    /// Scrolls to the previous (`up`) or next command as VS Code's "Scroll to Previous / Next
+    /// Command" does (`markNavigationAddon.ts`): only commands that ran count; from the bottom
+    /// the last one; with the view away from the last target, the one above / below the view's
+    /// top line; past the first / last, the top / bottom of the history. The view moves only
+    /// when the command is off screen, to put it a quarter of the view from the top. Returns
+    /// the new offset.
+    pub fn scroll_to_command(&self, up: bool) -> usize {
+        let mut term = self.term();
+        let g = term.grid();
+        let (history, rows, cols) = (g.history_size(), g.screen_lines(), g.columns());
+        let offset = g.display_offset();
+        let log = lock(&self.shared.marks);
+        // Prompt lines counted from the top of the history, oldest first.
+        let mut commands: Vec<(usize, u64)> = Vec::new();
+        let mut prev = None;
+        for line in 0..history + rows {
+            let row = &g[Line(line as i32 - history as i32)];
+            let seq = marks::row_seq((0..cols).map(|c| &row[Column(c)]));
+            if let Some(s) = seq
+                && prev != Some(s)
+                && log.shown(s).is_some_and(|s| s.ran)
+            {
+                commands.push((line, s));
+            }
+            prev = seq;
+        }
+        drop(log);
+        let top = history - offset;
+        let shown = |line: usize| line >= top && line < top + rows;
+        let mut nav = lock(&self.shared.nav);
+        let at = match *nav {
+            Nav::Command(seq) => commands
+                .iter()
+                .position(|&(line, s)| s == seq && shown(line)),
+            _ => None,
+        };
+        let len = commands.len() as isize;
+        let index: isize = match (*nav, at) {
+            (Nav::Command(_), Some(i)) => i as isize + if up { -1 } else { 1 },
+            (Nav::Bottom, _) if offset == 0 => {
+                if up {
+                    len - 1
+                } else {
+                    len
+                }
+            }
+            (Nav::Top, _) if top == 0 => {
+                if up {
+                    -1
+                } else {
+                    0
+                }
+            }
+            // The view is elsewhere: go from its top line.
+            _ if up => commands.iter().filter(|&&(l, _)| l < top).count() as isize - 1,
+            _ => commands.iter().filter(|&&(l, _)| l <= top).count() as isize,
+        };
+        let target = if index < 0 {
+            *nav = Nav::Top;
+            history
+        } else if index >= len {
+            *nav = Nav::Bottom;
+            0
+        } else {
+            let (line, seq) = commands[index as usize];
+            *nav = Nav::Command(seq);
+            if shown(line) {
+                offset
+            } else {
+                history - line.saturating_sub(rows / 4).min(history)
+            }
+        };
+        drop(nav);
+        term.scroll_display(Scroll::Delta(target as i32 - offset as i32));
+        term.grid().display_offset()
     }
 
     /// Starts a selection of `kind` at cell (`row`, `col`) of the view (clamped to it), in
@@ -1012,8 +1169,61 @@ impl Feed<'_> {
             joined = held;
             &joined[..]
         };
+        // The next mark and the next screen switch, as offsets into `rest`. Each is kept while
+        // `rest` is cut from the front past the other, so every byte is scanned once per kind.
+        let mut mark = marks::find_mark(rest);
+        let mut switch = alt::find_switch(rest);
         loop {
-            match alt::find_switch(rest) {
+            let switch_at = match &switch {
+                Found::Switch { start, .. } | Found::Partial(start) => Some(*start),
+                Found::None => None,
+            };
+            if let Some(at) = mark.start()
+                && switch_at.is_none_or(|s| at < s)
+            {
+                let marks::Found::Mark {
+                    start,
+                    end,
+                    mark: m,
+                } = mark
+                else {
+                    self.parse(&rest[..at]);
+                    self.held = rest[at..].to_vec();
+                    return;
+                };
+                self.parse(&rest[..start]);
+                if let Some(m) = m {
+                    self.mark(m);
+                }
+                rest = &rest[end..];
+                mark = marks::find_mark(rest);
+                switch = match switch {
+                    Found::Switch {
+                        start,
+                        end: e,
+                        enter,
+                    } if start >= end => Found::Switch {
+                        start: start - end,
+                        end: e - end,
+                        enter,
+                    },
+                    Found::Partial(start) if start >= end => Found::Partial(start - end),
+                    Found::None => Found::None,
+                    _ => alt::find_switch(rest),
+                };
+                continue;
+            }
+            let shift = |mark: marks::Found, by: usize, rest: &[u8]| match mark {
+                marks::Found::Mark { start, end, mark } if start >= by => marks::Found::Mark {
+                    start: start - by,
+                    end: end - by,
+                    mark,
+                },
+                marks::Found::Partial(start) if start >= by => marks::Found::Partial(start - by),
+                marks::Found::None => marks::Found::None,
+                _ => marks::find_mark(rest),
+            };
+            match switch {
                 Found::Switch { start, end, enter } => {
                     self.parse(&rest[..start]);
                     if enter {
@@ -1030,6 +1240,8 @@ impl Feed<'_> {
                         self.leave(&rest[start..end], root);
                     }
                     rest = &rest[end..];
+                    mark = shift(mark, end, rest);
+                    switch = alt::find_switch(rest);
                 }
                 Found::Partial(start) => {
                     self.parse(&rest[..start]);
@@ -1042,6 +1254,14 @@ impl Feed<'_> {
                 }
             }
         }
+    }
+
+    /// Applies a shell integration mark at this point of the output.
+    fn mark(&mut self, m: Mark) {
+        let shared = self.shared;
+        change_term(shared, |term| {
+            marks::apply(term, &mut lock(&shared.marks), m, Instant::now());
+        });
     }
 
     /// The child's own process group holds the terminal (`tcgetpgrp`): no program it started

@@ -155,3 +155,7 @@
 "ctrl+w" = "terminal.close"
 # Opens or focuses the agent tab like the global key.
 "ctrl+shift+a" = "terminal.agent"
+# Scroll to the previous / next command (VS Code's keys): with bash or zsh each command's
+# prompt gets a mark left of the grid; neither key reaches the program.
+"ctrl+up" = "terminal.scroll_to_prev_command"
+"ctrl+down" = "terminal.scroll_to_next_command"

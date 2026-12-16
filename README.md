@@ -11,6 +11,7 @@ It opens its own window, or runs in the terminal over SSH.
 - **Explorer:** create, rename, copy, move, and delete to the trash.
 - **Workspaces:** several folders in one window, with session restore.
 - **Terminal panel:** several tabs, with clickable links (``ctrl+` ``).
+- **Terminal commands:** a mark per command shows success or failure; `ctrl+up` / `ctrl+down` jump between them.
 - **SSH:** open, edit and search folders on a remote server.
 - **Git:** changed-line marks, branch, and blame.
 - **Safe saves:** never overwrites changes made elsewhere, and recovers unsaved text after a crash.

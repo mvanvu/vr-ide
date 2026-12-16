@@ -4,7 +4,9 @@
 mod alt;
 mod hyperlink;
 mod input;
+mod integration;
 mod link;
+mod marks;
 mod snapshot;
 mod terminal;
 mod types;
@@ -17,6 +19,6 @@ pub use input::{
 pub use link::{AttachOptions, Foreground, PtyControl, PtyLink, PtySignal};
 pub use terminal::{KILL_GRACE, MAX_PENDING_INPUT, Terminal};
 pub use types::{
-    Cell, CellFlags, Color, Cursor, CursorShape, Grid, HyperlinkRun, Modes, Notify, SelectionKind,
-    SelectionSpan, SpawnExtras, SpawnOptions, TermError, TermStatus,
+    Cell, CellFlags, Color, CommandMark, CommandState, Cursor, CursorShape, Grid, HyperlinkRun,
+    Modes, Notify, SelectionKind, SelectionSpan, SpawnExtras, SpawnOptions, TermError, TermStatus,
 };

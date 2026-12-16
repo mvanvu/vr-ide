@@ -90,6 +90,12 @@ pub struct Theme {
     pub terminal_selection: Color,
     /// Secondary text below `fg` and above `dim` in rank: picker notes, inactive tab folders.
     pub note: Style,
+    /// Command marks in the terminal gutter (VS Code `terminalCommandDecoration.*`): a prompt
+    /// whose command has not ended, one that ended with 0, one that failed. Each keeps 3:1 on
+    /// `terminal_bg`.
+    pub term_mark_default: Color,
+    pub term_mark_success: Color,
+    pub term_mark_error: Color,
     /// Backgrounds of added / removed lines in a diff (D8).
     pub diff_added_bg: Color,
     pub diff_removed_bg: Color,
@@ -688,6 +694,28 @@ mod tests {
             );
             assert_ne!(t.selection.bg, t.list_selected.bg);
         }
+    }
+
+    /// The terminal's command marks keep the 3:1 non-text floor on the terminal background in
+    /// both depths, stay three different colours, and in true colour are VS Code's dark
+    /// `terminalCommandDecoration` success / error values.
+    #[test]
+    fn terminal_command_marks_keep_the_non_text_floor() {
+        for depth in BOTH {
+            let t = Theme::with_depth(depth);
+            let marks = [t.term_mark_default, t.term_mark_success, t.term_mark_error];
+            for c in marks {
+                let r = ratio(c, t.terminal_bg);
+                assert!(r >= 3.0, "{depth:?} {c:?} {r:.2}");
+            }
+            let distinct: std::collections::HashSet<_> = marks.iter().collect();
+            assert_eq!(distinct.len(), 3, "{depth:?} {marks:?}");
+        }
+        let t = Theme::with_depth(ColorDepth::TrueColor);
+        assert_eq!(t.term_mark_success, Color::Rgb(0x1b, 0x81, 0xa8));
+        assert_eq!(t.term_mark_error, Color::Rgb(0xf1, 0x4c, 0x4c));
+        // White over the background, lifted from VS Code's 25 % only as far as the floor needs.
+        assert!(ratio(t.term_mark_default, t.terminal_bg) < 3.2);
     }
 
     /// The panel takes the theme's own background, text and selection; the text reads on the

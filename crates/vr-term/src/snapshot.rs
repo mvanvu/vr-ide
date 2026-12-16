@@ -18,9 +18,29 @@ use crate::types::{
 pub(crate) struct Capture {
     raw: Vec<TermCell>,
     grid: Grid,
+    /// The prompt number stamped on the line just above the view (see [`crate::marks`]).
+    above: Option<u64>,
 }
 
 impl Capture {
+    /// The view rows a prompt starts on, with its number: the first row stamped with a number
+    /// the row above (in the history too) does not carry.
+    pub(crate) fn prompt_rows(&self) -> Vec<(usize, u64)> {
+        let cols = self.grid.cols.max(1);
+        let mut out = Vec::new();
+        let mut prev = self.above;
+        for (r, row) in self.raw.chunks(cols).enumerate() {
+            let seq = crate::marks::row_seq(row);
+            if let Some(s) = seq
+                && prev != Some(s)
+            {
+                out.push((r, s));
+            }
+            prev = seq;
+        }
+        out
+    }
+
     pub(crate) fn into_grid(self, title: Option<String>) -> Grid {
         let mut grid = self.grid;
         grid.cells = self.raw.iter().map(cell).collect();
@@ -58,6 +78,10 @@ fn hyperlinks(raw: &[TermCell], cols: usize) -> Vec<HyperlinkRun> {
         let Some(link) = c.hyperlink() else {
             continue;
         };
+        // A prompt stamp is no link.
+        if crate::marks::is_stamp(link.uri()) {
+            continue;
+        }
         let uri = link.uri();
         if uri.len() > MAX_LINK_LEN {
             continue;
@@ -132,7 +156,13 @@ pub(crate) fn capture<T: EventListener>(term: &Term<T>) -> Capture {
         hyperlinks: Vec::new(),
         selection,
     };
-    Capture { raw, grid }
+    let above = (offset < history)
+        .then(|| {
+            let row = &g[Line(-(offset as i32) - 1)];
+            crate::marks::row_seq((0..cols).map(|c| &row[Column(c)]))
+        })
+        .flatten();
+    Capture { raw, grid, above }
 }
 
 /// The emulator's selection `range` in the view at `offset` lines into the history, whose

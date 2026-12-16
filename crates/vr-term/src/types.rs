@@ -174,6 +174,33 @@ impl Grid {
     }
 }
 
+/// Where a command marked by shell integration (OSC 133) stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CommandState {
+    /// The prompt is shown and nothing ran from it yet, or the command's end is unknown.
+    Pending,
+    /// The command runs (`C` came, `D` not yet).
+    Running,
+    /// The command ended with exit code 0.
+    Success,
+    /// The command ended with this non-zero exit code.
+    Failed(i32),
+}
+
+/// A command on a view: its prompt starts on `row`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CommandMark {
+    pub row: usize,
+    pub state: CommandState,
+    /// When the command started to run (`C`).
+    pub started: Option<std::time::Instant>,
+    /// How long it ran (`C` to `D`), once it ended.
+    pub took: Option<std::time::Duration>,
+    /// The target of the last jump to a previous / next command, until input reaches the
+    /// program.
+    pub current: bool,
+}
+
 /// Lifecycle of the child process.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TermStatus {
@@ -230,4 +257,8 @@ pub struct SpawnExtras {
     /// exec -it`): one of those leaving the alternate screen is not the program quitting, so the
     /// first key after it drops the kept screen, as for vim in a local shell.
     pub hosts_programs: bool,
+    /// The folder vr-ide's shell integration scripts are written to: bash and zsh started
+    /// with no arguments (or only a login flag) run through them and mark their prompts and
+    /// commands (OSC 133); any other program starts unchanged. `None`: no integration.
+    pub shell_integration: Option<PathBuf>,
 }

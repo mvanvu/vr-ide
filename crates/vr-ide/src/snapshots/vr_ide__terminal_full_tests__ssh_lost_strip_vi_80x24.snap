@@ -24,5 +24,5 @@ expression: t.backend()
 "                                                                                "
 "                                                                                "
 "                                                                                "
-"                     mất kết nối · Enter chạy lại · ctrl+w đóng                 "
+"                     *  mất kết nối · Enter chạy lại · ctrl+w đóng              "
 " TERM  web-prod [đã kết thúc: mất kết nối]                          1/1 · 60×22 "
