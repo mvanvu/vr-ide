@@ -950,3 +950,29 @@ mod agent_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod agent_limit_tests {
+    use super::*;
+
+    fn load(command: &str) -> (Settings, Vec<ConfigWarning>) {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("settings.toml");
+        std::fs::write(&p, format!("[agent]\ncommand = \"{command}\"\n")).unwrap();
+        Settings::load(Some(&p))
+    }
+
+    #[test]
+    fn agent_command_of_200_characters_is_accepted_and_201_refused() {
+        let ok = "a".repeat(200);
+        let (s, w) = load(&ok);
+        assert_eq!(s.agent.command, ok);
+        assert!(w.is_empty(), "{w:?}");
+        let (s, w) = load(&"a".repeat(201));
+        assert_eq!(s.agent.command, "claude");
+        assert!(
+            matches!(&w[..], [ConfigWarning::InvalidValue { key, .. }] if key == "agent.command"),
+            "{w:?}"
+        );
+    }
+}

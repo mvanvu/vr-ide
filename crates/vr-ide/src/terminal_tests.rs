@@ -3220,3 +3220,14 @@ fn agent_command_without_a_folder_starts_in_the_home_folder() {
             .or(Some(Path::new("/")))
     );
 }
+
+#[test]
+fn agent_command_does_not_reuse_an_exited_agent_tab() {
+    let (_d, mut app, _) = term_app();
+    set_agent(&mut app, "exit 0");
+    app.run_command("terminal.agent", CmdArgs::None);
+    wait_status(&app, TermStatus::Exited(0));
+    app.run_command("terminal.agent", CmdArgs::None);
+    assert_eq!(app.terminal.tabs.len(), 2, "the exited tab is not reused");
+    assert_eq!(app.terminal.active, 1);
+}

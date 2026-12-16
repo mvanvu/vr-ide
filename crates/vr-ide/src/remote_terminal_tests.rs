@@ -1251,3 +1251,25 @@ fn remote_terminal_reload_never_records_a_server_tab_command() {
     ));
     term::shutdown(&mut app);
 }
+
+/// The agent command in an SSH workspace runs in the server shell in the place's folder; a second
+/// press focuses that tab.
+#[test]
+fn remote_terminal_agent_runs_on_the_server_and_a_second_press_focuses_it() {
+    let (_d, root) = project();
+    let (mut app, _s) = remote_app(&root);
+    app.settings.agent.command = "echo AG:$PWD:$((6*7))".to_string();
+    app.run_command("terminal.agent", CmdArgs::None);
+    let t = tab(&app);
+    assert!(t.is_remote(), "the agent runs on the server");
+    assert_eq!(t.cwd.as_deref(), Some(root.as_path()));
+    assert_eq!(t.title(), "echo");
+    wait_text(&app, &format!("AG:{}:42", root.display()));
+    let place = app.places.last;
+    let dir = term::server_root(&app, place).map(crate::workspace::Root::at);
+    assert!(term::add_place_tab(&mut app, place, dir));
+    assert_eq!(app.terminal.tabs.len(), 2);
+    app.run_command("terminal.agent", CmdArgs::None);
+    assert_eq!(app.terminal.tabs.len(), 2, "no second agent tab");
+    assert_eq!(app.terminal.active, 0);
+}
