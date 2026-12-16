@@ -14,7 +14,7 @@ use crate::commands::terminal;
 use crate::theme::Theme;
 
 /// The close button's glyph; it sits two cells before the label's end (`x` + a space).
-const CLOSE: &str = "x";
+pub(crate) const CLOSE: &str = "x";
 
 fn close_style(active: bool, base: Style, theme: &Theme) -> Style {
     match (active, theme.dim.fg) {

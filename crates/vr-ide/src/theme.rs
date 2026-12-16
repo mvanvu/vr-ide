@@ -54,7 +54,7 @@ pub struct Theme {
     pub indent_guide_active: Style,
     /// Matched characters in palette rows.
     pub matched: Style,
-    /// Where the keys go: the tab marks of the document and terminal in use.
+    /// Where the keys go: the tab marks of the document and terminal in use, and the welcome screen accent.
     pub focus: Style,
     /// A divider under the pointer or being dragged.
     pub sash: Style,

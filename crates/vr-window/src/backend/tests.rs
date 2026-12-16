@@ -1166,22 +1166,38 @@ fn removing_the_cards_gives_back_square_corners() {
 }
 
 #[test]
-fn a_bar_or_outline_cursor_in_an_edge_cell_keeps_the_card_border_visible() {
+fn a_cursor_of_any_shape_in_an_edge_cell_keeps_the_card_border_visible() {
     let mut b = two_cards();
     let mut p = palette();
     p.cursor = Some(0x00_ff00);
     b.set_palette(p);
-    b.show_cursor().unwrap();
-    b.set_cursor_position((0, 2)).unwrap();
-    let rect = b.layout().cell_rect(0, 2, 1);
-    let mid = rect.y + rect.height / 2;
-    for shape in [CursorShape::Bar, CursorShape::HollowBlock] {
-        b.set_cursor_shape(shape);
+    // Left edge of a middle row, and the bottom edge of the last row.
+    for (cell_pos, probe) in [((0u16, 2u16), false), ((1, 4), true)] {
+        let (col, row) = cell_pos;
+        let rect = b.layout().cell_rect(col, row, 1);
+        let (x, y) = if probe {
+            (rect.x + rect.width / 2, rect.bottom() - 1)
+        } else {
+            (rect.x, rect.y + rect.height / 2)
+        };
+        b.hide_cursor().unwrap();
+        b.set_cursor_position(cell_pos).unwrap();
         b.flush().unwrap();
-        assert_eq!(
-            b.canvas().pixel(rect.x, mid),
-            blend(0x00_ff00, 0xcc_cccc, BORDER_ALPHA),
-            "{shape:?}: the border is drawn over the cursor"
-        );
+        let border = b.canvas().pixel(x, y);
+        b.show_cursor().unwrap();
+        for shape in [
+            CursorShape::Block,
+            CursorShape::Underline,
+            CursorShape::Bar,
+            CursorShape::HollowBlock,
+        ] {
+            b.set_cursor_shape(shape);
+            b.flush().unwrap();
+            assert_eq!(
+                b.canvas().pixel(x, y),
+                border,
+                "{shape:?} at {cell_pos:?}: the border keeps its own colour under the cursor"
+            );
+        }
     }
 }

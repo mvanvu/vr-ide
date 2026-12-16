@@ -495,6 +495,7 @@ impl PixelBackend {
         }
         self.fill_leftover(col + width, row, rect, bg);
         let cursor_color = self.palette.cursor.unwrap_or(fg);
+        let cell_bg = bg;
         if cursor == Some(CursorShape::Block) {
             (fg, bg) = (bg, cursor_color);
         }
@@ -560,7 +561,7 @@ impl PixelBackend {
             Some(CursorShape::Block) | None => {}
         }
         // Last, so the cursor and the text decorations stay inside the card's border.
-        self.decorate(rect);
+        self.decorate(rect, cursor.map(|_| cell_bg));
         self.damage(row, rect);
     }
 
@@ -576,7 +577,7 @@ impl PixelBackend {
     }
 
     /// Paints the cards' corners, borders and the parts grown into gap cells, inside `clip`.
-    fn decorate(&mut self, clip: PixelRect) {
+    fn decorate(&mut self, clip: PixelRect, cursor_cell_bg: Option<Rgb>) {
         let Some(style) = self.card_style else {
             return;
         };
@@ -604,7 +605,7 @@ impl PixelBackend {
                         Part::Fill => self.card_cell_bg(&card, x, y),
                         Part::Border => {
                             let base = if g.cells.contains(x, y) {
-                                self.canvas.pixel(x, y)
+                                cursor_cell_bg.unwrap_or_else(|| self.canvas.pixel(x, y))
                             } else {
                                 self.card_cell_bg(&card, x, y)
                             };

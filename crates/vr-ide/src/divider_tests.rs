@@ -346,7 +346,7 @@ fn render_hovered_divider_snapshots() {
         let t = draw(&mut app, w, h);
         insta::assert_snapshot!(format!("divider_hover_bottom_{w}x{h}"), t.backend());
 
-        let (_d, mut app, _) = term_app();
+        let (d, mut app, _) = term_app();
         app.terminal.tabs.push(fake_tab("sh", TermStatus::Running));
         app.terminal.visible = true;
         app.terminal.position = TerminalPosition::Right;
@@ -355,7 +355,10 @@ fn render_hovered_divider_snapshots() {
         mv(&mut app, sep.x, 5);
         rest(&mut app);
         let t = draw(&mut app, w, h);
-        insta::assert_snapshot!(format!("divider_hover_right_{w}x{h}"), t.backend());
+        // The folder name is random; the snapshot keeps its width with a fixed name.
+        let name = d.path().file_name().unwrap().to_string_lossy().into_owned();
+        let text = t.backend().to_string().replace(&name, ".tmpXXXXXX");
+        insta::assert_snapshot!(format!("divider_hover_right_{w}x{h}"), text);
     }
 }
 
@@ -363,6 +366,10 @@ fn render_hovered_divider_snapshots() {
 
 /// Many documents open, a panel on the right: the tab bar is drawn only as wide as the editor.
 fn overflowing_tabs_app() -> (tempfile::TempDir, App) {
+    overflowing_tabs_with(false)
+}
+
+fn overflowing_tabs_with(explorer: bool) -> (tempfile::TempDir, App) {
     let (d, mut app, _) = term_app();
     for i in 0..14 {
         let path = d.path().join(format!("d{i}.txt"));
@@ -372,7 +379,7 @@ fn overflowing_tabs_app() -> (tempfile::TempDir, App) {
     app.terminal.tabs.push(fake_tab("sh", TermStatus::Running));
     app.terminal.visible = true;
     app.terminal.position = TerminalPosition::Right;
-    app.explorer.visible = false;
+    app.explorer.visible = explorer;
     draw(&mut app, 120, 30);
     (d, app)
 }
@@ -431,4 +438,36 @@ fn the_accent_lights_after_exactly_the_sash_delay() {
     assert_eq!(app.divider_active(), None, "299 ms: still waiting");
     app.tick_divider_hover(since + ms(300));
     assert_eq!(app.divider_active(), Some(Divider::Vertical), "300 ms: lit");
+}
+
+#[test]
+fn a_click_on_any_drawn_close_mark_closes_that_tab_with_the_explorer_open() {
+    for panel_right in [true, false] {
+        let (_d, mut app) = overflowing_tabs_with(true);
+        app.terminal.visible = panel_right;
+        app.focus = crate::app::Focus::Explorer;
+        let mut closed = 0;
+        for _ in 0..30 {
+            let t = draw(&mut app, 120, 30);
+            let strip = app.layout.tabs_strip();
+            assert!(strip.x > 0, "the explorer shifts the tab strip");
+            let buf = t.backend().buffer();
+            let sym = |c: u16| buf[(c, strip.y)].symbol().to_string();
+            // A mark is the close glyph between two blanks (not a letter of a file name).
+            let mark = (strip.x + 1..strip.x + strip.width - 1).find(|&c| {
+                sym(c) == crate::ui::tabs::CLOSE && sym(c - 1) == " " && sym(c + 1) == " "
+            });
+            let Some(col) = mark else { break };
+            let before = app.docs.len();
+            mouse(&mut app, MK::Down(MB::Left), col, strip.y);
+            mouse(&mut app, MK::Up(MB::Left), col, strip.y);
+            assert_eq!(
+                app.docs.len(),
+                before - 1,
+                "mark at column {col} closes its tab"
+            );
+            closed += 1;
+        }
+        assert!(closed >= 5, "closed {closed} tabs by their drawn mark");
+    }
 }
