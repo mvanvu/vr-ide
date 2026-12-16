@@ -50,6 +50,18 @@ With no file open you see your project, the keys to start with, your recent work
   **Remove Folder from Workspace** takes that folder out (nothing on disk changes; the last folder
   stays).
 
+### SSH hosts and tips
+
+The welcome screen lists your saved SSH hosts under the recent workspaces, one per line. A connected host is marked `●`.
+
+- Click a host line to connect to it.
+- Click `Connect SSH…` (next to `+ Add workspace`, with no folder open) to add a connection.
+- One tip line shows a key from your keymap; it changes on each start.
+
+### Moving with the keyboard
+
+With no file open, `up` and `down` move through the workspace and host lines and `enter` opens the selected one. A list longer than the screen scrolls as you move.
+
 ### Recent workspaces
 
 The welcome screen lists your recent workspaces, one per line. The open one is marked `●`.

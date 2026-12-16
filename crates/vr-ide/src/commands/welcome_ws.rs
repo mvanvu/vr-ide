@@ -6,9 +6,13 @@
 
 use std::path::Path;
 
+use crossterm::event::{KeyCode, KeyEvent};
 use vr_config::RecentWorkspace;
 
 use crate::app::App;
+use crate::commands::explorer_ssh::{SshRequest, plan};
+use crate::ssh_conn::model::{ConnId, ConnState, SshAction};
+use crate::ssh_conn::store::DEFAULT_PORT;
 
 /// One recent workspace as its welcome row shows it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -305,4 +309,137 @@ pub fn open_entry(app: &mut App, entry: &RecentWorkspace) -> Result<(), String> 
     let lang = app.lang();
     app.open_workspace_from(entry.file.clone(), entry.roots.clone())
         .map_err(|e| e.message(lang))
+}
+
+/// One saved SSH host as its welcome line shows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SshEntry {
+    pub id: ConnId,
+    pub name: String,
+    /// `user@host`, with `:port` when it is not the default one; empty when it only repeats the
+    /// name.
+    pub detail: String,
+    /// The connection is up.
+    pub connected: bool,
+    /// What a click on the line does; `None` while the connection is busy or up.
+    pub click: Option<SshAction>,
+}
+
+/// `user@host:port` as the line shows it: the user and the port only when there are some.
+pub fn host_text(user: Option<&str>, host: &str, port: u16) -> String {
+    let at = user.map_or_else(|| host.to_string(), |u| format!("{u}@{host}"));
+    if port == DEFAULT_PORT {
+        at
+    } else {
+        format!("{at}:{port}")
+    }
+}
+
+/// The saved hosts as the explorer's SSH section has them (the one record of saved
+/// connections, in its order); empty while the store is refused.
+pub fn ssh_entries(app: &App) -> Vec<SshEntry> {
+    let Some(view) = &app.explorer.ssh else {
+        return Vec::new();
+    };
+    view.conns
+        .iter()
+        .map(|c| {
+            let port = (app.ssh.registry.list().iter())
+                .find(|v| v.entry.id == c.id)
+                .map_or(DEFAULT_PORT, |v| v.entry.port);
+            let detail = host_text(c.user.as_deref(), &c.host, port);
+            SshEntry {
+                id: c.id,
+                name: c.name.clone(),
+                detail: if detail == c.name {
+                    String::new()
+                } else {
+                    detail
+                },
+                connected: matches!(c.state, ConnState::Connected { .. }),
+                click: plan(&c.state).click,
+            }
+        })
+        .collect()
+}
+
+/// Lines the keyboard can reach: the recent workspaces, then the saved hosts.
+fn line_count(app: &App) -> usize {
+    app.ws_list.entries.len() + ssh_entries(app).len()
+}
+
+/// The selected line, kept inside a list that may have shrunk.
+pub fn selection(app: &App) -> Option<usize> {
+    let n = line_count(app);
+    app.welcome_sel.filter(|_| n > 0).map(|i| i.min(n - 1))
+}
+
+/// Up / down move the selection through the workspace lines then the host lines, Enter opens
+/// the selected one. Only while the welcome has the keys (no modifier, editor focus, nothing
+/// else bound to the key); returns whether the key was used.
+pub fn handle_key(app: &mut App, key: &KeyEvent) -> bool {
+    use crate::app::Focus;
+    if app.focus != Focus::Editor || !crate::ui::welcome::visible(app) {
+        return false;
+    }
+    if !key.modifiers.is_empty() {
+        return false;
+    }
+    let n = line_count(app);
+    if n == 0 {
+        return false;
+    }
+    let cur = selection(app);
+    match key.code {
+        KeyCode::Down => app.welcome_sel = Some(cur.map_or(0, |i| (i + 1).min(n - 1))),
+        KeyCode::Up => app.welcome_sel = Some(cur.map_or(n - 1, |i| i.saturating_sub(1))),
+        KeyCode::Enter => {
+            let Some(i) = cur else {
+                return false;
+            };
+            activate(app, i);
+        }
+        _ => return false,
+    }
+    app.dirty = true;
+    true
+}
+
+/// Opens line `i` of the keyboard list.
+fn activate(app: &mut App, i: usize) {
+    let ws = app.ws_list.entries.len();
+    if let Some(e) = app.ws_list.entries.get(i).map(|e| e.entry.clone()) {
+        open(app, &e);
+    } else if let Some(s) = ssh_entries(app).get(i - ws) {
+        open_ssh(app, s.id);
+    }
+}
+
+/// A click or Enter on a host line: asks for what the connection's state offers (connect or
+/// retry); a host that left the saved list since the draw, or one already up, does nothing.
+pub fn open_ssh(app: &mut App, id: ConnId) {
+    let Some(action) = ssh_entries(app)
+        .iter()
+        .find(|e| e.id == id)
+        .and_then(|e| e.click)
+    else {
+        return;
+    };
+    app.explorer.ssh_requests.push(SshRequest::Do(action, id));
+    app.dirty = true;
+}
+
+/// The Connect SSH button: the add-connection form, unless the saved-connection store is refused.
+pub fn connect_ssh(app: &mut App) {
+    if app
+        .explorer
+        .ssh
+        .as_ref()
+        .is_some_and(|v| v.store_refused.is_some())
+    {
+        app.warn(app.t("ssh_conn.row_store_refused_add"));
+    } else {
+        app.explorer.ssh_requests.push(SshRequest::Add);
+    }
+    app.dirty = true;
 }

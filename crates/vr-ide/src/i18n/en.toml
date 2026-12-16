@@ -4,6 +4,15 @@
 # Key names, file paths, key chords and program output are never put here.
 
 [welcome]
+connect_ssh = "Connect SSH…"
+section_ssh = "SSH"
+tip = "Tip"
+tip_find = "Find in file or project"
+tip_line = "Go to line"
+tip_reveal = "Reveal file in explorer"
+tip_full_screen = "Terminal full screen"
+tip_comment = "Toggle comment"
+tip_blame = "Toggle blame"
 no_folder = "No folder open"
 add_workspace = "+ Add workspace"
 section_start = "START"

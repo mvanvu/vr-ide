@@ -23,6 +23,10 @@ const TWO_COLUMNS_FROM: u16 = 56;
 const RECENT_MAX: usize = 5;
 /// Recent workspaces listed at most.
 const WS_MAX: usize = 5;
+/// Saved SSH hosts listed at most.
+const SSH_MAX: usize = 5;
+/// Gap between two buttons of one row.
+const BUTTON_GAP: u16 = 2;
 /// Monitor label column: the longest label plus two spaces.
 const LABEL_W: u16 = 6;
 /// Cells of a monitor meter.
@@ -42,12 +46,25 @@ pub fn add_workspace_face(app: &App) -> String {
     format!(" {} ", app.t("welcome.add_workspace"))
 }
 
-/// The action list shown without a folder, one button per row in this order.
+/// The Connect SSH button's face in the language in use.
+pub fn connect_ssh_face(app: &App) -> String {
+    format!(" {} ", app.t("welcome.connect_ssh"))
+}
+
+/// The action list shown without a folder, in this order: the buttons share a row while they
+/// fit.
 fn actions(app: &App) -> Vec<Action> {
-    vec![Action {
+    let mut list = vec![Action {
         face: add_workspace_face(app),
         hit: WelcomeHit::AddWorkspace,
-    }]
+    }];
+    if app.explorer.ssh.is_some() {
+        list.push(Action {
+            face: connect_ssh_face(app),
+            hit: WelcomeHit::ConnectSsh,
+        });
+    }
+    list
 }
 
 /// What a click on the welcome screen reaches.
@@ -57,8 +74,12 @@ pub enum WelcomeHit {
     Workspace(vr_config::RecentWorkspace),
     /// A recent file row (index into `App::recent`).
     Recent(usize),
+    /// A saved SSH host line (its connection id).
+    Ssh(crate::ssh_conn::model::ConnId),
     /// The Add workspace button.
     AddWorkspace,
+    /// The Connect SSH button.
+    ConnectSsh,
 }
 
 /// The welcome is drawn only while no tab occupies the main editor area: no file tab and no
@@ -367,22 +388,25 @@ fn action_rows(
     p: &Palette,
     actions: &[Action],
 ) -> (Vec<(Rect, WelcomeHit)>, u16) {
-    let face_w = actions
-        .iter()
-        .map(|a| text_width(&a.face))
-        .max()
-        .unwrap_or(0);
     let mut hits = Vec::new();
-    for (i, a) in actions.iter().enumerate() {
-        let y = row + i as u16;
-        if pen.top + y >= pen.bottom || pen.width == 0 {
+    let (mut x, mut y) = (0u16, 0u16);
+    for a in actions {
+        let w = text_width(&a.face);
+        if x > 0 && x + w > pen.width {
+            x = 0;
+            y += 1;
+        }
+        if pen.top + row + y >= pen.bottom || pen.width == 0 {
             break;
         }
-        let pad = usize::from(face_w - text_width(&a.face));
-        let end = pen.put(0, y, &format!("{}{}", a.face, " ".repeat(pad)), p.button);
-        hits.push((Rect::new(pen.left, pen.top + y, end, 1), a.hit.clone()));
+        let end = pen.put(x, row + y, &a.face, p.button);
+        hits.push((
+            Rect::new(pen.left + x, pen.top + row + y, end - x, 1),
+            a.hit.clone(),
+        ));
+        x = end + BUTTON_GAP;
     }
-    (hits, actions.len() as u16)
+    (hits, if actions.is_empty() { 0 } else { y + 1 })
 }
 
 /// The START block's rows for `n` hints.
@@ -436,23 +460,68 @@ fn recent_rows(
     hits
 }
 
-/// One recent workspace per line: `●` (accent) or two blanks, its name, then its folder dim and
-/// cut from the left when narrow. The open one is not clickable; a missing one is dim and
-/// marked. Returns the clickable lines.
+/// First item of a window of `n` rows that keeps the selected item (`sel`, an index into the
+/// whole list) in view; the top of the list while nothing in it is selected.
+fn window_start(sel: Option<usize>, n: usize) -> usize {
+    sel.map_or(0, |i| (i + 1).saturating_sub(n))
+}
+
+/// What one list line shows.
+struct Line<'a> {
+    /// `●` in front: the open workspace or the connected host.
+    open: bool,
+    name: &'a str,
+    name_style: Style,
+    mark: Option<&'a str>,
+    detail: &'a str,
+    selected: bool,
+}
+
+/// One list line: `●` (accent) or two blanks, the name, an optional dim mark, then the detail dim
+/// and cut from the left when narrow. The selected line takes the button colours across the
+/// pane. Returns the column where the text ends.
+fn list_line(pen: &mut Pen, r: u16, l: &Line, p: &Palette) -> u16 {
+    if l.open {
+        pen.put(0, r, "●", p.accent);
+    }
+    let name = crate::ui::safe_text::sanitize(l.name);
+    let mut x = pen.put(2, r, &name, l.name_style);
+    if let Some(m) = l.mark {
+        x = pen.put(x + 1, r, m, p.dim);
+    }
+    let room = pen.width.saturating_sub(x + 2);
+    if room >= 4 && !l.detail.is_empty() {
+        let detail = crate::ui::safe_text::sanitize(l.detail);
+        x = pen.put(x + 2, r, &clip_left(&detail, room), p.dim);
+    }
+    if l.selected && pen.top + r < pen.bottom {
+        pen.buf
+            .set_style(Rect::new(pen.left, pen.top + r, pen.width, 1), p.button);
+    }
+    x
+}
+
+/// Recent workspaces: `n` lines from the window that holds `sel`. The open one is not
+/// clickable; a missing one is dim and marked. Returns the clickable lines.
 fn workspace_rows(
     pen: &mut Pen,
     row: u16,
     app: &App,
-    n: usize,
+    (n, sel): (usize, Option<usize>),
     p: &Palette,
 ) -> Vec<(Rect, WelcomeHit)> {
     let mut hits = Vec::new();
-    for (i, e) in app.ws_list.entries.iter().take(n).enumerate() {
-        let r = row + i as u16;
-        if e.current {
-            pen.put(0, r, "●", p.accent);
-        }
-        let name = crate::ui::safe_text::sanitize(&e.name);
+    let start = window_start(sel, n);
+    for (k, (i, e)) in app
+        .ws_list
+        .entries
+        .iter()
+        .enumerate()
+        .skip(start)
+        .take(n)
+        .enumerate()
+    {
+        let r = row + k as u16;
         let name_style = if e.current {
             p.name
         } else if e.missing {
@@ -460,15 +529,19 @@ fn workspace_rows(
         } else {
             p.text
         };
-        let mut x = pen.put(2, r, &name, name_style);
-        if e.missing {
-            x = pen.put(x + 1, r, app.t("welcome.missing"), p.dim);
-        }
-        let room = pen.width.saturating_sub(x + 2);
-        if room >= 4 {
-            let detail = crate::ui::safe_text::sanitize(&e.detail);
-            x = pen.put(x + 2, r, &clip_left(&detail, room), p.dim);
-        }
+        let x = list_line(
+            pen,
+            r,
+            &Line {
+                open: e.current,
+                name: &e.name,
+                name_style,
+                mark: e.missing.then(|| app.t("welcome.missing")),
+                detail: &e.detail,
+                selected: sel == Some(i),
+            },
+            p,
+        );
         if !e.current && pen.top + r < pen.bottom {
             hits.push((
                 Rect::new(pen.left, pen.top + r, x, 1),
@@ -477,6 +550,89 @@ fn workspace_rows(
         }
     }
     hits
+}
+
+/// Saved SSH hosts: `n` lines from the window that holds `sel`, name then `user@host:port`. A
+/// connected one is marked like the open workspace; one that cannot be started is not clickable.
+fn ssh_rows(
+    pen: &mut Pen,
+    row: u16,
+    entries: &[crate::commands::welcome_ws::SshEntry],
+    (n, sel): (usize, Option<usize>),
+    p: &Palette,
+) -> Vec<(Rect, WelcomeHit)> {
+    let mut hits = Vec::new();
+    let start = window_start(sel, n);
+    for (k, (i, e)) in entries.iter().enumerate().skip(start).take(n).enumerate() {
+        let r = row + k as u16;
+        let x = list_line(
+            pen,
+            r,
+            &Line {
+                open: e.connected,
+                name: &e.name,
+                name_style: if e.connected { p.name } else { p.text },
+                mark: None,
+                detail: &e.detail,
+                selected: sel == Some(i),
+            },
+            p,
+        );
+        if e.click.is_some() && pen.top + r < pen.bottom {
+            hits.push((
+                Rect::new(pen.left, pen.top + r, x, 1),
+                WelcomeHit::Ssh(e.id),
+            ));
+        }
+    }
+    hits
+}
+
+/// The commands whose key a tip names, in tip order (see `tip_text`).
+const TIPS: [&str; 6] = [
+    "find.open",
+    "nav.goto_line",
+    "explorer.reveal",
+    "terminal.full_screen",
+    "edit.toggle_comment",
+    "editor.toggle_blame",
+];
+
+/// The line that says what the key of `TIPS[i]` does.
+fn tip_text(app: &App, i: usize) -> &'static str {
+    match i {
+        0 => app.t("welcome.tip_find"),
+        1 => app.t("welcome.tip_line"),
+        2 => app.t("welcome.tip_reveal"),
+        3 => app.t("welcome.tip_full_screen"),
+        4 => app.t("welcome.tip_comment"),
+        _ => app.t("welcome.tip_blame"),
+    }
+}
+
+/// The tip of this launch (`App::tip_seed` picks among the commands that have a key): the key as
+/// the keymap has it and the text; `None` when no tip command has a key.
+fn tip(app: &App) -> Option<(String, &'static str)> {
+    let mut have: Vec<(String, &'static str)> = TIPS
+        .iter()
+        .enumerate()
+        .filter_map(|(i, cmd)| Some((app.display_key(cmd)?, tip_text(app, i))))
+        .collect();
+    if have.is_empty() {
+        return None;
+    }
+    let i = app.tip_seed % have.len();
+    Some(have.swap_remove(i))
+}
+
+/// The tip line: dim label, the key, the text dim; what does not fit is cut at the pane edge.
+fn tip_line(pen: &mut Pen, row: u16, app: &App, p: &Palette) {
+    let Some((key, text)) = tip(app) else {
+        return;
+    };
+    let x = pen.put(0, row, app.t("welcome.tip"), p.dim);
+    let x = pen.put(x + 2, row, &key, p.head);
+    pen.put(x + 2, row, text, p.dim);
 }
 
 /// One monitor row: label, value in coloured pieces (the number in its level colour, units dim),
@@ -702,6 +858,11 @@ pub fn render(buf: &mut Buffer, area: Rect, app: &App, theme: &Theme) -> Vec<(Re
     }
     // WORKSPACES: the recent workspaces, before the files; the rest is counted on the label.
     let total = app.ws_list.entries.len();
+    let ssh = crate::commands::welcome_ws::ssh_entries(app);
+    // The keyboard selection counts the workspaces first, then the hosts.
+    let sel = crate::commands::welcome_ws::selection(app);
+    let ws_sel = sel.filter(|&i| i < total);
+    let ssh_sel = sel.and_then(|i| i.checked_sub(total));
     let free = usize::from(pen.rows().saturating_sub(row + 1 + 1 + monitor + 1));
     let n = WS_MAX.min(total).min(free);
     if n > 0 {
@@ -711,7 +872,21 @@ pub fn render(buf: &mut Buffer, area: Rect, app: &App, theme: &Theme) -> Vec<(Re
             let more = app.tf("welcome.more", &[("n", &(total - n))]);
             pen.put(text_width(label) + 2, row, &more, p.dim);
         }
-        hits.extend(workspace_rows(&mut pen, row + 1, app, n, &p));
+        hits.extend(workspace_rows(&mut pen, row + 1, app, (n, ws_sel), &p));
+        row += 1 + n as u16 + 1;
+    }
+    // SSH: the saved hosts, after the workspaces.
+    let total = ssh.len();
+    let free = usize::from(pen.rows().saturating_sub(row + 1 + 1 + monitor + 1));
+    let n = SSH_MAX.min(total).min(free);
+    if n > 0 {
+        let label = app.t("welcome.section_ssh");
+        pen.put(0, row, label, p.head);
+        if total > n {
+            let more = app.tf("welcome.more", &[("n", &(total - n))]);
+            pen.put(text_width(label) + 2, row, &more, p.dim);
+        }
+        hits.extend(ssh_rows(&mut pen, row + 1, &ssh, (n, ssh_sel), &p));
         row += 1 + n as u16 + 1;
     }
     // RECENT: what is left after the monitor; the rest is counted on its label.
@@ -727,6 +902,17 @@ pub fn render(buf: &mut Buffer, area: Rect, app: &App, theme: &Theme) -> Vec<(Re
         }
         hits.extend(recent_rows(&mut pen, row + 1, app, n, &p));
         row += 1 + n as u16 + 1;
+    }
+    // The tip goes last of the lists and is the first to give way: it needs its row and a blank
+    // row before the monitor.
+    let tip_fits = if show_monitor {
+        pen.rows() >= row + 2 + monitor
+    } else {
+        pen.rows() > row
+    };
+    if tip_fits && tip(app).is_some() {
+        tip_line(&mut pen, row, app, &p);
+        row += 2;
     }
     if show_monitor {
         monitor_block(&mut pen, row, app, &p);
