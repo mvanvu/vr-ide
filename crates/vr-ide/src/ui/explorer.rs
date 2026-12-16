@@ -11,6 +11,7 @@ use vr_fs::{NodeKind, SymlinkTarget};
 use crate::app::{App, Focus};
 use crate::commands::explorer::{Explorer, Row};
 use crate::commands::explorer_ssh::{self as es, SshRowKind};
+use crate::git::RowGit;
 use crate::i18n::Lang;
 use crate::ssh_conn::model::ConnState;
 use crate::theme::{ExplorerKind, Theme};
@@ -20,6 +21,10 @@ const INDENT: usize = 2;
 
 /// After the name of a workspace root whose folder is gone (W-2).
 const MISSING_MARK: &str = " (missing)";
+
+/// Cells the git badge takes at the right edge of a row: a blank, the letter or dot, a blank
+/// before the separator.
+const BADGE_CELLS: usize = 3;
 
 /// The column of the SSH header's + button: two cells left of the separator, so a space keeps
 /// it off the border; `None` when the panel is too narrow to hold the title and the button.
@@ -71,14 +76,25 @@ pub fn render(buf: &mut Buffer, area: Rect, app: &mut App, theme: &Theme) {
             theme.dim,
         );
     }
+    // Git decorations of the drawn rows, read before the explorer is borrowed for drawing.
+    let marks: Vec<Option<RowGit>> = {
+        let ex = &app.explorer;
+        ex.rows
+            .iter()
+            .skip(ex.top)
+            .take(height)
+            .map(|row| row_git(app, row))
+            .collect()
+    };
     let ex = &mut app.explorer;
-    for (row_y, (i, row)) in ex
+    for ((row_y, (i, row)), mark) in ex
         .rows
         .iter()
         .enumerate()
         .skip(ex.top)
         .take(height)
         .enumerate()
+        .zip(marks)
     {
         let y = area.y + (hint + row_y) as u16;
         let mut style = if ex.cursor == i && focused {
@@ -101,14 +117,19 @@ pub fn render(buf: &mut Buffer, area: Rect, app: &mut App, theme: &Theme) {
             ssh_line(buf, &paint, ex, row, kind);
             continue;
         }
-        // The focused row keeps the selected-row foreground: the kind colours are only checked
-        // against the editor and selection backgrounds.
+        // The row's own background and colour, for the git badge.
+        let base = style;
+        // The focused row keeps the selected-row foreground: the kind and git colours are only
+        // checked against the editor and selection backgrounds.
         if !(ex.cursor == i && focused) {
             let kind = kind_of(&row.name(), row.expandable());
             if let Some(fg) = theme.explorer(kind).fg {
                 style = style.fg(fg);
             }
             style = style.add_modifier(theme.explorer(kind).add_modifier);
+            if let Some(fg) = mark.and_then(|g| git_tint(theme, g)).and_then(|s| s.fg) {
+                style = style.fg(fg);
+            }
         }
         if row.ignored
             || row.missing
@@ -140,7 +161,22 @@ pub fn render(buf: &mut Buffer, area: Rect, app: &mut App, theme: &Theme) {
         let marker = if row.missing { MISSING_MARK } else { "" };
         let room = usize::from(inner).saturating_sub(marker.chars().count());
         let shown = format!("{}{marker}", fit(&text, room));
+        // The git badge (or a folder's dot) sits one cell left of the separator with a blank
+        // before it; it is left out rather than cutting the name.
+        let badge = mark.and_then(badge_of).filter(|_| {
+            Span::raw(text.as_str()).width() + marker.chars().count() + BADGE_CELLS
+                <= usize::from(inner)
+        });
         buf.set_stringn(area.x, y, shown, usize::from(inner), style);
+        if let Some(glyph) = badge {
+            let tone = if ex.cursor == i && focused {
+                base
+            } else {
+                base.patch(theme.dim)
+            };
+            let x = area.x + inner - (BADGE_CELLS as u16 - 1);
+            buf.set_string(x, y, glyph.to_string(), tone);
+        }
         // Folders are told apart by their glyph, drawn in the dim tone.
         if row.expandable() && !(ex.cursor == i && focused) {
             let x = INDENT * row.depth;
@@ -155,6 +191,35 @@ pub fn render(buf: &mut Buffer, area: Rect, app: &mut App, theme: &Theme) {
     let sep = if focused { theme.focus } else { theme.dim };
     for y in area.y..area.y + area.height {
         buf.set_string(area.x + inner, y, "│", sep);
+    }
+}
+
+/// The git decoration of an explorer row: a file's status or a folder's change dot; none for
+/// SSH section rows, placeholders and missing roots.
+fn row_git(app: &App, row: &Row) -> Option<RowGit> {
+    if row.ssh.is_some() || row.header || row.reading || row.missing {
+        return None;
+    }
+    crate::git::row_git_at(app, &row.at(), row.kind.is_expandable())
+}
+
+/// A file name's colour by its git status (D-UX4-1: the status colours of the theme); folders
+/// keep theirs (D-UX3-8).
+fn git_tint(theme: &Theme, g: RowGit) -> Option<Style> {
+    match g {
+        RowGit::Modified => Some(theme.warning),
+        RowGit::Added | RowGit::Untracked | RowGit::Renamed => Some(theme.git_name_ok),
+        RowGit::Deleted | RowGit::Conflict => Some(theme.git_name_error),
+        RowGit::Ignored => Some(theme.dim),
+        RowGit::FolderChanged => None,
+    }
+}
+
+/// The glyph at the right edge of a row: the status letter of a file, a dot on a folder.
+fn badge_of(g: RowGit) -> Option<char> {
+    match g {
+        RowGit::FolderChanged => Some('●'),
+        _ => g.letter(),
     }
 }
 
@@ -385,6 +450,24 @@ pub fn kind_of(name: &str, is_dir: bool) -> ExplorerKind {
 mod tests {
     use super::*;
     use ExplorerKind::*;
+
+    #[test]
+    fn git_status_picks_the_name_colour_and_the_badge() {
+        let t = Theme::default();
+        for (g, tint, badge) in [
+            (RowGit::Modified, Some(t.warning), Some('M')),
+            (RowGit::Added, Some(t.git_name_ok), Some('A')),
+            (RowGit::Untracked, Some(t.git_name_ok), Some('U')),
+            (RowGit::Renamed, Some(t.git_name_ok), Some('R')),
+            (RowGit::Deleted, Some(t.git_name_error), Some('D')),
+            (RowGit::Conflict, Some(t.git_name_error), Some('C')),
+            (RowGit::Ignored, Some(t.dim), None),
+            (RowGit::FolderChanged, None, Some('●')),
+        ] {
+            assert_eq!(git_tint(&t, g), tint, "{g:?}");
+            assert_eq!(badge_of(g), badge, "{g:?}");
+        }
+    }
 
     #[test]
     fn kinds_by_extension_name_and_case() {

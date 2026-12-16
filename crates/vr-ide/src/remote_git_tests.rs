@@ -256,6 +256,36 @@ fn remote_git_gutter_and_blame_come_from_the_server() {
     assert!(runs.load(Ordering::SeqCst) > 0);
 }
 
+#[test]
+fn remote_git_explorer_status_comes_from_the_server() {
+    let f = Fixture::new();
+    let p = f.commit("a.txt", "1\n", "a");
+    f.write("a.txt", "2\n");
+    f.write("new.txt", "u\n");
+    let (mut app, _server, runs, id) = remote_single(&f.dir);
+    let at = |name: &str| At::new(id, f.dir.join(name));
+    wait(&mut app, "the place's status", |a| {
+        crate::git::row_git_at(a, &at("a.txt"), false) == Some(crate::git::RowGit::Modified)
+    });
+    assert_eq!(
+        crate::git::row_git_at(&app, &at("new.txt"), false),
+        Some(crate::git::RowGit::Untracked)
+    );
+    assert_eq!(
+        crate::git::row_git_at(&app, &At::new(id, f.dir.clone()), true),
+        Some(crate::git::RowGit::FolderChanged)
+    );
+    // The same path under LOCAL is another file: LOCAL's git knows nothing of it.
+    assert_eq!(
+        crate::git::row_git_at(&app, &At::new(PlaceId::LOCAL, p.clone()), false),
+        None
+    );
+    assert!(
+        runs.load(Ordering::SeqCst) > 0,
+        "git ran through the helper"
+    );
+}
+
 // ---- AC-R12: no git on the host ------------------------------------------------------------
 
 #[test]

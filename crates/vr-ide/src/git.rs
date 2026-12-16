@@ -47,7 +47,8 @@ use vr_core::ropey::Rope;
 use vr_core::{DiskStamp, Encoding, FsEvent, OwnWrites, WatchError, Watcher};
 use vr_fs::{PlaceFs, PlaceWatch, WatchSet};
 use vr_git::{
-    AheadBehind, Blame, GitError, GitExec, GitWorker, Head, LineChange, Reply, Repo, Request,
+    AheadBehind, Blame, FileStatus, GitError, GitExec, GitWorker, Head, LineChange, Reply, Repo,
+    Request, Status,
 };
 
 use crate::app::App;
@@ -58,6 +59,12 @@ pub const DEBOUNCE: Duration = Duration::from_millis(250);
 
 /// How long the cursor rests on a line before its blame is shown (spec: ~300 ms).
 pub const REST: Duration = Duration::from_millis(300);
+
+/// Quiet time after file events before the explorer's git status is asked for again.
+pub const STATUS_DEBOUNCE: Duration = Duration::from_millis(300);
+
+/// Longest a tree that keeps changing (a build writing files) holds the status back.
+const STATUS_MAX_WAIT: Duration = Duration::from_secs(2);
 
 /// A git call that timed out or failed on i/o is tried again this many times at most.
 pub(crate) const RETRY_TRIES: u32 = 3;
@@ -205,6 +212,8 @@ enum Pending {
     Blame(PathBuf, u64),
     /// The blame column's read: the text it was asked for, its version and disk stamp.
     FileBlame(PathBuf, u64, Rope, Option<DiskStamp>),
+    /// The explorer's per-file status of the repo's roots.
+    Status,
 }
 
 /// A read that is tried again after a [`retryable`] failure: the repo serial, and for marks
@@ -215,6 +224,7 @@ enum ReadKey {
     AheadBehind(u64),
     Marks(u64, PathBuf, u64),
     Blame(u64, PathBuf, u64),
+    Status(u64),
 }
 
 impl ReadKey {
@@ -225,6 +235,7 @@ impl ReadKey {
             Pending::AheadBehind => Some(ReadKey::AheadBehind(serial)),
             Pending::Marks(p, v) => Some(ReadKey::Marks(serial, p.clone(), *v)),
             Pending::Blame(p, v) => Some(ReadKey::Blame(serial, p.clone(), *v)),
+            Pending::Status => Some(ReadKey::Status(serial)),
             Pending::FileBlame(..) => None,
         }
     }
@@ -249,6 +260,43 @@ struct RepoEntry {
     head: Option<Head>,
     ahead: Option<AheadBehind>,
     pending: HashMap<u64, Pending>,
+    status: StatusTrack,
+}
+
+/// The explorer's per-file status of one repo: asked when its roots are known, again after
+/// file and `.git` events once the tree is quiet ([`STATUS_DEBOUNCE`]).
+#[derive(Default)]
+struct StatusTrack {
+    /// The answer drawn; `None` until one arrives.
+    shown: Option<Status>,
+    /// The request whose answer is drawn: an older answer never replaces it.
+    shown_id: u64,
+    /// The folders of the last request (the repo's roots); other roots ask at once.
+    asked: Option<Vec<PathBuf>>,
+    /// Changes seen since the last request (file events, `.git` events, a due retry).
+    events: u64,
+    /// `events` as the last tick saw it, and since when no new change came.
+    seen: u64,
+    quiet_since: Option<Instant>,
+    /// The first change not asked about yet.
+    dirty_since: Option<Instant>,
+}
+
+impl StatusTrack {
+    fn changed(&mut self) {
+        self.events += 1;
+    }
+
+    /// Draws the answer of request `id` (`None`: nothing to draw); an answer older than the
+    /// one drawn is dropped. Returns whether it was taken.
+    fn take(&mut self, id: u64, status: Option<Status>) -> bool {
+        if id < self.shown_id {
+            return false;
+        }
+        self.shown = status;
+        self.shown_id = id;
+        true
+    }
 }
 
 /// Gutter marks of one file.
@@ -348,6 +396,8 @@ pub struct GitState {
     /// [`DEBOUNCE`] and [`REST`]; tests set their own.
     pub debounce: Duration,
     pub rest: Duration,
+    /// [`STATUS_DEBOUNCE`]; tests set their own.
+    pub status_debounce: Duration,
     /// [`RETRY_FIRST`]; tests set their own.
     pub retry: Duration,
     /// Wall clock for "3 days ago" (Unix seconds); `None` = now. Tests fix it.
@@ -375,6 +425,8 @@ pub struct GitState {
     inline: Option<Inline>,
     track: Track,
     sent: u64,
+    /// Status requests sent so far (tests check the debounce).
+    status_sent: u64,
     /// The blame column is on (FR-27): for the session, every editor tab.
     annotations: bool,
     file_blames: HashMap<PathBuf, FileBlame>,
@@ -413,6 +465,7 @@ impl Default for GitState {
             options: vr_git::Options::default(),
             debounce: DEBOUNCE,
             rest: REST,
+            status_debounce: STATUS_DEBOUNCE,
             retry: RETRY_FIRST,
             now_secs: None,
             roots: Vec::new(),
@@ -434,6 +487,7 @@ impl Default for GitState {
             inline: None,
             track: Track::default(),
             sent: 0,
+            status_sent: 0,
             annotations: false,
             file_blames: HashMap::new(),
             asked_file_blame: HashMap::new(),
@@ -640,7 +694,7 @@ impl GitState {
     fn drop_text_retries(&mut self, hit: impl Fn(u64, &Path) -> bool) {
         self.retries.retain(|k, _| match k {
             ReadKey::Marks(s, p, _) | ReadKey::Blame(s, p, _) => !hit(*s, p),
-            ReadKey::Head(_) | ReadKey::AheadBehind(_) => true,
+            ReadKey::Head(_) | ReadKey::AheadBehind(_) | ReadKey::Status(_) => true,
         });
     }
 
@@ -828,6 +882,7 @@ fn settings_of(from: &GitState) -> GitState {
     git.options = from.options.clone();
     git.debounce = from.debounce;
     git.rest = from.rest;
+    git.status_debounce = from.status_debounce;
     git.retry = from.retry;
     git.now_secs = from.now_secs;
     git.annotations = from.annotations;
@@ -1294,6 +1349,7 @@ fn add_repo(git: &mut GitState, repo: Repo) -> u64 {
         head: None,
         ahead: None,
         pending: HashMap::new(),
+        status: StatusTrack::default(),
     };
     watch_repo(git, &mut entry, None);
     git.repos.push(entry);
@@ -1494,8 +1550,9 @@ fn fs_event(git: &mut GitState, ev: &FsEvent) {
         // Events were lost: every file may have changed.
         FsEvent::Rescan(_) => {
             for serial in git.repos.iter().map(|e| e.serial).collect::<Vec<_>>() {
-                if let Some(e) = git.entry(serial) {
+                if let Some(e) = git.entry_mut(serial) {
                     e.worker.invalidate();
+                    e.status.changed();
                 }
                 git.forget_repo(serial);
             }
@@ -1505,8 +1562,9 @@ fn fs_event(git: &mut GitState, ev: &FsEvent) {
     };
     for p in &paths {
         if let Some(serial) = git.serial_for(p) {
-            if let Some(e) = git.entry(serial) {
+            if let Some(e) = git.entry_mut(serial) {
                 e.worker.invalidate_path(p);
+                e.status.changed();
             }
             git.forget_path(p);
         }
@@ -1607,9 +1665,14 @@ fn drain_git_events(git: &mut GitState) {
         }
         git.forget_repo(serial);
         // A new state of the repo: its reads start with fresh tries.
-        git.retries.retain(
-            |k, _| !matches!(k, ReadKey::Head(s) | ReadKey::AheadBehind(s) if *s == serial),
-        );
+        git.retries.retain(|k, _| {
+            !matches!(k, ReadKey::Head(s) | ReadKey::AheadBehind(s) | ReadKey::Status(s)
+                    if *s == serial)
+        });
+        // The index or HEAD moved: every file's status may have changed.
+        if let Some(e) = git.entry_mut(serial) {
+            e.status.changed();
+        }
         git.request(serial, Request::Head, Pending::Head);
         git.request(serial, Request::AheadBehind, Pending::AheadBehind);
     }
@@ -1730,10 +1793,172 @@ fn drain_responses(app: &mut App, git: &mut GitState, now: Instant) {
                     blame,
                 });
             }
+            Pending::Status => {
+                let failed_for_now = reply.is_none()
+                    && git
+                        .retries
+                        .get(&ReadKey::Status(serial))
+                        .is_some_and(|r| r.due.is_some());
+                let Some(e) = git.entry_mut(serial) else {
+                    continue;
+                };
+                // Requests run one after another, so answers come in order; an older one is
+                // still never drawn over a newer one (`take`).
+                match reply.as_deref() {
+                    Some(Reply::Status(s)) => {
+                        e.status.take(id, Some(s.clone()));
+                    }
+                    // A try again is on its way: the last answer stays meanwhile.
+                    _ if failed_for_now => {}
+                    // Refused or failing on this repo: nothing rather than a stale tint.
+                    _ => {
+                        e.status.take(id, None);
+                    }
+                }
+            }
             // Handled above.
             Pending::FileBlame(..) => {}
         }
     }
+}
+
+/// Asks each repo for the per-file status of its roots: at once when its roots changed (the
+/// tree loaded), else after file or `.git` events once no new one came for
+/// [`GitState::status_debounce`] (or [`STATUS_MAX_WAIT`] after the first). A newer request for
+/// the same folders waits in the worker for the running one (D-UX4-7).
+fn schedule_status(git: &mut GitState, now: Instant) {
+    let debounce = git.status_debounce;
+    let mut ask: Vec<(u64, Vec<PathBuf>)> = Vec::new();
+    for e in &mut git.repos {
+        let mut folders: Vec<PathBuf> = git
+            .roots
+            .iter()
+            .filter(|r| matches!(r.state, RootState::Repo { serial, .. } if serial == e.serial))
+            .map(|r| r.path.clone())
+            .collect();
+        folders.sort();
+        if folders.is_empty() {
+            continue;
+        }
+        let t = &mut e.status;
+        if t.asked.as_ref() != Some(&folders) {
+            ask.push((e.serial, folders));
+            continue;
+        }
+        if t.events == t.seen && t.dirty_since.is_none() {
+            continue;
+        }
+        if t.events != t.seen {
+            t.seen = t.events;
+            t.quiet_since = Some(now);
+            t.dirty_since.get_or_insert(now);
+        }
+        let quiet = t
+            .quiet_since
+            .is_some_and(|q| now.saturating_duration_since(q) >= debounce);
+        let overdue = t
+            .dirty_since
+            .is_some_and(|d| now.saturating_duration_since(d) >= STATUS_MAX_WAIT);
+        if quiet || overdue {
+            ask.push((e.serial, folders));
+        }
+    }
+    for (serial, folders) in ask {
+        if let Some(e) = git.entry_mut(serial) {
+            let t = &mut e.status;
+            t.asked = Some(folders.clone());
+            t.seen = t.events;
+            t.quiet_since = None;
+            t.dirty_since = None;
+        }
+        if git
+            .request(serial, Request::Status { folders }, Pending::Status)
+            .is_some()
+        {
+            git.status_sent += 1;
+        }
+    }
+}
+
+/// What the explorer draws for a row from git: a file's status, or a dot on a folder holding
+/// changes (folders keep their own colour, D-UX3-8).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RowGit {
+    Modified,
+    Added,
+    Untracked,
+    Deleted,
+    Renamed,
+    Conflict,
+    Ignored,
+    /// A folder with a change somewhere below it.
+    FolderChanged,
+}
+
+impl RowGit {
+    /// The badge letter at the right edge of a file row; `None` for ignored files and folders.
+    pub fn letter(self) -> Option<char> {
+        match self {
+            RowGit::Modified => Some('M'),
+            RowGit::Added => Some('A'),
+            RowGit::Untracked => Some('U'),
+            RowGit::Deleted => Some('D'),
+            RowGit::Renamed => Some('R'),
+            RowGit::Conflict => Some('C'),
+            RowGit::Ignored | RowGit::FolderChanged => None,
+        }
+    }
+}
+
+impl GitState {
+    /// The git decoration of `path` (a folder when `is_dir`) from its repo's last status.
+    pub fn row_git(&self, path: &Path, is_dir: bool) -> Option<RowGit> {
+        let e = self.entry(self.serial_for(path)?)?;
+        let status = e.status.shown.as_ref()?;
+        let rel = path.strip_prefix(e.repo.workdir()).ok()?;
+        if is_dir {
+            return status.folder_changed(rel).then_some(RowGit::FolderChanged);
+        }
+        Some(match status.get(rel)? {
+            FileStatus::Modified | FileStatus::SubmoduleChanged => RowGit::Modified,
+            FileStatus::Added => RowGit::Added,
+            FileStatus::Untracked => RowGit::Untracked,
+            FileStatus::Deleted => RowGit::Deleted,
+            FileStatus::Renamed { .. } => RowGit::Renamed,
+            FileStatus::Conflict => RowGit::Conflict,
+            FileStatus::Ignored => RowGit::Ignored,
+        })
+    }
+
+    /// Status requests sent so far (tests).
+    pub fn status_requests(&self) -> u64 {
+        self.status_sent
+    }
+
+    /// A status answer arrived for the repo of `path` (tests).
+    #[cfg(test)]
+    pub(crate) fn has_status(&self, path: &Path) -> bool {
+        self.serial_for(path)
+            .and_then(|s| self.entry(s))
+            .is_some_and(|e| e.status.shown.is_some())
+    }
+
+    /// Draws `status` as the answer of request `id` for the repo of `path`, as if it had
+    /// arrived (tests of answers out of order).
+    #[cfg(test)]
+    pub(crate) fn take_status_answer(&mut self, path: &Path, id: u64, status: Status) -> bool {
+        let Some(e) = self.serial_for(path).and_then(|s| self.entry_mut(s)) else {
+            return false;
+        };
+        e.status.take(id, Some(status))
+    }
+}
+
+/// [`GitState::row_git`] of `at` under its own place's git.
+pub fn row_git_at(app: &App, at: &At, is_dir: bool) -> Option<RowGit> {
+    let place = at.place();
+    // place: own-place (a lookup in the place's own git)
+    git_of(app, place)?.row_git(at.on(place)?, is_dir)
 }
 
 /// A failure a later try may not meet: a call that timed out (a loaded host) or failed on i/o
@@ -1792,7 +2017,7 @@ fn retry_due(git: &mut GitState, now: Instant) {
     let (repos, asked_marks, asked_blame) = (&git.repos, &git.asked_marks, &git.asked_blame);
     let live = |s: u64| repos.iter().any(|e| e.serial == s);
     git.retries.retain(|k, _| match k {
-        ReadKey::Head(s) | ReadKey::AheadBehind(s) => live(*s),
+        ReadKey::Head(s) | ReadKey::AheadBehind(s) | ReadKey::Status(s) => live(*s),
         // No asked mark: released below and not asked again yet. The `forget_*` calls drop
         // the tries of a text that changed.
         ReadKey::Marks(s, p, v) => match asked_marks.get(p) {
@@ -1825,6 +2050,11 @@ fn retry_due(git: &mut GitState, now: Instant) {
                 git.asked_marks.remove(&path);
             }
             ReadKey::Blame(..) => git.asked_blame = None,
+            ReadKey::Status(s) => {
+                if let Some(e) = git.entry_mut(s) {
+                    e.status.asked = None;
+                }
+            }
         }
     }
 }
@@ -1852,6 +2082,7 @@ fn tick_git(app: &mut App, git: &mut GitState, now: Instant) {
     drain_git_events(git);
     drain_responses(app, git, now);
     retry_due(git, now);
+    schedule_status(git, now);
     schedule(app, git, now);
     schedule_annotations(app, git);
     sync_annotations_of(app, git);

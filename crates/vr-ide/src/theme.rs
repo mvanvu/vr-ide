@@ -61,6 +61,12 @@ pub struct Theme {
     pub git_deleted: Style,
     /// The inline blame after the cursor line: quieter than code.
     pub git_blame: Style,
+    /// Explorer file names that git sees added, untracked or renamed / deleted or in conflict
+    /// (X1): the `ok` and `error` hues fitted to the explorer (4.5:1) and to the selection of an
+    /// unfocused cursor or selected row (3:1). Modified names use `warning`, ignored ones `dim`,
+    /// which already meet both.
+    pub git_name_ok: Style,
+    pub git_name_error: Style,
     /// Colour of an explorer name by kind; read through [`Theme::explorer`].
     explorer_kinds: explorer::Table,
     /// Colours of programs in the integrated terminal; read through [`Theme::ansi_palette`].
@@ -580,6 +586,26 @@ mod tests {
                     "{depth:?} {name} on the explorer: {:.2}",
                     ratio(f, bg)
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn explorer_git_tints_read_on_the_explorer_and_under_the_selection() {
+        // File names tinted by git status (X1) are names: 4.5:1 on the explorer, 3:1 on the
+        // selection of an unfocused cursor or selected row; the dim badge 3:1 on both.
+        for depth in BOTH {
+            let t = Theme::with_depth(depth);
+            let (bg, sel) = (t.text.bg.unwrap(), t.selection.bg.unwrap());
+            for (name, s, floor) in [
+                ("git_name_ok", t.git_name_ok, 4.5),
+                ("warning", t.warning, 4.5),
+                ("git_name_error", t.git_name_error, 4.5),
+                ("dim", t.dim, 3.0),
+            ] {
+                let f = s.fg.unwrap();
+                assert!(ratio(f, bg) >= floor, "{depth:?} {name} on the explorer");
+                assert!(ratio(f, sel) >= 3.0, "{depth:?} {name} on the selection");
             }
         }
     }
