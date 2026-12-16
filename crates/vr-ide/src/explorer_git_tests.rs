@@ -271,3 +271,54 @@ fn the_roots_of_one_repo_share_one_status_request() {
     );
     assert_eq!(app.git.row_git(&f.dir.join("one"), true), None);
 }
+
+#[test]
+fn events_under_ignored_output_never_ask_for_status() {
+    let f = Fixture::new();
+    f.write(".gitignore", "build/\n");
+    let p = f.commit("a.txt", "1\n", "a");
+    f.write("build/out.bin", "x\n");
+    let out = f.dir.join("build/out.bin");
+    let mut app = shown(&f);
+    app.git.status_debounce = Duration::ZERO;
+    assert!(app.git.row_git(&out, false) == Some(RowGit::Ignored));
+    let asked = app.git.status_requests();
+    let t0 = Instant::now();
+    for step in 0..30u64 {
+        crate::git::on_fs_event(&mut app, &FsEvent::Modified(out.clone()));
+        app.tick(t0 + Duration::from_millis(200 * step));
+    }
+    assert_eq!(app.git.status_requests(), asked, "a build asked for status");
+    // A tracked file still does.
+    crate::git::on_fs_event(&mut app, &FsEvent::Modified(p));
+    app.tick(t0 + Duration::from_secs(10));
+    assert_eq!(app.git.status_requests(), asked + 1);
+}
+
+#[test]
+fn a_truncated_status_is_not_drawn_as_clean() {
+    let f = Fixture::new();
+    let p = f.commit("a.txt", "1\n", "a");
+    for i in 0..200 {
+        f.write(
+            &format!("many/untracked-file-with-a-long-name-{i:04}.txt"),
+            "x\n",
+        );
+    }
+    f.write("a.txt", "2\n");
+    let mut app = shown(&f);
+    assert_eq!(app.git.row_git(&p, false), Some(RowGit::Modified));
+    let opts = vr_git::Options {
+        max_output: 4096,
+        ..f.options()
+    };
+    let repo = vr_git::Repo::discover_with(&f.dir, opts).unwrap().unwrap();
+    let cut = repo.status().unwrap();
+    assert!(cut.truncated());
+    assert!(!app.git.take_status_answer(&p, u64::MAX, cut));
+    assert_eq!(
+        app.git.row_git(&p, false),
+        Some(RowGit::Modified),
+        "the last answer stays"
+    );
+}

@@ -288,9 +288,10 @@ impl StatusTrack {
     }
 
     /// Draws the answer of request `id` (`None`: nothing to draw); an answer older than the
-    /// one drawn is dropped. Returns whether it was taken.
+    /// one drawn is dropped. A truncated answer is incomplete, so it is never drawn as "no
+    /// changes": the last answer stays. Returns whether it was taken.
     fn take(&mut self, id: u64, status: Option<Status>) -> bool {
-        if id < self.shown_id {
+        if id < self.shown_id || status.as_ref().is_some_and(Status::truncated) {
             return false;
         }
         self.shown = status;
@@ -1564,7 +1565,14 @@ fn fs_event(git: &mut GitState, ev: &FsEvent) {
         if let Some(serial) = git.serial_for(p) {
             if let Some(e) = git.entry_mut(serial) {
                 e.worker.invalidate_path(p);
-                e.status.changed();
+                // Ignored output (a build writing under `target/`) never changes the status.
+                let ignored = e.status.shown.as_ref().is_some_and(|s| {
+                    p.strip_prefix(e.repo.workdir())
+                        .is_ok_and(|rel| s.is_ignored(rel))
+                });
+                if !ignored {
+                    e.status.changed();
+                }
             }
             git.forget_path(p);
         }
