@@ -160,3 +160,126 @@ pub fn right_cols(width: u16, percent: u16) -> u16 {
     let max = width.saturating_sub(EDITOR_MIN_COLS + 1);
     (want as u16).max(TERMINAL_MIN_COLS).min(max)
 }
+
+/// A panel drawn as a card: its cells and the sides that face a gap cell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CardRect {
+    pub rect: Rect,
+    pub left: bool,
+    pub right: bool,
+    pub top: bool,
+    pub bottom: bool,
+}
+
+/// The cards of a layout (D-UX4-27): the explorer without its last column (the gap to the editor
+/// part), the editor part (tab bar, find box, editor) and the terminal panel. The gaps are the
+/// blank cells between them: the explorer's last column, the panel's separator column (right) or
+/// divider row (bottom). The editor part spans the editor's columns (the tab bar is drawn that wide, see `ui::render`). Empty areas make no card.
+pub fn cards(layout: &AppLayout) -> Vec<CardRect> {
+    let mut out = Vec::new();
+    let ex = layout.explorer;
+    if ex.width > 1 && ex.height > 0 {
+        let rect = Rect::new(ex.x, ex.y, ex.width - 1, ex.height);
+        out.push(CardRect {
+            rect,
+            left: false,
+            right: true,
+            top: false,
+            bottom: false,
+        });
+    }
+    let (tabs, ed) = (layout.tabs, layout.editor);
+    if ed.width > 0 && ed.y + ed.height > tabs.y {
+        let rect = Rect::new(tabs.x, tabs.y, ed.width, ed.y + ed.height - tabs.y);
+        out.push(CardRect {
+            rect,
+            left: ex.width > 1,
+            right: layout.terminal_sep.width > 0,
+            top: false,
+            bottom: layout.terminal_top.height > 0,
+        });
+    }
+    let t = layout.terminal;
+    if t.width > 0 && t.height > 0 {
+        out.push(CardRect {
+            rect: t,
+            left: layout.terminal_sep.width > 0 || ex.width > 1,
+            right: false,
+            top: layout.terminal_top.height > 0,
+            bottom: false,
+        });
+    }
+    out
+}
+
+#[cfg(test)]
+mod card_tests {
+    use super::*;
+
+    fn card(rect: Rect, l: bool, r: bool, t: bool, b: bool) -> CardRect {
+        CardRect {
+            rect,
+            left: l,
+            right: r,
+            top: t,
+            bottom: b,
+        }
+    }
+
+    /// Explorer and a bottom panel: three cards, the gaps are the explorer's last column and the
+    /// divider row.
+    #[test]
+    fn explorer_editor_and_bottom_panel_are_three_cards_around_their_gap_cells() {
+        let mut l = compute(Rect::new(0, 0, 100, 30), 0, Side::Explorer);
+        place_find_box(&mut l, 0);
+        place_terminal(&mut l, 30, 30);
+        let sw = explorer_width(100);
+        let cards = cards(&l);
+        assert_eq!(cards.len(), 3);
+        assert_eq!(
+            cards[0],
+            card(Rect::new(0, 0, sw - 1, 29), false, true, false, false)
+        );
+        let ed_bottom = l.editor.y + l.editor.height;
+        assert_eq!(
+            cards[1],
+            card(
+                Rect::new(sw, 0, 100 - sw, ed_bottom),
+                true,
+                false,
+                false,
+                true
+            )
+        );
+        assert_eq!(cards[2], card(l.terminal, true, false, true, false));
+        assert_eq!(
+            l.terminal_top.y, ed_bottom,
+            "the gap row lies between the cards"
+        );
+    }
+
+    /// A panel on the right: the editor part and the panel face each other across the separator.
+    #[test]
+    fn a_right_panel_faces_the_editor_across_the_separator() {
+        let mut l = compute(Rect::new(0, 0, 120, 40), 0, Side::None);
+        place_terminal_right(&mut l, 40, None);
+        let cards = cards(&l);
+        assert_eq!(cards.len(), 2);
+        assert_eq!(
+            cards[0],
+            card(Rect::new(0, 0, 71, 39), false, true, false, false)
+        );
+        assert_eq!(cards[1], card(l.terminal, true, false, false, false));
+        assert_eq!(l.terminal_sep.x, cards[0].rect.right());
+    }
+
+    #[test]
+    fn no_explorer_and_no_panel_is_one_flush_card() {
+        let l = compute(Rect::new(0, 0, 80, 24), 0, Side::None);
+        let cards = cards(&l);
+        assert_eq!(
+            cards,
+            vec![card(Rect::new(0, 0, 80, 23), false, false, false, false)]
+        );
+    }
+}

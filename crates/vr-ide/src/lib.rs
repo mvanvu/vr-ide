@@ -16,6 +16,7 @@ pub mod folder_picker;
 pub mod frontend;
 pub mod git;
 pub mod i18n;
+pub mod divider;
 pub mod links;
 pub mod monitor;
 pub mod newest;
@@ -129,6 +130,8 @@ mod terminal_tab_drag_tests;
 mod terminal_tests;
 #[cfg(test)]
 mod tmp_tests;
+#[cfg(test)]
+mod divider_tests;
 #[cfg(all(test, feature = "window"))]
 mod window_frontend_tests;
 #[cfg(test)]

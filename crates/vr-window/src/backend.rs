@@ -14,6 +14,7 @@ use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
 use crate::canvas::{Canvas, PixelRect, blend};
+use crate::card::{BORDER_ALPHA, Card, CardStyle, Geometry, Part};
 use crate::font::{CellMetrics, FontConfig, FontError, FontSet, GlyphStyle};
 use crate::palette::{Palette, Rgb};
 
@@ -130,6 +131,8 @@ pub struct PixelBackend {
     /// Per grid row, the damaged pixel columns `[from, to)`.
     damage_rows: Vec<Option<(u32, u32)>>,
     damage_full: bool,
+    cards: Vec<Card>,
+    card_style: Option<CardStyle>,
 }
 
 impl PixelBackend {
@@ -155,6 +158,8 @@ impl PixelBackend {
             overlay_damaged: false,
             damage_rows: Vec::new(),
             damage_full: true,
+            cards: Vec::new(),
+            card_style: None,
         };
         backend.relayout(width, height);
         backend
@@ -461,6 +466,7 @@ impl PixelBackend {
         }
         self.paint(col, row, cell, None);
         self.repaint_meeting_neighbours(col, row, width);
+        self.repaint_card_neighbours(col, row);
         if self
             .overlay_cells
             .iter()
@@ -499,7 +505,11 @@ impl PixelBackend {
             self.fill_toward(col, row, rect, meet);
         }
         let symbol = cell.symbol();
-        if !modifier.contains(Modifier::HIDDEN) && !symbol.is_empty() && symbol != " " {
+        if let Some(line) = divider_line(symbol, rect, m.line)
+            && !modifier.contains(Modifier::HIDDEN)
+        {
+            self.canvas.fill_rect(line, fg);
+        } else if !modifier.contains(Modifier::HIDDEN) && !symbol.is_empty() && symbol != " " {
             let style = GlyphStyle {
                 bold: modifier.contains(Modifier::BOLD),
                 italic: modifier.contains(Modifier::ITALIC),
@@ -509,6 +519,7 @@ impl PixelBackend {
                 self.canvas.draw_glyph(image, ox, oy, rect, fg);
             }
         }
+        self.decorate(rect);
         let line = |offset: i32| {
             PixelRect::new(
                 rect.x,
@@ -550,6 +561,106 @@ impl PixelBackend {
             Some(CursorShape::Block) | None => {}
         }
         self.damage(row, rect);
+    }
+
+    /// Draws `cards` (rounded, bordered blocks of cells) in `style`; none removes them. A change
+    /// repaints the whole grid.
+    pub fn set_cards(&mut self, cards: Vec<Card>, style: CardStyle) {
+        if self.cards == cards && self.card_style == Some(style) {
+            return;
+        }
+        self.cards = cards;
+        self.card_style = Some(style);
+        self.repaint_grid();
+    }
+
+    /// Paints the cards' corners, borders and the parts grown into gap cells, inside `clip`.
+    fn decorate(&mut self, clip: PixelRect) {
+        let Some(style) = self.card_style else {
+            return;
+        };
+        for card in self.cards.clone() {
+            let g = Geometry::new(&card, &self.layout);
+            let area = g.outer.intersect(&clip);
+            let calm = g.untouched();
+            if area.is_empty()
+                || (clip.x >= calm.x
+                    && clip.right() <= calm.right()
+                    && clip.y >= calm.y
+                    && clip.bottom() <= calm.bottom())
+            {
+                continue;
+            }
+            for y in area.y..area.bottom() {
+                for x in area.x..area.right() {
+                    let Some(part) = g.classify(x, y) else {
+                        continue;
+                    };
+                    let color = match part {
+                        Part::Inside => continue,
+                        Part::Outside => style.window,
+                        Part::Fill => self.card_cell_bg(&card, x, y),
+                        Part::Border => {
+                            let base = if g.cells.contains(x, y) {
+                                self.canvas.pixel(x, y)
+                            } else {
+                                self.card_cell_bg(&card, x, y)
+                            };
+                            blend(base, style.border, BORDER_ALPHA)
+                        }
+                    };
+                    self.canvas.fill_rect(PixelRect::new(x, y, 1, 1), color);
+                }
+            }
+        }
+    }
+
+    /// The background of the card's cell nearest to the pixel (x, y).
+    fn card_cell_bg(&self, card: &Card, x: u32, y: u32) -> Rgb {
+        let m = self.layout.cell;
+        let near = |p: u32, origin: u32, step: u32, first: u16, count: u16| {
+            let i = (p.saturating_sub(origin) / step) as u16;
+            i.clamp(first, first + count.saturating_sub(1))
+        };
+        let col = near(x, self.layout.origin_x, m.width, card.col, card.cols);
+        let row = near(y, self.layout.origin_y, m.height, card.row, card.rows);
+        let (col, row) = self.lead_cell(col, row);
+        let cell = &self.slot(col, row).cell;
+        let bg = self.palette.bg(cell.bg);
+        if cell.modifier.contains(Modifier::REVERSED) {
+            self.palette.fg(cell.fg)
+        } else {
+            bg
+        }
+    }
+
+    /// Repaints the cells around a card's edge cell just painted: what they show of the card
+    /// (the part grown into the gap) is that cell's colour.
+    fn repaint_card_neighbours(&mut self, col: u16, row: u16) {
+        let (cols, rows) = (i32::from(self.layout.cols), i32::from(self.layout.rows));
+        for card in self.cards.clone() {
+            let (c0, r0) = (i32::from(card.col), i32::from(card.row));
+            let (c1, r1) = (c0 + i32::from(card.cols), r0 + i32::from(card.rows));
+            let (c, r) = (i32::from(col), i32::from(row));
+            let edge = c >= c0 && c < c1 && r >= r0 && r < r1
+                && (c == c0 || c == c1 - 1 || r == r0 || r == r1 - 1);
+            if !edge {
+                continue;
+            }
+            for dr in -1..=1 {
+                for dc in -1..=1 {
+                    let (nc, nr) = (c + dc, r + dr);
+                    let outside = nc < c0 || nc >= c1 || nr < r0 || nr >= r1;
+                    if outside && nc >= 0 && nr >= 0 && nc < cols && nr < rows {
+                        let (nc, nr) = (nc as u16, nr as u16);
+                        if !self.slot(nc, nr).covered {
+                            let cell = self.slot(nc, nr).cell.clone();
+                            self.paint(nc, nr, &cell, None);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// The parts of a meeting line cell (`meet_color`) that face a neighbour whose background is
@@ -673,6 +784,40 @@ impl Palette {
             self.fg(color)
         }
     }
+}
+
+/// The glyphs of a divider under the pointer or being dragged, drawn as a line instead of from
+/// the font: [`HOT_LINES`] line thicknesses thick (VS Code's 4 px sash), centred across the cell
+/// and spanning it along its length. At rest the divider cell is blank (the gap between panels).
+/// vr-ide draws them where the window shows its cells (`vr_ide::divider`, checked equal at
+/// compile time).
+pub const DIVIDER_V_HOT: char = '\u{2590}';
+pub const DIVIDER_H_HOT: char = '\u{2584}';
+
+/// Thickness of a hot divider in line thicknesses: the 4 px of VS Code's sash.
+pub const HOT_LINES: u32 = 4;
+
+/// The line a divider glyph draws inside `cell` (`line` px is one thickness); `None` for any
+/// other symbol.
+fn divider_line(symbol: &str, cell: PixelRect, line: u32) -> Option<PixelRect> {
+    let mut chars = symbol.chars();
+    let c = chars.next()?;
+    if chars.next().is_some() {
+        return None;
+    }
+    let vertical = match c {
+        DIVIDER_V_HOT => true,
+        DIVIDER_H_HOT => false,
+        _ => return None,
+    };
+    let thick = line.max(1) * HOT_LINES;
+    Some(if vertical {
+        let w = thick.min(cell.width);
+        PixelRect::new(cell.x + (cell.width - w) / 2, cell.y, w, cell.height)
+    } else {
+        let h = thick.min(cell.height);
+        PixelRect::new(cell.x, cell.y + (cell.height - h) / 2, cell.width, h)
+    })
 }
 
 /// The meet colour of a box-drawing line cell: its underline colour when it is not underlined.

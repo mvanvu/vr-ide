@@ -13,14 +13,14 @@ use ratatui::Terminal;
 use ratatui::layout::{Position, Rect};
 use ratatui::style::Color;
 use vr_config::Settings;
-use vr_window::app::{StartError, Step, WindowHandler, WindowOps, WindowOptions};
+use vr_window::app::{Pointer as Shape, StartError, Step, WindowHandler, WindowOps, WindowOptions};
 use vr_window::{CursorShape as Drawn, FontConfig, FontError, FontSet, Palette, PixelBackend, rgb};
 
 use crate::app::App;
 use crate::commands::CmdArgs;
 use crate::desktop::MenuNotice;
 use crate::event_loop::{self, StepState};
-use crate::frontend::{CursorShape, DrawnCursor, Frontend};
+use crate::frontend::{CursorShape, DrawnCursor, Frontend, Pointer};
 use crate::ui::dialog::Outcome;
 
 /// The window's app id / X11 class: the desktop entry's `StartupWMClass`.
@@ -62,6 +62,21 @@ impl Frontend for WindowFrontend<'_> {
     fn set_cursor_shape(&mut self, shape: CursorShape) -> std::io::Result<()> {
         let (drawn, blinking) = drawn_cursor(shape);
         self.ops.set_cursor(drawn, blinking);
+        Ok(())
+    }
+
+    fn set_pointer(&mut self, pointer: Pointer) -> std::io::Result<()> {
+        self.ops.set_pointer(match pointer {
+            Pointer::Text => Shape::Text,
+            Pointer::EwResize => Shape::EwResize,
+            Pointer::NsResize => Shape::NsResize,
+            Pointer::EResize => Shape::EResize,
+            Pointer::WResize => Shape::WResize,
+            Pointer::NResize => Shape::NResize,
+            Pointer::SResize => Shape::SResize,
+            Pointer::ColResize => Shape::ColResize,
+            Pointer::RowResize => Shape::RowResize,
+        });
         Ok(())
     }
 
@@ -409,6 +424,7 @@ impl WindowHandler for WindowApp<'_> {
                 };
             }
         };
+        set_cards(terminal.backend_mut(), self.app);
         if !self.started {
             self.started = true;
             // The first frame is up: a window process started by a launcher leaves the
@@ -491,4 +507,30 @@ pub fn run(
         result: handler.take_result(),
         sigterm: handler.sigterm_default(),
     })
+}
+
+/// Shows the app's panels of the last frame as cards (rounded, bordered, a small gap between).
+fn set_cards(backend: &mut PixelBackend, app: &App) {
+    let palette = palette();
+    let cards = app
+        .cards
+        .iter()
+        .map(|c| vr_window::card::Card {
+            col: c.rect.x,
+            row: c.rect.y,
+            cols: c.rect.width,
+            rows: c.rect.height,
+            gaps: vr_window::card::Gaps {
+                left: c.left,
+                right: c.right,
+                top: c.top,
+                bottom: c.bottom,
+            },
+        })
+        .collect();
+    let style = vr_window::card::CardStyle {
+        window: palette.background,
+        border: palette.foreground,
+    };
+    backend.set_cards(cards, style);
 }

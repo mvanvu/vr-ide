@@ -1057,3 +1057,110 @@ fn a_meeting_box_line_fills_toward_the_filled_cell_beside_it() {
     let rect = b.layout().cell_rect(0, 0, 1);
     assert_eq!(b.canvas().pixel(rect.right() - 1, rect.y + 1), BG);
 }
+
+// ---- cards (SP1, REQ 26) ----------------------------------------------------------------
+
+const CARD_BG: Color = Color::Rgb(0x18, 0x18, 0x18);
+const WINDOW: Rgb = 0x1f_1f1f;
+
+fn card_style() -> CardStyle {
+    CardStyle {
+        window: WINDOW,
+        border: 0xcc_cccc,
+    }
+}
+
+/// Two cards side by side with a blank gap column between them.
+fn two_cards() -> PixelBackend {
+    let mut b = backend(400, 200);
+    let mut cells = Vec::new();
+    for row in 0..5 {
+        for col in 0..6 {
+            let bg = if col == 2 {
+                Color::Rgb(0x1f, 0x1f, 0x1f)
+            } else {
+                CARD_BG
+            };
+            cells.push((col, row, cell(" ", Color::Reset, bg)));
+        }
+    }
+    b.draw(cells.iter().map(|(c, r, cell)| (*c, *r, cell)))
+        .unwrap();
+    let gaps = |left, right| crate::card::Gaps {
+        left,
+        right,
+        top: false,
+        bottom: false,
+    };
+    let mk = |col, cols, gaps| Card {
+        col,
+        row: 0,
+        cols,
+        rows: 5,
+        gaps,
+    };
+    b.set_cards(
+        vec![mk(0, 2, gaps(false, true)), mk(3, 3, gaps(true, false))],
+        card_style(),
+    );
+    b
+}
+
+#[test]
+fn cards_get_rounded_corners_a_border_and_a_four_px_gap() {
+    let b = two_cards();
+    let m = b.layout().cell;
+    let left = b.layout().cell_rect(0, 0, 2);
+    let gap = b.layout().cell_rect(2, 0, 1);
+    let mid_y = left.y + left.height * 2;
+    let px = |x, y| b.canvas().pixel(x, y);
+    assert_eq!(px(left.x, left.y), WINDOW, "the corner is cut away");
+    // The gap cell: both cards grew into it, leaving 4 px of the window's colour.
+    let want = 0x18_1818;
+    let grown = (m.width - 4 * m.line) / 2;
+    assert_eq!(px(gap.x, mid_y), want, "the left card reaches into the gap");
+    assert_eq!(
+        px(gap.x + grown - 1, mid_y),
+        blend(want, 0xcc_cccc, BORDER_ALPHA),
+        "its border"
+    );
+    assert_eq!(px(gap.x + grown, mid_y), WINDOW, "the gap itself");
+    assert_eq!(px(gap.right() - grown - 1, mid_y), WINDOW);
+    assert_eq!(
+        px(gap.right() - grown, mid_y),
+        blend(want, 0xcc_cccc, BORDER_ALPHA)
+    );
+    assert_eq!(
+        px(gap.right() - 1, mid_y),
+        want,
+        "the right card reaches into the gap"
+    );
+    // A flush side has its 1 px border on the window's edge.
+    assert_eq!(px(left.x, mid_y), blend(want, 0xcc_cccc, BORDER_ALPHA));
+    assert_eq!(px(left.x + 1, mid_y), want);
+}
+
+#[test]
+fn a_changed_edge_cell_recolours_the_part_grown_into_the_gap() {
+    let mut b = two_cards();
+    let gap = b.layout().cell_rect(2, 0, 1);
+    let mid = b.layout().cell_rect(1, 2, 1).y + 3;
+    b.draw(
+        [(
+            1u16,
+            2u16,
+            &cell(" ", Color::Reset, Color::Rgb(0x30, 0x40, 0x50)),
+        )]
+        .into_iter(),
+    )
+    .unwrap();
+    assert_eq!(b.canvas().pixel(gap.x, mid), 0x30_4050);
+}
+
+#[test]
+fn removing_the_cards_gives_back_square_corners() {
+    let mut b = two_cards();
+    let left = b.layout().cell_rect(0, 0, 1);
+    b.set_cards(Vec::new(), card_style());
+    assert_eq!(b.canvas().pixel(left.x, left.y), 0x18_1818);
+}

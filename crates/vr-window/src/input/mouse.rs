@@ -16,6 +16,11 @@ const MAX_STEPS: u32 = 100;
 /// follow it (vr-ide `links::MODIFIERS_ONLY`, checked equal at compile time).
 pub const MODIFIERS_ONLY: KeyModifiers = KeyModifiers::HYPER.union(KeyModifiers::META);
 
+/// The cell of the `Moved` event sent when the pointer leaves the window with no button held (or
+/// a button is let go outside it): no real cell has it, so the app clears what the pointer
+/// hovered and routes nothing else (vr-ide `divider::OFF_WINDOW`, checked equal at compile time).
+pub const OFF_WINDOW: u16 = u16::MAX;
+
 /// The cell under a pixel (physical px, may lie outside the window while dragging), clamped to
 /// the grid: padding and anything beyond the edges map to the nearest edge cell.
 #[must_use]
@@ -125,8 +130,19 @@ impl MouseInput {
     }
 
     /// `CursorLeft`: no modifier change is reported until the pointer is over the window again.
-    pub fn left(&mut self) {
+    /// With no button held the app gets an [`OFF_WINDOW`] `Moved` (what the pointer hovered no
+    /// longer applies); during a drag the buttons' release says it.
+    pub fn left(&mut self, mods: ModifiersState) -> Option<MouseEvent> {
         self.outside = true;
+        self.off_window(mods)
+    }
+
+    /// The [`OFF_WINDOW`] `Moved` while the pointer is outside the window with no button held
+    /// (after `CursorLeft`, and after a release that ended a drag outside).
+    #[must_use]
+    pub fn off_window(&self, mods: ModifiersState) -> Option<MouseEvent> {
+        (self.outside && self.held.is_empty() && self.cell.is_some())
+            .then(|| event(MouseEventKind::Moved, (OFF_WINDOW, OFF_WINDOW), mods))
     }
 
     /// The window lost focus: buttons released elsewhere never reach it, so none count as held.

@@ -66,12 +66,49 @@ pub struct Step {
     pub next_wake: Duration,
 }
 
+/// The mouse pointer over the window: the text I-beam it rests on, or over a divider the cursor
+/// VS Code's sash uses (`sash.css`): `ew-resize` / `ns-resize` (`col-resize` / `row-resize` on
+/// macOS) and, when the divider cannot move further one way, the arrow of the other way.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Pointer {
+    #[default]
+    Text,
+    EwResize,
+    NsResize,
+    EResize,
+    WResize,
+    NResize,
+    SResize,
+    ColResize,
+    RowResize,
+}
+
+impl Pointer {
+    /// The system cursor icon that shows it.
+    #[must_use]
+    pub fn icon(self) -> CursorIcon {
+        match self {
+            Self::Text => CursorIcon::Text,
+            Self::EwResize => CursorIcon::EwResize,
+            Self::NsResize => CursorIcon::NsResize,
+            Self::EResize => CursorIcon::EResize,
+            Self::WResize => CursorIcon::WResize,
+            Self::NResize => CursorIcon::NResize,
+            Self::SResize => CursorIcon::SResize,
+            Self::ColResize => CursorIcon::ColResize,
+            Self::RowResize => CursorIcon::RowResize,
+        }
+    }
+}
+
 /// What the app may change on the window between frames.
 pub trait WindowOps {
     fn set_title(&mut self, title: &str);
     /// The text cursor the backend draws.
     fn set_cursor(&mut self, shape: CursorShape, blinking: bool);
     /// The cell where the IME puts its candidate window (`None`: no cursor shown).
+    /// The mouse pointer shape over the window.
+    fn set_pointer(&mut self, pointer: Pointer);
     fn set_ime_cell(&mut self, cell: Option<(u16, u16)>);
 }
 
@@ -202,6 +239,10 @@ impl WindowOps for Control {
     fn set_ime_cell(&mut self, cell: Option<(u16, u16)>) {
         self.ime.set_cell(cell);
     }
+
+    fn set_pointer(&mut self, pointer: Pointer) {
+        self.window.set_cursor(pointer.icon());
+    }
 }
 
 impl Control {
@@ -311,7 +352,7 @@ impl<H: WindowHandler> Runner<'_, H> {
         let surface = softbuffer::Surface::new(&context, window.clone())
             .map_err(|e| StartError::Surface(e.to_string()))?;
         window.set_ime_allowed(true);
-        window.set_cursor(CursorIcon::Text);
+        window.set_cursor(Pointer::Text.icon());
         let scale = window.scale_factor();
         let mut fonts = options.fonts;
         let _ = fonts.set_scale(scale as f32);
@@ -428,9 +469,16 @@ impl<H: WindowHandler> ApplicationHandler for Runner<'_, H> {
                     live.events.push(Event::Mouse(m));
                 }
             }
-            WindowEvent::CursorLeft { .. } => live.mouse.left(),
+            WindowEvent::CursorLeft { .. } => {
+                if let Some(m) = live.mouse.left(live.mods) {
+                    live.events.push(Event::Mouse(m));
+                }
+            }
             WindowEvent::MouseInput { state, button, .. } => {
                 if let Some(m) = live.mouse.button(button, state, live.mods) {
+                    live.events.push(Event::Mouse(m));
+                }
+                if let Some(m) = live.mouse.off_window(live.mods) {
                     live.events.push(Event::Mouse(m));
                 }
             }
