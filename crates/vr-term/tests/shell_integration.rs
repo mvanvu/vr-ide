@@ -463,3 +463,157 @@ fn bash_ignores_prompt_command_entries_added_later() {
         screen(&g)
     );
 }
+
+/// A home folder with the vendored bash-preexec and the given `.bashrc`.
+fn home_with_rc(rc: &str) -> tempfile::TempDir {
+    let home = tempfile::tempdir().unwrap();
+    let fixture =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/bash-preexec/bash-preexec.sh");
+    std::fs::copy(&fixture, home.path().join("bash-preexec.sh")).unwrap();
+    std::fs::write(home.path().join(".bashrc"), rc).unwrap();
+    home
+}
+
+/// What another tab sharing the history file does: adds a line to it.
+fn another_tab_writes_history(home: &Path, line: &str) {
+    use std::io::Write;
+    let mut f = std::fs::OpenOptions::new()
+        .append(true)
+        .create(true)
+        .open(home.join(".hist"))
+        .unwrap();
+    writeln!(f, "{line}").unwrap();
+}
+
+/// The shared-history set-up (`history -a; history -n` at each prompt, with another tab writing
+/// the file) reads new lines into the history while the prompt is drawn: an empty line is still
+/// no command. Two empty lines in a row: a hook that runs after vr-ide's (bash-preexec runs
+/// PROMPT_COMMAND after its precmd_functions) shows its read only at the next prompt.
+fn shared_history_leaves_empty_lines_unmarked(rc: &str) {
+    let Some(bash) = shell("bash") else {
+        eprintln!("bash not installed: skipped");
+        return;
+    };
+    let home = home_with_rc(rc);
+    let dir = tempfile::tempdir().unwrap();
+    let (term, wake) = start(&bash, &[], home.path(), dir.path());
+    until(&term, &wake, |g, m| g.row_text(0) == "h>" && !m.is_empty());
+    term.write(b"echo one\n").unwrap();
+    nth_row(&term, &wake, "h>", 2);
+    another_tab_writes_history(home.path(), "echo from-another-tab");
+    term.write(b"\n").unwrap();
+    nth_row(&term, &wake, "h>", 3);
+    term.write(b"\n").unwrap();
+    nth_row(&term, &wake, "h>", 4);
+    another_tab_writes_history(home.path(), "echo again-from-another-tab");
+    term.write(b"\n").unwrap();
+    nth_row(&term, &wake, "h>", 5);
+    // A subshell-only line still counts as a command.
+    term.write(b"(exit 3)\n").unwrap();
+    nth_row(&term, &wake, "h>", 6);
+    let (g, m) = until(&term, &wake, |g, m| {
+        state_at(m, rows_with(g, "h>")[4]) == Some(CommandState::Failed(3))
+    });
+    let prompts = rows_with(&g, "h>");
+    assert_eq!(
+        state_at(&m, prompts[0]),
+        Some(CommandState::Success),
+        "{rc}{m:?}\n{}",
+        screen(&g)
+    );
+    for &r in &prompts[1..4] {
+        assert_eq!(
+            state_at(&m, r),
+            None,
+            "{rc}empty line at {r}: {m:?}\n{}",
+            screen(&g)
+        );
+    }
+}
+
+/// A user's command that is the start of a PROMPT_COMMAND entry (`cat` and `cat /dev/null`,
+/// `history` and `history -a`) is the user's: only an exact entry is a prompt command
+/// (bash-preexec's rule), and with bash-preexec loaded its own filter decides.
+fn commands_that_start_like_a_prompt_command_entry_are_marked(rc: &str) {
+    let Some(bash) = shell("bash") else {
+        eprintln!("bash not installed: skipped");
+        return;
+    };
+    let home = home_with_rc(rc);
+    let dir = tempfile::tempdir().unwrap();
+    let (term, wake) = start(&bash, &[], home.path(), dir.path());
+    until(&term, &wake, |g, m| g.row_text(0) == "c>" && !m.is_empty());
+    term.write(b"\n").unwrap();
+    let (_, _, cat) = nth_row(&term, &wake, "c>", 2);
+    // `cat` runs (C came) while it waits for input.
+    term.write(b"cat\n").unwrap();
+    let (g, m) = until(&term, &wake, |_, m| {
+        state_at(m, cat) != Some(CommandState::Pending)
+    });
+    assert_eq!(
+        state_at(&m, cat),
+        Some(CommandState::Running),
+        "{rc}{m:?}\n{}",
+        screen(&g)
+    );
+    term.write(b"\x04").unwrap();
+    nth_row(&term, &wake, "c>", 3);
+    // The same command twice (the second one is not stored, as ignoredups asks).
+    for n in 4..=5 {
+        term.write(b"history | wc -l\n").unwrap();
+        nth_row(&term, &wake, "c>", n);
+    }
+    let (g, m) = until(&term, &wake, |g, m| {
+        let p = rows_with(g, "c>");
+        p.len() >= 5 && state_at(m, p[3]).is_some_and(|s| s != CommandState::Pending)
+    });
+    let prompts = rows_with(&g, "c>");
+    assert_eq!(state_at(&m, prompts[0]), None, "{rc}{m:?}\n{}", screen(&g));
+    for &r in &prompts[1..4] {
+        assert_eq!(
+            state_at(&m, r),
+            Some(CommandState::Success),
+            "{rc}row {r}: {m:?}\n{}",
+            screen(&g)
+        );
+    }
+}
+
+#[test]
+fn bash_shared_history_in_prompt_command_leaves_empty_lines_unmarked() {
+    shared_history_leaves_empty_lines_unmarked(
+        "PS1='h> '\nPROMPT_COMMAND='history -a; history -n'\n",
+    );
+}
+
+#[test]
+fn bash_shared_history_in_a_precmd_hook_leaves_empty_lines_unmarked() {
+    shared_history_leaves_empty_lines_unmarked(
+        "PS1='h> '\n. \"$HOME/bash-preexec.sh\"\n\
+         __u_sync() { history -a; history -n; }\nprecmd_functions+=(__u_sync)\n",
+    );
+}
+
+#[test]
+fn bash_shared_history_in_prompt_command_with_bash_preexec_leaves_empty_lines_unmarked() {
+    shared_history_leaves_empty_lines_unmarked(
+        "PS1='h> '\nPROMPT_COMMAND='history -a; history -n'\n. \"$HOME/bash-preexec.sh\"\n",
+    );
+}
+
+#[test]
+fn bash_marks_commands_that_start_like_a_later_prompt_command_entry() {
+    commands_that_start_like_a_prompt_command_entry_are_marked(
+        "PS1='c> '\nHISTCONTROL=ignoredups\n__late_add() { if [[ -z ${__added:-} ]]; then __added=1; \
+         PROMPT_COMMAND=('history -a' 'cat /dev/null' \"${PROMPT_COMMAND[@]}\"); fi; }\n\
+         PROMPT_COMMAND=__late_add\n",
+    );
+}
+
+#[test]
+fn bash_with_bash_preexec_marks_commands_that_start_like_a_prompt_command_entry() {
+    commands_that_start_like_a_prompt_command_entry_are_marked(
+        "PS1='c> '\nHISTCONTROL=ignoredups\nPROMPT_COMMAND='history -a; cat /dev/null'\n\
+         . \"$HOME/bash-preexec.sh\"\n",
+    );
+}
