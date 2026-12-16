@@ -225,8 +225,8 @@ fn font_settings_feed_the_font_set_and_a_missing_family_warns() {
     let warning = apply_fonts(t.backend_mut(), &settings).expect("a warning");
     assert_eq!(
         warning,
-        "settings: font_family \"No Such Font Family 42\" is not installed; using the system \
-         monospace font at 14 pt"
+        "settings: font_family \"No Such Font Family 42\" is not installed; using the built-in \
+         font at 14 pt"
     );
     assert_eq!(t.backend().fonts().family(), default_family);
     assert_eq!(
@@ -521,8 +521,8 @@ fn the_start_font_notice_names_the_setting_and_the_size_used() {
     let err = err.expect("a missing family");
     assert_eq!(
         font_notice(&err, set.config()),
-        "settings: font_family \"No Such Font Family 42\" is not installed; using the system \
-         monospace font at 16 pt"
+        "settings: font_family \"No Such Font Family 42\" is not installed; using the built-in \
+         font at 16 pt"
     );
     let invalid = vr_window::FontError::InvalidSize(0.0);
     assert!(

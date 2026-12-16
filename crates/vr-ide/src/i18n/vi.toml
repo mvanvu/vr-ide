@@ -638,7 +638,7 @@ f_keys = "Bảng phím"
 f_command = "Lệnh này"
 
 [window]
-font_missing = "cài đặt: font_family {family} chưa được cài; dùng phông đơn cách của hệ thống ở cỡ {size} pt"
+font_missing = "cài đặt: font_family {family} chưa được cài; dùng phông có sẵn của vr-ide ở cỡ {size} pt"
 font_error = "cài đặt: {error}"
 menu_updated = "đã cập nhật mục menu vr-ide để mở cửa sổ riêng"
 menu_update_failed = "không cập nhật được mục menu vr-ide: {error}"

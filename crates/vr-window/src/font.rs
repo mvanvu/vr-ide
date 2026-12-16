@@ -447,7 +447,7 @@ impl FontSet {
                 let images = shift_into_cell(images, box_width);
                 return fit_height(images, self.metrics.height as i32).into();
             }
-            return images.into();
+            return self.snap_heavy_arms(cluster, style, images).into();
         }
         // The first fallback whose ink fits the cell as it is; failing that the shortest one
         // (Noto Sans Mono stacks Vietnamese capitals far above the configured family's ascent).
@@ -628,6 +628,82 @@ impl FontSet {
             image.top = top;
             image.height = rows.len() as u32;
             image.data = rows.concat();
+        }
+        images
+    }
+
+    /// The arms of a heavy junction or corner (┏ ┳ ┣ ╋ ...) take the pixels of the heavy line
+    /// (━) they join, column by column, so a font that rounds the line and the junction to
+    /// different rows does not leave a step. The vertical stem (┃) keeps its own pixels.
+    fn snap_heavy_arms(
+        &mut self,
+        cluster: &str,
+        style: GlyphStyle,
+        mut images: Vec<GlyphImage>,
+    ) -> Vec<GlyphImage> {
+        let mut chars = cluster.chars();
+        let (Some(c), None) = (chars.next(), chars.next()) else {
+            return images;
+        };
+        if !matches!(
+            c,
+            '\u{250F}'
+                | '\u{2513}'
+                | '\u{2517}'
+                | '\u{251B}'
+                | '\u{2523}'
+                | '\u{252B}'
+                | '\u{2533}'
+                | '\u{253B}'
+                | '\u{254B}'
+        ) {
+            return images;
+        }
+        let family = self.family.clone();
+        let (line, _) = self.shape("\u{2501}", &family, style);
+        let line = self.reach_cell_edges("\u{2501}", line);
+        let (stem, _) = self.shape("\u{2503}", &family, style);
+        let stem_columns: Vec<i32> = stem
+            .iter()
+            .filter(|i| !i.color)
+            .flat_map(|i| {
+                (0..i.width as usize)
+                    .filter(move |&x| {
+                        (0..i.height as usize).any(|y| i.data[y * i.width as usize + x] > 0)
+                    })
+                    .map(move |x| i.left + x as i32)
+            })
+            .collect();
+        let (Some(&stem_left), Some(&stem_right)) =
+            (stem_columns.iter().min(), stem_columns.iter().max())
+        else {
+            return images;
+        };
+        let line_alpha = |x: i32, y: i32| -> u8 {
+            line.iter()
+                .filter(|i| !i.color)
+                .find_map(|i| {
+                    let (cx, cy) = (x - i.left, y - i.top);
+                    ((0..i.width as i32).contains(&cx) && (0..i.height as i32).contains(&cy))
+                        .then(|| i.data[cy as usize * i.width as usize + cx as usize])
+                })
+                .unwrap_or(0)
+        };
+        for image in images.iter_mut().filter(|i| !i.color && i.width > 0) {
+            let width = image.width as usize;
+            for cx in 0..width {
+                let x = image.left + cx as i32;
+                if (stem_left..=stem_right).contains(&x) {
+                    continue;
+                }
+                let inked = (0..image.height as usize).any(|y| image.data[y * width + cx] > 0);
+                if !inked {
+                    continue;
+                }
+                for y in 0..image.height as usize {
+                    image.data[y * width + cx] = line_alpha(x, image.top + y as i32);
+                }
+            }
         }
         images
     }
@@ -1148,6 +1224,46 @@ mod tests {
         }
     }
 
+    /// A system family (not the bundled one) keeps every Vietnamese letter inside its cell
+    /// vertically at tight line heights; skipped when only the bundled fonts are installed.
+    #[test]
+    fn a_system_family_keeps_vietnamese_letters_inside_the_cell() {
+        let mut set = set();
+        let Some(other) = set
+            .system
+            .db()
+            .faces()
+            .filter(|f| f.monospaced)
+            .flat_map(|f| f.families.iter().map(|(n, _)| n.clone()))
+            .find(|n| n != "JetBrains Mono" && n != crate::icons::FAMILY)
+        else {
+            return;
+        };
+        let mut cut = Vec::new();
+        for size_pt in [9.0, 12.0, 20.0] {
+            for line_height in [1.0, 1.2] {
+                let config = FontConfig {
+                    family: Some(other.clone()),
+                    size_pt,
+                    line_height,
+                    scale: 1.0,
+                };
+                set.set_config(&config).unwrap();
+                let h = set.metrics().height as i32;
+                for c in VIETNAMESE.chars() {
+                    if let Some((_, t, _, b)) = ink(&mut set, &c.to_string(), GlyphStyle::default())
+                        && (t < 0 || b > h)
+                    {
+                        cut.push(format!(
+                            "{other} {size_pt}pt x{line_height} {c}: {t}..{b} in {h}"
+                        ));
+                    }
+                }
+            }
+        }
+        assert!(cut.is_empty(), "{} cut:\n{}", cut.len(), cut.join("\n"));
+    }
+
     /// A configured family still wins over the bundled one, and the icon font keeps drawing.
     #[test]
     fn a_configured_family_wins_over_the_bundled_one() {
@@ -1369,6 +1485,15 @@ mod tests {
                     ("─", "┐", 0),
                     ("═", "╠", w - 1),
                     ("═", "╣", 0),
+                    ("━", "┣", w - 1),
+                    ("━", "╋", w - 1),
+                    ("━", "┏", w - 1),
+                    ("━", "┗", w - 1),
+                    ("━", "┳", w - 1),
+                    ("━", "┻", w - 1),
+                    ("━", "┫", 0),
+                    ("━", "┓", 0),
+                    ("━", "┛", 0),
                 ] {
                     let a = ink_rows(&mut set, line, x, x + 1);
                     let b = ink_rows(&mut set, junction, x, x + 1);

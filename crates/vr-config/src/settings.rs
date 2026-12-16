@@ -82,7 +82,7 @@ pub struct Settings {
     /// The most recently installed vr-ide runs: the start, IDE: Reload and a notice follow a
     /// newer package or source install (D-WS2-25).
     pub prefer_newest_install: bool,
-    /// Font family of the window frontend; empty = the system monospace font. One line, at most
+    /// Font family of the window frontend; empty = the built-in JetBrains Mono. One line, at most
     /// 100 characters.
     pub font_family: String,
     /// Font size in points, 6..=72.

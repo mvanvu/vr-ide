@@ -636,7 +636,7 @@ mod tests {
             for i in 0..8 {
                 assert_ne!(p.colors[i], p.colors[i + 8], "ANSI {i} and its bright one");
             }
-            for (i, c) in p.colors.iter().enumerate() {
+            for (i, c) in p.colors.iter().enumerate().skip(1) {
                 assert!(ratio(*c, p.bg) >= 4.5, "ANSI {i} {c:?} on {:?}", p.bg);
             }
             // True colour keeps all 16 apart; the 256-colour cube may merge a bright tone
@@ -672,6 +672,34 @@ mod tests {
             assert_eq!(p.bold_colour(i), p.colors[usize::from(i) + 8]);
         }
         assert_eq!(p.bold_colour(9), p.colors[9]);
+    }
+
+    /// Colour 0 keeps its black (exempt from the 4.5:1 floor, as in VS Code) and is clearly darker
+    /// than bright black; the other colours keep their hue and stay about as saturated as the
+    /// values they are lifted from, so a lifted red stays red and not salmon.
+    #[test]
+    fn lifted_ansi_colours_stay_saturated_and_black_stays_apart() {
+        {
+            let t = Theme::with_depth(ColorDepth::TrueColor);
+            let p = t.ansi_palette().unwrap();
+            assert_eq!(rgb(p.colors[0]), (0, 0, 0));
+            assert!(
+                contrast(rgb(p.colors[8]), rgb(p.colors[0])) >= 3.0,
+                "black and bright black: {:?} {:?}",
+                p.colors[0],
+                p.colors[8]
+            );
+            for i in (1..7).chain(9..15) {
+                let want = super::palette::ANSI[i];
+                let (h0, s0, _) = super::ansi::to_hsl(want);
+                let c = rgb(p.colors[i]);
+                let (h, s, _) = super::ansi::to_hsl(
+                    u32::from(c.0) << 16 | u32::from(c.1) << 8 | u32::from(c.2),
+                );
+                assert!((h - h0).abs() < 0.02, "ANSI {i} hue {h0:.3} -> {h:.3}");
+                assert!(s >= s0 * 0.85, "ANSI {i} saturation {s0:.2} -> {s:.2}");
+            }
+        }
     }
 
     /// READ, EDIT and TERM are told apart from each other and from the bar.

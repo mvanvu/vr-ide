@@ -642,7 +642,7 @@ f_keys = "The key table"
 f_command = "This command"
 
 [window]
-font_missing = "settings: font_family {family} is not installed; using the system monospace font at {size} pt"
+font_missing = "settings: font_family {family} is not installed; using the built-in font at {size} pt"
 font_error = "settings: {error}"
 menu_updated = "updated the vr-ide menu entry to open its own window"
 menu_update_failed = "could not update the vr-ide menu entry: {error}"

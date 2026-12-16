@@ -39,8 +39,8 @@ git_inline_blame = false
 # itself.
 prefer_newest_install = true
 
-# Font of the window frontend (ignored by the terminal one). An empty family is the system
-# monospace font; a family that is not installed falls back to it with a warning. Size is in
+# Font of the window frontend (ignored by the terminal one). An empty family is the built-in JetBrains
+# Mono; a family that is not installed falls back to it with a warning. Size is in
 # points (6..=72), line_height a multiple of the font size (1.0..=2.0). An invalid value is
 # reported and its default stays.
 font_family = ""

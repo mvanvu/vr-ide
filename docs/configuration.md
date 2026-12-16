@@ -42,12 +42,12 @@ Used by the window only.
 
 ```toml
 # ~/.config/vr-ide/settings.toml
-font_family = "JetBrains Mono"
+font_family = "Fira Code"
 font_size = 12.0
 line_height = 1.3
 ```
 
-A missing font gives a warning and the system font. An out-of-range value is reported and the default stays.
+A font that is not installed gives a warning and the built-in font is used. An out-of-range value is reported and the default stays.
 
 ## Syntax highlighting
 
