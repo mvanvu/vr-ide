@@ -618,8 +618,10 @@ fn submodule_local_filter_never_runs() {
         &["config", "filter.y.clean", script.to_str().unwrap()],
     );
     let dirty = || {
-        f.write("sub/f.txt", "one\nchanged\n");
-        // Stale stat info forces git to look at the content.
+        // Same size as the committed `one\n`, with an mtime the index entry does not hold: a
+        // refresh cannot tell from stat info alone that the file changed, so any refresh of the
+        // submodule index has to hash it, through the clean filter.
+        f.write("sub/f.txt", "two\n");
         let old = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
         std::fs::File::options()
             .write(true)
@@ -629,18 +631,18 @@ fn submodule_local_filter_never_runs() {
             .unwrap();
     };
     dirty();
-    // Status inside the submodule itself always rehashes the file with stale stat info; the
-    // superproject's status only sometimes descends into it, which made this control flaky.
+    // Hashing the file in the submodule always runs its clean filter, writes no object and
+    // leaves the index as it is, so the reads below start from the same state.
     let _ = Command::new("git")
         .current_dir(f.path("sub"))
         .env_clear()
         .envs(f.env())
-        .args(["status"])
+        .args(["hash-object", "--path=f.txt", "f.txt"])
         .output()
         .unwrap();
     assert!(
         marker.exists(),
-        "control: plain git status runs the submodule's filter"
+        "control: plain git hash-object runs the submodule's filter"
     );
     std::fs::remove_file(&marker).unwrap();
     let r = f.repo();
