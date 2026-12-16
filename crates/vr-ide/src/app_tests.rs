@@ -466,21 +466,23 @@ fn title_shows_project_root() {
 fn legacy_terminal_notice_lists_only_unreachable_user_keys() {
     let dir = tempfile::tempdir().unwrap();
     // The window is the key reference (USER-5): a legacy terminal cannot send the default
-    // ctrl+shift+f, ctrl+shift+r, and ctrl+shift+s, and the notice points at the palette
-    // (D24, D44).
+    // ctrl+shift+f, ctrl+shift+r, ctrl+shift+s, ctrl+shift+g and ctrl+shift+a, and the notice
+    // points at the palette (D24, D44).
     let (mut app, _) = test_app(dir.path());
     app.report_startup(Vec::new(), false);
     assert_eq!(app.notices.len(), 1, "{:?}", notices(&app));
     assert!(notices(&app)[0].contains("(f1)"), "{:?}", notices(&app));
     let detail = app.notices[0].detail.clone().unwrap_or_default();
-    for k in ["ctrl+shift+f", "ctrl+shift+r", "ctrl+shift+s"] {
+    for k in [
+        "ctrl+shift+f",
+        "ctrl+shift+r",
+        "ctrl+shift+s",
+        "ctrl+shift+g",
+        "ctrl+shift+a",
+    ] {
         assert!(detail.contains(k), "{k}: {detail}");
     }
-    assert_eq!(
-        detail.matches(", ").count(),
-        2,
-        "only those three: {detail}"
-    );
+    assert_eq!(detail.matches(", ").count(), 4, "only those five: {detail}");
     // A user key that needs the kitty protocol is listed, with the palette as the way out.
     let app = legacy_notice_app(dir.path());
     let all = format!(
@@ -686,10 +688,11 @@ fn default_keymap_obeys_user_5() {
         "ctrl+alt+tab",
         "ctrl+alt+escape",
     ];
-    const WINDOW_ONLY: [&str; 4] = [
+    const WINDOW_ONLY: [&str; 5] = [
         "ctrl+shift+f",
         "ctrl+shift+r",
         "ctrl+shift+s",
+        "ctrl+shift+g",
         "ctrl+shift+a",
     ];
     let check_first = |k: &KeyChord, what: &str| {
@@ -743,6 +746,7 @@ pub(crate) const KEYSET_V2: &[(&str, &str, &str)] = &[
     ("global", "ctrl+shift+f", "search.workspace_folder"),
     ("global", "ctrl+shift+s", "file.save_as"),
     ("global", "ctrl+shift+r", "search.replace_workspace_folder"),
+    ("global", "ctrl+shift+g", "changes.review"),
     ("global", "ctrl+s", "file.save"),
     ("global", "ctrl+o", "file.open"),
     ("global", "ctrl+p", "file.goto"),
@@ -807,10 +811,11 @@ pub(crate) fn legacy_event(k: &str) -> (Vec<u8>, Option<KeyEvent>) {
     let byte = match k {
         "ctrl+`" | "ctrl+space" => Some(0x00),
         "ctrl+/" => Some(0x1f),
-        // Shift is lost: the bytes of ctrl+f / ctrl+s / ctrl+r.
+        // Shift is lost: the bytes of ctrl+f / ctrl+s / ctrl+r / ctrl+g.
         "ctrl+shift+f" => Some(0x06),
         "ctrl+shift+s" => Some(0x13),
         "ctrl+shift+r" => Some(0x12),
+        "ctrl+shift+g" => Some(0x07),
         "escape" => Some(0x1b),
         "backspace" => Some(0x7f),
         "tab" => Some(0x09),

@@ -15,8 +15,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime};
 
-use ropey::Rope;
-
 use crate::place::LocalPath;
 use crate::safe_replace;
 use crate::text::Buffer;
@@ -235,6 +233,16 @@ pub(crate) fn snapshot_matches(snap: &Snapshot, path: &Path, cur: DiskStamp) -> 
         return Ok(true);
     }
     Ok(hash_file(path)? == snap.hash)
+}
+
+/// `mode` with git's executable bit as `exec` says: on, execute is allowed wherever read is
+/// (as git itself gives it to a file it writes); off, no execute bit is left.
+fn with_exec(mode: u32, exec: bool) -> u32 {
+    if exec {
+        mode | ((mode & 0o444) >> 2)
+    } else {
+        mode & !0o111
+    }
 }
 
 /// setuid/setgid must not survive on a file that now belongs to someone else (the saver).
@@ -754,9 +762,13 @@ impl Document {
 
     fn write_to(&mut self, path: &Path, expect: Option<Expected>) -> Result<Saved, DocError> {
         let target = resolve_links(path).map_err(|e| io_error(e, path))?;
-        let bom = self.encoding == Encoding::Utf8Bom;
-        let written = write_atomic(&target, bom, self.buffer.text(), expect)
-            .map_err(|e| io_error(e, path))?;
+        let bom: &[u8] = if self.encoding == Encoding::Utf8Bom {
+            UTF8_BOM
+        } else {
+            &[]
+        };
+        let chunks = std::iter::once(bom).chain(self.buffer.text().chunks().map(str::as_bytes));
+        let written = write_atomic(&target, chunks, expect, None).map_err(|e| io_error(e, path))?;
         // A refused Save As to another file says nothing about the document's own file.
         let own = self.path.as_deref() == Some(path);
         let (snapshot, saved) = match written {
@@ -1074,6 +1086,113 @@ impl DiskVersion {
     }
 }
 
+/// Writes exactly `bytes` to `p` (links followed) only while it still is the version `seen`
+/// ([`DiskVersion::of_local`]; an absent file is created and never replaces one made
+/// meanwhile). Same commit as a document save: temp file, fsync, then a swap that never
+/// replaces another writer's version; `Err(ChangedOnDisk)` leaves the file as it is.
+/// `exec` sets git's executable bit: execute wherever read is allowed, or none at all.
+pub fn write_bytes_if_seen(
+    p: &LocalPath,
+    bytes: &[u8],
+    seen: &DiskVersion,
+    exec: bool,
+) -> Result<(), DocError> {
+    write_bytes_if_seen_path(p.as_path(), bytes, seen, exec)
+}
+
+pub(crate) fn write_bytes_if_seen_path(
+    path: &Path,
+    bytes: &[u8],
+    seen: &DiskVersion,
+    exec: bool,
+) -> Result<(), DocError> {
+    // Refuse before the temp file is written; the commit checks again.
+    if !still_fresh(path, &seen.0).map_err(|e| io_error(e, path))? {
+        return Err(DocError::ChangedOnDisk);
+    }
+    let target = resolve_links(path).map_err(|e| io_error(e, path))?;
+    match write_atomic(&target, [bytes], Some(seen.0), Some(exec)).map_err(|e| io_error(e, path))? {
+        Written::Done { .. } => Ok(()),
+        Written::ChangedOnDisk => Err(DocError::ChangedOnDisk),
+        Written::Kept(e) => Err(DocError::Io(e)),
+    }
+}
+
+/// [`write_bytes_if_seen`] into the folder `dir` holds open, under the plain file name
+/// `name`, no link followed. The temp file, the swap and any conflict copy all land in that
+/// folder even when a folder on `dir_path` (the path it was opened by, used for messages) is
+/// replaced by a link meanwhile; a link at `name` is replaced, never written through, or the
+/// write is refused.
+pub fn write_bytes_if_seen_in(
+    dir: &File,
+    dir_path: &Path,
+    name: &std::ffi::OsStr,
+    bytes: &[u8],
+    seen: &DiskVersion,
+    exec: bool,
+) -> Result<(), DocError> {
+    let shown = dir_path.join(name);
+    let mut parts = Path::new(name).components();
+    if !matches!(
+        (parts.next(), parts.next()),
+        (Some(std::path::Component::Normal(_)), None)
+    ) {
+        return Err(DocError::Io(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "not a plain file name",
+        )));
+    }
+    let held = held_dir(dir, dir_path).map_err(|e| io_error(e, &shown))?;
+    let target = held.join(name);
+    if fs::symlink_metadata(&target).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err(DocError::ChangedOnDisk);
+    }
+    if !still_fresh(&target, &seen.0).map_err(|e| io_error(e, &shown))? {
+        return Err(DocError::ChangedOnDisk);
+    }
+    match write_atomic(&target, [bytes], Some(seen.0), Some(exec))
+        .map_err(|e| io_error(e, &shown))?
+    {
+        Written::Done { .. } => Ok(()),
+        Written::ChangedOnDisk => Err(DocError::ChangedOnDisk),
+        Written::Kept(e) => {
+            // The conflict copy is named by the folder's own path, not the held one.
+            let text = e
+                .to_string()
+                .replace(&*held.to_string_lossy(), &dir_path.to_string_lossy());
+            Err(DocError::Io(io::Error::new(e.kind(), text)))
+        }
+    }
+}
+
+/// A path that reaches the folder `dir` holds open whatever is done to the names above it:
+/// its `/proc/self/fd` entry where the system has one. Elsewhere `dir_path`, while it still
+/// names that folder; the folder must not be moved between this check and the write there.
+fn held_dir(dir: &File, dir_path: &Path) -> io::Result<PathBuf> {
+    let own = dir.metadata()?;
+    if !own.is_dir() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a folder"));
+    }
+    let same = |p: &Path| {
+        fs::metadata(p).is_ok_and(|m| m.is_dir() && m.dev() == own.dev() && m.ino() == own.ino())
+    };
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        use std::os::fd::AsRawFd;
+        let p = PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()));
+        if same(&p) {
+            return Ok(p);
+        }
+    }
+    if same(dir_path) {
+        return Ok(dir_path.to_path_buf());
+    }
+    Err(io::Error::new(
+        io::ErrorKind::NotFound,
+        "the folder is no longer at its path",
+    ))
+}
+
 /// What the caller's changed-on-disk check saw: the target's stamp (`None`: absent) and the
 /// hash of the content it holds.
 #[derive(Debug, Clone, Copy)]
@@ -1136,11 +1255,11 @@ enum Written {
 /// if unchanged (`safe_replace`) → fsync dir. The target's data is never written, so a crash leaves either the old
 /// or the new file. `expect`: the target's stamp (or absence) seen by the caller's
 /// changed-on-disk check; `None` skips the re-check (overwrite chosen by the user).
-fn write_atomic(
+fn write_atomic<'a>(
     target: &Path,
-    bom: bool,
-    text: &Rope,
+    content: impl IntoIterator<Item = &'a [u8]>,
     expect: Option<Expected>,
+    exec: Option<bool>,
 ) -> io::Result<Written> {
     let dir = match target.parent() {
         Some(d) if !d.as_os_str().is_empty() => d.to_path_buf(),
@@ -1165,21 +1284,17 @@ fn write_atomic(
         OpenOptions::new().write(true).open(target)?;
     }
     let other_hard_links = existing.as_ref().map_or(0, |m| m.nlink().saturating_sub(1));
-    let mode = existing.as_ref().map_or(0o666, |m| m.mode() & 0o7777);
+    let fresh = if exec == Some(true) { 0o777 } else { 0o666 };
+    let mode = existing.as_ref().map_or(fresh, |m| m.mode() & 0o7777);
     let (tmp, file) = create_temp(&dir, mode)?;
     let mut guard = TempGuard(Some(tmp.clone()));
 
     let mut hasher = DefaultHasher::new();
     let mut written_len = 0u64;
     let mut w = BufWriter::with_capacity(64 * 1024, &file);
-    if bom {
-        w.write_all(UTF8_BOM)?;
-        hasher.write(UTF8_BOM);
-        written_len += UTF8_BOM.len() as u64;
-    }
-    for chunk in text.chunks() {
-        w.write_all(chunk.as_bytes())?;
-        hasher.write(chunk.as_bytes());
+    for chunk in content {
+        w.write_all(chunk)?;
+        hasher.write(chunk);
         written_len += chunk.len() as u64;
     }
     w.flush()?;
@@ -1199,6 +1314,7 @@ fn write_atomic(
         }
         // After chown (which clears setuid/setgid) and regardless of the umask.
         let mode = restored_mode(m.mode() & 0o7777, owner_restored);
+        let mode = exec.map_or(mode, |x| with_exec(mode, x));
         file.set_permissions(fs::Permissions::from_mode(mode))?;
     }
     file.sync_all()?;
@@ -1389,6 +1505,135 @@ mod tests {
         late.push(0);
         fs::write(&p, &late).unwrap();
         assert!(Document::open_path(&p, 1 << 20).is_ok());
+    }
+
+    #[test]
+    fn write_bytes_if_seen_writes_exact_bytes_over_the_seen_version() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("a.bin");
+        fs::write(&p, b"mine\n").unwrap();
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o750)).unwrap();
+        let seen = DiskVersion::of_path(&p).unwrap();
+        let head = b"\xef\xbb\xbfhead\r\n\x00\xff".to_vec();
+        write_bytes_if_seen_path(&p, &head, &seen, true).unwrap();
+        assert_eq!(fs::read(&p).unwrap(), head);
+        assert_eq!(fs::metadata(&p).unwrap().mode() & 0o777, 0o750);
+        // No temp file left behind.
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn write_bytes_if_seen_gives_and_takes_the_exec_bit() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("run.sh");
+        fs::write(&p, b"echo\n").unwrap();
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o644)).unwrap();
+        let seen = DiskVersion::of_path(&p).unwrap();
+        write_bytes_if_seen_path(&p, b"echo\n", &seen, true).unwrap();
+        assert_eq!(fs::metadata(&p).unwrap().mode() & 0o777, 0o755);
+        let seen = DiskVersion::of_path(&p).unwrap();
+        write_bytes_if_seen_path(&p, b"echo\n", &seen, false).unwrap();
+        assert_eq!(fs::metadata(&p).unwrap().mode() & 0o777, 0o644);
+        // A file made new is executable for whoever may read it.
+        let q = dir.path().join("new.sh");
+        let seen = DiskVersion::of_path(&q).unwrap();
+        write_bytes_if_seen_path(&q, b"echo\n", &seen, true).unwrap();
+        assert_ne!(fs::metadata(&q).unwrap().mode() & 0o100, 0);
+    }
+
+    #[test]
+    fn write_bytes_if_seen_refuses_a_version_written_after_it_was_seen() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("a.txt");
+        fs::write(&p, b"mine\n").unwrap();
+        let seen = DiskVersion::of_path(&p).unwrap();
+        fs::write(&p, b"theirs, longer\n").unwrap();
+        assert!(matches!(
+            write_bytes_if_seen_path(&p, b"head\n", &seen, false),
+            Err(DocError::ChangedOnDisk)
+        ));
+        assert_eq!(fs::read(&p).unwrap(), b"theirs, longer\n");
+        // A write after the last check, while the swap is prepared, survives too.
+        let seen = DiskVersion::of_path(&p).unwrap();
+        let at = p.clone();
+        hook::set(hook::Stage::BeforeSwap, move || {
+            fs::write(&at, b"raced\n").unwrap()
+        });
+        let result = write_bytes_if_seen_path(&p, b"head\n", &seen, false);
+        hook::fire(hook::Stage::BeforeSwap);
+        assert!(result.is_err(), "{result:?}");
+        assert_eq!(fs::read(&p).unwrap(), b"raced\n");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn write_bytes_if_seen_of_an_absent_file_creates_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("gone.txt");
+        let seen = DiskVersion::of_path(&p).unwrap();
+        write_bytes_if_seen_path(&p, b"head\n", &seen, false).unwrap();
+        assert_eq!(fs::read(&p).unwrap(), b"head\n");
+        // The same absent version again: a file is there now, so nothing is replaced.
+        assert!(matches!(
+            write_bytes_if_seen_path(&p, b"other\n", &seen, false),
+            Err(DocError::ChangedOnDisk)
+        ));
+        assert_eq!(fs::read(&p).unwrap(), b"head\n");
+    }
+
+    #[test]
+    fn write_bytes_if_seen_in_stays_in_the_held_folder_when_its_path_becomes_a_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("sub");
+        fs::create_dir(&sub).unwrap();
+        fs::write(sub.join("a.txt"), b"mine\n").unwrap();
+        let outside = dir.path().join("outside");
+        fs::create_dir(&outside).unwrap();
+        let seen_a = DiskVersion::of_path(&sub.join("a.txt")).unwrap();
+        let seen_new = DiskVersion::of_path(&sub.join("new.txt")).unwrap();
+        let held = File::open(&sub).unwrap();
+        // The folder is swapped for a link to another folder after it was opened.
+        let moved = dir.path().join("moved");
+        fs::rename(&sub, &moved).unwrap();
+        symlink(&outside, &sub).unwrap();
+        write_bytes_if_seen_in(&held, &sub, "a.txt".as_ref(), b"head\n", &seen_a, false).unwrap();
+        write_bytes_if_seen_in(&held, &sub, "new.txt".as_ref(), b"new\n", &seen_new, false)
+            .unwrap();
+        assert_eq!(fs::read(moved.join("a.txt")).unwrap(), b"head\n");
+        assert_eq!(fs::read(moved.join("new.txt")).unwrap(), b"new\n");
+        assert!(
+            dir_names(&outside).is_empty(),
+            "nothing written through the link"
+        );
+        assert_eq!(dir_names(&moved), ["a.txt", "new.txt"], "no temp file left");
+    }
+
+    #[test]
+    fn write_bytes_if_seen_in_never_writes_through_a_link_at_the_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let p = dir.path().join("gone.txt");
+        let seen = DiskVersion::of_path(&p).unwrap();
+        // A dangling link is put at the absent name after its version was taken.
+        symlink(outside.path().join("made.txt"), &p).unwrap();
+        let held = File::open(dir.path()).unwrap();
+        let r = write_bytes_if_seen_in(
+            &held,
+            dir.path(),
+            "gone.txt".as_ref(),
+            b"head\n",
+            &seen,
+            false,
+        );
+        assert!(matches!(r, Err(DocError::ChangedOnDisk)), "{r:?}");
+        assert!(!outside.path().join("made.txt").exists());
+        assert!(fs::symlink_metadata(&p).unwrap().file_type().is_symlink());
+        // Only a plain name is taken.
+        let r = write_bytes_if_seen_in(&held, dir.path(), "../x".as_ref(), b"head\n", &seen, false);
+        assert!(matches!(&r, Err(DocError::Io(e)) if e.kind() == io::ErrorKind::InvalidInput));
+        assert_eq!(dir_names(dir.path()), ["gone.txt"]);
     }
 
     #[test]

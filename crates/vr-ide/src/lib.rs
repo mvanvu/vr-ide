@@ -5,6 +5,7 @@
 
 pub mod app;
 mod app_workspace;
+pub mod changes;
 pub mod cli;
 pub mod clipboard;
 pub mod commands;
@@ -42,6 +43,8 @@ pub mod workspace;
 mod app_tests;
 #[cfg(test)]
 mod blame_column_tests;
+#[cfg(test)]
+mod changes_tests;
 #[cfg(test)]
 mod completion_tests;
 #[cfg(test)]

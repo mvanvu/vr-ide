@@ -36,6 +36,7 @@ const GROUPS: &[&[CommandSpec]] = &[
     super::find::COMMANDS,
     super::search::COMMANDS,
     super::terminal::COMMANDS,
+    super::changes::COMMANDS,
     PENDING,
 ];
 

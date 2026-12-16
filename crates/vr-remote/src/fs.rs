@@ -833,6 +833,11 @@ impl RemoteFs {
 
     /// Reads `p` whole: its bytes and token. `allow` sets `allow_outside` on the request.
     fn read(&self, p: &Path, allow: bool) -> Result<(Vec<u8>, Token), DocError> {
+        self.read_max(p, allow, MAX_FILE)
+    }
+
+    /// [`Self::read`] of a file of at most `max` bytes; a larger one fails with `FileTooLarge`.
+    fn read_max(&self, p: &Path, allow: bool, max: u64) -> Result<(Vec<u8>, Token), DocError> {
         let live = self.sh.live();
         let (root, rel) = self.sh.locate(&live, p).map_err(|u| u.doc(p))?;
         let mut st = live
@@ -840,10 +845,10 @@ impl RemoteFs {
                 root,
                 rel,
                 allow_outside: allow,
-                max: MAX_FILE,
+                max,
             })
             .map_err(|e| doc_err(e, p))?;
-        st.set_deadline(Instant::now() + self.sh.deadline(MAX_FILE));
+        st.set_deadline(Instant::now() + self.sh.deadline(max));
         let mut bytes = Vec::new();
         loop {
             match st.recv().map_err(|e| doc_err(e, p))? {
@@ -1184,6 +1189,11 @@ impl WorkspaceFs for RemoteFs {
 
     fn seen(&self, path: &Path) -> Result<Seen, DocError> {
         Ok(seen_of(self.hash(path)?.as_ref()))
+    }
+
+    fn read_bytes(&self, path: &Path, max: u64) -> Result<(Vec<u8>, Seen), DocError> {
+        let (bytes, token) = self.read_max(path, false, max.min(MAX_FILE))?;
+        Ok((bytes, seen_of(Some(&token))))
     }
 
     fn reload_doc(&self, doc: &mut Document) -> Result<(), DocError> {

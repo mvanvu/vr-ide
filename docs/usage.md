@@ -50,6 +50,18 @@ With no file open you see your project, the keys to start with, your recent work
   **Remove Folder from Workspace** takes that folder out (nothing on disk changes; the last folder
   stays).
 
+### SSH hosts and tips
+
+The welcome screen lists your saved SSH hosts under the recent workspaces, one per line. A connected host is marked `●`.
+
+- Click a host line to connect to it.
+- Click `Connect SSH…` (next to `+ Add workspace`, with no folder open) to add a connection.
+- One tip line shows a key from your keymap; it changes on each start.
+
+### Moving with the keyboard
+
+With no file open, `up` and `down` move through the workspace and host lines and `enter` opens the selected one. A list longer than the screen scrolls as you move.
+
 ### Recent workspaces
 
 The welcome screen lists your recent workspaces, one per line. The open one is marked `●`.
@@ -151,6 +163,13 @@ vr-ide installs one small helper in `~/.vr-ide-server` on the server. Remove it 
 ## Git
 
 The gutter marks changed lines and the status bar shows the branch with `↑n ↓n`. `git_inline_blame = true` shows blame on the cursor line. `shift+f2` shows or hides a blame column. vr-ide only reads the repository; use a terminal to stage, commit, push or pull.
+
+- `ctrl+shift+g` lists the changed files of every open folder in the side column. Press it again to go back.
+- `enter` or a click on a file opens its diff in a tab: added lines green, removed lines red.
+- `k` keeps a change: the file leaves the list until it changes again.
+- `r` puts the file back to the last commit after you confirm. A file not in the last commit goes to the trash.
+- Before a revert, your current text is saved as a recovery copy. The notice names it.
+- Revert never touches the staging area: a staged change stays staged.
 
 ## Clipboard
 

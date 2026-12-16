@@ -1,0 +1,16 @@
+---
+source: crates/vr-ide/src/ui/tests/welcome_tests.rs
+expression: t.backend()
+---
+"                                        "
+"                                        "
+" vr-ide v0.0.0-test                     "
+" Chưa mở thư mục                        "
+"  + Không gian làm việc                 "
+"  Kết nối SSH…                          "
+"                                        "
+" BẮT ĐẦU                                "
+" ctrl+p  Đi tới tệp                     "
+" f1      Bảng lệnh                      "
+"                                        "
+" Chưa mở thư mục                        "
