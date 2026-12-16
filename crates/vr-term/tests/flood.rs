@@ -14,16 +14,6 @@ use common::*;
 
 const BYTES: u64 = 100 * 1024 * 1024;
 
-fn rss_kb(field: &str) -> u64 {
-    let status = std::fs::read_to_string("/proc/self/status").unwrap();
-    status
-        .lines()
-        .find(|l| l.starts_with(field))
-        .and_then(|l| l.split_whitespace().nth(1))
-        .and_then(|v| v.parse().ok())
-        .unwrap()
-}
-
 struct Stats {
     p99: Duration,
     max: Duration,

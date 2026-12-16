@@ -3,7 +3,9 @@
 //! Threads per terminal (they end when the PTY is hung up, and at the latest when `Drop` fires
 //! the wake eventfd, even if a process outside the child's group still holds the slave):
 //! - reader: reads its own non-blocking copy of the PTY master, feeds the emulator in small
-//!   locked slices, raises `Notify`;
+//!   locked slices, raises `Notify`; it runs below the UI thread's CPU priority and reads no
+//!   faster than it parses, so a flood waits in the kernel's PTY buffer (the program blocks)
+//!   rather than in memory;
 //! - writer: writes queued input (keys, pastes, emulator replies; at most
 //!   [`MAX_PENDING_INPUT`] bytes queued) so neither the UI nor the reader ever blocks on a
 //!   program that does not read its input;
@@ -43,6 +45,9 @@ const JOIN_WAIT: Duration = Duration::from_millis(200);
 const READ_BUF: usize = 64 * 1024;
 /// Bytes parsed per emulator lock, so a snapshot never waits long behind a flood of output.
 const PARSE_SLICE: usize = 4 * 1024;
+/// Nice steps a reader runs below the thread that started the terminal, so floods in many
+/// terminals never compete with the UI thread for the CPU as equals.
+const READER_NICE: i32 = 10;
 /// Input queued for a program that is not reading it; more is refused rather than buffered.
 pub const MAX_PENDING_INPUT: usize = 1024 * 1024;
 
@@ -567,7 +572,7 @@ impl Terminal {
         let mut size = lock(&self.size);
         let exited = self.status() != TermStatus::Running;
         // Emulator first, so what the program redraws after SIGWINCH lands on the new grid.
-        let mut term = lock(&self.shared.term);
+        let mut term = self.term();
         if term.columns() != usize::from(cols) {
             self.keep_left_across_width(&term, exited);
         }
@@ -1033,7 +1038,17 @@ impl Feed<'_> {
     }
 }
 
+/// Lowers the calling thread's CPU priority by [`READER_NICE`] steps (capped at the lowest).
+/// On Linux `setpriority(PRIO_PROCESS, 0)` acts on the calling thread alone.
+fn lower_own_priority() {
+    use rustix::process::{getpriority_process, setpriority_process};
+    if let Ok(nice) = getpriority_process(None) {
+        let _ = setpriority_process(None, (nice + READER_NICE).min(19));
+    }
+}
+
 fn read_loop(reader: &OwnedFd, wake: &OwnedFd, shared: &Shared, root: Root) {
+    lower_own_priority();
     let mut feed = Feed {
         shared,
         parser: Processor::new(),
