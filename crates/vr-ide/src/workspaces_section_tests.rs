@@ -316,3 +316,33 @@ fn rows_under_the_workspaces_header_keep_their_git_marks() {
     assert_eq!(buf[(badge, file_y)].symbol(), "M");
     assert_eq!(buf[(a.x + 4, file_y)].fg, theme.warning.fg.unwrap());
 }
+
+/// With a folder open and no row to keep, the cursor goes to the folder's root, never to a
+/// section row.
+#[test]
+fn the_cursor_falls_back_to_the_folder_root_not_a_section_row() {
+    let (_d, root, mut app) = window();
+    show_sections(&mut app);
+    app.explorer.rows.clear();
+    app.explorer.cursor = 0;
+    app.explorer.rebuild();
+    let row = app.explorer.current().unwrap();
+    assert!(row.ssh.is_none(), "cursor on a section row");
+    assert_eq!(app.explorer.cursor, row_at_path(&app, &root));
+}
+
+/// Focusing the explorer of a folder window that drew its sections first puts the cursor on
+/// the folder's root.
+#[test]
+fn focusing_the_explorer_starts_on_the_folder_root() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap().join("shop");
+    fs::create_dir_all(&root).unwrap();
+    let (mut app, _) = test_app(&root);
+    show_sections(&mut app);
+    app.explorer.visible = true;
+    explorer::ensure_loaded(&mut app);
+    let row = app.explorer.current().unwrap();
+    assert!(row.ssh.is_none(), "cursor on a section row");
+    assert_eq!(app.explorer.cursor, row_at_path(&app, &root));
+}

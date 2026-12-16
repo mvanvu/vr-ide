@@ -959,13 +959,15 @@ impl Explorer {
         self.push_ssh_rows(&mut rows);
         let old = self.cursor;
         self.rows = rows;
-        self.cursor = keep
-            .and_then(|(place, header, p)| {
-                self.rows
-                    .iter()
-                    .position(|r| r.place == place && r.header == header && r.path == p)
-            })
-            .unwrap_or(old.min(self.rows.len().saturating_sub(1)));
+        let kept = keep.and_then(|(place, header, p)| {
+            self.rows
+                .iter()
+                .position(|r| r.place == place && r.header == header && r.path == p)
+        });
+        self.cursor = kept.unwrap_or(old.min(self.rows.len().saturating_sub(1)));
+        if kept.is_none() {
+            self.leave_section_row();
+        }
         let sel = self.sel_place.unwrap_or(self.place);
         let shown: HashSet<&PathBuf> = self
             .rows
@@ -976,6 +978,17 @@ impl Explorer {
         self.selected.retain(|p| shown.contains(p));
         if self.selected.is_empty() {
             self.sel_place = None;
+        }
+    }
+
+    /// With a folder open, moves a cursor that sits on a section row (header or add row) to
+    /// the first folder row, the root of the open folder.
+    fn leave_section_row(&mut self) {
+        if self.roots.is_empty() || self.rows.get(self.cursor).is_none_or(|r| r.ssh.is_none()) {
+            return;
+        }
+        if let Some(i) = self.rows.iter().position(|r| r.ssh.is_none()) {
+            self.cursor = i;
         }
     }
 
@@ -1522,6 +1535,7 @@ pub fn ensure_loaded(app: &mut App) {
     // The sections read their folders now too.
     sync_places(app);
     app.explorer.rebuild();
+    app.explorer.leave_section_row();
 }
 
 /// Reads a root's own folder and shows it expanded; a folder that cannot be read stays
