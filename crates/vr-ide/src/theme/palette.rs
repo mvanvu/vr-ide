@@ -39,11 +39,12 @@ const READ: u32 = ACCENT;
 const EDIT: u32 = 0xd0d4da;
 const TERM: u32 = 0x9aa1ab;
 
-/// Neutral terminal tones: black, red, green, yellow, blue, magenta, cyan, white, then the
-/// bright eight, a step lighter.
+/// Terminal colours with clear accents (the VS Code Dark+ terminal values): black, red, green,
+/// yellow, blue, magenta, cyan, white, then the bright eight. `ansi::palette` moves only the
+/// ones that read below 4.5:1 on the terminal background.
 pub(super) const ANSI: [u32; 16] = [
-    0x5c6370, 0xd9797a, 0x8dbb8e, 0xd6b26a, 0x6ea6e8, 0xb58fc2, 0x6fb7b9, 0xc3c8d0, //
-    0x7a828f, 0xe8898a, 0xa3d0a4, 0xe6c586, 0x8cbcf0, 0xcaa8d6, 0x8ccacc, 0xeceff3,
+    0x000000, 0xcd3131, 0x0dbc79, 0xe5e510, 0x2472c8, 0xbc3fbc, 0x11a8cd, 0xe5e5e5, //
+    0x666666, 0xf14c4c, 0x23d18b, 0xf5f543, 0x3b8eea, 0xd670d6, 0x29b8db, 0xe5e5e5,
 ];
 
 /// Syntax colours, at most six hues: soft blue keywords, green strings, orange numbers, teal

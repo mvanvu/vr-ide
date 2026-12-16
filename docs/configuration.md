@@ -36,7 +36,7 @@ Used by the window only.
 
 | Setting | Default | Meaning |
 |---|---|---|
-| `font_family` | `""` | Font family name. Empty is the system monospace font |
+| `font_family` | `""` | Font family name. Empty is the built-in JetBrains Mono. A name you set is used instead; letters it lacks come from other installed fonts |
 | `font_size` | `11.0` | Points, 6 to 72 |
 | `line_height` | `1.2` | Multiple of the font size, 1.0 to 2.0 |
 

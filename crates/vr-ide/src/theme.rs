@@ -637,7 +637,7 @@ mod tests {
                 assert_ne!(p.colors[i], p.colors[i + 8], "ANSI {i} and its bright one");
             }
             for (i, c) in p.colors.iter().enumerate() {
-                assert!(ratio(*c, p.bg) >= 3.0, "ANSI {i} {c:?} on {:?}", p.bg);
+                assert!(ratio(*c, p.bg) >= 4.5, "ANSI {i} {c:?} on {:?}", p.bg);
             }
             // True colour keeps all 16 apart; the 256-colour cube may merge a bright tone
             // with its normal one.
@@ -649,6 +649,29 @@ mod tests {
                 p.colors
             );
         }
+    }
+
+    /// Only the colours that fail 4.5:1 on the terminal background differ from the VS Code
+    /// Dark+ terminal values; the others are drawn as given. Bold takes the bright pair.
+    #[test]
+    fn ansi_colours_keep_their_values_unless_they_fail_contrast() {
+        let t = Theme::with_depth(ColorDepth::TrueColor);
+        let p = t.ansi_palette().unwrap();
+        let bg = rgb(p.bg);
+        let mut kept = 0;
+        for (i, want) in super::palette::ANSI.iter().enumerate() {
+            let given = (want >> 16 & 0xff, want >> 8 & 0xff, want & 0xff);
+            let given = (given.0 as u8, given.1 as u8, given.2 as u8);
+            if contrast(given, bg) >= 4.5 && i != 15 {
+                assert_eq!(rgb(p.colors[i]), given, "ANSI {i} is fitted but passes");
+                kept += 1;
+            }
+        }
+        assert!(kept >= 10, "only {kept} colours kept their value");
+        for i in 0..8u8 {
+            assert_eq!(p.bold_colour(i), p.colors[usize::from(i) + 8]);
+        }
+        assert_eq!(p.bold_colour(9), p.colors[9]);
     }
 
     /// READ, EDIT and TERM are told apart from each other and from the bar.

@@ -18,6 +18,12 @@ Comment: Subset of Symbols Nerd Font Mono (https://github.com/ryanoasis/nerd-fon
  embedded in the vr-ide binary for the window's file-type icons; licence text in
  assets/fonts/VrIdeIcons-LICENSE.txt.
 
+Files: assets/fonts/JetBrainsMono-*.ttf
+Copyright: 2020 The JetBrains Mono Project Authors (https://github.com/JetBrains/JetBrainsMono)
+License: OFL-1.1
+Comment: The window's default font, embedded in the vr-ide binary; licence text in
+ assets/fonts/JetBrainsMono-LICENSE.txt.
+
 Files: crates/vr-syntax/vendor/blade/*
 Copyright: 2023 Emran Mashhadi Ramezan
 License: MIT

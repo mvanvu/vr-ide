@@ -24,8 +24,17 @@ impl Theme {
     }
 }
 
+impl AnsiPalette {
+    /// The colour bold text draws in: the bright pair of a base colour (0–7); anything else
+    /// stays as it is.
+    pub fn bold_colour(&self, index: u8) -> Color {
+        let i = usize::from(index);
+        self.colors[if i < 8 { i + 8 } else { i.min(15) }]
+    }
+}
+
 /// Lowest contrast an ANSI colour keeps against the panel background.
-const ANSI_FLOOR: f64 = 3.0;
+const ANSI_FLOOR: f64 = 4.5;
 
 /// `rgb` mixed toward `toward` just far enough that, at `depth`, it reads at `ANSI_FLOOR` on `bg`
 /// and is not `apart_from` (a bright colour must not snap onto its normal one).

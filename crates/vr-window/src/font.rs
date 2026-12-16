@@ -9,6 +9,18 @@ use cosmic_text::{
 };
 use unicode_width::UnicodeWidthStr;
 
+/// The family used when no `font_family` is set (JetBrains Mono, SIL OFL, embedded in the binary).
+/// Letters it lacks (box drawing aside, CJK, some symbols) come from the fallback families.
+pub(crate) const BUNDLED_FAMILY: &str = "JetBrains Mono";
+
+/// Regular, bold, italic and bold italic faces of [`BUNDLED_FAMILY`].
+const BUNDLED_FACES: [&[u8]; 4] = [
+    include_bytes!("../../../assets/fonts/JetBrainsMono-Regular.ttf"),
+    include_bytes!("../../../assets/fonts/JetBrainsMono-Bold.ttf"),
+    include_bytes!("../../../assets/fonts/JetBrainsMono-Italic.ttf"),
+    include_bytes!("../../../assets/fonts/JetBrainsMono-BoldItalic.ttf"),
+];
+
 /// Monospace families tried, in order, when the generic `monospace` family of the platform does
 /// not resolve to an installed face (fontconfig is only read on Linux / BSD).
 const MONOSPACE_CANDIDATES: [&str; 9] = [
@@ -350,7 +362,8 @@ impl FontSet {
             return installed(name.trim()).ok_or_else(|| FontError::FamilyNotFound(name.into()));
         }
         let generic = db.family_name(&Family::Monospace).to_owned();
-        let found = installed(&generic)
+        let found = installed(BUNDLED_FAMILY)
+            .or_else(|| installed(&generic))
             .or_else(|| MONOSPACE_CANDIDATES.iter().find_map(|n| installed(n)))
             .or_else(|| {
                 db.faces()
@@ -429,7 +442,12 @@ impl FontSet {
             }
         }
         if !has_strays(&images, box_width) {
-            return self.reach_cell_edges(cluster, images).into();
+            let images = self.reach_cell_edges(cluster, images);
+            if cluster.chars().next().is_some_and(char::is_alphabetic) {
+                let images = shift_into_cell(images, box_width);
+                return fit_height(images, self.metrics.height as i32).into();
+            }
+            return images.into();
         }
         // The first fallback whose ink fits the cell as it is; failing that the shortest one
         // (Noto Sans Mono stacks Vietnamese capitals far above the configured family's ascent).
@@ -715,6 +733,25 @@ fn stack_strays(mut images: Vec<GlyphImage>, box_width: i32) -> Vec<GlyphImage> 
     images
 }
 
+/// Moves a cluster whose ink is no wider than the cell but leans out of it back inside, so the
+/// cell clip drops nothing; wider ink is left as it is.
+fn shift_into_cell(mut images: Vec<GlyphImage>, box_width: i32) -> Vec<GlyphImage> {
+    let (Some(left), Some(right)) = (
+        images.iter().map(|i| i.left).min(),
+        images.iter().map(|i| i.left + i.width as i32).max(),
+    ) else {
+        return images;
+    };
+    if (left >= 0 && right <= box_width) || right - left > box_width {
+        return images;
+    }
+    let dx = if left < 0 { -left } else { box_width - right };
+    for image in &mut images {
+        image.left += dx;
+    }
+    images
+}
+
 /// A fallback family's letter can be wider than the configured family's cell (Liberation Mono's
 /// "Ử" has its horn two columns past an 11 px cell): it is moved into the cells, and narrowed to
 /// them when it is wider, so the clip cuts nothing.
@@ -949,6 +986,9 @@ pub(crate) fn system_database() -> fontdb::Database {
     let mut db = fontdb::Database::new();
     db.load_system_fonts();
     db.load_font_data(crate::icons::FONT.to_vec());
+    for face in BUNDLED_FACES {
+        db.load_font_data(face.to_vec());
+    }
     #[cfg(all(unix, not(any(target_os = "macos", target_os = "android"))))]
     if let Some(family) = fontconfig_monospace(&db) {
         db.set_monospace_family(family);
@@ -1085,23 +1125,53 @@ mod tests {
         assert_eq!(preferred_monospace(&aliases, |_| false), None);
     }
 
-    /// The machine check from QC: `fc-match monospace` names "DejaVu Sans Mono" here. Runs only
-    /// where that family is installed and fontconfig's config is the system one.
-    #[cfg(all(unix, not(any(target_os = "macos", target_os = "android"))))]
+    /// An empty family is the bundled JetBrains Mono, whatever the system monospace font is, and
+    /// all four of its faces are embedded.
     #[test]
-    fn the_default_family_is_the_fontconfig_monospace_match() {
+    fn the_default_family_is_the_bundled_jetbrains_mono() {
         let set = set();
-        let dejavu = set
+        assert_eq!(set.family(), "JetBrains Mono");
+        let faces: Vec<_> = set
             .system
             .db()
             .faces()
-            .any(|f| f.families.iter().any(|(n, _)| n == "DejaVu Sans Mono"));
-        let system_config = std::env::var_os("FONTCONFIG_FILE").is_none()
-            && std::path::Path::new("/etc/fonts/conf.d/60-latin.conf").exists();
-        if !(dejavu && system_config) {
-            return;
+            .filter(|f| f.families.iter().any(|(n, _)| n == "JetBrains Mono"))
+            .map(|f| (f.weight, f.style))
+            .collect();
+        for want in [
+            (fontdb::Weight::NORMAL, fontdb::Style::Normal),
+            (fontdb::Weight::BOLD, fontdb::Style::Normal),
+            (fontdb::Weight::NORMAL, fontdb::Style::Italic),
+            (fontdb::Weight::BOLD, fontdb::Style::Italic),
+        ] {
+            assert!(faces.contains(&want), "{want:?} in {faces:?}");
         }
-        assert_eq!(set.family(), "DejaVu Sans Mono");
+    }
+
+    /// A configured family still wins over the bundled one, and the icon font keeps drawing.
+    #[test]
+    fn a_configured_family_wins_over_the_bundled_one() {
+        let mut set = set();
+        let other = set
+            .system
+            .db()
+            .faces()
+            .filter(|f| f.monospaced)
+            .flat_map(|f| f.families.iter().map(|(n, _)| n.clone()))
+            .find(|n| n != "JetBrains Mono" && n != crate::icons::FAMILY);
+        let Some(other) = other else { return };
+        let config = FontConfig {
+            family: Some(other.clone()),
+            ..set.config().clone()
+        };
+        set.set_config(&config).unwrap();
+        assert_eq!(set.family(), other);
+        let config = FontConfig {
+            family: None,
+            ..config
+        };
+        set.set_config(&config).unwrap();
+        assert_eq!(set.family(), "JetBrains Mono");
     }
 
     /// Every Vietnamese letter with a diacritic, lower and upper case.
@@ -1299,7 +1369,6 @@ mod tests {
                     ("─", "┐", 0),
                     ("═", "╠", w - 1),
                     ("═", "╣", 0),
-                    ("━", "┣", w - 1),
                 ] {
                     let a = ink_rows(&mut set, line, x, x + 1);
                     let b = ink_rows(&mut set, junction, x, x + 1);

@@ -93,3 +93,5 @@ To change a key, add it to `~/.config/vr-ide/keymap.toml`:
 The window's file-type icons come from a 24-glyph subset of Symbols Nerd Font Mono (MIT, Ryan L
 McIntyre and the Nerd Fonts contributors) embedded in the binary: `assets/fonts/VrIdeIcons.ttf`,
 licence in `assets/fonts/VrIdeIcons-LICENSE.txt`.
+
+The window's default font is JetBrains Mono (SIL Open Font License 1.1, The JetBrains Mono Project Authors), embedded in the binary: `assets/fonts/JetBrainsMono-*.ttf`, licence in `assets/fonts/JetBrainsMono-LICENSE.txt`.
