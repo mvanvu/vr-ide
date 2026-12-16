@@ -129,8 +129,7 @@ fn place_every_local_only_feature_is_translated() {
         .chain(place_table::SLASH)
         .map(|(_, w)| *w)
         .chain([
-            // The guards of the WORKSPACES section and the folder picker name theirs directly.
-            place_table::WORKSPACE_FILE,
+            // The guards of the recent workspaces and the folder picker name theirs directly.
             place_table::RECENT_WORKSPACES,
             place_table::LOCAL_FOLDER,
             place_table::command("no.such"),
@@ -175,7 +174,7 @@ fn place_far_caller_guards_hold_in_a_remote_window() {
         roots: vec![other.clone()],
     };
     assert_eq!(
-        crate::commands::explorer_ws::open_entry(&mut app, &entry),
+        crate::commands::welcome_ws::open_entry(&mut app, &entry),
         Ok(())
     );
     assert_eq!(app.open_workspace_from(None, vec![other.clone()]), Ok(()));
@@ -231,11 +230,6 @@ fn place_workspace_file_past_the_guard_is_not_local_on_an_ssh_place() {
     let file = app.workspace.file().map(Path::to_path_buf);
 
     let target = dir.path().join("team.vr-workspace");
-    let err =
-        crate::commands::explorer_ws::save_current(&mut app, target.to_str().unwrap()).unwrap_err();
-    assert!(err.contains(&not_local), "{err}");
-    assert!(!target.exists(), "nothing written");
-    assert_eq!(app.workspace.file().map(Path::to_path_buf), file);
 
     // A real workspace file and folder of this disk: refused before the read.
     let other = dir.path().join("other");
@@ -355,7 +349,6 @@ fn place_remote_window_runs_slash_commands_on_the_buffer() {
     std::fs::write(&path, "b\na\n").unwrap();
     let (mut app, _) = test_app(dir.path());
     app.open_path(&path).unwrap();
-    crate::app_tests::ctrl_i(&mut app);
     let (_ssh, _server) = add_server(&mut app);
     set_input_and_enter(&mut app, "/sort");
     assert_eq!(
@@ -553,7 +546,7 @@ fn place_explorer_cursor_row_decides_the_active_place() {
     app.focus = Focus::Explorer;
 
     app.explorer.cursor = row_of(&app, id);
-    app.sync_mode();
+    app.sync_place();
     assert_eq!(app.active_place(), id);
     assert_eq!(
         app.places.last, id,
@@ -584,7 +577,7 @@ fn place_explorer_cursor_row_decides_the_active_place() {
     assert_eq!(app.active_place(), PlaceId::LOCAL);
 
     app.explorer.cursor = row_of(&app, PlaceId::LOCAL);
-    app.sync_mode();
+    app.sync_place();
     assert_eq!(app.active_place(), PlaceId::LOCAL);
     assert_eq!(app.places.last, PlaceId::LOCAL);
     assert_eq!(
@@ -670,7 +663,7 @@ fn place_active_place_follows_the_table() {
     assert_eq!(app.places.last, PlaceId::LOCAL);
     app.views[0].place = ssh;
     assert_eq!(app.active_place(), ssh);
-    app.sync_mode();
+    app.sync_place();
     assert_eq!(app.places.last, ssh);
     // The palette answers for the focus it was opened from.
     app.run_command("app.palette", CmdArgs::None);

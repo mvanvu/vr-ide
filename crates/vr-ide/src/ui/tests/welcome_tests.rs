@@ -411,7 +411,7 @@ fn a_click_on_a_recent_file_opens_it() {
     let mut app = welcome_app();
     app.recent = vec![file.clone()];
     draw(&mut app, 80, 24);
-    let (r, hit) = app.welcome_hits[0];
+    let (r, hit) = app.welcome_hits[0].clone();
     assert_eq!(hit, crate::ui::welcome::WelcomeHit::Recent(0));
     app.handle_mouse(crossterm::event::MouseEvent {
         kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),

@@ -6,8 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, TryRecvError};
 use std::time::Duration;
 
-use vr_core::place::{At, LocalPath};
-use vr_core::{DiskVersion, Document};
+use vr_core::place::At;
 
 use crate::app::{App, RootInfo};
 use crate::commands;
@@ -59,7 +58,7 @@ impl App {
     /// entry point both reach. Opens the folder picker popup; the folder picked is added as
     /// one more root with the Add Folder rules ([`App::answer_folder_picker`], D-WS2-1).
     pub fn add_workspace_action(&mut self) {
-        // The WORKSPACES section and the welcome click share this guard (SEC-R8).
+        // The welcome button and the root menu share this guard (SEC-R8).
         if !self.place_allows(crate::place_table::LOCAL_FOLDER) {
             return;
         }
@@ -113,7 +112,7 @@ impl App {
             // The Add Folder code path (D-WS2-1): one more root, no question, nothing closed.
             PickFor::AddWorkspace => {
                 if let Some(e) = self.add_root_checked(&path).and_then(Result::err) {
-                    self.error(self.tf("ws.add_failed", &[("error", &e.message(self.lang()))]));
+                    self.report_add_failure(&e);
                 }
             }
         }
@@ -196,14 +195,24 @@ impl App {
             JobDone::AddAll(r) => (self.finish_add_all(r), false),
         };
         if let Err(e) = result {
-            let error = e.message(self.lang());
             if adds {
-                self.error(self.tf("ws.add_failed", &[("error", &error)]));
+                self.report_add_failure(&e);
             } else {
-                self.warn(self.tf("ws.error", &[("error", &error)]));
+                self.warn(self.tf("ws.error", &[("error", &e.message(self.lang()))]));
             }
         }
         self.dirty = true;
+    }
+
+    /// Says why a folder was not added. A folder that is already a root is only named in an
+    /// info notice: nothing changes, so it is no error.
+    fn report_add_failure(&mut self, e: &WorkspaceError) {
+        let msg = e.message(self.lang());
+        if matches!(e, WorkspaceError::Duplicate { .. }) {
+            self.info(msg);
+        } else {
+            self.error(self.tf("ws.add_failed", &[("error", &msg)]));
+        }
     }
 
     /// Add Folder as the user asks for it: the checks that stat run off the UI thread.
@@ -348,8 +357,8 @@ impl App {
     }
 
     /// Adds the folders of a workspace read for [`App::add_recent_workspace`]. A window
-    /// without a folder takes it whole, its `.vr-workspace` file included (so Save current as…
-    /// writes back to it); otherwise each folder is added as one more root, and one that
+    /// without a folder takes it whole, its `.vr-workspace` file included
+    /// (so the file stays the workspace's own); otherwise each folder is added as one more root, and one that
     /// repeats, sits in or holds a root is refused with one notice naming that root
     /// (D-WS2-2). Nothing is replaced or closed.
     fn finish_add_all(
@@ -364,7 +373,7 @@ impl App {
         if self.workspace.is_empty() {
             self.workspace = ws;
             self.roots_changed();
-            self.sync_mode();
+            self.sync_place();
             self.remember_workspace();
             return Ok(());
         }
@@ -405,7 +414,7 @@ impl App {
             self.warn(self.tf("ws.error", &[("error", &e)]));
         }
         // The same folders and no file to read again: switching would only close the tabs.
-        // A workspace file is still reopened, which takes its current version for Save current as….
+        // A workspace file is still reopened, which takes its current version.
         if ws.file().is_none() && ws.local_paths() == self.workspace.local_paths() {
             let msg = self.tf("ws.already_open", &[("label", &ws.label())]);
             self.info(msg);
@@ -592,72 +601,6 @@ impl App {
         }
     }
 
-    /// Writes the roots to the workspace file `path`. `seen`: the version of the file the
-    /// user agreed to replace (take it with `DiskVersion::of_local` when asking); `None`
-    /// creates the file and refuses an existing one. A file changed since `seen` is never
-    /// overwritten (vr-core's freshness-checked Save As does the write). `local`: the caller
-    /// made it for the place the path was given on (Save current as…: the active place), so a
-    /// server's path never gets here.
-    pub fn save_workspace(
-        &mut self,
-        local: &LocalPath,
-        seen: Option<&DiskVersion>,
-    ) -> Result<(), String> {
-        // LOCAL's folders (`App.workspace` never holds a server folder) to a file on this disk.
-        let path = local.as_path();
-        let shown = path.display();
-        if let Some(p) = self.workspace.non_utf8_root() {
-            return Err(self.tf(
-                "ws.not_written",
-                &[
-                    ("path", &shown),
-                    (
-                        "why",
-                        &WorkspaceError::NotUtf8(p.to_path_buf()).message(self.lang()),
-                    ),
-                ],
-            ));
-        }
-        let fresh;
-        let seen = match seen {
-            Some(v) => v,
-            None => {
-                // place: local (a LocalPath: the workspace file on this disk)
-                if path.symlink_metadata().is_ok() {
-                    return Err(format!("{shown} exists; another file is never replaced"));
-                }
-                // place: local (a LocalPath: the workspace file on this disk)
-                // An absent file is a version too: one created meanwhile is refused.
-                fresh = DiskVersion::of_local(local).map_err(|e| format!("{shown}: {e}"))?;
-                &fresh
-            }
-        };
-        // Roots are canonical; the file's folder is taken the same way, so roots inside it are
-        // written relative even when it is reached through a link.
-        let base = path
-            .parent()
-            .filter(|d| !d.as_os_str().is_empty())
-            // place: local (a LocalPath: the workspace file on this disk)
-            .and_then(|d| d.canonicalize().ok())
-            .zip(path.file_name())
-            .map_or_else(|| path.to_path_buf(), |(d, n)| d.join(n));
-        let mut doc = Document::untitled();
-        doc.buffer.insert_text(&self.workspace.to_toml(&base));
-        // place: local (a LocalPath: the workspace file on this disk)
-        doc.save_as_seen_local(local, seen)
-            .map_err(|e| format!("{shown}: {e}"))?;
-        // place: local (a LocalPath: the workspace file on this disk)
-        let file = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-        // place: local (a LocalPath: the workspace file on this disk)
-        // What was just written is the version the next save onto this file may replace.
-        // (A write landing between the save and this read would be taken as ours.)
-        let version = DiskVersion::of_local(local).ok();
-        self.workspace.set_file_with_version(file, version);
-        self.remember_workspace();
-        self.dirty = true;
-        Ok(())
-    }
-
     /// Puts the current workspace in front of the recent list and writes the list. The file
     /// is read again first, so workspaces another vr-ide recorded meanwhile are kept.
     pub fn remember_workspace(&mut self) {
@@ -735,7 +678,7 @@ impl App {
         self.roots_changed();
         // Results of the old workspace that were not searched again over the new one.
         commands::search::clear_stale(self);
-        self.sync_mode();
+        self.sync_place();
         self.remember_workspace();
     }
 

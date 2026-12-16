@@ -61,3 +61,9 @@ language = "en"
 [remote]
 install_dir = "~/.vr-ide-server"
 helper_download = true
+
+# The agent terminal tab (ctrl+shift+a, "Agent: Open Agent Terminal" in the palette).
+#   command  what the tab runs, typed into your shell in the workspace folder, so arguments work
+#            ("claude --resume"); the first word names the tab. One line, up to 200 characters.
+[agent]
+command = "claude"

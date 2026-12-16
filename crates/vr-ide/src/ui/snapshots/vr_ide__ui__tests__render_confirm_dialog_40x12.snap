@@ -13,4 +13,4 @@ expression: t.backend()
 "└──────────────────────────────────────┘"
 "                                        "
 "                                        "
-" READ second.rs · Ln 1, Col 2           "
+" second.rs · Ln 1, Col 2 · LF · UTF-8   "

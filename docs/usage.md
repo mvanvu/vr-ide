@@ -7,8 +7,7 @@ Keys: [keymap.md](keymap.md). Slash commands: [commands.md](commands.md). `F1` o
 Commands and basic keys are in the [README](../README.md#quick-start). Also:
 
 - `vr-ide <file>` makes the file's git root the project root.
-- Files open in **read mode** (`READ`): you can move, select, copy, find and save. `ctrl+i` edits (`EDIT`); `esc` goes back. A file from `ctrl+n` opens ready to type.
-- `space` `space` in read mode opens Go to File. `tab` moves focus.
+- Every file opens ready to type.
 - Unsaved files are asked about before quitting.
 - A missing path prints a message and exits with status 2.
 
@@ -18,15 +17,15 @@ The **project root** is the folder the explorer shows. Search and Go to File wor
 
 ### Welcome screen
 
-With no file open you see your project, recent files and a resource monitor. A terminal in the bottom panel does not hide it.
+With no file open you see your project, the keys to start with, your recent workspaces, recent files and a resource monitor. A terminal in the bottom panel does not hide it.
 
 ## Starting without a folder
 
 `vr-ide --session` with no saved session starts with no folder.
 
-- Click `+ Add workspace`, or the `+` of the explorer's **WORKSPACES** section, to pick a folder.
+- Click `+ Add workspace` to pick a folder.
 - Terminals start in your home folder.
-- Search, replace, New File and New Folder ask you to add a folder first (`+` in **WORKSPACES**).
+- Search, replace, New File and New Folder ask you to add a folder first (`+ Add workspace` on the welcome screen).
 
 ### Folder picker
 
@@ -51,21 +50,14 @@ With no file open you see your project, recent files and a resource monitor. A t
   **Remove Folder from Workspace** takes that folder out (nothing on disk changes; the last folder
   stays).
 
-### WORKSPACES section
+### Recent workspaces
 
-The explorer's **WORKSPACES** section, below the tree, lists your recent workspaces. The open one
-is marked `●`.
+The welcome screen lists your recent workspaces, one per line. The open one is marked `●`.
+A folder that is gone is dimmed and marked `(missing)`.
 
-| Task | Mouse or key |
-|---|---|
-| Add a folder to the workspace | the header's `+` (folder picker) |
-| Open a workspace | click its row, or `enter` on it |
-| Save the open workspace to a `.vr-workspace` file | right-click a row → **Save current as…** |
-| Take a workspace off the list | right-click its row → **Remove from list** (nothing on disk changes) |
-
-Opening another workspace asks before it closes terminals or drops unsaved files. Cancel leaves
-everything as it was. Saving to the workspace's own file refuses if that file changed since you
-opened it; another existing file is never replaced.
+- Click a line to open that workspace.
+- Opening another workspace asks before it closes terminals or drops unsaved files. Cancel leaves everything as it was.
+- Adding a folder that is already open only shows a notice.
 
 ## Files, editing and explorer
 
@@ -76,7 +68,6 @@ All keys are in [keymap.md](keymap.md); the palette (`F1`) lists them too. The m
 | Open a file by path / Go to File | `ctrl+o` / `ctrl+p` |
 | New file / Save / Save As | `ctrl+n` / `ctrl+s` / `ctrl+shift+s` |
 | Close tab / next / previous | `ctrl+w` / `f9` / `shift+f9` |
-| Edit mode / read mode | `ctrl+i` / `esc` |
 | Go to Line (`42` or `42:7`) | `ctrl+g` |
 | Show the explorer / reveal the active file | `ctrl+e` / `ctrl+k` |
 | Rename / delete (to the system trash) | `f2` / `delete` |
@@ -121,13 +112,17 @@ If an open file changes on disk:
 
 ``ctrl+` `` opens a terminal panel running your `$SHELL` in the project root. Press it again to hide the panel; shells keep running.
 
-- A focused terminal gets every key. vr-ide keeps only ``ctrl+` ``, `F1`, `ctrl+f7` (panel position), `ctrl+f8` / `ctrl+f9` (size), `F11` (full screen), `ctrl+n` (new terminal) and `ctrl+w` (close).
+- A focused terminal gets every key. vr-ide keeps only ``ctrl+` ``, `F1`, `ctrl+f7` (panel position), `ctrl+f8` / `ctrl+f9` (size), `F11` (full screen), `ctrl+n` (new terminal), `ctrl+w` (close) and `ctrl+shift+a` (agent tab).
 - `+` after the tabs opens a terminal; `x` closes one. `f8` / `shift+f8` switch tabs. Drag a tab to reorder.
+- `ctrl+shift+a` opens your coding agent (setting `agent.command`, default `claude`) in its own tab in the project folder. Press it again to come back to that tab. In an SSH workspace the agent runs on the server. The tab is named after the command's first word. If the command is not found, the tab shows your shell's own message.
 - `/term right` / `/term bottom` move the panel. `terminal_position = "right"` keeps it.
 - `F11` gives the terminal the whole window; press it again to restore.
 - After a program exits: `Enter` restarts, `ctrl+w` closes.
 - `shift+pageup` / `shift+pagedown` and the wheel scroll back (`scrollback`, 10 000 lines).
-- Drag to select. `ctrl+shift+c` copies, `ctrl+shift+v` pastes. Hold `shift` to select in programs that use the mouse.
+- Drag to select. The selection is copied when you let go, also for middle-click paste.
+- Double click selects a word, triple click a line. The selection stays put while output scrolls.
+- `ctrl+shift+c` copies, `ctrl+shift+v` pastes.
+- In programs that use the mouse, a drag goes to the program. Hold `shift` to select instead.
 - In a plain terminal, ``ctrl+` `` arrives as `ctrl+space`. Set `terminal_pass_nul = true` if a program needs `ctrl+space`.
 
 ### Links in terminal tabs

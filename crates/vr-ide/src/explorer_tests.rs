@@ -266,7 +266,6 @@ fn explorer_rename_open_file_updates_tab() {
     let (d, mut app) = project();
     let r = d.path().to_path_buf();
     app.open_path(Path::new("src/main.rs")).unwrap();
-    crate::app_tests::ctrl_i(&mut app);
     typ(&mut app, "x");
     app.open_path(Path::new("README.md")).unwrap();
     select(&mut app, "src/main.rs");
@@ -358,7 +357,6 @@ fn explorer_delete_confirms_then_trashes() {
     let trash = fake_trash(&mut app, &side.path().join("trash"));
     app.recovery_dir = Some(side.path().join("recovery"));
     app.open_path(Path::new("README.md")).unwrap();
-    crate::app_tests::ctrl_i(&mut app);
     typ(&mut app, "unsaved ");
     app.open_path(Path::new("composer.json")).unwrap();
     app.open_path(Path::new("src/main.rs")).unwrap();
@@ -867,7 +865,6 @@ fn trash_of_unsaved_file_stops_when_recovery_fails() {
     fs::write(side.path().join("blocked"), "").unwrap();
     app.recovery_dir = Some(side.path().join("blocked/recovery"));
     app.open_path(Path::new("README.md")).unwrap();
-    crate::app_tests::ctrl_i(&mut app);
     typ(&mut app, "mine ");
     select(&mut app, "README.md");
     app.handle_key(key(KeyCode::Delete));
@@ -1792,8 +1789,7 @@ fn ctrl_e_hides_the_explorer_and_returns_focus_to_the_editor() {
         assert_eq!(app.focus, Focus::Editor, "from {focus:?}");
         assert!(app.palette.is_none());
     }
-    // Keys typed now go to the file, not the hidden tree: ctrl+i edits it (D145).
-    crate::app_tests::ctrl_i(&mut app);
+    // Keys typed now go to the file, not the hidden tree.
     app.handle_key(key(KeyCode::Char('x')));
     assert_eq!(
         app.active_doc().unwrap().buffer.text().to_string(),
@@ -2591,7 +2587,7 @@ fn section_file_click_and_enter_open_the_servers_file_in_its_place() {
         .unwrap();
     click_row_at(app, i);
     assert!(jobs_done(app));
-    // The WORKSPACES section the tick adds moves the row, the cursor stays on it.
+    // The cursor stays on the row it was on.
     let on = app.explorer.current().map(|r| (r.place, r.path.clone()));
     assert_eq!(on, Some((ssh, file.clone())));
     assert!(notice_texts(app).is_empty());

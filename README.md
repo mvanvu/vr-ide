@@ -64,7 +64,6 @@ vr-ide --tui        # run in the terminal
 
 - `F1` opens the command palette. `ctrl+q` quits.
 - `ctrl+e` shows the explorer, `ctrl+p` finds a file, `ctrl+f` searches.
-- Files open read-only. `ctrl+i` edits, `esc` goes back.
 
 To change a key, add it to `~/.config/vr-ide/keymap.toml`:
 

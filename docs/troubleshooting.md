@@ -2,8 +2,7 @@
 
 ## Troubleshooting
 
-- **A key does nothing.** In `--tui`, `ctrl+shift+f`, `ctrl+shift+r`, `ctrl+shift+s` and `ctrl+i` may not arrive. Use the palette (`F1`). Your window manager or terminal may also take a key; rebind it in `keymap.toml`.
-- **Typing does nothing ("Read mode: ctrl+i to edit").** Press `ctrl+i` (in a plain terminal: `F1`, then Enter Edit Mode).
+- **A key does nothing.** In `--tui`, `ctrl+shift+f`, `ctrl+shift+r` and `ctrl+shift+s` may not arrive. Use the palette (`F1`). Your window manager or terminal may also take a key; rebind it in `keymap.toml`.
 - **Backspace shows or hides hidden files.** Your terminal sends Backspace as `ctrl+h`. Make it send DEL (0x7f), or rebind `explorer.toggle_hidden`.
 - **`ctrl+[` does not outdent.** Terminals send it as `Esc`. Use `shift+tab`.
 - **Copy does not reach the clipboard over SSH.** Allow OSC 52 in your local terminal (tmux: `set -g set-clipboard on`).
@@ -30,4 +29,4 @@ After a crash, every unsaved buffer is saved to `~/.local/state/vr-ide/recovery/
 These apply only in `--tui`. The window has no such limits.
 
 - A terminal with the kitty keyboard protocol (kitty, WezTerm, foot, Ghostty, recent Alacritty) sends every key. It is not required.
-- Without it, four keys cannot be sent: `ctrl+shift+f`, `ctrl+shift+r`, `ctrl+shift+s` and `ctrl+i`. A start-up notice lists them. `F1` opens the palette, which runs every command.
+- Without it, three keys cannot be sent: `ctrl+shift+f`, `ctrl+shift+r` and `ctrl+shift+s`. A start-up notice lists them. `F1` opens the palette, which runs every command.

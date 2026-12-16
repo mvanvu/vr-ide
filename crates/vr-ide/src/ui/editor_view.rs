@@ -19,6 +19,7 @@ use ratatui::text::Span;
 use vr_core::ropey::{Rope, RopeSlice};
 use vr_core::text::{next_grapheme_boundary, prev_grapheme_boundary};
 
+use super::editor_marks as marks;
 use crate::app::{App, Focus};
 use crate::theme::Theme;
 
@@ -239,19 +240,17 @@ pub fn gutter_width(rope: &Rope) -> u16 {
 }
 
 /// Editor-strip terminal `k` in the editor area (S6-b): its grid at the area's size, the cursor
-/// while it has the keys; no links (SEC-S2-24) and no panel selection.
+/// while it has the keys, its selection; links open URLs only (SEC-S2-24).
 fn render_terminal(frame: &mut Frame, area: Rect, app: &mut App, k: usize, theme: &Theme) {
     use crate::commands::terminal as term;
     let slot = term::Slot::Editor(k);
     term::fit_slot(app, slot, area);
     term::snapshot_slot(app, slot);
     let close = app.key_hint("file.close");
-    let id = app.terminal.editor[k].id();
     let cursor = super::terminal_view::render_tab_grid(
         frame.buffer_mut(),
         area,
         app.terminal.tab(slot),
-        term::selection_for(app, id, true),
         Some((&app.links, crate::links::Pane::Ssh)),
         &close,
         app.lang(),
@@ -332,6 +331,15 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App, theme: &Theme) {
     let gx = area.x + blame_w;
     let x0 = gx + gutter;
     let selected = |abs: usize| ranges.iter().any(|&(f, t)| abs >= f && abs < t);
+    // Cursor decorations apply to a lone caret only (no selection, no extra cursors).
+    let caret = ranges.len() == 1 && ranges[0].0 == ranges[0].1;
+    let word: Option<((usize, usize), Vec<char>)> = (caret && !is_long(head_slice))
+        .then(|| marks::word_at(rope, head))
+        .flatten()
+        .map(|(s, e)| ((s, e), rope.slice(s..e).chars().collect()));
+    let bracket = caret.then(|| marks::matching_bracket(rope, head)).flatten();
+    let block = marks::current_block(rope, head_line, tw);
+    let mut blank_next = marks::NextIndent::default();
     // Find bar matches (sorted, non-overlapping): a binary search per drawn cell.
     let matches: &[(usize, usize)] = if app.find.open {
         &app.find.matches
@@ -389,6 +397,21 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App, theme: &Theme) {
 
         let line = rope.line(ln);
         let line_start = rope.line_to_char(ln);
+        let occurrences = match &word {
+            Some((_, w)) => marks::word_ranges(line, w),
+            None => Vec::new(),
+        };
+        // Guides sit on the indent stops inside the leading whitespace of a code line.
+        let indent = if is_long(line) {
+            None
+        } else {
+            marks::indent_cols(line, tw)
+        };
+        let lead = line
+            .chars()
+            .take(marks::MAX_INDENT_CHARS + 1)
+            .take_while(|&ch| ch == ' ' || ch == '\t')
+            .count();
         // Short lines: `left` is a display column; long lines start drawing at char `left`.
         let (from, skip) = if is_long(line) {
             (grapheme_start(line, left), 0)
@@ -419,10 +442,24 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App, theme: &Theme) {
                 selected(line_start + c.start),
                 in_match(line_start + c.start),
             );
+            let abs = line_start + c.start;
+            let other = !sel
+                && !found
+                && occurrences.iter().any(|&(s, e)| {
+                    c.start >= s
+                        && c.start < e
+                        && line_start + s != word.as_ref().map_or(0, |w| w.0.0)
+                });
+            let bracket_cell = bracket.is_some_and(|(a, b)| abs == a || abs == b);
+            let guide = indent.is_some_and(|ind| {
+                c.start < lead && c.col > 0 && c.col % tw == 0 && c.col < ind && c.width > 0
+            });
             let plain = if sel {
                 theme.selection
             } else if found {
                 base.patch(theme.find_match)
+            } else if other {
+                base.patch(theme.word_match)
             } else {
                 base
             };
@@ -442,25 +479,61 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App, theme: &Theme) {
                         code.patch(theme.selection)
                     } else if found {
                         code.patch(theme.find_match)
+                    } else if other {
+                        code.patch(theme.word_match)
                     } else {
                         code
                     }
                 }
                 None => plain,
             };
+            let style = if bracket_cell {
+                style.patch(theme.bracket_match)
+            } else {
+                style
+            };
+            let guide_style = if block.is_some_and(|b| b.guide_at(ln, c.col)) {
+                theme.indent_guide_active
+            } else {
+                theme.indent_guide
+            };
             let clipped = c.col < skip || c.col + c.width > skip + text_w;
             if clipped || c.symbol == "\t" {
                 // Tabs and wide chars cut by the view edge show as blank cells.
                 for col in c.col.max(skip)..(c.col + c.width).min(skip + text_w) {
-                    put(buf, col, " ", 1, style);
+                    if guide && col == c.col {
+                        put(buf, col, "│", 1, style.patch(guide_style));
+                    } else {
+                        put(buf, col, " ", 1, style);
+                    }
                 }
             } else if is_control(&c.symbol) {
                 put(buf, c.col, "?", 1, theme.control.patch(plain));
+            } else if guide {
+                put(buf, c.col, "│", 1, style.patch(guide_style));
             } else if c.width > 0 {
                 put(buf, c.col, &c.symbol, c.width, style);
             }
             true
         });
+        // A blank line carries the guides of the next code line so a block reads as one run.
+        if indent.is_none() && !is_long(line) {
+            let next = blank_next.at(rope, ln, tw);
+            for col in (tw..next).step_by(tw) {
+                if col < skip
+                    || col >= skip + text_w
+                    || marks::char_at_col(line, col, tw).is_some_and(|i| selected(line_start + i))
+                {
+                    continue;
+                }
+                let style = if block.is_some_and(|b| b.guide_at(ln, col)) {
+                    theme.indent_guide_active
+                } else {
+                    theme.indent_guide
+                };
+                put(buf, col, "│", 1, base.patch(style));
+            }
+        }
         // A selection running over the line break shows one selected cell after the text.
         let content = content_len(line);
         let brk = line_start + content;

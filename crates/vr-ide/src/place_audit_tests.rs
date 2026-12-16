@@ -145,18 +145,13 @@ const MARKED: &[(&str, &str, usize)] = &[
     ("app.rs", "local-state", 3),
     // S13b: the go-to-file index of a place lists that place's own folders.
     ("app.rs", "own-place", 1),
-    // S13c: `save_workspace` takes its file as a `LocalPath`; a server place's folders go to
-    // its own helper (`Workspace::on`).
-    ("app_workspace.rs", "local", 7),
+    ("app_workspace.rs", "local", 1),
     // S10a2: per-section watches of an SSH place (its own section's folders); S13a: the two
     // `Tree::new` lines (no I/O; listings go through the place's file system).
     ("commands/explorer.rs", "guarded", 11),
     // S13a: `list_on` and `OpFs::back` hand a place's answer back to that place; S13b: the
     // first folder of a place for a new file there (`Root::on`); S13c: a section's named folders.
     ("commands/explorer.rs", "own-place", 4),
-    // The save-as of the WORKSPACES section checks its own file on this disk, past the place
-    // guard; the existence check of the recent list (two lines) is this disk's too.
-    ("commands/explorer_ws.rs", "guarded", 3),
     // S13a: the local save of a LOCAL document (`.save()`).
     ("commands/file.rs", "guarded", 8),
     // S13b: Save As of a LOCAL document takes its target as a `LocalPath` (version and write).
@@ -176,7 +171,9 @@ const MARKED: &[(&str, &str, usize)] = &[
     ("commands/terminal.rs", "local", 4),
     // S13a: `spawn_remote` sends the place's own folder to that place's server (SEC-S6);
     // S13b: a place's missing folders are matched with that place's roots.
-    ("commands/terminal.rs", "own-place", 2),
+    ("commands/terminal.rs", "own-place", 3),
+    // The existence check of the recent list (two lines) is this disk's: past the place guard.
+    ("commands/welcome_ws.rs", "guarded", 2),
     ("folder_picker.rs", "guarded", 3),
     ("git.rs", "guarded", 9),
     ("git.rs", "local-state", 2),

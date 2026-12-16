@@ -13,6 +13,7 @@ Common settings:
 - `language`: `"en"` or `"vi"` (`/lang en`, `/lang vi`).
 - `scrollback`, `terminal_height_percent`, `terminal_position`, `terminal_width_percent`: the terminal panel.
 - `terminal_pass_nul`: send `ctrl+space` to terminal programs (off).
+- `[agent]` `command`: what `ctrl+shift+a` runs in the terminal, with arguments if you like (`claude`).
 - `git_inline_blame`: blame on the cursor line (off).
 - `prefer_newest_install`: run the most recently installed vr-ide (on).
 - `max_highlight_bytes`: largest file that gets colours (10 MiB).

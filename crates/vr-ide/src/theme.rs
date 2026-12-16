@@ -45,18 +45,22 @@ pub struct Theme {
     pub list_selected: Style,
     /// Other matches of the find bar in the editor (the current one is selected).
     pub find_match: Style,
+    /// Other occurrences of the word under the cursor: a background only, quieter than a find match.
+    pub word_match: Style,
+    /// The bracket beside the cursor and its partner: a reversed dim cell.
+    pub bracket_match: Style,
+    /// Indent guides, and the guide of the block holding the cursor (one step brighter).
+    pub indent_guide: Style,
+    pub indent_guide_active: Style,
     /// Matched characters in palette rows.
     pub matched: Style,
     /// Where the keys go: the explorer separator and the terminal panel edge while focused.
     pub focus: Style,
     /// Line number of the cursor line while the editor has the focus.
     pub gutter_active: Style,
-    /// Status bar badge of the active tab's mode (D145): READ and EDIT, told apart by colour.
-    pub mode_read: Style,
-    pub mode_edit: Style,
     /// Style of each syntax class, indexed by `Capture as usize`; read through [`Theme::syntax`].
     captures: [Style; Capture::ALL.len()],
-    /// Status bar badge while the integrated terminal has the keys (M5), apart from READ / EDIT.
+    /// Status bar badge while the integrated terminal has the keys (M5).
     pub mode_term: Style,
     /// Gutter marks of lines added / changed / removed against the git index (M7-4a).
     pub git_added: Style,
@@ -370,11 +374,13 @@ mod tests {
             t.button_selected,
             t.list_selected,
             t.find_match,
+            t.word_match,
+            t.bracket_match,
+            t.indent_guide,
+            t.indent_guide_active,
             t.matched,
             t.focus,
             t.gutter_active,
-            t.mode_read,
-            t.mode_edit,
             t.mode_term,
             t.note,
         ]
@@ -456,6 +462,7 @@ mod tests {
             ("text/editor", editor),
             ("text/selection", bg(t.selection)),
             ("text/find_match", bg(t.find_match)),
+            ("text/word_match", bg(t.word_match)),
             ("text/list_selected", bg(t.list_selected)),
             ("text/popup", bg(t.popup)),
             ("text/bar", bg(t.status)),
@@ -496,8 +503,6 @@ mod tests {
         ));
         v.push(("focus", fg(t.focus), editor, 4.5));
         v.push(("gutter_active", fg(t.gutter_active), editor, 4.5));
-        v.push(("mode_read", fg(t.mode_read), bg(t.mode_read), 4.5));
-        v.push(("mode_edit", fg(t.mode_edit), bg(t.mode_edit), 4.5));
         v.push(("mode_term", fg(t.mode_term), bg(t.mode_term), 4.5));
         for surface in [editor, bg(t.tab_bar), bg(t.popup)] {
             v.push(("note", fg(t.note), surface, 4.5));
@@ -514,6 +519,22 @@ mod tests {
             v.push((name, fg(t.dim), surface, 3.0));
         }
         v.push(("gutter", fg(t.gutter), editor, 3.0));
+        v.push((
+            "bracket_match",
+            fg(t.bracket_match),
+            bg(t.bracket_match),
+            4.5,
+        ));
+        v.push(("bracket_match/box", bg(t.bracket_match), editor, 3.0));
+        for surface in [editor] {
+            v.push(("indent_guide", fg(t.indent_guide), surface, 3.0));
+            v.push((
+                "indent_guide_active",
+                fg(t.indent_guide_active),
+                surface,
+                4.5,
+            ));
+        }
         v.push(("gutter_current", fg(t.gutter_current), editor, 3.0));
         // Gutter marks are thin bars: non-text contrast (3:1), like the line numbers.
         for (name, s) in [
@@ -702,12 +723,12 @@ mod tests {
         }
     }
 
-    /// READ, EDIT and TERM are told apart from each other and from the bar.
+    /// The TERM badge is told apart from the bar.
     #[test]
-    fn mode_badges_have_distinct_colours() {
+    fn the_term_badge_has_its_own_colours() {
         for depth in BOTH {
             let t = Theme::with_depth(depth);
-            let badges = [t.mode_read, t.mode_edit, t.mode_term];
+            let badges = [t.mode_term];
             for (i, a) in badges.iter().enumerate() {
                 assert!(a.bg.is_some() && a.fg.is_some(), "{a:?}");
                 assert_ne!(a.fg, a.bg);
@@ -779,6 +800,7 @@ mod tests {
                     ("editor", t.text.bg.unwrap(), 4.5),
                     ("selection", t.selection.bg.unwrap(), 3.0),
                     ("find_match", t.find_match.bg.unwrap(), 3.0),
+                    ("word_match", t.word_match.bg.unwrap(), 3.0),
                 ] {
                     assert!(
                         ratio(fg, bg) >= floor,
@@ -844,11 +866,7 @@ mod tests {
     fn mode_badges_use_the_accent_or_neutral_tones_only() {
         for depth in BOTH {
             let t = Theme::with_depth(depth);
-            for (name, s) in [
-                ("read", t.mode_read),
-                ("edit", t.mode_edit),
-                ("term", t.mode_term),
-            ] {
+            for (name, s) in [("term", t.mode_term)] {
                 let bg = s.bg.unwrap();
                 assert!(
                     spread(bg) <= 20 || blue_dominant(bg),

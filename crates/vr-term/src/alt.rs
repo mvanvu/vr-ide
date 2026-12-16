@@ -178,6 +178,8 @@ fn fit(content: &Grid, main: Grid) -> Grid {
         // `main`'s wraps and links belong to rows this view no longer shows.
         wrapped: Vec::new(),
         hyperlinks: Vec::new(),
+        // The emulator's selection is on the main screen, which this view does not show.
+        selection: None,
         cursor: Cursor {
             visible: false,
             ..main.cursor

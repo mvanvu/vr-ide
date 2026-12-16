@@ -1,4 +1,4 @@
-//! Status bar (`READ/EDIT file · Ln x, Col y · LF/CRLF · UTF-8`) and the notice lines above it.
+//! Status bar (`file · Ln x, Col y · LF/CRLF · UTF-8`) and the notice lines above it.
 //! Notices get their own rows (up to three, wrapped) so a long startup notice stays readable
 //! even at 40 columns; Escape dismisses the one shown.
 
@@ -14,13 +14,12 @@ use crate::theme::Theme;
 const MAX_NOTICE_ROWS: u16 = 3;
 
 /// Esc dismisses the oldest notice only when nothing else takes the key first: a dialog,
-/// the palette and the find box (either scope) use it themselves, and in edit mode the
-/// first Esc leaves for read mode (D151). The on-screen hint must hold in every state.
+/// the palette and the find box (either scope) use it themselves.
+/// The on-screen hint must hold in every state.
 fn esc_dismisses(app: &App) -> bool {
     app.dialog.is_none()
         && app.palette.is_none()
         && matches!(app.focus, Focus::Editor | Focus::Explorer)
-        && !(app.focus == Focus::Editor && app.edit_mode())
 }
 
 /// Text of the notice shown (the front one) with a hint about the rest; its detail (if any) comes
@@ -275,36 +274,8 @@ fn render_bar(buf: &mut Buffer, area: Rect, app: &App, theme: &Theme) {
         .map_or_else(String::new, |f| f.to_string_lossy().into_owned());
     // Room for the file name and a cut mark.
     let need = width_of(&file) + 1;
-    // The mode badge (D145) comes first and also separates the path from the bar's edge; it
-    // shrinks to its initial when the full word would leave no room for the file name with
-    // the shortest position.
-    let ((word, initial), badge_style) = if app.edit_mode() {
-        (
-            (app.t("status.mode_edit"), app.t("status.mode_edit_initial")),
-            theme.mode_edit,
-        )
-    } else {
-        (
-            (app.t("status.mode_read"), app.t("status.mode_read_initial")),
-            theme.mode_read,
-        )
-    };
-    let badges = [
-        format!(" {word} "),
-        format!(" {initial} "),
-        format!("{initial} "),
-    ];
-    // The badge shrinks to its initial before EOL and encoding are dropped (D156); the last
-    // tier still keeps a space before the path.
-    let fits = |b: &String, r: &str| width_of(b) + width_of(r) + width_of(&short) + need <= width;
-    let badge = badges[..2]
-        .iter()
-        .find(|b| fits(b, &plain[0]))
-        .or_else(|| badges.iter().find(|b| fits(b, &plain[2])))
-        .unwrap_or(&badges[2]);
-    let bw = width_of(badge).min(width);
-    buf.set_stringn(area.x, area.y, badge, width, badge_style);
-    let (x0, width) = (area.x + bw as u16, width - bw);
+    // One cell of margin separates the path from the bar's edge.
+    let (x0, width) = (area.x + 1, width.saturating_sub(1));
     // Give up detail in this order: the directory part of the path, the long flag text, EOL
     // and encoding, then "Col"; the file name itself is cut only when nothing else is left.
     let pick = rights
