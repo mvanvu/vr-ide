@@ -498,3 +498,332 @@ fn ssh_revert_writes_through_the_helper() {
     let held = std::fs::read_dir(f.base.join("trash")).map_or(0, |d| d.count());
     assert_eq!(held, 0, "a server file never goes to this machine's trash");
 }
+
+fn mode(p: &Path) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(p).unwrap().permissions().mode() & 0o777
+}
+
+fn set_mode(p: &Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode)).unwrap();
+}
+
+/// A repo with `run.sh` committed as an executable.
+fn repo_with_script() -> Fixture {
+    let f = repo();
+    let p = f.write("run.sh", "echo hi\n");
+    set_mode(&p, 0o755);
+    f.git(&["add", "run.sh"]);
+    f.git(&["commit", "-q", "-m", "script"]);
+    f
+}
+
+#[test]
+fn mode_only_change_is_reverted_not_hidden() {
+    let f = repo();
+    let a = f.dir.join("a.txt");
+    set_mode(&a, 0o755);
+    let mut app = review_app(&f);
+    assert_eq!(rows(&app), ["M a.txt"]);
+    revert_row(&mut app, "a.txt");
+    assert_eq!(mode(&a) & 0o111, 0, "the exec bit is gone");
+    assert_eq!(std::fs::read_to_string(&a).unwrap(), "one\ntwo\nthree\n");
+    assert!(texts(&app, NoticeLevel::Warning).is_empty());
+    assert_eq!(app.changes.kept_count(), 0, "never turned into a keep");
+    assert!(rows(&app).is_empty(), "git agrees: {:?}", rows(&app));
+}
+
+#[test]
+fn deleted_executable_comes_back_executable() {
+    let f = repo_with_script();
+    let p = f.dir.join("run.sh");
+    std::fs::remove_file(&p).unwrap();
+    let mut app = review_app(&f);
+    revert_row(&mut app, "run.sh");
+    assert_ne!(mode(&p) & 0o100, 0, "{:o}", mode(&p));
+    assert!(rows(&app).is_empty(), "{:?}", rows(&app));
+}
+
+#[test]
+fn deleted_filtered_file_is_refused() {
+    let f = Fixture::new();
+    f.commit("a.txt", "ABC\n", "upper");
+    f.commit(".gitattributes", "a.txt filter=low\n", "attr");
+    std::fs::remove_file(f.dir.join("a.txt")).unwrap();
+    let mut app = review_app(&f);
+    assert_eq!(rows(&app), ["D a.txt"]);
+    revert_row(&mut app, "a.txt");
+    assert!(
+        !f.dir.join("a.txt").exists(),
+        "no pointer or ciphertext written"
+    );
+    assert_eq!(texts(&app, NoticeLevel::Warning).len(), 1);
+    assert_eq!(rows(&app), ["D a.txt"]);
+}
+
+#[test]
+fn symlinked_folder_is_never_written_through() {
+    let f = Fixture::new();
+    f.commit("sub/a.txt", "head\n", "sub");
+    f.commit("sub/b.txt", "head b\n", "sub b");
+    let outside = f.base.join("outside");
+    std::fs::create_dir(&outside).unwrap();
+    std::fs::write(outside.join("b.txt"), "theirs\n").unwrap();
+    std::fs::remove_dir_all(f.dir.join("sub")).unwrap();
+    std::os::unix::fs::symlink(&outside, f.dir.join("sub")).unwrap();
+    let mut app = review_app(&f);
+    // git lists the link itself as a new file and the paths below it as deleted.
+    assert_eq!(rows(&app), ["D sub/a.txt", "D sub/b.txt", "U sub"]);
+    revert_row(&mut app, "sub/a.txt");
+    revert_row(&mut app, "sub/b.txt");
+    assert!(!outside.join("a.txt").exists(), "nothing made outside");
+    assert_eq!(
+        std::fs::read_to_string(outside.join("b.txt")).unwrap(),
+        "theirs\n"
+    );
+    assert!(copies(&app).is_empty(), "nothing read from outside");
+    assert_eq!(texts(&app, NoticeLevel::Warning).len(), 2);
+}
+
+#[test]
+fn symlinked_folder_of_a_rename_is_never_written_through() {
+    let f = Fixture::new();
+    f.commit("sub/a.txt", "head\n", "sub");
+    f.git(&["mv", "sub/a.txt", "c.txt"]);
+    let outside = f.base.join("outside");
+    std::fs::create_dir(&outside).unwrap();
+    let _ = std::fs::remove_dir_all(f.dir.join("sub"));
+    std::os::unix::fs::symlink(&outside, f.dir.join("sub")).unwrap();
+    let mut app = review_app(&f);
+    revert_row(&mut app, "sub/a.txt → c.txt");
+    assert!(!outside.join("a.txt").exists());
+    assert!(f.dir.join("c.txt").exists(), "the new path stays");
+    assert!(copies(&app).is_empty());
+    assert_eq!(texts(&app, NoticeLevel::Warning).len(), 1);
+}
+
+#[test]
+fn file_of_a_deleted_folder_comes_back() {
+    let f = Fixture::new();
+    f.commit("d/e/a.txt", "deep\n", "deep");
+    std::fs::remove_dir_all(f.dir.join("d")).unwrap();
+    let mut app = review_app(&f);
+    revert_row(&mut app, "d/e/a.txt");
+    assert_eq!(
+        std::fs::read_to_string(f.dir.join("d/e/a.txt")).unwrap(),
+        "deep\n"
+    );
+    assert!(texts(&app, NoticeLevel::Warning).is_empty());
+}
+
+#[test]
+fn rename_whose_new_path_is_refused_writes_nothing() {
+    let f = repo();
+    f.git(&["mv", "a.txt", "b.txt"]);
+    let big = "x".repeat(9 << 20);
+    f.write("b.txt", &big);
+    let mut app = review_app(&f);
+    revert_row(&mut app, "a.txt → b.txt");
+    assert!(
+        !f.dir.join("a.txt").exists(),
+        "the old path is not written first"
+    );
+    assert_eq!(std::fs::read_to_string(f.dir.join("b.txt")).unwrap(), big);
+    assert_eq!(texts(&app, NoticeLevel::Warning).len(), 1);
+}
+
+#[test]
+fn rename_whose_removal_fails_says_what_was_done() {
+    let f = repo();
+    f.git(&["mv", "a.txt", "b.txt"]);
+    f.write("b.txt", "renamed and edited\n");
+    let mut app = review_app(&f);
+    let plain = f.base.join("plain");
+    std::fs::write(&plain, "").unwrap();
+    app.trash = Box::new(vr_fs::FakeTrash::new(plain.join("trash")));
+    revert_row(&mut app, "a.txt → b.txt");
+    assert_eq!(
+        std::fs::read_to_string(f.dir.join("a.txt")).unwrap(),
+        "one\ntwo\nthree\n"
+    );
+    assert!(f.dir.join("b.txt").exists());
+    let warned = texts(&app, NoticeLevel::Warning);
+    assert_eq!(warned.len(), 1, "{warned:?}");
+    assert!(warned[0].contains("partly reverted"), "{warned:?}");
+    assert!(warned[0].contains("b.txt"), "{warned:?}");
+    assert!(!warned[0].contains("nothing was written"), "{warned:?}");
+}
+
+#[test]
+fn untracked_file_written_after_the_copy_stays_out_of_the_trash() {
+    let f = repo();
+    let u = f.write("u.txt", "scratch\n");
+    let mut app = review_app(&f);
+    app.changes.before_write = Some(Arc::new(|p: &Path| {
+        std::fs::write(p, "newer, longer\n").unwrap();
+    }));
+    revert_row(&mut app, "u.txt");
+    assert_eq!(std::fs::read_to_string(&u).unwrap(), "newer, longer\n");
+    let held = std::fs::read_dir(f.base.join("trash")).map_or(0, |d| d.count());
+    assert_eq!(held, 0);
+    assert_eq!(texts(&app, NoticeLevel::Warning).len(), 1);
+}
+
+#[test]
+fn keep_whose_version_cannot_be_read_is_not_kept() {
+    let f = repo();
+    f.commit("d/a.txt", "head\n", "d");
+    f.write("d/a.txt", "mine\n");
+    let mut app = review_app(&f);
+    let d = f.dir.join("d");
+    set_mode(&d, 0o000);
+    if std::fs::read_dir(&d).is_ok() {
+        // Permissions do not hold for this user: nothing can make the version read fail.
+        set_mode(&d, 0o755);
+        return;
+    }
+    select(&mut app, "d/a.txt");
+    app.focus = Focus::Changes;
+    press(&mut app, KeyCode::Char('k'));
+    settle(&mut app);
+    set_mode(&d, 0o755);
+    assert_eq!(rows(&app), ["M d/a.txt"]);
+    assert_eq!(app.changes.kept_count(), 0);
+    assert_eq!(texts(&app, NoticeLevel::Warning).len(), 1);
+}
+
+/// An SSH place on the fixture's repo with the list shown and the server's rows in.
+fn ssh_review(
+    f: &Fixture,
+) -> (
+    App,
+    crate::remote_git_tests::Server,
+    vr_core::place::PlaceId,
+) {
+    let (mut app, server, _runs, id) = crate::remote_git_tests::remote_single(&f.dir);
+    app.recovery_dir = Some(f.base.join("recovery"));
+    app.trash = Box::new(vr_fs::FakeTrash::new(f.base.join("trash")));
+    open_list(&mut app);
+    wait(&mut app, "the server's list", |a| {
+        !a.changes.busy() && a.changes.changes.iter().any(|c| c.place == id)
+    });
+    (app, server, id)
+}
+
+/// Names in `dir` that a server removal moved aside and left behind.
+fn left_aside(dir: &Path) -> Vec<String> {
+    std::fs::read_dir(dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with(".vr-ide-revert-"))
+        .collect()
+}
+
+#[test]
+fn ssh_removal_keeps_a_write_made_before_the_delete() {
+    let f = repo();
+    let u = f.write("u.txt", "scratch\n");
+    let (mut app, _server, _id) = ssh_review(&f);
+    app.changes.before_delete = Some(Arc::new(|p: &Path| {
+        std::fs::write(p, "newer\n").unwrap();
+    }));
+    revert_row(&mut app, "u.txt");
+    assert_eq!(std::fs::read_to_string(&u).unwrap(), "newer\n");
+    assert_eq!(copies(&app)[0].1, b"scratch\n");
+    assert!(left_aside(&f.dir).is_empty(), "{:?}", left_aside(&f.dir));
+}
+
+#[test]
+fn ssh_removal_of_a_file_that_changed_puts_it_back() {
+    let f = repo();
+    let u = f.write("u.txt", "scratch\n");
+    let (mut app, _server, _id) = ssh_review(&f);
+    app.changes.before_write = Some(Arc::new(|p: &Path| {
+        std::fs::write(p, "newer\n").unwrap();
+    }));
+    revert_row(&mut app, "u.txt");
+    assert_eq!(std::fs::read_to_string(&u).unwrap(), "newer\n");
+    assert!(left_aside(&f.dir).is_empty(), "{:?}", left_aside(&f.dir));
+    assert_eq!(texts(&app, NoticeLevel::Warning).len(), 1);
+}
+
+#[test]
+fn ssh_diff_and_revert_reads_leave_the_open_tab_state_alone() {
+    let f = repo();
+    let a = f.dir.join("a.txt");
+    f.write("a.txt", "remote edit\n");
+    let (mut app, _server, id) = ssh_review(&f);
+    let fs = app.places.fs(id).unwrap();
+    let doc = fs
+        .open_doc(
+            &vr_core::place::At::new(id, &a),
+            app.settings.max_highlight_bytes,
+            false,
+        )
+        .unwrap();
+    assert!(doc.highlight);
+    app.add_doc(doc, &a);
+    let i = app.active;
+    app.views[i].place = id;
+    // The diff read, then a revert that reads and is refused.
+    select(&mut app, "a.txt");
+    changes::open(&mut app);
+    settle(&mut app);
+    app.changes.before_write = Some(Arc::new(|p: &Path| {
+        std::fs::write(p, "another writer\n").unwrap();
+    }));
+    revert_row(&mut app, "a.txt");
+    assert_eq!(texts(&app, NoticeLevel::Warning).len(), 1);
+    // The state the tab shares with the server file is the one its own open left: a reload
+    // keeps the highlight limit it was opened with.
+    let at = vr_core::place::At::new(id, &a);
+    fs.reload_doc(&at, &mut app.docs[i]).unwrap();
+    let doc = &app.docs[i];
+    assert_eq!(doc.buffer.text().to_string(), "another writer\n");
+    assert!(doc.highlight, "the tab keeps its highlighting");
+}
+
+#[test]
+fn ssh_revert_over_the_size_cap_is_refused() {
+    let f = repo();
+    let big = "y".repeat(9 << 20);
+    f.write("a.txt", &big);
+    let (mut app, _server, _id) = ssh_review(&f);
+    revert_row(&mut app, "a.txt");
+    assert_eq!(std::fs::read_to_string(f.dir.join("a.txt")).unwrap(), big);
+    assert!(copies(&app).is_empty());
+    assert_eq!(texts(&app, NoticeLevel::Warning).len(), 1);
+}
+
+#[test]
+fn ssh_mode_changes_are_refused_with_a_notice() {
+    let f = repo_with_script();
+    std::fs::remove_file(f.dir.join("run.sh")).unwrap();
+    set_mode(&f.dir.join("a.txt"), 0o755);
+    let (mut app, _server, _id) = ssh_review(&f);
+    revert_row(&mut app, "run.sh");
+    revert_row(&mut app, "a.txt");
+    assert!(
+        !f.dir.join("run.sh").exists(),
+        "never made without its exec bit"
+    );
+    let warned = texts(&app, NoticeLevel::Warning);
+    assert_eq!(warned.len(), 2, "{warned:?}");
+    assert!(warned.iter().all(|w| w.contains("file mode")), "{warned:?}");
+    assert_eq!(app.changes.kept_count(), 0);
+}
+
+#[test]
+fn ssh_symlinked_folder_is_refused() {
+    let f = Fixture::new();
+    f.commit("sub/a.txt", "head\n", "sub");
+    f.commit("other/keep.txt", "keep\n", "other");
+    std::fs::remove_dir_all(f.dir.join("sub")).unwrap();
+    std::os::unix::fs::symlink(f.dir.join("other"), f.dir.join("sub")).unwrap();
+    let (mut app, _server, _id) = ssh_review(&f);
+    revert_row(&mut app, "sub/a.txt");
+    assert!(!f.dir.join("other/a.txt").exists());
+    assert_eq!(texts(&app, NoticeLevel::Warning).len(), 1);
+}

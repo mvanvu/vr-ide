@@ -9,14 +9,14 @@
 //! commit to the trash on this machine. vr-git stays read-only: nothing is staged or unstaged.
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
 use ratatui::layout::Rect;
 use vr_core::place::{At, PlaceId};
 use vr_core::{DocError, Document};
-use vr_fs::{PlaceFs, PlaceSave, Seen};
+use vr_fs::{FsOpError, NodeKind, PlaceFs, PlaceSave, Seen};
 use vr_git::{DiffKind, FileStatus, HeadKind, Repo, StatusEntry};
 
 use crate::app::{App, Focus};
@@ -186,6 +186,13 @@ pub enum Refusal {
     TooLarge,
     /// The file changed after it was read; the newer version is kept.
     ChangedMeanwhile,
+    /// The path is not a plain path below the work tree, or a folder on the way is a link: the
+    /// write could land outside the work tree.
+    Outside,
+    /// The file mode cannot be set on a server place.
+    ModeOnServer,
+    /// A server file changed while it was being removed; it is kept under this name.
+    MovedAside(String),
     /// No recovery copy could be written.
     Recovery(String),
     Failed(String),
@@ -201,10 +208,13 @@ pub enum Outcome {
         copies: Vec<PathBuf>,
         /// Paths written with their committed content.
         written: Vec<PathBuf>,
-        /// A path of this machine to move to the trash (done on the UI thread).
-        trash: Option<PathBuf>,
+        /// A path of this machine to move to the trash (done on the UI thread) while it still is
+        /// this version.
+        trash: Option<(PathBuf, Seen)>,
         /// Paths deleted on a server place.
         deleted: Vec<PathBuf>,
+        /// The path that was left as it is after another one was written, and why.
+        failed: Option<(PathBuf, Refusal)>,
     },
     Refused(Refusal),
 }
@@ -214,7 +224,8 @@ struct RevertAnswer {
     outcome: Outcome,
 }
 
-/// A test hook run on the revert thread right before the write or the removal.
+/// A test hook run on the revert thread right before a write or a removal (`before_write`), or
+/// right before a server delete (`before_delete`).
 #[cfg(test)]
 pub(crate) type BeforeWrite = std::sync::Arc<dyn Fn(&Path) + Send + Sync>;
 
@@ -240,10 +251,12 @@ pub struct ChangesView {
     counters: HashMap<PlaceId, u64>,
     diff_asked: u64,
     diff_rx: Option<Receiver<DiffAnswer>>,
-    keep_rx: Vec<Receiver<(Key, Option<Seen>)>>,
+    keep_rx: Vec<Receiver<(Key, Result<Seen, String>)>>,
     reverts: Vec<(Key, Receiver<RevertAnswer>)>,
     #[cfg(test)]
     pub(crate) before_write: Option<BeforeWrite>,
+    #[cfg(test)]
+    pub(crate) before_delete: Option<BeforeWrite>,
 }
 
 impl ChangesView {
@@ -629,8 +642,8 @@ fn read_diff(
     let new = match buffer {
         Some(b) => b,
         None if c.missing => Vec::new(),
-        None => match read_now(fs, &At::new(c.place, c.abs()), max) {
-            Ok(Some(b)) => b,
+        None => match read_current(fs, &At::new(c.place, c.abs()), max) {
+            Ok(Some((now, _))) => now.bytes,
             Ok(None) => Vec::new(),
             Err(Refusal::TooLarge) => return DiffBody::TooLarge,
             Err(Refusal::Failed(e)) => return DiffBody::Failed(e),
@@ -647,15 +660,42 @@ fn read_diff(
     DiffBody::Lines(vr_git::unified(&old, &new, CONTEXT))
 }
 
-/// The bytes of a file now: `None` when it is absent. A folder or a special file is left to
-/// git; a server file that is not text is [`Refusal::BinaryOnServer`].
-fn read_now(fs: &PlaceFs, at: &At, max: usize) -> Result<Option<Vec<u8>>, Refusal> {
+/// A file as it is now: its bytes and, on this machine, git's executable bit.
+struct Current {
+    bytes: Vec<u8>,
+    /// `None` on a server place, whose file mode is not read.
+    exec: Option<bool>,
+}
+
+/// The file at `at` now and its version: `None` when it is absent. The version is taken
+/// before the bytes, so a write in between makes a later write against it refuse; on a
+/// server place the version the bytes came with is used.
+fn read_now(fs: &PlaceFs, at: &At, max: usize) -> Result<(Seen, Option<Current>), Refusal> {
+    let seen = fs
+        .seen(at)
+        .map_err(|e| Refusal::Failed(sanitize(&e.to_string())))?;
+    Ok(match read_current(fs, at, max)? {
+        Some((now, Some(read))) => (read, Some(now)),
+        Some((now, None)) => (seen, Some(now)),
+        None => (seen, None),
+    })
+}
+
+/// The file at `at` now: `None` when it is absent; on a server place with the version of the
+/// bytes read. A folder, a link or a special file is left to git. Open documents are not
+/// touched: a server file is read without the document state its open tabs share.
+fn read_current(
+    fs: &PlaceFs,
+    at: &At,
+    max: usize,
+) -> Result<Option<(Current, Option<Seen>)>, Refusal> {
+    let failed = |e: &dyn std::fmt::Display| Refusal::Failed(sanitize(&e.to_string()));
     if let Some(p) = at.local() {
         let p = p.as_path();
         let meta = match std::fs::symlink_metadata(p) {
             Ok(m) => m,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(Refusal::Failed(sanitize(&e.to_string()))),
+            Err(e) => return Err(failed(&e)),
         };
         if !meta.is_file() {
             return Err(Refusal::LeftToGit);
@@ -663,21 +703,28 @@ fn read_now(fs: &PlaceFs, at: &At, max: usize) -> Result<Option<Vec<u8>>, Refusa
         if meta.len() > max as u64 {
             return Err(Refusal::TooLarge);
         }
-        return std::fs::read(p)
-            .map(Some)
-            .map_err(|e| Refusal::Failed(sanitize(&e.to_string())));
+        let bytes = std::fs::read(p).map_err(|e| failed(&e))?;
+        if bytes.len() > max {
+            return Err(Refusal::TooLarge);
+        }
+        let exec = std::os::unix::fs::PermissionsExt::mode(&meta.permissions()) & 0o100 != 0;
+        let exec = Some(exec);
+        return Ok(Some((Current { bytes, exec }, None)));
     }
-    if fs.is_dir(at) {
-        return Err(Refusal::LeftToGit);
-    }
-    match fs.open_doc(at, 0, false) {
-        Ok(doc) => doc
-            .to_bytes()
-            .map(Some)
-            .map_err(|_| Refusal::BinaryOnServer),
-        Err(DocError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(DocError::Binary | DocError::NotUtf8ReadOnly) => Err(Refusal::BinaryOnServer),
-        Err(e) => Err(Refusal::Failed(sanitize(&e.to_string()))),
+    match fs.read_bytes(at, max as u64) {
+        Ok((bytes, seen)) if bytes.len() <= max => {
+            Ok(Some((Current { bytes, exec: None }, Some(seen))))
+        }
+        Ok(_) => Err(Refusal::TooLarge),
+        Err(DocError::Io(e)) => match e.kind() {
+            std::io::ErrorKind::NotFound => Ok(None),
+            std::io::ErrorKind::FileTooLarge => Err(Refusal::TooLarge),
+            std::io::ErrorKind::IsADirectory | std::io::ErrorKind::InvalidInput => {
+                Err(Refusal::LeftToGit)
+            }
+            _ => Err(failed(&e)),
+        },
+        Err(e) => Err(failed(&e)),
     }
 }
 
@@ -793,7 +840,8 @@ fn keep_change(app: &mut App, change: Change) {
         app.changes.keep_rx.push(rx);
         let at = At::new(change.place, change.abs());
         std::thread::spawn(move || {
-            let _ = tx.send((key, fs.seen(&at).ok()));
+            let seen = fs.seen(&at).map_err(|e| sanitize(&e.to_string()));
+            let _ = tx.send((key, seen));
         });
     }
     app.changes.rebuild();
@@ -801,13 +849,21 @@ fn keep_change(app: &mut App, change: Change) {
 }
 
 fn poll_keeps(app: &mut App) {
+    let mut failed = Vec::new();
     let view = &mut app.changes;
     let mut i = 0;
     while i < view.keep_rx.len() {
         match view.keep_rx[i].try_recv() {
-            Ok((key, seen)) => {
+            Ok((key, Ok(seen))) => {
                 if let Some(k) = view.kept.get_mut(&key) {
-                    k.seen = seen;
+                    k.seen = Some(seen);
+                }
+                view.keep_rx.swap_remove(i);
+            }
+            // Without the version kept, a later edit could not show the row again: not kept.
+            Ok((key, Err(e))) => {
+                if view.kept.remove(&key).is_some() {
+                    failed.push((key, e));
                 }
                 view.keep_rx.swap_remove(i);
             }
@@ -816,6 +872,21 @@ fn poll_keeps(app: &mut App) {
                 view.keep_rx.swap_remove(i);
             }
         }
+    }
+    if failed.is_empty() {
+        return;
+    }
+    app.changes.rebuild();
+    app.dirty = true;
+    for (key, e) in failed {
+        let path = app
+            .changes
+            .changes
+            .iter()
+            .find(|c| c.key() == key)
+            .map_or_else(|| key.1.display().to_string(), Change::label);
+        let path = sanitize(&path);
+        app.warn(app.tf("changes.keep_failed", &[("path", &path), ("error", &e)]));
     }
 }
 
@@ -883,6 +954,8 @@ pub fn answer_revert(app: &mut App, change: Change) {
         max: max_file(app, change.place),
         #[cfg(test)]
         before_write: app.changes.before_write.clone(),
+        #[cfg(test)]
+        before_delete: app.changes.before_delete.clone(),
     };
     let (tx, rx) = mpsc::channel();
     app.changes.reverts.push((change.key(), rx));
@@ -900,6 +973,54 @@ struct RevertJob {
     max: usize,
     #[cfg(test)]
     before_write: Option<BeforeWrite>,
+    #[cfg(test)]
+    before_delete: Option<BeforeWrite>,
+}
+
+/// One path a revert changes, planned and checked before anything is written.
+enum Step {
+    /// Write the committed bytes and git's executable bit over the version `seen`.
+    Restore {
+        abs: PathBuf,
+        head: Vec<u8>,
+        exec: bool,
+        seen: Seen,
+        /// The content now, copied to recovery before anything is written; `None` when the
+        /// file is absent or only its mode differs.
+        current: Option<Vec<u8>>,
+        /// Absent folders to make first, outermost first.
+        missing: Vec<PathBuf>,
+    },
+    /// Remove a path the last commit does not hold, while it still is the version read.
+    Remove {
+        abs: PathBuf,
+        seen: Seen,
+        current: Vec<u8>,
+    },
+}
+
+impl Step {
+    fn abs(&self) -> &Path {
+        match self {
+            Step::Restore { abs, .. } | Step::Remove { abs, .. } => abs,
+        }
+    }
+
+    fn current(&self) -> Option<&[u8]> {
+        match self {
+            Step::Restore { current, .. } => current.as_deref(),
+            Step::Remove { current, .. } => Some(current),
+        }
+    }
+}
+
+/// What a path is, a link not followed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Absent,
+    Dir,
+    File,
+    Link,
 }
 
 impl RevertJob {
@@ -907,6 +1028,8 @@ impl RevertJob {
         self.steps(repo, fs, c).unwrap_or_else(Outcome::Refused)
     }
 
+    /// Every check of every path first, then every recovery copy, then the writes: a refusal
+    /// before the first write leaves everything as it was.
     fn steps(&self, repo: &Repo, fs: &PlaceFs, c: &Change) -> Result<Outcome, Refusal> {
         // Git must report the path as the user confirmed it.
         let status = repo
@@ -919,24 +1042,39 @@ impl RevertJob {
         if !c.revertible() {
             return Err(Refusal::LeftToGit);
         }
-        let mut done = Done::default();
+        let mut plan = Vec::new();
         match &c.status {
             FileStatus::Untracked | FileStatus::Added => {
-                if c.missing {
-                    return Ok(Outcome::Same);
-                }
-                self.remove(fs, c, &c.abs(), &mut done)?;
-            }
-            FileStatus::Renamed { from } => {
-                self.restore(repo, fs, c, from, &mut done)?;
                 if !c.missing {
-                    self.remove(fs, c, &c.abs(), &mut done)?;
+                    plan.extend(self.plan_remove(fs, c, &c.rel)?);
                 }
             }
-            _ => {
-                if self.restore(repo, fs, c, &c.rel, &mut done)? {
-                    return Ok(Outcome::Same);
+            // The old path first: when removing the new one fails, both still exist.
+            FileStatus::Renamed { from } => {
+                plan.extend(self.plan_restore(repo, fs, c, from)?);
+                if !c.missing {
+                    plan.extend(self.plan_remove(fs, c, &c.rel)?);
                 }
+            }
+            _ => plan.extend(self.plan_restore(repo, fs, c, &c.rel)?),
+        }
+        if plan.is_empty() {
+            return Ok(Outcome::Same);
+        }
+        let mut done = Done::default();
+        for step in &plan {
+            if let Some(bytes) = step.current() {
+                done.copies.push(self.copy(step.abs(), bytes)?);
+            }
+        }
+        for step in plan {
+            let abs = step.abs().to_path_buf();
+            if let Err(r) = self.apply(fs, c, step, &mut done) {
+                if done.changed_nothing() {
+                    return Err(r);
+                }
+                done.failed = Some((abs, r));
+                break;
             }
         }
         Ok(Outcome::Done {
@@ -944,18 +1082,20 @@ impl RevertJob {
             written: done.written,
             trash: done.trash,
             deleted: done.deleted,
+            failed: done.failed,
         })
     }
 
-    /// Puts the committed content of `rel` back. True when the file holds it already.
-    fn restore(
+    /// Plans putting the committed content and mode of `rel` back: `None` when the file holds
+    /// them already.
+    fn plan_restore(
         &self,
         repo: &Repo,
         fs: &PlaceFs,
         c: &Change,
         rel: &Path,
-        done: &mut Done,
-    ) -> Result<bool, Refusal> {
+    ) -> Result<Option<Step>, Refusal> {
+        let missing = inside(fs, c, rel)?;
         let head = match repo.head_blob(rel) {
             Ok(Some(h)) => h,
             Ok(None) => return Err(Refusal::LeftToGit),
@@ -965,88 +1105,148 @@ impl RevertJob {
         if !matches!(head.kind, HeadKind::File | HeadKind::Executable) {
             return Err(Refusal::LeftToGit);
         }
-        let abs = c.workdir.join(rel);
-        let at = At::new(c.place, &abs);
-        // The version first, then the content: a write in between makes the write refuse.
-        let seen = fs
-            .seen(&at)
-            .map_err(|e| Refusal::Failed(sanitize(&e.to_string())))?;
-        let current = read_now(fs, &at, self.max)?;
-        if current.as_deref() == Some(head.bytes.as_slice()) {
-            return Ok(true);
-        }
-        if current.is_some()
-            && repo
-                .has_filter(rel)
-                .map_err(|e| Refusal::Failed(sanitize(&e.to_string())))?
+        // The committed bytes of a filtered file (git-lfs, git-crypt) are not its content,
+        // whether the file is there or not.
+        if repo
+            .has_filter(rel)
+            .map_err(|e| Refusal::Failed(sanitize(&e.to_string())))?
         {
             return Err(Refusal::Filter);
         }
-        let local = at.local();
-        if local.is_none() && is_binary(&head.bytes) {
+        let abs = c.workdir.join(rel);
+        let at = At::new(c.place, &abs);
+        let on_server = at.local().is_none();
+        if on_server && is_binary(&head.bytes) {
             return Err(Refusal::BinaryOnServer);
         }
-        if let Some(cur) = &current {
-            done.copies.push(self.copy(&abs, cur)?);
-        }
+        let exec = matches!(head.kind, HeadKind::Executable);
+        let (seen, now) = read_now(fs, &at, self.max)?;
+        let current = match now {
+            Some(now) if now.bytes == head.bytes => match now.exec {
+                Some(e) if e == exec => return Ok(None),
+                // Only the mode differs: the bytes stay, so there is nothing to copy.
+                Some(_) => None,
+                // git lists the file, so its mode differs, and a server place cannot set it.
+                None => return Err(Refusal::ModeOnServer),
+            },
+            Some(now) => Some(now.bytes),
+            // A server place makes a new file without the executable bit.
+            None if on_server && exec => return Err(Refusal::ModeOnServer),
+            None => None,
+        };
+        Ok(Some(Step::Restore {
+            abs,
+            head: head.bytes,
+            exec,
+            seen,
+            current,
+            missing,
+        }))
+    }
+
+    /// Plans removing `rel`, which the last commit does not hold: `None` when it is absent.
+    fn plan_remove(&self, fs: &PlaceFs, c: &Change, rel: &Path) -> Result<Option<Step>, Refusal> {
+        inside(fs, c, rel)?;
+        let abs = c.workdir.join(rel);
+        let (seen, now) = read_now(fs, &At::new(c.place, &abs), self.max)?;
+        Ok(now.map(|now| Step::Remove {
+            abs,
+            seen,
+            current: now.bytes,
+        }))
+    }
+
+    /// Runs one planned step; a refusal leaves that step's path as it was.
+    fn apply(&self, fs: &PlaceFs, c: &Change, step: Step, done: &mut Done) -> Result<(), Refusal> {
         #[cfg(test)]
         if let Some(hook) = &self.before_write {
-            hook(&abs);
+            hook(step.abs());
         }
-        let written = match &local {
-            Some(p) => match seen.as_local() {
-                Some(version) => vr_core::write_bytes_if_seen(p, &head.bytes, version),
-                None => Err(DocError::NotLocal),
-            },
-            // A document without a path of its own: the server compares `seen` with the
-            // version at `at` only.
-            None => {
-                Document::from_bytes(Path::new(""), head.bytes.clone(), 0).and_then(|mut doc| {
-                    fs.save_doc(&mut doc, PlaceSave::AsSeen(&at, &seen))
-                        .map(|_| ())
-                })
+        match step {
+            Step::Restore {
+                abs,
+                head,
+                exec,
+                seen,
+                missing,
+                ..
+            } => {
+                let at = At::new(c.place, &abs);
+                let made = make_dirs(fs, c, &missing)?;
+                let written = match at.local() {
+                    Some(p) => match seen.as_local() {
+                        Some(version) => vr_core::write_bytes_if_seen(&p, &head, version, exec),
+                        None => Err(DocError::NotLocal),
+                    },
+                    // A document without a path of its own: the server compares `seen` with
+                    // the version at `at` only.
+                    None => Document::from_bytes(Path::new(""), head, 0).and_then(|mut doc| {
+                        fs.save_doc(&mut doc, PlaceSave::AsSeen(&at, &seen))
+                            .map(|_| ())
+                    }),
+                };
+                let refusal = match written {
+                    Ok(()) => {
+                        done.written.push(abs);
+                        return Ok(());
+                    }
+                    Err(DocError::ChangedOnDisk) => Refusal::ChangedMeanwhile,
+                    Err(DocError::Binary | DocError::NotUtf8ReadOnly) => Refusal::BinaryOnServer,
+                    Err(e) => Refusal::Failed(sanitize(&e.to_string())),
+                };
+                remove_made_dirs(c.place, &made);
+                Err(refusal)
             }
-        };
-        match written {
-            Ok(()) => {
-                done.written.push(abs);
-                Ok(false)
+            Step::Remove {
+                abs, seen, current, ..
+            } => {
+                let at = At::new(c.place, &abs);
+                if at.local().is_some() {
+                    done.trash = Some((abs, seen));
+                    return Ok(());
+                }
+                self.delete_on_server(fs, &at, &abs, &current)?;
+                done.deleted.push(abs);
+                Ok(())
             }
-            Err(DocError::ChangedOnDisk) => Err(Refusal::ChangedMeanwhile),
-            Err(DocError::Binary | DocError::NotUtf8ReadOnly) => Err(Refusal::BinaryOnServer),
-            Err(e) => Err(Refusal::Failed(sanitize(&e.to_string()))),
         }
     }
 
-    /// Keeps a copy of a path the last commit does not hold, then removes it: to the trash on
-    /// this machine (by the UI thread); deleted on a server while its version is the one copied.
-    fn remove(&self, fs: &PlaceFs, c: &Change, abs: &Path, done: &mut Done) -> Result<(), Refusal> {
-        let at = At::new(c.place, abs);
-        let seen = fs
-            .seen(&at)
-            .map_err(|e| Refusal::Failed(sanitize(&e.to_string())))?;
-        let Some(current) = read_now(fs, &at, self.max)? else {
-            return Ok(());
+    /// Deletes a server file only while it holds `current`, the bytes copied: it is moved
+    /// aside under a name no other writer uses, checked there, then deleted. A write that
+    /// comes after the move makes a new file at the path, which stays; a moved file that
+    /// differs is put back.
+    fn delete_on_server(
+        &self,
+        fs: &PlaceFs,
+        at: &At,
+        abs: &Path,
+        current: &[u8],
+    ) -> Result<(), Refusal> {
+        let failed = |e: &dyn std::fmt::Display| Refusal::Failed(sanitize(&e.to_string()));
+        let aside_path = aside_name(abs);
+        let aside = At::new(at.place(), &aside_path);
+        match fs.rename(at, &aside) {
+            Ok(()) => {}
+            Err(FsOpError::NotFound(_)) => return Err(Refusal::ChangedMeanwhile),
+            Err(e) => return Err(failed(&e)),
+        }
+        let put_back = |why: Refusal| match fs.rename(&aside, at) {
+            Ok(()) => why,
+            Err(_) => Refusal::MovedAside(sanitize(&aside_path.display().to_string())),
         };
-        done.copies.push(self.copy(abs, &current)?);
+        let held = fs.read_bytes(&aside, self.max as u64);
+        if !matches!(&held, Ok((bytes, _)) if bytes.as_slice() == current) {
+            return Err(put_back(Refusal::ChangedMeanwhile));
+        }
         #[cfg(test)]
-        if let Some(hook) = &self.before_write {
+        if let Some(hook) = &self.before_delete {
             hook(abs);
         }
-        if at.local().is_some() {
-            done.trash = Some(abs.to_path_buf());
-            return Ok(());
-        }
-        if fs.seen(&at).ok().as_ref() != Some(&seen) {
-            return Err(Refusal::ChangedMeanwhile);
-        }
-        match fs.delete(std::slice::from_ref(&at)).pop() {
-            Some((_, Ok(()))) => {
-                done.deleted.push(abs.to_path_buf());
-                Ok(())
-            }
-            Some((_, Err(e))) => Err(Refusal::Failed(sanitize(&e.to_string()))),
-            None => Err(Refusal::Failed("nothing deleted".into())),
+        match fs.delete(std::slice::from_ref(&aside)).pop() {
+            Some((_, Ok(()))) => Ok(()),
+            Some((_, Err(e))) => Err(put_back(failed(&e))),
+            None => Err(put_back(failed(&"nothing deleted"))),
         }
     }
 
@@ -1062,12 +1262,138 @@ impl RevertJob {
     }
 }
 
+/// A name next to `abs` for a server file being removed: hidden, and unique to this process
+/// and moment, so no other writer writes to it.
+fn aside_name(abs: &Path) -> PathBuf {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    abs.with_file_name(format!(".vr-ide-revert-{}-{nanos}", std::process::id()))
+}
+
+/// Proves that `rel` names a path below the work tree that no link leads away from: plain
+/// names only, every folder on the way a real folder or absent, and the file itself no link.
+/// Returns the absent folders, outermost first.
+fn inside(fs: &PlaceFs, c: &Change, rel: &Path) -> Result<Vec<PathBuf>, Refusal> {
+    let mut names = Vec::new();
+    for part in rel.components() {
+        match part {
+            Component::Normal(n) => names.push(n),
+            _ => return Err(Refusal::Outside),
+        }
+    }
+    let Some((file, folders)) = names.split_last() else {
+        return Err(Refusal::Outside);
+    };
+    let mut p = c.workdir.clone();
+    let mut missing = Vec::new();
+    for name in folders {
+        p.push(name);
+        if !missing.is_empty() {
+            missing.push(p.clone());
+            continue;
+        }
+        match kind_of(fs, c, &p)? {
+            Kind::Dir => {}
+            Kind::Absent => missing.push(p.clone()),
+            Kind::Link => return Err(Refusal::Outside),
+            Kind::File => return Err(Refusal::LeftToGit),
+        }
+    }
+    p.push(file);
+    if missing.is_empty() && kind_of(fs, c, &p)? == Kind::Link {
+        return Err(Refusal::LeftToGit);
+    }
+    Ok(missing)
+}
+
+/// What `p` is, a link not followed. On a server place the opened folder and the folders
+/// above it are the ones the user opened, and the helper keeps every call inside the opened
+/// folder; a path beside it is refused.
+fn kind_of(fs: &PlaceFs, c: &Change, p: &Path) -> Result<Kind, Refusal> {
+    let failed = |e: &dyn std::fmt::Display| Refusal::Failed(sanitize(&e.to_string()));
+    let at = At::new(c.place, p);
+    if let Some(l) = at.local() {
+        return match std::fs::symlink_metadata(l.as_path()) {
+            Ok(m) if m.file_type().is_symlink() => Ok(Kind::Link),
+            Ok(m) if m.is_dir() => Ok(Kind::Dir),
+            Ok(_) => Ok(Kind::File),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Kind::Absent),
+            Err(e) => Err(failed(&e)),
+        };
+    }
+    if c.root.starts_with(p) {
+        return Ok(Kind::Dir);
+    }
+    let Some(parent) = p.parent().filter(|d| d.starts_with(&c.root)) else {
+        return Err(Refusal::Outside);
+    };
+    let nodes = fs
+        .children(
+            &At::new(c.place, &c.root),
+            &At::new(c.place, parent),
+            true,
+            true,
+        )
+        .map_err(|e| failed(&e))?;
+    Ok(match nodes.iter().find(|n| n.at == at).map(|n| n.kind) {
+        None => Kind::Absent,
+        Some(NodeKind::Dir) => Kind::Dir,
+        Some(NodeKind::File) => Kind::File,
+        Some(NodeKind::Symlink(_)) => Kind::Link,
+    })
+}
+
+/// Makes the absent folders `dirs`, outermost first, each proved a real folder once made.
+/// Returns the folders it made.
+fn make_dirs(fs: &PlaceFs, c: &Change, dirs: &[PathBuf]) -> Result<Vec<PathBuf>, Refusal> {
+    let mut made = Vec::new();
+    for d in dirs {
+        let at = At::new(c.place, d);
+        let r = match at.local() {
+            Some(l) => std::fs::create_dir(l.as_path()).map_err(|e| e.to_string()),
+            None => fs.create_dir(&at).map_err(|e| e.to_string()),
+        };
+        // A folder made by another writer meanwhile does as well, if it is a real one.
+        let kind = kind_of(fs, c, d);
+        if r.is_ok() {
+            made.push(d.clone());
+        }
+        let refusal = match (r, kind) {
+            (_, Ok(Kind::Dir)) => continue,
+            (Err(e), _) => Refusal::Failed(sanitize(&e)),
+            (Ok(()), Ok(_)) => Refusal::Outside,
+            (Ok(()), Err(r)) => r,
+        };
+        remove_made_dirs(c.place, &made);
+        return Err(refusal);
+    }
+    Ok(made)
+}
+
+/// Takes back the folders a refused write made, innermost first, while they are empty. A
+/// server place keeps them: they hold nothing.
+fn remove_made_dirs(place: PlaceId, made: &[PathBuf]) {
+    for d in made.iter().rev() {
+        if let Some(l) = At::new(place, d).local() {
+            let _ = std::fs::remove_dir(l.as_path());
+        }
+    }
+}
+
 #[derive(Default)]
 struct Done {
     copies: Vec<PathBuf>,
     written: Vec<PathBuf>,
-    trash: Option<PathBuf>,
+    trash: Option<(PathBuf, Seen)>,
     deleted: Vec<PathBuf>,
+    failed: Option<(PathBuf, Refusal)>,
+}
+
+impl Done {
+    fn changed_nothing(&self) -> bool {
+        self.written.is_empty() && self.deleted.is_empty() && self.trash.is_none()
+    }
 }
 
 fn poll_reverts(app: &mut App) {
@@ -1095,23 +1421,9 @@ fn poll_reverts(app: &mut App) {
 fn finish_revert(app: &mut App, change: Change, outcome: Outcome) {
     let path = sanitize(&change.label());
     match outcome {
-        Outcome::Same => {
-            keep_change(app, change);
-            app.info(app.tf("changes.same", &[("path", &path)]));
-        }
+        Outcome::Same => app.info(app.tf("changes.same", &[("path", &path)])),
         Outcome::Refused(r) => {
-            let text = match r {
-                Refusal::ListChanged => app.tf("changes.refused_list", &[("path", &path)]),
-                Refusal::LeftToGit => app.tf("changes.refused_git", &[("path", &path)]),
-                Refusal::Filter => app.tf("changes.refused_filter", &[("path", &path)]),
-                Refusal::BinaryOnServer => app.tf("changes.refused_binary", &[("path", &path)]),
-                Refusal::TooLarge => app.tf("changes.refused_large", &[("path", &path)]),
-                Refusal::ChangedMeanwhile => app.tf("changes.refused_changed", &[("path", &path)]),
-                Refusal::Recovery(e) => app.tf("changes.refused_recovery", &[("error", &e)]),
-                Refusal::Failed(e) => {
-                    app.tf("changes.refused_failed", &[("path", &path), ("error", &e)])
-                }
-            };
+            let text = refusal_text(app, r, &path);
             app.warn(text);
         }
         Outcome::Done {
@@ -1119,18 +1431,13 @@ fn finish_revert(app: &mut App, change: Change, outcome: Outcome) {
             written,
             trash,
             deleted,
+            mut failed,
         } => {
             let mut removed = deleted;
-            if let Some(p) = trash {
-                match app.trash.trash(std::slice::from_ref(&p)).pop() {
-                    Some((_, Ok(()))) => removed.push(p),
-                    Some((_, Err(e))) => {
-                        let e = sanitize(&e.to_string());
-                        app.warn(
-                            app.tf("changes.refused_failed", &[("path", &path), ("error", &e)]),
-                        );
-                    }
-                    None => {}
+            if let Some((p, seen)) = trash {
+                match trash_if_seen(app, change.place, &p, &seen) {
+                    Ok(()) => removed.push(p),
+                    Err(r) => failed = Some((p, r)),
                 }
             }
             for p in &written {
@@ -1160,15 +1467,81 @@ fn finish_revert(app: &mut App, change: Change, outcome: Outcome) {
                 .first()
                 .map_or_else(String::new, |f| f.display().to_string());
             let args: [(&str, &dyn std::fmt::Display); 2] = [("path", &path), ("file", &file)];
-            let text = if written.is_empty() {
-                app.tf("changes.removed", &args)
-            } else {
-                app.tf("changes.reverted", &args)
-            };
-            app.info(text);
+            match failed {
+                // Nothing was changed: the refusal says so.
+                Some((_, r)) if written.is_empty() && removed.is_empty() => {
+                    let text = refusal_text(app, r, &path);
+                    app.warn(text);
+                }
+                Some((p, r)) => {
+                    let left = sanitize(
+                        &p.strip_prefix(&change.root)
+                            .unwrap_or(&p)
+                            .display()
+                            .to_string(),
+                    );
+                    let error = why(app, r, &left);
+                    app.warn(app.tf(
+                        "changes.partial",
+                        &[
+                            ("path", &path),
+                            ("left", &left),
+                            ("error", &error),
+                            ("file", &file),
+                        ],
+                    ));
+                }
+                None if written.is_empty() => app.info(app.tf("changes.removed", &args)),
+                None if copies.is_empty() => app.info(app.tf("changes.restored", &args)),
+                None => app.info(app.tf("changes.reverted", &args)),
+            }
         }
     }
     refresh(app);
+}
+
+/// Moves a file of this machine to the trash while it still is the version `seen`; a newer
+/// version stays where it is.
+fn trash_if_seen(app: &mut App, place: PlaceId, p: &Path, seen: &Seen) -> Result<(), Refusal> {
+    let failed = |e: &dyn std::fmt::Display| Refusal::Failed(sanitize(&e.to_string()));
+    let Some(local) = At::new(place, p).local() else {
+        return Err(Refusal::LeftToGit);
+    };
+    let now = vr_core::DiskVersion::of_local(&local).map_err(|e| failed(&e))?;
+    if Seen::local(now) != *seen {
+        return Err(Refusal::ChangedMeanwhile);
+    }
+    match app.trash.trash(&[p.to_path_buf()]).pop() {
+        Some((_, Err(e))) => Err(failed(&e)),
+        _ => Ok(()),
+    }
+}
+
+/// The notice of a revert that wrote nothing.
+fn refusal_text(app: &App, r: Refusal, path: &str) -> String {
+    match r {
+        Refusal::ListChanged => app.tf("changes.refused_list", &[("path", &path)]),
+        Refusal::LeftToGit => app.tf("changes.refused_git", &[("path", &path)]),
+        Refusal::Filter => app.tf("changes.refused_filter", &[("path", &path)]),
+        Refusal::BinaryOnServer => app.tf("changes.refused_binary", &[("path", &path)]),
+        Refusal::TooLarge => app.tf("changes.refused_large", &[("path", &path)]),
+        Refusal::ChangedMeanwhile => app.tf("changes.refused_changed", &[("path", &path)]),
+        Refusal::Outside => app.tf("changes.refused_outside", &[("path", &path)]),
+        Refusal::ModeOnServer => app.tf("changes.refused_mode", &[("path", &path)]),
+        Refusal::MovedAside(f) => app.tf("changes.refused_aside", &[("path", &path), ("file", &f)]),
+        Refusal::Recovery(e) => app.tf("changes.refused_recovery", &[("error", &e)]),
+        Refusal::Failed(e) => app.tf("changes.refused_failed", &[("path", &path), ("error", &e)]),
+    }
+}
+
+/// Why the path `left` of a partly done revert was left as it is.
+fn why(app: &App, r: Refusal, left: &str) -> String {
+    match r {
+        Refusal::ChangedMeanwhile => app.t("changes.why_changed").to_string(),
+        Refusal::MovedAside(f) => app.tf("changes.why_aside", &[("file", &f)]),
+        Refusal::Failed(e) | Refusal::Recovery(e) => e,
+        r => refusal_text(app, r, left),
+    }
 }
 
 /// Keys of the focused list. True when the key was taken.

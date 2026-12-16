@@ -402,7 +402,12 @@ pub fn write_bytes_copy(
             let target = dir.join(name);
             match create_private_file(&target) {
                 Ok(mut f) => {
-                    return match f.write_all(bytes).and_then(|()| f.sync_all()) {
+                    // The copy's name must survive a power loss too: its folder is synced.
+                    let synced = f
+                        .write_all(bytes)
+                        .and_then(|()| f.sync_all())
+                        .and_then(|()| sync_dir(dir));
+                    return match synced {
                         Ok(()) => Ok(target),
                         Err(err) => {
                             // A partial copy is no copy.
@@ -428,6 +433,15 @@ fn write_rope(f: &mut std::fs::File, text: &Rope) -> std::io::Result<()> {
         f.write_all(chunk.as_bytes())?;
     }
     f.sync_all()
+}
+
+/// Flushes `dir`'s entries to disk. A file system that cannot sync a folder (`EINVAL`) has
+/// nothing more to flush.
+fn sync_dir(dir: &Path) -> std::io::Result<()> {
+    match std::fs::File::open(dir).and_then(|d| d.sync_all()) {
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => Ok(()),
+        r => r,
+    }
 }
 
 pub(crate) fn create_private_dir(dir: &Path) -> std::io::Result<()> {
