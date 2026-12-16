@@ -341,6 +341,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App, theme: &Theme) {
         .map(|(s, e)| ((s, e), rope.slice(s..e).chars().collect()));
     let bracket = caret.then(|| marks::matching_bracket(rope, head)).flatten();
     let block = marks::current_block(rope, head_line, tw);
+    let mut blank_next = marks::NextIndent::default();
     // Find bar matches (sorted, non-overlapping): a binary search per drawn cell.
     let matches: &[(usize, usize)] = if app.find.open {
         &app.find.matches
@@ -519,9 +520,12 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App, theme: &Theme) {
         });
         // A blank line carries the guides of the next code line so a block reads as one run.
         if indent.is_none() && !is_long(line) {
-            let next = marks::next_code_indent(rope, ln, tw).unwrap_or(0);
+            let next = blank_next.at(rope, ln, tw);
             for col in (tw..next).step_by(tw) {
-                if col < skip || col >= skip + text_w || selected(line_start + col) {
+                if col < skip
+                    || col >= skip + text_w
+                    || marks::char_at_col(line, col, tw).is_some_and(|i| selected(line_start + i))
+                {
                     continue;
                 }
                 let style = if block.is_some_and(|b| b.guide_at(ln, col)) {

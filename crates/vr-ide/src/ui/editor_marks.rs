@@ -185,13 +185,63 @@ pub fn indent_cols(line: RopeSlice, tab_width: usize) -> Option<usize> {
     None
 }
 
-/// Indent of the first code line after `line` (within [`MAX_BLOCK_LINES`] lines); the guides of
-/// a blank line follow it.
-pub fn next_code_indent(rope: &Rope, line: usize, tab_width: usize) -> Option<usize> {
+/// Indent of the first code line after `line` (within [`MAX_BLOCK_LINES`] lines) and that
+/// line's index; the guides of a blank line follow it.
+pub fn next_code_indent(rope: &Rope, line: usize, tab_width: usize) -> Option<(usize, usize)> {
     let tw = tab_width.max(1);
     (line + 1..rope.len_lines())
         .take(MAX_BLOCK_LINES)
-        .find_map(|l| indent_cols(rope.line(l), tw))
+        .find_map(|l| indent_cols(rope.line(l), tw).map(|i| (l, i)))
+}
+
+/// [`next_code_indent`] for a run of rows: a scan answers every blank row up to the code line
+/// it found, so a long blank run costs one scan.
+#[derive(Default)]
+pub struct NextIndent {
+    until: usize,
+    indent: usize,
+    pub scans: usize,
+}
+
+impl NextIndent {
+    /// Indent the guides of blank line `line` follow (0 when no code line follows).
+    pub fn at(&mut self, rope: &Rope, line: usize, tab_width: usize) -> usize {
+        if line < self.until {
+            return self.indent;
+        }
+        self.scans += 1;
+        match next_code_indent(rope, line, tab_width) {
+            Some((l, i)) => {
+                (self.until, self.indent) = (l, i);
+                i
+            }
+            None => {
+                // Nothing follows within reach; the answer holds only when the file ends there.
+                let end = rope.len_lines();
+                self.until = if end - line <= MAX_BLOCK_LINES {
+                    end
+                } else {
+                    0
+                };
+                self.indent = 0;
+                0
+            }
+        }
+    }
+}
+
+/// Char index in `line` of the char covering display column `col`; none past the text.
+pub fn char_at_col(line: RopeSlice, col: usize, tab_width: usize) -> Option<usize> {
+    let tw = tab_width.max(1);
+    let mut c0 = 0;
+    for (i, c) in line.chars().take(content_len(line)).enumerate() {
+        let w = if c == '\t' { tw - c0 % tw } else { 1 };
+        if col < c0 + w {
+            return Some(i);
+        }
+        c0 += w;
+    }
+    None
 }
 
 /// The indent block holding the cursor: the guide column and the first and last line it runs
@@ -304,9 +354,25 @@ mod tests {
     }
 
     #[test]
+    fn a_blank_run_costs_one_scan() {
+        let text = format!("a {{\n{}    b\n", "\n".repeat(500));
+        let r = Rope::from_str(&text);
+        let mut n = NextIndent::default();
+        for l in 1..=500 {
+            assert_eq!(n.at(&r, l, 4), 4);
+        }
+        assert_eq!(n.scans, 1);
+        assert_eq!(
+            char_at_col(Rope::from_str("\t  x").slice(..), 5, 4),
+            Some(2)
+        );
+        assert_eq!(char_at_col(Rope::from_str("\t").slice(..), 4, 4), None);
+    }
+
+    #[test]
     fn blank_line_follows_the_next_code_indent() {
         let r = Rope::from_str("a {\n\n    b\n\n");
-        assert_eq!(next_code_indent(&r, 1, 4), Some(4));
+        assert_eq!(next_code_indent(&r, 1, 4), Some((2, 4)));
         assert_eq!(next_code_indent(&r, 3, 4), None);
     }
 

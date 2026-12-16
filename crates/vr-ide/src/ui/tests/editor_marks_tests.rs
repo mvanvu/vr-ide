@@ -113,3 +113,23 @@ fn indent_guides_mark_stops_and_the_current_block_is_brighter() {
     assert_eq!(buf[(x0 + 4, y0 + 2)].fg, th.indent_guide.fg.unwrap());
     assert_eq!(buf[(x0 + 4, y0 + 3)].fg, th.indent_guide.fg.unwrap());
 }
+
+#[test]
+fn blank_line_guides_follow_display_columns_inside_a_selection() {
+    // Line 1 is a tab and a space; the code line after it asks for a stop at column 4, which
+    // is the space (char 1 of the line, not char 4).
+    let text = "a {\n\t \n\t\tb\n";
+    let th = theme();
+    let (_d, _p, mut app, _) = app_with_file(text);
+    put_cursor(&mut app, 0);
+    let (buf, x0, y0) = shot(&mut app, &th);
+    assert_eq!(buf[(x0 + 4, y0 + 1)].symbol(), "│", "guide on the stop");
+    app.docs[0].buffer.set_selection(Selection::single(5, 6));
+    let (buf, x0, y0) = shot(&mut app, &th);
+    assert_ne!(
+        buf[(x0 + 4, y0 + 1)].symbol(),
+        "│",
+        "selected cell keeps its look"
+    );
+    assert_eq!(buf[(x0 + 4, y0 + 1)].bg, th.selection.bg.unwrap());
+}
