@@ -1398,7 +1398,7 @@ fn double_and_triple_click_select_a_word_and_a_line() {
     click(&mut app, x, 300);
     assert_eq!(
         clip.contents().as_deref(),
-        Some("docs  src  README.md  run.sh\n")
+        Some("docs  src  README.md  run.sh")
     );
     // A fourth click starts over: a single click, nothing new copied.
     clip.set("kept").unwrap();

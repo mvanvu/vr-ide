@@ -56,7 +56,7 @@ fn word_and_line_selection() {
     assert_eq!(term.selection_text().as_deref(), Some("beta-gamma delta"));
 
     term.select_start(SelectionKind::Line, 1, 3);
-    assert_eq!(term.selection_text().as_deref(), Some("second line\n"));
+    assert_eq!(term.selection_text().as_deref(), Some("second line"));
     let span = term.snapshot().selection.expect("line selection shown");
     assert_eq!(span.start, (1, 0));
     assert_eq!(span.end.0, 1);
@@ -71,7 +71,7 @@ fn a_wrapped_line_is_copied_without_a_newline() {
     assert_eq!(term.selection_text().as_deref(), Some("abcdefghijKLMNO"));
     // A triple click on either row takes the whole wrapped line.
     term.select_start(SelectionKind::Line, 1, 0);
-    assert_eq!(term.selection_text().as_deref(), Some("abcdefghijKLMNO\n"));
+    assert_eq!(term.selection_text().as_deref(), Some("abcdefghijKLMNO"));
 }
 
 #[test]

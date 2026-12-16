@@ -798,11 +798,19 @@ impl Terminal {
 
     /// The selected text as the emulator reads it: a line that wrapped at the edge joins the
     /// next without a newline, a wide character comes once, trailing blanks of a line are
-    /// left out. `None` when nothing is selected.
+    /// left out. A line selection comes without its final newline, so pasting it never runs it.
+    /// `None` when nothing is selected.
     pub fn selection_text(&self) -> Option<String> {
-        self.term()
-            .selection_to_string()
-            .filter(|text| !text.is_empty())
+        let term = self.term();
+        let mut text = term.selection_to_string()?;
+        let is_line = term
+            .selection
+            .as_ref()
+            .is_some_and(|sel| sel.ty == SelectionType::Lines);
+        if is_line && text.ends_with('\n') {
+            text.pop();
+        }
+        Some(text).filter(|text| !text.is_empty())
     }
 }
 
