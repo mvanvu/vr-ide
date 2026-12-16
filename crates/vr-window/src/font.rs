@@ -50,6 +50,9 @@ const PROBE: &str = "ấầẩẫậắằẳẵặếềểễệốồổỗ�
 /// Largest font size accepted, in points.
 const MAX_SIZE_PT: f32 = 200.0;
 
+/// Size of an icon glyph as a fraction of the cell height.
+const ICON_HEIGHT: f32 = 1.0;
+
 /// Pixels per point at scale 1 (96 dpi).
 const PX_PER_PT: f32 = 96.0 / 72.0;
 
@@ -451,11 +454,12 @@ impl FontSet {
         fit_height(images, height).into()
     }
 
-    /// An icon drawn from the bundled icon font at the size whose advance is `box_width`, centred
-    /// vertically in the cell, so it stays inside one cell whatever the primary family is.
+    /// An icon drawn from the bundled icon font at a size taken from the cell height, centred in
+    /// the cell and narrowed to the cell width when wider, so it stays inside one cell whatever
+    /// the primary family is.
     fn icon(&mut self, cluster: &str, box_width: i32) -> Option<Vec<GlyphImage>> {
         let line_px = (self.font_px * self.config.line_height).round().max(1.0);
-        let px = box_width.max(1) as f32;
+        let px = (self.metrics.height as f32 * ICON_HEIGHT).max(1.0);
         self.shaper.set_metrics(Metrics::new(px, px));
         let (images, own) = self.shape(cluster, crate::icons::FAMILY, GlyphStyle::default());
         self.shaper.set_metrics(Metrics::new(self.font_px, line_px));
@@ -471,10 +475,18 @@ impl FontSet {
                 i
             })
             .collect();
-        Some(fit_height(
-            fit_width(moved, box_width),
-            self.metrics.height as i32,
-        ))
+        let mut fitted = fit_height(fit_width(moved, box_width), self.metrics.height as i32);
+        let left = fitted.iter().map(|i| i.left).min().unwrap_or(0);
+        let right = fitted
+            .iter()
+            .map(|i| i.left + i.width as i32)
+            .max()
+            .unwrap_or(0);
+        let dx = (box_width - (right - left)) / 2 - left;
+        for image in &mut fitted {
+            image.left += dx;
+        }
+        Some(fitted)
     }
 
     /// The images of `cluster` shaped in `family`, and whether every glyph came from that family
@@ -1458,6 +1470,17 @@ mod icon_tests {
                 assert!(
                     images.iter().any(|i| i.data.iter().any(|&a| a > 0)),
                     "{name} is blank"
+                );
+                assert!(
+                    (left + right - m.width as i32).abs() <= 1,
+                    "{name}: ink x {left}..{right} is not centred in {}",
+                    m.width
+                );
+                assert!(
+                    (bottom - top) * 10 >= m.height as i32 * 6,
+                    "{name}: ink height {} of {}",
+                    bottom - top,
+                    m.height
                 );
             }
         }
