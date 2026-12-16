@@ -1,0 +1,87 @@
+# vr-ide shell integration for zsh, `.zshrc`: runs the user's own `.zshrc`, then marks each
+# prompt and command with OSC 133. The user's files are not changed. Modelled on VS Code's
+# shellIntegration-rc.zsh (src/vs/workbench/contrib/terminal/common/scripts/).
+builtin autoload -Uz add-zsh-hook
+
+# Loaded once per shell.
+if [ -n "$VR_IDE_SHELL_INTEGRATION" ]; then
+	ZDOTDIR=$VR_IDE_USER_ZDOTDIR
+	builtin return
+fi
+VR_IDE_SHELL_INTEGRATION=1
+
+# History goes where the user's own setup puts it, not into this folder.
+if [[ "$VR_IDE_INJECTION" == "1" ]]; then
+	HISTFILE=$VR_IDE_USER_ZDOTDIR/.zsh_history
+fi
+
+if [[ "$VR_IDE_INJECTION" == "1" ]]; then
+	if [[ $options[norcs] = off && -f $VR_IDE_USER_ZDOTDIR/.zshrc ]]; then
+		VR_IDE_ZDOTDIR=$ZDOTDIR
+		ZDOTDIR=$VR_IDE_USER_ZDOTDIR
+		. $VR_IDE_USER_ZDOTDIR/.zshrc
+	fi
+fi
+builtin unset VR_IDE_INJECTION
+
+__vr_ide_in_command_execution="1"
+__vr_ide_ran=""
+
+__vr_ide_prompt_start() {
+	builtin printf '\e]133;A\a'
+}
+
+__vr_ide_prompt_end() {
+	builtin printf '\e]133;B\a'
+}
+
+__vr_ide_command_output_start() {
+	builtin printf '\e]133;C\a'
+}
+
+# D with the exit status when a command ran, a bare D for an empty line.
+__vr_ide_command_complete() {
+	if [[ -z "$__vr_ide_ran" ]]; then
+		builtin printf '\e]133;D\a'
+	else
+		builtin printf '\e]133;D;%s\a' "$1"
+	fi
+}
+
+if [[ -o NOUNSET ]]; then
+	if [ -z "${RPROMPT-}" ]; then
+		RPROMPT=""
+	fi
+fi
+
+# Wraps PS1 in the prompt marks (put back before each command, wrapped again after it, so a
+# PS1 the command set is kept).
+__vr_ide_update_prompt() {
+	__vr_ide_prior_prompt="$PS1"
+	__vr_ide_in_command_execution=""
+	PS1="%{$(__vr_ide_prompt_start)%}$PS1%{$(__vr_ide_prompt_end)%}"
+}
+
+__vr_ide_precmd() {
+	builtin local __vr_ide_status="$?"
+	__vr_ide_command_complete "$__vr_ide_status"
+	__vr_ide_ran=""
+	if [ -n "$__vr_ide_in_command_execution" ]; then
+		__vr_ide_update_prompt
+	fi
+}
+
+__vr_ide_preexec() {
+	PS1="$__vr_ide_prior_prompt"
+	__vr_ide_in_command_execution="1"
+	__vr_ide_ran=1
+	__vr_ide_command_output_start
+}
+
+add-zsh-hook precmd __vr_ide_precmd
+add-zsh-hook preexec __vr_ide_preexec
+
+# A shell that is not a login shell reads no `.zlogin`: give ZDOTDIR back here.
+if [[ $options[login] = off && $VR_IDE_USER_ZDOTDIR != $VR_IDE_ZDOTDIR ]]; then
+	ZDOTDIR=$VR_IDE_USER_ZDOTDIR
+fi

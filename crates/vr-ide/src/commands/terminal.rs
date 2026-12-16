@@ -109,6 +109,9 @@ pub const REMOTE_PASTE_MAX: usize = 256 * 1024;
 /// The shell when `$SHELL` is unset or cannot be started.
 const FALLBACK_SHELL: &str = "/bin/sh";
 
+/// The folder in the state folder that holds the shell integration scripts.
+const SHELL_INTEGRATION_DIR: &str = "shell-integration";
+
 /// One terminal tab: the running (or exited) program and what the panel last showed of it.
 pub struct TermTab {
     /// `None` only for a tab made by [`TermTab::fake`] (rendering tests).
@@ -1865,8 +1868,15 @@ fn spawn(
             .filter(|s| !s.is_empty())
             .map(PathBuf::from)
     });
+    // bash and zsh start through vr-ide's shell integration scripts, which mark each command;
+    // unit tests start no such shell and write nothing into the state folder.
+    let extras = SpawnExtras {
+        shell_integration: (!cfg!(test))
+            .then(|| vr_config::state_dir().join(SHELL_INTEGRATION_DIR)),
+        ..SpawnExtras::default()
+    };
     let start = |shell: &Path| {
-        spawn_program(app, output, shell, Vec::new(), cwd, SpawnExtras::default())
+        spawn_program(app, output, shell, Vec::new(), cwd, extras.clone())
             .map(|t| (t, shell.to_path_buf()))
     };
     let fallback = Path::new(FALLBACK_SHELL);
