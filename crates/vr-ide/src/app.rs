@@ -109,6 +109,17 @@ pub const WHEEL_LINES: usize = 3;
 #[cfg(test)]
 pub const NO_FOLDER: &str = "add a workspace folder first (+ Add workspace on the welcome screen)";
 
+/// Which welcome tip this launch shows: the start time in seconds (a fixed one in tests, so
+/// screens do not change between runs).
+fn launch_seed() -> usize {
+    if cfg!(test) {
+        return 0;
+    }
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as usize)
+}
+
 /// Per-tab scroll state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct View {
@@ -147,6 +158,12 @@ pub struct App {
     /// The recent workspaces as the welcome screen lists them, and the check of their folders.
     pub ws_list: commands::welcome_ws::WsView,
     pub ws_sync: commands::welcome_ws::WsSync,
+    /// The welcome line the keyboard selected (workspaces first, then SSH hosts).
+    pub welcome_sel: Option<usize>,
+    /// Whether the last welcome draw showed the workspace lines and the host lines.
+    pub welcome_drawn: std::cell::Cell<(bool, bool)>,
+    /// Picks the key tip of this launch.
+    pub tip_seed: usize,
     /// Open documents, one per tab; `views[i]` belongs to `docs[i]`.
     pub docs: Vec<Document>,
     pub views: Vec<View>,
@@ -341,6 +358,9 @@ impl App {
             recent_workspaces_file: None,
             ws_list: Default::default(),
             ws_sync: Default::default(),
+            welcome_sel: None,
+            welcome_drawn: std::cell::Cell::new((false, false)),
+            tip_seed: launch_seed(),
             docs: Vec::new(),
             views: Vec::new(),
             active: 0,
@@ -1530,6 +1550,9 @@ impl App {
                 return;
             }
         }
+        if commands::welcome_ws::handle_key(self, &key) {
+            return;
+        }
         // Built-in cursor and typing keys come first: the plan keeps them out of the keymap.
         if self.focus == Focus::Editor && commands::edit::handle_builtin_key(self, &key) {
             return;
@@ -1758,6 +1781,8 @@ impl App {
                         .map(|(_, h)| h.clone());
                     match hit {
                         Some(WelcomeHit::AddWorkspace) => self.add_workspace_action(),
+                        Some(WelcomeHit::ConnectSsh) => commands::welcome_ws::connect_ssh(self),
+                        Some(WelcomeHit::Ssh(id)) => commands::welcome_ws::open_ssh(self, id),
                         Some(WelcomeHit::Workspace(entry)) => {
                             commands::welcome_ws::open(self, &entry)
                         }

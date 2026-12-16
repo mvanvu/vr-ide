@@ -2,6 +2,15 @@
 # Keep every `{name}` placeholder; write composed (NFC) text with full diacritics.
 
 [welcome]
+connect_ssh = "Kết nối SSH…"
+section_ssh = "SSH"
+tip = "Mẹo"
+tip_find = "Tìm trong tệp hoặc dự án"
+tip_line = "Đi tới dòng"
+tip_reveal = "Hiện tệp trong cây thư mục"
+tip_full_screen = "Dòng lệnh toàn màn hình"
+tip_comment = "Bật tắt chú thích"
+tip_blame = "Bật tắt blame"
 no_folder = "Chưa mở thư mục"
 add_workspace = "+ Không gian làm việc"
 section_start = "BẮT ĐẦU"

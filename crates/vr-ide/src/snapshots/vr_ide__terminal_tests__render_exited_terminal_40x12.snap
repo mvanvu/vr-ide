@@ -7,7 +7,7 @@ expression: t.backend()
 " vr-ide v0.0.0-test                     "
 " /home/user/DEV/shop                    "
 "                                        "
-"                                        "
+" Tip  ctrl+f  Find in file or project   "
 "────────────────────────────────────────"
 " >_ sh x  >_ htop [3] x  +  ctrl+` hide "
 "$ ls --color                            "
