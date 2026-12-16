@@ -997,14 +997,22 @@ mod pty {
             notify,
         )
         .unwrap();
+        // A line typed before the shell printed its prompt is echoed by the terminal at once and
+        // the answer follows the prompt (`$ SCR21`), so it is looked for anywhere on a row; the
+        // echoed line holds `SCR$((20+1))`, never `SCR21`.
         term.write(b"echo SCR$((20+1))\n").unwrap();
         let end = Instant::now() + T;
         loop {
             let g = term.snapshot();
-            if (0..g.rows).any(|r| g.row_text(r).starts_with("SCR21")) {
+            let rows: Vec<String> = (0..g.rows).map(|r| g.row_text(r)).collect();
+            if rows.iter().any(|r| r.contains("SCR21")) {
                 break;
             }
-            assert!(Instant::now() < end, "no SCR21 on the screen");
+            assert!(
+                Instant::now() < end,
+                "no SCR21 on the screen:\n{}",
+                rows.join("\n").trim_end()
+            );
             thread::sleep(Duration::from_millis(50));
         }
         term.resize(100, 30).unwrap();

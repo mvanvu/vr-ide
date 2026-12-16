@@ -355,10 +355,12 @@ fn remote_terminal_typing_paste_resize_and_colours_reach_the_server_shell() {
     line(&mut app, "printf 'R24\\033[31mRED\\033[0m\\n'");
     let screen = wait_text(&app, "R24RED");
     let g = tab(&app).grid_now();
+    // A line typed before the shell printed its next prompt is echoed by the terminal at once
+    // and the answer follows that prompt (`$ R24RED`), so the column of `RED` comes from the row.
     let (r, c) = (0..g.rows)
         .find_map(|r| {
             let t = g.row_text(r);
-            (t.starts_with("R24RED")).then_some((r, 3))
+            t.find("R24RED").map(|i| (r, t[..i].chars().count() + 3))
         })
         .unwrap_or_else(|| panic!("no R24RED row:\n{screen}"));
     assert_eq!(
