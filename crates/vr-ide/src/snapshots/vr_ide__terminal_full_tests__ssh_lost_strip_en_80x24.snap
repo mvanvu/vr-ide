@@ -5,7 +5,7 @@ expression: t.backend()
 ---
 "WORKSPACES       + │ main.rs x  >_ web-prod [connection lost] x                 "
 "▾ project-a        │deploy@app-01:/srv/project-a$ ls                            "
-"    main.rs        │app  docker-compose.yml  logs                               "
+"│   main.rs        │app  docker-compose.yml  logs                               "
 "SSH              + │deploy@app-01:/srv/project-a$                               "
 "▸ ! web-prod       │                                                            "
 "  offline · Retry  │                                                            "

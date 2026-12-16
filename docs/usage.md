@@ -84,6 +84,7 @@ All keys are in [keymap.md](keymap.md); the palette (`F1`) lists them too. The m
 | Close tab / next / previous | `ctrl+w` / `f9` / `shift+f9` |
 | Go to Line (`42` or `42:7`) | `ctrl+g` |
 | Show the explorer / reveal the active file | `ctrl+e` / `ctrl+k` |
+| Fold every folder in the explorer | `ctrl+left` |
 | Rename / delete (to the system trash) | `f2` / `delete` |
 
 Closing a tab with unsaved changes asks Save, Discard or Cancel. Discard keeps a copy in the [recovery folder](troubleshooting.md#recovery). Explorer copy, move and rename never overwrite. A right click in the explorer opens a menu; folders also have **Search in Folder** and **Replace in Folder**.

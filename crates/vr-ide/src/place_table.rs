@@ -72,6 +72,7 @@ pub const COMMANDS: &[(&str, Where)] = &[
     ("explorer.focus", Placed),
     ("explorer.toggle_focus", Placed),
     ("explorer.reveal", Placed),
+    ("explorer.collapse_all", Placed),
     ("explorer.new", Placed),
     ("explorer.new_file", Placed),
     ("explorer.new_folder", Placed),

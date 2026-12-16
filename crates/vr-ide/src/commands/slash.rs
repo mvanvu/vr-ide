@@ -1332,6 +1332,11 @@ pub(crate) fn apply_settings(app: &mut App, new: vr_config::Settings) {
         old.show_hidden != new.show_hidden && app.explorer.tree.show_hidden() != new.show_hidden;
     let ignored = old.show_ignored != new.show_ignored
         && app.explorer.tree.show_ignored() != new.show_ignored;
+    let compact = (old.explorer_compact_folders != new.explorer_compact_folders)
+        .then_some(new.explorer_compact_folders);
+    if old.explorer_auto_reveal != new.explorer_auto_reveal {
+        app.explorer.revealed = None;
+    }
     if old.terminal_height_percent != new.terminal_height_percent {
         app.terminal.height_percent = new.terminal_height_percent;
     }
@@ -1351,6 +1356,9 @@ pub(crate) fn apply_settings(app: &mut App, new: vr_config::Settings) {
     }
     if ignored {
         app.run_command("explorer.toggle_ignored", CmdArgs::None);
+    }
+    if let Some(on) = compact {
+        crate::commands::explorer::set_compact(app, on);
     }
 }
 

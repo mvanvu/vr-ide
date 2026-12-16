@@ -1891,19 +1891,19 @@ use crate::remote_explorer_tests::snapshot as tree_of;
 /// SSH place on the same path string: the testkit server serves `W` from under its prefix,
 /// holding `server-only.txt`, `src/b.rs`. Only a section that really lists through its own
 /// place's file system shows the server's names.
-struct TwoPlaces {
+pub(crate) struct TwoPlaces {
     _tmp: tempfile::TempDir,
     _install: tempfile::TempDir,
     _handle: vr_remote::testkit::ServerHandle,
-    app: App,
-    ssh: PlaceId,
+    pub(crate) app: App,
+    pub(crate) ssh: PlaceId,
     /// `W` on this disk (the window's folder).
-    local: PathBuf,
+    pub(crate) local: PathBuf,
     /// `W` as the server keeps it.
-    server: PathBuf,
+    pub(crate) server: PathBuf,
 }
 
-fn two_places(target: &str, host: &str) -> TwoPlaces {
+pub(crate) fn two_places(target: &str, host: &str) -> TwoPlaces {
     let tmp = tempfile::tempdir().unwrap();
     let base = tmp.path().canonicalize().unwrap();
     let local = base.join("w");
@@ -3812,10 +3812,12 @@ mod ssh_snapshots {
                 .iter()
                 .find(|r| r.contains('!'))
                 .unwrap_or_else(|| panic!("{rows:?}"));
-            assert!(line.trim_start().starts_with('!'), "{lang:?} {w}: {line:?}");
+            // The indent holds the guides `│` of the folders above; the error text follows them.
+            let text = line.trim_start_matches(['│', ' ']).trim_end();
+            assert!(text.starts_with('!'), "{lang:?} {w}: {line:?}");
             if *w == 80 {
                 let short = crate::i18n::t(*lang, "ssh_conn.row_folder_error_short");
-                assert_eq!(line.trim(), short, "{lang:?}: cut at 80x24");
+                assert_eq!(text, short, "{lang:?}: cut at 80x24");
             }
         }
     }

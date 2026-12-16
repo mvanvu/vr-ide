@@ -88,6 +88,7 @@ column. Drag its left edge to resize. Under 60 columns it moves to the bottom.
 | `explorer.search_folder` | Explorer: Search in Folder | `ctrl+shift+s` while the explorer has the keys; also the right-click menu |
 | `explorer.replace_folder` | Explorer: Replace in Folder | `ctrl+shift+r` while the explorer has the keys; same menu |
 | `explorer.goto_file` | Explorer: Go to File in Folder | `space` `space` while the explorer has the keys (built in; in `--tui` without the kitty protocol use `f1`) |
+| `explorer.collapse_all` | Explorer: Collapse Folders in Explorer | `ctrl+left` while the explorer has the keys. Folds every open folder; press again to fold the workspace folders too |
 
 ### `[palette]`
 

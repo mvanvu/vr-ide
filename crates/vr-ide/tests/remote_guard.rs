@@ -1562,7 +1562,10 @@ fn show_hidden(app: &mut App) {
 /// Expands the folder row `dir` with Enter, as a user does, and waits for its listing.
 fn expand(app: &mut App, dir: &Path) {
     select(app, dir);
-    if !app.explorer.expanded.contains(dir) {
+    // Open in the row's own tree (a section's folders are not in the window's set); a folder
+    // read ahead as part of a compact chain is open already.
+    let open = (app.explorer.current()).is_some_and(|r| app.explorer.is_expanded(r));
+    if !open {
         key(app, KeyCode::Enter);
     }
     let d = dir.to_path_buf();

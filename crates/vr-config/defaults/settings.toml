@@ -9,6 +9,12 @@ insert_spaces = true
 show_hidden = true
 # Explorer shows paths matched by .gitignore, dimmed, like VS Code (toggle: explorer.toggle_ignored).
 show_ignored = true
+# Explorer shows a chain of folders that each hold only the next one as one row (src/main/java),
+# like VS Code. Commands on that row act on its last folder.
+explorer_compact_folders = true
+# Explorer opens the folders of the active file and selects it when you switch files, like VS Code.
+# Files under node_modules, bower_components or a gitignored folder are left alone.
+explorer_auto_reveal = true
 # Syntax highlighting is switched off for files larger than this (10 MiB).
 max_highlight_bytes = 10485760
 # Terminal scrollback lines (M5).

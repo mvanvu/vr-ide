@@ -778,6 +778,7 @@ pub(crate) const KEYSET_V2: &[(&str, &str, &str)] = &[
     ("explorer", "ctrl+v", "explorer.paste"),
     ("explorer", "ctrl+shift+s", "explorer.search_folder"),
     ("explorer", "ctrl+shift+r", "explorer.replace_folder"),
+    ("explorer", "ctrl+left", "explorer.collapse_all"),
 ];
 
 /// Keys the spec removed (T21; ctrl+f2 by the user's later changes; f3 / shift+f3,
@@ -835,6 +836,7 @@ pub(crate) fn legacy_event(k: &str) -> (Vec<u8>, Option<KeyEvent>) {
         "shift+tab" => "\x1b[Z",
         "delete" => "\x1b[3~",
         "ctrl+up" => "\x1b[1;5A",
+        "ctrl+left" => "\x1b[1;5D",
         "ctrl+down" => "\x1b[1;5B",
         "f1" => "\x1bOP",
         "f2" => "\x1bOQ",
