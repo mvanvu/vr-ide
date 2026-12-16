@@ -90,19 +90,26 @@ fn the_bracket_beside_the_cursor_and_its_partner_are_boxed() {
 
 #[test]
 fn indent_guides_mark_stops_and_the_current_block_is_brighter() {
+    let nested = "fn a() {\n    if x {\n        y;\n\n        z;\n    }\n}\n";
     let th = theme();
-    let (_d, _p, mut app, _) = app_with_file(CODE);
-    put_cursor(&mut app, 3);
+    let (_d, _p, mut app, _) = app_with_file(nested);
+    // On `y`: the block of the `if` body, level 4.
+    put_cursor(&mut app, 20 + 8);
     let (buf, x0, y0) = shot(&mut app, &th);
     let cell = |col: u16, line: u16| buf[(x0 + col, y0 + line)].clone();
-    assert_eq!(cell(0, 1).symbol(), "│");
-    assert_eq!(cell(0, 2).symbol(), "│");
-    assert_eq!(cell(4, 1).symbol(), "l", "text is never covered");
-    assert_ne!(cell(0, 3).symbol(), "│", "no guide on the closing line");
-    // The cursor sits on the opener, so the block below it is current.
-    assert_eq!(cell(0, 1).fg, th.indent_guide_active.fg.unwrap());
-    // On the closing line nothing is current.
-    put_cursor(&mut app, CODE.len() - 2);
+    assert_eq!(cell(4, 2).symbol(), "│");
+    assert_eq!(cell(8, 2).symbol(), "y", "text is never covered");
+    assert_ne!(cell(0, 1).symbol(), "│", "no guide at column 0");
+    assert_ne!(cell(0, 2).symbol(), "│", "no guide at column 0");
+    assert_ne!(cell(4, 5).symbol(), "│", "no guide on the closing line");
+    assert_eq!(cell(4, 2).fg, th.indent_guide_active.fg.unwrap());
+    // A blank line inside the block keeps the guide running.
+    assert_eq!(cell(4, 3).symbol(), "│", "blank line inside the block");
+    assert_eq!(cell(4, 3).fg, th.indent_guide_active.fg.unwrap());
+    assert_eq!(cell(4, 4).symbol(), "│");
+    // On the last line nothing is current.
+    put_cursor(&mut app, nested.len() - 2);
     let (buf, x0, y0) = shot(&mut app, &th);
-    assert_eq!(buf[(x0, y0 + 1)].fg, th.indent_guide.fg.unwrap());
+    assert_eq!(buf[(x0 + 4, y0 + 2)].fg, th.indent_guide.fg.unwrap());
+    assert_eq!(buf[(x0 + 4, y0 + 3)].fg, th.indent_guide.fg.unwrap());
 }

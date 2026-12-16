@@ -18,8 +18,29 @@ pub const MAX_BLOCK_LINES: usize = 2000;
 /// Leading chars read to measure an indent.
 pub const MAX_INDENT_CHARS: usize = 512;
 
+/// A combining mark (Unicode Mn/Mc, such as the accents of decomposed Vietnamese): it belongs to
+/// the letter before it.
+fn is_combining_mark(c: char) -> bool {
+    matches!(c,
+        '\u{0300}'..='\u{036F}'
+        | '\u{0483}'..='\u{0489}'
+        | '\u{0591}'..='\u{05BD}'
+        | '\u{0610}'..='\u{061A}'
+        | '\u{064B}'..='\u{065F}'
+        | '\u{0900}'..='\u{0903}'
+        | '\u{093A}'..='\u{094F}'
+        | '\u{0E31}'
+        | '\u{0E34}'..='\u{0E3A}'
+        | '\u{0E47}'..='\u{0E4E}'
+        | '\u{1AB0}'..='\u{1AFF}'
+        | '\u{1DC0}'..='\u{1DFF}'
+        | '\u{20D0}'..='\u{20FF}'
+        | '\u{FE20}'..='\u{FE2F}'
+    )
+}
+
 pub fn is_word_char(c: char) -> bool {
-    c.is_alphanumeric() || c == '_'
+    c.is_alphanumeric() || c == '_' || is_combining_mark(c)
 }
 
 /// The word under char `head` of `rope` (or ending right before it), as absolute char
@@ -164,6 +185,15 @@ pub fn indent_cols(line: RopeSlice, tab_width: usize) -> Option<usize> {
     None
 }
 
+/// Indent of the first code line after `line` (within [`MAX_BLOCK_LINES`] lines); the guides of
+/// a blank line follow it.
+pub fn next_code_indent(rope: &Rope, line: usize, tab_width: usize) -> Option<usize> {
+    let tw = tab_width.max(1);
+    (line + 1..rope.len_lines())
+        .take(MAX_BLOCK_LINES)
+        .find_map(|l| indent_cols(rope.line(l), tw))
+}
+
 /// The indent block holding the cursor: the guide column and the first and last line it runs
 /// over.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -258,6 +288,26 @@ mod tests {
         let open = Rope::from_str("{ (]");
         assert_eq!(matching_bracket(&open, 0), None, "unmatched");
         assert_eq!(matching_bracket(&open, 2), None, "other kinds do not count");
+    }
+
+    #[test]
+    fn combining_marks_keep_a_decomposed_word_whole() {
+        let nfd = "ti\u{0302}\u{0301}ng viet\u{0323}";
+        let r = Rope::from_str(nfd);
+        assert_eq!(word_at(&r, 3), Some((0, 6)));
+        assert_eq!(word_at(&r, 4), Some((0, 6)), "on the mark");
+        assert_eq!(word_at(&r, 6), Some((0, 6)), "end of the word");
+        let got = word_ranges(r.line(0), &chars("ti\u{0302}\u{0301}ng"));
+        assert_eq!(got, vec![(0, 6)]);
+        let part = word_ranges(r.line(0), &chars("tiing"));
+        assert!(part.is_empty());
+    }
+
+    #[test]
+    fn blank_line_follows_the_next_code_indent() {
+        let r = Rope::from_str("a {\n\n    b\n\n");
+        assert_eq!(next_code_indent(&r, 1, 4), Some(4));
+        assert_eq!(next_code_indent(&r, 3, 4), None);
     }
 
     #[test]

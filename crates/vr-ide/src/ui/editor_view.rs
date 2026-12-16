@@ -452,8 +452,9 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App, theme: &Theme) {
                         && line_start + s != word.as_ref().map_or(0, |w| w.0.0)
                 });
             let bracket_cell = bracket.is_some_and(|(a, b)| abs == a || abs == b);
-            let guide = indent
-                .is_some_and(|ind| c.start < lead && c.col % tw == 0 && c.col < ind && c.width > 0);
+            let guide = indent.is_some_and(|ind| {
+                c.start < lead && c.col > 0 && c.col % tw == 0 && c.col < ind && c.width > 0
+            });
             let plain = if sel {
                 theme.selection
             } else if found {
@@ -516,6 +517,21 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App, theme: &Theme) {
             }
             true
         });
+        // A blank line carries the guides of the next code line so a block reads as one run.
+        if indent.is_none() && !is_long(line) {
+            let next = marks::next_code_indent(rope, ln, tw).unwrap_or(0);
+            for col in (tw..next).step_by(tw) {
+                if col < skip || col >= skip + text_w || selected(line_start + col) {
+                    continue;
+                }
+                let style = if block.is_some_and(|b| b.guide_at(ln, col)) {
+                    theme.indent_guide_active
+                } else {
+                    theme.indent_guide
+                };
+                put(buf, col, "│", 1, base.patch(style));
+            }
+        }
         // A selection running over the line break shows one selected cell after the text.
         let content = content_len(line);
         let brk = line_start + content;
