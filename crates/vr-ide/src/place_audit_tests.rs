@@ -146,8 +146,9 @@ const MARKED: &[(&str, &str, usize)] = &[
     // S13b: the go-to-file index of a place lists that place's own folders.
     ("app.rs", "own-place", 1),
     ("app_workspace.rs", "local", 1),
-    // X7: the held-folder write chain of a LOCAL revert (`Held`, reached after `at.local()`).
-    ("changes.rs", "guarded", 4),
+    // X7: the held-folder write chain of a LOCAL revert (`Held`, reached after `at.local()`),
+    // each rustix call spelled out.
+    ("changes.rs", "guarded", 8),
     // X7: reads, kinds and the trash version of a LOCAL file, each on a `LocalPath`.
     ("changes.rs", "local", 6),
     // X7: a workspace folder handed to that place's own git and kept with its place.
