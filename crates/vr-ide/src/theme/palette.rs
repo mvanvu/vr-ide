@@ -22,12 +22,16 @@ const SELECTION: Surface = (0x2c4462, 24);
 /// Selected list row.
 const PICKED: Surface = (0x34506f, 25);
 const FOUND: Surface = (0x4a3d1c, 58);
+/// Other occurrences of the word under the cursor: a step above the editor surface.
+const WORD: Surface = (0x2b3039, 236);
 const DIFF_ADDED: Surface = (0x1f3526, 22);
 const DIFF_REMOVED: Surface = (0x3b2225, 52);
 
 const TEXT: u32 = 0xd0d4da;
 const DIM: u32 = 0x9aa1ab;
 const GUTTER: u32 = 0x6f7681;
+/// Indent guides: 3:1 on the editor; the active guide uses `DIM`.
+const GUIDE: u32 = 0x6f7681;
 const METER_TRACK: u32 = 0x3a3f47;
 const NOTE: u32 = 0xaab1bb;
 const ACCENT: u32 = 0x5a9be6;
@@ -82,6 +86,10 @@ pub(super) fn build(depth: ColorDepth) -> Theme {
     let dim = fit(DIM, &[bg, bar, raised, selection, picked], 3.0);
     let muted = fit(DIM, &[bg, bar, raised], 4.5);
     let gutter = fit(GUTTER, &[bg], 3.0);
+    let word = surface(WORD);
+    let guide = fit(GUIDE, &[bg], 3.0);
+    let guide_active = fit(DIM, &[bg], 4.5);
+    let dim_cell = fit(DIM, &[bg, word], 4.5);
     let base = [bg, bar, raised];
     let accent = fit(ACCENT, &base, 4.5);
     let warning = fit(WARNING, &[bg, bar, raised, selection, found], 4.5);
@@ -109,6 +117,10 @@ pub(super) fn build(depth: ColorDepth) -> Theme {
         gutter_active: Style::default().fg(accent).add_modifier(bold),
         selection: Style::default().bg(selection),
         find_match: Style::default().bg(found),
+        word_match: Style::default().bg(word),
+        bracket_match: Style::default().bg(dim_cell).fg(bg),
+        indent_guide: Style::default().fg(guide),
+        indent_guide_active: Style::default().fg(guide_active),
         control: Style::default().fg(warning),
         tab_bar: Style::default().bg(bar),
         tab_active: Style::default().bg(raised).fg(accent).add_modifier(bold),

@@ -1,6 +1,7 @@
 //! Rendering. `render` draws the whole frame from `App` and records the layout it used.
 
 pub mod dialog;
+pub mod editor_marks;
 pub mod editor_view;
 pub mod explorer;
 pub mod explorer_menu;
@@ -140,6 +141,7 @@ mod tests {
     use super::*;
     use crate::app_tests::{app_with_file, test_app};
 
+    mod editor_marks_tests;
     mod i18n_view_tests;
     mod palette_detail;
     mod preview;

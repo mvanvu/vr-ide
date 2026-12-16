@@ -45,6 +45,13 @@ pub struct Theme {
     pub list_selected: Style,
     /// Other matches of the find bar in the editor (the current one is selected).
     pub find_match: Style,
+    /// Other occurrences of the word under the cursor: a background only, quieter than a find match.
+    pub word_match: Style,
+    /// The bracket beside the cursor and its partner: a reversed dim cell.
+    pub bracket_match: Style,
+    /// Indent guides, and the guide of the block holding the cursor (one step brighter).
+    pub indent_guide: Style,
+    pub indent_guide_active: Style,
     /// Matched characters in palette rows.
     pub matched: Style,
     /// Where the keys go: the explorer separator and the terminal panel edge while focused.
@@ -367,6 +374,10 @@ mod tests {
             t.button_selected,
             t.list_selected,
             t.find_match,
+            t.word_match,
+            t.bracket_match,
+            t.indent_guide,
+            t.indent_guide_active,
             t.matched,
             t.focus,
             t.gutter_active,
@@ -451,6 +462,7 @@ mod tests {
             ("text/editor", editor),
             ("text/selection", bg(t.selection)),
             ("text/find_match", bg(t.find_match)),
+            ("text/word_match", bg(t.word_match)),
             ("text/list_selected", bg(t.list_selected)),
             ("text/popup", bg(t.popup)),
             ("text/bar", bg(t.status)),
@@ -507,6 +519,22 @@ mod tests {
             v.push((name, fg(t.dim), surface, 3.0));
         }
         v.push(("gutter", fg(t.gutter), editor, 3.0));
+        v.push((
+            "bracket_match",
+            fg(t.bracket_match),
+            bg(t.bracket_match),
+            4.5,
+        ));
+        v.push(("bracket_match/box", bg(t.bracket_match), editor, 3.0));
+        for surface in [editor] {
+            v.push(("indent_guide", fg(t.indent_guide), surface, 3.0));
+            v.push((
+                "indent_guide_active",
+                fg(t.indent_guide_active),
+                surface,
+                4.5,
+            ));
+        }
         v.push(("gutter_current", fg(t.gutter_current), editor, 3.0));
         // Gutter marks are thin bars: non-text contrast (3:1), like the line numbers.
         for (name, s) in [
@@ -721,6 +749,7 @@ mod tests {
                     ("editor", t.text.bg.unwrap(), 4.5),
                     ("selection", t.selection.bg.unwrap(), 3.0),
                     ("find_match", t.find_match.bg.unwrap(), 3.0),
+                    ("word_match", t.word_match.bg.unwrap(), 3.0),
                 ] {
                     assert!(
                         ratio(fg, bg) >= floor,
