@@ -11,6 +11,7 @@ use vr_term::{Cell, Color as TermColor, TermStatus};
 
 use crate::app::App;
 use crate::commands::terminal::{self as term, TerminalPanel};
+use crate::divider::Divider;
 use crate::theme::{AnsiPalette, ColorDepth, Theme};
 
 pub fn render(frame: &mut Frame, area: Rect, app: &mut App, theme: &Theme) {
@@ -57,35 +58,44 @@ pub(crate) fn render_bar(
     render_tab_bar(buf, row, &app.terminal, &bar, theme)
 }
 
-/// The column left of a panel on the right (T19), drawn like the explorer's edge: in the focus
-/// colour while the terminal has the keys. Dragging it sets the panel's width.
+/// The column between the editor and a panel on the right (T19): the gap between the two panels,
+/// the window's background; dragging it sets the panel's width. Hovered or dragged it shows the
+/// sash ([`divider_look`]).
 pub fn render_separator(buf: &mut Buffer, area: Rect, app: &App, theme: &Theme) {
     if area.width == 0 || !app.terminal.visible {
         return;
     }
-    let style = if term::has_keys(app) {
-        theme.focus
-    } else {
-        theme.dim
-    };
+    let (style, glyph) = divider_look(app, theme, Divider::Vertical);
     for y in area.y..area.y + area.height {
-        buf.set_string(area.x, y, "│", style);
+        buf.set_string(area.x, y, glyph, style);
     }
 }
 
-/// The divider above a panel at the bottom: the right panel's separator turned on its side,
-/// in the same colour (focus while the terminal has the keys, dim otherwise).
+/// The style and glyph of a panel divider: the gap (a blank cell of the window's background) at
+/// rest; hovered or dragged, the sash colour, as a line of pixels in a window and as a heavy
+/// line character in a terminal.
+fn divider_look(app: &App, theme: &Theme, which: Divider) -> (Style, &'static str) {
+    let gap = Style::default().bg(theme.text.bg.unwrap_or(Color::Reset));
+    if app.divider_active() != Some(which) {
+        return (gap, " ");
+    }
+    let glyph = match (app.pixel_window(), which) {
+        (true, Divider::Vertical) => "\u{2590}",
+        (true, Divider::Horizontal) => "\u{2584}",
+        (false, Divider::Vertical) => "┃",
+        (false, Divider::Horizontal) => "━",
+    };
+    (gap.patch(theme.sash), glyph)
+}
+
+/// The row between the editor and a panel at the bottom: the gap, like the right panel's column.
 pub fn render_top_divider(buf: &mut Buffer, area: Rect, app: &App, theme: &Theme) {
     if area.height == 0 || !app.terminal.visible {
         return;
     }
-    let style = if term::has_keys(app) {
-        theme.focus
-    } else {
-        theme.dim
-    };
+    let (style, glyph) = divider_look(app, theme, Divider::Horizontal);
     for x in area.x..area.x + area.width {
-        buf.set_string(x, area.y, "─", style);
+        buf.set_string(x, area.y, glyph, style);
     }
 }
 

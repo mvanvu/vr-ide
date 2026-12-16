@@ -10,7 +10,7 @@ use ratatui::layout::Rect;
 use vr_config::{KeyChord, Mods};
 
 use crate::app::App;
-use crate::frontend::{CursorShape, DrawnCursor, Frontend};
+use crate::frontend::{CursorShape, DrawnCursor, Frontend, Pointer};
 use crate::recovery;
 use crate::ui;
 
@@ -221,6 +221,16 @@ fn set_cursor_shape(
     }
 }
 
+/// Sets the mouse pointer's shape only when it changes.
+fn set_pointer(frontend: &mut impl Frontend, current: &mut Option<Pointer>, pointer: Pointer) {
+    if *current == Some(pointer) {
+        return;
+    }
+    if frontend.set_pointer(pointer).is_ok() {
+        *current = Some(pointer);
+    }
+}
+
 /// The window title when it differs from `last`, the one written last (`None`: not written).
 fn changed_title(last: Option<&str>, app: &App) -> Option<String> {
     let now = app.title();
@@ -242,6 +252,7 @@ fn set_title(frontend: &mut impl Frontend, last: &mut Option<String>, app: &App)
 /// be redrawn. Public for the same-path guard sweep (tests/remote_guard.rs), which runs exactly
 /// this pass while its steps settle.
 pub fn background_pass(app: &mut App, now: Instant) {
+    app.tick_divider_hover(now);
     app.drain_fs_events();
     app.drain_index();
     app.drain_search();
@@ -280,6 +291,7 @@ pub struct StepOutcome {
 pub struct StepState {
     title: Option<String>,
     cursor: Option<CursorShape>,
+    pointer: Option<Pointer>,
     /// `None`: not given yet.
     ime: Option<Option<Rect>>,
 }
@@ -305,7 +317,10 @@ fn handle_event(app: &mut App, event: Event) {
         Event::Mouse(m) => app.handle_mouse(m),
         Event::Resize(..) => app.on_resize(),
         // A button let go over another window never reports its release: a drag ends here.
-        Event::FocusLost => app.terminal.end_drag(),
+        Event::FocusLost => {
+            app.terminal.end_drag();
+            app.clear_divider_hover();
+        }
         _ => {}
     }
 }
@@ -337,6 +352,7 @@ where
     if app.dirty {
         draw_frame(terminal, app, &recovery::GLOBAL, ui::render)?;
         set_cursor_shape(frontend, &mut state.cursor, cursor_style(app));
+        set_pointer(frontend, &mut state.pointer, app.pointer());
         let ime = terminal
             .backend()
             .drawn_cursor()
