@@ -248,13 +248,42 @@ fn remote_git_gutter_and_blame_come_from_the_server() {
         Some("Ann Author, 2 days ago • Add alpha")
     );
     // An edit: the server diffs the unsaved text against its index.
-    crate::app_tests::ctrl_i(&mut app);
     for c in "x".chars() {
         app.handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
     }
     let marks = wait_place_marks(&mut app, id);
     assert_eq!(marks.len(), 1, "{marks:?}");
     assert!(runs.load(Ordering::SeqCst) > 0);
+}
+
+#[test]
+fn remote_git_explorer_status_comes_from_the_server() {
+    let f = Fixture::new();
+    let p = f.commit("a.txt", "1\n", "a");
+    f.write("a.txt", "2\n");
+    f.write("new.txt", "u\n");
+    let (mut app, _server, runs, id) = remote_single(&f.dir);
+    let at = |name: &str| At::new(id, f.dir.join(name));
+    wait(&mut app, "the place's status", |a| {
+        crate::git::row_git_at(a, &at("a.txt"), false) == Some(crate::git::RowGit::Modified)
+    });
+    assert_eq!(
+        crate::git::row_git_at(&app, &at("new.txt"), false),
+        Some(crate::git::RowGit::Untracked)
+    );
+    assert_eq!(
+        crate::git::row_git_at(&app, &At::new(id, f.dir.clone()), true),
+        Some(crate::git::RowGit::FolderChanged)
+    );
+    // The same path under LOCAL is another file: LOCAL's git knows nothing of it.
+    assert_eq!(
+        crate::git::row_git_at(&app, &At::new(PlaceId::LOCAL, p.clone()), false),
+        None
+    );
+    assert!(
+        runs.load(Ordering::SeqCst) > 0,
+        "git ran through the helper"
+    );
 }
 
 // ---- AC-R12: no git on the host ------------------------------------------------------------
@@ -1366,7 +1395,6 @@ fn git_scopes_to_active_place() {
         status_text(a) == "on-server"
     });
     let local_asked = app.git.requests_sent();
-    crate::app_tests::ctrl_i(&mut app);
     app.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
     let on_srv = At::new(id, ps.clone());
     wait(&mut app, "the server marks", |a| {
@@ -1682,7 +1710,6 @@ fn remote_git_same_path_two_places_follow_their_own_place() {
     wait(&mut app, "local branch again", |a| status_text(a) == "main");
     assert_eq!(app.active_place(), PlaceId::LOCAL);
     // Edit the LOCAL doc: a mark appears for LOCAL only, the place's marks are unchanged.
-    crate::app_tests::ctrl_i(&mut app);
     app.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
     wait(&mut app, "local marks", |a| {
         crate::git::shown_marks_at(a, &k_loc).is_some_and(|m| m.len() == 1)

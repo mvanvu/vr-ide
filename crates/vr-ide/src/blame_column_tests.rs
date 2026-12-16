@@ -8,7 +8,6 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent,
 use ropey::Rope;
 
 use crate::app::App;
-use crate::app_tests::ctrl_i;
 use crate::commands::CmdArgs;
 use crate::git::Ann;
 use crate::git_tests::{Fixture, WAIT, draw, row, shim_git, single, single_with, wait, wait_marks};
@@ -56,7 +55,7 @@ fn typ(app: &mut App, s: &str) {
 }
 
 #[test]
-fn toggle_shows_author_and_date_in_read_and_edit_mode_and_hides_at_once() {
+fn toggle_shows_author_and_date_and_hides_at_once() {
     let (f, p) = two_authors();
     let mut app = single(&f, &f.dir);
     app.settings.git_inline_blame = true;
@@ -65,8 +64,6 @@ fn toggle_shows_author_and_date_in_read_and_edit_mode_and_hides_at_once() {
     toggle(&mut app);
     assert!(crate::git::annotations_on(&app));
     wait_column(&mut app);
-    // Read mode (a file tab opens in read mode, D145).
-    assert!(!app.edit_mode());
     let t = draw(&mut app, 120, 20);
     assert!(
         row(&t, 1).starts_with(&format!("Ann Author   {DAY0}   1 one ")),
@@ -96,9 +93,7 @@ fn toggle_shows_author_and_date_in_read_and_edit_mode_and_hides_at_once() {
     let theme = crate::theme::Theme::default();
     assert_eq!(t.backend().buffer()[(0, 1)].fg, theme.git_blame.fg.unwrap());
 
-    // Edit mode keeps the column; inline blame and gutter marks still work beside it.
-    ctrl_i(&mut app);
-    assert!(app.edit_mode());
+    // Editing keeps the column; inline blame and gutter marks still work beside it.
     typ(&mut app, "X");
     let marks = wait_marks(&mut app);
     assert_eq!(marks.len(), 1, "{marks:?}");
@@ -124,10 +119,9 @@ fn the_palette_title_and_default_key_run_the_toggle() {
     let (f, p) = two_authors();
     let mut app = single(&f, &f.dir);
     app.open_path(&p).unwrap();
-    // shift+f2 (the FR-27 default key, USER-5), in read mode and in edit mode.
+    // shift+f2 (the FR-27 default key, USER-5).
     key(&mut app, KeyCode::F(2), KeyModifiers::SHIFT);
     assert!(crate::git::annotations_on(&app));
-    ctrl_i(&mut app);
     key(&mut app, KeyCode::F(2), KeyModifiers::SHIFT);
     assert!(!crate::git::annotations_on(&app));
     // The palette finds it by its title.
@@ -145,7 +139,6 @@ fn edits_keep_annotations_on_their_lines_until_the_save_reads_blame_again() {
     wait_column(&mut app);
     let asked = app.git.file_blame_requests();
     // A new first line, and a line typed under "two".
-    ctrl_i(&mut app);
     typ(&mut app, "new\n");
     key(&mut app, KeyCode::Down, KeyModifiers::NONE);
     key(&mut app, KeyCode::End, KeyModifiers::NONE);
@@ -386,7 +379,6 @@ fn render_blame_column() {
     app.open_path(&p).unwrap();
     toggle(&mut app);
     wait_column(&mut app);
-    ctrl_i(&mut app);
     typ(&mut app, "// new\n");
     wait_marks(&mut app);
     // The toggle's notice expires on a real clock: not part of the picture.
@@ -486,7 +478,6 @@ fn a_slow_blame_of_another_tab_never_holds_back_this_one() {
     let t = Instant::now();
     app.open_path(&small).unwrap();
     wait_column(&mut app);
-    ctrl_i(&mut app);
     typ(&mut app, "X");
     let marks = wait_marks(&mut app);
     assert_eq!(marks.len(), 1, "{marks:?}");

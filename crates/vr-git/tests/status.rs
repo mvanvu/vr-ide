@@ -152,6 +152,64 @@ fn a_parent_repo_status_stays_in_the_opened_folder() {
 }
 
 #[test]
+fn a_parent_repo_status_of_many_folders_never_widens_past_them() {
+    let f = Fixture::new();
+    f.write(".profile", "p\n");
+    f.write("work/foo/tracked.txt", "t\n");
+    f.commit_all("c1");
+    f.write(".profile", "changed\n");
+    f.write("secret/notes.txt", "outside\n");
+    let mut folders = Vec::new();
+    for i in 0..33 {
+        f.write(&format!("work/d{i}/new.txt"), "n\n");
+        folders.push(f.path(&format!("work/d{i}")));
+    }
+    let repo = vr_git::Repo::discover_with(&f.path("work/foo"), f.options())
+        .unwrap()
+        .unwrap();
+    assert!(repo.is_parent_repo());
+    let s = repo.status_in(&folders).unwrap();
+    assert_eq!(of(&s, "work/d0/new.txt"), Some(FileStatus::Untracked));
+    assert_eq!(of(&s, "work/d32/new.txt"), Some(FileStatus::Untracked));
+    let listed: Vec<PathBuf> = s.entries().iter().map(|e| e.path.clone()).collect();
+    assert!(
+        listed
+            .iter()
+            .all(|p| p.to_string_lossy().starts_with("work/d")),
+        "a path outside the opened folders was listed: {listed:?}"
+    );
+}
+
+#[test]
+fn a_chunked_parent_repo_read_keeps_both_rows_of_a_path() {
+    let f = Fixture::new();
+    f.write("work/foo/tracked.txt", "t\n");
+    f.write("work/d0/f.txt", "f\n");
+    f.commit_all("c1");
+    f.git(&["rm", "--cached", "work/d0/f.txt"]);
+    let mut folders = Vec::new();
+    for i in 0..33 {
+        f.write(&format!("work/d{i}/new.txt"), "n\n");
+        folders.push(f.path(&format!("work/d{i}")));
+    }
+    let rows = |s: &vr_git::Status| -> Vec<vr_git::StatusEntry> {
+        s.entries()
+            .iter()
+            .filter(|e| e.path == PathBuf::from("work/d0/f.txt"))
+            .cloned()
+            .collect()
+    };
+    let parent = vr_git::Repo::discover_with(&f.path("work/foo"), f.options())
+        .unwrap()
+        .unwrap();
+    assert!(parent.is_parent_repo());
+    let chunked = rows(&parent.status_in(&folders).unwrap());
+    let single = rows(&parent.status_in(&folders[..1]).unwrap());
+    assert_eq!(single.len(), 2, "git gives two rows: {single:?}");
+    assert_eq!(chunked, single);
+}
+
+#[test]
 fn a_renamed_file_removed_from_the_work_tree_keeps_its_old_path() {
     let f = Fixture::new();
     f.write("a/x.txt", "x\n");

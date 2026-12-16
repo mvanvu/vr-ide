@@ -514,7 +514,6 @@ fn project_replace_preview_and_confirm() {
     // The open file's change is one undo step.
     app.set_active(ci);
     app.focus = Focus::Editor;
-    crate::app_tests::ctrl_i(&mut app);
     app.handle_key(ctrl('z'));
     assert_eq!(app.docs[ci].buffer.text().to_string(), "foo c\n");
     assert!(!app.docs[ci].buffer.history().can_undo());
@@ -555,7 +554,6 @@ fn project_replace_never_writes_behind_a_tab() {
         .unwrap();
     app.set_active(bi);
     app.focus = Focus::Editor;
-    crate::app_tests::ctrl_i(&mut app);
     typ(&mut app, "mine ");
     let ci = app
         .docs
@@ -733,7 +731,7 @@ fn project_box_sits_above_the_editor_next_to_the_explorer() {
     press(&mut app, "ctrl+b");
     assert!(app.search.visible);
     assert_eq!(app.focus, Focus::Explorer);
-    // focus.cycle (tab in read mode) never goes to the box (D266): editor -> explorer.
+    // focus.cycle never goes to the box (D266): editor -> explorer.
     crate::app_tests::run(&mut app, "focus.cycle");
     assert_eq!(app.focus, Focus::Editor);
     crate::app_tests::run(&mut app, "focus.cycle");
@@ -821,7 +819,6 @@ fn narrow_click_on_result_gives_keys_to_the_editor() {
     app.handle_key(key(KeyCode::Esc));
     assert_eq!(app.focus, Focus::Editor);
     app.handle_key(key(KeyCode::End));
-    crate::app_tests::ctrl_i(&mut app);
     typ(&mut app, "X");
     assert!(
         app.active_doc()
@@ -1111,7 +1108,6 @@ fn quit_is_refused_while_a_replace_runs() {
     let (d, mut app, hold, names) = held_apply(40, 0);
     app.open_path(Path::new("f000.txt")).unwrap();
     app.focus = Focus::Editor;
-    crate::app_tests::ctrl_i(&mut app);
     app.handle_key(key(KeyCode::Char('x')));
     app.run_command("app.quit", crate::commands::CmdArgs::None);
     assert!(!app.quit, "quit during a replace");
@@ -1291,7 +1287,6 @@ fn tab_opened_during_a_replace_is_never_written() {
     let (d, mut app, hold, names) = held_apply(40, 0);
     app.open_path(Path::new("f005.txt")).unwrap();
     app.focus = Focus::Editor;
-    crate::app_tests::ctrl_i(&mut app);
     app.handle_key(key(KeyCode::Char('x')));
     let i = app.active;
     hold.store(usize::MAX, Ordering::SeqCst);
@@ -1402,19 +1397,10 @@ fn narrow_esc_and_focus_cycle_never_type_into_a_hidden_editor() {
                 app.run_command("focus.cycle", crate::commands::CmdArgs::None);
             }
         }
-        // The editor has the keys and is drawn; typing in read mode only shows the hint.
+        // The editor has the keys and is drawn.
         assert_eq!(app.focus, Focus::Editor, "{how}");
         draw(&mut app, 36, 12);
         assert!(app.layout.editor.width > 0, "{how}");
-        typ(&mut app, "X");
-        assert!(
-            !app.active_doc()
-                .unwrap()
-                .buffer
-                .text()
-                .to_string()
-                .contains('X')
-        );
     }
 }
 

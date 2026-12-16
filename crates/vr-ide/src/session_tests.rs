@@ -159,8 +159,6 @@ fn session_restores_roots_tabs_explorer_and_terminal_layout() {
     }
     app.open_path(&t.web.join("index.html")).unwrap();
     app.set_active(0);
-    app.sync_mode();
-    app.enter_edit_mode();
     crate::commands::explorer::ensure_loaded(&mut app);
     app.explorer.expand(&t.api.join("src")).unwrap();
     app.terminal.position = TerminalPosition::Right;
@@ -195,7 +193,6 @@ fn session_restores_roots_tabs_explorer_and_terminal_layout() {
     let head = app.docs[0].buffer.selection().primary().head;
     assert_eq!(head, text.line_to_char(1) + 4);
     assert_eq!((app.views[0].top, app.views[0].left), (1, 2));
-    assert!(app.edit_mode(), "the active tab was in edit mode");
     assert!(app.explorer.expanded.contains(&t.api.join("src")));
     assert_eq!(app.terminal.position, TerminalPosition::Right);
     assert_eq!(app.terminal.width_percent, 40);
@@ -816,99 +813,6 @@ fn the_explorer_never_expands_through_a_link_out_of_the_root() {
     assert!(!app.explorer.expanded.contains(&t.api.join("inlink/x")));
     close(app);
 }
-
-#[test]
-fn edit_mode_left_for_the_quit_question_is_saved_as_it_was() {
-    let t = tree();
-    let mut app = launch(&t.state, &t.home);
-    app.add_root(&t.api).unwrap();
-    app.open_path(&t.api.join("src/lib.rs")).unwrap();
-    app.sync_mode();
-    app.enter_edit_mode();
-    app.tick(Instant::now());
-    // The quit question took the keys (read mode), then quit was chosen.
-    app.views[0].edit = false;
-    app.quit = true;
-    session::save_on_quit(&mut app);
-    let body = std::fs::read_to_string(t.state.join(SESSION_FILE)).unwrap();
-    assert!(body.contains("edit = true"), "{body}");
-
-    // Read mode chosen by the user before the quit stays read mode.
-    app.quit = false;
-    app.tick(Instant::now() + Duration::from_secs(1));
-    app.quit = true;
-    session::save_on_quit(&mut app);
-    let body = std::fs::read_to_string(t.state.join(SESSION_FILE)).unwrap();
-    assert!(body.contains("edit = false"), "{body}");
-    close(app);
-}
-
-/// Answers the open dialog the way a key press does: the dialog is taken out, answered, and
-/// the mode rule runs at the end of the input.
-fn answer_open_dialog(app: &mut App, button: usize) {
-    let d = app.dialog.take().expect("a dialog is open");
-    crate::commands::dialog::answer(app, d, crate::ui::dialog::Outcome::Chosen(button));
-    app.sync_mode();
-}
-
-/// A file tab in edit mode, seen by the loop.
-fn editing(t: &Tree) -> App {
-    let mut app = launch(&t.state, &t.home);
-    app.add_root(&t.api).unwrap();
-    app.open_path(&t.api.join("src/lib.rs")).unwrap();
-    app.sync_mode();
-    app.enter_edit_mode();
-    assert!(app.edit_mode());
-    app.tick(Instant::now());
-    app
-}
-
-fn quit_through_the_loop(app: &mut App) -> String {
-    assert!(app.quit, "the answer quits");
-    // The loop ticks once more before it sees the quit.
-    app.tick(Instant::now() + Duration::from_secs(3));
-    session::save_on_quit(app);
-    std::fs::read_to_string(app_session_file(app)).unwrap()
-}
-
-fn app_session_file(app: &App) -> PathBuf {
-    session::file_for_tests(app)
-}
-
-#[test]
-fn edit_mode_is_kept_through_the_unsaved_files_question() {
-    let t = tree();
-    let mut app = editing(&t);
-    app.handle_paste("x");
-    assert!(app.docs[0].is_modified());
-    app.tick(Instant::now() + Duration::from_millis(600));
-    app.run_command("app.quit", crate::commands::CmdArgs::None);
-    assert!(app.dialog.is_some(), "unsaved files ask first");
-    answer_open_dialog(&mut app, 0);
-    assert!(!app.edit_mode(), "the question left the tab in read mode");
-    let body = quit_through_the_loop(&mut app);
-    assert!(body.contains("edit = true"), "{body}");
-    close(app);
-}
-
-#[test]
-fn edit_mode_is_kept_through_the_running_terminals_question() {
-    let t = tree();
-    let mut app = editing(&t);
-    assert!(crate::commands::terminal::add_tab_in(&mut app, &t.api));
-    app.focus = crate::app::Focus::Editor;
-    app.sync_mode();
-    app.enter_edit_mode();
-    app.tick(Instant::now() + Duration::from_millis(600));
-    app.run_command("app.quit", crate::commands::CmdArgs::None);
-    assert!(app.dialog.is_some(), "a running terminal asks first");
-    answer_open_dialog(&mut app, 0);
-    let body = quit_through_the_loop(&mut app);
-    assert!(body.contains("edit = true"), "{body}");
-    close(app);
-}
-
-// ---- Older SSH tables (D-SSH2-13) ---------------------------------------------------------
 
 /// A session file with tables this version does not know still loads: its `[view]` and
 /// `[extra]` tables are read past.

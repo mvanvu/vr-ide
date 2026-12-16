@@ -17,7 +17,7 @@
 //! palette's): typing and line editing in the fields, Tab / shift+Tab move between the fields
 //! and the list, Up/Down/PageUp/PageDown/Home/End move in the list (Down leaves a field for
 //! the list), Enter searches / previews / opens the result, Space checks a preview file, Esc
-//! closes a preview first, then the box (read mode). A key the keymap binds globally (ctrl+h,
+//! closes a preview first, then the box. A key the keymap binds globally (ctrl+h,
 //! ctrl+shift+f / ctrl+shift+r, f1) runs its command first; so do the box's editor keys
 //! (`BOX_COMMANDS`: ctrl+f switches the scope, f4 / shift+f4 step through the results, ctrl+r
 //! shows the replace row).
@@ -1317,7 +1317,7 @@ fn open_result(
 }
 
 /// Enter on a result row: opens it (a file or root row opens its first match) and gives the
-/// editor the keys in read mode; the find box stays open on the project.
+/// editor the keys; the find box stays open on the project.
 fn open_selected(app: &mut App) {
     let rows = app.search.rows();
     let Some(&row) = rows.get(app.search.selected) else {

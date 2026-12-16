@@ -10,7 +10,7 @@ use vr_config::KeyChord;
 use vr_core::FsEvent;
 
 use crate::app::{App, NoticeLevel};
-use crate::app_tests::{app_with_file, ctrl_i, press};
+use crate::app_tests::{app_with_file, press};
 use crate::slash_tests::{key, slash};
 
 /// A project with one open file and a configuration folder `cfg/` holding `settings` and
@@ -47,11 +47,8 @@ fn notices(app: &App) -> String {
         .join("\n")
 }
 
-/// Replaces the active file's text in edit mode and saves it with ctrl+s.
+/// Replaces the active file's text and saves it with ctrl+s.
 fn rewrite_and_save(app: &mut App, text: &str) {
-    if !app.edit_mode() {
-        ctrl_i(app);
-    }
     press(app, "ctrl+a");
     app.handle_paste(text);
     press(app, "ctrl+s");

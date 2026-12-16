@@ -6,6 +6,7 @@ pub mod app;
 mod backend;
 mod canvas;
 mod font;
+pub mod icons;
 pub mod input;
 mod palette;
 

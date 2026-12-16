@@ -11,6 +11,7 @@ use vr_fs::{NodeKind, SymlinkTarget};
 use crate::app::{App, Focus};
 use crate::commands::explorer::{Explorer, Row};
 use crate::commands::explorer_ssh::{self as es, SshRowKind};
+use crate::git::RowGit;
 use crate::i18n::Lang;
 use crate::ssh_conn::model::ConnState;
 use crate::theme::{ExplorerKind, Theme};
@@ -20,6 +21,10 @@ const INDENT: usize = 2;
 
 /// After the name of a workspace root whose folder is gone (W-2).
 const MISSING_MARK: &str = " (missing)";
+
+/// Cells the git badge takes at the right edge of a row: a blank, the letter or dot, a blank
+/// before the separator.
+const BADGE_CELLS: usize = 3;
 
 /// The column of the SSH header's + button: two cells left of the separator, so a space keeps
 /// it off the border; `None` when the panel is too narrow to hold the title and the button.
@@ -51,8 +56,7 @@ pub fn render(buf: &mut Buffer, area: Rect, app: &mut App, theme: &Theme) {
     ex.drawn_top = ex.top;
     let inner = area.width - 1;
     buf.set_style(Rect::new(area.x, area.y, inner, area.height), theme.text);
-    let no_section = ex.ssh.is_none() && ex.ws.is_none();
-    if ex.roots.is_empty() && ex.sections.is_empty() && no_section {
+    if ex.roots.is_empty() && ex.sections.is_empty() && ex.ssh.is_none() {
         // No folder and no section (AC-1): the short hint alone.
         buf.set_stringn(
             area.x + 1,
@@ -64,30 +68,33 @@ pub fn render(buf: &mut Buffer, area: Rect, app: &mut App, theme: &Theme) {
         return;
     }
     if hint > 0 {
-        // No folder: the hint names the WORKSPACES section's `+` when it is drawn.
-        let add = if ex.ws.is_some() {
-            app.t("explorer.add_one")
-        } else {
-            ""
-        };
-        for (dy, text) in [app.t("welcome.no_folder"), add].into_iter().enumerate() {
-            buf.set_stringn(
-                area.x + 1,
-                area.y + dy as u16,
-                text,
-                usize::from(inner.saturating_sub(1)),
-                theme.dim,
-            );
-        }
+        buf.set_stringn(
+            area.x + 1,
+            area.y,
+            app.t("welcome.no_folder"),
+            usize::from(inner.saturating_sub(1)),
+            theme.dim,
+        );
     }
+    // Git decorations of the drawn rows, read before the explorer is borrowed for drawing.
+    let marks: Vec<Option<RowGit>> = {
+        let ex = &app.explorer;
+        ex.rows
+            .iter()
+            .skip(ex.top)
+            .take(height)
+            .map(|row| row_git(app, row))
+            .collect()
+    };
     let ex = &mut app.explorer;
-    for (row_y, (i, row)) in ex
+    for ((row_y, (i, row)), mark) in ex
         .rows
         .iter()
         .enumerate()
         .skip(ex.top)
         .take(height)
         .enumerate()
+        .zip(marks)
     {
         let y = area.y + (hint + row_y) as u16;
         let mut style = if ex.cursor == i && focused {
@@ -110,14 +117,19 @@ pub fn render(buf: &mut Buffer, area: Rect, app: &mut App, theme: &Theme) {
             ssh_line(buf, &paint, ex, row, kind);
             continue;
         }
-        // The focused row keeps the selected-row foreground: the kind colours are only checked
-        // against the editor and selection backgrounds.
+        // The row's own background and colour, for the git badge.
+        let base = style;
+        // The focused row keeps the selected-row foreground: the kind and git colours are only
+        // checked against the editor and selection backgrounds.
         if !(ex.cursor == i && focused) {
             let kind = kind_of(&row.name(), row.expandable());
             if let Some(fg) = theme.explorer(kind).fg {
                 style = style.fg(fg);
             }
             style = style.add_modifier(theme.explorer(kind).add_modifier);
+            if let Some(fg) = mark.and_then(|g| git_tint(theme, g)).and_then(|s| s.fg) {
+                style = style.fg(fg);
+            }
         }
         if row.ignored
             || row.missing
@@ -149,7 +161,22 @@ pub fn render(buf: &mut Buffer, area: Rect, app: &mut App, theme: &Theme) {
         let marker = if row.missing { MISSING_MARK } else { "" };
         let room = usize::from(inner).saturating_sub(marker.chars().count());
         let shown = format!("{}{marker}", fit(&text, room));
+        // The git badge (or a folder's dot) sits one cell left of the separator with a blank
+        // before it; it is left out rather than cutting the name.
+        let badge = mark.and_then(badge_of).filter(|_| {
+            Span::raw(text.as_str()).width() + marker.chars().count() + BADGE_CELLS
+                <= usize::from(inner)
+        });
         buf.set_stringn(area.x, y, shown, usize::from(inner), style);
+        if let Some(glyph) = badge {
+            let tone = if ex.cursor == i && focused {
+                base
+            } else {
+                base.patch(theme.dim)
+            };
+            let x = area.x + inner - (BADGE_CELLS as u16 - 1);
+            buf.set_string(x, y, glyph.to_string(), tone);
+        }
         // Folders are told apart by their glyph, drawn in the dim tone.
         if row.expandable() && !(ex.cursor == i && focused) {
             let x = INDENT * row.depth;
@@ -164,6 +191,35 @@ pub fn render(buf: &mut Buffer, area: Rect, app: &mut App, theme: &Theme) {
     let sep = if focused { theme.focus } else { theme.dim };
     for y in area.y..area.y + area.height {
         buf.set_string(area.x + inner, y, "│", sep);
+    }
+}
+
+/// The git decoration of an explorer row: a file's status or a folder's change dot; none for
+/// SSH section rows, placeholders and missing roots.
+fn row_git(app: &App, row: &Row) -> Option<RowGit> {
+    if row.ssh.is_some() || row.header || row.reading || row.missing {
+        return None;
+    }
+    crate::git::row_git_at(app, &row.at(), row.kind.is_expandable())
+}
+
+/// A file name's colour by its git status (D-UX4-1: the status colours of the theme); folders
+/// keep theirs (D-UX3-8).
+fn git_tint(theme: &Theme, g: RowGit) -> Option<Style> {
+    match g {
+        RowGit::Modified => Some(theme.warning),
+        RowGit::Added | RowGit::Untracked | RowGit::Renamed => Some(theme.git_name_ok),
+        RowGit::Deleted | RowGit::Conflict => Some(theme.git_name_error),
+        RowGit::Ignored => Some(theme.dim),
+        RowGit::FolderChanged => None,
+    }
+}
+
+/// The glyph at the right edge of a row: the status letter of a file, a dot on a folder.
+fn badge_of(g: RowGit) -> Option<char> {
+    match g {
+        RowGit::FolderChanged => Some('●'),
+        _ => g.letter(),
     }
 }
 
@@ -208,19 +264,6 @@ fn ssh_line(buf: &mut Buffer, p: &Paint, ex: &Explorer, row: &Row, kind: &SshRow
             let refused = ex.ssh.as_ref().is_some_and(|v| v.store_refused.is_some());
             let name = crate::i18n::t(p.lang, "ssh_conn.section");
             section_header(buf, p, name, !refused);
-        }
-        SshRowKind::WsHeader => {
-            section_header(buf, p, crate::i18n::t(p.lang, "ws.section"), true);
-        }
-        SshRowKind::WsAddRow => {
-            let text = format!("  {}", crate::i18n::t(p.lang, "ws.add_row"));
-            buf.set_stringn(p.area.x, p.y, fit(&text, inner), inner, p.tone(theme.dim));
-        }
-        SshRowKind::Workspace(i) => {
-            let Some(e) = ex.ws.as_ref().and_then(|v| v.entries.get(*i)) else {
-                return;
-            };
-            ws_row(buf, p, e);
         }
         SshRowKind::AddRow => {
             let text = format!("  {}", crate::i18n::t(p.lang, "ssh_conn.add_row"));
@@ -303,71 +346,6 @@ fn section_header(buf: &mut Buffer, p: &Paint, name: &str, plus_on: bool) {
         let plus = if plus_on { theme.text } else { theme.dim };
         buf.set_string(x, p.y, "+", p.tone(plus));
     }
-}
-
-/// One row of the WORKSPACES section: the open one marked `●` in the accent tone with its
-/// name bold; the file or folder after the name in the dim tone while it fits (the SSH row's
-/// truncation rules).
-fn ws_row(buf: &mut Buffer, p: &Paint, e: &crate::commands::explorer_ws::WsEntry) {
-    let theme = p.theme;
-    let inner = usize::from(p.area.width - 1);
-    let name = crate::ui::safe_text::sanitize(&e.name);
-    let mut detail = crate::ui::safe_text::sanitize(&e.detail);
-    let w = |s: &str| Span::raw(s).width();
-    // The missing mark leads the detail and is kept when the row is narrow: the name gives up
-    // cells for it, then the path is cut first.
-    let mut name_cap = usize::MAX;
-    let marker = if e.missing {
-        crate::i18n::t(p.lang, "ws.missing_marker")
-    } else {
-        ""
-    };
-    if e.missing {
-        name_cap = inner.saturating_sub(4 + 2 + w(marker)).max(1);
-        detail = format!("{marker} · {detail}");
-    }
-    let (name_w, mut detail_w) = es::row_layout(inner, w(&name).min(name_cap), w(&detail));
-    if e.missing && detail_w.is_none() {
-        let left = inner.saturating_sub(4 + name_w);
-        detail_w = left.checked_sub(2).filter(|d| *d > 0);
-    }
-    let mut x = p.area.x + 2;
-    if e.current {
-        buf.set_string(x, p.y, "● ", p.tone(theme.focus));
-    }
-    x += 2;
-    let shown = fit(&name, name_w);
-    let style = if e.current {
-        p.style.add_modifier(Modifier::BOLD)
-    } else if e.missing {
-        p.tone(theme.dim)
-    } else {
-        p.style
-    };
-    buf.set_stringn(x, p.y, &shown, name_w, style);
-    if let Some(dw) = detail_w {
-        let dx = x + w(&shown) as u16 + 2;
-        buf.set_stringn(
-            dx,
-            p.y,
-            fit_detail(&detail, marker, dw),
-            dw,
-            p.tone(theme.dim),
-        );
-    }
-}
-
-/// A missing row's detail (`marker · path`) cut to `width`: the path goes first, the marker whole.
-fn fit_detail(detail: &str, marker: &str, width: usize) -> String {
-    let mw = Span::raw(marker).width();
-    if marker.is_empty() || width >= Span::raw(detail).width() {
-        return fit(detail, width);
-    }
-    if width < mw + 4 {
-        return fit(marker, width);
-    }
-    let rest = detail.strip_prefix(marker).unwrap_or("");
-    format!("{marker}{}", fit(rest, width - mw))
 }
 
 /// A row's name as drawn: names may come from a server, so control and direction characters
@@ -472,6 +450,24 @@ pub fn kind_of(name: &str, is_dir: bool) -> ExplorerKind {
 mod tests {
     use super::*;
     use ExplorerKind::*;
+
+    #[test]
+    fn git_status_picks_the_name_colour_and_the_badge() {
+        let t = Theme::default();
+        for (g, tint, badge) in [
+            (RowGit::Modified, Some(t.warning), Some('M')),
+            (RowGit::Added, Some(t.git_name_ok), Some('A')),
+            (RowGit::Untracked, Some(t.git_name_ok), Some('U')),
+            (RowGit::Renamed, Some(t.git_name_ok), Some('R')),
+            (RowGit::Deleted, Some(t.git_name_error), Some('D')),
+            (RowGit::Conflict, Some(t.git_name_error), Some('C')),
+            (RowGit::Ignored, Some(t.dim), None),
+            (RowGit::FolderChanged, None, Some('●')),
+        ] {
+            assert_eq!(git_tint(&t, g), tint, "{g:?}");
+            assert_eq!(badge_of(g), badge, "{g:?}");
+        }
+    }
 
     #[test]
     fn kinds_by_extension_name_and_case() {

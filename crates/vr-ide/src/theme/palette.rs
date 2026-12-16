@@ -22,12 +22,16 @@ const SELECTION: Surface = (0x2c4462, 24);
 /// Selected list row.
 const PICKED: Surface = (0x34506f, 25);
 const FOUND: Surface = (0x4a3d1c, 58);
+/// Other occurrences of the word under the cursor: a step above the editor surface.
+const WORD: Surface = (0x2b3039, 236);
 const DIFF_ADDED: Surface = (0x1f3526, 22);
 const DIFF_REMOVED: Surface = (0x3b2225, 52);
 
 const TEXT: u32 = 0xd0d4da;
 const DIM: u32 = 0x9aa1ab;
 const GUTTER: u32 = 0x6f7681;
+/// Indent guides: 3:1 on the editor; the active guide uses `DIM`.
+const GUIDE: u32 = 0x6f7681;
 const METER_TRACK: u32 = 0x3a3f47;
 const NOTE: u32 = 0xaab1bb;
 const ACCENT: u32 = 0x5a9be6;
@@ -35,15 +39,14 @@ const OK: u32 = 0x6fae73;
 const WARNING: u32 = 0xd9aa5a;
 const ERROR: u32 = 0xe07a7b;
 const MATCHED: u32 = 0xecc87a;
-const READ: u32 = ACCENT;
-const EDIT: u32 = 0xd0d4da;
 const TERM: u32 = 0x9aa1ab;
 
-/// Neutral terminal tones: black, red, green, yellow, blue, magenta, cyan, white, then the
-/// bright eight, a step lighter.
+/// Terminal colours with clear accents (the VS Code Dark+ terminal values): black, red, green,
+/// yellow, blue, magenta, cyan, white, then the bright eight. `ansi::palette` moves only the
+/// ones that read below 4.5:1 on the terminal background.
 pub(super) const ANSI: [u32; 16] = [
-    0x5c6370, 0xd9797a, 0x8dbb8e, 0xd6b26a, 0x6ea6e8, 0xb58fc2, 0x6fb7b9, 0xc3c8d0, //
-    0x7a828f, 0xe8898a, 0xa3d0a4, 0xe6c586, 0x8cbcf0, 0xcaa8d6, 0x8ccacc, 0xeceff3,
+    0x000000, 0xcd3131, 0x0dbc79, 0xe5e510, 0x2472c8, 0xbc3fbc, 0x11a8cd, 0xe5e5e5, //
+    0x666666, 0xf14c4c, 0x23d18b, 0xf5f543, 0x3b8eea, 0xd670d6, 0x29b8db, 0xe5e5e5,
 ];
 
 /// Syntax colours, at most six hues: soft blue keywords, green strings, orange numbers, teal
@@ -84,6 +87,10 @@ pub(super) fn build(depth: ColorDepth) -> Theme {
     let dim = fit(DIM, &[bg, bar, raised, selection, picked], 3.0);
     let muted = fit(DIM, &[bg, bar, raised], 4.5);
     let gutter = fit(GUTTER, &[bg], 3.0);
+    let word = surface(WORD);
+    let guide = fit(GUIDE, &[bg], 3.0);
+    let guide_active = fit(DIM, &[bg], 4.5);
+    let dim_cell = fit(DIM, &[bg, word], 4.5);
     let base = [bg, bar, raised];
     let accent = fit(ACCENT, &base, 4.5);
     let warning = fit(WARNING, &[bg, bar, raised, selection, found], 4.5);
@@ -111,6 +118,10 @@ pub(super) fn build(depth: ColorDepth) -> Theme {
         gutter_active: Style::default().fg(accent).add_modifier(bold),
         selection: Style::default().bg(selection),
         find_match: Style::default().bg(found),
+        word_match: Style::default().bg(word),
+        bracket_match: Style::default().bg(dim_cell).fg(bg),
+        indent_guide: Style::default().fg(guide),
+        indent_guide_active: Style::default().fg(guide_active),
         control: Style::default().fg(warning),
         tab_bar: Style::default().bg(bar),
         tab_active: Style::default().bg(raised).fg(accent).add_modifier(bold),
@@ -132,14 +143,18 @@ pub(super) fn build(depth: ColorDepth) -> Theme {
         list_selected: Style::default().bg(picked).fg(fg),
         matched: Style::default().fg(matched).add_modifier(bold),
         focus: Style::default().fg(accent).add_modifier(bold),
-        mode_read: badge(READ),
-        mode_edit: badge(EDIT),
         mode_term: badge(TERM),
         captures,
         git_added: Style::default().fg(ok),
         git_modified: Style::default().fg(accent),
         git_deleted: Style::default().fg(error),
         git_blame: Style::default().fg(dim).add_modifier(Modifier::ITALIC),
+        git_name_ok: Style::default().fg(fit_floors(depth, OK, &[(bg, 4.5), (selection, 3.0)])),
+        git_name_error: Style::default().fg(fit_floors(
+            depth,
+            ERROR,
+            &[(bg, 4.5), (selection, 3.0)],
+        )),
         explorer_kinds: super::explorer::quiet(Style::default().fg(fg), dim),
         terminal_fg: tfg,
         terminal_bg: tbg,

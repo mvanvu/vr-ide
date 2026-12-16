@@ -3,12 +3,15 @@
 use alacritty_terminal::event::EventListener;
 use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::index::{Column, Line};
+use alacritty_terminal::selection::SelectionRange;
 use alacritty_terminal::term::cell::{Cell as TermCell, Flags, Hyperlink};
 use alacritty_terminal::term::{Term, TermMode};
 use alacritty_terminal::vte::ansi::{Color as TermColor, CursorShape as TermShape, NamedColor};
 
 use crate::hyperlink::MAX_LINK_LEN;
-use crate::types::{Cell, CellFlags, Color, Cursor, CursorShape, Grid, HyperlinkRun, Modes};
+use crate::types::{
+    Cell, CellFlags, Color, Cursor, CursorShape, Grid, HyperlinkRun, Modes, SelectionSpan,
+};
 
 /// The emulator's cells copied as they are: taken under the emulator lock, converted after it is
 /// released so the reader is held up only for a plain copy.
@@ -113,6 +116,9 @@ pub(crate) fn capture<T: EventListener>(term: &Term<T>) -> Capture {
         visible,
     };
 
+    let selection = content
+        .selection
+        .and_then(|range| selection_span(range, &raw, rows, cols, offset));
     let grid = Grid {
         cols,
         rows,
@@ -124,8 +130,47 @@ pub(crate) fn capture<T: EventListener>(term: &Term<T>) -> Capture {
         scroll_offset: offset,
         wrapped: Vec::new(),
         hyperlinks: Vec::new(),
+        selection,
     };
     Capture { raw, grid }
+}
+
+/// The emulator's selection `range` in the view at `offset` lines into the history, whose
+/// cells are `raw` (row-major, `cols` per row): cut off at the view's edges, and widened so a
+/// wide character at either end is in it with both halves. `None` when it lies outside the view.
+fn selection_span(
+    range: SelectionRange,
+    raw: &[TermCell],
+    rows: usize,
+    cols: usize,
+    offset: usize,
+) -> Option<SelectionSpan> {
+    if rows == 0 || cols == 0 {
+        return None;
+    }
+    let row = |line: Line| i64::from(line.0) + offset as i64;
+    let (top, bottom) = (row(range.start.line), row(range.end.line));
+    if bottom < 0 || top >= rows as i64 {
+        return None;
+    }
+    let mut start = if top < 0 {
+        (0, 0)
+    } else {
+        (top as usize, range.start.column.0.min(cols - 1))
+    };
+    let mut end = if bottom >= rows as i64 {
+        (rows - 1, cols - 1)
+    } else {
+        (bottom as usize, range.end.column.0.min(cols - 1))
+    };
+    let flags = |(r, c): (usize, usize)| raw.get(r * cols + c).map(|cell| cell.flags);
+    if start.1 > 0 && flags(start).is_some_and(|f| f.contains(Flags::WIDE_CHAR_SPACER)) {
+        start.1 -= 1;
+    }
+    if end.1 + 1 < cols && flags(end).is_some_and(|f| f.contains(Flags::WIDE_CHAR)) {
+        end.1 += 1;
+    }
+    Some(SelectionSpan { start, end })
 }
 
 pub(crate) fn modes(mode: TermMode) -> Modes {

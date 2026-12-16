@@ -1055,7 +1055,7 @@ fn recent(app: &mut App, arg: &str) -> Result<(), String> {
 
 // ---- phase 2: text commands -----------------------------------------------------------------
 
-/// Runs `f` on the active buffer when it may be edited (edit mode, not read-only: else
+/// Runs `f` on the active buffer when it may be edited (not read-only: else
 /// `editable_doc` shows why and nothing changes). `f` returns whether the text changed.
 fn edit_text(
     app: &mut App,
@@ -1231,7 +1231,7 @@ fn eol(app: &mut App, arg: &str) -> Result<(), String> {
 }
 
 /// `/lang en|vi`: the interface language; any other id: the active file's grammar. Works in
-/// read mode too: the text does not change.
+/// a read-only file too: the text does not change.
 fn lang(app: &mut App, id: &str) -> Result<(), String> {
     if let Some(to) = vr_config::UiLanguage::from_id(id) {
         interface_language(app, to);

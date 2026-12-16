@@ -13,4 +13,4 @@ expression: t.backend()
 "  3 // alpha again: alpha               "
 "  4 fn gamma() {}                       "
 "  5                                     "
-" EDIT a.txt · Ln 3, Col 9 · LF · UTF-8  "
+" a.txt · Ln 3, Col 9 · LF · UTF-8       "

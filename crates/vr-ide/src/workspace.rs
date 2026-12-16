@@ -303,12 +303,6 @@ impl Workspace {
         self.file_version = None;
     }
 
-    /// Sets the file and the version of it just read or written.
-    pub fn set_file_with_version(&mut self, file: PathBuf, version: Option<DiskVersion>) {
-        self.file = Some(file);
-        self.file_version = version;
-    }
-
     pub fn get(&self, id: RootId) -> Option<&Root> {
         self.roots.iter().find(|r| r.id == id)
     }

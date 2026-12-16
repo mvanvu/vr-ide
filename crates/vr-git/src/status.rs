@@ -62,7 +62,10 @@ pub struct StatusEntry {
 }
 
 /// The status of one work tree. Entries keep git's order: tracked changes by path, then
-/// untracked paths, then ignored ones.
+/// untracked paths, then ignored ones. A parent-repo read of more than [`STATUS_MAX_FOLDERS`]
+/// folders is made in groups: git's order holds within each group (groups follow one another,
+/// a path already listed by an earlier group is skipped), and the automatic-read timeout
+/// applies to each group on its own.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Status {
     entries: Vec<StatusEntry>,
@@ -110,7 +113,8 @@ impl Status {
         &self.entries
     }
 
-    /// The changed entries (all but [`FileStatus::Ignored`]) in git's order.
+    /// The changed entries (all but [`FileStatus::Ignored`]) in git's order (within each group
+    /// of a chunked parent-repo read, see [`Status`]).
     pub fn changes(&self) -> impl Iterator<Item = &StatusEntry> {
         self.entries
             .iter()
@@ -170,8 +174,9 @@ impl Repo {
     ///
     /// No folders means the folder discovery started from when this is a parent repo (a
     /// dotfiles repo at `$HOME` must not be walked, nor its names listed, beyond the opened
-    /// folder), else the whole work tree. A folder that is the work tree root, or more than
-    /// [`STATUS_MAX_FOLDERS`] folders, read the whole work tree; a folder outside it is
+    /// folder), else the whole work tree. A folder that is the work tree root reads the whole
+    /// work tree, and so do more than [`STATUS_MAX_FOLDERS`] folders unless this is a parent
+    /// repo (then they are read in chunks of that size); a folder outside it is
     /// [`GitError::OutsideRepo`]. Paths in the answer stay relative to the work tree root.
     pub fn status_in(&self, folders: &[PathBuf]) -> Result<Status> {
         self.status_with(folders, self.git.auto())
@@ -188,6 +193,32 @@ impl Repo {
 
     fn status_with(&self, folders: &[PathBuf], lim: Limits) -> Result<Status> {
         let scope = self.status_scope(folders)?;
+        if scope.len() <= STATUS_MAX_FOLDERS {
+            return self.status_chunk(&scope, lim);
+        }
+        // A parent repo never widens past the opened folders: read them in chunks.
+        let mut entries: Vec<StatusEntry> = Vec::new();
+        let mut seen: HashSet<PathBuf> = HashSet::new();
+        for chunk in scope.chunks(STATUS_MAX_FOLDERS) {
+            let part = self.status_chunk(chunk, lim.clone())?;
+            if part.truncated() {
+                return Ok(Status::new(Vec::new(), true));
+            }
+            let earlier = seen.clone();
+            for e in part.entries() {
+                if !earlier.contains(&e.path) {
+                    seen.insert(e.path.clone());
+                    entries.push(e.clone());
+                }
+            }
+            if entries.len() > STATUS_MAX_ENTRIES {
+                return Ok(Status::new(Vec::new(), true));
+            }
+        }
+        Ok(Status::new(entries, false))
+    }
+
+    fn status_chunk(&self, scope: &[PathBuf], lim: Limits) -> Result<Status> {
         let mut args: Vec<&OsStr> = [
             "status",
             "--porcelain=v2",
@@ -218,7 +249,7 @@ impl Repo {
         } else {
             folders
         };
-        if folders.len() > STATUS_MAX_FOLDERS {
+        if folders.len() > STATUS_MAX_FOLDERS && !self.is_parent_repo() {
             return Ok(Vec::new());
         }
         let mut scope: Vec<PathBuf> = Vec::new();

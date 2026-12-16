@@ -479,10 +479,6 @@ pub struct Explorer {
     pub ssh: Option<SshView>,
     /// What the SSH rows asked for since the owner last took them.
     pub ssh_requests: Vec<SshRequest>,
-    /// The WORKSPACES section as [`super::explorer_ws::sync`] last set it (`None`: not drawn).
-    pub ws: Option<super::explorer_ws::WsView>,
-    /// What [`super::explorer_ws::sync`] compared the section with last, and the missing-folder check.
-    pub ws_sync: super::explorer_ws::WsSync,
     /// Folders of a section whose listing failed: the reason (made visible) shown as an error
     /// row under the open folder until it is read again.
     pub(crate) list_errors: HashMap<PathBuf, String>,
@@ -538,8 +534,6 @@ impl Explorer {
             menu: None,
             ssh: None,
             ssh_requests: Vec::new(),
-            ws: None,
-            ws_sync: Default::default(),
             list_errors: HashMap::new(),
         }
     }
@@ -957,13 +951,12 @@ impl Explorer {
         self.rebuild();
     }
 
-    /// Flattens the expanded tree into rows, then the WORKSPACES and SSH sections. The cursor stays on its
+    /// Flattens the expanded tree into rows, then the SSH section. The cursor stays on its
     /// row (or near its old place when that row is gone); selected paths that are gone are
     /// dropped.
     pub fn rebuild(&mut self) {
         let keep = self.current().map(|r| (r.place, r.header, r.path.clone()));
         let mut rows = self.own_rows();
-        self.push_ws_rows(&mut rows);
         self.push_ssh_rows(&mut rows);
         let old = self.cursor;
         self.rows = rows;
@@ -984,41 +977,6 @@ impl Explorer {
         self.selected.retain(|p| shown.contains(p));
         if self.selected.is_empty() {
             self.sel_place = None;
-        }
-    }
-
-    /// The WORKSPACES section's rows: its header, then one row per recent workspace, or the
-    /// add row while the list is empty.
-    fn push_ws_rows(&self, rows: &mut Vec<Row>) {
-        let Some(view) = &self.ws else {
-            return;
-        };
-        let own = self.place;
-        let header = ssh_row(
-            "ws-header".into(),
-            0,
-            own,
-            String::new(),
-            SshRowKind::WsHeader,
-        );
-        rows.push(header);
-        if view.entries.is_empty() {
-            rows.push(ssh_row(
-                "ws-add".into(),
-                1,
-                own,
-                String::new(),
-                SshRowKind::WsAddRow,
-            ));
-        }
-        for (i, e) in view.entries.iter().enumerate() {
-            rows.push(ssh_row(
-                format!("ws-{i}"),
-                1,
-                own,
-                e.name.clone(),
-                SshRowKind::Workspace(i),
-            ));
         }
     }
 
@@ -1863,18 +1821,10 @@ impl Explorer {
         std::mem::take(&mut self.ssh_requests)
     }
 
-    /// Sets the WORKSPACES section's content (`None`: no section); rows follow.
-    pub fn set_ws(&mut self, view: Option<super::explorer_ws::WsView>) {
-        if self.ws != view {
-            self.ws = view;
-            self.rebuild();
-        }
-    }
-
-    /// Lines the panel draws above the rows: the no-folder hint, when the sections are all
+    /// Lines the panel draws above the rows: the no-folder hint and a blank line, when the sections are all
     /// there is (spec S1-d).
     pub fn hint_rows(&self) -> usize {
-        if self.roots.is_empty() && (self.ssh.is_some() || self.ws.is_some()) {
+        if self.roots.is_empty() && self.ssh.is_some() {
             2
         } else {
             0
@@ -1946,9 +1896,6 @@ fn cursor_cell(app: &App) -> (u16, u16) {
 /// Enter on a row of the SSH section (USER-13: code picks the action from the state).
 fn ssh_enter(app: &mut App, row: &Row, kind: &SshRowKind) {
     match kind {
-        SshRowKind::WsHeader | SshRowKind::WsAddRow | SshRowKind::Workspace(_) => {
-            super::explorer_ws::activate(app, kind);
-        }
         SshRowKind::Header | SshRowKind::AddRow => ssh_add(app),
         SshRowKind::StoreError => store_details(app),
         SshRowKind::Connection(id) => {
@@ -1973,9 +1920,6 @@ fn ssh_click(app: &mut App, row: &Row, kind: &SshRowKind, column: u16) {
     let room = usize::from(area.width.saturating_sub(1));
     let lang = app.lang();
     match kind {
-        SshRowKind::WsHeader | SshRowKind::WsAddRow | SshRowKind::Workspace(_) => {
-            super::explorer_ws::activate(app, kind);
-        }
         SshRowKind::Header | SshRowKind::AddRow => ssh_add(app),
         SshRowKind::StoreError => store_details(app),
         SshRowKind::FolderError => reread_folder(app, row),
@@ -2086,7 +2030,7 @@ pub fn handle_builtin_key(app: &mut App, key: &KeyEvent) -> bool {
             }
         }
         KeyCode::Esc => app.focus = Focus::Editor,
-        // Tab moves the focus on, as in the reading editor (T21).
+        // Tab moves the focus on to the next explorer control.
         KeyCode::Tab if m.is_empty() => {
             app.run_command("focus.cycle", CmdArgs::None);
             return true;
@@ -2924,7 +2868,7 @@ fn op_job(app: &App, place: PlaceId) -> String {
 }
 
 /// After a new entry was made on `place`: shown and selected; a new file opens (through its
-/// place) in edit mode.
+/// place).
 fn created(app: &mut App, place: PlaceId, dir: &Path, path: &Path, folder: bool) {
     let (dir, path) = (dir.to_path_buf(), path.to_path_buf());
     expand_in(app, place, &dir);
@@ -2933,18 +2877,13 @@ fn created(app: &mut App, place: PlaceId, dir: &Path, path: &Path, folder: bool)
         app.focus = Focus::Explorer;
     } else if place.is_local() {
         match app.open_path(&path) {
-            // A new file is made to be written: it opens in edit mode (D145, ctrl+n).
-            Ok(()) => {
-                app.focus = Focus::Editor;
-                app.enter_edit_mode();
-            }
+            Ok(()) => app.focus = Focus::Editor,
             Err(e) => super::search::report_open_error(app, &e),
         }
     } else {
         let opened = crate::place_jobs::open_at_then(app, place, path, false, |app, open| {
             if open {
                 app.focus = Focus::Editor;
-                app.enter_edit_mode();
             }
         });
         if let Some(Err(e)) = opened {

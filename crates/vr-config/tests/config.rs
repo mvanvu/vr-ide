@@ -16,10 +16,9 @@ fn write_user(contents: &str) -> (tempfile::TempDir, PathBuf) {
 }
 
 /// Keyset v2 (T21, D261, spec 01_spec_T21.md): every default key, (context, key, command).
-/// Each command has exactly this one key. Built-in keys (cursor movement, typing, tab, the
-/// read-mode `space` sequences) are not in the keymap.
+/// Each command has exactly this one key. Built-in keys (cursor movement, typing, tab) are
+/// not in the keymap.
 const KEYSET_V2: &[(&str, &str, &str)] = &[
-    // Edit mode (editor table; refused with the read-mode hint in read mode).
     ("editor", "ctrl+z", "edit.undo"),
     ("editor", "ctrl+y", "edit.redo"),
     ("editor", "ctrl+x", "edit.cut"),
@@ -30,9 +29,6 @@ const KEYSET_V2: &[(&str, &str, &str)] = &[
     ("editor", "ctrl+down", "edit.move_line_down"),
     ("editor", "ctrl+/", "edit.toggle_comment"),
     ("editor", "shift+tab", "edit.outdent"),
-    ("editor", "escape", "editor.read_mode"),
-    ("editor", "ctrl+i", "editor.edit_mode"),
-    // Both modes.
     ("editor", "ctrl+a", "edit.select_all"),
     ("editor", "ctrl+c", "edit.copy"),
     ("editor", "ctrl+f", "find.open"),
@@ -63,6 +59,7 @@ const KEYSET_V2: &[(&str, &str, &str)] = &[
     ("global", "ctrl+f9", "terminal.shrink"),
     ("global", "ctrl+f7", "terminal.toggle_position"),
     ("global", "f11", "terminal.full_screen"),
+    ("global", "ctrl+shift+a", "terminal.agent"),
     ("global", "shift+f2", "editor.toggle_blame"),
     ("global", "f1", "app.palette"),
     ("global", "ctrl+q", "app.quit"),
@@ -80,7 +77,7 @@ const KEYSET_V2: &[(&str, &str, &str)] = &[
 
 /// Keys the spec removed (T21 "Removed"; ctrl+f2 by the user's later change; f3 / shift+f3,
 /// ctrl+f4 and ctrl+f12 by D279 / D280): bound nowhere. ctrl+f7, kept free for T19, is the
-/// panel position key now. ctrl+i came back as the edit key (D30).
+/// panel position key now.
 const REMOVED_V2: &[&str] = &[
     "ctrl+]", "ctrl+u", "ctrl+t", "shift+f3", "ctrl+f2", "ctrl+f3", "ctrl+f5", "ctrl+f4",
 ];
@@ -108,8 +105,6 @@ const KNOWN: &[&str] = &[
     "edit.indent",
     "edit.outdent",
     "edit.toggle_comment",
-    "editor.edit_mode",
-    "editor.read_mode",
     "nav.goto_line",
     "file.reload",
     "explorer.toggle",
@@ -155,6 +150,7 @@ const KNOWN: &[&str] = &[
     "terminal.full_screen",
     "terminal.new",
     "terminal.close",
+    "terminal.agent",
     "editor.toggle_blame",
 ];
 
@@ -308,6 +304,7 @@ fn defaults_load_without_user_file() {
                 ("f11", "terminal.full_screen"),
                 ("ctrl+n", "terminal.new"),
                 ("ctrl+w", "terminal.close"),
+                ("ctrl+shift+a", "terminal.agent"),
             ]
             .iter()
             .any(|&(key, command)| chord(key) == *k && command == cmd);

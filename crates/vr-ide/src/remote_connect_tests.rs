@@ -413,7 +413,6 @@ fn remote_connect_saving_a_valid_remote_table_applies_it() {
     std::fs::write(&file, "").unwrap();
     app.config_dir = Some(cfg.clone());
     app.open_path(&file).unwrap();
-    crate::app_tests::ctrl_i(&mut app);
     crate::app_tests::press(&mut app, "ctrl+a");
     app.handle_paste("[remote]\ninstall_dir = \"~/tools/vr\"\nhelper_download = false\n");
     crate::app_tests::press(&mut app, "ctrl+s");
@@ -446,7 +445,6 @@ fn remote_connect_an_unsaved_local_file_asks_nothing_and_stays() {
     let local = w._dir.path().join("a.txt");
     std::fs::write(&local, "x\n").unwrap();
     w.app.open_path(&local).unwrap();
-    crate::app_tests::ctrl_i(&mut w.app);
     w.app.handle_paste("edit ");
     assert!(w.app.active_doc().unwrap().is_modified());
     connect_to(&mut w.app, "bob@h").unwrap();

@@ -1,6 +1,6 @@
 //! Multi-root workspace UI (W-2): the explorer's root nodes, confinement of file operations
 //! to their root, the root menu, status bar / welcome roots, the terminal root pick, the
-//! WORKSPACES section and the W-1 review follow-ups.
+//! recent workspaces on the welcome screen and the W-1 review follow-ups.
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -342,46 +342,10 @@ fn a_missing_root_is_listed_and_the_root_menu_removes_it_without_touching_files(
     );
 }
 
-// ---- WORKSPACES section (D-UI3-4) and the removed workspace commands (AC-WS1..3) ----------------
+// ---- recent workspaces on the welcome screen and the removed workspace commands ---------------
 
-use crate::commands::explorer_ssh::SshRowKind;
+use crate::ui::welcome::WelcomeHit;
 use vr_config::{RecentWorkspace, RecentWorkspaces};
-
-/// The explorer's rows of the WORKSPACES section, in order.
-fn ws_kinds(app: &App) -> Vec<SshRowKind> {
-    app.explorer
-        .rows
-        .iter()
-        .filter_map(|r| r.ssh.clone())
-        .filter(SshRowKind::is_ws)
-        .collect()
-}
-
-fn ws_index(app: &App, kind: &SshRowKind) -> usize {
-    app.explorer
-        .rows
-        .iter()
-        .position(|r| r.ssh.as_ref() == Some(kind))
-        .unwrap_or_else(|| panic!("no row {kind:?}: {:?}", tree(app)))
-}
-
-fn ws_path(app: &App, kind: &SshRowKind) -> PathBuf {
-    app.explorer.rows[ws_index(app, kind)].path.clone()
-}
-
-fn left_click(app: &mut App, path: &Path) {
-    draw(app, 80, 24);
-    let i = app
-        .explorer
-        .rows
-        .iter()
-        .position(|r| r.path == path)
-        .unwrap();
-    let a = app.explorer.area;
-    let y = a.y + (i - app.explorer.drawn_top) as u16;
-    mouse(app, MouseEventKind::Down(MouseButton::Left), a.x + 4, y);
-    mouse(app, MouseEventKind::Up(MouseButton::Left), a.x + 4, y);
-}
 
 fn screen(app: &mut App, w: u16, h: u16) -> String {
     let t = draw(app, w, h);
@@ -396,11 +360,11 @@ fn screen(app: &mut App, w: u16, h: u16) -> String {
         .join("\n")
 }
 
-/// An explorer app on `api` with a recent list of the open workspace and the folder `web`
-/// (kept in `recent.toml`), the section brought in by a tick.
+/// A welcome app on `api` with a recent list of the open workspace and the folder `web`
+/// (kept in `recent.toml`), the list brought in by a tick.
 fn section_app() -> (tempfile::TempDir, Vec<PathBuf>, PathBuf, App) {
     let (d, roots) = folders(&[("api", &[("a.txt", "A\n")]), ("web", &[("b.txt", "B\n")])]);
-    let mut app = explorer_app(&roots[..1]);
+    let mut app = ws_app(&roots[..1]);
     let file = d.path().join("recent.toml");
     let list = RecentWorkspaces {
         entries: vec![
@@ -434,211 +398,146 @@ fn picker_for_add(app: &App) -> bool {
     )
 }
 
-/// AC-WS1: the section follows the tree: header, one row per recent workspace, the open one
-/// marked; a tick brings it in and the cursor stays on its tree row.
+/// Left click on the welcome hit for `entry`.
+fn click_workspace_line(app: &mut App, entry: &RecentWorkspace) {
+    draw(app, 100, 30);
+    let (r, _) = app
+        .welcome_hits
+        .iter()
+        .find(|(_, h)| *h == WelcomeHit::Workspace(entry.clone()))
+        .cloned()
+        .unwrap_or_else(|| panic!("no hit for {entry:?}: {:?}", app.welcome_hits));
+    mouse(app, MouseEventKind::Down(MouseButton::Left), r.x, r.y);
+    mouse(app, MouseEventKind::Up(MouseButton::Left), r.x, r.y);
+}
+
+/// The welcome lists the recent workspaces one per line, the open one marked and not clickable.
 #[test]
-fn the_workspaces_section_lists_the_recent_workspaces_after_the_tree() {
+fn the_welcome_lists_the_recent_workspaces_with_the_open_one_marked() {
     let (_d, roots, _f, mut app) = section_app();
-    assert_eq!(
-        ws_kinds(&app),
-        [
-            SshRowKind::WsHeader,
-            SshRowKind::Workspace(0),
-            SshRowKind::Workspace(1)
-        ]
-    );
-    let header = ws_index(&app, &SshRowKind::WsHeader);
-    assert!(
-        app.explorer.rows[..header].iter().all(|r| r.ssh.is_none()),
-        "{:?}",
-        tree(&app)
-    );
-    let s = screen(&mut app, 80, 24);
+    let s = screen(&mut app, 100, 30);
     assert!(s.contains("WORKSPACES"), "{s}");
     assert!(s.contains("● api"), "{s}");
-    assert!(s.contains("web"), "{s}");
-    // The cursor stays on its tree row when the section is added to a running explorer.
-    let mut app = explorer_app(&roots[..1]);
-    select(&mut app, &roots[0].join("a.txt"));
-    app.recent_workspaces = RecentWorkspaces {
-        entries: vec![app.workspace.recent_entry()],
-    };
-    app.tick(Instant::now());
-    assert!(!ws_kinds(&app).is_empty());
-    assert_eq!(app.explorer.current().unwrap().path, roots[0].join("a.txt"));
-    assert_eq!(app.focus, Focus::Explorer);
-}
-
-/// An empty list shows the add row.
-#[test]
-fn an_empty_recent_list_shows_the_add_row() {
-    let (_d, roots) = folders(&[("api", &[])]);
-    let mut app = explorer_app(&roots);
-    app.recent_workspaces = RecentWorkspaces::default();
-    app.tick(Instant::now());
-    assert_eq!(ws_kinds(&app), [SshRowKind::WsHeader, SshRowKind::WsAddRow]);
-}
-
-/// AC-WS2: Enter on the open workspace only says so; on another it replaces the workspace.
-#[test]
-fn enter_on_a_workspace_row_opens_it_but_not_the_open_one() {
-    let (_d, roots, _f, mut app) = section_app();
-    app.explorer.cursor = ws_index(&app, &SshRowKind::Workspace(0));
-    key(&mut app, KeyCode::Enter);
+    assert!(s.contains("  web"), "{s}");
     assert!(
-        notices(&app).contains("already the open workspace"),
-        "{}",
-        notices(&app)
+        app.explorer.rows.iter().all(|r| r.ssh.is_none()),
+        "the explorer has no workspace rows"
+    );
+    let entries: Vec<_> = app
+        .welcome_hits
+        .iter()
+        .filter_map(|(_, h)| match h {
+            WelcomeHit::Workspace(e) => Some(e.roots.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(entries, [vec![roots[1].clone()]], "only the other one");
+}
+
+/// A recent list longer than the room shows `+N more` on the label.
+#[test]
+fn a_long_recent_workspace_list_is_cut_with_a_count() {
+    let (d, roots, _f, mut app) = section_app();
+    for i in 0..8 {
+        let extra = d.path().join(format!("extra{i}"));
+        std::fs::create_dir_all(&extra).unwrap();
+        app.recent_workspaces.entries.push(RecentWorkspace {
+            file: None,
+            roots: vec![extra],
+        });
+    }
+    app.tick(Instant::now());
+    let s = screen(&mut app, 100, 40);
+    assert!(s.contains("+5 more"), "{s}");
+    let _ = roots;
+}
+
+/// A missing folder is dim with `(missing)`, and a click on it opens nothing.
+#[test]
+fn a_missing_recent_workspace_is_marked_and_does_not_open() {
+    let (d, roots, _f, mut app) = section_app();
+    let gone = RecentWorkspace {
+        file: None,
+        roots: vec![d.path().join("gone")],
+    };
+    app.recent_workspaces.entries.push(gone.clone());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        app.tick(Instant::now());
+        if app.ws_list.entries.iter().any(|e| e.missing) {
+            break;
+        }
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let s = screen(&mut app, 100, 30);
+    assert!(s.contains("gone (missing)"), "{s}");
+    click_workspace_line(&mut app, &gone);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !notices(&app).contains("is missing") {
+        app.tick(Instant::now());
+        assert!(Instant::now() < deadline, "{}", notices(&app));
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(app.workspace.paths(), roots[..1]);
+}
+
+/// A click on another workspace's line replaces the open workspace.
+#[test]
+fn a_click_on_a_recent_workspace_line_opens_it() {
+    let (_d, roots, _f, mut app) = section_app();
+    let other = app.recent_workspaces.entries[1].clone();
+    click_workspace_line(&mut app, &other);
+    wait_roots(&mut app, &roots[1..]);
+}
+
+/// The click carries the entry: a list that changed between the draw and the click opens
+/// what was drawn, or nothing when it is gone.
+#[test]
+fn a_click_after_the_list_changed_opens_the_drawn_entry_or_nothing() {
+    let (_d, roots, _f, mut app) = section_app();
+    let other = app.recent_workspaces.entries[1].clone();
+    draw(&mut app, 100, 30);
+    let (r, hit) = app
+        .welcome_hits
+        .iter()
+        .find(|(_, h)| matches!(h, WelcomeHit::Workspace(_)))
+        .cloned()
+        .unwrap();
+    assert_eq!(hit, WelcomeHit::Workspace(other));
+    app.recent_workspaces.entries.remove(1);
+    app.tick(Instant::now());
+    mouse(&mut app, MouseEventKind::Down(MouseButton::Left), r.x, r.y);
+    assert_eq!(app.workspace.paths(), roots[..1]);
+    assert!(!app.ws_sync.rechecking());
+}
+
+/// Adding a folder that is already open says so in an info notice and changes nothing.
+#[test]
+fn adding_a_folder_that_is_already_open_only_shows_a_notice() {
+    let (_d, roots, _f, mut app) = section_app();
+    app.add_workspace_action();
+    assert!(picker_for_add(&app));
+    app.answer_folder_picker(crate::folder_picker::PickOutcome::Picked(roots[0].clone()));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !notices(&app).contains("already in the workspace") {
+        app.drain_ws_job();
+        assert!(Instant::now() < deadline, "{}", notices(&app));
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        app.notices
+            .iter()
+            .all(|n| n.level == crate::app::NoticeLevel::Info)
     );
     assert_eq!(app.workspace.paths(), roots[..1]);
-    app.explorer.cursor = ws_index(&app, &SshRowKind::Workspace(1));
-    key(&mut app, KeyCode::Enter);
-    wait_roots(&mut app, &roots[1..]);
-}
-
-#[test]
-fn a_click_on_a_workspace_row_opens_it() {
-    let (_d, roots, _f, mut app) = section_app();
-    let p = ws_path(&app, &SshRowKind::Workspace(1));
-    left_click(&mut app, &p);
-    wait_roots(&mut app, &roots[1..]);
-}
-
-/// The header (Enter or click) and the add row open the folder picker for one more root.
-#[test]
-fn the_header_and_the_add_row_open_the_folder_picker() {
-    let (_d, _roots, _f, mut app) = section_app();
-    let p = ws_path(&app, &SshRowKind::WsHeader);
-    left_click(&mut app, &p);
-    assert!(picker_for_add(&app));
-    key(&mut app, KeyCode::Esc);
-    assert!(app.folder_picker.is_none());
-    app.explorer.cursor = ws_index(&app, &SshRowKind::WsHeader);
-    key(&mut app, KeyCode::Enter);
-    assert!(picker_for_add(&app));
-    // The add row of an empty list.
-    let (_d, roots) = folders(&[("api", &[])]);
-    let mut app = explorer_app(&roots);
-    app.recent_workspaces = RecentWorkspaces::default();
-    app.tick(Instant::now());
-    let p = ws_path(&app, &SshRowKind::WsAddRow);
-    left_click(&mut app, &p);
-    assert!(picker_for_add(&app));
-}
-
-#[test]
-fn the_workspace_row_menu_offers_open_save_and_remove() {
-    let (_d, _roots, _f, mut app) = section_app();
-    let open = ws_path(&app, &SshRowKind::Workspace(0));
-    right_click(&mut app, &open);
-    assert_eq!(
-        menu_labels(&app),
-        [
-            ("Open".to_string(), false),
-            ("Save current as…".to_string(), true),
-            ("Remove from list".to_string(), false),
-        ]
-    );
-    key(&mut app, KeyCode::Esc);
-    let other = ws_path(&app, &SshRowKind::Workspace(1));
-    right_click(&mut app, &other);
-    assert_eq!(
-        menu_labels(&app),
-        [
-            ("Open".to_string(), true),
-            ("Save current as…".to_string(), true),
-            ("Remove from list".to_string(), true),
-        ]
-    );
-}
-
-/// The menu acts on the row that was right-clicked, not on the one the pointer moved to.
-#[test]
-fn remove_from_list_removes_the_clicked_entry_not_the_hovered_one() {
-    let (_d, roots, file, mut app) = section_app();
-    let other = ws_path(&app, &SshRowKind::Workspace(1));
-    right_click(&mut app, &other);
-    // The pointer moves over the open workspace's row before the item is chosen.
-    let i = ws_index(&app, &SshRowKind::Workspace(0));
-    let a = app.explorer.area;
-    let y = a.y + (i - app.explorer.drawn_top) as u16;
-    mouse(&mut app, MouseEventKind::Moved, a.x + 4, y);
-    choose_menu(&mut app, "Remove from list");
-    let (list, _) = RecentWorkspaces::load(&file);
-    assert_eq!(list.entries, [app.workspace.recent_entry()]);
-    assert_eq!(
-        ws_kinds(&app),
-        [SshRowKind::WsHeader, SshRowKind::Workspace(0)]
-    );
-    assert!(roots[1].join("b.txt").exists(), "the folder stays on disk");
-}
-
-fn save_prompt_text(app: &App) -> (String, Option<String>) {
-    match &app.dialog.as_ref().expect("a prompt").widget {
-        crate::ui::dialog::DialogWidget::Prompt(p) => (p.input.text().to_string(), p.error.clone()),
-        _ => panic!("not a prompt"),
-    }
-}
-
-fn set_prompt(app: &mut App, text: &str) {
-    if let Some(d) = app.dialog.as_mut()
-        && let crate::ui::dialog::DialogWidget::Prompt(p) = &mut d.widget
-    {
-        p.input.set(text);
-    }
-}
-
-/// Save current as…: the prompt starts with `<parent>/<name>.vr-workspace`, Enter writes it and
-/// it becomes the workspace's file; another existing file is refused and the prompt reopens.
-#[test]
-fn save_current_as_writes_the_file_and_never_replaces_another() {
-    let (d, _roots, _f, mut app) = section_app();
-    let row = ws_path(&app, &SshRowKind::Workspace(0));
-    right_click(&mut app, &row);
-    choose_menu(&mut app, "Save current as…");
-    let target = d.path().canonicalize().unwrap().join("api.vr-workspace");
-    let home = crate::session::home_dir();
-    let want = match home.as_deref().and_then(|h| target.strip_prefix(h).ok()) {
-        Some(rest) => format!("~/{}", rest.display()),
-        None => target.display().to_string(),
-    };
-    assert_eq!(save_prompt_text(&app).0, want);
-    // Another existing file is refused, its content kept.
-    let other = d.path().join("keep.vr-workspace");
-    std::fs::write(&other, "keep").unwrap();
-    set_prompt(&mut app, other.to_str().unwrap());
-    key(&mut app, KeyCode::Enter);
-    let (text, err) = save_prompt_text(&app);
-    assert_eq!(text, other.to_str().unwrap());
-    assert!(err.unwrap().contains("exists"), "reopened with the reason");
-    assert_eq!(std::fs::read_to_string(&other).unwrap(), "keep");
-    set_prompt(&mut app, target.to_str().unwrap());
-    key(&mut app, KeyCode::Enter);
-    assert!(app.dialog.is_none(), "{}", notices(&app));
-    assert_eq!(app.workspace.file(), Some(target.as_path()));
-    assert!(std::fs::read_to_string(&target).unwrap().contains("api"));
-}
-
-/// A workspace file changed on disk since it was opened or saved is not overwritten.
-#[test]
-fn save_current_refuses_its_own_file_changed_on_disk() {
-    let (d, _roots, _f, mut app) = section_app();
-    let target = d.path().canonicalize().unwrap().join("api.vr-workspace");
-    let name = target.to_str().unwrap();
-    crate::commands::explorer_ws::save_current(&mut app, name).unwrap();
-    std::fs::write(&target, "# edited by hand\n").unwrap();
-    let err = crate::commands::explorer_ws::save_current(&mut app, name).unwrap_err();
-    assert!(err.contains("changed on disk"), "{err}");
-    assert_eq!(
-        std::fs::read_to_string(&target).unwrap(),
-        "# edited by hand\n"
-    );
 }
 
 /// A root row's menu offers Add Folder to Workspace…; Remove only with several roots.
 #[test]
 fn the_root_menu_adds_a_folder_through_the_picker() {
     let (_d, roots, _f, mut app) = section_app();
+    app.run_command("explorer.focus", CmdArgs::None);
     right_click(&mut app, &roots[0]);
     let labels = menu_labels(&app);
     assert!(
@@ -697,59 +596,6 @@ fn the_workspace_commands_are_gone() {
         "a key still runs a workspace.* command"
     );
     assert_eq!(app.display_key("workspace.add_workspace"), None);
-}
-
-/// The explorer with the WORKSPACES section as ANSI text (`cat` shows it); run by hand with
-/// `--ignored` and `WS_RENDER_DIR`.
-#[test]
-#[ignore]
-fn render_ans_files() {
-    let dir = std::env::var("WS_RENDER_DIR").expect("WS_RENDER_DIR");
-    let (d, roots) = folders(&[
-        ("api", &[("a.txt", "A\n"), ("src/main.rs", "x\n")]),
-        ("web", &[("b.txt", "B\n")]),
-        ("docs", &[]),
-    ]);
-    let mut app = explorer_app(&roots[..2]);
-    let team = d.path().join("team.vr-workspace");
-    std::fs::write(&team, "").unwrap();
-    app.recent_workspaces = RecentWorkspaces {
-        entries: vec![
-            app.workspace.recent_entry(),
-            RecentWorkspace {
-                file: Some(team),
-                roots: vec![roots[0].clone(), roots[2].clone()],
-            },
-            RecentWorkspace {
-                file: None,
-                roots: vec![roots[2].clone()],
-            },
-        ],
-    };
-    app.tick(Instant::now());
-    for (w, h) in [(80u16, 24u16), (120, 40)] {
-        let t = draw(&mut app, w, h);
-        let buf = t.backend().buffer();
-        let mut out = String::new();
-        for y in 0..h {
-            for x in 0..w {
-                let c = &buf[(x, y)];
-                if let ratatui::style::Color::Rgb(r, g, b) = c.bg {
-                    out.push_str(&format!("\x1b[48;2;{r};{g};{b}m"));
-                }
-                if let ratatui::style::Color::Rgb(r, g, b) = c.fg {
-                    out.push_str(&format!("\x1b[38;2;{r};{g};{b}m"));
-                }
-                if c.modifier.contains(ratatui::style::Modifier::BOLD) {
-                    out.push_str("\x1b[1m");
-                }
-                out.push_str(c.symbol());
-                out.push_str("\x1b[0m");
-            }
-            out.push('\n');
-        }
-        std::fs::write(format!("{dir}/explorer_ws_{w}x{h}.ans"), out).unwrap();
-    }
 }
 
 // ---- terminal: the root a new terminal starts in (AC-W6) ----------------------------------------
@@ -879,23 +725,7 @@ fn open_workspace_drops_results_of_the_old_roots() {
 }
 
 #[test]
-fn saving_a_workspace_through_a_linked_folder_keeps_relative_roots() {
-    let (d, roots) = folders(&[("p/api", &[]), ("p/web", &[])]);
-    let link = d.path().canonicalize().unwrap().join("link");
-    std::os::unix::fs::symlink(roots[0].parent().unwrap(), &link).unwrap();
-    let mut app = ws_app(&roots);
-    let file = link.join("team.vr-workspace");
-    app.save_workspace(&crate::workspace::test_local(&file), None)
-        .unwrap();
-    let text = std::fs::read_to_string(&file).unwrap();
-    assert!(
-        text.contains("\"api\"") && text.contains("\"web\""),
-        "roots must be relative to the file's folder: {text}"
-    );
-}
-
-#[test]
-fn a_root_with_a_non_utf8_name_is_refused_for_files_and_lists() {
+fn a_root_with_a_non_utf8_name_is_refused_for_folders_and_lists() {
     use std::os::unix::ffi::OsStrExt;
     let (d, roots) = folders(&[("api", &[])]);
     let odd = d
@@ -912,17 +742,9 @@ fn a_root_with_a_non_utf8_name_is_refused_for_files_and_lists() {
         .unwrap_err();
     assert!(e.to_string().contains("not UTF-8"), "{e}");
     assert_eq!(app.workspace.len(), 1);
-    // A workspace that holds one (CLI): saving refuses and names it; the recent list skips it.
+    // A workspace that holds one (CLI): the recent list skips it.
     let mut app = ws_app(&[roots[0].clone(), odd.clone()]);
     app.recent_workspaces_file = Some(d.path().join("recent.toml"));
-    let err = app
-        .save_workspace(
-            &crate::workspace::test_local(d.path().join("x.vr-workspace")),
-            None,
-        )
-        .unwrap_err();
-    assert!(err.contains("not UTF-8"), "{err}");
-    assert!(!d.path().join("x.vr-workspace").exists());
     app.remember_workspace();
     assert!(notices(&app).contains("not listed"), "{}", notices(&app));
     assert!(!notices(&app).contains("cannot write"), "{}", notices(&app));
@@ -999,7 +821,7 @@ fn opening_a_fifo_as_a_workspace_file_is_refused() {
         file: Some(fifo.clone()),
         roots: Vec::new(),
     };
-    let e = crate::commands::explorer_ws::open_entry(&mut app, &entry).unwrap_err();
+    let e = crate::commands::welcome_ws::open_entry(&mut app, &entry).unwrap_err();
     assert!(t0.elapsed() < Duration::from_secs(2));
     assert!(e.contains("not a regular file"), "{e}");
     assert_eq!(app.workspace.paths(), roots);
@@ -1668,9 +1490,9 @@ fn x_on_a_dirty_inactive_tab_with_save_writes_that_file_and_leaves_the_other_tab
     assert!(!app.docs[0].is_modified());
 }
 
-/// An explorer without a folder points at the WORKSPACES section's `+` (no key is named).
+/// An explorer without a folder shows the short hint alone: no workspace list lives there.
 #[test]
-fn an_empty_explorer_points_at_the_workspaces_add_action() {
+fn an_empty_explorer_shows_only_the_no_folder_hint() {
     let mut app = App::with_workspace(
         Workspace::empty(),
         Keymap::load(None).0,
@@ -1681,7 +1503,7 @@ fn an_empty_explorer_points_at_the_workspaces_add_action() {
     app.recent_workspaces = RecentWorkspaces::default();
     app.tick(Instant::now());
     let s = screen(&mut app, 80, 24);
-    assert!(s.contains("WORKSPACES"), "{s}");
-    assert!(s.contains("+ adds a folder"), "{s}");
+    assert!(s.contains("No folder open"), "{s}");
+    assert!(!s.contains("WORKSPACES"), "{s}");
     assert!(!s.contains("shift+f1"), "{s}");
 }

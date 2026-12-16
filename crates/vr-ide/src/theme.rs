@@ -45,18 +45,22 @@ pub struct Theme {
     pub list_selected: Style,
     /// Other matches of the find bar in the editor (the current one is selected).
     pub find_match: Style,
+    /// Other occurrences of the word under the cursor: a background only, quieter than a find match.
+    pub word_match: Style,
+    /// The bracket beside the cursor and its partner: a reversed dim cell.
+    pub bracket_match: Style,
+    /// Indent guides, and the guide of the block holding the cursor (one step brighter).
+    pub indent_guide: Style,
+    pub indent_guide_active: Style,
     /// Matched characters in palette rows.
     pub matched: Style,
     /// Where the keys go: the explorer separator and the terminal panel edge while focused.
     pub focus: Style,
     /// Line number of the cursor line while the editor has the focus.
     pub gutter_active: Style,
-    /// Status bar badge of the active tab's mode (D145): READ and EDIT, told apart by colour.
-    pub mode_read: Style,
-    pub mode_edit: Style,
     /// Style of each syntax class, indexed by `Capture as usize`; read through [`Theme::syntax`].
     captures: [Style; Capture::ALL.len()],
-    /// Status bar badge while the integrated terminal has the keys (M5), apart from READ / EDIT.
+    /// Status bar badge while the integrated terminal has the keys (M5).
     pub mode_term: Style,
     /// Gutter marks of lines added / changed / removed against the git index (M7-4a).
     pub git_added: Style,
@@ -64,6 +68,12 @@ pub struct Theme {
     pub git_deleted: Style,
     /// The inline blame after the cursor line: quieter than code.
     pub git_blame: Style,
+    /// Explorer file names that git sees added, untracked or renamed / deleted or in conflict
+    /// (X1): the `ok` and `error` hues fitted to the explorer (4.5:1) and to the selection of an
+    /// unfocused cursor or selected row (3:1). Modified names use `warning`, ignored ones `dim`,
+    /// which already meet both.
+    pub git_name_ok: Style,
+    pub git_name_error: Style,
     /// Colour of an explorer name by kind; read through [`Theme::explorer`].
     explorer_kinds: explorer::Table,
     /// Colours of programs in the integrated terminal; read through [`Theme::ansi_palette`].
@@ -370,11 +380,13 @@ mod tests {
             t.button_selected,
             t.list_selected,
             t.find_match,
+            t.word_match,
+            t.bracket_match,
+            t.indent_guide,
+            t.indent_guide_active,
             t.matched,
             t.focus,
             t.gutter_active,
-            t.mode_read,
-            t.mode_edit,
             t.mode_term,
             t.note,
         ]
@@ -456,6 +468,7 @@ mod tests {
             ("text/editor", editor),
             ("text/selection", bg(t.selection)),
             ("text/find_match", bg(t.find_match)),
+            ("text/word_match", bg(t.word_match)),
             ("text/list_selected", bg(t.list_selected)),
             ("text/popup", bg(t.popup)),
             ("text/bar", bg(t.status)),
@@ -496,8 +509,6 @@ mod tests {
         ));
         v.push(("focus", fg(t.focus), editor, 4.5));
         v.push(("gutter_active", fg(t.gutter_active), editor, 4.5));
-        v.push(("mode_read", fg(t.mode_read), bg(t.mode_read), 4.5));
-        v.push(("mode_edit", fg(t.mode_edit), bg(t.mode_edit), 4.5));
         v.push(("mode_term", fg(t.mode_term), bg(t.mode_term), 4.5));
         for surface in [editor, bg(t.tab_bar), bg(t.popup)] {
             v.push(("note", fg(t.note), surface, 4.5));
@@ -514,6 +525,22 @@ mod tests {
             v.push((name, fg(t.dim), surface, 3.0));
         }
         v.push(("gutter", fg(t.gutter), editor, 3.0));
+        v.push((
+            "bracket_match",
+            fg(t.bracket_match),
+            bg(t.bracket_match),
+            4.5,
+        ));
+        v.push(("bracket_match/box", bg(t.bracket_match), editor, 3.0));
+        for surface in [editor] {
+            v.push(("indent_guide", fg(t.indent_guide), surface, 3.0));
+            v.push((
+                "indent_guide_active",
+                fg(t.indent_guide_active),
+                surface,
+                4.5,
+            ));
+        }
         v.push(("gutter_current", fg(t.gutter_current), editor, 3.0));
         // Gutter marks are thin bars: non-text contrast (3:1), like the line numbers.
         for (name, s) in [
@@ -592,6 +619,26 @@ mod tests {
     }
 
     #[test]
+    fn explorer_git_tints_read_on_the_explorer_and_under_the_selection() {
+        // File names tinted by git status (X1) are names: 4.5:1 on the explorer, 3:1 on the
+        // selection of an unfocused cursor or selected row; the dim badge 3:1 on both.
+        for depth in BOTH {
+            let t = Theme::with_depth(depth);
+            let (bg, sel) = (t.text.bg.unwrap(), t.selection.bg.unwrap());
+            for (name, s, floor) in [
+                ("git_name_ok", t.git_name_ok, 4.5),
+                ("warning", t.warning, 4.5),
+                ("git_name_error", t.git_name_error, 4.5),
+                ("dim", t.dim, 3.0),
+            ] {
+                let f = s.fg.unwrap();
+                assert!(ratio(f, bg) >= floor, "{depth:?} {name} on the explorer");
+                assert!(ratio(f, sel) >= 3.0, "{depth:?} {name} on the selection");
+            }
+        }
+    }
+
+    #[test]
     fn surfaces_and_roles_stay_distinguishable_in_both_depths() {
         for depth in BOTH {
             let t = Theme::with_depth(depth);
@@ -636,8 +683,8 @@ mod tests {
             for i in 0..8 {
                 assert_ne!(p.colors[i], p.colors[i + 8], "ANSI {i} and its bright one");
             }
-            for (i, c) in p.colors.iter().enumerate() {
-                assert!(ratio(*c, p.bg) >= 3.0, "ANSI {i} {c:?} on {:?}", p.bg);
+            for (i, c) in p.colors.iter().enumerate().skip(1) {
+                assert!(ratio(*c, p.bg) >= 4.5, "ANSI {i} {c:?} on {:?}", p.bg);
             }
             // True colour keeps all 16 apart; the 256-colour cube may merge a bright tone
             // with its normal one.
@@ -651,12 +698,63 @@ mod tests {
         }
     }
 
-    /// READ, EDIT and TERM are told apart from each other and from the bar.
+    /// Only the colours that fail 4.5:1 on the terminal background differ from the VS Code
+    /// Dark+ terminal values; the others are drawn as given. Bold takes the bright pair.
     #[test]
-    fn mode_badges_have_distinct_colours() {
+    fn ansi_colours_keep_their_values_unless_they_fail_contrast() {
+        let t = Theme::with_depth(ColorDepth::TrueColor);
+        let p = t.ansi_palette().unwrap();
+        let bg = rgb(p.bg);
+        let mut kept = 0;
+        for (i, want) in super::palette::ANSI.iter().enumerate() {
+            let given = (want >> 16 & 0xff, want >> 8 & 0xff, want & 0xff);
+            let given = (given.0 as u8, given.1 as u8, given.2 as u8);
+            if contrast(given, bg) >= 4.5 && i != 15 {
+                assert_eq!(rgb(p.colors[i]), given, "ANSI {i} is fitted but passes");
+                kept += 1;
+            }
+        }
+        assert!(kept >= 10, "only {kept} colours kept their value");
+        for i in 0..8u8 {
+            assert_eq!(p.bold_colour(i), p.colors[usize::from(i) + 8]);
+        }
+        assert_eq!(p.bold_colour(9), p.colors[9]);
+    }
+
+    /// Colour 0 keeps its black (exempt from the 4.5:1 floor, as in VS Code) and is clearly darker
+    /// than bright black; the other colours keep their hue and stay about as saturated as the
+    /// values they are lifted from, so a lifted red stays red and not salmon.
+    #[test]
+    fn lifted_ansi_colours_stay_saturated_and_black_stays_apart() {
+        {
+            let t = Theme::with_depth(ColorDepth::TrueColor);
+            let p = t.ansi_palette().unwrap();
+            assert_eq!(rgb(p.colors[0]), (0, 0, 0));
+            assert!(
+                contrast(rgb(p.colors[8]), rgb(p.colors[0])) >= 3.0,
+                "black and bright black: {:?} {:?}",
+                p.colors[0],
+                p.colors[8]
+            );
+            for i in (1..7).chain(9..15) {
+                let want = super::palette::ANSI[i];
+                let (h0, s0, _) = super::ansi::to_hsl(want);
+                let c = rgb(p.colors[i]);
+                let (h, s, _) = super::ansi::to_hsl(
+                    u32::from(c.0) << 16 | u32::from(c.1) << 8 | u32::from(c.2),
+                );
+                assert!((h - h0).abs() < 0.02, "ANSI {i} hue {h0:.3} -> {h:.3}");
+                assert!(s >= s0 * 0.85, "ANSI {i} saturation {s0:.2} -> {s:.2}");
+            }
+        }
+    }
+
+    /// The TERM badge is told apart from the bar.
+    #[test]
+    fn the_term_badge_has_its_own_colours() {
         for depth in BOTH {
             let t = Theme::with_depth(depth);
-            let badges = [t.mode_read, t.mode_edit, t.mode_term];
+            let badges = [t.mode_term];
             for (i, a) in badges.iter().enumerate() {
                 assert!(a.bg.is_some() && a.fg.is_some(), "{a:?}");
                 assert_ne!(a.fg, a.bg);
@@ -728,6 +826,7 @@ mod tests {
                     ("editor", t.text.bg.unwrap(), 4.5),
                     ("selection", t.selection.bg.unwrap(), 3.0),
                     ("find_match", t.find_match.bg.unwrap(), 3.0),
+                    ("word_match", t.word_match.bg.unwrap(), 3.0),
                 ] {
                     assert!(
                         ratio(fg, bg) >= floor,
@@ -793,11 +892,7 @@ mod tests {
     fn mode_badges_use_the_accent_or_neutral_tones_only() {
         for depth in BOTH {
             let t = Theme::with_depth(depth);
-            for (name, s) in [
-                ("read", t.mode_read),
-                ("edit", t.mode_edit),
-                ("term", t.mode_term),
-            ] {
+            for (name, s) in [("term", t.mode_term)] {
                 let bg = s.bg.unwrap();
                 assert!(
                     spread(bg) <= 20 || blue_dominant(bg),

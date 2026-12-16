@@ -140,3 +140,14 @@ pub fn wait_group_gone(pgid: u32, timeout: Duration) -> Vec<(u32, char)> {
         std::thread::sleep(Duration::from_millis(20));
     }
 }
+
+/// A memory figure of this test process from `/proc/self/status` in kB (`VmRSS:`, `VmHWM:`).
+pub fn rss_kb(field: &str) -> u64 {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap();
+    status
+        .lines()
+        .find(|l| l.starts_with(field))
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|v| v.parse().ok())
+        .unwrap()
+}

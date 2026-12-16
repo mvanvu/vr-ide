@@ -7,13 +7,20 @@ use std::sync::{Arc, Mutex};
 pub trait Clipboard {
     fn set(&mut self, text: &str) -> Result<(), String>;
     fn get(&mut self) -> Option<String>;
+    /// Sets the primary selection, which a middle click pastes on X11 and Wayland. Where the
+    /// system has none, or it cannot be reached, nothing happens.
+    fn set_primary(&mut self, _text: &str) {}
     /// Short name for notices and logs.
     fn kind(&self) -> &'static str;
 }
 
-/// In-memory clipboard; clones share the content (tests keep a handle to inspect it).
+/// In-memory clipboard with a primary selection; clones share the content (tests keep a
+/// handle to inspect it).
 #[derive(Debug, Clone, Default)]
-pub struct MemoryClipboard(Arc<Mutex<Option<String>>>);
+pub struct MemoryClipboard {
+    text: Arc<Mutex<Option<String>>>,
+    primary: Arc<Mutex<Option<String>>>,
+}
 
 impl MemoryClipboard {
     pub fn new() -> Self {
@@ -21,18 +28,44 @@ impl MemoryClipboard {
     }
 
     pub fn contents(&self) -> Option<String> {
-        self.lock().clone()
+        lock(&self.text).clone()
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, Option<String>> {
-        self.0.lock().unwrap_or_else(|p| p.into_inner())
+    /// What the primary selection holds.
+    pub fn primary(&self) -> Option<String> {
+        lock(&self.primary).clone()
     }
+}
+
+fn lock(slot: &Mutex<Option<String>>) -> std::sync::MutexGuard<'_, Option<String>> {
+    slot.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// Sets the primary selection of `clipboard` (X11 and Wayland); other systems have none.
+fn set_primary_text(clipboard: &mut arboard::Clipboard, text: &str) {
+    #[cfg(target_os = "linux")]
+    {
+        use arboard::{LinuxClipboardKind, SetExtLinux};
+        if let Err(e) = clipboard
+            .set()
+            .clipboard(LinuxClipboardKind::Primary)
+            .text(text.to_owned())
+        {
+            tracing::warn!(error = %e, "primary selection failed");
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (clipboard, text);
 }
 
 impl Clipboard for MemoryClipboard {
     fn set(&mut self, text: &str) -> Result<(), String> {
-        *self.lock() = Some(text.to_owned());
+        *lock(&self.text) = Some(text.to_owned());
         Ok(())
+    }
+
+    fn set_primary(&mut self, text: &str) {
+        *lock(&self.primary) = Some(text.to_owned());
     }
 
     fn get(&mut self) -> Option<String> {
@@ -103,6 +136,10 @@ impl Clipboard for SystemClipboard {
         self.inner.get_text().ok().or_else(|| self.fallback.get())
     }
 
+    fn set_primary(&mut self, text: &str) {
+        set_primary_text(&mut self.inner, text);
+    }
+
     fn kind(&self) -> &'static str {
         "system"
     }
@@ -170,6 +207,12 @@ impl Clipboard for WindowClipboard {
             .as_mut()
             .and_then(|c| c.get_text().ok())
             .or_else(|| self.last.clone())
+    }
+
+    fn set_primary(&mut self, text: &str) {
+        if let Some(c) = &mut self.inner {
+            set_primary_text(c, text);
+        }
     }
 
     fn kind(&self) -> &'static str {

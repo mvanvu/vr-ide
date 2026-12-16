@@ -128,15 +128,13 @@ fn terminal_ctrl_click_opens_a_url_and_a_plain_click_selects() {
     let at = find(&t, "example.com");
     links::take_opened();
 
-    click(&mut app, at, CTRL);
+    mouse(&mut app, DOWN, at, CTRL);
+    assert!(!app.terminal.selecting(), "a link's click selects nothing");
+    mouse(&mut app, UP, at, CTRL);
     assert_eq!(links::take_opened(), vec!["https://example.com/x"]);
-    assert!(
-        app.terminal.selection.is_none(),
-        "a link's click selects nothing"
-    );
 
     mouse(&mut app, DOWN, at, NONE);
-    assert!(app.terminal.selection.is_some());
+    assert!(app.terminal.selecting());
     mouse(&mut app, UP, at, NONE);
     assert!(links::take_opened().is_empty());
 }
@@ -700,6 +698,10 @@ fn terminal_one_cell_click_keeps_the_clipboard_and_a_drag_copies() {
         dir.path(),
         grid(80, 9, &["? for shortcuts", "see https://example.com/c"]),
     );
+    app.terminal.tabs[0].set_term(crate::terminal_tests::printed_term(
+        "? for shortcuts\\nsee https://example.com/c\\n",
+        "example.com",
+    ));
     let clip = clipboard_from_elsewhere(&mut app);
     let t = draw(&mut app, 80, 24);
     let at = find(&t, "? for");
@@ -707,12 +709,12 @@ fn terminal_one_cell_click_keeps_the_clipboard_and_a_drag_copies() {
 
     click(&mut app, at, NONE);
     assert_eq!(clip.contents().as_deref(), Some("copied elsewhere"));
-    assert!(app.terminal.selection.is_none());
+    assert_eq!(app.terminal.tabs[0].selection_text(), None);
 
     click(&mut app, find(&t, "example.com"), CTRL);
     assert_eq!(links::take_opened(), vec!["https://example.com/c"]);
     assert_eq!(clip.contents().as_deref(), Some("copied elsewhere"));
-    assert!(app.terminal.selection.is_none());
+    assert_eq!(app.terminal.tabs[0].selection_text(), None);
 
     mouse(&mut app, DOWN, at, NONE);
     let end = (at.0 + 4, at.1);
@@ -850,9 +852,10 @@ fn a_disguised_osc8_link_in_a_terminal_needs_its_target_shown() {
     let t = draw(&mut app, 80, 24);
     let at = find(&t, "github.com");
     links::take_opened();
-    click(&mut app, at, CTRL);
+    mouse(&mut app, DOWN, at, CTRL);
+    assert!(!app.terminal.selecting());
+    mouse(&mut app, UP, at, CTRL);
     assert!(links::take_opened().is_empty());
-    assert!(app.terminal.selection.is_none());
     let t = draw(&mut app, 80, 24);
     assert!(on_screen(&t, "→ https://evil.example"));
     click(&mut app, at, CTRL);

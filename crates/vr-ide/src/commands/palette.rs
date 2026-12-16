@@ -247,13 +247,13 @@ pub fn accept(app: &mut App) {
             let place = app.index_place;
             if place.is_local() {
                 match app.open_path(&path) {
-                    Ok(()) => app.refocus_editor_in_read_mode(),
+                    Ok(()) => app.focus = Focus::Editor,
                     Err(e) => super::search::report_open_error(app, &e),
                 }
             } else {
                 match crate::place_jobs::open_at(app, place, path, false) {
                     Some(Err(e)) => app.error(e),
-                    _ => app.refocus_editor_in_read_mode(),
+                    _ => app.focus = Focus::Editor,
                 }
             }
         }

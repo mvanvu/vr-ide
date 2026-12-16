@@ -62,6 +62,8 @@ mod empty_workspace_tests;
 #[cfg(test)]
 mod exec_tests;
 #[cfg(test)]
+mod explorer_git_tests;
+#[cfg(test)]
 mod explorer_menu_tests;
 #[cfg(test)]
 mod explorer_tests;
@@ -78,7 +80,6 @@ mod language_snapshot_tests;
 #[cfg(test)]
 mod links_tests;
 #[cfg(test)]
-mod mode_tests;
 #[cfg(test)]
 mod nested_add_tests;
 #[cfg(test)]

@@ -594,7 +594,7 @@ fn add_doc_at(app: &mut App, place: PlaceId, mut doc: Document, path: &Path) {
     });
     app.set_active(app.docs.len() - 1);
     app.sync_syntax();
-    app.sync_mode();
+    app.sync_place();
 }
 
 fn finish_open(
