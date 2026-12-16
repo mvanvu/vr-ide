@@ -27,6 +27,7 @@ struct FakeOps {
     titles: Vec<String>,
     cursors: Vec<(Drawn, bool)>,
     ime: Vec<Option<(u16, u16)>>,
+    pointers: Vec<vr_window::app::Pointer>,
 }
 
 impl WindowOps for FakeOps {
@@ -40,6 +41,10 @@ impl WindowOps for FakeOps {
 
     fn set_ime_cell(&mut self, cell: Option<(u16, u16)>) {
         self.ime.push(cell);
+    }
+
+    fn set_pointer(&mut self, pointer: vr_window::app::Pointer) {
+        self.pointers.push(pointer);
     }
 }
 
@@ -626,4 +631,43 @@ fn a_window_drag_selects_and_copies_while_a_shell_streams() {
         "no drag left after the focus loss"
     );
     crate::commands::terminal::shutdown(w.app_mut());
+}
+
+/// SP1: the window draws the panels as cards: the top-left corner of the editor part is cut by
+/// the corner radius (the window's colour), the pixel inside it is the card's own.
+#[test]
+fn the_window_draws_the_panels_as_rounded_cards() {
+    let (_d, _p, mut app, _) = crate::app_tests::app_with_file("a\n");
+    let mut t = window_terminal();
+    let mut ops = FakeOps::default();
+    let mut w = WindowApp::new(&mut app);
+    assert!(!step(&mut w, &mut t, &mut ops));
+    drop(w);
+    assert!(!app.cards.is_empty());
+    let first = app.cards[0].rect;
+    let grid = t.backend().layout();
+    let r = grid.cell_rect(first.x, first.y, 1);
+    let window = palette().background;
+    assert_eq!(
+        t.backend().canvas().pixel(r.x, r.y),
+        window,
+        "corner cut away"
+    );
+    let inside = t.backend().canvas().pixel(r.x + 20, r.y + 10);
+    assert_ne!(inside, window, "the card's own colour inside");
+}
+
+/// SP1: the pointer shape goes to the window once, then only when it changes.
+#[test]
+fn the_window_gets_a_pointer_shape_only_when_it_changes() {
+    let (_d, _p, mut app, _) = crate::app_tests::app_with_file("a\n");
+    let mut t = window_terminal();
+    let mut ops = FakeOps::default();
+    let mut w = WindowApp::new(&mut app);
+    step(&mut w, &mut t, &mut ops);
+    let first = ops.pointers.len();
+    assert!(first <= 1, "{:?}", ops.pointers);
+    step(&mut w, &mut t, &mut ops);
+    step(&mut w, &mut t, &mut ops);
+    assert_eq!(ops.pointers.len(), first, "nothing new without a change");
 }

@@ -199,8 +199,15 @@ pub struct App {
     pub dirty: bool,
     /// Areas of the last frame, for mouse hit tests and paging.
     pub layout: AppLayout,
+    /// The panels of the last frame drawn as cards (empty on screens that have none).
+    pub cards: Vec<crate::ui::layout::CardRect>,
     /// Mouse drag in the editor extends the selection.
     pub(crate) dragging: bool,
+    /// The divider under the pointer while no button is held ([`crate::divider`]).
+    pub(crate) divider_hover: Option<crate::divider::Divider>,
+    /// When the hover began, and whether it rested long enough to light up.
+    pub(crate) divider_since: Option<Instant>,
+    pub(crate) divider_lit: bool,
     /// Where unsaved buffers go when the user discards them (None: not kept).
     pub recovery_dir: Option<PathBuf>,
     /// The open modal dialog (takes all input).
@@ -386,7 +393,11 @@ impl App {
             quit: false,
             dirty: true,
             layout: AppLayout::default(),
+            cards: Vec::new(),
             dragging: false,
+            divider_hover: None,
+            divider_since: None,
+            divider_lit: false,
             recovery_dir: None,
             dialog: None,
             palette: None,
@@ -1639,8 +1650,13 @@ impl App {
 
     /// `handle_mouse` with an injectable clock (double click timing).
     pub fn handle_mouse_at(&mut self, ev: MouseEvent, now: Instant) {
+        if ev.column == crate::divider::OFF_WINDOW && ev.row == crate::divider::OFF_WINDOW {
+            self.clear_divider_hover();
+            return;
+        }
         self.event_time = Some(now);
         self.route_mouse(ev);
+        self.update_divider_hover(&ev);
         self.event_time = None;
         self.sync_place();
         self.sync_explorer_watches();
@@ -1742,7 +1758,8 @@ impl App {
             // An editor-strip terminal's tab menu: Rename and Close (AC-TM6).
             MouseEventKind::Down(MouseButton::Right) if inside(l.tabs) => {
                 use crate::ui::tabs::Part;
-                let part = crate::ui::tabs::hit_part(self, ev.column - l.tabs.x, l.tabs.width);
+                let part =
+                    crate::ui::tabs::hit_part(self, ev.column - l.tabs.x, l.tabs_strip().width);
                 if let Some(Part::Close(i) | Part::Label(i)) = part
                     && let Some(k) = commands::terminal::strip_terminal(self, i)
                 {
@@ -1753,7 +1770,8 @@ impl App {
             MouseEventKind::Down(MouseButton::Left) => {
                 if inside(l.tabs) {
                     use crate::ui::tabs::Part;
-                    let part = crate::ui::tabs::hit_part(self, ev.column - l.tabs.x, l.tabs.width);
+                    let part =
+                        crate::ui::tabs::hit_part(self, ev.column - l.tabs.x, l.tabs_strip().width);
                     // Entries after the documents are editor-strip terminals (D1).
                     let on_term = part.and_then(|p| {
                         let (Part::Close(i) | Part::Label(i)) = p;

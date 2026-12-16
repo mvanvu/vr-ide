@@ -1,9 +1,10 @@
 ---
 source: crates/vr-ide/src/explorer_tests.rs
+assertion_line: 3743
 expression: "rows[..rows.len() - 1].join(\"\\n\")"
 ---
- Chưa mở thư mục   
-                   
+KHÔNG GIAN LÀM … + 
+  + Không gian làm…
 SSH              + 
 ▸ ○ web-prod       
 ▸ ○ db-backup      

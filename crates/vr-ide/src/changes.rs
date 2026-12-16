@@ -353,6 +353,8 @@ fn folders(app: &App) -> Vec<(RootList, Option<Repo>, Option<PlaceFs>)> {
         let fs = app.places.fs(place);
         let host = crate::commands::explorer::host(app, place);
         for root in ws.roots() {
+            // place: own-place (the folder goes to this place's own git and stays paired with
+            // `place` in its row)
             let Some(path) = root.on(place) else {
                 continue;
             };
@@ -417,26 +419,27 @@ pub fn refresh(app: &mut App) {
     app.dirty = true;
 }
 
-/// The thread of a list request: one status per repo (all its listed folders at once), then
-/// the version of each kept path that git lists with the same status.
+/// The thread of a list request: one status per repo of a place (all its listed folders at
+/// once), then the version of each kept path that git lists with the same status. Two places
+/// may hold a repo at the same path; each place's folders go to its own git only.
 fn read_list(
     id: u64,
     found: Vec<(RootList, Option<Repo>, Option<PlaceFs>)>,
     kept: Vec<(Key, FileStatus)>,
 ) -> ListAnswer {
-    let mut by_repo: Vec<(Repo, Vec<usize>)> = Vec::new();
-    for (i, (_, repo, _)) in found.iter().enumerate() {
+    let mut by_repo: Vec<(PlaceId, Repo, Vec<usize>)> = Vec::new();
+    for (i, (root, repo, _)) in found.iter().enumerate() {
         let Some(repo) = repo else { continue };
         match by_repo
             .iter_mut()
-            .find(|(r, _)| r.workdir() == repo.workdir())
+            .find(|(p, r, _)| *p == root.place && r.workdir() == repo.workdir())
         {
-            Some((_, v)) => v.push(i),
-            None => by_repo.push((repo.clone(), vec![i])),
+            Some((_, _, v)) => v.push(i),
+            None => by_repo.push((root.place, repo.clone(), vec![i])),
         }
     }
     let mut roots: Vec<RootList> = found.iter().map(|(r, _, _)| r.clone()).collect();
-    for (repo, idxs) in &by_repo {
+    for (_, repo, idxs) in &by_repo {
         let folders: Vec<PathBuf> = idxs.iter().map(|&i| roots[i].root.clone()).collect();
         let status = match repo.status_in(&folders) {
             Ok(s) => s,
@@ -466,6 +469,7 @@ fn read_list(
     let mut seen = HashMap::new();
     for (key, status) in kept {
         let listed = roots.iter().any(|r| match &r.state {
+            _ if r.place != key.0 => false,
             RootState::Ready {
                 workdir, entries, ..
             } => entries
@@ -692,17 +696,20 @@ fn read_current(
     let failed = |e: &dyn std::fmt::Display| Refusal::Failed(sanitize(&e.to_string()));
     if let Some(p) = at.local() {
         let p = p.as_path();
+        // place: local (a `LocalPath`: `at.local()` above, LOCAL only)
         let meta = match std::fs::symlink_metadata(p) {
             Ok(m) => m,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(failed(&e)),
         };
+        // place: local (the metadata of that `LocalPath`, already read)
         if !meta.is_file() {
             return Err(Refusal::LeftToGit);
         }
         if meta.len() > max as u64 {
             return Err(Refusal::TooLarge);
         }
+        // place: local (a `LocalPath`: `at.local()` above, LOCAL only)
         let bytes = std::fs::read(p).map_err(|e| failed(&e))?;
         if bytes.len() > max {
             return Err(Refusal::TooLarge);
@@ -1347,8 +1354,10 @@ fn kind_of(fs: &PlaceFs, c: &Change, p: &Path) -> Result<Kind, Refusal> {
     let failed = |e: &dyn std::fmt::Display| Refusal::Failed(sanitize(&e.to_string()));
     let at = At::new(c.place, p);
     if let Some(l) = at.local() {
+        // place: local (a `LocalPath`: `at.local()` above, LOCAL only)
         return match std::fs::symlink_metadata(l.as_path()) {
             Ok(m) if m.file_type().is_symlink() => Ok(Kind::Link),
+            // place: local (the metadata of that `LocalPath`, already read)
             Ok(m) if m.is_dir() => Ok(Kind::Dir),
             Ok(_) => Ok(Kind::File),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Kind::Absent),
@@ -1399,14 +1408,17 @@ fn make_dirs(fs: &PlaceFs, c: &Change, dirs: &[PathBuf]) -> Result<(), Refusal> 
 /// (`mkdirat`). A folder swapped for a link after `inside` is refused here; one swapped after
 /// this does not move a write into `dir`.
 struct Held {
+    // place: guarded (made only by `Held::open`, which `apply` calls after `at.local()`)
     dir: std::fs::File,
     /// The folders made on the way, outermost first: the folder each was made in and its name.
     made: Vec<(std::os::fd::OwnedFd, std::ffi::OsString)>,
 }
 
 impl Held {
+    /// Called only for a file of this machine: `apply` checks `at.local()` first.
     fn open(c: &Change, abs: &Path) -> Result<Held, Refusal> {
-        use rustix::fs::{AtFlags, CWD, FileType, Mode, OFlags, mkdirat, openat, statat};
+        // place: guarded (types only; the caller's `at.local()` keeps a server work tree away)
+        use rustix::fs::{AtFlags, CWD, FileType, Mode, OFlags};
         use rustix::io::Errno;
         let failed = |e: &dyn std::fmt::Display| Refusal::Failed(sanitize(&e.to_string()));
         let rel = abs.strip_prefix(&c.workdir).map_err(|_| Refusal::Outside)?;
@@ -1422,17 +1434,22 @@ impl Held {
         };
         let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
         let mut held = Held {
-            dir: openat(CWD, c.workdir.as_path(), flags, Mode::empty())
+            // place: guarded (the work tree of a LOCAL file: the caller checked `at.local()`)
+            dir: rustix::fs::openat(CWD, c.workdir.as_path(), flags, Mode::empty())
                 .map_err(|e| failed(&e))?
                 .into(),
             made: Vec::new(),
         };
         for &name in folders {
-            let below =
-                |dir: &std::fs::File| openat(dir, name, flags | OFlags::NOFOLLOW, Mode::empty());
+            // place: guarded (a folder held by `Held::open`, LOCAL only)
+            let below = |dir: &std::fs::File| {
+                // place: guarded (a folder held by `Held::open`, LOCAL only)
+                rustix::fs::openat(dir, name, flags | OFlags::NOFOLLOW, Mode::empty())
+            };
             let opened = match below(&held.dir) {
                 Err(Errno::NOENT) => {
-                    match mkdirat(&held.dir, name, Mode::from_raw_mode(0o777)) {
+                    // place: guarded (a folder held by `Held::open`, LOCAL only)
+                    match rustix::fs::mkdirat(&held.dir, name, Mode::from_raw_mode(0o777)) {
                         Ok(()) => match held.dir.try_clone() {
                             Ok(parent) => held.made.push((parent.into(), name.to_owned())),
                             Err(e) => {
@@ -1460,13 +1477,16 @@ impl Held {
                 Err(Errno::LOOP) => Refusal::Outside,
                 // A no-follow folder open of a link fails as "not a folder" too: the entry
                 // itself tells a link (outside) from a plain file (left to git).
-                Err(Errno::NOTDIR) => match statat(&held.dir, name, AtFlags::SYMLINK_NOFOLLOW) {
-                    Ok(st) if FileType::from_raw_mode(st.st_mode) == FileType::Symlink => {
-                        Refusal::Outside
+                Err(Errno::NOTDIR) => {
+                    // place: guarded (a folder held by `Held::open`, LOCAL only)
+                    match rustix::fs::statat(&held.dir, name, AtFlags::SYMLINK_NOFOLLOW) {
+                        Ok(st) if FileType::from_raw_mode(st.st_mode) == FileType::Symlink => {
+                            Refusal::Outside
+                        }
+                        Ok(_) => Refusal::LeftToGit,
+                        Err(e) => failed(&e),
                     }
-                    Ok(_) => Refusal::LeftToGit,
-                    Err(e) => failed(&e),
-                },
+                }
                 Err(e) => failed(&e),
             };
             held.remove_made();
@@ -1479,6 +1499,7 @@ impl Held {
     /// removed from the folder it was made in, so no link on the path can redirect it.
     fn remove_made(self) {
         for (parent, name) in self.made.iter().rev() {
+            // place: guarded (folders `Held::open` made on this machine, LOCAL only)
             let _ = rustix::fs::unlinkat(parent, name.as_os_str(), rustix::fs::AtFlags::REMOVEDIR);
         }
     }
@@ -1601,6 +1622,7 @@ fn trash_if_seen(app: &mut App, place: PlaceId, p: &Path, seen: &Seen) -> Result
     let Some(local) = At::new(place, p).local() else {
         return Err(Refusal::LeftToGit);
     };
+    // place: local (a `LocalPath`: `At::local` above, LOCAL only)
     let now = vr_core::DiskVersion::of_local(&local).map_err(|e| failed(&e))?;
     if Seen::local(now) != *seen {
         return Err(Refusal::ChangedMeanwhile);

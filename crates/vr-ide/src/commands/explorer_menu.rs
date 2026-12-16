@@ -43,7 +43,7 @@ const KEY_GAP: u16 = 3;
 pub enum MenuAction {
     /// Runs the `explorer.*` command its key runs.
     Command(&'static str),
-    /// A root row's Add Folder: the folder picker.
+    /// Add Folder (a root row) or Add Workspace (the WORKSPACES header): the folder picker.
     AddRoot,
     /// A root row's Remove Folder.
     RemoveRoot,
@@ -173,6 +173,9 @@ fn screen(app: &App) -> Rect {
 pub fn open(app: &mut App, column: u16, row: u16) {
     if let Some(kind) = app.explorer.current().and_then(|r| r.ssh.clone()) {
         match kind {
+            SshRowKind::WorkspacesHeader | SshRowKind::WorkspacesAdd => {
+                open_add_workspace(app, column, row);
+            }
             SshRowKind::Header | SshRowKind::AddRow => open_add(app, column, row),
             SshRowKind::Connection(id) | SshRowKind::Status(id) => {
                 open_ssh(app, id, false, column, row);
@@ -389,6 +392,18 @@ fn open_add(app: &mut App, column: u16, row: u16) {
         action: MenuAction::AddConnection,
         key: String::new(),
         enabled: !refused,
+    }];
+    show(app, items, column, row);
+}
+
+/// The menu of the WORKSPACES header and add row: Add Workspace… (the folder picker the
+/// welcome button opens), dimmed where this disk's folders cannot be picked (a remote window).
+fn open_add_workspace(app: &mut App, column: u16, row: u16) {
+    let items = vec![Item {
+        label: app.t("explorer.menu_add_workspace"),
+        action: MenuAction::AddRoot,
+        key: String::new(),
+        enabled: !app.explorer.is_remote(),
     }];
     show(app, items, column, row);
 }

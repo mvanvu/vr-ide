@@ -57,6 +57,57 @@ impl CursorShape {
     }
 }
 
+/// The mouse pointer: the text I-beam it rests on, or over a divider the cursor VS Code's sash
+/// uses (`sash.css`): `ew-resize` / `ns-resize` (`col-resize` / `row-resize` on macOS) and, at a
+/// limit of the divider's travel, the arrow of the one way it can still move.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Pointer {
+    #[default]
+    Text,
+    EwResize,
+    NsResize,
+    EResize,
+    WResize,
+    NResize,
+    SResize,
+    ColResize,
+    RowResize,
+}
+
+impl Pointer {
+    /// The CSS cursor name a terminal takes in OSC 22 (empty: the terminal's own pointer).
+    pub fn osc_name(self) -> &'static str {
+        match self {
+            Self::Text => "",
+            Self::EwResize => "ew-resize",
+            Self::NsResize => "ns-resize",
+            Self::EResize => "e-resize",
+            Self::WResize => "w-resize",
+            Self::NResize => "n-resize",
+            Self::SResize => "s-resize",
+            Self::ColResize => "col-resize",
+            Self::RowResize => "row-resize",
+        }
+    }
+}
+
+/// The terminal answers OSC 22 (pointer shape) in these terminals; others would show the
+/// sequence or ignore it, so it is sent only to the ones known to take it. `env` reads one
+/// environment variable.
+pub fn osc22_supported(env: impl Fn(&str) -> Option<String>) -> bool {
+    let has = |name: &str| env(name).is_some_and(|v| !v.is_empty());
+    let term = env("TERM").unwrap_or_default();
+    let program = env("TERM_PROGRAM").unwrap_or_default();
+    has("KITTY_WINDOW_ID")
+        || has("XTERM_VERSION")
+        || has("GHOSTTY_RESOURCES_DIR")
+        || program == "ghostty"
+        || program == "WezTerm"
+        || term.starts_with("xterm-kitty")
+        || term.starts_with("foot")
+        || term.starts_with("xterm-ghostty")
+}
+
 /// What a frontend does for the app besides delivering events and drawing cells.
 /// [`crate::event_loop::step`] calls these only when the value changed.
 pub trait Frontend {
@@ -64,6 +115,11 @@ pub trait Frontend {
     fn set_title(&mut self, title: &str) -> io::Result<()>;
     /// The text cursor's shape. An error leaves it counted as not written.
     fn set_cursor_shape(&mut self, shape: CursorShape) -> io::Result<()>;
+    /// The mouse pointer's shape. Frontends without pointer shapes keep the default, which does
+    /// nothing. An error leaves it counted as not written.
+    fn set_pointer(&mut self, _pointer: Pointer) -> io::Result<()> {
+        Ok(())
+    }
     /// The cell area of the text cursor after a draw (`None`: no cursor shown), where an input
     /// method puts its candidate window.
     fn set_ime_area(&mut self, area: Option<Rect>);
@@ -96,18 +152,32 @@ impl DrawnCursor for TestBackend {
 pub struct Crossterm<W: Write = Stdout> {
     out: W,
     enhanced: bool,
+    /// The terminal takes OSC 22 ([`osc22_supported`]).
+    pointer_shapes: bool,
 }
 
 impl Crossterm<Stdout> {
     /// The frontend on stdout; `enhanced` is the result of [`enhance_keyboard`].
     pub fn stdout(enhanced: bool) -> Self {
-        Self::new(io::stdout(), enhanced)
+        let mut f = Self::new(io::stdout(), enhanced);
+        f.pointer_shapes = osc22_supported(|k| std::env::var(k).ok());
+        f
     }
 }
 
 impl<W: Write> Crossterm<W> {
     pub fn new(out: W, enhanced: bool) -> Self {
-        Self { out, enhanced }
+        Self {
+            out,
+            enhanced,
+            pointer_shapes: false,
+        }
+    }
+
+    /// Turns pointer shapes (OSC 22) on or off.
+    pub fn with_pointer_shapes(mut self, on: bool) -> Self {
+        self.pointer_shapes = on;
+        self
     }
 
     pub fn into_inner(self) -> W {
@@ -126,6 +196,16 @@ impl<W: Write> Frontend for Crossterm<W> {
         execute!(self.out, shape.to_crossterm())
     }
 
+    /// OSC 22 only where [`osc22_supported`]; [`restore_terminal`] gives the pointer back.
+    fn set_pointer(&mut self, pointer: Pointer) -> io::Result<()> {
+        if !self.pointer_shapes {
+            return Ok(());
+        }
+        POINTER_SET.store(true, Ordering::SeqCst);
+        write!(self.out, "\x1b]22;{}\x1b\\", pointer.osc_name())?;
+        self.out.flush()
+    }
+
     fn set_ime_area(&mut self, _area: Option<Rect>) {}
 
     fn keyboard_enhanced(&self) -> bool {
@@ -136,6 +216,9 @@ impl<W: Write> Frontend for Crossterm<W> {
 /// Set once the kitty keyboard flags were pushed, so restoring pops them (also from the
 /// panic hook).
 static ENHANCED: AtomicBool = AtomicBool::new(false);
+
+/// Set once an OSC 22 pointer shape was sent, so restoring resets it (also from the panic hook).
+static POINTER_SET: AtomicBool = AtomicBool::new(false);
 
 /// Raw mode, alternate screen, mouse capture, bracketed paste and the first window title.
 /// When the setup after raw mode fails, the terminal is restored before the error returns.
@@ -161,6 +244,9 @@ pub fn restore_terminal() {
     let mut out = io::stdout();
     if ENHANCED.swap(false, Ordering::SeqCst) {
         let _ = execute!(out, PopKeyboardEnhancementFlags);
+    }
+    if POINTER_SET.swap(false, Ordering::SeqCst) {
+        let _ = write!(out, "\x1b]22;\x1b\\");
     }
     let _ = execute!(
         out,
@@ -201,6 +287,7 @@ pub(crate) mod tests {
         pub(crate) titles: Vec<String>,
         pub(crate) shapes: Vec<CursorShape>,
         pub(crate) ime: Vec<Option<Rect>>,
+        pub(crate) pointers: Vec<Pointer>,
         pub(crate) fail_title: bool,
     }
 
@@ -214,6 +301,10 @@ pub(crate) mod tests {
         }
         fn set_cursor_shape(&mut self, shape: CursorShape) -> std::io::Result<()> {
             self.shapes.push(shape);
+            Ok(())
+        }
+        fn set_pointer(&mut self, pointer: Pointer) -> std::io::Result<()> {
+            self.pointers.push(pointer);
             Ok(())
         }
         fn set_ime_area(&mut self, area: Option<Rect>) {

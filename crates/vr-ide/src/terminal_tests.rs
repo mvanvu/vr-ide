@@ -1952,10 +1952,9 @@ fn panel_default_background_is_the_terminal_token_() {
         ] {
             assert_eq!(cell(x, y).bg, theme.terminal_bg, "{what}");
         }
-        // Both panels share the editor's own surface (AC-10).
-        if theme.text.bg.is_some() {
-            assert_eq!(theme.terminal_bg, editor_bg);
-        }
+        // The panel shares the sidebar's surface, a step darker than the editor.
+        assert_eq!(theme.terminal_bg, theme.panel_bg);
+        assert_ne!(theme.terminal_bg, editor_bg);
     }
 }
 
@@ -2078,10 +2077,11 @@ fn bottom_panel_has_a_top_divider() {
         assert_eq!(l.editor.y + l.editor.height, l.terminal_top.y, "{w}x{h}");
         assert_eq!(l.terminal.y + l.terminal.height, l.status.y, "{w}x{h}");
         let row: Vec<char> = row_text(&t, l.terminal_top.y).chars().collect();
-        assert_eq!(row[usize::from(l.terminal_top.x)], '─', "{w}x{h}");
+        // The divider row is the gap between the panels: blank, the window's background.
+        assert_eq!(row[usize::from(l.terminal_top.x)], ' ', "{w}x{h}");
         assert_eq!(
             row[usize::from(l.terminal_top.x + l.terminal_top.width - 1)],
-            '─'
+            ' '
         );
         assert_eq!(l.terminal_sep.width, 0);
     }

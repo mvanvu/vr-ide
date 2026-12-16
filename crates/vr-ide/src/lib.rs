@@ -12,6 +12,7 @@ pub mod commands;
 mod config_reload;
 pub mod desktop;
 pub mod detach;
+pub mod divider;
 pub mod event_loop;
 pub mod folder_picker;
 pub mod frontend;
@@ -57,6 +58,8 @@ mod desktop_tests;
 mod detach_tests;
 #[cfg(test)]
 mod dialog_tests;
+#[cfg(test)]
+mod divider_tests;
 #[cfg(test)]
 mod empty_workspace_tests;
 #[cfg(test)]
@@ -140,6 +143,8 @@ mod window_frontend_tests;
 mod workspace_tests;
 #[cfg(test)]
 mod workspace_ui_tests;
+#[cfg(test)]
+mod workspaces_section_tests;
 
 #[cfg(test)]
 mod remote_setting_tests;

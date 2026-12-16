@@ -105,6 +105,7 @@ __vr_ide_precmd() {
 	__vr_ide_update_prompt
 }
 
+# Copyright (c) 2017 Ryan Caloras and contributors, MIT License (https://github.com/rcaloras/bash-preexec)
 # bash-preexec's __bp_trim_whitespace and __bp_in_prompt_command (rcaloras/bash-preexec, MIT):
 # whether a command is one of PROMPT_COMMAND's, its entries split on newlines and semicolons,
 # each trimmed, compared whole.

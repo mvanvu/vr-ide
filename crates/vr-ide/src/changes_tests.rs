@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, mpsc};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use vr_core::place::PlaceId;
 use vr_git::{DiffKind, FileStatus};
 
 use crate::app::{App, Focus, NoticeLevel};
@@ -476,6 +477,36 @@ fn filtered_file_that_differs_is_refused() {
     );
     assert!(copies(&app).is_empty());
     assert_eq!(texts(&app, NoticeLevel::Warning).len(), 1);
+}
+
+/// LOCAL and an SSH place each have a repo at the same path: each section is listed by its own
+/// place's git, so the SSH folder never reaches this machine's git.
+#[test]
+fn ssh_repo_at_a_local_repos_path_is_listed_by_its_own_git() {
+    let local = Fixture::new();
+    local.commit("a.txt", "one\n", "l1");
+    local.write("only-local.txt", "l\n");
+    let srv = Fixture::new();
+    srv.commit("a.txt", "one\n", "s1");
+    srv.write("only-server.txt", "s\n");
+    let (mut app, _server, id) = crate::remote_git_tests::same_path_places(&local, &srv);
+    open_list(&mut app);
+    let listed = |place: PlaceId| -> Vec<String> {
+        app.changes
+            .changes
+            .iter()
+            .filter(|c| c.place == place)
+            .map(|c| c.rel.display().to_string())
+            .collect()
+    };
+    assert_eq!(listed(PlaceId::LOCAL), ["only-local.txt"]);
+    assert_eq!(listed(id), ["only-server.txt"]);
+    assert!(
+        !app.changes
+            .lines
+            .iter()
+            .any(|l| matches!(l, Line::Failed(_)))
+    );
 }
 
 #[test]

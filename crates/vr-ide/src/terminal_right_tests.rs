@@ -89,10 +89,10 @@ fn right_panel_takes_the_full_editor_height() {
         );
         assert_eq!(l.editor, Rect::new(0, 1, w - cols - 1, h - 2), "{w}x{h}");
         assert_eq!(l.tabs.width, w, "{w}x{h}");
-        // The separator is drawn on every row of the panel.
+        // The separator is the gap between the cards: a blank cell on every row of the panel.
         for y in l.terminal_sep.y..l.terminal_sep.y + l.terminal_sep.height {
             let row: Vec<char> = row_text(&t, y).chars().collect();
-            assert_eq!(row[usize::from(l.terminal_sep.x)], '│', "{w}x{h} row {y}");
+            assert_eq!(row[usize::from(l.terminal_sep.x)], ' ', "{w}x{h} row {y}");
         }
     }
 }

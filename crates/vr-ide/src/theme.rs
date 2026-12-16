@@ -54,8 +54,12 @@ pub struct Theme {
     pub indent_guide_active: Style,
     /// Matched characters in palette rows.
     pub matched: Style,
-    /// Where the keys go: the explorer separator and the terminal panel edge while focused.
+    /// Where the keys go: the tab marks of the document and terminal in use, and the welcome screen accent.
     pub focus: Style,
+    /// A divider under the pointer or being dragged.
+    pub sash: Style,
+    /// The surface of the explorer and the terminal panel, a step darker than the editor.
+    pub panel_bg: Color,
     /// Line number of the cursor line while the editor has the focus.
     pub gutter_active: Style,
     /// Style of each syntax class, indexed by `Capture as usize`; read through [`Theme::syntax`].
@@ -392,6 +396,7 @@ mod tests {
             t.indent_guide_active,
             t.matched,
             t.focus,
+            t.sash,
             t.gutter_active,
             t.mode_term,
             t.note,
@@ -412,10 +417,10 @@ mod tests {
     fn the_theme_paints_graphite_surfaces_and_one_blue_accent_in_true_colour() {
         let t = Theme::with_depth(ColorDepth::TrueColor);
         let c = |v: u32| Some(Color::Rgb((v >> 16) as u8, (v >> 8) as u8, v as u8));
-        assert_eq!(t.text.bg, c(0x1e2127));
+        assert_eq!(t.text.bg, c(0x1f1f1f));
         assert_eq!(t.text.fg, c(0xd0d4da));
-        assert_eq!(t.tab_bar.bg, c(0x181a1f));
-        assert_eq!(t.status.bg, c(0x181a1f));
+        assert_eq!(t.tab_bar.bg, c(0x181818));
+        assert_eq!(t.status.bg, c(0x181818));
         assert_eq!(t.popup.bg, c(0x262a31));
         assert_eq!(t.selection.bg, c(0x2c4462));
         let accent = c(0x5a9be6);
@@ -476,6 +481,7 @@ mod tests {
             ("text/find_match", bg(t.find_match)),
             ("text/word_match", bg(t.word_match)),
             ("text/list_selected", bg(t.list_selected)),
+            ("text/explorer_panel", t.panel_bg),
             ("text/popup", bg(t.popup)),
             ("text/bar", bg(t.status)),
         ] {
@@ -514,6 +520,26 @@ mod tests {
             4.5,
         ));
         v.push(("focus", fg(t.focus), editor, 4.5));
+        // Not text: the sash must be seen on both surfaces it touches (3:1).
+        // The explorer and terminal panel sit on the panel surface: its git tints, kind colours and
+        // dim text keep the floors there.
+        for (name, s) in [
+            ("git_name_ok", t.git_name_ok),
+            ("git_name_error", t.git_name_error),
+        ] {
+            v.push((name, fg(s), t.panel_bg, 4.5));
+        }
+        v.push(("dim/panel", fg(t.dim), t.panel_bg, 3.0));
+        for (name, s) in [
+            ("git_added/panel", t.git_added),
+            ("git_modified/panel", t.git_modified),
+            ("git_deleted/panel", t.git_deleted),
+        ] {
+            v.push((name, fg(s), t.panel_bg, 3.0));
+        }
+        for surface in [editor, bg(t.tab_bar), t.panel_bg] {
+            v.push(("sash", fg(t.sash), surface, 3.0));
+        }
         v.push(("gutter_active", fg(t.gutter_active), editor, 4.5));
         v.push(("mode_term", fg(t.mode_term), bg(t.mode_term), 4.5));
         for surface in [editor, bg(t.tab_bar), bg(t.popup)] {
@@ -701,7 +727,8 @@ mod tests {
             let p = t.ansi_palette().expect("terminal palette");
             assert_eq!((p.bg, p.fg), (t.terminal_bg, t.terminal_fg));
             assert_eq!(Some(t.terminal_selection), t.selection.bg);
-            assert_eq!(Some(t.terminal_bg), t.text.bg);
+            assert_eq!(t.terminal_bg, t.panel_bg);
+            assert_eq!(Some(t.terminal_bg), t.tab_bar.bg);
             assert_eq!(Some(t.terminal_fg), t.text.fg);
             let (fg, bg) = (rgb(t.terminal_fg), rgb(t.terminal_bg));
             assert!(contrast(fg, bg) >= 4.5, "{fg:?} on {bg:?}");

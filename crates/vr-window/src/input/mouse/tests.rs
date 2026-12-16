@@ -258,7 +258,11 @@ fn a_ctrl_change_under_a_still_pointer_moves_at_its_cell() {
     );
 
     // Out of the window: nothing until the pointer is back over it (same cell as before).
-    m.left();
+    let off = m.left(NONE).unwrap();
+    assert_eq!(
+        (off.kind, off.column, off.row),
+        (MouseEventKind::Moved, OFF_WINDOW, OFF_WINDOW)
+    );
     assert_eq!(m.modifiers_changed(NONE, ctrl), None, "pointer outside");
     assert_eq!(m.moved(&l, 45.0, 35.0, NONE), None, "same cell");
     assert!(
@@ -279,4 +283,28 @@ fn a_ctrl_change_under_a_still_pointer_moves_at_its_cell() {
     m.button(WinitButton::Left, ElementState::Pressed, NONE)
         .unwrap();
     assert_eq!(m.modifiers_changed(NONE, ctrl), None, "a button is held");
+}
+
+/// SP1: leaving the window with no button held tells the app (what the pointer hovered no longer
+/// applies); before any motion there is nothing to clear, and a held button defers it to the
+/// release.
+#[test]
+fn leaving_the_window_sends_an_off_window_move_only_when_a_cell_was_seen_and_no_button_is_held() {
+    let l = layout();
+    let mut fresh = MouseInput::new();
+    assert_eq!(fresh.left(NONE), None, "no cell seen yet");
+
+    let mut m = MouseInput::new();
+    m.moved(&l, 20.0, 30.0, NONE).unwrap();
+    m.button(WinitButton::Left, ElementState::Pressed, NONE)
+        .unwrap();
+    assert_eq!(m.left(NONE), None, "a drag goes on; the release says it");
+    m.button(WinitButton::Left, ElementState::Released, NONE)
+        .unwrap();
+    let off = m.off_window(NONE).unwrap();
+    assert_eq!((off.column, off.row), (OFF_WINDOW, OFF_WINDOW));
+    assert_eq!(off.kind, MouseEventKind::Moved);
+    // Back over the window the pointer is seen again.
+    let _ = m.moved(&l, 20.0, 30.0, NONE);
+    assert_eq!(m.off_window(NONE), None);
 }

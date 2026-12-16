@@ -1639,6 +1639,41 @@ impl GitExec for Remap {
     }
 }
 
+/// LOCAL with `local`'s repo open and its git started, and a live SSH place opened at the same
+/// path whose git runs on `srv`'s repo through [`Remap`]; returns once both gits found a repo.
+pub(crate) fn same_path_places(local: &Fixture, srv: &Fixture) -> (App, Server, PlaceId) {
+    let (mut app, server) = window(Workspace::single(local.dir.clone()));
+    app.git.options = local.options();
+    app.start_git();
+    let (from, to) = (local.dir.clone(), srv.dir.clone());
+    // The helper confines git to its open folders: the mapped repo's folder is one too.
+    RemoteFs::new(server.remote.clone())
+        .open_root(&srv.dir)
+        .expect("helper opens the mapped repo folder");
+    let sf = server_exec(&server, &Arc::new(AtomicUsize::new(0)));
+    let id = add_place(
+        &mut app,
+        &server,
+        &local.dir,
+        true,
+        move || -> Arc<dyn GitExec> {
+            Arc::new(Remap {
+                inner: sf(),
+                from: from.clone(),
+                to: to.clone(),
+            })
+        },
+    );
+    let (at_srv, at_loc) = (
+        At::new(id, local.dir.clone()),
+        At::new(PlaceId::LOCAL, local.dir.clone()),
+    );
+    wait(&mut app, "both places' branches", |a| {
+        crate::git::branch_at(a, &at_srv).is_some() && crate::git::branch_at(a, &at_loc).is_some()
+    });
+    (app, server, id)
+}
+
 /// Two places with the same repo path: LOCAL's repo at P (branch main, HEAD text "one..") and a
 /// server repo at the same path P (branch on-server, HEAD text "ONE.."). The file on disk
 /// at P is the LOCAL one, so LOCAL's doc is clean and the server place's doc differs from its

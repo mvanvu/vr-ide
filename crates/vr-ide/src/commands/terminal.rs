@@ -653,7 +653,7 @@ pub struct TerminalPanel {
     /// so its drag and release go there too; `None`: the panel's grid or the full-screen one.
     sel_on: Option<TermId>,
     /// The panel's edge is being dragged: its tab bar at the bottom, the separator on the right.
-    resizing: bool,
+    pub(crate) resizing: bool,
     /// The tab of terminal `i` is being dragged along the bar to a new place (FR-19).
     tab_drag: Option<usize>,
     /// "Quit anyway" was chosen; the next quit does not ask about terminals
@@ -3169,6 +3169,12 @@ pub fn rename_press(app: &mut App, ev: &MouseEvent) {
     if matches!(ev.kind, MK::Down(_)) && app.terminal.renaming.is_some() {
         finish_rename(app, true);
     }
+}
+
+/// The column at `offset` of the panel's tab bar holds no tab, label or button: a grab of the
+/// panel's edge.
+pub(crate) fn bar_empty_at(app: &App, offset: u16) -> bool {
+    bar_hit(app, offset).is_none()
 }
 
 /// The tab menu's Close (AC-TM6): as the tab's 'x', asking first while a program runs.

@@ -1,6 +1,5 @@
 ---
 source: crates/vr-ide/src/terminal_tests.rs
-assertion_line: 1570
 expression: t.backend()
 ---
 " /home/user/DEV/shop                    "
@@ -9,7 +8,7 @@ expression: t.backend()
 " /home/user/DEV/shop                    "
 "                                        "
 "                                        "
-"────────────────────────────────────────"
+"                                        "
 " >_ sh x  >_ htop [3] x  +  ctrl+` hide "
 "$ ls --color                            "
 "docs  src  README.md  run.sh            "
