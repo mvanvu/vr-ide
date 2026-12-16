@@ -363,7 +363,25 @@ pub fn ssh_entries(app: &App) -> Vec<SshEntry> {
         .collect()
 }
 
-/// Lines the keyboard can reach: the recent workspaces, then the saved hosts.
+/// Lines the keyboard can reach: the recent workspaces, then the saved hosts, each list only
+/// while the last draw showed it (a section dropped for lack of rows is not reachable).
+fn reachable_lines(app: &App) -> usize {
+    use crate::ui::welcome::WelcomeHit;
+    let drawn = |f: fn(&WelcomeHit) -> bool| app.welcome_hits.iter().any(|(_, h)| f(h));
+    let ws = app.ws_list.entries.len();
+    let ws_drawn = ws == 0 || drawn(|h| matches!(h, WelcomeHit::Workspace(_)));
+    if !ws_drawn {
+        return 0;
+    }
+    let ssh = if drawn(|h| matches!(h, WelcomeHit::Ssh(_))) {
+        ssh_entries(app).len()
+    } else {
+        0
+    };
+    ws + ssh
+}
+
+/// All lines of the list, as the draw numbers them.
 fn line_count(app: &App) -> usize {
     app.ws_list.entries.len() + ssh_entries(app).len()
 }
@@ -376,7 +394,8 @@ pub fn selection(app: &App) -> Option<usize> {
 
 /// Up / down move the selection through the workspace lines then the host lines, Enter opens
 /// the selected one. Only while the welcome has the keys (no modifier, editor focus, nothing
-/// else bound to the key); returns whether the key was used.
+/// else bound to the key in the keymap, and only the lines the last draw showed); returns whether
+/// the key was used.
 pub fn handle_key(app: &mut App, key: &KeyEvent) -> bool {
     use crate::app::Focus;
     if app.focus != Focus::Editor || !crate::ui::welcome::visible(app) {
@@ -385,11 +404,19 @@ pub fn handle_key(app: &mut App, key: &KeyEvent) -> bool {
     if !key.modifiers.is_empty() {
         return false;
     }
-    let n = line_count(app);
+    let bound = crate::event_loop::chord_from_key(key, app.keyboard_enhanced).is_some_and(|c| {
+        (app.keymap)
+            .command_for_in(app.focus.context(), &c)
+            .is_some()
+    });
+    if bound {
+        return false;
+    }
+    let n = reachable_lines(app);
     if n == 0 {
         return false;
     }
-    let cur = selection(app);
+    let cur = app.welcome_sel.map(|i| i.min(n - 1));
     match key.code {
         KeyCode::Down => app.welcome_sel = Some(cur.map_or(0, |i| (i + 1).min(n - 1))),
         KeyCode::Up => app.welcome_sel = Some(cur.map_or(n - 1, |i| i.saturating_sub(1))),

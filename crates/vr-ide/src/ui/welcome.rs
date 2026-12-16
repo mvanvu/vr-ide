@@ -848,6 +848,7 @@ pub fn render(buf: &mut Buffer, area: Rect, app: &App, theme: &Theme) -> Vec<(Re
     let show_monitor = pen.rows() >= row + 3 + monitor;
     let monitor = if show_monitor { monitor } else { 0 };
     let all = hints(app);
+    let no_hints = all.is_empty();
     let cols: usize = if width >= TWO_COLUMNS_FROM { 2 } else { 1 };
     let room = pen.rows().saturating_sub(row + 1 + 1 + monitor);
     let shown = keep(all, usize::from(room) * cols);
@@ -904,12 +905,13 @@ pub fn render(buf: &mut Buffer, area: Rect, app: &App, theme: &Theme) -> Vec<(Re
         row += 1 + n as u16 + 1;
     }
     // The tip goes last of the lists and is the first to give way: it needs its row and a blank
-    // row before the monitor.
-    let tip_fits = if show_monitor {
-        pen.rows() >= row + 2 + monitor
-    } else {
-        pen.rows() > row
-    };
+    // row before the monitor, and never shows where START was dropped.
+    let tip_fits = (no_hints || !shown.is_empty())
+        && if show_monitor {
+            pen.rows() >= row + 2 + monitor
+        } else {
+            pen.rows() > row
+        };
     if tip_fits && tip(app).is_some() {
         tip_line(&mut pen, row, app, &p);
         row += 2;

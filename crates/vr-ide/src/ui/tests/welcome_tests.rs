@@ -877,3 +877,59 @@ fn welcome_with_hosts_vi_snapshots() {
         insta::assert_snapshot!(format!("welcome_hosts_vi_{w}x{h}"), t.backend());
     }
 }
+
+#[test]
+fn keys_never_reach_lines_a_short_pane_did_not_draw() {
+    let mut app = empty_welcome_app();
+    with_hosts(&mut app, hosts());
+    let s = lines(&mut app, 40, 12).join("\n");
+    assert!(!s.contains("build") && !s.contains("edge"), "{s}");
+    key_press(&mut app, crossterm::event::KeyCode::Down);
+    key_press(&mut app, crossterm::event::KeyCode::Enter);
+    assert!(app.explorer.take_ssh_requests().is_empty());
+    assert_eq!(app.welcome_sel, None);
+    // Tall enough to draw the hosts: the same keys walk and open them.
+    let s = lines(&mut app, 120, 40).join("\n");
+    assert!(s.contains("build"), "{s}");
+    key_press(&mut app, crossterm::event::KeyCode::Down);
+    key_press(&mut app, crossterm::event::KeyCode::Enter);
+    assert_eq!(
+        app.explorer.take_ssh_requests(),
+        vec![SshRequest::Do(SshAction::Connect, ConnId([1; 16]))]
+    );
+}
+
+#[test]
+fn a_key_the_user_bound_is_not_taken_by_the_welcome_list() {
+    let mut app = empty_welcome_app();
+    with_hosts(&mut app, hosts());
+    let dir = tempfile::tempdir().unwrap();
+    let user = dir.path().join("keymap.toml");
+    std::fs::write(&user, "[editor]\n\"down\" = \"explorer.toggle_focus\"\n").unwrap();
+    app.keymap = vr_config::Keymap::load(Some(&user)).0;
+    let _ = lines(&mut app, 120, 40);
+    key_press(&mut app, crossterm::event::KeyCode::Down);
+    assert_eq!(app.welcome_sel, None);
+    assert_eq!(app.focus, crate::app::Focus::Explorer);
+    app.focus = crate::app::Focus::Editor;
+    key_press(&mut app, crossterm::event::KeyCode::Up);
+    assert_eq!(app.welcome_sel, Some(1));
+}
+
+#[test]
+fn the_tip_gives_way_before_the_start_block() {
+    for folder in [true, false] {
+        for h in 4..=16 {
+            let mut app = if folder {
+                welcome_app()
+            } else {
+                empty_welcome_app()
+            };
+            let s = lines(&mut app, 40, h).join("\n");
+            assert!(!s.contains("Tip") || s.contains("START"), "{h}\n{s}");
+        }
+    }
+    let mut app = welcome_app();
+    let s = lines(&mut app, 120, 40).join("\n");
+    assert!(s.contains("START") && s.contains("Tip"), "{s}");
+}
