@@ -775,8 +775,7 @@ fn open_entry_reads_a_saved_workspace_file() {
     let (d, mut app) = ws_app();
     app.add_root(&d.path().join("other")).unwrap();
     let file = d.path().join("team.vr-workspace");
-    app.save_workspace(&crate::workspace::test_local(&file), None)
-        .unwrap();
+    std::fs::write(&file, app.workspace.to_toml(&file)).unwrap();
     assert!(file.is_file());
     // Open it from a one-root app.
     let (mut app2, _) = test_app(&d.path().join("other2"));
@@ -927,24 +926,6 @@ fn a_dead_check_thread_makes_the_list_checked_again() {
     assert!(app.ws_sync.checking(), "a new check was started");
     settle_ws(&mut app);
     assert_eq!(app.ws_sync.checked_len(), 1);
-}
-
-/// Saving the workspace to a file leaves one recent entry for its folders: the file's.
-#[test]
-fn saving_the_workspace_replaces_its_folder_only_entry() {
-    let (d, mut app) = ws_app();
-    app.recent_workspaces.entries = vec![app.workspace.recent_entry()];
-    app.recent_workspaces
-        .save(app.recent_workspaces_file.as_ref().unwrap())
-        .unwrap();
-    app.save_workspace(
-        &crate::workspace::test_local(&d.path().join("shop.vr-workspace")),
-        None,
-    )
-    .unwrap();
-    let entries = &app.recent_workspaces.entries;
-    assert_eq!(entries.len(), 1, "{entries:?}");
-    assert!(entries[0].file.is_some());
 }
 
 /// The "already the open workspace" notice ends when another workspace opens.

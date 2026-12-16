@@ -375,7 +375,6 @@ link_failed = "Không mở được liên kết: {error}"
 
 [ws]
 add_failed = "Thêm không gian làm việc: {error}"
-not_written = "chưa ghi {path}: {why}"
 add_workspace_title = "Thêm không gian làm việc"
 open_title = "Mở không gian làm việc"
 job_add_folder = "Thêm thư mục {path}"

@@ -378,7 +378,6 @@ link_failed = "Cannot open the link: {error}"
 
 [ws]
 add_failed = "Add workspace: {error}"
-not_written = "{path} not written: {why}"
 add_workspace_title = "Add Workspace"
 open_title = "Open Workspace"
 job_add_folder = "Add Folder {path}"

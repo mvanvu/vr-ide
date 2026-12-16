@@ -725,23 +725,7 @@ fn open_workspace_drops_results_of_the_old_roots() {
 }
 
 #[test]
-fn saving_a_workspace_through_a_linked_folder_keeps_relative_roots() {
-    let (d, roots) = folders(&[("p/api", &[]), ("p/web", &[])]);
-    let link = d.path().canonicalize().unwrap().join("link");
-    std::os::unix::fs::symlink(roots[0].parent().unwrap(), &link).unwrap();
-    let mut app = ws_app(&roots);
-    let file = link.join("team.vr-workspace");
-    app.save_workspace(&crate::workspace::test_local(&file), None)
-        .unwrap();
-    let text = std::fs::read_to_string(&file).unwrap();
-    assert!(
-        text.contains("\"api\"") && text.contains("\"web\""),
-        "roots must be relative to the file's folder: {text}"
-    );
-}
-
-#[test]
-fn a_root_with_a_non_utf8_name_is_refused_for_files_and_lists() {
+fn a_root_with_a_non_utf8_name_is_refused_for_folders_and_lists() {
     use std::os::unix::ffi::OsStrExt;
     let (d, roots) = folders(&[("api", &[])]);
     let odd = d
@@ -758,17 +742,9 @@ fn a_root_with_a_non_utf8_name_is_refused_for_files_and_lists() {
         .unwrap_err();
     assert!(e.to_string().contains("not UTF-8"), "{e}");
     assert_eq!(app.workspace.len(), 1);
-    // A workspace that holds one (CLI): saving refuses and names it; the recent list skips it.
+    // A workspace that holds one (CLI): the recent list skips it.
     let mut app = ws_app(&[roots[0].clone(), odd.clone()]);
     app.recent_workspaces_file = Some(d.path().join("recent.toml"));
-    let err = app
-        .save_workspace(
-            &crate::workspace::test_local(d.path().join("x.vr-workspace")),
-            None,
-        )
-        .unwrap_err();
-    assert!(err.contains("not UTF-8"), "{err}");
-    assert!(!d.path().join("x.vr-workspace").exists());
     app.remember_workspace();
     assert!(notices(&app).contains("not listed"), "{}", notices(&app));
     assert!(!notices(&app).contains("cannot write"), "{}", notices(&app));

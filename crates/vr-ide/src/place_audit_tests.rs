@@ -145,9 +145,7 @@ const MARKED: &[(&str, &str, usize)] = &[
     ("app.rs", "local-state", 3),
     // S13b: the go-to-file index of a place lists that place's own folders.
     ("app.rs", "own-place", 1),
-    // S13c: `save_workspace` takes its file as a `LocalPath`; a server place's folders go to
-    // its own helper (`Workspace::on`).
-    ("app_workspace.rs", "local", 7),
+    ("app_workspace.rs", "local", 1),
     // S10a2: per-section watches of an SSH place (its own section's folders); S13a: the two
     // `Tree::new` lines (no I/O; listings go through the place's file system).
     ("commands/explorer.rs", "guarded", 11),

@@ -375,51 +375,6 @@ fn open_workspace_asks_for_unsaved_files_then_replaces_the_roots() {
 }
 
 #[test]
-fn save_workspace_round_trips_and_never_overwrites_an_unseen_version() {
-    let (d, roots) = folders(&[("a", &[]), ("b", &[])]);
-    let state = tempfile::tempdir().unwrap();
-    let mut app = ws_app(&roots);
-    app.recent_workspaces_file = Some(state.path().join("recent.toml"));
-    let file = d.path().canonicalize().unwrap().join("team.vr-workspace");
-    app.save_workspace(&crate::workspace::test_local(&file), None)
-        .unwrap();
-    let text = std::fs::read_to_string(&file).unwrap();
-    assert!(text.contains("\"a\"") && text.contains("\"b\""), "{text}");
-    assert_eq!(app.workspace.file(), Some(file.as_path()));
-    assert_eq!(app.title(), "vr-ide — team");
-    assert_eq!(
-        app.recent_workspaces.entries[0].file.as_deref(),
-        Some(file.as_path())
-    );
-    let (back, _) = Workspace::from_file(&crate::workspace::test_local(&file)).unwrap();
-    assert_eq!(back.paths(), roots);
-
-    // An existing file is replaced only over the version the user was shown.
-    let err = app
-        .save_workspace(&crate::workspace::test_local(&file), None)
-        .unwrap_err();
-    assert!(err.contains("exists"), "{err}");
-    let local = vr_core::place::At::new(vr_core::place::PlaceId::LOCAL, &file)
-        .local()
-        .unwrap();
-    let seen = vr_core::DiskVersion::of_local(&local).unwrap();
-    std::fs::write(&file, "roots = [\"someone else\"]\n").unwrap();
-    let err = app
-        .save_workspace(&crate::workspace::test_local(&file), Some(&seen))
-        .unwrap_err();
-    assert!(err.contains("changed"), "{err}");
-    assert_eq!(
-        std::fs::read_to_string(&file).unwrap(),
-        "roots = [\"someone else\"]\n",
-        "a concurrent writer's version is never overwritten"
-    );
-    let seen = vr_core::DiskVersion::of_local(&local).unwrap();
-    app.save_workspace(&crate::workspace::test_local(&file), Some(&seen))
-        .unwrap();
-    assert_eq!(std::fs::read_to_string(&file).unwrap(), text);
-}
-
-#[test]
 fn recovery_entries_record_the_root_of_each_file() {
     let (_d, roots) = folders(&[("api", &[("x.txt", "1\n")]), ("web", &[("x.txt", "2\n")])]);
     let state = tempfile::tempdir().unwrap();

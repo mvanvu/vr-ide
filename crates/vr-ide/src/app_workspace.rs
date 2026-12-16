@@ -6,8 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, TryRecvError};
 use std::time::Duration;
 
-use vr_core::place::{At, LocalPath};
-use vr_core::{DiskVersion, Document};
+use vr_core::place::At;
 
 use crate::app::{App, RootInfo};
 use crate::commands;
@@ -600,72 +599,6 @@ impl App {
             }
             _ => {}
         }
-    }
-
-    /// Writes the roots to the workspace file `path`. `seen`: the version of the file the
-    /// user agreed to replace (take it with `DiskVersion::of_local` when asking); `None`
-    /// creates the file and refuses an existing one. A file changed since `seen` is never
-    /// overwritten (vr-core's freshness-checked Save As does the write). `local`: the caller
-    /// made it for the place the path was given on (the active place), so a
-    /// server's path never gets here.
-    pub fn save_workspace(
-        &mut self,
-        local: &LocalPath,
-        seen: Option<&DiskVersion>,
-    ) -> Result<(), String> {
-        // LOCAL's folders (`App.workspace` never holds a server folder) to a file on this disk.
-        let path = local.as_path();
-        let shown = path.display();
-        if let Some(p) = self.workspace.non_utf8_root() {
-            return Err(self.tf(
-                "ws.not_written",
-                &[
-                    ("path", &shown),
-                    (
-                        "why",
-                        &WorkspaceError::NotUtf8(p.to_path_buf()).message(self.lang()),
-                    ),
-                ],
-            ));
-        }
-        let fresh;
-        let seen = match seen {
-            Some(v) => v,
-            None => {
-                // place: local (a LocalPath: the workspace file on this disk)
-                if path.symlink_metadata().is_ok() {
-                    return Err(format!("{shown} exists; another file is never replaced"));
-                }
-                // place: local (a LocalPath: the workspace file on this disk)
-                // An absent file is a version too: one created meanwhile is refused.
-                fresh = DiskVersion::of_local(local).map_err(|e| format!("{shown}: {e}"))?;
-                &fresh
-            }
-        };
-        // Roots are canonical; the file's folder is taken the same way, so roots inside it are
-        // written relative even when it is reached through a link.
-        let base = path
-            .parent()
-            .filter(|d| !d.as_os_str().is_empty())
-            // place: local (a LocalPath: the workspace file on this disk)
-            .and_then(|d| d.canonicalize().ok())
-            .zip(path.file_name())
-            .map_or_else(|| path.to_path_buf(), |(d, n)| d.join(n));
-        let mut doc = Document::untitled();
-        doc.buffer.insert_text(&self.workspace.to_toml(&base));
-        // place: local (a LocalPath: the workspace file on this disk)
-        doc.save_as_seen_local(local, seen)
-            .map_err(|e| format!("{shown}: {e}"))?;
-        // place: local (a LocalPath: the workspace file on this disk)
-        let file = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-        // place: local (a LocalPath: the workspace file on this disk)
-        // What was just written is the version the next save onto this file may replace.
-        // (A write landing between the save and this read would be taken as ours.)
-        let version = DiskVersion::of_local(local).ok();
-        self.workspace.set_file_with_version(file, version);
-        self.remember_workspace();
-        self.dirty = true;
-        Ok(())
     }
 
     /// Puts the current workspace in front of the recent list and writes the list. The file
