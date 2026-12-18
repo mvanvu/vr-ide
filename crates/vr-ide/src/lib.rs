@@ -96,6 +96,8 @@ mod place_audit_tests;
 #[cfg(test)]
 mod place_tests;
 #[cfg(test)]
+mod popup_cards_tests;
+#[cfg(test)]
 mod reload_tests;
 #[cfg(test)]
 mod remote_connect_tests;

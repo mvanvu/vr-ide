@@ -44,6 +44,7 @@ pub fn render_with(frame: &mut Frame, app: &mut App, theme: &Theme) {
 fn draw_frame(frame: &mut Frame, app: &mut App, theme: &Theme) {
     app.welcome_hits.clear();
     app.cards.clear();
+    app.popups.clear();
     draw_layers(frame, app, theme);
 }
 
@@ -58,13 +59,14 @@ fn draw_layers(frame: &mut Frame, app: &mut App, theme: &Theme) {
     if area.height >= 2 && crate::commands::terminal::full_screen(app) {
         ssh_view::render(frame, area, app, theme);
         // A tab's right-click menu on the full-screen tab bar (AC-TM6).
-        explorer_menu::render(frame.buffer_mut(), area, app, theme);
-        if app.palette.is_some() {
-            palette::render(frame, area, app, theme);
-        }
+        let menu = explorer_menu::render(frame.buffer_mut(), area, app, theme);
+        app.popups.extend(menu);
+        let palette = palette::render(frame, area, app, theme);
+        app.popups.extend(palette);
         let lang = app.lang();
         if let Some((p, _)) = &mut app.folder_picker {
             folder_picker::render(frame, area, p, theme, lang);
+            app.popups.extend(picker_rect(p));
         }
         app.syntax.frame_drawn();
         return;
@@ -123,20 +125,32 @@ fn draw_layers(frame: &mut Frame, app: &mut App, theme: &Theme) {
         frame.set_cursor_position(pos);
     }
     // Overlays last: they draw over the editor and set the cursor.
-    explorer_menu::render(frame.buffer_mut(), area, app, theme);
-    if app.palette.is_some() {
-        palette::render(frame, area, app, theme);
-    }
+    // Each records the cells it covers, so the window draws no card over them.
+    let menu = explorer_menu::render(frame.buffer_mut(), area, app, theme);
+    app.popups.extend(menu);
+    let palette = palette::render(frame, area, app, theme);
+    app.popups.extend(palette);
     let lang = app.lang();
     if let Some((p, _)) = &mut app.folder_picker {
         folder_picker::render(frame, area, p, theme, lang);
+        app.popups.extend(picker_rect(p));
     }
-    ssh_form::render(frame, area, app, theme);
+    let form = ssh_form::draw(frame, area, app, theme);
+    app.popups.extend(form);
     if let Some(d) = &mut app.dialog {
-        d.widget.render(frame, area, theme, lang);
+        let rect = d
+            .widget
+            .draw_at(frame, area, theme, lang, std::time::Instant::now());
+        app.popups.extend(rect);
     }
     // A query cut by its budget drew partial colours: one more frame (D162).
     app.syntax.frame_drawn();
+}
+
+/// The cells the folder picker drew this frame; none when the screen was too small for it.
+fn picker_rect(p: &crate::folder_picker::FolderPicker) -> Option<ratatui::layout::Rect> {
+    let popup = p.geometry.popup;
+    (!popup.is_empty()).then_some(popup)
 }
 
 #[cfg(test)]

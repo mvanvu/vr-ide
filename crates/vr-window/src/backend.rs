@@ -8,7 +8,7 @@ use std::io;
 
 use ratatui::backend::{Backend, ClearType, WindowSize};
 use ratatui::buffer::{Cell, CellDiffOption};
-use ratatui::layout::{Position, Size};
+use ratatui::layout::{Position, Rect, Size};
 use ratatui::style::Modifier;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
@@ -133,6 +133,8 @@ pub struct PixelBackend {
     damage_full: bool,
     cards: Vec<Card>,
     card_style: Option<CardStyle>,
+    /// Cells of popups drawn over the cards: no card part is painted on them.
+    popups: Vec<Rect>,
 }
 
 impl PixelBackend {
@@ -160,6 +162,7 @@ impl PixelBackend {
             damage_full: true,
             cards: Vec::new(),
             card_style: None,
+            popups: Vec::new(),
         };
         backend.relayout(width, height);
         backend
@@ -576,11 +579,61 @@ impl PixelBackend {
         self.repaint_grid();
     }
 
+    /// The cells of the popups drawn over the panels (palette, menus, dialogs): no card part is
+    /// painted on them. A change repaints the cells that were or are now under one.
+    pub fn set_popups(&mut self, popups: Vec<Rect>) {
+        if self.popups == popups {
+            return;
+        }
+        let old = std::mem::replace(&mut self.popups, popups);
+        if self.card_style.is_none() || self.cards.is_empty() {
+            return;
+        }
+        let grid = Rect::new(0, 0, self.layout.cols, self.layout.rows);
+        let mut leads = Vec::new();
+        for rect in old.iter().chain(&self.popups) {
+            let rect = rect.intersection(grid);
+            for row in rect.top()..rect.bottom() {
+                for col in rect.left()..rect.right() {
+                    leads.push(self.lead_cell(col, row));
+                }
+            }
+        }
+        leads.sort_unstable_by_key(|&(col, row)| (row, col));
+        leads.dedup();
+        for (col, row) in leads {
+            let cell = self.slot(col, row).cell.clone();
+            self.paint(col, row, &cell, None);
+            if self.overlay_cells.contains(&(col, row)) {
+                self.overlay_damaged = true;
+            }
+        }
+    }
+
+    /// The pixels of the popups' cells inside `clip`.
+    fn popup_pixels(&self, clip: PixelRect) -> Vec<PixelRect> {
+        let m = self.layout.cell;
+        self.popups
+            .iter()
+            .map(|r| {
+                PixelRect::new(
+                    self.layout.origin_x + u32::from(r.x) * m.width,
+                    self.layout.origin_y + u32::from(r.y) * m.height,
+                    u32::from(r.width) * m.width,
+                    u32::from(r.height) * m.height,
+                )
+                .intersect(&clip)
+            })
+            .filter(|r| !r.is_empty())
+            .collect()
+    }
+
     /// Paints the cards' corners, borders and the parts grown into gap cells, inside `clip`.
     fn decorate(&mut self, clip: PixelRect, cursor_cell_bg: Option<Rgb>) {
         let Some(style) = self.card_style else {
             return;
         };
+        let popups = self.popup_pixels(clip);
         for i in 0..self.cards.len() {
             let card = self.cards[i];
             let g = Geometry::new(&card, &self.layout);
@@ -596,6 +649,9 @@ impl PixelBackend {
             }
             for y in area.y..area.bottom() {
                 for x in area.x..area.right() {
+                    if popups.iter().any(|p| p.contains(x, y)) {
+                        continue;
+                    }
                     let Some(part) = g.classify(x, y) else {
                         continue;
                     };
