@@ -67,11 +67,11 @@ mod exec_tests;
 #[cfg(test)]
 mod explorer_git_tests;
 #[cfg(test)]
+mod explorer_icon_tests;
+#[cfg(test)]
 mod explorer_menu_tests;
 #[cfg(test)]
 mod explorer_tests;
-#[cfg(test)]
-mod explorer_icon_tests;
 #[cfg(test)]
 mod explorer_tree_tests;
 #[cfg(test)]
