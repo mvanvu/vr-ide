@@ -34,6 +34,8 @@ design_taste: "minimal, nvim-like density; no decoration that costs space; a col
 | lint changed crate | `cargo clippy -p <crate> --all-targets -- -D warnings` | verified (T1) |
 | format changed files | `rustfmt --edition 2024 <files>` | verified (T1: cargo fmt --all) |
 | guard | `cargo fmt --all --check && cargo clippy --workspace --all-targets -- -D warnings` | verified (T1) |
+| ci (fast) | `cargo fmt --all --check && cargo clippy --workspace --all-targets --locked -- -D warnings` | provisional (2026-12-18, COST-14) |
+| ci (tests) | `env -u COLORTERM $TEAM_BIN/run-heavy.sh cargo test --workspace --locked --no-fail-fast -- --skip remote_guard_` + the remote_guard job (`cargo test -p vr-ide --test remote_guard`) | provisional (2026-12-18, COST-14; CI runner has no COLORTERM) |
 | release build (heavy) | `$TEAM_BIN/run-heavy.sh cargo build --release -p vr-ide` | verified (T1) |
 | install | `cargo install --path crates/vr-ide` | provisional |
 | bench (startup/RSS) | `scripts/bench-startup.sh` (added by T1) | verified (T1) |

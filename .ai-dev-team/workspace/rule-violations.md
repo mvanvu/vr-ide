@@ -39,3 +39,4 @@
 - 01:30 DC7: COST-8 — fix-round notes appended with a heredoc (self-reported).
 - 04:56 FL-G4: COST-8 — sed -i on its notes file (self-reported).
 - 10:48 FX2: USER-20 fail — leader brief told the developer to run cargo test/clippy per task; rule allows one cargo check. Cause: brief misquoted USER-20.
+- 2026-12-18 14:34 TD-1 developer (opus) spawned 4 sub-agents to split the task by crate — BASE-18 (hub-and-spoke: only the leader starts agents). Effect: work spread over 4 contexts, hand-back before any compile; consolidation needs a fresh developer.

@@ -6425,3 +6425,52 @@ Not run: IME and SSH (dev tests at the gate). A late answer was produced reliabl
 | USER-20 | pass | one build, no test/clippy |
 | BASE-46 / BASE-50 / BASE-54 / BASE-17 | pass | all runs on 2e88c31b; no project-tree edits; output in qa-artifacts/FX2/qc, run dirs with the big files removed |
 QC_PASS FX2
+
+## FU3
+Verify mode, review by reading, no cargo (USER-20). Commit e7d0f5ab. Verdict: QC_PASS FU3.
+- Full-screen test: exercises draw_layers full-screen branch (ui/mod.rs 56-72); the popups.len()==1 assertions fail if menu/palette/picker stop extending app.popups there. Tab-menu main-window test covers the menu extend at ui/mod.rs 130.
+- Compile: TermTab::id is `pub fn id(&self) -> TermId` (commands/terminal.rs:250); fake_tab is pub(crate) in cfg(test) terminal_tests; open_terminal/close/full_screen/palette::open are pub.
+- cfg(test) gating: DialogWidget::render, render_at, FormDialog::render, ssh_form::render have only test callers (dialog_tests, ssh_dialogs_tests, ssh_form_tests, ui/dialog.rs tests); non-test paths use draw_at / FormDialog::draw / ssh_form::draw. tests/*.rs integration tests and other crates do not call them; no benches/examples exist. Instant import still used by non-test code.
+
+## FU5 - TC2 shell integration on bash 5.0 / 5.1 / 5.2
+Engine: real pty (python pty driving `docker run -it --entrypoint bash bash:<v> --init-file vr-ide.bash`), the script `crates/vr-term/src/shell/vr-ide.bash` at master de493e56 mounted read-only; HOME with a user `.bashrc` (PS1, PROMPT_COMMAND string + DEBUG trap; or PROMPT_COMMAND array). The vr-ide build was not needed (the script is the unit under test; the terminal-side parser is unchanged and already runtime-tested in TC2). Harness/raw output: qa-artifacts/FU5/ (drive.py, res_*.txt, out_*.raw). Versions seen: 5.0.18, 5.1.16, 5.2.37.
+Sequence per version (identical on all six runs): true, false, `(exit 3)`, `sh -c 'exit 7'`, echo, empty line, echo, ...
+Marks: `A B C D;0 | A B C D;1 | A B C D;3 (C after the line ran, via the HISTCMD path) | D;7 | D;0 | empty line: A B D (bare D, no C) | D;0 ...`
+| Check | 5.0 | 5.1 | 5.2 |
+|---|---|---|---|
+| A/B/C/D per command | pass | pass | pass |
+| exit codes 0,1,3,7 | pass | pass | pass |
+| user rc sourced (PS1 `UPS> `, `$RC_SOURCED`=yes) | pass | pass | pass |
+| no double marks (one A/B/D per prompt) with user PROMPT_COMMAND string + DEBUG trap, and with array | pass | pass | pass |
+| user PROMPT_COMMAND sees the command's `$?` (status=1/3/7) and still runs once per prompt | pass | pass | pass |
+| user DEBUG trap kept | pass | pass | pass |
+Notes (no defect): bash 5.0 has no PROMPT_COMMAND arrays natively; with an array assignment in the rc the integration runs all entries (pc1 and pc2), where plain 5.0 would use element 0 only. The user's DEBUG trap also fires for the wrapper's own init commands (17 lines at start, stderr), same as any DEBUG trap set in an rc. Harness flake: `docker run -it` from the pty sometimes left the container in "Created" (no output); rerun resolved it, not a product issue. Cleanup: my containers removed, bash:5.0/5.1/5.2 images (pulled by me) removed. No cargo test/clippy run (USER-20).
+QC_PASS FU5
+
+## FB-1 Verify
+Engine: cargo test (run-heavy, GATE-UX4 target) plus code reading of `git show 2de05cc9`. Log: qa-artifacts/FB-1/qc.log.
+
+Files read: commands/find.rs, commands/search.rs, ui/mod.rs, ui/layout.rs (place_find_box/grow_find_box), ui/find_bar.rs (field_rows), find_tests.rs (diff).
+
+- Run: `cargo test -p vr-ide --lib -- find_tests:: search` -> 114 passed, 0 failed, 3 ignored (the brief's command form without `--` is rejected by cargo; filters moved after `--`).
+- BASE-37: red.log shows `a_burst_after_ctrl_r_skips_the_replace_field_without_a_row` FAILED at find_tests.rs:864 before the fix; green in qc.log after.
+- Gate equals box layout: `place_find_box` gives 2 field rows iff editor column height >= 3, same as `replace_row_fits` (h >= 3). `column_rows` is written each normal frame right after the right panel is placed and before the bottom panel/box, so it is the height the box splits from and is refreshed after every resize/toggle.
+- First open before any frame: `None` -> fits (old behaviour).
+- File-scope open_bar, File Tab, project `show` and `next_field` all use the gate.
+- Residual (minor, not blocking): the full-screen terminal branch returns before the assignment, so `column_rows` keeps the last normal-frame value while full screen; the next normal frame refreshes it, only keys in the same batch as leaving full screen could see a stale value. The Project->File scope switch (find.rs ~462) and the mouse click on row 1 (find.rs ~900, guarded by `replace_mode` only) do not use the gate; the click lands on an undrawn row only if the box has one row, where a click row 1 falls outside the box area.
+
+## Rule check
+| Rule | Result | Evidence |
+|---|---|---|
+| EASE-4 | PASS | Burst Ctrl+R + keys + Tab stay in Find at a 1-row box (test green) |
+| D-UX4-34 | PASS | Gate at open_bar, show, Tab, next_field; no key reaches a part without cells |
+| BASE-37 | PASS | red.log FAILED before, qc.log ok after |
+| Normal replace (2+ rows) | PASS | existing replace tests in find_tests/search pass (114 ok); gate is true at h >= 3 |
+
+### FB-1 re-check (commit 62a81bc9, diff and logs only)
+- Full screen: `column_rows = Some(0)` is set only inside the `full_screen` early-return branch. Every normal frame reaches `app.find.column_rows = Some(layout.editor.height)` (ui/mod.rs, after the right panel is placed), so the first normal frame after leaving full screen in a tall window restores it; Replace cannot stay unreachable. During the leaving batch the gate is false (conservative: keys stay in Find, Tab does not reach Replace until the next frame).
+- Scope switch Project->File is gated by `replace_row_fits`.
+- Logs: red2.log both new tests FAILED before; green2.log 116 passed, 0 failed; clippy2.log shows no warnings or errors.
+- Both earlier minors are closed.
+
+QC_PASS
