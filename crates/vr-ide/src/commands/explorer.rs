@@ -3108,6 +3108,10 @@ fn created(app: &mut App, place: PlaceId, dir: &Path, path: &Path, folder: bool,
     expand_in(app, place, &dir);
     select_path(app, place, &path);
     if folder {
+        // The new folder keeps the cursor: the active file counts as revealed, so a panel shown
+        // just now does not move the cursor back to it on the next loop turn.
+        app.explorer.revealed = active_file(app).map(|(p, f)| At::new(p, f));
+        app.explorer.reveal_wait = None;
         if unmoved {
             app.focus = Focus::Explorer;
         }
@@ -4275,7 +4279,8 @@ const REVEAL_EXCLUDE: [&str; 2] = ["node_modules", "bower_components"];
 /// shown. The keys stay where they are. Runs every loop turn: it does nothing while the same
 /// file stays active, so a folder the user closes stays closed. A folder whose listing is late
 /// is waited for: once its answer is in, the reveal carries on (nothing is read meanwhile);
-/// closed by the user meanwhile, it stays closed.
+/// closed by the user meanwhile, it stays closed. On a place that is offline the reveal waits
+/// too, and carries on once the place is live again and its folders are read afresh.
 pub fn auto_reveal(app: &mut App) {
     if !app.settings.explorer_auto_reveal {
         return;
@@ -4284,19 +4289,21 @@ pub fn auto_reveal(app: &mut App) {
         app.explorer.revealed = None;
         return;
     }
-    let Some(path) = app.active_doc().and_then(|d| d.path.clone()) else {
+    let Some((place, path)) = active_file(app) else {
         return;
     };
-    let place = super::file::doc_place(app, app.active);
     let at = At::new(place, path.clone());
     if app.explorer.revealed.as_ref() == Some(&at) {
         let Some(dir) = app.explorer.reveal_wait.clone() else {
             return;
         };
-        let (open, waiting) = tree_of(app, place).map_or((false, false), |t| {
-            (t.expanded.contains(&dir), t.is_pending(&dir))
+        let (open, waiting, rooted) = tree_of(app, place).map_or((false, false, false), |t| {
+            let rooted = t.root_of(&dir).is_some_and(|r| !r.missing);
+            (t.expanded.contains(&dir), t.is_pending(&dir), rooted)
         });
-        if open && waiting {
+        // An offline place keeps the wait on a folder still under one of its roots, open or
+        // not yet read: whether it stays open is known once the place is live and read again.
+        if (open && waiting) || (rooted && !reveal_live(app, place)) {
             return;
         }
         app.explorer.reveal_wait = None;
@@ -4307,17 +4314,34 @@ pub fn auto_reveal(app: &mut App) {
         app.explorer.revealed = Some(at);
         app.explorer.reveal_wait = None;
     }
-    let live = place == app.explorer.place
-        || (app.explorer.section(place).is_some_and(|s| s.live) && app.places.fs(place).is_some());
-    if !live
-        || app
-            .explorer
-            .current()
-            .is_some_and(|r| r.place == place && !r.header && r.path == path)
+    if !reveal_live(app, place) {
+        // Nothing is read on an offline place: the reveal waits on the file's root, which the
+        // place reads afresh once it is live again.
+        let root = root_for(app, place, &path);
+        app.explorer.reveal_wait = (!root.as_os_str().is_empty()).then_some(root);
+        return;
+    }
+    if app
+        .explorer
+        .current()
+        .is_some_and(|r| r.place == place && !r.header && r.path == path)
     {
         return;
     }
     app.explorer.reveal_wait = reveal_quiet(app, place, &path);
+}
+
+/// The active tab's file with its place (`None`: a tab with no file).
+fn active_file(app: &App) -> Option<(PlaceId, PathBuf)> {
+    let path = app.active_doc().and_then(|d| d.path.clone())?;
+    Some((super::file::doc_place(app, app.active), path))
+}
+
+/// Whether the automatic reveal may read `place`'s tree: the window's own place, or a section
+/// whose place has a connection.
+fn reveal_live(app: &App, place: PlaceId) -> bool {
+    place == app.explorer.place
+        || (app.explorer.section(place).is_some_and(|s| s.live) && app.places.fs(place).is_some())
 }
 
 /// [`reveal_at`] without notices, for the automatic reveal: it stops at a folder that cannot
