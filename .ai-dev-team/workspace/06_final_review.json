@@ -1,0 +1,72 @@
+{
+ "runId": "wf_ba3c10df-ca5",
+ "results": [
+  {
+   "findings": [
+    {
+     "title": "ED1 indent guides and bracket box are drawn on the X7 diff tab, where the leading +/-/space column moves them off the code (REAL-12)",
+     "file": "crates/vr-ide/src/ui/editor_view.rs",
+     "line": 341,
+     "severity": "minor",
+     "scenario": "Open Changes (ctrl+shift+g) and open the diff of a modified file indented with 4 spaces. changes::show_diff (changes.rs ~770-790) adds a one-char prefix ('+', '-' or ' ') to every line of a read-only untitled doc. editor_view::render still runs the ED1 cursor decorations on that doc: word occurrences, matching_bracket at :340, current_block at :341 and the indent_cols guides at :422. On a context line, \" \" plus 4 spaces gives indent 5, so a guide lands at col 4, in the blank cell right before the code (it reads as \"    \u2502let\"). On '+' and '-' lines the indent is 0, so they get no guides. The active-block guide breaks at every added or removed line. The bracket box can pair a '{' on a removed line with a '}' on an added line. ED1 was built and reviewed against file tabs and X7 against plain diff text, so neither review saw them together. VS Code's diff editor draws guides at the code's own indent and never pairs brackets across the two sides.",
+     "fix": "In editor_view::render, turn off the indent guides (both the in-line guides and the blank-line run) and the matching-bracket box when the active view is the diff tab (`diff_kinds.is_some()`). Keeping only the word-occurrence highlight there is fine. An alternative is to compute indent and brackets on the text after the one-char prefix and per side, but switching them off is the smaller, safer change. Add a snapshot or unit test that renders a diff with an indented context line and checks that no `\u2502` is drawn in it."
+    },
+    {
+     "title": "CHANGES list does not follow the X3 selection-by-focus or X1 status-colour conventions of the explorer it replaces in the side column (EASE, REAL)",
+     "file": "crates/vr-ide/src/ui/changes_view.rs",
+     "line": 44,
+     "severity": "minor",
+     "scenario": "Open Changes, then move the keys to the editor. The CHANGES cursor row stays in `theme.selection`, the blue text-selection background (changes_view.rs:42-47). Toggle back to the Explorer in the same side column and move focus away: its cursor row turns the neutral grey `theme.list_idle` (X3, REQ-UX4 item 6). The same side column therefore shows two different 'list without focus' styles depending on which view is in it. The CHANGES file rows also draw the status letter dim and the name in the plain text colour, while the explorer tints the same files by status: modified uses `warning`, added/untracked `git_name_ok`, deleted/conflict `git_name_error` (X1). So a file is yellow in the tree and grey in the review list, and the user loses the colour cue exactly where they review the changes. X7 and X3/X1 were reviewed separately, so this mismatch never showed in a single review.",
+     "fix": "In changes_view::render, use `theme.list_idle` for the unfocused cursor row, like ui/explorer.rs:100-110. For `Line::File`, take the name colour from the same mapping as explorer::git_tint (make it pub(crate) and map the change's FileStatus to RowGit), skipping it on the focused cursor row as the explorer does. Keep the letter dim. Those tokens are already fitted on panel, selection and idle backgrounds (palette.rs git_name_ok/git_name_error, warning), so no new token is needed."
+    }
+   ]
+  },
+  {
+   "findings": []
+  },
+  {
+   "findings": [
+    {
+     "title": "In the window, panel card borders and gap fill are painted over popups (palette, dialogs, explorer menu, folder picker) that cross a panel edge",
+     "file": "crates/vr-window/src/backend.rs",
+     "line": 580,
+     "severity": "major",
+     "scenario": "Window frontend, explorer shown, window about 100-140 columns wide (explorer_width 25-35, palette width 72, centred, so it covers the explorer/editor gap column). Open the palette with f1, or right-click an explorer row so its menu reaches past the explorer edge. ui::render always sets app.cards = layout::cards(&layout) (ui/mod.rs:105), whatever overlays are open. PixelBackend::paint calls decorate() for every cell it paints, so the palette's own cells in the gap column get each card's Fill pixels (the nearest card cell's background), and 1 px Border lines are blended over them. Result: each palette or menu row has the character in that column wiped except its middle 4 px, and two faint vertical lines run through the popup. In a bottom-panel layout, a popup that crosses the editor/terminal gap row gets the same damage horizontally, plus window-background corner pixels where it covers a card corner. SP1's QC checked the panels only, with no overlay open.",
+     "fix": "Draw the cards under the overlays. Either (a) have ui::render send, with the cards, the rectangles of the overlays it drew (palette, dialog, explorer_menu, folder_picker, ssh_form, tab menu), and skip decorate() for pixels inside them, or (b) when any modal overlay is open, cut each card at the overlay's rectangle (no Fill, Border or Outside inside it). Add a vr-window or window_frontend test that paints a cell in a gap column marked as an overlay and asserts its pixels are left unchanged."
+    },
+    {
+     "title": "A diff that arrives late takes the focus and the active tab, so keys meant for the terminal or palette land on the diff tab (a plain k marks the file Keep)",
+     "file": "crates/vr-ide/src/changes.rs",
+     "line": 812,
+     "severity": "major",
+     "scenario": "Changes list shown (ctrl+shift+g). Click a file row: handle_mouse calls open(), and the diff is read on a thread (read_diff: git HEAD blob plus the file, a network round trip on an SSH place). Before the answer arrives, the user presses ctrl+` and starts typing in the terminal, or opens the palette with f1. poll_diff -> show_diff then always runs set_active(diff tab) and app.focus = Focus::Editor. From then on the terminal no longer gets the keys; with the palette open, the palette stays drawn but its keys go to the editor, so it looks stuck. The next plain 'k' typed goes to handle_diff_key -> keep(), which hides the file from the list and closes the diff without telling the user. A plain 'r' opens the Revert confirm.",
+     "fix": "In show_diff, move the focus (and the active tab) only when the request still owns it: remember at open() time whether the list or the diff tab had the keys, and in show_diff set Focus::Editor only if app.focus is still Focus::Changes (or Editor on the diff tab) and no palette or dialog is open. Otherwise fill the diff tab in the background. Add a test: open a diff, switch focus to the terminal, deliver the answer, and assert the focus stays Terminal and a typed 'k' does not keep the file."
+    },
+    {
+     "title": "Focus Next Part gives the keys to the hidden explorer while the Changes list fills the side column",
+     "file": "crates/vr-ide/src/commands/explorer.rs",
+     "line": 4544,
+     "severity": "minor",
+     "scenario": "Changes list shown (changes.shown = true, explorer.visible still true). With the editor focused, run 'Focus Next Part' from the palette. focus_cycle matches 'Focus::Editor if app.explorer.visible' and sets Focus::Explorer, but ui/mod.rs draws changes_view in that column. Arrow keys then move a cursor nobody can see, and Enter or Delete act on the hidden explorer row (Delete asks to trash an entry the user never saw selected). created() (new folder from the palette) sets Focus::Explorer the same way.",
+     "fix": "In focus_cycle, go to Focus::Changes when app.changes.shown, and to Focus::Explorer only when the explorer is the panel actually drawn. In created(), call show_and_focus (which hides the list) instead of setting Focus::Explorer directly."
+    },
+    {
+     "title": "An edit attempt in the diff tab names the internal tab id 'changes-diff'",
+     "file": "crates/vr-ide/src/app.rs",
+     "line": 1126,
+     "severity": "minor",
+     "scenario": "Diff tab active. Type any key other than k or r, paste, or press ctrl+r. editable_doc -> read_only_warning finds the view title Some(\"changes-diff\") and warns \"changes-diff: read-only (generated by vr-ide)\". The tab strip shows '\u00b1 <file>' for the same tab (ui/tabs.rs:97), so the notice names something the user never sees.",
+     "fix": "Build the generated-tab name in one helper shared by tabs.rs and read_only_warning (for DIFF_TITLE, '\u00b1 <file name>' from app.changes.diff), or give the diff tab its own notice, e.g. 'diff of <file>: read-only; k keep \u00b7 r revert'."
+    }
+   ]
+  },
+  {
+   "status": "confirmed",
+   "reason": "The failure is reachable. `open_diff` (changes.rs:599) reads the diff on a thread and sets `diff_rx`. Nothing clears or checks `diff_rx` or `diff_asked` when focus moves elsewhere. `poll_diff` (line 738) drops an answer only if a newer `open_diff` call superseded it (`answer.id != diff_asked`). Otherwise `show_diff` always runs `set_active(diff tab)` and `app.focus = Focus::Editor` (lines 801, 809, 812). It never checks that the user still has the list or the diff tab focused.\n\nOnce focus is Editor and the diff tab is active, `diff_active()` is true. In `route_key` (app.rs:1579), `handle_diff_key` is tried before the keymap, so a plain 'k' calls `keep()` and a plain 'r' calls `revert()`.\n\n- **Terminal case:** `set_active` also drops `editor_term`. Terminal keys are taken only when the terminal is focused, so they stop reaching it.\n- **Palette case:** `Focus::Palette` is overwritten with `Focus::Editor`. `route_key` sends keys to the palette only when `focus == Focus::Palette` (app.rs:1527), so the palette stays drawn but gets no keys.\n\nI did not run a test. The read-only code path is enough to confirm it. The window is the length of the git blob read plus the file read, which on an SSH place is a network round trip. The proposed fix is sound: have `show_diff` move focus and the active tab only if focus is still `Focus::Changes` or the diff tab, with no palette or dialog open."
+  },
+  {
+   "status": "confirmed",
+   "reason": "The defect is reachable. In crates/vr-ide/src/ui/mod.rs:105, `ui::render` sets `app.cards = layout::cards(&layout)` before the overlays are drawn. Nothing clears or trims the cards when a palette, dialog, explorer menu or folder picker is open. `window_frontend::set_cards` (window_frontend.rs:513-535) passes all the cards to the backend, and it names no overlay rectangles.\n\nIn `PixelBackend::paint` (backend.rs:564), `decorate(rect, ...)` runs for every cell, including a popup cell in a gap column. That cell is the explorer's last column or the panel separator. `decorate` walks each card's outer rectangle, which `Geometry::new` grows into the gap cell by (cell_width - 4)/2 px per side.\n- Pixels classified `Part::Fill` are overwritten with `card_cell_bg`, the nearest card cell's background. Those pixels are about 3 px on each side of the gap cell, and they overwrite the popup glyph and background there.\n- Pixels classified `Part::Border` are blended with the border colour at 15% alpha. This draws the two faint vertical lines through the popup, and the same holds horizontally for a bottom panel's gap row.\n- At corners, `Part::Outside` pixels are set to the window colour.\n\nThe backend's `overlay_cells` and `covered` fields concern the cursor, IME preedit and wide glyphs. They give no protection against popups. I found no clipping and no overlay-aware path in `decorate`, `set_cards` or `repaint_grid`. The existing card tests (vr-window/src/backend/tests.rs:1102 onward) and window_frontend_tests.rs:646 cover panels only, with no overlay open.\n\nI did not run a test. The code reading is enough to show the failure: a popup that crosses a gap cell gets its pixels overwritten."
+  }
+ ]
+}

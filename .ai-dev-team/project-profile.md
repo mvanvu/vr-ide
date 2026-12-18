@@ -55,3 +55,4 @@ Toolchain: rustup stable (1.100.0 on 2026-11-24); `PATH` needs `$HOME/.cargo/bin
 ## Environment issues
 - Per-user inotify instance limit is 128 on this machine; the user's other programs hold ~40. More than 2 parallel 32-thread vr-ide test processes can exhaust it and show "cannot watch .git (Too many open files)" (EMFILE, not an fd leak — LT-GITMISC measurement). Load runs: at most 2 parallel test processes.
 - vr-remote e2e tests (e2e_drop, e2e_install, e2e_sshd) need the built helper under the git-ignored dist/server/; a worktree has no dist/, so a merge check in a worktree first links it: `ln -s <repo>/dist <worktree>/dist` (or build with scripts/build-server.sh).
+- 2026-12-18: ssh_e2e needs the git-ignored dist/server helper built at the current workspace version; after a version bump run scripts/build-server.sh in the tree under test before cargo test --workspace (a stale helper fails with 'reports protocol N').
