@@ -2386,10 +2386,14 @@ fn kill_9_case(test: &str, connected: bool) {
     });
     assert!(drawn, "vr-ide draws: {:#?}", screen(&term));
     term.write(b"\x05").unwrap();
+    // The entry's explorer row (`▸ ○ srv-kill` at the left edge), never the welcome page's
+    // host line, which shows the same name before the explorer is drawn and then moves.
     let mut at = None;
     let found = common::wait_for(Duration::from_secs(30), || {
         at = screen(&term).iter().enumerate().find_map(|(y, l)| {
-            l.find("srv-kill")
+            l.starts_with(['▸', '▾'])
+                .then(|| l.find("srv-kill"))
+                .flatten()
                 .map(|b| (l[..b].chars().count() as u16, y as u16))
         });
         at.is_some()
