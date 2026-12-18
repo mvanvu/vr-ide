@@ -851,11 +851,13 @@ impl DialogWidget {
     }
 
     /// Draws the dialog centred in `area`.
+    #[cfg(test)]
     pub fn render(&mut self, frame: &mut Frame, area: Rect, theme: &Theme, lang: Lang) {
         self.render_at(frame, area, theme, lang, Instant::now());
     }
 
     /// [`DialogWidget::render`] at `now`: a guarded button is dim while its guard runs.
+    #[cfg(test)]
     pub fn render_at(
         &mut self,
         frame: &mut Frame,
@@ -1499,6 +1501,7 @@ impl FormDialog {
     }
 
     /// Draws the form centred in `area` (inner width `min(width − 4, 60)`).
+    #[cfg(test)]
     pub fn render(&mut self, frame: &mut Frame, area: Rect, theme: &Theme) {
         self.draw(frame, area, theme);
     }
