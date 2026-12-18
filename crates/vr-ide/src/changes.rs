@@ -608,9 +608,12 @@ fn target(app: &mut App) -> Option<Change> {
     found
 }
 
-/// The list is drawn in the side column: shown, and no full-screen terminal has the window.
+/// The list is drawn in the side column: shown, the window gives the column cells, and no
+/// full-screen terminal has the window.
 fn list_drawn(app: &App) -> bool {
-    app.changes.shown && !crate::commands::terminal::full_screen(app)
+    app.changes.shown
+        && app.part_drawn(Focus::Changes)
+        && !crate::commands::terminal::full_screen(app)
 }
 
 /// The diff tab is drawn in the editor area (no editor-strip terminal over it) and the editor
@@ -619,8 +622,11 @@ pub fn diff_active(app: &App) -> bool {
     app.focus == Focus::Editor && diff_drawn(app)
 }
 
+/// The diff tab is the active view of an editor area that has cells, with no editor-strip
+/// terminal over it.
 fn diff_drawn(app: &App) -> bool {
     crate::commands::terminal::shown_editor(app).is_none()
+        && app.part_drawn(Focus::Editor)
         && app
             .views
             .get(app.active)

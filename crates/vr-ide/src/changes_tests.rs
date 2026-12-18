@@ -1810,3 +1810,151 @@ fn diff_tab_that_gets_the_keys_unasked_names_its_file_first() {
         rows(&app)
     );
 }
+
+/// Records the layout a frame of a `w` x `h` window lays out with the side column shown,
+/// without drawing it: the key router reads only the recorded layout.
+fn lay_out(app: &mut App, w: u16, h: u16) {
+    use crate::ui::layout;
+    let area = ratatui::layout::Rect::new(0, 0, w, h);
+    app.layout = layout::compute(area, 0, layout::Side::Explorer);
+}
+
+#[test]
+fn keys_of_a_list_with_no_cells_go_to_the_editor_and_come_back_with_the_room() {
+    let f = three_edited();
+    let mut app = review_app(&f);
+    app.open_path(&f.dir.join("a.txt")).unwrap();
+    select(&mut app, "b.txt");
+    // Two rows give the side column no cells; nor do 24 columns.
+    for (w, h) in [(80, 2), (24, 12)] {
+        app.focus = Focus::Changes;
+        crate::git_tests::draw(&mut app, w, h);
+        let before = rows(&app);
+        press(&mut app, KeyCode::Char('k'));
+        press(&mut app, KeyCode::Char('r'));
+        settle(&mut app);
+        assert_eq!(app.changes.kept_count(), 0, "{w}x{h}");
+        assert_eq!(rows(&app), before, "{w}x{h}");
+        assert!(app.dialog.is_none(), "{w}x{h}: no Revert confirm");
+        assert_eq!(
+            app.focus,
+            Focus::Editor,
+            "{w}x{h}: the drawn editor took the keys"
+        );
+        let text = app.active_doc().unwrap().buffer.text().to_string();
+        assert!(text.starts_with("kr"), "{w}x{h}: {text:?}");
+        // The list keeps the user's choice until the window gives it room again.
+        app.tick(std::time::Instant::now());
+        assert_eq!(app.focus, Focus::Editor, "{w}x{h}");
+    }
+    crate::git_tests::draw(&mut app, 80, 24);
+    app.tick(std::time::Instant::now());
+    assert_eq!(app.focus, Focus::Changes, "the list gets its keys back");
+    assert_eq!(selected_label(&app).as_deref(), Some("b.txt"));
+    press(&mut app, KeyCode::Char('k'));
+    settle(&mut app);
+    assert_eq!(app.changes.kept_count(), 1);
+}
+
+#[test]
+fn keep_and_revert_reach_no_diff_tab_in_a_window_with_no_cells() {
+    let f = three_edited();
+    let mut app = review_app(&f);
+    open_diff_of(&mut app, "a.txt");
+    // No rows, then no columns: nothing is drawn, every key is dropped.
+    for (w, h) in [(80, 0), (0, 24)] {
+        lay_out(&mut app, w, h);
+        assert!(!changes::diff_active(&app), "{w}x{h}");
+        stray_keys_keep_and_revert_nothing(&mut app);
+        app.run_command("changes.keep", CmdArgs::None);
+        app.run_command("changes.revert", CmdArgs::None);
+        settle(&mut app);
+        assert_eq!(app.changes.kept_count(), 0, "{w}x{h}");
+        assert!(app.dialog.is_none(), "{w}x{h}");
+        assert_eq!(app.focus, Focus::Editor, "{w}x{h}: the keys stay put");
+        assert_eq!(app.unseen_focus, None, "{w}x{h}");
+    }
+    // Room again: the diff tab came under the keys with no key of the user's, so the first
+    // `k` names its file and the second keeps it.
+    crate::git_tests::draw(&mut app, 80, 24);
+    app.tick(std::time::Instant::now());
+    assert!(changes::diff_active(&app));
+    let infos = texts(&app, NoticeLevel::Info).len();
+    press(&mut app, KeyCode::Char('k'));
+    settle(&mut app);
+    assert_eq!(app.changes.kept_count(), 0);
+    let named = texts(&app, NoticeLevel::Info);
+    assert_eq!(named.len(), infos + 1, "{named:?}");
+    assert!(named.last().unwrap().contains("a.txt"), "{named:?}");
+    press(&mut app, KeyCode::Char('k'));
+    settle(&mut app);
+    assert_eq!(app.changes.kept_count(), 1);
+}
+
+#[test]
+fn diff_keys_go_to_the_panel_that_took_the_editor_area_and_come_back() {
+    let f = three_edited();
+    let mut app = review_app(&f);
+    open_diff_of(&mut app, "a.txt");
+    app.terminal.tabs.push(crate::terminal_tests::fake_tab(
+        "sh",
+        vr_term::TermStatus::Running,
+    ));
+    app.terminal.visible = true;
+    // Seven rows: the panel takes every row of the editor area.
+    crate::git_tests::draw(&mut app, 80, 7);
+    assert_eq!(app.layout.editor.height, 0, "{:?}", app.layout);
+    assert!(!changes::diff_active(&app));
+    press(&mut app, KeyCode::Char('k'));
+    settle(&mut app);
+    assert_eq!(app.changes.kept_count(), 0);
+    assert_eq!(app.focus, Focus::Terminal, "the drawn panel took the keys");
+    assert_eq!(app.unseen_focus, Some((Focus::Editor, Focus::Terminal)));
+    // A taller window gives the editor rows: the diff tab gets the keys back, its file named
+    // by the first `k`.
+    crate::git_tests::draw(&mut app, 80, 40);
+    app.tick(std::time::Instant::now());
+    assert_eq!(app.focus, Focus::Editor);
+    assert!(changes::diff_active(&app));
+    press(&mut app, KeyCode::Char('k'));
+    settle(&mut app);
+    assert_eq!(app.changes.kept_count(), 0);
+    press(&mut app, KeyCode::Char('k'));
+    settle(&mut app);
+    assert_eq!(app.changes.kept_count(), 1);
+}
+
+#[test]
+fn a_part_shown_by_a_key_takes_the_next_key_before_the_next_frame() {
+    let f = three_edited();
+    let mut app = review_app(&f);
+    app.run_command("changes.review", CmdArgs::None);
+    app.explorer.visible = false;
+    app.focus = Focus::Editor;
+    crate::git_tests::draw(&mut app, 80, 24);
+    assert_eq!(app.layout.explorer.width, 0);
+    // Both keys of one batch: the explorer shown by the first is drawn for the second.
+    app.run_command("explorer.toggle_focus", CmdArgs::None);
+    assert_eq!(app.focus, Focus::Explorer);
+    press(&mut app, KeyCode::Down);
+    assert_eq!(app.focus, Focus::Explorer);
+    assert_eq!(app.unseen_focus, None);
+}
+
+#[test]
+fn a_moved_focus_forgets_the_part_that_had_no_cells() {
+    let f = three_edited();
+    let mut app = review_app(&f);
+    app.focus = Focus::Changes;
+    crate::git_tests::draw(&mut app, 80, 2);
+    press(&mut app, KeyCode::Down);
+    assert_eq!(app.unseen_focus, Some((Focus::Changes, Focus::Editor)));
+    // The user puts the keys elsewhere: the list does not take them back with the room.
+    app.focus = Focus::Explorer;
+    app.tick(std::time::Instant::now());
+    crate::git_tests::draw(&mut app, 80, 24);
+    app.focus = Focus::Editor;
+    app.tick(std::time::Instant::now());
+    assert_eq!(app.focus, Focus::Editor);
+    assert_eq!(app.unseen_focus, None);
+}
