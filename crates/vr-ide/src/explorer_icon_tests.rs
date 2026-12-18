@@ -8,7 +8,6 @@ use std::path::PathBuf;
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use ratatui::buffer::{Buffer, CellDiffOption};
-use ratatui::style::Color;
 use vr_config::ExplorerIcons;
 
 use crate::app::{App, Focus};
@@ -87,9 +86,7 @@ fn the_selected_row_is_accent_with_the_focus_and_grey_without() {
     let grey = t.backend().buffer()[(x, y)].bg;
     assert_eq!(grey, th.list_idle.bg.unwrap());
     assert_ne!(grey, th.list_selected.bg.unwrap());
-    let Color::Rgb(r, g, b) = grey else {
-        panic!("true colour expected: {grey:?}")
-    };
+    let (r, g, b) = crate::theme::to_rgb(grey).unwrap_or_else(|| panic!("no RGB for {grey:?}"));
     assert!(r.abs_diff(g) <= 4 && g.abs_diff(b) <= 8, "grey: {grey:?}");
 }
 
