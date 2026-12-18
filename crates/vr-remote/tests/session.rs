@@ -1239,6 +1239,8 @@ mod session {
     fn version_mismatch_wording_does_not_blame_the_protocol_number() {
         let text = ConnectError::Proto { server: PROTO }.to_string();
         assert!(text.contains("version"), "{text}");
+        assert!(text.contains("helper version"), "{text}");
+        assert!(!text.contains("reports protocol"), "{text}");
     }
 
     #[test]

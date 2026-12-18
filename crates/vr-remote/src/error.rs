@@ -130,8 +130,8 @@ pub enum ConnectError {
     /// `Welcome.proto` or `Welcome.server` is not exactly this build's (SEC-R7); `server` is
     /// the protocol number the helper named.
     #[error(
-        "the remote helper is not the version this vr-ide expects (it reports protocol {server}): \
-         reinstall the helper that matches this build"
+        "the remote helper is not the version this vr-ide expects (it announced protocol {server}; the protocol number or the helper version \
+         differs): rebuild or reinstall the helper that matches this build"
     )]
     Proto { server: u16 },
     #[error("timed out while {}", step_text(.0))]
