@@ -153,6 +153,30 @@ fn picker_rect(p: &crate::folder_picker::FolderPicker) -> Option<ratatui::layout
     (!popup.is_empty()).then_some(popup)
 }
 
+/// The explorer is a panel a step darker than the editor (the sidebar surface of the theme): its
+/// cells that took the editor's background take the panel's; selected and tinted rows keep theirs.
+/// Its last column is the gap to the editor part: blanked here (the explorer draws its edge there)
+/// and left the window's background.
+fn explorer_surface(buf: &mut ratatui::buffer::Buffer, area: ratatui::layout::Rect, theme: &Theme) {
+    let (Some(editor), panel) = (theme.text.bg, theme.panel_bg) else {
+        return;
+    };
+    let gap = (area.width > 1).then(|| area.x + area.width - 1);
+    for y in area.y..area.y + area.height {
+        if let Some(x) = gap {
+            let cell = &mut buf[(x, y)];
+            cell.reset();
+            cell.set_style(theme.text);
+        }
+        for x in area.x..area.x + area.width - u16::from(gap.is_some()) {
+            let cell = &mut buf[(x, y)];
+            if cell.bg == editor {
+                cell.bg = panel;
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::{Duration, Instant};
@@ -805,30 +829,6 @@ mod tests {
             }
             eprintln!("render_large_file_fast {label}: median frame (worst position) {worst:?}");
             assert!(worst < Duration::from_millis(5), "{label}: {worst:?}");
-        }
-    }
-}
-
-/// The explorer is a panel a step darker than the editor (the sidebar surface of the theme): its
-/// cells that took the editor's background take the panel's; selected and tinted rows keep theirs.
-/// Its last column is the gap to the editor part: blanked here (the explorer draws its edge there)
-/// and left the window's background.
-fn explorer_surface(buf: &mut ratatui::buffer::Buffer, area: ratatui::layout::Rect, theme: &Theme) {
-    let (Some(editor), panel) = (theme.text.bg, theme.panel_bg) else {
-        return;
-    };
-    let gap = (area.width > 1).then(|| area.x + area.width - 1);
-    for y in area.y..area.y + area.height {
-        if let Some(x) = gap {
-            let cell = &mut buf[(x, y)];
-            cell.reset();
-            cell.set_style(theme.text);
-        }
-        for x in area.x..area.x + area.width - u16::from(gap.is_some()) {
-            let cell = &mut buf[(x, y)];
-            if cell.bg == editor {
-                cell.bg = panel;
-            }
         }
     }
 }

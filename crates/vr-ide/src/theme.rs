@@ -587,15 +587,13 @@ mod tests {
             4.5,
         ));
         v.push(("bracket_match/box", bg(t.bracket_match), editor, 3.0));
-        for surface in [editor] {
-            v.push(("indent_guide", fg(t.indent_guide), surface, 3.0));
-            v.push((
-                "indent_guide_active",
-                fg(t.indent_guide_active),
-                surface,
-                4.5,
-            ));
-        }
+        v.push(("indent_guide", fg(t.indent_guide), editor, 3.0));
+        v.push((
+            "indent_guide_active",
+            fg(t.indent_guide_active),
+            editor,
+            4.5,
+        ));
         v.push(("gutter_current", fg(t.gutter_current), editor, 3.0));
         // Gutter marks are thin bars: non-text contrast (3:1), like the line numbers.
         for (name, s) in [
@@ -1001,14 +999,13 @@ mod tests {
     fn mode_badges_use_the_accent_or_neutral_tones_only() {
         for depth in BOTH {
             let t = Theme::with_depth(depth);
-            for (name, s) in [("term", t.mode_term)] {
-                let bg = s.bg.unwrap();
-                assert!(
-                    spread(bg) <= 20 || blue_dominant(bg),
-                    "{depth:?} {name} badge {bg:?} {:?}",
-                    rgb(bg)
-                );
-            }
+            let (name, s) = ("term", t.mode_term);
+            let bg = s.bg.unwrap();
+            assert!(
+                spread(bg) <= 20 || blue_dominant(bg),
+                "{depth:?} {name} badge {bg:?} {:?}",
+                rgb(bg)
+            );
         }
     }
 }

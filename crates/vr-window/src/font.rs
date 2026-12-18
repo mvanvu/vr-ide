@@ -436,10 +436,11 @@ impl FontSet {
         let family = self.family.clone();
         let (images, _) = self.shape(cluster, &family, style);
         let box_width = self.metrics.width as i32 * i32::from(cells.clamp(1, 2));
-        if crate::icons::is_icon(cluster) {
-            if let Some(icon) = self.icon(cluster, box_width) {
-                return icon.into();
-            }
+        if let Some(icon) = crate::icons::is_icon(cluster)
+            .then(|| self.icon(cluster, box_width))
+            .flatten()
+        {
+            return icon.into();
         }
         if !has_strays(&images, box_width) {
             let images = self.reach_cell_edges(cluster, images);
