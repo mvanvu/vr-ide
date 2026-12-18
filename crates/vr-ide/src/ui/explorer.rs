@@ -205,9 +205,7 @@ pub fn render(buf: &mut Buffer, area: Rect, app: &mut App, theme: &Theme) {
                 let cell = &mut buf[(area.x + x as u16, y)];
                 cell.set_char(symbol).set_style(base.fg(tone));
                 if glyphs {
-                    cell.set_diff_option(CellDiffOption::ForcedWidth(
-                        ICON_CELLS,
-                    ));
+                    cell.set_diff_option(CellDiffOption::ForcedWidth(ICON_CELLS));
                 }
             }
         }
