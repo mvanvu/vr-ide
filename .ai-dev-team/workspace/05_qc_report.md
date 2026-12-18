@@ -6404,3 +6404,24 @@ Driver: qa-artifacts/FR-1/qc/win.sh (xdotool + ImageMagick); shots in qa-artifac
 | REAL (cards keep look outside popups) | pass | shots show rounded cards around every popup |
 | BASE-50 / BASE-54 | pass | no project-tree edits; all output under qa-artifacts/FR-1/qc |
 | BASE-46 | pass | all runs on 462c4b01 |
+
+## FX2 R3 (commit 2e88c31b, debug window binary built via run-heavy.sh cargo build -p vr-ide) — QC_PASS
+Engine: real window under Xvfb 1200x760 + xdotool + ImageMagick (qa-artifacts/FX2/qc/lib.sh, t1..t8.sh, shots/). Throwaway repo per run; a.txt and b.txt are 300k-line files rewritten in full so their diff answers arrive about 3-8 s late; c.txt is small (fast). The test keymap (HOME config) binds ctrl+shift+y to the palette, ctrl+shift+j to Focus Next Part and ctrl+shift+k to Changes: Keep, because F1 does not reach the window under Xvfb (same as FR-1). No cargo test or clippy run (USER-20); one build only.
+| # | Case | Result | Evidence |
+|---|---|---|---|
+| 1 | Ask diff of a (Enter), Down to b before the answer, `k` | pass | t1-2: b gone, a and c listed (k acted on b); t1-3: a's diff arrived later in a tab, nothing else kept, list keeps the keys |
+| 2 | Diff tab of c active, ask a from the list, click back into the diff tab, wait for the answer | pass | t2-5: first `k` -> notice "The diff now shows a.txt; press the key again to act on it", a.txt and c.txt still listed, list grey; t2-6: second `k` kept a.txt (list b, c, accent). Palette route (t3-7/8): first "Changes: Keep" shows the same notice, keeps nothing; second keeps a.txt |
+| 3 | Normal flow | pass | t4-2: c diff asked and waited, `k` at once kept c (list a, b); typing in editor (t4-3) and in terminal (t4-4, "echo term-ok" ran) unaffected |
+| 4 | Accent/grey and Focus Next Part | pass | t5-1..5: Editor (list grey) -> Changes (list accent) -> Terminal (TERM status, list grey) -> Editor -> Changes |
+| 5 | New folder while the list is shown | pass, one observation | t6-4/5: explorer takes the column back with the accent, the new folder row is selected. Observation: when the explorer was never shown in the session (t5-9, t7-2/3) the folder is created and listed but the cursor stays on the open file; the same happens with no Changes list at all (t8-2/3), so it is not caused by FX2 |
+| 6 | Palette "Changes: Keep" from a plain file tab, list hidden | pass | t3-4: "No changed file selected", nothing kept (a, b, c still changed) |
+Not run: IME and SSH (dev tests at the gate). A late answer was produced reliably for cases 1 and 2.
+### Rule check FX2 R3
+| Rule | Result | Evidence |
+|---|---|---|
+| EASE-4 (stray key cannot Keep/Revert after focus change or content swap) | pass | cases 1, 2, 6 |
+| D-UX4-16 | pass (see observation) | case 5 |
+| D-UX4-32 | not a defect | list cursor moved to the next file after keep/refresh (t1-2) |
+| USER-20 | pass | one build, no test/clippy |
+| BASE-46 / BASE-50 / BASE-54 / BASE-17 | pass | all runs on 2e88c31b; no project-tree edits; output in qa-artifacts/FX2/qc, run dirs with the big files removed |
+QC_PASS FX2
