@@ -180,6 +180,11 @@ fn read_everything(r: &Repo) -> Vec<String> {
         blame(r.file_blame(a, "one\ntwo\nthree\n")),
         blame(r.file_blame(Path::new("new.txt"), "staged\n")),
         format!("{:?}", r.line_changes(Path::new("b.txt"), "b\r\n")),
+        format!("{:?}", r.status()),
+        format!("{:?}", r.status_in(&[std::path::PathBuf::from("a.txt")])),
+        format!("{:?}", r.head_blob(a)),
+        format!("{:?}", r.head_blob(Path::new("new.txt"))),
+        format!("{:?}", r.has_filter(a)),
     ]
 }
 

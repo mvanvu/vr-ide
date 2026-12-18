@@ -66,6 +66,11 @@ pub struct Settings {
     pub insert_spaces: bool,
     pub show_hidden: bool,
     pub show_ignored: bool,
+    /// A chain of folders that each hold only the next one is one explorer row `a/b/c`, like
+    /// VS Code's `explorer.compactFolders`.
+    pub explorer_compact_folders: bool,
+    /// The explorer reveals and selects the active file, like VS Code's `explorer.autoReveal`.
+    pub explorer_auto_reveal: bool,
     pub max_highlight_bytes: u64,
     pub scrollback: usize,
     /// Height of the terminal panel in percent of the screen, 10..=90 (M5).
@@ -82,7 +87,7 @@ pub struct Settings {
     /// The most recently installed vr-ide runs: the start, IDE: Reload and a notice follow a
     /// newer package or source install (D-WS2-25).
     pub prefer_newest_install: bool,
-    /// Font family of the window frontend; empty = the system monospace font. One line, at most
+    /// Font family of the window frontend; empty = the built-in JetBrains Mono. One line, at most
     /// 100 characters.
     pub font_family: String,
     /// Font size in points, 6..=72.
@@ -94,6 +99,24 @@ pub struct Settings {
     pub language: UiLanguage,
     /// SSH workspaces: the helper's folder on the server and the helper download.
     pub remote: RemoteSettings,
+    /// The agent terminal tab.
+    pub agent: AgentSettings,
+}
+
+/// The `[agent]` table: the command the agent terminal tab runs.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct AgentSettings {
+    /// Run through the user's shell in the workspace folder; its first word names the tab.
+    pub command: String,
+}
+
+impl Default for AgentSettings {
+    fn default() -> Self {
+        AgentSettings {
+            command: "claude".to_string(),
+        }
+    }
 }
 
 /// The `[remote]` table (02_plan-remote.md, R28). Missing keys take their defaults.
@@ -196,7 +219,7 @@ impl Settings {
                         }
                         // The [remote] table is applied key by key: a bad or unknown sub-key
                         // warns and only that key keeps its default.
-                        if key == "remote" {
+                        if key == "remote" || key == "agent" {
                             match value {
                                 toml::Value::Table(sub) => {
                                     apply_table(&mut merged, &key, sub, path, &mut warnings)
@@ -505,6 +528,11 @@ fn parse(table: toml::Table) -> Result<Settings, String> {
     if !(1.0..=2.0).contains(&s.line_height) {
         return Err("line_height must be between 1.0 and 2.0".into());
     }
+    let command = s.agent.command.trim();
+    if command.is_empty() || command.chars().count() > 200 || command.chars().any(char::is_control)
+    {
+        return Err("agent.command must be one line of 1 to 200 characters".into());
+    }
     if !valid_install_dir(&s.remote.install_dir) {
         return Err(INSTALL_DIR_RULE.into());
     }
@@ -521,6 +549,23 @@ mod tests {
         assert_eq!(names[0], "tab_width");
         assert!(names.contains(&"terminal_pass_nul".to_string()));
         assert!(!names.contains(&"remote".to_string()));
+    }
+
+    #[test]
+    fn explorer_compact_folders_and_auto_reveal_default_on_like_vs_code() {
+        let s = Settings::default();
+        assert!(s.explorer_compact_folders);
+        assert!(s.explorer_auto_reveal);
+        let names = Settings::names();
+        assert!(names.contains(&"explorer_compact_folders".to_string()));
+        assert!(names.contains(&"explorer_auto_reveal".to_string()));
+        let off = s.with_value("explorer_auto_reveal", "false").unwrap();
+        assert!(!off.explorer_auto_reveal);
+        assert!(
+            !s.with_value("explorer_compact_folders", "false")
+                .unwrap()
+                .explorer_compact_folders
+        );
     }
 
     #[test]
@@ -876,5 +921,80 @@ mod remote_keys_tests {
         let (s, w) = load("remote = 3\n");
         assert_eq!(s.remote, RemoteSettings::default());
         assert_eq!(w.len(), 1, "{w:?}");
+    }
+}
+
+#[cfg(test)]
+mod agent_tests {
+    use super::*;
+
+    fn load(text: &str) -> (Settings, Vec<ConfigWarning>) {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("settings.toml");
+        std::fs::write(&p, text).unwrap();
+        Settings::load(Some(&p))
+    }
+
+    #[test]
+    fn agent_command_defaults_to_claude() {
+        assert_eq!(Settings::default().agent.command, "claude");
+        assert_eq!(AgentSettings::default().command, "claude");
+        assert!(!Settings::names().iter().any(|n| n.starts_with("agent")));
+    }
+
+    #[test]
+    fn agent_command_is_read_from_the_user_table() {
+        let (s, w) = load("[agent]\ncommand = \"claude --resume\"\n");
+        assert_eq!(s.agent.command, "claude --resume");
+        assert!(w.is_empty(), "{w:?}");
+    }
+
+    #[test]
+    fn agent_command_refuses_empty_and_multi_line_values() {
+        for bad in ["", "   ", "a\nb"] {
+            let text = format!("[agent]\ncommand = {}\n", toml::Value::from(bad));
+            let (s, w) = load(&text);
+            assert_eq!(s.agent.command, "claude", "{bad:?}");
+            assert!(
+                matches!(&w[..], [ConfigWarning::InvalidValue { key, .. }] if key == "agent.command"),
+                "{w:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn agent_unknown_key_warns() {
+        let (s, w) = load("[agent]\ncmd = \"x\"\n");
+        assert_eq!(s.agent, AgentSettings::default());
+        assert!(
+            matches!(&w[..], [ConfigWarning::UnknownSetting { key, .. }] if key == "agent.cmd"),
+            "{w:?}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod agent_limit_tests {
+    use super::*;
+
+    fn load(command: &str) -> (Settings, Vec<ConfigWarning>) {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("settings.toml");
+        std::fs::write(&p, format!("[agent]\ncommand = \"{command}\"\n")).unwrap();
+        Settings::load(Some(&p))
+    }
+
+    #[test]
+    fn agent_command_of_200_characters_is_accepted_and_201_refused() {
+        let ok = "a".repeat(200);
+        let (s, w) = load(&ok);
+        assert_eq!(s.agent.command, ok);
+        assert!(w.is_empty(), "{w:?}");
+        let (s, w) = load(&"a".repeat(201));
+        assert_eq!(s.agent.command, "claude");
+        assert!(
+            matches!(&w[..], [ConfigWarning::InvalidValue { key, .. }] if key == "agent.command"),
+            "{w:?}"
+        );
     }
 }

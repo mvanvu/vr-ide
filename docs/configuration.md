@@ -11,8 +11,11 @@ All files are optional. A bad entry shows a notice; the rest still applies. Savi
 Common settings:
 
 - `language`: `"en"` or `"vi"` (`/lang en`, `/lang vi`).
+- `explorer_compact_folders`: show a chain of single folders as one row, like `src/main/java` (on).
+- `explorer_auto_reveal`: open and select the active file in the explorer when you switch files (on).
 - `scrollback`, `terminal_height_percent`, `terminal_position`, `terminal_width_percent`: the terminal panel.
 - `terminal_pass_nul`: send `ctrl+space` to terminal programs (off).
+- `[agent]` `command`: what `ctrl+shift+a` runs in the terminal, with arguments if you like (`claude`).
 - `git_inline_blame`: blame on the cursor line (off).
 - `prefer_newest_install`: run the most recently installed vr-ide (on).
 - `max_highlight_bytes`: largest file that gets colours (10 MiB).
@@ -36,18 +39,18 @@ Used by the window only.
 
 | Setting | Default | Meaning |
 |---|---|---|
-| `font_family` | `""` | Font family name. Empty is the system monospace font |
+| `font_family` | `""` | Font family name. Empty is the built-in JetBrains Mono. A name you set is used instead; letters it lacks come from other installed fonts |
 | `font_size` | `11.0` | Points, 6 to 72 |
 | `line_height` | `1.2` | Multiple of the font size, 1.0 to 2.0 |
 
 ```toml
 # ~/.config/vr-ide/settings.toml
-font_family = "JetBrains Mono"
+font_family = "Fira Code"
 font_size = 12.0
 line_height = 1.3
 ```
 
-A missing font gives a warning and the system font. An out-of-range value is reported and the default stays.
+A font that is not installed gives a warning and the built-in font is used. An out-of-range value is reported and the default stays.
 
 ## Syntax highlighting
 

@@ -9,6 +9,12 @@ insert_spaces = true
 show_hidden = true
 # Explorer shows paths matched by .gitignore, dimmed, like VS Code (toggle: explorer.toggle_ignored).
 show_ignored = true
+# Explorer shows a chain of folders that each hold only the next one as one row (src/main/java),
+# like VS Code. Commands on that row act on its last folder.
+explorer_compact_folders = true
+# Explorer opens the folders of the active file and selects it when you switch files, like VS Code.
+# Files under node_modules, bower_components or a gitignored folder are left alone.
+explorer_auto_reveal = true
 # Syntax highlighting is switched off for files larger than this (10 MiB).
 max_highlight_bytes = 10485760
 # Terminal scrollback lines (M5).
@@ -39,8 +45,8 @@ git_inline_blame = false
 # itself.
 prefer_newest_install = true
 
-# Font of the window frontend (ignored by the terminal one). An empty family is the system
-# monospace font; a family that is not installed falls back to it with a warning. Size is in
+# Font of the window frontend (ignored by the terminal one). An empty family is the built-in JetBrains
+# Mono; a family that is not installed falls back to it with a warning. Size is in
 # points (6..=72), line_height a multiple of the font size (1.0..=2.0). An invalid value is
 # reported and its default stays.
 font_family = ""
@@ -61,3 +67,9 @@ language = "en"
 [remote]
 install_dir = "~/.vr-ide-server"
 helper_download = true
+
+# The agent terminal tab (ctrl+shift+a, "Agent: Open Agent Terminal" in the palette).
+#   command  what the tab runs, typed into your shell in the workspace folder, so arguments work
+#            ("claude --resume"); the first word names the tab. One line, up to 200 characters.
+[agent]
+command = "claude"

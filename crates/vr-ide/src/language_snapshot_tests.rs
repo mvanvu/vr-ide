@@ -140,11 +140,25 @@ fn shoot(name: &str, content: &str, languages: Option<&str>) -> Shot {
                 Capture::Other => theme.text.fg.unwrap_or(drawn.fg),
                 c => theme.syntax(c).fg.unwrap(),
             };
-            assert_eq!(
-                drawn.fg, want,
-                "{name} line {y} col {}: {class:?}",
-                cell.col
-            );
+            // An indent guide replaces a blank cell of the leading whitespace and carries its own colour.
+            let guide = drawn.symbol() == "│" && cell.symbol.trim().is_empty();
+            if guide {
+                let fg = Some(drawn.fg);
+                assert!(
+                    fg == theme.indent_guide.fg || fg == theme.indent_guide_active.fg,
+                    "{name} line {y} col {}: guide colour",
+                    cell.col
+                );
+            } else if Some(drawn.bg) == theme.bracket_match.bg {
+                // The bracket under the cursor (and its partner) is drawn as a reversed cell.
+                assert_eq!(Some(drawn.fg), theme.bracket_match.fg);
+            } else {
+                assert_eq!(
+                    drawn.fg, want,
+                    "{name} line {y} col {}: {class:?}",
+                    cell.col
+                );
+            }
             t[cell.col] = cell
                 .symbol
                 .chars()

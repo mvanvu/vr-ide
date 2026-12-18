@@ -1,6 +1,8 @@
 //! Rendering. `render` draws the whole frame from `App` and records the layout it used.
 
+pub mod changes_view;
 pub mod dialog;
+pub mod editor_marks;
 pub mod editor_view;
 pub mod explorer;
 pub mod explorer_menu;
@@ -40,6 +42,7 @@ pub fn render_with(frame: &mut Frame, app: &mut App, theme: &Theme) {
 /// room for the editor) leaves none.
 fn draw_frame(frame: &mut Frame, app: &mut App, theme: &Theme) {
     app.welcome_hits.clear();
+    app.cards.clear();
     draw_layers(frame, app, theme);
 }
 
@@ -66,7 +69,9 @@ fn draw_layers(frame: &mut Frame, app: &mut App, theme: &Theme) {
         return;
     }
     let notice_rows = status_bar::notice_rows(app, area.width);
-    let side = if app.explorer.visible {
+    let side = if app.changes.shown {
+        layout::Side::Explorer
+    } else if app.explorer.visible {
         crate::commands::explorer::ensure_loaded(app);
         layout::Side::Explorer
     } else {
@@ -96,8 +101,15 @@ fn draw_layers(frame: &mut Frame, app: &mut App, theme: &Theme) {
     );
     layout::grow_find_box(&mut layout, list_rows);
     app.layout = layout;
-    explorer::render(frame.buffer_mut(), layout.explorer, app, theme);
-    let strip_field = tabs::render(frame.buffer_mut(), layout.tabs, app, theme);
+    app.cards = layout::cards(&layout);
+    if app.changes.shown {
+        changes_view::render(frame.buffer_mut(), layout.explorer, app, theme);
+    } else {
+        explorer::render(frame.buffer_mut(), layout.explorer, app, theme);
+    }
+    explorer_surface(frame.buffer_mut(), layout.explorer, theme);
+    // The tab bar belongs to the editor part: with a panel on the right it ends at the gap.
+    let strip_field = tabs::render(frame.buffer_mut(), layout.tabs_strip(), app, theme);
     find_bar::render(frame, layout.find_bar, app, theme);
     editor_view::render(frame, layout.editor, app, theme);
     terminal_view::render(frame, layout.terminal, app, theme);
@@ -140,6 +152,7 @@ mod tests {
     use super::*;
     use crate::app_tests::{app_with_file, test_app};
 
+    mod editor_marks_tests;
     mod i18n_view_tests;
     mod palette_detail;
     mod preview;
@@ -247,10 +260,8 @@ mod tests {
         }
         // second.rs: modified; third.md: active, changed on disk while modified.
         app.set_active(1);
-        crate::app_tests::ctrl_i(&mut app);
         key(&mut app, KeyCode::Char('x'), KeyModifiers::NONE);
         app.set_active(2);
-        crate::app_tests::ctrl_i(&mut app);
         key(&mut app, KeyCode::Char('y'), KeyModifiers::NONE);
         app.docs[2].disk_state = vr_core::DiskState::ChangedOnDisk;
         app.notices.clear();
@@ -434,7 +445,6 @@ mod tests {
         key(&mut app, KeyCode::Char('x'), KeyModifiers::NONE);
         std::fs::write(d.path().join("second.rs"), "fn a() {}\n").unwrap();
         app.open_path(std::path::Path::new("second.rs")).unwrap();
-        crate::app_tests::ctrl_i(&mut app);
         key(&mut app, KeyCode::Char('y'), KeyModifiers::NONE);
         app.run_command("app.quit", crate::commands::CmdArgs::None);
         snap("render_confirm_dialog", &mut app);
@@ -467,8 +477,6 @@ mod tests {
         assert!(app.palette.is_none());
         // Dialog buttons answer clicks; clicks elsewhere do nothing while it is open.
         std::fs::write(d.path().join("b.txt"), "b\n").unwrap();
-        // Closed from outside: back in read mode (D145).
-        crate::app_tests::ctrl_i(&mut app);
         key(&mut app, KeyCode::Char('y'), KeyModifiers::NONE);
         app.run_command("app.quit", crate::commands::CmdArgs::None);
         draw(&mut app, 40, 12);
@@ -626,7 +634,6 @@ mod tests {
         std::fs::write(dir.path().join("l1.txt"), b"caf\xe9\n").unwrap();
         let (mut app, _) = test_app(dir.path());
         app.open_path(&deep.join("handler.rs")).unwrap();
-        crate::app_tests::ctrl_i(&mut app);
         key(&mut app, KeyCode::Char('x'), KeyModifiers::NONE);
         app.docs[0].disk_state = vr_core::DiskState::ChangedOnDisk;
         for w in [40u16, 30, 80] {
@@ -783,6 +790,30 @@ mod tests {
             }
             eprintln!("render_large_file_fast {label}: median frame (worst position) {worst:?}");
             assert!(worst < Duration::from_millis(5), "{label}: {worst:?}");
+        }
+    }
+}
+
+/// The explorer is a panel a step darker than the editor (the sidebar surface of the theme): its
+/// cells that took the editor's background take the panel's; selected and tinted rows keep theirs.
+/// Its last column is the gap to the editor part: blanked here (the explorer draws its edge there)
+/// and left the window's background.
+fn explorer_surface(buf: &mut ratatui::buffer::Buffer, area: ratatui::layout::Rect, theme: &Theme) {
+    let (Some(editor), panel) = (theme.text.bg, theme.panel_bg) else {
+        return;
+    };
+    let gap = (area.width > 1).then(|| area.x + area.width - 1);
+    for y in area.y..area.y + area.height {
+        if let Some(x) = gap {
+            let cell = &mut buf[(x, y)];
+            cell.reset();
+            cell.set_style(theme.text);
+        }
+        for x in area.x..area.x + area.width - u16::from(gap.is_some()) {
+            let cell = &mut buf[(x, y)];
+            if cell.bg == editor {
+                cell.bg = panel;
+            }
         }
     }
 }

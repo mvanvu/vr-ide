@@ -1,7 +1,6 @@
-//! Run 7 T8 (AC-14, AC-15, D22, D29, D30, D44): ctrl+shift+f / ctrl+shift+r search and replace in the
-//! active workspace folder, ctrl+n / ctrl+w by focus, read mode's space space (go to file) and
-//! ctrl+i (edit mode). Keys are sent as the native window delivers them (vr-window's
-//! translation: ctrl+shift+f is `Char('S')` + ctrl + shift, ctrl+i is `Char('i')` + ctrl).
+//! Run 7 T8 (AC-14, AC-15, D22, D29, D44): ctrl+shift+f / ctrl+shift+r search and replace in the
+//! active workspace folder, ctrl+n / ctrl+w by focus. Keys are sent as the native window delivers them (vr-window's
+//! translation: ctrl+shift+f is `Char('S')` + ctrl + shift).
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -24,10 +23,6 @@ fn ctrl_shift(c: char) -> KeyEvent {
 
 fn ctrl(c: char) -> KeyEvent {
     KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL)
-}
-
-fn plain(code: KeyCode) -> KeyEvent {
-    KeyEvent::new(code, KeyModifiers::NONE)
 }
 
 /// Folders `a` and `b` (with `a/src/x.txt`, `b/y.txt`, `b/docs/z.txt`) under one temp dir.
@@ -315,71 +310,4 @@ fn ctrl_w_closes_the_active_file_tab_outside_the_terminal() {
         app.handle_key(ctrl('w'));
         assert!(app.docs.is_empty(), "{focus:?}");
     }
-}
-
-// ---- read mode: space space, ctrl+i ---------------------------------------------------------
-
-#[test]
-fn space_space_opens_go_to_file_and_not_the_palette() {
-    let (_d, roots) = two_roots();
-    let mut app = roots_app(&roots);
-    app.open_path(&roots[0].join("src/x.txt")).unwrap();
-    app.ran.clear();
-    app.handle_key(plain(KeyCode::Char(' ')));
-    app.handle_key(plain(KeyCode::Char(' ')));
-    assert_eq!(app.ran, ["file.goto"]);
-    assert_eq!(app.focus, Focus::Palette);
-}
-
-#[test]
-fn ctrl_i_edits_and_space_i_no_longer_does() {
-    let (_d, roots) = two_roots();
-    let mut app = roots_app(&roots);
-    app.open_path(&roots[0].join("src/x.txt")).unwrap();
-    app.handle_key(plain(KeyCode::Char(' ')));
-    app.handle_key(plain(KeyCode::Char('i')));
-    assert!(!app.edit_mode(), "space i");
-    assert_eq!(
-        notices(&app),
-        [crate::app::SPACE_HINT],
-        "space + a key only shows the hint"
-    );
-    assert!(!crate::app::SPACE_HINT.contains("space i"));
-    assert!(crate::app::SPACE_HINT.contains("space space: go to file"));
-    app.notices.clear();
-    app.handle_key(ctrl('i'));
-    assert!(app.edit_mode(), "ctrl+i");
-    // In edit mode ctrl+i types nothing.
-    app.handle_key(ctrl('i'));
-    assert!(app.edit_mode());
-    assert_eq!(
-        app.active_doc().unwrap().buffer.text().to_string(),
-        "needle\n"
-    );
-}
-
-#[test]
-fn a_legacy_tab_is_not_ctrl_i() {
-    let (_d, roots) = two_roots();
-    let mut app = roots_app(&roots);
-    app.keyboard_enhanced = false;
-    app.open_path(&roots[0].join("src/x.txt")).unwrap();
-    app.ran.clear();
-    app.handle_key(plain(KeyCode::Tab));
-    assert!(!app.edit_mode());
-    assert_eq!(app.ran, ["focus.cycle"]);
-}
-
-#[test]
-fn the_read_mode_hint_names_ctrl_i_or_the_palette_in_a_legacy_terminal() {
-    let (_d, roots) = two_roots();
-    let mut app = roots_app(&roots);
-    app.open_path(&roots[0].join("src/x.txt")).unwrap();
-    app.handle_key(plain(KeyCode::Char('x')));
-    assert_eq!(notices(&app), ["Read mode: ctrl+i to edit"]);
-    // A terminal without the kitty protocol sends ctrl+i as Tab: the hint names the palette.
-    app.notices.clear();
-    app.keyboard_enhanced = false;
-    app.handle_key(plain(KeyCode::Char('x')));
-    assert_eq!(notices(&app), ["Read mode: f1 → Enter Edit Mode to edit"]);
 }

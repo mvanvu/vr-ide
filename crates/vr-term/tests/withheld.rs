@@ -47,6 +47,7 @@ fn withheld_variables_do_not_reach_the_child() {
         SpawnExtras {
             env_remove: vec!["HOME".into()],
             hosts_programs: false,
+            shell_integration: None,
         },
         Arc::new(|| {}),
     )

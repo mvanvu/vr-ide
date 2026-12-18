@@ -27,6 +27,7 @@ struct FakeOps {
     titles: Vec<String>,
     cursors: Vec<(Drawn, bool)>,
     ime: Vec<Option<(u16, u16)>>,
+    pointers: Vec<vr_window::app::Pointer>,
 }
 
 impl WindowOps for FakeOps {
@@ -40,6 +41,10 @@ impl WindowOps for FakeOps {
 
     fn set_ime_cell(&mut self, cell: Option<(u16, u16)>) {
         self.ime.push(cell);
+    }
+
+    fn set_pointer(&mut self, pointer: vr_window::app::Pointer) {
+        self.pointers.push(pointer);
     }
 }
 
@@ -103,11 +108,7 @@ fn the_window_gets_only_changed_values_and_no_terminal_key_notice() {
     let mut w = WindowApp::new(&mut app);
     assert!(!step(&mut w, &mut t, &mut ops));
     assert_eq!(ops.titles.len(), 1);
-    assert_eq!(
-        ops.cursors,
-        [(Drawn::Bar, true)],
-        "edit mode types into text"
-    );
+    assert_eq!(ops.cursors, [(Drawn::Bar, true)], "typing goes into text");
     let cursor = t.backend().cursor_position();
     assert_eq!(ops.ime, [Some((cursor.x, cursor.y))]);
 
@@ -225,8 +226,8 @@ fn font_settings_feed_the_font_set_and_a_missing_family_warns() {
     let warning = apply_fonts(t.backend_mut(), &settings).expect("a warning");
     assert_eq!(
         warning,
-        "settings: font_family \"No Such Font Family 42\" is not installed; using the system \
-         monospace font at 14 pt"
+        "settings: font_family \"No Such Font Family 42\" is not installed; using the built-in \
+         font at 14 pt"
     );
     assert_eq!(t.backend().fonts().family(), default_family);
     assert_eq!(
@@ -521,8 +522,8 @@ fn the_start_font_notice_names_the_setting_and_the_size_used() {
     let err = err.expect("a missing family");
     assert_eq!(
         font_notice(&err, set.config()),
-        "settings: font_family \"No Such Font Family 42\" is not installed; using the system \
-         monospace font at 16 pt"
+        "settings: font_family \"No Such Font Family 42\" is not installed; using the built-in \
+         font at 16 pt"
     );
     let invalid = vr_window::FontError::InvalidSize(0.0);
     assert!(
@@ -536,8 +537,9 @@ fn the_start_font_notice_names_the_setting_and_the_size_used() {
 /// the mouse events the window makes of a press, a motion with the button held and the release
 /// (`vr_window::input::MouseInput`, its `motion_reports_only_cell_changes_and_drag_while_a_button_is_held`)
 /// go through the window handler's step, its wake pass and its frames, while a shell program
-/// streams output. The selection survives the output and the release copies what was shown.
-/// A focus loss mid-drag (the release goes to another window) lets the grid follow again.
+/// streams output. The selection follows its text through the output and the release copies it
+/// to the clipboard and the primary selection. A focus loss mid-drag (the release goes to
+/// another window) ends the drag.
 #[test]
 fn a_window_drag_selects_and_copies_while_a_shell_streams() {
     use crate::terminal_tests::{ctrl_backtick, emit, fifo_program, tab};
@@ -579,7 +581,6 @@ fn a_window_drag_selects_and_copies_while_a_shell_streams() {
         vec![ev(MouseEventKind::Down(left), x, y)],
         now(),
     );
-    let held = tab(w.app_mut()).grid.clone();
     output(&mut w, &mut t, &mut ops);
     w.step(
         &mut t,
@@ -587,25 +588,29 @@ fn a_window_drag_selects_and_copies_while_a_shell_streams() {
         vec![ev(MouseEventKind::Drag(left), x + 2, y + 1)],
         now(),
     );
+    assert!(tab(w.app_mut()).grid.selection.is_some());
+    let dragged = tab(w.app_mut()).selection_text();
+    assert!(dragged.is_some());
     output(&mut w, &mut t, &mut ops);
-    assert!(w.app_mut().terminal.selection.is_some());
+    assert_eq!(
+        tab(w.app_mut()).selection_text(),
+        dragged,
+        "the selection keeps its text while output scrolls it"
+    );
     w.step(
         &mut t,
         &mut ops,
         vec![ev(MouseEventKind::Up(left), x + 2, y + 1)],
         now(),
     );
-    let want = crate::commands::terminal::selected_text(
-        &held,
-        crate::commands::terminal::Selection {
-            anchor: (0, 0),
-            head: (1, 2),
-        },
-    );
+    let want = tab(w.app_mut())
+        .selection_text()
+        .expect("a selection after the release");
     assert!(want.contains('\n'), "{want:?}");
     assert_eq!(clip.contents().as_deref(), Some(want.as_str()));
+    assert_eq!(clip.primary().as_deref(), Some(want.as_str()));
 
-    // The window loses the focus mid-drag: the release never comes, the grid is not held.
+    // The window loses the focus mid-drag: the release never comes, the drag ends.
     w.step(
         &mut t,
         &mut ops,
@@ -618,12 +623,51 @@ fn a_window_drag_selects_and_copies_while_a_shell_streams() {
         vec![ev(MouseEventKind::Drag(left), x + 3, y)],
         now(),
     );
-    let held = tab(w.app_mut()).grid.clone();
+    assert!(w.app_mut().terminal.selecting());
     w.step(&mut t, &mut ops, vec![Event::FocusLost], now());
     output(&mut w, &mut t, &mut ops);
     assert!(
-        tab(w.app_mut()).grid != held,
-        "no longer held after the focus loss"
+        !w.app_mut().terminal.selecting(),
+        "no drag left after the focus loss"
     );
     crate::commands::terminal::shutdown(w.app_mut());
+}
+
+/// SP1: the window draws the panels as cards: the top-left corner of the editor part is cut by
+/// the corner radius (the window's colour), the pixel inside it is the card's own.
+#[test]
+fn the_window_draws_the_panels_as_rounded_cards() {
+    let (_d, _p, mut app, _) = crate::app_tests::app_with_file("a\n");
+    let mut t = window_terminal();
+    let mut ops = FakeOps::default();
+    let mut w = WindowApp::new(&mut app);
+    assert!(!step(&mut w, &mut t, &mut ops));
+    drop(w);
+    assert!(!app.cards.is_empty());
+    let first = app.cards[0].rect;
+    let grid = t.backend().layout();
+    let r = grid.cell_rect(first.x, first.y, 1);
+    let window = palette().background;
+    assert_eq!(
+        t.backend().canvas().pixel(r.x, r.y),
+        window,
+        "corner cut away"
+    );
+    let inside = t.backend().canvas().pixel(r.x + 20, r.y + 10);
+    assert_ne!(inside, window, "the card's own colour inside");
+}
+
+/// SP1: the pointer shape goes to the window once, then only when it changes.
+#[test]
+fn the_window_gets_a_pointer_shape_only_when_it_changes() {
+    let (_d, _p, mut app, _) = crate::app_tests::app_with_file("a\n");
+    let mut t = window_terminal();
+    let mut ops = FakeOps::default();
+    let mut w = WindowApp::new(&mut app);
+    step(&mut w, &mut t, &mut ops);
+    let first = ops.pointers.len();
+    assert!(first <= 1, "{:?}", ops.pointers);
+    step(&mut w, &mut t, &mut ops);
+    step(&mut w, &mut t, &mut ops);
+    assert_eq!(ops.pointers.len(), first, "nothing new without a change");
 }

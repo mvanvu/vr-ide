@@ -369,12 +369,79 @@ pub fn write_entries(entries: &[Entry], dir: &Path, name_budget: usize) -> Vec<P
     written
 }
 
+/// Keeps `bytes` (the content of `path` before it is replaced or removed) in `dir` under the
+/// same naming as [`write_entries`] and returns the file written, synced to disk. An error when
+/// no complete copy exists: the caller must then leave `path` alone.
+pub fn write_bytes_copy(
+    path: &Path,
+    root: Option<&str>,
+    place: Option<&str>,
+    bytes: &[u8],
+    dir: &Path,
+) -> std::io::Result<PathBuf> {
+    use std::io::Write;
+    create_private_dir(dir)?;
+    let e = Entry {
+        path: Some(path.to_path_buf()),
+        text: Rope::new(),
+        root: root.map(str::to_string),
+        place: place.map(str::to_string),
+    };
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let stamp = utc_stamp(secs);
+    let mut last = std::io::Error::other("no free recovery file name");
+    for base in [entry_name(&e, NAME_BUDGET), "untitled".to_string()] {
+        for n in 0..100 {
+            let name = if n == 0 {
+                format!("{stamp}-{base}")
+            } else {
+                format!("{stamp}-{n}-{base}")
+            };
+            let target = dir.join(name);
+            match create_private_file(&target) {
+                Ok(mut f) => {
+                    // The copy's name must survive a power loss too: its folder is synced.
+                    let synced = f
+                        .write_all(bytes)
+                        .and_then(|()| f.sync_all())
+                        .and_then(|()| sync_dir(dir));
+                    return match synced {
+                        Ok(()) => Ok(target),
+                        Err(err) => {
+                            // A partial copy is no copy.
+                            let _ = std::fs::remove_file(&target);
+                            Err(err)
+                        }
+                    };
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) => {
+                    last = err;
+                    break;
+                }
+            }
+        }
+    }
+    Err(last)
+}
+
 fn write_rope(f: &mut std::fs::File, text: &Rope) -> std::io::Result<()> {
     use std::io::Write;
     for chunk in text.chunks() {
         f.write_all(chunk.as_bytes())?;
     }
     f.sync_all()
+}
+
+/// Flushes `dir`'s entries to disk. A file system that cannot sync a folder (`EINVAL`) has
+/// nothing more to flush.
+fn sync_dir(dir: &Path) -> std::io::Result<()> {
+    match std::fs::File::open(dir).and_then(|d| d.sync_all()) {
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => Ok(()),
+        r => r,
+    }
 }
 
 pub(crate) fn create_private_dir(dir: &Path) -> std::io::Result<()> {
@@ -499,6 +566,29 @@ pub(crate) mod tests {
         let again = write_recovery(&rs, &dir);
         assert_eq!(again.len(), 1);
         assert_ne!(again[0], written[0]);
+    }
+
+    #[test]
+    fn bytes_copy_keeps_exact_bytes_under_a_new_private_name() {
+        use std::os::unix::fs::PermissionsExt;
+        let state = tempfile::tempdir().unwrap();
+        let dir = state.path().join("recovery");
+        let p = Path::new("/w/src/a.bin");
+        let bytes = b"\x00\xffmine\r\n";
+        let one = write_bytes_copy(p, Some("w"), Some("ssh-h-01"), bytes, &dir).unwrap();
+        let two = write_bytes_copy(p, Some("w"), Some("ssh-h-01"), bytes, &dir).unwrap();
+        assert_ne!(one, two);
+        assert_eq!(std::fs::read(&one).unwrap(), bytes);
+        let name = one.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(name.ends_with("ssh-h-01@w+w_src_a.bin"), "{name}");
+        assert_eq!(
+            std::fs::metadata(&one).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        // A folder that cannot be made: an error, nothing claimed written.
+        let blocked = state.path().join("file");
+        std::fs::write(&blocked, "x").unwrap();
+        assert!(write_bytes_copy(p, None, None, bytes, &blocked.join("sub")).is_err());
     }
 
     fn modified(path: Option<PathBuf>, text: &str) -> Document {

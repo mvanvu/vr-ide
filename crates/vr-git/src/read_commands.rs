@@ -43,9 +43,22 @@ pub const READ_COMMANDS: &[(&str, &[&str])] = &[
     ("ls-tree", &["-z", "--name-only", "HEAD", "--"]),
     // `--contents` must be followed by `-` (stdin); see `check_args`.
     ("blame", &["--porcelain", "--contents", "-", "--"]),
-    ("check-attr", &["-z", "text", "crlf", "eol", "--"]),
+    ("check-attr", &["-z", "text", "crlf", "eol", "filter", "--"]),
     // Only reads: `--get` is required, so two plain words can never set a key.
     ("config", &["--get", "--type=bool", "core.autocrlf"]),
+    // `Repo::status_in`; `--porcelain=v2`, `-z` and `--ignore-submodules=dirty` are required
+    // (see `check_args`); the folders it reads follow `--`.
+    (
+        "status",
+        &[
+            "--porcelain=v2",
+            "-z",
+            "--untracked-files=all",
+            "--ignored=matching",
+            "--ignore-submodules=dirty",
+            "--",
+        ],
+    ),
 ];
 
 /// Words refused wherever they appear before `--` (by prefix), whatever the table says: they
@@ -142,6 +155,14 @@ pub fn check_args(args: &[&[u8]]) -> Result<(), GitRefused> {
     if name == "config" && !seen.contains(&"--get") {
         return refused(0, "config without --get");
     }
+    // Machine output only, and never a `status` run inside a submodule with its own config.
+    if name == "status"
+        && !["--porcelain=v2", "-z", "--ignore-submodules=dirty"]
+            .iter()
+            .all(|w| seen.contains(w))
+    {
+        return refused(0, "status without its machine-output and submodule words");
+    }
     Ok(())
 }
 
@@ -206,8 +227,20 @@ mod tests {
             &["blame", "--porcelain", "--contents", "-", "--", "a.txt"],
             &["ls-tree", "-z", "--name-only", "HEAD", "--", "-odd name"],
             &["check-attr", "-z", "text", "crlf", "eol", "--", "x/y"],
+            &["check-attr", "-z", "filter", "--", "x/y"],
+            &["ls-tree", "-z", "HEAD", "--", "a"],
             &["config", "--get", "core.autocrlf"],
             &["config", "--type=bool", "--get", "core.autocrlf"],
+            &[
+                "status",
+                "--porcelain=v2",
+                "-z",
+                "--untracked-files=all",
+                "--ignored=matching",
+                "--ignore-submodules=dirty",
+                "--",
+                "home dir/work",
+            ],
         ] {
             assert_eq!(check(words), Ok(()), "{words:?}");
         }
@@ -256,6 +289,54 @@ mod tests {
         refused_at(&["config", "core.autocrlf"], 0);
         refused_at(&["config", "--get", "core.fsmonitor"], 2);
         refused_at(&["config", "--get", "core.autocrlf", "true"], 3);
+    }
+
+    #[test]
+    fn status_keeps_machine_output_and_never_enters_a_dirty_submodule() {
+        refused_at(&["status", "-z", "--ignore-submodules=dirty"], 0);
+        refused_at(
+            &["status", "--porcelain=v2", "--ignore-submodules=dirty"],
+            0,
+        );
+        refused_at(&["status", "--porcelain=v2", "-z"], 0);
+        refused_at(
+            &["status", "--porcelain=v2", "-z", "--ignore-submodules=none"],
+            3,
+        );
+        refused_at(
+            &[
+                "status",
+                "--porcelain=v2",
+                "-z",
+                "--ignore-submodules=dirty",
+                "--",
+                "../outside",
+            ],
+            5,
+        );
+        refused_at(
+            &["status", "--porcelain", "-z", "--ignore-submodules=dirty"],
+            1,
+        );
+        refused_at(
+            &[
+                "status",
+                "--porcelain=v2",
+                "-z",
+                "--ignore-submodules=dirty",
+                "--ignored=traditional",
+            ],
+            4,
+        );
+        assert_eq!(
+            check(&[
+                "status",
+                "--porcelain=v2",
+                "-z",
+                "--ignore-submodules=dirty"
+            ]),
+            Ok(())
+        );
     }
 
     #[test]

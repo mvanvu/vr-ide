@@ -38,6 +38,8 @@ pub enum Focus {
     Search,
     /// The integrated terminal panel (M5): every key but the `[terminal]` ones goes to it (D8).
     Terminal,
+    /// The changed-file list (`crate::changes`): its own keys, then the global ones.
+    Changes,
 }
 
 impl Focus {
@@ -49,7 +51,7 @@ impl Focus {
             Focus::Editor | Focus::FindBar => Context::Editor,
             Focus::Explorer => Context::Explorer,
             Focus::Palette => Context::Palette,
-            Focus::Search => Context::Global,
+            Focus::Search | Focus::Changes => Context::Global,
             Focus::Terminal => Context::Terminal,
         }
     }
@@ -101,18 +103,24 @@ pub const RECENT_MAX: usize = 8;
 /// of the keymap); see decisions.md.
 pub const DISMISS_KEY: KeyCode = KeyCode::Esc;
 
-/// Shown for `space` + a key that is not a read-mode sequence. The English text of the catalog
-/// entry `app.space_hint` (`i18n_tests` checks they agree); tests compare against it.
-#[cfg(test)]
-pub const SPACE_HINT: &str = "space space: go to file";
-
 /// Lines one wheel notch scrolls.
 pub const WHEEL_LINES: usize = 3;
 
 /// What a feature that needs a project folder says while the workspace has none (AC-3): the
 /// English text of the catalog entry `app.no_folder` (`i18n_tests` checks they agree).
 #[cfg(test)]
-pub const NO_FOLDER: &str = "add a workspace folder first (+ in WORKSPACES)";
+pub const NO_FOLDER: &str = "add a workspace folder first (+ Add workspace on the welcome screen)";
+
+/// Which welcome tip this launch shows: the start time in seconds (a fixed one in tests, so
+/// screens do not change between runs).
+fn launch_seed() -> usize {
+    if cfg!(test) {
+        return 0;
+    }
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as usize)
+}
 
 /// Per-tab scroll state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -124,9 +132,6 @@ pub struct View {
     /// Scroll so the cursor is visible on the next render (set by edits and cursor moves,
     /// not by wheel scrolling).
     pub follow_cursor: bool,
-    /// Edit mode (D145): text-changing keys and commands work only while this is set. A file
-    /// tab drops back to read mode whenever the editor gains the keys on it.
-    pub edit: bool,
     /// Tab name of a generated read-only tab without a file (`/keys`); `None` for documents.
     pub title: Option<&'static str>,
     /// The place of the document's file (plan ssh-ws §1): saves, reloads, disk checks, its
@@ -140,7 +145,6 @@ impl Default for View {
             top: 0,
             left: 0,
             follow_cursor: false,
-            edit: false,
             title: None,
             place: vr_core::place::PlaceId::LOCAL,
         }
@@ -153,6 +157,15 @@ pub struct App {
     /// Recently opened workspaces and the file they are kept in (None: not kept, tests).
     pub recent_workspaces: vr_config::RecentWorkspaces,
     pub recent_workspaces_file: Option<PathBuf>,
+    /// The recent workspaces as the welcome screen lists them, and the check of their folders.
+    pub ws_list: commands::welcome_ws::WsView,
+    pub ws_sync: commands::welcome_ws::WsSync,
+    /// The welcome line the keyboard selected (workspaces first, then SSH hosts).
+    pub welcome_sel: Option<usize>,
+    /// Whether the last welcome draw showed the workspace lines and the host lines.
+    pub welcome_drawn: std::cell::Cell<(bool, bool)>,
+    /// Picks the key tip of this launch.
+    pub tip_seed: usize,
     /// Open documents, one per tab; `views[i]` belongs to `docs[i]`.
     pub docs: Vec<Document>,
     pub views: Vec<View>,
@@ -186,8 +199,15 @@ pub struct App {
     pub dirty: bool,
     /// Areas of the last frame, for mouse hit tests and paging.
     pub layout: AppLayout,
+    /// The panels of the last frame drawn as cards (empty on screens that have none).
+    pub cards: Vec<crate::ui::layout::CardRect>,
     /// Mouse drag in the editor extends the selection.
     pub(crate) dragging: bool,
+    /// The divider under the pointer while no button is held ([`crate::divider`]).
+    pub(crate) divider_hover: Option<crate::divider::Divider>,
+    /// When the hover began, and whether it rested long enough to light up.
+    pub(crate) divider_since: Option<Instant>,
+    pub(crate) divider_lit: bool,
     /// Where unsaved buffers go when the user discards them (None: not kept).
     pub recovery_dir: Option<PathBuf>,
     /// The open modal dialog (takes all input).
@@ -216,6 +236,8 @@ pub struct App {
     pub(crate) links: crate::links::Links,
     /// The project tree panel (AC-1, AC-8).
     pub explorer: Explorer,
+    /// The changed-file list and its diff tab (`crate::changes`).
+    pub changes: crate::changes::ChangesView,
     /// Where `explorer.delete` sends paths (D9); tests swap in `vr_fs::FakeTrash`.
     pub trash: Box<dyn vr_fs::Trash>,
     /// Go-to-file index (built in the background) and its build in progress.
@@ -233,11 +255,6 @@ pub struct App {
     pub find: commands::find::FindBar,
     /// Project search / replace panel (AC-11, AC-12).
     pub search: commands::search::SearchPanel,
-    /// The tab that had the editor focus at the last [`App::sync_mode`] (None: the keys were
-    /// elsewhere), to tell when the editor gains the keys on a tab.
-    editor_seen: Option<usize>,
-    /// Read mode got a `space` and waits for the second key (`space space`, D29).
-    pub(crate) space_pending: bool,
     /// The explorer got a `space` and waits for the second one (`space space` = Go to File in
     /// the folder, D-WS2-12).
     pub(crate) explorer_space_pending: bool,
@@ -334,6 +351,7 @@ impl App {
             .map(Path::to_path_buf)
             .unwrap_or_default();
         let mut explorer = Explorer::new(&first, settings.show_hidden, settings.show_ignored);
+        explorer.compact = settings.explorer_compact_folders;
         let roots: Vec<(PathBuf, String)> = workspace
             .roots()
             .iter()
@@ -350,6 +368,11 @@ impl App {
             workspace,
             recent_workspaces: Default::default(),
             recent_workspaces_file: None,
+            ws_list: Default::default(),
+            ws_sync: Default::default(),
+            welcome_sel: None,
+            welcome_drawn: std::cell::Cell::new((false, false)),
+            tip_seed: launch_seed(),
             docs: Vec::new(),
             views: Vec::new(),
             active: 0,
@@ -371,7 +394,11 @@ impl App {
             quit: false,
             dirty: true,
             layout: AppLayout::default(),
+            cards: Vec::new(),
             dragging: false,
+            divider_hover: None,
+            divider_since: None,
+            divider_lit: false,
             recovery_dir: None,
             dialog: None,
             palette: None,
@@ -385,6 +412,7 @@ impl App {
             last_tab_click: None,
             links: crate::links::Links::default(),
             explorer,
+            changes: crate::changes::ChangesView::default(),
             trash: Box::new(vr_fs::SystemTrash),
             file_index: None,
             index_rx: None,
@@ -393,8 +421,6 @@ impl App {
             index_cap_noticed: false,
             find: Default::default(),
             search: Default::default(),
-            editor_seen: None,
-            space_pending: false,
             explorer_space_pending: false,
             input_count: 0,
             syntax: crate::syntax::Syntax::new(crate::syntax::builtin_registry()),
@@ -592,7 +618,7 @@ impl App {
         }
         let names = commands::command_names();
         // The keymap's keys this terminal cannot send (the window is the key reference,
-        // USER-5: ctrl+shift+f / ctrl+shift+r / ctrl+shift+s / ctrl+i by default), unless the
+        // USER-5: ctrl+shift+f / ctrl+shift+r / ctrl+shift+s by default), unless the
         // command has another one; `--tui` reaches them through the palette.
         let mut lost: Vec<String> = Vec::new();
         for (_, k, c) in self.keymap.bindings() {
@@ -930,7 +956,7 @@ impl App {
         self.set_active(self.docs.len() - 1);
         // The highlighter starts now (its parse runs on a worker), not at the first frame.
         self.sync_syntax();
-        self.sync_mode();
+        self.sync_place();
     }
 
     /// `path` made absolute (relative to the active root) with `.` and `..` removed
@@ -1034,13 +1060,6 @@ impl App {
         if self.active > i || self.active >= self.docs.len() {
             self.active = self.active.saturating_sub(1);
         }
-        // Keep pointing at the same tab; the closed one is forgotten, so the tab that takes
-        // its place starts in read mode.
-        self.editor_seen = match self.editor_seen {
-            Some(s) if s == i => None,
-            Some(s) if s > i => Some(s - 1),
-            other => other,
-        };
         self.dirty = true;
     }
 
@@ -1079,69 +1098,28 @@ impl App {
         self.views.get_mut(self.active)
     }
 
-    /// The active document if it may be edited; a read-only one, or a tab in read mode
-    /// (D145), gets a notice instead. Every text-changing key and command of the user goes
-    /// through here; project replace and reloads from disk do not, so they still update
-    /// buffers in read mode. The view follows the cursor afterwards.
+    /// The active document if it may be edited; a read-only one gets a notice instead. Every
+    /// text-changing key and command of the user goes through here; project replace and
+    /// reloads from disk do not. The view follows the cursor afterwards.
     pub fn editable_doc(&mut self) -> Option<&mut Document> {
         let read_only = self.active_doc()?.read_only;
         if read_only {
             self.read_only_warning();
             return None;
         }
-        self.sync_mode();
-        if !self.edit_mode() {
-            self.read_mode_hint();
-            return None;
-        }
+        self.sync_place();
         self.cursor_moved();
         self.docs.get_mut(self.active)
     }
 
-    // ---- read / edit mode (D145) ---------------------------------------------------------
-
-    /// The active tab is in edit mode.
-    pub fn edit_mode(&self) -> bool {
-        self.views.get(self.active).is_some_and(|v| v.edit)
-    }
-
-    /// Applies the mode rule after focus or the active tab changed: when the editor gains
-    /// the keys on a tab (open, tab switch, back from the explorer, palette, find box or
-    /// a dialog), file tabs are in read mode and an untitled buffer in edit mode. The find
-    /// box sits on the editor and keeps the mode; so does the palette opened over it while
-    /// it is open, so a command picked there acts in the mode the tab had. Closing the
-    /// palette without a command (Esc, a click outside) returns in read mode, see
-    /// [`App::palette_dismissed`]. Called at the end of every input and
-    /// watcher event, so the many places that move the focus need no hook of their own.
-    pub(crate) fn sync_mode(&mut self) {
-        // Every key, click, watcher event and tab change ends here: the place last active
-        // follows the focus (USER-13: code keeps it, nothing asks).
+    /// Every key, click, watcher event and tab change ends here: the place last active
+    /// follows the focus (USER-13: code keeps it, nothing asks).
+    pub(crate) fn sync_place(&mut self) {
         self.note_active_place();
-        let focus = match &self.palette {
-            Some(p) => p.prev_focus,
-            None => self.focus,
-        };
-        let on_editor = self.dialog.is_none() && matches!(focus, Focus::Editor | Focus::FindBar);
-        let here = Some(self.active).filter(|&i| on_editor && i < self.docs.len());
-        if here == self.editor_seen {
-            return;
-        }
-        // Only the tab with the keys can be in edit mode, so leaving resets them all.
-        for v in &mut self.views {
-            v.edit = false;
-        }
-        if let Some(i) = here
-            && let (Some(d), Some(v)) = (self.docs.get(i), self.views.get_mut(i))
-        {
-            // An untitled buffer is for typing; a generated read-only tab (`/keys`) is not.
-            v.edit = d.path.is_none() && !d.read_only;
-        }
-        self.editor_seen = here;
-        self.dirty = true;
     }
 
     /// Warning for an edit attempt on a document that is open read-only (not UTF-8).
-    fn read_only_warning(&mut self) {
+    pub(crate) fn read_only_warning(&mut self) {
         let Some(doc) = self.active_doc() else {
             return;
         };
@@ -1156,115 +1134,6 @@ impl App {
             .map(|p| self.display_path(&p))
             .unwrap_or_else(|| self.t("app.file_word").to_string());
         self.warn(self.tf("app.read_only_why", &[("name", &name), ("why", &what)]));
-    }
-
-    /// Edit mode on the active tab (ctrl+i in read mode, D30); a read-only document stays in read mode.
-    pub fn enter_edit_mode(&mut self) {
-        if self.active_doc().is_some_and(|d| d.read_only) {
-            self.read_only_warning();
-            return;
-        }
-        self.sync_mode();
-        if let Some(v) = self.views.get_mut(self.active) {
-            v.edit = true;
-        }
-        self.dirty = true;
-    }
-
-    /// Read mode on the active tab; the selection collapses to the cursor (Esc).
-    pub fn enter_read_mode(&mut self) {
-        self.sync_mode();
-        if let Some(v) = self.views.get_mut(self.active) {
-            v.edit = false;
-        }
-        if let Some(doc) = self.docs.get_mut(self.active) {
-            let head = doc.buffer.selection().primary().head;
-            doc.buffer.set_selection(Selection::point(head));
-        }
-        self.dirty = true;
-    }
-
-    /// The short non-modal hint for an edit attempt in read mode: one notice per burst of
-    /// attempts (a repeat only extends its time).
-    fn read_mode_hint(&mut self) {
-        let text = self.tf(
-            "app.read_mode_hint",
-            &[("key", &self.key_hint("editor.edit_mode"))],
-        );
-        let expires = Some(Instant::now() + INFO_NOTICE_TTL);
-        if let Some(n) = self.notices.iter_mut().find(|n| n.text == text) {
-            n.expires = expires;
-            self.dirty = true;
-            return;
-        }
-        self.push_notice(Notice {
-            level: NoticeLevel::Info,
-            text,
-            expires,
-            until_next: true,
-            detail: None,
-        });
-    }
-
-    /// Built-in keys of the editor in read (normal) mode (T21, D261), also on the welcome
-    /// screen: `space space` opens Go to File (D29), `space` + another key only shows
-    /// [`SPACE_HINT`]; Tab moves the focus to the next part. Edit mode is the keymap's ctrl+i
-    /// (D30). `space space` is not a keymap sequence (a user keymap still has single keys
-    /// only). True when the key was used.
-    fn read_mode_key(&mut self, key: &KeyEvent) -> bool {
-        if self.focus != Focus::Editor || self.edit_mode() {
-            return false;
-        }
-        if std::mem::take(&mut self.space_pending) {
-            // Esc only cancels the space, then does what Esc does (dismiss a notice).
-            if key.code == KeyCode::Esc {
-                return false;
-            }
-            match key.code {
-                KeyCode::Char(' ') if key.modifiers.is_empty() => {
-                    self.run_command("file.goto", CmdArgs::None);
-                }
-                _ => self.info(self.t("app.space_hint")),
-            }
-            return true;
-        }
-        match key.code {
-            KeyCode::Char(' ') if key.modifiers.is_empty() => {
-                self.space_pending = true;
-                true
-            }
-            KeyCode::Tab if key.modifiers.is_empty() => {
-                self.run_command("focus.cycle", CmdArgs::None);
-                true
-            }
-            _ => false,
-        }
-    }
-
-    /// After a palette key or click: a palette closed without running anything (`dismissed`)
-    /// hands the editor back in read mode (D145).
-    fn palette_dismissed(&mut self, dismissed: bool) {
-        if dismissed && self.palette.is_none() {
-            self.editor_seen = None;
-        }
-    }
-
-    /// The editor gets the keys again as if freshly focused, so the tab is in read mode even
-    /// when it was already the active one (Go to File on the open tab, D145 (1)).
-    pub(crate) fn refocus_editor_in_read_mode(&mut self) {
-        self.focus = Focus::Editor;
-        self.editor_seen = None;
-    }
-
-    /// The terminal cursor should be a bar (typing goes into text) rather than a block (the
-    /// editor in read mode).
-    pub fn wants_bar_cursor(&self) -> bool {
-        let reading = self.dialog.is_none()
-            && self.palette.is_none()
-            && self.focus == Focus::Editor
-            && self.active_doc().is_some()
-            && !self.edit_mode();
-        !reading
     }
 
     /// The terminal was resized: redraw.
@@ -1372,12 +1241,14 @@ impl App {
         crate::session::tick(self, now);
         crate::remote::tick(self, now);
         crate::ssh_conn::tick(self, now);
-        commands::explorer_ws::sync(self);
+        commands::welcome_ws::sync(self);
         commands::dialog::tick(self, now);
         crate::place_jobs::drain(self);
         crate::git::tick(self, now);
+        crate::changes::tick(self, now);
         crate::newest::tick(self, now);
         commands::find::poll(self, now);
+        commands::explorer::auto_reveal(self);
         // The welcome screen is the only reader of the monitor: nothing is read behind a file or a panel that covers it.
         // Before the first frame nothing is known: sample as usual.
         let covered = self.layout.status.height > 0 && self.layout.editor.height == 0;
@@ -1460,8 +1331,8 @@ impl App {
     }
 
     /// The key to name in a notice or hint for `cmd` (never hard-coded, USER-1). A key this
-    /// terminal cannot send (ctrl+i arrives as Tab without the kitty protocol) is named as the
-    /// way `--tui` reaches it: the palette key and the command's title (USER-5, D30).
+    /// terminal cannot send is named as the way `--tui` reaches it: the palette key and the
+    /// command's title (USER-5).
     pub fn key_hint(&self, cmd: &str) -> String {
         let Some(key) = self.display_key(cmd) else {
             return format!("run {cmd}");
@@ -1577,7 +1448,7 @@ impl App {
         if let Err(e) = (spec.run)(self, args) {
             self.error(format!("{}: {e}", self.cmd_title(spec)));
         }
-        self.sync_mode();
+        self.sync_place();
         self.sync_explorer_watches();
         self.dirty = true;
         true
@@ -1594,7 +1465,7 @@ impl App {
         self.event_time = Some(now);
         self.route_key(key, now);
         self.event_time = None;
-        self.sync_mode();
+        self.sync_place();
         self.sync_explorer_watches();
     }
 
@@ -1612,10 +1483,6 @@ impl App {
         }
         self.input_count += 1;
         self.dirty = true;
-        // A pending read-mode space only pairs with the next key the reading editor gets.
-        if self.focus != Focus::Editor || self.edit_mode() || self.dialog.is_some() {
-            self.space_pending = false;
-        }
         if self.focus != Focus::Explorer || self.dialog.is_some() || self.explorer.menu.is_some() {
             self.explorer_space_pending = false;
         }
@@ -1657,9 +1524,7 @@ impl App {
         if commands::terminal::rename_key(self, &key) {
             return;
         }
-        let palette_esc = key.code == KeyCode::Esc;
         if self.focus == Focus::Palette && commands::palette::handle_key(self, &key) {
-            self.palette_dismissed(palette_esc);
             return;
         }
         // A focused terminal takes every key but its own table (D8); elsewhere a legacy
@@ -1680,22 +1545,11 @@ impl App {
         if self.focus == Focus::Search && commands::search::handle_key(self, &key) {
             return;
         }
-        // The key that leaves edit mode (Esc) does that before it dismisses a notice: the
-        // user is typing, the notice can wait for the next press.
-        if self.focus == Focus::Editor && self.edit_mode() {
-            let leaves = chord_from_key(&key, self.keyboard_enhanced).is_some_and(|c| {
-                self.keymap.command_for_in(Context::Editor, &c) == Some("editor.read_mode")
-            });
-            if leaves {
-                self.run_command("editor.read_mode", CmdArgs::None);
-                return;
-            }
-        }
-        if self.read_mode_key(&key) {
-            return;
-        }
         if key.code == DISMISS_KEY && key.modifiers.is_empty() && !self.notices.is_empty() {
             self.dismiss_notice();
+            return;
+        }
+        if self.focus == Focus::Changes && crate::changes::handle_key(self, &key) {
             return;
         }
         // The explorer's navigation keys are built in like the editor's cursor keys, but a
@@ -1703,7 +1557,7 @@ impl App {
         if self.focus == Focus::Explorer {
             let bound = chord_from_key(&key, self.keyboard_enhanced)
                 .is_some_and(|c| self.keymap.command_for_in(Context::Explorer, &c).is_some());
-            // `space space` is built in like the reading editor's (a keymap binding has one key);
+            // `space space` is built in (a keymap binding has one key);
             // one space alone does nothing, as before.
             let pending = std::mem::take(&mut self.explorer_space_pending);
             if !bound && key.code == KeyCode::Char(' ') && key.modifiers.is_empty() {
@@ -1718,7 +1572,13 @@ impl App {
                 return;
             }
         }
+        if commands::welcome_ws::handle_key(self, &key) {
+            return;
+        }
         // Built-in cursor and typing keys come first: the plan keeps them out of the keymap.
+        if self.focus == Focus::Editor && crate::changes::handle_diff_key(self, &key) {
+            return;
+        }
         if self.focus == Focus::Editor && commands::edit::handle_builtin_key(self, &key) {
             return;
         }
@@ -1754,8 +1614,6 @@ impl App {
     pub fn handle_paste(&mut self, text: &str) {
         self.input_count += 1;
         self.dirty = true;
-        // A paste is not the second key of a read-mode `space` sequence.
-        self.space_pending = false;
         self.explorer_space_pending = false;
         if let Some(d) = &mut self.dialog {
             d.widget.handle_paste(text);
@@ -1775,8 +1633,8 @@ impl App {
             Focus::Palette => commands::palette::paste(self, text),
             Focus::FindBar => commands::find::paste(self, text),
             Focus::Search => commands::search::paste(self, text),
-            // Nothing in the explorer takes text.
-            Focus::Explorer => {}
+            // Nothing in the explorer or the changes list takes text.
+            Focus::Explorer | Focus::Changes => {}
             // An editor-strip terminal in the editor area takes the paste, as a focused one.
             Focus::Editor if commands::terminal::editor_has_keys(self) => {
                 commands::terminal::paste(self, text)
@@ -1794,10 +1652,15 @@ impl App {
 
     /// `handle_mouse` with an injectable clock (double click timing).
     pub fn handle_mouse_at(&mut self, ev: MouseEvent, now: Instant) {
+        if ev.column == crate::divider::OFF_WINDOW && ev.row == crate::divider::OFF_WINDOW {
+            self.clear_divider_hover();
+            return;
+        }
         self.event_time = Some(now);
         self.route_mouse(ev);
+        self.update_divider_hover(&ev);
         self.event_time = None;
-        self.sync_mode();
+        self.sync_place();
         self.sync_explorer_watches();
     }
 
@@ -1808,6 +1671,8 @@ impl App {
         // A link stays underlined only while ctrl moves over it (the views set it again); the
         // link hook compares a ctrl+press with what the last frame showed.
         self.links.before = self.links.hover.take();
+        // A command mark's hover shows only while the pointer rests on the mark.
+        self.terminal.clear_mark_hover();
         // A ctrl change under a still pointer: only the link hover follows it (no menu row,
         // selection or program motion report).
         if crate::links::modifiers_only(&ev) {
@@ -1815,7 +1680,6 @@ impl App {
             self.dirty = true;
             return;
         }
-        self.space_pending = false;
         self.explorer_space_pending = false;
         // The first half of a tab double click lasts until the next mouse event other than a
         // release or a move: a drag, the wheel or a press anywhere but on a tab breaks it.
@@ -1852,12 +1716,7 @@ impl App {
             return;
         }
         if self.palette.is_some() {
-            let outside = self
-                .palette
-                .as_ref()
-                .is_some_and(|p| matches!(ev.kind, MouseEventKind::Down(_)) && !inside(p.area));
             commands::palette::handle_mouse(self, &ev);
-            self.palette_dismissed(outside);
             return;
         }
         if commands::terminal::handle_mouse(self, &ev) {
@@ -1873,6 +1732,10 @@ impl App {
         }
         let l = self.layout;
         if inside(l.explorer) {
+            if self.changes.shown {
+                crate::changes::handle_mouse(self, &ev);
+                return;
+            }
             commands::explorer::handle_mouse(self, &ev);
             return;
         }
@@ -1883,7 +1746,7 @@ impl App {
         if matches!(ev.kind, MouseEventKind::Down(_))
             && matches!(
                 self.focus,
-                Focus::Explorer | Focus::Search | Focus::FindBar | Focus::Terminal
+                Focus::Explorer | Focus::Changes | Focus::Search | Focus::FindBar | Focus::Terminal
             )
         {
             self.focus = Focus::Editor;
@@ -1897,7 +1760,8 @@ impl App {
             // An editor-strip terminal's tab menu: Rename and Close (AC-TM6).
             MouseEventKind::Down(MouseButton::Right) if inside(l.tabs) => {
                 use crate::ui::tabs::Part;
-                let part = crate::ui::tabs::hit_part(self, ev.column - l.tabs.x, l.tabs.width);
+                let part =
+                    crate::ui::tabs::hit_part(self, ev.column - l.tabs.x, l.tabs_strip().width);
                 if let Some(Part::Close(i) | Part::Label(i)) = part
                     && let Some(k) = commands::terminal::strip_terminal(self, i)
                 {
@@ -1908,7 +1772,8 @@ impl App {
             MouseEventKind::Down(MouseButton::Left) => {
                 if inside(l.tabs) {
                     use crate::ui::tabs::Part;
-                    let part = crate::ui::tabs::hit_part(self, ev.column - l.tabs.x, l.tabs.width);
+                    let part =
+                        crate::ui::tabs::hit_part(self, ev.column - l.tabs.x, l.tabs_strip().width);
                     // Entries after the documents are editor-strip terminals (D1).
                     let on_term = part.and_then(|p| {
                         let (Part::Close(i) | Part::Label(i)) = p;
@@ -1939,8 +1804,8 @@ impl App {
                         }
                     }
                 } else if crate::ui::welcome::visible(self) && inside(l.editor) {
-                    // The welcome screen: a recent file row opens it; the Add workspace
-                    // button runs its command.
+                    // The welcome screen: a recent file row opens it; a recent workspace line opens it; the
+                    // Add workspace button runs its command.
                     use crate::ui::welcome::WelcomeHit;
                     let hit = self
                         .welcome_hits
@@ -1951,9 +1816,14 @@ impl App {
                                 && ev.row >= r.y
                                 && ev.row < r.y + r.height
                         })
-                        .map(|(_, h)| *h);
+                        .map(|(_, h)| h.clone());
                     match hit {
                         Some(WelcomeHit::AddWorkspace) => self.add_workspace_action(),
+                        Some(WelcomeHit::ConnectSsh) => commands::welcome_ws::connect_ssh(self),
+                        Some(WelcomeHit::Ssh(id)) => commands::welcome_ws::open_ssh(self, id),
+                        Some(WelcomeHit::Workspace(entry)) => {
+                            commands::welcome_ws::open(self, &entry)
+                        }
                         Some(WelcomeHit::Recent(i)) => {
                             if let Some(path) = self.recent.get(i).cloned()
                                 && let Err(e) = self.open_path(&path)
@@ -2035,7 +1905,7 @@ impl App {
         self.apply_fs_event(ev);
         commands::explorer::flush(self);
         self.sync_explorer_watches();
-        self.sync_mode();
+        self.sync_place();
     }
 
     /// [`App::handle_fs_event`] without re-reading the explorer folders it touched.
@@ -2268,7 +2138,7 @@ impl App {
         }
         commands::explorer::flush(self);
         self.sync_explorer_watches();
-        self.sync_mode();
+        self.sync_place();
     }
 
     /// Every pending event of the SSH places' own watches, each with its place.
@@ -2335,11 +2205,11 @@ pub fn encoding_name(doc: &Document) -> String {
     }
 }
 
-/// Keys built into the editor that run a command (T21): read mode's Tab, edit mode's Tab.
+/// Keys built into the editor that run a command (Tab).
 /// Shown where a command has no keymap key.
 fn builtin_key(cmd: &str) -> Option<&'static str> {
     match cmd {
-        "focus.cycle" | "edit.indent" => Some("tab"),
+        "edit.indent" => Some("tab"),
         _ => None,
     }
 }

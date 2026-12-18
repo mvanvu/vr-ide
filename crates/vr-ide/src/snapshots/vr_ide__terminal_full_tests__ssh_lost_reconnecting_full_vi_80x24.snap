@@ -1,5 +1,6 @@
 ---
 source: crates/vr-ide/src/terminal_full_tests.rs
+assertion_line: 449
 expression: t.backend()
 ---
 " >_ web-prod [mất kết nối] x  +                                                 "
@@ -24,5 +25,5 @@ expression: t.backend()
 "                                                                                "
 "                                                                                "
 "                                                                                "
-" [đã kết thúc: mất kết nối] — Enter để chạy lại, ctrl+w để đóng                 "
+" *  [đã kết thúc: mất kết nối] — Enter để chạy lại, ctrl+w để đóng              "
 " SSH  web-prod  deploy@host.example · đang kết nối lại (2/3)          f11 thoát "

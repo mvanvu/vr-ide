@@ -198,22 +198,18 @@ fn bad_argument_shows_an_error_and_keeps_the_text() {
 }
 
 #[test]
-fn esc_closes_the_window_and_returns_to_read_mode() {
+fn esc_closes_the_window() {
     let (_d, _p, mut app, _) = app_with_file("a\n");
-    assert!(app.edit_mode());
     slash(&mut app, "/rel");
     key(&mut app, KeyCode::Esc);
     assert!(app.palette.is_none());
     assert_eq!(app.focus, Focus::Editor);
-    assert!(!app.edit_mode(), "Esc returns in read (normal) mode");
 }
 
-/// D29: space space is Go to File now; the slash commands window is the palette key (f1).
+/// The slash commands window is the palette key (f1).
 #[test]
 fn the_palette_key_opens_the_window_for_slash_commands() {
     let (_d, _p, mut app, _) = app_with_file("a\n");
-    key(&mut app, KeyCode::Esc);
-    assert!(!app.edit_mode());
     crate::app_tests::press(&mut app, "f1");
     assert_eq!(app.focus, Focus::Palette);
     typ(&mut app, "/set tab_width 2");
@@ -684,7 +680,7 @@ fn picker_add_refusal(wait: Duration) -> Vec<(crate::app::NoticeLevel, String)> 
 fn picker_add_refuses_late_as_it_does_in_time() {
     let in_time = picker_add_refusal(Duration::from_secs(30));
     assert_eq!(in_time.len(), 1, "{in_time:?}");
-    assert_eq!(in_time[0].0, crate::app::NoticeLevel::Error);
+    assert_eq!(in_time[0].0, crate::app::NoticeLevel::Info);
     assert_eq!(picker_add_refusal(Duration::ZERO), in_time);
 }
 
@@ -735,6 +731,8 @@ fn save_as_tab_completes_paths() {
 /// Puts the explorer cursor on the root row of `path`.
 fn cursor_on_root(app: &mut App, path: &Path) {
     app.tick(Instant::now());
+    app.explorer.rebuild();
+    app.explorer.rebuild();
     app.explorer.cursor = app
         .explorer
         .rows
@@ -745,24 +743,24 @@ fn cursor_on_root(app: &mut App, path: &Path) {
 
 #[test]
 fn remove_folder_removes_the_root_under_the_cursor_and_the_last_stays() {
-    use crate::commands::explorer_ws::{WsAction, run};
+    use crate::commands::explorer_menu::remove_root;
     let (d, mut app) = ws_app();
     let main = d.path().join("main").canonicalize().unwrap();
     app.add_root(&d.path().join("other")).unwrap();
     app.add_root(&d.path().join("other2")).unwrap();
     let other2 = d.path().join("other2").canonicalize().unwrap();
     cursor_on_root(&mut app, &other2);
-    run(&mut app, WsAction::RemoveRoot);
+    remove_root(&mut app);
     assert_eq!(root_paths(&app).len(), 2, "{}", notices(&app));
     assert!(!root_paths(&app).contains(&other2));
     let other = d.path().join("other").canonicalize().unwrap();
     cursor_on_root(&mut app, &other);
-    run(&mut app, WsAction::RemoveRoot);
+    remove_root(&mut app);
     assert_eq!(root_paths(&app), std::slice::from_ref(&main));
     // The last root stays.
     cursor_on_root(&mut app, &main);
     app.notices.clear();
-    run(&mut app, WsAction::RemoveRoot);
+    remove_root(&mut app);
     assert_eq!(root_paths(&app), [main]);
     assert!(
         notices(&app).contains("the last folder of the workspace cannot be removed"),
@@ -772,23 +770,13 @@ fn remove_folder_removes_the_root_under_the_cursor_and_the_last_stays() {
 }
 
 #[test]
-fn save_current_and_open_entry_round_trip() {
-    use crate::commands::explorer_ws::{open_entry, save_current};
+fn open_entry_reads_a_saved_workspace_file() {
+    use crate::commands::welcome_ws::open_entry;
     let (d, mut app) = ws_app();
     app.add_root(&d.path().join("other")).unwrap();
-    let err = save_current(&mut app, "").unwrap_err();
-    assert!(err.contains("type the file"), "{err}");
-    save_current(&mut app, d.path().join("team").to_str().unwrap()).unwrap();
     let file = d.path().join("team.vr-workspace");
-    assert!(file.is_file(), "the extension is added");
-    // Saving again to the workspace's own file.
-    save_current(&mut app, file.to_str().unwrap()).unwrap();
-    // An existing other file is not replaced.
-    let keep = d.path().join("keep.vr-workspace");
-    std::fs::write(&keep, "roots = []\n").unwrap();
-    let err = save_current(&mut app, keep.to_str().unwrap()).unwrap_err();
-    assert!(err.contains("exists"), "{err}");
-    assert_eq!(std::fs::read_to_string(&keep).unwrap(), "roots = []\n");
+    std::fs::write(&file, app.workspace.to_toml(&file)).unwrap();
+    assert!(file.is_file());
     // Open it from a one-root app.
     let (mut app2, _) = test_app(&d.path().join("other2"));
     app2.ws_job_wait = Duration::from_secs(30);
@@ -812,7 +800,7 @@ fn open_entry_of_a_folder_replaces_the_workspace_with_it() {
     let (d, mut app) = ws_app();
     app.add_root(&d.path().join("other")).unwrap();
     let entry = folder_entry(&d, &["other2"]);
-    crate::commands::explorer_ws::open_entry(&mut app, &entry).unwrap();
+    crate::commands::welcome_ws::open_entry(&mut app, &entry).unwrap();
     let other2 = d.path().join("other2").canonicalize().unwrap();
     assert_eq!(
         root_paths(&app),
@@ -828,16 +816,17 @@ fn open_entry_of_a_folder_replaces_the_workspace_with_it() {
     );
 }
 
-/// Opening the open workspace from its row changes nothing: the tab stays, a notice says so.
+/// Opening the open workspace from its line changes nothing: the tab stays, a notice says so.
 #[test]
 fn opening_the_open_workspace_changes_nothing() {
-    use crate::commands::explorer_ws::{WsAction, run, sync};
+    use crate::commands::welcome_ws::{open, sync};
     let (d, mut app) = ws_app();
     std::fs::write(d.path().join("main/a.txt"), "a\n").unwrap();
     app.open_path(&d.path().join("main/a.txt")).unwrap();
-    app.recent_workspaces.entries = vec![app.workspace.recent_entry()];
+    let entry = app.workspace.recent_entry();
+    app.recent_workspaces.entries = vec![entry.clone()];
     sync(&mut app);
-    run(&mut app, WsAction::Open(0));
+    open(&mut app, &entry);
     assert_eq!(app.docs.len(), 1, "the tab stays open");
     assert!(
         notices(&app).contains("is already the open workspace"),
@@ -846,11 +835,11 @@ fn opening_the_open_workspace_changes_nothing() {
     );
 }
 
-/// Runs the section's sync until the off-thread check of the list's entries has answered.
+/// Runs the list's sync until the off-thread check of its entries has answered.
 fn settle_ws(app: &mut App) {
     for _ in 0..500 {
-        crate::commands::explorer_ws::sync(app);
-        if !app.explorer.ws_sync.checking() && !app.explorer.ws_sync.rechecking() {
+        crate::commands::welcome_ws::sync(app);
+        if !app.ws_sync.checking() && !app.ws_sync.rechecking() {
             return;
         }
         std::thread::sleep(Duration::from_millis(10));
@@ -858,28 +847,30 @@ fn settle_ws(app: &mut App) {
     panic!("the check of the recent list never answered");
 }
 
-/// A tick with nothing changed does not build the section's view again.
+/// A tick with nothing changed does not build the list's view again.
 #[test]
 fn sync_does_not_rebuild_the_view_when_nothing_changed() {
-    let (_d, mut app) = ws_app();
+    let (d, mut app) = ws_app();
     app.recent_workspaces.entries = vec![app.workspace.recent_entry()];
     settle_ws(&mut app);
-    assert!(app.explorer.ws.is_some());
-    app.explorer.ws = None;
-    crate::commands::explorer_ws::sync(&mut app);
+    assert_eq!(app.ws_list.entries.len(), 1);
+    app.ws_list = Default::default();
+    crate::commands::welcome_ws::sync(&mut app);
     assert!(
-        app.explorer.ws.is_none(),
+        app.ws_list.entries.is_empty(),
         "an unchanged list is not rebuilt"
     );
-    app.recent_workspaces.entries.clear();
-    crate::commands::explorer_ws::sync(&mut app);
-    assert!(app.explorer.ws.is_some(), "a changed list is");
+    app.recent_workspaces
+        .entries
+        .push(folder_entry(&d, &["other"]));
+    crate::commands::welcome_ws::sync(&mut app);
+    assert_eq!(app.ws_list.entries.len(), 2, "a changed list is");
 }
 
-/// An entry whose folder is gone is marked; Enter gives a notice and opens nothing; Forget works.
+/// An entry whose folder is gone is marked; a click gives a notice and opens nothing.
 #[test]
 fn a_recent_entry_with_a_missing_folder_is_marked_and_not_opened() {
-    use crate::commands::explorer_ws::{WsAction, run};
+    use crate::commands::welcome_ws::open;
     let (d, mut app) = ws_app();
     let gone = folder_entry(&d, &["other"]);
     std::fs::remove_dir(d.path().join("other")).unwrap();
@@ -888,125 +879,70 @@ fn a_recent_entry_with_a_missing_folder_is_marked_and_not_opened() {
         .save(app.recent_workspaces_file.as_ref().unwrap())
         .unwrap();
     settle_ws(&mut app);
-    let view = app.explorer.ws.clone().unwrap();
+    let view = app.ws_list.clone();
     assert!(!view.entries[0].missing);
     assert!(view.entries[1].missing, "the gone folder is marked");
     let before = root_paths(&app);
     app.notices.clear();
-    run(&mut app, WsAction::Open(1));
+    open(&mut app, &gone);
     settle_ws(&mut app);
     assert_eq!(root_paths(&app), before, "nothing opened");
     assert!(notices(&app).contains("is missing"), "{}", notices(&app));
-    run(&mut app, WsAction::Forget(1));
-    assert_eq!(app.recent_workspaces.entries.len(), 1, "Forget still works");
 }
 
-/// A folder marked missing that is back opens on Enter: the one entry is checked again.
+/// A folder marked missing that is back opens on a click: the one entry is checked again, and
+/// the notice that it was missing ends with that open.
 #[test]
 fn a_restored_folder_marked_missing_opens() {
-    use crate::commands::explorer_ws::{WsAction, run};
+    use crate::commands::welcome_ws::open;
     let (d, mut app) = ws_app();
     let gone = folder_entry(&d, &["other"]);
     std::fs::remove_dir(d.path().join("other")).unwrap();
     app.recent_workspaces.entries = vec![app.workspace.recent_entry(), gone.clone()];
     settle_ws(&mut app);
-    assert!(app.explorer.ws.clone().unwrap().entries[1].missing);
-    std::fs::create_dir(d.path().join("other")).unwrap();
-    run(&mut app, WsAction::Open(1));
-    settle_ws(&mut app);
-    assert_eq!(root_paths(&app), gone.roots, "the restored folder opened");
-    assert!(!notices(&app).contains("is missing"), "{}", notices(&app));
-}
-
-/// The menu's Open on a missing row is offered, looks at the entry again and opens a restored
-/// folder; the notice that it was missing ends with that open.
-#[test]
-fn the_menu_open_rechecks_a_missing_row_and_ends_its_notice() {
-    use crate::commands::explorer_menu::MenuAction;
-    use crate::commands::explorer_ssh::SshRowKind;
-    use crate::commands::explorer_ws::{WsAction, menu_items, run};
-    let (d, mut app) = ws_app();
-    let gone = folder_entry(&d, &["other"]);
-    std::fs::remove_dir(d.path().join("other")).unwrap();
-    app.recent_workspaces.entries = vec![app.workspace.recent_entry(), gone.clone()];
-    settle_ws(&mut app);
-    let items = menu_items(&app, &SshRowKind::Workspace(1));
-    assert!(matches!(items[0].action, MenuAction::Ws(WsAction::Open(1))));
-    assert!(items[0].enabled, "Open is offered on a missing row");
-    run(&mut app, WsAction::Open(1));
+    assert!(app.ws_list.entries[1].missing);
+    open(&mut app, &gone);
     settle_ws(&mut app);
     assert!(notices(&app).contains("is missing"), "{}", notices(&app));
     std::fs::create_dir(d.path().join("other")).unwrap();
-    run(&mut app, WsAction::Open(1));
+    open(&mut app, &gone);
     settle_ws(&mut app);
     assert_eq!(root_paths(&app), gone.roots, "the restored folder opened");
     assert!(!notices(&app).contains("is missing"), "{}", notices(&app));
-}
-
-/// A narrow explorer keeps the `missing` tag on a missing row: the path is cut first.
-#[test]
-fn a_narrow_explorer_keeps_the_missing_tag() {
-    let (d, mut app) = ws_app();
-    std::fs::create_dir(d.path().join("a-rather-long-folder-name")).unwrap();
-    let gone = folder_entry(&d, &["a-rather-long-folder-name"]);
-    std::fs::remove_dir(d.path().join("a-rather-long-folder-name")).unwrap();
-    app.recent_workspaces.entries = vec![app.workspace.recent_entry(), gone];
-    app.run_command("explorer.focus", crate::commands::CmdArgs::None);
-    settle_ws(&mut app);
-    for (w, h) in [(80, 24), (120, 40)] {
-        let t = draw(&mut app, w, h);
-        let screen = format!("{}", t.backend());
-        assert!(screen.contains("missing"), "{w}x{h}\n{screen}");
-    }
 }
 
 /// A check thread that ended without an answer leaves the list not checked, so the next sync
 /// checks it again.
 #[test]
 fn a_dead_check_thread_makes_the_list_checked_again() {
-    use crate::commands::explorer_ws::sync;
+    use crate::commands::welcome_ws::sync;
     let (_d, mut app) = ws_app();
     app.recent_workspaces.entries = vec![app.workspace.recent_entry()];
     settle_ws(&mut app);
-    app.explorer
-        .ws_sync
+    app.ws_sync
         .fake_dead_check(app.recent_workspaces.entries.clone());
     // The dead check is noticed and the list re-checked in the same sync.
     sync(&mut app);
-    assert!(app.explorer.ws_sync.checking(), "a new check was started");
+    assert!(app.ws_sync.checking(), "a new check was started");
     settle_ws(&mut app);
-    assert_eq!(app.explorer.ws_sync.checked_len(), 1);
-}
-
-/// Save current as on a folder-only entry leaves one row for those folders: the file's.
-#[test]
-fn saving_the_workspace_replaces_its_folder_only_entry() {
-    let (d, mut app) = ws_app();
-    app.recent_workspaces.entries = vec![app.workspace.recent_entry()];
-    app.recent_workspaces
-        .save(app.recent_workspaces_file.as_ref().unwrap())
-        .unwrap();
-    crate::commands::explorer_ws::save_current(&mut app, d.path().join("shop").to_str().unwrap())
-        .unwrap();
-    let entries = &app.recent_workspaces.entries;
-    assert_eq!(entries.len(), 1, "{entries:?}");
-    assert!(entries[0].file.is_some());
+    assert_eq!(app.ws_sync.checked_len(), 1);
 }
 
 /// The "already the open workspace" notice ends when another workspace opens.
 #[test]
 fn a_successful_open_clears_the_already_open_notice() {
-    use crate::commands::explorer_ws::{WsAction, run, sync};
+    use crate::commands::welcome_ws::{open, sync};
     let (d, mut app) = ws_app();
-    app.recent_workspaces.entries = vec![app.workspace.recent_entry()];
+    let own = app.workspace.recent_entry();
+    app.recent_workspaces.entries = vec![own.clone()];
     sync(&mut app);
-    run(&mut app, WsAction::Open(0));
+    open(&mut app, &own);
     assert!(
         notices(&app).contains("already the open"),
         "{}",
         notices(&app)
     );
-    crate::commands::explorer_ws::open_entry(&mut app, &folder_entry(&d, &["other"])).unwrap();
+    crate::commands::welcome_ws::open_entry(&mut app, &folder_entry(&d, &["other"])).unwrap();
     assert!(
         !notices(&app).contains("already the open"),
         "{}",
@@ -1020,11 +956,10 @@ fn open_entry_asks_about_unsaved_files_first() {
     std::fs::write(d.path().join("main/a.txt"), "a\n").unwrap();
     app.recovery_dir = Some(d.path().join("recovery"));
     app.open_path(&d.path().join("main/a.txt")).unwrap();
-    crate::app_tests::ctrl_i(&mut app);
     typ(&mut app, "x");
     key(&mut app, KeyCode::Esc);
     let before = root_paths(&app);
-    crate::commands::explorer_ws::open_entry(&mut app, &folder_entry(&d, &["other"])).unwrap();
+    crate::commands::welcome_ws::open_entry(&mut app, &folder_entry(&d, &["other"])).unwrap();
     let Some(crate::ui::dialog::DialogWidget::Confirm(c)) = app.dialog.as_ref().map(|d| &d.widget)
     else {
         panic!("unsaved files are asked about: {}", notices(&app));
@@ -1043,7 +978,7 @@ fn open_entry_asks_before_closing_terminals() {
     crate::commands::terminal::new_terminal(&mut app);
     let before = root_paths(&app);
     let entry = folder_entry(&d, &["other"]);
-    crate::commands::explorer_ws::open_entry(&mut app, &entry).unwrap();
+    crate::commands::welcome_ws::open_entry(&mut app, &entry).unwrap();
     let Some(crate::ui::dialog::DialogWidget::Confirm(c)) = app.dialog.as_ref().map(|d| &d.widget)
     else {
         panic!("the open terminal is asked about: {}", notices(&app));
@@ -1054,7 +989,7 @@ fn open_entry_asks_before_closing_terminals() {
     key(&mut app, KeyCode::Enter);
     assert_eq!(root_paths(&app), before);
     assert_eq!(app.terminal.tabs.len(), 1);
-    crate::commands::explorer_ws::open_entry(&mut app, &entry).unwrap();
+    crate::commands::welcome_ws::open_entry(&mut app, &entry).unwrap();
     key(&mut app, KeyCode::Left);
     key(&mut app, KeyCode::Enter);
     let other = d.path().join("other").canonicalize().unwrap();
@@ -1229,41 +1164,6 @@ fn run_opens_a_new_tab_when_a_program_holds_the_active_terminal() {
         "{}",
         notices(&app)
     );
-}
-
-#[test]
-fn save_current_refuses_a_workspace_file_changed_since_it_was_opened() {
-    use crate::commands::explorer_ws::{open_entry, save_current};
-    let (d, mut app) = ws_app();
-    app.add_root(&d.path().join("other")).unwrap();
-    let name = d.path().join("team.vr-workspace");
-    let name = name.to_str().unwrap();
-    save_current(&mut app, name).unwrap();
-    let file = d.path().join("team.vr-workspace").canonicalize().unwrap();
-    let entry = vr_config::RecentWorkspace {
-        file: Some(file.clone()),
-        roots: Vec::new(),
-    };
-    // Opened from the file, then the file is edited by hand (or by another window).
-    let (mut app2, _) = test_app(&d.path().join("other2"));
-    app2.recent_workspaces_file = Some(d.path().join("recent.toml"));
-    app2.ws_job_wait = Duration::from_secs(30);
-    open_entry(&mut app2, &entry).unwrap();
-    assert!(app2.workspace.file().is_some(), "{}", notices(&app2));
-    let edited = format!("{}# hand edit\n", std::fs::read_to_string(&file).unwrap());
-    std::fs::write(&file, &edited).unwrap();
-    let e = save_current(&mut app2, name).unwrap_err();
-    assert!(e.contains("changed on disk"), "{e}");
-    assert_eq!(std::fs::read_to_string(&file).unwrap(), edited, "kept");
-    // The first window saved it last; its own save is refused the same way.
-    let e = save_current(&mut app, name).unwrap_err();
-    assert!(e.contains("changed on disk"), "{e}");
-    assert_eq!(std::fs::read_to_string(&file).unwrap(), edited);
-    // Opened again: the version is the one shown, so the save goes through.
-    open_entry(&mut app2, &entry).unwrap();
-    save_current(&mut app2, name).unwrap();
-    // And a second save onto its own last save needs no reopen.
-    save_current(&mut app2, name).unwrap();
 }
 
 /// F1 (or the palette command when a terminal has the keys), `text`, Enter.
@@ -1481,7 +1381,7 @@ fn remove_folder_on_a_section_root_keeps_the_local_root_of_the_same_path() {
     app.explorer.cursor = row;
     app.focus = Focus::Explorer;
     app.notices.clear();
-    crate::commands::explorer_ws::run(app, crate::commands::explorer_ws::WsAction::RemoveRoot);
+    crate::commands::explorer_menu::remove_root(app);
     assert_eq!(root_paths(app), [f.w.clone(), f.other.clone()]);
     let want = app.tf("explorer.other_place", &[("place", &"SSH: bob@devbox")]);
     assert_eq!(notices(app), want);
@@ -1492,7 +1392,7 @@ fn remove_folder_on_a_section_root_keeps_the_local_root_of_the_same_path() {
         .position(|r| r.place == app.explorer.place && r.depth == 0 && r.path == f.w)
         .expect("the window's root row");
     app.explorer.cursor = own;
-    crate::commands::explorer_ws::run(app, crate::commands::explorer_ws::WsAction::RemoveRoot);
+    crate::commands::explorer_menu::remove_root(app);
     assert_eq!(root_paths(app), [f.other.clone()]);
 }
 
@@ -1896,7 +1796,7 @@ mod same_path_decoys {
 /// decided, shown or opened on the caller's thread; the next syncs deliver the answer.
 #[test]
 fn opening_a_missing_row_leaves_the_look_pending_off_the_ui_thread() {
-    use crate::commands::explorer_ws::{WsAction, run};
+    use crate::commands::welcome_ws::open;
     let (d, mut app) = ws_app();
     let gone = folder_entry(&d, &["other"]);
     std::fs::remove_dir(d.path().join("other")).unwrap();
@@ -1904,14 +1804,14 @@ fn opening_a_missing_row_leaves_the_look_pending_off_the_ui_thread() {
     settle_ws(&mut app);
     std::fs::create_dir(d.path().join("other")).unwrap();
     let before = root_paths(&app);
-    run(&mut app, WsAction::Open(1));
-    assert!(app.explorer.ws_sync.rechecking(), "the look is pending");
+    open(&mut app, &gone);
+    assert!(app.ws_sync.rechecking(), "the look is pending");
     assert_eq!(
         root_paths(&app),
         before,
         "nothing opened by the call itself"
     );
     settle_ws(&mut app);
-    assert!(!app.explorer.ws_sync.rechecking());
+    assert!(!app.ws_sync.rechecking());
     assert_eq!(root_paths(&app), gone.roots, "the answer opened the folder");
 }

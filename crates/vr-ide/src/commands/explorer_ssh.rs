@@ -10,33 +10,20 @@ use crate::i18n::{self, Lang};
 use crate::ssh_conn::model::{Busy, ConnId, ConnState, Fail, Rejected, SecretKind, SshAction};
 use crate::ssh_conn::store::Refused;
 
-/// The kind of a section row of the explorer: the SSH section's rows and the WORKSPACES
-/// section's (`Ws*`, `Workspace`; [`super::explorer_ws`]), which share the section-row rules
-/// (no selection, no file command, their own Enter, click and menu).
+/// The kind of a section row of the explorer: the WORKSPACES section's header and add row and
+/// the SSH section's rows (no selection, no file command, their own Enter, click and menu).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SshRowKind {
+    /// The WORKSPACES header (its `+` adds a workspace folder).
+    WorkspacesHeader,
+    /// The WORKSPACES add row, shown while the window has no folder.
+    WorkspacesAdd,
     Header,
     AddRow,
     StoreError,
     Connection(ConnId),
     Status(ConnId),
     FolderError,
-    /// The WORKSPACES header (its `+` adds a folder).
-    WsHeader,
-    /// The WORKSPACES section's add row, shown while the recent list is empty.
-    WsAddRow,
-    /// Entry `i` of the WORKSPACES section.
-    Workspace(usize),
-}
-
-impl SshRowKind {
-    /// A row of the WORKSPACES section.
-    pub fn is_ws(&self) -> bool {
-        matches!(
-            self,
-            SshRowKind::WsHeader | SshRowKind::WsAddRow | SshRowKind::Workspace(_)
-        )
-    }
 }
 
 /// One saved connection as its row shows it.

@@ -153,6 +153,14 @@ impl Git {
         Limits::new(self.opts.user_timeout, self.opts.max_output)
     }
 
+    /// [`Git::auto`] limits, stopped once `cancel` is set.
+    pub fn auto_cancellable(&self, cancel: Arc<AtomicBool>) -> Limits {
+        Limits {
+            cancel: Some(cancel),
+            ..self.auto()
+        }
+    }
+
     /// [`Git::user`] limits, stopped once `cancel` is set.
     pub fn user_cancellable(&self, cancel: Arc<AtomicBool>) -> Limits {
         Limits {

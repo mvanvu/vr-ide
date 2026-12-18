@@ -411,7 +411,7 @@ fn a_click_on_a_recent_file_opens_it() {
     let mut app = welcome_app();
     app.recent = vec![file.clone()];
     draw(&mut app, 80, 24);
-    let (r, hit) = app.welcome_hits[0];
+    let (r, hit) = app.welcome_hits[0].clone();
     assert_eq!(hit, crate::ui::welcome::WelcomeHit::Recent(0));
     app.handle_mouse(crossterm::event::MouseEvent {
         kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
@@ -657,4 +657,335 @@ fn a_fresh_launch_opens_no_terminal_tab_and_shows_the_welcome() {
         assert!(screen.contains("START"), "{w}x{h}:\n{screen}");
     }
     assert!(app.terminal.tabs.is_empty());
+}
+
+// ---- saved SSH hosts, the Connect SSH button, the tip and the keyboard list ----
+
+use crate::commands::explorer_ssh::{SshConn, SshRequest, SshView};
+use crate::ssh_conn::model::{ConnId, ConnState, SshAction};
+use crate::ui::welcome::WelcomeHit;
+
+fn conn(n: u8, name: &str, user: Option<&str>, host: &str) -> SshConn {
+    SshConn {
+        id: ConnId([n; 16]),
+        name: name.into(),
+        user: user.map(String::from),
+        host: host.into(),
+        state: ConnState::Idle,
+        place: None,
+    }
+}
+
+fn with_hosts(app: &mut App, conns: Vec<SshConn>) {
+    app.explorer.set_ssh(Some(SshView {
+        store_refused: None,
+        conns,
+    }));
+}
+
+fn hosts() -> Vec<SshConn> {
+    vec![
+        conn(1, "build", Some("ci"), "build.example.test"),
+        conn(2, "edge", None, "edge.example.test"),
+    ]
+}
+
+fn key_press(app: &mut App, code: crossterm::event::KeyCode) {
+    app.handle_key(crossterm::event::KeyEvent::new(
+        code,
+        crossterm::event::KeyModifiers::NONE,
+    ));
+}
+
+#[test]
+fn the_welcome_lists_saved_ssh_hosts_one_per_line() {
+    let mut app = welcome_app();
+    with_hosts(&mut app, hosts());
+    let s = lines(&mut app, 80, 24).join("\n");
+    assert!(s.lines().any(|l| l.trim() == "SSH"), "{s}");
+    assert!(s.contains("build  ci@build.example.test"), "{s}");
+    assert!(s.contains("edge  edge.example.test"), "{s}");
+    let clicks = app
+        .welcome_hits
+        .iter()
+        .filter(|(_, h)| matches!(h, WelcomeHit::Ssh(_)))
+        .count();
+    assert_eq!(clicks, 2);
+}
+
+#[test]
+fn no_saved_hosts_means_no_ssh_section() {
+    let mut app = welcome_app();
+    with_hosts(&mut app, Vec::new());
+    let s = lines(&mut app, 80, 24).join("\n");
+    assert!(!s.lines().any(|l| l.trim() == "SSH"), "{s}");
+    let mut app = welcome_app();
+    let s = lines(&mut app, 80, 24).join("\n");
+    assert!(!s.lines().any(|l| l.trim() == "SSH"), "{s}");
+}
+
+#[test]
+fn a_host_line_shows_user_and_a_non_default_port() {
+    use crate::commands::welcome_ws::host_text;
+    assert_eq!(host_text(Some("ci"), "h.test", 22), "ci@h.test");
+    assert_eq!(host_text(Some("ci"), "h.test", 2222), "ci@h.test:2222");
+    assert_eq!(host_text(None, "h.test", 2222), "h.test:2222");
+}
+
+#[test]
+fn a_long_host_is_cut_from_the_left_at_every_size() {
+    let mut app = welcome_app();
+    let long = "x".repeat(60);
+    with_hosts(
+        &mut app,
+        vec![conn(1, "n", Some("user"), &format!("{long}.example.test"))],
+    );
+    for (w, h) in [(80, 24), (120, 40)] {
+        let s = lines(&mut app, w, h).join("\n");
+        assert!(
+            s.contains("…") && s.contains(".example.test") && !s.contains("user@"),
+            "{w}x{h}\n{s}"
+        );
+    }
+}
+
+#[test]
+fn a_click_on_a_host_asks_to_connect_and_a_gone_host_does_nothing() {
+    let mut app = welcome_app();
+    with_hosts(&mut app, hosts());
+    lines(&mut app, 80, 24);
+    let id = ConnId([2; 16]);
+    crate::commands::welcome_ws::open_ssh(&mut app, id);
+    assert_eq!(
+        app.explorer.take_ssh_requests(),
+        vec![SshRequest::Do(SshAction::Connect, id)]
+    );
+    with_hosts(&mut app, vec![conn(1, "build", None, "b.test")]);
+    crate::commands::welcome_ws::open_ssh(&mut app, id);
+    assert!(app.explorer.take_ssh_requests().is_empty());
+}
+
+#[test]
+fn connect_ssh_sits_beside_add_workspace_and_opens_the_form_request() {
+    let mut app = empty_welcome_app();
+    with_hosts(&mut app, Vec::new());
+    for (w, h) in [(80, 24), (40, 12)] {
+        let rows = lines(&mut app, w, h);
+        let row = rows.iter().find(|r| r.contains("Add workspace")).unwrap();
+        assert!(row.contains("Connect SSH…"), "{w}x{h}\n{}", rows.join("\n"));
+    }
+    let (r, _) = app
+        .welcome_hits
+        .iter()
+        .find(|(_, h)| *h == WelcomeHit::ConnectSsh)
+        .cloned()
+        .unwrap();
+    crate::commands::welcome_ws::connect_ssh(&mut app);
+    assert_eq!(app.explorer.take_ssh_requests(), vec![SshRequest::Add]);
+    assert!(r.width > 0);
+}
+
+#[test]
+fn connect_ssh_wraps_under_add_workspace_in_a_narrow_pane() {
+    let mut app = empty_welcome_app();
+    with_hosts(&mut app, Vec::new());
+    app.settings.language = vr_config::UiLanguage::Vi;
+    let rows = lines(&mut app, 40, 12);
+    let add = rows.iter().position(|r| r.contains("Không gian")).unwrap();
+    assert!(
+        rows[add + 1].contains("Kết nối SSH…"),
+        "{}",
+        rows.join("\n")
+    );
+}
+
+#[test]
+fn the_tip_reads_its_key_from_the_keymap() {
+    let mut app = welcome_app();
+    let key = app.display_key("find.open").unwrap();
+    let s = lines(&mut app, 120, 40).join("\n");
+    assert!(
+        s.contains(&format!("Tip  {key}  Find in file or project")),
+        "{s}"
+    );
+    // A rebound key shows as rebound.
+    app.tip_seed = 1;
+    let key = app.display_key("nav.goto_line").unwrap();
+    let s = lines(&mut app, 120, 40).join("\n");
+    assert!(s.contains(&format!("{key}  Go to line")), "{s}");
+}
+
+#[test]
+fn up_down_and_enter_walk_workspaces_then_hosts_and_scroll_past_the_window() {
+    let mut app = welcome_app();
+    let many: Vec<SshConn> = (1..=8)
+        .map(|i| conn(i, &format!("host{i}"), None, &format!("h{i}.test")))
+        .collect();
+    with_hosts(&mut app, many);
+    let s = lines(&mut app, 120, 40).join("\n");
+    assert!(s.contains("+3 more") && !s.contains("host8"), "{s}");
+    for _ in 0..8 {
+        key_press(&mut app, crossterm::event::KeyCode::Down);
+    }
+    let s = lines(&mut app, 120, 40).join("\n");
+    assert!(s.contains("host8") && !s.contains("host1 "), "{s}");
+    key_press(&mut app, crossterm::event::KeyCode::Enter);
+    assert_eq!(
+        app.explorer.take_ssh_requests(),
+        vec![SshRequest::Do(SshAction::Connect, ConnId([8; 16]))]
+    );
+    // Down at the end stays; Up walks back.
+    key_press(&mut app, crossterm::event::KeyCode::Down);
+    assert_eq!(app.welcome_sel, Some(7));
+    key_press(&mut app, crossterm::event::KeyCode::Up);
+    assert_eq!(app.welcome_sel, Some(6));
+}
+
+#[test]
+fn enter_without_a_selection_and_the_keys_with_nothing_listed_are_left_alone() {
+    let mut app = welcome_app();
+    assert!(!crate::commands::welcome_ws::handle_key(
+        &mut app,
+        &crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Down,
+            crossterm::event::KeyModifiers::NONE
+        )
+    ));
+    with_hosts(&mut app, hosts());
+    key_press(&mut app, crossterm::event::KeyCode::Enter);
+    assert!(app.explorer.take_ssh_requests().is_empty());
+}
+
+#[test]
+fn welcome_with_hosts_snapshots() {
+    for (w, h) in [(80, 24), (120, 40), (40, 12)] {
+        let mut app = empty_welcome_app();
+        with_hosts(&mut app, hosts());
+        app.welcome_sel = Some(1);
+        let t = draw(&mut app, w, h);
+        insta::assert_snapshot!(format!("welcome_hosts_{w}x{h}"), t.backend());
+    }
+}
+
+#[test]
+fn welcome_with_hosts_vi_snapshots() {
+    for (w, h) in [(80, 24), (40, 12)] {
+        let mut app = empty_welcome_app();
+        app.settings.language = vr_config::UiLanguage::Vi;
+        with_hosts(&mut app, hosts());
+        let t = draw(&mut app, w, h);
+        insta::assert_snapshot!(format!("welcome_hosts_vi_{w}x{h}"), t.backend());
+    }
+}
+
+#[test]
+fn keys_never_reach_lines_a_short_pane_did_not_draw() {
+    let mut app = empty_welcome_app();
+    with_hosts(&mut app, hosts());
+    let s = lines(&mut app, 40, 12).join("\n");
+    assert!(!s.contains("build") && !s.contains("edge"), "{s}");
+    key_press(&mut app, crossterm::event::KeyCode::Down);
+    key_press(&mut app, crossterm::event::KeyCode::Enter);
+    assert!(app.explorer.take_ssh_requests().is_empty());
+    assert_eq!(app.welcome_sel, None);
+    // Tall enough to draw the hosts: the same keys walk and open them.
+    let s = lines(&mut app, 120, 40).join("\n");
+    assert!(s.contains("build"), "{s}");
+    key_press(&mut app, crossterm::event::KeyCode::Down);
+    key_press(&mut app, crossterm::event::KeyCode::Enter);
+    assert_eq!(
+        app.explorer.take_ssh_requests(),
+        vec![SshRequest::Do(SshAction::Connect, ConnId([1; 16]))]
+    );
+}
+
+#[test]
+fn a_key_the_user_bound_is_not_taken_by_the_welcome_list() {
+    let mut app = empty_welcome_app();
+    with_hosts(&mut app, hosts());
+    let dir = tempfile::tempdir().unwrap();
+    let user = dir.path().join("keymap.toml");
+    std::fs::write(&user, "[editor]\n\"down\" = \"explorer.toggle_focus\"\n").unwrap();
+    app.keymap = vr_config::Keymap::load(Some(&user)).0;
+    let _ = lines(&mut app, 120, 40);
+    key_press(&mut app, crossterm::event::KeyCode::Down);
+    assert_eq!(app.welcome_sel, None);
+    assert_eq!(app.focus, crate::app::Focus::Explorer);
+    app.focus = crate::app::Focus::Editor;
+    key_press(&mut app, crossterm::event::KeyCode::Up);
+    assert_eq!(app.welcome_sel, Some(1));
+}
+
+#[test]
+fn the_tip_gives_way_before_the_start_block() {
+    for folder in [true, false] {
+        for h in 4..=16 {
+            let mut app = if folder {
+                welcome_app()
+            } else {
+                empty_welcome_app()
+            };
+            let s = lines(&mut app, 40, h).join("\n");
+            assert!(!s.contains("Tip") || s.contains("START"), "{h}\n{s}");
+        }
+    }
+    let mut app = welcome_app();
+    let s = lines(&mut app, 120, 40).join("\n");
+    assert!(s.contains("START") && s.contains("Tip"), "{s}");
+}
+
+fn current_workspace_only(app: &mut App) {
+    app.ws_list.entries = vec![crate::commands::welcome_ws::WsEntry {
+        entry: vr_config::RecentWorkspace {
+            file: None,
+            roots: vec![PathBuf::from(ROOT)],
+        },
+        name: "shop".into(),
+        detail: ROOT.into(),
+        current: true,
+        missing: false,
+    }];
+}
+
+#[test]
+fn the_keyboard_reaches_drawn_lines_that_have_no_click_target() {
+    // The open workspace is drawn without a hit; the host after it is still reachable.
+    let mut app = welcome_app();
+    current_workspace_only(&mut app);
+    with_hosts(&mut app, vec![conn(1, "build", None, "build.example.test")]);
+    let s = lines(&mut app, 120, 40).join("\n");
+    assert!(s.contains("build"), "{s}");
+    for _ in 0..2 {
+        key_press(&mut app, crossterm::event::KeyCode::Down);
+    }
+    assert_eq!(app.welcome_sel, Some(1));
+    key_press(&mut app, crossterm::event::KeyCode::Enter);
+    assert_eq!(
+        app.explorer.take_ssh_requests(),
+        vec![SshRequest::Do(SshAction::Connect, ConnId([1; 16]))]
+    );
+}
+
+#[test]
+fn the_keyboard_walks_hosts_that_are_all_connected() {
+    let mut app = welcome_app();
+    current_workspace_only(&mut app);
+    let mut up = vec![
+        conn(1, "build", None, "build.example.test"),
+        conn(2, "edge", None, "edge.example.test"),
+    ];
+    for c in &mut up {
+        c.state = ConnState::Connected {
+            place: vr_core::place::PlaceId(u32::from(c.id.0[0])),
+        };
+    }
+    with_hosts(&mut app, up);
+    let s = lines(&mut app, 120, 40).join("\n");
+    assert!(s.contains("edge"), "{s}");
+    for _ in 0..5 {
+        key_press(&mut app, crossterm::event::KeyCode::Down);
+    }
+    assert_eq!(app.welcome_sel, Some(2));
+    key_press(&mut app, crossterm::event::KeyCode::Enter);
+    assert!(app.explorer.take_ssh_requests().is_empty());
 }

@@ -104,6 +104,12 @@ pub trait WorkspaceFs: Send + Sync {
     /// The version of `path` now (an absent file is a version too), for a "changed on disk"
     /// or "replace?" prompt.
     fn seen(&self, path: &Path) -> Result<Seen, DocError>;
+    /// The bytes of the file at `path` and their version, read without opening a document: no
+    /// state kept for open documents changes. A file over `max` bytes fails with
+    /// `FileTooLarge`, an absent one with `NotFound`. Links: a server place refuses a link out
+    /// of the opened folder; a local place refuses a link at `path` itself (`InvalidInput`)
+    /// and, knowing no workspace bound, leaves the folders on the way to the caller.
+    fn read_bytes(&self, path: &Path, max: u64) -> Result<(Vec<u8>, Seen), DocError>;
     fn reload_doc(&self, doc: &mut Document) -> Result<(), DocError>;
     fn check_doc(&self, doc: &mut Document) -> DiskState;
     /// Direct children of `dir`, a folder at or below the workspace folder `root` (whose
@@ -233,6 +239,31 @@ impl WorkspaceFs for LocalFs {
 
     fn seen(&self, path: &Path) -> Result<Seen, DocError> {
         DiskVersion::of_local(&here(path)?).map(Seen::local)
+    }
+
+    fn read_bytes(&self, path: &Path, max: u64) -> Result<(Vec<u8>, Seen), DocError> {
+        use std::io::Read;
+        use std::os::unix::fs::OpenOptionsExt;
+        let p = here(path)?;
+        // The version first: bytes written after it make a later check against it fail.
+        let seen = DiskVersion::of_local(&p)?;
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
+            .open(p.as_path())
+            .map_err(|e| {
+                if e.raw_os_error() == Some(rustix::io::Errno::LOOP.raw_os_error()) {
+                    io::Error::new(io::ErrorKind::InvalidInput, "a link is not followed")
+                } else {
+                    e
+                }
+            })?;
+        let mut bytes = Vec::new();
+        file.take(max.saturating_add(1)).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > max {
+            return Err(io::Error::new(io::ErrorKind::FileTooLarge, "file too large").into());
+        }
+        Ok((bytes, Seen::local(seen)))
     }
 
     fn reload_doc(&self, doc: &mut Document) -> Result<(), DocError> {
@@ -495,6 +526,11 @@ impl PlaceFs {
     pub fn seen(&self, at: &At) -> Result<Seen, DocError> {
         let p = self.path(at).ok_or_else(foreign)?;
         self.fs().seen(p)
+    }
+
+    pub fn read_bytes(&self, at: &At, max: u64) -> Result<(Vec<u8>, Seen), DocError> {
+        let p = self.path(at).ok_or_else(foreign)?;
+        self.fs().read_bytes(p, max)
     }
 
     pub fn reload_doc(&self, at: &At, doc: &mut Document) -> Result<(), DocError> {

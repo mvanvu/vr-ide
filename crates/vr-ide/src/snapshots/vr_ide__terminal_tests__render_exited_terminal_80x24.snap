@@ -1,5 +1,6 @@
 ---
 source: crates/vr-ide/src/terminal_tests.rs
+assertion_line: 1555
 expression: t.backend()
 ---
 " /home/user/DEV/shop                                                            "
@@ -15,7 +16,7 @@ expression: t.backend()
 "    RAM   —  ────────────                                                       "
 "    Disk  —  ────────────                                                       "
 "    Up    —                                                                     "
-"────────────────────────────────────────────────────────────────────────────────"
+"                                                                                "
 " >_ sh x  >_ htop [0] x  +                                          ctrl+` hide "
 "$ ls --color                                                                    "
 "docs  src  README.md  run.sh                                                    "
@@ -24,5 +25,5 @@ expression: t.backend()
 "$                                                                               "
 "                                                                                "
 "                                                                                "
-" [process exited 0] — Enter to restart, ctrl+w to close                         "
+" *  [process exited 0] — Enter to restart, ctrl+w to close                      "
 " TERM  htop [exited 0]                                 2/2 · 80×9 · ctrl+` hide "

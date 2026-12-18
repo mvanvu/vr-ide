@@ -266,7 +266,6 @@ fn explorer_rename_open_file_updates_tab() {
     let (d, mut app) = project();
     let r = d.path().to_path_buf();
     app.open_path(Path::new("src/main.rs")).unwrap();
-    crate::app_tests::ctrl_i(&mut app);
     typ(&mut app, "x");
     app.open_path(Path::new("README.md")).unwrap();
     select(&mut app, "src/main.rs");
@@ -358,7 +357,6 @@ fn explorer_delete_confirms_then_trashes() {
     let trash = fake_trash(&mut app, &side.path().join("trash"));
     app.recovery_dir = Some(side.path().join("recovery"));
     app.open_path(Path::new("README.md")).unwrap();
-    crate::app_tests::ctrl_i(&mut app);
     typ(&mut app, "unsaved ");
     app.open_path(Path::new("composer.json")).unwrap();
     app.open_path(Path::new("src/main.rs")).unwrap();
@@ -867,7 +865,6 @@ fn trash_of_unsaved_file_stops_when_recovery_fails() {
     fs::write(side.path().join("blocked"), "").unwrap();
     app.recovery_dir = Some(side.path().join("blocked/recovery"));
     app.open_path(Path::new("README.md")).unwrap();
-    crate::app_tests::ctrl_i(&mut app);
     typ(&mut app, "mine ");
     select(&mut app, "README.md");
     app.handle_key(key(KeyCode::Delete));
@@ -1792,8 +1789,7 @@ fn ctrl_e_hides_the_explorer_and_returns_focus_to_the_editor() {
         assert_eq!(app.focus, Focus::Editor, "from {focus:?}");
         assert!(app.palette.is_none());
     }
-    // Keys typed now go to the file, not the hidden tree: ctrl+i edits it (D145).
-    crate::app_tests::ctrl_i(&mut app);
+    // Keys typed now go to the file, not the hidden tree.
     app.handle_key(key(KeyCode::Char('x')));
     assert_eq!(
         app.active_doc().unwrap().buffer.text().to_string(),
@@ -1895,19 +1891,19 @@ use crate::remote_explorer_tests::snapshot as tree_of;
 /// SSH place on the same path string: the testkit server serves `W` from under its prefix,
 /// holding `server-only.txt`, `src/b.rs`. Only a section that really lists through its own
 /// place's file system shows the server's names.
-struct TwoPlaces {
+pub(crate) struct TwoPlaces {
     _tmp: tempfile::TempDir,
     _install: tempfile::TempDir,
     _handle: vr_remote::testkit::ServerHandle,
-    app: App,
-    ssh: PlaceId,
+    pub(crate) app: App,
+    pub(crate) ssh: PlaceId,
     /// `W` on this disk (the window's folder).
-    local: PathBuf,
+    pub(crate) local: PathBuf,
     /// `W` as the server keeps it.
-    server: PathBuf,
+    pub(crate) server: PathBuf,
 }
 
-fn two_places(target: &str, host: &str) -> TwoPlaces {
+pub(crate) fn two_places(target: &str, host: &str) -> TwoPlaces {
     let tmp = tempfile::tempdir().unwrap();
     let base = tmp.path().canonicalize().unwrap();
     let local = base.join("w");
@@ -2075,7 +2071,9 @@ fn same_path_two_sections_separate_state() {
     assert!(!app.explorer.is_selected(row_of(app, ssh, &w.join("src"))));
     // Shift+Down onto the SSH rows is refused: no selection is made there.
     show_ssh(app);
-    let header = app.explorer.rows.iter().position(|r| r.header).unwrap();
+    let header = (app.explorer.rows.iter())
+        .position(|r| r.ssh == Some(SshRowKind::Header))
+        .unwrap();
     app.explorer.cursor = header - 2;
     app.handle_key(key(KeyCode::Down));
     app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::SHIFT));
@@ -2591,7 +2589,7 @@ fn section_file_click_and_enter_open_the_servers_file_in_its_place() {
         .unwrap();
     click_row_at(app, i);
     assert!(jobs_done(app));
-    // The WORKSPACES section the tick adds moves the row, the cursor stays on it.
+    // The cursor stays on the row it was on.
     let on = app.explorer.current().map(|r| (r.place, r.path.clone()));
     assert_eq!(on, Some((ssh, file.clone())));
     assert!(notice_texts(app).is_empty());
@@ -3336,7 +3334,7 @@ mod ssh_rows {
     }
 
     #[test]
-    fn hint_rows_with_only_the_ssh_section() {
+    fn no_folder_draws_the_workspaces_rows_above_the_ssh_section() {
         let (_d, mut app) = project();
         app.explorer.roots.clear();
         app.explorer.set_ssh(Some(SshView {
@@ -3344,15 +3342,16 @@ mod ssh_rows {
             conns: vec![conn(1, "lab", ConnState::Idle)],
         }));
         app.focus = Focus::Explorer;
-        assert_eq!(app.explorer.hint_rows(), 2);
         let lines = panel_lines(&mut app, 80, 24);
         let a = app.explorer.area;
-        assert!(lines[0].contains(app.t("welcome.no_folder")), "{lines:?}");
-        // The rows start below the hint and a click maps to the row drawn there.
+        assert!(lines[0].starts_with("WORKSPACES"), "{lines:?}");
+        assert!(lines[1].starts_with("  + Add workspace"), "{lines:?}");
+        assert!(!lines.iter().any(|l| l.contains(app.t("welcome.no_folder"))));
+        // The rows start at the top and a click maps to the row drawn there.
         assert!(lines[2].starts_with("SSH"), "{lines:?}");
-        assert_eq!(app.explorer.row_at(a.y + 2), Some(0));
+        assert_eq!(app.explorer.row_at(a.y), Some(0));
         let i = row_of_kind(&app, SshRowKind::Connection(cid(1)));
-        click_at_line(&mut app, a.y + 2 + (i as u16), 6);
+        click_at_line(&mut app, a.y + (i as u16), 6);
         assert_eq!(
             app.explorer.take_ssh_requests(),
             [SshRequest::Do(Connect, cid(1))]
@@ -3735,9 +3734,12 @@ mod ssh_snapshots {
                     term.draw(|f| crate::ui::render(f, &mut app)).unwrap();
                     let rows = panel(&text_of(&term), w);
                     assert!(rows[2].starts_with("SSH"), "{rows:?}");
-                    // The hint line is the whole text, not cut at the panel edge.
-                    let hint = crate::i18n::t(lang, "welcome.no_folder");
-                    assert_eq!(rows[0].trim(), hint, "{lang:?} {w}");
+                    // The WORKSPACES header and its add row sit above the SSH section.
+                    let first: String = crate::i18n::t(lang, "welcome.section_workspaces")
+                        .chars()
+                        .take(4)
+                        .collect();
+                    assert!(rows[0].starts_with(&first), "{lang:?} {w}: {rows:?}");
                     insta::assert_snapshot!(
                         format!("ssh_{name}_{tag}_{w}x{h}"),
                         rows[..rows.len() - 1].join("\n")
@@ -3810,10 +3812,12 @@ mod ssh_snapshots {
                 .iter()
                 .find(|r| r.contains('!'))
                 .unwrap_or_else(|| panic!("{rows:?}"));
-            assert!(line.trim_start().starts_with('!'), "{lang:?} {w}: {line:?}");
+            // The indent holds the guides `│` of the folders above; the error text follows them.
+            let text = line.trim_start_matches(['│', ' ']).trim_end();
+            assert!(text.starts_with('!'), "{lang:?} {w}: {line:?}");
             if *w == 80 {
                 let short = crate::i18n::t(*lang, "ssh_conn.row_folder_error_short");
-                assert_eq!(line.trim(), short, "{lang:?}: cut at 80x24");
+                assert_eq!(text, short, "{lang:?}: cut at 80x24");
             }
         }
     }
@@ -3959,7 +3963,9 @@ mod ssh_snapshots {
                 // Each status line is one whole form (never cut with an ellipsis) at its room.
                 let rows = panel(s, *w);
                 for (i, (name, state)) in chunk.iter().enumerate() {
-                    let line = rows[5 + 2 * i].trim().to_string();
+                    // Connection i's status line: after the WORKSPACES header, the folder's 3 rows,
+                    // the SSH header and the connection's own row.
+                    let line = rows[6 + 2 * i].trim().to_string();
                     let forms: Vec<String> =
                         crate::commands::explorer_ssh::status_forms(*lang, state)
                             .iter()

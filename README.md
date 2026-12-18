@@ -8,9 +8,10 @@ It opens its own window, or runs in the terminal over SSH.
 
 - **Editor:** tabs, fuzzy Go to File, undo/redo, and find and replace for a file or the project.
 - **Syntax highlighting:** 19 languages built in.
-- **Explorer:** create, rename, copy, move, and delete to the trash.
+- **Explorer:** create, rename, copy, move, and delete to the trash; compact folders, indent guides, follows the active file, Collapse All (`ctrl+left`).
 - **Workspaces:** several folders in one window, with session restore.
 - **Terminal panel:** several tabs, with clickable links (``ctrl+` ``).
+- **Terminal commands:** a mark per command shows success or failure; `ctrl+up` / `ctrl+down` jump between them.
 - **SSH:** open, edit and search folders on a remote server.
 - **Git:** changed-line marks, branch, and blame.
 - **Safe saves:** never overwrites changes made elsewhere, and recovers unsaved text after a crash.
@@ -64,7 +65,6 @@ vr-ide --tui        # run in the terminal
 
 - `F1` opens the command palette. `ctrl+q` quits.
 - `ctrl+e` shows the explorer, `ctrl+p` finds a file, `ctrl+f` searches.
-- Files open read-only. `ctrl+i` edits, `esc` goes back.
 
 To change a key, add it to `~/.config/vr-ide/keymap.toml`:
 
@@ -89,3 +89,9 @@ To change a key, add it to `~/.config/vr-ide/keymap.toml`:
 ## License
 
 [MIT](LICENSE), Copyright (c) 2026 Mai Vu. The vendored Blade, Twig and Vue grammars are MIT too (see `packaging/deb/copyright`).
+
+The window's file-type icons come from a 24-glyph subset of Symbols Nerd Font Mono (MIT, Ryan L
+McIntyre and the Nerd Fonts contributors) embedded in the binary: `assets/fonts/VrIdeIcons.ttf`,
+licence in `assets/fonts/VrIdeIcons-LICENSE.txt`.
+
+The window's default font is JetBrains Mono (SIL Open Font License 1.1, The JetBrains Mono Project Authors), embedded in the binary: `assets/fonts/JetBrainsMono-*.ttf`, licence in `assets/fonts/JetBrainsMono-LICENSE.txt`.

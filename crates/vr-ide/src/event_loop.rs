@@ -10,7 +10,7 @@ use ratatui::layout::Rect;
 use vr_config::{KeyChord, Mods};
 
 use crate::app::App;
-use crate::frontend::{CursorShape, DrawnCursor, Frontend};
+use crate::frontend::{CursorShape, DrawnCursor, Frontend, Pointer};
 use crate::recovery;
 use crate::ui;
 
@@ -71,8 +71,8 @@ pub fn chord_from_key(key: &KeyEvent, enhanced: bool) -> Option<KeyChord> {
 
 /// Chords a terminal without keyboard enhancement cannot deliver as themselves.
 /// Legacy encoding has one control byte per letter (shift is lost), only `[ \ ] /` and space
-/// among the other keys (ctrl+[ is Escape itself), and no modified Enter or Tab. ctrl+i and
-/// ctrl+m send the bytes of Tab and Enter, so they arrive as those keys.
+/// among the other keys (ctrl+[ is Escape itself), and no modified Enter or Tab.
+/// ctrl+m sends the byte of Enter, so it arrives as that key.
 pub fn legacy_unreachable(chord: &KeyChord) -> bool {
     use vr_config::KeyCode as C;
     let m = chord.mods;
@@ -200,16 +200,11 @@ pub(crate) fn poll_interval(app: &App) -> Duration {
     }
 }
 
-/// The focused terminal's program picks its cursor shape (M5); otherwise block cursor in read
-/// mode, bar where typing goes into text (D145).
+/// The focused terminal's program picks its cursor shape (M5); otherwise a bar, where typing goes into text.
 fn cursor_style(app: &App) -> CursorShape {
     crate::commands::terminal::cursor_style(app)
         .map(CursorShape::from_crossterm)
-        .unwrap_or(if app.wants_bar_cursor() {
-            CursorShape::BlinkingBar
-        } else {
-            CursorShape::SteadyBlock
-        })
+        .unwrap_or(CursorShape::BlinkingBar)
 }
 
 /// Sets the cursor shape only when it changes.
@@ -223,6 +218,16 @@ fn set_cursor_shape(
     }
     if frontend.set_cursor_shape(shape).is_ok() {
         *current = Some(shape);
+    }
+}
+
+/// Sets the mouse pointer's shape only when it changes.
+fn set_pointer(frontend: &mut impl Frontend, current: &mut Option<Pointer>, pointer: Pointer) {
+    if *current == Some(pointer) {
+        return;
+    }
+    if frontend.set_pointer(pointer).is_ok() {
+        *current = Some(pointer);
     }
 }
 
@@ -247,6 +252,7 @@ fn set_title(frontend: &mut impl Frontend, last: &mut Option<String>, app: &App)
 /// be redrawn. Public for the same-path guard sweep (tests/remote_guard.rs), which runs exactly
 /// this pass while its steps settle.
 pub fn background_pass(app: &mut App, now: Instant) {
+    app.tick_divider_hover(now);
     app.drain_fs_events();
     app.drain_index();
     app.drain_search();
@@ -285,6 +291,7 @@ pub struct StepOutcome {
 pub struct StepState {
     title: Option<String>,
     cursor: Option<CursorShape>,
+    pointer: Option<Pointer>,
     /// `None`: not given yet.
     ime: Option<Option<Rect>>,
 }
@@ -310,7 +317,10 @@ fn handle_event(app: &mut App, event: Event) {
         Event::Mouse(m) => app.handle_mouse(m),
         Event::Resize(..) => app.on_resize(),
         // A button let go over another window never reports its release: a drag ends here.
-        Event::FocusLost => app.terminal.end_drag(),
+        Event::FocusLost => {
+            app.terminal.end_drag();
+            app.clear_divider_hover();
+        }
         _ => {}
     }
 }
@@ -342,6 +352,7 @@ where
     if app.dirty {
         draw_frame(terminal, app, &recovery::GLOBAL, ui::render)?;
         set_cursor_shape(frontend, &mut state.cursor, cursor_style(app));
+        set_pointer(frontend, &mut state.pointer, app.pointer());
         let ime = terminal
             .backend()
             .drawn_cursor()
@@ -635,7 +646,7 @@ mod tests {
         // ctrl+` arrives as NUL, which stands for it outside a focused terminal (D185).
         assert!(!u("ctrl+`") && u("ctrl+shift+`") && u("ctrl+alt+`") && !u("ctrl+alt+f"));
         // Tab and Enter bytes.
-        assert!(u("ctrl+i") && u("ctrl+m") && u("ctrl+shift+s") && u("ctrl+shift+r"));
+        assert!(u("ctrl+m") && u("ctrl+shift+s") && u("ctrl+shift+r"));
         assert!(u("ctrl+shift+f"));
     }
 
@@ -727,7 +738,7 @@ mod tests {
         assert_eq!(
             f.shapes,
             [CursorShape::BlinkingBar],
-            "edit mode types into text"
+            "typing goes into text"
         );
         let cursor = t
             .backend()

@@ -1,0 +1,15 @@
+# vr-ide shell integration for zsh, `.zprofile`: runs the user's own for a login shell.
+# Modelled on VS Code's shellIntegration-profile.zsh.
+if [[ -n "$VR_IDE_PROFILE_INITIALIZED" ]]; then
+	return
+fi
+export VR_IDE_PROFILE_INITIALIZED=1
+
+if [[ $options[norcs] = off && -o "login" ]]; then
+	if [[ -f $VR_IDE_USER_ZDOTDIR/.zprofile ]]; then
+		VR_IDE_ZDOTDIR=$ZDOTDIR
+		ZDOTDIR=$VR_IDE_USER_ZDOTDIR
+		. $VR_IDE_USER_ZDOTDIR/.zprofile
+		ZDOTDIR=$VR_IDE_ZDOTDIR
+	fi
+fi

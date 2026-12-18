@@ -7,7 +7,7 @@
 //!   A restore shows every saved connection disconnected, connects nothing and reads no secret;
 //!   a connection's folders come back when the user connects it. No server file tab or terminal
 //!   is ever written. A `[[ssh]]` or `[remote]` table of an older file is read past and dropped.
-//! - Kept: workspace roots, file tabs (cursor, scroll, read/edit mode), the active tab, the
+//! - Kept: workspace roots, file tabs (cursor, scroll), the active tab, the
 //!   explorer's expanded folders, the terminal panel's layout and each terminal's folder. A table
 //!   this version does not know is ignored. Never kept: buffer text, terminal input,
 //!   commands or anything secret; a restore starts each terminal as a fresh shell
@@ -177,7 +177,6 @@ pub struct TabState {
     pub column: u64,
     pub top: u64,
     pub left: u64,
-    pub edit: bool,
 }
 
 /// The terminal panel. Absent values keep the settings; each folder is one terminal, started
@@ -505,15 +504,12 @@ fn restore_tabs(app: &mut App, s: &Session) -> Vec<String> {
         let di = app.docs.len() - 1;
         place_cursor(app, di, t);
         if i == s.active_tab {
-            active = Some((di, t.edit));
+            active = Some(di);
         }
     }
-    if let Some((di, edit)) = active {
+    if let Some(di) = active {
         app.set_active(di);
-        app.sync_mode();
-        if edit && app.active_doc().is_some_and(|d| !d.read_only) {
-            app.enter_edit_mode();
-        }
+        app.sync_place();
     }
     skipped
 }
@@ -752,9 +748,6 @@ pub struct Keeper {
     /// When the unsaved change was first seen.
     pending: Option<Instant>,
     checked: Option<Instant>,
-    /// The active file tab and its edit mode while no dialog was open: the quit question takes
-    /// the keys (read mode) before the quit save, which keeps the mode the user had.
-    edit_seen: Option<(PathBuf, bool)>,
     /// The last write error, shared with the writer thread.
     error: Arc<Mutex<Option<SaveError>>>,
     /// The error last shown, so a failing folder gives one notice, not one per change.
@@ -801,7 +794,6 @@ impl Keeper {
             saved: None,
             pending: None,
             checked: None,
-            edit_seen: None,
             error,
             reported: None,
             ssh: SshMemory::default(),
@@ -891,7 +883,6 @@ pub fn tick(app: &mut App, now: Instant) {
     if !k.saves() {
         return;
     }
-    remember_edit_mode(app);
     let Some(k) = app.session.as_ref() else {
         return;
     };
@@ -920,28 +911,6 @@ pub fn tick(app: &mut App, now: Instant) {
     }
     if let Some(e) = error {
         app.warn(e.text(app.lang()));
-    }
-}
-
-/// Notes the active file tab's edit mode while no dialog holds the keys (see
-/// `Keeper::edit_seen`); cheap, so it runs on every pass of the loop.
-fn remember_edit_mode(app: &mut App) {
-    // A quit question's answer takes the dialog out and leaves the tab in read mode before
-    // the quit is seen: once quitting, the mode from before the question stays.
-    if app.dialog.is_some() || app.quit {
-        return;
-    }
-    let edit = app.edit_mode();
-    let path = app.active_doc().and_then(|d| d.path.as_deref());
-    let same = app.session.as_ref().is_some_and(|k| {
-        k.edit_seen.as_ref().map(|(p, e)| (p.as_path(), *e)) == path.map(|p| (p, edit))
-    });
-    if same {
-        return;
-    }
-    let now = path.map(|p| (p.to_path_buf(), edit));
-    if let Some(k) = app.session.as_mut() {
-        k.edit_seen = now;
     }
 }
 
@@ -991,7 +960,6 @@ pub fn snapshot(app: &App) -> Session {
         .filter(|p| utf8(p))
         .take(MAX_ROOTS)
         .collect();
-    let edit_seen = app.session.as_ref().and_then(|k| k.edit_seen.as_ref());
     let mut tabs = Vec::new();
     let mut active_tab = 0;
     for (i, (doc, view)) in app.docs.iter().zip(&app.views).enumerate() {
@@ -1010,17 +978,12 @@ pub fn snapshot(app: &App) -> Session {
         let text = doc.buffer.text();
         let head = doc.buffer.selection().primary().head.min(text.len_chars());
         let line = text.char_to_line(head);
-        // While a dialog holds the keys (the quit question among them) the tab shows read mode;
-        // the mode the user had before it is what is kept.
-        let edit_before =
-            (app.quit || app.dialog.is_some()) && edit_seen.is_some_and(|(p, e)| *e && p == path);
         tabs.push(TabState {
             path: path.clone(),
             line: line as u64,
             column: (head - text.line_to_char(line)) as u64,
             top: view.top as u64,
             left: view.left as u64,
-            edit: i == app.active && (view.edit || edit_before),
         });
     }
     let mut expanded: Vec<PathBuf> = app
@@ -1228,14 +1191,17 @@ fn remember_open(app: &mut App, section: &SshConnSection) {
 }
 
 /// A11: a window with no folder and at least one saved connection starts with the explorer
-/// shown and focused, its cursor on the SSH header (the first row without a folder). Any other
-/// window keeps the explorer as it was.
+/// shown and focused, its cursor on the SSH header (below the WORKSPACES header and add row).
+/// Any other window keeps the explorer as it was.
 fn show_ssh_at_start(app: &mut App, saved: usize) {
     if saved == 0 || !app.workspace.is_empty() {
         return;
     }
     app.explorer.visible = true;
     crate::commands::explorer::ensure_loaded(app);
+    // The sections are drawn now, so the cursor lands on the SSH header; the first tick's view
+    // keeps it there (the header's row is the same).
+    crate::ssh_conn::actions::show_section(app);
     app.focus = Focus::Explorer;
     let ex = &mut app.explorer;
     ex.cursor = (ex.rows.iter())
@@ -1668,13 +1634,4 @@ pub(crate) fn pause_writer_for_tests(app: &App) -> Sender<()> {
         .send(Msg::Pause(wait))
         .unwrap();
     go
-}
-
-#[cfg(test)]
-pub(crate) fn file_for_tests(app: &App) -> PathBuf {
-    app.session
-        .as_ref()
-        .expect("a --session window")
-        .file
-        .clone()
 }

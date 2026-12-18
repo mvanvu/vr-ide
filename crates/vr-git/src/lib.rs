@@ -16,19 +16,23 @@ mod blame;
 mod cmd;
 mod diff;
 mod exec;
+mod head;
 mod parse;
 mod read_commands;
 mod repo;
 mod sanitize;
+mod status;
 mod worker;
 
 pub use blame::{Blame, BlameCommit, BlameLine, Signature};
 pub use cmd::{FIXED_CONFIG, Limits, LocalRunner, Options, Output};
 pub use diff::{ChangeKind, LineChange, equal_lines};
 pub use exec::{GitExec, HEAD_MAX, PathProbe};
+pub use head::{DiffKind, DiffLine, HeadBlob, HeadKind, NO_NEWLINE, unified};
 pub use read_commands::{GitRefused, MAX_ARGS, OID, READ_COMMANDS, check_args};
 pub use repo::{AheadBehind, Head, Repo};
 pub use sanitize::sanitize_line;
+pub use status::{FileStatus, STATUS_MAX_ENTRIES, STATUS_MAX_FOLDERS, Status, StatusEntry};
 pub use worker::{GitWorker, Reply, Request, Response};
 
 use std::path::PathBuf;

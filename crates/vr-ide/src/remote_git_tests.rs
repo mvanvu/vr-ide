@@ -84,7 +84,7 @@ impl GitExec for NoGit {
 }
 
 /// The in-process helper; it must outlive the window's use of the link.
-struct Server {
+pub(crate) struct Server {
     _install: tempfile::TempDir,
     _handle: vr_remote::testkit::ServerHandle,
     remote: Remote,
@@ -153,7 +153,7 @@ fn server_exec(
 
 /// An SSH place on `root`, git started through the helper, LOCAL without a folder. Also
 /// returns the git commands sent to the helper.
-fn remote_single(root: &Path) -> (App, Server, Arc<AtomicUsize>, PlaceId) {
+pub(crate) fn remote_single(root: &Path) -> (App, Server, Arc<AtomicUsize>, PlaceId) {
     let (mut app, server) = window(Workspace::single(root.to_path_buf()));
     let runs = Arc::new(AtomicUsize::new(0));
     let id = go_remote(&mut app, &server, server_exec(&server, &runs));
@@ -248,13 +248,42 @@ fn remote_git_gutter_and_blame_come_from_the_server() {
         Some("Ann Author, 2 days ago • Add alpha")
     );
     // An edit: the server diffs the unsaved text against its index.
-    crate::app_tests::ctrl_i(&mut app);
     for c in "x".chars() {
         app.handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
     }
     let marks = wait_place_marks(&mut app, id);
     assert_eq!(marks.len(), 1, "{marks:?}");
     assert!(runs.load(Ordering::SeqCst) > 0);
+}
+
+#[test]
+fn remote_git_explorer_status_comes_from_the_server() {
+    let f = Fixture::new();
+    let p = f.commit("a.txt", "1\n", "a");
+    f.write("a.txt", "2\n");
+    f.write("new.txt", "u\n");
+    let (mut app, _server, runs, id) = remote_single(&f.dir);
+    let at = |name: &str| At::new(id, f.dir.join(name));
+    wait(&mut app, "the place's status", |a| {
+        crate::git::row_git_at(a, &at("a.txt"), false) == Some(crate::git::RowGit::Modified)
+    });
+    assert_eq!(
+        crate::git::row_git_at(&app, &at("new.txt"), false),
+        Some(crate::git::RowGit::Untracked)
+    );
+    assert_eq!(
+        crate::git::row_git_at(&app, &At::new(id, f.dir.clone()), true),
+        Some(crate::git::RowGit::FolderChanged)
+    );
+    // The same path under LOCAL is another file: LOCAL's git knows nothing of it.
+    assert_eq!(
+        crate::git::row_git_at(&app, &At::new(PlaceId::LOCAL, p.clone()), false),
+        None
+    );
+    assert!(
+        runs.load(Ordering::SeqCst) > 0,
+        "git ran through the helper"
+    );
 }
 
 // ---- AC-R12: no git on the host ------------------------------------------------------------
@@ -1366,7 +1395,6 @@ fn git_scopes_to_active_place() {
         status_text(a) == "on-server"
     });
     let local_asked = app.git.requests_sent();
-    crate::app_tests::ctrl_i(&mut app);
     app.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
     let on_srv = At::new(id, ps.clone());
     wait(&mut app, "the server marks", |a| {
@@ -1611,6 +1639,41 @@ impl GitExec for Remap {
     }
 }
 
+/// LOCAL with `local`'s repo open and its git started, and a live SSH place opened at the same
+/// path whose git runs on `srv`'s repo through [`Remap`]; returns once both gits found a repo.
+pub(crate) fn same_path_places(local: &Fixture, srv: &Fixture) -> (App, Server, PlaceId) {
+    let (mut app, server) = window(Workspace::single(local.dir.clone()));
+    app.git.options = local.options();
+    app.start_git();
+    let (from, to) = (local.dir.clone(), srv.dir.clone());
+    // The helper confines git to its open folders: the mapped repo's folder is one too.
+    RemoteFs::new(server.remote.clone())
+        .open_root(&srv.dir)
+        .expect("helper opens the mapped repo folder");
+    let sf = server_exec(&server, &Arc::new(AtomicUsize::new(0)));
+    let id = add_place(
+        &mut app,
+        &server,
+        &local.dir,
+        true,
+        move || -> Arc<dyn GitExec> {
+            Arc::new(Remap {
+                inner: sf(),
+                from: from.clone(),
+                to: to.clone(),
+            })
+        },
+    );
+    let (at_srv, at_loc) = (
+        At::new(id, local.dir.clone()),
+        At::new(PlaceId::LOCAL, local.dir.clone()),
+    );
+    wait(&mut app, "both places' branches", |a| {
+        crate::git::branch_at(a, &at_srv).is_some() && crate::git::branch_at(a, &at_loc).is_some()
+    });
+    (app, server, id)
+}
+
 /// Two places with the same repo path: LOCAL's repo at P (branch main, HEAD text "one..") and a
 /// server repo at the same path P (branch on-server, HEAD text "ONE.."). The file on disk
 /// at P is the LOCAL one, so LOCAL's doc is clean and the server place's doc differs from its
@@ -1682,7 +1745,6 @@ fn remote_git_same_path_two_places_follow_their_own_place() {
     wait(&mut app, "local branch again", |a| status_text(a) == "main");
     assert_eq!(app.active_place(), PlaceId::LOCAL);
     // Edit the LOCAL doc: a mark appears for LOCAL only, the place's marks are unchanged.
-    crate::app_tests::ctrl_i(&mut app);
     app.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
     wait(&mut app, "local marks", |a| {
         crate::git::shown_marks_at(a, &k_loc).is_some_and(|m| m.len() == 1)

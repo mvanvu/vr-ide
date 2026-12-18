@@ -1,0 +1,11 @@
+# vr-ide shell integration for zsh, `.zlogin`: runs the user's own for a login shell and
+# gives ZDOTDIR back. Modelled on VS Code's shellIntegration-login.zsh.
+if [[ -n "$VR_IDE_LOGIN_INITIALIZED" ]]; then
+	return
+fi
+export VR_IDE_LOGIN_INITIALIZED=1
+
+ZDOTDIR=$VR_IDE_USER_ZDOTDIR
+if [[ $options[norcs] = off && -o "login" && -f $ZDOTDIR/.zlogin ]]; then
+	. $ZDOTDIR/.zlogin
+fi

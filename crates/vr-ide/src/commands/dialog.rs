@@ -44,6 +44,8 @@ impl DocRef {
 /// [`answer`].
 #[derive(Debug, Clone)]
 pub enum DialogAction {
+    /// Revert of one changed file to its committed version (`crate::changes`).
+    ChangesRevert(Box<crate::changes::Change>),
     /// Unsaved files on quit: Save all / Discard / Cancel.
     Quit,
     /// Unsaved file on close: Save / Discard / Cancel.
@@ -100,8 +102,6 @@ pub enum DialogAction {
     NewKind { place: PlaceId, dir: PathBuf },
     /// Explorer: new name for `place`'s `path`.
     Rename(PlaceId, PathBuf),
-    /// WORKSPACES section: the `.vr-workspace` file to save the open workspace to.
-    SaveWorkspace,
     /// Explorer: folder of `place` to move its `paths` into.
     MoveTo(PlaceId, Vec<PathBuf>),
     /// Explorer: Move to Trash (Delete Permanently on a server place) / Cancel for `place`'s
@@ -150,7 +150,6 @@ pub fn answer(app: &mut App, dialog: Dialog, outcome: Outcome) {
     match (action, outcome) {
         (_, Outcome::Pending) => {}
         (DialogAction::Ssh(ask), o) => super::ssh_dialogs::answer(app, widget, ask, o),
-        // Every answer, Esc included, gives the replace row its edit mode back.
         (DialogAction::ReplaceInFile, o) => {
             let button = match o {
                 Outcome::Chosen(b) => Some(b),
@@ -201,9 +200,6 @@ pub fn answer(app: &mut App, dialog: Dialog, outcome: Outcome) {
         (DialogAction::Rename(place, path), Outcome::Submitted(text)) => {
             super::explorer::answer_rename(app, widget, place, path, &text);
         }
-        (DialogAction::SaveWorkspace, Outcome::Submitted(text)) => {
-            super::explorer_ws::answer_save(app, widget, &text);
-        }
         (DialogAction::MoveTo(place, paths), Outcome::Submitted(text)) => {
             super::explorer::answer_move_at(app, place, widget, paths, &text);
         }
@@ -211,6 +207,9 @@ pub fn answer(app: &mut App, dialog: Dialog, outcome: Outcome) {
             super::explorer::answer_trash_at(app, place, &paths);
         }
         (DialogAction::ReplaceInFiles, Outcome::Chosen(0)) => super::search::apply(app),
+        (DialogAction::ChangesRevert(change), Outcome::Chosen(0)) => {
+            crate::changes::answer_revert(app, *change)
+        }
         (DialogAction::QuitStuckReplace, Outcome::Chosen(0)) => super::app::answer_quit_stuck(app),
         (DialogAction::QuitTerminals, Outcome::Chosen(b)) => super::terminal::answer_quit(app, b),
         (DialogAction::QuitConnections { discard }, Outcome::Chosen(0)) => {

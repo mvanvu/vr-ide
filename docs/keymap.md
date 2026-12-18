@@ -5,24 +5,12 @@ Press `f1` to open the palette, which lists every command with its key. Slash co
 [commands.md](commands.md).
 
 A terminal without the kitty keyboard protocol (`--tui`) cannot send `ctrl+shift+f`,
-`ctrl+shift+r`, `ctrl+shift+s` and `ctrl+i`. A startup notice lists them, and the palette runs
-their commands. The window sends every key (see [Keys in the window](#keys-in-the-window)).
+`ctrl+shift+r`, `ctrl+shift+s`, `ctrl+shift+g` and `ctrl+shift+a`. A startup notice lists them, and
+the palette runs their commands. The window sends every key (see [Keys in the window](#keys-in-the-window)).
 
-## Read mode and edit mode
+## Editing
 
-A file opens in **read mode**. Moving, selecting, copying, find, save and the palette work.
-Typing and other text changes show "Read mode: ctrl+i to edit". The status bar shows `READ` or `EDIT`.
-A tab goes back to read mode when the editor gets the keys again.
-
-| Mode | Key | Does |
-|---|---|---|
-| Read | `ctrl+i` | enter edit mode |
-| Read | `space` `space` | open Go to File (like `ctrl+p`) |
-| Read | `tab` | focus the next part: editor, explorer, terminal |
-| Edit | `tab` / `shift+tab` | indent / outdent |
-| Edit | `esc` | back to read mode |
-
-Without the kitty protocol, use `f1` then Enter Edit Mode.
+Every file opens ready to type. `tab` and `shift+tab` indent and outdent.
 
 ## Default keys
 
@@ -32,7 +20,7 @@ Without the kitty protocol, use `f1` then Enter Edit Mode.
 |---|---|---|
 | `app.palette` | Command Palette | `f1` |
 | `app.quit` | Quit | `ctrl+q` |
-| `file.goto` | Go to File | `ctrl+p` (read mode: `space` `space` too) |
+| `file.goto` | Go to File | `ctrl+p` |
 | `file.open` | Open File | `ctrl+o` |
 | `file.save` | Save | `ctrl+s` |
 | `file.save_as` | Save As | `ctrl+shift+s` |
@@ -43,6 +31,7 @@ Without the kitty protocol, use `f1` then Enter Edit Mode.
 | `explorer.toggle_focus` | Explorer: Toggle and Focus | `ctrl+e` |
 | `explorer.focus` | Explorer: Focus | `ctrl+b` |
 | `explorer.reveal` | Explorer: Reveal Active File | `ctrl+k` |
+| `changes.review` | Changes: Review | `ctrl+shift+g` (again while the list has the keys: back) |
 | `explorer.toggle_hidden` | Explorer: Toggle Hidden Files | `ctrl+h` |
 | `explorer.toggle_ignored` | Explorer: Toggle Ignored Files | `ctrl+f6` |
 | `search.workspace_folder` | Search in Workspace Folder | `ctrl+shift+f` (project search limited to the active file's workspace folder) |
@@ -55,9 +44,12 @@ Without the kitty protocol, use `f1` then Enter Edit Mode.
 | `terminal.shrink` | Terminal: Decrease Panel Size | `ctrl+f9` |
 | `terminal.toggle_position` | Terminal: Toggle Panel Position | `ctrl+f7` (bottom or right, this session; `terminal_position` in settings keeps it) |
 | `terminal.full_screen` | Terminal: Toggle Full Screen | `f11` (the active terminal or SSH tab fills the window; `f11` again goes back. In `--tui`, use `f1` if your terminal keeps F11) |
+| `terminal.agent` | Agent: Open Agent Terminal | `ctrl+shift+a` (also in a focused terminal). Runs the `agent.command` setting (default `claude`) in a new terminal tab in the active workspace folder. If that folder's agent tab is already running, it takes the focus instead |
 | `editor.toggle_blame` | Toggle Blame Annotations | `shift+f2` |
 | `terminal.new` | Terminal: New Terminal | `ctrl+n` in a focused terminal only |
 | `terminal.close` | Terminal: Close Terminal | `ctrl+w` in a focused terminal only (asks first while a program runs) |
+| `terminal.scroll_to_prev_command` | Terminal: Scroll to Previous Command | `ctrl+up` in a focused terminal only (bash and zsh mark each command; elsewhere the key goes to the program) |
+| `terminal.scroll_to_next_command` | Terminal: Scroll to Next Command | `ctrl+down` in a focused terminal only (elsewhere the key goes to the program) |
 | `focus.editor` | Focus Editor | `f3` (not taken from a focused terminal) |
 
 The terminal panel on the right takes `terminal_width_percent` (40 % by default) of the editor
@@ -67,7 +59,6 @@ column. Drag its left edge to resize. Under 60 columns it moves to the bottom.
 
 | Command | Title | Key |
 |---|---|---|
-| `editor.edit_mode` | Enter Edit Mode | `ctrl+i` |
 | `edit.undo` | Undo | `ctrl+z` |
 | `edit.redo` | Redo | `ctrl+y` |
 | `edit.copy` | Copy | `ctrl+c` |
@@ -80,12 +71,11 @@ column. Drag its left edge to resize. Under 60 columns it moves to the bottom.
 | `edit.move_line_down` | Move Line Down | `ctrl+down` |
 | `edit.outdent` | Outdent | `shift+tab` |
 | `edit.toggle_comment` | Toggle Line Comment | `ctrl+/` |
-| `editor.read_mode` | Enter Read Mode | `escape` |
 | `nav.goto_line` | Go to Line | `ctrl+g` |
 | `find.open` | Find | `ctrl+f` (in the box it switches File and Project scope; see [The find box](#the-find-box)) |
 | `find.next` | Find Next | `f4` |
 | `find.prev` | Find Previous | `shift+f4` |
-| `find.replace_open` | Replace | `ctrl+r` (File scope switches to edit mode; `enter` in the replace field asks One / All / Cancel) |
+| `find.replace_open` | Replace | `ctrl+r` (`enter` in the replace field asks One / All / Cancel) |
 
 ### `[explorer]`
 
@@ -100,6 +90,7 @@ column. Drag its left edge to resize. Under 60 columns it moves to the bottom.
 | `explorer.search_folder` | Explorer: Search in Folder | `ctrl+shift+s` while the explorer has the keys; also the right-click menu |
 | `explorer.replace_folder` | Explorer: Replace in Folder | `ctrl+shift+r` while the explorer has the keys; same menu |
 | `explorer.goto_file` | Explorer: Go to File in Folder | `space` `space` while the explorer has the keys (built in; in `--tui` without the kitty protocol use `f1`) |
+| `explorer.collapse_all` | Explorer: Collapse Folders in Explorer | `ctrl+left` while the explorer has the keys. Folds every open folder; press again to fold the workspace folders too |
 
 ### `[palette]`
 
@@ -108,7 +99,8 @@ No keymap entries. Its keys are built in (see below).
 ### `[terminal]`
 
 A focused terminal sends every key to its program except eight: ``ctrl+` ``, `f1`, `ctrl+f7`,
-`ctrl+f8`, `ctrl+f9`, `f11`, `ctrl+n` (new terminal) and `ctrl+w` (close this terminal). Keys such
+`ctrl+f8`, `ctrl+f9`, `f11`, `ctrl+n` (new terminal) and `ctrl+w` (close this terminal), plus
+`ctrl+up` / `ctrl+down` (previous / next command) where bash or zsh marks its commands. Keys such
 as `ctrl+s`, `ctrl+p` or `f8` go to the program. Add your own keys to `[terminal]` to take them.
 
 An SSH tab follows the same rules. `ctrl+n` opens another SSH tab on the connection. `ctrl+w`
@@ -140,8 +132,8 @@ treats NUL as ``ctrl+` ``. Set `terminal_pass_nul = true` to send it to the prog
 | `explorer.new_folder` | Explorer: New Folder |
 | `explorer.toggle` | Explorer: Toggle |
 | `explorer.move` | Explorer: Move |
-| `edit.indent` | Indent (`tab` in edit mode) |
-| `focus.cycle` | Focus Next Part (`tab` in read mode) |
+| `edit.indent` | Indent (`tab`) |
+| `focus.cycle` | Focus Next Part |
 
 A new terminal has no palette entry: use the panel's `+`, or `ctrl+n` in a focused terminal.
 

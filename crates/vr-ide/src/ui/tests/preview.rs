@@ -54,7 +54,7 @@ function select(item: { id: number }) {
 </style>
 ";
 
-/// A file opened in edit mode with its parse landed; `find` opens the find bar on a word, and
+/// A file opened with its parse landed; `find` opens the find bar on a word, and
 /// line 5 (as numbered in the gutter) is selected.
 fn highlighted(name: &str, body: &str, find: Option<&str>) -> (Vec<tempfile::TempDir>, App) {
     let d = tempfile::tempdir().unwrap();
@@ -63,7 +63,6 @@ fn highlighted(name: &str, body: &str, find: Option<&str>) -> (Vec<tempfile::Tem
     let (mut app, _) = test_app(d.path());
     app.open_path(&p).unwrap();
     app.focus = Focus::Editor;
-    app.enter_edit_mode();
     if let Some(word) = find {
         app.handle_key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL));
         for c in word.chars() {
@@ -97,11 +96,10 @@ fn scenes() -> Vec<Scene> {
             }),
         ),
         (
-            "Edit mode (EDIT badge; the syntax highlighting scenes show EDIT too, the rest READ)",
+            "Editing a file",
             Box::new(|| {
                 let (d, _p, mut app, _) = app_with_file("fn main() {\n    let x = 1;\n}\n");
                 app.focus = Focus::Editor;
-                app.enter_edit_mode();
                 (vec![d], app)
             }),
         ),
@@ -152,11 +150,10 @@ fn scenes() -> Vec<Scene> {
             Box::new(|| highlighted("main.rs", RUST_SAMPLE, Some("name"))),
         ),
         (
-            "Combined (READ): explorer, find bar, warning notice, highlighted Rust file",
+            "Combined: explorer, find bar, warning notice, highlighted Rust file",
             Box::new(|| {
                 let (keep, mut app) = highlighted("main.rs", RUST_SAMPLE, Some("name"));
                 app.explorer.visible = true;
-                app.enter_read_mode();
                 app.warn("settings: example warning notice");
                 (keep, app)
             }),
@@ -169,7 +166,6 @@ fn scenes() -> Vec<Scene> {
             "Confirm dialog",
             Box::new(|| {
                 let (d, _p, mut app, _) = app_with_file("one\n");
-                crate::app_tests::ctrl_i(&mut app);
                 key(&mut app, KeyCode::Char('x'), KeyModifiers::NONE);
                 std::fs::write(d.path().join("second.rs"), "fn a() {}\n").unwrap();
                 app.open_path(std::path::Path::new("second.rs")).unwrap();
@@ -203,22 +199,26 @@ fn every_cell_carries_the_theme_background() {
     }
 }
 
-/// The focused side panel is marked by its separator, in a style the unfocused one lacks.
+/// The explorer's last column is the gap to the editor part: a blank cell of the window's
+/// background whichever panel has the keys (SP1, D-UX4-27).
 #[test]
-fn focused_panel_separator_differs() {
+fn the_explorer_gap_column_is_blank_in_the_window_background() {
     let theme = Theme::with_depth(ColorDepth::TrueColor);
     let (_d, mut app) = explorer_app();
-    let fg_at = |focus: Focus, app: &mut App| {
+    for focus in [Focus::Explorer, Focus::Editor] {
         app.focus = focus;
         let mut t = Terminal::new(TestBackend::new(80, 24)).unwrap();
-        t.draw(|f| render_with(f, app, &theme)).unwrap();
+        t.draw(|f| render_with(f, &mut app, &theme)).unwrap();
         let x = app.layout.explorer.width - 1;
-        t.backend().buffer()[(x, 3)].fg
-    };
-    let focused = fg_at(Focus::Explorer, &mut app);
-    let other = fg_at(Focus::Editor, &mut app);
-    assert_eq!(focused, theme.focus.fg.unwrap());
-    assert_eq!(other, theme.dim.fg.unwrap());
+        for y in 0..app.layout.explorer.height {
+            let cell = &t.backend().buffer()[(x, y)];
+            assert_eq!(
+                (cell.symbol(), Some(cell.bg)),
+                (" ", theme.text.bg),
+                "row {y}"
+            );
+        }
+    }
 }
 
 fn scene(name: &str) -> (Vec<tempfile::TempDir>, App) {

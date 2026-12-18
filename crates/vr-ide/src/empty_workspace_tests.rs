@@ -226,7 +226,7 @@ fn every_slash_command_runs_without_a_folder() {
     }
 }
 
-/// AC-2 (D5): a click on the button and the WORKSPACES add action both open the folder picker popup titled
+/// AC-2 (D5): a click on the button and the add command both open the folder picker popup titled
 /// "Add Workspace"; both go through `App::add_workspace_action`. Esc closes it and changes
 /// nothing.
 #[test]
@@ -439,7 +439,7 @@ fn an_empty_window_opens_a_workspace_four_ways_without_a_question() {
     let open = |roots: Vec<PathBuf>, file: Option<PathBuf>| {
         move |app: &mut App| {
             let entry = vr_config::RecentWorkspace { file, roots };
-            crate::commands::explorer_ws::open_entry(app, &entry).unwrap();
+            crate::commands::welcome_ws::open_entry(app, &entry).unwrap();
         }
     };
     type Way = Box<dyn FnOnce(&mut App)>;

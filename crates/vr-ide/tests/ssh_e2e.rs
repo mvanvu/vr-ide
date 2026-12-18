@@ -1576,7 +1576,6 @@ fn panic_child_entry() {
     app.explorer.visible = true;
     app.ssh.registry.set_secret_store(keyring.clone());
     app.open_path(&work.join("notes.txt")).unwrap();
-    app.enter_edit_mode();
     app.active_doc_mut()
         .unwrap()
         .buffer

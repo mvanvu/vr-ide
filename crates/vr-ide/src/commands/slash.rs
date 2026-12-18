@@ -1055,7 +1055,7 @@ fn recent(app: &mut App, arg: &str) -> Result<(), String> {
 
 // ---- phase 2: text commands -----------------------------------------------------------------
 
-/// Runs `f` on the active buffer when it may be edited (edit mode, not read-only: else
+/// Runs `f` on the active buffer when it may be edited (not read-only: else
 /// `editable_doc` shows why and nothing changes). `f` returns whether the text changed.
 fn edit_text(
     app: &mut App,
@@ -1231,7 +1231,7 @@ fn eol(app: &mut App, arg: &str) -> Result<(), String> {
 }
 
 /// `/lang en|vi`: the interface language; any other id: the active file's grammar. Works in
-/// read mode too: the text does not change.
+/// a read-only file too: the text does not change.
 fn lang(app: &mut App, id: &str) -> Result<(), String> {
     if let Some(to) = vr_config::UiLanguage::from_id(id) {
         interface_language(app, to);
@@ -1332,6 +1332,11 @@ pub(crate) fn apply_settings(app: &mut App, new: vr_config::Settings) {
         old.show_hidden != new.show_hidden && app.explorer.tree.show_hidden() != new.show_hidden;
     let ignored = old.show_ignored != new.show_ignored
         && app.explorer.tree.show_ignored() != new.show_ignored;
+    let compact = (old.explorer_compact_folders != new.explorer_compact_folders)
+        .then_some(new.explorer_compact_folders);
+    if old.explorer_auto_reveal != new.explorer_auto_reveal {
+        app.explorer.revealed = None;
+    }
     if old.terminal_height_percent != new.terminal_height_percent {
         app.terminal.height_percent = new.terminal_height_percent;
     }
@@ -1351,6 +1356,9 @@ pub(crate) fn apply_settings(app: &mut App, new: vr_config::Settings) {
     }
     if ignored {
         app.run_command("explorer.toggle_ignored", CmdArgs::None);
+    }
+    if let Some(on) = compact {
+        crate::commands::explorer::set_compact(app, on);
     }
 }
 

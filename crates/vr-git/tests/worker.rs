@@ -377,3 +377,68 @@ fn newer_file_blames_of_the_same_file_wait_for_the_running_one() {
     );
     assert!(skipped >= 1, "waiting requests were replaced, not stacked");
 }
+
+fn status(folders: &[&std::path::Path]) -> Request {
+    Request::Status {
+        folders: folders.iter().map(|p| p.to_path_buf()).collect(),
+    }
+}
+
+#[test]
+fn automatic_reads_answer_while_a_status_runs() {
+    let f = repo_with_file();
+    let (w, wake) = start(slow_for(&f, "porcelain=v2", 30));
+    let st = w.request(status(&[]));
+    // Let the status reach git before the automatic reads are asked.
+    std::thread::sleep(Duration::from_millis(300));
+    let t = Instant::now();
+    let marks = w.request(Request::LineChanges {
+        path: f.path("a.txt"),
+        text: Arc::from("one\nX\n"),
+    });
+    let head = w.request(Request::Head);
+    let (r, earlier) = wait(&w, &wake, head);
+    assert!(matches!(r.result.as_deref(), Ok(Reply::Head(_))), "{r:?}");
+    let m = earlier
+        .iter()
+        .find(|r| r.id == marks)
+        .expect("marks answered");
+    assert!(matches!(
+        m.result.as_deref(),
+        Ok(Reply::LineChanges(Some(_)))
+    ));
+    assert!(earlier.iter().all(|r| r.id != st), "the status still runs");
+    assert!(
+        t.elapsed() < Duration::from_secs(5),
+        "automatic reads waited for the status: {:?}",
+        t.elapsed()
+    );
+}
+
+#[test]
+fn a_status_of_other_folders_cancels_the_running_one() {
+    let f = repo_with_file();
+    f.write("slowdir/x.txt", "x\n");
+    f.write("fastdir/y.txt", "y\n");
+    let (w, wake) = start(slow_for(&f, "porcelain=v2*slowdir", 30));
+    let slow = w.request(status(&[&f.path("slowdir")]));
+    std::thread::sleep(Duration::from_millis(300));
+    let t = Instant::now();
+    let fast = w.request(status(&[&f.path("fastdir")]));
+    let (r, earlier) = wait(&w, &wake, fast);
+    let Ok(Reply::Status(s)) = r.result.as_deref() else {
+        panic!("{r:?}");
+    };
+    assert_eq!(
+        s.get(std::path::Path::new("fastdir/y.txt")),
+        Some(&vr_git::FileStatus::Untracked)
+    );
+    // Scoped to its folder: the other folder's file is not listed.
+    assert_eq!(s.get(std::path::Path::new("slowdir/x.txt")), None);
+    let old = earlier
+        .iter()
+        .find(|r| r.id == slow)
+        .expect("old status answered");
+    assert!(matches!(old.result, Err(GitError::Superseded)), "{old:?}");
+    assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
+}

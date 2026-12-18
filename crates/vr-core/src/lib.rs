@@ -18,7 +18,8 @@ pub mod watch;
 
 pub use document::{
     BINARY_SNIFF_LEN, Backing, DiskStamp, DiskState, DiskVersion, DocError, Document, Encoding,
-    LineEnding, OwnWrites, Saved, create_temp, is_save_temp,
+    LineEnding, OwnWrites, Saved, create_temp, is_save_temp, write_bytes_if_seen,
+    write_bytes_if_seen_in,
 };
 pub use history::{Clock, EditKind, History, ManualClock, SystemClock};
 pub use place::{At, LocalPath, PlaceId};

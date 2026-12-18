@@ -5,12 +5,14 @@
 
 pub mod app;
 mod app_workspace;
+pub mod changes;
 pub mod cli;
 pub mod clipboard;
 pub mod commands;
 mod config_reload;
 pub mod desktop;
 pub mod detach;
+pub mod divider;
 pub mod event_loop;
 pub mod folder_picker;
 pub mod frontend;
@@ -43,6 +45,8 @@ mod app_tests;
 #[cfg(test)]
 mod blame_column_tests;
 #[cfg(test)]
+mod changes_tests;
+#[cfg(test)]
 mod completion_tests;
 #[cfg(test)]
 mod config_reload_tests;
@@ -55,13 +59,19 @@ mod detach_tests;
 #[cfg(test)]
 mod dialog_tests;
 #[cfg(test)]
+mod divider_tests;
+#[cfg(test)]
 mod empty_workspace_tests;
 #[cfg(test)]
 mod exec_tests;
 #[cfg(test)]
+mod explorer_git_tests;
+#[cfg(test)]
 mod explorer_menu_tests;
 #[cfg(test)]
 mod explorer_tests;
+#[cfg(test)]
+mod explorer_tree_tests;
 #[cfg(test)]
 mod find_tests;
 #[cfg(test)]
@@ -75,7 +85,6 @@ mod language_snapshot_tests;
 #[cfg(test)]
 mod links_tests;
 #[cfg(test)]
-mod mode_tests;
 #[cfg(test)]
 mod nested_add_tests;
 #[cfg(test)]
@@ -121,6 +130,8 @@ mod syntax_tests;
 #[cfg(test)]
 mod terminal_full_tests;
 #[cfg(test)]
+mod terminal_marks_tests;
+#[cfg(test)]
 mod terminal_right_tests;
 #[cfg(test)]
 mod terminal_tab_drag_tests;
@@ -134,6 +145,8 @@ mod window_frontend_tests;
 mod workspace_tests;
 #[cfg(test)]
 mod workspace_ui_tests;
+#[cfg(test)]
+mod workspaces_section_tests;
 
 #[cfg(test)]
 mod remote_setting_tests;
